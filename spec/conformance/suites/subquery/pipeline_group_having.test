@@ -1,0 +1,129 @@
+# Filter finished groups before evaluating the survivor keys.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.order_by_expr, query.order_by_keys, query.order_by_alias, query.order_by_pk_scan, query.limit, query.offset, query.derived_table, query.table_alias, query.cte, query.group_by, query.aggregates, query.having, query.comparison_order, query.logical_connectives, query.is_null, expr.arithmetic, expr.decimal_arithmetic, expr.text_concat, cast.explicit, types.i32, types.i64, types.text, types.decimal, func.abs, error.division_by_zero, resource.cost_metering, resource.cost_limit, resource.key_metering, resource.query_memory
+
+statement ok
+CREATE TABLE bids (id integer PRIMARY KEY,k integer,v integer,price numeric(10,2),tag text)
+
+statement ok
+INSERT INTO bids VALUES (1,4,NULL,0.01,NULL),(2,8,1,1.23,'東京'),(3,1,0,0.02,'bar'),(4,2,4,-0.04,'é'),(5,9,-3,-0.01,'😀'),(6,3,5,NULL,''),(7,5,-5,10.00,'abc'),(8,6,7,2.34,'Ａ'),(9,7,7,1.00,'x'),(10,4,NULL,1.00,NULL),(11,8,0,0.01,'!'),(12,7,1,1.00,NULL)
+
+# The adjacent integer keys at 2^53 and 2^53+1 must remain distinct.
+# max_query_memory_bytes: 65536
+# max_cost: 118
+# cost: 117
+query II nosort
+WITH c AS MATERIALIZED (SELECT k,v FROM bids) SELECT k,sum(v) FROM c GROUP BY k HAVING sum(v)>=0 AND count(v)>0 ORDER BY sum(v)+9007199254740992::bigint DESC,k LIMIT 2 OFFSET 4
+----
+8
+1
+1
+0
+
+# Hidden AVG and a decimal expression over reverse-ordered groups.
+# max_query_memory_bytes: 65536
+# max_cost: 137
+# cost: 136
+query IT nosort
+SELECT k,sum(p)::text FROM (SELECT k,price*v AS p FROM bids ORDER BY id DESC) d GROUP BY k HAVING avg(p)>0 ORDER BY sum(p)+0.25 DESC,k LIMIT 3 OFFSET 1
+----
+7
+8.00
+8
+1.23
+9
+0.03
+
+# Leading NULL key and descending Unicode byte order.
+# max_query_memory_bytes: 65536
+# max_cost: 174
+# cost: 173
+query II nosort
+SELECT k,count(*) FROM (SELECT k,tag FROM bids) d GROUP BY k HAVING count(*)>0 ORDER BY min(tag)||max(tag) DESC NULLS FIRST,k LIMIT 4
+----
+4
+2
+9
+1
+6
+1
+2
+1
+
+# The rejected group owns the only zero divisor.
+# max_query_memory_bytes: 65536
+# max_cost: 66
+# cost: 65
+query II nosort
+SELECT k,sum(v) FROM (SELECT k,v FROM bids) d GROUP BY k HAVING k<>2 ORDER BY 24/(k-2),k LIMIT 3
+----
+1
+0
+9
+-3
+7
+8
+
+# An empty selection never evaluates the order expression.
+# max_query_memory_bytes: 65536
+# max_cost: 59
+# cost: 58
+query II nosort
+SELECT k,count(*) FROM (SELECT k,v FROM bids) d GROUP BY k HAVING count(*)>100 ORDER BY 24/(k-2)
+----
+
+# Variable-size sort keys exceed work memory after the group table fits.
+# work_mem: 4096
+# max_query_memory_bytes: 65536
+# max_cost: 17506
+# cost: 17505
+query II nosort
+SELECT k,count(*) FROM (SELECT k,tag FROM bids) d GROUP BY k HAVING min(tag) IS NOT NULL ORDER BY repeat(min(tag),512),k LIMIT 2 OFFSET 1
+----
+8
+2
+5
+1
+
+# Computed alias, a second computed key and a direct tie breaker.
+# max_query_memory_bytes: 65536
+# max_cost: 117
+# cost: 116
+query II nosort
+SELECT k,abs(sum(v)) AS score FROM (SELECT k,v FROM bids ORDER BY id) d GROUP BY k HAVING sum(v) IS NOT NULL ORDER BY score DESC,max(v)-min(v),k LIMIT 3
+----
+7
+8
+6
+7
+3
+5
+
+# A tight query account can force spill without lowering work memory.
+# max_query_memory_bytes: 12000
+# max_cost: 17506
+# cost: 17505
+query II nosort
+SELECT k,count(*) FROM (SELECT k,tag FROM bids) d GROUP BY k HAVING min(tag) IS NOT NULL ORDER BY repeat(min(tag),512),k LIMIT 2 OFFSET 1
+----
+8
+2
+5
+1
+
+# The last unit of the sort and output is disallowed.
+# max_cost: 136
+statement error 54P01
+SELECT k,sum(p)::text FROM (SELECT k,price*v AS p FROM bids ORDER BY id DESC) d GROUP BY k HAVING avg(p)>0 ORDER BY sum(p)+0.25 DESC,k LIMIT 3 OFFSET 1
+
+# Key charges on groups outside the window count toward the ceiling.
+# max_cost: 160
+statement error 54P01
+SELECT k,count(*) FROM (SELECT k,tag FROM bids) d GROUP BY k HAVING count(*)>0 ORDER BY min(tag)||max(tag) DESC NULLS FIRST,k LIMIT 4
+
+# An earlier group's sort expression would overflow. Finish HAVING first.
+statement error 22012
+SELECT k,count(*) FROM (SELECT k,v FROM bids ORDER BY id) d GROUP BY k HAVING 1/(k-2)>0 OR k>0 ORDER BY k+2147483647 LIMIT 1
+
+# A later group still owes its computed key under LIMIT 1.
+statement error 22012
+SELECT k,count(*) FROM (SELECT k,v FROM bids ORDER BY id) d GROUP BY k HAVING count(*)>0 ORDER BY k,1/(k-5) LIMIT 1

@@ -1,23 +1,34 @@
 // Resident synthetic rows stay in finalized columns until pulled. A spill
 // or unsupported ordering reads these same slots in creation order.
 import { cancellationCheckpoint } from "./cancel.ts";
-import type { Meter } from "./cost.ts";
+import type { Meter, StateCharge } from "./cost.ts";
 import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import type { Decimal } from "./decimal.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
-import type { Emitter, OrderSlot, SelectPlan } from "./executor.ts";
+import {
+  type Emitter,
+  type OrderSlot,
+  type SelectPlan,
+  type EvalEnv,
+  type RExpr,
+  discardSafe,
+  estimatorExpressionChildren,
+} from "./executor.ts";
+import { EngineError } from "./errors.ts";
+import { evalExprMaybeSteps, evalFilterMaybeSteps, isPendingEval } from "./eval.ts";
+import { callsHostKernel } from "./session.ts";
 import { NULL_INTEGER } from "./integer_pipeline.ts";
-import { type Winner, winnerText } from "./pipeline_text.ts";
+import { winnerText } from "./pipeline_text.ts";
 import { compareBytes } from "./pmap.ts";
 import type { Row } from "./storage.ts";
 import type { GroupState } from "./typed_chain.ts";
-import { decimalValue, intValue, nullValue, textValue } from "./value.ts";
+import { type Value, decimalValue, intValue, nullValue, textValue } from "./value.ts";
 
 type Column = {
   payload: number;
 } & (
   | { kind: "integer"; values: Float64Array }
-  | { kind: "text"; values: (Winner | undefined)[] }
+  | { kind: "text"; values: (Uint8Array | undefined)[] }
   | { kind: "numeric"; values: (Decimal | null)[] }
 );
 export type GroupOutput = { columns: Column[]; length: number };
@@ -47,7 +58,7 @@ export function* finalizeGroups(
       if (col.kind === "integer") col.values[i] = state.values[a]!;
       else if (col.kind === "text") {
         const w = state.winners![a];
-        col.values.push(w);
+        col.values.push(w?.bytes);
         col.payload += w?.bytes.length ?? 0;
       } else {
         const d = state.totals![a]!.finish(plan.aggSpecs[a]!.plan === "avg");
@@ -60,22 +71,27 @@ export function* finalizeGroups(
   return { columns, length };
 }
 
-export function groupRow(groups: GroupOutput, i: number): Row {
-  return groups.columns.map((col) => {
-    if (col.kind === "integer") {
-      const n = col.values[i]!;
-      return n === NULL_INTEGER ? nullValue() : intValue(BigInt(n));
-    }
-    if (col.kind === "text") {
-      const w = col.values[i];
-      return w ? textValue(winnerText(w)) : nullValue();
-    }
-    const d = col.values[i];
-    return d ? decimalValue(d) : nullValue();
-  });
+function read(col: Column, i: number): Value {
+  if (col.kind === "integer") {
+    const n = col.values[i]!;
+    return n === NULL_INTEGER ? nullValue() : intValue(BigInt(n));
+  }
+  if (col.kind === "text") {
+    const w = col.values[i];
+    return w ? textValue(winnerText(w)) : nullValue();
+  }
+  const d = col.values[i];
+  return d ? decimalValue(d) : nullValue();
 }
 
-function compare(col: Column, key: OrderSlot, i: number, j: number) {
+export function groupRow(groups: GroupOutput, i: number): Row {
+  return groups.columns.map((col) => read(col, i));
+}
+
+// Computed integer keys can exceed the exact range of a Number.
+type SortColumn = Column | { kind: "wide"; values: (bigint | null)[]; payload: number };
+
+function compare(col: SortColumn, key: OrderSlot, i: number, j: number) {
   const a = col.values[i],
     b = col.values[j];
   const x = a == null || a === NULL_INTEGER,
@@ -83,7 +99,9 @@ function compare(col: Column, key: OrderSlot, i: number, j: number) {
   if (x || y) return x === y ? 0 : x === key.nullsFirst ? -1 : 1;
   let d: number;
   if (col.kind === "integer") d = col.values[i]! - col.values[j]!;
-  else if (col.kind === "text") d = compareBytes(col.values[i]!.bytes, col.values[j]!.bytes);
+  else if (col.kind === "text") d = compareBytes(col.values[i]!, col.values[j]!);
+  else if (col.kind === "wide")
+    d = col.values[i]! < col.values[j]! ? -1 : col.values[i]! > col.values[j]! ? 1 : 0;
   else d = col.values[i]!.cmpValue(col.values[j]!);
   return key.descending ? -d : d;
 }
@@ -122,42 +140,104 @@ function* orderedPositions(
   return positions;
 }
 
+// Only bind referenced slots. A nested execution can observe the query
+// account or populate an init slot which a meter rewind cannot undo.
+function inputs(exprs: RExpr[]): number[] | null {
+  const used = new Set<number>();
+  function visit(e: RExpr): boolean {
+    if (e.kind === "initPlan" || e.kind === "subquery" || e.kind === "inValues") return false;
+    if (e.kind === "column") used.add(e.index);
+    return estimatorExpressionChildren(e).every(visit);
+  }
+  for (const e of exprs) if (!discardSafe(e) || callsHostKernel(e) || !visit(e)) return null;
+  return Array.from(used);
+}
+
+function payloadAt(col: Column, i: number) {
+  if (col.kind === "text") return col.values[i]?.length ?? 0;
+  if (col.kind === "numeric") return (col.values[i]?.limbs.length ?? 0) * MEMORY_DECIMAL_GROUP;
+  return 0;
+}
+
+const encoder = new TextEncoder();
+
+// The first non-NULL value chooses storage. Absent positions are NULL.
+function appendKey(
+  cols: (SortColumn | undefined)[],
+  index: number,
+  i: number,
+  v: Value,
+): number | null {
+  if (v.kind === "null") return 0;
+  if (v.kind === "int") {
+    cols[index] ??= { kind: "wide", values: [], payload: 0 };
+    const col = cols[index];
+    if (col.kind !== "wide") return null;
+    col.values[i] = v.int;
+    return 0;
+  }
+  if (v.kind === "decimal") {
+    cols[index] ??= { kind: "numeric", values: [], payload: 0 };
+    const col = cols[index];
+    if (col.kind !== "numeric") return null;
+    col.values[i] = v.dec;
+    return v.dec.limbs.length * MEMORY_DECIMAL_GROUP;
+  }
+  if (v.kind === "text") {
+    cols[index] ??= { kind: "text", values: [], payload: 0 };
+    const col = cols[index];
+    if (col.kind !== "text") return null;
+    const bytes = encoder.encode(v.text);
+    col.values[i] = bytes;
+    return bytes.length;
+  }
+  return null;
+}
+
+function compact(groups: GroupOutput, kept: number[]) {
+  for (const col of groups.columns) {
+    const v = col.values;
+    for (let i = 0; i < kept.length; i++) v[i] = v[kept[i]!]!;
+    if (Array.isArray(v)) v.length = kept.length;
+  }
+  groups.length = kept.length;
+}
+
+type PreparedKeys = { slots: (SortColumn | undefined)[]; kept: number[] | null };
+
 export function* groupWindow(
   plan: SelectPlan,
   groups: GroupOutput,
   work: number,
+  env: EvalEnv,
   meter: Meter,
 ): Steps<Emitter | null> {
-  if (plan.having || plan.order.some((k) => k.collation !== null)) return null;
-  const slots = groups.columns.slice();
-  for (const expr of plan.orderExprs) {
-    if (expr.kind !== "column") return null;
-    slots.push(groups.columns[expr.index]!);
-  }
-  const n = groups.length;
-  let bytes = n * (MEMORY_ROW + slots.length * MEMORY_VALUE);
-  for (const col of slots) bytes += col.payload;
-  let payload = 0;
-  for (const key of plan.order) {
-    const size = slots[key.idx]!.payload;
-    payload += size;
-    if (work) bytes += n * MEMORY_VALUE + size;
-  }
-  const cost = COSTS.sortKey * BigInt(payload);
-  if ((work && bytes > work) || meter.pendingTrips(cost)) return null;
-  // The resident sorter and output spool overlap until the final push.
-  const overlap = work && plan.order.length ? bytes : 0;
+  if (plan.order.some((k) => k.collation !== null)) return null;
+  const mark = meter.mark();
   const charge = meter.stateCharge();
-  if (!charge.tryReserveDirect(bytes + overlap)) return null;
-  charge.release(overlap);
   let transferred = false;
   try {
-    meter.charge(cost);
+    let prepared: PreparedKeys | null = null;
+    try {
+      prepared = yield* prepareKeys(plan, groups, work, env, meter, charge);
+    } catch (error) {
+      if (!(error instanceof EngineError) || error.state === "query_canceled") throw error;
+    }
+    if (!prepared) {
+      charge.releaseAll();
+      meter.rewind(mark);
+      return null;
+    }
+    const { slots, kept } = prepared;
+    if (kept && kept.length < groups.length) compact(groups, kept);
+    const n = groups.length;
     const start = Math.min(n, Number(plan.offset ?? 0n));
     const end = start + Math.min(n - start, Number(plan.limit ?? n));
     const cmp = (a: number, b: number) => {
       for (const key of plan.order) {
-        const d = compare(slots[key.idx]!, key, a, b);
+        const col = slots[key.idx];
+        if (!col) continue;
+        const d = compare(col, key, a, b);
         if (d !== 0) return d;
       }
       return a - b;
@@ -180,4 +260,101 @@ export function* groupWindow(
   } finally {
     if (!transferred) charge.releaseAll();
   }
+}
+
+// Keep all original columns intact until both phases fit. Computed keys
+// use compact survivor ordinals. Direct slots join them on success.
+function* prepareKeys(
+  plan: SelectPlan,
+  groups: GroupOutput,
+  work: number,
+  env: EvalEnv,
+  meter: Meter,
+  charge: StateCharge,
+): Steps<PreparedKeys | null> {
+  const filter = inputs(plan.having ? [plan.having] : []);
+  const computed = plan.orderExprs.filter((e) => e.kind !== "column");
+  const order = inputs(computed);
+  if (!filter || !order) return null;
+  const cols = groups.columns;
+  const scratch: Row = new Array(cols.length).fill(nullValue());
+  const base = MEMORY_ROW + cols.length * MEMORY_VALUE;
+  const payload = cols.map((c) => c.payload);
+  const input = base * groups.length + payload.reduce((a, b) => a + b, 0);
+  if ((work && input > work) || !charge.tryReserveDirect(input)) return null;
+  let bytes = input;
+  const kept: number[] = [];
+  if (plan.having) {
+    payload.fill(0);
+    bytes = 0;
+    for (let i = 0; i < groups.length; i++) {
+      if (shouldCooperate()) yield COOPERATE;
+      if ((i & 255) === 0) cancellationCheckpoint();
+      for (const c of filter) scratch[c] = read(cols[c]!, i);
+      const test = evalFilterMaybeSteps(plan.having, scratch, env, meter);
+      if (!(isPendingEval(test) ? yield* test : test)) continue;
+      let size = base;
+      for (let c = 0; c < cols.length; c++) {
+        const b = payloadAt(cols[c]!, i);
+        size += b;
+        payload[c] = payload[c]! + b;
+      }
+      if (work && !charge.tryReserveDirect(size)) return null;
+      bytes += size;
+      kept.push(i);
+    }
+    charge.release(work ? input : input - bytes);
+  }
+  const n = plan.having ? kept.length : groups.length;
+  const original = bytes;
+  const bounded = work !== 0 && plan.order.length > 0;
+  const slots: (SortColumn | undefined)[] = cols.slice();
+  const appended: number[] = [];
+  const sizes = payload.slice();
+  for (const e of plan.orderExprs) {
+    if (e.kind === "column") {
+      slots.push(cols[e.index]!);
+      sizes.push(payload[e.index]!);
+      bytes += n * MEMORY_VALUE + payload[e.index]!;
+    } else {
+      appended.push(slots.length);
+      slots.push(undefined);
+      sizes.push(0);
+    }
+  }
+  // A bounded sort decorates into a second spool while retaining the
+  // survivors. Eager sorting only pays for the extra expressions.
+  if (
+    (work && bytes > work) ||
+    !charge.tryReserveDirect(bytes - original + (bounded ? original : 0))
+  )
+    return null;
+  if (computed.length) {
+    for (let pos = 0; pos < n; pos++) {
+      if (shouldCooperate()) yield COOPERATE;
+      if ((pos & 255) === 0) cancellationCheckpoint();
+      const i = plan.having ? kept[pos]! : pos;
+      for (const c of order) scratch[c] = read(cols[c]!, i);
+      for (let j = 0; j < computed.length; j++) {
+        const key = evalExprMaybeSteps(computed[j]!, scratch, env, meter);
+        const at = appended[j]!;
+        const b = appendKey(slots, at, pos, isPendingEval(key) ? yield* key : key);
+        if (b === null) return null;
+        bytes += MEMORY_VALUE + b;
+        if ((work && bytes > work) || !charge.tryReserveDirect(MEMORY_VALUE + b)) return null;
+        sizes[at] = sizes[at]! + b;
+      }
+    }
+  }
+  let keyBytes = 0;
+  for (const key of plan.order) keyBytes += sizes[key.idx]!;
+  const cost = COSTS.sortKey * BigInt(keyBytes);
+  if (meter.pendingTrips(cost)) return null;
+  if (bounded) {
+    const sorted = bytes + n * plan.order.length * MEMORY_VALUE + keyBytes;
+    if (sorted > work || !charge.tryReserveDirect(2 * sorted - bytes - original)) return null;
+    charge.release(sorted);
+  }
+  meter.charge(cost);
+  return { slots, kept: plan.having ? kept : null };
 }

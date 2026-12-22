@@ -66,8 +66,8 @@ export class TextSlot implements Span {
   }
 }
 
-export function winnerText(w: Winner): string {
-  return decoder.decode(w.bytes);
+export function winnerText(bytes: Uint8Array): string {
+  return decoder.decode(bytes);
 }
 
 export function chargeText(work: BatchWork, x: number, y: number) {

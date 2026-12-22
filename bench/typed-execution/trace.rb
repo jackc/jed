@@ -27,7 +27,8 @@ module TypedTrace
       end
       { "full_scan_relation_chain" => [100_000, 0], "full_scan_chainpipe_group" => [83_986, 192],
         "full_scan_chainpipe_materialized" => [38_000, 192], "full_scan_textmm_chain" => [91_776, 96],
-        "control_totals_pipeline" => [100_000, 0] }.each do |name, (n, go_pushes)|
+        "control_totals_pipeline" => [100_000, 0], "control_ghaving_cte" => [100_000, 0],
+        "decimal_rank" => [100_000, 0], "text_rank" => [100_000, 0] }.each do |name, (n, go_pushes)|
         counts = results.fetch(name)
         pushes = lang == "go" ? go_pushes : 0
         if lang != "go" && name != "full_scan_relation_chain"
@@ -36,7 +37,7 @@ module TypedTrace
         end
         abort "#{lang} #{name}: unexpected conversion #{counts}" unless
           Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")) == pushes
-        if name == "full_scan_chainpipe_materialized"
+        if %w[full_scan_chainpipe_materialized control_ghaving_cte].include?(name)
           next if lang == "go"
           abort "#{lang} #{name}: expected one producer and reader" unless
             Integer(counts.fetch("owned_rows")) == n && Integer(counts.fetch("reader_rows")) == n

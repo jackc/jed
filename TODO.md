@@ -652,6 +652,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     with exact arithmetic projections and shared grouped SUM and AVG.
   - [x] [Resident group output in Rust and TypeScript](spec/design/go-typed-execution.md#resident-group-output-in-rust-and-typescript-inline-chains)
     with typed finalization, stable position ordering and lazy LIMIT windows.
+  - [x] [HAVING and computed keys in Rust and TypeScript](spec/design/go-typed-execution.md#having-and-computed-keys-in-rust-and-typescript-inline-chains)
+    over finalized group columns with ordered evaluation and spill handoff.
 
 ---
 

@@ -5171,6 +5171,28 @@ logical rows, appended expressions and key copies, even when represented
 by positions. Retain the output charge through emission. Without a sort,
 retain just the group rows. An eager sort only retains the group rows and
 appended expressions. Charge variable-width keys on all input groups.
-Use the ordinary stages for HAVING, computed keys, collation, a potential
-spill, a failed admission or a key charge that could reach a ceiling.
-Decide before publishing charges or evaluating any projection.
+Use the ordinary stages for collation, a potential spill, a failed
+admission or a key charge that could reach a ceiling.
+
+### HAVING and computed keys in Rust and TypeScript inline chains
+
+Apply [resident output accounting](#resident-group-output-with-a-live-query-memory-account)
+to the finalized columns. Evaluate HAVING in group creation order, then
+compute order expressions for surviving positions in that order, left to
+right within each position. Even LIMIT 0 owes both stages. Reuse scratch
+slots for the referenced columns of each stage and the ordinary scalar
+evaluator for SQL semantics. Store computed integer, exact decimal and
+text keys in typed columns. Preserve original ordinals on ties.
+
+The bounded HAVING peak includes the input spool and the survivor spool.
+Check the complete input against work memory even if few groups survive.
+Count every appended expression and sort-key copy over survivors, including
+variable payloads. Check growth as keys are computed. The eager peak is
+the larger of the original rows and the extended survivors. Keep the
+result charge through cursor emission.
+
+Only speculate on discardable expressions without nested execution or
+host calls. On a declined attempt restore the meter and give the intact
+finalized groups to ordinary HAVING and sorting. This preserves spill and
+error precedence without rescanning inputs or repeating finalization.
+Cancellation propagates immediately. Projection remains lazy.

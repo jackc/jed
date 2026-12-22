@@ -7422,7 +7422,7 @@ end
 def gen_leaf_pipeline_group(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
              query.limit query.offset query.limit_short_circuit query.aggregates query.group_by
-             query.group_by_expr query.order_by_expr query.order_by_keys expr.case expr.text_concat
+             query.group_by_expr query.order_by_expr query.order_by_keys query.having expr.case expr.text_concat
              types.decimal expr.decimal_arithmetic]
   out, rows, str = seed_leaf_projections(seed, "grouped inline scan", extra)
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
@@ -7500,11 +7500,17 @@ def gen_leaf_pipeline_group(seed)
   window = expected.each_slice(4).sort_by do |key, sum, _, count|
     [-count.to_i, sum.to_i, key.to_i]
   end.drop(5).take(7).flatten
+  # Keep only nonempty positive groups, then add the count to the
+  # exact decimal total. The CASE barrier drives ordinary group output.
+  ranked = expected.each_slice(4).select { |_, sum,| sum.to_i.positive? }
+                   .sort_by { |key, sum, _, count| [-(sum.to_i + count.to_i), key.to_i] }
+                   .drop(2).take(4).flatten
   [test, control].each do |condition|
     body = "SELECT id%37 AS k,price*qty AS x FROM prices WHERE #{condition} ORDER BY id DESC LIMIT 623 OFFSET 7"
     fold = "SELECT k,sum(x),avg(x),count(x) FROM (#{body}) d GROUP BY k"
     q(out, "IDDI", "#{fold} ORDER BY k", expected)
     q(out, "IDDI", "#{fold} ORDER BY count(x) DESC,sum(x),k LIMIT 7 OFFSET 5", window)
+    q(out, "IDDI", "#{fold} HAVING sum(x)>0 ORDER BY sum(x)+count(x) DESC,k LIMIT 4 OFFSET 2", ranked)
   end
   out.join("\n") + "\n"
 end

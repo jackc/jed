@@ -35883,7 +35883,7 @@ export class Engine {
       return null;
     }
     if (grouped) {
-      const window = yield* groupWindow(plan, groups, work, meter);
+      const window = yield* groupWindow(plan, groups, work, env, meter);
       if (window) return window;
     }
     const rows: Row[] = [];

@@ -21,6 +21,38 @@ impl Column {
         }
     }
 
+    fn read(&self, i: usize) -> Value {
+        match self {
+            Self::Integer(v) => v[i].map_or(Value::Null, Value::Int),
+            Self::Text(v) => v[i].clone().map_or(Value::Null, Value::Text),
+            Self::Numeric(v) => v[i].clone().map_or(Value::Null, Value::Decimal),
+        }
+    }
+
+    fn payload_at(&self, i: usize) -> i64 {
+        match self {
+            Self::Integer(_) => 0,
+            Self::Text(v) => v[i].as_ref().map_or(0, |s| s.len() as i64),
+            Self::Numeric(v) => v[i]
+                .as_ref()
+                .map_or(0, |d| d.codec_group_count() as i64 * MEMORY_DECIMAL_GROUP),
+        }
+    }
+
+    fn compact(&mut self, kept: &[usize]) {
+        fn move_kept<T>(v: &mut Vec<T>, kept: &[usize]) {
+            for (to, &from) in kept.iter().enumerate() {
+                v.swap(to, from);
+            }
+            v.truncate(kept.len());
+        }
+        match self {
+            Self::Integer(v) => move_kept(v, kept),
+            Self::Text(v) => move_kept(v, kept),
+            Self::Numeric(v) => move_kept(v, kept),
+        }
+    }
+
     fn payload(&self) -> i64 {
         match self {
             Self::Integer(_) => 0,
@@ -115,7 +147,7 @@ pub(super) fn finish(
         }
     }
     if width != 0
-        && let Some((positions, charge)) = window(&cols, n, plan, work, meter)?
+        && let Some((positions, charge)) = window(&mut cols, n, plan, work, env, meter)?
     {
         let remaining = positions.len();
         let rows = positions.into_iter().map(move |i| take_row(&mut cols, i));
@@ -142,60 +174,247 @@ pub(super) fn finish(
 
 type Window = (Vec<usize>, crate::cost::StateCharge);
 
+// Bind only the slots read by this phase. A subquery could change the
+// account or populate an init slot which a meter rewind cannot undo.
+fn inputs<'a>(exprs: impl Iterator<Item = &'a RExpr>, width: usize) -> Option<Vec<usize>> {
+    fn visit(e: &RExpr, used: &mut [bool]) -> bool {
+        match e {
+            RExpr::InitPlan { .. } | RExpr::Subquery { .. } | RExpr::InValues { .. } => false,
+            RExpr::Column(c) => {
+                used[*c] = true;
+                true
+            }
+            _ => estimator_expression_children(e)
+                .into_iter()
+                .all(|e| visit(e, used)),
+        }
+    }
+    let mut used = vec![false; width];
+    for e in exprs {
+        if !discard_safe(e)
+            || rexpr_calls_host_callback(e)
+            || rexpr_calls_host_def(e)
+            || !visit(e, &mut used)
+        {
+            return None;
+        }
+    }
+    Some((0..width).filter(|&i| used[i]).collect())
+}
+
+// A key has a single layout. The first non-NULL value determines storage,
+// including any leading NULLs. Leave other layouts to the ordinary sorter.
+fn append_key(col: &mut Option<Column>, i: usize, v: Value) -> bool {
+    match v {
+        Value::Null => match col {
+            None => {}
+            Some(Column::Integer(v)) => v.push(None),
+            Some(Column::Text(v)) => v.push(None),
+            Some(Column::Numeric(v)) => v.push(None),
+        },
+        Value::Int(n) => {
+            let Column::Integer(v) = col.get_or_insert_with(|| Column::Integer(vec![None; i]))
+            else {
+                return false;
+            };
+            v.push(Some(n));
+        }
+        Value::Text(s) => {
+            let Column::Text(v) = col.get_or_insert_with(|| Column::Text(vec![None; i])) else {
+                return false;
+            };
+            v.push(Some(s));
+        }
+        Value::Decimal(d) => {
+            let Column::Numeric(v) = col.get_or_insert_with(|| Column::Numeric(vec![None; i]))
+            else {
+                return false;
+            };
+            v.push(Some(d));
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn window(
-    cols: &[Column],
+    cols: &mut [Column],
     n: usize,
     plan: &SelectPlan,
     work: Option<i64>,
+    env: &EvalEnv,
     meter: &mut Meter,
 ) -> Result<Option<Window>> {
-    if plan.having.is_some() || plan.order.iter().any(|k| k.collation.is_some()) {
+    if plan.order.iter().any(|k| k.collation.is_some()) {
         return Ok(None);
     }
-    // A bare aggregate reference may occupy an appended expression slot.
-    // Count each logical copy even though the sort reuses its column.
-    let mut slots: Vec<_> = (0..cols.len()).collect();
-    for expr in &plan.order_exprs {
-        let RExpr::Column(c) = expr else {
-            return Ok(None);
-        };
-        slots.push(*c);
+    let mark = meter.mark();
+    match attempt(cols, n, plan, work, env, meter) {
+        Ok(Some(window)) => Ok(Some(window)),
+        Err(e) if e.state == SqlState::QueryCanceled => Err(e),
+        _ => {
+            meter.rewind(mark);
+            Ok(None)
+        }
     }
-    let payload: Vec<_> = cols.iter().map(Column::payload).collect();
-    let mut bytes = n as i64 * (MEMORY_ROW + slots.len() as i64 * MEMORY_VALUE)
-        + slots.iter().map(|&c| payload[c]).sum::<i64>();
+}
+
+fn attempt(
+    cols: &mut [Column],
+    n: usize,
+    plan: &SelectPlan,
+    work: Option<i64>,
+    env: &EvalEnv,
+    meter: &mut Meter,
+) -> Result<Option<Window>> {
+    let Some(filter) = inputs(plan.having.iter(), cols.len()) else {
+        return Ok(None);
+    };
+    let computed = plan
+        .order_exprs
+        .iter()
+        .filter(|e| !matches!(e, RExpr::Column(_)))
+        .collect::<Vec<_>>();
+    let Some(order) = inputs(computed.iter().copied(), cols.len()) else {
+        return Ok(None);
+    };
+    let mut scratch = vec![Value::Null; cols.len()];
+    let mut payload: Vec<_> = cols.iter().map(Column::payload).collect();
+    let base = MEMORY_ROW + cols.len() as i64 * MEMORY_VALUE;
+    let input = base * n as i64 + payload.iter().sum::<i64>();
+    let mut charge = meter.state_charge();
+    if work.is_some_and(|w| input > w) || !charge.try_reserve_direct(input) {
+        return Ok(None);
+    }
+
+    let mut kept = Vec::new();
+    let mut bytes = input;
+    if let Some(h) = &plan.having {
+        payload.fill(0);
+        bytes = 0;
+        for i in 0..n {
+            meter.poll()?;
+            for &c in &filter {
+                scratch[c] = cols[c].read(i);
+            }
+            if !h.eval_filter(&scratch, env, meter)? {
+                continue;
+            }
+            let mut size = base;
+            for (col, total) in cols.iter().zip(&mut payload) {
+                let b = col.payload_at(i);
+                *total += b;
+                size += b;
+            }
+            if work.is_some() && !charge.try_reserve_direct(size) {
+                return Ok(None);
+            }
+            bytes += size;
+            kept.push(i);
+        }
+        charge.release(if work.is_some() { input } else { input - bytes });
+    }
+    let count = if plan.having.is_some() { kept.len() } else { n };
+
+    // Keep input columns intact until all computed keys and reservations
+    // succeed. Only the temporary key columns use compact indices so far.
+    let original = bytes;
+    let mut slots: Vec<_> = (0..cols.len()).collect();
+    let mut keys = Vec::new();
+    for e in &plan.order_exprs {
+        if let RExpr::Column(c) = e {
+            slots.push(*c);
+            bytes += count as i64 * MEMORY_VALUE + payload[*c];
+        } else {
+            slots.push(cols.len() + keys.len());
+            keys.push(None);
+            payload.push(0);
+        }
+    }
+    let bounded_sort = work.is_some() && !plan.order.is_empty();
+    let overlap = if bounded_sort { original } else { 0 };
+    if work.is_some_and(|w| bytes > w) || !charge.try_reserve_direct(bytes - original + overlap) {
+        return Ok(None);
+    }
+    if !computed.is_empty() {
+        for pos in 0..count {
+            meter.poll()?;
+            let i = if plan.having.is_some() {
+                kept[pos]
+            } else {
+                pos
+            };
+            for &c in &order {
+                scratch[c] = cols[c].read(i);
+            }
+            for (j, expr) in computed.iter().enumerate() {
+                let v = expr.eval(&scratch, env, meter)?;
+                let size = crate::memsize::value_bytes(&v);
+                bytes += size;
+                if work.is_some_and(|w| bytes > w)
+                    || !charge.try_reserve_direct(size)
+                    || !append_key(&mut keys[j], pos, v)
+                {
+                    return Ok(None);
+                }
+                payload[cols.len() + j] += size - MEMORY_VALUE;
+            }
+        }
+    }
     let mut cost = 0;
+    let mut copies = 0;
     for key in &plan.order {
         let size = payload[slots[key.col]];
         cost += COSTS.sort_key * size;
-        if work.is_some() {
-            bytes += n as i64 * MEMORY_VALUE + size;
+        copies += count as i64 * MEMORY_VALUE + size;
+    }
+    if meter.pending_trips(cost) {
+        return Ok(None);
+    }
+    if bounded_sort {
+        // Move from survivors + decorated rows to sorter + sorted output.
+        let sorted = bytes + copies;
+        if work.is_some_and(|w| sorted > w)
+            || !charge.try_reserve_direct(2 * sorted - bytes - original)
+        {
+            return Ok(None);
+        }
+        charge.release(sorted);
+    }
+    meter.charge(cost);
+    if plan.having.is_some() && count < n {
+        for col in cols.iter_mut() {
+            col.compact(&kept);
         }
     }
-    if work.is_some_and(|limit| bytes > limit) || meter.pending_trips(cost) {
-        return Ok(None);
-    }
-    // The full in-memory sorter and sorted output coexist. If either could
-    // spill, leave both the key charges and admission to blocking_order.
-    let overlap = if work.is_some() && !plan.order.is_empty() {
-        bytes
-    } else {
-        0
-    };
-    let mut charge = meter.state_charge();
-    if !charge.try_reserve_direct(bytes + overlap) {
-        return Ok(None);
-    }
-    charge.release(overlap);
-    meter.charge(cost);
+    let positions = ordered_positions(cols, &keys, &slots, count, plan);
+    meter.poll()?;
+    Ok(Some((positions, charge)))
+}
+
+// After compaction, direct and computed slots have the same ordinals.
+fn ordered_positions(
+    cols: &[Column],
+    keys: &[Option<Column>],
+    slots: &[usize],
+    n: usize,
+    plan: &SelectPlan,
+) -> Vec<usize> {
     let start = plan.offset.unwrap_or(0).min(n as i64) as usize;
     let end = start + plan.limit.unwrap_or(i64::MAX).min((n - start) as i64) as usize;
-    let positions = if plan.order.is_empty() || start == end {
+    if plan.order.is_empty() || start == end {
         (start..end).collect()
     } else {
         let cmp = |a: usize, b: usize| {
             for key in &plan.order {
-                let order = cols[slots[key.col]].compare(a, b, key);
+                let slot = slots[key.col];
+                let order = if slot < cols.len() {
+                    cols[slot].compare(a, b, key)
+                } else if let Some(col) = &keys[slot - cols.len()] {
+                    col.compare(a, b, key)
+                } else {
+                    Ordering::Equal
+                };
                 if !order.is_eq() {
                     return order;
                 }
@@ -215,7 +434,5 @@ fn window(
         }
         positions.sort_unstable_by(|&a, &b| cmp(a, b));
         positions
-    };
-    meter.poll()?;
-    Ok(Some((positions, charge)))
+    }
 }

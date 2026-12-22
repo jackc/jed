@@ -72,10 +72,10 @@ command as `$run` below.
 mise run bench:typed-executor --check
 mise run bench:typed-executor
 mise run bench:typed-executor --trace "$run"
-mise run bench:diff "$run" bench/typed-execution/results/2026-12-22
+mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-having/before
 ```
 
-The Go setup worker creates one file from three existing 100,000-row
+The Go setup worker creates one file from four existing 100,000-row
 corpus fixtures. All workers open that file with a 64 MiB page cache.
 The driver checks that its bytes stay unchanged. Five rounds rotate the
 order of fresh Rust release, Node TypeScript and pure Go processes.
@@ -105,7 +105,9 @@ row reconstructions. The materialized variant checks that one typed
 reader consumes all 38,000 retained rows in Rust and TypeScript.
 Rust and TypeScript must emit the grouped chains without spool pushes
 and box exactly the output window, including only ten rows for decimal
-totals. The smaller Go integer and text groupings use 192 and 96 spool
+totals. The HAVING cases add a materialized integer CTE, an inline decimal
+rank and an inline text rank. All three must build just ten group rows
+per port and avoid spooling. The smaller Go integer and text groupings use 192 and 96 spool
 pushes respectively. A dash marks a counter without a probe. Session
 cost deltas must match across cores and equal cursor costs. Traces
 exclude open and preparation. They measure specific operations, so zero
