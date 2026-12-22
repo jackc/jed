@@ -4110,7 +4110,8 @@ end
 
 LANE_KEY_HAVING_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                          query.where_eq query.aggregates query.aggregate_filter query.group_by
-                         query.group_by_expr query.having query.order_by query.limit expr.arithmetic
+                         query.group_by_expr query.having query.order_by query.limit query.offset
+                         query.order_by_expr query.order_by_keys expr.arithmetic
                          error.overflow_trap types.i32].freeze
 
 def gen_lane_key_having(seed)
@@ -4167,6 +4168,13 @@ def gen_lane_key_having(seed)
   exp = order.call(kept, false).flat_map { |k| [str.call(k), g[k].size.to_s, str.call(sum.call(g[k].map { |r| r[1] }))] }
   pair.call("a bare column key HAVING sum(a) > #{s}", "III",
             "SELECT v, count(*), sum(a) FROM t GROUP BY v HAVING sum(a) > #{s} ORDER BY v", exp)
+
+  ranked = exp.each_slice(3).sort_by do |k, count, total|
+    [-(total.to_i + count.to_i), k == "NULL" ? 1 : 0, k.to_i]
+  end
+  pair.call("rank surviving groups before offset", "III",
+            "SELECT v, count(*), sum(a) FROM t GROUP BY v HAVING sum(a) > #{s} ORDER BY sum(a)+count(*) DESC,v LIMIT 4 OFFSET 2",
+            ranked.drop(2).take(4).flatten)
 
   w = rng.rand(-10..10)
   surv = rows.select { |r| r[2] && r[2] > w }

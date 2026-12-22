@@ -2,6 +2,7 @@
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 mod chain;
+pub(crate) use chain::GroupOutput;
 mod fixed;
 mod owned;
 mod predicate;
@@ -325,7 +326,9 @@ impl Pipeline {
             if let Some(profile) = env.exec.explain_actual.borrow_mut().as_mut() {
                 self.record(plan, profile);
             }
-            return env.exec.emit_lane_groups(plan, table.finish()?, env, meter);
+            return env
+                .exec
+                .emit_lane_groups(plan, table.finish(meter)?, env, meter);
         }
         let mut charge = meter.state_charge();
         if charge.active() {

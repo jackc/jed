@@ -3,6 +3,7 @@ mod output;
 use super::predicate::{Test, compare_charge};
 use super::*;
 use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
+pub(crate) use output::GroupOutput;
 use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Clone, Copy)]

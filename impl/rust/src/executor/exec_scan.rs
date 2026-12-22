@@ -3203,14 +3203,17 @@ impl Engine {
                         meter,
                     )?]
                 } else {
-                    group_by_lane_key(
+                    let output = group_by_lane_key(
                         plan,
                         &src,
                         survivors.len(),
                         &self.session.time_zone,
                         env,
                         meter,
-                    )?
+                    )?;
+                    output.admit_overlap(meter)?;
+                    meter.release_rows_masked(&survivors, mask);
+                    return output.emit(None, plan, env, meter);
                 };
                 for r in &srows {
                     meter.admit_row(r)?;
@@ -3231,6 +3234,7 @@ impl Engine {
         meter: &mut Meter,
     ) -> Result<Emitter> {
         match result {
+            LaneGroups::Columns(output, work) => output.emit(work, plan, env, meter),
             LaneGroups::Rows(srows) => {
                 // The fold's group table is operator state (memory.md §6.2); the group rows are a row buffer.
                 for r in &srows {
@@ -3238,9 +3242,8 @@ impl Engine {
                 }
                 self.order_aggregate_rows(plan, srows, env, meter)
             }
-            // A grouped fold on a spill-capable host: its groups are a spool, handed over or not —
-            // sorted by the bounded-spill lane's own `ORDER BY` stage and emitted under the
-            // LIMIT/OFFSET window exactly as that lane emits its own.
+            // A handed-over table or declined resident window uses the ordinary
+            // bounded HAVING, ORDER BY and LIMIT/OFFSET stages.
             LaneGroups::Spool(mut rows) => {
                 if plan.having.is_some() {
                     let kept = self.blocking_having(plan, rows, env, meter);
@@ -3326,8 +3329,8 @@ impl Engine {
     /// relation's bound once, evaluate any `WHERE` per record as a span filter ([`LaneFilter`] — atoms on
     /// the stored bytes, generic predicates over a reusable masked scratch row), and fold each
     /// survivor's touched columns straight into its accumulator — never a full-width row, and
-    /// `COUNT(col)` reads only nullness — returning the finalized synthetic rows (the whole-table grand
-    /// total or one per group). Returns `None` (declining to the caller's row path) when the store is
+    /// `COUNT(col)` reads only nullness. Resident groups leave as columns in first-appearance order.
+    /// Returns `None` (declining to the caller's row path) when the store is
     /// in-memory (its Decoded leaves share their rows zero-copy, so a lane gather would only add
     /// allocation), or when a needed column ordinal is out of range / unmasked (a safety net, never
     /// expected for an eligible plan). Cost-neutral by construction: same page_read (plus each admitted
@@ -3620,7 +3623,7 @@ impl Engine {
         meter.charge(COSTS.aggregate_accumulate * nsurv as i64 * plan.agg_specs.len() as i64);
 
         if let Some(table) = table {
-            return table.finish().map(Some);
+            return table.finish(meter).map(Some);
         }
         let row = whole
             .into_iter()
@@ -3751,37 +3754,22 @@ impl<'a> GroupTable<'a> {
 
         Ok(())
     }
-    pub(crate) fn finish(mut self) -> Result<LaneGroups> {
+    pub(crate) fn finish(mut self, meter: &Meter) -> Result<LaneGroups> {
         if let Some(spill) = self.spilled {
             return Ok(LaneGroups::Spool(
                 self.db.lane_group_finish(spill, &self.plan.agg_specs)?,
             ));
         }
-        let rows = self
-            .groups
-            .into_iter()
-            .map(|(mut keys, accs)| {
-                for a in accs {
-                    keys.push(a.finalize(None)?);
-                }
-                Ok(keys)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let output = pipeline::GroupOutput::finalize(self.groups, self.plan, meter)?;
         self.charge.release_all();
-        if self.bounded {
-            let mut spool = self.db.blocking_group_spool();
-            for row in rows {
-                spool.push(row)?;
-            }
-            return Ok(LaneGroups::Spool(spool));
-        }
-        Ok(LaneGroups::Rows(rows))
+        let work = self.bounded.then_some(self.db.session.work_mem as i64);
+        Ok(LaneGroups::Columns(output, work))
     }
 }
 
-/// What the columnar aggregate lane produced: its finalized synthetic rows — or, when a grouped fold
-/// outgrew `work_mem` and handed its group table over to the spill structures, a spool of them.
+/// Whole-table rows, resident grouped columns, or a handed-over spool.
 pub(crate) enum LaneGroups {
+    Columns(pipeline::GroupOutput, Option<i64>),
     Rows(Vec<Vec<Value>>),
     Spool(crate::spill_buffer::RowSpool),
 }

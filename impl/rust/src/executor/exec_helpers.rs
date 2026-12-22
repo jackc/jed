@@ -147,7 +147,7 @@ pub(crate) fn group_by_lane_key(
     zone: &crate::timezone::ZoneRef,
     env: &EvalEnv,
     meter: &mut Meter,
-) -> Result<Vec<Vec<Value>>> {
+) -> Result<pipeline::GroupOutput> {
     let specs = &plan.agg_specs;
     let key_cols = &plan.group_keys;
     let width = plan.rel_masks[0].len();
@@ -200,18 +200,9 @@ pub(crate) fn group_by_lane_key(
         }
     }
 
-    let out = groups
-        .into_iter()
-        .map(|(key, accs)| {
-            let mut srow = key;
-            for a in accs {
-                srow.push(a.finalize(None)?); // no host aggregate takes the columnar lane
-            }
-            Ok(srow)
-        })
-        .collect();
+    let out = pipeline::GroupOutput::finalize(groups, plan, meter)?;
     charge.release_all();
-    out
+    Ok(out)
 }
 
 /// A prepared statement's memoized scan plan (spec/design/api.md §2.4): the resolved [`SelectPlan`]

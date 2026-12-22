@@ -7,14 +7,62 @@ use crate::spill_buffer::SpoolReader;
 use std::cmp::Ordering;
 
 enum Column {
+    Null,
+    Boolean(Vec<Option<bool>>),
+    Single(Vec<Option<f32>>),
+    Double(Vec<Option<f64>>),
+    // An uncommon MIN/MAX layout must still reach ordinary emission.
+    Other(Vec<Value>),
     Integer(Vec<Option<i64>>),
     Text(Vec<Option<String>>),
     Numeric(Vec<Option<Decimal>>),
 }
 
 impl Column {
+    // Pick a representation on the first non-NULL value. A leading run
+    // of NULLs costs no storage until then. Never narrow a carried value.
+    fn push(&mut self, i: usize, value: Value) {
+        if matches!(self, Self::Null) {
+            *self = match &value {
+                Value::Null => return,
+                Value::Bool(_) => Self::Boolean(vec![None; i]),
+                Value::Float32(_) => Self::Single(vec![None; i]),
+                Value::Float64(_) => Self::Double(vec![None; i]),
+                Value::Int(_) => Self::Integer(vec![None; i]),
+                Value::Text(_) => Self::Text(vec![None; i]),
+                Value::Decimal(_) => Self::Numeric(vec![None; i]),
+                _ => Self::Other(vec![Value::Null; i]),
+            };
+        }
+        match (&mut *self, value) {
+            (Self::Boolean(v), Value::Bool(x)) => v.push(Some(x)),
+            (Self::Single(v), Value::Float32(x)) => v.push(Some(x)),
+            (Self::Double(v), Value::Float64(x)) => v.push(Some(x)),
+            (Self::Integer(v), Value::Int(x)) => v.push(Some(x)),
+            (Self::Text(v), Value::Text(x)) => v.push(Some(x)),
+            (Self::Numeric(v), Value::Decimal(x)) => v.push(Some(x)),
+            (Self::Boolean(v), Value::Null) => v.push(None),
+            (Self::Single(v), Value::Null) => v.push(None),
+            (Self::Double(v), Value::Null) => v.push(None),
+            (Self::Integer(v), Value::Null) => v.push(None),
+            (Self::Text(v), Value::Null) => v.push(None),
+            (Self::Numeric(v), Value::Null) => v.push(None),
+            (Self::Other(v), x) => v.push(x),
+            (_, x) => {
+                let mut v: Vec<_> = (0..i).map(|j| self.take(j)).collect();
+                v.push(x);
+                *self = Self::Other(v);
+            }
+        }
+    }
+
     fn take(&mut self, i: usize) -> Value {
         match self {
+            Self::Null => Value::Null,
+            Self::Boolean(v) => v[i].map_or(Value::Null, Value::Bool),
+            Self::Single(v) => v[i].map_or(Value::Null, Value::Float32),
+            Self::Double(v) => v[i].map_or(Value::Null, Value::Float64),
+            Self::Other(v) => std::mem::replace(&mut v[i], Value::Null),
             Self::Integer(v) => v[i].map_or(Value::Null, Value::Int),
             Self::Text(v) => v[i].take().map_or(Value::Null, Value::Text),
             Self::Numeric(v) => v[i].take().map_or(Value::Null, Value::Decimal),
@@ -23,6 +71,11 @@ impl Column {
 
     fn read(&self, i: usize) -> Value {
         match self {
+            Self::Null => Value::Null,
+            Self::Boolean(v) => v[i].map_or(Value::Null, Value::Bool),
+            Self::Single(v) => v[i].map_or(Value::Null, Value::Float32),
+            Self::Double(v) => v[i].map_or(Value::Null, Value::Float64),
+            Self::Other(v) => v[i].clone(),
             Self::Integer(v) => v[i].map_or(Value::Null, Value::Int),
             Self::Text(v) => v[i].clone().map_or(Value::Null, Value::Text),
             Self::Numeric(v) => v[i].clone().map_or(Value::Null, Value::Decimal),
@@ -31,7 +84,12 @@ impl Column {
 
     fn payload_at(&self, i: usize) -> i64 {
         match self {
-            Self::Integer(_) => 0,
+            Self::Null
+            | Self::Boolean(_)
+            | Self::Single(_)
+            | Self::Double(_)
+            | Self::Integer(_) => 0,
+            Self::Other(v) => crate::memsize::payload_bytes(&v[i]),
             Self::Text(v) => v[i].as_ref().map_or(0, |s| s.len() as i64),
             Self::Numeric(v) => v[i]
                 .as_ref()
@@ -47,6 +105,11 @@ impl Column {
             v.truncate(kept.len());
         }
         match self {
+            Self::Null => {}
+            Self::Boolean(v) => move_kept(v, kept),
+            Self::Single(v) => move_kept(v, kept),
+            Self::Double(v) => move_kept(v, kept),
+            Self::Other(v) => move_kept(v, kept),
             Self::Integer(v) => move_kept(v, kept),
             Self::Text(v) => move_kept(v, kept),
             Self::Numeric(v) => move_kept(v, kept),
@@ -55,7 +118,12 @@ impl Column {
 
     fn payload(&self) -> i64 {
         match self {
-            Self::Integer(_) => 0,
+            Self::Null
+            | Self::Boolean(_)
+            | Self::Single(_)
+            | Self::Double(_)
+            | Self::Integer(_) => 0,
+            Self::Other(v) => v.iter().map(crate::memsize::payload_bytes).sum(),
             Self::Text(v) => v.iter().flatten().map(|s| s.len() as i64).sum(),
             Self::Numeric(v) => v
                 .iter()
@@ -67,6 +135,15 @@ impl Column {
 
     fn compare(&self, a: usize, b: usize, key: &SortKey) -> Ordering {
         match self {
+            Self::Null => Ordering::Equal,
+            Self::Boolean(v) => compare(&v[a], &v[b], key, bool::cmp),
+            Self::Single(v) => compare(&v[a], &v[b], key, |x, y| {
+                crate::value::total_cmp_f32(*x, *y)
+            }),
+            Self::Double(v) => compare(&v[a], &v[b], key, |x, y| {
+                crate::value::total_cmp_f64(*x, *y)
+            }),
+            Self::Other(_) => unreachable!("ordinary emission"),
             Self::Integer(v) => compare(&v[a], &v[b], key, i64::cmp),
             Self::Text(v) => compare(&v[a], &v[b], key, String::cmp),
             Self::Numeric(v) => compare(&v[a], &v[b], key, Decimal::cmp_value),
@@ -146,30 +223,84 @@ pub(super) fn finish(
             }
         }
     }
-    if width != 0
-        && let Some((positions, charge)) = window(&mut cols, n, plan, work, env, meter)?
-    {
-        let remaining = positions.len();
-        let rows = positions.into_iter().map(move |i| take_row(&mut cols, i));
-        return Ok(Emitter::Spool {
-            rows: SpoolReader::positions(rows, charge),
-            remaining,
-            mode: EmitMode::Project,
-            charged: false,
-        });
-    }
-    let rows = (0..n).map(|i| take_row(&mut cols, i));
-    let result = if work.is_some() {
-        let mut spool = env.exec.blocking_group_spool();
-        for row in rows {
+    GroupOutput { cols, n }.emit(work, plan, env, meter)
+}
+
+pub(crate) struct GroupOutput {
+    cols: Vec<Column>,
+    n: usize,
+}
+
+impl GroupOutput {
+    pub(crate) fn finalize(
+        groups: Vec<(Row, Vec<Acc>)>,
+        plan: &SelectPlan,
+        meter: &Meter,
+    ) -> Result<Self> {
+        let n = groups.len();
+        let width = plan.group_keys.len();
+        let mut cols: Vec<_> = (0..width + plan.agg_specs.len())
+            .map(|_| Column::Null)
+            .collect();
+        for (i, (keys, accs)) in groups.into_iter().enumerate() {
             meter.poll()?;
-            spool.push(row)?;
+            for (col, key) in cols.iter_mut().zip(keys) {
+                col.push(i, key);
+            }
+            for (col, acc) in cols[width..].iter_mut().zip(accs) {
+                col.push(i, acc.finalize(None)?);
+            }
         }
-        exec_scan::LaneGroups::Spool(spool)
-    } else {
-        exec_scan::LaneGroups::Rows(rows.collect())
-    };
-    env.exec.emit_lane_groups(plan, result, env, meter)
+        Ok(Self { cols, n })
+    }
+
+    // The memory store holds its scan rows through group admission.
+    // Record that overlap before the common window takes ownership.
+    pub(crate) fn admit_overlap(&self, meter: &mut Meter) -> Result<()> {
+        if meter.query_memory_active() {
+            let bytes = self.n as i64 * (MEMORY_ROW + self.cols.len() as i64 * MEMORY_VALUE)
+                + self.cols.iter().map(Column::payload).sum::<i64>();
+            meter.reserve_query(bytes)?;
+            meter.release_query(bytes);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit(
+        self,
+        work: Option<i64>,
+        plan: &SelectPlan,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Emitter> {
+        let Self { mut cols, n } = self;
+        if !plan.group_keys.is_empty()
+            && !cols.iter().any(|c| matches!(c, Column::Other(_)))
+            && env.exec.explain_actual.borrow().is_none()
+            && let Some((positions, charge)) = window(&mut cols, n, plan, work, env, meter)?
+        {
+            let remaining = positions.len();
+            let rows = positions.into_iter().map(move |i| take_row(&mut cols, i));
+            return Ok(Emitter::Spool {
+                rows: SpoolReader::positions(rows, charge),
+                remaining,
+                mode: EmitMode::Project,
+                charged: false,
+            });
+        }
+        let rows = (0..n).map(|i| take_row(&mut cols, i));
+        let result = if work.is_some() {
+            let mut spool = env.exec.blocking_group_spool();
+            for row in rows {
+                meter.poll()?;
+                spool.push(row)?;
+            }
+            exec_scan::LaneGroups::Spool(spool)
+        } else {
+            exec_scan::LaneGroups::Rows(rows.collect())
+        };
+        env.exec.emit_lane_groups(plan, result, env, meter)
+    }
 }
 
 type Window = (Vec<usize>, crate::cost::StateCharge);
@@ -203,41 +334,6 @@ fn inputs<'a>(exprs: impl ExactSizeIterator<Item = &'a RExpr>, width: usize) -> 
         }
     }
     Some((0..width).filter(|&i| used[i]).collect())
-}
-
-// A key has a single layout. The first non-NULL value determines storage,
-// including any leading NULLs. Leave other layouts to the ordinary sorter.
-fn append_key(col: &mut Option<Column>, i: usize, v: Value) -> bool {
-    match v {
-        Value::Null => match col {
-            None => {}
-            Some(Column::Integer(v)) => v.push(None),
-            Some(Column::Text(v)) => v.push(None),
-            Some(Column::Numeric(v)) => v.push(None),
-        },
-        Value::Int(n) => {
-            let Column::Integer(v) = col.get_or_insert_with(|| Column::Integer(vec![None; i]))
-            else {
-                return false;
-            };
-            v.push(Some(n));
-        }
-        Value::Text(s) => {
-            let Column::Text(v) = col.get_or_insert_with(|| Column::Text(vec![None; i])) else {
-                return false;
-            };
-            v.push(Some(s));
-        }
-        Value::Decimal(d) => {
-            let Column::Numeric(v) = col.get_or_insert_with(|| Column::Numeric(vec![None; i]))
-            else {
-                return false;
-            };
-            v.push(Some(d));
-        }
-        _ => return false,
-    }
-    true
 }
 
 fn window(
@@ -334,7 +430,7 @@ fn attempt(
             bytes += count as i64 * MEMORY_VALUE + payload[*c];
         } else {
             slots.push(cols.len() + keys.len());
-            keys.push(None);
+            keys.push(Column::Null);
             payload.push(0);
         }
     }
@@ -358,10 +454,11 @@ fn attempt(
                 let v = expr.eval(&scratch, env, meter)?;
                 let size = crate::memsize::value_bytes(&v);
                 bytes += size;
-                if work.is_some_and(|w| bytes > w)
-                    || !charge.try_reserve_direct(size)
-                    || !append_key(&mut keys[j], pos, v)
-                {
+                if work.is_some_and(|w| bytes > w) || !charge.try_reserve_direct(size) {
+                    return Ok(None);
+                }
+                keys[j].push(pos, v);
+                if matches!(keys[j], Column::Other(_)) {
                     return Ok(None);
                 }
                 payload[cols.len() + j] += size - MEMORY_VALUE;
@@ -402,7 +499,7 @@ fn attempt(
 // After compaction, direct and computed slots have the same ordinals.
 fn ordered_positions(
     cols: &[Column],
-    keys: &[Option<Column>],
+    keys: &[Column],
     slots: &[usize],
     n: usize,
     plan: &SelectPlan,
@@ -422,9 +519,9 @@ fn ordered_positions(
                 let col = if slot < cols.len() {
                     &cols[slot]
                 } else {
-                    keys[slot - cols.len()].as_ref()?
+                    &keys[slot - cols.len()]
                 };
-                Some((col, key))
+                (!matches!(col, Column::Null)).then_some((col, key))
             })
             .collect();
         let cmp = |a: usize, b: usize| {

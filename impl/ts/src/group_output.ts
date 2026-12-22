@@ -6,6 +6,8 @@ import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ROW, MEMORY_VALUE } from "./costs.t
 import type { Decimal } from "./decimal.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import {
+  type Acc,
+  finalizeAcc,
   type Emitter,
   type OrderSlot,
   type SelectPlan,
@@ -22,12 +24,28 @@ import { winnerText } from "./pipeline_text.ts";
 import { compareBytes } from "./pmap.ts";
 import type { Row } from "./storage.ts";
 import type { GroupState } from "./typed_chain.ts";
-import { type Value, decimalValue, intValue, nullValue, textValue } from "./value.ts";
+import { payloadBytes, utf8Length } from "./memsize.ts";
+import {
+  type Value,
+  boolValue,
+  float32Value,
+  float64Value,
+  floatTotalCmp,
+  decimalValue,
+  intValue,
+  nullValue,
+  textValue,
+} from "./value.ts";
 
 type Column = {
   payload: number;
 } & (
   | { kind: "integer"; values: Float64Array }
+  | { kind: "wide"; values: bigint[] }
+  | { kind: "bool"; values: boolean[] }
+  | { kind: "f32" | "f64"; values: number[] }
+  | { kind: "other"; values: Value[] }
+  | { kind: "string"; values: string[]; encoded: Uint8Array[] }
   | { kind: "text"; values: (Uint8Array | undefined)[] }
   | { kind: "numeric"; values: (Decimal | null)[] }
 );
@@ -41,7 +59,9 @@ export function* finalizeGroups(
   const length = groups.size;
   const width = plan.groupKeys.length;
   const keys = new Float64Array(width ? length : 0);
-  const columns: Column[] = width ? [{ kind: "integer", values: keys, payload: 0 }] : [];
+  const columns: Extract<Column, { kind: "integer" | "numeric" | "text" }>[] = width
+    ? [{ kind: "integer", values: keys, payload: 0 }]
+    : [];
   for (const [a, spec] of plan.aggSpecs.entries()) {
     if (text[a]) columns.push({ kind: "text", values: [], payload: 0 });
     else if (spec.plan === "sumDecimal" || spec.plan === "avg")
@@ -80,29 +100,68 @@ function read(col: Column, i: number): Value {
     const w = col.values[i];
     return w ? textValue(winnerText(w)) : nullValue();
   }
-  const d = col.values[i];
-  return d ? decimalValue(d) : nullValue();
+  const x = col.values[i];
+  if (x == null) return nullValue();
+  switch (col.kind) {
+    case "numeric":
+      return decimalValue(col.values[i]!);
+    case "wide":
+      return intValue(col.values[i]!);
+    case "string":
+      return textValue(col.values[i]!);
+    case "bool":
+      return boolValue(col.values[i]!);
+    case "f32":
+      return float32Value(col.values[i]!);
+    case "f64":
+      return float64Value(col.values[i]!);
+    case "other":
+      return col.values[i]!;
+  }
 }
 
 export function groupRow(groups: GroupOutput, i: number): Row {
   return groups.columns.map((col) => read(col, i));
 }
 
-// Computed integer keys can exceed the exact range of a Number.
-type SortColumn = Column | { kind: "wide"; values: (bigint | null)[]; payload: number };
-
-function compare(col: SortColumn, key: OrderSlot, i: number, j: number) {
+function compare(col: Column, key: OrderSlot, i: number, j: number) {
   const a = col.values[i],
     b = col.values[j];
-  const x = a == null || a === NULL_INTEGER,
-    y = b == null || b === NULL_INTEGER;
+  // Positive infinity is a NULL marker only in safe integer vectors.
+  const x = a == null || (col.kind === "integer" && a === NULL_INTEGER),
+    y = b == null || (col.kind === "integer" && b === NULL_INTEGER);
   if (x || y) return x === y ? 0 : x === key.nullsFirst ? -1 : 1;
   let d: number;
-  if (col.kind === "integer") d = col.values[i]! - col.values[j]!;
-  else if (col.kind === "text") d = compareBytes(col.values[i]!, col.values[j]!);
-  else if (col.kind === "wide")
-    d = col.values[i]! < col.values[j]! ? -1 : col.values[i]! > col.values[j]! ? 1 : 0;
-  else d = col.values[i]!.cmpValue(col.values[j]!);
+  switch (col.kind) {
+    case "integer":
+      d = col.values[i]! - col.values[j]!;
+      break;
+    case "text":
+      d = compareBytes(col.values[i]!, col.values[j]!);
+      break;
+    case "string":
+      // A direct fold already owns strings. Encode a value only when
+      // comparison reaches this key, then reuse its bytes across ties.
+      col.encoded[i] ??= encoder.encode(col.values[i]!);
+      col.encoded[j] ??= encoder.encode(col.values[j]!);
+      d = compareBytes(col.encoded[i]!, col.encoded[j]!);
+      break;
+    case "wide":
+      d = col.values[i]! < col.values[j]! ? -1 : col.values[i]! > col.values[j]! ? 1 : 0;
+      break;
+    case "numeric":
+      d = col.values[i]!.cmpValue(col.values[j]!);
+      break;
+    case "bool":
+      d = Number(col.values[i]) - Number(col.values[j]);
+      break;
+    case "f32":
+    case "f64":
+      d = floatTotalCmp(col.values[i]!, col.values[j]!);
+      break;
+    case "other":
+      throw new Error("ordinary group ordering required");
+  }
   return key.descending ? -d : d;
 }
 
@@ -154,6 +213,7 @@ function inputs(exprs: RExpr[]): number[] | null {
 }
 
 function payloadAt(col: Column, i: number) {
+  if (col.kind === "string") return utf8Length(col.values[i] ?? "");
   if (col.kind === "text") return col.values[i]?.length ?? 0;
   if (col.kind === "numeric") return (col.values[i]?.limbs.length ?? 0) * MEMORY_DECIMAL_GROUP;
   return 0;
@@ -162,8 +222,8 @@ function payloadAt(col: Column, i: number) {
 const encoder = new TextEncoder();
 
 // The first non-NULL value chooses storage. Absent positions are NULL.
-function appendKey(
-  cols: (SortColumn | undefined)[],
+function appendValue(
+  cols: (Column | undefined)[],
   index: number,
   i: number,
   v: Value,
@@ -191,7 +251,77 @@ function appendKey(
     col.values[i] = bytes;
     return bytes.length;
   }
+  if (v.kind === "bool") {
+    cols[index] ??= { kind: "bool", values: [], payload: 0 };
+    const col = cols[index];
+    if (col.kind !== "bool") return null;
+    col.values[i] = v.value;
+    return 0;
+  }
+  if (v.kind === "f32" || v.kind === "f64") {
+    cols[index] ??= { kind: v.kind, values: [], payload: 0 };
+    const col = cols[index];
+    if (col.kind !== v.kind) return null;
+    col.values[i] = v.value;
+    return 0;
+  }
   return null;
+}
+
+// Folded base scans supply full-width values. Keep the ordinary finalizer
+// for each slot, including its scale, overflow and error ordering.
+export function* finalizeLaneGroups(
+  groups: { keys: Row; accs: Acc[] }[],
+  width: number,
+  meter: Meter | null,
+): Steps<GroupOutput> {
+  const columns: (Column | undefined)[] = new Array(width);
+  function append(c: number, i: number, v: Value) {
+    if (v.kind === "text") {
+      columns[c] ??= { kind: "string", values: [], encoded: [], payload: 0 };
+      const col = columns[c];
+      if (col.kind === "string") {
+        col.values[i] = v.text;
+        col.payload += utf8Length(v.text);
+        return;
+      }
+    }
+    const bytes = appendValue(columns, c, i, v);
+    if (bytes !== null) {
+      if (bytes) columns[c]!.payload += bytes;
+      return;
+    }
+    // Preserve unsupported layouts for ordinary emission.
+    const old = columns[c];
+    if (old?.kind !== "other") {
+      const values = old ? Array.from({ length: i }, (_, j) => read(old, j)) : [];
+      columns[c] = { kind: "other", values, payload: old?.payload ?? 0 };
+    }
+    const col = columns[c]!;
+    if (col.kind === "other") {
+      col.values[i] = v;
+      col.payload += payloadBytes(v);
+    }
+  }
+  for (let i = 0; i < groups.length; i++) {
+    if (shouldCooperate()) yield COOPERATE;
+    if ((i & 255) === 0) cancellationCheckpoint();
+    const { keys, accs } = groups[i]!;
+    let c = 0;
+    for (const key of keys) append(c++, i, key);
+    for (const a of accs) append(c++, i, finalizeAcc(a, meter));
+  }
+  // An all-NULL column needs no backing entries.
+  const result: Column[] = [];
+  for (const col of columns) result.push(col ?? { kind: "wide", values: [], payload: 0 });
+  return { columns: result, length: groups.length };
+}
+
+export function groupBytes(groups: GroupOutput) {
+  return (
+    (MEMORY_ROW + groups.columns.length * MEMORY_VALUE) * groups.length +
+    groups.columns.reduce((size, c) => size + c.payload, 0)
+  );
 }
 
 function compact(groups: GroupOutput, kept: number[]) {
@@ -203,7 +333,7 @@ function compact(groups: GroupOutput, kept: number[]) {
   groups.length = kept.length;
 }
 
-type PreparedKeys = { slots: (SortColumn | undefined)[]; kept: number[] | null };
+type PreparedKeys = { slots: (Column | undefined)[]; kept: number[] | null };
 
 export function* groupWindow(
   plan: SelectPlan,
@@ -212,7 +342,11 @@ export function* groupWindow(
   env: EvalEnv,
   meter: Meter,
 ): Steps<Emitter | null> {
-  if (plan.order.some((k) => k.collation !== null)) return null;
+  if (
+    plan.order.some((k) => k.collation !== null) ||
+    groups.columns.some((c) => c.kind === "other")
+  )
+    return null;
   const mark = meter.mark();
   const charge = meter.stateCharge();
   let transferred = false;
@@ -245,6 +379,8 @@ export function* groupWindow(
     const positions =
       plan.order.length && end > start ? yield* orderedPositions(n, end, cmp) : null;
     cancellationCheckpoint();
+    // The cursor only needs the selected positions and original values.
+    for (const col of groups.columns) if (col.kind === "string") col.encoded.length = 0;
     let i = start;
     const sorted = {
       next: (): Row | null => {
@@ -280,7 +416,7 @@ function* prepareKeys(
   const scratch: Row = new Array(cols.length).fill(nullValue());
   const base = MEMORY_ROW + cols.length * MEMORY_VALUE;
   const payload = cols.map((c) => c.payload);
-  const input = base * groups.length + payload.reduce((a, b) => a + b, 0);
+  const input = groupBytes(groups);
   if ((work && input > work) || !charge.tryReserveDirect(input)) return null;
   let bytes = input;
   const kept: number[] = [];
@@ -308,7 +444,7 @@ function* prepareKeys(
   const n = plan.having ? kept.length : groups.length;
   const original = bytes;
   const bounded = work !== 0 && plan.order.length > 0;
-  const slots: (SortColumn | undefined)[] = cols.slice();
+  const slots: (Column | undefined)[] = cols.slice();
   const appended: number[] = [];
   const sizes = payload.slice();
   for (const e of plan.orderExprs) {
@@ -338,7 +474,7 @@ function* prepareKeys(
       for (let j = 0; j < computed.length; j++) {
         const key = evalExprMaybeSteps(computed[j]!, scratch, env, meter);
         const at = appended[j]!;
-        const b = appendKey(slots, at, pos, isPendingEval(key) ? yield* key : key);
+        const b = appendValue(slots, at, pos, isPendingEval(key) ? yield* key : key);
         if (b === null) return null;
         bytes += MEMORY_VALUE + b;
         if ((work && bytes > work) || !charge.tryReserveDirect(MEMORY_VALUE + b)) return null;

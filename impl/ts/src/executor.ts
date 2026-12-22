@@ -295,7 +295,7 @@ import {
 import { type Collation, serializeTable, sortKey as collationSortKey } from "./collation.ts";
 import { Environment } from "./environment.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerRowsSteps } from "./integer_cte.ts";
-import { groupWindow, groupRow } from "./group_output.ts";
+import { groupWindow, groupRow, type GroupOutput, finalizeLaneGroups, groupBytes } from "./group_output.ts";
 import { typedChainSteps, type ChainSource } from "./typed_chain.ts";
 import { bindIntegerFold, INTEGER_BATCH } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
@@ -1460,10 +1460,10 @@ export const laneCeiling = { off: false, attempts: 0, fallbacks: 0 };
 // structures (memory.md §6.6.1) — tooling for the tests.
 export const laneGroupHandovers = { count: 0 };
 
-// LaneGroups is what the columnar aggregate lane produced: its finalized synthetic rows — or, for a
-// grouped fold on a spill-capable host (memory.md §6.6.1), a spool of them with the structures that
-// stay open until its emission completes.
+// A whole-table result, resident group columns, or the spool and resources
+// retained after group table handover (memory.md §6.6.1).
 type LaneGroups =
+  | { kind: "columns"; groups: GroupOutput; work: number }
   | { kind: "rows"; rows: Value[][] }
   | { kind: "spool"; rows: RowSpool; resources: { close(): void }[] };
 
@@ -31816,6 +31816,8 @@ export class Engine {
       charge.releaseAll();
       if (input.returnSteps !== undefined) yield* input.returnSteps();
     }
+    if (result.kind === "columns")
+      return yield* this.emitGroupColumnsSteps(plan, result.groups, result.work, env, meter);
     if (result.kind === "spool")
       return yield* this.laneSpoolEmitterSteps(plan, result.rows, result.resources, env, meter);
     for (const row of result.rows) meter.admitRow(row);
@@ -33902,9 +33904,9 @@ export class Engine {
     // the stored bytes where it can. Declines (null) to the row path below for an in-memory store.
     // Cost-neutral by construction (aggColumnar charges the identical scan block).
     const lane = yield* this.aggColumnarSteps(plan, gset, env, params, meter);
-    // A grouped fold on a spill-capable host: its groups are a spool, handed over or not — sorted by
-    // the bounded-spill lane's own ORDER BY stage and emitted under the LIMIT/OFFSET window exactly
-    // as that lane emits its own (memory.md §6.6.1).
+    if (lane?.kind === "columns")
+      return yield* this.emitGroupColumnsSteps(plan, lane.groups, lane.work, env, meter);
+    // A handed-over table stays on the bounded path.
     if (lane !== null && lane.kind === "spool")
       return yield* this.laneSpoolEmitterSteps(plan, lane.rows, lane.resources, env, meter);
     // The lane declined a grouped fold on a spill-capable host: the bounded-spill lane, never the
@@ -33939,31 +33941,23 @@ export class Engine {
       }
       const at: LaneAt = (j, col) => survivors[j]![col]!;
       const rowAt = (j: number): Row => survivors[j]!;
-      srows =
-        gset.keyCols.length === 0
-          ? [
-              yield* foldAggWholeSteps(
-                plan.aggSpecs,
-                at,
-                rowAt,
-                survivors.length,
-                this.session.timeZone,
-                env,
-                meter,
-              ),
-            ]
-          : yield* groupByLaneKeySteps(
-              plan.aggSpecs,
-              gset.keyCols,
-              plan.groupExprs,
-              mask.length,
-              at,
-              rowAt,
-              survivors.length,
-              this.session.timeZone,
-              env,
-              meter,
-            );
+      if (gset.keyCols.length !== 0) {
+        const groups = yield* groupByLaneKeySteps(
+          plan.aggSpecs, gset.keyCols, plan.groupExprs, mask.length, at, rowAt,
+          survivors.length, this.session.timeZone, env, meter,
+        );
+        // Record the overlap before the window takes over group admission.
+        if (meter.queryMemoryActive()) {
+          const bytes = groupBytes(groups);
+          meter.reserveQuery(bytes);
+          meter.releaseQuery(bytes);
+        }
+        meter.releaseRowsMasked(survivors, mask);
+        return yield* this.emitGroupColumnsSteps(plan, groups, 0, env, meter);
+      }
+      srows = [yield* foldAggWholeSteps(
+        plan.aggSpecs, at, rowAt, survivors.length, this.session.timeZone, env, meter,
+      )];
       for (const r of srows) {
         if (shouldCooperate()) yield COOPERATE;
         meter.admitRow(r);
@@ -34016,7 +34010,7 @@ export class Engine {
   // base relation's bound once, evaluates any WHERE per record as a span filter (compileSpanPred — atoms
   // on the stored bytes, generic predicates over a reusable scratch row), and folds each survivor's
   // touched columns straight into its accumulator — never a full-width Row, and COUNT(col) reads only
-  // nullness — returning the finalized synthetic rows (the whole-table grand total or one per group).
+  // nullness. Resident grouped results leave as columns in first-appearance order.
   // Returns null (declining to the caller's row path) when the store is in-memory (its Decoded leaves
   // share rows zero-copy), or when a needed column ordinal is out of range / unmasked (a safety net, never
   // expected for an eligible plan). Cost-neutral by construction: same pageRead (plus each admitted
@@ -34577,23 +34571,9 @@ export class Engine {
       handed.order.close();
       return { kind: "spool", rows: output, resources };
     }
-    const srows: Row[] = [];
-    for (const { keys, accs } of groups) {
-      if (shouldCooperate()) yield COOPERATE;
-      srows.push([...keys, ...accs.map((a) => finalizeAcc(a))]);
-    }
+    const output = yield* finalizeLaneGroups(groups, plan.groupKeys.length + plan.aggSpecs.length, null);
     charge.releaseAll();
-    if (bounded) {
-      // On a spill-capable host the groups leave as a spool, like the bounded-spill lane's own
-      // (memory.md §6.6.1): it spills where a row buffer would fail.
-      const output = laneSpool();
-      for (const r of srows) {
-        if (shouldCooperate()) yield COOPERATE;
-        output.push(r);
-      }
-      return { kind: "spool", rows: output, resources };
-    }
-    return { kind: "rows", rows: srows };
+    return { kind: "columns", groups: output, work: bounded ? this.session.workMem : 0 };
   }
 
   // laneGroupHandover moves the lane's in-memory groups (in creation order) into the spill structures
@@ -35882,7 +35862,17 @@ export class Engine {
       meter.rewind(mark);
       return null;
     }
-    if (grouped) {
+    return yield* this.emitGroupColumnsSteps(plan, groups, work, env, meter);
+  }
+
+  private *emitGroupColumnsSteps(
+    plan: SelectPlan,
+    groups: GroupOutput,
+    work: number,
+    env: EvalEnv,
+    meter: Meter,
+  ): Steps<Emitter> {
+    if (plan.groupKeys.length && this.explainActualProfile === null) {
       const window = yield* groupWindow(plan, groups, work, env, meter);
       if (window) return window;
     }

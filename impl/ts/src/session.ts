@@ -26,6 +26,7 @@ import { DEFAULT_WORK_MEM } from "./spill.ts";
 import { resolveZone } from "./timezone.ts";
 import { engineError } from "./errors.ts";
 import type { PrivilegeSet } from "./privileges.ts";
+import { finalizeLaneGroups, type GroupOutput } from "./group_output.ts";
 import type { Acc, AggSpec, EvalEnv, ResolvedFrame, RExpr, SelectPlan } from "./executor.ts";
 import type { Value } from "./value.ts";
 import type { Row } from "./storage.ts";
@@ -682,10 +683,6 @@ export function* foldAggWholeSteps(
 }
 
 // Fold survivors by eligible columns and expressions, in first-appearance order.
-export function groupByLaneKey(...args: Parameters<typeof groupByLaneKeySteps>): Value[][] {
-  return runSync(groupByLaneKeySteps(...args));
-}
-
 export function* groupByLaneKeySteps(
   specs: AggSpec[],
   keyCols: number[],
@@ -697,7 +694,7 @@ export function* groupByLaneKeySteps(
   zone: ZoneRef,
   env: EvalEnv,
   meter: Meter,
-): Steps<Value[][]> {
+): Steps<GroupOutput> {
   const groups: { keys: Value[]; accs: Acc[] }[] = [];
   const index = new Map<bigint | number | string | null, number>();
   const opCols = specs.map((spec) => operandCol(spec));
@@ -746,14 +743,7 @@ export function* groupByLaneKeySteps(
       }
     }
 
-    const out: Value[][] = [];
-    for (const g of groups) {
-      if (shouldCooperate()) yield COOPERATE;
-      const srow: Value[] = g.keys;
-      for (const a of g.accs) srow.push(finalizeAcc(a, meter));
-      out.push(srow);
-    }
-    return out;
+    return yield* finalizeLaneGroups(groups, keyCols.length + specs.length, meter);
   } finally {
     charge.releaseAll();
   }

@@ -9,6 +9,12 @@ module TypedTrace
     traces.each do |lang, results|
       files = ->(name) { Integer(results.fetch(name).fetch("scratch_files")) }
       abort "spill controls failed for #{lang}" unless files["spill"].positive? && files["resident"].zero?
+      %w[resident control_ghaving_rank control_totals_pair base_text_rank].each do |name|
+        counts = results.fetch(name)
+        abort "#{lang} #{name}: expected resident group columns, got #{counts}" unless
+          Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")).zero? &&
+          (lang == "go" || Integer(counts.fetch("group_rows")) == checks.fetch(name).fetch(:rows))
+      end
       %w[derived inline empty].each do |name|
         counts = results.fetch(name)
         next if Integer(counts.fetch("packed_rows")).zero? &&

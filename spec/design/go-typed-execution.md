@@ -5196,3 +5196,20 @@ host calls. On a declined attempt restore the meter and give the intact
 finalized groups to ordinary HAVING and sorting. This preserves spill and
 error precedence without rescanning inputs or repeating finalization.
 Cancellation propagates immediately. Projection remains lazy.
+
+### Direct resident group output in Rust and TypeScript
+
+Use the same group window for resident columnar folds over a base table,
+including primary-key ranges, computed keys and multiple grouping columns.
+Move each key and finalized accumulator into its own nullable column in
+creation order. Preserve integer width, decimal scale, text bytes and
+the [floating-point total order](float.md), including infinities and NaNs.
+Keep the first key representative for equivalent values.
+
+Preserve the [group table handover](memory.md#661-the-bounded-group-table).
+Only resident groups can bypass the physical output spool. Return the
+group table charge after all finalizations and before admitting output.
+On an in-memory scan, account for the complete synthetic rows while the
+source survivors are still live, then release the survivors before HAVING.
+Unsupported layouts and orderings use ordinary emission from the finalized
+values. A table handed over during the fold stays on the spill path.

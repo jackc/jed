@@ -654,6 +654,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     with typed finalization, stable position ordering and lazy LIMIT windows.
   - [x] [HAVING and computed keys in Rust and TypeScript](spec/design/go-typed-execution.md#having-and-computed-keys-in-rust-and-typescript-inline-chains)
     over finalized group columns with ordered evaluation and spill handoff.
+  - [x] [Direct resident group output in Rust and TypeScript](spec/design/go-typed-execution.md#direct-resident-group-output-in-rust-and-typescript)
+    sharing the typed window across packed and in-memory base scans.
 
 ---
 
