@@ -68,6 +68,7 @@ impl Engine {
         query: &QueryPlan,
         outer: &[&[Value]],
         params: &[Value],
+        ctx: CteCtx,
     ) -> Result<Option<(CteBuffer, i64)>> {
         let QueryPlan::Select(plan) = query else {
             return Ok(None);
@@ -76,15 +77,33 @@ impl Engine {
             || !simple(plan)
             || plan.projections.is_empty()
             || !plan.order.is_empty()
-            || plan.limit.is_some()
-            || plan.offset.is_some()
-            || plan.phys.pk_reverse
+            || plan.limit == Some(0)
             || self.explain_actual.borrow().is_some()
         {
             return Ok(None);
         }
+        let (plan, sink, outer) = if plan.rels[0].derived.is_some() {
+            let Some(child) = pipeline_child(plan, ctx) else {
+                return Ok(None);
+            };
+            if plan.limit.is_none()
+                || child.limit == Some(0)
+                || (!child.order.is_empty() && !child.phys.pk_ordered)
+            {
+                return Ok(None);
+            }
+            let frame = plan.rels[0].cte.map_or(outer, |i| ctx.outers[i]);
+            (child, Some(plan.as_ref()), frame)
+        } else {
+            (plan.as_ref(), None, outer)
+        };
         let rel = &plan.rels[0];
-        if rel.cte.is_some() || rel.derived.is_some() || rel.srf.is_some() || rel.lateral {
+        if plan.phys.pk_reverse
+            || rel.cte.is_some()
+            || rel.derived.is_some()
+            || rel.srf.is_some()
+            || rel.lateral
+        {
             return Ok(None);
         }
         let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
@@ -123,7 +142,7 @@ impl Engine {
         };
         // Bare file projections gather each distinct source lane once, then
         // retain those lanes while emitting the projected result (memory.md §6.5).
-        let (gather, eager) = if streaming_scan_eligible(plan) {
+        let (gather, eager) = if sink.is_some() || streaming_scan_eligible(plan) {
             (0, 0)
         } else if !vectorized_project_eligible(plan) || plan.pushed_local_filter(0).is_some() {
             return Ok(None);
@@ -145,7 +164,55 @@ impl Engine {
         };
         let read = COSTS.storage_row_read + source.as_ref().map_or(0, |(_, f)| f.cost());
         let project = COSTS.row_produced + cols.iter().map(IntegerProjection::cost).sum::<i64>();
-        let row_bytes = MEMORY_ROW + MEMORY_VALUE * cols.len() as i64;
+        let mut skip = plan.offset.unwrap_or(0);
+        let mut left = plan.limit.unwrap_or(i64::MAX);
+        let mut outer_skip = sink.and_then(|s| s.offset).unwrap_or(0);
+        let mut outer_left = sink.and_then(|s| s.limit).unwrap_or(i64::MAX);
+        let mut emit = 0;
+        let mut test = None;
+        let mut slots: Block = Vec::new();
+        let mut width = INTEGER_BATCH;
+        let output;
+        let writers = if let Some(s) = sink {
+            if let Some(f) = s.post_join_filter() {
+                let [expr] = f.conjuncts.as_slice() else {
+                    return Ok(None);
+                };
+                let Some(t) = IntegerPredicate::bind(expr) else {
+                    return Ok(None);
+                };
+                test = Some(t);
+            }
+            let Some(types) = plan
+                .column_types
+                .iter()
+                .map(|t| match t {
+                    ResolvedType::Int(t) => Some(ColType::Scalar(*t)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            let Some(bound) = s
+                .projections
+                .iter()
+                .map(|e| IntegerProjection::bind(e, &types))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            output = bound;
+            emit = COSTS.row_produced + output.iter().map(IntegerProjection::cost).sum::<i64>();
+            // Bound scratch for wide inner projections as well as long inputs.
+            width = (4096 / cols.len().max(1)).clamp(1, INTEGER_BATCH);
+            slots = vec![vec![None; width]; cols.len()];
+            &output
+        } else {
+            &cols
+        };
+        let project = project + test.as_ref().map_or(0, |(_, f)| f.cost());
+        let row_bytes = MEMORY_ROW + MEMORY_VALUE * writers.len() as i64;
         let mut data = IntegerBlocks {
             blocks: Vec::new(),
             len: 0,
@@ -160,21 +227,53 @@ impl Engine {
         let mut held = 0;
         let mut input_bytes = 0;
         let mut keep = vec![0; INTEGER_BATCH];
-        scan.fold_prefix(INTEGER_BATCH, &mut |node, span| {
+        scan.fold_prefix(width, &mut |node, span| {
             meter.poll()?;
             // Count first so a refused reservation never allocates a wide block.
-            let scanned = span.len() as i64;
+            let mut scanned = 0;
+            let mut projected = 0;
             let mut n = 0;
             for i in span {
+                if left == 0 || outer_left == 0 {
+                    break;
+                }
+                scanned += 1;
                 if source
                     .as_ref()
-                    .is_none_or(|(input, f)| f.passes(input.read(node, i)))
+                    .is_some_and(|(input, f)| !f.passes(input.read(node, i)))
                 {
-                    keep[n] = i;
-                    n += 1;
+                    continue;
                 }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                left -= 1;
+                projected += 1;
+                if sink.is_some() {
+                    // Complete every inner projection before the next WHERE.
+                    for (col, expr) in slots.iter_mut().zip(&cols) {
+                        let Ok(x) = expr.read(node, i) else {
+                            declined = true;
+                            return Ok(false);
+                        };
+                        col[n] = x;
+                    }
+                    if test.as_ref().is_some_and(|(c, f)| !f.passes(slots[*c][n])) {
+                        continue;
+                    }
+                    if outer_skip > 0 {
+                        outer_skip -= 1;
+                        continue;
+                    }
+                    outer_left -= 1;
+                    keep[n] = n;
+                } else {
+                    keep[n] = i;
+                }
+                n += 1;
             }
-            let total = read * scanned + project * n as i64;
+            let total = read * scanned + project * projected + emit * n as i64;
             // An eager scan owns every input, then only the survivors
             // coexist with the projected result. Reserve the larger phase.
             input_bytes += eager * scanned;
@@ -186,11 +285,19 @@ impl Engine {
             }
             held = peak;
             if n > 0 {
-                let mut block = Vec::with_capacity(cols.len());
-                for expr in &cols {
+                let mut block = Vec::with_capacity(writers.len());
+                for expr in writers {
                     let mut values = Vec::with_capacity(n);
                     for &i in &keep[..n] {
-                        let Ok(v) = expr.read(node, i) else {
+                        let result = if sink.is_some() {
+                            expr.eval(|input| match input {
+                                IntegerInput::Literal(n) => Some(n),
+                                IntegerInput::Column(c, _) => slots[c][i],
+                            })
+                        } else {
+                            expr.read(node, i)
+                        };
+                        let Ok(v) = result else {
                             declined = true;
                             return Ok(false);
                         };
@@ -202,7 +309,7 @@ impl Engine {
                 data.len += n;
             }
             meter.charge(total);
-            Ok(true)
+            Ok(left > 0 && outer_left > 0)
         })?;
         if declined {
             meter.rewind(mark);

@@ -89,6 +89,24 @@ pub(crate) struct Pipeline {
     consumer_filter: i64,
 }
 
+fn pipeline_child<'a>(parent: &'a SelectPlan, ctes: CteCtx) -> Option<&'a SelectPlan> {
+    let rel = &parent.rels[0];
+    let Some(QueryPlan::Select(body)) = rel.derived.as_deref() else {
+        return None;
+    };
+    if rel.lateral
+        || rel
+            .cte
+            .is_some_and(|i| ctes.modes[i] != CteMode::Inline || ctes.bindings[i].refs.get() != 1)
+        || parent.pushed_filter(0).is_some()
+        || body.is_agg
+        || !simple(body)
+    {
+        return None;
+    }
+    Some(body)
+}
+
 impl Pipeline {
     pub(crate) fn open(
         plan: &SelectPlan,
@@ -102,20 +120,9 @@ impl Pipeline {
         }
         let mut parent = plan;
         loop {
-            let rel = &parent.rels[0];
-            let Some(QueryPlan::Select(body)) = rel.derived.as_deref() else {
+            let Some(body) = pipeline_child(parent, env.ctes) else {
                 return Ok(None);
             };
-            if rel.lateral
-                || rel.cte.is_some_and(|i| {
-                    env.ctes.modes[i] != CteMode::Inline || env.ctes.bindings[i].refs.get() != 1
-                })
-                || parent.pushed_filter(0).is_some()
-                || body.is_agg
-                || !simple(body)
-            {
-                return Ok(None);
-            }
             let base = &body.rels[0];
             if base.derived.is_none() {
                 if base.srf.is_some()
@@ -504,11 +511,18 @@ impl IntegerProjection {
 
     // SQL NULL is a value. An error asks the ordered evaluator to report the trap.
     fn read(&self, node: &crate::pmap::Node, i: usize) -> std::result::Result<Option<i64>, ()> {
-        let x = self.left.read(node, i);
+        self.eval(|input| input.read(node, i))
+    }
+
+    fn eval(
+        &self,
+        read: impl Fn(IntegerInput) -> Option<i64>,
+    ) -> std::result::Result<Option<i64>, ()> {
+        let x = read(self.left);
         let (Some(x), Some((op, right, ty))) = (x, self.arithmetic) else {
             return Ok(x);
         };
-        let Some(y) = right.read(node, i) else {
+        let Some(y) = read(right) else {
             return Ok(None);
         };
         let z = match op {

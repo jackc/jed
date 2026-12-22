@@ -618,7 +618,8 @@ impl Engine {
                             &buffers,
                         );
                         let ctx = view.ctx();
-                        if let Some((buf, cost)) = outline(|| self.integer_cte(plan, outer, bound))?
+                        if let Some((buf, cost)) =
+                            outline(|| self.integer_cte(plan, outer, bound, ctx))?
                         {
                             total_cost += cost;
                             buf

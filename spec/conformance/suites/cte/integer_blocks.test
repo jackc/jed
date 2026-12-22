@@ -1,6 +1,6 @@
 # Each MATERIALIZED reference starts at the first position with its own filter.
 # A generic reference, a tight spool budget and a nested WITH see the same data.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.aggregates, query.cte, query.cte_nested, query.subquery_scalar, query.table_alias, query.set_returning, query.generate_series_numeric, query.having, expr.arithmetic, cast.explicit, types.i32, types.i64, resource.query_memory, resource.cost_metering, resource.cost_limit, error.overflow_trap
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.aggregates, query.cte, query.cte_nested, query.subquery_scalar, query.table_alias, query.set_returning, query.generate_series_numeric, query.having, query.limit, query.offset, query.limit_short_circuit, query.order_by, query.order_by_pk_scan, query.derived_table, expr.arithmetic, cast.explicit, types.i32, types.i64, resource.query_memory, resource.cost_metering, resource.cost_limit, error.overflow_trap
 
 statement ok
 CREATE TABLE factors (id i32 PRIMARY KEY, p i32, q i32)
@@ -103,6 +103,28 @@ SELECT count(*),sum(z) FROM c
 0
 NULL
 
+# Two windows. Read through id 3, project ids 2 and 3, store only id 3.
+# max_query_memory_bytes: 2048
+# max_cost: 18
+# cost: 17
+query III nosort
+WITH a AS NOT MATERIALIZED (SELECT id,p*q AS z FROM factors ORDER BY id LIMIT 4 OFFSET 1),
+b AS MATERIALIZED (SELECT z+id AS w FROM a WHERE z<0 LIMIT 1 OFFSET 1)
+SELECT count(*),count(w),sum(w) FROM b
+----
+1
+1
+-5
+
+# The inner limit can also stop a reader with output demand left.
+query II nosort
+WITH b AS MATERIALIZED (SELECT v+1 AS w FROM
+  (SELECT q AS v FROM factors ORDER BY id LIMIT 3 OFFSET 2) d LIMIT 6 OFFSET 1)
+SELECT count(*),sum(w) FROM b
+----
+2
+4
+
 # Cross multiple blocks. A file-backed reader spills independently on each pass.
 statement ok
 CREATE TABLE series (id i32 PRIMARY KEY)
@@ -121,6 +143,30 @@ SELECT (SELECT sum(z) FROM c WHERE z<=257),(SELECT count(*) FROM c WHERE z>257),
 33152
 768
 1025
+
+# An overflow at id 948 follows the last requested input (569). Moving
+# the window by one at the trap must demand the failing projection.
+# max_query_memory_bytes: 200000
+# max_cost: 6000
+query II nosort
+WITH a AS NOT MATERIALIZED (SELECT id*2 AS v,id+2147482700 AS z FROM series ORDER BY id LIMIT 810 OFFSET 201),
+b AS MATERIALIZED (SELECT v+1 AS w FROM a WHERE v>500 LIMIT 300 OFFSET 19)
+SELECT count(*),sum(w) FROM b
+----
+300
+252000
+
+query I nosort
+WITH b AS MATERIALIZED (SELECT z FROM
+  (SELECT id+2147482700 AS z FROM series ORDER BY id) d LIMIT 947)
+SELECT count(z) FROM b
+----
+947
+
+statement error 22003
+WITH b AS MATERIALIZED (SELECT z FROM
+  (SELECT id+2147482700 AS z FROM series ORDER BY id) d LIMIT 948)
+SELECT count(z) FROM b
 
 # A late trap in the producer wins over an empty consumer. Replay only
 # discard-safe work and preserve the earlier ceiling when it is tight.

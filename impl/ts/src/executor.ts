@@ -24316,21 +24316,30 @@ export class Engine {
     }
   }
 
-  private *integerCteSteps(plan: SelectPlan, outer: Row[], params: Value[]) {
+  private *integerCteSteps(plan: SelectPlan, outer: Row[], params: Value[], ctx: CteCtx) {
     if (plan.isAgg || !pipelineBlock(plan) || plan.projections.length === 0 ||
-        plan.order.length || plan.limit !== null || plan.offset !== null ||
-        plan.phys.pkReverse || this.explainActualProfile !== null) return null;
-    const rel = plan.rels[0]!;
-    if (rel.cte !== undefined || rel.derived || rel.srf || rel.lateral) return null;
-    const sb = plan.phys.relBounds[0]!;
+        plan.order.length || plan.limit === 0n || this.explainActualProfile !== null) return null;
+    let scan = plan;
+    const input = plan.rels[0]!;
+    if (input.derived) {
+      if (plan.limit === null) return null;
+      const child = pipelineChild(plan, ctx);
+      if (!child || child.limit === 0n || (child.order.length && !child.phys.pkOrdered)) return null;
+      scan = child;
+      if (input.cte !== undefined) outer = ctx.outers[input.cte]!;
+    }
+    const rel = scan.rels[0]!;
+    if (rel.cte !== undefined || rel.derived || rel.srf || rel.lateral || scan.phys.pkReverse) return null;
+    const sb = scan.phys.relBounds[0]!;
     if (sb && sb.kind !== "pk") return null;
     const bound = sb ? buildKeyBound(sb.pk, params, outer, []) : unboundedBound();
     if (!bound) return null;
     const store = this.relationSnap(rel.db, rel.tableName).store(rel.tableName);
-    const gather = !streamingScanEligible(plan);
+    const gather = scan === plan && !streamingScanEligible(plan);
     if (gather && (!vectorizedProjectEligible(plan) || pushedFilter(plan, 0).local !== null)) return null;
     const meter = this.session.newMeter();
-    const data = yield* integerBlocksSteps(plan, store, bound, gather, meter);
+    const sink = scan === plan ? null : { plan, filter: postJoinFilter(plan) };
+    const data = yield* integerBlocksSteps(scan, store, bound, gather, meter, sink);
     return data && { data, cost: meter.accrued };
   }
 
@@ -24399,7 +24408,7 @@ export class Engine {
           throw new Error("the data-modifying arm was handled above");
         }
         const typed = src.plan.kind === "select"
-          ? yield* this.integerCteSteps(src.plan, outer, bound) : null;
+          ? yield* this.integerCteSteps(src.plan, outer, bound, ctx) : null;
         if (typed) {
           totalCost.value += typed.cost;
           buf = typed.data;
@@ -60063,6 +60072,16 @@ type PipelineChain = {
   width: number;
 };
 
+function pipelineChild(parent: SelectPlan, ctx: CteCtx): SelectPlan | null {
+  const edge = parent.rels[0]!;
+  const child = edge.derived;
+  if (child?.kind !== "select" || child.isAgg || edge.lateral ||
+      pushedFilter(parent, 0).local !== null || !pipelineBlock(child)) return null;
+  const ci = edge.cte;
+  if (ci !== undefined && (ctx.modes[ci] !== "inline" || ctx.bindings[ci]!.refs !== 1)) return null;
+  return child;
+}
+
 function pipelineChain(plan: SelectPlan, env: EvalEnv): PipelineChain | null {
   if (plan.rels.length !== 1 || (!plan.isAgg && (plan.limit === null || plan.order.length > 0)))
     return null;
@@ -60089,14 +60108,9 @@ function pipelineChain(plan: SelectPlan, env: EvalEnv): PipelineChain | null {
   let inner = env;
   for (;;) {
     const edge = parent.rels[0]!;
-    const child = edge.derived;
-    if (child?.kind !== "select" || child.isAgg || edge.lateral ||
-        pushedFilter(parent, 0).local !== null || !pipelineBlock(child)) return null;
-    if (edge.cte !== undefined) {
-      const i = edge.cte;
-      if (env.ctes.modes[i] !== "inline" || env.ctes.bindings[i]!.refs !== 1) return null;
-      inner = { ...inner, outer: env.ctes.outers[i]! };
-    }
+    const child = pipelineChild(parent, env.ctes);
+    if (!child) return null;
+    if (edge.cte !== undefined) inner = { ...inner, outer: env.ctes.outers[edge.cte]! };
     const base = child.rels[0]!;
     if (base.derived === undefined) {
       const bound = child.phys.relBounds[0]!;

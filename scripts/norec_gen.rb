@@ -7517,6 +7517,17 @@ def gen_leaf_relation(seed)
   out << "# max_query_memory_bytes: 1000000"
   q(out, "III", "WITH c AS MATERIALIZED (SELECT k,v*5 AS z FROM t) SELECT (SELECT sum(z) FROM c WHERE k>0),(SELECT count(z) FROM c WHERE k<0),(SELECT count(z) FROM c)", expected)
   q(out, "III", "SELECT sum(CASE WHEN k>0 THEN v*5 END),count(CASE WHEN k<0 THEN v END),count(v) FROM t", expected)
+  # Both LIMIT windows can end mid-block. Compare an inline producer
+  # with the same rows behind an explicit materialization fence.
+  kept = rows.drop(47).take(923).select { |_, k,| k&.positive? }.drop(31).take(319)
+  values = kept.filter_map { |_, _, _, v| v * 5 + 1 if v }
+  expected = [kept.length, values.length, values.sum].map(&str)
+  ["NOT MATERIALIZED", "MATERIALIZED"].each do |mode|
+    sql = "WITH a AS #{mode} (SELECT k,v*5 AS z FROM t ORDER BY id LIMIT 923 OFFSET 47), " \
+          "b AS MATERIALIZED (SELECT z+1 AS w FROM a WHERE k>0 LIMIT 319 OFFSET 31) " \
+          "SELECT count(*),count(w),sum(w) FROM b"
+    q(out, "III", sql, expected)
+  end
   # Two readers, different selection bitmaps and repeated text output.
   # Compare stored spans with results copied from expression scratch.
   tags = rows.filter_map { |id, _, tag, _| tag if id >= 37 }

@@ -25,6 +25,9 @@ module TypedTrace
         abort "#{lang} #{name}: expected one producer and #{readers} full scans" unless
           Integer(counts.fetch("owned_rows")) == n && Integer(counts.fetch("reader_rows")) == n * readers
       end
+      chained = results.fetch("full_scan_chainpipe_materialized")
+      abort "#{lang}: expected a typed limited producer" unless Integer(chained.fetch("packed_rows")).zero? &&
+        (lang == "go" || Integer(chained.fetch("owned_rows")) == 38_000)
     end
     checks.each do |name, stats|
       deltas = traces.values.map { |t| Integer(t.fetch(name).fetch("session_delta")) }.uniq

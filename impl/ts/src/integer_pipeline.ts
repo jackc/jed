@@ -13,13 +13,21 @@ export type IntegerReader = (node: PNode, i: number) => number;
 
 // Match numSlot's convention. NaN declines a batch before any state changes.
 // A decoded or elided column can still be read without constructing a row.
-export function integerReader(expr: RExpr, types: ColType[]): IntegerReader | null {
+export function integerReader(
+  expr: RExpr,
+  types: ColType[],
+  slots?: Float64Array[],
+): IntegerReader | null {
   if (expr.kind === "constInt") {
     const n = Number(expr.value);
     return Number.isSafeInteger(n) ? () => n : null;
   }
   if (expr.kind !== "column") return null;
   const c = expr.index;
+  if (slots) {
+    const col = slots[c];
+    return col ? (_, i) => col[i]! : null;
+  }
   const t = types[c];
   if (t?.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
   return (node, i) => {
@@ -67,7 +75,7 @@ export function integerPredicate(expr: RExpr) {
   return { lhs: expr.lhs, cost: operatorCost(op), test };
 }
 
-export function integerProjection(expr: RExpr, types: ColType[]) {
+export function integerProjection(expr: RExpr, types: ColType[], slots?: Float64Array[]) {
   const arith = expr.kind === "arith" ? expr : null;
   const op = arith?.op;
   if (
@@ -75,8 +83,8 @@ export function integerProjection(expr: RExpr, types: ColType[]) {
     (arith.kreg || !isInteger(arith.result) || (op !== "mul" && op !== "add" && op !== "sub"))
   )
     return null;
-  const left = integerReader(arith?.lhs ?? expr, types);
-  const right = arith && integerReader(arith.rhs, types);
+  const left = integerReader(arith?.lhs ?? expr, types, slots);
+  const right = arith && integerReader(arith.rhs, types, slots);
   if (!left || (arith && !right)) return null;
   const min = arith ? Number(minOf(arith.result)) : 0;
   const max = arith ? Number(maxOf(arith.result)) : 0;

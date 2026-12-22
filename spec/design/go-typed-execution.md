@@ -5075,3 +5075,11 @@ slot by constructing its value directly. This avoids dispatch through
 the full owned-value clone implementation for these two common cases.
 Keep the expression guard, deferred-value handling and all other
 ownership rules unchanged.
+
+Both writers also accept one [limited inline input](cost.md#limit-across-one-inline-relation).
+Keep the inner and outer windows independent. Store each demanded inner
+projection in bounded scratch before applying the consumer predicate,
+including projected columns the consumer discards. Stop inside the leaf
+as soon as either limit is satisfied. Only the final CTE rows stay charged.
+Decline before opening the scan for zero limits so the ordinary pull
+retains the two different setup rules.

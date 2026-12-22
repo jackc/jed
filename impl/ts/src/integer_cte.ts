@@ -49,6 +49,7 @@ export function* integerBlocksSteps(
   bound: KeyBound,
   gather: boolean,
   meter: Meter,
+  sink: { plan: SelectPlan; filter: RExpr | null } | null,
 ): Steps<IntegerBlocks | null> {
   const types = store.columnTypes();
   const source = plan.filter && integerPredicate(plan.filter);
@@ -64,11 +65,39 @@ export function* integerBlocksSteps(
     project += p.cost;
     cols.push(p.read);
   }
+  // One inline stage may feed a limited materialization. Bound temporary
+  // storage even when the inner projection has many columns.
+  const width = sink
+    ? Math.max(1, Math.min(INTEGER_BATCH, Math.floor(4096 / cols.length)))
+    : INTEGER_BATCH;
+  const slots = sink ? cols.map(() => new Float64Array(width)) : undefined;
+  const test = sink?.filter && integerPredicate(sink.filter);
+  if (sink?.filter && !test) return null;
+  const output: IntegerReader[] = [];
+  let emit = 0n;
+  if (sink) {
+    emit = COSTS.rowProduced;
+    for (const e of sink.plan.projections) {
+      const p = integerProjection(e, types, slots);
+      if (!p) return null;
+      output.push(p.read);
+      emit += p.cost;
+    }
+  }
+  const writers = sink ? output : cols;
+  let skip = Number(plan.offset ?? 0n);
+  let left = Number(plan.limit ?? Number.POSITIVE_INFINITY);
+  let outerSkip = Number(sink?.plan.offset ?? 0n);
+  let outerLeft = Number(sink?.plan.limit ?? Number.POSITIVE_INFINITY);
+  if (
+    [skip, left, outerSkip, outerLeft].some((n) => Number.isFinite(n) && !Number.isSafeInteger(n))
+  )
+    return null;
   const eager = gather && !store.isFileBacked() ? MEMORY_ROW + MEMORY_VALUE * types.length : 0;
   const gatherBytes = eager ? 0 : MEMORY_VALUE * touched.size;
   let held = 0;
   let inputBytes = 0;
-  const rowBytes = MEMORY_ROW + MEMORY_VALUE * cols.length;
+  const rowBytes = MEMORY_ROW + MEMORY_VALUE * writers.length;
   const unit = COSTS.storageRowRead + (source?.cost ?? 0n);
   const data: IntegerBlocks = { blocks: [], length: 0, rowBytes };
   const mark = meter.mark();
@@ -82,26 +111,54 @@ export function* integerBlocksSteps(
   const cursor = store.scanRowsStepsIter(bound, false);
   let declined = false;
   try {
-    yield* cursor.foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
+    yield* cursor.foldPrefixSteps(width, (node, first, end) => {
       declined = true;
       let count = 0;
-      for (let i = first; i < end; i++) {
+      let projected = 0;
+      let i = first;
+      for (; i < end && left > 0 && outerLeft > 0; i++) {
         if (source && read) {
           const x = read(node, i);
           if (Number.isNaN(x)) return false;
           if (!source.test(x)) continue;
         }
-        keep[count++] = i;
+        if (skip > 0) {
+          skip--;
+          continue;
+        }
+        left--;
+        projected++;
+        if (slots) {
+          // Every demanded inner expression runs, even when this output
+          // position will be overwritten by a later surviving row.
+          for (let c = 0; c < cols.length; c++) {
+            const x = cols[c]!(node, i);
+            if (Number.isNaN(x)) return false;
+            slots[c]![count] = x;
+          }
+          if (test && !test.test(slots[test.lhs.index]![count]!)) continue;
+          if (outerSkip > 0) {
+            outerSkip--;
+            continue;
+          }
+          outerLeft--;
+          keep[count] = count;
+        } else keep[count] = i;
+        count++;
       }
-      const total = unit * BigInt(end - first) + project * BigInt(count);
+      const scanned = i - first;
+      const total =
+        unit * BigInt(scanned) +
+        (project + (test?.cost ?? 0n)) * BigInt(projected) +
+        emit * BigInt(count);
       // An eager scan owns every input, then only survivors overlap the result.
-      inputBytes += eager * (end - first);
+      inputBytes += eager * scanned;
       const peak = Math.max(inputBytes, (rowBytes + gatherBytes + eager) * (data.length + count));
       if (meter.pendingTrips(total) || !meter.query.tryReserve(peak - held)) return false;
       held = peak;
       if (count > 0) {
         const block: Float64Array[] = [];
-        for (const get of cols) {
+        for (const get of writers) {
           const values = new Float64Array(count);
           for (let i = 0; i < count; i++) {
             const x = get(node, keep[i]!);
@@ -115,7 +172,7 @@ export function* integerBlocksSteps(
       }
       meter.charge(total);
       declined = false;
-      return true;
+      return left > 0 && outerLeft > 0;
     });
   } finally {
     yield* cursor.returnSteps();
