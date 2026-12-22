@@ -7095,7 +7095,7 @@ def packed_group_queries(seed, shape)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.group_by query.group_by_expr query.order_by expr.arithmetic
            query.comparison_order query.logical_connectives query.is_null types.i32]
-  req.concat(%w[query.limit query.offset query.order_by_keys query.order_by_expr query.having query.aggregate_filter]) if shape == :hash
+  req.concat(%w[query.limit query.offset query.order_by_keys query.order_by_expr query.having query.aggregate_filter resource.cost_limit]) if shape == :hash
   out = header(seed, req, "packed grouping by column and expression")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, w i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -7162,6 +7162,13 @@ def packed_group_queries(seed, shape)
     window = survivors.drop(skip).take(9).flat_map { |r| r.values_at(0, 1, 3) }
     [["k", ""], ["k + 0", ""], ["k + 0", " FILTER (WHERE true)"]].each do |key, filter|
       q(out, "III", "SELECT #{key},count(*)#{filter},sum(v) FROM t#{where} GROUP BY #{key} HAVING sum(v)>0 AND count(v)>1 ORDER BY sum(v)+count(*) DESC,#{key} LIMIT 9 OFFSET #{skip}", window)
+    end
+
+    # A generous statement ceiling admits the packed attempt. Compare
+    # the same ordered window with a FILTER that forces ordinary grouping.
+    ["", " FILTER (WHERE true)"].each do |filter|
+      out << "# max_cost: 10000000"
+      q(out, "III", "SELECT k,count(*)#{filter},sum(v) FROM t#{where} GROUP BY k HAVING sum(v)>0 AND count(v)>1 ORDER BY sum(v)+count(*) DESC,k LIMIT 9 OFFSET #{skip}", window)
     end
   end
   out.join("\n") + "\n"

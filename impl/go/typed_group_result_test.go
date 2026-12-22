@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -134,7 +135,10 @@ func TestLeafTypedGroupResultSpill(t *testing.T) {
 	} {
 		sql := tc.sql
 		full := n * (int(memoryRow) + tc.slots*int(memoryValue) + 3*(len(prefix)+3))
-		checkGroupSpill(t, s, sql, full)
+		for _, limit := range []int64{0, 1 << 40} {
+			s.setMaxCostRaw(limit)
+			checkGroupSpill(t, s, sql, full)
+		}
 		cursor, err := s.queryValues(sql, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -300,4 +304,89 @@ func TestLeafTypedGroupExactSpill(t *testing.T) {
 	// decoration. Check the last-row spill without repeating the addition.
 	const computed = "SELECT k FROM r GROUP BY k ORDER BY avg(k)+1.0,k,k,k,k,k LIMIT 7"
 	checkGroupSpillAt(t, s, computed, full, true)
+	s.setMaxCostRaw(1 << 40)
+	checkGroupSpillAt(t, s, computed, full, true)
+}
+
+// Blocking work can be discarded. After the first pull, the exact
+// expression that trips the guard and all previously returned rows matter.
+func TestLeafTypedGroupCeiling(t *testing.T) {
+	for _, file := range []string{"", "ceiling.jed"} {
+		s := laneSession(t, file, []string{
+			"CREATE TABLE r(id i32 PRIMARY KEY,k i32,v i32,d numeric(12,2),tag text)",
+			"INSERT INTO r SELECT g,g%521,CASE WHEN g%13=0 THEN NULL ELSE g%31 END,(g%97-40)/100.0,CASE WHEN g%5=0 THEN NULL ELSE '東京' END FROM generate_series(1,1600) g",
+		})
+		tools := s.engine.session.lane
+		for _, sql := range []string{
+			"SELECT k,count(*),sum(v),min(v),max(v) FROM r GROUP BY k ORDER BY k LIMIT 10 OFFSET 251",
+			"SELECT k+1,count(*)+1 FROM r GROUP BY k HAVING count(v)>0 ORDER BY sum(v)+1 DESC,k LIMIT 7",
+			"SELECT k,avg(d)::text FROM r GROUP BY k HAVING avg(d)>0 ORDER BY avg(d) DESC,k LIMIT 5",
+			"SELECT k,min(tag) FROM r GROUP BY k ORDER BY min(tag)||'!',k LIMIT 0",
+			"SELECT k,abs(sum(v)),(k+1)*2 FROM r GROUP BY k ORDER BY k LIMIT 4",
+			"SELECT k,count(*),CASE WHEN k>1 THEN (k+1)*2 ELSE k END FROM r GROUP BY k ORDER BY k LIMIT 5",
+		} {
+			top := laneRowPathSpend(s, sql)
+			s.setMaxCostRaw(top + 1)
+			tools.typed = executionPaths{}
+			before := tools.fallbacks
+			laneMatchesRowPath(t, s, sql, "one unit left")
+			if tools.typed.groupResults != 1 || tools.typed.ordered != 1 || tools.fallbacks != before {
+				t.Fatalf("%s %s: paths %+v fallbacks %d", file, sql, tools.typed, tools.fallbacks-before)
+			}
+			for limit := top - 18; limit <= top; limit++ {
+				s.setMaxCostRaw(limit)
+				laneMatchesRowPath(t, s, sql, fmt.Sprintf("limit %d", limit))
+			}
+			s.setMaxCostRaw(0)
+		}
+		for _, sql := range []string{
+			"SELECT k,count(*) FROM r GROUP BY k HAVING 1/(k-300)>0 ORDER BY k",
+			"SELECT k,count(*) FROM r GROUP BY k ORDER BY 1/(k-300) LIMIT 0",
+			"SELECT k,sum(v)+1 FROM r GROUP BY k HAVING sum(v)>0 LIMIT 4",
+		} {
+			laneSweepMaxCost(t, s, sql, 347)
+		}
+		laneSweepLifetime(t, s, "SELECT k,count(*)+1 FROM r GROUP BY k HAVING k>0 ORDER BY k+1 LIMIT 5", 1267)
+	}
+}
+
+func TestLeafTypedGroupCeilingPull(t *testing.T) {
+	s := laneSession(t, "pull.jed", []string{
+		"CREATE TABLE r (id i32 PRIMARY KEY,k i32)",
+		"INSERT INTO r SELECT g,g%521 FROM generate_series(1,1600) g",
+	})
+	tools := s.engine.session.lane
+	for _, output := range []string{"k", "k,(k+1)*2", "abs(k),k+1,(k+1)*2", "k,1/(k-4)"} {
+		sql := "SELECT " + output + ",count(*) FROM r GROUP BY k ORDER BY k LIMIT 8"
+		top := laneRowPathSpend(s, sql)
+		for limit := top - 10; limit <= top+1; limit++ {
+			tools.typed = executionPaths{}
+			s.setMaxCostRaw(limit)
+			a, err := s.queryValues(sql, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := s.queryValues(sql, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for {
+				got := a.Next()
+				tools.ceilingOff = true
+				want := b.Next()
+				tools.ceilingOff = false
+				if got != want || a.Cost() != b.Cost() || fmt.Sprint(a.Err()) != fmt.Sprint(b.Err()) || got && !reflect.DeepEqual(a.Row(), b.Row()) {
+					t.Fatalf("%s limit %d: got %t %v cost %d vs %t %v cost %d", sql, limit, got, a.Err(), a.Cost(), want, b.Err(), b.Cost())
+				}
+				if !got {
+					break
+				}
+			}
+			_ = a.Close()
+			_ = b.Close()
+			if limit == top+1 && tools.typed.ordered != 1 {
+				t.Fatalf("%s: expected typed order, got %+v", sql, tools.typed)
+			}
+		}
+	}
 }

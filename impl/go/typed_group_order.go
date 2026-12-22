@@ -97,6 +97,9 @@ func (keys *groupSortKeys) decorate(r *typedReader, m *costMeter, bounded bool) 
 			if complete && payload <= keys.remaining {
 				keys.remaining -= payload
 				m.Charge(int64(n)*program.cost + program.batch.extra)
+				if err := m.Guard(); err != nil {
+					return nil, -1, err
+				}
 				continue
 			}
 			// No speculative cost was published. Replay only this block, with
@@ -111,6 +114,9 @@ func (keys *groupSortKeys) decorate(r *typedReader, m *costMeter, bounded bool) 
 		}
 		last, err := keys.evalOrdered(b, &active, dst, r.env, m, poll && program == nil)
 		if err != nil {
+			return nil, -1, err
+		}
+		if err := m.Guard(); err != nil {
 			return nil, -1, err
 		}
 		if last >= 0 {

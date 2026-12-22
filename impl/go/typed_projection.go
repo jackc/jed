@@ -118,7 +118,15 @@ func (p *typedProjection) emitMixed(b *typedBlock, i int, m *costMeter, dest *ty
 		if mix.charges != nil && mix.charges[j] != nil {
 			cost += mix.charges[j][i]
 		}
-		m.Charge(cost)
+		// Earlier residuals may already have run. Recover evaluator
+		// checkpoints only for the native expression at the boundary.
+		if !m.canBatchCosts() && m.pendingTrips(cost) {
+			if _, err := p.plan.projections[j].eval(b.row(i), p.env, m); err != nil {
+				return nil, err
+			}
+		} else {
+			m.Charge(cost)
+		}
 		c := &p.batch.columns[x.slot]
 		if dest != nil {
 			cols[j].transfer(at, c, i, &dest.text)

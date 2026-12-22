@@ -353,7 +353,13 @@ func (c *batchColumn) groupWords(n int, words *[typedBatchRows]uint64) {
 }
 
 func (g *pipelineGroups) finish() (groupOutput, error) {
-	return finishGroups(g.plan, g.inputTypes, g.table, g.fold, g.env, g.meter, g.bounded)
+	// Unlike the packed aggregate attempt, this input cannot rewind
+	// the meter if HAVING or ORDER BY reaches a ceiling mid-block.
+	types := g.inputTypes
+	if !g.meter.canBatchCosts() {
+		types = nil
+	}
+	return finishGroups(g.plan, types, g.table, g.fold, g.env, g.meter, g.bounded)
 }
 
 // Decimal GROUP BY uses the ordinary scan and filter schedule. Only

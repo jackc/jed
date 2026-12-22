@@ -648,10 +648,15 @@ func (r *typedReader) filterBlocks(m *costMeter, predicate *rExpr, poll bool) er
 			if err := r.filterOrdered(k, predicate, scratch, m, false); err != nil {
 				return err
 			}
-		} else {
-			m.Charge(pb.charge + r.batch.extra)
-			*active = found.yes
-			r.count -= n - selectedCount(active)
+			continue
+		}
+		m.Charge(pb.charge + r.batch.extra)
+		*active = found.yes
+		r.count -= n - selectedCount(active)
+		// HAVING can run inside a discardable aggregate attempt. Bound
+		// speculative work to one block if the predicate reaches a limit.
+		if err := m.Guard(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -691,7 +696,7 @@ func (r *typedReader) filterOrdered(k int, f *rExpr, scratch *typedRowScratch, m
 			}
 		}
 	}
-	return nil
+	return m.Guard()
 }
 
 func (r *typedReader) evaluate(active *[4]uint64) bool {
@@ -783,15 +788,20 @@ func (p *typedProjection) next(m *costMeter, dest *typedRelation) ([]Value, erro
 				if p.charges != nil {
 					cost += p.charges[i]
 				}
-				m.Charge(cost)
-				if dest != nil {
-					return nil, p.retainOutput(dest, i, m)
+				// The cursor cannot rewind. Use the evaluator below if the
+				// projection could trip a guard, including the entry check
+				// on a bare column immediately after row_produced.
+				if m.canBatchCosts() || !m.pendingTrips(cost) {
+					m.Charge(cost)
+					if dest != nil {
+						return nil, p.retainOutput(dest, i, m)
+					}
+					out := make([]Value, len(p.roots))
+					for j, x := range p.roots {
+						out[j] = p.batch.columns[x.slot].value(i)
+					}
+					return out, nil
 				}
-				out := make([]Value, len(p.roots))
-				for j, x := range p.roots {
-					out[j] = p.batch.columns[x.slot].value(i)
-				}
-				return out, nil
 			}
 			row := b.row(i)
 			out := make([]Value, len(p.roots))

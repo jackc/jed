@@ -601,6 +601,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     reuses bounded storage across input windows.
     [Packed text validation](spec/design/go-typed-execution.md#sharing-packed-text-validation)
     is shared by typed readers of an immutable resident column.
+    [Metered group results](spec/design/go-typed-execution.md#resident-group-results-under-cost-ceilings)
+    retain typed finalization and ordering inside the packed aggregate attempt.
 
 ---
 

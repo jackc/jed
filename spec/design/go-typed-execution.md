@@ -2170,8 +2170,7 @@ The current threshold is 128 groups (half a block). Direct or computed keys and
 supported results can use the same finalizer over packed scans,
 inline pipelines and owned inputs. This includes COUNT, integer SUM
 returning i64, floating SUM and AVG, supported extrema and [exact numeric aggregates](#exact-numeric-group-results).
-Non-C ordering,
-cost ceilings, profiling and replayed pipeline inputs keep their
+Non-C ordering, profiling and replayed pipeline inputs keep their
 existing paths. The prefix heap bounds the **positions**, while the
 complete typed result still occupies space proportional to the group
 count. When the prefix exceeds half the groups, the full position
@@ -3974,3 +3973,27 @@ queries respectively). Counting code points for comparison charges
 then led at 25.3%. The [shared cases](../conformance/suites/query/typed_text_predicates.test)
 pin charges and results when successive queries change the bound
 on the same column used for MIN and MAX.
+
+## Resident group results under cost ceilings
+
+For a packed base table, keep resident group finalization, HAVING,
+key evaluation and position sorting inside the existing discardable
+[aggregate attempt](cost.md#61-the-columnar-lanes-under-a-ceiling).
+All input charges must fit before finalization. Check newly charged
+work at each block of predicates and computed keys, and keep the
+existing checks for variable sort payloads. An error or a reached
+ceiling before publication discards the attempt and restores the
+meter for ordinary evaluation. Cancellation still stops immediately.
+
+Once the cursor is returned, projection is observable one row at a
+time. Charge production first, then use the prepared expression costs
+only if the whole charge fits strictly below the ceiling. At the
+boundary evaluate the current row in expression order to preserve
+each guard, even for a bare reference. A mixed list can include an
+already evaluated residual, so restrict any replay to the current
+expression. Never rerun earlier rows or a residual that has executed.
+
+Statement and lifetime limits use the same remaining-budget check.
+Active query memory accounting, spills, non-discardable plans and
+readers outside the packed aggregate attempt keep their existing
+admission and execution rules.

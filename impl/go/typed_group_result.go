@@ -81,10 +81,12 @@ func groupLayout(t *colType) (layoutClass, bool) {
 	return typedLayout(t)
 }
 
+// Under a cost ceiling only aggColumnar supplies input types. Its caller
+// can discard all blocking work and restore the meter before publication.
 func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *costMeter, bounded bool) groupOutput {
 	// Amortize block allocation and binding over at least half a block.
 	if n < typedBatchRows/2 || p.hasWindow || p.distinct || p.distinctOn != 0 ||
-		!m.canBatchCosts() || m.queryMemoryActive() ||
+		m.queryMemoryActive() ||
 		env.exec.explainActual != nil || env.exec.laneTools().relationsOff {
 		return groupOutput{}
 	}
@@ -223,6 +225,10 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 	if out.reader == nil {
 		out.rows = make([]storedRow, n)
 	} else {
+		// The packed fold has just settled its pending scan and reduction costs.
+		if err := m.Guard(); err != nil {
+			return groupOutput{}, err
+		}
 		installed = out.reader.source.initGroupBlocks(dense, n, len(p.groupKeys), reuse)
 	}
 	zone := env.exec.session.timeZone
