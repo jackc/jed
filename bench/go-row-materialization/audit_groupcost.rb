@@ -8,7 +8,12 @@ edit("bench/go/internal/bench/runner.go") do |s|
   s
 end
 
-if MODE.start_with?("groupcost-output")
+if MODE == "groupcost-cte"
+  baseline = "15d85e11ddeb31271c530642bb3822fd1ae366db"
+  cases = %w[numeric wide_sum control_textscratch_cte control_gorder_cte control_ghaving_cte
+             control_gkeys_cte control_ckeys_cte control_gtext_cte control_totals_cte
+             control_bounds_cte control_gorder_top control_reuse_mixed]
+elsif MODE.start_with?("groupcost-output")
   baseline = "dbf98a0cf2a472b7033007e9ca6810e7b8a9fdd7"
   cases = %w[control_gorder_top control_gorder_unordered control_gorder_inline control_ghaving_rank
              control_gtext_sum control_ghaving_scalar control_totals_pipeline control_reuse_three
@@ -34,7 +39,7 @@ else
              control_ghaving_rank control_ghaving_scalar control_gkeys_rank control_gtext_sum
              control_reuse_three control_mixed_order full_scan_typed_project]
 end
-settings = if %w[groupcost-memory groupcost-output].include?(MODE)
+settings = if %w[groupcost-memory groupcost-output groupcost-cte].include?(MODE)
   {"default" => "", "finite" => "limited_memory"}
 else
   {"default" => "", "ceiling" => "limited_cost"}

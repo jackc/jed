@@ -4346,3 +4346,50 @@ rows one at a time. In both cases the input is released before HAVING.
 A resident attempt can rewind to its sealed input if a batch fails,
 the table or output would spill, or a reservation would fail. The
 ordinary executor then determines the exact spill or error prefix.
+
+The optimization applies to eligible single-input aggregate readers.
+A simultaneous cost ceiling still requires ordered execution. Filters
+that could observe the account during a speculative pass retain ordinary
+admission. DISTINCT, windows and joins keep their existing eligibility
+rules. No shared charge, spill or ordering rule changes.
+
+### Measurements for materialized CTE aggregates
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/ctemem.tsv)
+compare 15d85e11d with e22601ac7 on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each prepared query ran three warmups and twelve measured
+executions with cursor drain. All 144 comparisons matched checksums.
+Times below are medians with a 1,000,000,000-byte query memory limit.
+The final column gives the new build's median with unlimited memory.
+Allocated MB measures cumulative Go heap allocations per execution.
+
+| Materialized CTE consumer | Before ms | After ms | Speedup | Allocated MB before → after | Unlimited ms |
+|---|---:|---:|---:|---:|---:|
+| Integer groups ordered by key, top ten | 46.78 | 3.13 | 14.96× | 62.57 → 3.44 | 2.48 |
+| HAVING and computed rank | 57.83 | 3.28 | 17.65× | 72.31 → 4.18 | 2.54 |
+| Computed grouping key and rank | 63.35 | 3.57 | 17.73× | 92.74 → 4.22 | 2.95 |
+| Two grouping keys | 52.54 | 4.47 | 11.75× | 71.59 → 5.72 | 3.67 |
+| Computed text ordering | 61.39 | 3.66 | 16.78× | 74.40 → 5.24 | 2.86 |
+| Grouped decimal AVG and SUM | 46.11 | 11.26 | 4.10× | 60.85 → 5.65 | 5.19 |
+| Grouped decimal MAX and MIN | 40.44 | 6.94 | 5.83× | 56.83 → 3.65 | 4.38 |
+| Text predicates with COUNT and SUM | 14.63 | 3.53 | 4.15× | 21.61 → 5.49 | 3.24 |
+| Filtered integer SUM | 1.107 | 0.374 | 2.96× | 1.33 → 0.18 | 0.270 |
+| Bigint SUM | 1.260 | 0.452 | 2.79× | 1.45 → 0.18 | 0.290 |
+
+Each CTE improved in all six finite-account pairs. Under the same limit
+the direct top-ten control took 2.1% less time and the mixed decimal
+control took 0.8% more. With unlimited memory the largest median slowdown
+was 0.8%. The benchmark binary's text section grew by 5,984 bytes.
+
+The [previous](../../bench/go-row-materialization/results/2026-12-21/memory/output-trace.tsv)
+and [current](../../bench/go-row-materialization/results/2026-12-21/memory/cte-trace.tsv)
+traces agree on cost, peak bytes, spill-file count and failure status
+in all 116 cases. The top-ten CTE accounts for the same 31,258,624
+peak bytes and 800,137 cost units while eliminating 100,000 expanded
+rows, 500,000 generic folds and 265,536 spool pushes. The filtered SUM
+reduces 5,049 selected positions in batches and pushes just the empty
+key and result. The CTE join still expands 10,000 rows and pushes
+150,002 spool rows, making resident joins a useful next target.
+
+Run `mise run experiment:go-executor-audit memory-cte-trace` followed
+by `mise run experiment:go-executor-audit groupcost-cte`.

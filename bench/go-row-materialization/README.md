@@ -59,6 +59,11 @@ run `mise run experiment:go-executor-audit memory-output-trace`. The
 memory settings. The `groupcost-output-check` mode repeats the unlimited
 HAVING and top-K controls with longer samples.
 
+For [materialized CTE aggregates](../../spec/design/go-typed-execution.md#measurements-for-materialized-cte-aggregates),
+run `mise run experiment:go-executor-audit memory-cte-trace` for the
+conversion and spill counters, then `mise run experiment:go-executor-audit groupcost-cte`
+for six paired comparisons with and without a query memory limit.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached
