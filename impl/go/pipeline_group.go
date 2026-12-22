@@ -318,7 +318,7 @@ func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
 	if err := m.pollBatch(kept); err != nil {
 		return err
 	}
-	m.Charge(r.foldCost(kept) + g.fold.hashCharge)
+	m.Charge(r.expressionCost(kept) + g.fold.hashCharge)
 	if r.extrema != nil {
 		r.extrema.commit(nil, g.fold.dense, m)
 	}
@@ -384,8 +384,8 @@ func (g *pipelineGroups) finish() (groupOutput, error) {
 
 // Decimal GROUP BY uses the ordinary scan and filter schedule. Only
 // the resident input representation changes (memory.md §5.4).
-func residentDecimalGroup(p *selectPlan, types []colType, m *costMeter) bool {
-	if !p.isAgg || len(p.groupKeys) == 0 || len(p.rels) != 1 || p.distinct || p.hasWindow || !typedConsumerShape(p, m) {
+func residentDecimalGroup(p *selectPlan, types []colType, env *evalEnv, m *costMeter) bool {
+	if !p.isAgg || len(p.groupKeys) == 0 || len(p.rels) != 1 || p.distinct || p.hasWindow || !typedConsumerShape(p, env, m) {
 		return false
 	}
 	for _, k := range p.groupKeys {

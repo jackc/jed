@@ -629,6 +629,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     keep typed build and probe inputs, aggregate batches and ordered match positions.
     [Inline pipelines with both limits](spec/design/go-typed-execution.md#inline-pipelines-with-both-limits)
     batch chained filters and projections into whole aggregates, groups and owned CTE blocks.
+    [Derived projections over materialized CTEs](spec/design/go-typed-execution.md#derived-projections-above-materialized-ctes)
+    retain typed input through intermediate projections under both limits.
 
 ---
 

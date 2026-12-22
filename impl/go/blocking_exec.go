@@ -129,7 +129,7 @@ func blockingFilter(rows *rowSpool, p *selectPlan, env *evalEnv, m *costMeter, o
 			}
 			r.releaseRejected(m)
 			filtered.keepTyped(r)
-		} else if directDistinct(p) || r.countKey != nil || p.isAgg && meteredAggregateInput(p) {
+		} else if directDistinct(p) || r.countKey != nil || p.isAgg && meteredAggregateInput(p, &env.ctes) {
 			if err := r.filterSpool(filtered, m); err != nil {
 				return nil, err
 			}

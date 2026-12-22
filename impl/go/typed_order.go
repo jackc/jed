@@ -19,25 +19,43 @@ func (r *typedReader) releaseRejected(m *costMeter) {
 	}
 }
 
-// A direct DISTINCT finishes before the parent reads its first row.
-// An inline projection can instead stream and stop before finishing.
-func (rel *planRel) derivedDistinct() bool {
-	return rel.derived != nil && rel.derived.sel != nil && directDistinct(rel.derived.sel)
+// A direct DISTINCT finishes before its parent reads any rows. Filters
+// and projections over a materialized CTE also have a completed input,
+// even through multiple derived tables. An inline base scan might stream.
+func (rel *planRel) sealedInput(ctes *cteCtx) bool {
+	for !rel.lateral {
+		body, native := rel.typedProducer(ctes)
+		if native != nil {
+			return true
+		}
+		if body == nil || body.sel == nil {
+			return false
+		}
+		p := body.sel
+		if directDistinct(p) {
+			return true
+		}
+		if p.isAgg || !pipelineBlock(p) {
+			return false
+		}
+		rel = &p.rels[0]
+	}
+	return false
 }
 
 // These readers can replay a sealed input if WHERE, grouping or the
 // output spool fails admission under a live account.
-func meteredAggregateInput(p *selectPlan) bool {
-	return len(p.rels) == 1 && (p.rels[0].cte != nil || p.rels[0].derivedDistinct()) ||
+func meteredAggregateInput(p *selectPlan, ctes *cteCtx) bool {
+	return len(p.rels) == 1 && (p.rels[0].cte != nil || p.rels[0].sealedInput(ctes)) ||
 		len(p.rels) == 2 && p.phys.hashJoin != nil
 }
 
-func typedConsumerShape(p *selectPlan, m *costMeter) bool {
+func typedConsumerShape(p *selectPlan, env *evalEnv, m *costMeter) bool {
 	if p.isAgg {
 		if len(p.groupKeys) == 0 {
 			return len(p.order) == 0
 		}
-		if m.queryMemoryActive() && !meteredAggregateInput(p) {
+		if m.queryMemoryActive() && !meteredAggregateInput(p, &env.ctes) {
 			return false
 		}
 		if len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 {

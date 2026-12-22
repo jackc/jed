@@ -37,6 +37,8 @@ WITH a AS (SELECT id,x*2 AS v FROM pipe_c ORDER BY id DESC LIMIT 5 OFFSET 1), b 
 18
 
 # Materializing the middle stage yields the same groups.
+# max_cost: 1000
+# max_query_memory_bytes: 4096
 query III nosort
 WITH a AS (SELECT id,x*2 AS v FROM pipe_c ORDER BY id DESC LIMIT 5 OFFSET 1), b AS MATERIALIZED (SELECT v+id AS w,id%2 AS k FROM a WHERE id>1 LIMIT 4) SELECT k,count(*),sum(z) FROM (SELECT k,w*2 AS z FROM b WHERE k>=0 OFFSET 1) c GROUP BY k HAVING count(*)>0 ORDER BY k
 ----

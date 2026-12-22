@@ -75,7 +75,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 	if len(store.colTypes) > maxTypedSlots {
 		return nil
 	}
-	single := (directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, m)) &&
+	single := (directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, env, m)) &&
 		db.explainActual == nil && !db.laneTools().relationsOff && m.canBatchCosts()
 	if !single && !db.typedJoinEligible(p, m) {
 		return nil
@@ -295,7 +295,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	}
 	out := own.spool()
 	combinedTypes := append(append([]colType(nil), inputs[0].native.source.types...), inputs[1].native.source.types...)
-	if p.isAgg && typedConsumerShape(p, m) && len(combinedTypes) <= maxTypedSlots {
+	if p.isAgg && typedConsumerShape(p, env, m) && len(combinedTypes) <= maxTypedSlots {
 		if reader := bindTypedReader(p, env, combinedTypes); reader != nil {
 			out.startTyped(reader, combinedTypes)
 		}

@@ -699,6 +699,10 @@ func TestLeafTypedCTEPrefix(t *testing.T) {
 			"SELECT k,v+1 FROM c WHERE v>0 ORDER BY tag,k LIMIT 3",
 			"SELECT k,tag||'x',abs(v) FROM c ORDER BY tag,k LIMIT 3",
 			"SELECT count(*) FROM (SELECT tag,k,tag FROM c) d",
+			"SELECT k,count(*),sum(w) FROM (SELECT k,v*2 AS w FROM c WHERE v<>1 LIMIT 8 OFFSET 1) d GROUP BY k ORDER BY k",
+			"SELECT sum(w) FROM (SELECT 10/v AS w FROM c) d WHERE w>0",
+			"SELECT sum(w) FROM (SELECT 10/v AS w FROM c LIMIT 5) d",
+			"SELECT count(*),min(t) FROM (SELECT tag||'!' AS t FROM c ORDER BY v DESC LIMIT 7) d",
 			"SELECT count(*) FROM (SELECT DISTINCT tag,k FROM c) d",
 			"SELECT k,count(tag) FROM (SELECT DISTINCT tag,k FROM c) d WHERE k<>2 GROUP BY k ORDER BY k",
 			"SELECT DISTINCT tag,k,tag FROM c ORDER BY tag,k LIMIT 3 OFFSET 1",
@@ -825,6 +829,68 @@ func TestLeafTypedPipelinePollBatch(t *testing.T) {
 					t.Fatalf("closed=%v, phase=%d, n=%d: got %d %v, want %d %v", closed, phase, n, got.cancelSteps, err, want.cancelSteps, expected)
 				}
 			}
+		}
+	}
+}
+
+// A projection above a completed CTE keeps its own result reservation.
+// A declined group or sort must reuse that output without scanning the CTE again.
+func TestLeafTypedDerivedCTE(t *testing.T) {
+	const high = 1 << 26
+	for _, file := range []string{"", "derived-cte.jed"} {
+		s := laneSession(t, file, []string{
+			"CREATE TABLE r(id i32 PRIMARY KEY,k i32,v i32,d numeric(12,2),tag text)",
+			"INSERT INTO r SELECT g,g%317,CASE WHEN g%7=0 THEN NULL ELSE g%97 END,(g%111-55)/100.0,CASE WHEN g%11=0 THEN NULL WHEN g%5=0 THEN '東京' ELSE 'text'||g::text END FROM generate_series(1,1701) g",
+		})
+		run := blockingMemoryRun(t, s, file != "")
+		tools := s.engine.session.lane
+		const cte = "WITH c AS MATERIALIZED (SELECT id,k,v,d,tag FROM r)"
+		const layer = "(SELECT k,id,v*2 AS z,d,tag,tag AS unused FROM c WHERE v IS NULL OR v>2 LIMIT 1301 OFFSET 17) a"
+		for _, tc := range []struct {
+			sql     string
+			readers int
+			grouped bool
+		}{
+			{cte + " SELECT k,count(*),sum(z) FROM " + layer + " GROUP BY k HAVING count(*)>1 ORDER BY sum(z)+1,k LIMIT 7", 2, true},
+			{cte + " SELECT k,min(tag),sum(w),avg(q) FROM (SELECT k,tag,z+1 AS w,d*2 AS q FROM " + layer + " WHERE k>3 OFFSET 3) b GROUP BY k ORDER BY avg(q),k LIMIT 9", 3, true},
+			{cte + ", a AS NOT MATERIALIZED (SELECT k,v+id AS w FROM c LIMIT 1000) SELECT count(*),sum(z) FROM (SELECT k,w+1 AS z FROM a WHERE k<>0) b", 3, false},
+			{cte + " SELECT DISTINCT tag,k FROM " + layer + " ORDER BY tag,k LIMIT 7", 2, false},
+			{cte + " SELECT count(DISTINCT k) FROM " + layer, 2, false},
+			{cte + " SELECT k,row_number() OVER (ORDER BY tag,id) FROM " + layer + " ORDER BY tag,id LIMIT 5", 2, false},
+			{cte + " SELECT sum(z),min(tag) FROM " + layer, 2, false},
+		} {
+			sql := tc.sql
+			base := run(sql, true, high, 0)
+			if !strings.HasPrefix(base.out, "cost ") {
+				t.Fatal(sql, base.out)
+			}
+			for _, limits := range [][3]int64{
+				{high, base.cost + 1, high},
+				{0, base.cost + 1, high},
+				{high, 0, high},
+				{base.peak, base.cost + 1, high},
+				{base.peak - 1, base.cost + 1, high},
+				{base.peak * 2 / 3, base.cost - 1, high},
+				{high, base.cost - 1, high},
+				{high, base.cost + 1, 4096},
+				{high, base.cost - 1, 4096},
+			} {
+				s.setWorkMemRaw(int(limits[2]))
+				want := run(sql, true, limits[0], limits[1])
+				readers := tools.readers
+				got := run(sql, false, limits[0], limits[1])
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s %s limits %v: got %.80s cost %d peak %d spills %v, want %.80s cost %d peak %d spills %v", file, sql, limits, got.out, got.cost, got.peak, got.files, want.out, want.cost, want.peak, want.files)
+				}
+				if limits[2] == high && (limits[0] == high || limits[0] == 0) && (limits[1] == 0 || limits[1] > base.cost) {
+					if int(tools.readers-readers) != tc.readers || tc.grouped && (tools.typed.grouped != 1 || tools.typed.ordered != 1) {
+						t.Fatalf("%s %s limits %v readers %d paths %+v", file, sql, limits, tools.readers-readers, tools.typed)
+					}
+				}
+			}
+			s.setWorkMemRaw(high)
+			s.setMaxQueryMemoryBytesRaw(high)
+			laneSweepLifetime(t, s, sql, max(1, base.cost/6))
 		}
 	}
 }

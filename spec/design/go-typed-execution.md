@@ -4910,3 +4910,23 @@ logical prefix. This is the next place to measure sharing under limits.
 
 Run `mise run experiment:go-executor-audit review-limits-pipeline-trace`
 followed by `mise run experiment:go-executor-audit review-limits-pipeline`.
+
+## Derived projections above materialized CTEs
+
+A non-lateral chain of filter and projection SELECTs over a materialized
+CTE has a completed input even when the CTE is several levels down.
+Follow these single-input projections through derived tables and inline
+CTE references when deciding if a metered reader can use owned blocks.
+Stop at barriers. A direct DISTINCT remains independently eligible.
+The streaming decision still comes first. Do not turn a streaming base
+scan into a completed input to enable this optimization.
+
+Each projection runs once in its existing frame, with its own window,
+cost and admission. The parent charges the completed body and releases
+untouched payload bytes under its own column mask, as required by
+[memory.md](memory.md#5-q1-rows). A consumer can retry its
+filter, grouping or ordering over the owned output without reopening
+the producer. A materializing projection can commit selected rows of
+a block together when their cost and cumulative payload fit. On a
+possible crossing, evaluate that block in order. Lazy cursor pulls
+still expose one result at a time.

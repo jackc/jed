@@ -436,7 +436,7 @@ func (r *typedReader) columnPayload(j int) int64 {
 func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedReader, error) {
 	if db.explainActual != nil || db.laneTools().relationsOff ||
 		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow && !directRowNumber(p) || p.distinctOn != 0 ||
-		p.whereContradiction() || !typedConsumerShape(p, m) ||
+		p.whereContradiction() || !typedConsumerShape(p, env, m) ||
 		p.distinct && !directDistinct(p) || !m.canBatchCosts() && !db.meteredRelationReader(p, env) {
 		db.laneTools().typed.declinedShape++
 		return nil, nil
@@ -458,32 +458,35 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 // The producer finishes before the parent starts filtering. A crossing
 // can be resolved from its sealed input without repeating that work.
 func (db *engine) meteredRelationReader(p *selectPlan, env *evalEnv) bool {
-	rel := &p.rels[0]
-	sealed := rel.cte != nil && env.ctes.modes[*rel.cte] == cteMaterialize || rel.derivedDistinct()
-	return sealed && !db.laneTools().ceilingOff &&
+	return !db.laneTools().ceilingOff && p.rels[0].sealedInput(&env.ctes) &&
 		discardSafe(p.filter) && !observesGroupAccount(p.filter) && residentGroupExpressions(p)
+}
+
+// Resolve the same producer when checking a projection chain and when
+// binding its reader. A pushed predicate may have replanned this reference.
+func (rel *planRel) typedProducer(ctes *cteCtx) (*queryPlan, *typedRelation) {
+	if rel.cte == nil {
+		return rel.derived, nil
+	}
+	i := *rel.cte
+	switch ctes.modes[i] {
+	case cteMaterialize:
+		return nil, ctes.buffers[i].native
+	case cteInline:
+		if rel.derived != nil {
+			return rel.derived, nil
+		}
+		return &ctes.bindings[i].plan, nil
+	}
+	return nil, nil
 }
 
 // Inspect an inline body or an existing CTE buffer without running the
 // producer. Output layout inference and reader binding must agree.
 func (db *engine) typedSource(rel *planRel, ctes *cteCtx) ([]colType, *queryPlan, relationBuffer) {
-	body := rel.derived
-	if rel.cte != nil {
-		i := *rel.cte
-		switch ctes.modes[i] {
-		case cteMaterialize:
-			buf := ctes.buffers[i]
-			if buf.native == nil {
-				return nil, nil, relationBuffer{}
-			}
-			return buf.native.types, nil, buf
-		case cteInline:
-			if body == nil {
-				body = &ctes.bindings[i].plan
-			}
-		default:
-			return nil, nil, relationBuffer{}
-		}
+	body, native := rel.typedProducer(ctes)
+	if native != nil {
+		return native.types, nil, relationBuffer{native: native}
 	}
 	if body == nil {
 		return nil, nil, relationBuffer{}
@@ -880,6 +883,32 @@ func (r *typedReader) appendOutput(dest *typedRelation, i int) {
 	}
 }
 
+// Owned rows only grow the account, so the last row sets the peak.
+// Repeated projections owe separate payload charges even for shared slots.
+func (r *typedReader) reserveOutput(dest *typedRelation, active *[4]uint64, kept int, q queryAccount) bool {
+	size := int64(kept) * dest.rowBytes()
+	for _, x := range r.roots {
+		c := &r.batch.columns[x.slot]
+		if c.class != layoutVarbytes && c.class != layoutDecimal {
+			continue
+		}
+		for j, w := range active {
+			for ; w != 0; w &= w - 1 {
+				size += c.payloadBytes(j*64 + 63 - bits.TrailingZeros64(w))
+			}
+		}
+	}
+	return q.tryReserve(size)
+}
+
+func (r *typedReader) appendSelection(dest *typedRelation, active *[4]uint64) {
+	for j, w := range active {
+		for live := bits.Reverse64(w); live != 0; live &= live - 1 {
+			r.appendOutput(dest, j*64+bits.TrailingZeros64(live))
+		}
+	}
+}
+
 func (p *typedProjection) release(m *costMeter) {
 	if p != nil && p.retained != 0 {
 		m.releaseQuery(p.retained)
@@ -904,6 +933,29 @@ func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) erro
 			dest.appendDense(p.source, p.plan.projections)
 			m.Charge(n * costs.RowProduced)
 			return nil
+		}
+	}
+	// The collector wants the entire selected window. Keep the source
+	// reservation until the last output, and leave the first uncertain
+	// block untouched for next to settle in projection order.
+	if p.mixed == nil && !p.plan.distinct && m.cancel == nil {
+		for ; p.block < len(p.selected) && n > 0; p.block++ {
+			active := &p.selected[p.block]
+			kept := selectedCount(active)
+			if kept == 0 {
+				continue
+			}
+			p.loadBlock(p.inputBlock())
+			if !p.evaluate(active) {
+				break
+			}
+			cost := int64(kept)*costs.RowProduced + p.expressionCost(kept)
+			if m.pendingTrips(cost) || m.queryMemoryActive() && !p.reserveOutput(dest, active, kept, m.query) {
+				break
+			}
+			m.Charge(cost)
+			p.appendSelection(dest, active)
+			n -= int64(kept)
 		}
 	}
 	for range n {
@@ -1102,7 +1154,7 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 	return nil
 }
 
-func (r *typedReader) foldCost(n int) int64 {
+func (r *typedReader) expressionCost(n int) int64 {
 	return int64(n)*r.cost + r.batch.extra
 }
 
@@ -1111,7 +1163,7 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 	if err := m.pollBatch(n); err != nil {
 		return err
 	}
-	m.Charge(r.foldCost(n))
+	m.Charge(r.expressionCost(n))
 	if r.extrema != nil {
 		r.extrema.commit(accs, nil, m)
 	}

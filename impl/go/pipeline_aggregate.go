@@ -192,7 +192,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		kept := selectedCount(&active)
 		left -= charge
 		if kept != 0 && dest == nil {
-			left -= r.foldCost(kept)
+			left -= r.expressionCost(kept)
 			if left <= 0 {
 				tools.typed.replayed++
 				return nil
@@ -245,11 +245,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		if kept != 0 {
 			switch {
 			case dest != nil:
-				for i := range r.batch.rows {
-					if active[i/64]&(uint64(1)<<(63-i%64)) != 0 {
-						r.appendOutput(dest, i)
-					}
-				}
+				r.appendSelection(dest, &active)
 			case groups != nil:
 				err = groups.accumulate(r, kept)
 			default:
@@ -278,24 +274,6 @@ func (r *typedReader) stagePipelineTotals(accs []*acc) {
 			spec: j, slot: r.roots[j].slot, plan: a.plan, whole: new(acc),
 		})
 	}
-}
-
-// Owned rows only grow the account, so the last row sets the peak.
-// Repeated projections owe separate payload charges even for shared slots.
-func (r *typedReader) reserveOutput(dest *typedRelation, active *[4]uint64, kept int, q queryAccount) bool {
-	size := int64(kept) * dest.rowBytes()
-	for _, x := range r.roots {
-		c := &r.batch.columns[x.slot]
-		if c.class != layoutVarbytes && c.class != layoutDecimal {
-			continue
-		}
-		for j, w := range active {
-			for ; w != 0; w &= w - 1 {
-				size += c.payloadBytes(j*64 + 63 - bits.TrailingZeros64(w))
-			}
-		}
-	}
-	return q.tryReserve(size)
 }
 
 // Each link borrows just the slots its reader references. Window changes
