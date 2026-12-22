@@ -43,7 +43,11 @@
     {"name": "base_filtered", "rows": 10,
      "sql": "SELECT id%257 AS k,count(*),count(q),sum(p*q),min(q),max(q) FROM t WHERE id>10000 AND id<=90000 AND p>0 GROUP BY id%257 ORDER BY sum(p*q) DESC,k LIMIT 10"},
     {"name": "base_text_rank", "rows": 10,
-     "sql": "SELECT id%16384 AS k,min(status),max(status) FROM shipments GROUP BY id%16384 HAVING count(status)>4 ORDER BY min(status)||max(status),k LIMIT 10"}
+     "sql": "SELECT id%16384 AS k,min(status),max(status) FROM shipments GROUP BY id%16384 HAVING count(status)>4 ORDER BY min(status)||max(status),k LIMIT 10"},
+    {"name": "decimal_repeated", "rows": 10,
+     "sql": "SELECT k,avg(price*v+0.250)::text,count(price*v+0.250),sum(price*v+0.250)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"},
+    {"name": "decimal_aliases", "rows": 10,
+     "sql": "SELECT k,avg(a)::text,count(b),sum(c)::text FROM (SELECT k,price*v+0.250 AS a,price*v+0.250 AS b,price*v+0.250 AS c FROM readings ORDER BY id) t GROUP BY k ORDER BY k LIMIT 10"}
   ],
-  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"], ["control_totals_expr", "control_totals_pipeline"]]
+  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"], ["control_totals_expr", "control_totals_pipeline"], ["decimal_repeated", "decimal_aliases"]]
 }

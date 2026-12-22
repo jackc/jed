@@ -5234,3 +5234,19 @@ thresholds. Cancellation propagates. Only a completed fold hands its
 groups to the resident window. An in-memory scan also accounts for
 the masked input, surviving input with group state, and surviving input
 with finalized rows as separate phases.
+
+### Shared computed decimal operands in Rust and TypeScript
+
+Within a single typed projection or direct fold, reuse the slot for
+identical bounded decimal arithmetic. Match the ordered, resolved
+operations, input columns and exact constants including display scale.
+Keep the scope local to one stage so a filter or LIMIT still gates all
+work in subsequent stages. A shared slot feeds one exact total and
+non-NULL count per group for SUM and AVG. COUNT may also read its validity.
+
+Account for each occurrence of each operator, including nested arithmetic.
+NULL arithmetic still owes its base charge. Multiply the value-dependent
+decimal work only when both inputs are present. Preserve each logical
+aggregate transition's charge and payload change in aggregate order as
+for [bare slots](#fixed-decimals-in-rust-and-typescript-inline-chains).
+Finalization, width retries, memory admission and spill boundaries are unchanged.
