@@ -59,6 +59,8 @@ The [integer grouping results](typed-execution/results/2026-12-22-groups/report.
 measure chained projections feeding whole and grouped aggregates.
 The [text chain results](typed-execution/results/2026-12-22-text/report.md)
 cover reverse scans, text predicates and grouped text extrema.
+The [fixed decimal results](typed-execution/results/2026-12-22-decimal/report.md)
+measure exact arithmetic projections feeding grouped SUM and AVG.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
