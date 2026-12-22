@@ -5151,3 +5151,26 @@ logical payload change in aggregate order, including shrinkage after
 cancellation. Only finalize AVG by division, using the existing
 [decimal rules](decimal.md). Keep the ordinary group output and ordering
 boundary, including its spill and memory charges.
+
+### Resident group output in Rust and TypeScript inline chains
+
+Use the [resident group result](#resident-group-results) rules after a
+typed chain or owned reader has finished a single integer grouping set.
+Finalize every group in creation order and every aggregate in slot order,
+including hidden aggregates and groups outside LIMIT. Retain nullable
+integer, UTF-8 and exact decimal columns. Each AVG keeps its own result
+scale. For direct sort slots, including references appended as order
+expressions, compare the columns in key order with explicit NULL placement.
+Use creation ordinal as the last tie breaker. Select the prefix through
+OFFSET + LIMIT for small windows. Box only the rows pulled from the
+window, leaving projection and row charges with the cursor.
+
+For a [bounded sort](memory.md#661-the-bounded-group-table), the largest
+resident phase holds a full sorter run and a full output spool. Count all
+logical rows, appended expressions and key copies, even when represented
+by positions. Retain the output charge through emission. Without a sort,
+retain just the group rows. An eager sort only retains the group rows and
+appended expressions. Charge variable-width keys on all input groups.
+Use the ordinary stages for HAVING, computed keys, collation, a potential
+spill, a failed admission or a key charge that could reach a ceiling.
+Decide before publishing charges or evaluating any projection.

@@ -3,13 +3,13 @@
 # Instrument disposable copies only. Each worker runs each statement exactly once.
 # Reset at the execution boundary so open, prepare and fixture setup do not count.
 module TypedTrace
-  HEADER = %w[packed_rows spool_pushes scratch_files pipeline_batches pipeline_batch_rows owned_rows reader_rows session_delta].freeze
+  HEADER = %w[packed_rows spool_pushes scratch_files pipeline_batches pipeline_batch_rows owned_rows reader_rows group_rows session_delta].freeze
 
   def self.report(out, traces, checks, timing_dir)
     traces.each do |lang, results|
       files = ->(name) { Integer(results.fetch(name).fetch("scratch_files")) }
       abort "spill controls failed for #{lang}" unless files["spill"].positive? && files["resident"].zero?
-      %w[derived inline empty control_totals_pipeline].each do |name|
+      %w[derived inline empty].each do |name|
         counts = results.fetch(name)
         next if Integer(counts.fetch("packed_rows")).zero? &&
                 Integer(counts.fetch("pipeline_batches")).positive? &&
@@ -26,8 +26,14 @@ module TypedTrace
           Integer(counts.fetch("owned_rows")) == n && Integer(counts.fetch("reader_rows")) == n * readers
       end
       { "full_scan_relation_chain" => [100_000, 0], "full_scan_chainpipe_group" => [83_986, 192],
-        "full_scan_chainpipe_materialized" => [38_000, 192], "full_scan_textmm_chain" => [91_776, 96] }.each do |name, (n, pushes)|
+        "full_scan_chainpipe_materialized" => [38_000, 192], "full_scan_textmm_chain" => [91_776, 96],
+        "control_totals_pipeline" => [100_000, 0] }.each do |name, (n, go_pushes)|
         counts = results.fetch(name)
+        pushes = lang == "go" ? go_pushes : 0
+        if lang != "go" && name != "full_scan_relation_chain"
+          abort "#{lang} #{name}: boxed groups outside output window" unless
+            Integer(counts.fetch("group_rows")) == checks.fetch(name).fetch(:rows)
+        end
         abort "#{lang} #{name}: unexpected conversion #{counts}" unless
           Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")) == pushes
         if name == "full_scan_chainpipe_materialized"
@@ -93,7 +99,7 @@ module TypedTrace
 
   def self.rust
     File.open("impl/rust/src/lib.rs", "a") do |f|
-      f.puts "\npub static AUDIT: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];"
+      f.puts "\npub static AUDIT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];"
     end
     increment = ->(i) { "crate::AUDIT[#{i}].fetch_add(1, std::sync::atomic::Ordering::Relaxed);" }
     insert("impl/rust/src/format.rs", /pub\(crate\) fn row(?:_masked|_into)?\(&self, i: usize,?.*\{$/, increment[0], count: 3)
@@ -101,6 +107,7 @@ module TypedTrace
     insert("impl/rust/src/spillhost.rs", /fn create\(&self, kind: SpillKind\).* \{/, increment[2])
     insert("impl/rust/src/executor/pipeline.rs", /meter\.charge\(total\);/,
            "#{increment[3]} crate::AUDIT[4].fetch_add(scanned as u64, std::sync::atomic::Ordering::Relaxed);")
+    insert("impl/rust/src/executor/pipeline/chain/output.rs", /fn take_row.*\{/, increment[7])
     chain = "impl/rust/src/executor/pipeline/chain.rs"
     insert(chain, /meter\.charge\(pending\);(?=\n        Ok\(!fold.done\))/,
            "#{increment[3]} crate::AUDIT[4].fetch_add(scanned as u64, std::sync::atomic::Ordering::Relaxed);")
@@ -125,11 +132,12 @@ module TypedTrace
            "globalThis.audit[3]++; globalThis.audit[4] += end - first;")
     insert("impl/ts/src/typed_chain.ts", /meter\.charge\(pending\);/,
            "if (data) globalThis.audit[6] += scanned; else { globalThis.audit[3]++; globalThis.audit[4] += scanned; }")
+    insert("impl/ts/src/group_output.ts", /function groupRow.*\{/, "globalThis.audit[7]++;")
     owned = "impl/ts/src/integer_cte.ts"
     insert(owned, /meter\.releaseQuery\(held .*;/, "globalThis.audit[5] += data.length;")
     insert(owned, /meter\.releaseQuery\(filtered\);/, "globalThis.audit[6] += data.length;")
     worker = "bench/typed-execution/worker.ts"
-    insert(worker, /const \[path, plan, costLimit, memoryLimit\].*;/, "globalThis.audit = [0,0,0,0,0,0,0];")
+    insert(worker, /const \[path, plan, costLimit, memoryLimit\].*;/, "globalThis.audit = [0,0,0,0,0,0,0,0];")
     insert(worker, /let stats: string .*;/, "let before = 0n;")
     insert(worker, /queryMemoryPeak.value = 0;/, "globalThis.audit.fill(0); before = session.lifetimeCost();")
     insert(worker, /    console.log\(\[/, '...globalThis.audit, session.lifetimeCost() - before,')
@@ -143,6 +151,6 @@ module TypedTrace
     insert("impl/go/pipeline_aggregate.go", /tools.pipelineBatches\+\+/, "Audit[3]++; Audit[4] += n")
     worker = "bench/typed-execution/worker.go"
     insert(worker, /jed.ResetQueryMemoryPeak\(\)/, "clear(jed.Audit[:]); before := session.LifetimeCost()")
-    insert(worker, /stats = current/, 'for _, n := range jed.Audit { fmt.Printf("%d\t", n) }; fmt.Printf("-\t-\t%d\t", session.LifetimeCost() - before)')
+    insert(worker, /stats = current/, 'for _, n := range jed.Audit { fmt.Printf("%d\t", n) }; fmt.Printf("-\t-\t-\t%d\t", session.LifetimeCost() - before)')
   end
 end

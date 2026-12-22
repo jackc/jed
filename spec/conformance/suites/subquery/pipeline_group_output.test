@@ -1,0 +1,163 @@
+# Position ordering over finalized groups. All keys are charged before the output window.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.order_by_expr, query.order_by_keys, query.order_by_pk_scan, query.limit, query.offset, query.derived_table, query.table_alias, query.cte, query.group_by, query.aggregates, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.text, types.decimal, resource.cost_metering, resource.cost_limit, resource.key_metering, resource.query_memory
+
+statement ok
+CREATE TABLE sale (id integer PRIMARY KEY, k integer, price numeric(12,2), qty integer, tag text)
+
+statement ok
+INSERT INTO sale VALUES (1,9,1.20,2,'🍎'),(2,3,2,1,'Ａ'),(3,7,4,2,NULL),(4,8,1,2,'é'),(5,NULL,1,2,'á'),(6,1,4,5,'bar'),(7,2,NULL,1,''),(8,4,4,-1,'abc'),(9,5,1.90,2,'a'),(10,6,7,10,'bar'),(11,9,1.60,1,'😀'),(12,7,NULL,NULL,NULL),(13,6,1,-66,'Z'),(14,5,0.20,1,'bar')
+
+# Equal rounded averages, a hidden aggregate slot and two different NULL placements.
+# max_query_memory_bytes: 65536
+# max_cost: 275
+# cost: 274
+query ITT nosort
+SELECT k,avg(p)::text,sum(p)::text FROM (SELECT k,price*qty AS p FROM sale ORDER BY id DESC) d GROUP BY k ORDER BY avg(p) DESC NULLS FIRST,k NULLS FIRST LIMIT 3 OFFSET 2
+----
+7
+8.0000000000000000
+8.00
+NULL
+2.0000000000000000
+2.00
+3
+2.0000000000000000
+2.00
+
+# Byte order puts the emoji before fullwidth A in descending order.
+# max_query_memory_bytes: 65536
+# max_cost: 95
+# cost: 94
+query IIT nosort
+SELECT k,count(*),min(tag) AS name FROM (SELECT k,tag FROM sale) d GROUP BY k ORDER BY name DESC NULLS LAST,k DESC LIMIT 4 OFFSET 1
+----
+3
+1
+Ａ
+8
+1
+é
+NULL
+1
+á
+1
+1
+bar
+
+# Sort on an unprojected text extremum including NULL and empty strings.
+# max_query_memory_bytes: 65536
+# max_cost: 95
+# cost: 94
+query II nosort
+SELECT k,sum(q) AS n FROM (SELECT k,qty AS q,tag FROM sale) d GROUP BY k ORDER BY min(tag) ASC NULLS FIRST,n DESC,k LIMIT 4
+----
+7
+2
+2
+1
+6
+-56
+5
+3
+
+# The larger window crosses several equal SUM keys.
+# max_query_memory_bytes: 65536
+# max_cost: 124
+# cost: 123
+query IT nosort
+SELECT k,avg(p)::text FROM (SELECT k,price*qty AS p FROM sale) d GROUP BY k ORDER BY sum(p),k DESC NULLS LAST LIMIT 8 OFFSET 1
+----
+8
+2.0000000000000000
+3
+2.0000000000000000
+NULL
+2.0000000000000000
+9
+2.0000000000000000
+6
+2.0000000000000000
+5
+2.0000000000000000
+7
+8.0000000000000000
+1
+20.0000000000000000
+
+# Repeated decimal keys are charged even with zero output.
+# max_query_memory_bytes: 65536
+# max_cost: 158
+# cost: 157
+query IT nosort
+SELECT k,sum(p)::text FROM (SELECT k,price*qty AS p FROM sale) d GROUP BY k ORDER BY sum(p),sum(p),k LIMIT 0
+----
+
+# Clamp the offset before indexing the window.
+# max_query_memory_bytes: 65536
+# max_cost: 81
+# cost: 80
+query IT nosort
+SELECT k,max(tag) FROM (SELECT k,tag FROM sale) d GROUP BY k ORDER BY max(tag) OFFSET 9223372036854775807
+----
+
+# A materialized reader can order by a projected aggregate alias.
+# max_query_memory_bytes: 65536
+# max_cost: 89
+# cost: 88
+query III nosort
+WITH a AS MATERIALIZED (SELECT k,qty FROM sale) SELECT k,count(*),sum(qty) AS n FROM a GROUP BY k ORDER BY n DESC NULLS LAST,k LIMIT 3 OFFSET 1
+----
+5
+2
+3
+9
+2
+3
+7
+2
+2
+
+# The bounded sorter and output cannot coexist at this budget.
+# max_query_memory_bytes: 4096
+# max_cost: 275
+# cost: 274
+query ITT nosort
+SELECT k,avg(p)::text,sum(p)::text FROM (SELECT k,price*qty AS p FROM sale ORDER BY id DESC) d GROUP BY k ORDER BY avg(p) DESC NULLS FIRST,k NULLS FIRST LIMIT 3 OFFSET 2
+----
+7
+8.0000000000000000
+8.00
+NULL
+2.0000000000000000
+2.00
+3
+2.0000000000000000
+2.00
+
+# The eager sort retains its appended expressions without a second sort run.
+# work_mem: 0
+# max_query_memory_bytes: 4096
+# max_cost: 275
+# cost: 274
+query ITT nosort
+SELECT k,avg(p)::text,sum(p)::text FROM (SELECT k,price*qty AS p FROM sale ORDER BY id DESC) d GROUP BY k ORDER BY avg(p) DESC NULLS FIRST,k NULLS FIRST LIMIT 3 OFFSET 2
+----
+7
+8.0000000000000000
+8.00
+NULL
+2.0000000000000000
+2.00
+3
+2.0000000000000000
+2.00
+
+# The key charges cross the ceiling before any result can be emitted.
+# max_cost: 200
+statement error 54P01
+SELECT k,avg(p)::text,sum(p)::text FROM (SELECT k,price*qty AS p FROM sale ORDER BY id DESC) d GROUP BY k ORDER BY avg(p) DESC NULLS FIRST,k NULLS FIRST LIMIT 3 OFFSET 2
+
+# The last unit is disallowed even after the window has been selected.
+# max_cost: 274
+statement error 54P01
+SELECT k,avg(p)::text,sum(p)::text FROM (SELECT k,price*qty AS p FROM sale ORDER BY id DESC) d GROUP BY k ORDER BY avg(p) DESC NULLS FIRST,k NULLS FIRST LIMIT 3 OFFSET 2

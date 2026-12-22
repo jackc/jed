@@ -1,4 +1,5 @@
 //! Fold a packed scan or owned integer blocks through transient SELECT slots.
+mod output;
 use super::predicate::{Test, compare_charge};
 use super::*;
 use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
@@ -541,38 +542,7 @@ impl Chain {
 
     fn finish(self, plan: &SelectPlan, env: &EvalEnv, meter: &mut Meter) -> Result<Emitter> {
         meter.release_query(self.budget.held);
-        let mut rows = Vec::new();
-        let mut spool = self.budget.work.map(|_| env.exec.blocking_group_spool());
-        for g in self.groups {
-            meter.poll()?;
-            let mut row = Vec::with_capacity(plan.group_keys.len() + g.values.len());
-            if self.key.is_some() {
-                row.push(g.key.map_or(Value::Null, Value::Int))
-            }
-            let mut winners = g.winners.into_iter();
-            for (n, op) in g.values.into_iter().zip(&self.folds) {
-                row.push(match op {
-                    Fold::Decimal {
-                        slot, index, avg, ..
-                    } => g.totals[*index].finish(*slot, *avg)?,
-                    Fold::Text(..) => winners
-                        .next()
-                        .unwrap()
-                        .map_or(Value::Null, |w| Value::Text(w.value)),
-                    _ => n.map_or(Value::Null, Value::Int),
-                });
-            }
-            if let Some(out) = &mut spool {
-                out.push(row)?
-            } else {
-                rows.push(row)
-            }
-        }
-        let result = spool.map_or(
-            exec_scan::LaneGroups::Rows(rows),
-            exec_scan::LaneGroups::Spool,
-        );
-        env.exec.emit_lane_groups(plan, result, env, meter)
+        output::finish(self.groups, &self.folds, self.budget.work, plan, env, meter)
     }
 }
 

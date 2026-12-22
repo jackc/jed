@@ -17,8 +17,8 @@ import { type PNode, unboundedBound } from "./pmap.ts";
 import { postJoinFilter } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { isText } from "./types.ts";
-import { bindPredicate, chargeText, TextSlot, type Winner, winnerText } from "./pipeline_text.ts";
-import { intValue, nullValue, textValue } from "./value.ts";
+import { bindPredicate, chargeText, TextSlot, type Winner } from "./pipeline_text.ts";
+import { finalizeGroups, type GroupOutput } from "./group_output.ts";
 
 export type BatchWork = { units: bigint };
 type Owned = Exclude<CteBuffer, Row[]>;
@@ -26,7 +26,7 @@ export type ChainSource = { store: TableStore } | { data: Owned };
 type Slots = (Float64Array | undefined)[];
 type DecimalSlots = (DecimalSlot | undefined)[];
 type TextSlots = (TextSlot | undefined)[];
-type State = {
+export type GroupState = {
   totals: DecimalTotal[] | null;
   values: number[];
   winners: (Winner | undefined)[] | null;
@@ -153,7 +153,7 @@ export function* typedChainSteps(
   entry: number,
   work: number,
   meter: Meter,
-): Steps<Map<number, State> | null> {
+): Steps<GroupOutput | null> {
   const dynamic: BatchWork = { units: 0n };
   const reads: TextSlot[] = [];
   let text: TextSlots = [];
@@ -223,7 +223,7 @@ export function* typedChainSteps(
     } else return null;
   }
   const unit = COSTS.aggregateAccumulate * BigInt(folds.length);
-  const groups = new Map<number, State>();
+  const groups = new Map<number, GroupState>();
   const original = data ? data.rowBytes * data.length : 0;
   const width = MEMORY_ROW + values.length * MEMORY_VALUE;
   const output = MEMORY_ROW + (plan.groupKeys.length + folds.length) * MEMORY_VALUE;
@@ -243,7 +243,7 @@ export function* typedChainSteps(
   function create(k: number) {
     const bytes = data ? (groups.size + 1) * entry : held + entry;
     if ((work && bytes > work) || !admit(bytes)) return null;
-    const state: State = {
+    const state: GroupState = {
       values: folds.map(({ op }) => (op === "countStar" || op === "count" ? 0 : NULL_INTEGER)),
       winners: extrema ? [] : null,
       totals: totals.size ? [] : null,
@@ -418,20 +418,9 @@ export function* typedChainSteps(
     }
   }
   meter.releaseQuery(held);
-  return groups;
-}
-
-export function typedGroupRow(plan: SelectPlan, k: number, state: State): Row {
-  const box = (x: number) => (x === NULL_INTEGER ? nullValue() : intValue(BigInt(x)));
-  const row: Row = plan.groupKeys.length ? [box(k)] : [];
-  for (const [i, value] of state.values.entries()) {
-    const total = state.totals?.[i];
-    if (total) {
-      row.push(total.finish(plan.aggSpecs[i]!.plan === "avg"));
-      continue;
-    }
-    const w = state.winners?.[i];
-    row.push(w ? textValue(winnerText(w)) : box(value));
-  }
-  return row;
+  return yield* finalizeGroups(
+    plan,
+    groups,
+    folds.map((f) => !!f.lane && f.op !== "count"),
+  );
 }

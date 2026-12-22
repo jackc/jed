@@ -149,6 +149,8 @@ pub(crate) struct SpoolReader {
 }
 
 enum SpoolReaderInner {
+    // A resident operator can provide its window from typed positions.
+    Positions(Box<dyn Iterator<Item = Row>>),
     Memory(std::vec::IntoIter<Row>),
     Shared {
         rows: Arc<Vec<Row>>,
@@ -161,6 +163,16 @@ enum SpoolReaderInner {
     },
 }
 impl SpoolReader {
+    pub(crate) fn positions(
+        rows: impl Iterator<Item = Row> + 'static,
+        charge: StateCharge,
+    ) -> Self {
+        Self {
+            inner: SpoolReaderInner::Positions(Box::new(rows)),
+            charge,
+        }
+    }
+
     /// Return the consumed spool's charge now — the reader is discarded at this stage boundary or its
     /// emission completed (memory.md §6.6).
     pub(crate) fn release(&mut self) {
@@ -169,6 +181,7 @@ impl SpoolReader {
 
     pub(crate) fn next(&mut self) -> Result<Option<Row>> {
         match &mut self.inner {
+            SpoolReaderInner::Positions(rows) => Ok(rows.next()),
             SpoolReaderInner::Memory(rows) => Ok(rows.next()),
             SpoolReaderInner::Shared { rows, position } => {
                 let row = rows.get(*position).cloned();

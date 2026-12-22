@@ -295,7 +295,8 @@ import {
 import { type Collation, serializeTable, sortKey as collationSortKey } from "./collation.ts";
 import { Environment } from "./environment.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerRowsSteps } from "./integer_cte.ts";
-import { typedChainSteps, typedGroupRow, type ChainSource } from "./typed_chain.ts";
+import { groupWindow, groupRow } from "./group_output.ts";
+import { typedChainSteps, type ChainSource } from "./typed_chain.ts";
 import { bindIntegerFold, INTEGER_BATCH } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -35881,12 +35882,16 @@ export class Engine {
       meter.rewind(mark);
       return null;
     }
+    if (grouped) {
+      const window = yield* groupWindow(plan, groups, work, meter);
+      if (window) return window;
+    }
     const rows: Row[] = [];
     const out = work ? new RowSpool(work, this.spillSink!, meter.stateCharge()) : null;
     try {
-      for (const [key, state] of groups) {
+      for (let i = 0; i < groups.length; i++) {
         if (shouldCooperate()) yield COOPERATE;
-        const row = typedGroupRow(plan, key, state);
+        const row = groupRow(groups, i);
         if (out) out.push(row);
         else {
           meter.admitRow(row);

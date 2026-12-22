@@ -96,16 +96,15 @@ pipeline boundary. The derived, inline and empty cases must consume all
 100,000 inputs in batches with zero packed row reconstructions. For the
 materialized and shared CTEs the trace also checks that spool pushes
 stay bounded by the number of readers. Rust and TypeScript count the
-rows stored in typed CTE blocks and read from them. The integer chain
-checks require zero packed row reconstructions, 83,986 inputs for the
-limited inline grouping and exactly 192 final spool pushes for both
-grouped cases. The materialized variant checks that one typed reader
-consumes all 38,000 retained rows in Rust and TypeScript. The reverse text
-chain must consume 91,776 typed inputs with zero packed row reconstructions
-and 96 final spool pushes. The decimal totals query must consume all
-100,000 inputs in typed batches with no packed row reconstruction.
-A dash marks a
-counter without a probe. Session cost deltas must match across cores
-and equal the cursor costs for these queries. Traces
+rows stored in typed CTE blocks and read from them. The limited integer
+chain must consume 83,986 inputs, the reverse text chain 91,776 and the
+decimal totals query 100,000. Each must use typed batches with zero packed
+row reconstructions. The materialized variant checks that one typed
+reader consumes all 38,000 retained rows in Rust and TypeScript.
+Rust and TypeScript must emit the grouped chains without spool pushes
+and box exactly the output window, including only ten rows for decimal
+totals. The smaller Go integer and text groupings use 192 and 96 spool
+pushes respectively. A dash marks a counter without a probe. Session
+cost deltas must match across cores and equal cursor costs. Traces
 exclude open and preparation. They measure specific operations, so zero
 packed rows can still include individual cell reads and result construction.

@@ -9,7 +9,6 @@ import { NULL_INTEGER } from "./integer_pipeline.ts";
 import { colAtNow, colNumSlot, type PNode, type Span, storedIndex, storedLeaf } from "./pmap.ts";
 import type { BatchWork } from "./typed_chain.ts";
 import { isDecimal, isInteger } from "./types.ts";
-import { decimalValue, nullValue } from "./value.ts";
 
 export type DecimalSlot = { scale: number; value: bigint | null };
 export type DecimalOp = (node: PNode, i: number) => boolean;
@@ -154,10 +153,10 @@ export class DecimalTotal {
     this.size = size;
   }
 
-  finish(avg: boolean) {
-    if (this.count === 0n) return nullValue();
+  finish(avg: boolean): Decimal | null {
+    if (this.count === 0n) return null;
     const d = Decimal.fromBigInt(this.sum);
     const total = Decimal.fromParts(d.neg, this.scale, d.limbs);
-    return decimalValue(avg ? total.div(Decimal.fromBigInt(this.count)) : total.checkCap());
+    return avg ? total.div(Decimal.fromBigInt(this.count)) : total.checkCap();
   }
 }

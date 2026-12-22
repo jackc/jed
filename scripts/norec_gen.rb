@@ -7422,7 +7422,8 @@ end
 def gen_leaf_pipeline_group(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
              query.limit query.offset query.limit_short_circuit query.aggregates query.group_by
-             query.group_by_expr expr.case expr.text_concat types.decimal expr.decimal_arithmetic]
+             query.group_by_expr query.order_by_expr query.order_by_keys expr.case expr.text_concat
+             types.decimal expr.decimal_arithmetic]
   out, rows, str = seed_leaf_projections(seed, "grouped inline scan", extra)
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     body = "SELECT id,k%47 AS g,v*2 AS z FROM t ORDER BY id #{dir} LIMIT 891 OFFSET 81"
@@ -7493,9 +7494,17 @@ def gen_leaf_pipeline_group(seed)
     [key.to_s, products.empty? ? "NULL" : "#{sum}.00",
      tlp_avg(sum, products.size, min_scale: 2), products.size.to_s]
   end
+  # The same aggregate order with a CASE barrier checks both position
+  # selection and the ordinary sorter. Use the exact rendered SUM's
+  # integer part, then the unique key to resolve ties.
+  window = expected.each_slice(4).sort_by do |key, sum, _, count|
+    [-count.to_i, sum.to_i, key.to_i]
+  end.drop(5).take(7).flatten
   [test, control].each do |condition|
     body = "SELECT id%37 AS k,price*qty AS x FROM prices WHERE #{condition} ORDER BY id DESC LIMIT 623 OFFSET 7"
-    q(out, "IDDI", "SELECT k,sum(x),avg(x),count(x) FROM (#{body}) d GROUP BY k ORDER BY k", expected)
+    fold = "SELECT k,sum(x),avg(x),count(x) FROM (#{body}) d GROUP BY k"
+    q(out, "IDDI", "#{fold} ORDER BY k", expected)
+    q(out, "IDDI", "#{fold} ORDER BY count(x) DESC,sum(x),k LIMIT 7 OFFSET 5", window)
   end
   out.join("\n") + "\n"
 end

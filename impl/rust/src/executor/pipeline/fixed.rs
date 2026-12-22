@@ -164,12 +164,12 @@ impl Total {
         (self.before as usize * unit, self.groups as usize * unit)
     }
 
-    pub fn finish(&self, slot: Slot, avg: bool) -> Result<Value> {
+    pub fn finish(&self, slot: Slot, avg: bool) -> Result<Option<Decimal>> {
         if self.count == 0 {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         let d = Decimal::from_unscaled_i128(self.sum, slot.scale as i32);
-        Ok(Value::Decimal(if avg {
+        Ok(Some(if avg {
             d.div(&Decimal::from_i64(self.count))?
         } else {
             d.check_cap()?

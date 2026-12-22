@@ -650,6 +650,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and grouped text extrema alongside integer aggregates.
   - [x] [Fixed decimals in Rust and TypeScript inline chains](spec/design/go-typed-execution.md#fixed-decimals-in-rust-and-typescript-inline-chains)
     with exact arithmetic projections and shared grouped SUM and AVG.
+  - [x] [Resident group output in Rust and TypeScript](spec/design/go-typed-execution.md#resident-group-output-in-rust-and-typescript-inline-chains)
+    with typed finalization, stable position ordering and lazy LIMIT windows.
 
 ---
 
