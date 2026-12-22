@@ -573,3 +573,45 @@ func TestLeafTypedSpanDirectory(t *testing.T) {
 		}
 	}
 }
+
+// The logical copies of a CTE outlive different parts of the fold. Check
+// peak usage and the first failing reservation against a forced row reader.
+func TestLeafTypedCTEMemory(t *testing.T) {
+	for _, file := range []string{"", "cte-memory.jed"} {
+		s := laneSession(t, file, []string{
+			"CREATE TABLE r(id i32 PRIMARY KEY,k i32,d numeric(12,2),tag text)",
+			"INSERT INTO r SELECT g,g%521,CASE WHEN g%521=7 THEN NULL ELSE (g%97-40)/100.0 END,CASE WHEN g%7=0 THEN NULL WHEN g<=521 THEN 'long initial text winner' WHEN g%2=0 THEN '東京' ELSE 'abc' END FROM generate_series(1,1600) g",
+		})
+		run := groupMemoryRun(t, s, file != "")
+		const high = 1 << 28
+		const cte = "WITH c AS MATERIALIZED (SELECT id,k,d,tag FROM r) "
+		for _, query := range []string{
+			"SELECT k,count(*) FROM c GROUP BY k ORDER BY k LIMIT 3",
+			"SELECT k,min(tag),sum(d) FROM c WHERE id>12 GROUP BY k HAVING avg(d)>0 ORDER BY sum(d),k LIMIT 11 OFFSET 17",
+			"SELECT k%21,sum(id),min(d),max(d),count(d) FROM c GROUP BY k%21 ORDER BY k%21",
+			"SELECT lower(tag),min(d),max(d) FROM c GROUP BY lower(tag) ORDER BY lower(tag)",
+			"SELECT count(*),sum(k) FROM c WHERE id>21",
+			"SELECT count(*),sum(d),avg(d),min(tag),max(tag),min(d),max(d) FROM c WHERE k>0",
+			"SELECT sum(d),max(tag) FROM c WHERE k<0",
+			"SELECT k,count(*) FROM c GROUP BY k ORDER BY 1/(k-300),k LIMIT 4",
+		} {
+			sql := cte + query
+			s.setWorkMemRaw(high)
+			base := run(sql, true, high, 0)
+			if !strings.HasPrefix(base.out, "cost ") && !strings.HasPrefix(base.out, "22012") {
+				t.Fatal(sql, base.out)
+			}
+			for _, limits := range [][3]int64{{high, 0, high}, {base.peak, 0, high}, {base.peak - 1, 0, high}, {base.peak * 3 / 4, 0, high}, {high, base.cost - 2, high}, {high, 0, 150000}} {
+				s.setWorkMemRaw(int(limits[2]))
+				want := run(sql, true, limits[0], limits[1])
+				got := run(sql, false, limits[0], limits[1])
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s %s limits %v: got %.80s cost %d peak %d spills %v, want %.80s cost %d peak %d spills %v", file, sql, limits, got.out, got.cost, got.peak, got.files, want.out, want.cost, want.peak, want.files)
+				}
+				if limits[1] == 0 && limits[0] >= base.peak && limits[2] == high && strings.HasPrefix(base.out, "cost ") && strings.Contains(query, "GROUP BY") && s.engine.session.lane.typed.grouped == 0 {
+					t.Fatalf("%s: expected typed groups for %s: %+v", file, query, s.engine.session.lane.typed)
+				}
+			}
+		}
+	}
+}

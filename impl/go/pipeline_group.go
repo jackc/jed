@@ -9,6 +9,7 @@ import (
 // batch boundary, leaving ordinary accumulators for the remaining rows.
 type pipelineGroups struct {
 	pipeline       *inlinePipeline
+	buffered       *bufferedGroupMemory
 	plan           *selectPlan
 	env            *evalEnv
 	meter          *costMeter
@@ -200,8 +201,15 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 	r.cost += g.keyExprs.cost
 	f := &groupFold{specs: g.plan.aggSpecs, types: r.operands, extrema: r.extrema}
 	f.reuse = sharedAggregates(f.specs, r.roots, g.meter, true)
-	f.initBatchIndex(&g.keyExprs, &r.batch, g.plan.groupKeys)
-	d := f.initDense()
+	var d *denseGroups
+	if len(g.keys) == 0 {
+		// A materialized whole-table fold has just ordinal zero.
+		d = &denseGroups{}
+		f.dense = d
+	} else {
+		f.initBatchIndex(&g.keyExprs, &r.batch, g.plan.groupKeys)
+		d = f.initDense()
+	}
 	bySlot := make(map[int]int)
 	for i, x := range r.roots {
 		if f.reuse.skipFold(i) {
@@ -282,7 +290,17 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 			group := f.pendingGroup(j)
 			t.entries[j] = g.base + f.entryPayload(d.n+j, &group)
 		}
+		if g.buffered != nil && g.bounded {
+			t.keyOverhead = g.base - g.buffered.keyWidth
+		}
 		t.prepare(active, nil, d)
+	}
+	if g.buffered != nil {
+		if !g.admitBufferedBatch(bytes, remaining) {
+			return false
+		}
+		f.commitGroups()
+		return true
 	}
 	delta, ok := reserveGroupBatch(r.extrema, g.charge, g.bounded, bytes, remaining)
 	if !ok {
@@ -384,6 +402,62 @@ func residentDecimalGroup(p *selectPlan, types []colType, m *costMeter) bool {
 	return false
 }
 
+// Measure changes without publishing any charges until the entire
+// materialized fold is known to fit. The input is already charged.
+type bufferedGroupMemory struct {
+	free, decoration     int64
+	keyWidth, keys, peak int64
+}
+
+func (g *pipelineGroups) admitBufferedBatch(entries, remaining int64) bool {
+	b := g.buffered
+	b.decoration += g.keyExprs.payload
+	if !g.bounded {
+		// Eager groups hold only their keys until finalization.
+		g.resident += entries
+		return g.resident <= b.free-b.decoration
+	}
+	// The key spool grows monotonically and is always smaller than
+	// the map. The map changes size only after a complete row.
+	f := g.fold
+	keys := int64(f.added)*b.keyWidth + f.keyBytes
+	delta, mapPeak, combined := entries, entries, entries+keys
+	if t := f.extrema; t != nil {
+		delta, mapPeak, combined = t.delta, t.rowPeak, t.spoolPeak
+	}
+	b.peak = max(b.peak, g.resident+b.keys+combined)
+	b.keys += keys
+	g.resident += delta
+	return mapPeak <= remaining && b.peak <= b.free-b.decoration
+}
+
+func (g *pipelineGroups) admitBufferedOutput(r *typedReader, out *groupOutput) bool {
+	b := g.buffered
+	var size int64
+	if out.reader != nil {
+		size = out.reader.source.measure(nil, nil)
+	} else {
+		size = measureRows(g.meter.query, out.rows)
+	}
+	// Eager entries are replaced one by one. Each result includes
+	// the key and has at least the size of its entry.
+	peak := b.decoration + size
+	if g.bounded {
+		// The map, first-seen key spool and input survive output
+		// creation. The decorated input replaces its source earlier.
+		if size > int64(g.env.exec.session.workMem) {
+			return false
+		}
+		peak = b.decoration + max(b.peak, g.resident+b.keys+size)
+		if len(r.plan.groupExprs) > 0 {
+			peak = max(peak, r.retained+b.decoration)
+		}
+	}
+	// Release the probe before the caller transfers the result into
+	// the ordinary group output path. No expression runs in between.
+	return g.charge.tryReserveDirect(peak)
+}
+
 // The sealed input can be traversed again. A speculative trap or a
 // group table that would spill returns to the original blocking fold,
 // before any group or aggregate has been published.
@@ -408,6 +482,13 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 		return groupOutput{}, false, nil
 	}
 	mark := m.mark()
+	if m.queryMemoryActive() {
+		g.buffered = &bufferedGroupMemory{
+			free:       m.query.limit - mark.queryUsed,
+			decoration: int64(r.count) * memoryValue * int64(len(r.plan.groupExprs)),
+			keyWidth:   memoryRow + int64(len(g.keys))*memoryValue,
+		}
+	}
 	for k := range r.source.blocks {
 		active := &r.selected[k]
 		n := selectedCount(active)
@@ -437,7 +518,13 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 			return groupOutput{}, false, err
 		}
 	}
-	tools.grouped++
 	rows, err := g.finish()
+	if g.buffered != nil && (err != nil || !g.admitBufferedOutput(r, &rows)) {
+		// Ordinary finalization can spill before a later error.
+		tools.replayed++
+		m.rewind(mark)
+		return groupOutput{}, false, nil
+	}
+	tools.grouped++
 	return rows, true, err
 }

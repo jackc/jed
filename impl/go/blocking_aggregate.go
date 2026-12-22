@@ -403,25 +403,29 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 				}
 				return groups.put(key, state)
 			}
-			if rows.native != nil && len(p.groupKeys) == 0 && rows.native.wholeFits(groups, seen) {
-				// Every intermediate state fits. Repack once and use
-				// the ordinary finalization below.
+			var folded bool
+			if r := rows.native; r != nil && len(p.groupKeys) == 0 && (m.queryMemoryActive() || r.wholeFits(groups, seen)) {
 				if state, ok, resident := groups.residentGet(makeRowKey(nil)); ok && resident {
 					accs := make([]*acc, len(p.aggSpecs))
 					for j, spec := range p.aggSpecs {
 						accs[j] = newAccFromSpec(spec, db.session.timeZone)
 					}
-					if err := rows.native.fold(accs, m); err != nil {
+					var err error
+					folded, err = r.foldResident(accs, groups, m)
+					if err != nil {
 						return err
 					}
-					for j, a := range accs {
-						state[j+1] = CompositeValue(blockingAccRow(a))
+					if folded {
+						for j, a := range accs {
+							state[j+1] = CompositeValue(blockingAccRow(a))
+						}
 					}
-				} else if err := rows.each(foldRow); err != nil {
+				}
+			}
+			if !folded {
+				if err := rows.each(foldRow); err != nil {
 					return err
 				}
-			} else if err := rows.each(foldRow); err != nil {
-				return err
 			}
 			return keys.each(func(key storedRow) error {
 				state, _, err := groups.get(key)

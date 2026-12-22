@@ -17,6 +17,9 @@ type pendingReductions struct {
 	entries                    [typedBatchRows]int64 // sizes of new groups in creation order
 	n                          int
 	cost, delta, peak, rowPeak int64
+	// A blocking aggregate writes a separate key row on first sight.
+	// Its map entry exceeds that row by a fixed number of bytes.
+	keyOverhead, spoolPeak int64
 }
 
 type pendingReduction struct {
@@ -295,6 +298,8 @@ func (t *pendingReductions) prepareGroups(active [4]uint64, d *denseGroups, left
 	// One index entry per distinct ordinal, at most half full.
 	// Store slot+1 so zero marks an empty entry.
 	var slots [2 * typedBatchRows]uint16
+	var keyRows int64
+	t.spoolPeak = 0
 	const mask = len(slots) - 1
 	for j, w := range active {
 		for live := bits.Reverse64(w); live != 0; live &= live - 1 {
@@ -315,7 +320,9 @@ func (t *pendingReductions) prepareGroups(active [4]uint64, d *denseGroups, left
 				t.ids[slot] = id
 				slots[at] = uint16(slot + 1)
 				if id >= d.n {
-					t.delta += t.entries[id-d.n]
+					entry := t.entries[id-d.n]
+					t.delta += entry
+					keyRows += entry - t.keyOverhead
 					t.peak = max(t.peak, t.delta)
 				}
 			}
@@ -341,6 +348,9 @@ func (t *pendingReductions) prepareGroups(active [4]uint64, d *denseGroups, left
 			}
 			// Work memory observes the total after the entire row.
 			t.rowPeak = max(t.rowPeak, t.delta)
+			if t.keyOverhead != 0 {
+				t.spoolPeak = max(t.spoolPeak, t.delta+keyRows)
+			}
 		}
 	}
 	return true

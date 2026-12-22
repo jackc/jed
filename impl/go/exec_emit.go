@@ -1099,7 +1099,8 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		}
 		if ok {
 			if result.reader != nil {
-				return result.project(meter, false)
+				meter.releaseQuery(native.retained)
+				return result.emit(plan, env, meter, nil, nil)
 			}
 			if err := admitAggRows(result.rows, meter); err != nil {
 				return emitter{}, err

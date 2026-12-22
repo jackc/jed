@@ -122,16 +122,20 @@ func blockingFilter(rows *rowSpool, p *selectPlan, env *evalEnv, m *costMeter, o
 	}
 	filtered := own.spool()
 	var err error
-	// Without a query ceiling, the filtered spool is guaranteed to
-	// fit if its source did. With a ceiling retain per-row admission
-	// so an early spill and the peak reservation are unchanged.
-	if rows.native != nil && !m.queryMemoryActive() {
-		err = rows.native.selectRows(m)
-		if err == nil {
-			rows.native.releaseRejected(m)
-			filtered.keepTyped(rows.native)
+	if r := rows.native; r != nil {
+		if !m.queryMemoryActive() {
+			if err := r.selectRows(m); err != nil {
+				return nil, err
+			}
+			r.releaseRejected(m)
+			filtered.keepTyped(r)
+		} else if p.isAgg && len(p.rels) == 1 && p.rels[0].cte != nil {
+			if err := r.filterSpool(filtered, m); err != nil {
+				return nil, err
+			}
 		}
-	} else {
+	}
+	if filtered.native == nil {
 		err = rows.each(func(row storedRow) error {
 			if err := m.PollStep(); err != nil {
 				return err
@@ -500,7 +504,7 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 			if ok {
 				if result.reader != nil {
 					rows.close()
-					return result.project(m, true)
+					return result.emit(p, env, m, own, &escaped)
 				}
 				grouped, err = result.toSpool(own)
 				if err != nil {

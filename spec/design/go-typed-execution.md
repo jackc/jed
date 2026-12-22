@@ -4324,3 +4324,25 @@ of row conversion.
 Run the following modes of `mise run experiment:go-executor-audit`
 separately in this order — `memory-output-trace`, `groupcost-output`
 and `groupcost-output-check`.
+
+## Materialized CTE aggregates with a live memory account
+
+A reader can keep a materialized CTE in typed blocks while paying for
+the same logical copies as the [ordinary executor](memory.md#66-spill-capable-structures-and-work_mem).
+Each reference pays for its scan and masked relation. On a spill-capable
+host the WHERE spool must fit alongside the input spool, even without
+a predicate. Readers share immutable values and own their selection
+bitmaps. A rejected pass returns to ordinary admission in input order.
+
+For a resident blocking aggregate, the key spool and the packed state
+map are separate work-memory owners. Each new group contributes its key
+to both. The map changes size at the end of each row, including signed
+changes in exact totals and winner payloads. Both owners remain live
+alongside the input until all finalized rows have entered the output
+spool. A whole-table fold starts with the ordinary empty key and fresh
+state. On an eager host the group entries instead give way to result
+rows one at a time. In both cases the input is released before HAVING.
+
+A resident attempt can rewind to its sealed input if a batch fails,
+the table or output would spill, or a reservation would fail. The
+ordinary executor then determines the exact spill or error prefix.

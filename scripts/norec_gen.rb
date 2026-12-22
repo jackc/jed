@@ -7781,7 +7781,7 @@ end
 def gen_leaf_expr_group(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
-           query.aggregates query.aggregate_filter query.having query.group_by query.group_by_expr query.order_by
+           query.cte query.aggregates query.aggregate_filter query.having query.group_by query.group_by_expr query.order_by
            query.order_by_expr query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic expr.decimal_arithmetic
            expr.case expr.like expr.text_concat func.casing func.abs types.i16 types.i32 types.i64 types.text types.f64 types.decimal cast.operator resource.cost_metering resource.cost_limit resource.query_memory null.three_valued]
   out = header(seed, req, "computed groups versus a no-op aggregate filter")
@@ -7872,6 +7872,13 @@ def gen_leaf_expr_group(seed)
             "GROUP BY #{key} ORDER BY #{key} LIMIT 13 OFFSET 251"
       q(out, types, sql, expected)
     end
+  end
+  # Carry the same buckets through a metered, materialized reader.
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    sql = "WITH c AS MATERIALIZED (SELECT (id%521)*4096 AS k,v FROM t) " \
+          "SELECT k,count(*)#{filter},sum(v) FROM c GROUP BY k ORDER BY k LIMIT 13 OFFSET 251"
+    out << "# max_query_memory_bytes: 1000000"
+    q(out, "III", sql, expected)
   end
   # Use pairs of exactly representable inputs so AVG is exact too.
   # Cross an output block boundary with NULL-only and mixed groups.

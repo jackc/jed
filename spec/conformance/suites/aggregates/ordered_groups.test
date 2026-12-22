@@ -36,6 +36,49 @@ NULL
 -15
 -12
 
+# A metered reference masks the unused text column. The input, group
+# state, key order and completed output overlap before top-K selection.
+# max_query_memory_bytes: 1000000
+# cost: 16480
+query IIIIII nosort
+WITH c AS MATERIALIZED (SELECT k,v,tag FROM t)
+SELECT k,count(*),count(v),sum(v),min(v),max(v) FROM c GROUP BY k ORDER BY k DESC NULLS FIRST LIMIT 4
+----
+NULL
+3
+0
+NULL
+NULL
+NULL
+2129920
+3
+3
+-39
+-16
+-10
+2125824
+3
+2
+-31
+-17
+-14
+2121728
+3
+2
+-27
+-15
+-12
+
+# max_query_memory_bytes: 1000000
+# cost: 8253
+query IIT nosort
+WITH c AS MATERIALIZED (SELECT k,v,tag FROM t)
+SELECT count(*),sum(v),min(tag) FROM c WHERE k IS NULL
+----
+3
+NULL
+abc
+
 # A materialized reader carries the final partial block and the NULL
 # representative through floating-point grouping and ordered selection.
 query RII nosort

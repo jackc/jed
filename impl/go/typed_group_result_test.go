@@ -391,6 +391,34 @@ func TestLeafTypedGroupCeilingPull(t *testing.T) {
 	}
 }
 
+type groupMemoryOutcome struct {
+	out        string
+	cost, peak int64
+	files      *joinTestSpill
+}
+
+func groupMemoryRun(t *testing.T, s *Session, disk bool) func(string, bool, int64, int64) groupMemoryOutcome {
+	tools := s.engine.session.lane
+	return func(sql string, off bool, mem, limit int64) groupMemoryOutcome {
+		tools.relationsOff = off
+		tools.typed = executionPaths{}
+		s.setMaxQueryMemoryBytesRaw(mem)
+		s.setMaxCostRaw(limit)
+		var files *joinTestSpill
+		if disk {
+			files = &joinTestSpill{}
+			s.engine.spill = files
+		}
+		resetQueryMemoryPeak()
+		before := queryMemoryUnderflowsForTooling()
+		out, cost := laneMeteredOutcome(s, sql)
+		if queryMemoryUnderflowsForTooling() != before {
+			t.Fatalf("account underflow for %s", sql)
+		}
+		return groupMemoryOutcome{out, cost, queryMemoryPeakForTooling(), files}
+	}
+}
+
 // Hold the input and settings constant while forcing the ordinary group
 // output path. Compare admission and failure prefixes as well as SQL rows.
 func TestLeafTypedGroupMemory(t *testing.T) {
@@ -400,29 +428,7 @@ func TestLeafTypedGroupMemory(t *testing.T) {
 			"INSERT INTO r SELECT g,g%521,CASE WHEN g%521=7 THEN NULL ELSE (g%97-40)/100.0 END,CASE WHEN g%7=0 THEN NULL WHEN g%2=0 THEN '東京' ELSE 'xyz' END FROM generate_series(1,1600) g",
 		})
 		tools := s.engine.session.lane
-		type outcome struct {
-			out        string
-			cost, peak int64
-			files      *joinTestSpill
-		}
-		run := func(sql string, off bool, mem, limit int64) outcome {
-			tools.relationsOff = off
-			tools.typed = executionPaths{}
-			s.setMaxQueryMemoryBytesRaw(mem)
-			s.setMaxCostRaw(limit)
-			var files *joinTestSpill
-			if file != "" {
-				files = &joinTestSpill{}
-				s.engine.spill = files
-			}
-			resetQueryMemoryPeak()
-			before := queryMemoryUnderflowsForTooling()
-			out, cost := laneMeteredOutcome(s, sql)
-			if queryMemoryUnderflowsForTooling() != before {
-				t.Fatalf("account underflow for %s", sql)
-			}
-			return outcome{out, cost, queryMemoryPeakForTooling(), files}
-		}
+		run := groupMemoryRun(t, s, file != "")
 		for _, sql := range []string{
 			"SELECT k,count(*) FROM r GROUP BY k",
 			"SELECT k,count(*) FROM r GROUP BY k HAVING count(*)>5",

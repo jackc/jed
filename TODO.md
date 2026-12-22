@@ -611,7 +611,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     led to [bounded decimal group admission](spec/design/go-typed-execution.md#typed-execution-with-a-live-query-memory-account).
     [Resident group output](spec/design/go-typed-execution.md#resident-group-output-with-a-live-query-memory-account)
     carries typed results through HAVING and ordering under finite accounts.
-    Next, investigate materialized inputs under the same limits.
+    [Materialized CTE aggregates](spec/design/go-typed-execution.md#materialized-cte-aggregates-with-a-live-memory-account)
+    retain typed inputs under these limits. Next, investigate resident joins.
 
 ---
 

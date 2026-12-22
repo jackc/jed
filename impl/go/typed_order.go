@@ -24,7 +24,10 @@ func typedConsumerShape(p *selectPlan, m *costMeter) bool {
 		if len(p.groupKeys) == 0 {
 			return len(p.order) == 0
 		}
-		if m.queryMemoryActive() || len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 {
+		if m.queryMemoryActive() && (len(p.rels) != 1 || p.rels[0].cte == nil) {
+			return false
+		}
+		if len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 {
 			return false
 		}
 		for i, e := range p.groupExprs {

@@ -369,10 +369,11 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 // typedReader owns a separate bitmap per block. Expressions borrow
 // immutable source slices for one block at a time.
 type typedReader struct {
-	source   *typedRelation
-	selected [][4]uint64
-	count    int
-	retained int64 // logical bytes before slicing the projection window
+	source     *typedRelation
+	selected   [][4]uint64
+	count      int
+	retained   int64 // logical bytes before slicing the projection window
+	copyFilter bool  // a bounded WHERE keeps its input until the new spool is complete
 	typedExpressions
 	filter   *leafPredicate
 	roots    []*typedExpr
@@ -689,7 +690,7 @@ func (r *typedReader) filterOrdered(k int, f *rExpr, scratch *typedRowScratch, m
 				r.count--
 				// A later subquery can observe the released reservation.
 				// HAVING accounts for complete group spools separately.
-				if m.queryMemoryActive() && f != r.plan.having {
+				if m.queryMemoryActive() && !r.copyFilter && f != r.plan.having {
 					size := r.source.sizeAt(k*typedBatchRows+i, r.plan.relMasks[0])
 					m.releaseQuery(size)
 					r.retained -= size
@@ -914,6 +915,64 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 	return true
 }
 
+// The empty group's fixed charge is already held. Variable states may
+// shrink again before the end of a block, so use the grouped prefix
+// calculation with all selected rows mapped to ordinal zero.
+func (r *typedReader) foldResident(accs []*acc, groups *stateMap, m *costMeter) (bool, error) {
+	if !m.queryMemoryActive() || r.count == 0 {
+		return true, r.fold(accs, m)
+	}
+	variable := r.extrema != nil
+	for _, s := range r.plan.aggSpecs {
+		variable = variable || s.plan == planSumDecimal || s.plan == planAvg
+	}
+	if !variable {
+		return true, r.fold(accs, m)
+	}
+	g := newBatchGroups(r.plan, r.env, m, true)
+	if int64(r.count) > math.MaxUint32 || !g.bind(r, r.source.types) {
+		return false, nil
+	}
+	d, t := g.fold.dense, r.extrema
+	mark := m.mark()
+	free := min(int64(groups.budget)-groups.bytes, m.query.limit-mark.queryUsed)
+	var size, peak int64
+	for k := range r.source.blocks {
+		active := &r.selected[k]
+		n := selectedCount(active)
+		if n == 0 {
+			continue
+		}
+		r.loadBlock(&r.source.blocks[k])
+		if !r.evaluate(active) {
+			m.rewind(mark)
+			return false, nil
+		}
+		d.selected = *active
+		t.prepare(*active, nil, d)
+		peak = max(peak, size+t.rowPeak)
+		if peak > free {
+			m.rewind(mark)
+			return false, nil
+		}
+		size += t.delta
+		d.n = 1
+		if err := g.accumulate(r, n); err != nil {
+			return false, err
+		}
+	}
+	if err := g.fold.mergeDense(0, &laneGroup{}, accs, m); err != nil {
+		return false, err
+	}
+	if !groups.charge.tryReserveDirect(peak) {
+		m.rewind(mark)
+		return false, nil
+	}
+	groups.charge.release(peak - size)
+	groups.bytes += size
+	return true, nil
+}
+
 func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 	if r.countKey != nil {
 		if err := r.deduplicate(m); err != nil {
@@ -1017,6 +1076,34 @@ func (r relationBuffer) values(rowValued bool) []Value {
 		}
 	}
 	return out
+}
+
+// The original spool owns its full charge during WHERE. Keep the selected
+// positions only when the second spool fits alongside it. On a decline
+// the original bitmap and meter must still describe the entire input.
+func (r *typedReader) filterSpool(dst *rowSpool, m *costMeter) error {
+	f := r.plan.postJoinFilter()
+	if !discardSafe(f) || observesGroupAccount(f) {
+		return nil
+	}
+	mark := m.mark()
+	count, size := r.count, r.retained
+	r.copyFilter = true
+	err := r.selectRows(m)
+	r.copyFilter = false
+	if err == nil {
+		if r.count != count {
+			r.retained = r.source.measure(nil, r.selected)
+		}
+		if dst.keepTyped(r) {
+			return nil
+		}
+	} else if e, ok := err.(*EngineError); ok && e.State == QueryCanceled {
+		return err
+	}
+	r.count, r.retained, r.selected = count, size, nil
+	m.rewind(mark)
+	return nil
 }
 
 // A typed spool is sealed at admission. The entire logical spool must
