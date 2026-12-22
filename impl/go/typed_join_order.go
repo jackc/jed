@@ -14,9 +14,9 @@ type joinPositions struct {
 	order   []int
 	project []*rExpr // direct column projections can return the final row
 
-	remaining, fixed int64
-	payload          []int // variable columns, then variable sort keys (including repeats)
-	keys             []int
+	remaining, fixed, keyWidth int64
+	payload                    []int // variable columns
+	keys                       []int
 }
 
 func newJoinPositions(inputs []*rowSpool, driver int, types []colType, order []orderSlot, budget int) *joinPositions {
@@ -24,21 +24,20 @@ func newJoinPositions(inputs []*rowSpool, driver int, types []colType, order []o
 		inputs:    [2]*typedRelation{inputs[0].native.source, inputs[1].native.source},
 		driver:    driver,
 		remaining: int64(budget),
-		fixed:     memoryRow + int64(len(types)+len(order))*memoryValue,
+		fixed:     memoryRow + int64(len(types))*memoryValue,
+		keyWidth:  int64(len(order)) * memoryValue,
 	}
 	for j, t := range types {
 		if t.DecSlot != 0 || t.Scalar.IsText() {
 			r.payload = append(r.payload, j)
 		}
 	}
-	n := len(r.payload)
 	for _, k := range order {
 		t := &types[k.idx]
 		if t.DecSlot != 0 || t.Scalar.IsText() {
-			r.payload = append(r.payload, k.idx)
+			r.keys = append(r.keys, k.idx)
 		}
 	}
-	r.keys = r.payload[n:]
 	return r
 }
 
@@ -75,6 +74,22 @@ func (r *joinPositions) row(pair [2]int) storedRow {
 	return row
 }
 
+func (r *joinPositions) size(pair [2]int) (row, decorated int64) {
+	row = r.fixed
+	for _, j := range r.payload {
+		if c, i := r.slot(pair, j); c != nil {
+			row += c.payloadBytes(i)
+		}
+	}
+	decorated = row + r.keyWidth
+	for _, j := range r.keys {
+		if c, i := r.slot(pair, j); c != nil {
+			decorated += c.payloadBytes(i)
+		}
+	}
+	return row, decorated
+}
+
 // Budget the widest phase, the sort run including keys. On overflow
 // restore the ordinary joined spool, whose own (smaller) admission size
 // determines the exact row that spills. No predicate is run twice.
@@ -82,23 +97,38 @@ func (s *rowSpool) pushPair(probe, build int) error {
 	r := s.pairs
 	var pair [2]int
 	pair[r.driver], pair[1-r.driver] = probe, build
-	r.remaining -= r.fixed
-	for _, j := range r.payload {
-		if c, i := r.slot(pair, j); c != nil {
-			r.remaining -= c.payloadBytes(i)
-		}
-	}
-	if r.remaining >= 0 {
+	row, decorated := r.size(pair)
+	r.remaining -= decorated
+	if r.remaining >= 0 && s.charge.tryReserveDirect(row) {
 		r.pairs = append(r.pairs, pair)
 		return nil
 	}
+	if err := s.expandPairs(); err != nil {
+		return err
+	}
+	return s.push(r.row(pair))
+}
+
+func (s *rowSpool) expandPairs() error {
+	r := s.pairs
 	s.pairs = nil
+	s.release()
 	for _, old := range r.pairs {
 		if err := s.push(r.row(old)); err != nil {
 			return err
 		}
 	}
-	return s.push(r.row(pair))
+	return nil
+}
+
+// The full decorated run and its sorted copy dominate every overlap.
+// Decide before WHERE so even a failing predicate runs exactly once.
+func (s *rowSpool) pairsFit(f *rExpr, m *costMeter) bool {
+	if !m.queryMemoryActive() {
+		return true
+	}
+	free := m.query.limit - *m.query.used + s.charge.held
+	return int64(s.budget)-s.pairs.remaining <= free/2 && !observesGroupAccount(f)
 }
 
 func (r *joinPositions) compare(order []orderSlot) func(int, int) int {
@@ -114,7 +144,7 @@ func (r *joinPositions) compare(order []orderSlot) func(int, int) int {
 	}
 }
 
-func (r *joinPositions) filter(f *rExpr, env *evalEnv, m *costMeter) error {
+func (r *joinPositions) filter(f *rExpr, env *evalEnv, m *costMeter, filtered *stateCharge) error {
 	// Finish ON before WHERE. Compact survivors in place without changing
 	// the relative order of equal keys. Only read the predicate's inputs.
 	if f == nil && m.cancel == nil {
@@ -137,6 +167,16 @@ func (r *joinPositions) filter(f *rExpr, env *evalEnv, m *costMeter) error {
 			if err != nil {
 				return err
 			}
+			if filtered.active() {
+				row, decorated := r.size(pair)
+				if ok {
+					if err := filtered.reserveDirect(row); err != nil {
+						return err
+					}
+				} else {
+					r.remaining += decorated
+				}
+			}
 			if !ok {
 				continue
 			}
@@ -147,9 +187,26 @@ func (r *joinPositions) filter(f *rExpr, env *evalEnv, m *costMeter) error {
 	return nil
 }
 
-func (r *joinPositions) ordered(p *selectPlan, env *evalEnv, m *costMeter) (emitter, error) {
-	if err := r.filter(p.postJoinFilter(), env, m); err != nil {
+func (s *rowSpool) orderedPairs(p *selectPlan, env *evalEnv, m *costMeter) (emitter, error) {
+	r := s.pairs
+	f := p.postJoinFilter()
+	if err := r.filter(f, env, m, s.charge); err != nil {
 		return emitter{}, err
+	}
+	if m.queryMemoryActive() {
+		// The filtered copy coexists with the original. Without a
+		// predicate the two have exactly the same measure.
+		if f == nil {
+			if err := s.charge.reserveDirect(s.charge.held); err != nil {
+				return emitter{}, err
+			}
+		}
+		s.release()
+		sorted := int64(s.budget) - r.remaining
+		if err := s.charge.reserveDirect(2 * sorted); err != nil {
+			return emitter{}, err
+		}
+		s.charge.release(sorted)
 	}
 	// Match blockingOrder's decoration pass before charging the keys.
 	if m.cancel != nil {
@@ -180,7 +237,9 @@ func (r *joinPositions) ordered(p *selectPlan, env *evalEnv, m *costMeter) (emit
 		r.project = p.projections
 	}
 	env.exec.laneTools().typed.ordered++
-	return emitter{mode: emitSorted, sorted: &sortedRows{stream: r}, identity: r.project != nil, end: end - start}, nil
+	charge := s.charge
+	s.charge = nil // the cursor owns the complete sorted spool
+	return emitter{mode: emitSorted, sorted: &sortedRows{stream: r, charge: charge}, identity: r.project != nil, end: end - start}, nil
 }
 
 func (r *joinPositions) next() (storedRow, bool, error) {

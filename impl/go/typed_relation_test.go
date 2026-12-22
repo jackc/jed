@@ -582,7 +582,7 @@ func TestLeafTypedCTEMemory(t *testing.T) {
 			"CREATE TABLE r(id i32 PRIMARY KEY,k i32,d numeric(12,2),tag text)",
 			"INSERT INTO r SELECT g,g%521,CASE WHEN g%521=7 THEN NULL ELSE (g%97-40)/100.0 END,CASE WHEN g%7=0 THEN NULL WHEN g<=521 THEN 'long initial text winner' WHEN g%2=0 THEN '東京' ELSE 'abc' END FROM generate_series(1,1600) g",
 		})
-		run := groupMemoryRun(t, s, file != "")
+		run := blockingMemoryRun(t, s, file != "")
 		const high = 1 << 28
 		const cte = "WITH c AS MATERIALIZED (SELECT id,k,d,tag FROM r) "
 		for _, query := range []string{

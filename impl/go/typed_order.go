@@ -19,12 +19,18 @@ func (r *typedReader) releaseRejected(m *costMeter) {
 	}
 }
 
+// These readers can replay a sealed input if WHERE, grouping or the
+// output spool fails admission under a live account.
+func meteredAggregateInput(p *selectPlan) bool {
+	return len(p.rels) == 1 && p.rels[0].cte != nil || len(p.rels) == 2 && p.phys.hashJoin != nil
+}
+
 func typedConsumerShape(p *selectPlan, m *costMeter) bool {
 	if p.isAgg {
 		if len(p.groupKeys) == 0 {
 			return len(p.order) == 0
 		}
-		if m.queryMemoryActive() && (len(p.rels) != 1 || p.rels[0].cte == nil) {
+		if m.queryMemoryActive() && !meteredAggregateInput(p) {
 			return false
 		}
 		if len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 {

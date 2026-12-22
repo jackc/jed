@@ -4393,3 +4393,29 @@ key and result. The CTE join still expands 10,000 rows and pushes
 
 Run `mise run experiment:go-executor-audit memory-cte-trace` followed
 by `mise run experiment:go-executor-audit groupcost-cte`.
+
+## Resident hash joins with a live query memory account
+
+The [blocking join](memory.md#66-spill-capable-structures-and-work_mem)
+can retain positions under a finite query memory limit. This extends
+the earlier base-table, CTE and ordered join paths. The two input
+spools own their masked row charges. Admit the full-width driver while
+both inputs are live, then replace its narrow input. Admit the hash
+table alongside the other input, including the encoded key and build
+row for each non-NULL key. A decline before probing leaves both inputs
+available to the ordinary join.
+
+Each probe temporarily owns the matching build rows until ON and any
+LEFT padding are complete. They can spill independently of the build
+table and output. Each accepted output row pays for the full joined
+width. After the join, WHERE copies survivors to a second logical
+spool, even for an absent predicate. Eligible aggregates can read that
+selection directly from typed blocks.
+
+Direct ordering can keep match positions through the final window.
+Account for overlap between joined and filtered rows, then the sort run
+and sorted output, including every repeated key and rows outside LIMIT.
+The sorted output stays charged through cursor consumption. Revert to
+the row spools before evaluating WHERE if the resident upper bound
+does not fit or a predicate could observe the account. Statement and
+lifetime cost ceilings and EXPLAIN ANALYZE retain ordinary execution.

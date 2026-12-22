@@ -129,7 +129,7 @@ func blockingFilter(rows *rowSpool, p *selectPlan, env *evalEnv, m *costMeter, o
 			}
 			r.releaseRejected(m)
 			filtered.keepTyped(r)
-		} else if p.isAgg && len(p.rels) == 1 && p.rels[0].cte != nil {
+		} else if p.isAgg && meteredAggregateInput(p) {
 			if err := r.filterSpool(filtered, m); err != nil {
 				return nil, err
 			}
@@ -480,7 +480,12 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 		}
 	}
 	if rows.pairs != nil {
-		return rows.pairs.ordered(p, env, m)
+		if rows.pairsFit(p.postJoinFilter(), m) {
+			return rows.orderedPairs(p, env, m)
+		}
+		if err := rows.expandPairs(); err != nil {
+			return emitter{}, err
+		}
 	}
 	rows, err := blockingFilter(rows, p, env, m, own)
 	if err != nil {

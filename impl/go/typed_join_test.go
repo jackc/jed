@@ -44,7 +44,12 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 		tools.typed = executionPaths{}
 		files := &joinTestSpill{}
 		s.engine.spill = files
+		resetQueryMemoryPeak()
+		before := queryMemoryUnderflowsForTooling()
 		out, cost := laneMeteredOutcome(s, sql)
+		if before != queryMemoryUnderflowsForTooling() {
+			t.Fatalf("memory underflow for %s", sql)
+		}
 		return out, cost, files
 	}
 	var inputSpill, hashSpill, outputSpill bool
@@ -61,6 +66,7 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 		{"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k WHERE 1/(a.id-b.id)>0 ORDER BY b.id,a.id LIMIT 0", 0, "22012"},
 		{"SELECT a.id,1/(a.id-b.id) FROM a JOIN b ON a.k=b.k ORDER BY b.id,a.id LIMIT 1", 0, "22012"},
 		{pair + "SELECT c.id,d.id,abs(c.v-d.v) FROM c LEFT JOIN d ON c.k=d.k AND c.id<>d.id WHERE d.v IS NULL OR d.v<c.v ORDER BY d.tag DESC NULLS LAST,c.id,d.id LIMIT 51 OFFSET 71", 2, "cost "},
+		{pair + "SELECT c.k,count(*),min(d.tag),sum(c.v) FROM c JOIN d ON c.k=d.k WHERE c.v<d.v GROUP BY c.k ORDER BY sum(c.v),c.k LIMIT 10", 2, "cost "},
 		{"SELECT count(*),sum(da.k),min(db.k),max(da.w) FROM da JOIN db ON da.k=db.k", 0, "cost "},
 		{"SELECT count(*),sum(db.n) FROM da JOIN db ON da.w=db.w WHERE da.k<0 AND db.n>0", 0, "cost "},
 		{"SELECT count(*),count(db.k),sum(db.w) FROM da LEFT JOIN db ON da.n=db.n AND da.k<>db.k", 0, "cost "},
@@ -100,8 +106,12 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 			s.setMaxQueryMemoryBytesRaw(cfg.memory)
 			s.setMaxCostRaw(cfg.ceiling)
 			want, wcost, wfiles := run(tc.sql, true)
+			peak := queryMemoryPeakForTooling()
 			got, cost, files := run(tc.sql, false)
 			paths := tools.typed
+			if gotPeak := queryMemoryPeakForTooling(); gotPeak != peak {
+				t.Fatalf("%s %+v: peak %d, want %d, paths %+v", tc.sql, cfg, gotPeak, peak, paths)
+			}
 			if cfg.memory == 0 && cfg.ceiling == 0 && len(files.kinds) > 0 {
 				if tc.refs == 0 {
 					baseInputSpill = baseInputSpill || cfg.work == 4096 && paths.joined == 0 && len(files.rows) > 0
@@ -115,11 +125,11 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 			if got != want || cost != wcost || !reflect.DeepEqual(files, wfiles) {
 				t.Fatalf("%s %+v: %.100s cost %d files %d, want %.100s cost %d files %d, paths %+v", tc.sql, cfg, got, cost, len(files.kinds), want, wcost, len(wfiles.kinds), paths)
 			}
-			if cfg.work == high && cfg.memory == 0 && cfg.ceiling == 0 {
+			if cfg.work == high && (cfg.memory == 0 || cfg.memory == 1<<26) && cfg.ceiling == 0 {
 				if !strings.HasPrefix(got, tc.prefix) || paths.joinCTEInputs != tc.refs || tc.prefix == "cost " && paths.joined != 1 {
 					t.Errorf("%s: %.90s paths %+v", tc.sql, got, paths)
 				}
-			} else if (cfg.memory != 0 || cfg.ceiling != 0) && (paths.joinCTEInputs != 0 || paths.joined != 0) {
+			} else if cfg.ceiling != 0 && (paths.joinCTEInputs != 0 || paths.joined != 0) {
 				t.Fatalf("guarded join used resident input: %+v", paths)
 			}
 		}
@@ -183,6 +193,7 @@ func TestLeafTypedOrderedJoin(t *testing.T) {
 	// Pull only one row. The heap has kept OFFSET + LIMIT ordinals,
 	// and no unrequested projection has been consumed.
 	s.setWorkMemRaw(sorted)
+	s.setMaxQueryMemoryBytesRaw(int64(2 * sorted))
 	cursor, err := s.queryValues(sql, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -198,10 +209,22 @@ func TestLeafTypedOrderedJoin(t *testing.T) {
 	if !ok || len(stream.pairs) != matches || len(stream.order) != 6 || cap(stream.order) != 6 {
 		t.Fatal("expected only the remaining top-k ordinals")
 	}
-	if err := cursor.Close(); err != nil || stream.inputs[0] != nil || stream.inputs[1] != nil || stream.pairs != nil {
+	if *c.meter.query.used != int64(sorted) {
+		t.Fatalf("expected %d bytes for all sorted matches, got %d", sorted, *c.meter.query.used)
+	}
+	if err := cursor.Close(); err != nil || *c.meter.query.used != 0 || stream.inputs[0] != nil || stream.inputs[1] != nil || stream.pairs != nil {
 		t.Fatalf("early close retained the join: %v", err)
 	}
 
+	runMemory := blockingMemoryRun(t, s, true)
+	for _, limit := range []int{2 * sorted, 2*sorted - 1, 2*rows - 1, rows - 1} {
+		want := runMemory(sql, true, int64(limit), 0)
+		got := runMemory(sql, false, int64(limit), 0)
+		if !reflect.DeepEqual(got, want) || (tools.typed.ordered == 1) != (limit == 2*sorted) {
+			t.Fatalf("limit %d peak %d files %v, want peak %d files %v, paths %+v", limit, got.peak, got.files.kinds, want.peak, want.files.kinds, tools.typed)
+		}
+	}
+	s.setMaxQueryMemoryBytesRaw(0)
 	for _, budget := range []int{sorted, sorted - 1, rows - 1} {
 		s.setWorkMemRaw(budget)
 		run := func(off bool) (string, int64, *joinTestSpill) {
@@ -219,6 +242,39 @@ func TestLeafTypedOrderedJoin(t *testing.T) {
 		}
 		if tools.typed.joined != 1 || (tools.typed.ordered == 1) != (budget == sorted) || (len(files.kinds) == 0) != (budget == sorted) {
 			t.Fatalf("budget %d: paths %+v spills %v", budget, tools.typed, files.kinds)
+		}
+	}
+}
+
+// The last probe sees 300 candidates after 599 single-row outputs.
+// One byte below its admission boundary the candidates spill first,
+// independently of the output. Compare both ordered scratch streams.
+func TestLeafTypedJoinMemory(t *testing.T) {
+	s := laneSession(t, "join-memory.jed", []string{
+		"CREATE TABLE a(id i32 PRIMARY KEY,k i32)",
+		"CREATE TABLE b(id i32 PRIMARY KEY,k i32)",
+		"INSERT INTO a SELECT g,g FROM generate_series(1,600) g",
+		"INSERT INTO b SELECT g,CASE WHEN g<=300 THEN g ELSE 600 END FROM generate_series(1,600) g",
+	})
+	const input = memoryRow + 2*memoryValue
+	const joined = memoryRow + 4*memoryValue
+	const hash = memoryEntry + 2*memoryValue + 8 + input // framed i32
+	const resident = 600 * (joined + hash)
+	const bucket = resident + 599*joined + 300*input
+	const high = 1 << 26
+	s.setWorkMemRaw(high)
+	run := blockingMemoryRun(t, s, true)
+	const sql = "SELECT count(*),count(b.id),sum(a.id) FROM a LEFT JOIN b ON a.k=b.k AND a.id<>b.id"
+	for _, limit := range []int64{high, 600*input - 1, 1200*input - 1, 1200*input + 600*joined - 1, resident + 600*input - 1, bucket - 1, bucket, bucket + 300*joined - 1, bucket + 300*joined} {
+		want := run(sql, true, limit, 0)
+		got := run(sql, false, limit, 0)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("limit %d: %.80s peak %d files %v, want %.80s peak %d files %v", limit, got.out, got.peak, got.files.kinds, want.out, want.peak, want.files.kinds)
+		}
+		if limit == bucket-1 || limit == bucket {
+			if s.engine.session.lane.typed.joined != 1 || len(got.files.rows) != 1+int(bucket-limit) {
+				t.Fatalf("limit %d: expected resident table, got %+v, files %v", limit, s.engine.session.lane.typed, got.files.kinds)
+			}
 		}
 	}
 }

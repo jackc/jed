@@ -391,15 +391,15 @@ func TestLeafTypedGroupCeilingPull(t *testing.T) {
 	}
 }
 
-type groupMemoryOutcome struct {
+type blockingMemoryOutcome struct {
 	out        string
 	cost, peak int64
 	files      *joinTestSpill
 }
 
-func groupMemoryRun(t *testing.T, s *Session, disk bool) func(string, bool, int64, int64) groupMemoryOutcome {
+func blockingMemoryRun(t *testing.T, s *Session, disk bool) func(string, bool, int64, int64) blockingMemoryOutcome {
 	tools := s.engine.session.lane
-	return func(sql string, off bool, mem, limit int64) groupMemoryOutcome {
+	return func(sql string, off bool, mem, limit int64) blockingMemoryOutcome {
 		tools.relationsOff = off
 		tools.typed = executionPaths{}
 		s.setMaxQueryMemoryBytesRaw(mem)
@@ -415,7 +415,7 @@ func groupMemoryRun(t *testing.T, s *Session, disk bool) func(string, bool, int6
 		if queryMemoryUnderflowsForTooling() != before {
 			t.Fatalf("account underflow for %s", sql)
 		}
-		return groupMemoryOutcome{out, cost, queryMemoryPeakForTooling(), files}
+		return blockingMemoryOutcome{out, cost, queryMemoryPeakForTooling(), files}
 	}
 }
 
@@ -428,7 +428,7 @@ func TestLeafTypedGroupMemory(t *testing.T) {
 			"INSERT INTO r SELECT g,g%521,CASE WHEN g%521=7 THEN NULL ELSE (g%97-40)/100.0 END,CASE WHEN g%7=0 THEN NULL WHEN g%2=0 THEN '東京' ELSE 'xyz' END FROM generate_series(1,1600) g",
 		})
 		tools := s.engine.session.lane
-		run := groupMemoryRun(t, s, file != "")
+		run := blockingMemoryRun(t, s, file != "")
 		for _, sql := range []string{
 			"SELECT k,count(*) FROM r GROUP BY k",
 			"SELECT k,count(*) FROM r GROUP BY k HAVING count(*)>5",

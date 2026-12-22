@@ -486,7 +486,7 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		// post-join predicate and outputs later against the combined schema.
 		r = &typedReader{plan: p, env: env}
 		r.nativeInputs = true
-		if pushed != nil && !r.bindFilter(pushed, types, mask) {
+		if pushed != nil && (m.queryMemoryActive() && observesGroupAccount(pushed) || !r.bindFilter(pushed, types, mask)) {
 			return nil, nil
 		}
 	}
@@ -522,11 +522,18 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 	}
 	r.count = r.source.n
 	if pushed != nil {
+		// A pushed CTE predicate cannot observe the account here.
+		// Release rejected rows together under this reference's mask.
+		r.copyFilter = m.queryMemoryActive()
 		if err := r.filterBlocks(m, pushed, false); err != nil {
 			return nil, err
 		}
+		r.copyFilter = false
 	}
 	r.retained = r.source.measure(mask, r.selected)
+	if pushed != nil && m.queryMemoryActive() && r.count != r.source.n {
+		m.releaseQuery(r.source.measure(mask, nil) - r.retained)
+	}
 	db.laneTools().readers++
 	return r, nil
 }

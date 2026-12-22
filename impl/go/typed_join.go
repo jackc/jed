@@ -8,7 +8,6 @@ import (
 
 // A resident spool can hold owned blocks until a row would spill. Then
 // transfer its prefix to the ordinary spool in order, before that row.
-// With an active query account use per-row admission from the outset.
 func (s *rowSpool) startTyped(r *typedReader, types []colType) {
 	r.source = &typedRelation{types: types}
 	s.native = r
@@ -19,7 +18,9 @@ func (s *rowSpool) admitTyped(size int64) (bool, error) {
 	if r == nil {
 		return false, nil
 	}
-	if s.spill != nil && s.budget > 0 && size > int64(s.budget-s.bytes) {
+	if s.spill != nil && s.budget > 0 && (size > int64(s.budget-s.bytes) || !s.charge.tryReserveDirect(size)) {
+		// Replay owns the prefix and the triggering row's admission.
+		s.release()
 		s.native = nil
 		s.bytes, s.count = 0, 0
 		return false, r.each(s.push)
@@ -33,7 +34,7 @@ func (s *rowSpool) admitTyped(size int64) (bool, error) {
 
 func (db *engine) typedJoinEligible(p *selectPlan, m *costMeter) bool {
 	return len(p.rels) == 2 && p.phys.hashJoin != nil && !p.phys.joinPkOrdered && db.explainActual == nil &&
-		!db.laneTools().relationsOff && !m.queryMemoryActive() && m.canBatchCosts()
+		!db.laneTools().relationsOff && m.canBatchCosts()
 }
 
 // Borrow payloads, but give each CTE reference the same NULL slots as
@@ -195,7 +196,8 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	// The driver would be placed in a full-width spool, with the
 	// build slots NULL. Decline if that spool would need scratch.
 	budget := int64(db.session.workMem)
-	if probes.retained+int64(probes.count)*int64(len(right.types))*memoryValue > budget {
+	placed := probes.retained + int64(probes.count)*int64(len(right.types))*memoryValue
+	if placed > budget {
 		return nil, nil
 	}
 	for i, t := range types {
@@ -211,6 +213,16 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		}
 	}
 	mark := m.mark()
+	// Check the two monotonically growing phases before transferring
+	// ownership. Neither phase evaluates SQL that can observe the account.
+	if m.queryMemoryActive() {
+		free := m.query.limit - mark.queryUsed
+		if placed > free {
+			return nil, nil
+		}
+		budget = min(budget, free-placed+probes.retained)
+	}
+	available := budget
 	table := make(map[uint64][]hashJoinEntry)
 	for i := range right.n {
 		if !builds.selectedAt(i) {
@@ -236,6 +248,23 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		h := hashJoinFNV1a(key)
 		table[h] = append(table[h], hashJoinEntry{key: key, pos: i})
 	}
+	// Only the charges transfer. The typed sources still supply immutable
+	// cells for the rest of the join and any ordered window.
+	var candidates *stateCharge
+	if m.queryMemoryActive() {
+		join := m.stateCharge()
+		defer join.releaseAll()
+		if err := join.reserveDirect(placed); err != nil {
+			return nil, err
+		}
+		inputs[driver].release()
+		if err := join.reserveDirect(available - budget); err != nil {
+			return nil, err
+		}
+		inputs[inner].release()
+		candidates = m.stateCharge()
+		defer candidates.releaseAll()
+	}
 	out := own.spool()
 	combinedTypes := append(append([]colType(nil), inputs[0].native.source.types...), inputs[1].native.source.types...)
 	if p.isAgg && typedConsumerShape(p, m) && len(combinedTypes) <= maxTypedSlots {
@@ -259,6 +288,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		if !probes.selectedAt(i) {
 			continue
 		}
+		candidates.releaseAll()
 		var present bool
 		var err error
 		key, present, err = left.joinKey(key, i, probe, types, costs.HashProbe, m)
@@ -282,6 +312,22 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			continue
 		}
 		matched := false
+		if candidates != nil && len(hits) > 0 {
+			// A bucket is smaller than its resident hash table, but the
+			// growing output may leave too little query memory for it.
+			var size int64
+			for _, j := range hits {
+				size += right.sizeAt(j, nil)
+			}
+			if !candidates.tryReserveDirect(size) {
+				var err error
+				matched, err = db.spilledProbe(p, env, m, left, i, right, hits, driver, out)
+				if err != nil {
+					return nil, err
+				}
+				hits = hits[:0]
+			}
+		}
 		if matches != nil && len(hits) > typedBatchRows {
 			db.laneTools().typed.multiWindowProbes++
 		}
@@ -353,6 +399,40 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	inputs[1].close()
 	db.laneTools().typed.joined++
 	return out, nil
+}
+
+// Materialize only this probe's rejected candidate spool. Keep the
+// original ordinals for the ordered output and charge ON after the
+// entire bucket has been collected, as in blockingJoinSteps.
+func (db *engine) spilledProbe(p *selectPlan, env *evalEnv, m *costMeter, left *typedRelation, pos int, right *typedRelation, hits []int, driver int, out *rowSpool) (bool, error) {
+	spool := newRowSpool(db)
+	defer spool.close()
+	for _, j := range hits {
+		if err := spool.push(right.blocks[j/typedBatchRows].row(j % typedBatchRows)); err != nil {
+			return false, err
+		}
+	}
+	row := make(storedRow, len(left.types)+len(right.types))
+	left.readInto(pos, row[p.rels[driver].offset:])
+	var spare storedRow
+	matched := false
+	err := spool.each(func(build storedRow) error {
+		j := hits[0]
+		hits = hits[1:]
+		if err := m.PollStep(); err != nil {
+			return err
+		}
+		copy(row[p.rels[1-driver].offset:], build)
+		if on := p.joinOn(0); on != nil {
+			ok, err := on.evalFilter(row, env, m)
+			if err != nil || !ok {
+				return err
+			}
+		}
+		matched = true
+		return out.pushMatch(pos, j, row, &spare)
+	})
+	return matched, err
 }
 
 // A LEFT join always drives from the first relation. Preserve its

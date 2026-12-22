@@ -612,7 +612,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Resident group output](spec/design/go-typed-execution.md#resident-group-output-with-a-live-query-memory-account)
     carries typed results through HAVING and ordering under finite accounts.
     [Materialized CTE aggregates](spec/design/go-typed-execution.md#materialized-cte-aggregates-with-a-live-memory-account)
-    retain typed inputs under these limits. Next, investigate resident joins.
+    retain typed inputs under these limits. [Resident hash joins](spec/design/go-typed-execution.md#resident-hash-joins-with-a-live-query-memory-account)
+    carry this through probing, aggregation and ordered match positions.
 
 ---
 
