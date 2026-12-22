@@ -102,6 +102,11 @@ func (p *groupFold) eligible(l *paxLeaf) bool {
 			continue
 		}
 		t := &p.types[op.index]
+		// A staged integer total can read an elided primary key through
+		// its typed input, already checked by accepts above.
+		if regions[op.index].elided && p.extrema != nil && p.extrema.handles(i) {
+			continue
+		}
 		if fixedDecimalColumn(t) {
 			if !l.acceptsTyped(op.index, layoutDecimal) {
 				return false

@@ -283,3 +283,109 @@ func TestLeafTypedExtremaCeiling(t *testing.T) {
 		s.setMaxCostRaw(0)
 	}
 }
+
+// SUM grows first, then AVG cancels. Only the query account sees both
+// coefficients live at once. Rejecting that probe must preserve the prefix.
+func TestPendingDecimalMemory(t *testing.T) {
+	var x, y batchColumn
+	for _, c := range []*batchColumn{&x, &y} {
+		c.initDecimal(&colType{DecSlot: 16})
+	}
+	const v = 10000000000000000
+	x.putWords(0, signedWords(v))
+	y.putWords(0, signedWords(-v))
+	avg := &acc{plan: planAvg, count: 1}
+	m := newMeter()
+	if err := avg.sumDec.addSlot(signedWords(v), 0, costs.DecimalWork, m); err != nil {
+		t.Fatal(err)
+	}
+	size := avg.sumDec.groupBytes()
+	r := &pendingReductions{}
+	r.add(1, 0, planAvg).computed = &y
+	r.add(0, 0, planSumDecimal).computed = &x
+	d := &denseGroups{n: 1}
+	f := groupFold{dense: d, extrema: r}
+	f.bindLive([]laneGroup{{accs: []*acc{{plan: planSumDecimal}, avg}}})
+	active := [4]uint64{1 << 63}
+	r.prepare(active, nil, d)
+	if r.peak != size || r.rowPeak != 0 || r.delta != 0 || r.cost != 2*m.Accrued {
+		t.Fatalf("peak %d, row peak %d, delta %d, cost %d", r.peak, r.rowPeak, r.delta, r.cost)
+	}
+	c := newStateCharge(queryAccount{used: new(int64), limit: size - 1})
+	if _, ok := reserveGroupBatch(r, c, true, 0, 0); ok || c.held != 0 {
+		t.Fatal("accepted an intermediate overshoot")
+	}
+	if r.ops[0].total.committed.at(0).count != 0 || r.ops[1].total.committed.at(0).sum != avg.sumDec {
+		t.Fatal("rejected batch changed the prefix")
+	}
+	c.acct.limit = size
+	if _, ok := reserveGroupBatch(r, c, true, 0, 0); !ok || c.held != 0 {
+		t.Fatal("rejected an exact fit or retained temporary bytes")
+	}
+	r.commit(nil, d, m)
+	if a := r.ops[1].total.committed.at(0); a.count != 2 || a.sum.groupBytes() != 0 {
+		t.Fatal("lost cancellation")
+	}
+	// A newly discovered group reuses the batch-local slot from group zero.
+	d.ids[0] = 1
+	y.nulls[0] = 0x80
+	r.prepare(active, nil, d)
+	d.n++
+	r.commit(nil, d, m)
+	if a := r.ops[0].total.committed.at(1); a.count != 1 || a.sum != avg.sumDec || r.ops[1].total.committed.at(1).count != 0 {
+		t.Fatal("scratch leaked across groups")
+	}
+}
+
+// A negative scale can expand one small coefficient into a wide value.
+// Reject at the prefix checkpoint, before allocating its digits.
+func TestPendingDecimalMemoryCost(t *testing.T) {
+	var x batchColumn
+	x.initDecimal(&colType{DecSlot: 8, DecScale: -1000})
+	x.putWords(0, signedWords(1))
+	r := &pendingReductions{}
+	op := r.add(0, 0, planSumDecimal)
+	op.computed = &x
+	m := newMeterWithLimit(250 * costs.DecimalWork)
+	err := r.preparePacked([4]uint64{1 << 63}, nil, &denseGroups{}, m, 0)
+	if err == nil || m.Accrued != 0 || op.total.scratch[0].sum.wide != nil {
+		t.Fatal("exhausted probe advanced the meter or expanded the coefficient")
+	}
+}
+
+func TestLeafDecimalMemory(t *testing.T) {
+	s := laneSession(t, "decimal_memory.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32,d numeric(38,0),e numeric(38,0))",
+		"INSERT INTO r SELECT g,1,CASE WHEN g=750 THEN 99999999999999999999999999999999999999 END,CASE WHEN g=620 THEN 99999999999999999999999999999999999999 WHEN g=750 THEN -99999999999999999999999999999999999999 END FROM generate_series(1,1100) g",
+	})
+	const chain = "SELECT k,sum(d),avg(e) FROM (SELECT k,d,e FROM r ORDER BY id) a GROUP BY k"
+	const direct = "SELECT k,sum(d),avg(e) FROM r GROUP BY k"
+	check := checkPipelineBatches(t, s)
+	base := int(laneGroupBaseBytes([]aggSpec{{plan: planSumDecimal}, {plan: planAvg}}, zoneRef{}))
+	size := int(10 * memoryDecimalGroup)
+	for _, tc := range []struct {
+		work, query int
+		spill       bool
+	}{
+		{base + size, 1 << 20, false},
+		{base + size - 1, 1 << 20, true},
+		{defaultWorkMem, base + 2*size, false},
+		{defaultWorkMem, base + 2*size - 1, true},
+	} {
+		s.setWorkMemRaw(tc.work)
+		s.setMaxQueryMemoryBytesRaw(int64(tc.query))
+		check(chain, "cost", tc.spill)
+		tools := s.engine.session.lane
+		h := tools.handovers
+		got, _ := laneMeteredOutcome(s, direct)
+		if !strings.HasPrefix(got, "cost") || (tools.handovers > h) != tc.spill {
+			t.Errorf("direct scan %+v: %s, %d handovers", tc, got, tools.handovers-h)
+		}
+	}
+	const mixed = "SELECT k,sum(d),min(d),avg(id),avg(e),sum(id::i64),max(e),count(d) FROM r GROUP BY k"
+	s.setMaxQueryMemoryBytesRaw(0)
+	laneCheckUnderBudgets(t, s, mixed)
+	s.setMaxQueryMemoryBytesRaw(1 << 20)
+	laneSweepMaxCost(t, s, mixed, 3001)
+	laneSweepLifetime(t, s, mixed, 10007)
+}

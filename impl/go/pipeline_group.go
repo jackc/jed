@@ -219,7 +219,15 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 			// Decimal prefixes change the resident measure after every fold.
 			// With a finite account retain the exact sequence of reservations.
 			if g.bounded && g.charge.active() {
-				return false
+				if g.meter.cancel != nil {
+					return false
+				}
+				if r.extrema == nil {
+					r.extrema = &pendingReductions{source: &r.typedExpressions}
+					f.extrema = r.extrema
+				}
+				r.extrema.add(i, x.slot, plan)
+				continue
 			}
 			// The ordered decimal scatter consumes full-width input words,
 			// including when AVG widens a narrow integer.

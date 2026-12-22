@@ -679,10 +679,10 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 		}
 		if packed {
-			fold, ok := compileGroupRangeFold(plan, store.colTypes, unitCols, env, keyCols)
-			// Exact additions check every prefix inside the discardable
-			// attempt. Keep poll and memory reservation order when observed.
-			if fold.decimalGrowth != 0 && (meter.cancel != nil || bounded && charge.active()) {
+			stageTotals := bounded && charge.active() && meter.cancel == nil
+			fold, ok := compileGroupRangeFold(plan, store.colTypes, unitCols, env, keyCols, stageTotals)
+			// Preserve ordered cancellation checks for exact additions.
+			if fold.decimalGrowth != 0 && meter.cancel != nil {
 				ok = false
 			}
 			if ok && grouped {

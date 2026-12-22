@@ -25,7 +25,7 @@ func TestLeafGroupExprPreflight(t *testing.T) {
 	cols := []int{0}
 	x := bindLeafExpressions(plan.groupExprs, cols, types, nil)
 	native := bindPackedGroupKeys(plan, types, nil)
-	fold, ok := compileGroupRangeFold(plan, types, nil, nil, cols)
+	fold, ok := compileGroupRangeFold(plan, types, nil, nil, cols, false)
 	if x == nil || native == nil || !ok {
 		t.Fatal("expression did not bind")
 	}

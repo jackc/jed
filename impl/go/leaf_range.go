@@ -45,10 +45,10 @@ func narrowAverage(plan aggPlan, t *colType) bool {
 // Bind WHERE once. Only a single numeric comparison can fuse directly
 // into a value run. Every other test produces a shared selection.
 func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv) (leafPlan, bool) {
-	return compileGroupRangeFold(plan, types, unitCols, env, nil)
+	return compileGroupRangeFold(plan, types, unitCols, env, nil, false)
 }
 
-func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv, keyCols []int) (leafPlan, bool) {
+func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv, keyCols []int, stageTotals bool) (leafPlan, bool) {
 	filter, ok := compileLeafFilter(plan, types, env)
 	if !ok {
 		return leafPlan{}, false
@@ -85,14 +85,15 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 			if !batchReduction(s, t) {
 				return leafPlan{}, false
 			}
-			if s.plan == planSumDecimal || s.plan == planAvg {
+			total := s.plan == planSumDecimal || s.plan == planAvg
+			if total && !stageTotals {
 				decimalGrowth += decimalPrefixBytes(t)
 				f.mode = leafMulti
 				if fixedDecimalColumn(t) {
 					continue
 				}
 			}
-			if leafTextKey(t) || fixedDecimalColumn(t) {
+			if total && stageTotals || leafTextKey(t) || fixedDecimalColumn(t) {
 				// Only stored keys can supply COUNT here. Computed operands
 				// and computed keys have separate sets of synthetic ordinals.
 				col := operands.column(s.operand.index)
@@ -106,7 +107,7 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 					return leafPlan{}, false
 				}
 				if col != nil {
-					pending.ops = append(pending.ops, pendingReduction{spec: i, computed: col, plan: s.plan})
+					pending.add(i, 0, s.plan).computed = col
 				} else {
 					x := pending.source.bindProjection(s.operand, types, env)
 					if x == nil {

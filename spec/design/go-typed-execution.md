@@ -4200,9 +4200,19 @@ the entire aggregate list also loses native winner storage and compact
 group state. The largest relative gap came from expanding a materialized
 CTE before grouping.
 
-Next, investigate keeping exact totals in dense group state while
-preserving [bounded group admission](memory.md#661-the-bounded-group-table).
-Measure that change separately from sharing and typed output. The
+For [bounded group admission](memory.md#661-the-bounded-group-table)
+with a finite account, packed scans and inline pipelines stage exact
+SUM and AVG alongside text and decimal winners. The first non-NULL
+operand for a touched group copies its committed prefix into batch
+scratch. Visit rows and aggregate calls in order, accounting for each
+change in the total's digit groups. The query account sees the highest
+intermediate balance, while work memory sees only completed rows.
+Charge prefix work before expanding a coefficient, publishing the cost
+and updated prefixes only if the batch fits. A declined batch leaves
+the previous totals intact for row replay and possible spill.
+
+This keeps independent states for repeated calls and retains the
+existing output representation. The
 [recorded boundary cases](../../bench/go-row-materialization/results/2026-12-21/memory/trace.tsv)
 include successful spills and memory errors. Both outcomes and the
 logical peaks must survive a change in physical representation.

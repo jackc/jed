@@ -1,6 +1,6 @@
 # Exact totals across a change of scale, a carry beyond 128 bits, and
 # cancellation. The decimal result cap applies only at finalization.
-# requires: ddl.create_table, ddl.primary_key, dml.insert_multi_row, query.select, query.aggregates, query.where_eq, query.comparison_order, expr.case, expr.decimal_arithmetic, types.i32, types.decimal, types.boolean, resource.cost_metering, resource.cost_limit, query.group_by, query.order_by, query.having, query.logical_connectives, null.three_valued
+# requires: ddl.create_table, ddl.primary_key, dml.insert_multi_row, query.select, query.aggregates, query.where_eq, query.comparison_order, expr.case, expr.decimal_arithmetic, types.i32, types.decimal, types.boolean, resource.cost_metering, resource.cost_limit, query.group_by, query.order_by, query.having, query.logical_connectives, null.three_valued, dml.insert_select, query.set_returning, expr.arithmetic, types.text, resource.query_memory
 
 statement ok
 CREATE TABLE terms (id i32 PRIMARY KEY, x numeric)
@@ -61,3 +61,30 @@ SELECT k,count(x),sum(x),avg(x),sum(x) FROM fixed_terms GROUP BY k HAVING avg(x)
 NULL
 NULL
 NULL
+
+# The first group promotes to a wide prefix then cancels. The second
+# never has a total. Text and decimal winners share the admission pass.
+statement ok
+CREATE TABLE payments (id i32 PRIMARY KEY,k i32,d numeric(38,0),label text)
+
+statement ok
+INSERT INTO payments SELECT g,g%2,CASE WHEN g%2=1 THEN NULL WHEN g<=512 THEN 99999999999999999999999999999999999999 ELSE -99999999999999999999999999999999999999 END,CASE WHEN g<=512 THEN 'earlier' ELSE 'a' END FROM generate_series(1,1024) g
+
+# max_query_memory_bytes: 1000000
+# max_cost: 1000000
+# cost: 19048
+query IDTDDI nosort
+SELECT k,sum(d),min(label),avg(d),max(d),count(d) FROM payments GROUP BY k ORDER BY k
+----
+0
+0
+a
+0.00000000000000000000
+99999999999999999999999999999999999999
+512
+1
+NULL
+a
+NULL
+NULL
+0

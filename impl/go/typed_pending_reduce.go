@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"math"
 	"math/bits"
+	"slices"
 )
 
-// Pending text and decimal winners share a scan-order fold across packed
+// Pending winners and exact totals share a scan-order fold across packed
 // leaves and pipeline readers. Slot numbers remain valid when grouping
 // keys add inputs to the reader.
 type pendingReductions struct {
@@ -24,11 +25,20 @@ type pendingReduction struct {
 	plan       aggPlan
 	computed   *batchColumn
 	decimal    *decimalExtrema
+	total      *pendingTotal
 	// One slot per group touched in this batch. For extrema, zero keeps
 	// the previous winner and i+1 borrows input i. COUNT stores a count.
+	// For a staged total, one marks the scratch prefix as initialized.
 	pending   [typedBatchRows]uint16
 	text      denseVector[textWinner]
 	committed denseVector[Value] // COUNT or decimals imported from a row prefix
+}
+
+// Only a bounded table with a live account stages totals. Wide decimal
+// digits are immutable, so a shallow copy preserves the replay prefix.
+type pendingTotal struct {
+	scratch   [typedBatchRows]decimalTotal
+	committed denseVector[decimalTotal]
 }
 
 // A committed winner owns its bytes. The inline length is stored plus
@@ -65,7 +75,9 @@ func (w *textWinner) span() []byte {
 }
 
 func (op *pendingReduction) grow(input *batchColumn, n int) {
-	if input.class == layoutVarbytes && op.plan != planCount {
+	if op.total != nil {
+		op.total.committed = op.total.committed.grow(n)
+	} else if input.class == layoutVarbytes && op.plan != planCount {
 		op.text = op.text.grow(n)
 	} else {
 		op.committed = op.committed.grow(n)
@@ -81,8 +93,19 @@ func textAggregate(s *aggSpec, typ *colType) bool {
 		s.collation == nil && layout.order == ruleClass
 }
 
-func (t *pendingReductions) add(spec, slot int, plan aggPlan) {
-	t.ops = append(t.ops, pendingReduction{spec: spec, slot: slot, plan: plan})
+func (t *pendingReductions) add(spec, slot int, plan aggPlan) *pendingReduction {
+	// Pipeline totals bind after extrema. Restore call order so a
+	// shrinking prefix cannot conceal a prior reservation on the row.
+	i := len(t.ops)
+	for i > 0 && spec < t.ops[i-1].spec {
+		i--
+	}
+	op := pendingReduction{spec: spec, slot: slot, plan: plan}
+	if plan == planSumDecimal || plan == planAvg {
+		op.total = &pendingTotal{}
+	}
+	t.ops = slices.Insert(t.ops, i, op)
+	return &t.ops[i]
 }
 
 func (op *pendingReduction) input(t *pendingReductions) *batchColumn {
@@ -158,6 +181,28 @@ func (op *pendingReduction) step(input *batchColumn, row, slot int, cur []byte, 
 }
 
 func (op *pendingReduction) stepGroup(input *batchColumn, row, slot, id, n int, left *int64) (delta int64, ok bool) {
+	if a := op.total; a != nil {
+		if input.missing(row) {
+			return 0, true
+		}
+		dst := &a.scratch[slot]
+		if op.pending[slot] == 0 {
+			if id < n {
+				*dst = *a.committed.at(id)
+			}
+			op.pending[slot] = 1
+		}
+		before := dst.sum.groupBytes()
+		// Use the same pre-addition guard as the ordinary fold without
+		// advancing the statement or lifetime meter on a rejected probe.
+		m := costMeter{Limit: *left}
+		if dst.sum.addSlot(input.words(row), input.decScale, costs.DecimalWork, &m) != nil {
+			return 0, false
+		}
+		*left -= m.Accrued
+		dst.count++
+		return dst.sum.groupBytes() - before, true
+	}
 	if input.class == layoutDecimal && op.plan != planCount {
 		// A row prefix can have a winner wider than a slot.
 		if input.missing(row) {
@@ -212,7 +257,7 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 }
 
 // The meter stays unchanged until commit. Grouped scans have yet to
-// charge the selection, operands and keys. A failed comparison budget
+// charge the selection, operands and keys. An exhausted budget
 // rejects the entire packed attempt, including its scratch positions.
 func (t *pendingReductions) preparePacked(active [4]uint64, accs []*acc, d *denseGroups, m *costMeter, pending int64) error {
 	left, limited := m.headroom()
@@ -359,6 +404,9 @@ func (t *pendingReductions) commit(accs []*acc, d *denseGroups, m *costMeter) {
 			}
 			id := t.ids[slot]
 			switch {
+			case op.total != nil:
+				*op.total.committed.at(id) = op.total.scratch[slot]
+				op.total.scratch[slot] = decimalTotal{}
 			case op.text != nil:
 				op.text.at(id).store(input.textAt(int(pos) - 1))
 			case op.plan == planCount:

@@ -95,6 +95,13 @@ type decimalTotal struct {
 	count int64
 }
 
+func (v *decimalTotal) importAcc(a *acc) {
+	v.sum, v.count = a.sumDec, a.count
+	if a.seen {
+		v.count = 1
+	}
+}
+
 func (v *decimalTotal) restore(a *acc) {
 	a.sumDec = v.sum
 	if a.plan == planAvg {
@@ -135,12 +142,7 @@ func (p *groupFold) bindLive(groups []laneGroup) {
 			}
 			op.stats = op.stats.grow(len(groups))
 			for i := range groups {
-				a := groups[i].accs[op.spec]
-				v := op.stats.at(i)
-				v.sum, v.count = a.sumDec, a.count
-				if a.seen {
-					v.count = 1
-				}
+				op.stats.at(i).importAcc(groups[i].accs[op.spec])
 			}
 		}
 	}
@@ -158,7 +160,9 @@ func (p *groupFold) bindLive(groups []laneGroup) {
 			op.grow(op.input(t), len(groups))
 			for i := range groups {
 				a := groups[i].accs[op.spec]
-				if op.plan == planCount {
+				if op.total != nil {
+					op.total.committed.at(i).importAcc(a)
+				} else if op.plan == planCount {
 					*op.committed.at(i) = IntValue(a.count)
 				} else if a.hasCur {
 					if op.text != nil {
