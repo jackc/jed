@@ -71,6 +71,8 @@ The [direct accumulation results](typed-execution/results/2026-12-22-direct-fold
 measure native grouping over full scans and primary-key ranges.
 The [shared decimal results](typed-execution/results/2026-12-22-shared-decimal/report.md)
 compare repeated arithmetic with a single projected product.
+The [TypeScript decimal profile](typed-execution/results/2026-12-22-ts-decimal/report.md)
+separates scanning and AVG finalization, with CPU and allocation samples.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
@@ -80,11 +82,12 @@ command as `$run` below.
 mise run bench:typed-executor --check
 mise run bench:typed-executor
 mise run bench:typed-executor --trace "$run"
-mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-shared-decimal/before
+mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-ts-decimal/before
 ```
 
 The Go setup worker creates one file from four existing 100,000-row
-corpus fixtures. All workers open that file with a 64 MiB page cache.
+corpus fixtures and the 10,000-row `amounts` fixture for 16-byte decimal
+slots. All workers open that file with a 64 MiB page cache.
 The driver checks that its bytes stay unchanged. Five rounds rotate the
 order of fresh Rust release, Node TypeScript and pure Go processes.
 Each prepares once per case, warms up, then times execution through
@@ -130,3 +133,7 @@ evaluations including NULL propagation. `total_adds` counts non-NULL
 updates to exact totals. The repeated product must execute once per row,
 and the nested expression once per operator per row, even when three
 different aliases feed AVG, COUNT and SUM.
+The `decimal_sum_only` and `decimal_few` controls isolate the effect
+of removing AVG and reducing the group count. The latter and
+`decimal_wide_slots` use 48 and 111 in-memory spool pushes respectively
+in Go. Both Rust and TypeScript use zero. None writes scratch files.

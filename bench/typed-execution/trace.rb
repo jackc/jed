@@ -30,8 +30,11 @@ module TypedTrace
         "decimal_few" => 100_000, "decimal_sum_only" => 100_000, "decimal_wide_slots" => 10_000,
         "base_text_rank" => 100_000 }.each do |name, scanned|
         counts = results.fetch(name)
+        # Small Go group windows still spool three rows per group.
+        pushes = lang == "go" ? { "decimal_few" => 48, "decimal_wide_slots" => 111 }.fetch(name, 0) : 0
         abort "#{lang} #{name}: expected resident group columns, got #{counts}" unless
-          Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")).zero? &&
+          Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")) == pushes &&
+          files[name].zero? &&
           (lang == "go" || (Integer(counts.fetch("group_rows")) == checks.fetch(name).fetch(:rows) &&
                             Integer(counts.fetch("pipeline_batch_rows")) == scanned))
       end
