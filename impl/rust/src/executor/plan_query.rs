@@ -545,10 +545,23 @@ impl Engine {
         let mut r = self.exec_query_plan(&plan, &[], &bound, ctx)?;
         release_cte_buffers(&self.session.query_account(), &buffers);
         r.cost += subquery_cost + total_cost;
+        self.guard_with_cost(r.cost)?;
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             profile.record_parent("WITH".to_string(), r.cost);
         }
         Ok(r)
+    }
+
+    // Check combined WITH costs without charging the session a second time.
+    fn guard_with_cost(&self, total: i64) -> Result<()> {
+        let max_cost = self.session.max_cost();
+        if max_cost > 0 && total >= max_cost {
+            return Err(EngineError::new(
+                SqlState::CostLimitExceeded,
+                format!("query exceeded the cost limit of {max_cost} (accrued {total})"),
+            ));
+        }
+        Ok(())
     }
 
     /// Materialize each CTE once, in list order (spec/design/cte.md §3) — the shared loop for the
@@ -611,6 +624,7 @@ impl Engine {
                     CteSource::Query(_) => Vec::new(),
                 }
             };
+            self.guard_with_cost(total_cost)?;
             buffers.push(buf);
             if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
                 profile.record_parent(format!("CTE {}", bindings[i].name), total_cost - before);
@@ -641,16 +655,6 @@ impl Engine {
         let CteSource::Query(anchor_plan) = &bindings[ci].source else {
             unreachable!("a recursive CTE's anchor is a query plan")
         };
-        let max_cost = self.session.max_cost();
-        let guard = |total: i64| -> Result<()> {
-            if max_cost > 0 && total >= max_cost {
-                return Err(EngineError::new(
-                    SqlState::CostLimitExceeded,
-                    format!("query exceeded the cost limit of {max_cost} (accrued {total})"),
-                ));
-            }
-            Ok(())
-        };
         let anchor_types = anchor_plan.column_types().to_vec();
         let rhs_types = rt.plan.column_types().to_vec();
         // Query-memory row accounting (memory.md §5): each term's result is charged by its own
@@ -671,14 +675,14 @@ impl Engine {
             self.exec_query_plan(anchor_plan, outer, params, ctx)?
         };
         *total_cost += ar.cost;
-        guard(*total_cost)?;
+        self.guard_with_cost(*total_cost)?;
         let mut anchor_rows = ar.rows;
         // SEARCH / CYCLE: each anchor row gets its added columns (recursive-cte.md §9).
         if let Some(sc) = &rt.search_cycle {
             let (rows, cost) =
                 self.search_cycle_rows(sc, &sc.anchor, None, anchor_rows, params, outer)?;
             *total_cost += cost;
-            guard(*total_cost)?;
+            self.guard_with_cost(*total_cost)?;
             anchor_rows = rows;
         }
 
@@ -707,7 +711,7 @@ impl Engine {
             }
             key_meter.charge(units);
             *total_cost += units;
-            guard(*total_cost)?;
+            self.guard_with_cost(*total_cost)?;
             key_meter.guard()
         };
         for row in anchor_rows {
@@ -750,7 +754,7 @@ impl Engine {
                 let ctx = view.ctx();
                 let rr = self.exec_query_plan(&rt.plan, outer, params, ctx)?;
                 *total_cost += rr.cost;
-                guard(*total_cost)?;
+                self.guard_with_cost(*total_cost)?;
                 let mut new_rows = rr.rows;
                 let before = acct.measure_rows(&new_rows);
                 // The recursive term's conversions to the anchor's types, as a set-operation arm's:
@@ -788,7 +792,7 @@ impl Engine {
                     outer,
                 )?;
                 *total_cost += cost;
-                guard(*total_cost)?;
+                self.guard_with_cost(*total_cost)?;
                 new_rows = rows;
             }
             for row in new_rows {
@@ -945,6 +949,7 @@ impl Engine {
             } else {
                 Vec::new()
             };
+            self.guard_with_cost(total_cost)?;
             buffers.push(buf);
             if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
                 profile.record_parent(format!("CTE {}", bindings[i].name), total_cost - before);
@@ -1004,10 +1009,12 @@ impl Engine {
         }
         // (5) Settle every foreign-key check the parts queued, against the end state of the whole
         //     statement (§7). A parent-side reverse match is metered (constraints.md §6.11).
+        self.guard_with_cost(total_cost + outcome.cost())?;
         let mut fk_meter = self.session.new_meter();
         self.flush_fk_deferred_checks(&mut fk_meter)?;
         release_cte_buffers(&self.session.query_account(), &buffers);
         let outcome = add_outcome_cost(outcome, total_cost + fk_meter.accrued);
+        self.guard_with_cost(outcome.cost())?;
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             profile.record_parent("WITH".to_string(), outcome.cost());
         }
@@ -1243,6 +1250,7 @@ impl Engine {
         let mut r = self.exec_query_plan(&wp.body, outer, params, ctx)?;
         release_cte_buffers(&self.session.query_account(), &buffers);
         r.cost += total_cost;
+        self.guard_with_cost(r.cost)?;
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             profile.record_parent("WITH".to_string(), r.cost);
         }

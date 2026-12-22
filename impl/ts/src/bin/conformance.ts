@@ -397,11 +397,22 @@ function applySort(flat: string[], cols: number, sortmode: string): string[] {
 // (spec/design/timezones.md §9.5).
 type Drained = { outcome: Outcome; cells: string[][] };
 
+// EXPLAIN ANALYZE charges the inner execution separately from the displayed plan.
+function checkSessionCost(sql: string, before: bigint, after: bigint, cost: bigint): void {
+  const total = before + cost;
+  const max = 9223372036854775807n;
+  if (!isExplain(sql) && after !== (total > max ? max : total)) {
+    throw new Error(`session cost ${before} -> ${after}, cursor cost ${cost}\n  SQL: ${sql}`);
+  }
+}
+
 // drainQuery runs sql on sess and renders every result cell while the record's session zone is still
 // in effect; a render failure (22008, only at jed's out-of-PG-range extremes) throws, failing the
 // record like an output-time error fails a PG query. Mirrors the Rust harness's drain_query.
 function drainQuery(sess: Session, sql: string, params: Value[] = []): Drained {
+  const before = sess.lifetimeCost();
   const outcome = queryOutcome(sess, sql, params);
+  checkSessionCost(sql, before, sess.lifetimeCost(), outcome.cost);
   const cells =
     outcome.kind === "query" ? outcome.rows.map((row) => row.map((v) => sess.render(v))) : [];
   return { outcome, cells };
@@ -410,11 +421,13 @@ function drainQuery(sess: Session, sql: string, params: Value[] = []): Drained {
 // drainQueryAsync is drainQuery in the async-codec mode: the statement and its drain run as one
 // continuation under runAsync, so every page read must await the asynchronous-only codec.
 async function drainQueryAsync(sess: Session, sql: string, params: Value[] = []): Promise<Drained> {
+  const before = sess.lifetimeCost();
   const outcome = await drive(
     (function* (): Steps<Outcome> {
       return yield* drainOutcomeSteps(yield* sess.querySteps(sql, params));
     })(),
   );
+  checkSessionCost(sql, before, sess.lifetimeCost(), outcome.cost);
   const cells =
     outcome.kind === "query" ? outcome.rows.map((row) => row.map((v) => sess.render(v))) : [];
   return { outcome, cells };

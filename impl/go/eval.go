@@ -4799,7 +4799,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
-		m.Charge(cost)
+		m.chargeNested(cost)
 		// The charged result is consumed by this expression and released once it has been used
 		// (memory.md §5.3).
 		held := r.bytes(m.query)

@@ -3804,7 +3804,7 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 		}
 	}
 	meter := db.session.newMeter()
-	meter.Charge(prepCost)
+	meter.chargeNested(prepCost)
 	if err := meter.Checkpoint(); err != nil {
 		return outcome{}, err
 	}

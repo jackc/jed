@@ -1824,6 +1824,7 @@ impl Drained {
 /// exactly matching the materialized path's error; a failing read inside a block poisons it via the
 /// cursor's drain hook (transactions.md §6).
 fn drain_query(sess: &mut JedSession, sql: &str, params: &[jed::Value]) -> jed::Result<Drained> {
+    let before = sess.lifetime_cost();
     let mut rows = sess.query(sql, params)?;
     let column_names = rows.column_names().to_vec();
     let column_types = rows.column_types().to_vec();
@@ -1834,6 +1835,14 @@ fn drain_query(sess: &mut JedSession, sql: &str, params: &[jed::Value]) -> jed::
     }
     let cost = rows.cost();
     drop(rows);
+    // EXPLAIN ANALYZE charges the inner execution separately from the displayed plan.
+    if !is_explain(sql) {
+        assert_eq!(
+            sess.lifetime_cost(),
+            before.saturating_add(cost),
+            "session cost before {before}, cursor cost {cost}, SQL: {sql}"
+        );
+    }
     // Render while the record's session zone is still in effect; a render failure (22008, only at
     // jed's out-of-PG-range extremes) fails the record like an output-time error fails a PG query.
     let mut collected = Vec::with_capacity(values.len());

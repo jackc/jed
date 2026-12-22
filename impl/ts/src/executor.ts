@@ -12608,7 +12608,7 @@ export class Engine {
       : table.columns.map((c) => this.readSnap().storeColType(c));
     let rewriteStoreTypes: ColType[] | null = null;
     const meter = this.session.newMeter();
-    meter.charge(prepCost);
+    meter.chargeNested(prepCost);
     meter.guard();
     let rewriteRows: Entry[] | null = null;
     let rewriteNextRowid = 0n;
@@ -18170,7 +18170,7 @@ export class Engine {
           row[p] = yield* this.foldUncorrelatedInRExprSteps(node, bound, ctx, foldCost);
       }
     }
-    meter.charge(foldCost.value);
+    meter.chargeNested(foldCost.value);
   }
 
   // evalValueExpr evaluates one resolved VALUES expression slot for its row: a ceiling guard, then
@@ -18481,7 +18481,7 @@ export class Engine {
         folded.push(yield* this.foldUncorrelatedInRExprSteps(node, bound, ctx, foldCost));
       }
       returning = folded;
-      meter.charge(foldCost.value);
+      meter.chargeNested(foldCost.value);
     }
     let returned: Value[][] | null;
     try {
@@ -18785,7 +18785,7 @@ export class Engine {
 
         vc.check = yield* this.foldUncorrelatedInRExprSteps(vc.check, bound, ctx, foldCost);
       }
-      meter.charge(foldCost.value);
+      meter.chargeNested(foldCost.value);
       const q = yield* this.execQueryPlanSteps(plan, [], bound, ctx);
       // Arity: the SELECT's output column count must match the target — checked before any row is
       // produced, so it fires even when the source returns zero rows.
@@ -18904,7 +18904,7 @@ export class Engine {
       // compression attempts for over-RECORD_MAX rows (value_compress, cost.md §3) plus the
       // RETURNING projection; storing the rows themselves stays unmetered. One meter keeps
       // one ceiling over the whole statement.
-      meter.charge(q.cost);
+      meter.chargeNested(q.cost);
       applyHostStoreCasts(this, storeCasts, q.rows, meter);
       const { affected, returned } = yield* this.runInsertRowsSteps(
         table,
@@ -19081,7 +19081,7 @@ export class Engine {
 
       vc.check = yield* this.foldUncorrelatedInRExprSteps(vc.check, bound, ctx, foldCost);
     }
-    meter.charge(foldCost.value);
+    meter.chargeNested(foldCost.value);
     let inserted: { affected: number; returned: Value[][] | null };
     try {
       inserted = useSingle
@@ -21708,7 +21708,7 @@ export class Engine {
     if (filter !== null) {
       const cost = { value: 0n };
       filter = yield* this.foldUncorrelatedInFilterSteps(filter, bound, ctx, cost);
-      meter.charge(cost.value);
+      meter.chargeNested(cost.value);
     }
     // Uncorrelated subqueries in the RETURNING list fold once (cost.md §3), reading the
     // pre-statement snapshot (grammar.md §32).
@@ -21720,7 +21720,7 @@ export class Engine {
         folded.push(yield* this.foldUncorrelatedInRExprSteps(node, bound, ctx, cost));
       }
       ret.nodes = folded;
-      meter.charge(cost.value);
+      meter.chargeNested(cost.value);
     }
     const env: EvalEnv = {
       params: bound,
@@ -22165,7 +22165,7 @@ export class Engine {
 
       vc.check = yield* this.foldUncorrelatedInRExprSteps(vc.check, bound, ctx, foldCost);
     }
-    meter.charge(foldCost.value);
+    meter.chargeNested(foldCost.value);
     const env: EvalEnv = {
       params: bound,
       outer: [],
@@ -23216,11 +23216,11 @@ export class Engine {
       if (shouldCooperate()) yield COOPERATE;
       c.check = yield* this.foldUncorrelatedInRExprSteps(c.check, bound, ctx, foldCost);
     }
-    meter.charge(foldCost.value);
+    meter.chargeNested(foldCost.value);
 
     // The source (§3): `SELECT * FROM source_ref`, its rows buffered and its cost charged.
     const q = yield* this.execQueryPlanSteps(plan.source, [], bound, ctx);
-    meter.charge(q.cost);
+    meter.chargeNested(q.cost);
     const srcRows: Row[] = q.rows;
     const w = plan.width;
 
@@ -24297,8 +24297,20 @@ export class Engine {
     const r = yield* this.execQueryPlanSteps(plan, [], bound, ctx);
     releaseCteBuffers(this.session.queryAccount, buffers);
     const result = { ...r, cost: r.cost + subqueryCost.value + totalCost };
+    this.guardWithCost(result.cost);
     this.recordExplainActualParent("WITH", result.cost);
     return result;
+  }
+
+  // Check combined WITH costs without charging the session a second time.
+  private guardWithCost(total: bigint): void {
+    const maxCost = this.session.maxCost;
+    if (maxCost > 0n && total >= maxCost) {
+      throw engineError(
+        "cost_limit_exceeded",
+        `query exceeded the cost limit of ${maxCost} (accrued ${total})`,
+      );
+    }
   }
 
   // materializeCtes materializes each CTE once, in list order (spec/design/cte.md §3) — the shared
@@ -24371,6 +24383,7 @@ export class Engine {
       } else {
         buf = [];
       }
+      this.guardWithCost(totalCost.value);
       buffers.push(buf);
       this.recordExplainActualParent("CTE " + bindings[i]!.name, totalCost.value - before);
     }
@@ -24425,15 +24438,6 @@ export class Engine {
       throw new Error("a recursive CTE's anchor is a query plan");
     }
     const anchorPlan = anchorSrc.plan;
-    const maxCost = this.session.maxCost;
-    const guard = (total: bigint): void => {
-      if (maxCost > 0n && total >= maxCost) {
-        throw engineError(
-          "cost_limit_exceeded",
-          `query exceeded the cost limit of ${maxCost} (accrued ${total})`,
-        );
-      }
-    };
     const anchorTypes = anchorPlan.columnTypes;
     const rhsTypes = rt.plan.columnTypes;
     // Query-memory row accounting (memory.md §5): each term's result is charged by its own execution;
@@ -24449,7 +24453,7 @@ export class Engine {
       extendCteCtx(inherited, outer, modes.slice(0, ci), bindings.slice(0, ci), priorBuffers),
     );
     totalCost.value += ar.cost;
-    guard(totalCost.value);
+    this.guardWithCost(totalCost.value);
     // SEARCH / CYCLE: the expressions read only the row (recursive-cte.md §9).
     const scEnv: EvalEnv = {
       params,
@@ -24467,7 +24471,7 @@ export class Engine {
     if (sc !== null) {
       const r = searchCycleRows(this, scEnv, sc, sc.anchor, null, anchorRows);
       totalCost.value += r.cost;
-      guard(totalCost.value);
+      this.guardWithCost(totalCost.value);
       anchorRows = r.rows;
     }
 
@@ -24487,7 +24491,7 @@ export class Engine {
       if (units === 0n) return;
       keyMeter.charge(units);
       totalCost.value += units;
-      guard(totalCost.value);
+      this.guardWithCost(totalCost.value);
       keyMeter.guard();
     };
     const keep = (row: Row): boolean => {
@@ -24536,7 +24540,7 @@ export class Engine {
       );
       const rr = yield* this.execQueryPlanSteps(rt.plan, outer, params, ctx);
       totalCost.value += rr.cost;
-      guard(totalCost.value);
+      this.guardWithCost(totalCost.value);
       const beforeCoerce = acct.measureRows(rr.rows);
       // The recursive term's conversions to the anchor's types, as a set-operation arm's: a host
       // cast charges on a meter that starts from the statement's accrued cost, so its guard sees
@@ -24566,7 +24570,7 @@ export class Engine {
       if (sc !== null) {
         const r = searchCycleRows(this, scEnv, sc, sc.recursive, sc.filter, newRows);
         totalCost.value += r.cost;
-        guard(totalCost.value);
+        this.guardWithCost(totalCost.value);
         newRows = r.rows;
       }
       for (const row of newRows) {
@@ -24800,6 +24804,7 @@ export class Engine {
       } else {
         buf = [];
       }
+      this.guardWithCost(totalCost.value);
       buffers.push(buf);
       this.recordExplainActualParent("CTE " + bindings[i]!.name, totalCost.value - before);
     }
@@ -24835,10 +24840,12 @@ export class Engine {
     else if (body.kind === "delete") this.recordExplainActual("Delete " + body.table, outcome.cost);
     // (5) Settle every foreign-key check the parts queued, against the end state of the whole
     //     statement (§7). A parent-side reverse match is metered (constraints.md §6.11).
+    this.guardWithCost(totalCost.value + outcome.cost);
     const fkMeter = this.session.newMeter();
     yield* this.flushFkDeferredChecksSteps(fkMeter);
     releaseCteBuffers(this.session.queryAccount, buffers);
     outcome = addOutcomeCost(outcome, totalCost.value + fkMeter.accrued);
+    this.guardWithCost(outcome.cost);
     this.recordExplainActualParent("WITH", outcome.cost);
     return outcome;
   }
@@ -27203,6 +27210,7 @@ export class Engine {
     const r = yield* this.execQueryPlanSteps(plan.body, outer, params, ctx);
     releaseCteBuffers(this.session.queryAccount, buffers);
     r.cost += totalCost;
+    this.guardWithCost(r.cost);
     this.recordExplainActualParent("WITH", r.cost);
     return r;
   }
@@ -32955,7 +32963,7 @@ export class Engine {
       // cte_scan_row. Non-lateral it was planned against the enclosing scope and reads this query's
       // outer as its own; a LATERAL body (§44) reads the left-hand row from outer.
       const r = yield* this.execQueryPlanSteps(rel.derived, outer, params, baseEnv.ctes);
-      meter.charge(r.cost);
+      meter.chargeNested(r.cost);
       rebaseRowsMasked(meter, r.rows, plan.relMasks[ri]!);
       rows = r.rows;
     } else {
@@ -33161,7 +33169,7 @@ export class Engine {
     // The body runs in the frame of the WITH node that declared it (cte.md §7) — not this
     // reference site's, which may sit deeper.
     const r = yield* this.execQueryPlanSteps(body, env.ctes.outers[ci]!, params, env.ctes);
-    meter.charge(r.cost);
+    meter.chargeNested(r.cost);
     // The body's charged result becomes this relation's rows (memory.md §5.2), re-measured under
     // the relation's touched mask.
     rebaseRowsMasked(meter, r.rows, plan.relMasks[ri]!);
@@ -36870,7 +36878,13 @@ export class Engine {
       const out = r.rows.map((row) => subqueryRowValue(row, slot.rowValued));
       // A host implicit cast reconciling the body's column with the left operand converts each
       // value (host-types.md §5.2).
-      cost += convertMembershipValues(this, slot.hostFn, out, slot.elemConv);
+      // Conversions use a scratch meter. The caller imports the whole
+      // initplan cost as already charged to this session.
+      const extra = convertMembershipValues(this, slot.hostFn, out, slot.elemConv);
+      if (extra > 0n) {
+        this.session.newMeter().charge(extra);
+        cost += extra;
+      }
       return out;
     };
     let result: InitResult;

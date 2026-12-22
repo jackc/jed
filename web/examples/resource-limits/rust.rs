@@ -17,11 +17,11 @@ fn main() -> jed::Result<()> {
         ..SessionOptions::default()
     });
 
-    // Each statement accrues into the session's running total; read it with lifetime_cost().
-    untrusted.execute("SELECT 1", &[])?; // cost 1 — cumulative 1
-    untrusted.execute("SELECT 1", &[])?; // cost 1 — cumulative 2
+    // The inner and outer SELECT each produce one row. Both meters count two units.
+    untrusted.execute("SELECT v FROM (SELECT 1 AS v) d", &[])?;
+    assert_eq!(untrusted.lifetime_cost(), 2);
 
-    // The third drives the cumulative to the budget — the in-flight statement aborts 54P02, and the
+    // The next statement reaches the budget and aborts with 54P02. Its
     // partial cost still counts, so the session is now spent.
     let denied = untrusted.execute("SELECT 1", &[]);
     assert_eq!(denied.unwrap_err().code(), "54P02");

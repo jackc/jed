@@ -3765,7 +3765,7 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
   if (env.runSubquerySteps === undefined)
     throw new Error("effectful expression requires runSubquerySteps");
   const r = yield* env.runSubquerySteps(e.plan, [...env.outer, row]);
-  m.charge(r.cost);
+  m.chargeNested(r.cost);
   // The charged result is consumed by this expression and released once it has been used
   // (memory.md §5.3).
   const held = m.query.measureRows(r.rows);

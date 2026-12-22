@@ -1,0 +1,38 @@
+# The combined WITH cost is guarded at each materialization and before
+# returning the primary result. Only jed has these budget failures.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.with_clause, query.select, query.select_no_from, query.column_alias, query.cte, query.cross_join, query.derived_table, query.table_alias, query.aggregates, expr.arithmetic, types.i32, resource.cost_metering, resource.cost_limit
+
+# Two one-unit producers already reach the limit before the primary.
+# max_cost: 2
+statement error 54P01
+WITH a AS MATERIALIZED (SELECT 1 AS v), b AS MATERIALIZED (SELECT 1 AS v)
+SELECT 1/(a.v-b.v) FROM a CROSS JOIN b
+
+# A nested WITH has the same boundary before its parent's expression.
+# max_cost: 3
+statement error 54P01
+SELECT 1/(d.v-1) FROM (WITH c AS MATERIALIZED (SELECT 1 AS v) SELECT v FROM c) d
+
+statement ok
+CREATE TABLE spent (id i32 PRIMARY KEY)
+
+# One unit for the producer, one for the scan and one for the source row.
+# The write must roll back when the combined total reaches the ceiling.
+# max_cost: 3
+statement error 54P01
+WITH c AS MATERIALIZED (SELECT 1 AS v) INSERT INTO spent SELECT v FROM c
+
+query I
+SELECT count(*) FROM spent
+----
+0
+
+# max_cost: 4
+# cost: 3
+statement ok
+WITH c AS MATERIALIZED (SELECT 1 AS v) INSERT INTO spent SELECT v FROM c
+
+query I
+SELECT id FROM spent
+----
+1

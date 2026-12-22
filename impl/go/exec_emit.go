@@ -1782,7 +1782,12 @@ func (db *engine) runInitPlan(e *rExpr, params []Value, ctes cteCtx) (int64, err
 		if err != nil {
 			return 0, err
 		}
-		cost += c
+		// Conversions use a scratch meter. The caller imports the whole
+		// initplan cost as already charged to this session.
+		if c > 0 {
+			db.session.newMeter().Charge(c)
+			cost += c
+		}
 		slot.members = members
 	}
 	slot.ran = true

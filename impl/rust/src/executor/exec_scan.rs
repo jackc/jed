@@ -2342,7 +2342,7 @@ impl Engine {
                         // not this reference site's, which may sit deeper.
                         let r =
                             self.exec_query_plan(plan, env.ctes.outers[ci], params, env.ctes)?;
-                        meter.charge(r.cost);
+                        meter.charge_nested(r.cost);
                         // The body's charged result becomes this relation's rows (memory.md §5.2),
                         // re-measured under the relation's touched mask.
                         rebase_rows_masked(meter, &r.rows, mask);
@@ -2357,7 +2357,7 @@ impl Engine {
         // query's `outer` as its own; a LATERAL body (§44) reads the left-hand row from `outer`.
         if let Some(dp) = &rel.derived {
             let r = self.exec_query_plan(dp, outer, params, env.ctes)?;
-            meter.charge(r.cost);
+            meter.charge_nested(r.cost);
             rebase_rows_masked(meter, &r.rows, mask);
             return Ok(r.rows);
         }

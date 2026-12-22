@@ -538,7 +538,7 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		if err != nil {
 			return nil, err
 		}
-		m.Charge(cost)
+		m.chargeNested(cost)
 		buf = result
 		r.retained = buf.native.measure(mask, nil)
 		if m.queryMemoryActive() {

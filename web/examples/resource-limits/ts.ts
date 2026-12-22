@@ -16,11 +16,11 @@ try {
     maxQueryMemoryBytes: 64n * 1024n * 1024n // rows and scratch, including GiST edit paths (54P05)
   });
   try {
-    // Each statement accrues into the session's running total; read it with lifetimeCost().
-    await untrusted.execute('SELECT 1'); // cost 1 — cumulative 1
-    await untrusted.execute('SELECT 1'); // cost 1 — cumulative 2
+    // The inner and outer SELECT each produce one row. Both meters count two units.
+    await untrusted.execute('SELECT v FROM (SELECT 1 AS v) d');
+    console.log('spent:', await untrusted.lifetimeCost()); // 2n
 
-    // The third drives the cumulative to the budget — the in-flight statement aborts 54P02, and the
+    // The next statement reaches the budget and aborts with 54P02. Its
     // partial cost still counts, so the session is now spent.
     try {
       await untrusted.execute('SELECT 1');

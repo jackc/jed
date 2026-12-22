@@ -36,11 +36,13 @@ func main() {
 	}
 	defer untrusted.Close()
 
-	// Each statement accrues into the session's running total; read it with LifetimeCost().
-	untrusted.Exec(ctx, "SELECT 1") // cost 1 — cumulative 1
-	untrusted.Exec(ctx, "SELECT 1") // cost 1 — cumulative 2
+	// The inner and outer SELECT each produce one row. Both meters count two units.
+	if _, err := untrusted.Exec(ctx, "SELECT v FROM (SELECT 1 AS v) d"); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("spent:", untrusted.LifetimeCost()) // 2
 
-	// The third drives the cumulative to the budget — the in-flight statement aborts 54P02, and the
+	// The next statement reaches the budget and aborts with 54P02. Its
 	// partial cost still counts, so the session is now spent.
 	if _, err := untrusted.Exec(ctx, "SELECT 1"); err != nil {
 		fmt.Println("denied:", err.(*jed.EngineError).Code()) // 54P02

@@ -83,6 +83,6 @@ untimed pass. Supply the timing directory to check every result against
 it. Counters cover packed leaf row reconstruction, row spool pushes,
 scratch files, and input batches and rows at Go's inline pipeline boundary
 (`-` where that boundary has no batch implementation). Session cost deltas
-are checked across cores and reported alongside cursor costs. Traces
+must match across cores and equal the cursor costs for these queries. Traces
 exclude open and preparation. They measure specific operations, so zero
 packed rows can still include individual cell reads and result construction.

@@ -485,8 +485,22 @@ func (db *engine) runWith(wq *withQuery, params []Value) (selectResult, error) {
 	}
 	releaseCteBuffers(db.session.queryAccount(), buffers)
 	r.cost += subqueryCost + totalCost
+	if err := db.guardWithCost(r.cost); err != nil {
+		return selectResult{}, err
+	}
 	db.explainActual.recordParent("WITH", r.cost)
 	return r, nil
+}
+
+// Check combined WITH costs without charging the session a second time.
+func (db *engine) guardWithCost(total int64) error {
+	maxCost := db.session.maxCost
+	if maxCost > 0 && total >= maxCost {
+		return newError(CostLimitExceeded, fmt.Sprintf(
+			"query exceeded the cost limit of %d (accrued %d)", maxCost, total,
+		))
+	}
+	return nil
 }
 
 // materializeCtes materializes each CTE once, in list order (spec/design/cte.md §3) — the shared loop
@@ -526,6 +540,9 @@ func (db *engine) materializeCtes(bindings []*cteBinding, modes []cteMode, bound
 			totalCost += cost
 			buf = r
 		}
+		if err := db.guardWithCost(totalCost); err != nil {
+			return nil, 0, err
+		}
 		buffers = append(buffers, buf)
 		db.explainActual.recordParent("CTE "+bindings[i].name, totalCost-before)
 	}
@@ -544,15 +561,6 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 	modes []cteMode, bindings []*cteBinding, priorBuffers []relationBuffer, params []Value, inherited cteCtx, outer []storedRow, totalCost *int64,
 ) ([]storedRow, error) {
 	anchorPlan := &bindings[ci].plan
-	maxCost := db.session.maxCost
-	guard := func(total int64) error {
-		if maxCost > 0 && total >= maxCost {
-			return newError(CostLimitExceeded, fmt.Sprintf(
-				"query exceeded the cost limit of %d (accrued %d)", maxCost, total,
-			))
-		}
-		return nil
-	}
 	anchorTypes := anchorPlan.columnTypes()
 	rhsTypes := rt.plan.columnTypes()
 
@@ -563,7 +571,7 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 		return nil, err
 	}
 	*totalCost += ar.cost
-	if err := guard(*totalCost); err != nil {
+	if err := db.guardWithCost(*totalCost); err != nil {
 		return nil, err
 	}
 	anchorRows := ar.rows
@@ -574,7 +582,7 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 			return nil, err
 		}
 		*totalCost += cost
-		if err := guard(*totalCost); err != nil {
+		if err := db.guardWithCost(*totalCost); err != nil {
 			return nil, err
 		}
 		anchorRows = rows
@@ -600,7 +608,7 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 		}
 		keyMeter.Charge(units)
 		*totalCost += units
-		if err := guard(*totalCost); err != nil {
+		if err := db.guardWithCost(*totalCost); err != nil {
 			return err
 		}
 		return keyMeter.Guard()
@@ -666,7 +674,7 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 			return nil, err
 		}
 		*totalCost += rr.cost
-		if err := guard(*totalCost); err != nil {
+		if err := db.guardWithCost(*totalCost); err != nil {
 			return nil, err
 		}
 		before := measureRows(acct, rr.rows)
@@ -700,7 +708,7 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 				return nil, err
 			}
 			*totalCost += cost
-			if err := guard(*totalCost); err != nil {
+			if err := db.guardWithCost(*totalCost); err != nil {
 				return nil, err
 			}
 			rr.rows = rows
@@ -874,6 +882,9 @@ func (db *engine) runWithDml(wq *withQuery, params []Value) (outcome, error) {
 			totalCost += r.cost
 			buf = rowsFromValues(r.rows)
 		}
+		if err := db.guardWithCost(totalCost); err != nil {
+			return outcome{}, err
+		}
 		buffers = append(buffers, relationBuffer{rows: buf})
 		db.explainActual.recordParent("CTE "+bindings[i].name, totalCost-before)
 	}
@@ -924,12 +935,18 @@ func (db *engine) runWithDml(wq *withQuery, params []Value) (outcome, error) {
 	}
 	// (5) Settle every foreign-key check the parts queued, against the end state of the whole
 	//     statement (§7). A parent-side reverse match is metered (constraints.md §6.11).
+	if err := db.guardWithCost(totalCost + out.Cost); err != nil {
+		return outcome{}, err
+	}
 	fkMeter := db.session.newMeter()
 	if err := db.flushFkDeferredChecks(fkMeter); err != nil {
 		return outcome{}, err
 	}
 	releaseCteBuffers(db.session.queryAccount(), buffers)
 	out = addOutcomeCost(out, totalCost+fkMeter.Accrued)
+	if err := db.guardWithCost(out.Cost); err != nil {
+		return outcome{}, err
+	}
 	db.explainActual.recordParent("WITH", out.Cost)
 	return out, nil
 }
@@ -2289,6 +2306,9 @@ func (db *engine) execWithPlan(wp *withPlan, outer []storedRow, params []Value, 
 	}
 	releaseCteBuffers(db.session.queryAccount(), buffers)
 	r.cost += totalCost
+	if err := db.guardWithCost(r.cost); err != nil {
+		return selectResult{}, err
+	}
 	db.explainActual.recordParent("WITH", r.cost)
 	return r, nil
 }

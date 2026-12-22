@@ -559,6 +559,14 @@ holds a running cumulative cost total; **every** statement (autocommit, batch, o
 transaction) accrues its metered cost into it. Semantics, mirroring the per-statement ceiling so
 the two gates compose:
 
+- Each unit accrues to the session **once**, at the work site. When a nested
+  execution uses the same session, its parent includes that cost in the
+  statement and checks the statement ceiling without incrementing the
+  session again. This includes inline relations, correlated subqueries,
+  DML sources and preliminary work such as converting a column default.
+  Conversely, work computed on a detached meter must reach the session
+  when its cost is accepted. This prevents both premature budget exhaustion
+  and missed charges when the physical execution path changes.
 - `lifetime_max_cost <= 0` (the **default**, `0`) ⇒ **unlimited** (the cumulative total is still
   tracked and readable, nothing aborts).
 - `lifetime_max_cost > 0` ⇒ the instant the **session's cumulative** accrued cost reaches it,

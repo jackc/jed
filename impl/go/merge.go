@@ -755,7 +755,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 	if err != nil {
 		return outcome{}, err
 	}
-	meter.Charge(q.cost)
+	meter.chargeNested(q.cost)
 	srcRows := rowsFromValues(q.rows)
 	mw := plan.m
 

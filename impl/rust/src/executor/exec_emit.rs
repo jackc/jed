@@ -1645,7 +1645,13 @@ impl Engine {
         // A host implicit cast reconciling the body's column with the left operand converts each
         // value (host-types.md §5.2).
         let mut converted = |mut vals: Vec<Value>| -> Result<Vec<Value>> {
-            cost += convert_membership_values(self, slot.elem_cast.as_ref(), &mut vals)?;
+            // Conversions use a scratch meter. The caller imports the whole
+            // initplan cost as already charged to this session.
+            let extra = convert_membership_values(self, slot.elem_cast.as_ref(), &mut vals)?;
+            if extra > 0 {
+                self.session.new_meter().charge(extra);
+                cost += extra;
+            }
             Ok(vals)
         };
         let result = match slot.kind {

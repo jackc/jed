@@ -1906,7 +1906,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 		// compression attempts for over-RECORD_MAX rows (value_compress, cost.md §3) plus the
 		// RETURNING projection; storing the rows themselves stays unmetered. One meter keeps
 		// one ceiling over the whole statement.
-		meter.Charge(q.cost)
+		meter.chargeNested(q.cost)
 		if err := applyHostStoreCasts(db, storeCasts, q.rows, meter); err != nil {
 			return outcome{}, err
 		}

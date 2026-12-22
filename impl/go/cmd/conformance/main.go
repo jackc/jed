@@ -1645,6 +1645,7 @@ func takeSQLUntilSeparator(lines []string, i *int) string {
 // Closed (releasing any streaming reader-liveness pin), and Cost is read after the full drain — a
 // streaming query's cost is final only at exhaustion.
 func drainQuery(sess *jed.Session, sql string, params []jed.Value, sortmode string, cols int) (cells, names, types []string, cost int64, err error) {
+	before := sess.LifetimeCost()
 	args := make([]any, len(params))
 	for i, p := range params {
 		args[i] = p
@@ -1660,6 +1661,10 @@ func drainQuery(sess *jed.Session, sql string, params []jed.Value, sortmode stri
 	}
 	if derr := rows.Err(); derr != nil {
 		return nil, nil, nil, 0, derr
+	}
+	// EXPLAIN ANALYZE charges the inner execution separately from the displayed plan.
+	if after := sess.LifetimeCost(); !isExplain(sql) && after-before != min(rows.Cost(), math.MaxInt64-before) {
+		return nil, nil, nil, 0, fmt.Errorf("session cost %d -> %d, cursor cost %d\n  SQL: %s", before, after, rows.Cost(), sql)
 	}
 	flat, rerr := renderCells(sess, values)
 	if rerr != nil {

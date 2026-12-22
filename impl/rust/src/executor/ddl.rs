@@ -5228,7 +5228,7 @@ impl Engine {
             .as_ref()
             .map(|cols| crate::format::LeafShape::table(cols.clone(), &table.pk));
         let mut meter = self.session.new_meter();
-        meter.charge(prep_cost);
+        meter.charge_nested(prep_cost);
         meter.checkpoint()?;
         let mut rewrite_entries: Option<Vec<(Vec<u8>, Row)>> = None;
         let mut rewrite_next_rowid = 0i64;

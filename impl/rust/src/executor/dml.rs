@@ -904,7 +904,7 @@ impl Engine {
                 // compression attempts for over-RECORD_MAX rows (value_compress, cost.md §3)
                 // plus the RETURNING projection; storing the rows themselves stays unmetered.
                 // One meter keeps one ceiling over the whole statement.
-                meter.charge(q.cost);
+                meter.charge_nested(q.cost);
                 apply_host_store_casts(self, &store_casts, &mut q.rows, &mut meter)?;
                 let (affected, returned) = self.run_insert_rows(
                     &table,

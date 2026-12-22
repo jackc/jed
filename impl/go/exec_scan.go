@@ -2458,7 +2458,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 			if err != nil {
 				return nil, err
 			}
-			meter.Charge(r.cost)
+			meter.chargeNested(r.cost)
 			// The body's charged result becomes this relation's rows (memory.md §5.2), re-measured
 			// under the relation's touched mask.
 			rebaseRowsMasked(meter, r.rows, mask)
@@ -2474,7 +2474,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		if err != nil {
 			return nil, err
 		}
-		meter.Charge(r.cost)
+		meter.chargeNested(r.cost)
 		rebaseRowsMasked(meter, r.rows, mask)
 		return rowsFromValues(r.rows), nil
 	}

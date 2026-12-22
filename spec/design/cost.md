@@ -2015,7 +2015,13 @@ planned and type-checked but **not executed** — it adds **0** exec cost. A CTE
 The materialization runs **between plan and exec**, accruing into the **running statement cost** (a
 seed carried forward, the same accrued-seed mechanism set operations use below) — never a per-CTE
 meter that resets the ceiling, so the `54P01` abort point during materialization is cross-core
-identical (CLAUDE.md §8/§13).
+identical (CLAUDE.md §8/§13). When parts execute on separate meters,
+check the accumulated statement cost after each completed binding and
+when combining the primary result, before returning rows or committing
+writes. For writable WITH also check before and after deferred foreign-key
+work. This closes a gap where several individually affordable parts
+could complete at or above the ceiling. Within each part its ordinary
+guards remain in force. These boundary checks add no session charge.
 
 A **data-modifying CTE** ([writable-cte.md](writable-cte.md)) charges no new unit: it accrues its
 **intrinsic DML cost** once into the running total (the rows it scans / its expressions / one
@@ -2089,6 +2095,13 @@ A subquery ([grammar.md](grammar.md) §26) — scalar `(SELECT …)`, `ARRAY(SEL
 cost unit**. The subquery runs through the ordinary query path, so it **already** charges its
 own `storage_row_read` / `operator_eval` / `row_produced` exactly as any `SELECT` does. The
 fold and cardinality checks add no charge of their own. Membership has a separate probe cost.
+
+The [session total](session.md#54-session-lifetime-cost-budget) already
+includes a child query's live charges. Transfer them only to the parent
+statement. Membership element conversions computed separately accrue to
+both meters on successful conversion, once per execution of the operand,
+including a first-use or bound-producing initplan. A failed conversion
+leaves the conversion sum uncharged.
 
 **Membership prefix (pin).** Finish the operand and any required element conversions at their
 usual evaluation sites. For each probe, count comparisons in result order through the first

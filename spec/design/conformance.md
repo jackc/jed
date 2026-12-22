@@ -96,6 +96,11 @@ Conventions, fixed here so every implementation renders identically:
   ran the record ([timezones.md](timezones.md) §9.5), so a `timestamptz` — at any depth — prints
   in that record's `# timezone:` zone, as PostgreSQL prints it under `SET TIME ZONE`; a render
   failure fails the record with its code.
+- **Session cost** — on each successful full drain, check that the session
+  total equals its previous value plus the cursor cost, saturating at
+  the signed 64-bit maximum. This holds even without a cost directive.
+  Exclude EXPLAIN because [ANALYZE](explain.md) charges the executed
+  statement separately from the cost of displaying the plan.
 - **empty result** — the `----` separator followed by no value lines (the record ends at
   the next blank line).
 - **sortmode** — `nosort` (compare in returned order), `rowsort` (compare as multisets — sort

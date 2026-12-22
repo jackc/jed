@@ -934,7 +934,7 @@ impl Engine {
 
         // The source (§3): `SELECT * FROM source_ref`, its rows buffered and its cost charged.
         let q = self.exec_query_plan(&plan.source, &[], &bound, ctx)?;
-        meter.charge(q.cost);
+        meter.charge_nested(q.cost);
         let src_rows: Vec<Row> = q.rows;
         let mw = plan.m;
 

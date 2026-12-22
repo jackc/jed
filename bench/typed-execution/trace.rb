@@ -13,7 +13,7 @@ module TypedTrace
     checks.each do |name, stats|
       deltas = traces.values.map { |t| Integer(t.fetch(name).fetch("session_delta")) }.uniq
       abort "session cost mismatch for #{name}: #{deltas}" unless deltas.one?
-      warn "#{name}: session delta #{deltas.first}, cursor cost #{stats[:cost]}" if deltas.first != stats[:cost]
+      abort "#{name}: session delta #{deltas.first}, cursor cost #{stats[:cost]}" if deltas.first != stats[:cost]
     end
     if timing_dir
       expected = traces.flat_map { |lang, results| results.keys.map { |name| [lang, name] } }

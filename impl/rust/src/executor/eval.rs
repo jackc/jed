@@ -3754,7 +3754,7 @@ impl RExpr {
                 let r = env
                     .exec
                     .exec_hidden_query_plan(plan, &child, env.params, env.ctes)?;
-                m.charge(r.cost);
+                m.charge_nested(r.cost);
                 // The charged result is consumed by this expression and released once it has been
                 // used (memory.md §5.3).
                 let held = m.query.measure_rows(&r.rows);

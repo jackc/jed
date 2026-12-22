@@ -633,8 +633,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     retain typed input through intermediate projections under both limits.
   - [x] [Rust and TypeScript baselines with both limits](bench/typed-execution/results/2026-12-22/report.md)
     cover 17 prepared workloads with matching answers, cursor costs and peaks across all three cores.
-  - [ ] Investigate the [session cost discrepancy](bench/typed-execution/results/2026-12-22/report.md#accounting-finding)
-    for a derived table above a materialized CTE. Check both meters in the shared corpus.
+  - [x] Resolve the [session cost discrepancy](bench/typed-execution/results/2026-12-22/report.md#accounting-finding)
+    across all cores. Check both meters on conformance drains and enforce
+    the combined statement ceiling at WITH boundaries.
   - [ ] [Port typed inline execution](spec/design/go-typed-execution.md#proposed-transition-from-the-go-experiment)
     in Rust and TypeScript. Carry a nullable integer filter and computed projection
     into SUM and COUNT through a derived table and a single-use inline CTE.

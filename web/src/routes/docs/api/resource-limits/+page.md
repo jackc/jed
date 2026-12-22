@@ -38,6 +38,10 @@ the create and open options, and `SetMaxStorageBytes`. The defaults are the ones
 
 ## How the budget behaves
 
+- **Nested work counts once.** A parent statement includes the cost of each
+  subquery it runs. The session charges that work as it happens. For example,
+  `SELECT v FROM (SELECT 1 AS v) d` produces one inner row and one outer row,
+  so it costs two units on both meters.
 - **The partial cost of an aborted statement still counts.** The work happened, so it is charged —
   reaching the budget genuinely spends it.
 - **Once spent, the session is done.** Every further statement is rejected `54P02` at *admission*,
