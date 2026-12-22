@@ -528,6 +528,8 @@ impl IntegerProjection {
         self.eval(|input| input.read(node, i))
     }
 
+    // Keep the source reader visible in the per-slot projection loop.
+    #[inline(always)]
     fn eval(
         &self,
         read: impl Fn(IntegerInput) -> Option<i64>,

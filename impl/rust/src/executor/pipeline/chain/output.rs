@@ -176,7 +176,7 @@ type Window = (Vec<usize>, crate::cost::StateCharge);
 
 // Bind only the slots read by this phase. A subquery could change the
 // account or populate an init slot which a meter rewind cannot undo.
-fn inputs<'a>(exprs: impl Iterator<Item = &'a RExpr>, width: usize) -> Option<Vec<usize>> {
+fn inputs<'a>(exprs: impl ExactSizeIterator<Item = &'a RExpr>, width: usize) -> Option<Vec<usize>> {
     fn visit(e: &RExpr, used: &mut [bool]) -> bool {
         match e {
             RExpr::InitPlan { .. } | RExpr::Subquery { .. } | RExpr::InValues { .. } => false,
@@ -188,6 +188,9 @@ fn inputs<'a>(exprs: impl Iterator<Item = &'a RExpr>, width: usize) -> Option<Ve
                 .into_iter()
                 .all(|e| visit(e, used)),
         }
+    }
+    if exprs.len() == 0 {
+        return Some(Vec::new());
     }
     let mut used = vec![false; width];
     for e in exprs {
@@ -278,7 +281,11 @@ fn attempt(
     let Some(order) = inputs(computed.iter().copied(), cols.len()) else {
         return Ok(None);
     };
-    let mut scratch = vec![Value::Null; cols.len()];
+    let mut scratch = if plan.having.is_some() || !computed.is_empty() {
+        vec![Value::Null; cols.len()]
+    } else {
+        Vec::new()
+    };
     let mut payload: Vec<_> = cols.iter().map(Column::payload).collect();
     let base = MEMORY_ROW + cols.len() as i64 * MEMORY_VALUE;
     let input = base * n as i64 + payload.iter().sum::<i64>();
@@ -405,18 +412,26 @@ fn ordered_positions(
     if plan.order.is_empty() || start == end {
         (start..end).collect()
     } else {
-        let cmp = |a: usize, b: usize| {
-            for key in &plan.order {
+        // Resolve aliases once. A computed column with no values is
+        // uniformly NULL and cannot break a tie.
+        let order: Vec<_> = plan
+            .order
+            .iter()
+            .filter_map(|key| {
                 let slot = slots[key.col];
-                let order = if slot < cols.len() {
-                    cols[slot].compare(a, b, key)
-                } else if let Some(col) = &keys[slot - cols.len()] {
-                    col.compare(a, b, key)
+                let col = if slot < cols.len() {
+                    &cols[slot]
                 } else {
-                    Ordering::Equal
+                    keys[slot - cols.len()].as_ref()?
                 };
-                if !order.is_eq() {
-                    return order;
+                Some((col, key))
+            })
+            .collect();
+        let cmp = |a: usize, b: usize| {
+            for &(col, key) in &order {
+                let result = col.compare(a, b, key);
+                if !result.is_eq() {
+                    return result;
                 }
             }
             a.cmp(&b)
