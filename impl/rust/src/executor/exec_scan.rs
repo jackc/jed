@@ -3349,10 +3349,6 @@ impl Engine {
     ) -> Result<Option<LaneGroups>> {
         let rel = &plan.rels[0];
         let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
-        // File-backed only: an in-memory store's row path is already zero-copy.
-        if !store.is_file_backed() {
-            return Ok(None);
-        }
         let mask = &plan.rel_masks[0];
         let col_types = store.col_types();
         // A touched variable-width column adds each admitted record's large-value units (chain pages,
@@ -3406,6 +3402,15 @@ impl Engine {
         };
 
         let grouped = !gset.key_cols.is_empty();
+        if do_scan
+            && grouped
+            && let Some(groups) = pipeline::direct(plan, store, &b, env, meter)?
+        {
+            return Ok(Some(groups));
+        }
+        if !store.is_file_backed() {
+            return Ok(None);
+        }
         let mut keys = Row::with_capacity(gset.key_cols.len());
 
         // Fold each scanned row's touched columns straight into its accumulator during ONE tree walk —

@@ -4111,7 +4111,7 @@ end
 LANE_KEY_HAVING_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                          query.where_eq query.aggregates query.aggregate_filter query.group_by
                          query.group_by_expr query.having query.order_by query.limit query.offset
-                         query.order_by_expr query.order_by_keys expr.arithmetic
+                         query.order_by_expr query.order_by_keys query.comparison_order query.logical_connectives expr.arithmetic
                          error.overflow_trap types.i32].freeze
 
 def gen_lane_key_having(seed)
@@ -4161,6 +4161,21 @@ def gen_lane_key_having(seed)
   exp = order.call(kept, true).flat_map { |k| [str.call(k), g[k].size.to_s, str.call(sum.call(g[k].map { |r| r[2] }))] }
   pair.call("a % #{m} groups HAVING count(*) >= #{c}, descending", "III",
             "SELECT a % #{m}, count(*), sum(v) FROM t GROUP BY a % #{m} HAVING count(*) >= #{c} ORDER BY 1 DESC", exp)
+
+  # The key input also feeds three folds. Evaluate the product only
+  # after the range and residual test, then apply the window to groups.
+  upper = n - 3
+  selected = rows.select { |id, _, v| id > 2 && id <= upper && v && v > -10 }
+  buckets = group.call(selected, ->(r) { rem.call(r[1], m) })
+  window = order.call(buckets.keys, false).drop(1).take(4).flat_map do |key|
+    members = buckets.fetch(key)
+    values = members.filter_map { |_, a,| a }
+    products = members.filter_map { |_, a, v| a && a * v }
+    [key, members.size, values.size, sum.call(products), *values.minmax].map(&str)
+  end
+  pair.call("bounded direct fold with repeated inputs", "IIIIII",
+            "SELECT a%#{m},count(*),count(a),sum(a*v),min(a),max(a) FROM t WHERE id>2 AND id<=#{upper} AND v > -10 GROUP BY a%#{m} ORDER BY 1 LIMIT 4 OFFSET 1",
+            window)
 
   s = rng.rand(-30..30)
   g = group.call(rows, ->(r) { r[2] })
@@ -7513,6 +7528,13 @@ def gen_leaf_pipeline_group(seed)
   ranked = expected.each_slice(4).select { |_, sum,| sum.to_i.positive? }
                    .sort_by { |key, sum, _, count| [-(sum.to_i + count.to_i), key.to_i] }
                    .drop(2).take(4).flatten
+  # A primary-key range and residual predicate select the same rows
+  # directly. Repeating the product in three folds retains all three charges.
+  range = "id>=#{kept.last.first} AND id<=#{kept.first.first}"
+  direct = "SELECT id%37,sum(price*qty),avg(price*qty),count(price*qty) FROM prices"
+  [test, control].each do |condition|
+    q(out, "IDDI", "#{direct} WHERE #{range} AND #{condition} GROUP BY id%37 ORDER BY 1", expected)
+  end
   [test, control].each do |condition|
     body = "SELECT id%37 AS k,price*qty AS x FROM prices WHERE #{condition} ORDER BY id DESC LIMIT 623 OFFSET 7"
     fold = "SELECT k,sum(x),avg(x),count(x) FROM (#{body}) d GROUP BY k"

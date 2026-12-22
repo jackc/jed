@@ -5213,3 +5213,24 @@ On an in-memory scan, account for the complete synthetic rows while the
 source survivors are still live, then release the survivors before HAVING.
 Unsupported layouts and orderings use ordinary emission from the finalized
 values. A table handed over during the fold stays on the spill path.
+
+### Native direct grouped folds in Rust and TypeScript
+
+Bind a direct scan with a single nullable integer grouping key to the
+same transient slots and aggregate states as a typed chain. Scan the
+resolved primary-key range in the aggregate lane's forward order, apply
+the residual WHERE, then read the key and operands for each survivor.
+Repeated references to a bare column may share a slot. Computed keys
+and operands owe their expression work. No intermediate SELECT emits
+a row, and the output LIMIT and OFFSET apply only to finalized groups.
+
+Use the [columnar attempt rules](cost.md#61-the-columnar-lanes-under-a-ceiling) and
+[resident group accounting](memory.md#661-the-bounded-group-table).
+Count page, point-fetch, large-value and row work for the actual scan.
+Check pending costs at bounded batch boundaries. A declined width,
+arithmetic trap, cost ceiling or group admission must leave the ordinary
+fold able to run from the start, with the original meter and spill
+thresholds. Cancellation propagates. Only a completed fold hands its
+groups to the resident window. An in-memory scan also accounts for
+the masked input, surviving input with group state, and surviving input
+with finalized rows as separate phases.

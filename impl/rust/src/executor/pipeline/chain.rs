@@ -40,21 +40,82 @@ struct Project {
 }
 
 impl Project {
+    // Slot zero holds the grouping key. Each aggregate points to its
+    // operand slot, except COUNT(*) which never reads an operand.
+    fn direct(
+        plan: &SelectPlan,
+        types: &[ColType],
+        text: &mut Vec<Option<usize>>,
+        fixed: &mut fixed::Program,
+    ) -> Option<(Self, Vec<Option<usize>>)> {
+        let [c] = plan.group_keys.as_slice() else {
+            return None;
+        };
+        let bare = RExpr::Column(*c);
+        let key_expr = if *c < types.len() {
+            &bare
+        } else {
+            plan.group_exprs.get(*c - types.len())?
+        };
+        let mut fields = vec![(key_expr, false)];
+        let mut columns = HashMap::new();
+        if let RExpr::Column(i) = key_expr {
+            columns.insert((*i, false), 0);
+        }
+        let mut operands = Vec::with_capacity(plan.agg_specs.len());
+        for spec in &plan.agg_specs {
+            let Some(e) = &spec.operand else {
+                operands.push(None);
+                continue;
+            };
+            // Only bare references are aliases. Every expression occurrence
+            // keeps its own arithmetic charge and evaluation.
+            let exact = matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg)
+                || match e {
+                    RExpr::Column(i) => matches!(types.get(*i), Some(ColType::FixedDecimal { .. })),
+                    RExpr::Arith { result, .. } => result.is_decimal(),
+                    RExpr::ConstDecimal(_) => true,
+                    _ => false,
+                };
+            let index = if let RExpr::Column(i) = e {
+                *columns.entry((*i, exact)).or_insert_with(|| {
+                    fields.push((e, exact));
+                    fields.len() - 1
+                })
+            } else {
+                fields.push((e, exact));
+                fields.len() - 1
+            };
+            operands.push(Some(index));
+        }
+        let stage = Self::bind(plan, types, text, fixed, true, Some(&fields))?;
+        Some((stage, operands))
+    }
+
     fn bind(
         plan: &SelectPlan,
         types: &[ColType],
         text: &mut Vec<Option<usize>>,
         fixed: &mut fixed::Program,
         leaf: bool,
+        direct: Option<&[(&RExpr, bool)]>,
     ) -> Option<Self> {
         let test = Test::bind(plan, types, text, leaf)?;
-        let mut exprs = Vec::new();
+        let width = direct.map_or(plan.projections.len(), <[_]>::len);
+        let mut exprs = Vec::with_capacity(width);
         // Renaming or duplicating a text column just forwards its leaf slot.
         let start = fixed.values.len();
-        let mut decimal = vec![None; plan.projections.len()];
-        let mut aliases = vec![None; plan.projections.len()];
-        for (c, expr) in plan.projections.iter().enumerate() {
-            if matches!(plan.column_types[c], ResolvedType::Decimal) {
+        let mut decimal = vec![None; width];
+        let mut aliases = vec![None; width];
+        for c in 0..width {
+            let (expr, exact) = match direct {
+                Some(fields) => fields[c],
+                None => (
+                    &plan.projections[c],
+                    matches!(plan.column_types[c], ResolvedType::Decimal),
+                ),
+            };
+            if exact {
                 decimal[c] = Some(fixed.bind(expr, types)?);
                 exprs.push(None);
             } else if let RExpr::Column(i) = expr
@@ -68,19 +129,29 @@ impl Project {
         }
         *text = aliases;
         fixed.columns = decimal;
+        // Direct slots feed the fold without emitting an intermediate row.
+        let (skip, left, emit) = if direct.is_some() {
+            (0, i64::MAX, 0)
+        } else {
+            (
+                plan.offset.unwrap_or_default(),
+                plan.limit.unwrap_or(i64::MAX),
+                COSTS.row_produced,
+            )
+        };
         Some(Self {
             test,
-            skip: plan.offset.unwrap_or_default(),
-            left: plan.limit.unwrap_or(i64::MAX),
+            skip,
+            left,
             matches: 0,
             count: 0,
-            unit: COSTS.row_produced
+            unit: emit
                 + exprs
                     .iter()
                     .flatten()
                     .map(IntegerProjection::cost)
                     .sum::<i64>(),
-            slots: vec![None; plan.projections.len()],
+            slots: vec![None; width],
             decimal_ops: start..fixed.values.len(),
             exprs,
         })
@@ -107,6 +178,7 @@ enum Fold {
 impl Fold {
     fn bind(
         spec: &AggSpec,
+        operand: Option<usize>,
         text: &[Option<usize>],
         fixed: &fixed::Program,
         totals: &mut Vec<usize>,
@@ -114,7 +186,7 @@ impl Fold {
         if !vectorized_spec_eligible(spec) {
             return None;
         }
-        if let Some(RExpr::Column(c)) = spec.operand
+        if let Some(c) = operand
             && let Some(slot) = text[c]
         {
             return match spec.plan {
@@ -125,7 +197,7 @@ impl Fold {
                 _ => None,
             };
         }
-        if let Some(RExpr::Column(c)) = spec.operand
+        if let Some(c) = operand
             && let Some(&Some(slot)) = fixed.columns.get(c)
         {
             if matches!(spec.plan, AggPlan::Count) {
@@ -146,12 +218,12 @@ impl Fold {
                 avg: matches!(spec.plan, AggPlan::Avg),
             });
         }
-        match (&spec.plan, &spec.operand) {
+        match (&spec.plan, operand) {
             (AggPlan::CountStar, None) => Some(Self::Star),
-            (AggPlan::Count, Some(RExpr::Column(c))) => Some(Self::Count(*c)),
-            (AggPlan::SumInt, Some(RExpr::Column(c))) => Some(Self::Sum(*c)),
-            (AggPlan::Min, Some(RExpr::Column(c))) => Some(Self::Min(*c)),
-            (AggPlan::Max, Some(RExpr::Column(c))) => Some(Self::Max(*c)),
+            (AggPlan::Count, Some(c)) => Some(Self::Count(c)),
+            (AggPlan::SumInt, Some(c)) => Some(Self::Sum(c)),
+            (AggPlan::Min, Some(c)) => Some(Self::Min(c)),
+            (AggPlan::Max, Some(c)) => Some(Self::Max(c)),
             _ => None,
         }
     }
@@ -200,6 +272,7 @@ fn update_winner(
 struct Budget {
     work: Option<i64>,
     reference: i64,
+    eager: bool,
     original: i64,
     input_width: i64,
     state: i64,
@@ -218,7 +291,7 @@ impl Budget {
         true
     }
     fn groups(&mut self, meter: &Meter, n: i64) -> bool {
-        let state = if self.reference == 0 {
+        let state = if self.reference == 0 && !self.eager {
             self.held + self.state
         } else {
             n * self.state
@@ -293,8 +366,9 @@ impl Chain {
         db: &Engine,
         data: Option<&owned::IntegerBlocks>,
     ) -> Option<Self> {
+        let direct = producers.is_empty() && data.is_none();
         if plan.group_keys.len() > 1
-            || !plan.group_exprs.is_empty()
+            || (!direct && !plan.group_exprs.is_empty())
             || plan.agg_specs.is_empty()
             || db.explain_actual.borrow().is_some()
         {
@@ -304,7 +378,8 @@ impl Chain {
         // chains keep their original slots and need no per-batch text space.
         let mut text_cols = Vec::new();
         let mut text = vec![None; types.len()];
-        if let Some(base) = producers.first() {
+        if data.is_none() {
+            let base = producers.first().copied().unwrap_or(plan);
             for (c, ty) in types.iter().enumerate() {
                 if matches!(ty,ColType::Scalar(t) if t.is_text()) && base.rel_masks[0][c] {
                     text[c] = Some(text_cols.len());
@@ -322,6 +397,7 @@ impl Chain {
                 &mut text,
                 &mut fixed,
                 data.is_none() && projected.is_none(),
+                None,
             )?);
             projected = Some(
                 p.column_types
@@ -338,14 +414,32 @@ impl Chain {
             );
         }
         let schema = projected.as_deref().unwrap_or(types);
-        let test = Test::bind(plan, schema, &text, false)?;
+        let (key, test, operands) = if direct {
+            let (stage, operands) = Project::direct(plan, types, &mut text, &mut fixed)?;
+            stages.push(stage);
+            (Some(0), None, operands)
+        } else {
+            let mut operands = Vec::with_capacity(plan.agg_specs.len());
+            for spec in &plan.agg_specs {
+                operands.push(match spec.operand {
+                    Some(RExpr::Column(c)) => Some(c),
+                    None => None,
+                    _ => return None,
+                });
+            }
+            (
+                plan.group_keys.first().copied(),
+                Test::bind(plan, schema, &text, false)?,
+                operands,
+            )
+        };
         let mut totals = Vec::new();
         let folds = plan
             .agg_specs
             .iter()
-            .map(|spec| Fold::bind(spec, &text, &fixed, &mut totals))
+            .zip(operands)
+            .map(|(spec, operand)| Fold::bind(spec, operand, &text, &fixed, &mut totals))
             .collect::<Option<Vec<_>>>()?;
-        let key = plan.group_keys.first().copied();
         if key
             .is_some_and(|i| text[i].is_some() || fixed.columns.get(i).is_some_and(Option::is_some))
         {
@@ -363,6 +457,7 @@ impl Chain {
             work,
             state,
             held: 0,
+            eager: false,
             reference: data.map_or(0, |d| d.row_bytes),
             original: data.map_or(0, |d| d.row_bytes * d.len as i64),
             input_width: MEMORY_ROW + schema.len() as i64 * MEMORY_VALUE,
@@ -543,7 +638,12 @@ impl Chain {
 
     fn finish(self, plan: &SelectPlan, env: &EvalEnv, meter: &mut Meter) -> Result<Emitter> {
         meter.release_query(self.budget.held);
-        output::finish(self.groups, &self.folds, self.budget.work, plan, env, meter)
+        output::finalize(self.groups, &self.folds, plan, meter)?.emit(
+            self.budget.work,
+            plan,
+            env,
+            meter,
+        )
     }
 }
 
@@ -589,20 +689,60 @@ pub(super) fn inline(
     {
         return Ok(None);
     }
-    let mut scan = store.store_scan(KeyBound::unbounded(), base.phys.pk_reverse);
+    if scan_leaves(
+        &mut fold,
+        store,
+        KeyBound::unbounded(),
+        base.phys.pk_reverse,
+        None,
+        None,
+        meter,
+    )?
+    .is_none()
+    {
+        meter.rewind(mark);
+        return Ok(None);
+    }
+    fold.finish(plan, env, meter).map(Some)
+}
+
+// Return the eager survivor reservation, or decline without committing
+// any group. Inline scans have already charged their page block.
+fn scan_leaves(
+    fold: &mut Chain,
+    store: &TableStore,
+    bound: KeyBound,
+    reverse: bool,
+    variable: Option<&[bool]>,
+    eager: Option<&[bool]>,
+    meter: &mut Meter,
+) -> Result<Option<i64>> {
+    let mut scan = store.store_scan(bound, reverse);
+    let mut eager_input = 0;
+    let mut survivors = 0;
     let mut declined = false;
     scan.fold_prefix(INTEGER_BATCH, &mut |node, span| {
         meter.poll()?;
         let mut scanned = 0;
         let mut pending = 0;
+        let mut units = crate::format::ScanUnits {
+            pages: 0,
+            decompress: 0,
+        };
         let mut text = vec![None; fold.text_cols.len()];
         for j in 0..span.len() {
-            let i = if base.phys.pk_reverse {
+            let i = if reverse {
                 span.end - 1 - j
             } else {
                 span.start + j
             };
             scanned += 1;
+            if let Some(mask) = variable {
+                let u = node.record_scan_units(i, store.shape(), store.cap(), mask);
+                units.pages += u.pages;
+                units.decompress += u.decompress;
+            }
+            let before = fold.kept;
             for (v, &c) in text.iter_mut().zip(&fold.text_cols) {
                 let Ok(s) = node.text_at(i, c) else {
                     declined = true;
@@ -617,11 +757,29 @@ pub(super) fn inline(
                 declined = true;
                 return Ok(false);
             }
+            if let Some(mask) = eager {
+                let size = crate::memsize::row_bytes_masked(&node.vals[i], mask);
+                eager_input += size;
+                if fold.kept > before {
+                    survivors += size;
+                }
+            }
             if fold.done {
                 break;
             }
         }
-        pending += COSTS.storage_row_read * scanned;
+        if eager.is_some()
+            && !fold.budget.admit(
+                meter,
+                eager_input.max(survivors + fold.groups.len() as i64 * fold.budget.state),
+            )
+        {
+            declined = true;
+            return Ok(false);
+        }
+        pending += COSTS.storage_row_read * scanned
+            + COSTS.page_read * units.pages as i64
+            + COSTS.value_decompress * units.decompress as i64;
         if meter.pending_trips(pending) {
             declined = true;
             return Ok(false);
@@ -629,11 +787,59 @@ pub(super) fn inline(
         meter.charge(pending);
         Ok(!fold.done)
     })?;
-    if declined {
+    Ok((!declined).then_some(survivors))
+}
+
+pub(crate) fn direct(
+    plan: &SelectPlan,
+    store: &TableStore,
+    bound: &KeyBound,
+    env: &EvalEnv,
+    meter: &mut Meter,
+) -> Result<Option<exec_scan::LaneGroups>> {
+    if plan
+        .filter
+        .get()
+        .is_some_and(|e| rexpr_calls_host_callback(e) || rexpr_calls_host_def(e))
+    {
+        return Ok(None);
+    }
+    let Some(mut fold) = Chain::bind(plan, &[], store.col_types(), env.exec, None) else {
+        return Ok(None);
+    };
+    let mask = plan.rel_masks[0].as_slice();
+    let eager = !store.is_file_backed() && meter.query_memory_active();
+    fold.budget.eager = eager;
+    let variable = crate::format::any_spillable_masked(store.col_types(), mask);
+    let mark = meter.mark();
+    meter.charge_fetch_block(
+        store.overlap_node_count(bound),
+        0,
+        store.point_fetches(bound),
+    );
+    let Some(survivors) = scan_leaves(
+        &mut fold,
+        store,
+        bound.clone(),
+        false,
+        variable.then_some(mask),
+        eager.then_some(mask),
+        meter,
+    )?
+    else {
+        meter.rewind(mark);
+        return Ok(None);
+    };
+    let output = output::finalize(fold.groups, &fold.folds, plan, meter)?;
+    meter.release_query(fold.budget.held);
+    if eager && !output.try_overlap(survivors, meter) {
         meter.rewind(mark);
         return Ok(None);
     }
-    fold.finish(plan, env, meter).map(Some)
+    Ok(Some(exec_scan::LaneGroups::Columns(
+        output,
+        fold.budget.work,
+    )))
 }
 
 pub(super) fn materialized(

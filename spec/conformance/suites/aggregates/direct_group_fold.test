@@ -1,0 +1,183 @@
+# Direct aggregation shares typed state with chains but has no intermediate projection cost.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.aggregates, query.group_by, query.group_by_expr, query.having, query.order_by, query.order_by_expr, query.order_by_alias, query.order_by_keys, query.limit, query.offset, expr.arithmetic, expr.decimal_arithmetic, expr.like, cast.explicit, types.i32, types.i64, types.text, types.decimal, null.three_valued, resource.cost_metering, resource.cost_limit, resource.key_metering, resource.query_memory, error.overflow_trap
+
+statement ok
+CREATE TABLE tx (id integer PRIMARY KEY,k integer,v integer,price numeric(38,2),qty bigint,tag text)
+
+statement ok
+INSERT INTO tx VALUES (1,NULL,NULL,NULL,9007199254740992,NULL),(2,1,3,1.25,3,'東京'),(3,2,7,999999999999999999999999999999999999.99,3,'a'),(4,2,1,-999999999999999999999999999999999999.99,3,'b'),(5,1,-4,-0.25,2,'東'),(6,3,9,6.00,NULL,NULL),(7,1,NULL,NULL,9,'東京２'),(8,3,2,0.01,9007199254740993,'d'),(9,4,0,7.89,-4,'c'),(10,4,2,5.21,6,'c'),(11,NULL,1,2.00,3,'東京'),(12,4,2147483647,NULL,NULL,'z')
+
+# The range excludes the overflowing operand. LIMIT applies after all survivors fold.
+# max_query_memory_bytes: 16384
+# max_cost: 127
+# cost: 126
+query IIIIII nosort
+SELECT id%3 AS g,count(*),count(v),sum(v*2),min(v),max(v) FROM tx WHERE id>1 AND id<12 AND v>0 GROUP BY id%3 ORDER BY sum(v*2) DESC,g LIMIT 2 OFFSET 1
+----
+2
+3
+3
+12
+1
+3
+1
+2
+2
+6
+1
+2
+
+# A bare key can also supply all the integer operands. Preserve a NULL bucket.
+# max_query_memory_bytes: 16384
+# max_cost: 79
+# cost: 78
+query IIIIII nosort
+SELECT k,count(*),count(k),sum(k),min(k),max(k) FROM tx GROUP BY k ORDER BY k
+----
+1
+3
+3
+3
+1
+1
+2
+2
+2
+4
+2
+2
+3
+2
+2
+6
+3
+3
+4
+3
+3
+12
+4
+4
+NULL
+2
+0
+NULL
+NULL
+NULL
+
+# Products wider than a native coefficient cancel before finalization.
+# max_query_memory_bytes: 16384
+# max_cost: 206
+# cost: 205
+query ITTI nosort
+SELECT k,sum(price*qty)::text,avg(price*qty)::text,count(price*qty) FROM tx GROUP BY k ORDER BY k
+----
+1
+3.25
+1.6250000000000000
+2
+2
+0.00
+0.00000000000000000000
+2
+3
+90071992547409.93
+90071992547409.9300
+1
+4
+-0.30
+-0.15000000000000000000
+2
+NULL
+6.00
+6.0000000000000000
+1
+
+# One exact transition, two logical payload changes. Includes shrinkage to zero.
+# max_query_memory_bytes: 16384
+# max_cost: 101
+# cost: 100
+query ITTI nosort
+SELECT k,sum(price)::text,avg(price)::text,count(price) FROM tx GROUP BY k ORDER BY k
+----
+1
+1.00
+0.50000000000000000000
+2
+2
+0.00
+0.00000000000000000000
+2
+3
+6.01
+3.0050000000000000
+2
+4
+13.10
+6.5500000000000000
+2
+NULL
+2.00
+2.0000000000000000
+1
+
+# Keep the first winning UTF-8 values and evaluate the predicate before the operands.
+# max_query_memory_bytes: 16384
+# max_cost: 92
+# cost: 91
+query ITTII nosort
+SELECT k,min(tag),max(tag),count(tag),sum(v*2) FROM tx WHERE tag LIKE '東%' OR v<5 GROUP BY k ORDER BY k
+----
+1
+東
+東京２
+3
+-2
+2
+b
+b
+1
+2
+3
+d
+d
+1
+4
+4
+c
+c
+2
+4
+NULL
+東京
+東京
+1
+2
+
+# A wide key must never round to the adjacent binary64 value.
+# max_query_memory_bytes: 16384
+# max_cost: 29
+# cost: 28
+query II nosort
+SELECT qty,count(*) FROM tx GROUP BY qty ORDER BY qty DESC NULLS LAST LIMIT 3
+----
+9007199254740993
+1
+9007199254740992
+1
+9
+1
+
+# Reaching the last output charge is still an error.
+# max_cost: 126
+statement error 54P01
+SELECT id%3 AS g,count(*),count(v),sum(v*2),min(v),max(v) FROM tx WHERE id>1 AND id<12 AND v>0 GROUP BY id%3 ORDER BY sum(v*2) DESC,g LIMIT 2 OFFSET 1
+
+# An overflowing operand outside the output window still aborts.
+statement error 22003
+SELECT k,sum(v*2) FROM tx GROUP BY k ORDER BY k LIMIT 1
+
+# The exact decimal work must also be charged under a tight ceiling.
+# max_cost: 80
+statement error 54P01
+SELECT k,sum(price)::text,avg(price)::text,count(price) FROM tx GROUP BY k ORDER BY k

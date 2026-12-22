@@ -76,7 +76,7 @@ command as `$run` below.
 mise run bench:typed-executor --check
 mise run bench:typed-executor
 mise run bench:typed-executor --trace "$run"
-mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-direct-groups/before
+mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-direct-fold/before
 ```
 
 The Go setup worker creates one file from four existing 100,000-row
@@ -113,8 +113,10 @@ totals. The HAVING cases add a materialized integer CTE, an inline decimal
 rank and an inline text rank. All three must build just ten group rows
 per port and avoid spooling. The same check covers direct base scans
 with a primary-key range, integer ranking, decimal SUM and AVG, and a
-computed text rank. Integer and text ranks match the equivalent CTE and
-derived queries. The smaller Go integer and text groupings use 192 and 96 spool
+computed text rank. The direct scans must also read the full bound in
+typed batches, including 80,000 inputs before the residual filter in
+`base_filtered`. Integer and text ranks and grouped decimal products
+match the equivalent CTE and derived queries. The smaller Go integer and text groupings use 192 and 96 spool
 pushes respectively. A dash marks a counter without a probe. Session
 cost deltas must match across cores and equal cursor costs. Traces
 exclude open and preparation. They measure specific operations, so zero

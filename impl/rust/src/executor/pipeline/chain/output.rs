@@ -180,14 +180,12 @@ fn take_row(cols: &mut [Column], i: usize) -> Row {
     cols.iter_mut().map(|col| col.take(i)).collect()
 }
 
-pub(super) fn finish(
+pub(super) fn finalize(
     groups: Vec<Group>,
     folds: &[Fold],
-    work: Option<i64>,
     plan: &SelectPlan,
-    env: &EvalEnv,
-    meter: &mut Meter,
-) -> Result<Emitter> {
+    meter: &Meter,
+) -> Result<GroupOutput> {
     let n = groups.len();
     let width = plan.group_keys.len();
     let mut cols = Vec::with_capacity(width + folds.len());
@@ -223,7 +221,7 @@ pub(super) fn finish(
             }
         }
     }
-    GroupOutput { cols, n }.emit(work, plan, env, meter)
+    Ok(GroupOutput { cols, n })
 }
 
 pub(crate) struct GroupOutput {
@@ -256,10 +254,23 @@ impl GroupOutput {
 
     // The memory store holds its scan rows through group admission.
     // Record that overlap before the common window takes ownership.
+    fn row_bytes(&self) -> i64 {
+        self.n as i64 * (MEMORY_ROW + self.cols.len() as i64 * MEMORY_VALUE)
+            + self.cols.iter().map(Column::payload).sum::<i64>()
+    }
+
+    pub(super) fn try_overlap(&self, survivors: i64, meter: &Meter) -> bool {
+        let bytes = survivors + self.row_bytes();
+        if !meter.query.try_reserve(bytes) {
+            return false;
+        }
+        meter.query.release(bytes);
+        true
+    }
+
     pub(crate) fn admit_overlap(&self, meter: &mut Meter) -> Result<()> {
         if meter.query_memory_active() {
-            let bytes = self.n as i64 * (MEMORY_ROW + self.cols.len() as i64 * MEMORY_VALUE)
-                + self.cols.iter().map(Column::payload).sum::<i64>();
+            let bytes = self.row_bytes();
             meter.reserve_query(bytes)?;
             meter.release_query(bytes);
         }

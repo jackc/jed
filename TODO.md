@@ -656,6 +656,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     over finalized group columns with ordered evaluation and spill handoff.
   - [x] [Direct resident group output in Rust and TypeScript](spec/design/go-typed-execution.md#direct-resident-group-output-in-rust-and-typescript)
     sharing the typed window across packed and in-memory base scans.
+  - [x] [Native direct grouped folds in Rust and TypeScript](spec/design/go-typed-execution.md#native-direct-grouped-folds-in-rust-and-typescript)
+    using the chain accumulators for integer keys over full and bounded scans.
 
 ---
 

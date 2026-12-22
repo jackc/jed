@@ -2,7 +2,7 @@
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 mod chain;
-pub(crate) use chain::GroupOutput;
+pub(crate) use chain::{GroupOutput, direct};
 mod fixed;
 mod owned;
 mod predicate;

@@ -34035,8 +34035,6 @@ export class Engine {
   ): Steps<LaneGroups | null> {
     const rel = plan.rels[0]!;
     const store = this.lkpStoreScoped(rel.db, rel.tableName);
-    // File-backed only: an in-memory store's row path is already zero-copy.
-    if (!store.isFileBacked()) return null;
     const mask = plan.relMasks[0]!;
     // A touched variable-width column adds each admitted record's large-value units (chain pages,
     // decompress slabs) to the scan block, read off its stored tag (Track A4).
@@ -34078,6 +34076,12 @@ export class Engine {
     const fetchCost = doScan ? COSTS.indexFetch * BigInt(store.pointFetches(b)) : 0n;
 
     const grouped = gset.keyCols.length !== 0;
+    if (doScan && gset.keyCols.length === 1 && (!plan.filter || !callsHostKernel(plan.filter))) {
+      const work = this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
+      const groups = yield* this.tryTypedGroupsSteps(plan, [], { store, bound: b }, work, meter);
+      if (groups) return { kind: "columns", groups, work };
+    }
+    if (!store.isFileBacked()) return null;
     const keyCol = grouped ? gset.keyCols[0]! : 0;
     // A host key column of an integer class rides the lane as its lane value (host-types.md §3): a
     // key read as a number is re-wrapped as a value of the type.
@@ -35854,15 +35858,24 @@ export class Engine {
       source = { data };
     }
     const work = grouped && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
+    const groups = yield* this.tryTypedGroupsSteps(plan, producers, source, work, meter);
+    if (!groups) return null;
+    return yield* this.emitGroupColumnsSteps(plan, groups, work, env, meter);
+  }
+
+  private *tryTypedGroupsSteps(
+    plan: SelectPlan,
+    producers: SelectPlan[],
+    source: ChainSource,
+    work: number,
+    meter: Meter,
+  ): Steps<GroupOutput | null> {
     let entry = MEMORY_ENTRY + plan.groupKeys.length * MEMORY_VALUE;
     if (work) entry += packedStateBytes(plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone)));
     const mark = meter.mark();
     const groups = yield* typedChainSteps(plan, producers, source, entry, work, meter);
-    if (!groups) {
-      meter.rewind(mark);
-      return null;
-    }
-    return yield* this.emitGroupColumnsSteps(plan, groups, work, env, meter);
+    if (!groups) meter.rewind(mark);
+    return groups;
   }
 
   private *emitGroupColumnsSteps(
