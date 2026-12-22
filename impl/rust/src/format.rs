@@ -7549,6 +7549,8 @@ impl PackedLeaf {
     }
 
     /// The same slot as value(), including elided keys and base-plus-offsets.
+    // Keep the packed read inside Node::integer_at in the per-value loop.
+    #[inline(always)]
     pub(crate) fn integer_slot(&self, c: usize, i: usize, ty: ScalarType) -> Option<i64> {
         let payload = self.payload();
         if self.dirs.is_null(payload, c, i) {
