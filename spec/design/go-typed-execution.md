@@ -4691,6 +4691,9 @@ for NULL. Check nonempty hash keys before membership and preserve
 component order at a crossing. When a blocking attempt defers memory
 admission, restore the original selection and replay from the filtered
 input on a spill. A cost failure publishes the peak of the admitted prefix.
+The completed result of a direct DISTINCT derived table gives its
+consumer the same replay boundary. Run the producer once, charge its
+result to the parent and keep the surviving tuples in typed blocks.
 For ROW_NUMBER, charge partition keys before admitting each partition
 and order keys before sorting. Charge fixed runs of results with the
 same boundary checks as the scan. Reusing the permutation still owes the

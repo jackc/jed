@@ -437,7 +437,7 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	if db.explainActual != nil || db.laneTools().relationsOff ||
 		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow && !directRowNumber(p) || p.distinctOn != 0 ||
 		p.whereContradiction() || !typedConsumerShape(p, m) ||
-		p.distinct && !directDistinct(p) || !m.canBatchCosts() && !db.meteredCTEReader(p, env) {
+		p.distinct && !directDistinct(p) || !m.canBatchCosts() && !db.meteredRelationReader(p, env) {
 		db.laneTools().typed.declinedShape++
 		return nil, nil
 	}
@@ -455,11 +455,12 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	return db.readTypedInput(p, 0, env, m)
 }
 
-// The producer has finished. A crossing can be resolved from the sealed
-// input without repeating its work. Binding still checks each operator.
-func (db *engine) meteredCTEReader(p *selectPlan, env *evalEnv) bool {
-	i := p.rels[0].cte
-	return i != nil && env.ctes.modes[*i] == cteMaterialize && !db.laneTools().ceilingOff &&
+// The producer finishes before the parent starts filtering. A crossing
+// can be resolved from its sealed input without repeating that work.
+func (db *engine) meteredRelationReader(p *selectPlan, env *evalEnv) bool {
+	rel := &p.rels[0]
+	sealed := rel.cte != nil && env.ctes.modes[*rel.cte] == cteMaterialize || rel.derivedDistinct()
+	return sealed && !db.laneTools().ceilingOff &&
 		discardSafe(p.filter) && !observesGroupAccount(p.filter) && residentGroupExpressions(p)
 }
 

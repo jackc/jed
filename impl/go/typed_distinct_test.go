@@ -347,6 +347,8 @@ func TestLeafTypedDistinctMemory(t *testing.T) {
 			cte + "SELECT count(DISTINCT x) FROM c WHERE flag",
 			cte + "SELECT count(DISTINCT tag) FROM c WHERE tag IS NULL",
 			cte + "SELECT count(DISTINCT id) FROM c",
+			cte + "SELECT count(*) FROM (SELECT DISTINCT tag,k FROM c) d",
+			cte + "SELECT k,count(tag) FROM (SELECT DISTINCT tag,k FROM c) d WHERE k<>2 GROUP BY k ORDER BY k",
 			cte + "SELECT count(*) FROM (SELECT DISTINCT tag,k FROM c ORDER BY k,tag LIMIT 11 OFFSET 3) d",
 			cte + "SELECT (SELECT count(DISTINCT k) FROM c),(SELECT count(*) FROM (SELECT DISTINCT k FROM c) d)",
 			"WITH c AS MATERIALIZED (SELECT n FROM amounts) SELECT DISTINCT n,n FROM c ORDER BY n",

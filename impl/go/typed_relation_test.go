@@ -694,6 +694,8 @@ func TestLeafTypedCTEPrefix(t *testing.T) {
 			"SELECT k,v+1 FROM c WHERE v>0 ORDER BY tag,k LIMIT 3",
 			"SELECT k,tag||'x',abs(v) FROM c ORDER BY tag,k LIMIT 3",
 			"SELECT count(*) FROM (SELECT tag,k,tag FROM c) d",
+			"SELECT count(*) FROM (SELECT DISTINCT tag,k FROM c) d",
+			"SELECT k,count(tag) FROM (SELECT DISTINCT tag,k FROM c) d WHERE k<>2 GROUP BY k ORDER BY k",
 			"SELECT DISTINCT tag,k,tag FROM c ORDER BY tag,k LIMIT 3 OFFSET 1",
 			"SELECT DISTINCT k FROM c",
 			"SELECT count(DISTINCT tag) FROM c",

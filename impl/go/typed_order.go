@@ -19,10 +19,17 @@ func (r *typedReader) releaseRejected(m *costMeter) {
 	}
 }
 
+// A direct DISTINCT finishes before the parent reads its first row.
+// An inline projection can instead stream and stop before finishing.
+func (rel *planRel) derivedDistinct() bool {
+	return rel.derived != nil && rel.derived.sel != nil && directDistinct(rel.derived.sel)
+}
+
 // These readers can replay a sealed input if WHERE, grouping or the
 // output spool fails admission under a live account.
 func meteredAggregateInput(p *selectPlan) bool {
-	return len(p.rels) == 1 && p.rels[0].cte != nil || len(p.rels) == 2 && p.phys.hashJoin != nil
+	return len(p.rels) == 1 && (p.rels[0].cte != nil || p.rels[0].derivedDistinct()) ||
+		len(p.rels) == 2 && p.phys.hashJoin != nil
 }
 
 func typedConsumerShape(p *selectPlan, m *costMeter) bool {
