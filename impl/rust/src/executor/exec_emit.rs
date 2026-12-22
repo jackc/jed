@@ -563,6 +563,12 @@ impl Engine {
         // runs over an empty FROM (materialize_rel reads nothing), so aggregates still see their
         // empty input.
         let fast = !plan.where_contradiction();
+        if fast
+            && plan.is_agg
+            && let Some(em) = outline(|| self.integer_cte_aggregate(plan, &env, meter))?
+        {
+            return Ok(em);
+        }
         if let Some(mut pipe) = pipeline::Pipeline::open(plan, &env, meter)? {
             if plan.is_agg {
                 return pipe.aggregate(plan, &env, meter);

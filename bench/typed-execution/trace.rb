@@ -3,7 +3,7 @@
 # Instrument disposable copies only. Each worker runs each statement exactly once.
 # Reset at the execution boundary so open, prepare and fixture setup do not count.
 module TypedTrace
-  HEADER = %w[packed_rows spool_pushes scratch_files pipeline_batches pipeline_batch_rows session_delta].freeze
+  HEADER = %w[packed_rows spool_pushes scratch_files pipeline_batches pipeline_batch_rows owned_rows reader_rows session_delta].freeze
 
   def self.report(out, traces, checks, timing_dir)
     traces.each do |lang, results|
@@ -16,6 +16,14 @@ module TypedTrace
                 Integer(counts.fetch("pipeline_batch_rows")) == 100_000
 
         abort "#{lang} #{name}: expected the full fixture through typed batches, got #{counts}"
+      end
+      { "owned" => [47_360, 1], "full_scan_relation_shared" => [100_000, 2] }.each do |name, (n, readers)|
+        counts = results.fetch(name)
+        abort "#{lang} #{name}: expanded input" unless Integer(counts.fetch("packed_rows")).zero? &&
+          Integer(counts.fetch("spool_pushes")) <= readers * 2
+        next if lang == "go"
+        abort "#{lang} #{name}: expected one producer and #{readers} full scans" unless
+          Integer(counts.fetch("owned_rows")) == n && Integer(counts.fetch("reader_rows")) == n * readers
       end
     end
     checks.each do |name, stats|
@@ -71,7 +79,7 @@ module TypedTrace
 
   def self.rust
     File.open("impl/rust/src/lib.rs", "a") do |f|
-      f.puts "\npub static AUDIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];"
+      f.puts "\npub static AUDIT: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];"
     end
     increment = ->(i) { "crate::AUDIT[#{i}].fetch_add(1, std::sync::atomic::Ordering::Relaxed);" }
     insert("impl/rust/src/format.rs", /pub\(crate\) fn row(?:_masked|_into)?\(&self, i: usize,?.*\{$/, increment[0], count: 3)
@@ -79,6 +87,11 @@ module TypedTrace
     insert("impl/rust/src/spillhost.rs", /fn create\(&self, kind: SpillKind\).* \{/, increment[2])
     insert("impl/rust/src/executor/pipeline.rs", /meter\.charge\(total\);/,
            "#{increment[3]} crate::AUDIT[4].fetch_add(scanned as u64, std::sync::atomic::Ordering::Relaxed);")
+    owned = "impl/rust/src/executor/pipeline/owned.rs"
+    insert(owned, /meter\.release_query\(held .*;/,
+           "crate::AUDIT[5].fetch_add(data.len as u64, std::sync::atomic::Ordering::Relaxed);")
+    insert(owned, /meter\.release_query\(filtered\);/,
+           "crate::AUDIT[6].fetch_add(self.len as u64, std::sync::atomic::Ordering::Relaxed);")
     worker = "bench/typed-execution/worker.rs"
     insert(worker, /tooling::reset_query_memory_peak\(\);/, "before = session.lifetime_cost(); for c in &jed::AUDIT { c.store(0, Ordering::Relaxed); }")
     insert(worker, /let mut stats = None;/, "let mut before = 0;")
@@ -91,8 +104,11 @@ module TypedTrace
     insert("impl/ts/src/spillfile.ts", /(?:createScratch\(\)|writeRun\(bytes: Uint8Array\)): .* \{/, "globalThis.audit[2]++;", count: 2)
     insert("impl/ts/src/integer_pipeline.ts", /meter\.charge\(total\);/,
            "globalThis.audit[3]++; globalThis.audit[4] += end - first;")
+    owned = "impl/ts/src/integer_cte.ts"
+    insert(owned, /meter\.releaseQuery\(held .*;/, "globalThis.audit[5] += data.length;")
+    insert(owned, /meter\.releaseQuery\(filtered\);/, "globalThis.audit[6] += data.length;")
     worker = "bench/typed-execution/worker.ts"
-    insert(worker, /const \[path, plan, costLimit, memoryLimit\].*;/, "globalThis.audit = [0,0,0,0,0];")
+    insert(worker, /const \[path, plan, costLimit, memoryLimit\].*;/, "globalThis.audit = [0,0,0,0,0,0,0];")
     insert(worker, /let stats: string .*;/, "let before = 0n;")
     insert(worker, /queryMemoryPeak.value = 0;/, "globalThis.audit.fill(0); before = session.lifetimeCost();")
     insert(worker, /    console.log\(\[/, '...globalThis.audit, session.lifetimeCost() - before,')
@@ -106,6 +122,6 @@ module TypedTrace
     insert("impl/go/pipeline_aggregate.go", /tools.pipelineBatches\+\+/, "Audit[3]++; Audit[4] += n")
     worker = "bench/typed-execution/worker.go"
     insert(worker, /jed.ResetQueryMemoryPeak\(\)/, "clear(jed.Audit[:]); before := session.LifetimeCost()")
-    insert(worker, /stats = current/, 'for _, n := range jed.Audit { fmt.Printf("%d\t", n) }; fmt.Printf("%d\t", session.LifetimeCost() - before)')
+    insert(worker, /stats = current/, 'for _, n := range jed.Audit { fmt.Printf("%d\t", n) }; fmt.Printf("-\t-\t%d\t", session.LifetimeCost() - before)')
   end
 end

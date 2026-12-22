@@ -294,6 +294,7 @@ import {
 } from "./rewrite.ts";
 import { type Collation, serializeTable, sortKey as collationSortKey } from "./collation.ts";
 import { Environment } from "./environment.ts";
+import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerRowsSteps } from "./integer_cte.ts";
 import { bindIntegerFold, INTEGER_BATCH } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -1487,9 +1488,9 @@ export function rebaseRowsMasked(meter: Meter, rows: Row[], mask: boolean[]): vo
 
 // releaseCteBuffers releases a WITH's CTE buffers, which die with the statement part that materialized
 // them (memory.md §5.3) — essential for a nested WITH re-run per outer row.
-function releaseCteBuffers(acct: QueryAccount, buffers: Row[][]): void {
+function releaseCteBuffers(acct: QueryAccount, buffers: CteBuffer[]): void {
   if (!acct.active()) return;
-  for (const buf of buffers) acct.release(acct.measureRows(buf));
+  for (const buf of buffers) acct.release(cteBytes(acct, buf));
 }
 
 // memoryMask is the touched mask over the logical combined row (each relation's mask concatenated in
@@ -1841,12 +1842,13 @@ function cteBufferRows(buf: Row[], mask: boolean[], meter: Meter): Row[] {
   return runSync(cteBufferRowsSteps(buf, mask, meter));
 }
 
-function* cteBufferRowsSteps(buf: Row[], mask: boolean[], meter: Meter): Steps<Row[]> {
+function* cteBufferRowsSteps(buf: CteBuffer, mask: boolean[], meter: Meter): Steps<Row[]> {
   for (let i = 0; i < buf.length; i++) {
     if (shouldCooperate()) yield COOPERATE;
     meter.guard();
     meter.charge(COSTS.cteScanRow);
   }
+  if (!Array.isArray(buf)) return yield* integerRowsSteps(buf, meter);
   for (const row of buf) {
     if (shouldCooperate()) yield COOPERATE;
     meter.admitRowMasked(row, mask);
@@ -24314,6 +24316,24 @@ export class Engine {
     }
   }
 
+  private *integerCteSteps(plan: SelectPlan, outer: Row[], params: Value[]) {
+    if (plan.isAgg || !pipelineBlock(plan) || plan.projections.length === 0 ||
+        plan.order.length || plan.limit !== null || plan.offset !== null ||
+        plan.phys.pkReverse || this.explainActualProfile !== null) return null;
+    const rel = plan.rels[0]!;
+    if (rel.cte !== undefined || rel.derived || rel.srf || rel.lateral) return null;
+    const sb = plan.phys.relBounds[0]!;
+    if (sb && sb.kind !== "pk") return null;
+    const bound = sb ? buildKeyBound(sb.pk, params, outer, []) : unboundedBound();
+    if (!bound) return null;
+    const store = this.relationSnap(rel.db, rel.tableName).store(rel.tableName);
+    const gather = !streamingScanEligible(plan);
+    if (gather && (!vectorizedProjectEligible(plan) || pushedFilter(plan, 0).local !== null)) return null;
+    const meter = this.session.newMeter();
+    const data = yield* integerBlocksSteps(plan, store, bound, gather, meter);
+    return data && { data, cost: meter.accrued };
+  }
+
   // materializeCtes materializes each CTE once, in list order (spec/design/cte.md §3) — the shared
   // loop for the pure-query and writable-CTE paths' query/recursive CTEs. A data-modifying CTE is NOT
   // run here (the orchestrator runs it for its effect — runWithDml); its buffer slot is left empty for
@@ -24326,7 +24346,7 @@ export class Engine {
     bound: Value[],
     inherited: CteCtx,
     outer: Row[],
-  ): { buffers: Row[][]; totalCost: bigint } {
+  ): { buffers: CteBuffer[]; totalCost: bigint } {
     return runSync(this.materializeCtesSteps(bindings, modes, bound, inherited, outer));
   }
 
@@ -24336,9 +24356,9 @@ export class Engine {
     bound: Value[],
     inherited: CteCtx,
     outer: Row[],
-  ): Steps<{ buffers: Row[][]; totalCost: bigint }> {
+  ): Steps<{ buffers: CteBuffer[]; totalCost: bigint }> {
     const totalCost = { value: 0n };
-    const buffers: Row[][] = [];
+    const buffers: CteBuffer[] = [];
     for (let i = 0; i < bindings.length; i++) {
       if (shouldCooperate()) yield COOPERATE;
       const before = totalCost.value;
@@ -24350,7 +24370,7 @@ export class Engine {
         modes[i] === "materialize";
       this.recordExplainActual("@cte-body " + binding.name, bodyVisible ? 1n : 0n);
       const rt = bindings[i]!.recursive;
-      let buf: Row[];
+      let buf: CteBuffer;
       if (rt) {
         buf = yield* this.materializeRecursiveSteps(
           i,
@@ -24378,9 +24398,16 @@ export class Engine {
         if (src.kind !== "query") {
           throw new Error("the data-modifying arm was handled above");
         }
-        const r = yield* this.execQueryPlanSteps(src.plan, outer, bound, ctx);
-        totalCost.value += r.cost;
-        buf = r.rows;
+        const typed = src.plan.kind === "select"
+          ? yield* this.integerCteSteps(src.plan, outer, bound) : null;
+        if (typed) {
+          totalCost.value += typed.cost;
+          buf = typed.data;
+        } else {
+          const r = yield* this.execQueryPlanSteps(src.plan, outer, bound, ctx);
+          totalCost.value += r.cost;
+          buf = r.rows;
+        }
       } else {
         buf = [];
       }
@@ -24402,7 +24429,7 @@ export class Engine {
     rt: RecursiveTerm,
     modes: CteMode[],
     bindings: CteBinding[],
-    priorBuffers: Row[][],
+    priorBuffers: CteBuffer[],
     params: Value[],
     inherited: CteCtx,
     outer: Row[],
@@ -24428,7 +24455,7 @@ export class Engine {
     rt: RecursiveTerm,
     modes: CteMode[],
     bindings: CteBinding[],
-    priorBuffers: Row[][],
+    priorBuffers: CteBuffer[],
     params: Value[],
     inherited: CteCtx,
     outer: Row[],
@@ -24520,16 +24547,16 @@ export class Engine {
     // The recursive term scans the WORKING table through the CTE's own buffer slot (ci); the earlier
     // CTEs keep their full buffers. Build the buffer array once and swap slot ci per iteration. The
     // copy of the earlier buffers is itself a row buffer.
-    const rhsBuffers: Row[][] = priorBuffers.slice(0, ci);
+    const rhsBuffers: CteBuffer[] = priorBuffers.slice(0, ci);
     for (const buf of rhsBuffers) {
       if (shouldCooperate()) yield COOPERATE;
-      acct.reserve(acct.measureRows(buf));
+      acct.reserve(cteBytes(acct, buf));
     }
     rhsBuffers.push([]); // slot ci
 
     while (working.length > 0) {
       if (shouldCooperate()) yield COOPERATE;
-      acct.release(acct.measureRows(rhsBuffers[ci]!));
+      acct.release(cteBytes(acct, rhsBuffers[ci]!));
       rhsBuffers[ci] = working;
       working = [];
       const ctx = extendCteCtx(
@@ -24588,7 +24615,7 @@ export class Engine {
     }
     for (const buf of rhsBuffers) {
       if (shouldCooperate()) yield COOPERATE;
-      acct.release(acct.measureRows(buf));
+      acct.release(cteBytes(acct, buf));
     }
     seenCharge.releaseAll();
     return result;
@@ -35799,6 +35826,31 @@ export class Engine {
     return rows;
   }
 
+  private *integerCteAggregateSteps(plan: SelectPlan, env: EvalEnv, meter: Meter): Steps<Emitter | null> {
+    const ci = plan.rels[0]?.cte;
+    if (ci === undefined || plan.rels.length !== 1) return null;
+    const data = env.ctes.buffers[ci]!;
+    if (Array.isArray(data) || !pipelineBlock(plan) || plan.groupKeys.length || plan.groupExprs.length ||
+        plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
+        pushedFilter(plan, 0).local !== null || this.explainActualProfile !== null ||
+        !plan.aggSpecs.every(vectorizedSpecEligible)) return null;
+    const bounded = this.boundedBlockingEligible(plan);
+    const accs = plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone));
+    const entry = bounded ? MEMORY_ENTRY + packedStateBytes(accs) : entryBytes([]);
+    const mark = meter.mark();
+    const accepted = yield* foldIntegerBlocksSteps(data, plan, postJoinFilter(plan), accs,
+      bounded ? this.session.workMem : 0, entry, meter);
+    if (!accepted) {
+      meter.rewind(mark);
+      return null;
+    }
+    const row = accs.map(a => finalizeAcc(a));
+    if (!bounded) return yield* this.orderAggregateRowsSteps(plan, [row], env, meter);
+    const out = new RowSpool(this.session.workMem, this.spillSink!, meter.stateCharge());
+    out.push(row);
+    return yield* this.laneSpoolEmitterSteps(plan, out, [out], env, meter);
+  }
+
   // execSelectEmit runs a SelectPlan's blocking part and returns an Emitter describing how to emit its
   // output rows (spec/design/streaming.md §4, S4): the scan / join / WHERE / window / ORDER BY / GROUP
   // BY / DISTINCT all run here (charging their cost into meter), producing either a windowed buffer
@@ -35822,6 +35874,10 @@ export class Engine {
     // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
     // over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
     const fast = !whereContradiction(plan);
+    if (fast && plan.isAgg && plan.rels[0]?.cte !== undefined) {
+      const typed = yield* this.integerCteAggregateSteps(plan, env, meter);
+      if (typed) return typed;
+    }
     const chain = pipelineChain(plan, env);
     if (chain !== null) {
       if (plan.isAgg) return yield* this.aggregatePipelineSteps(plan, chain, env, meter, params);
@@ -52553,14 +52609,14 @@ export type DmStmt = Insert | Update | Delete | Merge;
 export type CteCtx = {
   modes: CteMode[];
   bindings: CteBinding[];
-  buffers: Row[][];
+  buffers: CteBuffer[];
   outers: Row[][];
 };
 export const EMPTY_CTE_CTX: CteCtx = { modes: [], bindings: [], buffers: [], outers: [] };
 
 // topLevelCteCtx builds the context of a statement-top-level WITH: its bindings have no enclosing
 // outer-row environment.
-export function topLevelCteCtx(modes: CteMode[], bindings: CteBinding[], buffers: Row[][]): CteCtx {
+export function topLevelCteCtx(modes: CteMode[], bindings: CteBinding[], buffers: CteBuffer[]): CteCtx {
   return { modes, bindings, buffers, outers: bindings.map(() => []) };
 }
 
@@ -52581,7 +52637,7 @@ export function extendCteCtx(
   outer: Row[],
   modes: CteMode[],
   bindings: CteBinding[],
-  buffers: Row[][],
+  buffers: CteBuffer[],
 ): CteCtx {
   return {
     modes: [...inherited.modes, ...modes],

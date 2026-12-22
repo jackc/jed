@@ -5040,3 +5040,31 @@ TypeScript can use exact safe integers for slots and bounded partial sums
 while keeping the running total in bigint. Check every prefix against the
 SQL accumulator range even if the final sum fits. Keep decimal SUM,
 including SUM of bigint, on its existing exact path.
+
+## Owned integer CTEs in Rust and TypeScript
+
+A materialized SELECT over one ascending base scan can write its integer
+outputs into statement-owned, nullable column blocks. Bind the same
+integer comparisons and checked projections as the inline path. Finish
+the entire body before publishing its buffer. Compact selected positions
+in source order, copy the integers, and retain no page or producer
+scratch. Each reader starts at the first block and owns its selection
+and accumulators. A reader requiring rows converts just its own reference.
+Nested WITH scopes borrow the same immutable blocks.
+
+Keep [CTE scan costs](cost.md) and [memory lifetimes](memory.md) identical
+to row execution. Charge computed outputs as streaming results. For a
+bare column gather, also charge its distinct gathered lanes through the
+end of emission. For an eager scan, account for the whole input and
+then the survivors alongside the result. Charge each reference's full scan before admitting its
+logical copy, including untouched slots. In a resident blocking aggregate,
+the input and filtered spool charges overlap, then the filtered input
+overlaps the group map, empty key and final group row. On an eager host
+the survivors instead overlap the ordinary group entry and synthetic
+row. The original CTE charge stays live until WITH exits.
+
+Limit speculation to discard-safe integer operations. A declined body
+or reader restores its own meter and peak before normal execution. A
+reader never reruns the producer. Use the existing bounded operators
+when a spool or map would spill. Keep the ordinary EXPLAIN ANALYZE path
+and retain all shared cost, ordering, error and spill rules.

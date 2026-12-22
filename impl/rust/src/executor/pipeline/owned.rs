@@ -1,0 +1,386 @@
+//! Immutable integer CTE blocks. Only a reader owns a selection or aggregate state.
+use super::*;
+use crate::costs::{MEMORY_ROW, MEMORY_VALUE};
+use std::rc::Rc;
+
+#[derive(Clone)]
+pub(crate) enum CteBuffer {
+    Rows(Vec<Row>),
+    Integers(Rc<IntegerBlocks>),
+}
+
+type Block = Vec<Vec<Option<i64>>>;
+
+pub(crate) struct IntegerBlocks {
+    blocks: Vec<Block>,
+    len: usize,
+    row_bytes: i64,
+}
+
+impl CteBuffer {
+    pub(crate) fn bytes(&self, acct: &crate::cost::QueryAccount) -> i64 {
+        match self {
+            Self::Rows(rows) => acct.measure_rows(rows),
+            Self::Integers(data) => data.len as i64 * data.row_bytes,
+        }
+    }
+
+    // The generic reader still scans the entire buffer before its first admission.
+    pub(crate) fn copy_rows(&self, mask: &[bool], meter: &mut Meter) -> Result<Vec<Row>> {
+        let len = match self {
+            Self::Rows(rows) => rows.len(),
+            Self::Integers(b) => b.len,
+        };
+        for _ in 0..len {
+            meter.checkpoint()?;
+            meter.charge(COSTS.cte_scan_row);
+        }
+        match self {
+            Self::Rows(rows) => {
+                for row in rows {
+                    meter.admit_row_masked(row, mask)?;
+                }
+                Ok(rows.clone())
+            }
+            Self::Integers(data) => {
+                let mut rows = Vec::new();
+                for block in &data.blocks {
+                    meter.poll()?;
+                    for i in 0..block[0].len() {
+                        meter.reserve_query(data.row_bytes)?;
+                        rows.push(
+                            block
+                                .iter()
+                                .map(|col| col[i].map_or(Value::Null, Value::Int))
+                                .collect(),
+                        );
+                    }
+                }
+                Ok(rows)
+            }
+        }
+    }
+}
+
+impl Engine {
+    pub(crate) fn integer_cte(
+        &self,
+        query: &QueryPlan,
+        outer: &[&[Value]],
+        params: &[Value],
+    ) -> Result<Option<(CteBuffer, i64)>> {
+        let QueryPlan::Select(plan) = query else {
+            return Ok(None);
+        };
+        if plan.is_agg
+            || !simple(plan)
+            || plan.projections.is_empty()
+            || !plan.order.is_empty()
+            || plan.limit.is_some()
+            || plan.offset.is_some()
+            || plan.phys.pk_reverse
+            || self.explain_actual.borrow().is_some()
+        {
+            return Ok(None);
+        }
+        let rel = &plan.rels[0];
+        if rel.cte.is_some() || rel.derived.is_some() || rel.srf.is_some() || rel.lateral {
+            return Ok(None);
+        }
+        let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
+        let types = store.col_types();
+        let Some(cols) = plan
+            .projections
+            .iter()
+            .map(|e| IntegerProjection::bind(e, types))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let source = if let Some(expr) = plan.filter.get() {
+            let Some((c, test)) = IntegerPredicate::bind(expr) else {
+                return Ok(None);
+            };
+            let Some(ColType::Scalar(t)) = types.get(c) else {
+                return Ok(None);
+            };
+            if !t.is_integer() {
+                return Ok(None);
+            }
+            Some((IntegerInput::Column(c, *t), test))
+        } else {
+            None
+        };
+        let bound = match &plan.phys.rel_bounds[0] {
+            None => KeyBound::unbounded(),
+            Some(ScanBound::Pk(bp)) => {
+                let Some(b) = build_key_bound(bp, params, outer, &[]) else {
+                    return Ok(None);
+                };
+                b
+            }
+            _ => return Ok(None),
+        };
+        // Bare file projections gather each distinct source lane once, then
+        // retain those lanes while emitting the projected result (memory.md §6.5).
+        let (gather, eager) = if streaming_scan_eligible(plan) {
+            (0, 0)
+        } else if !vectorized_project_eligible(plan) || plan.pushed_local_filter(0).is_some() {
+            return Ok(None);
+        } else if store.is_file_backed() {
+            let mut touched = vec![false; types.len()];
+            for p in &cols {
+                let IntegerInput::Column(c, _) = p.left else {
+                    return Ok(None);
+                };
+                touched[c] = true;
+            }
+            (
+                touched.iter().filter(|&&v| v).count() as i64 * MEMORY_VALUE,
+                0,
+            )
+        } else {
+            // Only integer slots are touched. Even untouched columns owe a VALUE.
+            (0, MEMORY_ROW + MEMORY_VALUE * types.len() as i64)
+        };
+        let read = COSTS.storage_row_read + source.as_ref().map_or(0, |(_, f)| f.cost());
+        let project = COSTS.row_produced + cols.iter().map(IntegerProjection::cost).sum::<i64>();
+        let row_bytes = MEMORY_ROW + MEMORY_VALUE * cols.len() as i64;
+        let mut data = IntegerBlocks {
+            blocks: Vec::new(),
+            len: 0,
+            row_bytes,
+        };
+        let mut meter = self.session.new_meter();
+        let mark = meter.mark();
+        let (pages, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
+        meter.charge_fetch_block(pages, slabs, store.point_fetches(&bound));
+        let mut scan = store.store_scan(bound, false);
+        let mut declined = false;
+        let mut held = 0;
+        let mut input_bytes = 0;
+        let mut keep = vec![0; INTEGER_BATCH];
+        scan.fold_prefix(INTEGER_BATCH, &mut |node, span| {
+            meter.poll()?;
+            // Count first so a refused reservation never allocates a wide block.
+            let scanned = span.len() as i64;
+            let mut n = 0;
+            for i in span {
+                if source
+                    .as_ref()
+                    .is_none_or(|(input, f)| f.passes(input.read(node, i)))
+                {
+                    keep[n] = i;
+                    n += 1;
+                }
+            }
+            let total = read * scanned + project * n as i64;
+            // An eager scan owns every input, then only the survivors
+            // coexist with the projected result. Reserve the larger phase.
+            input_bytes += eager * scanned;
+            let live = (data.len + n) as i64 * (row_bytes + gather + eager);
+            let peak = live.max(input_bytes);
+            if meter.pending_trips(total) || !meter.query.try_reserve(peak - held) {
+                declined = true;
+                return Ok(false);
+            }
+            held = peak;
+            if n > 0 {
+                let mut block = Vec::with_capacity(cols.len());
+                for expr in &cols {
+                    let mut values = Vec::with_capacity(n);
+                    for &i in &keep[..n] {
+                        let Ok(v) = expr.read(node, i) else {
+                            declined = true;
+                            return Ok(false);
+                        };
+                        values.push(v);
+                    }
+                    block.push(values);
+                }
+                data.blocks.push(block);
+                data.len += n;
+            }
+            meter.charge(total);
+            Ok(true)
+        })?;
+        if declined {
+            meter.rewind(mark);
+            return Ok(None);
+        }
+        meter.release_query(held - row_bytes * data.len as i64);
+        Ok(Some((CteBuffer::Integers(Rc::new(data)), meter.accrued)))
+    }
+
+    pub(crate) fn integer_cte_aggregate(
+        &self,
+        plan: &SelectPlan,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Option<Emitter>> {
+        let [rel] = plan.rels.as_slice() else {
+            return Ok(None);
+        };
+        let Some(ci) = rel.cte else { return Ok(None) };
+        let CteBuffer::Integers(data) = env.ctes.buffers[ci] else {
+            return Ok(None);
+        };
+        if !simple(plan)
+            || !plan.group_keys.is_empty()
+            || !plan.group_exprs.is_empty()
+            || plan.group_sets.len() != 1
+            || !plan.grouping_specs.is_empty()
+            || plan.pushed_filter(0).is_some()
+            || self.explain_actual.borrow().is_some()
+            || !plan.agg_specs.iter().all(|s| {
+                vectorized_spec_eligible(s)
+                    && matches!(
+                        (&s.plan, &s.operand),
+                        (AggPlan::CountStar, None)
+                            | (AggPlan::Count | AggPlan::SumInt, Some(RExpr::Column(_)))
+                    )
+            })
+        {
+            return Ok(None);
+        }
+        let filter = if let Some(f) = plan.post_join_filter() {
+            let [expr] = f.conjuncts.as_slice() else {
+                return Ok(None);
+            };
+            let Some(test) = IntegerPredicate::bind(expr) else {
+                return Ok(None);
+            };
+            Some(test)
+        } else {
+            None
+        };
+        let bounded = self.blocking_spill_eligible(plan);
+        let mark = meter.mark();
+        let Some(group) = data.fold(plan, filter, bounded, env, meter)? else {
+            meter.rewind(mark);
+            return Ok(None);
+        };
+        if bounded {
+            let mut out = self.blocking_group_spool();
+            out.push(group)?;
+            self.emit_lane_groups(plan, exec_scan::LaneGroups::Spool(out), env, meter)
+                .map(Some)
+        } else {
+            self.order_aggregate_rows(plan, vec![group], env, meter)
+                .map(Some)
+        }
+    }
+}
+
+impl IntegerBlocks {
+    fn fold(
+        &self,
+        plan: &SelectPlan,
+        filter: Option<(usize, IntegerPredicate)>,
+        bounded: bool,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Option<Row>> {
+        let n = self.len as i64;
+        let bytes = self.row_bytes * n;
+        let budget = env.exec.session.work_mem as i64;
+        let zone = &env.exec.session.time_zone;
+        let entry = if bounded {
+            blocking_spill::lane_group_base_bytes(&plan.agg_specs, zone, 0)
+        } else {
+            crate::memsize::entry_bytes(&[])
+        };
+        if bounded && (bytes > budget || entry > budget) {
+            return Ok(None);
+        }
+        // References scan and admit before the WHERE phase. On spill-capable
+        // hosts the reference's charge transfers to an equal-size input spool.
+        let scan = COSTS.cte_scan_row * n;
+        if meter.pending_trips(scan) || !meter.query.try_reserve(bytes) {
+            return Ok(None);
+        }
+        meter.charge(scan);
+        let unit = filter.as_ref().map_or(0, |(_, test)| test.cost());
+        let mut accs: Vec<_> = plan
+            .agg_specs
+            .iter()
+            .map(|s| Acc::from_spec(s, zone))
+            .collect();
+        let mut kept = 0;
+        let mut selection = vec![0; INTEGER_BATCH];
+        for block in &self.blocks {
+            meter.poll()?;
+            let len = block[0].len();
+            let mut count = 0;
+            for i in 0..len {
+                if filter
+                    .as_ref()
+                    .is_none_or(|(c, test)| test.passes(block[*c][i]))
+                {
+                    selection[count] = i;
+                    count += 1;
+                }
+            }
+            let pending =
+                unit * len as i64 + COSTS.aggregate_accumulate * count as i64 * accs.len() as i64;
+            if meter.pending_trips(pending) {
+                return Ok(None);
+            }
+            meter.charge(pending);
+            kept += count as i64;
+            for (a, spec) in accs.iter_mut().zip(&plan.agg_specs) {
+                let Some(RExpr::Column(c)) = spec.operand else {
+                    if let Acc::CountStar(total) = a {
+                        *total += count as i64
+                    }
+                    continue;
+                };
+                let col = &block[c];
+                for &i in &selection[..count] {
+                    let Some(v) = col[i] else { continue };
+                    match a {
+                        Acc::Count(total) => *total += 1,
+                        Acc::SumInt { sum, seen } => {
+                            let Some(next) = sum.checked_add(v) else {
+                                return Ok(None);
+                            };
+                            *sum = next;
+                            *seen = true;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        let filtered = self.row_bytes * kept;
+        if bounded {
+            if !meter.query.try_reserve(filtered) {
+                return Ok(None);
+            }
+            meter.release_query(bytes);
+        } else {
+            meter.release_query(bytes - filtered)
+        }
+        let state = entry + if bounded { MEMORY_ROW } else { 0 };
+        if !meter.query.try_reserve(state) {
+            return Ok(None);
+        }
+        let group = accs
+            .into_iter()
+            .map(|a| a.finalize(None))
+            .collect::<Result<Row>>()?;
+        let output = crate::memsize::row_bytes(&group);
+        if !bounded {
+            meter.release_query(state)
+        }
+        if !meter.query.try_reserve(output) {
+            return Ok(None);
+        }
+        // The caller transfers this reservation to the actual output spool.
+        if bounded {
+            meter.release_query(output + state)
+        }
+        meter.release_query(filtered);
+        Ok(Some(group))
+    }
+}

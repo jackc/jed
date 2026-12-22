@@ -197,7 +197,7 @@ pub(crate) enum CteMode {
 pub(crate) struct CteCtx<'a> {
     pub(crate) modes: &'a [CteMode],
     pub(crate) bindings: &'a [&'a CteBinding],
-    pub(crate) buffers: &'a [&'a [Row]],
+    pub(crate) buffers: &'a [&'a pipeline::CteBuffer],
     pub(crate) outers: &'a [&'a [&'a [Value]]],
 }
 
@@ -230,7 +230,7 @@ impl<'a> CteCtx<'a> {
 pub(crate) struct CteCtxView<'a> {
     pub(crate) modes: Vec<CteMode>,
     pub(crate) bindings: Vec<&'a CteBinding>,
-    pub(crate) buffers: Vec<&'a [Row]>,
+    pub(crate) buffers: Vec<&'a pipeline::CteBuffer>,
     pub(crate) outers: Vec<&'a [&'a [Value]]>,
 }
 
@@ -240,7 +240,7 @@ impl<'a> CteCtxView<'a> {
         inherited: CteCtx<'a>,
         modes: &'a [CteMode],
         bindings: &'a [CteBinding],
-        buffers: &'a [Vec<Row>],
+        buffers: &'a [pipeline::CteBuffer],
     ) -> CteCtxView<'a> {
         CteCtxView::extend_at(inherited, &[], modes, bindings, buffers)
     }
@@ -252,7 +252,7 @@ impl<'a> CteCtxView<'a> {
         outer: &'a [&'a [Value]],
         modes: &'a [CteMode],
         bindings: &'a [CteBinding],
-        buffers: &'a [Vec<Row>],
+        buffers: &'a [pipeline::CteBuffer],
     ) -> CteCtxView<'a> {
         let mut view = CteCtxView {
             modes: Vec::with_capacity(inherited.modes.len() + modes.len()),
@@ -265,7 +265,7 @@ impl<'a> CteCtxView<'a> {
         view.bindings.extend_from_slice(inherited.bindings);
         view.bindings.extend(bindings.iter());
         view.buffers.extend_from_slice(inherited.buffers);
-        view.buffers.extend(buffers.iter().map(Vec::as_slice));
+        view.buffers.extend(buffers);
         view.outers.extend_from_slice(inherited.outers);
         view.outers
             .extend(std::iter::repeat_n(outer, bindings.len()));

@@ -1,0 +1,152 @@
+# Each MATERIALIZED reference starts at the first position with its own filter.
+# A generic reference, a tight spool budget and a nested WITH see the same data.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.aggregates, query.cte, query.cte_nested, query.subquery_scalar, query.table_alias, query.set_returning, query.generate_series_numeric, query.having, expr.arithmetic, cast.explicit, types.i32, types.i64, resource.query_memory, resource.cost_metering, resource.cost_limit, error.overflow_trap
+
+statement ok
+CREATE TABLE factors (id i32 PRIMARY KEY, p i32, q i32)
+
+statement ok
+INSERT INTO factors VALUES (1,NULL,5),(2,-3,3),(3,2,-4),(4,3,NULL),(5,4,3),(6,1,2)
+
+# Body 19, two full reads with comparisons, four folds and three outputs.
+# max_cost: 51
+# max_query_memory_bytes: 2048
+# cost: 50
+query II nosort
+WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
+SELECT (SELECT sum(z) FROM c WHERE z>0),(SELECT count(*) FROM c WHERE z<0)
+----
+14
+2
+
+# max_cost: 50
+statement error 54P01
+WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
+SELECT (SELECT sum(z) FROM c WHERE z>0),(SELECT count(*) FROM c WHERE z<0)
+
+# No spill target. The 384-byte buffer and reference overlap a 128-byte
+# synthetic group. The outer result is collected after the reference dies.
+# work_mem: 0
+# max_query_memory_bytes: 896
+# max_cost: 45
+# cost: 44
+query III nosort
+WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
+SELECT count(*),count(z),sum(z) FROM c
+----
+6
+4
+-3
+
+# work_mem: 0
+# max_query_memory_bytes: 895
+statement error 54P05
+WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
+SELECT count(*),count(z),sum(z) FROM c
+
+# With scratch enabled on disk, the filtered spool cannot coexist with
+# the input at this limit. The ordinary spill path must still succeed.
+# max_query_memory_bytes: 896
+# max_cost: 45
+# cost: 44
+query III nosort
+WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
+SELECT count(*),count(z),sum(z) FROM c
+----
+6
+4
+-3
+
+# max_query_memory_bytes: 767
+statement error 54P05
+WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
+SELECT count(*) FROM c WHERE z>100
+
+# A row reader between integer aggregates cannot change either selection.
+query IIII nosort
+WITH c AS MATERIALIZED (SELECT p*q AS z,q AS v FROM factors)
+SELECT (SELECT sum(v) FROM c WHERE z>0),(SELECT max(z) FROM c),
+       (SELECT sum(z) FROM c WHERE v>=3),(SELECT count(z) FROM c)
+----
+5
+12
+3
+4
+
+query III nosort
+WITH c AS MATERIALIZED (SELECT p,p AS again,q FROM factors WHERE p>=1)
+SELECT count(q),sum(again),sum(q) FROM c WHERE p>=2 HAVING count(*)>0
+----
+2
+9
+-1
+
+query II nosort
+WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
+SELECT (WITH x AS (SELECT sum(z) AS v FROM c WHERE z<0) SELECT v FROM x),
+       (SELECT sum(z) FROM c WHERE z>=2)
+----
+-17
+14
+
+query II nosort
+WITH c AS MATERIALIZED (SELECT q+1 AS z FROM factors WHERE p=3)
+SELECT count(*),sum(z) FROM c
+----
+1
+NULL
+
+query II nosort
+WITH c AS MATERIALIZED (SELECT q+1 AS z FROM factors WHERE p>4)
+SELECT count(*),sum(z) FROM c
+----
+0
+NULL
+
+# Cross multiple blocks. A file-backed reader spills independently on each pass.
+statement ok
+CREATE TABLE series (id i32 PRIMARY KEY)
+
+statement ok
+INSERT INTO series SELECT CAST(g AS i32) FROM generate_series(1,1024) AS g
+
+# work_mem: 4096
+# max_cost: 15000
+# max_query_memory_bytes: 250000
+query III nosort
+WITH c AS MATERIALIZED (SELECT id+1 AS z FROM series)
+SELECT (SELECT sum(z) FROM c WHERE z<=257),(SELECT count(*) FROM c WHERE z>257),
+       (SELECT sum(z) FROM c WHERE z>1024)
+----
+33152
+768
+1025
+
+# A late trap in the producer wins over an empty consumer. Replay only
+# discard-safe work and preserve the earlier ceiling when it is tight.
+# max_cost: 2000
+statement error 54P01
+WITH c AS MATERIALIZED (SELECT id+2147482700 AS z FROM series)
+SELECT count(*) FROM c WHERE z<0
+
+statement error 22003
+WITH c AS MATERIALIZED (SELECT id+2147482700 AS z FROM series)
+SELECT count(*) FROM c WHERE z<0
+
+# Unsafe JS integer in the last block. Discard the provisional output
+# before the exact reader resolves the result.
+statement ok
+CREATE TABLE wide_input (id i64 PRIMARY KEY)
+
+statement ok
+INSERT INTO wide_input SELECT g FROM generate_series(1,1024) AS g
+
+statement ok
+INSERT INTO wide_input VALUES (9007199254740993)
+
+query II nosort
+WITH c AS MATERIALIZED (SELECT id+0 AS z FROM wide_input)
+SELECT (SELECT count(*) FROM c),(SELECT count(z) FROM c WHERE z>9007199254740992)
+----
+1025
+1

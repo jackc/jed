@@ -2313,18 +2313,7 @@ impl Engine {
         if let Some(ci) = rel.cte {
             return outline(|| {
                 let rows = match env.ctes.modes[ci] {
-                    CteMode::Materialize => {
-                        let buf = env.ctes.buffers[ci];
-                        for _ in buf {
-                            meter.checkpoint()?;
-                            meter.charge(COSTS.cte_scan_row);
-                        }
-                        // The reference copies the CTE buffer into its own relation rows.
-                        for row in buf {
-                            meter.admit_row_masked(row, mask)?;
-                        }
-                        buf.to_vec()
-                    }
+                    CteMode::Materialize => env.ctes.buffers[ci].copy_rows(mask, meter)?,
                     CteMode::Inline => {
                         // Only a plain (query) CTE is ever inlined; a data-modifying CTE is always
                         // materialized (writable-cte.md §3), so its buffer was filled above. A

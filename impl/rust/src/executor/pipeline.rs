@@ -1,6 +1,9 @@
 //! Pull a chain of inline SELECTs into a window or aggregate (cost.md §3).
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
+mod owned;
+pub(crate) use owned::CteBuffer;
+const INTEGER_BATCH: usize = 256;
 
 fn simple(plan: &SelectPlan) -> bool {
     plan.rels.len() == 1
@@ -465,6 +468,59 @@ impl IntegerPredicate {
     }
 }
 
+struct IntegerProjection {
+    left: IntegerInput,
+    arithmetic: Option<(ArithOp, IntegerInput, ScalarType)>,
+}
+
+impl IntegerProjection {
+    fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
+        match expr {
+            RExpr::Arith {
+                op,
+                lhs,
+                rhs,
+                result,
+                kreg: None,
+            } if result.is_integer()
+                && matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul) =>
+            {
+                Some(Self {
+                    left: IntegerInput::bind(lhs, types)?,
+                    arithmetic: Some((*op, IntegerInput::bind(rhs, types)?, *result)),
+                })
+            }
+            _ => Some(Self {
+                left: IntegerInput::bind(expr, types)?,
+                arithmetic: None,
+            }),
+        }
+    }
+
+    fn cost(&self) -> i64 {
+        self.arithmetic
+            .map_or(0, |(op, ..)| operator_cost(op.op_name()))
+    }
+
+    // SQL NULL is a value. An error asks the ordered evaluator to report the trap.
+    fn read(&self, node: &crate::pmap::Node, i: usize) -> std::result::Result<Option<i64>, ()> {
+        let x = self.left.read(node, i);
+        let (Some(x), Some((op, right, ty))) = (x, self.arithmetic) else {
+            return Ok(x);
+        };
+        let Some(y) = right.read(node, i) else {
+            return Ok(None);
+        };
+        let z = match op {
+            ArithOp::Add => x.checked_add(y),
+            ArithOp::Sub => x.checked_sub(y),
+            ArithOp::Mul => x.checked_mul(y),
+            _ => unreachable!(),
+        };
+        z.filter(|&n| ty.in_range(n)).map(Some).ok_or(())
+    }
+}
+
 impl Pipeline {
     fn fold_integers(
         &mut self,
@@ -474,7 +530,6 @@ impl Pipeline {
         meter: &mut Meter,
         accs: &mut [Acc],
     ) -> Result<()> {
-        const WIDTH: usize = 256;
         let Some(scan) = &mut self.scan else {
             return Ok(());
         };
@@ -522,38 +577,15 @@ impl Pipeline {
                 Some(test)
             }
         };
-        let (left, arithmetic) = match expr {
-            RExpr::Arith {
-                op,
-                lhs,
-                rhs,
-                result,
-                kreg: None,
-            } if result.is_integer()
-                && matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul) =>
-            {
-                let (Some(l), Some(r)) = (
-                    IntegerInput::bind(lhs, types),
-                    IntegerInput::bind(rhs, types),
-                ) else {
-                    return Ok(());
-                };
-                (l, Some((*op, r, *result)))
-            }
-            _ => {
-                let Some(input) = IntegerInput::bind(expr, types) else {
-                    return Ok(());
-                };
-                (input, None)
-            }
+        let Some(projection) = IntegerProjection::bind(expr, types) else {
+            return Ok(());
         };
         let filter_unit = source.as_ref().map_or(0, |(_, test)| test.cost());
         let residual_unit = residual.as_ref().map_or(0, IntegerPredicate::cost);
-        let project_unit =
-            COSTS.row_produced + arithmetic.map_or(0, |(op, ..)| operator_cost(op.op_name()));
+        let project_unit = COSTS.row_produced + projection.cost();
         let fold_unit = COSTS.aggregate_accumulate * accs.len() as i64;
-        let mut values = Vec::with_capacity(WIDTH);
-        scan.fold_prefix(WIDTH, &mut |node, span| {
+        let mut values = Vec::with_capacity(INTEGER_BATCH);
+        scan.fold_prefix(INTEGER_BATCH, &mut |node, span| {
             meter.checkpoint()?;
             let scanned = span.len() as i64;
             let mut projected = 0;
@@ -566,24 +598,9 @@ impl Pipeline {
                     continue;
                 }
                 projected += 1;
-                let mut value = left.read(node, i);
-                if let (Some(x), Some((op, right, ty))) = (value, arithmetic) {
-                    value = match right.read(node, i) {
-                        None => None,
-                        Some(y) => {
-                            let z = match op {
-                                ArithOp::Add => x.checked_add(y),
-                                ArithOp::Sub => x.checked_sub(y),
-                                ArithOp::Mul => x.checked_mul(y),
-                                _ => unreachable!(),
-                            };
-                            let Some(z) = z.filter(|&n| ty.in_range(n)) else {
-                                return Ok(false);
-                            };
-                            Some(z)
-                        }
-                    };
-                }
+                let Ok(value) = projection.read(node, i) else {
+                    return Ok(false);
+                };
                 if residual.as_ref().is_none_or(|f| f.passes(value)) {
                     values.push(value);
                 }

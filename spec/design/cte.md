@@ -150,8 +150,10 @@ differ — Rust's lazy iterators vs Go/TS materialized slices, TS generators —
    determinism rules (scan in key order, left-deep joins). No `ORDER BY` is needed in the body for
    the result to be deterministic — but, as everywhere, row *order* of the outer query is only
    defined by its own `ORDER BY` (CLAUDE.md §8).
-2. **Re-iterable buffer.** A materialized buffer is a stored array re-read per reference (a TS
-   `Generator` would be single-shot — a two-reference CTE must observe the *same* rows twice).
+2. **Re-iterable buffer.** A materialized buffer holds rows or owned column blocks.
+   Each reference observes the same sequence with its own position and
+   selection. [Typed readers](go-typed-execution.md#owned-integer-ctes-in-rust-and-typescript)
+   owe the same logical scan and memory charges as row readers.
 3. **Meter continuity.** CTE materialization accrues into the **running statement cost**, not a
    per-CTE meter that resets the ceiling — so a `54P01` cost-limit abort during materialization
    happens at the identical accrued cost in every core.

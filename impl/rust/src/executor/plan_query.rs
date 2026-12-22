@@ -2,13 +2,14 @@
 //! execute_with entry points, CTE binding/materialization (incl. recursive and WITH-on-DML), and the
 //! plan_query/plan_set_op/plan_values planners with their executors — as Engine methods.
 
+use super::pipeline::CteBuffer;
 use super::*;
 
 /// A `WITH`'s CTE buffers die with the statement part that materialized them (memory.md §5.3) —
 /// essential for a nested `WITH` re-run per outer row.
-fn release_cte_buffers(acct: &crate::cost::QueryAccount, buffers: &[Vec<Row>]) {
+fn release_cte_buffers(acct: &crate::cost::QueryAccount, buffers: &[CteBuffer]) {
     for buf in buffers {
-        acct.release(acct.measure_rows(buf));
+        acct.release(buf.bytes(acct));
     }
 }
 
@@ -577,9 +578,9 @@ impl Engine {
         bound: &[Value],
         inherited: CteCtx,
         outer: &[&[Value]],
-    ) -> Result<(Vec<Vec<Row>>, i64)> {
+    ) -> Result<(Vec<CteBuffer>, i64)> {
         let mut total_cost: i64 = 0;
-        let mut buffers: Vec<Vec<Row>> = Vec::with_capacity(bindings.len());
+        let mut buffers: Vec<CteBuffer> = Vec::with_capacity(bindings.len());
         for i in 0..bindings.len() {
             let before = total_cost;
             let body_visible = bindings[i].refs.get() > 0
@@ -593,7 +594,7 @@ impl Engine {
                 );
             }
             let buf = if let Some(rt) = &bindings[i].recursive {
-                self.materialize_recursive(
+                CteBuffer::Rows(self.materialize_recursive(
                     i,
                     rt,
                     modes,
@@ -603,11 +604,11 @@ impl Engine {
                     inherited,
                     outer,
                     &mut total_cost,
-                )?
+                )?)
             } else {
                 match &bindings[i].source {
                     // A data-modifying CTE's buffer is filled by the orchestrator, not here.
-                    CteSource::Dml(_) => Vec::new(),
+                    CteSource::Dml(_) => CteBuffer::Rows(Vec::new()),
                     CteSource::Query(plan) if modes[i] == CteMode::Materialize => {
                         let view = CteCtxView::extend_at(
                             inherited,
@@ -617,11 +618,17 @@ impl Engine {
                             &buffers,
                         );
                         let ctx = view.ctx();
-                        let r = self.exec_query_plan(plan, outer, bound, ctx)?;
-                        total_cost += r.cost;
-                        r.rows
+                        if let Some((buf, cost)) = outline(|| self.integer_cte(plan, outer, bound))?
+                        {
+                            total_cost += cost;
+                            buf
+                        } else {
+                            let r = self.exec_query_plan(plan, outer, bound, ctx)?;
+                            total_cost += r.cost;
+                            CteBuffer::Rows(r.rows)
+                        }
                     }
-                    CteSource::Query(_) => Vec::new(),
+                    CteSource::Query(_) => CteBuffer::Rows(Vec::new()),
                 }
             };
             self.guard_with_cost(total_cost)?;
@@ -646,7 +653,7 @@ impl Engine {
         rt: &RecursiveTerm,
         modes: &[CteMode],
         bindings: &[CteBinding],
-        prior_buffers: &[Vec<Row>],
+        prior_buffers: &[CteBuffer],
         params: &[Value],
         inherited: CteCtx,
         outer: &[&[Value]],
@@ -731,18 +738,18 @@ impl Engine {
         // The recursive term scans the WORKING table through the CTE's own buffer slot (`ci`); the
         // earlier CTEs keep their full buffers. Build the buffer vec once and swap slot `ci` per
         // iteration. The copy of the earlier buffers is itself a row buffer.
-        let mut rhs_buffers: Vec<Vec<Row>> = prior_buffers.to_vec();
+        let mut rhs_buffers: Vec<CteBuffer> = prior_buffers.to_vec();
         for buf in prior_buffers {
-            acct.reserve(acct.measure_rows(buf))?;
+            acct.reserve(buf.bytes(&acct))?;
         }
-        rhs_buffers.push(Vec::new()); // slot `ci`
+        rhs_buffers.push(CteBuffer::Rows(Vec::new())); // slot `ci`
         debug_assert_eq!(rhs_buffers.len(), ci + 1);
 
         let cancel_meter = self.session.new_meter();
         while !working.is_empty() {
             cancel_meter.poll()?;
-            acct.release(acct.measure_rows(&rhs_buffers[ci]));
-            rhs_buffers[ci] = std::mem::take(&mut working);
+            acct.release(rhs_buffers[ci].bytes(&acct));
+            rhs_buffers[ci] = CteBuffer::Rows(std::mem::take(&mut working));
             let (mut new_rows, before) = {
                 let view = CteCtxView::extend_at(
                     inherited,
@@ -810,7 +817,7 @@ impl Engine {
             }
         }
         for buf in &rhs_buffers {
-            acct.release(acct.measure_rows(buf));
+            acct.release(buf.bytes(&acct));
         }
         seen_charge.release_all();
         Ok(result)
@@ -904,7 +911,7 @@ impl Engine {
         // (3) Run each CTE in list order, filling its buffer. A data-modifying CTE executes for its
         //     effect + RETURNING buffer; the query/recursive CTEs use the shared materialize loop.
         let mut total_cost: i64 = 0;
-        let mut buffers: Vec<Vec<Row>> = Vec::with_capacity(bindings.len());
+        let mut buffers: Vec<CteBuffer> = Vec::with_capacity(bindings.len());
         for i in 0..bindings.len() {
             let before = total_cost;
             let body_visible = bindings[i].refs.get() > 0
@@ -950,7 +957,7 @@ impl Engine {
                 Vec::new()
             };
             self.guard_with_cost(total_cost)?;
-            buffers.push(buf);
+            buffers.push(CteBuffer::Rows(buf));
             if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
                 profile.record_parent(format!("CTE {}", bindings[i].name), total_cost - before);
             }
@@ -1032,7 +1039,7 @@ impl Engine {
         ptypes: ParamTypes,
     ) -> Result<ParamTypes> {
         let guard = plan_params::begin_part_typing(ptypes);
-        let buffers: Vec<Vec<Row>> = vec![Vec::new(); bindings.len()];
+        let buffers: Vec<CteBuffer> = vec![CteBuffer::Rows(Vec::new()); bindings.len()];
         // Every part stops at its bind point; one that returned without reaching it would have run.
         let mut type_part = |stmt: DmStmt, ctx: CteCtx<'_>| -> Result<()> {
             let r = match stmt {

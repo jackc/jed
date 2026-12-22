@@ -639,6 +639,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] [Port typed inline execution](spec/design/go-typed-execution.md#first-rust-and-typescript-port)
     in Rust and TypeScript. Carry a nullable integer filter and computed projection
     into SUM and COUNT through a derived table and a single-use inline CTE.
+  - [x] [Owned integer CTE blocks](spec/design/go-typed-execution.md#owned-integer-ctes-in-rust-and-typescript)
+    in Rust and TypeScript with independent aggregate readers, mixed row
+    consumers and bounded-spill handoff.
 
 ---
 

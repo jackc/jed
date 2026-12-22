@@ -1,0 +1,219 @@
+// Immutable integer CTE blocks. Selection and aggregate state belong to each reader.
+import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
+import type { Meter, QueryAccount } from "./cost.ts";
+import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
+import type { Acc, RExpr, SelectPlan } from "./executor.ts";
+import type { KeyBound } from "./pmap.ts";
+import type { Row, TableStore } from "./storage.ts";
+import { inRange } from "./types.ts";
+import { intValue, nullValue } from "./value.ts";
+import {
+  type IntegerReader,
+  INTEGER_BATCH,
+  NULL_INTEGER,
+  integerPredicate,
+  integerProjection,
+  integerReader,
+} from "./integer_pipeline.ts";
+
+type IntegerBlocks = {
+  blocks: Float64Array[][];
+  length: number;
+  rowBytes: number;
+};
+
+export type CteBuffer = Row[] | IntegerBlocks;
+
+export function cteBytes(acct: QueryAccount, buf: CteBuffer): number {
+  return Array.isArray(buf) ? acct.measureRows(buf) : buf.rowBytes * buf.length;
+}
+
+// Called only for a reference that needs rows, after charging its full scan.
+export function* integerRowsSteps(data: IntegerBlocks, meter: Meter): Steps<Row[]> {
+  const rows: Row[] = [];
+  for (const block of data.blocks) {
+    if (shouldCooperate(block[0]!.length)) yield COOPERATE;
+    for (let i = 0; i < block[0]!.length; i++) {
+      meter.reserveQuery(data.rowBytes);
+      rows.push(
+        block.map((col) => (col[i] === NULL_INTEGER ? nullValue() : intValue(BigInt(col[i]!)))),
+      );
+    }
+  }
+  return rows;
+}
+
+export function* integerBlocksSteps(
+  plan: SelectPlan,
+  store: TableStore,
+  bound: KeyBound,
+  gather: boolean,
+  meter: Meter,
+): Steps<IntegerBlocks | null> {
+  const types = store.columnTypes();
+  const source = plan.filter && integerPredicate(plan.filter);
+  const read = source && integerReader(source.lhs, types);
+  if (plan.filter && !read) return null;
+  const cols: IntegerReader[] = [];
+  const touched = new Set<number>();
+  let project = COSTS.rowProduced;
+  for (const expr of plan.projections) {
+    const p = integerProjection(expr, types);
+    if (!p) return null;
+    if (gather && expr.kind === "column") touched.add(expr.index);
+    project += p.cost;
+    cols.push(p.read);
+  }
+  const eager = gather && !store.isFileBacked() ? MEMORY_ROW + MEMORY_VALUE * types.length : 0;
+  const gatherBytes = eager ? 0 : MEMORY_VALUE * touched.size;
+  let held = 0;
+  let inputBytes = 0;
+  const rowBytes = MEMORY_ROW + MEMORY_VALUE * cols.length;
+  const unit = COSTS.storageRowRead + (source?.cost ?? 0n);
+  const data: IntegerBlocks = { blocks: [], length: 0, rowBytes };
+  const mark = meter.mark();
+  const units = yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
+  meter.charge(
+    COSTS.pageRead * BigInt(units.pages) +
+      COSTS.valueDecompress * BigInt(units.slabs) +
+      COSTS.indexFetch * BigInt(store.pointFetches(bound)),
+  );
+  const keep = new Uint32Array(INTEGER_BATCH);
+  const cursor = store.scanRowsStepsIter(bound, false);
+  let declined = false;
+  try {
+    yield* cursor.foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
+      declined = true;
+      let count = 0;
+      for (let i = first; i < end; i++) {
+        if (source && read) {
+          const x = read(node, i);
+          if (Number.isNaN(x)) return false;
+          if (!source.test(x)) continue;
+        }
+        keep[count++] = i;
+      }
+      const total = unit * BigInt(end - first) + project * BigInt(count);
+      // An eager scan owns every input, then only survivors overlap the result.
+      inputBytes += eager * (end - first);
+      const peak = Math.max(inputBytes, (rowBytes + gatherBytes + eager) * (data.length + count));
+      if (meter.pendingTrips(total) || !meter.query.tryReserve(peak - held)) return false;
+      held = peak;
+      if (count > 0) {
+        const block: Float64Array[] = [];
+        for (const get of cols) {
+          const values = new Float64Array(count);
+          for (let i = 0; i < count; i++) {
+            const x = get(node, keep[i]!);
+            if (Number.isNaN(x)) return false;
+            values[i] = x;
+          }
+          block.push(values);
+        }
+        data.blocks.push(block);
+        data.length += count;
+      }
+      meter.charge(total);
+      declined = false;
+      return true;
+    });
+  } finally {
+    yield* cursor.returnSteps();
+  }
+  if (declined) {
+    meter.rewind(mark);
+    return null;
+  }
+  meter.releaseQuery(held - rowBytes * data.length);
+  return data;
+}
+
+// On a decline the caller discards its private accumulators and rewinds
+// just the reference. The already-materialized producer remains charged.
+export function* foldIntegerBlocksSteps(
+  data: IntegerBlocks,
+  plan: SelectPlan,
+  filter: RExpr | null,
+  accs: Acc[],
+  budget: number,
+  entry: number,
+  meter: Meter,
+): Steps<boolean> {
+  const test = filter && integerPredicate(filter);
+  if (filter && !test) return false;
+  const columns: number[] = [];
+  for (const [i, a] of accs.entries()) {
+    if (a.plan === "countStar") {
+      columns.push(-1);
+      continue;
+    }
+    const e = plan.aggSpecs[i]!.operand;
+    if ((a.plan !== "count" && a.plan !== "sumInt") || e?.kind !== "column") return false;
+    columns.push(e.index);
+  }
+  const bounded = budget > 0;
+  const bytes = data.length * data.rowBytes;
+  if (bounded && (bytes > budget || entry > budget)) return false;
+  const scan = COSTS.cteScanRow * BigInt(data.length);
+  if (meter.pendingTrips(scan) || !meter.query.tryReserve(bytes)) return false;
+  meter.charge(scan);
+  const fold = COSTS.aggregateAccumulate * BigInt(accs.length);
+  const selection = new Uint16Array(INTEGER_BATCH);
+  let kept = 0;
+  for (const block of data.blocks) {
+    const n = block[0]!.length;
+    if (shouldCooperate(n)) yield COOPERATE;
+    let count = 0;
+    for (let i = 0; i < n; i++) {
+      if (!test || test.test(block[test.lhs.index]![i]!)) selection[count++] = i;
+    }
+    const pending = (test?.cost ?? 0n) * BigInt(n) + fold * BigInt(count);
+    if (meter.pendingTrips(pending)) return false;
+    meter.charge(pending);
+    kept += count;
+    for (let j = 0; j < accs.length; j++) {
+      const a = accs[j]!;
+      if (a.plan === "countStar") {
+        a.count += BigInt(count);
+        continue;
+      }
+      const col = block[columns[j]!]!;
+      let valid = 0;
+      let partial = 0;
+      let low = 0;
+      let high = 0;
+      for (let k = 0; k < count; k++) {
+        const v = col[selection[k]!]!;
+        if (v === NULL_INTEGER) continue;
+        valid++;
+        if (a.plan === "sumInt") {
+          partial += v;
+          low = Math.min(low, partial);
+          high = Math.max(high, partial);
+        }
+      }
+      if (a.plan === "count") a.count += BigInt(valid);
+      else if (valid > 0) {
+        if (!inRange("i64", a.sumInt + BigInt(low)) || !inRange("i64", a.sumInt + BigInt(high)))
+          return false;
+        a.sumInt += BigInt(partial);
+        a.seen = true;
+      }
+    }
+  }
+  // In a bounded plan the input transfers to a spool, which overlaps
+  // the filtered spool. Only the latter survives into grouping.
+  const filtered = kept * data.rowBytes;
+  if (bounded) {
+    if (!meter.query.tryReserve(filtered)) return false;
+    meter.releaseQuery(bytes);
+  } else meter.releaseQuery(bytes - filtered);
+  const state = entry + (bounded ? MEMORY_ROW : 0);
+  if (!meter.query.tryReserve(state)) return false;
+  if (!bounded) meter.releaseQuery(state);
+  const output = MEMORY_ROW + MEMORY_VALUE * accs.length;
+  if (!meter.query.tryReserve(output)) return false;
+  if (bounded) meter.releaseQuery(output + state);
+  meter.releaseQuery(filtered);
+  return true;
+}

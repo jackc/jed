@@ -8,12 +8,12 @@ import { colAtNow, colNumSlot, type PNode } from "./pmap.ts";
 import { inRange, isInteger, maxOf, minOf } from "./types.ts";
 
 export const INTEGER_BATCH = 256;
-const NULL_INTEGER = Number.POSITIVE_INFINITY;
-type IntegerReader = (node: PNode, i: number) => number;
+export const NULL_INTEGER = Number.POSITIVE_INFINITY;
+export type IntegerReader = (node: PNode, i: number) => number;
 
 // Match numSlot's convention. NaN declines a batch before any state changes.
 // A decoded or elided column can still be read without constructing a row.
-function integerReader(expr: RExpr, types: ColType[]): IntegerReader | null {
+export function integerReader(expr: RExpr, types: ColType[]): IntegerReader | null {
   if (expr.kind === "constInt") {
     const n = Number(expr.value);
     return Number.isSafeInteger(n) ? () => n : null;
@@ -34,7 +34,7 @@ function integerReader(expr: RExpr, types: ColType[]): IntegerReader | null {
   };
 }
 
-function integerPredicate(expr: RExpr) {
+export function integerPredicate(expr: RExpr) {
   if (
     expr.kind !== "compare" ||
     expr.collation !== null ||
@@ -65,6 +65,31 @@ function integerPredicate(expr: RExpr) {
     }
   };
   return { lhs: expr.lhs, cost: operatorCost(op), test };
+}
+
+export function integerProjection(expr: RExpr, types: ColType[]) {
+  const arith = expr.kind === "arith" ? expr : null;
+  const op = arith?.op;
+  if (
+    arith &&
+    (arith.kreg || !isInteger(arith.result) || (op !== "mul" && op !== "add" && op !== "sub"))
+  )
+    return null;
+  const left = integerReader(arith?.lhs ?? expr, types);
+  const right = arith && integerReader(arith.rhs, types);
+  if (!left || (arith && !right)) return null;
+  const min = arith ? Number(minOf(arith.result)) : 0;
+  const max = arith ? Number(maxOf(arith.result)) : 0;
+  if (!right) return { read: left, cost: 0n };
+  const read = (node: PNode, i: number) => {
+    const x = left(node, i);
+    if (x === NULL_INTEGER) return NULL_INTEGER;
+    const y = right(node, i);
+    if (y === NULL_INTEGER) return NULL_INTEGER;
+    const v = op === "mul" ? x * y : op === "add" ? x + y : x - y;
+    return Number.isSafeInteger(v) && v >= min && v <= max ? v : Number.NaN;
+  };
+  return { read, cost: operatorCost(arith!.op) };
 }
 
 // Bind the single inline producer once. A declined range resumes through
@@ -98,20 +123,9 @@ export function bindIntegerFold(
   const read = source && integerReader(source.lhs, types);
   const residual = filter && integerPredicate(filter);
   if ((body.filter && !read) || (filter && residual?.lhs.index !== 0)) return null;
-  const expr = body.projections[0]!;
-  const arith = expr.kind === "arith" ? expr : null;
-  const op = arith?.op;
-  if (
-    arith &&
-    (arith.kreg || !isInteger(arith.result) || (op !== "mul" && op !== "add" && op !== "sub"))
-  )
-    return null;
-  const left = integerReader(arith?.lhs ?? expr, types);
-  const right = arith && integerReader(arith.rhs, types);
-  if (!left || (arith && !right)) return null;
-  const min = arith ? Number(minOf(arith.result)) : 0;
-  const max = arith ? Number(maxOf(arith.result)) : 0;
-  const projectUnit = COSTS.rowProduced + (arith ? operatorCost(arith.op) : 0n);
+  const projection = integerProjection(body.projections[0]!, types);
+  if (!projection) return null;
+  const projectUnit = COSTS.rowProduced + projection.cost;
   const foldUnit = COSTS.aggregateAccumulate * BigInt(accs.length);
   const values = new Float64Array(INTEGER_BATCH);
   return (node: PNode, first: number, end: number): boolean => {
@@ -125,16 +139,8 @@ export function bindIntegerFold(
         if (!source.test(x)) continue;
       }
       projected++;
-      let v = left(node, i);
+      const v = projection.read(node, i);
       if (Number.isNaN(v)) return false;
-      if (right && v !== NULL_INTEGER) {
-        const y = right(node, i);
-        if (y === NULL_INTEGER) v = NULL_INTEGER;
-        else {
-          v = op === "mul" ? v * y : op === "add" ? v + y : v - y;
-          if (!Number.isSafeInteger(v) || v < min || v > max) return false;
-        }
-      }
       if (!residual || residual.test(v)) values[rows++] = v;
     }
     const scanned = BigInt(end - first);

@@ -85,7 +85,11 @@ untimed pass. Supply the timing directory to check every result against
 it. Counters cover packed leaf row reconstruction, row spool pushes,
 scratch files, and committed input batches and rows at each core's inline
 pipeline boundary. The derived, inline and empty cases must consume all
-100,000 inputs in batches with zero packed row reconstructions. Session
-cost deltas must match across cores and equal the cursor costs for these queries. Traces
+100,000 inputs in batches with zero packed row reconstructions. For the
+materialized and shared CTEs the trace also checks that spool pushes
+stay bounded by the number of readers. Rust and TypeScript count the
+rows stored in typed CTE blocks and read from them. A dash marks a
+counter without a probe. Session cost deltas must match across cores
+and equal the cursor costs for these queries. Traces
 exclude open and preparation. They measure specific operations, so zero
 packed rows can still include individual cell reads and result construction.

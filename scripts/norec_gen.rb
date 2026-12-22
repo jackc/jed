@@ -7509,6 +7509,14 @@ def gen_leaf_relation(seed)
              query.aggregates query.aggregate_filter func.abs expr.case null.three_valued cast.explicit types.i64
              query.group_by query.order_by query.order_by_keys query.order_by_expr query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
   out, rows, str = seed_leaf_projections(seed, "typed results across operator boundaries", extra + %w[expr.text_concat resource.query_memory resource.cost_limit])
+  # Three independent passes including NULL products, with a direct CASE control.
+  positives = rows.filter_map { |_, k, _, v| v * 5 if k&.positive? && v }
+  negatives = rows.count { |_, k, _, v| k&.negative? && v }
+  expected = [positives.sum, negatives, rows.count { |_, _, _, v| v }].map(&str)
+  out << "# max_cost: 1000000"
+  out << "# max_query_memory_bytes: 1000000"
+  q(out, "III", "WITH c AS MATERIALIZED (SELECT k,v*5 AS z FROM t) SELECT (SELECT sum(z) FROM c WHERE k>0),(SELECT count(z) FROM c WHERE k<0),(SELECT count(z) FROM c)", expected)
+  q(out, "III", "SELECT sum(CASE WHEN k>0 THEN v*5 END),count(CASE WHEN k<0 THEN v END),count(v) FROM t", expected)
   # Two readers, different selection bitmaps and repeated text output.
   # Compare stored spans with results copied from expression scratch.
   tags = rows.filter_map { |id, _, tag, _| tag if id >= 37 }
