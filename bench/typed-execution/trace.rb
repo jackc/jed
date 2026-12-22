@@ -1,0 +1,99 @@
+# frozen_string_literal: true
+
+# Instrument disposable copies only. Each worker runs each statement exactly once.
+# Reset at the execution boundary so open, prepare and fixture setup do not count.
+module TypedTrace
+  HEADER = %w[packed_rows spool_pushes scratch_files pipeline_batches pipeline_batch_rows session_delta].freeze
+
+  def self.report(out, traces, checks, timing_dir)
+    traces.each do |lang, results|
+      files = ->(name) { Integer(results.fetch(name).fetch("scratch_files")) }
+      abort "spill controls failed for #{lang}" unless files["spill"].positive? && files["resident"].zero?
+    end
+    checks.each do |name, stats|
+      deltas = traces.values.map { |t| Integer(t.fetch(name).fetch("session_delta")) }.uniq
+      abort "session cost mismatch for #{name}: #{deltas}" unless deltas.one?
+      warn "#{name}: session delta #{deltas.first}, cursor cost #{stats[:cost]}" if deltas.first != stats[:cost]
+    end
+    if timing_dir
+      expected = traces.flat_map { |lang, results| results.keys.map { |name| [lang, name] } }
+      File.foreach(File.join(timing_dir, "summary.jsonl")) do |line|
+        row = JSON.parse(line)
+        name = row.fetch("bench")
+        abort "unexpected timing record" unless expected.delete([row.fetch("lang"), name])
+        checks.fetch(name).each do |key, value|
+          abort "#{name}: #{key} differs from timing run" unless row.fetch(key.to_s) == value
+        end
+      end
+      abort "missing timing records: #{expected}" unless expected.empty?
+    end
+    FileUtils.mkdir_p(out)
+    fields = %i[rows cost peak checksum]
+    File.open("#{out}/trace.tsv", "w") do |f|
+      f.puts ["bench", "lang", *HEADER, *fields].join("\t")
+      traces.each do |lang, results|
+        results.each do |name, counts|
+          f.puts [name, lang, *counts.fetch_values(*HEADER), *checks.fetch(name).fetch_values(*fields)].join("\t")
+        end
+      end
+    end
+  end
+
+  def self.insert(file, pattern, code, count: 1)
+    source = File.read(file)
+    abort "stale probe #{file}: #{pattern}" unless source.scan(pattern).length == count
+    File.write(file, source.gsub(pattern) { |hit| "#{hit}\n#{code}\n" })
+  end
+
+  def self.copy(root)
+    files = IO.popen(%w[git ls-files -z impl/rust impl/go impl/ts/src impl/ts/package.json bench/go/go.mod bench/go/go.sum], &:read)
+    abort "cannot list sources" unless $?.success?
+    (files.split("\0") + Dir["bench/typed-execution/worker.*"]).each do |file|
+      dest = File.join(root, file)
+      FileUtils.mkdir_p(File.dirname(dest))
+      FileUtils.cp(file, dest)
+    end
+    FileUtils.ln_s(File.expand_path("impl/ts/node_modules"), "#{root}/impl/ts/node_modules")
+    Dir.chdir(root) do
+      rust
+      typescript
+      go
+    end
+  end
+
+  def self.rust
+    File.open("impl/rust/src/lib.rs", "a") do |f|
+      f.puts "\npub static AUDIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];"
+    end
+    increment = ->(i) { "crate::AUDIT[#{i}].fetch_add(1, std::sync::atomic::Ordering::Relaxed);" }
+    insert("impl/rust/src/format.rs", /pub\(crate\) fn row(?:_masked|_into)?\(&self, i: usize,?.*\{$/, increment[0], count: 3)
+    insert("impl/rust/src/spill_buffer.rs", /fn push\(&mut self, row: Row\) -> Result<\(\)> \{/, increment[1])
+    insert("impl/rust/src/spillhost.rs", /fn create\(&self, kind: SpillKind\).* \{/, increment[2])
+    worker = "bench/typed-execution/worker.rs"
+    insert(worker, /tooling::reset_query_memory_peak\(\);/, "before = session.lifetime_cost(); for c in &jed::AUDIT { c.store(0, Ordering::Relaxed); }")
+    insert(worker, /let mut stats = None;/, "let mut before = 0;")
+    insert(worker, /let \(count, cost, peak\) = stats.unwrap\(\);/, 'for c in &jed::AUDIT { print!("{}\t", c.load(Ordering::Relaxed)); } print!("-\t-\t{}\t", session.lifetime_cost() - before);')
+  end
+
+  def self.typescript
+    insert("impl/ts/src/format.ts", /row\(i: number\): Row \{/, "globalThis.audit[0]++;")
+    insert("impl/ts/src/blocking.ts", /push\(row: Row\): void \{(?=\n    if \(this.file !== null\))/, "globalThis.audit[1]++;")
+    insert("impl/ts/src/spillfile.ts", /(?:createScratch\(\)|writeRun\(bytes: Uint8Array\)): .* \{/, "globalThis.audit[2]++;", count: 2)
+    worker = "bench/typed-execution/worker.ts"
+    insert(worker, /const \[path, plan, costLimit, memoryLimit\].*;/, "globalThis.audit = [0,0,0];")
+    insert(worker, /let stats: string .*;/, "let before = 0n;")
+    insert(worker, /queryMemoryPeak.value = 0;/, "globalThis.audit.fill(0); before = session.lifetimeCost();")
+    insert(worker, /    console.log\(\[/, '...globalThis.audit, "-", "-", session.lifetimeCost() - before,')
+  end
+
+  def self.go
+    File.open("impl/go/format.go", "a") { |f| f.puts "\nvar Audit [5]int" }
+    insert("impl/go/format.go", /func \(p \*packedLeaf\) rowInto.*\{/, "Audit[0]++")
+    insert("impl/go/blocking_spill.go", /func \(s \*rowSpool\) push\(row storedRow\) error \{/, "Audit[1]++")
+    insert("impl/go/spillhost.go", /func \(h osSpillHost\) create.*\{/, "Audit[2]++")
+    insert("impl/go/pipeline_aggregate.go", /tools.pipelineBatches\+\+/, "Audit[3]++; Audit[4] += n")
+    worker = "bench/typed-execution/worker.go"
+    insert(worker, /jed.ResetQueryMemoryPeak\(\)/, "clear(jed.Audit[:]); before := session.LifetimeCost()")
+    insert(worker, /stats = current/, 'for _, n := range jed.Audit { fmt.Printf("%d\t", n) }; fmt.Printf("%d\t", session.LifetimeCost() - before)')
+  end
+end

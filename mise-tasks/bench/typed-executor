@@ -1,0 +1,139 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Measure prepared execution with cost and query-memory ceilings on all cores"
+
+require_relative "../../scripts/lib/tasks"
+require_relative "../../scripts/lib/bundle_setup"
+require "toml-rb"
+require "json"
+require "fileutils"
+require "open3"
+require "tmpdir"
+require_relative "../../bench/typed-execution/trace"
+
+def capture(*cmd)
+  out, status = Open3.capture2(*cmd)
+  abort "failed: #{cmd.join(' ')}" unless status.success?
+  out.strip
+end
+
+def build(root, tmp)
+  go = File.join(tmp, "go")
+  rust = File.join(tmp, "rust")
+  target = File.join(root, "impl/rust/target")
+  Tasks.sh("cargo", "build", "--release", "--locked", "--lib", "--target-dir", target,
+           "--manifest-path", "#{root}/impl/rust/Cargo.toml")
+  Tasks.sh("rustc", "--edition=2024", "-O", "--extern", "jed=#{target}/release/libjed.rlib",
+           "-L", "dependency=#{target}/release/deps", "#{root}/bench/typed-execution/worker.rs", "-o", rust)
+  Tasks.sh("go", "build", "-tags", "jedtooling", "-o", go, "../typed-execution/worker.go",
+           env: { "CGO_ENABLED" => "0" }, chdir: "#{root}/bench/go")
+  { "rust" => [rust], "ts" => ["node", "#{root}/bench/typed-execution/worker.ts"], "go" => [go] }
+end
+
+def workloads(plan)
+  corpus = TomlRB.load_file("bench/corpus/benchmarks.toml").fetch("bench").to_h { |b| [b.fetch("name"), b] }
+  fixtures = plan.fetch("fixtures").map { |name| corpus.fetch(name).fetch("setup_sql") }
+  cases = {}
+  plan.fetch("cases").each do |item|
+    name = item.fetch("name")
+    abort "duplicate workload #{name}" if cases.key?(name)
+    spec = item.key?("same_as") ? cases.fetch(item.fetch("same_as")).merge(item) : item.dup
+    unless spec.key?("sql")
+      bench = corpus.fetch(name)
+      abort "different fixture for #{name}" unless fixtures.include?(bench.fetch("setup_sql"))
+      spec.merge!("sql" => bench.fetch("sql"), "rows" => bench.fetch("expect_rows_per_iter"))
+    end
+    %w[work_mem warmup iterations].each { |key| spec[key] ||= plan.fetch(key) }
+    abort "invalid workload #{name}" if spec.fetch("sql").match?(/[\t\r\n]/) || !spec.fetch("work_mem").positive?
+    cases[name] = spec
+  end
+  [fixtures.flatten, cases]
+end
+
+def run_worker(cmd, cases, checks, samples, trace)
+  lines = capture(*cmd).lines(chomp: true)
+  abort "incomplete worker output" unless lines.length == cases.size
+  lines.zip(cases.keys).each do |line, expected|
+    if trace
+      *counts, line = line.split("\t", TypedTrace::HEADER.size + 1)
+      trace[expected] = TypedTrace::HEADER.zip(counts).to_h
+    end
+    name, rows, cost, peak, times, answer = line.split("\t", 6)
+    spec = cases.fetch(name)
+    abort "unexpected rows for #{name}" unless name == expected && Integer(rows) == spec["rows"] && answer
+    ns = times.split(",").map { |t| Integer(t) }
+    abort "bad samples for #{name}" unless ns.size == spec["iterations"] && ns.all?(&:positive?)
+    stats = { rows: Integer(rows), cost: Integer(cost), peak: Integer(peak), checksum: Digest::SHA256.hexdigest(answer) }
+    abort "missing cost for #{name}" unless stats[:cost].positive?
+    prior = checks[name] ||= stats
+    abort "#{name} mismatch: #{prior} vs #{stats}" unless prior == stats
+    samples[name] << ns.sum.fdiv(ns.length) unless ns.empty?
+  end
+end
+
+$stdout.sync = true
+tracing = ARGV.first == "--trace" && ARGV.size <= 2
+smoke = tracing || ARGV == ["--check"]
+abort "usage: mise run bench:typed-executor [--check | --trace [timing-dir]]" unless smoke || ARGV.empty?
+plan = JSON.parse(File.read("bench/typed-execution/plan.json"))
+setup, cases = workloads(plan)
+limits = plan.values_at("max_cost", "max_query_memory_bytes")
+abort "limits must be positive" unless limits.all?(&:positive?)
+cases.each_value { |item| item.merge!("warmup" => 0, "iterations" => 0) } if smoke
+cpu = ENV["BENCH_CPU"]
+pin = cpu ? ["taskset", "-c", cpu] : []
+out = "bench/results/typed-executor-#{Tasks.stamp}"
+checks = {}
+samples = {}
+traces = {}
+FileUtils.mkdir_p(".dev")
+Dir.mktmpdir("typed-", File.expand_path(".dev")) do |tmp|
+  root = tracing ? "#{tmp}/src" : Dir.pwd
+  TypedTrace.copy(root) if tracing
+  commands = build(root, tmp)
+  Tasks.sh("go", "build", "-o", "#{tmp}/setup", "./cmd/spill", chdir: "bench/go", env: { "CGO_ENABLED" => "0" })
+  db = "#{tmp}/fixture.jed"
+  File.write("#{tmp}/setup.tsv", setup.map { |sql| "-\t#{sql}\n" }.join)
+  Tasks.sh("#{tmp}/setup", "create", db, plan["work_mem"], "#{tmp}/setup.tsv", 64 << 20)
+  digest = Digest::SHA256.file(db)
+  workload = "#{tmp}/cases.tsv"
+  File.write(workload, cases.values.map { |c| c.values_at("name", "work_mem", "warmup", "iterations", "sql").join("\t") + "\n" }.join)
+  # Each process prepares once per case, drains every execution and renders one extra untimed answer.
+  (smoke ? 1 : 5).times do |round|
+    commands.keys.rotate(round).each do |lang|
+      puts "Round #{round + 1} #{lang}"
+      samples[lang] ||= cases.to_h { |name, _| [name, []] }
+      traces[lang] = {} if tracing
+      run_worker([*pin, *commands[lang], db, workload, *limits.map(&:to_s)], cases, checks, samples[lang], traces[lang])
+    end
+  end
+  abort "fixture changed" unless digest == Digest::SHA256.file(db)
+end
+plan.fetch("equivalent").each do |names|
+  abort "different results for #{names}" unless names.map { |name| checks.fetch(name)[:checksum] }.uniq.one?
+end
+puts "Verified #{cases.size} cases on #{samples.keys.join(', ')}"
+if tracing
+  TypedTrace.report(out, traces, checks, ARGV[1])
+  puts out
+end
+exit if smoke
+
+FileUtils.mkdir_p(out)
+fingerprint = Digest::SHA256.hexdigest(JSON.generate([setup, cases, limits]))
+File.open("#{out}/summary.jsonl", "w") do |f|
+  cases.each do |name, spec|
+    samples.each do |lang, data|
+      means = data.fetch(name).map(&:round)
+      row = { bench: name, dataset: "typed", engine: "jed", lang: lang, variant: "limited",
+              fingerprint: fingerprint, warmup: spec["warmup"], iterations: spec["iterations"],
+              rows_total: spec["rows"] * spec["iterations"], work_mem: spec["work_mem"],
+              ns_per_op: means.sort[means.size / 2], round_ns: means, **checks.fetch(name) }
+      f.puts JSON.generate(row)
+    end
+  end
+end
+metadata = { revision: capture("git", "rev-parse", "HEAD"), cpu: cpu, limits: limits,
+             rust: capture("rustc", "--version"), node: capture("node", "--version"), go: capture("go", "version") }
+File.write("#{out}/environment.json", JSON.pretty_generate(metadata) + "\n")
+puts out

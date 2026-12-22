@@ -44,3 +44,45 @@ mise run bench:diff  # machine-readable JSONL diff of two runs (newest vs previo
 Wall-clock numbers are environment-relative and deliberately **not** part of `mise run ci`
 or the conformance contract — but every result carries an answer checksum and
 `bench:report` fails on any cross-engine disagreement.
+
+## Typed execution
+
+`mise run bench:typed-executor` runs the [shared plan](typed-execution/plan.json)
+with per-statement ceilings of 1,000,000,000 cost units and 1,000,000,000
+query-memory bytes. [The first baseline](typed-execution/results/2026-12-22/report.md)
+includes the comparison and an accounting discrepancy to investigate.
+
+Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
+worker with Linux `taskset`. Use the timing directory printed by the second
+command as `$run` below.
+
+```sh
+mise run bench:typed-executor --check
+mise run bench:typed-executor
+mise run bench:typed-executor --trace "$run"
+mise run bench:diff "$run" bench/typed-execution/results/2026-12-22
+```
+
+The Go setup worker creates one file from three existing 100,000-row
+corpus fixtures. All workers open that file with a 64 MiB page cache.
+The driver checks that its bytes stay unchanged. Five rounds rotate the
+order of fresh Rust release, Node TypeScript and pure Go processes.
+Each prepares once per case, warms up, then times execution through
+cursor exhaustion. The reported time is the median of the five round
+means. Review the fingerprint and individual round means before interpreting
+a diff. Each core is compared to itself.
+
+Row count, cursor cost and peak charged memory must stay constant across
+executions and match across cores. One extra untimed drain per case
+also checks answers in returned order, using SHA-256 over length-prefixed
+UTF-8 rendered cells and a row separator. The plan uses one-line SQL
+and results without tabs or line breaks. `--check` runs just this pass.
+
+`--trace` adds counters in disposable source copies and runs the same
+untimed pass. Supply the timing directory to check every result against
+it. Counters cover packed leaf row reconstruction, row spool pushes,
+scratch files, and input batches and rows at Go's inline pipeline boundary
+(`-` where that boundary has no batch implementation). Session cost deltas
+are checked across cores and reported alongside cursor costs. Traces
+exclude open and preparation. They measure specific operations, so zero
+packed rows can still include individual cell reads and result construction.

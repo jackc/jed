@@ -4337,3 +4337,15 @@ screen and current traces, `review-check` for longer controls and a
 filtered hash join experiment in a private archive, and `review-profile`
 for separate CPU and sampled allocation profiles. Keep the experimental
 join results separate from measurements of the working core.
+
+## Typed execution with resource limits
+
+`mise run bench:typed-executor` measures the [typed execution port](go-typed-execution.md#proposed-transition-from-the-go-experiment)
+on one shared file, with positive per-statement cost and query-memory
+ceilings on every core. Keep the operator spill threshold separate from
+the query-memory ceiling. Include matching resident and forced-spill
+cases. Time prepared execution through cursor exhaustion. Exclude setup,
+preparation, answer rendering and diagnostic instrumentation. Verify
+ordered answers, row counts and statement charges across cores before
+accepting timings. Record peak charged memory separately from process
+memory. Compare each implementation to its own previous measurements.

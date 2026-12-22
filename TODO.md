@@ -631,10 +631,13 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     batch chained filters and projections into whole aggregates, groups and owned CTE blocks.
     [Derived projections over materialized CTEs](spec/design/go-typed-execution.md#derived-projections-above-materialized-ctes)
     retain typed input through intermediate projections under both limits.
-  - [ ] [Proposed next phase](spec/design/go-typed-execution.md#proposed-transition-from-the-go-experiment)
-    after integrating the Go work. Establish Rust and TypeScript baselines with
-    both limits, then carry a nullable integer filter and computed projection
-    into SUM and COUNT across an inline relation in both cores.
+  - [x] [Rust and TypeScript baselines with both limits](bench/typed-execution/results/2026-12-22/report.md)
+    cover 17 prepared workloads with matching answers, cursor costs and peaks across all three cores.
+  - [ ] Investigate the [session cost discrepancy](bench/typed-execution/results/2026-12-22/report.md#accounting-finding)
+    for a derived table above a materialized CTE. Check both meters in the shared corpus.
+  - [ ] [Port typed inline execution](spec/design/go-typed-execution.md#proposed-transition-from-the-go-experiment)
+    in Rust and TypeScript. Carry a nullable integer filter and computed projection
+    into SUM and COUNT through a derived table and a single-use inline CTE.
 
 ---
 
