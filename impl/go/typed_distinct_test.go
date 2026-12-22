@@ -223,7 +223,10 @@ func TestLeafTypedDistinctSpill(t *testing.T) {
 		{counted, 128000, 0, 0, true},
 		{counted, 127999, 0, 0, false},
 		{countedText, 131000, 0, 0, true},
-		{countedText, 130999, 0, 0, false},
+		{countedText, 67000, 0, 0, true},
+		{countedText, 67000, 1 << 26, 1 << 24, true},
+		{dup, 95999, 1 << 26, 1 << 24, false},
+		{counted, 127999, 1 << 26, 1 << 24, false},
 		{counted, 200000, 200000, 0, false},
 		{counted, 200000, 0, 1800, false},
 		{"SELECT count(DISTINCT id) FROM t", 4096, 0, 0, false},
@@ -355,14 +358,16 @@ func TestLeafTypedDistinctMemory(t *testing.T) {
 				t.Fatalf("%s: %.120s", sql, base.out)
 			}
 			for _, mem := range []int64{high, base.peak, base.peak - 1, base.peak * 3 / 4, base.peak / 3} {
-				want := run(sql, true, mem, 0)
-				got := run(sql, false, mem, 0)
-				paths := s.engine.session.lane.typed
-				if !reflect.DeepEqual(got, want) {
-					t.Fatalf("%s %s limit %d: got %.80s cost %d peak %d, want %.80s cost %d peak %d, paths %+v", file, sql, mem, got.out, got.cost, got.peak, want.out, want.cost, want.peak, paths)
-				}
-				if mem >= base.peak && paths.distinct+paths.countDistinct == 0 {
-					t.Fatalf("%s %s limit %d: missed typed DISTINCT %+v", file, sql, mem, paths)
+				for _, limit := range []int64{0, base.cost + 1} {
+					want := run(sql, true, mem, limit)
+					got := run(sql, false, mem, limit)
+					paths := s.engine.session.lane.typed
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("%s %s limit %d: got %.80s cost %d peak %d, want %.80s cost %d peak %d, paths %+v", file, sql, mem, got.out, got.cost, got.peak, want.out, want.cost, want.peak, paths)
+					}
+					if (limit == 0 || strings.HasPrefix(sql, "WITH c")) && mem >= base.peak && paths.distinct+paths.countDistinct == 0 {
+						t.Fatalf("%s %s memory %d cost %d: missed typed DISTINCT %+v", file, sql, mem, limit, paths)
+					}
 				}
 			}
 		}

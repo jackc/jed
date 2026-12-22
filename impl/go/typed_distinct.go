@@ -2,6 +2,7 @@ package jed
 
 import (
 	"errors"
+	"math"
 	"math/bits"
 	"slices"
 )
@@ -59,31 +60,9 @@ func directCountDistinct(p *selectPlan) bool {
 		s.operand != nil && s.operand.kind == reColumn && s.operand.kreg == nil && s.operand.collation == nil
 }
 
-func (r *typedReader) distinctFits(budget int64) bool {
-	// The set, sorter and final spool now all use projected tuples.
-	// Even if every key is unique the output fits unless the projection
-	// repeats a column. Bound repeats before any key charge or set insert.
-	if memoryEntry > memoryRow {
-		return false
-	}
-	var used uint64
-	for _, e := range r.plan.projections {
-		bit := uint64(1) << e.index
-		if used&bit != 0 {
-			n := int64(r.count) * memoryRow
-			for _, e := range r.plan.projections {
-				n += int64(r.count)*memoryValue + r.columnPayload(e.index)
-			}
-			return n <= budget
-		}
-		used |= bit
-	}
-	return true
-}
-
 // The eager lane admits each key before its row. The blocking lane
 // can discard the attempt up to the first spill. No expression observes
-// its account between insertions, so publish its peak only on success.
+// its account between insertions, so publish its peak at the end of the pass.
 type distinctMemory struct {
 	keyBase, rowBase int64
 	keys, rows       int64
@@ -115,7 +94,7 @@ func (d *distinctMemory) admit(m *costMeter, payload int64) error {
 
 func (r *typedReader) distinctPass(m *costMeter, bounded bool) (distinctMemory, error) {
 	var d distinctMemory
-	if !m.queryMemoryActive() {
+	if !bounded && !m.queryMemoryActive() {
 		return d, r.deduplicate(m, nil)
 	}
 	if r.countKey != nil {
@@ -133,7 +112,10 @@ func (r *typedReader) distinctPass(m *costMeter, bounded bool) (distinctMemory, 
 	}
 	mark := m.mark()
 	d.work = int64(r.env.exec.session.workMem)
-	d.free = m.query.limit - mark.queryUsed
+	d.free = math.MaxInt64
+	if m.queryMemoryActive() {
+		d.free = m.query.limit - mark.queryUsed
+	}
 	count, selected := r.count, r.selected
 	r.selected = slices.Clone(selected)
 	err := r.deduplicate(m, &d)
@@ -141,6 +123,13 @@ func (r *typedReader) distinctPass(m *costMeter, bounded bool) (distinctMemory, 
 		r.count, r.selected = count, selected
 		m.rewind(mark)
 		r.env.exec.laneTools().typed.declinedBudget++
+	} else if err != nil {
+		// The prefix only grows and every insertion fit. Publish its
+		// peak even when a cost guard stops us before the next probe.
+		if e := m.reserveQuery(d.keys + d.rows); e != nil {
+			return d, e
+		}
+		m.releaseQuery(d.keys + d.rows)
 	}
 	return d, err
 }
@@ -215,6 +204,25 @@ func insertDistinctBytes(seen map[string]struct{}, key []byte) bool {
 	return true
 }
 
+// Encoding already measured the tuple. Only a crossing needs the
+// individual sizes to stop at the first disallowed component.
+func (t *tupleKey) chargeHash(m *costMeter, i int, payload int64) error {
+	units := costs.HashKey * payload
+	if units == 0 {
+		return nil
+	}
+	if m.pendingTrips(units) {
+		for j := range t.parts {
+			if err := m.chargeKey(costs.HashKey * t.parts[j].column.payloadBytes(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	m.Charge(units)
+	return nil
+}
+
 // Preserve the first source position, never the normalized lookup key.
 func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 	keys := r.plan.projections
@@ -224,9 +232,12 @@ func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 	if r.countKey != nil {
 		keys = []*rExpr{r.countKey}
 	}
-	// An eager reservation can fail after any one value. A blocking
-	// spill replays the batch and charges the exact prefix then.
-	chargeEach := r.countKey != nil && mem != nil && (mem.work == 0 || m.cancel != nil)
+	// The first projection or fold checks the cost left by the scan.
+	if r.count > 0 {
+		if err := m.Guard(); err != nil {
+			return err
+		}
+	}
 	words := make(map[uint64]struct{})
 	decimals := make(map[u128]struct{})
 	spans := make(map[string]struct{})
@@ -238,12 +249,19 @@ func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 		if sel == [4]uint64{} {
 			continue
 		}
-		if r.countKey != nil && !chargeEach {
-			// Charge the input before removing NULLs and duplicates.
-			m.Charge(int64(selectedCount(&sel)) * costs.AggregateAccumulate)
-		}
 		block := &r.source.blocks[k]
 		first := &block.columns[keys[0].index]
+		// Batch fixed charges unless an intervening payload, admission
+		// or cancellation can stop COUNT before the end of this block.
+		chargeEach := false
+		if r.countKey != nil {
+			units := int64(selectedCount(&sel)) * costs.AggregateAccumulate
+			chargeEach = m.cancel != nil || mem != nil && mem.work == 0 ||
+				!m.canBatchCosts() && (first.class == layoutVarbytes || first.class == layoutDecimal || m.pendingTrips(units))
+			if !chargeEach {
+				m.Charge(units)
+			}
+		}
 		var fixed [typedBatchRows]uint64
 		if len(keys) > 1 {
 			for j, e := range keys {
@@ -260,13 +278,18 @@ func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 				i := j*64 + bits.TrailingZeros64(live)
 				if chargeEach {
 					m.Charge(costs.AggregateAccumulate)
+					if err := m.Guard(); err != nil {
+						return err
+					}
 				}
 				var payload int64
 				var inserted bool
 				switch {
 				case len(keys) > 1:
 					payload = tuple.encodeBatch(i)
-					m.Charge(payload * costs.HashKey)
+					if err := tuple.chargeHash(m, i, payload); err != nil {
+						return err
+					}
 					inserted = insertDistinctBytes(spans, tuple.scratch)
 				case first.missing(i):
 					inserted = !nullSeen
@@ -274,11 +297,15 @@ func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 				case first.class == layoutVarbytes:
 					key := first.textAt(i)
 					payload = int64(len(key))
-					m.Charge(payload * costs.HashKey)
+					if err := m.chargeKey(payload * costs.HashKey); err != nil {
+						return err
+					}
 					inserted = insertDistinctBytes(spans, key)
 				case first.class == layoutDecimal:
 					payload = first.decimalBytes(i)
-					m.Charge(payload * costs.HashKey)
+					if err := m.chargeKey(payload * costs.HashKey); err != nil {
+						return err
+					}
 					before := len(decimals)
 					decimals[first.words(i)] = struct{}{}
 					inserted = len(decimals) != before

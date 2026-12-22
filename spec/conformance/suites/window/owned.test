@@ -1,6 +1,6 @@
 # Ordered window results over an owned relation (window.md §5.2).
 # Identical window and final orders still charge each text key twice.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.window, query.order_by, query.order_by_keys, query.cte, query.distinct, query.limit, query.offset, types.i32, types.text, null.three_valued, resource.cost_metering, resource.query_memory
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.window, query.order_by, query.order_by_keys, query.cte, query.distinct, query.limit, query.offset, types.i32, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k text)
@@ -10,6 +10,7 @@ INSERT INTO t VALUES (1, 'bb'), (2, NULL), (3, 'a'), (4, ''), (5, 'a'), (6, NULL
 
 # Body 13, CTE scan 6, window results 6, two orders of 4 bytes each, output 3.
 # max_query_memory_bytes: 1000000
+# max_cost: 37
 # cost: 36
 query II nosort
 WITH c AS MATERIALIZED (SELECT id,k FROM t)
@@ -37,6 +38,7 @@ SELECT id,row_number() OVER (ORDER BY k NULLS FIRST,id) FROM c ORDER BY k NULLS 
 
 # Separate NULL and empty text partitions. The partition keys cost 4 bytes.
 # max_query_memory_bytes: 1000000
+# max_cost: 36
 # cost: 35
 query II nosort
 WITH c AS MATERIALIZED (SELECT id,k FROM t)

@@ -365,36 +365,57 @@ func checkGroupCeilingPull(t *testing.T, s *Session, prefix, source string) {
 	tools := s.engine.session.lane
 	for _, output := range []string{"k", "k,(k+1)*2", "abs(k),k+1,(k+1)*2", "k,1/(k-4)"} {
 		sql := prefix + "SELECT " + output + ",count(*) FROM " + source + " GROUP BY k ORDER BY k LIMIT 8"
-		top := laneRowPathSpend(s, sql)
-		for limit := top - 10; limit <= top+1; limit++ {
-			tools.typed = executionPaths{}
-			s.setMaxCostRaw(limit)
-			a, err := s.queryValues(sql, nil)
-			if err != nil {
-				t.Fatal(err)
+		checkTypedCeilingPull(t, s, sql)
+		if tools.typed.ordered != 1 {
+			t.Fatalf("%s: expected typed order, got %+v", sql, tools.typed)
+		}
+	}
+}
+
+func TestLeafTypedCTECeilingPull(t *testing.T) {
+	for _, file := range []string{"", "cte-pull.jed"} {
+		s := distinctSession(t, file)
+		s.setMaxQueryMemoryBytesRaw(1 << 26)
+		for _, tail := range []string{
+			"SELECT DISTINCT k,tag FROM c ORDER BY k,tag LIMIT 8",
+			"SELECT DISTINCT k FROM c LIMIT 8",
+			"SELECT id,row_number() OVER (ORDER BY tag,id) FROM c ORDER BY tag,id LIMIT 8",
+			"SELECT k,id+1,abs(k) FROM c ORDER BY tag,id LIMIT 8",
+		} {
+			checkTypedCeilingPull(t, s, "WITH c AS MATERIALIZED (SELECT id,k,tag FROM t) "+tail)
+		}
+	}
+}
+
+func checkTypedCeilingPull(t *testing.T, s *Session, sql string) {
+	t.Helper()
+	tools := s.engine.session.lane
+	top := laneRowPathSpend(s, sql)
+	for limit := top - 10; limit <= top+1; limit++ {
+		tools.typed = executionPaths{}
+		s.setMaxCostRaw(limit)
+		a, err := s.queryValues(sql, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := s.queryValues(sql, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			got := a.Next()
+			tools.ceilingOff = true
+			want := b.Next()
+			tools.ceilingOff = false
+			if got != want || a.Cost() != b.Cost() || fmt.Sprint(a.Err()) != fmt.Sprint(b.Err()) || got && !reflect.DeepEqual(a.Row(), b.Row()) {
+				t.Fatalf("%s limit %d: got %t %v cost %d vs %t %v cost %d", sql, limit, got, a.Err(), a.Cost(), want, b.Err(), b.Cost())
 			}
-			b, err := s.queryValues(sql, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for {
-				got := a.Next()
-				tools.ceilingOff = true
-				want := b.Next()
-				tools.ceilingOff = false
-				if got != want || a.Cost() != b.Cost() || fmt.Sprint(a.Err()) != fmt.Sprint(b.Err()) || got && !reflect.DeepEqual(a.Row(), b.Row()) {
-					t.Fatalf("%s limit %d: got %t %v cost %d vs %t %v cost %d", sql, limit, got, a.Err(), a.Cost(), want, b.Err(), b.Cost())
-				}
-				if !got {
-					break
-				}
-			}
-			_ = a.Close()
-			_ = b.Close()
-			if limit == top+1 && tools.typed.ordered != 1 {
-				t.Fatalf("%s: expected typed order, got %+v", sql, tools.typed)
+			if !got {
+				break
 			}
 		}
+		_ = a.Close()
+		_ = b.Close()
 	}
 }
 

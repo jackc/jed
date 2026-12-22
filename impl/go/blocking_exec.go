@@ -545,15 +545,9 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 		}
 	}
 	if rows.native != nil && directDistinct(p) {
-		r := rows.native
-		if m.queryMemoryActive() || r.distinctFits(int64(rows.budget)) {
-			em, err := r.distinct(m, true)
-			if err != errDistinctSpill {
-				return em, err
-			}
-		} else {
-			// Repeated projections may grow beyond the spool budget.
-			db.laneTools().typed.declinedBudget++
+		em, err := rows.native.distinct(m, true)
+		if err != errDistinctSpill {
+			return em, err
 		}
 	}
 	distinctOrder := p.projectedDistinctOrder()

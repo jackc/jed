@@ -16,11 +16,7 @@ func chargeSortKey(m *costMeter, v Value, coll *compiledCollation) error {
 	} else {
 		units = costs.SortKey * memPayloadBytes(v)
 	}
-	if units == 0 {
-		return nil
-	}
-	m.Charge(units)
-	return m.Guard()
+	return m.chargeKey(units)
 }
 
 // chargeSortKeys charges every sort key of one row a sort receives, in key order. A collated sort
@@ -77,7 +73,10 @@ func chargeHashKeysAt(m *costMeter, row []Value, indices []int) error {
 }
 
 func chargeHashKey(m *costMeter, v Value) error {
-	units := costs.HashKey * memPayloadBytes(v)
+	return m.chargeKey(costs.HashKey * memPayloadBytes(v))
+}
+
+func (m *costMeter) chargeKey(units int64) error {
 	if units == 0 {
 		return nil
 	}

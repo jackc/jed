@@ -404,7 +404,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 				return groups.put(key, state)
 			}
 			var folded bool
-			if r := rows.native; r != nil && len(p.groupKeys) == 0 && (m.queryMemoryActive() || r.wholeFits(groups, seen)) {
+			if r := rows.native; r != nil && len(p.groupKeys) == 0 && (m.queryMemoryActive() || r.countKey != nil || r.wholeFits(groups)) {
 				if state, ok, resident := groups.residentGet(makeRowKey(nil)); ok && resident {
 					accs := make([]*acc, len(p.aggSpecs))
 					for j, spec := range p.aggSpecs {

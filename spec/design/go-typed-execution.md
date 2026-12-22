@@ -4621,8 +4621,8 @@ resume from the finalized groups before the first output row. Never
 replay cancellation, host effects or a published result. Preserve the
 existing spill owners, peak charges and lazy projection boundaries.
 
-Keep the ordinary reader for DISTINCT, windows, joins and expressions
-that cannot be safely replayed. An inline pipeline has no sealed input
+The next section covers DISTINCT and window readers. Joins and
+expressions that cannot be safely replayed keep the ordinary reader. An inline pipeline has no sealed input
 and keeps its existing cost rules.
 
 ### Measurements for materialized CTE aggregates under cost ceilings
@@ -4666,3 +4666,32 @@ ordinary aggregate folds and spill-file creation.
 
 Run `mise run experiment:go-executor-audit review-limits-cte-trace`
 followed by the `review-limits-cte` and `review-limits-cte-check` modes.
+
+## Accounting for readers of materialized CTEs
+
+Treat a statement with **both** a cost ceiling and a query memory limit
+as the primary performance case. Statement and lifetime work already
+accrue with no ceiling. Keep zero's unlimited semantics and use finite
+limits in performance tests so the tests actually exercise enforcement.
+The [cost](cost.md#61-the-columnar-lanes-under-a-ceiling) and
+[memory](memory.md) schedules remain shared across cores.
+
+A completed CTE gives each reader a stable input. Charge whole runs of
+scan steps up to the next cancellation poll or cost boundary. Reserve
+the reference's masked bytes together when they fit. Otherwise admit
+in row order so a rejection preserves the exact peak. Keep eligible
+readers on those columns with either or both limits active. A dense
+projection into another relation can share whole blocks when its
+output charges fit. Count repeated columns in its byte reservation.
+Otherwise preserve ordered per-row checks.
+
+For direct DISTINCT and COUNT(DISTINCT), charge every candidate in
+source order, including duplicates. COUNT charges accumulation even
+for NULL. Check nonempty hash keys before membership and preserve
+component order at a crossing. When a blocking attempt defers memory
+admission, restore the original selection and replay from the filtered
+input on a spill. A cost failure publishes the peak of the admitted prefix.
+For ROW_NUMBER, charge partition keys before admitting each partition
+and order keys before sorting. Charge fixed runs of results with the
+same boundary checks as the scan. Reusing the permutation still owes the
+second order's key charges. Keep output checks on the cursor pull.

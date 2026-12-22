@@ -225,25 +225,35 @@ func (r relationBuffer) bytes(acct queryAccount) int64 {
 
 // A reference owes the entire CTE scan before admission of its own
 // relation buffer. Only touched text and decimal slots contribute payload bytes.
-func (r relationBuffer) readCTE(m *costMeter, mask []bool) error {
-	for range r.count() {
-		if err := m.Step(); err != nil {
-			return err
+func (r relationBuffer) readCTE(m *costMeter, mask []bool) (int64, error) {
+	for left := r.count(); left > 0; {
+		n, err := m.chargeFixedRun(left, costs.CteScanRow)
+		if err != nil {
+			return 0, err
 		}
-		m.Charge(costs.CteScanRow)
+		left -= n
+	}
+	if r.native != nil {
+		// The reader also needs this size for the resident spool budget.
+		// Only a failed reservation needs the peak of the admitted prefix.
+		size := r.native.measure(mask, nil)
+		if !m.query.tryReserve(size) {
+			for i := range r.native.n {
+				if err := m.reserveQuery(r.native.sizeAt(i, mask)); err != nil {
+					return 0, err
+				}
+			}
+		}
+		return size, nil
 	}
 	if m.queryMemoryActive() {
-		for i := range r.count() {
-			if r.native != nil {
-				if err := m.reserveQuery(r.native.sizeAt(i, mask)); err != nil {
-					return err
-				}
-			} else if err := m.admitRowMasked(r.rows[i], mask); err != nil {
-				return err
+		for _, row := range r.rows {
+			if err := m.admitRowMasked(row, mask); err != nil {
+				return 0, err
 			}
 		}
 	}
-	return nil
+	return 0, nil
 }
 
 // A completed grouping or sort may also publish owned blocks. Its blocking
@@ -427,7 +437,7 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	if db.explainActual != nil || db.laneTools().relationsOff ||
 		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow && !directRowNumber(p) || p.distinctOn != 0 ||
 		p.whereContradiction() || !typedConsumerShape(p, m) ||
-		p.distinct && !directDistinct(p) || !m.canBatchCosts() && !db.meteredCTEAggregate(p, env) {
+		p.distinct && !directDistinct(p) || !m.canBatchCosts() && !db.meteredCTEReader(p, env) {
 		db.laneTools().typed.declinedShape++
 		return nil, nil
 	}
@@ -445,12 +455,11 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	return db.readTypedInput(p, 0, env, m)
 }
 
-// Only an already materialized input can replay a fold without repeating
-// its producer. Binding checks the operands and computed grouping keys.
-func (db *engine) meteredCTEAggregate(p *selectPlan, env *evalEnv) bool {
+// The producer has finished. A crossing can be resolved from the sealed
+// input without repeating its work. Binding still checks each operator.
+func (db *engine) meteredCTEReader(p *selectPlan, env *evalEnv) bool {
 	i := p.rels[0].cte
-	return i != nil && env.ctes.modes[*i] == cteMaterialize && p.isAgg &&
-		!p.hasWindow && !p.distinct && !directCountDistinct(p) && !db.laneTools().ceilingOff &&
+	return i != nil && env.ctes.modes[*i] == cteMaterialize && !db.laneTools().ceilingOff &&
 		discardSafe(p.filter) && !observesGroupAccount(p.filter) && residentGroupExpressions(p)
 }
 
@@ -511,7 +520,9 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		return nil, nil
 	}
 	if buf.native != nil {
-		if err := buf.readCTE(m, mask); err != nil {
+		var err error
+		r.retained, err = buf.readCTE(m, mask)
+		if err != nil {
 			return nil, err
 		}
 	} else {
@@ -525,8 +536,9 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		}
 		m.Charge(cost)
 		buf = result
+		r.retained = buf.native.measure(mask, nil)
 		if m.queryMemoryActive() {
-			m.releaseQuery(buf.native.measure(nil, nil) - buf.native.measure(mask, nil))
+			m.releaseQuery(buf.native.measure(nil, nil) - r.retained)
 		}
 	}
 	if r.branchBound != 0 {
@@ -543,9 +555,10 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		}
 		r.copyFilter = false
 	}
-	r.retained = r.source.measure(mask, r.selected)
-	if pushed != nil && m.queryMemoryActive() && r.count != r.source.n {
-		m.releaseQuery(r.source.measure(mask, nil) - r.retained)
+	if pushed != nil && r.count != r.source.n {
+		kept := r.source.measure(mask, r.selected)
+		m.releaseQuery(r.retained - kept)
+		r.retained = kept
 	}
 	db.laneTools().readers++
 	return r, nil
@@ -818,7 +831,8 @@ func (p *typedProjection) next(m *costMeter, dest *typedRelation) ([]Value, erro
 				// The cursor cannot rewind. Use the evaluator below if the
 				// projection could trip a guard, including the entry check
 				// on a bare column immediately after row_produced.
-				if m.canBatchCosts() || !m.pendingTrips(cost) {
+				// DISTINCT already evaluated its keys. Its output is an identity read.
+				if p.plan.distinct || m.canBatchCosts() || !m.pendingTrips(cost) {
 					m.Charge(cost)
 					if dest != nil {
 						return nil, p.retainOutput(dest, i, m)
@@ -870,13 +884,22 @@ func (p *typedProjection) release(m *costMeter) {
 
 func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) error {
 	defer p.release(m)
-	// A complete direct projection of owned blocks cannot trap or skip
-	// positions. Only row_produced remains when no per-row guard is active.
+	// A complete direct projection can share the source blocks. If any
+	// row could hit a guard or fail admission, let next find that row.
 	if p.order == nil && n == int64(p.source.n) && p.mixed == nil && projectsOnlyColumns(p.plan) &&
-		m.canBatchCosts() && m.cancel == nil && !m.queryMemoryActive() {
-		dest.appendDense(p.source, p.plan.projections)
-		m.Charge(n * costs.RowProduced)
-		return nil
+		m.cancel == nil && !m.pendingTrips(n*costs.RowProduced) {
+		var size int64
+		if m.queryMemoryActive() {
+			size = n * dest.rowBytes()
+			for _, e := range p.plan.projections {
+				size += p.columnPayload(e.index)
+			}
+		}
+		if m.query.tryReserve(size) {
+			dest.appendDense(p.source, p.plan.projections)
+			m.Charge(n * costs.RowProduced)
+			return nil
+		}
 	}
 	for range n {
 		if _, err := p.next(m, dest); err != nil {
@@ -1008,6 +1031,10 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 // The caller owns fresh accumulators and can discard them on a decline.
 // Only the fold is speculative. The CTE scan and WHERE have already run.
 func (r *typedReader) tryFold(accs []*acc, m *costMeter) (bool, error) {
+	// DISTINCT consumes the selection in place and handles its own guards.
+	if r.countKey != nil {
+		return true, r.foldDistinct(accs[0], nil, m)
+	}
 	if m.canBatchCosts() {
 		return true, r.fold(accs, m)
 	}
@@ -1031,9 +1058,6 @@ func (r *typedReader) replayFold(m *costMeter, mark meterMark, err error) error 
 }
 
 func (r *typedReader) fold(accs []*acc, m *costMeter) error {
-	if r.countKey != nil {
-		return r.foldDistinct(accs[0], nil, m)
-	}
 	reuse := sharedAggregates(r.plan.aggSpecs, r.roots, m, false)
 	for k := range r.source.blocks {
 		b := &r.source.blocks[k]
@@ -1192,21 +1216,7 @@ func (r *typedReader) each(fn func(storedRow) error) error {
 // A whole-group batch skips the row map's per-fold admission. Bound
 // every prefix using the entire selected payload for each text extremum
 // and ten base-10000 digits for a signed 64-bit input times a row count.
-func (r *typedReader) wholeFits(groups, seen *stateMap) bool {
-	if r.countKey != nil {
-		// The bounded set stores [ordinal, aggregate index, argument].
-		// Bound every insertion before changing the selection. A decline
-		// lets the ordinary fold spill at the exact first excess entry.
-		if !seen.measuring() {
-			return true
-		}
-		need := int64(r.count) * (memoryEntry + 3*memoryValue)
-		if t := &r.source.types[r.countKey.index]; t.Scalar.IsText() || t.DecSlot != 0 {
-			// All selected payload bytes bound the key without another scan.
-			need += r.retained - int64(r.count)*r.source.rowBytes()
-		}
-		return need <= int64(seen.budget)
-	}
+func (r *typedReader) wholeFits(groups *stateMap) bool {
 	if !groups.measuring() {
 		return true
 	}

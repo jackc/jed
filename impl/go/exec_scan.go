@@ -2438,7 +2438,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		switch env.ctes.modes[ci] {
 		case cteMaterialize:
 			buf := env.ctes.buffers[ci]
-			if err := buf.readCTE(meter, mask); err != nil {
+			if _, err := buf.readCTE(meter, mask); err != nil {
 				return nil, err
 			}
 			if buf.native != nil {

@@ -85,12 +85,12 @@ func TestLeafTypedWindowGuards(t *testing.T) {
 	tools.relationsOff = true
 	want, wcost := laneMeteredOutcome(s, sql)
 	tools.relationsOff = false
-	for _, limits := range [][2]int64{{0, 0}, {1 << 20, 0}, {0, wcost + 1}} {
+	for _, limits := range [][2]int64{{0, 0}, {1 << 20, 0}, {0, wcost + 1}, {1 << 20, wcost + 1}} {
 		s.setMaxQueryMemoryBytesRaw(limits[0])
 		s.setMaxCostRaw(limits[1])
 		tools.typed = executionPaths{}
 		got, cost := laneMeteredOutcome(s, sql)
-		if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || (tools.typed.rowNumber != 0) != (limits[1] == 0) {
+		if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || tools.typed.rowNumber != 1 {
 			t.Errorf("limits %v: %s (%d), want %s (%d), paths %+v", limits, got, cost, want, wcost, tools.typed)
 		}
 	}

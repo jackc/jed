@@ -164,10 +164,7 @@ func (src *typedRelation) orderPrefix(order []orderSlot, selected [][4]uint64, c
 	return src.orderPositions(order, selected, count, keep, m)
 }
 
-// An absent selection means the entire dense relation, as at a set
-// operation. The heap and full sort share the same stable comparator.
-func (src *typedRelation) orderPositions(order []orderSlot, selected [][4]uint64, count, keep int, m *costMeter) ([]int, error) {
-	compare := src.positionCompare(order)
+func (src *typedRelation) chargedOrder(order []orderSlot) []orderSlot {
 	// Only text and decimal keys can owe a payload charge. Skip the
 	// per-row walk entirely for fixed-size keys and omit trailing
 	// tie breakers without changing the charge order of earlier keys.
@@ -178,6 +175,14 @@ func (src *typedRelation) orderPositions(order []orderSlot, selected [][4]uint64
 			charged = order[:j+1]
 		}
 	}
+	return charged
+}
+
+// An absent selection means the entire dense relation, as at a set
+// operation. The heap and full sort share the same stable comparator.
+func (src *typedRelation) orderPositions(order []orderSlot, selected [][4]uint64, count, keep int, m *costMeter) ([]int, error) {
+	compare := src.positionCompare(order)
+	charged := src.chargedOrder(order)
 	if keep == 0 && len(charged) == 0 {
 		return nil, nil
 	}
@@ -194,11 +199,8 @@ func (src *typedRelation) orderPositions(order []orderSlot, selected [][4]uint64
 				pos := k*typedBatchRows + j*64 + bits.TrailingZeros64(live)
 				for _, key := range charged {
 					c, i := src.slot(pos, key.idx)
-					if size := c.payloadBytes(i); size > 0 {
-						m.Charge(costs.SortKey * size)
-						if err := m.Guard(); err != nil {
-							return nil, err
-						}
+					if err := m.chargeKey(costs.SortKey * c.payloadBytes(i)); err != nil {
+						return nil, err
 					}
 				}
 				if keep == count {

@@ -706,7 +706,7 @@ WINDOW_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
 WINDOW_SHARE_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                       query.order_by query.window query.window_ranking query.window_offset
                       query.window_aggregate query.window_named query.window_base_extend
-                      query.cte query.limit query.offset query.order_by_keys query.distinct types.i32 resource.query_memory].freeze
+                      query.cte query.limit query.offset query.order_by_keys query.distinct types.i32 resource.query_memory resource.cost_limit].freeze
 GIN_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan dml.insert
              dml.insert_multi_row query.select query.order_by types.i32 types.array
              func.array_containment].freeze
@@ -6489,6 +6489,7 @@ def gen_window_share(seed)
     # window key. The bounded generated values make adding zero exact.
     if kind == :same
       ["v", "v+0"].each do |key|
+        out << "# max_cost: 1000000"
         out << "# max_query_memory_bytes: 1000000"
         q(out, "II", "#{cte} SELECT id,row_number() OVER (ORDER BY #{key},id) FROM c ORDER BY v,id LIMIT 5 OFFSET 2", expected)
       end
@@ -7475,7 +7476,7 @@ def gen_leaf_relation(seed)
              query.subquery_quantified query.subquery_array func.array_quantified types.array expr.comparison_value
              query.aggregates query.aggregate_filter func.abs expr.case null.three_valued cast.explicit types.i64
              query.group_by query.order_by query.order_by_keys query.order_by_expr query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
-  out, rows, str = seed_leaf_projections(seed, "typed results across operator boundaries", extra + %w[expr.text_concat resource.query_memory])
+  out, rows, str = seed_leaf_projections(seed, "typed results across operator boundaries", extra + %w[expr.text_concat resource.query_memory resource.cost_limit])
   # Two readers, different selection bitmaps and repeated text output.
   # Compare stored spans with results copied from expression scratch.
   tags = rows.filter_map { |id, _, tag, _| tag if id >= 37 }
@@ -7483,6 +7484,16 @@ def gen_leaf_relation(seed)
   ["s", "s||''"].each do |expr|
     sql = "WITH c AS MATERIALIZED (SELECT #{expr} AS a,#{expr} AS b FROM t WHERE id>=37) " \
           "SELECT (SELECT count(*) FROM c WHERE a='東京'),(SELECT count(*) FROM c WHERE b<'東'),(SELECT count(b) FROM c)"
+    q(out, "III", sql, expected)
+  end
+  # Repeating a text slot in a dense projection owes both payloads, even
+  # if the next materialized reader can share the underlying blocks.
+  ["s", "s||''"].each do |expr|
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 1000000"
+    sql = "WITH d AS MATERIALIZED (SELECT id,s FROM t WHERE id>=37), " \
+          "c AS MATERIALIZED (SELECT s AS a,#{expr} AS b FROM d) " \
+          "SELECT count(*) FILTER (WHERE a='東京'),count(*) FILTER (WHERE b<'東'),count(b) FROM c"
     q(out, "III", sql, expected)
   end
   # Split a repeated projection inside a block. The second arm writes
@@ -7610,10 +7621,13 @@ def gen_leaf_relation(seed)
     # sources with a computed argument that requires the ordinary fold.
     # Meter the same set as an aggregate and as a projected, sorted
     # relation. The outer COUNT(column) excludes the retained NULL.
+    out << "# max_cost: 1000000"
     out << "# max_query_memory_bytes: 1000000"
     q(out, "I", "#{with} SELECT count(DISTINCT #{col}) FROM c WHERE id>=253", [expected.last])
+    out << "# max_cost: 1000000"
     out << "# max_query_memory_bytes: 1000000"
     q(out, "I", "#{with} SELECT count(#{col}) FROM (SELECT DISTINCT #{col} FROM c WHERE id>=253 ORDER BY #{col}) d", [expected.last])
+    out << "# max_cost: 1000000"
     out << "# max_query_memory_bytes: 1000000"
     q(out, "I", "SELECT count(DISTINCT #{expr}) FROM t WHERE id>=253", [expected.last])
     q(out, "I", "#{with} SELECT count(DISTINCT #{col}) FROM c WHERE id>=253", [expected.last])

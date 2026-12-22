@@ -622,6 +622,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [materialized CTE aggregates](spec/design/go-typed-execution.md#materialized-cte-aggregates-under-cost-ceilings)
     retain typed filtering, accumulation and group ordering under
     statement and lifetime cost ceilings, including with a memory limit.
+    [Materialized CTE readers](spec/design/go-typed-execution.md#accounting-for-readers-of-materialized-ctes)
+    also keep direct DISTINCT, COUNT(DISTINCT) and ROW_NUMBER typed
+    with both limits active. Use this setting as the performance baseline.
 
 ---
 

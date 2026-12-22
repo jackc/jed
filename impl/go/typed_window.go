@@ -63,7 +63,9 @@ func (r *typedReader) windowPartitions(keys []int, charge *stateCharge, m *costM
 				part := 0
 				if index != nil {
 					payload := tuple.encodeBatch(i)
-					m.Charge(costs.HashKey * payload)
+					if err := tuple.chargeHash(m, i, payload); err != nil {
+						return nil, err
+					}
 					var ok bool
 					part, ok = index[string(tuple.scratch)]
 					if !ok {
@@ -82,6 +84,33 @@ func (r *typedReader) windowPartitions(keys []int, charge *stateCharge, m *costM
 	return partitions, nil
 }
 
+// The window receives keys in source order, before sorting partitions.
+// Save the charge for a matching final order. On a crossing that order
+// walks the keys again to stop at the exact component.
+func (r *typedReader) chargeWindowOrder(order []orderSlot, m *costMeter) (int64, error) {
+	keys := r.source.chargedOrder(order)
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	var total int64
+	for k, sel := range r.selected {
+		b := &r.source.blocks[k]
+		for j, w := range sel {
+			for live := bits.Reverse64(w); live != 0; live &= live - 1 {
+				i := j*64 + bits.TrailingZeros64(live)
+				for _, key := range keys {
+					units := costs.SortKey * b.columns[key.idx].payloadBytes(i)
+					if err := m.chargeKey(units); err != nil {
+						return 0, err
+					}
+					total += units
+				}
+			}
+		}
+	}
+	return total, nil
+}
+
 func (r *typedReader) rowNumber(m *costMeter) (emitter, error) {
 	paths := &r.env.exec.laneTools().typed
 	paths.rowNumber++
@@ -92,13 +121,10 @@ func (r *typedReader) rowNumber(m *costMeter) (emitter, error) {
 	if err != nil {
 		return emitter{}, err
 	}
-	// Batch payload charges only without ceilings. The same positions
-	// contribute again if the final ORDER BY reuses the permutation.
-	var keyCost int64
-	for _, key := range spec.order {
-		keyCost += costs.SortKey * r.columnPayload(key.idx)
+	keyCost, err := r.chargeWindowOrder(spec.order, m)
+	if err != nil {
+		return emitter{}, err
 	}
-	m.Charge(keyCost)
 	// WHERE and partitioning see the original input width. A second
 	// reader of the CTE must never see this private result column.
 	r.source = r.source.withRowNumbers()
@@ -108,13 +134,16 @@ func (r *typedReader) rowNumber(m *costMeter) (emitter, error) {
 		if len(spec.order) > 0 {
 			r.source.sortPositions(part, spec.order, compare)
 		}
-		for i, pos := range part {
-			if err := m.Step(); err != nil {
+		for start := 0; start < len(part); {
+			n, err := m.chargeFixedRun(len(part)-start, costs.WindowResult)
+			if err != nil {
 				return emitter{}, err
 			}
-			m.Charge(costs.WindowResult)
-			c, j := r.source.slot(pos, result)
-			c.i64[j] = int64(i) + 1
+			for i, pos := range part[start : start+n] {
+				c, j := r.source.slot(pos, result)
+				c.i64[j] = int64(start+i) + 1
+			}
+			start += n
 		}
 	}
 	// As in applyWindowStage, admit results after computing every row,
@@ -135,7 +164,13 @@ func (r *typedReader) rowNumber(m *costMeter) (emitter, error) {
 	}
 	if len(spec.partition) == 0 && slices.Equal(spec.order, r.plan.order) {
 		paths.reusedWindowOrder++
-		m.Charge(keyCost)
+		if keyCost > 0 && m.pendingTrips(keyCost) {
+			if _, err := r.chargeWindowOrder(spec.order, m); err != nil {
+				return emitter{}, err
+			}
+		} else {
+			m.Charge(keyCost)
+		}
 		return r.positionWindow(parts[0]), nil
 	}
 	return r.ordered(m)

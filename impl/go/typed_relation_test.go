@@ -643,7 +643,13 @@ func TestLeafTypedCTECeiling(t *testing.T) {
 		total := cte + "SELECT count(*),sum(v*2),min(tag),max(tag) FROM c WHERE k>11 AND v IS NOT NULL"
 		for _, mem := range []int64{0, 1 << 24} {
 			s.setMaxQueryMemoryBytesRaw(mem)
-			for _, sql := range []string{group, total} {
+			for _, sql := range []string{
+				group, total,
+				cte + "SELECT DISTINCT tag,k,tag FROM c WHERE v>0 ORDER BY tag,k LIMIT 5",
+				cte + "SELECT count(DISTINCT tag) FROM c WHERE v>0",
+				cte + "SELECT id,row_number() OVER (ORDER BY tag,id) FROM c ORDER BY tag,id LIMIT 5",
+				cte + "SELECT id,v+1 FROM c WHERE v>0 ORDER BY tag,k LIMIT 5",
+			} {
 				top := laneRowPathSpend(s, sql)
 				s.setMaxCostRaw(top + 1)
 				s.setLifetimeMaxCostRaw(s.LifetimeCost() + top + 1)
@@ -679,24 +685,69 @@ func TestLeafTypedCTECeiling(t *testing.T) {
 func TestLeafTypedCTEPrefix(t *testing.T) {
 	for _, file := range []string{"", "cte-prefix.jed"} {
 		s := laneSession(t, file, []string{
-			"CREATE TABLE t(id i32 PRIMARY KEY,k i32,v i32)",
-			"INSERT INTO t SELECT g,g%3,g-6 FROM generate_series(1,11) g",
+			"CREATE TABLE t(id i32 PRIMARY KEY,k i32,v i32,tag text)",
+			"INSERT INTO t SELECT g,g%3,g-6,CASE WHEN g%4=0 THEN NULL WHEN g%2=0 THEN '東京' ELSE 'a' END FROM generate_series(1,11) g",
 		})
 		run := blockingMemoryRun(t, s, file != "")
 		const high = 1 << 22
 		for _, tail := range []string{
+			"SELECT k,v+1 FROM c WHERE v>0 ORDER BY tag,k LIMIT 3",
+			"SELECT k,tag||'x',abs(v) FROM c ORDER BY tag,k LIMIT 3",
+			"SELECT count(*) FROM (SELECT tag,k,tag FROM c) d",
+			"SELECT DISTINCT tag,k,tag FROM c ORDER BY tag,k LIMIT 3 OFFSET 1",
+			"SELECT DISTINCT k FROM c",
+			"SELECT count(DISTINCT tag) FROM c",
+			"SELECT count(DISTINCT k) FROM c WHERE v>0",
+			"SELECT v,row_number() OVER (ORDER BY tag,tag,v) FROM c ORDER BY tag,tag,v LIMIT 4",
+			"SELECT v,row_number() OVER (PARTITION BY tag,tag ORDER BY tag,v) FROM c ORDER BY v",
 			"SELECT count(*),sum(v) FROM c WHERE v>0",
 			"SELECT count(*) FROM c WHERE v< -100",
 			"SELECT k,count(*),sum(v*2) FROM c WHERE v>0 GROUP BY k HAVING sum(v)>0 ORDER BY sum(v),k",
 			"SELECT k,count(*),sum(1/v) FROM c GROUP BY k ORDER BY k",
 		} {
-			sql := "WITH c AS MATERIALIZED (SELECT k,v FROM t) " + tail
+			sql := "WITH c AS MATERIALIZED (SELECT k,v,tag FROM t) " + tail
 			base := run(sql, true, high, 0)
 			for limit := int64(1); limit <= base.cost+1; limit++ {
 				want := run(sql, true, high, limit)
 				got := run(sql, false, high, limit)
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("%s %s at %d: got %+v want %+v", file, sql, limit, got, want)
+				}
+			}
+		}
+	}
+}
+
+// A logical scan and the ROW_NUMBER result loop both guard before charging.
+// Check the cancellation phase too, including the first poll after a wrap.
+func TestLeafTypedCTEFixedRuns(t *testing.T) {
+	cancel := make(chan struct{})
+	closed := make(chan struct{})
+	close(closed)
+	for _, ch := range []<-chan struct{}{nil, cancel, closed} {
+		for _, limit := range []int64{0, 1, 7, 512, 513, 1026} {
+			for _, phase := range []uint8{0, 1, 253, 255} {
+				got := costMeter{Limit: limit, cancel: ch, cancelSteps: phase}
+				want := got
+				for left := 513; left > 0; {
+					n, err := got.chargeFixedRun(left, 2)
+					if n > left || n <= 0 && err == nil {
+						t.Fatalf("invalid run length %d for %d steps", n, left)
+					}
+					var expected error
+					for range max(1, n) {
+						if expected = want.Step(); expected != nil {
+							break
+						}
+						want.Charge(2)
+					}
+					if !reflect.DeepEqual(err, expected) || got.Accrued != want.Accrued || got.cancelSteps != want.cancelSteps {
+						t.Fatalf("limit %d, phase %d, left %d: got %d/%d %v, want %d/%d %v", limit, phase, left, got.Accrued, got.cancelSteps, err, want.Accrued, want.cancelSteps, expected)
+					}
+					if err != nil {
+						break
+					}
+					left -= n
 				}
 			}
 		}

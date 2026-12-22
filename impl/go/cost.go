@@ -265,6 +265,22 @@ func (m *costMeter) chargeStepsBeforeCheckpoint(n int, totalUnits int64) {
 	}
 }
 
+// chargeFixedRun pays for a nonempty prefix of identical Step-then-Charge
+// operations. No work in the returned prefix may fail or observe the meter.
+// Execute a boundary step alone: it may cross a ceiling that is checked
+// only on the next step, or poll cancellation before the charge.
+func (m *costMeter) chargeFixedRun(left int, units int64) (int, error) {
+	if n := m.stepsBeforeCheckpoint(left, units); n > 0 {
+		m.chargeStepsBeforeCheckpoint(n, int64(n)*units)
+		return n, nil
+	}
+	if err := m.Step(); err != nil {
+		return 0, err
+	}
+	m.Charge(units)
+	return 1, nil
+}
+
 // PollStep samples work that has no deterministic cost guard at this point.
 func (m *costMeter) PollStep() error {
 	if m.cancel != nil {
