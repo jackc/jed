@@ -4769,3 +4769,62 @@ Charge those keys together when the remaining budget covers them.
 At a crossing, stop on the exact key and account for only the complete
 rows admitted to the sorter. Direct output still owes the projection
 entry check on each cursor pull.
+
+### Measurements for resident hash joins with both limits
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-22/joincost.tsv)
+compare c907136b4 with d04216aaa on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process ran three warmups and ten measured executions
+per prepared file-backed query with complete cursor drain. Both builds
+used a one billion unit statement ceiling and a one billion byte query
+memory limit for the primary comparison. Times are medians in milliseconds.
+The last column compares both limits with unlimited execution on the new
+build. Ratios use unrounded medians.
+
+| Query | Both before | Both after | Speedup | Unlimited after | Overhead of both |
+|---|---:|---:|---:|---:|---:|
+| Base tables, COUNT | 13.729 | 3.368 | 4.08× | 3.194 | 5.4% |
+| Pushed predicate | 8.060 | 2.622 | 3.07× | 2.467 | 6.3% |
+| One materialized CTE | 13.410 | 3.372 | 3.98× | 3.062 | 10.1% |
+| Two materialized CTEs | 14.008 | 3.338 | 4.20× | 3.098 | 7.7% |
+| LEFT with a residual predicate | 9.055 | 2.974 | 3.04× | 2.723 | 9.2% |
+| Decimal keys from CTEs | 11.002 | 3.926 | 2.80× | 3.352 | 17.1% |
+| SUM over matches | 13.587 | 3.451 | 3.94× | 3.296 | 4.7% |
+| Group and order matches | 15.545 | 3.554 | 4.37× | 3.326 | 6.9% |
+| Ordered top ten | 17.751 | 3.687 | 4.82× | 3.546 | 4.0% |
+| Full ordered result | 25.157 | 13.147 | 1.91× | 12.856 | 2.3% |
+| Ordered with a residual predicate | 21.876 | 5.362 | 4.08× | 4.983 | 7.6% |
+| Ordered LEFT with NULLs first | 15.391 | 3.924 | 3.92× | 3.773 | 4.0% |
+| Ordered CTE with text keys | 28.436 | 6.036 | 4.71× | 5.669 | 6.5% |
+
+All 13 joins improved in all six pairs with both limits. The unweighted
+median time ratio against unlimited execution fell from 4.18× to 1.065×.
+On the new build, median overhead was 2.1% for cost alone, 4.3% for
+memory alone and 6.5% for both. The largest gap was the decimal query.
+Memory alone took 3.870 ms, close to the 3.926 ms with both limits.
+Investigate the memory measurements before changing CPU checkpoints
+for that case. The separate numeric sum control took 0.308 ms before
+and 0.306 ms after with both limits. All 336 paired comparisons matched
+checksums. The benchmark binary's text section grew by 2,432 bytes.
+
+The [counter run](../../bench/go-row-materialization/results/2026-12-22/joincost-trace.tsv)
+checks identical costs across settings, resident execution for every
+join, and retention of match positions for the five ordered variants.
+Compared with the [previous review](../../bench/go-row-materialization/results/2026-12-22/review/trace.tsv),
+the ordered top ten with both limits still charges 460,025 units.
+Calls to Charge fell from 200,012 to 40,098 and row-spool pushes from
+230,000 to zero. Allocations fell from 36.67 to 5.65 MB per execution.
+The COUNT query charges 500,016 units, makes 40,246 calls to Charge
+and consumes all 40,000 matches in batches. The trace counts calls
+to guardLimits and headroom separately. Neither count measures CPU
+time. Counters that stay zero throughout are omitted.
+
+The measurements support retaining the current shared checkpoints for
+these joins. If another operator needs a coarser schedule, first bound
+the maximum work between checks, including variable-size inputs and
+fan-out. Specify the crossing, error precedence and session charge in
+[cost.md](cost.md) and test all three cores together. For cheap fixed
+work the executor can already settle a whole run with one budget check.
+
+Run `mise run experiment:go-executor-audit review-limits-joins-trace`
+followed by `mise run experiment:go-executor-audit review-limits-joins`.

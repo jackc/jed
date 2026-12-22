@@ -20,7 +20,17 @@ sources = {
 }
 baseline = "09a4a6700a791f22077b6c3715153bb15589340d"
 readers = MODE.start_with?("review-limits-readers")
-if readers
+joins = MODE.start_with?("review-limits-joins")
+if joins
+  baseline = "c907136b42a4d92e87414bbdfa28dc57ddd8893a"
+  sources = sources.slice("hash", "join", "sum").merge(
+    "pushed" => "pushed", "one" => "cte_join", "two" => "cte_pair",
+    "left" => "control_join_left", "decimal" => "control_djoin_cte",
+    "total" => "join_sum", "group" => "join_group", "full" => "control_join_full",
+    "residual" => "control_join_residual", "nulls" => "control_join_nulls", "text" => "control_join_cte_order"
+  )
+  names = sources.values + %w[limited_cost limited_memory]
+elsif readers
   baseline = "04ce8743e06e03c2a777c41e8302ebf606ef1b2a"
   sources = sources.slice("distinct", "window", "sum").merge(
     "text" => "control_count_distinct_text", "order" => "control_distinct_order",
@@ -72,6 +82,7 @@ iterations(%w[control_update], 100, 1600)
 iterations(%w[small_point typed_operand expr_operand stage mixed_stage] +
   groups.values_at("numeric", "audit_rank", "audit_dedup_count").compact.flatten, 3, 25)
 iterations(names, 5, 40) if readers
+iterations(names, 3, 10) if joins
 if MODE.end_with?("-trace")
   unpack(HEAD_REV, "impl/go")
   names = groups.values.flatten
@@ -93,6 +104,13 @@ if MODE.end_with?("-trace")
     "spillhost" => {"osSpillHost) create" => "spill_files"},
     "cost" => {"costMeter) Charge" => "charges"}
   )
+  if joins
+    probes("cost" => {"costMeter) guardLimits" => "limit_guards", "costMeter) headroom" => "headroom"},
+           "typed_join_order" => {"rowSpool) orderedPairs" => "ordered_pairs"})
+    edit("impl/go/typed_join.go") do |s|
+      insert(s, /db\.laneTools\(\)\.typed\.joined\+\+/, 'AuditCounts["joined"]++')
+    end
+  end
   edit("bench/go/cmd/bench-jed/main.go") do |s|
     s + "\nfunc (e *engine) AuditCost() int64 { return e.sess.LifetimeCost() }\n"
   end
@@ -104,6 +122,17 @@ if MODE.end_with?("-trace")
   counts = names.to_h { |name| [name, JSON.parse(File.read(File.join(OUT, "#{name}.json")))] }
   groups.each_value do |variants|
     abort "cost mismatch for #{variants}" unless variants.map { |n| counts[n].fetch("cost") }.uniq.one?
+  end
+  if joins
+    sources.except("sum").each do |suffix, source|
+      groups.fetch(source).each do |name|
+        row = counts.fetch(name)
+        abort "resident join declined for #{name}" unless row["joined"] == 1
+        if %w[join full residual nulls text].include?(suffix)
+          abort "ordered positions declined for #{name}" unless row["ordered_pairs"] == 1
+        end
+      end
+    end
   end
   if readers
     # A high finite budget must exercise the same typed readers. Check

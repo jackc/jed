@@ -95,6 +95,14 @@ to check costs, typed operators and row expansions across all four
 settings. Then run `mise run experiment:go-executor-audit review-limits-readers`
 for six alternating pairs. Use the `both_` cases as the primary comparison.
 
+For [resident hash joins under both limits](../../spec/design/go-typed-execution.md#measurements-for-resident-hash-joins-with-both-limits),
+run `mise run experiment:go-executor-audit review-limits-joins-trace`
+to check costs, resident joins and ordering by match position. Then run
+`mise run experiment:go-executor-audit review-limits-joins` for six
+paired measurements of 13 joins and a separate numeric sum control.
+Use the `both_` cases as the primary comparison. In these two modes
+the `group` suffix denotes `join_group`.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached
