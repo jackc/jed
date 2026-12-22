@@ -618,6 +618,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     covers direct SELECT DISTINCT and COUNT(DISTINCT) keys under these limits.
     [ROW_NUMBER](spec/design/go-typed-execution.md#row_number-with-a-live-query-memory-account)
     keeps owned inputs typed through partitioning and final ordering.
+    The [combined limits review](bench/go-row-materialization/results/2026-12-22/review/report.md)
+    recommends investigating materialized CTE readers under statement
+    cost ceilings, starting with grouped results and ordered LIMIT.
 
 ---
 

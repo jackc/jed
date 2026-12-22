@@ -1,0 +1,142 @@
+# frozen_string_literal: true
+
+# Repeat the December 21 session review and exercise both limits together.
+names = %w[
+  pk_point_tiny point_lookup_pk_miss control_update full_scan_operand_product
+  full_scan_relation_chain full_scan_chainpipe_group full_scan_chainpipe_materialized
+  full_scan_relation_shared full_scan_textmm_chain full_scan_relation_correlated
+  numeric limited_cost limited_memory spill stage mixed_stage expr_operand typed_operand
+  audit_rank audit_dedup_count audit_in_repeat control_distinct_computed key_groups
+  top_groups union base_join pushed join_rows join_group join_sum control_djoin_cross
+  small_point small_expr groups_ten groups_unordered full_scan_group_hash_many
+  control_counts_scan control_iavg_scan control_reuse_three control_textpred_computed
+  control_utfcheck_shared control_keyagg_group control_textwin_pair control_ordinal_text
+  control_gorder_cte
+]
+sources = {
+  "chain" => "full_scan_relation_chain", "join" => "join_rows", "group" => "groups_ten",
+  "avg" => "control_reuse_three", "window" => "audit_rank", "distinct" => "audit_dedup_count",
+  "hash" => "base_join", "cte" => "control_gorder_cte", "sum" => "numeric"
+}
+groups = {}
+edit("bench/corpus/benchmarks.toml") do |s|
+  blocks = s.split(/(?=^\[\[bench\]\]$)/).to_h { |b| [b[/^name = "([^"]+)"/, 1], b] }
+  sources.each do |suffix, source|
+    variants = groups[source] = [source]
+    %w[cost mem both].each do |setting|
+      if suffix == "sum" && setting != "both"
+        variants << (setting == "cost" ? "limited_cost" : "limited_memory")
+        next
+      end
+      name = "#{setting}_#{suffix}"
+      names << name
+      variants << name
+      s << "\n" << blocks.fetch(source).sub(%(name = "#{source}"), %(name = "#{name}"))
+    end
+  end
+  s
+end
+edit("bench/go/cmd/bench-jed/main.go") do |s|
+  insert(s, /switch name \{\s*case "limited_cost"/, <<~GO)
+    if len(name) >= 5 && name[:5] == "both_" {
+      if err := e.sess.SetMaxCost(1000000000); err != nil { return err }
+      return e.sess.SetMaxQueryMemoryBytes(1000000000)
+    }
+    if len(name) >= 5 && name[:5] == "cost_" { return e.sess.SetMaxCost(1000000000) }
+    if len(name) >= 4 && name[:4] == "mem_" { return e.sess.SetMaxQueryMemoryBytes(1000000000) }
+  GO
+end
+iterations(names, 2, 7)
+iterations(%w[pk_point_tiny point_lookup_pk_miss], 500, 30_000)
+iterations(%w[control_update], 100, 1600)
+iterations(%w[small_point typed_operand expr_operand stage mixed_stage] +
+  groups.values_at("numeric", "audit_rank", "audit_dedup_count").flatten, 3, 25)
+if MODE == "review-limits-trace"
+  unpack(HEAD_REV, "impl/go")
+  names = groups.values.flatten + %w[stage mixed_stage join_sum small_point small_expr control_distinct_computed]
+  iterations(names, 2, 1)
+  build("plain")
+  expected = bench("plain", "plain", names)
+  require_relative "audit_probes"
+  probes(
+    "typed_relation" => {"typedBlock) row" => "block_rows", "typedReader) reduceBatch" => ["batch_rows", "n"]},
+    "typed_expr" => {"batchColumn) value" => "to_value"},
+    "typed_group_result" => {"groupFold) writeDense" => "typed_groups"},
+    "typed_join" => {"typedMatches) emit" => ["matches", "len(hits)"]},
+    "typed_window" => {"typedReader) rowNumber" => "typed_windows"},
+    "typed_distinct" => {"typedReader) deduplicate" => "typed_dedup"},
+    "aggregate" => {"acc) fold" => "row_folds"},
+    "pipeline_aggregate" => {"foldPipelineRow" => "pipeline_rows"},
+    "blocking_spill" => {"rowSpool) push" => "spool_rows"},
+    "spillhost" => {"osSpillHost) create" => "spill_files"},
+    "cost" => {"costMeter) Charge" => "charges"}
+  )
+  edit("bench/go/cmd/bench-jed/main.go") do |s|
+    s + "\nfunc (e *engine) AuditCost() int64 { return e.sess.LifetimeCost() }\n"
+  end
+  edit("bench/go/internal/bench/runner.go") do |s|
+    insert(s, /measure := os.Getenv/, "meter := eng.(interface{ AuditCost() int64 }); startCost := meter.AuditCost()")
+    insert(s, /\/\/ Write kinds: the checksum/, 'jed.AuditCounts["cost"] = int(meter.AuditCost()-startCost)')
+  end
+  trace(names, expected, per_query: true)
+  counts = names.to_h { |name| [name, JSON.parse(File.read(File.join(OUT, "#{name}.json")))] }
+  groups.each_value do |variants|
+    abort "cost mismatch for #{variants}" unless variants.map { |n| counts[n].fetch("cost") }.uniq.one?
+  end
+  keys = counts.values.flat_map(&:keys).uniq.sort
+  File.open(File.join(OUT, "trace.tsv"), "w") do |f|
+    f.puts (["case"] + keys).join("\t")
+    counts.each { |name, row| f.puts ([name] + keys.map { |k| row.fetch(k, 0) }).join("\t") }
+  end
+  return
+end
+if MODE == "review-limits-profile"
+  unpack(HEAD_REV, "impl/go")
+  require_relative "audit_pprof"
+  edit("bench/go/internal/bench/runner.go") do |s|
+    s.sub!("runtime.MemProfileRate = 1", "runtime.MemProfileRate = 8192") or abort "sample rate"
+    s.sub!('if strings.Contains(filter, ",")', 'if filter != ""') or abort "filter"
+    s
+  end
+  build("profile")
+  {"both_cte" => 45, "mem_cte" => 600, "both_join" => 120, "mem_join" => 500,
+   "cost_chain" => 300, "mem_avg" => 175, "control_reuse_three" => 440,
+   "mixed_stage" => 3000, "control_distinct_computed" => 550, "full_scan_textmm_chain" => 300,
+   "join_sum" => 580, "small_expr" => 900}.each do |name, count|
+    iterations([name], 3, count)
+    profile("profile", name, "cpu")
+    iterations([name], 3, 12)
+    profile("profile", name, "mem")
+  end
+  return
+end
+if MODE == "review-limits-check"
+  names = %w[full_scan_relation_correlated key_groups union full_scan_operand_product
+             control_textwin_pair control_utfcheck_shared groups_ten control_djoin_cross
+             pk_point_tiny point_lookup_pk_miss control_update]
+  iterations(names, 8, 80)
+  iterations(%w[pk_point_tiny point_lookup_pk_miss], 1000, 100_000)
+  iterations(%w[control_update], 100, 3000)
+  iterations(%w[union full_scan_operand_product], 24, 600)
+  groups.clear
+end
+
+unpack("09a4a6700a791f22077b6c3715153bb15589340d", "impl/go")
+build("before")
+File.rename(File.join(WORK, "impl/go"), File.join(WORK, "baseline-go"))
+unpack(HEAD_REV, "impl/go")
+build("after")
+
+expected = nil
+6.times do |i|
+  labels = i.even? ? %w[before after] : %w[after before]
+  labels.each do |label|
+    results = bench(label, "#{label}-#{i}", names)
+    expected ||= results
+    abort "results changed" unless results == expected
+    groups.each_value do |variants|
+      abort "limit mismatch for #{variants}" unless results.values_at(*variants).uniq.one?
+    end
+  end
+  Tasks.sh("mise", "run", "bench:diff", File.join(OUT, "after-#{i}"), File.join(OUT, "before-#{i}"))
+end

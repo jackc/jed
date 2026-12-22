@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #MISE description="Replay the pinned Go executor transition study in a private build directory"
-#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining, remaining-profile, review, review-check, review-profile, review-joins, review-joins-check, review-joins-focus, review-joins-profile, groupcost, groupcost-decimal, groupcost-decimal-check, groupcost-extrema, groupcost-extrema-check, groupcost-memory, groupcost-output, groupcost-output-check, groupcost-cte, groupcost-join, groupcost-join-check, groupcost-distinct, memory-distinct-trace, groupcost-window, memory-window-trace, memory-join-trace, memory-decimal-trace, memory-output-trace, memory-cte-trace, memory, memory-trace, memory-focus or memory-profile"
+#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining, remaining-profile, review, review-check, review-profile, review-joins, review-joins-check, review-joins-focus, review-joins-profile, review-limits, review-limits-profile, review-limits-trace, review-limits-check, groupcost, groupcost-decimal, groupcost-decimal-check, groupcost-extrema, groupcost-extrema-check, groupcost-memory, groupcost-output, groupcost-output-check, groupcost-cte, groupcost-join, groupcost-join-check, groupcost-distinct, memory-distinct-trace, groupcost-window, memory-window-trace, memory-join-trace, memory-decimal-trace, memory-output-trace, memory-cte-trace, memory, memory-trace, memory-focus or memory-profile"
 
 require_relative "../../scripts/lib/tasks"
 require "json"
@@ -10,15 +10,18 @@ require "tmpdir"
 # The runner, corpus, and probe sites are pinned together. Never edit the working core.
 MODE = ARGV.first || ENV["usage_mode"] || "trace"
 modes = %w[trace compare profile remaining remaining-profile review review-check review-profile
-           review-joins review-joins-check review-joins-focus review-joins-profile groupcost groupcost-decimal groupcost-decimal-check
+           review-joins review-joins-check review-joins-focus review-joins-profile review-limits review-limits-profile review-limits-trace review-limits-check
+           groupcost groupcost-decimal groupcost-decimal-check
            groupcost-extrema groupcost-extrema-check groupcost-memory groupcost-output groupcost-output-check
            groupcost-cte groupcost-join groupcost-join-check groupcost-distinct memory-distinct-trace
            groupcost-window memory-window-trace
            memory-join-trace memory-decimal-trace memory-output-trace memory-cte-trace memory memory-trace memory-focus memory-profile]
 abort "expected one of #{modes.join(', ')}" unless modes.include?(MODE)
-POST_JOIN = MODE.start_with?("review-joins")
+POST_JOIN = MODE.start_with?("review-joins", "review-limits")
 REVIEW_REV = "17b16c0c691c74b7c2152ab48692921a083bdf79"
-HEAD_REV = if %w[groupcost-window memory-window-trace].include?(MODE)
+HEAD_REV = if MODE.start_with?("review-limits")
+  "caf18c32ca1022c5ef04d3be48d2cb69a1b849b2"
+elsif %w[groupcost-window memory-window-trace].include?(MODE)
   "5369465e6a87655dc3834b48de866c025ae9033c"
 elsif %w[groupcost-distinct memory-distinct-trace].include?(MODE)
   "9a618d224c2219a2b9ea78a9c4408b04a0fcba3e"

@@ -101,6 +101,11 @@ iterations(%w[audit_in_hit audit_any_hit audit_any_null audit_in_null audit_in_r
   audit_dedup_count audit_distinct_count audit_group_count audit_rank audit_top audit_partition
   audit_rank_owned audit_rank_pk control_key_pair control_key_float control_key_wide control_key_text], 5, 60)
 
+if MODE.start_with?("review-limits")
+  require_relative "audit_limits"
+  return
+end
+
 if MODE.end_with?("-profile")
   unpack(HEAD_REV, "impl/go")
   require_relative "audit_pprof"
