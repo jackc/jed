@@ -18,6 +18,16 @@ sources = {
   "avg" => "control_reuse_three", "window" => "audit_rank", "distinct" => "audit_dedup_count",
   "hash" => "base_join", "cte" => "control_gorder_cte", "sum" => "numeric"
 }
+baseline = "09a4a6700a791f22077b6c3715153bb15589340d"
+if MODE.start_with?("review-limits-cte")
+  baseline = "af0f303ff40b3fee40850a58995634fe99adac2e"
+  sources = sources.slice("cte", "sum", "group").merge(
+    "having" => "control_ghaving_cte", "keys" => "control_gkeys_cte",
+    "text" => "control_gtext_cte", "decimal" => "control_totals_cte",
+    "filter" => "control_textscratch_cte"
+  )
+  names = sources.values + %w[limited_cost limited_memory]
+end
 groups = {}
 edit("bench/corpus/benchmarks.toml") do |s|
   blocks = s.split(/(?=^\[\[bench\]\]$)/).to_h { |b| [b[/^name = "([^"]+)"/, 1], b] }
@@ -50,10 +60,11 @@ iterations(names, 2, 7)
 iterations(%w[pk_point_tiny point_lookup_pk_miss], 500, 30_000)
 iterations(%w[control_update], 100, 1600)
 iterations(%w[small_point typed_operand expr_operand stage mixed_stage] +
-  groups.values_at("numeric", "audit_rank", "audit_dedup_count").flatten, 3, 25)
-if MODE == "review-limits-trace"
+  groups.values_at("numeric", "audit_rank", "audit_dedup_count").compact.flatten, 3, 25)
+if MODE.end_with?("-trace")
   unpack(HEAD_REV, "impl/go")
-  names = groups.values.flatten + %w[stage mixed_stage join_sum small_point small_expr control_distinct_computed]
+  names = groups.values.flatten
+  names += %w[stage mixed_stage join_sum small_point small_expr control_distinct_computed] if MODE == "review-limits-trace"
   iterations(names, 2, 1)
   build("plain")
   expected = bench("plain", "plain", names)
@@ -110,7 +121,11 @@ if MODE == "review-limits-profile"
   end
   return
 end
-if MODE == "review-limits-check"
+if MODE == "review-limits-cte-check"
+  groups = groups.slice("groups_ten")
+  names = groups.values.flatten
+  iterations(names, 12, 160)
+elsif MODE == "review-limits-check"
   names = %w[full_scan_relation_correlated key_groups union full_scan_operand_product
              control_textwin_pair control_utfcheck_shared groups_ten control_djoin_cross
              pk_point_tiny point_lookup_pk_miss control_update]
@@ -121,7 +136,7 @@ if MODE == "review-limits-check"
   groups.clear
 end
 
-unpack("09a4a6700a791f22077b6c3715153bb15589340d", "impl/go")
+unpack(baseline, "impl/go")
 build("before")
 File.rename(File.join(WORK, "impl/go"), File.join(WORK, "baseline-go"))
 unpack(HEAD_REV, "impl/go")

@@ -4624,3 +4624,45 @@ existing spill owners, peak charges and lazy projection boundaries.
 Keep the ordinary reader for DISTINCT, windows, joins and expressions
 that cannot be safely replayed. An inline pipeline has no sealed input
 and keeps its existing cost rules.
+
+### Measurements for materialized CTE aggregates under cost ceilings
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-22/ctecost.tsv)
+compare af0f303ff with 21e01735c on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Times are medians in milliseconds for warmed, prepared
+file-backed queries with complete cursor drain. Each process ran two
+warmups and seven measured executions per setting, or three and 25 for
+the smaller numeric sum. The statement ceiling is one billion units.
+The combined setting adds a one billion byte query memory limit.
+Allocated MB measures cumulative Go allocation traffic per execution.
+
+| Materialized input | Cost only, ms before → after | Both, ms before → after | Speedup with both | Allocated MB with both, before → after |
+|---|---:|---:|---:|---:|
+| Grouped integers, ordered LIMIT | 39.936 → 2.663 | 46.655 → 3.437 | 13.57× | 62.57 → 3.44 |
+| HAVING and computed order | 50.286 → 2.818 | 60.218 → 3.517 | 17.12× | 72.31 → 4.18 |
+| Computed grouping key | 55.524 → 3.218 | 64.761 → 3.923 | 16.51× | 92.74 → 4.22 |
+| Computed text order | 53.509 → 3.252 | 60.338 → 3.929 | 15.36× | 74.40 → 5.24 |
+| Decimal AVG and SUM | 34.313 → 7.116 | 46.347 → 11.756 | 3.94× | 60.85 → 5.65 |
+| Filtered numeric sum | 1.361 → 0.309 | 1.688 → 0.375 | 4.50× | 3.17 → 0.18 |
+| Computed text filter | 14.808 → 3.226 | 15.875 → 3.593 | 4.42× | 25.18 → 5.49 |
+
+Each CTE query improved in every pair with a cost ceiling. CTE medians
+with default settings or memory alone moved less than 2.5%. The
+direct-table integer grouping control initially looked 6–10% slower
+with a memory account. [Longer repeats](../../bench/go-row-materialization/results/2026-12-22/ctecost-check.tsv)
+with 12 warmups and 160 executions per process put all four settings
+within 0.2% of baseline. All 192 survey and 24 longer pairs matched
+checksums. The benchmark binary's text section shrank by 480 bytes.
+
+The [counter run](../../bench/go-row-materialization/results/2026-12-22/ctecost-trace.tsv)
+compares each query at default settings, with each limit separately
+and with both. Costs agree across settings and in the 12 cases shared
+with the [previous trace](../../bench/go-row-materialization/results/2026-12-22/review/trace.tsv).
+The grouped integer query with both limits keeps 16,384 typed results
+and costs 800,137 units. It eliminates 100,000 input expansions,
+500,000 ordinary folds and 265,536 row-spool pushes. The trace omits
+counters that stay zero throughout, including input row expansion,
+ordinary aggregate folds and spill-file creation.
+
+Run `mise run experiment:go-executor-audit review-limits-cte-trace`
+followed by the `review-limits-cte` and `review-limits-cte-check` modes.

@@ -84,6 +84,11 @@ repeats the session review and compares nine queries with cost and
 memory limits separately and together. Its [four replay modes](results/2026-12-22/review/report.md#reproduction-and-scope)
 cover paired timings, longer controls, execution counters and profiles.
 
+For [materialized CTE aggregates under cost ceilings](../../spec/design/go-typed-execution.md#measurements-for-materialized-cte-aggregates-under-cost-ceilings),
+run `mise run experiment:go-executor-audit review-limits-cte-trace`
+for the counters. Run the `review-limits-cte` and `review-limits-cte-check`
+modes separately for paired timings and longer direct-table controls.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached
