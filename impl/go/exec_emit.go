@@ -80,6 +80,19 @@ type emitter struct {
 	mode       emitMode
 }
 
+// A direct join projection skips the evaluator but still owes its
+// entry guard after row_produced. DISTINCT already projected its keys.
+func (em *emitter) chargeSortedRow(p *selectPlan, m *costMeter) error {
+	if err := m.Step(); err != nil {
+		return err
+	}
+	m.Charge(costs.RowProduced)
+	if em.identity && !p.distinct {
+		return m.Guard()
+	}
+	return nil
+}
+
 func logicalJoinRowWidth(plan *selectPlan) int {
 	if len(plan.rels) == 0 {
 		return 0
@@ -388,10 +401,9 @@ func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, pa
 				out = append(out, row)
 				continue
 			}
-			if err := meter.Step(); err != nil { // enforce the cost ceiling per produced row (CLAUDE.md §13)
+			if err := em.chargeSortedRow(plan, meter); err != nil {
 				return nil, err
 			}
-			meter.Charge(costs.RowProduced)
 			if em.identity {
 				if err := meter.admitRow(row); err != nil {
 					return nil, err

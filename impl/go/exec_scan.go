@@ -902,10 +902,9 @@ func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
 		if c.em.precharged {
 			return row, true, nil
 		}
-		if err := c.meter.Step(); err != nil { // enforce the cost ceiling / cancellation per produced row
+		if err := c.em.chargeSortedRow(c.plan, c.meter); err != nil {
 			return nil, false, err
 		}
-		c.meter.Charge(costs.RowProduced)
 		if c.em.identity {
 			return row, true, nil
 		}

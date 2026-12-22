@@ -100,7 +100,17 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 			work            int
 			memory, ceiling int64
 		}{
-			{high, 0, 0}, {230000, 0, 0}, {360000, 0, 0}, {4096, 0, 0}, {high, 1 << 26, 0}, {high, 80000, 0}, {high, 0, 12000},
+			{high, 0, 0},
+			{230000, 0, 0},
+			{360000, 0, 0},
+			{4096, 0, 0},
+			{high, 1 << 26, 0},
+			{high, 80000, 0},
+			{high, 0, 12000},
+			{high, 1 << 26, 12000},
+			{high, 1 << 26, 1 << 30},
+			{230000, 1 << 26, 1 << 30},
+			{high, 80000, 1 << 30},
 		} {
 			s.setWorkMemRaw(cfg.work)
 			s.setMaxQueryMemoryBytesRaw(cfg.memory)
@@ -125,12 +135,10 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 			if got != want || cost != wcost || !reflect.DeepEqual(files, wfiles) {
 				t.Fatalf("%s %+v: %.100s cost %d files %d, want %.100s cost %d files %d, paths %+v", tc.sql, cfg, got, cost, len(files.kinds), want, wcost, len(wfiles.kinds), paths)
 			}
-			if cfg.work == high && (cfg.memory == 0 || cfg.memory == 1<<26) && cfg.ceiling == 0 {
+			if cfg.work == high && (cfg.memory == 0 || cfg.memory == 1<<26) && (cfg.ceiling == 0 || cfg.ceiling == 1<<30) {
 				if !strings.HasPrefix(got, tc.prefix) || paths.joinCTEInputs != tc.refs || tc.prefix == "cost " && paths.joined != 1 {
 					t.Errorf("%s: %.90s paths %+v", tc.sql, got, paths)
 				}
-			} else if cfg.ceiling != 0 && (paths.joinCTEInputs != 0 || paths.joined != 0) {
-				t.Fatalf("guarded join used resident input: %+v", paths)
 			}
 		}
 	}
@@ -193,6 +201,7 @@ func TestLeafTypedOrderedJoin(t *testing.T) {
 	// Pull only one row. The heap has kept OFFSET + LIMIT ordinals,
 	// and no unrequested projection has been consumed.
 	s.setWorkMemRaw(sorted)
+	s.setMaxCostRaw(1 << 30)
 	s.setMaxQueryMemoryBytesRaw(int64(2 * sorted))
 	cursor, err := s.queryValues(sql, nil)
 	if err != nil {
@@ -275,6 +284,97 @@ func TestLeafTypedJoinMemory(t *testing.T) {
 			if s.engine.session.lane.typed.joined != 1 || len(got.files.rows) != 1+int(bucket-limit) {
 				t.Fatalf("limit %d: expected resident table, got %+v, files %v", limit, s.engine.session.lane.typed, got.files.kinds)
 			}
+		}
+	}
+	// Stop while the last probe is collecting candidates, including
+	// after the candidate spool has spilled but before ON starts.
+	base := run(sql, true, high, 0)
+	sawSpill := false
+	for _, limit := range laneCeilings(base.cost, 189) {
+		const memory = bucket - 150*input
+		want := run(sql, true, memory, limit)
+		got := run(sql, false, memory, limit)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("candidate prefix at %d: got %+v want %+v", limit, got, want)
+		}
+		sawSpill = sawSpill || strings.HasPrefix(got.out, "54P01") && len(got.files.rows) > 0
+	}
+	if !sawSpill {
+		t.Fatal("expected cost error after scratch admission")
+	}
+}
+
+// Compare the entire admission and charge prefix, including cost errors
+// inside a bucket, an ON recheck, a repeated sort key and a cursor pull.
+func TestLeafTypedJoinCeiling(t *testing.T) {
+	s := laneSession(t, "join-prefix.jed", []string{
+		"CREATE TABLE t(id i32 PRIMARY KEY,k i32,tag text)",
+		"INSERT INTO t SELECT g, nullif(g%4,0),CASE WHEN g%5=0 THEN NULL WHEN g%2=0 THEN '東京' ELSE 'a' END FROM generate_series(1,11) g",
+	})
+	const high = 1 << 22
+	const cte = "WITH c AS MATERIALIZED (SELECT id,k,tag FROM t) "
+	const direct = "SELECT a.id,b.id FROM t a LEFT JOIN t b ON a.k=b.k AND a.id<>b.id ORDER BY b.tag,b.tag,a.id LIMIT 4 OFFSET 2"
+	run := blockingMemoryRun(t, s, true)
+	for _, sql := range []string{
+		direct,
+		"SELECT count(*),sum(a.id+b.id) FROM t a JOIN t b ON a.k=b.k AND a.tag=b.tag",
+		cte + "SELECT a.id,b.id FROM c a JOIN c b ON a.k=b.k AND a.id<>b.id WHERE a.id>3 AND a.id<b.id ORDER BY a.tag,b.tag LIMIT 4",
+		cte + "SELECT count(*),count(b.id) FROM c a LEFT JOIN t b ON a.k=b.k AND a.id<>b.id WHERE a.id>2",
+		"SELECT a.k,count(*),sum(b.id) FROM t a JOIN t b ON a.k=b.k GROUP BY a.k ORDER BY sum(b.id),a.k",
+		"SELECT count(*) FROM t a JOIN t b ON a.k=b.k WHERE 1/(a.id-b.id)>0",
+	} {
+		base := run(sql, true, high, 0)
+		for limit := int64(1); limit <= base.cost+1; limit++ {
+			want := run(sql, true, high, limit)
+			got := run(sql, false, high, limit)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s limit %d: got %+v want %+v", sql, limit, got, want)
+			}
+		}
+		if strings.HasPrefix(base.out, "cost ") && s.engine.session.lane.typed.joined != 1 {
+			t.Fatalf("missed typed join for %s: %+v", sql, s.engine.session.lane.typed)
+		}
+		laneSweepLifetime(t, s, sql, 47)
+	}
+	checkTypedCeilingPull(t, s, direct)
+	// Some ceilings are reached after the ordered join has handed
+	// its prefix to scratch. Compare the files as well as the error.
+	s.setWorkMemRaw(4096)
+	for _, limit := range laneCeilings(laneRowPathSpend(s, direct), 17) {
+		want := run(direct, true, high, limit)
+		got := run(direct, false, high, limit)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("work_mem crossing at %d: got %+v want %+v", limit, got, want)
+		}
+	}
+}
+
+// Simulate hash collisions with both shorter and longer encodings.
+// The charged prefix and cancellation phase must match individual probes.
+func TestLeafTypedJoinBucket(t *testing.T) {
+	key := []byte("abcdef")
+	entries := make([]hashJoinEntry, 524)
+	for i := range entries {
+		entries[i] = hashJoinEntry{key: [][]byte{key, []byte("a"), []byte("abcdeff"), nil}[i%4], pos: i}
+	}
+	for _, limit := range []int64{1, 6, 7, 8, 14, 200, 1400, 10000} {
+		m := costMeter{Limit: limit, cancel: make(chan struct{}), cancelSteps: 251}
+		ref := m
+		var want []int
+		var expected error
+		for i := range entries {
+			var matched bool
+			matched, expected = probeEntry(&entries[i], key, &ref)
+			if expected != nil {
+				break
+			}
+			if matched {
+				want = append(want, i)
+			}
+		}
+		got, err := probeTypedBucket(entries, key, nil, &m)
+		if !reflect.DeepEqual(err, expected) || !reflect.DeepEqual(got, want) || m.Accrued != ref.Accrued || m.cancelSteps != ref.cancelSteps {
+			t.Fatalf("limit %d: got %d/%d %v, want %d/%d %v", limit, len(got), m.Accrued, err, len(want), ref.Accrued, expected)
 		}
 	}
 }

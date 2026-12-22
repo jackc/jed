@@ -1,6 +1,6 @@
 # Duplicate hash keys on both sides. Order direct columns from both inputs
 # before evaluating the projected expressions in the requested window.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.qualified_column, query.join_inner, query.join_left, query.hash_join, query.where_pushdown, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.order_by_topk, query.limit, query.offset, query.is_null, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, resource.query_memory, resource.cost_metering, query.aggregates
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.qualified_column, query.join_inner, query.join_left, query.hash_join, query.where_pushdown, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.order_by_topk, query.limit, query.offset, query.is_null, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, resource.query_memory, resource.cost_limit, resource.cost_metering, query.aggregates
 
 statement ok
 CREATE TABLE a (id i32 PRIMARY KEY, k i32)
@@ -37,6 +37,7 @@ WHERE a.id>50 ORDER BY b.tag DESC NULLS LAST,a.id,b.id DESC LIMIT 5 OFFSET 9
 # A finite account retains the logical sorted rows including all keys
 # and payloads outside the requested window.
 # max_query_memory_bytes: 4000000
+# max_cost: 51501
 # cost: 51500
 query III nosort
 WITH c AS MATERIALIZED (SELECT id,k FROM a)
@@ -60,6 +61,7 @@ WHERE c.id>50 ORDER BY b.tag DESC NULLS LAST,c.id,b.id DESC LIMIT 5 OFFSET 9
 622
 
 # max_query_memory_bytes: 4000000
+# max_cost: 48835
 # cost: 48834
 query II nosort
 WITH c AS MATERIALIZED (SELECT id,k FROM a)

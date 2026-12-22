@@ -625,6 +625,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Materialized CTE readers](spec/design/go-typed-execution.md#accounting-for-readers-of-materialized-ctes)
     also keep direct DISTINCT, COUNT(DISTINCT) and ROW_NUMBER typed
     with both limits active. Use this setting as the performance baseline.
+    [Resident hash joins with both limits](spec/design/go-typed-execution.md#resident-hash-joins-with-both-limits)
+    keep typed build and probe inputs, aggregate batches and ordered match positions.
 
 ---
 

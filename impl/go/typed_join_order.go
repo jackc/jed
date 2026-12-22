@@ -15,6 +15,7 @@ type joinPositions struct {
 	project []*rExpr // direct column projections can return the final row
 
 	remaining, fixed, keyWidth int64
+	keyBytes                   int64
 	payload                    []int // variable columns
 	keys                       []int
 }
@@ -103,6 +104,7 @@ func (s *rowSpool) pushPair(probe, build int) error {
 	}
 	r.remaining -= decorated
 	if r.remaining >= 0 && (!s.charge.active() || s.charge.tryReserveDirect(row)) {
+		r.keyBytes += decorated - row - r.keyWidth
 		r.pairs = append(r.pairs, pair)
 		return nil
 	}
@@ -170,7 +172,7 @@ func (r *joinPositions) filter(f *rExpr, env *evalEnv, m *costMeter, filtered *s
 			if err != nil {
 				return err
 			}
-			if filtered.active() {
+			if filtered.active() || !ok && len(r.keys) > 0 {
 				row, decorated := r.size(pair)
 				if ok {
 					if err := filtered.reserveDirect(row); err != nil {
@@ -178,6 +180,7 @@ func (r *joinPositions) filter(f *rExpr, env *evalEnv, m *costMeter, filtered *s
 					}
 				} else {
 					r.remaining += decorated
+					r.keyBytes -= decorated - row - r.keyWidth
 				}
 			}
 			if !ok {
@@ -190,9 +193,43 @@ func (r *joinPositions) filter(f *rExpr, env *evalEnv, m *costMeter, filtered *s
 	return nil
 }
 
+// Direct sort keys were measured as the matches arrived. If their
+// aggregate charge could reach a ceiling, walk in source and key order.
+// The sorter admits each decorated row only after all its keys pass.
+func (r *joinPositions) chargeOrder(m *costMeter, sorted *stateCharge) error {
+	units := r.keyBytes * costs.SortKey
+	if units == 0 {
+		return nil
+	}
+	if !m.pendingTrips(units) {
+		m.Charge(units)
+		return nil
+	}
+	for _, pair := range r.pairs {
+		for _, j := range r.keys {
+			if c, i := r.slot(pair, j); c != nil {
+				if err := m.chargeKey(costs.SortKey * c.payloadBytes(i)); err != nil {
+					return err
+				}
+			}
+		}
+		if sorted.active() {
+			_, decorated := r.size(pair)
+			if err := sorted.reserveDirect(decorated); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *rowSpool) orderedPairs(p *selectPlan, env *evalEnv, m *costMeter) (emitter, error) {
 	r := s.pairs
 	f := p.postJoinFilter()
+	var original int64
+	if s.charge.active() {
+		original = s.charge.held
+	}
 	if err := r.filter(f, env, m, s.charge); err != nil {
 		return emitter{}, err
 	}
@@ -204,12 +241,7 @@ func (s *rowSpool) orderedPairs(p *selectPlan, env *evalEnv, m *costMeter) (emit
 				return emitter{}, err
 			}
 		}
-		s.release()
-		sorted := int64(s.budget) - r.remaining
-		if err := s.charge.reserveDirect(2 * sorted); err != nil {
-			return emitter{}, err
-		}
-		s.charge.release(sorted)
+		s.charge.release(original)
 	}
 	// Match blockingOrder's decoration pass before charging the keys.
 	if m.cancel != nil {
@@ -219,18 +251,25 @@ func (s *rowSpool) orderedPairs(p *selectPlan, env *evalEnv, m *costMeter) (emit
 			}
 		}
 	}
+	if err := r.chargeOrder(m, s.charge); err != nil {
+		return emitter{}, err
+	}
+	if s.charge.active() {
+		// The full sorted copy dominates the overlap with the filtered rows.
+		s.release()
+		sorted := int64(s.budget) - r.remaining
+		if err := s.charge.reserveDirect(2 * sorted); err != nil {
+			return emitter{}, err
+		}
+		s.charge.release(sorted)
+	}
 	count := len(r.pairs)
 	keep := count
 	if p.phys.topK != nil {
 		keep = int(min(int64(count), *p.phys.topK))
 	}
 	h := positionHeap{items: make([]int, 0, keep), compare: r.compare(p.order)}
-	for pos, pair := range r.pairs {
-		for _, j := range r.keys {
-			if c, i := r.slot(pair, j); c != nil {
-				m.Charge(costs.SortKey * c.payloadBytes(i))
-			}
-		}
+	for pos := range r.pairs {
 		h.offer(pos, count)
 	}
 	slices.SortFunc(h.items, h.compare)

@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"slices"
@@ -34,7 +35,7 @@ func (s *rowSpool) admitTyped(size int64) (bool, error) {
 
 func (db *engine) typedJoinEligible(p *selectPlan, m *costMeter) bool {
 	return len(p.rels) == 2 && p.phys.hashJoin != nil && !p.phys.joinPkOrdered && db.explainActual == nil &&
-		!db.laneTools().relationsOff && m.canBatchCosts()
+		!db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)
 }
 
 // Borrow payloads, but give each CTE reference the same NULL slots as
@@ -117,8 +118,19 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 		if out.native == nil || n.packed == nil || !inputs.accepts(n.packed.dirs) {
 			return 0, nil
 		}
-		for start := first; start < last; start += typedBatchRows {
-			rows := min(typedBatchRows, last-start)
+		for start := first; start < last; {
+			// Leave a possible cost crossing to the ordinary visitor.
+			// A poll starts a new run even on a cancellable scan.
+			rows := m.stepsBeforeCheckpoint(min(typedBatchRows, last-start), costs.StorageRowRead)
+			if rows == 0 {
+				if m.pendingTrips(costs.StorageRowRead) {
+					return start - first, nil
+				}
+				if err := m.Poll(); err != nil {
+					return start - first, err
+				}
+				rows = 1
+			}
 			inputs.load(n.packed.dirs, start, rows)
 			for i := range rows {
 				size := out.native.source.rowBytes()
@@ -127,13 +139,11 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 				}
 				ok, err := out.admitTyped(size)
 				if err != nil || !ok {
+					m.chargeStepsBeforeCheckpoint(i, int64(i)*costs.StorageRowRead)
 					return start - first + i, err
 				}
-				if err := m.Step(); err != nil {
-					return start - first + i, err
-				}
-				m.Charge(costs.StorageRowRead)
 				if eagerCharge {
+					m.chargeStepsBeforeCheckpoint(1, costs.StorageRowRead)
 					if err := m.reserveQuery(size); err != nil {
 						return start - first + i, err
 					}
@@ -148,6 +158,10 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 					cols[in.column].transfer(at, &inputs.batch.columns[in.expr.slot], i, &out.native.source.text)
 				}
 			}
+			if !eagerCharge {
+				m.chargeStepsBeforeCheckpoint(rows, int64(rows)*costs.StorageRowRead)
+			}
+			start += rows
 		}
 		return last - first, nil
 	}
@@ -231,17 +245,19 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		budget = min(budget, free-placed+probes.retained)
 	}
 	available := budget
+	var buildErr error
 	table := make(map[uint64][]hashJoinEntry)
 	for i := range right.n {
 		if !builds.selectedAt(i) {
 			continue
 		}
-		if err := m.PollStep(); err != nil {
-			return nil, err
+		if buildErr = m.PollStep(); buildErr != nil {
+			break
 		}
 		key, present, err := right.joinKey(nil, i, build, types, costs.HashBuild, m)
 		if err != nil {
-			return nil, err
+			buildErr = err
+			break
 		}
 		if !present {
 			continue
@@ -256,8 +272,9 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		h := hashJoinFNV1a(key)
 		table[h] = append(table[h], hashJoinEntry{key: key, pos: i})
 	}
-	// Only the charges transfer. The typed sources still supply immutable
-	// cells for the rest of the join and any ordered window.
+	// Publish the two monotone phases even for an interrupted build.
+	// Only completed keys entered the table. The typed sources still
+	// supply immutable cells for the join and any ordered window.
 	var candidates *stateCharge
 	if m.queryMemoryActive() {
 		join := m.stateCharge()
@@ -272,6 +289,9 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		inputs[inner].release()
 		candidates = m.stateCharge()
 		defer candidates.releaseAll()
+	}
+	if buildErr != nil {
+		return nil, buildErr
 	}
 	out := own.spool()
 	combinedTypes := append(append([]colType(nil), inputs[0].native.source.types...), inputs[1].native.source.types...)
@@ -305,36 +325,27 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		}
 		hits = hits[:0]
 		if present {
-			entries := table[hashJoinFNV1a(key)]
-			for j := range entries {
-				ok, err := probeEntry(&entries[j], key, m)
-				if err != nil {
-					return nil, err
-				}
-				if ok {
-					hits = append(hits, entries[j].pos)
-				}
-			}
-		}
-		if len(hits) == 0 && p.joins[0].kind != joinLeft {
-			continue
+			hits, err = probeTypedBucket(table[hashJoinFNV1a(key)], key, hits, m)
 		}
 		matched := false
 		if candidates != nil && len(hits) > 0 {
 			// A bucket is smaller than its resident hash table, but the
 			// growing output may leave too little query memory for it.
+			// A crossing still owes the admitted prefix, before any ON.
 			var size int64
 			for _, j := range hits {
 				size += right.sizeAt(j, nil)
 			}
 			if !candidates.tryReserveDirect(size) {
-				var err error
-				matched, err = db.spilledProbe(p, env, m, left, i, right, hits, driver, out)
-				if err != nil {
-					return nil, err
-				}
+				matched, err = db.spilledProbe(p, env, m, left, i, right, hits, driver, out, err)
 				hits = hits[:0]
 			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(hits) == 0 && p.joins[0].kind != joinLeft {
+			continue
 		}
 		if matches != nil && len(hits) > typedBatchRows {
 			db.laneTools().typed.multiWindowProbes++
@@ -409,16 +420,50 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	return out, nil
 }
 
+// The probe key bounds the work of every comparison, even if a hash
+// collision has a shorter stored key. Settle at most one batch at a time.
+// A boundary step still checks cancellation and cost before comparing.
+func probeTypedBucket(entries []hashJoinEntry, key []byte, hits []int, m *costMeter) ([]int, error) {
+	unit := costs.HashProbe * int64(max(1, len(key)))
+	for len(entries) > 0 {
+		n := m.stepsBeforeCheckpoint(min(len(entries), typedBatchRows), unit)
+		if n == 0 {
+			ok, err := probeEntry(&entries[0], key, m)
+			if err != nil {
+				return hits, err
+			}
+			if ok {
+				hits = append(hits, entries[0].pos)
+			}
+			entries = entries[1:]
+			continue
+		}
+		var work int64
+		for _, entry := range entries[:n] {
+			work += int64(max(1, min(len(entry.key), len(key))))
+			if bytes.Equal(entry.key, key) {
+				hits = append(hits, entry.pos)
+			}
+		}
+		m.chargeStepsBeforeCheckpoint(n, work*costs.HashProbe)
+		entries = entries[n:]
+	}
+	return hits, nil
+}
+
 // Materialize only this probe's rejected candidate spool. Keep the
 // original ordinals for the ordered output and charge ON after the
 // entire bucket has been collected, as in blockingJoinSteps.
-func (db *engine) spilledProbe(p *selectPlan, env *evalEnv, m *costMeter, left *typedRelation, pos int, right *typedRelation, hits []int, driver int, out *rowSpool) (bool, error) {
+func (db *engine) spilledProbe(p *selectPlan, env *evalEnv, m *costMeter, left *typedRelation, pos int, right *typedRelation, hits []int, driver int, out *rowSpool, probeErr error) (bool, error) {
 	spool := newRowSpool(db)
 	defer spool.close()
 	for _, j := range hits {
 		if err := spool.push(right.blocks[j/typedBatchRows].row(j % typedBatchRows)); err != nil {
 			return false, err
 		}
+	}
+	if probeErr != nil {
+		return false, probeErr
 	}
 	row := make(storedRow, len(left.types)+len(right.types))
 	left.readInto(pos, row[p.rels[driver].offset:])
@@ -575,10 +620,13 @@ func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, 
 	var active [4]uint64
 	selectionWords(&active, nil, b.rows, false)
 	keep := x.on.eval(&pb, &active, b.rows).yes
-	if pb.failed {
+	// Nothing has been published for these candidates. At a crossing
+	// evaluate them in order so partial output, traps and spills agree.
+	units := pb.charge + x.batch.extra
+	if pb.failed || m.pendingTrips(units) {
 		return false, false, nil
 	}
-	m.Charge(pb.charge + x.batch.extra)
+	m.Charge(units)
 	for i := range hits {
 		if err := m.PollStep(); err != nil {
 			return false, false, err

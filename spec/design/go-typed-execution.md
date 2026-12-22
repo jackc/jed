@@ -4418,7 +4418,7 @@ Account for overlap between joined and filtered rows, then the sort run
 and sorted output, including every repeated key and rows outside LIMIT.
 The sorted output stays charged through cursor consumption. Revert to
 the row spools before evaluating WHERE if the resident upper bound
-does not fit or a predicate could observe the account. Statement and
+does not fit or a predicate could observe the account. At this stage, statement and
 lifetime cost ceilings and EXPLAIN ANALYZE retain ordinary execution.
 
 While an ordered join retains positions, ON requires only its own
@@ -4745,3 +4745,27 @@ charges. Both executions accrue 480,008 units.
 
 Run `mise run experiment:go-executor-audit review-limits-readers-trace`
 followed by `mise run experiment:go-executor-audit review-limits-readers`.
+
+## Resident hash joins with both limits
+
+Use the same resident two-input hash join with statement and session
+ceilings as with query memory limits alone. Evaluate performance with
+both limits active. The purpose of accounting is to bound untrusted work.
+Prefer a check for a bounded run of cheap operations when the remaining
+budget covers it. Retain individual checks for work whose cost can grow
+with the input, including arbitrary-precision arithmetic. The shared
+[hash join schedule](cost.md#3-accrual-rules-the-cross-core-determinism-contract) and [spill rules](memory.md)
+still determine the cost and memory visible on success and failure.
+
+A packed scan can settle a safe prefix together. Charge the build in key
+order, including NULL components. Reconstruct the ordinary admission
+prefix if a ceiling interrupts the build. Check collisions before ON,
+preserving the candidate spool's own spill boundary. A native ON batch
+that can reach either ceiling runs in order from its first candidate.
+Earlier output and LEFT match state stay committed.
+
+Positions carry the size of the sort keys as well as the decorated run.
+Charge those keys together when the remaining budget covers them.
+At a crossing, stop on the exact key and account for only the complete
+rows admitted to the sorter. Direct output still owes the projection
+entry check on each cursor pull.
