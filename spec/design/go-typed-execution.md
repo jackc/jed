@@ -4566,3 +4566,41 @@ permutation and a fresh typed sort retain the entire extended input
 through emission. The planner excludes windows from top-K selection.
 OFFSET and LIMIT restrict only projection. Each reader has a private result
 column and leaves the CTE's width and charge unchanged.
+
+### Measurements for ROW_NUMBER under memory limits
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-22/winmem.tsv)
+compare 03b183248 with 5369465e6 on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process used eight warmups and 64 measured executions
+per prepared query, including cursor drain. Each window reads 10,000 rows
+from a materialized CTE and returns ten. Medians below use a 1,000,000,000-byte
+query memory limit. Allocated MB measures cumulative Go heap allocations
+per execution. The last column gives the new build's unlimited median.
+
+| Window and output | Before ms | After ms | Speedup | Allocated MB before → after | Unlimited ms |
+|---|---:|---:|---:|---:|---:|
+| Matching orders on value and ID | 3.786 | 0.432 | 8.77× | 3.70 → 0.36 | 0.370 |
+| Different final order | 2.451 | 0.517 | 4.74× | 3.70 → 0.45 | 0.454 |
+| Nullable partition keys | 1.879 | 0.674 | 2.79× | 3.97 → 0.59 | 0.606 |
+| Matching orders on presorted ID | 1.500 | 0.336 | 4.47× | 3.69 → 0.35 | 0.269 |
+
+Each listed case improved in all six pairs with the limit enabled.
+Unlimited medians for those cases changed by −1.3% to +0.4%. The
+finite-account sort without a window took 1.9% longer overall and ran faster in three
+of six pairs. The DISTINCT and window spool controls changed by less
+than 1%. The primary-key prefix shortcut took about three microseconds,
+too short to attribute its variation to this change. Checksums agreed
+in all 96 comparisons. The benchmark binary's text section shrank by
+1,568 bytes.
+
+The [previous](../../bench/go-row-materialization/results/2026-12-22/distinct-trace.tsv)
+and [current](../../bench/go-row-materialization/results/2026-12-22/window-trace.tsv)
+traces match on cost, peak memory, failure status and spill-file count
+for all 116 cases. The matching-order query still costs 40,015 units
+and peaks at 2,241,280 charged bytes. It eliminates 10,000 conversions
+through `typedBlock.row`, bringing that counter to zero across all 29
+finite-account queries. This counter covers expansion of owned blocks
+only. Other forms of row construction and spooling remain.
+
+Run `mise run experiment:go-executor-audit memory-window-trace` followed
+by `mise run experiment:go-executor-audit groupcost-window`.

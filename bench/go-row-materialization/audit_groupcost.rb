@@ -8,7 +8,11 @@ edit("bench/go/internal/bench/runner.go") do |s|
   s
 end
 
-if MODE == "groupcost-distinct"
+if MODE == "groupcost-window"
+  baseline = "03b183248b059e7f5e2c006de917d6789c74170f"
+  cases = %w[control_win_same control_win_other control_win_partition control_win_owned
+             control_win_top control_win_prefix control_win_spool control_distinct_order]
+elsif MODE == "groupcost-distinct"
   baseline = "ae1f260f6254ddb98765814cff4152c3ece6cab5"
   cases = %w[control_count_distinct_cte control_count_distinct_base control_count_distinct_dense
              control_count_distinct_text control_distinct_count control_distinct_sort_count
@@ -51,12 +55,12 @@ else
              control_ghaving_rank control_ghaving_scalar control_gkeys_rank control_gtext_sum
              control_reuse_three control_mixed_order full_scan_typed_project]
 end
-settings = if %w[groupcost-memory groupcost-output groupcost-cte groupcost-join groupcost-distinct].include?(MODE)
+settings = if %w[groupcost-memory groupcost-output groupcost-cte groupcost-join groupcost-distinct groupcost-window].include?(MODE)
   {"default" => "", "finite" => "limited_memory"}
 else
   {"default" => "", "ceiling" => "limited_cost"}
 end
-if MODE == "groupcost-distinct"
+if %w[groupcost-distinct groupcost-window].include?(MODE)
   iterations(cases, 8, 64)
 elsif MODE == "groupcost-join-check"
   settings = {"default" => ""}
