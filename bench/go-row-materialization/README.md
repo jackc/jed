@@ -111,6 +111,14 @@ for six alternating pairs. Compare the eleven `both_` pipelines first.
 The `lazy` and `sum` cases are controls. Here `group` denotes
 `full_scan_chainpipe_group` and `owned` materializes its middle stage.
 
+For [derived projections above materialized CTEs](../../spec/design/go-typed-execution.md#measurements-for-derived-projections),
+run `mise run experiment:go-executor-audit review-limits-derived-trace`
+to check equal costs, block output and typed consumers, then
+`mise run experiment:go-executor-audit review-limits-derived` for six
+alternating pairs. Use the `both_` cases for the primary comparison.
+The `inline`, `cte` and `sum` cases are controls. The task creates the
+extra projections in a scratch copy of the benchmark corpus.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached

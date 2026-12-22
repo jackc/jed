@@ -4930,3 +4930,93 @@ the producer. A materializing projection can commit selected rows of
 a block together when their cost and cumulative payload fit. On a
 possible crossing, evaluate that block in order. Lazy cursor pulls
 still expose one result at a time.
+
+### Measurements for derived projections
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-22/derivedcost.tsv)
+compare c424eb152 with 9e31c7e74 on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process ran three warmups and ten measured executions
+of each prepared, file-backed query with complete cursor drain. Both
+limits were one billion in their respective units. Times are medians
+in milliseconds. Allocations are MB per execution with both limits.
+
+| Workload | Both before | Both after | Speedup | Unlimited after | MB before → after |
+|---|---:|---:|---:|---:|---:|
+| Materialize the middle stage before grouping | 8.563 | 2.072 | 4.13× | 2.101 | 9.66 → 0.99 |
+| Materialize the middle stage with text keys | 27.149 | 7.899 | 3.44× | 7.439 | 27.04 → 2.50 |
+| Two derived projections, HAVING and top ten | 69.081 | 5.207 | 13.27× | 4.625 | 91.97 → 6.16 |
+| Computed decimal SUM and AVG | 45.994 | 12.792 | 3.60× | 6.892 | 55.06 → 7.66 |
+| COUNT(DISTINCT) on filtered text | 1.389 | 0.601 | 2.31× | 0.479 | 2.18 → 0.93 |
+
+Each improved in all six pairs with both limits. The median speedup
+was 3.60×. The three controls with both limits were within 5.4% of
+their previous medians. All 192 checksum comparisons matched. The
+benchmark executable's text section grew by 1,376 bytes.
+
+The [counter run](../../bench/go-row-materialization/results/2026-12-22/derivedcost-trace.tsv)
+verified equal costs across the four settings and no expansion via
+`typedBlock.row` for the five derived queries. The [previous run](../../bench/go-row-materialization/results/2026-12-22/pipecost-trace.tsv)
+counted 101,248 individual aggregate folds, 50,880 spool pushes and
+152,455 calls to Charge for the first query. Those counts are now 128,
+192 and 831. All 25,312 inputs reach typed grouping. Both versions
+charge 890,636 units. Counters that remain zero throughout are omitted.
+
+Decimal aggregation is still 85.6% slower with both limits than with
+neither. Memory alone took 12.502 ms and cost alone took 8.434 ms.
+Measure the separate costs of retaining logical prefixes and sharing
+exact totals before proposing any change to the shared schedule.
+
+Run `mise run experiment:go-executor-audit review-limits-derived-trace`
+followed by `mise run experiment:go-executor-audit review-limits-derived`.
+
+## Proposed transition from the Go experiment
+
+Close the exploratory Go phase after the derived projection work. The
+[eight original steps](#work-sequence-and-acceptance-criteria) are
+implemented. The [executor reviews](../../bench/go-row-materialization/results/2026-12-22/review/report.md)
+and the measurements above support preserving native columns across
+operators, including when limits are enabled. Keep fixing correctness
+issues and measured regressions. Additional Go specializations can wait
+until other cores have exercised the design.
+
+**Integrate the current work first.** Reconcile with current master,
+review the shared spec and corpus changes against all three cores,
+and run `mise run ci` on the integrated revision. Fast-forward only
+after it passes. The shared [streaming rules](cost.md#chains-of-inline-relations)
+are already implemented in all three cores. [Layout classes §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
+allows different internal kernels. There is no requirement for identical
+performance or physical execution to integrate a conforming change.
+
+**Port one workload at a time in Rust and TypeScript.** Both already
+have columnar scan and aggregate code. Their inline pipelines still
+pass rows between stages. Start with a baseline of the same queries
+on all cores, with both limits enabled. Include a point lookup, tiny
+LIMIT, empty selection, mixed projection and forced spill as controls.
+Track rows expanded, input batches, spills, peak charged memory, costs
+and execution time. Compare each core to its own baseline.
+
+1. Feed a nullable integer predicate and product through a derived
+   projection into SUM and COUNT. Repeat with a single-use inline CTE.
+   Exercise borrowed input, selected positions, NULL masks, ordered
+   overflow and demand. Start with safe Rust slices and TypeScript
+   typed arrays. Preserve exact integers beyond the JavaScript safe
+   integer range. Evaluate hardware SIMD independently where it helps.
+2. Cross a materialized CTE with owned blocks and independent readers.
+   Add GROUP BY through finalization and top-K, including text payload
+   ownership and decimal prefix accounting. Test the same queries with
+   thresholds just below, at and above successful cost and peak memory.
+3. Use the measured conversion counts to prioritize remaining joins,
+   DISTINCT, windows, membership and set operations. Retain row evaluation
+   for unsupported shapes. Require a demonstrated gain before copying a
+   specialized kernel. Land independently verified changes incrementally.
+
+Use the [shared contract](spec-tiers.md) throughout. For an internal
+optimization compare the ordinary and optimized paths within each core
+and use the shared corpus and NoREC across cores. For a change to an
+observable checkpoint, specify the bound on unpaid work, which error
+wins and what a failed statement charges. Update the spec, fixtures
+and all three implementations together. A common batch boundary can
+simplify those changes while allowing each core to choose its own
+physical width. Keep checks before expensive variable-size work and
+before enlarging retained state. The physical batch size need not become
+part of the SQL contract.

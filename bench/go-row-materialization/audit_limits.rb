@@ -22,7 +22,16 @@ baseline = "09a4a6700a791f22077b6c3715153bb15589340d"
 readers = MODE.start_with?("review-limits-readers")
 joins = MODE.start_with?("review-limits-joins")
 pipelines = MODE.start_with?("review-limits-pipeline")
-if pipelines
+derived = MODE.start_with?("review-limits-derived")
+if derived
+  baseline = "c424eb1522bee63d06ea368dadb65a799c4f4e12"
+  sources = sources.slice("cte", "sum").merge(
+    "owned" => "full_scan_chainpipe_materialized", "text" => "full_scan_textpipe_materialized",
+    "layers" => "derived_layers", "decimal" => "derived_decimal", "distinct" => "derived_distinct",
+    "inline" => "full_scan_chainpipe_group"
+  )
+  names = sources.values + %w[limited_cost limited_memory]
+elsif pipelines
   baseline = "74cf3bc1de822080253c5f9d088c2c7b4bdc3401"
   sources = sources.slice("chain", "sum").merge(
     "group" => "full_scan_chainpipe_group", "float" => "full_scan_chainpipe_float",
@@ -63,6 +72,19 @@ end
 groups = {}
 edit("bench/corpus/benchmarks.toml") do |s|
   blocks = s.split(/(?=^\[\[bench\]\]$)/).to_h { |b| [b[/^name = "([^"]+)"/, 1], b] }
+  if derived
+    # Retain the original setup and expected row count in each variant.
+    {
+      "derived_layers" => ["control_ghaving_cte", "FROM (SELECT k,w+2 AS v FROM (SELECT k,v-2 AS w FROM c WHERE k<>0 OFFSET 13) a LIMIT 90000) b"],
+      "derived_decimal" => ["control_totals_cte", "FROM (SELECT k,price*2 AS price FROM c LIMIT 90000 OFFSET 19) a"],
+      "derived_distinct" => ["control_count_distinct_text", "FROM (SELECT tag FROM c WHERE v>0 OFFSET 17) a"]
+    }.each do |name, (base, input)|
+      block = blocks.fetch(base).sub(%(name = "#{base}"), %(name = "#{name}"))
+      block.sub!(/FROM c\b/, input) or abort "missing CTE in #{base}"
+      blocks[name] = block
+      s << "\n" << block
+    end
+  end
   sources.each do |suffix, source|
     variants = groups[source] = [source]
     %w[cost mem both].each do |setting|
@@ -94,7 +116,7 @@ iterations(%w[control_update], 100, 1600)
 iterations(%w[small_point typed_operand expr_operand stage mixed_stage] +
   groups.values_at("numeric", "audit_rank", "audit_dedup_count").compact.flatten, 3, 25)
 iterations(names, 5, 40) if readers
-iterations(names, 3, 10) if joins || pipelines
+iterations(names, 3, 10) if joins || pipelines || derived
 if MODE.end_with?("-trace")
   unpack(HEAD_REV, "impl/go")
   names = groups.values.flatten
@@ -116,6 +138,11 @@ if MODE.end_with?("-trace")
     "spillhost" => {"osSpillHost) create" => "spill_files"},
     "cost" => {"costMeter) Charge" => "charges"}
   )
+  if derived
+    probes("pipeline_group" => {"pipelineGroups) accumulate" => ["group_rows", "kept"]},
+           "typed_relation" => {"typedReader) appendSelection" => "output_batches"},
+           "typed_distinct" => {"typedReader) foldDistinct" => "distinct_folds"})
+  end
   if pipelines
     probes("pipeline_group" => {"pipelineGroups) accumulate" => ["group_rows", "kept"]},
            "pipeline" => {"inlinePipeline) nextInput" => "pulls"})
@@ -141,6 +168,17 @@ if MODE.end_with?("-trace")
   counts = names.to_h { |name| [name, JSON.parse(File.read(File.join(OUT, "#{name}.json")))] }
   groups.each_value do |variants|
     abort "cost mismatch for #{variants}" unless variants.map { |n| counts[n].fetch("cost") }.uniq.one?
+  end
+  if derived
+    sources.except("cte", "sum", "inline").each do |suffix, source|
+      groups.fetch(source).each do |name|
+        row = counts.fetch(name)
+        abort "row expansion for #{name}" unless row.fetch("block_rows", 0).zero?
+        abort "no typed output for #{name}" unless row.fetch("output_batches", 0).positive?
+        counter = suffix == "distinct" ? "distinct_folds" : "group_rows"
+        abort "consumer declined for #{name}" unless row.fetch(counter, 0).positive?
+      end
+    end
   end
   if pipelines
     sources.except("sum", "lazy").each_value do |source|
