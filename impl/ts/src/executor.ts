@@ -33874,14 +33874,9 @@ export class Engine {
     return plan.aggSpecs.every((s) => vectorizedSpecEligible(s));
   }
 
-  // execVectorizedAgg runs a vectorizedAggEligible plan and returns the already-grouped output as a
-  // "project"-mode buffer Emitter under the query's LIMIT/OFFSET window — exactly the emitter the scalar
-  // aggregate branch returns, so emission + cost are identical either way. It reuses the scalar scan
-  // (materializeRel) + WHERE for exact cost + survivor determination, then folds each aggregate over the
-  // survivors with the shared Acc (byte-identical acc state, hence finalize). A file-backed store gathers
-  // only its touched columns columnar (aggColumnar — never a full-width row, the allocation dividend); an
-  // in-memory store (or a columnar decline) folds over the materialized rows. The caller gates it to
-  // the unmetered lane, or runs it as an attempt under a cost ceiling (cost.md §6.1).
+  // Run a vectorizedAggEligible plan. The aggregate scan accounts for its input independently
+  // of the final LIMIT/OFFSET window. Under a cost ceiling the caller runs the scan as a
+  // metered attempt (cost.md §6.1).
   private execVectorizedAgg(
     plan: SelectPlan,
     env: EvalEnv,
@@ -33899,10 +33894,6 @@ export class Engine {
   ): Steps<Emitter> {
     const gset = plan.groupSets[0]!;
 
-    // Columnar fast path (packed-leaf.md §11 Tracks A2–A4): a file-backed aggregate folds only its
-    // touched columns during the tree walk — never a full-width row — evaluating any WHERE per record on
-    // the stored bytes where it can. Declines (null) to the row path below for an in-memory store.
-    // Cost-neutral by construction (aggColumnar charges the identical scan block).
     const lane = yield* this.aggColumnarSteps(plan, gset, env, params, meter);
     if (lane?.kind === "columns")
       return yield* this.emitGroupColumnsSteps(plan, lane.groups, lane.work, env, meter);
@@ -34006,16 +33997,10 @@ export class Engine {
     return { rows: srows, start: Number(start), end: Number(end), mode: "project" };
   }
 
-  // aggColumnar runs the columnar aggregate lane (packed-leaf.md §11 Tracks A2–A4): it walks the single
-  // base relation's bound once, evaluates any WHERE per record as a span filter (compileSpanPred — atoms
-  // on the stored bytes, generic predicates over a reusable scratch row), and folds each survivor's
-  // touched columns straight into its accumulator — never a full-width Row, and COUNT(col) reads only
-  // nullness. Resident grouped results leave as columns in first-appearance order.
-  // Returns null (declining to the caller's row path) when the store is in-memory (its Decoded leaves
-  // share rows zero-copy), or when a needed column ordinal is out of range / unmasked (a safety net, never
-  // expected for an eligible plan). Cost-neutral by construction: same pageRead (plus each admitted
-  // record's chain pages) / valueDecompress / storageRowRead / operatorEval (the filter) /
-  // aggregateAccumulate / rowProduced as the row path.
+  // Try the typed chain's resident group states over packed or decoded leaves. On decline,
+  // decoded leaves return to the caller's row path. File-backed scans use the ordinary columnar
+  // fold (packed-leaf.md §11 Tracks A2–A4), applying WHERE before accumulating each survivor.
+  // Resident groups leave as columns in first-appearance order.
   private aggColumnar(
     plan: SelectPlan,
     gset: GroupSet,

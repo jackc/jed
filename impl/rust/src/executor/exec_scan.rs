@@ -3130,15 +3130,9 @@ impl Engine {
         plan.agg_specs.iter().all(vectorized_spec_eligible)
     }
 
-    /// Run a [`vectorized_agg_eligible`](Engine::vectorized_agg_eligible) plan and return the already-
-    /// grouped output as an [`Emitter::Buffer`] with [`EmitMode::Project`] under the query's
-    /// LIMIT/OFFSET window — exactly the emitter the scalar aggregate branch returns, so emission +
-    /// cost are identical either way. It reuses the scalar scan ([`materialize_rel`](Engine::materialize_rel))
-    /// + `WHERE` for exact cost + survivor determination, then folds each aggregate over the survivors
-    /// with the shared [`Acc`] (byte-identical acc state, hence finalize). A file-backed store gathers
-    /// only its touched columns columnar ([`agg_columnar`](Engine::agg_columnar) — never a full-width
-    /// row, the allocation dividend); an in-memory store (or a columnar decline) folds over the
-    /// materialized rows. Only runs on the unmetered lane (the caller gates).
+    /// Run a [`vectorized_agg_eligible`](Engine::vectorized_agg_eligible) plan. The aggregate
+    /// scan accounts for its input independently of the final LIMIT/OFFSET window. Under a cost
+    /// ceiling the caller runs the scan as a metered attempt (cost.md §6.1).
     #[inline(never)]
     pub(crate) fn exec_vectorized_agg(
         &self,
@@ -3148,11 +3142,6 @@ impl Engine {
     ) -> Result<Emitter> {
         let gset = &plan.group_sets[0];
 
-        // A2/A3 columnar fast path (packed-leaf.md §11 Track A2/A3): a file-backed aggregate gathers
-        // only its touched columns into dense lanes and folds columnar — never a full-width row. A
-        // WHERE predicate (A3) is applied over the lanes into a selection vector rather than forcing
-        // the row path. Declines (None) to the row path below for an in-memory store or a spillable
-        // touched column. Cost-neutral by construction (agg_columnar charges the identical scan block).
         let srows = match self.agg_columnar(plan, gset, env, meter)? {
             Some(result) => return self.emit_lane_groups(plan, result, env, meter),
             // The lane declined a grouped fold on a spill-capable host: the bounded-spill lane, never
@@ -3325,17 +3314,10 @@ impl Engine {
         })
     }
 
-    /// Run the columnar aggregate lane (packed-leaf.md §11 Tracks A2–A4): walk the single base
-    /// relation's bound once, evaluate any `WHERE` per record as a span filter ([`LaneFilter`] — atoms on
-    /// the stored bytes, generic predicates over a reusable masked scratch row), and fold each
-    /// survivor's touched columns straight into its accumulator — never a full-width row, and
-    /// `COUNT(col)` reads only nullness. Resident groups leave as columns in first-appearance order.
-    /// Returns `None` (declining to the caller's row path) when the store is
-    /// in-memory (its Decoded leaves share their rows zero-copy, so a lane gather would only add
-    /// allocation), or when a needed column ordinal is out of range / unmasked (a safety net, never
-    /// expected for an eligible plan). Cost-neutral by construction: same page_read (plus each admitted
-    /// record's chain pages) / value_decompress / storage_row_read / operator_eval (the filter) /
-    /// aggregate_accumulate / row_produced as the row path.
+    /// Try the typed chain's resident group states over packed or decoded leaves. On decline,
+    /// decoded leaves return to the caller's row path. File-backed scans use the ordinary columnar
+    /// fold (packed-leaf.md §11 Tracks A2–A4), applying WHERE before accumulating each survivor.
+    /// Resident groups leave as columns in first-appearance order.
     ///
     /// On a spill-capable host a grouped fold is bounded by `work_mem` (Track A5): past it the group
     /// table is handed over to the spill structures, the rest of the scan folds into those, and the
