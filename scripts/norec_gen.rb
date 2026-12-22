@@ -7783,7 +7783,7 @@ def gen_leaf_expr_group(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.aggregate_filter query.having query.group_by query.group_by_expr query.order_by
            query.order_by_expr query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic expr.decimal_arithmetic
-           expr.case expr.like expr.text_concat func.casing func.abs types.i16 types.i32 types.i64 types.text types.f64 types.decimal cast.operator null.three_valued]
+           expr.case expr.like expr.text_concat func.casing func.abs types.i16 types.i32 types.i64 types.text types.f64 types.decimal cast.operator resource.cost_metering resource.cost_limit null.three_valued]
   out = header(seed, req, "computed groups versus a no-op aggregate filter")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, n i32, x f64, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -7964,6 +7964,20 @@ def gen_leaf_expr_group(seed)
     sql = "SELECT id%521, avg(n::i64)#{filter} AS a, sum(n::i64)#{filter} FROM t GROUP BY id%521 " \
           "ORDER BY a, id%521 LIMIT 17 OFFSET 249"
     q(out, "IDD", sql, expected)
+  end
+  # With a ceiling, repeated fixed-slot totals still owe all prefix
+  # charges. The non-NULL count can come from the shared average.
+  operand = "n::numeric(16,6)"
+  metered = expected.each_slice(3).flat_map do |key, mean, sum|
+    total = sum == "NULL" ? sum : "#{sum}.000000"
+    count = buckets.fetch(key.to_i * 4096).count { |r| r[2] }
+    [key, mean, total, total, count.to_s]
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 10000000"
+    sql = "SELECT id%521, avg(#{operand})#{filter} AS a, sum(#{operand}), sum(#{operand}), count(#{operand}) " \
+          "FROM t GROUP BY id%521 ORDER BY a, id%521 LIMIT 17 OFFSET 249"
+    q(out, "IDDDI", sql, metered)
   end
   ns = rows.filter_map { |r| r[2] }
   expected = [ns.sum.to_s, tlp_avg(ns.sum, ns.size)]

@@ -1,6 +1,6 @@
 # Exact totals across a change of scale, a carry beyond 128 bits, and
 # cancellation. The decimal result cap applies only at finalization.
-# requires: ddl.create_table, ddl.primary_key, dml.insert_multi_row, query.select, query.aggregates, query.where_eq, query.comparison_order, expr.case, expr.decimal_arithmetic, types.i32, types.decimal, types.boolean, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert_multi_row, query.select, query.aggregates, query.where_eq, query.comparison_order, expr.case, expr.decimal_arithmetic, types.i32, types.decimal, types.boolean, resource.cost_metering, resource.cost_limit, query.group_by, query.order_by, query.having, query.logical_connectives, null.three_valued
 
 statement ok
 CREATE TABLE terms (id i32 PRIMARY KEY, x numeric)
@@ -37,3 +37,27 @@ true
 
 statement error 22003
 SELECT sum(9e131071) FROM terms
+
+# Fixed slots with a shared AVG count, a repeated SUM and a hidden
+# AVG in HAVING. Each SUM and AVG owes the full prefix work.
+statement ok
+CREATE TABLE fixed_terms (id i32 PRIMARY KEY, k i32, x numeric(28,2))
+
+statement ok
+INSERT INTO fixed_terms VALUES (1,1,12345678901234567890.25),(2,2,NULL),(3,1,-12345678901234567889.25),(4,1,NULL)
+
+# max_cost: 81
+# cost: 80
+query IIDDD nosort
+SELECT k,count(x),sum(x),avg(x),sum(x) FROM fixed_terms GROUP BY k HAVING avg(x)>0 OR count(x)=0 ORDER BY k
+----
+1
+2
+1.00
+0.50000000000000000000
+1.00
+2
+0
+NULL
+NULL
+NULL

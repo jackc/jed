@@ -603,6 +603,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     is shared by typed readers of an immutable resident column.
     [Metered group results](spec/design/go-typed-execution.md#resident-group-results-under-cost-ceilings)
     retain typed finalization and ordering inside the packed aggregate attempt.
+    [Metered exact aggregates](spec/design/go-typed-execution.md#exact-aggregate-state-under-cost-ceilings)
+    share native totals and counts while charging every logical prefix.
 
 ---
 

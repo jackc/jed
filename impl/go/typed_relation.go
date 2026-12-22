@@ -978,11 +978,9 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 			continue // already folded in scan order
 		}
 		if a.plan == planSumDecimal || a.plan == planAvg {
-			before := m.Accrued
-			if err := a.addSlots(col, active, m); err != nil {
+			if err := a.addSlots(col, active, reuse.extra(j), m); err != nil {
 				return err
 			}
-			chargeSharedTotal(m, before, reuse.extra(j))
 			continue
 		}
 		c := multiColumn{accs: accs[j : j+1], ty: &r.operands[j], sum: a.plan == planSumInt || a.floatSum != nil, extrema: a.plan == planMin || a.plan == planMax}

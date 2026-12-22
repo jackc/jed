@@ -235,7 +235,6 @@ func (r *leafRun32) sharedStats(nulls []byte, first int, f rangeFold32, match *[
 // column starts with the original bits, including this column's NULLs.
 func (c *multiColumn) fold(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {
 	if c.slots {
-		before := m.Accrued
 		var active [4]uint64
 		selectionWords(&active, selected, end-first, selected != nil)
 		for j, w := range active {
@@ -245,13 +244,12 @@ func (c *multiColumn) fold(r *paxRegion, first, end int, selected *[32]byte, m *
 			for live := bits.Reverse64(w &^ leafBitmapWord(r.bitmap, first+j*64)); live != 0; live &= live - 1 {
 				v := r.decimalWords(first + j*64 + bits.TrailingZeros64(live))
 				for _, a := range c.accs {
-					if err := a.addSlot(v, c.ty.DecScale, m); err != nil {
+					if err := a.addSlot(v, c.ty.DecScale, int64(c.extra), m); err != nil {
 						return err
 					}
 				}
 			}
 		}
-		chargeSharedTotal(m, before, int64(c.extra))
 		return nil
 	}
 	if c.floating {

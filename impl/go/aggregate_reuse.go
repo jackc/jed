@@ -11,7 +11,12 @@ type aggregateReuse []struct {
 // have already assigned a column index to each distinct bound expression.
 // Pipeline inputs use the producing slot, not the position in the SELECT.
 func sharedAggregates(specs []aggSpec, roots []*typedExpr, m *costMeter, grouped bool) aggregateReuse {
-	if len(specs) < 2 || len(specs) > maxTypedSlots || !m.canBatchCosts() || m.cancel != nil || m.queryMemoryActive() {
+	if len(specs) < 2 || len(specs) > maxTypedSlots || m.cancel != nil || m.queryMemoryActive() {
+		return nil
+	}
+	// Only packed scans can discard a reordered fold and replay from
+	// the meter checkpoint when a statement or lifetime ceiling trips.
+	if roots != nil && !m.canBatchCosts() {
 		return nil
 	}
 	var reuse aggregateReuse
@@ -82,14 +87,6 @@ func (r aggregateReuse) extra(i int) int64 {
 		return 0
 	}
 	return int64(r[i].extra)
-}
-
-// The deltas cover only additions to a single exact total. Every
-// logical user would have visited the same prefixes in the same order.
-func chargeSharedTotal(m *costMeter, before, extra int64) {
-	if extra != 0 {
-		m.Charge(extra * (m.Accrued - before))
-	}
 }
 
 // Once row execution resumes, every logical slot folds independently.

@@ -3031,7 +3031,8 @@ Include the logical coefficient payload in every retained copy of an
 exact result and every charged sort key. A computed numeric key, like a
 computed text key, may cross the remaining sort budget during decoration.
 Hand off the evaluated prefix without repeating its expressions. Keep
-existing row execution for active query memory accounts and cost ceilings.
+existing row execution for active query memory accounts. See also
+[resident group results under cost ceilings](#resident-group-results-under-cost-ceilings).
 
 ### Measurements for exact numeric group results
 
@@ -3088,8 +3089,9 @@ Preserve argument and accumulation charges for each occurrence.
 Every copy of an exact fold has the same running coefficient and count,
 so repeat its decimal work and change in logical size. Repeated extrema
 likewise owe their comparisons and winner sizes. Budget the original
-logical group entries, sort keys and result columns. Leave folds with
-cost ceilings, cancellation or active query memory accounts independent.
+logical group entries, sort keys and result columns. Keep folds independent
+with cancellation or active query memory accounts. Under a ceiling,
+share only inside the [packed attempt](#exact-aggregate-state-under-cost-ceilings).
 
 Finalize at the first occurrence in aggregate order. Later slots can
 borrow completed immutable columns, including their NULL bitmaps.
@@ -4044,3 +4046,23 @@ leaves one unit after the last projection. Go tests compare the packed
 attempt with forced ordinary execution on both sides of the limit,
 including per-pull progress and spill thresholds. Reproduce the main
 benchmark with `mise run experiment:go-executor-audit groupcost`.
+
+## Exact aggregate state under cost ceilings
+
+Inside the [packed aggregate attempt](cost.md#61-the-columnar-lanes-under-a-ceiling),
+use the same native exact totals and repeated aggregate bindings with
+statement and lifetime ceilings as without them. This applies to both
+whole-table and grouped scans. Before each selected non-NULL addition,
+charge the aligned prefix work for every SUM and AVG using the total
+and check the meter before expanding the coefficient. The inputs and
+prefixes are identical for each user. COUNT can read AVG's count without
+owing any coefficient work. Keep argument, accumulation and logical
+group size charges for every occurrence, including hidden aggregates.
+
+A guard can trip earlier inside the attempt when several logical
+charges are combined. Discard and replay from the meter checkpoint
+to determine the exact error, spend and winning ceiling. Restore
+independent states on a transition to ordinary rows or spill within
+the attempt. Pending counts need no value comparisons. Keep the
+existing per-comparison checks for variable-width extrema and the
+existing restrictions on cancellation, query memory and pipelines.

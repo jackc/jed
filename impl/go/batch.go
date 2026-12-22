@@ -681,11 +681,18 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		if packed {
 			fold, ok := compileGroupRangeFold(plan, store.colTypes, unitCols, env, keyCols)
 			if fold.extrema != nil && !meter.canBatchCosts() {
-				ok = false // variable-width comparisons guard each pair
+				// Pending counts read only validity. Variable-width extrema
+				// still need a guard before each comparison.
+				for i := range fold.extrema.ops {
+					if fold.extrema.ops[i].plan != planCount {
+						ok = false
+						break
+					}
+				}
 			}
-			// Decimal additions have their own Step and variable-size group
-			// reservations. Preserve their exact order whenever observable.
-			if fold.decimalGrowth != 0 && (!meter.canBatchCosts() || meter.cancel != nil || bounded && charge.active()) {
+			// Exact additions check every prefix inside the discardable
+			// attempt. Keep poll and memory reservation order when observed.
+			if fold.decimalGrowth != 0 && (meter.cancel != nil || bounded && charge.active()) {
 				ok = false
 			}
 			if ok && grouped {

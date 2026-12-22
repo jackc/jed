@@ -121,7 +121,7 @@ func TestLeafGroupReuseExactPrefix(t *testing.T) {
 	if total.count != 3 {
 		t.Fatalf("prefix count %d", total.count)
 	}
-	if err := total.sum.addSlot(signedWords(4), 0, m); err != nil {
+	if err := total.sum.addSlot(signedWords(4), 0, op.extra, m); err != nil {
 		t.Fatal(err)
 	}
 	total.count++
@@ -220,5 +220,70 @@ func TestLeafGroupReuseAverageCount(t *testing.T) {
 		if a[0].count != 7 || a[4].count != 7 || a[1].count != 11 || a[6].count != 0 {
 			t.Fatal("wrong count after replay")
 		}
+	}
+}
+
+// Check the accepted attempt itself. Matching the row outcome alone
+// would also pass if every metered fold silently fell back to rows.
+func TestLeafDecimalReuseCeiling(t *testing.T) {
+	s := laneSession(t, "metered.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32,d numeric(38,0),v i64,n i32)",
+		"INSERT INTO r SELECT g,g%257,CASE WHEN g%257=7 OR g%17=0 THEN NULL WHEN g<1300 THEN 99999999999999999999999999999999999999 ELSE -99999999999999999999999999999999999999 END,(g-700)::i64*1000000000000000,g%23 FROM generate_series(1,1750) g",
+	})
+	const grouped = "SELECT k,count(d),sum(d),avg(d),sum(d),avg(d) FROM r GROUP BY k HAVING avg(d)>0 OR count(d)=0 ORDER BY avg(d) NULLS FIRST,k LIMIT 13"
+	tools := s.engine.session.lane
+	top := laneRowPathSpend(s, grouped)
+	for _, lifetime := range []bool{false, true} {
+		if lifetime {
+			s.setLifetimeMaxCostRaw(s.LifetimeCost() + top + 1)
+		} else {
+			s.setMaxCostRaw(top + 1)
+		}
+		before := tools.fallbacks
+		cur, err := s.queryValues(grouped, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cur.Next() {
+			t.Fatalf("missing group: %v", cur.Err())
+		}
+		em := cur.cursor.(*bufferedScanCursor).em
+		if em.typed == nil || tools.fallbacks != before {
+			t.Fatal("expected accepted typed group results")
+		}
+		for _, b := range em.typed.source.blocks {
+			c := b.columns
+			if c[2].decimals == nil || c[3].decimals == nil || c[2].decimals == c[3].decimals || c[2].decimals != c[4].decimals || c[3].decimals != c[5].decimals {
+				t.Fatal("expected distinct shared SUM and AVG columns")
+			}
+		}
+		for cur.Next() {
+		}
+		if err := cur.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := cur.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s.setMaxCostRaw(0)
+		s.setLifetimeMaxCostRaw(0)
+	}
+
+	// Cross the 128-bit boundary in both directions. Include a computed
+	// operand, a widened total, and a checked narrow sum alongside AVG.
+	for _, q := range []string{
+		grouped,
+		"SELECT count(d),avg(d),sum(d),sum(d),avg(d),count(n),avg(n),sum(n) FROM r WHERE n>1",
+		"SELECT sum(v),count(v),avg(v),sum(v),avg(v) FROM r WHERE v>0",
+		"SELECT k,sum(n*1.012345),avg(n*1.012345),count(n*1.012345),avg(v),sum(v) FROM r GROUP BY k ORDER BY sum(v),k LIMIT 9",
+	} {
+		laneSweepMaxCost(t, s, q, laneRowPathSpend(s, q)/11+1)
+	}
+	laneSweepLifetime(t, s, grouped, top/7+1)
+	for _, budget := range []int{96 * 1024, 1} {
+		s.setWorkMemRaw(budget)
+		s.setMaxCostRaw(laneRowPathSpend(s, grouped) + 1)
+		laneMatchesRowPath(t, s, grouped, "metered spill")
+		s.setMaxCostRaw(0)
 	}
 }

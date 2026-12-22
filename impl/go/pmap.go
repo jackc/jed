@@ -169,7 +169,7 @@ func (n *pnode) foldDecimalAt(i, c int, a *acc, m *costMeter) (bool, error) {
 		if r.width != int(ty.DecSlot) || r.elided {
 			return false, nil
 		}
-		return true, a.addSlot(r.decimalWords(i), ty.DecScale, m)
+		return true, a.addSlot(r.decimalWords(i), ty.DecScale, 0, m)
 	}
 	vb, err := p.dirs.value(c, i, nil)
 	if err != nil {
