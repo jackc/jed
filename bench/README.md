@@ -55,6 +55,8 @@ The [inline integer results](typed-execution/results/2026-12-22-inline/report.md
 measure the first Rust and TypeScript port against that baseline.
 The [materialized CTE results](typed-execution/results/2026-12-22-owned/report.md)
 compare owned blocks and independent readers with the inline port.
+The [integer grouping results](typed-execution/results/2026-12-22-groups/report.md)
+measure chained projections feeding whole and grouped aggregates.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
