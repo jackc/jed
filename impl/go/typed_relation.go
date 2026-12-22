@@ -869,11 +869,15 @@ func (p *typedProjection) next(m *costMeter, dest *typedRelation) ([]Value, erro
 }
 
 func (r *typedReader) retainOutput(dest *typedRelation, i int, m *costMeter) error {
+	r.appendOutput(dest, i)
+	return dest.admitLast(m)
+}
+
+func (r *typedReader) appendOutput(dest *typedRelation, i int) {
 	cols, at := dest.appendSlot()
 	for j, x := range r.roots {
 		cols[j].transfer(at, &r.batch.columns[x.slot], i, &dest.text)
 	}
-	return dest.admitLast(m)
 }
 
 func (p *typedProjection) release(m *costMeter) {
@@ -1085,6 +1089,9 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 			}
 			continue
 		}
+		if r.extrema != nil {
+			r.extrema.prepare(*active, accs, nil)
+		}
 		if err := r.reduceBatch(accs, active, n, m, reuse); err != nil {
 			return err
 		}
@@ -1095,16 +1102,17 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 	return nil
 }
 
-// All operator expressions have succeeded before the first accumulator changes.
+func (r *typedReader) foldCost(n int) int64 {
+	return int64(n)*r.cost + r.batch.extra
+}
+
+// All expressions and pending reductions have succeeded before the first accumulator changes.
 func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *costMeter, reuse aggregateReuse) error {
-	for range n {
-		if err := m.PollStep(); err != nil {
-			return err
-		}
+	if err := m.pollBatch(n); err != nil {
+		return err
 	}
-	m.Charge(int64(n)*r.cost + r.batch.extra)
+	m.Charge(r.foldCost(n))
 	if r.extrema != nil {
-		r.extrema.prepare(*active, accs, nil)
 		r.extrema.commit(accs, nil, m)
 	}
 	var mask [32]byte

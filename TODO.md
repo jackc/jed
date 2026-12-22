@@ -627,6 +627,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     with both limits active. Use this setting as the performance baseline.
     [Resident hash joins with both limits](spec/design/go-typed-execution.md#resident-hash-joins-with-both-limits)
     keep typed build and probe inputs, aggregate batches and ordered match positions.
+    [Inline pipelines with both limits](spec/design/go-typed-execution.md#inline-pipelines-with-both-limits)
+    batch chained filters and projections into whole aggregates, groups and owned CTE blocks.
 
 ---
 

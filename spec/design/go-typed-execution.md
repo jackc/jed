@@ -4621,9 +4621,9 @@ resume from the finalized groups before the first output row. Never
 replay cancellation, host effects or a published result. Preserve the
 existing spill owners, peak charges and lazy projection boundaries.
 
-The next section covers DISTINCT and window readers. Joins and
-expressions that cannot be safely replayed keep the ordinary reader. An inline pipeline has no sealed input
-and keeps its existing cost rules.
+The next section covers DISTINCT and window readers. Expressions that cannot be safely replayed keep the ordinary reader.
+[Inline pipelines](#inline-pipelines-with-both-limits) check each batch
+before advancing their input.
 
 ### Measurements for materialized CTE aggregates under cost ceilings
 
@@ -4828,3 +4828,29 @@ work the executor can already settle a whole run with one budget check.
 
 Run `mise run experiment:go-executor-audit review-limits-joins-trace`
 followed by `mise run experiment:go-executor-audit review-limits-joins`.
+
+## Inline pipelines with both limits
+
+Run eligible inline chains in batches under statement and lifetime cost
+ceilings, including with a live query memory account. The unit of speculation
+is one packed leaf window of at most 256 rows, capped by each producer's
+remaining demand. Public cursor pulls remain lazy. This implements the
+[existing pipeline checkpoints](cost.md#chains-of-inline-relations) without
+changing their observable order.
+
+Take the smaller remaining cost budget. Subtract the scan, each link's
+actual filter and projection charges, and the consumer's key, hash and fold
+work before advancing any input window. Stage text winners and exact running
+totals privately, checking decimal work before each addition. A batch that
+would reach either ceiling, trap or cross a memory or spill boundary resumes
+ordered pulls at its first row. Only committed groups and totals survive.
+Completed groups can replay HAVING and ordering from the finalized output.
+For each run of up to 256 cancellation steps the meter can advance the
+sampling counter once and poll if the run includes the sampling point.
+No additional limit setting or separate unmetered executor is needed.
+
+Owned output rows have positive, cumulative reservations. Admit the batch
+once at its total size, counting repeated text and decimal payloads separately.
+Grouped state can shrink, so it still needs the peak within the batch and
+the separate end-of-row spill check. Neither case requires a second scan
+of previously committed input.

@@ -293,6 +293,22 @@ func (m *costMeter) PollStep() error {
 	return nil
 }
 
+// pollBatch advances the sampling phase for at most 256 consecutive
+// PollStep calls. Only the step starting at phase zero can poll.
+func (m *costMeter) pollBatch(n int) error {
+	if m.cancel == nil || n == 0 {
+		return nil
+	}
+	if m.cancelSteps == 0 || int(m.cancelSteps)+n > 256 {
+		if err := m.Poll(); err != nil {
+			m.cancelSteps = 1
+			return err
+		}
+	}
+	m.cancelSteps += uint8(n)
+	return nil
+}
+
 // Guard enforces the ceilings: it aborts if the per-statement max_cost (54P01) OR the session
 // lifetime_max_cost (54P02) has been REACHED (>=, CLAUDE.md §13 — "the instant accrued cost
 // reaches it, execution aborts"). When both are over, the one REACHED FIRST wins — the ceiling

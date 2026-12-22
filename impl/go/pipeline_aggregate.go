@@ -24,7 +24,7 @@ func (p *inlinePipeline) aggregate() (emitter, error) {
 		return emitter{}, err
 	}
 	// Resume at the first uncommitted record. This is also the complete
-	// path for nonnumeric inputs, guarded folds and EXPLAIN ANALYZE.
+	// path for unsupported inputs, boundary folds and EXPLAIN ANALYZE.
 	for !p.child.done {
 		ok, err := p.nextInput()
 		if err != nil {
@@ -76,29 +76,43 @@ func foldPipelineRow(plan *selectPlan, accs []*acc, row storedRow, env *evalEnv,
 func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *typedRelation) error {
 	c := &p.child
 	m := c.meter
-	if c.done || p.left == 0 || c.profile != nil || !m.canBatchCosts() || c.eng.laneTools().relationsOff || c.scan.store.paging == nil {
+	tools := c.eng.laneTools()
+	if c.done || p.left == 0 || c.profile != nil || c.scan.store.paging == nil ||
+		tools.relationsOff || tools.ceilingOff && !m.canBatchCosts() {
 		return nil
 	}
 	scan := compileTypedScan(c.plan, c.scan.store, c.env, c.offset)
 	if scan == nil {
-		c.eng.laneTools().typed.declinedExpression++
+		tools.typed.declinedExpression++
 		return nil
 	}
 	chain := p.bindChain(scan, groups)
 	if chain == nil {
-		c.eng.laneTools().typed.declinedExpression++
+		tools.typed.declinedExpression++
 		return nil
 	}
 	r := chain[len(chain)-1].reader
 	var reuse aggregateReuse
 	if accs != nil {
 		reuse = sharedAggregates(r.plan.aggSpecs, r.roots, m, false)
+		if !m.canBatchCosts() {
+			r.stagePipelineTotals(accs)
+		}
 	}
 	cur := c.scan.cur
 	for c.limit == nil || c.produced < *c.limit {
 		demand := p.demand(typedBatchRows)
 		if demand == 0 {
 			break
+		}
+		// Never speculate beyond the remaining number of payable reads.
+		left, limited := m.headroom()
+		if !limited {
+			left = math.MaxInt64
+		} else if left <= costs.StorageRowRead {
+			return nil
+		} else {
+			demand = int(min(int64(demand), (left-1)/costs.StorageRowRead))
 		}
 		fr, err := cur.nextLeaf()
 		if err != nil {
@@ -110,7 +124,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		if scan.node != fr.node {
 			scan.node = fr.node
 			if !scan.acceptsLeaf(fr.node) {
-				c.eng.laneTools().typed.declinedLayout++
+				tools.typed.declinedLayout++
 				return nil
 			}
 		}
@@ -128,7 +142,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 			first = fr.hi - n
 		}
 		if !scan.prepare(first, n, cur.reverse, c.passed) {
-			c.eng.laneTools().typed.replayed++
+			tools.typed.replayed++
 			return nil
 		}
 		passed := int64(selectedCount(&scan.batch.selected))
@@ -138,6 +152,13 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		}
 		var active [4]uint64
 		charge := int64(n)*costs.StorageRowRead + produced*(costs.RowProduced+scan.projectCost)
+		for _, cost := range scan.charges[:n] {
+			charge += cost
+		}
+		if charge >= left {
+			tools.typed.replayed++
+			return nil
+		}
 		if produced > 0 {
 			// Above this bound an i32 SUM needs a checked prefix per row.
 			if dest == nil && c.produced+produced > math.MaxUint32 {
@@ -148,34 +169,54 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 			for i := range chain {
 				link := &chain[i]
 				if !link.prepare(&active, n, count, i == 0 && cur.reverse) {
-					c.eng.laneTools().typed.replayed++
+					tools.typed.replayed++
 					return nil
 				}
 				charge += link.cost
+				if charge >= left {
+					tools.typed.replayed++
+					return nil
+				}
 				count = link.produced
 			}
 			if count > 0 && groups != nil && !groups.evaluateKeys(r, &active) {
 				return nil
 			}
 			if dest == nil && count > 0 && !r.evaluate(&active) {
-				c.eng.laneTools().typed.replayed++
+				tools.typed.replayed++
 				return nil
 			}
 		}
+		// The consumer settles its own charges. Include them in the proof
+		// before publishing any groups, owned slots or window positions.
 		kept := selectedCount(&active)
-		if dest != nil && kept != 0 && m.queryMemoryActive() && !r.outputFits(dest, &active, m.query) {
-			c.eng.laneTools().typed.declinedBudget++
-			return nil
-		}
-		if groups != nil && kept != 0 && !groups.prepare(r, active, kept) {
-			c.eng.laneTools().typed.declinedBudget++
-			return nil
-		}
-		for _, cost := range scan.charges[:n] {
-			if err := m.PollStep(); err != nil {
-				return err
+		left -= charge
+		if kept != 0 && dest == nil {
+			left -= r.foldCost(kept)
+			if left <= 0 {
+				tools.typed.replayed++
+				return nil
 			}
-			charge += cost
+		}
+		if kept != 0 {
+			switch {
+			case dest != nil:
+				if m.queryMemoryActive() && !r.reserveOutput(dest, &active, kept, m.query) {
+					tools.typed.declinedBudget++
+					return nil
+				}
+			case groups != nil:
+				if !groups.prepare(r, active, kept, left) {
+					tools.typed.declinedBudget++
+					return nil
+				}
+			case r.extrema != nil && !r.extrema.probe(active, accs, nil, left):
+				tools.typed.replayed++
+				return nil
+			}
+		}
+		if err := m.pollBatch(n); err != nil {
+			return err
 		}
 		m.Charge(charge)
 		if produced > 0 {
@@ -184,10 +225,8 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 				if link.window == nil {
 					break
 				}
-				for range link.produced {
-					if err := m.PollStep(); err != nil {
-						return err
-					}
+				if err := m.pollBatch(link.produced); err != nil {
+					return err
 				}
 				link.window.skip -= int64(link.skipped)
 				if link.window.left >= 0 {
@@ -202,15 +241,13 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		} else {
 			fr.lo += n
 		}
-		c.eng.laneTools().pipelineBatches++
+		tools.pipelineBatches++
 		if kept != 0 {
 			switch {
 			case dest != nil:
 				for i := range r.batch.rows {
 					if active[i/64]&(uint64(1)<<(63-i%64)) != 0 {
-						if err := r.retainOutput(dest, i, m); err != nil {
-							return err
-						}
+						r.appendOutput(dest, i)
 					}
 				}
 			case groups != nil:
@@ -227,23 +264,38 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 	return nil
 }
 
-// The batch must fit before committing any charges. Keep the real
-// reservations per row in retainOutput, including duplicate text slots.
-func (r *typedReader) outputFits(dest *typedRelation, active *[4]uint64, q queryAccount) bool {
-	left := q.limit - *q.used
-	for i := range r.batch.rows {
-		if active[i/64]&(uint64(1)<<(63-i%64)) == 0 {
+// A whole fold needs one provisional total per exact sum. Immutable wide
+// digits let the probe copy the running prefix without copying its limbs.
+func (r *typedReader) stagePipelineTotals(accs []*acc) {
+	for j, a := range accs {
+		if a.plan != planSumDecimal && a.plan != planAvg {
 			continue
 		}
-		left -= dest.rowBytes()
-		for _, x := range r.roots {
-			left -= r.batch.columns[x.slot].payloadBytes(i)
+		if r.extrema == nil {
+			r.extrema = &pendingReductions{source: &r.typedExpressions}
 		}
-		if left < 0 {
-			return false
+		r.extrema.ops = append(r.extrema.ops, pendingReduction{
+			spec: j, slot: r.roots[j].slot, plan: a.plan, whole: new(acc),
+		})
+	}
+}
+
+// Owned rows only grow the account, so the last row sets the peak.
+// Repeated projections owe separate payload charges even for shared slots.
+func (r *typedReader) reserveOutput(dest *typedRelation, active *[4]uint64, kept int, q queryAccount) bool {
+	size := int64(kept) * dest.rowBytes()
+	for _, x := range r.roots {
+		c := &r.batch.columns[x.slot]
+		if c.class != layoutVarbytes && c.class != layoutDecimal {
+			continue
+		}
+		for j, w := range active {
+			for ; w != 0; w &= w - 1 {
+				size += c.payloadBytes(j*64 + 63 - bits.TrailingZeros64(w))
+			}
 		}
 	}
-	return true
+	return q.tryReserve(size)
 }
 
 // Each link borrows just the slots its reader references. Window changes

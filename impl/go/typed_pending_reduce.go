@@ -29,6 +29,7 @@ type pendingReduction struct {
 	computed   *batchColumn
 	decimal    *decimalExtrema
 	total      *pendingTotal
+	whole      *acc // one provisional exact total for a whole-table pipeline
 	// One slot per group touched in this batch. For extrema, zero keeps
 	// the previous winner and i+1 borrows input i. COUNT stores a count.
 	// For a staged total, one marks the scratch prefix as initialized.
@@ -37,7 +38,7 @@ type pendingReduction struct {
 	committed denseVector[Value] // COUNT or decimals imported from a row prefix
 }
 
-// Only a bounded table with a live account stages totals. Wide decimal
+// Groups stage totals for cost or memory admission. Wide decimal
 // digits are immutable, so a shallow copy preserves the replay prefix.
 type pendingTotal struct {
 	scratch [typedBatchRows]decimalTotal
@@ -231,6 +232,15 @@ func (t *pendingReductions) prepareWhole(active [4]uint64, accs []*acc, left *in
 	for k := 0; k < len(t.ops); k++ {
 		op := &t.ops[k]
 		input := op.input(t)
+		if op.whole != nil {
+			*op.whole = *accs[op.spec]
+			m := costMeter{Limit: *left}
+			if op.whole.addSlots(input, &active, costs.DecimalWork, &m) != nil {
+				return false
+			}
+			*left -= m.Accrued
+			continue
+		}
 		if input.class == layoutDecimal && op.plan != planCount {
 			op.reduceDecimal(input, active)
 			if op.decimal.paired() {
@@ -254,7 +264,7 @@ func (t *pendingReductions) prepareWhole(active [4]uint64, accs []*acc, left *in
 	return true
 }
 
-// Pipelines enter only without ceilings.
+// An enclosing attempt can also check costs after the fold.
 func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroups) {
 	t.probe(active, accs, d, math.MaxInt64)
 }
@@ -382,6 +392,10 @@ func (t *pendingReductions) commit(accs []*acc, d *denseGroups, m *costMeter) {
 			// Only the final decimal candidate needs to meet the ordinary
 			// prefix, which can include a wide result from row replay.
 			a, pos := accs[op.spec], op.pending[0]
+			if op.whole != nil {
+				*a = *op.whole
+				continue
+			}
 			if pos == 0 {
 				continue
 			}

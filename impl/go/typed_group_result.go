@@ -115,7 +115,7 @@ func observesGroupAccount(e *rExpr) bool {
 func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *costMeter, bounded bool) groupOutput {
 	// Amortize block allocation and binding over at least half a block.
 	if n < typedBatchRows/2 || p.hasWindow || p.distinct || p.distinctOn != 0 ||
-		m.queryMemoryActive() && !residentGroupExpressions(p) ||
+		(m.queryMemoryActive() || meteredRelationGroups(p, m)) && !residentGroupExpressions(p) ||
 		env.exec.explainActual != nil || env.exec.laneTools().relationsOff {
 		return groupOutput{}
 	}
@@ -518,7 +518,7 @@ func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 			return emitter{}, m.costFirst(err)
 		}
 		if last >= 0 {
-			if live || !m.canBatchCosts() && r.plan.rels[0].cte != nil {
+			if live || meteredRelationGroups(r.plan, m) {
 				return emitter{}, nil
 			}
 			return resumeGroupOrder(r, src, last, m)
@@ -551,14 +551,20 @@ func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 	return r.positionWindow(positions), nil
 }
 
+// Neither a sealed relation nor a completed inline producer can rewind
+// its input when a later HAVING or ORDER BY crosses a cost ceiling.
+func meteredRelationGroups(p *selectPlan, m *costMeter) bool {
+	return !m.canBatchCosts() && (p.rels[0].cte != nil || p.rels[0].derived != nil)
+}
+
 func (out *groupOutput) emit(p *selectPlan, env *evalEnv, m *costMeter, own *blockingOwner, escaped **rowSpool) (emitter, error) {
 	db := env.exec
 	bounded := len(p.groupKeys) > 0 && db.boundedBlockingEligible(p)
 	if out.reader != nil {
 		// A sealed reader has no enclosing scan attempt. On failure,
 		// replay just HAVING and ordering from the complete group output.
-		meteredCTE := !m.canBatchCosts() && p.rels[0].cte != nil
-		if !m.queryMemoryActive() && !meteredCTE {
+		localReplay := meteredRelationGroups(p, m)
+		if !m.queryMemoryActive() && !localReplay {
 			return out.project(m, bounded)
 		}
 		mark := m.mark()
@@ -568,7 +574,7 @@ func (out *groupOutput) emit(p *selectPlan, env *evalEnv, m *costMeter, own *blo
 		}
 		// Cancellation ends the statement. For a packed scan, a cost
 		// failure already causes the enclosing attempt to rewind.
-		if e, ok := err.(*EngineError); ok && (e.State == QueryCanceled || !meteredCTE && m.Guard() != nil) {
+		if e, ok := err.(*EngineError); ok && (e.State == QueryCanceled || !localReplay && m.Guard() != nil) {
 			m.releaseQuery(out.reader.retained)
 			return emitter{}, err
 		}

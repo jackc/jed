@@ -1,5 +1,5 @@
 # Inline chains of filters, windows and projections (cost.md §3).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.subquery_scalar, query.cte, query.table_alias, query.aggregates, query.group_by, query.having, expr.arithmetic, expr.like, expr.text_concat, query.logical_connectives, query.is_null, types.i32, types.i64, types.text, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.subquery_scalar, query.cte, query.table_alias, query.aggregates, query.group_by, query.having, expr.arithmetic, expr.like, expr.text_concat, query.logical_connectives, query.is_null, types.i32, types.i64, types.text, resource.cost_metering, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE pipe_c (id i32 PRIMARY KEY, x i32, tag text)
@@ -15,6 +15,8 @@ SELECT sum(w) FROM (SELECT v+1 AS w FROM (SELECT x*2 AS v FROM pipe_c ORDER BY i
 20
 
 # A chain of single-use CTEs keeps separate windows.
+# max_cost: 31
+# max_query_memory_bytes: 4096
 # cost: 30
 query I nosort
 WITH a AS (SELECT x*2 AS v FROM pipe_c ORDER BY id LIMIT 6), b AS (SELECT v+1 AS w FROM a WHERE v>2 LIMIT 2 OFFSET 1) SELECT sum(w) FROM b WHERE w>5
@@ -22,6 +24,8 @@ WITH a AS (SELECT x*2 AS v FROM pipe_c ORDER BY id LIMIT 6), b AS (SELECT v+1 AS
 20
 
 # Keys and operands follow the immediate producer's column order.
+# max_cost: 1000
+# max_query_memory_bytes: 4096
 query III nosort
 WITH a AS (SELECT id,x*2 AS v FROM pipe_c ORDER BY id DESC LIMIT 5 OFFSET 1), b AS NOT MATERIALIZED (SELECT v+id AS w,id%2 AS k FROM a WHERE id>1 LIMIT 4) SELECT k,count(*),sum(z) FROM (SELECT k,w*2 AS z FROM b WHERE k>=0 OFFSET 1) c GROUP BY k HAVING count(*)>0 ORDER BY k
 ----
@@ -44,6 +48,8 @@ WITH a AS (SELECT id,x*2 AS v FROM pipe_c ORDER BY id DESC LIMIT 5 OFFSET 1), b 
 18
 
 # The text path shares the same window semantics.
+# max_cost: 1000
+# max_query_memory_bytes: 4096
 query TI nosort
 SELECT tag,count(*) FROM (SELECT tag FROM (SELECT tag,id FROM pipe_c ORDER BY id LIMIT 5) a WHERE tag LIKE 'r%' OFFSET 1) b GROUP BY tag ORDER BY tag
 ----

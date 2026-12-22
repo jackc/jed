@@ -7321,7 +7321,7 @@ def gen_leaf_pipeline_chain(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
              query.limit query.offset query.limit_short_circuit query.aggregates query.group_by expr.case expr.text_concat]
   extra += %w[expr.coalesce expr.nullif cast.explicit types.i64 query.order_by_keys query.order_by_expr]
-  out, rows, str = seed_leaf_projections(seed, "nested inline windows", extra)
+  out, rows, str = seed_leaf_projections(seed, "nested inline windows", extra + %w[resource.cost_limit resource.query_memory])
   # Keep the control on the ordinary evaluator via a boolean CASE filter.
   vals = rows.map { |_, k, _, v| k.nil? || k.zero? || !v ? 1 : (v.to_f / k).truncate }
   expected = [vals.sum, *vals.minmax].map(&str)
@@ -7358,9 +7358,13 @@ def gen_leaf_pipeline_chain(seed)
     fold = "SELECT g,count(*),count(v),sum(v),min(v),max(v)"
     test = "v IS NULL OR v>500"
     tail = "GROUP BY g ORDER BY g"
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 1000000"
     q(out, "IIIIII", "WITH a AS (#{scan}), b AS (#{middle}) #{fold} FROM (#{last}) c WHERE #{test} #{tail}", expected)
     # Only the last window owns blocks. Compare this with both a fully
     # inline fold and a separate materialization at every edge.
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 1000000"
     q(out, "IIIIII", "WITH a AS (#{scan}), b AS (#{middle}), c AS MATERIALIZED (#{last}) #{fold} FROM c WHERE #{test} #{tail}", expected)
     q(out, "IIIIII", "WITH a AS MATERIALIZED (#{scan}), b AS MATERIALIZED (#{middle}), c AS MATERIALIZED (#{last}) #{fold} FROM c WHERE CASE WHEN #{test} THEN TRUE ELSE FALSE END #{tail}", expected)
 
@@ -7391,6 +7395,14 @@ def gen_leaf_pipeline_chain(seed)
       [bucket, names.size, *names.minmax].map(&str)
     end
     tail = "GROUP BY bucket ORDER BY bucket"
+    # Folding the entire stream into one group must agree with the
+    # materialized CASE control even with both resource limits armed.
+    names = kept.filter_map { |r| r[2] }
+    whole = [names.size, *names.minmax].map(&str)
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 1000000"
+    q(out, "ITT", "WITH a AS (#{scan}), b AS (#{middle}) SELECT count(name),min(name),max(name) FROM (#{last}) c", whole)
+    q(out, "ITT", "WITH a AS MATERIALIZED (#{scan}), b AS MATERIALIZED (#{control}), c AS MATERIALIZED (#{last}) SELECT count(name),min(name||''),max(name||'') FROM c", whole)
     q(out, "IITT", "WITH a AS (#{scan}), b AS (#{middle}) SELECT bucket,count(name),min(name),max(name) FROM (#{last}) c #{tail}", expected)
     q(out, "IITT", "WITH a AS MATERIALIZED (#{scan}), b AS MATERIALIZED (#{control}), c AS MATERIALIZED (#{last}) SELECT bucket,count(name),min(name||''),max(name||'') FROM c #{tail}", expected)
   end

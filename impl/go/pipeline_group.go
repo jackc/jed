@@ -226,8 +226,8 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 		if plan == planAvg || plan == planSumDecimal {
 			// Decimal prefixes change the resident measure after every fold.
 			// With a finite account retain the exact sequence of reservations.
-			if g.bounded && g.charge.active() {
-				if g.meter.cancel != nil {
+			if g.bounded && g.charge.active() || g.pipeline != nil && !g.meter.canBatchCosts() {
+				if g.pipeline == nil && g.meter.cancel != nil {
 					return false
 				}
 				if r.extrema == nil {
@@ -274,12 +274,12 @@ func (g *pipelineGroups) evaluateKeys(r *typedReader, active *[4]uint64) bool {
 
 // Probe before committing the scan. On a decline, discard the provisional
 // index and repeat this window in order, including its first failed reserve.
-func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) bool {
+func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int, left int64) bool {
 	f := g.fold
 	d := f.dense
 	d.selected = active
 	f.added, f.keyBytes, f.hashCharge = 0, 0, 0
-	if !f.probeBatchKeys(&g.keyExprs, &r.batch) {
+	if !f.probeBatchKeys(&g.keyExprs, &r.batch) || f.hashCharge >= left {
 		return false
 	}
 	bytes := int64(f.added)*g.base + f.keyBytes
@@ -293,7 +293,9 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 		if g.buffered != nil && g.bounded {
 			t.keyOverhead = g.base - g.buffered.keyWidth
 		}
-		t.prepare(active, nil, d)
+		if !t.probe(active, nil, d, left-f.hashCharge) {
+			return false
+		}
 	}
 	if g.buffered != nil {
 		if !g.admitBufferedBatch(bytes, remaining) {
@@ -313,12 +315,10 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 
 func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
 	m := g.meter
-	for range kept {
-		if err := m.PollStep(); err != nil {
-			return err
-		}
+	if err := m.pollBatch(kept); err != nil {
+		return err
 	}
-	m.Charge(int64(kept)*r.cost + r.batch.extra + g.fold.hashCharge)
+	m.Charge(r.foldCost(kept) + g.fold.hashCharge)
 	if r.extrema != nil {
 		r.extrema.commit(nil, g.fold.dense, m)
 	}
@@ -379,13 +379,7 @@ func (c *batchColumn) groupWords(n int, words *[typedBatchRows]uint64) {
 }
 
 func (g *pipelineGroups) finish() (groupOutput, error) {
-	// Only the sealed reader can replay from finalized groups. An
-	// inline pipeline has already advanced its input cursor.
-	types := g.inputTypes
-	if g.pipeline != nil && !g.meter.canBatchCosts() {
-		types = nil
-	}
-	return finishGroups(g.plan, types, g.table, g.fold, g.env, g.meter, g.bounded)
+	return finishGroups(g.plan, g.inputTypes, g.table, g.fold, g.env, g.meter, g.bounded)
 }
 
 // Decimal GROUP BY uses the ordinary scan and filter schedule. Only
@@ -509,7 +503,7 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 				return groupOutput{}, false, nil
 			}
 		}
-		if !g.prepare(r, *active, n) {
+		if !g.prepare(r, *active, n, math.MaxInt64) {
 			tools.declinedBudget++
 			m.rewind(mark)
 			return groupOutput{}, false, nil

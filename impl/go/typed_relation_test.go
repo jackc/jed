@@ -210,6 +210,9 @@ func TestLeafTypedPipelineGroup(t *testing.T) {
 	s.setWorkMemRaw(4096)
 	check(chain, "cost", true)
 	check("SELECT k,count(*),sum(v),min(v),max(v) FROM (SELECT id/32 AS k,p*q AS v FROM r) d GROUP BY k ORDER BY k", "cost", true)
+	s.setMaxCostRaw(1000000)
+	s.setMaxQueryMemoryBytesRaw(1 << 23)
+	check(chain, "cost", true)
 	// The query account can reject a new group even with ample work memory.
 	s.setWorkMemRaw(defaultWorkMem)
 	s.setMaxQueryMemoryBytesRaw(4096)
@@ -459,7 +462,7 @@ func TestLeafTypedPipelineMaterialize(t *testing.T) {
 	const shared = "WITH a AS (SELECT id,v*2 AS z,s FROM r ORDER BY id DESC LIMIT 1651 OFFSET 37), b AS (SELECT z+id AS w,s,id FROM a WHERE z IS NULL OR z>0 LIMIT 731 OFFSET 42), c AS MATERIALIZED (SELECT id,s,s AS dup,coalesce(w,0) AS n FROM b WHERE id%3<>0 LIMIT 413 OFFSET 19) SELECT (SELECT sum(n) FROM c WHERE s IS NULL),(SELECT max(dup) FROM c WHERE n>0),(SELECT count(*) FROM c WHERE s='')"
 	check(shared, "cost", 0, 0, true)
 	check(shared, "cost", 1<<24, 0, true)
-	check(shared, "54P01", 0, 3000, false)
+	check(shared, "54P01", 0, 3000, true)
 	check("WITH c AS MATERIALIZED (SELECT 10/(id-1) AS q FROM (SELECT id,1/(id-703) AS v FROM r ORDER BY id) a LIMIT 701 OFFSET 1) SELECT count(*) FROM c", "cost", 0, 0, true)
 	check("WITH c AS MATERIALIZED (SELECT id,s FROM (SELECT id,s FROM r ORDER BY id DESC LIMIT 1221) a WHERE id>0 LIMIT 517 OFFSET 255) SELECT id,s FROM c ORDER BY id", "cost", 0, 0, true)
 	check("WITH c AS MATERIALIZED (SELECT abs(v) AS n FROM (SELECT v FROM r LIMIT 1441) a LIMIT 831) SELECT sum(n) FROM c", "cost", 0, 0, false)
@@ -470,6 +473,8 @@ func TestLeafTypedPipelineMaterialize(t *testing.T) {
 	const size = 807 * (memoryRow + 3*memoryValue + 2*int64(len("東京")))
 	check(trap, "22012", size, 0, true)
 	check(trap, "54P05", size-1, 0, true)
+	check(trap, "22012", size, 100000, true)
+	check(trap, "54P05", size-1, 100000, true)
 	check(shared, "54P05", 50000, 0, true)
 }
 
@@ -750,6 +755,74 @@ func TestLeafTypedCTEFixedRuns(t *testing.T) {
 						break
 					}
 					left -= n
+				}
+			}
+		}
+	}
+}
+
+// The batch ending at a guard must leave the preceding windows, exact
+// totals and winners intact. Compare the full visible prefix, including
+// the peak of the query account and the spill host's file activity.
+func TestLeafTypedPipelineCeilings(t *testing.T) {
+	s := laneSession(t, "pipeline-limits.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32,d numeric(12,2),tag text)",
+		"INSERT INTO r SELECT g,g%317,CASE WHEN g%7=0 THEN NULL ELSE (g%99-41)/100.0 END,CASE WHEN g%11=0 THEN NULL WHEN g%5=0 THEN '東京' ELSE 'name'||g::text END FROM generate_series(1,1901) g",
+	})
+	tools := s.engine.session.lane
+	run := blockingMemoryRun(t, s, true)
+	const high = 1 << 26
+	const source = "(SELECT k,d,tag FROM r ORDER BY id DESC LIMIT 1751 OFFSET 37) a"
+	const ordered = "SELECT k,sum(d),avg(d),min(tag),max(tag) FROM " + source + " GROUP BY k HAVING count(*)>1 ORDER BY sum(d)+1,k LIMIT 11"
+	for _, sql := range []string{
+		"SELECT count(*),min(tag),sum(d),avg(d),max(tag),min(d),max(d) FROM " + source + " WHERE k>7",
+		ordered,
+		"WITH b AS (SELECT k+1 AS v,d,tag FROM " + source + " WHERE k>0 LIMIT 1307 OFFSET 71) SELECT v,sum(d),avg(d),count(*) FROM b GROUP BY v ORDER BY v LIMIT 13",
+		"SELECT tag,count(*),min(d),max(d) FROM " + source + " GROUP BY tag ORDER BY tag LIMIT 13",
+		"WITH b AS MATERIALIZED (SELECT k,tag,tag AS dup,d FROM " + source + " WHERE k>1 LIMIT 1200 OFFSET 27) SELECT sum(d),max(dup) FROM b",
+		"SELECT sum(z) FROM (SELECT 1/(id-1000) AS z FROM r ORDER BY id) a",
+		"SELECT sum(z) FROM (SELECT 1/(id-1000) AS z FROM r ORDER BY id LIMIT 999) a",
+	} {
+		base := run(sql, true, high, 0)
+		if !strings.HasPrefix(base.out, "cost ") && !strings.HasPrefix(base.out, "22012") {
+			t.Fatal(sql, base.out)
+		}
+		for _, limits := range [][2]int64{{high, base.cost + 1}, {base.peak, base.cost + 1}, {base.peak - 1, base.cost + 1}, {high, base.cost}, {0, base.cost / 2}, {high, base.cost / 2}, {base.peak / 2, base.cost - 2}, {base.peak, base.cost - 1}} {
+			want := run(sql, true, limits[0], limits[1])
+			start := tools.pipelineBatches
+			got := run(sql, false, limits[0], limits[1])
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s limits %v: got %.90s cost %d peak %d spills %v, want %.90s cost %d peak %d spills %v", sql, limits, got.out, got.cost, got.peak, got.files, want.out, want.cost, want.peak, want.files)
+			}
+			if limits[0] == high && limits[1] == base.cost+1 {
+				if tools.pipelineBatches-start < 2 || sql == ordered && tools.typed.ordered != 1 {
+					t.Fatalf("%s: %d batches, paths %+v", sql, tools.pipelineBatches-start, tools.typed)
+				}
+			}
+		}
+		s.setMaxQueryMemoryBytesRaw(high)
+		laneSweepLifetime(t, s, sql, max(1, base.cost/7))
+	}
+}
+
+func TestLeafTypedPipelinePollBatch(t *testing.T) {
+	for _, closed := range []bool{true, false} {
+		ch := make(chan struct{})
+		if closed {
+			close(ch)
+		}
+		for _, phase := range []uint8{0, 1, 127, 254, 255} {
+			for n := 0; n <= typedBatchRows; n++ {
+				want := costMeter{cancel: ch, cancelSteps: phase}
+				got := want
+				var expected error
+				for range n {
+					if expected = want.PollStep(); expected != nil {
+						break
+					}
+				}
+				if err := got.pollBatch(n); !reflect.DeepEqual(err, expected) || got.cancelSteps != want.cancelSteps {
+					t.Fatalf("closed=%v, phase=%d, n=%d: got %d %v, want %d %v", closed, phase, n, got.cancelSteps, err, want.cancelSteps, expected)
 				}
 			}
 		}
