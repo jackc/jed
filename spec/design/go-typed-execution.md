@@ -3997,3 +3997,50 @@ Statement and lifetime limits use the same remaining-budget check.
 Active query memory accounting, spills, non-discardable plans and
 readers outside the packed aggregate attempt keep their existing
 admission and execution rules.
+
+### Measurements for metered group results
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/groupcost.tsv)
+compare 31ca779f5 and 3b36c5395 on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process ran three warmups and twelve measured
+queries. The benchmark sets a statement ceiling of one billion units
+before preparation and runs the same cases separately without a
+ceiling. The table gives median times for complete prepared queries
+including output checksums. The new binary's code grew by 896 bytes.
+
+| Query | Ceiling before ms | Ceiling after ms | Speedup | Unlimited after ms |
+|---|---:|---:|---:|---:|
+| First ten of 16,384 groups by key | 6.05 | 1.64 | 3.69× | 1.65 |
+| All groups ordered | 9.20 | 4.72 | 1.95× | 4.68 |
+| All groups unordered | 7.22 | 4.11 | 1.76× | 4.01 |
+| HAVING and computed rank | 10.75 | 1.85 | 5.83× | 1.75 |
+| ABS in HAVING and ORDER BY | 9.00 | 2.41 | 3.74× | 2.20 |
+| Computed grouping key and rank | 10.93 | 2.34 | 4.67× | 2.20 |
+| SUM cast to text for ordering | 13.33 | 2.14 | 6.23× | 2.01 |
+| Repeated exact AVG | 31.17 | 27.12 | 1.15× | 4.56 |
+
+All eight metered group cases improved in every pair. For the first
+ten by key, allocation traffic fell from 10.40 to 2.08 MB per execution
+and the median allocation count from 33,191 to 806. The unlimited
+mixed projection control took 7.4% longer in the short runs.
+[Longer repeats](../../bench/go-row-materialization/results/2026-12-21/groupcost-recheck.tsv)
+with nine warmups and 80 executions for the two grouped cases, 30
+warmups and 720 executions for the mixed projection, measured +0.6%
+for the first ten, +0.4% for HAVING with computed rank and +0.7%
+for the mixed projection. All 138 comparisons matched checksums,
+fingerprints, row totals and iteration counts.
+
+The metered decimal query still accumulates in ordinary group states.
+It allocated 47.21 MB per execution compared with 3.05 MB without
+the ceiling. In a separate 65-execution CPU profile, finalization
+accounted for 10.2% of samples and the subsequent group reader for
+5.1%. In a six-execution allocation profile, newAcc accounted for
+72.9% of allocated bytes (8 KiB sampling interval, warmup subtracted).
+Measure the ordered decimal accumulation and repeated aggregate state
+before further work on ordering.
+
+The [shared fixture](../conformance/suites/aggregates/ordered_groups.test)
+leaves one unit after the last projection. Go tests compare the packed
+attempt with forced ordinary execution on both sides of the limit,
+including per-pull progress and spill thresholds. Reproduce the main
+benchmark with `mise run experiment:go-executor-audit groupcost`.

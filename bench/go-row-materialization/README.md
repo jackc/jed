@@ -26,6 +26,11 @@ The [session review](results/2026-12-21/session/report.md) compares
 validation. It measures the effect of enabling cost and query memory
 limits separately, and includes longer repeats of ten controls.
 
+Run `mise run experiment:go-executor-audit groupcost` to compare
+[resident group results under cost ceilings](../../spec/design/go-typed-execution.md#measurements-for-metered-group-results)
+on the two pinned revisions. The isolated runner measures the same
+ten queries with and without a statement ceiling.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached
