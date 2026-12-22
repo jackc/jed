@@ -8,7 +8,12 @@ edit("bench/go/internal/bench/runner.go") do |s|
   s
 end
 
-if MODE == "groupcost-memory"
+if MODE.start_with?("groupcost-output")
+  baseline = "dbf98a0cf2a472b7033007e9ca6810e7b8a9fdd7"
+  cases = %w[control_gorder_top control_gorder_unordered control_gorder_inline control_ghaving_rank
+             control_gtext_sum control_ghaving_scalar control_totals_pipeline control_reuse_three
+             control_reuse_expr control_reuse_mixed control_textwin_pair control_totals_scan]
+elsif MODE == "groupcost-memory"
   baseline = "eb1684d1cb3d81e7acdff295a7fa8ab96483249b"
   cases = %w[control_reuse_mixed control_reuse_three control_reuse_expr control_totals_pair
              control_totals_wide control_totals_expr control_totals_pipeline control_iavg_mixed
@@ -29,12 +34,16 @@ else
              control_ghaving_rank control_ghaving_scalar control_gkeys_rank control_gtext_sum
              control_reuse_three control_mixed_order full_scan_typed_project]
 end
-settings = if MODE == "groupcost-memory"
+settings = if %w[groupcost-memory groupcost-output].include?(MODE)
   {"default" => "", "finite" => "limited_memory"}
 else
   {"default" => "", "ceiling" => "limited_cost"}
 end
-if MODE == "groupcost-extrema-check"
+if MODE == "groupcost-output-check"
+  settings = {"default" => ""}
+  cases = %w[control_ghaving_rank control_ghaving_scalar control_gorder_top]
+  iterations(cases, 16, 256)
+elsif MODE == "groupcost-extrema-check"
   cases = %w[control_totals_pair control_bounds_pair control_textwidth_ties]
   iterations(cases, 9, 96)
 elsif MODE == "groupcost-decimal-check"

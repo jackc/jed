@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #MISE description="Replay the pinned Go executor transition study in a private build directory"
-#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining, remaining-profile, review, review-check, review-profile, review-joins, review-joins-check, review-joins-focus, review-joins-profile, groupcost, groupcost-decimal, groupcost-decimal-check, groupcost-extrema, groupcost-extrema-check, groupcost-memory, memory-decimal-trace, memory, memory-trace, memory-focus or memory-profile"
+#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining, remaining-profile, review, review-check, review-profile, review-joins, review-joins-check, review-joins-focus, review-joins-profile, groupcost, groupcost-decimal, groupcost-decimal-check, groupcost-extrema, groupcost-extrema-check, groupcost-memory, groupcost-output, groupcost-output-check, memory-decimal-trace, memory-output-trace, memory, memory-trace, memory-focus or memory-profile"
 
 require_relative "../../scripts/lib/tasks"
 require "json"
@@ -11,11 +11,14 @@ require "tmpdir"
 MODE = ARGV.first || ENV["usage_mode"] || "trace"
 modes = %w[trace compare profile remaining remaining-profile review review-check review-profile
            review-joins review-joins-check review-joins-focus review-joins-profile groupcost groupcost-decimal groupcost-decimal-check
-           groupcost-extrema groupcost-extrema-check groupcost-memory memory-decimal-trace memory memory-trace memory-focus memory-profile]
+           groupcost-extrema groupcost-extrema-check groupcost-memory groupcost-output groupcost-output-check
+           memory-decimal-trace memory-output-trace memory memory-trace memory-focus memory-profile]
 abort "expected one of #{modes.join(', ')}" unless modes.include?(MODE)
 POST_JOIN = MODE.start_with?("review-joins")
 REVIEW_REV = "17b16c0c691c74b7c2152ab48692921a083bdf79"
-HEAD_REV = if %w[groupcost-memory memory-decimal-trace].include?(MODE)
+HEAD_REV = if %w[groupcost-output groupcost-output-check memory-output-trace].include?(MODE)
+  "dd37762b64dce36c046bc2f70d9808031874acd9"
+elsif %w[groupcost-memory memory-decimal-trace].include?(MODE)
   "a9cd0af3536d237b7f0c5a75d07dc432039d404f"
 elsif MODE.start_with?("memory")
   "49ff6344bb8a7d0180193319dccd17350c7bd0ba"

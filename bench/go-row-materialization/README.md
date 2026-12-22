@@ -53,6 +53,12 @@ Run `mise run experiment:go-executor-audit memory-decimal-trace` for the
 counters, then `mise run experiment:go-executor-audit groupcost-memory`
 for paired timings and allocations.
 
+For [resident group output](../../spec/design/go-typed-execution.md#measurements-for-resident-group-output),
+run `mise run experiment:go-executor-audit memory-output-trace`. The
+`groupcost-output` mode compares timings and allocations across both
+memory settings. The `groupcost-output-check` mode repeats the unlimited
+HAVING and top-K controls with longer samples.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached

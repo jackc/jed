@@ -4279,3 +4279,48 @@ path also preserves the exact failure prefix of a failing expression.
 Expressions with nested execution or effects keep ordinary admission.
 The complete final buffer remains charged through projection, including
 rows outside the window. Release it on drain, exhaustion or close.
+
+### Measurements for resident group output
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/groupmem.tsv)
+compare dbf98a0cf with dd37762b6 on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process ran three warmups and twelve measured
+executions per prepared query, including cursor drain and checksums.
+The table shows medians with a 1,000,000,000-byte query memory account.
+The last column shows the same build with unlimited query memory.
+Allocation is cumulative Go heap allocation per query.
+
+| Query | Before ms | After ms | Speedup | Allocated MB before → after | Unlimited ms |
+|---|---:|---:|---:|---:|---:|
+| Integer groups ordered by key, top ten | 6.19 | 1.67 | 3.71× | 10.40 → 2.08 | 1.68 |
+| Same order over an inline projection | 6.63 | 2.17 | 3.06× | 10.73 → 2.41 | 2.18 |
+| All integer groups without ordering | 6.81 | 4.06 | 1.68× | 10.90 → 6.24 | 4.06 |
+| HAVING and computed rank | 10.79 | 1.78 | 6.08× | 14.74 → 2.80 | 1.68 |
+| Scalar HAVING and ordering by absolute value | 8.53 | 2.27 | 3.76× | 12.92 → 2.64 | 2.25 |
+| Ordering by SUM converted to text | 12.20 | 2.05 | 5.94× | 15.63 → 2.97 | 2.03 |
+| Text MIN and MAX | 8.15 | 4.73 | 1.72× | 9.17 → 3.22 | 4.75 |
+| Repeated AVG | 17.46 | 11.20 | 1.56× | 13.50 → 6.11 | 4.56 |
+| Repeated AVG of a product | 23.41 | 12.46 | 1.88× | 17.69 → 6.10 | 5.56 |
+| Mixed decimal MIN, MAX, SUM and COUNT | 29.98 | 11.30 | 2.65× | 33.38 → 7.18 | 6.64 |
+| SUM and AVG through an inline projection | 11.52 | 8.22 | 1.40× | 9.92 → 4.29 | 5.07 |
+
+All eleven queries improved in all six pairs. The whole-table control
+changed by 0.1%. The unlimited scalar HAVING median rose 5.5% in the
+short run. A [longer repeat](../../bench/go-row-materialization/results/2026-12-21/groupmem-check.tsv)
+with 16 warmups and 256 executions per sample measured 2.071 ms before
+and 2.056 ms after. All three unlimited controls in the repeat moved
+by less than 1%. All 162 comparisons matched checksums and row counts.
+The benchmark binary's text section grew by 4,320 bytes.
+
+The [output trace](../../bench/go-row-materialization/results/2026-12-21/memory/output-trace.tsv)
+matched the [prior trace](../../bench/go-row-materialization/results/2026-12-21/memory/decimal-trace.tsv)
+on cost, logical peak, spill files and outcome in all 116 runs. At the
+8,388,608-byte limit the integer top-ten query wrote zero spool rows,
+down from 49,152. One byte below, it used the same 49,152 pushes and
+one scratch file. Repeated decimal calls still maintain separate states
+with a finite account. Materialized CTE inputs remain a separate source
+of row conversion.
+
+Run the following modes of `mise run experiment:go-executor-audit`
+separately in this order — `memory-output-trace`, `groupcost-output`
+and `groupcost-output-check`.
