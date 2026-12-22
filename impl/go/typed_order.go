@@ -268,11 +268,14 @@ func (p *typedProjection) inputBlock() *typedBlock {
 // Both sorting and joins read an indirect slice of an immutable source.
 func (r *typedRelation) gather(dst []batchColumn, positions []int) {
 	for j := range r.types {
-		c := &dst[j]
-		clear(c.nulls[:])
-		for i, pos := range positions {
-			src, k := r.slot(pos, j)
-			c.copySlot(i, src, k)
-		}
+		r.gatherColumn(&dst[j], j, positions)
+	}
+}
+
+func (r *typedRelation) gatherColumn(c *batchColumn, j int, positions []int) {
+	clear(c.nulls[:])
+	for i, pos := range positions {
+		src, k := r.slot(pos, j)
+		c.copySlot(i, src, k)
 	}
 }

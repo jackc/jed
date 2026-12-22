@@ -18,7 +18,7 @@ func (s *rowSpool) admitTyped(size int64) (bool, error) {
 	if r == nil {
 		return false, nil
 	}
-	if s.spill != nil && s.budget > 0 && (size > int64(s.budget-s.bytes) || !s.charge.tryReserveDirect(size)) {
+	if s.spill != nil && s.budget > 0 && (size > int64(s.budget-s.bytes) || s.charge.active() && !s.charge.tryReserveDirect(size)) {
 		// Replay owns the prefix and the triggering row's admission.
 		s.release()
 		s.native = nil
@@ -498,6 +498,7 @@ type typedMatches struct {
 	input   typedBlock
 	payload []int
 	on      *leafPredicate
+	used    [maxTypedSlots]bool
 }
 
 func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typedMatches {
@@ -514,14 +515,21 @@ func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typed
 			x.payload = append(x.payload, i)
 		}
 	}
+	for _, in := range x.inputs {
+		x.used[in.column] = true
+	}
 	x.input, _ = newTypedBlock(types)
 	return x
 }
 
-func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, hits []int, lo, ro int, out *rowSpool, m *costMeter) (bool, bool, error) {
+// Position output needs only ON's columns. Aggregate output also
+// copies the surviving payloads from this block.
+func (x *typedMatches) gather(left *typedRelation, pos int, right *typedRelation, hits []int, lo, ro int, onlyON bool) {
 	b := &x.input
-	b.rows = len(hits)
 	for j := range left.types {
+		if onlyON && !x.used[lo+j] {
+			continue
+		}
 		src, i := left.slot(pos, j)
 		col := &b.columns[lo+j]
 		clear(col.nulls[:])
@@ -529,7 +537,17 @@ func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, 
 			col.copySlot(at, src, i)
 		}
 	}
-	right.gather(b.columns[ro:], hits)
+	for j := range right.types {
+		if !onlyON || x.used[ro+j] {
+			right.gatherColumn(&b.columns[ro+j], j, hits)
+		}
+	}
+}
+
+func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, hits []int, lo, ro int, out *rowSpool, m *costMeter) (bool, bool, error) {
+	b := &x.input
+	b.rows = len(hits)
+	x.gather(left, pos, right, hits, lo, ro, out.pairs != nil)
 	x.loadBlock(b)
 	pb := predicateBatch{native: &x.batch, rows: b.rows}
 	var active [4]uint64
@@ -549,6 +567,11 @@ func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, 
 		if out.pairs != nil {
 			if err := out.pushPair(pos, hits[i]); err != nil {
 				return false, false, err
+			}
+			if out.pairs == nil && i+1 < len(hits) {
+				// The prefix spilled. Restore complete rows for the suffix
+				// without rechecking the predicate.
+				x.gather(left, pos, right, hits, lo, ro, false)
 			}
 			continue
 		}

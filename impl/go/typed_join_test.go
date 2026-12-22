@@ -225,7 +225,7 @@ func TestLeafTypedOrderedJoin(t *testing.T) {
 		}
 	}
 	s.setMaxQueryMemoryBytesRaw(0)
-	for _, budget := range []int{sorted, sorted - 1, rows - 1} {
+	for _, budget := range []int{sorted, sorted - 1, sorted - 5*(sorted/matches), rows - 1} {
 		s.setWorkMemRaw(budget)
 		run := func(off bool) (string, int64, *joinTestSpill) {
 			files := &joinTestSpill{}

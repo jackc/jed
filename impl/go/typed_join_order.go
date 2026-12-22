@@ -97,9 +97,12 @@ func (s *rowSpool) pushPair(probe, build int) error {
 	r := s.pairs
 	var pair [2]int
 	pair[r.driver], pair[1-r.driver] = probe, build
-	row, decorated := r.size(pair)
+	row, decorated := r.fixed, r.fixed+r.keyWidth
+	if len(r.payload) != 0 {
+		row, decorated = r.size(pair)
+	}
 	r.remaining -= decorated
-	if r.remaining >= 0 && s.charge.tryReserveDirect(row) {
+	if r.remaining >= 0 && (!s.charge.active() || s.charge.tryReserveDirect(row)) {
 		r.pairs = append(r.pairs, pair)
 		return nil
 	}

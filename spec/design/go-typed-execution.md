@@ -4419,3 +4419,10 @@ The sorted output stays charged through cursor consumption. Revert to
 the row spools before evaluating WHERE if the resident upper bound
 does not fit or a predicate could observe the account. Statement and
 lifetime cost ceilings and EXPLAIN ANALYZE retain ordinary execution.
+
+While an ordered join retains positions, ON requires only its own
+bound inputs. Gather those columns for the recheck and leave projection
+columns in their source blocks. If a match crosses the spill boundary
+inside a batch, fill the remaining columns for the ordinary suffix
+without repeating ON. For an unlimited account, keep the work-memory
+size check and skip query reservations.
