@@ -19,7 +19,17 @@ sources = {
   "hash" => "base_join", "cte" => "control_gorder_cte", "sum" => "numeric"
 }
 baseline = "09a4a6700a791f22077b6c3715153bb15589340d"
-if MODE.start_with?("review-limits-cte")
+readers = MODE.start_with?("review-limits-readers")
+if readers
+  baseline = "04ce8743e06e03c2a777c41e8302ebf606ef1b2a"
+  sources = sources.slice("distinct", "window", "sum").merge(
+    "text" => "control_count_distinct_text", "order" => "control_distinct_order",
+    "tuple" => "control_distinct_tuple", "partition" => "control_win_partition",
+    "other" => "control_win_other", "top" => "audit_top", "mixed" => "control_mixed_offset",
+    "total" => "typed_residual"
+  )
+  names = sources.values + %w[limited_cost limited_memory]
+elsif MODE.start_with?("review-limits-cte")
   baseline = "af0f303ff40b3fee40850a58995634fe99adac2e"
   sources = sources.slice("cte", "sum", "group").merge(
     "having" => "control_ghaving_cte", "keys" => "control_gkeys_cte",
@@ -61,6 +71,7 @@ iterations(%w[pk_point_tiny point_lookup_pk_miss], 500, 30_000)
 iterations(%w[control_update], 100, 1600)
 iterations(%w[small_point typed_operand expr_operand stage mixed_stage] +
   groups.values_at("numeric", "audit_rank", "audit_dedup_count").compact.flatten, 3, 25)
+iterations(names, 5, 40) if readers
 if MODE.end_with?("-trace")
   unpack(HEAD_REV, "impl/go")
   names = groups.values.flatten
@@ -93,6 +104,21 @@ if MODE.end_with?("-trace")
   counts = names.to_h { |name| [name, JSON.parse(File.read(File.join(OUT, "#{name}.json")))] }
   groups.each_value do |variants|
     abort "cost mismatch for #{variants}" unless variants.map { |n| counts[n].fetch("cost") }.uniq.one?
+  end
+  if readers
+    # A high finite budget must exercise the same typed readers. Check
+    # this independently of timings so a representation change is visible.
+    sources.each do |suffix, source|
+      expected = {"block_rows" => 0}
+      expected["typed_dedup"] = 1 if %w[distinct text order tuple].include?(suffix)
+      expected["typed_windows"] = 1 if %w[window partition other].include?(suffix)
+      groups.fetch(source).each do |name|
+        expected.each do |counter, value|
+          actual = counts.fetch(name).fetch(counter, 0)
+          abort "#{name}: #{counter} was #{actual}, expected #{value}" unless actual == value
+        end
+      end
+    end
   end
   keys = counts.values.flat_map(&:keys).uniq.sort
   File.open(File.join(OUT, "trace.tsv"), "w") do |f|

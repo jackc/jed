@@ -4698,3 +4698,50 @@ For ROW_NUMBER, charge partition keys before admitting each partition
 and order keys before sorting. Charge fixed runs of results with the
 same boundary checks as the scan. Reusing the permutation still owes the
 second order's key charges. Keep output checks on the cursor pull.
+
+### Measurements for materialized CTE readers
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-22/distcost.tsv)
+compare 04ce8743e with 9340facaf on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process ran five warmups and 40 measured executions
+per prepared, file-backed query with complete cursor drain. Both builds
+used a statement ceiling of one billion units and a query memory limit
+of one billion bytes for the primary comparison. Times are medians in
+milliseconds. The last two columns compare the new build with neither
+limit against the same build with both. Ratios use unrounded medians.
+
+| Query | Both before | Both after | Speedup | Unlimited after | Overhead of both |
+|---|---:|---:|---:|---:|---:|
+| Integer COUNT(DISTINCT) | 2.159 | 0.255 | 8.47× | 0.201 | 26.8% |
+| Text COUNT(DISTINCT) | 2.951 | 0.504 | 5.85× | 0.368 | 37.0% |
+| Ordered SELECT DISTINCT | 1.843 | 0.274 | 6.73× | 0.215 | 27.5% |
+| Count distinct integer/text pairs | 3.344 | 0.700 | 4.77× | 0.613 | 14.2% |
+| ROW_NUMBER, matching order | 4.246 | 0.406 | 10.45× | 0.349 | 16.5% |
+| ROW_NUMBER, partitioned | 1.936 | 0.635 | 3.05× | 0.587 | 8.2% |
+| ROW_NUMBER, different final order | 2.488 | 0.486 | 5.12× | 0.434 | 11.8% |
+| Ordered projection, first ten | 0.922 | 0.250 | 3.69× | 0.205 | 22.1% |
+| Mixed projection with OFFSET | 22.013 | 8.105 | 2.72× | 7.421 | 9.2% |
+| Materialized sum | 0.368 | 0.317 | 1.16× | 0.280 | 13.4% |
+| Filtered materialized sum | 0.376 | 0.324 | 1.16× | 0.277 | 17.0% |
+
+Across these eleven selected cases, the median ratio of both limits to
+unlimited fell from 5.21× to 1.16×. On the new build the median overhead
+was 3.6% with cost alone, 11.2% with memory alone and 16.5% with both.
+These ratios weight each query equally. Integer COUNT(DISTINCT) allocations
+with both limits fell from 3.88 to 0.16 MB per query and matching-order
+ROW_NUMBER from 3.70 to 0.36 MB. The benchmark binary's text section
+grew by 2,816 bytes. All 264 paired comparisons matched checksums.
+
+The [counter run](../../bench/go-row-materialization/results/2026-12-22/distcost-trace.tsv)
+checks all four settings for equal cost, zero input block row expansions
+and use of the expected DISTINCT and window operators. It omits counters
+that stay zero. All twelve costs shared with the
+[earlier review](../../bench/go-row-materialization/results/2026-12-22/review/trace.tsv)
+match. Under both limits the outer count of distinct pairs now consumes
+408 positions in batches. Text COUNT(DISTINCT) has the largest remaining
+gap. With a cost ceiling it makes 25,003 calls to Charge versus 15,043
+without one because it interleaves accumulation and variable payload
+charges. Both executions accrue 480,008 units.
+
+Run `mise run experiment:go-executor-audit review-limits-readers-trace`
+followed by `mise run experiment:go-executor-audit review-limits-readers`.

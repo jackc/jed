@@ -89,6 +89,12 @@ run `mise run experiment:go-executor-audit review-limits-cte-trace`
 for the counters. Run the `review-limits-cte` and `review-limits-cte-check`
 modes separately for paired timings and longer direct-table controls.
 
+For [materialized CTE readers](../../spec/design/go-typed-execution.md#accounting-for-readers-of-materialized-ctes),
+run `mise run experiment:go-executor-audit review-limits-readers-trace`
+to check costs, typed operators and row expansions across all four
+settings. Then run `mise run experiment:go-executor-audit review-limits-readers`
+for six alternating pairs. Use the `both_` cases as the primary comparison.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached
