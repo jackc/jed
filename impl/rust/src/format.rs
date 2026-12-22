@@ -7548,6 +7548,19 @@ impl PackedLeaf {
         self.dirs.end
     }
 
+    /// The same slot as value(), including elided keys and base-plus-offsets.
+    pub(crate) fn integer_slot(&self, c: usize, i: usize, ty: ScalarType) -> Option<i64> {
+        let payload = self.payload();
+        if self.dirs.is_null(payload, c, i) {
+            return None;
+        }
+        let mut buf = [0; 8];
+        Some(crate::encoding::decode_int(
+            ty,
+            self.dirs.slot(payload, c, i, &mut buf),
+        ))
+    }
+
     /// Reconstruct value `(record i, column c)` — the O(1) PAX column span decoded by the **same**
     /// [`read_value_lazy`] the eager fault ran (packed-leaf.md §4). A spillable body becomes an
     /// `Unfetched::Inline` block-slice (zero-copy, pinned by `block`); a fixed-width scalar decodes

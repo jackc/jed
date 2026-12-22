@@ -799,6 +799,7 @@ function* streamRowsSequence(
     | { kind: "prefetched"; row: Row | undefined }
     | null,
   actual?: { scan: bigint; filter: bigint },
+  remaining?: StepIterator<Row>,
 ): SequenceSteps<Value[]> {
   if (empty || sp.limit === 0n) return;
   const offset = sp.offset ?? 0n;
@@ -808,9 +809,10 @@ function* streamRowsSequence(
   const onRuns = sp.distinctOn > 0 ? new DistinctOnRuns(sp.order.slice(0, sp.distinctOn)) : null;
   // A pkReverse plan (ORDER BY the full PK all-DESC) walks the tree backward; everything else forward.
   const input =
-    point === null
+    remaining ??
+    (point === null
       ? store.scanRowsStepsIter(bound, sp.phys.pkReverse)
-      : sequenceSteps(pointRowsSequence(store, point));
+      : sequenceSteps(pointRowsSequence(store, point)));
   const pull = function* (): Steps<Row | null> {
     const r = yield* input.nextSteps();
     return r.done === true ? null : r.value;

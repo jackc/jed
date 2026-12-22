@@ -5020,3 +5020,23 @@ simplify those changes while allowing each core to choose its own
 physical width. Keep checks before expensive variable-size work and
 before enlarging retained state. The physical batch size need not become
 part of the SQL contract.
+
+## First Rust and TypeScript port
+
+Start at the existing [inline aggregate](cost.md#whole-table-aggregation-across-one-inline-relation)
+boundary. Bind one integer projection over an ascending scan, optionally
+filtering the source and the projected column against integer constants.
+Use the resolved integer range for addition, subtraction and multiplication.
+A nullable projected column can feed COUNT(*), COUNT(column) and integer
+SUM together. Preserve NULLs independently of selection. Keep the ordinary
+group reservation, accumulator finalization, HAVING and result window.
+
+Borrow a bounded range of the current leaf and stage projected values in
+reusable native storage. Commit its cursor position, cost, profile and
+accumulators together. On an unsupported representation, arithmetic trap
+or possible ceiling crossing, leave the range untouched and resume the
+existing ordered pull at its first row. Do not replay committed batches.
+TypeScript can use exact safe integers for slots and bounded partial sums
+while keeping the running total in bigint. Check every prefix against the
+SQL accumulator range even if the final sum fits. Keep decimal SUM,
+including SUM of bigint, on its existing exact path.

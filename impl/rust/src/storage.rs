@@ -91,6 +91,20 @@ impl StoreScan {
         self.cursor.next_row_into(src_ref, out)
     }
 
+    pub(crate) fn col_types(&self) -> &[ColType] {
+        self.store.col_types()
+    }
+
+    pub(crate) fn fold_prefix(
+        &mut self,
+        width: usize,
+        visit: &mut dyn FnMut(&crate::pmap::Node, std::ops::Range<usize>) -> Result<bool>,
+    ) -> Result<()> {
+        let src = make_src(&self.store.paging, &self.store.shape);
+        self.cursor
+            .fold_prefix(src.as_ref().map(|s| s as &dyn LeafSource), width, visit)
+    }
+
     /// Materialize the unfetched values in the columns `mask` selects, in place, through the snapshot's
     /// pager (large-values.md §14) — the per-row resolve step of a streaming pipeline. Delegates to the
     /// owned snapshot store, so it reads through the same pinned pages the scan walks.

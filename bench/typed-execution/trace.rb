@@ -9,6 +9,14 @@ module TypedTrace
     traces.each do |lang, results|
       files = ->(name) { Integer(results.fetch(name).fetch("scratch_files")) }
       abort "spill controls failed for #{lang}" unless files["spill"].positive? && files["resident"].zero?
+      %w[derived inline empty].each do |name|
+        counts = results.fetch(name)
+        next if Integer(counts.fetch("packed_rows")).zero? &&
+                Integer(counts.fetch("pipeline_batches")).positive? &&
+                Integer(counts.fetch("pipeline_batch_rows")) == 100_000
+
+        abort "#{lang} #{name}: expected the full fixture through typed batches, got #{counts}"
+      end
     end
     checks.each do |name, stats|
       deltas = traces.values.map { |t| Integer(t.fetch(name).fetch("session_delta")) }.uniq
@@ -63,27 +71,31 @@ module TypedTrace
 
   def self.rust
     File.open("impl/rust/src/lib.rs", "a") do |f|
-      f.puts "\npub static AUDIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];"
+      f.puts "\npub static AUDIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];"
     end
     increment = ->(i) { "crate::AUDIT[#{i}].fetch_add(1, std::sync::atomic::Ordering::Relaxed);" }
     insert("impl/rust/src/format.rs", /pub\(crate\) fn row(?:_masked|_into)?\(&self, i: usize,?.*\{$/, increment[0], count: 3)
     insert("impl/rust/src/spill_buffer.rs", /fn push\(&mut self, row: Row\) -> Result<\(\)> \{/, increment[1])
     insert("impl/rust/src/spillhost.rs", /fn create\(&self, kind: SpillKind\).* \{/, increment[2])
+    insert("impl/rust/src/executor/pipeline.rs", /meter\.charge\(total\);/,
+           "#{increment[3]} crate::AUDIT[4].fetch_add(scanned as u64, std::sync::atomic::Ordering::Relaxed);")
     worker = "bench/typed-execution/worker.rs"
     insert(worker, /tooling::reset_query_memory_peak\(\);/, "before = session.lifetime_cost(); for c in &jed::AUDIT { c.store(0, Ordering::Relaxed); }")
     insert(worker, /let mut stats = None;/, "let mut before = 0;")
-    insert(worker, /let \(count, cost, peak\) = stats.unwrap\(\);/, 'for c in &jed::AUDIT { print!("{}\t", c.load(Ordering::Relaxed)); } print!("-\t-\t{}\t", session.lifetime_cost() - before);')
+    insert(worker, /let \(count, cost, peak\) = stats.unwrap\(\);/, 'for c in &jed::AUDIT { print!("{}\t", c.load(Ordering::Relaxed)); } print!("{}\t", session.lifetime_cost() - before);')
   end
 
   def self.typescript
     insert("impl/ts/src/format.ts", /row\(i: number\): Row \{/, "globalThis.audit[0]++;")
     insert("impl/ts/src/blocking.ts", /push\(row: Row\): void \{(?=\n    if \(this.file !== null\))/, "globalThis.audit[1]++;")
     insert("impl/ts/src/spillfile.ts", /(?:createScratch\(\)|writeRun\(bytes: Uint8Array\)): .* \{/, "globalThis.audit[2]++;", count: 2)
+    insert("impl/ts/src/integer_pipeline.ts", /meter\.charge\(total\);/,
+           "globalThis.audit[3]++; globalThis.audit[4] += end - first;")
     worker = "bench/typed-execution/worker.ts"
-    insert(worker, /const \[path, plan, costLimit, memoryLimit\].*;/, "globalThis.audit = [0,0,0];")
+    insert(worker, /const \[path, plan, costLimit, memoryLimit\].*;/, "globalThis.audit = [0,0,0,0,0];")
     insert(worker, /let stats: string .*;/, "let before = 0n;")
     insert(worker, /queryMemoryPeak.value = 0;/, "globalThis.audit.fill(0); before = session.lifetimeCost();")
-    insert(worker, /    console.log\(\[/, '...globalThis.audit, "-", "-", session.lifetimeCost() - before,')
+    insert(worker, /    console.log\(\[/, '...globalThis.audit, session.lifetimeCost() - before,')
   end
 
   def self.go

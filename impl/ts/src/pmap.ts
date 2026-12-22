@@ -1559,7 +1559,7 @@ export class PMap {
     return syncStepIterator(this.scanRowsStepsIter(b, src, reverse));
   }
 
-  scanRowsStepsIter(b: KeyBound, src: LeafSource | null, reverse: boolean): StepIterator<Row> {
+  scanRowsStepsIter(b: KeyBound, src: LeafSource | null, reverse: boolean): TreeStepIterator<Row> {
     this.freezeMutationGeneration();
     return new TreeStepIterator(this.root, b, src, reverse, rowAt);
   }
@@ -1618,7 +1618,7 @@ export class PMap {
 // counts the descents into an interior's children still covered by its last read-ahead hint.
 type ScanFrame = { node: PNode; next: number; last: number; hinted: number };
 
-class TreeStepIterator<T> implements StepIterator<T> {
+export class TreeStepIterator<T> implements StepIterator<T> {
   private readonly frames: ScanFrame[] = [];
   private readonly bound: KeyBound;
   private readonly source: LeafSource | null;
@@ -1711,6 +1711,25 @@ class TreeStepIterator<T> implements StepIterator<T> {
       this.closed = true;
       this.frames.length = 0;
       throw error;
+    }
+  }
+
+  // Consume only committed ascending batches. nextLeafSteps keeps the current
+  // frame on top until the next pull, so a declined batch can resume as rows.
+  *foldPrefixSteps(
+    width: number,
+    visit: (node: PNode, first: number, end: number) => boolean,
+  ): Steps<void> {
+    if (this.reverse) return;
+    for (;;) {
+      const leaf = yield* this.nextLeafSteps();
+      if (leaf === null) return;
+      for (let first = leaf.first; first <= leaf.last; first += width) {
+        if (!visit(leaf.node, first, Math.min(first + width, leaf.last + 1))) {
+          this.frames[this.frames.length - 1]!.next = first;
+          return;
+        }
+      }
     }
   }
 

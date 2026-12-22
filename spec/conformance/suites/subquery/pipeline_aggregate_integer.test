@@ -1,0 +1,88 @@
+# Nullable integer inline aggregates. Filtering happens before the product,
+# including when evaluating the excluded product would overflow.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.derived_table, query.cte, query.table_alias, query.aggregates, query.set_returning, query.generate_series_numeric, cast.explicit, expr.arithmetic, types.i32, types.i64, resource.cost_metering, resource.cost_limit, resource.query_memory, error.overflow_trap
+
+statement ok
+CREATE TABLE factors (id i32 PRIMARY KEY, p i32, q i32)
+
+statement ok
+INSERT INTO factors VALUES (1,NULL,5),(2,-2000000000,3),(3,2,-4),(4,3,NULL),(5,4,3),(6,1,2)
+
+# Page + six reads and comparisons + four products and outputs + twelve folds + result.
+# max_query_memory_bytes: 128
+# max_cost: 35
+# cost: 34
+query III nosort
+SELECT count(*),count(z),sum(z) FROM (SELECT p*q AS z FROM factors WHERE p>0) d
+----
+4
+3
+6
+
+# max_cost: 34
+statement error 54P01
+SELECT count(*),count(z),sum(z) FROM (SELECT p*q AS z FROM factors WHERE p>0) d
+
+# max_query_memory_bytes: 127
+statement error 54P05
+SELECT count(*),count(z),sum(z) FROM (SELECT p*q AS z FROM factors WHERE p>0) d
+
+# The outer predicate sees NULL as unknown even for inequality.
+# max_query_memory_bytes: 256
+# max_cost: 33
+# cost: 32
+query III nosort
+WITH d AS NOT MATERIALIZED (SELECT p*q AS z FROM factors WHERE p>0) SELECT count(*),count(z),sum(z) FROM d WHERE z<>2
+----
+2
+2
+4
+
+query III nosort
+SELECT count(*),count(z),sum(z) FROM (SELECT q-1 AS z FROM factors WHERE p=3) d
+----
+1
+0
+NULL
+
+query III nosort
+SELECT count(*),count(z),sum(z) FROM (SELECT p+1 AS z FROM factors WHERE p>0) d WHERE z>=10
+----
+0
+0
+NULL
+
+# A late key outside the safe JS integer range must neither round to an
+# adjacent key nor cause earlier batches to be counted twice.
+statement ok
+CREATE TABLE wide_input (id i64 PRIMARY KEY, n i32)
+
+statement ok
+INSERT INTO wide_input SELECT g,CAST(g AS i32) FROM generate_series(1,1024) AS g
+
+statement ok
+INSERT INTO wide_input VALUES (9007199254740993,2000000000)
+
+# max_query_memory_bytes: 256
+# max_cost: 8000
+query III nosort
+WITH d AS NOT MATERIALIZED (SELECT n+1 AS z FROM wide_input WHERE id>0) SELECT count(*),count(z),sum(z) FROM d
+----
+1025
+1025
+2000525825
+
+query I nosort
+SELECT count(z) FROM (SELECT id-9007199254740991 AS z FROM wide_input) d WHERE z>1
+----
+1
+
+# Several complete batches precede a trapping product. An earlier exhausted
+# budget wins, while a sufficient budget exposes the arithmetic error.
+# max_cost: 3000
+statement error 54P01
+SELECT sum(z) FROM (SELECT n*2 AS z FROM wide_input) d
+
+# max_cost: 8000
+statement error 22003
+SELECT sum(z) FROM (SELECT n*2 AS z FROM wide_input) d

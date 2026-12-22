@@ -321,6 +321,9 @@ impl Pipeline {
             .map(|s| Acc::from_spec(s, &env.exec.session.time_zone))
             .collect();
         let filter = plan.post_join_filter();
+        if let [input] = inputs.as_slice() {
+            self.fold_integers(plan, input.plan, filter.as_ref(), meter, &mut accs)?;
+        }
         while self.next_input(&inputs, env, filter.as_ref(), meter)? {
             meter.checkpoint()?;
             for (a, spec) in accs.iter_mut().zip(&plan.agg_specs) {
@@ -393,4 +396,240 @@ fn project_into(
         out.push(p.eval(row, env, meter)?);
     }
     Ok(())
+}
+
+// Bind once, outside the leaf loop. Only built-in integer slots and literals
+// have the exact representation and fixed expression costs used here.
+#[derive(Clone, Copy)]
+enum IntegerInput {
+    Column(usize, ScalarType),
+    Literal(i64),
+}
+
+impl IntegerInput {
+    fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
+        match expr {
+            RExpr::Column(i) => match types.get(*i)? {
+                ColType::Scalar(t) if t.is_integer() => Some(Self::Column(*i, *t)),
+                _ => None,
+            },
+            RExpr::ConstInt(n) => Some(Self::Literal(*n)),
+            _ => None,
+        }
+    }
+
+    fn read(self, node: &crate::pmap::Node, i: usize) -> Option<i64> {
+        match self {
+            Self::Column(c, ty) => node.integer_at(i, c, ty),
+            Self::Literal(n) => Some(n),
+        }
+    }
+}
+
+struct IntegerPredicate {
+    op: CmpOp,
+    rhs: i64,
+}
+
+impl IntegerPredicate {
+    fn bind(expr: &RExpr) -> Option<(usize, Self)> {
+        let RExpr::Compare {
+            op,
+            lhs,
+            rhs,
+            collation: None,
+            kreg: None,
+        } = expr
+        else {
+            return None;
+        };
+        let (RExpr::Column(c), RExpr::ConstInt(n)) = (&**lhs, &**rhs) else {
+            return None;
+        };
+        Some((*c, Self { op: *op, rhs: *n }))
+    }
+
+    fn passes(&self, x: Option<i64>) -> bool {
+        x.is_some_and(|x| match self.op {
+            CmpOp::Eq => x == self.rhs,
+            CmpOp::Ne => x != self.rhs,
+            CmpOp::Lt => x < self.rhs,
+            CmpOp::Le => x <= self.rhs,
+            CmpOp::Gt => x > self.rhs,
+            CmpOp::Ge => x >= self.rhs,
+        })
+    }
+
+    fn cost(&self) -> i64 {
+        operator_cost(self.op.op_name())
+    }
+}
+
+impl Pipeline {
+    fn fold_integers(
+        &mut self,
+        plan: &SelectPlan,
+        body: &SelectPlan,
+        filter: Option<&FilterChain<'_>>,
+        meter: &mut Meter,
+        accs: &mut [Acc],
+    ) -> Result<()> {
+        const WIDTH: usize = 256;
+        let Some(scan) = &mut self.scan else {
+            return Ok(());
+        };
+        let [expr] = body.projections.as_slice() else {
+            return Ok(());
+        };
+        if body.limit.is_some()
+            || body.offset.is_some()
+            || body.phys.pk_reverse
+            || !accs.iter().zip(&plan.agg_specs).all(|(a, spec)| {
+                matches!(
+                    (a, &spec.operand),
+                    (Acc::CountStar(_), None)
+                        | (Acc::Count(_) | Acc::SumInt { .. }, Some(RExpr::Column(0)))
+                )
+            })
+        {
+            return Ok(());
+        }
+        let types = scan.col_types();
+        let source = match body.filter.get() {
+            None => None,
+            Some(f) => {
+                let Some((c, test)) = IntegerPredicate::bind(f) else {
+                    return Ok(());
+                };
+                let Some(ColType::Scalar(t)) = types.get(c) else {
+                    return Ok(());
+                };
+                if !t.is_integer() {
+                    return Ok(());
+                }
+                Some((IntegerInput::Column(c, *t), test))
+            }
+        };
+        let residual = match filter {
+            None => None,
+            Some(f) => {
+                let [test] = f.conjuncts.as_slice() else {
+                    return Ok(());
+                };
+                let Some((0, test)) = IntegerPredicate::bind(test) else {
+                    return Ok(());
+                };
+                Some(test)
+            }
+        };
+        let (left, arithmetic) = match expr {
+            RExpr::Arith {
+                op,
+                lhs,
+                rhs,
+                result,
+                kreg: None,
+            } if result.is_integer()
+                && matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul) =>
+            {
+                let (Some(l), Some(r)) = (
+                    IntegerInput::bind(lhs, types),
+                    IntegerInput::bind(rhs, types),
+                ) else {
+                    return Ok(());
+                };
+                (l, Some((*op, r, *result)))
+            }
+            _ => {
+                let Some(input) = IntegerInput::bind(expr, types) else {
+                    return Ok(());
+                };
+                (input, None)
+            }
+        };
+        let filter_unit = source.as_ref().map_or(0, |(_, test)| test.cost());
+        let residual_unit = residual.as_ref().map_or(0, IntegerPredicate::cost);
+        let project_unit =
+            COSTS.row_produced + arithmetic.map_or(0, |(op, ..)| operator_cost(op.op_name()));
+        let fold_unit = COSTS.aggregate_accumulate * accs.len() as i64;
+        let mut values = Vec::with_capacity(WIDTH);
+        scan.fold_prefix(WIDTH, &mut |node, span| {
+            meter.checkpoint()?;
+            let scanned = span.len() as i64;
+            let mut projected = 0;
+            values.clear();
+            for i in span {
+                if source
+                    .as_ref()
+                    .is_some_and(|(input, f)| !f.passes(input.read(node, i)))
+                {
+                    continue;
+                }
+                projected += 1;
+                let mut value = left.read(node, i);
+                if let (Some(x), Some((op, right, ty))) = (value, arithmetic) {
+                    value = match right.read(node, i) {
+                        None => None,
+                        Some(y) => {
+                            let z = match op {
+                                ArithOp::Add => x.checked_add(y),
+                                ArithOp::Sub => x.checked_sub(y),
+                                ArithOp::Mul => x.checked_mul(y),
+                                _ => unreachable!(),
+                            };
+                            let Some(z) = z.filter(|&n| ty.in_range(n)) else {
+                                return Ok(false);
+                            };
+                            Some(z)
+                        }
+                    };
+                }
+                if residual.as_ref().is_none_or(|f| f.passes(value)) {
+                    values.push(value);
+                }
+            }
+            let scan_cost = scanned * COSTS.storage_row_read;
+            let filter_cost = scanned * filter_unit;
+            let producer = scan_cost + filter_cost + projected * project_unit;
+            let consumer = projected * residual_unit;
+            let rows = values.len() as i64;
+            let total = producer + consumer + rows * fold_unit;
+            if meter.pending_trips(total) {
+                return Ok(false);
+            }
+            // All SUMs have the same input. Check every prefix before committing
+            // any accumulator, including counts that precede SUM in the plan.
+            let mut sum = accs.iter().find_map(|a| match a {
+                Acc::SumInt { sum, .. } => Some(*sum),
+                _ => None,
+            });
+            let mut count = 0;
+            for &v in values.iter().flatten() {
+                count += 1;
+                if let Some(s) = &mut sum {
+                    let Some(next) = s.checked_add(v) else {
+                        return Ok(false);
+                    };
+                    *s = next;
+                }
+            }
+            meter.charge(total);
+            self.scan_cost += scan_cost;
+            self.filter_cost += filter_cost;
+            self.producer_cost += producer;
+            self.consumer_filter += consumer;
+            for a in &mut *accs {
+                match a {
+                    Acc::CountStar(n) => *n += rows,
+                    Acc::Count(n) => *n += count,
+                    Acc::SumInt { sum: s, seen } => {
+                        *s = sum.unwrap();
+                        *seen |= count > 0;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Ok(true)
+        })
+    }
 }

@@ -7452,6 +7452,15 @@ def gen_leaf_pipeline_aggregate(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
              query.limit query.offset query.limit_short_circuit query.aggregates expr.case]
   out, rows, str = seed_leaf_projections(seed, "aggregate over one inline scan", extra)
+  # Compare both inline forms to a CASE fold with no filtering scan.
+  kept = rows.select { |_, k,| k&.positive? }
+  products = kept.filter_map { |_, _, _, v| v * 5 if v }
+  expected = [kept.size, products.size, products.sum].map(&str)
+  body = "SELECT v*5 AS z FROM t WHERE k>0"
+  fold = "SELECT count(*),count(z),sum(z)"
+  q(out, "III", "#{fold} FROM (#{body}) d", expected)
+  q(out, "III", "WITH d AS NOT MATERIALIZED (#{body}) #{fold} FROM d", expected)
+  q(out, "III", "SELECT count(CASE WHEN k>0 THEN 1 END),count(CASE WHEN k>0 THEN v END),sum(CASE WHEN k>0 THEN v*5 END) FROM t", expected)
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     body = "SELECT id,(k%47)*v AS z FROM t WHERE id>=10 ORDER BY id #{dir} LIMIT 891 OFFSET 81"
     window = input.select { |id,| id >= 10 }.drop(81).take(891)

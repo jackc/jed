@@ -636,7 +636,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Resolve the [session cost discrepancy](bench/typed-execution/results/2026-12-22/report.md#accounting-finding)
     across all cores. Check both meters on conformance drains and enforce
     the combined statement ceiling at WITH boundaries.
-  - [ ] [Port typed inline execution](spec/design/go-typed-execution.md#proposed-transition-from-the-go-experiment)
+  - [x] [Port typed inline execution](spec/design/go-typed-execution.md#first-rust-and-typescript-port)
     in Rust and TypeScript. Carry a nullable integer filter and computed projection
     into SUM and COUNT through a derived table and a single-use inline CTE.
 

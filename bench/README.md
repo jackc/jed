@@ -50,7 +50,7 @@ or the conformance contract — but every result carries an answer checksum and
 `mise run bench:typed-executor` runs the [shared plan](typed-execution/plan.json)
 with per-statement ceilings of 1,000,000,000 cost units and 1,000,000,000
 query-memory bytes. [The first baseline](typed-execution/results/2026-12-22/report.md)
-includes the comparison and an accounting discrepancy to investigate.
+includes the comparison and the resolution of a session cost discrepancy.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
@@ -81,8 +81,9 @@ and results without tabs or line breaks. `--check` runs just this pass.
 `--trace` adds counters in disposable source copies and runs the same
 untimed pass. Supply the timing directory to check every result against
 it. Counters cover packed leaf row reconstruction, row spool pushes,
-scratch files, and input batches and rows at Go's inline pipeline boundary
-(`-` where that boundary has no batch implementation). Session cost deltas
-must match across cores and equal the cursor costs for these queries. Traces
+scratch files, and committed input batches and rows at each core's inline
+pipeline boundary. The derived, inline and empty cases must consume all
+100,000 inputs in batches with zero packed row reconstructions. Session
+cost deltas must match across cores and equal the cursor costs for these queries. Traces
 exclude open and preparation. They measure specific operations, so zero
 packed rows can still include individual cell reads and result construction.

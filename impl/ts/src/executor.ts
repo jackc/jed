@@ -294,6 +294,7 @@ import {
 } from "./rewrite.ts";
 import { type Collation, serializeTable, sortKey as collationSortKey } from "./collation.ts";
 import { Environment } from "./environment.ts";
+import { bindIntegerFold, INTEGER_BATCH } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
   COSTS,
@@ -31529,6 +31530,7 @@ export class Engine {
     meter: Meter,
     params: Value[],
     group?: StateCharge,
+    accs?: Acc[],
   ): SequenceSteps<Row> {
     const { scan: body, inner, stages } = chain;
     const rel = plan.rels[0]!;
@@ -31560,7 +31562,24 @@ export class Engine {
         );
         actual.scan = producer = meter.accrued - start;
         if (group?.active()) group.reserve(meter, entryBytes([]));
-        const input = streamRowsSteps(body, inner, meter, store, bound, false, null, actual);
+        let remaining: StepIterator<Row> | undefined;
+        if (accs && stages.length === 0) {
+          const fold = bindIntegerFold(
+            body, plan, filter, store.columnTypes(), accs, meter,
+            (scan, test, output, residual) => {
+              actual.scan += scan;
+              actual.filter += test;
+              producer += output;
+              consumerFilter += residual;
+            },
+          );
+          if (fold) {
+            const cursor = store.scanRowsStepsIter(bound, false);
+            yield* cursor.foldPrefixSteps(INTEGER_BATCH, fold);
+            remaining = cursor;
+          }
+        }
+        const input = streamRowsSteps(body, inner, meter, store, bound, false, null, actual, remaining);
         try {
           pull: while ((plan.isAgg || left > 0n) && stages.every((s) => s.left !== 0n)) {
             const before = meter.accrued;
@@ -31648,8 +31667,8 @@ export class Engine {
     if (plan.groupKeys.length > 0)
       return yield* this.groupPipelineSteps(plan, chain, env, meter, params);
     const group = meter.stateCharge();
-    const input = sequenceSteps(this.pipelineRows(plan, chain, env, meter, params, group));
     const accs = plan.aggSpecs.map((spec) => newAccFromSpec(spec, this.session.timeZone));
+    const input = sequenceSteps(this.pipelineRows(plan, chain, env, meter, params, group, accs));
     let result: Row;
     try {
       for (;;) {

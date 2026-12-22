@@ -1015,7 +1015,7 @@ export class TableStore {
     return this.rows.scanRowsIter(b, this.leafSrc(), reverse);
   }
 
-  scanRowsStepsIter(b: KeyBound, reverse: boolean): StepIterator<Row> {
+  scanRowsStepsIter(b: KeyBound, reverse: boolean) {
     return this.rows.scanRowsStepsIter(b, this.leafSrc(), reverse);
   }
 

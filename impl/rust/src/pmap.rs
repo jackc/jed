@@ -539,6 +539,23 @@ impl Node {
         }
     }
 
+    /// Read a bound integer column without constructing a Value.
+    pub(crate) fn integer_at(
+        &self,
+        i: usize,
+        c: usize,
+        ty: crate::types::ScalarType,
+    ) -> Option<i64> {
+        match self.stored(i) {
+            Some((p, at)) => p.integer_slot(c, at, ty),
+            None => match self.vals[i][c] {
+                Value::Int(x) => Some(x),
+                Value::Null => None,
+                _ => unreachable!("integer column"),
+            },
+        }
+    }
+
     /// Key `i`: a borrowed span (a Packed leaf's into its retained page block), or a key built for
     /// the caller when the page stores a shared prefix — the leaf keeps no rebuilt keys. A reader
     /// that only compares uses [`cmp_key_at`](Self::cmp_key_at); one that only borrows each key in
@@ -2543,14 +2560,48 @@ impl RangeCursor {
             .is_some())
     }
 
-    /// Advance the frame stack to the next in-bound leaf entry and `emit` it, or `None` when the
-    /// traversal is exhausted. Each step emits a leaf entry, descends into (and faults `src`) a
-    /// child, or pops an exhausted frame.
     fn advance<T>(
         &mut self,
         src: Option<&dyn LeafSource>,
         emit: impl FnOnce(&Node, usize) -> Result<T>,
     ) -> Result<Option<T>> {
+        let reverse = self.reverse;
+        let Some(frame) = self.next_leaf(src)? else {
+            return Ok(None);
+        };
+        let p = if reverse {
+            frame.hi -= 1;
+            frame.hi
+        } else {
+            let p = frame.lo;
+            frame.lo += 1;
+            p
+        };
+        emit(&frame.node, p).map(Some)
+    }
+
+    /// Commit only accepted ascending leaf ranges. A declined range is
+    /// still the next input for the ordinary row cursor.
+    pub(crate) fn fold_prefix(
+        &mut self,
+        src: Option<&dyn LeafSource>,
+        width: usize,
+        visit: &mut dyn FnMut(&Node, std::ops::Range<usize>) -> Result<bool>,
+    ) -> Result<()> {
+        if self.reverse {
+            return Ok(());
+        }
+        while let Some(frame) = self.next_leaf(src)? {
+            let end = frame.hi.min(frame.lo + width);
+            if !visit(&frame.node, frame.lo..end)? {
+                break;
+            }
+            frame.lo = end;
+        }
+        Ok(())
+    }
+
+    fn next_leaf(&mut self, src: Option<&dyn LeafSource>) -> Result<Option<&mut ScanFrame>> {
         let reverse = self.reverse;
         loop {
             let frame = match self.stack.last_mut() {
@@ -2561,6 +2612,9 @@ impl RangeCursor {
                 self.stack.pop();
                 continue;
             }
+            if frame.is_leaf {
+                return Ok(self.stack.last_mut());
+            }
             let p = if reverse {
                 frame.hi -= 1;
                 frame.hi
@@ -2569,9 +2623,6 @@ impl RangeCursor {
                 frame.lo += 1;
                 x
             };
-            if frame.is_leaf {
-                return emit(&frame.node, p).map(Some);
-            }
             if frame.hinted == 0 {
                 frame.hinted = if reverse {
                     self.ahead.hint(&frame.node, (frame.lo..=p).rev(), src)
