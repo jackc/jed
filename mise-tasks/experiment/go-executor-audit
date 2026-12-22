@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #MISE description="Replay the pinned Go executor transition study in a private build directory"
-#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining, remaining-profile, review, review-check, review-profile, review-joins, review-joins-check, review-joins-focus, review-joins-profile, groupcost, groupcost-decimal, groupcost-decimal-check, groupcost-extrema or groupcost-extrema-check"
+#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining, remaining-profile, review, review-check, review-profile, review-joins, review-joins-check, review-joins-focus, review-joins-profile, groupcost, groupcost-decimal, groupcost-decimal-check, groupcost-extrema, groupcost-extrema-check, memory, memory-trace, memory-focus or memory-profile"
 
 require_relative "../../scripts/lib/tasks"
 require "json"
@@ -11,11 +11,13 @@ require "tmpdir"
 MODE = ARGV.first || ENV["usage_mode"] || "trace"
 modes = %w[trace compare profile remaining remaining-profile review review-check review-profile
            review-joins review-joins-check review-joins-focus review-joins-profile groupcost groupcost-decimal groupcost-decimal-check
-           groupcost-extrema groupcost-extrema-check]
+           groupcost-extrema groupcost-extrema-check memory memory-trace memory-focus memory-profile]
 abort "expected one of #{modes.join(', ')}" unless modes.include?(MODE)
 POST_JOIN = MODE.start_with?("review-joins")
 REVIEW_REV = "17b16c0c691c74b7c2152ab48692921a083bdf79"
-HEAD_REV = if MODE.start_with?("groupcost-extrema")
+HEAD_REV = if MODE.start_with?("memory")
+  "49ff6344bb8a7d0180193319dccd17350c7bd0ba"
+elsif MODE.start_with?("groupcost-extrema")
   "7ebc9e8593aa469645f4636d0c06e3bab12908aa"
 elsif MODE.start_with?("groupcost-decimal")
   "988ba1a866e1c678cb46b01fe755346ce5944110"

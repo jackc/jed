@@ -1,0 +1,191 @@
+bench	mode	iterations	total	flat	flat_pct	cumulative	cumulative_pct	function
+control_gorder_cte	cpu	30	1.39s	0.13s	9.35%	0.73s	52.52%	(*engine).blockingAggregate.func4.2
+control_gorder_cte	cpu	30	1.39s	0.08s	5.76%	0.08s	5.76%	runtime.memclrNoHeapPointers
+control_gorder_cte	cpu	30	1.39s	0.07s	5.04%	0.08s	5.76%	runtime.tryDeferToSpanScan
+control_gorder_cte	cpu	30	1.39s	0.06s	4.32%	0.30s	21.58%	(*rowSpool).push
+control_gorder_cte	cpu	30	1.39s	0.06s	4.32%	0.11s	7.91%	runtime.gcmarknewobject
+control_gorder_cte	cpu	30	1.39s	0.06s	4.32%	0.06s	4.32%	runtime.memmove
+control_gorder_cte	cpu	30	1.39s	0.05s	3.60%	0.06s	4.32%	blockingAccInto
+control_gorder_cte	cpu	30	1.39s	0.05s	3.60%	0.05s	3.60%	memValueBytes
+control_gorder_cte	cpu	30	1.39s	0.05s	3.60%	0.05s	3.60%	runtime.(*mspan).base (inline)
+control_gorder_cte	cpu	30	1.39s	0.04s	2.88%	0.13s	9.35%	(*engine).blockingAggregate.func3
+control_gorder_cte	cpu	30	1.39s	0.02s	1.44%	0.02s	1.44%	memRowBytes (inline)
+control_gorder_cte	cpu	30	1.39s	0.01s	0.72%	0.07s	5.04%	(*typedBlock).row
+control_gorder_cte	cpu	30	1.39s	0	0%	0.87s	62.59%	(*engine).blockingAggregate
+control_gorder_cte	cpu	30	1.39s	0	0%	0.04s	2.88%	(*engine).sortDecorated
+control_gorder_cte	cpu	30	1.39s	0	0%	0.14s	10.07%	blockingFilter
+control_gorder_cte	cpu	30	1.39s	0	0%	0.07s	5.04%	relationBuffer.row (inline)
+control_gorder_cte	mem	8	502616705B	235508369B	46.86%	235508369B	46.86%	(*rowSpool).push
+control_gorder_cte	mem	8	502616705B	66477316B	13.23%	66477316B	13.23%	(*engine).blockingAggregate.func3
+control_gorder_cte	mem	8	502616705B	50832800B	10.11%	50832800B	10.11%	(*typedBlock).row
+control_gorder_cte	mem	8	502616705B	29530839B	5.88%	29530839B	5.88%	(*engine).sortDecorated.func2
+control_gorder_cte	mem	8	502616705B	25161498B	5.01%	25161498B	5.01%	(*keyMap[go.shape.[]Value]).set
+control_gorder_cte	mem	8	502616705B	25146929B	5.00%	44156489B	8.79%	(*engine).blockingAggregate.func4.3
+control_gorder_cte	mem	8	502616705B	19202048B	3.82%	70034848B	13.93%	relationBuffer.expand
+control_gorder_cte	mem	8	502616705B	14809203B	2.95%	14809203B	2.95%	strings.(*Builder).WriteString (inline)
+control_gorder_cte	mem	8	502616705B	13890802B	2.76%	13890802B	2.76%	internal/strconv.FormatInt
+control_gorder_cte	mem	8	502616705B	7404601B	1.47%	7404601B	1.47%	strings.(*Builder).WriteByte (inline)
+control_gorder_cte	mem	8	502616705B	42745B	0.0085%	42745B	0.0085%	newAcc
+control_gorder_cte	mem	8	502616705B	0	0%	185136187B	36.83%	(*engine).blockingAggregate
+control_gorder_cte	mem	8	502616705B	0	0%	29530839B	5.88%	(*engine).sortDecorated
+control_gorder_cte	mem	8	502616705B	0	0%	103803861B	20.65%	blockingFilter
+control_gorder_cte	mem	8	502616705B	0	0%	50832800B	10.11%	relationBuffer.row (inline)
+control_gorder_top	cpu	250	1.60s	0.20s	12.50%	0.36s	22.50%	(*groupFold).finalAccs
+control_gorder_top	cpu	250	1.60s	0.08s	5.00%	0.68s	42.50%	finishGroups
+control_gorder_top	cpu	250	1.60s	0.06s	3.75%	0.06s	3.75%	runtime.memclrNoHeapPointers
+control_gorder_top	cpu	250	1.60s	0.05s	3.12%	0.05s	3.12%	(*groupStats[go.shape.uint32]).add (inline)
+control_gorder_top	cpu	250	1.60s	0.05s	3.12%	0.05s	3.12%	runtime.tryDeferToSpanScan
+control_gorder_top	cpu	250	1.60s	0.04s	2.50%	0.07s	4.38%	(*groupHash).intern@simd256
+control_gorder_top	cpu	250	1.60s	0.04s	2.50%	0.21s	13.12%	aggregateReuse.finalizeRow
+control_gorder_top	cpu	250	1.60s	0.04s	2.50%	0.07s	4.38%	memRowBytes (inline)
+control_gorder_top	cpu	250	1.60s	0.04s	2.50%	0.05s	3.12%	runtime.scanblock
+control_gorder_top	cpu	250	1.60s	0.04s	2.50%	0.07s	4.38%	runtime.wbBufFlush1
+control_gorder_top	cpu	250	1.60s	0.03s	1.88%	0.03s	1.88%	memValueBytes
+control_gorder_top	cpu	250	1.60s	0.02s	1.25%	0.03s	1.88%	queryAccount.tryReserve (inline)
+control_gorder_top	cpu	250	1.60s	0.01s	0.62%	0.19s	11.88%	(*rowSpool).push
+control_gorder_top	cpu	250	1.60s	0	0%	0.98s	61.25%	(*engine).aggColumnar
+control_gorder_top	cpu	250	1.60s	0	0%	0.43s	26.88%	(*engine).sortDecorated
+control_gorder_top	cpu	250	1.60s	0	0%	0.04s	2.50%	(*sorter).push
+control_gorder_top	cpu	250	1.60s	0	0%	0.01s	0.62%	runtime.(*consistentHeapStats).release
+control_gorder_top	cpu	250	1.60s	0	0%	0.01s	0.62%	runtime.(*spanSet).push
+control_gorder_top	mem	8	83573614B	28783433B	34.44%	28783433B	34.44%	(*engine).sortDecorated.func2
+control_gorder_top	mem	8	83573614B	24699357B	29.55%	24699357B	29.55%	aggregateReuse.finalizeRow
+control_gorder_top	mem	8	83573614B	13926684B	16.66%	13926684B	16.66%	(*rowSpool).push
+control_gorder_top	mem	8	83573614B	5961774B	7.13%	5961774B	7.13%	newGroupHash@simd256
+control_gorder_top	mem	8	83573614B	3150597B	3.77%	3150597B	3.77%	denseVector[go.shape.struct { count int; sum int64; lo go.shape.uint32; hi go.shape.uint32 }].grow (inline)
+control_gorder_top	mem	8	83573614B	3145728B	3.76%	27887830B	33.37%	finishGroups
+control_gorder_top	mem	8	83573614B	1081490B	1.29%	1081490B	1.29%	denseVector[go.shape.int64].grow (inline)
+control_gorder_top	mem	8	83573614B	613276B	0.73%	613276B	0.73%	(*groupFold).initDense (inline)
+control_gorder_top	mem	8	83573614B	531594B	0.64%	531594B	0.64%	(*batchColumn).init (inline)
+control_gorder_top	mem	8	83573614B	327680B	0.39%	327680B	0.39%	compress/flate.(*fastGen).addBlock
+control_gorder_top	mem	8	83573614B	51294B	0.061%	51294B	0.061%	newAcc
+control_gorder_top	mem	8	83573614B	0	0%	39392992B	47.14%	(*engine).aggColumnar
+control_gorder_top	mem	8	83573614B	0	0%	28783433B	34.44%	(*engine).sortDecorated
+control_gorder_top	mem	8	83573614B	0	0%	42745B	0.051%	(*groupFold).finalAccs
+control_reuse_mixed	cpu	25	2.24s	0.40s	17.86%	0.51s	22.77%	accVariableBytes
+control_reuse_mixed	cpu	25	2.24s	0.24s	10.71%	0.31s	13.84%	runtime.scanObject
+control_reuse_mixed	cpu	25	2.24s	0.11s	4.91%	0.13s	5.80%	(*Decimal).codecGroupCount
+control_reuse_mixed	cpu	25	2.24s	0.07s	3.12%	0.14s	6.25%	(*acc).fold
+control_reuse_mixed	cpu	25	2.24s	0.07s	3.12%	1.71s	76.34%	(*engine).aggColumnar.func10
+control_reuse_mixed	cpu	25	2.24s	0.06s	2.68%	0.06s	2.68%	(*acc).finalize
+control_reuse_mixed	cpu	25	2.24s	0.06s	2.68%	0.06s	2.68%	runtime.gcmarknewobject
+control_reuse_mixed	cpu	25	2.24s	0.06s	2.68%	0.38s	16.96%	runtime.mallocgcSmallScanHeader
+control_reuse_mixed	cpu	25	2.24s	0.05s	2.23%	0.05s	2.23%	Value.decimal (inline)
+control_reuse_mixed	cpu	25	2.24s	0.05s	2.23%	0.12s	5.36%	valueCmp
+control_reuse_mixed	cpu	25	2.24s	0.03s	1.34%	0.11s	4.91%	memRowBytes (inline)
+control_reuse_mixed	cpu	25	2.24s	0.01s	0.45%	0.04s	1.79%	(*pnode).foldDecimalAt
+control_reuse_mixed	cpu	25	2.24s	0.01s	0.45%	0.07s	3.12%	aggregateReuse.finalizeRow
+control_reuse_mixed	cpu	25	2.24s	0	0%	1.78s	79.46%	(*engine).aggColumnar
+control_reuse_mixed	cpu	25	2.24s	0	0%	0.19s	8.48%	(*engine).sortDecorated
+control_reuse_mixed	cpu	25	2.24s	0	0%	0.09s	4.02%	(*rowSpool).push
+control_reuse_mixed	cpu	25	2.24s	0	0%	0.02s	0.89%	(*sorter).push
+control_reuse_mixed	cpu	25	2.24s	0	0%	0.07s	3.12%	finishGroups
+control_reuse_mixed	cpu	25	2.24s	0	0%	0.18s	8.04%	memValueBytes
+control_reuse_mixed	cpu	25	2.24s	0	0%	0.53s	23.66%	newAcc
+control_reuse_mixed	mem	8	1155263554B	738585851B	63.93%	738585851B	63.93%	newAcc
+control_reuse_mixed	mem	8	1155263554B	145456478B	12.59%	145456478B	12.59%	decimalValueU64 (inline)
+control_reuse_mixed	mem	8	1155263554B	83824624B	7.26%	83832888B	7.26%	(*engine).sortDecorated.func2
+control_reuse_mixed	mem	8	1155263554B	54040122B	4.68%	54040122B	4.68%	(*rowSpool).pushOrderRow
+control_reuse_mixed	mem	8	1155263554B	49329613B	4.27%	805630658B	69.74%	(*engine).aggColumnar.func6
+control_reuse_mixed	mem	8	1155263554B	38307796B	3.32%	47237045B	4.09%	aggregateReuse.finalizeRow
+control_reuse_mixed	mem	8	1155263554B	13897137B	1.20%	13897137B	1.20%	(*rowSpool).push
+control_reuse_mixed	mem	8	1155263554B	9641136B	0.83%	9641136B	0.83%	(*laneGroupIndex).insert
+control_reuse_mixed	mem	8	1155263554B	8125352B	0.7%	746659909B	64.63%	newAccsForSpecs
+control_reuse_mixed	mem	8	1155263554B	7838649B	0.68%	8929249B	0.77%	(*acc).finalize
+control_reuse_mixed	mem	8	1155263554B	3145728B	0.27%	50382773B	4.36%	finishGroups
+control_reuse_mixed	mem	8	1155263554B	0	0%	1001697679B	86.71%	(*engine).aggColumnar
+control_reuse_mixed	mem	8	1155263554B	0	0%	83841096B	7.26%	(*engine).sortDecorated
+control_reuse_three	cpu	60	1.83s	0.15s	8.20%	0.15s	8.20%	u128.digits (inline)
+control_reuse_three	cpu	60	1.83s	0.11s	6.01%	0.13s	7.10%	runtime.scanObject
+control_reuse_three	cpu	60	1.83s	0.08s	4.37%	1.29s	70.49%	(*engine).aggColumnar.func10
+control_reuse_three	cpu	60	1.83s	0.08s	4.37%	0.23s	12.57%	accVariableBytes
+control_reuse_three	cpu	60	1.83s	0.08s	4.37%	0.08s	4.37%	runtime.heapSetTypeSmallHeader (inline)
+control_reuse_three	cpu	60	1.83s	0.07s	3.83%	0.07s	3.83%	internal/runtime/maps.ctrlGroup.matchH2 (inline)
+control_reuse_three	cpu	60	1.83s	0.05s	2.73%	0.05s	2.73%	(*costMeter).Charge
+control_reuse_three	cpu	60	1.83s	0.05s	2.73%	0.05s	2.73%	magDivRoundWord
+control_reuse_three	cpu	60	1.83s	0.05s	2.73%	0.05s	2.73%	runtime.gcmarknewobject
+control_reuse_three	cpu	60	1.83s	0.04s	2.19%	0.04s	2.19%	internal/runtime/maps.mix (inline)
+control_reuse_three	cpu	60	1.83s	0.03s	1.64%	0.22s	12.02%	(*pnode).foldDecimalAt
+control_reuse_three	cpu	60	1.83s	0.01s	0.55%	0.18s	9.84%	aggregateReuse.finalizeRow
+control_reuse_three	cpu	60	1.83s	0.01s	0.55%	0.04s	2.19%	memRowBytes (inline)
+control_reuse_three	cpu	60	1.83s	0.01s	0.55%	0.37s	20.22%	newAcc
+control_reuse_three	cpu	60	1.83s	0	0%	1.47s	80.33%	(*engine).aggColumnar
+control_reuse_three	cpu	60	1.83s	0	0%	0.20s	10.93%	(*engine).sortDecorated
+control_reuse_three	cpu	60	1.83s	0	0%	0.09s	4.92%	(*rowSpool).push
+control_reuse_three	cpu	60	1.83s	0	0%	0.18s	9.84%	finishGroups
+control_reuse_three	cpu	60	1.83s	0	0%	0.04s	2.19%	memValueBytes
+control_reuse_three	mem	8	423838149B	277057322B	65.37%	277057322B	65.37%	newAcc
+control_reuse_three	mem	8	423838149B	49268505B	11.62%	338861290B	79.95%	(*engine).aggColumnar.func6
+control_reuse_three	mem	8	423838149B	19501894B	4.60%	19501894B	4.60%	(*rowSpool).push
+control_reuse_three	mem	8	423838149B	16561870B	3.91%	35754374B	8.44%	aggregateReuse.finalizeRow
+control_reuse_three	mem	8	423838149B	14408325B	3.40%	14408325B	3.40%	(*engine).sortDecorated.func2
+control_reuse_three	mem	8	423838149B	13017903B	3.07%	19192504B	4.53%	(*acc).finalize
+control_reuse_three	mem	8	423838149B	10439592B	2.46%	10439592B	2.46%	(*rowSpool).pushOrderRow
+control_reuse_three	mem	8	423838149B	9590571B	2.26%	9590571B	2.26%	(*laneGroupIndex).insert
+control_reuse_three	mem	8	423838149B	6174601B	1.46%	6174601B	1.46%	(*decimalDigits).take (inline)
+control_reuse_three	mem	8	423838149B	3145728B	0.74%	38900102B	9.18%	finishGroups
+control_reuse_three	mem	8	423838149B	8232B	0.0019%	377778173B	89.13%	(*engine).aggColumnar
+control_reuse_three	mem	8	423838149B	0	0%	14408325B	3.40%	(*engine).sortDecorated
+join_rows	cpu	95	1.60s	0.11s	6.88%	0.11s	6.88%	runtime.tryDeferToSpanScan
+join_rows	cpu	95	1.60s	0.09s	5.62%	0.09s	5.62%	memValueBytes
+join_rows	cpu	95	1.60s	0.09s	5.62%	0.09s	5.62%	runtime.memmove
+join_rows	cpu	95	1.60s	0.08s	5.00%	0.14s	8.75%	memRowBytes (inline)
+join_rows	cpu	95	1.60s	0.07s	4.38%	0.07s	4.38%	cmpRows
+join_rows	cpu	95	1.60s	0.07s	4.38%	0.07s	4.38%	runtime.memclrNoHeapPointers
+join_rows	cpu	95	1.60s	0.06s	3.75%	0.07s	4.38%	runtime.typePointers.next
+join_rows	cpu	95	1.60s	0.05s	3.12%	0.11s	6.88%	runtime.scanObjectsSmall
+join_rows	cpu	95	1.60s	0.05s	3.12%	0.06s	3.75%	runtime.scanblock
+join_rows	cpu	95	1.60s	0.04s	2.50%	0.06s	3.75%	runtime.gcmarknewobject
+join_rows	cpu	95	1.60s	0.02s	1.25%	0.56s	35.00%	(*rowSpool).push
+join_rows	cpu	95	1.60s	0.02s	1.25%	0.04s	2.50%	(*sorter).push
+join_rows	cpu	95	1.60s	0.02s	1.25%	0.03s	1.88%	queryAccount.tryReserve (inline)
+join_rows	cpu	95	1.60s	0.02s	1.25%	0.02s	1.25%	runtime.(*spanSet).push
+join_rows	cpu	95	1.60s	0.01s	0.62%	0.01s	0.62%	runtime.(*lfstack).push
+join_rows	cpu	95	1.60s	0	0%	0.95s	59.38%	(*engine).blockingJoinSteps
+join_rows	cpu	95	1.60s	0	0%	0.35s	21.88%	(*engine).sortDecorated
+join_rows	cpu	95	1.60s	0	0%	0.07s	4.38%	(*hashRows).push
+join_rows	cpu	95	1.60s	0	0%	0.18s	11.25%	blockingFilter
+join_rows	mem	8	297147316B	115546401B	38.89%	115546401B	38.89%	(*rowSpool).push
+join_rows	mem	8	297147316B	72232631B	24.31%	72232631B	24.31%	(*engine).sortDecorated.func2
+join_rows	mem	8	297147316B	52239324B	17.58%	91700086B	30.86%	(*engine).blockingJoinSteps.func2.1
+join_rows	mem	8	297147316B	13872580B	4.67%	13872580B	4.67%	placePhysicalRelationRow (inline)
+join_rows	mem	8	297147316B	12819953B	4.31%	12819953B	4.31%	(*tableStore).readMasked
+join_rows	mem	8	297147316B	8677029B	2.92%	11434920B	3.85%	newRowSpool (inline)
+join_rows	mem	8	297147316B	7191226B	2.42%	16264534B	5.47%	(*engine).buildSpillHashTable.func1
+join_rows	mem	8	297147316B	5990108B	2.02%	5990108B	2.02%	(*hashRows).push
+join_rows	mem	8	297147316B	2757891B	0.93%	2757891B	0.93%	newStateCharge (inline)
+join_rows	mem	8	297147316B	2000800B	0.67%	2000800B	0.67%	ByteaValue (inline)
+join_rows	mem	8	297147316B	0	0%	155460906B	52.32%	(*engine).blockingJoinSteps
+join_rows	mem	8	297147316B	0	0%	72232631B	24.31%	(*engine).sortDecorated
+join_rows	mem	8	297147316B	0	0%	39464764B	13.28%	blockingFilter
+numeric	cpu	1400	1.39s	0.24s	17.27%	0.32s	23.02%	(*engine).blockingAggregate.func4.2
+numeric	cpu	1400	1.39s	0.09s	6.47%	0.21s	15.11%	(*rExpr).eval
+numeric	cpu	1400	1.39s	0.07s	5.04%	0.07s	5.04%	runtime.scanblock
+numeric	cpu	1400	1.39s	0.04s	2.88%	0.04s	2.88%	(*costMeter).Guard
+numeric	cpu	1400	1.39s	0.04s	2.88%	0.29s	20.86%	runtime.mallocgcSmallScanNoHeaderSC6
+numeric	cpu	1400	1.39s	0.04s	2.88%	0.05s	3.60%	runtime.tryDeferToSpanScan
+numeric	cpu	1400	1.39s	0.03s	2.16%	0.03s	2.16%	(*batchColumn).value
+numeric	cpu	1400	1.39s	0.03s	2.16%	0.03s	2.16%	(*costMeter).reserveQuery
+numeric	cpu	1400	1.39s	0.03s	2.16%	0.15s	10.79%	(*typedScan).next
+numeric	cpu	1400	1.39s	0.03s	2.16%	0.03s	2.16%	beUint (inline)
+numeric	cpu	1400	1.39s	0.02s	1.44%	0.15s	10.79%	(*rowSpool).push
+numeric	cpu	1400	1.39s	0.01s	0.72%	0.35s	25.18%	(*typedBlock).row
+numeric	cpu	1400	1.39s	0.01s	0.72%	0.02s	1.44%	memRowBytes (inline)
+numeric	cpu	1400	1.39s	0.01s	0.72%	0.01s	0.72%	memValueBytes
+numeric	cpu	1400	1.39s	0.01s	0.72%	0.01s	0.72%	queryAccount.release (inline)
+numeric	cpu	1400	1.39s	0.01s	0.72%	0.01s	0.72%	queryAccount.tryReserve (inline)
+numeric	cpu	1400	1.39s	0	0%	0.32s	23.02%	(*engine).blockingAggregate
+numeric	cpu	1400	1.39s	0	0%	0.01s	0.72%	(*stateCharge).release
+numeric	cpu	1400	1.39s	0	0%	0.71s	51.08%	blockingFilter
+numeric	mem	8	12428065B	5477211B	44.07%	5477211B	44.07%	(*typedBlock).row
+numeric	mem	8	12428065B	4070184B	32.75%	4070184B	32.75%	(*rowSpool).push
+numeric	mem	8	12428065B	760349B	6.12%	760349B	6.12%	(*batchColumn).init (inline)
+numeric	mem	8	12428065B	340122B	2.74%	340122B	2.74%	runtime/pprof.allFrames
+numeric	mem	8	12428065B	327680B	2.64%	327680B	2.64%	compress/flate.(*fastGen).addBlock
+numeric	mem	8	12428065B	270336B	2.18%	475157B	3.82%	compress/flate.NewWriter (inline)
+numeric	mem	8	12428065B	216079B	1.74%	284986B	2.29%	runtime/pprof.(*profileBuilder).emitLocation
+numeric	mem	8	12428065B	139264B	1.12%	139264B	1.12%	compress/flate.newFastEnc (inline)
+numeric	mem	8	12428065B	106332B	0.86%	106332B	0.86%	runtime/pprof.(*protobuf).string (inline)
+numeric	mem	8	12428065B	96592B	0.78%	96592B	0.78%	collectColumn
+numeric	mem	8	12428065B	0	0%	16738B	0.13%	(*engine).blockingAggregate
+numeric	mem	8	12428065B	0	0%	9547395B	76.82%	blockingFilter

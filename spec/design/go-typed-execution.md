@@ -4188,3 +4188,21 @@ text and decimal extrema. Go tests also cover a blocked replacement,
 competing ceilings, a late filter error and spill. Reproduce with
 `mise run experiment:go-executor-audit groupcost-extrema` and then
 `mise run experiment:go-executor-audit groupcost-extrema-check`.
+
+## Typed execution with a live query memory account
+
+The [query memory study](../../bench/go-row-materialization/results/2026-12-21/memory/report.md)
+measured a finite account with ample headroom, then repeated each query
+at its observed peak and one byte below. The largest absolute gap came
+from a mixed decimal group query. An exact running total can change
+a group's logical size during a batch. Declining the packed fold for
+the entire aggregate list also loses native winner storage and compact
+group state. The largest relative gap came from expanding a materialized
+CTE before grouping.
+
+Next, investigate keeping exact totals in dense group state while
+preserving [bounded group admission](memory.md#661-the-bounded-group-table).
+Measure that change separately from sharing and typed output. The
+[recorded boundary cases](../../bench/go-row-materialization/results/2026-12-21/memory/trace.tsv)
+include successful spills and memory errors. Both outcomes and the
+logical peaks must survive a change in physical representation.

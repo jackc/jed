@@ -41,6 +41,12 @@ Run `mise run experiment:go-executor-audit groupcost-extrema` for
 The `groupcost-extrema-check` mode repeats three cases with longer
 samples both with and without the ceiling.
 
+The [query memory profile](results/2026-12-21/memory/report.md) compares
+28 queries with and without a live memory account. It separates changes
+in execution paths from accounting overhead, checks spill and rejection
+at the measured boundaries, and includes CPU and allocation profiles.
+See the [four replay modes](results/2026-12-21/memory/report.md#reproduction-and-scope).
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached

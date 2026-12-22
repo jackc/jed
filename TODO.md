@@ -607,6 +607,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     share native totals and counts while charging every logical prefix.
     [Metered extrema](spec/design/go-typed-execution.md#packed-extrema-under-cost-ceilings)
     retain native decimal and text winners in packed scans.
+    The [query memory profile](bench/go-row-materialization/results/2026-12-21/memory/report.md)
+    points next to [bounded decimal group admission](spec/design/go-typed-execution.md#typed-execution-with-a-live-query-memory-account),
+    then typed group output and materialized inputs under finite accounts.
 
 ---
 
