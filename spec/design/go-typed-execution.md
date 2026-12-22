@@ -4854,3 +4854,59 @@ once at its total size, counting repeated text and decimal payloads separately.
 Grouped state can shrink, so it still needs the peak within the batch and
 the separate end-of-row spill check. Neither case requires a second scan
 of previously committed input.
+
+### Measurements for inline pipelines with both limits
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-22/pipecost.tsv)
+compare 74cf3bc1d with 1e0a2a157 on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process ran three warmups and ten measured executions
+per prepared file-backed query, draining the cursor. Times are medians in
+milliseconds. Both limits were set to one billion in their respective
+units. The unlimited column measures the new build with both limits unset.
+
+| Workload | Both before | Both after | Speedup | Unlimited |
+|---|---:|---:|---:|---:|
+| Numeric reduction through two derived tables | 6.661 | 0.924 | 7.21× | 0.924 |
+| Group by 64 keys after chained windows | 9.277 | 1.723 | 5.38× | 1.727 |
+| Reverse floating-point chain | 12.526 | 1.871 | 6.69× | 1.838 |
+| Materialize the middle stage before grouping | 12.910 | 7.896 | 1.64× | 2.448 |
+| Grouped text MIN and MAX | 27.617 | 5.865 | 4.71× | 6.213 |
+| Text keys | 25.971 | 4.855 | 5.35× | 4.847 |
+| Text and integer keys | 19.769 | 4.297 | 4.60× | 4.591 |
+| Plain text comparison | 16.725 | 3.116 | 5.37× | 3.080 |
+| Computed decimal SUM | 1.482 | 0.394 | 3.76× | 0.403 |
+| Grouped decimal SUM and AVG | 26.519 | 8.065 | 3.29× | 5.149 |
+| Two readers of a materialized pipeline | 1.114 | 0.301 | 3.70× | 0.256 |
+
+With both limits, all eleven workloads improved in every pair. The
+unweighted median ratio to unlimited time fell from 5.10× to 1.002×.
+The median speedup was 4.71×. Two controls with both limits changed
+little. Lazy LIMIT took 34 µs on both builds and the independent
+numeric SUM went from 308 to 314 µs. All 312 checksum comparisons
+matched. The benchmark binary's text section grew by 672 bytes.
+Some other settings were slower. The composite text key took 8.9%
+longer without limits and 7.1% longer with memory alone, with split
+pair results. Text extrema took 6.3% longer with memory alone and
+slowed in five pairs.
+
+The [counter run](../../bench/go-row-materialization/results/2026-12-22/pipecost-trace.tsv)
+checks equal cost in all four settings and confirms that each of the
+eleven producers committed batches without ordered pulls. The lazy
+control still pulls exactly 150 inputs for LIMIT 100 OFFSET 50. The
+numeric reduction processes 46,212 survivors in 431 scan batches and
+charges 677,490 units. Compared with the [earlier review](../../bench/go-row-materialization/results/2026-12-22/review/trace.tsv),
+calls to Charge fell from 677,276 to 864. The counters include local
+meters used for variable-cost probes. They omit counters that stay zero.
+
+Two remaining costs stand out. When a CTE is materialized halfway
+through a chain, the producer runs 367 batches in all modes. With both
+limits, the derived table above that boundary still sends 25,312 rows
+through 101,248 individual aggregate folds, with 50,880 spool pushes.
+Investigate typed readers over that completed projection separately
+from the streaming producer. Grouped decimal SUM and AVG retain all
+16,384 groups in typed output and allocations fall from 41.76 to 4.29 MB
+per execution. They still stage separate exact totals to preserve each
+logical prefix. This is the next place to measure sharing under limits.
+
+Run `mise run experiment:go-executor-audit review-limits-pipeline-trace`
+followed by `mise run experiment:go-executor-audit review-limits-pipeline`.

@@ -21,7 +21,19 @@ sources = {
 baseline = "09a4a6700a791f22077b6c3715153bb15589340d"
 readers = MODE.start_with?("review-limits-readers")
 joins = MODE.start_with?("review-limits-joins")
-if joins
+pipelines = MODE.start_with?("review-limits-pipeline")
+if pipelines
+  baseline = "74cf3bc1de822080253c5f9d088c2c7b4bdc3401"
+  sources = sources.slice("chain", "sum").merge(
+    "group" => "full_scan_chainpipe_group", "float" => "full_scan_chainpipe_float",
+    "owned" => "full_scan_chainpipe_materialized", "text" => "full_scan_textmm_chain",
+    "keys" => "full_scan_textpipe_group", "tuple" => "full_scan_textpipe_tuple",
+    "plain" => "full_scan_textpipe_plain", "decimal" => "control_carry_chain",
+    "totals" => "control_totals_pipeline", "shared" => "control_pipeline_shared",
+    "lazy" => "full_scan_pipe_derived"
+  )
+  names = sources.values + %w[limited_cost limited_memory]
+elsif joins
   baseline = "c907136b42a4d92e87414bbdfa28dc57ddd8893a"
   sources = sources.slice("hash", "join", "sum").merge(
     "pushed" => "pushed", "one" => "cte_join", "two" => "cte_pair",
@@ -82,7 +94,7 @@ iterations(%w[control_update], 100, 1600)
 iterations(%w[small_point typed_operand expr_operand stage mixed_stage] +
   groups.values_at("numeric", "audit_rank", "audit_dedup_count").compact.flatten, 3, 25)
 iterations(names, 5, 40) if readers
-iterations(names, 3, 10) if joins
+iterations(names, 3, 10) if joins || pipelines
 if MODE.end_with?("-trace")
   unpack(HEAD_REV, "impl/go")
   names = groups.values.flatten
@@ -104,6 +116,13 @@ if MODE.end_with?("-trace")
     "spillhost" => {"osSpillHost) create" => "spill_files"},
     "cost" => {"costMeter) Charge" => "charges"}
   )
+  if pipelines
+    probes("pipeline_group" => {"pipelineGroups) accumulate" => ["group_rows", "kept"]},
+           "pipeline" => {"inlinePipeline) nextInput" => "pulls"})
+    edit("impl/go/pipeline_aggregate.go") do |s|
+      insert(s, /tools\.pipelineBatches\+\+/, 'AuditCounts["pipeline_batches"]++')
+    end
+  end
   if joins
     probes("cost" => {"costMeter) guardLimits" => "limit_guards", "costMeter) headroom" => "headroom"},
            "typed_join_order" => {"rowSpool) orderedPairs" => "ordered_pairs"})
@@ -122,6 +141,15 @@ if MODE.end_with?("-trace")
   counts = names.to_h { |name| [name, JSON.parse(File.read(File.join(OUT, "#{name}.json")))] }
   groups.each_value do |variants|
     abort "cost mismatch for #{variants}" unless variants.map { |n| counts[n].fetch("cost") }.uniq.one?
+  end
+  if pipelines
+    sources.except("sum", "lazy").each_value do |source|
+      groups.fetch(source).each do |name|
+        row = counts.fetch(name)
+        abort "pipeline declined for #{name}" unless row.fetch("pipeline_batches", 0).positive?
+        abort "ordered pulls for #{name}" unless row.fetch("pulls", 0).zero?
+      end
+    end
   end
   if joins
     sources.except("sum").each do |suffix, source|

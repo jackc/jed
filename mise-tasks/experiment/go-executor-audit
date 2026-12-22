@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #MISE description="Replay the pinned Go executor transition study in a private build directory"
-#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining, remaining-profile, review, review-check, review-profile, review-joins, review-joins-check, review-joins-focus, review-joins-profile, review-limits, review-limits-profile, review-limits-trace, review-limits-check, review-limits-cte, review-limits-cte-trace, review-limits-cte-check, review-limits-readers, review-limits-readers-trace, review-limits-joins, review-limits-joins-trace, groupcost, groupcost-decimal, groupcost-decimal-check, groupcost-extrema, groupcost-extrema-check, groupcost-memory, groupcost-output, groupcost-output-check, groupcost-cte, groupcost-join, groupcost-join-check, groupcost-distinct, memory-distinct-trace, groupcost-window, memory-window-trace, memory-join-trace, memory-decimal-trace, memory-output-trace, memory-cte-trace, memory, memory-trace, memory-focus or memory-profile"
+#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining, remaining-profile, review, review-check, review-profile, review-joins, review-joins-check, review-joins-focus, review-joins-profile, review-limits, review-limits-profile, review-limits-trace, review-limits-check, review-limits-cte, review-limits-cte-trace, review-limits-cte-check, review-limits-readers, review-limits-readers-trace, review-limits-joins, review-limits-joins-trace, review-limits-pipeline, review-limits-pipeline-trace, groupcost, groupcost-decimal, groupcost-decimal-check, groupcost-extrema, groupcost-extrema-check, groupcost-memory, groupcost-output, groupcost-output-check, groupcost-cte, groupcost-join, groupcost-join-check, groupcost-distinct, memory-distinct-trace, groupcost-window, memory-window-trace, memory-join-trace, memory-decimal-trace, memory-output-trace, memory-cte-trace, memory, memory-trace, memory-focus or memory-profile"
 
 require_relative "../../scripts/lib/tasks"
 require "json"
@@ -14,6 +14,7 @@ modes = %w[trace compare profile remaining remaining-profile review review-check
            review-limits-cte review-limits-cte-trace review-limits-cte-check
            review-limits-readers review-limits-readers-trace
            review-limits-joins review-limits-joins-trace
+           review-limits-pipeline review-limits-pipeline-trace
            groupcost groupcost-decimal groupcost-decimal-check
            groupcost-extrema groupcost-extrema-check groupcost-memory groupcost-output groupcost-output-check
            groupcost-cte groupcost-join groupcost-join-check groupcost-distinct memory-distinct-trace
@@ -22,7 +23,9 @@ modes = %w[trace compare profile remaining remaining-profile review review-check
 abort "expected one of #{modes.join(', ')}" unless modes.include?(MODE)
 POST_JOIN = MODE.start_with?("review-joins", "review-limits")
 REVIEW_REV = "17b16c0c691c74b7c2152ab48692921a083bdf79"
-HEAD_REV = if MODE.start_with?("review-limits-joins")
+HEAD_REV = if MODE.start_with?("review-limits-pipeline")
+  "1e0a2a15755876d093345e3adc4868d2dfe86c95"
+elsif MODE.start_with?("review-limits-joins")
   "d04216aaa29413cdbf13db55360fc1e55ced411b"
 elsif MODE.start_with?("review-limits-readers")
   "9340facaff0fcd72081b83ad5c38b39bb0f0d65d"

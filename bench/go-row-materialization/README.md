@@ -103,6 +103,14 @@ paired measurements of 13 joins and a separate numeric sum control.
 Use the `both_` cases as the primary comparison. In these two modes
 the `group` suffix denotes `join_group`.
 
+For [inline pipelines with both limits](../../spec/design/go-typed-execution.md#measurements-for-inline-pipelines-with-both-limits),
+run `mise run experiment:go-executor-audit review-limits-pipeline-trace`
+to check equal cost and confirm that each eligible producer uses batches.
+Then run `mise run experiment:go-executor-audit review-limits-pipeline`
+for six alternating pairs. Compare the eleven `both_` pipelines first.
+The `lazy` and `sum` cases are controls. Here `group` denotes
+`full_scan_chainpipe_group` and `owned` materializes its middle stage.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached
