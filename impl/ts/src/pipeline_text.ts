@@ -11,7 +11,6 @@ import { utf8CodePoints } from "./span_filter.ts";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const empty = new Uint8Array(0);
-export type Winner = { bytes: Uint8Array; points: number };
 
 export class TextSlot implements Span {
   buf: Uint8Array = empty;
@@ -59,10 +58,14 @@ export class TextSlot implements Span {
     return prefix && n >= other.length ? 0 : n - other.length;
   }
 
-  copy(): Winner {
-    const bytes = new Uint8Array(this.end - this.start);
-    bytes.set(this.buf.subarray(this.start, this.end));
-    return { bytes, points: this.points };
+  copy(previous: Uint8Array | undefined): Uint8Array {
+    const n = this.end - this.start;
+    const bytes = previous?.length === n ? previous : new Uint8Array(n);
+    // Short winners need no temporary subarray view.
+    if (n <= 32) {
+      for (let i = 0; i < n; i++) bytes[i] = this.buf[this.start + i]!;
+    } else bytes.set(this.buf.subarray(this.start, this.end));
+    return bytes;
   }
 }
 

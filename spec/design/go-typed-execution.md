@@ -5265,3 +5265,26 @@ until the existing batch check, then enter the bigint meter with the
 shared cost weight. Decline before committing an inexact count.
 SUM and AVG over a shared total can reuse the final scaled decimal.
 AVG still applies the ordinary [division rules](decimal.md#4-arithmetic--exact-computation-pg-faithful-result-scale).
+
+### Compact group state in TypeScript
+
+For the typed resident fold, assign each new integer key its position
+in first-appearance order. Keep keys, counts, integer results, text
+winners and exact totals in columns indexed by this position. Grow
+storage on demand after admitting a group. Keep the logical group
+count separate from spare capacity. The ungrouped fold still has
+one position on empty input.
+
+An exact slot needs one running coefficient, count and payload size per
+group. Its last work charge and size change are needed only for the
+current input row. Replay both for every consumer in logical order.
+Keep owned winner bytes independent of the source page and other
+groups. A replacement may reuse its own storage after comparison.
+
+Transfer completed integer and text columns into the resident window.
+Finalize numeric outputs in creation order and aggregate order, keeping
+only the current group's shared conversion. The [bounded group
+table](memory.md#661-the-bounded-group-table) still charges each
+logical state. Storage capacity changes neither the work-memory handover
+nor the overlap with input and output. Preserve cancellation and the
+ordinary retry on a declined batch.

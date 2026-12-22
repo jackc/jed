@@ -219,37 +219,54 @@ export function bindDecimal(
   return binding;
 }
 
-// Reuse the transition for every logical SUM/AVG on the same slot.
-export class DecimalTotal {
-  sum = 0n;
-  count = 0;
-  size = 0;
+// One set of columns per distinct SUM/AVG input. Only the current
+// transition is needed by the other aggregates sharing this slot.
+export class DecimalTotals {
+  private sums: bigint[] = [];
+  private counts = new Float64Array(0);
+  private sizes = new Uint8Array(0);
   change = 0;
   work = 0;
+  private last = -1;
   private finalized?: Decimal;
   readonly scale: number;
   constructor(scale: number) {
     this.scale = scale;
   }
 
-  add(x: bigint) {
-    const before = this.count === 0 ? (this.scale + 3) >> 2 : this.size;
-    this.work = Math.max(1, before, sizeOf(x)) - 1;
-    this.sum += x;
-    this.count++;
-    const size = sizeOf(this.sum);
-    this.change = (size - this.size) * MEMORY_DECIMAL_GROUP;
-    this.size = size;
-    return Number.isSafeInteger(this.count);
+  grow(capacity: number) {
+    const counts = new Float64Array(capacity);
+    const sizes = new Uint8Array(capacity);
+    counts.set(this.counts);
+    sizes.set(this.sizes);
+    this.counts = counts;
+    this.sizes = sizes;
+    this.sums.length = capacity;
   }
 
-  finish(avg: boolean): Decimal | null {
-    if (this.count === 0) return null;
-    // All input has been folded. SUM and AVG can use the same immutable
-    // coefficient even when AVG is finalized first.
-    this.finalized ??= Decimal.fromCoefficient(this.sum, this.scale);
+  add(i: number, x: bigint) {
+    const count = this.counts[i]!;
+    const old = this.sizes[i]!;
+    const before = count === 0 ? (this.scale + 3) >> 2 : old;
+    this.work = Math.max(1, before, sizeOf(x)) - 1;
+    const sum = count === 0 ? x : this.sums[i]! + x;
+    const size = sizeOf(sum);
+    this.change = (size - old) * MEMORY_DECIMAL_GROUP;
+    this.sums[i] = sum;
+    this.sizes[i] = size;
+    this.counts[i] = count + 1;
+    return Number.isSafeInteger(count + 1);
+  }
+
+  finish(i: number, avg: boolean): Decimal | null {
+    const count = this.counts[i]!;
+    if (count === 0) return null;
+    if (this.last !== i) {
+      this.finalized = Decimal.fromCoefficient(this.sums[i]!, this.scale);
+      this.last = i;
+    }
     return avg
-      ? this.finalized.div(Decimal.fromUnscaledNumber(this.count, 0))
-      : this.finalized.checkCap();
+      ? this.finalized!.div(Decimal.fromUnscaledNumber(count, 0))
+      : this.finalized!.checkCap();
   }
 }

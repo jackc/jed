@@ -23,7 +23,7 @@ import { NULL_INTEGER } from "./integer_pipeline.ts";
 import { winnerText } from "./pipeline_text.ts";
 import { compareBytes } from "./pmap.ts";
 import type { Row } from "./storage.ts";
-import type { GroupState } from "./typed_chain.ts";
+import type { GroupFold } from "./typed_chain.ts";
 import { payloadBytes, utf8Length } from "./memsize.ts";
 import {
   type Value,
@@ -49,44 +49,40 @@ type Column = {
   | { kind: "text"; values: (Uint8Array | undefined)[] }
   | { kind: "numeric"; values: (Decimal | null)[] }
 );
+type NumericColumn = Extract<Column, { kind: "numeric" }>;
 export type GroupOutput = { columns: Column[]; length: number };
 
+// Transfer owned columns directly. Only exact totals need a per-group
+// finalization pass, in original group and aggregate order.
 export function* finalizeGroups(
-  plan: SelectPlan,
-  groups: Map<number, GroupState>,
-  text: boolean[],
+  length: number,
+  keys: Float64Array | null,
+  folds: GroupFold[],
 ): Steps<GroupOutput> {
-  const length = groups.size;
-  const width = plan.groupKeys.length;
-  const keys = new Float64Array(width ? length : 0);
-  const columns: Extract<Column, { kind: "integer" | "numeric" | "text" }>[] = width
-    ? [{ kind: "integer", values: keys, payload: 0 }]
-    : [];
-  for (const [a, spec] of plan.aggSpecs.entries()) {
-    if (text[a]) columns.push({ kind: "text", values: [], payload: 0 });
-    else if (spec.plan === "sumDecimal" || spec.plan === "avg")
-      columns.push({ kind: "numeric", values: [], payload: 0 });
-    else columns.push({ kind: "integer", values: new Float64Array(length), payload: 0 });
+  const columns: Column[] = [];
+  if (keys) columns.push({ kind: "integer", values: keys, payload: 0 });
+  const pending: { fold: Extract<GroupFold, { kind: "numeric" }>; col: NumericColumn }[] = [];
+  for (const fold of folds) {
+    if (fold.kind === "integer") columns.push({ kind: "integer", values: fold.values, payload: 0 });
+    else if (fold.kind === "text")
+      columns.push({ kind: "text", values: fold.bytes, payload: fold.payload });
+    else {
+      const col: NumericColumn = { kind: "numeric", values: new Array(length), payload: 0 };
+      columns.push(col);
+      pending.push({ fold, col });
+    }
   }
-  let i = 0;
-  for (const [k, state] of groups) {
-    if (shouldCooperate()) yield COOPERATE;
-    if ((i & 255) === 0) cancellationCheckpoint();
-    if (width) keys[i] = k;
-    for (let a = 0; a < state.values.length; a++) {
-      const col = columns[width + a]!;
-      if (col.kind === "integer") col.values[i] = state.values[a]!;
-      else if (col.kind === "text") {
-        const w = state.winners![a];
-        col.values.push(w?.bytes);
-        col.payload += w?.bytes.length ?? 0;
-      } else {
-        const d = state.totals![a]!.finish(plan.aggSpecs[a]!.plan === "avg");
-        col.values.push(d);
+  if (pending.length) {
+    for (let i = 0; i < length; i++) {
+      if (shouldCooperate()) yield COOPERATE;
+      if ((i & 255) === 0) cancellationCheckpoint();
+      for (let j = 0; j < pending.length; j++) {
+        const { fold, col } = pending[j]!;
+        const d = fold.totals.finish(i, fold.avg);
+        col.values[i] = d;
         col.payload += (d?.limbs.length ?? 0) * MEMORY_DECIMAL_GROUP;
       }
     }
-    i++;
   }
   return { columns, length };
 }

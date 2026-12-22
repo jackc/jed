@@ -20,6 +20,9 @@ module TypedTrace
           abort "#{lang} #{name}: unexpected decimal work #{counts}" unless
             Integer(counts.fetch("decimal_ops")) == ops && Integer(counts.fetch("total_adds")) == 94_737
         end
+        pair = results.fetch("groups_totals")
+        abort "#{lang}: unexpected double fold #{pair}" unless
+          Integer(pair.fetch("decimal_ops")) == 100_000 && Integer(pair.fetch("total_adds")) == 189_474
         wide = results.fetch("decimal_wide_slots")
         abort "#{lang}: unexpected wide fold #{wide}" unless
           Integer(wide.fetch("decimal_ops")).zero? && Integer(wide.fetch("total_adds")) == 9_474
@@ -28,10 +31,12 @@ module TypedTrace
         "control_totals_pair" => 100_000, "control_totals_expr" => 100_000,
         "decimal_repeated" => 100_000, "decimal_aliases" => 100_000,
         "decimal_few" => 100_000, "decimal_sum_only" => 100_000, "decimal_wide_slots" => 10_000,
+        "groups_few" => 100_000, "groups_integer" => 100_000,
+        "groups_text" => 100_000, "groups_totals" => 100_000,
         "base_text_rank" => 100_000 }.each do |name, scanned|
         counts = results.fetch(name)
         # Small Go group windows still spool three rows per group.
-        pushes = lang == "go" ? { "decimal_few" => 48, "decimal_wide_slots" => 111 }.fetch(name, 0) : 0
+        pushes = lang == "go" ? { "groups_few" => 48, "decimal_few" => 48, "decimal_wide_slots" => 111 }.fetch(name, 0) : 0
         abort "#{lang} #{name}: expected resident group columns, got #{counts}" unless
           Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")) == pushes &&
           files[name].zero? &&
@@ -168,7 +173,7 @@ module TypedTrace
     insert("impl/ts/src/group_output.ts", /function groupRow.*\{/, "globalThis.audit[7]++;")
     decimal = "impl/ts/src/pipeline_decimal.ts"
     insert(decimal, /ops\.push\(\(\) => \{(?=\n    const x = a\.value)/, "globalThis.audit[8]++;")
-    insert(decimal, /add\(x: bigint\) \{/, "globalThis.audit[9]++;")
+    insert(decimal, /add\(i: number, x: bigint\) \{/, "globalThis.audit[9]++;")
     owned = "impl/ts/src/integer_cte.ts"
     insert(owned, /meter\.releaseQuery\(held .*;/, "globalThis.audit[5] += data.length;")
     insert(owned, /meter\.releaseQuery\(filtered\);/, "globalThis.audit[6] += data.length;")

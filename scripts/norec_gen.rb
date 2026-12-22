@@ -7484,6 +7484,17 @@ def gen_leaf_pipeline_group(seed)
     prefix = "WITH base AS (#{a}), a AS #{fence}(SELECT id,k,w FROM base LIMIT 1030)"
     q(out, "IIIIII", "#{prefix} #{fold} FROM (#{body}) b GROUP BY g ORDER BY g", expected)
   end
+  # Revisit earlier groups after crossing a capacity boundary. Check
+  # mixed integer and text columns against the ordinary predicate path.
+  expected = rows.reject { |id,| (id % 3).zero? }.group_by { |id,| id % 257 }.sort.flat_map do |key, group|
+    numbers = group.filter_map { |_, _, _, v| v }
+    names = group.filter_map { |_, _, tag,| tag }
+    [key, group.size, numbers.size, numbers.empty? ? nil : numbers.sum, *names.minmax].map(&str)
+  end
+  [test, control].each do |pred|
+    sql = "SELECT id%257,count(*),count(v),sum(v),min(s),max(s) FROM t WHERE #{pred} GROUP BY id%257 ORDER BY 1"
+    q(out, "IIIITT", sql, expected)
+  end
   # Run the same reverse window with an ordinary CASE predicate. Include
   # NULL and empty strings, a multibyte prefix and a mixed integer fold.
   source = "SELECT id,s AS tag,v*2 AS n FROM t ORDER BY id DESC LIMIT 1001 OFFSET 23"

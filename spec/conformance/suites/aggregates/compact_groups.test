@@ -1,0 +1,145 @@
+# Mixed grouped columns across growth, winner replacement and final ordering.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.aggregates, query.group_by, query.having, query.order_by, query.order_by_keys, query.limit, expr.text_concat, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.decimal, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE samples (id integer PRIMARY KEY,k integer,p numeric(12,2),q integer,tag text)
+
+statement ok
+INSERT INTO samples VALUES (1,1,2.00,7,'東'),(2,2,NULL,5,'baa'),(3,NULL,-1.25,3,NULL),(4,4,NULL,NULL,NULL),(5,5,2.25,0,''),(6,6,0.00,NULL,'Z'),(7,7,8.00,-1,'と'),(8,8,-3.00,4,'keep'),(9,9,6.50,2,'nine'),(10,1,NULL,3,'zzz'),(11,2,1.00,NULL,'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'),(12,NULL,1.25,-3,'null key'),(13,1,-2.00,2,'西'),(14,2,1.25,5,''),(15,7,-4.00,1,'aaa'),(16,9,NULL,NULL,NULL)
+
+# Revisit the first keys after the ninth group. Interleave independent
+# totals and leave one group's operands entirely NULL.
+# max_query_memory_bytes: 16384
+# max_cost: 489
+# cost: 488
+query IITTTITTIT nosort
+SELECT k,count(*),'['||min(tag)||']',sum(p)::text,avg(p*q)::text,count(p),'['||max(tag)||']',avg(p)::text,sum(q),sum(p*q)::text FROM samples GROUP BY k ORDER BY k
+----
+1
+3
+[zzz]
+0.00
+5.0000000000000000
+2
+[西]
+0.00000000000000000000
+12
+10.00
+2
+3
+[]
+2.25
+6.2500000000000000
+2
+[zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz]
+1.12500000000000000000
+10
+6.25
+4
+1
+NULL
+NULL
+NULL
+0
+NULL
+NULL
+NULL
+NULL
+5
+1
+[]
+2.25
+0.00000000000000000000
+1
+[]
+2.2500000000000000
+0
+0.00
+6
+1
+[Z]
+0.00
+NULL
+1
+[Z]
+0.00000000000000000000
+NULL
+NULL
+7
+2
+[aaa]
+4.00
+-6.0000000000000000
+2
+[と]
+2.0000000000000000
+0
+-12.00
+8
+1
+[keep]
+-3.00
+-12.0000000000000000
+1
+[keep]
+-3.0000000000000000
+4
+-12.00
+9
+2
+[nine]
+6.50
+13.0000000000000000
+1
+[nine]
+6.5000000000000000
+2
+13.00
+NULL
+2
+[null key]
+0.00
+-3.7500000000000000
+2
+[null key]
+0.00000000000000000000
+0
+-7.50
+
+# Compact selected groups before reading the LIMIT window.
+# max_query_memory_bytes: 16384
+# max_cost: 326
+# cost: 325
+query ITTIII nosort
+SELECT k,'['||min(tag)||']','['||max(tag)||']',min(q),max(q),count(tag) FROM samples GROUP BY k HAVING count(tag)>0 ORDER BY max(tag),k LIMIT 5
+----
+5
+[]
+[]
+0
+0
+1
+6
+[Z]
+[Z]
+NULL
+NULL
+1
+8
+[keep]
+[keep]
+4
+4
+1
+9
+[nine]
+[nine]
+2
+2
+1
+NULL
+[null key]
+[null key]
+-3
+3
+1
