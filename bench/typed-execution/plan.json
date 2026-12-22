@@ -4,7 +4,7 @@
   "work_mem": 67108864,
   "warmup": 6,
   "iterations": 11,
-  "fixtures": ["full_scan_relation_chain", "full_scan_textmm_chain", "control_totals_pipeline"],
+  "fixtures": ["full_scan_relation_chain", "full_scan_textmm_chain", "control_totals_pipeline", "control_ghaving_cte"],
   "cases": [
     {"name": "point", "rows": 1, "warmup": 1000, "iterations": 5000,
      "sql": "SELECT p FROM t WHERE id=501"},
@@ -31,7 +31,12 @@
      "sql": "WITH c AS MATERIALIZED (SELECT id,p FROM t ORDER BY id LIMIT 10000) SELECT id,p+1,abs(p) FROM c ORDER BY p,id LIMIT 10"},
     {"name": "resident", "rows": 10,
      "sql": "SELECT id%521 AS k,count(*),sum(p) FROM t WHERE id<=10000 GROUP BY id%521 ORDER BY k LIMIT 10"},
-    {"name": "spill", "same_as": "resident", "work_mem": 16384}
+    {"name": "spill", "same_as": "resident", "work_mem": 16384},
+    {"name": "control_ghaving_cte"},
+    {"name": "decimal_rank", "rows": 10,
+     "sql": "SELECT k,sum(p)::text FROM (SELECT k,price*v AS p FROM readings ORDER BY id) d GROUP BY k HAVING avg(p)>0 ORDER BY sum(p)+0.25 DESC,k LIMIT 10 OFFSET 3"},
+    {"name": "text_rank", "rows": 10,
+     "sql": "SELECT k,min(s),max(s) FROM (SELECT id%16384 AS k,status AS s FROM shipments ORDER BY id) d GROUP BY k HAVING count(s)>4 ORDER BY min(s)||max(s),k LIMIT 10"}
   ],
   "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"]]
 }
