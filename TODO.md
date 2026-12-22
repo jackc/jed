@@ -609,7 +609,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     retain native decimal and text winners in packed scans.
     The [query memory profile](bench/go-row-materialization/results/2026-12-21/memory/report.md)
     led to [bounded decimal group admission](spec/design/go-typed-execution.md#typed-execution-with-a-live-query-memory-account).
-    Next, investigate typed group output and materialized inputs under finite accounts.
+    [Resident group output](spec/design/go-typed-execution.md#resident-group-output-with-a-live-query-memory-account)
+    carries typed results through HAVING and ordering under finite accounts.
+    Next, investigate materialized inputs under the same limits.
 
 ---
 

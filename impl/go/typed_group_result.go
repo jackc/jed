@@ -81,12 +81,41 @@ func groupLayout(t *colType) (layoutClass, bool) {
 	return typedLayout(t)
 }
 
+// A resident output probe can replay HAVING and ORDER BY against the
+// finalized group rows. No nested execution may observe its reservations.
+func residentGroupExpressions(p *selectPlan) bool {
+	if !discardSafe(p.having) || observesGroupAccount(p.having) {
+		return false
+	}
+	for _, e := range p.orderExprs {
+		if !discardSafe(e) || observesGroupAccount(e) {
+			return false
+		}
+	}
+	return true
+}
+
+func observesGroupAccount(e *rExpr) bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == reInitPlan || e.kind == reSubquery || e.kind == reHostFunc || e.kreg != nil {
+		return true
+	}
+	for _, child := range rexprChildren(e) {
+		if observesGroupAccount(child) {
+			return true
+		}
+	}
+	return false
+}
+
 // Under a cost ceiling only aggColumnar supplies input types. Its caller
 // can discard all blocking work and restore the meter before publication.
 func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *costMeter, bounded bool) groupOutput {
 	// Amortize block allocation and binding over at least half a block.
 	if n < typedBatchRows/2 || p.hasWindow || p.distinct || p.distinctOn != 0 ||
-		m.queryMemoryActive() ||
+		m.queryMemoryActive() && !residentGroupExpressions(p) ||
 		env.exec.explainActual != nil || env.exec.laneTools().relationsOff {
 		return groupOutput{}
 	}
@@ -126,15 +155,22 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 		if k.idx >= maxTypedSlots {
 			return groupOutput{}
 		}
-		if bounded && (class == layoutVarbytes || class == layoutDecimal) {
-			computed.boundedPayload = true
+		if class == layoutVarbytes || class == layoutDecimal {
+			if bounded {
+				computed.payloadCopies = 2
+			} else if m.queryMemoryActive() {
+				computed.payloadCopies = 1
+			}
 		}
 		computed.exprs = append(computed.exprs, e)
 		computed.types = append(computed.types, t)
 	}
 	src := &typedRelation{types: types}
 	if bounded {
-		fixed := src.rowBytes() + memoryValue*int64(len(order)+len(p.orderExprs))
+		fixed := src.rowBytes()
+		if p.having == nil || !m.queryMemoryActive() {
+			fixed += memoryValue * int64(len(order)+len(p.orderExprs))
+		}
 		if int64(n) > int64(env.exec.session.workMem)/fixed {
 			return groupOutput{}
 		}
@@ -158,26 +194,25 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 
 // blockingOrder retains the row, appended expressions and a further
 // copy of each sort key in its run. Include repeated variable payloads.
-// Check known sizes before HAVING. Charge the unknown payloads
-// against the remainder as the expressions run.
-func (out *groupOutput) fits(budget int) bool {
+// Charge unknown payloads against the remainder as expressions run.
+func (out *groupOutput) orderBytes(size int64, bounded bool) int64 {
 	r := out.reader
-	size := r.source.measure(nil, nil)
-	size += int64(r.count) * memoryValue * int64(len(r.plan.orderExprs)+len(out.order))
+	size += int64(r.count) * memoryValue * int64(len(r.plan.orderExprs))
 	for _, e := range r.plan.orderExprs {
 		if e.kind == reColumn {
 			size += r.columnPayload(e.index)
 		}
 	}
+	if !bounded {
+		return size
+	}
+	size += int64(r.count) * memoryValue * int64(len(out.order))
 	for _, k := range out.order {
 		if k.idx < len(r.source.types) {
 			size += r.columnPayload(k.idx)
 		}
 	}
-	if out.computed != nil && out.computed.boundedPayload {
-		out.computed.remaining = int64(budget) - size
-	}
-	return size <= int64(budget)
+	return size
 }
 
 // A committed key vector can supply the first column directly. Leave
@@ -294,9 +329,16 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 	if out.reader != nil {
 		reuse.publish(out.reader.source, len(p.groupKeys))
 	}
-	if out.reader != nil && bounded && !out.fits(env.exec.session.workMem) {
-		out.rows = relationBuffer{native: out.reader.source}.expand()
-		out.reader = nil
+	// A finite account measures the actual survivors after HAVING once
+	// the group table has returned its charge.
+	if out.reader != nil && bounded && !m.queryMemoryActive() {
+		remaining := int64(env.exec.session.workMem) - out.orderBytes(out.reader.source.measure(nil, nil), true)
+		if remaining < 0 {
+			out.rows = relationBuffer{native: out.reader.source}.expand()
+			out.reader = nil
+		} else if out.computed != nil {
+			out.computed.remaining = remaining
+		}
 	}
 	return out, nil
 }
@@ -312,6 +354,9 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int, 
 	if t := p.extrema; t != nil {
 		for k := range t.ops {
 			op := &t.ops[k]
+			if op.total != nil {
+				continue // finalized in aggregate order below
+			}
 			if op.decimal != nil {
 				op.decimal.write(&cols[op.spec], at, i, op.plan, digits)
 				continue
@@ -403,20 +448,69 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int, 
 	return nil
 }
 
+// A bounded HAVING builds a second spool alongside the original.
+// The unbounded executor instead releases rejected rows in place.
+func (r *typedReader) admitHaving(m *costMeter, bounded bool) bool {
+	kept := r.retained
+	if r.count != r.source.n {
+		kept = r.source.measure(nil, r.selected)
+	}
+	if bounded {
+		if !m.query.tryReserve(kept) {
+			return false
+		}
+		m.releaseQuery(r.retained)
+	} else {
+		m.releaseQuery(r.retained - kept)
+	}
+	r.retained = kept
+	return true
+}
+
+// A zero emitter with no error declines the resident probe. The caller
+// restores the meter before the ordinary spools see the first group.
 func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 	r := out.reader
 	tools := &r.env.exec.laneTools().typed
+	live := m.queryMemoryActive()
+	if live {
+		all := r.source.measure(nil, nil)
+		if bounded && all > int64(r.env.exec.session.workMem) || !m.query.tryReserve(all) {
+			return emitter{}, nil
+		}
+		r.retained = all
+	}
 	tools.groupResults++
 	if r.plan.having != nil || len(out.order) == 0 {
 		if err := r.filterBlocks(m, r.plan.having, r.plan.having != nil); err != nil {
 			return emitter{}, m.costFirst(err)
 		}
 	}
+	if live && r.plan.having != nil && !r.admitHaving(m, bounded) {
+		return emitter{}, nil
+	}
 	if len(out.order) == 0 || r.count == 0 {
 		return r.project(), nil
 	}
+	var size int64
+	if live {
+		// The run and sorted spool coexist. This pair dominates both
+		// earlier overlaps, even for a top-K or empty output window.
+		budget := m.query.limit - *m.query.used + r.retained
+		if bounded {
+			budget = min(budget/2, int64(r.env.exec.session.workMem))
+		}
+		size = out.orderBytes(r.retained, bounded)
+		if size > budget {
+			return emitter{}, nil
+		}
+		if out.computed != nil {
+			out.computed.remaining = budget - size
+		}
+	}
 	src := r.source
 	if out.computed != nil {
+		before := out.computed.remaining
 		var err error
 		var last int
 		src, last, err = out.computed.decorate(r, m, bounded)
@@ -424,14 +518,29 @@ func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 			return emitter{}, m.costFirst(err)
 		}
 		if last >= 0 {
+			if live {
+				return emitter{}, nil
+			}
 			return resumeGroupOrder(r, src, last, m)
 		}
+		size += before - out.computed.remaining
 	} else if bounded && m.cancel != nil {
 		for range r.count {
 			if err := m.PollStep(); err != nil {
 				return emitter{}, err
 			}
 		}
+	}
+	if live {
+		peak := size
+		if bounded {
+			peak += size
+		}
+		if !m.query.tryReserve(peak - r.retained) {
+			return emitter{}, nil
+		}
+		m.releaseQuery(peak - size)
+		r.retained = size
 	}
 	start, end := r.plan.windowBounds(int64(r.count))
 	positions, err := src.orderPrefix(out.order, r.selected, r.count, start, end, m)
@@ -446,7 +555,25 @@ func (out *groupOutput) emit(p *selectPlan, env *evalEnv, m *costMeter, own *blo
 	db := env.exec
 	bounded := len(p.groupKeys) > 0 && db.boundedBlockingEligible(p)
 	if out.reader != nil {
-		return out.project(m, bounded)
+		if !m.queryMemoryActive() {
+			return out.project(m, bounded)
+		}
+		mark := m.mark()
+		em, err := out.project(m, bounded)
+		if em.typed != nil {
+			return em, nil
+		}
+		// Cancellation ends the statement. An exhausted cost budget
+		// already causes the enclosing aggregate attempt to rewind.
+		if e, ok := err.(*EngineError); ok && (e.State == QueryCanceled || m.Guard() != nil) {
+			m.releaseQuery(out.reader.retained)
+			return emitter{}, err
+		}
+		// A spill or expression error needs the exact row-by-row
+		// reservation prefix. Group finalization itself never repeats.
+		m.rewind(mark)
+		out.rows = relationBuffer{native: out.reader.source}.expand()
+		out.reader = nil
 	}
 	if out.spool != nil {
 		return db.emitGroupSpool(p, out.spool, env, m, own, escaped)

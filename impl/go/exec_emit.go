@@ -316,6 +316,7 @@ func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, pa
 	case emitPipeline:
 		return em.pipeline.drain(nil)
 	case emitTyped:
+		defer em.typed.release(meter)
 		out := make([][]Value, 0, em.end)
 		for range em.end {
 			row, err := em.typed.next(meter, nil)
@@ -327,7 +328,6 @@ func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, pa
 			}
 			out = append(out, row)
 		}
-		meter.releaseQuery(em.typed.retained)
 		return out, nil
 	case emitFinal:
 		return em.final, nil

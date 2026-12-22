@@ -304,7 +304,7 @@ func TestPendingDecimalMemory(t *testing.T) {
 	r.add(1, 0, planAvg).computed = &y
 	r.add(0, 0, planSumDecimal).computed = &x
 	d := &denseGroups{n: 1}
-	f := groupFold{dense: d, extrema: r}
+	f := groupFold{dense: d, extrema: r, specs: []aggSpec{{plan: planSumDecimal}, {plan: planAvg}}}
 	f.bindLive([]laneGroup{{accs: []*acc{{plan: planSumDecimal}, avg}}})
 	active := [4]uint64{1 << 63}
 	r.prepare(active, nil, d)
@@ -315,7 +315,7 @@ func TestPendingDecimalMemory(t *testing.T) {
 	if _, ok := reserveGroupBatch(r, c, true, 0, 0); ok || c.held != 0 {
 		t.Fatal("accepted an intermediate overshoot")
 	}
-	if r.ops[0].total.committed.at(0).count != 0 || r.ops[1].total.committed.at(0).sum != avg.sumDec {
+	if r.ops[0].total.stats.at(0).count != 0 || r.ops[1].total.stats.at(0).sum != avg.sumDec {
 		t.Fatal("rejected batch changed the prefix")
 	}
 	c.acct.limit = size
@@ -323,7 +323,7 @@ func TestPendingDecimalMemory(t *testing.T) {
 		t.Fatal("rejected an exact fit or retained temporary bytes")
 	}
 	r.commit(nil, d, m)
-	if a := r.ops[1].total.committed.at(0); a.count != 2 || a.sum.groupBytes() != 0 {
+	if a := r.ops[1].total.stats.at(0); a.count != 2 || a.sum.groupBytes() != 0 {
 		t.Fatal("lost cancellation")
 	}
 	// A newly discovered group reuses the batch-local slot from group zero.
@@ -332,7 +332,7 @@ func TestPendingDecimalMemory(t *testing.T) {
 	r.prepare(active, nil, d)
 	d.n++
 	r.commit(nil, d, m)
-	if a := r.ops[0].total.committed.at(1); a.count != 1 || a.sum != avg.sumDec || r.ops[1].total.committed.at(1).count != 0 {
+	if a := r.ops[0].total.stats.at(1); a.count != 1 || a.sum != avg.sumDec || r.ops[1].total.stats.at(1).count != 0 {
 		t.Fatal("scratch leaked across groups")
 	}
 }

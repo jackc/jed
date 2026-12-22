@@ -1,6 +1,6 @@
 # More than two batches of groups. The first few keys recur across input
 # blocks, one group is NULL, and several groups have only NULL measures.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs, expr.text_concat, func.casing, expr.like, resource.cost_metering, resource.cost_limit
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs, expr.text_concat, func.casing, expr.like, resource.cost_metering, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, tag text)
@@ -591,3 +591,18 @@ SELECT k/4096,count(*)+1 FROM t GROUP BY k HAVING count(v)>0 ORDER BY k+1 LIMIT 
 5
 6
 5
+
+# Filtered groups keep their text payloads through expression decoration
+# and sorting. Only the window is projected.
+# max_query_memory_bytes: 1000000
+# cost: 16776
+query IT nosort
+SELECT k/4096,min(tag) FROM t GROUP BY k HAVING count(v)>0
+ORDER BY min(tag)||'!',k LIMIT 3 OFFSET 3
+----
+4
+abc
+5
+abc
+6
+abc

@@ -109,9 +109,9 @@ func TestLeafTypedGroupResults(t *testing.T) {
 			t.Fatalf("%s key replay %+v: %s (%d) vs %s (%d)", file, tools.typed, got, spent, want, cost)
 		}
 		s.setMaxQueryMemoryBytesRaw(1 << 26)
-		check("SELECT k,count(*) FROM r GROUP BY k ORDER BY k LIMIT 10", false)
-		check("SELECT k,avg(v) FROM r GROUP BY k ORDER BY avg(v) LIMIT 10", false)
-		check("SELECT k+1,count(*) FROM r GROUP BY k+1 ORDER BY k+1 LIMIT 10", false)
+		check("SELECT k,count(*) FROM r GROUP BY k ORDER BY k LIMIT 10", true)
+		check("SELECT k,avg(v) FROM r GROUP BY k ORDER BY avg(v) LIMIT 10", true)
+		check("SELECT k+1,count(*) FROM r GROUP BY k+1 ORDER BY k+1 LIMIT 10", true)
 	}
 }
 
@@ -387,6 +387,105 @@ func TestLeafTypedGroupCeilingPull(t *testing.T) {
 			if limit == top+1 && tools.typed.ordered != 1 {
 				t.Fatalf("%s: expected typed order, got %+v", sql, tools.typed)
 			}
+		}
+	}
+}
+
+// Hold the input and settings constant while forcing the ordinary group
+// output path. Compare admission and failure prefixes as well as SQL rows.
+func TestLeafTypedGroupMemory(t *testing.T) {
+	for _, file := range []string{"", "group-memory.jed"} {
+		s := laneSession(t, file, []string{
+			"CREATE TABLE r(id i32 PRIMARY KEY,k i32,d numeric(12,2),tag text)",
+			"INSERT INTO r SELECT g,g%521,CASE WHEN g%521=7 THEN NULL ELSE (g%97-40)/100.0 END,CASE WHEN g%7=0 THEN NULL WHEN g%2=0 THEN '東京' ELSE 'xyz' END FROM generate_series(1,1600) g",
+		})
+		tools := s.engine.session.lane
+		type outcome struct {
+			out        string
+			cost, peak int64
+			files      *joinTestSpill
+		}
+		run := func(sql string, off bool, mem, limit int64) outcome {
+			tools.relationsOff = off
+			tools.typed = executionPaths{}
+			s.setMaxQueryMemoryBytesRaw(mem)
+			s.setMaxCostRaw(limit)
+			var files *joinTestSpill
+			if file != "" {
+				files = &joinTestSpill{}
+				s.engine.spill = files
+			}
+			resetQueryMemoryPeak()
+			before := queryMemoryUnderflowsForTooling()
+			out, cost := laneMeteredOutcome(s, sql)
+			if queryMemoryUnderflowsForTooling() != before {
+				t.Fatalf("account underflow for %s", sql)
+			}
+			return outcome{out, cost, queryMemoryPeakForTooling(), files}
+		}
+		for _, sql := range []string{
+			"SELECT k,count(*) FROM r GROUP BY k",
+			"SELECT k,count(*) FROM r GROUP BY k HAVING count(*)>5",
+			"SELECT k,min(tag),sum(d) FROM r GROUP BY k HAVING avg(d)>0 ORDER BY sum(d),k LIMIT 11 OFFSET 17",
+			"SELECT k,min(d),max(d),sum(d),count(d) FROM r GROUP BY k ORDER BY min(d),max(d),sum(d),count(d),k LIMIT 10",
+			"SELECT k,avg(d) FROM r GROUP BY k ORDER BY avg(d)+1.0,k,k,k,k,k LIMIT 5",
+			"SELECT k,min(tag) FROM r GROUP BY k HAVING k>40 ORDER BY min(tag)||'東京',k LIMIT 0",
+			"SELECT k,count(*) FROM r GROUP BY k HAVING 1/(k-300)>0 ORDER BY k",
+			"SELECT k,count(*) FROM r GROUP BY k ORDER BY 1/(k-300),k LIMIT 4",
+		} {
+			const high = 1 << 28
+			base := run(sql, true, high, 0)
+			if !strings.HasPrefix(base.out, "cost ") && !strings.HasPrefix(base.out, "22012") {
+				t.Fatal(sql, base.out)
+			}
+			for _, limits := range [][2]int64{{high, 0}, {base.peak, 0}, {base.peak - 1, 0}, {high, base.cost + 1}, {base.peak, base.cost - 2}} {
+				want := run(sql, true, limits[0], limits[1])
+				got := run(sql, false, limits[0], limits[1])
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s %s limits %v: got %.80s cost %d peak %d spills %v, want %.80s cost %d peak %d spills %v", file, sql, limits, got.out, got.cost, got.peak, got.files, want.out, want.cost, want.peak, want.files)
+				}
+				if limits[1] == 0 && limits[0] >= base.peak && strings.HasPrefix(base.out, "cost ") && tools.typed.groupResults != 1 {
+					t.Fatalf("no typed groups for %s", sql)
+				}
+			}
+		}
+	}
+}
+
+func TestLeafTypedGroupMemoryPull(t *testing.T) {
+	s := laneSession(t, "group-memory-pull.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32)",
+		"INSERT INTO r SELECT g,g%521 FROM generate_series(1,1600) g",
+	})
+	s.setMaxQueryMemoryBytesRaw(1 << 26)
+	for _, drain := range []bool{false, true} {
+		rows, err := s.queryValues("SELECT k,count(*) FROM r GROUP BY k ORDER BY k LIMIT 2 OFFSET 7", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rows.Next() {
+			t.Fatal(rows.Err())
+		}
+		c := rows.cursor.(*bufferedScanCursor)
+		want := int64(521) * (memoryRow + 3*memoryValue)
+		if c.em.typed == nil || c.em.typed.retained != want || *c.meter.query.used != want {
+			t.Fatalf("expected full spool of %d bytes, got %d", want, *c.meter.query.used)
+		}
+		if drain {
+			for rows.Next() {
+			}
+			if rows.Err() != nil {
+				t.Fatal(rows.Err())
+			}
+			if *c.meter.query.used != 0 {
+				t.Fatal("exhausted cursor retained group results")
+			}
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if *c.meter.query.used != 0 {
+			t.Fatal("closed cursor retained group results")
 		}
 	}
 }

@@ -37,8 +37,8 @@ type pendingReduction struct {
 // Only a bounded table with a live account stages totals. Wide decimal
 // digits are immutable, so a shallow copy preserves the replay prefix.
 type pendingTotal struct {
-	scratch   [typedBatchRows]decimalTotal
-	committed denseVector[decimalTotal]
+	scratch [typedBatchRows]decimalTotal
+	denseDecimal
 }
 
 // A committed winner owns its bytes. The inline length is stored plus
@@ -76,7 +76,7 @@ func (w *textWinner) span() []byte {
 
 func (op *pendingReduction) grow(input *batchColumn, n int) {
 	if op.total != nil {
-		op.total.committed = op.total.committed.grow(n)
+		op.total.stats = op.total.stats.grow(n)
 	} else if input.class == layoutVarbytes && op.plan != planCount {
 		op.text = op.text.grow(n)
 	} else {
@@ -102,7 +102,7 @@ func (t *pendingReductions) add(spec, slot int, plan aggPlan) *pendingReduction 
 	}
 	op := pendingReduction{spec: spec, slot: slot, plan: plan}
 	if plan == planSumDecimal || plan == planAvg {
-		op.total = &pendingTotal{}
+		op.total = &pendingTotal{denseDecimal: denseDecimal{spec: spec}}
 	}
 	t.ops = slices.Insert(t.ops, i, op)
 	return &t.ops[i]
@@ -188,7 +188,7 @@ func (op *pendingReduction) stepGroup(input *batchColumn, row, slot, id, n int, 
 		dst := &a.scratch[slot]
 		if op.pending[slot] == 0 {
 			if id < n {
-				*dst = *a.committed.at(id)
+				*dst = *a.stats.at(id)
 			}
 			op.pending[slot] = 1
 		}
@@ -405,7 +405,7 @@ func (t *pendingReductions) commit(accs []*acc, d *denseGroups, m *costMeter) {
 			id := t.ids[slot]
 			switch {
 			case op.total != nil:
-				*op.total.committed.at(id) = op.total.scratch[slot]
+				*op.total.stats.at(id) = op.total.scratch[slot]
 				op.total.scratch[slot] = decimalTotal{}
 			case op.text != nil:
 				op.text.at(id).store(input.textAt(int(pos) - 1))

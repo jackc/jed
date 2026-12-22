@@ -688,7 +688,8 @@ func (r *typedReader) filterOrdered(k int, f *rExpr, scratch *typedRowScratch, m
 				active[j] &^= mask
 				r.count--
 				// A later subquery can observe the released reservation.
-				if m.queryMemoryActive() {
+				// HAVING accounts for complete group spools separately.
+				if m.queryMemoryActive() && f != r.plan.having {
 					size := r.source.sizeAt(k*typedBatchRows+i, r.plan.relMasks[0])
 					m.releaseQuery(size)
 					r.retained -= size
@@ -834,7 +835,15 @@ func (r *typedReader) retainOutput(dest *typedRelation, i int, m *costMeter) err
 	return dest.admitLast(m)
 }
 
+func (p *typedProjection) release(m *costMeter) {
+	if p != nil && p.retained != 0 {
+		m.releaseQuery(p.retained)
+		p.retained = 0
+	}
+}
+
 func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) error {
+	defer p.release(m)
 	// A complete direct projection of owned blocks cannot trap or skip
 	// positions. Only row_produced remains when no per-row guard is active.
 	if p.order == nil && n == int64(p.source.n) && p.mixed == nil && projectsOnlyColumns(p.plan) &&
@@ -848,7 +857,6 @@ func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) erro
 			return err
 		}
 	}
-	m.releaseQuery(p.retained)
 	return nil
 }
 

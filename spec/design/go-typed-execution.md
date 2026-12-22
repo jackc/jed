@@ -4258,3 +4258,24 @@ measure cumulative Go heap allocation, a separate quantity.
 
 Run `mise run experiment:go-executor-audit memory-decimal-trace` and
 `mise run experiment:go-executor-audit groupcost-memory` separately.
+
+## Resident group output with a live query memory account
+
+After finalizing the groups and releasing their table, the Go executor
+can represent the [logical output spools](memory.md#661-the-bounded-group-table)
+with typed blocks and selected positions. Measure the complete group
+rows, including the payload of every logical aggregate. HAVING holds
+the old spool while building the kept rows. For bounded ordering the
+largest simultaneous pair is the full sort run and its sorted output
+spool. Both include the appended expressions and a copy of each sort
+key, even when the executor only keeps the best few positions. Each
+must fit work memory. The unbounded form filters and sorts in place,
+charging only the appended expressions after filtering.
+
+Combine reservations only across work that cannot observe the account.
+If a stage cannot stay resident, restore the meter and feed the already
+finalized groups through ordinary admission in creation order. The row
+path also preserves the exact failure prefix of a failing expression.
+Expressions with nested execution or effects keep ordinary admission.
+The complete final buffer remains charged through projection, including
+rows outside the window. Release it on drain, exhaustion or close.

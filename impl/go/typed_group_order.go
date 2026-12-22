@@ -8,17 +8,17 @@ import (
 // Direct keys already live in the group relation. Additional slots are
 // ordered by their occurrence in ORDER BY, including repeated expressions.
 type groupSortKeys struct {
-	exprs          []*rExpr
-	types          []colType
-	scratch        *typedRowScratch
-	boundedPayload bool
-	remaining      int64
+	exprs         []*rExpr
+	types         []colType
+	scratch       *typedRowScratch
+	payloadCopies int64 // appended expression, plus its sort key on a bounded host
+	remaining     int64
 }
 
 // Use one program for the entire list. A scalar key can fail between
 // native keys, so a mixed list takes the ordered walk from the start.
 func (keys *groupSortKeys) bind(r *typedReader, poll bool) *typedReader {
-	if keys.boundedPayload && poll {
+	if keys.payloadCopies != 0 && poll {
 		return nil // observe a possible spill after each survivor
 	}
 	program := &typedReader{}
@@ -90,8 +90,8 @@ func (keys *groupSortKeys) decorate(r *typedReader, m *costMeter, bounded bool) 
 					complete = false
 					break
 				}
-				if keys.boundedPayload && x.text != nil {
-					payload += 2 * x.text.payload
+				if keys.payloadCopies != 0 && x.text != nil {
+					payload += keys.payloadCopies * x.text.payload
 				}
 			}
 			if complete && payload <= keys.remaining {
@@ -153,8 +153,8 @@ func (keys *groupSortKeys) evalOrdered(b *typedBlock, active *[4]uint64, dst []b
 					return -1, err
 				}
 				dst[t].put(i, v)
-				if keys.boundedPayload {
-					keys.remaining -= 2 * dst[t].payloadBytes(i)
+				if keys.payloadCopies != 0 {
+					keys.remaining -= keys.payloadCopies * dst[t].payloadBytes(i)
 				}
 			}
 			if keys.remaining < 0 {

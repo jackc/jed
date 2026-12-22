@@ -154,14 +154,25 @@ func (p *groupFold) bindLive(groups []laneGroup) {
 		}
 	}
 	p.extrema = p.extrema.compact(p.reuse)
-	if t := p.extrema; t != nil && len(groups) != 0 {
+	if t := p.extrema; t != nil {
 		for k := range t.ops {
 			op := &t.ops[k]
+			// Staged totals finalize in the same order as ordinary decimal
+			// and floating totals, including when the input had no row prefix.
+			if op.total != nil {
+				if d.liveResults == nil {
+					d.liveResults = make([]denseResult, len(p.specs))
+				}
+				d.liveResults[op.spec].decimal = &op.total.denseDecimal
+			}
+			if len(groups) == 0 {
+				continue
+			}
 			op.grow(op.input(t), len(groups))
 			for i := range groups {
 				a := groups[i].accs[op.spec]
 				if op.total != nil {
-					op.total.committed.at(i).importAcc(a)
+					op.total.stats.at(i).importAcc(a)
 				} else if op.plan == planCount {
 					*op.committed.at(i) = IntValue(a.count)
 				} else if a.hasCur {

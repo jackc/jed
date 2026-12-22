@@ -846,6 +846,7 @@ func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
 		return c.em.pipeline.next()
 	case emitTyped:
 		if c.idx >= c.em.end {
+			c.em.typed.release(c.meter)
 			c.done = true
 			return nil, false, nil
 		}
@@ -992,6 +993,7 @@ func (c *bufferedScanCursor) costAccrued() int64 { return c.meter.Accrued }
 // releases any undrained spill run files (Go has no destructor — streaming.md §5). Idempotent.
 func (c *bufferedScanCursor) close() {
 	c.done = true
+	c.em.typed.release(c.meter)
 	c.em.typed = nil
 	if c.em.pipeline != nil {
 		c.em.pipeline.child.close()

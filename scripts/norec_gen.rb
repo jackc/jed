@@ -7936,6 +7936,19 @@ def gen_leaf_expr_group(seed)
           "GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
     q(out, "ITT", sql, expected)
   end
+  # Compare finite-account HAVING and a variable-width order with the
+  # ordinary spool. The offset crosses a group result block.
+  labels = buckets.filter_map do |key, rs|
+    tags = rs.filter_map { |r| r[1] }
+    [key / 4096, tags.min] unless tags.empty?
+  end
+  expected = labels.sort_by { |key, label| ["#{label}!", key] }.drop(251).take(13).flatten.map(&:to_s)
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_query_memory_bytes: 1000000"
+    sql = "SELECT id%521, min(s)#{filter} FROM t GROUP BY id%521 HAVING count(s)>0 " \
+          "ORDER BY min(s)||'!', id%521 LIMIT 13 OFFSET 251"
+    q(out, "IT", sql, expected)
+  end
   # These small integers have the same division scale at input scales
   # zero and two. Compare packed and computed inputs with the ordinary
   # filtered fold and an independent quotient and remainder calculation.
