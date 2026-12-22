@@ -110,8 +110,8 @@ func observesGroupAccount(e *rExpr) bool {
 	return false
 }
 
-// Under a cost ceiling only aggColumnar supplies input types. Its caller
-// can discard all blocking work and restore the meter before publication.
+// Under a ceiling the packed scan can replay the whole blocking stage.
+// A materialized CTE can instead replay from its finalized groups.
 func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *costMeter, bounded bool) groupOutput {
 	// Amortize block allocation and binding over at least half a block.
 	if n < typedBatchRows/2 || p.hasWindow || p.distinct || p.distinctOn != 0 ||
@@ -518,7 +518,7 @@ func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 			return emitter{}, m.costFirst(err)
 		}
 		if last >= 0 {
-			if live {
+			if live || !m.canBatchCosts() && r.plan.rels[0].cte != nil {
 				return emitter{}, nil
 			}
 			return resumeGroupOrder(r, src, last, m)
@@ -555,7 +555,10 @@ func (out *groupOutput) emit(p *selectPlan, env *evalEnv, m *costMeter, own *blo
 	db := env.exec
 	bounded := len(p.groupKeys) > 0 && db.boundedBlockingEligible(p)
 	if out.reader != nil {
-		if !m.queryMemoryActive() {
+		// A sealed reader has no enclosing scan attempt. On failure,
+		// replay just HAVING and ordering from the complete group output.
+		meteredCTE := !m.canBatchCosts() && p.rels[0].cte != nil
+		if !m.queryMemoryActive() && !meteredCTE {
 			return out.project(m, bounded)
 		}
 		mark := m.mark()
@@ -563,9 +566,9 @@ func (out *groupOutput) emit(p *selectPlan, env *evalEnv, m *costMeter, own *blo
 		if em.typed != nil {
 			return em, nil
 		}
-		// Cancellation ends the statement. An exhausted cost budget
-		// already causes the enclosing aggregate attempt to rewind.
-		if e, ok := err.(*EngineError); ok && (e.State == QueryCanceled || m.Guard() != nil) {
+		// Cancellation ends the statement. For a packed scan, a cost
+		// failure already causes the enclosing attempt to rewind.
+		if e, ok := err.(*EngineError); ok && (e.State == QueryCanceled || !meteredCTE && m.Guard() != nil) {
 			m.releaseQuery(out.reader.retained)
 			return emitter{}, err
 		}

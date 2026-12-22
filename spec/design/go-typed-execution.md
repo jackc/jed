@@ -4349,7 +4349,7 @@ the table or output would spill, or a reservation would fail. The
 ordinary executor then determines the exact spill or error prefix.
 
 The optimization applies to eligible single-input aggregate readers.
-A simultaneous cost ceiling still requires ordered execution. Filters
+Cost ceilings use the sealed input replay described below. Filters
 that could observe the account during a speculative pass retain ordinary
 admission. DISTINCT, windows and joins keep their existing eligibility
 rules. No shared charge, spill or ordering rule changes.
@@ -4604,3 +4604,23 @@ only. Other forms of row construction and spooling remain.
 
 Run `mise run experiment:go-executor-audit memory-window-trace` followed
 by `mise run experiment:go-executor-audit groupcost-window`.
+
+## Materialized CTE aggregates under cost ceilings
+
+Use the completed CTE as the replay boundary for a single aggregate
+reader. The producer and the reference's ordered scan are outside
+the attempt. Keep the [cost contract](cost.md#61-the-columnar-lanes-under-a-ceiling)
+for statement and lifetime ceilings, including when a query memory
+account is active. Check the meter at least once per input batch.
+
+A predicate batch that could reach a ceiling runs in row order. A fold
+uses private accumulators. If a ceiling, expression error or admission
+failure interrupts it, discard the tentative state, restore the meter
+and fold the filtered input in order. HAVING and ordering can similarly
+resume from the finalized groups before the first output row. Never
+replay cancellation, host effects or a published result. Preserve the
+existing spill owners, peak charges and lazy projection boundaries.
+
+Keep the ordinary reader for DISTINCT, windows, joins and expressions
+that cannot be safely replayed. An inline pipeline has no sealed input
+and keeps its existing cost rules.

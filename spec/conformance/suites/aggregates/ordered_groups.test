@@ -38,6 +38,7 @@ NULL
 
 # A metered reference masks the unused text column. The input, group
 # state, key order and completed output overlap before top-K selection.
+# max_cost: 16481
 # max_query_memory_bytes: 1000000
 # cost: 16480
 query IIIIII nosort
@@ -69,6 +70,7 @@ NULL
 -15
 -12
 
+# max_cost: 8254
 # max_query_memory_bytes: 1000000
 # cost: 8253
 query IIT nosort

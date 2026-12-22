@@ -327,7 +327,7 @@ func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
 		return err
 	}
 	g.resident += d.growth
-	return nil
+	return m.Guard()
 }
 
 // GROUP BY and resident DISTINCT probe the same typed tuple encoding.
@@ -379,10 +379,10 @@ func (c *batchColumn) groupWords(n int, words *[typedBatchRows]uint64) {
 }
 
 func (g *pipelineGroups) finish() (groupOutput, error) {
-	// Unlike the packed aggregate attempt, this input cannot rewind
-	// the meter if HAVING or ORDER BY reaches a ceiling mid-block.
+	// Only the sealed reader can replay from finalized groups. An
+	// inline pipeline has already advanced its input cursor.
 	types := g.inputTypes
-	if !g.meter.canBatchCosts() {
+	if g.pipeline != nil && !g.meter.canBatchCosts() {
 		types = nil
 	}
 	return finishGroups(g.plan, types, g.table, g.fold, g.env, g.meter, g.bounded)
@@ -515,10 +515,13 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 			return groupOutput{}, false, nil
 		}
 		if err := g.accumulate(r, n); err != nil {
-			return groupOutput{}, false, err
+			return groupOutput{}, false, r.replayFold(m, mark, err)
 		}
 	}
 	rows, err := g.finish()
+	if err != nil && !m.canBatchCosts() {
+		return groupOutput{}, false, r.replayFold(m, mark, err)
+	}
 	if g.buffered != nil && (err != nil || !g.admitBufferedOutput(r, &rows)) {
 		// Ordinary finalization can spill before a later error.
 		tools.replayed++

@@ -355,9 +355,16 @@ func TestLeafTypedGroupCeilingPull(t *testing.T) {
 		"CREATE TABLE r (id i32 PRIMARY KEY,k i32)",
 		"INSERT INTO r SELECT g,g%521 FROM generate_series(1,1600) g",
 	})
+	checkGroupCeilingPull(t, s, "", "r")
+	s.setMaxQueryMemoryBytesRaw(1 << 24)
+	checkGroupCeilingPull(t, s, "WITH c AS MATERIALIZED (SELECT k FROM r) ", "c")
+}
+
+func checkGroupCeilingPull(t *testing.T, s *Session, prefix, source string) {
+	t.Helper()
 	tools := s.engine.session.lane
 	for _, output := range []string{"k", "k,(k+1)*2", "abs(k),k+1,(k+1)*2", "k,1/(k-4)"} {
-		sql := "SELECT " + output + ",count(*) FROM r GROUP BY k ORDER BY k LIMIT 8"
+		sql := prefix + "SELECT " + output + ",count(*) FROM " + source + " GROUP BY k ORDER BY k LIMIT 8"
 		top := laneRowPathSpend(s, sql)
 		for limit := top - 10; limit <= top+1; limit++ {
 			tools.typed = executionPaths{}

@@ -424,10 +424,10 @@ func (r *typedReader) columnPayload(j int) int64 {
 // Pushed predicates in the body already ran. A sort operates on a
 // private vector of source ordinals after the complete filter pass.
 func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedReader, error) {
-	if db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() ||
+	if db.explainActual != nil || db.laneTools().relationsOff ||
 		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow && !directRowNumber(p) || p.distinctOn != 0 ||
 		p.whereContradiction() || !typedConsumerShape(p, m) ||
-		p.distinct && !directDistinct(p) {
+		p.distinct && !directDistinct(p) || !m.canBatchCosts() && !db.meteredCTEAggregate(p, env) {
 		db.laneTools().typed.declinedShape++
 		return nil, nil
 	}
@@ -443,6 +443,15 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 		return out.native, nil
 	}
 	return db.readTypedInput(p, 0, env, m)
+}
+
+// Only an already materialized input can replay a fold without repeating
+// its producer. Binding checks the operands and computed grouping keys.
+func (db *engine) meteredCTEAggregate(p *selectPlan, env *evalEnv) bool {
+	i := p.rels[0].cte
+	return i != nil && env.ctes.modes[*i] == cteMaterialize && p.isAgg &&
+		!p.hasWindow && !p.distinct && !directCountDistinct(p) && !db.laneTools().ceilingOff &&
+		discardSafe(p.filter) && !observesGroupAccount(p.filter) && residentGroupExpressions(p)
 }
 
 // Inspect an inline body or an existing CTE buffer without running the
@@ -654,7 +663,9 @@ func (r *typedReader) filterBlocks(m *costMeter, predicate *rExpr, poll bool) er
 		r.loadInputs(b, r.inputs[:r.filterInputs])
 		pb := predicateBatch{native: &r.batch, rows: b.rows}
 		found := r.filter.eval(&pb, active, n)
-		if pb.failed {
+		// Settle a crossing block in expression order, including the
+		// precise cost of the final reached operand.
+		if pb.failed || !m.canBatchCosts() && predicate != r.plan.having && m.pendingTrips(pb.charge+r.batch.extra) {
 			r.env.exec.laneTools().typed.replayed++
 			if scratch == nil {
 				scratch = filterScratch(predicate, len(b.columns))
@@ -941,14 +952,14 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 		return true, err
 	}
 	if !m.queryMemoryActive() || r.count == 0 {
-		return true, r.fold(accs, m)
+		return r.tryFold(accs, m)
 	}
 	variable := r.extrema != nil
 	for _, s := range r.plan.aggSpecs {
 		variable = variable || s.plan == planSumDecimal || s.plan == planAvg
 	}
 	if !variable {
-		return true, r.fold(accs, m)
+		return r.tryFold(accs, m)
 	}
 	g := newBatchGroups(r.plan, r.env, m, true)
 	if int64(r.count) > math.MaxUint32 || !g.bind(r, r.source.types) {
@@ -979,11 +990,11 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 		size += t.delta
 		d.n = 1
 		if err := g.accumulate(r, n); err != nil {
-			return false, err
+			return false, r.replayFold(m, mark, err)
 		}
 	}
 	if err := g.fold.mergeDense(0, &laneGroup{}, accs, m); err != nil {
-		return false, err
+		return false, r.replayFold(m, mark, err)
 	}
 	if !groups.charge.tryReserveDirect(peak) {
 		m.rewind(mark)
@@ -992,6 +1003,31 @@ func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costM
 	groups.charge.release(peak - size)
 	groups.bytes += size
 	return true, nil
+}
+
+// The caller owns fresh accumulators and can discard them on a decline.
+// Only the fold is speculative. The CTE scan and WHERE have already run.
+func (r *typedReader) tryFold(accs []*acc, m *costMeter) (bool, error) {
+	if m.canBatchCosts() {
+		return true, r.fold(accs, m)
+	}
+	mark := m.mark()
+	if err := r.fold(accs, m); err != nil {
+		return false, r.replayFold(m, mark, err)
+	}
+	return true, nil
+}
+
+func (r *typedReader) replayFold(m *costMeter, mark meterMark, err error) error {
+	if m.canBatchCosts() {
+		return err
+	}
+	if e, ok := err.(*EngineError); ok && e.State == QueryCanceled {
+		return err
+	}
+	m.rewind(mark)
+	r.env.exec.laneTools().typed.replayed++
+	return nil
 }
 
 func (r *typedReader) fold(accs []*acc, m *costMeter) error {
@@ -1025,6 +1061,9 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 			continue
 		}
 		if err := r.reduceBatch(accs, active, n, m, reuse); err != nil {
+			return err
+		}
+		if err := m.Guard(); err != nil {
 			return err
 		}
 	}

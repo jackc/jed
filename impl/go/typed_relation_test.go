@@ -601,15 +601,102 @@ func TestLeafTypedCTEMemory(t *testing.T) {
 			if !strings.HasPrefix(base.out, "cost ") && !strings.HasPrefix(base.out, "22012") {
 				t.Fatal(sql, base.out)
 			}
-			for _, limits := range [][3]int64{{high, 0, high}, {base.peak, 0, high}, {base.peak - 1, 0, high}, {base.peak * 3 / 4, 0, high}, {high, base.cost - 2, high}, {high, 0, 150000}} {
+			for _, limits := range [][3]int64{
+				{high, 0, high},
+				{base.peak, 0, high},
+				{base.peak - 1, 0, high},
+				{base.peak * 3 / 4, 0, high},
+				{high, base.cost - 2, high},
+				{high, 0, 150000},
+				{base.peak, base.cost + 1, high},
+				{base.peak - 1, base.cost + 1, high},
+				{base.peak - 1, base.cost - 1, high},
+				{high, base.cost + 1, 150000},
+				{high, base.cost - 2, 150000},
+			} {
 				s.setWorkMemRaw(int(limits[2]))
 				want := run(sql, true, limits[0], limits[1])
 				got := run(sql, false, limits[0], limits[1])
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("%s %s limits %v: got %.80s cost %d peak %d spills %v, want %.80s cost %d peak %d spills %v", file, sql, limits, got.out, got.cost, got.peak, got.files, want.out, want.cost, want.peak, want.files)
 				}
-				if limits[1] == 0 && limits[0] >= base.peak && limits[2] == high && strings.HasPrefix(base.out, "cost ") && strings.Contains(query, "GROUP BY") && s.engine.session.lane.typed.grouped == 0 {
+				if (limits[1] == 0 || limits[1] > base.cost) && limits[0] >= base.peak && limits[2] == high && strings.HasPrefix(base.out, "cost ") && strings.Contains(query, "GROUP BY") && s.engine.session.lane.typed.grouped == 0 {
 					t.Fatalf("%s: expected typed groups for %s: %+v", file, query, s.engine.session.lane.typed)
+				}
+			}
+		}
+	}
+}
+
+// A ceiling can interrupt the CTE scan, a predicate, a fold, HAVING,
+// ordering or a lazy projection. Compare the exact error and spent costs
+// with the ordinary reader, including both ceilings hitting the same row.
+func TestLeafTypedCTECeiling(t *testing.T) {
+	const cte = "WITH c AS MATERIALIZED (SELECT id,k,v,tag FROM r) "
+	for _, file := range []string{"", "cte-cost.jed"} {
+		s := laneSession(t, file, []string{
+			"CREATE TABLE r(id i32 PRIMARY KEY,k i32,v i32,tag text)",
+			"INSERT INTO r SELECT g,g%301,CASE WHEN g%13=0 THEN NULL ELSE g%31 END,CASE WHEN g%5=0 THEN NULL ELSE '東京' END FROM generate_series(1,790) g",
+		})
+		tools := s.engine.session.lane
+		group := cte + "SELECT k,count(*)+1,sum(v) FROM c WHERE v>0 GROUP BY k HAVING count(v)>1 ORDER BY sum(v)+1,k LIMIT 5 OFFSET 13"
+		total := cte + "SELECT count(*),sum(v*2),min(tag),max(tag) FROM c WHERE k>11 AND v IS NOT NULL"
+		for _, mem := range []int64{0, 1 << 24} {
+			s.setMaxQueryMemoryBytesRaw(mem)
+			for _, sql := range []string{group, total} {
+				top := laneRowPathSpend(s, sql)
+				s.setMaxCostRaw(top + 1)
+				s.setLifetimeMaxCostRaw(s.LifetimeCost() + top + 1)
+				tools.typed = executionPaths{}
+				readers := tools.readers
+				got, cost := laneMeteredOutcome(s, sql)
+				s.setLifetimeMaxCostRaw(0)
+				s.setMaxCostRaw(0)
+				if !strings.HasPrefix(got, "cost ") || cost != top || tools.readers != readers+1 || tools.typed.replayed != 0 || sql == group && (tools.typed.grouped != 1 || tools.typed.groupResults != 1 || tools.typed.ordered != 1) {
+					t.Fatalf("%s %s memory %d: %.100s spent %d/%d readers %d paths %+v", file, sql, mem, got, cost, top, tools.readers-readers, tools.typed)
+				}
+				laneSweepLifetime(t, s, sql, 947)
+			}
+			for _, sql := range []string{
+				group, total,
+				cte + "SELECT sum(1/(id-601)) FROM c",
+				cte + "SELECT k,sum(1/(id-601)) FROM c GROUP BY k",
+				cte + "SELECT k,min(tag) FROM c GROUP BY k ORDER BY min(tag)||'!',k LIMIT 4",
+				cte + "SELECT k,count(*) FROM c GROUP BY k HAVING 1/(k-291)>0 ORDER BY k",
+				cte + "SELECT k,count(*) FROM c GROUP BY k ORDER BY 1/(k-291) LIMIT 0",
+				cte + "SELECT count(*) FROM c WHERE v<0",
+				cte + "SELECT sum(v) FROM c WHERE 1/(id-513)>0",
+				cte + "SELECT (SELECT sum(v) FROM c WHERE k>200),(SELECT count(*) FROM c WHERE k<17)",
+			} {
+				laneSweepMaxCost(t, s, sql, 227)
+			}
+		}
+	}
+}
+
+// Exhaust every crossing in a small input, including the last CTE row,
+// the final rejected predicate and a partially accumulated group.
+func TestLeafTypedCTEPrefix(t *testing.T) {
+	for _, file := range []string{"", "cte-prefix.jed"} {
+		s := laneSession(t, file, []string{
+			"CREATE TABLE t(id i32 PRIMARY KEY,k i32,v i32)",
+			"INSERT INTO t SELECT g,g%3,g-6 FROM generate_series(1,11) g",
+		})
+		run := blockingMemoryRun(t, s, file != "")
+		const high = 1 << 22
+		for _, tail := range []string{
+			"SELECT count(*),sum(v) FROM c WHERE v>0",
+			"SELECT count(*) FROM c WHERE v< -100",
+			"SELECT k,count(*),sum(v*2) FROM c WHERE v>0 GROUP BY k HAVING sum(v)>0 ORDER BY sum(v),k",
+			"SELECT k,count(*),sum(1/v) FROM c GROUP BY k ORDER BY k",
+		} {
+			sql := "WITH c AS MATERIALIZED (SELECT k,v FROM t) " + tail
+			base := run(sql, true, high, 0)
+			for limit := int64(1); limit <= base.cost+1; limit++ {
+				want := run(sql, true, high, limit)
+				got := run(sql, false, high, limit)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s %s at %d: got %+v want %+v", file, sql, limit, got, want)
 				}
 			}
 		}

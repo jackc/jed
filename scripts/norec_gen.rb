@@ -7900,9 +7900,11 @@ def gen_leaf_expr_group(seed)
     end
   end
   # Carry the same buckets through a metered, materialized reader.
+  # Compare the typed fold with a no-op aggregate FILTER under both limits.
   ["", " FILTER (WHERE TRUE)"].each do |filter|
     sql = "WITH c AS MATERIALIZED (SELECT (id%521)*4096 AS k,v FROM t) " \
           "SELECT k,count(*)#{filter},sum(v) FROM c GROUP BY k ORDER BY k LIMIT 13 OFFSET 251"
+    out << "# max_cost: 1000000"
     out << "# max_query_memory_bytes: 1000000"
     q(out, "III", sql, expected)
   end

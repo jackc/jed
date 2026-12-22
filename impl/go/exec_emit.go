@@ -1288,8 +1288,16 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 				groups = append(groups, group{keys: nil, accs: newAccs(), seen: newSeen(), charge: entry})
 				index.set(rowKey{}, 0)
 				if native != nil {
-					if err := native.fold(groups[0].accs, meter); err != nil {
+					ok, err := native.tryFold(groups[0].accs, meter)
+					if err != nil {
 						return emitter{}, err
+					}
+					if !ok {
+						groups[0].accs = newAccs()
+						if err := native.each(func(row storedRow) error { rows = append(rows, row); return nil }); err != nil {
+							return emitter{}, err
+						}
+						native = nil
 					}
 				}
 			}
