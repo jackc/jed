@@ -51,6 +51,8 @@ or the conformance contract — but every result carries an answer checksum and
 with per-statement ceilings of 1,000,000,000 cost units and 1,000,000,000
 query-memory bytes. [The first baseline](typed-execution/results/2026-12-22/report.md)
 includes the comparison and the resolution of a session cost discrepancy.
+The [inline integer results](typed-execution/results/2026-12-22-inline/report.md)
+measure the first Rust and TypeScript port against that baseline.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
