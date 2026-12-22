@@ -8,7 +8,12 @@ edit("bench/go/internal/bench/runner.go") do |s|
   s
 end
 
-if MODE == "groupcost-cte"
+if MODE.start_with?("groupcost-join")
+  baseline = "9351214998e3219a8bf201688bc594c07161389e"
+  cases = %w[base_join pushed cte_join cte_pair control_join_left control_djoin_cte
+             join_rows control_join_full control_join_residual control_join_nulls
+             control_join_cte_order control_gorder_cte]
+elsif MODE == "groupcost-cte"
   baseline = "15d85e11ddeb31271c530642bb3822fd1ae366db"
   cases = %w[numeric wide_sum control_textscratch_cte control_gorder_cte control_ghaving_cte
              control_gkeys_cte control_ckeys_cte control_gtext_cte control_totals_cte
@@ -39,12 +44,16 @@ else
              control_ghaving_rank control_ghaving_scalar control_gkeys_rank control_gtext_sum
              control_reuse_three control_mixed_order full_scan_typed_project]
 end
-settings = if %w[groupcost-memory groupcost-output groupcost-cte].include?(MODE)
+settings = if %w[groupcost-memory groupcost-output groupcost-cte groupcost-join].include?(MODE)
   {"default" => "", "finite" => "limited_memory"}
 else
   {"default" => "", "ceiling" => "limited_cost"}
 end
-if MODE == "groupcost-output-check"
+if MODE == "groupcost-join-check"
+  settings = {"default" => ""}
+  cases = %w[join_rows control_join_cte_order base_join control_join_residual]
+  iterations(cases, 12, 160)
+elsif MODE == "groupcost-output-check"
   settings = {"default" => ""}
   cases = %w[control_ghaving_rank control_ghaving_scalar control_gorder_top]
   iterations(cases, 16, 256)

@@ -614,6 +614,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Materialized CTE aggregates](spec/design/go-typed-execution.md#materialized-cte-aggregates-with-a-live-memory-account)
     retain typed inputs under these limits. [Resident hash joins](spec/design/go-typed-execution.md#resident-hash-joins-with-a-live-query-memory-account)
     carry this through probing, aggregation and ordered match positions.
+    Next, investigate DISTINCT and COUNT(DISTINCT) under finite accounts.
 
 ---
 

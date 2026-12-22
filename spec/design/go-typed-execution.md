@@ -4429,3 +4429,48 @@ size check and skip query reservations.
 For aggregate consumers, apply the plan's existing touched-column mask
 to the gather. Initialize untouched slots to NULL once. These slots
 still count toward row width in each spool and in any spill replay.
+
+### Measurements for resident hash joins under memory limits
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-22/joinmem.tsv)
+compare 935121499 with 8a77f659d on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process used three warmups and twelve measured
+executions per prepared query with cursor drain. These are medians
+under a 1,000,000,000-byte query memory limit. Allocated MB measures
+cumulative Go heap allocations per execution. The last column gives
+the new build's median with unlimited query memory.
+
+| Join | Before ms | After ms | Speedup | Allocated MB before → after | Unlimited ms |
+|---|---:|---:|---:|---:|---:|
+| Base tables, COUNT | 13.34 | 3.34 | 4.00× | 27.71 → 3.23 | 3.16 |
+| Pushed predicate | 7.70 | 2.55 | 3.02× | 15.29 → 2.37 | 2.47 |
+| One materialized CTE | 13.28 | 3.31 | 4.01× | 26.82 → 3.05 | 3.11 |
+| Two materialized CTEs | 13.56 | 3.36 | 4.04× | 27.82 → 3.08 | 3.10 |
+| LEFT with a residual predicate | 8.74 | 2.81 | 3.11× | 15.29 → 2.37 | 2.72 |
+| Decimal keys from CTEs | 10.96 | 4.01 | 2.73× | 15.32 → 2.84 | 3.28 |
+| Ordered top ten | 17.12 | 3.91 | 4.38× | 36.67 → 5.65 | 3.73 |
+| Full ordered result | 23.88 | 13.14 | 1.82× | 39.54 → 8.86 | 13.06 |
+| Ordered with a residual predicate | 21.02 | 5.49 | 3.83× | 34.29 → 5.66 | 5.51 |
+| Ordered LEFT with NULLs first | 14.62 | 3.90 | 3.75× | 25.24 → 3.45 | 3.80 |
+| Ordered CTE with text keys | 27.18 | 6.08 | 4.47× | 41.13 → 8.35 | 5.78 |
+
+All eleven joins improved in every finite-account pair. The grouped
+CTE control took 0.5% longer. After restricting the gather, a
+[longer unlimited comparison](../../bench/go-row-materialization/results/2026-12-22/joinmem-check.tsv)
+with twelve warmups and 160 measured executions per process found
+4.2–6.5% lower medians on base COUNT, ordered top ten, residual ordering
+and text-key CTE ordering. All 168 comparisons matched checksums.
+The benchmark binary's text section grew by 6,816 bytes.
+
+The [baseline](../../bench/go-row-materialization/results/2026-12-21/memory/cte-trace.tsv)
+and [new trace](../../bench/go-row-materialization/results/2026-12-22/join-trace.tsv)
+agree on all 116 cost, peak memory, failure and spill-file observations.
+Under the finite account the single-CTE COUNT avoids expanding 10,000
+input rows and folds 40,000 matches in batches. Row-spool pushes fall
+from 150,002 to two, while peak memory remains 13,760,000 bytes. The
+ordered top ten avoids all 230,000 pushes at a peak of 20,480,000 bytes.
+Both ordered DISTINCT and COUNT(DISTINCT) over materialized inputs
+still expand 10,000 rows each.
+
+Run `mise run experiment:go-executor-audit` separately with
+`memory-join-trace`, `groupcost-join` and `groupcost-join-check`.

@@ -64,6 +64,11 @@ run `mise run experiment:go-executor-audit memory-cte-trace` for the
 conversion and spill counters, then `mise run experiment:go-executor-audit groupcost-cte`
 for six paired comparisons with and without a query memory limit.
 
+For [resident hash joins under memory limits](../../spec/design/go-typed-execution.md#measurements-for-resident-hash-joins-under-memory-limits),
+run `mise run experiment:go-executor-audit memory-join-trace` for the
+counters, followed by `groupcost-join` for both memory settings and
+`groupcost-join-check` for longer unlimited comparisons.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached
