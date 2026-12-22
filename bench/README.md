@@ -73,6 +73,8 @@ The [shared decimal results](typed-execution/results/2026-12-22-shared-decimal/r
 compare repeated arithmetic with a single projected product.
 The [TypeScript decimal profile](typed-execution/results/2026-12-22-ts-decimal/report.md)
 separates scanning and AVG finalization, with CPU and allocation samples.
+The [TypeScript group-state profile](typed-execution/results/2026-12-22-ts-groups/report.md)
+compares integer, text and decimal groups, including live storage before finalization.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
@@ -82,7 +84,7 @@ command as `$run` below.
 mise run bench:typed-executor --check
 mise run bench:typed-executor
 mise run bench:typed-executor --trace "$run"
-mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-ts-decimal/before
+mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-ts-groups/before
 ```
 
 The Go setup worker creates one file from four existing 100,000-row
@@ -137,3 +139,12 @@ The `decimal_sum_only` and `decimal_few` controls isolate the effect
 of removing AVG and reducing the group count. The latter and
 `decimal_wide_slots` use 48 and 111 in-memory spool pushes respectively
 in Go. Both Rust and TypeScript use zero. None writes scratch files.
+
+The `groups_few` and `groups_integer` controls run the same five integer
+aggregates over 16 and 32,769 groups. The latter crosses a capacity
+boundary by one group. `groups_text` combines text winners and integer
+state. `groups_totals` interleaves SUM and AVG for two distinct operands.
+Rust and TypeScript must consume all 100,000 rows in typed batches and
+construct just ten output rows in each case. The two totals require
+100,000 multiplications including NULL propagation and 189,474 non-NULL
+updates. Go uses 48 spool pushes for the 16-group control.

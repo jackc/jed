@@ -1,0 +1,177 @@
+{
+  "control_totals_expr": {
+    "check": "10,1814850,6553600",
+    "samples": [
+      {
+        "groups": 16384,
+        "heap": 1092800,
+        "arrayBuffers": 278528,
+        "total": 1371328
+      },
+      {
+        "groups": 16384,
+        "heap": 1262040,
+        "arrayBuffers": 278528,
+        "total": 1540568
+      },
+      {
+        "groups": 16384,
+        "heap": 1257328,
+        "arrayBuffers": 278528,
+        "total": 1535856
+      },
+      {
+        "groups": 16384,
+        "heap": 1268856,
+        "arrayBuffers": 278528,
+        "total": 1547384
+      },
+      {
+        "groups": 16384,
+        "heap": 1257656,
+        "arrayBuffers": 278528,
+        "total": 1536184
+      }
+    ]
+  },
+  "groups_integer": {
+    "check": "10,700227,18874944",
+    "samples": [
+      {
+        "groups": 32769,
+        "heap": 2099328,
+        "arrayBuffers": 3145728,
+        "total": 5245056
+      },
+      {
+        "groups": 32769,
+        "heap": 2063792,
+        "arrayBuffers": 3145728,
+        "total": 5209520
+      },
+      {
+        "groups": 32769,
+        "heap": 2050736,
+        "arrayBuffers": 3145728,
+        "total": 5196464
+      },
+      {
+        "groups": 32769,
+        "heap": 2083712,
+        "arrayBuffers": 3145728,
+        "total": 5229440
+      },
+      {
+        "groups": 32769,
+        "heap": 2037176,
+        "arrayBuffers": 3145728,
+        "total": 5182904
+      }
+    ]
+  },
+  "groups_few": {
+    "check": "10,700227,9216",
+    "samples": [
+      {
+        "groups": 16,
+        "heap": 71888,
+        "arrayBuffers": 768,
+        "total": 72656
+      },
+      {
+        "groups": 16,
+        "heap": 123024,
+        "arrayBuffers": 768,
+        "total": 123792
+      },
+      {
+        "groups": 16,
+        "heap": 71448,
+        "arrayBuffers": 768,
+        "total": 72216
+      },
+      {
+        "groups": 16,
+        "heap": 75680,
+        "arrayBuffers": 768,
+        "total": 76448
+      },
+      {
+        "groups": 16,
+        "heap": 116552,
+        "arrayBuffers": 768,
+        "total": 117320
+      }
+    ]
+  },
+  "groups_text": {
+    "check": "10,1211516,8826226",
+    "samples": [
+      {
+        "groups": 16384,
+        "heap": 8316096,
+        "arrayBuffers": 524288,
+        "total": 8840384
+      },
+      {
+        "groups": 16384,
+        "heap": 8316432,
+        "arrayBuffers": 524288,
+        "total": 8840720
+      },
+      {
+        "groups": 16384,
+        "heap": 8321568,
+        "arrayBuffers": 524288,
+        "total": 8845856
+      },
+      {
+        "groups": 16384,
+        "heap": 8385840,
+        "arrayBuffers": 524288,
+        "total": 8910128
+      },
+      {
+        "groups": 16384,
+        "heap": 8319576,
+        "arrayBuffers": 524288,
+        "total": 8843864
+      }
+    ]
+  },
+  "groups_totals": {
+    "check": "10,2115044,10488720",
+    "samples": [
+      {
+        "groups": 16384,
+        "heap": 1732296,
+        "arrayBuffers": 557056,
+        "total": 2289352
+      },
+      {
+        "groups": 16384,
+        "heap": 1730352,
+        "arrayBuffers": 557056,
+        "total": 2287408
+      },
+      {
+        "groups": 16384,
+        "heap": 1730640,
+        "arrayBuffers": 557056,
+        "total": 2287696
+      },
+      {
+        "groups": 16384,
+        "heap": 1671776,
+        "arrayBuffers": 557056,
+        "total": 2228832
+      },
+      {
+        "groups": 16384,
+        "heap": 1740888,
+        "arrayBuffers": 557056,
+        "total": 2297944
+      }
+    ]
+  }
+}
