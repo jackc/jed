@@ -406,6 +406,7 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 			op := &c.decimals[k]
 			op.stats = op.stats.grow(d.n)
 			growth := d.growth
+			unitCost := decimalWorkCost(op.extra)
 			for j := 0; j < n; j += 64 {
 				present := d.selected[j/64] &^ leafBitmapWord(nulls, at+j)
 				for active := bits.Reverse64(present); active != 0; active &= active - 1 {
@@ -422,7 +423,7 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 							v = r.decimalWords(first + i)
 						}
 					}
-					if err := a.sum.addSlot(v, c.scale, op.extra, m); err != nil {
+					if err := a.sum.addSlot(v, c.scale, unitCost, m); err != nil {
 						return err
 					}
 					a.count++

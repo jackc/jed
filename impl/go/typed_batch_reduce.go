@@ -65,7 +65,7 @@ func (c *multiColumn) foldBatch(col *batchColumn, rows int, selected *[32]byte, 
 		var active [4]uint64
 		selectionWords(&active, selected, rows, selected != nil)
 		for _, a := range c.accs {
-			if err := a.addSlots(col, &active, int64(c.extra), m); err != nil {
+			if err := a.addSlots(col, &active, decimalWorkCost(int64(c.extra)), m); err != nil {
 				return err
 			}
 		}

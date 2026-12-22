@@ -89,6 +89,13 @@ func (r aggregateReuse) extra(i int) int64 {
 	return int64(r[i].extra)
 }
 
+// Each extra SUM or AVG would see the same prefix. Compute the price
+// once per batch, then check every addition before expanding the total.
+// Counts borrowed from AVG owe no prefix work.
+func decimalWorkCost(extra int64) int64 {
+	return costs.DecimalWork * (1 + extra)
+}
+
 // Once row execution resumes, every logical slot folds independently.
 // In particular the mutable floating total cannot be aliased.
 func (r aggregateReuse) restore(accs []*acc) {

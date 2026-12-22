@@ -4054,8 +4054,11 @@ use the same native exact totals and repeated aggregate bindings with
 statement and lifetime ceilings as without them. This applies to both
 whole-table and grouped scans. Before each selected non-NULL addition,
 charge the aligned prefix work for every SUM and AVG using the total
-and check the meter before expanding the coefficient. The inputs and
-prefixes are identical for each user. COUNT can read AVG's count without
+and check the meter before expanding the coefficient. Compute the
+combined price of a unit of work once per batch. Each user sees the
+same sequence of inputs and prefixes. On whole-table scans visit the
+selected coefficients of each bitmap word in order for each independent
+accumulator. COUNT can read AVG's count without
 owing any coefficient work. Keep argument, accumulation and logical
 group size charges for every occurrence, including hidden aggregates.
 

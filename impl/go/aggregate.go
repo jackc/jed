@@ -2543,7 +2543,7 @@ func foldDecimal(v Value, buf *[3]uint32) Decimal {
 // making the trap order-independent (spec/design/decimal.md §2, determinism.md §7);
 // an average's final divide brings the value back in range. in is read, never kept.
 func (a *acc) addDecimal(in Decimal, m *costMeter) error {
-	if err := a.sumDec.begin(in.precision(), in.scale, 0, m); err != nil {
+	if err := a.sumDec.begin(in.precision(), in.scale, costs.DecimalWork, m); err != nil {
 		return err
 	}
 	a.sumDec.add(in)
@@ -2553,11 +2553,9 @@ func (a *acc) addDecimal(in Decimal, m *costMeter) error {
 
 // Both decoded and fixed-slot operands enter at the same prefix checkpoint.
 // Once admitted, uncapped addition cannot fail.
-// Each extra SUM or AVG would see the same prefix. Guard all copies
-// before any expansion. Counts borrowed from AVG owe no prefix work.
-func (s *decimalSum) begin(digits, scale uint32, extra int64, m *costMeter) error {
+func (s *decimalSum) begin(digits, scale uint32, unitCost int64, m *costMeter) error {
 	work := workLinearDigits(s.precision(), s.scale, digits, scale)
-	m.Charge(costs.DecimalWork * (work - 1) * (1 + extra))
+	m.Charge(unitCost * (work - 1))
 	return m.Step()
 }
 

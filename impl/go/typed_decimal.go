@@ -29,18 +29,18 @@ func signedWords(v int64) u128 {
 // SUM and AVG consume signed words from either a page or an owned block.
 // The logical coefficient at a negative scale includes the trailing zeros.
 // Charge the exact prefix before doing any potentially large expansion.
-func (a *acc) addSlot(words u128, scale int16, extra int64, m *costMeter) error {
-	if err := a.sumDec.addSlot(words, scale, extra, m); err != nil {
+func (a *acc) addSlot(words u128, scale int16, unitCost int64, m *costMeter) error {
+	if err := a.sumDec.addSlot(words, scale, unitCost, m); err != nil {
 		return err
 	}
 	a.markDecimal()
 	return nil
 }
 
-func (s *decimalSum) addSlot(words u128, scale int16, extra int64, m *costMeter) error {
+func (s *decimalSum) addSlot(words u128, scale int16, unitCost int64, m *costMeter) error {
 	neg, mag := words.signedMagnitude()
 	display := uint32(max(scale, 0))
-	if err := s.begin(slotDigits(mag, scale), display, extra, m); err != nil {
+	if err := s.begin(slotDigits(mag, scale), display, unitCost, m); err != nil {
 		return err
 	}
 	if s.wide == nil {
@@ -411,12 +411,12 @@ func (op *pendingReduction) compareDecimal(v, prior u128, scale int16, row, slot
 
 // Visit selected coefficients in source order so the exact running prefix
 // and its work charge match the row fold.
-func (a *acc) addSlots(col *batchColumn, active *[4]uint64, extra int64, m *costMeter) error {
+func (a *acc) addSlots(col *batchColumn, active *[4]uint64, unitCost int64, m *costMeter) error {
 	for j, w := range active {
 		present := w &^ binary.BigEndian.Uint64(col.nulls[8*j:])
 		for live := bits.Reverse64(present); live != 0; live &= live - 1 {
 			i := 64*j + bits.TrailingZeros64(live)
-			if err := a.addSlot(col.words(i), col.decScale, extra, m); err != nil {
+			if err := a.addSlot(col.words(i), col.decScale, unitCost, m); err != nil {
 				return err
 			}
 		}

@@ -33,7 +33,7 @@ func TestTypedDecimalSlots(t *testing.T) {
 					t.Fatalf("width %d scale %d row %d: slot or charge mismatch", width, scale, i)
 				}
 				sameDecimal(t, "expanded slot", *col.value(i).decimal(), *v.decimal())
-				if err := a.addSlot(col.words(i), scale, 0, m); err != nil {
+				if err := a.addSlot(col.words(i), scale, costs.DecimalWork, m); err != nil {
 					t.Fatal(err)
 				}
 				if err := ref.addDecimal(*v.decimal(), rm); err != nil {
@@ -71,7 +71,7 @@ func TestTypedDecimalSlotLimit(t *testing.T) {
 	m := newMeter()
 	m.Limit = costs.DecimalWork
 	a := newAcc(planAvg)
-	err := a.addSlot(signedWords(-1), -1000, 0, m)
+	err := a.addSlot(signedWords(-1), -1000, costs.DecimalWork, m)
 	if cancelCode(t, err) != "54P01" || a.count != 0 || a.sumDec != (decimalSum{}) || m.Accrued != 250*costs.DecimalWork {
 		t.Fatalf("expected a charged but uncommitted addition, got %v, count %d, cost %d", err, a.count, m.Accrued)
 	}
@@ -484,7 +484,7 @@ func TestTypedDecimalSharedSlotLimit(t *testing.T) {
 	m := newMeter()
 	m.Limit = 500 * costs.DecimalWork
 	a := newAcc(planAvg)
-	err := a.addSlot(signedWords(-1), -1000, 1, m)
+	err := a.addSlot(signedWords(-1), -1000, decimalWorkCost(1), m)
 	if cancelCode(t, err) != "54P01" || a.count != 0 || a.sumDec != (decimalSum{}) || m.Accrued != m.Limit {
 		t.Fatalf("shared addition: %v, count %d, cost %d", err, a.count, m.Accrued)
 	}

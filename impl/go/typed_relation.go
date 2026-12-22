@@ -978,7 +978,7 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 			continue // already folded in scan order
 		}
 		if a.plan == planSumDecimal || a.plan == planAvg {
-			if err := a.addSlots(col, active, reuse.extra(j), m); err != nil {
+			if err := a.addSlots(col, active, decimalWorkCost(reuse.extra(j)), m); err != nil {
 				return err
 			}
 			continue

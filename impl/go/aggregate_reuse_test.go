@@ -121,7 +121,7 @@ func TestLeafGroupReuseExactPrefix(t *testing.T) {
 	if total.count != 3 {
 		t.Fatalf("prefix count %d", total.count)
 	}
-	if err := total.sum.addSlot(signedWords(4), 0, op.extra, m); err != nil {
+	if err := total.sum.addSlot(signedWords(4), 0, decimalWorkCost(op.extra), m); err != nil {
 		t.Fatal(err)
 	}
 	total.count++
@@ -199,7 +199,9 @@ func TestLeafGroupReuseAverageCount(t *testing.T) {
 		if !ok || fold.extrema == nil {
 			t.Fatal("expected pending decimal counts")
 		}
-		reuse := sharedAggregates(specs, nil, newMeter(), grouped)
+		m := newMeter()
+		m.Limit = 1 << 40
+		reuse := sharedAggregates(specs, nil, m, grouped)
 		if !reuse.skipFold(0) || !reuse.skipFold(4) || reuse.skipFold(1) || reuse.skipFold(6) || reuse.extra(3) != 2 {
 			t.Fatalf("unexpected sharing %v", reuse)
 		}

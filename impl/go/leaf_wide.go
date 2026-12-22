@@ -147,8 +147,8 @@ func wideExtrema(values []uint64, present *[32]byte, count int) (uint64, uint64)
 
 // SUM and AVG over 64-bit integers are decimal folds. The work charge depends on each running
 // prefix. Feed the existing accumulator directly, in physical row order.
-func (a *acc) addWide(x uint64, extra int64, m *costMeter) error {
-	return a.addSlot(signedWords(int64(x^1<<63)), 0, extra, m)
+func (a *acc) addWide(x uint64, unitCost int64, m *costMeter) error {
+	return a.addSlot(signedWords(int64(x^1<<63)), 0, unitCost, m)
 }
 
 func (c *multiColumn) fold64(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {
@@ -167,6 +167,7 @@ func (c *multiColumn) reduce64(values []uint64, present *[32]byte, count int, m 
 	}
 	addCountsAndSum(c.accs, count, count, 0)
 	if c.sum {
+		unitCost := decimalWorkCost(int64(c.extra))
 		for _, a := range c.accs {
 			if a.plan != planSumDecimal && a.plan != planAvg {
 				continue
@@ -174,7 +175,7 @@ func (c *multiColumn) reduce64(values []uint64, present *[32]byte, count int, m 
 			for j := 0; j < len(values); j += 64 {
 				word := binary.BigEndian.Uint64(present[j/8:])
 				for active := bits.Reverse64(word); active != 0; active &= active - 1 {
-					if err := a.addWide(values[j+bits.TrailingZeros64(active)], int64(c.extra), m); err != nil {
+					if err := a.addWide(values[j+bits.TrailingZeros64(active)], unitCost, m); err != nil {
 						return err
 					}
 				}
