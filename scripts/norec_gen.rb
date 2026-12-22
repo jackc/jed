@@ -7898,6 +7898,8 @@ def gen_leaf_expr_group(seed)
       sql = "SELECT #{grouped ? 'id%521, ' : ''}max(n*1.00)#{filter}, min(n*1.00)#{filter} FROM t"
       sql += " GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249" if grouped
       q(out, grouped ? "IDD" : "DD", sql, expected)
+      out << "# max_cost: 10000000"
+      q(out, grouped ? "IDD" : "DD", sql, expected)
     end
   end
   # Different scales and operands need independent grouped winners.
@@ -8077,7 +8079,8 @@ def gen_leaf_text_group(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_expr
-           query.logical_connectives query.comparison_order expr.like expr.text_concat types.i32 types.text]
+           query.logical_connectives query.comparison_order expr.like expr.text_concat types.i32 types.text
+           query.aggregate_filter resource.cost_metering resource.cost_limit]
   out = header(seed, req, "stored and computed text grouping keys")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, v i32, n i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -8107,6 +8110,14 @@ def gen_leaf_text_group(seed)
   end
   ["k", "k || ''"].each do |arg|
     q(out, "IITT", "SELECT n,count(#{arg}),min(#{arg}),max(#{arg}) FROM t WHERE n >= 0 OR k LIKE '東%' GROUP BY n ORDER BY n", expected)
+  end
+  # Repeated bounds in a metered fold versus independent row folds.
+  bounds = expected.each_slice(4).flat_map { |n, count, lo, hi| [n, count, lo, hi, lo] }
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 10000000"
+    sql = "SELECT n,count(k),min(k)#{filter},max(k),min(k) FROM t " \
+          "WHERE n >= 0 OR k LIKE '東%' GROUP BY n ORDER BY n"
+    q(out, "IITTT", sql, bounds)
   end
   # The same UTF-8 prefix preserves the order of all non-NULL inputs.
   # Move it across MIN and MAX, varying its length across word boundaries.

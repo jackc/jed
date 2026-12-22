@@ -605,6 +605,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     retain typed finalization and ordering inside the packed aggregate attempt.
     [Metered exact aggregates](spec/design/go-typed-execution.md#exact-aggregate-state-under-cost-ceilings)
     share native totals and counts while charging every logical prefix.
+    [Metered extrema](spec/design/go-typed-execution.md#packed-extrema-under-cost-ceilings)
+    retain native decimal and text winners in packed scans.
 
 ---
 

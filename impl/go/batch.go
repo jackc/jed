@@ -680,16 +680,6 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		if packed {
 			fold, ok := compileGroupRangeFold(plan, store.colTypes, unitCols, env, keyCols)
-			if fold.extrema != nil && !meter.canBatchCosts() {
-				// Pending counts read only validity. Variable-width extrema
-				// still need a guard before each comparison.
-				for i := range fold.extrema.ops {
-					if fold.extrema.ops[i].plan != planCount {
-						ok = false
-						break
-					}
-				}
-			}
 			// Exact additions check every prefix inside the discardable
 			// attempt. Keep poll and memory reservation order when observed.
 			if fold.decimalGrowth != 0 && (meter.cancel != nil || bounded && charge.active()) {
@@ -741,7 +731,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 								g := p.pendingGroup(j)
 								t.entries[j] = entry + p.entryPayload(p.dense.n+j, &g)
 							}
-							t.prepare(p.dense.selected, nil, p.dense)
+							if err := t.preparePacked(p.dense.selected, nil, p.dense, meter, p.charge); err != nil {
+								return i - first, err
+							}
 						}
 						if p.kept != 0 {
 							delta, ok := reserveGroupBatch(p.extrema, charge, bounded, bytes, budget-resident-growth)

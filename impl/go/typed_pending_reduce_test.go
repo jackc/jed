@@ -178,3 +178,108 @@ func TestPendingTextWidthCharges(t *testing.T) {
 		}
 	}
 }
+
+// A four-character tie costs three units per copy. The next candidate
+// would replace it, but must not reach the byte comparison at the limit.
+func TestPendingTextCeiling(t *testing.T) {
+	var input batchColumn
+	input.init(layoutVarbytes)
+	for i, v := range []string{"東京駅東", "東京駅東", "aaaa", ""} {
+		input.put(i, TextValue(v))
+	}
+	active := [4]uint64{15 << 60}
+	for _, grouped := range []bool{false, true} {
+		for _, margin := range []int64{0, 1} {
+			var d *denseGroups
+			accs := []*acc{newAcc(planMin)}
+			var pending, extra int64
+			if grouped {
+				d = &denseGroups{}
+				pending, extra = 7, 1
+			}
+			r := pendingReductions{ops: []pendingReduction{{computed: &input, plan: planMin, extra: extra}}}
+			want := 6 * costs.VarlenCompare * (1 + extra)
+			limit := 11 + pending + want + margin
+			m := newMeterWithLimit(limit)
+			if grouped {
+				// Only the lifetime ceiling blocks the grouped comparison.
+				m.Limit += 100
+				lifetime := int64(137)
+				m.lifetimeTotal, m.lifetimeLimit = &lifetime, lifetime+limit
+			}
+			m.Charge(11)
+			err := r.preparePacked(active, accs, d, m, pending)
+			if m.Accrued != 11 || r.cost != want || accs[0].hasCur || r.ops[0].text != nil {
+				t.Fatalf("probe changed state or mischarged comparisons: %d, %d", m.Accrued, r.cost)
+			}
+			if margin == 0 {
+				if err == nil || r.ops[0].pending[0] != 1 {
+					t.Fatalf("probe passed the first disallowed comparison: %v, winner %d", err, r.ops[0].pending[0])
+				}
+				continue
+			}
+			if err != nil || r.ops[0].pending[0] != 4 {
+				t.Fatalf("expected empty text to win: %v, winner %d", err, r.ops[0].pending[0])
+			}
+			if d != nil {
+				d.n = 1
+			}
+			r.commit(accs, d, m)
+			m.Charge(pending)
+			if m.Accrued != limit-1 {
+				t.Fatalf("expected one unit left, got %d", limit-m.Accrued)
+			}
+		}
+	}
+}
+
+// A successful row replay would hide a disabled native fold. Check the
+// shared physical columns as well as comparing errors and exact spend.
+func TestLeafTypedExtremaCeiling(t *testing.T) {
+	s := laneSession(t, "metered_extrema.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32,s text,d numeric(12,2))",
+		"INSERT INTO r SELECT g,g%257,CASE WHEN g%257=2 OR g%13=0 THEN NULL WHEN g%17=0 THEN '' WHEN g<800 THEN 'café' WHEN g%3=0 THEN '🍎🍎🍎🍎🍎' ELSE '東京駅東' END,CASE WHEN g%257=3 OR g%19=0 THEN NULL ELSE (g-830)/100.0 END FROM generate_series(1,1750) g",
+	})
+	const grouped = "SELECT k,min(s),max(s),min(s),max(d),min(d),max(d),sum(d),avg(d),count(d) FROM r GROUP BY k ORDER BY min(s),max(d),k LIMIT 11"
+	top := laneRowPathSpend(s, grouped)
+	s.setMaxCostRaw(top + 1)
+	tools := s.engine.session.lane
+	before := tools.fallbacks
+	cur, err := s.queryValues(grouped, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cur.Next() {
+		t.Fatalf("missing extrema: %v", cur.Err())
+	}
+	em := cur.cursor.(*bufferedScanCursor).em
+	if em.typed == nil || tools.fallbacks != before {
+		t.Fatal("expected typed grouped extrema")
+	}
+	for _, b := range em.typed.source.blocks {
+		c := b.columns
+		if c[1].text == nil || c[1].text != c[3].text || len(c[4].i64) == 0 || &c[4].i64[0] != &c[6].i64[0] {
+			t.Fatal("expected shared text and fixed decimal winners")
+		}
+	}
+	if err := cur.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.setMaxCostRaw(0)
+	const whole = "SELECT min(s),max(s),min(s),min(d),max(d),sum(d) FROM r WHERE k>5"
+	for _, q := range []string{
+		grouped, whole,
+		"SELECT k,min(s||'🍎'),max(s||'🍎'),min(d*k),max(d*k) FROM r WHERE k>9 GROUP BY k HAVING max(s)>'a' ORDER BY min(s||'🍎'),k LIMIT 13",
+		"SELECT min(s),max(s) FROM r WHERE 1/(id-1450)=0",
+	} {
+		laneSweepMaxCost(t, s, q, laneRowPathSpend(s, q)/13+1)
+	}
+	laneSweepLifetime(t, s, grouped, top/7+1)
+	laneSweepLifetime(t, s, whole, laneRowPathSpend(s, whole)/6+1)
+	for _, budget := range []int{96 * 1024, 1} {
+		s.setWorkMemRaw(budget)
+		s.setMaxCostRaw(laneRowPathSpend(s, grouped) + 1)
+		laneMatchesRowPath(t, s, grouped, "metered extrema spill")
+		s.setMaxCostRaw(0)
+	}
+}

@@ -2,6 +2,7 @@ package jed
 
 import (
 	"bytes"
+	"math"
 	"math/bits"
 )
 
@@ -126,13 +127,13 @@ func (t *pendingReductions) compact(reuse aggregateReuse) *pendingReductions {
 
 // Compare with the running winner, including one from a previous leaf.
 // Text comparisons charge code points. Payload reservations use bytes.
-func (op *pendingReduction) step(input *batchColumn, row, slot int, cur []byte, cached *int) (cost, delta int64) {
+func (op *pendingReduction) step(input *batchColumn, row, slot int, cur []byte, cached *int, left *int64) (delta int64, ok bool) {
 	if input.missing(row) {
-		return 0, 0
+		return 0, true
 	}
 	if op.plan == planCount {
 		op.pending[slot]++
-		return 0, 0
+		return 0, true
 	}
 	v := input.textAt(row)
 	if pos := op.pending[slot]; pos != 0 {
@@ -140,41 +141,44 @@ func (op *pendingReduction) step(input *batchColumn, row, slot int, cur []byte, 
 	}
 	if cur != nil {
 		width := textCompareWidth(cur, v, cached)
-		cost = int64(max(0, width-1)) * costs.VarlenCompare
+		*left -= int64(max(0, width-1)) * costs.VarlenCompare * (1 + op.extra)
+		if *left <= 0 {
+			return 0, false
+		}
 		order := bytes.Compare(v, cur)
 		if op.plan == planMin && order >= 0 || op.plan == planMax && order <= 0 {
-			return cost, 0
+			return 0, true
 		}
 	}
 	if cached != nil {
 		*cached = -1
 	}
 	op.pending[slot] = uint16(row + 1)
-	return cost, int64(len(v) - len(cur))
+	return int64(len(v) - len(cur)), true
 }
 
-func (op *pendingReduction) stepGroup(input *batchColumn, row, slot, id, n int) (cost, delta int64) {
+func (op *pendingReduction) stepGroup(input *batchColumn, row, slot, id, n int, left *int64) (delta int64, ok bool) {
 	if input.class == layoutDecimal && op.plan != planCount {
 		// A row prefix can have a winner wider than a slot.
 		if input.missing(row) {
-			return 0, 0
+			return 0, true
 		}
 		var winner Value
 		if id < n {
 			winner = *op.committed.at(id)
 		}
-		return 0, op.decimalStep(input, row, slot, winner)
+		return op.decimalStep(input, row, slot, winner), true
 	}
 	var winner []byte
 	if id < n && op.text != nil && op.pending[slot] == 0 {
 		winner = op.text.at(id).span()
 	}
-	return op.step(input, row, slot, winner, nil)
+	return op.step(input, row, slot, winner, nil, left)
 }
 
 // A whole-table fold has no per-row group admission. Visit one input
 // at a time and compare decimal candidates to the prefix at commit.
-func (t *pendingReductions) prepareWhole(active [4]uint64, accs []*acc) {
+func (t *pendingReductions) prepareWhole(active [4]uint64, accs []*acc, left *int64) bool {
 	t.n = 1
 	for k := 0; k < len(t.ops); k++ {
 		op := &t.ops[k]
@@ -193,26 +197,55 @@ func (t *pendingReductions) prepareWhole(active [4]uint64, accs []*acc) {
 		width := -1
 		for j, w := range active {
 			for live := bits.Reverse64(w); live != 0; live &= live - 1 {
-				cost, _ := op.step(input, j*64+bits.TrailingZeros64(live), 0, winner, &width)
-				t.cost += cost
+				if _, ok := op.step(input, j*64+bits.TrailingZeros64(live), 0, winner, &width, left); !ok {
+					return false
+				}
 			}
 		}
 	}
+	return true
 }
 
-// No accumulator or account is changed during the probe. Dense ordinals
-// can be arbitrarily large, but at most one per input needs scratch.
-// Only committed ordinals have live accumulators.
+// Pipelines enter only without ceilings.
 func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroups) {
+	t.probe(active, accs, d, math.MaxInt64)
+}
+
+// The meter stays unchanged until commit. Grouped scans have yet to
+// charge the selection, operands and keys. A failed comparison budget
+// rejects the entire packed attempt, including its scratch positions.
+func (t *pendingReductions) preparePacked(active [4]uint64, accs []*acc, d *denseGroups, m *costMeter, pending int64) error {
+	left, limited := m.headroom()
+	if !limited {
+		left = math.MaxInt64
+	}
+	if left <= pending || !t.probe(active, accs, d, left-pending) {
+		return newError(CostLimitExceeded, "the columnar fold reached the cost limit")
+	}
+	return nil
+}
+
+// No accumulator or account is changed during the probe.
+func (t *pendingReductions) probe(active [4]uint64, accs []*acc, d *denseGroups, left int64) bool {
 	// A row prefix can contain computed winners beyond 128 bits.
 	if t.n == 0 && (d == nil || d.n == 0) {
 		t.bindDecimalExtrema(d != nil)
 	}
-	t.cost, t.delta, t.peak, t.rowPeak = 0, 0, 0, 0
+	t.delta, t.peak, t.rowPeak = 0, 0, 0
+	start := left
+	var ok bool
 	if d == nil {
-		t.prepareWhole(active, accs)
-		return
+		ok = t.prepareWhole(active, accs, &left)
+	} else {
+		ok = t.prepareGroups(active, d, &left)
 	}
+	t.cost = start - left
+	return ok
+}
+
+// Dense ordinals can be arbitrarily large, but at most one per input
+// needs scratch. Only committed ordinals have live accumulators.
+func (t *pendingReductions) prepareGroups(active [4]uint64, d *denseGroups, left *int64) bool {
 	t.n = 0
 	// One index entry per distinct ordinal, at most half full.
 	// Store slot+1 so zero marks an empty entry.
@@ -253,8 +286,10 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 						t.delta += p.stepSingle(input, row, slot, id, d.n) * (1 + op.extra)
 					}
 				} else {
-					cost, delta := op.stepGroup(input, row, slot, id, d.n)
-					t.cost += cost * (1 + op.extra)
+					delta, ok := op.stepGroup(input, row, slot, id, d.n, left)
+					if !ok {
+						return false
+					}
 					t.delta += delta * (1 + op.extra)
 				}
 				t.peak = max(t.peak, t.delta)
@@ -263,6 +298,7 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 			t.rowPeak = max(t.rowPeak, t.delta)
 		}
 	}
+	return true
 }
 
 // A query reservation can fail between two aggregate updates. Work memory

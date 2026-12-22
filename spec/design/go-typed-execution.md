@@ -4066,8 +4066,8 @@ A guard can trip earlier inside the attempt when several logical
 charges are combined. Discard and replay from the meter checkpoint
 to determine the exact error, spend and winning ceiling. Restore
 independent states on a transition to ordinary rows or spill within
-the attempt. Pending counts need no value comparisons. Keep the
-existing per-comparison checks for variable-width extrema and the
+the attempt. Pending counts need no value comparisons. See also
+[metered extrema](#packed-extrema-under-cost-ceilings). Keep the
 existing restrictions on cancellation, query memory and pipelines.
 
 ### Measurements for metered exact aggregates
@@ -4118,3 +4118,28 @@ against ordinary folds, including competing limits and spill. Run
 `mise run experiment:go-executor-audit groupcost-decimal` and then
 `mise run experiment:go-executor-audit groupcost-decimal-check` to
 reproduce the two measurements.
+
+## Packed extrema under cost ceilings
+
+Use the existing native MIN and MAX reductions for eligible packed
+scans inside the [discardable attempt](cost.md#61-the-columnar-lanes-under-a-ceiling).
+The [aggregate cost rule](cost.md#decimal_work--size-scaled-decimal-arithmetic)
+assigns no decimal work to a direct comparison of decimal winners.
+Keep signed coefficients, including paired bounds, and account for
+each logical winner's payload on replacement.
+
+For uncollated text, snapshot the smaller remaining statement and
+lifetime budget before probing a batch. Deduct any pending filter,
+operand and key charges for that batch. In scan order within each
+fold, compare every selected non-NULL candidate after the first
+against the current winner. Count the shorter length in code points
+and include all logical copies of the comparison, even on ties.
+If that charge reaches the remaining budget, stop before the byte
+comparison and discard the attempt. Ordinary execution determines
+the error, the winning limit and the exact spend.
+
+Probing may update scratch positions only. Commit the comparison
+charge once with the winners after group admission. If a reservation
+fails, ordinary execution resumes with the previous winners and
+no charge for the rejected batch. Keep the existing scan checkpoints,
+memory peaks in bytes, collation eligibility and pipeline rules.
