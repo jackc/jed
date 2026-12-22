@@ -7213,6 +7213,15 @@ def gen_leaf_text(seed)
     q(out, "IIII", "SELECT count(*), sum(v), min(v), max(v) FROM t WHERE #{condition}", range_expected)
     q(out, "III", "SELECT k, count(*), sum(v) FROM t WHERE #{expr} LIKE '東%' OR v IS NULL GROUP BY k ORDER BY k", prefix_expected)
   end
+  # Revisit the same column with different bounds and reductions. Only
+  # validation can be reused across predicates, never dictionary matches.
+  %w[東 東京駅].each do |bound|
+    values = rows.filter_map { |_, s, _, _| s if s && s >= bound }
+    extrema = [values.length, *values.minmax].map(&str)
+    q(out, "ITT", "SELECT count(*), min(s), max(s) FROM t WHERE s >= '#{bound}'", extrema)
+    selected_text = "CASE WHEN s >= '#{bound}' THEN s END"
+    q(out, "ITT", "SELECT count(#{selected_text}), min(#{selected_text}), max(#{selected_text}) FROM t", extrema)
+  end
   # A common UTF-8 prefix preserves order. Compare a stored predicate
   # with two computed operands and their materialized counterparts.
   prefix = "é東🦊" * (1 + seed % 6)

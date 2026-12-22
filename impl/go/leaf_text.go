@@ -1,6 +1,59 @@
 package jed
 
-import "math/bits"
+import (
+	"math/bits"
+	"sync/atomic"
+	"unicode/utf8"
+)
+
+const (
+	textUnchecked uint32 = iota + 1
+	textInlineValid
+	textNeedsRecords
+)
+
+// Check the entire region, including skipped rows. Compressed and
+// external values need the record reader's scan-unit accounting. A
+// malformed value also declines the fast path, without raising an error
+// until the record reader actually touches it.
+func inlineTextRegion(r *paxRegion, dw int) bool {
+	if r.lazy != nil || r.width != 0 {
+		return false
+	}
+	state := atomic.LoadUint32(&r.textState)
+	switch state {
+	case textInlineValid:
+		return true
+	case textNeedsRecords:
+		return false
+	}
+	ok := checkInlineText(r, dw)
+	if state == textUnchecked {
+		// Concurrent first readers of the same page find the same answer.
+		result := textNeedsRecords
+		if ok {
+			result = textInlineValid
+		}
+		atomic.StoreUint32(&r.textState, result)
+	}
+	return ok
+}
+
+func checkInlineText(r *paxRegion, dw int) bool {
+	n := len(r.ends) / dw
+	lo := uint32(0)
+	for i := range n {
+		hi := paxDirEnd(r.ends, i, dw)
+		if lo != hi {
+			payload, ok := inlineStringPayload(r.body[lo:hi])
+			if !ok || !utf8.Valid(payload) {
+				return false
+			}
+		}
+		lo = hi
+	}
+	return true
+}
 
 // One test, rebound at each leaf. Cache only dictionary results, never
 // page slices. Plain regions read the reached positions directly.
@@ -20,10 +73,18 @@ type byteTestResult struct {
 // even the positions that might be skipped by AND/OR: a compressed value
 // or overflow reference needs the record callback's scan-unit accounting.
 func (p *leafBytes) bind(r *paxRegion, dw int) bool {
-	if r.lazy != nil || r.width != 0 {
+	p.dw = dw
+	if p.atom.text {
+		if !inlineTextRegion(r, dw) {
+			return false
+		}
+		if r.codes == nil {
+			return true
+		}
+		// Rebuild the matches and costs for this predicate below.
+	} else if r.lazy != nil || r.width != 0 {
 		return false
 	}
-	p.dw = dw
 	n := len(r.ends) / dw
 	if r.codes != nil {
 		if cap(p.dict) < n {
@@ -37,7 +98,7 @@ func (p *leafBytes) bind(r *paxRegion, dw int) bool {
 		var payload []byte
 		if lo != hi {
 			var ok bool
-			payload, ok = p.atom.inlineBytes(r.body[lo:hi])
+			payload, ok = inlineStringPayload(r.body[lo:hi])
 			if !ok {
 				return false
 			}

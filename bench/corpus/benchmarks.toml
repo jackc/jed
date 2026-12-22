@@ -14216,3 +14216,71 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text)",
   "INSERT INTO readings SELECT g,g%65,CASE WHEN g%23=0 THEN NULL WHEN g%29=0 THEN '' ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,48) g"
 ]
+
+[[bench]]
+name = "control_utfcheck_shared"
+description = "Multiple predicates and extrema over wide packed text"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),min(s),max(s) FROM readings WHERE s>'1' AND s<'8'"
+warmup = 3
+iterations = 11
+seed = 6463
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text)",
+  "INSERT INTO readings SELECT g,g%65,CASE WHEN g%23=0 THEN NULL WHEN g%29=0 THEN '' ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_utfcheck_dict"
+description = "Multiple predicates and extrema over repeated wide text"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),min(s),max(s) FROM readings WHERE s>'1' AND s<'8'"
+warmup = 3
+iterations = 11
+seed = 6464
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text)",
+  "INSERT INTO readings SELECT g,g%65,CASE WHEN g%23=0 THEN NULL WHEN g%29=0 THEN '' ELSE (g%8)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_utfcheck_group"
+description = "Filter and group on the same wide text column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT s,count(*) FROM readings WHERE s>'1' GROUP BY s ORDER BY s LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6465
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text)",
+  "INSERT INTO readings SELECT g,g%65,CASE WHEN g%23=0 THEN NULL WHEN g%29=0 THEN '' ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_utfcheck_untouched"
+description = "Scan integers alongside an untouched wide text column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(id) FROM readings WHERE k>1"
+warmup = 3
+iterations = 11
+seed = 6466
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text)",
+  "INSERT INTO readings SELECT g,g%65,CASE WHEN g%23=0 THEN NULL WHEN g%29=0 THEN '' ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]

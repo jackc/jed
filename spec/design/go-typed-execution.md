@@ -3902,3 +3902,75 @@ UTF-8 validation accounted for 65.5% of the latter samples.
 [Shared coverage](../conformance/suites/query/typed_text_predicates.test)
 checks that multiple computed columns survive materialization across
 window boundaries with identical cost.
+
+## Sharing packed text validation
+
+On first use by a typed reader, check the complete variable-width
+column region of an immutable [packed leaf](packed-leaf.md). Each
+non-NULL span must be inline, exactly framed and valid UTF-8 on its
+own. For dictionaries check the entries. The page parser already
+checks the codes and directory extents. Keep value validation lazy so
+reading another column does no work on these payloads.
+
+Readers of the same resident region can share this result. Concurrent
+first readers may repeat the check and publish the same answer atomically.
+A reloaded or replacement page starts unchecked, even at the same page
+number. Store no decoded values or query-specific results. Dictionary
+matches and charges still depend on the current predicate. A byte or
+NULL test alone cannot establish UTF-8 validity.
+
+A negative result declines typed execution for the region. Leave the
+record reader responsible for scan units, short circuits and reporting
+malformed values on access. A failed check by itself raises no error.
+
+### Measurements for shared validation
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/utfcheck-groups.tsv)
+compare 694fcb92a with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each run used three warmups and 24 timed queries. The
+code section grew by 480 bytes. The atomic state fits in existing
+alignment padding on amd64. Median allocation counts were unchanged
+for all 20 warm cases.
+
+| Repeated query | Median before ms | Median after ms | Speedup |
+|---|---:|---:|---:|
+| Short bound on wide text | 1.261 | 0.302 | 4.18× |
+| Computed equality feeding SUM | 1.747 | 0.808 | 2.16× |
+| Nested concatenation filter | 1.840 | 0.756 | 2.43× |
+| Wide text extrema | 1.832 | 0.859 | 2.13× |
+| Two bounds and extrema on one column | 3.785 | 1.012 | 3.74× |
+| Same query on dictionary pages | 0.740 | 0.718 | 1.03× |
+| Filter and group on the same column | 2.601 | 0.741 | 3.51× |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/utfcheck-traces.tsv)
+count non-NULL spans and payload bytes presented to UTF-8 validation
+in packed text binding and span predicates. The first two-bound query
+checked 23,914 values across 299 regions, down from 71,742 checks.
+Subsequent executions reused all 897 region checks. On dictionary
+pages the first query checked only 135 entries, down from 405. The
+computed equality had one consumer of the stored column. It still
+checked all 2,364,750 bytes on first use and zero on repeat reads.
+
+[First queries after setup](../../bench/go-row-materialization/results/2026-12-21/utfcheck-cold.tsv)
+include page faults and use no warmup. These runs do not flush the OS
+cache. In [24 further pairs](../../bench/go-row-materialization/results/2026-12-21/utfcheck-first.tsv)
+the two-bound query fell from 4.65 to 2.89 ms and filtering with
+grouping from 3.63 to 2.89 ms. Computed equality changed by +0.2%.
+The initial 5.2% increase on dictionary pages did not repeat (−0.9%).
+
+The untouched integer control performed zero text checks throughout.
+First-query medians varied from −6.2% to +14.2% between suites. In
+the latter run each binary won 12 pairs. In 24 pairs running just
+that control, time increased by [2.8%](../../bench/go-row-materialization/results/2026-12-21/utfcheck-alone.tsv)
+and by [0.5% with GC disabled](../../bench/go-row-materialization/results/2026-12-21/utfcheck-nogc.tsv).
+[Longer warm runs](../../bench/go-row-materialization/results/2026-12-21/utfcheck-recheck.tsv)
+of 250 queries showed +0.2% for the untouched control and −3.2% for
+the mixed scan. All 366 comparisons matched checksums, row counts,
+fingerprints and iteration counts.
+
+On computed equality, UTF-8 validation accounted for 51.2% of CPU
+samples before the change and none afterward (500 and 1,300 warm
+queries respectively). Counting code points for comparison charges
+then led at 25.3%. The [shared cases](../conformance/suites/query/typed_text_predicates.test)
+pin charges and results when successive queries change the bound
+on the same column used for MIN and MAX.

@@ -2,8 +2,90 @@ package jed
 
 import (
 	"encoding/binary"
+	"strconv"
+	"sync"
 	"testing"
 )
+
+func TestLeafTextValidation(t *testing.T) {
+	for _, dict := range []bool{false, true} {
+		types := []colType{{Scalar: scalarText}}
+		rows := make([]storedRow, 120)
+		keys := make([][]byte, len(rows))
+		for i := range rows {
+			keys[i] = []byte{byte(i)}
+			v := TextValue("東京駅")
+			switch {
+			case i%11 == 0:
+				v = NullValue()
+			case i%7 == 0:
+				v = TextValue("")
+			case !dict && i > 1:
+				v = TextValue(strconv.Itoa(i))
+			}
+			rows[i] = storedRow{v}
+		}
+		const ps = 8192
+		var ovf []dirtyPage
+		payload, err := encodeLeafPAX(types, 0, keys, rows, plainSealer(ps), func() uint32 { panic("overflow") }, &ovf, &chainSource{}, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		load := func() *paxLeaf {
+			node, err := decodeLeafNode(makePage(ps, pageLeaf, uint32(len(rows)), 0, payload), plainRef(2), types, nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return node.packed.dirs
+		}
+		leaf := load()
+		r := &leaf.regions[0]
+		if (r.codes != nil) != dict || r.textState != textUnchecked {
+			t.Fatalf("wanted dict=%t and unchecked state", dict)
+		}
+		null := leafBytes{atom: &spanAtom{kind: atomNullTest}}
+		if !null.bind(r, leaf.dw) || r.textState != textUnchecked {
+			t.Fatal("NULL test established text validity")
+		}
+		var wg sync.WaitGroup
+		for i := range 16 {
+			wg.Go(func() {
+				k := []byte("東京駅")
+				if i%2 != 0 {
+					k = []byte("東京")
+				}
+				p := leafBytes{atom: &spanAtom{kind: atomBytesEq, text: true, k: k}}
+				if !p.bind(r, leaf.dw) || !inlineTextRegion(r, leaf.dw) {
+					t.Error("valid text declined")
+					return
+				}
+				var match byteTestResult
+				if dict {
+					match = p.dict[r.codes[1]]
+				} else {
+					match = p.at(r, 1)
+				}
+				if match.yes != (i%2 == 0) {
+					t.Error("predicate reused another reader's matches")
+				}
+			})
+		}
+		wg.Wait()
+		if r.textState != textInlineValid || load().regions[0].textState != textUnchecked {
+			t.Fatal("text validation must belong to one resident region")
+		}
+	}
+
+	// Joining these payloads would yield valid UTF-8. Neither value is valid.
+	r := paxRegion{textState: textUnchecked, ends: []byte{0, 2, 0, 4}, body: []byte{tagInlineBare, 0xc3, tagInlineBare, 0xa9}}
+	raw := leafBytes{atom: &spanAtom{kind: atomBytesEq}}
+	if !raw.bind(&r, 2) || r.textState != textUnchecked || inlineTextRegion(&r, 2) || r.textState != textNeedsRecords {
+		t.Fatal("text validity must be checked per value, independently of raw bytes")
+	}
+	if inlineTextRegion(&r, 2) || !raw.bind(&r, 2) {
+		t.Fatal("only text readers should decline malformed UTF-8")
+	}
+}
 
 func TestLeafTextBinding(t *testing.T) {
 	types := []colType{{Scalar: scalarText}, {Scalar: scalarInt32}}

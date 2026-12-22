@@ -253,7 +253,19 @@ func TestLazyUntouchedCorruptInlineBodyDefersError(t *testing.T) {
 	if rows := queryRows(t, db, "SELECT body FROM t WHERE id = 2"); rows[0][0].String() != "clean" {
 		t.Fatal("the clean row's body must resolve")
 	}
-	for _, sql := range []string{"SELECT body FROM t WHERE id = 1", "SELECT * FROM t ORDER BY id"} {
+	if rows := queryRows(t, db, "SELECT count(*) FROM t WHERE body IS NULL"); rows[0][0].String() != "0" {
+		t.Fatal("NULL test must not inspect the text payload")
+	}
+	const skipped = "SELECT count(*) FROM t WHERE n = 7 AND body = 'clean'"
+	if rows := queryRows(t, db, skipped); rows[0][0].String() != "1" {
+		t.Fatal("short-circuited comparison must skip the malformed value")
+	}
+	for _, sql := range []string{
+		"SELECT count(*) FROM t WHERE body = 'clean'",
+		"SELECT count(*) FROM t WHERE body || '' = body",
+		"SELECT min(body) FROM t",
+		"SELECT body FROM t WHERE id = 1", "SELECT * FROM t ORDER BY id",
+	} {
 		_, err := queryOutcome(db, sql, nil)
 		if err == nil {
 			t.Fatalf("touching the corrupted body must fail: %q", sql)
@@ -261,6 +273,9 @@ func TestLazyUntouchedCorruptInlineBodyDefersError(t *testing.T) {
 		if ee, ok := err.(*EngineError); !ok || ee.Code() != "XX001" {
 			t.Fatalf("%q: want XX001, got %v", sql, err)
 		}
+	}
+	if rows := queryRows(t, db, skipped); rows[0][0].String() != "1" {
+		t.Fatal("earlier errors must not defeat short circuiting")
 	}
 }
 

@@ -6044,7 +6044,10 @@ type paxRegion struct {
 	// [keyAt, keyAt+width) of key i, read from the key in place (fixedSlot). body and bitmap are nil
 	// (a key column is never NULL), and it contributes nothing to recordSize.
 	elided bool
-	keyAt  int
+	// Only immutable parsed variable regions cache inline UTF-8 validation.
+	// Access atomically after publication (leaf_text.go). Zero disables caching.
+	textState uint32
+	keyAt     int
 	// isFOR marks a base-plus-offsets region (leaf_narrow.go), read in place: value i is
 	// forBase + offset i, the offset forBW bytes (0, 1, 2 or 4) at forOff[i·forBW]. body is nil.
 	isFOR   bool
@@ -6336,7 +6339,7 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 					return nil, newError(DataCorrupted, "PAX leaf dictionary code out of range")
 				}
 			}
-			regions[c] = paxRegion{ends: payload[endsStart:blob], body: payload[blob : blob+int(vprev)], codes: codes, stored: end - start}
+			regions[c] = paxRegion{textState: textUnchecked, ends: payload[endsStart:blob], body: payload[blob : blob+int(vprev)], codes: codes, stored: end - start}
 			start = end
 			continue
 		}
@@ -6394,7 +6397,7 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 			if p > end || p+int(vprev) != end {
 				return nil, newError(DataCorrupted, "PAX leaf variable region extent mismatch")
 			}
-			regions[c] = paxRegion{ends: payload[endsStart:p], body: payload[p:end]}
+			regions[c] = paxRegion{textState: textUnchecked, ends: payload[endsStart:p], body: payload[p:end]}
 		}
 		start = end
 	}

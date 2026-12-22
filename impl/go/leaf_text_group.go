@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"hash/maphash"
 	"math/bits"
-	"unicode/utf8"
 )
 
 // Only scalar text has both the text carrier and exact byte equality.
@@ -30,28 +29,6 @@ type textGroups struct {
 type textOrdinal struct {
 	id   int // ordinal + 1, zero means unseen
 	size int
-}
-
-// Every row owes storage units, even one rejected by WHERE. Leave
-// compressed or external keys to the record callback.
-func inlineTextRegion(r *paxRegion, dw int) bool {
-	if r.lazy != nil || r.width != 0 {
-		return false
-	}
-
-	n := len(r.ends) / dw
-	lo := uint32(0)
-	for i := range n {
-		hi := paxDirEnd(r.ends, i, dw)
-		if lo != hi {
-			payload, ok := inlineStringPayload(r.body[lo:hi])
-			if !ok || !utf8.Valid(payload) {
-				return false
-			}
-		}
-		lo = hi
-	}
-	return true
 }
 
 func (t *textGroups) bind(r *paxRegion, dw int) bool {

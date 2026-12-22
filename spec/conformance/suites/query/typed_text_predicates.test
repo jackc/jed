@@ -67,3 +67,20 @@ WITH c AS MATERIALIZED (SELECT id,a,b,'東京東京東京東京東京東京'||id
 ----
 768
 392960
+
+# Reuse the same text as predicate and extrema input with different bounds.
+# cost: 7536
+query ITT nosort
+SELECT count(*),min(a),max(a) FROM words WHERE a >= '東京'
+----
+512
+東京東京東京東京東京東京東京東京東京
+🦊🦊
+
+# cost: 4608
+query ITT nosort
+SELECT count(*),min(a),max(a) FROM words WHERE a > '東京駅'
+----
+256
+🍎🍎
+🦊🦊

@@ -599,6 +599,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     let packed aggregates keep their typed filters when reducing a key.
     [Computed text scratch](spec/design/go-typed-execution.md#reusing-computed-text-scratch)
     reuses bounded storage across input windows.
+    [Packed text validation](spec/design/go-typed-execution.md#sharing-packed-text-validation)
+    is shared by typed readers of an immutable resident column.
 
 ---
 
