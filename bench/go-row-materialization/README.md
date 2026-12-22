@@ -21,6 +21,11 @@ avoid batch setup for point lookups in archived builds. Its
 [reproduction steps](results/2026-12-20/postjoin/report.md#reproduction)
 cover the four `review-joins` modes.
 
+The [session review](results/2026-12-21/session/report.md) compares
+52 cases before SIMD, after fixed-decimal joins and after packed text
+validation. It measures the effect of enabling cost and query memory
+limits separately, and includes longer repeats of ten controls.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached
