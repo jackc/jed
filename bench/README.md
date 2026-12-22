@@ -63,6 +63,8 @@ The [fixed decimal results](typed-execution/results/2026-12-22-decimal/report.md
 measure exact arithmetic projections feeding grouped SUM and AVG.
 The [group output results](typed-execution/results/2026-12-22-group-output/report.md)
 measure ordering those groups by position and returning the LIMIT window.
+The [HAVING results](typed-execution/results/2026-12-22-having/report.md)
+measure filtering finalized groups and computing integer, decimal and text sort keys.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
