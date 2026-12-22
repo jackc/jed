@@ -69,6 +69,8 @@ The [direct scan results](typed-execution/results/2026-12-22-direct-groups/repor
 measure that same output path over resident base-table groups.
 The [direct accumulation results](typed-execution/results/2026-12-22-direct-fold/report.md)
 measure native grouping over full scans and primary-key ranges.
+The [shared decimal results](typed-execution/results/2026-12-22-shared-decimal/report.md)
+compare repeated arithmetic with a single projected product.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
@@ -78,7 +80,7 @@ command as `$run` below.
 mise run bench:typed-executor --check
 mise run bench:typed-executor
 mise run bench:typed-executor --trace "$run"
-mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-direct-fold/before
+mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-shared-decimal/before
 ```
 
 The Go setup worker creates one file from four existing 100,000-row
@@ -123,3 +125,8 @@ pushes respectively. A dash marks a counter without a probe. Session
 cost deltas must match across cores and equal cursor costs. Traces
 exclude open and preparation. They measure specific operations, so zero
 packed rows can still include individual cell reads and result construction.
+For Rust and TypeScript, `decimal_ops` counts physical binary arithmetic
+evaluations including NULL propagation. `total_adds` counts non-NULL
+updates to exact totals. The repeated product must execute once per row,
+and the nested expression once per operator per row, even when three
+different aliases feed AVG, COUNT and SUM.
