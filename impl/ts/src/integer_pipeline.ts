@@ -9,7 +9,7 @@ import { inRange, isInteger, maxOf, minOf } from "./types.ts";
 
 export const INTEGER_BATCH = 256;
 export const NULL_INTEGER = Number.POSITIVE_INFINITY;
-export type IntegerReader = (node: PNode, i: number) => number;
+export type IntegerReader = (node: PNode | null, i: number) => number;
 
 // Match numSlot's convention. NaN declines a batch before any state changes.
 // A decoded or elided column can still be read without constructing a row.
@@ -26,15 +26,15 @@ export function integerReader(
   const c = expr.index;
   if (slots) {
     const col = slots[c];
-    return col ? (_, i) => col[i]! : null;
+    return col ? (_, i) => slots[c]![i]! : null;
   }
   const t = types[c];
   if (t?.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
   return (node, i) => {
-    const slot = colNumSlot(node, i, c);
+    const slot = colNumSlot(node!, i, c);
     if (!Number.isNaN(slot))
       return slot === NULL_INTEGER || Number.isSafeInteger(slot) ? slot : Number.NaN;
-    const v = colAtNow(node, i, c);
+    const v = colAtNow(node!, i, c);
     if (v?.kind === "null") return NULL_INTEGER;
     if (v?.kind !== "int") return Number.NaN;
     const n = Number(v.int);
@@ -43,12 +43,12 @@ export function integerReader(
 }
 
 export function integerPredicate(expr: RExpr) {
-  if (
-    expr.kind !== "compare" ||
-    expr.collation !== null ||
-    expr.lhs.kind !== "column" ||
-    expr.rhs.kind !== "constInt"
-  )
+  const cmp = integerComparison(expr);
+  return cmp?.lhs.kind === "column" ? { ...cmp, lhs: cmp.lhs } : null;
+}
+
+export function integerComparison(expr: RExpr) {
+  if (expr.kind !== "compare" || expr.collation !== null || expr.rhs.kind !== "constInt")
     return null;
   const k = Number(expr.rhs.value);
   if (!Number.isSafeInteger(k)) return null;
@@ -80,7 +80,12 @@ export function integerProjection(expr: RExpr, types: ColType[], slots?: Float64
   const op = arith?.op;
   if (
     arith &&
-    (arith.kreg || !isInteger(arith.result) || (op !== "mul" && op !== "add" && op !== "sub"))
+    (arith.kreg ||
+      !isInteger(arith.result) ||
+      (op !== "mul" &&
+        op !== "add" &&
+        op !== "sub" &&
+        !(op === "mod" && arith.rhs.kind === "constInt" && arith.rhs.value > 0n)))
   )
     return null;
   const left = integerReader(arith?.lhs ?? expr, types, slots);
@@ -89,12 +94,12 @@ export function integerProjection(expr: RExpr, types: ColType[], slots?: Float64
   const min = arith ? Number(minOf(arith.result)) : 0;
   const max = arith ? Number(maxOf(arith.result)) : 0;
   if (!right) return { read: left, cost: 0n };
-  const read = (node: PNode, i: number) => {
+  const read = (node: PNode | null, i: number) => {
     const x = left(node, i);
     if (x === NULL_INTEGER) return NULL_INTEGER;
     const y = right(node, i);
     if (y === NULL_INTEGER) return NULL_INTEGER;
-    const v = op === "mul" ? x * y : op === "add" ? x + y : x - y;
+    const v = op === "mul" ? x * y : op === "add" ? x + y : op === "mod" ? x % y : x - y;
     return Number.isSafeInteger(v) && v >= min && v <= max ? v : Number.NaN;
   };
   return { read, cost: operatorCost(arith!.op) };

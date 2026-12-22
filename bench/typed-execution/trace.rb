@@ -25,9 +25,20 @@ module TypedTrace
         abort "#{lang} #{name}: expected one producer and #{readers} full scans" unless
           Integer(counts.fetch("owned_rows")) == n && Integer(counts.fetch("reader_rows")) == n * readers
       end
-      chained = results.fetch("full_scan_chainpipe_materialized")
-      abort "#{lang}: expected a typed limited producer" unless Integer(chained.fetch("packed_rows")).zero? &&
-        (lang == "go" || Integer(chained.fetch("owned_rows")) == 38_000)
+      { "full_scan_relation_chain" => [100_000, 0], "full_scan_chainpipe_group" => [83_986, 192],
+        "full_scan_chainpipe_materialized" => [38_000, 192] }.each do |name, (n, pushes)|
+        counts = results.fetch(name)
+        abort "#{lang} #{name}: unexpected conversion #{counts}" unless
+          Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")) == pushes
+        if name == "full_scan_chainpipe_materialized"
+          next if lang == "go"
+          abort "#{lang} #{name}: expected one producer and reader" unless
+            Integer(counts.fetch("owned_rows")) == n && Integer(counts.fetch("reader_rows")) == n
+        else
+          abort "#{lang} #{name}: expected #{n} typed inputs" unless
+            Integer(counts.fetch("pipeline_batch_rows")) == n
+        end
+      end
     end
     checks.each do |name, stats|
       deltas = traces.values.map { |t| Integer(t.fetch(name).fetch("session_delta")) }.uniq
@@ -90,6 +101,11 @@ module TypedTrace
     insert("impl/rust/src/spillhost.rs", /fn create\(&self, kind: SpillKind\).* \{/, increment[2])
     insert("impl/rust/src/executor/pipeline.rs", /meter\.charge\(total\);/,
            "#{increment[3]} crate::AUDIT[4].fetch_add(scanned as u64, std::sync::atomic::Ordering::Relaxed);")
+    chain = "impl/rust/src/executor/pipeline/chain.rs"
+    insert(chain, /meter\.charge\(pending\);(?=\n        Ok\(!fold.done\))/,
+           "#{increment[3]} crate::AUDIT[4].fetch_add(scanned as u64, std::sync::atomic::Ordering::Relaxed);")
+    insert(chain, /meter\.charge\(scan\);/,
+           "crate::AUDIT[6].fetch_add(data.len as u64, std::sync::atomic::Ordering::Relaxed);")
     owned = "impl/rust/src/executor/pipeline/owned.rs"
     insert(owned, /meter\.release_query\(held .*;/,
            "crate::AUDIT[5].fetch_add(data.len as u64, std::sync::atomic::Ordering::Relaxed);")
@@ -107,6 +123,8 @@ module TypedTrace
     insert("impl/ts/src/spillfile.ts", /(?:createScratch\(\)|writeRun\(bytes: Uint8Array\)): .* \{/, "globalThis.audit[2]++;", count: 2)
     insert("impl/ts/src/integer_pipeline.ts", /meter\.charge\(total\);/,
            "globalThis.audit[3]++; globalThis.audit[4] += end - first;")
+    insert("impl/ts/src/integer_chain.ts", /meter\.charge\(pending\);/,
+           "if (data) globalThis.audit[6] += scanned; else { globalThis.audit[3]++; globalThis.audit[4] += scanned; }")
     owned = "impl/ts/src/integer_cte.ts"
     insert(owned, /meter\.releaseQuery\(held .*;/, "globalThis.audit[5] += data.length;")
     insert(owned, /meter\.releaseQuery\(filtered\);/, "globalThis.audit[6] += data.length;")

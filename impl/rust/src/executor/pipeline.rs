@@ -1,6 +1,7 @@
 //! Pull a chain of inline SELECTs into a window or aggregate (cost.md §3).
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
+mod chain;
 mod owned;
 pub(crate) use owned::CteBuffer;
 const INTEGER_BATCH: usize = 256;
@@ -294,6 +295,16 @@ impl Pipeline {
         meter: &mut Meter,
     ) -> Result<Emitter> {
         let inputs = producers(plan);
+        if (inputs.len() > 1
+            || !plan.group_keys.is_empty()
+            || plan
+                .agg_specs
+                .iter()
+                .any(|s| matches!(s.plan, AggPlan::Min | AggPlan::Max)))
+            && let Some(em) = outline(|| chain::inline(plan, &inputs, env, meter))?
+        {
+            return Ok(em);
+        }
         if !plan.group_keys.is_empty() {
             let mut table = super::exec_scan::GroupTable::new(env.exec, plan, meter);
             let filter = plan.post_join_filter();
@@ -443,6 +454,13 @@ struct IntegerPredicate {
 
 impl IntegerPredicate {
     fn bind(expr: &RExpr) -> Option<(usize, Self)> {
+        let (RExpr::Column(c), test) = Self::comparison(expr)? else {
+            return None;
+        };
+        Some((*c, test))
+    }
+
+    fn comparison(expr: &RExpr) -> Option<(&RExpr, Self)> {
         let RExpr::Compare {
             op,
             lhs,
@@ -453,10 +471,10 @@ impl IntegerPredicate {
         else {
             return None;
         };
-        let (RExpr::Column(c), RExpr::ConstInt(n)) = (&**lhs, &**rhs) else {
+        let RExpr::ConstInt(n) = &**rhs else {
             return None;
         };
-        Some((*c, Self { op: *op, rhs: *n }))
+        Some((lhs, Self { op: *op, rhs: *n }))
     }
 
     fn passes(&self, x: Option<i64>) -> bool {
@@ -490,7 +508,8 @@ impl IntegerProjection {
                 result,
                 kreg: None,
             } if result.is_integer()
-                && matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul) =>
+                && (matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
+                    || matches!((op, &**rhs), (ArithOp::Mod, RExpr::ConstInt(n)) if *n > 0)) =>
             {
                 Some(Self {
                     left: IntegerInput::bind(lhs, types)?,
@@ -529,6 +548,7 @@ impl IntegerProjection {
             ArithOp::Add => x.checked_add(y),
             ArithOp::Sub => x.checked_sub(y),
             ArithOp::Mul => x.checked_mul(y),
+            ArithOp::Mod => x.checked_rem(y),
             _ => unreachable!(),
         };
         z.filter(|&n| ty.in_range(n)).map(Some).ok_or(())
@@ -663,4 +683,14 @@ impl Pipeline {
             Ok(true)
         })
     }
+}
+
+fn integer_types(plan: &SelectPlan) -> Option<Vec<ColType>> {
+    plan.column_types
+        .iter()
+        .map(|t| match t {
+            ResolvedType::Int(t) => Some(ColType::Scalar(*t)),
+            _ => None,
+        })
+        .collect()
 }

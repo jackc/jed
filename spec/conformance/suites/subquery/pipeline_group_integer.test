@@ -1,0 +1,127 @@
+# One nullable integer key through chained projections and a reader fence.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.aggregates, query.group_by, query.having, expr.arithmetic, types.i32, resource.cost_metering, resource.cost_limit, resource.query_memory, error.overflow_trap
+
+statement ok
+CREATE TABLE ig (id i32 PRIMARY KEY, k i32, x i32)
+
+statement ok
+INSERT INTO ig VALUES (1,9,100),(2,-4,5),(3,NULL,NULL),(4,4,7),(5,-7,-3),(6,8,NULL),(7,NULL,10),(8,8,100),(9,0,0),(10,4,2147483647)
+
+# The sixth match exhausts b before a would overflow. NULL is a key,
+# and the group with only NULL operands still contributes one star.
+# max_query_memory_bytes: 4096
+# max_cost: 100
+# cost: 99
+query IIIIII nosort
+WITH a AS (SELECT id,k,x*2 AS v FROM ig ORDER BY id LIMIT 9 OFFSET 1), b AS (SELECT k%3 AS g,v+1 AS w FROM a WHERE id%4<>0 LIMIT 6) SELECT g,count(*),count(z),sum(z),min(z),max(z) FROM (SELECT g,w*2 AS z FROM b OFFSET 1) c GROUP BY g ORDER BY g
+----
+-1
+1
+1
+-10
+-10
+-10
+0
+1
+1
+2
+2
+2
+2
+1
+0
+NULL
+NULL
+NULL
+NULL
+2
+1
+42
+42
+42
+
+# The owned reader scans all six rows. Its projection has its own window.
+# max_query_memory_bytes: 4096
+# max_cost: 106
+# cost: 105
+query IIIIII nosort
+WITH a AS (SELECT id,k,x*2 AS v FROM ig ORDER BY id LIMIT 9 OFFSET 1), b AS MATERIALIZED (SELECT k%3 AS g,v+1 AS w FROM a WHERE id%4<>0 LIMIT 6) SELECT g,count(*),count(z),sum(z),min(z),max(z) FROM (SELECT g,w*2 AS z FROM b OFFSET 1) c GROUP BY g ORDER BY g
+----
+-1
+1
+1
+-10
+-10
+-10
+0
+1
+1
+2
+2
+2
+2
+1
+0
+NULL
+NULL
+NULL
+NULL
+2
+1
+42
+42
+42
+
+# Direct grouped reader, multiple operands and post-fold filtering.
+# max_query_memory_bytes: 4096
+query IIIII nosort
+WITH b AS MATERIALIZED (SELECT k%3 AS g,x FROM ig WHERE id<10) SELECT g,count(x),sum(x),min(g),max(x) FROM b GROUP BY g HAVING count(*)>1 ORDER BY g
+----
+-1
+2
+2
+-1
+5
+0
+2
+100
+0
+100
+2
+1
+100
+2
+100
+NULL
+1
+10
+NULL
+10
+
+# A late producer overflow discards tentative groups and replays in order.
+statement error 22003
+SELECT g,sum(z) FROM (SELECT k%3 AS g,v+1 AS z FROM (SELECT id,k,x*2 AS v FROM ig) a WHERE v>0) b GROUP BY g
+
+# No keys on empty input, one implicit state for a whole-table fold.
+query II nosort
+SELECT g,count(*) FROM (SELECT k AS g,v+1 AS z FROM (SELECT k,x AS v FROM ig) a WHERE v< -100) b GROUP BY g
+----
+
+query IIIII nosort
+SELECT count(*),count(z),sum(z),min(z),max(z) FROM (SELECT v+1 AS z FROM (SELECT x AS v FROM ig) a WHERE v< -100) b
+----
+0
+0
+NULL
+NULL
+NULL
+
+# Refusing a batch must leave the exact ordered cost and memory errors.
+# max_cost: 30
+statement error 54P01
+WITH a AS (SELECT id,k,x*2 AS v FROM ig ORDER BY id LIMIT 9 OFFSET 1), b AS (SELECT k%3 AS g,v+1 AS w FROM a WHERE id%4<>0 LIMIT 6) SELECT g,count(*),count(z),sum(z),min(z),max(z) FROM (SELECT g,w*2 AS z FROM b OFFSET 1) c GROUP BY g ORDER BY g
+
+# The 576-byte CTE fits, but its reader needs another 576 bytes.
+# max_query_memory_bytes: 1151
+statement error 54P05
+WITH a AS (SELECT id,k,x*2 AS v FROM ig ORDER BY id LIMIT 9 OFFSET 1), b AS MATERIALIZED (SELECT k%3 AS g,v+1 AS w FROM a WHERE id%4<>0 LIMIT 6) SELECT g,count(*),count(z),sum(z),min(z),max(z) FROM (SELECT g,w*2 AS z FROM b OFFSET 1) c GROUP BY g ORDER BY g

@@ -7443,6 +7443,23 @@ def gen_leaf_pipeline_group(seed)
     q(out, types, "WITH d AS (#{body}) #{fold} FROM d WHERE #{test} #{tail}", expected)
     q(out, types, "WITH d AS MATERIALIZED (#{body}) #{fold} FROM d WHERE CASE WHEN #{test} THEN TRUE ELSE FALSE END #{tail}", expected)
   end
+  # Preserve a nullable key and operand across two windows. The CASE
+  # predicate forces the ordered evaluator, including after a spill.
+  a = "SELECT id,k,v*5 AS w FROM t ORDER BY id LIMIT 1030 OFFSET 11"
+  fold = "SELECT g,count(*),count(z),sum(z),min(z),max(z)"
+  selected = rows.drop(11).take(1030).reject { |id,| (id % 3).zero? }.drop(19).take(621)
+  groups = selected.group_by { |_, k,| k&.remainder(47) }
+  expected = groups.sort_by { |key,| key || 100 }.flat_map do |key, group|
+    values = group.filter_map { |_, _, _, v| v && v * 10 }
+    [key, group.size, values.size, values.empty? ? nil : values.sum, *values.minmax].map(&str)
+  end
+  test = "id%3<>0"
+  control = "CASE WHEN #{test} THEN TRUE ELSE FALSE END"
+  [["", test], ["MATERIALIZED ", test], ["MATERIALIZED ", control]].each do |fence, pred|
+    body = "SELECT k%47 AS g,w*2 AS z FROM a WHERE #{pred} LIMIT 621 OFFSET 19"
+    prefix = "WITH base AS (#{a}), a AS #{fence}(SELECT id,k,w FROM base LIMIT 1030)"
+    q(out, "IIIIII", "#{prefix} #{fold} FROM (#{body}) b GROUP BY g ORDER BY g", expected)
+  end
   out.join("\n") + "\n"
 end
 

@@ -90,7 +90,11 @@ pipeline boundary. The derived, inline and empty cases must consume all
 100,000 inputs in batches with zero packed row reconstructions. For the
 materialized and shared CTEs the trace also checks that spool pushes
 stay bounded by the number of readers. Rust and TypeScript count the
-rows stored in typed CTE blocks and read from them. A dash marks a
+rows stored in typed CTE blocks and read from them. The integer chain
+checks require zero packed row reconstructions, 83,986 inputs for the
+limited inline grouping and exactly 192 final spool pushes for both
+grouped cases. The materialized variant checks that one typed reader
+consumes all 38,000 retained rows in Rust and TypeScript. A dash marks a
 counter without a probe. Session cost deltas must match across cores
 and equal the cursor costs for these queries. Traces
 exclude open and preparation. They measure specific operations, so zero

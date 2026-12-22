@@ -642,6 +642,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] [Owned integer CTE blocks](spec/design/go-typed-execution.md#owned-integer-ctes-in-rust-and-typescript)
     in Rust and TypeScript with independent aggregate readers, mixed row
     consumers, limited inline producers and bounded-spill handoff.
+  - [x] [Integer chains and grouping](spec/design/go-typed-execution.md#integer-chains-and-grouping-in-rust-and-typescript)
+    in Rust and TypeScript. Fuse COUNT, SUM, MIN and MAX over inline
+    projections and owned CTE inputs with cost and memory limits.
 
 ---
 

@@ -295,6 +295,7 @@ import {
 import { type Collation, serializeTable, sortKey as collationSortKey } from "./collation.ts";
 import { Environment } from "./environment.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerRowsSteps } from "./integer_cte.ts";
+import { integerChainSteps, integerGroupRow, type IntegerSource } from "./integer_chain.ts";
 import { bindIntegerFold, INTEGER_BATCH } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -35835,6 +35836,68 @@ export class Engine {
     return rows;
   }
 
+  private *integerChainAggregateSteps(
+    plan: SelectPlan, chain: PipelineChain | null, env: EvalEnv, meter: Meter,
+  ): Steps<Emitter | null> {
+    if (plan.groupKeys.length > 1 || plan.groupExprs.length || this.explainActualProfile !== null)
+      return null;
+    const grouped = plan.groupKeys.length === 1;
+    let source: IntegerSource;
+    let producers: SelectPlan[];
+    if (chain) {
+      const scan = chain.scan;
+      if (scan.phys.pkReverse || scan.phys.relBounds[0] !== null ||
+          (!grouped && !chain.stages.length &&
+            !plan.aggSpecs.some(s => s.plan === "min" || s.plan === "max"))) return null;
+      const base = scan.rels[0]!;
+      source = { store: this.relationSnap(base.db, base.tableName).store(base.tableName) };
+      producers = [scan, ...chain.stages.map(s => s.plan)];
+    } else {
+      const edge = plan.rels[0]!;
+      const stage = edge.derived ? pipelineChild(plan, env.ctes) : null;
+      if (edge.derived && (!stage || stage.order.length || pushedFilter(stage, 0).local !== null))
+        return null;
+      const ci = (stage ?? plan).rels[0]!.cte;
+      if (ci === undefined) return null;
+      const data = env.ctes.buffers[ci]!;
+      const set = plan.groupSets[0];
+      if (Array.isArray(data) || !pipelineBlock(plan) || pushedFilter(plan, 0).local !== null ||
+          !grouped || !set || plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
+          set.keyCols.length !== 1 || set.keyCols[0] !== plan.groupKeys[0] ||
+          set.slotSrc.length !== 1 || set.slotSrc[0] !== 0 ||
+          !plan.aggSpecs.length || !plan.aggSpecs.every(vectorizedSpecEligible)) return null;
+      producers = stage ? [stage] : [];
+      source = { data };
+    }
+    const work = grouped && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
+    let entry = MEMORY_ENTRY + plan.groupKeys.length * MEMORY_VALUE;
+    if (work) entry += packedStateBytes(plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone)));
+    const mark = meter.mark();
+    const groups = yield* integerChainSteps(plan, producers, source, entry, work, meter);
+    if (!groups) {
+      meter.rewind(mark);
+      return null;
+    }
+    const rows: Row[] = [];
+    const out = work ? new RowSpool(work, this.spillSink!, meter.stateCharge()) : null;
+    try {
+      for (const [key, state] of groups) {
+        if (shouldCooperate()) yield COOPERATE;
+        const row = integerGroupRow(grouped, key, state);
+        if (out) out.push(row);
+        else {
+          meter.admitRow(row);
+          rows.push(row);
+        }
+      }
+    } catch (error) {
+      out?.close();
+      throw error;
+    }
+    if (out) return yield* this.laneSpoolEmitterSteps(plan, out, [out], env, meter);
+    return yield* this.orderAggregateRowsSteps(plan, rows, env, meter);
+  }
+
   private *integerCteAggregateSteps(plan: SelectPlan, env: EvalEnv, meter: Meter): Steps<Emitter | null> {
     const ci = plan.rels[0]?.cte;
     if (ci === undefined || plan.rels.length !== 1) return null;
@@ -35883,11 +35946,16 @@ export class Engine {
     // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
     // over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
     const fast = !whereContradiction(plan);
-    if (fast && plan.isAgg && plan.rels[0]?.cte !== undefined) {
+    if (fast && plan.isAgg && !plan.groupKeys.length && plan.rels[0]?.cte !== undefined) {
       const typed = yield* this.integerCteAggregateSteps(plan, env, meter);
       if (typed) return typed;
     }
     const chain = pipelineChain(plan, env);
+    if (fast && plan.isAgg && plan.rels.length === 1 && (chain || (plan.groupKeys.length &&
+        (plan.rels[0]!.derived || plan.rels[0]!.cte !== undefined)))) {
+      const typed = yield* this.integerChainAggregateSteps(plan, chain, env, meter);
+      if (typed) return typed;
+    }
     if (chain !== null) {
       if (plan.isAgg) return yield* this.aggregatePipelineSteps(plan, chain, env, meter, params);
       const pipeline = this.pipelineRows(plan, chain, env, meter, params);

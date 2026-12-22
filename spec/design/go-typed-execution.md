@@ -5083,3 +5083,28 @@ including projected columns the consumer discards. Stop inside the leaf
 as soon as either limit is satisfied. Only the final CTE rows stay charged.
 Decline before opening the scan for zero limits so the ordinary pull
 retains the two different setup rules.
+
+### Integer chains and grouping in Rust and TypeScript
+
+Carry nullable integer slots across successive projections. Each stage
+owns its predicate and window counters. Evaluate all demanded columns
+before testing the next stage, including columns dropped later. Stop at
+the first exhausted inline window even inside a leaf. A materialized
+reference still scans its full buffer. A projection over that reference
+keeps its eager filter and result lifetimes.
+
+For one integer key (including NULL), locate the group once per surviving
+row and update COUNT, SUM of narrow integers, MIN and MAX together in
+input order. Keep creation order separately from lookup. Whole-table
+folds start with one empty group. Box only the final synthetic rows and
+use ordinary HAVING, ordering and emission.
+
+Use [the existing charges](memory.md). For a
+resident materialized reader the sizes of all overlapping phases grow
+monotonically with the counts of accepted rows and groups. Reserve the
+largest phase reached so far, including the key spool and output overlap
+on a bounded host. For an inline fold reserve only the group state during
+accumulation. Keep speculation to pure fixed-cost expressions, check
+headroom in bounded batches and restore the attempted fold before ordinary
+execution on a trap, representation miss, ceiling or spill. Never rebuild
+the materialized producer. EXPLAIN ANALYZE keeps its existing attribution.

@@ -12,9 +12,10 @@ pub(crate) enum CteBuffer {
 type Block = Vec<Vec<Option<i64>>>;
 
 pub(crate) struct IntegerBlocks {
-    blocks: Vec<Block>,
-    len: usize,
-    row_bytes: i64,
+    pub(super) blocks: Vec<Block>,
+    pub(super) len: usize,
+    pub(super) row_bytes: i64,
+    pub(super) types: Vec<ColType>,
 }
 
 impl CteBuffer {
@@ -183,15 +184,7 @@ impl Engine {
                 };
                 test = Some(t);
             }
-            let Some(types) = plan
-                .column_types
-                .iter()
-                .map(|t| match t {
-                    ResolvedType::Int(t) => Some(ColType::Scalar(*t)),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-            else {
+            let Some(types) = integer_types(plan) else {
                 return Ok(None);
             };
             let Some(bound) = s
@@ -213,7 +206,11 @@ impl Engine {
         };
         let project = project + test.as_ref().map_or(0, |(_, f)| f.cost());
         let row_bytes = MEMORY_ROW + MEMORY_VALUE * writers.len() as i64;
+        let Some(types) = integer_types(sink.unwrap_or(plan)) else {
+            return Ok(None);
+        };
         let mut data = IntegerBlocks {
+            types,
             blocks: Vec::new(),
             len: 0,
             row_bytes,
@@ -328,12 +325,14 @@ impl Engine {
         let [rel] = plan.rels.as_slice() else {
             return Ok(None);
         };
+        if !plan.group_keys.is_empty() {
+            return chain::materialized(plan, env, meter);
+        }
         let Some(ci) = rel.cte else { return Ok(None) };
         let CteBuffer::Integers(data) = env.ctes.buffers[ci] else {
             return Ok(None);
         };
         if !simple(plan)
-            || !plan.group_keys.is_empty()
             || !plan.group_exprs.is_empty()
             || plan.group_sets.len() != 1
             || !plan.grouping_specs.is_empty()
