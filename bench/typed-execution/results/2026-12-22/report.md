@@ -69,11 +69,36 @@ returned cost again. See [Rust](../../../../impl/rust/src/executor/exec_scan.rs#
 [TypeScript](../../../../impl/ts/src/executor.ts#L32958) and
 [Go](../../../../impl/go/typed_relation.go#L541).
 
-Check this against [session §5.4](../../../../spec/design/session.md#54-session-lifetime-cost-budget)
-with a shared test and thresholds around both totals before changing
-these paths. The benchmark uses a positive statement limit and query-memory
-limit. The cumulative session meter is observed with its default unlimited
-budget. No accounting behavior changed in this baseline.
+### Resolution in `f36d9d8e6`
+
+The [shared budget schedule](../../../../spec/conformance/suites/session/lifetime_nested.test)
+reproduced the duplicate charge on a six-unit statement. The parent now
+includes already metered child work in its own cost without charging the
+session again. All three cores now report **700,700** on both meters.
+Those three session deltas are the only changed fields in the 51 trace
+records. The checked-in trace preserves the original readings.
+
+All 21 CI steps passed. The [five-round rerun](accounting.tsv) matched
+all answers, cursor costs and charged peaks. With the same plan, CPU and
+toolchains, `mise run bench:diff` put 49 of 51 timings within 5% of
+baseline. On the materialized grouping case Rust moved from 25.49 to
+25.44 ms and Go from 2.20 to 2.18 ms. The two larger changes were both
+in TypeScript.
+
+| TypeScript case | Full suite change | Paired before | Paired after | Change |
+|---|---:|---:|---:|---:|
+| `owned` | −9.3% | 106.11 ms | 105.61 ms | −0.5% |
+| `full_scan_chainpipe_materialized` | +6.3% | 165.85 ms | 168.47 ms | +1.6% |
+
+The [paired check](accounting-pairs.json) ran those two cases in table
+order on CPU 2 against one fixture. Each array contains eight process
+means in ns, one per pair. Each process used ten warmups and fifteen
+timed drains per case. The baseline core (`50dc2a314`) ran first in
+odd pairs, the corrected core first in even pairs. Both used the same
+Node worker and checked answers, costs and peaks against the original
+baseline. Compare medians within this check because the shorter case
+list changes the JavaScript warmup history. Neither initial difference
+reproduced above 5%.
 
 ## Reproduction and scope
 
