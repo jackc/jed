@@ -27,11 +27,11 @@
     {"name": "full_scan_chainpipe_materialized"},
     {"name": "full_scan_textmm_chain"},
     {"name": "control_totals_pipeline"},
-    {"name": "mixed_top_k", "rows": 10,
+    {"name": "mixed_top_k", "rows": 10, "warmup": 35, "iterations": 51,
      "sql": "WITH c AS MATERIALIZED (SELECT id,p FROM t ORDER BY id LIMIT 10000) SELECT id,p+1,abs(p) FROM c ORDER BY p,id LIMIT 10"},
-    {"name": "resident", "rows": 10,
+    {"name": "resident", "rows": 10, "warmup": 35, "iterations": 51,
      "sql": "SELECT id%521 AS k,count(*),sum(p) FROM t WHERE id<=10000 GROUP BY id%521 ORDER BY k LIMIT 10"},
-    {"name": "spill", "same_as": "resident", "work_mem": 16384},
+    {"name": "spill", "same_as": "resident", "work_mem": 16384, "warmup": 6, "iterations": 11},
     {"name": "control_ghaving_cte"},
     {"name": "decimal_rank", "rows": 10,
      "sql": "SELECT k,sum(p)::text FROM (SELECT k,price*v AS p FROM readings ORDER BY id) d GROUP BY k HAVING avg(p)>0 ORDER BY sum(p)+0.25 DESC,k LIMIT 10 OFFSET 3"},
@@ -53,7 +53,15 @@
     {"name": "decimal_few", "rows": 10,
      "sql": "SELECT k%16,sum(price*v)::text,avg(price*v)::text FROM readings GROUP BY k%16 ORDER BY 1 LIMIT 10"},
     {"name": "decimal_wide_slots", "rows": 10, "warmup": 12, "iterations": 31,
-     "sql": "SELECT id%37,sum(w)::text,avg(w)::text FROM amounts GROUP BY id%37 ORDER BY 1 LIMIT 10"}
+     "sql": "SELECT id%37,sum(w)::text,avg(w)::text FROM amounts GROUP BY id%37 ORDER BY 1 LIMIT 10"},
+    {"name": "groups_integer", "rows": 10,
+     "sql": "SELECT id%32769,count(*),count(p),sum(p),min(p),max(p) FROM t GROUP BY id%32769 ORDER BY 1 LIMIT 10"},
+    {"name": "groups_few", "rows": 10,
+     "sql": "SELECT id%16,count(*),count(p),sum(p),min(p),max(p) FROM t GROUP BY id%16 ORDER BY 1 LIMIT 10"},
+    {"name": "groups_text", "rows": 10,
+     "sql": "SELECT id%16384,count(status),min(status),max(status),sum(v) FROM shipments GROUP BY id%16384 ORDER BY 1 LIMIT 10"},
+    {"name": "groups_totals", "rows": 10,
+     "sql": "SELECT k,sum(price)::text,avg(price*v)::text,count(price),avg(price)::text,sum(price*v)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"}
   ],
   "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"], ["control_totals_expr", "control_totals_pipeline"], ["decimal_repeated", "decimal_aliases"]]
 }
