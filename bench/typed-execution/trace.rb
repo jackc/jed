@@ -9,6 +9,17 @@ module TypedTrace
     traces.each do |lang, results|
       files = ->(name) { Integer(results.fetch(name).fetch("scratch_files")) }
       abort "spill controls failed for #{lang}" unless files["spill"].positive? && files["resident"].zero?
+      unless lang == "go"
+        # One update per non-NULL price. The nested operands use two
+        # binary operations per row, including NULL propagation.
+        { "control_totals_pair" => 0, "control_totals_pipeline" => 100_000,
+          "control_totals_expr" => 100_000, "decimal_repeated" => 200_000,
+          "decimal_aliases" => 200_000 }.each do |name, ops|
+          counts = results.fetch(name)
+          abort "#{lang} #{name}: unexpected decimal work #{counts}" unless
+            Integer(counts.fetch("decimal_ops")) == ops && Integer(counts.fetch("total_adds")) == 94_737
+        end
+      end
       { "resident" => 10_000, "base_filtered" => 80_000, "control_ghaving_rank" => 100_000,
         "control_totals_pair" => 100_000, "control_totals_expr" => 100_000,
         "decimal_repeated" => 100_000, "decimal_aliases" => 100_000,

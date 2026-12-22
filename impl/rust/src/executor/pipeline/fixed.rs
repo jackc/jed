@@ -4,6 +4,7 @@ use super::chain::Source;
 use super::*;
 use crate::costs::MEMORY_DECIMAL_GROUP;
 use crate::decimal::Decimal;
+use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
 pub(super) struct Slot {
@@ -15,7 +16,23 @@ enum Op {
     Stored(usize, i16, i128),
     Integer(IntegerInput),
     Constant(i128),
-    Binary(ArithOp, Slot, Slot, i128, i128),
+    Binary(ArithOp, Slot, Slot, i128, i128, i64),
+}
+
+// Children are bound first, so their slot numbers identify the ordered
+// operands. A column ordinal is only meaningful within this stage.
+#[derive(PartialEq, Eq, Hash)]
+enum Key {
+    Column(usize),
+    Integer(i64),
+    Decimal(i128, u32),
+    Binary(ArithOp, usize, usize),
+}
+
+#[derive(Default)]
+pub(super) struct Bindings {
+    slots: HashMap<Key, Slot>,
+    pub base: i64,
 }
 
 #[derive(Default)]
@@ -34,7 +51,7 @@ fn work(d: u32) -> u32 {
 }
 
 impl Program {
-    pub fn bind(&mut self, expr: &RExpr, types: &[ColType]) -> Option<Slot> {
+    pub fn bind(&mut self, expr: &RExpr, types: &[ColType], stage: &mut Bindings) -> Option<Slot> {
         let (op, scale) = match expr {
             RExpr::Column(c) if self.columns.get(*c).is_some_and(Option::is_some) => {
                 return self.columns[*c];
@@ -55,8 +72,8 @@ impl Program {
                 result,
                 kreg: None,
             } if result.is_decimal() => {
-                let a = self.bind(lhs, types)?;
-                let b = self.bind(rhs, types)?;
+                let a = self.bind(lhs, types, stage)?;
+                let b = self.bind(rhs, types, stage)?;
                 let (s, x, y) = match op {
                     ArithOp::Add | ArithOp::Sub => {
                         let s = a.scale.max(b.scale);
@@ -69,17 +86,35 @@ impl Program {
                     ArithOp::Mul => (a.scale + b.scale, 1, 1),
                     _ => return None,
                 };
-                (Op::Binary(*op, a, b, x, y), s)
+                stage.base += operator_cost(op.op_name());
+                (Op::Binary(*op, a, b, x, y, COSTS.decimal_work), s)
             }
             _ => (Op::Integer(IntegerInput::bind(expr, types)?), 0),
         };
         if scale > 76 {
             return None;
         }
-        let index = self.ops.len();
+        let key = match op {
+            Op::Stored(c, ..) | Op::Integer(IntegerInput::Column(c, _)) => Key::Column(c),
+            Op::Integer(IntegerInput::Literal(n)) => Key::Integer(n),
+            Op::Constant(n) => Key::Decimal(n, scale),
+            Op::Binary(op, a, b, ..) => Key::Binary(op, a.index, b.index),
+        };
+        if let Some(&slot) = stage.slots.get(&key) {
+            // Each occurrence owes variable work for non-NULL inputs.
+            if let Op::Binary(.., unit) = &mut self.ops[slot.index] {
+                *unit += COSTS.decimal_work;
+            }
+            return Some(slot);
+        }
+        let slot = Slot {
+            index: self.ops.len(),
+            scale,
+        };
+        stage.slots.insert(key, slot);
         self.ops.push(op);
         self.values.push(None);
-        Some(Slot { index, scale })
+        Some(slot)
     }
 
     pub fn eval(
@@ -101,8 +136,7 @@ impl Program {
                 }
                 Op::Integer(input) => row.read(input).map(i128::from),
                 Op::Constant(n) => Some(n),
-                Op::Binary(op, a, b, fx, fy) => {
-                    *pending += operator_cost(op.op_name());
+                Op::Binary(op, a, b, fx, fy, unit) => {
                     let (Some(x), Some(y)) = (self.values[a.index], self.values[b.index]) else {
                         self.values[i] = None;
                         continue;
@@ -124,7 +158,7 @@ impl Program {
                             w,
                         )
                     };
-                    *pending += i64::from(w - 1) * COSTS.decimal_work;
+                    *pending += i64::from(w - 1) * unit;
                     Some(v.ok_or(())?)
                 }
             }

@@ -7535,6 +7535,16 @@ def gen_leaf_pipeline_group(seed)
   [test, control].each do |condition|
     q(out, "IDDI", "#{direct} WHERE #{range} AND #{condition} GROUP BY id%37 ORDER BY 1", expected)
   end
+  # AVG first, with COUNT between the two consumers of the same total.
+  # Adding and subtracting price preserves both product scale and NULLs.
+  # The last SUM shares only the inner product. The CASE control blocks
+  # typed evaluation and checks the same groups against the plain product.
+  nested = "price*qty+price-price"
+  repeated = expected.each_slice(4).flat_map { |key, sum, avg, n| [key, avg, n, sum, sum] }
+  [[test, nested], [control, "price*qty"]].each do |condition, expr|
+    sql = "SELECT id%37,avg(#{expr}),count(#{expr}),sum(#{expr}),sum(price*qty) FROM prices"
+    q(out, "IDIDD", "#{sql} WHERE #{range} AND #{condition} GROUP BY id%37 ORDER BY 1", repeated)
+  end
   [test, control].each do |condition|
     body = "SELECT id%37 AS k,price*qty AS x FROM prices WHERE #{condition} ORDER BY id DESC LIMIT 623 OFFSET 7"
     fold = "SELECT k,sum(x),avg(x),count(x) FROM (#{body}) d GROUP BY k"

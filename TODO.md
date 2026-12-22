@@ -658,6 +658,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     sharing the typed window across packed and in-memory base scans.
   - [x] [Native direct grouped folds in Rust and TypeScript](spec/design/go-typed-execution.md#native-direct-grouped-folds-in-rust-and-typescript)
     using the chain accumulators for integer keys over full and bounded scans.
+  - [x] [Share computed decimal operands in Rust and TypeScript](spec/design/go-typed-execution.md#shared-computed-decimal-operands-in-rust-and-typescript)
+    and reuse exact SUM and AVG totals while preserving each logical charge.
 
 ---
 

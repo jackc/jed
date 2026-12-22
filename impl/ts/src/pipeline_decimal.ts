@@ -55,6 +55,54 @@ function groups(d: number) {
   return Math.max(1, (d + 3) >> 2);
 }
 
+function column(
+  c: number,
+  types: ColType[],
+  ints: (Float64Array | undefined)[] | undefined,
+  prior: (DecimalSlot | undefined)[],
+  ops: DecimalOp[],
+): DecimalSlot | null {
+  if (ints) {
+    if (prior[c]) return prior[c];
+    const col = ints[c];
+    if (!col) return null;
+    const slot: DecimalSlot = { scale: 0, value: null };
+    ops.push((_, i) => {
+      const v = col[i]!;
+      slot.value = v === NULL_INTEGER ? null : BigInt(v);
+      return true;
+    });
+    return slot;
+  }
+  const t = types[c];
+  if (t?.kind !== "scalar" || t.host || (!t.fixedDec && !isInteger(t.scalar))) return null;
+  const scale = t.fixedDec?.scale ?? 0;
+  if (scale < -38 || scale > 76) return null;
+  const read = stored(c, scale, t.fixedDec?.width ?? 0);
+  const slot: DecimalSlot = { scale: Math.max(0, scale), value: null };
+  ops.push((node, i) => {
+    const v = read(node, i);
+    if (v === undefined) return false;
+    slot.value = v;
+    return true;
+  });
+  return slot;
+}
+
+// The IDs refer only to this stage. Children are bound on every visit so
+// nested operators also retain the cost of each logical occurrence.
+type Binding = { id: number; slot: DecimalSlot; unit: bigint };
+export class DecimalBindings {
+  slots = new Map<string, Binding>();
+  base = 0n;
+
+  intern(key: string, slot: DecimalSlot): Binding {
+    const binding = { id: this.slots.size, slot, unit: COSTS.decimalWork };
+    this.slots.set(key, binding);
+    return binding;
+  }
+}
+
 export function bindDecimal(
   expr: RExpr,
   types: ColType[],
@@ -62,50 +110,41 @@ export function bindDecimal(
   prior: (DecimalSlot | undefined)[],
   ops: DecimalOp[],
   work: BatchWork,
-): DecimalSlot | null {
-  if (expr.kind === "constInt") return { scale: 0, value: expr.value };
-  if (expr.kind === "constDecimal") {
-    const value = coefficient(expr.value);
-    return value === undefined || expr.value.scale > 76 ? null : { scale: expr.value.scale, value };
+  stage: DecimalBindings,
+): Binding | null {
+  if (expr.kind === "constInt" || expr.kind === "constDecimal") {
+    const scale = expr.kind === "constInt" ? 0 : expr.value.scale;
+    const value = expr.kind === "constInt" ? expr.value : coefficient(expr.value);
+    if (value === undefined || scale > 76) return null;
+    const key = `${expr.kind}:${scale}:${value}`;
+    return stage.slots.get(key) ?? stage.intern(key, { scale, value });
   }
   if (expr.kind === "column") {
-    const c = expr.index;
-    if (ints) {
-      if (prior[c]) return prior[c];
-      const col = ints[c];
-      if (!col) return null;
-      const slot: DecimalSlot = { scale: 0, value: null };
-      ops.push((_, i) => {
-        const v = col[i]!;
-        slot.value = v === NULL_INTEGER ? null : BigInt(v);
-        return true;
-      });
-      return slot;
-    }
-    const t = types[c];
-    if (t?.kind !== "scalar" || t.host || (!t.fixedDec && !isInteger(t.scalar))) return null;
-    const scale = t.fixedDec?.scale ?? 0;
-    if (scale < -38 || scale > 76) return null;
-    const read = stored(c, scale, t.fixedDec?.width ?? 0);
-    const slot: DecimalSlot = { scale: Math.max(0, scale), value: null };
-    ops.push((node, i) => {
-      const v = read(node, i);
-      if (v === undefined) return false;
-      slot.value = v;
-      return true;
-    });
-    return slot;
+    const key = `column:${expr.index}`;
+    const prev = stage.slots.get(key);
+    if (prev) return prev;
+    const slot = column(expr.index, types, ints, prior, ops);
+    return slot && stage.intern(key, slot);
   }
   if (expr.kind !== "arith" || expr.kreg || !isDecimal(expr.result)) return null;
   const op = expr.op;
   if (op !== "add" && op !== "sub" && op !== "mul") return null;
-  const a = bindDecimal(expr.lhs, types, ints, prior, ops, work);
-  const b = bindDecimal(expr.rhs, types, ints, prior, ops, work);
-  if (!a || !b) return null;
+  const left = bindDecimal(expr.lhs, types, ints, prior, ops, work, stage);
+  const right = bindDecimal(expr.rhs, types, ints, prior, ops, work, stage);
+  if (!left || !right) return null;
+  stage.base += operatorCost(op);
+  const key = `${op}:${left.id}:${right.id}`;
+  const prev = stage.slots.get(key);
+  if (prev) {
+    prev.unit += COSTS.decimalWork;
+    return prev;
+  }
+  const a = left.slot,
+    b = right.slot;
   const scale = op === "mul" ? a.scale + b.scale : Math.max(a.scale, b.scale);
   if (scale > 76) return null;
   const slot: DecimalSlot = { scale, value: null };
-  const flat = operatorCost(op);
+  const binding = stage.intern(key, slot);
   const da = scale - a.scale,
     db = scale - b.scale;
   const fx = op === "mul" ? 1n : 10n ** BigInt(da);
@@ -113,7 +152,6 @@ export function bindDecimal(
   ops.push(() => {
     const x = a.value,
       y = b.value;
-    work.units += flat;
     if (x === null || y === null) {
       slot.value = null;
       return true;
@@ -122,13 +160,13 @@ export function bindDecimal(
       op === "mul"
         ? groups(digits(x)) * groups(digits(y))
         : groups(Math.max(digits(x) + da, digits(y) + db));
-    work.units += BigInt(w - 1) * COSTS.decimalWork;
+    work.units += BigInt(w - 1) * binding.unit;
     const v = op === "mul" ? x * y : op === "add" ? x * fx + y * fy : x * fx - y * fy;
     if (v <= -limit || v >= limit) return false;
     slot.value = v;
     return true;
   });
-  return slot;
+  return binding;
 }
 
 // Reuse the transition for every logical SUM/AVG on the same slot.

@@ -1,0 +1,96 @@
+# One exact total for repeated computed operands, with the original logical charges.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.aggregates, query.group_by, query.order_by, query.order_by_pk_scan, query.derived_table, query.table_alias, query.limit, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.i64, types.decimal, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE lines (id integer PRIMARY KEY,k integer,p numeric(18,2),q bigint)
+
+statement ok
+INSERT INTO lines VALUES (1,1,123456789012345.67,70003),(2,2,NULL,3),(3,1,-123456789012345.67,70003),(4,2,1.01,NULL),(5,NULL,-1.25,11),(6,1,0.05,3),(7,NULL,0.25,0),(8,3,1.25,-4)
+
+# AVG leads. The inner multiply also feeds a separate total. A NULL q
+# suppresses dynamic multiply work but still owes both operator bases.
+# max_query_memory_bytes: 16384
+# max_cost: 253
+# cost: 252
+query ITITT nosort
+SELECT k,avg(p*q+0.250)::text,count(p*q+0.250),sum(p*q+0.250)::text,sum(p*q)::text FROM lines GROUP BY k ORDER BY k
+----
+1
+0.30000000000000000000
+3
+0.900
+0.15
+2
+NULL
+0
+NULL
+NULL
+3
+-4.7500000000000000
+1
+-4.750
+-5.00
+NULL
+-6.6250000000000000
+2
+-13.250
+-13.75
+
+# Numeric equality alone cannot identify a slot. Keep scale, signs and operand order.
+# max_query_memory_bytes: 16384
+# max_cost: 356
+# cost: 355
+query ITTTTT nosort
+SELECT k,sum(p*q+0.25)::text,sum(p*q+0.250)::text,avg(p*q+0.250)::text,sum(0.250-p*q)::text,sum(p*q-0.250)::text FROM lines GROUP BY k ORDER BY k
+----
+1
+0.90
+0.900
+0.30000000000000000000
+0.600
+-0.600
+2
+NULL
+NULL
+NULL
+NULL
+NULL
+3
+-4.75
+-4.750
+-4.7500000000000000
+5.250
+-5.250
+NULL
+-13.25
+-13.250
+-6.6250000000000000
+14.250
+-14.250
+
+# Identical column ordinals in consecutive projections refer to different
+# inputs. The second application of (x+0.250) must use the first result.
+# max_query_memory_bytes: 16384
+# max_cost: 114
+# cost: 113
+query ITTI nosort
+SELECT k,sum(a)::text,avg(b)::text,count(b) FROM (SELECT k,x+0.250 AS a,x+0.250 AS b FROM (SELECT k,id,p+0.250 AS x FROM lines ORDER BY id LIMIT 7) s) d GROUP BY k ORDER BY k
+----
+1
+1.550
+0.51666666666666666667
+3
+2
+1.510
+1.51000000000000000000
+1
+NULL
+0.000
+0.00000000000000000000
+2
+
+# The first query still reaches its last logical charge under a tight ceiling.
+# max_query_memory_bytes: 16384
+# max_cost: 252
+statement error 54P01
+SELECT k,avg(p*q+0.250)::text,count(p*q+0.250),sum(p*q+0.250)::text,sum(p*q)::text FROM lines GROUP BY k ORDER BY k

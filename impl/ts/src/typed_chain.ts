@@ -4,7 +4,13 @@ import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import type { RExpr, SelectPlan } from "./executor.ts";
-import { bindDecimal, DecimalTotal, type DecimalSlot, type DecimalOp } from "./pipeline_decimal.ts";
+import {
+  bindDecimal,
+  DecimalBindings,
+  DecimalTotal,
+  type DecimalSlot,
+  type DecimalOp,
+} from "./pipeline_decimal.ts";
 import type { CteBuffer } from "./integer_cte.ts";
 import {
   integerComparison,
@@ -139,6 +145,7 @@ function bindProject(
   const aliases: TextSlots = [];
   const decimal: DecimalSlots = [];
   const ops: DecimalOp[] = [];
+  let bindings: DecimalBindings | undefined;
   let emitCost = direct ? 0n : COSTS.rowProduced;
   const width = direct?.length ?? plan.projections.length;
   for (let c = 0; c < width; c++) {
@@ -146,9 +153,10 @@ function bindProject(
     const exact = direct ? direct[c]!.exact : plan.columnTypes[c]?.kind === "decimal";
     if (exact) {
       if (!("store" in source)) return null;
-      const d = bindDecimal(expr, source.store.columnTypes(), slots, prior, ops, work);
+      bindings ??= new DecimalBindings();
+      const d = bindDecimal(expr, source.store.columnTypes(), slots, prior, ops, work, bindings);
       if (!d) return null;
-      decimal[c] = d;
+      decimal[c] = d.slot;
       aliases.push(undefined);
       cols.push(null);
       continue;
@@ -173,7 +181,7 @@ function bindProject(
     return null;
   return {
     ...test,
-    emitCost,
+    emitCost: emitCost + (bindings?.base ?? 0n),
     tested: 0,
     matches: 0,
     emitted: 0,

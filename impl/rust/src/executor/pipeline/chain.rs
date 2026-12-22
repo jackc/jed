@@ -68,8 +68,8 @@ impl Project {
                 operands.push(None);
                 continue;
             };
-            // Only bare references are aliases. Every expression occurrence
-            // keeps its own arithmetic charge and evaluation.
+            // The decimal program shares arithmetic slots after binding
+            // each occurrence for its logical cost.
             let exact = matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg)
                 || match e {
                     RExpr::Column(i) => matches!(types.get(*i), Some(ColType::FixedDecimal { .. })),
@@ -105,6 +105,7 @@ impl Project {
         let mut exprs = Vec::with_capacity(width);
         // Renaming or duplicating a text column just forwards its leaf slot.
         let start = fixed.values.len();
+        let mut bindings = fixed::Bindings::default();
         let mut decimal = vec![None; width];
         let mut aliases = vec![None; width];
         for c in 0..width {
@@ -116,7 +117,7 @@ impl Project {
                 ),
             };
             if exact {
-                decimal[c] = Some(fixed.bind(expr, types)?);
+                decimal[c] = Some(fixed.bind(expr, types, &mut bindings)?);
                 exprs.push(None);
             } else if let RExpr::Column(i) = expr
                 && let Some(slot) = text[*i]
@@ -146,6 +147,7 @@ impl Project {
             matches: 0,
             count: 0,
             unit: emit
+                + bindings.base
                 + exprs
                     .iter()
                     .flatten()
