@@ -1,4 +1,4 @@
-// One typed integer fold for packed leaves and independent owned CTE readers.
+// One typed fold for packed leaves and independent owned CTE readers.
 import { cancellationCheckpoint } from "./cancel.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
@@ -15,11 +15,22 @@ import {
 import { type PNode, unboundedBound } from "./pmap.ts";
 import { postJoinFilter } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
-import { intValue, nullValue } from "./value.ts";
+import { isText } from "./types.ts";
+import {
+  bindPredicate,
+  chargeText,
+  TextSlot,
+  type TextWork,
+  type Winner,
+  winnerText,
+} from "./pipeline_text.ts";
+import { intValue, nullValue, textValue } from "./value.ts";
 
 type Owned = Exclude<CteBuffer, Row[]>;
-export type IntegerSource = { store: TableStore } | { data: Owned };
+export type ChainSource = { store: TableStore } | { data: Owned };
 type Slots = Float64Array[];
+type TextSlots = (TextSlot | undefined)[];
+type State = { values: number[]; winners: (Winner | undefined)[] | null };
 
 type Stage = {
   pass: ((node: PNode | null, i: number) => boolean | null) | null;
@@ -31,12 +42,33 @@ type Stage = {
   previous: number;
   skip: number;
   left: number;
-  cols: IntegerReader[];
+  cols: (IntegerReader | null)[];
+  aliases: TextSlots;
   output: Slots;
 };
 
-function bindTest(filter: RExpr | null, source: IntegerSource, slots: Slots | undefined) {
+function bindTest(
+  filter: RExpr | null,
+  source: ChainSource,
+  slots: Slots | undefined,
+  text: TextSlots,
+  work: TextWork,
+) {
   if (!filter) return { pass: null, testCost: 0n };
+  const fixed = integerTest(filter, source, slots);
+  if (fixed) return fixed;
+  const pass = bindPredicate(filter, text, work, (expr) => {
+    const t = integerTest(expr, source, slots);
+    if (!t) return null;
+    return (node, i) => {
+      work.units += t.testCost;
+      return t.pass(node, i);
+    };
+  });
+  return pass ? { pass, testCost: 0n } : null;
+}
+
+function integerTest(filter: RExpr, source: ChainSource, slots: Slots | undefined) {
   const cmp = integerComparison(filter);
   if (!cmp) return null;
   const lhs = integerProjection(
@@ -54,15 +86,24 @@ function bindTest(filter: RExpr | null, source: IntegerSource, slots: Slots | un
 
 function bindProject(
   plan: SelectPlan,
-  source: IntegerSource,
+  source: ChainSource,
   slots: Slots | undefined,
+  text: TextSlots,
+  work: TextWork,
 ): Stage | null {
   // A downstream WHERE may already have moved into an earlier producer.
-  const test = bindTest(slots ? postJoinFilter(plan) : plan.filter, source, slots);
+  const test = bindTest(slots ? postJoinFilter(plan) : plan.filter, source, slots, text, work);
   if (!test) return null;
-  const cols: IntegerReader[] = [];
+  const cols: (IntegerReader | null)[] = [];
+  const aliases: TextSlots = [];
   let emitCost = COSTS.rowProduced;
   for (const expr of plan.projections) {
+    const slot = expr.kind === "column" ? text[expr.index] : undefined;
+    aliases.push(slot);
+    if (slot) {
+      cols.push(null);
+      continue;
+    }
     const p = integerProjection(expr, "store" in source ? source.store.columnTypes() : [], slots);
     if (!p) return null;
     cols.push(p.read);
@@ -82,20 +123,34 @@ function bindProject(
     skip,
     left,
     cols,
+    aliases,
     output: cols.map(() => new Float64Array(1)),
   };
 }
 
 // Before commit every refusal discards the entire pure attempt. The caller
 // restores the meter and runs the normal ordered or spill-capable executor.
-export function* integerChainSteps(
+export function* typedChainSteps(
   plan: SelectPlan,
   producers: SelectPlan[],
-  source: IntegerSource,
+  source: ChainSource,
   entry: number,
   work: number,
   meter: Meter,
-): Steps<Map<number, number[]> | null> {
+): Steps<Map<number, State> | null> {
+  const dynamic: TextWork = { units: 0n };
+  const reads: TextSlot[] = [];
+  let text: TextSlots = [];
+  if ("store" in source) {
+    const mask = producers[0]!.relMasks[0]!;
+    for (const [i, t] of source.store.columnTypes().entries()) {
+      if (mask[i] && t.kind === "scalar" && !t.host && isText(t.scalar)) {
+        const lane = new TextSlot(i);
+        text[i] = lane;
+        reads.push(lane);
+      }
+    }
+  }
   const data = "data" in source ? source.data : null;
   const input: Slots | undefined = data
     ? Array.from(
@@ -107,30 +162,39 @@ export function* integerChainSteps(
   const stages: Stage[] = [];
   for (const p of producers) {
     if (p.deferredBoundInits || p.limit === 0n) return null;
-    const stage = bindProject(p, source, slots);
+    const stage = bindProject(p, source, slots, text, dynamic);
     if (!stage) return null;
     stages.push(stage);
     slots = stage.output;
+    text = stage.aliases;
   }
   if (!slots) return null;
   const values = slots;
-  const residual = bindTest(postJoinFilter(plan), source, values);
+  const residual = bindTest(postJoinFilter(plan), source, values, text, dynamic);
   if (!residual) return null;
   const { pass, testCost } = residual;
   const key = plan.groupKeys[0];
-  const folds: { op: string; c: number }[] = [];
+  if (key !== undefined && text[key]) return null;
+  let extrema = false;
+  const folds: { op: string; c: number; lane?: TextSlot }[] = [];
   for (const spec of plan.aggSpecs) {
     const op = spec.plan;
     if (op === "countStar") folds.push({ op, c: 0 });
     else if (
       spec.operand?.kind === "column" &&
       (op === "count" || op === "sumInt" || op === "min" || op === "max")
-    )
-      folds.push({ op, c: spec.operand.index });
-    else return null;
+    ) {
+      const c = spec.operand.index;
+      const lane = text[c];
+      if (lane && op !== "count") {
+        if (op === "sumInt" || spec.collation) return null;
+        extrema = true;
+      }
+      folds.push({ op, c, lane });
+    } else return null;
   }
   const unit = COSTS.aggregateAccumulate * BigInt(folds.length);
-  const groups = new Map<number, number[]>();
+  const groups = new Map<number, State>();
   const original = data ? data.rowBytes * data.length : 0;
   const width = MEMORY_ROW + values.length * MEMORY_VALUE;
   const output = MEMORY_ROW + (plan.groupKeys.length + folds.length) * MEMORY_VALUE;
@@ -142,9 +206,12 @@ export function* integerChainSteps(
     return true;
   }
   function create(k: number) {
-    const bytes = (groups.size + 1) * entry;
+    const bytes = data ? (groups.size + 1) * entry : held + entry;
     if ((work && bytes > work) || !admit(bytes)) return null;
-    const state = folds.map(({ op }) => (op === "countStar" || op === "count" ? 0 : NULL_INTEGER));
+    const state: State = {
+      values: folds.map(({ op }) => (op === "countStar" || op === "count" ? 0 : NULL_INTEGER)),
+      winners: extrema ? [] : null,
+    };
     groups.set(k, state);
     return state;
   }
@@ -177,9 +244,12 @@ export function* integerChainSteps(
       s.tested = 0;
       s.previous = s.emitted;
     }
-    next: for (let i = first; i < end; i++) {
+    dynamic.units = 0n;
+    const step = first <= end ? 1 : -1;
+    next: for (let i = first; i !== end; i += step) {
       if (done && !data) break;
       scanned++;
+      for (let c = 0; c < reads.length; c++) if (!reads[c]!.read(node!, i)) return false;
       let j = i;
       for (const s of stages) {
         s.tested++;
@@ -196,7 +266,9 @@ export function* integerChainSteps(
         if (s.left === 0) continue next;
         if (--s.left === 0) done = true;
         for (let c = 0; c < s.cols.length; c++) {
-          const x = s.cols[c]!(node, j);
+          const read = s.cols[c];
+          if (!read) continue;
+          const x = read(node, j);
           if (Number.isNaN(x)) return false;
           s.output[c]![0] = x;
         }
@@ -210,14 +282,38 @@ export function* integerChainSteps(
         if (!accepted) continue;
       }
       const k = key === undefined ? 0 : values[key]![j]!;
-      const group = groups.get(k) ?? create(k);
-      if (!group) return false;
+      const state = groups.get(k) ?? create(k);
+      if (!state) return false;
+      const group = state.values;
       folded++;
       for (let a = 0; a < folds.length; a++) {
-        const { op, c } = folds[a]!;
+        const { op, c, lane } = folds[a]!;
         const old = group[a]!;
         if (op === "countStar") {
           group[a] = old + 1;
+          continue;
+        }
+        if (lane) {
+          if (lane.missing) continue;
+          if (op === "count") {
+            group[a] = old + 1;
+            continue;
+          }
+          const winner = state.winners![a];
+          if (winner) {
+            chargeText(dynamic, lane.points, winner.points);
+            const d = lane.compare(winner.bytes);
+            if (op === "min" ? d >= 0 : d <= 0) continue;
+          }
+          if (work) {
+            const change = lane.end - lane.start - (winner?.bytes.length ?? 0);
+            if (change > 0 && !admit(held + change)) return false;
+            if (change < 0) {
+              held += change;
+              meter.releaseQuery(-change);
+            }
+          }
+          state.winners![a] = lane.copy();
           continue;
         }
         const x = values[c]![j]!;
@@ -230,9 +326,10 @@ export function* integerChainSteps(
           group[a] = sum;
         } else if (old === NULL_INTEGER || (op === "min" ? x < old : x > old)) group[a] = x;
       }
+      if (work && !data && held > work) return false;
     }
     kept += folded;
-    let pending = BigInt(folded) * unit + BigInt(tested) * testCost;
+    let pending = dynamic.units + BigInt(folded) * unit + BigInt(tested) * testCost;
     if (!data) pending += BigInt(scanned) * COSTS.storageRowRead;
     for (const s of stages) {
       pending += BigInt(s.tested) * s.testCost + BigInt(s.emitted - s.previous) * s.emitCost;
@@ -251,9 +348,10 @@ export function* integerChainSteps(
         COSTS.indexFetch * BigInt(store.pointFetches(bound)),
     );
     if (key === undefined && !create(0)) return null;
-    const cursor = store.scanRowsStepsIter(bound, false);
+    const cursor = store.scanRowsStepsIter(bound, producers[0]!.phys.pkReverse);
     yield* cursor.foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
       declined = !batch(node, first, end);
+      for (const lane of reads) lane.release();
       return !declined && !done;
     });
     if (declined) return null;
@@ -272,9 +370,12 @@ export function* integerChainSteps(
   return groups;
 }
 
-export function integerGroupRow(grouped: boolean, k: number, state: number[]): Row {
+export function typedGroupRow(grouped: boolean, k: number, state: State): Row {
   const box = (x: number) => (x === NULL_INTEGER ? nullValue() : intValue(BigInt(x)));
   const row: Row = grouped ? [box(k)] : [];
-  for (const value of state) row.push(box(value));
+  for (const [i, value] of state.values.entries()) {
+    const w = state.winners?.[i];
+    row.push(w ? textValue(winnerText(w)) : box(value));
+  }
   return row;
 }

@@ -3,6 +3,7 @@ use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 mod chain;
 mod owned;
+mod predicate;
 pub(crate) use owned::CteBuffer;
 const INTEGER_BATCH: usize = 256;
 
@@ -295,14 +296,7 @@ impl Pipeline {
         meter: &mut Meter,
     ) -> Result<Emitter> {
         let inputs = producers(plan);
-        if (inputs.len() > 1
-            || !plan.group_keys.is_empty()
-            || plan
-                .agg_specs
-                .iter()
-                .any(|s| matches!(s.plan, AggPlan::Min | AggPlan::Max)))
-            && let Some(em) = outline(|| chain::inline(plan, &inputs, env, meter))?
-        {
+        if let Some(em) = outline(|| chain::inline(plan, &inputs, env, meter))? {
             return Ok(em);
         }
         if !plan.group_keys.is_empty() {

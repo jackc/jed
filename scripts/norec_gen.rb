@@ -7422,7 +7422,7 @@ end
 def gen_leaf_pipeline_group(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
              query.limit query.offset query.limit_short_circuit query.aggregates query.group_by
-             query.group_by_expr expr.case]
+             query.group_by_expr expr.case expr.text_concat]
   out, rows, str = seed_leaf_projections(seed, "grouped inline scan", extra)
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     body = "SELECT id,k%47 AS g,v*2 AS z FROM t ORDER BY id #{dir} LIMIT 891 OFFSET 81"
@@ -7459,6 +7459,24 @@ def gen_leaf_pipeline_group(seed)
     body = "SELECT k%47 AS g,w*2 AS z FROM a WHERE #{pred} LIMIT 621 OFFSET 19"
     prefix = "WITH base AS (#{a}), a AS #{fence}(SELECT id,k,w FROM base LIMIT 1030)"
     q(out, "IIIIII", "#{prefix} #{fold} FROM (#{body}) b GROUP BY g ORDER BY g", expected)
+  end
+  # Run the same reverse window with an ordinary CASE predicate. Include
+  # NULL and empty strings, a multibyte prefix and a mixed integer fold.
+  source = "SELECT id,s AS tag,v*2 AS n FROM t ORDER BY id DESC LIMIT 1001 OFFSET 23"
+  pred = "tag IS NULL OR tag LIKE '東%' OR n>0"
+  selected = rows.reverse.drop(23).take(1001).select do |_, _, tag, v|
+    tag.nil? || tag.start_with?("東") || (v && v.positive?)
+  end.drop(13).take(480)
+  expected = selected.group_by { |id,| id % 29 }.sort.flat_map do |key, group|
+    names = group.filter_map { |_, _, tag,| tag }
+    numbers = group.filter_map { |_, _, _, v| v && v * 2 }
+    bounds = names.minmax.map { |v| v && "[#{v}]" }
+    [key, *bounds, names.size, numbers.empty? ? nil : numbers.sum].map(&str)
+  end
+  [pred, "CASE WHEN #{pred} THEN TRUE ELSE FALSE END"].each do |condition|
+    body = "SELECT id%29 AS k,tag AS name,n FROM a WHERE #{condition} LIMIT 480 OFFSET 13"
+    sql = "WITH a AS (#{source}) SELECT k,'['||min(name)||']','['||max(name)||']',count(name),sum(n) FROM (#{body}) b GROUP BY k ORDER BY k"
+    q(out, "ITTII", sql, expected)
   end
   out.join("\n") + "\n"
 end

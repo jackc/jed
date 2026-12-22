@@ -1,16 +1,18 @@
 //! Fold a packed scan or owned integer blocks through transient SELECT slots.
+use super::predicate::{Test, compare_charge};
 use super::*;
 use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
 use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Clone, Copy)]
-enum Source<'a> {
+pub(super) enum Source<'a> {
     Leaf(&'a crate::pmap::Node, usize),
     Block(&'a [Vec<Option<i64>>], usize),
     Slots(&'a [Option<i64>]),
 }
 impl Source<'_> {
-    fn read(self, input: IntegerInput) -> Option<i64> {
+    #[inline]
+    pub(super) fn read(self, input: IntegerInput) -> Option<i64> {
         let c = match input {
             IntegerInput::Column(c, _) => c,
             IntegerInput::Literal(n) => return Some(n),
@@ -23,35 +25,6 @@ impl Source<'_> {
     }
 }
 
-struct Test(IntegerProjection, IntegerPredicate);
-
-impl Test {
-    fn bind(plan: &SelectPlan, types: &[ColType], leaf: bool) -> Option<Option<Self>> {
-        // Only the leaf evaluates the full WHERE. A higher stage may
-        // already have pushed some or all of its tests into its child.
-        let expr = if leaf {
-            let Some(expr) = plan.filter.get() else {
-                return Some(None);
-            };
-            expr
-        } else {
-            let Some(filter) = plan.post_join_filter() else {
-                return Some(None);
-            };
-            let [expr] = filter.conjuncts.as_slice() else {
-                return None;
-            };
-            *expr
-        };
-        let (lhs, cmp) = IntegerPredicate::comparison(expr)?;
-        Some(Some(Self(IntegerProjection::bind(lhs, types)?, cmp)))
-    }
-    fn passes(&self, row: Source, pending: &mut i64) -> std::result::Result<bool, ()> {
-        *pending += self.0.cost() + self.1.cost();
-        Ok(self.1.passes(self.0.eval(|x| row.read(x))?))
-    }
-}
-
 struct Project {
     test: Option<Test>,
     skip: i64,
@@ -59,25 +32,45 @@ struct Project {
     matches: i64,
     count: i64,
     unit: i64,
-    exprs: Vec<IntegerProjection>,
+    exprs: Vec<Option<IntegerProjection>>,
     slots: Vec<Option<i64>>,
 }
 
 impl Project {
-    fn bind(plan: &SelectPlan, types: &[ColType], leaf: bool) -> Option<Self> {
-        let exprs = plan
-            .projections
-            .iter()
-            .map(|e| IntegerProjection::bind(e, types))
-            .collect::<Option<Vec<_>>>()?;
+    fn bind(
+        plan: &SelectPlan,
+        types: &[ColType],
+        text: &mut Vec<Option<usize>>,
+        leaf: bool,
+    ) -> Option<Self> {
+        let test = Test::bind(plan, types, text, leaf)?;
+        let mut exprs = Vec::new();
+        // Renaming or duplicating a text column just forwards its leaf slot.
+        let mut aliases = vec![None; plan.projections.len()];
+        for (c, expr) in plan.projections.iter().enumerate() {
+            if let RExpr::Column(i) = expr
+                && let Some(slot) = text[*i]
+            {
+                aliases[c] = Some(slot);
+                exprs.push(None);
+            } else {
+                exprs.push(Some(IntegerProjection::bind(expr, types)?));
+            }
+        }
+        *text = aliases;
         Some(Self {
-            test: Test::bind(plan, types, leaf)?,
+            test,
             skip: plan.offset.unwrap_or_default(),
             left: plan.limit.unwrap_or(i64::MAX),
             matches: 0,
             count: 0,
-            unit: COSTS.row_produced + exprs.iter().map(IntegerProjection::cost).sum::<i64>(),
-            slots: vec![None; exprs.len()],
+            unit: COSTS.row_produced
+                + exprs
+                    .iter()
+                    .flatten()
+                    .map(IntegerProjection::cost)
+                    .sum::<i64>(),
+            slots: vec![None; plan.projections.len()],
             exprs,
         })
     }
@@ -90,11 +83,24 @@ enum Fold {
     Sum(usize),
     Min(usize),
     Max(usize),
+    Text(usize, bool),
+    CountText(usize),
 }
 impl Fold {
-    fn bind(spec: &AggSpec) -> Option<Self> {
+    fn bind(spec: &AggSpec, text: &[Option<usize>]) -> Option<Self> {
         if !vectorized_spec_eligible(spec) {
             return None;
+        }
+        if let Some(RExpr::Column(c)) = spec.operand
+            && let Some(slot) = text[c]
+        {
+            return match spec.plan {
+                AggPlan::Count => Some(Self::CountText(slot)),
+                AggPlan::Min | AggPlan::Max if spec.collation.is_none() => {
+                    Some(Self::Text(slot, matches!(spec.plan, AggPlan::Min)))
+                }
+                _ => None,
+            };
         }
         match (&spec.plan, &spec.operand) {
             (AggPlan::CountStar, None) => Some(Self::Star),
@@ -107,9 +113,42 @@ impl Fold {
     }
 }
 
+struct Winner {
+    value: String,
+    chars: usize,
+}
+
 struct Group {
     key: Option<i64>,
     values: Vec<Option<i64>>,
+    // Only text extrema need owned storage. Keep numeric state compact.
+    winners: Vec<Option<Winner>>,
+}
+
+fn update_winner(
+    winner: &mut Option<Winner>,
+    v: &str,
+    min: bool,
+    pending: &mut i64,
+    budget: &mut Budget,
+    meter: &Meter,
+) -> std::result::Result<(), ()> {
+    let chars = v.chars().count();
+    if let Some(w) = winner {
+        *pending += compare_charge(chars, w.chars);
+        let order = v.cmp(w.value.as_str());
+        if !(min && order.is_lt() || !min && order.is_gt()) {
+            return Ok(());
+        }
+    }
+    if !budget.replace(meter, winner.as_ref().map_or(0, |w| w.value.len()), v.len()) {
+        return Err(());
+    }
+    *winner = Some(Winner {
+        value: v.to_owned(),
+        chars,
+    });
+    Ok(())
 }
 
 // Logical resident phases. An owned reader has an eager input and, when
@@ -135,11 +174,29 @@ impl Budget {
         true
     }
     fn groups(&mut self, meter: &Meter, n: i64) -> bool {
-        let state = n * self.state;
+        let state = if self.reference == 0 {
+            self.held + self.state
+        } else {
+            n * self.state
+        };
         if self.work.is_some_and(|w| state > w) {
             return false;
         }
         self.admit(meter, state)
+    }
+    // A bounded inline map owns the current payload of each winner. A
+    // shorter replacement gives back its bytes before the next aggregate.
+    fn replace(&mut self, meter: &Meter, old: usize, new: usize) -> bool {
+        if self.work.is_none() {
+            return true;
+        }
+        if new >= old {
+            return self.admit(meter, self.held + (new - old) as i64);
+        }
+        let released = (old - new) as i64;
+        meter.query.release(released);
+        self.held -= released;
+        true
     }
     fn reader(&mut self, meter: &Meter, stage: Option<&Project>, kept: i64, n: i64) -> bool {
         let input = match stage {
@@ -171,6 +228,7 @@ impl Budget {
 }
 
 struct Chain {
+    text_cols: Vec<usize>,
     stages: Vec<Project>,
     test: Option<Test>,
     key: Option<usize>,
@@ -197,24 +255,49 @@ impl Chain {
         {
             return None;
         }
-        let folds = plan
-            .agg_specs
-            .iter()
-            .map(Fold::bind)
-            .collect::<Option<Vec<_>>>()?;
+        // Only touched text columns receive a borrowed slot. Integer-only
+        // chains keep their original slots and need no per-batch text space.
+        let mut text_cols = Vec::new();
+        let mut text = vec![None; types.len()];
+        if let Some(base) = producers.first() {
+            for (c, ty) in types.iter().enumerate() {
+                if matches!(ty,ColType::Scalar(t) if t.is_text()) && base.rel_masks[0][c] {
+                    text[c] = Some(text_cols.len());
+                    text_cols.push(c);
+                }
+            }
+        }
         let mut stages = Vec::new();
         let mut projected = None;
         for p in producers {
             stages.push(Project::bind(
                 p,
                 projected.as_deref().unwrap_or(types),
+                &mut text,
                 data.is_none() && projected.is_none(),
             )?);
-            projected = Some(integer_types(p)?);
+            projected = Some(
+                p.column_types
+                    .iter()
+                    .map(|t| match t {
+                        ResolvedType::Int(t) => Some(ColType::Scalar(*t)),
+                        ResolvedType::Text => Some(ColType::Scalar(ScalarType::Text)),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            );
         }
         let schema = projected.as_deref().unwrap_or(types);
-        let test = Test::bind(plan, schema, false)?;
+        let test = Test::bind(plan, schema, &text, false)?;
+        let folds = plan
+            .agg_specs
+            .iter()
+            .map(|spec| Fold::bind(spec, &text))
+            .collect::<Option<Vec<_>>>()?;
         let key = plan.group_keys.first().copied();
+        if key.is_some_and(|i| text[i].is_some()) {
+            return None;
+        }
         let width = plan.group_keys.len();
         let work = (key.is_some() && db.blocking_spill_eligible(plan))
             .then_some(db.session.work_mem as i64);
@@ -233,6 +316,7 @@ impl Chain {
             output: MEMORY_ROW + (width + folds.len()) as i64 * MEMORY_VALUE,
         };
         Some(Self {
+            text_cols,
             stages,
             test,
             key,
@@ -256,24 +340,38 @@ impl Chain {
         if !budget.groups(meter, at as i64 + 1) {
             return Err(());
         }
+        let mut winners = Vec::new();
         let values = folds
             .iter()
-            .map(|op| matches!(op, Fold::Star | Fold::Count(_)).then_some(0))
+            .map(|op| match op {
+                Fold::Star | Fold::Count(_) | Fold::CountText(_) => Some(0),
+                Fold::Text(..) => {
+                    winners.push(None);
+                    None
+                }
+                _ => None,
+            })
             .collect();
-        groups.push(Group { key, values });
+        groups.push(Group {
+            key,
+            values,
+            winners,
+        });
         Ok(at)
     }
 
+    #[inline]
     fn push<'a>(
         &'a mut self,
         mut row: Source<'a>,
+        text: &[Option<&str>],
         pending: &mut i64,
         meter: &Meter,
     ) -> std::result::Result<(), ()> {
         // A materialized reader must still filter after its LIMIT is filled.
         for stage in &mut self.stages {
             if let Some(f) = &stage.test
-                && !f.passes(row, pending)?
+                && !f.passes(row, text, pending)?
             {
                 return Ok(());
             }
@@ -290,12 +388,14 @@ impl Chain {
             stage.count += 1;
             *pending += stage.unit;
             for (slot, expr) in stage.slots.iter_mut().zip(&stage.exprs) {
-                *slot = expr.eval(|x| row.read(x))?;
+                if let Some(p) = expr {
+                    *slot = p.eval(|x| row.read(x))?;
+                }
             }
             row = Source::Slots(&stage.slots);
         }
         if let Some(test) = &self.test
-            && !test.passes(row, pending)?
+            && !test.passes(row, text, pending)?
         {
             return Ok(());
         }
@@ -320,8 +420,17 @@ impl Chain {
             0
         };
         *pending += self.folds.len() as i64 * COSTS.aggregate_accumulate;
-        for (state, op) in self.groups[at].values.iter_mut().zip(&self.folds) {
+        let group = &mut self.groups[at];
+        let mut winners = group.winners.iter_mut();
+        for (state, op) in group.values.iter_mut().zip(&self.folds) {
             match *op {
+                Fold::Text(c, min) => {
+                    let winner = winners.next().unwrap();
+                    if let Some(v) = text[c] {
+                        update_winner(winner, v, min, pending, &mut self.budget, meter)?;
+                    }
+                }
+                Fold::CountText(c) => *state = Some(state.unwrap() + i64::from(text[c].is_some())),
                 Fold::Star => *state = Some(state.unwrap() + 1),
                 Fold::Count(c) => *state = Some(state.unwrap() + i64::from(get(c).is_some())),
                 Fold::Sum(c) => {
@@ -341,6 +450,13 @@ impl Chain {
                 }
             }
         }
+        if self
+            .budget
+            .work
+            .is_some_and(|w| !group.winners.is_empty() && self.budget.held > w)
+        {
+            return Err(());
+        }
         Ok(())
     }
 
@@ -354,11 +470,16 @@ impl Chain {
             if self.key.is_some() {
                 row.push(g.key.map_or(Value::Null, Value::Int))
             }
-            row.extend(
-                g.values
-                    .into_iter()
-                    .map(|v| v.map_or(Value::Null, Value::Int)),
-            );
+            let mut winners = g.winners.into_iter();
+            row.extend(g.values.into_iter().zip(&self.folds).map(|(n, op)| {
+                match op {
+                    Fold::Text(..) => winners
+                        .next()
+                        .unwrap()
+                        .map_or(Value::Null, |w| Value::Text(w.value)),
+                    _ => n.map_or(Value::Null, Value::Int),
+                }
+            }));
             if let Some(out) = &mut spool {
                 out.push(row)?
             } else {
@@ -382,14 +503,26 @@ pub(super) fn inline(
     meter: &mut Meter,
 ) -> Result<Option<Emitter>> {
     let base = inputs[0].plan;
-    if base.phys.pk_reverse
-        || base.phys.rel_bounds[0].is_some()
-        || inputs.iter().any(|p| p.plan.limit == Some(0))
-    {
+    if base.phys.rel_bounds[0].is_some() || inputs.iter().any(|p| p.plan.limit == Some(0)) {
         return Ok(None);
     }
     let rel = &base.rels[0];
     let store = env.exec.store_scoped(rel.db.as_deref(), &rel.table_name);
+    // Leave the single integer producer to its dedicated SUM/COUNT fold.
+    if inputs.len() == 1
+        && plan.group_keys.is_empty()
+        && !plan
+            .agg_specs
+            .iter()
+            .any(|s| matches!(s.plan, AggPlan::Min | AggPlan::Max))
+        && !store
+            .col_types()
+            .iter()
+            .zip(&base.rel_masks[0])
+            .any(|(ty, &used)| used && matches!(ty,ColType::Scalar(t) if t.is_text()))
+    {
+        return Ok(None);
+    }
     let plans: Vec<_> = inputs.iter().map(|p| p.plan).collect();
     let Some(mut fold) = Chain::bind(plan, &plans, store.col_types(), env.exec, None) else {
         return Ok(None);
@@ -400,16 +533,29 @@ pub(super) fn inline(
     {
         return Ok(None);
     }
-    let mut scan = store.store_scan(KeyBound::unbounded(), false);
+    let mut scan = store.store_scan(KeyBound::unbounded(), base.phys.pk_reverse);
     let mut declined = false;
     scan.fold_prefix(INTEGER_BATCH, &mut |node, span| {
         meter.poll()?;
         let mut scanned = 0;
         let mut pending = 0;
-        for i in span {
+        let mut text = vec![None; fold.text_cols.len()];
+        for j in 0..span.len() {
+            let i = if base.phys.pk_reverse {
+                span.end - 1 - j
+            } else {
+                span.start + j
+            };
             scanned += 1;
+            for (v, &c) in text.iter_mut().zip(&fold.text_cols) {
+                let Ok(s) = node.text_at(i, c) else {
+                    declined = true;
+                    return Ok(false);
+                };
+                *v = s;
+            }
             if fold
-                .push(Source::Leaf(node, i), &mut pending, meter)
+                .push(Source::Leaf(node, i), &text, &mut pending, meter)
                 .is_err()
             {
                 declined = true;
@@ -484,7 +630,7 @@ pub(super) fn materialized(
         let mut pending = 0;
         for i in 0..block[0].len() {
             if fold
-                .push(Source::Block(block, i), &mut pending, meter)
+                .push(Source::Block(block, i), &[], &mut pending, meter)
                 .is_err()
             {
                 meter.rewind(mark);

@@ -1714,18 +1714,21 @@ export class TreeStepIterator<T> implements StepIterator<T> {
     }
   }
 
-  // Consume only committed ascending batches. nextLeafSteps keeps the current
+  // Consume committed batches in scan order. end is exclusive in either direction. nextLeafSteps keeps the current
   // frame on top until the next pull, so a declined batch can resume as rows.
   *foldPrefixSteps(
     width: number,
     visit: (node: PNode, first: number, end: number) => boolean,
   ): Steps<void> {
-    if (this.reverse) return;
+    const step = this.reverse ? -1 : 1;
     for (;;) {
       const leaf = yield* this.nextLeafSteps();
       if (leaf === null) return;
-      for (let first = leaf.first; first <= leaf.last; first += width) {
-        if (!visit(leaf.node, first, Math.min(first + width, leaf.last + 1))) {
+      const count = Math.abs(leaf.last - leaf.first) + 1;
+      for (let offset = 0; offset < count; offset += width) {
+        const first = leaf.first + step * offset;
+        const end = first + step * Math.min(width, count - offset);
+        if (!visit(leaf.node, first, end)) {
           this.frames[this.frames.length - 1]!.next = first;
           return;
         }
@@ -1733,7 +1736,7 @@ export class TreeStepIterator<T> implements StepIterator<T> {
     }
   }
 
-  // nextLeafSteps returns the next leaf of an ascending traversal with the window of its records the
+  // nextLeafSteps returns the next leaf in scan order with the window of its records the
   // bound admits ([first, last], possibly empty), or null at the end — nextSteps a leaf at a time, for
   // a fold that visits a leaf's records in one loop rather than through one continuation each.
   *nextLeafSteps(): Steps<{ node: PNode; first: number; last: number } | null> {
@@ -1741,19 +1744,19 @@ export class TreeStepIterator<T> implements StepIterator<T> {
     try {
       while (this.frames.length > 0) {
         const frame = this.frames[this.frames.length - 1]!;
-        if (frame.next > frame.last) {
+        if (this.reverse ? frame.next < frame.last : frame.next > frame.last) {
           this.frames.pop();
           continue;
         }
         if (isLeaf(frame.node)) {
           const first = frame.next;
           const last = frame.last;
-          frame.next = last + 1;
-          if (shouldCooperate(last - first + 1)) yield COOPERATE;
+          frame.next = last + (this.reverse ? -1 : 1);
+          if (shouldCooperate(Math.abs(last - first) + 1)) yield COOPERATE;
           return { node: frame.node, first, last };
         }
         const index = frame.next;
-        frame.next += 1;
+        frame.next += this.reverse ? -1 : 1;
         if (frame.hinted === 0) frame.hinted = this.hint(frame, index);
         frame.hinted--;
         this.enter(yield* resolveChildSteps(frame.node.children[index]!, this.source));

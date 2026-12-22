@@ -295,7 +295,7 @@ import {
 import { type Collation, serializeTable, sortKey as collationSortKey } from "./collation.ts";
 import { Environment } from "./environment.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerRowsSteps } from "./integer_cte.ts";
-import { integerChainSteps, integerGroupRow, type IntegerSource } from "./integer_chain.ts";
+import { typedChainSteps, typedGroupRow, type ChainSource } from "./typed_chain.ts";
 import { bindIntegerFold, INTEGER_BATCH } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -35836,21 +35836,24 @@ export class Engine {
     return rows;
   }
 
-  private *integerChainAggregateSteps(
+  private *typedChainAggregateSteps(
     plan: SelectPlan, chain: PipelineChain | null, env: EvalEnv, meter: Meter,
   ): Steps<Emitter | null> {
     if (plan.groupKeys.length > 1 || plan.groupExprs.length || this.explainActualProfile !== null)
       return null;
     const grouped = plan.groupKeys.length === 1;
-    let source: IntegerSource;
+    let source: ChainSource;
     let producers: SelectPlan[];
     if (chain) {
       const scan = chain.scan;
-      if (scan.phys.pkReverse || scan.phys.relBounds[0] !== null ||
-          (!grouped && !chain.stages.length &&
-            !plan.aggSpecs.some(s => s.plan === "min" || s.plan === "max"))) return null;
+      if (scan.phys.relBounds[0] !== null) return null;
       const base = scan.rels[0]!;
-      source = { store: this.relationSnap(base.db, base.tableName).store(base.tableName) };
+      const store = this.relationSnap(base.db, base.tableName).store(base.tableName);
+      if (!grouped && !chain.stages.length &&
+          !plan.aggSpecs.some(s => s.plan === "min" || s.plan === "max") &&
+          !store.columnTypes().some((t, c) => scan.relMasks[0]![c] && t.kind === "scalar" && isText(t.scalar)))
+        return null;
+      source = { store };
       producers = [scan, ...chain.stages.map(s => s.plan)];
     } else {
       const edge = plan.rels[0]!;
@@ -35873,7 +35876,7 @@ export class Engine {
     let entry = MEMORY_ENTRY + plan.groupKeys.length * MEMORY_VALUE;
     if (work) entry += packedStateBytes(plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone)));
     const mark = meter.mark();
-    const groups = yield* integerChainSteps(plan, producers, source, entry, work, meter);
+    const groups = yield* typedChainSteps(plan, producers, source, entry, work, meter);
     if (!groups) {
       meter.rewind(mark);
       return null;
@@ -35883,7 +35886,7 @@ export class Engine {
     try {
       for (const [key, state] of groups) {
         if (shouldCooperate()) yield COOPERATE;
-        const row = integerGroupRow(grouped, key, state);
+        const row = typedGroupRow(grouped, key, state);
         if (out) out.push(row);
         else {
           meter.admitRow(row);
@@ -35953,7 +35956,7 @@ export class Engine {
     const chain = pipelineChain(plan, env);
     if (fast && plan.isAgg && plan.rels.length === 1 && (chain || (plan.groupKeys.length &&
         (plan.rels[0]!.derived || plan.rels[0]!.cte !== undefined)))) {
-      const typed = yield* this.integerChainAggregateSteps(plan, chain, env, meter);
+      const typed = yield* this.typedChainAggregateSteps(plan, chain, env, meter);
       if (typed) return typed;
     }
     if (chain !== null) {

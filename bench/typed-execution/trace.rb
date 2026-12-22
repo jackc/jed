@@ -26,7 +26,7 @@ module TypedTrace
           Integer(counts.fetch("owned_rows")) == n && Integer(counts.fetch("reader_rows")) == n * readers
       end
       { "full_scan_relation_chain" => [100_000, 0], "full_scan_chainpipe_group" => [83_986, 192],
-        "full_scan_chainpipe_materialized" => [38_000, 192] }.each do |name, (n, pushes)|
+        "full_scan_chainpipe_materialized" => [38_000, 192], "full_scan_textmm_chain" => [91_776, 96] }.each do |name, (n, pushes)|
         counts = results.fetch(name)
         abort "#{lang} #{name}: unexpected conversion #{counts}" unless
           Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")) == pushes
@@ -123,7 +123,7 @@ module TypedTrace
     insert("impl/ts/src/spillfile.ts", /(?:createScratch\(\)|writeRun\(bytes: Uint8Array\)): .* \{/, "globalThis.audit[2]++;", count: 2)
     insert("impl/ts/src/integer_pipeline.ts", /meter\.charge\(total\);/,
            "globalThis.audit[3]++; globalThis.audit[4] += end - first;")
-    insert("impl/ts/src/integer_chain.ts", /meter\.charge\(pending\);/,
+    insert("impl/ts/src/typed_chain.ts", /meter\.charge\(pending\);/,
            "if (data) globalThis.audit[6] += scanned; else { globalThis.audit[3]++; globalThis.audit[4] += scanned; }")
     owned = "impl/ts/src/integer_cte.ts"
     insert(owned, /meter\.releaseQuery\(held .*;/, "globalThis.audit[5] += data.length;")

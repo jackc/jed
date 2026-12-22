@@ -5108,3 +5108,27 @@ accumulation. Keep speculation to pure fixed-cost expressions, check
 headroom in bounded batches and restore the attempted fold before ordinary
 execution on a trap, representation miss, ceiling or spill. Never rebuild
 the materialized producer. EXPLAIN ANALYZE keeps its existing attribution.
+
+### Text in Rust and TypeScript inline chains
+
+Extend the [integer chain](#integer-chains-and-grouping-in-rust-and-typescript)
+with nullable text columns. A bare projection or rename forwards the
+source slot through any number of inline stages. Borrow the current
+leaf's validated UTF-8 during the fold. Only a new extrema winner needs
+owned storage. Keep empty strings distinct from NULL. Scan batches in
+primary-key order in either direction, including the order within a leaf.
+
+Apply the planned residual predicate at each stage. Preserve left-to-right
+short-circuit charges, including the top-level WHERE rule for AND. Accept
+default-order comparisons with literals and simple literal LIKE prefixes.
+Compare UTF-8 bytes, charge comparisons using Unicode code points, and
+measure retained winners in bytes. Count a separate comparison for each
+extremum with a current winner. In the bounded group table apply each
+winner's size change in aggregate order, including decreases, before
+checking the end-of-row spill condition. The [existing accounting](memory.md)
+for whole folds and unbounded groups stays unchanged.
+
+Use the ordered evaluator for collated extrema, unsupported patterns,
+deferred or compressed text and any attempted fold that could hit an
+error, limit or handover. The [ceiling rules](cost.md#61-the-columnar-lanes-under-a-ceiling)
+apply to the entire attempt.

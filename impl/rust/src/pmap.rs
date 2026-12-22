@@ -539,6 +539,26 @@ impl Node {
         }
     }
 
+    /// Borrow an inline UTF-8 slot for this leaf only. A deferred, invalid
+    /// or reconstructed span needs the ordinary checked decoder.
+    pub(crate) fn text_at(&self, i: usize, c: usize) -> std::result::Result<Option<&str>, ()> {
+        match self.stored(i) {
+            Some((p, at)) => match p.value_span(c, at) {
+                None => Ok(None),
+                Some(Cow::Borrowed(span)) => {
+                    let bytes = crate::format::inline_string_payload(span).ok_or(())?;
+                    std::str::from_utf8(bytes).map(Some).map_err(|_| ())
+                }
+                Some(Cow::Owned(_)) => Err(()),
+            },
+            None => match &self.vals[i][c] {
+                Value::Text(s) => Ok(Some(s)),
+                Value::Null => Ok(None),
+                _ => Err(()),
+            },
+        }
+    }
+
     /// Read a bound integer column without constructing a Value.
     pub(crate) fn integer_at(
         &self,
@@ -2580,7 +2600,8 @@ impl RangeCursor {
         emit(&frame.node, p).map(Some)
     }
 
-    /// Commit only accepted ascending leaf ranges. A declined range is
+    /// Commit only accepted leaf ranges. The visitor traverses each range
+    /// in scan order (high to low for reverse scans). A declined range is
     /// still the next input for the ordinary row cursor.
     pub(crate) fn fold_prefix(
         &mut self,
@@ -2588,15 +2609,21 @@ impl RangeCursor {
         width: usize,
         visit: &mut dyn FnMut(&Node, std::ops::Range<usize>) -> Result<bool>,
     ) -> Result<()> {
-        if self.reverse {
-            return Ok(());
-        }
+        let reverse = self.reverse;
         while let Some(frame) = self.next_leaf(src)? {
-            let end = frame.hi.min(frame.lo + width);
-            if !visit(&frame.node, frame.lo..end)? {
+            let range = if reverse {
+                frame.lo.max(frame.hi.saturating_sub(width))..frame.hi
+            } else {
+                frame.lo..frame.hi.min(frame.lo + width)
+            };
+            if !visit(&frame.node, range.clone())? {
                 break;
             }
-            frame.lo = end;
+            if reverse {
+                frame.hi = range.start;
+            } else {
+                frame.lo = range.end;
+            }
         }
         Ok(())
     }

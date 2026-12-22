@@ -1,0 +1,160 @@
+// Text aliases point to one mutable view per source column. A winner is
+// the only object allowed to keep bytes past the end of a leaf.
+import { COSTS } from "./costs.ts";
+import { operatorCost } from "./eval.ts";
+import type { RExpr } from "./executor.ts";
+import { TAG_INLINE_BARE } from "./leaf_compact.ts";
+import { type PNode, storedLeaf, storedIndex, type Span } from "./pmap.ts";
+import { utf8CodePoints } from "./span_filter.ts";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+const empty = new Uint8Array(0);
+export type Winner = { bytes: Uint8Array; points: number };
+export type TextWork = { units: bigint };
+
+export class TextSlot implements Span {
+  buf: Uint8Array = empty;
+  start = 0;
+  end = 0;
+  points = 0;
+  missing = true;
+  readonly col: number;
+
+  constructor(col: number) {
+    this.col = col;
+  }
+
+  release(): void {
+    this.buf = empty;
+  }
+
+  read(node: PNode, i: number): boolean {
+    const p = storedLeaf(node, i);
+    if (p) {
+      this.missing = !p.span(storedIndex(node, i), this.col, this);
+      if (this.missing) return true;
+      if (this.buf[this.start] !== TAG_INLINE_BARE) return false;
+      this.start++;
+    } else {
+      const v = node.vals[i]![this.col]!;
+      this.missing = v.kind === "null";
+      if (this.missing) return true;
+      if (v.kind !== "text") return false;
+      this.buf = encoder.encode(v.text);
+      this.start = 0;
+      this.end = this.buf.length;
+    }
+    this.points = utf8CodePoints(this.buf, this.start, this.end);
+    return this.points >= 0;
+  }
+
+  compare(other: Uint8Array, prefix = false): number {
+    const n = this.end - this.start;
+    const stop = Math.min(n, other.length);
+    for (let i = 0; i < stop; i++) {
+      const d = this.buf[this.start + i]! - other[i]!;
+      if (d !== 0) return d;
+    }
+    return prefix && n >= other.length ? 0 : n - other.length;
+  }
+
+  copy(): Winner {
+    const bytes = new Uint8Array(this.end - this.start);
+    bytes.set(this.buf.subarray(this.start, this.end));
+    return { bytes, points: this.points };
+  }
+}
+
+export function winnerText(w: Winner): string {
+  return decoder.decode(w.bytes);
+}
+
+export function chargeText(work: TextWork, x: number, y: number) {
+  const width = Math.min(x, y);
+  if (width > 1) work.units += COSTS.varlenCompare * BigInt(width - 1);
+}
+
+export type Check = (node: PNode | null, i: number) => boolean | null;
+
+// WHERE needs only TRUE versus not TRUE. Restrict AND to the top-level
+// conjuncts, where UNKNOWN can skip its right side (cost.md §3).
+export function bindPredicate(
+  expr: RExpr,
+  text: (TextSlot | undefined)[],
+  work: TextWork,
+  integer: (e: RExpr) => Check | null,
+  qual = true,
+  depth = 16,
+): Check | null {
+  if (depth === 0) return null;
+  if (expr.kind === "and" || expr.kind === "or") {
+    const and = expr.kind === "and";
+    if (and && !qual) return null;
+    const left = bindPredicate(expr.lhs, text, work, integer, and, depth - 1);
+    const right = bindPredicate(expr.rhs, text, work, integer, and, depth - 1);
+    if (!left || !right) return null;
+    const unit = operatorCost(expr.kind);
+    return (node, i) => {
+      work.units += unit;
+      const x = left(node, i);
+      if (x === null || x !== and) return x;
+      return right(node, i);
+    };
+  }
+  if (expr.kind === "isNull" && expr.operand.kind === "column") {
+    const lane = text[expr.operand.index];
+    if (!lane) return null;
+    return () => {
+      work.units += COSTS.operatorEval;
+      return lane.missing !== expr.negated;
+    };
+  }
+  if (
+    (expr.kind === "like" || expr.kind === "compare") &&
+    expr.lhs.kind === "column" &&
+    expr.rhs.kind === "constText"
+  ) {
+    const lane = text[expr.lhs.index];
+    if (!lane) return null;
+    const pattern = expr.rhs.value;
+    if (expr.kind === "like") {
+      if (expr.insensitive || !pattern.endsWith("%")) return null;
+      const prefix = pattern.slice(0, -1);
+      if (/[%_\\]/.test(prefix)) return null;
+      const bytes = encoder.encode(prefix);
+      return () => {
+        work.units += COSTS.operatorEval;
+        return !lane.missing && (lane.compare(bytes, true) === 0) !== expr.negated;
+      };
+    }
+    if (expr.collation !== null) return null;
+    const bytes = encoder.encode(pattern);
+    const width = utf8CodePoints(bytes, 0, bytes.length);
+    const op = expr.op;
+    const unit = operatorCost(op);
+    return () => {
+      work.units += unit;
+      if (lane.missing) return false;
+      chargeText(work, lane.points, width);
+      const d = lane.compare(bytes);
+      switch (op) {
+        case "eq":
+          return d === 0;
+        case "ne":
+          return d !== 0;
+        case "lt":
+          return d < 0;
+        case "le":
+          return d <= 0;
+        case "gt":
+          return d > 0;
+        case "ge":
+          return d >= 0;
+        default:
+          throw new Error("unexpected text comparison");
+      }
+    };
+  }
+  return integer(expr);
+}

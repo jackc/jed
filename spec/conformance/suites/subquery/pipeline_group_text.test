@@ -1,0 +1,68 @@
+# Borrowed UTF-8 aliases, short-circuit filters and retained winners.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.aggregates, query.group_by, query.logical_connectives, query.is_null, expr.arithmetic, expr.like, expr.text_concat, types.i32, types.text, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE tags (id i32 PRIMARY KEY, k i32, s text)
+
+statement ok
+INSERT INTO tags VALUES (1,0,'shale'),(2,1,NULL),(3,0,'東京'),(4,1,'shipped'),(5,2,NULL),(6,1,'sh'),(7,0,'🍎'),(8,0,'ＡＡ'),(9,0,''),(10,1,'shift'),(11,1,'outside')
+
+# Duplicate aliases share a slot. The emoji sorts above fullwidth A in
+# code-point order. Group 2 has no non-NULL winner.
+# max_query_memory_bytes: 4096
+# max_cost: 143
+# cost: 142
+query ITTIII nosort
+WITH a AS (SELECT id,k,s AS tag FROM tags ORDER BY id DESC LIMIT 10 OFFSET 1), b AS (SELECT id,k,tag AS name,tag AS dup FROM a WHERE tag IS NULL OR tag LIKE 'sh%' OR id>6 LIMIT 8 OFFSET 1) SELECT k,min(name),max(dup),count(name),count(*),sum(id) FROM (SELECT id,k,name,dup FROM b WHERE name IS NULL OR name<>'') c GROUP BY k ORDER BY k
+----
+0
+shale
+🍎
+3
+3
+16
+1
+sh
+shipped
+2
+3
+12
+2
+NULL
+NULL
+0
+1
+5
+
+# A winner can shrink all the way to an empty text value.
+# max_query_memory_bytes: 4096
+# cost: 60
+query TTI nosort
+SELECT '['||min(label)||']',max(label),count(label) FROM (SELECT s AS label FROM tags ORDER BY id LIMIT 9) t WHERE label<'🍎' AND label NOT LIKE 'sh%'
+----
+[]
+ＡＡ
+3
+
+# A text test can feed a pure integer result without a text output.
+# cost: 53
+query II nosort
+SELECT count(*),sum(v) FROM (SELECT id*2 AS v FROM tags WHERE s LIKE '東%' OR s>='🍎') d
+----
+2
+20
+
+# Repeated extrema each owe comparison cost. The first non-NULL input
+# only seeds the state.
+# cost: 72
+query TTT nosort
+SELECT min(tag),max(tag),min(tag) FROM (SELECT s AS tag FROM tags ORDER BY id DESC LIMIT 8) d WHERE tag IS NOT NULL AND tag>'sha'
+----
+shift
+🍎
+shift
+
+# A refused batch must restore the scan, group winners and both meters.
+# max_cost: 66
+statement error 54P01
+WITH a AS (SELECT id,k,s AS tag FROM tags ORDER BY id DESC LIMIT 10 OFFSET 1), b AS (SELECT id,k,tag AS name,tag AS dup FROM a WHERE tag IS NULL OR tag LIKE 'sh%' OR id>6 LIMIT 8 OFFSET 1) SELECT k,min(name),max(dup),count(name),count(*),sum(id) FROM (SELECT id,k,name,dup FROM b WHERE name IS NULL OR name<>'') c GROUP BY k ORDER BY k

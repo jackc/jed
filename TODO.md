@@ -645,6 +645,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] [Integer chains and grouping](spec/design/go-typed-execution.md#integer-chains-and-grouping-in-rust-and-typescript)
     in Rust and TypeScript. Fuse COUNT, SUM, MIN and MAX over inline
     projections and owned CTE inputs with cost and memory limits.
+  - [x] [Text in Rust and TypeScript inline chains](spec/design/go-typed-execution.md#text-in-rust-and-typescript-inline-chains)
+    with reverse batches, predicate short-circuiting, projected aliases
+    and grouped text extrema alongside integer aggregates.
 
 ---
 

@@ -96,7 +96,9 @@ rows stored in typed CTE blocks and read from them. The integer chain
 checks require zero packed row reconstructions, 83,986 inputs for the
 limited inline grouping and exactly 192 final spool pushes for both
 grouped cases. The materialized variant checks that one typed reader
-consumes all 38,000 retained rows in Rust and TypeScript. A dash marks a
+consumes all 38,000 retained rows in Rust and TypeScript. The reverse text
+chain must consume 91,776 typed inputs with zero packed row reconstructions
+and 96 final spool pushes. A dash marks a
 counter without a probe. Session cost deltas must match across cores
 and equal the cursor costs for these queries. Traces
 exclude open and preparation. They measure specific operations, so zero
