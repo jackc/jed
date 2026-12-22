@@ -36,7 +36,11 @@
     {"name": "decimal_rank", "rows": 10,
      "sql": "SELECT k,sum(p)::text FROM (SELECT k,price*v AS p FROM readings ORDER BY id) d GROUP BY k HAVING avg(p)>0 ORDER BY sum(p)+0.25 DESC,k LIMIT 10 OFFSET 3"},
     {"name": "text_rank", "rows": 10,
-     "sql": "SELECT k,min(s),max(s) FROM (SELECT id%16384 AS k,status AS s FROM shipments ORDER BY id) d GROUP BY k HAVING count(s)>4 ORDER BY min(s)||max(s),k LIMIT 10"}
+     "sql": "SELECT k,min(s),max(s) FROM (SELECT id%16384 AS k,status AS s FROM shipments ORDER BY id) d GROUP BY k HAVING count(s)>4 ORDER BY min(s)||max(s),k LIMIT 10"},
+    {"name": "control_ghaving_rank"},
+    {"name": "control_totals_pair"},
+    {"name": "base_text_rank", "rows": 10,
+     "sql": "SELECT id%16384 AS k,min(status),max(status) FROM shipments GROUP BY id%16384 HAVING count(status)>4 ORDER BY min(status)||max(status),k LIMIT 10"}
   ],
-  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"]]
+  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"]]
 }
