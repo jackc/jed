@@ -36,6 +36,11 @@ Run `mise run experiment:go-executor-audit groupcost-decimal` for
 The `groupcost-decimal-check` mode repeats six unlimited cases with
 longer samples. Run the modes separately.
 
+Run `mise run experiment:go-executor-audit groupcost-extrema` for
+[decimal and text extrema under cost ceilings](../../spec/design/go-typed-execution.md#measurements-for-metered-extrema).
+The `groupcost-extrema-check` mode repeats three cases with longer
+samples both with and without the ceiling.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached

@@ -4143,3 +4143,48 @@ charge once with the winners after group admission. If a reservation
 fails, ordinary execution resumes with the previous winners and
 no charge for the rejected batch. Keep the existing scan checkpoints,
 memory peaks in bytes, collation eligibility and pipeline rules.
+
+### Measurements for metered extrema
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/extremacost.tsv)
+compare fd79211ff with 7ebc9e859 on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process ran three warmups and twelve measured
+executions per case. The runner used a statement ceiling of one
+billion units and repeated the same workload without a ceiling.
+Times are medians for complete prepared queries including checksums.
+
+| Query | Ceiling before ms | Ceiling after ms | Speedup | Unlimited after ms |
+|---|---:|---:|---:|---:|
+| Decimal MIN, MAX, SUM and COUNT ordered by all four | 78.22 | 6.74 | 11.60× | 6.57 |
+| Grouped decimal bounds | 23.69 | 2.90 | 8.18× | 3.08 |
+| Grouped 16-byte decimal bounds | 27.05 | 3.05 | 8.88× | 3.01 |
+| Grouped decimal product bounds | 36.88 | 4.33 | 8.52× | 4.34 |
+| Filtered whole-table decimal bounds | 8.16 | 0.42 | 19.34× | 0.42 |
+| Short text bounds | 28.39 | 4.71 | 6.03× | 4.60 |
+| Long text bounds | 36.37 | 7.02 | 5.18× | 6.92 |
+| Concatenated text bounds | 42.84 | 5.75 | 7.45× | 5.78 |
+| Wide UTF-8 text and COUNT, whole table | 10.28 | 0.96 | 10.67× | 0.85 |
+| Wide UTF-8 text and COUNT, 64 groups | 11.33 | 1.63 | 6.96× | 1.57 |
+| Repeated equal text and COUNT, whole table | 13.49 | 1.60 | 8.45× | 1.60 |
+
+The wide UTF-8 cases read 25,000 rows. The others read 100,000 rows
+and the grouped queries among them return ten of 16,384 groups.
+Every metered extrema case improved in all six pairs. The mixed
+decimal query dropped from 122.29 to 4.13 MB allocated per execution
+and from 593,014 to 976 allocations. Concatenated text dropped from
+57.38 to 3.79 MB. The benchmark binary's code grew by 608 bytes.
+
+[Longer samples](../../bench/go-row-materialization/results/2026-12-21/extremacost-recheck.tsv)
+used nine warmups and 96 executions. Two increases in the short
+runs, 4.7% for unlimited grouped decimal bounds and 4.5% for the
+metered SUM and AVG control, measured +0.3% and −0.2% respectively.
+Unlimited equal text took 1.4% longer. The metered equal text and
+grouped decimal bounds cases ran 8.26× and 8.31× faster. Checksums,
+fingerprints, row counts and iterations matched in all 180 comparisons.
+
+The [shared cases](../conformance/suites/query/typed_text_extrema.test)
+leave one unit of headroom for whole-table text extrema and grouped
+text and decimal extrema. Go tests also cover a blocked replacement,
+competing ceilings, a late filter error and spill. Reproduce with
+`mise run experiment:go-executor-audit groupcost-extrema` and then
+`mise run experiment:go-executor-audit groupcost-extrema-check`.

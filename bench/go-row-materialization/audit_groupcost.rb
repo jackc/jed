@@ -8,7 +8,12 @@ edit("bench/go/internal/bench/runner.go") do |s|
   s
 end
 
-if MODE.start_with?("groupcost-decimal")
+if MODE.start_with?("groupcost-extrema")
+  baseline = "fd79211ff36870e0613fecd878e21b1e171466fd"
+  cases = %w[control_reuse_mixed control_bounds_pair control_bounds_wide control_bounds_expr
+             control_bounds_scan control_textwin_pair control_textwin_long control_textwin_expr
+             control_textwidth_wide control_textwidth_ties control_textwidth_group control_totals_pair]
+elsif MODE.start_with?("groupcost-decimal")
   baseline = "66ca3bc786e8ae53fc0249bc48e694da4e1148e8"
   cases = %w[control_reuse_three control_reuse_expr control_totals_pair control_totals_wide
              control_totals_expr control_counts_pair control_counts_expr control_totals_scan
@@ -20,7 +25,10 @@ else
              control_reuse_three control_mixed_order full_scan_typed_project]
 end
 settings = {"default" => "", "ceiling" => "limited_cost"}
-if MODE == "groupcost-decimal-check"
+if MODE == "groupcost-extrema-check"
+  cases = %w[control_totals_pair control_bounds_pair control_textwidth_ties]
+  iterations(cases, 9, 96)
+elsif MODE == "groupcost-decimal-check"
   settings.delete("ceiling")
   scans = %w[control_counts_scan control_totals_scan]
   groups = %w[control_iavg_mixed control_totals_pair control_reuse_three control_gorder_top]
