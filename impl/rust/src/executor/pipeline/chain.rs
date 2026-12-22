@@ -450,7 +450,9 @@ impl Chain {
                     *slot = p.eval(|x| row.read(x))?;
                 }
             }
-            self.fixed.eval(stage.decimal_ops.clone(), row, pending)?;
+            if !stage.decimal_ops.is_empty() {
+                self.fixed.eval(stage.decimal_ops.clone(), row, pending)?;
+            }
             row = Source::Slots(&stage.slots);
         }
         if let Some(test) = &self.test
