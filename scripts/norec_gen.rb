@@ -6143,10 +6143,10 @@ end
 
 # AVG = sum::decimal / count::decimal (aggregates.md §3): long-divide to select_div_scale, rounding
 # half away from zero (decimal.md §4), rendered as jed prints a decimal. count 0 (empty/all-NULL) is NULL.
-def tlp_avg(sum, count)
+def tlp_avg(sum, count, min_scale: 0)
   return "NULL" if count.zero?
 
-  scale = tlp_div_scale(sum, count)
+  scale = [min_scale, tlp_div_scale(sum, count)].max
   q, r = (sum.abs * 10**scale).divmod(count)
   q += 1 if 2 * r >= count
   digits = q.to_s.rjust(scale + 1, "0")
@@ -7422,7 +7422,7 @@ end
 def gen_leaf_pipeline_group(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
              query.limit query.offset query.limit_short_circuit query.aggregates query.group_by
-             query.group_by_expr expr.case expr.text_concat]
+             query.group_by_expr expr.case expr.text_concat types.decimal expr.decimal_arithmetic]
   out, rows, str = seed_leaf_projections(seed, "grouped inline scan", extra)
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     body = "SELECT id,k%47 AS g,v*2 AS z FROM t ORDER BY id #{dir} LIMIT 891 OFFSET 81"
@@ -7477,6 +7477,25 @@ def gen_leaf_pipeline_group(seed)
     body = "SELECT id%29 AS k,tag AS name,n FROM a WHERE #{condition} LIMIT 480 OFFSET 13"
     sql = "WITH a AS (#{source}) SELECT k,'['||min(name)||']','['||max(name)||']',count(name),sum(n) FROM (#{body}) b GROUP BY k ORDER BY k"
     q(out, "ITTII", sql, expected)
+  end
+  # Integer-valued prices at scale two let the same exact division oracle
+  # cover wide products, nullable operands and an initially empty total.
+  stmt(out, "CREATE TABLE prices (id i32 PRIMARY KEY, price numeric(20,2), qty i32)")
+  prices = rows.map { |id, k, _, v| [id, k && k * 10_000_001, v] }
+  prices.each_slice(200) do |chunk|
+    values = chunk.map { |row| "(#{row.map(&str).join(',')})" }
+    stmt(out, "INSERT INTO prices VALUES #{values.join(',')}")
+  end
+  kept = prices.reverse.reject { |id,| (id % 3).zero? }.drop(7).take(623)
+  expected = kept.group_by { |id,| id % 37 }.sort.flat_map do |key, group|
+    products = group.filter_map { |_, p, n| p * n if p && n }
+    sum = products.sum
+    [key.to_s, products.empty? ? "NULL" : "#{sum}.00",
+     tlp_avg(sum, products.size, min_scale: 2), products.size.to_s]
+  end
+  [test, control].each do |condition|
+    body = "SELECT id%37 AS k,price*qty AS x FROM prices WHERE #{condition} ORDER BY id DESC LIMIT 623 OFFSET 7"
+    q(out, "IDDI", "SELECT k,sum(x),avg(x),count(x) FROM (#{body}) d GROUP BY k ORDER BY k", expected)
   end
   out.join("\n") + "\n"
 end

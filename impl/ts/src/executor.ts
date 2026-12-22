@@ -35851,7 +35851,7 @@ export class Engine {
       const store = this.relationSnap(base.db, base.tableName).store(base.tableName);
       if (!grouped && !chain.stages.length &&
           !plan.aggSpecs.some(s => s.plan === "min" || s.plan === "max") &&
-          !store.columnTypes().some((t, c) => scan.relMasks[0]![c] && t.kind === "scalar" && isText(t.scalar)))
+          !store.columnTypes().some((t, c) => scan.relMasks[0]![c] && t.kind === "scalar" && (t.fixedDec || isText(t.scalar))))
         return null;
       source = { store };
       producers = [scan, ...chain.stages.map(s => s.plan)];
@@ -35886,7 +35886,7 @@ export class Engine {
     try {
       for (const [key, state] of groups) {
         if (shouldCooperate()) yield COOPERATE;
-        const row = typedGroupRow(grouped, key, state);
+        const row = typedGroupRow(plan, key, state);
         if (out) out.push(row);
         else {
           meter.admitRow(row);

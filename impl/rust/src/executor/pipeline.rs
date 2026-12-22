@@ -2,6 +2,7 @@
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 mod chain;
+mod fixed;
 mod owned;
 mod predicate;
 pub(crate) use owned::CteBuffer;

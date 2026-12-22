@@ -32,6 +32,7 @@ struct Project {
     matches: i64,
     count: i64,
     unit: i64,
+    decimal_ops: std::ops::Range<usize>,
     exprs: Vec<Option<IntegerProjection>>,
     slots: Vec<Option<i64>>,
 }
@@ -41,14 +42,20 @@ impl Project {
         plan: &SelectPlan,
         types: &[ColType],
         text: &mut Vec<Option<usize>>,
+        fixed: &mut fixed::Program,
         leaf: bool,
     ) -> Option<Self> {
         let test = Test::bind(plan, types, text, leaf)?;
         let mut exprs = Vec::new();
         // Renaming or duplicating a text column just forwards its leaf slot.
+        let start = fixed.values.len();
+        let mut decimal = vec![None; plan.projections.len()];
         let mut aliases = vec![None; plan.projections.len()];
         for (c, expr) in plan.projections.iter().enumerate() {
-            if let RExpr::Column(i) = expr
+            if matches!(plan.column_types[c], ResolvedType::Decimal) {
+                decimal[c] = Some(fixed.bind(expr, types)?);
+                exprs.push(None);
+            } else if let RExpr::Column(i) = expr
                 && let Some(slot) = text[*i]
             {
                 aliases[c] = Some(slot);
@@ -58,6 +65,7 @@ impl Project {
             }
         }
         *text = aliases;
+        fixed.columns = decimal;
         Some(Self {
             test,
             skip: plan.offset.unwrap_or_default(),
@@ -71,6 +79,7 @@ impl Project {
                     .map(IntegerProjection::cost)
                     .sum::<i64>(),
             slots: vec![None; plan.projections.len()],
+            decimal_ops: start..fixed.values.len(),
             exprs,
         })
     }
@@ -85,9 +94,21 @@ enum Fold {
     Max(usize),
     Text(usize, bool),
     CountText(usize),
+    CountDecimal(usize),
+    Decimal {
+        slot: fixed::Slot,
+        index: usize,
+        first: bool,
+        avg: bool,
+    },
 }
 impl Fold {
-    fn bind(spec: &AggSpec, text: &[Option<usize>]) -> Option<Self> {
+    fn bind(
+        spec: &AggSpec,
+        text: &[Option<usize>],
+        fixed: &fixed::Program,
+        totals: &mut Vec<usize>,
+    ) -> Option<Self> {
         if !vectorized_spec_eligible(spec) {
             return None;
         }
@@ -101,6 +122,27 @@ impl Fold {
                 }
                 _ => None,
             };
+        }
+        if let Some(RExpr::Column(c)) = spec.operand
+            && let Some(&Some(slot)) = fixed.columns.get(c)
+        {
+            if matches!(spec.plan, AggPlan::Count) {
+                return Some(Self::CountDecimal(slot.index));
+            }
+            if !matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg) {
+                return None;
+            }
+            let prev = totals.iter().position(|&n| n == slot.index);
+            let index = prev.unwrap_or_else(|| {
+                totals.push(slot.index);
+                totals.len() - 1
+            });
+            return Some(Self::Decimal {
+                slot,
+                index,
+                first: prev.is_none(),
+                avg: matches!(spec.plan, AggPlan::Avg),
+            });
         }
         match (&spec.plan, &spec.operand) {
             (AggPlan::CountStar, None) => Some(Self::Star),
@@ -121,7 +163,7 @@ struct Winner {
 struct Group {
     key: Option<i64>,
     values: Vec<Option<i64>>,
-    // Only text extrema need owned storage. Keep numeric state compact.
+    totals: Vec<fixed::Total>,
     winners: Vec<Option<Winner>>,
 }
 
@@ -228,6 +270,7 @@ impl Budget {
 }
 
 struct Chain {
+    fixed: fixed::Program,
     text_cols: Vec<usize>,
     stages: Vec<Project>,
     test: Option<Test>,
@@ -267,6 +310,7 @@ impl Chain {
                 }
             }
         }
+        let mut fixed = fixed::Program::default();
         let mut stages = Vec::new();
         let mut projected = None;
         for p in producers {
@@ -274,6 +318,7 @@ impl Chain {
                 p,
                 projected.as_deref().unwrap_or(types),
                 &mut text,
+                &mut fixed,
                 data.is_none() && projected.is_none(),
             )?);
             projected = Some(
@@ -281,6 +326,9 @@ impl Chain {
                     .iter()
                     .map(|t| match t {
                         ResolvedType::Int(t) => Some(ColType::Scalar(*t)),
+                        ResolvedType::Decimal if data.is_none() => {
+                            Some(ColType::Scalar(ScalarType::Decimal))
+                        }
                         ResolvedType::Text => Some(ColType::Scalar(ScalarType::Text)),
                         _ => None,
                     })
@@ -289,13 +337,16 @@ impl Chain {
         }
         let schema = projected.as_deref().unwrap_or(types);
         let test = Test::bind(plan, schema, &text, false)?;
+        let mut totals = Vec::new();
         let folds = plan
             .agg_specs
             .iter()
-            .map(|spec| Fold::bind(spec, &text))
+            .map(|spec| Fold::bind(spec, &text, &fixed, &mut totals))
             .collect::<Option<Vec<_>>>()?;
         let key = plan.group_keys.first().copied();
-        if key.is_some_and(|i| text[i].is_some()) {
+        if key
+            .is_some_and(|i| text[i].is_some() || fixed.columns.get(i).is_some_and(Option::is_some))
+        {
             return None;
         }
         let width = plan.group_keys.len();
@@ -316,6 +367,7 @@ impl Chain {
             output: MEMORY_ROW + (width + folds.len()) as i64 * MEMORY_VALUE,
         };
         Some(Self {
+            fixed,
             text_cols,
             stages,
             test,
@@ -340,11 +392,16 @@ impl Chain {
         if !budget.groups(meter, at as i64 + 1) {
             return Err(());
         }
+        let mut totals = Vec::new();
         let mut winners = Vec::new();
         let values = folds
             .iter()
             .map(|op| match op {
-                Fold::Star | Fold::Count(_) | Fold::CountText(_) => Some(0),
+                Fold::Star | Fold::Count(_) | Fold::CountText(_) | Fold::CountDecimal(_) => Some(0),
+                Fold::Decimal { first: true, .. } => {
+                    totals.push(fixed::Total::default());
+                    None
+                }
                 Fold::Text(..) => {
                     winners.push(None);
                     None
@@ -355,6 +412,7 @@ impl Chain {
         groups.push(Group {
             key,
             values,
+            totals,
             winners,
         });
         Ok(at)
@@ -392,6 +450,7 @@ impl Chain {
                     *slot = p.eval(|x| row.read(x))?;
                 }
             }
+            self.fixed.eval(stage.decimal_ops.clone(), row, pending)?;
             row = Source::Slots(&stage.slots);
         }
         if let Some(test) = &self.test
@@ -430,6 +489,24 @@ impl Chain {
                         update_winner(winner, v, min, pending, &mut self.budget, meter)?;
                     }
                 }
+                Fold::CountDecimal(i) => {
+                    *state = Some(state.unwrap() + i64::from(self.fixed.values[i].is_some()))
+                }
+                Fold::Decimal {
+                    slot, index, first, ..
+                } => {
+                    if let Some(x) = self.fixed.values[slot.index] {
+                        let t = &mut group.totals[index];
+                        if first {
+                            t.add(x, slot)?;
+                        }
+                        *pending += t.charge;
+                        let (old, new) = t.payload();
+                        if !self.budget.replace(meter, old, new) {
+                            return Err(());
+                        }
+                    }
+                }
                 Fold::CountText(c) => *state = Some(state.unwrap() + i64::from(text[c].is_some())),
                 Fold::Star => *state = Some(state.unwrap() + 1),
                 Fold::Count(c) => *state = Some(state.unwrap() + i64::from(get(c).is_some())),
@@ -453,7 +530,7 @@ impl Chain {
         if self
             .budget
             .work
-            .is_some_and(|w| !group.winners.is_empty() && self.budget.held > w)
+            .is_some_and(|w| self.budget.reference == 0 && self.budget.held > w)
         {
             return Err(());
         }
@@ -471,15 +548,18 @@ impl Chain {
                 row.push(g.key.map_or(Value::Null, Value::Int))
             }
             let mut winners = g.winners.into_iter();
-            row.extend(g.values.into_iter().zip(&self.folds).map(|(n, op)| {
-                match op {
+            for (n, op) in g.values.into_iter().zip(&self.folds) {
+                row.push(match op {
+                    Fold::Decimal {
+                        slot, index, avg, ..
+                    } => g.totals[*index].finish(*slot, *avg)?,
                     Fold::Text(..) => winners
                         .next()
                         .unwrap()
                         .map_or(Value::Null, |w| Value::Text(w.value)),
                     _ => n.map_or(Value::Null, Value::Int),
-                }
-            }));
+                });
+            }
             if let Some(out) = &mut spool {
                 out.push(row)?
             } else {
@@ -519,7 +599,10 @@ pub(super) fn inline(
             .col_types()
             .iter()
             .zip(&base.rel_masks[0])
-            .any(|(ty, &used)| used && matches!(ty,ColType::Scalar(t) if t.is_text()))
+            .any(|(ty, &used)| {
+                used && (matches!(ty,ColType::Scalar(t) if t.is_text())
+                    || matches!(ty, ColType::FixedDecimal { .. }))
+            })
     {
         return Ok(None);
     }

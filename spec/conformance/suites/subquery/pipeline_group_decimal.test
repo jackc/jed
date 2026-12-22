@@ -1,0 +1,129 @@
+# Exact fixed-scale arithmetic in inline producers and shared totals.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.aggregates, query.group_by, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.i64, types.text, types.decimal, types.decimal_signed_scale, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE prices (id integer PRIMARY KEY, k integer, price numeric(12,2), qty bigint, fee numeric(8,5), wide numeric(38,2), lot numeric(4,-2))
+
+statement ok
+INSERT INTO prices VALUES (1,0,1.20,3,0.00001,999999999999999999999999999999999999.99,150),(2,0,-0.40,4,0.00002,-999999999999999999999999999999999999.99,-150),(3,0,NULL,1,0,0,0),(4,1,81.34,9007199254740993,-0.50000,9007199254740993.00,270),(5,1,81.34,-9007199254740993,0,0.01,-250),(6,1,-0.01,1,0.00001,NULL,99),(7,2,0,NULL,0,NULL,200),(8,NULL,0.00,0,NULL,0,0),(9,2,NULL,NULL,NULL,NULL,NULL)
+
+# Cancel products beyond the safe integer range. Keep the NULL key and all-NULL group.
+# max_query_memory_bytes: 8192
+# max_cost: 99
+# cost: 98
+query ITTII nosort
+SELECT k,sum(p)::text,avg(p)::text,count(p),count(*) FROM (SELECT k,price*qty AS p FROM prices ORDER BY id) d GROUP BY k ORDER BY k
+----
+0
+2.00
+1.00000000000000000000
+2
+3
+1
+-0.01
+-0.00333333333333333333
+3
+3
+2
+NULL
+NULL
+0
+2
+NULL
+0.00
+0.00000000000000000000
+1
+1
+
+# Reverse scan, mixed scales and interleaved totals led by different aggregates.
+# max_query_memory_bytes: 8192
+# max_cost: 169
+# cost: 168
+query ITTTT nosort
+WITH a AS (SELECT k,price*qty AS x,fee FROM prices ORDER BY id DESC LIMIT 7 OFFSET 1), b AS (SELECT k,x+fee AS p,x-fee AS q FROM a) SELECT k,avg(p)::text,sum(q)::text,sum(p)::text,avg(q)::text FROM b GROUP BY k ORDER BY k
+----
+0
+-1.59998000000000000000
+-1.60002
+-1.59998
+-1.60002000000000000000
+1
+-0.16999666666666666667
+0.48999
+-0.50999
+0.16333000000000000000
+2
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+
+# 16-byte coefficients, negative storage scale, and zero after cancellation.
+# max_query_memory_bytes: 8192
+# max_cost: 128
+# cost: 127
+query ITTT nosort
+SELECT k,avg(x)::text,sum(x)::text,sum(y)::text FROM (SELECT k,wide AS x,lot*price AS y FROM prices) d GROUP BY k ORDER BY k
+----
+0
+0.00000000000000000000
+0.00
+320.00
+1
+4503599627370496.5050
+9007199254740993.01
+-1.00
+2
+NULL
+NULL
+0.00
+NULL
+0.00000000000000000000
+0.00
+0.00
+
+# Nested arithmetic in a whole fold.
+# max_query_memory_bytes: 8192
+# max_cost: 113
+# cost: 112
+query TT nosort
+SELECT sum(a)::text,avg(a)::text FROM (SELECT (price+fee)*qty AS a FROM prices) d
+----
+-4503599627370494.50988
+-900719925474098.90198
+
+# A product beyond i128 is an exact decimal result.
+# max_query_memory_bytes: 8192
+# max_cost: 125
+# cost: 124
+query T nosort
+SELECT sum(a)::text FROM (SELECT wide*wide AS a FROM prices ORDER BY id LIMIT 1) d
+----
+999999999999999999999999999999999999980000000000000000000000000000000000.0001
+
+# An empty whole fold still emits its single result.
+# max_query_memory_bytes: 8192
+# max_cost: 5
+# cost: 4
+query TTI nosort
+SELECT sum(a)::text,avg(a)::text,count(a) FROM (SELECT price*qty AS a FROM prices WHERE id>100) d
+----
+NULL
+NULL
+0
+
+# A refused batch must replay at the ordinary limit boundary.
+# max_cost: 98
+statement error 54P01
+SELECT k,sum(p)::text,avg(p)::text,count(p),count(*) FROM (SELECT k,price*qty AS p FROM prices ORDER BY id) d GROUP BY k ORDER BY k
+
+# No spill space. A tight query account must still see the group state.
+# work_mem: 0
+# max_query_memory_bytes: 128
+statement error 54P05
+SELECT k,sum(p)::text,avg(p)::text,count(p),count(*) FROM (SELECT k,price*qty AS p FROM prices ORDER BY id) d GROUP BY k ORDER BY k

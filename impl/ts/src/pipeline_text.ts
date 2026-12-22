@@ -5,13 +5,13 @@ import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
 import { TAG_INLINE_BARE } from "./leaf_compact.ts";
 import { type PNode, storedLeaf, storedIndex, type Span } from "./pmap.ts";
+import type { BatchWork } from "./typed_chain.ts";
 import { utf8CodePoints } from "./span_filter.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const empty = new Uint8Array(0);
 export type Winner = { bytes: Uint8Array; points: number };
-export type TextWork = { units: bigint };
 
 export class TextSlot implements Span {
   buf: Uint8Array = empty;
@@ -70,7 +70,7 @@ export function winnerText(w: Winner): string {
   return decoder.decode(w.bytes);
 }
 
-export function chargeText(work: TextWork, x: number, y: number) {
+export function chargeText(work: BatchWork, x: number, y: number) {
   const width = Math.min(x, y);
   if (width > 1) work.units += COSTS.varlenCompare * BigInt(width - 1);
 }
@@ -82,7 +82,7 @@ export type Check = (node: PNode | null, i: number) => boolean | null;
 export function bindPredicate(
   expr: RExpr,
   text: (TextSlot | undefined)[],
-  work: TextWork,
+  work: BatchWork,
   integer: (e: RExpr) => Check | null,
   qual = true,
   depth = 16,

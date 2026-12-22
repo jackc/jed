@@ -148,6 +148,9 @@ can also add, subtract or multiply their unscaled integers directly. Both operan
 result must be exact safe integers. Addition and subtraction require equal scales, and
 multiplication adds the scales. Charge the operator even on NULL, and the same logical
 operand groups and running-sum groups as the ordinary expression and fold.
+The [inline chain](go-typed-execution.md#fixed-decimals-in-rust-and-typescript-inline-chains)
+can instead use bounded bigint coefficients for mixed scales and products
+beyond the safe integer range, with the same charges.
 Declarability is unchanged: `numeric(p,s)` still requires
 `p ≤ max_precision = 1000` and `|s| ≤ 1000` (also PG's rule), so a *constrained* column never
 approaches the format caps — only unconstrained `numeric` values can.

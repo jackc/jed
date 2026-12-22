@@ -16,7 +16,7 @@ export type IntegerReader = (node: PNode | null, i: number) => number;
 export function integerReader(
   expr: RExpr,
   types: ColType[],
-  slots?: Float64Array[],
+  slots?: (Float64Array | undefined)[],
 ): IntegerReader | null {
   if (expr.kind === "constInt") {
     const n = Number(expr.value);
@@ -75,7 +75,11 @@ export function integerComparison(expr: RExpr) {
   return { lhs: expr.lhs, cost: operatorCost(op), test };
 }
 
-export function integerProjection(expr: RExpr, types: ColType[], slots?: Float64Array[]) {
+export function integerProjection(
+  expr: RExpr,
+  types: ColType[],
+  slots?: (Float64Array | undefined)[],
+) {
   const arith = expr.kind === "arith" ? expr : null;
   const op = arith?.op;
   if (

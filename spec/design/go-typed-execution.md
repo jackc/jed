@@ -5132,3 +5132,22 @@ Use the ordered evaluator for collated extrema, unsupported patterns,
 deferred or compressed text and any attempted fold that could hit an
 error, limit or handover. The [ceiling rules](cost.md#61-the-columnar-lanes-under-a-ceiling)
 apply to the entire attempt.
+
+### Fixed decimals in Rust and TypeScript inline chains
+
+Carry an exact signed coefficient and a statically known display scale
+through inline projections. Normalize negative storage scales on read.
+For addition and subtraction align coefficients to the larger scale.
+For multiplication add the scales. An integer input has scale zero.
+Keep zeros at the result scale and NULL separate. Restrict speculation
+to bounded operands and intermediates as in [cost §6.1](cost.md#61-the-columnar-lanes-under-a-ceiling).
+On a width miss, replay the pure chain with the ordinary decimal evaluator.
+An implementation width miss is never a SQL overflow.
+
+For each group, SUM and AVG over the same slot can share the exact total
+and non-NULL count. Preserve the accumulator's initial scale zero, charge
+each logical addition against the pre-update total, and apply each
+logical payload change in aggregate order, including shrinkage after
+cancellation. Only finalize AVG by division, using the existing
+[decimal rules](decimal.md). Keep the ordinary group output and ordering
+boundary, including its spill and memory charges.

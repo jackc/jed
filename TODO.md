@@ -648,6 +648,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] [Text in Rust and TypeScript inline chains](spec/design/go-typed-execution.md#text-in-rust-and-typescript-inline-chains)
     with reverse batches, predicate short-circuiting, projected aliases
     and grouped text extrema alongside integer aggregates.
+  - [x] [Fixed decimals in Rust and TypeScript inline chains](spec/design/go-typed-execution.md#fixed-decimals-in-rust-and-typescript-inline-chains)
+    with exact arithmetic projections and shared grouped SUM and AVG.
 
 ---
 

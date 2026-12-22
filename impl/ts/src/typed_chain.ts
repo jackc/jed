@@ -4,6 +4,7 @@ import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import type { RExpr, SelectPlan } from "./executor.ts";
+import { bindDecimal, DecimalTotal, type DecimalSlot, type DecimalOp } from "./pipeline_decimal.ts";
 import type { CteBuffer } from "./integer_cte.ts";
 import {
   integerComparison,
@@ -16,21 +17,20 @@ import { type PNode, unboundedBound } from "./pmap.ts";
 import { postJoinFilter } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { isText } from "./types.ts";
-import {
-  bindPredicate,
-  chargeText,
-  TextSlot,
-  type TextWork,
-  type Winner,
-  winnerText,
-} from "./pipeline_text.ts";
+import { bindPredicate, chargeText, TextSlot, type Winner, winnerText } from "./pipeline_text.ts";
 import { intValue, nullValue, textValue } from "./value.ts";
 
+export type BatchWork = { units: bigint };
 type Owned = Exclude<CteBuffer, Row[]>;
 export type ChainSource = { store: TableStore } | { data: Owned };
-type Slots = Float64Array[];
+type Slots = (Float64Array | undefined)[];
+type DecimalSlots = (DecimalSlot | undefined)[];
 type TextSlots = (TextSlot | undefined)[];
-type State = { values: number[]; winners: (Winner | undefined)[] | null };
+type State = {
+  totals: DecimalTotal[] | null;
+  values: number[];
+  winners: (Winner | undefined)[] | null;
+};
 
 type Stage = {
   pass: ((node: PNode | null, i: number) => boolean | null) | null;
@@ -44,6 +44,8 @@ type Stage = {
   left: number;
   cols: (IntegerReader | null)[];
   aliases: TextSlots;
+  decimal: DecimalSlots;
+  ops: DecimalOp[];
   output: Slots;
 };
 
@@ -52,7 +54,7 @@ function bindTest(
   source: ChainSource,
   slots: Slots | undefined,
   text: TextSlots,
-  work: TextWork,
+  work: BatchWork,
 ) {
   if (!filter) return { pass: null, testCost: 0n };
   const fixed = integerTest(filter, source, slots);
@@ -89,15 +91,27 @@ function bindProject(
   source: ChainSource,
   slots: Slots | undefined,
   text: TextSlots,
-  work: TextWork,
+  work: BatchWork,
+  prior: DecimalSlots,
 ): Stage | null {
   // A downstream WHERE may already have moved into an earlier producer.
   const test = bindTest(slots ? postJoinFilter(plan) : plan.filter, source, slots, text, work);
   if (!test) return null;
   const cols: (IntegerReader | null)[] = [];
   const aliases: TextSlots = [];
+  const decimal: DecimalSlots = [];
+  const ops: DecimalOp[] = [];
   let emitCost = COSTS.rowProduced;
-  for (const expr of plan.projections) {
+  for (const [c, expr] of plan.projections.entries()) {
+    if (plan.columnTypes[c]?.kind === "decimal") {
+      if (!("store" in source)) return null;
+      const d = bindDecimal(expr, source.store.columnTypes(), slots, prior, ops, work);
+      if (!d) return null;
+      decimal[c] = d;
+      aliases.push(undefined);
+      cols.push(null);
+      continue;
+    }
     const slot = expr.kind === "column" ? text[expr.index] : undefined;
     aliases.push(slot);
     if (slot) {
@@ -124,7 +138,9 @@ function bindProject(
     left,
     cols,
     aliases,
-    output: cols.map(() => new Float64Array(1)),
+    decimal,
+    ops,
+    output: cols.map((read) => (read ? new Float64Array(1) : undefined)),
   };
 }
 
@@ -138,7 +154,7 @@ export function* typedChainSteps(
   work: number,
   meter: Meter,
 ): Steps<Map<number, State> | null> {
-  const dynamic: TextWork = { units: 0n };
+  const dynamic: BatchWork = { units: 0n };
   const reads: TextSlot[] = [];
   let text: TextSlots = [];
   if ("store" in source) {
@@ -159,14 +175,16 @@ export function* typedChainSteps(
       )
     : undefined;
   let slots = input;
+  let decimal: DecimalSlots = [];
   const stages: Stage[] = [];
   for (const p of producers) {
     if (p.deferredBoundInits || p.limit === 0n) return null;
-    const stage = bindProject(p, source, slots, text, dynamic);
+    const stage = bindProject(p, source, slots, text, dynamic, decimal);
     if (!stage) return null;
     stages.push(stage);
     slots = stage.output;
     text = stage.aliases;
+    decimal = stage.decimal;
   }
   if (!slots) return null;
   const values = slots;
@@ -174,13 +192,24 @@ export function* typedChainSteps(
   if (!residual) return null;
   const { pass, testCost } = residual;
   const key = plan.groupKeys[0];
-  if (key !== undefined && text[key]) return null;
+  if (key !== undefined && (text[key] || decimal[key])) return null;
   let extrema = false;
-  const folds: { op: string; c: number; lane?: TextSlot }[] = [];
+  const totals = new Map<DecimalSlot, number>();
+  const folds: { op: string; c: number; lane?: TextSlot; slot?: DecimalSlot; first?: number }[] =
+    [];
   for (const spec of plan.aggSpecs) {
     const op = spec.plan;
     if (op === "countStar") folds.push({ op, c: 0 });
-    else if (
+    else if (spec.operand?.kind === "column" && decimal[spec.operand.index]) {
+      const c = spec.operand.index;
+      const slot = decimal[c]!;
+      if (op === "count") folds.push({ op, c, slot });
+      else if (op === "sumDecimal" || op === "avg") {
+        const first = totals.get(slot) ?? folds.length;
+        totals.set(slot, first);
+        folds.push({ op, c, slot, first });
+      } else return null;
+    } else if (
       spec.operand?.kind === "column" &&
       (op === "count" || op === "sumInt" || op === "min" || op === "max")
     ) {
@@ -205,13 +234,27 @@ export function* typedChainSteps(
     held = bytes;
     return true;
   }
+  function replace(change: number) {
+    if (change >= 0) return admit(held + change);
+    held += change;
+    meter.releaseQuery(-change);
+    return true;
+  }
   function create(k: number) {
     const bytes = data ? (groups.size + 1) * entry : held + entry;
     if ((work && bytes > work) || !admit(bytes)) return null;
     const state: State = {
       values: folds.map(({ op }) => (op === "countStar" || op === "count" ? 0 : NULL_INTEGER)),
       winners: extrema ? [] : null,
+      totals: totals.size ? [] : null,
     };
+    if (state.totals) {
+      for (const [i, fold] of folds.entries()) {
+        if (fold.first !== undefined)
+          state.totals[i] =
+            fold.first === i ? new DecimalTotal(fold.slot!.scale) : state.totals[fold.first]!;
+      }
+    }
     groups.set(k, state);
     return state;
   }
@@ -272,6 +315,7 @@ export function* typedChainSteps(
           if (Number.isNaN(x)) return false;
           s.output[c]![0] = x;
         }
+        for (let n = 0; n < s.ops.length; n++) if (!s.ops[n]!(node!, j)) return false;
         s.emitted++;
         j = 0;
       }
@@ -287,10 +331,21 @@ export function* typedChainSteps(
       const group = state.values;
       folded++;
       for (let a = 0; a < folds.length; a++) {
-        const { op, c, lane } = folds[a]!;
+        const { op, c, lane, slot, first } = folds[a]!;
         const old = group[a]!;
         if (op === "countStar") {
           group[a] = old + 1;
+          continue;
+        }
+        if (slot) {
+          if (slot.value === null) continue;
+          if (op === "count") group[a] = old + 1;
+          else {
+            const t = state.totals![a]!;
+            if (first === a) t.add(slot.value);
+            dynamic.units += t.charge;
+            if (work && !replace(t.change)) return false;
+          }
           continue;
         }
         if (lane) {
@@ -307,11 +362,7 @@ export function* typedChainSteps(
           }
           if (work) {
             const change = lane.end - lane.start - (winner?.bytes.length ?? 0);
-            if (change > 0 && !admit(held + change)) return false;
-            if (change < 0) {
-              held += change;
-              meter.releaseQuery(-change);
-            }
+            if (!replace(change)) return false;
           }
           state.winners![a] = lane.copy();
           continue;
@@ -370,10 +421,15 @@ export function* typedChainSteps(
   return groups;
 }
 
-export function typedGroupRow(grouped: boolean, k: number, state: State): Row {
+export function typedGroupRow(plan: SelectPlan, k: number, state: State): Row {
   const box = (x: number) => (x === NULL_INTEGER ? nullValue() : intValue(BigInt(x)));
-  const row: Row = grouped ? [box(k)] : [];
+  const row: Row = plan.groupKeys.length ? [box(k)] : [];
   for (const [i, value] of state.values.entries()) {
+    const total = state.totals?.[i];
+    if (total) {
+      row.push(total.finish(plan.aggSpecs[i]!.plan === "avg"));
+      continue;
+    }
     const w = state.winners?.[i];
     row.push(w ? textValue(winnerText(w)) : box(value));
   }

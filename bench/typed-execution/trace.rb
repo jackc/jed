@@ -9,7 +9,7 @@ module TypedTrace
     traces.each do |lang, results|
       files = ->(name) { Integer(results.fetch(name).fetch("scratch_files")) }
       abort "spill controls failed for #{lang}" unless files["spill"].positive? && files["resident"].zero?
-      %w[derived inline empty].each do |name|
+      %w[derived inline empty control_totals_pipeline].each do |name|
         counts = results.fetch(name)
         next if Integer(counts.fetch("packed_rows")).zero? &&
                 Integer(counts.fetch("pipeline_batches")).positive? &&

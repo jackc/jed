@@ -559,6 +559,25 @@ impl Node {
         }
     }
 
+    /// Read the signed coefficient at the bound fixed decimal's storage scale.
+    pub(crate) fn decimal_at(
+        &self,
+        i: usize,
+        c: usize,
+        scale: i16,
+    ) -> std::result::Result<Option<i128>, ()> {
+        match self.stored(i) {
+            Some((p, at)) => Ok(p
+                .value_span(c, at)
+                .map(|b| crate::format::fixed_decimal_unscaled(&b))),
+            None => match &self.vals[i][c] {
+                Value::Decimal(d) => d.unscaled_i128(i32::from(scale)).map(Some).ok_or(()),
+                Value::Null => Ok(None),
+                _ => Err(()),
+            },
+        }
+    }
+
     /// Read a bound integer column without constructing a Value.
     pub(crate) fn integer_at(
         &self,
