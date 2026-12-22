@@ -120,28 +120,30 @@ export class Decimal {
 
   // fromBigInt is the exact decimal of an integer (the lossless int→decimal cast, scale 0).
   static fromBigInt(v: bigint): Decimal {
-    if (v >= MIN_SAFE_BIG && v <= MAX_SAFE_BIG) {
-      // The same limbs the bigint loop below produces, without a bigint operation per limb.
-      let m = Number(v);
-      const negative = m < 0;
-      if (negative) m = -m;
-      const small: number[] = [];
-      while (m !== 0) {
-        const q = Math.floor(m / BASE);
-        small.push(m - q * BASE);
-        m = q;
-      }
-      return new Decimal(small.length === 0 ? false : negative, 0, small);
-    }
+    return Decimal.fromCoefficient(v, 0);
+  }
+
+  // Exact signed coefficient at a nonnegative display scale. Unpack three
+  // limbs per bigint division until the remaining magnitude is safe.
+  static fromCoefficient(v: bigint, scale: number): Decimal {
+    if (v >= MIN_SAFE_BIG && v <= MAX_SAFE_BIG) return Decimal.fromUnscaledNumber(Number(v), scale);
     const neg = v < 0n;
     let mag = neg ? -v : v;
     const limbs: number[] = [];
-    const base = BigInt(BASE);
-    while (mag !== 0n) {
-      limbs.push(Number(mag % base));
-      mag /= base;
+    while (mag > MAX_SAFE_BIG) {
+      const chunk = Number(mag % 1_000_000_000_000n);
+      mag /= 1_000_000_000_000n;
+      const q = Math.floor(chunk / BASE);
+      const high = Math.floor(q / BASE);
+      limbs.push(chunk - q * BASE, q - high * BASE, high);
     }
-    return Decimal.fromParts(neg, 0, limbs);
+    let top = Number(mag);
+    while (top > 0) {
+      const q = Math.floor(top / BASE);
+      limbs.push(top - q * BASE);
+      top = q;
+    }
+    return new Decimal(neg, scale, limbs);
   }
 
   // fromRadixDigits is the integer whose radix-base (2, 8, or 16) digits are `digits` (ASCII, no
@@ -1141,16 +1143,16 @@ function selectDivScale(a: Decimal, b: Decimal): number {
 // most-significant digit group) and the leading group f (0..9999). Zero → [0, 0].
 function nbase4WeightLead(d: Decimal): [number, number] {
   if (d.isZero()) return [0, 0];
-  const digits = d.precision();
-  const e = digits - 1 - d.scale; // exponent of the leading significant digit
-  const w = Math.floor(e / 4);
-  const g = e - 4 * w + 1; // 1..4 leading-group decimal digits
-  const s = magToDecimalStr(d.limbs);
-  let f = 0;
-  for (let i = 0; i < g; i++) {
-    f = f * 10 + (i < s.length ? s.charCodeAt(i) - 48 : 0);
-  }
-  return [w, f];
+  const i = d.limbs.length - 1;
+  const top = d.limbs[i]!;
+  const w = i - Math.floor(d.scale / BASE_DIGITS);
+  const shift = d.scale % BASE_DIGITS;
+  if (!shift) return [w, top];
+  const divisor = 10 ** shift;
+  // A partial scale shift can move the entire top limb into the
+  // next group. Supply trailing zeros if there is no second limb.
+  if (top >= divisor) return [w, Math.floor(top / divisor)];
+  return [w - 1, Math.floor((top * BASE + (d.limbs[i - 1] ?? 0)) / divisor)];
 }
 
 // ============================================================================
@@ -1451,11 +1453,23 @@ function magPow10(e: number): number[] {
   return magMulPow10([1], e);
 }
 
-// magDivMod is long division: [quotient, remainder] of num / den (den != 0). Each quotient
-// limb is found by binary search in [0, BASE) — boring and identical across cores.
+// magDivMod returns [quotient, remainder] of num / den (den != 0).
 function magDivMod(num: number[], den: number[]): [number[], number[]] {
   if (magCmp(num, den) < 0) return [[], num.slice()];
-  const quo = new Array<number>(num.length).fill(0);
+  const quo = new Array<number>(num.length);
+  if (den.length <= 2) {
+    // Common for AVG. Each partial dividend is below 10^12 and a
+    // nonintegral quotient digit is at least 10^-8 from an integer.
+    const divisor = magToNumber(den);
+    let carry = 0;
+    for (let i = num.length - 1; i >= 0; i--) {
+      const n = carry * BASE + num[i]!;
+      const digit = Math.floor(n / divisor);
+      quo[i] = digit;
+      carry = n - digit * divisor;
+    }
+    return [magTrim(quo), safeLimbs(carry)];
+  }
   let rem: number[] = [];
   for (let i = num.length - 1; i >= 0; i--) {
     rem = magTrim([num[i]!, ...rem]); // rem = rem*BASE + num[i]

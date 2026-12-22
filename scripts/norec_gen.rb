@@ -7504,10 +7504,12 @@ def gen_leaf_pipeline_group(seed)
   end
   # Integer-valued prices at scale two let the same exact division oracle
   # cover wide products, nullable operands and an initially empty total.
-  stmt(out, "CREATE TABLE prices (id i32 PRIMARY KEY, price numeric(20,2), qty i32)")
-  prices = rows.map { |id, k, _, v| [id, k && k * 10_000_001, v] }
+  stmt(out, "CREATE TABLE prices (id i32 PRIMARY KEY, price numeric(20,2), qty i32, wide numeric(36,5))")
+  prices = rows.map { |id, k, _, v| [id, k && k * 10_000_001, v, k && k * (10**19 + 1)] }
   prices.each_slice(200) do |chunk|
-    values = chunk.map { |row| "(#{row.map(&str).join(',')})" }
+    values = chunk.map do |id, p, n, wide|
+      "(#{id},#{str.call(p)},#{str.call(n)},#{wide ? "#{wide}.00000" : 'NULL'})"
+    end
     stmt(out, "INSERT INTO prices VALUES #{values.join(',')}")
   end
   kept = prices.reverse.reject { |id,| (id % 3).zero? }.drop(7).take(623)
@@ -7531,6 +7533,16 @@ def gen_leaf_pipeline_group(seed)
   # A primary-key range and residual predicate select the same rows
   # directly. Repeating the product in three folds retains all three charges.
   range = "id>=#{kept.last.first} AND id<=#{kept.first.first}"
+  # Cross the sign bit and low 64-bit word of the packed coefficient.
+  # Compare grouped AVG with exact division on the ordinary CASE path.
+  averages = kept.group_by { |id,| id % 37 }.sort.flat_map do |key, group|
+    values = group.filter_map { |row| row[3] }
+    [key.to_s, tlp_avg(values.sum, values.size, min_scale: 5)]
+  end
+  [[test, "avg(wide)"], [control, "sum(wide)/count(wide)"]].each do |condition, expr|
+    sql = "SELECT id%37,#{expr} FROM prices WHERE #{range} AND #{condition} GROUP BY id%37 ORDER BY 1"
+    q(out, "ID", sql, averages)
+  end
   direct = "SELECT id%37,sum(price*qty),avg(price*qty),count(price*qty) FROM prices"
   [test, control].each do |condition|
     q(out, "IDDI", "#{direct} WHERE #{range} AND #{condition} GROUP BY id%37 ORDER BY 1", expected)

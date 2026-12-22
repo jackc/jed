@@ -1,7 +1,7 @@
 // Fixed-scale, nullable scratch slots for one row of an inline chain.
 // Operation order is projection order. Aliases forward the same slot.
 import type { ColType } from "./catalog.ts";
-import { COSTS, MEMORY_DECIMAL_GROUP } from "./costs.ts";
+import { MEMORY_DECIMAL_GROUP } from "./costs.ts";
 import { Decimal } from "./decimal.ts";
 import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
@@ -16,11 +16,23 @@ type Coefficient = bigint | null | undefined;
 
 // Keep every speculative operation bounded, including repeated squaring
 // through aliases. A wider result resumes in the ordinary evaluator.
-const limit = 10n ** 76n;
+const maxGroups = 19;
+const maxScale = 4 * maxGroups;
+// Scale alignment can double the bounded coefficient width. A running
+// total grows by at most the digits in its safe integer count.
+const groupLimits = Array.from({ length: 2 * maxGroups + 1 }, (_, i) => 10000n ** BigInt(i));
+const limit = groupLimits[maxGroups]!;
+
 function coefficient(d: Decimal): Coefficient {
-  if (d.limbs.length > 19) return undefined;
+  if (d.limbs.length > maxGroups) return undefined;
+  const small = d.unscaledNumber();
+  if (Number.isSafeInteger(small)) return BigInt(small);
   let n = 0n;
-  for (let i = d.limbs.length - 1; i >= 0; i--) n = n * 10000n + BigInt(d.limbs[i]!);
+  // Combine twelve digits at a time, including interior zero limbs.
+  for (let i = Math.floor((d.limbs.length - 1) / 3) * 3; i >= 0; i -= 3) {
+    const chunk = (d.limbs[i + 2] ?? 0) * 100_000_000 + (d.limbs[i + 1] ?? 0) * 10000 + d.limbs[i]!;
+    n = n * 1_000_000_000_000n + BigInt(chunk);
+  }
   return d.neg ? -n : n;
 }
 
@@ -29,6 +41,8 @@ function stored(c: number, scale: number, width: number) {
   const bias = width ? 1n << BigInt(width * 8 - 1) : 0n;
   const empty = new Uint8Array(0);
   const span: Span = { buf: empty, start: 0, end: 0 };
+  // Reuse views for packed slots without pinning a page after eviction.
+  const views = new WeakMap<Uint8Array, DataView>();
   return (node: PNode, i: number): Coefficient => {
     const n = colNumSlot(node, i, c);
     if (n === NULL_INTEGER) return null;
@@ -36,10 +50,22 @@ function stored(c: number, scale: number, width: number) {
     const leaf = storedLeaf(node, i);
     if (leaf && width) {
       if (!leaf.span(storedIndex(node, i), c, span)) return null;
-      let x = 0n;
-      for (let j = span.start; j < span.end; j++) x = (x << 8n) | BigInt(span.buf[j]!);
+      const buf = span.buf;
       span.buf = empty;
-      return (x - bias) * factor;
+      if (span.end - span.start !== width) return undefined;
+      // Packed coefficients are big-endian with the top sign bit flipped.
+      let view = views.get(buf);
+      if (!view) {
+        view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        if (buf === leaf.payload) views.set(buf, view);
+      }
+      const at = span.start;
+      let raw: bigint;
+      if (width === 16) raw = (view.getBigUint64(at) << 64n) | view.getBigUint64(at + 8);
+      else if (width === 8) raw = view.getBigUint64(at);
+      else raw = BigInt(width === 4 ? view.getUint32(at) : view.getUint16(at));
+      const x = raw - bias;
+      return scale < 0 ? x * factor : x;
     }
     const v = colAtNow(node, i, c);
     if (v?.kind === "null") return null;
@@ -48,11 +74,25 @@ function stored(c: number, scale: number, width: number) {
   };
 }
 
-function digits(x: bigint) {
-  return x === 0n ? 0 : (x < 0n ? -x : x).toString().length;
-}
-function groups(d: number) {
-  return Math.max(1, (d + 3) >> 2);
+// Count base-10000 groups directly for common coefficients. Zero has
+// no payload, but arithmetic always charges for at least one group.
+function sizeOf(x: bigint): number {
+  if (x === 0n) return 0;
+  const m = x < 0n ? -x : x;
+  if (m < groupLimits[4]!) {
+    if (m < groupLimits[2]!) return m < groupLimits[1]! ? 1 : 2;
+    return m < groupLimits[3]! ? 3 : 4;
+  }
+  if (m < groupLimits[5]!) return 5;
+  if (m < groupLimits[6]!) return 6;
+  let lo = 7,
+    hi = groupLimits.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (m < groupLimits[mid]!) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
 }
 
 function column(
@@ -77,7 +117,7 @@ function column(
   const t = types[c];
   if (t?.kind !== "scalar" || t.host || (!t.fixedDec && !isInteger(t.scalar))) return null;
   const scale = t.fixedDec?.scale ?? 0;
-  if (scale < -38 || scale > 76) return null;
+  if (scale < -38 || scale > maxScale) return null;
   const read = stored(c, scale, t.fixedDec?.width ?? 0);
   const slot: DecimalSlot = { scale: Math.max(0, scale), value: null };
   ops.push((node, i) => {
@@ -91,13 +131,13 @@ function column(
 
 // The IDs refer only to this stage. Children are bound on every visit so
 // nested operators also retain the cost of each logical occurrence.
-type Binding = { id: number; slot: DecimalSlot; unit: bigint };
+type Binding = { id: number; slot: DecimalSlot; uses: number };
 export class DecimalBindings {
   slots = new Map<string, Binding>();
   base = 0n;
 
   intern(key: string, slot: DecimalSlot): Binding {
-    const binding = { id: this.slots.size, slot, unit: COSTS.decimalWork };
+    const binding = { id: this.slots.size, slot, uses: 1 };
     this.slots.set(key, binding);
     return binding;
   }
@@ -115,7 +155,7 @@ export function bindDecimal(
   if (expr.kind === "constInt" || expr.kind === "constDecimal") {
     const scale = expr.kind === "constInt" ? 0 : expr.value.scale;
     const value = expr.kind === "constInt" ? expr.value : coefficient(expr.value);
-    if (value === undefined || scale > 76) return null;
+    if (value === undefined || scale > maxScale) return null;
     const key = `${expr.kind}:${scale}:${value}`;
     return stage.slots.get(key) ?? stage.intern(key, { scale, value });
   }
@@ -136,13 +176,13 @@ export function bindDecimal(
   const key = `${op}:${left.id}:${right.id}`;
   const prev = stage.slots.get(key);
   if (prev) {
-    prev.unit += COSTS.decimalWork;
+    prev.uses++;
     return prev;
   }
   const a = left.slot,
     b = right.slot;
   const scale = op === "mul" ? a.scale + b.scale : Math.max(a.scale, b.scale);
-  if (scale > 76) return null;
+  if (scale > maxScale) return null;
   const slot: DecimalSlot = { scale, value: null };
   const binding = stage.intern(key, slot);
   const da = scale - a.scale,
@@ -156,12 +196,22 @@ export function bindDecimal(
       slot.value = null;
       return true;
     }
-    const w =
-      op === "mul"
-        ? groups(digits(x)) * groups(digits(y))
-        : groups(Math.max(digits(x) + da, digits(y) + db));
-    work.units += BigInt(w - 1) * binding.unit;
-    const v = op === "mul" ? x * y : op === "add" ? x * fx + y * fy : x * fx - y * fy;
+    let w: number, v: bigint;
+    if (op === "mul") {
+      w = Math.max(1, sizeOf(x)) * Math.max(1, sizeOf(y));
+      v = x * y;
+    } else {
+      const lhs = da ? x * fx : x;
+      const rhs = db ? y * fy : y;
+      // A zero still owes the alignment shift in the logical digit count.
+      w = Math.max(
+        1,
+        lhs === 0n ? (da + 3) >> 2 : sizeOf(lhs),
+        rhs === 0n ? (db + 3) >> 2 : sizeOf(rhs),
+      );
+      v = op === "add" ? lhs + rhs : lhs - rhs;
+    }
+    work.decimal += (w - 1) * binding.uses;
     if (v <= -limit || v >= limit) return false;
     slot.value = v;
     return true;
@@ -172,29 +222,34 @@ export function bindDecimal(
 // Reuse the transition for every logical SUM/AVG on the same slot.
 export class DecimalTotal {
   sum = 0n;
-  count = 0n;
+  count = 0;
   size = 0;
   change = 0;
-  charge = 0n;
+  work = 0;
+  private finalized?: Decimal;
   readonly scale: number;
   constructor(scale: number) {
     this.scale = scale;
   }
 
   add(x: bigint) {
-    const before = this.count === 0n ? groups(this.scale) : this.size;
-    this.charge = BigInt(Math.max(before, groups(digits(x))) - 1) * COSTS.decimalWork;
+    const before = this.count === 0 ? (this.scale + 3) >> 2 : this.size;
+    this.work = Math.max(1, before, sizeOf(x)) - 1;
     this.sum += x;
     this.count++;
-    const size = (digits(this.sum) + 3) >> 2;
+    const size = sizeOf(this.sum);
     this.change = (size - this.size) * MEMORY_DECIMAL_GROUP;
     this.size = size;
+    return Number.isSafeInteger(this.count);
   }
 
   finish(avg: boolean): Decimal | null {
-    if (this.count === 0n) return null;
-    const d = Decimal.fromBigInt(this.sum);
-    const total = Decimal.fromParts(d.neg, this.scale, d.limbs);
-    return avg ? total.div(Decimal.fromBigInt(this.count)) : total.checkCap();
+    if (this.count === 0) return null;
+    // All input has been folded. SUM and AVG can use the same immutable
+    // coefficient even when AVG is finalized first.
+    this.finalized ??= Decimal.fromCoefficient(this.sum, this.scale);
+    return avg
+      ? this.finalized.div(Decimal.fromUnscaledNumber(this.count, 0))
+      : this.finalized.checkCap();
   }
 }

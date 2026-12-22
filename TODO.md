@@ -660,6 +660,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     using the chain accumulators for integer keys over full and bounded scans.
   - [x] [Share computed decimal operands in Rust and TypeScript](spec/design/go-typed-execution.md#shared-computed-decimal-operands-in-rust-and-typescript)
     and reuse exact SUM and AVG totals while preserving each logical charge.
+  - [x] [Profile and optimize TypeScript decimal scans and finalization](spec/design/go-typed-execution.md#typescript-decimal-scan-and-finalization-costs)
+    across packed slot widths, decimal work accounting and grouped AVG.
 
 ---
 

@@ -27,7 +27,7 @@ import { isDecimal, isText } from "./types.ts";
 import { bindPredicate, chargeText, TextSlot, type Winner } from "./pipeline_text.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
 
-export type BatchWork = { units: bigint };
+export type BatchWork = { units: bigint; decimal: number };
 type Owned = Exclude<CteBuffer, Row[]>;
 export type ChainSource = { store: TableStore; bound?: KeyBound } | { data: Owned };
 type Slots = (Float64Array | undefined)[];
@@ -213,7 +213,7 @@ export function* typedChainSteps(
   const eager = base && !base.store.isFileBacked() && meter.queryMemoryActive();
   const mask = leaf.relMasks[0]!;
   const variable = base?.store.anySpillableTouched(mask);
-  const dynamic: BatchWork = { units: 0n };
+  const dynamic: BatchWork = { units: 0n, decimal: 0 };
   const reads: TextSlot[] = [];
   let text: TextSlots = [];
   if ("store" in source) {
@@ -351,6 +351,7 @@ export function* typedChainSteps(
       s.previous = s.emitted;
     }
     dynamic.units = 0n;
+    dynamic.decimal = 0;
     const units = { pages: 0, decompress: 0 };
     const step = first <= end ? 1 : -1;
     next: for (let i = first; i !== end; i += step) {
@@ -410,8 +411,8 @@ export function* typedChainSteps(
           if (op === "count") group[a] = old + 1;
           else {
             const t = state.totals![a]!;
-            if (first === a) t.add(slot.value);
-            dynamic.units += t.charge;
+            if (first === a && !t.add(slot.value)) return false;
+            dynamic.decimal += t.work;
             if (work && !replace(t.change)) return false;
           }
           continue;
@@ -449,6 +450,12 @@ export function* typedChainSteps(
     }
     kept += folded;
     let pending = dynamic.units + BigInt(folded) * unit + BigInt(tested) * testCost;
+    // Decimal work is nonnegative. A safe final count implies every
+    // intermediate count was exact. On overflow retry the ordinary fold.
+    if (dynamic.decimal !== 0) {
+      if (!Number.isSafeInteger(dynamic.decimal)) return false;
+      pending += BigInt(dynamic.decimal) * COSTS.decimalWork;
+    }
     if (!data) pending += BigInt(scanned) * COSTS.storageRowRead;
     if (variable)
       pending +=

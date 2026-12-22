@@ -5250,3 +5250,18 @@ decimal work only when both inputs are present. Preserve each logical
 aggregate transition's charge and payload change in aggregate order as
 for [bare slots](#fixed-decimals-in-rust-and-typescript-inline-chains).
 Finalization, width retries, memory admission and spill boundaries are unchanged.
+
+### TypeScript decimal scan and finalization costs
+
+Measure scanning separately from finalizing many groups. Read wider
+fixed slots in big-endian words, undo the sign bias exactly, and extend
+negative scales before arithmetic. Determine base-10⁴ group counts from
+exact coefficient magnitudes, including zero, alignment shifts and
+prefixes on either side of a power of ten. The payload of a zero total
+has no limbs even though work uses at least one group.
+
+Bounded decimal work can accumulate as nonnegative safe integer units
+until the existing batch check, then enter the bigint meter with the
+shared cost weight. Decline before committing an inexact count.
+SUM and AVG over a shared total can reuse the final scaled decimal.
+AVG still applies the ordinary [division rules](decimal.md#4-arithmetic--exact-computation-pg-faithful-result-scale).

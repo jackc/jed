@@ -238,6 +238,12 @@ normalized.
 The [Go short division path](go-typed-execution.md#exact-decimal-avg-finalization)
 can compute each quotient limb directly when the scaled divisor fits
 in 64 bits. It retains the same exact remainder for rounding.
+The TypeScript core can use short division for one or two base-10⁴
+divisor limbs. Each partial dividend is below 10¹² and the quotient
+digit is below 10⁴. A nonintegral quotient is at least 10⁻⁸ from an
+integer, enough to take its floor exactly in binary64. The leading
+group for scale selection can be taken directly from the top two limbs,
+padding missing digits with zero.
 Division/modulo by zero traps **`22012`** (the integer trap, reused).
 
 **Overflow.** A constrained result (a `numeric(p,s)` column/CAST target) traps `22003` by the
