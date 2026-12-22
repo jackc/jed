@@ -18,7 +18,8 @@ names = %w[full_scan_relation_chain full_scan_typed_sort full_scan_group_dense_6
            base_join pushed join_rows cte_join control_join_cte_order]
 settings = {"default" => "", "finite" => "limited_memory"}
 
-if MODE == "memory-trace"
+if MODE.end_with?("-trace")
+  names << "control_totals_pipeline" if MODE == "memory-decimal-trace"
   # One measured query after warmup. Keep counters out of timing and pprof builds.
   iterations(names, 2, 1)
   require_relative "audit_probes"

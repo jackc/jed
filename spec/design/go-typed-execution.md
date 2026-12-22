@@ -4216,3 +4216,45 @@ existing output representation. The
 [recorded boundary cases](../../bench/go-row-materialization/results/2026-12-21/memory/trace.tsv)
 include successful spills and memory errors. Both outcomes and the
 logical peaks must survive a change in physical representation.
+
+### Measurements for bounded group totals
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/decmem.tsv)
+compare eb1684d1c and a9cd0af35 on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process ran three warmups and twelve measured
+executions of each prepared query. The table shows medians with a
+1,000,000,000-byte query account, ample for all groups to stay resident.
+The last column repeats the new build with the default unlimited account.
+
+| Query | Before ms | After ms | Speedup | Allocated MB before → after | Unlimited ms |
+|---|---:|---:|---:|---:|---:|
+| Decimal MIN, MAX, SUM and COUNT ordered by all four | 88.38 | 29.18 | 3.03× | 144.22 → 33.38 | 6.70 |
+| Repeated AVG | 30.97 | 17.79 | 1.74× | 52.79 → 13.50 | 4.51 |
+| Repeated AVG of a product | 53.91 | 23.33 | 2.31× | 75.17 → 17.69 | 5.51 |
+| Decimal SUM and AVG | 20.09 | 10.27 | 1.96× | 37.81 → 9.47 | 3.82 |
+| Bigint AVG and SUM | 20.14 | 10.18 | 1.98× | 37.93 → 9.59 | 3.62 |
+| SUM and AVG of a product | 37.93 | 11.00 | 3.45× | 51.58 → 9.60 | 4.83 |
+| Same product through an inline projection | 25.40 | 11.57 | 2.19× | 41.86 → 9.92 | 5.12 |
+| Filtered integer AVG with four other aggregates | 37.91 | 9.46 | 4.01× | 75.55 → 11.77 | 3.52 |
+
+All eight improved in every pair. The four controls with finite memory
+moved by at most 0.9% and the twelve unlimited medians by at most 2.3%.
+All 144 comparisons matched checksums and row counts. The benchmark
+binary's text section grew by 5,152 bytes.
+
+The [new trace](../../bench/go-row-materialization/results/2026-12-21/memory/decimal-trace.tsv)
+matches the original 28 queries on logical peak, cost, spill file count
+and success or failure at all four settings. One byte below its peak,
+the repeated AVG made one extra failed reservation during the batch
+probe before ordinary replay. It still spilled to one file. The inline
+projection added to this trace processed all 100,000 rows in dense
+groups with the finite account.
+
+The mixed query eliminated 600,000 generic folds and reduced accumulator
+creation from 131,080 to 16. It still performs 189,474 additions for two
+logical SUM calls and emits 16,384 groups as rows before ordering. Its
+logical peak stayed at 21,497,088 bytes. The allocation figures above
+measure cumulative Go heap allocation, a separate quantity.
+
+Run `mise run experiment:go-executor-audit memory-decimal-trace` and
+`mise run experiment:go-executor-audit groupcost-memory` separately.

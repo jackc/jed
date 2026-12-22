@@ -47,6 +47,12 @@ in execution paths from accounting overhead, checks spill and rejection
 at the measured boundaries, and includes CPU and allocation profiles.
 See the [four replay modes](results/2026-12-21/memory/report.md#reproduction-and-scope).
 
+The [bounded totals comparison](../../spec/design/go-typed-execution.md#measurements-for-bounded-group-totals)
+repeats the boundary checks with an additional inline projection.
+Run `mise run experiment:go-executor-audit memory-decimal-trace` for the
+counters, then `mise run experiment:go-executor-audit groupcost-memory`
+for paired timings and allocations.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached

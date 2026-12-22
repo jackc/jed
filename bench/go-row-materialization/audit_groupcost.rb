@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Reuse the audited statement limit and cursor drain in both private builds.
+# Reuse the audited session limits and cursor drain in both private builds.
 require_relative "audit_trace"
 
 edit("bench/go/internal/bench/runner.go") do |s|
@@ -8,7 +8,12 @@ edit("bench/go/internal/bench/runner.go") do |s|
   s
 end
 
-if MODE.start_with?("groupcost-extrema")
+if MODE == "groupcost-memory"
+  baseline = "eb1684d1cb3d81e7acdff295a7fa8ab96483249b"
+  cases = %w[control_reuse_mixed control_reuse_three control_reuse_expr control_totals_pair
+             control_totals_wide control_totals_expr control_totals_pipeline control_iavg_mixed
+             control_gorder_top control_bounds_pair control_textwin_pair control_totals_scan]
+elsif MODE.start_with?("groupcost-extrema")
   baseline = "fd79211ff36870e0613fecd878e21b1e171466fd"
   cases = %w[control_reuse_mixed control_bounds_pair control_bounds_wide control_bounds_expr
              control_bounds_scan control_textwin_pair control_textwin_long control_textwin_expr
@@ -24,7 +29,11 @@ else
              control_ghaving_rank control_ghaving_scalar control_gkeys_rank control_gtext_sum
              control_reuse_three control_mixed_order full_scan_typed_project]
 end
-settings = {"default" => "", "ceiling" => "limited_cost"}
+settings = if MODE == "groupcost-memory"
+  {"default" => "", "finite" => "limited_memory"}
+else
+  {"default" => "", "ceiling" => "limited_cost"}
+end
 if MODE == "groupcost-extrema-check"
   cases = %w[control_totals_pair control_bounds_pair control_textwidth_ties]
   iterations(cases, 9, 96)
