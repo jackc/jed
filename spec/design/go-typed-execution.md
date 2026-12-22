@@ -4426,3 +4426,6 @@ columns in their source blocks. If a match crosses the spill boundary
 inside a batch, fill the remaining columns for the ordinary suffix
 without repeating ON. For an unlimited account, keep the work-memory
 size check and skip query reservations.
+For aggregate consumers, apply the plan's existing touched-column mask
+to the gather. Initialize untouched slots to NULL once. These slots
+still count toward row width in each spool and in any spill replay.

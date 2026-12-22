@@ -495,10 +495,10 @@ func (s *rowSpool) pushMatch(probe, build int, row storedRow, spare *storedRow) 
 // the physical driver is the second relation.
 type typedMatches struct {
 	typedExpressions
-	input   typedBlock
-	payload []int
-	on      *leafPredicate
-	used    [maxTypedSlots]bool
+	input             typedBlock
+	payload           []int
+	on                *leafPredicate
+	onInputs, touched [maxTypedSlots]bool
 }
 
 func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typedMatches {
@@ -510,15 +510,25 @@ func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typed
 	if x.on == nil {
 		return nil
 	}
+	x.input, _ = newTypedBlock(types)
 	for i, t := range types {
+		// Unused slots are NULL in every input row. Keep that width
+		// for output and spill without gathering the same NULLs again.
+		if len(mask) == len(types) && !mask[i] {
+			c := &x.input.columns[i]
+			for j := range c.nulls {
+				c.nulls[j] = 0xff
+			}
+			continue
+		}
+		x.touched[i] = true
 		if t.DecSlot != 0 || t.Scalar.IsText() {
 			x.payload = append(x.payload, i)
 		}
 	}
 	for _, in := range x.inputs {
-		x.used[in.column] = true
+		x.onInputs[in.column] = true
 	}
-	x.input, _ = newTypedBlock(types)
 	return x
 }
 
@@ -526,8 +536,12 @@ func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typed
 // copies the surviving payloads from this block.
 func (x *typedMatches) gather(left *typedRelation, pos int, right *typedRelation, hits []int, lo, ro int, onlyON bool) {
 	b := &x.input
+	needed := &x.touched
+	if onlyON {
+		needed = &x.onInputs
+	}
 	for j := range left.types {
-		if onlyON && !x.used[lo+j] {
+		if !needed[lo+j] {
 			continue
 		}
 		src, i := left.slot(pos, j)
@@ -538,7 +552,7 @@ func (x *typedMatches) gather(left *typedRelation, pos int, right *typedRelation
 		}
 	}
 	for j := range right.types {
-		if !onlyON || x.used[ro+j] {
+		if needed[ro+j] {
 			right.gatherColumn(&b.columns[ro+j], j, hits)
 		}
 	}
