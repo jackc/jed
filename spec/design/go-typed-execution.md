@@ -1404,8 +1404,8 @@ encoder in first-seen order. Fixed decimals support ordering and stay on
 the row path for partition keys.
 Keep the [prefix shortcut](window.md#52a-the-windowed-top-n-a-limit-short-circuit)
 first. Grouped windows, DISTINCT, collated ordering, compound window keys,
-multiple specifications, EXPLAIN ANALYZE and active query memory or cost
-limits keep the row executor.
+multiple specifications, EXPLAIN ANALYZE and active cost ceilings keep
+the row executor.
 
 The bounded executor must still pass the same rows through WHERE, window,
 order decoration, sorter and result spools. Reuse storage only within their
@@ -4550,3 +4550,19 @@ expands 10,000 input rows.
 
 Run `mise run experiment:go-executor-audit memory-distinct-trace` followed
 by `mise run experiment:go-executor-audit groupcost-distinct`.
+
+## ROW_NUMBER with a live query memory account
+
+Over an owned typed input, finish WHERE and release rejected rows at
+the input width. Follow [window partition accounting](memory.md) even
+when the final sort can reuse the window order. Charge each partition
+at first sight after its key cost, including one empty key for a
+nonempty unpartitioned input. Keep those entries live through admission
+of one fixed-width result per survivor, after all window work. A failed
+bulk admission must reproduce the exact prefix that fits.
+
+Release the partition table before the final ORDER BY. Both a reused
+permutation and a fresh typed sort retain the entire extended input
+through emission. The planner excludes windows from top-K selection.
+OFFSET and LIMIT restrict only projection. Each reader has a private result
+column and leaves the CTE's width and charge unchanged.

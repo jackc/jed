@@ -616,7 +616,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     carry this through probing, aggregation and ordered match positions.
     [Resident DISTINCT](spec/design/go-typed-execution.md#resident-distinct-with-a-live-query-memory-account)
     covers direct SELECT DISTINCT and COUNT(DISTINCT) keys under these limits.
-    Next, investigate ROW_NUMBER with matching window and output ordering.
+    [ROW_NUMBER](spec/design/go-typed-execution.md#row_number-with-a-live-query-memory-account)
+    keeps owned inputs typed through partitioning and final ordering.
 
 ---
 

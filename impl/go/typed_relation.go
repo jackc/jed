@@ -372,11 +372,12 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 // typedReader owns a separate bitmap per block. Expressions borrow
 // immutable source slices for one block at a time.
 type typedReader struct {
-	source     *typedRelation
-	selected   [][4]uint64
-	count      int
-	retained   int64 // logical bytes before slicing the projection window
-	copyFilter bool  // a bounded WHERE keeps its input until the new spool is complete
+	source       *typedRelation
+	selected     [][4]uint64
+	count        int
+	retained     int64 // logical bytes before slicing the projection window
+	filterInputs uint8 // prefix of inputs bound for WHERE or HAVING (at most maxTypedSlots)
+	copyFilter   bool  // a bounded WHERE keeps its input until the new spool is complete
 	typedExpressions
 	filter   *leafPredicate
 	roots    []*typedExpr
@@ -390,12 +391,16 @@ type typedReader struct {
 }
 
 func (r *typedExpressions) loadBlock(b *typedBlock) {
+	r.loadInputs(b, r.inputs)
+}
+
+func (r *typedExpressions) loadInputs(b *typedBlock, inputs []typedInput) {
 	r.batch.rows = b.rows
 	if r.batch.text != nil {
 		r.batch.text.reset(nil, 0)
 	}
 	r.batch.extra = 0
-	for _, in := range r.inputs {
+	for _, in := range inputs {
 		r.batch.columns[in.expr.slot] = b.columns[in.column]
 	}
 }
@@ -420,7 +425,7 @@ func (r *typedReader) columnPayload(j int) int64 {
 // private vector of source ordinals after the complete filter pass.
 func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedReader, error) {
 	if db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() ||
-		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow && !directRowNumber(p, m) || p.distinctOn != 0 ||
+		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow && !directRowNumber(p) || p.distinctOn != 0 ||
 		p.whereContradiction() || !typedConsumerShape(p, m) ||
 		p.distinct && !directDistinct(p) {
 		db.laneTools().typed.declinedShape++
@@ -519,9 +524,6 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		db.laneTools().typed.conditional++
 	}
 	r.source = buf.native
-	if p.hasWindow && len(p.rels) == 1 {
-		r.source = r.source.withRowNumbers()
-	}
 	r.count = r.source.n
 	if pushed != nil {
 		// A pushed CTE predicate cannot observe the account here.
@@ -548,6 +550,7 @@ func (r *typedReader) bindFilter(f *rExpr, types []colType, mask []bool) bool {
 	var bound int64
 	r.filter = r.predicate(f, types, mask, r.env, true, &bound)
 	if r.filter != nil {
+		r.filterInputs = uint8(len(r.inputs))
 		return true
 	}
 	r.typedExpressions = saved
@@ -646,7 +649,9 @@ func (r *typedReader) filterBlocks(m *costMeter, predicate *rExpr, poll bool) er
 		if r.filter == nil || n == 0 {
 			continue
 		}
-		r.loadBlock(b)
+		// Projection-only inputs can include a ROW_NUMBER column that
+		// does not exist until after WHERE.
+		r.loadInputs(b, r.inputs[:r.filterInputs])
 		pb := predicateBatch{native: &r.batch, rows: b.rows}
 		found := r.filter.eval(&pb, active, n)
 		if pb.failed {

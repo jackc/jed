@@ -706,7 +706,7 @@ WINDOW_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
 WINDOW_SHARE_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                       query.order_by query.window query.window_ranking query.window_offset
                       query.window_aggregate query.window_named query.window_base_extend
-                      query.cte query.limit query.offset query.order_by_keys query.distinct types.i32].freeze
+                      query.cte query.limit query.offset query.order_by_keys query.distinct types.i32 resource.query_memory].freeze
 GIN_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan dml.insert
              dml.insert_multi_row query.select query.order_by types.i32 types.array
              func.array_containment].freeze
@@ -6485,6 +6485,14 @@ def gen_window_share(seed)
   [[:same, ordered, "v,id"], [:other, ids, "id"]].each do |kind, order, keys|
     expected = order.drop(2).first(5).flat_map { |id| [id.to_s, numbers[id].to_s] }
     q(out, "II", "#{cte} SELECT id,row_number() OVER (ORDER BY v,id) FROM c ORDER BY #{keys} LIMIT 5 OFFSET 2", expected)
+    # Compare position reuse under a finite account with a materialized
+    # window key. The bounded generated values make adding zero exact.
+    if kind == :same
+      ["v", "v+0"].each do |key|
+        out << "# max_query_memory_bytes: 1000000"
+        q(out, "II", "#{cte} SELECT id,row_number() OVER (ORDER BY #{key},id) FROM c ORDER BY v,id LIMIT 5 OFFSET 2", expected)
+      end
+    end
     if kind == :other
       q(out, "II", "SELECT DISTINCT id,row_number() OVER (ORDER BY v,id) FROM t ORDER BY id LIMIT 5 OFFSET 2", expected)
     end
