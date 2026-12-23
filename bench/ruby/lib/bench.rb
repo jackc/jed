@@ -221,6 +221,11 @@ module Bench
         warn "  skip: #{cfg[:engine]}/#{cfg[:lang]}/#{cfg[:variant]} binds no array parameters"
         next
       end
+      # The gem environment registers only the integer row and batch callbacks (§8.2).
+      if w.host_functions && !w.name.match?(/\Ahost_function_(?:stream_)?(?:none|row|batch)\z/)
+        warn "  skip: Ruby gem has no callback for #{w.name}"
+        next
+      end
       # A relaxed lane needs synchronous = off at open (benchmarks.md §8), which the gem's open does
       # not take; the native cores carry it.
       if w.relaxed

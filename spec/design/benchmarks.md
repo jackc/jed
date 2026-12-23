@@ -2846,6 +2846,8 @@ already in the root Gemfile); it is spawned under `Bundler.with_unbundled_env` s
 re-parses the SQL each call (the core's `prepare` parses once) — that per-call parse is *included*
 in the measured delta; a gem prepared-statement API would isolate the pure FFI tax. The harness also
 prints **allocations/op** to stderr (deterministic, unlike wall-clock) as a complementary metric.
+The gem runs the row and batch integer functions and their controls (§8.2).
+It skips session, lane and host-value functions that its environment lacks.
 
 ### 7.2 The WebAssembly variant (`jed/wasm/wrap`)
 
@@ -2881,6 +2883,8 @@ exposes create/open, execute/query, and prepared statements; a compact little-en
 crossing, Rust execution, result transfer, JavaScript decoding, and checksum folding. The prototype's
 typed-value surface is deliberately only what the benchmark corpus needs, so it is not yet a
 production replacement for the native TS API.
+For concurrent reads the adapter closes the fingerprint handle before
+the threaded Rust hook opens the file and shares one database among readers.
 
 The addon uses exact pins `napi 3.10.5`, `napi-derive 3.5.10`, and build-only `napi-build 2.3.2` in a
 separate host-artifact crate; neither core manifest changes. The local stripped Linux x64 artifact is

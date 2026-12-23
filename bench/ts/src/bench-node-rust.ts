@@ -86,6 +86,8 @@ class NodeRustEngine implements Engine {
     measured: Arg[][][],
     expectRows: number,
   ): Promise<ConcurrentOutcome> {
+    // The Rust hook opens the file itself and shares its handle among readers.
+    this.db.close();
     return benchConcurrentRead(
       join(this.dataDir, `${this.dataset}.jed`),
       sql,
