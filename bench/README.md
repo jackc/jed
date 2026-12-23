@@ -97,6 +97,10 @@ compare stored and computed group keys, shared products and inline aliases.
 The [composite grouping results](typed-execution/results/2026-12-23-tuples/report.md)
 cover mixed keys and materialized readers. The [executor parity assessment](typed-execution/results/2026-12-23-tuples/parity.md)
 compares seventeen queries across operators under both resource limits.
+The [resident execution results](typed-execution/results/2026-12-23-resident/report.md)
+repeat that comparison and add twelve checks for decimal joins, owned
+readers, partitions, casts and scalar membership. Use `--parity` for the
+original set and `--resident` for the additional cases.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
