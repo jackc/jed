@@ -1,0 +1,119 @@
+# Exact decimal winners over stored and computed inputs.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.order_by_keys, query.having, query.is_null, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.logical_connectives, query.aggregates, query.group_by, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.i64, types.text, types.decimal, types.decimal_signed_scale, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE prices (id integer PRIMARY KEY, k integer, price numeric(12,2), qty bigint, fee numeric(8,5), wide numeric(38,2), lot numeric(4,-2))
+
+statement ok
+INSERT INTO prices VALUES (1,0,1.20,3,0.00001,999999999999999999999999999999999999.99,150),(2,0,-0.40,4,0.00002,-999999999999999999999999999999999999.99,-150),(3,0,NULL,1,0,0,0),(4,1,81.34,9007199254740993,-0.50000,9007199254740993.00,270),(5,1,81.34,-9007199254740993,0,0.01,-250),(6,1,-0.01,1,0.00001,NULL,99),(7,2,0,NULL,0,NULL,200),(8,NULL,0.00,0,NULL,0,0),(9,2,NULL,NULL,NULL,NULL,NULL)
+
+# Comparing winners adds no decimal_work, even for a 38-digit coefficient.
+# max_query_memory_bytes: 8192
+# max_cost: 30
+# cost: 29
+query DD nosort
+SELECT min(wide),max(wide) FROM prices
+----
+-999999999999999999999999999999999999.99
+999999999999999999999999999999999999.99
+
+# One physical product, two logical charges. Each multiplication by
+# the two 16-digit quantities owes three additional work units.
+# max_query_memory_bytes: 8192
+# max_cost: 60
+# cost: 59
+query DD nosort
+SELECT min(price*qty),max(price*qty) FROM prices
+----
+-732645587380632370.62
+732645587380632370.62
+
+# max_cost: 59
+statement error 54P01
+SELECT max(price*qty),min(price*qty) FROM prices
+
+# An empty whole fold has one row, including after filtering.
+query DD nosort
+SELECT max(price),min(lot) FROM prices WHERE price>100.00
+----
+NULL
+NULL
+
+# Skip NULLs, retain the NULL key, and keep the all-NULL group.
+# max_query_memory_bytes: 8192
+query IDDDI nosort
+SELECT k,max(price*qty),min(price*qty),sum(price*qty),count(price*qty) FROM prices GROUP BY k ORDER BY max(price*qty) DESC,k
+----
+2
+NULL
+NULL
+NULL
+0
+1
+732645587380632370.62
+-732645587380632370.62
+-0.01
+3
+0
+3.60
+-1.60
+2.00
+2
+NULL
+0.00
+0.00
+0.00
+1
+
+# A computed operand above an inline producer has its own display scale.
+# Apply the consumer filter before both extrema and compact after HAVING.
+query IDD nosort
+WITH a AS NOT MATERIALIZED (SELECT k,price*qty AS p FROM prices ORDER BY id DESC LIMIT 8 OFFSET 1) SELECT k,min(p+0.125),max(p+0.125) FROM a WHERE p<>0.00 GROUP BY k HAVING min(p+0.125)<0 ORDER BY max(p+0.125) DESC,k LIMIT 1 OFFSET 1
+----
+0
+-1.475
+3.725
+
+# Different scales, negative storage scale and a computed sort key.
+query IDDD nosort
+SELECT k,min(lot),max(price),min(fee) FROM prices GROUP BY k HAVING max(price)>0 ORDER BY max(price)-min(fee) DESC,k
+----
+1
+-300
+81.34
+-0.50000
+0
+-200
+1.20
+0.00000
+
+# The first square exceeds i128. Return the exact result after replay.
+query DD nosort
+SELECT min(wide*wide),max(wide*wide) FROM prices
+----
+0.0000
+999999999999999999999999999999999999980000000000000000000000000000000000.0001
+
+# Shrinking winners and tie ordering under a small work budget.
+# work_mem: 256
+query IDD nosort
+SELECT k,min(wide),max(wide) FROM prices GROUP BY k ORDER BY k
+----
+0
+-999999999999999999999999999999999999.99
+999999999999999999999999999999999999.99
+1
+0.01
+9007199254740993.00
+2
+NULL
+NULL
+NULL
+0.00
+0.00
+
+# Without spill space the same resident fold still obeys the query account.
+# work_mem: 0
+# max_query_memory_bytes: 128
+statement error 54P05
+SELECT k,min(price*qty),max(price*qty) FROM prices GROUP BY k ORDER BY k

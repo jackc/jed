@@ -3,7 +3,8 @@
 import { cancellationCheckpoint } from "./cancel.ts";
 import type { Meter, StateCharge } from "./cost.ts";
 import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
-import type { Decimal } from "./decimal.ts";
+import { Decimal } from "./decimal.ts";
+import { decimalPayload } from "./pipeline_decimal.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import {
   type Acc,
@@ -42,6 +43,7 @@ type Column = {
 } & (
   | { kind: "integer"; values: Float64Array }
   | { kind: "wide"; values: bigint[] }
+  | { kind: "fixed"; values: (bigint | undefined)[]; scale: number }
   | { kind: "bool"; values: boolean[] }
   | { kind: "f32" | "f64"; values: number[] }
   | { kind: "other"; values: Value[] }
@@ -64,6 +66,13 @@ export function* finalizeGroups(
   const pending: { fold: Extract<GroupFold, { kind: "numeric" }>; col: NumericColumn }[] = [];
   for (const fold of folds) {
     if (fold.kind === "integer") columns.push({ kind: "integer", values: fold.values, payload: 0 });
+    else if (fold.kind === "extremum")
+      columns.push({
+        kind: "fixed",
+        values: fold.values,
+        scale: fold.slot.scale,
+        payload: fold.payload,
+      });
     else if (fold.kind === "text")
       columns.push({ kind: "text", values: fold.bytes, payload: fold.payload });
     else {
@@ -99,6 +108,8 @@ function read(col: Column, i: number): Value {
   const x = col.values[i];
   if (x == null) return nullValue();
   switch (col.kind) {
+    case "fixed":
+      return decimalValue(Decimal.fromCoefficient(col.values[i]!, col.scale));
     case "numeric":
       return decimalValue(col.values[i]!);
     case "wide":
@@ -142,6 +153,7 @@ function compare(col: Column, key: OrderSlot, i: number, j: number) {
       col.encoded[j] ??= encoder.encode(col.values[j]!);
       d = compareBytes(col.encoded[i]!, col.encoded[j]!);
       break;
+    case "fixed":
     case "wide":
       d = col.values[i]! < col.values[j]! ? -1 : col.values[i]! > col.values[j]! ? 1 : 0;
       break;
@@ -211,6 +223,7 @@ function inputs(exprs: RExpr[]): number[] | null {
 function payloadAt(col: Column, i: number) {
   if (col.kind === "string") return utf8Length(col.values[i] ?? "");
   if (col.kind === "text") return col.values[i]?.length ?? 0;
+  if (col.kind === "fixed") return decimalPayload(col.values[i]);
   if (col.kind === "numeric") return (col.values[i]?.limbs.length ?? 0) * MEMORY_DECIMAL_GROUP;
   return 0;
 }

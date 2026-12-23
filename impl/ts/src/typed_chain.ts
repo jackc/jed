@@ -7,6 +7,7 @@ import type { RExpr, SelectPlan } from "./executor.ts";
 import {
   bindDecimal,
   decimalComparison,
+  decimalPayload,
   DecimalBindings,
   DecimalTotals,
   type DecimalSlot,
@@ -56,12 +57,21 @@ export type GroupFold =
       points: Uint32Array;
       payload: number;
     }
+  | {
+      kind: "extremum";
+      slot: DecimalSlot;
+      min: boolean;
+      values: (bigint | undefined)[];
+      payload: number;
+    }
   | { kind: "numeric"; slot: DecimalSlot; totals: DecimalTotals; first: boolean; avg: boolean };
 
 function grow(folds: GroupFold[], capacity: number) {
   for (const fold of folds) {
     if (fold.kind === "numeric") {
       if (fold.first) fold.totals.grow(capacity);
+    } else if (fold.kind === "extremum") {
+      fold.values.length = capacity;
     } else if (fold.kind === "text") {
       const points = new Uint32Array(capacity);
       points.set(fold.points);
@@ -128,30 +138,46 @@ function integerTest(filter: RExpr, inputs: IntegerInputs, slots: Slots | undefi
   return { pass, testCost: cmp.cost + lhs.cost };
 }
 
-// Slot zero is the key. A bare operand can alias a prior read, including
-// the key itself. Arithmetic occurrences keep separate evaluation costs.
+// When present, the key is first. A final operand projection can read
+// either a leaf or the slots produced by the last inline stage.
 type Field = { expr: RExpr; exact: boolean };
 
-function directFields(plan: SelectPlan, store: TableStore) {
-  const types = store.columnTypes();
-  const key = plan.groupKeys[0]!;
-  const keyExpr: RExpr | undefined =
-    key < types.length ? { kind: "column", index: key } : plan.groupExprs[key - types.length];
-  if (!keyExpr) return null;
-  const fields: Field[] = [{ expr: keyExpr, exact: false }];
+function decimalOperand(expr: RExpr, store: TableStore | null, prior: DecimalSlots) {
+  if (expr.kind === "column") {
+    if (!store) return !!prior[expr.index];
+    const t = store.columnTypes()[expr.index];
+    return t?.kind === "scalar" && !!t.fixedDec;
+  }
+  return expr.kind === "constDecimal" || (expr.kind === "arith" && isDecimal(expr.result));
+}
+
+export function hasDecimalExtrema(plan: SelectPlan, store: TableStore) {
+  return plan.aggSpecs.some(
+    (s) =>
+      (s.plan === "min" || s.plan === "max") && s.operand && decimalOperand(s.operand, store, []),
+  );
+}
+
+function aggregateFields(plan: SelectPlan, store: TableStore | null, prior: DecimalSlots) {
+  const key = plan.groupKeys[0];
+  const fields: Field[] = [];
   const columns = new Map<number, number>();
   const decimals = new Map<number, number>();
-  if (keyExpr.kind === "column") columns.set(keyExpr.index, 0);
+  if (key !== undefined) {
+    const width = store?.columnTypes().length;
+    const keyExpr: RExpr | undefined =
+      width !== undefined && key >= width
+        ? plan.groupExprs[key - width]
+        : { kind: "column", index: key };
+    if (!keyExpr) return null;
+    fields.push({ expr: keyExpr, exact: false });
+    if (keyExpr.kind === "column") columns.set(keyExpr.index, 0);
+  }
   const operands = plan.aggSpecs.map((spec) => {
     const expr = spec.operand;
     if (!expr) return undefined;
-    const t = expr.kind === "column" ? types[expr.index] : undefined;
     const exact =
-      spec.plan === "sumDecimal" ||
-      spec.plan === "avg" ||
-      (t?.kind === "scalar" && !!t.fixedDec) ||
-      expr.kind === "constDecimal" ||
-      (expr.kind === "arith" && isDecimal(expr.result));
+      spec.plan === "sumDecimal" || spec.plan === "avg" || decimalOperand(expr, store, prior);
     const slots = exact ? decimals : columns;
     if (expr.kind === "column") {
       const prev = slots.get(expr.index);
@@ -393,7 +419,7 @@ export function* typedChainSteps(
 ): Steps<GroupOutput | null> {
   const leaf = producers[0] ?? plan;
   const base = "store" in source && source.bound ? source : null;
-  const direct = base ? directFields(plan, base.store) : null;
+  const direct = base ? aggregateFields(plan, base.store, []) : null;
   if (base && !direct) return null;
   const eager = base && !base.store.isFileBacked() && meter.queryMemoryActive();
   const mask = leaf.relMasks[0]!;
@@ -416,9 +442,18 @@ export function* typedChainSteps(
     data ? null : leaf.filter,
     data ? [] : direct ? direct.fields.map((f) => f.expr) : leaf.projections,
   );
-  for (const p of direct ? [plan] : producers) {
-    if (!direct && (p.deferredBoundInits || p.limit === 0n)) return null;
-    const stage = bindProject(p, source, inputs, slots, text, dynamic, decimal, direct?.fields);
+  let aggregate = direct;
+  // Only computed operands need another stage above an inline chain.
+  const project =
+    base ||
+    (!data &&
+      plan.aggSpecs.some((s) => s.operand?.kind === "arith" || s.operand?.kind === "constDecimal"));
+  for (const p of project ? [...producers, plan] : producers) {
+    if (p === plan) {
+      aggregate ??= aggregateFields(plan, null, decimal);
+      if (!aggregate) return null;
+    } else if (p.deferredBoundInits || p.limit === 0n) return null;
+    const stage = bindProject(p, source, inputs, slots, text, dynamic, decimal, aggregate?.fields);
     if (!stage) return null;
     stages.push(stage);
     slots = stage.output;
@@ -428,7 +463,7 @@ export function* typedChainSteps(
   if (!slots) return null;
   const values = slots;
   const residual = bindTest(
-    direct ? null : postJoinFilter(plan),
+    aggregate ? null : postJoinFilter(plan),
     inputs,
     values,
     text,
@@ -437,14 +472,14 @@ export function* typedChainSteps(
   );
   if (!residual) return null;
   const { pass, testCost } = residual;
-  const key = direct ? 0 : plan.groupKeys[0];
+  const key = aggregate && plan.groupKeys.length ? 0 : plan.groupKeys[0];
   if (key !== undefined && (text[key] || decimal[key])) return null;
   const totals = new Map<DecimalSlot, DecimalTotals>();
   const folds: GroupFold[] = [];
   for (const [i, spec] of plan.aggSpecs.entries()) {
     const op = spec.plan;
-    const c = direct
-      ? direct.operands[i]
+    const c = aggregate
+      ? aggregate.operands[i]
       : spec.operand?.kind === "column"
         ? spec.operand.index
         : undefined;
@@ -457,6 +492,8 @@ export function* typedChainSteps(
     const lane = text[c];
     if (op === "count" || (!lane && !slot && (op === "sumInt" || op === "min" || op === "max"))) {
       folds.push({ kind: "integer", op, c, lane, slot, values: new Float64Array(0) });
+    } else if (slot && !spec.collation && (op === "min" || op === "max")) {
+      folds.push({ kind: "extremum", slot, min: op === "min", values: [], payload: 0 });
     } else if (slot && (op === "sumDecimal" || op === "avg")) {
       const prior = totals.get(slot);
       const state = prior ?? new DecimalTotals(slot.scale);
@@ -591,6 +628,17 @@ export function* typedChainSteps(
           if (fold.first && !t.add(at, x)) return false;
           dynamic.decimal += t.work;
           if (work && !replace(t.change)) return false;
+          continue;
+        }
+        if (fold.kind === "extremum") {
+          const x = fold.slot.value;
+          if (x === null) continue;
+          const winner = fold.values[at];
+          if (winner !== undefined && (fold.min ? x >= winner : x <= winner)) continue;
+          const change = decimalPayload(x) - decimalPayload(winner);
+          if (work && !replace(change)) return false;
+          fold.payload += change;
+          fold.values[at] = x;
           continue;
         }
         if (fold.kind === "text") {

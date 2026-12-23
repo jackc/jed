@@ -296,7 +296,7 @@ import { type Collation, serializeTable, sortKey as collationSortKey } from "./c
 import { Environment } from "./environment.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerRowsSteps } from "./integer_cte.ts";
 import { groupWindow, groupRow, type GroupOutput, finalizeLaneGroups, groupBytes } from "./group_output.ts";
-import { bindTerminal, typedChainSteps, type ChainSource } from "./typed_chain.ts";
+import { bindTerminal, hasDecimalExtrema, typedChainSteps, type ChainSource } from "./typed_chain.ts";
 import { bindIntegerFold, INTEGER_BATCH } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -34086,8 +34086,9 @@ export class Engine {
     const fetchCost = doScan ? COSTS.indexFetch * BigInt(store.pointFetches(b)) : 0n;
 
     const grouped = gset.keyCols.length !== 0;
-    if (doScan && gset.keyCols.length === 1 && (!plan.filter || !callsHostKernel(plan.filter))) {
-      const work = this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
+    if (doScan && (gset.keyCols.length === 1 || (!grouped && hasDecimalExtrema(plan, store))) &&
+        (!plan.filter || !callsHostKernel(plan.filter))) {
+      const work = grouped && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
       const groups = yield* this.tryTypedGroupsSteps(plan, [], { store, bound: b }, work, meter);
       if (groups) return { kind: "columns", groups, work };
     }

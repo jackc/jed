@@ -16,6 +16,7 @@ enum Column {
     Integer(Vec<Option<i64>>),
     Text(Vec<Option<String>>),
     Numeric(Vec<Option<Decimal>>),
+    Fixed(fixed::Slot, Vec<Option<i128>>),
 }
 
 impl Column {
@@ -64,6 +65,7 @@ impl Column {
             Self::Double(v) => v[i].map_or(Value::Null, Value::Float64),
             Self::Other(v) => std::mem::replace(&mut v[i], Value::Null),
             Self::Integer(v) => v[i].map_or(Value::Null, Value::Int),
+            Self::Fixed(slot, v) => slot.value(v[i]),
             Self::Text(v) => v[i].take().map_or(Value::Null, Value::Text),
             Self::Numeric(v) => v[i].take().map_or(Value::Null, Value::Decimal),
         }
@@ -77,6 +79,7 @@ impl Column {
             Self::Double(v) => v[i].map_or(Value::Null, Value::Float64),
             Self::Other(v) => v[i].clone(),
             Self::Integer(v) => v[i].map_or(Value::Null, Value::Int),
+            Self::Fixed(slot, v) => slot.value(v[i]),
             Self::Text(v) => v[i].clone().map_or(Value::Null, Value::Text),
             Self::Numeric(v) => v[i].clone().map_or(Value::Null, Value::Decimal),
         }
@@ -91,6 +94,7 @@ impl Column {
             | Self::Integer(_) => 0,
             Self::Other(v) => crate::memsize::payload_bytes(&v[i]),
             Self::Text(v) => v[i].as_ref().map_or(0, |s| s.len() as i64),
+            Self::Fixed(_, v) => v[i].map_or(0, fixed::payload) as i64,
             Self::Numeric(v) => v[i]
                 .as_ref()
                 .map_or(0, |d| d.codec_group_count() as i64 * MEMORY_DECIMAL_GROUP),
@@ -113,6 +117,7 @@ impl Column {
             Self::Integer(v) => move_kept(v, kept),
             Self::Text(v) => move_kept(v, kept),
             Self::Numeric(v) => move_kept(v, kept),
+            Self::Fixed(_, v) => move_kept(v, kept),
         }
     }
 
@@ -125,6 +130,7 @@ impl Column {
             | Self::Integer(_) => 0,
             Self::Other(v) => v.iter().map(crate::memsize::payload_bytes).sum(),
             Self::Text(v) => v.iter().flatten().map(|s| s.len() as i64).sum(),
+            Self::Fixed(_, v) => v.iter().flatten().map(|&x| fixed::payload(x) as i64).sum(),
             Self::Numeric(v) => v
                 .iter()
                 .flatten()
@@ -146,6 +152,7 @@ impl Column {
             Self::Other(_) => unreachable!("ordinary emission"),
             Self::Integer(v) => compare(&v[a], &v[b], key, i64::cmp),
             Self::Text(v) => compare(&v[a], &v[b], key, String::cmp),
+            Self::Fixed(_, v) => compare(&v[a], &v[b], key, i128::cmp),
             Self::Numeric(v) => compare(&v[a], &v[b], key, Decimal::cmp_value),
         }
     }
@@ -182,7 +189,7 @@ fn take_row(cols: &mut [Column], i: usize) -> Row {
 
 pub(super) fn finalize(
     groups: Vec<Group>,
-    folds: &[Fold],
+    mut folds: Vec<Fold>,
     plan: &SelectPlan,
     meter: &Meter,
 ) -> Result<GroupOutput> {
@@ -192,10 +199,11 @@ pub(super) fn finalize(
     if width != 0 {
         cols.push(Column::Integer(Vec::with_capacity(n)));
     }
-    for op in folds {
+    for op in &mut folds {
         cols.push(match op {
             Fold::Text(..) => Column::Text(Vec::with_capacity(n)),
             Fold::Decimal { .. } => Column::Numeric(Vec::with_capacity(n)),
+            Fold::Extremum { slot, values, .. } => Column::Fixed(*slot, std::mem::take(values)),
             _ => Column::Integer(Vec::with_capacity(n)),
         });
     }
@@ -207,9 +215,10 @@ pub(super) fn finalize(
             keys.push(g.key);
         }
         let mut winners = g.winners.into_iter();
-        for ((col, op), value) in cols[width..].iter_mut().zip(folds).zip(g.values) {
+        for ((col, op), value) in cols[width..].iter_mut().zip(&folds).zip(g.values) {
             match (col, op) {
                 (Column::Integer(v), _) => v.push(value),
+                (Column::Fixed(..), _) => {}
                 (Column::Text(v), _) => v.push(winners.next().unwrap().map(|w| w.value)),
                 (
                     Column::Numeric(v),

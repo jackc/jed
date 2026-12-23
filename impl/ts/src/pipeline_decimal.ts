@@ -91,6 +91,10 @@ function stored(
 
 // Count base-10000 groups directly for common coefficients. Zero has
 // no payload, but arithmetic always charges for at least one group.
+export function decimalPayload(x: bigint | undefined): number {
+  return x === undefined ? 0 : sizeOf(x) * MEMORY_DECIMAL_GROUP;
+}
+
 function sizeOf(x: bigint): number {
   if (x === 0n) return 0;
   const m = x < 0n ? -x : x;

@@ -58,6 +58,19 @@ module TypedTrace
         wide = results.fetch("decimal_wide_slots")
         abort "#{lang}: unexpected wide fold #{wide}" unless
           Integer(wide.fetch("decimal_ops")).zero? && Integer(wide.fetch("total_adds")) == 9_474
+        # Count arithmetic once across MIN/MAX and other consumers.
+        # The alias query adds only after filtering the 50,000 products.
+        { "whole" => [100_000, 0], "product" => [100_000, 47_360],
+          "wide" => [10_000, 0], "rank" => [100_000, 100_000],
+          "mixed" => [100_000, 100_000], "alias" => [50_000, 50_000 + 47_364] }.each do |suffix, (scanned, ops)|
+          name = "decimal_extrema_#{suffix}"
+          counts = results.fetch(name)
+          abort "#{lang} #{name}: unexpected extrema #{counts}" unless
+            Integer(counts.fetch("pipeline_batch_rows")) == scanned && Integer(counts.fetch("decimal_ops")) == ops &&
+            Integer(counts.fetch("total_adds")) == (suffix == "mixed" ? 94_737 : 0) &&
+            Integer(counts.fetch("group_rows")) == checks.fetch(name).fetch(:rows) &&
+            Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")).zero? && files[name].zero?
+        end
       end
       { "resident" => 10_000, "base_filtered" => 80_000, "control_ghaving_rank" => 100_000,
         "control_totals_pair" => 100_000, "control_totals_expr" => 100_000,

@@ -7592,6 +7592,19 @@ def gen_leaf_pipeline_group(seed)
   # A primary-key range and residual predicate select the same rows
   # directly. Repeating the product in three folds retains all three charges.
   range = "id>=#{kept.last.first} AND id<=#{kept.first.first}"
+  # Direct products and arithmetic over an inline alias must retain the
+  # same signed winners. CASE forces ordinary evaluation on the same rows.
+  extrema = kept.group_by { |id,| id % 37 }.map do |k, group|
+    products = group.filter_map { |_, p, n| p * n if p && n }
+    [k, *products.minmax]
+  end.sort_by { |k, low, high| [high ? 1 : 0, -high.to_i, low.to_i, k] }.take(11)
+  bounds = extrema.flat_map { |k, low, high| [k.to_s, *[low, high].map { |v| v ? "#{v}.00" : "NULL" }] }
+  [test, control].each do |condition|
+    sql = "SELECT id%37,min(price*qty),max(price*qty) FROM prices WHERE #{range} AND #{condition}"
+    q(out, "IDD", "#{sql} GROUP BY id%37 ORDER BY 3 DESC,2,1 LIMIT 11", bounds)
+    body = "SELECT id%37 AS k,price*qty AS p FROM prices WHERE #{condition} ORDER BY id DESC LIMIT 623 OFFSET 7"
+    q(out, "IDD", "SELECT k,min(p+0.00),max(p+0.00) FROM (#{body}) d GROUP BY k ORDER BY 3 DESC,2,1 LIMIT 11", bounds)
+  end
   # Cross the sign bit and low 64-bit word of the packed coefficient.
   # Compare grouped AVG with exact division on the ordinary CASE path.
   averages = kept.group_by { |id,| id % 37 }.sort.flat_map do |key, group|

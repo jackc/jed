@@ -3384,10 +3384,7 @@ impl Engine {
         };
 
         let grouped = !gset.key_cols.is_empty();
-        if do_scan
-            && grouped
-            && let Some(groups) = pipeline::direct(plan, store, &b, env, meter)?
-        {
+        if do_scan && let Some(groups) = pipeline::direct(plan, store, &b, env, meter)? {
             return Ok(Some(groups));
         }
         if !store.is_file_backed() {

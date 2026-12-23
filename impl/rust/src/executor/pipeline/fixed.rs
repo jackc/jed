@@ -58,6 +58,18 @@ fn digits(x: i128) -> u32 {
     x.unsigned_abs().checked_ilog10().map_or(0, |d| d + 1)
 }
 
+pub(super) fn payload(x: i128) -> usize {
+    digits(x).div_ceil(4) as usize * MEMORY_DECIMAL_GROUP as usize
+}
+
+impl Slot {
+    pub fn value(self, coefficient: Option<i128>) -> Value {
+        coefficient.map_or(Value::Null, |x| {
+            Value::Decimal(Decimal::from_unscaled_i128(x, self.scale as i32))
+        })
+    }
+}
+
 fn work(d: u32) -> u32 {
     d.div_ceil(4).max(1)
 }
@@ -192,9 +204,7 @@ impl Program {
     // Bound coefficients and scales are inside the SQL format caps.
     // Only an emitted row needs a decimal with its own display scale.
     pub fn output(&self, slot: Slot) -> Value {
-        self.values[slot.index].map_or(Value::Null, |x| {
-            Value::Decimal(Decimal::from_unscaled_i128(x, slot.scale as i32))
-        })
+        slot.value(self.values[slot.index])
     }
 
     pub fn eval(

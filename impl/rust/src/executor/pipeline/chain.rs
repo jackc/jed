@@ -67,28 +67,52 @@ struct Project {
     slots: Vec<Option<i64>>,
 }
 
+fn decimal_operand(expr: &RExpr, types: &[ColType]) -> bool {
+    match expr {
+        RExpr::Column(i) => {
+            matches!(types.get(*i), Some(ColType::FixedDecimal { .. }))
+                || matches!(types.get(*i), Some(ColType::Scalar(t)) if t.is_decimal())
+        }
+        RExpr::Arith { result, .. } => result.is_decimal(),
+        RExpr::ConstDecimal(_) => true,
+        _ => false,
+    }
+}
+
+fn decimal_extrema(plan: &SelectPlan, types: &[ColType]) -> bool {
+    plan.agg_specs.iter().any(|spec| {
+        matches!(spec.plan, AggPlan::Min | AggPlan::Max)
+            && spec
+                .operand
+                .as_ref()
+                .is_some_and(|e| decimal_operand(e, types))
+    })
+}
+
 impl Project {
-    // Slot zero holds the grouping key. Each aggregate points to its
-    // operand slot, except COUNT(*) which never reads an operand.
-    fn direct(
+    // A grouping key, when present, occupies slot zero. The operands
+    // follow it, whether read from a leaf or computed over inline aliases.
+    fn aggregate(
         plan: &SelectPlan,
         types: &[ColType],
         text: &mut Vec<Option<usize>>,
         fixed: &mut fixed::Program,
+        leaf: bool,
     ) -> Option<(Self, Vec<Option<usize>>)> {
-        let [c] = plan.group_keys.as_slice() else {
-            return None;
-        };
-        let bare = RExpr::Column(*c);
-        let key_expr = if *c < types.len() {
-            &bare
-        } else {
-            plan.group_exprs.get(*c - types.len())?
-        };
-        let mut fields = vec![(key_expr, false)];
+        let mut fields = Vec::new();
         let mut columns = HashMap::new();
-        if let RExpr::Column(i) = key_expr {
-            columns.insert((*i, false), 0);
+        let bare;
+        if let Some(&c) = plan.group_keys.first() {
+            let key = if c < types.len() {
+                bare = RExpr::Column(c);
+                &bare
+            } else {
+                plan.group_exprs.get(c - types.len())?
+            };
+            if let RExpr::Column(i) = key {
+                columns.insert((*i, false), 0);
+            }
+            fields.push((key, false));
         }
         let mut operands = Vec::with_capacity(plan.agg_specs.len());
         for spec in &plan.agg_specs {
@@ -99,12 +123,7 @@ impl Project {
             // The decimal program shares arithmetic slots after binding
             // each occurrence for its logical cost.
             let exact = matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg)
-                || match e {
-                    RExpr::Column(i) => matches!(types.get(*i), Some(ColType::FixedDecimal { .. })),
-                    RExpr::Arith { result, .. } => result.is_decimal(),
-                    RExpr::ConstDecimal(_) => true,
-                    _ => false,
-                };
+                || decimal_operand(e, types);
             let index = if let RExpr::Column(i) = e {
                 *columns.entry((*i, exact)).or_insert_with(|| {
                     fields.push((e, exact));
@@ -116,7 +135,7 @@ impl Project {
             };
             operands.push(Some(index));
         }
-        let stage = Self::bind(plan, types, text, fixed, true, Some(&fields))?;
+        let stage = Self::bind(plan, types, text, fixed, leaf, Some(&fields))?;
         Some((stage, operands))
     }
 
@@ -373,7 +392,6 @@ impl Window {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Fold {
     Star,
     Count(usize),
@@ -383,6 +401,11 @@ enum Fold {
     Text(usize, bool),
     CountText(usize),
     CountDecimal(usize),
+    Extremum {
+        slot: fixed::Slot,
+        min: bool,
+        values: Vec<Option<i128>>,
+    },
     Decimal {
         slot: fixed::Slot,
         index: usize,
@@ -417,6 +440,13 @@ impl Fold {
         {
             if matches!(spec.plan, AggPlan::Count) {
                 return Some(Self::CountDecimal(slot.index));
+            }
+            if matches!(spec.plan, AggPlan::Min | AggPlan::Max) && spec.collation.is_none() {
+                return Some(Self::Extremum {
+                    slot,
+                    min: matches!(spec.plan, AggPlan::Min),
+                    values: Vec::new(),
+                });
             }
             if !matches!(spec.plan, AggPlan::SumDecimal | AggPlan::Avg) {
                 return None;
@@ -606,10 +636,21 @@ impl Chain {
             projected = Some(projected_types(p, data.is_none())?);
         }
         let schema = projected.as_deref().unwrap_or(types);
-        let (key, test, operands) = if direct {
-            let (stage, operands) = Project::direct(plan, types, &mut text, &mut fixed)?;
+        // Bare inline operands already have slots. An expression needs
+        // one final projection after the consumer's residual WHERE.
+        let computed = data.is_none()
+            && !direct
+            && plan.agg_specs.iter().any(|s| {
+                matches!(
+                    s.operand,
+                    Some(RExpr::Arith { .. } | RExpr::ConstDecimal(_))
+                )
+            });
+        let (key, test, operands) = if direct || computed {
+            let (stage, operands) =
+                Project::aggregate(plan, schema, &mut text, &mut fixed, direct)?;
             stages.push(stage);
-            (Some(0), None, operands)
+            (plan.group_keys.first().map(|_| 0), None, operands)
         } else {
             let mut operands = Vec::with_capacity(plan.agg_specs.len());
             for spec in &plan.agg_specs {
@@ -672,7 +713,7 @@ impl Chain {
 
     fn create(
         groups: &mut Vec<Group>,
-        folds: &[Fold],
+        folds: &mut [Fold],
         budget: &mut Budget,
         key: Option<i64>,
         meter: &Meter,
@@ -684,11 +725,15 @@ impl Chain {
         let mut totals = Vec::new();
         let mut winners = Vec::new();
         let values = folds
-            .iter()
+            .iter_mut()
             .map(|op| match op {
                 Fold::Star | Fold::Count(_) | Fold::CountText(_) | Fold::CountDecimal(_) => Some(0),
                 Fold::Decimal { first: true, .. } => {
                     totals.push(fixed::Total::default());
+                    None
+                }
+                Fold::Extremum { values, .. } => {
+                    values.push(None);
                     None
                 }
                 Fold::Text(..) => {
@@ -752,8 +797,13 @@ impl Chain {
             match self.index.entry(key) {
                 Entry::Occupied(e) => *e.get(),
                 Entry::Vacant(e) => {
-                    let at =
-                        Self::create(&mut self.groups, &self.folds, &mut self.budget, key, meter)?;
+                    let at = Self::create(
+                        &mut self.groups,
+                        &mut self.folds,
+                        &mut self.budget,
+                        key,
+                        meter,
+                    )?;
                     e.insert(at);
                     at
                 }
@@ -764,13 +814,36 @@ impl Chain {
         *pending += self.folds.len() as i64 * COSTS.aggregate_accumulate;
         let group = &mut self.groups[at];
         let mut winners = group.winners.iter_mut();
-        for (state, op) in group.values.iter_mut().zip(&self.folds) {
+        for (state, op) in group.values.iter_mut().zip(&mut self.folds) {
             match *op {
                 Fold::Text(c, min) => {
                     let winner = winners.next().unwrap();
                     if let Some(v) = text[c] {
                         update_winner(winner, v, min, pending, &mut self.budget, meter)?;
                     }
+                }
+                Fold::Extremum {
+                    slot,
+                    min,
+                    ref mut values,
+                } => {
+                    let Some(x) = self.fixed.values[slot.index] else {
+                        continue;
+                    };
+                    let winner = &mut values[at];
+                    if winner.is_some_and(|old| if min { x >= old } else { x <= old }) {
+                        continue;
+                    }
+                    if self.budget.work.is_some()
+                        && !self.budget.replace(
+                            meter,
+                            winner.map_or(0, fixed::payload),
+                            fixed::payload(x),
+                        )
+                    {
+                        return Err(());
+                    }
+                    *winner = Some(x);
                 }
                 Fold::CountDecimal(i) => {
                     *state = Some(state.unwrap() + i64::from(self.fixed.values[i].is_some()))
@@ -822,7 +895,7 @@ impl Chain {
 
     fn finish(self, plan: &SelectPlan, env: &EvalEnv, meter: &mut Meter) -> Result<Emitter> {
         meter.release_query(self.budget.held);
-        output::finalize(self.groups, &self.folds, plan, meter)?.emit(
+        output::finalize(self.groups, self.folds, plan, meter)?.emit(
             self.budget.work,
             plan,
             env,
@@ -868,11 +941,6 @@ pub(super) fn inline(
         return Ok(None);
     };
     let mark = meter.mark();
-    if fold.key.is_none()
-        && Chain::create(&mut fold.groups, &fold.folds, &mut fold.budget, None, meter).is_err()
-    {
-        return Ok(None);
-    }
     if scan_leaves(
         &mut fold,
         store,
@@ -901,6 +969,19 @@ fn scan_leaves(
     eager: Option<&[bool]>,
     meter: &mut Meter,
 ) -> Result<Option<i64>> {
+    // A whole-table fold owns one group even if WHERE rejects every row.
+    if fold.key.is_none()
+        && Chain::create(
+            &mut fold.groups,
+            &mut fold.folds,
+            &mut fold.budget,
+            None,
+            meter,
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
     let mut scan = store.store_scan(bound, reverse);
     let mut eager_input = 0;
     let mut survivors = 0;
@@ -988,6 +1069,10 @@ pub(crate) fn direct(
     {
         return Ok(None);
     }
+    // Preserve the existing whole-table kernels for other operands.
+    if plan.group_keys.is_empty() && !decimal_extrema(plan, store.col_types()) {
+        return Ok(None);
+    }
     let Some(mut fold) = Chain::bind(plan, &[], store.col_types(), env.exec, None) else {
         return Ok(None);
     };
@@ -1014,7 +1099,7 @@ pub(crate) fn direct(
         meter.rewind(mark);
         return Ok(None);
     };
-    let output = output::finalize(fold.groups, &fold.folds, plan, meter)?;
+    let output = output::finalize(fold.groups, fold.folds, plan, meter)?;
     meter.release_query(fold.budget.held);
     if eager && !output.try_overlap(survivors, meter) {
         meter.rewind(mark);

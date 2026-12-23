@@ -2602,3 +2602,13 @@ reason = "The second result reaches the statement cost ceiling of 18 (cost.md §
 file = "subquery/terminal_decimal.test"
 sql = "SELECT id FROM (SELECT id,price*qty AS p FROM win_price ORDER BY id LIMIT 2) d WHERE p>0.00 LIMIT 2"
 reason = "The second decimal comparison reaches the statement cost ceiling of 14 (cost.md §3). PostgreSQL has no corresponding cost guard."
+
+[[override]]
+file = "subquery/pipeline_decimal_extrema.test"
+sql = "SELECT max(price*qty),min(price*qty) FROM prices"
+reason = "Both logical multiplications are charged on each row. The statement reaches the cost ceiling of 59 (cost.md §3). PostgreSQL has no corresponding cost guard."
+
+[[override]]
+file = "subquery/pipeline_decimal_extrema.test"
+sql = "SELECT k,min(price*qty),max(price*qty) FROM prices GROUP BY k ORDER BY k"
+reason = "With spill disabled the grouped fold exceeds the 128-byte query memory limit (memory.md §6). PostgreSQL has no corresponding query account."
