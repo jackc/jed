@@ -228,7 +228,10 @@ export function bindDecimal(
       v = op === "add" ? lhs + rhs : lhs - rhs;
     }
     work.decimal += (w - 1) * binding.uses;
-    if (v <= -limit || v >= limit) return false;
+    // Aligned addition grows by at most one group. A product of
+    // m and n groups needs at most m+n <= m*n+1 groups (m,n >= 1).
+    // Either result fits without a bigint comparison if w+1 fits.
+    if (w >= maxGroups && (v <= -limit || v >= limit)) return false;
     slot.value = v;
     return true;
   });

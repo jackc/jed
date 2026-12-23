@@ -5384,3 +5384,10 @@ the operand's base-10,000 groups before converting to bigint. Use that
 count only for multiplication work, which charges at least one group
 even for zero. Invalidate the count when the current slot requires exact
 decoding. Addition and subtraction still use the aligned widths.
+
+The work count also bounds the width of the result. An aligned sum or
+difference needs at most one more group than its widest operand. For
+multiplication of operands charged at least one group each, `m+n` is
+at most `m*n+1`. Thus a result with work count `W` needs at most
+`W+1` groups. When that bound exceeds the slot capacity, check the
+actual coefficient before accepting it. This shortcut changes no charges.
