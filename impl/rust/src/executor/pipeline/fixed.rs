@@ -1,4 +1,4 @@
-//! Exact, bounded decimal projections in an inline chain. Each stage writes
+//! Exact, bounded decimal expressions in an inline chain. Each stage writes
 //! to its own range of scratch slots. Renames just forward a slot number.
 use super::chain::Source;
 use super::*;
@@ -10,6 +10,18 @@ use std::collections::HashMap;
 pub(super) struct Slot {
     pub index: usize,
     scale: u32,
+}
+
+// Keep the operand program separate from every other short-circuit
+// branch and the projection, which may be skipped by WHERE or OFFSET.
+pub(super) struct Comparison {
+    range: std::ops::Range<usize>,
+    op: CmpOp,
+    a: Slot,
+    b: Slot,
+    fx: i128,
+    fy: i128,
+    base: i64,
 }
 
 enum Op {
@@ -50,7 +62,74 @@ fn work(d: u32) -> u32 {
     d.div_ceil(4).max(1)
 }
 
+fn alignment(a: Slot, b: Slot) -> Option<(u32, i128, i128)> {
+    let s = a.scale.max(b.scale);
+    Some((
+        s,
+        10_i128.checked_pow(s - a.scale)?,
+        10_i128.checked_pow(s - b.scale)?,
+    ))
+}
+
+fn aligned_work(a: Slot, b: Slot, x: i128, y: i128) -> u32 {
+    let scale = a.scale.max(b.scale);
+    work((digits(x) + scale - a.scale).max(digits(y) + scale - b.scale))
+}
+
 impl Program {
+    pub fn comparison(
+        &mut self,
+        op: CmpOp,
+        lhs: &RExpr,
+        rhs: &RExpr,
+        types: &[ColType],
+    ) -> Option<Comparison> {
+        let start = self.ops.len();
+        let mut bindings = Bindings::default();
+        let a = self.bind(lhs, types, &mut bindings)?;
+        let b = self.bind(rhs, types, &mut bindings)?;
+        // Two integer operands never owe decimal work.
+        if matches!(self.ops[a.index], Op::Integer(_))
+            && matches!(self.ops[b.index], Op::Integer(_))
+        {
+            return None;
+        }
+        let (_, fx, fy) = alignment(a, b)?;
+        Some(Comparison {
+            range: start..self.ops.len(),
+            op,
+            a,
+            b,
+            fx,
+            fy,
+            base: bindings.base + operator_cost(op.op_name()),
+        })
+    }
+
+    pub fn passes(
+        &mut self,
+        c: &Comparison,
+        row: Source<'_>,
+        pending: &mut i64,
+    ) -> std::result::Result<bool, ()> {
+        *pending += c.base;
+        self.eval(c.range.clone(), row, pending)?;
+        let (Some(x), Some(y)) = (self.values[c.a.index], self.values[c.b.index]) else {
+            return Ok(false);
+        };
+        *pending += i64::from(aligned_work(c.a, c.b, x, y) - 1) * COSTS.decimal_work;
+        let x = x.checked_mul(c.fx).ok_or(())?;
+        let y = y.checked_mul(c.fy).ok_or(())?;
+        Ok(match c.op {
+            CmpOp::Eq => x == y,
+            CmpOp::Ne => x != y,
+            CmpOp::Lt => x < y,
+            CmpOp::Gt => x > y,
+            CmpOp::Le => x <= y,
+            CmpOp::Ge => x >= y,
+        })
+    }
+
     pub fn bind(&mut self, expr: &RExpr, types: &[ColType], stage: &mut Bindings) -> Option<Slot> {
         let (op, scale) = match expr {
             RExpr::Column(c) if self.columns.get(*c).is_some_and(Option::is_some) => {
@@ -75,14 +154,7 @@ impl Program {
                 let a = self.bind(lhs, types, stage)?;
                 let b = self.bind(rhs, types, stage)?;
                 let (s, x, y) = match op {
-                    ArithOp::Add | ArithOp::Sub => {
-                        let s = a.scale.max(b.scale);
-                        (
-                            s,
-                            10_i128.checked_pow(s - a.scale)?,
-                            10_i128.checked_pow(s - b.scale)?,
-                        )
-                    }
+                    ArithOp::Add | ArithOp::Sub => alignment(a, b)?,
                     ArithOp::Mul => (a.scale + b.scale, 1, 1),
                     _ => return None,
                 };
@@ -152,9 +224,7 @@ impl Program {
                     let (v, w) = if matches!(op, ArithOp::Mul) {
                         (x.checked_mul(y), work(digits(x)) * work(digits(y)))
                     } else {
-                        let scale = a.scale.max(b.scale);
-                        let w =
-                            work((digits(x) + scale - a.scale).max(digits(y) + scale - b.scale));
+                        let w = aligned_work(a, b, x, y);
                         let x = x.checked_mul(fx).ok_or(())?;
                         let y = y.checked_mul(fy).ok_or(())?;
                         (

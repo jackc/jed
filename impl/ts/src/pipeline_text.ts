@@ -90,7 +90,7 @@ export function bindPredicate(
   expr: RExpr,
   text: (TextSlot | undefined)[],
   work: BatchWork,
-  integer: (e: RExpr) => Check | null,
+  numeric: (e: RExpr) => Check | null,
   qual = true,
   depth = 16,
 ): Check | null {
@@ -98,8 +98,8 @@ export function bindPredicate(
   if (expr.kind === "and" || expr.kind === "or") {
     const and = expr.kind === "and";
     if (and && !qual) return null;
-    const left = bindPredicate(expr.lhs, text, work, integer, and, depth - 1);
-    const right = bindPredicate(expr.rhs, text, work, integer, and, depth - 1);
+    const left = bindPredicate(expr.lhs, text, work, numeric, and, depth - 1);
+    const right = bindPredicate(expr.rhs, text, work, numeric, and, depth - 1);
     if (!left || !right) return null;
     const unit = operatorCost(expr.kind);
     return (node, i) => {
@@ -163,5 +163,5 @@ export function bindPredicate(
       }
     };
   }
-  return integer(expr);
+  return numeric(expr);
 }

@@ -127,3 +127,28 @@ SELECT k,sum(p)::text,avg(p)::text,count(p),count(*) FROM (SELECT k,price*qty AS
 # max_query_memory_bytes: 128
 statement error 54P05
 SELECT k,sum(p)::text,avg(p)::text,count(p),count(*) FROM (SELECT k,price*qty AS p FROM prices ORDER BY id) d GROUP BY k ORDER BY k
+
+# Direct grouped filter, with negative scale and NULLs on either side.
+# max_query_memory_bytes: 8192
+query IIT nosort
+SELECT k,count(*),sum(price)::text FROM prices WHERE price*qty>lot GROUP BY k ORDER BY k
+----
+0
+1
+-0.40
+1
+1
+81.34
+
+# The consumer compares a computed alias with an integer. Its producer
+# must stop at the inner LIMIT even if its last row is rejected.
+# max_query_memory_bytes: 8192
+query IIT nosort
+SELECT k,count(*),sum(x)::text FROM (SELECT k,price*qty AS x,qty FROM prices ORDER BY id LIMIT 7) d WHERE x>=qty GROUP BY k ORDER BY k
+----
+0
+1
+3.60
+1
+1
+732645587380632370.62

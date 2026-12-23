@@ -2597,3 +2597,8 @@ reason = "jed evaluates sort expressions in group creation order and then key or
 file = "subquery/terminal_text.test"
 sql = "SELECT id,tag FROM (SELECT id,s AS tag FROM win_text ORDER BY id LIMIT 9) d WHERE tag>='東京' LIMIT 2"
 reason = "The second result reaches the statement cost ceiling of 18 (cost.md §2). PostgreSQL has no corresponding cost guard."
+
+[[override]]
+file = "subquery/terminal_decimal.test"
+sql = "SELECT id FROM (SELECT id,price*qty AS p FROM win_price ORDER BY id LIMIT 2) d WHERE p>0.00 LIMIT 2"
+reason = "The second decimal comparison reaches the statement cost ceiling of 14 (cost.md §3). PostgreSQL has no corresponding cost guard."

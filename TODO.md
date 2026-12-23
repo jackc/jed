@@ -676,7 +676,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     with nullable aliases, prefix and comparison filters, and owned output text.
   - [x] [Stream terminal decimal windows in Rust and TypeScript](spec/design/go-typed-execution.md#terminal-decimal-windows-in-rust-and-typescript)
     with exact arithmetic, shared products and per-position cost checks.
-  - [ ] [Evaluate decimal predicates in Rust and TypeScript](spec/design/go-typed-execution.md#decimal-predicates-in-rust-and-typescript)
+  - [x] [Evaluate decimal predicates in Rust and TypeScript](spec/design/go-typed-execution.md#decimal-predicates-in-rust-and-typescript)
     on stored columns, computed expressions and inline aliases.
 
 ---

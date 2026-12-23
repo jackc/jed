@@ -7552,6 +7552,24 @@ def gen_leaf_pipeline_group(seed)
       out << "# max_query_memory_bytes: 1"
       q(out, "IDDD", "SELECT id,x,wide,z+0.125-0.125 FROM (#{middle}) b LIMIT 41 OFFSET 281", results)
     end
+    # Test a computed alias and a promoted integer. A NULL product
+    # must still reach the second comparison in the OR.
+    pred = "x+0.125>0.12500 OR wide<0"
+    ids = input.drop(17).take(950).select do |_, p, n, wide|
+      (p && n && (p * n).positive?) || (wide && wide.negative?)
+    end.drop(151).take(53).map { |row| row.first.to_s }
+    [pred, "CASE WHEN #{pred} THEN TRUE ELSE FALSE END"].each do |condition|
+      out << "# max_cost: 1000000"
+      out << "# max_query_memory_bytes: 1"
+      q(out, "I", "SELECT id FROM (#{source}) a WHERE #{condition} LIMIT 53 OFFSET 151", ids)
+    end
+  end
+  # Compare two expressions at different scales before creating groups.
+  selected = prices.select { |_, p, n, _| p && n && p * n > p }
+  counts = selected.group_by { |id,| id % 37 }.sort.flat_map { |k, group| [k.to_s, group.size.to_s] }
+  pred = "price*qty>price+0.00001"
+  [pred, "CASE WHEN #{pred} THEN TRUE ELSE FALSE END"].each do |condition|
+    q(out, "II", "SELECT id%37,count(*) FROM prices WHERE #{condition} GROUP BY id%37 ORDER BY 1", counts)
   end
   kept = prices.reverse.reject { |id,| (id % 3).zero? }.drop(7).take(623)
   expected = kept.group_by { |id,| id % 37 }.sort.flat_map do |key, group|

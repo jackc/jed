@@ -16,7 +16,9 @@ module TypedTrace
           "window_reverse" => 17_847, "window_chain" => 17_870,
           "window_text" => 28_347, "window_text_filter" => 20_250, "window_text_chain" => 20_805,
           "window_decimal" => 12_149, "window_decimal_chain" => 15_299,
-          "window_decimal_wide" => 8_100 }.each do |name, n|
+          "window_decimal_wide" => 8_100, "window_decimal_filter" => 18_575,
+          "window_decimal_product" => 10_549, "window_decimal_alias" => 10_848,
+          "window_decimal_columns" => 6_475 }.each do |name, n|
           counts = results.fetch(name)
           abort "#{lang} #{name}: unexpected terminal pull #{counts}" unless
             Integer(counts.fetch("terminal_inputs")) == n && Integer(counts.fetch("packed_rows")).zero? &&
@@ -25,9 +27,20 @@ module TypedTrace
         # The reverse chain shares 14,999 products, adds at 9,500
         # middle positions and subtracts only for the 100 outputs.
         { "window_decimal" => 12_149 + 100, "window_decimal_chain" => 14_999 + 9_500 + 100,
-          "window_decimal_wide" => 2 * 100 }.each do |name, ops|
+          "window_decimal_wide" => 2 * 100, "window_decimal_filter" => 0,
+          "window_decimal_product" => 10_549, "window_decimal_alias" => 10_848 - 300,
+          "window_decimal_columns" => 2 * 6_475 }.each do |name, ops|
           abort "#{lang} #{name}: unexpected decimal projections" unless
             Integer(results.fetch(name).fetch("decimal_ops")) == ops
+        end
+        # The product is needed for every input, including rejected
+        # positions. Only survivors should reach the SUM transition.
+        { "decimal_filter_group" => [100_000, 75_799], "decimal_alias_group" => [50_000, 37_900] }.each do |name, (scanned, kept)|
+          counts = results.fetch(name)
+          abort "#{lang} #{name}: unexpected decimal filter #{counts}" unless
+            Integer(counts.fetch("pipeline_batch_rows")) == scanned && Integer(counts.fetch("decimal_ops")) == scanned &&
+            Integer(counts.fetch("total_adds")) == kept && Integer(counts.fetch("group_rows")) == 10 &&
+            Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")).zero? && files[name].zero?
         end
         # One update per non-NULL price. The nested operands use two
         # binary operations per row, including NULL propagation.

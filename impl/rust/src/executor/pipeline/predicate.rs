@@ -1,4 +1,4 @@
-//! WHERE over transient integer slots and borrowed text. SQL UNKNOWN
+//! WHERE over typed slots and borrowed text. SQL UNKNOWN
 //! rejects an AND conjunct and continues an OR chain, just like FALSE.
 //! An AND inside OR would require three-valued intermediate results.
 use super::chain::Source;
@@ -6,6 +6,7 @@ use super::*;
 
 pub(super) enum Test {
     Integer(IntegerProjection, IntegerPredicate, i64),
+    Decimal(Box<fixed::Comparison>),
     Null(usize, bool),
     Prefix(usize, String, bool),
     Text(usize, CmpOp, String, usize),
@@ -19,6 +20,7 @@ impl Test {
         types: &[ColType],
         text: &[Option<usize>],
         leaf: bool,
+        fixed: &mut fixed::Program,
     ) -> Option<Option<Self>> {
         // Only the leaf evaluates the full WHERE. A higher stage may have
         // pushed some or all of its tests into its child.
@@ -36,13 +38,14 @@ impl Test {
             };
             *expr
         };
-        Self::compile(expr, types, text, true, 16).map(Some)
+        Self::compile(expr, types, text, fixed, true, 16).map(Some)
     }
 
     fn compile(
         expr: &RExpr,
         types: &[ColType],
         text: &[Option<usize>],
+        fixed: &mut fixed::Program,
         qual: bool,
         depth: usize,
     ) -> Option<Self> {
@@ -53,7 +56,8 @@ impl Test {
             RExpr::Column(c) => text.get(*c).copied().flatten(),
             _ => None,
         };
-        let child = |e: &RExpr, q| Self::compile(e, types, text, q, depth - 1).map(Box::new);
+        let mut child =
+            |e: &RExpr, q| Self::compile(e, types, text, fixed, q, depth - 1).map(Box::new);
         match expr {
             RExpr::And(l, r, None) if qual => Some(Self::And(child(l, true)?, child(r, true)?)),
             RExpr::Or(l, r, None) => Some(Self::Or(child(l, false)?, child(r, false)?)),
@@ -90,12 +94,24 @@ impl Test {
                 };
                 Some(Self::Text(col(lhs)?, *op, s.clone(), s.chars().count()))
             }
-            _ => {
-                let (lhs, cmp) = IntegerPredicate::comparison(expr)?;
-                let p = IntegerProjection::bind(lhs, types)?;
-                let unit = p.cost() + cmp.cost();
-                Some(Self::Integer(p, cmp, unit))
+            RExpr::Compare {
+                op,
+                lhs,
+                rhs,
+                collation: None,
+                kreg: None,
+            } => {
+                if let Some((lhs, cmp)) = IntegerPredicate::comparison(expr)
+                    && let Some(p) = IntegerProjection::bind(lhs, types)
+                {
+                    let unit = p.cost() + cmp.cost();
+                    return Some(Self::Integer(p, cmp, unit));
+                }
+                fixed
+                    .comparison(*op, lhs, rhs, types)
+                    .map(|c| Self::Decimal(Box::new(c)))
             }
+            _ => None,
         }
     }
 
@@ -104,19 +120,21 @@ impl Test {
         row: Source,
         text: &[Option<&str>],
         pending: &mut i64,
+        fixed: &mut fixed::Program,
     ) -> std::result::Result<bool, ()> {
         Ok(match self {
             Self::Integer(p, cmp, unit) => {
                 *pending += unit;
                 cmp.passes(p.eval(|x| row.read(x))?)
             }
+            Self::Decimal(c) => fixed.passes(c, row, pending)?,
             Self::And(l, r) => {
                 *pending += operator_cost("and");
-                l.passes(row, text, pending)? && r.passes(row, text, pending)?
+                l.passes(row, text, pending, fixed)? && r.passes(row, text, pending, fixed)?
             }
             Self::Or(l, r) => {
                 *pending += operator_cost("or");
-                l.passes(row, text, pending)? || r.passes(row, text, pending)?
+                l.passes(row, text, pending, fixed)? || r.passes(row, text, pending, fixed)?
             }
             Self::Null(c, neg) => {
                 *pending += COSTS.operator_eval;

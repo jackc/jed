@@ -128,7 +128,7 @@ impl Project {
         leaf: bool,
         direct: Option<&[(&RExpr, bool)]>,
     ) -> Option<Self> {
-        let test = Test::bind(plan, types, text, leaf)?;
+        let test = Test::bind(plan, types, text, leaf, fixed)?;
         let width = direct.map_or(plan.projections.len(), <[_]>::len);
         let mut exprs = Vec::with_capacity(width);
         // Renaming or duplicating a text column just forwards its leaf slot.
@@ -264,7 +264,7 @@ impl Window {
         let width = self.stages.len();
         for (i, stage) in self.stages.iter_mut().enumerate() {
             if let Some(test) = &stage.test
-                && !test.passes(row, text, pending)?
+                && !test.passes(row, text, pending, &mut self.fixed)?
             {
                 return Ok((i, false));
             }
@@ -621,7 +621,7 @@ impl Chain {
             }
             (
                 plan.group_keys.first().copied(),
-                Test::bind(plan, schema, &text, false)?,
+                Test::bind(plan, schema, &text, false, &mut fixed)?,
                 operands,
             )
         };
@@ -718,7 +718,7 @@ impl Chain {
         // A materialized reader must still filter after its LIMIT is filled.
         for stage in &mut self.stages {
             if let Some(f) = &stage.test
-                && !f.passes(row, text, pending)?
+                && !f.passes(row, text, pending, &mut self.fixed)?
             {
                 return Ok(());
             }
@@ -737,7 +737,7 @@ impl Chain {
             row = Source::Slots(&stage.slots);
         }
         if let Some(test) = &self.test
-            && !test.passes(row, text, pending)?
+            && !test.passes(row, text, pending, &mut self.fixed)?
         {
             return Ok(());
         }

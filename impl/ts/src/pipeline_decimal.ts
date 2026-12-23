@@ -6,6 +6,7 @@ import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
 import { type IntegerInputs, type IntegerReader, NULL_INTEGER } from "./integer_pipeline.ts";
 import { colAtNow, colNumSlot, type PNode, type Span, storedIndex, storedLeaf } from "./pmap.ts";
+import type { Check } from "./pipeline_text.ts";
 import type { BatchWork } from "./typed_chain.ts";
 import { isDecimal, isInteger } from "./types.ts";
 
@@ -109,6 +110,15 @@ function sizeOf(x: bigint): number {
   return lo;
 }
 
+// A zero still owes the alignment shift in the logical digit count.
+function alignedWork(lhs: bigint, da: number, rhs: bigint, db: number): number {
+  return Math.max(
+    1,
+    lhs === 0n ? (da + 3) >> 2 : sizeOf(lhs),
+    rhs === 0n ? (db + 3) >> 2 : sizeOf(rhs),
+  );
+}
+
 function column(
   c: number,
   inputs: IntegerInputs,
@@ -157,6 +167,63 @@ export class DecimalBindings {
     this.slots.set(key, binding);
     return binding;
   }
+}
+
+// Bind both operands together, but keep each predicate's operations
+// local so a short-circuit or a skipped projection does no extra work.
+export function decimalComparison(
+  expr: RExpr,
+  inputs: IntegerInputs,
+  ints: (Float64Array | undefined)[] | undefined,
+  prior: (DecimalSlot | undefined)[],
+  work: BatchWork,
+): Check | null {
+  if (expr.kind !== "compare" || expr.collation !== null) return null;
+  const decimal = (e: RExpr) => {
+    if (e.kind === "column") {
+      if (ints) return !!prior[e.index];
+      const t = inputs.types[e.index];
+      return t?.kind === "scalar" && !!t.fixedDec;
+    }
+    return e.kind === "constDecimal" || (e.kind === "arith" && isDecimal(e.result));
+  };
+  if (!decimal(expr.lhs) && !decimal(expr.rhs)) return null;
+  const bindings = new DecimalBindings();
+  const ops: DecimalOp[] = [];
+  const a = bindDecimal(expr.lhs, inputs, ints, prior, ops, work, bindings)?.slot;
+  const b = bindDecimal(expr.rhs, inputs, ints, prior, ops, work, bindings)?.slot;
+  if (!a || !b) return null;
+  const op = expr.op;
+  const base = bindings.base + operatorCost(op);
+  const scale = Math.max(a.scale, b.scale);
+  const da = scale - a.scale,
+    db = scale - b.scale;
+  const fx = 10n ** BigInt(da),
+    fy = 10n ** BigInt(db);
+  return (node, i) => {
+    work.units += base;
+    for (let n = 0; n < ops.length; n++) if (!ops[n]!(node!, i)) return null;
+    if (a.value === null || b.value === null) return false;
+    const x = da ? a.value * fx : a.value;
+    const y = db ? b.value * fy : b.value;
+    work.decimal += alignedWork(x, da, y, db) - 1;
+    switch (op) {
+      case "eq":
+        return x === y;
+      case "ne":
+        return x !== y;
+      case "lt":
+        return x < y;
+      case "le":
+        return x <= y;
+      case "gt":
+        return x > y;
+      case "ge":
+        return x >= y;
+      default:
+        throw new Error("unexpected decimal comparison");
+    }
+  };
 }
 
 export function bindDecimal(
@@ -219,12 +286,7 @@ export function bindDecimal(
     } else {
       const lhs = da ? x * fx : x;
       const rhs = db ? y * fy : y;
-      // A zero still owes the alignment shift in the logical digit count.
-      w = Math.max(
-        1,
-        lhs === 0n ? (da + 3) >> 2 : sizeOf(lhs),
-        rhs === 0n ? (db + 3) >> 2 : sizeOf(rhs),
-      );
+      w = alignedWork(lhs, da, rhs, db);
       v = op === "add" ? lhs + rhs : lhs - rhs;
     }
     work.decimal += (w - 1) * binding.uses;

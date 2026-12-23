@@ -6,6 +6,7 @@ import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import type { RExpr, SelectPlan } from "./executor.ts";
 import {
   bindDecimal,
+  decimalComparison,
   DecimalBindings,
   DecimalTotals,
   type DecimalSlot,
@@ -99,13 +100,14 @@ function bindTest(
   slots: Slots | undefined,
   text: TextSlots,
   work: BatchWork,
+  decimal: DecimalSlots,
 ) {
   if (!filter) return { pass: null, testCost: 0n };
   const fixed = integerTest(filter, inputs, slots);
   if (fixed) return fixed;
   const pass = bindPredicate(filter, text, work, (expr) => {
     const t = integerTest(expr, inputs, slots);
-    if (!t) return null;
+    if (!t) return decimalComparison(expr, inputs, slots, decimal, work);
     return (node, i) => {
       work.units += t.testCost;
       return t.pass(node, i);
@@ -173,7 +175,14 @@ function bindProject(
   direct?: Field[],
 ): Stage | null {
   // A downstream WHERE may already have moved into an earlier producer.
-  const test = bindTest(slots ? postJoinFilter(plan) : plan.filter, inputs, slots, text, work);
+  const test = bindTest(
+    slots ? postJoinFilter(plan) : plan.filter,
+    inputs,
+    slots,
+    text,
+    work,
+    prior,
+  );
   if (!test) return null;
   const cols: (IntegerReader | null)[] = [];
   const aliases: TextSlots = [];
@@ -418,7 +427,14 @@ export function* typedChainSteps(
   }
   if (!slots) return null;
   const values = slots;
-  const residual = bindTest(direct ? null : postJoinFilter(plan), inputs, values, text, dynamic);
+  const residual = bindTest(
+    direct ? null : postJoinFilter(plan),
+    inputs,
+    values,
+    text,
+    dynamic,
+    decimal,
+  );
   if (!residual) return null;
   const { pass, testCost } = residual;
   const key = direct ? 0 : plan.groupKeys[0];

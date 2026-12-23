@@ -1,5 +1,5 @@
 # Exact decimal output, scale and ordered retry in a bounded inline cursor.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, expr.arithmetic, expr.like, expr.decimal_arithmetic, types.i32, types.i64, types.text, types.decimal, types.decimal_signed_scale, resource.cost_metering, resource.cost_limit, resource.query_memory, error.overflow_trap
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.logical_connectives, expr.arithmetic, expr.like, expr.decimal_arithmetic, types.i32, types.i64, types.text, types.decimal, types.decimal_signed_scale, resource.cost_metering, resource.cost_limit, resource.query_memory, error.overflow_trap
 
 statement ok
 CREATE TABLE win_price (id integer PRIMARY KEY, price numeric(12,2), qty bigint, fee numeric(8,4), lot numeric(4,-2), wide numeric(38,2), tag text)
@@ -117,3 +117,57 @@ SELECT id,x,x+x FROM (SELECT id,wide*wide AS x FROM win_price WHERE id>=7 ORDER 
 8
 999999999999999999999999999999999999980000000000000000000000000000000000.0001
 1999999999999999999999999999999999999960000000000000000000000000000000000.0002
+
+# Align seven places even when the left coefficient is zero. NULL
+# evaluates both operands but owes no aligned comparison work.
+# max_query_memory_bytes: 1
+# max_cost: 27
+# cost: 26
+query I nosort
+SELECT id FROM (SELECT id,price FROM win_price ORDER BY id LIMIT 5) d WHERE price>=0.000000000 LIMIT 5
+----
+1
+2
+5
+
+# Stop inside the second comparison, after the product was charged.
+# max_query_memory_bytes: 1
+# max_cost: 14
+statement error 54P01
+SELECT id FROM (SELECT id,price*qty AS p FROM win_price ORDER BY id LIMIT 2) d WHERE p>0.00 LIMIT 2
+
+# Both operands share a product. Charge both logical multiplications.
+# max_query_memory_bytes: 1
+# max_cost: 22
+# cost: 21
+query I nosort
+SELECT id FROM (SELECT id FROM win_price WHERE price*qty=price*qty ORDER BY id LIMIT 2) d LIMIT 2
+----
+1
+2
+
+# Mixed text and decimal tests, negative storage scale, NULL on the
+# left of OR, and an exact product beyond the safe integer range.
+query ID nosort
+WITH a AS NOT MATERIALIZED (SELECT id,price*qty AS p,lot,tag FROM win_price ORDER BY id DESC LIMIT 7 OFFSET 1) SELECT id,p FROM a WHERE tag LIKE '東%' AND (lot<p OR p<=-90071992547409.9300 OR id=3) LIMIT 4
+----
+4
+-90071992547409.93
+3
+NULL
+2
+152407296.15
+
+# A promoted integer must not compare as a rounded double.
+query I nosort
+SELECT id FROM (SELECT id,qty FROM win_price ORDER BY id LIMIT 7) d WHERE 9007199254740992.0<qty LIMIT 3
+----
+4
+
+# Row eight needs a coefficient wider than i128 after alignment.
+# The retry must not return row seven again.
+query I nosort
+SELECT id FROM (SELECT id,wide FROM win_price WHERE id>=7 ORDER BY id LIMIT 2) d WHERE wide<>0.00001 LIMIT 2
+----
+7
+8
