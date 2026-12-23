@@ -5391,3 +5391,26 @@ multiplication of operands charged at least one group each, `m+n` is
 at most `m*n+1`. Thus a result with work count `W` needs at most
 `W+1` groups. When that bound exceeds the slot capacity, check the
 actual coefficient before accepting it. This shortcut changes no charges.
+
+### Decimal predicates in Rust and TypeScript
+
+Use the same [bounded decimal operands](#fixed-decimals-in-rust-and-typescript-inline-chains)
+for both sides of an ordinary comparison in a terminal window, inline
+chain or direct grouped scan. At least one operand must be decimal.
+An integer on the other side has scale zero. Compare signed coefficients
+at the larger display scale, including when the operands are aliases
+from an earlier stage. Never compare through a floating-point conversion.
+
+Bind each comparison separately from projections and other predicates.
+Evaluate both operands of a reached comparison. Preserve WHERE's
+short-circuit order, including UNKNOWN in AND and OR. A NULL operand
+suppresses only the comparison's variable work. Otherwise charge the
+[aligned digit groups](cost.md#decimal_work--size-scaled-decimal-arithmetic)
+as for addition, including the shift for a zero coefficient.
+Keep charges for every arithmetic occurrence even when both sides share
+a product. A skipped predicate or projection does no work.
+
+Use the existing replay boundary on a width miss or possible cost
+crossing. In particular, a cursor resumes at its first uncommitted input
+and retains all previously returned rows. Unsupported expressions use
+ordinary evaluation with the same cost and memory limits.

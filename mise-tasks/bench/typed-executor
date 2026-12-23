@@ -73,21 +73,25 @@ end
 
 $stdout.sync = true
 terminal_only = ARGV.delete("--terminal-only")
+decimal_only = ARGV.delete("--decimal-only")
 aggregates_first = ARGV.delete("--aggregates-first")
 tracing = ARGV.first == "--trace" && ARGV.size <= 2
 smoke = tracing || ARGV == ["--check"]
-abort "usage: mise run bench:typed-executor [--terminal-only] [--aggregates-first] [--check | --trace [timing-dir]]" unless smoke || ARGV.empty?
+abort "usage: mise run bench:typed-executor [--terminal-only | --decimal-only] [--aggregates-first] [--check | --trace [timing-dir]]" if (terminal_only && decimal_only) || !(smoke || ARGV.empty?)
 plan = JSON.parse(File.read("bench/typed-execution/plan.json"))
 setup, cases = workloads(plan)
-if terminal_only
-  abort "trace requires the full plan" if tracing
+abort "trace requires the full plan" if tracing && (terminal_only || decimal_only)
+if decimal_only
+  cases = cases.slice("window_offset", "window_text_filter", *cases.keys.grep(/^window_decimal/),
+                      "decimal_filter_group", "decimal_alias_group", "decimal_few", "decimal_repeated", "decimal_aliases")
+elsif terminal_only
   cases = cases.slice("point", "tiny_limit", "full_scan_pipe_derived", *cases.keys.grep(/^window_/),
                       "empty", "direct", "derived", "inline", "owned", "full_scan_relation_chain")
 end
 if aggregates_first
   # Keep the point lookup first in both orders. Move the same group of
   # aggregates ahead of the terminal projections without changing the SQL.
-  first = %w[point empty direct derived inline owned full_scan_relation_chain]
+  first = decimal_only ? cases.keys.grep(/^decimal_/) : %w[point empty direct derived inline owned full_scan_relation_chain]
   cases = cases.slice(*first).merge(cases)
 end
 limits = plan.values_at("max_cost", "max_query_memory_bytes")
@@ -123,7 +127,7 @@ Dir.mktmpdir("typed-", File.expand_path(".dev")) do |tmp|
   abort "fixture changed" unless digest == Digest::SHA256.file(db)
 end
 plan.fetch("equivalent").each do |names|
-  next if terminal_only && names.none? { |name| cases.key?(name) }
+  next if (terminal_only || decimal_only) && names.none? { |name| cases.key?(name) }
   abort "different results for #{names}" unless names.map { |name| checks.fetch(name)[:checksum] }.uniq.one?
 end
 puts "Verified #{cases.size} cases on #{samples.keys.join(', ')}"
