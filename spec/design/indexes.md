@@ -987,6 +987,26 @@ their probes through the index's ordered slots.
 Estimates and costs are those of the equivalent ASC index (the trees have identical shapes); an
 ordered index adds candidates, never a new cost unit.
 
+### Equality prefixes and extrema
+
+A leading run of integer key columns fixed by scan-bound equalities
+contributes no ordering choice. ORDER BY can start at the next element,
+provided it still matches the entire remaining index and the usual tie
+rule. Compare directions starting at the first unfixed key. Do not skip
+a key fixed only by a range, a list of probes or a sibling join.
+
+For a single ordinary MIN or MAX of a bare integer column without grouping,
+use a nonpartial column B-tree ending in that column when every earlier
+key is fixed by an integer equality and no residual predicate remains.
+Initially admit a single key without WHERE or a pair with one leading
+equality (including a parameter or correlated source). Decline attachments,
+aggregate FILTER, DISTINCT and ordered arguments. Choose the first eligible
+index by bytewise name. Restrict the last slot to present values and read
+only its winning end, reversing physical direction for a descending key.
+The normal aggregate consumes zero or one fetched row, so empty, NULL-only
+and NULL probe results still use SQL's empty aggregate semantics. EXPLAIN
+labels this access `Index endpoint: using NAME`.
+
 ### 11.1 The backward walk
 
 An `ORDER BY` whose every key **inverts** its index element's declared order — the direction and the

@@ -8422,11 +8422,10 @@ gen = "int_uniform"
 min = 1
 max = 12
 
-# A join into a 20-row PK inner. Its one-leaf probes charge no index_fetch, so 5,000 outer rows
-# descend its PK once per row; a hash join measured faster (TODO: price a one-leaf descent's search).
+# Repeated probes of a small PK inner compete with building one hash table (estimator.md §10).
 [[bench]]
 name = "join_tiny_pk_inner"
-description = "5,000-row outer equijoined to a 20-row PK inner; an index nested loop into one leaf"
+description = "5,000-row outer equijoined to a 20-row PK inner on one leaf"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT count(*), max(i.v) FROM tiny_join_outer o JOIN tiny_join_inner i ON i.id = o.k"
@@ -14342,3 +14341,14 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
   "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
 ]
+
+[[bench]]
+name = "indexed_max_customer"
+description = "Last non-NULL customer id on a million-row secondary index"
+dataset = "large"
+kind = "query"
+sql = "SELECT MAX(customer_id) FROM orders"
+warmup = 10
+iterations = 1000
+seed = 4817
+expect_rows_per_iter = 1

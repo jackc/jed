@@ -62,6 +62,7 @@ def main
   expect_equal(data, "row_rounding", "ceiling")
   expect_equal(data, "parameter_strategy", "custom_per_execution")
   expect_equal(data, "join_dp_limit", 8)
+  expect_equal(data, "repeated_probe_threshold", 4096)
   expect_equal(data, "join_extension_policy", "connected_if_available")
   expect_equal(data, "large_join_strategy", "greedy_cheapest_next")
   expect_equal(data, "default_distinct_values", 200)

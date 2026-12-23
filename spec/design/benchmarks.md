@@ -3598,14 +3598,13 @@ Four lanes cover the follow-on slices (cost.md §3, estimator.md §8.1).
 body once and probes 50 of 100k keys. Each pairs with an `id + 0` fallback that scans.
 `pk_point_tiny` (a 12-row PK equality) and `join_tiny_pk_inner` (5,000 outer rows into a 20-row PK
 inner) guard the one-leaf exemption: a point descent into a one-leaf tree charges no `index_fetch`, so
-both keep their base plans, a point descent and an index nested loop.
+both originally kept their base plans, a point descent and an index nested loop.
 
 A first cut priced every PK point descent, one-leaf trees included. That flipped `pk_point_tiny` to a
 one-leaf full scan, 20–36% slower in every core (p50 Go 1.25 → 1.60 µs, Rust 1.67 → 2.16–2.28 µs, TS
 5.65–5.80 → 6.26–6.74 µs), and `join_tiny_pk_inner` to a hash join that measured faster (Go 4.34 →
-2.64–2.76 ms, Rust 3.08 → 2.47–2.57 ms, TS 13.2–14.0 → 9.3–9.5 ms). The exemption gives the hash-join
-win back; [TODO.md](../../TODO.md) carries pricing a one-leaf descent's binary search, which would
-recover it without the point-lookup regression.
+2.64–2.76 ms, Rust 3.08 → 2.47–2.57 ms, TS 13.2–14.0 → 9.3–9.5 ms). The subsequent repeated-probe estimate
+([estimator.md §10](estimator.md)) targets this join without changing single-probe pricing.
 
 Three alternating rounds of base (master `d2103ab51`) and the branch (base, after, base, after, base,
 after), each core's own jed harness, load average about 1–1.7. The base ran the two optimized lanes
@@ -4435,6 +4434,12 @@ timeouts apply separately and include setup and warmup.
   This fixed interleaving does not measure parallel throughput.
 
 ### 14.1 Application regression checks
+
+The `indexed_max_customer` query exercises the last non-NULL entry of the
+million-row customer index. The application suite pairs it with the correlated
+two-column case in `taxi_peak_fares`, repeated small dimension joins in
+`taxi_boroughs` and `taxi_destinations`, variable-width selection in
+`taxi_expensive` and the two spellings of the issue tracker team report.
 
 Keep the eight-relation aggregate in both flat and CTE forms. Check their
 answers for equality and measure both first and repeated executions so an

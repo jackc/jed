@@ -606,6 +606,8 @@ pub(crate) fn index_entry_row_key<'a>(
 /// `eq_cols` with no `range` is a FULL partial-index scan (indexes.md §9.2).
 #[derive(Clone)]
 pub(crate) struct IndexBound {
+    /// Physical direction for a single MIN/MAX probe, true for reverse.
+    pub(crate) endpoint: Option<bool>,
     /// The index store's key — the exact index name.
     pub(crate) name_key: String,
     pub(crate) eq_cols: Vec<IndexEqCol>,
@@ -620,6 +622,71 @@ pub(crate) enum BoundKey {
     /// An integer value outside the PK type's range — no key can equal it, so drop this half-bound.
     OutOfRange,
     Key(Vec<u8>),
+}
+
+/// The single equality must be the entire predicate. A residual could
+/// reject the winning entry and require a longer walk (indexes.md §11).
+pub(crate) fn extremum_bound(
+    plan: &SelectPlan,
+    rel: &ScopeRel,
+    catalog: &Engine,
+) -> Option<IndexBound> {
+    let [a] = plan.agg_specs.as_slice() else {
+        return None;
+    };
+    let Some(RExpr::Column(col)) = &a.operand else {
+        return None;
+    };
+    if !plan.is_agg
+        || !plan.group_keys.is_empty()
+        || plan.group_sets.len() != 1
+        || !matches!(a.plan, AggPlan::Min | AggPlan::Max)
+        || a.distinct
+        || a.filter.is_some()
+        || a.order.is_some()
+    {
+        return None;
+    }
+    let filter = plan.filter.get();
+    if !matches!(filter, None | Some(RExpr::Compare { op: CmpOp::Eq, .. })) {
+        return None;
+    }
+    rel.table.indexes.iter().filter_map(|idx| {
+        if idx.kind != IndexKind::Btree || idx.predicate.is_some() {
+            return None;
+        }
+        let cols = idx.column_ordinals()?;
+        let last = *cols.last()?;
+        if last + rel.offset != *col {
+            return None;
+        }
+        let Type::Scalar(ty) = &rel.table.columns[last].ty else {
+            return None;
+        };
+        if !ty.is_integer() {
+            return None;
+        }
+        let order = idx.key_order(cols.len() - 1);
+        let mut bound = match (filter, cols.as_slice()) {
+            (None, [_]) => IndexBound {
+                name_key: idx.name.to_string(),
+                eq_cols: vec![],
+                range: None,
+                suffix: vec![KeySlot::for_scalar(*ty, false)?.with_order(order)],
+                endpoint: None,
+            },
+            (Some(f), [first, _]) if matches!(&rel.table.columns[*first].ty, Type::Scalar(t) if t.is_integer()) => {
+                let b = build_index_access_predicate(f, rel, idx, None, catalog)?;
+                if b.eq_cols.len() != 1 || b.range.is_some() {
+                    return None;
+                }
+                b
+            }
+            _ => return None,
+        };
+        bound.endpoint = Some((a.plan == AggPlan::Max) != order.desc);
+        Some(bound)
+    }).min_by(|a, b| a.name_key.cmp(&b.name_key))
 }
 
 /// Construct an index access predicate for `idx` over `rel` (indexes.md §5.1): a maximal EQUALITY
@@ -725,6 +792,7 @@ pub(crate) fn build_index_access_predicate(
     }
     let suffix = index_suffix_slots(rel, &rindex, eq_cols.len(), catalog)?;
     Some(IndexBound {
+        endpoint: None,
         name_key: idx.name.to_string(),
         eq_cols,
         range,
@@ -785,6 +853,7 @@ pub(crate) fn build_partial_index_full_scan(
     }
     let suffix = index_suffix_slots(rel, &rindex, 0, catalog)?;
     Some(IndexBound {
+        endpoint: None,
         name_key: idx.name.to_string(),
         eq_cols: Vec::new(),
         range: None,
@@ -3432,6 +3501,12 @@ pub(crate) fn estimate_selected_scan(
             access_height,
         )
     };
+    let (scan_rows, access_pages) = if matches!(bound, Some(ScanBound::Index(b)) if b.endpoint.is_some())
+    {
+        (scan_rows.min(1), access_height)
+    } else {
+        (scan_rows, access_pages)
+    };
     let access_work = match kind {
         ScanCandidateKind::Gin => scan_rows,
         ScanCandidateKind::Gist => access_pages,
@@ -4474,6 +4549,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                 ScanCandidateKind::Btree,
                 name_key.clone(),
                 ScanBound::Index(IndexBound {
+                    endpoint: None,
                     name_key,
                     eq_cols: vec![IndexEqCol {
                         col_type: ty,
@@ -4874,6 +4950,7 @@ pub(crate) fn order_satisfied_by_indexes(
     order: &[SortKey],
     filter: Option<&RExpr>,
     catalog: &Engine,
+    rel: Option<&ScopeRel>,
 ) -> Vec<IndexOrder> {
     let Some(pk_width) = pk_storage_width(table) else {
         return Vec::new();
@@ -4909,12 +4986,28 @@ pub(crate) fn order_satisfied_by_indexes(
         let Some(cols) = idx.column_ordinals() else {
             continue;
         };
+        // A fixed equality prefix cannot break ties or change direction.
+        let mut skip = 0;
+        if let (Some(rel), Some(f), Some(lead)) = (rel, filter, order.first())
+            && cols.len() > 1
+            && lead.col != offset + cols[0]
+            && let Some(b) = build_index_access_predicate(f, rel, idx, None, catalog)
+        {
+            while skip < b.eq_cols.len()
+                && skip + 1 < cols.len()
+                && offset + cols[skip] != lead.col
+                && rel.table.columns[cols[skip]].ty.is_integer()
+            {
+                skip += 1;
+            }
+        }
+        let cols = &cols[skip..];
         if order.len() < cols.len() || order.len() - cols.len() > pk.len() {
             continue; // every element, then at most the PK columns (see the doc — tie-break)
         }
         // The direction comes from the first element: forward iff its key matches the declared
         // order, reverse iff it matches the inverted order.
-        let first = idx.key_order(0);
+        let first = idx.key_order(skip);
         let reverse = if order[0].descending == first.desc
             && order[0].nulls_first == first.nulls_first
         {
@@ -4926,7 +5019,7 @@ pub(crate) fn order_satisfied_by_indexes(
         };
         let elements_match = cols.iter().enumerate().all(|(i, &ci)| {
             let key = &order[i];
-            let declared = idx.key_order(i);
+            let declared = idx.key_order(i + skip);
             // A forward walk realizes each element's declared order, a backward walk its inverse
             // (indexes.md §11/§11.1): direction and effective NULL placement must both match.
             key.descending == (declared.desc != reverse)
@@ -4958,7 +5051,7 @@ pub(crate) fn order_satisfied_by_index(
     filter: Option<&RExpr>,
     catalog: &Engine,
 ) -> Option<IndexOrder> {
-    order_satisfied_by_indexes(table, offset, order, filter, catalog)
+    order_satisfied_by_indexes(table, offset, order, filter, catalog, None)
         .into_iter()
         .next()
 }
@@ -8675,6 +8768,15 @@ pub(crate) fn build_index_bound(
             &mut p,
             &agreed.expect("an equality column has at least one source"),
         );
+    }
+    if ib.endpoint.is_some() {
+        return Some((
+            prefixed_interval(
+                &p,
+                index_logical_interval(&KeyBound::unbounded(), ib.suffix[0].order),
+            ),
+            p.len(),
+        ));
     }
     let Some(rng) = &ib.range else {
         // Pure equality prefix: [P, byte-successor(P)).

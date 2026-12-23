@@ -57,6 +57,7 @@ def rust_file(data, units)
     pub const DEFAULT_VARIABLE_KEY_BYTES: i64 = #{data.fetch('default_variable_key_bytes')};
     pub const DEFAULT_ARRAY_ELEMENTS: usize = #{data.fetch('default_array_elements')};
     pub const JOIN_DP_LIMIT: usize = #{data.fetch('join_dp_limit')};
+    pub const REPEATED_PROBE_THRESHOLD: i64 = #{data.fetch('repeated_probe_threshold')};
     pub const STATISTICS_TARGET: usize = #{data.fetch('statistics_target')};
     pub const STATISTICS_SAMPLE_ROWS: usize = #{data.fetch('statistics_sample_rows')};
     pub const STATISTICS_KMV_HASHES: usize = #{data.fetch('statistics_kmv_hashes')};
@@ -120,6 +121,7 @@ def go_file(data, units)
     \tdefaultVariableKeyBytes int64 = #{data.fetch('default_variable_key_bytes')}
     \tdefaultArrayElements          = #{data.fetch('default_array_elements')}
     \tjoinDPLimit                   = #{data.fetch('join_dp_limit')}
+    \trepeatedProbeThreshold   int64 = #{data.fetch('repeated_probe_threshold')}
     \tstatisticsTarget              = #{data.fetch('statistics_target')}
     \tstatisticsSampleRows          = #{data.fetch('statistics_sample_rows')}
     \tstatisticsKMVHashes           = #{data.fetch('statistics_kmv_hashes')}
@@ -182,6 +184,7 @@ def ts_file(data, units)
     export const DEFAULT_VARIABLE_KEY_BYTES = #{data.fetch('default_variable_key_bytes')}n;
     export const DEFAULT_ARRAY_ELEMENTS = #{data.fetch('default_array_elements')};
     export const JOIN_DP_LIMIT = #{data.fetch('join_dp_limit')};
+    export const REPEATED_PROBE_THRESHOLD = #{data.fetch('repeated_probe_threshold')}n;
     export const STATISTICS_TARGET = #{data.fetch('statistics_target')};
     export const STATISTICS_SAMPLE_ROWS = #{data.fetch('statistics_sample_rows')};
     export const STATISTICS_KMV_HASHES = #{data.fetch('statistics_kmv_hashes')};

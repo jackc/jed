@@ -1,6 +1,6 @@
 # jed-specific hash-join plan shapes and structural fallbacks. PostgreSQL exposes different plan
 # text, so this suite is cross-core checked and intentionally not oracle-imported.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.join_right, query.qualified_column, query.logical_connectives, query.explain, query.hash_join, query.index_nested_loop, types.i32, resource.cost_limit
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.join_right, query.qualified_column, query.logical_connectives, query.explain, query.hash_join, query.index_nested_loop, types.i32, resource.cost_limit, types.text, expr.like, dml.insert_select, expr.arithmetic, query.aggregates, query.set_returning, maintenance.analyze
 
 statement ok
 CREATE TABLE hx_l (id i32 PRIMARY KEY, k i32, v i32)
@@ -166,3 +166,57 @@ Scan hx_l
 Full scan; touched=2
 2
 3
+
+# A prefix covering the analyzed population and many probes of a small dimension.
+statement ok
+CREATE TABLE z (id i32 PRIMARY KEY, name text)
+
+statement ok
+INSERT INTO z SELECT i,'User ' || i FROM generate_series(1,200) i
+
+statement ok
+ANALYZE z
+
+query ITTII nosort
+EXPLAIN SELECT id FROM z WHERE name LIKE 'User %'
+----
+0
+Filter
+conjuncts=1
+200
+601
+1
+Scan z
+Full scan; touched=2
+200
+201
+
+statement ok
+CREATE TABLE fact (id i32 PRIMARY KEY, zone i32)
+
+statement ok
+INSERT INTO fact SELECT i,i%200+1 FROM generate_series(1,5000) i
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM fact f JOIN z ON f.zone=z.id
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+76005
+1
+Hash Join
+inner; keys=1; on:conjuncts=1
+5000
+71004
+2
+Scan fact
+Full scan; touched=1
+5000
+5003
+2
+Scan z
+Full scan; touched=1
+200
+201

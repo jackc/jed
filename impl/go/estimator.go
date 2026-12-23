@@ -1852,6 +1852,9 @@ func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRe
 			pageRows := estimateSelectivity(selectivity, accessNodes)
 			accessPages = clampEstimatedPages(pageRows, accessNodes, accessHeight)
 		}
+		if candidate.bound != nil && candidate.bound.index != nil && candidate.bound.index.endpoint != nil {
+			scanRows, accessPages = min64(scanRows, 1), accessHeight
+		}
 		accessWork := int64(0)
 		if candidate.identity.kind == scanCandidateGin {
 			accessWork = scanRows
@@ -2408,7 +2411,7 @@ func estimateExpressionOwner(sp *selectPlan, expr *rExpr) (int, int) {
 				return ordinal, 1
 			}
 		}
-	case reCompare, reDistinct, reAnd, reOr:
+	case reCompare, reDistinct, reLike, reAnd, reOr:
 		a, as := estimateExpressionOwner(sp, expr.lhs)
 		b, bs := estimateExpressionOwner(sp, expr.rhs)
 		return merge(a, as, b, bs)
@@ -3023,6 +3026,9 @@ func (db *engine) estimateNWayJoinStep(sp *selectPlan, n int, ctx *estimateCTECt
 		visitedPairs = ceilEstimateMulDiv(outerCalls, fullPairs, outer.root.rows)
 	}
 	root := addPlanEstimates(outer.root, inner.root)
+	if boundByOuter && outerCalls >= repeatedProbeThreshold && inner.root.units[estimatorUnitIndexFetch] == 0 {
+		addPlanUnit(&root, estimatorUnitIndexFetch, outerCalls)
+	}
 	root.rows, root.logicalRows = deliveredRows, fullLogicalRows
 	invocations := visitedPairs
 	if step.hashJoin != nil {
@@ -3104,6 +3110,9 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 	}
 
 	root := addPlanEstimates(outer.root, inner.root)
+	if boundByOuter && outerCalls >= repeatedProbeThreshold && inner.root.units[estimatorUnitIndexFetch] == 0 {
+		addPlanUnit(&root, estimatorUnitIndexFetch, outerCalls)
+	}
 	root.rows, root.logicalRows = deliveredRows, fullLogicalRows
 	invocations := visitedPairs
 	if sp.phys.hashJoin != nil {

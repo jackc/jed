@@ -15,6 +15,7 @@ const (
 	defaultVariableKeyBytes       int64 = 1
 	defaultArrayElements                = 10
 	joinDPLimit                         = 8
+	repeatedProbeThreshold        int64 = 4096
 	statisticsTarget                    = 100
 	statisticsSampleRows                = 30000
 	statisticsKMVHashes                 = 4096

@@ -25,6 +25,7 @@ export class FileBlockStore implements BlockStore {
   // commit writes the same bytes in the same order; only the flush to the platter is skipped.
   // DEV/TESTING only — durable across a process crash (the OS page cache still flushes) but NOT across
   // an OS crash / power loss. Default false (fsync on).
+  readonly coalesceReads = true;
   private noSync: boolean;
 
   constructor(fd: number, noSync = false) {

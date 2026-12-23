@@ -566,6 +566,7 @@ type indexEqCol struct {
 // each skipped by its self-delimiting encoding so an admitted entry's row-key suffix is recovered
 // past P. An empty eqCols with no range is a FULL partial-index scan (indexes.md §9.2).
 type indexBoundPlan struct {
+	endpoint  *bool  // physical direction for a single MIN/MAX probe, true for reverse
 	nameKey   string // the index store's key — the exact index name
 	eqCols    []indexEqCol
 	rangeType scalarType // the range column's type (meaningful iff rangeTerms != nil)
@@ -578,6 +579,53 @@ type indexBoundPlan struct {
 	// endpoints.
 	rangeOrder keyOrder
 	suffix     []keySlot
+}
+
+// A single equality must be the complete filter. A wider predicate
+// could reject the winning entry and require a longer walk (indexes.md §11).
+func (db *engine) extremumBound(p *selectPlan, rel scopeRel) *indexBoundPlan {
+	if !p.isAgg || len(p.groupKeys) != 0 || len(p.groupSets) != 1 || len(p.aggSpecs) != 1 {
+		return nil
+	}
+	a := p.aggSpecs[0]
+	if (a.plan != planMin && a.plan != planMax) || a.distinct || a.filter != nil || a.order != nil || a.operand == nil || a.operand.kind != reColumn {
+		return nil
+	}
+	f := p.filter
+	if f != nil && (f.kind != reCompare || f.op != opEq) {
+		return nil
+	}
+	var best *indexBoundPlan
+	for _, idx := range rel.table.Indexes {
+		if idx.Kind != indexBtree || idx.Predicate != nil || best != nil && idx.Name >= best.nameKey {
+			continue
+		}
+		cols := idx.columnOrdinals()
+		if len(cols) == 0 || len(cols) > 2 || cols[len(cols)-1]+rel.offset != a.operand.index {
+			continue
+		}
+		ty := rel.table.Columns[cols[len(cols)-1]].Type
+		if !ty.IsInteger() {
+			continue
+		}
+		order := idx.keyOrder(len(cols) - 1)
+		var b *indexBoundPlan
+		if f == nil && len(cols) == 1 {
+			slot, _ := keySlotForScalar(ty.Scalar, false)
+			b = &indexBoundPlan{nameKey: idx.Name, suffix: []keySlot{slot.withOrder(order)}}
+		} else if f != nil && len(cols) == 2 && rel.table.Columns[cols[0]].Type.IsInteger() {
+			b = db.buildIndexAccessPredicate(f, rel, idx, nil)
+			if b == nil || len(b.eqCols) != 1 || b.rangeTerms != nil {
+				continue
+			}
+		} else {
+			continue
+		}
+		reverse := (a.plan == planMax) != order.Desc
+		b.endpoint = &reverse
+		best = b
+	}
+	return best
 }
 
 // buildIndexAccessPredicate constructs an index access predicate for idx over rel (indexes.md
@@ -2552,7 +2600,7 @@ func (db *engine) indexBoundEntries(scope *string, tableName string, ib *indexBo
 		return nil, 0, 0, 0, nil
 	}
 	snap := db.relationSnap(scope, tableName)
-	return indexStoreBoundEntries(snap.indexStore(ib.nameKey), snap.store(tableName), ib.suffix, b, prefixByteLen, mask)
+	return indexStoreBoundEntries(snap.indexStore(ib.nameKey), snap.store(tableName), ib.suffix, b, prefixByteLen, mask, ib.endpoint)
 }
 
 // buildIndexBound turns an index access predicate into a concrete index-key range at exec time
@@ -2583,6 +2631,9 @@ func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []st
 		}
 		// The column's §2.16 present slot (a DESC key inverts its body).
 		p = ec.order.pushPresent(p, agreed)
+	}
+	if ib.endpoint != nil {
+		return prefixedInterval(p, indexLogicalInterval(unboundedBound(), ib.suffix[0].order)), len(p), false
 	}
 	if ib.rangeTerms == nil {
 		b = keyBound{lo: p, loInc: true, hi: prefixSuccessor(p), hiInc: false}
@@ -2626,10 +2677,23 @@ func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []st
 // suffix-skip that recovers each entry's row storage key (indexes.md §5.1). Shared by the
 // access-predicate bound (indexBoundRows) and the OR / IN-list key-set probes so both
 // drive the identical per-entry fetch — same cost by construction.
-func indexStoreBoundEntries(istore, store *tableStore, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (out []entry, pages, slabs, fetches int, err error) {
+func indexStoreBoundEntries(istore, store *tableStore, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool, endpoint *bool) (out []entry, pages, slabs, fetches int, err error) {
 	// The index store has no payload columns, so its mask is empty and its fused scan contributes
 	// only the index-tree page_read count (no spill/compress units).
-	entries, pages, _, err := istore.RangeScanWithUnits(b, nil)
+	var entries []entry
+	if endpoint == nil {
+		entries, pages, _, err = istore.RangeScanWithUnits(b, nil)
+	} else {
+		scan := istore.ScanRange
+		if *endpoint {
+			scan = istore.ScanRangeRev
+		}
+		pages = istore.Height()
+		err = scan(b, func(key []byte, _ storedRow) (bool, error) {
+			entries = []entry{{Key: bytes.Clone(key)}}
+			return false, nil
+		})
+	}
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -2992,7 +3056,7 @@ func (db *engine) indexKeySetEntries(scope *string, tableName string, ks *indexK
 	snap := db.relationSnap(scope, tableName)
 	index, store := snap.indexStore(ks.nameKey), snap.store(tableName)
 	for _, pr := range ks.probes(params, outer, left) {
-		r, p, sl, f, err := indexStoreBoundEntries(index, store, pr.suffix, pr.bound, pr.prefixLen, mask)
+		r, p, sl, f, err := indexStoreBoundEntries(index, store, pr.suffix, pr.bound, pr.prefixLen, mask, nil)
 		if err != nil {
 			return nil, 0, 0, 0, err
 		}
@@ -4983,7 +5047,7 @@ type indexOrderPlan struct {
 // storage key ascending, so those keys sort exactly as the walk already does. Any other trailing key,
 // or fewer keys than elements (a strict prefix of a multi-column index ties by the remaining
 // elements, not the PK), refuses.
-func (db *engine) orderSatisfiedByIndexes(table *catTable, offset int, order []orderSlot, filter *rExpr) []indexOrderPlan {
+func (db *engine) orderSatisfiedByIndexes(table *catTable, offset int, order []orderSlot, filter *rExpr, rel *scopeRel) []indexOrderPlan {
 	pkWidth, ok := pkStorageWidth(table)
 	if !ok {
 		return nil
@@ -5020,12 +5084,22 @@ func (db *engine) orderSatisfiedByIndexes(table *catTable, offset int, order []o
 		if cols == nil {
 			continue
 		}
+		// A fixed equality prefix cannot break ties or change direction.
+		skip := 0
+		if rel != nil && filter != nil && len(order) > 0 && len(cols) > 1 && order[0].idx != offset+cols[0] {
+			if b := db.buildIndexAccessPredicate(filter, *rel, idx, nil); b != nil {
+				for skip < len(b.eqCols) && skip+1 < len(cols) && cols[skip]+offset != order[0].idx && table.Columns[cols[skip]].Type.IsInteger() {
+					skip++
+				}
+			}
+		}
+		cols = cols[skip:]
 		if len(order) < len(cols) || len(order)-len(cols) > len(pk) {
 			continue // every element, then at most the PK columns (see the doc — tie-break)
 		}
 		// The direction comes from the first element: forward iff its key matches the declared
 		// order, reverse iff it matches the inverted order.
-		first := idx.keyOrder(0)
+		first := idx.keyOrder(skip)
 		var reverse bool
 		switch {
 		case order[0].descending == first.Desc && order[0].nullsFirst == first.NullsFirst:
@@ -5038,7 +5112,7 @@ func (db *engine) orderSatisfiedByIndexes(table *catTable, offset int, order []o
 		matchesOrder := true
 		for i, ci := range cols {
 			o := order[i]
-			declared := idx.keyOrder(i)
+			declared := idx.keyOrder(i + skip)
 			// A forward walk realizes each element's declared order, a backward walk its inverse
 			// (indexes.md §11/§11.1): direction and effective NULL placement must both match.
 			if o.descending != (declared.Desc != reverse) || o.nullsFirst != (declared.NullsFirst != reverse) ||
@@ -5068,7 +5142,7 @@ func (db *engine) orderSatisfiedByIndexes(table *catTable, offset int, order []o
 }
 
 func (db *engine) orderSatisfiedByIndex(table *catTable, offset int, order []orderSlot, filter *rExpr) *indexOrderPlan {
-	matches := db.orderSatisfiedByIndexes(table, offset, order, filter)
+	matches := db.orderSatisfiedByIndexes(table, offset, order, filter, nil)
 	if len(matches) == 0 {
 		return nil
 	}

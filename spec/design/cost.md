@@ -82,6 +82,12 @@ data-only change touching no executor code. The per-operator `cost` field (funct
 that hook made live: an operator charges its own base if catalog.toml authors one, else the
 uniform `operator_eval` (§3).
 
+An indexed integer extremum ([indexes.md §11](indexes.md)) charges the
+index height in page reads for a nonempty probe interval, including a miss.
+A hit adds the normal single table point fetch, scan, residual and
+accumulator units. An impossible equality charges nothing for the scan.
+Estimate one index descent and cap the estimated scan at one fetched row.
+
 ## 3. Accrual rules (the cross-core determinism contract)
 
 These rules are the contract. They must be implemented **identically** in Rust, Go, and

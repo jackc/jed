@@ -388,6 +388,7 @@ import {
   UNIT_HASH_BUILD,
   UNIT_HASH_PROBE,
   UNIT_INDEX_FETCH,
+  REPEATED_PROBE_THRESHOLD,
   UNIT_OPERATOR_EVAL,
   UNIT_PAGE_READ,
   UNIT_ROW_PRODUCED,
@@ -6295,6 +6296,7 @@ export class Engine {
     }
     switch (expr.kind) {
       case "compare":
+      case "like":
       case "distinct":
       case "and":
       case "or":
@@ -6938,6 +6940,13 @@ export class Engine {
     }
 
     const root = addPlanEstimates(outer.root, inner.root);
+    if (
+      boundByOuter &&
+      outerCalls >= REPEATED_PROBE_THRESHOLD &&
+      inner.root.units[UNIT_INDEX_FETCH] === 0n
+    ) {
+      addPlanUnit(root, UNIT_INDEX_FETCH, outerCalls);
+    }
     root.rows = deliveredRows;
     root.logicalRows = fullLogicalRows;
     let invocations = visitedPairs;
@@ -7053,6 +7062,13 @@ export class Engine {
     }
 
     const root = addPlanEstimates(outer.root, inner.root);
+    if (
+      boundByOuter &&
+      outerCalls >= REPEATED_PROBE_THRESHOLD &&
+      inner.root.units[UNIT_INDEX_FETCH] === 0n
+    ) {
+      addPlanUnit(root, UNIT_INDEX_FETCH, outerCalls);
+    }
     root.rows = deliveredRows;
     root.logicalRows = fullLogicalRows;
     let invocations = visitedPairs;
@@ -8619,6 +8635,7 @@ export class Engine {
         return prefix + "PK bound: " + renderPkBound(b.pk);
       case "index":
         // A full partial-index scan has no access predicate (indexes.md §9.2).
+        if (b.index.endpoint !== undefined) return "Index endpoint: using " + b.index.nameKey;
         if (b.index.eqCols.length === 0 && b.index.range === null) {
           return prefix + "Index scan: using " + b.index.nameKey;
         }
@@ -17315,14 +17332,14 @@ export class Engine {
   ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
     const built = buildIndexBound(ib, params, outer, left);
     if (built === null) return { entries: [], pages: 0, slabs: 0, fetches: 0 };
-    return yield* this.indexScanBoundEntriesSteps(
-      snap,
-      tableName,
-      ib.nameKey,
+    return yield* indexStoreBoundEntriesSteps(
+      snap.indexStore(ib.nameKey),
+      snap.store(tableName),
       ib.suffix,
       built.bound,
       built.prefixLen,
       mask,
+      ib.endpoint,
     );
   }
 
@@ -32537,9 +32554,18 @@ export class Engine {
       // §14), the WHERE applied (charging operator_eval), and a survivor pushed into the sorter, which
       // spills when it exceeds the budget.
       const useTopK = plan.phys.topK !== null && this.streamingTopKFits(plan, plan.phys.topK);
-      const keeper = useTopK
-        ? new TopKKeeper(plan.phys.topK!, plan.order, false, meter).withCharge(meter.stateCharge())
-        : null;
+      // An adaptive heap hands the stable prefix to the sorter on the first
+      // oversized row. Rows already discarded cannot win (spill.md §4.1).
+      const rowLimit =
+        !useTopK && plan.phys.topK !== null && !meter.queryMemoryActive()
+          ? Number(BigInt(this.session.workMem) / plan.phys.topK)
+          : 0;
+      let keeper =
+        useTopK || rowLimit >= 8 + 40 * mask.length
+          ? new TopKKeeper(plan.phys.topK!, plan.order, false, meter).withCharge(
+              meter.stateCharge(),
+            )
+          : null;
       const sorter = useTopK ? null : this.newSorterFor(plan.order);
       let survivorCount = 0n;
       try {
@@ -32609,6 +32635,11 @@ export class Engine {
                 // "sort_key / hash_key"); the keeper charges its own. A structure reserving without
                 // the meter reports a reached cost ceiling first (§6.7).
                 meter.costFirst(() => {
+                  if (keeper !== null && rowLimit > 0 && rowBytes(row) > rowLimit) {
+                    for (const kept of keeper.finishCharged().rows) sorter!.push(kept);
+                    keeper = null;
+                    cutoff = Number.NaN;
+                  }
                   if (keeper !== null) {
                     if (keeper.offer(row)) {
                       scratch = null;
@@ -38457,11 +38488,70 @@ export function indexEntryRowKey(
 // admitted entry's row-key suffix is recovered past P. An empty eqCols with no range is a FULL
 // partial-index scan (indexes.md §9.2).
 export type IndexBound = {
+  // Physical direction for a single MIN/MAX probe, true for reverse.
+  endpoint?: boolean;
   nameKey: string;
   eqCols: IndexEqCol[];
   range: IndexRange | null;
   suffix: KeySlot[];
 };
+
+// No residual may reject the winning index entry (indexes.md §11).
+export function extremumBound(
+  plan: SelectPlan,
+  rel: ScopeRel,
+  snap: Snapshot,
+  engine: Engine,
+): IndexBound | null {
+  const a = plan.aggSpecs[0];
+  if (
+    !plan.isAgg ||
+    plan.aggSpecs.length !== 1 ||
+    !a ||
+    plan.groupKeys.length ||
+    plan.groupSets.length !== 1 ||
+    (a.plan !== "min" && a.plan !== "max") ||
+    a.distinct ||
+    a.filter ||
+    a.order ||
+    a.operand?.kind !== "column"
+  )
+    return null;
+  const f = plan.filter;
+  if (f && (f.kind !== "compare" || f.op !== "eq")) return null;
+  let best: IndexBound | null = null;
+  for (const idx of rel.table.indexes) {
+    if (
+      idx.kind !== "btree" ||
+      idx.predicate !== undefined ||
+      (best && compareName(idx, { name: best.nameKey }) >= 0)
+    )
+      continue;
+    const cols = indexColumnOrdinals(idx);
+    if (!cols?.length || cols.length > 2 || rel.offset + cols[cols.length - 1] !== a.operand.index)
+      continue;
+    const ty = typeAsScalar(rel.table.columns[cols[cols.length - 1]]!.type);
+    if (ty === undefined || !isInteger(ty)) continue;
+    const order = indexKeyOrder(idx, cols.length - 1);
+    let b: IndexBound | null;
+    if (!f && cols.length === 1) {
+      b = {
+        nameKey: idx.name,
+        eqCols: [],
+        range: null,
+        suffix: [keySlotWithOrder(keySlotForScalar(ty, false)!, order)],
+      };
+    } else if (f && cols.length === 2) {
+      const first = typeAsScalar(rel.table.columns[cols[0]]!.type);
+      if (first === undefined || !isInteger(first)) continue;
+      b = buildIndexAccessPredicate(f, rel, idx, null, snap, engine);
+      if (!b || b.eqCols.length !== 1 || b.range !== null) continue;
+    } else continue;
+    b.endpoint = (a.plan === "max") !== order.desc;
+    best = b;
+  }
+  return best;
+}
 
 // buildIndexAccessPredicate constructs an index access predicate for idx over rel (indexes.md §5.1): a
 // maximal EQUALITY PREFIX on the leading key columns plus an OPTIONAL RANGE on the next column. It
@@ -39685,6 +39775,31 @@ function ginStructuralPages(
 }
 
 function statisticsLeafSelectivity(expr: RExpr, rel: ScopeRel, engine: Engine): Selectivity | null {
+  const pattern = expr.kind === "like" ? estimatorValue(expr.rhs) : null;
+  if (
+    expr.kind === "like" &&
+    !expr.insensitive &&
+    !expr.negated &&
+    pattern?.kind === "constText" &&
+    pattern.value.endsWith("%")
+  ) {
+    const prefix = pattern.value.slice(0, -1);
+    const column = statisticsColumn(expr.lhs, rel);
+    if (column !== null && !/[%_\\]/.test(prefix)) {
+      const st = currentColumnStatistics(engine, rel, column);
+      const lo = st?.histogram[0]?.value;
+      const hi = st?.histogram.at(-1)?.value;
+      if (
+        st?.mcv.length === 0 &&
+        lo?.kind === "text" &&
+        hi?.kind === "text" &&
+        lo.text.startsWith(prefix) &&
+        hi.text.startsWith(prefix)
+      ) {
+        return statisticsSelectivity(st.nonnullRows, st.rows);
+      }
+    }
+  }
   const gin = statisticsGinLeafSelectivity(expr, rel, engine);
   if (gin !== null) return gin;
   if (expr.kind === "isNull") {
@@ -41674,6 +41789,10 @@ export function estimateScanCandidates(
               accessNodes,
               accessHeight,
             );
+    if (candidate.bound?.kind === "index" && candidate.bound.index.endpoint !== undefined) {
+      if (scanRows > 1n) scanRows = 1n;
+      accessPages = accessHeight;
+    }
     let accessWork =
       candidate.identity.kind === "gin"
         ? scanRows
@@ -42847,6 +42966,7 @@ export function orderSatisfiedByIndexes(
   order: OrderSlot[],
   filter: RExpr | null,
   engine: Engine,
+  rel?: ScopeRel,
 ): IndexOrder[] {
   const pkWidth = pkStorageWidth(table);
   if (pkWidth === null) return [];
@@ -42870,13 +42990,29 @@ export function orderSatisfiedByIndexes(
     }
     // ORDER-BY skip-sort is column-only this slice (matching ORDER BY against an expression index key
     // is a follow-on — indexes.md §5).
-    const cols = indexColumnOrdinals(idx);
+    let cols = indexColumnOrdinals(idx);
     if (cols === null) continue;
+    // A fixed equality prefix cannot break ties or change direction.
+    let skip = 0;
+    if (rel && filter && order.length && cols.length > 1 && order[0]!.idx !== offset + cols[0]) {
+      const b = buildIndexAccessPredicate(filter, rel, idx, null, snap, engine);
+      while (
+        b &&
+        skip < b.eqCols.length &&
+        skip + 1 < cols.length &&
+        offset + cols[skip] !== order[0]!.idx
+      ) {
+        const ty = typeAsScalar(table.columns[cols[skip]]!.type);
+        if (ty === undefined || !isInteger(ty)) break;
+        skip++;
+      }
+      cols = cols.slice(skip);
+    }
     // Every element, then at most the PK columns (see above — tie-break).
     if (order.length < cols.length || order.length - cols.length > pk.length) continue;
     // The direction comes from the first element: forward iff its key matches the declared order,
     // reverse iff it matches the inverted order.
-    const first = indexKeyOrder(idx, 0);
+    const first = indexKeyOrder(idx, skip);
     const o0 = order[0]!;
     let reverse: boolean;
     if (o0.descending === first.desc && o0.nullsFirst === first.nullsFirst) reverse = false;
@@ -42886,7 +43022,7 @@ export function orderSatisfiedByIndexes(
     for (let i = 0; i < cols.length; i++) {
       const key = order[i]!;
       const ci = cols[i]!;
-      const declared = indexKeyOrder(idx, i);
+      const declared = indexKeyOrder(idx, i + skip);
       // A forward walk realizes each element's declared order, a backward walk its inverse
       // (indexes.md §11/§11.1): direction and effective NULL placement must both match.
       if (
@@ -45842,10 +45978,22 @@ function* indexStoreBoundEntriesSteps(
   b: KeyBound,
   prefixByteLen: number,
   mask: boolean[],
+  endpoint?: boolean,
 ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
   // The index store has no payload columns, so its mask is empty and its fused scan
   // contributes only the index-tree page_read count (no spill/compress units).
-  const iscan = yield* istore.rangeScanWithUnitsSteps(b, []);
+  let iscan: { entries: Entry[]; pages: number };
+  if (endpoint === undefined) iscan = yield* istore.rangeScanWithUnitsSteps(b, []);
+  else {
+    const entries: Entry[] = [];
+    function* visit(key: Uint8Array): Steps<boolean> {
+      entries.push({ key: key.slice(), row: [] });
+      return false;
+    }
+    if (endpoint) yield* istore.scanRangeRevSteps(b, visit);
+    else yield* istore.scanRangeSteps(b, visit);
+    iscan = { entries, pages: istore.height() };
+  }
   let pages = iscan.pages;
   let slabs = 0;
   let fetches = 0;
@@ -47091,6 +47239,10 @@ export function buildIndexBound(
     keyOrderPushPresent(parts, ec.order, agreed!);
   }
   const p = concatBytes(parts);
+  if (ib.endpoint !== undefined) {
+    const present = indexLogicalInterval(unboundedBound(), ib.suffix[0]!.order ?? KEY_ORDER_ASC);
+    return { bound: prefixedInterval(p, present), prefixLen: p.length };
+  }
   if (ib.range === null) {
     // Pure equality prefix: [P, byte-successor(P)).
     const b: KeyBound = { lo: p, loInc: true, hi: prefixSuccessor(p), hiInc: false };

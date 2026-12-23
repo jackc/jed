@@ -346,6 +346,12 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 		return
 	}
 	rel := rels[0]
+	if !rel.isAttachment() {
+		if endpoint := db.extremumBound(plan, rel); endpoint != nil {
+			plan.phys.relBounds[0] = &scanBound{index: endpoint}
+			return
+		}
+	}
 	access := inventorySingleRelationCandidates(plan.accessPredicate(), rel, db)
 	if len(access) == 0 {
 		return
@@ -358,7 +364,7 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 	var indexOrders []indexOrderPlan
 	if !rel.isAttachment() && !plan.isAgg && !plan.hasWindow && !plan.distinct &&
 		len(plan.order) > 0 && len(plan.orderExprs) == 0 && !pkOrdered {
-		indexOrders = db.orderSatisfiedByIndexes(rel.table, plan.rels[0].offset, plan.order, plan.accessPredicate())
+		indexOrders = db.orderSatisfiedByIndexes(rel.table, plan.rels[0].offset, plan.order, plan.accessPredicate(), &rel)
 	}
 
 	pipelines := make([]singleRelationPipelineCandidate, 0, len(access)+len(indexOrders))
@@ -671,8 +677,8 @@ func insertJoinFrontier(frontier *[]joinSearchState, candidate joinSearchState) 
 	out := (*frontier)[:0]
 	for _, prior := range *frontier {
 		pcost := prior.estimate.cost()
-		dominated := cost <= pcost && rows <= prior.estimate.rows && logical <= prior.estimate.logicalRows &&
-			(cost < pcost || rows < prior.estimate.rows || logical < prior.estimate.logicalRows)
+		// An exact tie reaching this pass already won the structural comparison.
+		dominated := cost <= pcost && rows <= prior.estimate.rows && logical <= prior.estimate.logicalRows
 		if !dominated {
 			out = append(out, prior)
 		}

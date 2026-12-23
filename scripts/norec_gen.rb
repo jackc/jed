@@ -2991,7 +2991,7 @@ def gen_topk(seed)
     c.zero? ? x[0] <=> y[0] : c
   end
 
-  out = header(seed, TOPK_REQ, "blocking ORDER BY LIMIT bounded top-k")
+  out = header(seed, TOPK_REQ + %w[types.text ddl.secondary_index query.index_prefix query.order_by_index_backward query.aggregates query.where_eq], "blocking ORDER BY LIMIT bounded top-k")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32)")
   values = rows.map { |id, a, b| "(#{id}, #{sqlv.call(a)}, #{sqlv.call(b)})" }.join(', ')
   stmt(out, "INSERT INTO t VALUES #{values}")
@@ -3002,6 +3002,28 @@ def gen_topk(seed)
   out << "# mixed direction/NULL/tie top-k versus PK-unique DISTINCT full sort"
   q(out, "III", "SELECT id, a, b FROM t ORDER BY a, b DESC, id LIMIT #{k} OFFSET #{off}", flat.call(expected))
   q(out, "III", "SELECT DISTINCT id, a, b FROM t ORDER BY a, b DESC, id LIMIT #{k} OFFSET #{off}", flat.call(expected))
+
+  # Carry a variable-width payload through selection, including stable ties.
+  stmt(out, "CREATE TABLE wide (id i32 PRIMARY KEY, a i32, b i32, s text)")
+  values = rows.map { |id, a, b| "(#{id}, #{sqlv.call(a)}, #{sqlv.call(b)}, '#{'x' * id}')" }.join(', ')
+  stmt(out, "INSERT INTO wide VALUES #{values}")
+  ["", "DISTINCT "].each do |mod|
+    q(out, "IIIT", "SELECT #{mod}id, a, b, s FROM wide ORDER BY a, b DESC, id LIMIT #{k} OFFSET #{off}",
+      expected.flat_map { |row| flat.call([row]) + ["x" * row.first] })
+  end
+
+  # A fixed prefix followed by a nullable integer, with and without index access.
+  stmt(out, "CREATE INDEX t_ab ON t (a, b)")
+  chosen = rows.filter_map { |_, a, _| a }.first || 0
+  group = mixed.select { |_, a, _| a == chosen }
+  ["b", "b + 0"].each do |key|
+    %w[min max].each do |agg|
+      answer = group.filter_map(&:last).public_send(agg)
+      q(out, "I", "SELECT #{agg}(#{key}) FROM t WHERE a = #{chosen}", [sqlv.call(answer)])
+    end
+    q(out, "I", "SELECT id FROM t WHERE a = #{chosen} ORDER BY #{key} DESC, id LIMIT #{k}",
+      group.first(k).map { |row| row.first.to_s })
+  end
 
   # The same ordering with a fixed decimal first. Adding zero forces a full value comparison.
   stmt(out, "CREATE TABLE prices (id i32 PRIMARY KEY, d numeric(12,2), b i32)")
@@ -3060,11 +3082,23 @@ def gen_hash_join(seed)
   multi = inner.select { |_aid, _bid, ax, bx| ax == bx }
   flat = ->(rows) { rows.flat_map { |aid, bid, _ax, _bx| [aid.to_s, sqlv.call(bid)] } }
 
-  out = header(seed, HASH_JOIN_REQ + %w[resource.query_memory resource.cost_limit query.order_by_topk query.limit query.offset expr.nullif expr.decimal_arithmetic query.cte query.table_alias query.column_alias types.boolean_storable types.decimal types.decimal_signed_scale], "deterministic in-memory hash join")
+  out = header(seed, HASH_JOIN_REQ + %w[maintenance.analyze expr.like types.text resource.query_memory resource.cost_limit query.order_by_topk query.limit query.offset expr.nullif expr.decimal_arithmetic query.cte query.table_alias query.column_alias types.boolean_storable types.decimal types.decimal_signed_scale], "deterministic in-memory hash join")
   stmt(out, "CREATE TABLE a (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "INSERT INTO a VALUES #{av.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
   stmt(out, "INSERT INTO b VALUES #{bv.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
+
+  # Repeated dimension lookups versus a wrapped key. All sampled names share the prefix.
+  stmt(out, "CREATE TABLE zones (id i32 PRIMARY KEY, label text)")
+  stmt(out, "INSERT INTO zones VALUES (0,'Zone A'),(1,'Zone B'),(2,'Zone C')")
+  stmt(out, "ANALYZE zones")
+  stmt(out, "CREATE TABLE trips (id i32 PRIMARY KEY, z i32)")
+  n = 4096 + seed % 31
+  stmt(out, "INSERT INTO trips SELECT g, g % 4 FROM generate_series(1,#{n}) g")
+  ["z.id", "(z.id+0)"].each do |key|
+    q(out, "I", "SELECT count(*) FROM trips t JOIN zones z ON t.z=#{key} WHERE z.label LIKE 'Zone %'",
+      [(n - (n + 1) / 4).to_s])
+  end
 
   out << "# INNER: hash equality versus expression-key nested loop"
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id, b.id", flat.call(inner))

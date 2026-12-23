@@ -26,6 +26,7 @@ parameter_strategy = "custom_per_execution"
 # Both N-way searches prefer connected extensions (estimator.md §10.2).
 # Larger islands choose the cheapest retained extension at each step.
 join_dp_limit = 8
+repeated_probe_threshold = 4096
 join_extension_policy = "connected_if_available"
 large_join_strategy = "greedy_cheapest_next"
 

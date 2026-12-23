@@ -167,19 +167,17 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] **Rust cached typed programs** — [proposal](spec/design/rust-expression-specialization.md).
   - [ ] **TS CSP-compatible specialization** — [proposal](spec/design/ts-expression-specialization.md).
 - [x] **Cost as a plan input.** → [estimator.md](spec/design/estimator.md), [statistics.md](spec/design/statistics.md), [explain.md](spec/design/explain.md)
-  - [ ] _follow-on:_ statistics quality — pattern selectivity, multi-column correlation, configurable
+  - [ ] _follow-on:_ statistics quality — broader pattern selectivity beyond full-prefix matches, multi-column correlation, configurable
     targets, MCV-aware join skew, automatic analyze, facts for composite/array/json, GIN term
     statistics for `<@`, an element-count histogram for array `=`, and histogram interpolation for
     floats and `interval` ([statistics.md §6.2](spec/design/statistics.md)).
   - [ ] _follow-on:_ broader physical search — reordering across outer joins, bushy trees, adaptive
     re-planning; each needs a bounded deterministic contract.
-  - [ ] _follow-on:_ price the binary search of a one-leaf PK descent. Such a descent charges no
-    `index_fetch` (cost.md §3), so an index-nested-loop probe of a one-leaf inner meters 2 units
-    (page + row) and beats a hash join on the estimate, yet the hash join measured 1.6× faster on
-    `join_tiny_pk_inner` (5,000 outer rows into a 20-row inner; benchmarks.md "Cost as a plan input
-    follow-ons"). A charge of about the leaf's key comparisons (≈ log2 of its rows) would flip that
-    join and still keep `pk_point_tiny`'s descent below a one-leaf full scan. Re-pins every one-leaf
-    point lookup. _(size: M)_
+  - [x] Price repeated probes of a one-leaf PK inner in the join estimate.
+    [Estimator §10](spec/design/estimator.md) keeps the point lookup exemption.
+    `join_tiny_pk_inner` and `pk_point_tiny` cover both decisions.
+  - [ ] _follow-on:_ evaluate charging actual one-leaf binary searches by the leaf's
+    comparison count. This would re-pin point-lookup costs. _(size: M)_
   - [ ] _follow-on:_ an un-analyzed composite-PK prefix bound estimates its leading equality at the
     default `equality` fraction (6 of 1,200 rows where 400 match) and so beats a small all-point
     tuple set it contains on the set's `index_fetch` charges (`query/composite_key_set_explain.test`

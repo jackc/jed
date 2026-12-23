@@ -38,6 +38,7 @@ import {
   needsEagerScan,
   orderSatisfiedByIndex,
   orderSatisfiedByIndexes,
+  extremumBound,
   orderSatisfiedByPK,
   partialIndexImplied,
   physicalRelOrdinal,
@@ -401,6 +402,11 @@ function ruleCostedSingleRelationPipeline(
     return;
   }
   const rel = rels[0]!;
+  const endpoint = isAttachmentScope(rel.db) ? null : extremumBound(plan, rel, snap, eng);
+  if (endpoint) {
+    plan.phys.relBounds[0] = { kind: "index", index: endpoint };
+    return;
+  }
   const access = inventorySingleRelationCandidates(accessPredicate(plan), rel, snap, eng);
   if (access.length === 0) return;
 
@@ -423,6 +429,7 @@ function ruleCostedSingleRelationPipeline(
           plan.order,
           accessPredicate(plan),
           eng,
+          rel,
         )
       : [];
 
@@ -728,11 +735,8 @@ function insertJoinFrontier(frontier: JoinSearchState[], candidate: JoinSearchSt
       cost <= prior.estimate.cost &&
       rows <= prior.estimate.rows &&
       logicalRows <= prior.estimate.logicalRows;
-    const strict =
-      cost < prior.estimate.cost ||
-      rows < prior.estimate.rows ||
-      logicalRows < prior.estimate.logicalRows;
-    if (weak && strict) frontier.splice(i, 1);
+    // An exact tie reaching this pass already won the structural comparison.
+    if (weak) frontier.splice(i, 1);
   }
   frontier.push(candidate);
   frontier.sort(compareJoinSearchState);

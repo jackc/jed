@@ -366,7 +366,6 @@ export class Pager {
   // (ts-runtime.md §11.3), capturing each page's error instead of throwing it. Null in the synchronous
   // mode, where the caller reads lazily one page at a time.
   *readWindowSteps(indices: number[]): Steps<PageRead[] | null> {
-    if (!this.writeAsync) return null;
     const store = this.store;
     const t = this.transform;
     const ps = this.pageSize;
@@ -388,17 +387,37 @@ export class Pager {
         return { ok: false, error };
       }
     };
-    return yield* ioSteps<PageRead[]>(
-      () => indices.map(settle),
-      () =>
-        Promise.all(
-          indices.map((index) =>
-            one(index).then(
-              (bytes): PageRead => ({ ok: true, bytes }),
-              (error: unknown): PageRead => ({ ok: false, error }),
-            ),
+    const sync = (): PageRead[] => {
+      if (!store.coalesceReads || t !== null) return indices.map(settle);
+      const pages: PageRead[] = [];
+      for (let i = 0; i < indices.length; ) {
+        let end = i + 1;
+        while (end < indices.length && indices[end] === indices[i]! + end - i) end++;
+        if (end > i + 1) {
+          try {
+            const bytes = store.readAt(indices[i]! * ps, (end - i) * ps);
+            for (let j = i; j < end; j++)
+              pages.push({ ok: true, bytes: bytes.subarray((j - i) * ps, (j - i + 1) * ps) });
+            i = end;
+            continue;
+          } catch {
+            // Retry individually so failures surface in manifest order.
+          }
+        }
+        while (i < end) pages.push(settle(indices[i++]!));
+      }
+      return pages;
+    };
+    if (!this.writeAsync) return store.coalesceReads && t === null ? sync() : null;
+    return yield* ioSteps<PageRead[]>(sync, () =>
+      Promise.all(
+        indices.map((index) =>
+          one(index).then(
+            (bytes): PageRead => ({ ok: true, bytes }),
+            (error: unknown): PageRead => ({ ok: false, error }),
           ),
         ),
+      ),
     );
   }
 

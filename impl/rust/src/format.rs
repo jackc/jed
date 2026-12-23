@@ -3655,8 +3655,10 @@ impl Engine {
                         },
                         _ => commit_manifest::StampWindow::NONE,
                     };
-                    commit_manifest::validate(bytes, physical, window, |id| pg.read_block(id))?
-                        .map(Arc::new)
+                    commit_manifest::validate(bytes, physical, window, |id, buf| {
+                        pg.read_block_into(id, buf)
+                    })?
+                    .map(Arc::new)
                 };
                 if let Some(protected) = protected {
                     // An encrypted meta is authenticated after keyless selection; a CRC-valid meta
@@ -3686,7 +3688,7 @@ impl Engine {
                                     other_bytes,
                                     physical,
                                     commit_manifest::StampWindow::NONE,
-                                    |id| pg.read_block(id),
+                                    |id, buf| pg.read_block_into(id, buf),
                                 )?
                                 .is_some())
                         {
@@ -6832,7 +6834,11 @@ fn select_meta(image: &[u8], ps: usize) -> Result<Meta> {
             &image[slot * ps..(slot + 1) * ps],
             (image.len() / ps) as u32,
             window,
-            |id| Ok(image[id as usize * ps..(id as usize + 1) * ps].to_vec()),
+            |id, buf| {
+                buf.clear();
+                buf.extend_from_slice(&image[id as usize * ps..(id as usize + 1) * ps]);
+                Ok(())
+            },
         )? {
             meta.protected = Arc::new(protected);
             return Ok(meta);

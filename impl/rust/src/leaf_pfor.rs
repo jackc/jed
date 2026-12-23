@@ -238,6 +238,10 @@ impl PforAcc {
                 hi[i] = v;
             } else {
                 let mut i = 0; // the smallest kept value drops out
+                if v >= hi[nhi - 1] {
+                    hi.copy_within(1..nhi, 0);
+                    i = nhi - 1;
+                }
                 while i + 1 < nhi && hi[i + 1] < v {
                     hi[i] = hi[i + 1];
                     i += 1;
@@ -337,9 +341,15 @@ impl PforAcc {
         let (mut cok, mut ce, mut cb) = ([false; 4], [0u8; 4], [0u64; 4]);
         for (x, &bw) in WIDTHS.iter().enumerate() {
             let r = if bw == 0 { 0 } else { (1u64 << (8 * bw)) - 1 };
+            if self.np > hi.len() && !lo.is_empty() && hi[0].saturating_sub(lo[lo.len() - 1]) > r {
+                continue; // even the greatest base leaves too many above
+            }
             let mut best: Option<(usize, u64)> = None;
             let mut idx = 0; // hi[idx..] are the kept values above the window
             for j in 0..lo.len() {
+                if best.is_some_and(|(e, _)| j >= e) {
+                    break;
+                } // at least j exceptions below each later distinct base
                 if j > 0 && lo[j] == lo[j - 1] {
                     continue;
                 }

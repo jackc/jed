@@ -1074,6 +1074,27 @@ pub(crate) fn statistics_leaf_selectivity(
     rel: &ScopeRel<'_>,
     catalog: &Engine,
 ) -> Option<crate::estimator::Selectivity> {
+    if let RExpr::Like {
+        lhs,
+        rhs,
+        negated: false,
+        insensitive: false,
+        ..
+    } = expr
+        && let Some(value) = estimator_value(rhs)
+        && let RExpr::ConstText(pattern) = &*value
+        && let Some(prefix) = pattern.strip_suffix('%')
+        && !prefix.contains(['%', '_', '\\'])
+        && let Some(column) = statistics_column(lhs, rel)
+        && let Some(st) = current_column_statistics(rel, column, catalog)
+        && st.mcv.is_empty()
+        && let (Some(first), Some(last)) = (st.histogram.first(), st.histogram.last())
+        && let (Value::Text(lo), Value::Text(hi)) = (&first.value, &last.value)
+        && lo.starts_with(prefix)
+        && hi.starts_with(prefix)
+    {
+        return Some(statistics_fraction(st.nonnull_rows, st.rows));
+    }
     if let Some(selectivity) = statistics_gin_leaf_selectivity(expr, rel, catalog) {
         return Some(selectivity);
     }

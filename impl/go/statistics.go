@@ -10,6 +10,7 @@ import (
 	"math/bits"
 	"slices"
 	"sort"
+	"strings"
 )
 
 type statisticsValue struct {
@@ -902,6 +903,19 @@ func (db *engine) statisticsBoundTermsSelectivity(rel scopeRel, column int, term
 func (db *engine) statisticsLeafSelectivity(expr *rExpr, rel scopeRel) (selectivityExpr, bool) {
 	if expr == nil {
 		return selectivityExpr{}, false
+	}
+	if expr.kind == reLike && !expr.negated && !expr.insensitive {
+		if pattern := estimatorValue(expr.rhs); pattern != nil && pattern.kind == reConstText {
+			prefix, suffix := strings.CutSuffix(pattern.cText, "%")
+			if col, ok := statisticsColumn(expr.lhs, rel); ok && suffix && !strings.ContainsAny(prefix, "%_\\") {
+				if st := db.currentColumnStatistics(rel, col); st != nil && len(st.mcv) == 0 && len(st.histogram) > 0 {
+					first, last := st.histogram[0].Value, st.histogram[len(st.histogram)-1].Value
+					if first.kind == ValText && last.kind == ValText && strings.HasPrefix(first.str(), prefix) && strings.HasPrefix(last.str(), prefix) {
+						return statisticsSelectivity(st.nonnullRows, st.rows), true
+					}
+				}
+			}
+		}
 	}
 	if selectivity, ok := db.statisticsGinLeafSelectivity(expr, rel); ok {
 		return selectivity, true

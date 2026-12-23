@@ -14,6 +14,7 @@ type sortInput struct {
 	env               *evalEnv
 	meter             *costMeter
 	heap              *topKKeeper
+	rowLimit          int64
 	sorter            *sorter
 	buffer            []storedRow
 	charge            *stateCharge
@@ -25,13 +26,23 @@ func (s *sortInput) offer(row storedRow) error {
 	// Transfer ownership unless a full heap rejects the candidate.
 	s.scratch = nil
 	switch {
-	case s.heap != nil:
+	case s.heap != nil && (s.rowLimit == 0 || memRowBytes(row) <= s.rowLimit):
 		kept, err := s.heap.offer(row)
 		if !kept {
 			s.scratch = row
 		}
 		return s.meter.costFirst(err)
 	case s.sorter != nil:
+		if s.heap != nil {
+			// Earlier losers already have K predecessors. Transfer the prefix
+			// in stable order without charging its keys again (spill.md §4.1).
+			for _, kept := range s.heap.finish() {
+				if err := s.sorter.push(kept); err != nil {
+					return err
+				}
+			}
+			s.heap = nil
+		}
 		if err := chargeSortKeys(s.meter, row, s.plan.order); err != nil {
 			return err
 		}
@@ -141,7 +152,7 @@ func (s *sortInput) batch(p *leafProjection, n *pnode, rank *paxRegion, first, r
 	if !ok {
 		return 0, nil
 	}
-	if kept != 0 && rank != nil && int64(s.heap.selection.Len()) == s.heap.k {
+	if kept != 0 && rank != nil && s.heap != nil && int64(s.heap.selection.Len()) == s.heap.k {
 		s.heap.narrowByFirstKey(rank, first, rows, &match)
 	}
 	for j, word := range match {
@@ -169,7 +180,7 @@ func (s *sortInput) batch(p *leafProjection, n *pnode, rank *paxRegion, first, r
 		}
 	}
 	s.total += int64(kept)
-	if rank != nil {
+	if rank != nil && s.heap != nil {
 		// Offers use increasing positions within this batch. Account
 		// for pruned positions before the next batch or record walk.
 		s.heap.nextPos = uint64(s.total)

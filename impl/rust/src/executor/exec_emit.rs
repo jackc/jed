@@ -2522,6 +2522,7 @@ impl Engine {
                         &bound,
                         prefix.len(),
                         mask,
+                        None,
                     )?;
                     (entries, pages, slabs, fetches)
                 }

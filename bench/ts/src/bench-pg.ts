@@ -35,7 +35,7 @@ class PgEngine implements Engine {
   private prepared(slot: number, args: Arg[]) {
     // postgres.js infers a scalar OID from a bare array's first element.
     const params = args.some(Array.isArray)
-      ? args.map((v) => Array.isArray(v) ? this.sql.array(v, INT8_OID) : v)
+      ? args.map((v) => (Array.isArray(v) ? this.sql.array(v, INT8_OID) : v))
       : args;
     return this.sql.unsafe(this.queries[slot], params as never[], { prepare: true });
   }

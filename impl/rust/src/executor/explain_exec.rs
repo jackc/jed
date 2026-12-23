@@ -1259,6 +1259,9 @@ impl Engine {
         match b {
             None => "Full scan".to_string(),
             Some(ScanBound::Pk(pb)) => format!("{prefix}PK bound: {}", render_pk_bound(pb)),
+            Some(ScanBound::Index(ib)) if ib.endpoint.is_some() => {
+                format!("Index endpoint: using {}", ib.name_key)
+            }
             // A full partial-index scan has no access predicate (indexes.md §9.2).
             Some(ScanBound::Index(ib)) if ib.eq_cols.is_empty() && ib.range.is_none() => {
                 format!("{prefix}Index scan: using {}", ib.name_key)

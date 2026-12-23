@@ -29,6 +29,11 @@ pub(crate) trait BlockStore: Send {
     /// Read `len` bytes at byte `offset`. A short read past [`size`](BlockStore::size) is the host's
     /// error, surfaced as `58030 io_error` (hosts.md §2.1).
     fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>>;
+    /// Like read_at, with a reusable destination for validation reads.
+    fn read_into(&mut self, offset: u64, len: usize, buf: &mut Vec<u8>) -> Result<()> {
+        *buf = self.read_at(offset, len)?;
+        Ok(())
+    }
     /// [`read_at`](BlockStore::read_at) as a shared, immutable buffer. A host that already holds the
     /// bytes in that form (the in-memory host's whole-page blocks) returns them without a copy, so a
     /// cached page shares the host's bytes; every other host reads a fresh buffer.
@@ -104,9 +109,14 @@ impl BlockStore for FileBlockStore {
     }
 
     fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        file_read_exact_at(&mut self.file, &mut buf, offset).map_err(io_error)?;
+        let mut buf = Vec::new();
+        self.read_into(offset, len, &mut buf)?;
         Ok(buf)
+    }
+
+    fn read_into(&mut self, offset: u64, len: usize, buf: &mut Vec<u8>) -> Result<()> {
+        buf.resize(len, 0);
+        file_read_exact_at(&mut self.file, buf, offset).map_err(io_error)
     }
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {

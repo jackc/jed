@@ -259,7 +259,7 @@ pub(super) fn validate(
     meta: &[u8],
     physical: u32,
     window: StampWindow,
-    mut read: impl FnMut(u32) -> Result<Vec<u8>>,
+    mut read: impl FnMut(u32, &mut Vec<u8>) -> Result<()>,
 ) -> Result<Option<HashSet<u32>>> {
     match validate_inner(meta, physical, window, &mut read) {
         Ok(ids) => Ok(Some(ids)),
@@ -271,7 +271,7 @@ fn validate_inner(
     meta: &[u8],
     physical: u32,
     window: StampWindow,
-    read: &mut impl FnMut(u32) -> Result<Vec<u8>>,
+    read: &mut impl FnMut(u32, &mut Vec<u8>) -> Result<()>,
 ) -> Result<HashSet<u32>> {
     let pc = u32_at(meta, 24);
     let count = u32_at(meta, 40) as usize;
@@ -304,6 +304,7 @@ fn validate_inner(
     let mut protected = HashSet::new();
     let mut last = 1;
     let mut remaining = count;
+    let mut data = Vec::new();
     let mut check_entries = |bytes: &[u8], number: usize| -> Result<()> {
         if bytes[number * entry..].iter().any(|b| *b != 0) {
             return Err(bad());
@@ -314,8 +315,8 @@ fn validate_inner(
                 return Err(bad());
             }
             last = id;
-            let page = read(id)?;
-            if page_digest(&page, encrypted) != expected || !typed(&page)? {
+            read(id, &mut data)?;
+            if page_digest(&data, encrypted) != expected || !typed(&data)? {
                 return Err(bad());
             }
             protected.insert(id);
@@ -339,7 +340,8 @@ fn validate_inner(
             return Err(bad());
         }
         let id = next;
-        let page = read(id)?;
+        let mut page = Vec::new();
+        read(id, &mut page)?;
         digest = chain_extend(chain_extend(digest, &id.to_be_bytes()), &page);
         let p = parse_page(&page)?;
         let number = remaining.min((meta.len() - OVERFLOW_HEADER) / entry);
@@ -361,7 +363,7 @@ fn validate_inner(
                 return Err(bad());
             }
             last = id;
-            let data = read(id)?;
+            read(id, &mut data)?;
             if page_digest(&data, encrypted) != expected || !typed(&data)? {
                 return Err(bad());
             }

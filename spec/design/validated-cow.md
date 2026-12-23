@@ -9,6 +9,12 @@ measurements remain in [durable-commit-experiments.md](durable-commit-experiment
 
 ## 1. Commit and recovery
 
+A file reader can reuse a page buffer after checking a listed page, keeping any
+manifest overflow page separate while reading its entries. A host with windowed
+reads may combine adjacent pages in the same bounded window. It consumes checks
+and errors in manifest order, retrying individually on a failed combined read.
+Every listed page still undergoes the same validation.
+
 An unchanged database domain never enters this protocol, including recovered-generation
 stabilization. A no-op writable transaction does no writes or barriers; the next actual write
 still performs every required stabilization and commit barrier (transactions.md §2.1).

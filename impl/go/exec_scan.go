@@ -1851,10 +1851,17 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 			break
 		}
 	}
+	fixedHeap := plan.phys.topK != nil && db.streamingTopKFits(plan, *plan.phys.topK)
 	switch {
 	case collated:
 		input.charge = meter.stateCharge()
-	case plan.phys.topK != nil && db.streamingTopKFits(plan, *plan.phys.topK):
+	case plan.phys.topK != nil && (fixedHeap ||
+		!meter.queryMemoryActive() && *plan.phys.topK <= int64(db.session.workMem)/(8+40*int64(len(plan.relMasks[0])))):
+		if !fixedHeap {
+			input.rowLimit = int64(db.session.workMem) / *plan.phys.topK
+			input.sorter = db.newSorterFor(plan.order)
+			defer input.sorter.close()
+		}
 		input.heap = newTopKKeeper(*plan.phys.topK, plan.order, false, meter)
 		input.heap.charge = meter.stateCharge()
 	default:
@@ -1939,7 +1946,7 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 // streamingTopKFits decides whether a file-backed all-C scan can retain K rows without exceeding
 // work_mem's deterministic top-k estimate. An in-memory database (or work_mem=0) has no spill
 // contract, so it always uses top-k. File-backed variable/open-type rows have no static upper bound
-// and conservatively keep the existing external sorter. Untouched slots are nulled in a private
+// and need the runtime row-size check (spill.md §4.1). Untouched slots are nulled in a private
 // retained-row copy; fixed touched scalars use one shared logical
 // estimate across cores: 8 bytes per row plus 40 bytes per value (including UUID's payload), and a
 // touched numeric(p,s) adds its largest digit-group payload, 4 × ⌈p/4⌉ (spill.md §4.1).

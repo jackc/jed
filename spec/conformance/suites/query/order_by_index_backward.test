@@ -6,7 +6,7 @@
 # Every query here orders totally (ties are jed's PK-ascending order, which PostgreSQL's backward
 # scan does not promise — query/order_by_index_backward_explain.test pins those), so rows agree with
 # the PostgreSQL oracle; costs are jed-owned and cross-core checked.
-# requires: query.order_by_index_backward, query.constant_folding, ddl.index_key_order, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.index_prefix, query.or_in_point_lookup, query.interval_set, query.composite_key_set, query.order_by, query.order_by_keys, query.order_by_index_scan, query.bounded_limit_streaming, query.order_by_topk, query.limit, query.offset, query.is_null, query.index_partial_implication, query.index_partial_access_paths, expr.between, expr.in_list, query.set_returning, query.aggregates, types.i32, types.text, resource.cost_metering
+# requires: query.order_by_index_backward, query.constant_folding, ddl.index_key_order, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.index_prefix, query.or_in_point_lookup, query.interval_set, query.composite_key_set, query.order_by, query.order_by_keys, query.order_by_index_scan, query.bounded_limit_streaming, query.order_by_topk, query.limit, query.offset, query.is_null, query.index_partial_implication, query.index_partial_access_paths, expr.between, expr.in_list, query.set_returning, query.aggregates, types.i32, types.text, resource.cost_metering, dml.insert_multi_row, query.qualified_column, query.subquery_scalar, query.subquery_correlated, query.correlated_pushdown
 
 statement ok
 CREATE TABLE r (id i32 PRIMARY KEY, a i32, b i32, c i32, pad text)
@@ -315,3 +315,96 @@ query I
 SELECT count(*) FROM r
 ----
 600
+
+# The leading equality fixes the first key. NULL entries cannot win either endpoint.
+statement ok
+CREATE TABLE fares (id i32 PRIMARY KEY, zone i32, cents i32, note text)
+
+statement ok
+CREATE INDEX fare_zone ON fares (zone, cents DESC NULLS FIRST)
+
+statement ok
+CREATE INDEX fare_all ON fares (cents)
+
+query I
+SELECT MAX(cents) FROM fares
+----
+NULL
+
+statement ok
+INSERT INTO fares VALUES (1,1,20,'a'),(2,1,NULL,'b'),(3,1,-5,'c'),(4,1,20,'d'),(5,2,NULL,'e'),(6,3,60,'f'),(7,NULL,70,'g')
+
+query I
+SELECT MAX(cents) FROM fares
+----
+70
+
+query I
+SELECT MIN(cents) FROM fares
+----
+-5
+
+query I
+SELECT MAX(cents) FROM fares WHERE zone=1
+----
+20
+
+query I
+SELECT MIN(cents) FROM fares WHERE zone=1
+----
+-5
+
+query I
+SELECT MAX(cents) FROM fares WHERE zone=2
+----
+NULL
+
+query I
+SELECT MIN(cents) FROM fares WHERE zone=4
+----
+NULL
+
+query I
+SELECT MAX(cents) FROM fares WHERE zone=1 AND id=3
+----
+-5
+
+query I
+SELECT id FROM fares WHERE zone=1 ORDER BY cents ASC NULLS LAST,id LIMIT 3
+----
+3
+1
+4
+
+statement ok
+CREATE TABLE fare_zones (id i32 PRIMARY KEY, zone i32)
+
+statement ok
+INSERT INTO fare_zones VALUES (1,1),(2,2),(3,3),(4,4),(5,NULL)
+
+query I
+SELECT (SELECT MAX(f.cents) FROM fares f WHERE f.zone=z.zone) FROM fare_zones z ORDER BY z.id
+----
+20
+NULL
+60
+NULL
+NULL
+
+# Drop a loser before an oversized payload forces the heap to hand off to the sorter.
+statement ok
+CREATE TABLE payload (id i32 PRIMARY KEY, rank_key i32, s text)
+
+statement ok
+INSERT INTO payload VALUES (1,3,'a'),(2,2,'b'),(3,4,'c'),(4,6,'u'),(5,2,'d'),(6,1,repeat('x',1000)),(7,0,'e')
+
+# work_mem: 1024
+query IT
+SELECT id,s FROM payload ORDER BY rank_key,id LIMIT 2 OFFSET 2
+----
+2
+b
+5
+d
+
+# work_mem: 0

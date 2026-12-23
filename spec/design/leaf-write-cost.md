@@ -355,6 +355,16 @@ running.
 
 The cascade gain is close to the ≈ 18% that §3.4 predicted.
 
+### 3.6 Ordered deletes
+
+When remeasuring a shrinking leaf, an increasing value beyond the largest retained
+value shifts the upper list in one move. For each offset width, skip the search if
+even the greatest possible base leaves the entire upper list outside the window
+and there are more values. Once a candidate needs at most j exceptions, no later
+base at position j or greater can improve it. Every smaller value is an exception
+and ties keep the first base. These shortcuts preserve the layout, size and
+rebalance decisions after each individual removal.
+
 ## 4. Phase B (#5): when one value widens a column
 
 Three options, the first two as Go prototypes:

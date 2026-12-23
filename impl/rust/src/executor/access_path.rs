@@ -43,13 +43,14 @@ impl Snapshot {
         let Some((bound, prefix_len)) = build_index_bound(ib, params, outer, left) else {
             return Ok((Vec::new(), (0, 0, 0))); // provably empty — read nothing, charge nothing
         };
-        self.index_scan_bound_entries(
-            table_name,
-            &ib.name_key,
+        index_store_bound_entries(
+            self.index_store(&ib.name_key),
+            self.store(table_name),
             &ib.suffix,
             &bound,
             prefix_len,
             mask,
+            ib.endpoint,
         )
     }
 
@@ -71,6 +72,7 @@ impl Snapshot {
             bound,
             prefix_byte_len,
             mask,
+            None,
         )
     }
 }
@@ -634,10 +636,25 @@ pub(crate) fn index_store_bound_entries(
     bound: &KeyBound,
     prefix_byte_len: usize,
     mask: &[bool],
+    endpoint: Option<bool>,
 ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
     // The index store has no payload columns, so its mask is empty and its fused scan
     // contributes only the index-tree page_read count (no spill/compress units).
-    let (entries, mut pages, _) = istore.range_scan_with_units(bound, &[])?;
+    let (entries, mut pages, _) = if let Some(reverse) = endpoint {
+        let mut entries = Vec::new();
+        let mut visit = |key: &[u8], _: &Row| {
+            entries.push((key.to_vec(), Row::new()));
+            Ok(false)
+        };
+        if reverse {
+            istore.scan_range_rev(bound, &mut visit)?
+        } else {
+            istore.scan_range(bound, &mut visit)?
+        }
+        (entries, istore.height(), 0)
+    } else {
+        istore.range_scan_with_units(bound, &[])?
+    };
     let mut slabs = 0usize;
     let mut fetches = 0usize;
     let mut rows = Vec::with_capacity(entries.len());

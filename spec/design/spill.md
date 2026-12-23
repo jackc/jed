@@ -110,11 +110,18 @@ with a declared precision (`numeric(p,s)`, whose size is bounded); untouched slo
 are replaced by NULL in a private retained-row copy so their variable payloads are released, and the
 cross-core logical estimate `K × (8 + 40 × column_count + Σ 4 × ⌈(p + max(0, −s)) / 4⌉)` — the sum
 over the touched decimal columns' largest coefficient digit counts: `p`, plus the `|s|` trailing zeros
-a negative scale keeps (decimal.md §2) — must fit `work_mem`. Any other touched variable/open
-rows and an oversized K
-fall back to the existing external `Sorter`. In-memory and runtime-unlimited (`work_mem = 0`) handles
-always use top-k. This conservative pre-check is necessary: after a heap has discarded a row, it
-cannot reconstruct the full input to begin an ordinary external sort.
+a negative scale keeps (decimal.md §2) — must fit `work_mem`. In-memory and
+runtime-unlimited (`work_mem = 0`) handles always use top-k.
+
+When the static test fails, a positive K whose slots alone fit the budget can
+still start in the heap if the session has no finite query-memory ceiling.
+Allow each row at most `floor(work_mem / K)` logical bytes. Before offering
+the first wider survivor, drain the retained rows in stable sorted order into
+the external sorter, then feed that row and the remaining input normally.
+Each discarded row already had K predecessors, so none can enter the final
+window. Earlier ties precede later ties. Transfer charges no sort keys twice.
+A finite query account keeps its existing full-sort admission sequence when
+the static test fails. If even the slots do not fit, start in the sorter.
 
 Expression ORDER BY values and collated sort keys retain their former failure timing. Expression
 keys are materialized for every post-filter row before selection; collated paths first complete the

@@ -1119,13 +1119,11 @@ fn insert_nway_frontier(frontier: &mut Vec<JoinSearchState>, candidate: JoinSear
     }) {
         return;
     }
+    // An exact tie reaching this pass already won the structural comparison.
     frontier.retain(|prior| {
         !(candidate_cost <= prior.estimate.cost()
             && candidate_rows <= prior.estimate.rows
-            && candidate_logical <= prior.estimate.logical_rows
-            && (candidate_cost < prior.estimate.cost()
-                || candidate_rows < prior.estimate.rows
-                || candidate_logical < prior.estimate.logical_rows))
+            && candidate_logical <= prior.estimate.logical_rows)
     });
     frontier.push(candidate);
     frontier.sort_by(compare_nway_state);
@@ -1351,6 +1349,12 @@ impl Engine {
             return;
         }
         let rel = &scope.rels[0];
+        if !rel.is_attachment()
+            && let Some(bound) = extremum_bound(plan, rel, self)
+        {
+            plan.phys.rel_bounds[0] = Some(ScanBound::Index(bound));
+            return;
+        }
         // `rule_scan_bounds` inventoried this relation already; nothing since changed the filter.
         let access = inventory.unwrap_or_else(|| {
             inventory_single_relation_candidates(plan.filter.access(), rel, scope.catalog)
@@ -1385,6 +1389,7 @@ impl Engine {
                 &plan.order,
                 plan.filter.access(),
                 self,
+                Some(rel),
             )
         } else {
             Vec::new()

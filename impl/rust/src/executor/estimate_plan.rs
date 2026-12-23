@@ -90,6 +90,7 @@ fn estimate_expression_owner(
             .iter()
             .position(|rel| *global >= rel.offset && *global < rel.offset + rel.col_count)),
         RExpr::Compare { lhs, rhs, .. }
+        | RExpr::Like { lhs, rhs, .. }
         | RExpr::Distinct { lhs, rhs, .. }
         | RExpr::And(lhs, rhs, _)
         | RExpr::Or(lhs, rhs, _) => merge_expression_owner(
@@ -1096,6 +1097,12 @@ impl Engine {
         }
 
         let mut root = outer.root.add(&inner.root);
+        if bound_by_outer
+            && outer_calls >= REPEATED_PROBE_THRESHOLD
+            && inner.root.units[UNIT_INDEX_FETCH] == 0
+        {
+            root.add_unit(UNIT_INDEX_FETCH, outer_calls);
+        }
         root.rows = delivered_rows;
         root.logical_rows = full_logical_rows;
         let mut invocations = visited_pairs;
@@ -1244,6 +1251,12 @@ impl Engine {
         }
 
         let mut root = outer.root.add(&inner.root);
+        if bound_by_outer
+            && outer_calls >= REPEATED_PROBE_THRESHOLD
+            && inner.root.units[UNIT_INDEX_FETCH] == 0
+        {
+            root.add_unit(UNIT_INDEX_FETCH, outer_calls);
+        }
         root.rows = delivered_rows;
         root.logical_rows = full_logical_rows;
         let mut invocations = visited_pairs;

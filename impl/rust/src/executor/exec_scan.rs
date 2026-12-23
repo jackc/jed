@@ -1633,7 +1633,16 @@ impl Engine {
                 .phys
                 .top_k
                 .is_some_and(|k| self.streaming_top_k_fits(plan, k));
-            let mut keeper = use_top_k.then(|| {
+            // For variable payloads try a bounded heap until the first
+            // oversized row, then transfer the stable prefix (spill.md §4.1).
+            let row_limit = plan
+                .phys
+                .top_k
+                .filter(|_| !use_top_k && !meter.query_memory_active())
+                .and_then(|k| usize::try_from(k).ok())
+                .and_then(|k| self.session.work_mem.checked_div(k))
+                .filter(|limit| *limit >= 8 + 40 * plan.rel_masks[0].len());
+            let mut keeper = (use_top_k || row_limit.is_some()).then(|| {
                 TopKKeeper::new(plan.phys.top_k.unwrap(), &plan.order, false)
                     .with_charge(meter.state_charge())
             });
@@ -1702,6 +1711,14 @@ impl Engine {
                     };
                     if keep {
                         total += 1;
+                        if keeper.is_some()
+                            && row_limit
+                                .is_some_and(|limit| crate::spill::row_bytes(&scratch) > limit)
+                        {
+                            for row in keeper.take().unwrap().finish() {
+                                sorter.as_mut().unwrap().push(row)?;
+                            }
+                        }
                         let pushed = if let Some(k) = &mut keeper {
                             k.offer(&mut scratch, meter)
                         } else {

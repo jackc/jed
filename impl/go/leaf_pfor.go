@@ -154,6 +154,10 @@ func (a *pforAcc) addSlow(v uint64) {
 			a.hi[i] = v
 		} else {
 			i := 0 // the smallest kept value drops out
+			if v >= a.hi[n-1] {
+				copy(a.hi, a.hi[1:])
+				i = n - 1
+			}
 			for i+1 < n && a.hi[i+1] < v {
 				a.hi[i] = a.hi[i+1]
 				i++
@@ -246,8 +250,14 @@ func (a *pforAcc) measure() {
 		if bw > 0 {
 			r = uint64(1)<<(8*bw) - 1
 		}
+		if a.np > len(hi) && len(lo) > 0 && hi[0] > lo[len(lo)-1] && hi[0]-lo[len(lo)-1] > r {
+			continue // even the greatest base leaves too many above
+		}
 		idx := 0 // hi[idx:] are the kept values above the window
 		for j := 0; j < len(lo); j++ {
+			if a.cok[x] && j >= a.ce[x] {
+				break
+			} // at least j exceptions below each later distinct base
 			if j > 0 && lo[j] == lo[j-1] {
 				continue
 			}

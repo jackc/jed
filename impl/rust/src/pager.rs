@@ -451,6 +451,14 @@ impl Pager {
         )
     }
 
+    pub(crate) fn read_block_into(&mut self, index: u32, buf: &mut Vec<u8>) -> Result<()> {
+        self.store.read_into(
+            index as u64 * self.page_size as u64,
+            self.page_size as usize,
+            buf,
+        )
+    }
+
     /// [`read_block`](Pager::read_block) as a shared buffer — the in-memory host's stored block
     /// itself, so a cached leaf does not hold a second copy of its page.
     pub(crate) fn read_block_shared(&mut self, index: u32) -> Result<std::sync::Arc<Vec<u8>>> {

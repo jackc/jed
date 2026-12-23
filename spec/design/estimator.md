@@ -974,6 +974,13 @@ between that prefix and the appended relation. Hash remains legal only when the 
 set passes the safe-conjunct gate of planner.md §3.5 (cost.md §3); every newly-ready tree remains an
 authoritative residual recheck in authored order.
 
+For a repeated index nested loop, price a series of at least
+`repeated_probe_threshold` outer calls at a minimum of one `index_fetch`
+per call at the join node. A single-leaf inner can otherwise look like a
+sequential page read even though every probe searches and decodes the leaf
+again. Use the number of calls after LIMIT discounting. This changes the
+ranking estimate only. Runtime still charges the usual access path units.
+
 ### 10.2 Connected extensions and partial-state DP
 
 Use the following extension rule for both subset DP and greedy search in an N-way
@@ -1024,7 +1031,8 @@ deterministic Pareto frontier over:
 
 State A dominates B only when all three values are `<=` and at least one is `<`. For identical
 physical/logical rows, retain only the lower-cost state; for an exact triple tie retain §9's
-canonical structural winner. Future left-deep extensions are monotone in all three dimensions, so a
+canonical structural winner. An incoming winner replaces any prior state with
+the same triple, even when encountered later in enumeration. Future left-deep extensions are monotone in all three dimensions, so a
 dominated state cannot become a winner. Saturation does not weaken that property.
 
 Enumeration is independent of maps: process subset cardinality ascending, subset masks numerically

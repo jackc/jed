@@ -278,7 +278,18 @@ func (p *pager) selectValidatedMeta() (meta, error) {
 // bounded by the physical file, ids strictly increase, and chain ordinals prevent
 // cycles without a file-sized visited set.
 func (p *pager) validateCommitManifest(m meta, raw []byte, win stampWindow) (bool, error) {
-	protected, _, valid, err := commitManifestDependencies(m, raw, p.pageSize, p.readBlock, win)
+	readListed := p.readBlock
+	if file, ok := p.store.(*fileBlockStore); ok && m.dirtyCount > 1 {
+		// Listed pages never escape validation. Keep the manifest chain on its own buffer.
+		buf := make([]byte, p.pageSize)
+		readListed = func(id uint32) ([]byte, error) {
+			if _, err := file.f.ReadAt(buf, int64(id)*int64(p.pageSize)); err != nil {
+				return nil, ioError(err)
+			}
+			return buf, nil
+		}
+	}
+	protected, _, valid, err := validateManifestPages(m, raw, p.pageSize, p.readBlock, readListed, win)
 	if valid && err == nil {
 		p.manifestProtected = protected
 	}
@@ -295,6 +306,10 @@ func (p *pager) validateCommitManifest(m meta, raw []byte, win stampWindow) (boo
 // win is the txid window a listed page's stamp must fall in (page_stamp.go); the zero window admits
 // every stamp. An encrypted page's stamp is sealed, so only its ciphertext digest is checked here.
 func commitManifestDependencies(m meta, raw []byte, pageSize uint32, read func(uint32) ([]byte, error), win stampWindow) (map[uint32]bool, uint32, bool, error) {
+	return validateManifestPages(m, raw, pageSize, read, read, win)
+}
+
+func validateManifestPages(m meta, raw []byte, pageSize uint32, read, readListed func(uint32) ([]byte, error), win stampWindow) (map[uint32]bool, uint32, bool, error) {
 	// An encrypted meta: body pages start past the key block, the inline manifest after the tags, and
 	// a listed page is ciphertext, so only its digest is checked (encrypted.md §6).
 	pcap := capOf(uint32(len(raw)), m.suite != 0)
@@ -316,7 +331,7 @@ func commitManifestDependencies(m meta, raw []byte, pageSize uint32, read func(u
 			last = id
 			protected[id] = true
 			freeHeadSeen = freeHeadSeen || id == m.freeListHead
-			block, err := read(id)
+			block, err := readListed(id)
 			if err != nil {
 				return 0, false, err
 			}

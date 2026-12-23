@@ -3,7 +3,7 @@
 # PK-ascending, as the eager stable sort breaks ties; PostgreSQL's backward scan returns its ties in
 # reverse heap order), so this file is cross-core checked, not oracle-checked. Rows and costs of the
 # totally ordered queries are pinned in query/order_by_index_backward.test.
-# requires: query.order_by_index_backward, ddl.index_key_order, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.or_in_point_lookup, query.interval_set, query.order_by, query.order_by_keys, query.order_by_index_scan, query.bounded_limit_streaming, query.order_by_topk, query.limit, query.offset, query.explain, expr.between, expr.in_list, query.set_returning, types.i32, types.text, resource.cost_metering
+# requires: query.order_by_index_backward, ddl.index_key_order, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.or_in_point_lookup, query.interval_set, query.order_by, query.order_by_keys, query.order_by_index_scan, query.bounded_limit_streaming, query.order_by_topk, query.limit, query.offset, query.explain, expr.between, expr.in_list, query.set_returning, types.i32, types.text, resource.cost_metering, query.aggregates, query.index_prefix
 
 statement ok
 CREATE TABLE r (id i32 PRIMARY KEY, a i32, b i32, c i32, pad text)
@@ -308,3 +308,70 @@ Scan r
 Full scan; touched=2
 600
 601
+
+# Integer endpoints in both directions, then a reverse suffix with a fixed leading key.
+query ITTII nosort
+EXPLAIN SELECT MAX(a) FROM r
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+37
+1
+Scan r
+Index endpoint: using r_a; touched=1
+1
+35
+
+query ITTII nosort
+EXPLAIN SELECT MIN(c) FROM r
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+37
+1
+Scan r
+Index endpoint: using r_c_desc; touched=1
+1
+35
+
+query ITTII nosort
+EXPLAIN SELECT MAX(b) FROM r WHERE a=5
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+39
+1
+Filter
+conjuncts=1
+1
+37
+2
+Scan r
+Index endpoint: using r_ab; touched=2
+1
+36
+
+query ITTII nosort
+EXPLAIN SELECT id FROM r WHERE a=5 ORDER BY b DESC,id LIMIT 1
+----
+0
+Limit
+limit=1
+1
+38
+1
+Filter
+conjuncts=1
+1
+37
+2
+Scan r
+Index bound: using r_ab; touched=3; ordered: index order: r_ab (reverse)
+1
+36

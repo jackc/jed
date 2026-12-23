@@ -356,8 +356,13 @@ fallback remains authoritative.
 - A paired range/BETWEEN computes `max(0, cdf(upper, upper_op) - cdf(lower, lower_complement))` once
   over the same denominator, plus MCVs inside the interval; it does not multiply two independent
   inequalities. The lower bound's complement is `<=` for `>` and `<` for `>=`.
-- Bare boolean uses its TRUE MCV when present, otherwise NDV average; pattern/regex and opaque
-  predicates retain shared defaults.
+- Bare boolean uses its TRUE MCV when present, otherwise NDV average.
+- For a positive case-sensitive LIKE on a bare column and a literal with
+  one final percent and no other wildcards or escapes, use the non-NULL
+  fraction if both text histogram endpoints start with that prefix and
+  there are no MCVs. In byte order the matching set is contiguous. This
+  is an estimate only, and the executor still checks every predicate.
+  Other pattern, regex and opaque predicates retain shared defaults.
 
 Every rule above except `IS NULL` / `IS NOT NULL` reads MCV, NDV, or histogram facts, which only a
 distribution-eligible column has (§4.1). Over any other column — an array, `jsonb`, or composite —

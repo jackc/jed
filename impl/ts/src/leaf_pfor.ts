@@ -166,6 +166,11 @@ export class PforAcc {
         hi[i] = v;
       } else {
         let i = 0; // the smallest kept value drops out
+        if (v >= hi[nhi - 1]!) {
+          hi.shift();
+          hi.push(v);
+          i = nhi - 1;
+        }
         while (i + 1 < nhi && hi[i + 1]! < v) {
           hi[i] = hi[i + 1]!;
           i++;
@@ -283,8 +288,16 @@ export class PforAcc {
     const nh = hi.length;
     for (let x = 0; x < 4; x++) {
       this.cok[x] = false;
+      if (this.np > nh && lo.length > 0) {
+        const greatest = lo[lo.length - 1]!;
+        const end = this.big
+          ? (greatest as bigint) + PFOR_RANGE_B[x]!
+          : (greatest as number) + PFOR_RANGE_N[x]!;
+        if (end < hi[0]!) continue;
+      }
       let idx = 0; // hi[idx:] are the kept values above the window
       for (let j = 0; j < lo.length; j++) {
+        if (this.cok[x] && j >= this.ce[x]!) break; // at least j exceptions below each later distinct base
         if (j > 0 && lo[j] === lo[j - 1]) continue;
         const base = lo[j]!;
         const top: PV = this.big
