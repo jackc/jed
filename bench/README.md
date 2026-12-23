@@ -75,6 +75,8 @@ The [TypeScript decimal profile](typed-execution/results/2026-12-22-ts-decimal/r
 separates scanning and AVG finalization, with CPU and allocation samples.
 The [TypeScript group-state profile](typed-execution/results/2026-12-22-ts-groups/report.md)
 compares integer, text and decimal groups, including live storage before finalization.
+The [TypeScript primary-key profile](typed-execution/results/2026-12-22-ts-keys/report.md)
+compares elided and separately stored copies of the same integers.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
@@ -84,10 +86,10 @@ command as `$run` below.
 mise run bench:typed-executor --check
 mise run bench:typed-executor
 mise run bench:typed-executor --trace "$run"
-mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-ts-groups/before
+mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-ts-keys/before
 ```
 
-The Go setup worker creates one file from four existing 100,000-row
+The Go setup worker creates one file from five existing 100,000-row
 corpus fixtures and the 10,000-row `amounts` fixture for 16-byte decimal
 slots. All workers open that file with a 64 MiB page cache.
 The driver checks that its bytes stay unchanged. Five rounds rotate the
@@ -148,3 +150,12 @@ Rust and TypeScript must consume all 100,000 rows in typed batches and
 construct just ten output rows in each case. The two totals require
 100,000 multiplications including NULL propagation and 189,474 non-NULL
 updates. Go uses 48 spool pushes for the 16-group control.
+
+The `key_group` and `key_project` cases read the bigint primary key of
+`bounded_orders`. Their `column_group` and `column_project` counterparts
+read identical values in a stored column. Each pair must return the
+same ordered result. The TypeScript trace counts numeric reads of
+elided key members in `key_slots` and calls to the ordinary value reader
+from `integerReader` in `integer_value_reads`. The four cases must process
+all 100,000 rows in batches with no such value reads. Each key case
+must read exactly one key slot per row.
