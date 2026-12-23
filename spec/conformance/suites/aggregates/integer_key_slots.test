@@ -1,0 +1,75 @@
+# Integer members of a composite primary key followed by variable-length text.
+# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.derived_table, query.table_alias, expr.arithmetic, types.i16, types.i32, types.i64, types.text, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE events (tenant smallint, bucket integer, seq bigint, tag text, PRIMARY KEY (tenant,bucket,seq,tag))
+
+statement ok
+INSERT INTO events VALUES (-12,1000,-9007199254740991,'a'),(-12,1000,-9007199254740990,'bb'),(-12,1001,4294967297,'ccc'),(-12,1002,9007199254740991,'d'),(-12,1003,0,'ee')
+
+# Read a member in the shared prefix, one crossing its end and one in each suffix.
+# max_query_memory_bytes: 16384
+# max_cost: 34
+# cost: 33
+query IIIII nosort
+SELECT bucket%2,count(*),min(tenant),min(seq),max(seq) FROM events GROUP BY bucket%2 ORDER BY 1
+----
+0
+3
+-12
+-9007199254740991
+9007199254740991
+1
+2
+-12
+0
+4294967297
+
+# The first subtraction leaves the safe range before the filter rejects it.
+# max_query_memory_bytes: 16384
+# max_cost: 29
+# cost: 28
+query III nosort
+SELECT count(*),min(z),max(z) FROM (SELECT seq-1 AS z FROM events) d WHERE z>0
+----
+2
+4294967296
+9007199254740990
+
+statement ok
+INSERT INTO events VALUES (-12,1000,-9007199254740992,'f'),(-12,1000,-9007199254740993,'g'),(-12,1002,9007199254740992,'h'),(-12,1002,9007199254740993,'i')
+
+# A retry must preserve adjacent keys on either side of the safe integer range.
+# max_query_memory_bytes: 16384
+# max_cost: 38
+# cost: 37
+query III nosort
+SELECT seq,count(*),min(bucket) FROM events GROUP BY seq ORDER BY seq
+----
+-9007199254740993
+1
+1000
+-9007199254740992
+1
+1000
+-9007199254740991
+1
+1000
+-9007199254740990
+1
+1000
+0
+1
+1003
+4294967297
+1
+1001
+9007199254740991
+1
+1002
+9007199254740992
+1
+1002
+9007199254740993
+1
+1002

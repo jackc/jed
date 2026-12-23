@@ -664,6 +664,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     across packed slot widths, decimal work accounting and grouped AVG.
   - [x] [Compact TypeScript group state](spec/design/go-typed-execution.md#compact-group-state-in-typescript)
     and transfer integer and text columns directly into group output.
+  - [x] [Read elided integer primary keys directly in TypeScript](spec/design/packed-leaf.md)
+    and compare grouping and filtered projections against identical stored columns.
 
 ---
 

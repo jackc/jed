@@ -9865,11 +9865,16 @@ function paxForNum(r: FixedRegion, payload: Uint8Array, i: number): number {
       lo -= 0x1_0000_0000;
       hi = (hi + 1) % 0x1_0000_0000;
     }
-    const top = hi - 0x80000000;
-    if (top < -0x200000 || top >= 0x200000) return Number.NaN;
-    x = top * 0x1_0000_0000 + lo;
+    x = safeSlot64(hi, lo);
   }
   return x;
+}
+
+// Undo the sign bias before combining the two words. Number.isSafeInteger
+// also rejects the one unsafe value with a signed high word of -2^21.
+function safeSlot64(hi: number, lo: number): number {
+  const n = (hi - 0x80000000) * 0x1_0000_0000 + lo;
+  return Number.isSafeInteger(n) ? n : Number.NaN;
 }
 
 // fixedSlotNum is the signed integer of a sign-flipped big-endian 2/4/8-byte slot at buf[at], or NaN
@@ -9879,11 +9884,9 @@ function fixedSlotNum(buf: Uint8Array, at: number, w: number): number {
   const first =
     ((buf[at]! << 24) | (buf[at + 1]! << 16) | (buf[at + 2]! << 8) | buf[at + 3]!) >>> 0;
   if (w === 4) return first - 0x80000000;
-  const top = first - 0x80000000;
-  if (top < -0x200000 || top >= 0x200000) return Number.NaN;
   const lo =
     ((buf[at + 4]! << 24) | (buf[at + 5]! << 16) | (buf[at + 6]! << 8) | buf[at + 7]!) >>> 0;
-  return top * 4294967296 + lo;
+  return safeSlot64(first, lo);
 }
 
 // FIXED_SPAN_SCRATCH holds one fixed-width value a reader decodes at once (the widest is a host
@@ -10357,7 +10360,11 @@ export function decodeLeafNode(
       return at < 0 ? paxForNum(reg, payload, i) : fixedSlotNum(payload, at, w);
     }
     if (reg.lazy === 0) return fixedSlotNum(payload, reg.body + i * w, w);
-    return Number.NaN; // an elided key column: read as a value
+    if (reg.lazy !== 1) return Number.NaN;
+    // An elided integer has the plain slot encoding. Only a member
+    // crossing the prefix boundary needs scratch, consumed immediately.
+    paxFixedSpan(payload, dirs, reg, i, sp, FIXED_SPAN_SCRATCH);
+    return fixedSlotNum(sp.buf, sp.start, w);
   };
   let inline = 0; // inlineOnly's cached answer: 0 not yet known, 1 yes, 2 no
   const packed: PackedLeaf = {

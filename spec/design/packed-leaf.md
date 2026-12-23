@@ -622,16 +622,19 @@ expanded row vectors.
   **The compact leaf (format v52).** A packed leaf's regions may now be stored in a form a lane
   cannot read in place ([leaf-structural.md](leaf-structural.md), format.md *Leaf node*): an elided
   key column (its slots come from the keys), a base-plus-offsets fixed-width region, a packed
-  integer-array region, and keys split into a shared prefix and suffixes. A core rebuilds such a
-  region into the dense form the lanes above read — at the page fault or on first use, its choice —
-  so a rebuilt leaf is larger than its page by the bytes the page saved. A dictionary region is read
+  integer-array region, and keys split into a shared prefix and suffixes. A core can decode
+  individual slots in place or rebuild a dense region at page fault or on first use. A rebuilt
+  leaf is larger than its page by the bytes the page saved. A dictionary region is read
   in place through one indirection. Lane choices, charges and logical sizes are unchanged: they are
   defined on the value, not on its stored form.
 
   **TS: numbers in place of values (2026-11, per-core internal).** The TS core's lanes read a
   fixed-width `numeric(p,s)` or integer slot as a JS number straight from the page
-  (`PackedLeaf.numSlot`; NaN sends the read through the value path: a Decoded row, an elided key
-  column, or a magnitude of 2⁵³ or more), and use it where a value would only be taken apart again:
+  (`PackedLeaf.numSlot`). This includes elided integer members of a primary key. The validated
+  key offset locates exactly the same sign-biased bytes as a plain integer slot. Read the member
+  from the shared prefix, the row suffix or both, without materializing a key or retaining a
+  separate column. Decoded rows and magnitudes of 2⁵³ or more still use the exact value path
+  (NaN from the slot reader). Use the number where a value would only be taken apart again:
   a `SUM`/`AVG` over such a column folds the unscaled integer into a running sum held as a safe
   integer at the column's scale (back to a `Decimal` the first time a fold would leave the safe
   integers, change the scale, or anything else reads it); a single integer `GROUP BY` key is looked

@@ -1,0 +1,96 @@
+// SQL cannot distinguish a native number from an exact value read through
+// colNow. Exercise the packed reader's contract on actual encoded leaves.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { ColType } from "../src/catalog.ts";
+import { encodeInt, encodeTerminated } from "../src/encoding.ts";
+import { decodeLeafNode, encodeLeafPax, makePage, Sealer } from "../src/format.ts";
+import { LEAF_FLAG_PREFIX } from "../src/leaf_compact.ts";
+import { intValue, textValue } from "../src/value.ts";
+
+function checkSlots(rows: [bigint, bigint, bigint][], variable: boolean, prefix: number) {
+  const cols: ColType[] = [
+    { kind: "scalar", scalar: "i16", keyAt: 1 },
+    { kind: "scalar", scalar: "i32", keyAt: 3 },
+    { kind: "scalar", scalar: "i64", keyAt: 7 },
+    { kind: "scalar", scalar: "i64" },
+  ];
+  if (variable) cols.push({ kind: "scalar", scalar: "text" });
+  const keys = rows.map(
+    ([a, b, c], i) =>
+      new Uint8Array([
+        ...encodeInt("i16", a),
+        ...encodeInt("i32", b),
+        ...encodeInt("i64", c),
+        ...(variable ? encodeTerminated(new TextEncoder().encode("x".repeat(i))) : []),
+      ]),
+  );
+  const values = rows.map(([a, b, c], i) => [
+    intValue(a),
+    intValue(b),
+    intValue(c),
+    intValue(c),
+    ...(variable ? [textValue("x".repeat(i))] : []),
+  ]);
+  const payload = encodeLeafPax(
+    cols,
+    variable ? 0 : 14,
+    keys,
+    values,
+    Sealer.plain(4096),
+    () => assert.fail("unexpected overflow"),
+    [],
+  );
+  const at = variable ? 1 : 3;
+  const shared = payload[0]! & LEAF_FLAG_PREFIX ? (payload[at]! << 8) | payload[at + 1]! : 0;
+  assert.equal(shared, prefix);
+  const block = makePage(4096, 2 /* PAGE_LEAF */, rows.length, 0, payload);
+  const leaf = decodeLeafNode(block, 1, cols, null).packed!;
+  for (const [i, [a, b, c]] of rows.entries()) {
+    for (const [j, n] of [a, b, c, c].entries()) {
+      assert.equal(leaf.numSlot(i, j), Number.isSafeInteger(Number(n)) ? Number(n) : Number.NaN);
+      assert.deepEqual(leaf.colNow(i, j), intValue(n));
+    }
+  }
+}
+
+test("integer slots span the prefix and suffix of fixed and variable composite keys", () => {
+  for (const variable of [false, true]) {
+    // Split each member in turn. The other members are wholly in the
+    // shared prefix or located at a nonzero offset within the suffix.
+    checkSlots(
+      [0n, 1n, 2n, 3n].map((n) => [n, -2147483648n, -1n]),
+      variable,
+      1,
+    );
+    checkSlots(
+      [0n, 1n, 2n].map((n) => [-32768n, 1000n + n, 1n << 40n]),
+      variable,
+      5,
+    );
+    checkSlots(
+      [0n, 1n, 2n].map((n) => [32767n, 2147483647n, -(1n << 53n) + n]),
+      variable,
+      13,
+    );
+  }
+});
+
+test("elided and stored bigints both decline unsafe magnitudes without rounding", () => {
+  const edge = 1n << 53n;
+  const ns = [
+    -(1n << 63n),
+    -edge - 1n,
+    -edge,
+    -edge + 1n,
+    edge - 1n,
+    edge,
+    edge + 1n,
+    (1n << 63n) - 1n,
+  ];
+  checkSlots(
+    ns.map((n, i) => [BigInt(i) - 4n, 0n, n]),
+    false,
+    0,
+  );
+});

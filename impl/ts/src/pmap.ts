@@ -79,8 +79,8 @@ export interface PackedLeaf {
   colNow(i: number, c: number): Value | undefined;
   // numSlot is column c of row i when c is a fixed-width numeric(p,s) column (format.md v51) or an
   // integer column: the unscaled integer at the column's scale, or the integer, as a safe integer;
-  // +Infinity for NULL; NaN when the value must be read through col/colNow (another column class,
-  // an elided key column, or a magnitude of 2^53 or more). No value is built.
+  // +Infinity for NULL; NaN when the value must be read through col/colNow (another column class
+  // or a magnitude of 2^53 or more). Includes elided integer keys. No value is built.
   numSlot(i: number, c: number): number;
   // The retained page payload (packed-leaf.md §11 Track A4).
   readonly payload: Uint8Array;

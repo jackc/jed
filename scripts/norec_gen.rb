@@ -8494,12 +8494,22 @@ def packed_integer_queries(seed, rows, type, cutoff, tags)
            query.logical_connectives query.is_null types.i32 expr.arithmetic]
   req << "types.#{type}"
   req << "types.decimal" if type == "i64"
+  req << "expr.case"
   out = header(seed, req, "mixed integer widths with #{type} keys and measures")
   stmt(out, "CREATE TABLE t (id #{type} PRIMARY KEY, k #{type}, v #{type}, n i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
   rows.each_slice(300) do |chunk|
     tuples = chunk.map { |row| "(#{row.map(&str).join(', ')})" }
     stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  # The primary key has no stored column. Read it through a predicate,
+  # a computed group key and both extrema, then force ordinary evaluation.
+  selected = rows.map(&:first).reject { |id| (id % 3).zero? }
+  expected = selected.group_by { |id| id % 17 }.sort.flat_map do |k, ids|
+    [k, ids.size, *ids.minmax].map(&str)
+  end
+  ["id%3<>0", "CASE WHEN id%3<>0 THEN TRUE ELSE FALSE END"].each do |pred|
+    q(out, "IIII", "SELECT id%17,count(*),min(id),max(id) FROM t WHERE #{pred} GROUP BY id%17 ORDER BY 1", expected)
   end
   kept = rows.select { |_, k, _, n| k.nil? || k > cutoff && n >= 0 }
   totals = lambda do |rs|

@@ -12,7 +12,7 @@ export const NULL_INTEGER = Number.POSITIVE_INFINITY;
 export type IntegerReader = (node: PNode | null, i: number) => number;
 
 // Match numSlot's convention. NaN declines a batch before any state changes.
-// A decoded or elided column can still be read without constructing a row.
+// A decoded column can still be read without constructing a row.
 export function integerReader(
   expr: RExpr,
   types: ColType[],
@@ -32,8 +32,7 @@ export function integerReader(
   if (t?.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
   return (node, i) => {
     const slot = colNumSlot(node!, i, c);
-    if (!Number.isNaN(slot))
-      return slot === NULL_INTEGER || Number.isSafeInteger(slot) ? slot : Number.NaN;
+    if (!Number.isNaN(slot)) return slot;
     const v = colAtNow(node!, i, c);
     if (v?.kind === "null") return NULL_INTEGER;
     if (v?.kind !== "int") return Number.NaN;
