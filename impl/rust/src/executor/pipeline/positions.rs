@@ -21,6 +21,10 @@ impl Positions {
         }
         Ok(Self { data, slots })
     }
+    fn get(&self, p: usize, c: usize) -> Option<i64> {
+        let (a, b, i) = self.slots[p];
+        self.data[a].blocks[b][c][i]
+    }
     fn row(&self, p: usize) -> Row {
         let (a, b, i) = self.slots[p];
         self.data[a].blocks[b]
@@ -35,13 +39,9 @@ impl Positions {
         if order.is_empty() || start == end {
             return (start..end).collect();
         }
-        let get = |p: usize, c: usize| {
-            let (a, b, i) = self.slots[p];
-            self.data[a].blocks[b][c][i]
-        };
         select_window(n, start, end, |a, b| {
             for k in order {
-                let d = compare(get(a, k.col), get(b, k.col), k);
+                let d = compare(self.get(a, k.col), self.get(b, k.col), k);
                 if !d.is_eq() {
                     return d;
                 }
@@ -147,7 +147,13 @@ pub(crate) fn window_positions(
     let CteBuffer::Integers(d) = env.ctes.buffers[ci] else {
         return Ok(None);
     };
-    if d.mixed.is_some()
+    let Some(first) = plan.window_specs.first() else {
+        return Ok(None);
+    };
+    let partition = first.partition.first().copied();
+    if first.partition.len() > 1
+        || partition.is_some_and(|c| plan.order.first().is_none_or(|k| k.col != c))
+        || d.mixed.is_some()
         || plan.is_agg
         || plan.distinct
         || plan.distinct_on != 0
@@ -163,8 +169,8 @@ pub(crate) fn window_positions(
         || calls_host_function(plan)
         || plan.window_specs.iter().any(|s| {
             !matches!(s.plan, WindowPlan::RowNumber)
-                || !s.partition.is_empty()
-                || s.order != plan.order
+                || s.partition != first.partition
+                || s.order != plan.order[first.partition.len()..]
         })
     {
         return Ok(None);
@@ -173,13 +179,35 @@ pub(crate) fn window_positions(
     let count = plan.window_specs.len() as i64;
     let cost = n * (COSTS.cte_scan_row + count * COSTS.window_result);
     let size = d.row_bytes + count * MEMORY_VALUE;
+    let mark = meter.mark();
     let mut charge = meter.state_charge();
     if meter.pending_trips(cost)
-        || !charge.try_reserve_direct(n * size + if n > 0 { MEMORY_ENTRY } else { 0 })
+        || !charge.try_reserve_direct(
+            n * size
+                + if n > 0 && partition.is_none() {
+                    MEMORY_ENTRY
+                } else {
+                    0
+                },
+        )
     {
         return Ok(None);
     }
-    if n > 0 {
+    if let Some(c) = partition {
+        let mut seen = std::collections::HashSet::new();
+        let entry = MEMORY_ENTRY + MEMORY_VALUE;
+        for block in &d.blocks {
+            meter.poll()?;
+            for &key in &block[c] {
+                if seen.insert(key) && !charge.try_reserve_direct(entry) {
+                    drop(charge);
+                    meter.rewind(mark);
+                    return Ok(None);
+                }
+            }
+        }
+        charge.release(seen.len() as i64 * entry);
+    } else if n > 0 {
         charge.release(MEMORY_ENTRY)
     }
     if let Some(k) = plan.phys.top_k {
@@ -187,12 +215,51 @@ pub(crate) fn window_positions(
     }
     meter.charge(cost);
     let blocks = Positions::new(vec![d.clone()], meter)?;
-    let positions = blocks.select(&plan.order, plan.offset, plan.limit);
+    let start = plan.offset.unwrap_or(0).min(n);
+    // Include the prefix only when the first surviving rank depends on it.
+    let mut rank = start;
+    let mut prev = None;
+    let positions = if let Some(c) = partition
+        && start < n
+    {
+        let mut prefix = blocks.select(
+            &plan.order,
+            None,
+            plan.limit.map(|k| k.saturating_add(start)),
+        );
+        let skip = start as usize;
+        if let Some(&first) = prefix.get(skip) {
+            let key = blocks.get(first, c);
+            prev = Some(key);
+            rank = 0;
+            for &p in prefix[..skip].iter().rev() {
+                if rank % 256 == 0 {
+                    meter.poll()?;
+                }
+                if blocks.get(p, c) != key {
+                    break;
+                }
+                rank += 1;
+            }
+        }
+        prefix.drain(..skip);
+        prefix
+    } else {
+        blocks.select(&plan.order, plan.offset, plan.limit)
+    };
     let remaining = positions.len();
-    let start = plan.offset.unwrap_or(0);
-    let rows = positions.into_iter().enumerate().map(move |(i, p)| {
+    let positions = positions.into_iter();
+    let rows = positions.map(move |p| {
+        if let Some(c) = partition {
+            let key = blocks.get(p, c);
+            if prev != Some(key) {
+                rank = 0;
+            }
+            prev = Some(key);
+        }
+        rank += 1;
         let mut row = blocks.row(p);
-        row.resize(row.len() + count as usize, Value::Int(start + i as i64 + 1));
+        row.resize(row.len() + count as usize, Value::Int(rank));
         row
     });
     Ok(Some(Emitter::Spool {

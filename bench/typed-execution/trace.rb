@@ -259,6 +259,10 @@ module TypedTrace
            "crate::AUDIT[5].fetch_add(data.len as u64, std::sync::atomic::Ordering::Relaxed);")
     insert(owned, /meter\.release_query\(filtered\);/,
            "crate::AUDIT[6].fetch_add(self.len as u64, std::sync::atomic::Ordering::Relaxed);")
+    insert("impl/rust/src/executor/pipeline/positions.rs", /let blocks = Positions::new.*;/,
+           "crate::AUDIT[6].fetch_add(blocks.slots.len() as u64, std::sync::atomic::Ordering::Relaxed);", count: 2)
+    insert("impl/rust/src/executor/pipeline/resident.rs", /data\.n = d\.len;/,
+           "crate::AUDIT[6].fetch_add(d.len as u64, std::sync::atomic::Ordering::Relaxed);")
     worker = "bench/typed-execution/worker.rs"
     insert(worker, /tooling::reset_query_memory_peak\(\);/, "before = session.lifetime_cost(); for c in &jed::AUDIT { c.store(0, Ordering::Relaxed); }")
     insert(worker, /let mut stats = None;/, "let mut before = 0;")
@@ -287,6 +291,8 @@ module TypedTrace
     owned = "impl/ts/src/integer_cte.ts"
     insert(owned, /meter\.releaseQuery\(held .*;/, "globalThis.audit[5] += data.length;")
     insert(owned, /meter\.releaseQuery\(filtered\);/, "globalThis.audit[6] += data.length;")
+    insert("impl/ts/src/typed_positions.ts", /const n = arms\.reduce.*;/, "globalThis.audit[6] += n;")
+    insert("impl/ts/src/resident.ts", /data\.n = d\.length;/, "globalThis.audit[6] += d.length;")
     worker = "bench/typed-execution/worker.ts"
     insert(worker, /const \[path, plan, costLimit, memoryLimit\].*;/, "globalThis.audit = Array(14).fill(0);")
     insert(worker, /let stats: string .*;/, "let before = 0n;")

@@ -7448,7 +7448,8 @@ def gen_leaf_pipeline_group(seed)
              query.group_by_expr query.order_by_expr query.order_by_keys query.having expr.case expr.text_concat
              types.decimal expr.decimal_arithmetic resource.cost_limit resource.query_memory]
   extra += %w[query.join_inner query.hash_join query.window query.order_by_window query.union
-              query.aggregate_distinct query.distinct expr.coalesce query.subquery_in query.subquery_quantified]
+              query.aggregate_distinct query.distinct expr.coalesce query.subquery_in query.subquery_quantified
+              types.i16 cast.explicit]
   out, rows, str = seed_leaf_projections(seed, "grouped inline scan", extra)
   # Compare positions with expression keys or a forced row fold. NULL
   # operands, ties and duplicates cross leaf and window boundaries.
@@ -7461,6 +7462,15 @@ def gen_leaf_pipeline_group(seed)
   ranked = by_v.drop(252).take(11).each_with_index.flat_map { |(id, _, _, v), i| [id, v, i + 253].map(&str) }
   ["v", "v+0"].each do |key|
     q(out, "III", "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id,v,row_number() OVER (ORDER BY #{key},id) FROM c ORDER BY v,id LIMIT 11 OFFSET 252", ranked)
+  end
+  by_partition = by_v.group_by { |r| r[1] }.sort_by { |k,| k || 3_000_000_000 }
+  ranks = by_partition.flat_map { |_, rs| rs.each_with_index.map { |r, j| [r[0], j + 1] } }
+  ["v", "v+0"].each do |key|
+    q(out, "II", "WITH c AS MATERIALIZED (SELECT id,k,v FROM t) SELECT id,row_number() OVER (PARTITION BY k ORDER BY #{key},id) FROM c ORDER BY k,v,id LIMIT 19 OFFSET 1017", ranks.drop(1017).take(19).flatten.map(&str))
+  end
+  extrema = by_partition.flat_map { |k, rs| [k, rs.filter_map(&:last).min].map(&str) }
+  ["v::smallint", "v"].each do |expr|
+    q(out, "II", "SELECT k,min(#{expr}) FROM t GROUP BY k ORDER BY k", extrema)
   end
   merged = by_v.flat_map { |id, _, _, v| [[id, v], [id + 1200, v]] }.sort_by { |id, v| [v || 101, id] }
   ["v", "CASE WHEN TRUE THEN v ELSE 0 END"].each do |key|
@@ -7566,6 +7576,12 @@ def gen_leaf_pipeline_group(seed)
       "(#{id},#{str.call(p)},#{str.call(n)},#{wide ? "#{wide}.00000" : 'NULL'})"
     end
     stmt(out, "INSERT INTO prices VALUES #{values.join(',')}")
+  end
+  # Equal canonical keys have distinct declared scales. An aggregate
+  # FILTER forces the ordinary join consumer without changing its rows.
+  equal = prices.count { |_, p,| p == 0 }
+  ["", " FILTER (WHERE TRUE)"].each do |f|
+    q(out, "I", "SELECT count(*)#{f} FROM prices a JOIN prices b ON a.price=b.wide", [(equal * equal).to_s])
   end
   # Forward repeated products and wide coefficients through two windows.
   # The CASE predicate forces ordered evaluation over the same positions.

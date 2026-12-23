@@ -30,7 +30,7 @@ import { postJoinFilter } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { Decimal } from "./decimal.ts";
 import { floatTotalCmp, decimalValue, intValue, nullValue, textValue } from "./value.ts";
-import { isDecimal, isText, isBool, isFloat } from "./types.ts";
+import { isDecimal, isText, isBool, isFloat, isInteger, minOf, maxOf } from "./types.ts";
 import { bindPredicate, chargeText, TextSlot } from "./pipeline_text.ts";
 import { GroupIndex } from "./typed_group_keys.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
@@ -197,6 +197,19 @@ function aggregateFields(plan: SelectPlan, store: TableStore | null, prior: Deci
 }
 
 function branch(expr: RExpr, inputs: IntegerInputs, slots: Slots | undefined, work: BatchWork) {
+  if (expr.kind === "cast" && !expr.kreg && !expr.to && isInteger(expr.target)) {
+    const p = integerProjection(expr.operand, inputs, slots);
+    if (!p) return null;
+    const lo = Number(minOf(expr.target)),
+      hi = Number(maxOf(expr.target));
+    return {
+      cost: COSTS.operatorEval + p.cost,
+      read(node: PNode | null, i: number) {
+        const x = p.read(node, i);
+        return x === NULL_INTEGER || (x >= lo && x <= hi) ? x : NaN;
+      },
+    };
+  }
   if (expr.kind === "case" && !expr.coerceDecimal && expr.arms.length === 1) {
     const arm = expr.arms[0]!,
       test = integerPredicate(arm.cond);
@@ -265,7 +278,13 @@ function bindProject(
     const expr = direct ? direct[c]!.expr : plan.projections[c]!;
     const exact = direct ? direct[c]!.exact : plan.columnTypes[c]?.kind === "decimal";
     if (exact) {
-      if (!("store" in source)) return null;
+      if (!("store" in source)) {
+        if (expr.kind !== "column" || !prior[expr.index]) return null;
+        decimal[c] = prior[expr.index];
+        aliases.push(undefined);
+        cols.push(null);
+        continue;
+      }
       bindings ??= new DecimalBindings();
       const d = bindDecimal(expr, inputs, slots, prior, ops, work, bindings);
       if (!d) return null;
@@ -591,12 +610,28 @@ export function* typedChainSteps(
   const mixed = data?.mixed;
   let position = 0;
   if (mixed) {
-    if (producers.length || plan.filter || !mask.every(Boolean)) return null;
+    if (plan.filter || !mask.every(Boolean) || !plan.relMasks[0]!.every(Boolean)) return null;
+    // Forward the same logical payload through an optional permutation.
+    for (const p of producers) {
+      if (
+        p.filter ||
+        p.offset ||
+        (p.limit !== null && Number(p.limit) < data!.length) ||
+        p.projections.length !== mixed.lanes.length
+      )
+        return null;
+      const seen = new Set<number>();
+      for (const e of p.projections) {
+        if (e.kind !== "column" || seen.has(e.index)) return null;
+        seen.add(e.index);
+      }
+    }
     for (const [c, lane] of mixed.lanes.entries()) {
       if (lane?.kind === "text") text[c] = new TextSlot(c);
       else if (lane) decimal[c] = { scale: lane.scale, value: null, mulGroups: 0 };
     }
   }
+  const ownedDecimal = decimal;
   const stages: Stage[] = [];
   const inputs = new IntegerInputs(
     "store" in source ? source.store.columnTypes() : [],
@@ -772,9 +807,9 @@ export function* typedChainSteps(
       if (mixed) {
         for (let c = 0; c < mixed.lanes.length; c++) {
           const lane = mixed.lanes[c];
-          if (lane?.kind === "decimal") decimal[c]!.value = lane.values[position]!;
+          if (lane?.kind === "decimal") ownedDecimal[c]!.value = lane.values[position]!;
           else if (lane) {
-            const s = text[c]!,
+            const s = sourceText[c]!,
               b = lane.bytes[position];
             s.missing = !b;
             if (b) {
@@ -934,7 +969,11 @@ export function* typedChainSteps(
     if (declined) return null;
   } else if (data && input) {
     const scan = COSTS.cteScanRow * BigInt(data.length);
-    if (meter.pendingTrips(scan) || !admit(mixed && work ? 2 * original : original)) return null;
+    if (
+      meter.pendingTrips(scan) ||
+      !admit(mixed && (work || producers.length) ? 2 * original : original)
+    )
+      return null;
     meter.charge(scan);
     for (const block of data.blocks) {
       const n = block[0]!.length;

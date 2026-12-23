@@ -54,7 +54,11 @@ function* select(arms: IntegerBlocks[], plan: Slice) {
       col[j] === NULL_INTEGER ? nullValue() : intValue(BigInt(col[j]!)),
     );
   }
-  return { start, end, n, row };
+  function get(i: number, c: number) {
+    const p = order ? order[i]! : i;
+    return blocks[index[p]!]![c]![slot[p]!]!;
+  }
+  return { start, end, n, row, get };
 }
 
 export function* unionPositions(arms: IntegerBlocks[], plan: Slice, meter: Meter): Steps<Row[]> {
@@ -69,7 +73,10 @@ export function* unionPositions(arms: IntegerBlocks[], plan: Slice, meter: Meter
 }
 
 export function* ownedWindow(data: IntegerBlocks, plan: SelectPlan, meter: Meter) {
+  const partition = plan.windowSpecs[0]?.partition[0];
   if (
+    (partition !== undefined && plan.order[0]?.idx !== partition) ||
+    !plan.windowSpecs.length ||
     data.mixed ||
     plan.isAgg ||
     plan.distinct ||
@@ -82,10 +89,11 @@ export function* ownedWindow(data: IntegerBlocks, plan: SelectPlan, meter: Meter
     plan.windowSpecs.some(
       (s) =>
         s.plan !== "rowNumber" ||
-        s.partition.length ||
-        s.order.length !== plan.order.length ||
+        s.partition.length > 1 ||
+        s.partition[0] !== partition ||
+        s.order.length + s.partition.length !== plan.order.length ||
         s.order.some((k, i) => {
-          const o = plan.order[i]!;
+          const o = plan.order[i + s.partition.length]!;
           return (
             k.idx !== o.idx ||
             k.descending !== o.descending ||
@@ -101,20 +109,53 @@ export function* ownedWindow(data: IntegerBlocks, plan: SelectPlan, meter: Meter
   const cost = BigInt(n) * (COSTS.cteScanRow + BigInt(count) * COSTS.windowResult);
   const charge = meter.stateCharge(),
     size = data.rowBytes + count * MEMORY_VALUE;
-  if (meter.pendingTrips(cost) || !charge.tryReserveDirect(n * size + (n ? MEMORY_ENTRY : 0)))
+  const mark = meter.mark();
+  if (
+    meter.pendingTrips(cost) ||
+    !charge.tryReserveDirect(n * size + (n && partition === undefined ? MEMORY_ENTRY : 0))
+  )
     return null;
-  if (n) charge.release(MEMORY_ENTRY);
-  if (plan.phys.topK !== null) charge.release(Math.max(0, n - Number(plan.phys.topK)) * size);
-  meter.charge(cost);
   let transferred = false;
   try {
-    const { start, end, row } = yield* select([data], plan);
-    let i = start;
+    if (partition !== undefined) {
+      const seen = new Set<number>(),
+        entry = MEMORY_ENTRY + MEMORY_VALUE;
+      for (const block of data.blocks) {
+        cancellationCheckpoint();
+        if (shouldCooperate(block[0]!.length)) yield COOPERATE;
+        for (const key of block[partition]!) {
+          if (seen.has(key)) continue;
+          if (!charge.tryReserveDirect(entry)) {
+            charge.releaseAll();
+            meter.rewind(mark);
+            return null;
+          }
+          seen.add(key);
+        }
+      }
+      charge.release(seen.size * entry);
+    } else if (n) charge.release(MEMORY_ENTRY);
+    if (plan.phys.topK !== null) charge.release(Math.max(0, n - Number(plan.phys.topK)) * size);
+    meter.charge(cost);
+    const { start, end, row, get } = yield* select([data], plan);
+    let i = start,
+      rank = start;
+    if (partition !== undefined && i < end) {
+      rank = 0;
+      const key = get(i, partition);
+      while (rank < i && get(i - rank - 1, partition) === key) {
+        if (shouldCooperate()) yield COOPERATE;
+        rank++;
+      }
+    }
     const sorted = {
       next(): Row | null {
         if (i >= end) return null;
+        if (partition !== undefined && i > start && get(i, partition) !== get(i - 1, partition))
+          rank = 0;
+        rank++;
         const result = row(i++);
-        for (let j = 0; j < count; j++) result.push(intValue(BigInt(i)));
+        for (let j = 0; j < count; j++) result.push(intValue(BigInt(rank)));
         return result;
       },
       close: () => charge.releaseAll(),

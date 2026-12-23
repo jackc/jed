@@ -42,6 +42,7 @@ impl Word {
 }
 
 pub(super) enum Branch {
+    Cast(IntegerProjection, ScalarType),
     Coalesce(Vec<IntegerProjection>),
     Case(
         IntegerInput,
@@ -53,6 +54,15 @@ pub(super) enum Branch {
 impl Branch {
     pub fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
         match expr {
+            RExpr::Cast {
+                inner,
+                target,
+                kreg: None,
+                to_entry: None,
+                ..
+            } if target.is_integer() => {
+                Some(Self::Cast(IntegerProjection::bind(inner, types)?, *target))
+            }
             RExpr::Coalesce {
                 args,
                 coerce_decimal: false,
@@ -84,6 +94,14 @@ impl Branch {
     pub fn eval(&self, row: Source, pending: &mut i64) -> std::result::Result<Option<i64>, ()> {
         *pending += COSTS.operator_eval;
         match self {
+            Self::Cast(p, target) => {
+                *pending += p.cost();
+                let x = p.eval(|input| row.read(input))?;
+                if x.is_some_and(|v| !target.in_range(v)) {
+                    return Err(());
+                }
+                Ok(x)
+            }
             Self::Coalesce(args) => {
                 for p in args {
                     *pending += p.cost();

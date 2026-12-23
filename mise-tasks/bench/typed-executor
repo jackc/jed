@@ -47,7 +47,7 @@ def workloads(plan)
     abort "invalid workload #{name}" if spec.fetch("sql").match?(/[\t\r\n]/) || !spec.fetch("work_mem").positive?
     cases[name] = spec
   end
-  [fixtures.flatten, cases]
+  [fixtures.flatten + plan.fetch("setup_sql", []), cases]
 end
 
 def run_worker(cmd, cases, checks, samples, trace)
@@ -76,13 +76,15 @@ terminal_only = ARGV.delete("--terminal-only")
 decimal_only = ARGV.delete("--decimal-only")
 group_keys = ARGV.delete("--group-keys")
 parity = ARGV.delete("--parity")
+resident = ARGV.delete("--resident")
 subsets = [terminal_only, decimal_only, group_keys].compact.size
 aggregates_first = ARGV.delete("--aggregates-first")
 tracing = ARGV.first == "--trace" && ARGV.size <= 2
 smoke = tracing || ARGV == ["--check"]
-abort "usage: mise run bench:typed-executor [--terminal-only | --decimal-only | --group-keys | --parity] [--aggregates-first] [--check | --trace [timing-dir]]" if subsets > 1 || (parity && (subsets.positive? || aggregates_first)) || !(smoke || ARGV.empty?)
+abort "usage: mise run bench:typed-executor [--terminal-only | --decimal-only | --group-keys | --parity | --resident] [--aggregates-first] [--check | --trace [timing-dir]]" if subsets > 1 || (parity && resident) || ((parity || resident) && (subsets.positive? || aggregates_first)) || !(smoke || ARGV.empty?)
 plan = JSON.parse(File.read("bench/typed-execution/plan.json"))
 plan.merge!(JSON.parse(File.read("bench/typed-execution/parity.json"))) if parity
+plan.merge!(JSON.parse(File.read("bench/typed-execution/resident.json"))) if resident
 setup, cases = workloads(plan)
 abort "trace requires the full plan" if tracing && subsets.positive?
 if group_keys
@@ -140,7 +142,7 @@ plan.fetch("equivalent").each do |names|
 end
 puts "Verified #{cases.size} cases on #{samples.keys.join(', ')}"
 if tracing
-  TypedTrace.check_pipelines(traces, checks) unless parity
+  TypedTrace.check_pipelines(traces, checks) unless parity || resident
   TypedTrace.report(out, traces, checks, ARGV[1])
   puts out
 end

@@ -5521,22 +5521,31 @@ perform the prescribed handover or report the first error. Compare against the
 The first resident readers use the following eligibility boundaries.
 
 - An owned mixed projection reads a single base scan. The grouped consumer
-  reads all its columns without a residual filter. Other consumers can read
+  reads all its columns without a residual filter, optionally through a
+  derived table that permutes them once without dropping rows. Other consumers can read
   the same blocks through the masked row adapter.
 - A direct group can carry Boolean and floating-point keys and extrema.
   A single integer comparison can select between two integer expressions
   in CASE. COALESCE reads integer expressions until one is present.
+  An integer cast checks its target range and replays an overflow in
+  ordinary evaluation order.
 - An integer scan can reject a losing top-K leader before decoding the
   remaining slots. The heap still owns admission, eviction and ties.
 - A spill-capable direct one-column integer DISTINCT or COUNT(DISTINCT)
   uses a nullable set. A binary hash join with one integer key can keep
   positions for inner and left joins, compare integer residuals and feed
   whole COUNT and SUM or ordering. The table still uses the canonical
-  framed key hash to preserve the cost of colliding candidates.
+  framed key hash to preserve the cost of colliding candidates. A single
+  fixed-decimal equality between base columns can also use this table.
+  Compare canonical keys across scales, keeping original values and
+  charging their individual payloads and the comparison work. Keep
+  decimal residuals and decimal sort keys on the general path.
 - Membership probes keep the ordered list for point bounds. Batch a
   fixed-cost integer prefix only within meter headroom, resuming the
   guarded walk at a mixed element or a tight ceiling.
-- Matching global ROW_NUMBER orders over materialized integer blocks and
+- Matching ROW_NUMBER orders over materialized integer blocks and
   integer UNION ALL arms can use the same ordinal selection as grouped
-  results. An incompatible window, a partition or a set conversion uses
-  the general executor.
+  results. A single partition column may lead the output order. Account
+  for each distinct partition including NULL and rank before slicing so an
+  OFFSET inside a partition preserves the correct row number. Incompatible
+  orders and set conversions use the general executor.

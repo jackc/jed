@@ -49,12 +49,12 @@ fn text_inputs(types: &[ColType], base: Option<&SelectPlan>) -> (Vec<usize>, Vec
     (cols, slots)
 }
 
-fn projected_types(plan: &SelectPlan, decimal: bool) -> Option<Vec<ColType>> {
+fn projected_types(plan: &SelectPlan) -> Option<Vec<ColType>> {
     plan.column_types
         .iter()
         .map(|t| match t {
             ResolvedType::Int(t) => Some(ColType::Scalar(*t)),
-            ResolvedType::Decimal if decimal => Some(ColType::Scalar(ScalarType::Decimal)),
+            ResolvedType::Decimal => Some(ColType::Scalar(ScalarType::Decimal)),
             ResolvedType::Text => Some(ColType::Scalar(ScalarType::Text)),
             _ => None,
         })
@@ -292,7 +292,7 @@ impl Window {
         let (text_cols, mut text) = text_inputs(types, Some(inputs[0].plan));
         let mut fixed = fixed::Program::default();
         for p in inputs.iter().map(|i| i.plan).chain(std::iter::once(plan)) {
-            let output = projected_types(p, true)?;
+            let output = projected_types(p)?;
             stages.push(Project::bind(
                 p,
                 schema.as_deref().unwrap_or(types),
@@ -730,7 +730,7 @@ impl Chain {
                 data.is_none() && projected.is_none(),
                 None,
             )?);
-            projected = Some(projected_types(p, data.is_none())?);
+            projected = Some(projected_types(p)?);
         }
         let schema = projected.as_deref().unwrap_or(types);
         // Bare inline operands already have slots. An expression needs
@@ -1279,7 +1279,20 @@ pub(super) fn materialized(
         return Ok(None);
     }
     if data.mixed.is_some()
-        && (stage.is_some() || plan.filter.get().is_some() || !plan.rel_masks[0].iter().all(|v| *v))
+        && (plan.filter.get().is_some()
+            || !plan.rel_masks[0].iter().all(|v| *v)
+            || stage.is_some_and(|p| {
+                // A permutation has the same logical payload at both boundaries.
+                let mut seen = vec![false; data.types.len()];
+                p.filter.get().is_some()
+                    || p.offset.unwrap_or(0) != 0
+                    || p.limit.is_some_and(|k| k < data.len as i64)
+                    || p.projections.len() != seen.len()
+                    || p.projections.iter().any(|e| match e {
+                        RExpr::Column(c) => std::mem::replace(&mut seen[*c], true),
+                        _ => true,
+                    })
+            }))
     {
         return Ok(None);
     }

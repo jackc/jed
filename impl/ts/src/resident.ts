@@ -1,13 +1,14 @@
-// Integer position readers for the resident part of bounded execution.
+// Column position readers for the resident part of bounded execution.
 // The caller rewinds a declined attempt before opening any scratch files.
 import { cancellationCheckpoint } from "./cancel.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import type { Meter } from "./cost.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
-import { operatorCost } from "./eval.ts";
+import { decimalCmpWork, operatorCost } from "./eval.ts";
 import { encodeIntInto } from "./encoding.ts";
 import {
   hashJoinFnv1a,
+  encodeTypedKey,
   projectedDistinctOrder,
   type Emitter,
   type EvalEnv,
@@ -21,12 +22,13 @@ import {
   integerPredicate,
   NULL_INTEGER,
 } from "./integer_pipeline.ts";
-import { unboundedBound } from "./pmap.ts";
+import { payloadBytes } from "./memsize.ts";
+import { colAtNow, compareBytes, unboundedBound } from "./pmap.ts";
 import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { compareInteger } from "./typed_positions.ts";
-import { isInteger, widthBytes } from "./types.ts";
-import { intValue, nullValue } from "./value.ts";
+import { isDecimal, isInteger, widthBytes } from "./types.ts";
+import { type Value, intValue, nullValue } from "./value.ts";
 
 function width(n: number) {
   return MEMORY_ROW + n * MEMORY_VALUE;
@@ -73,11 +75,22 @@ class Budget {
 class Input {
   cols: number[][];
   n = 0;
-  constructor(w: number) {
+  keys: { value: Value; frame: Uint8Array; payload: number }[] = [];
+  payload = 0;
+  extra(i: number) {
+    return this.keys[i]?.payload ?? 0;
+  }
+  value(c: number, i: number) {
+    if (this.decimal === c) return this.keys[i]?.value ?? nullValue();
+    return value(this.get(c, i));
+  }
+  readonly decimal: number | undefined;
+  constructor(w: number, decimal?: number) {
+    this.decimal = decimal;
     this.cols = Array.from({ length: w }, () => []);
   }
   get bytes() {
-    return this.n * width(this.cols.length);
+    return this.n * width(this.cols.length) + this.payload;
   }
   get(c: number, i: number) {
     return this.cols[c]![i] ?? NULL_INTEGER;
@@ -92,6 +105,7 @@ function* read(
   storeAt: Store,
   b: Budget,
   prior: number,
+  decimal?: number,
 ): Steps<Input | null> {
   const rel = plan.rels[ri]!,
     m = b.meter;
@@ -104,10 +118,11 @@ function* read(
   )
     return null;
   const mask = plan.relMasks[ri]!,
-    data = new Input(rel.colCount);
+    data = new Input(rel.colCount, decimal);
   const f = pushedFilter(plan, ri).local;
   const test = f && integerPredicate(f);
   if (f && !test) return null;
+  if (decimal !== undefined && (rel.cte !== undefined || !mask[decimal] || f)) return null;
   if (rel.cte !== undefined) {
     const d = env.ctes.buffers[rel.cte]!;
     if (Array.isArray(d) || d.mixed || test || !b.phase(prior, d.rowBytes * d.length)) return null;
@@ -128,6 +143,10 @@ function* read(
   const readers: { out: number[]; get: ReturnType<IntegerInputs["column"]> }[] = [];
   for (const [c, t] of types.entries()) {
     if (!mask[c]) continue;
+    if (c === decimal) {
+      if (t.kind !== "scalar" || !t.fixedDec || t.host) return null;
+      continue;
+    }
     if (t.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
     readers.push({ out: data.cols[c]!, get: inputs.column(c) });
   }
@@ -159,6 +178,23 @@ function* read(
             return false;
           }
           if (!test.test(v)) continue;
+        }
+        if (decimal !== undefined) {
+          const v = colAtNow(node, i, decimal);
+          if (!v) {
+            failed = true;
+            return false;
+          }
+          const payload = payloadBytes(v);
+          let frame = new Uint8Array(0);
+          if (v.kind !== "null") {
+            const part = encodeTypedKey(plan.phys.hashJoin!.keys[0]!.type, v, null);
+            frame = new Uint8Array(4 + part.length);
+            new DataView(frame.buffer).setUint32(0, part.length);
+            frame.set(part, 4);
+          }
+          data.keys.push({ value: v, payload, frame });
+          data.payload += payload;
         }
         data.n++;
         if (!b.phase(prior, data.bytes)) {
@@ -368,35 +404,65 @@ function* join(
         )))
   )
     return null;
-  if (key.type.kind !== "scalar" || !isInteger(key.type.scalar)) return null;
-  const ty = key.type.scalar;
-  const a = yield* read(plan, 0, env, store, b, 0);
+  if (key.type.kind !== "scalar") return null;
+  const ty = key.type.scalar,
+    decimal = isDecimal(ty);
+  const onExpr = joinOn(plan, 0),
+    residual = postJoinFilter(plan);
+  const columns: (number | undefined)[] = [];
+  if (decimal) {
+    // The canonical bucket proves exactly this one equality.
+    if (
+      residual ||
+      onExpr?.kind !== "compare" ||
+      onExpr.op !== "eq" ||
+      onExpr.lhs.kind !== "column" ||
+      onExpr.rhs.kind !== "column"
+    )
+      return null;
+    const x = onExpr.lhs.index,
+      y = onExpr.rhs.index;
+    if (
+      !((x === key.left && y === key.right) || (x === key.right && y === key.left)) ||
+      plan.order.some((k) => k.idx === x || k.idx === y) ||
+      plan.aggSpecs.some(
+        (s) => s.operand?.kind === "column" && (s.operand.index === x || s.operand.index === y),
+      )
+    )
+      return null;
+    columns[driver] = key.left - plan.rels[driver]!.offset;
+    columns[inner] = key.right - plan.rels[inner]!.offset;
+  } else if (!isInteger(ty)) return null;
+  const a = yield* read(plan, 0, env, store, b, 0, columns[0]);
   if (!a) return null;
-  const z = yield* read(plan, 1, env, store, b, a.bytes);
+  const z = yield* read(plan, 1, env, store, b, a.bytes, columns[1]);
   if (!z) return null;
   const probe = driver ? z : a,
     build = driver ? a : z;
   const split = plan.rels[1]!.offset,
     w = split + plan.rels[1]!.colCount;
-  const onExpr = joinOn(plan, 0),
-    residual = postJoinFilter(plan);
   const on = onExpr && condition(onExpr, a, z, split, m),
     filter = residual && condition(residual, a, z, split, m);
   if ((onExpr && !on) || (residual && !filter)) return null;
   const row = width(w),
     buildRow = width(build.cols.length),
-    running = row * probe.n;
+    running = row * probe.n + probe.payload;
   if (!b.phase(a.bytes, z.bytes, running)) return null;
   const table = new Map<bigint, number[]>(),
     buildKey = key.right - plan.rels[inner]!.offset;
   let bytes = 0;
   // Preserve the canonical framed-key hash. A hash collision still owes
   // its candidate comparison even though native equality will reject it.
-  const len = widthBytes(ty),
+  const len = decimal ? 0 : widthBytes(ty),
     frame = new Uint8Array(4 + len);
   frame[3] = len;
-  function encoded(x: number, cost: bigint) {
+  function encoded(input: Input, i: number, x: number, cost: bigint) {
     m.guard();
+    if (decimal) {
+      const bytes = input.keys[i]!.frame;
+      m.charge(cost * BigInt(Math.max(1, bytes.length - 4)));
+      return bytes.length ? bytes : null;
+    }
     if (x === NULL_INTEGER) {
       m.charge(cost);
       return null;
@@ -407,9 +473,9 @@ function* join(
   }
   for (let i = 0; i < build.n; i++) {
     if (shouldCooperate()) yield COOPERATE;
-    const k = encoded(build.get(buildKey, i), COSTS.hashBuild);
+    const k = encoded(build, i, build.get(buildKey, i), COSTS.hashBuild);
     if (!k) continue;
-    bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + k.length;
+    bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + build.extra(i) + k.length;
     if (!b.phase(running, build.bytes, bytes)) return null;
     const h = hashJoinFnv1a(k),
       list = table.get(h);
@@ -426,40 +492,51 @@ function* join(
     return c < split ? a!.get(c, left[i]!) : z!.get(c - split, right[i]!);
   }
   function fill(out: Row, l: number, r: number) {
-    for (let c = 0; c < w; c++) out[c] = value(c < split ? a!.get(c, l) : z!.get(c - split, r));
+    for (let c = 0; c < w; c++) out[c] = c < split ? a!.value(c, l) : z!.value(c - split, r);
     return out;
   }
+  let joined = 0;
   for (let i = 0; i < probe.n; i++) {
     if (shouldCooperate()) yield COOPERATE;
     const x = probe.get(key.left - plan.rels[driver]!.offset, i);
-    const k = encoded(x, COSTS.hashProbe),
+    const k = encoded(probe, i, x, COSTS.hashProbe),
       bucket = k && table.get(hashJoinFnv1a(k)),
       before = left.length;
     if (k && bucket) {
-      let hits = 0;
+      const equal = (j: number) =>
+        decimal ? compareBytes(k, build.keys[j]!.frame) === 0 : build.get(buildKey, j) === x;
+      let candidates = 0;
       for (const j of bucket) {
         if (shouldCooperate()) yield COOPERATE;
         m.guard();
-        m.charge(COSTS.hashProbe * BigInt(k.length));
-        if (build.get(buildKey, j) === x) hits++;
+        const work = decimal ? Math.min(k.length, build.keys[j]!.frame.length) : k.length;
+        m.charge(COSTS.hashProbe * BigInt(work));
+        if (equal(j)) candidates += buildRow + build.extra(j);
       }
-      const candidates = hits * buildRow;
-      if (!b.phase(running, bytes, candidates, row * before)) return null;
+      if (!b.phase(running, bytes, candidates, joined)) return null;
       for (const j of bucket) {
         if (shouldCooperate()) yield COOPERATE;
-        if (build.get(buildKey, j) !== x) continue;
-        if (on && !on(driver ? j : i, driver ? i : j)) continue;
-        if (!b.phase(running, bytes, candidates, row * (left.length + 1))) return null;
+        if (!equal(j)) continue;
+        if (decimal) {
+          m.guard();
+          m.charge(operatorCost("eq"));
+          m.guard();
+          const work = decimalCmpWork(probe.keys[i]!.value, build.keys[j]!.value);
+          m.charge(COSTS.decimalWork * BigInt(work - 1));
+          m.guard();
+        } else if (on && !on(driver ? j : i, driver ? i : j)) continue;
+        joined += row + probe.extra(i) + build.extra(j);
+        if (!b.phase(running, bytes, candidates, joined)) return null;
         push(i, j);
       }
     }
     if (edge.kind === "left" && before === left.length) {
-      if (!b.phase(running, bytes, row * (before + 1))) return null;
+      joined += row + probe.extra(i);
+      if (!b.phase(running, bytes, joined)) return null;
       push(i, -1);
     }
   }
   table.clear();
-  const joined = left.length * row;
   let n = left.length;
   if (filter) {
     n = 0;
@@ -472,7 +549,7 @@ function* join(
     }
     left.length = right.length = n;
   }
-  const filtered = row * n;
+  const filtered = decimal ? joined : row * n;
   if (!b.phase(joined, filtered)) return null;
   if (plan.isAgg) {
     const out = width(plan.aggSpecs.length);

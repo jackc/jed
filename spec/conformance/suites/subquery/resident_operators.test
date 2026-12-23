@@ -1,5 +1,5 @@
 # Fixed, nullable inputs across blocking and streaming operator boundaries.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.order_by_keys, query.order_by_topk, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.logical_connectives, query.aggregates, query.group_by, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.i64, types.text, types.decimal, types.f32, types.f64, types.boolean, types.boolean_storable, resource.cost_metering, resource.cost_limit, resource.query_memory, resource.key_metering, null.three_valued, expr.case, expr.coalesce, query.join_inner, query.join_left, query.hash_join, query.window, query.order_by_window, query.distinct, query.aggregate_distinct, query.union, query.subquery_in, query.subquery_quantified
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.order_by_keys, query.order_by_topk, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.logical_connectives, query.aggregates, query.group_by, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i16, error.overflow_trap, types.i32, types.i64, types.text, types.decimal, types.f32, types.f64, types.boolean, types.boolean_storable, resource.cost_metering, resource.cost_limit, resource.query_memory, resource.key_metering, null.three_valued, expr.case, expr.coalesce, query.join_inner, query.join_left, query.hash_join, query.window, query.order_by_window, query.distinct, query.aggregate_distinct, query.union, query.subquery_in, query.subquery_quantified
 
 statement ok
 CREATE TABLE a(id integer PRIMARY KEY,k integer,v integer)
@@ -196,3 +196,80 @@ NULL
 6
 true
 true
+
+# An ordered prefix can straddle a partition or begin inside one.
+query III nosort
+WITH c AS MATERIALIZED (SELECT id,k,v FROM a) SELECT id,k,row_number() OVER (PARTITION BY k ORDER BY v,id) FROM c ORDER BY k,v,id LIMIT 4 OFFSET 2
+----
+1
+2
+2
+6
+2
+3
+5
+3
+1
+4
+NULL
+1
+
+query III nosort
+SELECT k,min(v::smallint),max(v::bigint) FROM a GROUP BY k ORDER BY k
+----
+1
+NULL
+NULL
+2
+5
+8
+3
+5
+5
+NULL
+9
+9
+
+statement error 22003
+SELECT k,max((v+32760)::smallint) FROM a GROUP BY k ORDER BY k
+
+query IDT nosort
+WITH c AS MATERIALIZED (SELECT s,k,d FROM f) SELECT k,sum(d),max(s) FROM (SELECT k,d,s FROM c) AS q GROUP BY k ORDER BY k
+----
+1
+3.30
+é
+2
+-1.50
+東
+3
+NULL
+NULL
+
+statement ok
+CREATE TABLE g(id integer PRIMARY KEY,d numeric(18,4))
+
+statement ok
+INSERT INTO g VALUES (10,1.2000),(11,1.2000),(12,NULL),(13,-1.5000),(14,2.1001)
+
+query II nosort
+SELECT count(*),sum(g.id) FROM f JOIN g ON f.d=g.d
+----
+3
+34
+
+query III nosort
+SELECT f.id,g.id,f.k FROM f LEFT JOIN g ON f.d=g.d ORDER BY f.id,g.id LIMIT 4 OFFSET 1
+----
+1
+11
+1
+2
+NULL
+1
+3
+13
+2
+4
+NULL
+2

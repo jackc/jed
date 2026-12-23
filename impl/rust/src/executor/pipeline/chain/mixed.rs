@@ -39,7 +39,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     bound: KeyBound,
     mut meter: Meter,
 ) -> Result<Option<(CteBuffer, i64)>> {
-    let Some(types) = projected_types(plan, true) else {
+    let Some(types) = projected_types(plan) else {
         return Ok(None);
     };
     let gather = !streaming_scan_eligible(plan);
@@ -204,9 +204,14 @@ pub(super) fn consume(
     let input = fold.budget.original + m.payload;
     let work = fold.budget.work;
     if work.is_some_and(|w| input > w)
-        || !fold
-            .budget
-            .admit(meter, if work.is_some() { 2 * input } else { input })
+        || !fold.budget.admit(
+            meter,
+            if work.is_some() || !fold.stages.is_empty() {
+                2 * input
+            } else {
+                input
+            },
+        )
     {
         return Ok(None);
     }
