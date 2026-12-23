@@ -678,6 +678,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     with exact arithmetic, shared products and per-position cost checks.
   - [x] [Evaluate decimal predicates in Rust and TypeScript](spec/design/go-typed-execution.md#decimal-predicates-in-rust-and-typescript)
     on stored columns, computed expressions and inline aliases.
+  - [ ] [Retain decimal extrema in Rust and TypeScript](spec/design/go-typed-execution.md#decimal-extrema-in-rust-and-typescript)
+    through whole and grouped folds, computed operands and ordering.
 
 ---
 

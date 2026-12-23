@@ -83,7 +83,8 @@ setup, cases = workloads(plan)
 abort "trace requires the full plan" if tracing && (terminal_only || decimal_only)
 if decimal_only
   cases = cases.slice("window_offset", "window_text_filter", *cases.keys.grep(/^window_decimal/),
-                      "decimal_filter_group", "decimal_alias_group", "decimal_few", "decimal_repeated", "decimal_aliases")
+                      "decimal_filter_group", "decimal_alias_group", "decimal_few", "decimal_repeated", "decimal_aliases",
+                      *cases.keys.grep(/^decimal_extrema_/))
 elsif terminal_only
   cases = cases.slice("point", "tiny_limit", "full_scan_pipe_derived", *cases.keys.grep(/^window_/),
                       "empty", "direct", "derived", "inline", "owned", "full_scan_relation_chain")

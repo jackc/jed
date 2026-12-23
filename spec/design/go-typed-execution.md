@@ -5420,3 +5420,27 @@ without changing sign or group width already bounds the input's width.
 TypeScript can reuse that width for both the addition charge and the
 retained size. Check the exact widths on a carry, cancellation or first
 addition.
+
+### Decimal extrema in Rust and TypeScript
+
+For a bounded decimal MIN or MAX, the [operand program](#fixed-decimals-in-rust-and-typescript-inline-chains)
+fixes one display scale across all rows. Compare signed coefficients at
+that scale, keep the first equal winner and skip NULL. Empty whole folds
+produce one NULL for each extremum. A group with no non-NULL input also
+keeps a NULL winner. Retain each winner independently of the input page
+and of the scratch slots for the next position.
+
+Use the same rule for stored inputs, computed operands and aliases in
+inline chains. Apply residual filters before computing aggregate operands.
+Share repeated arithmetic with other aggregates, charging each occurrence
+and each logical fold. The winner comparison itself has no extra
+[decimal work](cost.md#decimal_work--size-scaled-decimal-arithmetic).
+In a [bounded group table](memory.md#661-the-bounded-group-table), account
+for each replacement in aggregate order by its change in coefficient
+digit groups. NULL and zero have no payload. Preserve ordinary replay on
+a width miss, possible guard crossing or spill.
+
+Transfer winner columns to group output in creation order. Direct ordering
+and LIMIT can select positions on the nullable coefficients. Construct a
+decimal at its original scale only when a selected row, an expression or
+the ordinary executor reads the value.

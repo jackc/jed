@@ -109,8 +109,9 @@ so compare matching orders across revisions. For a shorter comparison,
 add `--terminal-only` to either order. This runs the point lookup, fifteen
 terminal windows and six aggregate controls. Use `--decimal-only` to
 compare decimal filters and projections alongside integer and text windows
-and five decimal aggregates. In that subset `--aggregates-first` moves
-those five aggregates to the front. Use the full plan for traces.
+and eleven decimal aggregates, including six MIN and MAX workloads.
+In that subset `--aggregates-first` moves those aggregates to the front.
+Use the full plan for traces.
 
 The Go setup worker creates one file from five existing 100,000-row
 corpus fixtures and the 10,000-row `amounts` fixture for 16-byte decimal
