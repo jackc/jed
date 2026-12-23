@@ -2554,6 +2554,9 @@ the range pushes down to an index bound), and `int_array` (`min_len`/`max_len`/`
 parameter, the way a host passes a list to `id = ANY($1)`). A driver that cannot bind an array
 parameter (SQLite, and the wrapped Node/Ruby/WASM harnesses) skips a bench with one, as a driver
 without the bench host functions skips a `host_functions` bench.
+The TypeScript PostgreSQL adapter wraps the list with `sql.array` and the
+bigint element OID. For raw arguments the client infers the scalar type of
+the first element, and an empty list has no element to infer from.
 
 **Placeholder policy.** SQL uses `$N` with first occurrences in ascending order. jed and
 PostgreSQL bind `$N` natively; SQLite harnesses mechanically rewrite `$N` → `?N` at

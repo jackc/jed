@@ -11,6 +11,7 @@ import { type Arg, type Checksum, type Engine, mainWith } from "./lib.ts";
 // PG type OIDs for the canonical rendering (benchmarks.md §3 common-subset rule).
 const INT_OIDS = new Set([20, 21, 23]); // int8, int2, int4
 const TEXT_OIDS = new Set([25, 1043]); // text, varchar
+const INT8_OID = 20;
 
 type Sql = ReturnType<typeof postgres>;
 
@@ -31,10 +32,16 @@ class PgEngine implements Engine {
     this.queries.push(sql); // postgres.js prepares (and caches) on first execution
   }
 
+  private prepared(slot: number, args: Arg[]) {
+    // postgres.js infers a scalar OID from a bare array's first element.
+    const params = args.some(Array.isArray)
+      ? args.map((v) => Array.isArray(v) ? this.sql.array(v, INT8_OID) : v)
+      : args;
+    return this.sql.unsafe(this.queries[slot], params as never[], { prepare: true });
+  }
+
   async queryPrepared(args: Arg[], sum: Checksum | null, slot = 0): Promise<number> {
-    const result = await this.sql
-      .unsafe(this.queries[slot], args as never[], { prepare: true })
-      .values();
+    const result = await this.prepared(slot, args).values();
     if (sum !== null) {
       const columns = result.columns ?? [];
       for (const row of result) {
@@ -57,7 +64,7 @@ class PgEngine implements Engine {
   }
 
   async execPrepared(args: Arg[], slot = 0): Promise<void> {
-    await this.sql.unsafe(this.queries[slot], args as never[], { prepare: true });
+    await this.prepared(slot, args);
   }
 
   async observeInt(sql: string): Promise<bigint> {
