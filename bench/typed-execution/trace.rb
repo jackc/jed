@@ -84,6 +84,22 @@ module TypedTrace
             Integer(counts.fetch("group_rows")) == checks.fetch(name).fetch(:rows) &&
             Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")).zero? && files[name].zero?
         end
+        # The owned reader must consume its blocks directly. The product
+        # key and SUM share one operation, including NULL propagation.
+        { "integer" => [100_000, 0], "mixed" => [100_000, 0],
+          "wide" => [10_000, 0], "product" => [100_000, 100_000],
+          "inline" => [50_000, 100_000], "text" => [100_000, 0],
+          "owned" => [0, 0] }.each do |suffix, (scanned, ops)|
+          name = "tuple_#{suffix}"
+          counts = results.fetch(name)
+          owned = suffix == "owned" ? 100_000 : 0
+          abort "#{lang} #{name}: unexpected tuple grouping #{counts}" unless
+            Integer(counts.fetch("pipeline_batch_rows")) == scanned && Integer(counts.fetch("decimal_ops")) == ops &&
+            Integer(counts.fetch("total_adds")) == (suffix == "product" ? 94_737 : 0) &&
+            Integer(counts.fetch("owned_rows")) == owned && Integer(counts.fetch("reader_rows")) == owned &&
+            Integer(counts.fetch("group_rows")) == checks.fetch(name).fetch(:rows) &&
+            Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")).zero? && files[name].zero?
+        end
       end
       { "resident" => 10_000, "base_filtered" => 80_000, "control_ghaving_rank" => 100_000,
         "control_totals_pair" => 100_000, "control_totals_expr" => 100_000,

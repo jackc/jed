@@ -682,7 +682,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     through whole and grouped folds, computed operands and ordering.
   - [x] [Group by decimal keys in Rust and TypeScript](spec/design/go-typed-execution.md#decimal-grouping-keys-in-rust-and-typescript)
     for stored columns, computed expressions and inline aliases.
-  - [ ] [Group by multiple native columns in Rust and TypeScript](spec/design/go-typed-execution.md#multiple-grouping-columns-in-rust-and-typescript)
+  - [x] [Group by multiple native columns in Rust and TypeScript](spec/design/go-typed-execution.md#multiple-grouping-columns-in-rust-and-typescript)
     across scans, inline projections and owned integer blocks.
 
 ---

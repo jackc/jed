@@ -199,6 +199,11 @@ pub(super) fn finalize(
     let mut cols = Vec::with_capacity(width + folds.len());
     match groups {
         Groups::Whole => {}
+        Groups::Tuple(index) => cols.extend(index.columns.into_iter().map(|key| match key {
+            tuple::Key::Integer(_, v) => Column::Integer(v),
+            tuple::Key::Decimal(slot, v) => Column::Fixed(slot, v),
+            tuple::Key::Text(_, v) => Column::Text(v),
+        })),
         Groups::Integer(_, index) => cols.push(Column::Integer(index.keys)),
         Groups::Decimal(slot, index) => cols.push(Column::Fixed(slot, index.keys)),
     }

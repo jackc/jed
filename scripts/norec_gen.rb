@@ -7604,6 +7604,19 @@ def gen_leaf_pipeline_group(seed)
     body = "SELECT id,price*qty AS p FROM prices WHERE #{condition} ORDER BY id DESC LIMIT 623 OFFSET 7"
     q(out, "DII", "SELECT p+0.00,count(*),min(id) FROM (#{body}) d GROUP BY p+0.00 ORDER BY 1", groups)
   end
+  # Preserve tuple boundaries when a decimal component is computed in
+  # the consumer or forwarded from a producer. Reverse the grouping order
+  # and hide the filter behind CASE in the control.
+  pairs = kept.group_by { |id, p, n| [id % 5, p && n && p * n] }
+  tuples = pairs.map { |(bucket, value), rows| [bucket, value, rows.length] }
+                .sort_by { |k, v, n| [-n, k, v ? 0 : 1, v.to_i] }.take(17)
+                .flat_map { |k, v, n| [k.to_s, v ? "#{v}.00" : "NULL", n.to_s] }
+  sql = "SELECT id%5,price*qty,count(*) FROM prices WHERE #{range} AND #{test}"
+  q(out, "IDI", "#{sql} GROUP BY id%5,price*qty ORDER BY 3 DESC,1,2 LIMIT 17", tuples)
+  [test, control].each do |condition|
+    body = "SELECT id,price*qty AS p FROM prices WHERE #{condition} ORDER BY id DESC LIMIT 623 OFFSET 7"
+    q(out, "IDI", "SELECT id%5,p,count(*) FROM (#{body}) d GROUP BY p,id%5 ORDER BY 3 DESC,1,2 LIMIT 17", tuples)
+  end
   # Direct products and arithmetic over an inline alias must retain the
   # same signed winners. CASE forces ordinary evaluation on the same rows.
   extrema = kept.group_by { |id,| id % 37 }.map do |k, group|

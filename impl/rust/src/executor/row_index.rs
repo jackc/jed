@@ -20,9 +20,14 @@ pub(crate) struct RowIndex {
 }
 
 impl RowIndex {
+    /// Typed columns can feed the same index without constructing a Value row.
+    pub(crate) fn hasher(&self) -> std::hash::DefaultHasher {
+        self.hasher.build_hasher()
+    }
+
     /// The hash of a key's values, under `Value`'s own `Hash` (consistent with its `Eq`).
     pub(crate) fn hash<'a>(&self, key: impl ExactSizeIterator<Item = &'a Value>) -> u64 {
-        let mut h = self.hasher.build_hasher();
+        let mut h = self.hasher();
         key.len().hash(&mut h);
         for v in key {
             v.hash(&mut h);

@@ -2622,3 +2622,13 @@ reason = "The query account cannot retain the groups in 128 bytes with spill dis
 file = "subquery/pipeline_decimal_keys.test"
 sql = "SELECT price*qty,count(*),sum(price*qty) FROM prices GROUP BY price*qty ORDER BY price*qty"
 reason = "The product used in the grouping key and SUM reaches the cost ceiling of 177 (cost.md §3). PostgreSQL has no matching cost ceiling."
+
+[[override]]
+file = "subquery/pipeline_tuple_keys.test"
+sql = "SELECT k,d,count(*) FROM sale GROUP BY k,d"
+reason = "The tuple group table exceeds the 128-byte memory limit with spill disabled (memory.md §6). PostgreSQL has no matching query account."
+
+[[override]]
+file = "subquery/pipeline_tuple_keys.test"
+sql = "SELECT k,d,count(*),sum(qty) FROM sale GROUP BY k,d ORDER BY 1,2"
+reason = "Hash, sort and output charges reach the statement cost ceiling of 146 (cost.md §3). PostgreSQL has no matching ceiling."

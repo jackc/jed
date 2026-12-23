@@ -1,10 +1,12 @@
 //! Fold a packed scan or owned integer blocks through transient SELECT slots.
 mod output;
+mod tuple;
 use super::predicate::{Test, compare_charge};
 use super::*;
 use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
 pub(crate) use output::GroupOutput;
 use std::collections::{HashMap, hash_map::Entry};
+use tuple::TupleIndex;
 
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
@@ -90,8 +92,8 @@ fn decimal_extrema(plan: &SelectPlan, types: &[ColType]) -> bool {
 }
 
 impl Project {
-    // A grouping key, when present, occupies slot zero. The operands
-    // follow it, whether read from a leaf or computed over inline aliases.
+    // Grouping keys occupy the leading slots in grouping order. The
+    // operands follow, reusing bare keys and bound decimal operations.
     fn aggregate(
         plan: &SelectPlan,
         types: &[ColType],
@@ -101,17 +103,16 @@ impl Project {
     ) -> Option<(Self, Vec<Option<usize>>)> {
         let mut fields = Vec::new();
         let mut columns = HashMap::new();
-        let bare;
-        if let Some(&c) = plan.group_keys.first() {
+        let bare: Vec<_> = plan.group_keys.iter().copied().map(RExpr::Column).collect();
+        for (&c, column) in plan.group_keys.iter().zip(&bare) {
             let key = if c < types.len() {
-                bare = RExpr::Column(c);
-                &bare
+                column
             } else {
                 plan.group_exprs.get(c - types.len())?
             };
             let exact = decimal_operand(key, types);
             if let RExpr::Column(i) = key {
-                columns.insert((*i, exact), 0);
+                columns.insert((*i, exact), fields.len());
             }
             fields.push((key, exact));
         }
@@ -525,6 +526,7 @@ struct Budget {
     input_width: i64,
     state: i64,
     key_payload: i64,
+    key_row: i64,
     output: i64,
     held: i64,
 }
@@ -583,10 +585,7 @@ impl Budget {
             input <= w
                 && output <= w
                 && self.admit(meter, input + filtered)
-                && self.admit(
-                    meter,
-                    filtered + state + n * (MEMORY_ROW + MEMORY_VALUE) + output,
-                )
+                && self.admit(meter, filtered + state + n * self.key_row + output)
         } else {
             // The eager fold replaces one fixed-size entry at a time.
             self.admit(meter, filtered + state.max(output))
@@ -629,6 +628,7 @@ enum Groups {
     Whole,
     Integer(usize, GroupIndex<i64>),
     Decimal(fixed::Slot, GroupIndex<i128>),
+    Tuple(TupleIndex),
 }
 impl Groups {
     fn len(&self) -> usize {
@@ -636,6 +636,7 @@ impl Groups {
             Self::Whole => 1,
             Self::Integer(_, index) => index.keys.len(),
             Self::Decimal(_, index) => index.keys.len(),
+            Self::Tuple(index) => index.len,
         }
     }
 }
@@ -662,8 +663,7 @@ impl Chain {
         data: Option<&owned::IntegerBlocks>,
     ) -> Option<Self> {
         let direct = producers.is_empty() && data.is_none();
-        if plan.group_keys.len() > 1
-            || (data.is_some() && !plan.group_exprs.is_empty())
+        if (data.is_some() && !plan.group_exprs.is_empty())
             || plan.agg_specs.is_empty()
             || db.explain_actual.borrow().is_some()
         {
@@ -697,11 +697,11 @@ impl Chain {
                         Some(RExpr::Arith { .. } | RExpr::ConstDecimal(_))
                     )
                 }));
-        let (key, test, operands) = if direct || computed {
+        let (test, operands) = if direct || computed {
             let (stage, operands) =
                 Project::aggregate(plan, schema, &mut text, &mut fixed, direct)?;
             stages.push(stage);
-            (plan.group_keys.first().map(|_| 0), None, operands)
+            (None, operands)
         } else {
             let mut operands = Vec::with_capacity(plan.agg_specs.len());
             for spec in &plan.agg_specs {
@@ -712,7 +712,6 @@ impl Chain {
                 });
             }
             (
-                plan.group_keys.first().copied(),
                 Test::bind(plan, schema, &text, false, &mut fixed)?,
                 operands,
             )
@@ -724,17 +723,24 @@ impl Chain {
             .zip(operands)
             .map(|(spec, operand)| Fold::bind(spec, operand, &text, &fixed, &mut totals))
             .collect::<Option<Vec<_>>>()?;
-        let groups = match key {
-            None => Groups::Whole,
-            Some(i) if text[i].is_some() => return None,
-            Some(i) => match fixed.columns.get(i).copied().flatten() {
-                Some(slot) => Groups::Decimal(slot, GroupIndex::default()),
-                None => Groups::Integer(i, GroupIndex::default()),
-            },
-        };
         let width = plan.group_keys.len();
-        let work = (key.is_some() && db.blocking_spill_eligible(plan))
-            .then_some(db.session.work_mem as i64);
+        let key = |i: usize| {
+            if direct || computed {
+                i
+            } else {
+                plan.group_keys[i]
+            }
+        };
+        let groups = match width {
+            0 => Groups::Whole,
+            1 if text[key(0)].is_none() => match fixed.columns.get(key(0)).copied().flatten() {
+                Some(slot) => Groups::Decimal(slot, GroupIndex::default()),
+                None => Groups::Integer(key(0), GroupIndex::default()),
+            },
+            _ => Groups::Tuple(TupleIndex::bind((0..width).map(key), &text, &fixed)),
+        };
+        let work =
+            (width != 0 && db.blocking_spill_eligible(plan)).then_some(db.session.work_mem as i64);
         let state = if work.is_some() {
             blocking_spill::lane_group_base_bytes(&plan.agg_specs, &db.session.time_zone, width)
         } else {
@@ -744,6 +750,7 @@ impl Chain {
             work,
             state,
             key_payload: 0,
+            key_row: MEMORY_ROW + width as i64 * MEMORY_VALUE,
             held: 0,
             eager: false,
             reference: data.map_or(0, |d| d.row_bytes),
@@ -828,6 +835,9 @@ impl Chain {
         let n = self.groups.len();
         let at = match &mut self.groups {
             Groups::Whole => 0,
+            Groups::Tuple(index) => {
+                index.probe(get, text, &self.fixed, pending, &mut self.budget, meter)?
+            }
             Groups::Integer(c, index) => index.probe(get(*c), 0, &mut self.budget, meter)?,
             Groups::Decimal(slot, index) => {
                 let key = self.fixed.values[slot.index];
@@ -1175,7 +1185,12 @@ pub(super) fn materialized(
         || plan.pushed_filter(0).is_some()
         || plan.group_sets.len() != 1
         || plan.group_sets[0].key_cols != plan.group_keys
-        || plan.group_sets[0].slot_src != [Some(0)]
+        || plan.group_keys.is_empty()
+        || !plan.group_sets[0]
+            .slot_src
+            .iter()
+            .copied()
+            .eq((0..plan.group_keys.len()).map(Some))
         || !plan.grouping_specs.is_empty()
     {
         return Ok(None);

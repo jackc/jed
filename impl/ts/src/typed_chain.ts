@@ -30,7 +30,8 @@ import { Decimal } from "./decimal.ts";
 import { decimalValue, intValue, nullValue, textValue } from "./value.ts";
 import { isDecimal, isText } from "./types.ts";
 import { bindPredicate, chargeText, TextSlot } from "./pipeline_text.ts";
-import { finalizeGroups, groupBytes, type GroupKeys, type GroupOutput } from "./group_output.ts";
+import { GroupIndex } from "./typed_group_keys.ts";
+import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
 
 export type BatchWork = { units: bigint; decimal: number };
 type Owned = Exclude<CteBuffer, Row[]>;
@@ -138,7 +139,7 @@ function integerTest(filter: RExpr, inputs: IntegerInputs, slots: Slots | undefi
   return { pass, testCost: cmp.cost + lhs.cost };
 }
 
-// When present, the key is first. A final operand projection can read
+// Group keys occupy the leading slots. A final operand projection can read
 // either a leaf or the slots produced by the last inline stage.
 type Field = { expr: RExpr; exact: boolean };
 
@@ -159,18 +160,18 @@ export function hasDecimalExtrema(plan: SelectPlan, store: TableStore) {
 }
 
 function aggregateFields(plan: SelectPlan, store: TableStore | null, prior: DecimalSlots) {
-  const key = plan.groupKeys[0];
   const fields: Field[] = [];
   const columns = new Map<number, number>();
   const decimals = new Map<number, number>();
-  if (key !== undefined) {
+  for (const key of plan.groupKeys) {
     const width = store?.columnTypes().length ?? plan.rels[0]!.colCount;
     const keyExpr: RExpr | undefined =
       key >= width ? plan.groupExprs[key - width] : { kind: "column", index: key };
     if (!keyExpr) return null;
     const exact = decimalOperand(keyExpr, store, prior);
     fields.push({ expr: keyExpr, exact });
-    if (keyExpr.kind === "column") (exact ? decimals : columns).set(keyExpr.index, 0);
+    if (keyExpr.kind === "column")
+      (exact ? decimals : columns).set(keyExpr.index, fields.length - 1);
   }
   const operands = plan.aggSpecs.map((spec) => {
     const expr = spec.operand;
@@ -474,9 +475,8 @@ export function* typedChainSteps(
   );
   if (!residual) return null;
   const { pass, testCost } = residual;
-  const key = aggregate && plan.groupKeys.length ? 0 : plan.groupKeys[0];
-  if (key !== undefined && text[key]) return null;
-  const decimalKey = key === undefined ? undefined : decimal[key];
+  const keys = aggregate ? plan.groupKeys.map((_, i) => i) : plan.groupKeys;
+  const groups = new GroupIndex(keys, values, decimal, text);
   const totals = new Map<DecimalSlot, DecimalTotals>();
   const folds: GroupFold[] = [];
   for (const [i, spec] of plan.aggSpecs.entries()) {
@@ -514,13 +514,6 @@ export function* typedChainSteps(
     } else return null;
   }
   const unit = COSTS.aggregateAccumulate * BigInt(folds.length);
-  const groups = new Map<number | bigint | null, number>();
-  const keys: GroupKeys | null =
-    key === undefined
-      ? null
-      : decimalKey
-        ? { kind: "fixed", values: [], scale: decimalKey.scale, payload: 0 }
-        : { kind: "integer", values: new Float64Array(0), payload: 0 };
   let capacity = 0;
   const original = data ? data.rowBytes * data.length : 0;
   const width = MEMORY_ROW + values.length * MEMORY_VALUE;
@@ -538,25 +531,15 @@ export function* typedChainSteps(
     meter.releaseQuery(-change);
     return true;
   }
-  function create(k: number | bigint | null, payload = 0) {
-    const at = groups.size;
-    const bytes = data || eager ? (at + 1) * entry + (keys?.payload ?? 0) : held + entry;
-    if ((work && bytes + payload > work) || !admit(bytes + payload)) return -1;
-    if (at === capacity) {
-      capacity = key === undefined ? 1 : Math.max(8, at * 2);
-      if (keys?.kind === "integer") {
-        const next = new Float64Array(capacity);
-        next.set(keys.values);
-        keys.values = next;
-      }
+  function create() {
+    const bytes =
+      (data || eager ? (groups.size + 1) * entry + groups.retained : held + entry) + groups.payload;
+    if ((work && bytes > work) || !admit(bytes)) return -1;
+    if (groups.size === capacity) {
+      capacity = keys.length ? Math.max(8, capacity * 2) : 1;
       grow(folds, capacity);
     }
-    if (keys?.kind === "fixed") {
-      keys.values.push((k as bigint | null) ?? undefined);
-      keys.payload += payload;
-    } else if (keys) keys.values[at] = k as number;
-    groups.set(k, at);
-    return at;
+    return groups.insert(capacity);
   }
   // With decoded leaves the ordinary path admits the masked input,
   // then retains only survivors through grouping and finalization.
@@ -578,7 +561,7 @@ export function* typedChainSteps(
       ? bytes <= work &&
           rows <= work &&
           admit(bytes + filtered) &&
-          admit(filtered + state + groups.size * (MEMORY_ROW + MEMORY_VALUE) + rows)
+          admit(filtered + state + groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + rows)
       : admit(filtered + Math.max(state, rows));
   }
 
@@ -629,10 +612,8 @@ export function* typedChainSteps(
         if (accepted === null) return false;
         if (!accepted) continue;
       }
-      const k = decimalKey ? decimalKey.value : key === undefined ? 0 : values[key]![j]!;
-      const payload = decimalKey ? decimalPayload(decimalKey.value ?? undefined) : 0;
-      hashBytes += payload;
-      const at = groups.get(k) ?? create(k, payload);
+      const at = groups.probe(j) ?? create();
+      hashBytes += groups.payload;
       if (at < 0) return false;
       folded++;
       survivors += size;
@@ -708,10 +689,7 @@ export function* typedChainSteps(
       pending +=
         BigInt(units.pages) * COSTS.pageRead + BigInt(units.decompress) * COSTS.valueDecompress;
     if (hashBytes) pending += BigInt(hashBytes) * COSTS.hashKey;
-    if (
-      eager &&
-      !admit(Math.max(eagerInput, survivors + groups.size * entry + (keys?.payload ?? 0)))
-    )
+    if (eager && !admit(Math.max(eagerInput, survivors + groups.size * entry + groups.retained)))
       return false;
     for (const s of stages) {
       pending += BigInt(s.tested) * s.testCost + BigInt(s.emitted - s.previous) * s.emitCost;
@@ -731,7 +709,7 @@ export function* typedChainSteps(
         COSTS.valueDecompress * BigInt(units.slabs) +
         COSTS.indexFetch * BigInt(store.pointFetches(bound)),
     );
-    if (key === undefined && create(0) < 0) return null;
+    if (!keys.length && create() < 0) return null;
     const cursor = store.scanRowsStepsIter(bound, direct ? false : leaf.phys.pkReverse);
     yield* cursor.foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
       declined = !batch(node, first, end);
@@ -751,7 +729,7 @@ export function* typedChainSteps(
     }
   }
   cancellationCheckpoint();
-  const result = yield* finalizeGroups(groups.size, keys, folds);
+  const result = yield* finalizeGroups(groups.size, groups.columns(), folds);
   meter.releaseQuery(held);
   if (eager) {
     const overlap = survivors + groupBytes(result);

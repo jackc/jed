@@ -34086,7 +34086,7 @@ export class Engine {
     const fetchCost = doScan ? COSTS.indexFetch * BigInt(store.pointFetches(b)) : 0n;
 
     const grouped = gset.keyCols.length !== 0;
-    if (doScan && (gset.keyCols.length === 1 || (!grouped && hasDecimalExtrema(plan, store))) &&
+    if (doScan && (grouped || hasDecimalExtrema(plan, store)) &&
         (!plan.filter || !callsHostKernel(plan.filter))) {
       const work = grouped && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
       const groups = yield* this.tryTypedGroupsSteps(plan, [], { store, bound: b }, work, meter);
@@ -35835,9 +35835,9 @@ export class Engine {
   private *typedChainAggregateSteps(
     plan: SelectPlan, chain: PipelineChain | null, env: EvalEnv, meter: Meter,
   ): Steps<Emitter | null> {
-    if (plan.groupKeys.length > 1 || (!chain && plan.groupExprs.length) || this.explainActualProfile !== null)
+    if ((!chain && plan.groupExprs.length) || this.explainActualProfile !== null)
       return null;
-    const grouped = plan.groupKeys.length === 1;
+    const grouped = plan.groupKeys.length > 0;
     let source: ChainSource;
     let producers: SelectPlan[];
     if (chain) {
@@ -35862,8 +35862,8 @@ export class Engine {
       const set = plan.groupSets[0];
       if (Array.isArray(data) || !pipelineBlock(plan) || pushedFilter(plan, 0).local !== null ||
           !grouped || !set || plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
-          set.keyCols.length !== 1 || set.keyCols[0] !== plan.groupKeys[0] ||
-          set.slotSrc.length !== 1 || set.slotSrc[0] !== 0 ||
+          set.keyCols.length !== plan.groupKeys.length || set.slotSrc.length !== plan.groupKeys.length ||
+          plan.groupKeys.some((c, i) => set.keyCols[i] !== c || set.slotSrc[i] !== i) ||
           !plan.aggSpecs.length || !plan.aggSpecs.every(vectorizedSpecEligible)) return null;
       producers = stage ? [stage] : [];
       source = { data };

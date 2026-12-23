@@ -1,0 +1,157 @@
+# Composite keys from stored slots, inline stages and owned readers.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.order_by_keys, query.having, query.is_null, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.logical_connectives, query.aggregates, query.group_by, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.i64, types.text, types.decimal, types.decimal_signed_scale, resource.cost_metering, resource.cost_limit, resource.query_memory, query.group_by_expr, resource.key_metering, null.three_valued, dml.insert_select, query.set_returning, expr.case, expr.text_concat
+
+statement ok
+CREATE TABLE sale(id integer PRIMARY KEY,k integer,d numeric(30,2),qty integer,tag text,part text)
+
+statement ok
+INSERT INTO sale VALUES (1,1,1.20,2,'a','bc'),(2,1,1.20,2,'ab','c'),(3,1,0,1,'a','bc'),(4,2,1.20,2,'a','bc'),(5,NULL,0,0,NULL,''),(6,0,NULL,0,'',NULL),(7,NULL,NULL,2,'東京','é'),(8,NULL,NULL,2,'東京','é'),(9,1,184467440737095516.16,-1,'ab','c'),(10,1,-184467440737095516.16,-1,'a','bc'),(11,1,1.20,2,'a','bc')
+
+# The low 64 bits of both wide coefficients are zero. The NULLs in
+# (NULL,0), (0,NULL) and (NULL,NULL) have different positions.
+# max_query_memory_bytes: 16384
+# max_cost: 147
+# cost: 146
+query IDII nosort
+SELECT k,d,count(*),sum(qty) FROM sale GROUP BY k,d ORDER BY k,d
+----
+0
+NULL
+1
+0
+1
+-184467440737095516.16
+1
+-1
+1
+0.00
+1
+1
+1
+1.20
+3
+6
+1
+184467440737095516.16
+1
+-1
+2
+1.20
+1
+2
+NULL
+0.00
+1
+0
+NULL
+NULL
+2
+4
+
+# Share the product with SUM. Reorder the components in the output.
+# max_query_memory_bytes: 16384
+query IDDI nosort
+SELECT k%2,d*qty,sum(d*qty),count(*) FROM sale GROUP BY d*qty,k%2 HAVING count(*)>1 ORDER BY count(*) DESC,1
+----
+1
+2.40
+7.20
+3
+NULL
+NULL
+NULL
+2
+
+# Prefixes and suffixes cannot cross component boundaries. NULL
+# remains separate from the empty string in each position.
+query TTI nosort
+SELECT tag||'!',part||'!',count(*) FROM sale GROUP BY tag,part ORDER BY tag,part
+----
+!
+NULL
+1
+a!
+bc!
+5
+ab!
+c!
+2
+東京!
+é!
+2
+NULL
+!
+1
+
+# Four forwarded and computed components in an inline chain.
+# max_cost: 280
+# cost: 279
+query TIDDI nosort
+WITH a AS NOT MATERIALIZED (SELECT id,tag,k,d*qty AS p FROM sale ORDER BY id DESC LIMIT 10) SELECT tag,k,p+0.125,min(p),count(*) FROM (SELECT id,tag,k,p FROM a WHERE id>2) b GROUP BY tag,k,p+0.125,id%2 ORDER BY 3 DESC,2,1,5 LIMIT 2 OFFSET 3
+----
+a
+1
+184467440737095516.285
+184467440737095516.16
+1
+a
+1
+2.525
+2.40
+1
+
+# The key spool and the retained rows have different widths.
+# max_query_memory_bytes: 16384
+query IIII nosort
+WITH a AS MATERIALIZED (SELECT id,k,qty FROM sale) SELECT qty,k,min(id),count(*) FROM a GROUP BY k,qty ORDER BY count(*) DESC,qty,k LIMIT 3
+----
+2
+1
+1
+3
+-1
+1
+9
+2
+2
+NULL
+7
+2
+
+# Force hand-over before identical keys recur.
+# work_mem: 256
+query ITDI nosort
+SELECT k,tag,d,count(*) FROM sale GROUP BY k,tag,d HAVING count(*)>1 ORDER BY k,tag,d
+----
+1
+a
+1.20
+2
+NULL
+東京
+NULL
+2
+
+# A product too wide for a bounded slot replays with exact equality.
+query IDI nosort
+SELECT k,d*d,count(*) FROM sale GROUP BY k,d*d HAVING count(*)>1 ORDER BY k,2
+----
+1
+1.4400
+3
+1
+34028236692093846346337460743176821.1456
+2
+NULL
+NULL
+2
+
+# work_mem: 0
+# max_query_memory_bytes: 128
+statement error 54P05
+SELECT k,d,count(*) FROM sale GROUP BY k,d
+
+# The final unit reaches the ceiling even when the tuple is already known.
+# max_cost: 146
+statement error 54P01
+SELECT k,d,count(*),sum(qty) FROM sale GROUP BY k,d ORDER BY 1,2

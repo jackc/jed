@@ -51,7 +51,7 @@ type Column = {
   | { kind: "text"; values: (Uint8Array | undefined)[] }
   | { kind: "numeric"; values: (Decimal | null)[] }
 );
-export type GroupKeys = Extract<Column, { kind: "integer" | "fixed" }>;
+export type GroupKey = Extract<Column, { kind: "integer" | "fixed" | "string" }>;
 type NumericColumn = Extract<Column, { kind: "numeric" }>;
 export type GroupOutput = { columns: Column[]; length: number };
 
@@ -59,11 +59,10 @@ export type GroupOutput = { columns: Column[]; length: number };
 // finalization pass, in original group and aggregate order.
 export function* finalizeGroups(
   length: number,
-  keys: GroupKeys | null,
+  keys: GroupKey[],
   folds: GroupFold[],
 ): Steps<GroupOutput> {
-  const columns: Column[] = [];
-  if (keys) columns.push(keys);
+  const columns: Column[] = keys;
   const pending: { fold: Extract<GroupFold, { kind: "numeric" }>; col: NumericColumn }[] = [];
   for (const fold of folds) {
     if (fold.kind === "integer") columns.push({ kind: "integer", values: fold.values, payload: 0 });
