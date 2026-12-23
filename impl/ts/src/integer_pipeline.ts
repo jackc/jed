@@ -169,30 +169,25 @@ export function integerComparison(expr: RExpr) {
   const k = Number(expr.rhs.value);
   if (!Number.isSafeInteger(k)) return null;
   const op = expr.op;
-  // The NULL sentinel sorts above every eligible constant.
-  let test: (x: number) => boolean;
-  switch (op) {
-    case "eq":
-      test = (x) => x === k;
-      break;
-    case "ne":
-      test = (x) => x !== NULL_INTEGER && x !== k;
-      break;
-    case "lt":
-      test = (x) => x < k;
-      break;
-    case "le":
-      test = (x) => x <= k;
-      break;
-    case "gt":
-      test = (x) => x !== NULL_INTEGER && x > k;
-      break;
-    case "ge":
-      test = (x) => x !== NULL_INTEGER && x >= k;
-      break;
-    default:
-      return null;
-  }
+  const test = (x: number) => {
+    if (x === NULL_INTEGER) return false;
+    switch (op) {
+      case "eq":
+        return x === k;
+      case "ne":
+        return x !== k;
+      case "lt":
+        return x < k;
+      case "le":
+        return x <= k;
+      case "gt":
+        return x > k;
+      case "ge":
+        return x >= k;
+      default:
+        throw new Error("unexpected comparison");
+    }
+  };
   return { lhs: expr.lhs, cost: operatorCost(op), test };
 }
 
