@@ -5456,7 +5456,7 @@ All three cores now include decimal keys in the [grouped scan and
 inline pipeline schedule](memory.md#54-lanes). This removes input and
 computed-key spools for eligible plans, changing their memory peaks.
 The ordinary columnar fold uses canonical numeric equality for variable
-scales, tuples and expressions outside the native program.
+scales and expressions outside the native program.
 
 For a single fixed decimal grouping expression, the bound slot gives
 every row the same display scale. Group by the full signed coefficient
@@ -5474,3 +5474,22 @@ only on group creation. Retain nullable coefficients in creation order,
 alongside the aggregate columns, so HAVING, ordering and output can reuse
 the same scale. Preserve ordinary replay for a width miss, a potential
 limit crossing or spill.
+
+### Multiple grouping columns in Rust and TypeScript
+
+Bind each key position in grouping order, including computed expressions
+after filtering. The [tuple rules](memory.md#54-lanes) apply independently
+to each position. Integer slots retain their exact values, decimal slots
+have a fixed scale per position, and text compares by UTF-8 content.
+A missing value only equals a missing value in the same position. Key
+boundaries are structural, so no separator or display formatting can
+change equality.
+
+Probe directly from the bound slots. A new tuple owns one position in
+each key column and in each aggregate state column. Preserve insertion
+order and transfer key columns to finalization before HAVING and ordering.
+Count each component's payload on every probe and retain it once per
+new tuple. Keep the [inline](cost.md#group-by-across-one-inline-relation)
+and materialized schedules separate. The latter also accounts for every
+key in the first-occurrence spool. A failed typed attempt replays through
+the ordinary evaluator with the original reservations and meter.

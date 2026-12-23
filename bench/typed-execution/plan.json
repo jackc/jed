@@ -106,6 +106,20 @@
      "sql": "WITH a AS NOT MATERIALIZED (SELECT id,price*v AS x FROM readings ORDER BY id LIMIT 50000) SELECT x,min(id),count(*) FROM a GROUP BY x ORDER BY 1 LIMIT 10"},
     {"name": "decimal_key_shift", "rows": 10,
      "sql": "SELECT x+0.125,min(id),count(*) FROM (SELECT id,price*v AS x FROM readings ORDER BY id LIMIT 50000) d GROUP BY x+0.125 ORDER BY 1 LIMIT 10"},
+    {"name": "tuple_integer", "rows": 10,
+     "sql": "SELECT id%16,q,count(*),sum(p),min(p),max(p) FROM t GROUP BY id%16,q ORDER BY 1,2 LIMIT 10"},
+    {"name": "tuple_mixed", "rows": 10,
+     "sql": "SELECT k%4,price,count(*),min(v) FROM readings GROUP BY k%4,price ORDER BY count(*) DESC,1,2 LIMIT 10"},
+    {"name": "tuple_wide", "rows": 10,
+     "sql": "SELECT w,n,k,count(*),max(u) FROM amounts GROUP BY w,n,k ORDER BY 1,2,3 LIMIT 10"},
+    {"name": "tuple_product", "rows": 10,
+     "sql": "SELECT price*v,k%3,count(*),sum(price*v) FROM readings GROUP BY price*v,k%3 ORDER BY 1,2 LIMIT 10"},
+    {"name": "tuple_inline", "rows": 10,
+     "sql": "WITH a AS NOT MATERIALIZED (SELECT k%3 AS b,price*v AS p FROM readings ORDER BY id LIMIT 50000) SELECT b,p+0.125,count(*),min(p) FROM a GROUP BY b,p+0.125 ORDER BY 1,2 LIMIT 10"},
+    {"name": "tuple_text", "rows": 10,
+     "sql": "SELECT status,k,count(*),sum(v) FROM shipments GROUP BY status,k ORDER BY 1,2 LIMIT 10"},
+    {"name": "tuple_owned", "rows": 10,
+     "sql": "WITH a AS MATERIALIZED (SELECT id%16 AS b,q,p FROM t) SELECT b,q,count(*),sum(p),min(p),max(p) FROM a GROUP BY b,q ORDER BY 1,2 LIMIT 10"},
     {"name": "groups_integer", "rows": 10,
      "sql": "SELECT id%32769,count(*),count(p),sum(p),min(p),max(p) FROM t GROUP BY id%32769 ORDER BY 1 LIMIT 10"},
     {"name": "groups_few", "rows": 10,
@@ -133,5 +147,5 @@
     {"name": "reuse_owned", "rows": 1, "warmup": 12, "iterations": 21,
      "sql": "WITH d AS MATERIALIZED (SELECT p*p AS z FROM t WHERE p>0) SELECT count(*),sum(z) FROM d"}
   ],
-  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"], ["control_totals_expr", "control_totals_pipeline"], ["decimal_repeated", "decimal_aliases"], ["key_group", "column_group"], ["key_project", "column_project"], ["reuse_key", "reuse_column"], ["reuse_inline", "reuse_owned"]]
+  "equivalent": [["tuple_integer", "tuple_owned"], ["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"], ["control_totals_expr", "control_totals_pipeline"], ["decimal_repeated", "decimal_aliases"], ["key_group", "column_group"], ["key_project", "column_project"], ["reuse_key", "reuse_column"], ["reuse_inline", "reuse_owned"]]
 }

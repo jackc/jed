@@ -117,7 +117,8 @@ compare decimal filters and projections alongside integer and text windows
 and sixteen decimal aggregates, including six MIN and MAX workloads and
 five decimal grouping workloads.
 In that subset `--aggregates-first` moves those aggregates to the front.
-Use the full plan for traces.
+Use `--group-keys` for seven composite keys and four single-key
+controls. Use the full plan for traces.
 
 The Go setup worker creates one file from five existing 100,000-row
 corpus fixtures and the 10,000-row `amounts` fixture for 16-byte decimal

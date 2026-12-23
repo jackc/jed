@@ -74,14 +74,19 @@ end
 $stdout.sync = true
 terminal_only = ARGV.delete("--terminal-only")
 decimal_only = ARGV.delete("--decimal-only")
+group_keys = ARGV.delete("--group-keys")
+subsets = [terminal_only, decimal_only, group_keys].compact.size
 aggregates_first = ARGV.delete("--aggregates-first")
 tracing = ARGV.first == "--trace" && ARGV.size <= 2
 smoke = tracing || ARGV == ["--check"]
-abort "usage: mise run bench:typed-executor [--terminal-only | --decimal-only] [--aggregates-first] [--check | --trace [timing-dir]]" if (terminal_only && decimal_only) || !(smoke || ARGV.empty?)
+abort "usage: mise run bench:typed-executor [--terminal-only | --decimal-only | --group-keys] [--aggregates-first] [--check | --trace [timing-dir]]" if subsets > 1 || !(smoke || ARGV.empty?)
 plan = JSON.parse(File.read("bench/typed-execution/plan.json"))
 setup, cases = workloads(plan)
-abort "trace requires the full plan" if tracing && (terminal_only || decimal_only)
-if decimal_only
+abort "trace requires the full plan" if tracing && subsets.positive?
+if group_keys
+  cases = cases.slice("groups_few", "groups_integer", "decimal_key_price", "decimal_key_product",
+                      *cases.keys.grep(/^tuple_/))
+elsif decimal_only
   cases = cases.slice("window_offset", "window_text_filter", *cases.keys.grep(/^window_decimal/),
                       "decimal_filter_group", "decimal_alias_group", "decimal_few", "decimal_repeated", "decimal_aliases",
                       *cases.keys.grep(/^decimal_(extrema|key)_/))
@@ -128,7 +133,7 @@ Dir.mktmpdir("typed-", File.expand_path(".dev")) do |tmp|
   abort "fixture changed" unless digest == Digest::SHA256.file(db)
 end
 plan.fetch("equivalent").each do |names|
-  next if (terminal_only || decimal_only) && names.none? { |name| cases.key?(name) }
+  next if subsets.positive? && names.none? { |name| cases.key?(name) }
   abort "different results for #{names}" unless names.map { |name| checks.fetch(name)[:checksum] }.uniq.one?
 end
 puts "Verified #{cases.size} cases on #{samples.keys.join(', ')}"
