@@ -13,12 +13,19 @@ type Corpus struct {
 	Bench         []Bench `toml:"bench"`
 }
 
+// Step binds a subset of the iteration's parameters to a prepared statement.
+type Step struct {
+	SQL   string `toml:"sql"`
+	Args  []int  `toml:"args"`
+	Query bool   `toml:"query"`
+}
+
 // Bench is one benchmark definition.
 type Bench struct {
 	Name              string              `toml:"name"`
 	Description       string              `toml:"description"`
 	Dataset           string              `toml:"dataset"`
-	Kind              string              `toml:"kind"` // query | write_rollback | write_durable | concurrent_read | cold_open
+	Kind              string              `toml:"kind"` // query | transaction | write_rollback | write_durable | concurrent_read | cold_open
 	SQL               string              `toml:"sql"`
 	Warmup            int                 `toml:"warmup"`
 	Iterations        int                 `toml:"iterations"`
@@ -33,6 +40,9 @@ type Bench struct {
 	SetupSQL          []string            `toml:"setup_sql"`            // write kinds: run once before warmup
 	SQLOverride       map[string]string   `toml:"sql_override"`
 	SetupSQLOverride  map[string][]string `toml:"setup_sql_override"`
+	Step              []Step              `toml:"step"`
+	ObserverSQL       string              `toml:"observer_sql"`
+	VerifySQL         string              `toml:"verify_sql"`
 	Param             []Param             `toml:"param"`
 }
 
@@ -108,6 +118,17 @@ func LoadCorpus(corpusDir string) (*Corpus, error) {
 	for i := range c.Bench {
 		b := &c.Bench[i]
 		switch b.Kind {
+		case "transaction":
+			if b.Dataset != "scratch" || len(b.Step) == 0 || b.VerifySQL == "" {
+				return nil, fmt.Errorf("bench %q: transaction requires scratch, steps and verify_sql", b.Name)
+			}
+			for _, step := range b.Step {
+				for _, index := range step.Args {
+					if index < 1 || index > len(b.Param) {
+						return nil, fmt.Errorf("bench %q: invalid parameter %d", b.Name, index)
+					}
+				}
+			}
 		case "query", "write_rollback", "write_durable", "concurrent_read", "cold_open":
 		default:
 			return nil, fmt.Errorf("bench %q: unknown kind %q", b.Name, b.Kind)

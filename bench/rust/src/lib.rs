@@ -121,7 +121,16 @@ pub struct Param {
     pub elem_max: i64,
 }
 
+pub struct Step {
+    sql: String,
+    args: Vec<usize>,
+    query: bool,
+}
+
 pub struct Bench {
+    pub steps: Vec<Step>,
+    pub verify_sql: String,
+    pub observer_sql: String,
     pub name: String,
     pub dataset: String,
     pub kind: String,
@@ -244,7 +253,33 @@ pub fn load_corpus(corpus_dir: &str) -> BoxResult<Vec<Bench>> {
                 })
                 .unwrap_or_default()
         };
+        let mut steps = Vec::new();
+        if let Some(list) = t.get("step").and_then(|v| v.as_array()) {
+            for entry in list {
+                let step = entry.as_table().ok_or("invalid step")?;
+                let mut args = Vec::new();
+                for arg in step
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .ok_or("missing step args")?
+                {
+                    let index = arg.as_integer().ok_or("invalid step arg")?;
+                    if index < 1 || index > params.len() as i64 {
+                        return Err("step arg out of range".into());
+                    }
+                    args.push(index as usize - 1);
+                }
+                steps.push(Step {
+                    sql: str_field(step, "sql"),
+                    args,
+                    query: step.get("query").and_then(|v| v.as_bool()).unwrap_or(false),
+                });
+            }
+        }
         benches.push(Bench {
+            steps,
+            verify_sql: str_field(t, "verify_sql"),
+            observer_sql: str_field(t, "observer_sql"),
             name: str_field(t, "name"),
             dataset: str_field(t, "dataset"),
             kind: str_field(t, "kind"),
@@ -335,6 +370,7 @@ pub fn stale_err(dataset: &str, engine: &str) -> Box<dyn Error> {
 
 // --- param stream (benchmarks.md §3: one stream across warmup + measured) ---
 
+#[derive(Clone)]
 pub enum Arg {
     Int(i64),
     Text(String),
@@ -393,14 +429,19 @@ impl ParamStream {
 
 /// One open handle onto one dataset's database. `prepare` takes the corpus's $N SQL as
 /// authored (a driver that needs ?N rewrites it itself) and stores the statement
-/// internally — the runner uses one bench statement at a time, which sidesteps
-/// statement-borrows-connection lifetimes (rusqlite re-prepares via its statement cache).
+/// internally in consecutive slots starting at zero. rusqlite re-prepares via its cache.
 pub trait Engine {
     fn exec(&mut self, sql: &str) -> BoxResult<()>;
     fn prepare(&mut self, sql: &str) -> BoxResult<()>;
-    fn query_prepared(&mut self, args: &[Arg], sum: Option<&mut Checksum>) -> BoxResult<usize>;
-    fn exec_prepared(&mut self, args: &[Arg]) -> BoxResult<()>;
+    fn query_prepared(
+        &mut self,
+        slot: usize,
+        args: &[Arg],
+        sum: Option<&mut Checksum>,
+    ) -> BoxResult<usize>;
+    fn exec_prepared(&mut self, slot: usize, args: &[Arg]) -> BoxResult<()>;
     fn query_int(&mut self, sql: &str) -> BoxResult<i64>;
+    fn observe_int(&self, sql: &str) -> BoxResult<i64>;
     fn stored_fingerprint(&mut self) -> BoxResult<String>;
 
     /// Whether this driver registered the bench host functions (`bench_mix_row` /
@@ -610,7 +651,9 @@ fn run_one(
     }
     // A scratch write table is built by setup_sql, so its expected post-run count starts from the
     // count observed now rather than a dataset spec row count (benchmarks.md §8).
-    let scratch_rows = if b.kind != "query" && b.dataset == "scratch" {
+    let scratch_rows = if matches!(b.kind.as_str(), "write_durable" | "write_rollback")
+        && b.dataset == "scratch"
+    {
         eng.query_int(&format!("SELECT count(*) FROM {}", write_table(&b.sql)))?
     } else {
         0
@@ -634,7 +677,16 @@ fn run_one(
         return Ok(None);
     }
 
-    eng.prepare(b.sql_for(cfg.engine))?;
+    if b.kind == "transaction" {
+        if b.dataset != "scratch" || b.steps.is_empty() || b.verify_sql.is_empty() {
+            return Err("transaction requires scratch, steps and verify_sql".into());
+        }
+        for step in &b.steps {
+            eng.prepare(&step.sql)?;
+        }
+    } else {
+        eng.prepare(b.sql_for(cfg.engine))?;
+    }
 
     let started_at = utc_now_rfc3339();
     let mut stream = ParamStream::new(b);
@@ -645,10 +697,43 @@ fn run_one(
     for i in 0..(b.warmup + b.iterations) {
         let measured = i >= b.warmup;
         match b.kind.as_str() {
+            "transaction" => {
+                let params = stream.next_args();
+                let start = Instant::now();
+                eng.exec("BEGIN")?;
+                let mut n = 0;
+                for (slot, step) in b.steps.iter().enumerate() {
+                    let args: Vec<_> = step.args.iter().map(|&j| params[j].clone()).collect();
+                    if step.query {
+                        n += eng.query_prepared(
+                            slot,
+                            &args,
+                            if measured { Some(&mut sum) } else { None },
+                        )?;
+                    } else {
+                        eng.exec_prepared(slot, &args)?;
+                    }
+                }
+                if !b.observer_sql.is_empty() {
+                    let seen = eng.observe_int(&b.observer_sql)?;
+                    if seen != i as i64 {
+                        return Err(format!("observer got {seen}, expected {i}").into());
+                    }
+                }
+                eng.exec("COMMIT")?;
+                if measured {
+                    elapsed.push(start.elapsed().as_nanos() as i64);
+                    rows_total += n as i64;
+                }
+                if n != b.expect_rows_per_iter.unwrap_or(0) {
+                    return Err(format!("transaction returned {n} rows").into());
+                }
+            }
             "query" => {
                 let args = stream.next_args();
                 let start = Instant::now();
-                let n = eng.query_prepared(&args, if measured { Some(&mut sum) } else { None })?;
+                let n =
+                    eng.query_prepared(0, &args, if measured { Some(&mut sum) } else { None })?;
                 let d = start.elapsed().as_nanos() as i64;
                 if measured {
                     elapsed.push(d);
@@ -665,7 +750,7 @@ fn run_one(
                 eng.exec("BEGIN")?;
                 for _ in 0..b.batch {
                     let args = stream.next_args();
-                    eng.exec_prepared(&args)?;
+                    eng.exec_prepared(0, &args)?;
                 }
                 eng.exec("ROLLBACK")?;
                 if measured {
@@ -678,7 +763,7 @@ fn run_one(
                 eng.exec("BEGIN")?;
                 for _ in 0..b.batch {
                     let args = stream.next_args();
-                    eng.exec_prepared(&args)?;
+                    eng.exec_prepared(0, &args)?;
                 }
                 eng.exec("COMMIT")?;
                 if measured {
@@ -688,7 +773,7 @@ fn run_one(
             "write_durable" => {
                 let args = stream.next_args();
                 let start = Instant::now();
-                eng.exec_prepared(&args)?;
+                eng.exec_prepared(0, &args)?;
                 if measured {
                     elapsed.push(start.elapsed().as_nanos() as i64);
                 }
@@ -698,7 +783,11 @@ fn run_one(
     }
 
     // Write kinds: the checksum is the post-run sanity count(*) (benchmarks.md §6).
-    if b.kind != "query" {
+    if b.kind == "transaction" {
+        if eng.query_int(&b.verify_sql)? != 1 {
+            return Err("transaction verification failed".into());
+        }
+    } else if b.kind != "query" {
         let table = write_table(&b.sql);
         let n = eng.query_int(&format!("SELECT count(*) FROM {table}"))?;
         let expect = match b.kind.as_str() {
@@ -755,7 +844,7 @@ fn run_cold_open(cfg: &Config, b: &Bench, data_dir: &str, want: &str) -> BoxResu
         let start = Instant::now();
         let mut eng = (cfg.open)(data_dir, &b.dataset)?;
         eng.prepare(sql)?;
-        let n = eng.query_prepared(&args, if measured { Some(&mut sum) } else { None })?;
+        let n = eng.query_prepared(0, &args, if measured { Some(&mut sum) } else { None })?;
         let d = start.elapsed().as_nanos() as i64;
         drop(eng);
         if measured {

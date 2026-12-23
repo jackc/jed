@@ -50,7 +50,7 @@ fn open_scratch(data_dir: &str, synchronous: Synchronous) -> BoxResult<Box<dyn E
     Ok(Box::new(JedEngine {
         db,
         sess,
-        stmt: None,
+        stmts: Vec::new(),
         data_dir: data_dir.to_string(),
         dataset: "scratch".to_string(),
         scratch: Some(dir),
@@ -63,7 +63,7 @@ struct JedEngine {
     // path a second time in-process is deliberately rejected by the public API.
     db: Database,
     sess: Session,
-    stmt: Option<PreparedStatement>,
+    stmts: Vec<PreparedStatement>,
     data_dir: String,
     dataset: String,
     scratch: Option<String>, // temp dir holding the scratch file, removed on Drop
@@ -93,7 +93,7 @@ fn open_with(data_dir: &str, dataset: &str, cache_bytes: usize) -> BoxResult<Box
     Ok(Box::new(JedEngine {
         db,
         sess,
-        stmt: None,
+        stmts: Vec::new(),
         data_dir: data_dir.to_string(),
         dataset: dataset.to_string(),
         scratch: None,
@@ -272,13 +272,19 @@ impl Engine for JedEngine {
     }
 
     fn prepare(&mut self, sql: &str) -> BoxResult<()> {
-        self.stmt = Some(self.sess.prepare(sql).map_err(|e| e.to_string())?);
+        self.stmts
+            .push(self.sess.prepare(sql).map_err(|e| e.to_string())?);
         Ok(())
     }
 
-    fn query_prepared(&mut self, args: &[Arg], sum: Option<&mut Checksum>) -> BoxResult<usize> {
+    fn query_prepared(
+        &mut self,
+        slot: usize,
+        args: &[Arg],
+        sum: Option<&mut Checksum>,
+    ) -> BoxResult<usize> {
         let params = bind_args(args);
-        let stmt = self.stmt.as_ref().expect("prepare first");
+        let stmt = &self.stmts[slot];
         let rows = self
             .sess
             .query_prepared(stmt, &params)
@@ -315,13 +321,27 @@ impl Engine for JedEngine {
         Ok(n)
     }
 
-    fn exec_prepared(&mut self, args: &[Arg]) -> BoxResult<()> {
+    fn exec_prepared(&mut self, slot: usize, args: &[Arg]) -> BoxResult<()> {
         let params = bind_args(args);
-        let stmt = self.stmt.as_ref().expect("prepare first");
+        let stmt = &self.stmts[slot];
         self.sess
             .execute_prepared(stmt, &params)
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    fn observe_int(&self, sql: &str) -> BoxResult<i64> {
+        let mut reader = self.db.session(SessionOptions::default());
+        let mut rows = reader.query(sql, &[]).map_err(|e| e.to_string())?;
+        match rows
+            .next()
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .and_then(|r| r.into_iter().next())
+        {
+            Some(Value::Int(n)) => Ok(n),
+            other => Err(format!("invalid observer result {other:?}").into()),
+        }
     }
 
     fn query_int(&mut self, sql: &str) -> BoxResult<i64> {

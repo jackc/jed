@@ -68,17 +68,17 @@ func run() error {
 
 	for _, ds := range datasets.Dataset {
 		if engine == "all" || engine == "jed" {
-			if err := setupJed(dataDir, &ds, fingerprint, force); err != nil {
+			if err := setupJed(corpusDir, dataDir, &ds, fingerprint, force); err != nil {
 				return fmt.Errorf("jed/%s: %w", ds.Name, err)
 			}
 		}
 		if engine == "all" || engine == "sqlite" {
-			if err := setupSQLite(dataDir, &ds, fingerprint, force); err != nil {
+			if err := setupSQLite(corpusDir, dataDir, &ds, fingerprint, force); err != nil {
 				return fmt.Errorf("sqlite/%s: %w", ds.Name, err)
 			}
 		}
 		if engine == "all" || engine == "pg" {
-			if err := setupPG(&ds, fingerprint, force); err != nil {
+			if err := setupPG(corpusDir, &ds, fingerprint, force); err != nil {
 				return fmt.Errorf("pg/%s: %w", ds.Name, err)
 			}
 		}
@@ -96,7 +96,7 @@ func load(what string) { fmt.Fprintf(os.Stderr, "%s: generating...\n", what) }
 
 // --- jed ---
 
-func setupJed(dataDir string, ds *bench.Dataset, fingerprint string, force bool) error {
+func setupJed(corpusDir, dataDir string, ds *bench.Dataset, fingerprint string, force bool) error {
 	path := filepath.Join(dataDir, ds.Name+".jed")
 	if !force && bench.ReadSidecar(dataDir, ds.Name, "jed") == fingerprint && jedFileReadable(path) {
 		skip("jed/" + ds.Name)
@@ -110,10 +110,14 @@ func setupJed(dataDir string, ds *bench.Dataset, fingerprint string, force bool)
 	if err != nil {
 		return err
 	}
+	defer db.Close()
+	session, err := db.Session(jed.SessionOptions{})
+	if err != nil {
+		return err
+	}
+	defer session.Close()
 	exec := func(sql string) error {
-		// The ergonomic Exec drains-and-discards the (row-less) cursor for us — like db.QueryValues+Close
-		// before it, it mints a fresh autocommit session per call, so the loop's semantics are unchanged.
-		_, err := db.Exec(context.Background(), sql)
+		_, err := session.Exec(context.Background(), sql)
 		return err
 	}
 	for _, t := range ds.Table {
@@ -124,11 +128,16 @@ func setupJed(dataDir string, ds *bench.Dataset, fingerprint string, force bool)
 		if err := exec(ddl[0]); err != nil { // CREATE TABLE
 			return err
 		}
-		// All rows in one explicit block — one staging set, one durable commit.
+		// Keep BEGIN, inserts and COMMIT on one session. Bound staging for external data.
+		staged := 0
 		if err := exec("BEGIN"); err != nil {
 			return err
 		}
-		stream := bench.NewRowStream(&t)
+		stream, closeInput, err := openRows(corpusDir, &t)
+		if err != nil {
+			return err
+		}
+		defer closeInput()
 		// A statement takes up to 500 rows, and is cut early once it passes 512 KiB so long text
 		// rows (the text dataset) stay under jed's 1 MiB statement limit (54000).
 		const batch = 500
@@ -139,8 +148,10 @@ func setupJed(dataDir string, ds *bench.Dataset, fingerprint string, force bool)
 			sb.Reset()
 			n := 0
 			for n < batch && sb.Len() < maxStmtBytes {
-				row := stream.Next()
-				if row == nil {
+				if !stream.Next() {
+					if err := stream.Err(); err != nil {
+						return err
+					}
 					done = true
 					break
 				}
@@ -149,12 +160,26 @@ func setupJed(dataDir string, ds *bench.Dataset, fingerprint string, force bool)
 				} else {
 					sb.WriteString(", ")
 				}
+				row, err := stream.Values()
+				if err != nil {
+					return err
+				}
 				writeLiteralRow(&sb, row)
 				n++
 			}
 			if n == 0 {
 				break
 			}
+			if t.InputSHA256 != "" && staged >= 10000 {
+				if err := exec("COMMIT"); err != nil {
+					return err
+				}
+				if err := exec("BEGIN"); err != nil {
+					return err
+				}
+				staged = 0
+			}
+			staged += n
 			if err := exec(sb.String()); err != nil {
 				return err
 			}
@@ -162,7 +187,7 @@ func setupJed(dataDir string, ds *bench.Dataset, fingerprint string, force bool)
 		if err := exec("COMMIT"); err != nil {
 			return err
 		}
-		for _, ddlStmt := range ddl[1:] { // CREATE INDEX (autocommit)
+		for _, ddlStmt := range ddl[1:] { // indexes and optional ANALYZE
 			if err := exec(ddlStmt); err != nil {
 				return err
 			}
@@ -184,9 +209,8 @@ func jedFileReadable(path string) bool {
 	return true
 }
 
-// writeLiteralRow renders one generated row as a SQL VALUES tuple. Generated text is
-// pure a-z (benchmarks.md §4), so no quoting subtleties exist. An []int64 renders as the
-// array text literal '{1,2,3}' (empty '{}'), which jed coerces to the column's array type.
+// writeLiteralRow renders a SQL VALUES tuple. Imported text may include quotes.
+// An []int64 renders as the array text literal '{1,2,3}' (empty '{}'), which jed coerces to the column's array type.
 func writeLiteralRow(sb *strings.Builder, row []any) {
 	sb.WriteByte('(')
 	for i, v := range row {
@@ -194,11 +218,13 @@ func writeLiteralRow(sb *strings.Builder, row []any) {
 			sb.WriteString(", ")
 		}
 		switch x := v.(type) {
+		case nil:
+			sb.WriteString("NULL")
 		case int64:
 			sb.WriteString(strconv.FormatInt(x, 10))
 		case string:
 			sb.WriteByte('\'')
-			sb.WriteString(x)
+			sb.WriteString(strings.ReplaceAll(x, "'", "''"))
 			sb.WriteByte('\'')
 		case []int64:
 			sb.WriteString("'{")
@@ -218,7 +244,7 @@ func writeLiteralRow(sb *strings.Builder, row []any) {
 
 // --- SQLite ---
 
-func setupSQLite(dataDir string, ds *bench.Dataset, fingerprint string, force bool) error {
+func setupSQLite(corpusDir, dataDir string, ds *bench.Dataset, fingerprint string, force bool) error {
 	anyApplies := false
 	for i := range ds.Table {
 		if ds.Table[i].AppliesTo("sqlite") {
@@ -274,11 +300,22 @@ func setupSQLite(dataDir string, ds *bench.Dataset, fingerprint string, force bo
 		if err != nil {
 			return err
 		}
-		stream := bench.NewRowStream(&t)
-		for row := stream.Next(); row != nil; row = stream.Next() {
+		stream, closeInput, err := openRows(corpusDir, &t)
+		if err != nil {
+			return err
+		}
+		defer closeInput()
+		for stream.Next() {
+			row, err := stream.Values()
+			if err != nil {
+				return err
+			}
 			if _, err := ins.Exec(row...); err != nil {
 				return err
 			}
+		}
+		if err := stream.Err(); err != nil {
+			return err
 		}
 		if err := tx.Commit(); err != nil {
 			return err
@@ -297,7 +334,7 @@ func setupSQLite(dataDir string, ds *bench.Dataset, fingerprint string, force bo
 
 // --- PostgreSQL ---
 
-func setupPG(ds *bench.Dataset, fingerprint string, force bool) error {
+func setupPG(corpusDir string, ds *bench.Dataset, fingerprint string, force bool) error {
 	ctx := context.Background()
 	dbName := "jed_bench_" + ds.Name
 
@@ -338,7 +375,12 @@ func setupPG(ds *bench.Dataset, fingerprint string, force bool) error {
 		for i, c := range t.Column {
 			cols[i] = c.Name
 		}
-		if _, err := conn.CopyFrom(ctx, pgx.Identifier{t.Name}, cols, &copySource{stream: bench.NewRowStream(&t)}); err != nil {
+		stream, closeInput, err := openRows(corpusDir, &t)
+		if err != nil {
+			return err
+		}
+		defer closeInput()
+		if _, err := conn.CopyFrom(ctx, pgx.Identifier{t.Name}, cols, stream); err != nil {
 			return err
 		}
 		for _, ddlStmt := range ddl[1:] {

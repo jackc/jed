@@ -343,6 +343,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [ ] **Rust and TypeScript SQL fuzzers** — pending a CLAUDE.md §14 dependency approval (cargo-fuzz /
   libFuzzer for Rust, a coverage-guided JS fuzzer for TS). Until then, Go-found crashes reach the
   other cores through corpus entries. _(size: S once approved)_
+- [x] **Opt-in pgbench and NYC Taxi comparisons** — [workloads](spec/design/benchmarks.md#14-opt-in-application-workloads).
+- [x] **Application benchmarks** ([design](spec/design/benchmarks.md#141-application-regression-checks)) — generated issue tracker, multiway join planning and equivalent CTE reports.
 - [ ] **Benchmark coverage** (standing) — add a lane with each performance-relevant feature
   ([benchmarks.md](spec/design/benchmarks.md)).
 - [ ] **Go pool eviction under concurrent readers** — with a 4 MiB pool, four Go readers run 50%

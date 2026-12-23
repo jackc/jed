@@ -217,3 +217,127 @@ use of a key between a short-circuited predicate and the grouping key.
 `reuse_inline` and `reuse_owned` square a filtered operand in an inline
 projection and a materialized CTE. The trace checks physical reads
 separately from statement cost and peak charged memory.
+
+## Application workloads
+
+These optional comparisons are separate from `bench:run` and CI. Start
+`mise run dev` in this checkout. In a second terminal run one task at a
+time, with no other work competing for the machine.
+
+```sh
+mise run bench:workloads:test                  # harness tests and offline fixture comparison
+mise run bench:workloads                       # just the fixture comparison
+mise run bench:workloads:status                # show and verify cached inputs
+mise run bench:workloads:fetch taxi --scale small
+mise run bench:workloads all --scale small     # all three suites
+mise run bench:workloads bank
+mise run bench:workloads issues
+mise run bench:workloads taxi --scale small --no-indexes
+```
+
+Use the test task before committing harness changes. The 49 smoke cases
+check [pinned PostgreSQL answers](workloads/workloads.toml) on all nine
+native drivers. They exercise the same loaders as the full runs. Only
+`bench:workloads:fetch` downloads benchmark data. Building the drivers
+may install existing project dependencies.
+
+For a performance-sensitive change, run the same suite and scale on the
+baseline and candidate revisions. Use the printed result directories as
+arguments to `mise run bench:workloads:compare <candidate> <baseline>`.
+This checks that SQL, parameters, input fingerprints, driver coverage
+and answers match before emitting the usual `bench:diff` JSONL. Review
+repeated measurements on the same machine. Timings are not pass criteria.
+
+| Scale | Bank accounts | Yellow taxi trips | Issues | Comments |
+|---|---:|---:|---:|---:|
+| smoke | 1,000 | 8 synthetic | 300 | 3,000 |
+| small | 1,000 | 10,000 | 1,000 | 10,000 |
+| medium | 100,000 | 3,066,726 | 10,000 | 100,000 |
+| large | 1,000,000 | 38,310,226 | 100,000 | 1,000,000 |
+| xl | — | — | 1,000,000 | 10,000,000 |
+
+The default suite is smoke. Named suites and `all` default to medium.
+Use `--scale xl` only with `issues`. The fetch task defaults to small.
+Large downloads, generation and database setup can take considerable
+time and disk space. Allow room for the CSVs, three databases, indexes
+and journals. Run `bench:workloads:status` before fetching.
+
+### Banking
+
+The [bank workload](workloads/workloads.toml) adapts PostgreSQL's
+[pgbench transactions](https://www.postgresql.org/docs/current/pgbench.html)
+to compact tables and a deterministic history sequence. Each driver gets
+fresh tables for each case, 20 warmups, 5,000 prepared balance reads or
+200 durable transactions. Simple transactions update an account, read its
+balance and insert history. Full transactions also update the teller and
+branch. Check history counts and balance invariants after timing.
+
+### NYC yellow taxis
+
+Fetch the desired scale explicitly, for example
+`mise run bench:workloads:fetch taxi --scale medium`. This caches the
+[2023 NYC Open Data CSV](https://data.cityofnewyork.us/Transportation/2023-Yellow-Taxi-Trip-Data/4b4i-vvec)
+and [TLC zone lookup](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page)
+under ignored `bench/data/workloads/nyc-2023/<scale>/`. Small uses the first
+10,000 trips ordered by Socrata row ID, medium uses January pickup times,
+and large uses the full dataset. These subsets are not random samples.
+All scales verify row counts. Small and the lookup also check pinned
+SHA-256 values. The two larger extracts record hashes at fetch time.
+Reusing the cache verifies those hashes. Keep source files, databases and
+run directories out of Git. Only synthetic fixtures belong in
+[fixtures](workloads/fixtures/).
+
+The loader keeps the 19 trip fields and adds a file-order key and
+elapsed wall-clock seconds. Amounts and distances are integer hundredths.
+The [25 queries](workloads/taxi.toml) cover range scans, high-cardinality
+route groups, top destinations, borough joins, window functions, correlated
+maxima, conditional sums and data quality. To inspect index effects, run
+the same inputs twice with and without `--no-indexes`. Review the two
+plans separately since differing index definitions change the fingerprint.
+
+### Issue tracker
+
+The [generator](workloads/issues/generator.rb) streams 13 related tables
+from a [fixed seed and reference date](workloads/issues/distributions.toml).
+Each organization has four teams, ten projects and forty people. Two
+projects receive 80% of issues and four people post 70% of replies.
+Threads range from zero to 490 comments. Older tickets close more often,
+critical tickets attract more comments, and bodies include Markdown,
+Unicode and traces. The distributions are synthetic. Generation and
+normalization are cached by source and settings under `bench/data/workloads/`.
+
+The [read cases](workloads/issues/queries.toml) measure opening the
+dashboard, pagination, detail, search and statistics, then analytical
+reports. Compare `issues_team_cte` and `issues_team_flat` for repeated
+eight-table planning. Compare their `issues_first_*` counterparts for
+first execution. The paired answers must agree. `issues_triage` keeps
+redundant join edges and `issues_release` joins ten relations.
+`issues_handoffs` and `issues_ownership` test six-table CTEs with a
+bidirectional filter and a two-column membership join, respectively. Preserve
+these shapes when changing the generator.
+
+[Writes](workloads/issues/write.toml) use independent scratch tables seeded
+with 100 issues. Measure 50 durable creates or comments after one warmup
+and a 10,000-issue import in one transaction. A second session reads
+committed counts during a pending comment. This tests visibility and
+latency under a fixed interleaving.
+
+### Interpreting results
+
+Go, Rust and TypeScript each run Jed, PostgreSQL and SQLite serially.
+Timings include driver calls and local PostgreSQL socket round trips.
+SQLite uses DELETE journaling and FULL synchronization. Setup, indexing,
+ANALYZE and plain EXPLAIN are outside timing. Report queries normally
+use one warmup and three measurements. The five tracker application reads
+use 20 measurements. First-execution cases have no warmup.
+
+Results live in `bench/results/workloads-*/`. Open `report.html` for
+SQL, timings and links to plans collected via Go. See `run.json` for the
+revision and settings, `datasets.toml` for input hashes and `benchmarks.toml`
+for exact cases. Inspect `outcomes.json` and driver logs on failures.
+A non-smoke taxi or tracker run isolates each case in its own process.
+`WORKLOAD_TIMEOUT` defaults to 60 seconds per isolated driver process,
+including startup, warmup and all iterations. Increase it for larger
+inputs. Smoke and standalone banking group cases per driver with at
+least 300 seconds per group. Incomplete comparisons fail.
+See [the design](../spec/design/benchmarks.md#14-opt-in-application-workloads).

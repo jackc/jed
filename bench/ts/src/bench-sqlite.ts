@@ -19,8 +19,7 @@ import {
 
 class SqliteEngine implements Engine {
   private readonly db: DatabaseSync;
-  private stmt: StatementSync | null = null;
-  private cols: string[] = [];
+  private stmts: StatementSync[] = [];
   private readonly dataDir: string;
   private readonly dataset: string;
   private readonly scratch: string | null;
@@ -37,17 +36,17 @@ class SqliteEngine implements Engine {
   }
 
   async prepare(sql: string): Promise<void> {
-    this.stmt = this.db.prepare(rewritePlaceholders(sql));
-    this.stmt.setReadBigInts(true);
-    this.cols = this.stmt.columns().map((c) => c.column ?? c.name);
+    const stmt = this.db.prepare(rewritePlaceholders(sql));
+    stmt.setReadBigInts(true);
+    this.stmts.push(stmt);
+    stmt.setReturnArrays(true);
   }
 
-  async queryPrepared(args: Arg[], sum: Checksum | null): Promise<number> {
-    const rows = this.stmt!.all(...scalarArgs(args)) as Record<string, unknown>[];
+  async queryPrepared(args: Arg[], sum: Checksum | null, slot = 0): Promise<number> {
+    const rows = this.stmts[slot].all(...scalarArgs(args)) as unknown[][];
     if (sum !== null) {
       for (const row of rows) {
-        for (const name of this.cols) {
-          const v = row[name];
+        for (const v of row) {
           if (v === null) sum.null();
           else if (typeof v === "bigint") sum.int(v);
           else if (typeof v === "string") sum.text(v);
@@ -59,8 +58,19 @@ class SqliteEngine implements Engine {
     return rows.length;
   }
 
-  async execPrepared(args: Arg[]): Promise<void> {
-    this.stmt!.run(...scalarArgs(args));
+  async execPrepared(args: Arg[], slot = 0): Promise<void> {
+    this.stmts[slot].run(...scalarArgs(args));
+  }
+
+  async observeInt(sql: string): Promise<bigint> {
+    const reader = new DatabaseSync(join(this.scratch!, "scratch.sqlite"), { readOnly: true });
+    try {
+      const stmt = reader.prepare(sql);
+      stmt.setReadBigInts(true);
+      return Object.values(stmt.get()!)[0] as bigint;
+    } finally {
+      reader.close();
+    }
   }
 
   async queryInt(sql: string): Promise<bigint> {

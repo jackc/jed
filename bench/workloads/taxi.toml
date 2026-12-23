@@ -1,0 +1,49 @@
+[tables]
+trips = "*id #vendor started ended #passengers %distance #rate_code forwarded #pickup #dropoff #payment %fare %extra %tax %tip %tolls %improvement %cents %congestion %airport #seconds"
+zones = "*id borough zone_name service_area"
+
+[queries]
+totals = "SELECT COUNT(*) AS rides, CAST(SUM(cents) AS bigint) AS revenue, CAST(SUM(distance) AS bigint) AS miles100, COUNT(distance) AS measured FROM trips"
+passengers = "SELECT passengers,COUNT(cents) AS fares,CAST(SUM(cents) AS bigint) AS revenue FROM trips GROUP BY passengers ORDER BY passengers NULLS LAST"
+pickups = "SELECT pickup,COUNT(*) AS rides FROM trips GROUP BY pickup ORDER BY rides DESC,pickup NULLS LAST LIMIT 20"
+routes = "SELECT pickup,dropoff,COUNT(*) AS rides,CAST(SUM(cents) AS bigint) AS revenue FROM trips GROUP BY pickup,dropoff ORDER BY rides DESC,pickup NULLS LAST,dropoff NULLS LAST LIMIT 100"
+vendors = "SELECT vendor,payment,COUNT(*) AS rides,CAST(SUM(tip) AS bigint) AS tips FROM trips GROUP BY vendor,payment ORDER BY vendor NULLS LAST,payment NULLS LAST"
+rates = "SELECT rate_code,COUNT(*) AS rides,CAST(SUM(tolls) AS bigint) AS toll FROM trips GROUP BY rate_code ORDER BY rate_code NULLS LAST"
+one_hour = "SELECT COUNT(*),CAST(SUM(cents) AS bigint) AS revenue FROM trips WHERE started>='2023-01-01T00:00:00' AND started<'2023-01-01T01:00:00'"
+one_day = "SELECT COUNT(*),CAST(SUM(cents) AS bigint) AS revenue FROM trips WHERE started>='2023-01-01' AND started<'2023-01-02'"
+one_month = "SELECT COUNT(*),CAST(SUM(cents) AS bigint) AS revenue FROM trips WHERE started>='2023-01-01' AND started<'2023-02-01'"
+route_days = """SELECT pickup,dropoff,substr(started,1,10) AS d,COUNT(*) AS rides FROM trips
+GROUP BY pickup,dropoff,substr(started,1,10) ORDER BY rides DESC,pickup NULLS LAST,dropoff NULLS LAST,d NULLS LAST LIMIT 50"""
+route_hours = """SELECT pickup,dropoff,substr(started,12,2) AS hr,COUNT(*) AS rides FROM trips
+GROUP BY pickup,dropoff,substr(started,12,2) ORDER BY rides DESC,pickup NULLS LAST,dropoff NULLS LAST,hr NULLS LAST LIMIT 50"""
+expensive = "SELECT id,started,pickup,dropoff,cents FROM trips ORDER BY cents DESC NULLS LAST,id LIMIT 100"
+longest = "SELECT id,seconds,distance FROM trips WHERE seconds>0 ORDER BY seconds DESC,id LIMIT 50"
+boroughs = """SELECT a.borough,b.borough,COUNT(*) AS rides FROM trips t JOIN zones a ON a.id=t.pickup JOIN zones b ON b.id=t.dropoff
+GROUP BY a.borough,b.borough ORDER BY a.borough NULLS LAST,b.borough NULLS LAST"""
+destinations = """SELECT z.id,z.zone_name,COUNT(*) AS rides FROM trips t JOIN zones z ON z.id=t.dropoff
+GROUP BY z.id,z.zone_name ORDER BY rides DESC,z.id LIMIT 20"""
+payments = """SELECT z.borough,CAST(SUM(CASE WHEN payment=1 THEN cents ELSE 0 END) AS bigint) AS card,
+CAST(SUM(CASE WHEN payment=2 THEN cents ELSE 0 END) AS bigint) AS cash
+FROM trips t JOIN zones z ON z.id=t.pickup GROUP BY z.borough ORDER BY z.borough NULLS LAST"""
+above_mean = """WITH routes AS (SELECT pickup,dropoff,CAST(SUM(cents) AS bigint) AS revenue,COUNT(cents) AS rides
+FROM trips GROUP BY pickup,dropoff)
+SELECT pickup,dropoff,rides FROM routes
+WHERE revenue*(SELECT COUNT(cents) FROM trips)>rides*(SELECT CAST(SUM(cents) AS bigint) FROM trips)
+ORDER BY rides DESC,pickup NULLS LAST,dropoff NULLS LAST LIMIT 20"""
+peak_fares = """SELECT z.id,(SELECT MAX(t.cents) FROM trips t WHERE t.pickup=z.id) AS peak
+FROM zones z ORDER BY z.id"""
+monthly = """WITH fares AS (SELECT substr(started,1,7) AS ym,pickup,CAST(SUM(cents) AS bigint) AS total FROM trips GROUP BY substr(started,1,7),pickup),
+areas AS (SELECT f.ym,z.borough,CAST(SUM(f.total) AS bigint) AS revenue FROM fares f JOIN zones z ON f.pickup=z.id
+GROUP BY f.ym,z.borough)
+SELECT ym,borough,revenue,CAST(SUM(revenue) OVER (PARTITION BY ym) AS bigint) AS month_total
+FROM areas ORDER BY ym NULLS LAST,borough NULLS LAST"""
+running = """WITH daily AS (SELECT substr(started,1,10) AS d,CAST(SUM(cents) AS bigint) AS revenue FROM trips GROUP BY substr(started,1,10))
+SELECT d,CAST(SUM(revenue) OVER (ORDER BY d NULLS LAST ROWS UNBOUNDED PRECEDING) AS bigint) AS cumulative FROM daily ORDER BY d NULLS LAST"""
+ranking = """WITH visits AS (SELECT pickup,COUNT(*) AS rides FROM trips GROUP BY pickup)
+SELECT z.id,ROW_NUMBER() OVER (PARTITION BY z.borough ORDER BY v.rides DESC,z.id) AS position_in_borough
+FROM visits v JOIN zones z ON z.id=v.pickup ORDER BY z.id"""
+efficiency = """SELECT vendor,CAST(SUM(fare) AS bigint) AS fares,CAST(SUM(distance) AS bigint) AS miles100,
+CAST(SUM(seconds) AS bigint) AS elapsed FROM trips WHERE distance>0 AND seconds>0 GROUP BY vendor ORDER BY vendor NULLS LAST"""
+anomalies = "SELECT COUNT(*) FROM trips WHERE cents<0 OR seconds<0 OR passengers IS NULL OR pickup IS NULL OR dropoff IS NULL"
+surcharges = "SELECT vendor,CAST(SUM(extra+tax+improvement+congestion+airport) AS bigint) AS fees FROM trips GROUP BY vendor ORDER BY vendor NULLS LAST"
+airport_trips = "SELECT pickup,dropoff,COUNT(*) AS rides FROM trips WHERE airport>0 GROUP BY pickup,dropoff ORDER BY rides DESC,pickup NULLS LAST,dropoff NULLS LAST LIMIT 20"

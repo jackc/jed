@@ -1,0 +1,5 @@
+actions = ["Fix", "Document", "Investigate", "Optimize", "Simplify", "Reproduce"]
+subjects = ["archived project filters", "dashboard refresh", "Unicode search", "comment notifications", "import retry", "team permissions", "release export"]
+labels = ["bug", "urgent", "feature", "documentation", "security", "performance", "review", "blocked", "design", "testing"]
+events = ["created", "triaged", "edited", "reviewed", "mentioned", "assigned"]
+replies = ["Thanks!", "I can't reproduce this on Linux.", "Confirmed on the latest release.", "Can we add a test for this?", "Fixed in the release branch.", "Reproduced with two team memberships.", "Reviewed — café, 東京 and 🚕 all work."]

@@ -1025,3 +1025,42 @@ run = [
   "cargo test --release --manifest-path impl/rust/Cargo.toml --lib grouped_literal_meter_benchmark -- --ignored --nocapture",
   "node bench/ts/src/regex-limits.ts",
 ]
+
+[tasks."bench:workloads:build"]
+description = "Build native benchmark drivers for the opt-in application workloads"
+run = [
+  "cd bench/go && CGO_ENABLED=0 go build -o bin/ ./cmd/bench-setup ./cmd/bench-plans ./cmd/bench-jed ./cmd/bench-pg ./cmd/bench-sqlite",
+  "cargo build --release --quiet --locked --manifest-path bench/rust/Cargo.toml --bin bench-jed --bin bench-pg --bin bench-sqlite",
+  { task = "ts:lock_build" },
+  "ruby scripts/npm_ci.rb bench/ts",
+]
+
+[tasks."bench:workloads:test"]
+description = "Test the shared benchmark harnesses and check all nine drivers against fixture answers"
+run = [
+  "ruby bench/workloads/test.rb",
+  "cd bench/go && CGO_ENABLED=0 go test ./internal/bench ./cmd/bench-setup",
+  "cargo test --release --locked --manifest-path bench/rust/Cargo.toml --lib",
+  "ruby scripts/npm_ci.rb bench/ts && npm test --prefix bench/ts",
+  { task = "bench:workloads" },
+]
+
+[tasks."bench:workloads:fetch"]
+description = "Cache NYC 2023 yellow trips and zones locally. Medium and large are large downloads."
+usage = '''
+arg "<suite>" help="taxi"
+flag "--scale <size>" default="small" help="small (10k), medium (January), large (year)"
+'''
+run = 'ruby bench/workloads/fetch.rb "$usage_suite" "$usage_scale"'
+
+[tasks."bench:workloads:status"]
+description = "Show local application benchmark inputs without network access"
+run = "ruby bench/workloads/status.rb"
+
+[tasks."bench:workloads:compare"]
+description = "Verify and compare two completed workload runs"
+usage = '''
+arg "<candidate>"
+arg "<baseline>"
+'''
+run = 'ruby bench/workloads/compare.rb "$usage_candidate" "$usage_baseline"'

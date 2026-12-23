@@ -1,0 +1,84 @@
+[queries]
+dashboard = """SELECT p.id,p.project_name,COUNT(*) AS open_count FROM projects p JOIN issues i ON p.id=i.project_id
+WHERE i.status=1 GROUP BY p.id,p.project_name ORDER BY open_count DESC,p.id LIMIT 10"""
+recent = """SELECT id,title,updated FROM issues WHERE project_id=$1 AND updated<$2 ORDER BY updated DESC,id DESC LIMIT 20"""
+detail = """SELECT i.id,i.title,c.id AS comment_id,p.display_name,c.body FROM issues i
+JOIN comments c ON c.issue_id=i.id JOIN people p ON p.id=c.author_id WHERE i.id=$1 ORDER BY c.id"""
+search = """SELECT i.id,i.title,a.person_id FROM issues i JOIN assignments a ON a.issue_id=i.id
+JOIN issue_labels x ON x.issue_id=i.id JOIN labels l ON l.id=x.label_id
+WHERE i.project_id=$1 AND i.status=1 AND i.priority>=1 AND l.label_name='bug'
+ORDER BY i.updated DESC,i.id DESC,a.person_id LIMIT 20"""
+statistics = """SELECT i.status,i.priority,COUNT(DISTINCT i.id) AS tickets,COUNT(c.id) AS replies
+FROM issues i LEFT JOIN comments c ON c.issue_id=i.id WHERE i.project_id=$1
+GROUP BY i.status,i.priority ORDER BY i.status,i.priority"""
+
+[reports]
+# The same eight-way graph, predicates, grouping and conditional aggregate
+# in two forms. Exercise aliasing people, and join search below a CTE.
+team_cte = """WITH work AS (
+SELECT t.id AS team_id, a.person_id AS owner_id, u.id AS reporter_id, i.updated-i.created+1 AS days
+FROM milestones m JOIN issues i ON m.id=i.milestone_id JOIN people u ON u.id=i.author_id
+JOIN assignments a ON a.issue_id=i.id JOIN people v ON v.id=a.person_id
+JOIN projects p ON i.project_id=p.id JOIN teams t ON t.id=p.team_id
+JOIN organizations o ON o.id=p.org_id
+WHERE o.org_name='Organization 1' AND i.priority BETWEEN 1 AND 3 AND v.display_name LIKE 'User %')
+SELECT team_id,CAST(SUM(CASE WHEN owner_id=reporter_id THEN days ELSE 0 END) AS bigint) AS own_days,
+CAST(SUM(days) AS bigint) AS total_days FROM work GROUP BY team_id ORDER BY team_id"""
+team_flat = """SELECT t.id AS team_id,
+CAST(SUM(CASE WHEN a.person_id=u.id THEN i.updated-i.created+1 ELSE 0 END) AS bigint) AS own_days,
+CAST(SUM(i.updated-i.created+1) AS bigint) AS total_days
+FROM milestones m JOIN issues i ON m.id=i.milestone_id JOIN people u ON u.id=i.author_id
+JOIN assignments a ON a.issue_id=i.id JOIN people v ON v.id=a.person_id
+JOIN projects p ON i.project_id=p.id JOIN teams t ON t.id=p.team_id
+JOIN organizations o ON o.id=p.org_id
+WHERE o.org_name='Organization 1' AND i.priority BETWEEN 1 AND 3 AND v.display_name LIKE 'User %'
+GROUP BY t.id ORDER BY team_id"""
+
+# Three edges between the spokes are intentionally redundant. Keep this
+# separate from the equivalent-forms test to expose cyclic join search.
+triage = """SELECT MIN(u.display_name) AS reporter, MIN(t.team_name) AS team, MIN(i.title) AS ticket
+FROM people u, teams t, projects p, issues i, issue_labels x, labels l, assignments a, activity e
+WHERE i.author_id=u.id AND p.team_id=t.id AND i.project_id=p.id
+AND x.issue_id=i.id AND x.label_id=l.id AND a.issue_id=i.id AND e.issue_id=i.id
+AND x.issue_id=a.issue_id AND e.issue_id=x.issue_id AND a.issue_id=e.issue_id
+AND (i.title LIKE '%project%' OR i.title LIKE '%dashboard%')
+AND l.label_name IN ('bug','urgent') AND e.event_name='created' AND i.priority>0 AND p.org_id=1"""
+release = """SELECT o.id, t.id, COUNT(DISTINCT i.id) AS tickets
+FROM organizations o JOIN projects p ON o.id=p.org_id JOIN teams t ON t.id=p.team_id
+JOIN issues i ON i.project_id=p.id JOIN milestones m ON m.id=i.milestone_id
+JOIN people u ON u.id=i.author_id JOIN memberships b ON b.person_id=u.id AND b.team_id=t.id
+JOIN assignments a ON a.issue_id=i.id JOIN issue_labels x ON x.issue_id=i.id
+JOIN labels l ON l.id=x.label_id
+WHERE o.id=1 AND t.org_id=1 AND l.org_id=1 AND u.id<=40 AND a.person_id<=40
+AND m.project_id<=10 AND m.milestone_name='Release 2' AND l.label_name='bug'
+GROUP BY o.id,t.id ORDER BY o.id,t.id"""
+blocked = """SELECT i.id,i.title FROM issues i WHERE i.project_id=1
+AND EXISTS (SELECT 1 FROM dependencies d JOIN issues b ON b.id=d.blocker_id
+WHERE d.issue_id=i.id AND b.status<>0)
+AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.issue_id=i.id) ORDER BY i.id LIMIT 20"""
+busy = """SELECT i.id,i.title FROM issues i WHERE i.project_id=1
+AND (SELECT COUNT(*) FROM comments c WHERE c.issue_id=i.id)>20 ORDER BY i.id LIMIT 20"""
+thread_text = """SELECT i.id,COUNT(*) AS replies FROM issues i JOIN comments c ON i.id=c.issue_id
+WHERE i.project_id=1 AND c.body LIKE '%refresh%' GROUP BY i.id ORDER BY replies DESC,i.id LIMIT 10"""
+
+# A dependency in either direction between two busy projects. Keep two
+# aliases of each entity and the disjunction across both sides of the edge.
+handoffs = """WITH links AS (
+SELECT p.id AS source_id, q.id AS target_id, i.priority AS urgency, i.updated-b.created AS age
+FROM projects p JOIN issues i ON i.project_id=p.id JOIN dependencies d ON d.issue_id=i.id
+JOIN issues b ON b.id=d.blocker_id JOIN projects q ON q.id=b.project_id JOIN people r ON r.id=b.author_id
+WHERE i.created BETWEEN 19000 AND 20454
+AND ((p.project_name='Project 1' AND q.project_name='Project 2')
+OR (p.project_name='Project 2' AND q.project_name='Project 1')))
+SELECT source_id,target_id,urgency,CAST(SUM(age) AS bigint) AS elapsed
+FROM links GROUP BY source_id,target_id,urgency ORDER BY source_id,target_id,urgency"""
+
+# Match the reporter and the project's team on one membership row.
+ownership = """WITH review AS (
+SELECT t.id AS team_id,m.id AS release_id,(i.priority+1)*(i.updated-i.created+1) AS effort
+FROM teams t JOIN projects p ON t.id=p.team_id JOIN issues i ON p.id=i.project_id
+JOIN memberships b ON b.team_id=t.id AND b.person_id=i.author_id
+JOIN people u ON b.person_id=u.id JOIN milestones m ON m.id=i.milestone_id
+WHERE p.org_id=1 AND i.title LIKE '%project%')
+SELECT team_id,release_id,CAST(SUM(effort) AS bigint) AS score
+FROM review GROUP BY team_id,release_id ORDER BY team_id,release_id DESC"""

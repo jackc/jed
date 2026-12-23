@@ -218,6 +218,7 @@ func (e *engine) QueryInt(sql string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer rows.Close()
 	if !rows.Next() {
 		return 0, fmt.Errorf("no row from %q", sql)
 	}
@@ -364,4 +365,15 @@ func (r jedReader) Query(sql string, args []any, sum *bench.Checksum) (int, erro
 		sum.EndRow()
 	}
 	return n, nil
+}
+
+func (e *engine) ObserveInt(sqlText string) (int64, error) {
+	s, err := e.db.Session(jed.SessionOptions{})
+	if err != nil {
+		return 0, err
+	}
+	defer s.Close()
+	var n int64
+	err = s.QueryRow(context.Background(), sqlText).Scan(&n)
+	return n, err
 }

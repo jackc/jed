@@ -170,3 +170,14 @@ func (r pgReader) Query(sql string, args []any, sum *bench.Checksum) (int, error
 	}
 	return foldRows(rows, sum)
 }
+
+func (e *engine) ObserveInt(sqlText string) (int64, error) {
+	conn, err := pgx.Connect(context.Background(), "dbname=jed_bench_"+e.dataset)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close(context.Background())
+	var n int64
+	err = conn.QueryRow(context.Background(), sqlText).Scan(&n)
+	return n, err
+}

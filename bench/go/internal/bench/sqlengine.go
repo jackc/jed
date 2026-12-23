@@ -226,3 +226,14 @@ func (r *sqliteReader) Query(sqlText string, args []any, sum *Checksum) (int, er
 	}
 	return foldSQLiteRows(rows, sum)
 }
+
+func (e *SQLiteEngine) ObserveInt(sqlText string) (int64, error) {
+	db, err := sql.Open(e.driver, e.path)
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var n int64
+	err = db.QueryRow(sqlText).Scan(&n)
+	return n, err
+}

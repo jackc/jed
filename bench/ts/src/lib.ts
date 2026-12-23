@@ -117,7 +117,16 @@ export interface Param {
   elemMax: bigint;
 }
 
+interface Step {
+  sql: string;
+  args: number[];
+  query: boolean;
+}
+
 export interface Bench {
+  steps: Step[];
+  verifySql: string;
+  observerSql: string;
   name: string;
   dataset: string;
   kind: string;
@@ -197,7 +206,17 @@ export function loadCorpus(corpusDir: string): Bench[] {
         elemMax: big(p.elem_max),
       });
     }
+    const steps: Step[] = [];
+    for (const step of (raw.step as Step[] | undefined) ?? []) {
+      if (step.args.some((n) => !Number.isInteger(n) || n < 1 || n > params.length)) {
+        throw new Error("step arg out of range");
+      }
+      steps.push(step);
+    }
     benches.push({
+      steps,
+      verifySql: str(raw.verify_sql),
+      observerSql: str(raw.observer_sql),
       name: str(raw.name),
       dataset: str(raw.dataset),
       kind: str(raw.kind),
@@ -320,13 +339,14 @@ export class ParamStream {
 
 // One open handle onto one dataset's database. prepare() takes the corpus's $N SQL as
 // authored (a driver that needs ?N rewrites it itself) and stores the statement
-// internally — the runner uses one bench statement at a time.
+// internally. Native drivers assign consecutive slots starting at zero.
 export interface Engine {
   exec(sql: string): Promise<void>;
   prepare(sql: string): Promise<void>;
-  queryPrepared(args: Arg[], sum: Checksum | null): Promise<number>;
-  execPrepared(args: Arg[]): Promise<void>;
+  queryPrepared(args: Arg[], sum: Checksum | null, slot?: number): Promise<number>;
+  execPrepared(args: Arg[], slot?: number): Promise<void>;
   queryInt(sql: string): Promise<bigint>;
+  observeInt?(sql: string): Promise<bigint>;
   storedFingerprint(): Promise<string>;
   close(): Promise<void>;
   // OPTIONAL concurrent_read support (spec/design/benchmarks.md §8.1): open one reader per
@@ -495,7 +515,7 @@ async function runOne(
     // A scratch write table is built by setup_sql, so its expected post-run count starts from the
     // count observed now rather than a dataset spec row count (benchmarks.md §8).
     const scratchRows =
-      b.kind !== "query" && b.dataset === "scratch"
+      (b.kind === "write_rollback" || b.kind === "write_durable") && b.dataset === "scratch"
         ? await eng.queryInt(`SELECT count(*) FROM ${writeTable(b.sql)}`)
         : 0n;
 
@@ -556,7 +576,16 @@ async function runOne(
       return null;
     }
 
-    await eng.prepare(sqlFor(b, cfg.engine));
+    if (b.kind === "transaction") {
+      if (cfg.variant === "wrap" || cfg.variant === "rust-wrap")
+        throw new Error("transaction requires a native driver");
+      if (b.dataset !== "scratch" || !b.steps.length || !b.verifySql) {
+        throw new Error("transaction requires scratch, steps and verify_sql");
+      }
+      for (const step of b.steps) await eng.prepare(step.sql);
+    } else {
+      await eng.prepare(sqlFor(b, cfg.engine));
+    }
 
     const stream = new ParamStream(b);
     const sum = new Checksum();
@@ -566,6 +595,29 @@ async function runOne(
     for (let i = 0; i < b.warmup + b.iterations; i++) {
       const measured = i >= b.warmup;
       switch (b.kind) {
+        case "transaction": {
+          const params = stream.next();
+          const start = process.hrtime.bigint();
+          await eng.exec("BEGIN");
+          let n = 0;
+          for (const [slot, step] of b.steps.entries()) {
+            const args = step.args.map((j) => params[j - 1]);
+            if (step.query) n += await eng.queryPrepared(args, measured ? sum : null, slot);
+            else await eng.execPrepared(args, slot);
+          }
+          if (b.observerSql) {
+            if (!eng.observeInt) throw new Error("no independent observer");
+            const seen = await eng.observeInt(b.observerSql);
+            if (seen !== BigInt(i)) throw new Error(`observer got ${seen}, expected ${i}`);
+          }
+          await eng.exec("COMMIT");
+          if (measured) {
+            elapsed.push(process.hrtime.bigint() - start);
+            rowsTotal += n;
+          }
+          if (n !== b.expectRowsPerIter) throw new Error(`transaction returned ${n} rows`);
+          break;
+        }
         case "query": {
           const args = stream.next();
           const start = process.hrtime.bigint();
@@ -615,7 +667,10 @@ async function runOne(
     }
 
     // Write kinds: the checksum is the post-run sanity count(*) (benchmarks.md §6).
-    if (b.kind !== "query") {
+    if (b.kind === "transaction") {
+      if ((await eng.queryInt(b.verifySql)) !== 1n)
+        throw new Error("transaction verification failed");
+    } else if (b.kind !== "query") {
       const table = writeTable(b.sql);
       const n = await eng.queryInt(`SELECT count(*) FROM ${table}`);
       const expect =

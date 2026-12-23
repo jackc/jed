@@ -1,0 +1,80 @@
+# The task fills in scale, sample counts and the shared scratch setup.
+[bank]
+setup = [
+  "DROP TABLE IF EXISTS wb_history",
+  "DROP TABLE IF EXISTS wb_accounts",
+  "DROP TABLE IF EXISTS wb_tellers",
+  "DROP TABLE IF EXISTS wb_branches",
+  "CREATE TABLE wb_accounts (aid bigint PRIMARY KEY, abalance bigint NOT NULL)",
+  "CREATE TABLE wb_tellers (tid bigint PRIMARY KEY, tbalance bigint NOT NULL)",
+  "CREATE TABLE wb_branches (bid bigint PRIMARY KEY, bbalance bigint NOT NULL)",
+  "CREATE TABLE wb_history (aid bigint, tid bigint, bid bigint, delta bigint, seq bigint)",
+  "INSERT INTO wb_branches WITH RECURSIVE g(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM g WHERE x < @branches) SELECT x, 0 FROM g",
+  "INSERT INTO wb_tellers WITH RECURSIVE g(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM g WHERE x < @tellers) SELECT x, 0 FROM g",
+]
+accounts = "INSERT INTO wb_accounts WITH RECURSIVE g(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM g WHERE x < 1000), blocks(y) AS (SELECT 1 UNION ALL SELECT y+1 FROM blocks WHERE y < @blocks) SELECT @offset + x + 1000 * (y - 1), 0 FROM blocks CROSS JOIN g"
+select = "SELECT abalance FROM wb_accounts WHERE aid = $1"
+# Param vector is account, teller, branch, delta, sequence.
+update = { sql = "UPDATE wb_accounts SET abalance = abalance + $1 WHERE aid = $2", args = [4, 1] }
+teller = { sql = "UPDATE wb_tellers SET tbalance = tbalance + $1 WHERE tid = $2", args = [4, 2] }
+branch = { sql = "UPDATE wb_branches SET bbalance = bbalance + $1 WHERE bid = $2", args = [4, 3] }
+history = { sql = "INSERT INTO wb_history VALUES ($1, $2, $3, $4, $5)", args = [1, 2, 3, 4, 5] }
+verify = """SELECT CAST(CASE WHEN
+  (SELECT COUNT(*) FROM wb_history) = @samples
+  AND (SELECT COUNT(*) FROM wb_accounts) = @accounts
+  AND (SELECT SUM(abalance) FROM wb_accounts) = (SELECT SUM(delta) FROM wb_history)
+  AND (SELECT SUM(tbalance) FROM wb_tellers) = @other
+  AND (SELECT SUM(bbalance) FROM wb_branches) = @other
+  THEN 1 ELSE 0 END AS bigint)"""
+
+# PostgreSQL 18 results for the fixed, offline fixture run.
+[smoke]
+bank_select = "cb9b239da0df0266"
+bank_simple = "40e12eb5e67d3d6a"
+bank_full = "40e12eb5e67d3d6a"
+taxi_totals = "093ccc82cc503a29"
+taxi_passengers = "0f965d3f6197ec72"
+taxi_pickups = "ac45cf685962312c"
+taxi_routes = "1c8af4da65f7c8ff"
+taxi_vendors = "db79c3c5e7fb53fc"
+taxi_rates = "7db010688ecdeddc"
+taxi_one_hour = "f0b1d5cbfffa876e"
+taxi_one_day = "0cff745eba9818b3"
+taxi_one_month = "3ef0ea4debc9b863"
+taxi_route_days = "e86e123d01962a5f"
+taxi_route_hours = "cacc56e52925bc71"
+taxi_expensive = "de5617f800f7f309"
+taxi_longest = "9f6ed66e2a4b030f"
+taxi_boroughs = "1ed887b7b74640ee"
+taxi_destinations = "a1c3ece9d2781af3"
+taxi_payments = "1b974f4ec68e52c3"
+taxi_above_mean = "aa00d57407779423"
+taxi_peak_fares = "b3d9543be735cc0c"
+taxi_monthly = "008cab54a340138d"
+taxi_running = "a69f40183065328e"
+taxi_ranking = "3f41971044306b9d"
+taxi_efficiency = "0a5ae2cd2f7d6c31"
+taxi_anomalies = "23627b1805043c59"
+taxi_surcharges = "e59625029c32f2bc"
+taxi_airport_trips = "be12d8460aef6807"
+issues_dashboard = "64ce66d08aaf84f7"
+issues_recent = "6711a0406e19e779"
+issues_detail = "3c84cbcb910947c9"
+issues_search = "2f5a42d4a7d8240b"
+issues_statistics = "0447f7df157f3936"
+issues_first_team_cte = "d81d8fed9bc62ee8"
+issues_team_cte = "d81d8fed9bc62ee8"
+issues_first_team_flat = "d81d8fed9bc62ee8"
+issues_team_flat = "d81d8fed9bc62ee8"
+issues_first_triage = "37f973bbd3301019"
+issues_triage = "37f973bbd3301019"
+issues_release = "0537b99cef8e6e21"
+issues_blocked = "fc0974f835e69a8b"
+issues_busy = "428d1d878c9d0068"
+issues_thread_text = "23843c1e3f1b0d13"
+issues_handoffs = "c82fd7d2e48ecccb"
+issues_ownership = "6a1d83f3a7c52f00"
+issues_create = "493ece0176dad387"
+issues_comment = "cbc6d940e851a84b"
+issues_report_during_edit = "cbc6d940e851a84b"
+issues_import = "43249dd893412334"

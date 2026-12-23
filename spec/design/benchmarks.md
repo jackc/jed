@@ -4349,3 +4349,59 @@ preparation, answer rendering and diagnostic instrumentation. Verify
 ordered answers, row counts and statement charges across cores before
 accepting timings. Record peak charged memory separately from process
 memory. Compare each implementation to its own previous measurements.
+
+## 14. Opt-in application workloads
+
+`mise run bench:workloads` uses a separate generated corpus and the §6 runners.
+The regular suite and dataset fingerprints stay independent. Run drivers serially
+on one client, with §8 durable settings, warm caches and setup excluded. Report
+end-to-end latency including driver calls and PostgreSQL socket round trips.
+
+* **pgbench-derived** select-only, simple update and full transaction. Scale S
+  means 100,000 S accounts, 10 S tellers and S branches. Use compact integer
+  rows, zero starting balances and a history sequence in place of wall time.
+  A scratch database starts each case from the same state. The transaction kind
+  draws one parameter vector per iteration. Each ordered `step` binds its
+  one-based `args` from that vector to a separately prepared statement.
+  `query = true` consumes and checksums returned rows. Time BEGIN through COMMIT,
+  including the balance read. Outside timing require `verify_sql` to return 1
+  for the committed history count and balance checks, including warmups.
+* **NYC yellow taxi** uses the 2023 NYC Open Data CSV in a recorded order,
+  plus the TLC zone lookup. Import all 19 fields. Store wall times as ISO
+  text, derive elapsed seconds without time-zone conversion, and use exact
+  hundredths for miles and dollars. Empty numeric fields stay NULL. Compare
+  sums and counts instead of engine-specific means. Cover range selectivity,
+  route skew, pickup and drop-off joins, window ranking, correlated aggregates
+  and data quality. A synthetic CSV pair exercises the same loader offline.
+  Run with and without secondary indexes on request.
+* **Issue tracker** generates a deterministic 13-table graph. Version the
+  generation rules, fix the seed and reference date, and stream tables in
+  stable key order. Model popular projects, prolific contributors, varying
+  thread lengths, label combinations, dependencies, team membership and
+  activity correlated with age and priority. Check open through dashboard,
+  keyset pagination, detail, search, project statistics and reports.
+  Time durable creation, comments, bulk import and reads during a pending
+  edit on independent scratch tables. A second session opens after the
+  prepared writes and before COMMIT. Its aggregate must see exactly the
+  previous commits, including warmups. Include this read in the timing.
+  This fixed interleaving does not measure parallel throughput.
+
+### 14.1 Application regression checks
+
+Keep the eight-relation aggregate in both flat and CTE forms. Check their
+answers for equality and measure both first and repeated executions so an
+expensive search on every execution is visible. Include a second multiway
+join with redundant equality edges, selective predicates and MIN aggregates,
+a wider many-to-many join, and correlated existence and scalar subqueries.
+Two six-table CTEs cover alternate directions of a dependency and an
+author/team membership match with a two-column join condition.
+Capture untimed plans separately and fail incomplete comparisons. Preserve
+timeouts and failures in the run directory. Never gate on elapsed time.
+
+The default smoke comparison runs every case against pinned PostgreSQL
+answers with no external data. Larger runs require explicit scale selection
+or the named suite's default. Only a separate fetch task contacts NYC.
+Cache inputs outside Git. Record source and normalized hashes, generator
+settings, SQL, sample schedule and revision with each run. Reject comparisons
+with different workloads. A leading equals sign distinguishes present text
+from NULL in normalized CSV. Each loader verifies the row count and digest.

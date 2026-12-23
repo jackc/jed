@@ -223,7 +223,7 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 	// A scratch write table is built by setup_sql, so its expected post-run count starts from the
 	// count observed now rather than a dataset spec row count (benchmarks.md §8).
 	var scratchRows int64
-	if b.Kind != "query" && b.Dataset == "scratch" {
+	if (b.Kind == "write_rollback" || b.Kind == "write_durable") && b.Dataset == "scratch" {
 		if scratchRows, err = eng.QueryInt("SELECT count(*) FROM " + writeTable(b.SQL)); err != nil {
 			return res, err
 		}
@@ -251,22 +251,82 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 		}
 	}
 
-	stmt, err := eng.Prepare(b.SQLFor(cfg.Engine))
-	if err != nil {
-		return res, err
+	var stmt Stmt
+	var steps []Stmt
+	if b.Kind == "transaction" {
+		for _, step := range b.Step {
+			prepared, err := eng.Prepare(step.SQL)
+			if err != nil {
+				return res, err
+			}
+			defer prepared.Close()
+			steps = append(steps, prepared)
+		}
+	} else {
+		stmt, err = eng.Prepare(b.SQLFor(cfg.Engine))
+		if err != nil {
+			return res, err
+		}
+		defer stmt.Close()
 	}
-	defer stmt.Close()
 
 	stream := NewParamStream(b)
 	sum := NewChecksum()
 	elapsed := make([]int64, 0, b.Iterations)
 
+	observerWant := int64(0)
 	iter := func(measured bool) error {
 		var s *Checksum
 		if measured {
 			s = sum
 		}
 		switch b.Kind {
+		case "transaction":
+			params := stream.Next()
+			start := time.Now()
+			if err := eng.Exec("BEGIN"); err != nil {
+				return err
+			}
+			n := 0
+			for i, step := range b.Step {
+				args := make([]any, len(step.Args))
+				for j, index := range step.Args {
+					args[j] = params[index-1]
+				}
+				if step.Query {
+					count, err := steps[i].Query(args, s)
+					if err != nil {
+						return err
+					}
+					n += count
+				} else if err := steps[i].Exec(args); err != nil {
+					return err
+				}
+			}
+			if b.ObserverSQL != "" {
+				observer, ok := eng.(interface{ ObserveInt(string) (int64, error) })
+				if !ok {
+					return errors.New("no independent observer")
+				}
+				seen, err := observer.ObserveInt(b.ObserverSQL)
+				if err != nil {
+					return err
+				}
+				if seen != observerWant {
+					return fmt.Errorf("observer got %d, expected %d", seen, observerWant)
+				}
+				observerWant++
+			}
+			if err := eng.Exec("COMMIT"); err != nil {
+				return err
+			}
+			if measured {
+				elapsed = append(elapsed, time.Since(start).Nanoseconds())
+				res.RowsTotal += int64(n)
+			}
+			if n != b.ExpectRowsPerIter {
+				return fmt.Errorf("transaction returned %d rows, expected %d", n, b.ExpectRowsPerIter)
+			}
 		case "query":
 			start := time.Now()
 			n, err := stmt.Query(stream.Next(), s)
@@ -347,7 +407,15 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 
 	// Write kinds: the checksum is the post-run sanity count(*) (§6) — rollbacks held /
 	// every durable commit landed — and it must also match the locally expected count.
-	if b.Kind != "query" {
+	if b.Kind == "transaction" {
+		ok, err := eng.QueryInt(b.VerifySQL)
+		if err != nil {
+			return res, err
+		}
+		if ok != 1 {
+			return res, errors.New("transaction verification failed")
+		}
+	} else if b.Kind != "query" {
 		table := writeTable(b.SQL)
 		n, err := eng.QueryInt("SELECT count(*) FROM " + table)
 		if err != nil {

@@ -20,8 +20,9 @@ fn main() {
 }
 
 struct PgEngine {
+    config: String,
     client: Client,
-    stmt: Option<Statement>,
+    stmts: Vec<Statement>,
 }
 
 fn open(_data_dir: &str, dataset: &str) -> BoxResult<Box<dyn Engine>> {
@@ -37,7 +38,11 @@ fn open(_data_dir: &str, dataset: &str) -> BoxResult<Box<dyn Engine>> {
         // bench-setup created the empty scratch database once; reset it per run.
         client.execute("DROP TABLE IF EXISTS scratch", &[])?;
     }
-    Ok(Box::new(PgEngine { client, stmt: None }))
+    Ok(Box::new(PgEngine {
+        config,
+        client,
+        stmts: Vec::new(),
+    }))
 }
 
 // rust-postgres binds strictly by the statement's declared param types (i64 only fits
@@ -90,12 +95,17 @@ impl Engine for PgEngine {
     }
 
     fn prepare(&mut self, sql: &str) -> BoxResult<()> {
-        self.stmt = Some(self.client.prepare(sql)?);
+        self.stmts.push(self.client.prepare(sql)?);
         Ok(())
     }
 
-    fn query_prepared(&mut self, args: &[Arg], sum: Option<&mut Checksum>) -> BoxResult<usize> {
-        let stmt = self.stmt.as_ref().expect("prepare first");
+    fn query_prepared(
+        &mut self,
+        slot: usize,
+        args: &[Arg],
+        sum: Option<&mut Checksum>,
+    ) -> BoxResult<usize> {
+        let stmt = &self.stmts[slot];
         let bound = coerce_args(args, stmt)?;
         let rows = self.client.query(stmt, &bound_refs(&bound))?;
         if let Some(sum) = sum {
@@ -127,11 +137,16 @@ impl Engine for PgEngine {
         Ok(rows.len())
     }
 
-    fn exec_prepared(&mut self, args: &[Arg]) -> BoxResult<()> {
-        let stmt = self.stmt.as_ref().expect("prepare first");
+    fn exec_prepared(&mut self, slot: usize, args: &[Arg]) -> BoxResult<()> {
+        let stmt = &self.stmts[slot];
         let bound = coerce_args(args, stmt)?;
         self.client.execute(stmt, &bound_refs(&bound))?;
         Ok(())
+    }
+
+    fn observe_int(&self, sql: &str) -> BoxResult<i64> {
+        let mut reader = Client::connect(&self.config, NoTls)?;
+        Ok(reader.query_one(sql, &[])?.try_get(0)?)
     }
 
     fn query_int(&mut self, sql: &str) -> BoxResult<i64> {

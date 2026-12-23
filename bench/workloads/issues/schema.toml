@@ -1,0 +1,15 @@
+# * primary key, + indexed integer, # unindexed integer, bare text.
+[tables]
+organizations = "*id org_name"
+people = "*id display_name"
+teams = "*id +org_id team_name"
+memberships = "+team_id +person_id"
+projects = "*id +org_id +team_id project_name"
+milestones = "*id +project_id milestone_name"
+issues = "*id +project_id +author_id +milestone_id #status #priority title #created #updated"
+comments = "*id +issue_id +author_id body #posted"
+labels = "*id +org_id label_name"
+issue_labels = "+issue_id +label_id"
+assignments = "+issue_id +person_id"
+activity = "*id +issue_id event_name #occurred"
+dependencies = "+issue_id +blocker_id"

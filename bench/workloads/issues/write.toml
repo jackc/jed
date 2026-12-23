@@ -1,0 +1,31 @@
+[write]
+setup = [
+ "DROP TABLE IF EXISTS wb_activity", "DROP TABLE IF EXISTS wb_labels",
+ "DROP TABLE IF EXISTS wb_comments", "DROP TABLE IF EXISTS wb_issues",
+ "CREATE TABLE wb_issues (id bigint PRIMARY KEY, project_id bigint, title text, replies bigint)",
+ "CREATE INDEX wb_project ON wb_issues(project_id,id)",
+ "CREATE TABLE wb_comments (id bigint PRIMARY KEY, issue_id bigint, body text)",
+ "CREATE INDEX wb_thread ON wb_comments(issue_id,id)",
+ "CREATE TABLE wb_labels (issue_id bigint, label_id bigint, PRIMARY KEY(issue_id,label_id))",
+ "CREATE TABLE wb_activity (id bigint PRIMARY KEY, issue_id bigint, event_name text)",
+ "INSERT INTO wb_issues WITH RECURSIVE g(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM g WHERE x<@rows) SELECT x,1,'Initial ticket',0 FROM g"
+]
+create = [
+ {sql="INSERT INTO wb_issues VALUES ($1,1,$2,0)",args=[1,2]},
+ {sql="INSERT INTO wb_labels VALUES ($1,1)",args=[1]},
+ {sql="INSERT INTO wb_labels VALUES ($1,2)",args=[1]},
+ {sql="INSERT INTO wb_activity VALUES ($1,$1,'created')",args=[1]},
+ {sql="SELECT id,title FROM wb_issues WHERE id=$1",args=[1],query=true}
+]
+comment = [
+ {sql="INSERT INTO wb_comments VALUES ($1,$2,$3)",args=[1,3,2]},
+ {sql="UPDATE wb_issues SET replies=replies+1 WHERE id=$1",args=[3]},
+ {sql="INSERT INTO wb_activity VALUES ($1,$2,'commented')",args=[1,3]},
+ {sql="SELECT id,replies FROM wb_issues WHERE id=$1",args=[3],query=true}
+]
+observer = "SELECT CAST(SUM(replies) AS bigint) FROM wb_issues WHERE project_id=1"
+verify_create = """SELECT CAST(CASE WHEN (SELECT COUNT(*) FROM wb_issues)=@rows+@samples
+AND (SELECT COUNT(*) FROM wb_activity)=@samples AND (SELECT COUNT(*) FROM wb_labels)=2*@samples THEN 1 ELSE 0 END AS bigint)"""
+verify_comment = """SELECT CAST(CASE WHEN (SELECT SUM(replies) FROM wb_issues)=@samples
+AND (SELECT COUNT(*) FROM wb_activity)=@samples AND (SELECT COUNT(*) FROM wb_comments)=@samples THEN 1 ELSE 0 END AS bigint)"""
+import = "INSERT INTO wb_issues VALUES ($1,1,$2,0)"

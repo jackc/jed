@@ -36,7 +36,7 @@ class JedEngine implements Engine {
   private readonly db: Database;
   // The persistent connection the bench drives (BEGIN/COMMIT/ROLLBACK span calls).
   private readonly sess: Session;
-  private stmt: PreparedStatement | null = null;
+  private stmts: PreparedStatement[] = [];
   private readonly dataDir: string;
   private readonly dataset: string;
   private readonly scratch: string | null;
@@ -54,15 +54,30 @@ class JedEngine implements Engine {
   }
 
   async prepare(sql: string): Promise<void> {
-    this.stmt = this.sess.prepareStatement(sql);
+    this.stmts.push(this.sess.prepareStatement(sql));
   }
 
-  async queryPrepared(args: Arg[], sum: Checksum | null): Promise<number> {
-    return drainRows(this.sess.queryPrepared(this.stmt!, bindArgs(args)), sum);
+  async queryPrepared(args: Arg[], sum: Checksum | null, slot = 0): Promise<number> {
+    return drainRows(this.sess.queryPrepared(this.stmts[slot], bindArgs(args)), sum);
   }
 
-  async execPrepared(args: Arg[]): Promise<void> {
-    this.sess.executePrepared(this.stmt!, bindArgs(args));
+  async execPrepared(args: Arg[], slot = 0): Promise<void> {
+    this.sess.executePrepared(this.stmts[slot], bindArgs(args));
+  }
+
+  async observeInt(sql: string): Promise<bigint> {
+    const reader = this.db.readSession();
+    try {
+      const rows = reader.query(sql, []);
+      try {
+        for (const row of rows) if (row[0].kind === "int") return row[0].int;
+      } finally {
+        rows.close();
+      }
+      throw new Error("invalid observer result");
+    } finally {
+      reader.close();
+    }
   }
 
   async queryInt(sql: string): Promise<bigint> {

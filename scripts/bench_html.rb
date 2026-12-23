@@ -31,6 +31,14 @@ results = BenchResults.load_dir(run_dir)
 baseline = baseline_dir && BenchResults.load_dir(baseline_dir)
 failures = BenchResults.verification_failures(results, baseline)
 
+outcomes = File.join(run_dir, "outcomes.json")
+if File.file?(outcomes)
+  JSON.parse(File.read(outcomes)).each do |entry|
+    next if entry["status"] == "ok"
+    failures << entry.values_at("driver", "bench", "status").join(" · ")
+  end
+end
+
 run_fp = results.first["fingerprint"]
 baseline_fp = baseline&.first&.fetch("fingerprint")
 fingerprint_warning = baseline && baseline_fp != run_fp
@@ -38,6 +46,20 @@ fingerprint_warning = baseline && baseline_fp != run_fp
 joined = baseline ? BenchResults.join_runs(results, baseline) : []
 model = BenchResults.report_model(results, joined)
 sections = model[:sections]
+workload = File.join(run_dir, "benchmarks.toml")
+if File.file?(workload)
+  require_relative "lib/bundle_setup"
+  require "toml-rb"
+  definitions = TomlRB.load_file(workload).fetch("bench").to_h { |b| [b.fetch("name"), b] }
+  sections.each do |section|
+    entry = definitions.fetch(section[:bench])
+    section[:sql] = entry["sql"] || entry.fetch("step", []).map { |step| step.fetch("sql") }.join("; ")
+    name = section[:bench]
+    if name.match?(/\A[a-z0-9_]+\z/) && File.file?(File.join(run_dir, "plans", "#{name}.json"))
+      section[:plan] = "plans/#{name}.json"
+    end
+  end
+end
 baseline_only_benches = model[:baseline_only_benches]
 
 template = <<~'HTML'
@@ -102,6 +124,7 @@ template = <<~'HTML'
   <% sections.each do |s| -%>
   <section>
   <h2><%= h(s[:bench]) %> <span class="dataset"><%= h(s[:dataset]) %></span></h2>
+  <% if s[:plan] -%><a href="<%= h(s[:plan]) %>">View query plans</a><% end -%>
   <% if s[:description] -%><p class="desc"><%= h(s[:description]) %></p><% end -%>
   <% if s[:sql] -%><p class="sql"><code><%= h(s[:sql]) %></code></p><% end -%>
   <p class="subtitle"><%= h(s[:subtitle]) %></p>

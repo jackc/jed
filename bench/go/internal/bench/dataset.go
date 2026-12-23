@@ -25,12 +25,14 @@ type Dataset struct {
 // non-empty one restricts the table to those engines (the gin dataset's array table is
 // jed+postgres only — SQLite has no array type or GIN).
 type Table struct {
-	Name    string   `toml:"name"`
-	Rows    int      `toml:"rows"`
-	Seed    uint64   `toml:"seed"`
-	Engines []string `toml:"engines"` // empty = all
-	Column  []Column `toml:"column"`
-	Index   []Index  `toml:"index"`
+	Analyze     bool     `toml:"analyze"`
+	InputSHA256 string   `toml:"input_sha256"` // normalized, headerless CSV in the corpus directory
+	Name        string   `toml:"name"`
+	Rows        int      `toml:"rows"`
+	Seed        uint64   `toml:"seed"`
+	Engines     []string `toml:"engines"` // empty = all
+	Column      []Column `toml:"column"`
+	Index       []Index  `toml:"index"`
 }
 
 // AppliesTo reports whether the table is generated for an engine.
@@ -132,7 +134,7 @@ func columnType(engine string, c Column) string {
 	panic(fmt.Sprintf("no type map for engine %q type %q", engine, c.Type))
 }
 
-// DDL derives the CREATE TABLE + CREATE INDEX statements for one engine — the dataset
+// DDL derives the table, indexes and optional statistics statements for one engine — the dataset
 // spec is declarative; literal SQL never appears in datasets.toml.
 func (t *Table) DDL(engine string) []string {
 	cols := make([]string, len(t.Column))
@@ -157,6 +159,9 @@ func (t *Table) DDL(engine string) []string {
 			where = " WHERE " + ix.Where // a partial index (indexes.md §9)
 		}
 		stmts = append(stmts, fmt.Sprintf("CREATE INDEX %s ON %s%s (%s)%s", ix.Name, t.Name, using, strings.Join(ix.Columns, ", "), where))
+	}
+	if t.Analyze {
+		stmts = append(stmts, "ANALYZE "+t.Name)
 	}
 	return stmts
 }

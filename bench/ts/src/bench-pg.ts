@@ -17,7 +17,7 @@ type Sql = ReturnType<typeof postgres>;
 class PgEngine implements Engine {
   readonly arrayParams = true; // an int_array parameter binds as a bigint[] (benchmarks.md §3)
   private readonly sql: Sql;
-  private query = "";
+  private queries: string[] = [];
 
   constructor(sql: Sql) {
     this.sql = sql;
@@ -28,11 +28,13 @@ class PgEngine implements Engine {
   }
 
   async prepare(sql: string): Promise<void> {
-    this.query = sql; // postgres.js prepares (and caches) on first execution
+    this.queries.push(sql); // postgres.js prepares (and caches) on first execution
   }
 
-  async queryPrepared(args: Arg[], sum: Checksum | null): Promise<number> {
-    const result = await this.sql.unsafe(this.query, args as never[], { prepare: true }).values();
+  async queryPrepared(args: Arg[], sum: Checksum | null, slot = 0): Promise<number> {
+    const result = await this.sql
+      .unsafe(this.queries[slot], args as never[], { prepare: true })
+      .values();
     if (sum !== null) {
       const columns = result.columns ?? [];
       for (const row of result) {
@@ -54,8 +56,17 @@ class PgEngine implements Engine {
     return result.length;
   }
 
-  async execPrepared(args: Arg[]): Promise<void> {
-    await this.sql.unsafe(this.query, args as never[], { prepare: true });
+  async execPrepared(args: Arg[], slot = 0): Promise<void> {
+    await this.sql.unsafe(this.queries[slot], args as never[], { prepare: true });
+  }
+
+  async observeInt(sql: string): Promise<bigint> {
+    const reader = new PgEngine(connect("scratch"));
+    try {
+      return await reader.queryInt(sql);
+    } finally {
+      await reader.close();
+    }
   }
 
   async queryInt(sql: string): Promise<bigint> {
@@ -79,20 +90,24 @@ class PgEngine implements Engine {
   }
 }
 
+function connect(dataset: string): Sql {
+  return postgres({
+    host: process.env.PGHOST ?? "localhost",
+    // Explicit: the benchmark cluster is per-checkout and listens on a port from this checkout's
+    // allocated block, not 5432.
+    port: Number(process.env.PGPORT) || 5432,
+    user: process.env.PGUSER ?? "postgres",
+    database: `jed_bench_${dataset}`,
+    max: 1,
+  });
+}
+
 await mainWith({
   engine: "postgres",
   lang: "ts",
   variant: "porsager",
   async open(_dataDir: string, dataset: string): Promise<Engine> {
-    const sql = postgres({
-      host: process.env.PGHOST ?? "localhost",
-      // Explicit: the benchmark cluster is per-checkout and listens on a port from this checkout's
-      // allocated block, not 5432.
-      port: Number(process.env.PGPORT) || 5432,
-      user: process.env.PGUSER ?? "postgres",
-      database: `jed_bench_${dataset}`,
-      max: 1,
-    });
+    const sql = connect(dataset);
     if (dataset === "scratch") {
       // bench-setup created the empty scratch database once; reset it per run.
       await sql.unsafe("DROP TABLE IF EXISTS scratch");

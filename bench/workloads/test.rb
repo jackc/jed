@@ -1,0 +1,74 @@
+# frozen_string_literal: true
+
+# Generator contracts not observable through a timed query.
+require "tmpdir"
+require_relative "setup"
+require_relative "run"
+
+def check(condition, message)
+  raise message unless condition
+end
+
+tracker = Workloads::Tracker.new("smoke")
+tables = Workloads::Tracker::TABLES.keys.to_h do |name|
+  rows = tracker.rows(name).to_a
+  check(rows == tracker.rows(name).to_a, "unstable #{name}")
+  [name, rows]
+end
+projects = tables.fetch("projects").to_h { |id, org, team, _| [id, [org, team]] }
+milestones = tables.fetch("milestones").to_h { |id, project, _| [id, project] }
+issues = tables.fetch("issues")
+tickets = issues.to_h { |id, project, *_| [id, project] }
+issues.each do |_, project, author, milestone, _, _, _, created, updated|
+  check(milestones.fetch(milestone) == project, "wrong release")
+  check(tables.fetch("memberships").include?([projects.fetch(project).last, author]), "reporter outside team")
+  check(created <= updated, "issue chronology")
+end
+check(tickets.values.count { |p| p <= 2 } == 240, "hot projects")
+comments = tables.fetch("comments")
+check(comments.size == 3000 && comments.count { |c| c[2] <= 4 } == 2100, "prolific users")
+counts = comments.map { |c| c[1] }.tally
+check(counts.size < tracker.issues && counts.values.max > 100, "thread skew")
+comments.each do |_, issue, _, _, posted|
+  created, updated = issues.fetch(issue - 1).last(2)
+  check(posted.between?(created, updated), "comment chronology")
+end
+%w[issue_labels assignments dependencies memberships].each do |name|
+  edges = tables.fetch(name)
+  check(edges.uniq == edges, "duplicate #{name}")
+end
+check(tables.fetch("dependencies").all? { |id, other| tickets.key?(other) && other < id }, "dependency cycle")
+medium = Workloads::Tracker.new("medium")
+check(medium.issues == 10_000 && medium.projects == 500, "medium scale")
+check(Workloads::Tracker::THREADS.sum == 1000 && Workloads::Tracker::THREADS.size == 100, "thread schedule")
+
+rows = Workloads::Taxi.rows("trips", Workloads::Taxi.source("smoke")).to_a
+check(rows.size == 8 && rows.first.last == 720 && rows[2].last == -60, "taxi durations")
+check(Workloads.integer_field("10.01", 100) == 1001, "money rounding")
+begin
+  Workloads.integer_field("0.001", 100)
+  raise "accepted fractional cents"
+rescue ArgumentError
+  # Expected.
+end
+
+Dir.mktmpdir do |dir|
+  schema = Workloads::Taxi::PLAN.fetch("tables").fetch("trips")
+  indexed = Workloads.table(dir, "trips", schema, rows, true)
+  scan = Workloads.table(dir, "trips", schema, rows, false)
+  check(indexed.fetch("index").size == 2 && scan.fetch("index").empty?, "taxi index choice")
+  check(indexed.fetch("input_sha256") == scan.fetch("input_sha256"), "indexes changed rows")
+end
+
+reports = Workloads.tracker_cases("fixture", tracker, true).to_h { |b| [b["name"], b] }
+%w[team_cte team_flat triage].each do |name|
+  first = reports.fetch("issues_first_#{name}")
+  warm = reports.fetch("issues_#{name}")
+  check(first["sql"] == warm["sql"] && first["warmup"].zero? && warm["warmup"].positive?, "first and repeat")
+end
+check(reports.fetch("issues_team_cte")["sql"].scan(/\bJOIN\b/).size == 7, "lost eight-table report")
+check(reports.fetch("issues_release")["sql"].scan(/\bJOIN\b/).size == 9, "lost ten-table report")
+%w[handoffs ownership].each do |name|
+  check(reports.fetch("issues_#{name}")["sql"].scan(/\bJOIN\b/).size == 5, "lost six-table CTE")
+end
+puts "Application generator and query checks passed"

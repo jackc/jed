@@ -21,7 +21,7 @@ fn main() {
 
 struct SqliteEngine {
     conn: Connection,
-    sql: String, // the current bench statement, ?N-rewritten
+    sql: Vec<String>, // prepared statements, ?N-rewritten
     data_dir: String,
     dataset: String,
     scratch: Option<String>,
@@ -61,7 +61,7 @@ fn open(data_dir: &str, dataset: &str) -> BoxResult<Box<dyn Engine>> {
     conn.pragma_update(None, "synchronous", "FULL")?;
     Ok(Box::new(SqliteEngine {
         conn,
-        sql: String::new(),
+        sql: Vec::new(),
         data_dir: data_dir.to_string(),
         dataset: dataset.to_string(),
         scratch,
@@ -97,13 +97,19 @@ impl Engine for SqliteEngine {
     }
 
     fn prepare(&mut self, sql: &str) -> BoxResult<()> {
-        self.sql = rewrite_placeholders(sql);
-        self.conn.prepare_cached(&self.sql)?; // warm the cache; surface errors now
+        let sql = rewrite_placeholders(sql);
+        self.conn.prepare_cached(&sql)?;
+        self.sql.push(sql); // warm the cache; surface errors now
         Ok(())
     }
 
-    fn query_prepared(&mut self, args: &[Arg], mut sum: Option<&mut Checksum>) -> BoxResult<usize> {
-        let mut stmt = self.conn.prepare_cached(&self.sql)?;
+    fn query_prepared(
+        &mut self,
+        slot: usize,
+        args: &[Arg],
+        mut sum: Option<&mut Checksum>,
+    ) -> BoxResult<usize> {
+        let mut stmt = self.conn.prepare_cached(&self.sql[slot])?;
         let cols = stmt.column_count();
         bind(&mut stmt, args)?;
         let mut rows = stmt.raw_query();
@@ -125,11 +131,17 @@ impl Engine for SqliteEngine {
         Ok(n)
     }
 
-    fn exec_prepared(&mut self, args: &[Arg]) -> BoxResult<()> {
-        let mut stmt = self.conn.prepare_cached(&self.sql)?;
+    fn exec_prepared(&mut self, slot: usize, args: &[Arg]) -> BoxResult<()> {
+        let mut stmt = self.conn.prepare_cached(&self.sql[slot])?;
         bind(&mut stmt, args)?;
         stmt.raw_execute()?;
         Ok(())
+    }
+
+    fn observe_int(&self, sql: &str) -> BoxResult<i64> {
+        let path = self.conn.path().ok_or("expected SQLite file")?;
+        let reader = Connection::open(path)?;
+        Ok(reader.query_row(sql, [], |row| row.get(0))?)
     }
 
     fn query_int(&mut self, sql: &str) -> BoxResult<i64> {
