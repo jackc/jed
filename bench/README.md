@@ -89,6 +89,9 @@ The [terminal decimal results](typed-execution/results/2026-12-23-terminal-decim
 measure exact arithmetic through LIMIT and OFFSET and the effect on later aggregates.
 The [decimal predicate results](typed-execution/results/2026-12-23-decimal-predicates/report.md)
 measure filters on stored values, products and aliases before LIMIT and GROUP BY.
+The [decimal extrema results](typed-execution/results/2026-12-23-decimal-extrema/report.md)
+measure whole and grouped MIN and MAX, including shared computed operands,
+ordering and Rust group storage.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
