@@ -79,6 +79,8 @@ The [TypeScript primary-key profile](typed-execution/results/2026-12-22-ts-keys/
 compares elided and separately stored copies of the same integers.
 The [TypeScript integer input profile](typed-execution/results/2026-12-22-ts-inputs/report.md)
 measures repeated reads across filters, grouping and CTE projections.
+The [terminal projection results](typed-execution/results/2026-12-22-terminal/report.md)
+compare forward, reverse and chained LIMIT windows in Rust and TypeScript.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
@@ -88,7 +90,7 @@ command as `$run` below.
 mise run bench:typed-executor --check
 mise run bench:typed-executor
 mise run bench:typed-executor --trace "$run"
-mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-ts-inputs/before
+mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-terminal/before
 ```
 
 The Go setup worker creates one file from five existing 100,000-row
@@ -112,7 +114,11 @@ untimed pass. Supply the timing directory to check every result against
 it. Counters cover packed leaf row reconstruction, row spool pushes,
 scratch files, and committed input batches and rows at each core's inline
 pipeline boundary. The derived, inline and empty cases must consume all
-100,000 inputs in batches with zero packed row reconstructions. For the
+100,000 inputs in batches with zero packed row reconstructions.
+For finite windows in Rust and TypeScript, `terminal_inputs` counts
+committed source positions, including those skipped by OFFSET or a filter.
+The trace checks the exact prefix and requires zero packed rows, spool
+pushes and scratch files for each of the five terminal windows. For the
 materialized and shared CTEs the trace also checks that spool pushes
 stay bounded by the number of readers. Rust and TypeScript count the
 rows stored in typed CTE blocks and read from them. The limited integer
