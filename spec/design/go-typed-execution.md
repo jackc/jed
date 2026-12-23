@@ -5450,3 +5450,22 @@ Transfer winner columns to group output in creation order. Direct ordering
 and LIMIT can select positions on the nullable coefficients. Construct a
 decimal at its original scale only when a selected row, an expression or
 the ordinary executor reads the value.
+
+### Decimal grouping keys in Rust and TypeScript
+
+For a single fixed decimal grouping expression, the bound slot gives
+every row the same display scale. Group by the full signed coefficient
+with a separate NULL identity. This holds for stored keys, arithmetic
+and projected aliases, including scales that have been normalized on
+input. No per-row rescaling or decimal string key is needed. Use the
+ordinary group table when a common scale and bounded coefficient are
+unavailable.
+
+Evaluate computed keys after filtering. A key and an aggregate operand
+can share arithmetic within a stage. Keep the logical expression charges
+and charge [hashing](cost.md) for the key payload on every accepted row,
+including duplicates. Add that payload to the [resident table](memory.md)
+only on group creation. Retain nullable coefficients in creation order,
+alongside the aggregate columns, so HAVING, ordering and output can reuse
+the same scale. Preserve ordinary replay for a width miss, a potential
+limit crossing or spill.

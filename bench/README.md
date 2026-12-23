@@ -112,7 +112,8 @@ so compare matching orders across revisions. For a shorter comparison,
 add `--terminal-only` to either order. This runs the point lookup, fifteen
 terminal windows and six aggregate controls. Use `--decimal-only` to
 compare decimal filters and projections alongside integer and text windows
-and eleven decimal aggregates, including six MIN and MAX workloads.
+and sixteen decimal aggregates, including six MIN and MAX workloads and
+five decimal grouping workloads.
 In that subset `--aggregates-first` moves those aggregates to the front.
 Use the full plan for traces.
 
