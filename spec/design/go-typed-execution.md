@@ -5441,8 +5441,10 @@ digit groups. NULL and zero have no payload. Preserve ordinary replay on
 a width miss, possible guard crossing or spill.
 
 Use the group creation ordinal to index both winners and shared totals.
-In Rust, keep one contiguous total column per shared operand so adding
-a mixed MIN/MAX and SUM/AVG group needs no separate total allocation.
+In Rust, keep one contiguous total column per shared operand. Store
+integer results and text winners in their own columns as well. This
+avoids allocating a row of integer slots for every group, including
+placeholders for decimal results.
 
 Transfer winner columns to group output in creation order. Direct ordering
 and LIMIT can select positions on the nullable coefficients. Construct a

@@ -188,39 +188,34 @@ fn take_row(cols: &mut [Column], i: usize) -> Row {
 }
 
 pub(super) fn finalize(
-    groups: Vec<Group>,
+    keys: Vec<Option<i64>>,
     mut folds: Vec<Fold>,
     totals: Vec<Vec<fixed::Total>>,
     plan: &SelectPlan,
     meter: &Meter,
 ) -> Result<GroupOutput> {
-    let n = groups.len();
+    let n = keys.len();
     let width = plan.group_keys.len();
     let mut cols = Vec::with_capacity(width + folds.len());
     if width != 0 {
-        cols.push(Column::Integer(Vec::with_capacity(n)));
+        cols.push(Column::Integer(keys));
     }
     for op in &mut folds {
         cols.push(match op {
             Fold::Text(..) => Column::Text(Vec::with_capacity(n)),
             Fold::Decimal { .. } => Column::Numeric(Vec::with_capacity(n)),
             Fold::Extremum { slot, values, .. } => Column::Fixed(*slot, std::mem::take(values)),
-            _ => Column::Integer(Vec::with_capacity(n)),
+            Fold::Integer(_, values) => Column::Integer(std::mem::take(values)),
         });
     }
-    for (at, g) in groups.into_iter().enumerate() {
+    for at in 0..n {
         meter.poll()?;
-        if width != 0
-            && let Column::Integer(keys) = &mut cols[0]
-        {
-            keys.push(g.key);
-        }
-        let mut winners = g.winners.into_iter();
-        for ((col, op), value) in cols[width..].iter_mut().zip(&folds).zip(g.values) {
+        for (col, op) in cols[width..].iter_mut().zip(&mut folds) {
             match (col, op) {
-                (Column::Integer(v), _) => v.push(value),
-                (Column::Fixed(..), _) => {}
-                (Column::Text(v), _) => v.push(winners.next().unwrap().map(|w| w.value)),
+                (Column::Integer(_) | Column::Fixed(..), _) => {}
+                (Column::Text(v), Fold::Text(_, _, winners)) => {
+                    v.push(winners[at].take().map(|w| w.value))
+                }
                 (
                     Column::Numeric(v),
                     Fold::Decimal {

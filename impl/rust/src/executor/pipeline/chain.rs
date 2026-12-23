@@ -392,15 +392,21 @@ impl Window {
     }
 }
 
-enum Fold {
+enum IntegerFold {
     Star,
     Count(usize),
     Sum(usize),
     Min(usize),
     Max(usize),
-    Text(usize, bool),
     CountText(usize),
     CountDecimal(usize),
+}
+
+// Each result has one column indexed by group creation order. SUM
+// and AVG reference a shared total column by index.
+enum Fold {
+    Integer(IntegerFold, Vec<Option<i64>>),
+    Text(usize, bool, Vec<Option<Winner>>),
     Extremum {
         slot: fixed::Slot,
         min: bool,
@@ -421,6 +427,7 @@ impl Fold {
         fixed: &fixed::Program,
         totals: &mut Vec<usize>,
     ) -> Option<Self> {
+        let integer = |op| Some(Self::Integer(op, Vec::new()));
         if !vectorized_spec_eligible(spec) {
             return None;
         }
@@ -428,10 +435,12 @@ impl Fold {
             && let Some(slot) = text[c]
         {
             return match spec.plan {
-                AggPlan::Count => Some(Self::CountText(slot)),
-                AggPlan::Min | AggPlan::Max if spec.collation.is_none() => {
-                    Some(Self::Text(slot, matches!(spec.plan, AggPlan::Min)))
-                }
+                AggPlan::Count => integer(IntegerFold::CountText(slot)),
+                AggPlan::Min | AggPlan::Max if spec.collation.is_none() => Some(Self::Text(
+                    slot,
+                    matches!(spec.plan, AggPlan::Min),
+                    Vec::new(),
+                )),
                 _ => None,
             };
         }
@@ -439,7 +448,7 @@ impl Fold {
             && let Some(&Some(slot)) = fixed.columns.get(c)
         {
             if matches!(spec.plan, AggPlan::Count) {
-                return Some(Self::CountDecimal(slot.index));
+                return integer(IntegerFold::CountDecimal(slot.index));
             }
             if matches!(spec.plan, AggPlan::Min | AggPlan::Max) && spec.collation.is_none() {
                 return Some(Self::Extremum {
@@ -464,11 +473,11 @@ impl Fold {
             });
         }
         match (&spec.plan, operand) {
-            (AggPlan::CountStar, None) => Some(Self::Star),
-            (AggPlan::Count, Some(c)) => Some(Self::Count(c)),
-            (AggPlan::SumInt, Some(c)) => Some(Self::Sum(c)),
-            (AggPlan::Min, Some(c)) => Some(Self::Min(c)),
-            (AggPlan::Max, Some(c)) => Some(Self::Max(c)),
+            (AggPlan::CountStar, None) => integer(IntegerFold::Star),
+            (AggPlan::Count, Some(c)) => integer(IntegerFold::Count(c)),
+            (AggPlan::SumInt, Some(c)) => integer(IntegerFold::Sum(c)),
+            (AggPlan::Min, Some(c)) => integer(IntegerFold::Min(c)),
+            (AggPlan::Max, Some(c)) => integer(IntegerFold::Max(c)),
             _ => None,
         }
     }
@@ -477,12 +486,6 @@ impl Fold {
 struct Winner {
     value: String,
     chars: usize,
-}
-
-struct Group {
-    key: Option<i64>,
-    values: Vec<Option<i64>>,
-    winners: Vec<Option<Winner>>,
 }
 
 fn update_winner(
@@ -597,7 +600,7 @@ struct Chain {
     folds: Vec<Fold>,
     totals: Vec<Vec<fixed::Total>>,
     index: HashMap<Option<i64>, usize>,
-    groups: Vec<Group>,
+    keys: Vec<Option<i64>>,
     budget: Budget,
     kept: i64,
     done: bool,
@@ -705,7 +708,7 @@ impl Chain {
             folds,
             totals: totals.into_iter().map(|_| Vec::new()).collect(),
             index: HashMap::new(),
-            groups: Vec::new(),
+            keys: Vec::new(),
             budget,
             kept: 0,
             done: false,
@@ -713,41 +716,35 @@ impl Chain {
     }
 
     fn create(
-        groups: &mut Vec<Group>,
+        keys: &mut Vec<Option<i64>>,
         folds: &mut [Fold],
         totals: &mut [Vec<fixed::Total>],
         budget: &mut Budget,
         key: Option<i64>,
         meter: &Meter,
     ) -> std::result::Result<usize, ()> {
-        let at = groups.len();
+        let at = keys.len();
         if !budget.groups(meter, at as i64 + 1) {
             return Err(());
         }
         for column in totals {
             column.push(fixed::Total::default());
         }
-        let mut winners = Vec::new();
-        let values = folds
-            .iter_mut()
-            .map(|op| match op {
-                Fold::Star | Fold::Count(_) | Fold::CountText(_) | Fold::CountDecimal(_) => Some(0),
-                Fold::Extremum { values, .. } => {
-                    values.push(None);
-                    None
-                }
-                Fold::Text(..) => {
-                    winners.push(None);
-                    None
-                }
-                _ => None,
-            })
-            .collect();
-        groups.push(Group {
-            key,
-            values,
-            winners,
-        });
+        keys.push(key);
+        for op in folds {
+            match op {
+                Fold::Integer(op, values) => values.push(match op {
+                    IntegerFold::Star
+                    | IntegerFold::Count(_)
+                    | IntegerFold::CountText(_)
+                    | IntegerFold::CountDecimal(_) => Some(0),
+                    _ => None,
+                }),
+                Fold::Extremum { values, .. } => values.push(None),
+                Fold::Text(_, _, winners) => winners.push(None),
+                Fold::Decimal { .. } => {}
+            }
+        }
         Ok(at)
     }
 
@@ -797,7 +794,7 @@ impl Chain {
                 Entry::Occupied(e) => *e.get(),
                 Entry::Vacant(e) => {
                     let at = Self::create(
-                        &mut self.groups,
+                        &mut self.keys,
                         &mut self.folds,
                         &mut self.totals,
                         &mut self.budget,
@@ -812,12 +809,10 @@ impl Chain {
             0
         };
         *pending += self.folds.len() as i64 * COSTS.aggregate_accumulate;
-        let group = &mut self.groups[at];
-        let mut winners = group.winners.iter_mut();
-        for (state, op) in group.values.iter_mut().zip(&mut self.folds) {
+        for op in &mut self.folds {
             match *op {
-                Fold::Text(c, min) => {
-                    let winner = winners.next().unwrap();
+                Fold::Text(c, min, ref mut winners) => {
+                    let winner = &mut winners[at];
                     if let Some(v) = text[c] {
                         update_winner(winner, v, min, pending, &mut self.budget, meter)?;
                     }
@@ -845,9 +840,6 @@ impl Chain {
                     }
                     *winner = Some(x);
                 }
-                Fold::CountDecimal(i) => {
-                    *state = Some(state.unwrap() + i64::from(self.fixed.values[i].is_some()))
-                }
                 Fold::Decimal {
                     slot, index, first, ..
                 } => {
@@ -863,22 +855,35 @@ impl Chain {
                         }
                     }
                 }
-                Fold::CountText(c) => *state = Some(state.unwrap() + i64::from(text[c].is_some())),
-                Fold::Star => *state = Some(state.unwrap() + 1),
-                Fold::Count(c) => *state = Some(state.unwrap() + i64::from(get(c).is_some())),
-                Fold::Sum(c) => {
-                    if let Some(v) = get(c) {
-                        *state = Some(state.unwrap_or(0).checked_add(v).ok_or(())?)
-                    }
-                }
-                Fold::Min(c) => {
-                    if let Some(v) = get(c) {
-                        *state = Some(state.unwrap_or(v).min(v))
-                    }
-                }
-                Fold::Max(c) => {
-                    if let Some(v) = get(c) {
-                        *state = Some(state.unwrap_or(v).max(v))
+                Fold::Integer(ref op, ref mut values) => {
+                    let state = &mut values[at];
+                    match *op {
+                        IntegerFold::CountDecimal(i) => {
+                            *state =
+                                Some(state.unwrap() + i64::from(self.fixed.values[i].is_some()))
+                        }
+                        IntegerFold::CountText(c) => {
+                            *state = Some(state.unwrap() + i64::from(text[c].is_some()))
+                        }
+                        IntegerFold::Star => *state = Some(state.unwrap() + 1),
+                        IntegerFold::Count(c) => {
+                            *state = Some(state.unwrap() + i64::from(get(c).is_some()))
+                        }
+                        IntegerFold::Sum(c) => {
+                            if let Some(v) = get(c) {
+                                *state = Some(state.unwrap_or(0).checked_add(v).ok_or(())?)
+                            }
+                        }
+                        IntegerFold::Min(c) => {
+                            if let Some(v) = get(c) {
+                                *state = Some(state.unwrap_or(v).min(v))
+                            }
+                        }
+                        IntegerFold::Max(c) => {
+                            if let Some(v) = get(c) {
+                                *state = Some(state.unwrap_or(v).max(v))
+                            }
+                        }
                     }
                 }
             }
@@ -895,7 +900,7 @@ impl Chain {
 
     fn finish(self, plan: &SelectPlan, env: &EvalEnv, meter: &mut Meter) -> Result<Emitter> {
         meter.release_query(self.budget.held);
-        output::finalize(self.groups, self.folds, self.totals, plan, meter)?.emit(
+        output::finalize(self.keys, self.folds, self.totals, plan, meter)?.emit(
             self.budget.work,
             plan,
             env,
@@ -972,7 +977,7 @@ fn scan_leaves(
     // A whole-table fold owns one group even if WHERE rejects every row.
     if fold.key.is_none()
         && Chain::create(
-            &mut fold.groups,
+            &mut fold.keys,
             &mut fold.folds,
             &mut fold.totals,
             &mut fold.budget,
@@ -1037,7 +1042,7 @@ fn scan_leaves(
         if eager.is_some()
             && !fold.budget.admit(
                 meter,
-                eager_input.max(survivors + fold.groups.len() as i64 * fold.budget.state),
+                eager_input.max(survivors + fold.keys.len() as i64 * fold.budget.state),
             )
         {
             declined = true;
@@ -1100,7 +1105,7 @@ pub(crate) fn direct(
         meter.rewind(mark);
         return Ok(None);
     };
-    let output = output::finalize(fold.groups, fold.folds, fold.totals, plan, meter)?;
+    let output = output::finalize(fold.keys, fold.folds, fold.totals, plan, meter)?;
     meter.release_query(fold.budget.held);
     if eager && !output.try_overlap(survivors, meter) {
         meter.rewind(mark);
@@ -1174,7 +1179,7 @@ pub(super) fn materialized(
                 meter,
                 fold.stages.first(),
                 fold.kept,
-                fold.groups.len() as i64,
+                fold.keys.len() as i64,
             )
         {
             meter.rewind(mark);
