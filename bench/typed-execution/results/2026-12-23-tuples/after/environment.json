@@ -1,0 +1,11 @@
+{
+  "revision": "0f2725f4ff67fe96ad3038efb1c583b259eb0b5f",
+  "cpu": "2",
+  "limits": [
+    1000000000,
+    1000000000
+  ],
+  "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "node": "v26.10.0",
+  "go": "go version go1.28rc1 linux/amd64"
+}
