@@ -1,5 +1,5 @@
 # Exact fixed-scale arithmetic in inline producers and shared totals.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.aggregates, query.group_by, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.i64, types.text, types.decimal, types.decimal_signed_scale, resource.cost_metering, resource.cost_limit, resource.query_memory
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.logical_connectives, query.aggregates, query.group_by, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.i64, types.text, types.decimal, types.decimal_signed_scale, resource.cost_metering, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE prices (id integer PRIMARY KEY, k integer, price numeric(12,2), qty bigint, fee numeric(8,5), wide numeric(38,2), lot numeric(4,-2))
@@ -152,3 +152,19 @@ SELECT k,count(*),sum(x)::text FROM (SELECT k,price*qty AS x,qty FROM prices ORD
 1
 1
 732645587380632370.62
+
+# Both signs grow within a group, carry into a third group, and then
+# cancel to zero. A subsequent nonzero input must start growing again.
+statement ok
+INSERT INTO prices (id,k,price) VALUES (10,3,999999.95),(11,4,-999999.95),(12,3,0.04),(13,4,-0.04),(14,3,0.01),(15,4,-0.01),(16,3,-1000000),(17,4,1000000),(18,3,0.01),(19,4,-0.01)
+
+# max_query_memory_bytes: 8192
+query IIT nosort
+SELECT k,count(*),sum(price)::text FROM prices WHERE k>=3 AND price<>0.000 GROUP BY k ORDER BY k
+----
+3
+5
+0.01
+4
+5
+-0.01

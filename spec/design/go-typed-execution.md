@@ -5414,3 +5414,9 @@ Use the existing replay boundary on a width miss or possible cost
 crossing. In particular, a cursor resumes at its first uncommitted input
 and retains all previously returned rows. Unsupported expressions use
 ordinary evaluation with the same cost and memory limits.
+
+When folding the selected rows, a nonzero total that grows in magnitude
+without changing sign or group width already bounds the input's width.
+TypeScript can reuse that width for both the addition charge and the
+retained size. Check the exact widths on a carry, cancellation or first
+addition.

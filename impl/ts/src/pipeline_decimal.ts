@@ -328,11 +328,23 @@ export class DecimalTotals {
   add(i: number, x: bigint) {
     const count = this.counts[i]!;
     const old = this.sizes[i]!;
-    const before = count === 0 ? (this.scale + 3) >> 2 : old;
-    const groups = sizeOf(x);
-    this.work = Math.max(1, before, groups) - 1;
-    const sum = count === 0 ? x : this.sums[i]! + x;
-    const size = count === 0 ? groups : sizeOf(sum);
+    const prev = this.sums[i]!;
+    const sum = count === 0 ? x : prev + x;
+    // With like signs and no carry, the old width covers the input
+    // and the result. A zero total has no groups to reuse.
+    let size: number;
+    if (
+      old &&
+      (prev > 0n ? x >= 0n && sum < groupLimits[old]! : x <= 0n && sum > -groupLimits[old]!)
+    ) {
+      this.work = old - 1;
+      size = old;
+    } else {
+      const before = count === 0 ? (this.scale + 3) >> 2 : old;
+      const groups = sizeOf(x);
+      this.work = Math.max(1, before, groups) - 1;
+      size = count === 0 ? groups : sizeOf(sum);
+    }
     this.change = (size - old) * MEMORY_DECIMAL_GROUP;
     this.sums[i] = sum;
     this.sizes[i] = size;
