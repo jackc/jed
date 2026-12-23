@@ -2,19 +2,16 @@
 
 require "csv"
 require "json"
-require_relative "../../scripts/lib/tasks"
+require_relative "../../scripts/lib/bench_run"
 require_relative "../../scripts/lib/bundle_setup"
 require "toml-rb"
 
 module Workloads
   DATA = "bench/data/workloads"
 
-  def self.lock
+  def self.lock(&block)
     FileUtils.mkdir_p(DATA)
-    File.open("#{DATA}/workloads.lock", "a") do |f|
-      abort "another application benchmark is active" unless f.flock(File::LOCK_EX | File::LOCK_NB)
-      yield
-    end
+    BenchRun.lock(&block)
   end
 end
 

@@ -29,6 +29,8 @@ type Bench struct {
 	SQL               string              `toml:"sql"`
 	Warmup            int                 `toml:"warmup"`
 	Iterations        int                 `toml:"iterations"`
+	TimeMS            int64               `toml:"time_ms"`
+	CheckIterations   int                 `toml:"check_iterations"`
 	Seed              uint64              `toml:"seed"`
 	ExpectRowsPerIter int                 `toml:"expect_rows_per_iter"` // 0 = unchecked
 	Engines           []string            `toml:"engines"`              // empty = all

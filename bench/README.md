@@ -45,6 +45,46 @@ Wall-clock numbers are environment-relative and deliberately **not** part of `mi
 or the conformance contract — but every result carries an answer checksum and
 `bench:report` fails on any cross-engine disagreement.
 
+## Timing and resuming runs
+
+```sh
+mise run bench:run contradiction --time-ms 100
+mise run bench:run custom_plan_gin_common_tag,constant_folding_scan_bound
+mise run bench:run join_nway_cte_8 --fixed
+mise run bench:report bench/results/RUN
+mise run bench:run --resume bench/results/RUN
+mise run bench:workloads --resume bench/results/WORKLOAD_RUN
+mise run bench:run:test
+```
+
+Start the local PostgreSQL cluster with `mise run dev` and run
+`mise run bench:setup` before the standard suite. A filter matches a
+substring. Use a comma-separated list for multiple exact names.
+
+Each driver targets **700 ms per ordinary query or rollback benchmark**,
+stopping after a whole operation once it has collected the verification
+sample. The corpus count is the ceiling. Setup and up to five warmups
+are extra. A slow operation can exceed the target. Each driver reports
+its actual count. The run's `benchmarks.toml` records the budget, ceiling,
+warmup and verification sample for every selected case.
+
+Read checksums compare the first answer for constant SQL or the first eight
+seeded executions for parameterized SQL, limited by the authored count.
+Every iteration still drains and processes the rows. A rollback checks
+the final table count. Use `--fixed` to reproduce the full authored
+sequence and checksum. Cache-sensitive point lookups, serial inputs, cold
+opens, concurrent reads, committed writes and the application suites keep
+their fixed schedules.
+
+The task prints its resume command before measurement. Each complete JSONL
+line survives a later error or interrupt. Pass just `--resume` and that
+directory to reuse the saved settings. The interrupted case starts over,
+and successful drivers and application plans are reused. A changed checkout,
+corpus, input fingerprint or damaged completed file requires a fresh run.
+The terminal report accepts an explicit partial directory and returns a
+failure status to signal incomplete coverage. Automatic reports and diffs
+skip unfinished runs.
+
 ## Typed execution
 
 `mise run bench:typed-executor` runs the [shared plan](typed-execution/plan.json)

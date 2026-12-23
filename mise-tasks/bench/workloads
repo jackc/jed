@@ -2,7 +2,8 @@
 # frozen_string_literal: true
 #MISE description="Compare application workloads on Jed, SQLite and PostgreSQL"
 #MISE depends=["bench:workloads:build"]
-#USAGE arg "[suite]" help="smoke (default), bank, taxi, issues or all" default="smoke"
+#USAGE arg "[suite]" help="smoke (default), bank, taxi, issues or all"
+#USAGE flag "--resume <dir>" help="Continue an existing application run with the saved settings"
 #USAGE flag "--scale <size>" help="small, medium (default), large or xl (issues only)"
 #USAGE flag "--no-indexes" help="Omit secondary indexes for taxi and tracker reads"
 
@@ -43,11 +44,19 @@ def banking(bank, size)
   [read, *writes]
 end
 
-suite = ENV.fetch("usage_suite", "smoke")
+resume = ENV["usage_resume"]
+if resume
+  abort "resume uses saved workload settings" if ENV["usage_suite"] || ENV["usage_scale"] || ENV["usage_no_indexes"] == "true"
+  saved = JSON.parse(File.read("#{resume}/run.json"))
+  suite = saved.fetch("suite")
+  ENV["WORKLOAD_TIMEOUT"] ||= saved.fetch("timeout").to_s
+else
+  suite = ENV.fetch("usage_suite", "smoke")
+end
 abort "expected smoke, bank, taxi, issues or all" unless %w[smoke bank taxi issues all].include?(suite)
 smoke = suite == "smoke"
-size = ENV.fetch("usage_scale", smoke ? "smoke" : "medium")
-indexed = ENV["usage_no_indexes"] != "true"
+size = resume ? saved.fetch("scale") : ENV.fetch("usage_scale", smoke ? "smoke" : "medium")
+indexed = resume ? saved.fetch("indexes") : ENV["usage_no_indexes"] != "true"
 abort "smoke uses fixed inputs and indexes" if smoke && (size != "smoke" || !indexed)
 abort "invalid scale" unless smoke || %w[small medium large xl].include?(size)
 abort "xl is only for issues" if size == "xl" && suite != "issues"
@@ -56,13 +65,13 @@ abort "start this checkout's PostgreSQL with mise run dev" unless ENV["PGPORT"] 
 suites = smoke || suite == "all" ? %w[bank taxi issues] : [suite]
 plan = TomlRB.load_file("bench/workloads/workloads.toml")
 profile = smoke ? suite : "#{suite}-#{size}"
-dir = "bench/results/workloads-#{profile}-#{stamp}-#{Process.pid}"
+dir = resume || "bench/results/workloads-#{profile}-#{stamp}-#{Process.pid}"
 cases = []
 datasets = []
-metadata = {"suite" => suite, "scale" => size, "indexes" => indexed, "revision" => `git rev-parse HEAD`.strip,
+metadata = {"suite" => suite, "scale" => size, "indexes" => indexed,
             "dirty" => !`git status --porcelain`.empty?, "timeout" => Workloads.timeout}
 Workloads.lock do
-  Dir.mktmpdir("setup-", Workloads::DATA) do |staging|
+  run = Dir.mktmpdir("setup-", Workloads::DATA) do |staging|
     suites.each do |name|
       if name == "bank"
         cases.concat(banking(plan.fetch("bank"), size))
@@ -76,15 +85,13 @@ Workloads.lock do
     end
     names = cases.map { |b| b.fetch("name") }
     abort "ambiguous driver filters" if names.any? { |n| names.count { |other| other.include?(n) } != 1 }
-    FileUtils.mkdir_p(dir)
     sql = TomlRB.dump({"schema_version" => 1, "bench" => cases})
-    metadata["workload_sha256"] = Digest::SHA256.hexdigest(sql)
-    File.write("#{dir}/run.json", JSON.pretty_generate(metadata))
-    File.write("#{dir}/benchmarks.toml", sql)
     manifest = {"schema_version" => 1, "generator_version" => 3, "dataset" => datasets}
-    File.write("#{dir}/datasets.toml", TomlRB.dump(manifest))
+    checkpoint = BenchRun.new(dir, metadata, sql, TomlRB.dump(manifest), cases, resume: resume)
+    warn "To resume: mise run bench:workloads --resume #{dir}"
     FileUtils.cp("#{dir}/datasets.toml", staging)
     sh "bench/go/bin/bench-setup", staging, Workloads::DATA
+    checkpoint
   end
-  Workloads.run(dir, Workloads::DATA, cases, smoke ? plan.fetch("smoke") : nil)
+  Workloads.run(run, Workloads::DATA, cases, smoke ? plan.fetch("smoke") : nil)
 end

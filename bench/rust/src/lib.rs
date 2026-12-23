@@ -5,6 +5,7 @@
 
 use std::error::Error;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub type BoxResult<T> = Result<T, Box<dyn Error>>;
@@ -137,6 +138,8 @@ pub struct Bench {
     pub sql: String,
     pub warmup: usize,
     pub iterations: usize,
+    pub time_ms: i64,
+    pub check_iterations: usize,
     pub seed: u64,
     pub expect_rows_per_iter: Option<usize>,
     pub engines: Vec<String>,
@@ -286,6 +289,8 @@ pub fn load_corpus(corpus_dir: &str) -> BoxResult<Vec<Bench>> {
             sql: str_field(t, "sql"),
             warmup: int_field(t, "warmup") as usize,
             iterations: int_field(t, "iterations") as usize,
+            time_ms: int_field(t, "time_ms"),
+            check_iterations: int_field(t, "check_iterations") as usize,
             seed: int_field(t, "seed") as u64,
             expect_rows_per_iter: t
                 .get("expect_rows_per_iter")
@@ -580,15 +585,21 @@ pub fn utc_now_rfc3339() -> String {
 
 // --- the run loop (mirrors bench/go/internal/bench/runner.go) ---
 
-pub fn run(cfg: &Config, corpus_dir: &str, data_dir: &str, filter: &str) -> BoxResult<Vec<String>> {
+fn run(cfg: &Config, corpus_dir: &str, data_dir: &str, filter: &str, path: &str) -> BoxResult<()> {
     let benches = load_corpus(corpus_dir)?;
     let want = corpus_fingerprint(corpus_dir)?;
-    let mut lines = Vec::new();
+    let done = std::env::var("JED_BENCH_DONE").unwrap_or_default();
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!done.is_empty())
+        .truncate(done.is_empty())
+        .open(path)?;
     for b in &benches {
         if !filter.is_empty() && !b.name.contains(filter) {
             continue;
         }
-        if !b.runs_on(cfg.engine) {
+        if !b.runs_on(cfg.engine) || done.split(',').any(|name| name == b.name) {
             continue;
         }
         eprintln!(
@@ -598,10 +609,10 @@ pub fn run(cfg: &Config, corpus_dir: &str, data_dir: &str, filter: &str) -> BoxR
         let line = run_one(cfg, b, corpus_dir, data_dir, &want)
             .map_err(|e| format!("bench {:?}: {e}", b.name))?;
         if let Some(line) = line {
-            lines.push(line.to_json(cfg));
+            writeln!(out, "{}", line.to_json(cfg))?;
         }
     }
-    Ok(lines)
+    Ok(())
 }
 
 fn run_one(
@@ -694,6 +705,8 @@ fn run_one(
     let mut elapsed: Vec<i64> = Vec::with_capacity(b.iterations);
     let mut rows_total: i64 = 0;
 
+    let mut total_ns = 0;
+    let mut checked = None;
     for i in 0..(b.warmup + b.iterations) {
         let measured = i >= b.warmup;
         match b.kind.as_str() {
@@ -780,6 +793,17 @@ fn run_one(
             }
             other => return Err(format!("unknown bench kind {other}").into()),
         }
+        if measured {
+            total_ns += elapsed[elapsed.len() - 1];
+            if b.time_ms > 0 {
+                if b.kind == "query" && elapsed.len() == b.check_iterations {
+                    checked = Some(sum.hex());
+                }
+                if elapsed.len() >= b.check_iterations && total_ns >= b.time_ms * 1_000_000 {
+                    break;
+                }
+            }
+        }
     }
 
     // Write kinds: the checksum is the post-run sanity count(*) (benchmarks.md §6).
@@ -806,21 +830,20 @@ fn run_one(
     }
 
     elapsed.sort_unstable();
-    let total_ns: i64 = elapsed.iter().sum();
     Ok(Some(ResultLine {
         bench: b.name.clone(),
         dataset: b.dataset.clone(),
-        iterations: b.iterations,
+        iterations: elapsed.len(),
         warmup: b.warmup,
         readers: 0,
         total_ns,
-        ns_per_op: total_ns / b.iterations as i64,
+        ns_per_op: total_ns / elapsed.len() as i64,
         min_ns: elapsed[0],
         p50_ns: percentile(&elapsed, 50),
         p90_ns: percentile(&elapsed, 90),
         p99_ns: percentile(&elapsed, 99),
         rows_total,
-        checksum: sum.hex(),
+        checksum: checked.unwrap_or_else(|| sum.hex()),
         fingerprint: want.to_string(),
         started_at,
     }))
@@ -993,21 +1016,9 @@ pub fn main_with(cfg: Config) {
         std::process::exit(2);
     }
     let filter = args.get(4).map(String::as_str).unwrap_or("");
-    match run(&cfg, &args[1], &args[2], filter) {
-        Ok(lines) => {
-            let mut out = lines.join("\n");
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            if let Err(e) = std::fs::write(&args[3], out) {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
+    if let Err(e) = run(&cfg, &args[1], &args[2], filter, &args[3]) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
     }
 }
 

@@ -22,11 +22,13 @@ if dir.nil?
   dir = runs.last
 end
 
-results = BenchResults.load_dir(dir)
+partial = !BenchResults.complete?(dir)
+results = BenchResults.load_dir(dir, partial: partial)
 
 # --- answer + fingerprint verification (the part that can fail) ---
 
 failures = BenchResults.checksum_failures(results)
+failures << "partial run, resume #{dir} to finish" if partial
 mixed = BenchResults.mixed_fingerprints(results)
 failures << mixed if mixed
 

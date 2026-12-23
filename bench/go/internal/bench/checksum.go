@@ -4,8 +4,8 @@ import "strconv"
 
 // Checksum accumulates the cross-engine answer hash (spec/design/benchmarks.md §6):
 // FNV-1a 64 over canonically rendered result values, 0x1F after each value, 0x1E after
-// each row. Engine adapters fold every measured-iteration row into one of these; equal
-// sums across all binaries prove equal answers.
+// each row. Engine adapters fold every measured-iteration row into one of these; budgeted
+// reads report a snapshot at the end of the common verification sample.
 type Checksum struct {
 	h uint64
 }

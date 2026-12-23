@@ -2487,17 +2487,29 @@ min = 1                             # int_uniform: inclusive bounds
 max = 1000000
 ```
 
-**Iteration counts.** `iterations` is fixed per benchmark, never derived from elapsed time: the
-answer checksum folds every measured iteration, so every engine must run the same count, and a
-write lane's table state depends on it. Choose it so the timed phase takes **0.5 to 1 second**,
-judged by the geometric mean of the three jed cores (about 0.7 s; the slowest core may run a few
-times longer), with a floor of 3 iterations. `warmup` is about a tenth of `iterations` (at least 1)
-unless the lane needs a specific warm state, as `point_lookup_pk` does. A benchmark that needs the
-floor takes more than about a third of a second per iteration; prefer a smaller workload to a
-longer run. Lanes whose meaning depends on their counts keep them: `write_durable`,
-`concurrent_read`, `cold_open`, `point_lookup_pk_ramp`, and lanes with a `serial` parameter. When a
-change moves a benchmark's time well outside the range, retune its count in the same change;
-`ns_per_op` stays comparable across a retune, the checksum does not.
+**Time budgets and verification.** `bench:run` uses a per-driver target
+of 700 ms of summed measured latency for ordinary reads and rolled-back
+writes. `--time-ms N` selects another target. Authored iterations are the
+ceiling. Stop after the first whole operation reaching the target and
+completing the check sample. This is not a query timeout. Setup, warmup and
+post-run checks are outside the budget. Cap ordinary warmups at five to bound
+work before timing. The generated run corpus pins that common warmup and the
+same seed for every driver. It records `time_ms` and `check_iterations`.
+
+For a constant query check one answer. With parameters check the first eight
+measured draws (or all if fewer). Snapshot the cumulative checksum at that
+boundary. Continue draining and folding every timed result so the measured
+work stays consistent, including row-count checks where declared. The saved
+checksum detects disagreements in the common sample only. The rollback
+check remains the final table count, with at least one measured rollback.
+Report actual measured counts and use them for every denominator.
+
+Keep fixed counts for the two point-lookup warm-cache experiments, serial
+streams, transactions, durable writes, concurrent reads and cold opens.
+Application workloads keep their prescribed samples, including their paired
+first and repeated measurements and pinned smoke answers. `--fixed` on
+`bench:run` uses the original warmup and count and checks every measured
+answer. Direct driver runs on the authored corpus use this fixed protocol too.
 
 Row counts follow the same thinking: a benchmark whose cost per row is constant gains nothing from
 more rows. On 2026-11-12 the four regex lanes (`regex_filter_scan`, `regex_replace_captures`,
@@ -2719,7 +2731,8 @@ public API's `auto` default.
 
 PG binaries use the standard `PG*` environment (the devcontainer points it at the Unix
 socket). Human-readable progress goes to stderr; results go to `out_path` as JSONL,
-truncated on open. One JSON object (single line, keys in this order) per completed
+truncated on a fresh run. Each driver writes a complete line immediately after
+validating a case, outside the timed region. One JSON object (single line, keys in this order) per completed
 benchmark:
 
 ```json
@@ -2750,7 +2763,9 @@ wall / iterations` is the *throughput* latency that falls as readers scale), and
 ### The answer checksum
 
 **FNV-1a 64-bit** (offset basis `0xcbf29ce484222325`, prime `0x100000001b3`), folded over
-the **measured** iterations only, emitted as 16 lowercase hex chars:
+the **measured** iterations only, emitted as 16 lowercase hex chars.
+A budgeted read reports the snapshot at `check_iterations` (§3). Fixed
+reads include the full measured sequence.
 
 - per result value: hash the canonical rendering's UTF-8 bytes, then one `0x1F` byte;
 - after each row: one `0x1E` byte;
@@ -2771,9 +2786,9 @@ readers)`, which is the cross-core answer-agreement gate. (It is partition-depen
 `r1` and an `r4` bench over the same rows hash differently — but each is only ever compared
 within its own bench name, so that is immaterial.)
 
-Identical checksums across all binaries simultaneously prove: the PRNG ports agree (same
-param sequences), the engines agree (same answers), and write semantics agree (same
-post-state). A mismatch fails the report.
+A mismatch fails the report. Equal digests are evidence of agreement on the
+checked output. They cannot rule out a collision, an error shared by all
+engines, differing unchecked rows or writes with the same final count.
 
 Pinned vector, asserted by a unit test in every harness alongside the PRNG vectors:
 folding the two rows `(1, NULL, 'abc')` and `(-7)` yields `dd6e60407d30d28b` (generated
@@ -3174,7 +3189,10 @@ on the small file and 3.6–7.8 ms on the large one across the native cores and 
 mise run bench:setup    # build + run bench-setup (fingerprint-gated; --force to override)
 mise run bench:run      # build all binaries, run them sequentially, results to
                         #   bench/results/<UTC-stamp>/, then report + HTML
-mise run bench:run point_lookup # substring filter, passed through to every binary
+mise run bench:run point_lookup # substring filter
+mise run bench:run --resume bench/results/<UTC-stamp>
+mise run bench:run contradiction --time-ms 250
+mise run bench:run point_lookup --fixed
 mise run bench:report   # re-aggregate the newest (or a given) results dir
 mise run bench:html     # static HTML report for the newest (or a given) run dir,
                         #   diffed against the previous run by default
@@ -3182,6 +3200,18 @@ mise run bench:markdown # the same report as Markdown, to stdout + <dir>/report.
 mise run bench:diff a b # machine-readable JSONL diff of two runs (default: newest
                         #   vs previous)
 ```
+
+**Checkpoints.** `bench:run` and `bench:workloads` print
+the run directory at startup. Resume it with the same task and `--resume DIR`.
+Each driver owns one JSONL file. Reuse only validated completed cases, including
+a prefix left by a failed driver. A newline commits a row. Discard an unfinished
+tail and reject malformed complete records, duplicates, mismatched drivers,
+inputs, schedules and source revisions. Restart an interrupted case from its
+seed, including setup and warmup. A completed driver can have intentional
+capability skips. A successful process and its output digest record completion.
+A partial run stays out of automatic baseline selection. Application plan
+captures are published atomically and reused on resume. Keep checkpoints,
+measurements and downloaded data under ignored paths.
 
 Three reporters share one loader/verifier (`scripts/bench_results.rb`); each **exits 1**
 if any two results in a run disagree on `checksum` (wrong answer somewhere — treat it

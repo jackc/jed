@@ -1,0 +1,63 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Run benchmarks sequentially, checkpoint each result and generate reports"
+#MISE depends=["bench:build"]
+#USAGE arg "[filter]" help="Substring or comma-separated list of exact case names"
+#USAGE flag "--resume <dir>" help="Continue a run with its saved filter and timing settings"
+#USAGE flag "--time-ms <ms>" help="Target measured milliseconds per driver for repeatable cases (default 700)"
+#USAGE flag "--fixed" help="Use the authored counts and full checksums"
+
+require_relative "../../scripts/lib/bench_run"
+require_relative "../../scripts/lib/bundle_setup"
+require "toml-rb"
+
+include Tasks
+resume = ENV["usage_resume"]
+dir = resume || "bench/results/#{stamp}"
+filter = ENV.fetch("usage_filter", "")
+fixed = ENV["usage_fixed"] == "true"
+ms = ENV["usage_time_ms"]
+if resume
+  abort "resume uses the saved filter and timing settings" if !filter.empty? || fixed || ms
+  settings = BenchRun.saved(dir, "standard")
+  filter = settings.fetch("filter")
+  budget = settings.fetch("time_ms")
+else
+  abort "--time-ms conflicts with --fixed" if fixed && ms
+  budget = fixed ? 0 : Integer(ms || "700", exception: false)
+  abort "--time-ms must be a positive integer" unless fixed || (budget && (1..3_600_000).cover?(budget))
+end
+
+BenchRun.lock do
+  corpus = TomlRB.load_file("bench/corpus/benchmarks.toml")
+  cases = corpus.fetch("bench")
+  if filter.include?(",")
+    names = filter.split(",")
+    cases.select! { |b| names.include?(b["name"]) }
+    missing = names - cases.map { |b| b["name"] }
+    abort "unknown benchmarks: #{missing.join(', ')}" unless missing.empty?
+  else
+    cases.select! { |b| b["name"].include?(filter) }
+  end
+  abort "no benchmarks match #{filter}" if cases.empty?
+  BenchRun.schedule(cases, budget)
+  sql = TomlRB.dump(corpus)
+  abort "benchmark serialization changed the corpus" unless TomlRB.parse(sql) == corpus
+  run = BenchRun.new(dir, {"suite" => "standard", "filter" => filter, "time_ms" => budget},
+                     sql, File.binread("bench/corpus/datasets.toml"), cases, resume: resume)
+  warn "To resume: mise run bench:run --resume #{dir}"
+  BenchRun::ALL.each do |driver|
+    completed = run.rows(driver)
+    next if run.done?(driver)
+
+    # The Ruby wrapper has its own gems outside the repo tooling bundle.
+    Bundler.with_unbundled_env do
+      sh(*driver.command, dir, "bench/data", run.path(driver), env: {"JED_BENCH_DONE" => completed.keys.join(",")})
+    end
+    run.rows(driver)
+    run.mark_done(driver)
+  end
+  run.finish(BenchRun::ALL)
+  sh "ruby", "scripts/bench_report.rb", dir
+  sh "ruby", "scripts/bench_html.rb", dir
+end

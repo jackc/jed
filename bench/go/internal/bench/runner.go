@@ -122,19 +122,19 @@ type Result struct {
 }
 
 // Run executes every corpus bench that matches the filter and applies to cfg.Engine,
-// appending one Result per bench. The caller owns output.
-func Run(cfg Config, corpusDir, dataDir, filter string) ([]Result, error) {
+// emitting each verified result before starting the next benchmark.
+func Run(cfg Config, corpusDir, dataDir, filter string, done []string, emit func(Result) error) error {
 	corpus, err := LoadCorpus(corpusDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	datasets, err := LoadDatasets(corpusDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	want, err := CorpusFingerprint(corpusDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	// A comma-separated list selects exact control names in corpus order.
@@ -142,13 +142,13 @@ func Run(cfg Config, corpusDir, dataDir, filter string) ([]Result, error) {
 	if strings.Contains(filter, ",") {
 		names = strings.Split(filter, ",")
 	}
-	var results []Result
+	matched := 0
 	for i := range corpus.Bench {
 		b := &corpus.Bench[i]
 		if len(names) > 0 && !slices.Contains(names, b.Name) || len(names) == 0 && !strings.Contains(b.Name, filter) {
 			continue
 		}
-		if !b.RunsOn(cfg.Engine) {
+		if !b.RunsOn(cfg.Engine) || slices.Contains(done, b.Name) {
 			continue
 		}
 		fmt.Fprintf(os.Stderr, "%s/%s/%s: %s (%s) ...\n", cfg.Engine, cfg.Lang, cfg.Variant, b.Name, b.Dataset)
@@ -157,14 +157,17 @@ func Run(cfg Config, corpusDir, dataDir, filter string) ([]Result, error) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("bench %q: %w", b.Name, err)
+			return fmt.Errorf("bench %q: %w", b.Name, err)
 		}
-		results = append(results, r)
+		if err := emit(r); err != nil {
+			return err
+		}
+		matched++
 	}
-	if len(names) > 0 && len(results) != len(names) {
-		return nil, fmt.Errorf("wanted %d controls, ran %d", len(names), len(results))
+	if len(names) > 0 && matched != len(names) {
+		return fmt.Errorf("wanted %d controls, ran %d", len(names), matched)
 	}
-	return results, nil
+	return nil
 }
 
 func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Result, error) {
@@ -397,12 +400,23 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 		if err := iter(true); err != nil {
 			return res, err
 		}
+		res.TotalNs += elapsed[i]
+		if b.TimeMS > 0 {
+			// Keep hashing the rest of the timed reads, but compare only the shared prefix.
+			if b.Kind == "query" && i+1 == b.CheckIterations {
+				res.Checksum = sum.Hex()
+			}
+			if i+1 >= b.CheckIterations && res.TotalNs >= b.TimeMS*1_000_000 {
+				break
+			}
+		}
 	}
+	res.Iterations = len(elapsed)
 
 	if measure {
 		runtime.ReadMemStats(&after)
-		res.AllocsPerOp = float64(after.Mallocs-before.Mallocs) / float64(b.Iterations)
-		res.BytesPerOp = float64(after.TotalAlloc-before.TotalAlloc) / float64(b.Iterations)
+		res.AllocsPerOp = float64(after.Mallocs-before.Mallocs) / float64(res.Iterations)
+		res.BytesPerOp = float64(after.TotalAlloc-before.TotalAlloc) / float64(res.Iterations)
 	}
 
 	// Write kinds: the checksum is the post-run sanity count(*) (§6) — rollbacks held /
@@ -451,15 +465,14 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 	}
 
 	slices.Sort(elapsed)
-	for _, d := range elapsed {
-		res.TotalNs += d
-	}
-	res.NsPerOp = res.TotalNs / int64(b.Iterations)
+	res.NsPerOp = res.TotalNs / int64(res.Iterations)
 	res.MinNs = elapsed[0]
 	res.P50Ns = percentile(elapsed, 50)
 	res.P90Ns = percentile(elapsed, 90)
 	res.P99Ns = percentile(elapsed, 99)
-	res.Checksum = sum.Hex()
+	if res.Checksum == "" {
+		res.Checksum = sum.Hex()
+	}
 	return res, nil
 }
 

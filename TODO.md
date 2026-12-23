@@ -346,6 +346,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **Opt-in pgbench and NYC Taxi comparisons** — [workloads](spec/design/benchmarks.md#14-opt-in-application-workloads).
 - [x] **N-way join planning** — prefer connected extensions in both [island searches](spec/design/estimator.md#102-connected-extensions-and-partial-state-dp) and skip physical selection for deferred cursor metadata.
 - [x] **Application benchmarks** ([design](spec/design/benchmarks.md#141-application-regression-checks)) — generated issue tracker, multiway join planning and equivalent CTE reports.
+- [x] **Resumable benchmarks and cross-engine calibration** — [running and reporting](spec/design/benchmarks.md#9-running-and-reporting).
 - [ ] **Benchmark coverage** (standing) — add a lane with each performance-relevant feature
   ([benchmarks.md](spec/design/benchmarks.md)).
 - [ ] **Go pool eviction under concurrent readers** — with a 4 MiB pool, four Go readers run 50%

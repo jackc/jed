@@ -5,6 +5,7 @@ require_relative "setup"
 candidate, baseline = ARGV
 runs = [candidate, baseline].map do |dir|
   abort "missing workload run in #{dir}" unless File.file?("#{dir}/run.json")
+  abort "unfinished workload run in #{dir}" unless BenchResults.complete?(dir)
   outcomes = JSON.parse(File.read("#{dir}/outcomes.json"))
   abort "failed cases in #{dir}" unless outcomes.all? { |item| item.fetch("status") == "ok" }
   inputs = File.binread("#{dir}/datasets.toml")

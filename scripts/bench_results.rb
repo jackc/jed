@@ -25,7 +25,14 @@ module BenchResults
   def run_dirs
     Dir.glob("bench/results/*")
        .select { |d| File.directory?(d) && File.basename(d).match?(/\A\d{8}-\d{6}\z/) }
+       .select { |d| complete?(d) }
        .sort
+  end
+
+  # Older runs have no checkpoint. Never select a partial new run as a baseline.
+  def complete?(dir)
+    path = File.join(dir, "checkpoint.json")
+    !File.exist?(path) || JSON.parse(File.read(path)).fetch("complete")
   end
 
   # True when a run dir holds at least one result line — i.e. load_dir would succeed.
@@ -55,9 +62,10 @@ module BenchResults
     [run_dir, baseline_dir]
   end
 
-  def load_dir(dir)
+  def load_dir(dir, partial: false)
+    abort "unfinished benchmark run: #{dir} (resume it first)" unless partial || complete?(dir)
     results = Dir.glob(File.join(dir, "*.jsonl")).sort.flat_map do |path|
-      File.readlines(path).map { |line| JSON.parse(line) }
+      File.readlines(path).filter_map { |line| JSON.parse(line) unless partial && !line.end_with?("\n") }
     end
     abort "no results in #{dir}" if results.empty?
     results
@@ -162,7 +170,7 @@ module BenchResults
         diff = diff_by_key[[r["bench"], r["dataset"], r["engine"], r["lang"], r["variant"]]]
         {
           label: "#{r['engine']}/#{r['lang']}/#{r['variant']}",
-          family: r["engine"],
+          family: r["engine"], iterations: r["iterations"].to_s,
           width_pct: [r["ns_per_op"] * 100.0 / slowest, 0.4].max,
           ns: humanize(r["ns_per_op"]),
           mult: format("%.1f×", r["ns_per_op"].to_f / fastest),
@@ -180,10 +188,12 @@ module BenchResults
       missing = (baseline_only_by_group[[bench, dataset]] || []).map { |row| row[:key][2, 3].join("/") }
       info = meta[bench] || {}
       first = sorted.first
+      counts = group.map { |r| r["iterations"] }.uniq
+      sample = counts.size == 1 ? "#{counts.first} iterations · #{first['rows_total']} rows" : "iterations vary by driver"
       {
         bench: bench, dataset: dataset, rows: rows, missing: missing,
         description: info["description"], sql: info["sql"],
-        subtitle: "checksum #{first['checksum']} · #{first['iterations']} iterations · #{first['rows_total']} rows",
+        subtitle: "checksum #{first['checksum']} · #{sample}",
       }
     end
     { sections: sections,

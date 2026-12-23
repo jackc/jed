@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "../../scripts/lib/bench_run"
+
 module Workloads
   module_function
 
@@ -24,7 +26,8 @@ module Workloads
     seconds
   end
 
-  def run(dir, data, cases, expected)
+  def run(run, data, cases, expected)
+    dir = run.dir
     seconds = timeout
     if expected && cases.map { |b| b.fetch("name") }.sort != expected.keys.sort
       abort "smoke cases differ from pinned PostgreSQL answers"
@@ -34,10 +37,18 @@ module Workloads
     FileUtils.mkdir_p("#{dir}/plans")
     analytical.each do |b|
       name = b.fetch("name")
-      status = bounded(["bench/go/bin/bench-plans", dir, data, name], seconds, out: "#{dir}/plans/#{name}.json")
+      path = "#{dir}/plans/#{name}.json"
+      status = "ok"
+      unless File.file?(path)
+        status = bounded(["bench/go/bin/bench-plans", dir, data, name], seconds, out: "#{path}.tmp")
+      end
       if status == "ok"
-        plans = JSON.parse(File.read("#{dir}/plans/#{name}.json"))
-        status = "plan error" unless plans.keys.sort == %w[jed postgres sqlite] && plans.values.all? { |rows| rows.is_a?(Array) && !rows.empty? }
+        plans = JSON.parse(File.read(File.file?(path) ? path : "#{path}.tmp"))
+        if plans.keys.sort == %w[jed postgres sqlite] && plans.values.all? { |rows| rows.is_a?(Array) && !rows.empty? }
+          File.rename("#{path}.tmp", path) unless File.file?(path)
+        else
+          status = "plan error"
+        end
       end
       outcomes << {driver: "plans", bench: name, status: status}
     end
@@ -48,47 +59,42 @@ module Workloads
              else
                cases.map { |b| [b.fetch("name"), [b]] }
              end
-    %w[go rust ts].each do |lang|
-      %w[bench-pg bench-jed bench-sqlite].each do |bin|
-        command = case lang
-                  when "go" then ["bench/go/bin/#{bin}"]
-                  when "rust" then ["bench/rust/target/release/#{bin}"]
-                  when "ts" then ["node", "bench/ts/src/#{bin}.ts"]
-                  end
-        driver = "#{lang}-#{bin}"
-        checksums = {}
-        File.open("#{dir}/#{driver}.jsonl", "w") do |out|
-          groups.each do |filter, entries|
-            path = "#{dir}/#{driver}.partial"
-            cmd = [*command, dir, data, path, filter].compact
-            status = bounded(cmd, filter ? seconds : [seconds, 300].max, err: ["#{dir}/#{driver}.log", "a"])
-            results = status == "ok" ? File.readlines(path).map { |line| JSON.parse(line) } : []
-            if status == "ok" && results.map { |r| r.fetch("bench") } != entries.map { |b| b.fetch("name") }
-              status = "missing results"
-            end
-            results.each do |r|
-              if expected && expected.fetch(r.fetch("bench")) != r.fetch("checksum")
-                abort "fixture mismatch in #{driver} for #{r['bench']}"
-              end
-              checksums[r.fetch("bench")] = r.fetch("checksum")
-              out.puts JSON.generate(r)
-            end
-            File.delete(path) if File.exist?(path)
-            outcomes << {driver: driver, bench: filter || "suite", status: status}
-            warn "#{driver} #{filter} #{status} (#{dir}/#{driver}.log)" unless status == "ok"
-          end
+    BenchRun::NATIVE.each do |driver|
+      rows = run.rows(driver)
+      groups.each do |filter, entries|
+        names = entries.map { |b| b.fetch("name") }
+        status = "ok"
+        unless names.all? { |name| rows.key?(name) }
+          cmd = [{"JED_BENCH_DONE" => rows.keys.join(",")}, *driver.command, dir, data, run.path(driver), filter].compact
+          log = "#{dir}/#{driver.key}.log"
+          status = bounded(cmd, filter ? seconds : [seconds, 300].max, err: [log, "a"])
+          rows = run.rows(driver)
+          status = "missing results" if status == "ok" && !names.all? { |name| rows.key?(name) }
+          warn "#{driver.key} #{filter} #{status} (#{log})" unless status == "ok"
         end
-        %w[issues_first issues].each do |prefix|
-          next if checksums["#{prefix}_team_cte"] == checksums["#{prefix}_team_flat"]
-          outcomes << {driver: driver, bench: prefix, status: "CTE and flat reports disagree"}
+        outcomes << {driver: driver.key, bench: filter || "suite", status: status}
+      end
+      checksums = rows.transform_values { |r| r.fetch("checksum") }
+      if expected
+        checksums.each do |name, checksum|
+          abort "fixture mismatch in #{driver.key} for #{name}" unless expected.fetch(name) == checksum
         end
       end
+      %w[issues_first issues].each do |prefix|
+        next if checksums["#{prefix}_team_cte"] == checksums["#{prefix}_team_flat"]
+        outcomes << {driver: driver.key, bench: prefix, status: "CTE and flat reports disagree"}
+      end
+      next if run.done?(driver) || rows.size != cases.size
+
+      # A retry can fill a hole in the middle. Restore corpus order for compare.
+      ordered = cases.map { |b| rows.fetch(b.fetch("name")).to_json + "\n" }.join
+      BenchRun.write(run.path(driver), ordered)
+      run.mark_done(driver)
     end
-    File.write("#{dir}/outcomes.json", JSON.pretty_generate(outcomes))
-    if Dir.glob("#{dir}/*.jsonl").any? { |p| File.size?(p) }
-      Tasks.sh "ruby", "scripts/bench_html.rb", dir, "--no-baseline"
-      Tasks.sh "ruby", "scripts/bench_report.rb", dir, "-v"
-    end
+    BenchRun.write("#{dir}/outcomes.json", JSON.pretty_generate(outcomes))
     abort "incomplete comparison — see #{dir}/outcomes.json" if outcomes.any? { |r| r[:status] != "ok" }
+    run.finish(BenchRun::NATIVE)
+    Tasks.sh "ruby", "scripts/bench_html.rb", dir, "--no-baseline"
+    Tasks.sh "ruby", "scripts/bench_report.rb", dir, "-v"
   end
 end

@@ -5,7 +5,7 @@
 // runner is async because the PG driver is; the jed and SQLite engines are sync inside.
 
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { parse as parseToml } from "smol-toml";
 
 const MASK = 0xffffffffffffffffn;
@@ -133,6 +133,8 @@ export interface Bench {
   sql: string;
   warmup: number;
   iterations: number;
+  timeMs: number;
+  checkIterations: number;
   seed: bigint;
   expectRowsPerIter: number; // 0 = unchecked
   engines: string[];
@@ -223,6 +225,8 @@ export function loadCorpus(corpusDir: string): Bench[] {
       sql: str(raw.sql),
       warmup: num(raw.warmup),
       iterations: num(raw.iterations),
+      timeMs: num(raw.time_ms),
+      checkIterations: num(raw.check_iterations),
       seed: big(raw.seed),
       expectRowsPerIter: num(raw.expect_rows_per_iter),
       engines: strList(raw.engines),
@@ -440,29 +444,29 @@ function partition<T>(items: T[], n: number): T[][] {
   return blocks;
 }
 
-export async function run(
+async function run(
   cfg: Config,
   corpusDir: string,
   dataDir: string,
   filter: string,
-): Promise<ResultLine[]> {
+  done: Set<string>,
+  out: number,
+): Promise<void> {
   const benches = loadCorpus(corpusDir);
   const want = corpusFingerprint(corpusDir);
-  const results: ResultLine[] = [];
   for (const b of benches) {
     if (filter !== "" && !b.name.includes(filter)) continue;
-    if (!runsOn(b, cfg.engine)) continue;
+    if (done.has(b.name) || !runsOn(b, cfg.engine)) continue;
     process.stderr.write(
       `${cfg.engine}/${cfg.lang}/${cfg.variant}: ${b.name} (${b.dataset}) ...\n`,
     );
     try {
       const line = await runOne(cfg, b, corpusDir, dataDir, want);
-      if (line !== null) results.push(line);
+      if (line !== null) writeFileSync(out, JSON.stringify(line) + "\n");
     } catch (e) {
       throw new Error(`bench ${b.name}: ${e instanceof Error ? e.message : e}`);
     }
   }
-  return results;
 }
 
 async function runOne(
@@ -591,6 +595,9 @@ async function runOne(
     const sum = new Checksum();
     const elapsed: bigint[] = [];
     let rowsTotal = 0;
+    let totalNs = 0n;
+    const budget = BigInt(b.timeMs) * 1_000_000n;
+    let checked: string | undefined;
 
     for (let i = 0; i < b.warmup + b.iterations; i++) {
       const measured = i >= b.warmup;
@@ -664,6 +671,13 @@ async function runOne(
         default:
           throw new Error(`unknown bench kind ${b.kind}`);
       }
+      if (measured) {
+        totalNs += elapsed[elapsed.length - 1]!;
+        if (budget > 0n) {
+          if (b.kind === "query" && elapsed.length === b.checkIterations) checked = sum.hex();
+          if (elapsed.length >= b.checkIterations && totalNs >= budget) break;
+        }
+      }
     }
 
     // Write kinds: the checksum is the post-run sanity count(*) (benchmarks.md §6).
@@ -688,8 +702,6 @@ async function runOne(
     }
 
     elapsed.sort((a, z) => (a < z ? -1 : a > z ? 1 : 0));
-    let totalNs = 0n;
-    for (const d of elapsed) totalNs += d;
     return {
       schema: 2,
       bench: b.name,
@@ -697,17 +709,17 @@ async function runOne(
       engine: cfg.engine,
       lang: cfg.lang,
       variant: cfg.variant,
-      iterations: b.iterations,
+      iterations: elapsed.length,
       warmup: b.warmup,
       readers: 0,
       total_ns: Number(totalNs),
-      ns_per_op: Number(totalNs / BigInt(b.iterations)),
+      ns_per_op: Number(totalNs / BigInt(elapsed.length)),
       min_ns: Number(elapsed[0]),
       p50_ns: Number(percentile(elapsed, 50)),
       p90_ns: Number(percentile(elapsed, 90)),
       p99_ns: Number(percentile(elapsed, 99)),
       rows_total: rowsTotal,
-      checksum: sum.hex(),
+      checksum: checked ?? sum.hex(),
       fingerprint: want,
       started_at: startedAt,
     };
@@ -819,8 +831,13 @@ export async function mainWith(cfg: Config): Promise<void> {
     process.exit(2);
   }
   try {
-    const results = await run(cfg, args[0], args[1], args[3] ?? "");
-    writeFileSync(args[2], results.map((r) => JSON.stringify(r) + "\n").join(""));
+    const done = process.env.JED_BENCH_DONE ?? "";
+    const out = openSync(args[2], done ? "a" : "w");
+    try {
+      await run(cfg, args[0], args[1], args[3] ?? "", new Set(done.split(",")), out);
+    } finally {
+      closeSync(out);
+    }
   } catch (e) {
     process.stderr.write(`error: ${e instanceof Error ? e.message : e}\n`);
     process.exit(1);

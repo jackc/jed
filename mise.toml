@@ -696,33 +696,6 @@ run = [
   "bench/go/bin/bench-setup bench/corpus bench/data ${usage_force:+--force}",
 ]
 
-# Every harness runs one after another (they measure wall-clock time), then the report. The Ruby gem
-# bench (jed/ruby/wrap) measures the binding overhead against jed/rust/core; the wasm wrap
-# (jed/wasm/wrap) runs the Rust core compiled to wasm32-wasip1 over node:wasi, whose preview1 host
-# needs the --experimental flag.
-[tasks."bench:run"]
-description = "Run every benchmark binary sequentially; results to bench/results/<stamp>/ + report"
-depends = ["bench:build"]
-usage = 'arg "[filter]" help="Run only benchmarks whose name contains this substring"'
-run = '''
-dir="bench/results/$(date -u +%Y%m%d-%H%M%S)"
-mkdir -p "$dir"
-for bin in bench-jed bench-pg bench-sqlite bench-sqlite-cgo; do
-  "bench/go/bin/$bin" bench/corpus bench/data "$dir/go-$bin.jsonl" ${usage_filter:+"$usage_filter"}
-done
-for bin in bench-jed bench-pg bench-sqlite; do
-  "bench/rust/target/release/$bin" bench/corpus bench/data "$dir/rust-$bin.jsonl" ${usage_filter:+"$usage_filter"}
-done
-for bin in bench-jed bench-pg bench-sqlite; do
-  node "bench/ts/src/$bin.ts" bench/corpus bench/data "$dir/ts-$bin.jsonl" ${usage_filter:+"$usage_filter"}
-done
-node bench/ts/src/bench-node-rust.ts bench/corpus bench/data "$dir/node-rust-bench-jed.jsonl" ${usage_filter:+"$usage_filter"}
-ruby bench/ruby/bench_jed.rb bench/corpus bench/data "$dir/ruby-bench-jed.jsonl" ${usage_filter:+"$usage_filter"}
-node --experimental-wasi-unstable-preview1 bench/ts/src/bench-wasm.ts bench/corpus bench/data "$dir/wasm-bench-jed.jsonl" ${usage_filter:+"$usage_filter"}
-ruby scripts/bench_report.rb "$dir"
-ruby scripts/bench_html.rb "$dir"
-'''
-
 [tasks."bench:node_compare"]
 description = "Compare every jed benchmark through pure TS, Node/Rust wrap, and native Rust control"
 depends = ["node:build", "ts:lock_build"]
@@ -1040,9 +1013,14 @@ run = [
   "ruby scripts/npm_ci.rb bench/ts",
 ]
 
+[tasks."bench:run:test"]
+description = "Test standard benchmark scheduling, serialization and checkpoint recovery"
+run = "ruby scripts/bench_run_test.rb"
+
 [tasks."bench:workloads:test"]
 description = "Test the shared benchmark harnesses and check all nine drivers against fixture answers"
 run = [
+  { task = "bench:run:test" },
   "ruby bench/workloads/test.rb",
   "cd bench/go && CGO_ENABLED=0 go test ./internal/bench ./cmd/bench-setup",
   "cargo test --release --locked --manifest-path bench/rust/Cargo.toml --lib",

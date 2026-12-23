@@ -93,7 +93,7 @@ module Bench
   Workload = Struct.new(
     :name, :dataset, :kind, :sql, :warmup, :iterations, :seed, :expect_rows_per_iter,
     :engines, :batch, :setup_sql, :sql_override, :setup_sql_override, :params, :host_functions,
-    :relaxed
+    :relaxed, :time_ms, :check_iterations
   ) do
     def sql_for(engine) = sql_override[engine] || sql
     def setup_sql_for(engine) = setup_sql_override[engine] || setup_sql
@@ -116,7 +116,7 @@ module Bench
         t["warmup"] || 0, t["iterations"] || 0, t["seed"] || 0, t["expect_rows_per_iter"],
         t["engines"] || [], t["batch"] || 0, t["setup_sql"] || [],
         t["sql_override"] || {}, t["setup_sql_override"] || {}, params, t["host_functions"] == true,
-        t["relaxed"] == true
+        t["relaxed"] == true, t["time_ms"] || 0, t["check_iterations"] || 0
       )
     end
   end
@@ -202,9 +202,10 @@ module Bench
 
   def now_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
 
-  def run(cfg, corpus_dir, data_dir, filter)
+  def run(cfg, corpus_dir, data_dir, filter, done)
     want = corpus_fingerprint(corpus_dir)
-    load_corpus(corpus_dir).filter_map do |w|
+    load_corpus(corpus_dir).each do |w|
+      next if done.include?(w.name)
       next if !filter.empty? && !w.name.include?(filter)
       next unless w.runs_on?(cfg[:engine])
       # concurrent_read needs the host session API + true parallelism; the gem is autocommit
@@ -227,7 +228,7 @@ module Bench
         next
       end
       warn "#{cfg[:engine]}/#{cfg[:lang]}/#{cfg[:variant]}: #{w.name} (#{w.dataset}) ..."
-      run_one(cfg, w, corpus_dir, data_dir, want).to_json_line(cfg)
+      yield run_one(cfg, w, corpus_dir, data_dir, want).to_json_line(cfg)
     end
   end
 
@@ -253,6 +254,8 @@ module Bench
     stream = ParamStream.new(w)
     sum = Checksum.new
     elapsed = []
+    checked = nil
+    total_ns = 0
     rows_total = 0
     alloc0 = GC.stat(:total_allocated_objects)
 
@@ -293,11 +296,17 @@ module Bench
       else
         raise "unknown bench kind #{w.kind}"
       end
+      next unless measured
+      total_ns += elapsed.last
+      if w.time_ms.positive?
+        checked = sum.hex if w.kind == "query" && elapsed.size == w.check_iterations
+        break if elapsed.size >= w.check_iterations && total_ns >= w.time_ms * 1_000_000
+      end
     end
 
     # Allocations/op — a DETERMINISTIC overhead metric (unlike wall-clock); printed to stderr only,
     # never the JSONL (keeps the cross-engine contract identical).
-    allocs_per_op = (GC.stat(:total_allocated_objects) - alloc0) / (w.warmup + w.iterations)
+    allocs_per_op = (GC.stat(:total_allocated_objects) - alloc0) / (w.warmup + elapsed.size)
 
     if w.kind != "query"
       table = write_table(w.sql)
@@ -315,15 +324,14 @@ module Bench
     eng.close if eng.respond_to?(:close)
 
     elapsed.sort!
-    total_ns = elapsed.sum
-    ns_per_op = total_ns / w.iterations
+    ns_per_op = total_ns / elapsed.size
     p50 = percentile(elapsed, 50)
     p90 = percentile(elapsed, 90)
     p99 = percentile(elapsed, 99)
     warn "  → #{ns_per_op} ns/op, #{allocs_per_op} allocs/op (p50/p90/p99 #{p50}/#{p90}/#{p99})"
     ResultLine.new(
-      w.name, w.dataset, w.iterations, w.warmup, total_ns, ns_per_op,
-      elapsed[0], p50, p90, p99, rows_total, sum.hex, want, started_at
+      w.name, w.dataset, elapsed.size, w.warmup, total_ns, ns_per_op,
+      elapsed[0], p50, p90, p99, rows_total, checked || sum.hex, want, started_at
     )
   end
 
@@ -384,8 +392,11 @@ module Bench
       exit 2
     end
     corpus_dir, data_dir, out_path, filter = ARGV[0], ARGV[1], ARGV[2], (ARGV[3] || "")
-    lines = run(cfg, corpus_dir, data_dir, filter)
-    File.write(out_path, lines.empty? ? "" : "#{lines.join("\n")}\n")
+    done = ENV.fetch("JED_BENCH_DONE", "").split(",")
+    File.open(out_path, done.empty? ? "w" : "a") do |out|
+      out.sync = true
+      run(cfg, corpus_dir, data_dir, filter, done) { |line| out.puts(line) }
+    end
   rescue => e
     warn "error: #{e.message}"
     exit 1

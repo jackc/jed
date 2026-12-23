@@ -54,6 +54,10 @@ if File.file?(workload)
   sections.each do |section|
     entry = definitions.fetch(section[:bench])
     section[:sql] = entry["sql"] || entry.fetch("step", []).map { |step| step.fetch("sql") }.join("; ")
+    if entry["time_ms"]
+      check = entry["kind"] == "query" ? "checked first #{entry.fetch('check_iterations')} execution(s)" : "checked final table count"
+      section[:subtitle] += " · #{entry['time_ms']} ms target · #{check}"
+    end
     name = section[:bench]
     if name.match?(/\A[a-z0-9_]+\z/) && File.file?(File.join(run_dir, "plans", "#{name}.json"))
       section[:plan] = "plans/#{name}.json"
@@ -129,12 +133,13 @@ template = <<~'HTML'
   <% if s[:sql] -%><p class="sql"><code><%= h(s[:sql]) %></code></p><% end -%>
   <p class="subtitle"><%= h(s[:subtitle]) %></p>
   <table>
-  <tr><th></th><th></th><th class="num">ns/op</th><th class="num">p50</th><th class="num">p90</th><th class="num">p99</th><th class="num">vs fastest</th>
+  <tr><th></th><th></th><th class="num">iterations</th><th class="num">ns/op</th><th class="num">p50</th><th class="num">p90</th><th class="num">p99</th><th class="num">vs fastest</th>
   <% if baseline_dir -%><th class="num">Δ vs baseline</th><% end -%></tr>
   <% s[:rows].each do |r| -%>
   <tr class="<%= r[:family] %>">
     <td class="label"><%= h(r[:label]) %></td>
     <td class="barcell"><div class="bar <%= r[:family] %>" style="width: <%= format("%.1f", r[:width_pct]) %>%"></div></td>
+    <td class="num"><%= h(r[:iterations]) %></td>
     <td class="num" title="<%= h(r[:tooltip]) %>"><%= h(r[:ns]) %></td>
     <td class="num"><%= h(r[:p50]) %></td>
     <td class="num"><%= h(r[:p90]) %></td>
