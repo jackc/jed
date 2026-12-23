@@ -5301,7 +5301,10 @@ check and logical charge in its original position.
 Scope the saved values to the source scan and current range. Do not
 carry a position into another leaf or confuse projected positions with
 base rows. A materialized producer that selects positions before writing
-columns may retain inputs until the end of its bounded batch. Release
+columns may retain inputs until the end of its bounded batch. With no
+filter or intermediate stage, the producer can apply OFFSET and LIMIT
+to the range endpoints directly. Charge the skipped input rows and
+evaluate projections only for the requested positions. Release
 scratch independently of the owned results. Preserve the existing
 retry, cost and memory rules for [inline](#first-rust-and-typescript-port)
 and [materialized](#owned-integer-ctes-in-rust-and-typescript) execution.

@@ -107,7 +107,9 @@ export function* integerBlocksSteps(
       COSTS.valueDecompress * BigInt(units.slabs) +
       COSTS.indexFetch * BigInt(store.pointFetches(bound)),
   );
-  const keep = new Uint32Array(INTEGER_BATCH);
+  // Without a filter or an inline stage, the writer reads one contiguous
+  // source range. OFFSET and LIMIT only move its endpoints.
+  const keep = source || slots ? new Uint32Array(width) : null;
   const cursor = store.scanRowsStepsIter(bound, false);
   let declined = false;
   try {
@@ -117,35 +119,45 @@ export function* integerBlocksSteps(
       let count = 0;
       let projected = 0;
       let i = first;
-      for (; i < end && left > 0 && outerLeft > 0; i++) {
-        if (source && read) {
-          const x = read(node, i);
-          if (Number.isNaN(x)) return false;
-          if (!source.test(x)) continue;
-        }
-        if (skip > 0) {
-          skip--;
-          continue;
-        }
-        left--;
-        projected++;
-        if (slots) {
-          // Every demanded inner expression runs, even when this output
-          // position will be overwritten by a later surviving row.
-          for (let c = 0; c < cols.length; c++) {
-            const x = cols[c]!(node, i);
+      let start = first;
+      if (!keep) {
+        const skipped = Math.min(skip, end - first);
+        skip -= skipped;
+        start += skipped;
+        count = projected = Math.min(left, end - start);
+        left -= count;
+        i = start + count;
+      } else {
+        for (; i < end && left > 0 && outerLeft > 0; i++) {
+          if (source && read) {
+            const x = read(node, i);
             if (Number.isNaN(x)) return false;
-            slots[c]![count] = x;
+            if (!source.test(x)) continue;
           }
-          if (test && !test.test(slots[test.lhs.index]![count]!)) continue;
-          if (outerSkip > 0) {
-            outerSkip--;
+          if (skip > 0) {
+            skip--;
             continue;
           }
-          outerLeft--;
-          keep[count] = count;
-        } else keep[count] = i;
-        count++;
+          left--;
+          projected++;
+          if (slots) {
+            // Every demanded inner expression runs, even when this output
+            // position will be overwritten by a later surviving row.
+            for (let c = 0; c < cols.length; c++) {
+              const x = cols[c]!(node, i);
+              if (Number.isNaN(x)) return false;
+              slots[c]![count] = x;
+            }
+            if (test && !test.test(slots[test.lhs.index]![count]!)) continue;
+            if (outerSkip > 0) {
+              outerSkip--;
+              continue;
+            }
+            outerLeft--;
+            keep[count] = count;
+          } else keep[count] = i;
+          count++;
+        }
       }
       const scanned = i - first;
       const total =
@@ -162,7 +174,7 @@ export function* integerBlocksSteps(
         for (const get of writers) {
           const values = new Float64Array(count);
           for (let i = 0; i < count; i++) {
-            const x = get(node, keep[i]!);
+            const x = get(node, keep ? keep[i]! : start + i);
             if (Number.isNaN(x)) return false;
             values[i] = x;
           }

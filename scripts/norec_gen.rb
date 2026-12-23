@@ -7616,6 +7616,12 @@ def gen_leaf_pipeline_aggregate(seed)
     body = "SELECT v*v AS x,k+id AS y,id*2 AS z FROM t WHERE #{pred}"
     q(out, "IIII", "WITH d AS MATERIALIZED (#{body}) SELECT count(*),sum(x),sum(y),sum(z) FROM d", expected)
   end
+  # Cross a batch boundary twice. The identities hold for any unordered
+  # window, including when the first projected source position is nonzero.
+  ["id+id", "CASE WHEN id>0 THEN id+id ELSE id*2 END"].each do |twice|
+    body = "SELECT id,#{twice} AS x FROM t LIMIT 518 OFFSET 293"
+    q(out, "II", "WITH d AS MATERIALIZED (#{body}) SELECT count(*),sum(x)-sum(id)*2 FROM d", %w[518 0])
+  end
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     body = "SELECT id,(k%47)*v AS z FROM t WHERE id>=10 ORDER BY id #{dir} LIMIT 891 OFFSET 81"
     window = input.select { |id,| id >= 10 }.drop(81).take(891)
