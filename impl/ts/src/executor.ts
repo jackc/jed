@@ -294,10 +294,12 @@ import {
 } from "./rewrite.ts";
 import { type Collation, serializeTable, sortKey as collationSortKey } from "./collation.ts";
 import { Environment } from "./environment.ts";
+import { residentSteps } from "./resident.ts";
+import { ownedWindow, unionPositions } from "./typed_positions.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerRowsSteps } from "./integer_cte.ts";
 import { groupWindow, groupRow, type GroupOutput, finalizeLaneGroups, groupBytes } from "./group_output.ts";
 import { bindTerminal, hasDecimalExtrema, typedChainSteps, type ChainSource } from "./typed_chain.ts";
-import { bindIntegerFold, INTEGER_BATCH } from "./integer_pipeline.ts";
+import { bindIntegerFold, INTEGER_BATCH, integerPredicate } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
   COSTS,
@@ -1850,7 +1852,7 @@ function* cteBufferRowsSteps(buf: CteBuffer, mask: boolean[], meter: Meter): Ste
     meter.guard();
     meter.charge(COSTS.cteScanRow);
   }
-  if (!Array.isArray(buf)) return yield* integerRowsSteps(buf, meter);
+  if (!Array.isArray(buf)) return yield* integerRowsSteps(buf, meter, mask);
   for (const row of buf) {
     if (shouldCooperate()) yield COOPERATE;
     meter.admitRowMasked(row, mask);
@@ -24341,6 +24343,12 @@ export class Engine {
     if (gather && (!vectorizedProjectEligible(plan) || pushedFilter(plan, 0).local !== null)) return null;
     const meter = this.session.newMeter();
     const sink = scan === plan ? null : { plan, filter: postJoinFilter(plan) };
+    if (!sink && plan.columnTypes.some(t => t.kind === "decimal" || t.kind === "text")) {
+      const writer = bindTerminal([plan], store, meter);
+      if (!writer) return null;
+      const data = yield* writer.materialize(bound, gather);
+      return data && { data, cost: meter.accrued };
+    }
     const data = yield* integerBlocksSteps(scan, store, bound, gather, meter, sink);
     return data && { data, cost: meter.accrued };
   }
@@ -27411,6 +27419,20 @@ export class Engine {
     params: Value[],
     ctes: CteCtx,
   ): Steps<SelectResult> {
+    if (plan.all && plan.op === "union" && !plan.lhsConvert && !plan.rhsConvert &&
+        plan.columnTypes.every(t => t.kind === "int") &&
+        plan.lhs.kind === "select" && plan.rhs.kind === "select" &&
+        !plan.lhs.deferredBoundInits && !plan.rhs.deferredBoundInits) {
+      const attempt = this.session.newMeter();
+      const mark = attempt.mark();
+      const a = yield* this.integerCteSteps(plan.lhs, outer, params, ctes);
+      const b = a && (yield* this.integerCteSteps(plan.rhs, outer, params, ctes));
+      if (a && b && !a.data.mixed && !b.data.mixed) {
+        const rows = yield* unionPositions([a.data, b.data], plan, attempt);
+        return { rows, cost: a.cost + b.cost, columnNames: plan.columnNames, columnTypes: plan.columnTypes };
+      }
+      attempt.rewind(mark);
+    }
     const left = yield* this.execQueryPlanSteps(plan.lhs, outer, params, ctes);
     const right = yield* this.execQueryPlanSteps(plan.rhs, outer, params, ctes);
 
@@ -32544,6 +32566,9 @@ export class Engine {
             keeper !== null && plan.filter === null
               ? topKDecimalScale(colTypes, mask, plan.order)
               : -1;
+          const native = colTypes.every((t, c) => mask[c] === false ||
+            (t.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar)));
+          const predicate = native && plan.filter ? integerPredicate(plan.filter) : null;
           let cutoff = Number.NaN;
           let scratch: Row | null = null;
           yield* store.foldLeavesMaskedSteps(
@@ -32553,12 +32578,25 @@ export class Engine {
               for (let i = first; i <= last; i++) {
                 meter.guard(); // enforce the cost ceiling per scanned row (CLAUDE.md §13)
                 meter.charge(COSTS.storageRowRead);
-                if (!Number.isNaN(cutoff)) {
+                let tested = false;
+                if (predicate) {
+                  const x = colNumSlot(node, i, predicate.lhs.index);
+                  if (!Number.isNaN(x)) {
+                    // Match the comparison node and its first operand.
+                    meter.guard();
+                    meter.charge(predicate.cost);
+                    meter.guard();
+                    filterWork += predicate.cost;
+                    if (!predicate.test(x)) continue;
+                    tested = true;
+                  }
+                }
+                if ((tested || !plan.filter) && !Number.isNaN(cutoff)) {
                   // A strictly worse leading key loses regardless of subsequent keys or input
                   // position. Ties, NULLs (+Infinity) and unavailable slots take the full path.
                   const u = colNumSlot(node, i, lead.idx);
                   if (Number.isSafeInteger(u) && (lead.descending ? u < cutoff : u > cutoff)) {
-                    chargeDecimalSortSlot(meter, u);
+                    if (scale >= 0) chargeDecimalSortSlot(meter, u);
                     survivors++;
                     continue;
                   }
@@ -32569,7 +32607,7 @@ export class Engine {
                   if (c >= mask.length || mask[c])
                     row[c] = colAtNow(node, i, c) ?? (yield* readLeafColumnSteps(node, i, c));
                 }
-                if (plan.filter !== null) {
+                if (!tested && plan.filter !== null) {
                   const before = meter.accrued;
                   const pending = evalFilterMaybeSteps(plan.filter, row, env, meter);
                   const keep = isPendingEval(pending) ? yield* pending : pending;
@@ -32585,6 +32623,7 @@ export class Engine {
                     if (keeper.offer(row)) {
                       scratch = null;
                       if (scale >= 0) cutoff = keeper.decimalCutoff(scale);
+                      else if (native) cutoff = keeper.integerCutoff();
                     }
                   } else {
                     chargeSortKeys(meter, row, plan.order);
@@ -34996,6 +35035,20 @@ export class Engine {
     params: Value[],
   ): Steps<Emitter> {
     try {
+      if (this.explainActualProfile === null && plan.rels.length <= 2 &&
+          (plan.distinct || plan.phys.hashJoin || plan.aggSpecs[0]?.distinct) &&
+          !plan.projections.some(callsHostKernel) &&
+          !plan.joins.some(j => j.on && callsHostKernel(j.on)) &&
+          (!plan.filter || !callsHostKernel(plan.filter))) {
+        const state = plan.isAgg
+          ? MEMORY_ENTRY + packedStateBytes(plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone)))
+          : 0;
+        const em = yield* residentSteps(plan, env, meter, i => {
+          const r = plan.rels[i]!;
+          return this.relationSnap(r.db, r.tableName).store(r.tableName);
+        }, this.session.workMem, state);
+        if (em) return em;
+      }
       return yield* this.execBoundedBlockingLaneSteps(plan, env, meter, params);
     } catch (error) {
       // Preserve Meter.costFirst's precedence while retaining the suspended lane.
@@ -35968,6 +36021,14 @@ export class Engine {
     // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
     // over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
     const fast = !whereContradiction(plan);
+    if (fast && plan.hasWindow && plan.rels.length === 1 && plan.rels[0]!.cte !== undefined &&
+        this.explainActualProfile === null && !plan.projections.some(exprCallsHostFunction)) {
+      const data = env.ctes.buffers[plan.rels[0]!.cte]!;
+      if (!Array.isArray(data)) {
+        const window = yield* ownedWindow(data, plan, meter);
+        if (window) return window;
+      }
+    }
     if (fast && plan.isAgg && !plan.groupKeys.length && plan.rels[0]?.cte !== undefined) {
       const typed = yield* this.integerCteAggregateSteps(plan, env, meter);
       if (typed) return typed;
@@ -46153,7 +46214,7 @@ function hashJoinRowKey(
   return concatBytes(framed);
 }
 
-function hashJoinFnv1a(key: Uint8Array): bigint {
+export function hashJoinFnv1a(key: Uint8Array): bigint {
   let hash = 14695981039346656037n;
   for (const byte of key) hash = ((hash ^ BigInt(byte)) * 1099511628211n) & 0xffffffffffffffffn;
   return hash;
@@ -52294,7 +52355,7 @@ function hostSetStreamEligible(plan: SelectPlan): boolean {
 }
 
 // grammar.md §11. Equal projected tuples must tie on every sort key.
-function projectedDistinctOrder(plan: SelectPlan): OrderSlot[] | null {
+export function projectedDistinctOrder(plan: SelectPlan): OrderSlot[] | null {
   if (
     !plan.distinct || plan.distinctOn !== 0 || plan.isAgg || plan.hasWindow ||
     plan.order.length === 0 || plan.orderExprs.length !== 0

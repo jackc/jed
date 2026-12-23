@@ -1644,10 +1644,42 @@ impl Engine {
                 // heap when the row enters it.
                 let mask = &plan.rel_masks[0];
                 let width = store.col_types().len();
+                // Integer sort keys have zero variable charge. Reject only
+                // strictly worse leaders before reconstructing the projection.
+                let types = store.col_types();
+                let native = types.iter().enumerate().all(|(c, t)| {
+                    mask.get(c) == Some(&false) || matches!(t,ColType::Scalar(s) if s.is_integer())
+                });
+                let test = plan.filter.get().and_then(pipeline::IntegerPredicate::bind);
+                let early = native && (test.is_some() || plan.filter.get().is_none());
                 let mut scratch: Row = Vec::new();
                 let mut visit = |node: &crate::pmap::Node, i: usize| -> Result<()> {
                     meter.checkpoint()?; // enforce the cost ceiling per scanned row (CLAUDE.md §13)
                     meter.charge(COSTS.storage_row_read);
+                    if early {
+                        let read = |c: usize| {
+                            let ColType::Scalar(t) = types[c] else {
+                                unreachable!()
+                            };
+                            node.integer_at(i, c, t)
+                        };
+                        if let Some((c, f)) = &test {
+                            // Match the evaluator's node and first operand guards.
+                            meter.guard()?;
+                            filter_work += f.cost();
+                            meter.charge(f.cost());
+                            meter.guard()?;
+                            if !f.passes(read(*c)) {
+                                return Ok(());
+                            }
+                        }
+                        if let Some(k) = &keeper
+                            && read(plan.order[0].col).is_some_and(|x| k.rejects_integer(x))
+                        {
+                            total += 1;
+                            return Ok(());
+                        }
+                    }
                     if scratch.len() != width {
                         scratch = vec![Value::Null; width];
                     }
@@ -1656,7 +1688,7 @@ impl Engine {
                             *slot = node.col_at_resolved(i, c)?;
                         }
                     }
-                    let keep = match plan.filter.get() {
+                    let keep = match plan.filter.get().filter(|_| !early) {
                         Some(f) => {
                             let before = meter.accrued;
                             let keep = f.eval_filter(&scratch, env, meter)?;

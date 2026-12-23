@@ -252,6 +252,8 @@ module TypedTrace
     insert(chain, /meter\.charge\(pending\);(?=\n                for stage in &mut self\.stages)/, increment[10])
     insert(chain, /meter\.charge\(scan\);/,
            "crate::AUDIT[6].fetch_add(data.len as u64, std::sync::atomic::Ordering::Relaxed);")
+    insert("impl/rust/src/executor/pipeline/chain/mixed.rs", /data\.mixed = Some\(m\);/,
+           "crate::AUDIT[5].fetch_add(data.len as u64, std::sync::atomic::Ordering::Relaxed);")
     owned = "impl/rust/src/executor/pipeline/owned.rs"
     insert(owned, /meter\.release_query\(held .*;/,
            "crate::AUDIT[5].fetch_add(data.len as u64, std::sync::atomic::Ordering::Relaxed);")
@@ -275,11 +277,13 @@ module TypedTrace
            "globalThis.audit[3]++; globalThis.audit[4] += end - first;")
     insert("impl/ts/src/typed_chain.ts", /meter\.charge\(pending\);/,
            "if (data) globalThis.audit[6] += scanned; else { globalThis.audit[3]++; globalThis.audit[4] += scanned; }")
-    insert("impl/ts/src/typed_chain.ts", /meter\.charge\(work\.units\);/, "globalThis.audit[13]++;")
+    insert("impl/ts/src/typed_chain.ts", /const reached = project\(leaf\.node, i\);/, "globalThis.audit[13]++;")
     insert("impl/ts/src/group_output.ts", /function groupRow.*\{/, "globalThis.audit[7]++;")
     decimal = "impl/ts/src/pipeline_decimal.ts"
     insert(decimal, /ops\.push\(\(\) => \{(?=\n    const x = a\.value)/, "globalThis.audit[8]++;")
     insert(decimal, /add\(i: number, x: bigint\) \{/, "globalThis.audit[9]++;")
+    insert("impl/ts/src/typed_chain.ts", /if \(gather\) meter\.releaseQuery\(data\.length .*;/,
+           "globalThis.audit[5] += data.length;")
     owned = "impl/ts/src/integer_cte.ts"
     insert(owned, /meter\.releaseQuery\(held .*;/, "globalThis.audit[5] += data.length;")
     insert(owned, /meter\.releaseQuery\(filtered\);/, "globalThis.audit[6] += data.length;")

@@ -2632,3 +2632,8 @@ reason = "The tuple group table exceeds the 128-byte memory limit with spill dis
 file = "subquery/pipeline_tuple_keys.test"
 sql = "SELECT k,d,count(*),sum(qty) FROM sale GROUP BY k,d ORDER BY 1,2"
 reason = "Hash, sort and output charges reach the statement cost ceiling of 146 (cost.md §3). PostgreSQL has no matching ceiling."
+
+[[override]]
+file = "subquery/resident_operators.test"
+sql = "SELECT id AS i,k FROM a WHERE v>0 ORDER BY k DESC NULLS LAST,id LIMIT 3 OFFSET 1"
+reason = "The final scan read and its comparison reach the statement ceilings of 12 and 13 respectively (cost.md §3). PostgreSQL has no matching ceiling."

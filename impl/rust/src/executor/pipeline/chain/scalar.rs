@@ -1,0 +1,105 @@
+// Numeric slots can also carry the raw bits of fixed-width keys. SQL
+// equality canonicalizes NaNs and zeros only at lookup time.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Word {
+    Boolean,
+    Single,
+    Double,
+}
+impl Word {
+    pub fn bind(t: &ColType) -> Option<Self> {
+        let ColType::Scalar(t) = t else { return None };
+        if t.is_bool() {
+            Some(Self::Boolean)
+        } else if t.is_float32() {
+            Some(Self::Single)
+        } else if t.is_float64() {
+            Some(Self::Double)
+        } else {
+            None
+        }
+    }
+    pub fn canonical(self, x: i64) -> i64 {
+        match self {
+            Self::Boolean => x,
+            Self::Single => crate::value::canon_f32_bits(f32::from_bits(x as u32)) as i64,
+            Self::Double => crate::value::canon_f64_bits(f64::from_bits(x as u64)) as i64,
+        }
+    }
+    pub fn compare(self, x: i64, y: i64) -> std::cmp::Ordering {
+        match self {
+            Self::Boolean => x.cmp(&y),
+            Self::Single => {
+                crate::value::total_cmp_f32(f32::from_bits(x as u32), f32::from_bits(y as u32))
+            }
+            Self::Double => {
+                crate::value::total_cmp_f64(f64::from_bits(x as u64), f64::from_bits(y as u64))
+            }
+        }
+    }
+}
+
+pub(super) enum Branch {
+    Coalesce(Vec<IntegerProjection>),
+    Case(
+        IntegerInput,
+        IntegerPredicate,
+        IntegerProjection,
+        IntegerProjection,
+    ),
+}
+impl Branch {
+    pub fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
+        match expr {
+            RExpr::Coalesce {
+                args,
+                coerce_decimal: false,
+            } => Some(Self::Coalesce(
+                args.iter()
+                    .map(|e| IntegerProjection::bind(e, types))
+                    .collect::<Option<_>>()?,
+            )),
+            RExpr::Case {
+                arms,
+                els,
+                coerce_decimal: false,
+            } => {
+                let [(cond, yes)] = arms.as_slice() else {
+                    return None;
+                };
+                let (c, test) = IntegerPredicate::bind(cond)?;
+                let operand = IntegerInput::bind(&RExpr::Column(c), types)?;
+                Some(Self::Case(
+                    operand,
+                    test,
+                    IntegerProjection::bind(yes, types)?,
+                    IntegerProjection::bind(els, types)?,
+                ))
+            }
+            _ => None,
+        }
+    }
+    pub fn eval(&self, row: Source, pending: &mut i64) -> std::result::Result<Option<i64>, ()> {
+        *pending += COSTS.operator_eval;
+        match self {
+            Self::Coalesce(args) => {
+                for p in args {
+                    *pending += p.cost();
+                    let x = p.eval(|input| row.read(input))?;
+                    if x.is_some() {
+                        return Ok(x);
+                    }
+                }
+                Ok(None)
+            }
+            Self::Case(col, test, yes, no) => {
+                *pending += test.cost();
+                let p = if test.passes(row.read(*col)) { yes } else { no };
+                *pending += p.cost();
+                p.eval(|input| row.read(input))
+            }
+        }
+    }
+}

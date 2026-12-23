@@ -478,7 +478,37 @@ pub(crate) fn in_membership(
     if list.is_empty() {
         return Ok(Value::Bool(negated));
     }
+    // Fixed comparisons have no surcharge. Batch only a safe prefix,
+    // stopping at the first match, mixed operand or tight ceiling.
+    let mut list = list;
     let mut any_null = false;
+    if let Value::Int(x) = lv {
+        while !list.is_empty() {
+            let n = list.len().min(256);
+            if m.pending_trips(n as i64 * COSTS.operator_eval) {
+                break;
+            }
+            m.poll()?;
+            let mut visited = 0;
+            for v in &list[..n] {
+                match v {
+                    Value::Null => any_null = true,
+                    Value::Int(y) if x == y => {
+                        m.charge((visited + 1) as i64 * COSTS.operator_eval);
+                        return Ok(Value::Bool(!negated));
+                    }
+                    Value::Int(_) => {}
+                    _ => break,
+                }
+                visited += 1;
+            }
+            m.charge(visited as i64 * COSTS.operator_eval);
+            list = &list[visited..];
+            if visited < n {
+                break;
+            }
+        }
+    }
     for v in list {
         m.charge(COSTS.operator_eval);
         // Each element comparison over a decimal pair charges its size-scaled decimal_work

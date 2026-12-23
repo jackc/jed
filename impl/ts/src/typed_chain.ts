@@ -13,22 +13,24 @@ import {
   type DecimalSlot,
   type DecimalOp,
 } from "./pipeline_decimal.ts";
-import type { CteBuffer } from "./integer_cte.ts";
+import type { CteBuffer, MixedLane } from "./integer_cte.ts";
 import {
   IntegerInputs,
   integerComparison,
+  integerPredicate,
+  integerReader,
   integerProjection,
   INTEGER_BATCH,
   NULL_INTEGER,
   type IntegerReader,
 } from "./integer_pipeline.ts";
 import { rowBytesMasked } from "./memsize.ts";
-import { type KeyBound, type PNode, unboundedBound } from "./pmap.ts";
+import { colAtNow, type KeyBound, type PNode, unboundedBound } from "./pmap.ts";
 import { postJoinFilter } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { Decimal } from "./decimal.ts";
-import { decimalValue, intValue, nullValue, textValue } from "./value.ts";
-import { isDecimal, isText } from "./types.ts";
+import { floatTotalCmp, decimalValue, intValue, nullValue, textValue } from "./value.ts";
+import { isDecimal, isText, isBool, isFloat } from "./types.ts";
 import { bindPredicate, chargeText, TextSlot } from "./pipeline_text.ts";
 import { GroupIndex } from "./typed_group_keys.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
@@ -38,16 +40,19 @@ type Owned = Exclude<CteBuffer, Row[]>;
 export type ChainSource = { store: TableStore; bound?: KeyBound } | { data: Owned };
 type Slots = (Float64Array | undefined)[];
 type DecimalSlots = (DecimalSlot | undefined)[];
+export type Word = { kind: "bool" | "f32" | "f64"; value: number | null };
 type TextSlots = (TextSlot | undefined)[];
 // Aggregate columns are indexed by group creation order. Only the
 // first use of a shared decimal slot owns its growth and transitions.
 export type GroupFold =
+  | { kind: "word"; word: Word; min: boolean; values: number[] }
   | {
       kind: "integer";
       op: "countStar" | "count" | "sumInt" | "min" | "max";
       c: number;
       lane?: TextSlot;
       slot?: DecimalSlot;
+      word?: Word;
       values: Float64Array;
     }
   | {
@@ -71,7 +76,7 @@ function grow(folds: GroupFold[], capacity: number) {
   for (const fold of folds) {
     if (fold.kind === "numeric") {
       if (fold.first) fold.totals.grow(capacity);
-    } else if (fold.kind === "extremum") {
+    } else if (fold.kind === "extremum" || fold.kind === "word") {
       fold.values.length = capacity;
     } else if (fold.kind === "text") {
       const points = new Uint32Array(capacity);
@@ -99,6 +104,7 @@ type Stage = {
   skip: number;
   left: number;
   cols: (IntegerReader | null)[];
+  words: (Word | undefined)[];
   aliases: TextSlots;
   decimal: DecimalSlots;
   ops: DecimalOp[];
@@ -190,6 +196,43 @@ function aggregateFields(plan: SelectPlan, store: TableStore | null, prior: Deci
   return { fields, operands };
 }
 
+function branch(expr: RExpr, inputs: IntegerInputs, slots: Slots | undefined, work: BatchWork) {
+  if (expr.kind === "case" && !expr.coerceDecimal && expr.arms.length === 1) {
+    const arm = expr.arms[0]!,
+      test = integerPredicate(arm.cond);
+    const read = test && integerReader(test.lhs, inputs, slots);
+    const yes = integerProjection(arm.result, inputs, slots),
+      no = integerProjection(expr.els, inputs, slots);
+    if (!test || !read || !yes || !no) return null;
+    return {
+      cost: COSTS.operatorEval + test.cost,
+      read: (node: PNode | null, i: number) => {
+        const x = read(node, i);
+        if (Number.isNaN(x)) return x;
+        const p = test.test(x) ? yes : no;
+        work.units += p.cost;
+        return p.read(node, i);
+      },
+    };
+  }
+  if (expr.kind === "coalesce" && !expr.coerceDecimal) {
+    const args = expr.args.map((a) => integerProjection(a, inputs, slots));
+    if (args.some((p) => !p)) return null;
+    return {
+      cost: COSTS.operatorEval,
+      read: (node: PNode | null, i: number) => {
+        for (const p of args) {
+          work.units += p!.cost;
+          const x = p!.read(node, i);
+          if (x !== NULL_INTEGER) return x;
+        }
+        return NULL_INTEGER;
+      },
+    };
+  }
+  return null;
+}
+
 function bindProject(
   plan: SelectPlan,
   source: ChainSource,
@@ -211,6 +254,7 @@ function bindProject(
   );
   if (!test) return null;
   const cols: (IntegerReader | null)[] = [];
+  const words: (Word | undefined)[] = [];
   const aliases: TextSlots = [];
   const decimal: DecimalSlots = [];
   const ops: DecimalOp[] = [];
@@ -236,7 +280,27 @@ function bindProject(
       cols.push(null);
       continue;
     }
-    const p = integerProjection(expr, inputs, slots);
+    if (direct && !slots && expr.kind === "column") {
+      const t = inputs.types[expr.index];
+      if (t?.kind === "scalar" && !t.host && (isBool(t.scalar) || isFloat(t.scalar))) {
+        const word: Word = {
+          kind: isBool(t.scalar) ? "bool" : t.scalar === "f32" ? "f32" : "f64",
+          value: null,
+        };
+        words[c] = word;
+        ops.push((node, j) => {
+          const v = colAtNow(node, j, expr.index);
+          if (v?.kind === "null") word.value = null;
+          else if (v?.kind === "bool") word.value = Number(v.value);
+          else if (v?.kind === "f32" || v?.kind === "f64") word.value = v.value;
+          else return false;
+          return true;
+        });
+        cols.push(null);
+        continue;
+      }
+    }
+    const p = integerProjection(expr, inputs, slots) ?? branch(expr, inputs, slots, work);
     if (!p) return null;
     cols.push(p.read);
     emitCost += p.cost;
@@ -258,6 +322,7 @@ function bindProject(
     skip,
     left,
     cols,
+    words,
     aliases,
     decimal,
     ops,
@@ -404,7 +469,94 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
       if (!retry) yield* cursor.returnSteps();
     }
   }
-  return { rows, stages };
+  function* materialize(bound: KeyBound, gather: boolean): Steps<Owned | null> {
+    if (
+      gather &&
+      (body.filter ||
+        body.limit !== null ||
+        body.offset !== null ||
+        new Set(body.projections.map((e) => (e.kind === "column" ? e.index : -1))).size !==
+          output.length ||
+        body.projections.some((e) => e.kind !== "column"))
+    )
+      return null;
+    const lanes = output.map((_, c): MixedLane | undefined =>
+      text[c]
+        ? { kind: "text", bytes: [], points: [] }
+        : decimal[c]
+          ? { kind: "decimal", scale: decimal[c]!.scale, values: [] }
+          : undefined,
+    );
+    const rowBytes = MEMORY_ROW + output.length * MEMORY_VALUE;
+    const extra = !gather
+      ? 0
+      : store.isFileBacked()
+        ? output.length * MEMORY_VALUE
+        : MEMORY_ROW + store.columnTypes().length * MEMORY_VALUE;
+    const mixed = { lanes, payload: 0 };
+    const data: Owned = { blocks: [], length: 0, rowBytes, mixed };
+    const mark = meter.mark();
+    const u = yield* store.overlapScanUnitsSteps(bound, body.relMasks[0]!);
+    meter.charge(
+      COSTS.pageRead * BigInt(u.pages) +
+        COSTS.valueDecompress * BigInt(u.slabs) +
+        COSTS.indexFetch * BigInt(store.pointFetches(bound)),
+    );
+    let failed = false;
+    yield* store
+      .scanRowsStepsIter(bound, false)
+      .foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
+        cancellationCheckpoint();
+        inputs.reset(first);
+        const block: Float64Array[] = [];
+        let n = 0;
+        for (let i = first; i < end && !done; i++) {
+          const reached = project(node, i);
+          if (reached < 0) {
+            failed = true;
+            return false;
+          }
+          if (!reached) continue;
+          let payload = 0;
+          for (let c = 0; c < output.length; c++) {
+            const lane = text[c];
+            if (lane && !lane.missing) payload += lane.end - lane.start;
+            const x = decimal[c]?.value;
+            if (x != null) payload += decimalPayload(x);
+          }
+          if (!meter.query.tryReserve(rowBytes + extra + payload * (gather ? 2 : 1))) {
+            failed = true;
+            return false;
+          }
+          mixed.payload += payload;
+          for (let c = 0; c < output.length; c++) {
+            block[c] ??= new Float64Array(end - first);
+            const col = block[c];
+            const lane = lanes[c];
+            if (lane?.kind === "decimal") lane.values.push(decimal[c]!.value);
+            else if (lane) {
+              const s = text[c]!;
+              lane.bytes.push(s.missing ? null : s.copy(undefined));
+              lane.points.push(s.points);
+            } else col[n] = output[c]![0]!;
+          }
+          n++;
+        }
+        if (n) {
+          data.blocks.push(block.map((col) => (n === col.length ? col : col.slice(0, n))));
+          data.length += n;
+        }
+        for (const lane of reads) lane.release();
+        return !done;
+      });
+    if (failed) {
+      meter.rewind(mark);
+      return null;
+    }
+    if (gather) meter.releaseQuery(data.length * extra + mixed.payload);
+    return data;
+  }
+  return { rows, stages, materialize };
 }
 
 // Before commit every refusal discards the entire pure attempt. The caller
@@ -436,6 +588,15 @@ export function* typedChainSteps(
     : undefined;
   let slots = input;
   let decimal: DecimalSlots = [];
+  const mixed = data?.mixed;
+  let position = 0;
+  if (mixed) {
+    if (producers.length || plan.filter || !mask.every(Boolean)) return null;
+    for (const [c, lane] of mixed.lanes.entries()) {
+      if (lane?.kind === "text") text[c] = new TextSlot(c);
+      else if (lane) decimal[c] = { scale: lane.scale, value: null, mulGroups: 0 };
+    }
+  }
   const stages: Stage[] = [];
   const inputs = new IntegerInputs(
     "store" in source ? source.store.columnTypes() : [],
@@ -476,7 +637,8 @@ export function* typedChainSteps(
   if (!residual) return null;
   const { pass, testCost } = residual;
   const keys = aggregate ? plan.groupKeys.map((_, i) => i) : plan.groupKeys;
-  const groups = new GroupIndex(keys, values, decimal, text);
+  const words = stages.at(-1)?.words ?? [];
+  const groups = new GroupIndex(keys, values, decimal, text, words);
   const totals = new Map<DecimalSlot, DecimalTotals>();
   const folds: GroupFold[] = [];
   for (const [i, spec] of plan.aggSpecs.entries()) {
@@ -493,8 +655,14 @@ export function* typedChainSteps(
     if (c === undefined) return null;
     const slot = decimal[c];
     const lane = text[c];
-    if (op === "count" || (!lane && !slot && (op === "sumInt" || op === "min" || op === "max"))) {
-      folds.push({ kind: "integer", op, c, lane, slot, values: new Float64Array(0) });
+    const word = words[c];
+    if (word && (op === "min" || op === "max")) {
+      folds.push({ kind: "word", word, min: op === "min", values: [] });
+    } else if (
+      op === "count" ||
+      (!word && !lane && !slot && (op === "sumInt" || op === "min" || op === "max"))
+    ) {
+      folds.push({ kind: "integer", op, c, lane, slot, word, values: new Float64Array(0) });
     } else if (slot && !spec.collation && (op === "min" || op === "max")) {
       folds.push({ kind: "extremum", slot, min: op === "min", values: [], payload: 0 });
     } else if (slot && (op === "sumDecimal" || op === "avg")) {
@@ -515,7 +683,7 @@ export function* typedChainSteps(
   }
   const unit = COSTS.aggregateAccumulate * BigInt(folds.length);
   let capacity = 0;
-  const original = data ? data.rowBytes * data.length : 0;
+  const original = data ? data.rowBytes * data.length + (mixed?.payload ?? 0) : 0;
   const width = MEMORY_ROW + values.length * MEMORY_VALUE;
   const output = MEMORY_ROW + (plan.groupKeys.length + folds.length) * MEMORY_VALUE;
   let held = 0;
@@ -525,7 +693,12 @@ export function* typedChainSteps(
     held = bytes;
     return true;
   }
+  let variableBytes = 0;
   function replace(change: number) {
+    if (mixed) {
+      variableBytes += change;
+      return true;
+    }
     if (change >= 0) return admit(held + change);
     held += change;
     meter.releaseQuery(-change);
@@ -550,7 +723,16 @@ export function* typedChainSteps(
   let declined = false;
   // Owe only the largest overlapping phase (memory.md §§5–6). A bounded
   // aggregate holds the key spool and map through the last output push.
+  function mixedOverlap(bytes: number) {
+    const state = groups.size * entry + groups.retained + variableBytes;
+    const keyBytes = groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + groups.retained;
+    return work
+      ? Math.max(state, keyBytes, bytes, original) <= work &&
+          admit(original + state + keyBytes + bytes)
+      : admit(original + Math.max(state, bytes));
+  }
   function resident(reader: Owned) {
+    if (mixed) return mixedOverlap(0);
     const stage = stages[0];
     const bytes = stage ? stage.emitted * width : original;
     if (stage && !admit(stage.matches * reader.rowBytes + bytes)) return false;
@@ -587,6 +769,24 @@ export function* typedChainSteps(
       const size = eager ? rowBytesMasked(node!.vals[i]!, mask) : 0;
       eagerInput += size;
       for (let c = 0; c < reads.length; c++) if (!reads[c]!.read(node!, i)) return false;
+      if (mixed) {
+        for (let c = 0; c < mixed.lanes.length; c++) {
+          const lane = mixed.lanes[c];
+          if (lane?.kind === "decimal") decimal[c]!.value = lane.values[position]!;
+          else if (lane) {
+            const s = text[c]!,
+              b = lane.bytes[position];
+            s.missing = !b;
+            if (b) {
+              s.buf = b;
+              s.start = 0;
+              s.end = b.length;
+              s.points = lane.points[position]!;
+            }
+          }
+        }
+        position++;
+      }
       let j = i;
       for (const s of stages) {
         s.tested++;
@@ -655,6 +855,18 @@ export function* typedChainSteps(
           fold.points[at] = lane.points;
           continue;
         }
+        if (fold.kind === "word") {
+          const x = fold.word.value;
+          if (x !== null) {
+            const old = fold.values[at];
+            if (
+              old === undefined ||
+              (fold.min ? floatTotalCmp(x, old) < 0 : floatTotalCmp(x, old) > 0)
+            )
+              fold.values[at] = x;
+          }
+          continue;
+        }
         const op = fold.op;
         const old = fold.values[at]!;
         if (op === "countStar") {
@@ -662,7 +874,9 @@ export function* typedChainSteps(
           continue;
         }
         if (op === "count") {
-          if (fold.slot) {
+          if (fold.word) {
+            if (fold.word.value === null) continue;
+          } else if (fold.slot) {
             if (fold.slot.value === null) continue;
           } else if (fold.lane) {
             if (fold.lane.missing) continue;
@@ -679,6 +893,7 @@ export function* typedChainSteps(
           fold.values[at] = sum;
         } else if (old === NULL_INTEGER || (op === "min" ? x < old : x > old)) fold.values[at] = x;
       }
+      if (mixed && !mixedOverlap(0)) return false;
       if (work && !data && held > work) return false;
     }
     kept += folded;
@@ -719,7 +934,7 @@ export function* typedChainSteps(
     if (declined) return null;
   } else if (data && input) {
     const scan = COSTS.cteScanRow * BigInt(data.length);
-    if (meter.pendingTrips(scan) || !admit(original)) return null;
+    if (meter.pendingTrips(scan) || !admit(mixed && work ? 2 * original : original)) return null;
     meter.charge(scan);
     for (const block of data.blocks) {
       const n = block[0]!.length;
@@ -730,6 +945,7 @@ export function* typedChainSteps(
   }
   cancellationCheckpoint();
   const result = yield* finalizeGroups(groups.size, groups.columns(), folds);
+  if (mixed && !mixedOverlap(groupBytes(result))) return null;
   meter.releaseQuery(held);
   if (eager) {
     const overlap = survivors + groupBytes(result);

@@ -5493,3 +5493,50 @@ new tuple. Keep the [inline](cost.md#group-by-across-one-inline-relation)
 and materialized schedules separate. The latter also accounts for every
 key in the first-occurrence spool. A failed typed attempt replays through
 the ordinary evaluator with the original reservations and meter.
+
+## Resident operators in Rust and TypeScript
+
+Extend the port across seven boundaries. Keep immutable typed columns and use
+reader-local positions for filtering, ordering, hash matches, membership,
+duplicate detection, window permutations and concatenation. A position
+identifies its input as well as its ordinal. A match may have an absent side.
+Preserve encounter order for equivalence classes and as the final tie breaker
+when comparing positions. Reuse a window permutation only for matching keys,
+directions and NULL placement. Apply set-level slicing after combining arms.
+
+Materialized text owns its bytes. A decimal column retains its declared scale
+and nullable coefficients. Boolean and floating-point lanes must distinguish
+NULL from all valid values, compare NaNs and signed zero by SQL rules and keep
+the original representative. Conditional evaluation visits only the selected
+branch. Duplicate and membership lookups distinguish grouping NULLs from SQL
+unknown and retain the specified comparison charges.
+
+These are physical choices under the existing cost, memory and spill schedules.
+Use the same logical widths and lifetimes even when a position replaces a row.
+Limit speculative work to pure, bounded operations with cancellation polling.
+Decline before observable output when a guard fails, so ordinary execution can
+perform the prescribed handover or report the first error. Compare against the
+17 probes in bench/typed-execution/parity.json with both limits enabled.
+
+The first resident readers use the following eligibility boundaries.
+
+- An owned mixed projection reads a single base scan. The grouped consumer
+  reads all its columns without a residual filter. Other consumers can read
+  the same blocks through the masked row adapter.
+- A direct group can carry Boolean and floating-point keys and extrema.
+  A single integer comparison can select between two integer expressions
+  in CASE. COALESCE reads integer expressions until one is present.
+- An integer scan can reject a losing top-K leader before decoding the
+  remaining slots. The heap still owns admission, eviction and ties.
+- A spill-capable direct one-column integer DISTINCT or COUNT(DISTINCT)
+  uses a nullable set. A binary hash join with one integer key can keep
+  positions for inner and left joins, compare integer residuals and feed
+  whole COUNT and SUM or ordering. The table still uses the canonical
+  framed key hash to preserve the cost of colliding candidates.
+- Membership probes keep the ordered list for point bounds. Batch a
+  fixed-cost integer prefix only within meter headroom, resuming the
+  guarded walk at a mixed element or a tight ceiling.
+- Matching global ROW_NUMBER orders over materialized integer blocks and
+  integer UNION ALL arms can use the same ordinal selection as grouped
+  results. An incompatible window, a partition or a set conversion uses
+  the general executor.

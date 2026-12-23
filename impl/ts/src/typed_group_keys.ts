@@ -1,5 +1,6 @@
 // Each map level represents one position in the key. Values remain
 // numbers, exact coefficients or text, with no concatenation or tags.
+import type { Word } from "./typed_chain.ts";
 import type { GroupKey } from "./group_output.ts";
 import { decimalPayload, type DecimalSlot } from "./pipeline_decimal.ts";
 import type { TextSlot } from "./pipeline_text.ts";
@@ -8,6 +9,7 @@ type Scalar = number | bigint | string | null;
 type Level = Map<Scalar, Level | number>;
 type Part = {
   source: number;
+  word?: Word;
   decimal?: DecimalSlot;
   text?: TextSlot;
   output: GroupKey;
@@ -28,17 +30,23 @@ export class GroupIndex {
     integers: (Float64Array | undefined)[],
     decimals: (DecimalSlot | undefined)[],
     text: (TextSlot | undefined)[],
+    words: (Word | undefined)[],
   ) {
     this.integers = integers;
     this.parts = keys.map((source): Part => {
       const slot = decimals[source];
       const lane = text[source];
-      const output: GroupKey = slot
-        ? { kind: "fixed", scale: slot.scale, values: [], payload: 0 }
-        : lane
-          ? { kind: "string", values: [], encoded: [], payload: 0 }
-          : { kind: "integer", values: new Float64Array(0), payload: 0 };
-      return { source, decimal: slot, text: lane, output, value: null, bytes: 0 };
+      const word = words[source];
+      const output: GroupKey = word
+        ? word.kind === "bool"
+          ? { kind: "bool", values: [], payload: 0 }
+          : { kind: word.kind, values: [], payload: 0 }
+        : slot
+          ? { kind: "fixed", scale: slot.scale, values: [], payload: 0 }
+          : lane
+            ? { kind: "string", values: [], encoded: [], payload: 0 }
+            : { kind: "integer", values: new Float64Array(0), payload: 0 };
+      return { source, word, decimal: slot, text: lane, output, value: null, bytes: 0 };
     });
   }
 
@@ -48,7 +56,8 @@ export class GroupIndex {
     let level: Level | undefined = this.root;
     for (let i = 0; i < this.parts.length; i++) {
       const part = this.parts[i]!;
-      if (part.decimal) {
+      if (part.word) part.value = part.word.value;
+      else if (part.decimal) {
         part.value = part.decimal.value;
         part.bytes = decimalPayload(part.value ?? undefined);
       } else if (part.text) {
@@ -91,7 +100,11 @@ export class GroupIndex {
         output.values[at] = value as number;
       } else if (output.kind === "fixed") {
         output.values.push((value as bigint | null) ?? undefined);
-      } else if (value !== null) output.values[at] = value as string;
+      } else if (value !== null) {
+        if (output.kind === "string") output.values[at] = value as string;
+        else if (output.kind === "bool") output.values[at] = !!value;
+        else output.values[at] = value as number;
+      }
       output.payload += bytes;
     }
     this.retained += this.payload;

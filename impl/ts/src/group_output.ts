@@ -51,7 +51,10 @@ type Column = {
   | { kind: "text"; values: (Uint8Array | undefined)[] }
   | { kind: "numeric"; values: (Decimal | null)[] }
 );
-export type GroupKey = Extract<Column, { kind: "integer" | "fixed" | "string" }>;
+export type GroupKey = Extract<
+  Column,
+  { kind: "integer" | "fixed" | "string" | "bool" | "f32" | "f64" }
+>;
 type NumericColumn = Extract<Column, { kind: "numeric" }>;
 export type GroupOutput = { columns: Column[]; length: number };
 
@@ -65,7 +68,12 @@ export function* finalizeGroups(
   const columns: Column[] = keys;
   const pending: { fold: Extract<GroupFold, { kind: "numeric" }>; col: NumericColumn }[] = [];
   for (const fold of folds) {
-    if (fold.kind === "integer") columns.push({ kind: "integer", values: fold.values, payload: 0 });
+    if (fold.kind === "word") {
+      if (fold.word.kind === "bool")
+        columns.push({ kind: "bool", values: fold.values.map(Boolean), payload: 0 });
+      else columns.push({ kind: fold.word.kind, values: fold.values, payload: 0 });
+    } else if (fold.kind === "integer")
+      columns.push({ kind: "integer", values: fold.values, payload: 0 });
     else if (fold.kind === "extremum")
       columns.push({
         kind: "fixed",
@@ -175,7 +183,7 @@ function compare(col: Column, key: OrderSlot, i: number, j: number) {
 
 // Keep the worst retained position at the root. The ordinal tie breaker
 // makes this prefix identical to the prefix of a stable full sort.
-function* orderedPositions(
+export function* orderedPositions(
   n: number,
   end: number,
   cmp: (a: number, b: number) => number,

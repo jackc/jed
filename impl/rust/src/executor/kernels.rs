@@ -1197,6 +1197,9 @@ pub(crate) fn quantified_membership(
         Value::Array(a) => a,
         _ => unreachable!("the resolver requires an array right operand"),
     };
+    if !all && !row_wise && matches!(op, CmpOp::Eq) && matches!(lv, Value::Int(_)) {
+        return in_membership(lv, &arr.elements, false, m);
+    }
     let mut any_null = false;
     for e in &arr.elements {
         m.charge(COSTS.operator_eval);

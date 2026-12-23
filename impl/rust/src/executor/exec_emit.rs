@@ -564,6 +564,12 @@ impl Engine {
         // empty input.
         let fast = !plan.where_contradiction();
         if fast
+            && plan.has_window
+            && let Some(em) = outline(|| pipeline::window_positions(plan, &env, meter))?
+        {
+            return Ok(em);
+        }
+        if fast
             && plan.is_agg
             && let Some(em) = outline(|| self.integer_cte_aggregate(plan, &env, meter))?
         {

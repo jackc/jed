@@ -1787,6 +1787,12 @@ impl Engine {
         params: &[Value],
         ctes: CteCtx,
     ) -> Result<SelectResult> {
+        if plan.all
+            && matches!(plan.op, SetOpKind::Union)
+            && let Some(result) = outline(|| self.union_positions(plan, outer, params, ctes))?
+        {
+            return Ok(result);
+        }
         let left = self.exec_query_plan(&plan.lhs, outer, params, ctes)?;
         let right = self.exec_query_plan(&plan.rhs, outer, params, ctes)?;
 

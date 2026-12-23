@@ -1,0 +1,198 @@
+# Fixed, nullable inputs across blocking and streaming operator boundaries.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_expr, query.order_by_keys, query.order_by_topk, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.logical_connectives, query.aggregates, query.group_by, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.i64, types.text, types.decimal, types.f32, types.f64, types.boolean, types.boolean_storable, resource.cost_metering, resource.cost_limit, resource.query_memory, resource.key_metering, null.three_valued, expr.case, expr.coalesce, query.join_inner, query.join_left, query.hash_join, query.window, query.order_by_window, query.distinct, query.aggregate_distinct, query.union, query.subquery_in, query.subquery_quantified
+
+statement ok
+CREATE TABLE a(id integer PRIMARY KEY,k integer,v integer)
+
+statement ok
+INSERT INTO a VALUES (1,2,8),(2,1,NULL),(3,2,5),(4,NULL,9),(5,3,5),(6,2,8)
+
+statement ok
+CREATE TABLE b(id integer PRIMARY KEY,k integer)
+
+statement ok
+INSERT INTO b VALUES (3,2),(4,2),(5,NULL),(6,1)
+
+statement ok
+CREATE TABLE f(id integer PRIMARY KEY,k integer,d numeric(18,2),s text,x real,y double precision,t boolean)
+
+statement ok
+INSERT INTO f VALUES (1,1,1.20,'é',0.0,2.5,true),(2,1,2.10,'A',-0.0,1.5,true),(3,2,-1.50,NULL,1.0,NULL,false),(4,2,NULL,'東',NULL,0.0,NULL),(5,3,NULL,NULL,NULL,NULL,NULL)
+
+# max_query_memory_bytes: 8192
+# max_cost: 500
+query IDTT nosort
+WITH c AS MATERIALIZED (SELECT k,d*k AS z,s FROM f) SELECT k,sum(z),min(s),max(s) FROM c GROUP BY k ORDER BY k
+----
+1
+3.30
+A
+é
+2
+-3.00
+東
+東
+3
+NULL
+NULL
+NULL
+
+query ITT nosort
+WITH c AS MATERIALIZED (SELECT k,s FROM f) SELECT k,min(s),max(s) FROM c GROUP BY k ORDER BY k LIMIT 2 OFFSET 1
+----
+2
+東
+東
+3
+NULL
+NULL
+
+# Both readers of the same text and decimal block use different masks.
+query IT nosort
+WITH c AS MATERIALIZED (SELECT k,d,s FROM f) SELECT (SELECT count(d) FROM c),max(s) FROM c
+----
+3
+東
+
+query TRIR nosort
+SELECT t::text,x,count(*),min(y) FROM f GROUP BY t,x ORDER BY t,x
+----
+false
+1
+1
+NULL
+true
+0
+2
+1.5
+NULL
+NULL
+2
+0
+
+query III nosort
+SELECT k,sum(CASE WHEN v>5 THEN v*2 ELSE 1 END),max(coalesce(v,id)) FROM a GROUP BY k ORDER BY k
+----
+1
+1
+2
+2
+33
+8
+3
+1
+5
+NULL
+18
+9
+
+# Interrupt on the final scan read or on its comparison. Neither
+# case should reach the first projected output.
+# max_cost: 12
+statement error 54P01
+SELECT id AS i,k FROM a WHERE v>0 ORDER BY k DESC NULLS LAST,id LIMIT 3 OFFSET 1
+
+# max_cost: 13
+statement error 54P01
+SELECT id AS i,k FROM a WHERE v>0 ORDER BY k DESC NULLS LAST,id LIMIT 3 OFFSET 1
+
+# max_cost: 17
+# cost: 16
+query II nosort
+SELECT id,k FROM a WHERE v>0 ORDER BY k DESC NULLS LAST,id LIMIT 3 OFFSET 1
+----
+1
+2
+3
+2
+6
+2
+
+query I nosort
+SELECT DISTINCT k FROM a ORDER BY k DESC NULLS FIRST LIMIT 3
+----
+NULL
+3
+2
+
+query I nosort
+SELECT count(DISTINCT k) FROM a
+----
+3
+
+query II nosort
+SELECT count(*),sum(a.v) FROM a JOIN b ON a.k=b.k
+----
+7
+42
+
+query II nosort
+SELECT a.id,b.id FROM a LEFT JOIN b ON a.k=b.k AND b.id>a.id ORDER BY a.id,b.id LIMIT 5 OFFSET 1
+----
+1
+4
+2
+6
+3
+4
+4
+NULL
+5
+NULL
+
+query II nosort
+WITH c AS MATERIALIZED (SELECT id,k FROM a) SELECT c.id,b.id FROM c JOIN b ON c.k=b.k ORDER BY b.id,c.id LIMIT 3
+----
+1
+3
+3
+3
+6
+3
+
+query III nosort
+WITH c AS MATERIALIZED (SELECT id,v FROM a) SELECT id,v,row_number() OVER (ORDER BY v,id) FROM c ORDER BY v,id LIMIT 3 OFFSET 2
+----
+1
+8
+3
+6
+8
+4
+4
+9
+5
+
+query II nosort
+SELECT id,v FROM a UNION ALL SELECT id+10,v FROM a ORDER BY v DESC NULLS LAST,id LIMIT 4 OFFSET 1
+----
+14
+9
+1
+8
+6
+8
+11
+8
+
+query ITT nosort
+SELECT id,(k IN (SELECT k FROM b))::text,(k = ANY (SELECT k FROM b))::text FROM a ORDER BY id
+----
+1
+true
+true
+2
+true
+true
+3
+true
+true
+4
+NULL
+NULL
+5
+NULL
+NULL
+6
+true
+true

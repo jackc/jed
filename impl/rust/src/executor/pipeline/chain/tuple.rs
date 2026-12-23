@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 
 pub(super) enum Key {
     Integer(usize, Vec<Option<i64>>),
+    Word(usize, Word, Vec<Option<i64>>),
     Decimal(fixed::Slot, Vec<Option<i128>>),
     Text(usize, Vec<Option<String>>),
 }
@@ -20,10 +21,13 @@ impl TupleIndex {
         keys: impl Iterator<Item = usize>,
         text: &[Option<usize>],
         fixed: &fixed::Program,
+        word: impl Fn(usize) -> Option<Word>,
     ) -> Self {
         let columns = keys
             .map(|i| {
-                if let Some(slot) = text[i] {
+                if let Some(t) = word(i) {
+                    Key::Word(i, t, Vec::new())
+                } else if let Some(slot) = text[i] {
                     Key::Text(slot, Vec::new())
                 } else if let Some(&Some(slot)) = fixed.columns.get(i) {
                     Key::Decimal(slot, Vec::new())
@@ -54,6 +58,7 @@ impl TupleIndex {
         let mut payload = 0;
         for key in &self.columns {
             match key {
+                Key::Word(c, t, _) => integer(*c).map(|v| t.canonical(v)).hash(&mut hash),
                 Key::Integer(c, _) => integer(*c).hash(&mut hash),
                 Key::Decimal(slot, _) => {
                     let x = fixed.values[slot.index];
@@ -70,6 +75,9 @@ impl TupleIndex {
         let hash = hash.finish();
         if let Some(at) = self.positions.find(hash, |at| {
             self.columns.iter().all(|key| match key {
+                Key::Word(c, t, vs) => {
+                    vs[at].map(|v| t.canonical(v)) == integer(*c).map(|v| t.canonical(v))
+                }
                 Key::Integer(c, values) => values[at] == integer(*c),
                 Key::Decimal(slot, values) => values[at] == fixed.values[slot.index],
                 Key::Text(c, values) => values[at].as_deref() == text[*c],
@@ -83,7 +91,7 @@ impl TupleIndex {
         }
         for key in &mut self.columns {
             match key {
-                Key::Integer(c, values) => values.push(integer(*c)),
+                Key::Integer(c, values) | Key::Word(c, _, values) => values.push(integer(*c)),
                 Key::Decimal(slot, values) => values.push(fixed.values[slot.index]),
                 Key::Text(c, values) => values.push(text[*c].map(str::to_owned)),
             }

@@ -5,6 +5,9 @@ mod chain;
 pub(crate) use chain::{GroupOutput, direct};
 mod fixed;
 mod owned;
+mod positions;
+pub(super) mod resident;
+pub(crate) use positions::window_positions;
 mod predicate;
 pub(crate) use owned::CteBuffer;
 const INTEGER_BATCH: usize = 256;
@@ -435,7 +438,7 @@ fn project_into(
 // Bind once, outside the leaf loop. Only built-in integer slots and literals
 // have the exact representation and fixed expression costs used here.
 #[derive(Clone, Copy)]
-enum IntegerInput {
+pub(super) enum IntegerInput {
     Column(usize, ScalarType),
     Literal(i64),
 }
@@ -452,7 +455,7 @@ impl IntegerInput {
         }
     }
 
-    fn read(self, node: &crate::pmap::Node, i: usize) -> Option<i64> {
+    pub(super) fn read(self, node: &crate::pmap::Node, i: usize) -> Option<i64> {
         match self {
             Self::Column(c, ty) => node.integer_at(i, c, ty),
             Self::Literal(n) => Some(n),
@@ -460,13 +463,13 @@ impl IntegerInput {
     }
 }
 
-struct IntegerPredicate {
+pub(super) struct IntegerPredicate {
     op: CmpOp,
     rhs: i64,
 }
 
 impl IntegerPredicate {
-    fn bind(expr: &RExpr) -> Option<(usize, Self)> {
+    pub(super) fn bind(expr: &RExpr) -> Option<(usize, Self)> {
         let (RExpr::Column(c), test) = Self::comparison(expr)? else {
             return None;
         };
@@ -490,7 +493,7 @@ impl IntegerPredicate {
         Some((lhs, Self { op: *op, rhs: *n }))
     }
 
-    fn passes(&self, x: Option<i64>) -> bool {
+    pub(super) fn passes(&self, x: Option<i64>) -> bool {
         x.is_some_and(|x| match self.op {
             CmpOp::Eq => x == self.rhs,
             CmpOp::Ne => x != self.rhs,
@@ -501,7 +504,7 @@ impl IntegerPredicate {
         })
     }
 
-    fn cost(&self) -> i64 {
+    pub(super) fn cost(&self) -> i64 {
         operator_cost(self.op.op_name())
     }
 }

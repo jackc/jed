@@ -1,0 +1,611 @@
+// Resident integer relations. Track each logical spool separately against
+// work_mem and reserve their overlapping high water against the query.
+// A failed attempt drops all positions and replays in the spill executor.
+use super::*;
+use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
+use crate::spill_buffer::SpoolReader;
+use std::collections::{HashMap, HashSet};
+
+struct Budget {
+    work: i64,
+    held: i64,
+}
+impl Budget {
+    fn phase(&mut self, m: &Meter, parts: &[i64]) -> bool {
+        if parts.iter().any(|&n| n > self.work) {
+            return false;
+        }
+        let size = parts.iter().sum();
+        if size <= self.held {
+            return true;
+        }
+        if !m.query.try_reserve(size - self.held) {
+            return false;
+        }
+        self.held = size;
+        true
+    }
+    fn emit(
+        self,
+        m: &mut Meter,
+        bytes: i64,
+        plan: &SelectPlan,
+        n: usize,
+        make: impl Fn(usize) -> Row + 'static,
+    ) -> Result<Option<Emitter>> {
+        m.release_query(self.held);
+        let mut charge = m.state_charge();
+        charge.reserve_direct(bytes)?;
+        let start = plan.offset.unwrap_or(0).min(n as i64) as usize;
+        let end = start + plan.limit.unwrap_or(i64::MAX).min((n - start) as i64) as usize;
+        Ok(Some(Emitter::Spool {
+            rows: SpoolReader::positions((start..end).map(make), charge),
+            remaining: end - start,
+            mode: if plan.distinct {
+                EmitMode::Identity
+            } else {
+                EmitMode::Project
+            },
+            charged: false,
+        }))
+    }
+}
+fn width(n: usize) -> i64 {
+    MEMORY_ROW + n as i64 * MEMORY_VALUE
+}
+type Cell = Option<i64>;
+struct Input {
+    cols: Vec<Vec<Cell>>,
+    n: usize,
+}
+impl Input {
+    fn bytes(&self) -> i64 {
+        width(self.cols.len()) * self.n as i64
+    }
+    fn get(&self, c: usize, i: usize) -> Cell {
+        self.cols[c].get(i).copied().flatten()
+    }
+}
+
+fn read(
+    plan: &SelectPlan,
+    ri: usize,
+    env: &EvalEnv,
+    m: &mut Meter,
+    budget: &mut Budget,
+    prior: i64,
+) -> Result<Option<Input>> {
+    let rel = &plan.rels[ri];
+    if rel.srf.is_some()
+        || rel.lateral
+        || rel.derived.is_some()
+        || plan.phys.rel_inl_bounds[ri].is_some()
+        || plan.phys.rel_bounds[ri].is_some()
+    {
+        return Ok(None);
+    }
+    let mask = &plan.rel_masks[ri];
+    let mut data = Input {
+        cols: vec![vec![]; rel.col_count],
+        n: 0,
+    };
+    let row = width(rel.col_count);
+    let mut needed = Vec::new();
+    let test = match plan.pushed_local_filter(ri) {
+        Some(e) => {
+            let Some(p) = IntegerPredicate::bind(e) else {
+                return Ok(None);
+            };
+            Some(p)
+        }
+        None => None,
+    };
+    if let Some(ci) = rel.cte {
+        let CteBuffer::Integers(d) = env.ctes.buffers[ci] else {
+            return Ok(None);
+        };
+        if d.mixed.is_some() || test.is_some() || !budget.phase(m, &[prior, d.len as i64 * row]) {
+            return Ok(None);
+        }
+        let cost = COSTS.cte_scan_row * d.len as i64;
+        if m.pending_trips(cost) {
+            return Ok(None);
+        }
+        m.charge(cost);
+        for block in &d.blocks {
+            m.poll()?;
+            for (c, col) in block.iter().enumerate() {
+                if mask[c] {
+                    data.cols[c].extend_from_slice(col)
+                }
+            }
+        }
+        data.n = d.len;
+        return Ok(Some(data));
+    }
+    let store = env.exec.store_scoped(rel.db.as_deref(), &rel.table_name);
+    for (c, t) in store.col_types().iter().enumerate() {
+        if !mask[c] {
+            continue;
+        }
+        let ColType::Scalar(t) = t else {
+            return Ok(None);
+        };
+        if !t.is_integer() {
+            return Ok(None);
+        }
+        needed.push((c, *t));
+    }
+    let bound = KeyBound::unbounded();
+    let (pages, slabs) = store.overlap_scan_units(&bound, mask)?;
+    m.charge_fetch_block(pages, slabs, store.point_fetches(&bound));
+    let unit = COSTS.storage_row_read + test.as_ref().map_or(0, |(_, t)| t.cost());
+    let mut failed = false;
+    store
+        .store_scan(bound, false)
+        .fold_prefix(INTEGER_BATCH, &mut |node, span| {
+            m.poll()?;
+            let cost = unit * span.len() as i64;
+            if m.pending_trips(cost) {
+                failed = true;
+                return Ok(false);
+            }
+            m.charge(cost);
+            for i in span {
+                if let Some((c, f)) = &test {
+                    let ColType::Scalar(t) = store.col_types()[*c] else {
+                        failed = true;
+                        return Ok(false);
+                    };
+                    if !f.passes(node.integer_at(i, *c, t)) {
+                        continue;
+                    }
+                }
+                if !budget.phase(m, &[prior, data.bytes() + row]) {
+                    failed = true;
+                    return Ok(false);
+                }
+                for &(c, t) in &needed {
+                    data.cols[c].push(node.integer_at(i, c, t))
+                }
+                data.n += 1;
+            }
+            Ok(true)
+        })?;
+    Ok((!failed).then_some(data))
+}
+
+pub(crate) fn attempt(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter) -> Result<Option<Emitter>> {
+    if plan.phys.join_pk_ordered
+        || plan.where_contradiction()
+        || plan.has_window
+        || plan.distinct_on != 0
+        || plan.having.is_some()
+        || !plan.group_keys.is_empty()
+        || !plan.grouping_specs.is_empty()
+        || !plan.order_exprs.is_empty()
+        || plan.order.iter().any(|k| k.collation.is_some())
+        || env.exec.explain_actual.borrow().is_some()
+        || calls_host_function(plan)
+    {
+        return Ok(None);
+    }
+    let mark = m.mark();
+    let b = Budget {
+        held: 0,
+        work: env.exec.session.work_mem as i64,
+    };
+    let result = match plan.rels.len() {
+        1 if !plan.has_post_join_filter() => distinct(plan, env, m, b),
+        2 if plan.phys.hash_join.is_some() && !plan.distinct => join(plan, env, m, b),
+        _ => return Ok(None),
+    }?;
+    if result.is_none() {
+        m.rewind(mark)
+    }
+    Ok(result)
+}
+
+fn distinct(
+    plan: &SelectPlan,
+    env: &EvalEnv,
+    m: &mut Meter,
+    mut b: Budget,
+) -> Result<Option<Emitter>> {
+    let count = plan.is_agg;
+    let c = if count {
+        let [s] = plan.agg_specs.as_slice() else {
+            return Ok(None);
+        };
+        if plan.distinct
+            || !s.distinct
+            || !matches!(s.plan, AggPlan::Count)
+            || s.filter.is_some()
+            || s.order.is_some()
+            || plan.group_sets.len() != 1
+            || !plan.order.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(RExpr::Column(c)) = s.operand else {
+            return Ok(None);
+        };
+        c
+    } else {
+        if !plan.distinct || (!plan.order.is_empty() && plan.distinct_order().is_none()) {
+            return Ok(None);
+        }
+        let [RExpr::Column(c)] = plan.projections.as_slice() else {
+            return Ok(None);
+        };
+        *c
+    };
+    let Some(input) = read(plan, 0, env, m, &mut b, 0)? else {
+        return Ok(None);
+    };
+    let bytes = input.bytes();
+    if !b.phase(m, &[bytes, bytes]) {
+        return Ok(None);
+    }
+    let state = if count {
+        blocking_spill::lane_group_base_bytes(&plan.agg_specs, &env.exec.session.time_zone, 0)
+    } else {
+        0
+    };
+    let keys = if count { MEMORY_ROW } else { 0 };
+    let entry = MEMORY_ENTRY + if count { 3 } else { 1 } * MEMORY_VALUE;
+    let mut seen = HashSet::new();
+    let mut values = vec![];
+    for chunk in input.cols[c].chunks(INTEGER_BATCH) {
+        m.poll()?;
+        if count {
+            let cost = COSTS.aggregate_accumulate * chunk.len() as i64;
+            if m.pending_trips(cost) {
+                return Ok(None);
+            }
+            m.charge(cost);
+        }
+        for &v in chunk {
+            if (count && v.is_none()) || !seen.insert(v) {
+                continue;
+            }
+            if !count {
+                values.push(v)
+            }
+            if !b.phase(
+                m,
+                &[
+                    bytes,
+                    state,
+                    keys,
+                    entry * seen.len() as i64,
+                    width(1) * values.len() as i64,
+                ],
+            ) {
+                return Ok(None);
+            }
+        }
+    }
+    if count {
+        if !b.phase(
+            m,
+            &[bytes, state, keys, entry * seen.len() as i64, width(1)],
+        ) {
+            return Ok(None);
+        }
+        values.push(Some(seen.len() as i64));
+    }
+    let out = width(1) * values.len() as i64;
+    if let Some(k) = plan.order.first() {
+        if !b.phase(m, &[out, out]) {
+            return Ok(None);
+        }
+        values.sort_unstable_by(|&x, &y| positions::compare(x, y, k));
+    }
+    b.emit(m, out, plan, values.len(), move |i| {
+        vec![values[i].map_or(Value::Null, Value::Int)]
+    })
+}
+
+type Pair = (usize, usize);
+struct Matches {
+    inputs: [Input; 2],
+    split: usize,
+    positions: Vec<Pair>,
+}
+impl Matches {
+    fn get(&self, (l, r): Pair, c: usize) -> Cell {
+        if c < self.split {
+            self.inputs[0].get(c, l)
+        } else {
+            self.inputs[1].get(c - self.split, r)
+        }
+    }
+    fn fill(&self, p: Pair, row: &mut [Value]) {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = self.get(p, c).map_or(Value::Null, Value::Int)
+        }
+    }
+}
+// Apply only integer comparisons to the two source positions. A residual
+// chain owns a left-deep AND prefix just like FilterChain::eval_filter.
+fn comparison(e: &RExpr) -> bool {
+    match e {
+        RExpr::And(l, r, None) => comparison(l) && comparison(r),
+        RExpr::Compare {
+            lhs,
+            rhs,
+            collation: None,
+            kreg: None,
+            ..
+        } => [lhs.as_ref(), rhs.as_ref()]
+            .iter()
+            .all(|x| matches!(x, RExpr::Column(_) | RExpr::ConstInt(_))),
+        _ => false,
+    }
+}
+impl Matches {
+    fn passes(&self, p: Pair, tests: &[&RExpr], m: &mut Meter) -> Result<bool> {
+        for _ in 1..tests.len() {
+            m.guard()?;
+            m.charge(operator_cost("and"))
+        }
+        for &expr in tests {
+            if !self.test(p, expr, m)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn test(&self, p: Pair, e: &RExpr, m: &mut Meter) -> Result<bool> {
+        m.guard()?;
+        if let RExpr::And(l, r, _) = e {
+            m.charge(operator_cost("and"));
+            return Ok(self.test(p, l, m)? && self.test(p, r, m)?);
+        }
+        let RExpr::Compare { lhs, rhs, op, .. } = e else {
+            unreachable!()
+        };
+        let get = |x: &RExpr| match x {
+            RExpr::Column(c) => self.get(p, *c),
+            RExpr::ConstInt(n) => Some(*n),
+            _ => unreachable!(),
+        };
+        m.charge(operator_cost(op.op_name()));
+        m.guard()?;
+        let Some(rhs) = get(rhs) else {
+            return Ok(false);
+        };
+        Ok(IntegerPredicate { op: *op, rhs }.passes(get(lhs)))
+    }
+}
+
+fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Result<Option<Emitter>> {
+    let [key] = plan.phys.hash_join.as_ref().unwrap().keys.as_slice() else {
+        return Ok(None);
+    };
+    let [edge] = plan.joins.as_slice() else {
+        return Ok(None);
+    };
+    let driver = plan.phys.relation_order.first().copied().unwrap_or(0);
+    let inner = 1 - driver;
+    let emit_left = matches!(edge.kind, JoinKind::Left | JoinKind::Full);
+    // A hash build that must itself emit unmatched rows also owns a
+    // right-match table. Leave that schedule to the spill implementation.
+    if matches!(edge.kind, JoinKind::Right | JoinKind::Full)
+        || plan.is_agg
+            && (plan.group_sets.len() != 1
+                || !plan.order.is_empty()
+                || !plan.agg_specs.iter().all(|s| {
+                    vectorized_spec_eligible(s)
+                        && matches!(
+                            (&s.plan, &s.operand),
+                            (AggPlan::CountStar, None)
+                                | (AggPlan::SumInt | AggPlan::Count, Some(RExpr::Column(_)))
+                        )
+                }))
+    {
+        return Ok(None);
+    }
+    let on = plan.join_on(0);
+    let filter = plan.post_join_filter();
+    if on
+        .iter()
+        .chain(&filter)
+        .any(|f| !f.conjuncts.iter().all(|e| comparison(e)))
+    {
+        return Ok(None);
+    }
+    let Some(a) = read(plan, 0, env, m, &mut b, 0)? else {
+        return Ok(None);
+    };
+    let Some(z) = read(plan, 1, env, m, &mut b, a.bytes())? else {
+        return Ok(None);
+    };
+    let mut pairs = Matches {
+        inputs: [a, z],
+        split: plan.rels[1].offset,
+        positions: vec![],
+    };
+    let probe = &pairs.inputs[driver];
+    let build = &pairs.inputs[inner];
+    let row = width(plan.rels[1].offset + plan.rels[1].col_count);
+    let build_row = width(build.cols.len());
+    let running = row * probe.n as i64;
+    if !b.phase(m, &[probe.bytes(), build.bytes(), running]) {
+        return Ok(None);
+    }
+    let mut table: HashMap<u64, Vec<(i64, usize)>> = HashMap::new();
+    let mut bytes = 0;
+    let Type::Scalar(ty) = key.ty else {
+        return Ok(None);
+    };
+    if !ty.is_integer() {
+        return Ok(None);
+    }
+    let len = ty.width_bytes();
+    let encoded = |v: Cell, cost: i64, m: &mut Meter| -> Result<Option<u64>> {
+        m.checkpoint()?;
+        let Some(x) = v else {
+            m.charge(cost);
+            return Ok(None);
+        };
+        m.charge(cost * len as i64);
+        // A single framed integer. Preserve the same collision buckets
+        // and comparison charges as the spill-capable table.
+        let mut frame = [0u8; 12];
+        frame[3] = len as u8;
+        frame[4..4 + len].copy_from_slice(&crate::encoding::encode_int(ty, x));
+        Ok(Some(hash_join_fnv1a(&frame[..4 + len])))
+    };
+    for i in 0..build.n {
+        let v = build.get(key.right - plan.rels[inner].offset, i);
+        let Some(k) = encoded(v, COSTS.hash_build, m)? else {
+            continue;
+        };
+        bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + build_row + (4 + len) as i64;
+        if !b.phase(m, &[running, build.bytes(), bytes]) {
+            return Ok(None);
+        }
+        table.entry(k).or_default().push((v.unwrap(), i));
+    }
+    let pair = |p, q| if driver == 0 { (p, q) } else { (q, p) };
+    let total_width = plan.rels[1].offset + plan.rels[1].col_count;
+    for i in 0..probe.n {
+        let v = probe.get(key.left - plan.rels[driver].offset, i);
+        let before = pairs.positions.len();
+        if let Some(k) = encoded(v, COSTS.hash_probe, m)?
+            && let Some(bucket) = table.get(&k)
+        {
+            let mut hits = 0;
+            for &(x, _) in bucket {
+                m.checkpoint()?;
+                m.charge(COSTS.hash_probe * (4 + len) as i64);
+                hits += i64::from(Some(x) == v);
+            }
+            let candidates = hits * build_row;
+            if !b.phase(m, &[running, bytes, candidates, row * before as i64]) {
+                return Ok(None);
+            }
+            for &(x, j) in bucket {
+                if Some(x) != v {
+                    continue;
+                }
+                m.poll()?;
+                let p = pair(i, j);
+                if let Some(f) = &on
+                    && !pairs.passes(p, &f.conjuncts, m)?
+                {
+                    continue;
+                }
+                if !b.phase(
+                    m,
+                    &[
+                        running,
+                        bytes,
+                        candidates,
+                        row * (pairs.positions.len() + 1) as i64,
+                    ],
+                ) {
+                    return Ok(None);
+                }
+                pairs.positions.push(p)
+            }
+        }
+        if emit_left && pairs.positions.len() == before {
+            if !b.phase(m, &[running, bytes, row * (before + 1) as i64]) {
+                return Ok(None);
+            }
+            pairs.positions.push(pair(i, usize::MAX))
+        }
+    }
+    drop(table);
+    let joined = pairs.positions.len() as i64 * row;
+    if let Some(f) = filter {
+        let mut n = 0;
+        for i in 0..pairs.positions.len() {
+            m.poll()?;
+            if pairs.passes(pairs.positions[i], &f.conjuncts, m)? {
+                pairs.positions[n] = pairs.positions[i];
+                n += 1
+            }
+        }
+        pairs.positions.truncate(n)
+    }
+    let n = pairs.positions.len();
+    let filtered = n as i64 * row;
+    if !b.phase(m, &[joined, filtered]) {
+        return Ok(None);
+    }
+    if plan.is_agg {
+        let state =
+            blocking_spill::lane_group_base_bytes(&plan.agg_specs, &env.exec.session.time_zone, 0);
+        let out = width(plan.agg_specs.len());
+        if !b.phase(m, &[filtered, state, MEMORY_ROW, out]) {
+            return Ok(None);
+        }
+        let mut sums = vec![None; plan.agg_specs.len()];
+        for (s, v) in plan.agg_specs.iter().zip(&mut sums) {
+            if !matches!(s.plan, AggPlan::SumInt) {
+                *v = Some(0i64)
+            }
+        }
+        for &p in &pairs.positions {
+            m.checkpoint()?;
+            for (s, v) in plan.agg_specs.iter().zip(&mut sums) {
+                m.charge(COSTS.aggregate_accumulate);
+                let x = if let Some(RExpr::Column(c)) = s.operand {
+                    m.guard()?;
+                    let Some(x) = pairs.get(p, c) else { continue };
+                    x
+                } else {
+                    1
+                };
+                let Some(next) = v
+                    .unwrap_or(0)
+                    .checked_add(if matches!(s.plan, AggPlan::SumInt) {
+                        x
+                    } else {
+                        1
+                    })
+                else {
+                    return Ok(None);
+                };
+                *v = Some(next)
+            }
+        }
+        return b.emit(m, out, plan, 1, move |_| {
+            sums.iter()
+                .map(|v| v.map_or(Value::Null, Value::Int))
+                .collect()
+        });
+    }
+    let out = filtered + n as i64 * plan.order.len() as i64 * MEMORY_VALUE;
+    if !plan.order.is_empty() && !b.phase(m, &[out, out]) {
+        return Ok(None);
+    }
+    let start = plan.offset.unwrap_or(0).min(n as i64) as usize;
+    let end = start + plan.limit.unwrap_or(i64::MAX).min((n - start) as i64) as usize;
+    let selected = if plan.order.is_empty() {
+        (start..end).collect()
+    } else {
+        positions::select_window(n, start, end, |i, j| {
+            for k in &plan.order {
+                let d = positions::compare(
+                    pairs.get(pairs.positions[i], k.col),
+                    pairs.get(pairs.positions[j], k.col),
+                    k,
+                );
+                if !d.is_eq() {
+                    return d;
+                }
+            }
+            i.cmp(&j)
+        })
+    };
+    b.emit(m, out, plan, n, move |i| {
+        let mut row = vec![Value::Null; total_width];
+        pairs.fill(pairs.positions[selected[i - start]], &mut row);
+        row
+    })
+}

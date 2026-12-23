@@ -4019,6 +4019,8 @@ export function quantifiedMembership(
 ): Value {
   if (av.kind === "null") return nullValue();
   if (av.kind !== "array") throw new Error("BUG: the resolver requires an array right operand");
+  if (!all && !rowWise && op === "eq" && lv.kind === "int")
+    return inMembership(lv, av.elements, false, m);
   let anyNull = false;
   for (const e of av.elements) {
     m.charge(COSTS.operatorEval);

@@ -6,7 +6,8 @@ import type { Acc, RExpr, SelectPlan } from "./executor.ts";
 import type { KeyBound } from "./pmap.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { inRange } from "./types.ts";
-import { intValue, nullValue } from "./value.ts";
+import { Decimal } from "./decimal.ts";
+import { decimalValue, textValue, intValue, nullValue } from "./value.ts";
 import {
   IntegerInputs,
   type IntegerReader,
@@ -17,7 +18,11 @@ import {
   integerReader,
 } from "./integer_pipeline.ts";
 
-type IntegerBlocks = {
+export type MixedLane =
+  | { kind: "text"; bytes: (Uint8Array | null)[]; points: number[] }
+  | { kind: "decimal"; scale: number; values: (bigint | null)[] };
+export type IntegerBlocks = {
+  mixed?: { lanes: (MixedLane | undefined)[]; payload: number };
   blocks: Float64Array[][];
   length: number;
   rowBytes: number;
@@ -26,15 +31,40 @@ type IntegerBlocks = {
 export type CteBuffer = Row[] | IntegerBlocks;
 
 export function cteBytes(acct: QueryAccount, buf: CteBuffer): number {
-  return Array.isArray(buf) ? acct.measureRows(buf) : buf.rowBytes * buf.length;
+  return Array.isArray(buf)
+    ? acct.measureRows(buf)
+    : buf.rowBytes * buf.length + (buf.mixed?.payload ?? 0);
 }
 
 // Called only for a reference that needs rows, after charging its full scan.
-export function* integerRowsSteps(data: IntegerBlocks, meter: Meter): Steps<Row[]> {
+export function* integerRowsSteps(
+  data: IntegerBlocks,
+  meter: Meter,
+  mask: boolean[],
+): Steps<Row[]> {
   const rows: Row[] = [];
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   for (const block of data.blocks) {
     if (shouldCooperate(block[0]!.length)) yield COOPERATE;
     for (let i = 0; i < block[0]!.length; i++) {
+      if (data.mixed) {
+        const j = rows.length;
+        const row = block.map((col, c) => {
+          const lane = data.mixed!.lanes[c];
+          if (lane?.kind === "text") {
+            const b = lane.bytes[j];
+            return b ? textValue(decoder.decode(b)) : nullValue();
+          }
+          if (lane) {
+            const v = lane.values[j]!;
+            return v === null ? nullValue() : decimalValue(Decimal.fromCoefficient(v, lane.scale));
+          }
+          return col[i] === NULL_INTEGER ? nullValue() : intValue(BigInt(col[i]!));
+        });
+        meter.admitRowMasked(row, mask);
+        rows.push(row);
+        continue;
+      }
       meter.reserveQuery(data.rowBytes);
       rows.push(
         block.map((col) => (col[i] === NULL_INTEGER ? nullValue() : intValue(BigInt(col[i]!)))),
@@ -209,6 +239,7 @@ export function* foldIntegerBlocksSteps(
   entry: number,
   meter: Meter,
 ): Steps<boolean> {
+  if (data.mixed) return false;
   const test = filter && integerPredicate(filter);
   if (filter && !test) return false;
   const columns: number[] = [];

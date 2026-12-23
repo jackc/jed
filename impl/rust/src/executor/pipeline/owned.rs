@@ -12,6 +12,7 @@ pub(crate) enum CteBuffer {
 type Block = Vec<Vec<Option<i64>>>;
 
 pub(crate) struct IntegerBlocks {
+    pub(super) mixed: Option<chain::Mixed>,
     pub(super) blocks: Vec<Block>,
     pub(super) len: usize,
     pub(super) row_bytes: i64,
@@ -22,7 +23,9 @@ impl CteBuffer {
     pub(crate) fn bytes(&self, acct: &crate::cost::QueryAccount) -> i64 {
         match self {
             Self::Rows(rows) => acct.measure_rows(rows),
-            Self::Integers(data) => data.len as i64 * data.row_bytes,
+            Self::Integers(data) => {
+                data.len as i64 * data.row_bytes + data.mixed.as_ref().map_or(0, |m| m.payload)
+            }
         }
     }
 
@@ -45,9 +48,19 @@ impl CteBuffer {
             }
             Self::Integers(data) => {
                 let mut rows = Vec::new();
-                for block in &data.blocks {
+                for (b, block) in data.blocks.iter().enumerate() {
                     meter.poll()?;
                     for i in 0..block[0].len() {
+                        if let Some(m) = &data.mixed {
+                            let row = block
+                                .iter()
+                                .enumerate()
+                                .map(|(c, col)| m.value(c, b, i, col))
+                                .collect::<Row>();
+                            meter.admit_row_masked(&row, mask)?;
+                            rows.push(row);
+                            continue;
+                        }
                         meter.reserve_query(data.row_bytes)?;
                         rows.push(
                             block
@@ -109,6 +122,24 @@ impl Engine {
         }
         let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
         let types = store.col_types();
+        if sink.is_none()
+            && plan
+                .column_types
+                .iter()
+                .any(|t| matches!(t, ResolvedType::Decimal | ResolvedType::Text))
+        {
+            let bound = match &plan.phys.rel_bounds[0] {
+                None => KeyBound::unbounded(),
+                Some(ScanBound::Pk(bp)) => {
+                    let Some(b) = build_key_bound(bp, params, outer, &[]) else {
+                        return Ok(None);
+                    };
+                    b
+                }
+                _ => return Ok(None),
+            };
+            return chain::mixed_cte(plan, store, bound, self.session.new_meter());
+        }
         let Some(cols) = plan
             .projections
             .iter()
@@ -210,6 +241,7 @@ impl Engine {
             return Ok(None);
         };
         let mut data = IntegerBlocks {
+            mixed: None,
             types,
             blocks: Vec::new(),
             len: 0,
@@ -332,7 +364,8 @@ impl Engine {
         let CteBuffer::Integers(data) = env.ctes.buffers[ci] else {
             return Ok(None);
         };
-        if !simple(plan)
+        if data.mixed.is_some()
+            || !simple(plan)
             || !plan.group_exprs.is_empty()
             || plan.group_sets.len() != 1
             || !plan.grouping_specs.is_empty()

@@ -261,6 +261,9 @@ impl Engine {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<Emitter> {
+        if let Some(em) = outline(|| pipeline::resident::attempt(plan, env, meter))? {
+            return Ok(em);
+        }
         if plan.phys.join_pk_ordered {
             return self.exec_blocking_topn(plan, env, meter);
         }

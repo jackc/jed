@@ -1250,6 +1250,12 @@ export class TopKKeeper {
 
   // A full heap's worst leading decimal key as a safe integer at the stored scale. The
   // scan refreshes this only when the heap changes. NaN keeps the ordinary offer path.
+  integerCutoff(): number {
+    if (!this.items.length || BigInt(this.items.length) < this.k) return Number.NaN;
+    const v = this.items[0]!.row[this.order[0]!.idx]!;
+    return v.kind === "int" && Number.isSafeInteger(Number(v.int)) ? Number(v.int) : Number.NaN;
+  }
+
   decimalCutoff(scale: number): number {
     if (this.items.length === 0 || BigInt(this.items.length) < this.k) return Number.NaN;
     const v = this.items[0]!.row[this.order[0]!.idx]!;

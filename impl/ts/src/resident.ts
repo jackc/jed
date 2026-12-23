@@ -1,0 +1,514 @@
+// Integer position readers for the resident part of bounded execution.
+// The caller rewinds a declined attempt before opening any scratch files.
+import { cancellationCheckpoint } from "./cancel.ts";
+import { COSTS, MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
+import type { Meter } from "./cost.ts";
+import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
+import { operatorCost } from "./eval.ts";
+import { encodeIntInto } from "./encoding.ts";
+import {
+  hashJoinFnv1a,
+  projectedDistinctOrder,
+  type Emitter,
+  type EvalEnv,
+  type SelectPlan,
+  type RExpr,
+} from "./executor.ts";
+import { orderedPositions } from "./group_output.ts";
+import {
+  INTEGER_BATCH,
+  IntegerInputs,
+  integerPredicate,
+  NULL_INTEGER,
+} from "./integer_pipeline.ts";
+import { unboundedBound } from "./pmap.ts";
+import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
+import type { Row, TableStore } from "./storage.ts";
+import { compareInteger } from "./typed_positions.ts";
+import { isInteger, widthBytes } from "./types.ts";
+import { intValue, nullValue } from "./value.ts";
+
+function width(n: number) {
+  return MEMORY_ROW + n * MEMORY_VALUE;
+}
+function value(x: number) {
+  return x === NULL_INTEGER ? nullValue() : intValue(BigInt(x));
+}
+class Budget {
+  held = 0;
+  readonly work: number;
+  readonly meter: Meter;
+  constructor(work: number, meter: Meter) {
+    this.work = work;
+    this.meter = meter;
+  }
+  phase(...parts: number[]) {
+    let n = 0;
+    for (const bytes of parts) {
+      if (bytes > this.work) return false;
+      n += bytes;
+    }
+    if (n <= this.held) return true;
+    if (!this.meter.query.tryReserve(n - this.held)) return false;
+    this.held = n;
+    return true;
+  }
+  emit(bytes: number, plan: SelectPlan, n: number, make: (i: number) => Row): Emitter {
+    this.meter.releaseQuery(this.held);
+    const charge = this.meter.stateCharge();
+    charge.reserveDirect(bytes);
+    const start = Math.min(n, Number(plan.offset ?? 0n));
+    const end = Math.min(n, start + Number(plan.limit ?? BigInt(n)));
+    let i = start;
+    return {
+      rows: [],
+      start: 0,
+      end: end - start,
+      mode: "sorted",
+      sortedIdentity: plan.distinct,
+      sorted: { next: () => (i < end ? make(i++) : null), close: () => charge.releaseAll() },
+    };
+  }
+}
+class Input {
+  cols: number[][];
+  n = 0;
+  constructor(w: number) {
+    this.cols = Array.from({ length: w }, () => []);
+  }
+  get bytes() {
+    return this.n * width(this.cols.length);
+  }
+  get(c: number, i: number) {
+    return this.cols[c]![i] ?? NULL_INTEGER;
+  }
+}
+type Store = (ri: number) => TableStore;
+
+function* read(
+  plan: SelectPlan,
+  ri: number,
+  env: EvalEnv,
+  storeAt: Store,
+  b: Budget,
+  prior: number,
+): Steps<Input | null> {
+  const rel = plan.rels[ri]!,
+    m = b.meter;
+  if (
+    rel.srf ||
+    rel.lateral ||
+    rel.derived ||
+    plan.phys.relINLBounds[ri] ||
+    plan.phys.relBounds[ri]
+  )
+    return null;
+  const mask = plan.relMasks[ri]!,
+    data = new Input(rel.colCount);
+  const f = pushedFilter(plan, ri).local;
+  const test = f && integerPredicate(f);
+  if (f && !test) return null;
+  if (rel.cte !== undefined) {
+    const d = env.ctes.buffers[rel.cte]!;
+    if (Array.isArray(d) || d.mixed || test || !b.phase(prior, d.rowBytes * d.length)) return null;
+    const cost = COSTS.cteScanRow * BigInt(d.length);
+    if (m.pendingTrips(cost)) return null;
+    m.charge(cost);
+    for (const block of d.blocks) {
+      cancellationCheckpoint();
+      if (shouldCooperate(block[0]!.length)) yield COOPERATE;
+      for (let c = 0; c < block.length; c++) if (mask[c]) data.cols[c]!.push(...block[c]!);
+    }
+    data.n = d.length;
+    return data;
+  }
+  const store = storeAt(ri),
+    types = store.columnTypes(),
+    inputs = new IntegerInputs(types, null, []);
+  const readers: { out: number[]; get: ReturnType<IntegerInputs["column"]> }[] = [];
+  for (const [c, t] of types.entries()) {
+    if (!mask[c]) continue;
+    if (t.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
+    readers.push({ out: data.cols[c]!, get: inputs.column(c) });
+  }
+  const pred = test && inputs.column(test.lhs.index);
+  const bound = unboundedBound(),
+    u = yield* store.overlapScanUnitsSteps(bound, mask);
+  m.charge(
+    COSTS.pageRead * BigInt(u.pages) +
+      COSTS.valueDecompress * BigInt(u.slabs) +
+      COSTS.indexFetch * BigInt(store.pointFetches(bound)),
+  );
+  const unit = COSTS.storageRowRead + (test?.cost ?? 0n);
+  let failed = false;
+  yield* store
+    .scanRowsStepsIter(bound, false)
+    .foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
+      cancellationCheckpoint();
+      const cost = unit * BigInt(end - first);
+      if (m.pendingTrips(cost)) {
+        failed = true;
+        return false;
+      }
+      m.charge(cost);
+      for (let i = first; i < end; i++) {
+        if (test && pred) {
+          const v = pred(node, i);
+          if (Number.isNaN(v)) {
+            failed = true;
+            return false;
+          }
+          if (!test.test(v)) continue;
+        }
+        data.n++;
+        if (!b.phase(prior, data.bytes)) {
+          failed = true;
+          return false;
+        }
+        for (const r of readers) {
+          const v = r.get(node, i);
+          if (Number.isNaN(v)) {
+            failed = true;
+            return false;
+          }
+          r.out.push(v);
+        }
+      }
+      return true;
+    });
+  return failed ? null : data;
+}
+
+export function* residentSteps(
+  plan: SelectPlan,
+  env: EvalEnv,
+  m: Meter,
+  store: Store,
+  work: number,
+  state: number,
+): Steps<Emitter | null> {
+  if (
+    plan.phys.joinPkOrdered ||
+    whereContradiction(plan) ||
+    plan.hasWindow ||
+    plan.distinctOn ||
+    plan.having ||
+    plan.groupKeys.length ||
+    plan.groupingSpecs.length ||
+    plan.orderExprs.length ||
+    plan.order.some((k) => k.collation)
+  )
+    return null;
+  const mark = m.mark(),
+    b = new Budget(work, m);
+  const result =
+    plan.rels.length === 1 && !postJoinFilter(plan)
+      ? yield* distinct(plan, env, store, b, state)
+      : plan.rels.length === 2 && plan.phys.hashJoin && !plan.distinct
+        ? yield* join(plan, env, store, b, state)
+        : null;
+  if (!result) m.rewind(mark);
+  return result;
+}
+
+function* distinct(
+  plan: SelectPlan,
+  env: EvalEnv,
+  store: Store,
+  b: Budget,
+  state: number,
+): Steps<Emitter | null> {
+  const count = plan.isAgg,
+    m = b.meter;
+  let c: number;
+  if (count) {
+    const s = plan.aggSpecs[0];
+    if (
+      plan.distinct ||
+      plan.aggSpecs.length !== 1 ||
+      !s?.distinct ||
+      s.plan !== "count" ||
+      s.filter ||
+      s.order ||
+      plan.groupSets.length !== 1 ||
+      plan.order.length ||
+      s.operand?.kind !== "column"
+    )
+      return null;
+    c = s.operand.index;
+  } else {
+    const p = plan.projections[0];
+    if (
+      !plan.distinct ||
+      (plan.order.length && !projectedDistinctOrder(plan)) ||
+      plan.projections.length !== 1 ||
+      p?.kind !== "column"
+    )
+      return null;
+    c = p.index;
+  }
+  const input = yield* read(plan, 0, env, store, b, 0);
+  if (!input || !b.phase(input.bytes, input.bytes)) return null;
+  const seen = new Set<number>(),
+    values: number[] = [];
+  const entry = MEMORY_ENTRY + (count ? 3 : 1) * MEMORY_VALUE;
+  const keys = count ? MEMORY_ROW : 0;
+  for (let i = 0; i < input.n; i++) {
+    if ((i & 255) === 0) cancellationCheckpoint();
+    if (shouldCooperate()) yield COOPERATE;
+    if (count) {
+      m.guard();
+      m.charge(COSTS.aggregateAccumulate);
+      m.guard();
+    }
+    const x = input.get(c, i);
+    if ((count && x === NULL_INTEGER) || seen.has(x)) continue;
+    seen.add(x);
+    if (!count) values.push(x);
+    if (!b.phase(input.bytes, state, keys, entry * seen.size, width(1) * values.length))
+      return null;
+  }
+  if (count) {
+    if (!b.phase(input.bytes, state, keys, entry * seen.size, width(1))) return null;
+    values.push(seen.size);
+  }
+  const out = width(1) * values.length;
+  const k = plan.order[0];
+  if (k) {
+    if (!b.phase(out, out)) return null;
+    values.sort((x, y) => compareInteger(x, y, k));
+  }
+  return b.emit(out, plan, values.length, (i) => [value(values[i]!)]);
+}
+
+// Conditions are bound once. Short-circuit AND left to right, including
+// its own node charge. No temporary joined row is needed for a failed pair.
+type Test = (l: number, r: number) => boolean;
+function condition(expr: RExpr, a: Input, z: Input, split: number, m: Meter): Test | null {
+  if (expr.kind === "and") {
+    const lhs = condition(expr.lhs, a, z, split, m),
+      rhs = condition(expr.rhs, a, z, split, m);
+    if (!lhs || !rhs) return null;
+    const unit = operatorCost("and");
+    return (l, r) => {
+      m.guard();
+      m.charge(unit);
+      return lhs(l, r) && rhs(l, r);
+    };
+  }
+  if (expr.kind !== "compare" || expr.collation) return null;
+  function operand(e: RExpr) {
+    if (e.kind === "constInt") {
+      const x = Number(e.value);
+      return Number.isSafeInteger(x) ? () => x : null;
+    }
+    if (e.kind !== "column") return null;
+    const c = e.index;
+    return c < split ? (l: number) => a.get(c, l) : (_: number, r: number) => z.get(c - split, r);
+  }
+  const lhs = operand(expr.lhs),
+    rhs = operand(expr.rhs);
+  if (!lhs || !rhs) return null;
+  const op = expr.op,
+    unit = operatorCost(op);
+  return (l, r) => {
+    m.guard();
+    m.charge(unit);
+    m.guard();
+    const x = lhs(l, r),
+      y = rhs(l, r);
+    if (x === NULL_INTEGER || y === NULL_INTEGER) return false;
+    switch (op) {
+      case "eq":
+        return x === y;
+      case "ne":
+        return x !== y;
+      case "lt":
+        return x < y;
+      case "le":
+        return x <= y;
+      case "gt":
+        return x > y;
+      case "ge":
+        return x >= y;
+      default:
+        throw new Error("unexpected comparison");
+    }
+  };
+}
+
+function* join(
+  plan: SelectPlan,
+  env: EvalEnv,
+  store: Store,
+  b: Budget,
+  state: number,
+): Steps<Emitter | null> {
+  const hp = plan.phys.hashJoin!,
+    key = hp.keys[0]!,
+    edge = plan.joins[0]!,
+    m = b.meter;
+  const driver = plan.phys.relationOrder[0] ?? 0,
+    inner = 1 - driver;
+  if (
+    hp.keys.length !== 1 ||
+    plan.joins.length !== 1 ||
+    edge.kind === "right" ||
+    edge.kind === "full" ||
+    (plan.isAgg &&
+      (plan.groupSets.length !== 1 ||
+        plan.order.length ||
+        !plan.aggSpecs.every(
+          (s) =>
+            !s.distinct &&
+            !s.filter &&
+            !s.order &&
+            (s.plan === "countStar" ||
+              ((s.plan === "count" || s.plan === "sumInt") && s.operand?.kind === "column")),
+        )))
+  )
+    return null;
+  if (key.type.kind !== "scalar" || !isInteger(key.type.scalar)) return null;
+  const ty = key.type.scalar;
+  const a = yield* read(plan, 0, env, store, b, 0);
+  if (!a) return null;
+  const z = yield* read(plan, 1, env, store, b, a.bytes);
+  if (!z) return null;
+  const probe = driver ? z : a,
+    build = driver ? a : z;
+  const split = plan.rels[1]!.offset,
+    w = split + plan.rels[1]!.colCount;
+  const onExpr = joinOn(plan, 0),
+    residual = postJoinFilter(plan);
+  const on = onExpr && condition(onExpr, a, z, split, m),
+    filter = residual && condition(residual, a, z, split, m);
+  if ((onExpr && !on) || (residual && !filter)) return null;
+  const row = width(w),
+    buildRow = width(build.cols.length),
+    running = row * probe.n;
+  if (!b.phase(a.bytes, z.bytes, running)) return null;
+  const table = new Map<bigint, number[]>(),
+    buildKey = key.right - plan.rels[inner]!.offset;
+  let bytes = 0;
+  // Preserve the canonical framed-key hash. A hash collision still owes
+  // its candidate comparison even though native equality will reject it.
+  const len = widthBytes(ty),
+    frame = new Uint8Array(4 + len);
+  frame[3] = len;
+  function encoded(x: number, cost: bigint) {
+    m.guard();
+    if (x === NULL_INTEGER) {
+      m.charge(cost);
+      return null;
+    }
+    encodeIntInto(frame, 4, ty, BigInt(x));
+    m.charge(cost * BigInt(len));
+    return frame;
+  }
+  for (let i = 0; i < build.n; i++) {
+    if (shouldCooperate()) yield COOPERATE;
+    const k = encoded(build.get(buildKey, i), COSTS.hashBuild);
+    if (!k) continue;
+    bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + k.length;
+    if (!b.phase(running, build.bytes, bytes)) return null;
+    const h = hashJoinFnv1a(k),
+      list = table.get(h);
+    if (list) list.push(i);
+    else table.set(h, [i]);
+  }
+  const left: number[] = [],
+    right: number[] = [];
+  function push(i: number, j: number) {
+    left.push(driver ? j : i);
+    right.push(driver ? i : j);
+  }
+  function get(i: number, c: number) {
+    return c < split ? a!.get(c, left[i]!) : z!.get(c - split, right[i]!);
+  }
+  function fill(out: Row, l: number, r: number) {
+    for (let c = 0; c < w; c++) out[c] = value(c < split ? a!.get(c, l) : z!.get(c - split, r));
+    return out;
+  }
+  for (let i = 0; i < probe.n; i++) {
+    if (shouldCooperate()) yield COOPERATE;
+    const x = probe.get(key.left - plan.rels[driver]!.offset, i);
+    const k = encoded(x, COSTS.hashProbe),
+      bucket = k && table.get(hashJoinFnv1a(k)),
+      before = left.length;
+    if (k && bucket) {
+      let hits = 0;
+      for (const j of bucket) {
+        if (shouldCooperate()) yield COOPERATE;
+        m.guard();
+        m.charge(COSTS.hashProbe * BigInt(k.length));
+        if (build.get(buildKey, j) === x) hits++;
+      }
+      const candidates = hits * buildRow;
+      if (!b.phase(running, bytes, candidates, row * before)) return null;
+      for (const j of bucket) {
+        if (shouldCooperate()) yield COOPERATE;
+        if (build.get(buildKey, j) !== x) continue;
+        if (on && !on(driver ? j : i, driver ? i : j)) continue;
+        if (!b.phase(running, bytes, candidates, row * (left.length + 1))) return null;
+        push(i, j);
+      }
+    }
+    if (edge.kind === "left" && before === left.length) {
+      if (!b.phase(running, bytes, row * (before + 1))) return null;
+      push(i, -1);
+    }
+  }
+  table.clear();
+  const joined = left.length * row;
+  let n = left.length;
+  if (filter) {
+    n = 0;
+    for (let i = 0; i < left.length; i++) {
+      if (shouldCooperate()) yield COOPERATE;
+      if (filter(left[i]!, right[i]!)) {
+        left[n] = left[i]!;
+        right[n++] = right[i]!;
+      }
+    }
+    left.length = right.length = n;
+  }
+  const filtered = row * n;
+  if (!b.phase(joined, filtered)) return null;
+  if (plan.isAgg) {
+    const out = width(plan.aggSpecs.length);
+    if (!b.phase(filtered, state, MEMORY_ROW, out)) return null;
+    const sums = plan.aggSpecs.map((s) => (s.plan === "sumInt" ? NULL_INTEGER : 0));
+    for (let i = 0; i < n; i++) {
+      if (shouldCooperate()) yield COOPERATE;
+      m.guard();
+      for (let k = 0; k < sums.length; k++) {
+        const s = plan.aggSpecs[k]!;
+        m.charge(COSTS.aggregateAccumulate);
+        if (s.operand) m.guard();
+        const x = s.operand?.kind === "column" ? get(i, s.operand.index) : 1;
+        if (x === NULL_INTEGER) continue;
+        const next = (sums[k] === NULL_INTEGER ? 0 : sums[k]!) + (s.plan === "sumInt" ? x : 1);
+        if (!Number.isSafeInteger(next)) return null;
+        sums[k] = next;
+      }
+    }
+    return b.emit(out, plan, 1, () => sums.map(value));
+  }
+  const out = filtered + n * plan.order.length * MEMORY_VALUE;
+  if (plan.order.length && !b.phase(out, out)) return null;
+  const end = Math.min(n, Number(plan.limit ?? BigInt(n)) + Number(plan.offset ?? 0n));
+  const positions =
+    plan.order.length && end
+      ? yield* orderedPositions(n, end, (i, j) => {
+          for (const k of plan.order) {
+            const d = compareInteger(get(i, k.idx), get(j, k.idx), k);
+            if (d) return d;
+          }
+          return i - j;
+        })
+      : null;
+  return b.emit(out, plan, n, (i) => {
+    const p = positions ? positions[i]! : i;
+    return fill([], left[p]!, right[p]!);
+  });
+}

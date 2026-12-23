@@ -7447,7 +7447,39 @@ def gen_leaf_pipeline_group(seed)
              query.limit query.offset query.limit_short_circuit query.aggregates query.group_by
              query.group_by_expr query.order_by_expr query.order_by_keys query.having expr.case expr.text_concat
              types.decimal expr.decimal_arithmetic resource.cost_limit resource.query_memory]
+  extra += %w[query.join_inner query.hash_join query.window query.order_by_window query.union
+              query.aggregate_distinct query.distinct expr.coalesce query.subquery_in query.subquery_quantified]
   out, rows, str = seed_leaf_projections(seed, "grouped inline scan", extra)
+  # Compare positions with expression keys or a forced row fold. NULL
+  # operands, ties and duplicates cross leaf and window boundaries.
+  keys = rows.map { |r| r[1] }.uniq.compact.sort
+  ["k", "k+0"].each do |key|
+    q(out, "I", "SELECT DISTINCT #{key} AS x FROM t ORDER BY x LIMIT 17 OFFSET 5", keys.drop(5).take(17).map(&str))
+    q(out, "I", "SELECT count(DISTINCT #{key}) FROM t", [keys.size.to_s])
+  end
+  by_v = rows.sort_by { |id, _, _, v| [v || 101, id] }
+  ranked = by_v.drop(252).take(11).each_with_index.flat_map { |(id, _, _, v), i| [id, v, i + 253].map(&str) }
+  ["v", "v+0"].each do |key|
+    q(out, "III", "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id,v,row_number() OVER (ORDER BY #{key},id) FROM c ORDER BY v,id LIMIT 11 OFFSET 252", ranked)
+  end
+  merged = by_v.flat_map { |id, _, _, v| [[id, v], [id + 1200, v]] }.sort_by { |id, v| [v || 101, id] }
+  ["v", "CASE WHEN TRUE THEN v ELSE 0 END"].each do |key|
+    q(out, "II", "SELECT id,#{key} AS z FROM t UNION ALL SELECT id+1200,v FROM t ORDER BY z,id LIMIT 19 OFFSET 509", merged.drop(509).take(19).flatten.map(&str))
+  end
+  sums = rows.group_by { |r| r[1] }.sort_by { |k,| k || 3_000_000_000 }.flat_map do |k, rs|
+    [k, rs.sum { |_, _, _, v| v && v > 0 ? v * 2 : 1 }, rs.map { |id, _, _, v| v || id }.max].map(&str)
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |f|
+    q(out, "III", "SELECT k,sum(CASE WHEN v>0 THEN v*2 ELSE 1 END)#{f},max(coalesce(v,id)) FROM t GROUP BY k ORDER BY k", sums)
+  end
+  matched = rows.count { |_, k,| k && k > 0 }
+  ["IN", "= ANY"].each do |op|
+    q(out, "I", "SELECT count(*) FROM t WHERE k+0 #{op} (SELECT k FROM t WHERE k>0)", [matched.to_s])
+  end
+  hits = rows.group_by { |r| r[1] }.sum { |k, rs| k ? rs.count { |r| r[0] < 64 } * rs.size : 0 }
+  ["a.k=b.k", "a.k+0=b.k"].each do |on|
+    q(out, "I", "SELECT count(*) FROM t a JOIN t b ON #{on} WHERE a.id<64", [hits.to_s])
+  end
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     body = "SELECT id,k%47 AS g,v*2 AS z FROM t ORDER BY id #{dir} LIMIT 891 OFFSET 81"
     kept = input.drop(81).take(891).filter_map do |id, k, _, v|

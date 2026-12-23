@@ -684,6 +684,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     for stored columns, computed expressions and inline aliases.
   - [x] [Group by multiple native columns in Rust and TypeScript](spec/design/go-typed-execution.md#multiple-grouping-columns-in-rust-and-typescript)
     across scans, inline projections and owned integer blocks.
+  - [x] [Extend resident operators in Rust and TypeScript](spec/design/go-typed-execution.md#resident-operators-in-rust-and-typescript)
+    through owned text and decimal blocks, joins, ordered projections, scalar
+    lanes, distinct and membership, windows and set concatenation.
 
 ---
 

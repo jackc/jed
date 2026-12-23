@@ -1067,8 +1067,31 @@ export const I64_MIN = -9223372036854775808n;
 // correlated "subquery"/in eval.
 export function inMembership(lv: Value, list: Value[], negated: boolean, m: Meter): Value {
   if (list.length === 0) return { kind: "bool", value: negated };
+  // Safe fixed-cost prefixes only. Keep a mixed tail and the first
+  // potentially failing comparison on the ordinary guarded path.
   let anyNull = false;
-  for (const v of list) {
+  let i = 0;
+  if (lv.kind === "int") {
+    while (i < list.length) {
+      const start = i,
+        end = Math.min(i + 256, list.length);
+      if (m.pendingTrips(BigInt(end - start) * COSTS.operatorEval)) break;
+      m.guard();
+      for (; i < end; i++) {
+        const v = list[i]!;
+        if (v.kind === "null") anyNull = true;
+        else if (v.kind !== "int") break;
+        else if (v.int === lv.int) {
+          m.charge(BigInt(i + 1 - start) * COSTS.operatorEval);
+          return { kind: "bool", value: !negated };
+        }
+      }
+      m.charge(BigInt(i - start) * COSTS.operatorEval);
+      if (i < end) break;
+    }
+  }
+  for (; i < list.length; i++) {
+    const v = list[i]!;
     m.charge(COSTS.operatorEval);
     // Each element comparison over a decimal pair charges its size-scaled decimal_work
     // (spec/design/cost.md §3 "decimal_work"), like a compare node.

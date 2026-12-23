@@ -1362,6 +1362,21 @@ impl TopKKeeper {
         self
     }
 
+    pub(super) fn rejects_integer(&self, x: i64) -> bool {
+        if self.items.len() != self.k || self.k == 0 {
+            return false;
+        }
+        let lead = &self.order[0];
+        let Value::Int(worst) = self.items[0].row[lead.col] else {
+            return false;
+        };
+        if lead.descending {
+            x < worst
+        } else {
+            x > worst
+        }
+    }
+
     fn cmp(&self, a: &TopKItem, b: &TopKItem) -> std::cmp::Ordering {
         let by_key = if self.collated {
             cmp_decorated_parts(&a.keys, &a.row, &b.keys, &b.row, &self.order)

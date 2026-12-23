@@ -20,6 +20,21 @@ enum Column {
 }
 
 impl Column {
+    fn words(t: Word, v: Vec<Option<i64>>) -> Self {
+        match t {
+            Word::Boolean => Self::Boolean(v.into_iter().map(|x| x.map(|n| n != 0)).collect()),
+            Word::Single => Self::Single(
+                v.into_iter()
+                    .map(|x| x.map(|n| f32::from_bits(n as u32)))
+                    .collect(),
+            ),
+            Word::Double => Self::Double(
+                v.into_iter()
+                    .map(|x| x.map(|n| f64::from_bits(n as u64)))
+                    .collect(),
+            ),
+        }
+    }
     // Pick a representation on the first non-NULL value. A leading run
     // of NULLs costs no storage until then. Never narrow a carried value.
     fn push(&mut self, i: usize, value: Value) {
@@ -200,6 +215,7 @@ pub(super) fn finalize(
     match groups {
         Groups::Whole => {}
         Groups::Tuple(index) => cols.extend(index.columns.into_iter().map(|key| match key {
+            tuple::Key::Word(_, t, v) => Column::words(t, v),
             tuple::Key::Integer(_, v) => Column::Integer(v),
             tuple::Key::Decimal(slot, v) => Column::Fixed(slot, v),
             tuple::Key::Text(_, v) => Column::Text(v),
@@ -212,6 +228,9 @@ pub(super) fn finalize(
             Fold::Text(..) => Column::Text(Vec::with_capacity(n)),
             Fold::Decimal { .. } => Column::Numeric(Vec::with_capacity(n)),
             Fold::Extremum { slot, values, .. } => Column::Fixed(*slot, std::mem::take(values)),
+            Fold::Integer(IntegerFold::Word(_, ty, _), values) => {
+                Column::words(*ty, std::mem::take(values))
+            }
             Fold::Integer(_, values) => Column::Integer(std::mem::take(values)),
         });
     }
@@ -219,7 +238,14 @@ pub(super) fn finalize(
         meter.poll()?;
         for (col, op) in cols[width..].iter_mut().zip(&mut folds) {
             match (col, op) {
-                (Column::Integer(_) | Column::Fixed(..), _) => {}
+                (
+                    Column::Integer(_)
+                    | Column::Fixed(..)
+                    | Column::Boolean(_)
+                    | Column::Single(_)
+                    | Column::Double(_),
+                    _,
+                ) => {}
                 (Column::Text(v), Fold::Text(_, _, winners)) => {
                     v.push(winners[at].take().map(|w| w.value))
                 }
@@ -266,7 +292,7 @@ impl GroupOutput {
 
     // The memory store holds its scan rows through group admission.
     // Record that overlap before the common window takes ownership.
-    fn row_bytes(&self) -> i64 {
+    pub(super) fn row_bytes(&self) -> i64 {
         self.n as i64 * (MEMORY_ROW + self.cols.len() as i64 * MEMORY_VALUE)
             + self.cols.iter().map(Column::payload).sum::<i64>()
     }
@@ -556,18 +582,6 @@ fn ordered_positions(
             }
             a.cmp(&b)
         };
-        let mut positions: Vec<_> = (0..n).collect();
-        // The ordinal makes this a total order. Partition away both
-        // discarded ranges in linear time and sort only the window.
-        if end < n {
-            positions.select_nth_unstable_by(end, |&a, &b| cmp(a, b));
-            positions.truncate(end);
-        }
-        if start > 0 {
-            positions.select_nth_unstable_by(start, |&a, &b| cmp(a, b));
-            positions.drain(..start);
-        }
-        positions.sort_unstable_by(|&a, &b| cmp(a, b));
-        positions
+        positions::select_window(n, start, end, cmp)
     }
 }
