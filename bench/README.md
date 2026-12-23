@@ -83,6 +83,8 @@ The [terminal projection results](typed-execution/results/2026-12-22-terminal/re
 compare forward, reverse and chained LIMIT windows in Rust and TypeScript.
 The [TypeScript query order results](typed-execution/results/2026-12-22-ts-order/report.md)
 compare filtered integer aggregates before and after those windows.
+The [terminal text results](typed-execution/results/2026-12-23-terminal-text/report.md)
+measure text predicates and output aliases in both query orders.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
