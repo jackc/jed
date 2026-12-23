@@ -4,7 +4,7 @@
   "work_mem": 67108864,
   "warmup": 6,
   "iterations": 11,
-  "fixtures": ["full_scan_relation_chain", "full_scan_textmm_chain", "control_totals_pipeline", "control_ghaving_cte", "control_dkey_group"],
+  "fixtures": ["full_scan_relation_chain", "full_scan_textmm_chain", "control_totals_pipeline", "control_ghaving_cte", "control_dkey_group", "bounded_index_limit"],
   "cases": [
     {"name": "point", "rows": 1, "warmup": 1000, "iterations": 5000,
      "sql": "SELECT p FROM t WHERE id=501"},
@@ -61,7 +61,15 @@
     {"name": "groups_text", "rows": 10,
      "sql": "SELECT id%16384,count(status),min(status),max(status),sum(v) FROM shipments GROUP BY id%16384 ORDER BY 1 LIMIT 10"},
     {"name": "groups_totals", "rows": 10,
-     "sql": "SELECT k,sum(price)::text,avg(price*v)::text,count(price),avg(price)::text,sum(price*v)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"}
+     "sql": "SELECT k,sum(price)::text,avg(price*v)::text,count(price),avg(price)::text,sum(price*v)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"},
+    {"name": "key_group", "rows": 10, "warmup": 12, "iterations": 21,
+     "sql": "SELECT id%16,count(*),min(v),max(v) FROM bounded_orders GROUP BY id%16 ORDER BY 1 LIMIT 10"},
+    {"name": "column_group", "rows": 10, "warmup": 12, "iterations": 21,
+     "sql": "SELECT x%16,count(*),min(v),max(v) FROM bounded_orders GROUP BY x%16 ORDER BY 1 LIMIT 10"},
+    {"name": "key_project", "rows": 1, "warmup": 12, "iterations": 21,
+     "sql": "SELECT count(*),min(z),max(z) FROM (SELECT id*2 AS z FROM bounded_orders) d WHERE z>100000"},
+    {"name": "column_project", "rows": 1, "warmup": 12, "iterations": 21,
+     "sql": "SELECT count(*),min(z),max(z) FROM (SELECT x*2 AS z FROM bounded_orders) d WHERE z>100000"}
   ],
-  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"], ["control_totals_expr", "control_totals_pipeline"], ["decimal_repeated", "decimal_aliases"]]
+  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"], ["control_totals_expr", "control_totals_pipeline"], ["decimal_repeated", "decimal_aliases"], ["key_group", "column_group"], ["key_project", "column_project"]]
 }
