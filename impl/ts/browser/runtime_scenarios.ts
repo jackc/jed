@@ -259,12 +259,7 @@ export async function hostControlsScenario(path?: string) {
     }
     await db.setMaxStorageBytes("main", 0n);
     await db.execute("INSERT INTO t VALUES (1, repeat('x', 100000))");
-    const session = await db.session();
-    await session.setVar("app.tenant", "first");
-    await session.resetVar("APP.TENANT");
-    const row = await session.get("SELECT current_setting('app.tenant', true) AS v");
-    await session.close();
-    return { limit, grew: (await db.storageBytes("main")) > before, reset: row?.v === null };
+    return { limit, grew: (await db.storageBytes("main")) > before };
   } finally {
     await db.close();
   }

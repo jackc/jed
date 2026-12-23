@@ -33,7 +33,7 @@
 //!     - A **configured** session ([`Database::session`]) runs **autocommit** with the lazy gate
 //!       (§2.4): an autocommit read pins the latest committed for that one statement (no gate); an
 //!       autocommit write takes the gate per statement, publishes, releases; `BEGIN`/`COMMIT`/
-//!       `ROLLBACK` open and end an explicit block. Its envelope (cost ceilings, privileges, vars,
+//!       `ROLLBACK` open and end an explicit block. Its envelope (cost ceilings, privileges, bindings,
 //!       time zone, …) comes from the [`SessionOptions`] it was minted with.
 //!
 //! File-backed sharing (7c) reuses the same publish point plus the §9 persist chokepoint: the
@@ -3145,14 +3145,19 @@ impl Shared {
     /// path remains the persistence identity; the independent spill directory is scratch backing.
     /// The published snapshot's stores already own the shared paging context; installing it as this
     /// session's write pager would bypass the core's page-accounting owner.
-    fn configure_engine(&self, engine: &mut Engine) {
+    fn session_engine(&self, snap: &Snapshot, opts: SessionOptions) -> Engine {
+        let explicit_work_mem = opts.work_mem != 0;
+        let mut session = SessionState::with_options(opts, self.env.clone());
+        if !explicit_work_mem {
+            session.work_mem = self.work_mem;
+        }
+        let mut engine = Engine::from_snapshot_with_session(snap.clone(), session);
         let facts = self.facts.read().expect("facts lock not poisoned");
         engine.page_size = facts.page_size;
         engine.path = facts.path.clone();
         engine.spill = facts.spill.clone();
         engine.read_only = facts.read_only;
-        // A minted session starts from the handle's work-memory budget (api.md §2.1).
-        engine.session.work_mem = self.work_mem;
+        engine
     }
 
     /// Whether this core is a read-only file-backed database (a write is `25006`). In-memory cores
@@ -3414,7 +3419,7 @@ impl Drop for ReaderPin {
 /// same `Shared` core. It mints independently-usable [`Session`]s
 /// ([`read_session`](Database::read_session) / [`write_session`](Database::write_session) /
 /// [`session`](Database::session)) — the durable per-connection state (transactions across calls,
-/// session variables, the envelope) lives on a `Session`, never on the `Database`. It also offers
+/// session bindings, the envelope) lives on a `Session`, never on the `Database`. It also offers
 /// bare convenience methods ([`execute`](Database::execute) / [`query`](Database::query) /
 /// [`execute_script`](Database::execute_script) / [`view`](Database::view) /
 /// [`update`](Database::update)) that mint a **fresh** autocommit session per call and discard it:
@@ -4796,27 +4801,12 @@ impl Database {
     /// never blocking a writer — and `close`/`Drop` deregisters. A write through it is `25006`.
     /// (The old `SharedDb::read()` → `ReadHandle`.)
     pub fn read_session(&self) -> Session {
-        // atomic load+register (§8): no gap; service attachments pinned with it
-        let ((snap, attached, version, generation), pin_atts) = self.0.pin_latest_all();
-        let mut engine = Engine::from_snapshot((*snap).clone());
-        self.0.configure_engine(&mut engine);
-        engine.read_only = true; // the executor rejects writes (25006) / poisons a read-only block
-        engine.core = Some(self.0.clone()); // route to the attachment registry (§5)
-        engine.attached_committed = attached; // pin the attached roots together (§5)
-        Session {
-            shared: self.0.clone(),
-            engine,
-            access: Access::ReadOnly,
-            gate_held: false,
-            pinned: Some(version),
-            pin_gen: generation,
-            pin_atts,
-            role_gen: generation,
-            base_version: version,
-            pending_error: None,
-            refresh_on_next_read: self.0.has_shared_coordinator(),
-            plan_epoch: self.0.plan_epoch_now(),
-        }
+        self.read_session_with(SessionOptions::default())
+    }
+
+    /// Open a pinned [read session](Self::read_session) with the supplied options.
+    pub fn read_session_with(&self, opts: SessionOptions) -> Session {
+        self.session_with_access(opts, true)
     }
 
     /// Open a **READ WRITE** session with an eager open write block (spec/design/session.md §2.4 —
@@ -4826,20 +4816,24 @@ impl Database {
     /// (read-your-writes, failed-block poisoning); `commit` publishes it, `rollback`/`close`/`Drop`
     /// discards it and releases the gate. (The old `SharedDb::write()` → `WriteHandle`.)
     pub fn write_session(&self) -> Session {
+        self.write_session_with(SessionOptions::default())
+    }
+
+    /// Open an eager [write session](Self::write_session) with the supplied options.
+    pub fn write_session_with(&self, opts: SessionOptions) -> Session {
         if self.0.read_only() {
             // A read-only file has no writer (api.md §2.1); a "write" session degrades to a pinned
             // read-only one — a write through it is `25006`, mirroring PostgreSQL hot standby.
-            return self.read_session();
+            return self.read_session_with(opts);
         }
-        if let Err(error) = self.0.acquire_writer(0) {
-            let mut session = self.read_session();
+        if let Err(error) = self.0.acquire_writer(opts.lock_timeout_ms) {
+            let mut session = self.read_session_with(opts);
             session.pending_error = Some(error);
             return session;
         }
         let (base, attached) = self.0.pin_roots();
         let base_version = base.txid;
-        let mut engine = Engine::from_snapshot((*base).clone());
-        self.0.configure_engine(&mut engine);
+        let mut engine = self.0.session_engine(&base, opts);
         engine.core = Some(self.0.clone()); // route to the attachment registry (§5)
         engine.attached_committed = self.0.writer_view(attached); // the attached roots together (§5)
         engine
@@ -4869,11 +4863,14 @@ impl Database {
     /// explicit block. (The old `Engine::session(opts)` swap → an independent owns-its-`Engine`
     /// session.)
     pub fn session(&self, opts: SessionOptions) -> Session {
+        self.session_with_access(opts, self.0.read_only())
+    }
+
+    fn session_with_access(&self, opts: SessionOptions, read_only: bool) -> Session {
         // A read-only file-backed core mints read-only sessions (a write is `25006`); it pins the
         // committed version in the watermark ATOMICALLY like a read session (§8). A writable core mints
         // the autocommit lazy-gate session — no persistent pin (each autocommit read pins per statement).
-        let (snap, attached, version, access, pinned, generation, pin_atts) = if self.0.read_only()
-        {
+        let (snap, attached, version, access, pinned, generation, pin_atts) = if read_only {
             let ((snap, attached, version, generation), pin_atts) = self.0.pin_latest_all();
             (
                 snap,
@@ -4897,16 +4894,9 @@ impl Database {
                 attach::AttachPins::default(),
             )
         };
-        let mut engine = Engine::from_snapshot((*snap).clone());
-        self.0.configure_engine(&mut engine);
+        let mut engine = self.0.session_engine(&snap, opts);
         engine.core = Some(self.0.clone()); // route to the attachment registry (§5)
         engine.attached_committed = attached; // pin the attached roots together (§5)
-        // An unset (`0`) `work_mem` takes the handle's budget; an explicit value wins (api.md §2.1).
-        let explicit_work_mem = opts.work_mem != 0;
-        engine.session = SessionState::with_options(opts, self.0.env.clone());
-        if !explicit_work_mem {
-            engine.session.work_mem = self.0.work_mem;
-        }
         if pinned.is_some() {
             // The engine enforces read-only too, so `begin_tx` rejects an explicit `BEGIN READ WRITE`
             // (25006) and downgrades a plain `BEGIN` to a read-only block (the access check above only
@@ -5626,6 +5616,8 @@ impl Session {
         } else {
             self.finish_block();
         }
+        // Drop the session's reference. A streaming cursor can still own the original store.
+        self.engine.session.bindings = Default::default();
     }
 
     /// Open an explicit transaction block on this session (spec/design/session.md §2.2 — the host-API
@@ -6033,18 +6025,6 @@ impl Session {
     pub fn allow_ddl(&self) -> bool {
         self.engine.session.allow_ddl()
     }
-    /// Set a session variable (§6.1) — a non-dotted name is `42704`.
-    pub fn set_var(&mut self, name: &str, value: &str) -> Result<()> {
-        self.engine.session.set_var(name, value)
-    }
-    /// Clear a session variable (§6.1).
-    pub fn reset_var(&mut self, name: &str) -> Result<()> {
-        self.engine.session.reset_var(name)
-    }
-    /// Read a session variable's value (§6.1), or `None` if unset.
-    pub fn var(&self, name: &str) -> Option<String> {
-        self.engine.session.var(name)
-    }
     /// Set the session **time zone** (§6.2); an unrecognized zone is `22023`.
     pub fn set_time_zone(&mut self, zone: &str) -> Result<()> {
         self.engine.session.set_time_zone(zone)
@@ -6092,10 +6072,6 @@ impl Session {
     /// (temp-tables.md §7). An over-ceiling temp write aborts `54P03`.
     pub fn set_max_temp_storage_bytes(&mut self, bytes: usize) {
         self.engine.session.set_max_temp_storage_bytes(bytes);
-    }
-    /// Clear every session variable (§6.1).
-    pub fn reset_vars(&mut self) {
-        self.engine.session.reset_vars();
     }
     /// Run the COLLATION UPGRADE migration on the live database (collation.md §12) — re-pin every
     /// catalog collation to the loaded version + rebuild its collated index keys, clearing a version
@@ -6437,7 +6413,7 @@ impl Database {
 impl Database {
     // --- Bare convenience methods (CLAUDE.md §2 / spec/design/session.md §2.4): each mints a FRESH
     // autocommit session, runs the statement, and drops it. Committed data persists through the
-    // shared core; session-local state (an open block, session variables, `currval`, session-local
+    // shared core; session-local state (an open block, session bindings, `currval`, session-local
     // temp tables) does NOT carry to the next call — for durable connection state mint an explicit
     // [`session`](Database::session) / [`read_session`](Database::read_session) /
     // [`write_session`](Database::write_session). ---

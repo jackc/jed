@@ -1703,7 +1703,7 @@ with the default cost of 1:
 They are registered after the lane functions, each with the component id of the extension's
 functions (`jed.example/layouts/<name>(<argument types>)`, e.g. `jed.example/layouts/sum(ord32)`).
 
-Seven **context functions** ([extensibility.md §4.2.4](extensibility.md); corpus
+Nine **context functions** ([extensibility.md §4.2.4](extensibility.md); corpus
 `types/host_context_jed.test`) exercise the kernel context, a non-strict registration and a
 size-scaled cost. They are registered after the aggregates, in this order, each with the
 extension's component id and the default static cost of 1:
@@ -1717,6 +1717,8 @@ extension's component id and the default static cost of 1:
 | `random_i64()` → `i64` | row | **volatile** | eight bytes of the random source, read big-endian as an `i64` |
 | `zone_offset_immutable(timestamptz)` → `i64` | batch | immutable | `zone_offset`'s kernel; its read of the zone fails with `38004` |
 | `sized_len(text)` → `i64` | batch | immutable, **size cost 1** | the text's length in bytes |
+| `ctx_session_count()` → `i64` | row | volatile | increments a lazy session counter, starting at 1 |
+| `ctx_session_immutable()` → `i64` | row | immutable | reading that same key fails with `38004` |
 
 Fourteen **engine-kernel functions** ([extensibility.md §4.2.5](extensibility.md); corpus
 `types/host_engine_kernels_jed.test` and `types/host_aggregate_overloads_jed.test`) name an engine kernel instead of supplying a callback. They are

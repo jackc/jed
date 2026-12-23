@@ -14,6 +14,7 @@ import {
   type PreparedStatement,
   type Rows,
   type Session,
+  SessionKey,
   createDatabase,
   hostValue,
   openDatabase,
@@ -183,10 +184,10 @@ function benchValue(v: Value): Value {
   return hostValue("bench_value", benchValueBody(n));
 }
 
-// benchEnvironment registers the bench host functions in the environment every handle opens with: the
-// same arithmetic as a single-row kernel (bench_mix_row), a batch kernel (bench_mix_batch) and a lane
-// kernel (bench_mix_lane), and returning the bench host type (bench_value_row, bench_value_batch).
+// benchEnvironment registers the same arithmetic as row, session, batch and lane kernels,
+// plus variants returning the bench host type.
 function benchEnvironment(): Environment {
+  const multiplier = new SessionKey(() => 2654435761n);
   return Environment.builder()
     .registerType({
       name: "bench_value",
@@ -201,6 +202,16 @@ function benchEnvironment(): Environment {
       result: "i64",
       volatility: "immutable",
       kernel: (_ctx, args) => benchMix(args[0]),
+    })
+    .registerFunction({
+      name: "bench_mix_session",
+      argTypes: ["i32"],
+      result: "i64",
+      volatility: "stable",
+      kernel: (ctx, args) => {
+        const x = (args[0] as { kind: "int"; int: bigint }).int;
+        return intValue((x * multiplier.get(ctx)!) % 1000003n);
+      },
     })
     .registerFunction({
       name: "bench_mix_batch",

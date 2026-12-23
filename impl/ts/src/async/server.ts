@@ -54,6 +54,7 @@ const MORE = Symbol("more");
 function messageBytes(
   value: unknown,
   limit: number,
+  openingSession = false,
   parents = new Set<object>(),
   depth = 0,
 ): number {
@@ -61,7 +62,17 @@ function messageBytes(
   if (typeof value === "string") return value.length * 2 + 16;
   if (value === null || value === undefined) return 8;
   if (typeof value !== "object") return 16;
-  if (ArrayBuffer.isView(value)) return value.byteLength + 32;
+  // Worker inputs must be snapshots. A shared buffer (including one backing a typed
+  // array) would let the client change a live binding after opening its session.
+  if (
+    openingSession &&
+    typeof SharedArrayBuffer !== "undefined" &&
+    (ArrayBuffer.isView(value) ? value.buffer : value) instanceof SharedArrayBuffer
+  ) {
+    throw engineError("invalid_parameter_value", "session bindings cannot use shared memory");
+  }
+  if (ArrayBuffer.isView(value))
+    return (openingSession ? value.buffer.byteLength : value.byteLength) + 32;
   if (
     value instanceof ArrayBuffer ||
     (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)
@@ -72,7 +83,8 @@ function messageBytes(
   parents.add(value);
   let size = 32;
   for (const [key, child] of Object.entries(value)) {
-    size += key.length * 2 + 16 + messageBytes(child, limit - size, parents, depth + 1);
+    size +=
+      key.length * 2 + 16 + messageBytes(child, limit - size, openingSession, parents, depth + 1);
     if (size > limit) break;
   }
   parents.delete(value);
@@ -166,7 +178,11 @@ export class RuntimeServer {
         this.schedule();
         return;
       }
-      const bytes = messageBytes(request, this.limits.maxQueuedBytes);
+      const bytes = messageBytes(
+        request,
+        this.limits.maxQueuedBytes,
+        request.op === "session.open",
+      );
       const controls = this.jobs.filter((job) => isControlOperation(job.request.op)).length;
       if (isControlOperation(request.op)) {
         const capacity =
@@ -413,6 +429,9 @@ export class RuntimeServer {
       if (this.sessions.size >= this.limits.maxSessions)
         throw new TransportError("QUEUE_FULL", "session limit reached");
       const options = { ...(args.options ?? {}) } as SessionOptions;
+      if (options.bindings !== undefined) {
+        options.bindings = db.environment().decodeSessionBindings(options.bindings);
+      }
       if (options.defaultPrivileges !== undefined) {
         const bits = options.defaultPrivileges.bits;
         if (!Number.isInteger(bits) || bits < 0 || bits > 31) {
@@ -523,11 +542,6 @@ export class RuntimeServer {
           inTransaction: session.inTransaction(),
           lifetimeCost: session.lifetimeCost(),
         };
-      case "resetVar":
-        if (sessionId === 0 || typeof args.name !== "string")
-          throw new TransportError("PROTOCOL", "resetVar requires a session and a text name");
-        session.resetVar(args.name);
-        return null;
       case "configure":
         this.configure(session, args);
         return null;
@@ -675,10 +689,6 @@ export class RuntimeServer {
     if (args.workMem !== undefined) session.setWorkMem(args.workMem as number);
     if (args.timeZone !== undefined) session.setTimeZone(args.timeZone as string);
     if (args.lockTimeoutMs !== undefined) session.lockTimeoutMs = args.lockTimeoutMs as number;
-    if (args.vars !== undefined) {
-      for (const [name, value] of Object.entries(args.vars as Record<string, string>))
-        session.setVar(name, value);
-    }
   }
 
   private closeCursor(id: number): void {

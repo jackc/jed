@@ -1,6 +1,6 @@
 # The host kernel context, non-strict registration and size-scaled cost
 # (spec/design/builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4, §9),
-# through the `layouts` test extension's seven context functions (host-types.md §11.1):
+# through the `layouts` test extension's context functions (host-types.md §11.1):
 # ord_or_zero (CALLED ON NULL INPUT), ctx_burn (charges the meter one unit at a time), ctx_reserve
 # (reserves scalar bytes), zone_offset (STABLE, reads the session time zone), random_i64 (VOLATILE,
 # reads the random source), zone_offset_immutable (an IMMUTABLE zone reader: 38004) and sized_len
@@ -11,6 +11,17 @@
 # load-extension: layouts
 # load-timezone: America/New_York
 # load-timezone: Australia/Lord_Howe
+
+# Each lookup uses the function's normal call cost. Both calls share a lazy counter.
+# cost: 3
+query II nosort
+SELECT ctx_session_count(), ctx_session_count()
+----
+1
+2
+
+statement error 38004
+SELECT ctx_session_immutable()
 
 statement ok
 CREATE TABLE c (id i32 PRIMARY KEY, n i64, o ord64, s text, ts timestamptz)

@@ -3,7 +3,6 @@ package jed
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -11,7 +10,7 @@ import (
 // introspection. This file holds the engine/sessionState/activeTx structs and SessionOptions/TxStatus, the
 // constructors (newEngine/newSession), the snapshot routing that resolves a name to the right store —
 // main vs session-temp vs attached database (working/tempSnap/attach*Snap, the scoped lkp*/write*
-// helpers), the host configuration accessors (cost/work_mem/privileges/vars/timezone/DDL gates), and
+// helpers), the host configuration accessors (cost/work_mem/privileges/bindings/timezone/DDL gates), and
 // the Environment's loaded-data introspection and UpgradeCollations.
 
 // Engine is the database handle: the last committed Snapshot plus, while a transaction is open,
@@ -191,6 +190,9 @@ type estimatorTouchedRelation struct {
 // the default, Unlimited sets no limit, and any other negative value makes Database.Session fail
 // with SQLSTATE 22023. Each limit has a Session setter of the same name.
 type SessionOptions struct {
+	// Bindings supplies values to host functions. A duplicate key or invalid binding fails
+	// session creation with SQLSTATE 22023. See [SessionKey].
+	Bindings []SessionBinding
 	// MaxCost limits each statement's deterministic execution cost (SQLSTATE 54P01 past it).
 	// Default: Unlimited.
 	MaxCost int64
@@ -408,12 +410,8 @@ type sessionState struct {
 	// main snapshot: an open transaction clones it into activeTx.tempWorking, which a successful COMMIT
 	// adopts back here and a ROLLBACK discards.
 	tempCommitted *snapshot
-	// vars are the session variables (spec/design/session.md §6.1): PostgreSQL's GUC model scoped to
-	// the session — a string→string map (PG GUCs are all text) the host sets (SetVar/ResetVar) and SQL
-	// reads with current_setting. Custom (dotted) names only in v1. SESSION state, not snapshot state:
-	// it does NOT roll back with a transaction (PG SET SESSION). The map is a reference type, so the
-	// activate() value swap keeps each session's own map (like the privilege envelope).
-	vars map[string]string
+	// Streaming cursors share the session's bindings, including values initialized later.
+	bindings *sessionBindings
 	// timeZone is the resolved session time zone (spec/design/session.md §6.2, timezones.md §9.4): the
 	// zone a timestamptz is decomposed in by date_trunc / EXTRACT / the cross-family casts. Resolved
 	// once (from SessionOptions.TimeZone at mint, or SetTimeZone) to a cheap zoneRef (UTC = Fixed 0);
@@ -427,18 +425,6 @@ type sessionState struct {
 	// it finishes (success or error); nil for every other statement, where reads fall through to the
 	// working/committed snapshots as usual (readSnap, tempSnap, attachReadSnap).
 	readPin *readPin
-}
-
-// requireCustomVarName validates + canonicalizes a session-variable name (spec/design/session.md
-// §6.1). A variable must be namespaced like a PostgreSQL custom GUC — a dotted name (myapp.tenant);
-// a non-dotted name would be a built-in setting, and v1 exposes none through this map (the time_zone
-// built-in is a separate slice), so it is 42704. Returns the case-folded (lowercase, PG GUC names are
-// case-insensitive) map key.
-func requireCustomVarName(name string) (string, error) {
-	if strings.Contains(name, ".") {
-		return strings.ToLower(name), nil
-	}
-	return "", newError(UndefinedObject, "unrecognized configuration parameter: "+name)
 }
 
 // newSession builds a fresh default session over env: no open transaction, default settings, empty
@@ -470,6 +456,10 @@ func newSessionWithOptions(opts SessionOptions, env *Environment) (sessionState,
 	if err != nil {
 		return sessionState{}, err
 	}
+	bindings, err := newSessionBindings(opts.Bindings)
+	if err != nil {
+		return sessionState{}, err
+	}
 	s := sessionState{
 		maxCost:             opts.MaxCost,
 		maxScalarBytes:      opts.MaxScalarBytes,
@@ -485,7 +475,7 @@ func newSessionWithOptions(opts SessionOptions, env *Environment) (sessionState,
 		tempBuffers:         opts.TempBuffers,
 		maxTempStorageBytes: opts.MaxTempStorageBytes,
 		tempCommitted:       newSnapshot(env),
-		vars:                map[string]string{},
+		bindings:            bindings,
 		env:                 env,
 	}
 	if opts.DefaultPrivileges != nil {
@@ -1354,21 +1344,6 @@ func (db *engine) SetMaxTempStorageBytes(bytes int) { db.session.maxTempStorageB
 // MaxTempStorageBytes reports the default session's temp-table storage ceiling (0 ⇒ unlimited).
 func (db *engine) MaxTempStorageBytes() int { return db.session.maxTempStorageBytes }
 
-// SetVar sets a session variable on the default session (spec/design/session.md §6.1). Custom
-// variables must be namespaced (a dotted name); a non-dotted name is 42704. Read it back in SQL with
-// current_setting('name'[, missing_ok]).
-func (db *engine) SetVar(name, value string) error { return db.session.SetVar(name, value) }
-
-// ResetVar clears a session variable on the default session (§6.1); a non-dotted name is 42704.
-func (db *engine) ResetVar(name string) error { return db.session.ResetVar(name) }
-
-// Var reads a session variable's value on the default session (§6.1); ok is false if it is not set.
-func (db *engine) Var(name string) (string, bool) { return db.session.Var(name) }
-
-// ResetVars clears every session variable on the default session (§6.1) — PostgreSQL's RESET ALL for
-// the variable map (also the conformance harness # set: reset hook).
-func (db *engine) ResetVars() { db.session.ResetVars() }
-
 // SetTimeZone sets the time zone on the default session (spec/design/session.md §6.2, timezones.md
 // §9.4): the zone a timestamptz is decomposed in by date_trunc / EXTRACT / the cross-family casts.
 // Accepts UTC, a fixed ±HH:MM offset, or a named IANA zone a loaded JTZ bundle provides; else 22023.
@@ -1491,45 +1466,6 @@ func (s *sessionState) SetTempBuffers(bytes int) { s.tempBuffers = bytes }
 // (spec/design/temp-tables.md §7); 0 ⇒ unlimited. An over-ceiling temp write aborts 54P03.
 func (s *sessionState) MaxTempStorageBytes() int         { return s.maxTempStorageBytes }
 func (s *sessionState) SetMaxTempStorageBytes(bytes int) { s.maxTempStorageBytes = bytes }
-
-// SetVar sets a session variable (spec/design/session.md §6.1) — PostgreSQL's GUC model, scoped to
-// the session. Custom variables must be namespaced (a dotted name like myapp.tenant); a non-dotted
-// name is 42704 (no built-in setting is reachable through this map in v1 — the time_zone built-in is
-// its own slice). The name is case-insensitive (folded to lowercase, PG); the value is text. Session
-// state, not snapshot state — it does NOT roll back with a transaction.
-func (s *sessionState) SetVar(name, value string) error {
-	key, err := requireCustomVarName(name)
-	if err != nil {
-		return err
-	}
-	if s.vars == nil {
-		s.vars = map[string]string{}
-	}
-	s.vars[key] = value
-	return nil
-}
-
-// ResetVar clears a session variable (§6.1). A non-dotted name is 42704 (as for SetVar); an unset
-// name is a no-op success (PG RESET of an unset custom variable).
-func (s *sessionState) ResetVar(name string) error {
-	key, err := requireCustomVarName(name)
-	if err != nil {
-		return err
-	}
-	delete(s.vars, key)
-	return nil
-}
-
-// Var reads a session variable's value (§6.1); ok is false if it is not set. The host getter never
-// errors — it is the SQL current_setting read that raises 42704 on an unset name.
-func (s *sessionState) Var(name string) (string, bool) {
-	v, ok := s.vars[strings.ToLower(name)]
-	return v, ok
-}
-
-// ResetVars clears every session variable (§6.1) — PostgreSQL's RESET ALL for the variable map (also
-// the per-record reset hook the conformance harness's # set: directive uses).
-func (s *sessionState) ResetVars() { s.vars = map[string]string{} }
 
 // ReadOnly reports whether this handle was opened read-only (spec/design/api.md §2.1): every
 // transaction defaults to READ ONLY, writes are 25006, and the file is never written.

@@ -20,7 +20,7 @@ import (
 // life, isolated from later writes on the live handle) with NO open transaction — so the engine's
 // reads see exactly the captured frozen state — plus the session envelope the per-row eval / the cost
 // meter read: the cost ceilings + the SHARED lifetime gauge (the *int64 pointer — so streaming cost
-// still counts against LifetimeMaxCost), the cancel poll, the Environment (entropy/clock sources), session vars, the
+// still counts against LifetimeMaxCost), the cancel poll, the Environment (entropy/clock sources), session bindings, the
 // time zone, and the currval/lastval session state. The cursor evaluates its filter/projection against
 // this engine, so the streaming Rows is self-contained (it does not reference the live handle, so it
 // survives Database.queryValues's transient session, streaming.md §5).
@@ -48,7 +48,7 @@ func (db *engine) snapshotEngine() *engine {
 		}
 	}
 	s := db.session // struct copy: shares the Environment (pointer), the lifetime gauge (pointer), and the
-	// read-only maps (vars/sessionSeq); reset the per-statement / transaction state below.
+	// bindings and sessionSeq; reset the per-statement / transaction state below.
 	s.tx = nil
 	s.readPin = nil
 	// A scan-lane statement cannot contain a sequence mutator (stmtIsWrite routes it away before this

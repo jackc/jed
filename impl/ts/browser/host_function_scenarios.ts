@@ -27,8 +27,13 @@ export async function isolatedFunctionsScenario() {
     const second = await a.get("SELECT app_next() AS n");
     const independent = await b.get("SELECT app_next() AS n");
     const strict = await a.get("SELECT app_add(NULL::i64) AS n");
+    const session = await a.readSession({ bindings: [{ id: "app/tenant", data: 42n }] });
+    const bound = await session.get("SELECT app_tenant() AS id, app_requests() AS n");
+    const unbound = await a.get("SELECT app_tenant() AS id, app_requests() AS n");
+    await session.close();
     return {
       exact: String(exact?.n),
+      bindings: [bound?.id, bound?.n, unbound?.id, unbound?.n].map(String),
       counters: [first?.n, second?.n, independent?.n].map(String),
       strict: strict?.n,
     };

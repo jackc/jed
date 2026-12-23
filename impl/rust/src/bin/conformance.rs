@@ -340,7 +340,7 @@ fn load_timezone(env: &Environment, name: &str) -> std::result::Result<(), Strin
 
 /// Parse a `# timezone: <zone>` directive body (spec/design/session.md §6.2, timezones.md §9.4): the
 /// SESSION time zone for the next record (the zone a `timestamptz` decomposes in). Per-record (reset
-/// to `UTC` after), like `# set:`. A named zone must already be loaded (`# load-timezone:`). Distinct
+/// to `UTC` after). A named zone must already be loaded (`# load-timezone:`). Distinct
 /// from `# load-timezone:` (which loads the bundle). Returns the zone, or None if not this directive.
 fn parse_timezone_directive(rest: &str) -> Option<String> {
     let body = rest.trim_start().strip_prefix("timezone:")?.trim();
@@ -789,25 +789,6 @@ fn parse_max_temp_storage_directive(rest: &str) -> Option<usize> {
         .ok()
 }
 
-/// Parse a `# set: name=value, name2=value2` directive body (spec/design/session.md §6.1): the
-/// session variables to set for the next record, returned as `(name, value)` pairs (or None if this
-/// comment is not a `set:` directive). Per-record (reset after), like `# seed:` / `# grant:`. Each
-/// pair splits on the first `=`; names are dotted (custom) variables (a non-dotted name would be
-/// rejected `42704` when applied).
-fn parse_set_directive(rest: &str) -> Option<Vec<(String, String)>> {
-    let body = rest.trim_start().strip_prefix("set:")?;
-    let mut pairs = Vec::new();
-    for part in body.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let (name, value) = part.split_once('=')?;
-        pairs.push((name.trim().to_string(), value.trim().to_string()));
-    }
-    Some(pairs)
-}
-
 /// Parse a `# seed: N` directive body (entropy.md §6): the fixed PRNG seed (u64) to run the next
 /// record under, making the volatile uuid generators deterministic + cross-core identical.
 fn parse_seed_directive(rest: &str) -> Option<u64> {
@@ -1149,7 +1130,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
     // `Database` no longer owns a persistent default session (it mints a fresh session per
     // convenience call), so the harness drives one explicit session per file. Keeping a single
     // session for the whole file preserves the cross-record state the sequential corpus relies on
-    // (sticky `lifetime_max_cost`, session-local temp tables, the per-record `# set:`/privilege
+    // (sticky `lifetime_max_cost`, session-local temp tables, the per-record privilege
     // resets). Re-minted whenever a `# fixture:` swaps the underlying database, or (disk mode) whenever
     // the file is reopened before a record.
     let mut sess = db.session(jed::SessionOptions::default());
@@ -1190,7 +1171,6 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
         .unwrap_or(0);
     let mut pending_max_temp_storage: Option<usize> = None;
     let mut pending_work_mem: Option<usize> = None;
-    let mut pending_vars: Vec<(String, String)> = Vec::new();
     let mut pending_timezone: Option<String> = None;
 
     loop {
@@ -1309,8 +1289,6 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
                 pending_max_temp_storage = Some(n);
             } else if let Some(n) = parse_work_mem_directive(rest) {
                 pending_work_mem = Some(n);
-            } else if let Some(vars) = parse_set_directive(rest) {
-                pending_vars.extend(vars);
             } else if let Some(z) = parse_timezone_directive(rest) {
                 pending_timezone = Some(z);
             } else if let Some(s) = parse_seed_directive(rest) {
@@ -1441,13 +1419,6 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
         // Apply the per-record temp-storage ceiling (temp-tables.md §7); absent ⇒ unlimited (`0`), so a
         // `# max_temp_storage_bytes:` directive never leaks past its record. Mirrors `# max_cost:`.
         sess.set_max_temp_storage_bytes(pending_max_temp_storage.take().unwrap_or(0));
-        // Apply the per-record session variables (spec/design/session.md §6.1): clear, then set each
-        // pending `# set:` pair, so a directive decorates only its record and never leaks forward.
-        sess.reset_vars();
-        for (name, value) in pending_vars.drain(..) {
-            sess.set_var(&name, &value)
-                .expect("# set: directive uses a dotted (custom) variable name");
-        }
         // Apply the per-record session time zone (spec/design/session.md §6.2, timezones.md §9.4):
         // reset to UTC, then set the pending `# timezone:` zone, so a directive decorates only its
         // record and never leaks forward. A named zone must already be loaded (`# load-timezone:`).

@@ -11,6 +11,8 @@ use super::*;
 /// spec/design/environment.md.)
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
+    /// Explicit host values available to execution callbacks (spec/design/session.md §6.1).
+    pub bindings: crate::SessionBindings,
     /// Cumulative scalar allocation bytes per statement; zero restores the finite default.
     pub max_scalar_bytes: i64,
     /// Live logical query-memory budget per statement (spec/design/memory.md §2); `0` ⇒ unlimited
@@ -79,6 +81,7 @@ pub struct SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         SessionOptions {
+            bindings: crate::SessionBindings::default(),
             max_scalar_bytes: crate::costs::DEFAULT_SCALAR_BYTES,
             max_query_memory_bytes: 0,
             max_cost: 0,
@@ -237,12 +240,8 @@ pub struct SessionState {
     /// The per-session temp-table storage CEILING in **bytes** (spec/design/temp-tables.md §7); `0` ⇒
     /// unlimited. An over-ceiling temp write aborts `54P03`.
     pub(crate) max_temp_storage_bytes: usize,
-    /// The session variables (spec/design/session.md §6.1): PostgreSQL's GUC model scoped to the
-    /// session — a `string→string` map (PG GUCs are all text) the host sets (`set_var`/`reset_var`)
-    /// and SQL reads with `current_setting`. Custom (dotted) names only in v1. **SessionState state, not
-    /// snapshot state**: it does NOT roll back with a transaction (PG `SET SESSION`), and it carries
-    /// across the additional-session swap because it lives on `SessionState` (like the privilege envelope).
-    pub(crate) vars: HashMap<String, String>,
+    /// Each cursor retains this session's store, including values first initialized in a cursor.
+    pub(crate) bindings: std::rc::Rc<std::cell::RefCell<crate::SessionBindings>>,
     /// The resolved session **time zone** (spec/design/session.md §6.2, timezones.md §9.4): the zone a
     /// `timestamptz` is decomposed *in* by `date_trunc` / `EXTRACT` / the cross-family casts. Resolved
     /// once (from [`SessionOptions::time_zone`] at mint, or [`SessionState::set_time_zone`]) to a cheap
@@ -279,22 +278,6 @@ pub struct SessionState {
     /// queued in [`fk_deferred_checks`](Self::fk_deferred_checks) and settled against the end state
     /// of the whole statement, PostgreSQL's end-of-statement RI-trigger timing (writable-cte.md §7).
     pub(crate) fk_statement_defer: bool,
-}
-
-/// Validate + canonicalize a session-variable name (spec/design/session.md §6.1). A variable must be
-/// **namespaced** like a PostgreSQL custom GUC — a dotted name (`myapp.tenant`); a non-dotted name
-/// would be a built-in setting, and v1 exposes none through this map (the `time_zone` built-in is a
-/// separate slice), so it is `42704`. Returns the case-folded (lowercase, PG GUC names are
-/// case-insensitive) map key.
-pub(crate) fn require_custom_var_name(name: &str) -> Result<String> {
-    if name.contains('.') {
-        Ok(name.to_ascii_lowercase())
-    } else {
-        Err(EngineError::new(
-            SqlState::UndefinedObject,
-            format!("unrecognized configuration parameter: {name}"),
-        ))
-    }
 }
 
 impl SessionState {
@@ -461,7 +444,7 @@ impl SessionState {
             temp_buffers: opts.temp_buffers,
             max_temp_storage_bytes: opts.max_temp_storage_bytes,
             temp_committed: Snapshot::with_environment(env.clone()),
-            vars: HashMap::new(),
+            bindings: std::rc::Rc::new(std::cell::RefCell::new(opts.bindings)),
             // Resolve the configured zone once; an invalid value falls back to UTC at mint (the
             // validated path is `set_time_zone`, which surfaces 22023). timezones.md §9.4.
             time_zone: env
@@ -624,34 +607,6 @@ impl SessionState {
     /// Whether DDL is permitted on this session.
     pub fn allow_ddl(&self) -> bool {
         self.allow_ddl
-    }
-    /// Set a session variable (spec/design/session.md §6.1) — PostgreSQL's GUC model, scoped to the
-    /// session. Custom variables must be **namespaced** (a dotted name like `myapp.tenant`); a
-    /// non-dotted name is `42704` (no built-in setting is reachable through this map in v1 — the
-    /// `time_zone` built-in is its own slice). The name is case-insensitive (folded to lowercase, PG);
-    /// the value is text. SessionState state, not snapshot state — it does NOT roll back with a transaction.
-    pub fn set_var(&mut self, name: &str, value: &str) -> Result<()> {
-        let key = require_custom_var_name(name)?;
-        self.vars.insert(key, value.to_string());
-        Ok(())
-    }
-    /// Clear a session variable (§6.1). A non-dotted name is `42704` (as for `set_var`); an unset
-    /// name is a no-op success (PG `RESET` of an unset custom variable).
-    pub fn reset_var(&mut self, name: &str) -> Result<()> {
-        let key = require_custom_var_name(name)?;
-        self.vars.remove(&key);
-        Ok(())
-    }
-    /// Read a session variable's value (§6.1), or `None` if it is not set. The host getter never
-    /// errors — it is the SQL `current_setting` read that raises `42704` on an unset name.
-    pub fn var(&self, name: &str) -> Option<String> {
-        self.vars.get(&name.to_ascii_lowercase()).cloned()
-    }
-    /// Clear every session variable (§6.1) — PostgreSQL's `RESET ALL` for the variable map. Also the
-    /// per-record reset hook the conformance harness's `# set:` directive uses (so a directive never
-    /// leaks past its record).
-    pub fn reset_vars(&mut self) {
-        self.vars.clear();
     }
 }
 

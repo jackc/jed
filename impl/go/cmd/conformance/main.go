@@ -338,7 +338,7 @@ func loadTimezone(name string, env *jed.Environment) error {
 
 // parseTimezoneDirective parses a `# timezone: <zone>` line (spec/design/session.md §6.2, timezones.md
 // §9.4): the SESSION time zone for the next record (the zone a timestamptz decomposes in). Per-record
-// (reset to UTC after, like `# set:`). Distinct from `# load-timezone:` (which loads the bundle).
+// (reset to UTC after). Distinct from `# load-timezone:` (which loads the bundle).
 func parseTimezoneDirective(line string) (string, bool) {
 	body, ok := strings.CutPrefix(strings.TrimSpace(strings.TrimPrefix(line, "#")), "timezone:")
 	if !ok {
@@ -736,32 +736,6 @@ func parseMaxTempStorageDirective(line string) (int, bool) {
 	return n, true
 }
 
-// varPair is a session-variable (name, value) parsed from a # set: directive.
-type varPair struct{ name, value string }
-
-// parseSetDirective parses a `# set: name=value, name2=value2` directive line (spec/design/session.md
-// §6.1): the session variables to set for the next record (reset after, like # seed: / # grant:).
-// Each pair splits on the first `=`; names are dotted custom variables.
-func parseSetDirective(line string) ([]varPair, bool) {
-	rest, ok := strings.CutPrefix(strings.TrimSpace(strings.TrimPrefix(line, "#")), "set:")
-	if !ok {
-		return nil, false
-	}
-	var pairs []varPair
-	for _, part := range strings.Split(rest, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		name, value, found := strings.Cut(part, "=")
-		if !found {
-			return nil, false
-		}
-		pairs = append(pairs, varPair{strings.TrimSpace(name), strings.TrimSpace(value)})
-	}
-	return pairs, true
-}
-
 // parseSeedDirective parses a `# seed: N` directive line (spec/design/entropy.md §6): the fixed
 // PRNG seed (uint64) to run the next record under, making the uuid generators cross-core identical.
 func parseSeedDirective(line string) (uint64, bool) {
@@ -1114,7 +1088,7 @@ func runFile(text string, disk bool) error {
 	// Database no longer owns a persistent default session (it mints a fresh session per convenience
 	// call), so the harness drives one explicit session per file — preserving the cross-record state the
 	// sequential corpus relies on (sticky lifetime_max_cost, session-local temp tables, the per-record
-	// # set:/privilege resets). Re-minted whenever a `# fixture:` swaps the underlying database, or (disk
+	// privilege resets). Re-minted whenever a `# fixture:` swaps the underlying database, or (disk
 	// mode) whenever the file is reopened before a record.
 	sess, err := db.Session(jed.SessionOptions{})
 	if err != nil {
@@ -1219,7 +1193,6 @@ func runFile(text string, disk bool) error {
 		}
 		queryMemoryDefault = n
 	}
-	var pendingVars []varPair
 	var pendingTimezone *string
 	for i < len(lines) {
 		line := strings.TrimSpace(lines[i])
@@ -1350,8 +1323,6 @@ func runFile(text string, disk bool) error {
 				pendingMaxTempStorage = &n
 			} else if n, ok := parseWorkMemDirective(line); ok {
 				pendingWorkMem = &n
-			} else if vars, ok := parseSetDirective(line); ok {
-				pendingVars = append(pendingVars, vars...)
 			} else if z, ok := parseTimezoneDirective(line); ok {
 				pendingTimezone = &z
 			} else if s, ok := parseSeedDirective(line); ok {
@@ -1498,15 +1469,6 @@ func runFile(text string, disk bool) error {
 		recordOrdinal++
 		mustLimit(sess.SetMaxTempStorageBytes(specLimit(maxTempStorage)))
 		pendingMaxTempStorage = nil
-		// Apply the per-record session variables (spec/design/session.md §6.1): clear, then set each
-		// pending # set: pair, so a directive decorates only its record and never leaks forward.
-		sess.ResetVars()
-		for _, v := range pendingVars {
-			if err := sess.SetVar(v.name, v.value); err != nil {
-				return fmt.Errorf("# set: directive uses a non-dotted variable name %q: %w", v.name, err)
-			}
-		}
-		pendingVars = nil
 		// Apply the per-record session time zone (spec/design/session.md §6.2, timezones.md §9.4):
 		// reset to UTC, then set the pending # timezone:, so a directive decorates only its record and
 		// never leaks forward. A named zone must already be loaded (# load-timezone:).

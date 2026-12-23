@@ -86,24 +86,37 @@ func ExampleDatabase_Query() {
 }
 
 func ExampleDatabase_Session() {
-	db, err := jed.CreateMemory(jed.MemoryOptions{})
+	tenant := jed.NewSessionKey[string]()
+	b := jed.NewEnvironmentBuilder()
+	currentTenant := jed.NewHostFunction("current_tenant", nil, "text",
+		func(ctx *jed.HostContext, _ []jed.Value) (jed.Value, error) {
+			name, ok, err := tenant.Get(ctx)
+			if !ok || err != nil {
+				return jed.NullValue(), err
+			}
+			return jed.TextValue(name), nil
+		}).WithVolatility(jed.VolatilityStable)
+	if err := b.RegisterFunction(currentTenant); err != nil {
+		log.Fatal(err)
+	}
+	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: b.Build()})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer db.Close()
-	session, err := db.Session(jed.SessionOptions{LockTimeout: 2 * time.Second, TimeZone: "UTC"})
+	session, err := db.Session(jed.SessionOptions{
+		Bindings:    []jed.SessionBinding{tenant.Bind("acme")},
+		LockTimeout: 2 * time.Second,
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer session.Close()
-	if err := session.SetVar("app.tenant", "acme"); err != nil {
+	var name string
+	if err := session.QueryRow(context.Background(), "SELECT current_tenant()").Scan(&name); err != nil {
 		log.Fatal(err)
 	}
-	var tenant string
-	if err := session.QueryRow(context.Background(), "SELECT current_setting('app.tenant')").Scan(&tenant); err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println(tenant, session.LockTimeout())
+	fmt.Println(name, session.LockTimeout())
 	// Output: acme 2s
 }
 

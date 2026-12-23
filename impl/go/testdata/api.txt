@@ -409,6 +409,7 @@ field ScriptSummary.StatementsRun int64
 field SessionOptions.AllowDDL *bool
 field SessionOptions.AllowHostKernels *bool
 field SessionOptions.AllowTempDDL *bool
+field SessionOptions.Bindings []SessionBinding
 field SessionOptions.DefaultPrivileges *PrivilegeSet
 field SessionOptions.LifetimeMaxCost int64
 field SessionOptions.LockTimeout time.Duration
@@ -496,6 +497,8 @@ func NewKernel(string, []KernelSlot, KernelSlot, HostKernel) *Kernel
 func NewLaneKernel(string, []KernelSlot, KernelSlot, HostLaneKernel) *Kernel
 func NewManualClock(int64) *ManualClock
 func NewSeededRandom(uint64) *SeededRandom
+func NewSessionKeyWithInitializer[T any](func() T) SessionKey[T]
+func NewSessionKey[T any]() SessionKey[T]
 func NewSetKernel(string, []KernelSlot, KernelSlot, HostSetKernel) *Kernel
 func NewWindowKernel(string, []KernelSlot, KernelSlot, HostWindowKernel) *Kernel
 func NullValue() Value
@@ -740,8 +743,6 @@ method (*Session) QueryRowPrepared(context.Context, *PreparedStatement, ...any) 
 method (*Session) ReadOnly() bool
 method (*Session) Render(Value) (string, error)
 method (*Session) ResetPrivileges()
-method (*Session) ResetVar(string) error
-method (*Session) ResetVars()
 method (*Session) Revoke(PrivilegeSet, string)
 method (*Session) SetAllowDDL(bool)
 method (*Session) SetAllowHostKernels(bool)
@@ -757,12 +758,10 @@ method (*Session) SetMaxScalarBytes(int64) error
 method (*Session) SetMaxTempStorageBytes(int) error
 method (*Session) SetTempBuffers(int) error
 method (*Session) SetTimeZone(string) error
-method (*Session) SetVar(string, string) error
 method (*Session) SetWorkMem(int) error
 method (*Session) Status() TxStatus
 method (*Session) TempBuffers() int
 method (*Session) UpgradeCollations(context.Context) (int, error)
-method (*Session) Var(string) (string, bool)
 method (*Session) Version() uint64
 method (*Session) WorkMem() int
 method (*Transaction) Commit(context.Context) error
@@ -797,6 +796,8 @@ method (Result) Cost() int64
 method (Result) RowsAffected() (int64, bool)
 method (SQLState) Code() string
 method (SQLState) String() string
+method (SessionKey[T]) Bind(T) SessionBinding
+method (SessionKey[T]) Get(*HostContext) (T, bool, error)
 method (TxStatus) String() string
 method (TypeInfo) ComponentID() string
 method (TypeInfo) Elem() TypeInfo
@@ -941,6 +942,8 @@ type ScriptSummary struct
 type SeededRandom struct
 type Selectivity int
 type Session struct
+type SessionBinding struct
+type SessionKey[T any] struct
 type SessionOptions struct
 type StatementSpan struct
 type Synchronous uint8

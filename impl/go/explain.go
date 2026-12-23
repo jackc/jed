@@ -1910,8 +1910,6 @@ func explainScalarFunc(f scalarFunc) string {
 		return "setval"
 	case sfLastval:
 		return "lastval"
-	case sfCurrentSetting:
-		return "current_setting"
 	case sfJsonbTypeof:
 		return "jsonb_typeof"
 	case sfJsonTypeof:

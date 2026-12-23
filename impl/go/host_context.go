@@ -103,7 +103,7 @@ func (c *HostContext) bindAgg(h *hostAggEntry, m *costMeter) {
 }
 
 // level is the session inputs the registration may read: hostReadsNone (an immutable function or
-// aggregate), hostReadsStable (the time zone, the input collation and the transaction clock) or
+// aggregate), hostReadsStable (session bindings, time zone, input collation and transaction clock) or
 // hostReadsVolatile (the random source too).
 func (c *HostContext) level() uint8 {
 	switch {

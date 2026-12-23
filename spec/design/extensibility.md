@@ -1005,6 +1005,7 @@ call, so no call allocates for it; it is valid only during the call.
 | charge the meter | `Charge(units int64) error` | `charge(units: i64) -> Result<()>` | `charge(units: bigint): void` | every kernel |
 | reserve scalar bytes | `ReserveScalar(bytes int64) error` | `reserve_scalar(bytes: i64) -> Result<()>` | `reserveScalar(bytes: bigint): void` | every kernel |
 | cancellation | `CheckCancel() error` | `check_cancel() -> Result<()>` | `checkCancel(): void` | every kernel |
+| [typed session binding](session.md#61-typed-host-session-bindings) | `key.Get(ctx) (T, bool, error)` | `key.get(ctx) -> Result<Option<Arc<T>>>` | `key.get(ctx): T \| undefined` | `stable`, `volatile` at execution |
 | session zone offset | `TimeZoneOffset(micros int64) (int32, error)` | `time_zone_offset(micros: i64) -> Result<i32>` | `timeZoneOffset(micros: bigint): number` | `stable`, `volatile` |
 | input collation | `Collation() (string, error)` | `collation() -> Result<String>` | `collation(): string` | `stable`, `volatile` |
 | transaction clock | `TransactionTime() (int64, error)` | `transaction_time() -> Result<i64>` | `transactionTime(): bigint` | `stable`, `volatile` |
@@ -1022,6 +1023,9 @@ call, so no call allocates for it; it is valid only during the call.
   accounts (memory.md §2), as for a built-in scalar kernel.
 - **`CheckCancel()`** returns the statement's cancellation error (`57014`) once its context is
   canceled.
+- **Session keys** belong to the host. Execution reads the current session's value, including
+  any lazy default. The normal function charge covers the lookup. A prepare hook or type input
+  cannot read bindings (`0A000`). SQL privileges apply to the functions that expose these values.
 - **`TimeZoneOffset(µs)`** is the session time zone's offset from UTC, in seconds east, at an
   instant (microseconds since the epoch, a `timestamptz`'s value), as jed reads it to render a
   `timestamptz`; it charges one `timezone` unit, as a built-in's session-zone lookup does
@@ -1037,7 +1041,7 @@ call, so no call allocates for it; it is valid only during the call.
 - **`RandomFill(buf)`** fills `buf` from the environment's random source — the seam `uuidv4` draws
   from — so a seeded environment makes the call reproducible (the corpus's `# seed:`).
 
-**Gating.** The time zone, the input collation and the transaction clock are readable only from a
+**Gating.** Session bindings, the time zone, the input collation and the transaction clock are readable only from a
 `stable` or `volatile` registration, the random source only from a `volatile` one. Reading an input
 the declaration does not permit is **`38004 reading_sql_data_not_permitted`** at the read —
 PostgreSQL's code for a routine reading what its declared data access forbids — with the message
@@ -1056,7 +1060,7 @@ return (a lane kernel as a `LaneError`'s cause at the row). A kernel that drops 
 result still fails: the engine checks the context after the call and raises the method's error.
 
 **Speculation.** The prefetch (§4.2.1) calls a batch or lane kernel ahead of replay. A charge, a
-reservation, a zone read (which charges), a first transaction-clock read, a random draw or any
+reservation, a zone read (which charges), a lazy session initializer, a first transaction-clock read, a random draw or any
 failing method would then happen at a different point than in the one-row evaluation — so in a
 speculative call each of these **abandons** the prefetch: the method returns an error, the engine
 discards whatever the call returns, and the call node (or per-value cast loop) is called
@@ -1388,7 +1392,7 @@ compiled once, a path parsed once.
   as the kernel receives it; a column, a bind parameter or any other expression is absent. In a
   kernel call `ConstArg` reports absent: the kernel has the values.
 - **Context.** The hook may `Charge`, `CheckCancel`, and read the time zone and input collation as
-  the function's volatility permits (§4.2.4). Reserving scalar memory, reading the transaction
+  the function's volatility permits (§4.2.4). Reserving scalar memory, reading session bindings or the transaction
   clock and drawing entropy are refused (`0A000`, *a prepare hook cannot …*): each would happen at
   resolve instead of where evaluation reaches the call.
 - **Cost.** The hook's charges are counted while it runs, under the statement's ceiling and

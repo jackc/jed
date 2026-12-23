@@ -2703,22 +2703,6 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
   if (e.func === "lastval") {
     return intValue(env.exec.seqLastval());
   }
-  // current_setting (spec/design/session.md §6.1): read the named session variable from the
-  // session's variable map. The blanket NULL propagation above already returned NULL for a NULL
-  // name / missing_ok argument, so both are non-NULL here. An unset name is 42704 UNLESS the
-  // two-arg overload's missing_ok is true (→ NULL).
-  if (e.func === "current_setting") {
-    const name = (vals[0] as { text: string }).text;
-    const missingOk = vals.length > 1 && (vals[1] as { value: boolean }).value;
-    const got = env.exec.session.vars.get(name.toLowerCase());
-    if (got !== undefined) {
-      return textValue(got);
-    }
-    if (missingOk) {
-      return nullValue();
-    }
-    throw engineError("undefined_object", "unrecognized configuration parameter: " + name);
-  }
   // json/jsonb processing functions (B1, json-sql-functions.md §2). A jsonb arg is the node
   // directly; a json arg is parsed from its verbatim text on demand (json.md §4), then dispatched
   // to the same kernel. The NULL-input case was already handled by the blanket propagation above.

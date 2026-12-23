@@ -3,7 +3,7 @@
 //! kernel — a host function's row, batch and lane kernels (and so a host operator's and a registered
 //! cast's), and a host aggregate's row step, lane step and final. It reaches the inputs jed's own
 //! kernels read: the statement's deterministic meter and scalar-byte allowance, the cancellation
-//! check, and, gated by the registration's declared volatility, the session time zone, the call's
+//! check, and, gated by the registration's declared volatility, session bindings, the time zone, the call's
 //! input collation, the transaction clock and the environment's random source. It offers no catalog
 //! access.
 //!
@@ -337,7 +337,7 @@ impl<'a> HostContext<'a> {
     }
 
     /// The session inputs the registration may read: none (an immutable function or aggregate),
-    /// stable (the time zone, the input collation and the transaction clock) or volatile (the random
+    /// stable (session bindings, the time zone, input collation and transaction clock) or volatile (the random
     /// source too). An aggregate's context reaches the session only where its accumulator was bound
     /// to one ([`AggSession`]); there it reads what its volatility permits.
     fn level(&self) -> u8 {
@@ -388,7 +388,7 @@ impl<'a> HostContext<'a> {
     }
 
     /// Mark a speculative call abandoned (see `speculative`).
-    fn abandon(&mut self) -> EngineError {
+    pub(crate) fn abandon(&mut self) -> EngineError {
         self.abandoned = true;
         EngineError::new(
             SqlState::ExternalRoutineException,
@@ -485,6 +485,23 @@ impl<'a> HostContext<'a> {
             ),
         );
         Err(self.fail(e))
+    }
+
+    /// The executing session's binding store and whether lookup must defer initialization.
+    pub(crate) fn session_bindings(
+        &mut self,
+    ) -> Result<(&'a std::cell::RefCell<crate::SessionBindings>, bool)> {
+        if self.consts.is_some() {
+            return Err(self.not_in_prepare("read session bindings"));
+        }
+        self.needs(READS_STABLE, "session bindings")?;
+        let Some(exec) = self.exec.filter(|_| !matches!(self.who, Who::Input(_))) else {
+            return Err(self.fail(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!("{} cannot read session bindings", self.who()),
+            )));
+        };
+        Ok((&exec.session.bindings, self.speculative))
     }
 
     /// The session time zone's offset from UTC, in seconds east, at the instant `micros`

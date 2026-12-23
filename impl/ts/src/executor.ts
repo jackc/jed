@@ -3316,29 +3316,6 @@ export class Engine {
     }
   }
 
-  // setVar sets a session variable on the default session (spec/design/session.md §6.1). Custom
-  // variables must be namespaced (a dotted name); a non-dotted name throws 42704. Read it back in SQL
-  // with current_setting('name'[, missing_ok]).
-  setVar(name: string, value: string): void {
-    this.session.setVar(name, value);
-  }
-
-  // resetVar clears a session variable on the default session (§6.1); a non-dotted name throws 42704.
-  resetVar(name: string): void {
-    this.session.resetVar(name);
-  }
-
-  // var reads a session variable's value on the default session (§6.1), or undefined if it is not set.
-  var(name: string): string | undefined {
-    return this.session.var(name);
-  }
-
-  // resetVars clears every session variable on the default session (§6.1) — PostgreSQL's RESET ALL for
-  // the variable map (also the conformance harness # set: reset hook).
-  resetVars(): void {
-    this.session.resetVars();
-  }
-
   // setTimeZone sets the time zone on the default session (spec/design/session.md §6.2, timezones.md
   // §9.4): the zone a timestamptz is decomposed in by date_trunc / EXTRACT / the cross-family casts.
   // Accepts UTC, a fixed ±HH:MM offset, or a named IANA zone a loaded JTZ bundle provides; else 22023.
@@ -31078,7 +31055,7 @@ export class Engine {
   // exactly the captured frozen state — plus the session envelope the per-row eval / the cost meter read:
   // the cost ceilings + the SHARED lifetime gauge (the LifetimeBudget object — so streaming cost still
   // counts against lifetimeMaxCost), the SHARED Environment (same object — uuid/clock draw from its
-  // sources), session vars, the time zone, and the currval/lastval session state. The cursor evaluates
+  // sources), session bindings, the time zone, and the currval/lastval session state. The cursor evaluates
   // its filter/projection against this engine, so the streaming cursor is self-contained — it does not
   // reference the live handle, so it survives Database.query's transient session (streaming.md §5).
   snapshotEngine(): Engine {
@@ -50485,10 +50462,6 @@ export type ScalarFuncName =
   | "currval"
   | "setval"
   | "lastval"
-  // Session-variable read (spec/design/session.md §6.1): current_setting(text[, bool]) → text reads
-  // the named session variable from the session's variable map. STABLE; 42704 on an unset name unless
-  // the two-arg missing_ok is true (→ NULL).
-  | "current_setting"
   // json/jsonb processing functions (B1, spec/design/json-sql-functions.md §2). The json* and jsonb*
   // variants share a kernel; the only difference is the json overload parses the verbatim text first.
   // All propagate a SQL NULL input.

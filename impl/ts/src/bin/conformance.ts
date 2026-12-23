@@ -250,7 +250,7 @@ function loadTimezone(env: Environment, name: string): void {
 
 // parseTimezoneDirective parses a `# timezone: <zone>` line (spec/design/session.md §6.2, timezones.md
 // §9.4): the SESSION time zone for the next record (the zone a timestamptz decomposes in). Per-record
-// (reset to UTC after, like `# set:`). Distinct from `# load-timezone:` (which loads the bundle).
+// (reset to UTC after). Distinct from `# load-timezone:` (which loads the bundle).
 function parseTimezoneDirective(line: string): string | null {
   const rest = line.replace(/^#/, "").trim();
   if (!rest.startsWith("timezone:")) return null;
@@ -677,23 +677,6 @@ function parseMaxTempStorageDirective(line: string): number | null {
   return Number.isInteger(n) ? n : null;
 }
 
-// parseSetDirective parses a `# set: name=value, name2=value2` directive line (spec/design/session.md
-// §6.1): the session variables to set for the next record (reset after, like # seed: / # grant:).
-// Each pair splits on the first `=`; names are dotted custom variables.
-function parseSetDirective(line: string): Array<[string, string]> | null {
-  const m = line.match(/^#\s*set:\s*(.*)$/);
-  if (!m) return null;
-  const pairs: Array<[string, string]> = [];
-  for (const part of m[1]!.split(",")) {
-    const trimmed = part.trim();
-    if (trimmed === "") continue;
-    const eq = trimmed.indexOf("=");
-    if (eq < 0) return null;
-    pairs.push([trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim()]);
-  }
-  return pairs;
-}
-
 // parseSeedDirective parses a `# seed: N` directive line (spec/design/entropy.md §6): the fixed
 // PRNG seed (u64) to run the next record under, making the uuid generators cross-core identical.
 function parseSeedDirective(line: string): bigint | null {
@@ -1071,7 +1054,6 @@ async function runFile(text: string, disk: boolean): Promise<void> {
     const queryMemoryDefault = parseQueryMemoryEnv();
     let pendingMaxTempStorage: number | null = null;
     let pendingWorkMem: number | null = null;
-    const pendingVars: Array<[string, string]> = [];
     let pendingTimezone: string | null = null;
     while (c.i < lines.length) {
       const line = lines[c.i]!.trim();
@@ -1173,7 +1155,6 @@ async function runFile(text: string, disk: boolean): Promise<void> {
         const qm = parseQueryMemoryDirective(line);
         const tb = parseMaxTempStorageDirective(line);
         const wm = parseWorkMemDirective(line);
-        const sv = parseSetDirective(line);
         const tz = parseTimezoneDirective(line);
         const sd = parseSeedDirective(line);
         const ck = parseClockDirective(line);
@@ -1209,8 +1190,6 @@ async function runFile(text: string, disk: boolean): Promise<void> {
           pendingMaxTempStorage = tb;
         } else if (wm !== null) {
           pendingWorkMem = wm;
-        } else if (sv !== null) {
-          pendingVars.push(...sv);
         } else if (tz !== null) {
           pendingTimezone = tz;
         } else if (sd !== null) {
@@ -1348,11 +1327,6 @@ async function runFile(text: string, disk: boolean): Promise<void> {
       // `# max_temp_storage_bytes:` directive never leaks past its record. Mirrors `# max_cost:`.
       db.setMaxTempStorageBytes(pendingMaxTempStorage ?? 0);
       pendingMaxTempStorage = null;
-      // Apply the per-record session variables (spec/design/session.md §6.1): clear, then set each
-      // pending # set: pair, so a directive decorates only its record and never leaks forward.
-      db.resetVars();
-      for (const [name, value] of pendingVars) db.setVar(name, value);
-      pendingVars.length = 0;
       // Apply the per-record session time zone (spec/design/session.md §6.2, timezones.md §9.4): reset
       // to UTC, then set the pending # timezone:, so a directive decorates only its record and never
       // leaks forward. A named zone must already be loaded (# load-timezone:).

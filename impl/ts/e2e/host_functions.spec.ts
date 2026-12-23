@@ -10,6 +10,7 @@ test("public custom workers await registration and isolate function state", asyn
   const result = await page.evaluate(() => window.jedHostFunctions.isolatedFunctionsScenario());
   expect(result).toEqual({
     exact: "9007199254741034",
+    bindings: ["42", "1", "-1", "1"],
     counters: ["1", "2", "1"],
     strict: null,
   });

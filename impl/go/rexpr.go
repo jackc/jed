@@ -936,10 +936,6 @@ const (
 	sfCurrval
 	sfSetval
 	sfLastval
-	// session-variable read (spec/design/session.md §6.1): sfCurrentSetting(text[, bool]) → text reads
-	// the named session variable from the session's variable map. STABLE; 42704 on an unset name unless
-	// the two-arg missing_ok is true (→ NULL).
-	sfCurrentSetting
 	// json/jsonb processing functions (B1, spec/design/json-sql-functions.md §2). The json* and
 	// jsonb* variants share a kernel; the only difference is the json overload parses the verbatim
 	// text first. All propagate a SQL NULL input.

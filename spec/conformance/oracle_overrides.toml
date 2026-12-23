@@ -13,6 +13,11 @@
 #           matches only that binding of the SQL, not every binding
 #   reason  why jed departs from PostgreSQL here
 
+# SQL settings (session.md §6.1). The jed-only resource/no_escape_hatch.test
+# asserts 42883 for both current_setting overloads and set_config. PostgreSQL
+# exposes these functions. Embedded hosts configure typed session bindings and
+# choose which functions to expose. The suite is excluded from oracle replay.
+
 [[override]]
 file = "types/typmod_typed_literal.test"
 sql = "SELECT numeric(10,2,3) '1.25'"

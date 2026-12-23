@@ -1797,7 +1797,7 @@ func sharedCoreFromEngineCoordinated(e *engine, coordinator *fileCoordinator) *s
 //
 // The methods that run SQL directly on a Database (Exec, Query, QueryRow, ExecuteScript, and the
 // Prepared variants) each use a new autocommit session that is discarded afterwards: committed
-// data persists, but session state such as variables, the time zone, or privileges does not
+// data persists, but session state such as bindings, the time zone, or privileges does not
 // carry over to the next call. Use [Database.Session] for a session whose state lasts, and
 // [Database.Begin] for a transaction. A Session is for one goroutine at a time; give each
 // goroutine its own.
@@ -2744,7 +2744,7 @@ func (db *Database) writeSession() *Session {
 	return &Session{core: db.core, engine: engine, access: accessReadWrite, gateHeld: true, baseVersion: base.txid, roleGen: db.core.writerGen(), planEpoch: db.core.planEpochNow()}
 }
 
-// Session returns a new session configured by opts. A session keeps its state (variables, time
+// Session returns a new session configured by opts. A session keeps its state (bindings, time
 // zone, privileges, limits, temporary tables, an open transaction) across calls, and sees the
 // data every other session of the Database commits. Outside an explicit transaction each
 // statement runs in its own transaction. A Session is for one goroutine at a time. Invalid
@@ -2785,7 +2785,7 @@ func (db *Database) sessionWithState(state sessionState) *Session {
 
 // --- Bare convenience methods (CLAUDE.md §2 / spec/design/session.md §2.4): each mints a FRESH
 // autocommit session, runs the statement, and discards it. Committed data persists through the shared
-// core; session-local state (an open block, session variables, currval, session-local temp tables)
+// core; session-local state (an open block, session bindings, currval, session-local temp tables)
 // does NOT carry to the next call — for durable connection state mint an explicit Session. ---
 
 // queryValues is the unexported raw (sql, []Value) -> *Rows seam the bare-handle ergonomic
@@ -2937,7 +2937,7 @@ const (
 )
 
 // Session is a connection-like handle to a [Database], created with [Database.Session]. It keeps
-// state across calls: session variables, the time zone, privileges, limits, temporary tables,
+// state across calls: session bindings, the time zone, privileges, limits, temporary tables,
 // and an open transaction. A Session is not safe for concurrent use; give each goroutine its own.
 // Close it when done.
 type Session struct {
@@ -3519,7 +3519,8 @@ func (s *Session) Close() error {
 	} else {
 		s.finishBlock()
 	}
-	s.engine.releaseTempDomain() // session-local temp tables (and any scratch file) go with the session
+	s.engine.session.bindings = nil // open cursors have their own reference
+	s.engine.releaseTempDomain()    // session-local temp tables (and any scratch file) go with the session
 	return err
 }
 
@@ -3823,18 +3824,6 @@ func (s *Session) AllowDDL() bool { return s.engine.session.allowDDL }
 // SetAllowTempDDL.
 func (s *Session) SetAllowDDL(allow bool) { s.engine.session.allowDDL = allow }
 
-// SetVar sets the session variable name to value, as SQL's set_config does. name must contain a
-// dot, such as "app.user_id" (names are case-insensitive); any other name fails with SQLSTATE
-// 42704. SQL reads the value with current_setting.
-func (s *Session) SetVar(name, value string) error { return s.engine.session.SetVar(name, value) }
-
-// ResetVar unsets the session variable name. Unsetting a variable that is not set succeeds. A
-// name without a dot fails with SQLSTATE 42704.
-func (s *Session) ResetVar(name string) error { return s.engine.session.ResetVar(name) }
-
-// Var returns the value of the session variable name, and whether it is set.
-func (s *Session) Var(name string) (string, bool) { return s.engine.session.Var(name) }
-
 // SetTimeZone sets the session's time zone, which governs how timestamptz values are shown and
 // how local times convert. zone is "UTC", a fixed offset, or a zone loaded into the Environment;
 // an unrecognized zone fails with SQLSTATE 22023.
@@ -3876,9 +3865,6 @@ func (s *Session) setTempBuffersRaw(bytes int) { s.engine.session.tempBuffers = 
 // setMaxTempStorageBytesRaw — the per-session temp-table storage CEILING in bytes (0 ⇒ unlimited,
 // spec/design/temp-tables.md §7); an over-ceiling temp write aborts 54P03.
 func (s *Session) setMaxTempStorageBytesRaw(bytes int) { s.engine.session.maxTempStorageBytes = bytes }
-
-// ResetVars unsets every session variable, like PostgreSQL's RESET ALL.
-func (s *Session) ResetVars() { s.engine.session.ResetVars() }
 
 // UpgradeCollations adopts the Unicode version loaded into the Environment for every collation
 // whose stored version differs, rebuilding the keys and indexes that use it, and returns how many

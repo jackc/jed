@@ -121,9 +121,8 @@ func benchValue(v jed.Value) jed.Value {
 	return benchValueType.Value(body[:])
 }
 
-// benchEnvironment builds the Environment every handle opens under, carrying the bench host functions:
-// the same arithmetic as a single-row kernel (bench_mix_row), a batch kernel (bench_mix_batch) and a
-// lane kernel (bench_mix_lane), and returning the bench host type (bench_value_row, bench_value_batch).
+// benchEnvironment registers the same arithmetic as row, session, batch and lane kernels,
+// plus variants returning the bench host type.
 func benchEnvironment() (*jed.Environment, error) {
 	b := jed.NewEnvironmentBuilder()
 	if err := b.RegisterType(benchValueType); err != nil {
@@ -133,6 +132,20 @@ func benchEnvironment() (*jed.Environment, error) {
 		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 			return benchMix(args[0]), nil
 		}).WithVolatility(jed.VolatilityImmutable))
+	if err != nil {
+		return nil, err
+	}
+	multiplier := jed.NewSessionKeyWithInitializer(func() int64 { return 2654435761 })
+	err = b.RegisterFunction(jed.NewHostFunction("bench_mix_session", []string{"i32"}, "i64",
+		func(ctx *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			m, _, err := multiplier.Get(ctx)
+			if err != nil {
+				return jed.Value{}, err
+			}
+			var n int64
+			_ = args[0].Scan(&n)
+			return jed.IntValue(n * m % 1000003), nil
+		}).WithVolatility(jed.VolatilityStable))
 	if err != nil {
 		return nil, err
 	}

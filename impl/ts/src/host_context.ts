@@ -22,6 +22,7 @@ import type { HostPrepareCall } from "./host_prepare.ts";
 import { type HostCallInfo, type TypeInfo, UNKNOWN_TYPE_INFO } from "./host_typeinfo.ts";
 import type { HostTypeEntry } from "./host_type.ts";
 import type { StmtRng } from "./seam.ts";
+import { checkBindingValue, readBinding } from "./session_binding.ts";
 import { floorDivBig, offsetAtRef, type ZoneRef } from "./timezone.ts";
 import type { Value } from "./value.ts";
 import { payloadBytes } from "./memsize.ts";
@@ -197,7 +198,7 @@ export class HostContext {
   }
 
   // The session inputs the registration may read: none (an immutable function or aggregate), stable
-  // (the time zone, the input collation and the transaction clock) or volatile (the random source
+  // (session bindings, time zone, input collation and transaction clock) or volatile (the random source
   // too). An aggregate's context reaches the session only where its accumulator was bound to one.
   private level(): number {
     if (this.fn !== null) return readsFor(this.fn.volatility);
@@ -214,6 +215,10 @@ export class HostContext {
   }
   boundExec(): Engine | null {
     return this.exec;
+  }
+  // Reusable function frames and aggregate entries can outlive the invoking session.
+  releaseSession(): void {
+    this.exec = null;
   }
   boundRng(): StmtRng | null {
     return this.rng;
@@ -318,6 +323,31 @@ export class HostContext {
         `${this.who()} reads ${input}, which only a ${decl} registration may read`,
       ),
     );
+  }
+
+  // Called only by SessionKey.get. Check access before even testing for presence. A first
+  // initialization must happen on replay, never ahead of the row that needs the value.
+  [readBinding]<T>(id: symbol, initialize?: () => T): T | undefined {
+    if (this.prep !== null) this.fail(this.notInPrepare("read session bindings"));
+    if (this.input !== null) {
+      this.fail(engineError("feature_not_supported", `${this.who()} cannot read session bindings`));
+    }
+    this.needs(READS_STABLE, "session bindings");
+    const values = this.exec?.session.bindings;
+    if (!values) {
+      this.fail(engineError("feature_not_supported", `${this.who()} cannot read session bindings`));
+    }
+    const value = values.get(id) as T | undefined;
+    if (value !== undefined || !initialize) return value;
+    if (this.speculative) this.abandon();
+    try {
+      const initial = initialize();
+      checkBindingValue(initial);
+      values.set(id, initial);
+      return initial;
+    } catch (e) {
+      this.fail(e);
+    }
   }
 
   // timeZoneOffset is the session time zone's offset from UTC, in seconds east, at the instant

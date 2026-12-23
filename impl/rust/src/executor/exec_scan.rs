@@ -803,7 +803,7 @@ impl Engine {
     /// eval / the cost meter read: the cost ceilings + the **shared** lifetime gauge (`Rc` clone — so
     /// streaming cost still counts against `lifetime_max_cost`), the cancel poll (so mid-drain
     /// cancellation lands), the handle's environment (so `uuidv7()`/`now()` draw from the same
-    /// sources as the eager path), session vars, the time zone, and the
+    /// sources as the eager path), session bindings, the time zone, and the
     /// `currval`/`lastval` session state. The cursor evaluates its filter/projection against this
     /// owned engine, so the streaming `Rows` is self-contained (`'static`) and never borrows the live
     /// handle (so it survives `Database::query`'s transient session, streaming.md §5).
@@ -829,7 +829,7 @@ impl Engine {
         dst.cancel = src.cancel.clone();
         dst.work_mem = src.work_mem;
         dst.env = src.env.clone(); // the handle's environment — the same sources and host functions
-        dst.vars = src.vars.clone();
+        dst.bindings = src.bindings.clone();
         dst.time_zone = src.time_zone.clone();
         dst.session_seq = src.session_seq.clone(); // currval/lastval reads stay faithful
         dst.session_last_name = src.session_last_name.clone();

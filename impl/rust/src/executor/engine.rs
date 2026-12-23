@@ -81,7 +81,12 @@ impl Engine {
     /// one with an open READ WRITE block and publishes its working set back to the shared cell.
     /// The session runs over the snapshot's environment — the handle's (spec/design/environment.md).
     pub(crate) fn from_snapshot(snap: Snapshot) -> Self {
-        let env = snap.env.clone();
+        let session = SessionState::new(snap.env.clone());
+        Self::from_snapshot_with_session(snap, session)
+    }
+
+    /// The shared handle supplies a fully configured session, including host bindings.
+    pub(crate) fn from_snapshot_with_session(snap: Snapshot, session: SessionState) -> Self {
         Engine {
             committed: snap,
             path: None,
@@ -96,7 +101,7 @@ impl Engine {
             incr: None,
             paging: None,
             read_only: false,
-            session: SessionState::new(env),
+            session,
             temp_storage: None,
             open_streams: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             commit_stages_rows: false,

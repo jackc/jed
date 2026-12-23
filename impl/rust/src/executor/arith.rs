@@ -635,7 +635,6 @@ pub(crate) fn eval_float_func(func: ScalarFunc, x: f64, arg2: Option<&Value>) ->
         | ScalarFunc::Currval
         | ScalarFunc::Setval
         | ScalarFunc::Lastval
-        | ScalarFunc::CurrentSetting
         | ScalarFunc::JsonbTypeof
         | ScalarFunc::JsonTypeof
         | ScalarFunc::JsonbArrayLength
@@ -686,7 +685,7 @@ pub(crate) fn eval_float_func(func: ScalarFunc, x: f64, arg2: Option<&Value>) ->
         | ScalarFunc::LikeEscape
         | ScalarFunc::SimilarToEscape => {
             unreachable!(
-                "abs/round/make_interval/uuid_*/now/clock_timestamp/sequence/current_setting/json/string fns are handled before eval_float_func"
+                "abs/round/make_interval/uuid_*/now/clock_timestamp/sequence/json/string fns are handled before eval_float_func"
             )
         }
     };

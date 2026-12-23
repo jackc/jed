@@ -237,7 +237,7 @@ fails. The block's KDF identifier allows a later KDF without a format break; the
 built-in KDF today.
 
 **Credential input.** The credential is an argument of `create`/`open`/`attach`, never a
-setting, so it cannot reach `current_setting()`, `SHOW`, EXPLAIN or an error message. Rules, each
+session binding. It cannot reach SQL, EXPLAIN or an error message. Rules, each
 fail-closed:
 
 | Case | Result |

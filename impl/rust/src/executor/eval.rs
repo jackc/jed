@@ -3020,31 +3020,6 @@ impl RExpr {
                         Ok(Value::Int(env.exec.seq_setval(name, n, is_called)?))
                     }
                     ScalarFunc::Lastval => Ok(Value::Int(env.exec.seq_lastval()?)),
-                    // current_setting (spec/design/session.md §6.1): read the named session variable
-                    // from the session's variable map. The blanket NULL short-circuit above already
-                    // returned NULL for a NULL name / missing_ok argument, so both are non-NULL here.
-                    // An unset name is 42704 UNLESS the two-arg overload's missing_ok is true (→ NULL).
-                    ScalarFunc::CurrentSetting => {
-                        let name = match &vals[0] {
-                            Value::Text(s) => s,
-                            _ => unreachable!("resolver restricts current_setting's name to text"),
-                        };
-                        let missing_ok = match vals.get(1) {
-                            None => false,
-                            Some(Value::Bool(b)) => *b,
-                            Some(_) => unreachable!(
-                                "resolver restricts current_setting's missing_ok to boolean"
-                            ),
-                        };
-                        match env.exec.session.vars.get(&name.to_ascii_lowercase()) {
-                            Some(v) => Ok(Value::Text(v.clone())),
-                            None if missing_ok => Ok(Value::Null),
-                            None => Err(EngineError::new(
-                                SqlState::UndefinedObject,
-                                format!("unrecognized configuration parameter: {name}"),
-                            )),
-                        }
-                    }
                     // json/jsonb processing functions (B1). A jsonb arg is the node directly; a json
                     // arg is parsed from its verbatim text on demand (json.md §4), then dispatched to
                     // the same kernel.

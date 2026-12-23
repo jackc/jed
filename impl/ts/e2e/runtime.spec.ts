@@ -84,6 +84,6 @@ for (const path of [undefined, "host-controls.jed"]) {
       (name) => window.jedRuntime.hostControlsScenario(name),
       path,
     );
-    expect(result).toEqual({ limit: "54P06", grew: true, reset: true });
+    expect(result).toEqual({ limit: "54P06", grew: true });
   });
 }

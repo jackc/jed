@@ -66,6 +66,7 @@ import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 import { crc32Ieee } from "./format.ts";
 import { DEFAULT_COMPONENT } from "./component_order.ts";
 import { engineError } from "./errors.ts";
+import { type SessionBinding, SessionKey } from "./session_binding.ts";
 import {
   type ClockSource,
   osRandomSource,
@@ -76,7 +77,9 @@ import {
 import { foldZoneName, type TimeZoneInfo, timeZoneBundleZones, type Zone } from "./timezone.ts";
 
 // The contents an Environment is built from. Internal: build() hands the builder's copies over.
+type BindingDecoder = (data: unknown) => SessionBinding;
 type Contents = {
+  bindingDecoders: Map<string, BindingDecoder>;
   collations: Map<string, Collation>;
   property: PropertyTable | undefined;
   zones: Map<string, Zone>;
@@ -179,6 +182,7 @@ function defaultBuiltins(): readonly HostTypeEntry[] {
 
 function emptyContents(): Contents {
   return {
+    bindingDecoders: new Map(),
     collations: new Map(),
     property: undefined,
     zones: new Map(),
@@ -209,6 +213,7 @@ function compareNames(a: string, b: string): number {
 // Environment()` (or Environment.empty()) is the default; Environment.builder() starts a new one and
 // env.toBuilder() derives one from env.
 export class Environment {
+  private readonly bindingDecoders: ReadonlyMap<string, BindingDecoder>;
   private readonly collationSet: ReadonlyMap<string, Collation>;
   private readonly propertyTable: PropertyTable | undefined;
   private readonly zoneSet: ReadonlyMap<string, Zone>;
@@ -231,6 +236,7 @@ export class Environment {
   // for the empty default.
   constructor(contents?: Contents) {
     const c = contents ?? emptyContents();
+    this.bindingDecoders = c.bindingDecoders;
     this.builtins = c.hosts.builtins ?? defaultBuiltins();
     this.reserved = c.hosts.reserved ?? builtinTier();
     this.collationSet = c.collations;
@@ -289,6 +295,7 @@ export class Environment {
       hs?.kernels ?? [],
     );
     return new EnvironmentBuilder({
+      bindingDecoders: new Map(this.bindingDecoders),
       collations: new Map(this.collationSet),
       property: this.propertyTable,
       zones: new Map(this.zoneSet),
@@ -376,6 +383,31 @@ export class Environment {
   // zones returns every loaded zone (aliases included), ascending by name.
   zones(): Zone[] {
     return [...this.zoneSet.values()].sort((a, b) => compareNames(a.name, b.name));
+  }
+
+  // Translate plain worker inputs to local keys exactly once, before opening a session.
+  decodeSessionBindings(input: unknown): SessionBinding[] {
+    if (!Array.isArray(input)) {
+      throw engineError("invalid_parameter_value", "expected an array of session bindings");
+    }
+    const seen = new Set<string>();
+    const result: SessionBinding[] = [];
+    for (const item of input) {
+      if (typeof item?.id !== "string" || !Object.hasOwn(item, "data")) {
+        throw engineError("invalid_parameter_value", "invalid session binding");
+      }
+      const decode = this.bindingDecoders.get(item.id);
+      if (!decode) throw engineError("invalid_parameter_value", "unknown session binding");
+      if (seen.has(item.id))
+        throw engineError("invalid_parameter_value", "duplicate session binding");
+      seen.add(item.id);
+      try {
+        result.push(decode(item.data));
+      } catch {
+        throw engineError("invalid_parameter_value", "invalid session binding data");
+      }
+    }
+    return result;
   }
 
   // hostFunctions is the frozen host-function set, or null when none is registered.
@@ -484,6 +516,27 @@ export class EnvironmentBuilder {
     for (const z of timeZoneBundleZones(data)) {
       if (!this.contents.zones.has(z.name)) this.contents.zones.set(z.name, z);
     }
+    return this;
+  }
+
+  /** Associate a worker transport identifier with a local key. Throw from decode to reject input. */
+  registerSessionBinding<T>(
+    id: string,
+    key: SessionKey<T>,
+    decode: (data: unknown) => NoInfer<T>,
+  ): this {
+    if (
+      typeof id !== "string" ||
+      !id ||
+      !(key instanceof SessionKey) ||
+      typeof decode !== "function"
+    ) {
+      throw engineError("invalid_parameter_value", "invalid session binding registration");
+    }
+    if (this.contents.bindingDecoders.has(id)) {
+      throw engineError("invalid_parameter_value", "duplicate session binding");
+    }
+    this.contents.bindingDecoders.set(id, (data) => key.bind(decode(data)));
     return this;
   }
 
@@ -681,6 +734,7 @@ export class EnvironmentBuilder {
     const c = this.contents;
     const frozen = freezeHosts(c.functions, c.aggregates, c.hosts, c.kernels);
     return new Environment({
+      bindingDecoders: new Map(c.bindingDecoders),
       collations: new Map(c.collations),
       property: c.property,
       zones: new Map(c.zones),

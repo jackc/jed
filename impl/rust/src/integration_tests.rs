@@ -265,6 +265,8 @@ mod sequence;
 mod serialize;
 #[path = "../tests/session.rs"]
 mod session;
+#[path = "../tests/session_bindings.rs"]
+mod session_bindings;
 #[path = "../tests/shared.rs"]
 mod shared;
 #[path = "../tests/spec_constants.rs"]
@@ -299,8 +301,6 @@ mod unnest;
 mod update;
 #[path = "../tests/values_body.rs"]
 mod values_body;
-#[path = "../tests/variables.rs"]
-mod variables;
 #[path = "../tests/varwidth_lanes.rs"]
 mod varwidth_lanes;
 #[path = "../tests/views.rs"]

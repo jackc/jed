@@ -12,7 +12,7 @@
 // covering the folding rules — and lower(icase), mod(ord64, ord64) and twice(text): overloads of
 // names dedicated resolvers own and a collatable host result (builtin-registration.md §3.8, §3.3
 // item 8) — declared planner facts on ord_value and flag_value (builtin-registration.md §3.3
-// item 1) — seven functions over the kernel context, non-strict registration and size-scaled
+// item 1) — nine functions over the kernel context, non-strict registration and size-scaled
 // cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — fourteen
 // functions naming engine kernels instead of callbacks, four of them bound to operators
 // (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — seven aggregates naming
@@ -31,6 +31,7 @@ import type { EnvironmentBuilder } from "../environment.ts";
 import { EngineError } from "../errors.ts";
 import type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "../extension.ts";
 import type { HostContext } from "../host_context.ts";
+import { SessionKey } from "../session_binding.ts";
 import type { HostColumn, HostRows, HostSetKernel } from "../host_srf.ts";
 import type { HostWindow, HostWindowKernel } from "../host_window.ts";
 import {
@@ -851,6 +852,7 @@ const zoneOffsets: HostBatchKernel = (ctx, args, out) => {
 // sites (extensibility.md §4.2.1) see a NULL lane row, a speculative charge, a speculative zone read,
 // a speculative gating failure and a prefetched size charge.
 function contextFunctions(): ContextFn[] {
+  const counter = new SessionKey(() => ({ count: 0n }));
   return [
     // ord_or_zero(ord64) → ord64: its argument, or #0 for NULL — CALLED ON NULL INPUT, a lane kernel
     // reading the lane's NULL mask.
@@ -948,6 +950,24 @@ function contextFunctions(): ContextFn[] {
           out.push(intValue(BigInt(v.kind === "text" ? UTF8_ENCODER.encode(v.text).length : 0)));
         }
       },
+    },
+    {
+      name: "ctx_session_count",
+      args: [],
+      result: "i64",
+      volatility: "volatile",
+      strict: true,
+      sizeCost: 0n,
+      kernel: (ctx) => intValue(++counter.get(ctx)!.count),
+    },
+    {
+      name: "ctx_session_immutable",
+      args: [],
+      result: "i64",
+      volatility: "immutable",
+      strict: true,
+      sizeCost: 0n,
+      kernel: (ctx) => intValue(counter.get(ctx)!.count),
     },
   ];
 }
@@ -1334,7 +1354,7 @@ function componentOf(name: string, args: string[]): string {
 // `ord64 + i64`,
 // `ord64 <-> ord64`, `ord64 ^ ord64`,
 // `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions, the six
-// aggregates, the seven context functions, the thirteen engine-kernel functions, the seven
+// aggregates, the nine context functions, the thirteen engine-kernel functions, the seven
 // engine-kernel aggregates, the four operators, the thirteen generic-signature functions (signatureFunctions), the nine call-notation
 // functions (notationFunctions), the five typed functions (typedFunctions) and the eight named
 // kernels (kernels) to b, then the prefix operators, aggregate extras, set functions and set

@@ -12,7 +12,7 @@
 // (extensibility.md §4.2.3) covering the folding rules — and lower(icase), mod(ord64, ord64) and
 // twice(text): overloads of names dedicated resolvers own and a collatable host result
 // (builtin-registration.md §3.8, §3.3 item 8) — declared planner facts on ord_value and
-// flag_value (builtin-registration.md §3.3 item 1) — and seven functions over the kernel context,
+// flag_value (builtin-registration.md §3.3 item 1) — and nine functions over the kernel context,
 // non-strict registration and size-scaled cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3;
 // extensibility.md §4.2.4) — and twelve functions naming engine kernels instead of callbacks, four of
 // them bound to operators (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — and
@@ -841,6 +841,7 @@ type contextFunction struct {
 // prefetch sites (extensibility.md §4.2.1) see a NULL lane row, a speculative charge, a speculative
 // zone read, a speculative gating failure and a prefetched size charge.
 func contextFunctions() []contextFunction {
+	counter := jed.NewSessionKeyWithInitializer(func() *int64 { return new(int64) })
 	return []contextFunction{
 		// ord_or_zero(ord64) → ord64: its argument, or #0 for NULL — CALLED ON NULL INPUT, a lane
 		// kernel reading the lane's Nulls.
@@ -921,6 +922,24 @@ func contextFunctions() []contextFunction {
 					out = append(out, jed.IntValue(int64(len(v.String()))))
 				}
 				return out, nil
+			},
+		},
+		{
+			name: "ctx_session_count", result: "i64", volatility: jed.VolatilityVolatile, strict: true,
+			row: func(ctx *jed.HostContext, _ []jed.Value) (jed.Value, error) {
+				n, _, err := counter.Get(ctx)
+				if err != nil {
+					return jed.Value{}, err
+				}
+				*n++
+				return jed.IntValue(*n), nil
+			},
+		},
+		{
+			name: "ctx_session_immutable", result: "i64", volatility: jed.VolatilityImmutable, strict: true,
+			row: func(ctx *jed.HostContext, _ []jed.Value) (jed.Value, error) {
+				_, _, err := counter.Get(ctx)
+				return jed.IntValue(0), err
 			},
 		},
 	}

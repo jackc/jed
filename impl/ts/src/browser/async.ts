@@ -31,7 +31,7 @@ export type {
   IntegritySkipReasonName,
 } from "../integrity.ts";
 import type { Argon2Params, Credential } from "../crypto.ts";
-export type { SessionOptions } from "../snapshot.ts";
+export type { SessionBinding, SessionOptions } from "../async/client.ts";
 export { PrivilegeSet } from "../privileges.ts";
 export { splitStatements } from "../split.ts";
 export { DEFAULT_FLUSH_INTERVAL_MS } from "../idle_flush.ts";

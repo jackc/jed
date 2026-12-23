@@ -144,9 +144,6 @@ statement error 42P17
 CREATE INDEX rejected ON events (account) WHERE CURRENT_DATE IS NULL
 
 statement error 42P17
-CREATE INDEX rejected ON events (account) WHERE current_setting('app.zone',true) IS NULL
-
-statement error 42P17
 CREATE INDEX rejected ON events (account) WHERE uuidv4() IS NULL
 
 statement error 42P17

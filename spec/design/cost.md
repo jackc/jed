@@ -2387,6 +2387,9 @@ It is now built:
   `0` (the default) ⇒ **unlimited**, a positive value ⇒ the ceiling. Each statement's `Meter`
   is constructed with that limit. It is a handle setting, not stored in the file — the host
   configures the budget for whatever handle serves untrusted queries.
+- **Host session bindings.** A [key lookup](session.md#61-typed-host-session-bindings) is
+  covered by the function's declared cost. A speculative call must defer first initialization
+  until execution. Host code owns any additional work and storage, as for other callback inputs.
 - **Deterministic abort via `guard()`.** `charge` stays a pure accrual chokepoint (so the
   `# cost:` accrual contract is **byte-unchanged**); a separate `Meter::guard()` does the
   comparison and **aborts when accrued cost has reached the ceiling** (`accrued >= limit`,

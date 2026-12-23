@@ -870,8 +870,6 @@ test("storage controls address attachments and reject malformed worker requests"
       ["setMaxStorageBytes", { name: "main", bytes: 1 }, undefined],
       ["storageBytes", { name: 1 }, undefined],
       ["storageBytes", { name: "main" }, session],
-      ["resetVar", { name: 1 }, session],
-      ["resetVar", { name: "app.x" }, undefined],
     ] as const) {
       await assert.rejects(
         connection.call(op, args, sid),

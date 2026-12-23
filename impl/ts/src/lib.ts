@@ -1073,11 +1073,6 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // total reaches it; sibling to resource.cost_limit's per-statement 54P01. The sticky
   // # lifetime_max_cost: directive sets the budget for the rest of the file (session.md §5.4).
   "session.lifetime_cost",
-  // Session variables — PostgreSQL's GUC model scoped to the session: a string→string map the host
-  // sets (setVar/resetVar/var) and SQL reads with current_setting('name'[, missing_ok]). Custom
-  // (dotted) names only; an unset name is 42704 unless missing_ok. The # set: directive configures
-  // the session for the next record (session.md §6.1).
-  "session.variables",
   // Phase 5 — explicit transactions: BEGIN/COMMIT/ROLLBACK, READ ONLY/READ WRITE access modes,
   // failed-block poisoning (spec/design/transactions.md §4, grammar.md §27).
   "txn.explicit",
@@ -1465,6 +1460,7 @@ export type { TimeZoneInfo } from "./timezone.ts";
 // part of the public embedding surface. The public seam is `query -> Rows` (a non-query statement is a
 // Rows with no output columns, carrying the command tag); `run`/`execute` return `RunResult`. Outcome
 // stays exported from executor.ts for the core's own use + the test-facing tooling.ts re-export.
+export { SessionKey, type SessionBinding } from "./session_binding.ts";
 export type { CollationInfo, SessionOptions, TxStatus } from "./executor.ts";
 export { intValue, nullValue, render } from "./value.ts";
 export type { ThreeValued, Value } from "./value.ts";

@@ -5,7 +5,7 @@
 > identity** (the file / committed state) and the **configured handle** (cost ceilings, the
 > entropy/clock seam, read-only, …) — and makes the second a first-class concept that also
 > carries the *new* host controls — a GRANT/REVOKE-style per-table (and per-function) privilege
-> model, a per-session lifetime cost budget, session variables, a session time zone, and an
+> model, a per-session lifetime cost budget, session bindings, a session time zone, and an
 > `execute_script` convenience — over an explicit transaction state machine. It also specs a
 > **library-level** multi-statement splitter (`split_statements`) that depends on neither `Session`
 > nor `Database` and feeds the single-statement path. [api.md](api.md) owns the bare
@@ -32,29 +32,25 @@ identity from the session context.**
   **physical read-only-file** flag ([api.md §2.1](api.md), OS-enforced, `25006` — distinct from
   session *authorization*, §5.1).
 - **`Session`** is the configured, stateful context opened *over* a `Database`. It carries the
-  capability envelope, the cost meters, the entropy/clock seam, session variables, and the time
+  capability envelope, the cost meters, the entropy/clock seam, session bindings, and the time
   zone; statements run on a session (autocommit) or on a `Transaction` opened from one.
 
 Session-scoped state already exists implicitly — `currval`/`lastval` raise `55000` "before
 `nextval` … in this session" ([sequences.md §6](sequences.md)). The session is simply the
 explicit home that state always lacked.
 
-**Why "session," not "connection."** Every new control here is, in PostgreSQL, *session
-state*: the time zone is the `TimeZone` GUC, session variables are user GUCs (`SET` /
-`current_setting`), read-only is `default_transaction_read_only`, the cost budgets are
-`statement_timeout`-style session limits. Since jed's north star is PostgreSQL's behavior
-(CLAUDE.md §1), naming this `Session` lets the SQL surface be PG-faithful (`SET` / `SHOW` /
-`current_setting()` / `SET TIME ZONE`) rather than inventing parallel vocabulary. jed is
-embedded with no wire connection to establish, so "connection" would be less honest.
+An embedded application can share one database among callers. It gives each caller a session
+with its own limits, privileges, time zone and optional extension bindings. Only the host sets
+these inputs. Sharing a database requires no shared caller identity or SQL configuration interface.
 
 **Update — the persistent default session was removed.** An earlier revision had a bare `Database`
 own **one long-lived default session** (the "back-compat bridge" the narrative below describes).
 That persistent session is **gone.** `Database` is now simply the shared core, and its bare
 convenience methods (`execute`/`query`/`execute_script`/`view`/`update`) **mint a fresh session per
 call** and discard it — committed data persists through the core, but no session-local state (an
-open `BEGIN` block, session variables, `currval`, session-local temp tables) carries across calls.
+open `BEGIN` block, session bindings, `currval`, session-local temp tables) carries across calls.
 Durable per-connection state, and the connection-style setters/transaction calls
-(`set_var`/`set_max_cost`/`grant`/`begin`/`commit`/`rollback`/…), live **only on an explicit
+(`set_max_cost`/`grant`/`begin`/`commit`/`rollback`/…), live **only on an explicit
 `Session`** minted with `db.session(opts)` / `read_session()` / `write_session()`. In Rust this also
 let `Database` absorb the old `Send + Sync` `SharedCore` (it is now `Send + Sync + Clone` itself; the
 separate `SharedCore` type and `db.core()` are gone). The sections below are kept for the design
@@ -68,7 +64,7 @@ Database ─ the shared core: committed storage (Snapshot, txid) + the session m
   │  db.execute / query / execute_script / view / update  (each mints a FRESH session, runs, drops)
   │  db.session(opts) / read_session() / write_session() ─▶ Session(s)
   ▼
-Session ─ stateful: txn status · vars · time zone · cost meters · currval · privileges
+Session ─ stateful: txn status · bindings · time zone · cost meters · currval · privileges
       begin / view / update  +  SQL BEGIN / COMMIT / ROLLBACK  ─▶  Idle ⇄ Open ⇄ Failed
 ```
 
@@ -77,11 +73,11 @@ Session ─ stateful: txn status · vars · time zone · cost meters · currval 
 `Database` is the shared core and owns **no** persistent session. The bare convenience methods —
 `db.execute`, `db.query`, `db.view`/`update`, `db.execute_script` (§4) — each **mint a fresh
 autocommit session, run on it, and drop it**. So they are *not* stateful across calls: an open
-`BEGIN` block, session variables, the time zone, the cost meters, and `currval` do **not** carry
+`BEGIN` block, session bindings, the time zone, the cost meters, and `currval` do **not** carry
 from one bare call to the next (committed data does — it lives on the core). For a stateful,
 connection-style handle, `db.session(opts) -> Session` mints an **independent** session with its own
 state and envelope (`opts` is the `SessionOptions` of §3; an absent field takes its default); the
-connection-style setters (`set_var`/`set_max_cost`/`grant`/…) and the cross-call `begin`/`commit`/
+connection-style setters (`set_max_cost`/`grant`/…) and the cross-call `begin`/`commit`/
 `rollback` block live **only** there.
 
 State ownership splits cleanly — the load-bearing rule:
@@ -89,12 +85,11 @@ State ownership splits cleanly — the load-bearing rule:
 - **Committed data state** — the `Snapshot` and `txid` — lives on **`Database`**, shared by every
   session and surviving all of them. An autocommit statement on *any* session publishes here, so a
   `CREATE TABLE` on one session is visible to the next ([api.md §6](api.md) committed-snapshot reads).
-- **Session state** — the transaction status (§2.2), session variables, time zone, and the
-  per-statement/lifetime cost meters — lives on **`Session`**, private to it, gone when it closes.
-  Session *settings* do **not** roll back with a transaction (PG `SET SESSION`; `SET LOCAL` is a
-  deferred exception, §10). (Sequence `currval`/counter semantics are [sequences.md](sequences.md)'s
-  — the counter is *transactional* and rolls back, a documented PG divergence; the "have I called
-  `nextval` this session" state that raises `55000` is session-local.)
+- **Session state** includes the transaction status (§2.2), host bindings, time zone, and
+  per-statement and lifetime cost meters. Session settings and host bindings survive rollback
+  (§6). Closing a session releases its reference to the bindings. Open streaming cursors
+  retain theirs. [Sequence counters](sequences.md) roll back, a documented PG divergence.
+  Whether the session has called `nextval` (the `55000` check) is session-local.
 
 The default session is stateful, so a host that drives it across calls drives it from **one**
 caller at a time (it carries an open `BEGIN` block, the time zone, the cost meters). For **genuine
@@ -264,7 +259,7 @@ because they have different conformance contracts**:
 | `work_mem` | A — envelope | 256 MiB | *when* an operator spills (never results) | invariant (spill.md §6) |
 | `max_scalar_bytes` | A — envelope | 64 MiB | cumulative scalar allocation per statement (`54P04`) | `# max_scalar_bytes:` |
 | `max_query_memory_bytes` | A — envelope | `0` (unlimited) | live row-buffer and operator-state memory per statement (`54P05`, memory.md) | `# max_query_memory_bytes:` |
-| session variables | B — semantic | empty | `current_setting()` / `SHOW` results | `# set:` |
+| host bindings | B — semantic | none | host kernels (§6.1) | layouts test extension |
 | `time_zone` | B — semantic | `UTC` | `timestamptz`↔`date`/`text` casts, `AT TIME ZONE` | `# timezone:` |
 | random / clock source | B — semantic | OS draws | generator values (entropy.md) | `# seed:` / `# clock:` (existing) |
 
@@ -589,51 +584,61 @@ is per-statement). Capability: `session.lifetime_cost`.
 
 ## 6. Semantic settings (bucket B) — the fourth host seam
 
-Bucket-B settings feed query *results*, so they join the determinism contract (CLAUDE.md §10):
-their values must be byte-identical across cores and may **never** be read from the host OS
-environment — reading the host locale/zone would be a determinism leak, the
-[types.md §11](types.md) ICU-collation cautionary tale. The session thus becomes the engine's
-**fourth host-supplied seam**, alongside storage ([storage.md](storage.md)), cost ([cost.md](cost.md)),
-and entropy/clock ([entropy.md](entropy.md), [determinism.md §5](determinism.md)).
+Semantic settings can affect query results. Built-in behavior must be byte-identical across
+cores given the same inputs (CLAUDE.md §8). jed never reads the OS locale or time zone.
+Host bindings hold native values. For a cross-core extension the host supplies equivalent
+inputs and behavior in each language under [extensibility.md §2](extensibility.md).
 
 **A distinction from the clock/entropy seam.** The clock/entropy seam's *production* default
 reads the nondeterministic OS (so it earns determinism-ledger entries — `now-clock`,
 `uuidv4-entropy`). The session-settings seam's default is a **fixed deterministic value** (`UTC`,
-the empty variable map), so it needs **no** exception-ledger entry: it is the seam discipline
+no host bindings), so it needs **no** exception-ledger entry: it is the seam discipline
 (host supplies it, injected for tests) *without* the nondeterminism. A host that points the time
 zone at the OS zone owns that determinism consequence (the host-extension boundary, CLAUDE.md §13).
 
-### 6.1 Session variables
+### 6.1 Typed host session bindings
 
-✅ **Landed (all 3 cores, §10 slice 5).** PostgreSQL's GUC model, scoped to the session: a
-**string→string** map (PG GUCs are all text),
+An extension or the application creates an opaque **session key** for a native value type. Each key has
+its own identity, independent of the value type, component, function name and registration order.
+Kernels can share a key deliberately. An extension can keep its key private and expose just a
+helper that binds a validated value. The host supplies the resulting heterogeneous collection in
+the session options. Duplicate keys and invalid bindings fail with `22023` before the session is
+used. No key registration or global directory is needed in the core.
 
-- set via the host API (`session.set_var(name, value)` / `session.reset_var(name)`, read back with
-  `session.var(name) -> Option<String>`),
-- read in SQL via `current_setting('name'[, missing_ok])`.
+- The association of key to value is fixed at session creation. A read of an unbound key
+  reports absence, distinct from zero or a null payload. A key may instead supply a synchronous
+  initializer with no arguments. Its first permitted read in the session creates and retains the
+  value. An explicit binding always wins. Initialization runs once per session, including across
+  transactions and cursors. A speculative read that would initialize a value abandons prefetch
+  and waits for real evaluation. Initializers must return a value and may not reenter jed.
+- Each session, including a transient one, has its own store. Reusing options never shares lazy
+  state. The engine captures the supplied associations without deep copying host objects. Hosts
+  can deliberately share references. Host-owned mutable state follows the function's volatility
+  contract. A cache may affect the work done by a stable function only if its results, errors
+  and declared accounting stay the same. Observable mutations require volatile execution.
+- The executing session supplies the store. Prepared plans never retain it. A streaming cursor
+  keeps the same store alive even if the session handle is released. Rollback has no effect on
+  bindings or initialized state. Nothing is serialized in the database, catalog or query plan.
+  The host owns the storage and lifetime of any external resources its values reference.
+- Only execution callbacks that can read stable session inputs may look up a key, under the
+  existing [context checks in §4.2.4](extensibility.md).
+  An immutable registration fails with `38004` even for a missing key. Prepare hooks and type
+  input callbacks reject the operation with `0A000`. Ordinary lookup is covered by the host
+  call's cost, like input collation. The extension owns its additional work (§2 of that design).
+- [TypeScript workers](ts-runtime.md#10-implemented-async-host-contract) receive plain data with
+  extension-defined transport identifiers. Worker-local decoders turn them into typed bindings
+  before a session opens. Unknown, duplicate or invalid bindings fail. The identifiers have no
+  meaning to SQL or to the other cores.
 
-Custom variables must be **namespaced** (contain a `.`, e.g. `myapp.tenant`) like PG, to stay
-lexically disjoint from built-in settings. In v1 there is **no built-in reachable through this map**
-(the `time_zone` built-in is its own slice, §6.2), so **only dotted names are settable** — `set_var`
-/ `reset_var` of a non-dotted name is **`42704`** (the unknown-built-in case, PG's `SET bogus = …`).
-`current_setting` on a name that is not set is **`42704`** (unrecognized configuration parameter)
-unless the two-arg overload passes `missing_ok = true`, which returns **NULL**; `current_setting(NULL)`
-is NULL (the function is **STABLE** and null-propagating). The host getter `var` never errors — an
-unset name reads as `None`. Variables are **session state, not snapshot state**, so they do **not**
-roll back with a transaction (PG `SET SESSION`; `SET LOCAL` is a deferred exception). Values affect
-results (`current_setting` returns them), so the corpus pins them with a **`# set: name=value, …`**
-directive (a stock-runner-ignored comment bound to the next record and reset after — like
-`# seed:`/`# clock:`). Capability: `session.variables`.
-
-**v1 scope (narrow hard, relax later):** the host-API get/set + the `current_setting()` SQL read.
-The full SQL `SET`/`RESET`/`SHOW` grammar, `set_config()`, the `time_zone` built-in (§6.2, a separate
-slice), and **`SET LOCAL`** transaction-scoped variables (which *do* roll back with their transaction)
-are follow-ons (§10/§11).
+jed omits PostgreSQL's custom session settings. An embedded host can expose exactly the operations
+it wants through ordinary functions with typed results. There is no built-in `current_setting`,
+`set_config`, SQL enumeration or mutation of bindings. SQL privileges govern calls to exposed
+functions. Trusted callbacks need no additional grant to use a key. Time zone, privileges and
+resource limits keep their own APIs.
 
 ### 6.2 Session time zone
 
-The time zone is the one **built-in** session variable, `TimeZone`, defaulting to **`UTC`**. The
-default is deliberately UTC, **not the host's local zone** — a fixed deterministic value (§6 above).
+The session time zone defaults to **`UTC`** on every host.
 
 **Implemented** with the tz conversion slice ([timezones.md §9](timezones.md)): the slot is the zone a
 `timestamptz` is **decomposed in** by `date_trunc` / `EXTRACT` / the cross-family datetime casts, and
@@ -663,7 +668,8 @@ The session adds one code and reuses the rest:
 | `25006` | a write against a physically read-only file / `READ ONLY` transaction (§5.1, existing) |
 | `25P03 idle_in_transaction_session_timeout` | an open transaction sat idle past `idle_in_transaction_timeout` (§2.2) — existing PG code, deferred enforcement |
 | `54000` | a statement (or a script's statement) exceeded `max_sql_length` (§4, existing) |
-| `42704` | `current_setting` on an unknown setting without `missing_ok` (§6.1, existing) |
+| `22023` | duplicate or invalid host session binding (§6.1) |
+| `38004` / `0A000` | an immutable function / a prepare hook or type input reads a session binding (§6.1) |
 
 `54P02` is registered in [../errors/registry.toml](../errors/registry.toml) when the lifetime-cost
 slice lands, modeled on `54P01` (a documented `P`-subclass divergence — PG has no execution-cost
@@ -685,8 +691,10 @@ Extends the [api.md §6](api.md) table; same shape across cores, idiomatic spell
 | default privileges | `SessionOptions { default_privileges }` | `SessionOptions{ DefaultPrivileges }` | `{ defaultPrivileges }` |
 | grant / revoke | `session.grant(privs, on)` / `session.revoke(privs, on)` | `session.Grant` / `session.Revoke` | `session.grant` / `session.revoke` |
 | allow DDL | `SessionOptions { allow_ddl }` | `SessionOptions{ AllowDDL }` | `{ allowDdl }` |
-| set variable | `session.set_var(name, val)` / `reset_var` | `session.SetVar` / `ResetVar` | `session.setVar` / `resetVar` |
-| read variable | `session.var(name) -> Option<String>` | `session.Var(name) (string, bool)` | `session.var(name): string \| undefined` |
+| create a key | `SessionKey::<T>::new()` | `jed.NewSessionKey[T]()` | `new SessionKey<T>()` |
+| lazy key | `SessionKey::with_initializer(init)` | `jed.NewSessionKeyWithInitializer(init)` | `new SessionKey(init)` |
+| session options | `bindings: SessionBindings::new([key.bind(v)])?` | `Bindings: []jed.SessionBinding{key.Bind(v)}` | worker client `bindings: [{id, data}]`, local `bindings: [key.bind(v)]` |
+| kernel read | `key.get(ctx) -> Result<Option<Arc<T>>>` | `key.Get(ctx) (T, bool, error)` | `key.get(ctx): T \| undefined` |
 | time zone | `SessionOptions { time_zone }` / `session.set_time_zone(z)` | `SessionOptions{ TimeZone }` / `SetTimeZone` | `{ timeZone }` / `setTimeZone` |
 
 The settings already on the handle today — `max_cost`, `max_sql_length`, `work_mem`, the
@@ -708,14 +716,11 @@ no-reference-implementation net (CLAUDE.md §2):
   The lifetime budget specifically is pinned by an ordered multi-statement schedule (the
   concurrency-suite style — [conformance.md](conformance.md)), since it is cumulative across
   statements and the single-record `# cost:` directive cannot express it.
-- **Semantic settings are deterministic given the seam** — `# set:` / `# timezone:` inject fixed
-  values, so a record that depends on a session variable or the zone is byte-identical across
-  cores; defaults (`UTC`, empty map) are fixed, so an undecorated record is unaffected.
-
-These are **per-impl API surface for the *mechanism*** (the `Session` object is not in the shared
-corpus — [api.md §1](api.md)) but **shared-corpus for the *observable SQL behavior*** (the errors
-and the `current_setting`/zone-dependent results). That split mirrors how `max_cost` is a per-impl
-setter but `54P01` is a corpus-asserted outcome.
+- The session time zone defaults to UTC. The corpus injects a zone using `# timezone:` when needed.
+  The `layouts` extension exercises lazy initialization, rollback and volatility in
+  `types/host_context_jed.test` and `session/host_bindings_jed.test`. Host API tests cover key
+  identity, duplicate rejection, binding options and sharing a prepared statement across sessions.
+  As for other host inputs, the host owns reproducibility of its values and initializer behavior.
 
 ## 10. Slicing / delivery
 
@@ -770,20 +775,8 @@ Not one slice — a sequence of vertical slices (CLAUDE.md §10), each independe
    (`suites/session/lifetime_cost.test`); the gauge / setters / no-rollback / partial-cost host-API
    surface is per-core unit tested. Capability `session.lifetime_cost`; registers `54P02`. No on-disk
    format change (the cumulative is session state, never persisted).
-5. **Session variables** (§6.1, v1 scope) — ✅ **landed (all 3 cores).** The session holds a
-   `string→string` map; the host sets it (`set_var`/`reset_var`, read back with `var`) and SQL reads
-   it with the new **`current_setting('name'[, missing_ok])`** built-in (two overloads, STABLE,
-   null-propagating — added to the function catalog and codegenned like every operator). Only dotted
-   (namespaced) custom names are settable in v1 — a non-dotted name is `42704` (the unknown-built-in
-   case, the `time_zone` built-in being slice 6); `current_setting` on an unset name is `42704` unless
-   `missing_ok` is true (→ NULL). The map is **session state, not snapshot state** (it does not roll
-   back with a transaction) and survives the additional-session swap (it is part of `Session`, like
-   the privilege envelope). The SQL-observable `current_setting` behavior is **cross-core
-   corpus-tested** via a per-record `# set: name=value, …` directive (`suites/session/variables.test`,
-   jed-specific so not oracle-checked); the host-API surface (`set_var`/`reset_var`/`var`, the
-   `42704`-on-non-dotted, additional-session isolation, the no-rollback) is **per-core unit tested**.
-   Reuses `42704` (no new error code); no on-disk format change (session state, never persisted). No
-   grammar change (the SQL `SET`/`SHOW` surface is a §11 follow-on). Capability `session.variables`.
+5. **Typed host bindings** (§6.1) replace the text map. The SQL surface is limited to the
+   functions the host exposes. The existing `host.kernel_context` capability covers reads.
 6. **Session time zone slot** (§6.2) — the `time_zone` built-in (default `UTC`; `UTC` + fixed offsets
    + **named loaded zones**, `22023` otherwise), the `# timezone:` directive. Capability
    `session.timezone`. The consumers (`date_trunc` / `EXTRACT` / cross-family casts) landed with the tz
@@ -809,7 +802,7 @@ Not one slice — a sequence of vertical slices (CLAUDE.md §10), each independe
      now owning its own `Engine`). The `activate`/swap is **deleted**; `ReadHandle`/`WriteHandle` are
      **folded into `Session`**. Migrated the concurrency conformance driver (`read()/write()`→
      `read_session()/write_session()`, the read/write enum collapsed to one type), the stress harness,
-     and the `shared`/`session`/`privileges`/`execute_script`/`lifetime_cost`/`variables` per-core
+     and the `shared`/`session`/`privileges`/`execute_script`/`lifetime_cost`/`session_bindings` per-core
      tests. Corpus + results **byte-identical** (281×3); the threaded concurrency suites still pass
      under the Go/Rust race detector. No new capability flags, no on-disk format change.
      **Scope note (refines this plan):** the **`Database`-level default-session delegators**
@@ -844,7 +837,7 @@ Not one slice — a sequence of vertical slices (CLAUDE.md §10), each independe
      with this slice ([../../TODO.md](../../TODO.md)).
    - **7d — docs.** ✅ The website's host/embedding docs now teach the converged surface: the six
      `web/examples/*` topics (open-database, transactions, scripts, authorization, resource-limits,
-     session-variables) × {Rust, Go, TS} were rewritten to the `Database` handle and its delegators —
+     session-bindings) × {Rust, Go, TS} were rewritten to the `Database` handle and its delegators —
      `Database::create`/`open` (Rust), `jed.CreateDatabase`/`OpenDatabase` (Go),
      `createDatabase`/`openDatabase` (TS) — an in-memory database was then `create` with no path;
      it is now its own constructor, `create_memory` ([api.md §2.1.1](api.md)) — running SQL via `db.execute`/
@@ -854,9 +847,7 @@ Not one slice — a sequence of vertical slices (CLAUDE.md §10), each independe
      `web/src/routes/docs/api/*` prose was corrected to match (in-memory constructor names, the
      update/view-vs-begin split, the `Database` handle intro). Verified by `vite build` (Shiki) +
      the 42-test Playwright e2e (incl. the language-switcher and OPFS suites). The worker bridge keeps
-     the single-handle path via the delegators. (One surfaced gap, *not* fixed here as it is core
-     surface, not docs: the converged `Database`/`Session` handle does not re-export `reset_vars`
-     (clear-all) — only the internal `Engine` has it — so the docs document `reset_var` only.)
+     the single-handle path via the delegators.
 
    No new capability flags (the concurrency corpus suites and their results are unchanged). The
    simple/fast single-handle path stays cheap (an autocommit read is one snapshot pin; an autocommit
@@ -877,10 +868,6 @@ Not one slice — a sequence of vertical slices (CLAUDE.md §10), each independe
   statement in a multi-statement run loops `split_statements` (§4.1) and consumes each
   `session.query` cursor itself; nothing further is owed. (The cursor's own pull-streaming is the
   separate [spill.md](spill.md) / [api.md §4](api.md) work.)
-- **`SET LOCAL` / transaction-scoped variables** — variables that roll back at transaction end
-  (PG `SET LOCAL`); v1 variables are session-scoped only (§6.1).
-- **Full SQL `SET`/`RESET`/`SHOW` grammar + `set_config()`** — v1 exposes the host API + the
-  `time_zone` built-in; the general SQL surface is a follow-on (§6.1).
 - **Named time zones + a tz database** — v1 accepts `UTC` and fixed offsets only (§6.2); named
   zones (`America/New_York`) need a tz database (a separate, large feature).
 - **Column-level privileges + a CREATE/ownership privilege** — PG has per-*column* `GRANT` and

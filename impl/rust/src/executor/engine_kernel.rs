@@ -526,14 +526,6 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
         "sequence_lastval",
         Binder::Scalar(ScalarFunc::Lastval, None),
     ),
-    (
-        "session_current_setting",
-        Binder::Scalar(ScalarFunc::CurrentSetting, None),
-    ),
-    (
-        "session_current_setting_missing_ok",
-        Binder::Scalar(ScalarFunc::CurrentSetting, None),
-    ),
     ("bytea_length", Binder::Scalar(ScalarFunc::Length, None)),
     ("bpchar_length", Binder::Scalar(ScalarFunc::Length, None)),
     (

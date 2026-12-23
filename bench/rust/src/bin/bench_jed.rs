@@ -100,10 +100,8 @@ fn open_with(data_dir: &str, dataset: &str, cache_bytes: usize) -> BoxResult<Box
     }))
 }
 
-/// The bench host functions (benchmarks.md §8.2): the same cheap arithmetic as a single-row
-/// kernel (`bench_mix_row`), a batch kernel (`bench_mix_batch`) and a lane kernel
-/// (`bench_mix_lane`), and returning the bench host type (`bench_value_row`,
-/// `bench_value_batch`), registered in every handle's environment.
+/// Register the same arithmetic as row, session, batch and lane kernels, plus variants
+/// returning the bench host type (benchmarks.md §8.2).
 fn bench_environment() -> BoxResult<Environment> {
     fn mixed(v: &Value) -> i64 {
         let Value::Int(x) = v else {
@@ -140,6 +138,7 @@ fn bench_environment() -> BoxResult<Environment> {
     fn bench_value(t: &HostTypeHandle, v: &Value) -> Value {
         t.value(mixed(v).to_be_bytes().to_vec())
     }
+    let multiplier = jed::SessionKey::with_initializer(|| 2654435761_i64);
     let env = Environment::builder()
         .register_type(bench_value_type)
         .map_err(|e| e.to_string())?
@@ -151,6 +150,22 @@ fn bench_environment() -> BoxResult<Environment> {
                 Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| Ok(mix(&args[0]))),
             )
             .volatility(Volatility::Immutable),
+        )
+        .map_err(|e| e.to_string())?
+        .register_function(
+            HostFunction::new(
+                "bench_mix_session",
+                vec![ScalarType::Int32],
+                ScalarType::Int64,
+                Box::new(move |ctx: &mut jed::HostContext<'_>, args: &[Value]| {
+                    let Value::Int(x) = args[0] else {
+                        unreachable!("strict + resolved i32 arg")
+                    };
+                    let m = multiplier.get(ctx)?.expect("lazy multiplier");
+                    Ok(Value::Int(x * *m % 1000003))
+                }),
+            )
+            .volatility(Volatility::Stable),
         )
         .map_err(|e| e.to_string())?
         .register_function(

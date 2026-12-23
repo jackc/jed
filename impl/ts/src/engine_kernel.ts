@@ -353,14 +353,12 @@ const ROW_SCALAR_KERNELS: readonly (readonly [string, ScalarFuncName])[] = [
   ["uuid_v4", "uuidv4"],
   ["uuid_v7", "uuidv7"],
   ["uuid_v7_shifted", "uuidv7"],
-  // sequences and session
+  // sequences
   ["sequence_nextval", "nextval"],
   ["sequence_currval", "currval"],
   ["sequence_setval", "setval"],
   ["sequence_setval_called", "setval"],
   ["sequence_lastval", "lastval"],
-  ["session_current_setting", "current_setting"],
-  ["session_current_setting_missing_ok", "current_setting"],
   // text, bpchar and bytea
   ["bytea_length", "length"],
   ["bpchar_length", "length"],

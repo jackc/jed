@@ -1902,33 +1902,6 @@ cost = "operator_eval"
 host = false
 builtin = [{ name = "lastval", families = [] }]
 
-# session_current_setting: current_setting(name): the session variable's value.
-[[kernel]]
-name = "session_current_setting"
-args = [{ types = ["text"] }]
-result = { types = ["text"] }
-volatility = "stable"
-strict = true
-traps = true
-preserves_equality = false
-errors = ["42704"]
-cost = "operator_eval"
-builtin = [{ name = "current_setting", families = ["text"] }]
-
-# session_current_setting_missing_ok: current_setting(name, missing_ok): as session_current_setting,
-# NULL when unset and missing_ok.
-[[kernel]]
-name = "session_current_setting_missing_ok"
-args = [{ types = ["text"] }, { types = ["boolean"] }]
-result = { types = ["text"] }
-volatility = "stable"
-strict = true
-traps = true
-preserves_equality = false
-errors = ["42704"]
-cost = "operator_eval"
-builtin = [{ name = "current_setting", families = ["text", "boolean"] }]
-
 # bytea_length: length(bytea): the number of bytes.
 [[kernel]]
 name = "bytea_length"

@@ -29,18 +29,16 @@ mapping table in §6.
   the file is serialized with, the buffer pool, and the `synchronous` durability mode. The
   *configured-handle* role this concept originally also played (cost ceilings, `read_only`, the
   entropy/clock seam) is **un-fused** onto the `Session` ([session.md](session.md)) — this doc's
-  §8/§10 settings are session settings a bare `Database` proxies through its built-in default
-  session.
+  §8/§10 settings apply to the session executing the statement.
 - **`Session`** — **the configured host context** ([session.md](session.md)). The stateful,
   capability-bearing context a host runs statements through: it carries the safety envelope
   (a GRANT/REVOKE-style per-table `SELECT`/`INSERT`/`UPDATE`/`DELETE` + function `EXECUTE`
   privilege model with an `allow_ddl` gate, `max_cost`, `max_sql_length`, a `lifetime_max_cost`
-  budget), the semantic settings (session variables, the time zone), and the entropy/clock
+  budget), typed host bindings and the time zone, and the entropy/clock
   seam, over an explicit transaction state machine ([session.md §2.2](session.md)); it opens
   transactions, runs autocommit one-shots, and runs a **multi-statement script** (`execute_script`,
   built on the **library-level** `split_statements` — a top-level core function with no
-  `Session`/`Database` dependency). A bare `Database` owns one long-lived default session, so this
-  is additive and back-compatible.
+  `Session`/`Database` dependency). Each bare database convenience call creates a fresh session.
 - **`PreparedStatement`** — a parsed, reusable statement. Parameter count/types are fixed at
   prepare time; the same statement runs many times with different bound values.
 - **`Rows`** — the **one** result type: a cursor over a query result, yielding one row at a time,
@@ -533,6 +531,18 @@ a host that wants to retry closes a clone.)
 
 ### 2.5 Concurrent sessions: parallel readers + a single writer
 
+[Session bindings](session.md#61-typed-host-session-bindings) let independent extensions supply
+typed host values when a session opens. Keys are private to their holders. The host combines
+bindings in `SessionOptions`, and callbacks read them from their execution context. A key with a
+lazy initializer can be used without configuring the session. A prepared statement always reads
+the bindings of the session executing it. A cursor retains those bindings through its last row.
+
+Use `db.Session(opts)` in Go and `db.session(opts)` in Rust. Rust also accepts options for a
+pinned reader or eager writer using `read_session_with(opts)` and `write_session_with(opts)`.
+In TypeScript use `await db.session(opts)` or `await db.readSession(opts)`. The [worker
+adapter](ts-runtime.md#10-implemented-async-host-contract) decodes extension data during open.
+
+
 > **Converged by [session.md §2.4](session.md).** The first design (P5.3b) made this a *separate*
 > `SharedDb` handle minting `ReadHandle`/`WriteHandle`. Those fold into `Database` + `Session`: the
 > `Database` of §2.1 **is** the shared core, and an additional `Session` **is** the per-caller
@@ -547,13 +557,13 @@ For **concurrent readers running alongside a writer**, a host mints **additional
 (Go has no `ReadSession` / `WriteSession`: a `Session` with `Begin(ctx, TxOptions{AccessMode:
 ReadOnly})` or `Begin(ctx, TxOptions{})` is each one, §11.8.)
 
-- **`db.read_session(opts) -> Session`** opens a **READ ONLY** session: it pins the committed
+- **`db.read_session_with(opts) -> Session`** opens a **READ ONLY** session: it pins the committed
   snapshot *now* and serves reads from that one stable, immutable version for its life — never
   blocked by, and never blocking, the writer. A write through it is `25006`. It registers in the
   live-reader set (transactions.md §8); **`session.close()`** (Go/TS — no destructor) / dropping it
   (Rust) deregisters, advancing the watermark. `db.oldest_live_txid()` reports the oldest version
   any open reader still pins.
-- **`db.write_session(opts)` / `db.session(opts)` -> Session** opens a **READ WRITE** session. It
+- **`db.session(opts) -> Session`** opens a **READ WRITE** session on a writable database. It
   does **not** hold the writer gate idle (the unified lazy-gate rule, session.md §2.4): an autocommit
   write acquires the gate, applies, publishes at the next version (the §3 commit window), and
   releases it; an explicit `BEGIN` pins one snapshot and acquires the gate on its first write,

@@ -1,0 +1,34 @@
+# Extension state across transactions (session.md §6.1). The layouts extension owns
+# a lazy counter. Dropping a transaction or failing a read leaves the same counter.
+# skip: disk — reopening for each record creates a new session
+# requires: host.types, host.kernel_context, query.select_no_from, types.i64, txn.explicit, session.privileges
+# load-extension: layouts
+
+# The ordinary function privilege protects the call. A denied call cannot advance the counter.
+# revoke: EXECUTE ON ctx_session_count
+statement error 42501
+SELECT ctx_session_count()
+
+# A forbidden read fails on both sides of the first successful initialization.
+statement error 38004
+SELECT ctx_session_immutable()
+
+statement ok
+BEGIN
+
+query I nosort
+SELECT ctx_session_count()
+----
+1
+
+statement ok
+ROLLBACK
+
+statement error 38004
+SELECT ctx_session_immutable()
+
+# Rollback and a failed statement leave the extension's session state intact.
+query I nosort
+SELECT ctx_session_count()
+----
+2

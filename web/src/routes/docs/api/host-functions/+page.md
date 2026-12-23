@@ -33,6 +33,8 @@ Application closures and `Environment` instances cannot cross the worker boundar
 
 <CodeTabs topic="host-functions" />
 
+<span id="browser-registration"></span>
+
 ## Browser registration
 
 Import your registration module into a worker and call the startup helper at the module's top
@@ -76,15 +78,15 @@ awaits `configure(builder)` before building the environment and opening storage.
 can load data asynchronously; scalar and batch SQL kernels remain synchronous. A configuration
 error rejects `createDatabase`, `createMemoryDatabase` or `openDatabase` and releases the worker.
 
-The `jed-ts/browser/worker` entry point exports `EnvironmentBuilder`, `HostFunctionSpec`,
+The `jed-ts/browser/worker` entry point exports `EnvironmentBuilder`, `SessionKey`, `HostFunctionSpec`,
 `HostKernel`, `HostBatchKernel`, `Value`, `intValue`, and `Decimal` for registration code. A module
 using these imports can also serve Node's `extensionModule`, provided its other imports support
 both hosts. Importing the entry point alone does not start a worker.
 
 Functions can capture variables in their **worker module**. They cannot capture variables from
 the application thread, and changing an application variable does not change worker state. Pass
-changing inputs as SQL parameters. Calls run directly in the worker, without a callback to the
-application thread.
+per-query inputs as SQL parameters and per-session inputs as [session bindings](../session-bindings/).
+Calls run directly in the worker, without a callback to the application thread.
 
 ## A function's shape
 
@@ -148,6 +150,7 @@ how your code reaches what jed's own functions use, and nothing else — no cata
 | `ctx.TimeZoneOffset(micros)` | the session time zone's offset from UTC, in seconds, at an instant (a `timestamptz`'s microseconds); charges one unit, as jed's own zone lookups do | `stable` or `volatile` |
 | `ctx.Collation()` | the call's input collation: the collation its text arguments carry (`"C"` when none, `""` when no argument is text); `42P22` when two arguments disagree | `stable` or `volatile` |
 | `ctx.TransactionTime()` | the transaction's clock, the instant `now()` returns (microseconds since 1970) | `stable` or `volatile` |
+| `key.Get(ctx)` | reads a typed [session binding](../session-bindings/) and runs the key's initializer on first use if needed | `stable` or `volatile` during execution |
 | `ctx.RandomFill(buf)` | fills `buf` from the environment's random source, the one `uuidv4()` uses, so an injected seeded source makes the function reproducible | `volatile` |
 
 Return any error a method gives you; a kernel that ignores one still fails with it. Charge as the
@@ -155,17 +158,16 @@ work proceeds and a long call stops part-way when it reaches the ceiling — the
 charged before the call, `Charge` during it. Use whole units that depend only on the arguments, so
 the same call costs the same every time.
 
-The session inputs are **gated by volatility**: an `immutable` function that reads the time zone,
-the collation or the clock, or a non-`volatile` one that draws random bytes, fails with `38004`
-(`reading_sql_data_not_permitted`) when it reads. That keeps index keys and constant folding,
-which trust an `immutable` declaration, correct. An aggregate is `immutable` unless it declares
-otherwise (Go `WithVolatility`), and its step and final read under that declaration.
+**Volatility** controls which inputs a kernel can read. An `immutable` function that reads a
+session key, the time zone, the collation or the clock fails with `38004`
+(`reading_sql_data_not_permitted`). Drawing random bytes requires `volatile`. These checks protect
+index keys and constant folding, which rely on the `immutable` declaration. An aggregate defaults
+to `immutable` (Go `WithVolatility`), and its step and final read under that declaration.
 
-The context is reused from call to call and costs no allocation; do not keep it after the call
-returns. When jed computes a batch ahead of the rows it emits (below), a kernel that charges,
-reserves, reads the time zone or draws random bytes makes jed drop that batch and call it one row
-at a time instead, so the charges land on exactly the rows, and in the order, a one-row kernel's
-would.
+jed reuses the context across calls. Never keep it after the call returns. When computing a batch
+ahead of time, jed switches to row-by-row execution if the kernel would charge work, reserve
+memory, initialize a session key, read the time zone or draw random bytes. This keeps charges
+and initialization in the same order as a single-row kernel.
 
 **Cost by argument size.** A function whose work grows with its input can declare a cost per byte
 of its arguments instead of charging as it goes (Go `WithSizeCost(perByte)`): jed charges
@@ -313,7 +315,7 @@ TypeScript use the same words in their own idiom, `.strict(false)` and `strict: 
   `anycompatiblearray`, …), bound per call as a polymorphic function's are. A state or result type no
   argument binds is `42P13`.
 - **Volatility** (`WithVolatility`): a `stable` aggregate's step and final can read the call's input
-  collation, the session time zone and the transaction clock through their context.
+  collation, session bindings, the session time zone and the transaction clock through their context.
 - **Keeps its inputs** (`KeepsInputs()`): an aggregate whose state holds every row it is given, as
   `array_agg`'s does, is charged for them against the query memory limit. A function or kernel a
   SQL `CREATE AGGREGATE` may use as its transition declares the same with `WithKeepsInputs(true)`

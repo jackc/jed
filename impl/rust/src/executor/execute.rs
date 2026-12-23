@@ -366,35 +366,12 @@ impl Engine {
         self.session.max_temp_storage_bytes
     }
 
-    /// Set a session variable on the default session (spec/design/session.md §6.1). Custom variables
-    /// must be **namespaced** (a dotted name); a non-dotted name is `42704`. Read it back in SQL with
-    /// `current_setting('name'[, missing_ok])`.
-    pub fn set_var(&mut self, name: &str, value: &str) -> Result<()> {
-        self.session.set_var(name, value)
-    }
-
-    /// Clear a session variable on the default session (§6.1); a non-dotted name is `42704`.
-    pub fn reset_var(&mut self, name: &str) -> Result<()> {
-        self.session.reset_var(name)
-    }
-
     /// Set the **time zone** on the default session (spec/design/session.md §6.2, timezones.md §9.4):
     /// the zone a `timestamptz` is decomposed *in* by `date_trunc` / `EXTRACT` / the cross-family
     /// casts. Accepts `UTC`, a fixed `±HH:MM` offset, or a named IANA zone a loaded `JTZ` bundle
     /// provides; otherwise `22023`.
     pub fn set_time_zone(&mut self, zone: &str) -> Result<()> {
         self.session.set_time_zone(zone)
-    }
-
-    /// Read a session variable's value on the default session (§6.1), or `None` if it is not set.
-    pub fn var(&self, name: &str) -> Option<String> {
-        self.session.var(name)
-    }
-
-    /// Clear every session variable on the default session (§6.1) — PostgreSQL's `RESET ALL` for the
-    /// variable map (also the conformance harness `# set:` reset hook).
-    pub fn reset_vars(&mut self) {
-        self.session.reset_vars();
     }
 
     /// Set the maximum input SQL length, in **bytes**, accepted on this handle (CLAUDE.md §13;

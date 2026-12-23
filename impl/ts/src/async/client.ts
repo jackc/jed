@@ -3,7 +3,7 @@ import type { Value } from "../value.ts";
 import { hostOutput } from "../host_type.ts";
 import type { JsonNode } from "../json.ts";
 import { toValue, valueToJs, type JsParam, type Row, type RunResult } from "../ergonomic.ts";
-import type { SessionOptions, TxStatus } from "../snapshot.ts";
+import type { SessionOptions as CoreSessionOptions, TxStatus } from "../snapshot.ts";
 import type { Argon2Params, Credential } from "../crypto.ts";
 import type { ScriptSummary } from "../split.ts";
 import type { IntegrityCheckOptions, IntegrityReport } from "../integrity.ts";
@@ -23,6 +23,11 @@ import {
 } from "./protocol.ts";
 
 export type OperationOptions = { signal?: AbortSignal };
+export type SessionBinding = { readonly id: string; readonly data: unknown };
+export type SessionOptions = Omit<CoreSessionOptions, "bindings"> & {
+  /** Plain inputs for the extension decoders registered inside the worker. */
+  bindings?: readonly SessionBinding[];
+};
 export type SessionSettings = {
   maxCost?: bigint;
   lifetimeMaxCost?: bigint;
@@ -31,7 +36,6 @@ export type SessionSettings = {
   maxQueryMemoryBytes?: bigint;
   workMem?: number;
   timeZone?: string;
-  vars?: Record<string, string>;
 };
 
 let workerCount = 0;
@@ -59,7 +63,12 @@ type Pending = {
 
 // Account before structured clone, including keys, containers, and binary/string payloads.
 // Refuse closures, engine instances and cyclic input instead of letting clone silently alter them.
-function requestBytes(value: unknown, budget: WireBudget, seen = new Set<object>()): void {
+function requestBytes(
+  value: unknown,
+  budget: WireBudget,
+  openingSession: boolean,
+  seen = new Set<object>(),
+): void {
   budget.reserve(16);
   if (
     value === null ||
@@ -84,7 +93,9 @@ function requestBytes(value: unknown, budget: WireBudget, seen = new Set<object>
   if (typeof value !== "object")
     throw new TransportError("UNSUPPORTED", "worker options cannot contain functions");
   if (value instanceof Uint8Array) {
-    budget.reserve(value.byteLength);
+    // Session inputs travel as supplied. Structured clone copies the backing buffer
+    // of even a one-byte subarray.
+    budget.reserve(openingSession ? value.buffer.byteLength : value.byteLength);
     return;
   }
   if (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer) {
@@ -95,7 +106,7 @@ function requestBytes(value: unknown, budget: WireBudget, seen = new Set<object>
   if (seen.size >= 256) throw new TransportError("PROTOCOL", "request nesting exceeds 256");
   seen.add(value);
   if (Array.isArray(value)) {
-    for (const item of value) requestBytes(item, budget, seen);
+    for (const item of value) requestBytes(item, budget, openingSession, seen);
   } else {
     if (
       Object.getPrototypeOf(value) !== Object.prototype &&
@@ -109,7 +120,7 @@ function requestBytes(value: unknown, budget: WireBudget, seen = new Set<object>
     for (const key in value) {
       if (!Object.hasOwn(value, key)) continue;
       budget.reserve(key.length * 2);
-      requestBytes((value as Record<string, unknown>)[key], budget, seen);
+      requestBytes((value as Record<string, unknown>)[key], budget, openingSession, seen);
     }
   }
   seen.delete(value);
@@ -193,7 +204,7 @@ export class RuntimeConnection {
     }
     const budget = new WireBudget(control ? 65536 : this.limits.maxQueuedBytes - this.queuedBytes);
     try {
-      requestBytes(args, budget);
+      requestBytes(args, budget, op === "session.open");
     } catch (error) {
       if (error instanceof TransportError && error.code === "RESULT_TOO_LARGE") {
         throw new TransportError(
@@ -894,13 +905,6 @@ export class AsyncSession extends AsyncHandle {
   }
   async lifetimeCost(): Promise<bigint> {
     return (await this.status()).lifetimeCost;
-  }
-  async setVar(name: string, value: string): Promise<void> {
-    await this.configure({ vars: { [name]: value } });
-  }
-  /** Clear one custom variable; case-insensitive, non-transactional, and absent names are a no-op. */
-  async resetVar(name: string): Promise<void> {
-    await this.call("resetVar", { name });
   }
   async configure(settings: SessionSettings): Promise<void> {
     await this.call("configure", settings);

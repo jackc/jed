@@ -600,10 +600,6 @@ pub(crate) enum ScalarFunc {
     /// lastval() → i64 — the value the most recent `nextval` (any sequence) returned IN THIS
     /// SESSION (sequences.md §6). VOLATILE; reads per-session state, 55000 before the first nextval.
     Lastval,
-    /// current_setting(text[, bool]) → text — the named session variable's value (spec/design/session.md
-    /// §6.1). STABLE; reads per-session state (the variable map). An unset name is `42704` unless the
-    /// two-arg `missing_ok` is true (→ NULL). Arity 1 or 2.
-    CurrentSetting,
     // json/jsonb processing functions (B1, spec/design/json-sql-functions.md §2). The `Json*` and
     // `Jsonb*` variants share a kernel; the only difference is the json overload parses the verbatim
     // text first. All propagate a SQL NULL input.

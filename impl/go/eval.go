@@ -3535,20 +3535,6 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 				return Value{}, err
 			}
 			return IntValue(n), nil
-		case sfCurrentSetting:
-			// current_setting (spec/design/session.md §6.1): read the named session variable from the
-			// session's variable map. The blanket NULL propagation above already returned NULL for a
-			// NULL name / missing_ok argument, so both are non-NULL here. An unset name is 42704 UNLESS
-			// the two-arg overload's missing_ok is true (→ NULL).
-			name := vals[0].str()
-			missingOK := len(vals) > 1 && vals[1].boolVal()
-			if v, ok := env.exec.session.vars[strings.ToLower(name)]; ok {
-				return TextValue(v), nil
-			}
-			if missingOK {
-				return NullValue(), nil
-			}
-			return Value{}, newError(UndefinedObject, "unrecognized configuration parameter: "+name)
 		case sfJsonbTypeof, sfJsonTypeof:
 			// json/jsonb processing functions (B1, json-sql-functions.md §2). A jsonb arg is the node
 			// directly; a json arg is parsed from its verbatim text on demand (json.md §4), then

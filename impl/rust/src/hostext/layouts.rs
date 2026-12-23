@@ -700,6 +700,9 @@ enum ContextKernel {
 /// so the prefetch sites (extensibility.md §4.2.1) see a NULL lane row, a speculative charge, a
 /// speculative zone read, a speculative gating failure and a prefetched size charge.
 fn context_functions() -> Vec<ContextFunction> {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let count = crate::SessionKey::with_initializer(|| AtomicI64::new(0));
+    let read = count.clone();
     vec![
         // ord_or_zero(ord64) → ord64: its argument, or #0 for NULL — CALLED ON NULL INPUT, a lane
         // kernel reading the lane's NULL mask.
@@ -815,6 +818,30 @@ fn context_functions() -> Vec<ContextFunction> {
                 },
             )),
         },
+        ContextFunction {
+            name: "ctx_session_count",
+            args: vec![],
+            result: "i64",
+            volatility: Volatility::Volatile,
+            strict: true,
+            per_byte: 0,
+            kernel: ContextKernel::Row(Box::new(move |ctx, _| {
+                let n = count.get(ctx)?.expect("initialized session counter");
+                Ok(Value::Int(n.fetch_add(1, Ordering::Relaxed) + 1))
+            })),
+        },
+        ContextFunction {
+            name: "ctx_session_immutable",
+            args: vec![],
+            result: "i64",
+            volatility: Volatility::Immutable,
+            strict: true,
+            per_byte: 0,
+            kernel: ContextKernel::Row(Box::new(move |ctx, _| {
+                let n = read.get(ctx)?.expect("initialized session counter");
+                Ok(Value::Int(n.load(Ordering::Relaxed)))
+            })),
+        },
     ]
 }
 
@@ -917,7 +944,7 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// `jsonb_count`, `path_size`, `lower(icase)`, `mod(ord64, ord64)`, `twice(text)`, `widest` and `rung`, the
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the
 /// wide chain's and twin16's kernel casts, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
-/// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
+/// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the nine
 /// context functions, the fourteen engine-kernel functions, the seven engine-kernel aggregates
 /// ([`engine_kernel_aggregates`]), the four operators, the thirteen
 /// generic-signature functions ([`signature_functions`]), the nine call-notation functions

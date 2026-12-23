@@ -41,7 +41,7 @@ export { splitStatements } from "../split.ts";
 export { DEFAULT_FLUSH_INTERVAL_MS } from "../idle_flush.ts";
 export { PrivilegeSet } from "../privileges.ts";
 export type { JsParam, Row, RunResult } from "../ergonomic.ts";
-export type { SessionOptions } from "../snapshot.ts";
+export type { SessionBinding, SessionOptions } from "./client.ts";
 export type { Argon2Params, Credential } from "../crypto.ts";
 export { IntegrityKind, IntegritySkipReason } from "../integrity_kinds.ts";
 export type {

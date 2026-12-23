@@ -398,7 +398,7 @@ execution worker ([api.md](api.md) §2.1, [spec/pageservice/README.md](../pagese
 The database offers async `session`, `readSession`, `query`, `execute`, `prepare`,
 `batch`, `executeScript`, `view`, `update`, and `close`. Database conveniences use a fresh
 session per operation; a batch uses one transient session. Explicit sessions retain temp
-tables, SQL transaction state, settings and session variables. `begin(writable)` returns a
+tables, SQL transaction state, settings and host bindings. `begin(writable)` returns a
 transaction proxy with its own worker handle token: unrelated calls on its parent session
 fail `BUSY` until that transaction ends. A transaction callback awaits application work
 without surrendering ownership. `view`/`update` roll back on exceptions and commit on
@@ -412,12 +412,16 @@ handle's sessions, apply at subsequent commits, are not transactional or persist
 non-positive values restore unlimited storage. The gauge excludes pending writes.
 These operations run on the database handle through the ordinary bounded worker queue.
 
-Custom variables can be set through `session.setVar(name, value)` or `configure({vars})`
-and individually cleared through `await session.resetVar(name)`. Reset uses the core's
-case-insensitive dotted-name rules: a non-dotted name is `42704`, an unset custom name
-is a no-op, and other variables and sessions are unaffected. Reset is session state and
-does not roll back. It retains session submission order and the same transaction ownership
-checks as `configure` (a parent session with an active transaction proxy rejects `BUSY`).
+[Host bindings](session.md#61-typed-host-session-bindings) are supplied to `session` and
+`readSession` at creation. A client extension helper returns a plain `{ id, data }` object
+for `SessionOptions.bindings`. The worker registers
+`builder.registerSessionBinding(id, key, decode)` at configuration time. A worker-local
+`SessionKey<T>` can take an optional lazy initializer. A decoder receives the supplied data
+and returns a typed value synchronously. All bindings are validated before a reader pins
+its snapshot. Unknown identifiers, invalid data and duplicate bindings fail with `22023`.
+Payloads must fit the usual request limits and cannot contain shared memory. The identifiers
+are scoped to the environment, with no SQL or on-disk representation. All subsequent reads
+and any lazy initialization happen entirely within the worker.
 
 Database maintenance is on the database handle: `await db.compact(name)`,
 `await db.changeCredential(name, credential, kdf?)` and `await db.rekey(name, credential | null,
@@ -593,7 +597,7 @@ The public `jed-ts/browser/worker` entry point exports
 worker module. It installs the message listener synchronously. On opening the database, it
 loads the data bundles and calls `configure(builder)` once, awaiting a returned promise before
 building the environment or acquiring storage. A configuration failure rejects the opening
-request and the client releases the worker. The entry point also exports `EnvironmentBuilder`,
+request and the client releases the worker. The entry point also exports `EnvironmentBuilder`, `SessionKey`,
 the `HostFunctionSpec`, `HostKernel`, `HostBatchKernel` and `Value` types, and the `intValue`
 and `Decimal` value helpers. This lets registration modules use a public, browser-safe import;
 Node's `extensionModule` may reuse the same `configure` export when its other imports support
@@ -601,8 +605,8 @@ both hosts. Browser extensions are statically bundled with the application worke
 does not dynamically load browser extension modules.
 
 Arbitrary application closures cannot cross the port. There is no application-thread callback
-RPC. Worker-local closures can retain state, and changing application inputs can be passed as
-SQL parameters. Configuration may be asynchronous; scalar and batch SQL kernels remain
+RPC. Worker-local closures can retain state. Applications can pass session inputs as bindings
+and per-statement inputs as SQL parameters. Configuration may be asynchronous. SQL kernels remain
 synchronous. Host extensions retain their existing safety/determinism exclusion.
 
 ## 11. Asynchronous write-side storage

@@ -2583,7 +2583,7 @@ pub(crate) struct ParamTypes {
     /// plan tree it lands (spec/design/api.md §2.4).
     pub(crate) uncacheable: bool,
     /// Dependencies accumulate recursively at operation resolution (index-dependencies.md).
-    /// Session timezone, clock, entropy, sequences, session variables, and runtime text-to-date
+    /// Session timezone, clock, entropy, sequences, and runtime text-to-date
     /// inputs make a persisted expression nonimmutable (42P17). This is separate from plan
     /// cacheability: ordinary queries can evaluate these operations afresh on every execution.
     pub(crate) nonimmutable: bool,
@@ -3458,7 +3458,6 @@ pub(crate) fn explain_scalar_func(func: ScalarFunc) -> &'static str {
         ScalarFunc::Currval => "currval",
         ScalarFunc::Setval => "setval",
         ScalarFunc::Lastval => "lastval",
-        ScalarFunc::CurrentSetting => "current_setting",
         ScalarFunc::JsonbTypeof => "jsonb_typeof",
         ScalarFunc::JsonTypeof => "json_typeof",
         ScalarFunc::JsonbArrayLength => "jsonb_array_length",

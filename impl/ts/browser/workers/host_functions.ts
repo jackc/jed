@@ -1,5 +1,10 @@
 // Application-owned registration code, using only the public worker entry point.
-import { intValue, type EnvironmentBuilder, type HostFunctionSpec } from "jed-ts/browser/worker";
+import {
+  intValue,
+  type EnvironmentBuilder,
+  type HostFunctionSpec,
+  SessionKey,
+} from "jed-ts/browser/worker";
 
 export async function configure(builder: EnvironmentBuilder): Promise<void> {
   // Registration genuinely suspends. Opening must await this before building the environment.
@@ -15,6 +20,26 @@ export async function configure(builder: EnvironmentBuilder): Promise<void> {
     },
   };
   builder.registerFunction(add);
+  const tenant = new SessionKey<bigint>();
+  builder.registerSessionBinding("app/tenant", tenant, (data) => {
+    if (typeof data !== "bigint") throw new Error("expected a tenant ID");
+    return data;
+  });
+  builder.registerFunction({
+    name: "app_tenant",
+    argTypes: [],
+    result: "i64",
+    volatility: "stable",
+    kernel: (ctx) => intValue(tenant.get(ctx) ?? -1n),
+  });
+  const state = new SessionKey(() => ({ requests: 0n }));
+  builder.registerFunction({
+    name: "app_requests",
+    argTypes: [],
+    result: "i64",
+    volatility: "volatile",
+    kernel: (ctx) => intValue(++state.get(ctx)!.requests),
+  });
   builder.registerFunction({
     name: "app_next",
     argTypes: [],

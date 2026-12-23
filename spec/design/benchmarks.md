@@ -3019,11 +3019,12 @@ would add nothing to the Go measurement.
 The `host_function_*` triples measure the cost of calling a host-registered scalar function and
 what the batched kernel ABI ([extensibility.md](extensibility.md) §4.2.1) saves. A
 driver that supports the bench host functions registers all of these at open, on every handle,
-immutable with the default unit cost:
+with the default unit cost. Only the session reader is stable. The others are immutable.
 
 | name | signature | kernel |
 |---|---|---|
 | `bench_mix_row` | `(i32) → i64` | single-row: `x * 2654435761 % 1000003` |
+| `bench_mix_session` | `(i32) → i64` | same calculation, reading the multiplier from a lazy session key on every row |
 | `bench_mix_batch` | `(i32) → i64` | batch: the same arithmetic over the column |
 | `bench_mix_lane` | `(i32) → i64` | lane (extensibility.md §4.2.1 *Lane kernels*): the same arithmetic over an `int32` lane into an `int64` one |
 | `bench_value_row` | `(i32) → bench_value` | single-row: the same arithmetic, as a `bench_value` |
@@ -3043,6 +3044,8 @@ design and differ in the evaluation site:
   customers, ≈1,000 rows of the resident 10k-row `small` table). The index-selected rows are
   buffered and sorted, so this is the **in-hand** site: the batch kernel is prefetched from the
   buffer in chunks of up to 1,024 rows.
+- `host_function_session` uses the query shape, seed and checksum of `host_function_row`.
+  The first warmup initializes the multiplier. Each measured call reads it from the session.
 - `host_function_stream_{none,row,batch}` — `WHERE id BETWEEN $1 AND $2 ORDER BY id` (a 1,000-wide
   primary-key window). It streams, so this is the **pulled** site: the batch kernel is prefetched
   from a 64-row read-ahead window (extensibility.md §4.2.1 "In-hand and pulled sites").

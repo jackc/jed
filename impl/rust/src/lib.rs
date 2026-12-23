@@ -95,6 +95,7 @@ mod regex;
 mod registry_index;
 mod reserved_tier;
 mod seam;
+mod session_bindings;
 mod shared;
 mod spill;
 mod spill_buffer;
@@ -209,6 +210,7 @@ pub use seam::{
     AdvancingClock, ClockSource, ManualClock, RandomSource, SeededRandom, advancing_clock,
     manual_clock, os_random_source, seeded_random_source, wall_clock,
 };
+pub use session_bindings::{SessionBinding, SessionBindings, SessionKey};
 pub use shared::{AttachSource, Database, Session};
 pub use spill::DEFAULT_WORK_MEM;
 pub use split::{SplitStatements, StatementSpan, split_statements};
@@ -1312,11 +1314,6 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // session's running total reaches it; sibling to resource.cost_limit's per-statement 54P01. The
     // sticky `# lifetime_max_cost:` directive sets the budget for the rest of the file (session.md §5.4).
     "session.lifetime_cost",
-    // Session variables — PostgreSQL's GUC model scoped to the session: a string→string map the host
-    // sets (set_var/reset_var/var) and SQL reads with current_setting('name'[, missing_ok]). Custom
-    // (dotted) names only; an unset name is 42704 unless missing_ok. The `# set:` directive configures
-    // the session for the next record (session.md §6.1).
-    "session.variables",
     // Identifier-length limit — a fixed MAX_IDENTIFIER_LENGTH (63 bytes) checked at the lexer's
     // identifier production aborts an over-long name with 42622, on every parse path (cost.md §7).
     "resource.identifier_length_limit",

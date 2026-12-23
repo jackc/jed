@@ -11,6 +11,7 @@ import { checkPageSize } from "../format.ts";
 import { buildInMemory, Database } from "../shared.ts";
 import type { BrowserCreateOptions } from "./async.ts";
 
+export { SessionKey } from "../session_binding.ts";
 export type { EnvironmentBuilder } from "../environment.ts";
 export type { HostFunctionSpec, HostKernel, HostBatchKernel, Volatility } from "../extension.ts";
 export { engineKernels } from "../engine_kernel.ts";

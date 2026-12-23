@@ -260,10 +260,9 @@ var rowScalarKernels = map[string]scalarFunc{
 	// uuid
 	"uuid_extract_version": sfUuidExtractVersion, "uuid_extract_timestamp": sfUuidExtractTimestamp,
 	"uuid_v4": sfUuidv4, "uuid_v7": sfUuidv7, "uuid_v7_shifted": sfUuidv7,
-	// sequences and session
+	// sequences
 	"sequence_nextval": sfNextval, "sequence_currval": sfCurrval, "sequence_setval": sfSetval,
 	"sequence_setval_called": sfSetval, "sequence_lastval": sfLastval,
-	"session_current_setting": sfCurrentSetting, "session_current_setting_missing_ok": sfCurrentSetting,
 	// text, bpchar and bytea
 	"bytea_length": sfLength, "bpchar_length": sfLength, "text_octet_length": sfOctetLength,
 	"bytea_octet_length": sfOctetLength, "bpchar_octet_length": sfOctetLength, "text_bit_length": sfBitLength,

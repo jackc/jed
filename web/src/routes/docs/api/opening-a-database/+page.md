@@ -15,10 +15,9 @@ scratch work.
 
 Opening or creating returns a **`Database`** — the handle you run SQL through. Its `execute`, `query`,
 `executeScript`, and the `update` / `view` transaction helpers each run on a **fresh session** and
-commit it, so a bare statement autocommits. For durable per-connection state — a transaction spanning
-several calls, session variables, or a configured/untrusted caller — mint a separate **session** from
-the same handle (see [Authorization](../authorization/) and
-[Resource limits](../resource-limits/)).
+commit it, so a bare statement autocommits. Create a separate **session** from the same handle for a
+transaction spanning several calls or for a caller with its own [session bindings](../session-bindings/),
+[authorization](../authorization/) or [resource limits](../resource-limits/).
 
 Use the **language selector** in the top bar to switch this example between Rust, Go, and
 TypeScript.

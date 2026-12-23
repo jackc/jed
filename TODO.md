@@ -381,6 +381,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 ### Host extensions
 
+- [x] [Typed host session bindings](spec/design/session.md#61-typed-host-session-bindings) with lazy per-session initialization in all cores.
+
 - [x] **Built-ins as registrations.** → [builtin-registration.md §7](spec/design/builtin-registration.md)
   - [ ] _follow-on:_ use the shared function catalog for remaining hand-written name
     classifiers such as `jsonImageClassify`.

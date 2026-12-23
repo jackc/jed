@@ -1,11 +1,12 @@
 import { SpillSet } from "./blocking.ts";
 import type { ActiveTx, SessionOptions, TxStatus } from "./snapshot.ts";
 import { LifetimeBudget, Meter, newQueryAccount, type QueryAccount } from "./cost.ts";
+import { newSessionBindings } from "./session_binding.ts";
 import type { Environment } from "./environment.ts";
 import { StmtRng, type TxClock, newTxClock } from "./seam.ts";
 import type { SequenceDef } from "./catalog.ts";
 import { Privileges } from "./privileges.ts";
-import { Snapshot, requireCustomVarName, txStatusOf } from "./snapshot.ts";
+import { Snapshot, txStatusOf } from "./snapshot.ts";
 import type { ZoneRef } from "./timezone.ts";
 import {
   DEFAULT_MAX_SQL_LENGTH,
@@ -153,12 +154,8 @@ export class SessionState {
   // open transaction clones it into ActiveTx.tempWorking, adopted on a successful COMMIT, discarded on
   // ROLLBACK.
   tempCommitted: Snapshot;
-  // The session variables (spec/design/session.md §6.1): PostgreSQL's GUC model scoped to the session
-  // — a string→string map (PG GUCs are all text) the host sets (setVar/resetVar) and SQL reads with
-  // current_setting. Custom (dotted) names only in v1. SESSION state, not snapshot state: it does NOT
-  // roll back with a transaction (PG SET SESSION), and each session keeps its own map across the
-  // by-reference swap (like the privilege envelope).
-  vars: Map<string, string>;
+  // Private to this session and shared with its cursor snapshots (session.md §6.1).
+  bindings: Map<symbol, unknown> | null;
   // The resolved session time zone (spec/design/session.md §6.2, timezones.md §9.4): the zone a
   // timestamptz is decomposed in by date_trunc / EXTRACT / the cross-family casts. Resolved once
   // (from opts.timeZone at construction, or setTimeZone) to a cheap ZoneRef (UTC = fixed 0); the
@@ -205,7 +202,7 @@ export class SessionState {
     this.tempBuffers = opts.tempBuffers ?? DEFAULT_TEMP_BUFFERS;
     this.maxTempStorageBytes = opts.maxTempStorageBytes ?? DEFAULT_MAX_TEMP_STORAGE_BYTES;
     this.tempCommitted = new Snapshot(environment);
-    this.vars = new Map();
+    this.bindings = newSessionBindings(opts.bindings);
     // Resolve the configured zone once; an invalid value falls back to UTC at construction (the
     // validated path is setTimeZone, which surfaces 22023). timezones.md §9.4.
     this.timeZone = resolveZone(opts.timeZone ?? "UTC", environment) ?? { fixed: true, off: 0 };
@@ -246,7 +243,7 @@ export class SessionState {
     frozen.tempBuffers = source.tempBuffers;
     frozen.maxTempStorageBytes = source.maxTempStorageBytes;
     frozen.tempCommitted = tempCommitted;
-    frozen.vars = source.vars;
+    frozen.bindings = source.bindings;
     frozen.timeZone = source.timeZone;
     frozen.readPin = null;
     return frozen;
@@ -432,29 +429,6 @@ export class SessionState {
   // 0 ⇒ unlimited. An over-ceiling temp write aborts 54P03.
   setMaxTempStorageBytes(bytes: number): void {
     this.maxTempStorageBytes = bytes;
-  }
-  // setVar sets a session variable (spec/design/session.md §6.1) — PostgreSQL's GUC model, scoped to
-  // the session. Custom variables must be namespaced (a dotted name like myapp.tenant); a non-dotted
-  // name is 42704 (no built-in setting is reachable through this map in v1 — the time_zone built-in is
-  // its own slice). The name is case-insensitive (folded to lowercase, PG); the value is text. Session
-  // state, not snapshot state — it does NOT roll back with a transaction.
-  setVar(name: string, value: string): void {
-    this.vars.set(requireCustomVarName(name), value);
-  }
-  // resetVar clears a session variable (§6.1). A non-dotted name is 42704 (as for setVar); an unset
-  // name is a no-op (PG RESET of an unset custom variable).
-  resetVar(name: string): void {
-    this.vars.delete(requireCustomVarName(name));
-  }
-  // var reads a session variable's value (§6.1), or undefined if it is not set. The host getter never
-  // throws — it is the SQL current_setting read that raises 42704 on an unset name.
-  var(name: string): string | undefined {
-    return this.vars.get(name.toLowerCase());
-  }
-  // resetVars clears every session variable (§6.1) — PostgreSQL's RESET ALL for the variable map (also
-  // the per-record reset hook the conformance harness's # set: directive uses).
-  resetVars(): void {
-    this.vars.clear();
   }
 }
 

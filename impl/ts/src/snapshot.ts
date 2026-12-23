@@ -32,6 +32,7 @@ import {
 } from "./executor.ts";
 import { gistOpsUsable, newGistTree } from "./gist.ts";
 import { versionSkew } from "./collation.ts";
+import type { SessionBinding } from "./session_binding.ts";
 import type { Environment } from "./environment.ts";
 import type { HostFunctions } from "./extension.ts";
 import { type FuncDef, funcKey } from "./funcdef.ts";
@@ -1630,6 +1631,8 @@ export type SavepointFrame = {
 // Passed to (db.newSession). An absent field takes its default. The entropy/clock sources are the
 // handle's Environment's (spec/design/environment.md §4), not a session setting.
 export type SessionOptions = {
+  // Typed extension values fixed for this session (session.md §6.1).
+  bindings?: readonly SessionBinding[];
   maxScalarBytes?: bigint;
   // The live logical query-memory budget per statement (spec/design/memory.md §2); absent or
   // non-positive ⇒ unlimited (the default). Over-budget fails 54P05.
@@ -1689,23 +1692,4 @@ export type TxStatus = "Idle" | "Open" | "Failed";
 export function txStatusOf(tx: ActiveTx | null): TxStatus {
   if (tx === null) return "Idle";
   return tx.failed ? "Failed" : "Open";
-}
-
-// SessionState is the per-connection SESSION envelope (spec/design/session.md §2.1/§2.4): the
-// configured, stateful context a host runs statements through, un-fused from the committed storage on
-// Engine. It owns the open transaction (the Idle/Open/Failed machine), the relocated handle settings,
-// the entropy/clock seam, and the currval/lastval session state. An Engine holds one as its default
-// session; the host-facing Session (shared.ts) wraps an Engine and exposes this envelope, delegating
-// its setters/getters here. (Pre-§2.4 this class was the exported `Session`; the convergence renamed
-// it and made the per-caller handle the public `Session`.)
-// requireCustomVarName validates + canonicalizes a session-variable name (spec/design/session.md
-// §6.1). A variable must be namespaced like a PostgreSQL custom GUC — a dotted name (myapp.tenant); a
-// non-dotted name would be a built-in setting, and v1 exposes none through this map (the time_zone
-// built-in is a separate slice), so it is 42704. Returns the case-folded (lowercase, PG GUC names are
-// case-insensitive) map key.
-export function requireCustomVarName(name: string): string {
-  if (name.includes(".")) {
-    return name.toLowerCase();
-  }
-  throw engineError("undefined_object", "unrecognized configuration parameter: " + name);
 }

@@ -616,10 +616,15 @@ export class HostAggEntry {
     m.charge(this.cost);
     m.guard();
     const ctx = this.ctx;
-    ctx.bindAgg(this, m, exec, rng);
     const state = this.def !== null ? cur : coerceSigArg(this.state, cur);
-    const next = lane ? this.callStep(ctx, state, args) : fn!(ctx, state, args);
-    ctx.throwUnreported();
+    let next: Value;
+    ctx.bindAgg(this, m, exec, rng);
+    try {
+      next = lane ? this.callStep(ctx, state, args) : fn!(ctx, state, args);
+      ctx.throwUnreported();
+    } finally {
+      ctx.releaseSession();
+    }
     cancellationCheckpoint();
     return this.checkState(next);
   }
@@ -697,26 +702,28 @@ export class HostAggEntry {
     rng: StmtRng | null = null,
     direct: Value[] | null = null,
   ): Value {
-    let out: Value;
+    let dvals: Value[] | null = null;
     if (this.orderedSet) {
       if (this.osFinal === null) return state ?? nullValue();
-      const dvals = (direct ?? []).map((a, i) => coerceSigArg(this.argTypes[i]!, a));
+      dvals = (direct ?? []).map((a, i) => coerceSigArg(this.argTypes[i]!, a));
       if (this.finalStrict && (state === null || dvals.some((a) => a.kind === "null"))) {
         return nullValue();
       }
-      const ctx = this.ctx;
-      ctx.bindAgg(this, m, exec, rng);
-      const st = state ?? nullValue();
-      out = this.osFinal(ctx, this.def !== null ? st : coerceSigArg(this.state, st), dvals);
     } else {
       if (this.final === null) return state ?? nullValue();
       if (state === null && this.finalStrict) return nullValue();
-      const ctx = this.ctx;
-      ctx.bindAgg(this, m, exec, rng);
-      const st = state ?? nullValue();
-      out = this.final(ctx, this.def !== null ? st : coerceSigArg(this.state, st));
     }
-    this.ctx.throwUnreported();
+    const st = state ?? nullValue();
+    const input = this.def !== null ? st : coerceSigArg(this.state, st);
+    const ctx = this.ctx;
+    let out: Value;
+    ctx.bindAgg(this, m, exec, rng);
+    try {
+      out = dvals !== null ? this.osFinal!(ctx, input, dvals) : this.final!(ctx, input);
+      ctx.throwUnreported();
+    } finally {
+      ctx.releaseSession();
+    }
     // A database aggregate's final is checked by the final function's call.
     if (this.def !== null) return out;
     if (this.resultRT !== null) {

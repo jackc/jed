@@ -1016,7 +1016,7 @@ type paramTypes struct {
 	// node's birth is complete regardless of where in the plan tree it lands (spec/design/api.md §2.4).
 	uncacheable bool
 	// Dependencies accumulate recursively at operation resolution (index-dependencies.md).
-	// Session timezone, clock, entropy, sequences, session variables, and runtime text-to-date
+	// Session timezone, clock, entropy, sequences, session bindings, and runtime text-to-date
 	// inputs make a persisted expression nonimmutable (42P17). This is separate from plan
 	// cacheability: ordinary queries can evaluate these operations afresh on every execution.
 	nonimmutable bool

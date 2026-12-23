@@ -2287,7 +2287,7 @@ export function registerFileAttachOpener(fn: FileAttachOpener): void {
 
 // Database is the host-facing database handle (spec/design/session.md §2.1/§2.4): the shared core. It
 // mints independent per-caller handles (readSession/writeSession/session); the durable per-connection
-// state (transactions across calls, session variables, the envelope) lives on a Session, never on the
+// state (transactions across calls, session bindings, the envelope) lives on a Session, never on the
 // Database. It also offers bare convenience methods (execute/query/executeScript/view/update) that mint
 // a FRESH autocommit session per call and discard it: committed data persists through the shared core,
 // but no session-local state carries to the next call. (TS is single-threaded, so no Rust-style !Send
@@ -2930,10 +2930,11 @@ export class Database {
   // deregister (advancing the watermark), since JS has no destructor. (The old SharedDb.read().)
   readSession(opts?: SessionOptions): Session {
     this.core.checkPid();
+    const state = opts === undefined ? undefined : this.core.newSessionState(opts);
     const pinned = this.core.refreshAndPinAll();
     const snap = this.core.committed; // pinned (immutable — no clone)
     const engine = databaseFromSnapshot(snap, this.core);
-    if (opts !== undefined) engine.session = this.core.newSessionState(opts);
+    if (state !== undefined) engine.session = state;
     // The attached roots are pinned together with the committed root (attached-databases.md §5), so the
     // session sees a consistent cross-database snapshot; it routes attachment persists via the core.
     // Each service attachment's pinned snapshot is overlaid (page-service.md §5.5).
@@ -2947,17 +2948,19 @@ export class Database {
   // open throws 25001 (JS cannot block the single thread, so the faithful single-writer analog is to
   // reject). Captures the committed snapshot as a private working set; commit publishes it, rollback
   // / close discards it. (The old SharedDb.write().)
-  writeSession(): Session {
+  writeSession(opts?: SessionOptions): Session {
     if (this.core.readOnly) {
       // A read-only file has no writer (api.md §2.1); a "write" session degrades to a pinned read-only
       // one — a write through it is 25006, mirroring PostgreSQL hot standby.
-      return this.readSession();
+      return this.readSession(opts);
     }
-    this.core.acquireWriter(0);
+    const state = opts === undefined ? undefined : this.core.newSessionState(opts);
+    this.core.acquireWriter(state?.lockTimeoutMs ?? 0);
     try {
       const base = this.core.committed;
       // committed = the immutable base; beginTx clones it to working.
       const engine = databaseFromSnapshot(base, this.core);
+      if (state !== undefined) engine.session = state;
       engine.core = this.core;
       engine.attachedCommitted = this.core.writerView(); // pin the attached roots together (§5)
       engine.beginTx(true);
@@ -2977,11 +2980,12 @@ export class Database {
   // independent owns-its-Engine session.)
   session(opts: SessionOptions = {}): Session {
     this.core.checkPid();
+    const state = this.core.newSessionState(opts);
     // A read-only file-backed core mints read-only sessions, pinned at the refreshed version.
     const atts = this.core.readOnly ? this.core.refreshAndPinAll().atts : [];
     const snap = this.core.committed;
     const engine = databaseFromSnapshot(snap, this.core);
-    engine.session = this.core.newSessionState(opts);
+    engine.session = state;
     engine.core = this.core;
     // pin the attached roots together (§5), each service attachment's pinned snapshot overlaid
     engine.attachedCommitted = overlayAttachPins(this.core.attached, atts);
@@ -2995,7 +2999,7 @@ export class Database {
 
   // --- Bare convenience methods (CLAUDE.md §2 / spec/design/session.md §2.4): each mints a FRESH
   // autocommit session, runs the statement, and discards it. Committed data persists through the shared
-  // core; session-local state (an open block, session variables, currval, session-local temp tables)
+  // core; session-local state (an open block, session bindings, currval, session-local temp tables)
   // does NOT carry to the next call — for durable connection state mint an explicit session(). ---
 
   // execute runs a (possibly mutating) statement on a fresh autocommit session, binding $N params, and
@@ -3794,7 +3798,7 @@ export class Session {
 
   // --- better-sqlite3-style ergonomic methods (spec/design/api.md §11): a reusable prepared
   // Statement, or one-shot run/get/all over native JS params + rows-as-objects, on this durable
-  // session (so an open block / session variables persist across calls, unlike the Database shims). ---
+  // session (so an open block / session bindings persist across calls, unlike the Database shims). ---
 
   // prepare returns a reusable Statement bound to this session (better-sqlite3's db.prepare).
   prepare(sql: string): ErgoStatement {
@@ -4100,6 +4104,8 @@ export class Session {
       if (this.engine.session.tx !== null) this.endBlock(false);
       else this.finishBlock();
     } finally {
+      // Retained cursors still own the original binding store.
+      this.engine.session.bindings = null;
       this.engine.releaseTempStorage();
     }
   }
@@ -4280,18 +4286,6 @@ export class Session {
   // (temp-tables.md §7). An over-ceiling temp write aborts 54P03.
   setMaxTempStorageBytes(bytes: number): void {
     this.engine.setMaxTempStorageBytes(bytes);
-  }
-  setVar(name: string, value: string): void {
-    this.engine.session.setVar(name, value);
-  }
-  resetVar(name: string): void {
-    this.engine.session.resetVar(name);
-  }
-  resetVars(): void {
-    this.engine.session.resetVars();
-  }
-  var(name: string): string | undefined {
-    return this.engine.session.var(name);
   }
   setTimeZone(zone: string): void {
     this.engine.session.setTimeZone(zone);

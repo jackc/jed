@@ -72,8 +72,11 @@ const cases: Record<string, Example> = {
   "resource-limits": {
     output: ["denied: 54P02", "spent: 3n", "admission: 54P02"],
   },
-  "session-variables": {
-    output: ["tenant: acme", "missing: null", "2024-01-15 07:00:00-05"],
+  "session-bindings": {
+    output: [
+      "tenant 42, keep 30 days at 2024-01-15 07:00:00-05",
+      "tenant 7, keep 90 days at 2024-01-15 07:00:00-05",
+    ],
   },
   "host-functions": { output: ["host functions verified"] },
   "host-engine-kernels": { output: ["host engine kernels verified"] },

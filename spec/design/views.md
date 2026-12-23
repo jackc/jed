@@ -294,7 +294,8 @@ A view body is planned in a fresh top-level scope, both at `CREATE VIEW` and at 
   database the view lives in (§10).
 
 The body still runs inside the referencing statement. It observes the statement's snapshot, its
-session settings (time zone, collation bundles, entropy and clock seams), its cost meter and
+session settings (including [host bindings](session.md#61-typed-host-session-bindings) and
+time zone), collation bundles, entropy and clock sources, its cost meter and
 ceiling, and its query-memory account. A function with a side effect on statement state, such as
 `nextval`, has that effect in the referencing statement, as it would in a derived table: a `SELECT`
 from a view that calls `nextval` is a write ([sequences.md](sequences.md) §4).

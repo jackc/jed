@@ -271,42 +271,40 @@ for (const file of [false, true]) {
   });
 }
 
-test("async resetVar preserves session ordering, isolation and non-transactional state", async () => {
-  const db = await createMemoryDatabase();
+test("worker sessions decode explicit and lazy bindings per caller", async () => {
+  const db = await createMemoryDatabase({
+    extensionModule: new URL("../browser/workers/host_functions.ts", import.meta.url).href,
+    runtime: { maxSessions: 2, maxQueuedBytes: 4096 },
+  });
+  const tenant = { id: "app/tenant", data: 42n };
+  const query = "SELECT app_tenant() AS id, app_requests() AS n";
   try {
-    const a = await db.session();
-    const b = await db.session();
-    await b.setVar("app.tenant", "other");
-    const set = a.setVar("app.tenant", "first");
-    const reset = a.resetVar("APP.TENANT");
-    const read = a.get("SELECT current_setting('app.tenant', true) AS v");
-    await Promise.all([set, reset]);
-    assert.equal((await read)?.v, null);
-    assert.equal((await b.get("SELECT current_setting('app.tenant') AS v"))?.v, "other");
-    await a.setVar("app.keep", "kept");
-    await a.resetVar("app.absent");
+    const bad = (e: unknown) => e instanceof EngineError && e.code() === "22023";
+    for (const bindings of [
+      [{ id: "unknown", data: 42n }],
+      [tenant, tenant],
+      [{ id: tenant.id, data: "wrong type" }],
+      [{ id: tenant.id, data: { bytes: new Uint8Array(new SharedArrayBuffer(4)) } }],
+    ]) {
+      await assert.rejects(db.readSession({ bindings }), bad);
+    }
     await assert.rejects(
-      a.resetVar("timezone"),
-      (e: unknown) => e instanceof EngineError && e.code() === "42704",
+      db.session({ bindings: [{ id: tenant.id, data: new Uint8Array(4096).subarray(0, 1) }] }),
+      (e: unknown) => e instanceof TransportError && e.code === "QUEUE_FULL",
     );
-    await a.setVar("app.tenant", "again");
-    await a.execute("BEGIN");
-    await a.resetVar("app.tenant");
-    await a.rollback();
-    assert.equal((await a.get("SELECT current_setting('app.tenant', true) AS v"))?.v, null);
-    assert.equal((await a.get("SELECT current_setting('app.keep') AS v"))?.v, "kept");
+    const a = await db.session({ bindings: [tenant] });
+    tenant.data = 7n;
+    const b = await db.readSession({ bindings: [tenant] });
+    assert.deepEqual(await a.get(query), { id: 42n, n: 1n });
     const tx = await a.begin();
-    await assert.rejects(
-      a.resetVar("app.keep"),
-      (e: unknown) => e instanceof TransportError && e.code === "BUSY",
-    );
+    assert.deepEqual(await tx.get(query), { id: 42n, n: 2n });
     await tx.rollback();
+    assert.deepEqual(await b.get(query), { id: 7n, n: 1n });
+    assert.deepEqual(await a.get(query), { id: 42n, n: 3n });
     await a.close();
-    await assert.rejects(
-      a.resetVar("app.keep"),
-      (e: unknown) => e instanceof TransportError && e.code === "CLOSED",
-    );
     await b.close();
+    assert.deepEqual(await db.get(query), { id: -1n, n: 1n });
+    assert.deepEqual(await db.get(query), { id: -1n, n: 1n });
   } finally {
     await db.close();
   }

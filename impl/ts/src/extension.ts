@@ -613,8 +613,9 @@ export class HostFuncEntry {
     return fs;
   }
 
-  // releaseFrame returns a frame whose call ended without reaching the kernel (a NULL argument).
+  // The environment owns the free list. Drop the session reference before returning a frame.
   releaseFrame(frame: HostCallFrame): void {
+    frame.ctx.releaseSession();
     this.freeFrames(frame.args.length).push(frame);
   }
 
