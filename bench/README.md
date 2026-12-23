@@ -87,6 +87,8 @@ The [terminal text results](typed-execution/results/2026-12-23-terminal-text/rep
 measure text predicates and output aliases in both query orders.
 The [terminal decimal results](typed-execution/results/2026-12-23-terminal-decimal/report.md)
 measure exact arithmetic through LIMIT and OFFSET and the effect on later aggregates.
+The [decimal predicate results](typed-execution/results/2026-12-23-decimal-predicates/report.md)
+measure filters on stored values, products and aliases before LIMIT and GROUP BY.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
