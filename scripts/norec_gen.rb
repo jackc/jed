@@ -7484,7 +7484,9 @@ def gen_leaf_pipeline_group(seed)
   end
   matched = rows.count { |_, k,| k && k > 0 }
   ["IN", "= ANY"].each do |op|
-    q(out, "I", "SELECT count(*) FROM t WHERE k+0 #{op} (SELECT k FROM t WHERE k>0)", [matched.to_s])
+    ["k", "CASE WHEN TRUE THEN k ELSE NULL END"].each do |expr|
+      q(out, "I", "SELECT count(*) FROM t WHERE k+0 #{op} (SELECT #{expr} FROM t WHERE k>0)", [matched.to_s])
+    end
   end
   hits = rows.group_by { |r| r[1] }.sum { |k, rs| k ? rs.count { |r| r[0] < 64 } * rs.size : 0 }
   ["a.k=b.k", "a.k+0=b.k"].each do |on|

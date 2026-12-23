@@ -142,7 +142,11 @@ plan.fetch("equivalent").each do |names|
 end
 puts "Verified #{cases.size} cases on #{samples.keys.join(', ')}"
 if tracing
-  TypedTrace.check_pipelines(traces, checks) unless parity || resident
+  if parity || resident
+    TypedTrace.check_resident(traces)
+  else
+    TypedTrace.check_pipelines(traces, checks)
+  end
   TypedTrace.report(out, traces, checks, ARGV[1])
   puts out
 end

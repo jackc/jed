@@ -180,6 +180,28 @@ module TypedTrace
     end
   end
 
+  # Verify both production and consumption. A zero spool count alone
+  # cannot distinguish a typed reader from an eager row reconstruction.
+  def self.check_resident(traces)
+    owned = { "owned_integer" => 47_360, "owned_decimal" => 100_000,
+              "owned_text" => 100_000, "union_top" => 20_000 }
+    lists = %w[membership_in membership_any one_in many_in one_any many_any]
+    (lists + %w[owned_window owned_join derived_mixed partitioned owned_distinct owned_count]).each do |name|
+      owned[name] = 10_000
+    end
+    traces.each do |lang, results|
+      next if lang == "go"
+      results.each do |name, counts|
+        no_spool = lists.include?(name) || name == "owned_integer" || Integer(counts.fetch("spool_pushes")).zero?
+        abort "#{lang} #{name}: unexpected row expansion #{counts}" unless no_spool &&
+          Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("scratch_files")).zero?
+        next unless (rows = owned[name])
+        abort "#{lang} #{name}: expected #{rows} values through owned blocks, got #{counts}" unless
+          Integer(counts.fetch("owned_rows")) == rows && Integer(counts.fetch("reader_rows")) == rows
+      end
+    end
+  end
+
   def self.report(out, traces, checks, timing_dir)
     checks.each do |name, stats|
       deltas = traces.values.map { |t| Integer(t.fetch(name).fetch("session_delta")) }.uniq
@@ -255,6 +277,8 @@ module TypedTrace
     insert("impl/rust/src/executor/pipeline/chain/mixed.rs", /data\.mixed = Some\(m\);/,
            "crate::AUDIT[5].fetch_add(data.len as u64, std::sync::atomic::Ordering::Relaxed);")
     owned = "impl/rust/src/executor/pipeline/owned.rs"
+    insert(owned, /let mut list = Vec::with_capacity\(data\.len\);/,
+           "crate::AUDIT[6].fetch_add(data.len as u64, std::sync::atomic::Ordering::Relaxed);")
     insert(owned, /meter\.release_query\(held .*;/,
            "crate::AUDIT[5].fetch_add(data.len as u64, std::sync::atomic::Ordering::Relaxed);")
     insert(owned, /meter\.release_query\(filtered\);/,
@@ -289,6 +313,7 @@ module TypedTrace
     insert("impl/ts/src/typed_chain.ts", /if \(gather\) meter\.releaseQuery\(data\.length .*;/,
            "globalThis.audit[5] += data.length;")
     owned = "impl/ts/src/integer_cte.ts"
+    insert(owned, /function\* integerListSteps.*\{/, "globalThis.audit[6] += data.length;")
     insert(owned, /meter\.releaseQuery\(held .*;/, "globalThis.audit[5] += data.length;")
     insert(owned, /meter\.releaseQuery\(filtered\);/, "globalThis.audit[6] += data.length;")
     insert("impl/ts/src/typed_positions.ts", /const n = arms\.reduce.*;/, "globalThis.audit[6] += n;")

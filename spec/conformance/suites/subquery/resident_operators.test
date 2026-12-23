@@ -273,3 +273,39 @@ NULL
 4
 NULL
 2
+
+query I nosort
+WITH c AS MATERIALIZED (SELECT k FROM a) SELECT DISTINCT k FROM c ORDER BY k LIMIT 3 OFFSET 1
+----
+2
+3
+NULL
+
+query I nosort
+WITH c AS MATERIALIZED (SELECT k FROM a) SELECT count(DISTINCT k) FROM c
+----
+3
+
+# A nullable operand against an empty list is false. A late match wins
+# even after an unknown comparison in a nonempty list.
+query ITT nosort
+SELECT id,(k IN (SELECT k FROM b WHERE id>100))::text,(k = ANY (SELECT k FROM b))::text FROM a ORDER BY id
+----
+1
+false
+true
+2
+false
+true
+3
+false
+true
+4
+false
+NULL
+5
+false
+NULL
+6
+false
+true

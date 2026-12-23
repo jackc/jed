@@ -36,6 +36,17 @@ export function cteBytes(acct: QueryAccount, buf: CteBuffer): number {
     : buf.rowBytes * buf.length + (buf.mixed?.payload ?? 0);
 }
 
+// Fold a single projected integer column into the ordered point list.
+// The subquery keeps the original result reservation.
+export function* integerListSteps(data: IntegerBlocks) {
+  const out: Row = [];
+  for (const block of data.blocks) {
+    if (shouldCooperate(block[0]!.length)) yield COOPERATE;
+    for (const x of block[0]!) out.push(x === NULL_INTEGER ? nullValue() : intValue(BigInt(x)));
+  }
+  return out;
+}
+
 // Called only for a reference that needs rows, after charging its full scan.
 export function* integerRowsSteps(
   data: IntegerBlocks,

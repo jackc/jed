@@ -296,7 +296,7 @@ import { type Collation, serializeTable, sortKey as collationSortKey } from "./c
 import { Environment } from "./environment.ts";
 import { residentSteps } from "./resident.ts";
 import { ownedWindow, unionPositions } from "./typed_positions.ts";
-import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerRowsSteps } from "./integer_cte.ts";
+import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerListSteps, integerRowsSteps } from "./integer_cte.ts";
 import { groupWindow, groupRow, type GroupOutput, finalizeLaneGroups, groupBytes } from "./group_output.ts";
 import { bindTerminal, hasDecimalExtrema, typedChainSteps, type ChainSource } from "./typed_chain.ts";
 import { bindIntegerFold, INTEGER_BATCH, integerPredicate } from "./integer_pipeline.ts";
@@ -37107,10 +37107,18 @@ export class Engine {
     ctes: CteCtx,
   ): Steps<{ result: InitResult; cost: bigint }> {
     if (slot.result !== null) return { result: slot.result, cost: 0n };
-    const r = yield* this.execHiddenQueryPlanSteps(slot.plan, [], params, ctes);
+    const plan = slot.plan;
+    const owned = !slot.rowValued && (slot.subKind === "in" || slot.subKind === "quantified") &&
+      plan.kind === "select" && !plan.deferredBoundInits &&
+      plan.columnTypes.length === 1 && plan.columnTypes[0]!.kind === "int"
+      ? yield* this.integerCteSteps(plan, [], params, ctes)
+      : null;
+    const r = owned
+      ? { cost: owned.cost, rows: [], list: yield* integerListSteps(owned.data) }
+      : yield* this.execHiddenQueryPlanSteps(plan, [], params, ctes);
     let cost = r.cost;
     const values = (): Value[] => {
-      const out = r.rows.map((row) => subqueryRowValue(row, slot.rowValued));
+      const out = "list" in r ? r.list : r.rows.map((row) => subqueryRowValue(row, slot.rowValued));
       // A host implicit cast reconciling the body's column with the left operand converts each
       // value (host-types.md §5.2).
       // Conversions use a scratch meter. The caller imports the whole

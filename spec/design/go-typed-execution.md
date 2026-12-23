@@ -5540,7 +5540,9 @@ The first resident readers use the following eligibility boundaries.
   Compare canonical keys across scales, keeping original values and
   charging their individual payloads and the comparison work. Keep
   decimal residuals and decimal sort keys on the general path.
-- Membership probes keep the ordered list for point bounds. Batch a
+- A scalar integer membership subquery can fill its ordered list from
+  owned blocks, keeping the same point bounds and result reservation.
+  Convert once per execution without allocating one row per element. Batch a
   fixed-cost integer prefix only within meter headroom, resuming the
   guarded walk at a mixed element or a tight ceiling.
 - Matching ROW_NUMBER orders over materialized integer blocks and

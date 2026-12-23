@@ -1646,13 +1646,19 @@ impl Engine {
         if let Some(r) = slot.result.borrow().as_ref() {
             return Ok((std::rc::Rc::clone(r), 0));
         }
-        let r = self.exec_hidden_query_plan(&slot.plan, &[], params, ctes)?;
-        let mut cost = r.cost;
-        let values = || -> Vec<Value> {
-            r.rows
-                .iter()
-                .map(|row| subquery_row_value(row.clone(), slot.row_valued))
-                .collect()
+        let (rows, mut cost, flat) =
+            if let Some((list, cost)) = self.integer_membership_values(slot, params, ctes)? {
+                (Vec::new(), cost, Some(list))
+            } else {
+                let r = self.exec_hidden_query_plan(&slot.plan, &[], params, ctes)?;
+                (r.rows, r.cost, None)
+            };
+        let values = |rows: Vec<Row>| -> Vec<Value> {
+            flat.unwrap_or_else(|| {
+                rows.into_iter()
+                    .map(|row| subquery_row_value(row, slot.row_valued))
+                    .collect()
+            })
         };
         // A host implicit cast reconciling the body's column with the left operand converts each
         // value (host-types.md §5.2).
@@ -1668,28 +1674,28 @@ impl Engine {
         };
         let result = match slot.kind {
             SubqueryKind::Scalar => {
-                if r.rows.len() > 1 {
+                if rows.len() > 1 {
                     return Err(EngineError::new(
                         SqlState::CardinalityViolation,
                         "more than one row returned by a subquery used as an expression",
                     ));
                 }
-                let value = values().into_iter().next().unwrap_or(Value::Null);
+                let value = values(rows).into_iter().next().unwrap_or(Value::Null);
                 InitResult::Scalar(value_to_rexpr(&value))
             }
             SubqueryKind::Array => InitResult::Scalar(RExpr::ConstArray(Box::new(
-                super::aggregate::array_subquery(&slot.plan, r.rows)?,
+                super::aggregate::array_subquery(&slot.plan, rows)?,
             ))),
-            SubqueryKind::Exists => InitResult::Exists(!r.rows.is_empty() != slot.negated),
+            SubqueryKind::Exists => InitResult::Exists(!rows.is_empty() != slot.negated),
             SubqueryKind::In => {
-                let list = converted(values())?;
+                let list = converted(values(rows))?;
                 if let Some(p) = &slot.points {
                     let _ = p.values.set(list.clone());
                 }
                 InitResult::List(list)
             }
             SubqueryKind::Quantified { .. } => {
-                let elements = converted(values())?;
+                let elements = converted(values(rows))?;
                 if let Some(p) = &slot.points {
                     let _ = p.values.set(elements.clone());
                 }

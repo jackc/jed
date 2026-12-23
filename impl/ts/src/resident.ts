@@ -475,7 +475,7 @@ function* join(
     if (shouldCooperate()) yield COOPERATE;
     const k = encoded(build, i, build.get(buildKey, i), COSTS.hashBuild);
     if (!k) continue;
-    bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + build.extra(i) + k.length;
+    bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + (decimal ? build.extra(i) : 0) + k.length;
     if (!b.phase(running, build.bytes, bytes)) return null;
     const h = hashJoinFnv1a(k),
       list = table.get(h);
@@ -495,6 +495,9 @@ function* join(
     for (let c = 0; c < w; c++) out[c] = c < split ? a!.value(c, l) : z!.value(c - split, r);
     return out;
   }
+  function equal(j: number, k: Uint8Array, x: number) {
+    return decimal ? compareBytes(k, build.keys[j]!.frame) === 0 : build.get(buildKey, j) === x;
+  }
   let joined = 0;
   for (let i = 0; i < probe.n; i++) {
     if (shouldCooperate()) yield COOPERATE;
@@ -503,20 +506,18 @@ function* join(
       bucket = k && table.get(hashJoinFnv1a(k)),
       before = left.length;
     if (k && bucket) {
-      const equal = (j: number) =>
-        decimal ? compareBytes(k, build.keys[j]!.frame) === 0 : build.get(buildKey, j) === x;
       let candidates = 0;
       for (const j of bucket) {
         if (shouldCooperate()) yield COOPERATE;
         m.guard();
         const work = decimal ? Math.min(k.length, build.keys[j]!.frame.length) : k.length;
         m.charge(COSTS.hashProbe * BigInt(work));
-        if (equal(j)) candidates += buildRow + build.extra(j);
+        if (equal(j, k, x)) candidates += decimal ? buildRow + build.extra(j) : buildRow;
       }
       if (!b.phase(running, bytes, candidates, joined)) return null;
       for (const j of bucket) {
         if (shouldCooperate()) yield COOPERATE;
-        if (!equal(j)) continue;
+        if (!equal(j, k, x)) continue;
         if (decimal) {
           m.guard();
           m.charge(operatorCost("eq"));
@@ -525,13 +526,13 @@ function* join(
           m.charge(COSTS.decimalWork * BigInt(work - 1));
           m.guard();
         } else if (on && !on(driver ? j : i, driver ? i : j)) continue;
-        joined += row + probe.extra(i) + build.extra(j);
+        joined += decimal ? row + probe.extra(i) + build.extra(j) : row;
         if (!b.phase(running, bytes, candidates, joined)) return null;
         push(i, j);
       }
     }
     if (edge.kind === "left" && before === left.length) {
-      joined += row + probe.extra(i);
+      joined += decimal ? row + probe.extra(i) : row;
       if (!b.phase(running, bytes, joined)) return null;
       push(i, -1);
     }
@@ -551,26 +552,7 @@ function* join(
   }
   const filtered = decimal ? joined : row * n;
   if (!b.phase(joined, filtered)) return null;
-  if (plan.isAgg) {
-    const out = width(plan.aggSpecs.length);
-    if (!b.phase(filtered, state, MEMORY_ROW, out)) return null;
-    const sums = plan.aggSpecs.map((s) => (s.plan === "sumInt" ? NULL_INTEGER : 0));
-    for (let i = 0; i < n; i++) {
-      if (shouldCooperate()) yield COOPERATE;
-      m.guard();
-      for (let k = 0; k < sums.length; k++) {
-        const s = plan.aggSpecs[k]!;
-        m.charge(COSTS.aggregateAccumulate);
-        if (s.operand) m.guard();
-        const x = s.operand?.kind === "column" ? get(i, s.operand.index) : 1;
-        if (x === NULL_INTEGER) continue;
-        const next = (sums[k] === NULL_INTEGER ? 0 : sums[k]!) + (s.plan === "sumInt" ? x : 1);
-        if (!Number.isSafeInteger(next)) return null;
-        sums[k] = next;
-      }
-    }
-    return b.emit(out, plan, 1, () => sums.map(value));
-  }
+  if (plan.isAgg) return yield* foldMatches(plan, b, state, filtered, n, get);
   const out = filtered + n * plan.order.length * MEMORY_VALUE;
   if (plan.order.length && !b.phase(out, out)) return null;
   const end = Math.min(n, Number(plan.limit ?? BigInt(n)) + Number(plan.offset ?? 0n));
@@ -588,4 +570,35 @@ function* join(
     const p = positions ? positions[i]! : i;
     return fill([], left[p]!, right[p]!);
   });
+}
+
+// Consume positions without constructing joined rows. Keep the hot fold
+// independent of key encoding, bucket collisions and residual evaluation.
+function* foldMatches(
+  plan: SelectPlan,
+  b: Budget,
+  state: number,
+  filtered: number,
+  n: number,
+  get: (i: number, c: number) => number,
+): Steps<Emitter | null> {
+  const m = b.meter;
+  const out = width(plan.aggSpecs.length);
+  if (!b.phase(filtered, state, MEMORY_ROW, out)) return null;
+  const sums = plan.aggSpecs.map((s) => (s.plan === "sumInt" ? NULL_INTEGER : 0));
+  for (let i = 0; i < n; i++) {
+    if (shouldCooperate()) yield COOPERATE;
+    m.guard();
+    for (let k = 0; k < sums.length; k++) {
+      const s = plan.aggSpecs[k]!;
+      m.charge(COSTS.aggregateAccumulate);
+      if (s.operand) m.guard();
+      const x = s.operand?.kind === "column" ? get(i, s.operand.index) : 1;
+      if (x === NULL_INTEGER) continue;
+      const next = (sums[k] === NULL_INTEGER ? 0 : sums[k]!) + (s.plan === "sumInt" ? x : 1);
+      if (!Number.isSafeInteger(next)) return null;
+      sums[k] = next;
+    }
+  }
+  return b.emit(out, plan, 1, () => sums.map(value));
 }

@@ -77,6 +77,41 @@ impl CteBuffer {
 }
 
 impl Engine {
+    // An init plan retains a scalar list in encounter order. Give it the
+    // same reservation as the projected rows, without allocating those rows.
+    pub(crate) fn integer_membership_values(
+        &self,
+        slot: &InitPlan,
+        params: &[Value],
+        ctx: CteCtx,
+    ) -> Result<Option<(Vec<Value>, i64)>> {
+        let QueryPlan::Select(plan) = slot.plan.as_ref() else {
+            return Ok(None);
+        };
+        if slot.row_valued
+            || !matches!(
+                slot.kind,
+                SubqueryKind::In | SubqueryKind::Quantified { .. }
+            )
+            || plan.deferred_bound_inits
+            || !matches!(plan.column_types.as_slice(), [ResolvedType::Int(_)])
+        {
+            return Ok(None);
+        }
+        let Some((CteBuffer::Integers(data), cost)) =
+            self.integer_cte(&slot.plan, &[], params, ctx)?
+        else {
+            return Ok(None);
+        };
+        let meter = self.session.new_meter();
+        let mut list = Vec::with_capacity(data.len);
+        for block in &data.blocks {
+            meter.poll()?;
+            list.extend(block[0].iter().map(|v| v.map_or(Value::Null, Value::Int)));
+        }
+        Ok(Some((list, cost)))
+    }
+
     pub(crate) fn integer_cte(
         &self,
         query: &QueryPlan,
