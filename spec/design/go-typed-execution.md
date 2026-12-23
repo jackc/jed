@@ -5378,3 +5378,9 @@ Commit that work with the position and all reached windows. A coefficient
 outside the bounded representation or a possible guard crossing resumes
 the ordered evaluator at that input. Keep the exact scale, rounding and
 error rules of [decimal arithmetic](decimal.md) on either path.
+
+When TypeScript reads an exact safe integer coefficient, it can count
+the operand's base-10,000 groups before converting to bigint. Use that
+count only for multiplication work, which charges at least one group
+even for zero. Invalidate the count when the current slot requires exact
+decoding. Addition and subtraction still use the aligned widths.

@@ -84,3 +84,21 @@ SELECT p,z FROM (SELECT price*qty AS p,id*1000000000 AS z FROM win_price ORDER B
 
 statement error 22003
 SELECT p,z FROM (SELECT price*qty AS p,id*1000000000 AS z FROM win_price ORDER BY id) d LIMIT 2 OFFSET 1
+
+# Recompute the operand width when a packed quantity crosses the
+# safe-integer boundary. Rows two and four each owe three extra units.
+# max_cost: 28
+# cost: 27
+query ID nosort
+SELECT id,p FROM (SELECT id,price*qty AS p FROM win_price ORDER BY id) d LIMIT 5
+----
+1
+3.60
+2
+152407296.15
+3
+NULL
+4
+-90071992547409.93
+5
+NULL

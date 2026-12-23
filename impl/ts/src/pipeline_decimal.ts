@@ -9,7 +9,9 @@ import { colAtNow, colNumSlot, type PNode, type Span, storedIndex, storedLeaf } 
 import type { BatchWork } from "./typed_chain.ts";
 import { isDecimal, isInteger } from "./types.ts";
 
-export type DecimalSlot = { scale: number; value: bigint | null };
+// mulGroups caches the operand work for a known safe coefficient.
+// Zero means compute it from the exact bigint when multiplication needs it.
+export type DecimalSlot = { scale: number; value: bigint | null; mulGroups: number };
 export type DecimalOp = (node: PNode, i: number) => boolean;
 type Coefficient = bigint | null | undefined;
 
@@ -35,7 +37,13 @@ function coefficient(d: Decimal): Coefficient {
   return d.neg ? -n : n;
 }
 
-function stored(c: number, scale: number, width: number, shared?: IntegerReader) {
+function stored(
+  slot: DecimalSlot,
+  c: number,
+  scale: number,
+  width: number,
+  shared?: IntegerReader,
+) {
   const factor = 10n ** BigInt(Math.max(0, -scale));
   const bias = width ? 1n << BigInt(width * 8 - 1) : 0n;
   const empty = new Uint8Array(0);
@@ -44,8 +52,15 @@ function stored(c: number, scale: number, width: number, shared?: IntegerReader)
   const views = new WeakMap<Uint8Array, DataView>();
   return (node: PNode, i: number): Coefficient => {
     const n = shared ? shared(node, i) : colNumSlot(node, i, c);
+    if (Number.isSafeInteger(n)) {
+      // A safe integer has at most 16 digits. Count work before
+      // conversion, including the one group charged for zero.
+      const m = Math.abs(n);
+      slot.mulGroups = m < 1e8 ? (m < 1e4 ? 1 : 2) : m < 1e12 ? 3 : 4;
+      return BigInt(n);
+    }
+    slot.mulGroups = 0;
     if (n === NULL_INTEGER) return null;
-    if (Number.isSafeInteger(n)) return BigInt(n);
     const leaf = storedLeaf(node, i);
     if (leaf && width) {
       if (!leaf.span(storedIndex(node, i), c, span)) return null;
@@ -105,7 +120,7 @@ function column(
     if (prior[c]) return prior[c];
     const col = ints[c];
     if (!col) return null;
-    const slot: DecimalSlot = { scale: 0, value: null };
+    const slot: DecimalSlot = { scale: 0, value: null, mulGroups: 0 };
     ops.push((_, i) => {
       const v = col[i]!;
       slot.value = v === NULL_INTEGER ? null : BigInt(v);
@@ -119,8 +134,8 @@ function column(
   if (scale < -38 || scale > maxScale) return null;
   // Keep the exact value read for integers outside the safe range.
   const shared = !t.fixedDec && inputs.repeated(c) ? inputs.column(c) : undefined;
-  const read = stored(c, scale, t.fixedDec?.width ?? 0, shared);
-  const slot: DecimalSlot = { scale: Math.max(0, scale), value: null };
+  const slot: DecimalSlot = { scale: Math.max(0, scale), value: null, mulGroups: 0 };
+  const read = stored(slot, c, scale, t.fixedDec?.width ?? 0, shared);
   ops.push((node, i) => {
     const v = read(node, i);
     if (v === undefined) return false;
@@ -158,7 +173,7 @@ export function bindDecimal(
     const value = expr.kind === "constInt" ? expr.value : coefficient(expr.value);
     if (value === undefined || scale > maxScale) return null;
     const key = `${expr.kind}:${scale}:${value}`;
-    return stage.slots.get(key) ?? stage.intern(key, { scale, value });
+    return stage.slots.get(key) ?? stage.intern(key, { scale, value, mulGroups: 0 });
   }
   if (expr.kind === "column") {
     const key = `column:${expr.index}`;
@@ -184,7 +199,7 @@ export function bindDecimal(
     b = right.slot;
   const scale = op === "mul" ? a.scale + b.scale : Math.max(a.scale, b.scale);
   if (scale > maxScale) return null;
-  const slot: DecimalSlot = { scale, value: null };
+  const slot: DecimalSlot = { scale, value: null, mulGroups: 0 };
   const binding = stage.intern(key, slot);
   const da = scale - a.scale,
     db = scale - b.scale;
@@ -199,7 +214,7 @@ export function bindDecimal(
     }
     let w: number, v: bigint;
     if (op === "mul") {
-      w = Math.max(1, sizeOf(x)) * Math.max(1, sizeOf(y));
+      w = (a.mulGroups || Math.max(1, sizeOf(x))) * (b.mulGroups || Math.max(1, sizeOf(y)));
       v = x * y;
     } else {
       const lhs = da ? x * fx : x;
@@ -249,9 +264,10 @@ export class DecimalTotals {
     const count = this.counts[i]!;
     const old = this.sizes[i]!;
     const before = count === 0 ? (this.scale + 3) >> 2 : old;
-    this.work = Math.max(1, before, sizeOf(x)) - 1;
+    const groups = sizeOf(x);
+    this.work = Math.max(1, before, groups) - 1;
     const sum = count === 0 ? x : this.sums[i]! + x;
-    const size = sizeOf(sum);
+    const size = count === 0 ? groups : sizeOf(sum);
     this.change = (size - old) * MEMORY_DECIMAL_GROUP;
     this.sums[i] = sum;
     this.sizes[i] = size;
