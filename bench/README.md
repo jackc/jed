@@ -92,6 +92,8 @@ measure filters on stored values, products and aliases before LIMIT and GROUP BY
 The [decimal extrema results](typed-execution/results/2026-12-23-decimal-extrema/report.md)
 measure whole and grouped MIN and MAX, including shared computed operands,
 ordering and Rust group storage.
+The [decimal grouping results](typed-execution/results/2026-12-23-decimal-keys/report.md)
+compare stored and computed group keys, shared products and inline aliases.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
