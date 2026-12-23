@@ -85,6 +85,8 @@ The [TypeScript query order results](typed-execution/results/2026-12-22-ts-order
 compare filtered integer aggregates before and after those windows.
 The [terminal text results](typed-execution/results/2026-12-23-terminal-text/report.md)
 measure text predicates and output aliases in both query orders.
+The [terminal decimal results](typed-execution/results/2026-12-23-terminal-decimal/report.md)
+measure exact arithmetic through LIMIT and OFFSET and the effect on later aggregates.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
