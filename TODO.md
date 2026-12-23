@@ -680,7 +680,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     on stored columns, computed expressions and inline aliases.
   - [x] [Retain decimal extrema in Rust and TypeScript](spec/design/go-typed-execution.md#decimal-extrema-in-rust-and-typescript)
     through whole and grouped folds, computed operands and ordering.
-  - [ ] [Group by decimal keys in Rust and TypeScript](spec/design/go-typed-execution.md#decimal-grouping-keys-in-rust-and-typescript)
+  - [x] [Group by decimal keys in Rust and TypeScript](spec/design/go-typed-execution.md#decimal-grouping-keys-in-rust-and-typescript)
     for stored columns, computed expressions and inline aliases.
 
 ---

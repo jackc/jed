@@ -109,10 +109,11 @@ impl Project {
             } else {
                 plan.group_exprs.get(c - types.len())?
             };
+            let exact = decimal_operand(key, types);
             if let RExpr::Column(i) = key {
-                columns.insert((*i, false), 0);
+                columns.insert((*i, exact), 0);
             }
-            fields.push((key, false));
+            fields.push((key, exact));
         }
         let mut operands = Vec::with_capacity(plan.agg_specs.len());
         for spec in &plan.agg_specs {
@@ -523,6 +524,7 @@ struct Budget {
     original: i64,
     input_width: i64,
     state: i64,
+    key_payload: i64,
     output: i64,
     held: i64,
 }
@@ -537,11 +539,12 @@ impl Budget {
         self.held = bytes;
         true
     }
-    fn groups(&mut self, meter: &Meter, n: i64) -> bool {
+    fn groups(&mut self, meter: &Meter, n: i64, payload: i64) -> bool {
+        self.key_payload += payload;
         let state = if self.reference == 0 && !self.eager {
-            self.held + self.state
+            self.held + self.state + payload
         } else {
-            n * self.state
+            n * self.state + self.key_payload
         };
         if self.work.is_some_and(|w| state > w) {
             return false;
@@ -591,16 +594,60 @@ impl Budget {
     }
 }
 
+// The map contains only ordinals. Transfer the keys to group output in
+// first-appearance order without converting them back to SQL values.
+#[derive(Default)]
+struct GroupIndex<K> {
+    positions: HashMap<Option<K>, usize>,
+    keys: Vec<Option<K>>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash> GroupIndex<K> {
+    fn probe(
+        &mut self,
+        key: Option<K>,
+        payload: i64,
+        budget: &mut Budget,
+        meter: &Meter,
+    ) -> std::result::Result<usize, ()> {
+        match self.positions.entry(key) {
+            Entry::Occupied(e) => Ok(*e.get()),
+            Entry::Vacant(e) => {
+                let at = self.keys.len();
+                if !budget.groups(meter, at as i64 + 1, payload) {
+                    return Err(());
+                }
+                self.keys.push(key);
+                e.insert(at);
+                Ok(at)
+            }
+        }
+    }
+}
+
+enum Groups {
+    Whole,
+    Integer(usize, GroupIndex<i64>),
+    Decimal(fixed::Slot, GroupIndex<i128>),
+}
+impl Groups {
+    fn len(&self) -> usize {
+        match self {
+            Self::Whole => 1,
+            Self::Integer(_, index) => index.keys.len(),
+            Self::Decimal(_, index) => index.keys.len(),
+        }
+    }
+}
+
 struct Chain {
     fixed: fixed::Program,
     text_cols: Vec<usize>,
     stages: Vec<Project>,
     test: Option<Test>,
-    key: Option<usize>,
+    groups: Groups,
     folds: Vec<Fold>,
     totals: Vec<Vec<fixed::Total>>,
-    index: HashMap<Option<i64>, usize>,
-    keys: Vec<Option<i64>>,
     budget: Budget,
     kept: i64,
     done: bool,
@@ -616,7 +663,7 @@ impl Chain {
     ) -> Option<Self> {
         let direct = producers.is_empty() && data.is_none();
         if plan.group_keys.len() > 1
-            || (!direct && !plan.group_exprs.is_empty())
+            || (data.is_some() && !plan.group_exprs.is_empty())
             || plan.agg_specs.is_empty()
             || db.explain_actual.borrow().is_some()
         {
@@ -643,12 +690,13 @@ impl Chain {
         // one final projection after the consumer's residual WHERE.
         let computed = data.is_none()
             && !direct
-            && plan.agg_specs.iter().any(|s| {
-                matches!(
-                    s.operand,
-                    Some(RExpr::Arith { .. } | RExpr::ConstDecimal(_))
-                )
-            });
+            && (!plan.group_exprs.is_empty()
+                || plan.agg_specs.iter().any(|s| {
+                    matches!(
+                        s.operand,
+                        Some(RExpr::Arith { .. } | RExpr::ConstDecimal(_))
+                    )
+                }));
         let (key, test, operands) = if direct || computed {
             let (stage, operands) =
                 Project::aggregate(plan, schema, &mut text, &mut fixed, direct)?;
@@ -676,11 +724,14 @@ impl Chain {
             .zip(operands)
             .map(|(spec, operand)| Fold::bind(spec, operand, &text, &fixed, &mut totals))
             .collect::<Option<Vec<_>>>()?;
-        if key
-            .is_some_and(|i| text[i].is_some() || fixed.columns.get(i).is_some_and(Option::is_some))
-        {
-            return None;
-        }
+        let groups = match key {
+            None => Groups::Whole,
+            Some(i) if text[i].is_some() => return None,
+            Some(i) => match fixed.columns.get(i).copied().flatten() {
+                Some(slot) => Groups::Decimal(slot, GroupIndex::default()),
+                None => Groups::Integer(i, GroupIndex::default()),
+            },
+        };
         let width = plan.group_keys.len();
         let work = (key.is_some() && db.blocking_spill_eligible(plan))
             .then_some(db.session.work_mem as i64);
@@ -692,6 +743,7 @@ impl Chain {
         let budget = Budget {
             work,
             state,
+            key_payload: 0,
             held: 0,
             eager: false,
             reference: data.map_or(0, |d| d.row_bytes),
@@ -704,33 +756,19 @@ impl Chain {
             text_cols,
             stages,
             test,
-            key,
+            groups,
             folds,
             totals: totals.into_iter().map(|_| Vec::new()).collect(),
-            index: HashMap::new(),
-            keys: Vec::new(),
             budget,
             kept: 0,
             done: false,
         })
     }
 
-    fn create(
-        keys: &mut Vec<Option<i64>>,
-        folds: &mut [Fold],
-        totals: &mut [Vec<fixed::Total>],
-        budget: &mut Budget,
-        key: Option<i64>,
-        meter: &Meter,
-    ) -> std::result::Result<usize, ()> {
-        let at = keys.len();
-        if !budget.groups(meter, at as i64 + 1) {
-            return Err(());
-        }
+    fn create(folds: &mut [Fold], totals: &mut [Vec<fixed::Total>]) {
         for column in totals {
             column.push(fixed::Total::default());
         }
-        keys.push(key);
         for op in folds {
             match op {
                 Fold::Integer(op, values) => values.push(match op {
@@ -745,7 +783,6 @@ impl Chain {
                 Fold::Decimal { .. } => {}
             }
         }
-        Ok(at)
     }
 
     #[inline]
@@ -788,26 +825,20 @@ impl Chain {
             Source::Block(cols, i) => cols[c][i],
             Source::Leaf(..) => unreachable!(),
         };
-        let at = if let Some(c) = self.key {
-            let key = get(c);
-            match self.index.entry(key) {
-                Entry::Occupied(e) => *e.get(),
-                Entry::Vacant(e) => {
-                    let at = Self::create(
-                        &mut self.keys,
-                        &mut self.folds,
-                        &mut self.totals,
-                        &mut self.budget,
-                        key,
-                        meter,
-                    )?;
-                    e.insert(at);
-                    at
-                }
+        let n = self.groups.len();
+        let at = match &mut self.groups {
+            Groups::Whole => 0,
+            Groups::Integer(c, index) => index.probe(get(*c), 0, &mut self.budget, meter)?,
+            Groups::Decimal(slot, index) => {
+                let key = self.fixed.values[slot.index];
+                let payload = key.map_or(0, fixed::payload) as i64;
+                *pending += payload * COSTS.hash_key;
+                index.probe(key, payload, &mut self.budget, meter)?
             }
-        } else {
-            0
         };
+        if at == n {
+            Self::create(&mut self.folds, &mut self.totals);
+        }
         *pending += self.folds.len() as i64 * COSTS.aggregate_accumulate;
         for op in &mut self.folds {
             match *op {
@@ -900,7 +931,7 @@ impl Chain {
 
     fn finish(self, plan: &SelectPlan, env: &EvalEnv, meter: &mut Meter) -> Result<Emitter> {
         meter.release_query(self.budget.held);
-        output::finalize(self.keys, self.folds, self.totals, plan, meter)?.emit(
+        output::finalize(self.groups, self.folds, self.totals, plan, meter)?.emit(
             self.budget.work,
             plan,
             env,
@@ -975,18 +1006,11 @@ fn scan_leaves(
     meter: &mut Meter,
 ) -> Result<Option<i64>> {
     // A whole-table fold owns one group even if WHERE rejects every row.
-    if fold.key.is_none()
-        && Chain::create(
-            &mut fold.keys,
-            &mut fold.folds,
-            &mut fold.totals,
-            &mut fold.budget,
-            None,
-            meter,
-        )
-        .is_err()
-    {
-        return Ok(None);
+    if matches!(fold.groups, Groups::Whole) {
+        if !fold.budget.groups(meter, 1, 0) {
+            return Ok(None);
+        }
+        Chain::create(&mut fold.folds, &mut fold.totals);
     }
     let mut scan = store.store_scan(bound, reverse);
     let mut eager_input = 0;
@@ -1042,7 +1066,11 @@ fn scan_leaves(
         if eager.is_some()
             && !fold.budget.admit(
                 meter,
-                eager_input.max(survivors + fold.keys.len() as i64 * fold.budget.state),
+                eager_input.max(
+                    survivors
+                        + fold.groups.len() as i64 * fold.budget.state
+                        + fold.budget.key_payload,
+                ),
             )
         {
             declined = true;
@@ -1105,7 +1133,7 @@ pub(crate) fn direct(
         meter.rewind(mark);
         return Ok(None);
     };
-    let output = output::finalize(fold.keys, fold.folds, fold.totals, plan, meter)?;
+    let output = output::finalize(fold.groups, fold.folds, fold.totals, plan, meter)?;
     meter.release_query(fold.budget.held);
     if eager && !output.try_overlap(survivors, meter) {
         meter.rewind(mark);
@@ -1179,7 +1207,7 @@ pub(super) fn materialized(
                 meter,
                 fold.stages.first(),
                 fold.kept,
-                fold.keys.len() as i64,
+                fold.groups.len() as i64,
             )
         {
             meter.rewind(mark);

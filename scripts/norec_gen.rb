@@ -7592,6 +7592,18 @@ def gen_leaf_pipeline_group(seed)
   # A primary-key range and residual predicate select the same rows
   # directly. Repeating the product in three folds retains all three charges.
   range = "id>=#{kept.last.first} AND id<=#{kept.first.first}"
+  # Group a product directly, through a projected alias, and behind a
+  # CASE barrier. Check even the NULL group and repeated zero products.
+  products = kept.group_by { |_, p, n| p * n if p && n }
+  groups = products.sort_by { |key, _| [key ? 0 : 1, key.to_i] }.flat_map do |key, members|
+    [key ? "#{key}.00" : "NULL", members.size.to_s, members.map(&:first).min.to_s]
+  end
+  [test, control].each do |condition|
+    sql = "SELECT price*qty,count(*),min(id) FROM prices WHERE #{range} AND #{condition}"
+    q(out, "DII", "#{sql} GROUP BY price*qty ORDER BY 1", groups)
+    body = "SELECT id,price*qty AS p FROM prices WHERE #{condition} ORDER BY id DESC LIMIT 623 OFFSET 7"
+    q(out, "DII", "SELECT p+0.00,count(*),min(id) FROM (#{body}) d GROUP BY p+0.00 ORDER BY 1", groups)
+  end
   # Direct products and arithmetic over an inline alias must retain the
   # same signed winners. CASE forces ordinary evaluation on the same rows.
   extrema = kept.group_by { |id,| id % 37 }.map do |k, group|

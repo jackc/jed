@@ -146,7 +146,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 				continue
 			}
 			ct := store.colTypes[ord]
-			if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafTextKey(&ct) || leafBool(&ct)) {
+			if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafTextKey(&ct) || leafBool(&ct) || fixedDecimalColumn(&ct) || variableDecimal(&ct)) {
 				return false
 			}
 		}
@@ -662,8 +662,17 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			return gi
 		}
 		var leaf leafFold
-		packed := true
+		// Decimal keys need both coefficient words. The older expression
+		// scratch and the index seeded from a row prefix use single words.
+		packed, decimalKey := true, false
+		for _, t := range plan.groupExprTypes {
+			decimalKey = decimalKey || t.kind == rtDecimal
+		}
 		for _, col := range gset.keyCols {
+			if col < len(store.colTypes) && fixedDecimalColumn(&store.colTypes[col]) {
+				decimalKey = true
+				continue
+			}
 			if col < len(store.colTypes) && !leafGroupKey(&store.colTypes[col]) {
 				packed = false
 				break
@@ -671,9 +680,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		var native *packedGroupKeys
 		var expr *leafExpressions
-		if packed && len(plan.groupExprs) > 0 {
+		if packed && (decimalKey || len(plan.groupExprs) > 0) {
 			native = bindPackedGroupKeys(plan, store.colTypes, env)
-			if native == nil {
+			if native == nil && decimalKey {
+				packed = false
+			} else if native == nil {
 				expr = bindLeafExpressions(plan.groupExprs, keyCols, store.colTypes, env)
 				packed = expr != nil
 			}
@@ -703,7 +714,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 				leaf = func(n *pnode, first, last int) (int, error) {
 					p := groupedFold
-					if p == nil || n.packed == nil || !p.eligible(n.packed.dirs) {
+					if p == nil || decimalKey && len(groups) != 0 || n.packed == nil || !p.eligible(n.packed.dirs) {
 						return 0, nil
 					}
 					l := n.packed.dirs
@@ -1363,7 +1374,7 @@ func (r aggregateReuse) finalizeRow(keys []Value, accs []*acc) (storedRow, error
 }
 
 // Keep original key values on the groups. Index only the equality
-// representation, using the ordinary row key for tuples.
+// representation, using the ordinary row key for tuples and decimals.
 type laneGroupIndex struct {
 	words  map[int64]int
 	text   map[string]int
@@ -1376,7 +1387,7 @@ func newLaneGroupIndex() laneGroupIndex {
 }
 
 func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
-	if len(keys) > 1 {
+	if len(keys) > 1 || keys[0].kind == ValDecimal {
 		if idx.tuples == nil {
 			return 0, false
 		}
@@ -1396,7 +1407,7 @@ func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
 }
 
 func (idx *laneGroupIndex) insert(keys []Value, id int) {
-	if len(keys) > 1 {
+	if len(keys) > 1 || keys[0].kind == ValDecimal {
 		if idx.tuples == nil {
 			idx.tuples = newKeyMap[int]()
 		}
@@ -2016,7 +2027,7 @@ func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *b
 // Computed keys use the same equality carriers as stored keys (memory.md §5.4).
 func groupLaneResult(t resolvedType) bool {
 	switch t.kind {
-	case rtBool, rtFloat32, rtFloat64, rtText:
+	case rtBool, rtFloat32, rtFloat64, rtText, rtDecimal:
 		return true
 	case rtInt:
 		return t.intTy.classInteger()

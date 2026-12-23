@@ -3111,7 +3111,12 @@ impl Engine {
                 } else {
                     match store.col_types().get(ord) {
                         Some(ColType::Scalar(s))
-                            if s.class_integer() || s.is_float() || s.is_text() || s.is_bool() => {}
+                            if s.class_integer()
+                                || s.is_float()
+                                || s.is_text()
+                                || s.is_bool()
+                                || s.is_decimal() => {}
+                        Some(ColType::FixedDecimal { .. }) => {}
                         Some(ColType::Host(e)) if e.is_int() => {}
                         _ => return false,
                     }

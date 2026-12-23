@@ -761,11 +761,10 @@ group entries, membership bounds and sort charges. If an input spills,
 transfer the resident prefix in order. If the group or membership state
 could exceed its budget, use the ordinary bounded fold.
 
-Keep the [shared execution choice](memory.md#54-lanes) for decimal
-group keys. Base scans collect the ordinary input in typed blocks and
-complete filtering before grouping. Derived tables and CTEs can reuse
-their owned blocks. The streaming group lane has a different reservation
-and evaluation schedule and retains its existing eligibility.
+These measurements predate the [streaming decimal grouping
+extension](#decimal-grouping-keys-in-rust-and-typescript). The original
+resident implementation collected scan input and completed filtering
+before grouping. Materialized relations can still reuse their owned blocks.
 
 [Shared cases](../conformance/suites/query/typed_decimal.test) include
 zero and −2⁶⁴, which have identical low words, and two readers of one
@@ -5452,6 +5451,12 @@ decimal at its original scale only when a selected row, an expression or
 the ordinary executor reads the value.
 
 ### Decimal grouping keys in Rust and TypeScript
+
+All three cores now include decimal keys in the [grouped scan and
+inline pipeline schedule](memory.md#54-lanes). This removes input and
+computed-key spools for eligible plans, changing their memory peaks.
+The ordinary columnar fold uses canonical numeric equality for variable
+scales, tuples and expressions outside the native program.
 
 For a single fixed decimal grouping expression, the bound slot gives
 every row the same display scale. Group by the full signed coefficient

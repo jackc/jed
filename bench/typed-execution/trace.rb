@@ -71,6 +71,19 @@ module TypedTrace
             Integer(counts.fetch("group_rows")) == checks.fetch(name).fetch(:rows) &&
             Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")).zero? && files[name].zero?
         end
+        # One product feeds both a group key and SUM. The final
+        # projection above an alias adds one operation per input.
+        { "price" => [100_000, 0, 100_000], "wide" => [10_000, 0, 0],
+          "product" => [100_000, 100_000, 94_737], "alias" => [50_000, 50_000, 0],
+          "shift" => [50_000, 100_000, 0] }.each do |suffix, (scanned, ops, adds)|
+          name = "decimal_key_#{suffix}"
+          counts = results.fetch(name)
+          abort "#{lang} #{name}: unexpected decimal grouping #{counts}" unless
+            Integer(counts.fetch("pipeline_batch_rows")) == scanned && Integer(counts.fetch("decimal_ops")) == ops &&
+            Integer(counts.fetch("total_adds")) == adds &&
+            Integer(counts.fetch("group_rows")) == checks.fetch(name).fetch(:rows) &&
+            Integer(counts.fetch("packed_rows")).zero? && Integer(counts.fetch("spool_pushes")).zero? && files[name].zero?
+        end
       end
       { "resident" => 10_000, "base_filtered" => 80_000, "control_ghaving_rank" => 100_000,
         "control_totals_pair" => 100_000, "control_totals_expr" => 100_000,

@@ -374,7 +374,7 @@ contract, because it decides what a statement reserves:
   expression. Both qualify with an integer layout class (an integer,
   `date`, `time`, `timestamp` or `timestamptz`,
   [layout-classes.md](layout-classes.md) §3), a float32 or float64 layout
-  with the scalar float carrier, or the scalar text or Boolean carrier. Each expression
+  with the scalar float carrier, or a scalar text, Boolean or decimal carrier. Each expression
   must also be on the safe-to-discard allowlist ([cost.md](cost.md) §6.1).
   The choice is made after the uncorrelated pass (cost.md "Subqueries"), so an uncorrelated subquery key such as
   `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of
@@ -399,6 +399,13 @@ contract, because it decides what a statement reserves:
   Keep FALSE, TRUE and NULL separate in both single and tuple keys.
   This lets grouped scans and inline producers retain just the groups.
   Host-defined equality remains outside this extension.
+- *Decimal key.* Include fixed and variable decimal columns, decimal
+  expression results and inline decimal outputs. Use numeric equality
+  independent of scale, preserving the first display scale for output
+  and spill. Charge each incoming representation's payload for hashing,
+  and the first representation's payload in the group entry. This extends
+  the same reservation and hand-over schedule to decimal keys so a scan
+  can retain just the groups, even when a coefficient needs multiple words.
 - *Text key.* A text value can use the same grouping lane
   because every supported collation uses [byte equality](collation.md)
   for grouping. A non-NULL key adds its UTF-8 byte length to the entry

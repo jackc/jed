@@ -34099,7 +34099,7 @@ export class Engine {
     const keyType = grouped ? store.columnTypes()[keyCol] : undefined;
     const readKeyValue =
       keyType?.kind === "scalar" &&
-      (isBool(keyType.scalar) || isFloat(keyType.scalar) || isText(keyType.scalar));
+      (isBool(keyType.scalar) || isFloat(keyType.scalar) || isText(keyType.scalar) || isDecimal(keyType.scalar));
     const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
     const keyValue = (x: bigint): Value =>
       keyHost === undefined ? intValue(x) : intEntryValue(keyHost, x);
@@ -34330,7 +34330,7 @@ export class Engine {
             } else if (readKeyValue) {
               // Text can be deferred. The integer slot reader reserves NaN and infinity.
               kv = colAtNow(n, i, keyCol) ?? (yield* readLeafColumnSteps(n, i, keyCol));
-              if (kv.kind === "text") chargeHashKey(meter, kv);
+              if (kv.kind === "text" || kv.kind === "decimal") chargeHashKey(meter, kv);
             } else {
               kn = colNumSlot(n, i, keyCol);
               if (Number.isNaN(kn)) kv = colAt(n, i, keyCol);
@@ -35835,7 +35835,7 @@ export class Engine {
   private *typedChainAggregateSteps(
     plan: SelectPlan, chain: PipelineChain | null, env: EvalEnv, meter: Meter,
   ): Steps<Emitter | null> {
-    if (plan.groupKeys.length > 1 || plan.groupExprs.length || this.explainActualProfile !== null)
+    if (plan.groupKeys.length > 1 || (!chain && plan.groupExprs.length) || this.explainActualProfile !== null)
       return null;
     const grouped = plan.groupKeys.length === 1;
     let source: ChainSource;
@@ -59856,6 +59856,7 @@ export function resolveRangeCtor(
 // Computed keys use the same equality carriers as stored keys (memory.md §5.4).
 function groupLaneResult(t: ResolvedType): boolean {
   switch (t.kind) {
+    case "decimal":
     case "bool":
     case "float":
     case "text":
@@ -61162,6 +61163,7 @@ function hostLiteralSlots(
 // One key type per grouping lane. Map uses SameValueZero for numbers,
 // so both zeros share a bucket, as do all NaNs. Keep the first Value for output.
 export function laneGroupKey(v: Value): bigint | number | string | null {
+  if (v.kind === "decimal") return distinctRowKey([v]);
   if (v.kind === "bool") return v.value ? 1 : 0;
   if (v.kind === "text") return v.text;
   if (v.kind === "f32" || v.kind === "f64") return v.value;

@@ -104,8 +104,16 @@ pub(crate) struct LaneGroupIndex {
 }
 
 impl LaneGroupIndex {
+    // Decimal equality ignores scale. Reuse the canonical row index.
+    fn single(keys: &[Value]) -> Option<&Value> {
+        match keys {
+            [key] if !matches!(key, Value::Decimal(_)) => Some(key),
+            _ => None,
+        }
+    }
+
     pub(crate) fn get(&self, keys: &[Value], groups: &[(Row, Vec<Acc>)]) -> Option<usize> {
-        if let [key] = keys {
+        if let Some(key) = Self::single(keys) {
             match key {
                 Value::Text(s) => self.text.get(s).copied(),
                 _ => match group_lane_key(key) {
@@ -120,7 +128,7 @@ impl LaneGroupIndex {
     }
 
     pub(crate) fn insert(&mut self, keys: &[Value], group: usize) {
-        let [key] = keys else {
+        let Some(key) = Self::single(keys) else {
             self.tuples.insert(self.tuples.hash(keys.iter()), group);
             return;
         };

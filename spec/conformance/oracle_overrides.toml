@@ -2612,3 +2612,13 @@ reason = "Both logical multiplications are charged on each row. The statement re
 file = "subquery/pipeline_decimal_extrema.test"
 sql = "SELECT k,min(price*qty),max(price*qty) FROM prices GROUP BY k ORDER BY k"
 reason = "With spill disabled the grouped fold exceeds the 128-byte query memory limit (memory.md §6). PostgreSQL has no corresponding query account."
+
+[[override]]
+file = "subquery/pipeline_decimal_keys.test"
+sql = "SELECT wide,count(*) FROM prices GROUP BY wide"
+reason = "The query account cannot retain the groups in 128 bytes with spill disabled (memory.md §6). PostgreSQL has no matching query account."
+
+[[override]]
+file = "subquery/pipeline_decimal_keys.test"
+sql = "SELECT price*qty,count(*),sum(price*qty) FROM prices GROUP BY price*qty ORDER BY price*qty"
+reason = "The product used in the grouping key and SUM reaches the cost ceiling of 177 (cost.md §3). PostgreSQL has no matching cost ceiling."

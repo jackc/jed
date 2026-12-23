@@ -1075,7 +1075,10 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
 /// Computed keys use the same equality carriers as stored keys (memory.md §5.4).
 pub(crate) fn group_lane_result(t: &ResolvedType) -> bool {
     match t {
-        ResolvedType::Bool | ResolvedType::Float(_) | ResolvedType::Text => true,
+        ResolvedType::Bool
+        | ResolvedType::Float(_)
+        | ResolvedType::Text
+        | ResolvedType::Decimal => true,
         ResolvedType::Int(s) => s.class_integer(),
         ResolvedType::Host(h) => h.preloaded() && h.value_kind.is_some() && h.is_int(),
         _ => false,

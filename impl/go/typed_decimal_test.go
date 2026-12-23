@@ -360,10 +360,27 @@ func TestTypedDecimalKeys(t *testing.T) {
 			"INSERT INTO t SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%5-2)*184467440737095516.16 END,CASE WHEN g%7=0 THEN NULL ELSE (g%11-5)*100 END,(g%31-15)/100.0,CASE WHEN g%17=0 THEN NULL WHEN g%2=0 THEN '' ELSE 'x' END FROM generate_series(1,1103) g",
 		})
 		tools := s.engine.session.lane
-		const cte = "WITH c AS MATERIALIZED (SELECT id,w,n,x,tag FROM t) "
+		// Direct decimal groups now use the streaming lane. Check the
+		// ordered replay path and force hand-over on a file database.
 		for _, sql := range []string{
 			"SELECT w,count(*),sum(id),min(n),max(n) FROM t GROUP BY w ORDER BY w",
 			"SELECT w,n,tag,count(*),sum(x) FROM t WHERE id>11 GROUP BY w,n,tag ORDER BY w,n,tag",
+			"SELECT w*x,count(*),min(id) FROM t GROUP BY w*x ORDER BY 1",
+		} {
+			s.setWorkMemRaw(defaultWorkMem)
+			laneCheck(t, s, sql)
+			laneCheckUnderBudgets(t, s, sql)
+			if file != "" {
+				s.setWorkMemRaw(256)
+				before := tools.handovers
+				laneCheck(t, s, sql)
+				if tools.handovers == before {
+					t.Errorf("expected decimal group hand-over for %s", sql)
+				}
+			}
+		}
+		const cte = "WITH c AS MATERIALIZED (SELECT id,w,n,x,tag FROM t) "
+		for _, sql := range []string{
 			"SELECT DISTINCT w FROM t ORDER BY w",
 			"SELECT DISTINCT w,n,tag,w FROM t WHERE id>13 ORDER BY n,tag,w LIMIT 111 OFFSET 38",
 			"SELECT count(DISTINCT w) FROM t",

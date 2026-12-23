@@ -188,17 +188,19 @@ fn take_row(cols: &mut [Column], i: usize) -> Row {
 }
 
 pub(super) fn finalize(
-    keys: Vec<Option<i64>>,
+    groups: Groups,
     mut folds: Vec<Fold>,
     totals: Vec<Vec<fixed::Total>>,
     plan: &SelectPlan,
     meter: &Meter,
 ) -> Result<GroupOutput> {
-    let n = keys.len();
+    let n = groups.len();
     let width = plan.group_keys.len();
     let mut cols = Vec::with_capacity(width + folds.len());
-    if width != 0 {
-        cols.push(Column::Integer(keys));
+    match groups {
+        Groups::Whole => {}
+        Groups::Integer(_, index) => cols.push(Column::Integer(index.keys)),
+        Groups::Decimal(slot, index) => cols.push(Column::Fixed(slot, index.keys)),
     }
     for op in &mut folds {
         cols.push(match op {
