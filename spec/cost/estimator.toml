@@ -23,9 +23,10 @@ row_rounding = "ceiling"
 # structural class. There is no switch to a generic plan after N executions.
 parameter_strategy = "custom_per_execution"
 
-# Left-deep dynamic programming is exhaustive through this many relations. Larger reorderable
-# islands use the deterministic cheapest-next fallback rather than PostgreSQL's randomized GEQO.
+# Both N-way searches prefer connected extensions (estimator.md §10.2).
+# Larger islands choose the cheapest retained extension at each step.
 join_dp_limit = 8
+join_extension_policy = "connected_if_available"
 large_join_strategy = "greedy_cheapest_next"
 
 # Row-count-only fallbacks retained when P9 has no applicable column statistics.

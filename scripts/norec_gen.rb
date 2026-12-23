@@ -541,7 +541,7 @@ COST_PLAN_P7_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_mul
                       query.join_inner query.qualified_column query.comparison_order query.order_by
                       query.order_by_keys query.limit query.index_nested_loop query.hash_join
                       query.order_by_join_scan expr.arithmetic types.i32].freeze
-COST_PLAN_P8_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+COST_PLAN_P8_REQ = %w[query.cte ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                       query.join_inner query.join_left query.cross_join query.qualified_column
                       query.comparison_order query.order_by query.order_by_keys query.limit
                       query.index_nested_loop query.hash_join query.order_by_join_scan
@@ -1786,6 +1786,18 @@ def gen_cost_plan_p8(seed)
   q(out, "III",
     "SELECT i.id,d.id,t.id FROM ix i JOIN driver d ON i.id+0=d.ixid JOIN tag t ON t.id+0=d.tagid ORDER BY d.id,i.id,t.id",
     rows)
+
+  # A PK self-join adds exactly one match per row. Compare both sides of
+  # the DP cap, including the deferred WITH path, with the unjoined table.
+  out << "# Connected join chains versus a single scan"
+  tag_rows = tags.flatten.map(&:to_s)
+  q(out, "II", "SELECT id,v FROM tag ORDER BY id", tag_rows)
+  [8, 9].each do |count|
+    joins = (1...count).map { |i| "JOIN tag t#{i} ON t#{i - 1}.id=t#{i}.id" }.join(" ")
+    q(out, "II",
+      "WITH chain AS (SELECT t0.id,t#{count - 1}.v FROM tag t0 #{joins}) SELECT id,v FROM chain ORDER BY id",
+      tag_rows)
+  end
 
   # Only the final join step is streamed. The expression ORDER BY supplies the same total tie order
   # while gating join-PK order off and forcing the blocking reference path.

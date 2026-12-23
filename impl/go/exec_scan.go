@@ -1056,7 +1056,7 @@ func (db *engine) tryDeferredQuery(stmt statement, params []Value) (*Rows, bool,
 // metadata matches the deferred run's. Bound params are not needed: column names/types never depend on
 // bound values.
 func (db *engine) deferredColumnMeta(stmt statement) ([]string, []string, error) {
-	ptypes := &paramTypes{}
+	ptypes := &paramTypes{metadataOnly: true}
 	var plan queryPlan
 	var err error
 	switch {

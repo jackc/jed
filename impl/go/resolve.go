@@ -989,6 +989,8 @@ func missingFromEntry(qualifier string) error {
 // statement (spec/design/api.md §5). types[i] is the inferred scalar type of $(i+1); a nil entry
 // marks a parameter referenced before any context fixed its type.
 type paramTypes struct {
+	// A deferred cursor resolves its output metadata without selecting physical paths.
+	metadataOnly bool
 	// A traced view body collects the SQL definitions selected by resolution (views.md §6.3).
 	// A probe that loses overload selection must discard its calls too.
 	viewCalls []string

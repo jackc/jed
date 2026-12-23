@@ -2140,7 +2140,11 @@ impl Engine {
                         srf: srf_plans[i].take(),
                         cte: r.cte,
                         cte_rows: match r.cte {
-                            Some(ci) if !shaping && derived_plans[i].is_none() => {
+                            Some(ci)
+                                if !shaping
+                                    && !ptypes.metadata_only
+                                    && derived_plans[i].is_none() =>
+                            {
                                 match &ctes[ci].source {
                                     CteSource::Query(body) => {
                                         *ctes[ci].selection_rows.get_or_init(|| {
@@ -2216,7 +2220,9 @@ impl Engine {
                     ctes,
                     ptypes,
                 )?;
-                //
+                if ptypes.metadata_only {
+                    return Ok(plan);
+                }
                 // ——— Stage 3: physical/access-path selection (spec/design/planner.md §4) ———
                 // Query references are now flat slots. Resolve index keys and predicates
                 // against each table's catalog columns, keeping the relation's own offset.

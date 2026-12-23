@@ -1477,7 +1477,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	planRels := make([]planRel, len(s.rels))
 	for i, rel := range s.rels {
 		planRels[i] = planRel{tableName: rel.table.Name, db: rel.db, offset: rel.offset, colCount: len(rel.table.Columns), srf: srfPlans[i], cte: rel.cte, derived: derivedPlans[i], lateral: lateralFlags[i]}
-		if !shaping && rel.cte != nil && derivedPlans[i] == nil {
+		if !shaping && !ptypes.metadataOnly && rel.cte != nil && derivedPlans[i] == nil {
 			if b := ctes[*rel.cte]; !b.isDml() {
 				if b.selectionRows == nil {
 					rows := db.estimateQueryPlan(b.plan, nil).root.rows
@@ -1516,7 +1516,9 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	if err := db.planDerivedBodies(plan, tableRefs, isolated, shaped, cteBodies, s, lateralParentScope, ctes, ptypes); err != nil {
 		return nil, err
 	}
-	//
+	if ptypes.metadataOnly {
+		return plan, nil
+	}
 	// ——— Stage 3: physical/access-path selection (spec/design/planner.md §4) ———
 	// Query references are now bound to flat slots. Resolve stored keys and predicates
 	// under catalog names at the same offsets (indexes.md §5).

@@ -2936,6 +2936,10 @@ func (db *engine) estimateNWayJoinTree(sp *selectPlan, n int, ctx *estimateCTECt
 		return db.estimateRelation(sp, sp.phys.relationOrder[0], ctx)
 	}
 	outer := db.estimateNWayJoinTree(sp, n-1, ctx)
+	return db.estimateNWayJoinStep(sp, n, ctx, outer)
+}
+
+func (db *engine) estimateNWayJoinStep(sp *selectPlan, n int, ctx *estimateCTECtx, outer estimatedPlan) estimatedPlan {
 	innerOrdinal := sp.phys.relationOrder[n-1]
 	innerPerCall := db.estimateRelation(sp, innerOrdinal, ctx)
 	boundByOuter := sp.phys.relINLBounds[innerOrdinal] != nil
@@ -3035,10 +3039,6 @@ func (db *engine) estimateNWayJoinTree(sp *selectPlan, n int, ctx *estimateCTECt
 		db.addExpressionSubqueries(&root, sp.joinOn(onIndex), invocations, ctx)
 	}
 	return parentEstimatedPlan(root, outer, inner)
-}
-
-func (db *engine) estimateJoinSearchPrefix(sp *selectPlan, relations int) planEstimate {
-	return db.estimateNWayJoinTree(sp, relations, nil).root
 }
 
 func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) estimatedPlan {

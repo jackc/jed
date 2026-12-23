@@ -816,6 +816,105 @@ Full scan
 1
 2
 
+# A one-row cross product looks cheaper than paying for an equality.
+# Greedy must keep following the chain while a connected extension exists.
+query ITTII nosort
+EXPLAIN SELECT n1.id FROM p8_n1 n1
+JOIN p8_n2 n2 ON n1.id=n2.id
+JOIN p8_n3 n3 ON n2.id=n3.id
+JOIN p8_n4 n4 ON n3.id=n4.id
+JOIN p8_n5 n5 ON n4.id=n5.id
+JOIN p8_n6 n6 ON n5.id=n6.id
+JOIN p8_n7 n7 ON n6.id=n7.id
+JOIN p8_n8 n8 ON n7.id=n8.id
+JOIN p8_n9 n9 ON n8.id=n9.id
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+1
+27
+1
+Nested Loop
+inner; on:conjuncts=1
+1
+23
+2
+Nested Loop
+inner; on:conjuncts=1
+1
+20
+3
+Nested Loop
+inner; on:conjuncts=1
+1
+17
+4
+Nested Loop
+inner; on:conjuncts=1
+1
+14
+5
+Nested Loop
+inner; on:conjuncts=1
+1
+11
+6
+Nested Loop
+inner; on:conjuncts=1
+1
+8
+7
+Nested Loop
+inner; on:conjuncts=1
+1
+5
+8
+Scan p8_n1
+Full scan; touched=1
+1
+2
+8
+Scan p8_n2
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+7
+Scan p8_n3
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+6
+Scan p8_n4
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+5
+Scan p8_n5
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+4
+Scan p8_n6
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+3
+Scan p8_n7
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+2
+Scan p8_n8
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+1
+Scan p8_n9
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+
 # --- ordered LIMIT materializes the selected prefix ------------------------------------
 
 statement ok

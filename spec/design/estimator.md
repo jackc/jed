@@ -974,10 +974,28 @@ between that prefix and the appended relation. Hash remains legal only when the 
 set passes the safe-conjunct gate of planner.md §3.5 (cost.md §3); every newly-ready tree remains an
 authoritative residual recheck in authored order.
 
-### 10.2 Partial state and exhaustive DP
+### 10.2 Connected extensions and partial-state DP
+
+Use the following extension rule for both subset DP and greedy search in an N-way
+SELECT. From a nonempty prefix, inventory each remaining island member's
+sibling-dependent index probes and hash eligibility against the complete
+newly-ready ON set (§10.1). A **connected extension** has at least one such
+probe (including from WHERE) or an eligible hash key. If any extension is
+connected, consider only connected extensions in this round. Otherwise consider
+every remaining member. This fallback admits disconnected components, true
+products and predicates needing more than one missing input. Keep every legal
+algorithm and ordinary access for each retained member. Drivers and fixed steps
+are unchanged.
+
+An unconnected scan can look cheap because a product without a predicate
+pays no predicate units. Repeating that choice can multiply several full
+tables before reaching the first selective join. The rule trades the possible
+benefit of a small early product for less planning work and fewer such plans.
+It is a restriction on orders, independent of the cost tie breaker. It does
+not split ON expressions, move predicates or manufacture new probe proofs.
 
 For an island of at most `join_dp_limit = 8` movable base relations, enumerate left-deep candidates
-by dynamic programming over source-ordinal subsets. A partial state contains:
+by dynamic programming over source-ordinal subsets reachable by this rule. A partial state contains:
 
 ```
 JoinState {
@@ -1029,7 +1047,8 @@ PostgreSQL's default join-collapse boundary; the overriding reason for not adopt
 is cross-core identity and reproducibility.
 
 For a post-fence island, the already-fixed prefix is the driver state and step 1 is omitted. Greedy
-selection retains one state, not a frontier. Every round inventories remaining source ordinals,
+selection retains one state. Every round applies the connected extension rule in §10.2,
+then inventories retained source ordinals,
 access identities, and algorithms in the same order as §10.2 and retains the first minimum under
 §9. Planning exposes no counter or timing-dependent early exit.
 

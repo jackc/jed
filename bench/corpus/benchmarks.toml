@@ -1581,6 +1581,25 @@ setup_sql = [
   "INSERT INTO p8_j5_driver SELECT g, g * 199 FROM generate_series(1, 100) AS g"
 ]
 
+# WITH is planned on each execution. Keep the data tiny so the cost of
+# searching the largest DP island stays visible after warmup.
+[[bench]]
+name = "join_nway_cte_8"
+description = "Eight-way PK chain inside a single-use CTE on four rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH chain AS (SELECT a.id, h.v FROM p8_link a JOIN p8_link b ON a.id=b.id JOIN p8_link c ON b.id=c.id JOIN p8_link d ON c.id=d.id JOIN p8_link e ON d.id=e.id JOIN p8_link f ON e.id=f.id JOIN p8_link g ON f.id=g.id JOIN p8_link h ON g.id=h.id) SELECT sum(v) FROM chain"
+warmup = 2
+iterations = 10
+seed = 6268
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS p8_link",
+  "CREATE TABLE p8_link (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO p8_link VALUES (1,5),(2,2),(3,8),(4,7)",
+]
+
 # Nine movable relations are the first size above join_dp_limit=8, so this permanently exercises
 # deterministic cheapest-next construction rather than the subset-DP implementation.
 [[bench]]

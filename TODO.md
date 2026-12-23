@@ -344,6 +344,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   libFuzzer for Rust, a coverage-guided JS fuzzer for TS). Until then, Go-found crashes reach the
   other cores through corpus entries. _(size: S once approved)_
 - [x] **Opt-in pgbench and NYC Taxi comparisons** — [workloads](spec/design/benchmarks.md#14-opt-in-application-workloads).
+- [x] **N-way join planning** — prefer connected extensions in both [island searches](spec/design/estimator.md#102-connected-extensions-and-partial-state-dp) and skip physical selection for deferred cursor metadata.
 - [x] **Application benchmarks** ([design](spec/design/benchmarks.md#141-application-regression-checks)) — generated issue tracker, multiway join planning and equivalent CTE reports.
 - [ ] **Benchmark coverage** (standing) — add a lane with each performance-relevant feature
   ([benchmarks.md](spec/design/benchmarks.md)).

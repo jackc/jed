@@ -85,6 +85,8 @@ type OwnedCandidates = Rc<Vec<(ScanCandidateIdentity, Option<ScanBound>)>>;
 /// each is built once per search and its bounds cloned out.
 #[derive(Default)]
 struct NwayInventoryMemo {
+    /// Precomputed in authored order. A missing ON has no dependencies.
+    dependencies: Vec<Vec<usize>>,
     scan: HashMap<usize, OwnedCandidates>,
     // A fixed relation keeps the original INL bound. Its partial-index proof
     // can use both ON and WHERE, unlike a search candidate from just one source.
@@ -458,7 +460,12 @@ impl Engine {
             })
             .collect();
 
-        let memo = &mut NwayInventoryMemo::default();
+        let memo = &mut NwayInventoryMemo {
+            dependencies: (0..plan.joins.len())
+                .map(|i| join_on_dependencies(plan, i))
+                .collect(),
+            ..Default::default()
+        };
         for segment in &segments {
             if let JoinSearchSegment::Fixed(ordinal) = segment
                 && let Some(bound) = &plan.phys.rel_inl_bounds[*ordinal]
@@ -726,17 +733,16 @@ impl Engine {
         for &ordinal in &state.order {
             present[ordinal] = true;
         }
-        let mut out = Vec::new();
+        let ready = ready_join_ons(&memo.dependencies, &present);
+        let mut extensions = Vec::new();
+        let mut connected = false;
         for &inner in allowed {
             if present[inner] {
                 continue;
             }
-            let mut after = present.clone();
-            after[inner] = true;
-            let on_indices = newly_ready_on_indices(plan, &present, &after);
-
+            let on_indices = &ready[inner];
             let mut inl_choices = Vec::new();
-            for &on_index in &on_indices {
+            for &on_index in on_indices {
                 for (identity, _) in memo
                     .inl(plan, scope, inner, Some(on_index), &state.order)
                     .iter()
@@ -747,6 +753,20 @@ impl Engine {
             for (identity, _) in memo.inl(plan, scope, inner, None, &state.order).iter() {
                 inl_choices.push((identity.clone(), None));
             }
+            let has_hash = self
+                .hash_join_plan_for_ons(plan, scope, &state.order, inner, on_indices)
+                .is_some();
+            connected |= has_hash || !inl_choices.is_empty();
+            extensions.push((inner, inl_choices, has_hash));
+        }
+
+        // Restrict the next relation, never the algorithms for it (§10.2).
+        let mut out = Vec::new();
+        for (inner, mut inl_choices, has_hash) in extensions {
+            if connected && !has_hash && inl_choices.is_empty() {
+                continue;
+            }
+            let on_indices = &ready[inner];
             inl_choices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             inl_choices.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
             for (identity, on_index) in inl_choices {
@@ -764,9 +784,6 @@ impl Engine {
             }
 
             let identities = memo.scan(plan, scope, inner);
-            let has_hash = self
-                .hash_join_plan_for_ons(plan, scope, &state.order, inner, &on_indices)
-                .is_some();
             for (identity, _) in identities.iter().cloned() {
                 if has_hash {
                     let mut candidate = state.clone();
@@ -1129,33 +1146,30 @@ fn expression_relation_dependencies(plan: &SelectPlan, expr: &RExpr, present: &m
     }
 }
 
-fn join_on_dependencies(plan: &SelectPlan, join_index: usize) -> Vec<bool> {
+fn join_on_dependencies(plan: &SelectPlan, join_index: usize) -> Vec<usize> {
+    let Some(on) = &plan.joins[join_index].on else {
+        return Vec::new();
+    };
     let mut dependencies = vec![false; plan.rels.len()];
-    dependencies[join_index + 1] = true; // the authored right-side owner is always a dependency
-    if let Some(on) = &plan.joins[join_index].on {
-        expression_relation_dependencies(plan, on, &mut dependencies);
-    }
+    dependencies[join_index + 1] = true; // the authored owner is always required
+    expression_relation_dependencies(plan, on, &mut dependencies);
     dependencies
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, needed)| needed.then_some(i))
+        .collect()
 }
 
-fn newly_ready_on_indices(plan: &SelectPlan, before: &[bool], after: &[bool]) -> Vec<usize> {
-    plan.joins
-        .iter()
-        .enumerate()
-        .filter_map(|(index, join)| {
-            join.on.as_ref()?;
-            let dependencies = join_on_dependencies(plan, index);
-            let ready_after = dependencies
-                .iter()
-                .enumerate()
-                .all(|(ordinal, needed)| !needed || after[ordinal]);
-            let ready_before = dependencies
-                .iter()
-                .enumerate()
-                .all(|(ordinal, needed)| !needed || before[ordinal]);
-            (ready_after && !ready_before).then_some(index)
-        })
-        .collect()
+/// An intact ON becomes ready when we append its sole missing dependency.
+fn ready_join_ons(dependencies: &[Vec<usize>], present: &[bool]) -> Vec<Vec<usize>> {
+    let mut ready = vec![Vec::new(); present.len()];
+    for (index, deps) in dependencies.iter().enumerate() {
+        let mut missing = deps.iter().copied().filter(|&i| !present[i]);
+        if let (Some(inner), None) = (missing.next(), missing.next()) {
+            ready[inner].push(index);
+        }
+    }
+    ready
 }
 
 /// A costed two-input hash candidate (planner.md §5.3): the residual gate is the wide one.

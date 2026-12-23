@@ -4393,7 +4393,9 @@ end-to-end latency including driver calls and PostgreSQL socket round trips.
 
 Keep the eight-relation aggregate in both flat and CTE forms. Check their
 answers for equality and measure both first and repeated executions so an
-expensive search on every execution is visible. Include a second multiway
+expensive search on every execution is visible. The standard
+`join_nway_cte_8` case isolates this cost on a four-row chain at the DP cap.
+Include a second multiway
 join with redundant equality edges, selective predicates and MIN aggregates,
 a wider many-to-many join, and correlated existence and scalar subqueries.
 Two six-table CTEs cover alternate directions of a dependency and an

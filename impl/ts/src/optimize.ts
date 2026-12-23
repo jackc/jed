@@ -47,6 +47,7 @@ import {
   selectCostedScanCandidate,
   selectLegacyScanCandidate,
 } from "./executor.ts";
+import { emptyPlanEstimate, type PlanEstimate } from "./estimator.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
 import { BYTEA_HOST, layoutGistScalar, layoutInClass, sigName } from "./host_type.ts";
 import { hasEquality } from "./layout.ts";
@@ -659,7 +660,7 @@ type JoinSearchState = {
   order: number[];
   access: JoinSearchAccess[];
   steps: JoinSearchStep[];
-  estimate: { cost: bigint; rows: bigint; logicalRows: bigint };
+  estimate: PlanEstimate & { cost: bigint };
   satisfiesQueryOrder: boolean;
 };
 
@@ -667,9 +668,9 @@ function cloneJoinSearchState(state: JoinSearchState): JoinSearchState {
   return {
     ...state,
     order: [...state.order],
-    access: state.access.map((access) => ({ ...access })),
-    steps: state.steps.map((step) => ({ ...step, onIndices: [...step.onIndices] })),
-    estimate: { ...state.estimate },
+    // Extensions append to the arrays and replace the estimate. Existing entries stay immutable.
+    access: [...state.access],
+    steps: [...state.steps],
   };
 }
 
@@ -737,22 +738,32 @@ function insertJoinFrontier(frontier: JoinSearchState[], candidate: JoinSearchSt
   frontier.sort(compareJoinSearchState);
 }
 
-function newlyReadyOnIndices(plan: SelectPlan, before: boolean[], after: boolean[]): number[] {
-  const ready: number[] = [];
+function joinDependencies(plan: SelectPlan): number[][] {
   const totalColumns = plan.rels.reduce((total, rel) => total + rel.colCount, 0);
-  for (let index = 0; index < plan.joins.length; index++) {
-    const on = plan.joins[index]!.on;
-    if (on === null) continue;
+  return plan.joins.map(({ on }, index) => {
+    if (on === null) return [];
     const touched = new Array<boolean>(totalColumns).fill(false);
     collectTouched(on, 0, touched);
-    const dependencies = plan.rels.map((rel) =>
-      touched.slice(rel.offset, rel.offset + rel.colCount).some(Boolean),
+    return plan.rels.flatMap((rel, ordinal) =>
+      ordinal === index + 1 || touched.slice(rel.offset, rel.offset + rel.colCount).some(Boolean)
+        ? [ordinal]
+        : [],
     );
-    dependencies[index + 1] = true;
-    const readyBefore = dependencies.every((needed, ordinal) => !needed || before[ordinal]!);
-    const readyAfter = dependencies.every((needed, ordinal) => !needed || after[ordinal]!);
-    if (readyAfter && !readyBefore) ready.push(index);
-  }
+  });
+}
+
+// An intact ON becomes ready when we append its sole missing dependency.
+function readyJoinOns(deps: number[][], present: boolean[]): number[][] {
+  const ready = present.map((): number[] => []);
+  deps.forEach((ordinals, index) => {
+    let missing = -1;
+    for (const ordinal of ordinals) {
+      if (present[ordinal]) continue;
+      if (missing >= 0) return;
+      missing = ordinal;
+    }
+    if (missing >= 0) ready[missing]!.push(index);
+  });
   return ready;
 }
 
@@ -801,7 +812,7 @@ function refreshJoinSearchState(
   eng: Engine,
 ): void {
   installJoinSearchState(plan, rels, state);
-  state.estimate = eng.estimateJoinSearchPrefix(plan, state.order.length);
+  state.estimate = eng.estimateJoinSearchPrefix(plan, state.order.length, state.estimate);
 }
 
 function nwayDriverSatisfiesOrder(
@@ -836,6 +847,8 @@ function expandJoinSearchState(
   rels: ScopeRel[],
   state: JoinSearchState,
   allowed: number[],
+  deps: number[][],
+  scans: ScanCandidate[][],
   snap: Snapshot,
   eng: Engine,
 ): JoinSearchState[] {
@@ -843,12 +856,12 @@ function expandJoinSearchState(
   const present = new Array<boolean>(n).fill(false);
   const siblingColumns = state.order.flatMap((ordinal) => relationColumnRange(plan, ordinal));
   for (const ordinal of state.order) present[ordinal] = true;
-  const out: JoinSearchState[] = [];
+  const ready = readyJoinOns(deps, present);
+  const extensions = [];
+  let connected = false;
   for (const inner of allowed) {
     if (present[inner]) continue;
-    const after = [...present];
-    after[inner] = true;
-    const onIndices = newlyReadyOnIndices(plan, present, after);
+    const onIndices = ready[inner]!;
     const inl: { candidate: ScanCandidate; onIndex: number }[] = [];
     for (const onIndex of onIndices) {
       for (const candidate of inventoryINLCandidates(
@@ -874,6 +887,15 @@ function expandJoinSearchState(
     )) {
       inl.push({ candidate, onIndex: -1 });
     }
+    const hasHash =
+      buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true) !== null;
+    connected ||= hasHash || inl.length > 0;
+    extensions.push({ inner, inl, hasHash, onIndices });
+  }
+  // Restrict the next relation, never the algorithms for it (§10.2).
+  const out: JoinSearchState[] = [];
+  for (const { inner, inl, hasHash, onIndices } of extensions) {
+    if (connected && !hasHash && inl.length === 0) continue;
     inl.sort((a, b) => {
       const access = compareScanIdentity(a.candidate.identity, b.candidate.identity);
       return access !== 0 ? access : a.onIndex - b.onIndex;
@@ -887,13 +909,11 @@ function expandJoinSearchState(
         inl: true,
         onIndex: choice.onIndex,
       });
-      candidate.steps.push({ algorithm: "inl", onIndices: [...onIndices] });
+      candidate.steps.push({ algorithm: "inl", onIndices });
       refreshJoinSearchState(plan, rels, candidate, eng);
       out.push(candidate);
     }
-    const hasHash =
-      buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true) !== null;
-    for (const access of inventoryJoinScanCandidates(plan, rels[inner]!, snap, eng)) {
+    for (const access of scans[inner]!) {
       if (hasHash) {
         const candidate = cloneJoinSearchState(state);
         candidate.order.push(inner);
@@ -903,7 +923,7 @@ function expandJoinSearchState(
           inl: false,
           onIndex: -1,
         });
-        candidate.steps.push({ algorithm: "hash", onIndices: [...onIndices] });
+        candidate.steps.push({ algorithm: "hash", onIndices });
         refreshJoinSearchState(plan, rels, candidate, eng);
         out.push(candidate);
       }
@@ -915,7 +935,7 @@ function expandJoinSearchState(
         inl: false,
         onIndex: -1,
       });
-      candidate.steps.push({ algorithm: "nested", onIndices: [...onIndices] });
+      candidate.steps.push({ algorithm: "nested", onIndices });
       refreshJoinSearchState(plan, rels, candidate, eng);
       out.push(candidate);
     }
@@ -954,7 +974,7 @@ function initialJoinSearchState(
     order: [ordinal],
     access: [{ identity: access.identity, bound: access.bound, inl: false, onIndex: -1 }],
     steps: [],
-    estimate: { cost: 0n, rows: 0n, logicalRows: 0n },
+    estimate: { ...emptyPlanEstimate(), cost: 0n },
     satisfiesQueryOrder: false,
   };
   refreshJoinSearchState(plan, rels, state, eng);
@@ -970,6 +990,12 @@ function searchJoinIsland(
   snap: Snapshot,
   eng: Engine,
 ): JoinSearchState | null {
+  const deps = joinDependencies(plan);
+  // Ordinary access depends on the relation and query, never the prefix.
+  const scans: ScanCandidate[][] = [];
+  for (const ordinal of island) {
+    scans[ordinal] = inventoryJoinScanCandidates(plan, rels[ordinal]!, snap, eng);
+  }
   let winner: JoinSearchState | null = null;
   if (island.length <= JOIN_DP_LIMIT) {
     const frontiers: JoinSearchState[][] = Array.from(
@@ -980,7 +1006,7 @@ function searchJoinIsland(
       insertJoinFrontier(frontiers[joinFrontierIndex(0, prefix.satisfiesQueryOrder)]!, prefix);
     } else {
       for (const ordinal of island) {
-        for (const access of inventoryJoinScanCandidates(plan, rels[ordinal]!, snap, eng)) {
+        for (const access of scans[ordinal]!) {
           const state = initialJoinSearchState(plan, rels, ordinal, access, snap, eng);
           insertJoinFrontier(
             frontiers[joinFrontierIndex(islandMask(state, island), state.satisfiesQueryOrder)]!,
@@ -996,7 +1022,16 @@ function searchJoinIsland(
         for (const ordered of [false, true]) {
           const states = [...frontiers[joinFrontierIndex(mask, ordered)]!];
           for (const state of states) {
-            for (const candidate of expandJoinSearchState(plan, rels, state, island, snap, eng)) {
+            for (const candidate of expandJoinSearchState(
+              plan,
+              rels,
+              state,
+              island,
+              deps,
+              scans,
+              snap,
+              eng,
+            )) {
               insertJoinFrontier(
                 frontiers[
                   joinFrontierIndex(islandMask(candidate, island), candidate.satisfiesQueryOrder)
@@ -1033,7 +1068,7 @@ function searchJoinIsland(
     } else {
       const drivers: JoinSearchState[] = [];
       for (const ordinal of island) {
-        for (const access of inventoryJoinScanCandidates(plan, rels[ordinal]!, snap, eng)) {
+        for (const access of scans[ordinal]!) {
           drivers.push(initialJoinSearchState(plan, rels, ordinal, access, snap, eng));
         }
       }
@@ -1048,12 +1083,13 @@ function searchJoinIsland(
     }
     const targetLength = (prefix?.order.length ?? 0) + island.length;
     while (winner !== null && winner.order.length < targetLength) {
-      const next = expandJoinSearchState(plan, rels, winner, island, snap, eng).sort((a, b) =>
-        a.estimate.cost === b.estimate.cost
-          ? compareJoinSearchState(a, b)
-          : a.estimate.cost < b.estimate.cost
-            ? -1
-            : 1,
+      const next = expandJoinSearchState(plan, rels, winner, island, deps, scans, snap, eng).sort(
+        (a, b) =>
+          a.estimate.cost === b.estimate.cost
+            ? compareJoinSearchState(a, b)
+            : a.estimate.cost < b.estimate.cost
+              ? -1
+              : 1,
       );
       winner = next[0] ?? null;
     }
@@ -1102,7 +1138,7 @@ function appendFixedJoinRelation(
           order: [ordinal],
           access: [access],
           steps: [],
-          estimate: { cost: 0n, rows: 0n, logicalRows: 0n },
+          estimate: { ...emptyPlanEstimate(), cost: 0n },
           satisfiesQueryOrder: false,
         }
       : cloneJoinSearchState(state);

@@ -2569,6 +2569,8 @@ pub(crate) fn has_correlated_subquery(e: &RExpr) -> bool {
 /// statement (so a `$1` used in both WHERE and the select list unifies), then `finalize`d.
 #[derive(Default)]
 pub(crate) struct ParamTypes {
+    /// Deferred cursor metadata resolves and validates without physical selection.
+    pub(crate) metadata_only: bool,
     /// SQL signatures selected in a traced view body (views.md §6.3). Rewind a discarded
     /// probe's calls along with its other resolution state.
     pub(crate) view_calls: Option<Vec<String>>,

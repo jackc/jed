@@ -587,9 +587,9 @@ func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel) {
 
 func cloneJoinSearchState(state joinSearchState) joinSearchState {
 	clone := state
-	clone.order = append([]int(nil), state.order...)
-	clone.access = append([]joinSearchAccess(nil), state.access...)
-	clone.steps = append([]joinSearchStep(nil), state.steps...)
+	clone.order = append(make([]int, 0, len(state.order)+1), state.order...)
+	clone.access = append(make([]joinSearchAccess, 0, len(state.access)+1), state.access...)
+	clone.steps = append(make([]joinSearchStep, 0, len(state.steps)+1), state.steps...)
 	return clone
 }
 
@@ -707,26 +707,41 @@ func expressionRelationDependencies(plan *selectPlan, expr *rExpr, deps []bool) 
 	}
 }
 
-func newlyReadyOnIndices(plan *selectPlan, before, after []bool) []int {
-	var ready []int
-	for index, join := range plan.joins {
+// An intact ON can be scheduled by this extension exactly when its sole
+// missing dependency is the relation being appended (estimator.md §10.1).
+func joinDependencies(plan *selectPlan) [][]int {
+	deps := make([][]int, len(plan.joins))
+	for i, join := range plan.joins {
 		if join.on == nil {
 			continue
 		}
-		deps := make([]bool, len(plan.rels))
-		deps[index+1] = true
-		expressionRelationDependencies(plan, join.on, deps)
-		readyBefore, readyAfter := true, true
-		for ordinal, needed := range deps {
-			if needed && !before[ordinal] {
-				readyBefore = false
-			}
-			if needed && !after[ordinal] {
-				readyAfter = false
+		needed := make([]bool, len(plan.rels))
+		needed[i+1] = true
+		expressionRelationDependencies(plan, join.on, needed)
+		for ordinal, yes := range needed {
+			if yes {
+				deps[i] = append(deps[i], ordinal)
 			}
 		}
-		if readyAfter && !readyBefore {
-			ready = append(ready, index)
+	}
+	return deps
+}
+
+func readyJoinOns(deps [][]int, present []bool) [][]int {
+	ready := make([][]int, len(present))
+nextOn:
+	for i, ordinals := range deps {
+		missing := -1
+		for _, ordinal := range ordinals {
+			if !present[ordinal] {
+				if missing >= 0 {
+					continue nextOn
+				}
+				missing = ordinal
+			}
+		}
+		if missing >= 0 {
+			ready[missing] = append(ready[missing], i)
 		}
 	}
 	return ready
@@ -770,7 +785,13 @@ func (db *engine) installJoinSearchState(plan *selectPlan, rels []scopeRel, stat
 
 func (db *engine) refreshJoinSearchState(plan *selectPlan, rels []scopeRel, state *joinSearchState) {
 	db.installJoinSearchState(plan, rels, *state)
-	state.estimate = db.estimateJoinSearchPrefix(plan, len(state.order))
+	// The copied state holds the undiscounted estimate of the previous prefix.
+	n := len(state.order)
+	if n == 1 {
+		state.estimate = db.estimateRelation(plan, state.order[0], nil).root
+	} else {
+		state.estimate = db.estimateNWayJoinStep(plan, n, nil, estimatedPlan{root: state.estimate}).root
+	}
 }
 
 func (db *engine) nwayDriverSatisfiesOrder(plan *selectPlan, rels []scopeRel, driver int) bool {
@@ -785,7 +806,7 @@ func (db *engine) nwayDriverSatisfiesOrder(plan *selectPlan, rels []scopeRel, dr
 	return ok && !reverse
 }
 
-func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state joinSearchState, allowed []int) []joinSearchState {
+func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state joinSearchState, allowed []int, deps [][]int, scans [][]scanCandidate) []joinSearchState {
 	n := len(plan.rels)
 	present := make([]bool, n)
 	var siblingColumns columnRanges
@@ -794,18 +815,23 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 		rel := plan.rels[ordinal]
 		siblingColumns = append(siblingColumns, columnRange{start: rel.offset, end: rel.offset + rel.colCount})
 	}
-	var out []joinSearchState
+	type inlChoice struct {
+		candidate scanCandidate
+		onIndex   int
+	}
+	type extension struct {
+		inner int
+		inl   []inlChoice
+		hash  bool
+	}
+	ready := readyJoinOns(deps, present)
+	var extensions []extension
+	connected := false
 	for _, inner := range allowed {
 		if present[inner] {
 			continue
 		}
-		after := append([]bool(nil), present...)
-		after[inner] = true
-		onIndices := newlyReadyOnIndices(plan, present, after)
-		type inlChoice struct {
-			candidate scanCandidate
-			onIndex   int
-		}
+		onIndices := ready[inner]
 		var inl []inlChoice
 		for _, onIndex := range onIndices {
 			for _, candidate := range plan.inventoryINLCandidates(onIndex, nil, rels[inner], siblingColumns, db) {
@@ -815,6 +841,19 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 		for _, candidate := range plan.inventoryINLCandidates(-1, plan.filter, rels[inner], siblingColumns, db) {
 			inl = append(inl, inlChoice{candidate, -1})
 		}
+		hash := buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true) != nil
+		connected = connected || hash || len(inl) > 0
+		extensions = append(extensions, extension{inner, inl, hash})
+	}
+
+	// Restrict the next relation, never the algorithms for it (§10.2).
+	var out []joinSearchState
+	for _, ext := range extensions {
+		inner, inl := ext.inner, ext.inl
+		if connected && !ext.hash && len(inl) == 0 {
+			continue
+		}
+		onIndices := ready[inner]
 		sort.SliceStable(inl, func(i, j int) bool {
 			if c := compareScanIdentity(inl[i].candidate.identity, inl[j].candidate.identity); c != 0 {
 				return c < 0
@@ -825,24 +864,23 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 			candidate := cloneJoinSearchState(state)
 			candidate.order = append(candidate.order, inner)
 			candidate.access = append(candidate.access, joinSearchAccess{identity: choice.candidate.identity, bound: choice.candidate.bound, inl: true, onIndex: choice.onIndex})
-			candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmINL, onIndices: append([]int(nil), onIndices...)})
+			candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmINL, onIndices: onIndices})
 			db.refreshJoinSearchState(plan, rels, &candidate)
 			out = append(out, candidate)
 		}
-		hasHash := buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true) != nil
-		for _, access := range inventoryJoinScanCandidates(plan, rels[inner], db) {
-			if hasHash {
+		for _, access := range scans[inner] {
+			if ext.hash {
 				candidate := cloneJoinSearchState(state)
 				candidate.order = append(candidate.order, inner)
 				candidate.access = append(candidate.access, joinSearchAccess{identity: access.identity, bound: access.bound, onIndex: -1})
-				candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmHash, onIndices: append([]int(nil), onIndices...)})
+				candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmHash, onIndices: onIndices})
 				db.refreshJoinSearchState(plan, rels, &candidate)
 				out = append(out, candidate)
 			}
 			candidate := cloneJoinSearchState(state)
 			candidate.order = append(candidate.order, inner)
 			candidate.access = append(candidate.access, joinSearchAccess{identity: access.identity, bound: access.bound, onIndex: -1})
-			candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmNested, onIndices: append([]int(nil), onIndices...)})
+			candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmNested, onIndices: onIndices})
 			db.refreshJoinSearchState(plan, rels, &candidate)
 			out = append(out, candidate)
 		}
@@ -897,6 +935,12 @@ func (db *engine) initialJoinSearchState(plan *selectPlan, rels []scopeRel, ordi
 }
 
 func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *joinSearchState, island []int) (joinSearchState, bool) {
+	deps := joinDependencies(plan)
+	// Ordinary access depends on the relation and query, never the prefix.
+	scans := make([][]scanCandidate, len(rels))
+	for _, ordinal := range island {
+		scans[ordinal] = inventoryJoinScanCandidates(plan, rels[ordinal], db)
+	}
 	var winner joinSearchState
 	haveWinner := false
 	if len(island) <= joinDPLimit {
@@ -907,7 +951,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 			insertJoinFrontier(&frontiers[joinFrontierIndex(0, prefix.satisfiesQueryOrder)], cloneJoinSearchState(*prefix))
 		} else {
 			for _, ordinal := range island {
-				for _, access := range inventoryJoinScanCandidates(plan, rels[ordinal], db) {
+				for _, access := range scans[ordinal] {
 					state := db.initialJoinSearchState(plan, rels, ordinal, access)
 					idx := joinFrontierIndex(joinIslandMask(state, island), state.satisfiesQueryOrder)
 					insertJoinFrontier(&frontiers[idx], state)
@@ -922,7 +966,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 				for _, ordered := range []bool{false, true} {
 					states := append([]joinSearchState(nil), frontiers[joinFrontierIndex(mask, ordered)]...)
 					for _, state := range states {
-						for _, candidate := range db.expandJoinSearchState(plan, rels, state, island) {
+						for _, candidate := range db.expandJoinSearchState(plan, rels, state, island, deps, scans) {
 							idx := joinFrontierIndex(joinIslandMask(candidate, island), candidate.satisfiesQueryOrder)
 							insertJoinFrontier(&frontiers[idx], candidate)
 						}
@@ -951,7 +995,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 		} else {
 			var drivers []joinSearchState
 			for _, ordinal := range island {
-				for _, access := range inventoryJoinScanCandidates(plan, rels[ordinal], db) {
+				for _, access := range scans[ordinal] {
 					drivers = append(drivers, db.initialJoinSearchState(plan, rels, ordinal, access))
 				}
 			}
@@ -970,7 +1014,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 			target += len(prefix.order)
 		}
 		for haveWinner && len(winner.order) < target {
-			next := db.expandJoinSearchState(plan, rels, winner, island)
+			next := db.expandJoinSearchState(plan, rels, winner, island, deps, scans)
 			sort.SliceStable(next, func(i, j int) bool {
 				if next[i].estimate.cost() != next[j].estimate.cost() {
 					return next[i].estimate.cost() < next[j].estimate.cost()

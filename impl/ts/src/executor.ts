@@ -6840,7 +6840,15 @@ export class Engine {
     ctx: EstimateCteContext | null,
   ): EstimatedPlan {
     if (n === 1) return this.estimateRelation(sp, sp.phys.relationOrder[0]!, ctx);
-    const outer = this.estimateNWayJoinTree(sp, n - 1, ctx);
+    return this.estimateNWayJoinStep(sp, n, ctx, this.estimateNWayJoinTree(sp, n - 1, ctx));
+  }
+
+  private estimateNWayJoinStep(
+    sp: SelectPlan,
+    n: number,
+    ctx: EstimateCteContext | null,
+    outer: EstimatedPlan,
+  ): EstimatedPlan {
     const innerOrdinal = sp.phys.relationOrder[n - 1]!;
     const innerPerCall = this.estimateRelation(sp, innerOrdinal, ctx);
     const boundByOuter = sp.phys.relINLBounds[innerOrdinal] !== null;
@@ -6959,9 +6967,13 @@ export class Engine {
   estimateJoinSearchPrefix(
     sp: SelectPlan,
     relations: number,
-  ): { cost: bigint; rows: bigint; logicalRows: bigint } {
-    const root = this.estimateNWayJoinTree(sp, relations, null).root;
-    return { cost: planEstimateCost(root), rows: root.rows, logicalRows: root.logicalRows };
+    prefix: PlanEstimate,
+  ): PlanEstimate & { cost: bigint } {
+    const root =
+      relations === 1
+        ? this.estimateRelation(sp, sp.phys.relationOrder[0]!, null).root
+        : this.estimateNWayJoinStep(sp, relations, null, { root: prefix, nodes: [] }).root;
+    return { ...root, cost: planEstimateCost(root) };
   }
 
   // P7 estimate in selected physical order. A join top-N caps only outer-driven work that the
@@ -28475,7 +28487,7 @@ export class Engine {
       lateral: lateralFlags[i],
     }));
     for (const rel of planRels) {
-      if (shaping || rel.cte === undefined || rel.derived !== undefined) continue;
+      if (shaping || ptypes.metadataOnly || rel.cte === undefined || rel.derived !== undefined) continue;
       const binding = ctes[rel.cte]!;
       if (binding.source.kind === "query") {
         binding.selectionRows ??= this.estimateQueryPlan(binding.source.plan, null).root.rows;
@@ -28540,7 +28552,7 @@ export class Engine {
     // A shape is read for its outputs and pushability only, then discarded (planner.md §3.2).
     if (shaping) return plan;
     this.planDerivedBodies(plan, from, ctes, ptypes);
-    //
+    if (ptypes.metadataOnly) return plan;
     // ——— Stage 3: physical/access-path selection (spec/design/planner.md §4) ———
     // Query names are bound. Resolve index expressions and partial predicates against the
     // catalog names, retaining each relation's own column offset (indexes.md §5).
@@ -31546,6 +31558,7 @@ export class Engine {
     columnTypes: string[];
   } {
     const ptypes = new ParamTypes();
+    ptypes.metadataOnly = true;
     if (stmt.kind === "setOp") {
       const plan = this.planQuery(stmt, null, [], ptypes);
       return { columnNames: plan.columnNames, columnTypes: typeNames(plan.columnTypes) };

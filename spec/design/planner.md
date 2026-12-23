@@ -1078,10 +1078,20 @@ may change only inside maximal all-base INNER/CROSS islands and never moves an i
 subtree across a fence. At a fixed step with a sibling probe, price that probe alongside
 ordinary nested loop and legal hash alternatives for the same prefix and authored ON. Keep
 the cheapest step before appending the next input ([estimator.md §10.1](estimator.md)).
+When a remaining relation offers a legal sibling probe or hash key, both
+searches extend the prefix through such relations first ([estimator.md
+§10.2](estimator.md#102-connected-extensions-and-partial-state-dp)).
 DP retains the Pareto frontier required by access-dependent physical row
 counts through eight movable relations; larger islands use the one-state deterministic
 cheapest-next fallback. The final selected tree alone feeds ORDER BY/LIMIT recomputation, with only
 its final join step eligible for N-way streaming top-N.
+
+A search extension can reuse its parent's cumulative estimate and charge just
+the new step. The parent's estimate must be the full prefix without a final
+LIMIT discount. Recompute the complete pipeline for final DP comparisons.
+The output metadata pass of a deferred WITH or set operation resolves and
+validates the query but needs no physical plan. Its first pull still plans
+against the frozen snapshot with the actual bindings.
 
 A later comma item holding a `RIGHT`/`FULL` join reaches the planner as an unaliased parenthesized
 join, so it is one derived input — a fence — that the island search orders as a unit (grammar.md

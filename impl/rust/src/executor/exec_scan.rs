@@ -1333,7 +1333,10 @@ impl Engine {
         &self,
         ast: &Statement,
     ) -> Result<(Vec<String>, Vec<String>)> {
-        let mut ptypes = ParamTypes::default();
+        let mut ptypes = ParamTypes {
+            metadata_only: true,
+            ..Default::default()
+        };
         let plan = match ast {
             Statement::SetOp(so) => self.plan_query(
                 &QueryExpr::SetOp(Box::new(so.clone())),
