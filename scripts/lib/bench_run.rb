@@ -27,11 +27,18 @@ class BenchRun
     Driver.new("wasm-bench-jed", ["node", "--experimental-wasi-unstable-preview1", "bench/ts/src/bench-wasm.ts"], "jed", "wasm", "wrap")
   ]).freeze
 
+  def self.time_ms(value)
+    ms = Integer(value, 10, exception: false)
+    abort "--time-ms must be a positive integer up to 3600000" unless ms && (1..3_600_000).cover?(ms)
+    ms
+  end
+
   # Only ordinary reads and rollbacks can vary the length of the timed
   # sequence. All drivers receive exactly this same corpus and verification prefix.
   def self.schedule(cases, budget)
     cases.each do |b|
       next if budget.zero? || !%w[query write_rollback].include?(b["kind"])
+      next if b.fetch("iterations") == 1
       next if %w[point_lookup_pk point_lookup_pk_ramp].include?(b["name"])
       next if b.fetch("param", []).any? { |p| p["gen"] == "serial" }
 

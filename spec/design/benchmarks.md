@@ -2506,8 +2506,11 @@ Report actual measured counts and use them for every denominator.
 
 Keep fixed counts for the two point-lookup warm-cache experiments, serial
 streams, transactions, durable writes, concurrent reads and cold opens.
-Application workloads keep their prescribed samples, including their paired
-first and repeated measurements and pinned smoke answers. `--fixed` on
+Application workloads default to their prescribed samples. On named suites
+and `all`, `bench:workloads --time-ms N` applies the same budget to repeatable
+reads, including warm reports. Keep single first executions and stateful
+cases fixed. Smoke always uses the full pinned sequence. Resume restores
+the saved budget. `--fixed` on
 `bench:run` uses the original warmup and count and checks every measured
 answer. Direct driver runs on the authored corpus use this fixed protocol too.
 
@@ -2565,6 +2568,8 @@ checksum (§6) compares rendered rows in order.
 **Type rule.** Stick to the common subset: jed's `smallint`/`integer`/`bigint` aliases
 parse in all three engines, so one SQL text serves all of them. Aggregates were chosen so
 result types match too (jed `SUM(i32) → i64` = PG `sum(integer) → bigint`).
+Cast boolean membership results to text even when the expected result is
+NULL. Drivers can dispatch on column type before decoding a nullable value.
 
 ## 4. Dataset spec and deterministic generation — `bench/corpus/datasets.toml`
 
@@ -4389,6 +4394,9 @@ memory. Compare each implementation to its own previous measurements.
 The regular suite and dataset fingerprints stay independent. Run drivers serially
 on one client, with §8 durable settings, warm caches and setup excluded. Report
 end-to-end latency including driver calls and PostgreSQL socket round trips.
+For example, `mise run bench:workloads all --scale medium --time-ms 100`
+uses the §3 budget for each repeatable read on each driver. Per-process
+timeouts apply separately and include setup and warmup.
 
 * **pgbench-derived** select-only, simple update and full transaction. Scale S
   means 100,000 S accounts, 10 S tellers and S branches. Use compact integer

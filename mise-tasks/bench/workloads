@@ -4,6 +4,7 @@
 #MISE depends=["bench:workloads:build"]
 #USAGE arg "[suite]" help="smoke (default), bank, taxi, issues or all"
 #USAGE flag "--resume <dir>" help="Continue an existing application run with the saved settings"
+#USAGE flag "--time-ms <ms>" help="Target measured milliseconds per driver for repeatable reads (default fixed, unavailable for smoke)"
 #USAGE flag "--scale <size>" help="small, medium (default), large or xl (issues only)"
 #USAGE flag "--no-indexes" help="Omit secondary indexes for taxi and tracker reads"
 
@@ -45,16 +46,20 @@ def banking(bank, size)
 end
 
 resume = ENV["usage_resume"]
+ms = ENV["usage_time_ms"]
 if resume
-  abort "resume uses saved workload settings" if ENV["usage_suite"] || ENV["usage_scale"] || ENV["usage_no_indexes"] == "true"
+  abort "resume uses saved workload settings" if ms || ENV["usage_suite"] || ENV["usage_scale"] || ENV["usage_no_indexes"] == "true"
   saved = JSON.parse(File.read("#{resume}/run.json"))
   suite = saved.fetch("suite")
+  budget = saved.fetch("time_ms")
   ENV["WORKLOAD_TIMEOUT"] ||= saved.fetch("timeout").to_s
 else
   suite = ENV.fetch("usage_suite", "smoke")
+  budget = ms ? BenchRun.time_ms(ms) : 0
 end
 abort "expected smoke, bank, taxi, issues or all" unless %w[smoke bank taxi issues all].include?(suite)
 smoke = suite == "smoke"
+abort "smoke uses fixed counts for pinned answers, omit --time-ms" if smoke && budget.positive?
 size = resume ? saved.fetch("scale") : ENV.fetch("usage_scale", smoke ? "smoke" : "medium")
 indexed = resume ? saved.fetch("indexes") : ENV["usage_no_indexes"] != "true"
 abort "smoke uses fixed inputs and indexes" if smoke && (size != "smoke" || !indexed)
@@ -68,7 +73,7 @@ profile = smoke ? suite : "#{suite}-#{size}"
 dir = resume || "bench/results/workloads-#{profile}-#{stamp}-#{Process.pid}"
 cases = []
 datasets = []
-metadata = {"suite" => suite, "scale" => size, "indexes" => indexed,
+metadata = {"suite" => suite, "scale" => size, "indexes" => indexed, "time_ms" => budget,
             "dirty" => !`git status --porcelain`.empty?, "timeout" => Workloads.timeout}
 Workloads.lock do
   run = Dir.mktmpdir("setup-", Workloads::DATA) do |staging|
@@ -85,6 +90,7 @@ Workloads.lock do
     end
     names = cases.map { |b| b.fetch("name") }
     abort "ambiguous driver filters" if names.any? { |n| names.count { |other| other.include?(n) } != 1 }
+    BenchRun.schedule(cases, budget)
     sql = TomlRB.dump({"schema_version" => 1, "bench" => cases})
     manifest = {"schema_version" => 1, "generator_version" => 3, "dataset" => datasets}
     checkpoint = BenchRun.new(dir, metadata, sql, TomlRB.dump(manifest), cases, resume: resume)

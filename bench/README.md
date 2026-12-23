@@ -73,8 +73,7 @@ seeded executions for parameterized SQL, limited by the authored count.
 Every iteration still drains and processes the rows. A rollback checks
 the final table count. Use `--fixed` to reproduce the full authored
 sequence and checksum. Cache-sensitive point lookups, serial inputs, cold
-opens, concurrent reads, committed writes and the application suites keep
-their fixed schedules.
+opens, concurrent reads and committed writes keep their fixed schedules.
 
 The task prints its resume command before measurement. Each complete JSONL
 line survives a later error or interrupt. Pass just `--resume` and that
@@ -270,10 +269,17 @@ mise run bench:workloads                       # just the fixture comparison
 mise run bench:workloads:status                # show and verify cached inputs
 mise run bench:workloads:fetch taxi --scale small
 mise run bench:workloads all --scale small     # all three suites
+mise run bench:workloads all --scale medium --time-ms 100
 mise run bench:workloads bank
 mise run bench:workloads issues
 mise run bench:workloads taxi --scale small --no-indexes
 ```
+
+Application runs use fixed counts by default. Pass `--time-ms N` to a named
+suite or `all` for the same per-driver read budget and verification sample
+as `bench:run`. Authored counts still cap repetitions. First executions,
+cold opens and writes stay fixed. Smoke requires fixed counts. Resume with
+just `--resume DIR` to reuse the saved settings.
 
 Use the test task before committing harness changes. The 49 smoke cases
 check [pinned PostgreSQL answers](workloads/workloads.toml) on all nine

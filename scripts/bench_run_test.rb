@@ -21,6 +21,8 @@ ensure
   $stderr = saved
 end
 
+check(BenchRun.time_ms("100") == 100, "time budget")
+%w[0 -1 0.5 3600001 junk].each { |s| rejected("--time-ms") { BenchRun.time_ms(s) } }
 corpus = TomlRB.load_file("bench/corpus/benchmarks.toml")
 cases = corpus.fetch("bench")
 original = cases.map(&:dup)

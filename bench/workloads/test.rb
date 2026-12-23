@@ -71,4 +71,14 @@ check(reports.fetch("issues_release")["sql"].scan(/\bJOIN\b/).size == 9, "lost t
 %w[handoffs ownership].each do |name|
   check(reports.fetch("issues_#{name}")["sql"].scan(/\bJOIN\b/).size == 5, "lost six-table CTE")
 end
+cases = Workloads.tracker_cases("medium", medium, false)
+BenchRun.schedule(cases, 100)
+cases.each do |b|
+  if b["kind"] == "query" && !b["name"].start_with?("issues_first_")
+    sample = b["param"].to_a.empty? ? 1 : 8
+    check(b.values_at("time_ms", "check_iterations") == [100, sample], "read budget for #{b['name']}")
+  else
+    check(!b.key?("time_ms") && !b.key?("check_iterations"), "fixed schedule for #{b['name']}")
+  end
+end
 puts "Application generator and query checks passed"

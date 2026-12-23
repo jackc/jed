@@ -24,8 +24,7 @@ if resume
   budget = settings.fetch("time_ms")
 else
   abort "--time-ms conflicts with --fixed" if fixed && ms
-  budget = fixed ? 0 : Integer(ms || "700", exception: false)
-  abort "--time-ms must be a positive integer" unless fixed || (budget && (1..3_600_000).cover?(budget))
+  budget = fixed ? 0 : BenchRun.time_ms(ms || "700")
 end
 
 BenchRun.lock do
