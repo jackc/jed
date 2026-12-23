@@ -5360,3 +5360,21 @@ execution. Deferred, compressed or otherwise unsupported slots resume
 at the uncommitted input with the same window and meter state. Verify
 the exact prefix read, including a producer that runs out on a rejected
 row, and compare both query orders with both ceilings enabled.
+
+### Terminal decimal windows in Rust and TypeScript
+
+Use the [fixed decimal projection rules](#fixed-decimals-in-rust-and-typescript-inline-chains)
+at each stage of a [terminal window](#terminal-projection-windows-in-rust-and-typescript).
+Forward nullable coefficients and their display scales through aliases.
+Materialize decimal values only for returned columns of an emitted row.
+Integer and text slots can accompany them through the same filters and
+windows.
+
+A producer computes every reached projection, including those for rows
+later discarded by a filter or OFFSET. Skip a stage's arithmetic when its
+own OFFSET consumes the position. Share repeated arithmetic within the
+stage while charging each occurrence, including operand-dependent work.
+Commit that work with the position and all reached windows. A coefficient
+outside the bounded representation or a possible guard crossing resumes
+the ordered evaluator at that input. Keep the exact scale, rounding and
+error rules of [decimal arithmetic](decimal.md) on either path.
