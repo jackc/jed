@@ -77,6 +77,8 @@ The [TypeScript group-state profile](typed-execution/results/2026-12-22-ts-group
 compares integer, text and decimal groups, including live storage before finalization.
 The [TypeScript primary-key profile](typed-execution/results/2026-12-22-ts-keys/report.md)
 compares elided and separately stored copies of the same integers.
+The [TypeScript integer input profile](typed-execution/results/2026-12-22-ts-inputs/report.md)
+measures repeated reads across filters, grouping and CTE projections.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
@@ -86,7 +88,7 @@ command as `$run` below.
 mise run bench:typed-executor --check
 mise run bench:typed-executor
 mise run bench:typed-executor --trace "$run"
-mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-ts-keys/before
+mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-ts-inputs/before
 ```
 
 The Go setup worker creates one file from five existing 100,000-row
@@ -155,7 +157,16 @@ The `key_group` and `key_project` cases read the bigint primary key of
 `bounded_orders`. Their `column_group` and `column_project` counterparts
 read identical values in a stored column. Each pair must return the
 same ordered result. The TypeScript trace counts numeric reads of
-elided key members in `key_slots` and calls to the ordinary value reader
-from `integerReader` in `integer_value_reads`. The four cases must process
+elided key members in `key_slots`. Within the integer input reader,
+`integer_reads` counts numeric slot probes including NULLs and
+`integer_value_reads` counts fallbacks to the ordinary value reader.
+The four cases must process
 all 100,000 rows in batches with no such value reads. Each key case
 must read exactly one key slot per row.
+
+`reuse_key` and `reuse_column` reference one bigint in two predicates,
+a group key and two aggregate operands. `reuse_guard` moves the first
+use of a key between a short-circuited predicate and the grouping key.
+`reuse_inline` and `reuse_owned` square a filtered operand in an inline
+projection and a materialized CTE. The trace checks physical reads
+separately from statement cost and peak charged memory.

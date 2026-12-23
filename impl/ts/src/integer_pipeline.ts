@@ -67,7 +67,10 @@ export class IntegerInputs {
     let value = 0;
     if (c === this.filterColumn) {
       this.readers.set(c, () => value);
-      return (node, i) => (value = readInteger(node!, i, c));
+      return (node, i) => {
+        value = readInteger(node!, i, c);
+        return value;
+      };
     }
     // OR and nullable arithmetic can skip the first bound occurrence.
     // Any use may be the one that actually needs this row's value.
@@ -96,7 +99,11 @@ export class IntegerInputs {
         start = first;
       });
       this.readers.set(c, (_, i) => batch[i - start]!);
-      return (node, i) => (batch[i - start] = readInteger(node!, i, c));
+      return (node, i) => {
+        const value = readInteger(node!, i, c);
+        batch[i - start] = value;
+        return value;
+      };
     }
     this.resetters.push((first) => {
       start = first;
@@ -106,7 +113,9 @@ export class IntegerInputs {
       const at = i - start;
       const x = batch[at]!;
       if (!Number.isNaN(x)) return x;
-      return (batch[at] = readInteger(node!, i, c));
+      const value = readInteger(node!, i, c);
+      batch[at] = value;
+      return value;
     };
     this.readers.set(c, read);
     return read;
