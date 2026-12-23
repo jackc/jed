@@ -5342,3 +5342,21 @@ borrowed range. Keep reads conditional on the existing filter, NULL and
 arithmetic rules. A bound reader must never outlive the range. Retain the
 same exact-value retry and per-prefix overflow checks, and charge every
 logical projection and fold even when a decoded input is reused.
+
+### Terminal text windows in Rust and TypeScript
+
+Use the [terminal cursor](#terminal-projection-windows-in-rust-and-typescript)
+with the same nullable text slots and predicate rules as
+[aggregate chains](#text-in-rust-and-typescript-inline-chains).
+A rename, duplicate or reordered projection forwards the same source
+slot. Read each touched text column once per input, including text used
+only by a predicate. Keep byte ordering and Unicode comparison charges
+through the final WHERE. Each stage still evaluates its checked integer
+expressions for every reached projection.
+
+Only an emitted result needs owned text. Release borrowed spans before
+advancing to another leaf or handing the cursor back to ordinary
+execution. Deferred, compressed or otherwise unsupported slots resume
+at the uncommitted input with the same window and meter state. Verify
+the exact prefix read, including a producer that runs out on a rejected
+row, and compare both query orders with both ceilings enabled.

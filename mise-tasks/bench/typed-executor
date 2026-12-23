@@ -72,12 +72,18 @@ def run_worker(cmd, cases, checks, samples, trace)
 end
 
 $stdout.sync = true
+terminal_only = ARGV.delete("--terminal-only")
 aggregates_first = ARGV.delete("--aggregates-first")
 tracing = ARGV.first == "--trace" && ARGV.size <= 2
 smoke = tracing || ARGV == ["--check"]
-abort "usage: mise run bench:typed-executor [--aggregates-first] [--check | --trace [timing-dir]]" unless smoke || ARGV.empty?
+abort "usage: mise run bench:typed-executor [--terminal-only] [--aggregates-first] [--check | --trace [timing-dir]]" unless smoke || ARGV.empty?
 plan = JSON.parse(File.read("bench/typed-execution/plan.json"))
 setup, cases = workloads(plan)
+if terminal_only
+  abort "trace requires the full plan" if tracing
+  cases = cases.slice("point", "tiny_limit", "full_scan_pipe_derived", *cases.keys.grep(/^window_/),
+                      "empty", "direct", "derived", "inline", "owned", "full_scan_relation_chain")
+end
 if aggregates_first
   # Keep the point lookup first in both orders. Move the same group of
   # aggregates ahead of the terminal projections without changing the SQL.
@@ -117,6 +123,7 @@ Dir.mktmpdir("typed-", File.expand_path(".dev")) do |tmp|
   abort "fixture changed" unless digest == Digest::SHA256.file(db)
 end
 plan.fetch("equivalent").each do |names|
+  next if terminal_only && names.none? { |name| cases.key?(name) }
   abort "different results for #{names}" unless names.map { |name| checks.fetch(name)[:checksum] }.uniq.one?
 end
 puts "Verified #{cases.size} cases on #{samples.keys.join(', ')}"
