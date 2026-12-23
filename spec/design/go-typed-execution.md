@@ -5308,3 +5308,24 @@ evaluate projections only for the requested positions. Release
 scratch independently of the owned results. Preserve the existing
 retry, cost and memory rules for [inline](#first-rust-and-typescript-port)
 and [materialized](#owned-integer-ctes-in-rust-and-typescript) execution.
+
+### Terminal projection windows in Rust and TypeScript
+
+Use the same typed integer predicates and checked projections for a
+[finite outer window](cost.md#limit-across-one-inline-relation) over one
+or more inline producers. Bind once when the cursor opens. Read in scan
+order directly from the current leaf. A stage passes nullable slots to
+its consumer and only the terminal projection constructs a result row.
+Scratch is proportional to the bound expressions, independent of OFFSET
+and the number of rows returned.
+
+Commit the scan position, each reached window and the corresponding cost
+together. A producer can use its last position even if the next filter
+rejects it. An offset skips projection only at its own stage. Return
+control at each output without evaluating the following input. Preserve
+the cursor's accrued cost on partial drains and on close.
+
+A trap, an inexact slot or a possible ceiling crossing resumes ordinary
+evaluation at the same input with the last committed counters. No
+previously returned row is replayed. Keep the existing page charges,
+zero-limit setup, EXPLAIN ANALYZE attribution and final result ownership.

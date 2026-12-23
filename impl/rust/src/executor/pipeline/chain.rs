@@ -160,6 +160,131 @@ impl Project {
     }
 }
 
+// A terminal window borrows one position at a time. Reuse the projection
+// binder and slots, but publish no window changes until the input is safe.
+pub(super) struct Window {
+    stages: Vec<Project>,
+    done: bool,
+}
+
+pub(super) enum Pull {
+    Emit(Row),
+    End,
+    Retry,
+}
+
+impl Window {
+    pub(super) fn bind(
+        inputs: &[Producer<'_>],
+        plan: &SelectPlan,
+        types: &[ColType],
+    ) -> Option<Self> {
+        let mut stages = Vec::with_capacity(inputs.len() + 1);
+        let mut schema = None;
+        let mut text = vec![None; types.len()];
+        let mut fixed = fixed::Program::default();
+        for p in inputs.iter().map(|i| i.plan).chain(std::iter::once(plan)) {
+            let output = integer_types(p)?;
+            stages.push(Project::bind(
+                p,
+                schema.as_deref().unwrap_or(types),
+                &mut text,
+                &mut fixed,
+                schema.is_none(),
+                None,
+            )?);
+            schema = Some(output);
+        }
+        let done = stages.iter().any(|s| s.left == 0);
+        Some(Self { stages, done })
+    }
+
+    fn project<'a>(
+        &'a mut self,
+        mut row: Source<'a>,
+        pending: &mut i64,
+    ) -> std::result::Result<(usize, bool), ()> {
+        let width = self.stages.len();
+        for (i, stage) in self.stages.iter_mut().enumerate() {
+            if let Some(test) = &stage.test
+                && !test.passes(row, &[], pending)?
+            {
+                return Ok((i, false));
+            }
+            if stage.skip > 0 {
+                return Ok((i, true));
+            }
+            *pending += stage.unit;
+            for (slot, expr) in stage.slots.iter_mut().zip(&stage.exprs) {
+                *slot = expr.as_ref().unwrap().eval(|x| row.read(x))?;
+            }
+            row = Source::Slots(&stage.slots);
+        }
+        Ok((width, false))
+    }
+
+    pub(super) fn next(
+        &mut self,
+        scan: &mut crate::storage::StoreScan,
+        meter: &mut Meter,
+    ) -> Result<Pull> {
+        while !self.done {
+            let mut declined = false;
+            let mut emit = false;
+            let taken = scan.try_slot(|node, i| {
+                meter.checkpoint()?;
+                let mut pending = COSTS.storage_row_read;
+                let Ok((reached, skip)) = self.project(Source::Leaf(node, i), &mut pending) else {
+                    declined = true;
+                    return Ok(false);
+                };
+                if meter.pending_trips(pending) {
+                    declined = true;
+                    return Ok(false);
+                }
+                meter.charge(pending);
+                for stage in &mut self.stages[..reached] {
+                    stage.left -= 1;
+                    self.done |= stage.left == 0;
+                }
+                if skip {
+                    self.stages[reached].skip -= 1;
+                }
+                emit = reached == self.stages.len();
+                Ok(true)
+            })?;
+            if declined {
+                return Ok(Pull::Retry);
+            }
+            if !taken {
+                self.done = true;
+            }
+            if emit {
+                let output = &self.stages.last().unwrap().slots;
+                return Ok(Pull::Emit(
+                    output
+                        .iter()
+                        .map(|x| x.map_or(Value::Null, Value::Int))
+                        .collect(),
+                ));
+            }
+        }
+        Ok(Pull::End)
+    }
+
+    pub(super) fn resume(&self, stages: &mut [Stage], skip: &mut i64, left: &mut i64) {
+        for (stage, committed) in stages.iter_mut().zip(&self.stages) {
+            stage.skip = committed.skip;
+            if stage.left.is_some() {
+                stage.left = Some(committed.left);
+            }
+        }
+        let last = self.stages.last().unwrap();
+        *skip = last.skip;
+        *left = last.left;
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Fold {
     Star,

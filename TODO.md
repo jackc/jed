@@ -668,6 +668,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and compare grouping and filtered projections against identical stored columns.
   - [x] [Share integer inputs in TypeScript](spec/design/go-typed-execution.md#shared-integer-inputs-in-typescript)
     across typed predicates, grouping expressions and projections.
+  - [x] [Stream terminal projection windows in Rust and TypeScript](spec/design/go-typed-execution.md#terminal-projection-windows-in-rust-and-typescript)
+    over typed inline integer chains in both scan directions.
 
 ---
 

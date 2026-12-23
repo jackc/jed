@@ -2619,6 +2619,29 @@ impl RangeCursor {
         emit(&frame.node, p).map(Some)
     }
 
+    /// Borrow one position without constructing a row. A declined position
+    /// remains the next input for the ordinary cursor. False also ends a scan.
+    pub(crate) fn try_slot(
+        &mut self,
+        src: Option<&dyn LeafSource>,
+        visit: impl FnOnce(&Node, usize) -> Result<bool>,
+    ) -> Result<bool> {
+        let reverse = self.reverse;
+        let Some(frame) = self.next_leaf(src)? else {
+            return Ok(false);
+        };
+        let i = if reverse { frame.hi - 1 } else { frame.lo };
+        if !visit(&frame.node, i)? {
+            return Ok(false);
+        }
+        if reverse {
+            frame.hi = i;
+        } else {
+            frame.lo = i + 1;
+        }
+        Ok(true)
+    }
+
     /// Commit only accepted leaf ranges. The visitor traverses each range
     /// in scan order (high to low for reverse scans). A declined range is
     /// still the next input for the ordinary row cursor.

@@ -995,3 +995,39 @@ fn inline_limit_only_charges_and_evaluates_the_requested_prefix() {
     assert_eq!(rows.cost(), 6);
     assert!(rows.next().unwrap().is_err());
 }
+
+#[test]
+fn terminal_window_stops_and_charges_at_each_pull() {
+    let db = seeded(8);
+    let mut s = db.session(SessionOptions::default());
+    let sql = "SELECT z+1 FROM (SELECT id*1000000000 AS z FROM t ORDER BY id) d WHERE z>0 LIMIT 2 OFFSET 1";
+    s.set_max_cost(100);
+    {
+        let mut rows = s.query(sql, &[]).unwrap();
+        assert_eq!(
+            rows.next().unwrap().unwrap(),
+            vec![Value::Int(2_000_000_001)]
+        );
+        assert_eq!(rows.cost(), 11);
+    }
+    assert_eq!(s.lifetime_cost(), 11);
+    let mut rows = s.query(sql, &[]).unwrap();
+    assert!(rows.next().unwrap().is_ok());
+    assert_eq!(rows.next().unwrap().unwrap_err().code(), "22003");
+}
+
+#[test]
+fn terminal_window_resumes_on_the_first_unpaid_position_under_either_ceiling() {
+    let db = seeded(8);
+    for (statement, lifetime, code) in [(14, 100, "54P01"), (100, 14, "54P02")] {
+        let mut s = db.session(SessionOptions::default());
+        s.set_max_cost(statement);
+        s.set_lifetime_max_cost(lifetime);
+        let sql =
+            "SELECT z+1 FROM (SELECT id*2 AS z FROM t ORDER BY id) d WHERE z>0 LIMIT 2 OFFSET 1";
+        let mut rows = s.query(sql, &[]).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap(), vec![Value::Int(5)]);
+        assert_eq!(rows.cost(), 11);
+        assert_eq!(rows.next().unwrap().unwrap_err().code(), code);
+    }
+}

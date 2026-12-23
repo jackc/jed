@@ -24,6 +24,7 @@ import { rowBytesMasked } from "./memsize.ts";
 import { type KeyBound, type PNode, unboundedBound } from "./pmap.ts";
 import { postJoinFilter } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
+import { intValue, nullValue } from "./value.ts";
 import { isDecimal, isText } from "./types.ts";
 import { bindPredicate, chargeText, TextSlot } from "./pipeline_text.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
@@ -226,6 +227,95 @@ function bindProject(
     ops,
     output: cols.map((read) => (read ? new Float64Array(1) : undefined)),
   };
+}
+
+// A terminal projection suspends after each output. Only the current
+// source position can be declined, even if earlier rows were returned.
+export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Meter) {
+  const body = plans[0]!;
+  const inputs = new IntegerInputs(store.columnTypes(), body.filter, body.projections);
+  const work: BatchWork = { units: 0n, decimal: 0 };
+  const stages: Stage[] = [];
+  let slots: Slots | undefined;
+  for (const plan of plans) {
+    if (plan.columnTypes.some((t) => t.kind !== "int")) return null;
+    const s = bindProject(plan, { store }, inputs, slots, [], work, []);
+    if (!s) return null;
+    stages.push(s);
+    slots = s.output;
+  }
+  const output = stages[stages.length - 1]!.output;
+  let done = stages.some((s) => s.left === 0);
+
+  // A negative result requests ordered evaluation at the same position.
+  // No counter moves until all reached operations fit and are safe.
+  function project(node: PNode, i: number): number {
+    work.units = COSTS.storageRowRead;
+    let reached = 0;
+    let skip = false;
+    for (const s of stages) {
+      if (s.pass) {
+        work.units += s.testCost;
+        const pass = s.pass(node, i);
+        if (pass === null) return -1;
+        if (!pass) break;
+      }
+      if (s.skip > 0) {
+        skip = true;
+        break;
+      }
+      work.units += s.emitCost;
+      for (let c = 0; c < s.cols.length; c++) {
+        const x = s.cols[c]!(node, i);
+        if (Number.isNaN(x)) return -1;
+        s.output[c]![0] = x;
+      }
+      reached++;
+      i = 0;
+    }
+    if (meter.pendingTrips(work.units)) return -1;
+    meter.charge(work.units);
+    for (let j = 0; j < reached; j++) {
+      if (--stages[j]!.left === 0) done = true;
+    }
+    if (skip) stages[reached]!.skip--;
+    return reached;
+  }
+
+  function* rows(bound: KeyBound) {
+    const reverse = body.phys.pkReverse;
+    const step = reverse ? -1 : 1;
+    const cursor = store.scanRowsStepsIter(bound, reverse);
+    let retry = false;
+    try {
+      while (!done) {
+        const leaf = yield* cursor.nextLeafSteps();
+        if (!leaf) break;
+        inputs.reset(leaf.first);
+        for (let i = leaf.first; i !== leaf.last + step && !done; i += step) {
+          if (shouldCooperate()) yield COOPERATE;
+          meter.guard();
+          const reached = project(leaf.node, i);
+          if (reached < 0) {
+            cursor.resumeLeafAt(i);
+            retry = true;
+            return cursor;
+          }
+          if (reached === stages.length) {
+            const value = output.map((slot) => {
+              const n = slot![0]!;
+              return n === NULL_INTEGER ? nullValue() : intValue(BigInt(n));
+            });
+            yield { kind: "item" as const, value };
+          }
+        }
+      }
+      return null;
+    } finally {
+      if (!retry) yield* cursor.returnSteps();
+    }
+  }
+  return { rows, stages };
 }
 
 // Before commit every refusal discards the entire pure attempt. The caller

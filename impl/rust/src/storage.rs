@@ -95,6 +95,15 @@ impl StoreScan {
         self.store.col_types()
     }
 
+    pub(crate) fn try_slot(
+        &mut self,
+        visit: impl FnOnce(&crate::pmap::Node, usize) -> Result<bool>,
+    ) -> Result<bool> {
+        let src = make_src(&self.store.paging, &self.store.shape);
+        self.cursor
+            .try_slot(src.as_ref().map(|s| s as &dyn LeafSource), visit)
+    }
+
     pub(crate) fn fold_prefix(
         &mut self,
         width: usize,

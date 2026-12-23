@@ -996,3 +996,54 @@ test("inline LIMIT only charges and evaluates the requested prefix", () => {
     s.close();
   }
 });
+
+test("terminal windows stop and charge at each pull", () => {
+  const s = seededKV(8).session();
+  const sql =
+    "SELECT z+1 FROM (SELECT id*1000000000 AS z FROM t ORDER BY id) d WHERE z>0 LIMIT 2 OFFSET 1";
+  s.setMaxCost(100n);
+  const prefix = s.query(sql);
+  try {
+    assert.deepEqual(prefix[Symbol.iterator]().next().value, [intValue(2000000001n)]);
+    assert.equal(prefix.cost, 11n);
+  } finally {
+    prefix.close();
+  }
+  assert.equal(s.lifetimeCost(), 11n);
+  const rows = s.query(sql);
+  try {
+    const it = rows[Symbol.iterator]();
+    assert.deepEqual(it.next().value, [intValue(2000000001n)]);
+    assert.throws(
+      () => it.next(),
+      (e) => e instanceof EngineError && e.code() === "22003",
+    );
+  } finally {
+    rows.close();
+    s.close();
+  }
+});
+
+test("terminal windows resume on the first unpaid position under either ceiling", () => {
+  const db = seededKV(8);
+  for (const lifetime of [false, true]) {
+    const s = db.session();
+    s.setMaxCost(lifetime ? 100n : 14n);
+    s.setLifetimeMaxCost(lifetime ? 14n : 100n);
+    const rows = s.query(
+      "SELECT z+1 FROM (SELECT id*2 AS z FROM t ORDER BY id) d WHERE z>0 LIMIT 2 OFFSET 1",
+    );
+    try {
+      const it = rows[Symbol.iterator]();
+      assert.deepEqual(it.next().value, [intValue(5n)]);
+      assert.equal(rows.cost, 11n);
+      assert.throws(
+        () => it.next(),
+        (e) => e instanceof EngineError && e.code() === (lifetime ? "54P02" : "54P01"),
+      );
+    } finally {
+      rows.close();
+      s.close();
+    }
+  }
+});

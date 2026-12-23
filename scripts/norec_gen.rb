@@ -7646,8 +7646,23 @@ end
 def gen_leaf_pipeline(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
              query.limit query.offset query.limit_short_circuit expr.case]
-  out, rows, str = seed_leaf_projections(seed, "two windows across an inline scan", extra)
+  out, rows, str = seed_leaf_projections(seed, "two windows across an inline scan", extra + %w[resource.cost_limit resource.query_memory])
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
+    # Three independent windows. Project the nullable column twice and
+    # change its ordinal between stages. A CASE forces ordinary evaluation.
+    source = "SELECT v*2 AS x,id FROM t ORDER BY id #{dir} LIMIT 961 OFFSET 41"
+    prefix = input.drop(41).take(961).filter_map do |id, _, _, v|
+      [id, v && v * 2 + id] if v&.positive? || id % 3 == 0
+    end
+    expected = prefix.drop(73).take(472).reject { |id,| id % 5 == 0 }
+                     .drop(263).take(37).flat_map { |id, y| [id, y && y + id].map(&str) }
+    pred = "x>0 OR id%3=0"
+    [pred, "CASE WHEN #{pred} THEN TRUE ELSE FALSE END"].each do |filter|
+      middle = "SELECT id,x+id AS y FROM (#{source}) a WHERE #{filter} LIMIT 472 OFFSET 73"
+      out << "# max_cost: 100000"
+      out << "# max_query_memory_bytes: 1"
+      q(out, "II", "SELECT id,y+id FROM (#{middle}) b WHERE id%5<>0 LIMIT 37 OFFSET 263", expected)
+    end
     body = "SELECT id,(k%47)*v AS z FROM t WHERE id>=10 ORDER BY id #{dir} LIMIT 930 OFFSET 27"
     window = input.select { |id,| id >= 10 }.drop(27).take(930)
     expected = window.filter_map do |id, k, _, v|

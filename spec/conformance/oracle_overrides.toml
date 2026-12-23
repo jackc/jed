@@ -2534,6 +2534,11 @@ sql = "SELECT avg(9e131071) = 9e131071 FROM terms"
 reason = "PostgreSQL 18 raises 22003 when the total exceeds the numeric format cap. jed divides the uncapped total first so repeating an in-range value preserves its mean (decimal.md §2)."
 
 [[override]]
+file = "subquery/terminal_window.test"
+sql = "SELECT id,x*1000000000 FROM (SELECT id,n AS x FROM win_input ORDER BY id DESC LIMIT 7) d LIMIT 2 OFFSET 5"
+reason = "jed applies the final OFFSET before projection (cost.md §3). PostgreSQL evaluates the multiplication on a skipped row and raises 22003."
+
+[[override]]
 file = "subquery/pipeline_chain.test"
 sql = "WITH c AS MATERIALIZED (SELECT 12/(id-1) AS v FROM (SELECT id,1/(id-5) AS z FROM pipe_c ORDER BY id) a LIMIT 3 OFFSET 1) SELECT sum(v) FROM c"
 reason = "jed skips the first projection and stops the producer after four rows (cost.md §3, LIMIT across one inline relation). PostgreSQL raises division by zero on this plan."

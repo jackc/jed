@@ -81,6 +81,7 @@ fn producers(mut plan: &SelectPlan) -> Vec<Producer<'_>> {
 #[derive(Default)]
 pub(crate) struct Pipeline {
     scan: Option<crate::storage::StoreScan>,
+    window: Option<chain::Window>,
     row: Row,
     input: Row,
     stages: Vec<Stage>,
@@ -181,6 +182,9 @@ impl Pipeline {
                 let (pages, slabs) = store.overlap_scan_units(&bound, &body.rel_masks[0])?;
                 meter.charge_fetch_block(pages, slabs, store.point_fetches(&bound));
                 pipe.scan = Some(store.store_scan(bound, body.phys.pk_reverse));
+                if !plan.is_agg && env.exec.explain_actual.borrow().is_none() {
+                    pipe.window = chain::Window::bind(&inputs, plan, store.col_types());
+                }
             }
             pipe.scan_cost = pipe.stages[0].cost + meter.accrued - start;
             pipe.producer_cost = pipe.scan_cost;
@@ -275,6 +279,17 @@ impl Pipeline {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<Option<Row>> {
+        if let (Some(window), Some(scan)) = (&mut self.window, &mut self.scan) {
+            match window.next(scan, meter)? {
+                chain::Pull::Emit(row) => return Ok(Some(row)),
+                chain::Pull::End => return Ok(None),
+                chain::Pull::Retry => {}
+            }
+            // Only the current position was declined. Continue with the
+            // committed producer and consumer windows, including OFFSETs.
+            window.resume(&mut self.stages, &mut self.skip, &mut self.left);
+            self.window = None;
+        }
         let inputs = producers(plan);
         let filter = plan.post_join_filter();
         while self.left > 0 && self.next_input(&inputs, env, filter.as_ref(), meter)? {

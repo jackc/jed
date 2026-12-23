@@ -1729,11 +1729,17 @@ export class TreeStepIterator<T> implements StepIterator<T> {
         const first = leaf.first + step * offset;
         const end = first + step * Math.min(width, count - offset);
         if (!visit(leaf.node, first, end)) {
-          this.frames[this.frames.length - 1]!.next = first;
+          this.resumeLeafAt(first);
           return;
         }
       }
     }
+  }
+
+  // Hand the current leaf back to nextSteps at its first uncommitted
+  // position. Valid only before another leaf or row is pulled.
+  resumeLeafAt(index: number): void {
+    this.frames[this.frames.length - 1]!.next = index;
   }
 
   // nextLeafSteps returns the next leaf in scan order with the window of its records the

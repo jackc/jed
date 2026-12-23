@@ -1,0 +1,51 @@
+# Terminal integer windows and ordered retry across a chain of producers.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, expr.arithmetic, types.i32, types.i64, resource.cost_metering, resource.cost_limit, resource.query_memory, error.overflow_trap
+
+statement ok
+CREATE TABLE win_input (id integer PRIMARY KEY, v bigint, n integer)
+
+statement ok
+INSERT INTO win_input VALUES (1,10,1),(2,20,NULL),(3,9007199254740993,3),(4,40,4),(5,50,5),(6,60,6),(7,70,7)
+
+# A wide bigint follows the first output. Preserve all three offsets and
+# the remaining limits on a reverse scan when switching representation.
+# max_query_memory_bytes: 1
+# max_cost: 41
+# cost: 40
+query II nosort
+SELECT id,w+1 FROM (SELECT id,z+1 AS w FROM (SELECT id,v+1 AS z FROM win_input ORDER BY id DESC LIMIT 5 OFFSET 1) a WHERE id>0 LIMIT 4 OFFSET 1) b WHERE w>0 LIMIT 3 OFFSET 1
+----
+4
+43
+3
+9007199254740996
+2
+23
+
+# A rejected final producer row still exhausts the inner limit.
+# cost: 19
+query II nosort
+WITH a AS NOT MATERIALIZED (SELECT id,n*2 AS z FROM win_input ORDER BY id LIMIT 4) SELECT id,z+id FROM a WHERE z<8 LIMIT 5 OFFSET 1
+----
+3
+9
+
+# The first terminal expression would overflow on the skipped row.
+# cost: 19
+query II nosort
+SELECT id,x*1000000000 FROM (SELECT id,n AS x FROM win_input ORDER BY id DESC LIMIT 7) d LIMIT 2 OFFSET 5
+----
+2
+NULL
+1
+1000000000
+
+# Arithmetic in the next producer row is outside the requested window.
+# cost: 11
+query I nosort
+SELECT z+1 FROM (SELECT id*1000000000 AS z FROM win_input ORDER BY id) a WHERE z>0 LIMIT 1 OFFSET 1
+----
+2000000001
+
+statement error 22003
+SELECT z+1 FROM (SELECT id*1000000000 AS z FROM win_input ORDER BY id) a WHERE z>0 LIMIT 2 OFFSET 1

@@ -296,7 +296,7 @@ import { type Collation, serializeTable, sortKey as collationSortKey } from "./c
 import { Environment } from "./environment.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerRowsSteps } from "./integer_cte.ts";
 import { groupWindow, groupRow, type GroupOutput, finalizeLaneGroups, groupBytes } from "./group_output.ts";
-import { typedChainSteps, type ChainSource } from "./typed_chain.ts";
+import { bindTerminal, typedChainSteps, type ChainSource } from "./typed_chain.ts";
 import { bindIntegerFold, INTEGER_BATCH } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -31601,6 +31601,31 @@ export class Engine {
         actual.scan = producer = meter.accrued - start;
         if (group?.active()) group.reserve(meter, entryBytes([]));
         let remaining: StepIterator<Row> | undefined;
+        let scanPlan = body;
+        if (!plan.isAgg && this.explainActualProfile === null) {
+          const terminal = bindTerminal([body, ...stages.map((s) => s.plan), plan], store, meter);
+          if (terminal) {
+            const cursor = yield* terminal.rows(bound);
+            if (!cursor) return;
+            remaining = cursor;
+            // Re-enter the ordinary pull with the committed windows. The
+            // plans can belong to a prepared statement, so never edit them.
+            const first = terminal.stages[0]!;
+            scanPlan = {
+              ...body,
+              offset: BigInt(first.skip),
+              limit: body.limit === null ? null : BigInt(first.left),
+            };
+            for (let i = 0; i < stages.length; i++) {
+              const s = terminal.stages[i + 1]!;
+              stages[i]!.skip = BigInt(s.skip);
+              if (stages[i]!.left !== null) stages[i]!.left = BigInt(s.left);
+            }
+            const last = terminal.stages[terminal.stages.length - 1]!;
+            skip = BigInt(last.skip);
+            left = BigInt(last.left);
+          }
+        }
         if (accs && stages.length === 0) {
           const fold = bindIntegerFold(
             body, plan, filter, store.columnTypes(), accs, meter,
@@ -31617,7 +31642,7 @@ export class Engine {
             remaining = cursor;
           }
         }
-        const input = streamRowsSteps(body, inner, meter, store, bound, false, null, actual, remaining);
+        const input = streamRowsSteps(scanPlan, inner, meter, store, bound, false, null, actual, remaining);
         try {
           pull: while ((plan.isAgg || left > 0n) && stages.every((s) => s.left !== 0n)) {
             const before = meter.accrued;
