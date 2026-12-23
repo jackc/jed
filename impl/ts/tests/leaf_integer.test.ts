@@ -6,7 +6,7 @@ import type { ColType } from "../src/catalog.ts";
 import { encodeInt, encodeTerminated } from "../src/encoding.ts";
 import { decodeLeafNode, encodeLeafPax, makePage, Sealer } from "../src/format.ts";
 import { LEAF_FLAG_PREFIX } from "../src/leaf_compact.ts";
-import { intValue, textValue } from "../src/value.ts";
+import { intValue, nullValue, textValue } from "../src/value.ts";
 
 function checkSlots(rows: [bigint, bigint, bigint][], variable: boolean, prefix: number) {
   const cols: ColType[] = [
@@ -93,4 +93,33 @@ test("elided and stored bigints both decline unsafe magnitudes without rounding"
     false,
     0,
   );
+});
+
+test("bound offset readers preserve NULL bits and decline unsafe bigints", () => {
+  const cols: ColType[] = [
+    { kind: "scalar", scalar: "i32", keyAt: 1 },
+    { kind: "scalar", scalar: "i32" },
+    { kind: "scalar", scalar: "i64" },
+  ];
+  const ns = Array.from({ length: 128 }, (_, i) => BigInt(i));
+  const payload = encodeLeafPax(
+    cols,
+    4,
+    ns.map((n) => encodeInt("i32", n)),
+    ns.map((n) => [
+      intValue(n),
+      n % 9n === 0n ? nullValue() : intValue(n - 63n),
+      intValue((1n << 53n) - 64n + n),
+    ]),
+    Sealer.plain(4096),
+    () => assert.fail("unexpected overflow"),
+    [],
+  );
+  const leaf = decodeLeafNode(makePage(4096, 2, ns.length, 0, payload), 1, cols, null).packed!;
+  assert.equal(leaf.bindNumSlot(0), undefined);
+  for (const c of [1, 2]) {
+    const read = leaf.bindNumSlot(c);
+    assert.ok(read);
+    for (let i = 0; i < ns.length; i++) assert.equal(read(i), leaf.numSlot(i, c));
+  }
 });

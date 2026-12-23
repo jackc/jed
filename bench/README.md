@@ -89,9 +89,15 @@ command as `$run` below.
 ```sh
 mise run bench:typed-executor --check
 mise run bench:typed-executor
+mise run bench:typed-executor --aggregates-first
 mise run bench:typed-executor --trace "$run"
 mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-terminal/before
 ```
+
+Use `--aggregates-first` to run the integer reductions immediately after
+the point lookup, before the terminal projections. This tests sensitivity to
+query order in fresh workers. The workload fingerprint includes the order,
+so compare matching orders across revisions.
 
 The Go setup worker creates one file from five existing 100,000-row
 corpus fixtures and the 10,000-row `amounts` fixture for 16-byte decimal

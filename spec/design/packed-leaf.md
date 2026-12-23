@@ -633,7 +633,9 @@ expanded row vectors.
   (`PackedLeaf.numSlot`). This includes elided integer members of a primary key. The validated
   key offset locates exactly the same sign-biased bytes as a plain integer slot. Read the member
   from the shared prefix, the row suffix or both, without materializing a key or retaining a
-  separate column. Decoded rows and magnitudes of 2⁵³ or more still use the exact value path
+  separate column. A TS integer fold can bind an unpatched frame-of-reference column
+  once per borrowed range. Read NULLs from the same bitmap and offsets with the same
+  numeric decoder. Use the ordinary reader for other encodings. Decoded rows and magnitudes of 2⁵³ or more still use the exact value path
   (NaN from the slot reader). Use the number where a value would only be taken apart again:
   a `SUM`/`AVG` over such a column folds the unscaled integer into a running sum held as a safe
   integer at the column's scale (back to a `Decimal` the first time a fold would leave the safe

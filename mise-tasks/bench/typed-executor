@@ -72,11 +72,18 @@ def run_worker(cmd, cases, checks, samples, trace)
 end
 
 $stdout.sync = true
+aggregates_first = ARGV.delete("--aggregates-first")
 tracing = ARGV.first == "--trace" && ARGV.size <= 2
 smoke = tracing || ARGV == ["--check"]
-abort "usage: mise run bench:typed-executor [--check | --trace [timing-dir]]" unless smoke || ARGV.empty?
+abort "usage: mise run bench:typed-executor [--aggregates-first] [--check | --trace [timing-dir]]" unless smoke || ARGV.empty?
 plan = JSON.parse(File.read("bench/typed-execution/plan.json"))
 setup, cases = workloads(plan)
+if aggregates_first
+  # Keep the point lookup first in both orders. Move the same group of
+  # aggregates ahead of the terminal projections without changing the SQL.
+  first = %w[point empty direct derived inline owned full_scan_relation_chain]
+  cases = cases.slice(*first).merge(cases)
+end
 limits = plan.values_at("max_cost", "max_query_memory_bytes")
 abort "limits must be positive" unless limits.all?(&:positive?)
 cases.each_value { |item| item.merge!("warmup" => 0, "iterations" => 0) } if smoke

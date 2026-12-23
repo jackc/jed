@@ -59,6 +59,7 @@ module TypedTrace
           "reuse_key" => [100_000, 100_000], "reuse_column" => [0, 100_000],
           "reuse_guard" => [47_360, 194_720], "reuse_inline" => [0, 100_000],
           "reuse_owned" => [0, 100_000], "derived" => [0, 147_360],
+          "empty" => [0, 147_360], "inline" => [0, 147_360],
           "owned" => [0, 147_360] }.each do |name, (keys, reads)|
           counts = results.fetch(name)
           abort "#{name}: unexpected source reads #{counts}" unless
@@ -197,6 +198,7 @@ module TypedTrace
   def self.typescript
     insert("impl/ts/src/format.ts", /row\(i: number\): Row \{/, "globalThis.audit[0]++;")
     insert("impl/ts/src/format.ts", /paxFixedSpan\(payload, dirs, reg, i, sp, FIXED_SPAN_SCRATCH\);/, "globalThis.audit[10]++;")
+    insert("impl/ts/src/format.ts", /return function readOffset\(i: number\) \{/, "globalThis.audit[11]++;")
     insert("impl/ts/src/integer_pipeline.ts", /const slot = colNumSlot.*;/, "globalThis.audit[11]++;")
     insert("impl/ts/src/integer_pipeline.ts", /const v = colAtNow.*;/, "globalThis.audit[12]++;")
     insert("impl/ts/src/blocking.ts", /push\(row: Row\): void \{(?=\n    if \(this.file !== null\))/, "globalThis.audit[1]++;")

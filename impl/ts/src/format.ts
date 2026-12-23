@@ -10369,6 +10369,16 @@ export function decodeLeafNode(
   let inline = 0; // inlineOnly's cached answer: 0 not yet known, 1 yes, 2 no
   const packed: PackedLeaf = {
     numSlot,
+    bindNumSlot(c: number) {
+      const reg = regions[c]!;
+      if (!numCol[c] || reg.kind !== "fixed" || reg.lazy !== 2 || reg.pf !== null) return undefined;
+      const bitmap = reg.bitmap;
+      return function readOffset(i: number) {
+        if (bitmap >= 0 && (payload[bitmap + (i >> 3)]! & (0x80 >> (i & 7))) !== 0)
+          return Number.POSITIVE_INFINITY;
+        return paxForNum(reg, payload, i);
+      };
+    },
     n,
     colTypes,
     payload,

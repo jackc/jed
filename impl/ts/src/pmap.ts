@@ -82,6 +82,8 @@ export interface PackedLeaf {
   // +Infinity for NULL; NaN when the value must be read through col/colNow (another column class
   // or a magnitude of 2^53 or more). Includes elided integer keys. No value is built.
   numSlot(i: number, c: number): number;
+  // Same contract for one borrowed range. Use numSlot if this layout has no bound reader.
+  bindNumSlot(c: number): ((i: number) => number) | undefined;
   // The retained page payload (packed-leaf.md §11 Track A4).
   readonly payload: Uint8Array;
   // The payload's content length: the leaf's serialized size, content-dependent savings included

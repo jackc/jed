@@ -5329,3 +5329,16 @@ A trap, an inexact slot or a possible ceiling crossing resumes ordinary
 evaluation at the same input with the last committed counters. No
 previously returned row is replayed. Keep the existing page charges,
 zero-limit setup, EXPLAIN ANALYZE attribution and final result ownership.
+
+### Query order and TypeScript integer folds
+
+Measure the same prepared integer aggregates in fresh processes both
+before and after terminal projections. Hold the fixture, ceilings and
+aggregate order fixed. Earlier queries can change how a runtime optimizes
+calls between packed readers, checked expressions and the accumulator.
+
+A bounded fold can resolve the numeric layout of an input once per
+borrowed range. Keep reads conditional on the existing filter, NULL and
+arithmetic rules. A bound reader must never outlive the range. Retain the
+same exact-value retry and per-prefix overflow checks, and charge every
+logical projection and fold even when a decoded input is reused.

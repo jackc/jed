@@ -670,6 +670,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     across typed predicates, grouping expressions and projections.
   - [x] [Stream terminal projection windows in Rust and TypeScript](spec/design/go-typed-execution.md#terminal-projection-windows-in-rust-and-typescript)
     over typed inline integer chains in both scan directions.
+  - [x] [Measure TypeScript integer folds in both query orders](spec/design/go-typed-execution.md#query-order-and-typescript-integer-folds)
+    and bind packed inputs once per range before folding filtered results.
 
 ---
 

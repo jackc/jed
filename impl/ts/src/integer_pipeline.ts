@@ -132,6 +132,16 @@ function readInteger(node: PNode, i: number, c: number): number {
   return Number.isSafeInteger(n) ? n : Number.NaN;
 }
 
+function integerAtom(expr: RExpr, types: ColType[]) {
+  if (expr.kind === "constInt") {
+    const n = Number(expr.value);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  if (expr.kind !== "column") return null;
+  const t = types[expr.index];
+  return t?.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar) ? expr : null;
+}
+
 // Match numSlot's convention. NaN declines a batch before any state changes.
 // A decoded column can still be read without constructing a row.
 export function integerReader(
@@ -139,19 +149,13 @@ export function integerReader(
   inputs: IntegerInputs,
   slots?: (Float64Array | undefined)[],
 ): IntegerReader | null {
-  if (expr.kind === "constInt") {
-    const n = Number(expr.value);
-    return Number.isSafeInteger(n) ? () => n : null;
+  if (slots && expr.kind === "column") {
+    const c = expr.index;
+    return slots[c] ? (_, i) => slots[c]![i]! : null;
   }
-  if (expr.kind !== "column") return null;
-  const c = expr.index;
-  if (slots) {
-    const col = slots[c];
-    return col ? (_, i) => slots[c]![i]! : null;
-  }
-  const t = inputs.types[c];
-  if (t?.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
-  return inputs.column(c);
+  const atom = integerAtom(expr, inputs.types);
+  if (atom === null) return null;
+  return typeof atom === "number" ? () => atom : inputs.column(atom.index);
 }
 
 export function integerPredicate(expr: RExpr) {
@@ -165,26 +169,53 @@ export function integerComparison(expr: RExpr) {
   const k = Number(expr.rhs.value);
   if (!Number.isSafeInteger(k)) return null;
   const op = expr.op;
-  const test = (x: number) => {
-    if (x === NULL_INTEGER) return false;
-    switch (op) {
-      case "eq":
-        return x === k;
-      case "ne":
-        return x !== k;
-      case "lt":
-        return x < k;
-      case "le":
-        return x <= k;
-      case "gt":
-        return x > k;
-      case "ge":
-        return x >= k;
-      default:
-        throw new Error("unexpected comparison");
-    }
-  };
+  // The NULL sentinel sorts above every eligible constant.
+  let test: (x: number) => boolean;
+  switch (op) {
+    case "eq":
+      test = (x) => x === k;
+      break;
+    case "ne":
+      test = (x) => x !== NULL_INTEGER && x !== k;
+      break;
+    case "lt":
+      test = (x) => x < k;
+      break;
+    case "le":
+      test = (x) => x <= k;
+      break;
+    case "gt":
+      test = (x) => x !== NULL_INTEGER && x > k;
+      break;
+    case "ge":
+      test = (x) => x !== NULL_INTEGER && x >= k;
+      break;
+    default:
+      return null;
+  }
   return { lhs: expr.lhs, cost: operatorCost(op), test };
+}
+
+function integerOp(expr: RExpr) {
+  if (expr.kind !== "arith") return { lhs: expr, rhs: null, cost: 0n, apply: null };
+  const { op, lhs, rhs, result } = expr;
+  if (
+    expr.kreg ||
+    !isInteger(result) ||
+    (op !== "mul" &&
+      op !== "add" &&
+      op !== "sub" &&
+      !(op === "mod" && rhs.kind === "constInt" && rhs.value > 0n))
+  )
+    return null;
+  const min = Number(minOf(result));
+  const max = Number(maxOf(result));
+  const apply = (x: number, y: number) => {
+    if (y === NULL_INTEGER) return NULL_INTEGER;
+    const v = op === "mul" ? x * y : op === "add" ? x + y : op === "mod" ? x % y : x - y;
+    return Number.isSafeInteger(v) && v >= min && v <= max ? v : Number.NaN;
+  };
+  return { lhs, rhs, apply, cost: operatorCost(op) };
 }
 
 export function integerProjection(
@@ -192,34 +223,22 @@ export function integerProjection(
   inputs: IntegerInputs,
   slots?: (Float64Array | undefined)[],
 ) {
-  const arith = expr.kind === "arith" ? expr : null;
-  const op = arith?.op;
-  if (
-    arith &&
-    (arith.kreg ||
-      !isInteger(arith.result) ||
-      (op !== "mul" &&
-        op !== "add" &&
-        op !== "sub" &&
-        !(op === "mod" && arith.rhs.kind === "constInt" && arith.rhs.value > 0n)))
-  )
-    return null;
-  const left = integerReader(arith?.lhs ?? expr, inputs, slots);
-  const right = arith && integerReader(arith.rhs, inputs, slots);
-  if (!left || (arith && !right)) return null;
-  const min = arith ? Number(minOf(arith.result)) : 0;
-  const max = arith ? Number(maxOf(arith.result)) : 0;
-  if (!right) return { read: left, cost: 0n };
+  const projection = integerOp(expr);
+  if (!projection) return null;
+  const { lhs, rhs, apply, cost } = projection;
+  const left = integerReader(lhs, inputs, slots);
+  if (!left) return null;
+  if (!apply) return { read: left, cost };
+  const right = integerReader(rhs, inputs, slots);
+  if (!right) return null;
   const read = (node: PNode | null, i: number) => {
     const x = left(node, i);
-    if (x === NULL_INTEGER) return NULL_INTEGER;
-    const y = right(node, i);
-    if (y === NULL_INTEGER) return NULL_INTEGER;
-    const v = op === "mul" ? x * y : op === "add" ? x + y : op === "mod" ? x % y : x - y;
-    return Number.isSafeInteger(v) && v >= min && v <= max ? v : Number.NaN;
+    return x === NULL_INTEGER ? NULL_INTEGER : apply(x, right(node, i));
   };
-  return { read, cost: operatorCost(arith!.op) };
+  return { read, cost };
 }
+
+type BindInput = (node: PNode) => (i: number) => number;
 
 // Bind the single inline producer once. A declined range resumes through
 // streamRowsSteps with its original meter, accumulators and cursor position.
@@ -248,31 +267,69 @@ export function bindIntegerFold(
     else if (a.plan !== "count") return null;
   }
 
-  const inputs = new IntegerInputs(types, body.filter, body.projections);
   const source = body.filter && integerPredicate(body.filter);
-  const read = source && integerReader(source.lhs, inputs);
   const residual = filter && integerPredicate(filter);
-  if ((body.filter && !read) || (filter && residual?.lhs.index !== 0)) return null;
-  const projection = integerProjection(body.projections[0]!, inputs);
+  if ((body.filter && !source) || (filter && residual?.lhs.index !== 0)) return null;
+  const projection = integerOp(body.projections[0]!);
   if (!projection) return null;
+  // Intern column bindings so a previously read predicate or left operand
+  // can supply a later use without another lookup or per-row cache.
+  const columns = new Map<number, BindInput>();
+  function operand(expr: RExpr): BindInput | null {
+    const atom = integerAtom(expr, types);
+    if (atom === null) return null;
+    if (typeof atom === "number") return () => () => atom;
+    const c = atom.index;
+    let bind = columns.get(c);
+    if (!bind) {
+      bind = (node) => node.packed?.bindNumSlot(c) ?? ((i) => readInteger(node, i, c));
+      columns.set(c, bind);
+    }
+    return bind;
+  }
+  const testRead = source && operand(source.lhs);
+  const leftRead = operand(projection.lhs);
+  const rightRead = projection.rhs && operand(projection.rhs);
+  if (!leftRead || (projection.rhs && !rightRead) || (source && !testRead)) return null;
+  const same = leftRead === rightRead;
   const projectUnit = COSTS.rowProduced + projection.cost;
   const foldUnit = COSTS.aggregateAccumulate * BigInt(accs.length);
-  const values = new Float64Array(INTEGER_BATCH);
   return (node: PNode, first: number, end: number): boolean => {
     meter.guard();
-    inputs.reset(first);
+    const read = testRead?.(node);
+    const left = leftRead === testRead ? null : leftRead(node);
+    const right = rightRead === testRead || same ? null : rightRead?.(node);
     let projected = 0;
     let rows = 0;
+    // SUM(i16/i32) has at most 256 signed 32-bit terms per partial.
+    // Check both prefix extrema against the exact running i64 total.
+    let count = 0;
+    let partial = 0;
+    let low = 0;
+    let high = 0;
     for (let i = first; i < end; i++) {
-      if (source && read) {
-        const x = read(node, i);
-        if (Number.isNaN(x)) return false;
-        if (!source.test(x)) continue;
+      const filtered = read ? read(i) : NULL_INTEGER;
+      if (source) {
+        if (Number.isNaN(filtered)) return false;
+        if (!source.test(filtered)) continue;
       }
       projected++;
-      const v = projection.read(node, i);
+      const lhs = left ? left(i) : filtered;
+      let v = lhs;
+      if (projection.apply && lhs !== NULL_INTEGER) {
+        const rhs = right ? right(i) : same ? lhs : filtered;
+        v = projection.apply(lhs, rhs);
+      }
       if (Number.isNaN(v)) return false;
-      if (!residual || residual.test(v)) values[rows++] = v;
+      if (residual && !residual.test(v)) continue;
+      rows++;
+      if (v === NULL_INTEGER) continue;
+      count++;
+      if (sum) {
+        partial += v;
+        low = Math.min(low, partial);
+        high = Math.max(high, partial);
+      }
     }
     const scanned = BigInt(end - first);
     const scan = scanned * COSTS.storageRowRead;
@@ -282,22 +339,6 @@ export function bindIntegerFold(
     const total = producer + consumer + BigInt(rows) * foldUnit;
     if (meter.pendingTrips(total)) return false;
 
-    // SUM(i16/i32) has at most 256 signed 32-bit terms per partial.
-    // Check both prefix extrema against the exact running i64 total.
-    let count = 0;
-    let partial = 0;
-    let low = 0;
-    let high = 0;
-    for (let i = 0; i < rows; i++) {
-      const x = values[i]!;
-      if (x === NULL_INTEGER) continue;
-      count++;
-      if (sum) {
-        partial += x;
-        low = Math.min(low, partial);
-        high = Math.max(high, partial);
-      }
-    }
     if (
       sum &&
       (!inRange("i64", sum.sumInt + BigInt(low)) || !inRange("i64", sum.sumInt + BigInt(high)))

@@ -7605,6 +7605,16 @@ def gen_leaf_pipeline_aggregate(seed)
   q(out, "III", "#{fold} FROM (#{body}) d", expected)
   q(out, "III", "WITH d AS NOT MATERIALIZED (#{body}) #{fold} FROM d", expected)
   q(out, "III", "SELECT count(CASE WHEN k>0 THEN 1 END),count(CASE WHEN k>0 THEN v END),sum(CASE WHEN k>0 THEN v*5 END) FROM t", expected)
+  # Reuse the filter column on the right, then both operands of a
+  # nullable square. The CASE controls bypass the single-projection fold.
+  differences = rows.filter_map { |id, _, _, v| id - v if v&.positive? && id - v > 20 }
+  expected = [differences.size, differences.size, differences.sum].map(&str)
+  q(out, "III", "#{fold} FROM (SELECT id-v AS z FROM t WHERE v>0) d WHERE z>20", expected)
+  q(out, "III", "#{fold} FROM (SELECT CASE WHEN v>0 THEN id-v END AS z FROM t) d WHERE z>20", expected)
+  squares = rows.filter_map { |_, _, _, v| v * v if v }
+  expected = [rows.size, squares.size, squares.sum].map(&str)
+  q(out, "III", "#{fold} FROM (SELECT v*v AS z FROM t) d", expected)
+  q(out, "III", "#{fold} FROM (SELECT CASE WHEN v IS NOT NULL THEN v*v END AS z FROM t) d", expected)
   # Reuse v from the filter and id across two column writers. k can
   # skip the first use of id through NULL propagation, including at
   # the start of a new leaf. Arithmetic stays in range for every row.
