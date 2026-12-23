@@ -7446,7 +7446,7 @@ def gen_leaf_pipeline_group(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
              query.limit query.offset query.limit_short_circuit query.aggregates query.group_by
              query.group_by_expr query.order_by_expr query.order_by_keys query.having expr.case expr.text_concat
-             types.decimal expr.decimal_arithmetic]
+             types.decimal expr.decimal_arithmetic resource.cost_limit resource.query_memory]
   out, rows, str = seed_leaf_projections(seed, "grouped inline scan", extra)
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     body = "SELECT id,k%47 AS g,v*2 AS z FROM t ORDER BY id #{dir} LIMIT 891 OFFSET 81"
@@ -7534,6 +7534,24 @@ def gen_leaf_pipeline_group(seed)
       "(#{id},#{str.call(p)},#{str.call(n)},#{wide ? "#{wide}.00000" : 'NULL'})"
     end
     stmt(out, "INSERT INTO prices VALUES #{values.join(',')}")
+  end
+  # Forward repeated products and wide coefficients through two windows.
+  # The CASE predicate forces ordered evaluation over the same positions.
+  [prices, prices.reverse].each_with_index do |input, direction|
+    dir = direction.zero? ? "ASC" : "DESC"
+    source = "SELECT id,price*qty AS x,price*qty AS y,wide FROM prices ORDER BY id #{dir} LIMIT 950 OFFSET 17"
+    projected = input.drop(17).take(950).reject { |id,| (id % 3).zero? }.drop(37).take(500)
+    results = projected.drop(281).take(41).flat_map do |id, p, n, wide|
+      product = p && n && p * n
+      [id.to_s, product ? "#{product}.00" : "NULL", wide ? "#{wide}.00000" : "NULL",
+       product && wide ? "#{product + wide}.00000" : "NULL"]
+    end
+    [test, control].each do |condition|
+      middle = "SELECT id,x,y+wide AS z,wide FROM (#{source}) a WHERE #{condition} LIMIT 500 OFFSET 37"
+      out << "# max_cost: 1000000"
+      out << "# max_query_memory_bytes: 1"
+      q(out, "IDDD", "SELECT id,x,wide,z+0.125-0.125 FROM (#{middle}) b LIMIT 41 OFFSET 281", results)
+    end
   end
   kept = prices.reverse.reject { |id,| (id % 3).zero? }.drop(7).take(623)
   expected = kept.group_by { |id,| id % 37 }.sort.flat_map do |key, group|

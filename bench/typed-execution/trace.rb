@@ -14,11 +14,20 @@ module TypedTrace
         # read another position after filling the final window.
         { "tiny_limit" => 3, "full_scan_pipe_derived" => 305, "window_offset" => 17_536,
           "window_reverse" => 17_847, "window_chain" => 17_870,
-          "window_text" => 28_347, "window_text_filter" => 20_250, "window_text_chain" => 20_805 }.each do |name, n|
+          "window_text" => 28_347, "window_text_filter" => 20_250, "window_text_chain" => 20_805,
+          "window_decimal" => 12_149, "window_decimal_chain" => 15_299,
+          "window_decimal_wide" => 8_100 }.each do |name, n|
           counts = results.fetch(name)
           abort "#{lang} #{name}: unexpected terminal pull #{counts}" unless
             Integer(counts.fetch("terminal_inputs")) == n && Integer(counts.fetch("packed_rows")).zero? &&
             Integer(counts.fetch("spool_pushes")).zero? && files[name].zero?
+        end
+        # The reverse chain shares 14,999 products, adds at 9,500
+        # middle positions and subtracts only for the 100 outputs.
+        { "window_decimal" => 12_149 + 100, "window_decimal_chain" => 14_999 + 9_500 + 100,
+          "window_decimal_wide" => 2 * 100 }.each do |name, ops|
+          abort "#{lang} #{name}: unexpected decimal projections" unless
+            Integer(results.fetch(name).fetch("decimal_ops")) == ops
         end
         # One update per non-NULL price. The nested operands use two
         # binary operations per row, including NULL propagation.

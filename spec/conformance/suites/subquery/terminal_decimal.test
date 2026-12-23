@@ -1,0 +1,86 @@
+# Exact decimal output, scale and ordered retry in a bounded inline cursor.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, expr.arithmetic, expr.like, expr.decimal_arithmetic, types.i32, types.i64, types.text, types.decimal, types.decimal_signed_scale, resource.cost_metering, resource.cost_limit, resource.query_memory, error.overflow_trap
+
+statement ok
+CREATE TABLE win_price (id integer PRIMARY KEY, price numeric(12,2), qty bigint, fee numeric(8,4), lot numeric(4,-2), wide numeric(38,2), tag text)
+
+statement ok
+INSERT INTO win_price VALUES (1,1.20,3,0.0012,150,1.20,'東一'),(2,12345.67,12345,-0.0001,-150,100000000000000000000000000.00,'東二'),(3,NULL,3,0,10,NULL,'東三'),(4,-0.01,9007199254740993,0.0000,-251,0.00,'東四'),(5,0,NULL,NULL,200,-0.01,'x'),(6,2.50,-3,1.0000,0,2.00,'東六'),(7,1.00,1,0,0,1.00,'last')
+
+# Duplicate arithmetic keeps both base and operand-dependent charges.
+# The product on row two needs four groups of work per occurrence.
+# max_query_memory_bytes: 1
+# max_cost: 18
+# cost: 17
+query IDD nosort
+SELECT id,x,y FROM (SELECT id,price*qty AS x,price*qty AS y FROM win_price ORDER BY id) d LIMIT 2
+----
+1
+3.60
+3.60
+2
+152407296.15
+152407296.15
+
+# The final stage aligns different scales and keeps trailing zeros.
+# Reverse the input, carry UTF-8 aliases, skip at each producer and
+# output an exact product beyond 2^53 followed by a NULL product.
+# max_query_memory_bytes: 4096
+# max_cost: 500
+query ITDDD nosort
+WITH a AS NOT MATERIALIZED (SELECT id,tag,price*qty AS p,fee,lot FROM win_price ORDER BY id DESC LIMIT 6 OFFSET 1) SELECT id,label,p,w-lot,w-w FROM (SELECT tag AS label,id,p,p+fee AS w,lot FROM a WHERE tag LIKE '東%' LIMIT 4 OFFSET 1) b LIMIT 3
+----
+4
+東四
+-90071992547409.93
+-90071992547109.9300
+0.0000
+3
+東三
+NULL
+NULL
+NULL
+2
+東二
+152407296.15
+152407496.1499
+0.0000
+
+# A later product exceeds both bounded representations. Resume exactly
+# at that row, preserving the already returned value and remaining limit.
+# max_query_memory_bytes: 1
+query IDD nosort
+SELECT id,cube,wide FROM (SELECT id,wide*wide*wide AS cube,wide FROM win_price ORDER BY id LIMIT 6) d LIMIT 3
+----
+1
+1.728000
+1.20
+2
+1000000000000000000000000000000000000000000000000000000000000000000000000000000.000000
+100000000000000000000000000.00
+3
+NULL
+NULL
+
+# The producer computes the product before filtering. The consumer
+# evaluates arithmetic only after its own OFFSET.
+# max_query_memory_bytes: 1
+query IDD nosort
+SELECT id,p+0.125,p*0.1 FROM (SELECT id,price*qty AS p FROM win_price ORDER BY id LIMIT 6) d WHERE id>1 LIMIT 2 OFFSET 2
+----
+4
+-90071992547409.805
+-9007199254740.993
+5
+NULL
+NULL
+
+# Stop before the first integer trap, then request that position.
+query DI nosort
+SELECT p,z FROM (SELECT price*qty AS p,id*1000000000 AS z FROM win_price ORDER BY id) d LIMIT 1 OFFSET 1
+----
+152407296.15
+2000000000
+
+statement error 22003
+SELECT p,z FROM (SELECT price*qty AS p,id*1000000000 AS z FROM win_price ORDER BY id) d LIMIT 2 OFFSET 1

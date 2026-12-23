@@ -1066,3 +1066,32 @@ fn terminal_window_owns_text_across_a_declined_pull() {
         ]
     );
 }
+
+#[test]
+fn terminal_window_retries_decimal_work_at_the_current_pull() {
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    let mut w = db.write_session();
+    w.query_outcome(
+        "CREATE TABLE t (id i32 PRIMARY KEY, p numeric(12,2), n i32)",
+        &[],
+    )
+    .unwrap();
+    w.query_outcome("INSERT INTO t VALUES (1,1.20,3),(2,12345.67,12345)", &[])
+        .unwrap();
+    w.commit().unwrap();
+    let sql = "SELECT x,y FROM (SELECT p*n AS x,p*n AS y FROM t ORDER BY id) d LIMIT 2";
+    // Both occurrences owe four groups of work on the second row.
+    // Charging the shared product only once would miss the ceiling.
+    for (statement, lifetime, code) in [(15, 100, "54P01"), (100, 15, "54P02")] {
+        let mut s = db.session(SessionOptions::default());
+        s.set_max_cost(statement);
+        s.set_lifetime_max_cost(lifetime);
+        s.set_max_query_memory_bytes(1);
+        let mut rows = s.query(sql, &[]).unwrap();
+        let first = rows.next().unwrap().unwrap();
+        assert_eq!(rows.cost(), 6);
+        assert_eq!(rows.next().unwrap().unwrap_err().code(), code);
+        assert_eq!(first[0].to_string(), "3.60");
+        assert_eq!(first[1], first[0]);
+    }
+}

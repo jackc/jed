@@ -188,11 +188,20 @@ impl Project {
     }
 
     #[inline]
-    fn project_integers(&mut self, row: Source<'_>) -> std::result::Result<(), ()> {
+    fn project_slots(
+        &mut self,
+        row: Source<'_>,
+        fixed: &mut fixed::Program,
+        pending: &mut i64,
+    ) -> std::result::Result<(), ()> {
+        *pending += self.unit;
         for (slot, expr) in self.slots.iter_mut().zip(&self.exprs) {
             if let Some(p) = expr {
                 *slot = p.eval(|x| row.read(x))?;
             }
+        }
+        if !self.decimal_ops.is_empty() {
+            fixed.eval(self.decimal_ops.clone(), row, pending)?;
         }
         Ok(())
     }
@@ -201,6 +210,7 @@ impl Project {
 // A terminal window borrows one position at a time. Reuse the projection
 // binder and slots, but publish no window changes until the input is safe.
 pub(super) struct Window {
+    fixed: fixed::Program,
     text_cols: Vec<usize>,
     aliases: Vec<Option<usize>>,
     stages: Vec<Project>,
@@ -224,7 +234,7 @@ impl Window {
         let (text_cols, mut text) = text_inputs(types, Some(inputs[0].plan));
         let mut fixed = fixed::Program::default();
         for p in inputs.iter().map(|i| i.plan).chain(std::iter::once(plan)) {
-            let output = projected_types(p, false)?;
+            let output = projected_types(p, true)?;
             stages.push(Project::bind(
                 p,
                 schema.as_deref().unwrap_or(types),
@@ -237,6 +247,7 @@ impl Window {
         }
         let done = stages.iter().any(|s| s.left == 0);
         Some(Self {
+            fixed,
             text_cols,
             aliases: text,
             stages,
@@ -260,11 +271,29 @@ impl Window {
             if stage.skip > 0 {
                 return Ok((i, true));
             }
-            *pending += stage.unit;
-            stage.project_integers(row)?;
+            stage.project_slots(row, &mut self.fixed, pending)?;
             row = Source::Slots(&stage.slots);
         }
         Ok((width, false))
+    }
+
+    fn output(&self, text: &[Option<&str>]) -> Row {
+        self.stages
+            .last()
+            .unwrap()
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                if let Some(c) = self.aliases[i] {
+                    text[c].map_or(Value::Null, |s| Value::Text(s.to_owned()))
+                } else if let Some(slot) = self.fixed.columns[i] {
+                    self.fixed.output(slot)
+                } else {
+                    value.map_or(Value::Null, Value::Int)
+                }
+            })
+            .collect()
     }
 
     pub(super) fn next(
@@ -314,19 +343,7 @@ impl Window {
                     self.stages[reached].skip -= 1;
                 }
                 if reached == self.stages.len() {
-                    let slots = &self.stages.last().unwrap().slots;
-                    output = Some(
-                        slots
-                            .iter()
-                            .zip(&self.aliases)
-                            .map(|(value, alias)| match alias {
-                                Some(c) => {
-                                    text[*c].map_or(Value::Null, |s| Value::Text(s.to_owned()))
-                                }
-                                None => value.map_or(Value::Null, Value::Int),
-                            })
-                            .collect(),
-                    );
+                    output = Some(self.output(text));
                 }
                 Ok(true)
             })?;
@@ -716,11 +733,7 @@ impl Chain {
             stage.left -= 1;
             self.done |= stage.left == 0;
             stage.count += 1;
-            *pending += stage.unit;
-            stage.project_integers(row)?;
-            if !stage.decimal_ops.is_empty() {
-                self.fixed.eval(stage.decimal_ops.clone(), row, pending)?;
-            }
+            stage.project_slots(row, &mut self.fixed, pending)?;
             row = Source::Slots(&stage.slots);
         }
         if let Some(test) = &self.test

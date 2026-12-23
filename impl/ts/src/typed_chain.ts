@@ -24,7 +24,8 @@ import { rowBytesMasked } from "./memsize.ts";
 import { type KeyBound, type PNode, unboundedBound } from "./pmap.ts";
 import { postJoinFilter } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
-import { intValue, nullValue, textValue } from "./value.ts";
+import { Decimal } from "./decimal.ts";
+import { decimalValue, intValue, nullValue, textValue } from "./value.ts";
 import { isDecimal, isText } from "./types.ts";
 import { bindPredicate, chargeText, TextSlot } from "./pipeline_text.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
@@ -229,6 +230,29 @@ function bindProject(
   };
 }
 
+// Text and bare decimal aliases already refer to their source slots.
+// Decimal operations bind only on store-backed chains.
+function projectSlots(s: Stage, node: PNode | null, j: number): boolean {
+  for (let c = 0; c < s.cols.length; c++) {
+    const read = s.cols[c];
+    if (!read) continue;
+    const x = read(node, j);
+    if (Number.isNaN(x)) return false;
+    s.output[c]![0] = x;
+  }
+  for (let n = 0; n < s.ops.length; n++) if (!s.ops[n]!(node!, j)) return false;
+  return true;
+}
+
+// Decimal work is nonnegative. A safe final count implies every
+// intermediate count was exact. Otherwise retry in the ordinary evaluator.
+function addDecimalWork(work: BatchWork): boolean {
+  if (work.decimal === 0) return true;
+  if (!Number.isSafeInteger(work.decimal)) return false;
+  work.units += BigInt(work.decimal) * COSTS.decimalWork;
+  return true;
+}
+
 // Read each touched text column once. Projected aliases point back
 // to these slots even when earlier stages change column order.
 function textInputs(store: TableStore | null, mask: boolean[]) {
@@ -256,13 +280,16 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
   let slots: Slots | undefined;
   const { reads, text: sourceText } = textInputs(store, body.relMasks[0]!);
   let text = sourceText;
+  let decimal: DecimalSlots = [];
   for (const plan of plans) {
-    if (plan.columnTypes.some((t) => t.kind !== "int" && t.kind !== "text")) return null;
-    const s = bindProject(plan, { store }, inputs, slots, text, work, []);
+    if (plan.columnTypes.some((t) => t.kind !== "int" && t.kind !== "text" && t.kind !== "decimal"))
+      return null;
+    const s = bindProject(plan, { store }, inputs, slots, text, work, decimal);
     if (!s) return null;
     stages.push(s);
     slots = s.output;
     text = s.aliases;
+    decimal = s.decimal;
   }
   const output = stages[stages.length - 1]!.output;
   let done = stages.some((s) => s.left === 0);
@@ -271,6 +298,7 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
   // No counter moves until all reached operations fit and are safe.
   function project(node: PNode, i: number): number {
     work.units = COSTS.storageRowRead;
+    work.decimal = 0;
     for (let c = 0; c < reads.length; c++) if (!reads[c]!.read(node, i)) return -1;
     let reached = 0;
     let skip = false;
@@ -286,17 +314,11 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
         break;
       }
       work.units += s.emitCost;
-      for (let c = 0; c < s.cols.length; c++) {
-        const read = s.cols[c];
-        if (!read) continue;
-        const x = read(node, i);
-        if (Number.isNaN(x)) return -1;
-        s.output[c]![0] = x;
-      }
+      if (!projectSlots(s, node, i)) return -1;
       reached++;
       i = 0;
     }
-    if (meter.pendingTrips(work.units)) return -1;
+    if (!addDecimalWork(work) || meter.pendingTrips(work.units)) return -1;
     meter.charge(work.units);
     for (let j = 0; j < reached; j++) {
       if (--stages[j]!.left === 0) done = true;
@@ -328,6 +350,11 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
             const value = output.map((slot, c) => {
               const lane = text[c];
               if (lane) return lane.missing ? nullValue() : textValue(lane.decode());
+              const d = decimal[c];
+              if (d)
+                return d.value === null
+                  ? nullValue()
+                  : decimalValue(Decimal.fromCoefficient(d.value, d.scale));
               const n = slot![0]!;
               return n === NULL_INTEGER ? nullValue() : intValue(BigInt(n));
             });
@@ -524,14 +551,7 @@ export function* typedChainSteps(
         }
         if (s.left === 0) continue next;
         if (--s.left === 0) done = true;
-        for (let c = 0; c < s.cols.length; c++) {
-          const read = s.cols[c];
-          if (!read) continue;
-          const x = read(node, j);
-          if (Number.isNaN(x)) return false;
-          s.output[c]![0] = x;
-        }
-        for (let n = 0; n < s.ops.length; n++) if (!s.ops[n]!(node!, j)) return false;
+        if (!projectSlots(s, node, j)) return false;
         s.emitted++;
         j = 0;
       }
@@ -600,13 +620,8 @@ export function* typedChainSteps(
       if (work && !data && held > work) return false;
     }
     kept += folded;
+    if (!addDecimalWork(dynamic)) return false;
     let pending = dynamic.units + BigInt(folded) * unit + BigInt(tested) * testCost;
-    // Decimal work is nonnegative. A safe final count implies every
-    // intermediate count was exact. On overflow retry the ordinary fold.
-    if (dynamic.decimal !== 0) {
-      if (!Number.isSafeInteger(dynamic.decimal)) return false;
-      pending += BigInt(dynamic.decimal) * COSTS.decimalWork;
-    }
     if (!data) pending += BigInt(scanned) * COSTS.storageRowRead;
     if (variable)
       pending +=

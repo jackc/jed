@@ -117,6 +117,14 @@ impl Program {
         Some(slot)
     }
 
+    // Bound coefficients and scales are inside the SQL format caps.
+    // Only an emitted row needs a decimal with its own display scale.
+    pub fn output(&self, slot: Slot) -> Value {
+        self.values[slot.index].map_or(Value::Null, |x| {
+            Value::Decimal(Decimal::from_unscaled_i128(x, slot.scale as i32))
+        })
+    }
+
     pub fn eval(
         &mut self,
         range: std::ops::Range<usize>,

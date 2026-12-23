@@ -102,7 +102,7 @@ Use `--aggregates-first` to run the integer reductions immediately after
 the point lookup, before the terminal projections. This tests sensitivity to
 query order in fresh workers. The workload fingerprint includes the order,
 so compare matching orders across revisions. For a shorter comparison,
-add `--terminal-only` to either order. This runs the point lookup, eight
+add `--terminal-only` to either order. This runs the point lookup, eleven
 terminal windows and six aggregate controls. Use the full plan for traces.
 
 The Go setup worker creates one file from five existing 100,000-row
@@ -130,8 +130,10 @@ pipeline boundary. The derived, inline and empty cases must consume all
 For finite windows in Rust and TypeScript, `terminal_inputs` counts
 committed source positions, including those skipped by OFFSET or a filter.
 The trace checks the exact prefix and requires zero packed rows, spool
-pushes and scratch files for all eight integer and text windows. For the
-materialized and shared CTEs the trace also checks that spool pushes
+pushes and scratch files for all eleven integer, text and decimal windows.
+For the reverse decimal chain, it counts one physical product per
+reached producer row and checks the charges for both expressions
+against the other cores. For materialized and shared CTEs, spool pushes
 stay bounded by the number of readers. Rust and TypeScript count the
 rows stored in typed CTE blocks and read from them. The limited integer
 chain must consume 83,986 inputs, the reverse text chain 91,776 and the

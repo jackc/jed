@@ -1081,3 +1081,36 @@ test("terminal windows own text across a declined pull", () => {
     s.close();
   }
 });
+
+test("terminal windows retry decimal work at the current pull", () => {
+  const db = memDb();
+  const w = db.writeSession();
+  w.execute("CREATE TABLE t (id i32 PRIMARY KEY, p numeric(12,2), n i32)");
+  w.execute("INSERT INTO t VALUES (1,1.20,3),(2,12345.67,12345)");
+  w.commit();
+  const sql = "SELECT x,y FROM (SELECT p*n AS x,p*n AS y FROM t ORDER BY id) d LIMIT 2";
+  // Both occurrences owe four groups of work on the second row.
+  for (const lifetime of [false, true]) {
+    const s = db.session();
+    s.setMaxCost(lifetime ? 100n : 15n);
+    s.setLifetimeMaxCost(lifetime ? 15n : 100n);
+    s.setMaxQueryMemoryBytes(1n);
+    const rows = s.query(sql);
+    try {
+      const it = rows[Symbol.iterator]();
+      const first = it.next().value;
+      assert.equal(rows.cost, 6n);
+      assert.throws(
+        () => it.next(),
+        (e) => e instanceof EngineError && e.code() === (lifetime ? "54P02" : "54P01"),
+      );
+      assert.deepEqual(
+        first.map((v: Value) => v.kind === "decimal" && v.dec.render()),
+        ["3.60", "3.60"],
+      );
+    } finally {
+      rows.close();
+      s.close();
+    }
+  }
+});
