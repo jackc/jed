@@ -672,6 +672,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     over typed inline integer chains in both scan directions.
   - [x] [Measure TypeScript integer folds in both query orders](spec/design/go-typed-execution.md#query-order-and-typescript-integer-folds)
     and bind packed inputs once per range before folding filtered results.
+  - [x] [Stream terminal text windows in Rust and TypeScript](spec/design/go-typed-execution.md#terminal-text-windows-in-rust-and-typescript)
+    with nullable aliases, prefix and comparison filters, and owned output text.
 
 ---
 

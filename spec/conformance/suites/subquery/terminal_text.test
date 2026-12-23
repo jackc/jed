@@ -1,0 +1,54 @@
+# Terminal text windows over nullable inline aliases.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.logical_connectives, query.is_null, expr.arithmetic, expr.like, types.i32, types.text, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE win_text (id integer PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO win_text VALUES (1,'red'),(2,''),(3,NULL),(4,'東京'),(5,'🍎'),(6,'東'),(7,NULL),(8,'outside'),(9,'red')
+
+# The inner offset skips 9, the middle offset skips 7 and the last
+# offset skips the emoji. Reorder and duplicate a nullable alias.
+# max_query_memory_bytes: 4096
+# max_cost: 100
+query TIIT nosort
+WITH a AS NOT MATERIALIZED (SELECT id,s AS tag,id*2 AS n FROM win_text ORDER BY id DESC LIMIT 8 OFFSET 1) SELECT name,id,w+id,name FROM (SELECT tag AS name,n+id AS w,id FROM a WHERE tag IS NULL OR tag LIKE '東%' OR id=5 LIMIT 5 OFFSET 1) b WHERE name IS NULL OR name>='東京' LIMIT 2 OFFSET 1
+----
+東京
+4
+16
+東京
+NULL
+3
+12
+NULL
+
+# Two extra comparison units, one each for red and 東京. The empty
+# string, NULL and the single-code-point emoji add none.
+# cost: 20
+# max_cost: 21
+# max_query_memory_bytes: 1
+query TI nosort
+SELECT tag,id FROM (SELECT id,s AS tag FROM win_text ORDER BY id LIMIT 9) d WHERE tag>='東京' LIMIT 2
+----
+東京
+4
+🍎
+5
+
+# max_cost: 18
+statement error 54P01
+SELECT id,tag FROM (SELECT id,s AS tag FROM win_text ORDER BY id LIMIT 9) d WHERE tag>='東京' LIMIT 2
+
+# The last allowed producer position fails the consumer predicate.
+query I nosort
+SELECT id FROM (SELECT id,s FROM win_text ORDER BY id LIMIT 5) d WHERE s LIKE '東%' LIMIT 3
+----
+4
+
+# Text is needed only by the source filter.
+query I nosort
+SELECT n+1 FROM (SELECT id*2 AS n FROM win_text WHERE s NOT LIKE 'r%' ORDER BY id) d LIMIT 2 OFFSET 1
+----
+9
+11

@@ -7658,6 +7658,19 @@ def gen_leaf_pipeline(seed)
              query.limit query.offset query.limit_short_circuit expr.case]
   out, rows, str = seed_leaf_projections(seed, "two windows across an inline scan", extra + %w[resource.cost_limit resource.query_memory])
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
+    # Compare forwarded UTF-8 aliases with a CASE that forces row
+    # evaluation. Skip at all three stages, including NULL matches.
+    tags = input.drop(29).take(950).select { |id, _, s,| s.nil? || s.start_with?("東") || id.even? }
+    expected = tags.drop(54).take(360).select { |_, _, s,| s.nil? || s != "red" }
+                   .drop(90).take(37).flat_map { |id, _, s, v| [s, id, v && v * 2 + id, s].map(&str) }
+    pred = "tag IS NULL OR tag LIKE '東%' OR id%2=0"
+    [pred, "CASE WHEN #{pred} THEN TRUE ELSE FALSE END"].each do |filter|
+      source = "SELECT id,s AS tag,v*2 AS n FROM t ORDER BY id #{dir} LIMIT 950 OFFSET 29"
+      middle = "SELECT tag AS label,n,id FROM (#{source}) a WHERE #{filter} LIMIT 360 OFFSET 54"
+      out << "# max_cost: 100000"
+      out << "# max_query_memory_bytes: 1"
+      q(out, "TIIT", "SELECT label,id,n+id,label FROM (#{middle}) b WHERE label IS NULL OR label<>'red' LIMIT 37 OFFSET 90", expected)
+    end
     # Three independent windows. Project the nullable column twice and
     # change its ordinal between stages. A CASE forces ordinary evaluation.
     source = "SELECT v*2 AS x,id FROM t ORDER BY id #{dir} LIMIT 961 OFFSET 41"

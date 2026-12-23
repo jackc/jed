@@ -13,7 +13,8 @@ module TypedTrace
         # The row cursor used to expand exactly these prefixes. Do not
         # read another position after filling the final window.
         { "tiny_limit" => 3, "full_scan_pipe_derived" => 305, "window_offset" => 17_536,
-          "window_reverse" => 17_847, "window_chain" => 17_870 }.each do |name, n|
+          "window_reverse" => 17_847, "window_chain" => 17_870,
+          "window_text" => 28_347, "window_text_filter" => 20_250, "window_text_chain" => 20_805 }.each do |name, n|
           counts = results.fetch(name)
           abort "#{lang} #{name}: unexpected terminal pull #{counts}" unless
             Integer(counts.fetch("terminal_inputs")) == n && Integer(counts.fetch("packed_rows")).zero? &&

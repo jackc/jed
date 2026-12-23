@@ -1031,3 +1031,38 @@ fn terminal_window_resumes_on_the_first_unpaid_position_under_either_ceiling() {
         assert_eq!(rows.next().unwrap().unwrap_err().code(), code);
     }
 }
+
+#[test]
+fn terminal_window_owns_text_across_a_declined_pull() {
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    let mut w = db.write_session();
+    w.query_outcome(
+        "CREATE TABLE t (id i32 PRIMARY KEY, s text, a text, b text, c text, d text)",
+        &[],
+    )
+    .unwrap();
+    w.query_outcome(
+        "INSERT INTO t VALUES (1,'東京','',NULL,'x','🍎'),(2,'東京駅','b','c','d','e')",
+        &[],
+    )
+    .unwrap();
+    w.commit().unwrap();
+    let mut s = db.session(SessionOptions::default());
+    s.set_max_query_memory_bytes(1);
+    s.set_max_cost(9);
+    let mut rows = s.query("SELECT tag,a,b,c,d,tag FROM (SELECT s AS tag,a,b,c,d FROM t ORDER BY id LIMIT 2) q WHERE tag>='東京' LIMIT 2", &[]).unwrap();
+    let first = rows.next().unwrap().unwrap();
+    assert_eq!(rows.cost(), 6);
+    assert_eq!(rows.next().unwrap().unwrap_err().code(), "54P01");
+    assert_eq!(
+        first,
+        vec![
+            Value::Text("東京".into()),
+            Value::Text(String::new()),
+            Value::Null,
+            Value::Text("x".into()),
+            Value::Text("🍎".into()),
+            Value::Text("東京".into())
+        ]
+    );
+}

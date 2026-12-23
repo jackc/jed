@@ -1047,3 +1047,37 @@ test("terminal windows resume on the first unpaid position under either ceiling"
     }
   }
 });
+
+test("terminal windows own text across a declined pull", () => {
+  const db = memDb();
+  const w = db.writeSession();
+  w.execute("CREATE TABLE t (id i32 PRIMARY KEY, s text, a text, b text, c text, d text)");
+  w.execute("INSERT INTO t VALUES (1,'東京','',NULL,'x','🍎'),(2,'東京駅','b','c','d','e')");
+  w.commit();
+  const s = db.session();
+  s.setMaxQueryMemoryBytes(1n);
+  s.setMaxCost(9n);
+  const rows = s.query(
+    "SELECT tag,a,b,c,d,tag FROM (SELECT s AS tag,a,b,c,d FROM t ORDER BY id LIMIT 2) q WHERE tag>='東京' LIMIT 2",
+  );
+  try {
+    const it = rows[Symbol.iterator]();
+    const first = it.next().value;
+    assert.equal(rows.cost, 6n);
+    assert.throws(
+      () => it.next(),
+      (e) => e instanceof EngineError && e.code() === "54P01",
+    );
+    assert.deepEqual(first, [
+      { kind: "text", text: "東京" },
+      { kind: "text", text: "" },
+      { kind: "null" },
+      { kind: "text", text: "x" },
+      { kind: "text", text: "🍎" },
+      { kind: "text", text: "東京" },
+    ]);
+  } finally {
+    rows.close();
+    s.close();
+  }
+});

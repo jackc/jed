@@ -24,7 +24,7 @@ import { rowBytesMasked } from "./memsize.ts";
 import { type KeyBound, type PNode, unboundedBound } from "./pmap.ts";
 import { postJoinFilter } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
-import { intValue, nullValue } from "./value.ts";
+import { intValue, nullValue, textValue } from "./value.ts";
 import { isDecimal, isText } from "./types.ts";
 import { bindPredicate, chargeText, TextSlot } from "./pipeline_text.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
@@ -229,6 +229,23 @@ function bindProject(
   };
 }
 
+// Read each touched text column once. Projected aliases point back
+// to these slots even when earlier stages change column order.
+function textInputs(store: TableStore | null, mask: boolean[]) {
+  const reads: TextSlot[] = [];
+  const text: TextSlots = [];
+  if (store) {
+    for (const [i, t] of store.columnTypes().entries()) {
+      if (mask[i] && t.kind === "scalar" && !t.host && isText(t.scalar)) {
+        const lane = new TextSlot(i);
+        text[i] = lane;
+        reads.push(lane);
+      }
+    }
+  }
+  return { reads, text };
+}
+
 // A terminal projection suspends after each output. Only the current
 // source position can be declined, even if earlier rows were returned.
 export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Meter) {
@@ -237,12 +254,15 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
   const work: BatchWork = { units: 0n, decimal: 0 };
   const stages: Stage[] = [];
   let slots: Slots | undefined;
+  const { reads, text: sourceText } = textInputs(store, body.relMasks[0]!);
+  let text = sourceText;
   for (const plan of plans) {
-    if (plan.columnTypes.some((t) => t.kind !== "int")) return null;
-    const s = bindProject(plan, { store }, inputs, slots, [], work, []);
+    if (plan.columnTypes.some((t) => t.kind !== "int" && t.kind !== "text")) return null;
+    const s = bindProject(plan, { store }, inputs, slots, text, work, []);
     if (!s) return null;
     stages.push(s);
     slots = s.output;
+    text = s.aliases;
   }
   const output = stages[stages.length - 1]!.output;
   let done = stages.some((s) => s.left === 0);
@@ -251,6 +271,7 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
   // No counter moves until all reached operations fit and are safe.
   function project(node: PNode, i: number): number {
     work.units = COSTS.storageRowRead;
+    for (let c = 0; c < reads.length; c++) if (!reads[c]!.read(node, i)) return -1;
     let reached = 0;
     let skip = false;
     for (const s of stages) {
@@ -266,7 +287,9 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
       }
       work.units += s.emitCost;
       for (let c = 0; c < s.cols.length; c++) {
-        const x = s.cols[c]!(node, i);
+        const read = s.cols[c];
+        if (!read) continue;
+        const x = read(node, i);
         if (Number.isNaN(x)) return -1;
         s.output[c]![0] = x;
       }
@@ -302,16 +325,20 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
             return cursor;
           }
           if (reached === stages.length) {
-            const value = output.map((slot) => {
+            const value = output.map((slot, c) => {
+              const lane = text[c];
+              if (lane) return lane.missing ? nullValue() : textValue(lane.decode());
               const n = slot![0]!;
               return n === NULL_INTEGER ? nullValue() : intValue(BigInt(n));
             });
             yield { kind: "item" as const, value };
           }
         }
+        for (const lane of reads) lane.release();
       }
       return null;
     } finally {
+      for (const lane of reads) lane.release();
       if (!retry) yield* cursor.returnSteps();
     }
   }
@@ -336,17 +363,8 @@ export function* typedChainSteps(
   const mask = leaf.relMasks[0]!;
   const variable = base?.store.anySpillableTouched(mask);
   const dynamic: BatchWork = { units: 0n, decimal: 0 };
-  const reads: TextSlot[] = [];
-  let text: TextSlots = [];
-  if ("store" in source) {
-    for (const [i, t] of source.store.columnTypes().entries()) {
-      if (mask[i] && t.kind === "scalar" && !t.host && isText(t.scalar)) {
-        const lane = new TextSlot(i);
-        text[i] = lane;
-        reads.push(lane);
-      }
-    }
-  }
+  const { reads, text: sourceText } = textInputs("store" in source ? source.store : null, mask);
+  let text = sourceText;
   const data = "data" in source ? source.data : null;
   const input: Slots | undefined = data
     ? Array.from(

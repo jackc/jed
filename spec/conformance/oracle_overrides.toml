@@ -2592,3 +2592,8 @@ reason = "jed projects only emitted groups (cost.md §3). The zero denominator i
 file = "aggregates/ordered_groups.test"
 sql = "SELECT k,count(*) FROM t GROUP BY k ORDER BY k+2147479551,1/(k-4096) LIMIT 1"
 reason = "jed evaluates sort expressions in group creation order and then key order (cost.md §3). The first group divides by zero (22012). PostgreSQL visits a group with an overflowing first key (22003) first on this plan."
+
+[[override]]
+file = "subquery/terminal_text.test"
+sql = "SELECT id,tag FROM (SELECT id,s AS tag FROM win_text ORDER BY id LIMIT 9) d WHERE tag>='東京' LIMIT 2"
+reason = "The second result reaches the statement cost ceiling of 18 (cost.md §2). PostgreSQL has no corresponding cost guard."

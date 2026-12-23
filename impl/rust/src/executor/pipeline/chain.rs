@@ -27,6 +27,34 @@ impl Source<'_> {
     }
 }
 
+// Only touched text columns need a borrowed slot. Every alias of a
+// column keeps this index, even across multiple projection stages.
+fn text_inputs(types: &[ColType], base: Option<&SelectPlan>) -> (Vec<usize>, Vec<Option<usize>>) {
+    let mut cols = Vec::new();
+    let mut slots = vec![None; types.len()];
+    if let Some(plan) = base {
+        for (c, ty) in types.iter().enumerate() {
+            if matches!(ty, ColType::Scalar(t) if t.is_text()) && plan.rel_masks[0][c] {
+                slots[c] = Some(cols.len());
+                cols.push(c);
+            }
+        }
+    }
+    (cols, slots)
+}
+
+fn projected_types(plan: &SelectPlan, decimal: bool) -> Option<Vec<ColType>> {
+    plan.column_types
+        .iter()
+        .map(|t| match t {
+            ResolvedType::Int(t) => Some(ColType::Scalar(*t)),
+            ResolvedType::Decimal if decimal => Some(ColType::Scalar(ScalarType::Decimal)),
+            ResolvedType::Text => Some(ColType::Scalar(ScalarType::Text)),
+            _ => None,
+        })
+        .collect()
+}
+
 struct Project {
     test: Option<Test>,
     skip: i64,
@@ -158,11 +186,23 @@ impl Project {
             exprs,
         })
     }
+
+    #[inline]
+    fn project_integers(&mut self, row: Source<'_>) -> std::result::Result<(), ()> {
+        for (slot, expr) in self.slots.iter_mut().zip(&self.exprs) {
+            if let Some(p) = expr {
+                *slot = p.eval(|x| row.read(x))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 // A terminal window borrows one position at a time. Reuse the projection
 // binder and slots, but publish no window changes until the input is safe.
 pub(super) struct Window {
+    text_cols: Vec<usize>,
+    aliases: Vec<Option<usize>>,
     stages: Vec<Project>,
     done: bool,
 }
@@ -181,10 +221,10 @@ impl Window {
     ) -> Option<Self> {
         let mut stages = Vec::with_capacity(inputs.len() + 1);
         let mut schema = None;
-        let mut text = vec![None; types.len()];
+        let (text_cols, mut text) = text_inputs(types, Some(inputs[0].plan));
         let mut fixed = fixed::Program::default();
         for p in inputs.iter().map(|i| i.plan).chain(std::iter::once(plan)) {
-            let output = integer_types(p)?;
+            let output = projected_types(p, false)?;
             stages.push(Project::bind(
                 p,
                 schema.as_deref().unwrap_or(types),
@@ -196,18 +236,24 @@ impl Window {
             schema = Some(output);
         }
         let done = stages.iter().any(|s| s.left == 0);
-        Some(Self { stages, done })
+        Some(Self {
+            text_cols,
+            aliases: text,
+            stages,
+            done,
+        })
     }
 
     fn project<'a>(
         &'a mut self,
         mut row: Source<'a>,
+        text: &[Option<&str>],
         pending: &mut i64,
     ) -> std::result::Result<(usize, bool), ()> {
         let width = self.stages.len();
         for (i, stage) in self.stages.iter_mut().enumerate() {
             if let Some(test) = &stage.test
-                && !test.passes(row, &[], pending)?
+                && !test.passes(row, text, pending)?
             {
                 return Ok((i, false));
             }
@@ -215,9 +261,7 @@ impl Window {
                 return Ok((i, true));
             }
             *pending += stage.unit;
-            for (slot, expr) in stage.slots.iter_mut().zip(&stage.exprs) {
-                *slot = expr.as_ref().unwrap().eval(|x| row.read(x))?;
-            }
+            stage.project_integers(row)?;
             row = Source::Slots(&stage.slots);
         }
         Ok((width, false))
@@ -230,11 +274,30 @@ impl Window {
     ) -> Result<Pull> {
         while !self.done {
             let mut declined = false;
-            let mut emit = false;
+            let mut output = None;
             let taken = scan.try_slot(|node, i| {
                 meter.checkpoint()?;
                 let mut pending = COSTS.storage_row_read;
-                let Ok((reached, skip)) = self.project(Source::Leaf(node, i), &mut pending) else {
+                // The borrowed strings cannot escape this visit. Keep common
+                // narrow inputs on the stack, independent of alias count.
+                let mut inline = [None; 4];
+                let mut wide;
+                let n = self.text_cols.len();
+                let text = if n <= inline.len() {
+                    &mut inline[..n]
+                } else {
+                    wide = vec![None; n];
+                    wide.as_mut_slice()
+                };
+                for (slot, &c) in text.iter_mut().zip(&self.text_cols) {
+                    let Ok(value) = node.text_at(i, c) else {
+                        declined = true;
+                        return Ok(false);
+                    };
+                    *slot = value;
+                }
+                let Ok((reached, skip)) = self.project(Source::Leaf(node, i), text, &mut pending)
+                else {
                     declined = true;
                     return Ok(false);
                 };
@@ -250,7 +313,21 @@ impl Window {
                 if skip {
                     self.stages[reached].skip -= 1;
                 }
-                emit = reached == self.stages.len();
+                if reached == self.stages.len() {
+                    let slots = &self.stages.last().unwrap().slots;
+                    output = Some(
+                        slots
+                            .iter()
+                            .zip(&self.aliases)
+                            .map(|(value, alias)| match alias {
+                                Some(c) => {
+                                    text[*c].map_or(Value::Null, |s| Value::Text(s.to_owned()))
+                                }
+                                None => value.map_or(Value::Null, Value::Int),
+                            })
+                            .collect(),
+                    );
+                }
                 Ok(true)
             })?;
             if declined {
@@ -259,14 +336,8 @@ impl Window {
             if !taken {
                 self.done = true;
             }
-            if emit {
-                let output = &self.stages.last().unwrap().slots;
-                return Ok(Pull::Emit(
-                    output
-                        .iter()
-                        .map(|x| x.map_or(Value::Null, Value::Int))
-                        .collect(),
-                ));
+            if let Some(row) = output {
+                return Ok(Pull::Emit(row));
             }
         }
         Ok(Pull::End)
@@ -501,19 +572,8 @@ impl Chain {
         {
             return None;
         }
-        // Only touched text columns receive a borrowed slot. Integer-only
-        // chains keep their original slots and need no per-batch text space.
-        let mut text_cols = Vec::new();
-        let mut text = vec![None; types.len()];
-        if data.is_none() {
-            let base = producers.first().copied().unwrap_or(plan);
-            for (c, ty) in types.iter().enumerate() {
-                if matches!(ty,ColType::Scalar(t) if t.is_text()) && base.rel_masks[0][c] {
-                    text[c] = Some(text_cols.len());
-                    text_cols.push(c);
-                }
-            }
-        }
+        let base = producers.first().copied().unwrap_or(plan);
+        let (text_cols, mut text) = text_inputs(types, data.is_none().then_some(base));
         let mut fixed = fixed::Program::default();
         let mut stages = Vec::new();
         let mut projected = None;
@@ -526,19 +586,7 @@ impl Chain {
                 data.is_none() && projected.is_none(),
                 None,
             )?);
-            projected = Some(
-                p.column_types
-                    .iter()
-                    .map(|t| match t {
-                        ResolvedType::Int(t) => Some(ColType::Scalar(*t)),
-                        ResolvedType::Decimal if data.is_none() => {
-                            Some(ColType::Scalar(ScalarType::Decimal))
-                        }
-                        ResolvedType::Text => Some(ColType::Scalar(ScalarType::Text)),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-            );
+            projected = Some(projected_types(p, data.is_none())?);
         }
         let schema = projected.as_deref().unwrap_or(types);
         let (key, test, operands) = if direct {
@@ -669,11 +717,7 @@ impl Chain {
             self.done |= stage.left == 0;
             stage.count += 1;
             *pending += stage.unit;
-            for (slot, expr) in stage.slots.iter_mut().zip(&stage.exprs) {
-                if let Some(p) = expr {
-                    *slot = p.eval(|x| row.read(x))?;
-                }
-            }
+            stage.project_integers(row)?;
             if !stage.decimal_ops.is_empty() {
                 self.fixed.eval(stage.decimal_ops.clone(), row, pending)?;
             }

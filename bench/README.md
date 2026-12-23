@@ -99,7 +99,9 @@ mise run bench:diff "$run" bench/typed-execution/results/2026-12-22-terminal/bef
 Use `--aggregates-first` to run the integer reductions immediately after
 the point lookup, before the terminal projections. This tests sensitivity to
 query order in fresh workers. The workload fingerprint includes the order,
-so compare matching orders across revisions.
+so compare matching orders across revisions. For a shorter comparison,
+add `--terminal-only` to either order. This runs the point lookup, eight
+terminal windows and six aggregate controls. Use the full plan for traces.
 
 The Go setup worker creates one file from five existing 100,000-row
 corpus fixtures and the 10,000-row `amounts` fixture for 16-byte decimal
@@ -126,7 +128,7 @@ pipeline boundary. The derived, inline and empty cases must consume all
 For finite windows in Rust and TypeScript, `terminal_inputs` counts
 committed source positions, including those skipped by OFFSET or a filter.
 The trace checks the exact prefix and requires zero packed rows, spool
-pushes and scratch files for each of the five terminal windows. For the
+pushes and scratch files for all eight integer and text windows. For the
 materialized and shared CTEs the trace also checks that spool pushes
 stay bounded by the number of readers. Rust and TypeScript count the
 rows stored in typed CTE blocks and read from them. The limited integer

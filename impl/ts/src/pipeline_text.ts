@@ -1,5 +1,5 @@
-// Text aliases point to one mutable view per source column. A winner is
-// the only object allowed to keep bytes past the end of a leaf.
+// Text aliases point to one mutable view per source column. Only owned
+// winners and decoded output strings may outlive the current leaf.
 import { COSTS } from "./costs.ts";
 import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
@@ -56,6 +56,10 @@ export class TextSlot implements Span {
       if (d !== 0) return d;
     }
     return prefix && n >= other.length ? 0 : n - other.length;
+  }
+
+  decode(): string {
+    return decoder.decode(this.buf.subarray(this.start, this.end));
   }
 
   copy(previous: Uint8Array | undefined): Uint8Array {
