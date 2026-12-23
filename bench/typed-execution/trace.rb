@@ -3,7 +3,7 @@
 # Instrument disposable copies only. Each worker runs each statement exactly once.
 # Reset at the execution boundary so open, prepare and fixture setup do not count.
 module TypedTrace
-  HEADER = %w[packed_rows spool_pushes scratch_files pipeline_batches pipeline_batch_rows owned_rows reader_rows group_rows decimal_ops total_adds key_slots integer_value_reads session_delta].freeze
+  HEADER = %w[packed_rows spool_pushes scratch_files pipeline_batches pipeline_batch_rows owned_rows reader_rows group_rows decimal_ops total_adds key_slots integer_reads integer_value_reads session_delta].freeze
 
   def self.report(out, traces, checks, timing_dir)
     traces.each do |lang, results|
@@ -169,13 +169,14 @@ module TypedTrace
     worker = "bench/typed-execution/worker.rs"
     insert(worker, /tooling::reset_query_memory_peak\(\);/, "before = session.lifetime_cost(); for c in &jed::AUDIT { c.store(0, Ordering::Relaxed); }")
     insert(worker, /let mut stats = None;/, "let mut before = 0;")
-    insert(worker, /let \(count, cost, peak\) = stats.unwrap\(\);/, 'for c in &jed::AUDIT { print!("{}\t", c.load(Ordering::Relaxed)); } print!("-\t-\t{}\t", session.lifetime_cost() - before);')
+    insert(worker, /let \(count, cost, peak\) = stats.unwrap\(\);/, 'for c in &jed::AUDIT { print!("{}\t", c.load(Ordering::Relaxed)); } print!("-\t-\t-\t{}\t", session.lifetime_cost() - before);')
   end
 
   def self.typescript
     insert("impl/ts/src/format.ts", /row\(i: number\): Row \{/, "globalThis.audit[0]++;")
     insert("impl/ts/src/format.ts", /paxFixedSpan\(payload, dirs, reg, i, sp, FIXED_SPAN_SCRATCH\);/, "globalThis.audit[10]++;")
-    insert("impl/ts/src/integer_pipeline.ts", /const v = colAtNow.*;/, "globalThis.audit[11]++;")
+    insert("impl/ts/src/integer_pipeline.ts", /const slot = colNumSlot.*;/, "globalThis.audit[11]++;")
+    insert("impl/ts/src/integer_pipeline.ts", /const v = colAtNow.*;/, "globalThis.audit[12]++;")
     insert("impl/ts/src/blocking.ts", /push\(row: Row\): void \{(?=\n    if \(this.file !== null\))/, "globalThis.audit[1]++;")
     insert("impl/ts/src/spillfile.ts", /(?:createScratch\(\)|writeRun\(bytes: Uint8Array\)): .* \{/, "globalThis.audit[2]++;", count: 2)
     insert("impl/ts/src/integer_pipeline.ts", /meter\.charge\(total\);/,
@@ -190,7 +191,7 @@ module TypedTrace
     insert(owned, /meter\.releaseQuery\(held .*;/, "globalThis.audit[5] += data.length;")
     insert(owned, /meter\.releaseQuery\(filtered\);/, "globalThis.audit[6] += data.length;")
     worker = "bench/typed-execution/worker.ts"
-    insert(worker, /const \[path, plan, costLimit, memoryLimit\].*;/, "globalThis.audit = Array(12).fill(0);")
+    insert(worker, /const \[path, plan, costLimit, memoryLimit\].*;/, "globalThis.audit = Array(13).fill(0);")
     insert(worker, /let stats: string .*;/, "let before = 0n;")
     insert(worker, /queryMemoryPeak.value = 0;/, "globalThis.audit.fill(0); before = session.lifetimeCost();")
     insert(worker, /    console.log\(\[/, '...globalThis.audit, session.lifetimeCost() - before,')
@@ -204,6 +205,6 @@ module TypedTrace
     insert("impl/go/pipeline_aggregate.go", /tools.pipelineBatches\+\+/, "Audit[3]++; Audit[4] += n")
     worker = "bench/typed-execution/worker.go"
     insert(worker, /jed.ResetQueryMemoryPeak\(\)/, "clear(jed.Audit[:]); before := session.LifetimeCost()")
-    insert(worker, /stats = current/, 'for _, n := range jed.Audit { fmt.Printf("%d\t", n) }; fmt.Printf("-\t-\t-\t-\t-\t-\t-\t%d\t", session.LifetimeCost() - before)')
+    insert(worker, /stats = current/, 'for _, n := range jed.Audit { fmt.Printf("%d\t", n) }; fmt.Printf("-\t-\t-\t-\t-\t-\t-\t-\t%d\t", session.LifetimeCost() - before)')
   end
 end

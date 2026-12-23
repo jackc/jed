@@ -69,7 +69,17 @@
     {"name": "key_project", "rows": 1, "warmup": 12, "iterations": 21,
      "sql": "SELECT count(*),min(z),max(z) FROM (SELECT id*2 AS z FROM bounded_orders) d WHERE z>100000"},
     {"name": "column_project", "rows": 1, "warmup": 12, "iterations": 21,
-     "sql": "SELECT count(*),min(z),max(z) FROM (SELECT x*2 AS z FROM bounded_orders) d WHERE z>100000"}
+     "sql": "SELECT count(*),min(z),max(z) FROM (SELECT x*2 AS z FROM bounded_orders) d WHERE z>100000"},
+    {"name": "reuse_key", "rows": 10, "warmup": 12, "iterations": 21,
+     "sql": "SELECT id%16,count(*),min(id+1),max(id*2) FROM bounded_orders WHERE id%3<>0 AND id%5<>0 GROUP BY id%16 ORDER BY 1 LIMIT 10"},
+    {"name": "reuse_column", "rows": 10, "warmup": 12, "iterations": 21,
+     "sql": "SELECT x%16,count(*),min(x+1),max(x*2) FROM bounded_orders WHERE x%3<>0 AND x%5<>0 GROUP BY x%16 ORDER BY 1 LIMIT 10"},
+    {"name": "reuse_guard", "rows": 10, "warmup": 12, "iterations": 21,
+     "sql": "SELECT id%17,count(*),min(p+p),max(id+2) FROM t WHERE p>0 AND (q>0 OR id%7=0) GROUP BY id%17 ORDER BY 1 LIMIT 10"},
+    {"name": "reuse_inline", "rows": 1, "warmup": 12, "iterations": 21,
+     "sql": "SELECT count(*),sum(z) FROM (SELECT p*p AS z FROM t WHERE p>0) d"},
+    {"name": "reuse_owned", "rows": 1, "warmup": 12, "iterations": 21,
+     "sql": "WITH d AS MATERIALIZED (SELECT p*p AS z FROM t WHERE p>0) SELECT count(*),sum(z) FROM d"}
   ],
-  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"], ["control_totals_expr", "control_totals_pipeline"], ["decimal_repeated", "decimal_aliases"], ["key_group", "column_group"], ["key_project", "column_project"]]
+  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"], ["control_totals_expr", "control_totals_pipeline"], ["decimal_repeated", "decimal_aliases"], ["key_group", "column_group"], ["key_project", "column_project"], ["reuse_key", "reuse_column"], ["reuse_inline", "reuse_owned"]]
 }
