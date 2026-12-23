@@ -13,6 +13,7 @@ import {
 } from "./pipeline_decimal.ts";
 import type { CteBuffer } from "./integer_cte.ts";
 import {
+  IntegerInputs,
   integerComparison,
   integerProjection,
   INTEGER_BATCH,
@@ -92,16 +93,16 @@ type Stage = {
 
 function bindTest(
   filter: RExpr | null,
-  source: ChainSource,
+  inputs: IntegerInputs,
   slots: Slots | undefined,
   text: TextSlots,
   work: BatchWork,
 ) {
   if (!filter) return { pass: null, testCost: 0n };
-  const fixed = integerTest(filter, source, slots);
+  const fixed = integerTest(filter, inputs, slots);
   if (fixed) return fixed;
   const pass = bindPredicate(filter, text, work, (expr) => {
-    const t = integerTest(expr, source, slots);
+    const t = integerTest(expr, inputs, slots);
     if (!t) return null;
     return (node, i) => {
       work.units += t.testCost;
@@ -111,14 +112,10 @@ function bindTest(
   return pass ? { pass, testCost: 0n } : null;
 }
 
-function integerTest(filter: RExpr, source: ChainSource, slots: Slots | undefined) {
+function integerTest(filter: RExpr, inputs: IntegerInputs, slots: Slots | undefined) {
   const cmp = integerComparison(filter);
   if (!cmp) return null;
-  const lhs = integerProjection(
-    cmp.lhs,
-    "store" in source ? source.store.columnTypes() : [],
-    slots,
-  );
+  const lhs = integerProjection(cmp.lhs, inputs, slots);
   if (!lhs) return null;
   const pass = (node: PNode | null, i: number) => {
     const x = lhs.read(node, i);
@@ -166,6 +163,7 @@ function directFields(plan: SelectPlan, store: TableStore) {
 function bindProject(
   plan: SelectPlan,
   source: ChainSource,
+  inputs: IntegerInputs,
   slots: Slots | undefined,
   text: TextSlots,
   work: BatchWork,
@@ -173,7 +171,7 @@ function bindProject(
   direct?: Field[],
 ): Stage | null {
   // A downstream WHERE may already have moved into an earlier producer.
-  const test = bindTest(slots ? postJoinFilter(plan) : plan.filter, source, slots, text, work);
+  const test = bindTest(slots ? postJoinFilter(plan) : plan.filter, inputs, slots, text, work);
   if (!test) return null;
   const cols: (IntegerReader | null)[] = [];
   const aliases: TextSlots = [];
@@ -188,7 +186,7 @@ function bindProject(
     if (exact) {
       if (!("store" in source)) return null;
       bindings ??= new DecimalBindings();
-      const d = bindDecimal(expr, source.store.columnTypes(), slots, prior, ops, work, bindings);
+      const d = bindDecimal(expr, inputs, slots, prior, ops, work, bindings);
       if (!d) return null;
       decimal[c] = d.slot;
       aliases.push(undefined);
@@ -201,7 +199,7 @@ function bindProject(
       cols.push(null);
       continue;
     }
-    const p = integerProjection(expr, "store" in source ? source.store.columnTypes() : [], slots);
+    const p = integerProjection(expr, inputs, slots);
     if (!p) return null;
     cols.push(p.read);
     emitCost += p.cost;
@@ -269,9 +267,14 @@ export function* typedChainSteps(
   let slots = input;
   let decimal: DecimalSlots = [];
   const stages: Stage[] = [];
+  const inputs = new IntegerInputs(
+    "store" in source ? source.store.columnTypes() : [],
+    data ? null : leaf.filter,
+    data ? [] : direct ? direct.fields.map((f) => f.expr) : leaf.projections,
+  );
   for (const p of direct ? [plan] : producers) {
     if (!direct && (p.deferredBoundInits || p.limit === 0n)) return null;
-    const stage = bindProject(p, source, slots, text, dynamic, decimal, direct?.fields);
+    const stage = bindProject(p, source, inputs, slots, text, dynamic, decimal, direct?.fields);
     if (!stage) return null;
     stages.push(stage);
     slots = stage.output;
@@ -280,7 +283,7 @@ export function* typedChainSteps(
   }
   if (!slots) return null;
   const values = slots;
-  const residual = bindTest(direct ? null : postJoinFilter(plan), source, values, text, dynamic);
+  const residual = bindTest(direct ? null : postJoinFilter(plan), inputs, values, text, dynamic);
   if (!residual) return null;
   const { pass, testCost } = residual;
   const key = direct ? 0 : plan.groupKeys[0];
@@ -379,6 +382,7 @@ export function* typedChainSteps(
 
   function batch(node: PNode | null, first: number, end: number) {
     cancellationCheckpoint();
+    inputs.reset(first);
     let scanned = 0;
     let tested = 0;
     let folded = 0;

@@ -44,6 +44,18 @@ module TypedTrace
                             Integer(counts.fetch("pipeline_batch_rows")) == scanned))
       end
       if lang == "ts"
+        # Count elided keys and all integer reads, including NULLs. In
+        # reuse_guard only rows passing p > 0 need q and eventually id.
+        { "base_filtered" => [80_000, 197_888], "resident" => [10_000, 20_000],
+          "reuse_key" => [100_000, 100_000], "reuse_column" => [0, 100_000],
+          "reuse_guard" => [47_360, 194_720], "reuse_inline" => [0, 100_000],
+          "reuse_owned" => [0, 100_000], "derived" => [0, 147_360],
+          "owned" => [0, 147_360] }.each do |name, (keys, reads)|
+          counts = results.fetch(name)
+          abort "#{name}: unexpected source reads #{counts}" unless
+            Integer(counts.fetch("key_slots")) == keys && Integer(counts.fetch("integer_reads")) == reads &&
+            Integer(counts.fetch("integer_value_reads")).zero? && Integer(counts.fetch("packed_rows")).zero?
+        end
         %w[key_group column_group key_project column_project groups_few groups_integer].each do |name|
           counts = results.fetch(name)
           keys = name.start_with?("column_") ? 0 : 100_000

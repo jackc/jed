@@ -1,11 +1,10 @@
 // Fixed-scale, nullable scratch slots for one row of an inline chain.
 // Operation order is projection order. Aliases forward the same slot.
-import type { ColType } from "./catalog.ts";
 import { MEMORY_DECIMAL_GROUP } from "./costs.ts";
 import { Decimal } from "./decimal.ts";
 import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
-import { NULL_INTEGER } from "./integer_pipeline.ts";
+import { type IntegerInputs, type IntegerReader, NULL_INTEGER } from "./integer_pipeline.ts";
 import { colAtNow, colNumSlot, type PNode, type Span, storedIndex, storedLeaf } from "./pmap.ts";
 import type { BatchWork } from "./typed_chain.ts";
 import { isDecimal, isInteger } from "./types.ts";
@@ -36,7 +35,7 @@ function coefficient(d: Decimal): Coefficient {
   return d.neg ? -n : n;
 }
 
-function stored(c: number, scale: number, width: number) {
+function stored(c: number, scale: number, width: number, shared?: IntegerReader) {
   const factor = 10n ** BigInt(Math.max(0, -scale));
   const bias = width ? 1n << BigInt(width * 8 - 1) : 0n;
   const empty = new Uint8Array(0);
@@ -44,7 +43,7 @@ function stored(c: number, scale: number, width: number) {
   // Reuse views for packed slots without pinning a page after eviction.
   const views = new WeakMap<Uint8Array, DataView>();
   return (node: PNode, i: number): Coefficient => {
-    const n = colNumSlot(node, i, c);
+    const n = shared ? shared(node, i) : colNumSlot(node, i, c);
     if (n === NULL_INTEGER) return null;
     if (Number.isSafeInteger(n)) return BigInt(n);
     const leaf = storedLeaf(node, i);
@@ -97,7 +96,7 @@ function sizeOf(x: bigint): number {
 
 function column(
   c: number,
-  types: ColType[],
+  inputs: IntegerInputs,
   ints: (Float64Array | undefined)[] | undefined,
   prior: (DecimalSlot | undefined)[],
   ops: DecimalOp[],
@@ -114,11 +113,13 @@ function column(
     });
     return slot;
   }
-  const t = types[c];
+  const t = inputs.types[c];
   if (t?.kind !== "scalar" || t.host || (!t.fixedDec && !isInteger(t.scalar))) return null;
   const scale = t.fixedDec?.scale ?? 0;
   if (scale < -38 || scale > maxScale) return null;
-  const read = stored(c, scale, t.fixedDec?.width ?? 0);
+  // Keep the exact value read for integers outside the safe range.
+  const shared = !t.fixedDec && inputs.repeated(c) ? inputs.column(c) : undefined;
+  const read = stored(c, scale, t.fixedDec?.width ?? 0, shared);
   const slot: DecimalSlot = { scale: Math.max(0, scale), value: null };
   ops.push((node, i) => {
     const v = read(node, i);
@@ -145,7 +146,7 @@ export class DecimalBindings {
 
 export function bindDecimal(
   expr: RExpr,
-  types: ColType[],
+  inputs: IntegerInputs,
   ints: (Float64Array | undefined)[] | undefined,
   prior: (DecimalSlot | undefined)[],
   ops: DecimalOp[],
@@ -163,14 +164,14 @@ export function bindDecimal(
     const key = `column:${expr.index}`;
     const prev = stage.slots.get(key);
     if (prev) return prev;
-    const slot = column(expr.index, types, ints, prior, ops);
+    const slot = column(expr.index, inputs, ints, prior, ops);
     return slot && stage.intern(key, slot);
   }
   if (expr.kind !== "arith" || expr.kreg || !isDecimal(expr.result)) return null;
   const op = expr.op;
   if (op !== "add" && op !== "sub" && op !== "mul") return null;
-  const left = bindDecimal(expr.lhs, types, ints, prior, ops, work, stage);
-  const right = bindDecimal(expr.rhs, types, ints, prior, ops, work, stage);
+  const left = bindDecimal(expr.lhs, inputs, ints, prior, ops, work, stage);
+  const right = bindDecimal(expr.rhs, inputs, ints, prior, ops, work, stage);
   if (!left || !right) return null;
   stage.base += operatorCost(op);
   const key = `${op}:${left.id}:${right.id}`;

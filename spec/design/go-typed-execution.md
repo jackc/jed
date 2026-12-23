@@ -5288,3 +5288,20 @@ table](memory.md#661-the-bounded-group-table) still charges each
 logical state. Storage capacity changes neither the work-memory handover
 nor the overlap with input and output. Preserve cancellation and the
 ordinary retry on a declined batch.
+
+### Shared integer inputs in TypeScript
+
+A typed scan can reuse a decoded integer column within the same input
+row across predicates, key expressions and projections. Read on first
+demand. In particular, a short-circuited comparison or a NULL left
+operand may leave a column unread until a later expression needs it.
+Share the input, keeping each arithmetic operation, comparison, error
+check and logical charge in its original position.
+
+Scope the saved values to the source scan and current range. Do not
+carry a position into another leaf or confuse projected positions with
+base rows. A materialized producer that selects positions before writing
+columns may retain inputs until the end of its bounded batch. Release
+scratch independently of the owned results. Preserve the existing
+retry, cost and memory rules for [inline](#first-rust-and-typescript-port)
+and [materialized](#owned-integer-ctes-in-rust-and-typescript) execution.

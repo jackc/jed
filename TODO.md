@@ -666,6 +666,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and transfer integer and text columns directly into group output.
   - [x] [Read elided integer primary keys directly in TypeScript](spec/design/packed-leaf.md)
     and compare grouping and filtered projections against identical stored columns.
+  - [x] [Share integer inputs in TypeScript](spec/design/go-typed-execution.md#shared-integer-inputs-in-typescript)
+    across typed predicates, grouping expressions and projections.
 
 ---
 

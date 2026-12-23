@@ -1,0 +1,64 @@
+# Repeated column reads retain short-circuiting and every logical charge.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.order_by_pk_scan, query.limit, query.offset, query.cte, query.derived_table, query.table_alias, expr.arithmetic, expr.decimal_arithmetic, cast.explicit, types.i32, types.i64, types.decimal, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory, error.overflow_trap
+
+statement ok
+CREATE TABLE readings (id integer PRIMARY KEY,p integer,q integer,price numeric(10,2))
+
+statement ok
+INSERT INTO readings VALUES (1,2,1,1.25),(2,NULL,2,0.25),(3,5,NULL,1.00),(4,-2,1,2.00),(5,1,0,NULL),(6,3,NULL,-0.10),(50000,7,2,0.02),(50001,-1,0,0.03)
+
+# The two large ids would overflow id*id. OR skips one and AND skips the other.
+# max_query_memory_bytes: 16384
+# max_cost: 90
+# cost: 89
+query IIIIT nosort
+SELECT id%3,count(*),min(p+p),max(id+q),sum(price*id)::text FROM readings WHERE p>0 AND (q>0 OR id*id>0) GROUP BY id%3 ORDER BY 1
+----
+0
+2
+6
+NULL
+2.40
+1
+1
+4
+2
+1.25
+2
+2
+2
+50002
+1000.00
+
+# A NULL q suppresses the first use of id in the projection.
+# max_query_memory_bytes: 16384
+# max_cost: 64
+# cost: 63
+query IIII nosort
+WITH d AS MATERIALIZED (SELECT p*p AS x,q+id AS y,id*2 AS z FROM readings WHERE p>0) SELECT count(*),sum(x),sum(y),sum(z) FROM d
+----
+5
+88
+50009
+100030
+
+# Descending scan with a window and a new meaning for column zero.
+# max_query_memory_bytes: 16384
+# max_cost: 42
+# cost: 41
+query III nosort
+SELECT count(*),min(z),max(z) FROM (SELECT p+id AS z FROM readings WHERE id>0 ORDER BY id DESC LIMIT 5 OFFSET 1) d WHERE z>2
+----
+4
+6
+50007
+
+# Make the overflowing branch reachable.
+statement error 22003
+SELECT id%3,count(*),max(id+q) FROM readings WHERE p>0 AND (q>2 OR id*id>0) GROUP BY id%3 ORDER BY 1
+
+# Sharing the input does not remove the final logical charge.
+# max_query_memory_bytes: 16384
+# max_cost: 89
+statement error 54P01
+SELECT id%3,count(*),min(p+p),max(id+q),sum(price*id)::text FROM readings WHERE p>0 AND (q>0 OR id*id>0) GROUP BY id%3 ORDER BY 1

@@ -7495,6 +7495,18 @@ def gen_leaf_pipeline_group(seed)
     sql = "SELECT id%257,count(*),count(v),sum(v),min(s),max(s) FROM t WHERE #{pred} GROUP BY id%257 ORDER BY 1"
     q(out, "IIIITT", sql, expected)
   end
+  # A true left branch skips the first read of id until grouping. NULL
+  # values may still survive the right branch and feed both operands.
+  selected = rows.select { |id, _, _, v| v&.positive? || (id % 7).zero? }
+  expected = selected.group_by { |id,| id % 17 }.sort.flat_map do |key, group|
+    sums = group.filter_map { |id, _, _, v| v && v + id }
+    [key, group.size, sums.min, group.map(&:first).max + 2].map(&str)
+  end
+  pred = "v>0 OR id%7=0"
+  [pred, "CASE WHEN #{pred} THEN TRUE ELSE FALSE END"].each do |condition|
+    sql = "SELECT id%17,count(*),min(v+id),max(id+2) FROM t WHERE #{condition} GROUP BY id%17 ORDER BY 1"
+    q(out, "IIII", sql, expected)
+  end
   # Run the same reverse window with an ordinary CASE predicate. Include
   # NULL and empty strings, a multibyte prefix and a mixed integer fold.
   source = "SELECT id,s AS tag,v*2 AS n FROM t ORDER BY id DESC LIMIT 1001 OFFSET 23"
@@ -7593,6 +7605,17 @@ def gen_leaf_pipeline_aggregate(seed)
   q(out, "III", "#{fold} FROM (#{body}) d", expected)
   q(out, "III", "WITH d AS NOT MATERIALIZED (#{body}) #{fold} FROM d", expected)
   q(out, "III", "SELECT count(CASE WHEN k>0 THEN 1 END),count(CASE WHEN k>0 THEN v END),sum(CASE WHEN k>0 THEN v*5 END) FROM t", expected)
+  # Reuse v from the filter and id across two column writers. k can
+  # skip the first use of id through NULL propagation, including at
+  # the start of a new leaf. Arithmetic stays in range for every row.
+  selected = rows.select { |_, _, _, v| v&.positive? }
+  mixed = selected.filter_map { |id, k,| k && k + id }
+  expected = [selected.size, selected.sum { |_, _, _, v| v * v },
+              mixed.sum, selected.sum { |id,| id * 2 }].map(&str)
+  ["v>0", "CASE WHEN v>0 THEN TRUE ELSE FALSE END"].each do |pred|
+    body = "SELECT v*v AS x,k+id AS y,id*2 AS z FROM t WHERE #{pred}"
+    q(out, "IIII", "WITH d AS MATERIALIZED (#{body}) SELECT count(*),sum(x),sum(y),sum(z) FROM d", expected)
+  end
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     body = "SELECT id,(k%47)*v AS z FROM t WHERE id>=10 ORDER BY id #{dir} LIMIT 891 OFFSET 81"
     window = input.select { |id,| id >= 10 }.drop(81).take(891)

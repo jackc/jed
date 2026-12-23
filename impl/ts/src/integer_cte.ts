@@ -8,6 +8,7 @@ import type { Row, TableStore } from "./storage.ts";
 import { inRange } from "./types.ts";
 import { intValue, nullValue } from "./value.ts";
 import {
+  IntegerInputs,
   type IntegerReader,
   INTEGER_BATCH,
   NULL_INTEGER,
@@ -52,24 +53,23 @@ export function* integerBlocksSteps(
   sink: { plan: SelectPlan; filter: RExpr | null } | null,
 ): Steps<IntegerBlocks | null> {
   const types = store.columnTypes();
+  // With no inline sink the filter and column writers visit a range
+  // separately. Bound their shared scratch as for the inline stage.
+  const width = Math.max(1, Math.min(INTEGER_BATCH, Math.floor(4096 / plan.projections.length)));
+  const inputs = new IntegerInputs(types, plan.filter, plan.projections, sink ? 0 : width);
   const source = plan.filter && integerPredicate(plan.filter);
-  const read = source && integerReader(source.lhs, types);
+  const read = source && integerReader(source.lhs, inputs);
   if (plan.filter && !read) return null;
   const cols: IntegerReader[] = [];
   const touched = new Set<number>();
   let project = COSTS.rowProduced;
   for (const expr of plan.projections) {
-    const p = integerProjection(expr, types);
+    const p = integerProjection(expr, inputs);
     if (!p) return null;
     if (gather && expr.kind === "column") touched.add(expr.index);
     project += p.cost;
     cols.push(p.read);
   }
-  // One inline stage may feed a limited materialization. Bound temporary
-  // storage even when the inner projection has many columns.
-  const width = sink
-    ? Math.max(1, Math.min(INTEGER_BATCH, Math.floor(4096 / cols.length)))
-    : INTEGER_BATCH;
   const slots = sink ? cols.map(() => new Float64Array(width)) : undefined;
   const test = sink?.filter && integerPredicate(sink.filter);
   if (sink?.filter && !test) return null;
@@ -78,7 +78,7 @@ export function* integerBlocksSteps(
   if (sink) {
     emit = COSTS.rowProduced;
     for (const e of sink.plan.projections) {
-      const p = integerProjection(e, types, slots);
+      const p = integerProjection(e, inputs, slots);
       if (!p) return null;
       output.push(p.read);
       emit += p.cost;
@@ -112,6 +112,7 @@ export function* integerBlocksSteps(
   let declined = false;
   try {
     yield* cursor.foldPrefixSteps(width, (node, first, end) => {
+      inputs.reset(first);
       declined = true;
       let count = 0;
       let projected = 0;

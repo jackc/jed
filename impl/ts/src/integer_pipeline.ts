@@ -11,11 +11,123 @@ export const INTEGER_BATCH = 256;
 export const NULL_INTEGER = Number.POSITIVE_INFINITY;
 export type IntegerReader = (node: PNode | null, i: number) => number;
 
+// Bind only repeated source operands to scratch. Downstream stages
+// already have native slots and must never borrow the source ordinals.
+export class IntegerInputs {
+  readonly types: ColType[];
+  private readers = new Map<number, IntegerReader | null>();
+  private resetters: ((first: number) => void)[] = [];
+  private readonly width: number;
+  private readonly filterColumn?: number;
+
+  constructor(types: ColType[], filter: RExpr | null, projections: RExpr[], width = 0) {
+    this.types = types;
+    this.width = width;
+    // A bare comparison always reads its operand before any projection.
+    if (filter?.kind === "compare" && filter.lhs.kind === "column")
+      this.filterColumn = filter.lhs.index;
+
+    // Count references in the source expressions only. Bind the actual
+    // readers below, once type and operator eligibility have been checked.
+    const seen = new Set<number>();
+    const visit = (e: RExpr, depth: number) => {
+      if (!depth) return;
+      if (e.kind === "column") {
+        if (seen.has(e.index)) this.readers.set(e.index, null);
+        else seen.add(e.index);
+      } else if (
+        e.kind === "and" ||
+        e.kind === "or" ||
+        e.kind === "compare" ||
+        e.kind === "arith"
+      ) {
+        visit(e.lhs, depth - 1);
+        visit(e.rhs, depth - 1);
+      }
+    };
+    // bindPredicate accepts 16 levels above a binary integer projection.
+    if (filter) visit(filter, 18);
+    for (const e of projections) visit(e, 2);
+  }
+
+  reset(first: number) {
+    for (const reset of this.resetters) reset(first);
+  }
+
+  repeated(c: number) {
+    return this.readers.has(c);
+  }
+
+  column(c: number): IntegerReader {
+    const prior = this.readers.get(c);
+    if (prior === undefined) return (node, i) => readInteger(node!, i, c);
+    if (prior) return prior;
+    if (this.width) return this.batchColumn(c);
+
+    let value = 0;
+    if (c === this.filterColumn) {
+      this.readers.set(c, () => value);
+      return (node, i) => (value = readInteger(node!, i, c));
+    }
+    // OR and nullable arithmetic can skip the first bound occurrence.
+    // Any use may be the one that actually needs this row's value.
+    let last = -1;
+    this.resetters.push(() => {
+      last = -1;
+    });
+    const read: IntegerReader = (node, i) => {
+      if (last !== i) {
+        last = i;
+        value = readInteger(node!, i, c);
+      }
+      return value;
+    };
+    this.readers.set(c, read);
+    return read;
+  }
+
+  // A materialized producer first selects positions and then writes
+  // one column at a time. Only the source filter visits every position.
+  private batchColumn(c: number): IntegerReader {
+    const batch = new Float64Array(this.width);
+    let start = 0;
+    if (c === this.filterColumn) {
+      this.resetters.push((first) => {
+        start = first;
+      });
+      this.readers.set(c, (_, i) => batch[i - start]!);
+      return (node, i) => (batch[i - start] = readInteger(node!, i, c));
+    }
+    this.resetters.push((first) => {
+      start = first;
+      batch.fill(Number.NaN);
+    });
+    const read: IntegerReader = (node, i) => {
+      const at = i - start;
+      const x = batch[at]!;
+      if (!Number.isNaN(x)) return x;
+      return (batch[at] = readInteger(node!, i, c));
+    };
+    this.readers.set(c, read);
+    return read;
+  }
+}
+
+function readInteger(node: PNode, i: number, c: number): number {
+  const slot = colNumSlot(node, i, c);
+  if (!Number.isNaN(slot)) return slot;
+  const v = colAtNow(node, i, c);
+  if (v?.kind === "null") return NULL_INTEGER;
+  if (v?.kind !== "int") return Number.NaN;
+  const n = Number(v.int);
+  return Number.isSafeInteger(n) ? n : Number.NaN;
+}
+
 // Match numSlot's convention. NaN declines a batch before any state changes.
 // A decoded column can still be read without constructing a row.
 export function integerReader(
   expr: RExpr,
-  types: ColType[],
+  inputs: IntegerInputs,
   slots?: (Float64Array | undefined)[],
 ): IntegerReader | null {
   if (expr.kind === "constInt") {
@@ -28,17 +140,9 @@ export function integerReader(
     const col = slots[c];
     return col ? (_, i) => slots[c]![i]! : null;
   }
-  const t = types[c];
+  const t = inputs.types[c];
   if (t?.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
-  return (node, i) => {
-    const slot = colNumSlot(node!, i, c);
-    if (!Number.isNaN(slot)) return slot;
-    const v = colAtNow(node!, i, c);
-    if (v?.kind === "null") return NULL_INTEGER;
-    if (v?.kind !== "int") return Number.NaN;
-    const n = Number(v.int);
-    return Number.isSafeInteger(n) ? n : Number.NaN;
-  };
+  return inputs.column(c);
 }
 
 export function integerPredicate(expr: RExpr) {
@@ -76,7 +180,7 @@ export function integerComparison(expr: RExpr) {
 
 export function integerProjection(
   expr: RExpr,
-  types: ColType[],
+  inputs: IntegerInputs,
   slots?: (Float64Array | undefined)[],
 ) {
   const arith = expr.kind === "arith" ? expr : null;
@@ -91,8 +195,8 @@ export function integerProjection(
         !(op === "mod" && arith.rhs.kind === "constInt" && arith.rhs.value > 0n)))
   )
     return null;
-  const left = integerReader(arith?.lhs ?? expr, types, slots);
-  const right = arith && integerReader(arith.rhs, types, slots);
+  const left = integerReader(arith?.lhs ?? expr, inputs, slots);
+  const right = arith && integerReader(arith.rhs, inputs, slots);
   if (!left || (arith && !right)) return null;
   const min = arith ? Number(minOf(arith.result)) : 0;
   const max = arith ? Number(maxOf(arith.result)) : 0;
@@ -135,17 +239,19 @@ export function bindIntegerFold(
     else if (a.plan !== "count") return null;
   }
 
+  const inputs = new IntegerInputs(types, body.filter, body.projections);
   const source = body.filter && integerPredicate(body.filter);
-  const read = source && integerReader(source.lhs, types);
+  const read = source && integerReader(source.lhs, inputs);
   const residual = filter && integerPredicate(filter);
   if ((body.filter && !read) || (filter && residual?.lhs.index !== 0)) return null;
-  const projection = integerProjection(body.projections[0]!, types);
+  const projection = integerProjection(body.projections[0]!, inputs);
   if (!projection) return null;
   const projectUnit = COSTS.rowProduced + projection.cost;
   const foldUnit = COSTS.aggregateAccumulate * BigInt(accs.length);
   const values = new Float64Array(INTEGER_BATCH);
   return (node: PNode, first: number, end: number): boolean => {
     meter.guard();
+    inputs.reset(first);
     let projected = 0;
     let rows = 0;
     for (let i = first; i < end; i++) {
