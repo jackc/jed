@@ -5,7 +5,7 @@
 module TypedTrace
   HEADER = %w[packed_rows spool_pushes scratch_files pipeline_batches pipeline_batch_rows owned_rows reader_rows group_rows decimal_ops total_adds key_slots integer_reads integer_value_reads terminal_inputs session_delta].freeze
 
-  def self.report(out, traces, checks, timing_dir)
+  def self.check_pipelines(traces, checks)
     traces.each do |lang, results|
       files = ->(name) { Integer(results.fetch(name).fetch("scratch_files")) }
       abort "spill controls failed for #{lang}" unless files["spill"].positive? && files["resident"].zero?
@@ -178,6 +178,9 @@ module TypedTrace
         end
       end
     end
+  end
+
+  def self.report(out, traces, checks, timing_dir)
     checks.each do |name, stats|
       deltas = traces.values.map { |t| Integer(t.fetch(name).fetch("session_delta")) }.uniq
       abort "session cost mismatch for #{name}: #{deltas}" unless deltas.one?

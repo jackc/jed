@@ -118,7 +118,12 @@ and sixteen decimal aggregates, including six MIN and MAX workloads and
 five decimal grouping workloads.
 In that subset `--aggregates-first` moves those aggregates to the front.
 Use `--group-keys` for seven composite keys and four single-key
-controls. Use the full plan for traces.
+controls. Use the full plan for pipeline traces.
+
+Use `--parity` for a separate [cross-operator comparison](typed-execution/parity.json)
+with the same cost and memory ceilings. Its `--trace` mode checks answers,
+costs, peaks and lifetime cost deltas across cores. It records conversions
+without requiring each operator to use a particular physical path.
 
 The Go setup worker creates one file from five existing 100,000-row
 corpus fixtures and the 10,000-row `amounts` fixture for 16-byte decimal
