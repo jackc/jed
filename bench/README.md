@@ -81,6 +81,8 @@ The [TypeScript integer input profile](typed-execution/results/2026-12-22-ts-inp
 measures repeated reads across filters, grouping and CTE projections.
 The [terminal projection results](typed-execution/results/2026-12-22-terminal/report.md)
 compare forward, reverse and chained LIMIT windows in Rust and TypeScript.
+The [TypeScript query order results](typed-execution/results/2026-12-22-ts-order/report.md)
+compare filtered integer aggregates before and after those windows.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
