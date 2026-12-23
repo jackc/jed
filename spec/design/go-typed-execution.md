@@ -5440,6 +5440,10 @@ for each replacement in aggregate order by its change in coefficient
 digit groups. NULL and zero have no payload. Preserve ordinary replay on
 a width miss, possible guard crossing or spill.
 
+Use the group creation ordinal to index both winners and shared totals.
+In Rust, keep one contiguous total column per shared operand so adding
+a mixed MIN/MAX and SUM/AVG group needs no separate total allocation.
+
 Transfer winner columns to group output in creation order. Direct ordering
 and LIMIT can select positions on the nullable coefficients. Construct a
 decimal at its original scale only when a selected row, an expression or

@@ -482,7 +482,6 @@ struct Winner {
 struct Group {
     key: Option<i64>,
     values: Vec<Option<i64>>,
-    totals: Vec<fixed::Total>,
     winners: Vec<Option<Winner>>,
 }
 
@@ -596,6 +595,7 @@ struct Chain {
     test: Option<Test>,
     key: Option<usize>,
     folds: Vec<Fold>,
+    totals: Vec<Vec<fixed::Total>>,
     index: HashMap<Option<i64>, usize>,
     groups: Vec<Group>,
     budget: Budget,
@@ -703,6 +703,7 @@ impl Chain {
             test,
             key,
             folds,
+            totals: totals.into_iter().map(|_| Vec::new()).collect(),
             index: HashMap::new(),
             groups: Vec::new(),
             budget,
@@ -714,6 +715,7 @@ impl Chain {
     fn create(
         groups: &mut Vec<Group>,
         folds: &mut [Fold],
+        totals: &mut [Vec<fixed::Total>],
         budget: &mut Budget,
         key: Option<i64>,
         meter: &Meter,
@@ -722,16 +724,14 @@ impl Chain {
         if !budget.groups(meter, at as i64 + 1) {
             return Err(());
         }
-        let mut totals = Vec::new();
+        for column in totals {
+            column.push(fixed::Total::default());
+        }
         let mut winners = Vec::new();
         let values = folds
             .iter_mut()
             .map(|op| match op {
                 Fold::Star | Fold::Count(_) | Fold::CountText(_) | Fold::CountDecimal(_) => Some(0),
-                Fold::Decimal { first: true, .. } => {
-                    totals.push(fixed::Total::default());
-                    None
-                }
                 Fold::Extremum { values, .. } => {
                     values.push(None);
                     None
@@ -746,7 +746,6 @@ impl Chain {
         groups.push(Group {
             key,
             values,
-            totals,
             winners,
         });
         Ok(at)
@@ -800,6 +799,7 @@ impl Chain {
                     let at = Self::create(
                         &mut self.groups,
                         &mut self.folds,
+                        &mut self.totals,
                         &mut self.budget,
                         key,
                         meter,
@@ -852,7 +852,7 @@ impl Chain {
                     slot, index, first, ..
                 } => {
                     if let Some(x) = self.fixed.values[slot.index] {
-                        let t = &mut group.totals[index];
+                        let t = &mut self.totals[index][at];
                         if first {
                             t.add(x, slot)?;
                         }
@@ -895,7 +895,7 @@ impl Chain {
 
     fn finish(self, plan: &SelectPlan, env: &EvalEnv, meter: &mut Meter) -> Result<Emitter> {
         meter.release_query(self.budget.held);
-        output::finalize(self.groups, self.folds, plan, meter)?.emit(
+        output::finalize(self.groups, self.folds, self.totals, plan, meter)?.emit(
             self.budget.work,
             plan,
             env,
@@ -974,6 +974,7 @@ fn scan_leaves(
         && Chain::create(
             &mut fold.groups,
             &mut fold.folds,
+            &mut fold.totals,
             &mut fold.budget,
             None,
             meter,
@@ -1099,7 +1100,7 @@ pub(crate) fn direct(
         meter.rewind(mark);
         return Ok(None);
     };
-    let output = output::finalize(fold.groups, fold.folds, plan, meter)?;
+    let output = output::finalize(fold.groups, fold.folds, fold.totals, plan, meter)?;
     meter.release_query(fold.budget.held);
     if eager && !output.try_overlap(survivors, meter) {
         meter.rewind(mark);

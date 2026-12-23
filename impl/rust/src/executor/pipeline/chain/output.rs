@@ -190,6 +190,7 @@ fn take_row(cols: &mut [Column], i: usize) -> Row {
 pub(super) fn finalize(
     groups: Vec<Group>,
     mut folds: Vec<Fold>,
+    totals: Vec<Vec<fixed::Total>>,
     plan: &SelectPlan,
     meter: &Meter,
 ) -> Result<GroupOutput> {
@@ -207,7 +208,7 @@ pub(super) fn finalize(
             _ => Column::Integer(Vec::with_capacity(n)),
         });
     }
-    for g in groups {
+    for (at, g) in groups.into_iter().enumerate() {
         meter.poll()?;
         if width != 0
             && let Column::Integer(keys) = &mut cols[0]
@@ -225,7 +226,7 @@ pub(super) fn finalize(
                     Fold::Decimal {
                         slot, index, avg, ..
                     },
-                ) => v.push(g.totals[*index].finish(*slot, *avg)?),
+                ) => v.push(totals[*index][at].finish(*slot, *avg)?),
                 _ => unreachable!("bound aggregate layout"),
             }
         }
