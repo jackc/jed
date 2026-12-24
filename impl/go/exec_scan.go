@@ -1846,25 +1846,13 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 	profileStart := meter.Accrued
 	store := db.lkpStoreScoped(plan.rels[0].db, plan.rels[0].tableName)
 
-	// Resolve the scan bound (the PK pushdown, if any) and charge the page_read + value_decompress
-	// block up front — identical to the eager scan (cost.md §3). An INDEX bound never reaches here.
+	// Unfiltered top-k counts large values during the scan (cost.md §3).
 	b := unboundedBound()
 	empty := false
 	overlap, slabs, fetches := 0, 0, 0
 	if plan.phys.relBounds[0] != nil && plan.phys.relBounds[0].pk != nil {
 		b, empty = db.buildKeyBound(plan.phys.relBounds[0].pk, params, env.outer, nil)
 	}
-	if !empty {
-		var err error
-		if overlap, slabs, err = store.OverlapScanUnits(b, plan.relMasks[0]); err != nil {
-			return emitter{}, err
-		}
-		fetches = store.pointFetches(b)
-	}
-	meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
-
-	// One scan feeds all three sort destinations. A collated sort buffers
-	// survivors before decoration, even with a finite window.
 	input := sortInput{store: store, plan: plan, env: env, meter: meter}
 	collated := false
 	for _, k := range plan.order {
@@ -1873,14 +1861,33 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 			break
 		}
 	}
+	if !empty {
+		if !collated && plan.filter == nil && plan.phys.topK != nil && *plan.phys.topK > 0 {
+			input.unitCols = spillUnitCols(store.colTypes, plan.relMasks[0])
+			overlap = store.OverlapNodeCount(b)
+		} else {
+			var err error
+			if overlap, slabs, err = store.OverlapScanUnits(b, plan.relMasks[0]); err != nil {
+				return emitter{}, err
+			}
+		}
+		fetches = store.pointFetches(b)
+	}
+	meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
+
 	fixedHeap := plan.phys.topK != nil && db.streamingTopKFits(plan, *plan.phys.topK)
+	if k := plan.phys.topK; k != nil && !fixedHeap {
+		// A replacement is reserved before its victim is released.
+		input.rowLimit = int64(db.session.workMem) / *k
+		if q := meter.query; q.active() && input.rowLimit > 0 {
+			input.rowLimit = min(input.rowLimit, (q.limit-*q.used)/(*k+1))
+		}
+	}
 	switch {
 	case collated:
 		input.charge = meter.stateCharge()
-	case plan.phys.topK != nil && (fixedHeap ||
-		!meter.queryMemoryActive() && *plan.phys.topK <= int64(db.session.workMem)/(8+40*int64(len(plan.relMasks[0])))):
+	case fixedHeap || input.rowLimit >= int64(8+40*len(plan.relMasks[0])):
 		if !fixedHeap {
-			input.rowLimit = int64(db.session.workMem) / *plan.phys.topK
 			input.sorter = db.newSorterFor(plan.order)
 			defer input.sorter.close()
 		}

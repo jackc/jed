@@ -4514,6 +4514,11 @@ for repeated edits of the same leaf.
 with the seed of `secondary_lookup`. Compare it with `secondary_amount_range`
 to separate short equality probes from a fold spanning many index entries.
 
+Run `full_scan_payload_topk` with `--limited` to exercise a nullable integer
+ranking key, an integer tie-break and projected text. The application case
+`taxi_expensive` uses the same shape on real trips. Both keep query memory
+accounting active so a regression to sorting every projected row is visible.
+
 Compare `delete_range_rollback` with `delete_indexed_runs_rollback`. The latter
 keeps every 128th id and maintains an index on a monotone non-key column, so
 both trees encounter short runs with surviving rows between them. It uses

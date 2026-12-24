@@ -135,9 +135,9 @@ weight = 1
 event  = "one C-byte slab of decompressed payload reconstructed by the LZ4 decoder during a scan"
 # Landed with large-values Slice B (../design/large-values.md §8.2/§13, ../design/cost.md §3).
 # Fires ceil(raw_len / C) times per COMPRESSED stored value (inline- or external-compressed) of
-# every record a scan's bound admits — folded into the same up-front block as `page_read` (eager
-# materialization; the per-touched-value refinement rides the lazy-read follow-on). Does not
-# short-circuit under LIMIT; a bound that misses charges nothing; fully-inline-plain tables are
+# each touched column in every row the scan bound admits. Follow the chain page_read schedule
+# (cost.md §3), including per-row charging in unfiltered streaming top-k. LIMIT does not
+# short-circuit this charge. A bound that misses charges nothing. Fully-inline-plain tables are
 # unchanged. Proportional to the real decompression work an untrusted query can drive (§13), yet
 # computable from the stored raw_len alone — logical and cross-core identical.
 

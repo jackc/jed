@@ -626,7 +626,26 @@ test("sorted output spilling merge streams lazily", () => {
       const k = (id * 48271) % 100; // scrambled key with many duplicates
       w.execute(`INSERT INTO t VALUES (${id}, ${k})`);
     }
+    w.execute("CREATE TABLE payload (id i32 PRIMARY KEY, score i32, note text)");
+    w.execute(
+      "INSERT INTO payload SELECT id, CASE WHEN id = 100 THEN 1000 ELSE id END, CASE WHEN id = 100 THEN repeat('x',600) ELSE 'short' END FROM t",
+    );
     w.commit();
+
+    // Only the descending heap needs the oversized row.
+    const hasRuns = () => readdirSync(dir).some((n) => n.startsWith("jed-spill-"));
+    for (const direction of ["ASC", "DESC"]) {
+      const limited = db.session({ maxCost: 100000n, maxQueryMemoryBytes: 1n << 20n });
+      limited.setWorkMem(1024);
+      const rows = limited.query(
+        `SELECT id, score, note FROM payload ORDER BY score ${direction}, id LIMIT 5`,
+      );
+      assert.equal(rows[Symbol.iterator]().next().done, false);
+      assert.equal(hasRuns(), direction === "DESC");
+      rows.close();
+      limited.close();
+      assert.equal(hasRuns(), false);
+    }
 
     const sql = "SELECT id, k FROM t ORDER BY k, id";
 

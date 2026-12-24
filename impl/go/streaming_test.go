@@ -661,8 +661,31 @@ func TestSortedSpillMergeStreamsLazily(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, stmt := range []string{"CREATE TABLE payload (id i32 PRIMARY KEY, score i32, note text)", "INSERT INTO payload SELECT id, CASE WHEN id = 100 THEN 1000 ELSE id END, CASE WHEN id = 100 THEN repeat('x',600) ELSE 'short' END FROM t"} {
+		if _, err := queryOutcome(w, stmt, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := w.commitBlock(); err != nil {
 		t.Fatal(err)
+	}
+
+	// Only the descending heap needs the oversized row.
+	for _, direction := range []string{"ASC", "DESC"} {
+		limited := mustSession(db, SessionOptions{MaxCost: 100000, MaxQueryMemoryBytes: 1 << 20})
+		limited.setWorkMemRaw(1024)
+		rows, err := limited.queryValues("SELECT id, score, note FROM payload ORDER BY score "+direction+", id LIMIT 5", nil)
+		if err != nil || !rows.Next() {
+			t.Fatalf("payload first pull: %v", err)
+		}
+		if (countSpillFiles() > 0) != (direction == "DESC") {
+			t.Fatalf("unexpected spill state for %s", direction)
+		}
+		_ = rows.Close()
+		limited.Close()
+		if countSpillFiles() != 0 {
+			t.Fatal("payload sort leaked spill runs")
+		}
 	}
 
 	// Eager oracle: a default-workMem session never spills 200 small rows (in-memory sort).

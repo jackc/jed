@@ -1554,9 +1554,7 @@ impl Engine {
         let mut filter_work = 0i64;
         let store = self.store_scoped(plan.rels[0].db.as_deref(), &plan.rels[0].table_name);
 
-        // Resolve the scan bound (the PK pushdown, if any) and charge the page_read +
-        // value_decompress block up front — identical to the eager scan (cost.md §3). An INDEX
-        // bound never reaches here (the dispatch gate routes it to the eager path).
+        // Unfiltered top-k counts large values during the scan (cost.md §3).
         let (bound, empty) = match &plan.phys.rel_bounds[0] {
             Some(ScanBound::Pk(bp)) => match build_key_bound(bp, params, env.outer, &[]) {
                 Some(b) => (b, false),
@@ -1571,8 +1569,19 @@ impl Engine {
             }
             None => (KeyBound::unbounded(), false),
         };
+        let collated = plan.order.iter().any(|key| key.collation.is_some());
+        let count_values = !collated
+            && plan.filter.get().is_none()
+            && plan.phys.top_k.is_some_and(|k| k > 0)
+            && store.any_spillable_touched(&plan.rel_masks[0]);
         let (overlap, slabs, fetches) = if empty {
             (0, 0, 0)
+        } else if count_values {
+            (
+                store.overlap_node_count(&bound),
+                0,
+                store.point_fetches(&bound),
+            )
         } else {
             let (overlap, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
             (overlap, slabs, store.point_fetches(&bound))
@@ -1589,11 +1598,7 @@ impl Engine {
         // sorted `Vec` as an in-memory `SortedRows`. The metered costs (storage_row_read per scanned
         // row, row_produced per windowed output) are identical to the Sorter path; the sort itself is
         // unmetered like every sort (cost.md §3).
-        let (total, mut sorted) = if plan
-            .order
-            .iter()
-            .any(|SortKey { collation: c, .. }| c.is_some())
-        {
+        let (total, mut sorted) = if collated {
             let mut rows: Vec<Row> = Vec::new();
             // The collated survivor buffer is sort state (memory.md §6.4).
             let mut charge = meter.state_charge();
@@ -1662,13 +1667,20 @@ impl Engine {
                 .top_k
                 .is_some_and(|k| self.streaming_top_k_fits(plan, k));
             // For variable payloads try a bounded heap until the first
-            // oversized row, then transfer the stable prefix (spill.md §4.1).
+            // oversized winner, then transfer the stable prefix (spill.md §4.1).
             let row_limit = plan
                 .phys
                 .top_k
-                .filter(|_| !use_top_k && !meter.query_memory_active())
-                .and_then(|k| usize::try_from(k).ok())
-                .and_then(|k| self.session.work_mem.checked_div(k))
+                .filter(|&k| !use_top_k && k > 0)
+                .and_then(|k| {
+                    let mut limit = i64::try_from(self.session.work_mem).unwrap_or(i64::MAX) / k;
+                    if meter.query.active() {
+                        // Account for the replacement before evicting its victim.
+                        let remaining = meter.query.limit - meter.query.used.get();
+                        limit = limit.min(remaining / k.checked_add(1)?);
+                    }
+                    usize::try_from(limit).ok()
+                })
                 .filter(|limit| *limit >= 8 + 40 * plan.rel_masks[0].len());
             let mut keeper = (use_top_k || row_limit.is_some()).then(|| {
                 TopKKeeper::new(plan.phys.top_k.unwrap(), &plan.order, false)
@@ -1690,13 +1702,30 @@ impl Engine {
                 let native = types.iter().enumerate().all(|(c, t)| {
                     mask.get(c) == Some(&false) || matches!(t,ColType::Scalar(s) if s.is_integer())
                 });
+                // Ranking depends on the ORDER BY columns alone. A variable
+                // projection can stay on its page for a provable loser.
+                let rank_inline = !native
+                    && plan.filter.get().is_none()
+                    && plan
+                        .order
+                        .iter()
+                        .all(|key| matches!(types[key.col],ColType::Scalar(s) if s.is_integer()));
                 let test = plan.filter.get().and_then(pipeline::IntegerPredicate::bind);
                 let early = native && (test.is_some() || plan.filter.get().is_none());
                 let mut scratch: Row = Vec::new();
                 let mut visit = |node: &crate::pmap::Node, i: usize| -> Result<()> {
                     meter.checkpoint()?; // enforce the cost ceiling per scanned row (CLAUDE.md §13)
                     meter.charge(COSTS.storage_row_read);
-                    if early {
+                    let inline = (count_values || rank_inline)
+                        && node.packed.as_ref().is_some_and(|p| p.inline_only());
+                    if count_values && !inline {
+                        let u = node.record_scan_units(i, store.shape(), store.cap(), mask);
+                        if u.pages != 0 || u.decompress != 0 {
+                            meter.charge_fetch_block(u.pages, u.decompress, 0);
+                            meter.guard()?;
+                        }
+                    }
+                    if early || (rank_inline && keeper.is_some() && inline) {
                         let read = |c: usize| {
                             let ColType::Scalar(t) = types[c] else {
                                 unreachable!()
@@ -1739,11 +1768,13 @@ impl Engine {
                     };
                     if keep {
                         total += 1;
-                        if keeper.is_some()
-                            && row_limit
-                                .is_some_and(|limit| crate::spill::row_bytes(&scratch) > limit)
+                        if let (Some(k), Some(limit)) = (&keeper, row_limit)
+                            && crate::spill::row_bytes(&scratch) > limit
+                            && k.competitive(&scratch)
                         {
-                            for row in keeper.take().unwrap().finish() {
+                            let (prefix, mut charge) = keeper.take().unwrap().finish_charged();
+                            charge.release_all();
+                            for row in prefix {
                                 sorter.as_mut().unwrap().push(row)?;
                             }
                         }
@@ -1809,7 +1840,7 @@ impl Engine {
     /// Whether a file-backed all-C scan's K fixed-width rows fit the cross-core logical top-k
     /// work_mem estimate (8 bytes per row + 40 per value). In-memory / unlimited handles always
     /// use top-k. Untouched slots are nulled in the retained copy; a touched variable/open type has
-    /// no static maximum and keeps the external sorter.
+    /// no static maximum and uses the runtime admission check.
     fn streaming_top_k_fits(&self, plan: &SelectPlan, k: i64) -> bool {
         if k == 0 || self.path.is_none() || self.session.work_mem == 0 {
             return true;

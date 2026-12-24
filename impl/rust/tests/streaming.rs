@@ -583,7 +583,34 @@ fn sorted_spill_merge_streams_lazily() {
             w.query_outcome(&format!("INSERT INTO t VALUES ({id}, {k})"), &[])
                 .unwrap();
         }
+        w.query_outcome(
+            "CREATE TABLE payload (id i32 PRIMARY KEY, score i32, note text)",
+            &[],
+        )
+        .unwrap();
+        w.query_outcome("INSERT INTO payload SELECT id, CASE WHEN id = 100 THEN 1000 ELSE id END, CASE WHEN id = 100 THEN repeat('x',600) ELSE 'short' END FROM t", &[]).unwrap();
         w.commit().unwrap();
+    }
+    // Only the descending heap needs the oversized row.
+    for direction in ["ASC", "DESC"] {
+        let mut s = db.session(SessionOptions {
+            max_cost: 100000,
+            max_query_memory_bytes: 1 << 20,
+            ..Default::default()
+        });
+        s.set_work_mem(1024);
+        let mut rows = s
+            .query(
+                &format!(
+                    "SELECT id, score, note FROM payload ORDER BY score {direction}, id LIMIT 5"
+                ),
+                &[],
+            )
+            .unwrap();
+        assert!(rows.next().is_some());
+        assert_eq!(count_spill_files() > 0, direction == "DESC");
+        drop(rows);
+        assert_eq!(count_spill_files(), 0);
     }
 
     // Eager oracle: a default-work_mem session never spills 200 small rows (in-memory sort).

@@ -468,7 +468,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     bitmap to gather surviving rows in scan order. Streaming LIMIT and OFFSET
     use it to skip rows in either primary-key direction. Blocking sorts use
     it to filter before decoding, and a full top-k heap can reject batches
-    of worse first keys. The shared kernels accept int16, int32 and int64
+    of worse first keys. Variable-width payloads can use bounded top-k under
+    finite memory and cost limits ([spill.md §4.1](spec/design/spill.md#41-bounded-top-k-before-spill)).
+    The shared kernels accept int16, int32 and int64
     slots together, including full-width grouping and extrema. SUM(i64)
     preserves exact decimal prefixes and work charges. Float32 and float64
     comparisons and extrema share the 64-bit ordering kernels. Float SUM

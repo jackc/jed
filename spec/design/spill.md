@@ -103,7 +103,7 @@ The heap comparator is the exact ORDER BY comparator plus the row's monotonicall
 position, so a full key tie retains precisely the stable full-sort order.
 
 The all-C, column-key single-table feed can push directly into this heap. On a file-backed database,
-the direct lane is admitted only when every **touched** column is a fixed scalar (a type whose
+the static size check requires that every **touched** column is a fixed scalar (a type whose
 layout class has a constant key width, `interval` included —
 [layout-classes.md](layout-classes.md) §3) or a decimal
 with a declared precision (`numeric(p,s)`, whose size is bounded); untouched slots
@@ -113,15 +113,21 @@ over the touched decimal columns' largest coefficient digit counts: `p`, plus th
 a negative scale keeps (decimal.md §2) — must fit `work_mem`. In-memory and
 runtime-unlimited (`work_mem = 0`) handles always use top-k.
 
-When the static test fails, a positive K whose slots alone fit the budget can
-still start in the heap if the session has no finite query-memory ceiling.
-Allow each row at most `floor(work_mem / K)` logical bytes. Before offering
-the first wider survivor, drain the retained rows in stable sorted order into
-the external sorter, then feed that row and the remaining input normally.
-Each discarded row already had K predecessors, so none can enter the final
-window. Earlier ties precede later ties. Transfer charges no sort keys twice.
-A finite query account keeps its existing full-sort admission sequence when
-the static test fails. If even the slots do not fit, start in the sorter.
+When the static test fails, try a bounded heap for variable payloads even
+under a finite query-memory ceiling. For positive K, the maximum logical
+row size is `floor(work_mem / K)`. With a finite query account take the
+smaller of that size and `floor(remaining_query_bytes / (K + 1))` at entry.
+The extra slot covers reserving a replacement before releasing its victim.
+If the result cannot fit the minimum `8 + 40 × column_count`, start with
+the external sorter. The size test only controls admission. It reserves no memory.
+
+Only a row that would enter the heap can trigger a handoff. In particular,
+a large losing payload cannot force a spill, including when a packed scan
+discards it by first key alone. Before admitting an oversized winner, drain
+the retained rows in stable order, passing their memory charge back to the
+sorter ([memory.md §6.4](memory.md#64-sort-state)). Then feed the winner
+and remaining input normally. Every discarded row already had K predecessors.
+Earlier ties precede later ties. Charge each row's sort keys only once.
 
 Expression ORDER BY values and collated sort keys retain their former failure timing. Expression
 keys are materialized for every post-filter row before selection; collated paths first complete the
@@ -285,7 +291,7 @@ Sequenced so the canonical operator lands first on a frozen budget seam:
   streaming single-table feed, and the `work_mem` API. Built Rust-first, then Go/TS — a
   result/cost-neutral change, so each core lands green independently (like P5.1 / P6.4b).
 - **Bounded `ORDER BY ... LIMIT` top-k ✅.** The stable max-heap runs before spill when fixed-width K
-  fits `work_mem`; otherwise the external sorter remains authoritative. Expression/collation error
+  fits `work_mem` or variable rows fit the runtime limits above. Expression/collation error
   timing, LIMIT 0, overflow, and the excluded blocking shapes are corpus-pinned; per-core tests assert
   both the no-run and fallback-to-run paths.
 

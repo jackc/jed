@@ -136,6 +136,12 @@ func (t *topKKeeper) push(row storedRow) error {
 	return nil
 }
 
+// competitive checks an oversized all-C row before handing the heap to
+// the sorter. A later tie loses. A loser still goes through offer for cost.
+func (t *topKKeeper) competitive(row storedRow) bool {
+	return int64(t.selection.Len()) < t.k || (t.k > 0 && cmpRowsByOrder(row, t.selection.items[0].row, t.selection.order) < 0)
+}
+
 // offer is push for a caller that reuses its row: it reports whether the heap kept row, and a row it
 // did not keep stays the caller's to overwrite. Charges and the retained set are exactly push's.
 func (t *topKKeeper) offer(row storedRow) (kept bool, err error) {

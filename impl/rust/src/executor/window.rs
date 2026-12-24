@@ -1362,6 +1362,12 @@ impl TopKKeeper {
         self
     }
 
+    /// Only an oversized winner needs a handoff. A later tie loses.
+    pub(super) fn competitive(&self, row: &Row) -> bool {
+        self.items.len() < self.k
+            || (self.k != 0 && cmp_rows_by_order(row, &self.items[0].row, &self.order).is_lt())
+    }
+
     pub(super) fn rejects_integer(&self, x: i64) -> bool {
         if self.items.len() != self.k || self.k == 0 {
             return false;

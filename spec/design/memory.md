@@ -563,7 +563,11 @@ a row buffer:
   selection finishes.
 - **Top-k heap.** A survivor the heap retains reserves its `row_bytes`; the row it
   evicts (if any) is released after the newcomer is reserved. A survivor the heap
-  rejects, and every survivor under `LIMIT 0`, reserves nothing.
+  rejects, and every survivor under `LIMIT 0`, reserves nothing. A variable-width
+  streaming heap uses the per-row ceiling in [spill.md §4.1](spill.md#41-bounded-top-k-before-spill).
+  On handoff, release the retained rows' heap charge and immediately re-admit
+  the same rows to the sorter before the first oversized winner. This keeps
+  a single charge per retained row and leaves room for a replacement.
 
 The sorted output's remaining charge is released when its emission completes —
 after the last windowed row is collected by the materialized drive, or when a

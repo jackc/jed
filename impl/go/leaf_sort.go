@@ -15,6 +15,7 @@ type sortInput struct {
 	meter             *costMeter
 	heap              *topKKeeper
 	rowLimit          int64
+	unitCols          []int
 	sorter            *sorter
 	buffer            []storedRow
 	charge            *stateCharge
@@ -26,7 +27,7 @@ func (s *sortInput) offer(row storedRow) error {
 	// Transfer ownership unless a full heap rejects the candidate.
 	s.scratch = nil
 	switch {
-	case s.heap != nil && (s.rowLimit == 0 || memRowBytes(row) <= s.rowLimit):
+	case s.heap != nil && (s.rowLimit == 0 || memRowBytes(row) <= s.rowLimit || !s.heap.competitive(row)):
 		kept, err := s.heap.offer(row)
 		if !kept {
 			s.scratch = row
@@ -36,7 +37,9 @@ func (s *sortInput) offer(row storedRow) error {
 		if s.heap != nil {
 			// Earlier losers already have K predecessors. Transfer the prefix
 			// in stable order without charging its keys again (spill.md §4.1).
-			for _, kept := range s.heap.finish() {
+			prefix := s.heap.finish()
+			s.heap.charge.releaseAll()
+			for _, kept := range prefix {
 				if err := s.sorter.push(kept); err != nil {
 					return err
 				}
@@ -65,6 +68,16 @@ func (s *sortInput) visit(n *pnode, i int) error {
 		return err
 	}
 	m.Charge(costs.StorageRowRead)
+	// The bitmap path binds only inline columns, with zero such units.
+	if len(s.unitCols) > 0 {
+		pages, slabs := n.recordScanUnitsCols(i, s.unitCols, s.store.colTypes, s.store.cap, s.plan.relMasks[0])
+		if pages != 0 || slabs != 0 {
+			m.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs))
+			if err := m.Guard(); err != nil {
+				return err
+			}
+		}
+	}
 	row, err := s.store.readMasked(n, i, s.plan.relMasks[0], s.scratch)
 	if err != nil {
 		return err
@@ -152,7 +165,8 @@ func (s *sortInput) batch(p *leafProjection, n *pnode, rank *paxRegion, first, r
 	if !ok {
 		return 0, nil
 	}
-	if kept != 0 && rank != nil && s.heap != nil && int64(s.heap.selection.Len()) == s.heap.k {
+	narrowed := kept != 0 && rank != nil && s.heap != nil && int64(s.heap.selection.Len()) == s.heap.k
+	if narrowed {
 		s.heap.narrowByFirstKey(rank, first, rows, &match)
 	}
 	for j, word := range match {
@@ -166,7 +180,9 @@ func (s *sortInput) batch(p *leafProjection, n *pnode, rank *paxRegion, first, r
 				filtered++
 				err = s.offer(row)
 			}
-			if err != nil {
+			if err != nil || (narrowed && s.heap == nil) {
+				// After a handoff the sorter needs the entire suffix.
+				// Return the consumed prefix so the next batch skips pruning.
 				// Decoding precedes WHERE. An admission or spill error
 				// follows it. Neither failure visits the batch suffix.
 				kept, charge = 0, 0

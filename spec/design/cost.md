@@ -302,7 +302,8 @@ exactly the property cost requires.
   full table when unbounded; the in-range records for a bounded scan, so a point lookup pays only
   *its* record's chains and a miss pays none — and a query that never references the spilled
   column pays nothing for it, however many records it admits). The touched set is **static**
-  (below), so the charge stays an up-front block that does **not** short-circuit under `LIMIT`
+  (below), so the charge normally stays an up-front block (see blocking top-k below)
+  that does **not** short-circuit under `LIMIT`
   (see "LIMIT short-circuit"; tightening to the rows actually emitted is a possible later
   refinement, exactly like the leaves-actually-faulted note there). The chain page count is
   `ceil(stored / C)` per externalized value, where `stored` is the bytes the chain actually
@@ -358,7 +359,7 @@ quantized in **`C`-byte slabs of the *decompressed* (raw) payload** — `ceil(ra
 `C = page_size − 16`, the same slab size the overflow chains use — proportional to the work yet
 computable from the stored lengths alone, so the charge never requires re-running the codec.
 
-- **`value_decompress`** joins the scan's **up-front block** next to the chain `page_read`s: for
+- **`value_decompress`** follows the same schedule as chain `page_read`s. For
   every record the scan's bound admits, each **compressed** stored value (inline-compressed `0x03`
   or external-compressed `0x04`) **in a touched column** (the touched set above) charges
   `ceil(raw_len / C)`. The same composition rules apply verbatim — per JOIN base table, per
@@ -1466,7 +1467,7 @@ applies in every core regardless of page residency.
 When an ORDER BY remains blocking but a plain SELECT has a constant LIMIT, the planner records
 `K = OFFSET + LIMIT` (checked in i64; `LIMIT 0` records K=0). The executor retains the best K rows
 with the exact ORDER BY comparator plus input position as a stable tie-break, then sorts only those
-rows. This changes memory and comparison work, not the metered schedule:
+rows. The full-drain cost stays the same:
 
 - the blocking scan still reads and filters every input row, so `page_read`, `storage_row_read`, and
   filter/operator costs are unchanged;
@@ -1475,8 +1476,20 @@ rows. This changes memory and comparison work, not the metered schedule:
   key charge (§ "`sort_key` / `hash_key`") is taken whether the heap keeps the row or not;
 - only the windowed rows are projected and charged `row_produced`, exactly as before; heap and sort
   bookkeeping remain unmetered;
-- DISTINCT, aggregate/group, window, set-operation, checked-K-overflow, and file-backed rows whose
-  fixed-width K estimate exceeds `work_mem` keep their full/external sorter.
+- for a single-table streaming sort without a filter or collation and with
+  positive K, charge structural pages and point fetches up front. Charge
+  touched overflow pages and decompression slabs for each admitted row
+  immediately after `storage_row_read`. Check a nonzero charge before
+  resolving the payload. This includes losers and continues after a handoff.
+  Inline bare values cost zero. This schedule avoids walking the table twice
+  and lets a small cost ceiling stop a large scan early.
+- a full heap can reject a strictly worse leading integer before reconstructing
+  inline payloads when all keys have zero variable cost and the filter has
+  already passed. A tie still needs the remaining keys. Keep this optimization
+  with both cost and memory limits enabled, including for variable payloads
+  ([spill.md §4.1](spill.md#41-bounded-top-k-before-spill)).
+- DISTINCT, aggregate/group, window, set-operation and checked-K-overflow
+  keep their full/external sorter.
 
 The capability is `query.order_by_topk`; `query/order_by_topk.test` pins values, errors, and zero
 cost drift, while `query/order_by_topk_explain.test` pins the physical gates. The spill/no-spill

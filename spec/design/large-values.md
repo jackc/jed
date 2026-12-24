@@ -483,15 +483,17 @@ zero cost churn.
 
 ### Phase 1 — BUILT: the touched-column cost rule
 
-A scan's up-front block charges chain `page_read`s and `value_decompress` slabs only for the
+A scan normally charges these units up front. Unfiltered streaming top-k
+with positive K and uncollated keys charges them as each row is visited
+([cost.md](cost.md#blocking-order-by--limit--bounded-top-k-unchanged-cost)).
+Both schedules charge chain `page_read`s and `value_decompress` slabs only for the
 **touched set** — the columns of the relation the query **statically references**, collected at
 plan time from the resolved expression trees (precise clause list in [cost.md](cost.md) §3 "The
 touched set"; correlated outer references collected depth-aware through nested plans). Decisions:
 
 - **Static, not dynamic.** Per `(query, relation)`, independent of which rows are emitted: a
   column referenced only in a never-taken `CASE` branch is touched; an admitted-but-`LIMIT`-skipped
-  row of a touched column still charges. Static keeps the charge an up-front block (one accrual
-  model for everything in it), is trivially deterministic and cross-core identical, and
+  row of a touched column still charges. The static set is deterministic across cores and
   **over-approximates** the §7 lazy executor's physical work — the safe direction for a §13
   ceiling. The dynamic per-emitted-row refinement is the same possible-later-tightening cost.md
   already records for `page_read` leaves.

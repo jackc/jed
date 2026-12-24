@@ -32560,8 +32560,7 @@ export class Engine {
     let filterWork = 0n;
     const store = this.lkpStoreScoped(plan.rels[0]!.db, plan.rels[0]!.tableName);
 
-    // Resolve the scan bound (the PK pushdown, if any) and charge the pageRead + valueDecompress block
-    // up front — identical to the eager scan (cost.md §3). An INDEX bound never reaches here.
+    // Unfiltered top-k counts large values during the scan (cost.md §3).
     let bound: KeyBound = unboundedBound();
     let empty = false;
     const sb = plan.phys.relBounds[0]!;
@@ -32571,9 +32570,15 @@ export class Engine {
       if (b === null) empty = true;
       else bound = b;
     }
+    const mask = plan.relMasks[0]!;
+    const collated = plan.order.some((k) => k.collation !== null);
+    const countValues = !collated && plan.filter === null && plan.phys.topK !== null &&
+      plan.phys.topK > 0n && store.anySpillableTouched(mask);
     const su = empty
       ? { pages: 0, slabs: 0 }
-      : yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
+      : countValues
+        ? { pages: store.overlapNodeCount(bound), slabs: 0 }
+        : yield* store.overlapScanUnitsSteps(bound, mask);
     const fetches = empty ? 0 : store.pointFetches(bound);
     meter.charge(
       COSTS.pageRead * BigInt(su.pages) +
@@ -32592,8 +32597,7 @@ export class Engine {
     // output) are identical to the Sorter path; the sort itself is unmetered like every sort (cost.md §3).
     let total: bigint;
     let sorted: Pick<SortedRows, "next" | "close">;
-    const mask = plan.relMasks[0]!;
-    if (plan.order.some((k) => k.collation !== null)) {
+    if (collated) {
       const rows: Row[] = [];
       // The collated survivor buffer is sort state (memory.md §6.4).
       const charge = meter.stateCharge();
@@ -32639,11 +32643,17 @@ export class Engine {
       // spills when it exceeds the budget.
       const useTopK = plan.phys.topK !== null && this.streamingTopKFits(plan, plan.phys.topK);
       // An adaptive heap hands the stable prefix to the sorter on the first
-      // oversized row. Rows already discarded cannot win (spill.md §4.1).
-      const rowLimit =
-        !useTopK && plan.phys.topK !== null && !meter.queryMemoryActive()
-          ? Number(BigInt(this.session.workMem) / plan.phys.topK)
-          : 0;
+      // oversized winner. Rows already discarded cannot win (spill.md §4.1).
+      let rowLimit = 0;
+      if (!useTopK && plan.phys.topK !== null) {
+        const k = plan.phys.topK;
+        rowLimit = Number(BigInt(this.session.workMem) / k);
+        if (meter.queryMemoryActive()) {
+          // A replacement is reserved before its victim is released.
+          const remaining = BigInt(meter.query.limit - meter.query.used);
+          rowLimit = Math.min(rowLimit, Number(remaining / (k + 1n)));
+        }
+      }
       let keeper =
         useTopK || rowLimit >= 8 + 40 * mask.length
           ? new TopKKeeper(plan.phys.topK!, plan.order, false, meter).withCharge(
@@ -32668,6 +32678,10 @@ export class Engine {
               : -1;
           const native = colTypes.every((t, c) => mask[c] === false ||
             (t.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar)));
+          const rankInline = !native && !plan.filter && plan.order.every(({ idx }) => {
+            const t = colTypes[idx]!;
+            return t.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar);
+          });
           const predicate = native && plan.filter ? integerPredicate(plan.filter) : null;
           let cutoff = Number.NaN;
           let scratch: Row | null = null;
@@ -32675,9 +32689,21 @@ export class Engine {
             bound,
             function* (this: Engine, node: PNode, first: number, last: number): Steps<void> {
               let survivors = 0;
+              const inline = (countValues || rankInline) && node.packed?.inlineOnly();
+              const canRank = native || (rankInline && keeper !== null && inline);
+              const units = { pages: 0, decompress: 0 };
               for (let i = first; i <= last; i++) {
                 meter.guard(); // enforce the cost ceiling per scanned row (CLAUDE.md §13)
                 meter.charge(COSTS.storageRowRead);
+                if (countValues && !inline) {
+                  store.laneScanUnits(node, i, mask, units);
+                  if (units.pages || units.decompress) {
+                    meter.charge(COSTS.pageRead * BigInt(units.pages) +
+                      COSTS.valueDecompress * BigInt(units.decompress));
+                    meter.guard();
+                    units.pages = units.decompress = 0;
+                  }
+                }
                 let tested = false;
                 if (predicate) {
                   const x = colNumSlot(node, i, predicate.lhs.index);
@@ -32691,7 +32717,7 @@ export class Engine {
                     tested = true;
                   }
                 }
-                if ((tested || !plan.filter) && !Number.isNaN(cutoff)) {
+                if ((tested || !plan.filter) && (scale >= 0 || canRank) && !Number.isNaN(cutoff)) {
                   // A strictly worse leading key loses regardless of subsequent keys or input
                   // position. Ties, NULLs (+Infinity) and unavailable slots take the full path.
                   const u = colNumSlot(node, i, lead.idx);
@@ -32719,8 +32745,13 @@ export class Engine {
                 // "sort_key / hash_key"); the keeper charges its own. A structure reserving without
                 // the meter reports a reached cost ceiling first (§6.7).
                 meter.costFirst(() => {
-                  if (keeper !== null && rowLimit > 0 && rowBytes(row) > rowLimit) {
-                    for (const kept of keeper.finishCharged().rows) sorter!.push(kept);
+                  if (
+                    keeper !== null && rowLimit > 0 &&
+                    rowBytes(row) > rowLimit && keeper.competitive(row)
+                  ) {
+                    const prefix = keeper.finishCharged();
+                    prefix.charge.releaseAll();
+                    for (const kept of prefix.rows) sorter!.push(kept);
                     keeper = null;
                     cutoff = Number.NaN;
                   }
@@ -32728,7 +32759,7 @@ export class Engine {
                     if (keeper.offer(row)) {
                       scratch = null;
                       if (scale >= 0) cutoff = keeper.decimalCutoff(scale);
-                      else if (native) cutoff = keeper.integerCutoff();
+                      else if (native || rankInline) cutoff = keeper.integerCutoff();
                     }
                   } else {
                     chargeSortKeys(meter, row, plan.order);
@@ -33138,7 +33169,7 @@ export class Engine {
   // work_mem estimate (8 bytes per row + 40 per value, plus each touched numeric(p,s) column's
   // largest digit-group payload, 4 × ⌈p / 4⌉ — spill.md §4.1). In-memory / unlimited handles always
   // use top-k. Untouched slots are nulled in the retained copy; any other touched variable/open type
-  // has no static maximum and keeps the external sorter.
+  // has no static maximum and uses the runtime admission check.
   private streamingTopKFits(plan: SelectPlan, k: bigint): boolean {
     if (k === 0n || this.spillSink === null || this.session.workMem === 0) return true;
     const table = this.lkpTableScoped(plan.rels[0]!.db, plan.rels[0]!.tableName);

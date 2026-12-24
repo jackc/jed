@@ -1262,6 +1262,14 @@ export class TopKKeeper {
     return v.kind === "decimal" && v.dec.scale === scale ? v.dec.unscaledNumber() : Number.NaN;
   }
 
+  // Only an oversized winner needs to transfer the heap. A later tie loses.
+  competitive(row: Row): boolean {
+    return (
+      BigInt(this.items.length) < this.k ||
+      (this.k > 0n && cmpRowsByOrder(row, this.items[0]!.row, this.order) < 0)
+    );
+  }
+
   // offer is push for a caller that reuses its row: the heap takes `row` (returning true) only when
   // it retains it, and a row it rejects stays the caller's to overwrite. Charges and the retained
   // set are exactly push's.

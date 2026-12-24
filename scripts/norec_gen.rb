@@ -8855,6 +8855,13 @@ def gen_leaf_sort(seed)
   kept = rows.select { |_, _, _, v| v.nil? || v >= -75 }
   ascending = kept.sort_by { |i, k, _, _| [k || (1 << 31), -i] }
   descending = kept.sort_by { |i, k, _, _| [k ? -k : -(1 << 31), i] }
+  # Project text that plays no role in ranking. Compare the blocking heap
+  # with a computed sort key and an independently ordered slice.
+  window = rows.sort_by { |i, k, _, _| [k ? -k : (1 << 31), i] }.drop(7).take(19)
+  ["k", "k + 0"].each do |key|
+    q(out, "ITI", "SELECT id, s, k FROM t ORDER BY #{key} DESC NULLS LAST, id LIMIT 19 OFFSET 7",
+      window.flat_map { |i, k, s, _| [i, s, k].map(&str) })
+  end
   text = rows.select { |_, _, s, v| s&.start_with?("東") || v.nil? }
   text.sort_by! { |i, k, _, _| [k ? -k : (1 << 31), -i] }
   ["k", "k + 0"].each do |key|
