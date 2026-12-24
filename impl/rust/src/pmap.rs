@@ -765,6 +765,44 @@ impl Node {
         self.sizes.get_mut().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A threshold proof for a lazy leaf. A replacement retains the
+    /// savings of untouched offset columns. For deletes, bound savings
+    /// from above instead (leaf-write-cost.md §10).
+    fn lazy_threshold(&self, plain: usize, limit: usize, shape: &LeafShape) -> Option<bool> {
+        let lz = self.lazy.as_ref()?;
+        let n = self.keys.len();
+        if n < 2 || !shape.content_cols() {
+            return None;
+        }
+        let base = lz.packed();
+        let mut bytes = plain - leaf_prefix_saving(n, &self.key_at(0), &self.key_at(n - 1));
+        if lz.same_rows {
+            for fc in &shape.for_cols {
+                if !lz.col_dirty[fc.col] {
+                    bytes -= base.region_saving(fc.col);
+                }
+            }
+            return (bytes <= limit).then_some(true);
+        }
+        if n >= base.len() || (!shape.item_cols.is_empty() && base.len() > 256) {
+            return None;
+        }
+        for fc in &shape.for_cols {
+            bytes = bytes.saturating_sub(n * fc.w);
+        }
+        if bytes <= limit || lz.at.iter().any(|&at| at < 0) {
+            return None;
+        }
+        for ic in &shape.item_cols {
+            if ic.arr_w != 0 {
+                return None;
+            }
+            // A deletion increases dictionary savings by at most one byte.
+            bytes = bytes.saturating_sub(base.region_saving(ic.col) + (base.len() - n));
+        }
+        (bytes > limit).then_some(false)
+    }
+
     /// Whether a leaf's payload is below `limit`. The content-dependent saving is computed only
     /// when the size without it does not already decide.
     fn leaf_payload_below(&self, limit: usize, cap: Cap, shape: &LeafShape) -> bool {
@@ -774,6 +812,13 @@ impl Node {
                 let plain = self.plain_payload(shape);
                 if plain < limit {
                     return true;
+                }
+                if let Some(fits) = self.lazy_threshold(plain, limit - 1, shape) {
+                    #[cfg(test)]
+                    if leaf_sizes_check::on() {
+                        assert_eq!(fits, plain - self.content_saving(cap, shape) < limit);
+                    }
+                    return fits;
                 }
                 // A stale range overstates the saving: when even that leaves the leaf at or above
                 // the limit, the columns need no rescan.
@@ -1159,6 +1204,13 @@ impl Node {
         };
         let plain = self.plain_payload(shape);
         if plain <= cap.c || self.len() < 2 {
+            return Ok(Ins::Kept);
+        }
+        if self.lazy_threshold(plain, cap.c, shape) == Some(true) {
+            #[cfg(test)]
+            if leaf_sizes_check::on() {
+                assert!(plain - self.content_saving(cap, shape) <= cap.c);
+            }
             return Ok(Ins::Kept);
         }
         // Past its plain capacity the leaf fits only by its content-dependent savings. Keep

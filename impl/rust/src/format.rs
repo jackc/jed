@@ -7116,6 +7116,18 @@ impl PaxDirs {
             // The probe differs from every key within the prefix: it sorts before all or after all.
             return Err(if key < prefix { 0 } else { self.n });
         };
+        // Consecutive fixed keys give a direct slot. An exact suffix
+        // match is required, since sparse keys can have arbitrary gaps.
+        if self.n >= 8 && self.key_len == key.len() && (1..=4).contains(&rest.len()) {
+            let first = self.suffix(payload, 0);
+            let delta = rest
+                .iter()
+                .zip(first)
+                .fold(0i64, |d, (&a, &b)| d * 256 + i64::from(a) - i64::from(b));
+            if (0..self.n as i64).contains(&delta) && self.suffix(payload, delta as usize) == rest {
+                return Ok(delta as usize);
+            }
+        }
         let (mut lo, mut hi) = (0usize, self.n);
         while lo < hi {
             let mid = (lo + hi) / 2;

@@ -2625,6 +2625,28 @@ class TableLeafSizer implements LeafSizer {
     return acc;
   }
 
+  // Bound the saving without rebuilding the column facts (leaf-write-cost.md §10).
+  lazyThreshold(n: PNode, bytes: number, limit: number): boolean | undefined {
+    const base = n.lazyBase!;
+    const count = n.keys.length;
+    if (n.sameRows) {
+      for (const fc of this.forCols) {
+        if (!n.colDirty![fc.col]) bytes -= regionSaving(base, fc.col);
+      }
+      return bytes <= limit ? true : undefined;
+    }
+    if (count >= base.n || (this.itemCols.length > 0 && base.n > 256)) return undefined;
+    for (const fc of this.forCols) bytes -= count * fc.w;
+    if (bytes <= limit) return undefined;
+    for (const at of n.lazy!) if (at < 0) return undefined;
+    for (const ic of this.itemCols) {
+      if (ic.arrW !== 0) return undefined;
+      // A deletion increases dictionary savings by at most one byte.
+      bytes -= regionSaving(base, ic.col) + (base.n - count);
+    }
+    return bytes > limit ? false : undefined;
+  }
+
   measureLazy(n: PNode, cap: Cap, memo: CompressMemo | null = null): LeafFacts {
     const f = this.newFacts();
     const base = n.lazyBase!;
@@ -9664,6 +9686,20 @@ function paxSearchPrefixed(
   // Each stored suffix is compared in place with the probe's bytes after the prefix.
   const restLen = klen - kp;
   const fixed = d.keyLen > 0 ? d.keyLen - kp : 0;
+  // Verify a direct slot for consecutive keys before falling back to
+  // binary search. Neither density nor a particular key type is required.
+  if (d.n >= 8 && fixed > 0 && fixed <= 4 && fixed === restLen) {
+    let delta = 0;
+    for (let j = 0; j < fixed; j++) {
+      delta = delta * 256 + key[kp + j]! - payload[d.keyBlob + j]!;
+    }
+    if (delta >= 0 && delta < d.n) {
+      const at = d.keyBlob + delta * fixed;
+      let j = 0;
+      while (j < fixed && payload[at + j] === key[kp + j]) j++;
+      if (j === fixed) return { index: delta, found: true };
+    }
+  }
   let lo = 0;
   let hi = d.n;
   while (lo < hi) {
@@ -10439,9 +10475,9 @@ export function decodeLeafNode(
     held: leafHeldBytes(payload, dirs),
     col,
     colNow,
-    row(i: number): Row {
+    row(i: number, mask?: boolean[]): Row {
       const row: Row = new Array(colTypes.length);
-      for (let c = 0; c < colTypes.length; c++) row[c] = col(i, c);
+      for (let c = 0; c < colTypes.length; c++) row[c] = mask && !mask[c] ? nullValue() : col(i, c);
       return row;
     },
   };

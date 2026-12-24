@@ -525,6 +525,7 @@ INDEX_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert d
 INDEX_RANGE_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert
                      dml.insert_multi_row query.select query.comparison_order query.order_by
                      query.index_range query.aggregates query.logical_connectives dml.insert_select
+                     dml.delete query.where_eq query.point_lookup
                      query.set_returning maintenance.analyze expr.arithmetic expr.comparison_value types.i32
                      null.three_valued].freeze
 COST_PLAN_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert
@@ -2011,6 +2012,13 @@ def gen_index_range(seed)
     q(out, "I", "SELECT count(*) FROM t WHERE #{pred}", [selected.length.to_s])
     q(out, "II", "SELECT id, v FROM t WHERE #{pred} ORDER BY id",
       selected.flat_map { |id, v, _w| [id.to_s, v.to_s] })
+  end
+  # A gap in a dense key run must not shift a later hit to its neighbour.
+  gap = rng.rand(150..350)
+  stmt(out, "DELETE FROM t WHERE id = #{gap}")
+  ["id", "(id + 0)"].each do |key|
+    q(out, "I", "SELECT id FROM t WHERE #{key} = #{gap}", [])
+    q(out, "I", "SELECT id FROM t WHERE #{key} = #{gap + 1}", [(gap + 1).to_s])
   end
   rpair.call("v > #{lo}", "v > #{lo}", "v + 0 > #{lo}", ->(r) { r[1] && r[1] > lo })
   rpair.call("v >= #{lo} AND v < #{hi}", "v >= #{lo} AND v < #{hi}",

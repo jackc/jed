@@ -1,0 +1,77 @@
+# Packed point fetches, gaps after edits, and rebalancing (leaf-write-cost.md §10).
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.aggregates, query.where_eq, query.comparison_order, query.order_by, query.logical_connectives, query.index_range, query.index_mutation, query.point_lookup, query.set_returning, maintenance.analyze, expr.arithmetic, expr.text_concat, cast.explicit, types.i64, types.text, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE account (id bigint PRIMARY KEY, owner_id bigint, balance bigint, note text)
+
+statement ok
+INSERT INTO account SELECT g, g % 1000, 7 * g, 'revision-' || CAST(g AS text) FROM generate_series(1,4000) AS g
+
+statement ok
+CREATE INDEX by_owner ON account (owner_id)
+
+statement ok
+ANALYZE account
+
+# The index has only owner_id and id. Read the amount without decoding note.
+# max_cost: 2000
+# max_query_memory_bytes: 8192
+query II nosort
+SELECT id, balance FROM account WHERE owner_id = 255 ORDER BY id
+----
+255
+1785
+1255
+8785
+2255
+15785
+3255
+22785
+
+statement ok
+UPDATE account SET balance = balance + 1000000000 WHERE owner_id = 255
+
+statement ok
+DELETE FROM account WHERE owner_id = 254
+
+# A suffix difference can now land one record too far into the leaf.
+query I nosort
+SELECT balance FROM account WHERE id = 254
+----
+
+query IT nosort
+SELECT balance, note FROM account WHERE id = 255
+----
+1000001785
+revision-255
+
+statement ok
+INSERT INTO account VALUES (254,255,-1,'reused')
+
+query IIT nosort
+SELECT id, balance, note FROM account WHERE owner_id = 255 ORDER BY id
+----
+254
+-1
+reused
+255
+1000001785
+revision-255
+1255
+1000008785
+revision-1255
+2255
+1000015785
+revision-2255
+3255
+1000022785
+revision-3255
+
+statement ok
+DELETE FROM account WHERE id >= 256 AND id <= 3255
+
+query II nosort
+SELECT count(*), CAST(sum(balance) AS bigint) FROM account WHERE owner_id = 255
+----
+2
+1000001784

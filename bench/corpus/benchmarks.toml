@@ -14437,3 +14437,26 @@ gen = "int_window"
 base = 0
 off_min = 32
 off_max = 96
+
+# Isolate the non-covering table fetch from the output and sort in index_range.
+[[bench]]
+name = "secondary_amount_range"
+description = "Sum an unindexed column over a selective customer range on 1M orders"
+dataset = "large"
+kind = "query"
+sql = "SELECT sum(amount) FROM orders WHERE customer_id BETWEEN $1 AND $2"
+warmup = 10
+iterations = 740
+seed = 4241
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 99900
+
+[[bench.param]]
+gen = "int_window"
+base = 0
+off_min = 32
+off_max = 96

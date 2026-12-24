@@ -725,3 +725,17 @@ Consequently the prototype's per-core code (`format.{rs,go,ts}`, `pmap.{rs,go,ts
 against `parse_pax_leaf`, not rebased** — a forward-rebase would conflict heavily and the reconstruction
 logic is rewritten, not replayed. A fresh branch off the PAX master (`feat/packed-leaf-pax`) carries
 this redesign; `origin/feat/packed-leaf` is retained only for reference.
+
+### Point reads from secondary-index scans
+
+When a non-covering index supplies a table key, a read-only gather can
+reconstruct just the touched slots of a packed row. Preserve the column
+ordinals and the ordinary point and touched-value charges. Mutation
+gathers retain every column of the old row.
+
+For a prefixed fixed-width key with a short suffix, the unsigned big-endian
+difference between the probe suffix and the first suffix gives a candidate
+slot for consecutive keys. Accept only an in-range slot with an exact
+byte match after verifying the prefix and length. Otherwise use the
+ordinary ordered search for the hit or insertion position. Gaps, composite
+keys and deletes need no density invariant or extra metadata.

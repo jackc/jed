@@ -33557,7 +33557,7 @@ export class Engine {
                   COSTS.valueDecompress * BigInt(u.slabs) +
                   COSTS.indexFetch +
                   COSTS.storageRowRead;
-              } else row = yield* store.getSteps(rowKey);
+              } else row = yield* store.getSteps(rowKey, touched);
               if (row === undefined)
                 throw engineError("data_corrupted", "an index entry references a stored row");
               if (row.some((v, c) => touched[c] && v.kind === "unfetched"))

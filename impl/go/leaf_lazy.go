@@ -591,6 +591,45 @@ func newLeafSizesPacked(shape leafShape, pcap pageCap, p *packedLeaf) *leafSizes
 	return view.newLazySizes(shape, pcap)
 }
 
+// lazyThreshold proves a fit after replacements or rules out underflow
+// after deletions without measuring every column (leaf-write-cost.md §10).
+func (n *pnode) lazyThreshold(plain, limit int, shape leafShape) (fits, known bool) {
+	base, count := n.lazyBase, n.keyLen()
+	if leafKeyPrefix {
+		plain -= leafPrefixSaving(count, n.keyAt(0), n.keyAt(count-1))
+	}
+	if n.sameRows {
+		for _, fc := range shape.forCols {
+			if !n.colDirty[fc.col] {
+				plain -= base.regionSaving(fc.col)
+			}
+		}
+		return true, plain <= limit
+	}
+	if count >= base.n || len(shape.itemCols) > 0 && base.n > 256 {
+		return false, false
+	}
+	for _, fc := range shape.forCols {
+		plain -= count * fc.w
+	}
+	if plain <= limit {
+		return false, false
+	}
+	for _, at := range n.lazy {
+		if at < 0 {
+			return false, false
+		}
+	}
+	for j, c := range shape.itemCols {
+		if shape.itemArr[j] != 0 {
+			return false, false
+		}
+		// A deletion increases dictionary savings by at most one byte.
+		plain -= base.regionSaving(c) + (base.n - count)
+	}
+	return false, plain > limit
+}
+
 // lazySaving is contentSaving's item and base-plus-offsets part for a lazy leaf.
 func (n *pnode) lazySaving(pcap pageCap, shape leafShape) int {
 	sz := n.sizes

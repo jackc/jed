@@ -478,8 +478,8 @@ export class TableStore {
     return this.rows.get(key, this.leafSrc());
   }
 
-  getSteps(key: Uint8Array): Steps<Row | undefined> {
-    return this.rows.getSteps(key, this.leafSrc());
+  getSteps(key: Uint8Array, mask?: boolean[]): Steps<Row | undefined> {
+    return this.rows.getSteps(key, this.leafSrc(), mask);
   }
 
   // iterInKeyOrder returns the rows in primary-key (encoded byte) order. Eager: leaves fault through

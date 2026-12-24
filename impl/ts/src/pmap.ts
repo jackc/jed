@@ -67,9 +67,9 @@ export interface PackedLeaf {
   keyLen(i: number): number;
   keyInto(i: number, out: Uint8Array, at: number): number;
   weight(i: number): number;
-  // Reconstruct the whole value row i — uniformly LAZY (bplus-reshape.md B4): fixed-width columns
-  // decode eagerly, variable columns defer as self-resolving unfetched values.
-  row(i: number): Row;
+  // A read-only gather may skip untouched slots. Of the retained columns, fixed-width
+  // columns decode eagerly and variable ones defer as self-resolving unfetched values.
+  row(i: number, mask?: boolean[]): Row;
   // Reconstruct only column c of row i — the touched-column path (the A2/A3 columnar gather).
   col(i: number, c: number): Value;
   // Column c of row i RESOLVED, for a reader that uses the value now (packed-leaf.md §11 Track A5):
@@ -238,18 +238,15 @@ export function storedIndex(n: PNode, i: number): number {
 
 // rowAt reconstructs value row i — the value-read seam (packed-leaf.md §4), on a LEAF. A Decoded
 // leaf returns the stored row (read-only by convention); a Packed leaf reconstructs it from the
-// retained PAX directories. Throws on a corrupt touched inline body (XX001). The old two-form
-// masked/unmasked reconstruction seam (rowAtMasked / rowAtMaybeMasked) is COLLAPSED
-// (bplus-reshape.md B4): a Packed leaf's reconstruction is uniformly lazy (fixed-width columns
-// decode eagerly, variable columns defer as self-resolving unfetched values), so a reconstruction
-// mask no longer exists — the query's touched set survives as the cost basis + the scan layer's
-// resolve prefetch, and a missed value resolves on touch (the demand-fault backstop).
-export function rowAt(n: PNode, i: number): Row {
-  if (n.packed) return n.packed.row(i);
+// retained PAX directories. Throws on a corrupt touched inline body (XX001). A
+// read-only point gather may skip untouched columns of a packed row. A
+// decoded row can always be borrowed whole.
+export function rowAt(n: PNode, i: number, mask?: boolean[]): Row {
+  if (n.packed) return n.packed.row(i, mask);
   if (n.lazyBase !== undefined) {
     // A lazy row is decoded from the page each time: nothing is cached on a read path.
     const at = n.lazy![i]!;
-    if (at >= 0) return n.lazyBase.row(at);
+    if (at >= 0) return n.lazyBase.row(at, mask);
   }
   return n.vals[i]!;
 }
@@ -551,6 +548,7 @@ export interface LeafSizer {
   // i (not yet applied to n) in a leaf whose rows are its page's: changed is LeafEdits.changedCols'
   // answer and wasLazy says the replaced row is still the page's; remeasure then runs once the row
   // is in place. cloneFacts copies facts for a new generation's copy of the leaf.
+  lazyThreshold(n: PNode, bytes: number, limit: number): boolean | undefined;
   measureLazy(n: PNode, cap: Cap, memo?: CompressMemo | null): unknown;
   refreshLazy(facts: unknown, n: PNode): void;
   frozen(facts: unknown): number;
@@ -886,6 +884,15 @@ function payloadAtMost(n: PNode, limit: number, cap: Cap, shape: LeafShape): boo
   const sz = n.sizes;
   const sizer = shape.sizer;
   const count = n.keys.length;
+  if (!sz && n.lazyBase && sizer && count >= 2) {
+    const prefix = leafPrefixSaving(count, n.keys[0]!, n.keys[count - 1]!);
+    const fits = sizer.lazyThreshold(n, plain - prefix, limit);
+    if (fits !== undefined) {
+      if (leafSizesCheck && fits !== plain - contentSaving(n, cap, shape) <= limit)
+        throw new Error("BUG: lazy leaf threshold disagrees with exact payload");
+      return fits;
+    }
+  }
   if (sz !== undefined && sizer !== null && sz.n === count && sizer.stale(sz.facts)) {
     // A stale range overstates the saving: when even that leaves the leaf above the limit, the
     // columns need no rescan.
@@ -1115,8 +1122,8 @@ export class PMap {
     return this.getCounted(key, src).row;
   }
 
-  *getSteps(key: Uint8Array, src: LeafSource | null): Steps<Row | undefined> {
-    return (yield* this.getCountedSteps(key, src)).row;
+  *getSteps(key: Uint8Array, src: LeafSource | null, mask?: boolean[]): Steps<Row | undefined> {
+    return (yield* this.getCountedSteps(key, src, mask)).row;
   }
 
   // One direct root→leaf point descent plus its visited-node count. Reconstructs a hit once and
@@ -1131,6 +1138,7 @@ export class PMap {
   *getCountedSteps(
     key: Uint8Array,
     src: LeafSource | null,
+    mask?: boolean[],
   ): Steps<{ row: Row | undefined; nodes: number; rowsReconstructed: number }> {
     let n = this.root;
     if (n === null) return { row: undefined, nodes: 0, rowsReconstructed: 0 };
@@ -1141,7 +1149,7 @@ export class PMap {
     }
     const { index, found } = search(n, key);
     return {
-      row: found ? rowAt(n, index) : undefined,
+      row: found ? rowAt(n, index, mask) : undefined,
       nodes,
       rowsReconstructed: found ? 1 : 0,
     };

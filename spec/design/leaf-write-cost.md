@@ -947,3 +947,30 @@ benchmark; Go is within each benchmark's run-to-run spread but leans slower on a
 `update_untouched_large_rollback` +6% at 1.11, `insert_rollback` +6% at 1.19). The update benchmark keeps
 the v54 gain: 0.0099 ms in Go and 0.0081 ms in Rust, against 0.039 and 0.035 ms before v54. TypeScript
 was not measured against the one-exception build, whose TS core was not kept.
+
+## 10. Proving a lazy leaf fits or stays above half full
+
+A threshold test can stop as soon as a bound decides the same comparison as
+the exact payload. Start with the plain payload of the surviving records,
+including the usual directories and bitmap costs. Subtract the exact key
+prefix saving computed from the current endpoints.
+
+- For replacements that preserve the key set, subtract the packed savings
+  of untouched integer regions. Changed regions can always use their plain
+  encoding. Ignoring their savings and all other column savings gives an
+  upper bound. If this fits, skip the full overflow measurement.
+- For a deletion leaving only unmodified records from the packed page,
+  allow each offset-encoded column to save its entire slot array. For a
+  dictionary column on an original page of at most 256 records, allow the
+  old saving plus one byte per deleted record. The saving before clamping
+  is `N − 2 − 2D + duplicate_bytes`. Removing one record reduces N by one,
+  reduces the entry count D by at most one and cannot increase duplicate
+  bytes. Clamping at zero preserves this bound. The original record cap
+  excludes the discontinuity where a previously ineligible dictionary
+  becomes encodable. If the resulting lower bound is at least half a page,
+  the leaf needs no rebalancing.
+
+Use the exact measurement for uncertain comparisons, including deletions
+with new or replaced rows, packed arrays or a dictionary outside the bound.
+The bounds only answer threshold questions. Exact sizing, split and merge
+positions, serialized bytes, page costs and memory admission stay unchanged.

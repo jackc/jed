@@ -6533,6 +6533,17 @@ func (l *paxLeaf) searchPrefixed(key []byte) (int, bool) {
 		return l.n, false
 	}
 	rest := key[kp:]
+	// Consecutive fixed keys give a direct slot. Verify it before
+	// returning so gaps and arbitrary key encodings still work.
+	if w := len(rest); l.n >= 8 && l.keyLen == len(key) && w > 0 && w <= 4 {
+		var delta int64
+		for j, b := range rest {
+			delta = delta*256 + int64(b) - int64(l.keyBlob[j])
+		}
+		if delta >= 0 && delta < int64(l.n) && bytes.Equal(l.suffix(int(delta)), rest) {
+			return int(delta), true
+		}
+	}
 	lo, hi := 0, l.n
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)

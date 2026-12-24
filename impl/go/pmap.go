@@ -676,6 +676,14 @@ func (n *pnode) payloadAtMost(limit int, pcap pageCap, shape leafShape) bool {
 	if plain <= limit {
 		return true
 	}
+	if n.lazyBase != nil && n.sizes == nil && n.keyLen() >= 2 && len(shape.forCols)+len(shape.itemCols) > 0 {
+		if fits, known := n.lazyThreshold(plain, limit, shape); known {
+			if leafSizesCheck.Load() && fits != (plain-n.contentSaving(pcap, shape) <= limit) {
+				panic("BUG: lazy leaf threshold disagrees with exact payload")
+			}
+			return fits
+		}
+	}
 	if sz := n.sizes; sz != nil && sz.stale && n.packed == nil && sz.n == n.rowCount() && !n.needsSym(pcap, shape) {
 		// A stale range overstates the saving: when even that leaves the leaf above the limit, the
 		// columns need no rescan.
@@ -812,6 +820,12 @@ func (m *pMap) Get(key []byte, src leafSource) (storedRow, bool, error) {
 // GetCounted performs one direct root-to-leaf point descent and returns its visited-node count. It
 // reconstructs the matching row once, constructs no range bound, and emits no storage key.
 func (m *pMap) GetCounted(key []byte, src leafSource) (storedRow, bool, int, int, error) {
+	return m.getCountedMasked(key, src, nil)
+}
+
+// A read-only point fetch can skip untouched packed slots. A decoded
+// row is already resident, so it can be borrowed as usual.
+func (m *pMap) getCountedMasked(key []byte, src leafSource, mask []bool) (storedRow, bool, int, int, error) {
 	n := m.root
 	if n == nil {
 		return nil, false, 0, 0, nil
@@ -828,6 +842,21 @@ func (m *pMap) GetCounted(key []byte, src leafSource) (storedRow, bool, int, int
 	i, found := n.search(key)
 	if !found {
 		return nil, false, nodes, 0, nil
+	}
+	if mask != nil {
+		if p, at := n.stored(i); p != nil && len(mask) == len(p.colTypes) {
+			row := make(storedRow, len(mask))
+			for c, want := range mask {
+				if want {
+					v, err := p.value(c, at)
+					if err != nil {
+						return nil, false, 0, 0, err
+					}
+					row[c] = v
+				}
+			}
+			return row, true, nodes, 1, nil
+		}
 	}
 	row, err := n.rowAt(i)
 	if err != nil {

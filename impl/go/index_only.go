@@ -187,6 +187,8 @@ func (db *engine) gatherIndexRows(rel planRel, ib *indexBoundPlan, env *evalEnv,
 	def, _ := db.lkpTableScoped(rel.db, rel.tableName)
 	parts := integerCover(def, ib.nameKey, touched)
 	height := table.Height()
+	src := table.leafSrc()
+	spillable := anySpillableMasked(table.colTypes, touched)
 	m.Charge(int64(index.OverlapNodeCount(b)) * costs.PageRead)
 	var out []storedRow
 	err := index.ScanRange(b, func(key []byte, _ storedRow) (bool, error) {
@@ -203,7 +205,12 @@ func (db *engine) gatherIndexRows(rel planRel, ib *indexBoundPlan, env *evalEnv,
 		} else {
 			var ok bool
 			var err error
-			row, ok, pages, slabs, err = table.GetWithUnits(indexEntryRowKey(key, prefix, ib.suffix), touched)
+			rowKey := indexEntryRowKey(key, prefix, ib.suffix)
+			if spillable {
+				row, ok, pages, slabs, err = table.GetWithUnits(rowKey, touched)
+			} else {
+				row, ok, pages, _, err = table.rows.getCountedMasked(rowKey, src, touched)
+			}
 			if err != nil {
 				return false, err
 			}

@@ -4497,3 +4497,9 @@ Compare `secondary_count_range`, `secondary_covered_range` and `index_range`
 with `--limited` to separate counting leaf entries, reconstructing indexed
 values and fetching the order amount from the table. The three cases use the
 same customer distribution and parameter seed.
+
+`secondary_amount_range` sums the unindexed amount over the same inclusive
+bounds as `index_range`. It isolates table reads from sorting and sending
+hundreds of result rows. Pair it with `secondary_update` and
+`secondary_pointset_delete` for random edits and `delete_rollback_serial`
+for repeated edits of the same leaf.
