@@ -240,10 +240,11 @@ export class PforAcc {
   // size is then (ce + 1)·(w + 2) + n·bw.
   private bestWidth(n: number, w: number): number {
     if (this.np === 0) return -1;
-    if (!this.cached) this.measure();
     const k1bw = this.big
       ? forWidth(w, (this.hi[this.hi.length - 1] as bigint) - (this.lo[0] as bigint))
       : forWidthN(w, (this.hi[this.hi.length - 1] as number) - (this.lo[0] as number));
+    // The cache only needs widths narrower than the ordinary offset.
+    if (!this.cached) this.measure(k1bw);
     let best = -1;
     let size = 0;
     for (let x = 0; x < 4; x++) {
@@ -280,13 +281,14 @@ export class PforAcc {
   // 16) and the lowest base giving it. A base is one of the 17 smallest values (more below it would
   // be more than 16 exceptions); the values above its window are counted from hi, whose boundary
   // moves only up as the base rises.
-  private measure(): void {
+  private measure(k1bw: number): void {
     this.cached = true;
     // The view: the 17 smallest and 17 largest (all of them when fewer).
     const lo = this.lo.length > K1 ? this.lo.slice(0, K1) : this.lo;
     const hi = this.hi.length > K1 ? this.hi.slice(this.hi.length - K1) : this.hi;
     const nh = hi.length;
     for (let x = 0; x < 4; x++) {
+      if (PFOR_WIDTHS[x]! >= k1bw) break;
       this.cok[x] = false;
       if (this.np > nh && lo.length > 0) {
         const greatest = lo[lo.length - 1]!;

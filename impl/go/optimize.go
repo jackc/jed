@@ -374,7 +374,7 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 			identity: candidate.identity, bound: candidate.bound, empty: candidateProvablyEmpty(candidate, rel),
 		}
 		if candidate.bound != nil && candidate.bound.index != nil && !rel.isAttachment() {
-			if b := db.exactCountBound(plan, rel, candidate.bound.index.nameKey); b != nil {
+			if b := db.exactAggregateBound(plan, rel, candidate.bound.index.nameKey); b != nil {
 				pipeline.bound = &scanBound{index: b}
 			}
 		}

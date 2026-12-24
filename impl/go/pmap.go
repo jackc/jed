@@ -28,6 +28,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 	"sync/atomic"
 )
@@ -91,10 +92,9 @@ type pnode struct {
 	// PROTOTYPE (leaf_sym.go): symTabs is the symbol tables this leaf was sized under, by column. It
 	// is written with them while it does not fit without them.
 	symTabs []*symTable
-	// PROTOTYPE (leaf_lazy.go): a dirty decoded leaf copied from a packed leaf keeps the rows it has
-	// not replaced undecoded. lazyBase is that leaf; lazy is parallel to vals: lazy[i] >= 0 says row i
-	// is still row lazy[i] of lazyBase and vals[i] is nil, -1 that vals[i] holds it. lazyBase == nil:
-	// every row is in vals.
+	// A lazy leaf initially owns just weights and a map to its packed page.
+	// keys and vals stay nil until the first put. A negative slot outside
+	// the edit gap means keys[i] and vals[i] hold a private record.
 	lazyBase *packedLeaf
 	lazy     []int32
 	// wsum is Σ weights while wsumOK, kept by the in-place edits.
@@ -294,6 +294,9 @@ func (n *pnode) keyLen() int {
 	if n.packed != nil {
 		return n.packed.n
 	}
+	if n.lazyBase != nil {
+		return len(n.lazy) - n.gapSize()
+	}
 	return len(n.keys) - n.gapSize()
 }
 
@@ -301,18 +304,21 @@ func (n *pnode) keyLen() int {
 // or is a fresh copy when the page stores a shared key prefix (paxLeaf.key). A reader that only
 // compares uses compareKeyAt; one that emits many keys uses keysRange or a keyChunk.
 func (n *pnode) keyAt(i int) []byte {
-	if n.packed != nil {
-		return n.packed.key(i)
+	if p, at := n.stored(i); p != nil {
+		return p.key(at)
 	}
 	return n.keys[n.pi(i)]
 }
 
 // compareKeyAt is bytes.Compare(keyAt(i), probe) without building a prefixed leaf's key.
 func (n *pnode) compareKeyAt(i int, probe []byte) int {
-	if n.packed != nil && n.packed.dirs.keyPrefix != nil {
-		return n.packed.dirs.compareKey(i, probe)
+	if p, at := n.stored(i); p != nil {
+		if p.dirs.keyPrefix != nil {
+			return p.dirs.compareKey(at, probe)
+		}
+		return bytes.Compare(p.key(at), probe)
 	}
-	return bytes.Compare(n.keyAt(i), probe)
+	return bytes.Compare(n.keys[n.pi(i)], probe)
 }
 
 // keysRange appends keys [lo, hi) to out: borrowed spans, or for a prefixed Packed leaf, keys built
@@ -322,7 +328,7 @@ func (n *pnode) keysRange(lo, hi int, out [][]byte) [][]byte {
 		return n.packed.dirs.keysRange(lo, hi, out)
 	}
 	for i := lo; i < hi; i++ {
-		out = append(out, n.keys[n.pi(i)])
+		out = append(out, n.keyAt(i))
 	}
 	return out
 }
@@ -362,7 +368,7 @@ func (k *keyChunk) at(n *pnode, i, lo, hi int, reverse bool) []byte {
 // leaves allocate only this short-lived directory; the resident node still owns no per-key objects.
 func (n *pnode) keyViews() [][]byte {
 	n.closeGap()
-	if n.packed == nil {
+	if n.packed == nil && n.lazyBase == nil {
 		return n.keys
 	}
 	return n.keysRange(0, n.keyLen(), make([][]byte, 0, n.keyLen()))
@@ -404,7 +410,7 @@ func (n *pnode) decodedParts() ([][]byte, []storedRow, []uint32, error) {
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			return ownKeys(n.keys), rows, cloneWeights(n.weights), nil
+			return ownKeys(n.keyViews()), rows, cloneWeights(n.weights), nil
 		}
 		return cloneKeys(n.keys), cloneVals(n.vals), cloneWeights(n.weights), nil
 	}
@@ -718,7 +724,7 @@ func (n *pnode) search(key []byte) (int, bool) {
 	lo, hi := 0, n.keyLen()
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		switch bytes.Compare(n.keyAt(mid), key) {
+		switch n.compareKeyAt(mid, key) {
 		case 0:
 			return mid, true
 		case -1:
@@ -823,25 +829,34 @@ func (m *pMap) GetCounted(key []byte, src leafSource) (storedRow, bool, int, int
 	return m.getCountedMasked(key, src, nil)
 }
 
-// A read-only point fetch can skip untouched packed slots. A decoded
-// row is already resident, so it can be borrowed as usual.
-func (m *pMap) getCountedMasked(key []byte, src leafSource, mask []bool) (storedRow, bool, int, int, error) {
+// pointSlot leaves reconstruction to the reader. A miss has slot -1.
+func (m *pMap) pointSlot(key []byte, src leafSource) (*pnode, int, int, error) {
 	n := m.root
 	if n == nil {
-		return nil, false, 0, 0, nil
+		return nil, -1, 0, nil
 	}
 	nodes := 1
 	for !n.isLeaf() {
 		child, err := resolveChild(n.children[n.childSlot(key)], src)
 		if err != nil {
-			return nil, false, 0, 0, err
+			return nil, -1, 0, err
 		}
 		n = child
 		nodes++
 	}
 	i, found := n.search(key)
 	if !found {
-		return nil, false, nodes, 0, nil
+		return nil, -1, nodes, nil
+	}
+	return n, i, nodes, nil
+}
+
+// A read-only point fetch can skip untouched packed slots. A decoded
+// row is already resident, so it can be borrowed as usual.
+func (m *pMap) getCountedMasked(key []byte, src leafSource, mask []bool) (storedRow, bool, int, int, error) {
+	n, i, nodes, err := m.pointSlot(key, src)
+	if err != nil || i < 0 {
+		return nil, false, nodes, 0, err
 	}
 	if mask != nil {
 		if p, at := n.stored(i); p != nil && len(mask) == len(p.colTypes) {
@@ -2257,6 +2272,10 @@ func nodeInsert(n *pnode, key []byte, val storedRow, weight uint32, old *storedR
 		// token before exposing an alias; a clean or old-generation node takes the path-copy fallback.
 		if n.page == 0 && n.owner == generation && generation.active.Load() {
 			n.trackWeight()
+			if n.lazyBase != nil && n.keys == nil {
+				n.keys = make([][]byte, len(n.lazy))
+				n.vals = make([]storedRow, len(n.lazy))
+			}
 			if found {
 				*replaced = true
 				if n.lazyBase != nil {
@@ -2457,7 +2476,12 @@ func nodeRemove(n *pnode, key []byte, want bool, generation *mutationGeneration,
 				}
 				n.rowSetChanged()
 				n.wsum -= int(n.weights[n.pi(i)])
-				n.editRemove(i, generation)
+				if n.keys == nil {
+					n.lazy = slices.Delete(n.lazy, i, i+1)
+					n.weights = slices.Delete(n.weights, i, i+1)
+				} else {
+					n.editRemove(i, generation)
+				}
 				return n, removed, true, nil
 			}
 			if sz := n.sizes; sz != nil && !(sz.n == n.rowCount() && sz.removeRow(shape, cap, key, n.vals[n.pi(i)])) {

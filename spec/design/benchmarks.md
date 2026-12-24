@@ -4503,3 +4503,7 @@ bounds as `index_range`. It isolates table reads from sorting and sending
 hundreds of result rows. Pair it with `secondary_update` and
 `secondary_pointset_delete` for random edits and `delete_rollback_serial`
 for repeated edits of the same leaf.
+
+`secondary_amount_lookup` applies the same aggregate to a single customer
+with the seed of `secondary_lookup`. Compare it with `secondary_amount_range`
+to separate short equality probes from a fold spanning many index entries.

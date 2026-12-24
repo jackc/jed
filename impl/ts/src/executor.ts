@@ -36558,23 +36558,44 @@ export class Engine {
     if (
       fast &&
       sb?.kind === "index" &&
-      sb.index.countOnly &&
+      (sb.index.countOnly || sb.index.sumColumn !== undefined) &&
       exactEndpoints(sb.index, params, env.outer)
     ) {
       const rel = plan.rels[0]!;
-      const built = buildIndexBound(sb.index, params, env.outer, []);
+      const ib = sb.index;
+      const built = buildIndexBound(ib, params, env.outer, []);
+      const sum = ib.sumColumn === undefined ? null : newAcc("sumInt");
       let count = 0n;
       const accumulate = COSTS.aggregateAccumulate * BigInt(plan.aggSpecs.length);
       if (built) {
-        const store = this.relationSnap(rel.db, rel.tableName).indexStore(sb.index.nameKey);
+        const snap = this.relationSnap(rel.db, rel.tableName);
+        const store = snap.indexStore(ib.nameKey);
+        const table = snap.store(rel.tableName);
+        const fetch = BigInt(table.height()) * COSTS.pageRead + COSTS.indexFetch;
+        const readKey = keyChunker(false);
         const { nodes } = yield* store.foldLeavesMaskedSteps(
           built.bound,
-          function* (_, first, last) {
-            if (shouldCooperate()) yield COOPERATE;
-            meter.guard();
-            const n = BigInt(last - first + 1);
-            count += n;
-            meter.charge(n * (COSTS.storageRowRead + accumulate));
+          function* (leaf, first, last) {
+            if (sum === null) {
+              if (shouldCooperate()) yield COOPERATE;
+              meter.guard();
+              const n = BigInt(last - first + 1);
+              count += n;
+              meter.charge(n * (COSTS.storageRowRead + accumulate));
+              return;
+            }
+            for (let i = first; i <= last; i++) {
+              if ((i - first) % 32 === 0) {
+                if (shouldCooperate()) yield COOPERATE;
+                meter.guard();
+              }
+              const pk = indexEntryRowKey(readKey(leaf, i), built.prefixLen, ib.suffix);
+              if (!pk) throw engineError("data_corrupted", "invalid index entry");
+              const value = yield* table.indexValueSteps(pk, ib.sumColumn!);
+              foldAcc(sum, value, meter);
+              count++;
+              meter.charge(fetch + COSTS.storageRowRead + accumulate);
+            }
           },
         );
         meter.charge(BigInt(nodes) * COSTS.pageRead);
@@ -36582,7 +36603,7 @@ export class Engine {
       const scanCost = meter.accrued - count * accumulate;
       this.recordExplainActual(selectActualRelNode(rel), scanCost);
       this.recordExplainActualParent("Filter", scanCost);
-      const row = plan.aggSpecs.map(() => intValue(count));
+      const row = sum ? [finalizeAcc(sum, meter)] : plan.aggSpecs.map(() => intValue(count));
       meter.admitRow(row);
       return yield* this.orderAggregateRowsSteps(plan, [row], env, meter);
     }
@@ -39019,6 +39040,7 @@ export function indexEntryRowKey(
 // partial-index scan (indexes.md §9.2).
 export type IndexBound = {
   countOnly?: boolean;
+  sumColumn?: number;
   // Physical direction for a single MIN/MAX probe, true for reverse.
   endpoint?: boolean;
   nameKey: string;
@@ -39029,7 +39051,7 @@ export type IndexBound = {
 
 // Rebuild from WHERE. A conjunct can supply at most one term on
 // distinct plain columns, so a matching count excludes any residual.
-export function exactCountBound(
+export function exactAggregateBound(
   plan: SelectPlan,
   rel: ScopeRel,
   name: string,
@@ -39045,7 +39067,7 @@ export function exactCountBound(
     plan.groupSets.length !== 1 ||
     plan.groupingSpecs.length ||
     !plan.aggSpecs.length ||
-    plan.aggSpecs.some((a) => a.plan !== "countStar" || a.distinct || a.filter || a.order) ||
+    plan.aggSpecs.some((a) => a.distinct || a.filter || a.order) ||
     !plan.filter
   )
     return null;
@@ -39063,7 +39085,16 @@ export function exactCountBound(
   }
   const terms = b.eqCols.reduce((n, eq) => n + eq.srcs.length, b.range?.terms.length ?? 0);
   if (terms !== flattenConjuncts(plan.filter).length) return null;
-  b.countOnly = true;
+  const a = plan.aggSpecs[0]!;
+  if (plan.aggSpecs.length === 1 && a.plan === "sumInt" && a.operand?.kind === "column") {
+    const ty = typeAsScalar(rel.table.columns[a.operand.index]!.type);
+    if (ty === undefined || !isInteger(ty)) return null;
+    b.sumColumn = a.operand.index;
+  } else if (plan.aggSpecs.every((s) => s.plan === "countStar")) {
+    b.countOnly = true;
+  } else {
+    return null;
+  }
   return b;
 }
 

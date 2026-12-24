@@ -1515,7 +1515,7 @@ func serializeDirty(n *pnode, colTypes []colType, keyLen int, memo *compressMemo
 		return pageRef{}, newError(FeatureNotSupported, "a record larger than the per-row limit is not supported")
 	}
 	index := alloc.take()
-	bytes, tag, err := seal.page(index, pageType, 0, uint32(len(n.keys)), pageRef{}, payload)
+	bytes, tag, err := seal.page(index, pageType, 0, uint32(n.keyLen()), pageRef{}, payload)
 	if err != nil {
 		return pageRef{}, err
 	}

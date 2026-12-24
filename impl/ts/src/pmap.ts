@@ -150,11 +150,9 @@ export type PNode = {
   // insert, delete or row replacement measures one row instead of the leaf. Kept only on a node its
   // writer owns; a lazy leaf's are read from its page (LeafSizer.measureLazy).
   sizes?: { n: number; facts: unknown };
-  // Lazy dirty leaf (setLeafLazy): a dirty leaf copied from a Packed leaf keeps the rows it has not
-  // replaced undecoded. lazyBase is that leaf; lazy is parallel to vals: lazy[i] >= 0 says row i is
-  // still row lazy[i] of lazyBase and vals[i] is NO_ROW, -1 that vals[i] holds it. Its keys are views
-  // of the page (or of the keys the Packed leaf rebuilt from its prefix) until a split or merge
-  // copies them. lazyBase undefined: every row is in vals.
+  // A lazy leaf initially owns only weights and a map into the page. Keys
+  // and vals stay empty until a put. A negative slot means the record
+  // lives in those private arrays instead of the page.
   lazyBase?: PackedLeaf;
   lazy?: number[];
   // wsum is the sum of weights once the writer starts editing the leaf in place, kept by those edits.
@@ -311,19 +309,22 @@ export function decodedRows(n: PNode): Row[] {
 }
 
 export function nodeLen(n: PNode): number {
-  return n.packed?.n ?? n.keys.length;
+  return n.packed?.n ?? n.lazy?.length ?? n.keys.length;
 }
 
 // keyAt is key i: borrowed, or built for the caller when a Packed leaf stores a shared key prefix. A
 // reader that only compares uses compareKeyAt; one that emits many keys a keyChunker.
 export function keyAt(n: PNode, i: number): Uint8Array {
-  return n.packed ? n.packed.key(i) : n.keys[i]!;
+  const p = storedLeaf(n, i);
+  return p ? p.key(storedIndex(n, i)) : n.keys[i]!;
 }
 
 // compareKeyAt is compareBytes(keyAt(n, i), probe) without building a prefixed leaf's key.
 function compareKeyAt(n: PNode, i: number, probe: Uint8Array): number {
-  const cmp = n.packed?.compareKey;
-  return cmp !== undefined ? cmp(i, probe) : compareBytes(keyAt(n, i), probe);
+  const p = storedLeaf(n, i);
+  if (!p) return compareBytes(n.keys[i]!, probe);
+  const at = storedIndex(n, i);
+  return p.compareKey ? p.compareKey(at, probe) : compareBytes(p.key(at), probe);
 }
 
 // KEY_CHUNK_ROWS is the most keys a keyChunker builds at once from a prefixed leaf; it starts at
@@ -386,15 +387,19 @@ function totalWeight(n: PNode): number {
 // keyViews constructs only a transient directory of block-backed spans when the full serializer
 // needs leaf keys. The resident Packed node owns no per-record key objects.
 export function keyViews(n: PNode): Uint8Array[] {
-  if (!n.packed) return n.keys;
-  const keys = new Array<Uint8Array>(n.packed.n);
-  for (let i = 0; i < keys.length; i++) keys[i] = n.packed.key(i);
+  if (!n.packed && !n.lazyBase) return n.keys;
+  const keys = new Array<Uint8Array>(nodeLen(n));
+  for (let i = 0; i < keys.length; i++) keys[i] = keyAt(n, i);
   return keys;
 }
 
 function decodedParts(n: PNode): { keys: Uint8Array[]; vals: Row[]; weights: number[] } {
   if (n.lazyBase !== undefined) {
-    return { keys: n.keys.map((k) => k.slice()), vals: decodedRows(n), weights: n.weights.slice() };
+    return {
+      keys: keyViews(n).map((k) => k.slice()),
+      vals: decodedRows(n),
+      weights: n.weights.slice(),
+    };
   }
   if (!n.packed) return { keys: n.keys.slice(), vals: n.vals.slice(), weights: n.weights.slice() };
   const count = n.packed.n;
@@ -630,7 +635,7 @@ function payload(n: PNode, cap: Cap, shape: LeafShape): number {
   if (isLeaf(n)) {
     // A Packed leaf's size is its page's content length: the page was written by these rules.
     if (n.packed) return n.packed.payloadLen;
-    const plain = totalWeight(n) + leafOverhead(n.keys.length, shape);
+    const plain = totalWeight(n) + leafOverhead(nodeLen(n), shape);
     return plain - contentSaving(n, cap, shape);
   }
   return interiorPayload(cap, n.keys);
@@ -656,7 +661,7 @@ export function leafSizesCheckOn(): boolean {
 // measureLeaf is the size facts of a Decoded leaf's rows, measured from scratch.
 function measureLeaf(n: PNode, cap: Cap, sizer: LeafSizer, memo: CompressMemo | null): unknown {
   const facts = sizer.newFacts();
-  const count = n.keys.length;
+  const count = nodeLen(n);
   for (let i = 0; i < count; i++) sizer.addRow(facts, n.keys[i]!, n.vals[i]!, cap, memo);
   return facts;
 }
@@ -664,9 +669,9 @@ function measureLeaf(n: PNode, cap: Cap, sizer: LeafSizer, memo: CompressMemo | 
 // contentSaving is the bytes a Decoded leaf's content-dependent encodings save: the shared key prefix
 // and the column regions' savings (format.md "Leaf payload").
 function contentSaving(n: PNode, cap: Cap, shape: LeafShape): number {
-  const count = n.keys.length;
+  const count = nodeLen(n);
   let saving = 0;
-  if (count >= 2) saving += leafPrefixSaving(count, n.keys[0]!, n.keys[count - 1]!);
+  if (count >= 2) saving += leafPrefixSaving(count, keyAt(n, 0), keyAt(n, count - 1));
   const sizer = shape.sizer;
   if (sizer !== null && count > 0 && n.lazyBase !== undefined) {
     saving += lazySaving(n, cap, sizer, shape.memo ?? null);
@@ -697,7 +702,7 @@ function contentSaving(n: PNode, cap: Cap, shape: LeafShape): number {
 // lazySaving is contentSaving's column-region part for a lazy leaf: its facts come from its page
 // (LeafSizer.measureLazy), not from decoded rows.
 function lazySaving(n: PNode, cap: Cap, sizer: LeafSizer, memo: CompressMemo | null): number {
-  const count = n.keys.length;
+  const count = nodeLen(n);
   let sz = n.sizes;
   if (sz === undefined || sz.n !== count) {
     sz = { n: count, facts: sizer.measureLazy(n, cap, memo) };
@@ -709,7 +714,7 @@ function lazySaving(n: PNode, cap: Cap, sizer: LeafSizer, memo: CompressMemo | n
   if (leafSizesCheck) {
     const rows = decodedRows(n);
     const fresh = sizer.newFacts();
-    for (let i = 0; i < count; i++) sizer.addRow(fresh, n.keys[i]!, rows[i]!, cap, null);
+    for (let i = 0; i < count; i++) sizer.addRow(fresh, keyAt(n, i), rows[i]!, cap, null);
     const want = sizer.saving(fresh, count);
     if (want !== got) {
       throw new Error(
@@ -723,21 +728,13 @@ function lazySaving(n: PNode, cap: Cap, sizer: LeafSizer, memo: CompressMemo | n
 // lazyCopy returns a dirty copy of leaf n that generation owns, with no row decoded: n is a Packed
 // leaf, or a lazy leaf an earlier generation built.
 //
-// The copy's keys are views of the page. The copy already holds the page through lazyBase, and a
-// page block is never written again. A split or merge copies the keys out first (materialize,
-// decodedParts), so no separator keeps a page alive.
+// Untouched keys use the same map into the immutable page as their values.
 function lazyCopy(n: PNode, generation: MutationGeneration, sizer: LeafSizer | null): PNode {
   const p = n.packed;
   if (p !== undefined) {
     const count = p.n;
-    const keys = new Array<Uint8Array>(count);
-    const vals = new Array<Row>(count);
     const lazy = new Array<number>(count);
-    for (let i = 0; i < count; i++) {
-      keys[i] = p.key(i);
-      vals[i] = NO_ROW;
-      lazy[i] = i;
-    }
+    for (let i = 0; i < count; i++) lazy[i] = i;
     const weights = p.recordWeights();
     let wsum = 0;
     for (const w of weights) wsum += w;
@@ -752,8 +749,8 @@ function lazyCopy(n: PNode, generation: MutationGeneration, sizer: LeafSizer | n
     }
     const patchOK = p.inlineOnly();
     return {
-      keys,
-      vals,
+      keys: [],
+      vals: [],
       weights,
       children: [],
       page: 0,
@@ -809,7 +806,7 @@ function rowSetChanged(n: PNode, sizer: LeafSizer | null): void {
 // an ordinary Decoded leaf. Only the owning writer calls it.
 function materialize(n: PNode): void {
   n.vals = decodedRows(n);
-  n.keys = n.keys.map((k) => k.slice());
+  n.keys = keyViews(n).map((k) => k.slice());
   n.lazyBase = undefined;
   n.lazy = undefined;
   n.sameRows = undefined;
@@ -868,6 +865,7 @@ function replaceRow(
       n.sizes = undefined;
     }
   }
+  n.keys[i] = key;
   n.vals[i] = val;
   n.lazy![i] = -1;
   n.wsum! += weight - n.weights[i]!;
@@ -879,13 +877,13 @@ function replaceRow(
 // computed only when the size without it does not already decide.
 function payloadAtMost(n: PNode, limit: number, cap: Cap, shape: LeafShape): boolean {
   if (n.packed) return n.packed.payloadLen <= limit;
-  const plain = totalWeight(n) + leafOverhead(n.keys.length, shape);
+  const plain = totalWeight(n) + leafOverhead(nodeLen(n), shape);
   if (plain <= limit) return true;
   const sz = n.sizes;
   const sizer = shape.sizer;
-  const count = n.keys.length;
+  const count = nodeLen(n);
   if (!sz && n.lazyBase && sizer && count >= 2) {
-    const prefix = leafPrefixSaving(count, n.keys[0]!, n.keys[count - 1]!);
+    const prefix = leafPrefixSaving(count, keyAt(n, 0), keyAt(n, count - 1));
     const fits = sizer.lazyThreshold(n, plain - prefix, limit);
     if (fits !== undefined) {
       if (leafSizesCheck && fits !== plain - contentSaving(n, cap, shape) <= limit)
@@ -897,7 +895,7 @@ function payloadAtMost(n: PNode, limit: number, cap: Cap, shape: LeafShape): boo
     // A stale range overstates the saving: when even that leaves the leaf above the limit, the
     // columns need no rescan.
     let upper = sizer.saving(sz.facts, count);
-    if (count >= 2) upper += leafPrefixSaving(count, n.keys[0]!, n.keys[count - 1]!);
+    if (count >= 2) upper += leafPrefixSaving(count, keyAt(n, 0), keyAt(n, count - 1));
     if (plain - upper > limit) return false;
   }
   return plain - contentSaving(n, cap, shape) <= limit;
@@ -1017,7 +1015,7 @@ function search(n: PNode, key: Uint8Array): { index: number; found: boolean } {
   let hi = nodeLen(n);
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    const c = compareBytes(keyAt(n, mid), key);
+    const c = compareKeyAt(n, mid, key);
     if (c === 0) return { index: mid, found: true };
     if (c < 0) lo = mid + 1;
     else hi = mid;
@@ -1140,19 +1138,27 @@ export class PMap {
     src: LeafSource | null,
     mask?: boolean[],
   ): Steps<{ row: Row | undefined; nodes: number; rowsReconstructed: number }> {
+    const { leaf, index, nodes } = yield* this.pointSlotSteps(key, src);
+    return {
+      row: leaf ? rowAt(leaf, index, mask) : undefined,
+      nodes,
+      rowsReconstructed: leaf ? 1 : 0,
+    };
+  }
+
+  *pointSlotSteps(
+    key: Uint8Array,
+    src: LeafSource | null,
+  ): Steps<{ leaf: PNode | null; index: number; nodes: number }> {
     let n = this.root;
-    if (n === null) return { row: undefined, nodes: 0, rowsReconstructed: 0 };
+    if (n === null) return { leaf: null, index: -1, nodes: 0 };
     let nodes = 1;
     while (!isLeaf(n)) {
       n = yield* resolveChildSteps(n.children[childSlot(n, key)], src);
       nodes++;
     }
     const { index, found } = search(n, key);
-    return {
-      row: found ? rowAt(n, index, mask) : undefined,
-      nodes,
-      rowsReconstructed: found ? 1 : 0,
-    };
+    return { leaf: found ? n : null, index, nodes };
   }
 
   // insert inserts or overwrites key with val (on-disk record size weight); cap is the page payload
@@ -2270,6 +2276,10 @@ function* nodeInsertSteps(
     // token before exposing an alias; clean and old-generation nodes retain the path-copy fallback.
     if (n.page === 0 && n[mutationOwner] === generation && generation.active) {
       trackWeight(n);
+      if (n.lazy && n.keys.length === 0) {
+        n.keys = new Array<Uint8Array>(n.lazy.length);
+        n.vals = new Array<Row>(n.lazy.length).fill(NO_ROW);
+      }
       if (found) {
         ctx.replaced = true;
         if (n.lazyBase !== undefined) {
@@ -2453,10 +2463,7 @@ function* nodeRemoveSteps(
         const sz = n.sizes;
         // Kept facts follow the row out; frozen ones hold only for the page's rows.
         const exact =
-          sz !== undefined &&
-          sizer !== null &&
-          sz.n === n.keys.length &&
-          sizer.frozen(sz.facts) === 0;
+          sz !== undefined && sizer !== null && sz.n === nodeLen(n) && sizer.frozen(sz.facts) === 0;
         const removed = want || exact ? rowAt(n, index) : undefined;
         if (sz !== undefined) {
           if (exact && sizer!.removeRow(sz.facts, key, removed!, cap, shape.memo ?? null)) sz.n--;
@@ -2465,8 +2472,10 @@ function* nodeRemoveSteps(
         n.lazy!.splice(index, 1);
         rowSetChanged(n, sizer);
         n.wsum! -= n.weights[index]!;
-        n.keys.splice(index, 1);
-        n.vals.splice(index, 1);
+        if (n.keys.length) {
+          n.keys.splice(index, 1);
+          n.vals.splice(index, 1);
+        }
         n.weights.splice(index, 1);
         return { ok: true, node: n, removed };
       }

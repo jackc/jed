@@ -746,6 +746,13 @@ proves the filter, so there is no per-entry predicate evaluation. Check
 cost and cancellation before each nonempty leaf window. A window can
 finish before an overage is observed. Never replay it.
 
+For an exact integer index SUM the interval also proves the filter.
+Charge each hit one logical table descent (table height in pages), one
+`index_fetch`, one `storage_row_read` and one `aggregate_accumulate`.
+Check cost and cancellation before each group of up to 32 hits within
+a leaf. Charge the overlapping index pages after the walk as for COUNT.
+Charge the aggregate row as usual, with no materialized input rows.
+
 A single-table eager gather with no pushed predicate or extremum probe
 charges the index page block, then admits and charges each row as it
 walks the index. It can stop on a limit without buffering the rest of

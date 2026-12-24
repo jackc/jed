@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::leaf_pfor::PforAcc;
+use super::leaf_pfor::{PFOR_MAX_K, PforAcc};
 use super::{
     Cap, ColType, Disp, Unfetched, Value, all_inline_size, fixed_value_width, never_inline,
     plan_dispositions, planning_payload,
@@ -1377,9 +1377,15 @@ impl<'a> LeafScan<'a> {
         let cols = shape.item_cols.len();
         let mut sz = LeafSizes::empty(shape);
         sz.n = hi - lo;
+        // A short tail first seeds both extremes for columns ordered with the key.
+        let tail = if sz.n > 2 * (PFOR_MAX_K + 2) {
+            hi - (PFOR_MAX_K + 2)
+        } else {
+            hi
+        };
         for (j, fc) in shape.for_cols.iter().enumerate() {
             let ty = &shape.col_types[fc.col];
-            for i in lo..hi {
+            for i in (tail..hi).chain(lo..tail) {
                 let v = &row(i)[fc.col];
                 if !matches!(v, Value::Null) {
                     sz.fors[j].add(for_slot(ty, fc.w, v));

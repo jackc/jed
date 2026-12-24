@@ -79,3 +79,19 @@ query I nosort
 SELECT count(*) FROM orders WHERE k = -2 AND k > 1
 ----
 0
+
+# The same exact interval for SUM reads the non-covered payload. One
+# table descent (two pages) and one index fetch add 34 units to COUNT.
+# max_cost: 100
+# max_query_memory_bytes: 512
+# cost: 39
+query I nosort
+SELECT sum(payload) FROM orders WHERE k = -2 AND 0 < v AND v <= 9223372036854775807
+----
+3
+
+# A widened upper or lower endpoint cannot be used to drop the residual.
+query I nosort
+SELECT sum(payload) FROM orders WHERE k > 40000
+----
+NULL

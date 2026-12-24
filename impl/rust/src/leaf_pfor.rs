@@ -341,6 +341,9 @@ impl PforAcc {
         let (mut cok, mut ce, mut cb) = ([false; 4], [0u8; 4], [0u64; 4]);
         for (x, &bw) in WIDTHS.iter().enumerate() {
             let r = if bw == 0 { 0 } else { (1u64 << (8 * bw)) - 1 };
+            if hi[hi.len() - 1] - lo[0] <= r {
+                break; // this and wider offsets fit the span without exceptions
+            }
             if self.np > hi.len() && !lo.is_empty() && hi[0].saturating_sub(lo[lo.len() - 1]) > r {
                 continue; // even the greatest base leaves too many above
             }

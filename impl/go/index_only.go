@@ -3,14 +3,26 @@ package jed
 // Rebuild from WHERE itself. Access predicates may include derived facts.
 // With distinct bare keys, a comparison can supply at most one bound term,
 // so matching the conjunct count proves that there is no residual.
-func (db *engine) exactCountBound(p *selectPlan, rel scopeRel, name string) *indexBoundPlan {
+func (db *engine) exactAggregateBound(p *selectPlan, rel scopeRel, name string) *indexBoundPlan {
 	if !p.isAgg || p.hasWindow || p.distinct || p.distinctOn != 0 || len(p.groupKeys) != 0 || len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 || len(p.aggSpecs) == 0 || p.filter == nil {
 		return nil
 	}
+	var sumColumn *int
 	for _, a := range p.aggSpecs {
-		if a.plan != planCountStar || a.distinct || a.filter != nil || a.order != nil {
+		if a.distinct || a.filter != nil || a.order != nil {
 			return nil
 		}
+		if a.plan == planCountStar {
+			continue
+		}
+		if len(p.aggSpecs) != 1 || a.plan != planSumInt || a.operand == nil || a.operand.kind != reColumn {
+			return nil
+		}
+		c := a.operand.index
+		if !rel.table.Columns[c].Type.IsInteger() {
+			return nil
+		}
+		sumColumn = &c
 	}
 	for _, idx := range rel.table.Indexes {
 		if idx.Name != name || idx.Predicate != nil {
@@ -42,7 +54,7 @@ func (db *engine) exactCountBound(p *selectPlan, rel scopeRel, name string) *ind
 		if terms != len(flattenConjuncts(p.filter)) {
 			return nil
 		}
-		b.countOnly = true
+		b.countOnly, b.sumColumn = sumColumn == nil, sumColumn
 		return b
 	}
 	return nil
@@ -59,22 +71,51 @@ func exactEndpoints(b *indexBoundPlan, env *evalEnv) bool {
 	return true
 }
 
-func (db *engine) execIndexCount(p *selectPlan, ib *indexBoundPlan, env *evalEnv, m *costMeter) (emitter, error) {
+func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *evalEnv, m *costMeter) (emitter, error) {
 	var count int64
 	accumulate := costs.AggregateAccumulate * int64(len(p.aggSpecs))
 	rel := p.rels[0]
-	if b, _, empty := db.buildIndexBound(ib, env.params, env.outer, nil); !empty {
-		store := db.relationSnap(rel.db, rel.tableName).indexStore(ib.nameKey)
-		visit := func(_ *pnode, first, last int) (int, error) {
-			if err := m.Poll(); err != nil {
-				return 0, err
+	sum := acc{plan: planSumInt}
+	if b, prefix, empty := db.buildIndexBound(ib, env.params, env.outer, nil); !empty {
+		snap := db.relationSnap(rel.db, rel.tableName)
+		store, table := snap.indexStore(ib.nameKey), snap.store(rel.tableName)
+		src := table.leafSrc()
+		fetch := int64(table.Height())*costs.PageRead + costs.IndexFetch
+		visit := func(leaf *pnode, first, last int) (int, error) {
+			if ib.countOnly {
+				if err := m.Checkpoint(); err != nil {
+					return 0, err
+				}
+				n := int64(last - first)
+				count += n
+				m.Charge(n * (costs.StorageRowRead + accumulate))
+				return last - first, nil
 			}
-			if err := m.Guard(); err != nil {
-				return 0, err
+			var keys keyChunk
+			for i := first; i < last; i++ {
+				if (i-first)%32 == 0 {
+					if err := m.Checkpoint(); err != nil {
+						return 0, err
+					}
+				}
+				key := indexEntryRowKey(keys.at(leaf, i, first, last, false), prefix, ib.suffix)
+				node, slot, _, err := table.rows.pointSlot(key, src)
+				if err != nil {
+					return 0, err
+				}
+				if slot < 0 {
+					return 0, newError(DataCorrupted, "an index entry references a stored row")
+				}
+				value, err := node.colAt(slot, *ib.sumColumn)
+				if err != nil {
+					return 0, err
+				}
+				if err := sum.fold(value, m); err != nil {
+					return 0, err
+				}
+				count++
+				m.Charge(fetch + costs.StorageRowRead + accumulate)
 			}
-			n := int64(last - first)
-			count += n
-			m.Charge(n * (costs.StorageRowRead + accumulate))
 			return last - first, nil
 		}
 		_, nodes, err := store.rows.foldScanWithLeaf(b, store.leafSrc(), visit, nil)
@@ -88,8 +129,14 @@ func (db *engine) execIndexCount(p *selectPlan, ib *indexBoundPlan, env *evalEnv
 		db.explainActual.recordParent("Filter", m.Accrued-count*accumulate)
 	}
 	row := make(storedRow, len(p.aggSpecs))
-	for i := range row {
-		row[i] = IntValue(count)
+	if ib.countOnly {
+		for i := range row {
+			row[i] = IntValue(count)
+		}
+	} else if sum.seen {
+		row[0] = IntValue(sum.sumInt)
+	} else {
+		row[0] = NullValue()
 	}
 	rows := []storedRow{row}
 	if err := admitAggRows(rows, m); err != nil {

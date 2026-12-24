@@ -171,20 +171,17 @@ func ownKeys(keys [][]byte) [][]byte {
 // lazyCopy returns a dirty copy of leaf n that generation owns, with no row decoded: n is a packed
 // leaf, or a lazy leaf an earlier generation built.
 //
-// The copy's keys are views of the page (or, for a prefixed page, keys built into one blob the copy owns). The
-// copy already holds the page through lazyBase, and a page block is never written again. A split or
-// merge copies the keys out first (materialize, decodedParts), so no separator keeps a page alive.
+// Unmodified keys and values share the same slot map into the immutable page.
+// A split or merge detaches the surviving keys through decodedParts or materialize.
 func lazyCopy(n *pnode, generation *mutationGeneration) *pnode {
 	origin, _ := originOf(n)
 	out := &pnode{owner: generation, origin: origin}
 	if p := n.packed; p != nil {
 		out.lazyBase = p
-		out.keys = p.dirs.keysRange(0, p.n, make([][]byte, 0, p.n))
 		out.lazy = make([]int32, p.n)
 		for i := range out.lazy {
 			out.lazy[i] = int32(i)
 		}
-		out.vals = make([]storedRow, p.n)
 		out.weights, out.wsum = p.recordWeights()
 		out.wsumOK = true
 		out.sameRows = true
@@ -241,7 +238,7 @@ func (n *pnode) materialize() error {
 		return err
 	}
 	n.vals = rows
-	n.keys = ownKeys(n.keys)
+	n.keys = ownKeys(n.keyViews())
 	n.lazyBase, n.lazy = nil, nil
 	n.sameRows, n.patchOK, n.colDirty = false, false, nil
 	n.sizes = nil // buildLeaf measures the rows
@@ -392,7 +389,7 @@ func (n *pnode) replaceRow(i int, key []byte, val storedRow, weight uint32, shap
 			}
 		}
 	}
-	n.vals[i] = val
+	n.keys[i], n.vals[i] = key, val
 	n.lazy[i] = -1
 	n.wsum += int(weight) - int(n.weights[i])
 	n.weights[i] = weight
@@ -507,7 +504,7 @@ func (n *pnode) itemAccOf(shape leafShape, pcap pageCap, j int, scratch []dictIt
 	var acc colAcc
 	byCode := r.codes != nil && shape.itemDict[j] && shape.itemArr[j] == 0
 	if shape.itemDict[j] && !byCode {
-		acc.dict.seen = make(map[string]int, len(n.vals))
+		acc.dict.seen = make(map[string]int, n.rowCount())
 	}
 	var counts [256]int
 	for i, at := range n.lazy {
@@ -584,7 +581,7 @@ func (n *pnode) newLazySizes(shape leafShape, pcap pageCap) *leafSizes {
 // newLeafSizesPacked measures a packed leaf's rows from its page, with no value decoded and no
 // column frozen. It equals newLeafSizes over the decoded rows.
 func newLeafSizesPacked(shape leafShape, pcap pageCap, p *packedLeaf) *leafSizes {
-	view := &pnode{lazyBase: p, lazy: make([]int32, p.n), vals: make([]storedRow, p.n)}
+	view := &pnode{lazyBase: p, lazy: make([]int32, p.n)}
 	for i := range view.lazy {
 		view.lazy[i] = int32(i)
 	}
@@ -612,8 +609,8 @@ func (n *pnode) lazyThreshold(plain, limit int, shape leafShape) (fits, known bo
 	for _, fc := range shape.forCols {
 		plain -= count * fc.w
 	}
-	if plain <= limit {
-		return false, false
+	if plain <= limit || len(shape.itemCols) == 0 {
+		return false, plain > limit
 	}
 	for _, at := range n.lazy {
 		if at < 0 {
@@ -655,7 +652,7 @@ func (n *pnode) lazySaving(pcap pageCap, shape leafShape) int {
 		if err != nil {
 			panic(err)
 		}
-		if want := newLeafSizes(shape, pcap, n.keys, rows, nil, false).saving(shape, false); want != got {
+		if want := newLeafSizes(shape, pcap, n.keyViews(), rows, nil, false).saving(shape, false); want != got {
 			panic(fmt.Sprintf("BUG: a lazy leaf's size facts save %d bytes (%d columns frozen), a fresh measurement %d", got, sz.frozen, want))
 		}
 	}
@@ -907,7 +904,7 @@ func encodeLazyLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, take 
 		return nil, err
 	}
 	// A patched leaf's records are all inline, so encoding it again takes no page and keeps no chain.
-	full, err := encodeLeafPAXMemo(colTypes, keyLen, n.keys, rows, seal, take, ovf, src, nil, false, memo)
+	full, err := encodeLeafPAXMemo(colTypes, keyLen, n.keyViews(), rows, seal, take, ovf, src, nil, false, memo)
 	if err != nil {
 		return nil, err
 	}
@@ -935,11 +932,11 @@ func encodeLazyLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, take 
 // depends only on its values.
 func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chainSource) ([]byte, bool) {
 	p := n.lazyBase
-	if !n.patchOK || (n.sameRows && len(n.vals) != p.n) || !sameLeafShape(p.colTypes, colTypes) || !p.inlineOnly() {
+	if !n.patchOK || (n.sameRows && n.rowCount() != p.n) || !sameLeafShape(p.colTypes, colTypes) || !p.inlineOnly() {
 		return nil, false
 	}
 	l := p.dirs
-	rows := len(n.vals)
+	rows := n.rowCount()
 	k := len(colTypes)
 	const dw = 2
 	if l.dw != dw {
@@ -1019,7 +1016,7 @@ func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chain
 		out = append(make([]byte, 0, len(l.payload)), l.payload[:l.keyStored]...)
 	} else {
 		var err error
-		if out, err = encodeLeafKeys(keyLen, n.keys); err != nil {
+		if out, err = encodeLeafKeys(keyLen, n.keyViews()); err != nil {
 			return nil, false // the full encoder reports it
 		}
 	}

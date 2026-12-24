@@ -1,0 +1,65 @@
+# A packed leaf can retain just its surviving record numbers across deletes.
+# The first subsequent write needs storage for private keys and values.
+# skip: disk — transaction spans records and cannot survive per-record reopen.
+# requires: txn.explicit, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.comparison_order, query.logical_connectives, query.set_returning, query.index_range, query.point_lookup, query.index_mutation, expr.arithmetic, types.i64, maintenance.analyze
+
+statement ok
+CREATE TABLE items (id bigint PRIMARY KEY, k bigint, v bigint)
+
+statement ok
+INSERT INTO items SELECT i, i % 1000, i * 5 FROM generate_series(1,4000) AS i
+
+statement ok
+CREATE INDEX by_k ON items (k)
+
+statement ok
+ANALYZE items
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM items WHERE k = 414
+
+query II nosort
+SELECT id, v FROM items WHERE k = 415 ORDER BY id
+----
+415
+2075
+1415
+7075
+2415
+12075
+3415
+17075
+
+statement ok
+UPDATE items SET v = -11 WHERE id = 415
+
+statement ok
+INSERT INTO items VALUES (1414,415,-22)
+
+query II nosort
+SELECT id, v FROM items WHERE k = 415 ORDER BY id
+----
+415
+-11
+1414
+-22
+1415
+7075
+2415
+12075
+3415
+17075
+
+statement ok
+ROLLBACK
+
+query II nosort
+SELECT id, v FROM items WHERE id >= 1414 AND id <= 1415 ORDER BY id
+----
+1414
+7070
+1415
+7075

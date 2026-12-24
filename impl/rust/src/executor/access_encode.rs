@@ -607,6 +607,7 @@ pub(crate) fn index_entry_row_key<'a>(
 #[derive(Clone)]
 pub(crate) struct IndexBound {
     pub(crate) count_only: bool,
+    pub(crate) sum_column: Option<usize>,
     /// Physical direction for a single MIN/MAX probe, true for reverse.
     pub(crate) endpoint: Option<bool>,
     /// The index store's key — the exact index name.
@@ -627,7 +628,7 @@ pub(crate) enum BoundKey {
 
 // Rebuild from WHERE. Distinct plain keys ensure no conjunct can be
 // counted twice, so equality of the term counts excludes any residual.
-pub(crate) fn exact_count_bound(
+pub(crate) fn exact_aggregate_bound(
     plan: &SelectPlan,
     rel: &ScopeRel,
     name: &str,
@@ -641,12 +642,26 @@ pub(crate) fn exact_count_bound(
         || plan.group_sets.len() != 1
         || !plan.grouping_specs.is_empty()
         || plan.agg_specs.is_empty()
-        || plan.agg_specs.iter().any(|a| {
-            a.plan != AggPlan::CountStar || a.distinct || a.filter.is_some() || a.order.is_some()
-        })
+        || plan
+            .agg_specs
+            .iter()
+            .any(|a| a.distinct || a.filter.is_some() || a.order.is_some())
     {
         return None;
     }
+    let sum_column = match plan.agg_specs.as_slice() {
+        [a] if a.plan == AggPlan::SumInt => {
+            let RExpr::Column(c) = a.operand.as_ref()? else {
+                return None;
+            };
+            if !matches!(rel.table.columns[*c].ty, Type::Scalar(t) if t.is_integer()) {
+                return None;
+            }
+            Some(*c)
+        }
+        specs if specs.iter().all(|a| a.plan == AggPlan::CountStar) => None,
+        _ => return None,
+    };
     let filter = plan.filter.get()?;
     let index = rel
         .table
@@ -668,7 +683,8 @@ pub(crate) fn exact_count_bound(
     if terms != flatten_conjuncts(filter).len() {
         return None;
     }
-    bound.count_only = true;
+    bound.count_only = sum_column.is_none();
+    bound.sum_column = sum_column;
     Some(bound)
 }
 
@@ -779,7 +795,7 @@ pub(crate) fn extremum_bound(
                 eq_cols: vec![],
                 range: None,
                 suffix: vec![KeySlot::for_scalar(*ty, false)?.with_order(order)],
-                count_only:false, endpoint: None,
+                count_only:false, sum_column: None, endpoint: None,
             },
             (Some(f), [first, _]) if matches!(&rel.table.columns[*first].ty, Type::Scalar(t) if t.is_integer()) => {
                 let b = build_index_access_predicate(f, rel, idx, None, catalog)?;
@@ -899,6 +915,7 @@ pub(crate) fn build_index_access_predicate(
     let suffix = index_suffix_slots(rel, &rindex, eq_cols.len(), catalog)?;
     Some(IndexBound {
         count_only: false,
+        sum_column: None,
         endpoint: None,
         name_key: idx.name.to_string(),
         eq_cols,
@@ -961,6 +978,7 @@ pub(crate) fn build_partial_index_full_scan(
     let suffix = index_suffix_slots(rel, &rindex, 0, catalog)?;
     Some(IndexBound {
         count_only: false,
+        sum_column: None,
         endpoint: None,
         name_key: idx.name.to_string(),
         eq_cols: Vec::new(),
@@ -4662,6 +4680,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                 name_key.clone(),
                 ScanBound::Index(IndexBound {
                     count_only: false,
+                    sum_column: None,
                     endpoint: None,
                     name_key,
                     eq_cols: vec![IndexEqCol {

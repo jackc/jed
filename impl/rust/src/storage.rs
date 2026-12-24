@@ -809,6 +809,20 @@ impl TableStore {
         self.get_with_units_inner(key, mask, true)
     }
 
+    /// A fixed-width aggregate input needs only its own slot.
+    pub(crate) fn index_value(&self, key: &[u8], col: usize) -> Result<Value> {
+        let src = make_src(&self.paging, &self.shape);
+        let (slot, _) = self
+            .rows
+            .point_slot(key, src.as_ref().map(|s| s as &dyn LeafSource))?;
+        if let Some((leaf, i)) = slot {
+            return leaf.col_at(i, col);
+        }
+        Err(crate::error::EngineError::data_corrupted(
+            "an index entry references a stored row",
+        ))
+    }
+
     fn get_with_units_inner(
         &self,
         key: &[u8],

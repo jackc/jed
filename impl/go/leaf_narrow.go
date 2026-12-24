@@ -869,12 +869,20 @@ func leafSizesScanned(shape leafShape, rows []storedRow, items [][]dictItem, sca
 	}
 	for j, fc := range shape.forCols {
 		sz.fors[j] = newRunsRange(fc.w)
-		for _, row := range rows[lo:hi] {
-			if v := row[fc.col]; !v.IsNull() {
-				sz.fors[j].add(forSlot(fc, v))
-				sz.forCnt[j]++
-			} else {
-				sz.fors[j].addNull()
+		// Seed both extremes early for columns ordered with the key.
+		// Positional encodings must see the original record order.
+		tail := hi
+		if sz.fors[j].pos == nil && hi-lo > 2*(pforMaxK+2) {
+			tail -= pforMaxK + 2
+		}
+		for _, part := range [2][]storedRow{rows[tail:hi], rows[lo:tail]} {
+			for _, row := range part {
+				if v := row[fc.col]; !v.IsNull() {
+					sz.fors[j].add(forSlot(fc, v))
+					sz.forCnt[j]++
+				} else {
+					sz.fors[j].addNull()
+				}
 			}
 		}
 	}

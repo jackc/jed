@@ -27,6 +27,7 @@ import {
 import {
   decodedLeafCopy,
   decodedRows,
+  colAt,
   isPointBound,
   PMap,
   pmapFromSkeleton,
@@ -476,6 +477,12 @@ export class TableStore {
   // get looks up a row by its exact encoded key. May fault the holding leaf through the buffer pool.
   get(key: Uint8Array): Row | undefined {
     return this.rows.get(key, this.leafSrc());
+  }
+
+  *indexValueSteps(key: Uint8Array, col: number): Steps<Value> {
+    const { leaf, index } = yield* this.rows.pointSlotSteps(key, this.leafSrc());
+    if (!leaf) throw engineError("data_corrupted", "an index entry references a stored row");
+    return colAt(leaf, index, col);
   }
 
   getSteps(key: Uint8Array, mask?: boolean[]): Steps<Row | undefined> {

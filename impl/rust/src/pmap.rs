@@ -100,8 +100,8 @@ pub(crate) mod leaf_lazy {
 pub(crate) struct LazyLeaf {
     /// The packed leaf the rows come from. It pins the page block, which is never written again.
     pub(crate) base: Arc<Node>,
-    /// Parallel to the node's `vals`: `at[i] ≥ 0` says row `i` is still record `at[i]` of `base`
-    /// (and `keys[i]` / `vals[i]` are empty placeholders); `-1` that `keys[i]` / `vals[i]` hold it.
+    /// `at[i] ≥ 0` borrows record `at[i]` of `base`. Parallel key and value vectors
+    /// stay empty until a put, then hold the private records with `at[i] == -1`.
     pub(crate) at: LeafVec<i32>,
     /// The leaf's keys are exactly `base`'s, in order: rows were only replaced, so row `i` is
     /// record `i` of the page or replaces it.
@@ -520,6 +520,9 @@ impl Node {
     /// Logical key count. Packed leaves derive it from their PAX directory and deliberately keep
     /// no per-record key objects in the node.
     pub(crate) fn len(&self) -> usize {
+        if let Some(lz) = &self.lazy {
+            return lz.at.len();
+        }
         self.packed
             .as_ref()
             .map_or(self.keys.len(), PackedLeaf::len)
@@ -682,7 +685,7 @@ impl Node {
     /// its regions' base-plus-offsets, dictionary and packed-array forms. The kept size facts are
     /// used when they cover the leaf's rows; a dirty leaf measured here keeps them.
     fn content_saving(&self, cap: Cap, shape: &LeafShape) -> usize {
-        let n = self.keys.len();
+        let n = self.len();
         if n == 0 {
             return 0;
         }
@@ -723,7 +726,7 @@ impl Node {
     /// the page (frozen columns) and from stored spans, with no value decoded.
     fn lazy_saving(&self, lz: &LazyLeaf, cap: Cap, shape: &LeafShape) -> usize {
         let view = self.lazy_view(lz);
-        let n = self.keys.len();
+        let n = self.len();
         let mut sizes = self.sizes_lock();
         let regions = if sizes.as_ref().is_some_and(|sz| sz.len() == n)
             || self.page.load(Ordering::Relaxed) == 0
@@ -770,7 +773,7 @@ impl Node {
     /// from above instead (leaf-write-cost.md §10).
     fn lazy_threshold(&self, plain: usize, limit: usize, shape: &LeafShape) -> Option<bool> {
         let lz = self.lazy.as_ref()?;
-        let n = self.keys.len();
+        let n = self.len();
         if n < 2 || !shape.content_cols() {
             return None;
         }
@@ -790,7 +793,7 @@ impl Node {
         for fc in &shape.for_cols {
             bytes = bytes.saturating_sub(n * fc.w);
         }
-        if bytes <= limit || lz.at.iter().any(|&at| at < 0) {
+        if bytes <= limit || (!shape.item_cols.is_empty() && lz.at.iter().any(|&at| at < 0)) {
             return None;
         }
         for ic in &shape.item_cols {
@@ -822,7 +825,7 @@ impl Node {
                 }
                 // A stale range overstates the saving: when even that leaves the leaf at or above
                 // the limit, the columns need no rescan.
-                let n = self.keys.len();
+                let n = self.len();
                 let upper = match self.sizes_lock().as_deref_mut() {
                     Some(sz) if sz.stale() && sz.len() == n && n > 0 => Some(
                         sz.saving(shape)
@@ -1056,8 +1059,8 @@ impl Node {
     /// A dirty copy of leaf `node` with no row decoded: `node` is a packed leaf, or a dirty lazy
     /// leaf another holder still shares.
     ///
-    /// The copy of a packed leaf holds no keys or rows of its own: `keys[i]` and `vals[i]` are
-    /// empty placeholders until row `i` is replaced, and every read goes to the page through
+    /// The copy holds no keys or rows of its own until the first put. Untouched records
+    /// continue to read from the page through
     /// [`stored`](Self::stored). A split or merge copies the keys and rows out first
     /// ([`materialize`](Self::materialize), [`decoded_parts`](Self::decoded_parts)).
     fn lazy_copy(node: &Arc<Node>) -> Node {
@@ -1079,8 +1082,6 @@ impl Node {
             let n = p.len();
             let (weights, wsum) = p.record_weights();
             let patch_ok = p.inline_only();
-            out.keys = vec![Vec::new(); n].into();
-            out.vals = vec![Vec::new(); n].into();
             out.weights = weights.into();
             out.wsum = wsum;
             out.lazy = Some(Box::new(LazyLeaf {
@@ -1103,6 +1104,17 @@ impl Node {
         out
     }
 
+    /// Deletes operate on the slot map and weights alone. Allocate the two
+    /// wider vectors only once a private record needs them.
+    fn prepare_lazy_slots(&mut self) {
+        if self.keys.is_empty()
+            && let Some(lz) = &self.lazy
+        {
+            self.keys = vec![Vec::new(); lz.at.len()].into();
+            self.vals = vec![Vec::new(); lz.at.len()].into();
+        }
+    }
+
     /// Decode every row a lazy leaf still reads from its page and copy its keys, making it an
     /// ordinary decoded leaf. Nothing is changed when a row fails to decode.
     fn materialize(&mut self) -> Result<()> {
@@ -1116,6 +1128,7 @@ impl Node {
                 decoded.push((i, base.key_owned(at as usize), base.row(at as usize)?));
             }
         }
+        self.prepare_lazy_slots();
         for (i, key, row) in decoded {
             self.keys[i] = key;
             self.vals[i] = row;
@@ -1139,6 +1152,7 @@ impl Node {
         shape: &LeafShape,
     ) -> Result<Ins> {
         debug_assert!(self.packed.is_none(), "a dirty leaf is not packed");
+        self.prepare_lazy_slots();
         let i = match found {
             Ok(i) => {
                 if self.lazy.is_some() {
@@ -1148,7 +1162,7 @@ impl Node {
                     self.replace_lazy_row(i, key, val, weight, cap, shape);
                 } else {
                     // The facts follow the row: the old one out, the new one in.
-                    let n = self.keys.len();
+                    let n = self.len();
                     let sizes = self.sizes.get_mut().unwrap_or_else(|e| e.into_inner());
                     if let Some(sz) = sizes {
                         // Facts with a dictionary kept as distinct cannot take a row: they are
@@ -1216,7 +1230,7 @@ impl Node {
         // Past its plain capacity the leaf fits only by its content-dependent savings. Keep
         // their facts with the node, so the inserts that follow add one row to them. (A lazy
         // leaf measures itself from its page.)
-        let n = self.keys.len();
+        let n = self.len();
         if self.lazy.is_none() && self.sizes_mut().as_ref().is_none_or(|sz| sz.len() != n) {
             let measured =
                 LeafSizes::measure(shape, cap, n, &|i| &self.keys[i], &|i| &self.vals[i]);
@@ -1338,7 +1352,7 @@ impl Node {
         shape: &LeafShape,
     ) -> Result<()> {
         debug_assert!(self.packed.is_none(), "a dirty leaf is not packed");
-        let n = self.keys.len();
+        let n = self.len();
         if self.lazy.is_some() {
             // Kept facts follow the row out; frozen ones hold only for the page's rows.
             let exact = self
@@ -1361,8 +1375,10 @@ impl Node {
             lz.at.remove(i);
             lz.row_set_changed();
             self.wsum -= self.weights[i] as usize;
-            self.keys.remove(i);
-            self.vals.remove(i);
+            if !self.keys.is_empty() {
+                self.keys.remove(i);
+                self.vals.remove(i);
+            }
             self.weights.remove(i);
             if let Some(out) = out {
                 *out = removed;
@@ -2050,26 +2066,32 @@ impl PMap {
         src: Option<&dyn LeafSource>,
         mask: Option<&[bool]>,
     ) -> Result<(Option<Row>, usize, usize)> {
-        // Hold an owned `Arc` to the current node so a faulted leaf outlives the step that reads it.
-        let mut cur = match &self.root {
-            None => return Ok((None, 0, 0)),
-            Some(root) => root.clone(),
+        let (slot, nodes) = self.point_slot(key, src)?;
+        let Some((leaf, i)) = slot else {
+            return Ok((None, nodes, 0));
         };
-        let mut nodes = 1usize;
+        let row = match mask {
+            None => leaf.row_at(i)?,
+            Some(mask) => leaf.row_at_masked(i, mask)?,
+        };
+        Ok((Some(row), nodes, 1))
+    }
+
+    /// Keep a faulted page alive through the caller's read.
+    pub(crate) fn point_slot(
+        &self,
+        key: &[u8],
+        src: Option<&dyn LeafSource>,
+    ) -> Result<(Option<(Arc<Node>, usize)>, usize)> {
+        let Some(mut cur) = self.root.clone() else {
+            return Ok((None, 0));
+        };
+        let mut nodes = 1;
         while !cur.is_leaf() {
             cur = child(&cur, cur.child_slot(key), src)?;
             nodes += 1;
         }
-        match cur.search(key) {
-            Ok(i) => {
-                let row = match mask {
-                    None => cur.row_at(i)?,
-                    Some(mask) => cur.row_at_masked(i, mask)?,
-                };
-                Ok((Some(row), nodes, 1))
-            }
-            Err(_) => Ok((None, nodes, 0)),
-        }
+        Ok((cur.search(key).ok().map(|i| (cur, i)), nodes))
     }
 
     /// Insert or overwrite `key` with `val` (whose on-disk record size is `weight`); `cap` is the

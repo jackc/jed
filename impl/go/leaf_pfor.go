@@ -250,6 +250,9 @@ func (a *pforAcc) measure() {
 		if bw > 0 {
 			r = uint64(1)<<(8*bw) - 1
 		}
+		if hi[len(hi)-1]-lo[0] <= r {
+			break // this and wider offsets fit the span without exceptions
+		}
 		if a.np > len(hi) && len(lo) > 0 && hi[0] > lo[len(lo)-1] && hi[0]-lo[len(lo)-1] > r {
 			continue // even the greatest base leaves too many above
 		}

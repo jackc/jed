@@ -974,3 +974,38 @@ Use the exact measurement for uncertain comparisons, including deletions
 with new or replaced rows, packed arrays or a dictionary outside the bound.
 The bounds only answer threshold questions. Exact sizing, split and merge
 positions, serialized bytes, page costs and memory admission stay unchanged.
+
+### Borrowing original keys during edits
+
+Keep an untouched record's encoded key with its values on the packed page.
+The existing map from logical slots to original record numbers locates both.
+Search compares the stored prefix and suffix in place. The mutable vectors
+need private keys for inserted and replaced records only. Recover the full
+logical keys for serialization, splits, merges and detaching from the page.
+For a leaf with only deletions, the surviving record numbers and weights
+suffice. Use the length of that map for cardinality, including at commit.
+Allocate parallel key and row vectors on the first insert or replacement.
+A page reference lasts as long as any borrowed record, including in an
+earlier writer generation. Nothing in this representation changes page
+contents, size decisions or the logical storage charges.
+
+The bound of one whole slot array per offset column holds for any row
+values. Only the dictionary bound depends on proving that all surviving
+records came from the original page. Check provenance only for those
+columns, after rejecting inconclusive bounds.
+
+### Exception widths during rebalancing
+
+When measuring a merge or a possible split, stop the exception-width
+search at the first width that covers the whole span. The exception
+layout must be strictly narrower than the ordinary base-plus-offset
+layout. The span only changes when the retained extremes change, which
+already invalidates the cached candidates. Keep the same size and tie
+rules for every remaining width.
+
+For the order-independent offset statistics of a whole candidate leaf or
+split half, visit a short tail first, then the rest from the beginning.
+When the values follow key order, this fills both sets of extremes early
+and most subsequent values fall inside the known range. Count every row
+once. Keep physical order for any positional encoding and for evaluating
+candidate boundaries.

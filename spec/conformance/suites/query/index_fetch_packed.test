@@ -1,5 +1,5 @@
 # Packed point fetches, gaps after edits, and rebalancing (leaf-write-cost.md §10).
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.aggregates, query.where_eq, query.comparison_order, query.order_by, query.logical_connectives, query.index_range, query.index_mutation, query.point_lookup, query.set_returning, maintenance.analyze, expr.arithmetic, expr.text_concat, cast.explicit, types.i64, types.text, resource.cost_limit, resource.query_memory
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.aggregates, query.where_eq, query.comparison_order, query.order_by, query.logical_connectives, query.index_range, query.index_mutation, query.point_lookup, query.set_returning, maintenance.analyze, expr.arithmetic, expr.text_concat, cast.explicit, types.i64, types.i32, expr.between, null.three_valued, types.text, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE account (id bigint PRIMARY KEY, owner_id bigint, balance bigint, note text)
@@ -75,3 +75,43 @@ SELECT count(*), CAST(sum(balance) AS bigint) FROM account WHERE owner_id = 255
 ----
 2
 1000001784
+
+# Fold an unindexed i32 directly from each primary-key hit. Keep the ordinary
+# checked SUM result and the empty/all-NULL cases, with no input buffer.
+statement ok
+CREATE TABLE charges (id bigint PRIMARY KEY, owner_id bigint, amount integer)
+
+statement ok
+INSERT INTO charges SELECT g, g % 100, CAST(g - 2000 AS integer) FROM generate_series(1,4000) AS g
+
+statement ok
+CREATE INDEX charges_owner ON charges (owner_id)
+
+statement ok
+UPDATE charges SET amount = NULL WHERE owner_id = 18
+
+statement ok
+ANALYZE charges
+
+# max_cost: 5000
+# max_query_memory_bytes: 1024
+query I nosort
+SELECT sum(amount) FROM charges WHERE owner_id BETWEEN 17 AND 19
+----
+-2560
+
+query I nosort
+SELECT sum(amount) FROM charges WHERE owner_id = 18
+----
+NULL
+
+query I nosort
+SELECT sum(amount) FROM charges WHERE owner_id = 150
+----
+NULL
+
+# A predicate on amount must still run.
+query I nosort
+SELECT sum(amount) FROM charges WHERE owner_id BETWEEN 17 AND 19 AND amount > 0
+----
+38720

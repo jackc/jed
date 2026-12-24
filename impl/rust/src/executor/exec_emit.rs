@@ -565,24 +565,47 @@ impl Engine {
         let fast = !plan.where_contradiction();
         if fast
             && let [Some(ScanBound::Index(ib))] = plan.phys.rel_bounds.as_slice()
-            && ib.count_only
+            && (ib.count_only || ib.sum_column.is_some())
             && exact_endpoints(ib, params, outer)
         {
             return outline(|| {
                 let rel = &plan.rels[0];
                 let mut count = 0i64;
                 let accumulate = COSTS.aggregate_accumulate * plan.agg_specs.len() as i64;
-                if let Some((bound, _)) = build_index_bound(ib, params, outer, &[]) {
+                let mut sum = Acc::SumInt {
+                    sum: 0,
+                    seen: false,
+                };
+                if let Some((bound, prefix)) = build_index_bound(ib, params, outer, &[]) {
                     let snap = self.relation_snap(rel.db.as_deref(), &rel.table_name);
                     let store = snap.index_store(&ib.name_key);
+                    let table = snap.store(&rel.table_name);
+                    let fetch = table.height() as i64 * COSTS.page_read + COSTS.index_fetch;
+                    let mut key = Vec::new();
                     let nodes = store.overlap_node_count(&bound);
                     store.store_scan(bound, false).fold_prefix(
                         u16::MAX as usize, // A full leaf, including on 32-bit hosts.
-                        &mut |_, range| {
-                            meter.checkpoint()?;
-                            let n = range.len() as i64;
-                            count += n;
-                            meter.charge(n * (COSTS.storage_row_read + accumulate));
+                        &mut |leaf, range| {
+                            if let Some(col) = ib.sum_column {
+                                for (j, i) in range.enumerate() {
+                                    if j % 32 == 0 {
+                                        meter.checkpoint()?;
+                                    }
+                                    let pk = index_entry_row_key(
+                                        leaf.key_into(i, &mut key),
+                                        prefix,
+                                        &ib.suffix,
+                                    );
+                                    sum.fold(table.index_value(pk, col)?, meter)?;
+                                    count += 1;
+                                    meter.charge(fetch + COSTS.storage_row_read + accumulate);
+                                }
+                            } else {
+                                meter.checkpoint()?;
+                                let n = range.len() as i64;
+                                count += n;
+                                meter.charge(n * (COSTS.storage_row_read + accumulate));
+                            }
                             Ok(true)
                         },
                     )?;
@@ -595,7 +618,11 @@ impl Engine {
                     );
                     profile.record_parent("Filter".to_string(), meter.accrued - count * accumulate);
                 }
-                let row = vec![Value::Int(count); plan.agg_specs.len()];
+                let row = if ib.count_only {
+                    vec![Value::Int(count); plan.agg_specs.len()]
+                } else {
+                    vec![sum.finalize(Some(meter))?]
+                };
                 meter.admit_row(&row)?;
                 self.order_aggregate_rows(plan, vec![row], &env, meter)
             });

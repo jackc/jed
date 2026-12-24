@@ -527,8 +527,8 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
 	fast := !plan.whereContradiction()
 	if fast && len(plan.phys.relBounds) == 1 {
-		if b := plan.phys.relBounds[0]; b != nil && b.index != nil && b.index.countOnly && exactEndpoints(b.index, env) {
-			return db.execIndexCount(plan, b.index, env, meter)
+		if b := plan.phys.relBounds[0]; b != nil && b.index != nil && (b.index.countOnly || b.index.sumColumn != nil) && exactEndpoints(b.index, env) {
+			return db.execIndexAggregate(plan, b.index, env, meter)
 		}
 	}
 	if pipe, err := db.openPipeline(plan, env, meter); err != nil || pipe != nil {

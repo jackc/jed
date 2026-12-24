@@ -2013,6 +2013,13 @@ def gen_index_range(seed)
     q(out, "II", "SELECT id, v FROM t WHERE #{pred} ORDER BY id",
       selected.flat_map { |id, v, _w| [id.to_s, v.to_s] })
   end
+  # A bare interval can fold the table value at the point of lookup.
+  # The arithmetic twin must evaluate the residual over the full scan.
+  ["v", "(v + 0)"].each do |key|
+    pred = "#{key} >= #{lo} AND #{key} < #{hi}"
+    q(out, "I", "SELECT sum(w) FROM t WHERE #{pred}",
+      [selected.empty? ? "NULL" : selected.sum { |_id, _v, w| w }.to_s])
+  end
   # A gap in a dense key run must not shift a later hit to its neighbour.
   gap = rng.rand(150..350)
   stmt(out, "DELETE FROM t WHERE id = #{gap}")

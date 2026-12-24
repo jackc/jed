@@ -14460,3 +14460,19 @@ gen = "int_window"
 base = 0
 off_min = 32
 off_max = 96
+
+[[bench]]
+name = "secondary_amount_lookup"
+description = "Sum an unindexed column for one customer on 1M orders"
+dataset = "large"
+kind = "query"
+sql = "SELECT sum(amount) FROM orders WHERE customer_id = $1"
+warmup = 5
+iterations = 39000
+seed = 4202
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 100000

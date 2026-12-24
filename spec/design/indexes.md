@@ -408,6 +408,14 @@ B-tree interval. Both run with statement, lifetime and memory limits enabled.
   a widened interval, an implied predicate, a partial index or a dropped endpoint.
   Sum the lengths of the admitted leaf windows. A miss gives the usual one
   aggregate row containing zero. HAVING, projection and window bounds still run.
+- The same interval proof permits a single plain global SUM of a bare
+  integer column whose aggregate uses the checked i64 accumulator. Fetch
+  just that column by the primary key suffix in index order, folding each
+  value immediately. The value may be absent from the index. Skip NULL,
+  return NULL for no values and preserve overflow, HAVING and projection.
+  This needs no input row buffer. Keep the ordinary lookup estimate.
+  A residual, dropped endpoint or unsupported aggregate retains the
+  ordinary execution path.
 - A read whose touched columns are all available from plain integer index
   slots and the integer PK suffix may reconstruct them directly from the
   entry in index order. Undo DESC on each present body, preserve NULL slots,

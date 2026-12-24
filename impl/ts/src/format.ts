@@ -2628,7 +2628,7 @@ class TableLeafSizer implements LeafSizer {
   // Bound the saving without rebuilding the column facts (leaf-write-cost.md §10).
   lazyThreshold(n: PNode, bytes: number, limit: number): boolean | undefined {
     const base = n.lazyBase!;
-    const count = n.keys.length;
+    const count = nodeLen(n);
     if (n.sameRows) {
       for (const fc of this.forCols) {
         if (!n.colDirty![fc.col]) bytes -= regionSaving(base, fc.col);
@@ -2638,6 +2638,7 @@ class TableLeafSizer implements LeafSizer {
     if (count >= base.n || (this.itemCols.length > 0 && base.n > 256)) return undefined;
     for (const fc of this.forCols) bytes -= count * fc.w;
     if (bytes <= limit) return undefined;
+    if (this.itemCols.length === 0) return false;
     for (const at of n.lazy!) if (at < 0) return undefined;
     for (const ic of this.itemCols) {
       if (ic.arrW !== 0) return undefined;
@@ -2913,7 +2914,10 @@ class TableLeafSizer implements LeafSizer {
     const f = this.newFacts();
     f.group = group;
     const items = sc.items;
-    for (let i = lo; i < hi; i++) this.addFors(f, rows[i]!);
+    // A short tail first seeds both extremes for columns ordered with the key.
+    const tail = hi - lo > 2 * (PFOR_MAX_K + 2) ? hi - (PFOR_MAX_K + 2) : hi;
+    for (let i = tail; i < hi; i++) this.addFors(f, rows[i]!);
+    for (let i = lo; i < tail; i++) this.addFors(f, rows[i]!);
     for (let j = 0; j < this.itemCols.length; j++) {
       const a = f.items[j]!;
       const w = this.itemCols[j]!.arrW;
@@ -4522,13 +4526,23 @@ function encodeLazyLeaf(
   const patch = patchLeaf(n, colTypes, keyLen, seal, src);
   if (patch !== null && !leafPatchCheck) return patch;
   // A patched leaf's records are all inline, so encoding it again takes no page and keeps no chain.
-  const full = encodeLeafPax(colTypes, keyLen, n.keys, decodedRows(n), seal, take, ovf, src, memo);
+  const full = encodeLeafPax(
+    colTypes,
+    keyLen,
+    keyViews(n),
+    decodedRows(n),
+    seal,
+    take,
+    ovf,
+    src,
+    memo,
+  );
   if (patch !== null) {
     let at = 0;
     while (at < patch.length && at < full.length && patch[at] === full[at]) at++;
     if (patch.length !== full.length || at < full.length) {
       throw new Error(
-        `BUG: a patched leaf of ${n.keys.length} records differs from the full encoder's (${patch.length} and ${full.length} bytes) at byte ${at}`,
+        `BUG: a patched leaf of ${nodeLen(n)} records differs from the full encoder's (${patch.length} and ${full.length} bytes) at byte ${at}`,
       );
     }
   }
@@ -4565,7 +4579,7 @@ function patchLeaf(
 ): Uint8Array | null {
   const p = n.lazyBase!;
   const lazy = n.lazy!;
-  const rows = n.vals.length;
+  const rows = nodeLen(n);
   const same = n.sameRows === true;
   if (
     !n.patchOK ||
@@ -4673,7 +4687,7 @@ function patchLeaf(
     head = payload.subarray(0, d.colDir);
   } else {
     try {
-      head = encodeLeafKeys(keyLen, n.keys);
+      head = encodeLeafKeys(keyLen, keyViews(n));
     } catch {
       return null; // the full encoder reports it
     }
@@ -7529,7 +7543,7 @@ function serializeDirty(
     );
   }
   const index = alloc.take();
-  const { bytes, tag } = seal.page(index, pageType, 0, n.keys.length, 0, NO_TAG, payload);
+  const { bytes, tag } = seal.page(index, pageType, 0, nodeLen(n), 0, NO_TAG, payload);
   n.page = index;
   n.tag = seal.codec === null ? undefined : tag;
   pages.push({ index, bytes });

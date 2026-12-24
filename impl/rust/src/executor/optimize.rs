@@ -1409,9 +1409,9 @@ impl Engine {
         for mut candidate in access {
             if !rel.is_attachment()
                 && let Some(ScanBound::Index(b)) = &mut candidate.bound
-                && let Some(count) = exact_count_bound(plan, rel, &b.name_key, self)
+                && let Some(exact) = exact_aggregate_bound(plan, rel, &b.name_key, self)
             {
-                *b = count;
+                *b = exact;
             }
             let (pk_ordered, pk_reverse, index_order) = match &candidate.scan_order {
                 ScanOrderCapability::StorageKey { .. } => {

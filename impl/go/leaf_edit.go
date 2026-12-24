@@ -82,7 +82,7 @@ func (n *pnode) inGap(p int) bool {
 }
 
 // rowCount is the number of rows of a decoded leaf.
-func (n *pnode) rowCount() int { return len(n.vals) - n.gapSize() }
+func (n *pnode) rowCount() int { return n.keyLen() }
 
 // gapMove moves a gap of size slots from at to to. The slots the rows left still hold copies of
 // rows that live on in their new slots, so they keep nothing alive; they are emptied only when empty
