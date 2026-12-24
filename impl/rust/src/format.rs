@@ -887,9 +887,82 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
+// A 128-bit block is a polynomial in reflected bit order. If T advances
+// the CRC by one zero bit, bit i contributes T^(-i) of the low bit.
+// To fold a block forward D bits, multiply its low and high words by
+// T^D(1) and T^(D-64)(1), respectively, without carries. XOR the products
+// into the destination block. Final reduction uses the portable code.
+#[cfg(target_arch = "x86_64")]
+mod crc_fold {
+    use std::arch::x86_64::*;
+
+    const fn advance(bits: usize) -> i64 {
+        let mut v = 1u32;
+        let mut i = 0;
+        while i < bits {
+            v = (v >> 1) ^ (super::CRC32_IEEE_POLYNOMIAL & (v & 1).wrapping_neg());
+            i += 1;
+        }
+        v as i64
+    }
+
+    #[target_feature(enable = "pclmulqdq")]
+    fn load(bytes: &[u8]) -> __m128i {
+        let lo = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let hi = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        _mm_set_epi64x(hi, lo)
+    }
+
+    #[target_feature(enable = "pclmulqdq")]
+    fn fold(a: __m128i, k: __m128i, b: __m128i) -> __m128i {
+        let lo = _mm_clmulepi64_si128::<0x00>(a, k);
+        let hi = _mm_clmulepi64_si128::<0x11>(a, k);
+        _mm_xor_si128(b, _mm_xor_si128(lo, hi))
+    }
+
+    #[target_feature(enable = "pclmulqdq")]
+    pub(super) fn update(crc: u32, data: &[u8]) -> u32 {
+        const STRIDE_LO: i64 = advance(512);
+        const STRIDE_HI: i64 = advance(448);
+        const NEXT_LO: i64 = advance(128);
+        const NEXT_HI: i64 = advance(64);
+
+        let stride = _mm_set_epi64x(STRIDE_HI, STRIDE_LO);
+        let next = _mm_set_epi64x(NEXT_HI, NEXT_LO);
+        let mut blocks = data.chunks_exact(64);
+        let first = blocks.next().unwrap();
+        let mut a = _mm_xor_si128(load(first), _mm_cvtsi32_si128(crc as i32));
+        let mut b = load(&first[16..]);
+        let mut c = load(&first[32..]);
+        let mut d = load(&first[48..]);
+        for block in blocks.by_ref() {
+            a = fold(a, stride, load(block));
+            b = fold(b, stride, load(&block[16..]));
+            c = fold(c, stride, load(&block[32..]));
+            d = fold(d, stride, load(&block[48..]));
+        }
+        let mut last = fold(fold(fold(a, next, b), next, c), next, d);
+        let mut tail = blocks.remainder();
+        while tail.len() >= 16 {
+            last = fold(last, next, load(tail));
+            tail = &tail[16..];
+        }
+        let lo = _mm_cvtsi128_si64(last).to_le_bytes();
+        let hi = _mm_cvtsi128_si64(_mm_srli_si128::<8>(last)).to_le_bytes();
+        let crc = super::crc32_update(super::crc32_update(0, &lo), &hi);
+        super::crc32_update(crc, tail)
+    }
+}
+
 /// Extend a finalized standard CRC-32/IEEE checksum. `crc32_extend(crc32_extend(0, a), b)` equals
 /// the checksum of `a ‖ b`, matching the public composition convention used by Go and Node.
 pub(crate) fn crc32_extend(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 128 && std::is_x86_feature_detected!("pclmulqdq") {
+        // SAFETY: the only extra CPU feature required is checked above.
+        // No pointer operations or alignment requirements (pager.md §2).
+        return !unsafe { crc_fold::update(!crc, data) };
+    }
     !crc32_update(!crc, data)
 }
 
@@ -8118,12 +8191,14 @@ pub(crate) fn decode_leaf_node(
     // inflated row vector.
     let mut shared = block;
     let dirs = parse_pax_leaf(&shared[PAGE_HEADER..], n, &shape)?;
-    // A page read fresh for this fault (not a store's retained block) keeps only its used payload:
-    // the unused tail is freed, the checksum having been verified over the whole page (pager.md §3).
-    // Every directory offset lies below the content end, so nothing moves.
+    // Dense leaves keep the verified block. Shrink sparse private reads
+    // only, charging the resulting capacity in either case (pager.md §3).
+    let used = PAGE_HEADER + dirs.end;
     if let Some(block) = Arc::get_mut(&mut shared) {
-        block.truncate(PAGE_HEADER + dirs.end);
-        block.shrink_to_fit();
+        block.truncate(used);
+        if used <= block.capacity() * 7 / 8 {
+            block.shrink_to_fit();
+        }
     }
     let mut packed = PackedLeaf {
         block: shared,
@@ -12047,20 +12122,21 @@ mod tests {
     }
 
     #[test]
-    fn crc32_slicing_matches_slow_oracle_and_composes() {
-        let mut backing = vec![0u8; 8 + 8192];
+    fn crc32_backends_match_slow_oracle_and_compose() {
+        let mut backing = vec![0u8; 16 + 65536];
         for (i, byte) in backing.iter_mut().enumerate() {
             *byte = ((i * 37 + i / 7 + 11) & 0xFF) as u8;
         }
 
-        let mut lengths: Vec<usize> = (0..=64).collect();
-        lengths.extend([127, 128, 129, 255, 256, 257, 1023, 4096, 8192]);
-        for offset in 0..8 {
+        let mut lengths: Vec<usize> = (0..=257).collect();
+        lengths.extend([1023, 4096, 8192, 65520, 65536]);
+        for offset in 0..16 {
             for &len in &lengths {
                 if offset + len > backing.len() {
                     continue;
                 }
                 let data = &backing[offset..offset + len];
+                assert_eq!(!crc32_update(!0, data), crc32_ieee(data));
                 assert_eq!(
                     crc32_ieee(data),
                     crc32_slow(data),
@@ -12074,6 +12150,30 @@ mod tests {
         for split in 0..=data.len() {
             let checksum = crc32_extend(crc32_extend(0, &data[..split]), &data[split..]);
             assert_eq!(checksum, expected, "split={split}");
+        }
+    }
+
+    #[test]
+    fn private_leaf_retains_dense_allocations_and_trims_sparse_ones() {
+        // Fixed one-byte keys and the single directory offset of a key-only leaf.
+        for n in [10u8, 228] {
+            let mut payload = vec![LEAF_FLAG_FIXED_KEY, 0, 1];
+            payload.extend(0..n);
+            payload.extend_from_slice(&[0, n + 5]);
+            let block = make_page(256, PAGE_LEAF, n.into(), 0, &payload);
+            let capacity = block.capacity();
+            let node = decode_leaf_node(
+                Arc::new(block),
+                PageRef::plain(2),
+                Arc::new(LeafShape::plain(vec![])),
+                std::sync::Weak::new(),
+                Cap::plain(256),
+            )
+            .unwrap();
+            let leaf = node.packed.as_ref().unwrap();
+            assert_eq!(leaf.block.capacity() == capacity, n == 228);
+            assert_eq!(leaf.payload(), payload);
+            assert_eq!(leaf.held, leaf.measure_held());
         }
     }
 

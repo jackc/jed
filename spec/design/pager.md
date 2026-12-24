@@ -66,6 +66,15 @@ keep and costly to recompute:
 
 ## 2. The pager (the block device)
 
+The CRC-32/IEEE check covers the same bytes on every host. Rust can fold long
+spans with carryless multiplication on x86-64. Its only unsafe boundary here
+is dispatch to a function requiring PCLMULQDQ, guarded by runtime CPU detection
+(CLAUDE.md §13). The function uses bounds-checked slices and register operations.
+Short spans, unsupported CPUs and portable builds keep slicing-by-8. Both paths
+compose across arbitrary splits and are checked against the bitwise oracle.
+Go and Node use their standard library CRC implementations. Cache hits, CPU
+features and retained tail size never affect logical page charges.
+
 The pager realizes the storage seam (storage.md §2) for **reads**, which today's whole-image
 load bypasses. It owns the open backing for the life of a `Database` handle and serves single
 pages by index:
@@ -127,11 +136,14 @@ A byte-bounded cache mapping `page_id → decoded page`, with:
   calibrated against the heap with `impl/ts/tests/zz_mem_probe.ts`. The charge is implementation
   machinery like the rest of the pool (next section): it changes which leaves are resident, never
   what a query observes.
-- **A resident leaf holds its used payload, read in place.** The checksum is verified over the whole
-  page; then a page read fresh for the fault keeps only its used payload (`colStart[K]` bytes after
-  the header), so the page's unused tail — 5.7% of the measured database's leaf pages, more on churned
-  data — is freed. A store that hands out its own retained blocks (the in-memory host,
-  `MemoryBlockStore`) is not copied: the pool charges the block, which the store holds anyway. Every
+- **A resident leaf reads its payload in place.** Verify the checksum over the whole
+  page and validate the directories before admitting the leaf. Keep a dense fresh
+  read as the backing buffer. Trim a fresh read when reclaiming the unused tail
+  saves appreciable space (about an eighth of the allocation, allowing for allocator
+  rounding). A store that retains its own blocks keeps sharing them. Charge the
+  actual retained allocation either way. The content end stays `colStart[K]`,
+  independent of backing length. Shared column metadata may be cached for an
+  immutable schema. Page offsets, tags and validation remain per page. Every
   region is read in place: plain slots, a base-plus-offsets column (base plus the offset, one load of
   its width), an elided key column (bytes of the stored key, or the shared prefix), a dictionary, and
   a packed integer array (decoded one value at a time, from a row index of one `u32` per 16 rows built

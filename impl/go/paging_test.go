@@ -9,6 +9,33 @@ import (
 	"testing"
 )
 
+func TestOwnedLeafBacking(t *testing.T) {
+	// Fixed one-byte keys and the single directory offset of a key-only leaf.
+	for _, n := range []int{10, 228} {
+		payload := []byte{leafFlagFixedKey, 0, 1}
+		for i := 0; i < n; i++ {
+			payload = append(payload, byte(i))
+		}
+		payload = append(payload, 0, byte(n+5))
+		block := makePage(256, pageLeaf, uint32(n), 0, payload)
+		node, err := decodeLeafNode(block, plainRef(2), nil, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := node.packed
+		if (&p.dirs.payload[0] == &block[pageHeader]) != (n == 228) {
+			t.Fatalf("unexpected backing for %d keys", n)
+		}
+		want := len(payload)
+		if n == 228 {
+			want = len(block)
+		}
+		if p.held != p.structBytes()+heapAllocSize(want) {
+			t.Fatalf("wrong buffer charge for %d keys", n)
+		}
+	}
+}
+
 // TestDemandPagingScansCorrectlyWithBoundedResidency exercises P6.4b end to end (spec/design/pager.md
 // §1/§4): a file-backed database with many leaf pages, reopened with a tiny buffer-pool budget, still
 // scans and mutates correctly while keeping only a bounded number of leaves resident — the residency

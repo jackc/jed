@@ -266,6 +266,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   directly at exhaustion across all three cores. → [cost.md §6](spec/design/cost.md)
 - [x] **Per-row key metering.** → [cost.md §3](spec/design/cost.md)
   - [ ] _follow-on:_ price the key units in the estimator from analyzed widths ([estimator.md §2](spec/design/estimator.md)).
+- [x] **Leaf faults under a bounded cache.** → [pager.md §2–3](spec/design/pager.md)
 - [x] **Point-lookup, cold-read and INSERT performance.** → [benchmarks.md](spec/design/benchmarks.md), [pager.md](spec/design/pager.md)
   - [x] Share unchanged interior separators and batch adjacent DELETEs across all cores.
     → [leaf-write-cost.md](spec/design/leaf-write-cost.md#sharing-interior-paths-and-removing-runs)

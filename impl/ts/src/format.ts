@@ -9349,13 +9349,46 @@ function paxU16(payload: Uint8Array, cur: Cursor, end: number): number {
   return v;
 }
 
+// Immutable schema facts are shared across faults. A schema change installs
+// a new column array. Never cache page-specific validation or offsets here.
+type LeafColumns = {
+  refs: TypeRef[];
+  widths: (number | null)[];
+  numeric: boolean[];
+};
+const leafColumns = new WeakMap<ColType[], LeafColumns>();
+
+function columnsForLeaf(cols: ColType[]): LeafColumns {
+  let facts = leafColumns.get(cols);
+  if (facts === undefined) {
+    facts = {
+      refs: cols.map((_, idx) => ({ cols, idx })),
+      widths: cols.map(fixedValueWidth),
+      numeric: cols.map(
+        (ty) =>
+          ty.kind === "scalar" &&
+          (ty.fixedDec !== undefined
+            ? ty.fixedDec.width !== 16 && ty.fixedDec.scale >= 0
+            : isInteger(ty.scalar)),
+      ),
+    };
+    leafColumns.set(cols, facts);
+  }
+  return facts;
+}
+
 // parsePaxLeaf decodes a v52 PAX leaf payload's directories (format.md "Leaf node"). Column regions
 // are validated contiguous, in order, and within the payload; a malformed directory, a reserved
 // flags bit or region kind, a kind on a column it does not apply to, a dictionary code out of range,
 // or a region whose extent disagrees with its kind is data_corrupted here, at the page parse — a
 // region rebuilt lazily is still checked now. The page body is zero-padded to the page size, so the
 // authoritative content end is colStart[K], not payload.length.
-function parsePaxLeaf(payload: Uint8Array, n: number, colTypes: ColType[]): PaxDirs {
+function parsePaxLeaf(
+  payload: Uint8Array,
+  n: number,
+  colTypes: ColType[],
+  widths?: (number | null)[],
+): PaxDirs {
   const k = colTypes.length;
   const len = payload.length;
   const cur = { pos: 0 };
@@ -9404,7 +9437,7 @@ function parsePaxLeaf(payload: Uint8Array, n: number, colTypes: ColType[]): PaxD
     if (start > end || end > len)
       throw engineError("data_corrupted", "PAX leaf column region out of range");
     const ty = colTypes[c]!;
-    const width = fixedValueWidth(ty);
+    const width = widths === undefined ? fixedValueWidth(ty) : (widths[c] ?? null);
     if (isElided(ty) && ty.kind === "scalar" && width !== null) {
       // No stored region: the column's slots are rebuilt from the keys on first use. Every key must
       // hold the column's bytes.
@@ -10270,8 +10303,8 @@ function sameValueCodec(a: ColType, b: ColType): boolean {
   }
 }
 
-// own says the caller owns block (a fresh read, not a store's retained buffer): the leaf then keeps a
-// copy of only its used payload, the checksum having been verified over the whole page (pager.md §3).
+// An owned block may be trimmed after verification if a compact copy
+// saves significant space (pager.md §3). Store-owned blocks stay shared.
 export function decodeLeafNode(
   block: Uint8Array,
   page: number,
@@ -10293,11 +10326,12 @@ export function decodeLeafNode(
   // column is touched (§8). Keys and weights are derived from the directories alone (§3): the weight is
   // key.length + Σ_c valueLen(c, i) (the v24 recordSize), exactly what the writer split on — so a
   // resident leaf is ≈ pageSize (§9), never an inflated row vector.
-  const dirs = parsePaxLeaf(pg.payload, n, colTypes);
+  const { refs: tyrefs, widths, numeric: numCol } = columnsForLeaf(colTypes);
+  const dirs = parsePaxLeaf(pg.payload, n, colTypes, widths);
   let payload = pg.payload;
-  if (own && dirs.end < payload.length) {
+  if (own && (PAGE_HEADER + dirs.end) * 8 <= block.buffer.byteLength * 7) {
     // Every directory is a payload offset below the content end, so only the prefix view moves.
-    const used = payload.slice(0, dirs.end);
+    const used = new Uint8Array(payload.subarray(0, dirs.end));
     if (dirs.prefix !== null) {
       const at = dirs.prefix.byteOffset - payload.byteOffset;
       dirs.prefix = used.subarray(at, at + dirs.prefix.length);
@@ -10313,8 +10347,6 @@ export function decodeLeafNode(
   // handles (a per-column TypeRef over the shared colTypes + this database's paging context), so a
   // value the static touched set missed self-resolves at the evaluator's column access — the B4
   // demand-fault backstop (bplus-reshape.md §5).
-  const tyrefs: TypeRef[] = colTypes.map((_, c) => ({ cols: colTypes, idx: c }));
-  const fixed: boolean[] = colTypes.map((ty) => fixedValueWidth(ty) !== null);
   const sp: Span = { buf: payload, start: 0, end: 0 };
   const regions = dirs.regions;
   const col = (i: number, c: number): Value => {
@@ -10345,7 +10377,7 @@ export function decodeLeafNode(
         },
       };
     }
-    if (fixed[c]) {
+    if (widths[c] !== null) {
       // Decoded at once, so the span may be built into the shared scratch.
       paxFixedSpan(payload, dirs, regions[c] as FixedRegion, i, sp, FIXED_SPAN_SCRATCH);
       return readInlineBody(colTypes[c]!, sp.buf, { pos: sp.start }, "construct");
@@ -10369,13 +10401,13 @@ export function decodeLeafNode(
       if (v !== null) return v;
     }
     if (reg.kind === "arr") return paxArrValue(payload, reg, i, ty);
-    if (fixed[c]) {
+    if (widths[c] !== null) {
       paxFixedSpan(payload, dirs, regions[c] as FixedRegion, i, sp, FIXED_SPAN_SCRATCH);
       return readInlineBody(ty, sp.buf, { pos: sp.start }, "construct");
     }
     paxSpan(payload, dirs, c, i, sp);
     const cur = { pos: sp.start };
-    if (!fixed[c]) {
+    if (widths[c] === null) {
       const tag = sp.buf[cur.pos];
       if (tag === TAG_INLINE_BARE && stringPayload(ty)) {
         return valueFromPayload(ty, sp.buf.subarray(sp.start + 1, sp.end));
@@ -10390,13 +10422,6 @@ export function decodeLeafNode(
   // A 16-byte slot or a negative-scale slot is read as a value: its unscaled integer is not the
   // value's coefficient at its own scale as a safe integer.
   // A host column of an integer class reads its lane value here like the integer of its class.
-  const numCol: boolean[] = colTypes.map(
-    (ty) =>
-      ty.kind === "scalar" &&
-      (ty.fixedDec !== undefined
-        ? ty.fixedDec.width !== 16 && ty.fixedDec.scale >= 0
-        : isInteger(ty.scalar)),
-  );
   const numSlot = (i: number, c: number): number => {
     if (!numCol[c]) return Number.NaN;
     const reg = regions[c]!;

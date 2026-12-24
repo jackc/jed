@@ -5,8 +5,27 @@ import { test } from "node:test";
 import type { ColType } from "../src/catalog.ts";
 import { encodeInt, encodeTerminated } from "../src/encoding.ts";
 import { decodeLeafNode, encodeLeafPax, makePage, Sealer } from "../src/format.ts";
-import { LEAF_FLAG_PREFIX } from "../src/leaf_compact.ts";
+import { LEAF_FLAG_FIXED_KEY, LEAF_FLAG_PREFIX } from "../src/leaf_compact.ts";
 import { intValue, nullValue, textValue } from "../src/value.ts";
+
+test("private leaves retain dense buffers and trim sparse buffers", () => {
+  // Fixed one-byte keys and the single directory offset of a key-only leaf.
+  for (const n of [10, 228]) {
+    const payload = Uint8Array.of(
+      LEAF_FLAG_FIXED_KEY,
+      0,
+      1,
+      ...Array.from({ length: n }, (_, i) => i),
+      0,
+      n + 5,
+    );
+    const block = makePage(256, 2, n, 0, payload);
+    const leaf = decodeLeafNode(block, 2, [], null, undefined, true).packed!;
+    assert.equal(leaf.payload.buffer === block.buffer, n === 228);
+    assert.equal(leaf.payloadLen, payload.length);
+    assert.deepEqual(leaf.key(n - 1), Uint8Array.of(n - 1));
+  }
+});
 
 function checkSlots(rows: [bigint, bigint, bigint][], variable: boolean, prefix: number) {
   const cols: ColType[] = [

@@ -6216,13 +6216,13 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 		if start > end || end > len(payload) {
 			return nil, newError(DataCorrupted, "PAX leaf column region out of range")
 		}
+		w, fixed := fixedValueWidth(ty)
 		if elide && ty.keyAt != 0 {
 			// No stored region: rebuild the column's dense slots from the keys (leaf_narrow.go).
 			if start != end {
 				return nil, newError(DataCorrupted, "PAX leaf key column has a stored region")
 			}
 			// The value is read from the key in place (fixedSlot); here every key is checked to hold it.
-			w, _ := fixedValueWidth(ty)
 			at := int(ty.keyAt) - 1
 			kp := len(keyPrefix)
 			if keyLen > 0 {
@@ -6258,7 +6258,7 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 			start = end
 			continue
 		}
-		if w, fixed := fixedValueWidth(ty); fixed && flags == regionFOR && forEligible(ty) {
+		if fixed && flags == regionFOR && forEligible(ty) {
 			// Base plus offsets (leaf_narrow.go): rebuild the dense full-width slots.
 			bm := p
 			p += (n + 7) / 8
@@ -6276,7 +6276,7 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 			start = end
 			continue
 		}
-		if w, fixed := fixedValueWidth(ty); fixed && flags == regionBlocks && leafBlocks > 0 && forEligible(ty) {
+		if fixed && flags == regionBlocks && leafBlocks > 0 && forEligible(ty) {
 			// PROTOTYPE (leaf_blocks.go): base plus offsets in fixed blocks.
 			r, err := parseBlocks(payload, p, end, n, w)
 			if err != nil {
@@ -6287,7 +6287,7 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 			start = end
 			continue
 		}
-		if w, fixed := fixedValueWidth(ty); fixed && flags == regionRuns && leafRuns != leafRunsOff && forEligible(ty) {
+		if fixed && flags == regionRuns && leafRuns != leafRunsOff && forEligible(ty) {
 			// PROTOTYPE (leaf_runs.go): base plus offsets in runs.
 			r, err := parseRuns(payload, p, end, n, w)
 			if err != nil {
@@ -6298,7 +6298,7 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 			start = end
 			continue
 		}
-		if w, fixed := fixedValueWidth(ty); fixed && flags == regionPFOR && forEligible(ty) {
+		if fixed && flags == regionPFOR && forEligible(ty) {
 			// Base plus offsets with exceptions (leaf_pfor.go), read in place.
 			r, err := parsePFOR(payload, p, end, n, w)
 			if err != nil {
@@ -6375,7 +6375,7 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 		if flags != 0 {
 			return nil, newError(DataCorrupted, "PAX leaf region flags has a reserved bit set")
 		}
-		if w, fixed := fixedValueWidth(ty); fixed {
+		if fixed {
 			body := p + (n+7)/8
 			if body > end || body+n*w != end {
 				return nil, newError(DataCorrupted, "PAX leaf fixed region extent mismatch")
@@ -7028,7 +7028,7 @@ func (p *packedLeaf) rowInto(i int, row storedRow) (storedRow, error) {
 // access — the B4 backstop; paging is stamped into every deferred value for that).
 //
 // own says the caller owns block (a fresh read, not a store's retained buffer): the leaf then keeps a
-// copy of only its used payload, the checksum having been verified over the whole page (pager.md §3).
+// compact copy only if trimming the verified block saves a size class (pager.md §3).
 func decodeLeafNode(block []byte, pageID pageRef, colTypes []colType, paging *sharedPaging, own bool) (*pnode, error) {
 	pg, err := parsePage(block)
 	if err != nil {
@@ -7043,7 +7043,7 @@ func decodeLeafNode(block []byte, pageID pageRef, colTypes []colType, paging *sh
 		return nil, err
 	}
 	held := heapAllocSize(cap(block)) // a retained buffer is the store's, and charged whole
-	if own && leaf.end < len(pg.payload) && trimLeaves() {
+	if own && trimLeaves() && heapAllocSize(leaf.end) <= held*7/8 {
 		used := make([]byte, leaf.end)
 		copy(used, pg.payload)
 		leaf.trimTo(used)

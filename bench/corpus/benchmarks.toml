@@ -2230,6 +2230,18 @@ seed = 4220
 expect_rows_per_iter = 1
 
 [[bench]]
+name = "full_scan_minmax_evict"
+description = "MIN/MAX over 1M rows with a 4 MiB Jed cache to exercise leaf faults on every pass"
+dataset = "large"
+kind = "query"
+cache_bytes = 4194304
+sql = "SELECT min(amount), max(amount) FROM orders"
+warmup = 2
+iterations = 14
+seed = 4220
+expect_rows_per_iter = 1
+
+[[bench]]
 name = "full_scan_agg_filter"
 description = "Full-table count + sum over 1M rows with a parameterized integer filter, exercising Go's fused comparison and aggregate fold"
 dataset = "large"

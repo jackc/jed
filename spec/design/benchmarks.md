@@ -1846,6 +1846,12 @@ The remaining allocations include owned public output values and the safe cursor
 weakened for a benchmark. Allocation counts/bytes are diagnostic only and may move with compiler or
 runtime versions.
 
+**Leaf faults.** Compare `full_scan_minmax` with `full_scan_minmax_evict`.
+The second runs the same scan with a 4 MiB Jed page cache, so subsequent
+passes still fault leaves and exercise verification, directory decoding and
+eviction. Both support `--limited`. The current checksum and leaf retention
+paths are described in [pager.md](pager.md).
+
 **Cold page-checksum result (2026-07-15).** P0 kept the format-v29 CRC-32/IEEE byte contract and
 replaced only its implementation machinery: Go uses the runtime-dispatched standard `hash/crc32`,
 Node uses `node:zlib.crc32`, Rust uses safe slicing-by-8, and browser TypeScript retains the same safe

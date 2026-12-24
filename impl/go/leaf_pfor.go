@@ -372,11 +372,11 @@ func encodePFOR(w, n int, vb [][]byte, nulls []bool, p pforPlan) []byte {
 // parsePFOR validates a kind 6 region and returns it as views of the page: payload[p:end] follows
 // the kind byte. Nothing is rebuilt but the bucket mask.
 func parsePFOR(payload []byte, p, end, n, w int) (paxRegion, error) {
-	bad := newError(DataCorrupted, "PAX leaf narrow region with exceptions is malformed")
+	const bad = "PAX leaf narrow region with exceptions is malformed"
 	bm := p
 	p += (n + 7) / 8
 	if p+w+2 > end {
-		return paxRegion{}, bad
+		return paxRegion{}, newError(DataCorrupted, bad)
 	}
 	bitmap := payload[bm:p]
 	base := beUint(payload[p : p+w])
@@ -384,7 +384,7 @@ func parsePFOR(payload []byte, p, end, n, w int) (paxRegion, error) {
 	e := int(payload[p+w+1])
 	p += w + 2
 	if (bw != 0 && bw != 1 && bw != 2 && bw != 4) || bw >= w || e < 1 || e > pforMaxK || p+e*(w+2)+n*bw != end {
-		return paxRegion{}, bad
+		return paxRegion{}, newError(DataCorrupted, bad)
 	}
 	rows := payload[p : p+2*e]
 	bodies := payload[p+2*e : p+e*(w+2)]
@@ -398,11 +398,11 @@ func parsePFOR(payload []byte, p, end, n, w int) (paxRegion, error) {
 	for k := 0; k < e; k++ {
 		i := int(binary.BigEndian.Uint16(rows[2*k:]))
 		if i <= prev || i >= n || bitmap[i/8]&(0x80>>(i%8)) != 0 {
-			return paxRegion{}, bad
+			return paxRegion{}, newError(DataCorrupted, bad)
 		}
 		for _, b := range offs[i*bw : (i+1)*bw] {
 			if b != 0 {
-				return paxRegion{}, bad
+				return paxRegion{}, newError(DataCorrupted, bad)
 			}
 		}
 		prev = i
