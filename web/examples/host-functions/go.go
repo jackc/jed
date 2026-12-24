@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 
 	jed "github.com/jackc/jed/impl/go"
@@ -90,27 +91,35 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	mustExec(db, "CREATE TABLE product (id i32 PRIMARY KEY, name text, price_cents i64)")
-	mustExec(db, "INSERT INTO product VALUES (1, 'Mug', 1250), (2, 'Notebook', 400)")
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
+
+	mustExec(db, "CREATE TABLE issue_service (id i64 PRIMARY KEY REFERENCES issues(id), name text, price_cents i64)")
+	mustExec(db, "INSERT INTO issue_service VALUES (1, 'Review', 1250), (2, 'Audit', 400)")
 
 	// Because discount is IMMUTABLE and carries a component identity, it can back a persisted index.
 	// On reopen, if the environment supplies a different component/version, the index is skipped for
 	// reads (a correct heap scan) and refused for writes — never a silently stale result.
-	mustExec(db, "CREATE INDEX sale_price ON product (discount(price_cents, 10))")
+	mustExec(db, "CREATE INDEX sale_price ON issue_service (discount(price_cents, 10))")
 	// REINDEX keeps the selected discount overload if a closer match is added.
 	mustExec(db, "REINDEX INDEX sale_price")
 
 	// Filter at the indexed 10% discount, then quote a 15% promotion.
 	rows, err := db.Query(ctx,
 		"SELECT shout(name), discount(price_cents, 15) AS sale, with_tax(price_cents) AS total "+
-			"FROM product WHERE discount(price_cents, 10) <= 1200 ORDER BY id")
+			"FROM issue_service WHERE discount(price_cents, 10) <= 1200 ORDER BY id")
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		r := rows.Row()
-		// MUG -> 1063 / 1350, NOTEBOOK -> 340 / 432
+		// REVIEW -> 1063 / 1350, AUDIT -> 340 / 432
 		fmt.Printf("%s -> %s / %s\n", r[0], r[1], r[2])
 	}
 	if err := rows.Err(); err != nil {

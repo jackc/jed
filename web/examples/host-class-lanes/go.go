@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 
@@ -41,17 +42,25 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
+
 	for _, sql := range []string{
-		"CREATE TABLE reading (temp celsius PRIMARY KEY, price money2(8,2), took lapse(1))",
-		"CREATE INDEX reading_price ON reading (price)",
-		"INSERT INTO reading VALUES ('21.5C', '19.994', '1 hour 2.37 seconds'), ('-40', '3', '90 seconds')",
+		"CREATE TABLE issue_conditions (issue_id i64 REFERENCES issues(id), temp celsius PRIMARY KEY, price money2(8,2), took lapse(1))",
+		"CREATE INDEX reading_price ON issue_conditions (price)",
+		"INSERT INTO issue_conditions VALUES (1, '21.5C', '19.994', '1 hour 2.37 seconds'), (2, '-40', '3', '90 seconds')",
 	} {
 		if _, err := db.Exec(ctx, sql); err != nil {
 			log.Fatal(err)
 		}
 	}
 	// A parameter bound as a host value: the float is the class's form.
-	rows, err := db.Query(ctx, "SELECT temp, price, took FROM reading WHERE temp > $1 ORDER BY temp",
+	rows, err := db.Query(ctx, "SELECT temp, price, took FROM issue_conditions WHERE temp > $1 ORDER BY temp",
 		celsius.FloatValue(-50))
 	if err != nil {
 		log.Fatal(err)

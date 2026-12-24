@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 
@@ -62,17 +63,25 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	mustExec(db, "CREATE TABLE line (id i32 PRIMARY KEY, item text, price money, tax money)")
-	mustExec(db, "INSERT INTO line VALUES (1, 'mug', '$12.50', '$1.00'), (2, 'pen', '$1.50', NULL)")
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
 
-	rows, err := db.Query(ctx, "SELECT shout(item), price + tax FROM line ORDER BY id")
+	mustExec(db, "CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price money, tax money)")
+	mustExec(db, "INSERT INTO issue_expense VALUES (1, 'review', '$12.50', '$1.00'), (2, 'scan', '$1.50', NULL)")
+
+	rows, err := db.Query(ctx, "SELECT shout(item), price + tax FROM issue_expense ORDER BY id")
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		r := rows.Row()
-		// MUG $13.50, PEN NULL
+		// REVIEW $13.50, SCAN NULL
 		fmt.Printf("%s %s\n", r[0], r[1])
 	}
 	if err := rows.Err(); err != nil {

@@ -8,6 +8,7 @@ test('all website links and local fragments resolve within the deployment prefix
   baseURL
 }) => {
   const root = new URL(baseURL!);
+  const sitemap = await (await request.get('./sitemap.xml')).text();
   const routes = [
     '/',
     '/tool/',
@@ -20,7 +21,11 @@ test('all website links and local fragments resolve within the deployment prefix
     expect(response.status(), url.href).toBe(200);
     pages.set(url.href, await response.text());
   }
+  // Map iteration includes newly discovered pages. Follow links from indexes
+  // through to individual commands, aliases, clauses and expression examples.
   for (const [source, html] of pages) {
+    if (!source.endsWith('/')) continue;
+    expect(sitemap, source).toContain(new URL(source).pathname + '</loc>');
     for (const match of html.matchAll(/<a\b[^>]*\bhref="([^"]+)"/g)) {
       const target = new URL(match[1]!.replaceAll('&amp;', '&'), source);
       if (target.origin !== root.origin) continue;

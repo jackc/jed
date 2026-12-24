@@ -3,6 +3,7 @@
   import { onMount } from 'svelte';
   import ResultGrid from '$lib/components/ResultGrid.svelte';
   import SqlEditor from '$lib/components/SqlEditor.svelte';
+  import { dashboard, trackerSql } from '$lib/content/tracker.ts';
   import { formatQuery, type OutputFormat } from '$lib/jed/format.ts';
   import type { OpfsFileInfo, RunResult, SchemaResult } from '$lib/jed/protocol.ts';
   import {
@@ -25,18 +26,11 @@
   // worker. OPFS adds persistence to the in-memory tool when the browser supports it.
 
   const DEFAULT_MAX_COST = 50_000_000n;
-  const DEFAULT_SQL = `-- A scratch in-memory database. Create a table, or open / import a .jed file on the left.
-CREATE TABLE note (
-  id   i32 PRIMARY KEY,
-  body text NOT NULL
-);
-INSERT INTO note VALUES (1, 'hello'), (2, 'world');
-SELECT * FROM note ORDER BY id;`;
 
   let db = $state<JedDb | null>(null);
-  let dbLabel = $state('in-memory');
+  let dbLabel = $state('Scratch');
   let isOpfs = $state(false);
-  let sql = $state(DEFAULT_SQL);
+  let sql = $state(dashboard);
   let results = $state<RunResult[]>([]);
   let error = $state<JedError | null>(null);
   let running = $state(false);
@@ -48,7 +42,7 @@ SELECT * FROM note ORDER BY id;`;
   let opfsOk = $state(false);
   let files = $state<OpfsFileInfo[]>([]);
   let newName = $state('');
-  let busy = $state(false);
+  let busy = $state(true);
   let fileMsg = $state<string | null>(null);
 
   const lastQuery = $derived(
@@ -114,7 +108,7 @@ SELECT * FROM note ORDER BY id;`;
   async function useMemory(): Promise<void> {
     await closeCurrent();
     db = await openMemory({ maxCost: BigInt(maxCost || '0') });
-    dbLabel = 'in-memory';
+    dbLabel = 'Scratch';
     isOpfs = false;
     results = [];
     error = null;
@@ -240,15 +234,28 @@ SELECT * FROM note ORDER BY id;`;
   onMount(() => {
     let disposed = false;
     (async () => {
-      opfsOk = await opfsSupported();
-      db = await openMemory({ maxCost: DEFAULT_MAX_COST });
-      if (disposed) {
-        await db.close();
-        return;
+      try {
+        opfsOk = await opfsSupported();
+        if (opfsOk) await refreshFiles();
+        if (disposed) return;
+        // Only the initial scratch database gets sample data. Keep file controls
+        // disabled until startup finishes, and never autorun a reader's edits.
+        const scratch = await openMemory({ maxCost: DEFAULT_MAX_COST });
+        try {
+          await scratch.loadSample(await trackerSql());
+        } finally {
+          if (disposed) await scratch.close();
+          else db = scratch;
+        }
+        if (disposed) return;
+        dbLabel = 'Issue tracker';
+        if (sql === dashboard) await run();
+        else await refreshSchema();
+      } catch (e) {
+        error = e instanceof JedError ? e : new JedError('XX000', String(e));
+      } finally {
+        busy = false;
       }
-      await refreshSchema();
-      if (opfsOk) await refreshFiles();
-      await run();
     })();
     return () => {
       disposed = true;
@@ -268,8 +275,11 @@ SELECT * FROM note ORDER BY id;`;
 <div class="mb-3">
   <h1 class="text-xl font-bold text-jed-ink">Database tool</h1>
   <p class="text-sm text-jed-muted">
-    A real jed database, in your browser. The scratch database is in memory; create, open, import,
-    or export single-file <code>.jed</code> databases stored in your browser's private file system (OPFS).
+    Start with an in-memory copy of the <a
+      class="text-jed-accent underline"
+      href="{base}/docs/sample-database/">issue tracker</a
+    >. Reload to restore the sample. You can also create, open, import or export <code>.jed</code> files
+    in your browser's private file system (OPFS). New files start empty.
   </p>
   <p class="mt-1 text-sm text-jed-muted">
     v0.3.0 opens plaintext format-54 files. Older preview files need to be recreated; exporting
@@ -384,6 +394,7 @@ SELECT * FROM note ORDER BY id;`;
             <input
               type="file"
               accept=".jed"
+              disabled={busy}
               class="hidden"
               onchange={importFile}
               data-testid="import-input"

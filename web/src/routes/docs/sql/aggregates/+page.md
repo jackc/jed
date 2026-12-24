@@ -25,13 +25,16 @@ CREATE AGGREGATE name ( { * | [argname] type [, …] } ) (
 )
 ```
 
+Group the [sample issues](../../sample-database/) by project. `s1` sums the priorities, while
+`s2` starts at 10 and negates the total. The later examples reuse `add8` from this setup.
+
 ```sql
 CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add';
 CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg';
 CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64);
 CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10');
 
-SELECT g, s1(x), s2(x) FROM t GROUP BY g;
+SELECT project_id, s1(priority), s2(priority) FROM issues GROUP BY project_id ORDER BY project_id;
 ```
 
 - `SFUNC` takes the state followed by the arguments and returns the state type (`42883` when there
@@ -90,7 +93,8 @@ transition that returns `NULL` is `22004`.
 CREATE FUNCTION sub8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_sub';
 CREATE AGGREGATE msum(i64) (SFUNC = add8, STYPE = i64, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64);
 
-SELECT msum(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t;
+SELECT id, msum(priority) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM issues ORDER BY id;
 ```
 
 `COMBINEFUNC` names a function over `(STYPE, STYPE)` returning `STYPE` (`42883`, `42804`). It is
@@ -118,7 +122,8 @@ CREATE AGGREGATE name ( [ [argname] type [, …] ] ORDER BY [argname] type [, �
 ```sql
 CREATE AGGREGATE osa_sum(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0');
 
-SELECT g, osa_sum(100) WITHIN GROUP (ORDER BY x DESC) FROM t GROUP BY g;
+SELECT project_id, osa_sum(100) WITHIN GROUP (ORDER BY priority DESC)
+FROM issues GROUP BY project_id ORDER BY project_id;
 ```
 
 - `SFUNC` takes the state and the aggregated arguments. jed calls it for the group's rows **in the
@@ -156,7 +161,8 @@ CREATE AGGREGATE total(i64) (KERNEL = 'int64_sum');
 CREATE AGGREGATE tally(*) (KERNEL = 'star_count');
 CREATE AGGREGATE least_of(anyelement) (KERNEL = 'any_min');
 
-SELECT g, total(x), tally(*), least_of(s) FROM t GROUP BY g;
+SELECT project_id, total(priority), tally(*), least_of(title)
+FROM issues GROUP BY project_id ORDER BY project_id;
 ```
 
 - The kernel is the aggregate's implementation and its facts: a call runs exactly what the

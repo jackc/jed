@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 
 	jed "github.com/jackc/jed/impl/go"
@@ -100,17 +101,25 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
+
 	for _, sql := range []string{
 		"CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
-		"CREATE TABLE notes (id i32 PRIMARY KEY, body text, m mood)",
-		"INSERT INTO notes VALUES (1, 'red apple', 'ok'), (2, 'blue sky', 'happy')",
+		"CREATE TABLE issue_notes (id i64 PRIMARY KEY REFERENCES issues(id), body text, m mood)",
+		"INSERT INTO issue_notes VALUES (1, 'fix login', 'ok'), (2, 'test passed', 'happy')",
 	} {
 		if _, err := db.Exec(ctx, sql); err != nil {
 			log.Fatal(err)
 		}
 	}
 	rows, err := db.Query(ctx,
-		"SELECT type_of(m), tagged(id, body, m, 2.5), has_word(body, 'apple,pear') FROM notes ORDER BY id")
+		"SELECT type_of(m), tagged(id::i32, body, m, 2.5), has_word(body, 'fix,bug') FROM issue_notes ORDER BY id")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -118,8 +127,8 @@ func main() {
 	for rows.Next() {
 		r := rows.Row()
 		fmt.Println(r[0], "|", r[1], "|", r[2])
-		// mood{sad,ok,happy} | 1::i32 red apple::text ok::mood 2.5::decimal | true
-		// mood{sad,ok,happy} | 2::i32 blue sky::text happy::mood 2.5::decimal | false
+		// mood{sad,ok,happy} | 1::i32 fix login::text ok::mood 2.5::decimal | true
+		// mood{sad,ok,happy} | 2::i32 test passed::text happy::mood 2.5::decimal | false
 	}
 	if err := rows.Err(); err != nil {
 		log.Fatal(err)

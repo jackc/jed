@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { base } from '$app/paths';
   import examples from 'virtual:jed-examples';
   import { LANGUAGES } from '$lib/content/languages.ts';
   import { lang } from '$lib/stores/lang.ts';
@@ -32,4 +33,10 @@
       </p>
     {/if}
   </div>
+  <a
+    href="{base}/docs/sample-database/"
+    class="mt-2 inline-block text-sm text-jed-accent hover:underline"
+  >
+    Issue tracker schema and sample data
+  </a>
 </div>

@@ -35,7 +35,7 @@ It has not yet reached a stable release.
 
 jed's standing rule is to **match PostgreSQL unless there's an overriding reason** — but it is not a
 drop-in PostgreSQL clone. It implements a **curated subset** of PostgreSQL's surface (no wire
-protocol, no `pg_catalog`, no extensions, `DO` blocks, or `COPY … TO`/`pg_read_file` escape
+protocol, no `pg_catalog`, no `CREATE EXTENSION`, `DO` blocks, or `COPY … TO`/`pg_read_file` escape
 hatches — that curation is part of what keeps untrusted SQL safe). A few behaviors differ on purpose:
 
 - **No roles, users, or in-database `GRANT`.** Authorization is a per-session capability envelope the
@@ -56,17 +56,19 @@ Each intentional divergence is recorded in the relevant design doc in the
 
 jed implements a broad surface, but notable gaps remain. As representative (not exhaustive) examples:
 
-- A separate `time` type, and renaming an enum label.
+- `time with time zone` (`timetz`) and renaming an enum label.
 - Views and materialized views in or over attached databases.
 - Deferred constraints, custom range types, and multiranges.
-- Ordered `jsonb` primary/index keys and arrays of composites as keys; composite foreign keys.
+- Ordered `jsonb` primary/index keys, arrays of composites as keys, and foreign keys over
+  composite-typed columns. [Multi-column foreign keys](../sql/tables/) are supported.
 - Browser/OPFS disk spill. Native file hosts spill sorts, hash joins, aggregates, and `DISTINCT`;
   browser and in-memory hosts keep that work resident. Resource budgets are guardrails, not a heap cap.
 - A public online-backup API/CLI command, automatic file-format upgrades, replication, and an
   outside audit of the encryption (the project's own review is done).
 
 Temporary and recursive views, keyable composites with keyable fields, enum types, domains,
-blank-padded `char(n)`, typed arrays (`numeric(p,s)[]`, `varchar(n)[]`), `to_char` / `to_timestamp`,
+`time without time zone`, blank-padded `char(n)`, typed arrays (`numeric(p,s)[]`, `varchar(n)[]`),
+`to_char` / `to_timestamp`,
 file compaction, and automatic truncation of trailing free pages **are implemented**. See
 [types](../sql/types/), [views](../sql/views/), [resource limits](../api/resource-limits/), and
 [database maintenance](../api/opening-a-database/#reclaiming-space-compaction).

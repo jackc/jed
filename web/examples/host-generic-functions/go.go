@@ -60,14 +60,17 @@ func main() {
 		}
 	}
 
-	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{Environment: builder.Build()})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer db.Close()
 
 	ctx := context.Background()
-	rows, err := db.Query(ctx, `SELECT last_item(ARRAY['a', 'b']), halve(CAST(9 AS i16)),
+	rows, err := db.Query(ctx, `SELECT last_item(ARRAY(
+		  SELECT person_id FROM assignments WHERE issue_id = 8 ORDER BY person_id
+		)),
+		halve(CAST(9 AS i16)),
 		either(NULL, 2.5), either(CAST(1 AS i32), 2.5),
 		(zero_based(ARRAY[ARRAY[1,2], ARRAY[3,4]]))[1][0]`)
 	if err != nil {
@@ -76,7 +79,7 @@ func main() {
 	defer rows.Close()
 	for rows.Next() {
 		r := rows.Row()
-		fmt.Println(r[0], r[1], r[2], r[3], r[4]) // b 4 2.5 1 3
+		fmt.Println(r[0], r[1], r[2], r[3], r[4]) // 18 4 2.5 1 3
 	}
 	if err := rows.Err(); err != nil {
 		log.Fatal(err)

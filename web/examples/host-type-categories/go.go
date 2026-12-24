@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 
 	jed "github.com/jackc/jed/impl/go"
 )
@@ -44,15 +45,23 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	if _, err := db.Exec(ctx, "CREATE TABLE page (id i32 PRIMARY KEY, slug slug, title text NOT NULL)"); err != nil {
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
 		log.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, "INSERT INTO page VALUES (1, 'getting-started', 'Getting Started'), (2, NULL, 'Drafts')"); err != nil {
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
+
+	if _, err := db.Exec(ctx, "CREATE TABLE project_page (id i64 PRIMARY KEY REFERENCES projects(id), slug slug, title text NOT NULL)"); err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, "INSERT INTO project_page VALUES (1, 'getting-started', 'Getting Started'), (2, NULL, 'Drafts')"); err != nil {
 		log.Fatal(err)
 	}
 	// COALESCE(slug, title) is text: slug is not its category's preferred type and casts implicitly
 	// to text, as varchar does in PostgreSQL. length(slug) reads the slug through the same cast.
-	rows, err := db.Query(ctx, "SELECT COALESCE(slug, title), length(slug) FROM page ORDER BY id")
+	rows, err := db.Query(ctx, "SELECT COALESCE(slug, title), length(slug) FROM project_page ORDER BY id")
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -116,20 +116,23 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
+// import { readFile } from 'node:fs/promises';
+// import { createMemoryDatabase } from 'jed-ts';
 // const db = await createMemoryDatabase({
 //   extensionModule: new URL('./inet-extension.ts', import.meta.url).href
 // });
-// await db.run('CREATE TABLE route (id i32 PRIMARY KEY, net cidr NOT NULL, gateway inet)');
-// await db.run(`INSERT INTO route VALUES
+// await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
+// await db.run('CREATE TABLE team_route (id i64 PRIMARY KEY REFERENCES teams(id), net cidr NOT NULL, gateway inet)');
+// await db.run(`INSERT INTO team_route VALUES
 //   (1, '10.0.0.0/8', '10.0.0.1'),
 //   (2, '10.1.0.0/16', '10.1.0.1'),
 //   (3, '10.1.2.0/24', '10.1.2.1'),
 //   (4, '0.0.0.0/0', '192.168.0.1')`);
 //
 // // inet_ops is the default. Select the equality class explicitly for gateway.
-// await db.run('CREATE INDEX route_net ON route USING gist (net inet_ops)');
-// await db.run('CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)');
-// await db.run('CREATE INDEX route_prefix ON route USING gist (masklen(net))');
+// await db.run('CREATE INDEX route_net ON team_route USING gist (net inet_ops)');
+// await db.run('CREATE INDEX route_gateway ON team_route USING gist (gateway gateway_eq_ops)');
+// await db.run('CREATE INDEX route_prefix ON team_route USING gist (masklen(net))');
 //
 // // A clean report can still list indexes that the host could not check.
 // const report = await db.integrityCheck('main');
@@ -137,22 +140,22 @@ export function configure(builder: EnvironmentBuilder): void {
 //
 // // The -> result is an inet[] so we can take the first matching address.
 // const row = await db.get(
-//   "SELECT host((gateway -> '{::1,NULL,10.1.0.1}'::inet[])[1]) AS peer FROM route WHERE id = 1"
+//   "SELECT host((gateway -> '{::1,NULL,10.1.0.1}'::inet[])[1]) AS peer FROM team_route WHERE id = 1"
 // );
 // console.log(row.peer); // 10.1.0.1
 //
 // // GiST checks the exact distance before returning the nearest gateway.
-// const nearest = await db.all("SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1");
+// const nearest = await db.all("SELECT id FROM team_route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1");
 // console.log(nearest[0].id); // 2n
 //
 // // For a table of destinations, probe route_net once per outer row with
-// // SELECT d.addr, r.net FROM destinations d LEFT JOIN route r ON d.addr <<= r.net
+// // SELECT d.addr, r.net FROM destinations d LEFT JOIN team_route r ON d.addr <<= r.net
 // // The declared commutator lets the index on the right serve this predicate.
 
 // // Longest-prefix match: the routes whose network contains the address, most specific first.
 // // `net >>= $1` is a host operator; the index bounds the scan. A host value reads as its text.
 // const routes = await db.all(
-//   'SELECT net, gateway FROM route WHERE net >>= $1 ORDER BY masklen(net) DESC', '10.1.2.77');
+//   'SELECT net, gateway FROM team_route WHERE net >>= $1 ORDER BY masklen(net) DESC', '10.1.2.77');
 // for (const r of routes) console.log(`${r.net} via ${r.gateway}`);
 // // 10.1.2.0/24 via 10.1.2.1, 10.1.0.0/16 via 10.1.0.1, 10.0.0.0/8 via 10.0.0.1,
 // // 0.0.0.0/0 via 192.168.0.1

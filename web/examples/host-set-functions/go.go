@@ -57,35 +57,27 @@ func main() {
 		}
 	}
 
-	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{Environment: builder.Build()})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer db.Close()
 
 	ctx := context.Background()
-	for _, sql := range []string{
-		"CREATE TABLE notes (id i64 PRIMARY KEY, body text)",
-		"INSERT INTO notes VALUES (1, 'hello set world'), (2, 'two words')",
-	} {
-		if _, err := db.Exec(ctx, sql); err != nil {
-			log.Fatal(err)
-		}
-	}
 
 	// A set function is a FROM item; its arguments may read earlier FROM items (implicitly LATERAL).
-	rows, err := db.Query(ctx, "SELECT n.id, w.pos, w.word FROM notes AS n, words(n.body) AS w ORDER BY n.id, w.pos")
+	rows, err := db.Query(ctx, "SELECT i.id, w.pos, w.word FROM issues AS i, words(i.title) AS w WHERE i.id <= 2 ORDER BY i.id, w.pos")
 	if err != nil {
 		log.Fatal(err)
 	}
 	for rows.Next() {
 		r := rows.Row()
 		fmt.Println(r[0], r[1], r[2])
-		// 1 1 hello
-		// 1 2 set
-		// 1 3 world
-		// 2 1 two
-		// 2 2 words
+		// 1 1 Document
+		// 1 2 dashboard
+		// 1 3 refresh
+		// 2 1 Investigate
+		// 2 2 Unicode, followed by 2 3 search
 	}
 	if err := rows.Err(); err != nil {
 		log.Fatal(err)

@@ -2,7 +2,7 @@ use jed::{
     Database, Environment, HostContext, HostFunction, MemoryOptions, ScalarType, Value, Volatility,
 };
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A host registers its own SCALAR FUNCTIONS over the built-in types on an environment builder,
     // then hands the built Environment to create/open — it is frozen once built and shared by every
     // session of the handle. It is never written to the file (a reopening host brings its own).
@@ -73,23 +73,24 @@ fn main() -> jed::Result<()> {
         .build();
 
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
-    db.execute("CREATE TABLE product (id i32 PRIMARY KEY, name text, price_cents i64)", &[])?;
-    db.execute("INSERT INTO product VALUES (1, 'Mug', 1250), (2, 'Notebook', 400)", &[])?;
+    db.execute("CREATE TABLE issue_service (id i64 PRIMARY KEY REFERENCES issues(id), name text, price_cents i64)", &[])?;
+    db.execute("INSERT INTO issue_service VALUES (1, 'Review', 1250), (2, 'Audit', 400)", &[])?;
 
     // Because discount is IMMUTABLE and carries a component identity, it can back a persisted index.
     // On reopen, if the environment supplies a different component/version, the index is skipped for
     // reads (a correct heap scan) and refused for writes — never a silently stale result.
-    db.execute("CREATE INDEX sale_price ON product (discount(price_cents, 10))", &[])?;
+    db.execute("CREATE INDEX sale_price ON issue_service (discount(price_cents, 10))", &[])?;
     // REINDEX keeps the selected discount overload if a closer match is added.
     db.execute("REINDEX INDEX sale_price", &[])?;
 
     // Filter at the indexed 10% discount, then quote a 15% promotion.
     let sql = "SELECT shout(name), discount(price_cents, 15) AS sale, with_tax(price_cents) AS total \
-               FROM product WHERE discount(price_cents, 10) <= 1200 ORDER BY id";
+               FROM issue_service WHERE discount(price_cents, 10) <= 1200 ORDER BY id";
     for row in db.query(sql, &[])? {
         let row = row?; // a read can fail part-way; each row is a Result
-        // MUG -> 1063 / 1350, NOTEBOOK -> 340 / 432
+        // REVIEW -> 1063 / 1350, AUDIT -> 340 / 432
         println!("{} -> {} / {}", row[0].render(), row[1].render(), row[2].render());
     }
 

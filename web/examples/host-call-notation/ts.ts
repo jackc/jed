@@ -15,7 +15,7 @@ function str(v: Value): string {
 
 export function configure(builder: EnvironmentBuilder): void {
   // label(name text, prefix text DEFAULT 'item', sep text DEFAULT ': ') -> text. A call may omit
-  // the trailing arguments, or pass any of them by name: label('x'), label('x', sep => '/').
+  // the trailing arguments, or pass any of them by name: label(label_name), label(label_name, sep => '/').
   builder.registerFunction({
     name: 'label',
     argTypes: ['text', 'text', 'text'],
@@ -42,12 +42,13 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
-// const db = await createMemoryDatabase({
+// import { openDatabase } from 'jed-ts';
+// const db = await openDatabase('tracker.jed', {
 //   extensionModule: new URL('./call-notation.ts', import.meta.url).href
 // });
-// const r = await db.get(
-//   "SELECT label('x') AS a, label('x', sep => '/') AS b, label(prefix => 'tag', name => 'y') AS c, " +
-//     "csv(1, 2, 3) AS d, csv(VARIADIC ARRAY['a', 'b']) AS e"
-// );
-// console.log(r.a, r.b, r.c, r.d, r.e); // item: x item/x tag: y 1,2,3 a,b
+// const r = await db.get(`SELECT label(label_name) AS a, label(label_name, sep => '/') AS b,
+//   label(prefix => 'tag', name => label_name) AS c, csv(1, 2, 3) AS d,
+//   csv(VARIADIC ARRAY[label_name, 'urgent']) AS e
+//   FROM labels WHERE id = 1`);
+// console.log(r.a, r.b, r.c, r.d, r.e); // item: bug item/bug tag: bug 1,2,3 bug,urgent
 // await db.close();

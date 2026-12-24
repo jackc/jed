@@ -1,14 +1,14 @@
 // Run this file in Node. The database worker loads it again to call configure.
 import { isMainThread } from 'node:worker_threads';
-import { createMemoryDatabase } from 'jed-ts';
+import { openDatabase } from 'jed-ts';
 import { intValue, nullValue, SessionKey, type EnvironmentBuilder } from 'jed-ts/browser/worker';
 
-const tenant = 'com.example/tenant';
+const project = 'com.example/project';
 const days = 'com.example/retention-days';
 
 export function configure(builder: EnvironmentBuilder) {
   for (const [id, name, key] of [
-    [tenant, 'current_tenant_id', new SessionKey<bigint>()],
+    [project, 'current_project_id', new SessionKey<bigint>()],
     [days, 'retention_days', new SessionKey(() => 30n)]
   ] as const) {
     builder.registerSessionBinding(id, key, (data) => {
@@ -31,21 +31,23 @@ export function configure(builder: EnvironmentBuilder) {
 }
 
 if (isMainThread) {
-  const db = await createMemoryDatabase({ extensionModule: import.meta.url });
+  const db = await openDatabase('tracker.jed', { extensionModule: import.meta.url });
   try {
     for (const bindings of [
-      [{ id: tenant, data: 42n }], // first read initializes 30 days
+      [{ id: project, data: 2n }], // first read initializes 30 days
       [
-        { id: tenant, data: 7n },
+        { id: project, data: 7n },
         { id: days, data: 90n } // skips the initializer
       ]
     ]) {
       const s = await db.session({ bindings, timeZone: '+05:00' });
       try {
         const row = await s.get(
-          "SELECT current_tenant_id() AS tenant, retention_days() AS days, timestamptz '2024-01-15 12:00:00+00'::text AS at"
+          `SELECT project_name AS project, retention_days() AS days,
+                  timestamptz '2024-01-15 12:00:00+00'::text AS at
+           FROM projects WHERE id = current_project_id()`
         );
-        console.log(`tenant ${row?.tenant}, keep ${row?.days} days at ${row?.at}`);
+        console.log(`${row?.project}, keep ${row?.days} days at ${row?.at}`);
       } finally {
         await s.close();
       }

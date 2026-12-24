@@ -36,6 +36,9 @@ This happens after a lost connection to the owner (the commits missed meanwhile 
 event), and for attached databases another process owns. Treat an unknown list as "anything may
 have changed".
 
+Use [`tracker.jed` from the opening example](../opening-a-database/). Updating the priority of
+issue 1 tells the hook that the `issues` table changed.
+
 <CodeTabs topic="change-notifications" />
 
 In TypeScript the synchronous core has `db.setCommitHook(fn)` and `db.dataVersion("main")`. The async

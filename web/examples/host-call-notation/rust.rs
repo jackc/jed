@@ -1,9 +1,9 @@
-use jed::{Database, Environment, HostFunction, MemoryOptions, Value, Volatility};
+use jed::{Database, Environment, HostFunction, OpenOptions, Value, Volatility};
 
 fn main() -> jed::Result<()> {
     let env = Environment::builder()
         // label(name text, prefix text DEFAULT 'item', sep text DEFAULT ': ') -> text. A call may
-        // omit the trailing arguments, or pass any of them by name: label('x'), label('x', sep => '/').
+        // omit the trailing arguments, or pass any of them by name: label(label_name), label(label_name, sep => '/').
         .register_function(
             HostFunction::new(
                 "label",
@@ -50,14 +50,17 @@ fn main() -> jed::Result<()> {
         )?
         .build();
 
-    let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    let db = Database::open_with_options("tracker.jed", OpenOptions { environment: env, ..Default::default() })?;
 
     for row in db.query(
-        "SELECT label('x'), label('x', sep => '/'), label(prefix => 'tag', name => 'y'), csv(1, 2, 3), csv(VARIADIC ARRAY['a', 'b'])",
+        "SELECT label(label_name), label(label_name, sep => '/'),
+         label(prefix => 'tag', name => label_name), csv(1, 2, 3),
+         csv(VARIADIC ARRAY[label_name, 'urgent'])
+         FROM labels WHERE id = 1",
         &[],
     )? {
         let row = row?;
-        // item: x item/x tag: y 1,2,3 a,b
+        // item: bug item/bug tag: bug 1,2,3 bug,urgent
         println!(
             "{} {} {} {} {}",
             row[0].render(),

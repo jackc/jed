@@ -10,7 +10,7 @@ fn prefix_differences(prefix: &[u8], query: &[u8]) -> usize {
     prefix.iter().enumerate().filter(|&(i, b)| query.get(i) != Some(b)).count()
 }
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // jed::hostext::inet::register adds PostgreSQL's inet and cidr as HOST TYPES: each is a text
     // input and output registered on the EnvironmentBuilder, plus functions (masklen, network, ...),
     // casts, operator overloads (<< <<= >> >>= &&) and the inet_ops GiST operator class. It uses only
@@ -88,10 +88,11 @@ fn main() -> jed::Result<()> {
     })?.build();
 
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
-    db.execute("CREATE TABLE route (id i32 PRIMARY KEY, net cidr NOT NULL, gateway inet)", &[])?;
+    db.execute("CREATE TABLE team_route (id i64 PRIMARY KEY REFERENCES teams(id), net cidr NOT NULL, gateway inet)", &[])?;
     db.execute(
-        "INSERT INTO route VALUES
+        "INSERT INTO team_route VALUES
             (1, '10.0.0.0/8', '10.0.0.1'),
             (2, '10.1.0.0/16', '10.1.0.1'),
             (3, '10.1.2.0/24', '10.1.2.1'),
@@ -100,32 +101,32 @@ fn main() -> jed::Result<()> {
     )?;
 
     // inet_ops is the default. Select the equality class explicitly for gateway.
-    db.execute("CREATE INDEX route_net ON route USING gist (net inet_ops)", &[])?;
-    db.execute("CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)", &[])?;
-    db.execute("CREATE INDEX route_prefix ON route USING gist (masklen(net))", &[])?;
+    db.execute("CREATE INDEX route_net ON team_route USING gist (net inet_ops)", &[])?;
+    db.execute("CREATE INDEX route_gateway ON team_route USING gist (gateway gateway_eq_ops)", &[])?;
+    db.execute("CREATE INDEX route_prefix ON team_route USING gist (masklen(net))", &[])?;
 
     // A clean report can still list indexes that the host could not check.
     let report = db.integrity_check("main", &Default::default())?;
     assert!(report.ok() && report.skipped.is_empty());
 
     // The -> result is an inet[] so we can take the first matching address.
-    let sql = "SELECT host((gateway -> '{::1,NULL,10.1.0.1}'::inet[])[1]) AS peer FROM route WHERE id = 1";
+    let sql = "SELECT host((gateway -> '{::1,NULL,10.1.0.1}'::inet[])[1]) AS peer FROM team_route WHERE id = 1";
     let peer: Option<String> = db.query_row(sql, (), |row| row.get(0))?;
     assert_eq!(peer.as_deref(), Some("10.1.0.1"));
 
     // GiST checks the exact distance before returning the nearest gateway.
-    let sql = "SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1";
+    let sql = "SELECT id FROM team_route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1";
     let nearest: Option<i32> = db.query_row(sql, (), |row| row.get(0))?;
     assert_eq!(nearest, Some(2));
 
     // For a table of destinations, probe route_net once per outer row with
-    // SELECT d.addr, r.net FROM destinations d LEFT JOIN route r ON d.addr <<= r.net
+    // SELECT d.addr, r.net FROM destinations d LEFT JOIN team_route r ON d.addr <<= r.net
     // The declared commutator lets the index on the right serve this predicate.
 
     // Longest-prefix match: the routes whose network contains the address, most specific first.
     // `net >>= $1` is a host operator; the index bounds the scan. A text parameter goes through the
     // type's input (a Value::host("inet", body) binds directly).
-    let sql = "SELECT net, gateway FROM route WHERE net >>= $1 ORDER BY masklen(net) DESC";
+    let sql = "SELECT net, gateway FROM team_route WHERE net >>= $1 ORDER BY masklen(net) DESC";
     for row in db.query(sql, &[Value::Text("10.1.2.77".to_string())])? {
         let row = row?;
         // 10.1.2.0/24 via 10.1.2.1, 10.1.0.0/16 via 10.1.0.1, 10.0.0.0/8 via 10.0.0.1, 0.0.0.0/0 via 192.168.0.1

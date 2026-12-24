@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 
@@ -69,11 +70,19 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	if _, err := db.Exec(ctx, "CREATE TABLE timer (id i32 PRIMARY KEY, every ticks(60))"); err != nil {
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
+
+	if _, err := db.Exec(ctx, "CREATE TABLE issue_reminder (id i64 PRIMARY KEY REFERENCES issues(id), every ticks(60))"); err != nil {
 		log.Fatal(err)
 	}
 	// A store of text reads it under the column's typmod; a ticks value takes typmod_apply.
-	if _, err := db.Exec(ctx, "INSERT INTO timer VALUES (1, '5'), (2, '125'::ticks)"); err != nil {
+	if _, err := db.Exec(ctx, "INSERT INTO issue_reminder VALUES (1, '5'), (2, '125'::ticks)"); err != nil {
 		log.Fatal(err)
 	}
 	show := func(s *jed.Session, sql string) {
@@ -94,7 +103,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer s.Close()
-	show(s, "SELECT every FROM timer ORDER BY id") // 300s, 120s
+	show(s, "SELECT every FROM issue_reminder ORDER BY id") // 300s, 120s
 
 	// The same prepared literal reads the wall clock in each session time zone.
 	stmt, err := s.Prepare("SELECT '0 local'::stamp")
@@ -112,7 +121,7 @@ func main() {
 		fmt.Println(zone, got) // UTC @0, -02:00 @-7200
 	}
 	// A STABLE input cannot back an index expression (42P17), as timestamptz's cannot.
-	_, err = db.Exec(ctx, "CREATE TABLE ev (id i32 PRIMARY KEY, at stamp, t text)")
+	_, err = db.Exec(ctx, "CREATE TABLE ev (id i64 PRIMARY KEY REFERENCES issues(id), at stamp, t text)")
 	if err != nil {
 		log.Fatal(err)
 	}

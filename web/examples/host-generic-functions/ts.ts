@@ -60,13 +60,15 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
-// const db = await createMemoryDatabase({
+// import { openDatabase } from 'jed-ts';
+// const db = await openDatabase('tracker.jed', {
 //   extensionModule: new URL('./generic-functions.ts', import.meta.url).href
 // });
-// const r = await db.get(
-//   "SELECT last_item(ARRAY['a', 'b']) AS a, halve(CAST(9 AS i16)) AS b, " +
-//     'either(NULL, 2.5) AS c, either(CAST(1 AS i32), 2.5) AS d, ' +
-//     '(zero_based(ARRAY[ARRAY[1,2], ARRAY[3,4]]))[1][0] AS e'
-// );
-// console.log(r.a, r.b, String(r.c), String(r.d), r.e); // b 4n 2.5 1 3n
+// const r = await db.get(`SELECT last_item(ARRAY(
+//     SELECT person_id FROM assignments WHERE issue_id = 8 ORDER BY person_id
+//   )) AS a,
+//   halve(CAST(9 AS i16)) AS b,
+//   either(NULL, 2.5) AS c, either(CAST(1 AS i32), 2.5) AS d,
+//   (zero_based(ARRAY[ARRAY[1,2], ARRAY[3,4]]))[1][0] AS e`);
+// console.log(r.a, r.b, String(r.c), String(r.d), r.e); // 18n 4n 2.5 1 3n
 // await db.close();

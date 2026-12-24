@@ -1,108 +1,82 @@
 <script>
 	import LiveSql from '$lib/components/LiveSql.svelte';
 
-	const seed = `CREATE TABLE city (
-  id     i32 PRIMARY KEY,
-  name   text NOT NULL,
-  region i32 NOT NULL,
-  zone   i32 NOT NULL
-);
-CREATE INDEX city_region ON city (region);
-INSERT INTO city VALUES
-  (1, 'Tokyo',  1, 1),
-  (2, 'Osaka',  1, 1),
-  (3, 'Paris',  2, 3),
-  (4, 'Lyon',   2, 3),
-  (5, 'Kyoto',  1, 1),
-  (6, 'Rome',   3, 6),
-  (7, 'Milan',  3, 7),
-  (8, 'Berlin', 4, 8),
-  (9, 'Bonn',   4, 9),
-  (10, 'Lima',  5, 10);
-CREATE TABLE trip (id i32 PRIMARY KEY, city_id i32 NOT NULL);
-INSERT INTO trip VALUES
-  (1, 3), (2, 1), (3, 3), (4, 4), (5, 5),
-  (6, 6), (7, 7), (8, 8), (9, 9), (10, 10);
-CREATE TABLE region (id i32 PRIMARY KEY, name text NOT NULL);
-INSERT INTO region VALUES
-  (1, 'Kansai'), (2, 'France'), (3, 'Italy'), (4, 'Germany'), (5, 'Peru');`;
-
-	const fullScan = `EXPLAIN SELECT name FROM city ORDER BY name LIMIT 2;`;
-	const pkBound = `EXPLAIN SELECT name FROM city WHERE id = 3;`;
-	const ticketSeed = `CREATE TABLE ticket (id i32 PRIMARY KEY, region i32 NOT NULL);
+	const fullScan = `EXPLAIN SELECT title FROM issues ORDER BY title LIMIT 2;`;
+	const pkBound = `EXPLAIN SELECT title FROM issues WHERE id = 3;`;
+	const ticketSeed = `CREATE TABLE ticket (id i32 PRIMARY KEY, project_id i32 NOT NULL);
 INSERT INTO ticket SELECT g, g % 100 FROM generate_series(1, 2000) AS g;
-CREATE INDEX ticket_region ON ticket (region);`;
-	const indexBound = `EXPLAIN SELECT id FROM ticket WHERE region = 1;`;
-	const indexRange = `EXPLAIN SELECT id FROM ticket WHERE region > 1;`;
-	const pointSet = `EXPLAIN SELECT name FROM city WHERE id IN (1, 3, 5);`;
-	const anyPointSet = `EXPLAIN SELECT name FROM city WHERE id = ANY(ARRAY[1, 3, 5]);`;
-	const stockSeed = `CREATE TABLE stock (
-  store i32,
-  sku   i32,
-  qty   i32 NOT NULL,
-  PRIMARY KEY (store, sku)
+CREATE INDEX ticket_project ON ticket (project_id);`;
+	const indexBound = `EXPLAIN SELECT id FROM ticket WHERE project_id = 1;`;
+	const indexRange = `EXPLAIN SELECT id FROM ticket WHERE project_id > 1;`;
+	const pointSet = `EXPLAIN SELECT title FROM issues WHERE id IN (1, 3, 5);`;
+	const anyPointSet = `EXPLAIN SELECT title FROM issues WHERE id = ANY(ARRAY[1, 3, 5]);`;
+	const metricsSeed = `CREATE TABLE issue_metrics (
+  issue_id i32,
+  day_no   i32,
+  views    i32 NOT NULL,
+  PRIMARY KEY (issue_id, day_no)
 );
-INSERT INTO stock
+INSERT INTO issue_metrics
   SELECT s, k, (s * k) % 50
   FROM generate_series(1, 10) AS s, generate_series(1, 500) AS k;`;
-	const tupleSet = `EXPLAIN SELECT sku, qty FROM stock
-WHERE store = 3 AND sku = ANY(ARRAY[7, 42, 99]);`;
-	const saleSeed = `CREATE TABLE sale (
-  id    i32 PRIMARY KEY,
-  store i32 NOT NULL,
-  sku   i32 NOT NULL
+	const tupleSet = `EXPLAIN SELECT day_no, views FROM issue_metrics
+WHERE issue_id = 3 AND day_no = ANY(ARRAY[7, 42, 99]);`;
+	const historySeed = `CREATE TABLE issue_history (
+  id       i32 PRIMARY KEY,
+  issue_id i32 NOT NULL,
+  day_no   i32 NOT NULL
 );
-INSERT INTO sale
+INSERT INTO issue_history
   SELECT g, (g - 1) % 10 + 1, (g - 1) / 10 + 1
   FROM generate_series(1, 5000) AS g;
-CREATE INDEX sale_store_sku ON sale (store, sku);`;
-	const indexTupleSet = `EXPLAIN SELECT id FROM sale
-WHERE store = 3 AND sku = ANY(ARRAY[7, 42, 99]);`;
-	const indexNestedLoop = `EXPLAIN SELECT c.name
-FROM city c JOIN trip t ON c.id = t.city_id;`;
-	const hashJoin = `EXPLAIN SELECT c.name, t.id
-FROM city c JOIN trip t ON c.zone = t.city_id;`;
-	const leftHashSeed = `CREATE TABLE fare (id integer PRIMARY KEY, cents integer);
-INSERT INTO fare SELECT g, g * 3 FROM generate_series(1, 3000) AS g;`;
-	const leftHash = `EXPLAIN SELECT count(*), count(f.cents)
-FROM generate_series(1, 7500) AS trip(id)
-LEFT JOIN fare f ON f.id = trip.id;`;
-	const nwayJoin = `EXPLAIN SELECT c.name, t.id, r.name
-FROM city c
-JOIN trip t ON c.id = t.city_id
-JOIN region r ON r.id = c.region;`;
-	const pushdown = `EXPLAIN SELECT c.name, t.id
-FROM city c JOIN trip t ON c.zone = t.city_id
-WHERE regexp_like(substr(c.name, 1, 1), '^[lp]$', 'i')
-  AND t.id > 2;`;
-	const contradiction = `EXPLAIN SELECT name FROM city WHERE zone > 5 AND zone < 3;`;
+CREATE INDEX event_by_issue_day ON issue_history (issue_id, day_no);`;
+	const indexTupleSet = `EXPLAIN SELECT id FROM issue_history
+WHERE issue_id = 3 AND day_no = ANY(ARRAY[7, 42, 99]);`;
+	const indexNestedLoop = `EXPLAIN SELECT i.title
+FROM issues i JOIN comments c ON i.id = c.issue_id;`;
+	const hashJoin = `EXPLAIN SELECT i.title, j.id AS related_issue
+FROM issues i JOIN issues j ON i.created = j.created;`;
+	const leftHashSeed = `CREATE TABLE build_time (id integer PRIMARY KEY, seconds integer);
+INSERT INTO build_time SELECT g, g * 3 FROM generate_series(1, 3000) AS g;`;
+	const leftHash = `EXPLAIN SELECT count(*), count(f.seconds)
+FROM generate_series(1, 7500) AS build(id)
+LEFT JOIN build_time f ON f.id = build.id;`;
+	const nwayJoin = `EXPLAIN SELECT i.title, c.id, r.project_name
+FROM issues i
+JOIN comments c ON i.id = c.issue_id
+JOIN projects r ON r.id = i.project_id;`;
+	const pushdown = `EXPLAIN SELECT i.title, c.id
+FROM issues i JOIN comments c ON i.id = c.issue_id
+WHERE regexp_like(substr(i.title, 1, 1), '^[io]$', 'i')
+  AND c.id > 2;`;
+	const contradiction = `EXPLAIN SELECT title FROM issues WHERE priority > 5 AND priority < 3;`;
 	const constantFolding = `EXPLAIN (VERBOSE)
-SELECT name,
+SELECT title,
        timestamptz '2024-03-10 03:30:00-04' -
        timestamptz '2024-03-10 01:30:00-05' AS elapsed,
        2 * 50
-FROM city WHERE id = 1 + 2 AND 1 = 1;`;
-	const derivedPushdown = `EXPLAIN SELECT v.name
-FROM (SELECT id, name, region FROM city) v
+FROM issues WHERE id = 1 + 2 AND 1 = 1;`;
+	const derivedPushdown = `EXPLAIN SELECT v.title
+FROM (SELECT id, title, project_id FROM issues) v
 WHERE v.id = 3;`;
-	const groupedPushdown = `EXPLAIN SELECT g.region, g.cities
-FROM (SELECT region, count(*) AS cities FROM city GROUP BY region) g
-WHERE g.region = 2;`;
-	const windowPushdown = `EXPLAIN SELECT r.name, r.pos
-FROM (SELECT name, region,
-             row_number() OVER (PARTITION BY region ORDER BY name) AS pos
-      FROM city) r
-WHERE r.region = 2;`;
-	const ctePushdown = `EXPLAIN WITH c AS (SELECT id, name, region FROM city)
-SELECT c.name FROM c WHERE c.id = 3;`;
+	const groupedPushdown = `EXPLAIN SELECT g.project_id, g.issue_count
+FROM (SELECT project_id, count(*) AS issue_count FROM issues GROUP BY project_id) g
+WHERE g.project_id = 2;`;
+	const windowPushdown = `EXPLAIN SELECT r.title, r.pos
+FROM (SELECT title, project_id,
+             row_number() OVER (PARTITION BY project_id ORDER BY title) AS pos
+      FROM issues) r
+WHERE r.project_id = 2;`;
+	const ctePushdown = `EXPLAIN WITH c AS (SELECT id, title, project_id FROM issues)
+SELECT c.title FROM c WHERE c.id = 3;`;
 	const setopPushdown = `EXPLAIN SELECT x.id
-FROM (SELECT id FROM city UNION SELECT city_id FROM trip) x
+FROM (SELECT id FROM issues UNION SELECT issue_id FROM comments) x
 WHERE x.id = 3;`;
-	const onPushdown = `EXPLAIN SELECT c.name, t.id
-FROM city c LEFT JOIN trip t ON c.id = t.city_id AND t.id > 5;`;
-	const aggregate = `EXPLAIN SELECT region, count(*)
-FROM city GROUP BY region;`;
-	const analyze = `EXPLAIN ANALYZE SELECT name FROM city WHERE id = 3;`;
+	const onPushdown = `EXPLAIN SELECT i.title, c.id
+FROM issues i LEFT JOIN comments c ON i.id = c.issue_id AND c.id > 5;`;
+	const aggregate = `EXPLAIN SELECT project_id, count(*)
+FROM issues GROUP BY project_id;`;
+	const analyze = `EXPLAIN ANALYZE SELECT title FROM issues WHERE id = 3;`;
 </script>
 
 <svelte:head>
@@ -129,8 +103,8 @@ served by scan order, a bounded top-k heap, or a full sort. It renders the plan 
 The parenthesized option form controls additional detail and columns:
 
 ```sql
-EXPLAIN (VERBOSE, COSTS OFF, LANE ON) SELECT name FROM city WHERE id = 3;
-EXPLAIN (ANALYZE TRUE, COSTS FALSE) SELECT name FROM city WHERE id = 3;
+EXPLAIN (VERBOSE, COSTS OFF, LANE ON) SELECT title FROM issues WHERE id = 3;
+EXPLAIN (ANALYZE TRUE, COSTS FALSE) SELECT title FROM issues WHERE id = 3;
 ```
 
 `VERBOSE` replaces compact predicate counts with canonical resolved expressions and appends the
@@ -162,7 +136,7 @@ adds `top-k=K` to the Sort: jed retains only `K = OFFSET + LIMIT` rows while pre
 stable full-sort result. `touched=` reports how many stored columns the statement actually references;
 UPDATE/DELETE include filter and assignment sources plus the storage-reading side of `RETURNING`.
 
-<LiveSql demo="fullScan" seed={seed} query={fullScan} rows={8} />
+<LiveSql demo="fullScan" query={fullScan} rows={8} />
 
 ## A primary-key lookup
 
@@ -174,19 +148,19 @@ tuple when every member has an equality, or scans a leading equality prefix with
 on the next member; a predicate on only a non-leading member remains a full scan. `IN` lists and
 `= ANY(array)` on the members are covered under *OR / IN key intervals* below.
 
-<LiveSql demo="pkBound" seed={seed} query={pkBound} rows={8} />
+<LiveSql demo="pkBound" query={pkBound} rows={8} />
 
 ## A secondary-index bound
 
 An applicable predicate on an indexed non-key column contributes an index candidate. When its
 estimate wins, EXPLAIN shows `Index bound: using <index>`. Every row the index admits then needs its
 own lookup in the table, which costs far more than reading the next row of a scan, so an index pays
-off only when it admits a small share of a table that is not tiny. On this 2,000-row table an
-**equality** (`region = 1`) is selective enough to seek the matching entries:
+off for a selective lookup on a sufficiently large table. This example generates 2,000 tickets.
+An **equality** (`project_id = 1`) is selective enough to seek the matching entries:
 
 <LiveSql demo="indexBound" seed={ticketSeed} query={indexBound} rows={8} />
 
-A **range** on an indexed column (`region > 1`, `<`, `<=`, `>=`, `BETWEEN`) is also a candidate. Without
+A **range** on an indexed column (`project_id > 1`, `<`, `<=`, `>=`, `BETWEEN`) is also a candidate. Without
 [statistics](../statistics/), a one-sided range is assumed to admit a third of the table, and a
 third of the rows fetched one by one costs more than reading the table once, so this example chooses
 the full scan:
@@ -209,7 +183,7 @@ canonical interval set, not a full scan. jed encodes runtime values, clips a co-
 and merges duplicates/overlaps before scanning each disjoint interval once. The same applies to an
 indexed non-key column (`Index interval set: using <index>`).
 
-<LiveSql demo="pointSet" seed={seed} query={pointSet} rows={8} />
+<LiveSql demo="pointSet" query={pointSet} rows={8} />
 
 `key = ANY(array)` is the array spelling of the same list, and it takes the same path: each element
 of the array becomes one point in the interval set. That is what makes a bound list — `WHERE id =
@@ -224,31 +198,31 @@ so a bound list is planned with the values each execution binds. An uncorrelated
 or `id = ANY(SELECT …)` works the same way: the subquery runs once before the scan, and its rows are
 the list.
 
-<LiveSql demo="anyPointSet" seed={seed} query={anyPointSet} rows={8} />
+<LiveSql demo="anyPointSet" query={anyPointSet} rows={8} />
 
-On a **composite** primary key, each member of the key can take one of these lists. `store = 3 AND
-sku = ANY(...)` looks up each `(store, sku)` pair instead of reading all of store 3's rows, and
-`store IN (1, 2) AND sku IN (7, 9)` looks up all four pairs. The detail names the key members the
+On a **composite** primary key, each member of the key can take one of these lists. `issue_id = 3 AND
+day_no = ANY(...)` looks up each `(issue_id, day_no)` pair instead of reading all of issue 3's rows, and
+`issue_id IN (1, 2) AND day_no IN (7, 9)` looks up all four pairs. The detail names the key members the
 set covers, in key order. Members are used in key order while each has an equality or a list of
-values, and the first member with a range (`sku > 40`) is the last one used. With no condition on a
-later member, the set scans each listed prefix, so `store IN (1, 2)` reads both stores' rows. To keep
+values, and the first member with a range (`day_no > 40`) is the last one used. With no condition on a
+later member, the set scans each listed prefix, so `issue_id IN (1, 2)` reads both issues' rows. To keep
 the work bounded, a list is used only while the number of combinations stays at or below 65,536.
 
-<LiveSql demo="tupleSet" seed={stockSeed} query={tupleSet} rows={8} />
+<LiveSql demo="tupleSet" seed={metricsSeed} query={tupleSet} rows={8} />
 
 A multi-column secondary index takes the same lists over its columns in index order. With an index on
-`(store, sku)`, the same `WHERE` looks up each `(store, sku)` pair in the index and fetches only those
+`(issue_id, day_no)`, the same `WHERE` looks up each `(issue_id, day_no)` pair in the index and fetches only those
 rows. The detail lists the index columns the set covers after the index name. To find each entry's
 row, jed steps over every index column from the first non-leading column with a list or range onward,
 which works for every scalar type, including `text` of any collation; an array, range, or composite
 column there leaves only the plain index bound.
 
-<LiveSql demo="indexTupleSet" seed={saleSeed} query={indexTupleSet} rows={8} />
+<LiveSql demo="indexTupleSet" seed={historySeed} query={indexTupleSet} rows={8} />
 
 ## An index-nested-loop join
 
 When a join's inner relation is matched on **its own primary key or index** against a column of the
-outer relation (`c.id = t.city_id`), jed opens that bound **per outer row** instead of re-scanning the
+outer relation (`i.id = c.issue_id`), jed opens that bound **per outer row** instead of re-scanning the
 whole inner table — an `Index-nested-loop … bound` on the inner `Scan`. Alongside primary-key and
 ordered B-tree comparisons, GIN array predicates (`@>`, `&&`, array `=`, scalar `= ANY`) and GiST
 range/scalar predicates (`&&`, `@>`, `=`) can use a bare earlier-sibling column.
@@ -256,16 +230,15 @@ A host GiST class can do this with a listed operator or registered function pred
 For example, `s.addr <<= r.net` can probe an index on `r.net` for each address via
 the operator's declared commutator. EXPLAIN names these
 `Index-nested-loop GIN bound` and `Index-nested-loop GiST bound`. A key list can come from the outer
-row too: `o.id = ANY(l.ids)` looks up each element of the outer row's array, and `b.store =
-s.store AND b.sku IN (7, 9)` looks up each `(store, sku)` pair for the outer row's store — an
+row too: `o.id = ANY(l.ids)` looks up each element of the outer row's array, and `b.issue_id =
+s.issue_id AND b.day_no IN (7, 9)` looks up each `(issue_id, day_no)` pair for the outer row's issue — an
 `Index-nested-loop PK interval set` or `Index interval set`. The plan stays a `Nested Loop`; the
 inner child makes the per-outer access method visible.
 
-The indexed relation need not appear second in SQL. This example deliberately writes `city` first;
-the planner chooses `trip` as the physical outer and `city` as the bounded inner, while projection
-still uses the resolved source columns normally.
+Here the query lists `issues` first. The planner can start with `comments` and look up the
+corresponding issue by its primary key.
 
-<LiveSql demo="indexNestedLoop" seed={seed} query={indexNestedLoop} rows={8} />
+<LiveSql demo="indexNestedLoop" query={indexNestedLoop} rows={8} />
 
 ## A hash join
 
@@ -274,18 +247,17 @@ orientation with its nested-loop and INL alternatives. The selected physical inn
 build and the accumulated left prefix is the probe. Bare same-type `ON` column equalities become hash keys;
 multiple keys follow source order. NULL keys never match, and the complete `ON` predicate is still
 checked on candidates. `keys=N` makes the choice visible. `LEFT` joins retain their authored order,
-and a `CROSS JOIN ... WHERE a = b` is not rewritten into hash form. The build table is currently
-in-memory; grace-hash spill is a later storage slice.
+and a `CROSS JOIN ... WHERE a = b` is not rewritten into hash form. The query below pairs issues opened on the same day.
 
-<LiveSql demo="hashJoin" seed={seed} query={hashJoin} rows={8} />
+<LiveSql demo="hashJoin" query={hashJoin} rows={8} />
 
 For a `LEFT JOIN`, jed keeps the written order and compares repeated index probes with
 reading the right side once. The same choice applies when a derived table, `VALUES`, a
 set-returning function, a CTE or a set operation drives the join. When the hash keys
 cover the entire primary key, each probe can find at most one row.
 
-Here 7,500 trip IDs probe 3,000 fares. The hash join keeps all 7,500 trips, including
-the 4,500 with no fare. Try lowering the end of the series to 10 to see the index probes.
+Here 7,500 generated build IDs probe 3,000 timings. The hash join keeps all 7,500 builds,
+including the 4,500 with no timing. Try lowering the end of the series to 10 to see the index probes.
 
 <LiveSql demo="leftHash" seed={leftHashSeed} query={leftHash} rows={8} />
 
@@ -298,7 +270,7 @@ its original right-side owner and every referenced relation are present. With an
 materializes the selected left subtree and streams only the final join step, so its estimates never
 discount work the executor still performs.
 
-<LiveSql demo="nwayJoin" seed={seed} query={nwayJoin} rows={11} />
+<LiveSql demo="nwayJoin" query={nwayJoin} rows={11} />
 
 ## Pushed filters and contradictions
 
@@ -316,20 +288,20 @@ both sides (it disappears when nothing is left). Conditions on the NULL-extended
 stay above the join, where they see the NULL-extended rows.
 
 Here the planner can check the length passed to `substr`, the `regexp_like` flags and the
-pattern before reading any rows. The city scan keeps names starting with L or P. Try a negative
+pattern before reading any rows. The scan of `issues` keeps titles starting with I or O. Try a negative
 length or the unsupported global flag `g` and the condition stays above the join. For
 `SIMILAR TO … ESCAPE`, jed checks both the escape and the translated pattern. Bound patterns and
 escapes can qualify too. Case-insensitive regexes need a pattern and flags known at resolution.
 
-<LiveSql demo="pushdown" seed={seed} query={pushdown} rows={8} />
+<LiveSql demo="pushdown" query={pushdown} rows={8} />
 
-If the `WHERE`'s literals rule out every row — `zone > 5 AND zone < 3`, `x = 1 AND x = 2`,
+If the `WHERE`'s literals rule out every row — `priority > 5 AND priority < 3`, `x = 1 AND x = 2`,
 `WHERE false` — the statement reads no table at all. The plan keeps its shape, the `Filter` detail
 ends in `contradiction`, and every scan estimates (and costs) zero. An ungrouped aggregate still returns
 its one row. `UPDATE` and `DELETE` get the same check: a contradictory mutation reads no row, evaluates
 none of its `SET` or `RETURNING` expressions, and changes nothing.
 
-<LiveSql demo="contradiction" seed={seed} query={contradiction} rows={4} />
+<LiveSql demo="contradiction" query={contradiction} rows={4} />
 
 An expression built only from literals is computed once, while the query is planned, and replaced by
 its value: arithmetic, comparisons, casts, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `CASE`, `COALESCE`,
@@ -350,10 +322,10 @@ clocks show two hours of difference, but the UTC offsets differ by an hour. Look
 in the output list. Shifting an instant by a calendar day still runs at execution because the
 session time zone can affect the result.
 
-<LiveSql demo="constantFolding" seed={seed} query={constantFolding} rows={4} />
+<LiveSql demo="constantFolding" query={constantFolding} rows={4} />
 
 A **bound parameter** counts as a literal here and in every estimate: each execution is planned with
-its values (its *custom plan* — see [prepared statements](../../api/queries/)), so `zone > $1 AND zone
+its values (its *custom plan* — see [prepared statements](../../api/queries/)), so `priority > $1 AND priority
 < $2` bound to 5 and 3 reads no table either. Run `EXPLAIN` from your host with the values to see the
 plan they get; a `$N` still prints as `$N`. Without values, `EXPLAIN` plans the parameters as unknown.
 
@@ -364,58 +336,58 @@ The [host examples](../../api/queries/) show how to preview a parameterized `INS
 
 A condition on a subquery in `FROM` moves **into** the subquery when it only compares the subquery's
 plain output columns and the subquery has no `LIMIT` or `OFFSET`. The subquery is then planned as if
-you had written the condition inside it — here it becomes a primary-key lookup on `city` rather than a
+you had written the condition inside it — here it becomes a primary-key lookup on `issues` rather than a
 filter over every row the subquery returns. (A subquery that doesn't qualify, a materialized `WITH`
 query, or a set-returning function in a join still gets the condition applied to its rows before the
 join, shown as `filter:conjuncts=N` on its node.)
 
-<LiveSql demo="derivedPushdown" seed={seed} query={derivedPushdown} rows={4} />
+<LiveSql demo="derivedPushdown" query={derivedPushdown} rows={4} />
 
 A grouped subquery takes the condition too when it only compares **grouping columns**: it then decides
-which whole groups exist, so it runs before the grouping — here it filters `city`'s scan under the
-`Aggregate` (on a larger table it could bound the `city_region` index), and only one region's cities
-are counted. A condition on an aggregate result, or on a
+which whole groups exist, so it runs before grouping. Here `ix_issues_project_id` limits the scan
+under the `Aggregate` to issues in Project 2. A condition on an aggregate result, or on a
 `ROLLUP`/`CUBE`/`GROUPING SETS` subquery, stays outside.
 
-<LiveSql demo="groupedPushdown" seed={seed} query={groupedPushdown} rows={4} />
+<LiveSql demo="groupedPushdown" query={groupedPushdown} rows={4} />
 
 A subquery with a window function takes the condition when every window is `PARTITION BY` the columns
 it compares: it then keeps or drops whole partitions, so each row's window value is unchanged. Here
-`r.region = 2` runs below the `Window` as a filter on `city`'s scan, and only region 2's cities are
+`r.project_id = 2` runs below the `Window` as a filter on the scan of `issues`, and only Project 2's issues are
 numbered. A condition on any other column — or on a window without `PARTITION BY` — stays outside,
 since filtering first would change the numbering.
 
-<LiveSql demo="windowPushdown" seed={seed} query={windowPushdown} rows={4} />
+<LiveSql demo="windowPushdown" query={windowPushdown} rows={4} />
 
 A `WITH` query that is used **exactly once** (and not marked `MATERIALIZED`) runs in place, like a
 subquery — and is planned there like one, so it takes the condition the same way. Its body appears
 under its `CTE Scan` node; here it becomes a primary-key lookup. A `WITH` query used twice is computed
 once into a buffer, so a condition is only applied to the rows each use reads from it.
 
-<LiveSql demo="ctePushdown" seed={seed} query={ctePushdown} rows={5} />
+<LiveSql demo="ctePushdown" query={ctePushdown} rows={5} />
 
 A `UNION`, `INTERSECT`, or `EXCEPT` subquery takes the condition into **every branch**, and each branch
-plans it on its own table: here it is a primary-key lookup on `city` and a filter on `trip`'s scan.
+plans it on its own table. Here jed looks up the primary key of `issues` and uses the
+`ix_comments_issue_id` index on `comments`.
 A branch whose column jed widens to the combined type gets the condition with the widening applied: an
 `i32` branch of an `i64` column takes it as written, and an `i32` branch of a `decimal` column (or an
 `f32` branch of an `f64` one) reads its column through `cast(… as decimal)`, exactly the value the
 combined column holds.
 
-<LiveSql demo="setopPushdown" seed={seed} query={setopPushdown} rows={6} />
+<LiveSql demo="setopPushdown" query={setopPushdown} rows={6} />
 
 The same applies to a join's `ON`: a condition on one table moves to that table when the join allows
-it — either side of an inner join, or the side an outer join fills with NULLs. Here `t.id > 5` only
-decides which `trip` rows can match, so it runs in `trip`'s scan (and bounds its key); the join keeps
-`c.id = t.city_id`, and cities without a matching trip are still returned with NULLs. A condition on
+it — either side of an inner join, or the side an outer join fills with NULLs. Here `c.id > 5` only
+decides which comments can match, so it bounds the scan of `comments`. The join keeps
+`i.id = c.issue_id`, and issues without matching comments are still returned with NULLs. A condition on
 the side an outer join preserves stays in the `ON`.
 
-<LiveSql demo="onPushdown" seed={seed} query={onPushdown} rows={4} />
+<LiveSql demo="onPushdown" query={onPushdown} rows={4} />
 
 ## Aggregation
 
 `GROUP BY` adds an `Aggregate` node over the scan, carrying the grouping-key and aggregate counts.
 
-<LiveSql demo="aggregate" seed={seed} query={aggregate} rows={8} />
+<LiveSql demo="aggregate" query={aggregate} rows={8} />
 
 ## EXPLAIN ANALYZE — the real cost
 
@@ -427,7 +399,7 @@ measured attribution for every plan node; `est_rows` and `est_cost` remain the i
 estimate columns. Nested query frames keep same-labeled scans distinct, and work from a folded
 uncorrelated expression subquery is included at its containing visible operator and parents.
 
-<LiveSql demo="analyze" seed={seed} query={analyze} rows={8} />
+<LiveSql demo="analyze" query={analyze} rows={8} />
 
 > `EXPLAIN ANALYZE` of an `INSERT` / `UPDATE` / `DELETE` **does** run the mutation (and commits it),
 > exactly like PostgreSQL. Use plain `EXPLAIN` to inspect a write's plan without changing any data.

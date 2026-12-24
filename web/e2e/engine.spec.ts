@@ -7,19 +7,18 @@ import { expect, test } from '@playwright/test';
 test('home hero autoruns a seeded query and renders rows', async ({ page }) => {
   await page.goto('./');
   const rows = page.getByTestId('result-rows');
-  await expect(rows).toContainText('Grace');
-  await expect(rows).toContainText('99.25');
-  // Ada (91.5) is > 90 and present; Linus (88) is filtered out by WHERE score > 90.
-  await expect(rows).toContainText('Ada');
-  await expect(rows).not.toContainText('Linus');
+  await expect(rows.getByRole('row')).toHaveCount(3);
+  await expect(rows.getByRole('row').first().locator('td')).toHaveText(['Project 2', '3']);
+  await expect(rows).toContainText('Project 4');
+  await expect(rows).not.toContainText('Project 7');
 });
 
 test('editing and running executes against the same in-memory database', async ({ page }) => {
   await page.goto('./');
   await expect(page.getByTestId('run-button')).toBeEnabled();
-  await page.getByTestId('sql-input').fill('SELECT count(*) AS n FROM person');
+  await page.getByTestId('sql-input').fill('SELECT count(*) AS n FROM issues');
   await page.getByTestId('run-button').click();
-  await expect(page.getByTestId('result-rows')).toContainText('3');
+  await expect(page.getByTestId('result-rows')).toHaveText('20');
 });
 
 test('a SQL error surfaces its SQLSTATE code', async ({ page }) => {
@@ -43,11 +42,11 @@ test('a runaway query trips the cost ceiling (54P01), not a hang', async ({ page
 test('reset restores the widget to its seed + initial query', async ({ page }) => {
   await page.goto('./');
   await expect(page.getByTestId('run-button')).toBeEnabled();
-  await page.getByTestId('sql-input').fill('DROP TABLE person');
+  await page.getByTestId('sql-input').fill('DROP TABLE issues');
   await page.getByTestId('run-button').click();
   await page.getByTestId('reset-button').click();
-  // After reset the seed re-creates person and the initial query runs again.
-  await expect(page.getByTestId('result-rows')).toContainText('Grace');
+  // After reset the seed re-creates issues and the initial query runs again.
+  await expect(page.getByTestId('result-rows')).toContainText('Project 2');
 });
 
 test('scripts preserve quoted identifier delimiters and reject incomplete quoting before execution', async ({
@@ -61,10 +60,10 @@ SELECT v FROM "semi;--/*quote""'";`);
   await page.getByTestId('run-button').click();
   await expect(page.getByTestId('result-rows')).toContainText('kept;value');
 
-  await page.getByTestId('sql-input').fill('DROP TABLE person; SELECT "unfinished');
+  await page.getByTestId('sql-input').fill('DROP TABLE issues; SELECT "unfinished');
   await page.getByTestId('run-button').click();
   await expect(page.getByTestId('result-error')).toContainText('unterminated quoted identifier');
-  await page.getByTestId('sql-input').fill('SELECT count(*) AS n FROM person');
+  await page.getByTestId('sql-input').fill('SELECT count(*) AS n FROM issues');
   await page.getByTestId('run-button').click();
-  await expect(page.getByTestId('result-rows')).toContainText('3');
+  await expect(page.getByTestId('result-rows')).toHaveText('20');
 });

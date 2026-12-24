@@ -1,5 +1,5 @@
 use jed::{
-    Database, Environment, HostColumn, HostContext, HostFunction, HostRows, MemoryOptions, Value,
+    Database, Environment, HostColumn, HostContext, HostFunction, HostRows, OpenOptions, Value,
     Volatility,
 };
 
@@ -62,28 +62,22 @@ fn main() -> jed::Result<()> {
         .register_function(countdown)?
         .register_function(words)?
         .build();
-    let db = Database::create_memory(MemoryOptions {
+    let db = Database::open_with_options("tracker.jed", OpenOptions {
         environment: env,
         ..Default::default()
     })?;
-    for sql in [
-        "CREATE TABLE notes (id i64 PRIMARY KEY, body text)",
-        "INSERT INTO notes VALUES (1, 'hello set world'), (2, 'two words')",
-    ] {
-        db.execute(sql, &[])?;
-    }
 
     // A set function is a FROM item; its arguments may read earlier FROM items (implicitly LATERAL).
     for row in db.query(
-        "SELECT n.id, w.pos, w.word FROM notes AS n, words(n.body) AS w ORDER BY n.id, w.pos",
+        "SELECT i.id, w.pos, w.word FROM issues AS i, words(i.title) AS w WHERE i.id <= 2 ORDER BY i.id, w.pos",
         &[],
     )? {
         let row = row?;
-        // 1 1 hello
-        // 1 2 set
-        // 1 3 world
-        // 2 1 two
-        // 2 2 words
+        // 1 1 Document
+        // 1 2 dashboard
+        // 1 3 refresh
+        // 2 1 Investigate
+        // 2 2 Unicode, followed by 2 3 search
         println!(
             "{} {} {}",
             row[0].render(),

@@ -13,7 +13,7 @@ func main() {
 	builder := jed.NewEnvironmentBuilder()
 
 	// label(name text, prefix text DEFAULT 'item', sep text DEFAULT ': ') -> text. A call may omit
-	// the trailing arguments, or pass any of them by name: label('x'), label('x', sep => '/').
+	// the trailing arguments, or pass any of them by name: label(label_name), label(label_name, sep => '/').
 	label := jed.NewHostFunction("label", []string{"text", "text", "text"}, "text",
 		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 			var name, prefix, sep string
@@ -51,7 +51,7 @@ func main() {
 		}
 	}
 
-	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{Environment: builder.Build()})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -59,14 +59,17 @@ func main() {
 
 	ctx := context.Background()
 	rows, err := db.Query(ctx,
-		"SELECT label('x'), label('x', sep => '/'), label(prefix => 'tag', name => 'y'), csv(1, 2, 3), csv(VARIADIC ARRAY['a', 'b'])")
+		`SELECT label(label_name), label(label_name, sep => '/'),
+		label(prefix => 'tag', name => label_name), csv(1, 2, 3),
+		csv(VARIADIC ARRAY[label_name, 'urgent'])
+		FROM labels WHERE id = 1`)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		r := rows.Row()
-		fmt.Println(r[0], r[1], r[2], r[3], r[4]) // item: x item/x tag: y 1,2,3 a,b
+		fmt.Println(r[0], r[1], r[2], r[3], r[4]) // item: bug item/bug tag: bug 1,2,3 bug,urgent
 	}
 	if err := rows.Err(); err != nil {
 		log.Fatal(err)

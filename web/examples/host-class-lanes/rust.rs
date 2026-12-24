@@ -2,7 +2,7 @@ use jed::{
     Database, EngineError, Environment, HostFloatClass, HostType, MemoryOptions, SqlState,
 };
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // celsius is a float64-class type with its own text form: '21.5C' or '21.5'. It is stored,
     // keyed, ordered and estimated as an f64, but it is not f64: no float operator applies to it.
     let celsius = HostType::new_float(
@@ -31,19 +31,20 @@ fn main() -> jed::Result<()> {
         .register_type(lapse)?
         .build();
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
     db.execute(
-        "CREATE TABLE reading (temp celsius PRIMARY KEY, price money2(8,2), took lapse(1))",
+        "CREATE TABLE issue_conditions (issue_id i64 REFERENCES issues(id), temp celsius PRIMARY KEY, price money2(8,2), took lapse(1))",
         &[],
     )?;
-    db.execute("CREATE INDEX reading_price ON reading (price)", &[])?;
+    db.execute("CREATE INDEX reading_price ON issue_conditions (price)", &[])?;
     db.execute(
-        "INSERT INTO reading VALUES ('21.5C', '19.994', '1 hour 2.37 seconds'), ('-40', '3', '90 seconds')",
+        "INSERT INTO issue_conditions VALUES (1, '21.5C', '19.994', '1 hour 2.37 seconds'), (2, '-40', '3', '90 seconds')",
         &[],
     )?;
     // A parameter bound as a host value: the float is the class's form.
     for row in db.query(
-        "SELECT temp, price, took FROM reading WHERE temp > $1 ORDER BY temp",
+        "SELECT temp, price, took FROM issue_conditions WHERE temp > $1 ORDER BY temp",
         &[celsius_type.float_value(-50.0)],
     )? {
         let row = row?;

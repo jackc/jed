@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 
 	jed "github.com/jackc/jed/impl/go"
 )
@@ -65,17 +66,25 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	if _, err := db.Exec(ctx, "CREATE TABLE reading (id i32 PRIMARY KEY, v i64)"); err != nil {
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
 		log.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, "INSERT INTO reading VALUES (1, 5), (2, NULL), (3, 7), (4, 1)"); err != nil {
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
+
+	if _, err := db.Exec(ctx, "CREATE TABLE issue_estimate (id i64 PRIMARY KEY REFERENCES issues(id), v i64)"); err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, "INSERT INTO issue_estimate VALUES (1, 5), (2, NULL), (3, 7), (4, 1)"); err != nil {
 		log.Fatal(err)
 	}
 
 	rows, err := db.Query(ctx, `
 		SELECT id, msum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
 		       missing(v) OVER (), rows(*) OVER ()
-		FROM reading ORDER BY id`)
+		FROM issue_estimate ORDER BY id`)
 	if err != nil {
 		log.Fatal(err)
 	}

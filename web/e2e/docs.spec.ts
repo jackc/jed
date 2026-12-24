@@ -40,7 +40,7 @@ test('the types page runs the array typmod demos', async ({ page }) => {
   // Each element takes the element typmod: rounded numerics, a trailing-space cut, an explicit cut.
   const rows = livePanel(page, 'arrayTypmodDemo').getByTestId('result-rows');
   await expect(rows.getByRole('cell', { name: '{1.01,20.00,NULL}', exact: true })).toBeVisible();
-  await expect(rows.getByRole('cell', { name: '{new,sale}', exact: true })).toBeVisible();
+  await expect(rows.getByRole('cell', { name: '{new,test}', exact: true })).toBeVisible();
   await expect(rows.getByRole('cell', { name: '{abc,xy}', exact: true })).toBeVisible();
   // Storing an over-long varchar(n) element is 22001.
   await expect(livePanel(page, 'arrayTypmodErrorDemo').getByTestId('error-code')).toHaveText(
@@ -55,12 +55,14 @@ test('the types page compares enum labels and checks record field widths', async
   await expect(rows.getByRole('row').filter({ hasText: 'ann' })).toContainText('happy');
 });
 
-test('a scalar function in FROM reads each product name', async ({ page }) => {
+test('a scalar function in FROM reads each project name', async ({ page }) => {
   await page.goto('./docs/sql/select/');
   const rows = livePanel(page, 'scalarFrom').getByTestId('result-rows');
-  const coffee = rows.getByRole('row').filter({ hasText: /Coffee/ });
-  await expect(coffee).toContainText('coffee');
-  await expect(coffee).toContainText('notebook');
+  await expect(rows.getByRole('row').nth(1).locator('td')).toHaveText([
+    'Project 2',
+    'project 2',
+    'project 1'
+  ]);
 });
 
 test('the types page runs the domain demos', async ({ page }) => {
@@ -317,13 +319,15 @@ test('the types page autoruns the array cast demo', async ({ page }) => {
   await expect(rows).toContainText('{2,2,-3}');
 });
 
-test('an array subquery collects matching order IDs and returns an empty array for no orders', async ({
+test('an array subquery collects issue IDs and returns an empty array for an empty project', async ({
   page
 }) => {
   await page.goto('./docs/sql/select/');
-  const rows = livePanel(page, 'orderIds').getByTestId('result-rows');
-  await expect(rows.getByRole('row').filter({ hasText: 'Ada' })).toContainText('{1,2}');
-  await expect(rows.getByRole('row').filter({ hasText: 'Linus' })).toContainText('{}');
+  const rows = livePanel(page, 'issueIds').getByTestId('result-rows');
+  await expect(rows.getByRole('row').filter({ hasText: 'Project 2' })).toContainText(
+    '{1,2,4,8,9,12}'
+  );
+  await expect(rows.getByRole('row').filter({ hasText: 'Project 7' })).toContainText('{}');
 });
 
 test('the types page updates json/jsonb through the shared assignment rule', async ({ page }) => {
@@ -374,8 +378,8 @@ test('the types page autoruns the whole-row demo', async ({ page }) => {
   await page.goto('./docs/sql/types/');
   // A derived table's alias is its whole row, keyed by its column names.
   const rows = livePanel(page, 'wholeRowDemo').getByTestId('result-rows');
-  await expect(rows).toContainText('{"id":1,"name":"pen"}');
-  await expect(rows).toContainText('{"id":2,"name":"ink"}');
+  await expect(rows).toContainText('{"id":1,"project_name":"Project 1"}');
+  await expect(rows).toContainText('{"id":2,"project_name":"Project 2"}');
 });
 
 test('the types page autoruns the to_json demo', async ({ page }) => {
@@ -431,86 +435,86 @@ test('the tables page decodes Unicode-escape literals and names live', async ({ 
 
 test('the tables page enforces a CHECK constraint live and resets to seed', async ({ page }) => {
   await page.goto('./docs/sql/tables/');
-  const panel = livePanel(page, 'accountDemo');
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  const panel = livePanel(page, 'budgetDemo');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 
-  await panel.getByTestId('sql-input').fill("INSERT INTO account VALUES (3, 'Bob', -5)");
+  await panel.getByTestId('sql-input').fill("INSERT INTO project_budget VALUES (3, 'User 4', -5)");
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('error-code')).toHaveText('23514');
 
   await panel.getByTestId('reset-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 });
 
 test('the tables page enforces a FOREIGN KEY and cascades parent deletes', async ({ page }) => {
   await page.goto('./docs/sql/tables/');
-  const panel = livePanel(page, 'accountDemo');
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  const panel = livePanel(page, 'budgetDemo');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 
-  // A child row referencing a non-existent account traps 23503.
-  await panel.getByTestId('sql-input').fill('INSERT INTO txn VALUES (3, 99, 5)');
+  // A child row referencing a non-existent project_budget traps 23503.
+  await panel.getByTestId('sql-input').fill('INSERT INTO expense VALUES (3, 99, 5)');
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('error-code')).toHaveText('23503');
 
-  // The parent side follows the declared ON DELETE CASCADE and removes txn 1 with account 1.
+  // The parent side follows the declared ON DELETE CASCADE and removes expense 1 with project_budget 1.
   await panel
     .getByTestId('sql-input')
-    .fill('DELETE FROM account WHERE id = 1; SELECT account_id FROM txn ORDER BY id');
+    .fill('DELETE FROM project_budget WHERE id = 1; SELECT budget_id FROM expense ORDER BY id');
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('error-code')).toHaveCount(0);
   await expect(panel.getByTestId('result-rows').locator('td')).toHaveText(['2']);
 
   await panel.getByTestId('reset-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 });
 
 test('the tables page creates a table from a query with CREATE TABLE AS live', async ({ page }) => {
   await page.goto('./docs/sql/tables/');
-  const panel = livePanel(page, 'accountDemo');
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  const panel = livePanel(page, 'budgetDemo');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 
   // The new table takes the query's rows, and its balance column keeps numeric(12,2): 1.234 is
   // stored as 1.23 (create-table-as.md §2).
   await panel
     .getByTestId('sql-input')
     .fill(
-      "CREATE TABLE big_spender AS SELECT owner, balance FROM account WHERE balance > 60; INSERT INTO big_spender VALUES ('Eve', 1.234); SELECT owner, balance FROM big_spender ORDER BY owner"
+      "CREATE TABLE large_budget AS SELECT owner, balance FROM project_budget WHERE balance > 60; INSERT INTO large_budget VALUES ('User 3', 1.234); SELECT owner, balance FROM large_budget ORDER BY owner"
     );
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('error-code')).toHaveCount(0);
   await expect(panel.getByTestId('result-rows').locator('td')).toHaveText([
-    'Ada',
+    'User 1',
     '100.00',
-    'Eve',
+    'User 3',
     '1.23'
   ]);
 
   await panel.getByTestId('reset-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 });
 
 test('the tables page upserts with ON CONFLICT DO UPDATE (excluded) live', async ({ page }) => {
   await page.goto('./docs/sql/tables/');
-  const panel = livePanel(page, 'accountDemo');
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  const panel = livePanel(page, 'budgetDemo');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 
-  // Account 1 already exists, so instead of a 23505 the row is updated: balance 100 + 100 = 200.
+  // Budget 1 already exists, so instead of a 23505 the row is updated: balance 100 + 100 = 200.
   await panel
     .getByTestId('sql-input')
     .fill(
-      "INSERT INTO account VALUES (1, 'Ada', 100.00) ON CONFLICT (id) DO UPDATE SET balance = account.balance + excluded.balance RETURNING id, balance"
+      "INSERT INTO project_budget VALUES (1, 'User 1', 100.00) ON CONFLICT (id) DO UPDATE SET balance = project_budget.balance + excluded.balance RETURNING id, balance"
     );
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('result-rows')).toContainText('200.00');
 
   await panel.getByTestId('reset-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 });
 
 test('the tables page upserts with DO UPDATE SET col = DEFAULT live', async ({ page }) => {
   await page.goto('./docs/sql/tables/');
-  const panel = livePanel(page, 'accountDemo');
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  const panel = livePanel(page, 'budgetDemo');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 
   // The conflicting job keeps its key, takes the proposed state, and resets attempts to its
   // declared default 0 (upsert.md §5).
@@ -524,19 +528,19 @@ test('the tables page upserts with DO UPDATE SET col = DEFAULT live', async ({ p
   await expect(panel.getByTestId('result-rows').locator('td')).toHaveText(['retry', '0']);
 
   await panel.getByTestId('reset-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 });
 
 test('the tables page upserts through an INSERT target alias live', async ({ page }) => {
   await page.goto('./docs/sql/tables/');
-  const panel = livePanel(page, 'accountDemo');
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  const panel = livePanel(page, 'budgetDemo');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 
   // The alias replaces the table's name (upsert.md §5): balance 100 + 5 = 105 through `a`.
   await panel
     .getByTestId('sql-input')
     .fill(
-      "INSERT INTO account AS a VALUES (1, 'Ada', 5.00) ON CONFLICT (id) DO UPDATE SET balance = a.balance + excluded.balance RETURNING a.balance"
+      "INSERT INTO project_budget AS a VALUES (1, 'User 1', 5.00) ON CONFLICT (id) DO UPDATE SET balance = a.balance + excluded.balance RETURNING a.balance"
     );
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('result-rows')).toContainText('105.00');
@@ -544,34 +548,47 @@ test('the tables page upserts through an INSERT target alias live', async ({ pag
   // ... and the table's own name is no longer visible.
   await panel
     .getByTestId('sql-input')
-    .fill("INSERT INTO account AS a VALUES (9, 'Zed', 1.00) RETURNING account.id");
+    .fill("INSERT INTO project_budget AS a VALUES (9, 'Zed', 1.00) RETURNING project_budget.id");
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('error-code')).toHaveText('42P01');
 
   await panel.getByTestId('reset-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('Ada');
+  await expect(panel.getByTestId('result-rows')).toContainText('User 1');
 });
 
 test('the select page names a column with a bare label (no AS)', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // The grouped demo: `count(*) items` labels its column without AS
-  // (spec/design/grammar.md §8) — office 2 / kitchen 2.
   const panel = livePanel(page, 'grouped');
   await expect(panel.locator('thead')).toContainText('items');
-  await expect(panel.getByTestId('result-rows')).toContainText('kitchen');
+  await expect(panel.getByTestId('result-rows').locator('td')).toHaveText([
+    'Project 2',
+    '3',
+    '1',
+    'Project 1',
+    '1',
+    '3',
+    'Project 4',
+    '1',
+    '1'
+  ]);
 });
 
 test('the select page orders an aggregate input live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // An in-aggregate ORDER BY (spec/design/aggregates.md §22): each category's names, priciest first.
   const panel = livePanel(page, 'aggOrder');
-  await expect(panel.getByTestId('result-rows')).toContainText('["Mug", "Coffee"]');
-  await expect(panel.getByTestId('result-rows')).toContainText('["Notebook", "Pen"]');
-  await panel.getByTestId('sql-input').fill('SELECT jsonb_agg(name ORDER BY price) FROM product');
+  await expect(panel.getByTestId('result-rows').locator('td')).toHaveText([
+    '1',
+    '[14]',
+    '2',
+    '[8, 12, 1]',
+    '4',
+    '[10]'
+  ]);
+  await panel
+    .getByTestId('sql-input')
+    .fill('SELECT jsonb_agg(id ORDER BY id) FROM issues WHERE status = 1');
   await panel.getByTestId('run-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText(
-    '["Pen", "Notebook", "Coffee", "Mug"]'
-  );
+  await expect(panel.getByTestId('result-rows')).toContainText('[1, 8, 10, 12, 14]');
 });
 
 test('the catalog lists composites, domains and enums together', async ({ page }) => {
@@ -584,48 +601,49 @@ test('the catalog lists composites, domains and enums together', async ({ page }
 
 test('the select page keeps one row per group with DISTINCT ON live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // DISTINCT ON (spec/design/grammar.md §11.1): each category's cheapest product.
   const panel = livePanel(page, 'distinctOn');
-  await expect(panel.getByTestId('result-rows')).toContainText('Coffee');
-  await expect(panel.getByTestId('result-rows')).toContainText('Pen');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('Mug');
+  const rows = panel.getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText([
+    '1',
+    'Investigate archived project filters',
+    '3',
+    '2',
+    'Investigate dashboard refresh',
+    '1'
+  ]);
   await panel
     .getByTestId('sql-input')
     .fill(
-      'SELECT DISTINCT ON (category) category, name FROM product ORDER BY category, price DESC LIMIT 1 OFFSET 1'
+      'SELECT DISTINCT ON (project_id) project_id, title FROM issues WHERE status = 1 ORDER BY project_id, priority, id LIMIT 1 OFFSET 1'
     );
   await panel.getByTestId('run-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('Notebook');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('Mug');
+  await expect(rows.locator('td')).toHaveText(['2', 'Document dashboard refresh']);
 });
 
 test('the select page inserts the rows of a set operation live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // A set operation as an INSERT source (spec/design/grammar.md §24): the two office products are
-  // copied as refills and a literal kitchen row is appended, all through one UNION ALL.
   const panel = livePanel(page, 'setOps');
-  await expect(panel.getByTestId('result-rows')).toContainText('Mug');
+  const rows = panel.getByTestId('result-rows');
+  await expect(rows).toContainText('Document dashboard refresh');
   await panel
     .getByTestId('sql-input')
     .fill(
-      "INSERT INTO product SELECT id + 10, name || ' refill', category, price FROM product WHERE category = 'office' UNION ALL SELECT 20, 'Kettle', 'kitchen', 30.00 RETURNING id, name"
+      "INSERT INTO labels SELECT id + 100, org_id, label_name || '-review' FROM labels WHERE id IN (1, 2) UNION ALL SELECT 200, 1, 'ready' RETURNING id, label_name"
     );
   await panel.getByTestId('run-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('Pen refill');
-  await expect(panel.getByTestId('result-rows')).toContainText('Notebook refill');
-  await expect(panel.getByTestId('result-rows')).toContainText('Kettle');
-
+  await expect(rows).toContainText('bug-review');
+  await expect(rows).toContainText('urgent-review');
+  await expect(rows).toContainText('ready');
   await panel.getByTestId('reset-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('Mug');
+  await expect(rows).toContainText('Document dashboard refresh');
 });
 
 test('the select page runs a VALUES query as a set-operation operand live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // A VALUES list as a query (spec/design/grammar.md §25): two literal rows appended to the office
-  // products with UNION ALL, ordered by price.
+  // A VALUES list as a query (spec/design/grammar.md §25): append literal issues to the backlog.
   const panel = livePanel(page, 'valuesQuery');
-  await expect(panel.getByTestId('result-rows')).toContainText('Stapler');
-  await expect(panel.getByTestId('result-rows')).toContainText('Tape');
+  await expect(panel.getByTestId('result-rows')).toContainText('Review pull request');
+  await expect(panel.getByTestId('result-rows')).toContainText('Write tests');
   await panel
     .getByTestId('sql-input')
     .fill("VALUES (1, 'one'), (2, 'two'), (3, 'three') ORDER BY column2 LIMIT 1");
@@ -636,11 +654,24 @@ test('the select page runs a VALUES query as a set-operation operand live', asyn
 
 test('the select page runs the data-modifying CTE demo live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // The data-modifying CTE demo (spec/design/writable-cte.md): an
-  // UPDATE ... RETURNING fed to a SELECT — kitchen prices cut 10%: Coffee 9.99 → 8.99, Mug 12.50 → 11.25.
-  const panel = livePanel(page, 'dataModifying');
-  await expect(panel.getByTestId('result-rows')).toContainText('8.99');
-  await expect(panel.getByTestId('result-rows')).toContainText('11.25');
+  const rows = livePanel(page, 'dataModifying').getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText([
+    'Investigate dashboard refresh',
+    '2',
+    'Fix team permissions',
+    '2',
+    'Document dashboard refresh',
+    '1'
+  ]);
+});
+
+test('the assignment CTE returns the new assignee once', async ({ page }) => {
+  await page.goto('./docs/sql/select/');
+  const panel = livePanel(page, 'assign');
+  const rows = panel.getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText(['Document dashboard refresh', 'User 17']);
+  await panel.getByTestId('run-button').click();
+  await expect(rows).toContainText('(0 rows)');
 });
 
 test('the select page runs the WITH RECURSIVE series demo live', async ({ page }) => {
@@ -653,57 +684,52 @@ test('the select page runs the WITH RECURSIVE series demo live', async ({ page }
 
 test('the select page runs the SEARCH / CYCLE demo live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // SEARCH DEPTH FIRST + CYCLE (spec/design/recursive-cte.md §9): the walk 1 → 2 → 3 revisits 1,
-  // which is flagged as a cycle and not expanded; 3 → 4 is the other branch.
-  const panel = livePanel(page, 'searchCycle');
-  await expect(panel.getByTestId('result-rows')).toContainText('{(1),(2),(3),(1)}');
-  await expect(panel.getByTestId('result-rows')).toContainText('{(1),(2),(3),(4)}');
+  const rows = livePanel(page, 'searchCycle').getByTestId('result-rows');
+  await expect(rows.getByRole('row').last().locator('td')).toHaveText([
+    '3',
+    'true',
+    '{(4),(3),(2),(1),(3)}'
+  ]);
 });
 
 test('the select page runs the nested WITH demo live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // The kitchen minimum exceeds the store minimum by 8.49.
-  const panel = livePanel(page, 'nestedWith');
-  await expect(panel.getByTestId('result-rows')).toContainText('office');
-  await expect(panel.getByTestId('result-rows')).toContainText('kitchen');
-  await expect(panel.getByTestId('result-rows')).toContainText('1.50');
-  await expect(panel.getByTestId('result-rows')).toContainText('9.99');
-  await expect(panel.getByTestId('result-rows')).toContainText('8.49');
+  const rows = livePanel(page, 'nestedWith').getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText(['1', '3', '3', '2', '0', '0', '4', '1', '1']);
 });
 
-test('the mixed-width float subquery matches only the exact size', async ({ page }) => {
+test('the mixed-width float subquery matches only the exact estimate', async ({ page }) => {
   await page.goto('./docs/sql/select/');
   const rows = livePanel(page, 'floatPick').getByTestId('result-rows');
-  await expect(rows).toContainText('Bottle');
-  await expect(rows).not.toContainText('Sample');
+  await expect(rows).toContainText('Test');
+  await expect(rows).not.toContainText('Review');
 });
 
 test('the select page runs the LATERAL top-N-per-group demo live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // The CROSS JOIN LATERAL demo: the priciest product of each category —
-  // kitchen → Mug (12.50), office → Notebook (4.00); the dependent subquery re-runs per category.
-  const panel = livePanel(page, 'lateral');
-  await expect(panel.getByTestId('result-rows')).toContainText('Mug');
-  await expect(panel.getByTestId('result-rows')).toContainText('Notebook');
+  const rows = livePanel(page, 'lateral').getByTestId('result-rows');
+  await expect(rows).toContainText('Investigate archived project filters');
+  await expect(rows).toContainText('Investigate dashboard refresh');
+  await expect(rows).not.toContainText('Project 7');
 });
 
 test('the select page runs the parenthesized-join demo live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // The parenthesized-join demo (spec/design/grammar.md §15): customer LEFT JOIN
-  // (orders JOIN product) keeps Linus, who has no orders, with a NULL product.
-  const panel = livePanel(page, 'parenthesized');
-  await expect(panel.getByTestId('result-rows')).toContainText('Mug');
-  await expect(panel.getByTestId('result-rows')).toContainText('Linus');
+  const rows = livePanel(page, 'parenthesized').getByTestId('result-rows');
+  await expect(rows).toContainText('Optimize dashboard refresh');
+  await expect(rows.getByRole('row').last().locator('td')).toHaveText([
+    'Project 7',
+    'NULL',
+    'NULL'
+  ]);
 });
 
 test('the select page runs the CASE/COALESCE conditional demo live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // The conditional-expressions demo: CASE tiers each product by price
-  // (Coffee/Mug → premium, Notebook/Pen → basic) and coalesce substitutes Coffee's nickname.
-  const panel = livePanel(page, 'conditional');
-  await expect(panel.getByTestId('result-rows')).toContainText('premium');
-  await expect(panel.getByTestId('result-rows')).toContainText('basic');
-  await expect(panel.getByTestId('result-rows')).toContainText('Joe');
+  const rows = livePanel(page, 'conditional').getByTestId('result-rows');
+  await expect(rows).toContainText('urgent');
+  await expect(rows).toContainText('normal');
+  await expect(rows).toContainText('Unassigned');
 });
 
 test('the select page runs the array containment operators live (@> / <@ / &&)', async ({
@@ -748,7 +774,7 @@ test('the select page runs the composite-with-array-field demo live (field acces
   page
 }) => {
   await page.goto('./docs/sql/select/');
-  // The poly(name, pts i32[]) demo: row 1 renders its array field
+  // The trend(name, pts i32[]) demo: row 1 renders its array field
   // {10,20,30}, (p).pts reads the whole array, and (p).pts[1] reads the first element 10 —
   // a composite type with an array-typed field (array.md §12, the mirror of array-of-composite).
   const panel = livePanel(page, 'compositeArrayFieldExample');
@@ -770,11 +796,8 @@ test('the select page runs the date demo live', async ({ page }) => {
 
 test('the indexes page runs an ordered-index lookup live', async ({ page }) => {
   await page.goto('./docs/sql/indexes/');
-  // The ordered city_region index: WHERE region = 1 ORDER BY name →
-  // Kyoto, Osaka, Tokyo (the index narrows the scan; the result set is unchanged).
-  const panel = livePanel(page, 'orderedQuery');
-  await expect(panel.getByTestId('result-rows')).toContainText('Kyoto');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('Paris');
+  const rows = livePanel(page, 'orderedQuery').getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText(['Reproduce team permissions']);
 });
 
 test('the indexes page runs the expression-index lookup live', async ({ page }) => {
@@ -788,12 +811,15 @@ test('the indexes page runs the expression-index lookup live', async ({ page }) 
 
 test('the indexes page runs the partial-index lookup live', async ({ page }) => {
   await page.goto('./docs/sql/indexes/');
-  // The partial orders_active index: WHERE status = 'active' AND customer = 10 →
-  // orders 1 and 4; the shipped order 2 and the cancelled order 5 are excluded.
-  const panel = livePanel(page, 'partialQuery');
-  await expect(panel.getByTestId('result-rows')).toContainText('1');
-  await expect(panel.getByTestId('result-rows')).toContainText('4');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('2');
+  const rows = livePanel(page, 'partialQuery').getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText([
+    '8',
+    'Investigate dashboard refresh',
+    '10',
+    'Simplify comment notifications',
+    '12',
+    'Fix team permissions'
+  ]);
 });
 
 test('the indexes page runs the full partial-index walk live', async ({ page }) => {
@@ -809,63 +835,53 @@ test('the indexes page runs the full partial-index walk live', async ({ page }) 
 
 test('the indexes page runs the DESC index leaderboard live', async ({ page }) => {
   await page.goto('./docs/sql/indexes/');
-  // ORDER BY points DESC walks score_points (points DESC): the NULL score sorts first, then 98, 90.
-  const panel = livePanel(page, 'sortQuery');
-  await expect(panel.getByTestId('result-rows')).toContainText('grace');
-  await expect(panel.getByTestId('result-rows')).toContainText('barb');
-  await expect(panel.getByTestId('result-rows')).toContainText('ada');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('linus');
+  const rows = livePanel(page, 'sortQuery').getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText(['User 2', 'NULL', 'User 4', '98', 'User 1', '90']);
 });
 
 test('the indexes page runs the GIN @> contains scan live', async ({ page }) => {
   await page.goto('./docs/sql/indexes/');
-  // The GIN containment scan: tags @> ARRAY[10,20] → intro and gin (both hold
-  // {10,20}); arrays/storage/empty do not — the posting-list intersection of the index.
-  const panel = livePanel(page, 'containsQuery');
-  await expect(panel.getByTestId('result-rows')).toContainText('intro');
-  await expect(panel.getByTestId('result-rows')).toContainText('gin');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('arrays');
+  const rows = livePanel(page, 'containsQuery').getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText([
+    'Document dashboard refresh',
+    'Simplify import retry'
+  ]);
 });
 
 test('the indexes page runs the GIN && overlaps scan live', async ({ page }) => {
   await page.goto('./docs/sql/indexes/');
-  // The GIN overlap scan: tags && ARRAY[30,40] → intro (30), arrays (40),
-  // storage (40) — the posting-list union; empty shares nothing and is excluded.
-  const panel = livePanel(page, 'overlapsQuery');
-  await expect(panel.getByTestId('result-rows')).toContainText('storage');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('empty');
+  const rows = livePanel(page, 'overlapsQuery').getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText([
+    'Document dashboard refresh',
+    'Investigate Unicode search',
+    'Optimize comment notifications'
+  ]);
 });
 
 test('the indexes page runs the GIN = ANY membership scan live', async ({ page }) => {
   await page.goto('./docs/sql/indexes/');
-  // The GIN membership scan: 20 = ANY(tags) → intro, arrays, gin (all hold 20)
-  // — the single term's posting list; storage ({40,50}) and empty do not and are excluded.
-  const panel = livePanel(page, 'memberQuery');
-  await expect(panel.getByTestId('result-rows')).toContainText('intro');
-  await expect(panel.getByTestId('result-rows')).toContainText('arrays');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('storage');
+  const rows = livePanel(page, 'memberQuery').getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText([
+    'Document dashboard refresh',
+    'Investigate Unicode search',
+    'Simplify import retry'
+  ]);
 });
 
 test('the indexes page runs the GIN = array-equality scan live', async ({ page }) => {
   await page.goto('./docs/sql/indexes/');
-  // The GIN equality scan: tags = ARRAY[10,20] → gin ONLY (its tags ARE {10,20});
-  // intro ({10,20,30}) merely contains them, so the residual = excludes it — stricter than @>.
-  const panel = livePanel(page, 'equalQuery');
-  await expect(panel.getByTestId('result-rows')).toContainText('gin');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('intro');
+  const rows = livePanel(page, 'equalQuery').getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText(['Simplify import retry']);
 });
 
 test('the indexes page runs the GIN <@ scan live', async ({ page }) => {
   await page.goto('./docs/sql/indexes/');
-  // The GIN contained-by scan: tags <@ ARRAY[10,20,30] → intro, gin, and the empty array; arrays and
-  // storage hold 40, so the residual <@ drops them although they share an element with the query.
-  const panel = livePanel(page, 'containedQuery');
-  const rows = panel.getByTestId('result-rows');
-  await expect(rows).toContainText('intro');
-  await expect(rows).toContainText('gin');
-  await expect(rows).toContainText('empty');
-  await expect(rows).not.toContainText('arrays');
-  await expect(rows).not.toContainText('storage');
+  const rows = livePanel(page, 'containedQuery').getByTestId('result-rows');
+  await expect(rows.locator('td')).toHaveText([
+    'Document dashboard refresh',
+    'Simplify import retry',
+    'Reproduce team permissions'
+  ]);
 });
 
 test('the indexes page runs the jsonb GIN @> and ? scans live', async ({ page }) => {
@@ -883,52 +899,58 @@ test('the indexes page runs the jsonb GIN @> and ? scans live', async ({ page })
 
 test('the indexes page runs REINDEX live without changing the answer', async ({ page }) => {
   await page.goto('./docs/sql/indexes/');
-  // REINDEX TABLE city rebuilds city_region in place; the lookup after it still answers
-  // Lyon, Paris (region 2) and excludes the region-1 cities (indexes.md §10).
-  const panel = livePanel(page, 'reindexQuery');
-  const rows = panel.getByTestId('result-rows').last();
-  await expect(rows).toContainText('Lyon');
-  await expect(rows).toContainText('Paris');
-  await expect(rows).not.toContainText('Tokyo');
+  const rows = livePanel(page, 'reindexQuery').getByTestId('result-rows');
+  await expect(rows).toContainText('Document dashboard refresh');
+  await expect(rows).toContainText('Fix team permissions');
+  await expect(rows).not.toContainText('Reproduce team permissions');
 });
 
 test('the views page reads views live and rejects bad writes and breaking drops', async ({
   page
 }) => {
   await page.goto('./docs/sql/views/');
-  // active_staff JOIN dept_payroll (spec/design/views.md §4): Ada in eng with the eng
-  // payroll 19400.00; Ken is inactive, so the view hides him.
   const panel = livePanel(page, 'query');
-  await expect(panel.getByTestId('result-rows')).toContainText('19400.00');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('Ken');
+  await expect(panel.getByTestId('result-rows')).toContainText('Document dashboard refresh');
+  await expect(panel.getByTestId('result-rows')).not.toContainText('Investigate Unicode search');
 
   // A grouped view is not updatable (55000), and a table a view reads cannot be dropped (2BP01).
-  await panel.getByTestId('sql-input').fill('DELETE FROM dept_payroll');
+  await panel.getByTestId('sql-input').fill('DELETE FROM project_stats');
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('error-code')).toHaveText('55000');
-  await panel.getByTestId('sql-input').fill('DROP TABLE employee');
+  await panel.getByTestId('sql-input').fill('DROP TABLE issues');
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('error-code')).toHaveText('2BP01');
 
   await panel.getByTestId('reset-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('19400.00');
+  await expect(panel.getByTestId('result-rows')).toContainText('Document dashboard refresh');
 });
 
 test('the materialized views page shows stale rows until a refresh', async ({ page }) => {
   await page.goto('./docs/sql/materialized-views/');
-  // The new south sale is not in the stored rows (south: 1 sale, 200.00) until REFRESH
-  // (south: 2 sales, 299.99) — materialized-views.md §3.
   const stale = livePanel(page, 'query');
-  await expect(stale.getByTestId('result-rows')).toContainText('200.00');
-  await expect(stale.getByTestId('result-rows')).not.toContainText('299.99');
+  await expect(stale.getByTestId('result-rows').locator('td')).toHaveText([
+    '1',
+    '1',
+    '2',
+    '3',
+    '4',
+    '1'
+  ]);
   const fresh = livePanel(page, 'refresh');
-  await expect(fresh.getByTestId('result-rows')).toContainText('299.99');
+  await expect(fresh.getByTestId('result-rows').locator('td')).toHaveText([
+    '1',
+    '1',
+    '2',
+    '2',
+    '4',
+    '1'
+  ]);
 
   // A materialized view refuses writes (42809) and protects the table it reads (2BP01).
-  await stale.getByTestId('sql-input').fill('DELETE FROM region_totals');
+  await stale.getByTestId('sql-input').fill('DELETE FROM project_totals');
   await stale.getByTestId('run-button').click();
   await expect(stale.getByTestId('error-code')).toHaveText('42809');
-  await stale.getByTestId('sql-input').fill('DROP TABLE sale');
+  await stale.getByTestId('sql-input').fill('DROP TABLE issues');
   await stale.getByTestId('run-button').click();
   await expect(stale.getByTestId('error-code')).toHaveText('2BP01');
 });
@@ -937,28 +959,27 @@ test('the materialized views page reads an unpopulated view as 55000', async ({ 
   await page.goto('./docs/sql/materialized-views/');
   const panel = livePanel(page, 'noData');
   await expect(panel.getByTestId('result-rows')).toContainText('false');
-  await panel.getByTestId('sql-input').fill('SELECT * FROM region_totals');
+  await panel.getByTestId('sql-input').fill('SELECT * FROM project_totals');
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('error-code')).toHaveText('55000');
   // The index on the stored rows is a table index the planner uses.
   const explain = livePanel(page, 'explain');
-  await expect(explain.getByTestId('result-rows')).toContainText('using sensor_peak_sensor');
+  await expect(explain.getByTestId('result-rows')).toContainText('using peak_duration_by_job');
 });
 
 test('the views page plans a view like its derived table', async ({ page }) => {
   await page.goto('./docs/sql/views/');
-  // EXPLAIN over the view: a Subquery node whose outer id = 2 became a PK lookup.
+  // EXPLAIN over the view: a Subquery node whose outer id = 1 became a PK lookup.
   const panel = livePanel(page, 'explain');
-  await expect(panel.getByTestId('result-rows')).toContainText('Subquery active_staff');
-  await expect(panel.getByTestId('result-rows')).toContainText('PK bound: id = 2');
+  await expect(panel.getByTestId('result-rows')).toContainText('Subquery open_issues');
+  await expect(panel.getByTestId('result-rows')).toContainText('PK bound: id = 1');
 });
 
 test('the views page freezes * at CREATE VIEW', async ({ page }) => {
   await page.goto('./docs/sql/views/');
-  // SELECT * FROM all_notes after note gained a pinned column: the view still has
-  // only id and body (views.md §5).
+  // The new pinned column is absent from the saved view.
   const panel = livePanel(page, 'starQuery');
-  await expect(panel.getByTestId('result-rows')).toContainText('hello');
+  await expect(panel.getByTestId('result-rows').getByRole('row')).toHaveCount(3);
   await expect(panel.locator('thead')).toContainText('body');
   await expect(panel.locator('thead')).not.toContainText('pinned');
 });
@@ -968,21 +989,22 @@ test('the views page rewrites view definitions on RENAME', async ({ page }) => {
   // RENAME COLUMN + RENAME TO, then jed_views: the stored text now reads the renamed
   // table under its old label with a column alias list keeping the old column name (views.md §7).
   const panel = livePanel(page, 'rename');
-  await expect(panel.getByTestId('result-rows')).toContainText('"staff" as "employee"');
+  await expect(panel.getByTestId('result-rows')).toContainText('"tickets" as "issues"');
   await expect(panel.getByTestId('error-code')).toHaveCount(0);
 });
 
 test('the views page replaces a view and refuses dropping its columns', async ({ page }) => {
   await page.goto('./docs/sql/views/');
-  // CREATE OR REPLACE VIEW appending salary and narrowing to eng (views.md §1.2).
+  // CREATE OR REPLACE VIEW appending priority and narrowing to Project 2 (views.md §1.2).
   const panel = livePanel(page, 'replace');
-  await expect(panel.getByTestId('result-rows')).toContainText('9900.00');
-  await expect(panel.getByTestId('result-rows')).not.toContainText('Linus');
+  await expect(panel.getByTestId('result-rows')).toContainText('Document dashboard refresh');
+  await expect(panel.locator('thead')).toContainText('priority');
+  await expect(panel.getByTestId('result-rows')).not.toContainText('Investigate archived');
 
   // Dropping an existing column is 42P16.
   await panel
     .getByTestId('sql-input')
-    .fill('CREATE OR REPLACE VIEW active_staff AS SELECT id, name FROM employee');
+    .fill('CREATE OR REPLACE VIEW open_issues AS SELECT id, title FROM issues');
   await panel.getByTestId('run-button').click();
   await expect(panel.getByTestId('error-code')).toHaveText('42P16');
 });
@@ -992,7 +1014,7 @@ test('the views page renames a view and rewrites its dependents', async ({ page 
   // ALTER VIEW RENAME TO + RENAME COLUMN, then jed_views: the dependent view reads the
   // renamed view under its old label, with a column alias list keeping the old column name (§7.1).
   const panel = livePanel(page, 'renameView');
-  await expect(panel.getByTestId('result-rows')).toContainText('"on_duty" as "active_staff"');
+  await expect(panel.getByTestId('result-rows')).toContainText('"backlog" as "open_issues"');
   await expect(panel.getByTestId('error-code')).toHaveCount(0);
 });
 
@@ -1141,7 +1163,7 @@ test('the explain page renders a live plan with the PK-bound access path', async
   await page.goto('./docs/sql/explain/');
   // EXPLAIN SELECT ... WHERE id = 3: a PK point lookup under the residual Filter.
   const panel = livePanel(page, 'pkBound');
-  await expect(panel.getByTestId('result-rows')).toContainText('Scan city');
+  await expect(panel.getByTestId('result-rows')).toContainText('Scan issues');
   await expect(panel.getByTestId('result-rows')).toContainText('PK bound: id = 3');
   await expect(panel.getByTestId('result-rows')).toContainText('Filter');
   await expect(panel).toContainText('est_rows');
@@ -1160,7 +1182,7 @@ test('the explain page shows the OR / IN-list interval-set access path', async (
   // EXPLAIN SELECT ... WHERE id IN (1, 3, 5): a union of point probes, labelled
   // "PK interval set" (cost.md §3 "OR / IN-list").
   const panel = livePanel(page, 'pointSet');
-  await expect(panel.getByTestId('result-rows')).toContainText('Scan city');
+  await expect(panel.getByTestId('result-rows')).toContainText('Scan issues');
   await expect(panel.getByTestId('result-rows')).toContainText('PK interval set: id; intervals=3');
 });
 
@@ -1169,7 +1191,7 @@ test('the explain page shows key = ANY(array) as an interval set', async ({ page
   // EXPLAIN SELECT ... WHERE id = ANY(ARRAY[1, 3, 5]): one array disjunct whose elements are the
   // point probes (cost.md §3 "OR / IN-list").
   const panel = livePanel(page, 'anyPointSet');
-  await expect(panel.getByTestId('result-rows')).toContainText('Scan city');
+  await expect(panel.getByTestId('result-rows')).toContainText('Scan issues');
   await expect(panel.getByTestId('result-rows')).toContainText(
     'PK interval set: id; intervals=1; arrays=1'
   );
@@ -1177,29 +1199,29 @@ test('the explain page shows key = ANY(array) as an interval set', async ({ page
 
 test('the explain page shows a composite-key tuple set', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
-  // EXPLAIN ... WHERE store = 3 AND sku = ANY(ARRAY[7, 42, 99]): one tuple probe per (store, sku)
+  // EXPLAIN ... WHERE issue_id = 3 AND day_no = ANY(ARRAY[7, 42, 99]): one tuple probe per (issue_id, day_no)
   // pair (cost.md §3 "Composite primary keys").
   const panel = livePanel(page, 'tupleSet');
-  await expect(panel.getByTestId('result-rows')).toContainText('Scan stock');
+  await expect(panel.getByTestId('result-rows')).toContainText('Scan issue_metrics');
   await expect(panel.getByTestId('result-rows')).toContainText(
-    'PK interval set: store, sku; intervals=1; arrays=1'
+    'PK interval set: issue_id, day_no; intervals=1; arrays=1'
   );
 });
 
 test('the explain page shows a multi-column index tuple set', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
-  // EXPLAIN ... WHERE store = 3 AND sku = ANY(ARRAY[7, 42, 99]) over an index on (store, sku): one
-  // index probe per (store, sku) pair (cost.md §3 "Multi-column secondary indexes").
+  // EXPLAIN ... WHERE issue_id = 3 AND day_no = ANY(ARRAY[7, 42, 99]) over an index on (issue_id, day_no): one
+  // index probe per (issue_id, day_no) pair (cost.md §3 "Multi-column secondary indexes").
   const panel = livePanel(page, 'indexTupleSet');
-  await expect(panel.getByTestId('result-rows')).toContainText('Scan sale');
+  await expect(panel.getByTestId('result-rows')).toContainText('Scan issue_history');
   await expect(panel.getByTestId('result-rows')).toContainText(
-    'Index interval set: using sale_store_sku (store, sku); intervals=1; arrays=1'
+    'Index interval set: using event_by_issue_day (issue_id, day_no); intervals=1; arrays=1'
   );
 });
 
 test('the explain page shows the index-nested-loop access path on a join', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
-  // The demo authors city first, but P7 physically drives trip and makes city the per-outer-row
+  // The demo authors issues first, but P7 physically drives comments and makes issues the per-outer-row
   // PK seek, labelled Index-nested-loop.
   const panel = livePanel(page, 'indexNestedLoop');
   await expect(panel.getByTestId('result-rows')).toContainText('Nested Loop');
@@ -1227,9 +1249,9 @@ test('the explain page costs a LEFT join driven by a series', async ({ page }) =
 test('the explain page shows a bounded N-way physical join tree', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
   const panel = livePanel(page, 'nwayJoin');
-  await expect(panel.getByTestId('result-rows')).toContainText('Scan city');
-  await expect(panel.getByTestId('result-rows')).toContainText('Scan trip');
-  await expect(panel.getByTestId('result-rows')).toContainText('Scan region');
+  await expect(panel.getByTestId('result-rows')).toContainText('Scan issues');
+  await expect(panel.getByTestId('result-rows')).toContainText('Scan comments');
+  await expect(panel.getByTestId('result-rows')).toContainText('Scan projects');
 });
 
 test('the explain page shows a WHERE conjunct pushed into its scan', async ({ page }) => {
@@ -1252,7 +1274,7 @@ test('the explain page folds constant expressions', async ({ page }) => {
 
 test('the explain page shows a proven WHERE contradiction', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
-  // `zone > 5 AND zone < 3`: nothing is read (planner.md §3.1).
+  // `priority > 5 AND priority < 3`: nothing is read (planner.md §3.1).
   const panel = livePanel(page, 'contradiction');
   await expect(panel.getByTestId('result-rows')).toContainText('conjuncts=2; contradiction');
 });
@@ -1267,7 +1289,7 @@ test('the explain page shows a WHERE conjunct moved into a FROM subquery', async
 
 test('the explain page shows a WHERE conjunct moved below a grouped subquery', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
-  // The grouping-column `region = 2` filters city's scan under the Aggregate (§3.2).
+  // The grouping-column `project_id = 2` filters the scan of issues under the Aggregate (§3.2).
   const panel = livePanel(page, 'groupedPushdown');
   await expect(panel.getByTestId('result-rows')).toContainText('Aggregate');
   await expect(panel.getByTestId('result-rows')).toContainText('Filter');
@@ -1275,7 +1297,7 @@ test('the explain page shows a WHERE conjunct moved below a grouped subquery', a
 
 test('the explain page shows a WHERE conjunct moved below a window', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
-  // `region = 2` is every window's PARTITION BY key, so it filters city's scan below the Window (§3.2).
+  // `project_id = 2` is every window's PARTITION BY key, so it filters the scan of issues below the Window (§3.2).
   const panel = livePanel(page, 'windowPushdown');
   await expect(panel.getByTestId('result-rows')).toContainText('Window');
   await expect(panel.getByTestId('result-rows')).toContainText('Filter');
@@ -1293,16 +1315,16 @@ test('the explain page shows a WHERE conjunct moved into every set-operation bra
   page
 }) => {
   await page.goto('./docs/sql/explain/');
-  // `x.id = 3` seeks city's PK in one UNION branch and filters trip in the other.
+  // `x.id = 3` seeks the PK of issues in one UNION branch and filters comments in the other.
   const panel = livePanel(page, 'setopPushdown');
   await expect(panel.getByTestId('result-rows')).toContainText('Union');
   await expect(panel.getByTestId('result-rows')).toContainText('PK bound: id = 3');
-  await expect(panel.getByTestId('result-rows')).toContainText('Scan trip');
+  await expect(panel.getByTestId('result-rows')).toContainText('Scan comments');
 });
 
 test('the explain page shows an ON conjunct pushed to the NULL-extended side', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
-  // `t.id > 5` runs in trip's scan; the LEFT join keeps one ON conjunct (§3.3).
+  // `c.id > 5` runs in the scan of comments; the LEFT join keeps one ON conjunct (§3.3).
   const panel = livePanel(page, 'onPushdown');
   await expect(panel.getByTestId('result-rows')).toContainText('left; on:conjuncts=1');
   await expect(panel.getByTestId('result-rows')).toContainText('filter:conjuncts=1');

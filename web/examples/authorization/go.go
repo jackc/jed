@@ -9,14 +9,12 @@ import (
 )
 
 func main() {
-	db, err := jed.Create("app.jed", jed.CreateOptions{})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer db.Close()
 	ctx := context.Background()
-	mustExec(db, "CREATE TABLE report (id i32 PRIMARY KEY, body text)")
-	mustExec(db, "INSERT INTO report VALUES (1, 'hello')")
 
 	// Serve untrusted queries through a SESSION granted ONLY read access: DefaultPrivileges =
 	// {SELECT} (a read-only envelope) with DDL disabled. A session is a handle minted from the
@@ -30,11 +28,11 @@ func main() {
 		log.Fatal(err)
 	}
 	defer untrusted.Close() // release the session (and its reader pin)
-	if _, err := untrusted.Exec(ctx, "SELECT body FROM report"); err != nil {
+	if _, err := untrusted.Exec(ctx, "SELECT title FROM issues"); err != nil {
 		log.Fatal(err)
 	}
-	if _, err := untrusted.Exec(ctx, "DELETE FROM report"); err != nil {
-		fmt.Println("denied:", err) // 42501 permission denied for table report
+	if _, err := untrusted.Exec(ctx, "DELETE FROM issues"); err != nil {
+		fmt.Println("denied:", err) // 42501 permission denied for table issues
 	}
 
 	// Grant/Revoke adjust one object at a time on a session's envelope, and revoke always wins. Revoke
@@ -47,11 +45,5 @@ func main() {
 	locked.Revoke(jed.PrivSetEmpty.With(jed.PrivExecute), "uuidv4")
 	if _, err := locked.Exec(ctx, "SELECT uuidv4()"); err != nil {
 		fmt.Println("denied:", err) // 42501
-	}
-}
-
-func mustExec(db *jed.Database, sql string) {
-	if _, err := db.Exec(context.Background(), sql); err != nil {
-		log.Fatal(err)
 	}
 }

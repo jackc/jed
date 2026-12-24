@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 
 	jed "github.com/jackc/jed/impl/go"
 	"github.com/jackc/jed/impl/go/hostext/inet"
@@ -115,17 +116,25 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	mustExec(db, "CREATE TABLE route (id i32 PRIMARY KEY, net cidr NOT NULL, gateway inet)")
-	mustExec(db, `INSERT INTO route VALUES
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
+
+	mustExec(db, "CREATE TABLE team_route (id i64 PRIMARY KEY REFERENCES teams(id), net cidr NOT NULL, gateway inet)")
+	mustExec(db, `INSERT INTO team_route VALUES
 		(1, '10.0.0.0/8', '10.0.0.1'),
 		(2, '10.1.0.0/16', '10.1.0.1'),
 		(3, '10.1.2.0/24', '10.1.2.1'),
 		(4, '0.0.0.0/0', '192.168.0.1')`)
 
 	// inet_ops is the default. Select the equality class explicitly for gateway.
-	mustExec(db, "CREATE INDEX route_net ON route USING gist (net inet_ops)")
-	mustExec(db, "CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)")
-	mustExec(db, "CREATE INDEX route_prefix ON route USING gist (masklen(net))")
+	mustExec(db, "CREATE INDEX route_net ON team_route USING gist (net inet_ops)")
+	mustExec(db, "CREATE INDEX route_gateway ON team_route USING gist (gateway gateway_eq_ops)")
+	mustExec(db, "CREATE INDEX route_prefix ON team_route USING gist (masklen(net))")
 
 	// A clean report can still list indexes that the host could not check.
 	report, err := db.IntegrityCheck(ctx, "main", jed.IntegrityCheckOptions{})
@@ -138,7 +147,7 @@ func main() {
 
 	// The -> result is an inet[] so we can take the first matching address.
 	var peer string
-	sql := "SELECT host((gateway -> '{::1,NULL,10.1.0.1}'::inet[])[1]) AS peer FROM route WHERE id = 1"
+	sql := "SELECT host((gateway -> '{::1,NULL,10.1.0.1}'::inet[])[1]) AS peer FROM team_route WHERE id = 1"
 	if err := db.QueryRow(ctx, sql).Scan(&peer); err != nil {
 		log.Fatal(err)
 	}
@@ -146,20 +155,20 @@ func main() {
 
 	// GiST checks the exact distance before returning the nearest gateway.
 	var nearest int32
-	sql = "SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1"
+	sql = "SELECT id FROM team_route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1"
 	if err := db.QueryRow(ctx, sql).Scan(&nearest); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println(nearest) // 2
 
 	// For a table of destinations, probe route_net once per outer row with
-	// SELECT d.addr, r.net FROM destinations d LEFT JOIN route r ON d.addr <<= r.net
+	// SELECT d.addr, r.net FROM destinations d LEFT JOIN team_route r ON d.addr <<= r.net
 	// The declared commutator lets the index on the right serve this predicate.
 
 	// Longest-prefix match: the routes whose network contains the address, most specific first.
 	// `net >>= $1` is a host operator; the index bounds the scan.
 	rows, err := db.Query(ctx,
-		"SELECT net, gateway FROM route WHERE net >>= $1 ORDER BY masklen(net) DESC", "10.1.2.77")
+		"SELECT net, gateway FROM team_route WHERE net >>= $1 ORDER BY masklen(net) DESC", "10.1.2.77")
 	if err != nil {
 		log.Fatal(err)
 	}

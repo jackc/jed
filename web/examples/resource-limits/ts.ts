@@ -1,10 +1,8 @@
-import { createDatabase, EngineError } from 'jed-ts';
+import { EngineError, openDatabase } from 'jed-ts';
 
-const db = await createDatabase('app.jed');
+const db = await openDatabase('tracker.jed');
 
 try {
-  // SELECT DISTINCT tag FROM events ORDER BY tag checks every tag for duplicates.
-  // Only unique tags incur a sort charge when a sort is needed.
   // Serve untrusted queries through a session with independent work and memory limits:
   //   maxCost         — a per-STATEMENT ceiling: one runaway query aborts 54P01.
   //   lifetimeMaxCost — a per-SESSION budget: the session's cumulative cost is capped, so a flood of
@@ -23,7 +21,7 @@ try {
     // The next statement reaches the budget and aborts with 54P02. Its
     // partial cost still counts, so the session is now spent.
     try {
-      await untrusted.execute('SELECT 1');
+      await untrusted.execute('SELECT DISTINCT event_name FROM activity ORDER BY event_name');
     } catch (e) {
       if (!(e instanceof EngineError) || e.code() !== '54P02') throw e;
       console.log('denied:', e.code()); // 54P02

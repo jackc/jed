@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 
@@ -64,16 +65,24 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	mustExec(db, "CREATE TABLE price (sku text PRIMARY KEY, amount cents NOT NULL, taxed yesno NOT NULL)")
-	mustExec(db, "CREATE INDEX price_amount ON price (amount)")
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
+
+	mustExec(db, "CREATE TABLE issue_price (issue_id i64 REFERENCES issues(id), sku text PRIMARY KEY, amount cents NOT NULL, taxed yesno NOT NULL)")
+	mustExec(db, "CREATE INDEX price_amount ON issue_price (amount)")
 	// Values built from the types are bound as parameters like any other.
-	if _, err := db.Exec(ctx, "INSERT INTO price VALUES ('tea', '$4.50', 'yes'), ('cake', '$12.00', 'yes'), ('jam', $1, $2)",
+	if _, err := db.Exec(ctx, "INSERT INTO issue_price VALUES (1, 'triage', '$4.50', 'yes'), (2, 'review', '$12.00', 'yes'), (3, 'test', $1, $2)",
 		cents.IntValue(375), yesno.BoolValue(false)); err != nil {
 		log.Fatal(err)
 	}
 
 	// The comparison seeks the index as it would an i64 key; the order is numeric.
-	rows, err := db.Query(ctx, "SELECT sku, amount, taxed FROM price WHERE amount < '$10.00' ORDER BY amount")
+	rows, err := db.Query(ctx, "SELECT sku, amount, taxed FROM issue_price WHERE amount < '$10.00' ORDER BY amount")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -82,7 +91,7 @@ func main() {
 		r := rows.Row()
 		n, _ := r[1].HostInt()
 		b, _ := r[2].HostBool()
-		// jam $3.75 (375) no (false), tea $4.50 (450) yes (true)
+		// test $3.75 (375) no (false), triage $4.50 (450) yes (true)
 		fmt.Printf("%s %s (%d) %s (%t)\n", r[0], r[1], n, r[2], b)
 	}
 	if err := rows.Err(); err != nil {
@@ -91,7 +100,7 @@ func main() {
 
 	// WHERE taxed alone is 42804 (a yesno is not a boolean); compare it instead.
 	var taxed int64
-	if err := db.QueryRow(ctx, "SELECT count(*) FROM price WHERE taxed = 'yes'").Scan(&taxed); err != nil {
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM issue_price WHERE taxed = 'yes'").Scan(&taxed); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("taxed:", taxed) // taxed: 2

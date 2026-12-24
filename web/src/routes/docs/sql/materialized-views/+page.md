@@ -1,39 +1,29 @@
 <script>
 	import LiveSql from '$lib/components/LiveSql.svelte';
 
-	const seed = `CREATE TABLE sale (
-  id     i32 PRIMARY KEY,
-  region text NOT NULL,
-  amount numeric(9,2) NOT NULL
-);
-INSERT INTO sale VALUES
-  (1, 'north', 120.00),
-  (2, 'north',  80.00),
-  (3, 'south', 200.00),
-  (4, 'west',   45.50);
-CREATE MATERIALIZED VIEW region_totals AS
-  SELECT region, count(*) AS sales, sum(amount) AS total
-  FROM sale
-  GROUP BY region;
-CREATE UNIQUE INDEX region_totals_region ON region_totals (region);`;
+	const seed = `CREATE MATERIALIZED VIEW project_totals AS
+  SELECT project_id, count(*) AS open_count
+  FROM issues WHERE status = 1
+  GROUP BY project_id;
+CREATE UNIQUE INDEX project_totals_id ON project_totals (project_id);`;
 
-	const query = `INSERT INTO sale VALUES (5, 'south', 99.99);
-SELECT region, sales, total FROM region_totals ORDER BY region;`;
+	const query = `UPDATE issues SET status = 0 WHERE id = 1;
+SELECT * FROM project_totals ORDER BY project_id;`;
 
-	const refresh = `INSERT INTO sale VALUES (5, 'south', 99.99);
-REFRESH MATERIALIZED VIEW region_totals;
-SELECT region, sales, total FROM region_totals ORDER BY region;`;
+	const refresh = `UPDATE issues SET status = 0 WHERE id = 1;
+REFRESH MATERIALIZED VIEW project_totals;
+SELECT * FROM project_totals ORDER BY project_id;`;
 
-	const noData = `REFRESH MATERIALIZED VIEW region_totals WITH NO DATA;
+	const noData = `REFRESH MATERIALIZED VIEW project_totals WITH NO DATA;
 SELECT name, populated FROM jed_matviews;`;
 
-	const explainSeed = `CREATE TABLE reading (id i32 PRIMARY KEY, sensor i32 NOT NULL, value i32 NOT NULL);
-INSERT INTO reading SELECT n, n % 500, n % 97 FROM generate_series(1, 5000) AS n;
-CREATE MATERIALIZED VIEW sensor_peak AS
-  SELECT sensor, max(value) AS peak FROM reading GROUP BY sensor;
-CREATE UNIQUE INDEX sensor_peak_sensor ON sensor_peak (sensor);`;
+	const explainSeed = `CREATE TABLE build_time (id i32 PRIMARY KEY, job i32 NOT NULL, value i32 NOT NULL);
+INSERT INTO build_time SELECT n, n % 500, n % 97 FROM generate_series(1, 5000) AS n;
+CREATE MATERIALIZED VIEW peak_duration AS
+  SELECT job, max(value) AS peak FROM build_time GROUP BY job;
+CREATE UNIQUE INDEX peak_duration_by_job ON peak_duration (job);`;
 
-	const explain = `EXPLAIN SELECT peak FROM sensor_peak WHERE sensor = 42;`;
+	const explain = `EXPLAIN SELECT peak FROM peak_duration WHERE job = 42;`;
 </script>
 
 <svelte:head>
@@ -48,29 +38,29 @@ time it is read, a materialized view runs it once and keeps the rows, like a tab
 they are until you refresh the view:
 
 ```sql
-CREATE MATERIALIZED VIEW region_totals AS
-  SELECT region, count(*) AS sales, sum(amount) AS total
-  FROM sale
-  GROUP BY region;
+CREATE MATERIALIZED VIEW project_totals AS
+  SELECT project_id, count(*) AS open_count
+  FROM issues WHERE status = 1
+  GROUP BY project_id;
 
-REFRESH MATERIALIZED VIEW region_totals;
+REFRESH MATERIALIZED VIEW project_totals;
 ```
 
-The panel below adds a sale and then reads the view. The new sale is not counted yet, because the
-view still holds the rows from when it was created:
+Close issue 1 and read the view. Project 2 still shows three open issues because the stored
+counts reflect the moment the view was created.
 
 <LiveSql demo="query" {seed} {query} rows={3} />
 
-A refresh runs the query again and replaces the stored rows:
+A refresh runs the query again and replaces the stored rows. Project 2 now has two open issues.
 
 <LiveSql demo="refresh" {seed} query={refresh} rows={3} />
 
 Things to try in the panels above:
 
-- Write to it — `DELETE FROM region_totals;` &rarr; error `42809`
-- Drop a table it reads — `DROP TABLE sale;` &rarr; error `2BP01`
-- Refresh it while readers keep working — `REFRESH MATERIALIZED VIEW CONCURRENTLY region_totals;`
-- See its columns — `SELECT name, type FROM jed_columns WHERE table_name = 'region_totals' ORDER BY ordinal;`
+- Write to it — `DELETE FROM project_totals;` &rarr; error `42809`
+- Drop a table it reads — `DROP TABLE issues;` &rarr; error `2BP01`
+- Refresh it while readers keep working — `REFRESH MATERIALIZED VIEW CONCURRENTLY project_totals;`
+- See its columns — `SELECT name, type FROM jed_columns WHERE table_name = 'project_totals' ORDER BY ordinal;`
 
 ## Creating one
 
@@ -107,7 +97,7 @@ materialized view that is being refreshed:
 
 <LiveSql demo="noData" {seed} query={noData} rows={1} />
 
-jed decides this from the statement as written, so `SELECT * FROM region_totals WHERE false` is
+jed decides this from the statement as written, so `SELECT * FROM project_totals WHERE false` is
 `55000` too. PostgreSQL skips that scan and returns no rows.
 
 ### `CONCURRENTLY`
@@ -130,9 +120,8 @@ the unique index reports `23505`, where PostgreSQL reports `21000`.
 ## Indexes, statistics, and plans
 
 The stored rows are read like a table's rows. You can create indexes on a materialized view (unique,
-expression, and partial indexes included), `ANALYZE` it, and the planner uses both. Here a lookup of
-one sensor's peak among 500 stored rows uses the unique index instead of computing 5,000 rows'
-`max`:
+expression, and partial indexes included), `ANALYZE` it, and the planner uses both. This example generates
+5,000 build times across 500 jobs. Looking up the longest build for job 42 uses the unique index.
 
 <LiveSql demo="explain" seed={explainSeed} query={explain} rows={3} />
 

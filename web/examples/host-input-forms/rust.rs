@@ -12,7 +12,7 @@ fn read_int(text: &str) -> jed::Result<i64> {
     })
 }
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ticks counts seconds; its typmod is a unit, so ticks(60) holds whole minutes. typmod_apply cuts
     // a value to the unit, and the typmod input reads text under the typmod as a count of units:
     // '5'::ticks(60) is 300 seconds, where the input followed by typmod_apply would give 0.
@@ -60,11 +60,12 @@ fn main() -> jed::Result<()> {
 
     let env = Environment::builder().register_type(ticks)?.register_type(stamp)?.build();
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
-    db.execute("CREATE TABLE timer (id i32 PRIMARY KEY, every ticks(60))", &[])?;
+    db.execute("CREATE TABLE issue_reminder (id i64 PRIMARY KEY REFERENCES issues(id), every ticks(60))", &[])?;
     // A store of text reads it under the column's typmod; a ticks value takes typmod_apply.
-    db.execute("INSERT INTO timer VALUES (1, '5'), (2, '125'::ticks)", &[])?;
-    for row in db.query("SELECT every FROM timer ORDER BY id", &[])? {
+    db.execute("INSERT INTO issue_reminder VALUES (1, '5'), (2, '125'::ticks)", &[])?;
+    for row in db.query("SELECT every FROM issue_reminder ORDER BY id", &[])? {
         println!("{}", row?[0].render()); // 300s, 120s
     }
 
@@ -79,7 +80,7 @@ fn main() -> jed::Result<()> {
     }
 
     // A STABLE input cannot back an index expression (42P17), as timestamptz's cannot.
-    db.execute("CREATE TABLE ev (id i32 PRIMARY KEY, at stamp, t text)", &[])?;
+    db.execute("CREATE TABLE ev (id i64 PRIMARY KEY REFERENCES issues(id), at stamp, t text)", &[])?;
     let err = db.execute("CREATE INDEX ev_t ON ev ((t::stamp))", &[]).expect_err("expected 42P17");
     println!("{} {}", err.code(), err.message);
 

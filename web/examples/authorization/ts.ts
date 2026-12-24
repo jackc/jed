@@ -1,10 +1,7 @@
-import { createDatabase, EngineError, PrivilegeSet } from 'jed-ts';
+import { openDatabase, EngineError, PrivilegeSet } from 'jed-ts';
 
-const db = await createDatabase('app.jed');
+const db = await openDatabase('tracker.jed');
 try {
-  await db.execute('CREATE TABLE report (id i32 PRIMARY KEY, body text)');
-  await db.execute("INSERT INTO report VALUES (1, 'hello')");
-
   // Serve untrusted queries through a SESSION granted ONLY read access: defaultPrivileges = {select}
   // (a read-only envelope) with DDL disabled. A session is a handle minted from the database that
   // shares its committed state. The engine enforces the envelope at name resolution — any write or
@@ -14,12 +11,12 @@ try {
     allowDdl: false
   });
   try {
-    await untrusted.execute('SELECT body FROM report'); // ok
+    await untrusted.execute('SELECT title FROM issues'); // ok
     try {
-      await untrusted.execute('DELETE FROM report');
+      await untrusted.execute('DELETE FROM issues');
     } catch (e) {
       if (!(e instanceof EngineError) || e.code() !== '42501') throw e;
-      console.log('denied'); // 42501 permission denied for table report
+      console.log('denied'); // 42501 permission denied for table issues
     }
   } finally {
     await untrusted.close(); // release the session (and its reader pin)

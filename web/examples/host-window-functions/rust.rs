@@ -1,4 +1,4 @@
-use jed::{Database, Environment, HostFunction, MemoryOptions, Value, Volatility, WindowSeek};
+use jed::{Database, Environment, HostFunction, OpenOptions, Value, Volatility, WindowSeek};
 
 fn main() -> jed::Result<()> {
     // prev(value, n DEFAULT 1): the value n rows before the current one in its partition, NULL
@@ -49,29 +49,23 @@ fn main() -> jed::Result<()> {
         .register_function(prev)?
         .register_function(spread)?
         .build();
-    let db = Database::create_memory(MemoryOptions {
+    let db = Database::open_with_options("tracker.jed", OpenOptions {
         environment: env,
         ..Default::default()
     })?;
-    for sql in [
-        "CREATE TABLE readings (id i64 PRIMARY KEY, sensor text, v i64)",
-        "INSERT INTO readings VALUES (1, 'a', 10), (2, 'a', 14), (3, 'a', 11), (4, 'b', 7), (5, 'b', 9)",
-    ] {
-        db.execute(sql, &[])?;
-    }
 
     // A window function is called with OVER, as row_number or lag is.
     for row in db.query(
-        "SELECT id, prev(v) OVER w, spread(v) OVER (w ROWS 1 PRECEDING)
-         FROM readings WINDOW w AS (PARTITION BY sensor ORDER BY id) ORDER BY id",
+        "SELECT id, prev(priority) OVER w, spread(priority) OVER (w ROWS 1 PRECEDING)
+         FROM issues WHERE id <= 5 WINDOW w AS (PARTITION BY project_id ORDER BY id) ORDER BY id",
         &[],
     )? {
         let row = row?;
         // 1 NULL 0
-        // 2 10 4
-        // 3 14 3
-        // 4 NULL 0
-        // 5 7 2
+        // 2 0 1
+        // 3 NULL 0
+        // 4 1 0
+        // 5 NULL 0
         println!(
             "{} {} {}",
             row[0].render(),

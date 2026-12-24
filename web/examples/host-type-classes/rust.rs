@@ -1,6 +1,6 @@
 use jed::{Database, EngineError, Environment, HostIntClass, HostType, MemoryOptions, SqlState};
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // cents is a non-negative amount of money written "$12.34". It claims the int64 layout class, so jed stores,
     // keys, sorts and costs it exactly like an i64, and the input and output see an i64, not bytes.
     let cents = HostType::new_int(
@@ -45,30 +45,31 @@ fn main() -> jed::Result<()> {
         environment: env,
         ..Default::default()
     })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
     db.execute(
-        "CREATE TABLE price (sku text PRIMARY KEY, amount cents NOT NULL, taxed yesno NOT NULL)",
+        "CREATE TABLE issue_price (issue_id i64 REFERENCES issues(id), sku text PRIMARY KEY, amount cents NOT NULL, taxed yesno NOT NULL)",
         &[],
     )?;
-    db.execute("CREATE INDEX price_amount ON price (amount)", &[])?;
+    db.execute("CREATE INDEX price_amount ON issue_price (amount)", &[])?;
     // Values built from the types are bound as parameters like any other.
     db.execute(
-        "INSERT INTO price VALUES ('tea', '$4.50', 'yes'), ('cake', '$12.00', 'yes'), ('jam', $1, $2)",
+        "INSERT INTO issue_price VALUES (1, 'triage', '$4.50', 'yes'), (2, 'review', '$12.00', 'yes'), (3, 'test', $1, $2)",
         &[handle.int_value(375), yesno_handle.bool_value(false)],
     )?;
 
     // The comparison seeks the index as it would an i64 key; the order is numeric.
-    let sql = "SELECT sku, amount, taxed FROM price WHERE amount < '$10.00' ORDER BY amount";
+    let sql = "SELECT sku, amount, taxed FROM issue_price WHERE amount < '$10.00' ORDER BY amount";
     for row in db.query(sql, &[])? {
         let row = row?;
         let n = row[1].as_host_int().unwrap_or_default();
         let b = row[2].as_host_bool().unwrap_or_default();
-        // jam $3.75 (375) no (false), tea $4.50 (450) yes (true)
+        // test $3.75 (375) no (false), triage $4.50 (450) yes (true)
         println!("{} {} ({n}) {} ({b})", row[0].render(), row[1].render(), row[2].render());
     }
 
     // WHERE taxed alone is 42804 (a yesno is not a boolean); compare it instead.
-    for row in db.query("SELECT count(*) FROM price WHERE taxed = 'yes'", &[])? {
+    for row in db.query("SELECT count(*) FROM issue_price WHERE taxed = 'yes'", &[])? {
         println!("taxed: {}", row?[0].render()); // taxed: 2
     }
 

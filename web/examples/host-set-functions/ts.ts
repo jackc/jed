@@ -57,15 +57,14 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
-// const db = await createMemoryDatabase({
+// import { openDatabase } from 'jed-ts';
+// const db = await openDatabase('tracker.jed', {
 //   extensionModule: new URL('./set-functions.ts', import.meta.url).href
 // });
-// await db.execute('CREATE TABLE notes (id i64 PRIMARY KEY, body text)');
-// await db.execute("INSERT INTO notes VALUES (1, 'hello set world'), (2, 'two words')");
 // // A set function is a FROM item; its arguments may read earlier FROM items (implicitly LATERAL).
-// await db.all('SELECT n.id, w.pos, w.word FROM notes AS n, words(n.body) AS w ORDER BY n.id, w.pos');
-// // [{ id: 1n, pos: 1n, word: 'hello' }, { id: 1n, pos: 2n, word: 'set' }, …, { id: 2n, pos: 2n, word: 'words' }]
+// console.log(await db.all('SELECT i.id, w.pos, w.word FROM issues AS i, words(i.title) AS w WHERE i.id <= 2 ORDER BY i.id, w.pos'));
+// // [{ id: 1n, pos: 1n, word: 'Document' }, { id: 1n, pos: 2n, word: 'dashboard' }, …, { id: 2n, pos: 3n, word: 'search' }]
 // // LIMIT stops the stream: the kernel is asked for three rows of a billion.
-// await db.all('SELECT * FROM countdown(1000000000) LIMIT 3');
+// console.log(await db.all('SELECT * FROM countdown(1000000000) LIMIT 3'));
 // // [{ countdown: 1000000000n }, { countdown: 999999999n }, { countdown: 999999998n }]
 // await db.close();

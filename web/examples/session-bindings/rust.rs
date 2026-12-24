@@ -1,5 +1,5 @@
 use jed::{
-    Database, Environment, HostFunction, MemoryOptions, ScalarType, SessionBindings, SessionKey,
+    Database, Environment, HostFunction, OpenOptions, ScalarType, SessionBindings, SessionKey,
     SessionOptions, Value, Volatility,
 };
 
@@ -15,23 +15,24 @@ fn reader(name: &str, key: SessionKey<i64>) -> HostFunction {
 }
 
 fn main() -> jed::Result<()> {
-    let tenant = SessionKey::<i64>::new();
+    let project = SessionKey::<i64>::new();
     let days = SessionKey::with_initializer(|| 30_i64);
     let environment = Environment::builder()
-        .register_function(reader("current_tenant_id", tenant.clone()))?
+        .register_function(reader("current_project_id", project.clone()))?
         .register_function(reader("retention_days", days.clone()))?
         .build();
-    let db = Database::create_memory(MemoryOptions {
+    let db = Database::open_with_options("tracker.jed", OpenOptions {
         environment,
         ..Default::default()
     })?;
 
     let stmt = db.prepare(
-        "SELECT current_tenant_id(), retention_days(), timestamptz '2024-01-15 12:00:00+00'",
+        "SELECT project_name, retention_days(), timestamptz '2024-01-15 12:00:00+00'
+         FROM projects WHERE id = current_project_id()",
     )?;
     for bindings in [
-        SessionBindings::new([tenant.bind(42)])?, // first read initializes 30 days
-        SessionBindings::new([tenant.bind(7), days.bind(90)])?, // skips the initializer
+        SessionBindings::new([project.bind(2)])?, // first read initializes 30 days
+        SessionBindings::new([project.bind(7), days.bind(90)])?, // skips the initializer
     ] {
         let mut s = db.session(SessionOptions {
             bindings,
@@ -40,7 +41,7 @@ fn main() -> jed::Result<()> {
         });
         let row = s.query_prepared(&stmt, &[])?.next().unwrap()?;
         println!(
-            "tenant {}, keep {} days at {}",
+            "{}, keep {} days at {}",
             row[0].render(),
             row[1].render(),
             s.render(&row[2])?

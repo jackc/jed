@@ -1,19 +1,7 @@
 <script>
 	import LiveSql from '$lib/components/LiveSql.svelte';
 
-	const seed = `CREATE TABLE event (
-  id       i32 PRIMARY KEY,
-  category i32,
-  label    text
-);
-CREATE INDEX event_category_idx ON event (category);
-INSERT INTO event VALUES
-  (1, 0, 'one'),   (2, 0, 'two'),   (3, 0, 'three'),
-  (4, 0, 'four'),  (5, 0, 'five'),  (6, 0, 'six'),
-  (7, 0, 'seven'), (8, 0, 'eight'), (9, 1, 'rare'),
-  (10, NULL, NULL);`;
-
-	const query = `ANALYZE event (category, label);
+	const query = `ANALYZE issues (project_id, title);
 SELECT table_name, column_name, analyzed_rows, is_stale,
        null_count, distinct_count, average_width, mcv_count, histogram_count
 FROM jed_statistics
@@ -39,11 +27,10 @@ The command accepts one ordinary table in `main`, `temp`, or an attached databas
 collects every column; the second replaces only the listed column facts. Database-wide ANALYZE,
 per-column targets, options such as `VERBOSE`, and automatic/background collection are not supported.
 
-Run the live example, then change the final query to `EXPLAIN SELECT id FROM event WHERE category =
-0`. The common value is estimated from its most-common-value bucket, so a full scan can beat an index
-path that would fetch nearly every row. Try `category = 1` to see the rare-value path.
+Run the live example, then change the final query to `EXPLAIN SELECT id FROM issues WHERE project_id = 1`. The common value is estimated from its most-common-value bucket, so a full scan can beat an index
+path that would fetch many rows. Try `project_id = 3` and compare the estimated row counts.
 
-<LiveSql {seed} {query} rows={8} />
+<LiveSql {query} rows={8} />
 
 ## Deterministic by construction
 
@@ -58,7 +45,7 @@ Distribution statistics cover canonically ordered scalar and range columns. Comp
 
 Each histogram bucket holds about 1% of the non-MCV rows. For integer, `date`, `timestamp`,
 `timestamptz`, and `decimal` columns a range bound inside a bucket is placed by its numeric distance
-between the bucket's bounds, so `customer_id BETWEEN 4000 AND 4005` estimates a few dozen rows rather
+between the bucket's bounds, so `issue_id BETWEEN 4000 AND 4005` estimates a few dozen rows rather
 than zero or a whole bucket. That arithmetic is exact integer arithmetic, so every core gives the same
 estimate. Other types count whole buckets.
 
@@ -72,11 +59,11 @@ picks the GIN index, a tag in nearly every row picks a full scan, and an `@>` of
 their frequencies rarest first.
 
 ```sql
-CREATE TABLE post (id i32 PRIMARY KEY, tags text[]);
-CREATE INDEX post_tags ON post USING gin (tags);
+CREATE TABLE issue_metadata (id i32 PRIMARY KEY, tags text[]);
+CREATE INDEX issue_metadata_tags ON issue_metadata USING gin (tags);
 -- ... load rows ...
-ANALYZE post;
-EXPLAIN SELECT id FROM post WHERE tags @> '{rare-tag}'::text[];
+ANALYZE issue_metadata;
+EXPLAIN SELECT id FROM issue_metadata WHERE tags @> '{rare-tag}'::text[];
 ```
 
 A term missing from a fresh list that holds every term in the table is estimated at zero rows; after
@@ -84,7 +71,7 @@ later writes, or when the list was truncated, a missing term gets a small positi
 
 ## Parameters get the same estimates
 
-A bound parameter is estimated like the literal it carries: `WHERE category = $1` and
+A bound parameter is estimated like the literal it carries: `WHERE project_id = $1` and
 `tags @> ARRAY[$1]` use the MCV list, histogram, and GIN terms for each execution's value, because
 every execution is planned with its values (its *custom plan* —
 [prepared statements](../../api/queries/)). `EXPLAIN` given bound values shows that plan; without
@@ -103,7 +90,7 @@ Low-cardinality distinct counts stay fixed while key-like counts scale proportio
 always explicit:
 
 ```sql
-ANALYZE event (category); -- label's existing fact is untouched
+ANALYZE issues (project_id); -- title's existing fact is untouched
 ```
 
 Statistics persist in the single database file and participate in prepared-plan cache validity.

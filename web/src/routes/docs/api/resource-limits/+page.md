@@ -34,6 +34,10 @@ fails with `22023`. That holds for `SessionOptions`, the `Session` setters (whic
 the create and open options, and `SetMaxStorageBytes`. The defaults are the ones on this page, so
 `MaxCost: 0` is still unlimited.
 
+Open [`tracker.jed`](../opening-a-database/) and set a session budget of three units.
+The first query uses two. Listing distinct event names in `activity` then exhausts the
+budget before the result is ready.
+
 <CodeTabs topic="resource-limits" />
 
 ## How the budget behaves
@@ -95,9 +99,9 @@ date, timestamp, uuid, and other fixed-width keys charge nothing. So a query tha
 value across many rows and sorts or deduplicates them pays for the value in every row, and
 `max_cost` stops it. A sort that an index or the primary key makes unnecessary charges nothing.
 
-For example, `SELECT DISTINCT tag FROM events ORDER BY tag` checks each
-input tag for duplicates. If a sort is needed, it charges only the unique
-tags. This applies to plain column projections and column ordering without
+For example, `SELECT DISTINCT event_name FROM activity ORDER BY event_name` checks each
+event name for duplicates. If a sort is needed, it charges only the unique
+names. This applies to plain column projections and column ordering without
 a linguistic collation. OFFSET and LIMIT apply after sorting.
 
 ## Query memory budget

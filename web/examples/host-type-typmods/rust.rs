@@ -1,6 +1,6 @@
 use jed::{Database, EngineError, Environment, HostType, MemoryOptions, SqlState};
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tag is text with an optional length, as varchar(n) is: tag(12) holds at most 12 characters.
     // typmod_in reads the modifier, typmod_out renders it back, and typmod_apply coerces a value to
     // it — an explicit cast cuts the text, a store into a tag(n) column raises 22001.
@@ -61,18 +61,19 @@ fn main() -> jed::Result<()> {
     let env = Environment::builder().register_type(tag)?.register_type(octets)?.build();
 
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
-    db.execute("CREATE TABLE post (id i32 PRIMARY KEY, tags tag(12)[])", &[])?;
-    db.execute("INSERT INTO post VALUES (1, '{sql,embedded}')", &[])?;
+    db.execute("CREATE TABLE issue_tags (id i64 PRIMARY KEY REFERENCES issues(id), tags tag(12)[])", &[])?;
+    db.execute("INSERT INTO issue_tags VALUES (1, '{sql,embedded}')", &[])?;
     // A store checks every element against tag(12).
     let err = db
-        .execute("INSERT INTO post VALUES (2, '{a-much-too-long-tag}')", &[])
+        .execute("INSERT INTO issue_tags VALUES (2, '{a-much-too-long-tag}')", &[])
         .expect_err("expected 22001");
     assert_eq!(err.state, SqlState::StringDataRightTruncation);
     // An explicit cast cuts instead, and jed_columns names the type with its modifier.
     for row in db.query(
         "SELECT 'a-much-too-long-tag'::tag(6), octets(pair,1,quad) 'abcdefgh',
-            (SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags')",
+            (SELECT type FROM jed_columns WHERE table_name = 'issue_tags' AND name = 'tags')",
         &[],
     )? {
         let row = row?;

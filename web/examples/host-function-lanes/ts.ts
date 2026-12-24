@@ -65,11 +65,14 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
+// import { readFile } from 'node:fs/promises';
+// import { createMemoryDatabase } from 'jed-ts';
 // const db = await createMemoryDatabase({
 //   extensionModule: new URL('./line-total.ts', import.meta.url).href
 // });
-// await db.execute("CREATE TABLE line (id i32 PRIMARY KEY, item text, price_cents i64, qty i32)");
-// await db.execute("INSERT INTO line VALUES (1, 'mug', 1250, 2), (2, 'notebook', 400, 5), (3, 'pen', 150, NULL)");
-// await db.all('SELECT shout(item) AS item, line_total(price_cents, qty) AS total FROM line ORDER BY id');
-// // [{ item: 'MUG', total: 2500n }, { item: 'NOTEBOOK', total: 2000n }, { item: 'PEN', total: null }]
+// await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
+// await db.execute("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price_cents i64, qty i32)");
+// await db.execute("INSERT INTO issue_expense VALUES (1, 'review', 1250, 2), (2, 'audit', 400, 5), (3, 'scan', 150, NULL)");
+// console.log(await db.all('SELECT shout(item) AS item, line_total(price_cents, qty) AS total FROM issue_expense ORDER BY id'));
+// // [{ item: 'REVIEW', total: 2500n }, { item: 'AUDIT', total: 2000n }, { item: 'SCAN', total: null }]
 // await db.close();

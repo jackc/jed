@@ -1,7 +1,5 @@
-// The docs sidebar structure (CLAUDE.md §6). Two content axes, kept as separate sections (the user
-// note): the EMBEDDING API (per-language, switched by the nav selector) and the SQL itself
-// (language-neutral, with live runnable panels), plus a generated REFERENCE. hrefs are base-relative
-// (the layout prepends $app/paths base) and end in '/' to match trailingSlash: 'always'.
+// The docs sidebar and sitemap share these base-relative links.
+// The layout prepends $app/paths base. Keep the trailing slash on page URLs.
 
 export type DocLink = { title: string; href: string };
 export type DocSection = { title: string; links: DocLink[] };
@@ -12,8 +10,20 @@ export const DOCS_NAV: readonly DocSection[] = [
     links: [
       { title: 'Introduction', href: '/docs/' },
       { title: 'Installation', href: '/docs/install/' },
+      { title: 'Sample database', href: '/docs/sample-database/' },
       { title: 'Preview status', href: '/docs/status/' },
       { title: 'Release & upgrade notes', href: '/docs/releases/' }
+    ]
+  },
+  {
+    title: 'SQL reference',
+    links: [
+      { title: 'Statements', href: '/docs/reference/statements/' },
+      { title: 'Keywords', href: '/docs/reference/keywords/' },
+      { title: 'Clauses', href: '/docs/reference/clauses/' },
+      { title: 'Expressions', href: '/docs/reference/expressions/' },
+      { title: 'Lexical structure', href: '/docs/reference/lexical/' },
+      { title: 'PostgreSQL differences', href: '/docs/reference/postgresql/' }
     ]
   },
   {
@@ -32,7 +42,7 @@ export const DOCS_NAV: readonly DocSection[] = [
     ]
   },
   {
-    title: 'SQL',
+    title: 'SQL guides',
     links: [
       { title: 'Types', href: '/docs/sql/types/' },
       { title: 'Tables & constraints', href: '/docs/sql/tables/' },
@@ -52,7 +62,7 @@ export const DOCS_NAV: readonly DocSection[] = [
     ]
   },
   {
-    title: 'Reference',
+    title: 'Catalogs',
     links: [
       { title: 'Types', href: '/docs/reference/types/' },
       { title: 'Functions & operators', href: '/docs/reference/functions/' },

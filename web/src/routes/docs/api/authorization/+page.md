@@ -38,6 +38,9 @@ one of the application's named kernels rather than one of jed's own (`42501` whe
 `SessionOptions.AllowHostKernels`, `Session.SetAllowHostKernels`; see
 [Functions](../../sql/functions/#who-may-define-functions)).
 
+The example opens [`tracker.jed`](../opening-a-database/) and grants a session read access.
+It can list issue titles. Attempting to delete the issues raises `42501`.
+
 <CodeTabs topic="authorization" />
 
 ## What each statement needs

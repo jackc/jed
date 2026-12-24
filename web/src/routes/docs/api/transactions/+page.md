@@ -36,6 +36,10 @@ other effects. Temporary-only changes stay in the session; attachment-only chang
 changed attached database. A query that advances a sequence still writes, even if it returns no rows.
 The read-only `view` helper remains useful for enforcing access restrictions and avoiding writer contention.
 
+Open a [fresh copy of `tracker.jed`](../opening-a-database/). Raise issue 1's priority and
+assign it to User 17 in a single transaction. A failure during assignment also undoes the
+priority change.
+
 <CodeTabs topic="transactions" />
 
 In Go, call `db.BeginFunc(ctx, jed.TxOptions{}, fn)` for a read-write transaction or
@@ -59,12 +63,12 @@ ordinary SQL on the open transaction — there are no extra API methods:
 
 ```sql
 BEGIN;
-INSERT INTO accounts VALUES (1, 100);
-SAVEPOINT before_bonus;
-INSERT INTO accounts VALUES (2, 50);
-ROLLBACK TO SAVEPOINT before_bonus;   -- undoes the second insert only
-RELEASE SAVEPOINT before_bonus;       -- forgets the savepoint, keeps the work
-COMMIT;                               -- commits account 1
+UPDATE issues SET priority = 2 WHERE id = 1;
+SAVEPOINT before_assignment;
+INSERT INTO assignments VALUES (1, 17);
+ROLLBACK TO SAVEPOINT before_assignment;  -- discard the new assignment
+RELEASE SAVEPOINT before_assignment;
+COMMIT;                                   -- keep the priority change
 ```
 
 `ROLLBACK TO` undoes everything since the savepoint — rows, schema changes, sequence advances,

@@ -8,14 +8,14 @@ import (
 	jed "github.com/jackc/jed/impl/go"
 )
 
-// Account maps a result row by column name (the `db:"…"` tags), for RowToStructByName below.
-type Account struct {
-	ID   int64  `db:"id"`
-	Name string `db:"name"`
+// Issue maps a result row by column name (the `db:"…"` tags), for RowToStructByName below.
+type Issue struct {
+	ID    int64  `db:"id"`
+	Title string `db:"title"`
 }
 
 func main() {
-	db, err := jed.Open("app.jed", jed.OpenOptions{})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -24,8 +24,10 @@ func main() {
 	ctx := context.Background()
 
 	// Bind the same arguments to $1, $2, $3 for both calls. EXPLAIN leaves the table unchanged.
-	const insert = "INSERT INTO account (id, name, balance) VALUES ($1, $2, $3)"
-	args := []any{1, "Ada", int64(100)}
+	const insert = `INSERT INTO issues
+		  (id, title, priority, project_id, author_id, milestone_id, status, created, updated)
+		VALUES ($1, $2, $3, 1, 3, 1, 1, 20454, 20454)`
+	args := []any{101, "Fix export", int64(2)}
 	var depth int32
 	var node, detail string
 	var estRows, estCost int64
@@ -33,7 +35,7 @@ func main() {
 	if err := plan.Scan(&depth, &node, &detail, &estRows, &estCost); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(node) // Insert account
+	fmt.Println(node) // Insert issues
 
 	// Exec executes the INSERT and returns a command tag.
 	if _, err := db.Exec(ctx, insert, args...); err != nil {
@@ -42,30 +44,35 @@ func main() {
 
 	// QueryRow + Scan reads one row into typed destinations (database/sql's shape). It returns
 	// jed.ErrNoRows when empty; a *jed.Null[T] (or *any) destination accepts a NULL column.
-	var balance int64
-	if err := db.QueryRow(ctx, "SELECT balance FROM account WHERE id = $1", 1).Scan(&balance); err != nil {
+	var priority int64
+	if err := db.QueryRow(ctx, "SELECT priority FROM issues WHERE id = $1", 101).Scan(&priority); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("balance = %d\n", balance)
+	fmt.Printf("priority = %d\n", priority)
 
 	// A finite outer window can stop a single-use inline scan early.
-	const sample = "WITH a AS (SELECT name, balance FROM account) SELECT name FROM a WHERE balance > 0 LIMIT 1"
+	const sample = `WITH backlog AS (SELECT title, status FROM issues)
+		SELECT title FROM backlog WHERE status = 1 LIMIT 1`
 	var name string
 	if err := db.QueryRow(ctx, sample).Scan(&name); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println("an account with a positive balance:", name)
+	fmt.Println("an open issue:", name)
 
-	// Count positive balances among the first ten accounts by id.
-	const firstTen = "SELECT count(*) FROM (SELECT balance FROM account ORDER BY id LIMIT 10) a WHERE balance > 0"
-	var positiveCount int64
-	if err := db.QueryRow(ctx, firstTen).Scan(&positiveCount); err != nil {
+	// Count open issues among the first ten by id.
+	const firstTen = "SELECT count(*) FROM (SELECT status FROM issues ORDER BY id LIMIT 10) a WHERE status = 1"
+	var openCount int64
+	if err := db.QueryRow(ctx, firstTen).Scan(&openCount); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println("positive balances in the first ten accounts", positiveCount)
+	fmt.Println("open issues in the first ten", openCount)
 
-	// Filter the first ten accounts, then group the survivors by name.
-	const grouped = "WITH sample AS (SELECT name, balance FROM account ORDER BY id LIMIT 10), positive AS (SELECT name FROM sample WHERE balance > 0) SELECT name, count(*) AS n FROM positive GROUP BY name ORDER BY name"
+	// Group the open issues in that sample by project.
+	const grouped = `WITH sample AS (SELECT project_id, status FROM issues ORDER BY id LIMIT 10),
+		     backlog AS (SELECT project_id FROM sample WHERE status = 1)
+		SELECT p.project_name, count(*) AS n
+		FROM backlog JOIN projects p ON p.id = backlog.project_id
+		GROUP BY p.project_name ORDER BY p.project_name`
 	byName, err := db.Query(ctx, grouped)
 	if err != nil {
 		log.Fatal(err)
@@ -83,33 +90,33 @@ func main() {
 
 	// A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
 	const unmatched = `SELECT count(*) AS missing
-FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)
-LEFT JOIN account AS a ON a.id = requested.id
-WHERE a.id IS NULL`
+FROM (VALUES ($1::i64), ($2::i64)) AS requested(id)
+LEFT JOIN issues AS i ON i.id = requested.id
+WHERE i.id IS NULL`
 	var missing int64
-	if err := db.QueryRow(ctx, unmatched, 1, 2).Scan(&missing); err != nil {
+	if err := db.QueryRow(ctx, unmatched, 101, 102).Scan(&missing); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("missing accounts = %d\n", missing)
+	fmt.Printf("missing issues = %d\n", missing)
 
 	// Collect one ordered column as an array and read its SQL text form.
-	const positive = "SELECT ARRAY(SELECT id FROM account WHERE balance > 0 ORDER BY id)::text AS ids"
+	const backlog = "SELECT ARRAY(SELECT id FROM issues WHERE status = 1 ORDER BY id)::text AS ids"
 	var ids string
-	if err := db.QueryRow(ctx, positive).Scan(&ids); err != nil {
+	if err := db.QueryRow(ctx, backlog).Scan(&ids); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("positive balances: %s\n", ids)
+	fmt.Printf("open issues: %s\n", ids)
 
 	// Query + the MapRows iterator (Go 1.23+) maps each row to a struct by column name and ranges
 	// them; the cursor closes on loop exit, and a stream error surfaces as the loop's err.
-	rows, err := db.Query(ctx, "SELECT id, name FROM account ORDER BY id")
+	rows, err := db.Query(ctx, "SELECT id, title FROM issues ORDER BY id")
 	if err != nil {
 		log.Fatal(err)
 	}
-	for acct, err := range jed.MapRows(rows, jed.RowToStructByName[Account]) {
+	for issue, err := range jed.MapRows(rows, jed.RowToStructByName[Issue]) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("%d: %s\n", acct.ID, acct.Name)
+		fmt.Printf("%d: %s\n", issue.ID, issue.Title)
 	}
 }

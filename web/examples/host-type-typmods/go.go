@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"unicode/utf8"
 
@@ -79,21 +80,29 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	if _, err := db.Exec(ctx, "CREATE TABLE post (id i32 PRIMARY KEY, tags tag(12)[])"); err != nil {
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
 		log.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, "INSERT INTO post VALUES (1, '{sql,embedded}')"); err != nil {
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
+
+	if _, err := db.Exec(ctx, "CREATE TABLE issue_tags (id i64 PRIMARY KEY REFERENCES issues(id), tags tag(12)[])"); err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, "INSERT INTO issue_tags VALUES (1, '{sql,embedded}')"); err != nil {
 		log.Fatal(err)
 	}
 	// A store checks every element against tag(12).
-	_, err = db.Exec(ctx, "INSERT INTO post VALUES (2, '{a-much-too-long-tag}')")
+	_, err = db.Exec(ctx, "INSERT INTO issue_tags VALUES (2, '{a-much-too-long-tag}')")
 	var ee *jed.EngineError
 	if !errors.As(err, &ee) || ee.State != jed.StringDataRightTruncation {
 		log.Fatalf("expected 22001, got %v", err)
 	}
 	// An explicit cast cuts instead, and jed_columns names the type with its modifier.
 	row, err := db.Query(ctx, `SELECT 'a-much-too-long-tag'::tag(6), octets(pair,1,quad) 'abcdefgh',
-		(SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags')`)
+		(SELECT type FROM jed_columns WHERE table_name = 'issue_tags' AND name = 'tags')`)
 	if err != nil {
 		log.Fatal(err)
 	}

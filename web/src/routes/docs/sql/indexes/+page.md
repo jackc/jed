@@ -1,65 +1,39 @@
 <script>
 	import LiveSql from '$lib/components/LiveSql.svelte';
 
-	const orderedSeed = `CREATE TABLE city (
-  id     i32 PRIMARY KEY,
-  name   text NOT NULL,
-  region i32 NOT NULL
+	const orderedQuery = `SELECT title FROM issues WHERE project_id = 3 ORDER BY title;`;
+
+	const sortSeed = `CREATE TABLE contributor_scores (
+  id          i32 PRIMARY KEY,
+  contributor text NOT NULL,
+  points      i32
 );
-CREATE INDEX city_region ON city (region);
-INSERT INTO city VALUES
-  (1, 'Tokyo',  1),
-  (2, 'Osaka',  1),
-  (3, 'Paris',  2),
-  (4, 'Lyon',   2),
-  (5, 'Kyoto',  1);`;
+CREATE INDEX points_by_contributor ON contributor_scores (points DESC);
+INSERT INTO contributor_scores
+  SELECT p.id, p.display_name, s.points
+  FROM people p
+  JOIN (VALUES (1, 90), (2, NULL), (3, 75), (4, 98), (5, 61))
+    AS s(person_id, points) ON p.id = s.person_id;`;
 
-	const orderedQuery = `SELECT name FROM city WHERE region = 1 ORDER BY name;`;
-
-	const sortSeed = `CREATE TABLE score (
-  id     i32 PRIMARY KEY,
-  player text NOT NULL,
-  points i32
-);
-CREATE INDEX score_points ON score (points DESC);
-INSERT INTO score VALUES
-  (1, 'ada',   90),
-  (2, 'grace', NULL),
-  (3, 'linus', 75),
-  (4, 'barb',  98),
-  (5, 'ken',   61);`;
-
-	const sortQuery = `SELECT player, points FROM score
+	const sortQuery = `SELECT contributor, points FROM contributor_scores
 ORDER BY points DESC
 LIMIT 3;`;
 
-	const exprSeed = `CREATE TABLE account (
+	const exprSeed = `CREATE TABLE contributor_email (
   id    i32 PRIMARY KEY,
   email text NOT NULL
 );
-CREATE UNIQUE INDEX ON account (lower(email));
-INSERT INTO account VALUES
+CREATE UNIQUE INDEX ON contributor_email (lower(email));
+INSERT INTO contributor_email VALUES
   (1, 'Ada@Example.com'),
   (2, 'grace@example.com');`;
 
-	const exprQuery = `SELECT id FROM account WHERE lower(email) = 'ada@example.com';`;
+	const exprQuery = `SELECT id FROM contributor_email WHERE lower(email) = 'ada@example.com';`;
 
-	const partialSeed = `CREATE TABLE orders (
-  id       i32 PRIMARY KEY,
-  status   text NOT NULL,
-  customer i32  NOT NULL
-);
-CREATE INDEX orders_active ON orders (customer)
-  WHERE status = 'active';
-INSERT INTO orders VALUES
-  (1, 'active',    10),
-  (2, 'shipped',   10),
-  (3, 'active',    20),
-  (4, 'active',    10),
-  (5, 'cancelled', 20);`;
+	const partialSeed = `CREATE INDEX open_by_priority ON issues (priority) WHERE status = 1;`;
 
-	const partialQuery = `SELECT id FROM orders
-WHERE status = 'active' AND customer = 10
+	const partialQuery = `SELECT id, title FROM issues
+WHERE status = 1 AND priority = 1
 ORDER BY id;`;
 
 	const softSeed = `CREATE TABLE task (
@@ -81,81 +55,81 @@ WHERE deleted_at IS NULL
 ORDER BY priority
 LIMIT 2;`;
 
-	const nullSeed = `CREATE TABLE accounts (id int PRIMARY KEY, email text, deleted_at timestamptz);
-CREATE UNIQUE INDEX active_email ON accounts (email) WHERE deleted_at IS NULL;
-INSERT INTO accounts VALUES (1, 'ada@example.com', NULL), (2, 'ada@example.com', '2024-01-01 00:00:00+00');`;
-	const nullQuery = `SELECT id FROM accounts WHERE deleted_at IS NULL AND email = 'ada@example.com';`;
+	const nullSeed = `CREATE TABLE contributor_email (id int PRIMARY KEY, email text, deleted_at timestamptz);
+CREATE UNIQUE INDEX active_email ON contributor_email (email) WHERE deleted_at IS NULL;
+INSERT INTO contributor_email VALUES (1, 'ada@example.com', NULL), (2, 'ada@example.com', '2024-01-01 00:00:00+00');`;
+	const nullQuery = `SELECT id FROM contributor_email WHERE deleted_at IS NULL AND email = 'ada@example.com';`;
 
-	const ginSeed = `CREATE TABLE post (
+	const ginSeed = `CREATE TABLE issue_metadata (
   id    i32 PRIMARY KEY,
   title text NOT NULL,
   tags  i32[]
 );
-CREATE INDEX post_tags_gin ON post USING gin (tags);
-INSERT INTO post VALUES
-  (1, 'intro',   ARRAY[10, 20, 30]),
-  (2, 'arrays',  ARRAY[20, 40]),
-  (3, 'storage', ARRAY[40, 50]),
-  (4, 'gin',     ARRAY[10, 20]),
-  (5, 'empty',   '{}');`;
+CREATE INDEX issue_tags_gin ON issue_metadata USING gin (tags);
+INSERT INTO issue_metadata
+  SELECT i.id, i.title, m.tags
+  FROM issues i
+  JOIN (VALUES (1, ARRAY[10, 20, 30]), (2, ARRAY[20, 40]),
+               (3, ARRAY[40, 50]), (4, ARRAY[10, 20]), (5, '{}'::i32[]))
+    AS m(issue_id, tags) ON i.id = m.issue_id;`;
 
-	const containsQuery = `SELECT title FROM post
+	const containsQuery = `SELECT title FROM issue_metadata
 WHERE tags @> ARRAY[10, 20]
 ORDER BY id;`;
 
-	const overlapsQuery = `SELECT title FROM post
+	const overlapsQuery = `SELECT title FROM issue_metadata
 WHERE tags && ARRAY[30, 40]
 ORDER BY id;`;
 
-	const memberQuery = `SELECT title FROM post
+	const memberQuery = `SELECT title FROM issue_metadata
 WHERE 20 = ANY(tags)
 ORDER BY id;`;
 
-	const equalQuery = `SELECT title FROM post
+	const equalQuery = `SELECT title FROM issue_metadata
 WHERE tags = ARRAY[10, 20]
 ORDER BY id;`;
 
-	const containedQuery = `SELECT title FROM post
+	const containedQuery = `SELECT title FROM issue_metadata
 WHERE tags <@ ARRAY[10, 20, 30]
 ORDER BY id;`;
 
-	const jsonbSeed = `CREATE TABLE event (
+	const jsonbSeed = `CREATE TABLE activity_details (
   id   i32 PRIMARY KEY,
   body jsonb
 );
-CREATE INDEX event_body_gin ON event USING gin (body);
-INSERT INTO event VALUES
+CREATE INDEX activity_body_gin ON activity_details USING gin (body);
+INSERT INTO activity_details VALUES
   (1, '{"kind": "signup", "plan": "pro", "tags": ["beta"]}'),
   (2, '{"kind": "signup", "plan": "free"}'),
   (3, '{"kind": "login", "device": {"os": "ios"}}'),
   (4, '{"kind": "login", "device": {"os": "android"}, "tags": ["beta"]}'),
   (5, '{"kind": "refund"}');`;
 
-	const jsonbContainsQuery = `SELECT id FROM event
+	const jsonbContainsQuery = `SELECT id FROM activity_details
 WHERE body @> '{"kind": "login", "device": {"os": "ios"}}'
 ORDER BY id;`;
 
-	const jsonbKeyQuery = `SELECT id FROM event
+	const jsonbKeyQuery = `SELECT id FROM activity_details
 WHERE body ? 'tags'
 ORDER BY id;`;
 
-	const gistSeed = `CREATE TABLE booking (
+	const gistSeed = `CREATE TABLE release_window (
   id     i32 PRIMARY KEY,
-  room   i32,
+  team_id i32,
   during i32range,
   live   boolean
 );
-CREATE INDEX booking_during ON booking USING gist (during);
-CREATE INDEX booking_room_during ON booking USING gist (room, during);
-CREATE INDEX booking_live ON booking USING gist (during) WHERE live;
-INSERT INTO booking VALUES
-  (1, 101, '[10,20)', true),
-  (2, 101, '[15,25)', false),
-  (3, 102, '[12,18)', true),
-  (4, 101, '[40,50)', true),
+CREATE INDEX release_window_during ON release_window USING gist (during);
+CREATE INDEX release_window_team_id_during ON release_window USING gist (team_id, during);
+CREATE INDEX release_window_live ON release_window USING gist (during) WHERE live;
+INSERT INTO release_window VALUES
+  (1, 1, '[10,20)', true),
+  (2, 1, '[15,25)', false),
+  (3, 2, '[12,18)', true),
+  (4, 1, '[40,50)', true),
   (5, NULL, '[16,17)', true);`;
 
-	const gistQuery = `SELECT id FROM booking
+	const gistQuery = `SELECT id FROM release_window
 WHERE during && '[14,16)'
 ORDER BY id;`;
 
@@ -167,16 +141,16 @@ CREATE INDEX shift_hours ON shifts USING gist (int4range(starts, ends));`;
 WHERE int4range(starts, ends) && int4range(11, 12)
 ORDER BY id;`;
 
-	const gistMultiQuery = `SELECT id FROM booking
-WHERE room = 101 AND during && '[14,16)'
+	const gistMultiQuery = `SELECT id FROM release_window
+WHERE team_id = 1 AND during && '[14,16)'
 ORDER BY id;`;
 
-	const gistPartialQuery = `SELECT id FROM booking
+	const gistPartialQuery = `SELECT id FROM release_window
 WHERE live AND during && '[16,17)'
 ORDER BY id;`;
 
-	const reindexQuery = `REINDEX TABLE city;
-SELECT name FROM city WHERE region = 2 ORDER BY name;`;
+	const reindexQuery = `REINDEX TABLE issues;
+SELECT title FROM issues WHERE project_id = 2 ORDER BY title;`;
 </script>
 
 <svelte:head>
@@ -206,20 +180,18 @@ indexed column must be a key-encodable type: the integer widths, `boolean`, `uui
 key-encodable — each sorting by the same total order as `<`/`ORDER BY`. An `interval` key sorts by
 its canonical span, so `INTERVAL '1 mon'` and `INTERVAL '30 days'` index as one value; likewise a
 discrete `range` is stored canonical, so `'[1,4]'::int4range` and `'[1,5)'::int4range` index as one.
-A composite value keys by each field's own key in order (NULLs last per field). The one type that
-still cannot be a key is an **array whose element is a composite**.
+A composite value keys by each field's own key in order (NULLs last per field). An array of composites, `json` or `jsonb` cannot be a B-tree key.
 
 An index may combine several columns. A lookup can use any number of leading columns with `=`,
 followed by a range (`<`, `<=`, `>`, `>=`, `BETWEEN`) on the next one, and every column type above
-can take either role. So an index on `(region, name)` serves `region = 1 AND name > 'K'`, and an index
+can take either role. So an index on `(project_id, title)` serves `project_id = 1 AND title > 'K'`, and an index
 on a `text` column serves `name >= 'K' AND name < 'P'` on its own.
 
-The `city` table below indexes its `region` code (`1` = Asia, `2` = Europe). Run the lookup, then
-edit the `WHERE` to `region = 2` — the selective equality chooses the index and narrows the scan to
-the matching rows. A broad range may deliberately choose the full scan instead, avoiding an index
-walk followed by a table point lookup for nearly every row. Either way the result is the same:
+The [issue tracker](../../sample-database/) has an index on `issues.project_id`. Try
+`project_id = 2` and compare the results with Project 3. Prefix the query with `EXPLAIN` to
+see which path jed chooses. On small tables a full scan can cost less than an index walk.
 
-<LiveSql demo="orderedQuery" seed={orderedSeed} query={orderedQuery} rows={6} />
+<LiveSql demo="orderedQuery" query={orderedQuery} rows={6} />
 
 The same ordered bound narrows an **`UPDATE` or `DELETE` target scan**. Equality, range, composite
 prefix, expression-index, and eligible partial-index predicates gather every matching old row and
@@ -235,12 +207,12 @@ PostgreSQL, the new definition is still checked first (an unknown column is stil
 nothing is built and the existing index is left as it was, even if the new definition differs.
 
 ```sql
-CREATE INDEX IF NOT EXISTS city_region ON city (region);   -- no-op: city_region exists
+CREATE INDEX IF NOT EXISTS ix_issues_project_id ON issues (project_id);   -- no-op: ix_issues_project_id exists
 ```
 
 `DROP INDEX name` removes an index (`42704` if there is none). With [attached
 databases](../../api/opening-a-database/), name the database the index lives in, as `CREATE INDEX …
-ON reports.sales` does for the table: `DROP INDEX reports.sales_day` drops the index in `reports`,
+ON reports.issues` does for the table: `DROP INDEX reports.issues_created` drops the index in `reports`,
 `main.` and `temp.` name the main database and your temporary tables, and an unqualified name never
 reaches an attachment.
 
@@ -255,15 +227,15 @@ primary-key tie-break and the result is identical to the blocking plan.
 Each key of an ordered index can declare its sort order, as in PostgreSQL:
 
 ```sql
-CREATE INDEX score_points ON score (points DESC);
-CREATE INDEX feed ON post (author, created_at DESC NULLS LAST);
+CREATE INDEX points_by_contributor ON contributor_scores (points DESC);
+CREATE INDEX feed ON issues (author_id, created DESC NULLS LAST);
 ```
 
 The direction defaults to `ASC`, and NULLs default to the largest value — last for `ASC`, **first
 for `DESC`** — unless you write `NULLS FIRST` or `NULLS LAST`. The index stores its entries in that
 order, so an `ORDER BY` whose every key matches the index (direction *and* NULL placement) walks the
 index instead of sorting, and with a `LIMIT` it stops after the first few entries. Below, the
-leaderboard reads only the top of `score_points`: the `NULL` score comes first, exactly as
+leaderboard reads only the top of `points_by_contributor`: the `NULL` score comes first, exactly as
 `ORDER BY points DESC` places it. Edit the query to `ORDER BY points DESC NULLS LAST` and the plan
 falls back to a sort — a different order, with the same rows a sort always gives.
 
@@ -273,7 +245,7 @@ Equality and range lookups (`points >= 80`), `IN` lists, joins, and `UPDATE`/`DE
 `DESC` index exactly like an `ASC` one, and a `UNIQUE` index enforces the same rule whatever its order.
 jed also walks an index **backward**, so an `ORDER BY` that is the exact reverse of the index —
 every key's direction *and* NULL placement flipped — skips the sort too: an `ASC` index on `points`
-serves `ORDER BY points DESC` (NULLs first), and `score_points` above serves `ORDER BY points` (NULLs
+serves `ORDER BY points DESC` (NULLs first), and `points_by_contributor` above serves `ORDER BY points` (NULLs
 last). Rows with equal keys still come out in primary-key order, as a sort would give them. Only
 ordered B-trees take an order — `USING gin` or `gist` rejects `ASC`/`DESC`/`NULLS` with `0A000`. As in PostgreSQL, a `UNIQUE (...)` or `PRIMARY KEY (...)`
 constraint takes no order; use `CREATE UNIQUE INDEX ... (col DESC)`. [`jed_indexes`](../introspection/)
@@ -315,21 +287,19 @@ whose predicate is **true**, so a narrow index over a hot subset stays small and
 for the rows that matter:
 
 ```sql
-CREATE INDEX orders_active ON orders (customer) WHERE status = 'active';
+CREATE INDEX open_by_priority ON issues (priority) WHERE status = 1;
 ```
 
 jed uses a partial index to accelerate a query **only when the query's `WHERE` implies the index
-predicate** — that is what guarantees every row the query wants is in the index. So
-`WHERE status = 'active' AND customer = 10` seeks `orders_active`, while a bare `WHERE customer = 10`
-takes a full scan (it can't assume all `customer = 10` rows are active). Run the gated query below,
-then edit it to drop `status = 'active'` and watch the plan fall back to a full scan — the rows are
-identical either way, because the `WHERE` stays the residual filter.
+predicate**. An index covering only open issues can serve `WHERE status = 1 AND priority = 1`.
+Remove the status condition to include closed issues. That wider search has to use a different
+path because the partial index would miss some rows.
 
 <LiveSql demo="partialQuery" seed={partialSeed} query={partialQuery} rows={4} />
 
-A **`UNIQUE`** partial index constrains only the qualifying rows: `CREATE UNIQUE INDEX ON orders
-(customer) WHERE status = 'active'` forbids two *active* orders from sharing a customer, while a
-`cancelled` order may still reuse that customer freely. The predicate is a boolean expression over
+A **`UNIQUE`** partial index constrains only the qualifying rows: `CREATE UNIQUE INDEX ON issues
+(title) WHERE status = 1` forbids two *open* issues from sharing a title. Closed issues
+may reuse the title freely. The predicate is a boolean expression over
 the table's own columns and must be **immutable** — jed rejects a non-boolean predicate with
 `42804`, and an aggregate / window / subquery / bind-parameter / non-immutable predicate with the
 same codes an expression key uses.
@@ -363,7 +333,7 @@ satisfy. A `LEFT JOIN … WHERE b.deleted_at IS NULL` therefore does not probe a
 IS NULL`, because that would miss rows.
 
 To use a **partial unique index** as the arbiter of an upsert, restate (or imply) its predicate after
-the conflict target, as in PostgreSQL: `INSERT … ON CONFLICT (customer) WHERE status = 'active' DO
+the conflict target, as in PostgreSQL: `INSERT … ON CONFLICT (title) WHERE status = 1 DO
 UPDATE …`. See [upsert with `ON CONFLICT`](../tables/).
 
 ### Timestamps and timezone data
@@ -372,8 +342,8 @@ A `timestamptz` column can participate in any admitted immutable expression, inc
 predicate:
 
 ```sql
-CREATE TABLE accounts (id int PRIMARY KEY, email text, deleted_at timestamptz);
-CREATE UNIQUE INDEX active_email ON accounts (email) WHERE deleted_at IS NULL;
+CREATE TABLE contributor_email (id int PRIMARY KEY, email text, deleted_at timestamptz);
+CREATE UNIQUE INDEX active_email ON contributor_email (email) WHERE deleted_at IS NULL;
 ```
 
 <LiveSql demo="nullQuery" seed={nullSeed} query={nullQuery} rows={4} />
@@ -404,7 +374,7 @@ contain them, so a query over a multi-valued column narrows to candidate rows in
 the whole table. Add one with `USING gin`:
 
 ```sql
-CREATE INDEX post_tags_gin ON post USING gin (tags)
+CREATE INDEX issue_tags_gin ON issue_metadata USING gin (tags)
 ```
 
 It accelerates the array set operators, array membership, and exact equality:
@@ -450,25 +420,25 @@ candidate table rows only until the requested window is full. With an ordered B-
 stop the index walk itself at the same point. A matching `ORDER BY` keeps this bounded path; an
 incompatible order still consumes and sorts the complete candidate set.
 
-Containment (`intro` and `gin` both hold `{10, 20}`):
+Each example adds tags to the first five issues. Containment finds issues 1 and 4 because both
+hold 10 and 20.
 
 <LiveSql demo="containsQuery" seed={ginSeed} query={containsQuery} rows={6} />
 
-Overlap (`intro` holds `30`; `arrays` and `storage` hold `40`):
+Overlap finds issue 1 through tag 30 and issues 2 and 3 through tag 40.
 
 <LiveSql demo="overlapsQuery" seed={ginSeed} query={overlapsQuery} rows={6} />
 
-Membership (`intro`, `arrays`, and `gin` all hold `20`):
+Membership finds issues 1, 2 and 4 because all hold tag 20.
 
 <LiveSql demo="memberQuery" seed={ginSeed} query={memberQuery} rows={6} />
 
-Equality is stricter than containment — `tags = ARRAY[10, 20]` keeps only `gin` (whose `tags`
-*are* `{10, 20}`), not `intro` (whose `{10, 20, 30}` merely *contains* them):
+Equality is stricter than containment. Only issue 4 has exactly these two tags, in this order.
 
 <LiveSql demo="equalQuery" seed={ginSeed} query={equalQuery} rows={6} />
 
-Containment the other way — `tags <@ ARRAY[10, 20, 30]` keeps `intro` and `gin`, whose elements are
-all among the query's, and `empty`, whose empty array is contained by any array:
+Reverse containment keeps issues 1 and 4, whose tags all appear in the query array, and issue 5,
+whose empty array is contained by any array.
 
 <LiveSql demo="containedQuery" seed={ginSeed} query={containedQuery} rows={6} />
 
@@ -484,7 +454,7 @@ containment and key existence:
 - **`body ?| '{a,b}'`** / **`body ?& '{a,b}'`** — any / all of the keys.
 
 ```sql
-CREATE INDEX event_body_gin ON event USING gin (body)
+CREATE INDEX activity_body_gin ON activity_details USING gin (body)
 ```
 
 The index ignores where in the document a key or value sits, so the rows it gathers are candidates
@@ -583,7 +553,7 @@ overlapping the hour from 11 to 12 are 1 and 2. Shift 3 starts at the upper boun
 
 <LiveSql seed={gistExpressionSeed} query={gistExpressionQuery} rows={4} />
 
-Use a function call or parenthesize a general expression such as `USING gist ((room + 1))`.
+Use a function call or parenthesize a general expression such as `USING gist ((team_id + 1))`.
 The expression must be immutable and its result must support GiST. Match the indexed expression
 in the query, including the range bounds. You can mix expressions with columns, select a
 host operator class for each key and use a partial predicate. To change an expression's
@@ -596,10 +566,10 @@ result type, drop the index and recreate it after altering the table.
   `f32`, `f64`, and `interval` take a GiST index, considered for `col = Q` (`-0` finds `0`, and
   `'1 month'` finds `'30 days'`, as `=` does). `text`, `bytea`, and `decimal` are not supported yet. PostgreSQL needs the `btree_gist` extension for this; jed ships it
   built in. An ordinary index is the better choice for a scalar column on its own; the scalar form
-  exists so a multi-column index can pair it with a range, as an `EXCLUDE (room WITH =, during WITH
+  exists so a multi-column index can pair it with a range, as an `EXCLUDE (team_id WITH =, during WITH
   &&)` constraint does.
-- **Several columns** — `CREATE INDEX … USING gist (room, during)` takes up to 32 columns. It is
-  considered when the `WHERE` constrains **every** key column (`room = 101 AND during && '[14,16)'`,
+- **Several columns** — `CREATE INDEX … USING gist (team_id, during)` takes up to 32 columns. It is
+  considered when the `WHERE` constrains **every** key column (`team_id = 1 AND during && '[14,16)'`,
   in the panel below). A row with `NULL` in any key column is not in the index, so a query that
   leaves a column unconstrained reads another way. The index behind a multi-column `EXCLUDE`
   constraint serves reads under the same rule.
@@ -630,12 +600,12 @@ the same either way:
 keeps its name, key expressions, uniqueness, predicate and the constraints it backs.
 
 ```sql
-REINDEX INDEX city_region;     -- one index
-REINDEX TABLE city;            -- every index of a table
+REINDEX INDEX ix_issues_project_id;     -- one index
+REINDEX TABLE issues;            -- every index of a table
 REINDEX DATABASE;              -- every index in the database (and your temporary tables)
 ```
 
-<LiveSql demo="reindexQuery" seed={orderedSeed} query={reindexQuery} rows={3} />
+<LiveSql demo="reindexQuery" query={reindexQuery} rows={3} />
 
 Its main use is to make an index usable again after something it depends on changed: a
 [host function](../../api/host-functions/) with a new version, or the timezone data an index pinned

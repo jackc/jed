@@ -10,7 +10,7 @@
 # Session bindings
 
 A **session binding** gives [host functions](../host-functions/) a typed value for one session.
-For example, a reporting application can supply a tenant ID and a retention period. Every query
+For example, a reporting application can supply a project ID and a retention period. Every query
 on the session sees the same choices, including queries inside views.
 
 Each extension makes its own **key** and can keep it private. The extension can export a helper
@@ -20,9 +20,10 @@ independent. Binding the same key twice fails with `22023`.
 
 ## Two sessions on one database
 
-Here `current_tenant_id()` reads a key with no default. The function returns SQL `NULL` if the
-application omits the ID. The key for `retention_days()` has a lazy initializer. Tenant 42 gets
-the default of 30 days on first use. Tenant 7 supplies 90 days, so its session skips initialization.
+Open [`tracker.jed`](../opening-a-database/) and use `current_project_id()` to choose a row
+from `projects`. The function returns SQL `NULL` if the application omits the ID.
+The key for `retention_days()` has a lazy initializer. Project 2 gets
+the default of 30 days on first use. Project 7 supplies 90 days, so its session skips initialization.
 Both functions return `i64`.
 
 <CodeTabs topic="session-bindings" />
@@ -30,8 +31,8 @@ Both functions return `i64`.
 The example displays the same instant in both sessions, using the session time zone.
 
 ```text
-tenant 42, keep 30 days at 2024-01-15 07:00:00-05
-tenant 7, keep 90 days at 2024-01-15 07:00:00-05
+Project 2, keep 30 days at 2024-01-15 07:00:00-05
+Project 7, keep 90 days at 2024-01-15 07:00:00-05
 ```
 
 ## Reading a key
@@ -55,7 +56,7 @@ even when the key is absent. Prepare hooks and type input callbacks cannot read 
 
 SQL has no built-in way to list, read or change the bindings. Choose what each registered function
 reveals and use [authorization](../authorization/) to control which functions and tables a caller
-can access. Supplying a tenant ID alone does not restrict access to rows.
+can access. Supplying a project ID alone does not restrict access to rows.
 
 ## Lazy initialization and lifetime
 

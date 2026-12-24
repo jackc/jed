@@ -9,7 +9,7 @@ import (
 )
 
 func main() {
-	db, err := jed.Create("app.jed", jed.CreateOptions{})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -22,9 +22,13 @@ func main() {
 	// result rows — you get back only an O(1) summary (statements run, rows affected, cost), so a
 	// huge import never buffers results.
 	summary, err := db.ExecuteScript(ctx,
-		`CREATE TABLE account (id i32 PRIMARY KEY, balance i64);
-		 INSERT INTO account VALUES (1, 100), (2, 50);
-		 CREATE INDEX account_balance ON account (balance);`)
+		`CREATE TABLE watchers (
+		   issue_id i64 REFERENCES issues(id),
+		   person_id i64 REFERENCES people(id),
+		   PRIMARY KEY (issue_id, person_id)
+		 );
+		 INSERT INTO watchers VALUES (1, 15), (8, 17);
+		 CREATE INDEX watchers_by_person ON watchers (person_id);`)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -33,7 +37,7 @@ func main() {
 	// SplitStatements is the library-level primitive (no Database needed). When you DO want each
 	// statement's rows, loop it yourself and run the spans through the normal path — the host owns
 	// the policy (one transaction or autocommit, drain rows or drop them).
-	for stmt := range jed.SplitStatements("SELECT id FROM account; SELECT balance FROM account") {
+	for stmt := range jed.SplitStatements("SELECT count(*) FROM watchers; SELECT issue_id FROM watchers ORDER BY issue_id") {
 		rows, err := db.Query(ctx, stmt.Text)
 		if err != nil {
 			log.Fatal(err)

@@ -40,16 +40,18 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
+// import { readFile } from 'node:fs/promises';
 // import { createMemoryDatabase } from 'jed-ts';
 //
 // const db = await createMemoryDatabase({
 //   extensionModule: new URL('./slug-extension.ts', import.meta.url).href
 // });
-// await db.execute('CREATE TABLE page (id i32 PRIMARY KEY, slug slug, title text NOT NULL)');
-// await db.execute("INSERT INTO page VALUES (1, 'getting-started', 'Getting Started'), (2, NULL, 'Drafts')");
+// await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
+// await db.execute('CREATE TABLE project_page (id i64 PRIMARY KEY REFERENCES projects(id), slug slug, title text NOT NULL)');
+// await db.execute("INSERT INTO project_page VALUES (1, 'getting-started', 'Getting Started'), (2, NULL, 'Drafts')");
 //
 // // COALESCE(slug, title) is text: slug is not its category's preferred type and casts implicitly
 // // to text, as varchar does in PostgreSQL. length(slug) reads the slug through the same cast.
-// const rows = await db.all('SELECT COALESCE(slug, title) AS name, length(slug) AS n FROM page ORDER BY id');
+// const rows = await db.all('SELECT COALESCE(slug, title) AS name, length(slug) AS n FROM project_page ORDER BY id');
 // for (const r of rows) console.log(`${r.name} ${r.n}`); // getting-started 15, then Drafts null
 // await db.close();

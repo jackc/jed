@@ -119,6 +119,12 @@ export class JedDb {
     private readonly name?: string
   ) {}
 
+  // Load the shared fixture in one worker request and one transaction. Editor scripts
+  // still use run(), which lets the reader control transactions and see each result.
+  async loadSample(sql: string): Promise<void> {
+    await displayed(() => this.session.executeScript(sql));
+  }
+
   run(sql: string): Promise<RunResult[]> {
     return displayed(async () => {
       const results: RunResult[] = [];

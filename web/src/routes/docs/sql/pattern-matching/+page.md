@@ -1,30 +1,30 @@
 <script>
 	import LiveSql from '$lib/components/LiveSql.svelte';
 
-	const seed = `CREATE TABLE account (
-  id    i32 PRIMARY KEY,
+	const seed = `CREATE TABLE contributor_email (
+  id    i64 PRIMARY KEY REFERENCES people,
   email text NOT NULL
 );
-INSERT INTO account VALUES
+INSERT INTO contributor_email VALUES
   (1, 'alice@example.com'),
   (2, 'bob@work.example.org'),
   (3, 'carol+news@example.com'),
   (4, 'dave@nope.test');`;
 
-	const like = `SELECT id, email FROM account
+	const like = `SELECT id, email FROM contributor_email
 WHERE email LIKE '%@example.com'
 ORDER BY id;`;
 
 	const likeEscape = `SELECT '50% off' LIKE '%!%%' ESCAPE '!' AS has_percent,
        '50 off'  LIKE '%!%%' ESCAPE '!' AS plain;`;
 
-	const regexOp = `SELECT id, email FROM account
+	const regexOp = `SELECT id, email FROM contributor_email
 WHERE email ~ '@example\\.(com|org)$'
 ORDER BY id;`;
 
 	const insensitive = `SELECT 'Hello, WORLD' ~* 'world' AS shouty;`;
 
-	const negated = `SELECT id, email FROM account
+	const negated = `SELECT id, email FROM contributor_email
 WHERE email !~ '\\+'
 ORDER BY id;`;
 
@@ -46,12 +46,12 @@ FROM regexp_matches('host=db1 port=5432 user=app', '(\\w+)=(\\w+)', 'g') AS m;`;
 FROM regexp_split_to_table('the quick  brown fox', '\\s+') AS word;`;
 
 	const splitArray = `SELECT id, regexp_split_to_array(email, '[@.]') AS parts
-FROM account
+FROM contributor_email
 ORDER BY id;`;
 
 	const redos = `SELECT 'aaaaaaaaaaaaaaaaaaaa!' ~ '(a+)+\$' AS matched;`;
 
-	const similar = `SELECT id, email FROM account
+	const similar = `SELECT id, email FROM contributor_email
 WHERE email SIMILAR TO '[a-z]+@(example|work.example).(com|org)'
 ORDER BY id;`;
 
@@ -72,7 +72,11 @@ jed offers four ways to match text against a pattern: SQL `LIKE` / `ILIKE`, the 
 ## `LIKE` / `ILIKE`
 
 `LIKE` is the SQL wildcard match: `%` matches any run of characters, `_` matches exactly one.
-`ILIKE` is the case-insensitive form. The match is by Unicode code point.
+`ILIKE` is the case-insensitive form. The match is by Unicode code point. By default,
+`ILIKE` and `~*` ignore case in ASCII letters. The host can load Unicode data to extend
+case matching to other characters.
+
+The examples add one email address for each of the first four people in the tracker.
 
 <LiveSql {seed} query={like} rows={4} />
 
@@ -121,7 +125,7 @@ Case-insensitive matching:
 
 <LiveSql query={insensitive} rows={1} />
 
-Negation — accounts whose address has no `+` tag:
+Negation — contributors whose address has no `+` tag:
 
 <LiveSql {seed} query={negated} rows={3} />
 
@@ -177,7 +181,7 @@ when the pattern does not match.
 `regexp_matches(source, pattern [, flags])` is the set-returning form: one `text[]` row per match,
 each shaped like `regexp_match`'s result. Without the `g` flag it returns at most one row (zero
 rows when there is no match); with `g` it returns every match. It is a table function, so call it
-in `FROM` (a `FROM t CROSS JOIN regexp_matches(t.col, …)` runs it once per row of `t`).
+in `FROM` (`FROM issues i CROSS JOIN regexp_matches(i.title, …)` runs it once per issue).
 
 <LiveSql demo="regexpMatches" query={matches} rows={2} />
 

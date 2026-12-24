@@ -148,12 +148,12 @@ INSERT INTO codes VALUES ('ab  ');`;
   (ARRAY[1, 2, 3]::i32 ARRAY)::i64 ARRAY[3]  AS widen_elements,
   (ARRAY[1.7, 2.2, -2.5]::numeric[])::i32[]  AS round_elements;`;
 
-	const arrayTypmodDemo = `CREATE TABLE prices (id i32 PRIMARY KEY, amounts numeric(6,2)[], tags varchar(4)[]);
-INSERT INTO prices VALUES (1, '{1.005,20,NULL}', ARRAY['new', 'sale  ']);
-SELECT amounts, tags, '{abcdef,xy}'::varchar(3)[] AS cut FROM prices;`;
+	const arrayTypmodDemo = `CREATE TABLE issue_estimates (id i32 PRIMARY KEY, hours numeric(6,2)[], tags varchar(4)[]);
+INSERT INTO issue_estimates VALUES (1, '{1.005,20,NULL}', ARRAY['new', 'test  ']);
+SELECT hours, tags, '{abcdef,xy}'::varchar(3)[] AS cut FROM issue_estimates;`;
 
-	const arrayTypmodErrorDemo = `CREATE TABLE prices (id i32 PRIMARY KEY, tags varchar(4)[]);
-INSERT INTO prices VALUES (1, '{new,clearance}');`;
+	const arrayTypmodErrorDemo = `CREATE TABLE issue_estimates (id i32 PRIMARY KEY, tags varchar(4)[]);
+INSERT INTO issue_estimates VALUES (1, '{new,blocked}');`;
 
 	const arrayTextDemo = `SELECT
   array_to_string(ARRAY['a', NULL, 'c'], ', ')       AS skip_nulls,
@@ -161,9 +161,9 @@ INSERT INTO prices VALUES (1, '{new,clearance}');`;
   string_to_array('x,y,,z', ',')                     AS split,
   string_to_array('abc', NULL)                       AS chars;`;
 
-	const jsonUpdateDemo = `CREATE TABLE docs (id i32 PRIMARY KEY, body jsonb, raw json);
-INSERT INTO docs VALUES (1, '{"a":1}', '{ "a" : 1 }');
-UPDATE docs
+	const jsonUpdateDemo = `CREATE TABLE issue_details (id i32 PRIMARY KEY, body jsonb, raw json);
+INSERT INTO issue_details VALUES (1, '{"a":1}', '{ "a" : 1 }');
+UPDATE issue_details
 SET body = body || '{"active":true}',
     raw = body
 WHERE id = 1
@@ -193,12 +193,12 @@ FROM rules ORDER BY id;`;
 SELECT ROW(2::i64, 'north'::text) = ANY(ARRAY[ROW(2, 'north')::marker]);`;
 
 	const enumDemo = `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
-CREATE TABLE person (name text PRIMARY KEY, m mood NOT NULL DEFAULT 'ok');
-INSERT INTO person VALUES ('ann', 'happy'), ('bob', 'sad'), ('cy', 'ok');
+CREATE TABLE team_mood (name text PRIMARY KEY, m mood NOT NULL DEFAULT 'ok');
+INSERT INTO team_mood VALUES ('ann', 'happy'), ('bob', 'sad'), ('cy', 'ok');
 ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
-INSERT INTO person VALUES ('dee', 'meh');
+INSERT INTO team_mood VALUES ('dee', 'meh');
 SELECT name, m, m > 'sad' AS above_sad, (name, m) = ('ann', 'happy') AS matches
-FROM person ORDER BY m;`;
+FROM team_mood ORDER BY m;`;
 
 	const enumRangeDemo = `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
 SELECT
@@ -210,27 +210,27 @@ SELECT
 
 	const domainDemo = `CREATE DOMAIN posint AS i32 CHECK (VALUE > 0);
 CREATE DOMAIN email AS text NOT NULL CHECK (VALUE LIKE '%@%');
-CREATE TABLE account (id posint PRIMARY KEY, contact email, credits posint DEFAULT 10);
-INSERT INTO account (id, contact) VALUES (1, 'ann@example.com'), (2, 'bob@example.com');
-UPDATE account SET credits = credits + 5 WHERE id = 2;
-SELECT id, contact, credits, credits * 2 AS doubled FROM account ORDER BY id;`;
+CREATE TABLE project_credits (id posint PRIMARY KEY, contact email, credits posint DEFAULT 10);
+INSERT INTO project_credits (id, contact) VALUES (1, 'ann@example.com'), (2, 'bob@example.com');
+UPDATE project_credits SET credits = credits + 5 WHERE id = 2;
+SELECT id, contact, credits, credits * 2 AS doubled FROM project_credits ORDER BY id;`;
 
 	const domainErrorDemo = `CREATE DOMAIN posint AS i32 CHECK (VALUE > 0);
-CREATE TABLE account (id posint PRIMARY KEY, credits posint);
-INSERT INTO account VALUES (1, 0);`;
+CREATE TABLE project_credits (id posint PRIMARY KEY, credits posint);
+INSERT INTO project_credits VALUES (1, 0);`;
 
 	const domainOutputDemo = `CREATE DOMAIN quantity AS i32 NOT NULL CHECK (VALUE > 0);
 CREATE VIEW incoming AS
   SELECT * FROM jsonb_to_recordset('[{"n":2},{"n":4}]') AS item(n quantity);
-CREATE TABLE stock AS SELECT n, n * 2 AS doubled FROM incoming;
-SELECT name, type FROM jed_columns WHERE table_name = 'stock' ORDER BY ordinal;`;
+CREATE TABLE estimates AS SELECT n, n * 2 AS doubled FROM incoming;
+SELECT name, type FROM jed_columns WHERE table_name = 'estimates' ORDER BY ordinal;`;
 
 	const domainAlterDemo = `CREATE DOMAIN posint AS i32;
-CREATE TABLE account (id i32 PRIMARY KEY, credits posint);
-INSERT INTO account VALUES (1, -5), (2, 7);
+CREATE TABLE project_credits (id i32 PRIMARY KEY, credits posint);
+INSERT INTO project_credits VALUES (1, -5), (2, 7);
 ALTER DOMAIN posint ADD CONSTRAINT positive CHECK (VALUE > 0) NOT VALID;
 SELECT
-  (SELECT count(*) FROM account WHERE credits <= 0) AS stored_before,
+  (SELECT count(*) FROM project_credits WHERE credits <= 0) AS stored_before,
   '3'::posint AS checked_cast;`;
 
 	const rowToJsonDemo = `CREATE TYPE addr AS (street text, zip i32);
@@ -239,10 +239,8 @@ SELECT
   row_to_json(ROW(1, NULL, ARRAY[1, 2], '{"b":2}'::jsonb)) AS anonymous,
   row_to_json(ROW(timestamp '2024-01-15 10:30:00'))     AS stamp;`;
 
-	const wholeRowDemo = `CREATE TABLE item (id i32 PRIMARY KEY, name text, price decimal);
-INSERT INTO item VALUES (1, 'pen', 1.50), (2, 'ink', 4.25);
-SELECT coalesce(json_agg(row_to_json(t) ORDER BY t.id), '[]'::json) AS items
-FROM (SELECT id, name FROM item) t;`;
+	const wholeRowDemo = `SELECT coalesce(json_agg(row_to_json(t) ORDER BY t.id), '[]'::json) AS projects
+FROM (SELECT id, project_name FROM projects WHERE id <= 2) t;`;
 
 	const toJsonDemo = `SELECT
   to_jsonb(ROW('b', 1))                                   AS jsonb_row,
@@ -915,7 +913,7 @@ on its own line:
 
 A bare relation name is its **whole row**, as in PostgreSQL. `row_to_json(t)`, `to_json(t)`, and
 `json_agg(t)` over a table, view, derived table, or CTE key each member by its column name. A table
-or view keeps its own column names even under an alias list (`FROM item AS i(k)`). On a row that an
+or view keeps its own column names even under an alias list (`FROM issues AS i(k)`). On a row that an
 outer join fills with NULLs, the whole row is NULL. Two limits: on the NULL side of an outer join,
 the relation needs a `NOT NULL` column (a primary key does), and the whole row cannot be stored in a
 table or used in an index expression:

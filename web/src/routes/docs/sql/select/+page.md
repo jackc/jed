@@ -1,48 +1,51 @@
 <script>
 	import LiveSql from '$lib/components/LiveSql.svelte';
 
-	const seed = `CREATE TABLE product (
-  id       i32 PRIMARY KEY,
-  name     text NOT NULL,
-  category text NOT NULL,
-  price    numeric(8,2) NOT NULL
-);
-INSERT INTO product VALUES
-  (1, 'Pen',      'office',  1.50),
-  (2, 'Notebook', 'office',  4.00),
-  (3, 'Coffee',   'kitchen', 9.99),
-  (4, 'Mug',      'kitchen', 12.50);`;
+	const grouped = `SELECT p.project_name, count(*) items, max(i.priority) AS highest
+FROM projects p JOIN issues i ON i.project_id = p.id
+WHERE i.status = 1
+GROUP BY p.id, p.project_name
+ORDER BY items DESC, p.id;`;
 
-	const grouped = `SELECT category, count(*) items, sum(price) AS total
-FROM product
-GROUP BY category
-ORDER BY category;`;
+	const aggOrder = `SELECT project_id, jsonb_agg(id ORDER BY priority DESC, id) AS by_priority
+FROM issues
+WHERE status = 1
+GROUP BY project_id
+ORDER BY project_id;`;
 
-	const aggOrder = `SELECT category, jsonb_agg(name ORDER BY price DESC) AS by_price
-FROM product
-GROUP BY category
-ORDER BY category;`;
-
-	const distinctOn = `SELECT DISTINCT ON (category) category, name, price
-FROM product
-ORDER BY category, price
+	const distinctOn = `SELECT DISTINCT ON (project_id) project_id, title, priority
+FROM issues
+WHERE status = 1
+ORDER BY project_id, priority DESC, id
 LIMIT 2;`;
 
-	const filtered = `SELECT name, price
-FROM product
-WHERE price > 4
-ORDER BY price DESC;`;
+	const filtered = `SELECT id, title, priority
+FROM issues
+WHERE project_id = 2 AND status = 1
+ORDER BY priority DESC, id;`;
 
-	const cte = `WITH kitchen AS (
-  SELECT name, price FROM product WHERE category = 'kitchen'
+	const cte = `WITH backlog AS (
+  SELECT id, title, priority FROM issues WHERE status = 1
 )
-SELECT name, price FROM kitchen ORDER BY price DESC;`;
+SELECT title, priority FROM backlog ORDER BY priority DESC, id;`;
 
-	const dmlKey = `WITH prices AS (SELECT id, price FROM product)
-UPDATE product
-SET price = (SELECT price FROM prices WHERE id = 3)
-WHERE id = 4
-RETURNING name, price;`;
+	const dmlKey = `WITH queue AS (SELECT id, priority FROM issues)
+UPDATE issues
+SET priority = (SELECT priority FROM queue WHERE id = 14)
+WHERE id = 1
+RETURNING title, priority;`;
+
+	const assign = `WITH assigned AS (
+  INSERT INTO assignments (issue_id, person_id)
+  SELECT 1, 17 WHERE NOT EXISTS (
+    SELECT 1 FROM assignments WHERE issue_id = 1 AND person_id = 17
+  )
+  RETURNING issue_id, person_id
+)
+SELECT i.title, p.display_name AS assignee
+FROM assigned a
+JOIN issues i ON i.id = a.issue_id
+JOIN people p ON p.id = a.person_id;`;
 
 	const recursive = `WITH RECURSIVE series(n) AS (
   SELECT 1
@@ -51,42 +54,41 @@ RETURNING name, price;`;
 )
 SELECT n FROM series ORDER BY n;`;
 
-	const graphSeed = `CREATE TABLE edge (src i32, dst i32, PRIMARY KEY (src, dst));
-INSERT INTO edge VALUES (1, 2), (2, 3), (3, 1), (3, 4);`;
+	const graphSeed = `INSERT INTO dependencies VALUES (1, 3);`;
 
 	const searchCycle = `WITH RECURSIVE walk(node) AS (
-  SELECT 1
+  SELECT 4::bigint
   UNION ALL
-  SELECT edge.dst FROM edge JOIN walk ON edge.src = walk.node
+  SELECT d.blocker_id FROM dependencies d JOIN walk ON d.issue_id = walk.node
 ) SEARCH DEPTH FIRST BY node SET ord
   CYCLE node SET is_cycle USING path
 SELECT node, is_cycle, path FROM walk ORDER BY ord;`;
 
-	const nestedWith = `WITH prices AS (
-  SELECT category, price FROM product
+	const nestedWith = `WITH backlog AS (
+  SELECT project_id, priority FROM issues WHERE status = 1
 )
-SELECT category, cheapest, above_min
+SELECT project_id, lowest, above_min
 FROM (
-  WITH cheap AS (
-    SELECT category, min(price) AS cheapest FROM prices GROUP BY category
+  WITH per_project AS (
+    SELECT project_id, min(priority) AS lowest FROM backlog GROUP BY project_id
   )
-  SELECT category, cheapest,
-         cheapest - (SELECT min(price) FROM prices) AS above_min
-  FROM cheap
+  SELECT project_id, lowest,
+         lowest - (SELECT min(priority) FROM backlog) AS above_min
+  FROM per_project
 ) AS s
-ORDER BY category;`;
+ORDER BY project_id;`;
 
-	const dataModifying = `WITH discounted AS (
-  UPDATE product SET price = price * 0.9
-  WHERE category = 'kitchen'
-  RETURNING name, price
+	const dataModifying = `WITH escalated AS (
+  UPDATE issues SET priority = priority + 1
+  WHERE project_id = 2 AND status = 1 AND priority < 3
+  RETURNING id, title, priority
 )
-SELECT name, price FROM discounted ORDER BY price;`;
+SELECT title, priority FROM escalated ORDER BY priority DESC, id;`;
 
-	const derived = `SELECT category, top
-FROM (SELECT category, max(price) AS top FROM product GROUP BY category) AS d
-WHERE top > 5
-ORDER BY category;`;
+	const derived = `SELECT project_id, top
+FROM (SELECT project_id, max(priority) AS top FROM issues GROUP BY project_id) AS d
+WHERE top > 1
+ORDER BY project_id;`;
 
 	const valuesBody = `SELECT label, qty * 2 AS doubled
 FROM (VALUES ('a', 1), ('b', 2), ('c', 3)) AS v (label, qty)
@@ -95,69 +97,62 @@ ORDER BY label;`;
 	const valuesLimited = `SELECT label
 FROM (VALUES ('a', 3), ('b', 1), ('c', 2) ORDER BY column2 LIMIT 2) AS v (label, qty);`;
 
-	const valuesQuery = `SELECT name, price FROM product WHERE category = 'office'
+	const valuesQuery = `SELECT id, title FROM issues WHERE project_id = 2 AND status = 1
 UNION ALL
-VALUES ('Stapler', 7.25), ('Tape', 2.00)
-ORDER BY price;`;
+VALUES (21, 'Review pull request'), (22, 'Write tests')
+ORDER BY id;`;
 
-	const setOps = `(SELECT name, price FROM product WHERE category = 'office' ORDER BY price DESC LIMIT 1)
+	const setOps = `(SELECT id, title FROM issues WHERE project_id = 1 ORDER BY updated DESC, id LIMIT 1)
 UNION ALL
-(SELECT name, price FROM product WHERE category = 'kitchen' ORDER BY price DESC LIMIT 1)
-ORDER BY price;`;
+(SELECT id, title FROM issues WHERE project_id = 2 ORDER BY updated DESC, id LIMIT 1)
+ORDER BY id;`;
 
-	const parenSeed = `CREATE TABLE customer (id i32 PRIMARY KEY, name text NOT NULL);
-CREATE TABLE product (id i32 PRIMARY KEY, name text NOT NULL);
-CREATE TABLE orders (
-  id          i32 PRIMARY KEY,
-  customer_id i32 NOT NULL,
-  product_id  i32 NOT NULL
-);
-INSERT INTO customer VALUES (1, 'Ada'), (2, 'Grace'), (3, 'Linus');
-INSERT INTO product VALUES (1, 'Pen'), (2, 'Mug');
-INSERT INTO orders VALUES (1, 1, 1), (2, 1, 2), (3, 2, 2);`;
+	const parenthesized = `SELECT p.project_name, i.title, u.display_name
+FROM projects AS p
+LEFT JOIN (issues AS i JOIN people AS u ON u.id = i.author_id)
+  ON i.project_id = p.id
+WHERE p.id >= 5
+ORDER BY p.id, i.id;`;
 
-	const parenthesized = `SELECT c.name, p.name AS product
-FROM customer AS c
-LEFT JOIN (orders AS o JOIN product AS p ON p.id = o.product_id)
-  ON o.customer_id = c.id
-ORDER BY c.name, product;`;
-
-	const lateral = `SELECT c.category, top.name, top.price
-FROM (SELECT DISTINCT category FROM product) AS c
+	const lateral = `SELECT p.project_name, top.title, top.priority
+FROM projects AS p
 CROSS JOIN LATERAL (
-  SELECT name, price FROM product
-  WHERE category = c.category
-  ORDER BY price DESC LIMIT 1
+  SELECT title, priority FROM issues
+  WHERE project_id = p.id AND status = 1
+  ORDER BY priority DESC, id LIMIT 1
 ) AS top
-ORDER BY c.category;`;
+ORDER BY p.id;`;
 
-	const lateralKey = `SELECT c.category, p.name
-FROM (SELECT DISTINCT category FROM product) AS c
+	const lateralKey = `SELECT p.project_name, i.title
+FROM projects AS p
 LEFT JOIN LATERAL (
-  SELECT id, name FROM product WHERE category = c.category
-) AS p ON p.id = 3
-ORDER BY c.category;`;
+  SELECT id, title FROM issues WHERE project_id = p.id
+) AS i ON i.id = 1
+WHERE p.id <= 2
+ORDER BY p.id;`;
 
-	const conditional = `SELECT name,
-       CASE WHEN price > 5 THEN 'premium' ELSE 'basic' END AS tier,
-       coalesce(nickname, name) AS display,
-       least(price, 10.00) AS capped
-FROM (SELECT name, price, CASE WHEN id = 3 THEN 'Joe' END AS nickname FROM product) AS p
-ORDER BY name;`;
+	const conditional = `SELECT title,
+       CASE WHEN priority >= 2 THEN 'urgent' ELSE 'normal' END AS tier,
+       coalesce(u.display_name, 'Unassigned') AS assignee,
+       least(priority, 2) AS capped
+FROM issues i LEFT JOIN assignments a ON a.issue_id = i.id
+LEFT JOIN people u ON u.id = a.person_id
+WHERE i.status = 1
+ORDER BY i.id, u.id;`;
 
-	const scalarFrom = `SELECT name, normalized, lag(normalized) OVER (ORDER BY id) AS previous
-FROM product CROSS JOIN lower(product.name) AS normalized
+	const scalarFrom = `SELECT project_name, normalized, lag(normalized) OVER (ORDER BY id) AS previous
+FROM projects CROSS JOIN lower(projects.project_name) AS normalized
 ORDER BY id;`;
 
 	const unnestExample = `SELECT colors.tag
 FROM unnest(ARRAY['red', 'green', 'blue']) AS colors(tag)
 ORDER BY colors.tag;`;
 
-	const orderIds = `SELECT c.name,
-       ARRAY(SELECT o.id FROM orders AS o
-             WHERE o.customer_id = c.id ORDER BY o.id) AS order_ids
-FROM customer AS c
-ORDER BY c.name;`;
+	const issueIds = `SELECT p.project_name,
+       ARRAY(SELECT i.id FROM issues AS i
+             WHERE i.project_id = p.id ORDER BY i.id) AS issue_ids
+FROM projects AS p
+ORDER BY p.id;`;
 
 	const containmentExample = `SELECT ARRAY[1, 2, 3] @> ARRAY[2]   AS contains,
        ARRAY[2]       <@ ARRAY[1, 2, 3] AS contained_by,
@@ -167,48 +162,48 @@ ORDER BY c.name;`;
        5 > ALL(ARRAY[1, 2, 3])  AS all_greater,
        9 = ANY(ARRAY[1, 2, 3])  AS no_match;`;
 
-	const quantifiedSubquery = `SELECT name, price
-FROM product
-WHERE price > ANY(SELECT price FROM product WHERE category = 'office')
-ORDER BY price;`;
+	const quantifiedSubquery = `SELECT title, priority
+FROM issues
+WHERE priority > ANY(SELECT priority FROM issues WHERE project_id = 2)
+ORDER BY priority DESC, id;`;
 
-	const floatPickSeed = `CREATE TABLE sizes (liters real PRIMARY KEY, label text);
-INSERT INTO sizes VALUES (0.1, 'Sample'), (0.5, 'Bottle');
-CREATE TABLE requested (liters double precision);
+	const floatPickSeed = `CREATE TABLE estimates (days real PRIMARY KEY, task text);
+INSERT INTO estimates VALUES (0.1, 'Review'), (0.5, 'Test');
+CREATE TABLE requested (days double precision);
 INSERT INTO requested VALUES (0.1), (0.5);`;
 
-	const floatPick = `SELECT label FROM sizes
-WHERE liters IN (SELECT liters FROM requested)
-ORDER BY label;`;
+	const floatPick = `SELECT task FROM estimates
+WHERE days IN (SELECT days FROM requested)
+ORDER BY task;`;
 
-	const rowSubquery = `SELECT name, category, price
-FROM product
-WHERE (category, price) IN (
-  SELECT category, max(price) FROM product GROUP BY category
+	const rowSubquery = `SELECT title, project_id, priority
+FROM issues
+WHERE (project_id, priority) IN (
+  SELECT project_id, max(priority) FROM issues GROUP BY project_id
 )
-ORDER BY name;`;
+ORDER BY project_id, id;`;
 
 	const variadicExample = `SELECT num_nulls(1, NULL, 3)                AS spread,
        num_nulls(VARIADIC ARRAY[1, NULL, 3]) AS variadic,
        num_nonnulls(1, NULL, 3)              AS non_nulls;`;
 
 	const compositeBuildSeed = `CREATE TYPE addr AS (street text, zip i32);
-CREATE TABLE person (id i32 PRIMARY KEY, home addr DEFAULT ROW('Unknown', 0));
-INSERT INTO person VALUES (1, ROW(upper('main'), 90000 + 210));
-INSERT INTO person (id) VALUES (2);
-UPDATE person SET home = ROW((home).street || ' St', (home).zip + 1) WHERE id = 1;`;
+CREATE TABLE contributor_profiles (id i32 PRIMARY KEY, home addr DEFAULT ROW('Unknown', 0));
+INSERT INTO contributor_profiles VALUES (1, ROW(upper('main'), 90000 + 210));
+INSERT INTO contributor_profiles (id) VALUES (2);
+UPDATE contributor_profiles SET home = ROW((home).street || ' St', (home).zip + 1) WHERE id = 1;`;
 
 	const compositeBuildExample = `SELECT id,
        home,
        home::text                      AS as_text,
        ('(Oak,' || id || ')')::addr    AS parsed,
        ROW(id, 7)::addr                AS cast_row
-FROM person
+FROM contributor_profiles
 ORDER BY id;`;
 
 	const arrayCompositeSeed = `CREATE TYPE addr AS (street text, zip i32);
-CREATE TABLE person (id i32 PRIMARY KEY, places addr[]);
-INSERT INTO person VALUES
+CREATE TABLE contributor_profiles (id i32 PRIMARY KEY, places addr[]);
+INSERT INTO contributor_profiles VALUES
   (1, ARRAY[ROW('Main', 90210), ROW('Side', 5)]),
   (2, '{"(Oak,)"}');`;
 
@@ -216,7 +211,7 @@ INSERT INTO person VALUES
        places[1]            AS first,
        (places[1]).street   AS first_street,
        (places[1]).zip      AS first_zip
-FROM person
+FROM contributor_profiles
 ORDER BY id;`;
 
 	const unnestCompositeExample = `SELECT u          AS place,
@@ -228,12 +223,12 @@ ORDER BY u;`;
 	const arrayCompositeFnExample = `SELECT id,
        cardinality(places)            AS n,
        '(Side,5)'::addr = ANY(places) AS has_side
-FROM person
+FROM contributor_profiles
 ORDER BY id;`;
 
-	const compositeArrayFieldSeed = `CREATE TYPE poly AS (name text, pts i32[]);
-CREATE TABLE shapes (id i32 PRIMARY KEY, p poly);
-INSERT INTO shapes VALUES
+	const compositeArrayFieldSeed = `CREATE TYPE trend AS (name text, pts i32[]);
+CREATE TABLE project_trends (id i32 PRIMARY KEY, p trend);
+INSERT INTO project_trends VALUES
   (1, ROW('a', ARRAY[10, 20, 30])),
   (2, ROW('b', ARRAY[5]));`;
 
@@ -241,18 +236,18 @@ INSERT INTO shapes VALUES
        p,
        (p).pts      AS points,
        (p).pts[1]   AS first_point
-FROM shapes
+FROM project_trends
 ORDER BY p;`;
 
-	const dateSeed = `CREATE TABLE event (id i32 PRIMARY KEY, name text, on_day date);
-INSERT INTO event VALUES
+	const dateSeed = `CREATE TABLE project_events (id i32 PRIMARY KEY, name text, on_day date);
+INSERT INTO project_events VALUES
   (1, 'launch',  '2024-01-15'),
   (2, 'review',  '2023-11-02'),
   (3, 'kickoff', '2024-06-15'),
   (4, 'someday', 'infinity');`;
 
 	const dateExample = `SELECT name, on_day
-FROM event
+FROM project_events
 WHERE on_day < DATE '2024-03-01'
 ORDER BY on_day;`;
 </script>
@@ -297,7 +292,7 @@ Aggregates use PostgreSQL-style widening
 (for example, `sum` over `numeric` returns `numeric`, exact), and accept a leading `DISTINCT`
 (`count(DISTINCT x)`) and a trailing `FILTER (WHERE …)` (`count(*) FILTER (WHERE x > 0)`).
 Beyond `count`, `sum`, `avg`, `min`, and `max`, the aggregates include `bool_and`, `bool_or`,
-`every`, `bit_and`, `bit_or`, `bit_xor`, `array_agg` (`array_agg(name ORDER BY price)`), `string_agg`
+`every`, `bit_and`, `bit_or`, `bit_xor`, `array_agg` (`array_agg(title ORDER BY priority)`), `string_agg`
 (`string_agg(name, ', ' ORDER BY name)`), and the statistical `var_pop`, `var_samp`, `variance`,
 `stddev_pop`, `stddev_samp`, `stddev`, `covar_pop`, `covar_samp`, `corr`, and `regr_count`,
 `regr_avgx`, `regr_avgy`, `regr_sxx`, `regr_syy`, `regr_sxy`, `regr_slope`, `regr_intercept`, and
@@ -306,7 +301,7 @@ and `numeric` (a `numeric` result) and use `double precision` over floats, and t
 take `double precision`, an integer or `numeric` argument converted to it, and return `double precision`.
 An aggregate's argument list may end in its own `ORDER BY` — the order it folds its input in — which
 is what fixes the element order of `jsonb_agg` / `json_agg` and the last-wins key of
-`jsonb_object_agg` (`jsonb_agg(name ORDER BY price DESC)`, `jsonb_object_agg(k, v ORDER BY ts)`).
+`jsonb_object_agg` (`jsonb_agg(title ORDER BY priority DESC)`, `jsonb_object_agg(k, v ORDER BY ts)`).
 `GROUP BY` also takes `GROUPING SETS`, `ROLLUP`, and `CUBE` to compute several groupings at once,
 with the `GROUPING(col)` function to tell subtotal rows apart, and groups by an output column,
 a select-list position (`GROUP BY 1`), or any expression (`GROUP BY a + b`), not just a column.
@@ -316,7 +311,7 @@ The ordered-set aggregates `mode`, `percentile_cont`, and `percentile_disc` are 
 `WITHIN GROUP (ORDER BY …)` clause (for example, `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`
 for the median), and the hypothetical-set aggregates `rank`, `dense_rank`, `percent_rank`, and
 `cume_dist` take a hypothetical row the same way (`rank(50) WITHIN GROUP (ORDER BY score)`).
-An ordinary aggregate such as `count(*)` rejects `WITHIN GROUP (ORDER BY price)` with `42809`.
+An ordinary aggregate such as `count(*)` rejects `WITHIN GROUP (ORDER BY priority)` with `42809`.
 The percentile functions also accept an array of fractions and return an array with the same
 dimensions and lower bounds, with one percentile per element and NULLs preserved.
 `FILTER (WHERE …)` and these aggregate forms also compose with window functions (`OVER`).
@@ -328,13 +323,15 @@ except the 39 that can continue a query or an expression in PostgreSQL — such 
 quotes (`1 AS year`, `1 "year"`); the full list is in
 [grammar.md §8](https://github.com/jackc/jed/blob/master/spec/design/grammar.md).
 
-Grouping and aggregation:
+Count open issues and find the highest priority in each active project. The
+[issue tracker](../../sample-database/) uses `status = 1` for open issues. Project 2 has the
+largest backlog. To see which issues contribute to that count, try the filter below.
 
-<LiveSql demo="grouped" {seed} query={grouped} rows={6} />
+<LiveSql demo="grouped" query={grouped} rows={6} />
 
-An aggregate that collects its group in a chosen order — each category's products, priciest first:
+Collect open issue IDs for each project, highest priority first. Ties use the lower ID first.
 
-<LiveSql demo="aggOrder" {seed} query={aggOrder} rows={3} />
+<LiveSql demo="aggOrder" query={aggOrder} rows={3} />
 
 `AND` and `OR` evaluate their operands **left to right and stop early**: a `FALSE` left operand
 decides `AND` and a `TRUE` one decides `OR`, so the right operand is never evaluated. A guard
@@ -350,14 +347,15 @@ works written second: `WHERE total / qty > 5 AND qty <> 0` checks `qty <> 0` fir
 
 Filtering and ordering — edit the `WHERE` and `ORDER BY` and re-run:
 
-<LiveSql demo="filtered" {seed} query={filtered} rows={6} />
+<LiveSql demo="filtered" query={filtered} rows={6} />
 
 ## One row per group (`DISTINCT ON`)
 
 `SELECT DISTINCT ON (keys) …` keeps one row for each distinct value of its keys: the first row of
-each group in `ORDER BY` order. Here it is each category's cheapest product:
+each group in `ORDER BY` order. Here each project contributes its highest-priority open issue.
+The limit keeps the first two projects.
 
-<LiveSql demo="distinctOn" {seed} query={distinctOn} rows={2} />
+<LiveSql demo="distinctOn" query={distinctOn} rows={2} />
 
 The keys are written like `ORDER BY` keys (a column, an output name, a position, or an expression)
 and need not be in the select list. As in PostgreSQL, they must match the leading `ORDER BY` keys;
@@ -383,13 +381,13 @@ value for each row from a set of related rows, without collapsing them. A `WINDO
 definition may extend an earlier one:
 
 ```sql
-SELECT id, category,
-       rank() OVER w                                   AS price_rank,
-       sum(price) OVER (w ROWS UNBOUNDED PRECEDING)    AS running_total,
-       lag(price) OVER w                               AS previous_price
-FROM product
-WINDOW w AS (PARTITION BY category ORDER BY price)
-ORDER BY id;
+SELECT id, project_id,
+       rank() OVER w                                 AS priority_rank,
+       count(*) OVER (w ROWS UNBOUNDED PRECEDING)    AS running_count,
+       lag(priority) OVER w                          AS previous_priority
+FROM issues
+WINDOW w AS (PARTITION BY project_id ORDER BY priority DESC, id)
+ORDER BY project_id, priority DESC, id;
 ```
 
 The rules are PostgreSQL's. `OVER w` copies `w` whole, frame included. `OVER (w …)` and
@@ -408,9 +406,9 @@ query's names, and each column's type unifies across both sides. A trailing `ORD
 applies to the whole result.
 
 Parenthesize an operand to give it its own `ORDER BY` / `LIMIT` / `OFFSET` (or its own `WITH`) or to
-override precedence — here, the most expensive product of each category:
+override precedence. Here each branch returns the most recently updated issue in one project.
 
-<LiveSql demo="setOps" {seed} query={setOps} rows={2} />
+<LiveSql demo="setOps" query={setOps} rows={2} />
 
 As in PostgreSQL, a parenthesized query is the same query as its contents: `(SELECT a FROM t) ORDER BY
 b` sorts the inner query, and writing the same clause inside and after the parentheses
@@ -421,11 +419,11 @@ included. Each unified column type must be assignable to its target column, and 
 `RETURNING` work as usual — try it in the panel above:
 
 ```sql
-INSERT INTO product
-  SELECT id + 10, name || ' refill', category, price FROM product WHERE category = 'office'
+INSERT INTO labels
+  SELECT id + 100, org_id, label_name || '-review' FROM labels WHERE id IN (1, 2)
   UNION ALL
-  SELECT 20, 'Kettle', 'kitchen', 30.00
-RETURNING id, name;
+  SELECT 200, 1, 'ready'
+RETURNING id, label_name;
 ```
 
 ## Common table expressions (`WITH`)
@@ -433,7 +431,7 @@ RETURNING id, name;
 A `WITH` clause names a query and exposes it to the `FROM` clause like a table. Define one or more —
 each is visible to later ones and to the main query:
 
-<LiveSql demo="cte" {seed} query={cte} rows={4} />
+<LiveSql demo="cte" query={cte} rows={4} />
 
 CTEs follow PostgreSQL's evaluation rule: a CTE referenced once is **inlined**, one referenced
 several times (or marked `MATERIALIZED`) runs once and its rows are **buffered** and reused. An
@@ -442,29 +440,36 @@ its body — `WITH c AS (SELECT * FROM t) SELECT * FROM c WHERE id = 5` looks up
 [EXPLAIN](../explain/)). Add an optional column-rename list (`WITH t (a, b) AS (…)`).
 
 The same rule applies to a single use in a write's source query or subquery. This update
-sets the mug's price to the price of coffee. It can look up product 3 directly in the
-`prices` CTE. A `MATERIALIZED` CTE still computes its full result.
+copies issue 14's priority to issue 1. It can look up issue 14 directly in the
+`queue` CTE. A `MATERIALIZED` CTE still computes its full result.
 
-<LiveSql demo="dmlKey" {seed} query={dmlKey} rows={1} />
+<LiveSql demo="dmlKey" query={dmlKey} rows={1} />
 
 ### Data-modifying CTEs
 
-A CTE's body — and the statement a `WITH` prefixes — may be an `INSERT`, `UPDATE`, or `DELETE`. Its
+A CTE body or the statement after `WITH` can use `INSERT`, `UPDATE`, `DELETE` or `MERGE`. Its
 `RETURNING` rows flow forward like any CTE's, so one statement can write and read its own changes:
 
-<LiveSql demo="dataModifying" {seed} query={dataModifying} rows={2} />
+<LiveSql demo="dataModifying" query={dataModifying} rows={2} />
 
-The canonical use is moving rows between tables atomically:
+Issue 1 has no assignee. Give it to User 17 and join the returned IDs to their names. Run
+again to see why the `NOT EXISTS` test matters. The second run inserts no rows. Reset to start
+from the original assignments.
+
+<LiveSql demo="assign" query={assign} rows={11} />
+
+You can also create an archive, then move a comment into it atomically.
 
 ```sql
-WITH moved AS (DELETE FROM inbox WHERE ready RETURNING *)
-INSERT INTO archive SELECT * FROM moved;
+CREATE TABLE comment_archive AS SELECT * FROM comments WITH NO DATA;
+WITH moved AS (DELETE FROM comments WHERE id = 1 RETURNING *)
+INSERT INTO comment_archive SELECT * FROM moved;
 ```
 
 Every part of the statement reads **one pre-statement snapshot** — of every table it touches,
 temporary and attached-database tables included — so the parts cannot see each other's effects on
 the target tables, and data crosses only through a CTE's `RETURNING` buffer (`SELECT count(*) FROM
-inbox` next to the `DELETE` above still sees the rows). The data-modifying parts run once each, in
+comments` next to the `DELETE` above still sees the rows). The data-modifying parts run once each, in
 order, and the whole statement is one all-or-nothing transaction. As in PostgreSQL, foreign keys are
 checked once, at the end of the whole statement, against every part's writes: a parent row any part
 inserts satisfies a child row any other part inserts, before or after it. Referential actions such
@@ -477,7 +482,7 @@ hierarchy walks, graph reachability, generated series. The body is a `UNION`: th
 **non-recursive term**) seeds the result, and the right side (the **recursive term**) is re-evaluated
 against the rows the previous step produced until it yields none:
 
-<LiveSql demo="recursive" {seed} query={recursive} rows={5} />
+<LiveSql demo="recursive" query={recursive} rows={5} />
 
 `UNION ALL` keeps every row; `UNION` drops rows that duplicate one already produced (which is what
 makes a cyclic graph walk terminate). The column types are fixed by the non-recursive term. A
@@ -497,6 +502,9 @@ cols SET ord` adds a column whose order is depth-first (`BREADTH FIRST` for brea
 repeating one on its path — a marked row is not expanded, so a walk over a cyclic graph ends. Use
 `TO value DEFAULT value` to choose the flag's values instead of `true` / `false`:
 
+Starting at issue 4, follow each blocker. The setup adds a dependency from issue 1 back to
+issue 3, so the walk visits issue 3 twice and stops there.
+
 <LiveSql demo="searchCycle" seed={graphSeed} query={searchCycle} rows={5} />
 
 The added columns are anonymous `record` and `record[]` values. They live only in the query: a
@@ -508,16 +516,16 @@ A `WITH` clause may also prefix any **parenthesized** query — a subquery, a de
 CTE's body — so you can scope helper CTEs to just the part of the statement that needs them. The
 nested CTEs (including `WITH RECURSIVE`) get the full machinery above:
 
-<LiveSql demo="nestedWith" {seed} query={nestedWith} rows={2} />
+<LiveSql demo="nestedWith" query={nestedWith} rows={2} />
 
-Here `above_min` compares each category's cheapest price with the lowest price in the store.
-The subquery that finds the store minimum reads only the outer `prices` CTE, so jed runs it
-once and shares the result across categories.
+Here `above_min` compares each project's lowest open priority with the overall minimum.
+The subquery that finds the overall minimum reads only the outer `backlog` CTE, so jed runs it
+once and shares the result across projects.
 
 A nested `WITH` establishes a **child** scope: its CTEs are visible only inside that parenthesized
 query, and it inherits CTEs visible in the enclosing statement. An inner CTE with the same name
 shadows the outer one after it is declared; its own non-recursive body still sees the outer binding
-because a CTE cannot see itself. Data-modifying CTEs (`INSERT`/`UPDATE`/`DELETE`) stay top-level only,
+because a CTE cannot see itself. Data-modifying CTEs stay top-level only,
 as in PostgreSQL.
 
 Inside a subquery, a nested CTE's body may reference columns of an *enclosing* query level, like any
@@ -533,13 +541,13 @@ anonymous, always-inlined single-reference CTE: the body runs in place, and you 
 columns through the alias. The alias is optional (matching PostgreSQL 18); when present it may carry a
 column-rename list (`AS t (a, b)`):
 
-<LiveSql demo="derived" {seed} query={derived} rows={4} />
+<LiveSql demo="derived" query={derived} rows={4} />
 
 A table or [view](../views/) in `FROM` takes the same column-rename list after its alias:
-`FROM product AS p (pid, pname)` exposes `product`'s first two columns as `p.pid` and `p.pname`
+`FROM projects AS p (pid, org)` exposes the first two columns of `projects` as `p.pid` and `p.org`
 (the rest keep their names). As in PostgreSQL, the old names are no longer visible through that
 alias, `*` expands under the new names, and a list longer than the table's columns is `42P10`. The
-list needs an alias: `FROM product (pid)` would be a call of a function named `product`.
+list needs an alias: `FROM projects (pid)` would be a call of a function named `projects`.
 
 By default the body cannot see the other `FROM` relations beside it — mark it `LATERAL` (below) to
 correlate it with them. Inside a subquery, though, the body may reference columns of an *enclosing*
@@ -574,13 +582,13 @@ without a base table. The columns default to `column1`, `column2`, … (overrida
 column-rename list), and each column's type unifies across the rows the way `UNION` does. Each value
 is a general constant expression (`qty * 2` below):
 
-<LiveSql demo="valuesBody" {seed} query={valuesBody} rows={3} />
+<LiveSql demo="valuesBody" query={valuesBody} rows={3} />
 
 A trailing `ORDER BY` / `LIMIT` / `OFFSET` inside the parentheses sorts and windows the rows before
 the outer query sees them. Its keys name the `VALUES` columns `column1`, `column2`, … (or a position),
 not the alias's renamed columns:
 
-<LiveSql demo="valuesLimited" {seed} query={valuesLimited} rows={2} />
+<LiveSql demo="valuesLimited" query={valuesLimited} rows={2} />
 
 A `VALUES` list is also a query on its own, wherever a `SELECT` can go: a whole statement (`VALUES
 (1, 'one'), (2, 'two') ORDER BY column2`), an operand of `UNION` / `INTERSECT` / `EXCEPT`, a `WITH`
@@ -588,7 +596,7 @@ or view body, or a subquery (`x IN (VALUES (1), (3))`). Its columns are again `c
 …, and a column of only strings or only `NULL`s is `text`, so `SELECT 1 UNION VALUES (NULL)` is a
 type error (`42804`) where `SELECT 1 UNION SELECT NULL` is not — as in PostgreSQL:
 
-<LiveSql demo="valuesQuery" {seed} query={valuesQuery} rows={4} />
+<LiveSql demo="valuesQuery" query={valuesQuery} rows={4} />
 
 As an `INSERT` source, a `VALUES` list on its own (even parenthesized) is the `INSERT`'s own row list,
 whose slots may be `DEFAULT`. Followed by a set operator or a trailing `ORDER BY` / `LIMIT`, it becomes
@@ -599,9 +607,9 @@ is an error (`42601`).
 
 A `LATERAL` `FROM` item may reference columns of the `FROM` relations that appear **before** it — a
 dependent join re-evaluated once per left-hand row. It is the idiomatic way to express
-**top-N-per-group**: for each category, the single most expensive product.
+**top-N-per-group**. Find the highest-priority open issue per project.
 
-<LiveSql demo="lateral" {seed} query={lateral} rows={2} />
+<LiveSql demo="lateral" query={lateral} rows={2} />
 
 Reach it through explicit join syntax — `CROSS JOIN LATERAL`, `JOIN LATERAL … ON …`, or `LEFT JOIN
 LATERAL … ON …` (a `LEFT JOIN` keeps a left row even when the lateral side produces no rows) — or
@@ -610,11 +618,11 @@ sub-`SELECT` or `VALUES` body is lateral only with the keyword; a **table functi
 `unnest`) is *implicitly* lateral, so `… CROSS JOIN unnest(t.tags)` correlates with or without it.
 
 When a condition reads only a lateral subquery's own columns, jed can apply it inside that
-subquery for each left row. Here the `ON` condition allows a key lookup on product 3 in each
-category. Office still appears with a null product name because this is a left join. A
+subquery for each left row. Here the `ON` condition allows a key lookup on issue 1 for each
+project. Project 1 still appears with a null title because this is a left join. A
 `LIMIT` inside the subquery keeps the condition outside, so the limit applies first.
 
-<LiveSql demo="lateralKey" {seed} query={lateralKey} rows={2} />
+<LiveSql demo="lateralKey" query={lateralKey} rows={2} />
 
 On the right side of a `RIGHT` or `FULL` join, a lateral item may not reference that join's left side
 (`42P10`, as in PostgreSQL) — those rows must be kept whole, not re-evaluated per left row. It may
@@ -644,13 +652,13 @@ name** (merging each, like `USING`). With no shared column it is a `CROSS JOIN`.
 
 ## Parenthesized joins (`FROM (a JOIN b ON …)`)
 
-Parentheses group joins into a single `FROM` item and so set the join tree. Below, every customer is
-kept, and a customer's orders appear only where the inner join of `orders` and `product` matched —
-Linus, with no orders, still gets a row:
+Parentheses group joins into a single `FROM` item and so set the join tree. For projects 5–7,
+the inner join matches each issue with its author. The left join keeps Project 7 even though it
+has no issues.
 
-<LiveSql demo="parenthesized" seed={parenSeed} query={parenthesized} rows={4} />
+<LiveSql demo="parenthesized" query={parenthesized} rows={4} />
 
-Without an alias the inner tables' names stay visible (`o.customer_id`, `p.name`, `p.*`) and must not
+Without an alias the inner tables' names stay visible (`i.project_id`, `u.display_name`, `u.*`) and must not
 repeat another `FROM` name. With an alias, `(a JOIN b ON …) AS g` behaves like the derived table
 `(SELECT * FROM a JOIN b ON …) AS g`: you reference its columns through `g` (an optional column list
 `AS g (x, y)` renames them), and the inner names are hidden. The join's `ON` clauses see only its own
@@ -667,7 +675,7 @@ group may reference a table to the group's left.
 the first `WHEN` whose condition is true (an unmatched `CASE` with no `ELSE` is `NULL`), and the
 simple form `CASE x WHEN v THEN r … END` compares an operand for equality per branch.
 `COALESCE(a, b, …)` returns its first non-`NULL` argument, or `NULL` when all are — the usual
-way to substitute a default (`coalesce(nickname, name)`) or make an empty aggregate count as zero
+way to substitute a default (`coalesce(u.display_name, 'Unassigned')`) or make an empty aggregate count as zero
 (`coalesce(sum(x), 0)`). `CASE` and `COALESCE` both evaluate lazily, left to right, exactly as far
 as needed — a `1/0` in an unreached branch or argument never runs — and the branch/argument types
 must unify to one common type (numerics promote, an integer or `numeric` with a float is the float,
@@ -681,12 +689,12 @@ deduplicating set operations (all but `UNION ALL`) also need an equality operato
 `json` or `jsonpath` column — use `jsonb`, or `UNION ALL`.
 
 `GREATEST(a, b, …)` / `LEAST(a, b, …)` are the variadic maximum / minimum — handy to clamp a value
-(`least(price, 10.00)`) or take a row-wise max across columns. `NULL` arguments are **ignored**
+(`least(priority, 2)`) or take a row-wise max across columns. `NULL` arguments are **ignored**
 (the result is `NULL` only when every argument is `NULL`), and they share `COALESCE`'s type
 unification. Unlike `CASE`/`COALESCE` they are **eager** — every argument is evaluated, so
 `greatest(1, 1/0)` does divide by zero:
 
-<LiveSql demo="conditional" {seed} query={conditional} rows={4} />
+<LiveSql demo="conditional" query={conditional} rows={4} />
 
 `NULLIF(a, b)` is the inverse of `COALESCE`: it returns `NULL` when `a = b`, and `a` otherwise — the
 usual guard against dividing by zero (`total / nullif(n, 0)` is `NULL`, not an error, when `n` is
@@ -702,7 +710,7 @@ A scalar function supplies one row with one column, even when the result is `NUL
 `SELECT * FROM pi()` names the column `pi`. A table alias renames it. When a call reads an
 earlier table, jed evaluates it for each row of that table.
 
-<LiveSql demo="scalarFrom" {seed} query={scalarFrom} rows={4} />
+<LiveSql demo="scalarFrom" query={scalarFrom} rows={4} />
 
 Here `lag` reads the previous row's normalized name. Try removing `OVER (ORDER BY id)`.
 `lag(normalized)` needs that clause (`42809`), while `lag()` has too few arguments (`42883`).
@@ -729,10 +737,10 @@ composes with `WHERE` / `ORDER BY` / `LIMIT` / joins like any other:
 ## Arrays from a subquery
 
 `ARRAY(SELECT …)` collects a single column into an array, keeping duplicates and `NULL` elements.
-Put `ORDER BY` inside the subquery to control element order. Here each customer gets an array of
-order IDs. Linus has no orders, so his array is empty.
+Put `ORDER BY` inside the subquery to control element order. Here each project gets an array of
+issue IDs. Project 7 has no issues, so its array is empty.
 
-<LiveSql demo="orderIds" seed={parenSeed} query={orderIds} rows={3} />
+<LiveSql demo="issueIds" query={issueIds} rows={3} />
 
 If the column itself contains arrays, the result has one extra dimension. Each input array must
 be nonempty, have the same dimensions and lower bounds, and be a non-`NULL` value.
@@ -777,12 +785,12 @@ The operand may also be a **subquery** — `x op ANY/ALL(SELECT …)`, the subqu
 `x = ANY(SELECT …)` is exactly `x IN (SELECT …)`; the other operators generalize it over the
 subquery's single column, with the same three-valued fold (and no row-count limit):
 
-<LiveSql demo="quantifiedSubquery" {seed} query={quantifiedSubquery} rows={4} />
+<LiveSql demo="quantifiedSubquery" query={quantifiedSubquery} rows={4} />
 
 For `IN` and `= ANY` over a key, jed can use individual index lookups even when the
 key and the subquery use different float widths. Only exact matches count. Both `real`
 and `double precision` represent `0.5` exactly, but they store different approximations
-of `0.1`. The following query returns only the bottle.
+of `0.1`. The following query returns only the half-day task.
 
 <LiveSql demo="floatPick" seed={floatPickSeed} query={floatPick} rows={3} />
 
@@ -797,7 +805,7 @@ branch no row takes, one skipped by `AND`, `OR` or `COALESCE`, and one over an e
 
 A parenthesized list of two or more expressions — `(a, b)`, the same value as `ROW(a, b)` — is a
 **row**. Rows compare field by field: `=` needs every field equal, and `<` / `>` are decided by the
-first field that differs, so `WHERE (category, id) > ('kitchen', 3)` is a keyset-pagination predicate.
+first field that differs, so `WHERE (project_id, id) > (2, 3)` is a keyset-pagination predicate.
 A `NULL` field makes the comparison `NULL` when it is the field that decides.
 
 A row on the left of a comparison, `IN`, or `ANY` / `ALL` makes the subquery on the right
@@ -805,7 +813,7 @@ A row on the left of a comparison, `IN`, or `ANY` / `ALL` makes the subquery on 
 each of its rows is compared as a row. The single-row comparison `(a, b) = (SELECT x, y …)` still
 requires at most one row (`21000`); `IN`, `ANY`, and `ALL` take any number:
 
-<LiveSql demo="rowSubquery" {seed} query={rowSubquery} rows={4} />
+<LiveSql demo="rowSubquery" query={rowSubquery} rows={4} />
 
 ## Variadic functions (`VARIADIC`)
 
@@ -856,7 +864,7 @@ so a matching `NULL` field still counts as equal):
 ## Composite types with array fields
 
 The nesting works the other way too: a composite type can have an **array-typed field**, so one
-row holds a list — `CREATE TYPE poly AS (name text, pts i32[])`. Build a value with `ROW(name,
+row holds a list — `CREATE TYPE trend AS (name text, pts i32[])`. Build a value with `ROW(name,
 ARRAY[…])` (or write the field as a text literal, `ROW(name, '{10,20,30}')`), read the whole array
 with `(p).pts`, and subscript it with `(p).pts[1]`. Comparison and `ORDER BY` follow the row order
 field-by-field, using the array's element-wise order for the array field:

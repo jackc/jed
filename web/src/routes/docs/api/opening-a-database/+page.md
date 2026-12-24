@@ -19,8 +19,17 @@ commit it, so a bare statement autocommits. Create a separate **session** from t
 transaction spanning several calls or for a caller with its own [session bindings](../session-bindings/),
 [authorization](../authorization/) or [resource limits](../resource-limits/).
 
-Use the **language selector** in the top bar to switch this example between Rust, Go, and
-TypeScript.
+Download [`issue-tracker.sql` from the sample database page](../../sample-database/) into
+your working directory. Run the example once in a directory without a `tracker.jed` file.
+It creates that file, runs the script and prints a dashboard of open issues per project.
+Project 2 leads with three. The `LEFT JOIN` keeps projects with no open issues in the result.
+
+The API examples that open `tracker.jed` assume this initial data. Some change it. To repeat
+an example or try another language, run this setup in a fresh directory with the same SQL
+file. Examples that create an in-memory database read the SQL file themselves if needed.
+
+Switch between Rust, Go and Node.js with the **language selector**. In a browser, use
+`jed-ts/browser` and load the same SQL text with `fetch` instead of Node's file reader.
 
 <CodeTabs topic="open-database" />
 
@@ -45,7 +54,7 @@ TypeScript takes them in the same object. `read_only` / `ReadOnly` / `readOnly` 
 new file and fails with `22023`.
 
 ```rust
-let db = Database::create("app.jed", CreateOptions {
+let db = Database::create("tracker.jed", CreateOptions {
     page_size: 4096,
     open: OpenOptions { cache_bytes: 64 << 20, ..Default::default() },
     ..Default::default()
@@ -53,14 +62,14 @@ let db = Database::create("app.jed", CreateOptions {
 ```
 
 ```go
-db, err := jed.Create("app.jed", jed.CreateOptions{
+db, err := jed.Create("tracker.jed", jed.CreateOptions{
 	PageSize: 4096,
 	Open:     jed.OpenOptions{CacheBytes: 64 << 20},
 })
 ```
 
 ```ts
-const db = await createDatabase("app.jed", { pageSize: 4096, cacheBytes: 64 * 1024 * 1024 });
+const db = await createDatabase("tracker.jed", { pageSize: 4096, cacheBytes: 64 * 1024 * 1024 });
 ```
 
 **An in-memory database** never touches the filesystem, and its options are only the ones it uses:
@@ -196,21 +205,21 @@ The same page service runs over SSH, with no server to install and no port to op
 opens `ssh://[user@]host[:port]/path`:
 
 ```sh
-jed ssh://app@db1/srv/app.jed -c "SELECT count(*) FROM orders"
-jed --readonly ssh://db1/~/app.jed --dump > app.sql
+jed ssh://app@db1/srv/tracker.jed -c "SELECT count(*) FROM issues"
+jed --readonly ssh://db1/~/tracker.jed --dump > tracker.sql
 ```
 
-It runs your `ssh` as `ssh app@db1 jed pages /srv/app.jed`, so the remote host needs `jed` on its
+It runs your `ssh` as `ssh app@db1 jed pages /srv/tracker.jed`, so the remote host needs `jed` on its
 `PATH`. Your engine runs the queries, fetching pages over SSH (a scan fetches up to 64 pages per
 round trip), and commits go to whichever process owns the file there. If an application on that
 host has the file open, `jed pages` passes the connection to it. If nothing does, `jed pages` opens
 the file itself and hands it over when an application opens it. `--readonly` asks for a read-only
-connection. On the server, `command="jed pages --read-only /srv/app.jed"` in `authorized_keys`
+connection. On the server, `command="jed pages --read-only /srv/tracker.jed"` in `authorized_keys`
 limits a key to reading that one database. SSH handles authentication and encryption, using your ssh
 configuration.
 
 A program opens a remote database the same way, through any command whose stdin and stdout carry
-the connection (`["ssh", "--", "db1", "jed pages '/srv/app.jed'"]`): `Database::open_remote(command,
+the connection (`["ssh", "--", "db1", "jed pages '/srv/tracker.jed'"]`): `Database::open_remote(command,
 name, options)` in Rust, `jed.OpenRemote(command, name, opts)` in Go, and
 `await openRemoteDatabase(command, name, options)` in Node. `name` identifies the database in your
 process. The handle runs its own engine and never owns the file, and a `credential` in the options
@@ -226,13 +235,12 @@ program is written in.
 To export the example above as SQL and replay it into a fresh file, run
 
 ```sh
-jed --readonly people.jed --dump -o people.sql
-jed --create restored.jed -f people.sql
+jed --readonly tracker.jed --dump -o tracker.sql
+jed --create restored.jed -f tracker.sql
 ```
 
 The CLI writes enums, domains and composite types in dependency order before the tables that use
-them. In this example, the script creates `person_name` and restores its check before creating
-`person`. A domain check added with `NOT VALID` goes after the rows so existing values can still
+them. A domain check added with `NOT VALID` goes after the rows so existing values can still
 load.
 
 Close all handles successfully before copying a database file, and prevent another process from
@@ -284,7 +292,7 @@ run an integrity check, jed's version of SQLite's `PRAGMA integrity_check`:
 `db.integrity_check("main", &IntegrityCheckOptions::default())` (Rust),
 `db.IntegrityCheck(ctx, "main", jed.IntegrityCheckOptions{})` (Go) or
 `await db.integrityCheck("main")` (TypeScript). Pass an attachment's name to check that database.
-From a shell, `jed check app.jed` runs the same check on a file and exits `0` when it finds nothing
+From a shell, `jed check tracker.jed` runs the same check on a file and exits `0` when it finds nothing
 and `2` when it does (`--quick`, `--constraints`, `--max-findings N`, `--format json`).
 
 It walks every page reachable from the catalog: page checksums (or authentication tags), B-tree
@@ -520,7 +528,7 @@ deterministic and identical across the Rust, Go, and TypeScript cores.
 Go uses `time.Duration` for timeouts and intervals. For example:
 
 ```go
-db, err := jed.Open("app.jed", jed.OpenOptions{
+db, err := jed.Open("tracker.jed", jed.OpenOptions{
     FileLockTimeout: new(5 * time.Second),
     Synchronous:     jed.SynchronousOff,
     FlushInterval:   new(250 * time.Millisecond),

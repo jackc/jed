@@ -1,4 +1,4 @@
-// sales-aggregates.ts — shared registration code, imported inside the database worker.
+// issue-aggregates.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
 import { intValue, textValue, type EnvironmentBuilder } from 'jed-ts/browser/worker';
 
@@ -47,13 +47,11 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
-// const db = await createMemoryDatabase({
-//   extensionModule: new URL('./sales-aggregates.ts', import.meta.url).href
+// import { openDatabase } from 'jed-ts';
+// const db = await openDatabase('tracker.jed', {
+//   extensionModule: new URL('./issue-aggregates.ts', import.meta.url).href
 // });
-// await db.execute('CREATE TABLE sale (id i32 PRIMARY KEY, region text, qty i64, tag text)');
-// await db.execute(`INSERT INTO sale VALUES
-//   (1, 'north', 3, 'gift'), (2, 'north', 4, NULL), (3, 'south', 2, 'bulk'), (4, 'south', NULL, 'gift')`);
-// await db.all(`SELECT region, sum_sq(qty) AS sq, tags(tags('sale-', tag) ORDER BY tag) FILTER (WHERE qty IS NOT NULL) AS tags
-//   FROM sale GROUP BY region ORDER BY region`);
-// // [{ region: 'north', sq: 25n, tags: '[sale-gift]' }, { region: 'south', sq: 4n, tags: '[sale-bulk]' }]
+// console.log(await db.all(`SELECT project_id, sum_sq(priority) AS sq, tags(tags('#', id::text) ORDER BY id) FILTER (WHERE priority >= 1) AS tags
+//   FROM issues WHERE id <= 6 AND project_id <= 2 GROUP BY project_id ORDER BY project_id`));
+// // [{ project_id: 1n, sq: 4n, tags: '[#3]' }, { project_id: 2n, sq: 2n, tags: '[#2, #4]' }]
 // await db.close();

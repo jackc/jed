@@ -1,28 +1,22 @@
 use jed::{CreateOptions, Database};
 
-fn main() -> jed::Result<()> {
-    // Open a database. `create`/`create_memory`/`open` return a `Database` — the handle you run SQL
-    // through. `create` makes a single-file database on disk; `Database::create_memory(MemoryOptions::default())`
-    // makes a transient in-memory one.
-    // Each bare `execute` autocommits durably (it runs on a fresh session); for a multi-statement
-    // transaction use `db.update(...)` or mint a `Session`.
-    let db = Database::create("people.jed", CreateOptions::default())?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let seed = std::fs::read_to_string("issue-tracker.sql")?;
 
-    db.execute("CREATE DOMAIN person_name AS text CHECK (VALUE <> '')", &[])?;
-    db.execute("CREATE TABLE person (id i32 PRIMARY KEY, name person_name NOT NULL)", &[])?;
-    // Check the imported names against the domain as the JSON rows are read.
-    db.execute(
-        r#"INSERT INTO person SELECT * FROM jsonb_to_recordset(
-            '[{"id":1,"name":"Ada"},{"id":2,"name":"Grace"}]') AS p(id i32, name person_name)"#,
-        &[],
-    )?;
+    // create makes a new file. Use open for an existing file, or
+    // create_memory for a transient database.
+    let db = Database::create("tracker.jed", CreateOptions::default())?;
+    db.execute_script(&seed)?;
 
-    // query() returns a row cursor; execute() is for statements that produce no rows. The cursor
-    // yields each row as a Result, so a read that fails part-way is an error, not a short result.
-    for row in db.query("SELECT name FROM person ORDER BY id", &[])? {
+    // Count matching issues, keeping projects that have no open issues.
+    let dashboard = "SELECT p.project_name, count(i.id) AS open_count
+        FROM projects AS p
+        LEFT JOIN issues AS i ON i.project_id = p.id AND i.status = 1
+        GROUP BY p.id, p.project_name
+        ORDER BY open_count DESC, p.id";
+    for row in db.query(dashboard, &[])? {
         let row = row?;
-        println!("{}", row[0].render());
+        println!("{}: {}", row[0].render(), row[1].render());
     }
-
     Ok(())
 }

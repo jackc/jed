@@ -9,7 +9,7 @@ fn split(ctx: &mut HostContext<'_>, words: &str) -> jed::Result<Vec<String>> {
     Ok(words.split(',').map(str::to_string).collect())
 }
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env = Environment::builder()
         // type_of(anyelement) -> text: the kernel reads the type the call bound, an enum's labels
         // included.
@@ -86,20 +86,21 @@ fn main() -> jed::Result<()> {
         environment: env,
         ..Default::default()
     })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
     for sql in [
         "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
-        "CREATE TABLE notes (id i32 PRIMARY KEY, body text, m mood)",
-        "INSERT INTO notes VALUES (1, 'red apple', 'ok'), (2, 'blue sky', 'happy')",
+        "CREATE TABLE issue_notes (id i64 PRIMARY KEY REFERENCES issues(id), body text, m mood)",
+        "INSERT INTO issue_notes VALUES (1, 'fix login', 'ok'), (2, 'test passed', 'happy')",
     ] {
         db.execute(sql, &[])?;
     }
     for row in db.query(
-        "SELECT type_of(m), tagged(id, body, m, 2.5), has_word(body, 'apple,pear') FROM notes ORDER BY id",
+        "SELECT type_of(m), tagged(id::i32, body, m, 2.5), has_word(body, 'fix,bug') FROM issue_notes ORDER BY id",
         &[],
     )? {
         let row = row?;
-        // mood{sad,ok,happy} | 1::i32 red apple::text ok::mood 2.5::decimal | true
-        // mood{sad,ok,happy} | 2::i32 blue sky::text happy::mood 2.5::decimal | false
+        // mood{sad,ok,happy} | 1::i32 fix login::text ok::mood 2.5::decimal | true
+        // mood{sad,ok,happy} | 2::i32 test passed::text happy::mood 2.5::decimal | false
         println!("{} | {} | {}", row[0].render(), row[1].render(), row[2].render());
     }
     Ok(())

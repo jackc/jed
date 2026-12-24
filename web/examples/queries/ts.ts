@@ -1,57 +1,64 @@
 import { openDatabase, render } from 'jed-ts';
 
-const db = await openDatabase('app.jed');
+const db = await openDatabase('tracker.jed');
 try {
   // Bind the same arguments to $1, $2, $3 for both calls. EXPLAIN leaves the table unchanged.
-  const insert = 'INSERT INTO account (id, name, balance) VALUES ($1, $2, $3)';
-  const args = [1, 'Ada', 100];
+  const insert = `INSERT INTO issues
+      (id, title, priority, project_id, author_id, milestone_id, status, created, updated)
+    VALUES ($1, $2, $3, 1, 3, 1, 1, 20454, 20454)`;
+  const args = [101, 'Fix export', 2];
   const plan = await db.get(`EXPLAIN ${insert}`, ...args);
-  console.log(plan?.node); // Insert account
+  console.log(plan?.node); // Insert issues
 
   const { changes } = await db.run(insert, ...args);
   console.log(`inserted ${changes} row`);
 
-  const row = await db.get('SELECT balance FROM account WHERE id = $1', 1);
-  console.log(`balance = ${row?.balance}`);
+  const row = await db.get('SELECT priority FROM issues WHERE id = $1', 101);
+  console.log(`priority = ${row?.priority}`);
 
   // A finite outer window can stop a single-use inline scan early.
   const sample = await db.get(
-    'WITH a AS (SELECT name, balance FROM account) SELECT name FROM a WHERE balance > 0 LIMIT 1'
+    `WITH backlog AS (SELECT title, status FROM issues)
+    SELECT title FROM backlog WHERE status = 1 LIMIT 1`
   );
-  console.log('an account with a positive balance:', sample?.name);
+  console.log('an open issue:', sample?.title);
 
-  // Count positive balances among the first ten accounts by id.
+  // Count open issues among the first ten by id.
   const firstTen = await db.get(
-    'SELECT count(*) FROM (SELECT balance FROM account ORDER BY id LIMIT 10) a WHERE balance > 0'
+    'SELECT count(*) FROM (SELECT status FROM issues ORDER BY id LIMIT 10) a WHERE status = 1'
   );
-  console.log('positive balances in the first ten accounts', firstTen?.count);
+  console.log('open issues in the first ten', firstTen?.count);
 
-  // Filter the first ten accounts, then group the survivors by name.
+  // Group the open issues in that sample by project.
   const grouped = await db.all(
-    'WITH sample AS (SELECT name, balance FROM account ORDER BY id LIMIT 10), positive AS (SELECT name FROM sample WHERE balance > 0) SELECT name, count(*) AS n FROM positive GROUP BY name ORDER BY name'
+    `WITH sample AS (SELECT project_id, status FROM issues ORDER BY id LIMIT 10),
+         backlog AS (SELECT project_id FROM sample WHERE status = 1)
+    SELECT p.project_name, count(*) AS n
+    FROM backlog JOIN projects p ON p.id = backlog.project_id
+    GROUP BY p.project_name ORDER BY p.project_name`
   );
-  for (const row of grouped) console.log(row.name, row.n);
+  for (const row of grouped) console.log(row.project_name, row.n);
 
   // A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
   const unmatched = `SELECT count(*) AS missing
-FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)
-LEFT JOIN account AS a ON a.id = requested.id
-WHERE a.id IS NULL`;
-  const counts = await db.get(unmatched, 1, 2);
-  console.log(`missing accounts = ${counts?.missing}`);
+FROM (VALUES ($1::i64), ($2::i64)) AS requested(id)
+LEFT JOIN issues AS i ON i.id = requested.id
+WHERE i.id IS NULL`;
+  const counts = await db.get(unmatched, 101, 102);
+  console.log(`missing issues = ${counts?.missing}`);
 
   // Collect one ordered column as an array and read its SQL text form.
   const ids = await db.get(
-    'SELECT ARRAY(SELECT id FROM account WHERE balance > 0 ORDER BY id)::text AS ids'
+    'SELECT ARRAY(SELECT id FROM issues WHERE status = 1 ORDER BY id)::text AS ids'
   );
-  console.log(`positive balances: ${ids?.ids}`);
+  console.log(`open issues: ${ids?.ids}`);
 
   // Preparation lives in the worker. get/all/run accept native JS parameters;
   // query accepts typed Value[] and yields typed rows through async iteration.
-  const stmt = await db.prepare('SELECT id, name FROM account ORDER BY id');
+  const stmt = await db.prepare('SELECT id, title FROM issues ORDER BY id');
   try {
-    for await (const acct of await stmt.query()) {
-      console.log(`${render(acct[0])}: ${render(acct[1])}`);
+    for await (const issue of await stmt.query()) {
+      console.log(`${render(issue[0])}: ${render(issue[1])}`);
     }
   } finally {
     await stmt.close();

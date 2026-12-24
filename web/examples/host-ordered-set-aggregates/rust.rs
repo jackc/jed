@@ -1,4 +1,4 @@
-use jed::{ArrayVal, Database, Environment, HostAggregate, MemoryOptions, Value};
+use jed::{ArrayVal, Database, Environment, HostAggregate, OpenOptions, Value};
 
 /// The array state's values, in the order the step appended them.
 fn values(state: &Value) -> Vec<i64> {
@@ -74,28 +74,22 @@ fn main() -> jed::Result<()> {
         .register_aggregate(nth)?
         .register_aggregate(below)?
         .build();
-    let db = Database::create_memory(MemoryOptions {
+    let db = Database::open_with_options("tracker.jed", OpenOptions {
         environment: env,
         ..Default::default()
     })?;
-    for sql in [
-        "CREATE TABLE scores (id i64 PRIMARY KEY, team text, points i64)",
-        "INSERT INTO scores VALUES (1, 'a', 30), (2, 'a', 10), (3, 'a', 20), (4, 'b', 7), (5, 'b', 9)",
-    ] {
-        db.execute(sql, &[])?;
-    }
 
     for row in db.query(
-        "SELECT team,
-         nth_smallest(2) WITHIN GROUP (ORDER BY points),
-         nth_smallest(1) WITHIN GROUP (ORDER BY points DESC),
-         below(15) WITHIN GROUP (ORDER BY points)
-         FROM scores GROUP BY team ORDER BY team",
+        "SELECT project_id,
+         nth_smallest(2) WITHIN GROUP (ORDER BY priority),
+         nth_smallest(1) WITHIN GROUP (ORDER BY priority DESC),
+         below(1) WITHIN GROUP (ORDER BY priority)
+         FROM issues WHERE id <= 6 AND project_id <= 2 GROUP BY project_id ORDER BY project_id",
         &[],
     )? {
         let row = row?;
-        // a 20 30 1
-        // b 9 9 2
+        // 1 2 2 1
+        // 2 1 1 1
         println!(
             "{} {} {} {}",
             row[0].render(),

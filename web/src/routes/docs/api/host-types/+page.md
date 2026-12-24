@@ -18,6 +18,14 @@ keys, arrays (`inet[]`), composite fields and domains. A comparison or `IN` list
 seeks the index as it would for a `bytea` key, and a host function or cast registered `immutable`
 is evaluated once when its arguments are constants.
 
+For the examples below, save [`issue-tracker.sql`](../../sample-database/) in your working
+directory. Each program loads its own in-memory copy, then adds a table that uses the new
+type. For example, `team_route` gives each team a network and gateway.
+
+In Node.js, save the registration module under the filename in its first comment.
+Put the Node application code in a separate file in the same directory, remove the
+leading `//` from each line and run that file.
+
 On the same environment builder, a host also registers:
 
 - **Casts** between its types and other types, as implicit, assignment or explicit casts, each
@@ -295,19 +303,19 @@ classes with their own operators and bound encodings.
 <CodeTabs topic="host-types" />
 
 ```sql
-CREATE TABLE route (id i32 PRIMARY KEY, net cidr NOT NULL, gateway inet);
-CREATE INDEX route_net ON route USING gist (net inet_ops);
-CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops);
-CREATE INDEX route_prefix ON route USING gist (masklen(net));
+CREATE TABLE team_route (id i64 PRIMARY KEY REFERENCES teams(id), net cidr NOT NULL, gateway inet);
+CREATE INDEX route_net ON team_route USING gist (net inet_ops);
+CREATE INDEX route_gateway ON team_route USING gist (gateway gateway_eq_ops);
+CREATE INDEX route_prefix ON team_route USING gist (masklen(net));
 
 -- The routes containing an address, most specific first (the GiST index bounds the scan).
-SELECT net, gateway FROM route WHERE net >>= '10.1.2.77' ORDER BY masklen(net) DESC;
-SELECT id FROM route WHERE gateway = '10.1.0.1'::inet;
-SELECT id FROM route WHERE gateway ~ '10.1.0.1'::inet;
-SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1;
+SELECT net, gateway FROM team_route WHERE net >>= '10.1.2.77' ORDER BY masklen(net) DESC;
+SELECT id FROM team_route WHERE gateway = '10.1.0.1'::inet;
+SELECT id FROM team_route WHERE gateway ~ '10.1.0.1'::inet;
+SELECT id FROM team_route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1;
 
 -- A functional GiST key can use the scalar class of a host function's result.
-SELECT id FROM route WHERE masklen(net) = 24;
+SELECT id FROM team_route WHERE masklen(net) = 24;
 ```
 
 Omit the name to use the type's default. A duplicate registration for the same type raises
@@ -319,7 +327,7 @@ An `EXCLUDE` constraint may name any operator of the selected GiST class that is
 commutator:
 
 ```sql
-CREATE TABLE lease (id i32 PRIMARY KEY, net inet, EXCLUDE USING gist (net inet_ops WITH &&));
+CREATE TABLE lease (id i64 PRIMARY KEY REFERENCES teams(id), net inet, EXCLUDE USING gist (net inet_ops WITH &&));
 INSERT INTO lease VALUES (1, '10.0.0.0/16');
 INSERT INTO lease VALUES (2, '10.0.5.0/24');  -- 23P01: the networks overlap
 ```

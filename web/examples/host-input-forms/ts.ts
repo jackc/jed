@@ -60,15 +60,17 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
+// import { readFile } from 'node:fs/promises';
 // import { createMemoryDatabase, EngineError } from 'jed-ts';
 //
 // const db = await createMemoryDatabase({
 //   extensionModule: new URL('./input-forms-extension.ts', import.meta.url).href
 // });
-// await db.execute('CREATE TABLE timer (id i32 PRIMARY KEY, every ticks(60))');
+// await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
+// await db.execute('CREATE TABLE issue_reminder (id i64 PRIMARY KEY REFERENCES issues(id), every ticks(60))');
 // // A store of text reads it under the column's typmod; a ticks value takes typmod.apply.
-// await db.execute("INSERT INTO timer VALUES (1, '5'), (2, '125'::ticks)");
-// for (const r of await db.all('SELECT every::text AS every FROM timer ORDER BY id')) {
+// await db.execute("INSERT INTO issue_reminder VALUES (1, '5'), (2, '125'::ticks)");
+// for (const r of await db.all('SELECT every::text AS every FROM issue_reminder ORDER BY id')) {
 //   console.log(r.every); // 300s, 120s
 // }
 //
@@ -83,7 +85,7 @@ export function configure(builder: EnvironmentBuilder): void {
 // await session.close();
 //
 // // A STABLE input cannot back an index expression (42P17), as timestamptz's cannot.
-// await db.execute('CREATE TABLE ev (id i32 PRIMARY KEY, at stamp, t text)');
+// await db.execute('CREATE TABLE ev (id i64 PRIMARY KEY REFERENCES issues(id), at stamp, t text)');
 // try {
 //   await db.execute('CREATE INDEX ev_t ON ev ((t::stamp))');
 // } catch (e) {

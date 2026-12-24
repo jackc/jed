@@ -3,7 +3,7 @@ use jed::{
     ScalarType, SqlState, Volatility,
 };
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env = Environment::builder()
         // line_total(price_cents, qty) -> the line's total, as a LANE kernel: each argument arrives
         // as a typed column for the whole batch (args[0].as_i64() holds every row's i64,
@@ -56,17 +56,18 @@ fn main() -> jed::Result<()> {
         .build();
 
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
-    db.execute("CREATE TABLE line (id i32 PRIMARY KEY, item text, price_cents i64, qty i32)", &[])?;
+    db.execute("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price_cents i64, qty i32)", &[])?;
     db.execute(
-        "INSERT INTO line VALUES (1, 'mug', 1250, 2), (2, 'notebook', 400, 5), (3, 'pen', 150, NULL)",
+        "INSERT INTO issue_expense VALUES (1, 'review', 1250, 2), (2, 'audit', 400, 5), (3, 'scan', 150, NULL)",
         &[],
     )?;
 
-    let sql = "SELECT shout(item), line_total(price_cents, qty) FROM line ORDER BY id";
+    let sql = "SELECT shout(item), line_total(price_cents, qty) FROM issue_expense ORDER BY id";
     for row in db.query(sql, &[])? {
         let row = row?; // a read can fail part-way; each row is a Result
-        // MUG 2500, NOTEBOOK 2000, PEN NULL
+        // REVIEW 2500, AUDIT 2000, SCAN NULL
         println!("{} {}", row[0].render(), row[1].render());
     }
 

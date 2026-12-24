@@ -16,12 +16,9 @@ async function setEditor(page: Page, sql: string): Promise<void> {
   await page.keyboard.insertText(sql);
 }
 
-// awaitAutorun waits for the tool's load to finish: the Run button is enabled as soon as the database
-// opens, but the page then refreshes its sidebars and autoruns the default SQL (which creates `note`).
-// A test that edits and runs before that races the autorun: the autorun may read the test's SQL, run
-// after it, or land on a database the test just opened.
+// Wait for the initial in-memory issue dashboard before switching databases or editing.
 async function awaitAutorun(page: Page): Promise<void> {
-  await expect(page.getByTestId('result-rows')).toContainText('hello');
+  await expect(page.getByTestId('result-rows')).toContainText('Project 2');
 }
 
 async function openTool(page: Page): Promise<void> {
@@ -30,30 +27,30 @@ async function openTool(page: Page): Promise<void> {
 }
 
 test('autoruns the default SQL and populates the schema sidebar', async ({ page }) => {
-  await page.goto('./tool/');
-  await expect(page.getByTestId('result-rows')).toContainText('hello');
-  await expect(page.getByTestId('schema-sidebar')).toContainText('note');
+  await openTool(page);
+  await expect(page.getByTestId('result-rows').locator('td').first()).toHaveText('Project 2');
+  await expect(page.getByTestId('schema-sidebar').locator('summary')).toHaveCount(13);
+  await expect(page.getByTestId('schema-sidebar')).toContainText('issues');
 });
 
 test('output-format selector renders csv / json / markdown', async ({ page }) => {
-  await page.goto('./tool/');
-  await expect(page.getByTestId('result-rows')).toContainText('hello');
+  await openTool(page);
 
   await page.getByTestId('format-select').selectOption('csv');
-  await expect(page.getByTestId('formatted-output')).toContainText('id,body');
+  await expect(page.getByTestId('formatted-output')).toContainText('project_name,open_count');
 
   await page.getByTestId('format-select').selectOption('json');
-  await expect(page.getByTestId('formatted-output')).toContainText('"body"');
+  await expect(page.getByTestId('formatted-output')).toContainText('"open_count"');
 
   await page.getByTestId('format-select').selectOption('markdown');
-  await expect(page.getByTestId('formatted-output')).toContainText('| id |');
+  await expect(page.getByTestId('formatted-output')).toContainText('| project_name |');
 });
 
 test('editing and running updates the grid and shows cost', async ({ page }) => {
   await openTool(page);
-  await setEditor(page, 'SELECT count(*) AS n FROM note');
+  await setEditor(page, 'SELECT count(*) AS n FROM issues');
   await page.getByTestId('run-button').click();
-  await expect(page.getByTestId('result-rows')).toContainText('2');
+  await expect(page.getByTestId('result-rows').locator('td')).toHaveText(['20']);
   await expect(page.getByTestId('total-cost')).toContainText('cost');
 });
 
@@ -64,13 +61,13 @@ test('schema sidebar refreshes with column and expression indexes', async ({ pag
   await openTool(page);
   await setEditor(
     page,
-    'CREATE INDEX note_body_idx ON note (body); CREATE INDEX note_lower_idx ON note (lower(body));'
+    'CREATE INDEX ticket_title_idx ON issues (title); CREATE INDEX ticket_lower_idx ON issues (lower(title));'
   );
   await page.getByTestId('run-button').click();
 
   const sidebar = page.getByTestId('schema-sidebar');
-  await expect(sidebar).toContainText('note_body_idx');
-  await expect(sidebar).toContainText('note_lower_idx');
+  await expect(sidebar).toContainText('ticket_title_idx');
+  await expect(sidebar).toContainText('ticket_lower_idx');
   expect(pageErrors).toEqual([]);
 });
 
@@ -86,6 +83,7 @@ test('OPFS: create, insert, then reopen across a reload persists data', async ({
   await page.getByTestId('new-db-name').fill('persist');
   await page.getByTestId('create-db').click();
   await expect(page.getByTestId('db-label')).toContainText('persist.jed');
+  await expect(page.getByTestId('schema-sidebar')).toContainText('No tables yet');
 
   await setEditor(
     page,

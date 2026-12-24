@@ -69,37 +69,28 @@ func main() {
 		log.Fatal(err)
 	}
 
-	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{Environment: builder.Build()})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer db.Close()
 
 	ctx := context.Background()
-	mustExec(db, "CREATE TABLE sale (id i32 PRIMARY KEY, region text, qty i64, tag text)")
-	mustExec(db, `INSERT INTO sale VALUES
-		(1, 'north', 3, 'gift'), (2, 'north', 4, NULL), (3, 'south', 2, 'bulk'), (4, 'south', NULL, 'gift')`)
 
 	rows, err := db.Query(ctx, `
-		SELECT region, sum_sq(qty), tags(tags('sale-', tag) ORDER BY tag) FILTER (WHERE qty IS NOT NULL)
-		FROM sale GROUP BY region ORDER BY region`)
+		SELECT project_id, sum_sq(priority), tags(tags('#', id::text) ORDER BY id) FILTER (WHERE priority >= 1)
+		FROM issues WHERE id <= 6 AND project_id <= 2 GROUP BY project_id ORDER BY project_id`)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		r := rows.Row()
-		// north 25 [sale-gift]
-		// south 4 [sale-bulk]
+		// 1 4 [#3]
+		// 2 2 [#2, #4]
 		fmt.Printf("%s %s %s\n", r[0], r[1], r[2])
 	}
 	if err := rows.Err(); err != nil {
-		log.Fatal(err)
-	}
-}
-
-func mustExec(db *jed.Database, sql string) {
-	if _, err := db.Exec(context.Background(), sql); err != nil {
 		log.Fatal(err)
 	}
 }

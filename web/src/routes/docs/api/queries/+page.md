@@ -21,13 +21,13 @@ every language. Rust and Go use familiar embedded-SQL interfaces; TypeScript kee
   and `all` methods return promises, with object rows for `get` and `all`. Use
   `for await (const row of await statement.query())` for bounded batches of typed values.
 
-The example opens `app.jed` with an empty `account (id i32 PRIMARY KEY, name text, balance i64)`
-table. It passes the same three arguments to [`EXPLAIN`](../../sql/explain/) and the `INSERT`.
-The first plan row's `node` is `Insert account`. Only the second call inserts Ada's row.
-The [left join](../../sql/explain/) checks two requested IDs against the primary key.
-ID 1 matches Ada. ID 2 has no match, so the query counts one missing account.
-The [array subquery](../../sql/select/#arrays-from-a-subquery) collects account IDs with a
-positive balance in order. Casting the result to `text` gives the string `{1}`.
+Start with a [fresh copy of `tracker.jed`](../opening-a-database/). The example passes the
+same issue ID, title and priority to [`EXPLAIN`](../../sql/explain/) and the `INSERT`.
+The first plan row's `node` is `Insert issues`. Only the second call creates issue 101.
+A left join checks two requested IDs against the primary key. Issue 101 exists and 102 is
+missing. The [array subquery](../../sql/select/#arrays-from-a-subquery) collects the open
+issue IDs in order. Casting the result to `text` gives `{1,8,10,12,14,101}`.
+
 Use the **language selector** in the top bar to switch between the three examples.
 
 <CodeTabs topic="queries" />
@@ -136,35 +136,37 @@ the type errors `22003` / `22001` (→ data type). **`database_name`** (`Databas
 is set it names the database holding that table — `main`, `temp` for a temporary table, or the name a
 host attached a database under.
 
+Try inserting issue 1 again in the sample database. Its primary key already exists.
+
 ```rust
 // Rust — fields are `Option<String>` on the returned EngineError
-if let Err(e) = session.run("INSERT INTO users (email) VALUES ($1)", ("a@b.com",)) {
+if let Err(e) = session.run("INSERT INTO issues (id) VALUES ($1)", (1_i64,)) {
     if e.code() == "23505" {
         // e.g. route the failure back to the offending form field
-        eprintln!("duplicate on {:?}", e.constraint_name.as_deref()); // Some("users_email_key")
-        eprintln!("{:?}", e.detail.as_deref()); // Some("Key (email)=(a@b.com) already exists.")
+        eprintln!("duplicate on {:?}", e.constraint_name.as_deref()); // Some("issues_pkey")
+        eprintln!("{:?}", e.detail.as_deref()); // Some("Key (id)=(1) already exists.")
     }
 }
 ```
 
 ```go
 // Go — fields are strings ("" when unset); assert the *jed.EngineError
-_, err := session.Exec(ctx, "INSERT INTO users (email) VALUES ($1)", "a@b.com")
+_, err := session.Exec(ctx, "INSERT INTO issues (id) VALUES ($1)", 1)
 var ee *jed.EngineError
 if errors.As(err, &ee) && ee.Code() == "23505" {
-    fmt.Println("duplicate on", ee.ConstraintName) // users_email_key
-    fmt.Println(ee.Detail)                         // Key (email)=(a@b.com) already exists.
+    fmt.Println("duplicate on", ee.ConstraintName) // issues_pkey
+    fmt.Println(ee.Detail)                         // Key (id)=(1) already exists.
 }
 ```
 
 ```ts
 // TypeScript — fields are optional string properties on EngineError
 try {
-  await session.run("INSERT INTO users (email) VALUES ($1)", "a@b.com");
+  await session.run("INSERT INTO issues (id) VALUES ($1)", 1);
 } catch (e) {
   if (e instanceof EngineError && e.code() === "23505") {
-    console.log("duplicate on", e.constraintName); // users_email_key
-    console.log(e.detail); // Key (email)=(a@b.com) already exists.
+    console.log("duplicate on", e.constraintName); // issues_pkey
+    console.log(e.detail); // Key (id)=(1) already exists.
   }
 }
 ```
@@ -174,9 +176,9 @@ offending values, so you can tell the user _which_ value was the problem without
 
 | Error | `detail` |
 |---|---|
-| `23505` unique | `Key (email)=(a@b.com) already exists.` |
-| `23503` foreign key, insert/update side | `Key (customer_id)=(99) is not present in table "customers".` |
-| `23503` foreign key, delete/update side | `Key (id)=(1) is still referenced from table "orders".` |
+| `23505` unique | `Key (id)=(1) already exists.` |
+| `23503` foreign key, insert/update side | `Key (issue_id)=(99) is not present in table "issues".` |
+| `23503` foreign key, delete/update side | `Key (id)=(1) is still referenced from table "watchers".` |
 | `23P01` exclusion | `Key (span)=([3,7)) conflicts with existing key (span)=([1,5)).` |
 | `23514` check, `23502` not null | `Failing row contains (4, null, -1).` |
 | `22P02` malformed array, range, or JSON input | `Unexpected end of input.`, `Missing left parenthesis or bracket.`, `Token "x" is invalid.` |
@@ -185,7 +187,7 @@ offending values, so you can tell the user _which_ value was the problem without
 
 Each value is rendered as a `SELECT` would show it, cut to 64 bytes (`...` marks a cut). A session
 that lacks `SELECT` on the table gets no values: the field is absent, or for a foreign key the
-value-free `Key is not present in table "customers".`. Like the other fields, `detail` is never
+value-free `Key is not present in table "issues".`. Like the other fields, `detail` is never
 part of the rendered message.
 
 ## Pointing at the mistake: `position` and `hint`
@@ -220,9 +222,9 @@ identity column, and a `DROP` that other objects depend on:
 | `SELECT 1 +` | `42601` | `11` | |
 | `SELECT nofunc(1)` | `42883` | `8` | `No function matches the given name and argument types. You might need to add explicit type casts.` |
 | `SELECT 'abc'::int` | `22P02` | `8` | |
-| `SELECT nme FROM users` | `42703` | `8` | `Perhaps you meant to reference the column "users.name".` |
-| `SELECT users.id FROM users u` | `42P01` | `8` | `Perhaps you meant to reference the table alias "u".` |
-| `SELECT * FROM users, (SELECT id) s` | `42703` | `30` | `To reference that column, you must mark this subquery with LATERAL.` |
+| `SELECT ttle FROM issues` | `42703` | `8` | `Perhaps you meant to reference the column "issues.title".` |
+| `SELECT issues.id FROM issues i` | `42P01` | `8` | `Perhaps you meant to reference the table alias "i".` |
+| `SELECT * FROM issues, (SELECT id) s` | `42703` | `31` | `To reference that column, you must mark this subquery with LATERAL.` |
 
 ```ts
 // TypeScript: underline the offending character. Positions count code points, so index
@@ -292,7 +294,7 @@ how fast it gets there.
 
 Every execution is planned **as if its bound values were literals** — its *custom plan*. After
 [`ANALYZE`](../../sql/statistics/), `WHERE status = $1` uses the most-common-value list and histogram
-for the value you bind, exactly as `WHERE status = 'shipped'` would: a value in nearly every row can
+for the value you bind, exactly as `WHERE status = 1` would: a value in nearly every row can
 choose a full scan while a rare one takes the index, from one prepared statement. The first planning
 works out whether any estimate actually depends on a value:
 
@@ -366,11 +368,11 @@ Check each yielded error. Once iteration starts, completion, errors, and early l
 close the cursor. If you create the iterator but never consume it, close `rows` yourself.
 
 ```go
-for user, err := range jed.MapRows(rows, jed.RowToStructByName[User]) {
+for issue, err := range jed.MapRows(rows, jed.RowToStructByName[Issue]) {
     if err != nil {
         return err
     }
-    fmt.Println(user.Name)
+    fmt.Println(issue.Title)
 }
 ```
 
@@ -385,9 +387,9 @@ type rowQuerier interface {
     QueryRow(context.Context, string, ...any) *jed.Row
 }
 
-func accountName(ctx context.Context, q rowQuerier, id int64) (string, error) {
+func projectName(ctx context.Context, q rowQuerier, id int64) (string, error) {
     var name string
-    err := q.QueryRow(ctx, "SELECT name FROM account WHERE id = $1", id).Scan(&name)
+    err := q.QueryRow(ctx, "SELECT project_name FROM projects WHERE id = $1", id).Scan(&name)
     return name, err
 }
 ```

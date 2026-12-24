@@ -8,7 +8,7 @@ import (
 )
 
 func main() {
-	db, err := jed.Open("bank.jed", jed.OpenOptions{})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -21,10 +21,10 @@ func main() {
 	// TxOptions is read-write; jed.TxOptions{AccessMode: jed.ReadOnly} reads one snapshot without
 	// waiting for the writer. An empty or SELECT-only writable transaction writes nothing.
 	err = db.BeginFunc(ctx, jed.TxOptions{}, func(tx *jed.Transaction) error {
-		if _, err := tx.Exec(ctx, "UPDATE account SET balance = balance - 100 WHERE id = 1"); err != nil {
+		if _, err := tx.Exec(ctx, "UPDATE issues SET priority = 2 WHERE id = 1"); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, "UPDATE account SET balance = balance + 100 WHERE id = 2")
+		_, err := tx.Exec(ctx, "INSERT INTO assignments VALUES (1, 17)")
 		return err
 	})
 	if err != nil {
@@ -38,7 +38,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "UPDATE account SET balance = balance + 1 WHERE id = 1"); err != nil {
+	if _, err := tx.Exec(ctx, "UPDATE issues SET priority = 3 WHERE id = 8"); err != nil {
 		log.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {

@@ -1,6 +1,6 @@
 use jed::{Database, EngineError, Environment, HostType, MemoryOptions, SqlState};
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // email keeps an address as written but compares it case-insensitively: its key is the address
     // lowercased, so jed compares, groups, sorts and indexes by the key while each value still prints
     // as it was entered. Bump the type version if the key changes.
@@ -26,18 +26,19 @@ fn main() -> jed::Result<()> {
         environment: env,
         ..Default::default()
     })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
-    db.execute("CREATE TABLE account (id i32 PRIMARY KEY, address email UNIQUE)", &[])?;
+    db.execute("CREATE TABLE person_email (id i64 PRIMARY KEY REFERENCES people(id), address email UNIQUE)", &[])?;
     db.execute(
-        "INSERT INTO account VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')",
+        "INSERT INTO person_email VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')",
         &[],
     )?;
     // The unique index compares keys, so a second spelling of the same address is a duplicate.
-    if let Err(e) = db.execute("INSERT INTO account VALUES (3, 'ada@example.COM')", &[]) {
+    if let Err(e) = db.execute("INSERT INTO person_email VALUES (3, 'ada@example.COM')", &[]) {
         println!("{e}"); // 23505: duplicate key value violates unique constraint …
     }
 
-    let sql = "SELECT id, address FROM account WHERE address = 'ADA@EXAMPLE.COM'";
+    let sql = "SELECT id, address FROM person_email WHERE address = 'ADA@EXAMPLE.COM'";
     for row in db.query(sql, &[])? {
         let row = row?;
         println!("{} {}", row[0].render(), row[1].render()); // 1 Ada@Example.com

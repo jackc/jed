@@ -3,7 +3,7 @@ use jed::{
     MemoryOptions, SqlState,
 };
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // money is an amount written "$12.34", held as its cents. It claims the int64 layout class, so
     // jed's own int64 kernels can compute over it.
     let money = HostType::new_int(
@@ -50,13 +50,14 @@ fn main() -> jed::Result<()> {
     }
 
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
-    db.execute("CREATE TABLE line (id i32 PRIMARY KEY, item text, price money, tax money)", &[])?;
-    db.execute("INSERT INTO line VALUES (1, 'mug', '$12.50', '$1.00'), (2, 'pen', '$1.50', NULL)", &[])?;
+    db.execute("CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price money, tax money)", &[])?;
+    db.execute("INSERT INTO issue_expense VALUES (1, 'review', '$12.50', '$1.00'), (2, 'scan', '$1.50', NULL)", &[])?;
 
-    for row in db.query("SELECT shout(item), price + tax FROM line ORDER BY id", &[])? {
+    for row in db.query("SELECT shout(item), price + tax FROM issue_expense ORDER BY id", &[])? {
         let row = row?;
-        // MUG $13.50, PEN NULL
+        // REVIEW $13.50, SCAN NULL
         println!("{} {}", row[0].render(), row[1].render());
     }
     Ok(())

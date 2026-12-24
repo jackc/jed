@@ -7,7 +7,7 @@ fn int_of(v: &Value) -> i64 {
     }
 }
 
-fn main() -> jed::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env = Environment::builder()
         // msum(i64) -> the sum, with a moving implementation for sliding window frames: when the
         // frame's start moves, jed removes each leaving row with the inverse instead of re-adding the
@@ -67,13 +67,14 @@ fn main() -> jed::Result<()> {
         .build();
 
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    db.execute_script(&std::fs::read_to_string("issue-tracker.sql")?)?;
 
-    db.execute("CREATE TABLE reading (id i32 PRIMARY KEY, v i64)", &[])?;
-    db.execute("INSERT INTO reading VALUES (1, 5), (2, NULL), (3, 7), (4, 1)", &[])?;
+    db.execute("CREATE TABLE issue_estimate (id i64 PRIMARY KEY REFERENCES issues(id), v i64)", &[])?;
+    db.execute("INSERT INTO issue_estimate VALUES (1, 5), (2, NULL), (3, 7), (4, 1)", &[])?;
 
     let sql = "SELECT id, msum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), \
                missing(v) OVER (), rows(*) OVER () \
-               FROM reading ORDER BY id";
+               FROM issue_estimate ORDER BY id";
     for row in db.query(sql, &[])? {
         let row = row?;
         // 1 5 1 4

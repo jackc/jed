@@ -21,43 +21,45 @@ func reader(name string, key jed.SessionKey[int64]) *jed.HostFunction {
 }
 
 func main() {
-	tenant := jed.NewSessionKey[int64]()
+	project := jed.NewSessionKey[int64]()
 	days := jed.NewSessionKeyWithInitializer(func() int64 { return 30 })
 	builder := jed.NewEnvironmentBuilder()
-	if err := builder.RegisterFunction(reader("current_tenant_id", tenant)); err != nil {
+	if err := builder.RegisterFunction(reader("current_project_id", project)); err != nil {
 		log.Fatal(err)
 	}
 	if err := builder.RegisterFunction(reader("retention_days", days)); err != nil {
 		log.Fatal(err)
 	}
-	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{Environment: builder.Build()})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer db.Close()
 
-	stmt, err := db.Prepare("SELECT current_tenant_id(), retention_days(), timestamptz '2024-01-15 12:00:00+00'")
+	stmt, err := db.Prepare(`SELECT project_name, retention_days(), timestamptz '2024-01-15 12:00:00+00'
+		FROM projects WHERE id = current_project_id()`)
 	if err != nil {
 		log.Fatal(err)
 	}
 	for _, bindings := range [][]jed.SessionBinding{
-		{tenant.Bind(42)},               // first read initializes 30 days
-		{tenant.Bind(7), days.Bind(90)}, // skips the initializer
+		{project.Bind(2)},                // first read initializes 30 days
+		{project.Bind(7), days.Bind(90)}, // skips the initializer
 	} {
 		s, err := db.Session(jed.SessionOptions{Bindings: bindings, TimeZone: "+05:00"})
 		if err != nil {
 			log.Fatal(err)
 		}
-		var id, keep int64
+		var name string
+		var keep int64
 		var at jed.Value
-		if err := s.QueryRowPrepared(context.Background(), stmt).Scan(&id, &keep, &at); err != nil {
+		if err := s.QueryRowPrepared(context.Background(), stmt).Scan(&name, &keep, &at); err != nil {
 			log.Fatal(err)
 		}
 		text, err := s.Render(at)
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("tenant %d, keep %d days at %s\n", id, keep, text)
+		fmt.Printf("%s, keep %d days at %s\n", name, keep, text)
 		s.Close()
 	}
 }

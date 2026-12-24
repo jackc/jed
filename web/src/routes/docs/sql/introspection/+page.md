@@ -4,27 +4,28 @@
 	const seed = `CREATE TYPE addr AS (street text NOT NULL, zip i32);
 CREATE DOMAIN zip_code AS i32 CHECK (VALUE BETWEEN 0 AND 99999);
 CREATE TYPE status AS ENUM ('open', 'closed');
-CREATE SEQUENCE invoice_no START WITH 1000;
-CREATE TABLE customer (
+CREATE SEQUENCE incident_no START WITH 1000;
+CREATE TABLE contributor (
   id    serial PRIMARY KEY,
   name  text NOT NULL,
-  email varchar(80) CONSTRAINT customer_email_uq UNIQUE,
+  email varchar(80) CONSTRAINT contributor_email_uq UNIQUE,
   home  addr,
   age   i32 CHECK (age >= 0)
 );
-CREATE INDEX customer_name_idx ON customer (name);
-CREATE TABLE booking (
-  room     i32,
+CREATE INDEX contributor_name_idx ON contributor (name);
+CREATE TABLE on_call (
+  team_id     i32,
   during   i32range,
-  customer i32 REFERENCES customer (id),
+  contributor i32 REFERENCES contributor (id),
   price    decimal(8,2) DEFAULT 0,
-  PRIMARY KEY (room, during),
+  PRIMARY KEY (team_id, during),
   EXCLUDE USING gist (during WITH &&)
 );`;
 
 	const query = `SELECT table_name, name, ordinal, type, not_null, pk_ordinal
 FROM jed_columns
-ORDER BY table_name, ordinal;`;
+WHERE table_name = 'issues'
+ORDER BY ordinal;`;
 
 	const typeKinds = `SELECT name, kind FROM jed_types ORDER BY name;`;
 </script>
@@ -102,7 +103,7 @@ Fourteen relations ship today:
 - **`jed_functions`** — one row per [function definition](../functions/) created with `CREATE
   FUNCTION`: `name`, `arguments` (the parameter list as written, defaults included), `result`,
   `kernel`, and `definition` (a `CREATE FUNCTION` statement that recreates it). Built-in and
-  application-preloaded functions are not listed. Go core only for now.
+  application-preloaded functions are not listed.
 - **`jed_operators`**, **`jed_aggregates`** and **`jed_casts`** — one row per
   [operator](../operators/), [aggregate](../aggregates/) or [cast](../casts/) the database defines:
   an operator's `name`, `left_type` (`NULL` for a prefix operator), `right_type`, `function`,
@@ -110,33 +111,35 @@ Fourteen relations ship today:
   `transition_function`, `state_type`, `final_function`, `initial_condition` and `kernel` (an
   aggregate defined by `KERNEL = '…'` has a `kernel` and no transition function or state type); a cast's
   `source`, `target`, `function` and `context` (`explicit`, `assignment` or `implicit`). Each
-  has a `definition` that recreates it. Go core only for now.
+  has a `definition` that recreates it.
 
+This example adds a composite address type, a ZIP code domain and an enum for issue status.
 The same query lists all three kinds of user-defined type.
 
 <LiveSql demo="typeKinds" {seed} query={typeKinds} rows={3} />
 
-Use `jed_columns` to inspect the columns of each table.
+Inspect the issue columns. Remove the `WHERE` to see all tracker tables, including
+the extra contributor and on-call tables this example creates.
 
 <LiveSql {seed} {query} rows={10} />
 
 Things to try in the panel above:
 
 - List the tables — `SELECT name FROM jed_tables ORDER BY name;`
-- Reconstruct a key — `SELECT name FROM jed_columns WHERE table_name = 'booking' AND pk_ordinal IS NOT NULL ORDER BY pk_ordinal;`
+- Reconstruct a key — `SELECT name FROM jed_columns WHERE table_name = 'on_call' AND pk_ordinal IS NOT NULL ORDER BY pk_ordinal;`
 - List the indexes — `SELECT name, table_name, columns, is_unique, method FROM jed_indexes ORDER BY table_name, name;`
 - List the constraints — `SELECT name, table_name, type, columns, expression, ref_table, ref_columns, operators FROM jed_constraints ORDER BY table_name, type, name;`
 - Inspect planner facts — `SELECT table_name, column_name, analyzed_rows, is_stale, distinct_count FROM jed_statistics ORDER BY table_name, column_name;`
 - List the sequences — `SELECT name, start_value, last_value, owned_by_table, owned_by_column FROM jed_sequences ORDER BY name;`
-- Advance one, then look again — `SELECT nextval('invoice_no');`
+- Advance one, then look again — `SELECT nextval('incident_no');`
 - Describe a composite type — `SELECT name, ordinal, type, not_null FROM jed_type_fields WHERE type_name = 'addr' ORDER BY ordinal;`
 - Find the columns typed at a user-defined type — `SELECT c.table_name, c.name, t.name FROM jed_types t JOIN jed_columns c ON c.type = t.name;`
 - Find every foreign key and its parent — `SELECT table_name, columns, ref_table, ref_columns, match_type FROM jed_constraints WHERE type = 'foreign_key';`
 - Count columns per table — `SELECT table_name, count(*) FROM jed_columns GROUP BY table_name;`
 - Show the column defaults — `SELECT table_name, name, column_default FROM jed_columns WHERE column_default IS NOT NULL;` (the `serial` key shows the `nextval` default it expands to; `DEFAULT 0` on `decimal(8,2)` shows the stored `0.00`)
-- Create a view, then list it — `CREATE VIEW adults AS SELECT id, name FROM customer WHERE age >= 18; SELECT name, definition, columns FROM jed_views;`
+- Create a view, then list it — `CREATE VIEW adults AS SELECT id, name FROM contributor WHERE age >= 18; SELECT name, definition, columns FROM jed_views;`
 - Then list its columns and their types — `SELECT name, type FROM jed_columns WHERE table_name = 'adults' ORDER BY ordinal;`
-- Create a table or index, then re-run the query — the new rows appear immediately.
+- Create a table or index, then query `jed_tables` or `jed_indexes` — the new rows appear immediately.
 
 ## Scoping — one catalog per database
 

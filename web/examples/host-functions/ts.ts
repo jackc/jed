@@ -64,14 +64,17 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
-// const db = await createDatabase('shop.jed', {
+// import { readFile } from 'node:fs/promises';
+// import { createMemoryDatabase } from 'jed-ts';
+// const db = await createMemoryDatabase({
 //   extensionModule: new URL('./discount.ts', import.meta.url).href
 // });
-// await db.get('SELECT discount(1250, 15) AS sale'); // { sale: 1063n }
-// await db.execute('CREATE TABLE product (id i32 PRIMARY KEY, price_cents i64)');
-// await db.execute('INSERT INTO product VALUES (1, 1250), (2, 400)');
-// await db.execute('CREATE INDEX sale_price ON product (discount(price_cents, 10))');
-// await db.get('SELECT id FROM product WHERE discount(price_cents, 10) = 360'); // { id: 2n }
+// await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
+// console.log(await db.get('SELECT discount(1250, 15) AS sale')); // { sale: 1063n }
+// await db.execute('CREATE TABLE issue_service (id i64 PRIMARY KEY REFERENCES issues(id), price_cents i64)');
+// await db.execute('INSERT INTO issue_service VALUES (1, 1250), (2, 400)');
+// await db.execute('CREATE INDEX sale_price ON issue_service (discount(price_cents, 10))');
+// console.log(await db.get('SELECT id FROM issue_service WHERE discount(price_cents, 10) = 360')); // { id: 2n }
 // await db.close();
 //
 // In database-worker.ts for the browser:
@@ -79,11 +82,14 @@ export function configure(builder: EnvironmentBuilder): void {
 // import { configure } from './discount.ts';
 // startDatabaseWorker({ configure });
 //
-// In the browser application:
+// In the browser application, serve issue-tracker.sql next to the page:
 // import { createDatabase } from 'jed-ts/browser';
-// const db = await createDatabase('shop.jed', {
+// const seed = await fetch('issue-tracker.sql');
+// if (!seed.ok) throw new Error('Could not load the issue tracker');
+// const db = await createDatabase('tracker.jed', {
 //   workerFactory: () =>
 //     new Worker(new URL('./database-worker.ts', import.meta.url), { type: 'module' })
 // });
-// await db.get('SELECT discount(1250, 15) AS sale'); // { sale: 1063n }
+// await db.executeScript(await seed.text());
+// console.log(await db.get('SELECT discount(1250, 15) AS sale')); // { sale: 1063n }
 // await db.close();

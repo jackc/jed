@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { base } from '$app/paths';
+  import { trackerSql } from '$lib/content/tracker.ts';
   import { onMount } from 'svelte';
   import { openMemory, JedError, type JedDb } from '$lib/jed/session.ts';
   import type { RunResult } from '$lib/jed/protocol.ts';
@@ -40,14 +42,10 @@
   let running = $state(false);
   let ready = $state(false);
 
-  async function reseed(): Promise<void> {
-    if (db === null) return;
-    await db.reset();
-    if (seed.trim().length > 0) await db.run(seed);
-  }
+  let disposed = false;
 
   async function run(): Promise<void> {
-    if (db === null || running) return;
+    if (db === null || !ready || running) return;
     running = true;
     error = null;
     try {
@@ -60,30 +58,35 @@
     }
   }
 
-  async function reset(): Promise<void> {
-    sql = query;
+  async function initialize(reset = false): Promise<void> {
+    if (running) return;
+    ready = false;
+    running = true;
+    if (reset) sql = query;
     results = [];
     error = null;
-    await reseed();
-    if (autorun) await run();
-  }
-
-  onMount(() => {
-    let disposed = false;
-    (async () => {
-      db = await openMemory();
+    try {
+      const script = await trackerSql();
+      if (disposed) return;
+      if (db) await db.reset();
+      else db = await openMemory();
       if (disposed) {
         await db.close();
         return;
       }
+      await db.loadSample(script);
       if (seed.trim().length > 0) await db.run(seed);
       ready = true;
-      if (autorun && sql.trim().length > 0) await run();
-    })().catch((e) => {
-      if (disposed) return;
+    } catch (e) {
       error = e instanceof JedError ? e : new JedError('XX000', String(e));
-      ready = true;
-    });
+    } finally {
+      running = false;
+    }
+    if (!disposed && autorun && sql.trim().length > 0) await run();
+  }
+
+  onMount(() => {
+    void initialize();
     return () => {
       disposed = true;
       db?.close();
@@ -110,7 +113,19 @@
     </div>
   {/if}
   <div class="p-3">
+    <div class="mb-2 flex flex-wrap items-baseline gap-x-3 text-xs" data-pagefind-ignore>
+      <a class="text-jed-accent hover:underline" href="{base}/docs/sample-database/"
+        >Issue tracker schema</a
+      >
+      {#if seed.trim()}
+        <details class="min-w-0 open:w-full">
+          <summary class="cursor-pointer text-jed-muted">Additional setup</summary>
+          <pre class="mt-2 overflow-auto bg-slate-50 p-2"><code>{seed}</code></pre>
+        </details>
+      {/if}
+    </div>
     <textarea
+      aria-label={title || 'SQL example'}
       bind:value={sql}
       onkeydown={onKeydown}
       spellcheck="false"
@@ -128,8 +143,8 @@
         {running ? 'Running…' : 'Run'}
       </button>
       <button
-        onclick={reset}
-        disabled={!ready || running}
+        onclick={() => initialize(true)}
+        disabled={running}
         data-testid="reset-button"
         class="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-jed-ink hover:bg-slate-50 disabled:opacity-50"
       >

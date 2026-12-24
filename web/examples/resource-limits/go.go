@@ -9,7 +9,7 @@ import (
 )
 
 func main() {
-	db, err := jed.Create("app.jed", jed.CreateOptions{})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -17,8 +17,6 @@ func main() {
 
 	ctx := context.Background()
 
-	// SELECT DISTINCT tag FROM events ORDER BY tag checks every tag for duplicates.
-	// Only unique tags incur a sort charge when a sort is needed.
 	// Serve untrusted queries through a session with independent work and memory limits:
 	//   MaxCost         — a per-STATEMENT ceiling: one runaway query aborts 54P01.
 	//   LifetimeMaxCost — a per-SESSION budget: the session's cumulative cost is capped, so a flood
@@ -44,7 +42,7 @@ func main() {
 
 	// The next statement reaches the budget and aborts with 54P02. Its
 	// partial cost still counts, so the session is now spent.
-	if _, err := untrusted.Exec(ctx, "SELECT 1"); err != nil {
+	if _, err := untrusted.Exec(ctx, "SELECT DISTINCT event_name FROM activity ORDER BY event_name"); err != nil {
 		fmt.Println("denied:", err.(*jed.EngineError).Code()) // 54P02
 	}
 	fmt.Println("spent:", untrusted.LifetimeCost()) // 3 — the budget

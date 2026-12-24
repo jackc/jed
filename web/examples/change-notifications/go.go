@@ -9,7 +9,7 @@ import (
 )
 
 func main() {
-	db, err := jed.Open("app.jed", jed.OpenOptions{})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func main() {
 	})
 
 	ctx := context.Background()
-	if _, err := db.Exec(ctx, "INSERT INTO account VALUES (3, 0)"); err != nil { // main txid N: [account]
+	if _, err := db.Exec(ctx, "UPDATE issues SET priority = 2 WHERE id = 1"); err != nil { // main txid N: [issues]
 		log.Fatal(err)
 	}
 

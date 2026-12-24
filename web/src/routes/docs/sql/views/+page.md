@@ -1,52 +1,37 @@
 <script>
 	import LiveSql from '$lib/components/LiveSql.svelte';
 
-	const seed = `CREATE TABLE employee (
-  id     i32 PRIMARY KEY,
-  name   text NOT NULL,
-  dept   text NOT NULL,
-  salary numeric(9,2) NOT NULL,
-  active boolean NOT NULL
-);
-INSERT INTO employee VALUES
-  (1, 'Ada',   'eng',   9500.00, true),
-  (2, 'Grace', 'eng',   9900.00, true),
-  (3, 'Linus', 'ops',   7200.00, true),
-  (4, 'Ken',   'ops',   6800.00, false),
-  (5, 'Barb',  'sales', 5100.00, true);
-CREATE VIEW active_staff AS
-  SELECT id, name, dept FROM employee WHERE active;
-CREATE VIEW dept_payroll (dept, headcount, payroll) AS
-  SELECT dept, count(*), sum(salary)
-  FROM employee
-  WHERE active
-  GROUP BY dept;`;
+	const seed = `CREATE VIEW open_issues AS
+  SELECT id, title, project_id FROM issues WHERE status = 1;
+CREATE VIEW project_stats (project_id, open_count, highest) AS
+  SELECT project_id, count(*), max(priority)
+  FROM issues
+  WHERE status = 1
+  GROUP BY project_id;`;
 
-	const query = `SELECT s.name, s.dept, p.payroll
-FROM active_staff AS s
-JOIN dept_payroll AS p USING (dept)
-ORDER BY s.id;`;
+	const query = `SELECT i.title, i.project_id, p.open_count
+FROM open_issues AS i
+JOIN project_stats AS p USING (project_id)
+ORDER BY i.id;`;
 
-	const explain = `EXPLAIN SELECT name FROM active_staff WHERE id = 2;`;
+	const explain = `EXPLAIN SELECT title FROM open_issues WHERE id = 1;`;
 
-	const starSeed = `CREATE TABLE note (id i32 PRIMARY KEY, body text);
-INSERT INTO note VALUES (1, 'hello'), (2, 'world');
-CREATE VIEW all_notes AS SELECT * FROM note;
-ALTER TABLE note ADD COLUMN pinned boolean DEFAULT false;`;
+	const starSeed = `CREATE VIEW all_comments AS SELECT * FROM comments;
+ALTER TABLE comments ADD COLUMN pinned boolean DEFAULT false;`;
 
-	const starQuery = `SELECT * FROM all_notes ORDER BY id;`;
+	const starQuery = `SELECT * FROM all_comments ORDER BY id LIMIT 3;`;
 
-	const rename = `ALTER TABLE employee RENAME COLUMN name TO full_name;
-ALTER TABLE employee RENAME TO staff;
+	const rename = `ALTER TABLE issues RENAME COLUMN title TO subject;
+ALTER TABLE issues RENAME TO tickets;
 SELECT name, definition FROM jed_views ORDER BY name;`;
 
-	const replace = `CREATE OR REPLACE VIEW active_staff AS
-  SELECT id, name, dept, salary FROM employee WHERE active AND dept = 'eng';
-SELECT * FROM active_staff ORDER BY id;`;
+	const replace = `CREATE OR REPLACE VIEW open_issues AS
+  SELECT id, title, project_id, priority FROM issues WHERE status = 1 AND project_id = 2;
+SELECT * FROM open_issues ORDER BY id;`;
 
-	const renameView = `CREATE VIEW eng_staff AS SELECT name FROM active_staff WHERE dept = 'eng';
-ALTER VIEW active_staff RENAME TO on_duty;
-ALTER VIEW on_duty RENAME COLUMN dept TO team;
+	const renameView = `CREATE VIEW dashboard AS SELECT title FROM open_issues WHERE project_id = 2;
+ALTER VIEW open_issues RENAME TO backlog;
+ALTER VIEW backlog RENAME COLUMN project_id TO project;
 SELECT name, definition FROM jed_views ORDER BY name;`;
 
 	const writeSeed = `CREATE TABLE task (
@@ -96,10 +81,10 @@ SELECT * FROM ada_tasks ORDER BY id;`;
 A **view** is a named, saved query. Once created, it can be used in `FROM` like a table:
 
 ```sql
-CREATE VIEW active_staff AS
-  SELECT id, name, dept FROM employee WHERE active;
+CREATE VIEW open_issues AS
+  SELECT id, title, project_id FROM issues WHERE status = 1;
 
-SELECT name FROM active_staff WHERE dept = 'eng';
+SELECT title FROM open_issues WHERE project_id = 2;
 ```
 
 A view stores no rows. Each time a query reads it, jed runs its saved query in place. (A
@@ -111,16 +96,16 @@ underneath ([below](#writing-through-a-view)).
 
 Things to try in the panel above:
 
-- Read a view — `SELECT dept, headcount, payroll FROM dept_payroll ORDER BY dept;`
-- Rename a view's columns where you use it — `SELECT p, q FROM active_staff AS s (p, q) ORDER BY p;`
+- Read a view — `SELECT project_id, open_count, highest FROM project_stats ORDER BY project_id;`
+- Rename a view's columns where you use it — `SELECT p, q FROM open_issues AS s (p, q) ORDER BY p;`
 - See the stored definitions — `SELECT name, definition, columns FROM jed_views ORDER BY name;`
-- Write through a view — `UPDATE active_staff SET dept = 'ops' WHERE id = 1;`
-- Write to a view that groups its rows — `DELETE FROM dept_payroll;` &rarr; error `55000`
-- Drop a table a view reads — `DROP TABLE employee;` &rarr; error `2BP01`
-- Drop a column a view reads — `ALTER TABLE employee DROP COLUMN salary;` &rarr; error `2BP01`
-- Drop both views in one statement — `DROP VIEW active_staff, dept_payroll;`
-- Replace a view with fewer columns — `CREATE OR REPLACE VIEW active_staff AS SELECT id, name FROM employee;` &rarr; error `42P16`
-- Rename a view — `ALTER VIEW dept_payroll RENAME TO payroll;`
+- Write through a view — `UPDATE open_issues SET project_id = 1 WHERE id = 1;`
+- Write to a view that groups its rows — `DELETE FROM project_stats;` &rarr; error `55000`
+- Drop a table a view reads — `DROP TABLE issues;` &rarr; error `2BP01`
+- Drop a column a view reads — `ALTER TABLE issues DROP COLUMN priority;` &rarr; error `2BP01`
+- Drop both views in one statement — `DROP VIEW open_issues, project_stats;`
+- Replace a view with fewer columns — `CREATE OR REPLACE VIEW open_issues AS SELECT id, title FROM issues;` &rarr; error `42P16`
+- Rename a view — `ALTER VIEW project_stats RENAME TO stats;`
 
 ## Creating a view
 
@@ -134,7 +119,7 @@ The query can be anything a subquery in `FROM` accepts: joins, aggregates, windo
 parameters (`$1` is `42P02`) or a data-modifying `WITH` (`0A000`).
 
 The view's column names come from the query, following the usual output-name rules. An optional
-column list renames them from left to right, as `dept_payroll` does above. A shorter list renames only
+column list renames them from left to right, as `project_stats` does above. A shorter list renames only
 the leading columns; a longer one is `42601`. Two columns with the same final name are `42701`, so
 give computed columns a name: `CREATE VIEW v AS SELECT 1, 2` fails because both columns are named
 `?column?`.
@@ -148,11 +133,11 @@ with their transaction.
 
 ## Reading a view
 
-Reading a view behaves exactly like writing its query as a subquery in `FROM`. `FROM active_staff`
-is the same as `FROM (SELECT id, name, dept FROM employee WHERE active) AS active_staff`. Both
+Reading a view behaves exactly like writing its query as a subquery in `FROM`. `FROM open_issues`
+is the same as `FROM (SELECT id, title, project_id FROM issues WHERE status = 1) AS open_issues`. Both
 return the same rows and errors, cost the same, and get the same plan. jed adds no cost of its own
 for the view, and the planner can push a filter into the view's query, so an outer
-`WHERE id = 2` still becomes a primary-key lookup on `employee`:
+`WHERE id = 1` still becomes a primary-key lookup on `issues`:
 
 <LiveSql demo="explain" {seed} query={explain} rows={3} />
 
@@ -230,11 +215,11 @@ which overload the view uses. PostgreSQL keeps the original binding.
 
 Renaming a table or column that a view reads keeps the view working, with the same column names.
 jed rewrites each affected view's stored definition, using a [column alias list](../select/)
-(`FROM staff AS employee (id, name)`) to keep the old names. Run this to see the rewritten text:
+(`FROM tickets AS issues (id, project_id, author_id, milestone_id, status, priority, title)`) to keep the old names. Run this to see the rewritten text:
 
 <LiveSql demo="rename" {seed} query={rename} rows={2} />
 
-After the renames, `SELECT name FROM active_staff` still works and returns the same rows.
+After the renames, `SELECT title FROM open_issues` still works and returns the same rows.
 
 ## Replacing a view
 
@@ -380,7 +365,7 @@ write the table underneath:
 A write through a view is planned like the same write on the table: `UPDATE open_tasks … WHERE id =
 1` is a primary-key lookup on `task`, and `EXPLAIN` shows `Update task`.
 
-Writing to any other view, such as `dept_payroll` (which groups its rows), is `55000` (*cannot
+Writing to any other view, such as `project_stats` (which groups its rows), is `55000` (*cannot
 delete from view …*).
 
 ### `INSERT … ON CONFLICT` through a view

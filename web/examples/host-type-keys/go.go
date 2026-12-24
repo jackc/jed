@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 
 	jed "github.com/jackc/jed/impl/go"
@@ -35,14 +36,22 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	mustExec(db, "CREATE TABLE account (id i32 PRIMARY KEY, address email UNIQUE)")
-	mustExec(db, "INSERT INTO account VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')")
+	seed, err := os.ReadFile("issue-tracker.sql")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.ExecuteScript(ctx, string(seed)); err != nil {
+		log.Fatal(err)
+	}
+
+	mustExec(db, "CREATE TABLE person_email (id i64 PRIMARY KEY REFERENCES people(id), address email UNIQUE)")
+	mustExec(db, "INSERT INTO person_email VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')")
 	// The unique index compares keys, so a second spelling of the same address is a duplicate.
-	if _, err := db.Exec(ctx, "INSERT INTO account VALUES (3, 'ada@example.COM')"); err != nil {
+	if _, err := db.Exec(ctx, "INSERT INTO person_email VALUES (3, 'ada@example.COM')"); err != nil {
 		fmt.Println(err) // duplicate key value violates unique constraint …
 	}
 
-	rows, err := db.Query(ctx, "SELECT id, address FROM account WHERE address = 'ADA@EXAMPLE.COM'")
+	rows, err := db.Query(ctx, "SELECT id, address FROM person_email WHERE address = 'ADA@EXAMPLE.COM'")
 	if err != nil {
 		log.Fatal(err)
 	}

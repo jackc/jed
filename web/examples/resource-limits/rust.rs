@@ -1,10 +1,8 @@
-use jed::{CreateOptions, Database, SessionOptions};
+use jed::{Database, SessionOptions};
 
 fn main() -> jed::Result<()> {
-    let db = Database::create("app.jed", CreateOptions::default())?;
+    let db = Database::open("tracker.jed")?;
 
-    // SELECT DISTINCT tag FROM events ORDER BY tag checks every tag for duplicates.
-    // Only unique tags incur a sort charge when a sort is needed.
     // Serve untrusted queries through a session with independent work and memory limits:
     //   max_cost          — a per-STATEMENT ceiling: one runaway query aborts 54P01.
     //   lifetime_max_cost — a per-SESSION budget: the session's cumulative cost is capped, so a
@@ -23,7 +21,7 @@ fn main() -> jed::Result<()> {
 
     // The next statement reaches the budget and aborts with 54P02. Its
     // partial cost still counts, so the session is now spent.
-    let denied = untrusted.execute("SELECT 1", &[]);
+    let denied = untrusted.execute("SELECT DISTINCT event_name FROM activity ORDER BY event_name", &[]);
     assert_eq!(denied.unwrap_err().code(), "54P02");
     assert_eq!(untrusted.lifetime_cost(), 3);
 

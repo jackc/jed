@@ -39,23 +39,28 @@ published or the workflow is dispatched manually. A push to `master` does not pu
 - **Per-language examples** are real source files in `examples/<topic>/{rust.rs,go.go,ts.ts}`,
   syntax-highlighted with Shiki **at build time** (`plugins/vite-examples.ts` → `virtual:jed-examples`)
   so no highlighter JS ships to the client.
-- **Reference pages** (`docs/reference/*`) are generated from the spec's canonical TOML
-  (`plugins/vite-spec.ts` → `virtual:jed-spec`), so they can't drift from the engine.
+- **Reference pages** for types, functions and errors use canonical TOML
+  (`plugins/vite-spec.ts` → `virtual:jed-spec`). The
+  [SQL language reference](sql-reference.md) combines checked indexes with handwritten
+  syntax and runnable examples. The home page, guides and reference share the
+  [issue tracker SQL](static/issue-tracker.sql).
 - **Search** is [Pagefind](https://pagefind.app), indexed over the built HTML.
 
 ## Adding docs (and the CLAUDE.md §10 obligation)
 
 When a user-facing SQL feature or the host API changes, update the matching page here in the same
 change: an `api/` page (and its `examples/<topic>` sources) or a `sql/` page (and its `<LiveSql>`),
-and add to `src/lib/content/docs-nav.ts`. The type/function/error reference regenerates from the
-spec automatically. Run `npm run test:browser` when touching the bridge or a documented behavior;
-the repo's `mise run ci` also runs it (the `e2e:web` step).
+and add new guides to `src/lib/content/docs-nav.ts`. Update the relevant
+[SQL topics](src/lib/content/reference/) and check the [PostgreSQL comparison](src/routes/docs/reference/postgresql/+page.svelte).
+Run `mise run web:check` and `mise run e2e:web` for changes to the bridge or documented behavior.
+Both run in `mise run ci`.
 
 The website browser suite defaults to the production-shaped `/jed/` base path (`BASE_PATH=''`
 selects root hosting), checks internal links and heading fragments, and always builds fresh. It
 checks the built site's live SQL panels, structured errors, reset,
 language tabs, and OPFS tool. Displayed TypeScript examples also run against the public Node API
-in `impl/ts/tests/website_examples.test.ts`, through `mise run unit:ts` and `mise run ci`.
-`mise run web:examples` compiles the displayed Go and Rust sources and also runs in CI.
+in `impl/ts/tests/website_examples.test.ts`, through `mise run web:examples:ts` or `mise run unit:ts`.
+`mise run web:examples` checks sample regeneration, compiles the displayed Go and Rust sources
+and runs both dashboards. Regenerate the download with `mise run web:sample`.
 Actual browser custom-worker registration is exercised by `impl/ts/e2e/host_functions.spec.ts`
 through `mise run e2e:ts`; the website's host-function API page displays the integration code.

@@ -4,20 +4,11 @@
 
   // Home (Phase 4) — clean & minimal: the north-star pitch, a LIVE in-memory jed database the
   // visitor can edit and run in their browser, and the key properties. No server is involved.
-  const seed = `CREATE TABLE person (
-  id    i32 PRIMARY KEY,
-  name  text NOT NULL,
-  score numeric(6,2)
-);
-INSERT INTO person VALUES
-  (1, 'Ada',   91.5),
-  (2, 'Linus', 88),
-  (3, 'Grace', 99.25);`;
-
-  const query = `SELECT name, score
-FROM person
-WHERE score > 90
-ORDER BY score DESC;`;
+  const query = `SELECT p.project_name, count(*) AS open_issues
+FROM projects AS p JOIN issues AS i ON i.project_id = p.id
+WHERE i.status = 1
+GROUP BY p.id, p.project_name
+ORDER BY open_issues DESC, p.id;`;
 
   const features = [
     {
@@ -98,7 +89,7 @@ ORDER BY score DESC;`;
     </h2>
     <span class="text-xs text-jed-muted">no server — the engine is running on this page</span>
   </div>
-  <LiveSql {seed} {query} title="Try it" rows={8} />
+  <LiveSql {query} title="Try it · Open issues by project" rows={8} />
 </section>
 
 <section class="mt-10">

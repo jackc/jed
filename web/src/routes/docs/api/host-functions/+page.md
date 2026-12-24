@@ -31,6 +31,15 @@ passed as `extensionModule` to `await createDatabase(path, ...)`,
 Browser applications import it into a custom worker, using the public helper shown below.
 Application closures and `Environment` instances cannot cross the worker boundary.
 
+For the examples, save [`issue-tracker.sql`](../../sample-database/) in your working directory.
+Examples that add tables load it into memory first. Those that open `tracker.jed` use the file
+from [Opening a database](../opening-a-database/) with the original priorities. The first
+example adds a service charge to an issue, then calculates a discount.
+
+For Node.js, save each registration module under the filename in its first comment.
+Copy the commented Node application code into a second file alongside it, remove the
+leading `//` from each line and run that file.
+
 <CodeTabs topic="host-functions" />
 
 <span id="browser-registration"></span>
@@ -49,7 +58,8 @@ startDatabaseWorker({ configure });
 ```
 
 Supply a factory when creating or opening the database. Keep `new Worker(new URL(...))` directly
-in the factory so your bundler can discover the worker entry point:
+in the factory so your bundler can discover the worker entry point. The example creates
+a fresh browser database. Serve `issue-tracker.sql` next to the application page.
 
 ```ts
 import { createDatabase, openDatabase } from 'jed-ts/browser';
@@ -57,15 +67,18 @@ import { createDatabase, openDatabase } from 'jed-ts/browser';
 const workerFactory = () =>
   new Worker(new URL('./database-worker.ts', import.meta.url), { type: 'module' });
 
-const db = await createDatabase('shop.jed', { workerFactory });
+const seed = await fetch('issue-tracker.sql');
+if (!seed.ok) throw new Error('Could not load the issue tracker');
+const db = await createDatabase('tracker.jed', { workerFactory });
 try {
+  await db.executeScript(await seed.text());
   console.log(await db.get('SELECT discount(1250, 15) AS sale')); // { sale: 1063n }
 } finally {
   await db.close();
 }
 
 // Bring the same registrations when reopening the file.
-const reopened = await openDatabase('shop.jed', { workerFactory });
+const reopened = await openDatabase('tracker.jed', { workerFactory });
 await reopened.close();
 ```
 
@@ -284,8 +297,8 @@ or a window's `ORDER BY`, to fix the order. The step may also take lanes, as a l
 Go, `NewHostLaneAggregate`).
 
 A **host scalar and a plain host aggregate can share a name** when they accept different
-argument counts. In the example below, `tags('sale-', tag)` prefixes one value and the outer
-`tags(… ORDER BY tag)` collects the results for a region. Only the outer call groups rows.
+argument counts. In the example below, `tags('#', id::text)` prefixes one value and the outer
+`tags(… ORDER BY id)` collects issue numbers by project. Only the outer call groups rows.
 The same scalar can be used in `WHERE` or a `CHECK`.
 
 jed checks every argument count that the scalar accepts, including defaults and variadic
@@ -479,6 +492,9 @@ The constructor checks the shape. When you bind the value to a parameter or
 return it from a function, jed checks its elements against the expected type.
 Treat shared inputs as immutable after construction.
 
+In [`tracker.jed`](../opening-a-database/), issue 8 has two assignees. The example passes
+their IDs to `last_item` in ascending order and gets back `18`, a `bigint`.
+
 <CodeTabs topic="host-generic-functions" />
 
 <span id="call-notation"></span>
@@ -508,6 +524,9 @@ take a call alike — `f(i64)` beside `f(i64, i64 DEFAULT 1)` called `f(1)` — 
 
 A bare string literal is read by an array or range parameter's input, as PostgreSQL reads it:
 `f('{1,2,3}')` for an `i64[]` parameter, `g('[1,5)')` for an `int8range` one.
+
+The example formats the `bug` label in [`tracker.jed`](../opening-a-database/) three
+ways with the same function. It also combines label names into a comma-separated list.
 
 <CodeTabs topic="host-call-notation" />
 
@@ -773,7 +792,8 @@ verify concrete host types when evaluating a stored expression.
 A host function can supply a column default or enforce a check:
 
 ```sql
-CREATE TABLE items (
+CREATE TABLE issue_items (
+  issue_id i64 REFERENCES issues(id),
   id  i64 PRIMARY KEY DEFAULT next_item_id(),
   sku text CHECK (valid_sku(sku))
 );
@@ -801,7 +821,7 @@ current code (failing with `23514`, and changing nothing, if one no longer passe
 new version:
 
 ```sql
-ALTER TABLE items DROP CONSTRAINT items_sku_check, ADD CONSTRAINT items_sku_check CHECK (valid_sku(sku));
+ALTER TABLE issue_items DROP CONSTRAINT issue_items_sku_check, ADD CONSTRAINT issue_items_sku_check CHECK (valid_sku(sku));
 ```
 
 ## In generated columns and domains

@@ -6,7 +6,8 @@
   tag text NOT NULL,
   n   i32 UNIQUE
 );
-INSERT INTO scratch VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);`;
+INSERT INTO scratch
+  SELECT id, label_name, id * 10 FROM labels WHERE id IN (1, 2, 4);`;
 
 	const query = `SELECT id, tag, n FROM scratch ORDER BY n DESC;`;
 </script>
@@ -34,10 +35,10 @@ foreign key between temp tables only, below) — with three deliberate differenc
 
 Constraints work exactly as they do on a persistent table — try these in the panel above:
 
-- **UNIQUE** — `INSERT INTO scratch VALUES (4, 'delta', 10);` &rarr; error `23505` (`n = 10` exists)
+- **UNIQUE** — `INSERT INTO scratch VALUES (8, 'blocked', 10);` &rarr; error `23505` (`n = 10` exists)
 - **PRIMARY KEY** — `INSERT INTO scratch VALUES (1, 'dup', 99);` &rarr; error `23505`
 - **NOT NULL** — `INSERT INTO scratch VALUES (5, NULL, 99);` &rarr; error `23502`
-- **CRUD** — `UPDATE scratch SET tag = 'BETA' WHERE id = 2; DELETE FROM scratch WHERE id = 3;
+- **CRUD** — `UPDATE scratch SET tag = 'URGENT' WHERE id = 2; DELETE FROM scratch WHERE id = 4;
   SELECT * FROM scratch ORDER BY id;`
 
 ## Names can't collide
@@ -47,15 +48,14 @@ Unlike PostgreSQL — which lets a temp table *shadow* a permanent one of the sa
 sequence (and vice-versa). The conflict is reported at `CREATE` time:
 
 ```sql
-CREATE TABLE t (id i32 PRIMARY KEY);
-CREATE TEMP TABLE t (id i32 PRIMARY KEY);   -- error 42P07: relation already exists
+CREATE TEMP TABLE issues (id i64 PRIMARY KEY);   -- error 42P07, issues already exists
 ```
 
-`CREATE TEMP TABLE IF NOT EXISTS` turns that conflict into a no-op, so with the persistent `t` above
-it creates nothing (PostgreSQL would create a temp `t` hiding the persistent one):
+`CREATE TEMP TABLE IF NOT EXISTS` turns that conflict into a no-op. The persistent `issues` table
+remains visible. PostgreSQL would create a temporary `issues` table hiding the persistent one.
 
 ```sql
-CREATE TEMP TABLE IF NOT EXISTS t (id i32 PRIMARY KEY);   -- no-op: t already exists
+CREATE TEMP TABLE IF NOT EXISTS issues (id i64 PRIMARY KEY);
 ```
 
 `TEMP` / `TEMPORARY` are recognized only between `CREATE` and `TABLE`, so a table *named* `temp` is
@@ -78,10 +78,10 @@ a transaction commits, exactly as in PostgreSQL:
 
 ```sql
 BEGIN;
-CREATE TEMP TABLE batch (id i32 PRIMARY KEY, n i32) ON COMMIT DROP;
-INSERT INTO batch VALUES (1, 10), (2, 20);
-SELECT sum(n) FROM batch;   -- 30
-COMMIT;                     -- batch is gone
+CREATE TEMP TABLE batch (id i64 PRIMARY KEY, priority i64) ON COMMIT DROP;
+INSERT INTO batch SELECT id, priority FROM issues WHERE status = 1;
+SELECT count(*) FROM batch;   -- 5
+COMMIT;                       -- batch is gone
 ```
 
 Outside a `BEGIN … COMMIT` block every statement commits on its own, so an `ON COMMIT DELETE ROWS`
@@ -158,9 +158,9 @@ table:
 
 ```sql
 CREATE TYPE addr AS (street text, zip i32);
-CREATE TEMP TABLE person (id i32 PRIMARY KEY, home addr);
-INSERT INTO person VALUES (1, ROW('Main', 90210));
-SELECT (home).zip FROM person WHERE id = 1;   -- 90210
+CREATE TEMP TABLE contributor_profile (id i32 PRIMARY KEY, home addr);
+INSERT INTO contributor_profile VALUES (1, ROW('Main', 90210));
+SELECT (home).zip FROM contributor_profile WHERE id = 1;   -- 90210
 ```
 
 The composite **type** itself is always permanent — `CREATE TYPE` is ordinary persistent DDL — and a

@@ -1,4 +1,4 @@
-use jed::{Database, Environment, HostAggregate, HostFunction, MemoryOptions, Value};
+use jed::{Database, Environment, HostAggregate, HostFunction, OpenOptions, Value};
 
 fn main() -> jed::Result<()> {
     let env = Environment::builder()
@@ -53,21 +53,14 @@ fn main() -> jed::Result<()> {
         ))?
         .build();
 
-    let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    let db = Database::open_with_options("tracker.jed", OpenOptions { environment: env, ..Default::default() })?;
 
-    db.execute("CREATE TABLE sale (id i32 PRIMARY KEY, region text, qty i64, tag text)", &[])?;
-    db.execute(
-        "INSERT INTO sale VALUES \
-         (1, 'north', 3, 'gift'), (2, 'north', 4, NULL), (3, 'south', 2, 'bulk'), (4, 'south', NULL, 'gift')",
-        &[],
-    )?;
-
-    let sql = "SELECT region, sum_sq(qty), tags(tags('sale-', tag) ORDER BY tag) FILTER (WHERE qty IS NOT NULL) \
-               FROM sale GROUP BY region ORDER BY region";
+    let sql = "SELECT project_id, sum_sq(priority), tags(tags('#', id::text) ORDER BY id) FILTER (WHERE priority >= 1) \
+               FROM issues WHERE id <= 6 AND project_id <= 2 GROUP BY project_id ORDER BY project_id";
     for row in db.query(sql, &[])? {
         let row = row?;
-        // north 25 [sale-gift]
-        // south 4 [sale-bulk]
+        // 1 4 [#3]
+        // 2 2 [#2, #4]
         println!("{} {} {}", row[0].render(), row[1].render(), row[2].render());
     }
 

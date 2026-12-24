@@ -84,27 +84,19 @@ func main() {
 		}
 	}
 
-	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{Environment: builder.Build()})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer db.Close()
 
 	ctx := context.Background()
-	for _, sql := range []string{
-		"CREATE TABLE scores (id i64 PRIMARY KEY, team text, points i64)",
-		"INSERT INTO scores VALUES (1, 'a', 30), (2, 'a', 10), (3, 'a', 20), (4, 'b', 7), (5, 'b', 9)",
-	} {
-		if _, err := db.Exec(ctx, sql); err != nil {
-			log.Fatal(err)
-		}
-	}
 
-	rows, err := db.Query(ctx, `SELECT team,
-		nth_smallest(2) WITHIN GROUP (ORDER BY points),
-		nth_smallest(1) WITHIN GROUP (ORDER BY points DESC),
-		below(15) WITHIN GROUP (ORDER BY points)
-		FROM scores GROUP BY team ORDER BY team`)
+	rows, err := db.Query(ctx, `SELECT project_id,
+		nth_smallest(2) WITHIN GROUP (ORDER BY priority),
+		nth_smallest(1) WITHIN GROUP (ORDER BY priority DESC),
+		below(1) WITHIN GROUP (ORDER BY priority)
+		FROM issues WHERE id <= 6 AND project_id <= 2 GROUP BY project_id ORDER BY project_id`)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -112,8 +104,8 @@ func main() {
 	for rows.Next() {
 		r := rows.Row()
 		fmt.Println(r[0], r[1], r[2], r[3])
-		// a 20 30 1
-		// b 9 9 2
+		// 1 2 2 1
+		// 2 1 1 1
 	}
 	if err := rows.Err(); err != nil {
 		log.Fatal(err)

@@ -67,17 +67,20 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
+// import { readFile } from 'node:fs/promises';
+// import { createMemoryDatabase } from 'jed-ts';
 // const db = await createMemoryDatabase({
 //   extensionModule: new URL('./typed-kernels.ts', import.meta.url).href
 // });
+// await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
 // await db.run("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
-// await db.run('CREATE TABLE notes (id i32 PRIMARY KEY, body text, m mood)');
-// await db.run("INSERT INTO notes VALUES (1, 'red apple', 'ok'), (2, 'blue sky', 'happy')");
+// await db.run('CREATE TABLE issue_notes (id i64 PRIMARY KEY REFERENCES issues(id), body text, m mood)');
+// await db.run("INSERT INTO issue_notes VALUES (1, 'fix login', 'ok'), (2, 'test passed', 'happy')");
 // for (const r of await db.all(
-//   "SELECT type_of(m) AS a, tagged(id, body, m, 2.5) AS b, has_word(body, 'apple,pear') AS c FROM notes ORDER BY id"
+//   "SELECT type_of(m) AS a, tagged(id::i32, body, m, 2.5) AS b, has_word(body, 'fix,bug') AS c FROM issue_notes ORDER BY id"
 // )) {
 //   console.log(`${r.a} | ${r.b} | ${r.c}`);
-//   // mood{sad,ok,happy} | 1::i32 red apple::text ok::mood 2.5::decimal | true
-//   // mood{sad,ok,happy} | 2::i32 blue sky::text happy::mood 2.5::decimal | false
+//   // mood{sad,ok,happy} | 1::i32 fix login::text ok::mood 2.5::decimal | true
+//   // mood{sad,ok,happy} | 2::i32 test passed::text happy::mood 2.5::decimal | false
 // }
 // await db.close();

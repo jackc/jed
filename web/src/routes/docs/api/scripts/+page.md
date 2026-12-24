@@ -18,6 +18,9 @@ It **discards result rows** and returns a small `ScriptSummary` — statements r
 affected, accrued cost. That summary is `O(1)`, so even an import of millions of rows never buffers
 results in memory.
 
+The [opening example](../opening-a-database/) imports the issue tracker into `tracker.jed`.
+The following migration adds watchers, people who want notifications for a particular issue.
+
 <CodeTabs topic="scripts" />
 
 Go uses `db.ExecuteScript(ctx, sql)` or `session.ExecuteScript(ctx, sql)`. The context

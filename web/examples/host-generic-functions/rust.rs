@@ -1,4 +1,4 @@
-use jed::{ArrayVal, Database, Environment, HostFunction, MemoryOptions, Value, Volatility};
+use jed::{ArrayVal, Database, Environment, HostFunction, OpenOptions, Value, Volatility};
 
 fn main() -> jed::Result<()> {
     let env = Environment::builder()
@@ -73,16 +73,19 @@ fn main() -> jed::Result<()> {
         )?
         .build();
 
-    let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
+    let db = Database::open_with_options("tracker.jed", OpenOptions { environment: env, ..Default::default() })?;
 
     for row in db.query(
-        "SELECT last_item(ARRAY['a', 'b']), halve(CAST(9 AS i16)),
-                either(NULL, 2.5), either(CAST(1 AS i32), 2.5),
-                (zero_based(ARRAY[ARRAY[1,2], ARRAY[3,4]]))[1][0]",
+        "SELECT last_item(ARRAY(
+           SELECT person_id FROM assignments WHERE issue_id = 8 ORDER BY person_id
+         )),
+         halve(CAST(9 AS i16)),
+         either(NULL, 2.5), either(CAST(1 AS i32), 2.5),
+         (zero_based(ARRAY[ARRAY[1,2], ARRAY[3,4]]))[1][0]",
         &[],
     )? {
         let row = row?;
-        // b 4 2.5 1 3
+        // 18 4 2.5 1 3
         println!(
             "{} {} {} {} {}",
             row[0].render(),

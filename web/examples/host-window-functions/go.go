@@ -71,25 +71,17 @@ func main() {
 		}
 	}
 
-	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
+	db, err := jed.Open("tracker.jed", jed.OpenOptions{Environment: builder.Build()})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer db.Close()
 
 	ctx := context.Background()
-	for _, sql := range []string{
-		"CREATE TABLE readings (id i64 PRIMARY KEY, sensor text, v i64)",
-		"INSERT INTO readings VALUES (1, 'a', 10), (2, 'a', 14), (3, 'a', 11), (4, 'b', 7), (5, 'b', 9)",
-	} {
-		if _, err := db.Exec(ctx, sql); err != nil {
-			log.Fatal(err)
-		}
-	}
 
 	// A window function is called with OVER, as row_number or lag is.
-	rows, err := db.Query(ctx, `SELECT id, prev(v) OVER w, spread(v) OVER (w ROWS 1 PRECEDING)
-		FROM readings WINDOW w AS (PARTITION BY sensor ORDER BY id) ORDER BY id`)
+	rows, err := db.Query(ctx, `SELECT id, prev(priority) OVER w, spread(priority) OVER (w ROWS 1 PRECEDING)
+		FROM issues WHERE id <= 5 WINDOW w AS (PARTITION BY project_id ORDER BY id) ORDER BY id`)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -98,10 +90,10 @@ func main() {
 		r := rows.Row()
 		fmt.Println(r[0], r[1], r[2])
 		// 1 NULL 0
-		// 2 10 4
-		// 3 14 3
-		// 4 NULL 0
-		// 5 7 2
+		// 2 0 1
+		// 3 NULL 0
+		// 4 1 0
+		// 5 NULL 0
 	}
 	if err := rows.Err(); err != nil {
 		log.Fatal(err)

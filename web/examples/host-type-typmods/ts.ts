@@ -66,24 +66,26 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
+// import { readFile } from 'node:fs/promises';
 // import { createMemoryDatabase, EngineError } from 'jed-ts';
 //
 // const db = await createMemoryDatabase({
 //   extensionModule: new URL('./tag-extension.ts', import.meta.url).href
 // });
-// await db.execute('CREATE TABLE post (id i32 PRIMARY KEY, tags tag(12)[])');
-// await db.execute("INSERT INTO post VALUES (1, '{sql,embedded}')");
+// await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
+// await db.execute('CREATE TABLE issue_tags (id i64 PRIMARY KEY REFERENCES issues(id), tags tag(12)[])');
+// await db.execute("INSERT INTO issue_tags VALUES (1, '{sql,embedded}')");
 //
 // // A store checks every element against tag(12).
 // try {
-//   await db.execute("INSERT INTO post VALUES (2, '{a-much-too-long-tag}')");
+//   await db.execute("INSERT INTO issue_tags VALUES (2, '{a-much-too-long-tag}')");
 // } catch (e) {
 //   if (!(e instanceof EngineError) || e.code() !== '22001') throw e;
 // }
 // // An explicit cast cuts instead, and jed_columns names the type with its modifier.
 // const r = await db.get(
 //   `SELECT 'a-much-too-long-tag'::tag(6) AS cut, octets(pair,1,quad) 'abcdefgh'::text AS prefix,
-//      (SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags') AS type`
+//      (SELECT type FROM jed_columns WHERE table_name = 'issue_tags' AND name = 'tags') AS type`
 // );
 // console.log(r.cut, r.prefix, r.type); // a-much \x61626364656667 tag(12)[]
 // await db.close();

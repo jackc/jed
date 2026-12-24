@@ -60,15 +60,14 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
-// const db = await createMemoryDatabase({
+// import { openDatabase } from 'jed-ts';
+// const db = await openDatabase('tracker.jed', {
 //   extensionModule: new URL('./ordered-set-aggregates.ts', import.meta.url).href
 // });
-// await db.execute('CREATE TABLE scores (id i64 PRIMARY KEY, team text, points i64)');
-// await db.execute("INSERT INTO scores VALUES (1, 'a', 30), (2, 'a', 10), (3, 'a', 20), (4, 'b', 7), (5, 'b', 9)");
-// await db.all(`SELECT team,
-//   nth_smallest(2) WITHIN GROUP (ORDER BY points) AS second,
-//   nth_smallest(1) WITHIN GROUP (ORDER BY points DESC) AS top,
-//   below(15) WITHIN GROUP (ORDER BY points) AS under
-//   FROM scores GROUP BY team ORDER BY team`);
-// // [{ team: 'a', second: 20n, top: 30n, under: 1n }, { team: 'b', second: 9n, top: 9n, under: 2n }]
+// console.log(await db.all(`SELECT project_id,
+//   nth_smallest(2) WITHIN GROUP (ORDER BY priority) AS second,
+//   nth_smallest(1) WITHIN GROUP (ORDER BY priority DESC) AS top,
+//   below(1) WITHIN GROUP (ORDER BY priority) AS under
+//   FROM issues WHERE id <= 6 AND project_id <= 2 GROUP BY project_id ORDER BY project_id`));
+// // [{ project_id: 1n, second: 2n, top: 2n, under: 1n }, { project_id: 2n, second: 1n, top: 1n, under: 1n }]
 // await db.close();

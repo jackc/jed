@@ -1,0 +1,46 @@
+# SQL reference coverage. A top-level production maps to its hyphenated name,
+# except for the following spellings and additional public entry points.
+query_statement = ["select", "values", "with", "select-into"]
+create_table = ["create-table", "create-table-as"]
+release = ["release-savepoint"]
+rollback_to = ["rollback-to-savepoint"]
+
+# Each multi-letter grammar word must occur in an executable form's synopsis,
+# in one of these additional contexts, or in a reviewed exception below.
+# Some terms appear only in the lexical rules for bare aliases.
+alias_only = ["FETCH", "GRANT", "ISNULL", "NOTNULL", "OVERLAPS"]
+rejected = ["PARTIAL", "TABLESPACE", "UNLOGGED"]
+
+[[context]]
+page = "lexical"
+words = ["UESCAPE"]
+[[context]]
+page = "casts"
+words = ["CHAR", "CHARACTER", "NCHAR", "NATIONAL", "VARYING", "DOUBLE", "PRECISION", "ARRAY"]
+[[context]]
+page = "datetime"
+words = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND", "INTERVAL", "TIMESTAMP", "WITH", "WITHOUT"]
+[[context]]
+page = "generated"
+words = ["SEQUENCE", "NAME", "SERIAL", "BIGSERIAL", "SMALLSERIAL"]
+[[context]]
+page = "on-conflict"
+words = ["EXCLUDED"]
+[[context]]
+page = "json"
+words = ["UNKNOWN", "DEFAULT", "NULL", "ERROR", "TRUE", "FALSE", "OBJECT"]
+[[context]]
+page = "create-index"
+words = ["BTREE", "GIN", "GIST"]
+[[context]]
+page = "constraints"
+words = ["BTREE", "GIST"]
+[[context]]
+page = "create-view"
+words = ["SECURITY_INVOKER", "SECURITY_BARRIER", "CHECK_OPTION"]
+[[context]]
+page = "alter-view"
+words = ["SECURITY_INVOKER", "SECURITY_BARRIER", "CHECK_OPTION"]
+[[context]]
+page = "create-function"
+words = ["INTERNAL"]

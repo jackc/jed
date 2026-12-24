@@ -47,6 +47,7 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
+// import { readFile } from 'node:fs/promises';
 // import { createMemoryDatabase, engineKernels } from 'jed-ts';
 //
 // // The kernels a function may name, with their contracts.
@@ -57,9 +58,10 @@ export function configure(builder: EnvironmentBuilder): void {
 // const db = await createMemoryDatabase({
 //   extensionModule: new URL('./money-extension.ts', import.meta.url).href
 // });
-// await db.execute('CREATE TABLE line (id i32 PRIMARY KEY, item text, price money, tax money)');
-// await db.execute("INSERT INTO line VALUES (1, 'mug', '$12.50', '$1.00'), (2, 'pen', '$1.50', NULL)");
-// for (const r of await db.all('SELECT shout(item) AS item, price + tax AS total FROM line ORDER BY id')) {
-//   console.log(r.item, r.total); // MUG $13.50, then PEN null
+// await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
+// await db.execute('CREATE TABLE issue_expense (id i64 PRIMARY KEY REFERENCES issues(id), item text, price money, tax money)');
+// await db.execute("INSERT INTO issue_expense VALUES (1, 'review', '$12.50', '$1.00'), (2, 'scan', '$1.50', NULL)");
+// for (const r of await db.all('SELECT shout(item) AS item, price + tax AS total FROM issue_expense ORDER BY id')) {
+//   console.log(r.item, r.total); // REVIEW $13.50, then SCAN null
 // }
 // await db.close();

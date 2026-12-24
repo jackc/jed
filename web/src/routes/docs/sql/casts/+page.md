@@ -16,10 +16,14 @@ CREATE CAST ( source_type AS target_type )
   [AS ASSIGNMENT | AS IMPLICIT]
 ```
 
+To track bounties on [sample issues](../../sample-database/), an application can register
+a money type and a function that extracts its numeric amount.
+
 ```sql
 -- money and money_amount(money) are registered by the application
 CREATE CAST (money AS numeric) WITH FUNCTION money_amount(money);
-SELECT CAST(price AS numeric) FROM items;
+CREATE TABLE issue_bounties (issue_id bigint REFERENCES issues, amount money);
+SELECT issue_id, CAST(amount AS numeric) FROM issue_bounties ORDER BY issue_id;
 ```
 
 The function takes exactly the source type and returns the target type (`42P17`); a bare name with

@@ -1,10 +1,33 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-#MISE description="Compile the exact Go and Rust embedding examples displayed on the website"
+#MISE description="Compile the website Go and Rust examples and verify their issue dashboards"
 
+require "open3"
 require "tmpdir"
 require_relative "../../scripts/lib/tasks"
 include Tasks
+
+# Each example creates tracker.jed. Start them in separate empty directories using exactly the
+# download readers get. The TypeScript example checks the same rows in website_examples.test.ts.
+def check_dashboard(*cmd, env: {})
+  Dir.mktmpdir("jed-dashboard-") do |dir|
+    FileUtils.cp(File.join(WEB_DIR, "static/issue-tracker.sql"), dir)
+    output, status = Open3.capture2(env, *cmd, chdir: dir)
+    abort "dashboard failed: #{cmd.shelljoin}" unless status.success?
+    expected = <<~ROWS
+      Project 2: 3
+      Project 1: 1
+      Project 4: 1
+      Project 3: 0
+      Project 5: 0
+      Project 6: 0
+      Project 7: 0
+    ROWS
+    abort "unexpected dashboard from #{cmd.shelljoin}:\n#{output}" unless output == expected
+  end
+end
+
+sh "mise", "run", "web:sample", "--check"
 
 # Highlighted CodeTabs are strings to the web build: svelte-check cannot catch an outdated host
 # API call. Compile the original source files, without editing snippets into something that passes.
@@ -35,7 +58,10 @@ Dir.mktmpdir("jed-web-examples-") do |dir|
   File.write(File.join(dir, "Cargo.toml"), manifest)
   # Preserve the core's pinned dependency graph; Cargo adds only this temporary package entry.
   FileUtils.cp(File.join(ROOT, "impl/rust/Cargo.lock"), File.join(dir, "Cargo.lock"))
-  sh "cargo", "check", "--bins", "--manifest-path", File.join(dir, "Cargo.toml"),
-     env: { "CARGO_TARGET_DIR" => ENV.fetch("CARGO_TARGET_DIR", File.join(ROOT, "impl/rust/target")) }
+  cargo_env = { "CARGO_TARGET_DIR" => File.expand_path(ENV.fetch("CARGO_TARGET_DIR", "impl/rust/target"), ROOT) }
+  sh "cargo", "check", "--bins", "--manifest-path", File.join(dir, "Cargo.toml"), env: cargo_env
+  check_dashboard File.join(dir, "open-database")
+  check_dashboard "cargo", "run", "--bin", "open-database", "--manifest-path", File.join(dir, "Cargo.toml"),
+                  env: cargo_env
 end
-puts "Website Go and Rust examples compile."
+puts "Website Go and Rust examples compile and the issue dashboards match."

@@ -29,17 +29,22 @@ CREATE [OR REPLACE] FUNCTION name ( [ [VARIADIC] [argname] type [DEFAULT expr] [
   [ROWS n]
 ```
 
+Try the built-in addition kernel on the priority of issue 8 in the
+[sample database](../../sample-database/). The first call uses the default increment of 1.
+
 ```sql
 CREATE FUNCTION my_add(a i64, b i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add';
-SELECT my_add(41), my_add(b => 10, a => 1);   -- 42, 11
+SELECT my_add(priority), my_add(b => 2, a => priority)
+FROM issues WHERE id = 8;   -- 2, 3
 
+-- This second function requires a kernel supplied by the host.
 CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
 CREATE FUNCTION mood_label(mood) RETURNS text LANGUAGE internal AS 'myapp.mood_label';
 ```
 
 A type is any built-in or host type (`i64`, `text`, `numeric`, `inet`, arrays of them), a database's
-enum, composite or domain type, a table's name (its row type: a whole-row reference such as
-`f(u) FROM users u` passes a row), or a polymorphic pseudo-type (`anyelement`, `anyarray`, …). An
+enum, composite or domain type, a table's name (its row type, as in
+`f(i) FROM issues i`), or a polymorphic pseudo-type (`anyelement`, `anyarray`, …). An
 argument passed to a domain-typed parameter is checked against the domain's constraints (`23514`),
 as in PostgreSQL; a domain-typed result is not. A definition is checked when it is created, which
 PostgreSQL does not do for `internal` functions:
@@ -81,7 +86,7 @@ CREATE FUNCTION labelled(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal
 CREATE FUNCTION recs(i64) RETURNS SETOF record LANGUAGE internal AS 'myapp.rows';
 
 SELECT * FROM nums(1, 3);                         -- 1, 2, 3
-SELECT t.id, l.label FROM t, labelled(t.n) AS l;  -- implicitly LATERAL
+SELECT i.id, l.label FROM issues i, labelled(i.priority) AS l;  -- implicitly LATERAL
 SELECT * FROM recs(2) AS r(a i64, b text);        -- SETOF record: the call declares its columns
 ```
 
@@ -110,7 +115,7 @@ registered ([Host functions](../../api/host-functions/#window-functions)):
 CREATE FUNCTION prev(v anyelement, n i64 DEFAULT 1) RETURNS anyelement
   WINDOW LANGUAGE internal AS 'myapp.lag';
 
-SELECT id, prev(v) OVER (PARTITION BY sensor ORDER BY id) FROM readings;
+SELECT id, prev(title) OVER (PARTITION BY project_id ORDER BY id) FROM issues;
 ```
 
 A window kernel binds only a `WINDOW` definition, and `WINDOW` only a window kernel (`22023`).

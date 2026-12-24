@@ -20,14 +20,17 @@ CREATE OPERATOR symbol (
 )
 ```
 
-```sql
-CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add';
-CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###);
-SELECT 1 ### 2;          -- 3
+In the [sample database](../../sample-database/), try an infix operator that adds to an
+issue's priority and a prefix operator that negates it.
 
-CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg';
-CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64);
-SELECT !! 5;             -- -5
+```sql
+CREATE FUNCTION add_priority(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add';
+CREATE OPERATOR ### (FUNCTION = add_priority, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###);
+SELECT priority ### 1 FROM issues WHERE id = 8;   -- 2
+
+CREATE FUNCTION negate_priority(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg';
+CREATE OPERATOR !! (FUNCTION = negate_priority, RIGHTARG = i64);
+SELECT !! priority FROM issues WHERE id = 14;     -- -3
 ```
 
 The function must take exactly the operand types (`42883` otherwise). Leaving out `LEFTARG` makes a

@@ -472,6 +472,11 @@ run = [
   "go test -tags jedtooling ./cmd/...",
 ]
 
+[tasks."web:examples:ts"]
+description = "Run the website TypeScript embedding examples against the public API"
+depends = ["ts:lock_build"]
+run = "node --test --test-isolation=none impl/ts/tests/website_examples.test.ts"
+
 [tasks."unit:ts"]
 description = "Run the TS core's unit tests"
 depends = ["ts:lock_build"]

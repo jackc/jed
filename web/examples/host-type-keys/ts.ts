@@ -26,21 +26,23 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
+// import { readFile } from 'node:fs/promises';
 // import { createMemoryDatabase, EngineError } from 'jed-ts';
 //
 // const db = await createMemoryDatabase({
 //   extensionModule: new URL('./email-extension.ts', import.meta.url).href
 // });
-// await db.execute('CREATE TABLE account (id i32 PRIMARY KEY, address email UNIQUE)');
-// await db.execute("INSERT INTO account VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')");
+// await db.executeScript(await readFile('issue-tracker.sql', 'utf8'));
+// await db.execute('CREATE TABLE person_email (id i64 PRIMARY KEY REFERENCES people(id), address email UNIQUE)');
+// await db.execute("INSERT INTO person_email VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')");
 // // The unique index compares keys, so a second spelling of the same address is a duplicate.
 // try {
-//   await db.execute("INSERT INTO account VALUES (3, 'ada@example.COM')");
+//   await db.execute("INSERT INTO person_email VALUES (3, 'ada@example.COM')");
 // } catch (e) {
 //   if (!(e instanceof EngineError)) throw e;
 //   console.log(e.message); // 23505: duplicate key value violates unique constraint …
 // }
 //
-// const rows = await db.all("SELECT id, address FROM account WHERE address = 'ADA@EXAMPLE.COM'");
+// const rows = await db.all("SELECT id, address FROM person_email WHERE address = 'ADA@EXAMPLE.COM'");
 // for (const row of rows) console.log(`${row.id} ${row.address}`); // 1 Ada@Example.com
 // await db.close();
