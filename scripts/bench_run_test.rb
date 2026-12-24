@@ -64,6 +64,16 @@ Dir.mktmpdir do |root|
   check(limited.driver_env(BenchRun::NATIVE[1], {}) == run.driver_env(driver, {}), "limits leaked to PostgreSQL")
   check(BenchRun.new(*limited_args, resume: true).driver_env(driver, {"test" => {}}) == env, "resume lost limits")
   rejected("settings") { BenchRun.new(limited_args[0], args[1], sql, datasets, [defn], resume: true) }
+  wide = BenchRun.limits(true, "512")
+  wide_args = ["#{root}/wide", {"suite" => "standard", "jed_limits" => wide}, sql, datasets, [defn]]
+  BenchRun.new(*wide_args, resume: false)
+  wide_env = BenchRun.new(*wide_args, resume: true).driver_env(driver, {"test" => {}})
+  check(wide_env == env.merge("JED_BENCH_MAX_QUERY_MEMORY_BYTES" => "536870912"), "memory override changed cost limits")
+  rejected("requires --limited") { BenchRun.limits(false, "512") }
+  %w[0 -1 1.5 4097].each { |v| rejected("positive integer") { BenchRun.limits(true, v) } }
+  rejected("unsupported Jed limits") do
+    BenchRun.new("#{root}/bad", {"jed_limits" => wide.merge("max_cost" => 0)}, sql, datasets, [defn], resume: false)
+  end
   path = run.path(driver)
   row = {"schema" => 2, "engine" => driver.engine, "lang" => driver.lang, "variant" => driver.variant,
          "bench" => defn["name"], "dataset" => defn["dataset"], "warmup" => 5,

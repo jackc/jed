@@ -2503,9 +2503,15 @@ shutdown. Keep the temporary directory alive until these handles have closed.
 or `mise run bench:workloads issues --limited --time-ms 100` to exercise the
 three native cores with both cost ceilings and query memory accounting active.
 The profile in `BenchRun::LIMITS` allows 250 million cost units per statement,
-one billion per session and 64 MiB per query. Setup on the same connection,
+one billion per session and a default of 64 MiB per query. For the complete
+suite use `--limited --memory-mib 512` on both runners. Grouping and deduplicating
+the long-text fixture can exceed 64 MiB. This changes only the query memory
+ceiling. Use the same value on both revisions being compared.
+Setup on the same connection,
 warmup and verification consume session cost too. A real limit failure fails
-the case. PostgreSQL and SQLite retain their normal configuration. This mode
+the case, including failures delivered while consuming the cursor. Check the
+terminal cursor error before validating a row count or a checksum.
+PostgreSQL and SQLite retain their normal configuration. This mode
 omits wrapper drivers because those harnesses cannot set the same session
 options. The run manifest records the limits and resume restores them. Keep
 the original SQL, iteration schedule and answer checks unchanged.

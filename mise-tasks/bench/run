@@ -2,7 +2,8 @@
 # frozen_string_literal: true
 #MISE description="Run benchmarks sequentially, checkpoint each result and generate reports"
 #USAGE arg "[filter]" help="Substring or comma-separated list of exact case names"
-#USAGE flag "--limited" help="Run native drivers with Jed statement and lifetime cost limits and a 64 MiB query memory limit"
+#USAGE flag "--limited" help="Run native drivers with Jed statement and lifetime cost limits and a query memory limit"
+#USAGE flag "--memory-mib <mib>" help="Per-query memory limit in MiB with --limited (default 64, use 512 for the full suite)"
 #USAGE flag "--resume <dir>" help="Continue a run with its saved filter and timing settings"
 #USAGE flag "--time-ms <ms>" help="Target measured milliseconds per driver for repeatable cases (default 700)"
 #USAGE flag "--fixed" help="Use the authored counts and full checksums"
@@ -14,7 +15,9 @@ require "toml-rb"
 include Tasks
 resume = ENV["usage_resume"]
 limited = ENV["usage_limited"] == "true"
-abort "resume restores the saved limits, omit --limited" if resume && limited
+memory = ENV["usage_memory_mib"]
+abort "resume restores the saved limits, omit --limited and --memory-mib" if resume && (limited || memory)
+limits = BenchRun.limits(limited, memory)
 dir = resume || "bench/results/#{stamp}"
 filter = ENV.fetch("usage_filter", "")
 fixed = ENV["usage_fixed"] == "true"
@@ -22,7 +25,8 @@ ms = ENV["usage_time_ms"]
 if resume
   abort "resume uses the saved filter and timing settings" if !filter.empty? || fixed || ms
   settings = BenchRun.saved(dir, "standard")
-  limited = settings.key?("jed_limits")
+  limits = settings["jed_limits"]
+  limited = !limits.nil?
   filter = settings.fetch("filter")
   budget = settings.fetch("time_ms")
 else
@@ -49,7 +53,7 @@ BenchRun.lock do
   sql = TomlRB.dump(corpus)
   abort "benchmark serialization changed the corpus" unless TomlRB.parse(sql) == corpus
   metadata = {"suite" => "standard", "filter" => filter, "time_ms" => budget}
-  metadata["jed_limits"] = BenchRun::LIMITS if limited
+  metadata["jed_limits"] = limits if limited
   run = BenchRun.new(dir, metadata,
                      sql, File.binread("bench/corpus/datasets.toml"), cases, resume: resume)
   warn "To resume: mise run bench:run --resume #{dir}"

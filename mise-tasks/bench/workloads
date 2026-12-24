@@ -3,7 +3,8 @@
 #MISE description="Compare application workloads on Jed, SQLite and PostgreSQL"
 #MISE depends=["bench:workloads:build"]
 #USAGE arg "[suite]" help="smoke (default), bank, taxi, issues or all"
-#USAGE flag "--limited" help="Run native drivers with Jed statement and lifetime cost limits and a 64 MiB query memory limit"
+#USAGE flag "--limited" help="Run native drivers with Jed statement and lifetime cost limits and a query memory limit"
+#USAGE flag "--memory-mib <mib>" help="Per-query memory limit in MiB with --limited (default 64, use 512 for the full suite)"
 #USAGE flag "--resume <dir>" help="Continue an existing application run with the saved settings"
 #USAGE flag "--time-ms <ms>" help="Target measured milliseconds per driver for repeatable reads (default fixed, unavailable for smoke)"
 #USAGE flag "--scale <size>" help="small, medium (default), large or xl (issues only)"
@@ -48,12 +49,15 @@ end
 
 resume = ENV["usage_resume"]
 limited = ENV["usage_limited"] == "true"
-abort "resume restores the saved limits, omit --limited" if resume && limited
+memory = ENV["usage_memory_mib"]
+abort "resume restores the saved limits, omit --limited and --memory-mib" if resume && (limited || memory)
+limits = BenchRun.limits(limited, memory)
 ms = ENV["usage_time_ms"]
 if resume
   abort "resume uses saved workload settings" if ms || ENV["usage_suite"] || ENV["usage_scale"] || ENV["usage_no_indexes"] == "true"
   saved = JSON.parse(File.read("#{resume}/run.json"))
-  limited = saved.key?("jed_limits")
+  limits = saved["jed_limits"]
+  limited = !limits.nil?
   suite = saved.fetch("suite")
   budget = saved.fetch("time_ms")
   ENV["WORKLOAD_TIMEOUT"] ||= saved.fetch("timeout").to_s
@@ -79,7 +83,7 @@ cases = []
 datasets = []
 metadata = {"suite" => suite, "scale" => size, "indexes" => indexed, "time_ms" => budget,
             "dirty" => !`git status --porcelain`.empty?, "timeout" => Workloads.timeout}
-metadata["jed_limits"] = BenchRun::LIMITS if limited
+metadata["jed_limits"] = limits if limited
 Workloads.lock do
   run = Dir.mktmpdir("setup-", Workloads::DATA) do |staging|
     suites.each do |name|

@@ -252,6 +252,9 @@ func (e *engine) QueryInt(sql string) (int64, error) {
 	}
 	defer rows.Close()
 	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
 		return 0, fmt.Errorf("no row from %q", sql)
 	}
 	var n int64
@@ -328,7 +331,7 @@ func (s *jedStmt) Query(args []any, sum *bench.Checksum) (int, error) {
 		}
 		sum.EndRow()
 	}
-	return n, nil
+	return n, rows.Err()
 }
 
 func (s *jedStmt) Close() error { return nil }
@@ -396,7 +399,7 @@ func (r jedReader) Query(sql string, args []any, sum *bench.Checksum) (int, erro
 		}
 		sum.EndRow()
 	}
-	return n, nil
+	return n, rows.Err()
 }
 
 func (e *engine) ObserveInt(sqlText string) (int64, error) {

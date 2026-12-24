@@ -30,6 +30,14 @@ class BenchRun
   LIMITS = {"max_cost" => 250_000_000, "lifetime_max_cost" => 1_000_000_000,
             "max_query_memory_bytes" => 64 * 1024 * 1024}.freeze
 
+  def self.limits(limited, memory_mib)
+    return limited ? LIMITS : nil unless memory_mib
+    abort "--memory-mib requires --limited" unless limited
+    mib = Integer(memory_mib, 10, exception: false)
+    abort "--memory-mib must be a positive integer up to 4096" unless mib && (1..4096).cover?(mib)
+    LIMITS.merge("max_query_memory_bytes" => mib * 1024 * 1024)
+  end
+
   def driver_env(driver, completed)
     env = {"JED_BENCH_DONE" => completed.keys.join(",")}
     LIMITS.each_key do |key|
@@ -96,7 +104,11 @@ class BenchRun
   def initialize(dir, metadata, sql, datasets, cases, resume:)
     @dir = dir
     @limits = metadata["jed_limits"]
-    abort "unsupported Jed limits" unless @limits.nil? || @limits == LIMITS
+    if @limits
+      bytes = @limits.is_a?(Hash) && @limits["max_query_memory_bytes"]
+      abort "unsupported Jed limits" unless bytes.is_a?(Integer) &&
+        @limits == BenchRun.limits(true, (bytes / (1024 * 1024)).to_s)
+    end
     @cases = cases.to_h { |b| [b.fetch("name"), b] }
     abort "empty, duplicate or ambiguous benchmark name" if @cases.empty? || @cases.size != cases.size ||
       @cases.keys.any? { |name| name.empty? || name.include?(",") }
