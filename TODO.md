@@ -173,6 +173,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     floats and `interval` ([statistics.md §6.2](spec/design/statistics.md)).
   - [ ] _follow-on:_ broader physical search — reordering across outer joins, bushy trees, adaptive
     re-planning; each needs a bounded deterministic contract.
+  - [x] Stream counts and sums through integer primary-key hash joins, push partial
+    `COUNT(*)` below probes and account for grouped primary keys in cardinality estimates
+    ([memory](spec/design/memory.md#streaming-grouped-hash-joins)).
   - [x] Price repeated probes of a one-leaf PK inner in the join estimate.
     [Estimator §10](spec/design/estimator.md) keeps the point lookup exemption.
     `join_tiny_pk_inner` and `pk_point_tiny` cover both decisions.

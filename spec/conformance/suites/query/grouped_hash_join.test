@@ -1,0 +1,208 @@
+# Integer primary-key probes with duplicate, missing and NULL driver keys.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.join_inner, query.qualified_column, query.table_alias, query.column_alias, query.aggregates, query.group_by, query.group_by_functional_dependency, query.order_by, query.order_by_keys, query.hash_join, query.set_returning, query.comparison_order, query.limit, query.having, types.i32, types.i64, types.decimal, types.text, cast.explicit, expr.arithmetic, expr.case, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory, maintenance.analyze, query.explain, query.explain_analyze
+
+statement ok
+CREATE TABLE areas (id i32 PRIMARY KEY, label text, extra i32)
+
+statement ok
+INSERT INTO areas VALUES (0,'east',10),(1,'east',11),(2,NULL,12)
+
+statement ok
+INSERT INTO areas SELECT g,'unused',g FROM generate_series(10,40) g
+
+statement ok
+ANALYZE areas
+
+statement ok
+CREATE TABLE rides (id i64 PRIMARY KEY, src i32, dest i32, flag i32)
+
+statement ok
+INSERT INTO rides SELECT g,CASE WHEN g%6=5 THEN NULL ELSE g%6 END,(g+1)%5,g%2 FROM generate_series(1,5100) g
+
+statement ok
+ANALYZE rides
+
+# The PK expands the key. ORDER BY also requests the count.
+# max_cost: 57979
+# max_query_memory_bytes: 16777216
+# cost: 57978
+query ITI nosort
+SELECT a.id,a.label,count(*) AS n FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.id,a.label ORDER BY n DESC,a.id LIMIT 2
+----
+0
+east
+850
+1
+east
+850
+
+# Two aliased builds and repeated labels. A tiny work_mem drains partial
+# counts many times. HAVING must see the final combined count.
+# max_cost: 81461
+# max_query_memory_bytes: 16777216
+# cost: 81460
+query TTI nosort
+SELECT a.label,b.label,count(*) FROM rides r JOIN areas a ON r.src=a.id JOIN areas b ON b.id=r.dest GROUP BY a.label,b.label HAVING count(*)>175 ORDER BY a.label NULLS LAST,b.label NULLS LAST
+----
+east
+east
+680
+east
+NULL
+340
+NULL
+east
+340
+
+# Grouping on a non-probe driver slot needs the streaming path.
+# max_cost: 55438
+# cost: 55437
+query ITI nosort
+SELECT r.flag,a.label,count(*) FROM rides r JOIN areas a ON r.src=a.id GROUP BY r.flag,a.label ORDER BY r.flag,a.label NULLS LAST
+----
+0
+east
+850
+0
+NULL
+850
+1
+east
+850
+
+# Mixed ordered folds. Repeated probes must preserve the charge for every
+# lookup, comparison, conditional expression and decimal accumulation.
+# max_cost: 75661
+# max_query_memory_bytes: 16777216
+# cost: 75660
+query TIIII nosort
+SELECT a.label,count(*),count(a.label),sum(CASE WHEN r.flag=1 THEN r.flag ELSE 0 END),CAST(sum(CASE WHEN r.flag=0 THEN r.id ELSE 0 END) AS bigint) FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.label ORDER BY a.label NULLS LAST
+----
+east
+1700
+1700
+850
+2170050
+NULL
+850
+0
+0
+2166650
+
+# Jed-only cost guards. Exercise an early abort and a ceiling reached
+# during weighted probing. The next statement must still succeed.
+# max_cost: 100
+statement error 54P01
+SELECT a.label,count(*) FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.label
+
+# max_cost: 25000
+statement error 54P01
+SELECT a.label,b.label,count(*) FROM rides r JOIN areas a ON r.src=a.id JOIN areas b ON b.id=r.dest GROUP BY a.label,b.label
+
+query TI nosort
+SELECT a.label,count(*) FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.label ORDER BY a.label NULLS LAST
+----
+east
+1700
+NULL
+850
+
+# The grouped PK determines the label and extra column. Its NDV is 34.
+# Check physical order and inclusive costs for one and two hash joins.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT a.id,a.label,count(*) AS n FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.id,a.label ORDER BY n DESC,a.id LIMIT 2
+----
+0
+Analyze
+cost=57978 rows=2
+2
+72428
+57978
+1
+Limit
+limit=2
+2
+72428
+57978
+2
+Sort
+keys=2
+34
+72426
+57976
+3
+Aggregate
+groups=3 aggs=2
+34
+72426
+57976
+4
+Hash Join
+inner; keys=1; on:conjuncts=1
+4250
+63926
+46076
+5
+Scan rides
+Full scan; touched=1
+5100
+5105
+5105
+5
+Scan areas
+Full scan; touched=3
+34
+35
+35
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT a.label,b.label,count(*) FROM rides r JOIN areas a ON r.src=a.id JOIN areas b ON b.id=r.dest GROUP BY a.label,b.label HAVING count(*)>175 ORDER BY a.label NULLS LAST,b.label NULLS LAST
+----
+0
+Analyze
+cost=81460 rows=3
+3
+127859
+81460
+1
+Sort
+keys=2
+3
+127859
+81460
+2
+Aggregate
+groups=2 aggs=2; having:conjuncts=1
+3
+127856
+81441
+3
+Hash Join
+inner; keys=1; on:conjuncts=1
+4250
+119347
+70217
+4
+Hash Join
+inner; keys=1; on:conjuncts=1
+4250
+63926
+46111
+5
+Scan rides
+Full scan; touched=2
+5100
+5105
+5105
+5
+Scan areas
+Full scan; touched=2
+34
+35
+35
+4
+Scan areas
+Full scan; touched=2
+34
+35
+35

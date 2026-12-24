@@ -449,6 +449,11 @@ the plan contract; the chosen plan still returns identical rows.
 - Aggregate without GROUP BY: exactly one row, including empty input.
 - GROUP BY with `K` key expressions: `min(input_rows, sat_pow(default_distinct_values, K))`; an
   empty input yields zero groups.
+  For an inner join with a single grouping set, remove the dependent columns
+  of any base relation whose entire primary key is grouped before estimating
+  the group count (including the §11 NDV product). Keep the key columns.
+  This also covers columns added by functional dependency expansion. Execution
+  still receives the complete grouping slots.
 - GROUP BY with `S > 1` grouping sets ([aggregates.md](aggregates.md) §12): `K` is the number of
   master grouping columns (the ordered union of every set's keys), the group count above (or its
   §11 statistics form) is computed over them once and multiplied by `S` with `sat_mul`; with no

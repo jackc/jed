@@ -8444,6 +8444,26 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "join_grouped_pk_counts"
+description = "Partial counts on 5,000 repeated keys grouped by the joined primary key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT i.id, count(*) FROM tiny_join_outer o JOIN tiny_join_inner i ON i.id = o.k GROUP BY i.id ORDER BY i.id"
+warmup = 50
+iterations = 1000
+seed = 4416
+expect_rows_per_iter = 20
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS tiny_join_outer",
+  "DROP TABLE IF EXISTS tiny_join_inner",
+  "CREATE TABLE tiny_join_outer (id bigint PRIMARY KEY, k bigint)",
+  "INSERT INTO tiny_join_outer SELECT g, g % 20 + 1 FROM generate_series(1, 5000) AS g",
+  "CREATE TABLE tiny_join_inner (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO tiny_join_inner SELECT g, g * 3 FROM generate_series(1, 20) AS g"
+]
+
+[[bench]]
 name = "join_costed_left_pk"
 description = "7,500 left rows into a multi-leaf primary key with 1,500 unmatched rows"
 dataset = "scratch"

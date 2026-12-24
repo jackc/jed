@@ -632,6 +632,49 @@ their structures resident, which charge everything they hold. A deliberately sma
 budget can therefore turn a query into a long sequence of tiny spills; that costs
 scratch I/O and time, but no metered cost (spill.md §6) and no change in results.
 
+A spool with no residual predicate can pass directly to the next stage when
+the copy has no observable reservations or cancellation checks.
+
+#### Streaming grouped hash joins
+
+A grouped count or sum over one or two inner hash probes can consume the driving
+base scan directly. Require a single bare integer equality per step from the
+driver to a complete single-column primary key. Require full base scans, no
+filters, one nonempty grouping set of ordinary columns and unfiltered,
+unordered, non-distinct counts or integer/decimal sums. Operands may be
+columns, integer or NULL literals, comparisons and CASE over those leaves.
+Each probe has at most one match. Build the ordinary spillable hash tables,
+reuse a single logical row for ON and group extraction and keep the final
+groups in the ordinary packed accumulator map
+with a separate first-seen key spool. Expand grouping metadata at finalization.
+
+When every aggregate is a star count and all touched driver columns are
+probe keys, push a partial count below the probes. Retain only one or two
+nullable integers and a count per entry
+in first-seen order. Bound this batch by `min(32768, floor(work_mem / 256))`
+entries, also capped by the driver row count (256 logical bytes each
+including lookup and order). Flush a full batch before accepting another
+key. With no batch space or extra driver
+columns, send each row directly with weight one. Each surviving tuple adds
+its weight to its final group. Failed probes drop the entire weight. NULL
+keys follow the usual probe rules, including charges before a miss. First
+occurrences survive in driver order even across batches.
+
+Other folds stream in driver order with their usual per-row evaluation,
+overflow and decimal charges. With no partial batch, cache successful integer
+lookups in probe order. Each entry holds the matched build row and the
+probe and ON charge to replay on every hit. Reserve 128 bytes plus row bytes
+per entry, up to the smaller of 1 MiB and `work_mem` across steps. Skip
+admission if the query account cannot fit the entry. Release this cache with
+the build tables before finalization.
+
+Reserve the batch capacity against query memory before the scan, halving
+until it fits (zero means streaming). Release it after the last batch.
+Reuse the ordinary scan, build, probe, ON and grouping charges. Multiply
+probe through aggregation work by the tuple weight with saturation. The partial lookup implements the logical probes and incurs no
+additional charge. Both statement and lifetime ceilings apply during the
+scan and at each weighted probe ([cost.md §6.1](cost.md)).
+
 ### 6.6.1 The bounded group table
 
 The columnar aggregate lane's grouped fold on a spill-capable host (§5.4) keeps its

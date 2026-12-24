@@ -431,105 +431,114 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 	}
 
 	root := selectActualRootNode(p)
-	n := len(p.rels)
-	inputs := make([]*rowSpool, n)
-	work := make([]int64, n)
-	for i := 0; i < n; i++ {
-		before := m.Accrued
-		if p.rels[i].lateral || p.phys.relINLBounds[i] != nil {
-			inputs[i] = own.spool()
-		} else {
-			s, err := db.scanBlockingRel(p, i, env, m, own)
-			if err != nil {
-				return emitter{}, err
-			}
-			inputs[i] = s
-		}
-		work[i] = m.Accrued - before
-	}
-	var rows *rowSpool
-	switch {
-	case n >= 2:
-		var err error
-		if rows, err = db.blockingJoinSteps(p, inputs, env, work, n-1, m, own); err != nil {
-			return emitter{}, err
-		}
-	case n == 0:
-		rows = own.spool()
-		if err := rows.push(storedRow{}); err != nil {
-			return emitter{}, err
-		}
-	default:
-		rows = inputs[0]
-	}
-	order := make([]int, n)
-	for i := range order {
-		order[i] = i
-	}
-	if len(p.phys.relationOrder) == n {
-		copy(order, p.phys.relationOrder)
-	}
-	for _, i := range order {
-		node := selectActualRelNode(p.rels[i])
-		if root != node {
-			db.explainActual.record(node, work[i])
-		}
-	}
-	if n >= 2 {
-		node := "Nested Loop"
-		if n == 2 && p.phys.hashJoin != nil || n > 2 && p.phys.joinSteps[len(p.phys.joinSteps)-1].hashJoin != nil {
-			node = "Hash Join"
-		}
-		if root != node {
-			db.explainActual.recordParent(node, m.Accrued)
-		}
-	}
-	if rows.pairs != nil {
-		if rows.pairsFit(p.postJoinFilter(), m) {
-			return rows.orderedPairs(p, env, m)
-		}
-		if err := rows.expandPairs(); err != nil {
-			return emitter{}, err
-		}
-	}
-	rows, err := blockingFilter(rows, p, env, m, own)
+	rows, err := db.tryGroupedJoin(p, env, m)
 	if err != nil {
 		return emitter{}, err
 	}
-	if p.postJoinFilter() != nil && root != "Filter" {
-		db.explainActual.recordParent("Filter", m.Accrued)
-	}
-	if p.hasWindow && !p.isAgg {
-		if rows, err = db.blockingWindow(p, rows, env, m, own); err != nil {
-			return emitter{}, err
-		}
-	}
-	if p.isAgg {
-		var grouped *rowSpool
-		if rows.native != nil && len(p.groupKeys) > 0 {
-			result, ok, err := rows.native.groupRows(m, true)
-			if err != nil {
-				return emitter{}, err
-			}
-			if ok {
-				if result.reader != nil {
-					rows.close()
-					return result.emit(p, env, m, own, &escaped)
-				}
-				grouped, err = result.toSpool(own)
+	if rows != nil {
+		own.adopt(rows)
+	} else {
+		n := len(p.rels)
+		inputs := make([]*rowSpool, n)
+		work := make([]int64, n)
+		for i := 0; i < n; i++ {
+			before := m.Accrued
+			if p.rels[i].lateral || p.phys.relINLBounds[i] != nil {
+				inputs[i] = own.spool()
+			} else {
+				s, err := db.scanBlockingRel(p, i, env, m, own)
 				if err != nil {
 					return emitter{}, err
 				}
-				rows.close()
+				inputs[i] = s
+			}
+			work[i] = m.Accrued - before
+		}
+		switch {
+		case n >= 2:
+			var err error
+			if rows, err = db.blockingJoinSteps(p, inputs, env, work, n-1, m, own); err != nil {
+				return emitter{}, err
+			}
+		case n == 0:
+			rows = own.spool()
+			if err := rows.push(storedRow{}); err != nil {
+				return emitter{}, err
+			}
+		default:
+			rows = inputs[0]
+		}
+		order := make([]int, n)
+		for i := range order {
+			order[i] = i
+		}
+		if len(p.phys.relationOrder) == n {
+			copy(order, p.phys.relationOrder)
+		}
+		for _, i := range order {
+			node := selectActualRelNode(p.rels[i])
+			if root != node {
+				db.explainActual.record(node, work[i])
 			}
 		}
-		if grouped == nil {
-			grouped, err = db.blockingAggregate(p, rows, env, m, own)
-			if err != nil {
+		if n >= 2 {
+			node := "Nested Loop"
+			if n == 2 && p.phys.hashJoin != nil || n > 2 && p.phys.joinSteps[len(p.phys.joinSteps)-1].hashJoin != nil {
+				node = "Hash Join"
+			}
+			if root != node {
+				db.explainActual.recordParent(node, m.Accrued)
+			}
+		}
+		if rows.pairs != nil {
+			if rows.pairsFit(p.postJoinFilter(), m) {
+				return rows.orderedPairs(p, env, m)
+			}
+			if err := rows.expandPairs(); err != nil {
 				return emitter{}, err
 			}
 		}
-		rows = grouped
+		rows, err = blockingFilter(rows, p, env, m, own)
+		if err != nil {
+			return emitter{}, err
+		}
+		if p.postJoinFilter() != nil && root != "Filter" {
+			db.explainActual.recordParent("Filter", m.Accrued)
+		}
+		if p.hasWindow && !p.isAgg {
+			if rows, err = db.blockingWindow(p, rows, env, m, own); err != nil {
+				return emitter{}, err
+			}
+		}
+		if p.isAgg {
+			var grouped *rowSpool
+			if rows.native != nil && len(p.groupKeys) > 0 {
+				result, ok, err := rows.native.groupRows(m, true)
+				if err != nil {
+					return emitter{}, err
+				}
+				if ok {
+					if result.reader != nil {
+						rows.close()
+						return result.emit(p, env, m, own, &escaped)
+					}
+					grouped, err = result.toSpool(own)
+					if err != nil {
+						return emitter{}, err
+					}
+					rows.close()
+				}
+			}
+			if grouped == nil {
+				grouped, err = db.blockingAggregate(p, rows, env, m, own)
+				if err != nil {
+					return emitter{}, err
+				}
+			}
+			rows = grouped
+		}
+	}
+	if p.isAgg {
 		if p.having != nil {
 			if rows, err = db.blockingHaving(p, rows, env, m, own); err != nil {
 				return emitter{}, err

@@ -477,6 +477,32 @@ impl Engine {
         }
     }
 
+    // A grouped primary key determines the rest of its relation.
+    fn independent_group_keys(&self, sp: &SelectPlan) -> Vec<usize> {
+        let mut keys = sp.group_keys.clone();
+        if sp.rels.len() < 2
+            || sp.group_sets.len() != 1
+            || sp.joins.iter().any(|j| !matches!(j.kind, JoinKind::Inner))
+        {
+            return keys;
+        }
+        for r in &sp.rels {
+            if r.srf.is_some() || r.derived.is_some() || r.cte.is_some() {
+                continue;
+            }
+            let Some(scope) = self.estimate_plan_rel_scope(r) else {
+                continue;
+            };
+            let pk = scope.table.pk_indices();
+            if !pk.is_empty() && pk.iter().all(|c| keys.contains(&(r.offset + c))) {
+                keys.retain(|&k| {
+                    k < r.offset || k >= r.offset + r.col_count || pk.contains(&(k - r.offset))
+                });
+            }
+        }
+        keys
+    }
+
     fn estimate_simple_distinct_rows<'a>(
         &self,
         sp: &SelectPlan,
@@ -1394,9 +1420,10 @@ impl Engine {
             let mut rows = if sp.group_keys.is_empty() {
                 1
             } else {
-                self.estimate_simple_distinct_rows(sp, sp.group_keys.iter(), input_rows)
+                let keys = self.independent_group_keys(sp);
+                self.estimate_simple_distinct_rows(sp, keys.iter(), input_rows)
                     .unwrap_or_else(|| {
-                        input_rows.min(estimate_pow(DEFAULT_DISTINCT_VALUES, sp.group_keys.len()))
+                        input_rows.min(estimate_pow(DEFAULT_DISTINCT_VALUES, keys.len()))
                     })
             };
             if sp.group_sets.len() > 1 {

@@ -1,4 +1,4 @@
-import { cancellationCheckpoint } from "./cancel.ts";
+import { cancellationCheckpoint, hasCancellation } from "./cancel.ts";
 import { type EnumLabel, EnumType, MAX_LABEL_BYTES, labelByteLength } from "./enum_type.ts";
 import { foldConstants } from "./fold.ts";
 import { decodeEscape } from "./bytea.ts";
@@ -6437,6 +6437,22 @@ export class Engine {
     return orSelectivities(parts);
   }
 
+  // A grouped primary key determines the remaining columns of that relation.
+  private independentGroupKeys(sp: SelectPlan): number[] {
+    let keys = sp.groupKeys;
+    if (sp.rels.length < 2 || sp.groupSets.length !== 1 || sp.joins.some((j) => j.kind !== "inner"))
+      return keys;
+    for (const r of sp.rels) {
+      if (r.srf !== undefined || r.derived !== undefined || r.cte !== undefined) continue;
+      const scope = this.estimatePlanRelScope(r);
+      if (!scope) continue;
+      const pk = pkIndices(scope.table);
+      if (pk.length && pk.every((c) => keys.includes(r.offset + c)))
+        keys = keys.filter((k) => k < r.offset || k >= r.offset + r.colCount || pk.includes(k - r.offset));
+    }
+    return keys;
+  }
+
   private estimateSimpleDistinctRows(
     sp: SelectPlan,
     globals: number[],
@@ -7196,10 +7212,11 @@ export class Engine {
       const inputRows = plan.root.rows;
       let rows = 1n;
       if (sp.groupKeys.length > 0) {
+        const keys = this.independentGroupKeys(sp);
         rows =
-          this.estimateSimpleDistinctRows(sp, sp.groupKeys, inputRows) ??
+          this.estimateSimpleDistinctRows(sp, keys, inputRows) ??
           (() => {
-            const maxGroups = this.estimatePow(DEFAULT_DISTINCT_VALUES, sp.groupKeys.length);
+            const maxGroups = this.estimatePow(DEFAULT_DISTINCT_VALUES, keys.length);
             return inputRows > maxGroups ? maxGroups : inputRows;
           })();
         if (sp.groupSets.length > 1)
@@ -35093,11 +35110,240 @@ export class Engine {
     return runSync(this.execBoundedBlockingLaneSteps(plan, env, meter, params));
   }
 
+  private groupProbes(plan: SelectPlan): GroupProbe[] | null {
+    const n = plan.rels.length;
+    if (
+      n < 2 || n > 3 || !plan.isAgg || plan.groupSets.length !== 1 ||
+      plan.groupSets[0]!.keyCols.length === 0 || plan.groupExprs.length !== 0 ||
+      plan.aggSpecs.length === 0 || plan.filter !== null ||
+      plan.aggSpecs.some((s) =>
+        !["countStar", "count", "sumInt", "sumDecimal"].includes(s.plan) ||
+        (s.operand !== null && !joinFoldOperand(s.operand)) ||
+        s.filter != null || s.distinct || s.order != null) ||
+      plan.rels.some((r, i) => r.srf !== undefined || r.cte !== undefined ||
+        r.derived !== undefined || r.lateral || pushedFilter(plan, i).local !== null ||
+        plan.phys.relBounds[i] != null || plan.phys.relINLBounds[i] != null)
+    ) return null;
+    const driver = plan.rels[physicalRelOrdinal(plan, 0)]!;
+    const steps: GroupProbe[] = [];
+    for (let i = 0; i < n - 1; i++) {
+      const inner = physicalRelOrdinal(plan, i + 1);
+      const step = n === 2 ? { onIndices: [0], hashJoin: plan.phys.hashJoin } : plan.phys.joinSteps[i]!;
+      const hash = step.hashJoin;
+      if (step.onIndices.length !== 1 || hash === null || hash.keys.length !== 1) return null;
+      const index = step.onIndices[0]!;
+      const on = joinOn(plan, index);
+      const k = hash.keys[0]!;
+      if (plan.joins[index]!.kind !== "inner" || on?.kind !== "compare" ||
+          !typeIsInteger(k.type) || k.left < driver.offset || k.left >= driver.offset + driver.colCount)
+        return null;
+      const rel = plan.rels[inner]!;
+      const scope = this.estimatePlanRelScope(rel);
+      if (scope === null) return null;
+      const pk = pkIndices(scope.table);
+      if (pk.length !== 1 || pk[0]! + rel.offset !== k.right) return null;
+      steps.push({ inner, on, hash });
+    }
+    return steps;
+  }
+
+  // Each PK admits at most one build row. Keep nullable integer pairs in first-seen
+  // order and send the weight of each surviving pair to the final group (memory.md §6.6).
+  private *groupedJoinSteps(
+    plan: SelectPlan,
+    steps: GroupProbe[],
+    env: EvalEnv,
+    meter: Meter,
+    relations: RowSpool[],
+    relWork: bigint[],
+    spool: () => RowSpool,
+    map: () => SpillMap,
+    build: (hash: HashJoinPlan, inner: number) => Steps<SpillMultiMap>,
+    probe: (hash: HashJoinPlan, table: SpillMultiMap, row: Row) => Steps<RowSpool>,
+  ): Steps<RowSpool> {
+    const driver = physicalRelOrdinal(plan, 0);
+    const rel = plan.rels[driver]!;
+    const mask = plan.relMasks[driver]!;
+    const cols = steps.map((s) => s.hash.keys[0]!.left - rel.offset);
+    const tables: SpillMultiMap[] = [];
+    const joinWork: bigint[] = [];
+    let through = meter.accrued;
+    for (const s of steps) {
+      const before = meter.accrued;
+      tables.push(yield* build(s.hash, s.inner));
+      joinWork.push(meter.accrued - before);
+      relations[s.inner]!.close();
+    }
+    const store = this.lkpStoreScoped(rel.db, rel.tableName);
+    const size = store.count() ?? 0n;
+    let capacity = Math.min(32768, Number(size), Math.floor(this.session.workMem / 256));
+    if (mask.some((touched, c) => touched && !cols.includes(c)) ||
+        plan.aggSpecs.some((s) => s.plan !== "countStar")) capacity = 0;
+    const cache = steps.map(() => new Map<bigint, { right: Row; work: bigint }>());
+    let free = Math.min(1 << 20, this.session.workMem);
+    const zone = this.session.timeZone;
+    const encode = (accs: Acc[]) => encodeBlockingAccs([], accs);
+    const charge = meter.stateCharge();
+    while (capacity > 0 && !charge.tryReserveDirect(capacity * 256))
+      capacity = Math.floor(capacity / 2);
+    const gs = plan.groupSets[0]!;
+    const groups = map();
+    const order = spool();
+    const row = placePhysicalRelationRow(plan, driver, []);
+    function* fold(weight: bigint): Steps<void> {
+      meter.guard();
+      const before = meter.accrued;
+      for (let i = 0; i < steps.length; i++) {
+        const s = steps[i]!;
+        const stepStart = meter.accrued;
+        const offset = plan.rels[s.inner]!.offset;
+        const v = row[s.hash.keys[0]!.left]!;
+        const k = capacity === 0 && v.kind === "int" ? v.int : null;
+        const saved = k === null ? undefined : cache[i]!.get(k);
+        if (saved) {
+          for (let c = 0; c < saved.right.length; c++) row[offset + c] = saved.right[c]!;
+          meter.charge(saved.work);
+          joinWork[i] = joinWork[i]! + saved.work;
+          continue;
+        }
+        const matches = yield* probe(s.hash, tables[i]!, row);
+        let hit = false;
+        try {
+          for (const right of matches) {
+            for (let c = 0; c < right.length; c++) row[offset + c] = right[c]!;
+            hit = yield* evalFilterSteps(s.on, row, env, meter);
+          }
+        } finally {
+          matches.close();
+        }
+        if (hit && k !== null && free >= 128) {
+          const right = row.slice(offset, offset + plan.rels[s.inner]!.colCount);
+          const bytes = 128 + rowBytes(right);
+          if (bytes <= free && charge.tryReserveDirect(bytes)) {
+            cache[i]!.set(k, { right, work: meter.accrued - stepStart });
+            free -= bytes;
+          }
+        }
+        joinWork[i] = joinWork[i]! + (meter.accrued - stepStart) * weight;
+        if (!hit) {
+          meter.charge((meter.accrued - before) * (weight - 1n));
+          return;
+        }
+      }
+      const keys = gs.keyCols.map((c) => row[c]!);
+      chargeHashKeys(meter, keys);
+      const key = distinctRowKey(keys);
+      const live = groups.liveGet<Acc[]>(key);
+      const packed = live === null ? groups.get(key) : undefined;
+      const created = live == null && packed === undefined;
+      const accs = live ?? (packed === undefined
+        ? plan.aggSpecs.map((s) => newAccFromSpec(s, zone))
+        : decodeBlockingAccs(packed, plan.aggSpecs, zone).accs);
+      if (created) order.push(keys);
+      for (let i = 0; i < plan.aggSpecs.length; i++) {
+        const spec = plan.aggSpecs[i]!;
+        meter.charge(COSTS.aggregateAccumulate);
+        if (spec.plan === "countStar") accs[i]!.count += weight;
+        else foldAcc(accs[i]!, yield* evalExprSteps(spec.operand!, row, env, meter), meter);
+      }
+      meter.charge((meter.accrued - before) * (weight - 1n));
+      const len = created ? keyBytes(keys) : 0;
+      if (live === null) groups.set(key, encode(accs), len, packedStateBytes(accs));
+      else groups.setLive(key, accs, encode, len, packedStateBytes(accs));
+    }
+    type Key = bigint | null;
+    type Partial = { a: Key; b: Key; weight: bigint };
+    const positions = new Map<Key, Map<Key, Partial>>();
+    const batch: Partial[] = [];
+    function* flush(): Steps<void> {
+      for (const part of batch) {
+        if (shouldCooperate()) yield COOPERATE;
+        row[rel.offset + cols[0]!] = part.a === null ? nullValue() : intValue(part.a);
+        if (cols.length === 2)
+          row[rel.offset + cols[1]!] = part.b === null ? nullValue() : intValue(part.b);
+        yield* fold(part.weight);
+      }
+      positions.clear();
+      batch.length = 0;
+    }
+    try {
+      const bound = unboundedBound();
+      const units = yield* store.overlapScanUnitsSteps(bound, mask);
+      const scan = COSTS.valueDecompress * BigInt(units.slabs) + COSTS.pageRead * BigInt(units.pages);
+      meter.charge(scan);
+      relWork[driver] = scan + size * COSTS.storageRowRead;
+      yield* store.foldLeavesMaskedSteps(
+        bound,
+        function* (node: PNode, first: number, last: number): Steps<void> {
+          for (let i = first; i <= last; i++) {
+            meter.guard();
+            meter.charge(COSTS.storageRowRead);
+            if (capacity === 0) {
+              for (let c = 0; c < mask.length; c++)
+                if (mask[c])
+                  row[rel.offset + c] = colAtNow(node, i, c) ?? (yield* readLeafColumnSteps(node, i, c));
+              yield* fold(1n);
+              continue;
+            }
+            const x = colAtNow(node, i, cols[0]!) ?? (yield* readLeafColumnSteps(node, i, cols[0]!));
+            const y = cols.length === 2
+              ? colAtNow(node, i, cols[1]!) ?? (yield* readLeafColumnSteps(node, i, cols[1]!))
+              : null;
+            const a = x.kind === "int" ? x.int : null;
+            const b = y?.kind === "int" ? y.int : null;
+            let bucket = positions.get(a);
+            if (!bucket) positions.set(a, (bucket = new Map()));
+            const part = bucket.get(b);
+            if (part) part.weight++;
+            else {
+              const fresh = { a, b, weight: 1n };
+              bucket.set(b, fresh);
+              batch.push(fresh);
+              if (batch.length === capacity) yield* flush();
+            }
+          }
+        },
+      );
+      yield* flush();
+      meter.guard();
+    } finally {
+      charge.releaseAll();
+    }
+    for (const table of tables) table.close();
+    if (this.explainActualProfile !== null) {
+      for (let i = 0; i < plan.rels.length; i++) {
+        const ri = physicalRelOrdinal(plan, i);
+        this.recordExplainActual(selectActualRelNode(plan.rels[ri]!), relWork[ri]!);
+      }
+      through = saturatingEstimateAdd(through, relWork[driver]!);
+      for (const work of joinWork) {
+        through = saturatingEstimateAdd(through, work);
+        this.recordExplainActualParent("Hash Join", through);
+      }
+    }
+    const out = spool();
+    for (const keys of order) {
+      if (shouldCooperate()) yield COOPERATE;
+      const key = distinctRowKey(keys);
+      const accs = groups.liveGet<Acc[]>(key) ??
+        decodeBlockingAccs(groups.get(key)!, plan.aggSpecs, zone).accs;
+      const values = gs.slotSrc.map((src) => (src < 0 ? nullValue() : keys[src]!));
+      for (const acc of accs) values.push(finalizeAccMetered(acc, meter));
+      for (const positions of plan.groupingSpecs)
+        values.push(intValue(groupingValue(positions, gs.mask)));
+      out.push(values);
+    }
+    groups.close();
+    order.close();
+    return out;
+  }
+
   private *execBoundedBlockingLaneSteps(
     plan: SelectPlan,
     env: EvalEnv,
     meter: Meter,
     params: Value[],
+    allowGroupedJoin = true,
   ): Steps<Emitter> {
     if (
       plan.rels.length >= 3 &&
@@ -35142,6 +35388,8 @@ export class Engine {
     const n = plan.rels.length;
     // After a pushdown only the residual WHERE remains over joined rows (planner.md §3.2).
     const residual = postJoinFilter(plan);
+    const groupProbes = allowGroupedJoin && !plan.phys.joinPkOrdered ? this.groupProbes(plan) : null;
+    let attempt = groupProbes && meter.hasCeiling() ? meter.mark() : null;
     try {
       const relations: RowSpool[] = [];
       const relWork: bigint[] = [];
@@ -35150,6 +35398,7 @@ export class Engine {
           ? [physicalRelOrdinal(plan, 0), physicalRelOrdinal(plan, 1)]
           : plan.rels.map((_, i) => i);
       for (const ordinal of scanOrder) {
+        if (groupProbes && ordinal === physicalRelOrdinal(plan, 0)) continue;
         if (shouldCooperate()) yield COOPERATE;
         const rel = plan.rels[ordinal]!;
         const mask = plan.relMasks[ordinal]!;
@@ -35405,7 +35654,12 @@ export class Engine {
         return running;
       }.bind(this);
       let rows: RowSpool;
-      if (plan.phys.joinPkOrdered) {
+      if (groupProbes) {
+        rows = yield* this.groupedJoinSteps(
+          plan, groupProbes, env, meter, relations, relWork, spool, map, buildHashTable, probeHashTable,
+        );
+        attempt = null;
+      } else if (plan.phys.joinPkOrdered) {
         // Streaming top-N: every step but the last completes, then the final step streams its
         // filtered, projected rows into the output spool and stops once the LIMIT window fills.
         const running = yield* joinSteps(n - 2);
@@ -35482,6 +35736,7 @@ export class Engine {
           ? plan.phys.relationOrder
           : plan.rels.map((_, i) => i);
       for (const ordinal of ordinals) {
+        if (groupProbes) break;
         if (shouldCooperate()) yield COOPERATE;
         const node = selectActualRelNode(plan.rels[ordinal]!);
         if (selectActualRootNode(plan) !== node) this.recordExplainActual(node, relWork[ordinal]!);
@@ -35490,7 +35745,7 @@ export class Engine {
         (plan.rels.length === 2 ? plan.phys.hashJoin : plan.phys.joinSteps.at(-1)?.hashJoin) == null
           ? "Nested Loop"
           : "Hash Join";
-      if (plan.rels.length > 1 && selectActualRootNode(plan) !== joinNode)
+      if (!groupProbes && plan.rels.length > 1 && selectActualRootNode(plan) !== joinNode)
         this.recordExplainActualParent(
           joinNode,
           plan.phys.joinPkOrdered
@@ -35499,8 +35754,8 @@ export class Engine {
         );
       if (plan.phys.joinPkOrdered && residual !== null && selectActualRootNode(plan) !== "Filter")
         this.recordExplainActualParent("Filter", meter.accrued - profileStart - outputWork);
-      if (!plan.phys.joinPkOrdered) {
-        // The WHERE pass always copies its survivors into a fresh spool (every row without a WHERE).
+      if (!groupProbes && !plan.phys.joinPkOrdered &&
+          (residual !== null || meter.queryMemoryActive() || hasCancellation())) {
         const filtered = spool();
         for (const row of rows) {
           if (shouldCooperate()) yield COOPERATE;
@@ -35536,7 +35791,7 @@ export class Engine {
         return out;
       }.bind(this);
       if (plan.hasWindow && !plan.isAgg) rows = yield* applyWindow(rows);
-      if (plan.isAgg) {
+      if (plan.isAgg && !groupProbes) {
         if (plan.groupExprs.length > 0) {
           const extended = spool();
           for (const original of rows) {
@@ -35708,6 +35963,8 @@ export class Engine {
         }
         rows.close();
         rows = grouped;
+      }
+      if (plan.isAgg) {
         if (plan.having !== null) {
           const filtered = spool();
           for (const row of rows) {
@@ -35818,6 +36075,12 @@ export class Engine {
         sortedIdentity: plan.distinct || plan.phys.joinPkOrdered,
         sortedFinal: plan.phys.joinPkOrdered,
       };
+    } catch (e) {
+      // A ceiling crossing replays the ordinary schedule for the precise abort.
+      if (!attempt || !(e instanceof EngineError) || e.state === "query_canceled") throw e;
+      for (const resource of resources.splice(0)) resource.close();
+      meter.rewind(attempt);
+      return yield* this.execBoundedBlockingLaneSteps(plan, env, meter, params, false);
     } finally {
       if (!transferred)
         for (const resource of resources) {
@@ -52649,6 +52912,24 @@ function combinePhysicalRelationRows(
   return result;
 }
 
+// Only pure expressions can be replayed after a cost guard fails.
+function joinFoldOperand(e: RExpr): boolean {
+  switch (e.kind) {
+    case "column":
+    case "constInt":
+    case "constNull":
+      return true;
+    case "compare":
+      return joinFoldOperand(e.lhs) && joinFoldOperand(e.rhs);
+    case "case":
+      return e.arms.every((arm) => joinFoldOperand(arm.cond) && joinFoldOperand(arm.result)) &&
+        joinFoldOperand(e.els);
+    default:
+      return false;
+  }
+}
+
+type GroupProbe = { inner: number; on: RExpr; hash: HashJoinPlan };
 export type HashJoinPlan = { keys: HashJoinKey[] };
 export type HashJoinKey = { left: number; right: number; type: Type };
 export type PhysicalJoinStep = { onIndices: number[]; hashJoin: HashJoinPlan | null };

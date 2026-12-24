@@ -2515,6 +2515,30 @@ func (db *engine) estimatePredicateSelectivityWithStatistics(sp *selectPlan, exp
 	}
 }
 
+// Do not multiply in a name (or any other dependent attribute) once
+// its relation's complete primary key is already grouped.
+func (db *engine) independentGroupKeys(sp *selectPlan) []int {
+	keys := sp.groupKeys
+	if len(sp.rels) < 2 || len(sp.groupSets) != 1 || slices.ContainsFunc(sp.joins, func(j planJoin) bool { return j.kind != joinInner }) {
+		return keys
+	}
+	for _, r := range sp.rels {
+		if r.srf != nil || r.derived != nil || r.cte != nil {
+			continue
+		}
+		scope, ok := db.planRelScope(r)
+		if !ok {
+			continue
+		}
+		pk := scope.table.PKIndices()
+		if len(pk) == 0 || slices.ContainsFunc(pk, func(c int) bool { return !slices.Contains(keys, c+r.offset) }) {
+			continue
+		}
+		keys = slices.DeleteFunc(slices.Clone(keys), func(k int) bool { return k >= r.offset && k < r.offset+r.colCount && !slices.Contains(pk, k-r.offset) })
+	}
+	return keys
+}
+
 func (db *engine) estimateSimpleDistinctRows(sp *selectPlan, globals []int, inputRows int64) (int64, bool) {
 	if len(globals) == 0 {
 		return 0, false
@@ -3236,10 +3260,11 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		rows := int64(1)
 		if len(sp.groupKeys) > 0 {
 			rows = inputRows
-			if estimated, ok := db.estimateSimpleDistinctRows(sp, sp.groupKeys, inputRows); ok {
+			keys := db.independentGroupKeys(sp)
+			if estimated, ok := db.estimateSimpleDistinctRows(sp, keys, inputRows); ok {
 				rows = estimated
 			} else {
-				maxGroups := satEstimatePow(defaultDistinctValues, len(sp.groupKeys))
+				maxGroups := satEstimatePow(defaultDistinctValues, len(keys))
 				if rows > maxGroups {
 					rows = maxGroups
 				}

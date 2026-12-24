@@ -3082,7 +3082,7 @@ def gen_hash_join(seed)
   multi = inner.select { |_aid, _bid, ax, bx| ax == bx }
   flat = ->(rows) { rows.flat_map { |aid, bid, _ax, _bx| [aid.to_s, sqlv.call(bid)] } }
 
-  out = header(seed, HASH_JOIN_REQ + %w[maintenance.analyze expr.like types.text resource.query_memory resource.cost_limit query.order_by_topk query.limit query.offset expr.nullif expr.decimal_arithmetic query.cte query.table_alias query.column_alias types.boolean_storable types.decimal types.decimal_signed_scale], "deterministic in-memory hash join")
+  out = header(seed, HASH_JOIN_REQ + %w[query.group_by maintenance.analyze expr.like types.text resource.query_memory resource.cost_limit query.order_by_topk query.limit query.offset expr.nullif expr.decimal_arithmetic query.cte query.table_alias query.column_alias types.boolean_storable types.decimal types.decimal_signed_scale], "deterministic in-memory hash join")
   stmt(out, "CREATE TABLE a (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "INSERT INTO a VALUES #{av.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
@@ -3098,6 +3098,17 @@ def gen_hash_join(seed)
   ["z.id", "(z.id+0)"].each do |key|
     q(out, "I", "SELECT count(*) FROM trips t JOIN zones z ON t.z=#{key} WHERE z.label LIKE 'Zone %'",
       [(n - (n + 1) / 4).to_s])
+  end
+
+  # Compare repeated PK probes, an expression-key join, and the counts
+  # derived independently from the generated driver. Zone 3 has no match.
+  stmt(out, "INSERT INTO zones SELECT g,'unused' FROM generate_series(10,40) g")
+  stmt(out, "ANALYZE zones")
+  counts = (0..2).flat_map { |z| [z.to_s, ((n + (4 - z) % 4) / 4).to_s] }
+  ["t.z", "(t.z+0)"].each do |key|
+    q(out, "II", "SELECT z.id,count(*) FROM trips t JOIN zones z ON z.id=#{key} GROUP BY z.id ORDER BY z.id", counts)
+    q(out, "II", "SELECT z.id,sum(CASE WHEN t.z=1 THEN 1 ELSE 0 END) FROM trips t JOIN zones z ON z.id=#{key} GROUP BY z.id ORDER BY z.id",
+      ["0", "0", "1", counts[3], "2", "0"])
   end
 
   out << "# INNER: hash equality versus expression-key nested loop"

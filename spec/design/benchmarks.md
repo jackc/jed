@@ -3606,6 +3606,11 @@ one-leaf full scan, 20–36% slower in every core (p50 Go 1.25 → 1.60 µs, Rus
 2.64–2.76 ms, Rust 3.08 → 2.47–2.57 ms, TS 13.2–14.0 → 9.3–9.5 ms). The subsequent repeated-probe estimate
 ([estimator.md §10](estimator.md)) targets this join without changing single-probe pricing.
 
+`join_grouped_pk_counts` uses the same 5,000 keys and counts matches by
+dimension primary key. The taxi destination and borough reports exercise
+one and two probes respectively. The taxi payments report streams two
+conditional sums in input order. All three retain the original SQL.
+
 Three alternating rounds of base (master `d2103ab51`) and the branch (base, after, base, after, base,
 after), each core's own jed harness, load average about 1–1.7. The base ran the two optimized lanes
 at 20 iterations rather than 2,000, so their checksums differ by iteration count only; rows per

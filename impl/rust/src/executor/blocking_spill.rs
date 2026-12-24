@@ -1,4 +1,5 @@
 //! Phase-preserving blocking execution over repeatable, bounded scratch spools.
+mod grouped_join;
 use super::*;
 use crate::spill_buffer::{HashRows, RowSpool, StateMap};
 
@@ -255,18 +256,12 @@ impl Engine {
         meter.cost_first(result)
     }
 
-    fn exec_blocking_spill_lane(
+    fn blocking_group_input(
         &self,
         plan: &SelectPlan,
         env: &EvalEnv,
         meter: &mut Meter,
-    ) -> Result<Emitter> {
-        if let Some(em) = outline(|| pipeline::resident::attempt(plan, env, meter))? {
-            return Ok(em);
-        }
-        if plan.phys.join_pk_ordered {
-            return self.exec_blocking_topn(plan, env, meter);
-        }
+    ) -> Result<RowSpool> {
         use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
         let root = select_actual_root_node(plan);
         let mut inputs = Vec::new();
@@ -330,19 +325,21 @@ impl Engine {
         }
         // After a pushdown only the residual remains (planner.md §3.2).
         let filter = plan.post_join_filter();
-        let mut filtered = self.blocking_spool();
-        let mut scan = rows.into_reader()?;
-        while let Some(row) = scan.next()? {
-            meter.poll()?;
-            if match &filter {
-                Some(f) => f.eval_filter(&row, env, meter)?,
-                None => true,
-            } {
-                filtered.push(row)?;
+        if filter.is_some() || meter.query_memory_active() || meter.has_cancellation() {
+            let mut filtered = self.blocking_spool();
+            let mut scan = rows.into_reader()?;
+            while let Some(row) = scan.next()? {
+                meter.poll()?;
+                if match &filter {
+                    Some(f) => f.eval_filter(&row, env, meter)?,
+                    None => true,
+                } {
+                    filtered.push(row)?;
+                }
             }
+            drop(scan);
+            rows = filtered;
         }
-        drop(scan);
-        rows = filtered;
         if filter.is_some()
             && root != "Filter"
             && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
@@ -354,6 +351,30 @@ impl Engine {
         }
         if plan.is_agg {
             rows = self.blocking_aggregate(plan, rows, env, meter)?;
+        }
+        Ok(rows)
+    }
+
+    fn exec_blocking_spill_lane(
+        &self,
+        plan: &SelectPlan,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Emitter> {
+        if let Some(em) = outline(|| pipeline::resident::attempt(plan, env, meter))? {
+            return Ok(em);
+        }
+        if plan.phys.join_pk_ordered {
+            return self.exec_blocking_topn(plan, env, meter);
+        }
+        use super::explain_exec::select_actual_root_node;
+        let root = select_actual_root_node(plan);
+        let mut rows = if let Some(rows) = self.try_grouped_join(plan, env, meter)? {
+            rows
+        } else {
+            self.blocking_group_input(plan, env, meter)?
+        };
+        if plan.is_agg {
             if plan.having.is_some() {
                 rows = self.blocking_having(plan, rows, env, meter)?;
             }

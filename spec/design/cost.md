@@ -2578,6 +2578,19 @@ subquery still present at execution. An uncorrelated scalar or
 sees only the constant. A statement outside the
 allowlist keeps the row path wherever its lane run would be an attempt.
 
+The [streaming grouped hash join](memory.md#streaming-grouped-hash-joins)
+uses the same attempt protocol with either or both ceilings set. Only the
+input through group finalization participates. Charge probes, comparisons,
+group keys and aggregate accumulations by their logical multiplicity.
+Check the guard between partials and before handing off groups. On a ceiling
+crossing or fold error under a ceiling, discard the bounded state and replay
+the ordinary schedule to determine the exact abort. HAVING, windows, sorting
+and projection run once after acceptance.
+
+For ANALYZE, record each scan in physical order. Each join checkpoint includes
+all scans and the builds and weighted probe work through that step, excluding
+grouping.
+
 The remaining preconditions: the lane's shape rules hold ([memory.md](memory.md) §5.4), and the
 guard passes when the attempt starts.
 
