@@ -436,6 +436,7 @@ import {
   GIN_MAX_TERM_BYTES,
   KEY_ORDER_ASC,
   type KeyOrder,
+  decodeIntAt,
   keyOrderIsDefault,
   keyOrderIsNullTag,
   keyOrderNullTag,
@@ -33515,6 +33516,51 @@ export class Engine {
     }
     const relBound = plan.phys.relINLBounds[ri] ?? plan.phys.relBounds[ri]!;
     if (relBound !== null && relBound.kind === "index") {
+      // Consume borrowed keys and admit rows during the index walk.
+      const ib = relBound.index;
+      if (
+        plan.rels.length === 1 &&
+        !inl &&
+        !pushedFilter(plan, ri).local &&
+        ib.endpoint === undefined
+      ) {
+        const built = buildIndexBound(ib, params, outer, left);
+        if (!built) return [];
+        const index = snap.indexStore(ib.nameKey);
+        const touched = plan.relMasks[ri]!;
+        const cover = integerCover(snap.table(rel.tableName)!, ib.nameKey, touched);
+        const height = store.height();
+        const result: Row[] = [];
+        meter.charge(BigInt(index.overlapNodeCount(built.bound)) * COSTS.pageRead);
+        yield* index.scanRangeSteps(built.bound, function* (key): Steps<boolean> {
+          if (shouldCooperate()) yield COOPERATE;
+          meter.guard();
+          let row: Row;
+          let pages = height;
+          let slabs = 0;
+          if (cover) row = decodeCoveredRow(key, cover, touched.length);
+          else {
+            const rowKey = indexEntryRowKey(key, built.prefixLen, ib.suffix);
+            if (!rowKey) throw engineError("data_corrupted", "invalid index entry");
+            const u = yield* store.getWithUnitsSteps(rowKey, touched);
+            if (u.row === undefined)
+              throw engineError("data_corrupted", "an index entry references a stored row");
+            row = yield* store.resolveColumnsBufferingSteps(u.row, touched, buffer);
+            pages = u.pages;
+            slabs = u.slabs;
+          }
+          meter.charge(
+            COSTS.pageRead * BigInt(pages) +
+              COSTS.valueDecompress * BigInt(slabs) +
+              COSTS.indexFetch +
+              COSTS.storageRowRead,
+          );
+          meter.admitRowMasked(row, mask);
+          result.push(row);
+          return true;
+        });
+        return result;
+      }
       const r = yield* this.indexBoundRowsSteps(
         snap,
         rel.tableName,
@@ -36499,6 +36545,38 @@ export class Engine {
     // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
     // over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
     const fast = !whereContradiction(plan);
+    const sb = plan.phys.relBounds[0];
+    if (
+      fast &&
+      sb?.kind === "index" &&
+      sb.index.countOnly &&
+      exactEndpoints(sb.index, params, env.outer)
+    ) {
+      const rel = plan.rels[0]!;
+      const built = buildIndexBound(sb.index, params, env.outer, []);
+      let count = 0n;
+      const accumulate = COSTS.aggregateAccumulate * BigInt(plan.aggSpecs.length);
+      if (built) {
+        const store = this.relationSnap(rel.db, rel.tableName).indexStore(sb.index.nameKey);
+        const { nodes } = yield* store.foldLeavesMaskedSteps(
+          built.bound,
+          function* (_, first, last) {
+            if (shouldCooperate()) yield COOPERATE;
+            meter.guard();
+            const n = BigInt(last - first + 1);
+            count += n;
+            meter.charge(n * (COSTS.storageRowRead + accumulate));
+          },
+        );
+        meter.charge(BigInt(nodes) * COSTS.pageRead);
+      }
+      const scanCost = meter.accrued - count * accumulate;
+      this.recordExplainActual(selectActualRelNode(rel), scanCost);
+      this.recordExplainActualParent("Filter", scanCost);
+      const row = plan.aggSpecs.map(() => intValue(count));
+      meter.admitRow(row);
+      return yield* this.orderAggregateRowsSteps(plan, [row], env, meter);
+    }
     if (fast && plan.hasWindow && plan.rels.length === 1 && plan.rels[0]!.cte !== undefined &&
         this.explainActualProfile === null && !plan.projections.some(exprCallsHostFunction)) {
       const data = env.ctes.buffers[plan.rels[0]!.cte]!;
@@ -38931,6 +39009,7 @@ export function indexEntryRowKey(
 // admitted entry's row-key suffix is recovered past P. An empty eqCols with no range is a FULL
 // partial-index scan (indexes.md §9.2).
 export type IndexBound = {
+  countOnly?: boolean;
   // Physical direction for a single MIN/MAX probe, true for reverse.
   endpoint?: boolean;
   nameKey: string;
@@ -38938,6 +39017,97 @@ export type IndexBound = {
   range: IndexRange | null;
   suffix: KeySlot[];
 };
+
+// Rebuild from WHERE. A conjunct can supply at most one term on
+// distinct plain columns, so a matching count excludes any residual.
+export function exactCountBound(
+  plan: SelectPlan,
+  rel: ScopeRel,
+  name: string,
+  snap: Snapshot,
+  engine: Engine,
+): IndexBound | null {
+  if (
+    !plan.isAgg ||
+    plan.hasWindow ||
+    plan.distinct ||
+    plan.distinctOn ||
+    plan.groupKeys.length ||
+    plan.groupSets.length !== 1 ||
+    plan.groupingSpecs.length ||
+    !plan.aggSpecs.length ||
+    plan.aggSpecs.some((a) => a.plan !== "countStar" || a.distinct || a.filter || a.order) ||
+    !plan.filter
+  )
+    return null;
+  const idx = rel.table.indexes.find((i) => i.name === name && i.predicate === undefined);
+  if (!idx) return null;
+  const cols = indexColumnOrdinals(idx);
+  if (!cols) return null;
+  const b = buildIndexAccessPredicate(plan.filter, rel, idx, null, snap, engine);
+  if (!b) return null;
+  const seen = new Set<number>();
+  for (const c of cols.slice(0, b.eqCols.length + (b.range ? 1 : 0))) {
+    const ty = typeAsScalar(rel.table.columns[c]!.type);
+    if (seen.has(c) || ty === undefined || !isInteger(ty)) return null;
+    seen.add(c);
+  }
+  const terms = b.eqCols.reduce((n, eq) => n + eq.srcs.length, b.range?.terms.length ?? 0);
+  if (terms !== flattenConjuncts(plan.filter).length) return null;
+  b.countOnly = true;
+  return b;
+}
+
+function exactEndpoints(b: IndexBound, params: Value[], outer: Row[]): boolean {
+  const r = b.range;
+  return (
+    !r ||
+    r.terms.every(
+      (t) =>
+        probeBoundKey(r.colType, null, t.op, t.src, params, outer, null, []).kind !== "outOfRange",
+    )
+  );
+}
+
+type IntegerPart = { col: number; ty: ScalarType; order: KeyOrder | null };
+
+function integerCover(table: Table, name: string, mask: boolean[]): IntegerPart[] | null {
+  if (mask.length !== table.columns.length || !table.pk.length) return null;
+  const idx = table.indexes.find((i) => i.name === name);
+  if (!idx) return null;
+  const cols = indexColumnOrdinals(idx);
+  if (!cols) return null;
+  const covered = new Set<number>();
+  const parts: IntegerPart[] = [];
+  for (const col of [...cols, ...table.pk]) {
+    const ty = typeAsScalar(table.columns[col]!.type);
+    if (ty === undefined || !isInteger(ty)) return null;
+    const order = parts.length < cols.length ? indexKeyOrder(idx, parts.length) : null;
+    parts.push({ col, ty, order });
+    covered.add(col);
+  }
+  return mask.every((want, i) => !want || covered.has(i)) ? parts : null;
+}
+
+function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], width: number): Row {
+  const row = new Array<Value>(width).fill(nullValue());
+  let at = 0;
+  for (const { col, ty, order } of parts) {
+    if (order) {
+      const tag = key[at++];
+      if (tag === keyOrderNullTag(order)) continue;
+      if (tag !== keyOrderPresentTag(order))
+        throw engineError("data_corrupted", "invalid covering index entry");
+    }
+    const w = widthBytes(ty);
+    if (at + w > key.length) throw engineError("data_corrupted", "invalid covering index entry");
+    const n = decodeIntAt(ty, key, at);
+    row[col] = intValue(order?.desc ? ~n : n);
+    at += w;
+  }
+  if (at !== key.length) throw engineError("data_corrupted", "invalid covering index entry");
+  return row;
+}
 
 // No residual may reject the winning index entry (indexes.md §11).
 export function extremumBound(
@@ -42260,6 +42430,10 @@ export function estimateScanCandidates(
       pointProbes: pkPointProbes(candidate, tableHeight),
       producesRows,
     });
+    if (candidate.bound?.kind === "index" && candidate.bound.index.countOnly) {
+      estimate.units[UNIT_PAGE_READ] = accessPages;
+      estimate.units[UNIT_INDEX_FETCH] = 0n;
+    }
     estimate.empty = candidateProvablyEmpty(candidate, rel);
     return estimate;
   });

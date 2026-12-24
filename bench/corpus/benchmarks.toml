@@ -14392,3 +14392,48 @@ warmup = 10
 iterations = 1000
 seed = 4817
 expect_rows_per_iter = 1
+
+# Compare an exact secondary count, a covered projection and a non-covered
+# range (index_range) on the same million orders and customer distribution.
+[[bench]]
+name = "secondary_count_range"
+description = "Count orders in a selective half-open customer range"
+dataset = "large"
+kind = "query"
+sql = "SELECT count(*) FROM orders WHERE customer_id >= $1 AND customer_id < $2"
+warmup = 10
+iterations = 10000
+seed = 4241
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 99900
+
+[[bench.param]]
+gen = "int_window"
+base = 0
+off_min = 32
+off_max = 96
+
+[[bench]]
+name = "secondary_covered_range"
+description = "Project the customer index column and order primary key, sorted by order id"
+dataset = "large"
+kind = "query"
+sql = "SELECT id, customer_id FROM orders WHERE customer_id BETWEEN $1 AND $2 ORDER BY id"
+warmup = 10
+iterations = 740
+seed = 4241
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 99900
+
+[[bench.param]]
+gen = "int_window"
+base = 0
+off_min = 32
+off_max = 96

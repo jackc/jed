@@ -566,6 +566,7 @@ type indexEqCol struct {
 // each skipped by its self-delimiting encoding so an admitted entry's row-key suffix is recovered
 // past P. An empty eqCols with no range is a FULL partial-index scan (indexes.md §9.2).
 type indexBoundPlan struct {
+	countOnly bool   // exact interval for a global count(*) (indexes.md §5.1)
 	endpoint  *bool  // physical direction for a single MIN/MAX probe, true for reverse
 	nameKey   string // the index store's key — the exact index name
 	eqCols    []indexEqCol

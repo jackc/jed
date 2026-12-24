@@ -4490,3 +4490,10 @@ Cache inputs outside Git. Record source and normalized hashes, generator
 settings, SQL, sample schedule and revision with each run. Reject comparisons
 with different workloads. A leading equals sign distinguishes present text
 from NULL in normalized CSV. Each loader verifies the row count and digest.
+
+### Secondary-index reads
+
+Compare `secondary_count_range`, `secondary_covered_range` and `index_range`
+with `--limited` to separate counting leaf entries, reconstructing indexed
+values and fetching the order amount from the table. The three cases use the
+same customer distribution and parameter seed.

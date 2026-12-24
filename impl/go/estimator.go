@@ -1870,6 +1870,10 @@ func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRe
 			filterNodes: filterNodes, accessWork: accessWork, pointProbes: pkPointProbes(candidate, tableHeight),
 			producesRows: producesRows,
 		})
+		if candidate.bound != nil && candidate.bound.index != nil && candidate.bound.index.countOnly {
+			estimate.units[estimatorUnitPageRead] = accessPages
+			estimate.units[estimatorUnitIndexFetch] = 0
+		}
 		estimate.empty = candidateProvablyEmpty(candidate, rel)
 		out = append(out, estimate)
 	}

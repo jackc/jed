@@ -9,7 +9,7 @@
 # normally. A checkpoint that finds no remaining budget aborts. A completed
 # scan needs no artificial checkpoint. An aborted DELETE /
 # UPDATE rolls back its (autocommit) transaction and leaves the table untouched.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.comparison_order, expr.arithmetic, types.i32, query.point_lookup, resource.cost_metering, resource.cost_limit
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.comparison_order, expr.arithmetic, types.i32, query.point_lookup, resource.cost_metering, resource.cost_limit, ddl.secondary_index, dml.insert_select, query.set_returning, query.aggregates, types.i64
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32)
@@ -162,3 +162,18 @@ SELECT v FROM t
 30
 40
 50
+
+# Count index entries across many leaves. Stop at a leaf checkpoint under a
+# small ceiling even though no table rows or aggregate input buffer are needed.
+statement ok
+CREATE TABLE indexed_counts (id bigint PRIMARY KEY, k bigint)
+
+statement ok
+INSERT INTO indexed_counts SELECT g, 1 FROM generate_series(1, 5000) AS g
+
+statement ok
+CREATE INDEX counts_k ON indexed_counts (k)
+
+# max_cost: 100
+statement error 54P01
+SELECT count(*) FROM indexed_counts WHERE k = 1

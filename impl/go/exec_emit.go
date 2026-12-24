@@ -526,6 +526,11 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
 	// over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
 	fast := !plan.whereContradiction()
+	if fast && len(plan.phys.relBounds) == 1 {
+		if b := plan.phys.relBounds[0]; b != nil && b.index != nil && b.index.countOnly && exactEndpoints(b.index, env) {
+			return db.execIndexCount(plan, b.index, env, meter)
+		}
+	}
 	if pipe, err := db.openPipeline(plan, env, meter); err != nil || pipe != nil {
 		if err != nil {
 			return emitter{}, err

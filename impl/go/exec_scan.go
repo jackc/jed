@@ -2608,6 +2608,9 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 	var nodeCount, slabs, fetches int
 	if sb != nil && sb.index != nil {
 		var err error
+		if _, pushed := plan.pushedFilter(ri); len(plan.rels) == 1 && !inl && pushed == nil && sb.index.endpoint == nil {
+			return db.gatherIndexRows(rel, sb.index, env, meter, plan.relMasks[ri], mask, buffer)
+		}
 		if rows, nodeCount, slabs, fetches, err = db.indexBoundRows(rel.db, rel.tableName, sb.index, params, outer, plan.relMasks[ri], left); err != nil {
 			return nil, err
 		}

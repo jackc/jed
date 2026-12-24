@@ -68,13 +68,13 @@ ANALYZE tc
 statement ok
 ANALYZE mv
 
-# cost: 542
+# cost: 32
 query I nosort
 SELECT count(*) FROM tc WHERE g = 7
 ----
 15
 
-# cost: 542
+# cost: 32
 query I nosort
 SELECT count(*) FROM mv WHERE g = 7
 ----

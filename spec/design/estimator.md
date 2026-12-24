@@ -492,6 +492,11 @@ weight; the owning base unit still counts the operation. Runtime metering remain
   `index_fetch` per fetched row ([cost.md](cost.md) §3 "`index_fetch`"). The fetch count follows the
   candidate's fetched rows: its scan rows, capped by a streaming `OFFSET + LIMIT` prefix exactly as
   its `storage_row_read` is; an order-only B-tree walk fetches one row per row it reads.
+- An exact secondary-index count ([indexes.md §5.1](indexes.md)) fetches no
+  table rows. Keep its estimated index pages and row count, and remove the
+  table-height and `index_fetch` terms when comparing complete pipelines.
+  The logical Filter estimate stays conservative. A widened endpoint still
+  requires a residual check at execution.
 - A PK candidate estimates one `index_fetch` per point descent it will make ([cost.md](cost.md) §3
   "`index_fetch`"), with no extra `page_read` (the descent's pages are its bound's pages). A table
   whose tree is one leaf (`table_height` below 2) estimates none, as it charges none. Otherwise: `1`

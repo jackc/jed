@@ -606,6 +606,7 @@ pub(crate) fn index_entry_row_key<'a>(
 /// `eq_cols` with no `range` is a FULL partial-index scan (indexes.md §9.2).
 #[derive(Clone)]
 pub(crate) struct IndexBound {
+    pub(crate) count_only: bool,
     /// Physical direction for a single MIN/MAX probe, true for reverse.
     pub(crate) endpoint: Option<bool>,
     /// The index store's key — the exact index name.
@@ -622,6 +623,111 @@ pub(crate) enum BoundKey {
     /// An integer value outside the PK type's range — no key can equal it, so drop this half-bound.
     OutOfRange,
     Key(Vec<u8>),
+}
+
+// Rebuild from WHERE. Distinct plain keys ensure no conjunct can be
+// counted twice, so equality of the term counts excludes any residual.
+pub(crate) fn exact_count_bound(
+    plan: &SelectPlan,
+    rel: &ScopeRel,
+    name: &str,
+    catalog: &Engine,
+) -> Option<IndexBound> {
+    if !plan.is_agg
+        || plan.has_window
+        || plan.distinct
+        || plan.distinct_on != 0
+        || !plan.group_keys.is_empty()
+        || plan.group_sets.len() != 1
+        || !plan.grouping_specs.is_empty()
+        || plan.agg_specs.is_empty()
+        || plan.agg_specs.iter().any(|a| {
+            a.plan != AggPlan::CountStar || a.distinct || a.filter.is_some() || a.order.is_some()
+        })
+    {
+        return None;
+    }
+    let filter = plan.filter.get()?;
+    let index = rel
+        .table
+        .indexes
+        .iter()
+        .find(|idx| idx.name.as_str() == name && idx.predicate.is_none())?;
+    let cols = index.column_ordinals()?;
+    let mut bound = build_index_access_predicate(filter, rel, index, None, catalog)?;
+    let n = bound.eq_cols.len() + usize::from(bound.range.is_some());
+    let mut seen = std::collections::HashSet::new();
+    for &c in &cols[..n] {
+        if !seen.insert(c) || !matches!(rel.table.columns[c].ty, Type::Scalar(t) if t.is_integer())
+        {
+            return None;
+        }
+    }
+    let terms = bound.eq_cols.iter().map(|e| e.srcs.len()).sum::<usize>()
+        + bound.range.as_ref().map_or(0, |r| r.terms.len());
+    if terms != flatten_conjuncts(filter).len() {
+        return None;
+    }
+    bound.count_only = true;
+    Some(bound)
+}
+
+pub(crate) fn exact_endpoints(b: &IndexBound, params: &[Value], outer: &[&[Value]]) -> bool {
+    b.range.as_ref().is_none_or(|r| {
+        r.terms.iter().all(|t| {
+            !matches!(
+                term_probe_key(r.col_type, None, t.op, &t.src, params, outer, None, &[]).0,
+                BoundKey::OutOfRange
+            )
+        })
+    })
+}
+
+pub(crate) struct IntegerCover(Vec<(usize, ScalarType, Option<KeyOrder>)>);
+impl IntegerCover {
+    pub(crate) fn new(table: &Table, name: &str, mask: &[bool]) -> Option<Self> {
+        if mask.len() != table.columns.len() || table.pk.is_empty() {
+            return None;
+        }
+        let index = table.indexes.iter().find(|i| i.name.as_str() == name)?;
+        let cols = index.column_ordinals()?;
+        let mut covered = vec![false; mask.len()];
+        let mut parts = Vec::new();
+        for (i, &c) in cols.iter().chain(&table.pk).enumerate() {
+            let Type::Scalar(ty) = table.columns[c].ty else {
+                return None;
+            };
+            if !ty.is_integer() {
+                return None;
+            }
+            covered[c] = true;
+            parts.push((c, ty, (i < cols.len()).then(|| index.key_order(i))));
+        }
+        mask.iter()
+            .zip(covered)
+            .all(|(&want, have)| !want || have)
+            .then_some(Self(parts))
+    }
+    pub(crate) fn decode(&self, mut key: &[u8], width: usize) -> Option<Row> {
+        let mut row = vec![Value::Null; width];
+        for &(col, ty, order) in &self.0 {
+            if let Some(order) = order {
+                let (tag, rest) = key.split_first()?;
+                key = rest;
+                if *tag == order.null_tag() {
+                    continue;
+                }
+                if *tag != order.present_tag() {
+                    return None;
+                }
+            }
+            let (body, rest) = key.split_at_checked(ty.width_bytes())?;
+            key = rest;
+            let n = crate::encoding::decode_int(ty, body);
+            row[col] = Value::Int(if order.is_some_and(|o| o.desc) { !n } else { n });
+        }
+        key.is_empty().then_some(row)
+    }
 }
 
 /// The single equality must be the entire predicate. A residual could
@@ -673,7 +779,7 @@ pub(crate) fn extremum_bound(
                 eq_cols: vec![],
                 range: None,
                 suffix: vec![KeySlot::for_scalar(*ty, false)?.with_order(order)],
-                endpoint: None,
+                count_only:false, endpoint: None,
             },
             (Some(f), [first, _]) if matches!(&rel.table.columns[*first].ty, Type::Scalar(t) if t.is_integer()) => {
                 let b = build_index_access_predicate(f, rel, idx, None, catalog)?;
@@ -792,6 +898,7 @@ pub(crate) fn build_index_access_predicate(
     }
     let suffix = index_suffix_slots(rel, &rindex, eq_cols.len(), catalog)?;
     Some(IndexBound {
+        count_only: false,
         endpoint: None,
         name_key: idx.name.to_string(),
         eq_cols,
@@ -853,6 +960,7 @@ pub(crate) fn build_partial_index_full_scan(
     }
     let suffix = index_suffix_slots(rel, &rindex, 0, catalog)?;
     Some(IndexBound {
+        count_only: false,
         endpoint: None,
         name_key: idx.name.to_string(),
         eq_cols: Vec::new(),
@@ -3532,6 +3640,10 @@ pub(crate) fn estimate_selected_scan(
     if let Some(ScanBound::PkSet(ks)) = bound {
         let _ = readable_key_set_intervals(ks);
     }
+    if matches!(bound, Some(ScanBound::Index(b)) if b.count_only) {
+        candidate.units[crate::estimator_constants::UNIT_PAGE_READ] = access_pages;
+        candidate.units[crate::estimator_constants::UNIT_INDEX_FETCH] = 0;
+    }
     candidate.units[crate::estimator_constants::UNIT_OPERATOR_EVAL] = 0;
     candidate.units[crate::estimator_constants::UNIT_ROW_PRODUCED] = 0;
     PlanEstimate {
@@ -4549,6 +4661,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                 ScanCandidateKind::Btree,
                 name_key.clone(),
                 ScanBound::Index(IndexBound {
+                    count_only: false,
                     endpoint: None,
                     name_key,
                     eq_cols: vec![IndexEqCol {

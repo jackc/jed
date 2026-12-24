@@ -38,6 +38,7 @@ import {
   needsEagerScan,
   orderSatisfiedByIndex,
   orderSatisfiedByIndexes,
+  exactCountBound,
   extremumBound,
   orderSatisfiedByPK,
   partialIndexImplied,
@@ -440,9 +441,13 @@ function ruleCostedSingleRelationPipeline(
       candidate.scanOrder.kind === "indexKey"
         ? (orderByName.get(candidate.scanOrder.indexName) ?? null)
         : null;
+    const count =
+      candidate.bound?.kind === "index" && !isAttachmentScope(rel.db)
+        ? exactCountBound(plan, rel, candidate.bound.index.nameKey, snap, eng)
+        : null;
     return {
       identity: candidate.identity,
-      bound: candidate.bound,
+      bound: count ? { kind: "index", index: count } : candidate.bound,
       empty: candidateProvablyEmpty(candidate, rel),
       pkOrdered: storageOrder && pkDir !== null,
       pkReverse: storageOrder && (pkDir?.reverse ?? false),

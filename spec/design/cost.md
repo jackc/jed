@@ -738,6 +738,20 @@ their own candidates. Gated by the
 cross-core in `spec/conformance/suites/query/index_scan.test` (and `index_range.test` /
 `index_prefix.test`).
 
+For an exact index-only count ([indexes.md §5.1](indexes.md)), omit the
+table descent and `index_fetch` from the scan and its estimate. Charge the
+overlapping index pages, one `storage_row_read` per entry and one
+`aggregate_accumulate` per entry for each count occurrence. The bound
+proves the filter, so there is no per-entry predicate evaluation. Check
+cost and cancellation before each nonempty leaf window. A window can
+finish before an overage is observed. Never replay it.
+
+A single-table eager gather with no pushed predicate or extremum probe
+charges the index page block, then admits and charges each row as it
+walks the index. It can stop on a limit without buffering the rest of
+the range. Reconstructing a covered row retains the logical point cost
+(table height, no overflow units).
+
 The index-bounded scan accrues, in place of the full-scan block:
 
 - **`page_read` × the index-tree nodes** overlapping the access-predicate range (the same

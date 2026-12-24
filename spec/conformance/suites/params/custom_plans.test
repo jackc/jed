@@ -98,13 +98,13 @@ SELECT id FROM items WHERE cat = 70
 70
 
 # params: 1
-# cost: 2906
+# cost: 1802
 query I nosort
 SELECT count(*) FROM items WHERE cat = $1
 ----
 900
 
-# cost: 2906
+# cost: 1802
 query I nosort
 SELECT count(*) FROM items WHERE cat = 1
 ----

@@ -2566,6 +2566,54 @@ impl Engine {
                     }
                     None => (Vec::new(), (0, 0, 0)),
                 },
+                // Borrow entry keys during the walk and admit each row directly
+                // into the relation buffer, without an intermediate key vector.
+                Some(ScanBound::Index(ib))
+                    if plan.rels.len() == 1
+                        && !inl
+                        && plan.pushed_local_filter(ri).is_none()
+                        && ib.endpoint.is_none() =>
+                {
+                    let mut rows = Vec::new();
+                    if let Some((bound, prefix)) = build_index_bound(ib, params, outer, left) {
+                        let index = snap.index_store(&ib.name_key);
+                        let touched = &plan.rel_masks[ri];
+                        let cover = snap
+                            .table(&rel.table_name)
+                            .and_then(|t| IntegerCover::new(t, &ib.name_key, touched));
+                        let height = store.height();
+                        meter.charge_block(index.overlap_node_count(&bound), 0);
+                        index.scan_range(&bound, &mut |key, _| {
+                            meter.checkpoint()?;
+                            let (row, pages, slabs) = if let Some(cover) = &cover {
+                                let row = cover.decode(key, touched.len()).ok_or_else(|| {
+                                    crate::error::EngineError::data_corrupted(
+                                        "invalid covering index entry",
+                                    )
+                                })?;
+                                (row, height, 0)
+                            } else {
+                                let (row, pages, slabs) = store.get_with_units_touched(
+                                    index_entry_row_key(key, prefix, &ib.suffix),
+                                    touched,
+                                )?;
+                                let mut row = row.ok_or_else(|| {
+                                    crate::error::EngineError::data_corrupted(
+                                        "an index entry references a stored row",
+                                    )
+                                })?;
+                                store.resolve_columns_buffering(&mut row, touched, buffer)?;
+                                (row, pages, slabs)
+                            };
+                            meter.charge_fetch_block(pages, slabs, 1);
+                            meter.charge(COSTS.storage_row_read);
+                            meter.admit_row_masked(&row, mask)?;
+                            rows.push(row);
+                            Ok(true)
+                        })?;
+                    }
+                    return Ok(rows);
+                }
                 Some(ScanBound::Index(ib)) => snap.index_bound_rows(
                     &rel.table_name,
                     ib,

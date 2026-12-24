@@ -564,6 +564,43 @@ impl Engine {
         // empty input.
         let fast = !plan.where_contradiction();
         if fast
+            && let [Some(ScanBound::Index(ib))] = plan.phys.rel_bounds.as_slice()
+            && ib.count_only
+            && exact_endpoints(ib, params, outer)
+        {
+            return outline(|| {
+                let rel = &plan.rels[0];
+                let mut count = 0i64;
+                let accumulate = COSTS.aggregate_accumulate * plan.agg_specs.len() as i64;
+                if let Some((bound, _)) = build_index_bound(ib, params, outer, &[]) {
+                    let snap = self.relation_snap(rel.db.as_deref(), &rel.table_name);
+                    let store = snap.index_store(&ib.name_key);
+                    let nodes = store.overlap_node_count(&bound);
+                    store.store_scan(bound, false).fold_prefix(
+                        u16::MAX as usize, // A full leaf, including on 32-bit hosts.
+                        &mut |_, range| {
+                            meter.checkpoint()?;
+                            let n = range.len() as i64;
+                            count += n;
+                            meter.charge(n * (COSTS.storage_row_read + accumulate));
+                            Ok(true)
+                        },
+                    )?;
+                    meter.charge(nodes as i64 * COSTS.page_read);
+                }
+                if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+                    profile.record(
+                        select_actual_rel_node(rel),
+                        meter.accrued - count * accumulate,
+                    );
+                    profile.record_parent("Filter".to_string(), meter.accrued - count * accumulate);
+                }
+                let row = vec![Value::Int(count); plan.agg_specs.len()];
+                meter.admit_row(&row)?;
+                self.order_aggregate_rows(plan, vec![row], &env, meter)
+            });
+        }
+        if fast
             && plan.has_window
             && let Some(em) = outline(|| pipeline::window_positions(plan, &env, meter))?
         {

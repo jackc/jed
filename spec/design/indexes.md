@@ -397,6 +397,26 @@ order-determinism — ORDER BY tie-breaking, DISTINCT first-occurrence — is un
 stays the **residual filter**, re-applied to every fetched row: the bound only narrows which rows
 are scanned, so the result is always correct even where the bound is a superset.
 
+**Index-only reads.** Two cases can dispense with the table lookup on a single
+B-tree interval. Both run with statement, lifetime and memory limits enabled.
+
+- For a global `count(*)` over one base table, an exact interval supplies the
+  count directly. Use one ordinary grouping set and only plain counts, without
+  DISTINCT, windowing or an aggregate filter. Build the interval from the
+  actual WHERE. Its AND terms must all be consumed by the equality prefix and
+  optional range on distinct plain integer columns. Never infer coverage from
+  a widened interval, an implied predicate, a partial index or a dropped endpoint.
+  Sum the lengths of the admitted leaf windows. A miss gives the usual one
+  aggregate row containing zero. HAVING, projection and window bounds still run.
+- A read whose touched columns are all available from plain integer index
+  slots and the integer PK suffix may reconstruct them directly from the
+  entry in index order. Undo DESC on each present body, preserve NULL slots,
+  and read the bare PK components in declared key order (encoding.md §2).
+  Run the normal residual predicate and projection. This substitution keeps
+  the logical fetch schedule so the choice of decoder changes no plan or cost.
+  A non-covered read still resolves the table row. Mutation gathers always
+  retain the real row and storage key.
+
 An `UPDATE` / `DELETE` target scan uses the same eligible access predicate as SELECT. It gathers
 every admitted `(storage key, old row)` from the pre-mutation index state, rechecks the complete
 WHERE, finishes validation for the whole batch, and only then changes table/index storage. Thus an
@@ -424,14 +444,16 @@ text)` both seek. (Before the slot rule, only fixed-width elements could follow 
 
 ### Cost (the cross-core contract — cost.md §3)
 
-An index-bounded scan accrues, in place of the full-scan block:
+An exact index count (§5.1) skips the table and the residual filter, paying
+only the index page, row and accumulation units in [cost.md §3](cost.md).
+Other index-bounded scans accrue the following in place of the full-scan block.
 
 - `page_read` × the index-tree nodes overlapping the access-predicate range (the same
   overlap-node rule as a PK bounded scan, applied to the index tree — an equality prefix
   narrows it, a range on the trailing column widens it, exactly like a PK point vs. range);
 - per admitted entry: `page_read` × the table-tree nodes overlapping the **point**
   bound of that row's storage key (the root-to-row descent), plus that row's
-  touched-column `value_decompress` slabs (large-values.md §14);
+  touched-column `value_decompress` slabs (large-values.md §14) and one `index_fetch`;
 - `storage_row_read` per fetched row, and everything downstream (filter,
   projection, `row_produced`) unchanged.
 

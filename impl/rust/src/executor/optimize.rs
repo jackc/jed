@@ -1406,7 +1406,13 @@ impl Engine {
         }
 
         let mut pipelines = Vec::with_capacity(access.len() + index_orders.len());
-        for candidate in access {
+        for mut candidate in access {
+            if !rel.is_attachment()
+                && let Some(ScanBound::Index(b)) = &mut candidate.bound
+                && let Some(count) = exact_count_bound(plan, rel, &b.name_key, self)
+            {
+                *b = count;
+            }
             let (pk_ordered, pk_reverse, index_order) = match &candidate.scan_order {
                 ScanOrderCapability::StorageKey { .. } => {
                     (pk_dir.is_some(), pk_dir == Some(true), None)
