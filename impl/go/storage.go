@@ -378,6 +378,41 @@ func (s *tableStore) Remove(key []byte) (bool, error) {
 	return true, nil
 }
 
+// removeKeys consumes the existing DELETE selection in order. All logical
+// row charges were made by the scan. Check limits between bounded edits.
+func (s *tableStore) removeKeys(count int, key func(int) []byte, meter *costMeter) error {
+	if count == 0 {
+		return nil
+	}
+	if count == 1 {
+		_, err := s.Remove(key(0))
+		return err
+	}
+	run := deleteRun{key: key, end: count}
+	shape, src := s.writeShape(), s.leafSrc()
+	for run.start < count {
+		if run.start != 0 {
+			if err := meter.Checkpoint(); err != nil {
+				return err
+			}
+		}
+		run.count = 1
+		_, ok, err := s.rows.remove(key(run.start), false, &run, s.cap, shape, src)
+		if err != nil {
+			return err
+		}
+		if ok && !s.stagedKeys.IsEmpty() {
+			for j := run.start; j < run.start+run.count; j++ {
+				if err := s.unstage(key(j)); err != nil {
+					return err
+				}
+			}
+		}
+		run.start += run.count
+	}
+	return nil
+}
+
 // Get looks up a row by its exact encoded key. May fault the holding leaf through the buffer pool.
 func (s *tableStore) Get(key []byte) (storedRow, bool, error) {
 	return s.rows.Get(key, s.leafSrc())

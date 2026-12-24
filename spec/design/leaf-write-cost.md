@@ -9,6 +9,22 @@ about each (§6). Any format change it proposes is the maintainer's decision; if
 the follow-on is format v54, with regenerated goldens in all three cores and the Ruby reference
 (`spec/fileformat/verify.rb`).
 
+### Sharing interior paths and removing runs
+
+A path copy with unchanged separators can share the separator array. Detach it before
+any overwrite, insertion or removal. The right to edit an array is independent of
+the persisted origin used by [deferred interiors](deferred-interior.md). Copy a
+child directory only when a descendant changes and the writer lacks an exclusive
+copy. Reuse the writer's path through subsequent edits until a snapshot or commit.
+
+[DELETE runs](../fileformat/format.md#delete) reuse the materialized matches, without
+sorting or allocating another key set. Seek once and shift each parallel leaf array
+once per run. Discard stale size facts and keep the surviving page indexes aligned
+with their weights and private rows. A complete run can unlink a leaf without
+decoding its sibling. Every removed staged key still releases its own pending bytes.
+Selection, RETURNING, constraint actions and logical charges retain their order.
+Check the meter between bounded groups. This path applies with cost limits enabled.
+
 The two issues, from the benchmark regression list:
 
 - **#4, edits that shift arrays.** A v52 leaf holds about 4.8 times as many narrow rows as a v51

@@ -2917,6 +2917,18 @@ invariant), `sep[1]` moves up, and the right node is the degenerate `N = 0` inte
 is never deleted or replaced; separators may go stale), remove the record, then walk back up
 rebalancing by **merge-then-maybe-split** (no borrow rotation — merge subsumes it):
 
+- **Statement DELETE runs.** In the write phase of a SQL DELETE, consume the already
+  selected table keys in their existing order. Then do the same separately for each
+  ordinary B-tree index's entry keys, in maintenance order. Starting with a hit,
+  use a single edit when the leaf holds fewer than 16 records. On such sparse
+  leaves even one wide row can materially change the packing after a merge.
+  Otherwise take up to 512 keys while each next key equals the next record in this
+  leaf. Stop before any mismatch or leaf boundary. Remove that span in one edit,
+  rebalance once on the way up and collapse the root before seeking the next key.
+  A miss consumes only the probe. This grouping is independent of residency, row
+  encoding and whether limits are set. Other single-record operations, including
+  re-keying an UPDATE and editing posting lists, keep their single-record schedule.
+  The page layout and reader are unchanged.
 - A non-root child is **underfull** when its `payload < C/2`.
 - **Empty unary subtree.** If deleting a leaf's last record leaves it below one
   or more zero-key interiors, it has no sibling at its immediate parent. Carry
@@ -2924,7 +2936,9 @@ rebalancing by **merge-then-maybe-split** (no borrow rotation — merge subsumes
   the empty child pointer and separator `min(child_index, N−1)`; its own parent
   then applies the ordinary underfull rule. Do not merge the empty interior as an
   ordinary sibling: a subsequent degenerate split could retain its empty leaf.
-  An ordinary empty leaf with a sibling still uses the leaf merge below.
+  For a run of two or more records that empties a leaf with a sibling, remove
+  its pointer and the same separator directly. Keep the surviving sibling intact,
+  including its page identity. A single-record removal still uses the leaf merge below.
 - When a child is underfull, **merge** it with an adjacent sibling — prefer the **right**
   sibling (`child[i+1]`) if it exists, else the **left** (`child[i-1]`):
   - **Leaf merge:** concatenate the two leaves' records into one leaf `M`; the parent **removes**

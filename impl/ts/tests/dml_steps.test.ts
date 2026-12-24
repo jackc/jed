@@ -225,17 +225,17 @@ test("cancellation after partial DML writes rolls back the implicit statement an
   const session = db.session();
   try {
     session.execute("CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
-    session.execute("INSERT INTO t SELECT g, g FROM generate_series(1,400) AS g");
+    session.execute("INSERT INTO t SELECT g, g FROM generate_series(1,1600) AS g");
     const before = runSync(collect(session, "SELECT id, v FROM t ORDER BY id"));
     // Watch the actual mutation boundary, then cancel on the next scheduled task. This tests
     // rollback after effects have happened rather than merely cancellation during the scan.
-    const { TableStore } = await import("../src/storage.ts");
-    const remove = TableStore.prototype.removeSteps;
+    const { PMap } = await import("../src/pmap.ts");
+    const remove = PMap.prototype.deleteSteps;
     let changed = 0;
     let canceled = false;
-    TableStore.prototype.removeSteps = function* (key) {
-      const result = yield* remove.call(this, key);
-      if (result) changed++;
+    PMap.prototype.deleteSteps = function* (key, cap, shape, src, run) {
+      const result = yield* remove.call(this, key, cap, shape, src, run);
+      if (result && run) changed += run.count;
       return result;
     };
     try {
@@ -253,11 +253,11 @@ test("cancellation after partial DML writes rolls back the implicit statement an
         (e: unknown) => e instanceof EngineError && e.code() === "57014",
       );
     } finally {
-      TableStore.prototype.removeSteps = remove;
+      PMap.prototype.deleteSteps = remove;
     }
-    assert.ok(changed > 0 && changed < 400);
+    assert.ok(changed > 0 && changed < 1600);
     assert.deepEqual(runSync(collect(session, "SELECT id, v FROM t ORDER BY id")), before);
-    assert.equal(session.execute("INSERT INTO t VALUES (401, 401)").changes, 1);
+    assert.equal(session.execute("INSERT INTO t VALUES (1601, 1601)").changes, 1);
   } finally {
     session.close();
     db.close();

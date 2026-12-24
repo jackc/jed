@@ -1448,7 +1448,16 @@ module SimGen
       return if t.next_id <= 1
 
       @freed = true
-      on("DELETE FROM #{t.name} WHERE #{range_predicate(t)}")
+      # Also cross run and leaf boundaries, with occasional surviving holes.
+      predicate = if t.next_id > 513 && @rng.chance(250)
+                    lo = @rng.range(1, t.next_id - 513)
+                    span = "id BETWEEN #{lo} AND #{lo + @rng.range(512, 4096)}"
+                    @rng.chance(500) ? "#{span} AND id % 257 <> 0" : span
+                  else
+                    range_predicate(t)
+                  end
+      on("DELETE FROM #{t.name} WHERE #{predicate}")
+      read_on(@writer, "SELECT count(*) FROM #{t.name} WHERE #{predicate}")
       probe = gist_probe_sql(t)
       read_on(@writer, probe) if probe
     end

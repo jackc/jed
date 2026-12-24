@@ -84,9 +84,10 @@ type pnode struct {
 	// parent's slot (0: none — a split or merge product). sameKeys says a dirty interior's separators
 	// are still that page's, so only its child pointers differ. stale marks a persisted interior whose
 	// on-disk child pointers are behind the resident ones (the remap list covers the difference).
-	origin   pageRef
-	sameKeys bool
-	stale    bool
+	origin     pageRef
+	sameKeys   bool
+	sharedKeys bool // path copy still borrows the immutable separator directory
+	stale      bool
 	// PROTOTYPE (leaf_narrow.go): sizes caches a dirty decoded leaf's content-dependent size facts.
 	sizes *leafSizes
 	// PROTOTYPE (leaf_sym.go): symTabs is the symbol tables this leaf was sized under, by column. It
@@ -288,6 +289,14 @@ func (n *pnode) decodedRows() ([]storedRow, error) {
 		rows[i] = r
 	}
 	return rows, nil
+}
+
+func (n *pnode) editSeparators() {
+	if n.sharedKeys {
+		n.keys = cloneKeys(n.keys)
+		n.sharedKeys = false
+	}
+	n.sameKeys = false
 }
 
 func (n *pnode) keyLen() int {
@@ -936,20 +945,27 @@ func (m *pMap) insert(key []byte, val storedRow, weight uint32, old *storedRow, 
 // Remove deletes key. Returns the removed row and true, or (nil,false) if absent (then the map is
 // unchanged). cap is the page payload capacity (the rebalance threshold).
 func (m *pMap) Remove(key []byte, cap pageCap, shape leafShape, src leafSource) (storedRow, bool, error) {
-	return m.remove(key, true, cap, shape, src)
+	return m.remove(key, true, nil, cap, shape, src)
 }
 
 // Delete is Remove for a caller that does not use the removed row (see Put).
 func (m *pMap) Delete(key []byte, cap pageCap, shape leafShape, src leafSource) (bool, error) {
-	_, ok, err := m.remove(key, false, cap, shape, src)
+	_, ok, err := m.remove(key, false, nil, cap, shape, src)
 	return ok, err
 }
 
-func (m *pMap) remove(key []byte, want bool, cap pageCap, shape leafShape, src leafSource) (storedRow, bool, error) {
+// deleteRun borrows phase one's keys. It advances only across consecutive
+// hits in a single leaf, never across a residual predicate's holes.
+type deleteRun struct {
+	key               func(int) []byte
+	start, end, count int
+}
+
+func (m *pMap) remove(key []byte, want bool, run *deleteRun, cap pageCap, shape leafShape, src leafSource) (storedRow, bool, error) {
 	if m.root == nil {
 		return nil, false, nil
 	}
-	newRoot, removed, ok, err := nodeRemove(m.root, key, want, m.mutationGeneration(), src, cap, shape)
+	newRoot, removed, ok, err := nodeRemove(m.root, key, want, run, m.mutationGeneration(), src, cap, shape)
 	if err != nil {
 		return nil, false, err
 	}
@@ -974,7 +990,11 @@ func (m *pMap) remove(key []byte, want bool, cap pageCap, shape leafShape, src l
 	}
 	m.root = newRoot
 	if !m.lengthUnknown {
-		m.length--
+		if run != nil {
+			m.length -= int64(run.count)
+		} else {
+			m.length--
+		}
 	}
 	return removed, true, nil
 }
@@ -2381,16 +2401,16 @@ func nodeInsert(n *pnode, key []byte, val storedRow, weight uint32, old *storedR
 				return insOut{}, err
 			}
 			if ok {
+				n.editSeparators()
 				n.keys[j] = ev.sep
-				n.sameKeys = false
 				n.children[j] = residentRef(ev.left)
 				n.children[j+1] = residentRef(ev.right)
 				return insOut{whole: n}, nil
 			}
 		}
 		var edited int
+		n.editSeparators()
 		n.keys, n.children, edited = absorbSplit(n.keys, n.children, i, sub)
-		n.sameKeys = false
 		if n.payload(cap, shape) <= cap.c || len(n.keys) < 2 {
 			return insOut{whole: n}, nil
 		}
@@ -2405,7 +2425,7 @@ func nodeInsert(n *pnode, key []byte, val storedRow, weight uint32, old *storedR
 		children := cloneChildren(n.children)
 		children[i] = residentRef(sub.whole)
 		origin, same := originOf(n)
-		return insOut{whole: &pnode{keys: cloneKeys(n.keys), children: children, owner: generation, origin: origin, sameKeys: same}}, nil
+		return insOut{whole: &pnode{keys: n.keys, sharedKeys: true, children: children, owner: generation, origin: origin, sameKeys: same}}, nil
 	}
 	if childNode.isLeaf() && len(sub.more) == 0 && !leafEvenOff {
 		j, ev, ok, err := evenLeaves(n, i, sub, key, generation, src, cap, shape)
@@ -2442,20 +2462,66 @@ func underfull(n *pnode, cap pageCap, shape leafShape) bool {
 	return n.payload(cap, shape) < cap.c/2
 }
 
+// removeSpan edits an owned leaf without materializing surviving packed rows.
+// A subsequent underflow test can rebuild exact size facts if necessary.
+func (n *pnode) removeSpan(i, end int) {
+	n.closeGap()
+	n.trackWeight()
+	for _, w := range n.weights[i:end] {
+		n.wsum -= int(w)
+	}
+	n.sizes = nil
+	if n.lazyBase != nil {
+		n.rowSetChanged()
+		n.lazy = slices.Delete(n.lazy, i, end)
+	}
+	if n.keys != nil {
+		n.keys = slices.Delete(n.keys, i, end)
+		n.vals = slices.Delete(n.vals, i, end)
+	}
+	n.weights = slices.Delete(n.weights, i, end)
+}
+
 // nodeRemove is the recursive delete (copy-on-write). It descends to the holding LEAF (a separator
 // equal to the key just routes right — it is never itself deleted or replaced; separators may go
 // stale, format.md "Delete"). Returns the rebuilt subtree (possibly underfull — the caller
 // rebalances it) and the removed row. The touched child is rebalanced via rebalanceChild.
-func nodeRemove(n *pnode, key []byte, want bool, generation *mutationGeneration, src leafSource, cap pageCap, shape leafShape) (*pnode, storedRow, bool, error) {
+func nodeRemove(n *pnode, key []byte, want bool, run *deleteRun, generation *mutationGeneration, src leafSource, cap pageCap, shape leafShape) (*pnode, storedRow, bool, error) {
 	if n.isLeaf() {
 		i, found := n.search(key)
 		if !found {
 			return n, nil, false, nil
 		}
+		if run != nil && n.keyLen() >= 16 {
+			limit := min(512, run.end-run.start, n.keyLen()-i)
+			for run.count < limit && n.compareKeyAt(i+run.count, run.key(run.start+run.count)) == 0 {
+				run.count++
+			}
+			// The parent can unlink this leaf without building a private page.
+			if run.count == n.keyLen() {
+				return &pnode{owner: generation}, nil, true, nil
+			}
+		}
 		// A dirty leaf this generation owns is edited in place, as nodeInsert does; any other leaf is
 		// copied into a new one the generation owns.
 		if leafLazy.Load() && !ownedBy(n, generation) && (n.packed != nil || n.lazyBase != nil) {
 			n = lazyCopy(n, generation) // see nodeInsert
+		}
+		if run != nil && run.count > 1 {
+			if !ownedBy(n, generation) {
+				keys, rows, weights, err := n.decodedParts()
+				if err != nil {
+					return nil, nil, false, err
+				}
+				origin, _ := originOf(n)
+				copy := &pnode{keys: keys, vals: rows, weights: weights, owner: generation, origin: origin}
+				if leafSymHybrid {
+					copy.symTabs = n.leafTabsPrior()
+				}
+				n = copy
+			}
+			n.removeSpan(i, i+run.count)
+			return n, nil, true, nil
 		}
 		if ownedBy(n, generation) {
 			var removed storedRow
@@ -2510,7 +2576,7 @@ func nodeRemove(n *pnode, key []byte, want bool, generation *mutationGeneration,
 	if err != nil {
 		return nil, nil, false, err
 	}
-	newChild, removed, ok, err := nodeRemove(childNode, key, want, generation, src, cap, shape)
+	newChild, removed, ok, err := nodeRemove(childNode, key, want, run, generation, src, cap, shape)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -2524,9 +2590,9 @@ func nodeRemove(n *pnode, key []byte, want bool, generation *mutationGeneration,
 		children := cloneChildren(n.children)
 		children[i] = residentRef(newChild)
 		origin, same := originOf(n)
-		rebuilt = &pnode{keys: cloneKeys(n.keys), children: children, owner: generation, origin: origin, sameKeys: same}
+		rebuilt = &pnode{keys: n.keys, sharedKeys: true, children: children, owner: generation, origin: origin, sameKeys: same}
 	}
-	out, err := rebalanceChild(rebuilt, i, generation, src, cap, shape)
+	out, err := rebalanceChild(rebuilt, i, run != nil && run.count > 1, generation, src, cap, shape)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -2537,7 +2603,7 @@ func nodeRemove(n *pnode, key []byte, want bool, generation *mutationGeneration,
 // one), then split the merged node back if it overflows — the unified rebalance (no borrow). The
 // returned parent may itself have lost a key and become underfull; its own parent handles that as
 // the recursion unwinds.
-func rebalanceChild(n *pnode, i int, generation *mutationGeneration, src leafSource, cap pageCap, shape leafShape) (*pnode, error) {
+func rebalanceChild(n *pnode, i int, bulk bool, generation *mutationGeneration, src leafSource, cap pageCap, shape leafShape) (*pnode, error) {
 	// children[i] was just rebuilt resident by nodeRemove, so inspecting it faults nothing.
 	childNode, err := resolveChild(n.children[i], src)
 	if err != nil {
@@ -2551,13 +2617,13 @@ func rebalanceChild(n *pnode, i int, generation *mutationGeneration, src leafSou
 		// with — its own parent merges IT away; the root case collapses in pMap.Remove.
 		return n, nil
 	}
-	if !childNode.isLeaf() && emptyUnarySubtree(childNode) {
+	if (bulk || !childNode.isLeaf()) && emptyUnarySubtree(childNode) {
 		parent := n
 		if !ownedBy(n, generation) {
 			parent = &pnode{keys: cloneKeys(n.keys), children: cloneChildren(n.children), owner: generation}
 			parent.origin, _ = originOf(n)
 		}
-		parent.sameKeys = false
+		parent.editSeparators()
 		parent.keys = removeKeyAtMutable(parent.keys, min(i, len(parent.keys)-1))
 		parent.children = removeChildAtMutable(parent.children, i)
 		return parent, nil
@@ -2655,7 +2721,7 @@ func mergeAt(n *pnode, j int, generation *mutationGeneration, src leafSource, ca
 		parent = &pnode{keys: cloneKeys(n.keys), children: cloneChildren(n.children), owner: generation}
 		parent.origin, _ = originOf(n)
 	}
-	parent.sameKeys = false
+	parent.editSeparators()
 	if merged.whole != nil {
 		parent.keys = removeKeyAtMutable(parent.keys, j)
 		parent.children[j] = residentRef(merged.whole)

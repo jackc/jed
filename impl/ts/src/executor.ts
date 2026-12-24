@@ -21904,15 +21904,16 @@ export class Engine {
     }
     // Phase 2: remove the rows, then their secondary-index entries (indexes.md §4).
     const writeStore = this.writeStoreScoped(del.db, del.table);
-    for (const m of matched) {
-      if (shouldCooperate()) yield COOPERATE;
-      yield* writeStore.removeSteps(m.key);
-    }
+    yield* writeStore.removeKeysSteps(matched, meter);
     for (let kx = 0; kx < table.indexes.length; kx++) {
       if (shouldCooperate()) yield COOPERATE;
 
       const def = table.indexes[kx]!;
       const istore = this.writeIndexStoreScoped(del.db, del.table, def.name);
+      if (def.kind === "btree") {
+        yield* istore.removeKeysSteps(toRemove[kx]!, meter);
+        continue;
+      }
       for (const ek of toRemove[kx]!) {
         if (shouldCooperate()) yield COOPERATE;
         yield* indexEntryRemoveSteps(istore, def.kind, ek.key, ek.skeyLen, meter);

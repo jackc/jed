@@ -2027,6 +2027,13 @@ def gen_index_range(seed)
     q(out, "I", "SELECT id FROM t WHERE #{key} = #{gap}", [])
     q(out, "I", "SELECT id FROM t WHERE #{key} = #{gap + 1}", [(gap + 1).to_s])
   end
+  # Removing runs with a hole must leave the same records as the complementary
+  # predicate on the original domain, through both point/range and scan paths.
+  stmt(out, "DELETE FROM t WHERE id >= 100 AND id < 480 AND id % 17 <> 0")
+  survivors = (100..499).select { |id| id != gap && (id >= 480 || (id % 17).zero?) }
+  ["id", "(id + 0)"].each do |key|
+    q(out, "I", "SELECT id FROM t WHERE #{key} >= 100 ORDER BY id", survivors.map(&:to_s))
+  end
   rpair.call("v > #{lo}", "v > #{lo}", "v + 0 > #{lo}", ->(r) { r[1] && r[1] > lo })
   rpair.call("v >= #{lo} AND v < #{hi}", "v >= #{lo} AND v < #{hi}",
              "v + 0 >= #{lo} AND v + 0 < #{hi}", ->(r) { r[1] && r[1] >= lo && r[1] < hi })

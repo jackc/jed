@@ -35,9 +35,9 @@ import {
   storedLeaf,
   unboundedBound,
 } from "./pmap.ts";
-import type { KeyBound, LeafShape, LeafSource, PNode, Span } from "./pmap.ts";
+import type { DeleteRun, KeyBound, LeafShape, LeafSource, PNode, Span } from "./pmap.ts";
 import type { SharedPaging } from "./paging.ts";
-import { runSync, type StepIterator, type Steps } from "./execution.ts";
+import { COOPERATE, shouldCooperate, runSync, type StepIterator, type Steps } from "./execution.ts";
 import {
   resolveUnfetched,
   resolveUnfetchedSteps,
@@ -454,6 +454,28 @@ export class TableStore {
     const removed = yield* this.rows.deleteSteps(key, this.cap, this.writeShape(), this.leafSrc());
     if (removed) this.unstage(key);
     return removed;
+  }
+
+  *removeKeysSteps(keys: readonly { key: Uint8Array }[], meter: Meter): Steps<void> {
+    if (!keys.length) return;
+    if (keys.length === 1) {
+      if (shouldCooperate()) yield COOPERATE;
+      yield* this.removeSteps(keys[0]!.key);
+      return;
+    }
+    const shape = this.writeShape(),
+      src = this.leafSrc();
+    const run: DeleteRun = { keys, start: 0, count: 1 };
+    while (run.start < keys.length) {
+      if (run.start) meter.guard();
+      if (shouldCooperate(run.count)) yield COOPERATE;
+      run.count = 1;
+      const removed = yield* this.rows.deleteSteps(keys[run.start]!.key, this.cap, shape, src, run);
+      if (removed && !this.stagedKeys.isEmpty()) {
+        for (let j = run.start; j < run.start + run.count; j++) this.unstage(keys[j]!.key);
+      }
+      run.start += run.count;
+    }
   }
 
   // putUnstagedSteps puts row at key without staging it: an edit of the catalog tree, which a commit

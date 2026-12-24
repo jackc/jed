@@ -267,8 +267,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **Per-row key metering.** → [cost.md §3](spec/design/cost.md)
   - [ ] _follow-on:_ price the key units in the estimator from analyzed widths ([estimator.md §2](spec/design/estimator.md)).
 - [x] **Point-lookup, cold-read and INSERT performance.** → [benchmarks.md](spec/design/benchmarks.md), [pager.md](spec/design/pager.md)
-  - [ ] _follow-on:_ Rust's in-place dirty DELETE/rebalance ([transactions.md §3](spec/design/transactions.md))
-    for Go and TS. Measure first. _(size: M)_
+  - [x] Share unchanged interior separators and batch adjacent DELETEs across all cores.
+    → [leaf-write-cost.md](spec/design/leaf-write-cost.md#sharing-interior-paths-and-removing-runs)
 - [x] **The compact leaf (format v52).** → [leaf-structural.md](spec/design/leaf-structural.md)
   - [ ] _decide (maintainer):_ per-column symbol tables for text and `jsonb` (prototyped and held):
     the trainer must be pinned bit-exactly across cores, and the table's scope chosen — one leaf, a

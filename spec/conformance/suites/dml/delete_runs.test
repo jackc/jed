@@ -1,0 +1,74 @@
+# A range larger than a leaf, with residual holes, an aligned secondary
+# index, a private replacement row and further writes after root collapse.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.order_by, query.comparison_order, query.logical_connectives, query.set_returning, query.index_range, query.point_lookup, query.index_mutation, query.aggregates, expr.arithmetic, types.i64, maintenance.analyze
+
+statement ok
+CREATE TABLE runs (id bigint PRIMARY KEY, k bigint, v bigint)
+
+statement ok
+INSERT INTO runs SELECT i, i * 2, i FROM generate_series(1, 8192) AS i
+
+statement ok
+CREATE INDEX runs_k ON runs(k)
+
+statement ok
+ANALYZE runs
+
+statement ok
+UPDATE runs SET v = 77 WHERE id = 1024
+
+statement ok
+DELETE FROM runs WHERE id >= 3 AND id <= 8190 AND id % 1024 <> 0
+
+query II nosort
+SELECT id, v FROM runs WHERE k >= 4 AND k <= 16382 ORDER BY id
+----
+2
+2
+1024
+77
+2048
+2048
+3072
+3072
+4096
+4096
+5120
+5120
+6144
+6144
+7168
+7168
+8191
+8191
+
+query II rowsort
+DELETE FROM runs WHERE k >= 2048 AND k <= 6144 RETURNING id, v
+----
+1024
+77
+2048
+2048
+3072
+3072
+
+query I nosort
+SELECT count(*) FROM runs
+----
+8
+
+statement ok
+DELETE FROM runs
+
+query I nosort
+SELECT count(*) FROM runs WHERE k > 0
+----
+0
+
+statement ok
+INSERT INTO runs VALUES (4096, 8192, 33)
+
+query I nosort
+SELECT v FROM runs WHERE k = 8192
+----
+33

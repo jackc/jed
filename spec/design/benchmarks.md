@@ -4507,3 +4507,8 @@ for repeated edits of the same leaf.
 `secondary_amount_lookup` applies the same aggregate to a single customer
 with the seed of `secondary_lookup`. Compare it with `secondary_amount_range`
 to separate short equality probes from a fold spanning many index entries.
+
+Compare `delete_range_rollback` with `delete_indexed_runs_rollback`. The latter
+keeps every 128th id and maintains an index on a monotone non-key column, so
+both trees encounter short runs with surviving rows between them. It uses
+the same range parameters, table size and rollback boundary.

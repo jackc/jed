@@ -562,6 +562,41 @@ impl TableStore {
         Ok(removed)
     }
 
+    /// Borrow the table or ordinary index selection. A miss consumes one
+    /// probe and leaves the pending-write ledger alone.
+    pub(crate) fn remove_keys<T>(
+        &mut self,
+        mut keys: &[(Vec<u8>, T)],
+        meter: &mut Meter,
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if keys.len() == 1 {
+            self.remove(&keys[0].0)?;
+            return Ok(());
+        }
+        let _memo = self.lend_memo();
+        while let Some(((key, _), rest)) = keys.split_first() {
+            let src = make_src(&self.paging, &self.shape);
+            let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
+            let mut more = rest.iter().map(|(k, _)| k.as_slice());
+            let count =
+                self.rows
+                    .remove_mode(key, None, &mut more, self.cap, &self.shape, src_ref)?;
+            if !self.staged_keys.is_empty() {
+                for (k, _) in &keys[..count] {
+                    self.unstage(k)?;
+                }
+            }
+            keys = &keys[count.max(1)..];
+            if !keys.is_empty() {
+                meter.checkpoint()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Put `row` at `key` without staging it: an edit of the catalog tree, which a commit makes
     /// while it plans and which is no transaction's pending write (format.rs `catalog_tree`).
     pub(crate) fn put_unstaged(&mut self, key: Vec<u8>, row: Row) -> Result<()> {

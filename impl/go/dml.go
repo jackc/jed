@@ -5015,13 +5015,18 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 	}
 	// Phase 2: remove the rows, then their secondary-index entries (indexes.md §4).
 	// Writes land in working (writeStore), even when the scan above read the pin.
-	for _, m := range matched {
-		if _, err := writeStore.Remove(m.key); err != nil {
-			return outcome{}, err
-		}
+	if err := writeStore.removeKeys(len(matched), func(i int) []byte { return matched[i].key }, meter); err != nil {
+		return outcome{}, err
 	}
 	for k, def := range table.Indexes {
 		istore := db.writeIndexStoreScoped(del.DB, table.Name, def.Name)
+		if def.Kind == indexBtree {
+			entries := toRemove[k]
+			if err := istore.removeKeys(len(entries), func(i int) []byte { return entries[i].key }, meter); err != nil {
+				return outcome{}, err
+			}
+			continue
+		}
 		for _, ek := range toRemove[k] {
 			if _, err := indexEntryRemove(istore, def.Kind, ek.key, ek.skeyLen, meter); err != nil {
 				return outcome{}, err

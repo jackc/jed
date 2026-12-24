@@ -4408,11 +4408,13 @@ impl Engine {
         }
         // Phase 2: remove the rows, then their secondary-index entries (indexes.md §4).
         let store = self.store_mut_scoped(del.db.as_deref(), &del.table);
-        for (k, _) in &matched {
-            store.remove(k)?;
-        }
+        store.remove_keys(&matched, &mut meter)?;
         for (kx, def) in indexes.iter().enumerate() {
             let istore = self.index_store_mut_scoped(del.db.as_deref(), &del.table, &def.name);
+            if def.kind == IndexKind::Btree {
+                istore.remove_keys(&to_remove[kx], &mut meter)?;
+                continue;
+            }
             for (ek, skey_len) in &to_remove[kx] {
                 index_entry_remove(istore, def.kind, ek, *skey_len, &mut meter)?;
             }

@@ -171,6 +171,7 @@ export type PNode = {
   // and so its bytes -- depends on them.
   origin?: { page: number; tag?: Uint8Array };
   sameKeys?: boolean;
+  sharedKeys?: boolean; // still borrowing another version’s separator directory
   [mutationOwner]?: MutationGeneration;
 };
 
@@ -179,6 +180,14 @@ export type PNode = {
 export function originOf(n: PNode): { origin?: { page: number; tag?: Uint8Array }; same: boolean } {
   if (n.page !== 0) return { origin: { page: n.page, tag: n.tag }, same: true };
   return { origin: n.origin, same: n.sameKeys === true };
+}
+
+function editSeparators(n: PNode): void {
+  if (n.sharedKeys) {
+    n.keys = n.keys.slice();
+    n.sharedKeys = false;
+  }
+  n.sameKeys = false;
 }
 
 // copyInterior is a dirty interior copy of from with these separators and children, inheriting its
@@ -191,6 +200,7 @@ function copyInterior(
   owner?: MutationGeneration,
 ): PNode {
   const out = newInterior(keys, children, owner);
+  if (keys === from.keys) out.sharedKeys = true;
   const { origin, same } = originOf(from);
   if (origin !== undefined) out.origin = origin;
   out.sameKeys = same && keysUnchanged;
@@ -1273,8 +1283,9 @@ export class PMap {
     cap: Cap,
     shape: LeafShape,
     src: LeafSource | null,
+    run?: DeleteRun,
   ): Steps<boolean> {
-    return (yield* this.removeWantSteps(key, false, cap, shape, src)).ok;
+    return (yield* this.removeWantSteps(key, false, cap, shape, src, run)).ok;
   }
 
   private *removeWantSteps(
@@ -1283,6 +1294,7 @@ export class PMap {
     cap: Cap,
     shape: LeafShape,
     src: LeafSource | null,
+    run?: DeleteRun,
   ): Steps<{ ok: boolean; removed: Row | undefined }> {
     if (this.root === null) return { ok: false, removed: undefined };
     const res = yield* nodeRemoveSteps(
@@ -1293,6 +1305,7 @@ export class PMap {
       src,
       cap,
       shape,
+      run,
     );
     if (!res.ok) return { ok: false, removed: undefined };
     let newRoot: PNode | null = res.node;
@@ -1305,7 +1318,7 @@ export class PMap {
       newRoot = isLeaf(newRoot) ? null : yield* resolveChildSteps(newRoot.children[0], src);
     }
     this.root = newRoot;
-    if (this.rowCount !== null) this.rowCount -= 1n;
+    if (this.rowCount !== null) this.rowCount -= run ? BigInt(run.count) : 1n;
     return { ok: true, removed: res.removed };
   }
 
@@ -2386,15 +2399,15 @@ function* nodeInsertSteps(
       // Even the leaf out with a sibling before accepting its two-way split.
       const ev = yield* evenLeavesSteps(n, i, sub, key, generation, src, cap, shape);
       if (ev !== null) {
+        editSeparators(n);
         n.keys[ev.j] = ev.sep;
-        n.sameKeys = false;
         n.children[ev.j] = residentRef(ev.left);
         n.children[ev.j + 1] = residentRef(ev.right);
         return { whole: n };
       }
     }
+    editSeparators(n);
     const edited = absorbSplit(n.keys, n.children, i, sub);
-    n.sameKeys = false;
     if (payload(n, cap, shape) <= cap.c || n.keys.length < 2) return { whole: n };
     const out = buildInterior(n.keys, n.children, cap, edited, generation, true);
     if (out === null) throw new Error("insert-path interior split always has a valid split point");
@@ -2404,7 +2417,7 @@ function* nodeInsertSteps(
     // This node's separators are unchanged, so it cannot overflow — rebuild whole.
     const children = n.children.slice();
     children[i] = residentRef(sub.whole);
-    return { whole: copyInterior(n, n.keys.slice(), children, true, generation) };
+    return { whole: copyInterior(n, n.keys, children, true, generation) };
   }
   if (isLeaf(sub.left) && sub.more.length === 0) {
     const ev = yield* evenLeavesSteps(n, i, sub, key, generation, src, cap, shape);
@@ -2436,6 +2449,30 @@ function* nodeInsertSteps(
 
 type RemOut = { ok: boolean; node: PNode; removed: Row | undefined };
 
+// A view of the existing selection, bounded by the next gap, leaf or 512 hits.
+export interface DeleteRun {
+  keys: readonly { key: Uint8Array }[];
+  start: number;
+  count: number;
+}
+
+function removeSpan(n: PNode, index: number, count: number, shape: LeafShape): void {
+  trackWeight(n);
+  n.sizes = undefined;
+  if (n.wsum !== undefined) {
+    for (let i = index; i < index + count; i++) n.wsum -= n.weights[i]!;
+  }
+  if (n.lazyBase !== undefined) {
+    n.lazy!.splice(index, count);
+    rowSetChanged(n, shape.sizer);
+  }
+  if (n.keys.length) {
+    n.keys.splice(index, count);
+    n.vals.splice(index, count);
+  }
+  n.weights.splice(index, count);
+}
+
 // nodeRemove is the recursive delete. It descends to the holding LEAF (a separator equal to the key
 // just routes right — it is never itself deleted or replaced; separators may go stale, format.md
 // "Delete"). Returns the rebuilt subtree (possibly underfull — the caller rebalances it) and the
@@ -2450,12 +2487,32 @@ function* nodeRemoveSteps(
   src: LeafSource | null,
   cap: Cap,
   shape: LeafShape,
+  run?: DeleteRun,
 ): Steps<RemOut> {
   let n = node;
   if (isLeaf(n)) {
     const { index, found } = search(n, key);
     if (!found) return { ok: false, node: n, removed: undefined };
-    if (lazyCopies(n, generation, shape)) n = lazyCopy(n, generation, shape.sizer); // see nodeInsertSteps
+    if (run && nodeLen(n) >= 16) {
+      const limit = Math.min(512, run.keys.length - run.start, nodeLen(n) - index);
+      while (
+        run.count < limit &&
+        compareKeyAt(n, index + run.count, run.keys[run.start + run.count]!.key) === 0
+      )
+        run.count++;
+      if (run.count === nodeLen(n)) {
+        return { ok: true, node: newLeaf([], [], [], generation), removed: undefined };
+      }
+    }
+    if (lazyCopies(n, generation, shape)) n = lazyCopy(n, generation, shape.sizer);
+    if (run && run.count > 1) {
+      if (!ownedBy(n, generation)) {
+        const { keys, vals, weights } = decodedParts(n);
+        n = newLeaf(keys, vals, weights, generation);
+      }
+      removeSpan(n, index, run.count, shape);
+      return { ok: true, node: n, removed: undefined };
+    }
     if (ownedBy(n, generation)) {
       trackWeight(n);
       if (n.lazyBase !== undefined) {
@@ -2516,6 +2573,7 @@ function* nodeRemoveSteps(
     src,
     cap,
     shape,
+    run,
   );
   if (!res.ok) return { ok: false, node: n, removed: undefined };
   let rebuilt = n;
@@ -2524,11 +2582,19 @@ function* nodeRemoveSteps(
   } else {
     const children = n.children.slice();
     children[i] = residentRef(res.node);
-    rebuilt = copyInterior(n, n.keys.slice(), children, true, generation);
+    rebuilt = copyInterior(n, n.keys, children, true, generation);
   }
   return {
     ok: true,
-    node: yield* rebalanceChildSteps(rebuilt, i, generation, src, cap, shape),
+    node: yield* rebalanceChildSteps(
+      rebuilt,
+      i,
+      !!run && run.count > 1,
+      generation,
+      src,
+      cap,
+      shape,
+    ),
     removed: res.removed,
   };
 }
@@ -2557,6 +2623,7 @@ function ownedBy(n: PNode, generation: MutationGeneration): boolean {
 function* rebalanceChildSteps(
   n: PNode,
   i: number,
+  bulk: boolean,
   generation: MutationGeneration,
   src: LeafSource | null,
   cap: Cap,
@@ -2575,11 +2642,11 @@ function* rebalanceChildSteps(
     // with — its own parent merges IT away; the root case collapses in PMap.remove.
     return n;
   }
-  if (!isLeaf(child) && emptyUnarySubtree(child)) {
+  if ((bulk || !isLeaf(child)) && emptyUnarySubtree(child)) {
     const parent = ownedBy(n, generation)
       ? n
       : copyInterior(n, n.keys.slice(), n.children.slice(), false, generation);
-    parent.sameKeys = false;
+    editSeparators(parent);
     parent.keys.splice(Math.min(i, parent.keys.length - 1), 1);
     parent.children.splice(i, 1);
     return parent;
@@ -2680,7 +2747,7 @@ function* mergeAtSteps(
   const parent = ownedBy(n, generation)
     ? n
     : copyInterior(n, n.keys.slice(), n.children.slice(), false, generation);
-  parent.sameKeys = false; // past every abandon rule: the parent's separators change
+  editSeparators(parent); // past every abandon rule: the parent's separators change
   if (merged.whole !== null) {
     parent.keys.splice(j, 1);
     parent.children[j] = residentRef(merged.whole);

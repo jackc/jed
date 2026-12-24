@@ -5838,6 +5838,42 @@ off_min = 9999
 off_max = 9999
 
 [[bench]]
+name = "delete_indexed_runs_rollback"
+description = "Indexed range DELETE with retained holes every 128 rows on 100k rows, rolled back"
+dataset = "scratch"
+kind = "write_rollback"
+sql = "DELETE FROM del_orders WHERE id BETWEEN $1 AND $2 AND id % 128 <> 0"
+warmup = 2
+iterations = 19
+seed = 4816
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS del_orders",
+  "CREATE TABLE del_orders (id bigint PRIMARY KEY, v bigint, note text)",
+  "INSERT INTO del_orders WITH RECURSIVE g(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM g WHERE x < 100000) SELECT x, x * 7, 'note-' || x FROM g",
+  "CREATE INDEX del_v ON del_orders (v)"
+]
+
+[bench.setup_sql_override]
+sqlite = [
+  "DROP TABLE IF EXISTS del_orders",
+  "CREATE TABLE del_orders (id INTEGER PRIMARY KEY, v INTEGER, note TEXT)",
+  "INSERT INTO del_orders WITH RECURSIVE g(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM g WHERE x < 100000) SELECT x, x * 7, 'note-' || x FROM g",
+  "CREATE INDEX del_v ON del_orders (v)"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 90000
+
+[[bench.param]]
+gen = "int_window"
+base = 0
+off_min = 9999
+off_max = 9999
+
+[[bench]]
 name = "delete_insert_churn"
 description = "1000 PK re-keys per transaction on 100k rows (each a remove plus a right-edge insert), rolled back"
 dataset = "scratch"

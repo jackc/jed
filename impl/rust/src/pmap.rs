@@ -237,6 +237,52 @@ fn child(node: &Node, i: usize, src: Option<&dyn LeafSource>) -> Result<Arc<Node
     }
 }
 
+/// A path copy shares only the separator directory, never the old subtree.
+/// Leaf keys stay inline and use the ordinary shorter-side edit buffer.
+#[derive(Clone)]
+pub(crate) enum NodeKeys {
+    Leaf(LeafVec<Vec<u8>>),
+    Separators(Arc<LeafVec<Vec<u8>>>),
+}
+
+impl NodeKeys {
+    fn separators(keys: Vec<Vec<u8>>) -> Self {
+        Self::Separators(Arc::new(keys.into()))
+    }
+
+    fn into_vec(self) -> Vec<Vec<u8>> {
+        match self {
+            Self::Leaf(keys) => keys.into_vec(),
+            Self::Separators(keys) => Arc::unwrap_or_clone(keys).into_vec(),
+        }
+    }
+}
+
+impl Default for NodeKeys {
+    fn default() -> Self {
+        Self::Leaf(LeafVec::new())
+    }
+}
+
+impl std::ops::Deref for NodeKeys {
+    type Target = LeafVec<Vec<u8>>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Leaf(keys) => keys,
+            Self::Separators(keys) => keys,
+        }
+    }
+}
+
+impl std::ops::DerefMut for NodeKeys {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Leaf(keys) => keys,
+            Self::Separators(keys) => Arc::make_mut(keys),
+        }
+    }
+}
+
 /// One B+tree node. A **decoded leaf** has no children and
 /// `keys.len() == vals.len() == weights.len()`; a **packed leaf** keeps all three in its page-backed
 /// `packed` representation and leaves those vectors empty; a **lazy leaf** (`lazy`) is a dirty
@@ -246,7 +292,7 @@ fn child(node: &Node, i: usize, src: Option<&dyn LeafSource>) -> Result<Arc<Node
 /// behind `Arc`; a mutation clones the shared/published portion of the root→leaf path, may edit a
 /// unique dirty suffix in place, and shares every untouched subtree.
 pub(crate) struct Node {
-    pub(crate) keys: LeafVec<Vec<u8>>,
+    pub(crate) keys: NodeKeys,
     /// The decoded value rows, one per key (a lazy leaf holds an empty placeholder, here and in
     /// `keys`, for each row it still reads from its page — [`LazyLeaf`]) — populated for a
     /// **Decoded leaf** (a writer's
@@ -307,7 +353,7 @@ impl Node {
     /// A fresh **dirty leaf** (page `0`) — every copy-on-write leaf rebuild goes through here.
     fn new_leaf(keys: Vec<Vec<u8>>, vals: Vec<Row>, weights: Vec<u32>) -> Arc<Node> {
         Arc::new(Node {
-            keys: keys.into(),
+            keys: NodeKeys::Leaf(keys.into()),
             vals: vals.into(),
             wsum: weights.iter().map(|&w| w as usize).sum(),
             weights: weights.into(),
@@ -345,7 +391,7 @@ impl Node {
 
     /// A fresh **dirty interior** node (page `0`) — separators + children, no records (v24).
     fn new_interior(keys: Vec<Vec<u8>>, children: Vec<Child>) -> Arc<Node> {
-        Arc::new(Node::interior(keys, children))
+        Arc::new(Node::interior(NodeKeys::separators(keys), children))
     }
 
     /// A fresh dirty interior with no origin -- what the deferred-interior fold writes in place of a
@@ -358,20 +404,15 @@ impl Node {
     /// origin: the copy the catalog tree's migration makes of each ancestor of the node it moves
     /// (format.rs `catalog_tree::cat_migrate`).
     pub(crate) fn copy_with_children(from: &Node, children: Vec<Child>) -> Arc<Node> {
-        Arc::new(Node::copy_interior(
-            from,
-            from.keys.to_vec(),
-            children,
-            true,
-        ))
+        Arc::new(Node::copy_interior(from, from.keys.clone(), children, true))
     }
 
     /// The bare dirty interior behind [`Node::new_interior`], for a caller that edits it before
     /// sharing it (the delete path-copy rebalances the rebuilt parent in place).
-    fn interior(keys: Vec<Vec<u8>>, children: Vec<Child>) -> Node {
+    fn interior(keys: NodeKeys, children: Vec<Child>) -> Node {
         debug_assert_eq!(children.len(), keys.len() + 1, "interior child count");
         Node {
-            keys: keys.into(),
+            keys,
             vals: LeafVec::new(),
             weights: LeafVec::new(),
             children,
@@ -396,7 +437,7 @@ impl Node {
         page: PageRef,
     ) -> Arc<Node> {
         Arc::new(Node {
-            keys: keys.into(),
+            keys: NodeKeys::Leaf(keys.into()),
             vals: vals.into(),
             wsum: weights.iter().map(|&w| w as usize).sum(),
             weights: weights.into(),
@@ -419,9 +460,13 @@ impl Node {
         children: Vec<Child>,
         page: PageRef,
     ) -> Arc<Node> {
+        Self::persisted_interior(NodeKeys::separators(keys), children, page)
+    }
+
+    fn persisted_interior(keys: NodeKeys, children: Vec<Child>, page: PageRef) -> Arc<Node> {
         debug_assert_eq!(children.len(), keys.len() + 1, "interior child count");
         Arc::new(Node {
-            keys: keys.into(),
+            keys,
             vals: LeafVec::new(),
             weights: LeafVec::new(),
             children,
@@ -442,7 +487,7 @@ impl Node {
     /// the buffer pool wraps it in an `Arc` (paging.rs). A leaf has no children.
     pub(crate) fn leaf_loaded_packed(packed: PackedLeaf, page: PageRef) -> Node {
         Node {
-            keys: LeafVec::new(),
+            keys: NodeKeys::default(),
             vals: LeafVec::new(),
             weights: LeafVec::new(),
             children: Vec::new(),
@@ -473,7 +518,7 @@ impl Node {
     /// `same_keys` is kept only when the separators are `from`'s unchanged.
     fn copy_interior(
         from: &Node,
-        keys: Vec<Vec<u8>>,
+        keys: NodeKeys,
         children: Vec<Child>,
         keys_unchanged: bool,
     ) -> Node {
@@ -1039,7 +1084,7 @@ impl Node {
         let (keys, vals, weights) = self.decoded_parts()?;
         let wsum = weights.iter().map(|&w| w as usize).sum();
         let out = Node {
-            keys: keys.into(),
+            keys: NodeKeys::Leaf(keys.into()),
             vals: vals.into(),
             weights: weights.into(),
             children: Vec::new(),
@@ -1065,7 +1110,7 @@ impl Node {
     /// ([`materialize`](Self::materialize), [`decoded_parts`](Self::decoded_parts)).
     fn lazy_copy(node: &Arc<Node>) -> Node {
         let mut out = Node {
-            keys: LeafVec::new(),
+            keys: NodeKeys::default(),
             vals: LeafVec::new(),
             weights: LeafVec::new(),
             children: Vec::new(),
@@ -1110,7 +1155,7 @@ impl Node {
         if self.keys.is_empty()
             && let Some(lz) = &self.lazy
         {
-            self.keys = vec![Vec::new(); lz.at.len()].into();
+            self.keys = NodeKeys::Leaf(vec![Vec::new(); lz.at.len()].into());
             self.vals = vec![Vec::new(); lz.at.len()].into();
         }
     }
@@ -1338,6 +1383,23 @@ impl Node {
                 col_dirty: None,
             };
             sz.remeasure(shape, cap, &view, redo);
+        }
+    }
+
+    /// Remove consecutive hits without decoding the surviving packed rows.
+    fn remove_span(&mut self, i: usize, count: usize) {
+        *self.sizes_mut() = None;
+        let end = i + count;
+        if let Some(lz) = self.lazy.as_deref_mut() {
+            lz.at.drain(i..end);
+            lz.row_set_changed();
+        }
+        if !self.keys.is_empty() {
+            self.keys.drain(i..end);
+            self.vals.drain(i..end);
+        }
+        for weight in self.weights.drain(i..end) {
+            self.wsum -= weight as usize;
         }
     }
 
@@ -2226,7 +2288,14 @@ impl PMap {
         src: Option<&dyn LeafSource>,
     ) -> Result<Option<Row>> {
         let mut row = None;
-        self.remove_mode(key, Some(&mut row), cap, shape, src)?;
+        self.remove_mode(
+            key,
+            Some(&mut row),
+            &mut std::iter::empty(),
+            cap,
+            shape,
+            src,
+        )?;
         Ok(row)
     }
 
@@ -2239,26 +2308,27 @@ impl PMap {
         shape: &LeafShape,
         src: Option<&dyn LeafSource>,
     ) -> Result<bool> {
-        self.remove_mode(key, None, cap, shape, src)
+        Ok(self.remove_mode(key, None, &mut std::iter::empty(), cap, shape, src)? != 0)
     }
 
-    /// Remove `key`, handing the removed row to `out` when the caller wants it. Returns whether
-    /// `key` was present.
-    fn remove_mode(
+    /// Remove one key or a run of adjacent DELETE hits. Only the returned
+    /// count advances the caller's selection, even if we peeked at a gap.
+    pub(crate) fn remove_mode<'a>(
         &mut self,
         key: &[u8],
         out: Option<&mut Option<Row>>,
+        more: &mut dyn Iterator<Item = &'a [u8]>,
         cap: Cap,
         shape: &LeafShape,
         src: Option<&dyn LeafSource>,
-    ) -> Result<bool> {
+    ) -> Result<usize> {
         let Some(root) = self.root.as_mut() else {
-            return Ok(false);
+            return Ok(0);
         };
         // `node_remove` leaves `root` untouched when the key is absent, else points it at the
         // post-delete subtree (edited in place when uniquely owned and dirty, else path-copied).
-        let removed = node_remove(root, key, out, src, cap, shape)?;
-        if removed {
+        let removed = node_remove(root, key, out, more, src, cap, shape)?;
+        if removed != 0 {
             // The root may have drained: an empty leaf becomes the empty map; a 0-key interior
             // root hands the root down a level (height shrinks). The root is exempt from the
             // underfull rule, so no rebalance here. A root reached by a removal is decoded (a
@@ -2271,7 +2341,7 @@ impl PMap {
                 };
             }
             self.count = self.count.map(|n| {
-                n.checked_sub(1)
+                n.checked_sub(removed as i64)
                     .expect("a removed row implies a positive row count")
             });
         }
@@ -2326,8 +2396,8 @@ impl PMap {
             // The rebuilt interior keeps its keys AND its page id — its serialized bytes are
             // unchanged (children reference the same pages), so it must stay clean or the next
             // incremental commit would rewrite the whole spine every time.
-            Some(Node::loaded_interior(
-                node.keys.to_vec(),
+            Some(Node::persisted_interior(
+                node.keys.clone(),
                 children,
                 node.page_ref(),
             ))
@@ -2886,9 +2956,9 @@ fn even_leaves(
             keys.append(&mut sk);
             vals.append(&mut sv);
         }
-        keys.extend(std::mem::take(&mut l.keys));
+        keys.extend(std::mem::take(&mut l.keys).into_vec());
         vals.extend(std::mem::take(&mut l.vals));
-        keys.extend(std::mem::take(&mut r.keys));
+        keys.extend(std::mem::take(&mut r.keys).into_vec());
         vals.extend(std::mem::take(&mut r.vals));
         if s > i {
             keys.append(&mut sk);
@@ -3078,7 +3148,7 @@ fn node_insert(
             children[i] = Child::Resident(c);
             Ok(Ins::Whole(Arc::new(Node::copy_interior(
                 node,
-                node.keys.to_vec(),
+                node.keys.clone(),
                 children,
                 true,
             ))))
@@ -3089,7 +3159,7 @@ fn node_insert(
             children[i] = Child::Resident(c);
             Ok(Ins::Whole(Arc::new(Node::copy_interior(
                 node,
-                node.keys.to_vec(),
+                node.keys.clone(),
                 children,
                 true,
             ))))
@@ -3111,10 +3181,7 @@ fn node_insert(
                 children[j] = Child::Resident(l);
                 children[j + 1] = Child::Resident(r);
                 return Ok(Ins::Whole(Arc::new(Node::copy_interior(
-                    node,
-                    keys.into_vec(),
-                    children,
-                    false,
+                    node, keys, children, false,
                 ))));
             }
             let edited = absorb_split(&mut keys, &mut children, i, left, sep, right, more);
@@ -3152,45 +3219,63 @@ fn underfull(node: &Node, cap: Cap, shape: &LeafShape) -> bool {
 /// the same removal, merge, and split decisions on the same entry lists, so the resulting tree —
 /// its node boundaries, separators, and therefore its serialized bytes — is identical; only the
 /// number of node copies differs.
-fn node_remove(
+fn node_remove<'a>(
     node: &mut Arc<Node>,
     key: &[u8],
     mut out: Option<&mut Option<Row>>,
+    more: &mut dyn Iterator<Item = &'a [u8]>,
     src: Option<&dyn LeafSource>,
     cap: Cap,
     shape: &LeafShape,
-) -> Result<bool> {
+) -> Result<usize> {
     if node.is_leaf() {
         let Ok(i) = node.search(key) else {
-            return Ok(false);
+            return Ok(0);
         };
+        let mut count = 1;
+        let len = node.len();
+        while out.is_none() && len >= 16 && count < 512 && i + count < len {
+            let Some(next) = more.next() else { break };
+            if !node.cmp_key_at(i + count, next).is_eq() {
+                break;
+            }
+            count += 1;
+        }
+        if count > 1 && count == len {
+            *node = Node::new_leaf(Vec::new(), Vec::new(), Vec::new());
+            return Ok(count);
+        }
         let dirty = node.page.load(Ordering::Relaxed) == 0;
-        if dirty && let Some(leaf) = Arc::get_mut(node) {
+        if !dirty || Arc::get_mut(node).is_none() {
+            if leaf_lazy::on() && (node.packed.is_some() || (dirty && node.lazy.is_some())) {
+                *node = Arc::new(Node::lazy_copy(node));
+            } else {
+                let (mut keys, mut vals, mut weights) = node.decoded_parts()?;
+                if let Some(out) = out.as_deref_mut() {
+                    *out = Some(vals.remove(i));
+                } else {
+                    vals.drain(i..i + count);
+                }
+                keys.drain(i..i + count);
+                weights.drain(i..i + count);
+                *node = Node::new_leaf(keys, vals, weights);
+                return Ok(count);
+            }
+        }
+        let leaf = Arc::get_mut(node).expect("exclusive dirty leaf");
+        if count > 1 {
+            leaf.remove_span(i, count);
+        } else {
             leaf.leaf_delete(i, key, out, cap, shape)?;
-            return Ok(true);
         }
-        if leaf_lazy::on() && (node.packed.is_some() || (dirty && node.lazy.is_some())) {
-            let mut copy = Node::lazy_copy(node); // see `node_insert`
-            copy.leaf_delete(i, key, out, cap, shape)?;
-            *node = Arc::new(copy);
-            return Ok(true);
-        }
-        let (mut keys, mut vals, mut weights) = node.decoded_parts()?;
-        keys.remove(i);
-        let removed = vals.remove(i);
-        weights.remove(i);
-        *node = Node::new_leaf(keys, vals, weights);
-        if let Some(out) = out.as_deref_mut() {
-            *out = Some(removed);
-        }
-        return Ok(true);
+        return Ok(count);
     }
     let i = node.child_slot(key);
     if node.page.load(Ordering::Relaxed) == 0
         && let Some(parent) = Arc::get_mut(node)
     {
         let removed = match &mut parent.children[i] {
-            Child::Resident(c) => node_remove(c, key, out, src, cap, shape)?,
+            Child::Resident(c) => node_remove(c, key, out, more, src, cap, shape)?,
             Child::OnDisk(page) => {
                 // Fault the untouched leaf; it becomes a resident (rebuilt, dirty) child only when
                 // the key was actually there.
@@ -3203,29 +3288,29 @@ fn node_remove(
                         )
                     }
                 };
-                let removed = node_remove(&mut c, key, out, src, cap, shape)?;
-                if removed {
+                let removed = node_remove(&mut c, key, out, more, src, cap, shape)?;
+                if removed != 0 {
                     parent.children[i] = Child::Resident(c);
                 }
                 removed
             }
         };
-        if removed {
-            rebalance_child(parent, i, src, cap, shape)?;
+        if removed != 0 {
+            rebalance_child(parent, i, removed > 1, src, cap, shape)?;
         }
         return Ok(removed);
     }
     // Shared or published: path-copy. The local `Arc` clone keeps a resident child from looking
     // unique, so the whole remaining path below a shared node is copied too.
     let mut c = child(node, i, src)?;
-    let removed = node_remove(&mut c, key, out, src, cap, shape)?;
-    if !removed {
-        return Ok(false);
+    let removed = node_remove(&mut c, key, out, more, src, cap, shape)?;
+    if removed == 0 {
+        return Ok(0);
     }
     let mut children = node.children.clone();
     children[i] = Child::Resident(c);
-    let mut rebuilt = Node::copy_interior(node, node.keys.to_vec(), children, true);
-    rebalance_child(&mut rebuilt, i, src, cap, shape)?;
+    let mut rebuilt = Node::copy_interior(node, node.keys.clone(), children, true);
+    rebalance_child(&mut rebuilt, i, removed > 1, src, cap, shape)?;
     *node = Arc::new(rebuilt);
     Ok(removed)
 }
@@ -3237,6 +3322,7 @@ fn node_remove(
 fn rebalance_child(
     node: &mut Node,
     i: usize,
+    bulk: bool,
     src: Option<&dyn LeafSource>,
     cap: Cap,
     shape: &LeafShape,
@@ -3251,9 +3337,10 @@ fn rebalance_child(
         return Ok(());
     }
     let child = node.children[i].resident();
-    if !child.is_leaf() && empty_unary_subtree(child) {
+    if (bulk || !child.is_leaf()) && empty_unary_subtree(child) {
         node.same_keys = false;
-        node.keys.remove(i.min(node.keys.len() - 1));
+        let j = i.min(node.keys.len() - 1);
+        node.keys.remove(j);
         node.children.remove(i);
         return Ok(());
     }
@@ -3767,7 +3854,7 @@ mod tests {
             }
             // Subtree keys respect the bounding separators: lo ≤ key < hi (lo inclusive because a
             // separator equals the right subtree's first key at split time).
-            for k in &node.keys {
+            for k in node.keys.iter() {
                 if let Some(lo) = lo {
                     assert!(k.as_slice() >= lo, "key below its subtree's low separator");
                 }

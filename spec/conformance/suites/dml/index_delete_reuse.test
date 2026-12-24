@@ -63,3 +63,33 @@ SELECT id, v FROM items WHERE id >= 1414 AND id <= 1415 ORDER BY id
 7070
 1415
 7075
+
+# A structural edit after an earlier private edit must detach shared
+# separators and leave the snapshot intact.
+statement ok
+BEGIN
+
+statement ok
+UPDATE items SET v = 0 WHERE id = 2048
+
+statement ok
+DELETE FROM items WHERE id >= 2 AND id < 4000 AND id % 1024 <> 0
+
+query II nosort
+SELECT id, v FROM items WHERE id >= 2047 AND id <= 2049 ORDER BY id
+----
+2048
+0
+
+statement ok
+ROLLBACK
+
+query II nosort
+SELECT id, v FROM items WHERE id >= 2047 AND id <= 2049 ORDER BY id
+----
+2047
+10235
+2048
+10240
+2049
+10245
