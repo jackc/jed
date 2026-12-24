@@ -337,7 +337,7 @@ const KEY_CHUNK_FIRST = 4;
 // keyChunker returns keyAt for a scan that emits keys in one direction: from a Packed leaf that
 // stores a shared prefix it builds keys a chunk at a time into one transient buffer the scan holds
 // (never the leaf), so a scan that stops early builds few. Every other leaf lends its keys.
-function keyChunker(reverse: boolean): (n: PNode, i: number) => Uint8Array {
+export function keyChunker(reverse: boolean): (n: PNode, i: number) => Uint8Array {
   let node: PNode | null = null;
   let from = 0;
   let chunk = 0;

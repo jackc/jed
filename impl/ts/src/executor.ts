@@ -821,6 +821,7 @@ import {
   colIsNull,
   compareBytes,
   isPointBound,
+  keyChunker,
   unboundedBound,
 } from "./pmap.ts";
 import {
@@ -33529,35 +33530,43 @@ export class Engine {
         const index = snap.indexStore(ib.nameKey);
         const touched = plan.relMasks[ri]!;
         const cover = integerCover(snap.table(rel.tableName)!, ib.nameKey, touched);
-        const height = store.height();
+        // One generator per leaf. For fixed-width hits the logical table
+        // descent always costs the tree height, including a covered hit.
+        const readKey = keyChunker(false);
+        const fixedCost =
+          COSTS.pageRead * BigInt(store.height()) + COSTS.indexFetch + COSTS.storageRowRead;
+        const spillable = store.anySpillableTouched(touched);
         const result: Row[] = [];
         meter.charge(BigInt(index.overlapNodeCount(built.bound)) * COSTS.pageRead);
-        yield* index.scanRangeSteps(built.bound, function* (key): Steps<boolean> {
-          if (shouldCooperate()) yield COOPERATE;
-          meter.guard();
-          let row: Row;
-          let pages = height;
-          let slabs = 0;
-          if (cover) row = decodeCoveredRow(key, cover, touched.length);
-          else {
-            const rowKey = indexEntryRowKey(key, built.prefixLen, ib.suffix);
-            if (!rowKey) throw engineError("data_corrupted", "invalid index entry");
-            const u = yield* store.getWithUnitsSteps(rowKey, touched);
-            if (u.row === undefined)
-              throw engineError("data_corrupted", "an index entry references a stored row");
-            row = yield* store.resolveColumnsBufferingSteps(u.row, touched, buffer);
-            pages = u.pages;
-            slabs = u.slabs;
+        yield* index.foldLeavesMaskedSteps(built.bound, function* (leaf, first, last) {
+          for (let i = first; i <= last; i++) {
+            if (shouldCooperate()) yield COOPERATE;
+            meter.guard();
+            const key = readKey(leaf, i);
+            let cost = fixedCost;
+            let row: Row | undefined;
+            if (cover) row = decodeCoveredRow(key, cover, touched.length);
+            else {
+              const rowKey = indexEntryRowKey(key, built.prefixLen, ib.suffix);
+              if (!rowKey) throw engineError("data_corrupted", "invalid index entry");
+              if (spillable) {
+                const u = yield* store.getWithUnitsSteps(rowKey, touched);
+                row = u.row;
+                cost =
+                  COSTS.pageRead * BigInt(u.pages) +
+                  COSTS.valueDecompress * BigInt(u.slabs) +
+                  COSTS.indexFetch +
+                  COSTS.storageRowRead;
+              } else row = yield* store.getSteps(rowKey);
+              if (row === undefined)
+                throw engineError("data_corrupted", "an index entry references a stored row");
+              if (row.some((v, c) => touched[c] && v.kind === "unfetched"))
+                row = yield* store.resolveColumnsBufferingSteps(row, touched, buffer);
+            }
+            meter.charge(cost);
+            meter.admitRowMasked(row, mask);
+            result.push(row);
           }
-          meter.charge(
-            COSTS.pageRead * BigInt(pages) +
-              COSTS.valueDecompress * BigInt(slabs) +
-              COSTS.indexFetch +
-              COSTS.storageRowRead,
-          );
-          meter.admitRowMasked(row, mask);
-          result.push(row);
-          return true;
         });
         return result;
       }
