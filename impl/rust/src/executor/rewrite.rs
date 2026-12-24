@@ -369,6 +369,9 @@ pub(crate) fn rewrite_where(plan: &mut SelectPlan) {
             where_split = true;
             continue;
         }
+        if let Some(pair) = necessary_filters(plan, c) {
+            pushes.extend(pair);
+        }
         residual.push(pos);
     }
     drop(conjuncts);
@@ -624,6 +627,62 @@ fn literal_comparison_false(c: &RExpr) -> bool {
     }
     estimator_literal_cmp(&lhs, &rhs)
         .is_some_and(|order| !estimator_comparison_satisfied(order, *op))
+}
+
+// Both inputs must pass their own OR. Keep the original disjunction
+// above the join, because a crossed pair may pass both scan predicates.
+fn necessary_filters(plan: &SelectPlan, c: &RExpr) -> Option<[PushedConjunct; 2]> {
+    fn slot(e: &RExpr) -> Option<usize> {
+        if let RExpr::Compare {
+            op: CmpOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } = e
+            && let RExpr::Column(index) = lhs.as_ref()
+            && estimator_literal(rhs)
+        {
+            Some(*index)
+        } else {
+            None
+        }
+    }
+    let RExpr::Or(l, r, _) = c else { return None };
+    let (RExpr::And(a, b, _), RExpr::And(x, y, _)) = (l.as_ref(), r.as_ref()) else {
+        return None;
+    };
+    if !pushdown_safe(c)
+        || plan.joins.iter().any(|j| {
+            !matches!(j.kind, JoinKind::Inner | JoinKind::Cross)
+                || j.on.as_ref().is_some_and(|on| !pushdown_safe(on))
+        })
+        || plan
+            .rels
+            .iter()
+            .any(|r| r.lateral || r.derived.is_some() || r.cte.is_some() || r.srf.is_some())
+    {
+        return None;
+    }
+    let (sa, sb) = (slot(a)?, slot(b)?);
+    let (x, y) = if sa == slot(x)? { (x, y) } else { (y, x) };
+    if sa != slot(x)? || sb != slot(y)? {
+        return None;
+    }
+    let (i, j) = (relation_of_slot(plan, sa)?, relation_of_slot(plan, sb)?);
+    if i == j {
+        return None;
+    }
+    let filter = |ri, l: &RExpr, r: &RExpr| PushedConjunct {
+        ri,
+        body: false,
+        on: false,
+        expr: RExpr::Or(
+            Box::new(clone_pushdown_safe(l)),
+            Box::new(clone_pushdown_safe(r)),
+            None,
+        ),
+    };
+    Some([filter(i, a, x), filter(j, b, y)])
 }
 
 /// The one relation whose columns `c` references; `None` when it references none or several. Every

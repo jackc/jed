@@ -14,6 +14,25 @@ import (
 	"jed-bench/internal/bench"
 )
 
+// Read the run profile once, outside measured opens.
+var limits = jed.SessionOptions{
+	MaxCost:             benchLimit("MAX_COST"),
+	LifetimeMaxCost:     benchLimit("LIFETIME_MAX_COST"),
+	MaxQueryMemoryBytes: benchLimit("MAX_QUERY_MEMORY_BYTES"),
+}
+
+func benchLimit(key string) int64 {
+	s := os.Getenv("JED_BENCH_" + key)
+	if s == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 {
+		panic("invalid benchmark limit " + key)
+	}
+	return n
+}
+
 func main() {
 	bench.Main(bench.Config{
 		Engine: "jed", Lang: "go", Variant: "core", Open: open, OpenRelaxed: openRelaxed,
@@ -46,7 +65,7 @@ func openScratch(dataDir string, synchronous jed.Synchronous) (bench.Engine, err
 		return nil, err
 	}
 	e.db = db
-	e.sess, err = db.Session(jed.SessionOptions{})
+	e.sess, err = db.Session(limits)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -81,7 +100,7 @@ func openWith(dataDir, dataset string, cacheBytes int) (bench.Engine, error) {
 		return nil, err
 	}
 	e.db = db
-	e.sess, err = db.Session(jed.SessionOptions{})
+	e.sess, err = db.Session(limits)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -321,7 +340,7 @@ func (s *jedStmt) Close() error { return nil }
 func (e *engine) NewReaderPool(n int) (bench.ReaderPool, error) {
 	readers := make([]*jed.Session, n)
 	for i := range readers {
-		s, err := e.db.Session(jed.SessionOptions{})
+		s, err := e.db.Session(limits)
 		if err != nil {
 			return nil, err
 		}
@@ -381,7 +400,7 @@ func (r jedReader) Query(sql string, args []any, sum *bench.Checksum) (int, erro
 }
 
 func (e *engine) ObserveInt(sqlText string) (int64, error) {
-	s, err := e.db.Session(jed.SessionOptions{})
+	s, err := e.db.Session(limits)
 	if err != nil {
 		return 0, err
 	}

@@ -252,7 +252,7 @@ func (db *engine) queryStmt(stmt statement, params []Value, sc *stmtCache, ic *i
 	} else if ok {
 		return db.attachBlockPoison(rows), nil
 	}
-	if rows, ok, err := db.tryDeferredQuery(stmt, params); err != nil {
+	if rows, ok, err := db.tryDeferredQuery(stmt, params, sc); err != nil {
 		return nil, db.poisonOnLaneErr(err)
 	} else if ok {
 		return db.attachBlockPoison(rows), nil

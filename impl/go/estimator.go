@@ -3133,6 +3133,11 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 		visitedPairs = ceilEstimateMulDiv(outerCalls, fullPairs, outer.root.rows)
 	}
 
+	if sp.pullsProbeDriver() && outerCalls < outer.root.rows {
+		outer.root.rows = outerCalls
+		outer.root.units[estimatorUnitStorageRowRead] = outerCalls
+		outer.nodes[0] = outer.root
+	}
 	root := addPlanEstimates(outer.root, inner.root)
 	if boundByOuter && outerCalls >= repeatedProbeThreshold && inner.root.units[estimatorUnitIndexFetch] == 0 {
 		addPlanUnit(&root, estimatorUnitIndexFetch, outerCalls)

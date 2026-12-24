@@ -521,7 +521,14 @@ impl Engine {
         };
         let mut inputs: Vec<_> = (0..n).map(|_| self.blocking_spool()).collect();
         let mut rel_work = vec![0i64; n];
+        let mut driver = self.ordered_probe_driver(plan, meter)?;
+        if driver.is_some() {
+            rel_work[order[0]] = meter.accrued - start_cost;
+        }
         for ri in scan_order {
+            if driver.is_some() && ri == order[0] {
+                continue;
+            }
             if plan.rels[ri].lateral || plan.phys.rel_inl_bounds[ri].is_some() {
                 continue;
             }
@@ -569,7 +576,20 @@ impl Engine {
         let join_ons = plan.join_ons();
         if plan.limit != Some(0) {
             let mut scan = rows.into_reader()?;
-            'probe: while let Some(left) = scan.next()? {
+            'probe: loop {
+                let left = if let Some(source) = driver.as_mut() {
+                    let Some(row) =
+                        Self::next_probe_driver(source, &plan.rel_masks[order[0]], meter)?
+                    else {
+                        break;
+                    };
+                    rel_work[order[0]] += COSTS.storage_row_read;
+                    super::exec_emit::place_physical_relation_row(plan, order[0], &row)
+                } else if let Some(left) = scan.next()? {
+                    left
+                } else {
+                    break;
+                };
                 let mut candidates = if plan.phys.rel_inl_bounds[inner].is_some() {
                     let before = meter.accrued;
                     let generated = self.materialize_rel(

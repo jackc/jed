@@ -433,9 +433,33 @@ func (db *engine) planDmCte(lname string, body *cteBody, bindings []*cteBinding,
 // in list order (a later body sees the earlier buffers); (5) fold + EXECUTE the main body with the
 // CTE context. Cost composes like set operations — a sum of the parts.
 func (db *engine) runWith(wq *withQuery, params []Value) (selectResult, error) {
+	return db.runWithDeferred(wq, params, nil, nil)
+}
+
+// The sole expanded input accounts for every persistent relation in this WITH.
+// Keep the plan immutable. Per-run buffers and charges live on the cursor.
+type cachedWith struct {
+	withPlan
+	core     *sharedCore
+	inputs   []estimatorInputSignature
+	producer *selectPlan
+}
+
+func (db *engine) runWithDeferred(wq *withQuery, params []Value, fill *stmtCache, core *sharedCore) (selectResult, error) {
 	bodyQ := wq.Body.AsQuery()
+	primary := ctePrimary{body: &wq.Body}
+	// A single direct reference plans this producer at the reference. Its
+	// definition needs only output metadata, so don't run join search twice.
+	direct := false
+	if len(wq.Ctes) == 1 && !wq.Recursive && bodyQ.Select != nil {
+		t := bodyQ.Select.From
+		direct = t != nil && !t.IsFunc && t.DB == nil && t.Name == wq.Ctes[0].Name &&
+			cteInlineCandidates(wq.Ctes, []int{0}, primary)[0]
+	}
 	planAll := func(ptypes *paramTypes) ([]*cteBinding, queryPlan, error) {
-		bindings, err := db.planCteBindings(wq.Ctes, wq.Recursive, nil, nil, ptypes, ctePrimary{body: &wq.Body})
+		ptypes.metadataOnly = direct
+		bindings, err := db.planCteBindings(wq.Ctes, wq.Recursive, nil, nil, ptypes, primary)
+		ptypes.metadataOnly = false
 		if err != nil {
 			return nil, queryPlan{}, err
 		}
@@ -489,6 +513,18 @@ func (db *engine) runWith(wq *withQuery, params []Value) (selectResult, error) {
 		return selectResult{}, err
 	}
 	db.explainActual.recordParent("WITH", r.cost)
+	if fill != nil && !ptypes.uncacheable && len(bindings) == 1 && bindings[0].expanded &&
+		plan.sel != nil && len(plan.sel.rels) == 1 {
+		rel := plan.sel.rels[0]
+		if rel.cte != nil && *rel.cte == 0 && rel.derived != nil && rel.derived.sel != nil && db.planCacheable(rel.derived.sel) {
+			if inputs, ok := db.estimatorInputs(rel.derived.sel); ok {
+				fill.with.Store(&cachedWith{
+					withPlan: withPlan{bindings: bindings, modes: modes, body: plan},
+					core:     core, producer: rel.derived.sel, inputs: inputs,
+				})
+			}
+		}
+	}
 	return r, nil
 }
 

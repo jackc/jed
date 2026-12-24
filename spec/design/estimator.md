@@ -607,8 +607,10 @@ is the current row-count-only uniform-fanout model; column statistics leave it u
 per-join fanout correlation is not a collected fact. It discounts only final-step work the executor
 actually skips: nested-loop
 candidate/ON visits, hash probes and bucket verification, or repeated INL inner scans. The selected
-left subtree and ordinary base scans remain complete, as does a final hash build. In the
-two-relation case `L` is the selected driver relation.
+left subtree and ordinary base scans remain complete, as does a final hash build,
+except for the two-table ordered PK point-probe path ([cost.md](cost.md) §3).
+That path charges the unrestricted driver scan's structure up front and estimates
+one driver row read per started probe. Keep its full logical population.
 
 An uncorrelated scalar, EXISTS, or IN subquery contributes its subplan once. A correlated subquery
 contributes its subplan and owning predicate work once per estimated invoking outer row, using

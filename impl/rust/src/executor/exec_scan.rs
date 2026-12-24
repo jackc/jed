@@ -1293,6 +1293,7 @@ impl Engine {
         &self,
         ast: &Statement,
         params: &[Value],
+        cache: Option<&PreparedCache>,
     ) -> Result<Option<Rows>> {
         // A write-classified statement (a data-modifying WITH, a sequence mutator) must take the write
         // gate and never streams (streaming.md §7 / sequences.md §4).
@@ -1301,7 +1302,28 @@ impl Engine {
         }
         let query = match ast {
             Statement::SetOp(so) => DeferredQuery::SetOp(so.clone()),
-            Statement::With(wq) => DeferredQuery::With(wq.clone()),
+            Statement::With(wq) => {
+                if let (Some(slot), Some(core), true) = (cache, &self.core, params.is_empty()) {
+                    let core = std::sync::Arc::downgrade(core);
+                    let hit = slot.with.borrow().clone().filter(|c| {
+                        std::sync::Weak::ptr_eq(&c.core, &core)
+                            && expanded_input(&c.plan.body)
+                                .is_some_and(|sp| self.estimator_inputs_match(sp, &c.inputs))
+                    });
+                    if let Some(hit) = hit {
+                        DeferredQuery::CachedWith(hit)
+                    } else {
+                        let fill =
+                            std::ptr::eq(self.read_snap(), &self.committed).then(|| WithFill {
+                                slot: slot.with.clone(),
+                                core,
+                            });
+                        DeferredQuery::With(wq.clone(), fill)
+                    }
+                } else {
+                    DeferredQuery::With(wq.clone(), None)
+                }
+            }
             _ => return Ok(None),
         };
         // Resolve the output column names up front (the `Rows` cursor exposes them before the first
@@ -1309,7 +1331,13 @@ impl Engine {
         // the deferred run produces (the run on first pull reuses `run_set_op`/`run_with` verbatim, so
         // there is no rows/cost drift). A planning error (42P01/42804/…) surfaces at `query()`,
         // matching the eager path.
-        let (column_names, column_types) = self.deferred_column_names(ast)?;
+        let (column_names, column_types) = match &query {
+            DeferredQuery::CachedWith(hit) => (
+                hit.plan.body.column_names().to_vec(),
+                type_names(hit.plan.body.column_types()),
+            ),
+            _ => self.deferred_column_names(ast)?,
+        };
         let stream = DeferredResult {
             engine: self.snapshot_engine(),
             query: Some(query),
@@ -1815,6 +1843,56 @@ impl Engine {
         usize::try_from(k).is_ok_and(|count| count <= self.session.work_mem / row_budget)
     }
 
+    // Share the same driver scan between the eager and spillable top-N paths.
+    pub(crate) fn pulls_probe_driver(plan: &SelectPlan) -> bool {
+        if plan.rels.len() != 2 || !plan.phys.join_pk_ordered {
+            return false;
+        }
+        let outer = super::optimize::physical_rel_ordinal(plan, 0);
+        let inner = super::optimize::physical_rel_ordinal(plan, 1);
+        let Some(ScanBound::Pk(pk)) = &plan.phys.rel_inl_bounds[inner] else {
+            return false;
+        };
+        if pk.eq_cols.len() != pk.member_count
+            || pk.range.is_some()
+            || plan.phys.rel_bounds[outer].is_some()
+            || plan.pushed_local_filter(outer).is_some()
+        {
+            return false;
+        }
+        true
+    }
+    pub(crate) fn ordered_probe_driver(
+        &self,
+        plan: &SelectPlan,
+        meter: &mut Meter,
+    ) -> Result<Option<crate::storage::StoreScan>> {
+        if !Self::pulls_probe_driver(plan) {
+            return Ok(None);
+        }
+        let outer = super::optimize::physical_rel_ordinal(plan, 0);
+        let rel = &plan.rels[outer];
+        let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
+        let bound = KeyBound::unbounded();
+        let (pages, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[outer])?;
+        meter.charge(COSTS.page_read * pages as i64 + COSTS.value_decompress * slabs as i64);
+        Ok(Some(store.store_scan(bound, false)))
+    }
+
+    pub(crate) fn next_probe_driver(
+        scan: &mut crate::storage::StoreScan,
+        mask: &[bool],
+        meter: &mut Meter,
+    ) -> Result<Option<Row>> {
+        let Some(mut row) = scan.next_row()? else {
+            return Ok(None);
+        };
+        meter.checkpoint()?;
+        meter.charge(COSTS.storage_row_read);
+        scan.resolve_columns(&mut row, mask)?;
+        Ok(Some(row))
+    }
+
     /// Streaming two-table INNER/CROSS join whose `ORDER BY` is satisfied by the OUTER (first)
     /// relation's primary-key scan order (cost.md §3 "secondary-index order" companion — the join
     /// top-N). The physical join produces combined rows in `(outer PK, inner key)` order — which
@@ -1844,16 +1922,21 @@ impl Engine {
         let outer_ordinal = super::optimize::physical_rel_ordinal(plan, 0);
         let inner_ordinal = super::optimize::physical_rel_ordinal(plan, 1);
         let mut before = meter.accrued;
-        let left_rows = self.materialize_rel(
-            plan,
-            outer_ordinal,
-            params,
-            outer,
-            &[],
-            stmt_rng,
-            env.ctes,
-            meter,
-        )?;
+        let mut driver = self.ordered_probe_driver(plan, meter)?;
+        let left_rows = if driver.is_some() {
+            Vec::new()
+        } else {
+            self.materialize_rel(
+                plan,
+                outer_ordinal,
+                params,
+                outer,
+                &[],
+                stmt_rng,
+                env.ctes,
+                meter,
+            )?
+        };
         rel_work.insert(outer_ordinal, meter.accrued - before);
         let right_inl = plan.phys.rel_inl_bounds[inner_ordinal].is_some();
         let right_rows = if right_inl {
@@ -1898,7 +1981,23 @@ impl Engine {
                 })
                 .transpose()?;
             let mut passed: i64 = 0;
-            'outer: for left in &left_rows {
+            let mut buffered = left_rows.iter();
+            'outer: loop {
+                let row;
+                let left = if let Some(scan) = driver.as_mut() {
+                    let Some(next) =
+                        Self::next_probe_driver(scan, &plan.rel_masks[outer_ordinal], meter)?
+                    else {
+                        break;
+                    };
+                    *rel_work.entry(outer_ordinal).or_default() += COSTS.storage_row_read;
+                    row = next;
+                    &row
+                } else if let Some(left) = buffered.next() {
+                    left
+                } else {
+                    break;
+                };
                 // The previous outer row's INL re-materialization is consumed (memory.md §5.3).
                 meter.release_rows_masked(&inl_rows, &plan.rel_masks[inner_ordinal]);
                 let hash_rows;

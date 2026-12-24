@@ -16,9 +16,9 @@ statement ok
 INSERT INTO i VALUES (2, 20), (4, 40), (5, 50)
 
 # Two hits fill the window, so the miss, NULL-empty bound, and final hit are never opened.
-# outer full scan: 1 page + 5 rows; two inner point bounds: 2 × (1 page + 1 row);
-# two ON evaluations + two produced = 14.
-# cost: 14
+# outer scan prefix: 1 page + 2 rows; two inner point bounds: 2 × (1 page + 1 row);
+# two ON evaluations + two produced = 11.
+# cost: 11
 query II nosort
 SELECT o.id, i.id FROM o JOIN i ON i.id = o.k ORDER BY o.id LIMIT 2
 ----
@@ -27,8 +27,8 @@ SELECT o.id, i.id FROM o JOIN i ON i.id = o.k ORDER BY o.id LIMIT 2
 2
 5
 
-# LIMIT 0 still materializes the outer source, but opens no inner bound.
-# cost: 6
+# LIMIT 0 opens the driver but reads no rows and makes no probes.
+# cost: 1
 query II nosort
 SELECT o.id, i.id FROM o JOIN i ON i.id = o.k ORDER BY o.id LIMIT 0
 ----
@@ -43,8 +43,8 @@ SELECT o.id, i.id FROM o JOIN i ON i.id = o.k ORDER BY o.id LIMIT 2 OFFSET 2
 4
 
 # A WHERE-derived sibling bound composes with CROSS JOIN. There is no ON evaluation; the residual
-# WHERE is evaluated on the two hits: outer 6 + inner 4 + WHERE 2 + produced 2 = 14.
-# cost: 14
+# WHERE is evaluated on the two hits: outer 3 + inner 4 + WHERE 2 + produced 2 = 11.
+# cost: 11
 query II nosort
 SELECT o.id, i.id FROM o CROSS JOIN i WHERE i.id = o.k ORDER BY o.id LIMIT 2
 ----
@@ -66,8 +66,8 @@ SELECT o.id, i.id FROM o JOIN i ON i.id = o.k AND i.v > 20 ORDER BY o.id LIMIT 2
 4
 
 # The inner-only WHERE conjunct runs on each INL fetch (planner.md §3.2), so the rejected first hit
-# never reaches ON: outer 6 + inner 4 + two pushed filters + one ON + one produced = 14.
-# cost: 14
+# never reaches ON: outer 3 + inner 4 + two pushed filters + one ON + one produced = 11.
+# cost: 11
 query II nosort
 SELECT o.id, i.id FROM o JOIN i ON i.id = o.k WHERE i.v > 20 ORDER BY o.id LIMIT 1
 ----

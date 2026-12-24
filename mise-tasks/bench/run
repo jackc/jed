@@ -1,8 +1,8 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #MISE description="Run benchmarks sequentially, checkpoint each result and generate reports"
-#MISE depends=["bench:build"]
 #USAGE arg "[filter]" help="Substring or comma-separated list of exact case names"
+#USAGE flag "--limited" help="Run native drivers with Jed statement and lifetime cost limits and a 64 MiB query memory limit"
 #USAGE flag "--resume <dir>" help="Continue a run with its saved filter and timing settings"
 #USAGE flag "--time-ms <ms>" help="Target measured milliseconds per driver for repeatable cases (default 700)"
 #USAGE flag "--fixed" help="Use the authored counts and full checksums"
@@ -13,6 +13,8 @@ require "toml-rb"
 
 include Tasks
 resume = ENV["usage_resume"]
+limited = ENV["usage_limited"] == "true"
+abort "resume restores the saved limits, omit --limited" if resume && limited
 dir = resume || "bench/results/#{stamp}"
 filter = ENV.fetch("usage_filter", "")
 fixed = ENV["usage_fixed"] == "true"
@@ -20,12 +22,16 @@ ms = ENV["usage_time_ms"]
 if resume
   abort "resume uses the saved filter and timing settings" if !filter.empty? || fixed || ms
   settings = BenchRun.saved(dir, "standard")
+  limited = settings.key?("jed_limits")
   filter = settings.fetch("filter")
   budget = settings.fetch("time_ms")
 else
   abort "--time-ms conflicts with --fixed" if fixed && ms
   budget = fixed ? 0 : BenchRun.time_ms(ms || "700")
 end
+
+# Resolve a resumed profile before deciding whether to build the wrapper drivers.
+Bundler.with_unbundled_env { sh "mise", "run", limited ? "bench:workloads:build" : "bench:build" }
 
 BenchRun.lock do
   corpus = TomlRB.load_file("bench/corpus/benchmarks.toml")
@@ -42,21 +48,24 @@ BenchRun.lock do
   BenchRun.schedule(cases, budget)
   sql = TomlRB.dump(corpus)
   abort "benchmark serialization changed the corpus" unless TomlRB.parse(sql) == corpus
-  run = BenchRun.new(dir, {"suite" => "standard", "filter" => filter, "time_ms" => budget},
+  metadata = {"suite" => "standard", "filter" => filter, "time_ms" => budget}
+  metadata["jed_limits"] = BenchRun::LIMITS if limited
+  run = BenchRun.new(dir, metadata,
                      sql, File.binread("bench/corpus/datasets.toml"), cases, resume: resume)
   warn "To resume: mise run bench:run --resume #{dir}"
-  BenchRun::ALL.each do |driver|
+  drivers = limited ? BenchRun::NATIVE : BenchRun::ALL
+  drivers.each do |driver|
     completed = run.rows(driver)
     next if run.done?(driver)
 
     # The Ruby wrapper has its own gems outside the repo tooling bundle.
     Bundler.with_unbundled_env do
-      sh(*driver.command, dir, "bench/data", run.path(driver), env: {"JED_BENCH_DONE" => completed.keys.join(",")})
+      sh(*driver.command, dir, "bench/data", run.path(driver), env: run.driver_env(driver, completed))
     end
     run.rows(driver)
     run.mark_done(driver)
   end
-  run.finish(BenchRun::ALL)
+  run.finish(drivers)
   sh "ruby", "scripts/bench_report.rb", dir
   sh "ruby", "scripts/bench_html.rb", dir
 end

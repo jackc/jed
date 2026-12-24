@@ -56,6 +56,14 @@ Dir.mktmpdir do |root|
   run = BenchRun.new(*args, resume: false)
   check(!BenchResults.complete?(dir), "partial run selected as a baseline")
   driver = BenchRun::NATIVE.first
+  limited_args = ["#{root}/limited", {"suite" => "standard", "jed_limits" => BenchRun::LIMITS}, sql, datasets, [defn]]
+  limited = BenchRun.new(*limited_args, resume: false)
+  env = limited.driver_env(driver, {"test" => {}})
+  check(env.values_at("JED_BENCH_MAX_COST", "JED_BENCH_LIFETIME_MAX_COST", "JED_BENCH_MAX_QUERY_MEMORY_BYTES",
+                      "JED_BENCH_DONE") == %w[250000000 1000000000 67108864 test], "finite session limits")
+  check(limited.driver_env(BenchRun::NATIVE[1], {}) == run.driver_env(driver, {}), "limits leaked to PostgreSQL")
+  check(BenchRun.new(*limited_args, resume: true).driver_env(driver, {"test" => {}}) == env, "resume lost limits")
+  rejected("settings") { BenchRun.new(limited_args[0], args[1], sql, datasets, [defn], resume: true) }
   path = run.path(driver)
   row = {"schema" => 2, "engine" => driver.engine, "lang" => driver.lang, "variant" => driver.variant,
          "bench" => defn["name"], "dataset" => defn["dataset"], "warmup" => 5,

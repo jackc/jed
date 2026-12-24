@@ -1043,7 +1043,17 @@ func (db *engine) boundedJoinTopN(p *selectPlan, own *blockingOwner, env *evalEn
 		inputs[i] = own.spool()
 	}
 	work := make([]int64, n)
+	driver, err := db.orderedProbeDriver(p, m)
+	if err != nil {
+		return nil, err
+	}
+	if driver != nil {
+		work[order[0]] = m.Accrued - startCost
+	}
 	for _, ri := range scanOrder {
+		if driver != nil && ri == order[0] {
+			continue
+		}
 		if p.rels[ri].lateral || p.phys.relINLBounds[ri] != nil {
 			continue
 		}
@@ -1084,7 +1094,7 @@ func (db *engine) boundedJoinTopN(p *selectPlan, own *blockingOwner, env *evalEn
 	}
 	if p.limit == nil || *p.limit != 0 {
 		innerOffset := p.rels[inner].offset
-		err := rows.each(func(left storedRow) error {
+		probe := func(left storedRow) error {
 			var candidates *rowSpool
 			var err error
 			if p.rels[inner].lateral || p.phys.relINLBounds[inner] != nil {
@@ -1155,7 +1165,20 @@ func (db *engine) boundedJoinTopN(p *selectPlan, own *blockingOwner, env *evalEn
 				}
 				return nil
 			})
-		})
+		}
+		if driver == nil {
+			err = rows.each(probe)
+		} else {
+			for err == nil {
+				var row storedRow
+				row, err = nextProbeDriver(driver, p.relMasks[order[0]], m)
+				if row == nil || err != nil {
+					break
+				}
+				work[order[0]] += costs.StorageRowRead
+				err = probe(placePhysicalRelationRow(p, order[0], row))
+			}
+		}
 		if err != nil && err != errBlockingWindowDone {
 			return nil, err
 		}

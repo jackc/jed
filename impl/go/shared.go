@@ -3053,6 +3053,7 @@ func (s *Session) queryStmtRouted(stmt statement, params []Value, sc *stmtCache,
 	if epoch := s.core.planEpochNow(); epoch != s.planEpoch {
 		if sc != nil {
 			sc.p.Store(nil)
+			sc.with.Store(nil)
 		}
 		if ic != nil {
 			ic.p.Store(nil)
@@ -3113,7 +3114,7 @@ func (s *Session) queryStmtRouted(stmt statement, params []Value, sc *stmtCache,
 	// A top-level set operation / pure-query WITH is served by a lazy DEFERRED cursor (streaming.md §7):
 	// it defers the whole run to the first pull and yields the result one row at a time; it is a live
 	// reader too and pins its snapshot in the watermark.
-	if rows, ok, err := s.engine.tryDeferredQuery(stmt, params); err != nil {
+	if rows, ok, err := s.engine.tryDeferredQuery(stmt, params, sc); err != nil {
 		return nil, s.engine.poisonOnLaneErr(err)
 	} else if ok {
 		return pin(rows), nil

@@ -71,7 +71,7 @@ fn seed(s: &mut Session) {
 }
 
 fn cached(stmt: &jed::PreparedStatement) -> (bool, usize, *const ()) {
-    let cache = stmt.cache().borrow();
+    let cache = stmt.cache().scan.borrow();
     let cp = cache.as_ref().expect("expected a cache entry");
     (
         cp.sensitive,

@@ -462,8 +462,20 @@ a host that wants to retry closes a clone.)
   plan — so a plan with an uncorrelated subquery (whose per-execution constant-fold bakes in one
   execution's params), a precompiled-regex node (whose one-shot compile-cost flag mutates during
   eval), an offset-less `timestamptz` string literal folded in the resolving session's zone (so the
-  next session's zone would be ignored — [timezones.md](timezones.md) §9.3), or a temp / SRF / CTE /
-  derived relation is **never** cached and re-plans each execute.
+  next session's zone would be ignored — [timezones.md](timezones.md) §9.3), or a temp / SRF /
+  arbitrary derived relation is **never** cached and re-plans each execute.
+
+  **Single-use WITH.** A prepared, parameterless, read-only statement can also reuse its
+  fully resolved plan when a single nonrecursive CTE expands as the only input of a
+  SELECT and its expanded SELECT passes the base-relation cache checks above.
+  Validate the signature of that expansion on the executing session at cursor open.
+  Pin the chosen plan to the cursor across later invalidation or replacement. Populate
+  the slot from committed state on the first pull. On a miss, when the sole
+  CTE has exactly one direct use as the first FROM item, resolve the
+  definition for metadata and optimize its expansion once at that use. A cached plan owns no buffers,
+  aggregate state, mutable folds or execution settings. The cursor still uses the
+  current snapshot, session limits and cancellation token. Other WITH statements,
+  including parameter-sensitive queries, retain fresh planning.
   The routing was also unified to plan a scan-shaped query **once** (streaming and buffered were
   formerly two separate plans), which speeds the ad-hoc `query()`/`Session.query` path too. The
   behavior is result/cost/byte-neutral (planning is unmetered) — no on-disk format change, no

@@ -98,7 +98,7 @@ use crate::catalog::{CompositeType, Table};
 use crate::coordinator::FileCoordinator;
 use crate::error::{EngineError, Result, SqlState};
 use crate::executor::{
-    CachedInsert, CachedPlan, CollationInfo, Engine, Outcome, ScriptSummary, SessionOptions,
+    CachedInsert, CollationInfo, Engine, Outcome, PreparedCache, ScriptSummary, SessionOptions,
     SessionState, Snapshot, TxStatus,
 };
 use crate::file::{CreateOptions, DatabaseOptions, Locking, MemoryOptions, OpenOptions};
@@ -5050,7 +5050,7 @@ impl Session {
         &mut self,
         ast: &Statement,
         params: &[Value],
-        cache: Option<&RefCell<Option<CachedPlan>>>,
+        cache: Option<&PreparedCache>,
         insert_cache: Option<&RefCell<Option<CachedInsert>>>,
     ) -> Result<Rows> {
         let rows = self.query_ast_routed(ast, params, cache, insert_cache);
@@ -5064,7 +5064,7 @@ impl Session {
         &mut self,
         ast: &Statement,
         params: &[Value],
-        cache: Option<&RefCell<Option<CachedPlan>>>,
+        cache: Option<&PreparedCache>,
         insert_cache: Option<&RefCell<Option<CachedInsert>>>,
     ) -> Result<Rows> {
         if let Some(error) = &self.pending_error {
@@ -5108,7 +5108,8 @@ impl Session {
         let epoch = self.shared.plan_epoch_now();
         if epoch != self.plan_epoch {
             if let Some(cache) = cache {
-                cache.borrow_mut().take();
+                cache.scan.borrow_mut().take();
+                cache.with.borrow_mut().take();
             }
             if let Some(cache) = insert_cache {
                 cache.borrow_mut().take();
@@ -5129,7 +5130,10 @@ impl Session {
         // One plan-once scan lane serves streaming AND buffered; a prepared statement reuses its
         // cached plan (`cache`). Register the pinned snapshot version in the watermark (streaming.md
         // §5); the returned guard deregisters on cursor close/drop, advancing `oldest_live_txid`.
-        match self.engine.try_scan_query(ast, params, cache) {
+        match self
+            .engine
+            .try_scan_query(ast, params, cache.map(|c| &c.scan))
+        {
             Err(e) => return Err(self.engine.poison_on_lane_err(e)),
             Ok(Some(mut rows)) => {
                 // Bundle the reader-liveness pin with an open-stream guard: the guard increments the
@@ -5150,7 +5154,7 @@ impl Session {
             }
             Ok(None) => {}
         }
-        match self.engine.try_deferred_query(ast, params) {
+        match self.engine.try_deferred_query(ast, params, cache) {
             Err(e) => return Err(self.engine.poison_on_lane_err(e)),
             Ok(Some(mut rows)) => {
                 // A lazy deferred set-op / WITH cursor (streaming.md §7) is a live reader too — pin its

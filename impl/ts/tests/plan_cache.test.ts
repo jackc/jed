@@ -712,3 +712,17 @@ test("plan cache: transaction runs prepared statements", () => {
   after.close();
   s.close();
 });
+
+test("prepared inline WITH reuses and then invalidates its plan", () => {
+  const db = new Engine();
+  seedOrders(db, 3);
+  const stmt = prepare(db, "WITH a AS (SELECT id, amount FROM orders) SELECT sum(amount) FROM a");
+  const first = drain(db, stmt);
+  const saved = stmt.scHolder.withPlan;
+  assert.ok(saved);
+  assert.deepEqual(drain(db, stmt), first);
+  assert.equal(stmt.scHolder.withPlan, saved);
+  execute(db, "INSERT INTO orders VALUES (4,400)");
+  assert.deepEqual(drain(db, stmt).rows, [[intValue(1000n)]]);
+  assert.notEqual(stmt.scHolder.withPlan, saved);
+});

@@ -65,7 +65,7 @@ module Workloads
         names = entries.map { |b| b.fetch("name") }
         status = "ok"
         unless names.all? { |name| rows.key?(name) }
-          cmd = [{"JED_BENCH_DONE" => rows.keys.join(",")}, *driver.command, dir, data, run.path(driver), filter].compact
+          cmd = [run.driver_env(driver, rows), *driver.command, dir, data, run.path(driver), filter].compact
           log = "#{dir}/#{driver.key}.log"
           status = bounded(cmd, filter ? seconds : [seconds, 300].max, err: [log, "a"])
           rows = run.rows(driver)

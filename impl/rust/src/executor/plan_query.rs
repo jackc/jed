@@ -511,8 +511,24 @@ impl Engine {
     /// EXECUTE the main body with the CTE context. Cost composes like set operations — a sum of the
     /// parts.
     pub(crate) fn run_with(&self, wq: WithQuery, params: &[Value]) -> Result<SelectResult> {
+        self.run_with_deferred(wq, params, None)
+    }
+    pub(crate) fn run_with_deferred(
+        &self,
+        wq: WithQuery,
+        params: &[Value],
+        fill: Option<WithFill>,
+    ) -> Result<SelectResult> {
         let body_q = wq.body.as_query().expect("run_with is the pure-query path");
+        // The single direct reference owns physical planning of the producer.
+        let direct = !wq.recursive
+            && wq.ctes.len() == 1
+            && matches!(body_q, QueryExpr::Select(sel)
+                if sel.from.as_ref().is_some_and(|t|
+                    t.db.is_none() && t.args.is_none() && t.name == wq.ctes[0].name))
+            && cte_inline_candidates(&wq.ctes, &[0], CtePrimary::Body(&wq.body))[0];
         let plan_all = |ptypes: &mut ParamTypes| -> Result<(Vec<CteBinding>, QueryPlan)> {
+            ptypes.metadata_only = direct;
             let bindings = self.plan_cte_bindings(
                 &wq.ctes,
                 wq.recursive,
@@ -521,6 +537,7 @@ impl Engine {
                 ptypes,
                 CtePrimary::Body(&wq.body),
             )?;
+            ptypes.metadata_only = false;
             // (2) Plan the main body with all bindings visible (the pure-query path always has a
             //     query primary — a data-modifying primary routes to execute_with_dml).
             let visible: Vec<&CteBinding> = bindings.iter().collect();
@@ -530,6 +547,7 @@ impl Engine {
         let mut planning = plan_params::begin();
         let mut ptypes = ParamTypes::default();
         let (mut bindings, mut plan) = plan_all(&mut ptypes)?;
+        let reusable = !ptypes.uncacheable;
         let bound = bind_params(params, &ptypes.finalize()?, &self.input_zone())?;
         if planning.bind(&bound) {
             (bindings, plan) = plan_all(&mut ParamTypes::default())?;
@@ -549,6 +567,25 @@ impl Engine {
         self.guard_with_cost(r.cost)?;
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             profile.record_parent("WITH".to_string(), r.cost);
+        }
+        if let Some(fill) = fill
+            && reusable
+            && bindings.len() == 1
+            && bindings[0].expanded.get()
+            && let Some(sp) = expanded_input(&plan)
+            && self.plan_cacheable(sp)
+            && let Some(inputs) = self.estimator_inputs(sp)
+        {
+            *fill.slot.borrow_mut() = Some(std::rc::Rc::new(CachedWith {
+                plan: WithPlan {
+                    bindings,
+                    modes,
+                    body: plan,
+                    inherited_len: 0,
+                },
+                inputs,
+                core: fill.core,
+            }));
         }
         Ok(r)
     }

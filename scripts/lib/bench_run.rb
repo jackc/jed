@@ -27,6 +27,17 @@ class BenchRun
     Driver.new("wasm-bench-jed", ["node", "--experimental-wasi-unstable-preview1", "bench/ts/src/bench-wasm.ts"], "jed", "wasm", "wrap")
   ]).freeze
 
+  LIMITS = {"max_cost" => 250_000_000, "lifetime_max_cost" => 1_000_000_000,
+            "max_query_memory_bytes" => 64 * 1024 * 1024}.freeze
+
+  def driver_env(driver, completed)
+    env = {"JED_BENCH_DONE" => completed.keys.join(",")}
+    LIMITS.each_key do |key|
+      env["JED_BENCH_#{key.upcase}"] = @limits && driver.engine == "jed" ? @limits.fetch(key).to_s : nil
+    end
+    env
+  end
+
   def self.time_ms(value)
     ms = Integer(value, 10, exception: false)
     abort "--time-ms must be a positive integer up to 3600000" unless ms && (1..3_600_000).cover?(ms)
@@ -84,6 +95,8 @@ class BenchRun
 
   def initialize(dir, metadata, sql, datasets, cases, resume:)
     @dir = dir
+    @limits = metadata["jed_limits"]
+    abort "unsupported Jed limits" unless @limits.nil? || @limits == LIMITS
     @cases = cases.to_h { |b| [b.fetch("name"), b] }
     abort "empty, duplicate or ambiguous benchmark name" if @cases.empty? || @cases.size != cases.size ||
       @cases.keys.any? { |name| name.empty? || name.include?(",") }

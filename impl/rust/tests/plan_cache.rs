@@ -62,7 +62,7 @@ fn drain(
 /// fresh planning pass; this white-box helper compares the refilled cache with an independently
 /// fresh prepared plan.
 fn cached_explain(s: &Session, stmt: &jed::PreparedStatement) -> Vec<Vec<Value>> {
-    let cache = stmt.cache().borrow();
+    let cache = stmt.cache().scan.borrow();
     let plan = &cache.as_ref().expect("expected cached plan").plan;
     let mut render = crate::executor::ExplainRender::default();
     s.test_engine()
@@ -464,18 +464,18 @@ fn estimator_revision_tracks_relevant_relations() {
     let stmt = s.prepare("SELECT id FROM a WHERE v = $1").unwrap();
     let _ = drain(&mut s, &stmt, &[Value::Int(10)]);
     let first_plan = {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         std::rc::Rc::clone(&cache.as_ref().expect("cache filled").plan)
     };
     let first_revision = {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         cache.as_ref().unwrap().inputs[0].revision.clone()
     };
 
     exec(&mut s, "INSERT INTO b VALUES (2, 20)");
     let _ = drain(&mut s, &stmt, &[Value::Int(10)]);
     {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         assert!(std::rc::Rc::ptr_eq(
             &cache.as_ref().unwrap().plan,
             &first_plan
@@ -486,7 +486,7 @@ fn estimator_revision_tracks_relevant_relations() {
     exec(&mut s, "DELETE FROM a WHERE id = 2");
     let (rows, cost) = drain(&mut s, &stmt, &[Value::Int(10)]);
     {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         let refilled = cache.as_ref().unwrap();
         assert!(!std::rc::Rc::ptr_eq(&refilled.plan, &first_plan));
         assert!(!std::sync::Arc::ptr_eq(
@@ -505,7 +505,7 @@ fn estimator_revision_tracks_relevant_relations() {
 
     // A zero-row disposition preserves statistics and the plan; real mutation paths invalidate.
     let before_noop = {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         std::rc::Rc::clone(&cache.as_ref().unwrap().plan)
     };
     exec(
@@ -514,7 +514,7 @@ fn estimator_revision_tracks_relevant_relations() {
     );
     let _ = drain(&mut s, &stmt, &[Value::Int(10)]);
     {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         assert!(std::rc::Rc::ptr_eq(
             &cache.as_ref().unwrap().plan,
             &before_noop
@@ -530,12 +530,12 @@ fn estimator_revision_tracks_relevant_relations() {
         ("DELETE FROM a WHERE id = 2", 12),
     ] {
         let before = {
-            let cache = stmt.cache().borrow();
+            let cache = stmt.cache().scan.borrow();
             std::rc::Rc::clone(&cache.as_ref().unwrap().plan)
         };
         exec(&mut s, sql);
         let _ = drain(&mut s, &stmt, &[Value::Int(param)]);
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         assert!(
             !std::rc::Rc::ptr_eq(&cache.as_ref().unwrap().plan, &before),
             "row mutation did not invalidate: {sql}"
@@ -559,21 +559,21 @@ fn analyze_invalidates_only_relevant_cached_plans() {
     let stmt = s.prepare("SELECT id FROM a WHERE v = 0").unwrap();
     let _ = drain(&mut s, &stmt, &[]);
     let initial = {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         std::rc::Rc::clone(&cache.as_ref().unwrap().plan)
     };
 
     exec(&mut s, "ANALYZE b");
     let _ = drain(&mut s, &stmt, &[]);
     {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         assert!(std::rc::Rc::ptr_eq(&cache.as_ref().unwrap().plan, &initial));
     }
 
     exec(&mut s, "ANALYZE a (v)");
     let (rows, cost) = drain(&mut s, &stmt, &[]);
     {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         assert!(!std::rc::Rc::ptr_eq(
             &cache.as_ref().unwrap().plan,
             &initial
@@ -596,7 +596,7 @@ fn estimator_revision_rollback_restores_cache_hit() {
     let stmt = s.prepare("SELECT id FROM t WHERE v = $1").unwrap();
     let _ = drain(&mut s, &stmt, &[Value::Int(10)]);
     let committed_plan = {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         std::rc::Rc::clone(&cache.as_ref().unwrap().plan)
     };
 
@@ -605,7 +605,7 @@ fn estimator_revision_rollback_restores_cache_hit() {
     let (inside, _) = drain(&mut s, &stmt, &[Value::Int(10)]);
     assert_eq!(inside, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
     {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         assert!(std::rc::Rc::ptr_eq(
             &cache.as_ref().unwrap().plan,
             &committed_plan
@@ -614,7 +614,7 @@ fn estimator_revision_rollback_restores_cache_hit() {
     s.rollback().unwrap();
     let (after, _) = drain(&mut s, &stmt, &[Value::Int(10)]);
     assert_eq!(after, vec![vec![Value::Int(1)]]);
-    let cache = stmt.cache().borrow();
+    let cache = stmt.cache().scan.borrow();
     assert!(std::rc::Rc::ptr_eq(
         &cache.as_ref().unwrap().plan,
         &committed_plan
@@ -632,14 +632,14 @@ fn attachment_has_independent_estimator_signature() {
     let stmt = db.prepare("SELECT id FROM aux.t WHERE v = $1").unwrap();
     let _ = drain(&mut s, &stmt, &[Value::Int(10)]);
     let first_plan = {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         std::rc::Rc::clone(&cache.as_ref().unwrap().plan)
     };
 
     exec(&mut s, "CREATE TABLE local_only (id i32 PRIMARY KEY)");
     let _ = drain(&mut s, &stmt, &[Value::Int(10)]);
     {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         assert!(std::rc::Rc::ptr_eq(
             &cache.as_ref().unwrap().plan,
             &first_plan
@@ -649,7 +649,7 @@ fn attachment_has_independent_estimator_signature() {
     exec(&mut s, "INSERT INTO aux.t VALUES (2, 10)");
     let (rows, cost) = drain(&mut s, &stmt, &[Value::Int(10)]);
     {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         assert!(!std::rc::Rc::ptr_eq(
             &cache.as_ref().unwrap().plan,
             &first_plan
@@ -663,7 +663,7 @@ fn attachment_has_independent_estimator_signature() {
     // A new attachment at the same name may have the same generation and schema; its opaque
     // database identity must still reject the old entry.
     let (old_plan, old_database) = {
-        let cache = stmt.cache().borrow();
+        let cache = stmt.cache().scan.borrow();
         let cached = cache.as_ref().unwrap();
         (
             std::rc::Rc::clone(&cached.plan),
@@ -675,7 +675,7 @@ fn attachment_has_independent_estimator_signature() {
     exec(&mut s, "CREATE TABLE aux.t (id i32 PRIMARY KEY, v i32)");
     exec(&mut s, "INSERT INTO aux.t VALUES (9, 10), (10, 10)");
     let (replaced_rows, _) = drain(&mut s, &stmt, &[Value::Int(10)]);
-    let cache = stmt.cache().borrow();
+    let cache = stmt.cache().scan.borrow();
     let replaced = cache.as_ref().unwrap();
     assert!(!std::sync::Arc::ptr_eq(
         &replaced.inputs[0].database,
@@ -898,4 +898,26 @@ fn transaction_runs_prepared() {
 
     let (r, _) = drain(&mut s, &select, &[Value::Int(2)]);
     assert_eq!(r, vec![vec![Value::Int(200)]], "the block committed");
+}
+
+#[test]
+fn prepared_inline_with_reuses_then_invalidates() {
+    let mut s = mem();
+    seed_orders(&mut s, 3);
+    let stmt = s
+        .prepare("WITH a AS (SELECT id, amount FROM orders) SELECT sum(amount) FROM a")
+        .unwrap();
+    let first = drain(&mut s, &stmt, &[]);
+    let cached = stmt.cache().with.borrow().clone().unwrap();
+    assert_eq!(drain(&mut s, &stmt, &[]), first);
+    assert!(std::rc::Rc::ptr_eq(
+        stmt.cache().with.borrow().as_ref().unwrap(),
+        &cached
+    ));
+    exec(&mut s, "INSERT INTO orders VALUES (4,400)");
+    assert_eq!(drain(&mut s, &stmt, &[]).0, vec![vec![Value::Int(1000)]]);
+    assert!(!std::rc::Rc::ptr_eq(
+        stmt.cache().with.borrow().as_ref().unwrap(),
+        &cached
+    ));
 }

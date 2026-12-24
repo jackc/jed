@@ -31,6 +31,20 @@ import {
   readSidecar,
 } from "./lib.ts";
 
+function benchLimit(key: string): bigint {
+  const raw = process.env[`JED_BENCH_${key}`];
+  if (!raw) return 0n;
+  const value = BigInt(raw);
+  if (value <= 0n) throw new Error(`invalid benchmark limit ${key}`);
+  return value;
+}
+
+const limits = {
+  maxCost: benchLimit("MAX_COST"),
+  lifetimeMaxCost: benchLimit("LIFETIME_MAX_COST"),
+  maxQueryMemoryBytes: benchLimit("MAX_QUERY_MEMORY_BYTES"),
+};
+
 class JedEngine implements Engine {
   readonly hostFunctions = true; // every handle carries benchExtensions() (benchmarks.md §8.2)
   readonly arrayParams = true; // an int_array parameter binds as a bigint array (benchmarks.md §3)
@@ -44,7 +58,7 @@ class JedEngine implements Engine {
 
   constructor(db: Database, dataDir: string, dataset: string, scratch: string | null) {
     this.db = db;
-    this.sess = db.session();
+    this.sess = db.session(limits);
     this.dataDir = dataDir;
     this.dataset = dataset;
     this.scratch = scratch;
@@ -67,7 +81,7 @@ class JedEngine implements Engine {
   }
 
   async observeInt(sql: string): Promise<bigint> {
-    const reader = this.db.readSession();
+    const reader = this.db.readSession(limits);
     try {
       const rows = reader.query(sql, []);
       try {
@@ -120,7 +134,7 @@ class JedEngine implements Engine {
     expectRows: number,
   ): Promise<ConcurrentOutcome> {
     const readers = meas.length;
-    const sessions: Session[] = Array.from({ length: readers }, () => this.db.readSession());
+    const sessions: Session[] = Array.from({ length: readers }, () => this.db.readSession(limits));
     try {
       // Pass 1 — warmup, untimed: populate the shared buffer pool.
       for (let r = 0; r < readers; r++) {

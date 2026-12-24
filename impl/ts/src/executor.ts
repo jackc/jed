@@ -7077,6 +7077,11 @@ export class Engine {
       visitedPairs = ceilEstimateMultiplyDivide(outerCalls, fullPairs, outer.root.rows);
     }
 
+    if (this.pullsProbeDriver(sp) && outerCalls < outer.root.rows) {
+      outer.root.rows = outerCalls;
+      outer.root.units[UNIT_STORAGE_ROW_READ] = outerCalls;
+      outer.nodes[0] = outer.root;
+    }
     const root = addPlanEstimates(outer.root, inner.root);
     if (
       boundByOuter &&
@@ -24278,10 +24283,10 @@ export class Engine {
     return runSync(this.runWithSteps(wq, params));
   }
 
-  private *runWithSteps(wq: WithQuery, params: Value[]): Steps<SelectResult> {
+  private *runWithSteps(wq: WithQuery, params: Value[], fill?: WithFill): Steps<SelectResult> {
     const planning = Planning.begin();
     try {
-      return yield* this.runWithPlannedSteps(wq, params, planning);
+      return yield* this.runWithPlannedSteps(wq, params, planning, fill);
     } finally {
       planning.end();
     }
@@ -24295,13 +24300,26 @@ export class Engine {
     wq: WithQuery,
     params: Value[],
     planning: Planning,
+    fill?: WithFill,
   ): Steps<SelectResult> {
     const bodyQuery = cteBodyAsQuery(wq.body);
     if (bodyQuery === null) {
       throw new Error("runWith is the pure-query path");
     }
+    // The single direct reference owns physical planning of the producer.
+    const t = bodyQuery.kind === "select" ? bodyQuery.from : null;
+    const direct =
+      !wq.recursive &&
+      wq.ctes.length === 1 &&
+      t !== null &&
+      t.db === undefined &&
+      t.args === null &&
+      t.name === wq.ctes[0]!.name &&
+      cteInlineCandidates(wq.ctes, [0], wq.body)[0]!;
     const planAll = (ptypes: ParamTypes) => {
+      ptypes.metadataOnly = direct;
       const bindings = this.planCteBindings(wq.ctes, wq.recursive, [], null, ptypes, wq.body);
+      ptypes.metadataOnly = false;
       // (2) Plan the main body with all bindings visible (the pure-query path always has a query
       //     primary — a data-modifying primary routes to executeWithDml).
       return { bindings, plan: this.planQuery(bodyQuery, null, bindings, ptypes) };
@@ -24329,6 +24347,36 @@ export class Engine {
     const result = { ...r, cost: r.cost + subqueryCost.value + totalCost };
     this.guardWithCost(result.cost);
     this.recordExplainActualParent("WITH", result.cost);
+    // Only the expanded producer can contribute persistent relations.
+    if (
+      fill &&
+      !ptypes.uncacheable &&
+      bindings.length === 1 &&
+      bindings[0]!.expanded &&
+      plan.kind === "select" &&
+      plan.rels.length === 1
+    ) {
+      const rel = plan.rels[0]!;
+      const producer = rel.derived;
+      if (rel.cte === 0 && producer?.kind === "select" && this.planCacheable(producer)) {
+        const inputs = this.estimatorInputs(producer);
+        if (inputs !== null)
+          fill.holder.withPlan = {
+            core: fill.core,
+            inputs,
+            producer,
+            plan: {
+              kind: "with",
+              bindings,
+              modes,
+              body: plan,
+              inheritedCount: 0,
+              columnNames: plan.columnNames,
+              columnTypes: plan.columnTypes,
+            },
+          };
+      }
+    }
     return result;
   }
 
@@ -31525,6 +31573,7 @@ export class Engine {
   tryDeferredQuery(
     stmt: Statement,
     params: Value[],
+    holder: ScanCacheHolder | null,
   ): { columnNames: string[]; columnTypes: string[]; cursor: Cursor } | null {
     // A write-classified statement (a data-modifying WITH, a sequence mutator) must take the write gate
     // and never streams (streaming.md §7 / sequences.md §4).
@@ -31535,14 +31584,29 @@ export class Engine {
     // pull). Planning is unmetered + deterministic, so the names read here are IDENTICAL to what the
     // deferred run produces (it reuses runSetOp/runWith verbatim, so there is no rows/cost drift). A
     // planning error (42P01/42804/…) surfaces at query(), matching the eager path.
-    const { columnNames, columnTypes } = this.deferredColumnNames(stmt);
+    const core = this.core ?? this;
+    const eligible = stmt.kind === "with" && params.length === 0 ? holder : null;
+    const entry = eligible?.withPlan;
+    const hit =
+      entry?.core === core && this.estimatorInputsMatch(entry.producer, entry.inputs)
+        ? entry.plan
+        : null;
+    const fill =
+      eligible && !hit && this.readSnap() === this.committed
+        ? { core, holder: eligible }
+        : undefined;
+    const { columnNames, columnTypes } = hit
+      ? { columnNames: hit.columnNames.slice(), columnTypes: typeNames(hit.columnTypes) }
+      : this.deferredColumnNames(stmt);
     const snap = this.snapshotEngine();
     // Run the whole set op / WITH on the FIRST pull (streaming.md §7), reusing the eager runSetOp /
     // runWith verbatim so the rows + cost match execute() exactly.
     const run =
       stmt.kind === "setOp"
         ? () => snap.runSetOpSteps(stmt, params)
-        : () => snap.runWithSteps(stmt, params);
+        : hit
+          ? () => snap.execWithPlanSteps(hit, [], [], EMPTY_CTE_CTX)
+          : () => snap.runWithSteps(stmt, params, fill);
     let ran = false;
     let rows: Value[][] = [];
     let idx = 0;
@@ -32713,6 +32777,46 @@ export class Engine {
     return sortedEmitter(sorted, Number(end - start));
   }
 
+  // Both join lanes consume the same pull source, stopping at the last required match.
+  private pullsProbeDriver(plan: SelectPlan): boolean {
+    if (plan.rels.length !== 2 || !plan.phys.joinPkOrdered) return false;
+    const i = physicalRelOrdinal(plan, 0);
+    const bound = plan.phys.relINLBounds[physicalRelOrdinal(plan, 1)];
+    return (
+      bound?.kind === "pk" &&
+      bound.pk.eqCols.length === bound.pk.memberCount &&
+      bound.pk.range === null &&
+      plan.phys.relBounds[i] == null &&
+      pushedFilter(plan, i).local === null
+    );
+  }
+  private *orderedProbeDriverSteps(
+    plan: SelectPlan,
+    meter: Meter,
+  ): Steps<StepIterator<Row> | null> {
+    if (!this.pullsProbeDriver(plan)) return null;
+    const i = physicalRelOrdinal(plan, 0);
+    const rel = plan.rels[i]!;
+    const store = this.lkpStoreScoped(rel.db, rel.tableName);
+    const mask = plan.relMasks[i]!;
+    const b = unboundedBound();
+    const units = yield* store.overlapScanUnitsSteps(b, mask);
+    meter.charge(
+      COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.slabs),
+    );
+    const scan = store.scanRowsStepsIter(b, false);
+    return {
+      *nextSteps(): Steps<IteratorResult<Row>> {
+        const next = yield* scan.nextSteps();
+        if (next.done) return next;
+        meter.guard();
+        meter.charge(COSTS.storageRowRead);
+        return { done: false, value: yield* store.resolveColumnsSteps(next.value, mask) };
+      },
+      returnSteps: () => scan.returnSteps(),
+    };
+  }
+
   // execStreamingJoin is a streaming two-table INNER/CROSS join whose ORDER BY is satisfied by the
   // OUTER (first) relation's PK scan order (cost.md §3 "JOIN"). The physical join produces
   // combined rows in (outer PK, inner key) order — which IS the requested order — so the sort is
@@ -32746,15 +32850,10 @@ export class Engine {
     const outerOrdinal = physicalRelOrdinal(plan, 0);
     const innerOrdinal = physicalRelOrdinal(plan, 1);
     let before = meter.accrued;
-    const leftRows = yield* this.materializeRelSteps(
-      plan,
-      outerOrdinal,
-      outer,
-      [],
-      env,
-      params,
-      meter,
-    );
+    const driver = yield* this.orderedProbeDriverSteps(plan, meter);
+    const leftRows = driver
+      ? []
+      : yield* this.materializeRelSteps(plan, outerOrdinal, outer, [], env, params, meter);
     relWork.set(outerOrdinal, meter.accrued - before);
     const rightINL = plan.phys.relINLBounds[innerOrdinal] !== null;
     let rightRows: Row[] = [];
@@ -32777,75 +32876,86 @@ export class Engine {
     const offset = plan.offset ?? 0n;
     const out: Value[][] = [];
     let inlRows: Row[] = [];
-    if (limit !== 0n) {
-      const hashTable =
-        plan.phys.hashJoin === null
-          ? null
-          : yield* HashJoinTable.buildSteps(
-              plan.phys.hashJoin,
-              plan.rels[innerOrdinal]!.offset,
-              plan.rels[outerOrdinal]!.offset,
-              rightRows,
+    try {
+      if (limit !== 0n) {
+        const hashTable =
+          plan.phys.hashJoin === null
+            ? null
+            : yield* HashJoinTable.buildSteps(
+                plan.phys.hashJoin,
+                plan.rels[innerOrdinal]!.offset,
+                plan.rels[outerOrdinal]!.offset,
+                rightRows,
+                meter,
+              );
+        let passed = 0n;
+        // biome-ignore lint/suspicious/noLabelVar: `outer` is a loop label for the nested-join break/continue, not a variable.
+        outer: for (let i = 0; driver !== null || i < leftRows.length; i++) {
+          if (shouldCooperate()) yield COOPERATE;
+          let left: Row;
+          if (driver) {
+            const next = yield* driver.nextSteps();
+            if (next.done) break;
+            left = next.value;
+            relWork.set(outerOrdinal, relWork.get(outerOrdinal)! + COSTS.storageRowRead);
+          } else left = leftRows[i]!;
+          // The previous outer row's INL re-materialization is consumed (memory.md §5.3).
+          meter.releaseRowsMasked(inlRows, plan.relMasks[innerOrdinal]!);
+          let innerRows = rightRows;
+          if (rightINL) {
+            const outerLogical = placePhysicalRelationRow(plan, outerOrdinal, left);
+            before = meter.accrued;
+            inlRows = yield* this.materializeRelSteps(
+              plan,
+              innerOrdinal,
+              outer,
+              outerLogical,
+              env,
+              params,
               meter,
             );
-      let passed = 0n;
-      // biome-ignore lint/suspicious/noLabelVar: `outer` is a loop label for the nested-join break/continue, not a variable.
-      outer: for (const left of leftRows) {
-        if (shouldCooperate()) yield COOPERATE;
-        // The previous outer row's INL re-materialization is consumed (memory.md §5.3).
-        meter.releaseRowsMasked(inlRows, plan.relMasks[innerOrdinal]!);
-        let innerRows = rightRows;
-        if (rightINL) {
-          const outerLogical = placePhysicalRelationRow(plan, outerOrdinal, left);
-          before = meter.accrued;
-          inlRows = yield* this.materializeRelSteps(
-            plan,
-            innerOrdinal,
-            outer,
-            outerLogical,
-            env,
-            params,
-            meter,
-          );
-          innerRows = inlRows;
-          relWork.set(innerOrdinal, (relWork.get(innerOrdinal) ?? 0n) + meter.accrued - before);
-        } else if (hashTable !== null) {
-          innerRows = (yield* hashTable.probeSteps(plan.phys.hashJoin!, left, meter)).map(
-            (ri) => rightRows[ri]!,
-          );
-        }
-        for (const right of innerRows) {
-          if (shouldCooperate()) yield COOPERATE;
-          const combined = combinePhysicalRelationRows(
-            plan,
-            outerOrdinal,
-            left,
-            innerOrdinal,
-            right,
-          );
-          // INNER: keep the pair iff its ON is TRUE (3VL); CROSS: keep every pair (no ON).
-          if (on !== null && !(yield* evalFilterSteps(on, combined, env, meter))) continue;
-          // The residual WHERE over the combined row (per surviving pair).
-          if (residual !== null) {
-            before = meter.accrued;
-            const keep = yield* evalFilterSteps(residual, combined, env, meter);
-            filterWork += meter.accrued - before;
-            if (!keep) continue;
+            innerRows = inlRows;
+            relWork.set(innerOrdinal, (relWork.get(innerOrdinal) ?? 0n) + meter.accrued - before);
+          } else if (hashTable !== null) {
+            innerRows = (yield* hashTable.probeSteps(plan.phys.hashJoin!, left, meter)).map(
+              (ri) => rightRows[ri]!,
+            );
           }
-          passed += 1n;
-          if (passed <= offset) continue;
-          meter.guard(); // enforce the cost ceiling per produced row (CLAUDE.md §13)
-          before = meter.accrued;
-          meter.charge(COSTS.rowProduced);
-          const projected = yield* evalExpressionsSteps(plan.projections, combined, env, meter);
-          outputWork += meter.accrued - before;
-          meter.admitRow(projected); // the buffered result collector (memory.md §5.1)
-          out.push(projected);
-          // Stop the whole nested loop once the LIMIT window is filled.
-          if (limit !== null && BigInt(out.length) >= limit) break outer;
+          for (const right of innerRows) {
+            if (shouldCooperate()) yield COOPERATE;
+            const combined = combinePhysicalRelationRows(
+              plan,
+              outerOrdinal,
+              left,
+              innerOrdinal,
+              right,
+            );
+            // INNER: keep the pair iff its ON is TRUE (3VL); CROSS: keep every pair (no ON).
+            if (on !== null && !(yield* evalFilterSteps(on, combined, env, meter))) continue;
+            // The residual WHERE over the combined row (per surviving pair).
+            if (residual !== null) {
+              before = meter.accrued;
+              const keep = yield* evalFilterSteps(residual, combined, env, meter);
+              filterWork += meter.accrued - before;
+              if (!keep) continue;
+            }
+            passed += 1n;
+            if (passed <= offset) continue;
+            meter.guard(); // enforce the cost ceiling per produced row (CLAUDE.md §13)
+            before = meter.accrued;
+            meter.charge(COSTS.rowProduced);
+            const projected = yield* evalExpressionsSteps(plan.projections, combined, env, meter);
+            outputWork += meter.accrued - before;
+            meter.admitRow(projected); // the buffered result collector (memory.md §5.1)
+            out.push(projected);
+            // Stop the whole nested loop once the LIMIT window is filled.
+            if (limit !== null && BigInt(out.length) >= limit) break outer;
+          }
         }
+        hashTable?.release(); // the join step completed (memory.md §6.2)
       }
-      hashTable?.release(); // the join step completed (memory.md §6.2)
+    } finally {
+      if (driver?.returnSteps) yield* driver.returnSteps();
     }
     // The join's relation buffers are consumed (memory.md §5.3).
     if (meter.queryMemoryActive()) {
@@ -35381,6 +35491,9 @@ export class Engine {
     // After a pushdown only the residual WHERE remains over joined rows (planner.md §3.2).
     const residual = postJoinFilter(plan);
     const groupProbes = !plan.phys.joinPkOrdered ? this.groupProbes(plan) : null;
+    const driver = plan.phys.joinPkOrdered
+      ? yield* this.orderedProbeDriverSteps(plan, meter)
+      : null;
     try {
       const relations: RowSpool[] = [];
       const relWork: bigint[] = [];
@@ -35395,6 +35508,11 @@ export class Engine {
         const mask = plan.relMasks[ordinal]!;
         const out = spool();
         const before = meter.accrued;
+        if (driver && ordinal === scanOrder[0]) {
+          relations[ordinal] = out;
+          relWork[ordinal] = meter.accrued - profileStart;
+          continue;
+        }
         if (rel.lateral === true || plan.phys.relINLBounds[ordinal] !== null) {
           relations[ordinal] = out;
           relWork[ordinal] = 0n;
@@ -35663,8 +35781,15 @@ export class Engine {
         const output = spool();
         let passed = 0n;
         if (plan.limit !== 0n) {
+          const buffered = running[Symbol.iterator]();
           // biome-ignore lint/suspicious/noLabelVar: `probe` labels the top-N exit.
-          probe: for (const left of running) {
+          probe: for (;;) {
+            const next = driver ? yield* driver.nextSteps() : buffered.next();
+            if (next.done) break;
+            const left = driver
+              ? placePhysicalRelationRow(plan, scanOrder[0]!, next.value)
+              : next.value;
+            if (driver) relWork[scanOrder[0]!] = relWork[scanOrder[0]!]! + COSTS.storageRowRead;
             if (shouldCooperate()) yield COOPERATE;
             const owned =
               (yield* dynamicRows(inner, left)) ??
@@ -36066,6 +36191,7 @@ export class Engine {
         sortedFinal: plan.phys.joinPkOrdered,
       };
     } finally {
+      if (driver?.returnSteps) yield* driver.returnSteps();
       if (!transferred)
         for (const resource of resources) {
           if (shouldCooperate()) yield COOPERATE;
@@ -53031,7 +53157,14 @@ export type EstimatorInputSignature = {
 // ScanCacheHolder is the mutable slot the executor reads/writes. A PreparedStatement owns one and
 // threads it through queryStmt → tryScanQuery (executor.ts is import-cycle-free of api.ts, so the
 // holder — not the PreparedStatement — crosses the seam). null cache = empty.
-export type ScanCacheHolder = { cache: ScanCache | null };
+type WithCache = {
+  core: AttachmentCore | Engine;
+  inputs: EstimatorInputSignature[];
+  producer: SelectPlan;
+  plan: WithPlan;
+};
+type WithFill = { holder: ScanCacheHolder; core: AttachmentCore | Engine };
+export type ScanCacheHolder = { cache: ScanCache | null; withPlan?: WithCache };
 
 // InsertCache is the independent prepared-INSERT slot (spec/design/api.md §2.4). The signature
 // deliberately omits estimator revisions: INSERT planning depends on catalog shape, database

@@ -1208,7 +1208,7 @@ impl Engine {
     ) -> EstimatedPlan {
         let outer_ordinal = super::optimize::physical_rel_ordinal(sp, 0);
         let inner_ordinal = super::optimize::physical_rel_ordinal(sp, 1);
-        let outer = self.estimate_relation(sp, outer_ordinal, ctx);
+        let mut outer = self.estimate_relation(sp, outer_ordinal, ctx);
         let inner_per_call = self.estimate_relation(sp, inner_ordinal, ctx);
         let bound_by_outer = sp.phys.rel_inl_bounds[inner_ordinal].is_some();
         let full_pairs = sat_mul(outer.root.rows, inner_per_call.root.rows);
@@ -1276,6 +1276,11 @@ impl Engine {
             visited_pairs = ceil_estimate_mul_div(outer_calls, full_pairs, outer.root.rows);
         }
 
+        if Self::pulls_probe_driver(sp) && outer_calls < outer.root.rows {
+            outer.root.rows = outer_calls;
+            outer.root.units[UNIT_STORAGE_ROW_READ] = outer_calls;
+            outer.nodes[0] = outer.root.clone();
+        }
         let mut root = outer.root.add(&inner.root);
         if bound_by_outer
             && outer_calls >= REPEATED_PROBE_THRESHOLD

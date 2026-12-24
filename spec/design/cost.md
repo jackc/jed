@@ -1806,7 +1806,16 @@ joins the selected left subtree, then **stops only the final join step** once th
 `LIMIT`/`OFFSET` window is filled. The two-table case is the smallest instance: its left subtree is
 just the driver.
 
-Ordinary base inputs and every earlier join step therefore retain their complete work. An ordinary
+**Two-table ordered point probes.** When the outer is an unrestricted base
+scan with no pushed filter and the inner is a primary-key point lookup, consume the driver in
+forward order only until the window fills. Charge its structural scan work
+up front and charge row reads only for visited rows. Misses, NULL keys and
+rejected pairs consume no position in the window. Keep scanning after a
+miss. Never assume that the requested LIMIT bounds the number of probes.
+Use the same schedule with spill enabled and on memory backings. The
+unvisited suffix needs neither storage nor cost.
+
+For the remaining shapes, ordinary base inputs and every earlier join step therefore retain their complete work. An ordinary
 final inner is still materialized in full. A final hash step builds its complete physical inner,
 then may stop `hash_probe`, bucket verification, and candidate `ON` work. With a final
 PK/B-tree/GIN/GiST INL relation, the bound opens per materialized-left row; every started bound is

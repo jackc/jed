@@ -1109,3 +1109,36 @@ func TestPlanCacheConcurrentSessions(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestWithCache(t *testing.T) {
+	base := memDB()
+	shadow := mustSession(base, SessionOptions{})
+	defer shadow.Close()
+	mustExec(t, shadow, "CREATE TEMP TABLE orders(id i32 PRIMARY KEY,amount i32)")
+	mustExec(t, shadow, "INSERT INTO orders VALUES (1,50)")
+	s := mustSession(base, SessionOptions{MaxCost: 100000, LifetimeMaxCost: 1000000})
+	defer s.Close()
+	seedOrders(t, s, 3)
+	stmt, err := s.Prepare("WITH a AS (SELECT id, amount FROM orders) SELECT sum(amount) FROM a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, cost := drainQ(t, s, stmt)
+	entry := stmt.sc.with.Load()
+	if entry == nil {
+		t.Fatal("missing prepared WITH plan")
+	}
+	got, cost2 := drainQ(t, s, stmt)
+	if entry != stmt.sc.with.Load() || !reflect.DeepEqual(want, got) || cost != cost2 {
+		t.Fatal("WITH hit changed plan, result or cost")
+	}
+	mustExec(t, s, "INSERT INTO orders VALUES (4,400)")
+	got, _ = drainQ(t, s, stmt)
+	if entry == stmt.sc.with.Load() || got[0][0] != 1000 {
+		t.Fatalf("stale WITH result %v", got)
+	}
+	got, _ = drainQ(t, shadow, stmt)
+	if got[0][0] != 50 {
+		t.Fatalf("ignored temp shadow %v", got)
+	}
+}

@@ -219,7 +219,7 @@ fn dynamic_zone_cache() {
             assert!(!row.unwrap().is_empty());
         }
     }
-    assert!(stmt.cache().borrow().is_none());
+    assert!(stmt.cache().scan.borrow().is_none());
     let ins = s
         .prepare("INSERT INTO d VALUES ($1,7,'2024-06-01 00:00:00+00','UTC') RETURNING id")
         .unwrap();

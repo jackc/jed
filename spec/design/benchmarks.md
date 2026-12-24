@@ -2495,6 +2495,21 @@ min = 1                             # int_uniform: inclusive bounds
 max = 1000000
 ```
 
+Scratch database cleanup must follow session and database shutdown. In particular,
+the page service may need its listening socket to wake the accept loop during
+shutdown. Keep the temporary directory alive until these handles have closed.
+
+**Finite host limits.** Use `mise run bench:run join_inl_topn --limited --time-ms 100`
+or `mise run bench:workloads issues --limited --time-ms 100` to exercise the
+three native cores with both cost ceilings and query memory accounting active.
+The profile in `BenchRun::LIMITS` allows 250 million cost units per statement,
+one billion per session and 64 MiB per query. Setup on the same connection,
+warmup and verification consume session cost too. A real limit failure fails
+the case. PostgreSQL and SQLite retain their normal configuration. This mode
+omits wrapper drivers because those harnesses cannot set the same session
+options. The run manifest records the limits and resume restores them. Keep
+the original SQL, iteration schedule and answer checks unchanged.
+
 **Time budgets and verification.** `bench:run` uses a per-driver target
 of 700 ms of summed measured latency for ordinary reads and rolled-back
 writes. `--time-ms N` selects another target. Authored iterations are the

@@ -318,7 +318,7 @@ function* queryStmtSteps(
     if (scanned !== null) {
       return attachPoison(new Rows(scanned.columnNames, scanned.columnTypes, scanned.cursor, null));
     }
-    const deferred = db.tryDeferredQuery(stmt, params);
+    const deferred = db.tryDeferredQuery(stmt, params, holder);
     if (deferred !== null) {
       return attachPoison(
         new Rows(deferred.columnNames, deferred.columnTypes, deferred.cursor, null),

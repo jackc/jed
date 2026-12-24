@@ -6,7 +6,7 @@ use crate::ast::Statement;
 use crate::cancel::CancellationToken;
 use crate::cursor::Cursor;
 use crate::error::{EngineError, Result, SqlState};
-use crate::executor::{CachedInsert, CachedPlan, Engine, Outcome};
+use crate::executor::{CachedInsert, Engine, Outcome, PreparedCache};
 use crate::parser::Parser;
 use crate::value::Value;
 use std::cell::RefCell;
@@ -28,7 +28,7 @@ pub struct PreparedStatement {
     /// The resolved-plan cache (`RefCell` for interior mutability — the statement is passed `&`).
     /// Empty until the first cacheable query execute fills it; invalidated automatically when the
     /// catalog generation moves (spec/design/api.md §2.4).
-    cache: RefCell<Option<CachedPlan>>,
+    cache: PreparedCache,
     /// Separately typed prepared-INSERT slot. The parsed AST kind is immutable, so at most one of
     /// the SELECT and INSERT slots can ever fill (spec/design/api.md §2.4).
     insert_cache: RefCell<Option<CachedInsert>>,
@@ -46,7 +46,7 @@ impl PreparedStatement {
 
     /// The plan cache — reached by the handle `query_prepared` paths so a prepared query reuses its
     /// plan across executes (and across sessions of one database).
-    pub(crate) fn cache(&self) -> &RefCell<Option<CachedPlan>> {
+    pub(crate) fn cache(&self) -> &PreparedCache {
         &self.cache
     }
 
@@ -328,7 +328,7 @@ impl Transaction<'_> {
         &mut self,
         ast: &Statement,
         params: &[Value],
-        cache: Option<&RefCell<Option<CachedPlan>>>,
+        cache: Option<&PreparedCache>,
         insert_cache: Option<&RefCell<Option<CachedInsert>>>,
     ) -> Result<Rows> {
         if self.scoped && matches!(ast, Statement::Commit | Statement::Rollback) {
@@ -496,7 +496,7 @@ impl Engine {
         let ast = self.parse(sql).map_err(|e| self.poison_on_lane_err(e))?;
         Ok(PreparedStatement {
             ast,
-            cache: RefCell::new(None),
+            cache: PreparedCache::default(),
             insert_cache: RefCell::new(None),
         })
     }
@@ -542,7 +542,7 @@ impl Engine {
         &mut self,
         ast: &Statement,
         params: &[Value],
-        cache: Option<&RefCell<Option<CachedPlan>>>,
+        cache: Option<&PreparedCache>,
         insert_cache: Option<&RefCell<Option<CachedInsert>>>,
     ) -> Result<Rows> {
         // A read served by a lazy lane skips the materialized `execute_stmt_params`, so enforce the
@@ -555,7 +555,7 @@ impl Engine {
         {
             return Err(self.poison_on_lane_err(e));
         }
-        match self.try_scan_query(ast, params, cache) {
+        match self.try_scan_query(ast, params, cache.map(|c| &c.scan)) {
             Err(e) => return Err(self.poison_on_lane_err(e)),
             Ok(Some(mut rows)) => {
                 self.attach_block_poison(&mut rows);
@@ -563,7 +563,7 @@ impl Engine {
             }
             Ok(None) => {}
         }
-        match self.try_deferred_query(ast, params) {
+        match self.try_deferred_query(ast, params, cache) {
             Err(e) => return Err(self.poison_on_lane_err(e)),
             Ok(Some(mut rows)) => {
                 self.attach_block_poison(&mut rows);

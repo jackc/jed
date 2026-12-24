@@ -681,7 +681,7 @@ JOIN_INL_TOPN_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.
                        dml.insert_multi_row query.select query.join_inner query.qualified_column
                        query.table_alias query.where_eq query.order_by query.order_by_keys query.limit
                        query.offset query.index_nested_loop query.order_by_join_scan
-                       query.order_by_join_inl expr.arithmetic types.i32 null.three_valued].freeze
+                       query.order_by_join_inl query.logical_connectives query.where_pushdown query.cte expr.arithmetic types.i32 null.three_valued].freeze
 GIN_INL_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index dml.insert dml.insert_multi_row
                   query.select query.join_inner query.qualified_column query.order_by
                   query.index_nested_loop query.gin_scan query.gin_index_nested_loop types.i32
@@ -3292,6 +3292,15 @@ def gen_join_inl_topn(seed)
   out << "# PK INL + outer-PK top-N versus a blocking full-scan spelling"
   q(out, "II", "SELECT o.id, i.id FROM o JOIN i ON i.id = o.k ORDER BY o.id LIMIT #{k} OFFSET #{off}", flat.call(expected))
   q(out, "II", "SELECT o.id, i.id FROM o JOIN i ON i.id + 0 = o.k ORDER BY o.id + 0, i.id LIMIT #{k} OFFSET #{off}", flat.call(expected))
+
+  # Inline the join, then require a disjunction on both inputs. Adding zero
+  # makes the reference ineligible for scan inference and ordered probes.
+  a, b = joined.sample(2, random: rng).sort
+  ["", " + 0"].each do |extra|
+    pred = "(o.id#{extra} = #{a[0]} AND i.id = #{a[1]}) OR (i.id = #{b[1]} AND o.id#{extra} = #{b[0]})"
+    source = "SELECT o.id AS oid,i.id AS iid FROM o JOIN i ON i.id=o.k WHERE #{pred} ORDER BY o.id#{extra} LIMIT 2"
+    q(out, "II", "WITH hits AS (#{source}) SELECT oid,iid FROM hits ORDER BY oid", flat.call([a, b]))
+  end
 
   # Secondary-index fanout: the index emits equal-pref children in PK order, exactly the explicit
   # reference tie-break. A +0-wrapped inner key defeats INL and outer-key +0 defeats join top-N.

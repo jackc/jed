@@ -170,7 +170,8 @@ type estimatorInputSignature struct {
 // entry itself is immutable and last-writer-wins (both candidates are correct for their exact
 // input signature; a statement bounced between databases or snapshots merely re-plans).
 type stmtCache struct {
-	p atomic.Pointer[scanCache]
+	p    atomic.Pointer[scanCache]
+	with atomic.Pointer[cachedWith]
 }
 
 // insertStmtCache is the separately typed prepared-INSERT slot (api.md §2.4). Keeping it separate
@@ -1023,7 +1024,7 @@ func (c *bufferedScanCursor) close() {
 // cost are byte-identical to the materialized drive (it drives the SAME runSetOp / runWith, §6), so the
 // corpus — which drives the total queryValues seam — stays green by construction; per-core unit tests
 // pin the lazy drive == the materialized drive.
-func (db *engine) tryDeferredQuery(stmt statement, params []Value) (*Rows, bool, error) {
+func (db *engine) tryDeferredQuery(stmt statement, params []Value, sc *stmtCache) (*Rows, bool, error) {
 	// A write-classified statement (a data-modifying WITH, a sequence mutator) must take the write gate
 	// and never streams (streaming.md §7 / sequences.md §4).
 	if db.stmtIsWriteWithViews(stmt) {
@@ -1042,11 +1043,25 @@ func (db *engine) tryDeferredQuery(stmt statement, params []Value) (*Rows, bool,
 	// Planning is unmetered + deterministic, so the names/types read here are IDENTICAL to what the
 	// deferred run produces (the run reuses runSetOp/runWith verbatim, so there is no rows/cost drift).
 	// A planning error (42P01/42804/…) surfaces at Query, matching the eager path.
-	names, types, err := db.deferredColumnMeta(stmt)
-	if err != nil {
-		return nil, false, err
+	c := &deferredCursor{query: q, params: params}
+	var names, types []string
+	if q.with != nil && sc != nil && len(params) == 0 && db.core != nil {
+		if hit := sc.with.Load(); hit != nil && hit.core == db.core && db.estimatorInputsMatch(hit.producer, hit.inputs) {
+			c.cached = hit
+			names, types = hit.body.columnNames(), typeNames(hit.body.columnTypes())
+		} else if db.readSnap() == db.committed {
+			c.fill = sc
+			c.core = db.core
+		}
 	}
-	c := &deferredCursor{eng: db.snapshotEngine(), query: q, params: params}
+	if c.cached == nil {
+		var err error
+		names, types, err = db.deferredColumnMeta(stmt)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	c.eng = db.snapshotEngine()
 	return &Rows{columnNames: names, columnTypes: types, cursor: c}, true, nil
 }
 
@@ -1098,6 +1113,9 @@ type deferredQuery struct {
 // wrapped in an eager outcome. Under full drain the rows + total cost are byte-identical to the eager
 // path (it drives the SAME runSetOp / runWith, §6).
 type deferredCursor struct {
+	cached *cachedWith
+	fill   *stmtCache
+	core   *sharedCore
 	eng    *engine
 	query  deferredQuery
 	params []Value
@@ -1121,7 +1139,11 @@ func (c *deferredCursor) nextRow() ([]Value, bool, error) {
 		if c.query.setop != nil {
 			r, err = c.eng.runSetOp(c.query.setop, c.params)
 		} else {
-			r, err = c.eng.runWith(c.query.with, c.params)
+			if c.cached != nil {
+				r, err = c.eng.execWithPlan(&c.cached.withPlan, nil, nil, cteCtx{})
+			} else {
+				r, err = c.eng.runWithDeferred(c.query.with, c.params, c.fill, c.core)
+			}
 		}
 		if err != nil {
 			return nil, false, err
@@ -2002,6 +2024,47 @@ func topKPruneUntouched(row storedRow, mask []bool) storedRow {
 // with a constant key width (layout-classes.md §3), interval included.
 func topKFixedScalar(ty scalarType) bool { return ty.IsFixedWidth() }
 
+// A complete PK probe can consume one driver row at a time on both
+// memory and spill paths. No outer buffer is retained across probes.
+func (plan *selectPlan) pullsProbeDriver() bool {
+	if len(plan.rels) != 2 || !plan.phys.joinPkOrdered {
+		return false
+	}
+	i := physicalRelOrdinal(plan, 0)
+	sb := plan.phys.relINLBounds[physicalRelOrdinal(plan, 1)]
+	_, pushed := plan.pushedFilter(i)
+	return sb != nil && sb.pk != nil && len(sb.pk.eqCols) == sb.pk.memberCount &&
+		len(sb.pk.rangeTerms) == 0 && plan.phys.relBounds[i] == nil && pushed == nil
+}
+
+func (db *engine) orderedProbeDriver(plan *selectPlan, m *costMeter) (*storeScan, error) {
+	if !plan.pullsProbeDriver() {
+		return nil, nil
+	}
+	i := physicalRelOrdinal(plan, 0)
+	rel := plan.rels[i]
+	store := db.lkpStoreScoped(rel.db, rel.tableName)
+	b := unboundedBound()
+	pages, slabs, err := store.OverlapScanUnits(b, plan.relMasks[i])
+	if err != nil {
+		return nil, err
+	}
+	m.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs))
+	return store.storeScan(b, false), nil
+}
+
+func nextProbeDriver(scan *storeScan, mask []bool, m *costMeter) (storedRow, error) {
+	_, row, ok, err := scan.next()
+	if err != nil || !ok {
+		return nil, err
+	}
+	if err := m.Step(); err != nil {
+		return nil, err
+	}
+	m.Charge(costs.StorageRowRead)
+	return scan.resolveColumns(row, mask)
+}
+
 // execStreamingJoin is a streaming two-table INNER/CROSS join whose ORDER BY is satisfied by the
 // OUTER (first) relation's PK scan order (cost.md §3 "JOIN"). The physical join produces
 // combined rows in (outer PK, inner key) order — which IS the requested order — so the sort is
@@ -2016,7 +2079,11 @@ func (db *engine) execStreamingJoin(plan *selectPlan, env *evalEnv, meter *costM
 	outerOrdinal := physicalRelOrdinal(plan, 0)
 	innerOrdinal := physicalRelOrdinal(plan, 1)
 	before := meter.Accrued
-	leftRows, err := db.materializeRel(plan, outerOrdinal, params, outer, nil, rng, env.ctes, meter)
+	driver, err := db.orderedProbeDriver(plan, meter)
+	var leftRows []storedRow
+	if err == nil && driver == nil {
+		leftRows, err = db.materializeRel(plan, outerOrdinal, params, outer, nil, rng, env.ctes, meter)
+	}
 	if err != nil {
 		return selectResult{}, err
 	}
@@ -2049,7 +2116,20 @@ func (db *engine) execStreamingJoin(plan *selectPlan, env *evalEnv, meter *costM
 	if plan.limit == nil || *plan.limit > 0 {
 		var passed int64
 	outerLoop:
-		for _, left := range leftRows {
+		for index := 0; driver != nil || index < len(leftRows); index++ {
+			var left storedRow
+			if driver != nil {
+				left, err = nextProbeDriver(driver, plan.relMasks[outerOrdinal], meter)
+				if err != nil {
+					return selectResult{}, err
+				}
+				if left == nil {
+					break
+				}
+				relWork[outerOrdinal] += costs.StorageRowRead
+			} else {
+				left = leftRows[index]
+			}
 			// The previous outer row's INL re-materialization is consumed (memory.md §5.3).
 			releaseRowsMasked(meter, inlRows, plan.relMasks[innerOrdinal])
 			inlRows = nil

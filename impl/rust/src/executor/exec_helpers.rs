@@ -213,6 +213,40 @@ pub(crate) fn group_by_lane_key(
     Ok(out)
 }
 
+#[derive(Default)]
+pub(crate) struct PreparedCache {
+    pub(crate) scan: std::cell::RefCell<Option<CachedPlan>>,
+    pub(crate) with: WithSlot,
+}
+
+pub(crate) type WithSlot = std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<CachedWith>>>>;
+pub(crate) struct WithFill {
+    pub(crate) slot: WithSlot,
+    pub(crate) core: std::sync::Weak<crate::shared::Shared>,
+}
+pub(crate) struct CachedWith {
+    pub(crate) plan: WithPlan,
+    pub(crate) inputs: Vec<EstimatorInputSignature>,
+    pub(crate) core: std::sync::Weak<crate::shared::Shared>,
+}
+
+// A single expanded CTE supplies every persistent input to the consumer.
+pub(crate) fn expanded_input(plan: &QueryPlan) -> Option<&SelectPlan> {
+    let QueryPlan::Select(body) = plan else {
+        return None;
+    };
+    let [rel] = body.rels.as_slice() else {
+        return None;
+    };
+    if rel.cte != Some(0) {
+        return None;
+    }
+    let QueryPlan::Select(producer) = rel.derived.as_deref()? else {
+        return None;
+    };
+    Some(producer)
+}
+
 /// A prepared statement's memoized scan plan (spec/design/api.md §2.4): the resolved [`SelectPlan`]
 /// (shared `Rc`, so a cache hit rebuilds the cursor around the SAME plan allocation and re-plans
 /// nothing) plus the finalized `$N` param types, stamped with the shared-core identity and each base
@@ -1011,7 +1045,8 @@ impl crate::cursor::RowStream for BufferedScan {
 /// rows + cost match `execute()` exactly (§6).
 pub(crate) enum DeferredQuery {
     SetOp(SetOp),
-    With(WithQuery),
+    With(WithQuery, Option<WithFill>),
+    CachedWith(std::rc::Rc<CachedWith>),
 }
 
 /// The lazy **deferred** pull pipeline behind a `query()` [`Rows`](crate::Rows) cursor for a top-level
@@ -1054,7 +1089,13 @@ impl crate::cursor::RowStream for DeferredResult {
         if let Some(query) = self.query.take() {
             let r = match query {
                 DeferredQuery::SetOp(so) => self.engine.run_set_op(so, &self.params)?,
-                DeferredQuery::With(wq) => self.engine.run_with(wq, &self.params)?,
+                DeferredQuery::With(wq, fill) => {
+                    self.engine.run_with_deferred(wq, &self.params, fill)?
+                }
+                DeferredQuery::CachedWith(hit) => {
+                    self.engine
+                        .exec_with_plan(&hit.plan, &[], &[], CteCtx::empty())?
+                }
             };
             self.cost = r.cost;
             self.state = DeferredState::Yielding(r.rows.into_iter());

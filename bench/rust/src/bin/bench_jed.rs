@@ -12,7 +12,31 @@ use jed_bench::{
     Arg, BoxResult, Checksum, ConcurrentOutcome, Config, Engine, main_with, read_sidecar,
 };
 
+fn session_options() -> SessionOptions {
+    static LIMITS: std::sync::OnceLock<[i64; 3]> = std::sync::OnceLock::new();
+    let &[max_cost, lifetime_max_cost, max_query_memory_bytes] = LIMITS.get_or_init(|| {
+        ["MAX_COST", "LIFETIME_MAX_COST", "MAX_QUERY_MEMORY_BYTES"].map(|key| {
+            std::env::var(format!("JED_BENCH_{key}"))
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map_or(0, |v| {
+                    v.parse()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .expect("invalid benchmark limit")
+                })
+        })
+    });
+    SessionOptions {
+        max_cost,
+        lifetime_max_cost,
+        max_query_memory_bytes,
+        ..Default::default()
+    }
+}
+
 fn main() {
+    let _ = session_options();
     main_with(Config {
         engine: "jed",
         lang: "rust",
@@ -33,6 +57,7 @@ fn open_scratch(data_dir: &str, synchronous: Synchronous) -> BoxResult<Box<dyn E
     let locking = bench_locking()?;
     let dir = format!("{data_dir}/scratch-rust-{}", std::process::id());
     std::fs::create_dir_all(&dir)?;
+    let scratch = ScratchDir(dir.clone());
     let db = Database::create(
         std::path::PathBuf::from(format!("{dir}/scratch.jed")),
         CreateOptions {
@@ -46,14 +71,14 @@ fn open_scratch(data_dir: &str, synchronous: Synchronous) -> BoxResult<Box<dyn E
         },
     )
     .map_err(|e| e.to_string())?;
-    let sess = db.session(SessionOptions::default());
+    let sess = db.session(session_options());
     Ok(Box::new(JedEngine {
         db,
         sess,
         stmts: Vec::new(),
         data_dir: data_dir.to_string(),
         dataset: "scratch".to_string(),
-        scratch: Some(dir),
+        _scratch: Some(scratch),
     }))
 }
 
@@ -66,7 +91,9 @@ struct JedEngine {
     stmts: Vec<PreparedStatement>,
     data_dir: String,
     dataset: String,
-    scratch: Option<String>, // temp dir holding the scratch file, removed on Drop
+    // Fields drop in declaration order. The page service needs its socket
+    // to wake the accept loop when the last database/session handle drops.
+    _scratch: Option<ScratchDir>,
 }
 
 fn open(data_dir: &str, dataset: &str) -> BoxResult<Box<dyn Engine>> {
@@ -89,14 +116,14 @@ fn open_with(data_dir: &str, dataset: &str, cache_bytes: usize) -> BoxResult<Box
         },
     )
     .map_err(|e| e.to_string())?;
-    let sess = db.session(SessionOptions::default());
+    let sess = db.session(session_options());
     Ok(Box::new(JedEngine {
         db,
         sess,
         stmts: Vec::new(),
         data_dir: data_dir.to_string(),
         dataset: dataset.to_string(),
-        scratch: None,
+        _scratch: None,
     }))
 }
 
@@ -252,11 +279,11 @@ fn bench_locking() -> BoxResult<Locking> {
     }
 }
 
-impl Drop for JedEngine {
+struct ScratchDir(String);
+
+impl Drop for ScratchDir {
     fn drop(&mut self) {
-        if let Some(dir) = &self.scratch {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -346,7 +373,7 @@ impl Engine for JedEngine {
     }
 
     fn observe_int(&self, sql: &str) -> BoxResult<i64> {
-        let mut reader = self.db.session(SessionOptions::default());
+        let mut reader = self.db.session(session_options());
         let mut rows = reader.query(sql, &[]).map_err(|e| e.to_string())?;
         match rows
             .next()
@@ -393,7 +420,7 @@ impl Engine for JedEngine {
                 let core = core.clone();
                 let sql = sql.clone();
                 std::thread::spawn(move || -> Result<(), String> {
-                    let mut sess = core.read_session();
+                    let mut sess = core.read_session_with(session_options());
                     for args in &block {
                         reader_query(&mut sess, &sql, args, None)?;
                     }
@@ -415,7 +442,7 @@ impl Engine for JedEngine {
                 let core = core.clone();
                 let sql = sql.clone();
                 std::thread::spawn(move || -> Result<(String, Vec<i64>, i64), String> {
-                    let mut sess = core.read_session();
+                    let mut sess = core.read_session_with(session_options());
                     let mut sum = Checksum::new();
                     let mut elapsed = Vec::with_capacity(block.len());
                     let mut rows = 0i64;

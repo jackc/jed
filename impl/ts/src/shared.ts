@@ -3651,7 +3651,10 @@ export class Session {
   ): Steps<Rows> {
     const epoch = this.core.planEpochNow();
     if (this.planEpoch !== epoch) {
-      if (holder !== null) holder.cache = null;
+      if (holder !== null) {
+        holder.cache = null;
+        delete holder.withPlan;
+      }
       if (insertHolder !== null) insertHolder.cache = null;
       this.planEpoch = epoch;
     }
@@ -3701,7 +3704,7 @@ export class Session {
       // A top-level set operation / pure-query WITH is served by a lazy DEFERRED cursor (streaming.md
       // §7): it defers the whole run to the first pull and yields the result one row at a time; it is a
       // live reader too and pins its snapshot in the watermark.
-      const deferred = this.engine.tryDeferredQuery(stmt, params);
+      const deferred = this.engine.tryDeferredQuery(stmt, params, holder);
       if (deferred !== null) return pin(deferred);
     } catch (e) {
       // An open-time lane error (a missing table, a denied read, a plan-time trap, or a gate rejection)

@@ -679,20 +679,20 @@ EXPLAIN (ANALYZE, COSTS FALSE) SELECT a.id FROM t a JOIN t b ON a.id = b.id ORDE
 ----
 0
 Analyze
-cost=7 rows=1
-7
+cost=6 rows=1
+6
 1
 Limit
 limit=1
-7
+6
 2
 Nested Loop
 inner; on:conjuncts=1; ordered: join pk ordered
-6
+5
 3
 Scan t
 Full scan; touched=1
-3
+2
 3
 Scan t
 Index-nested-loop PK bound: id = join; touched=1

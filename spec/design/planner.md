@@ -1042,6 +1042,19 @@ filled window never starts or charges later intervals. GIN/GiST complete and cha
 gather before table fetch, then stop point-lookups and residual work at OFFSET+LIMIT. An ORDER BY
 elides its sort only when the source emits the requested PK order or walks the exact ordering index.
 
+### Necessary conditions for disjunctive joins
+
+For a reorderable inner join, a safe WHERE term of the form
+`(a.x = K AND b.y = L) OR (a.x = M AND b.y = N)` implies both
+`a.x = K OR a.x = M` and `b.y = L OR b.y = N`. Apply the two conditions
+to their respective input scans and **retain the complete disjunction** to
+reject crossed pairs. Match by relation and column even when the second arm
+reverses the terms. Restrict this inference to two distinct base inputs,
+bare columns and compatible literals with safe equality. Never distribute an
+arbitrary Boolean tree. Preserve the existing pushdown safety fences. Charge
+each derived predicate where evaluated, as for a written scan predicate.
+See [cost.md §3](cost.md) for the ordered join window.
+
 ### 5.3 Two-relation SELECT policy
 
 An eligible exactly-two-base-relation INNER/CROSS SELECT consumes both complete ordinary access

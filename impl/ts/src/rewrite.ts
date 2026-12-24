@@ -215,6 +215,7 @@ export function rewriteWhere(plan: SelectPlan): void {
         continue;
       }
     }
+    if (c.kind === "or") appendNecessaryFilters(plan, c, pushes);
     owners.push(-1);
     residual = andConjunct(residual, c);
   }
@@ -553,6 +554,35 @@ function literalComparisonFalse(c: RExpr & { kind: "compare" }): boolean {
   if ((lhs.kind === "constText" || rhs.kind === "constText") && op !== "eq") return false;
   const order = estimatorLiteralCmp(lhs, rhs);
   return order !== null && !estimatorComparisonSatisfied(order, op);
+}
+
+// Both inputs must pass their own OR. The complete predicate remains
+// above the join to reject crossed pairs.
+function appendNecessaryFilters(plan: SelectPlan, c: RExpr, pushes: PushedConjunct[]): void {
+  if (c.kind !== "or" || c.lhs.kind !== "and" || c.rhs.kind !== "and" || !pushdownSafe(c)) return;
+  if (
+    plan.joins.some(
+      (j) => (j.kind !== "inner" && j.kind !== "cross") || (j.on !== null && !pushdownSafe(j.on)),
+    ) ||
+    plan.rels.some((r) => r.lateral || r.derived || r.srf || r.cte !== undefined)
+  )
+    return;
+  const slot = (e: RExpr) =>
+    e.kind === "compare" && e.op === "eq" && e.lhs.kind === "column" && estimatorLiteral(e.rhs)
+      ? e.lhs.index
+      : -1;
+  const { lhs: a, rhs: b } = c.lhs;
+  const sa = slot(a),
+    sb = slot(b);
+  const [x, y] = sa === slot(c.rhs.lhs) ? [c.rhs.lhs, c.rhs.rhs] : [c.rhs.rhs, c.rhs.lhs];
+  if (sa < 0 || sb < 0 || sa !== slot(x) || sb !== slot(y)) return;
+  const i = relationOfSlot(plan, sa),
+    j = relationOfSlot(plan, sb);
+  if (i < 0 || j < 0 || i === j) return;
+  pushes.push(
+    { ri: i, body: false, on: false, expr: { kind: "or", lhs: a, rhs: x } },
+    { ri: j, body: false, on: false, expr: { kind: "or", lhs: b, rhs: y } },
+  );
 }
 
 // conjunctSingleRelation returns the one relation whose columns c references, -1 when it references

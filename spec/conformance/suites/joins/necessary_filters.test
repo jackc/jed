@@ -1,0 +1,40 @@
+# An OR across two relations supplies necessary filters on both inputs.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.logical_connectives, query.order_by, query.order_by_keys, query.qualified_column, query.table_alias, query.join_inner, query.cross_join, query.where_pushdown, query.join_left, types.i32, types.text, null.three_valued, resource.cost_metering
+
+statement ok
+CREATE TABLE sites (id i32 PRIMARY KEY, label text)
+
+statement ok
+INSERT INTO sites VALUES (1,'a'),(2,'b'),(3,'c'),(4,NULL)
+
+# The residual must discard (a,a) and (b,b), including when the arms swap inputs.
+# cost: 56
+query II nosort
+SELECT p.id,q.id FROM sites p CROSS JOIN sites q
+WHERE (p.label='a' AND q.label='b') OR (q.label='a' AND p.label='b')
+ORDER BY p.id,q.id
+----
+1
+2
+2
+1
+
+# Different columns in an arm do not establish the same implication.
+query II nosort
+SELECT p.id,q.id FROM sites p CROSS JOIN sites q
+WHERE (p.label='a' AND q.label='b') OR (p.id=4 AND q.label='c')
+ORDER BY p.id,q.id
+----
+1
+2
+4
+3
+
+# The other conjunct must still apply to every pair.
+query II nosort
+SELECT p.id,q.id FROM sites p JOIN sites q ON p.id=q.id
+WHERE ((p.label='a' AND q.label='a') OR (p.label='b' AND q.label='b')) AND q.id=2
+ORDER BY p.id,q.id
+----
+2
+2

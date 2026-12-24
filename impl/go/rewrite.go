@@ -174,6 +174,9 @@ func rewriteWhere(plan *selectPlan) {
 				continue
 			}
 		}
+		if c.kind == reOr {
+			pushes = appendNecessaryFilters(plan, c, pushes)
+		}
 		residual = andConjunct(residual, c)
 	}
 	if len(pushes) == 0 {
@@ -457,6 +460,44 @@ func literalComparisonFalse(c *rExpr) bool {
 	}
 	order, ok := estimatorLiteralCmp(lhs, rhs)
 	return ok && !estimatorComparisonSatisfied(order, c.op)
+}
+
+// For (A1 AND B1) OR (A2 AND B2) each input must pass its own OR.
+// Keep the original test above the join to reject crossed pairs.
+func appendNecessaryFilters(plan *selectPlan, c *rExpr, pushes []pushedConjunct) []pushedConjunct {
+	if c.lhs.kind != reAnd || c.rhs.kind != reAnd || !pushdownSafe(c) {
+		return pushes
+	}
+	for _, j := range plan.joins {
+		if j.kind != joinInner && j.kind != joinCross || j.on != nil && !pushdownSafe(j.on) {
+			return pushes
+		}
+	}
+	for _, r := range plan.rels {
+		if r.lateral || r.derived != nil || r.cte != nil || r.srf != nil {
+			return pushes
+		}
+	}
+	a, b, x, y := c.lhs.lhs, c.lhs.rhs, c.rhs.lhs, c.rhs.rhs
+	for _, e := range []*rExpr{a, b, x, y} {
+		if e.kind != reCompare || e.op != opEq || e.lhs.kind != reColumn || !estimatorLiteral(e.rhs) {
+			return pushes
+		}
+	}
+	if a.lhs.index != x.lhs.index {
+		x, y = y, x
+	}
+	if a.lhs.index != x.lhs.index || b.lhs.index != y.lhs.index {
+		return pushes
+	}
+	i, j := relationOfSlot(plan, a.lhs.index), relationOfSlot(plan, b.lhs.index)
+	if i < 0 || j < 0 || i == j {
+		return pushes
+	}
+	return append(pushes,
+		pushedConjunct{ri: i, expr: &rExpr{kind: reOr, lhs: a, rhs: x}},
+		pushedConjunct{ri: j, expr: &rExpr{kind: reOr, lhs: b, rhs: y}},
+	)
 }
 
 // conjunctSingleRelation returns the one relation whose columns c references, false when it
