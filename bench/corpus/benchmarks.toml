@@ -8464,6 +8464,26 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "join_grouped_conditional_sums"
+description = "Two conditional sums across repeated PK probes and shared dimension labels"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT i.v, CAST(sum(CASE WHEN o.flag=1 THEN o.amount ELSE 0 END) AS bigint), CAST(sum(CASE WHEN o.flag=2 THEN o.amount ELSE 0 END) AS bigint) FROM tiny_join_outer o JOIN tiny_join_inner i ON i.id=o.k GROUP BY i.v ORDER BY i.v"
+warmup = 5
+iterations = 250
+seed = 4457
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS tiny_join_outer",
+  "DROP TABLE IF EXISTS tiny_join_inner",
+  "CREATE TABLE tiny_join_outer (id bigint PRIMARY KEY, k bigint, flag bigint, amount bigint)",
+  "INSERT INTO tiny_join_outer SELECT g, g % 20 + 1, g % 3, g - 1800 FROM generate_series(1, 5000) AS g",
+  "CREATE TABLE tiny_join_inner (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO tiny_join_inner SELECT g, g % 4 FROM generate_series(1, 20) AS g"
+]
+
+[[bench]]
 name = "join_costed_left_pk"
 description = "7,500 left rows into a multi-leaf primary key with 1,500 unmatched rows"
 dataset = "scratch"

@@ -3111,6 +3111,18 @@ def gen_hash_join(seed)
       ["0", "0", "1", counts[3], "2", "0"])
   end
 
+  # Compare conditional subtotals with ordinary grouping over a wrapped
+  # join key. Include an absent build key, an unseen sum and a seen zero.
+  totals = (0..2).flat_map do |k|
+    total = (1..n).sum { |v| v % 4 == k ? v : 0 }
+    [k.to_s, k == 1 ? total.to_s : "0", k == 2 ? total.to_s : "NULL"]
+  end
+  ["t.z", "(t.z+0)"].each do |key|
+    out << "# max_cost: 10000000"
+    out << "# max_query_memory_bytes: 4000000"
+    q(out, "III", "SELECT z.id,sum(CASE WHEN t.z=1 THEN t.id ELSE 0 END),sum(CASE WHEN t.z=2 THEN t.id END) FROM trips t JOIN zones z ON z.id=#{key} GROUP BY z.id ORDER BY z.id", totals)
+  end
+
   out << "# INNER: hash equality versus expression-key nested loop"
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id, b.id", flat.call(inner))
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k + 0 = b.k ORDER BY a.id, b.id", flat.call(inner))

@@ -166,6 +166,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **Runtime query-compilation investigation.** → [investigation](spec/design/query-compilation-investigation.md), [experiment contract](spec/design/execution-specialization-experiments.md), [Go results](bench/go-specialization/README.md)
   - [ ] **Rust cached typed programs** — [proposal](spec/design/rust-expression-specialization.md).
   - [ ] **TS CSP-compatible specialization** — [proposal](spec/design/ts-expression-specialization.md).
+- [x] **Conditional aggregation over grouped PK probes.** Combine bounded
+  integer subtotals before probing ([memory](spec/design/memory.md#streaming-grouped-hash-joins)).
 - [x] **Join execution follow-up.** Reuse eligible prepared WITH plans, pull ordered
   point joins on demand and derive necessary filters for disjunctions
   ([planner](spec/design/planner.md), [prepared statements](spec/design/api.md)).

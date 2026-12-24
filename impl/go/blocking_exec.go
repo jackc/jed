@@ -18,7 +18,7 @@ import (
 
 func (db *engine) boundedBlockingEligible(p *selectPlan) bool {
 	if db.spill == nil || db.session.workMem == 0 {
-		return false
+		return db.residentConditionalJoin(p)
 	}
 	if len(p.rels) == 0 && !p.isAgg && !p.distinct && p.distinctOn == 0 {
 		return false
@@ -261,8 +261,8 @@ func (db *engine) scanBlockingBase(p *selectPlan, i int, env *evalEnv, m *costMe
 			}
 		}
 		if out.native != nil {
-			if requireTyped {
-				if err := m.admitRowMasked(row, mask); err != nil {
+			if (out.spill == nil || out.budget == 0) && m.queryMemoryActive() {
+				if err := out.charge.reserve(m, memRowBytesMasked(row, mask)); err != nil {
 					return err
 				}
 			}

@@ -2546,6 +2546,15 @@ The bounded partial table does not defer the charge for reading the driver. On e
 release the table and stop. HAVING, windows, sorting and projection follow successful
 group finalization.
 
+For the conditional integer sums in this path, charge the CASE node,
+equality and `aggregate_accumulate` once per sum per driver row during the
+scan, including unmatched rows. The fixed-width subtotal and its merge
+are covered by this charge. No variable decimal prefix work is required
+for bounded integer inputs. Keep the weighted probe, grouping and
+`COUNT(*)` costs. Use this schedule even with no partial table. Check at
+each scan step and before each probe. Flush after at most 4096 driver rows
+so a hot key cannot defer an arbitrarily large amount of join work.
+
 For ANALYZE, record each scan in physical order. Each join checkpoint includes
 all scans and the builds and weighted probe work through that step, excluding
 grouping.

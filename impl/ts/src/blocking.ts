@@ -137,19 +137,27 @@ function record(row: Row, prefix = 0): Uint8Array {
   return out;
 }
 
+// A resident-only buffer must fail a refused reservation. A spillable
+// buffer can move the resident rows and the rejected row to scratch.
+function reserveBuffer(charge: StateCharge, bytes: number, sink: SpillSink | null): boolean {
+  if (sink) return !charge.tryReserveDirect(bytes);
+  charge.reserveDirect(bytes);
+  return false;
+}
+
 export class RowSpool implements Iterable<Row> {
   private rows: Row[] = [];
   private bytes = 0;
   private file: BufferedScratch | null = null;
   private budget: number;
-  private sink: SpillSink;
+  private sink: SpillSink | null;
   // The resident rows' query-memory charge: row_bytes per resident row, returned when the spool spills,
   // and otherwise when the spool is discarded (release / close).
   private charge: StateCharge;
   length = 0;
-  constructor(budget: number, sink: SpillSink, charge: StateCharge = new StateCharge()) {
+  constructor(budget: number, sink: SpillSink | null, charge: StateCharge = new StateCharge()) {
     this.budget = budget;
-    this.sink = sink;
+    this.sink = budget > 0 && sink?.createScratch ? sink : null;
     this.charge = charge;
   }
   push(row: Row): void {
@@ -161,11 +169,11 @@ export class RowSpool implements Iterable<Row> {
     // The spool spills when its residency exceeds work_mem or when the account rejects the row — the
     // rejected row is never charged and goes to scratch with the resident rows (memory.md §6.6).
     const bytes = rowBytes(row);
-    const rejected = !this.charge.tryReserveDirect(bytes);
+    const rejected = reserveBuffer(this.charge, bytes, this.sink);
     this.length++;
     this.rows.push(row);
     this.bytes += bytes;
-    if (rejected || this.bytes > this.budget) {
+    if (this.sink && (rejected || this.bytes > this.budget)) {
       this.file = new BufferedScratch(this.sink.createScratch!());
       for (const buffered of this.rows) this.file.append(record(buffered));
       this.rows = [];
@@ -293,7 +301,7 @@ export class SpillMap {
   } | null = null;
   private bytes = 0;
   private file: BufferedScratch | null = null;
-  private sink: SpillSink;
+  private sink: SpillSink | null;
   private budget: number;
   // The resident entries' query-memory charge, returned on spill or discard.
   private charge: StateCharge;
@@ -306,9 +314,9 @@ export class SpillMap {
   // The last disk lookup, so a get then set of one key (a GROUP BY state update, an insert) encodes,
   // hashes, and walks its chain once.
   private located: Located | null = null;
-  constructor(budget: number, sink: SpillSink, charge: StateCharge = new StateCharge()) {
+  constructor(budget: number, sink: SpillSink | null, charge: StateCharge = new StateCharge()) {
     this.budget = budget;
-    this.sink = sink;
+    this.sink = budget > 0 && sink?.createScratch ? sink : null;
     this.charge = charge;
   }
   private headAt(bucket: number): number {
@@ -428,7 +436,7 @@ export class SpillMap {
     const delta = old === undefined ? MEMORY_ENTRY + keyLen + valueLen : valueLen - old.valueLen;
     // A growth the account rejects spills the map, the new entry with it, uncharged (memory.md §6.6).
     let rejected = false;
-    if (delta > 0) rejected = !this.charge.tryReserveDirect(delta);
+    if (delta > 0) rejected = reserveBuffer(this.charge, delta, this.sink);
     else this.charge.release(-delta);
     if (old === undefined) this.memory.set(key, { value, keyLen, valueLen, live });
     else {
@@ -437,7 +445,7 @@ export class SpillMap {
       old.live = live;
     }
     this.bytes += delta;
-    if (!rejected && this.bytes <= this.budget) return;
+    if (!this.sink || (!rejected && this.bytes <= this.budget)) return;
     this.file = new BufferedScratch(this.sink.createScratch!());
     this.segments.push(this.file.reserve(INITIAL_BUCKETS * 8));
     // The entries left memory: the map's whole resident charge goes with them.
@@ -551,12 +559,12 @@ export class SpillMultiMap {
   private memory = new KeyMap<Row[]>();
   private bytes = 0;
   private budget: number;
-  private sink: SpillSink;
+  private sink: SpillSink | null;
   // The resident rows' query-memory charge, returned on spill or discard.
   private charge: StateCharge;
-  constructor(budget: number, sink: SpillSink, charge: StateCharge = new StateCharge()) {
+  constructor(budget: number, sink: SpillSink | null, charge: StateCharge = new StateCharge()) {
     this.budget = budget;
-    this.sink = sink;
+    this.sink = budget > 0 && sink?.createScratch ? sink : null;
     this.charge = charge;
     this.index = new SpillMap(budget, sink);
   }
@@ -565,12 +573,12 @@ export class SpillMultiMap {
   append(key: string, row: Row, bytes = hashRowBytes(row)): void {
     if (this.file === null) {
       // A row the account rejects spills the table, the row with it, uncharged (memory.md §6.6).
-      const rejected = !this.charge.tryReserveDirect(bytes);
+      const rejected = reserveBuffer(this.charge, bytes, this.sink);
       const rows = this.memory.get(key);
       if (rows === undefined) this.memory.set(key, [row]);
       else rows.push(row);
       this.bytes += bytes;
-      if (!rejected && this.bytes <= this.budget) return;
+      if (!this.sink || (!rejected && this.bytes <= this.budget)) return;
       this.file = new BufferedScratch(this.sink.createScratch!());
       // Offset 0 ends a chain, so no row record starts there.
       this.file.append(new Uint8Array(8));
@@ -628,7 +636,7 @@ export class SpillMultiMap {
 export class SpoolSorter {
   private compare: (a: Row, b: Row) => number;
   private budget: number;
-  private sink: SpillSink;
+  private sink: SpillSink | null;
   private owned = new Set<RowSpool>();
   private levels: (RowSpool | undefined)[] = [];
   private chunk: Row[] = [];
@@ -642,12 +650,12 @@ export class SpoolSorter {
   constructor(
     compare: (a: Row, b: Row) => number,
     budget: number,
-    sink: SpillSink,
+    sink: SpillSink | null,
     charge: StateCharge = new StateCharge(),
   ) {
     this.compare = compare;
     this.budget = budget;
-    this.sink = sink;
+    this.sink = budget > 0 && sink?.createScratch ? sink : null;
     this.charge = charge;
   }
   private fresh(): RowSpool {
@@ -695,11 +703,11 @@ export class SpoolSorter {
     // The chunk spills when it exceeds work_mem or when the account rejects the row — the rejected row
     // is never charged and leaves with the run (memory.md §6.6).
     const bytes = rowBytes(row);
-    const rejected = !this.charge.tryReserveDirect(bytes);
+    const rejected = reserveBuffer(this.charge, bytes, this.sink);
     this.total++;
     this.chunk.push(row);
     this.bytes += bytes;
-    if (rejected || this.bytes > this.budget) {
+    if (this.sink && (rejected || this.bytes > this.budget)) {
       this.flush();
     }
   }

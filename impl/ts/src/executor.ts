@@ -35142,7 +35142,14 @@ export class Engine {
   // File-backed blocking execution retains the eager plan's phase boundaries, while every
   // intermediate row sequence and keyed state owner can release its rows to scratch.
   private boundedBlockingEligible(plan: SelectPlan): boolean {
-    if (this.spillSink?.createScratch === undefined || this.session.workMem <= 0) return false;
+    if (this.spillSink?.createScratch === undefined || this.session.workMem <= 0) {
+      const steps = this.groupProbes(plan);
+      if (!steps) return false;
+      const rel = plan.rels[physicalRelOrdinal(plan, 0)]!;
+      const cols = steps.map((s) => s.hash.keys[0]!.left - rel.offset);
+      const size = this.lkpStoreScoped(rel.db, rel.tableName).count() ?? 0n;
+      return this.conditionalSums(plan, rel, cols, size) !== null;
+    }
     // An order-only walk also drops adjacent DISTINCT ON duplicates as it reads.
     if (streamingScanEligible(plan) || plan.phys.indexOrder !== null) return false;
     if (plan.rels.length <= 1 && !plan.isAgg && !plan.distinct && plan.distinctOn === 0) return false;
@@ -35250,6 +35257,39 @@ export class Engine {
     return steps;
   }
 
+  private conditionalSums(plan: SelectPlan, rel: PlanRel, cols: number[], size: bigint) {
+    const local = (k: number) => k >= rel.offset && k < rel.offset + rel.colCount;
+    if (plan.aggSpecs.length > 8 ||
+        plan.groupSets[0]!.keyCols.some((k) => local(k) && !cols.includes(k - rel.offset)))
+      return null;
+    let flag = -1, amount = -1;
+    const arms: { slot: number; match: bigint; zero: boolean }[] = [];
+    for (const [slot, spec] of plan.aggSpecs.entries()) {
+      if (spec.plan === "countStar") continue;
+      if (spec.plan !== "sumDecimal" && (spec.plan !== "sumInt" || size > 0xffffffffn)) return null;
+      const e = spec.operand;
+      if (e?.kind !== "case" || e.coerceDecimal || e.arms.length !== 1 ||
+          !(e.els.kind === "constNull" || (e.els.kind === "constInt" && e.els.value === 0n)))
+        return null;
+      const { cond, result } = e.arms[0]!;
+      if (cond.kind !== "compare" || cond.op !== "eq" || cond.lhs.kind !== "column" ||
+          cond.rhs.kind !== "constInt" || result.kind !== "column" ||
+          !local(cond.lhs.index) || !local(result.index)) return null;
+      const selector = cond.lhs.index - rel.offset;
+      const measure = result.index - rel.offset;
+      if (arms.length && (flag !== selector || amount !== measure)) return null;
+      flag = selector;
+      amount = measure;
+      arms.push({ slot, match: cond.rhs.value, zero: e.els.kind === "constInt" });
+    }
+    if (arms.length === 0) return null;
+    const scope = this.estimatePlanRelScope(rel);
+    if (!scope || !typeIsInteger(scope.table.columns[flag]!.type) ||
+        !typeIsInteger(scope.table.columns[amount]!.type)) return null;
+    const cost = BigInt(arms.length) * (COSTS.operatorEval + operatorCost("eq") + COSTS.aggregateAccumulate);
+    return { flag, amount, arms, cost };
+  }
+
   // Each PK admits at most one build row. Keep nullable integer pairs in first-seen
   // order and send the weight of each surviving pair to the final group (memory.md §6.6).
   private *groupedJoinSteps(
@@ -35279,21 +35319,27 @@ export class Engine {
     }
     const store = this.lkpStoreScoped(rel.db, rel.tableName);
     const size = store.count() ?? 0n;
-    let capacity = Math.min(32768, Number(size), Math.floor(this.session.workMem / 256));
-    if (mask.some((touched, c) => touched && !cols.includes(c)) ||
-        plan.aggSpecs.some((s) => s.plan !== "countStar")) capacity = 0;
+    const sums = this.conditionalSums(plan, rel, cols, size);
+    const slots = sums ? plan.aggSpecs.length : 0;
+    const entryBytes = 256 + 32 * slots;
+    const rowCost = COSTS.storageRowRead + (sums?.cost ?? 0n);
+    let capacity = Math.min(sums ? 4096 : 32768, Number(size), Math.floor(this.session.workMem / entryBytes));
+    if (!sums && (mask.some((touched, c) => touched && !cols.includes(c)) ||
+        plan.aggSpecs.some((s) => s.plan !== "countStar"))) capacity = 0;
     const cache = steps.map(() => new Map<bigint, { right: Row; work: bigint }>());
     let free = Math.min(1 << 20, this.session.workMem);
     const zone = this.session.timeZone;
     const encode = (accs: Acc[]) => encodeBlockingAccs([], accs);
     const charge = meter.stateCharge();
-    while (capacity > 0 && !charge.tryReserveDirect(capacity * 256))
+    while (capacity > 0 && !charge.tryReserveDirect(capacity * entryBytes))
       capacity = Math.floor(capacity / 2);
     const gs = plan.groupSets[0]!;
     const groups = map();
     const order = spool();
     const row = placePhysicalRelationRow(plan, driver, []);
-    function* fold(weight: bigint): Steps<void> {
+    // A null subtotal means that the CASE has not produced any non-NULL value.
+    const totals = new Array<bigint | null>(Math.max(1, capacity) * slots).fill(null);
+    function* fold(weight: bigint, base: number): Steps<void> {
       meter.guard();
       const before = meter.accrued;
       for (let i = 0; i < steps.length; i++) {
@@ -35345,6 +35391,16 @@ export class Engine {
       if (created) order.push(keys);
       for (let i = 0; i < plan.aggSpecs.length; i++) {
         const spec = plan.aggSpecs[i]!;
+        if (sums && spec.plan !== "countStar") {
+          const subtotal = totals[base + i];
+          if (subtotal != null) {
+            const acc = accs[i]!;
+            if (spec.plan === "sumInt") acc.sumInt += subtotal;
+            else acc.sumDec = acc.sumDec.addUncapped(Decimal.fromBigInt(subtotal));
+            acc.seen = true;
+          }
+          continue;
+        }
         meter.charge(COSTS.aggregateAccumulate);
         if (spec.plan === "countStar") accs[i]!.count += weight;
         else foldAcc(accs[i]!, yield* evalExprSteps(spec.operand!, row, env, meter), meter);
@@ -35355,17 +35411,20 @@ export class Engine {
       else groups.setLive(key, accs, encode, len, packedStateBytes(accs));
     }
     type Key = bigint | null;
-    type Partial = { a: Key; b: Key; weight: bigint };
+    type Partial = { a: Key; b: Key; weight: bigint; base: number };
     const positions = new Map<Key, Map<Key, Partial>>();
     const batch: Partial[] = [];
+    let pending = 0;
     function* flush(): Steps<void> {
       for (const part of batch) {
         if (shouldCooperate()) yield COOPERATE;
         row[rel.offset + cols[0]!] = part.a === null ? nullValue() : intValue(part.a);
         if (cols.length === 2)
           row[rel.offset + cols[1]!] = part.b === null ? nullValue() : intValue(part.b);
-        yield* fold(part.weight);
+        yield* fold(part.weight, part.base);
       }
+      totals.fill(null, 0, batch.length * slots);
+      pending = 0;
       positions.clear();
       batch.length = 0;
     }
@@ -35380,12 +35439,12 @@ export class Engine {
         function* (node: PNode, first: number, last: number): Steps<void> {
           for (let i = first; i <= last; i++) {
             meter.guard();
-            meter.charge(COSTS.storageRowRead);
-            if (capacity === 0) {
+            meter.charge(rowCost);
+            if (capacity === 0 && !sums) {
               for (let c = 0; c < mask.length; c++)
                 if (mask[c])
                   row[rel.offset + c] = colAtNow(node, i, c) ?? (yield* readLeafColumnSteps(node, i, c));
-              yield* fold(1n);
+              yield* fold(1n, 0);
               continue;
             }
             const x = colAtNow(node, i, cols[0]!) ?? (yield* readLeafColumnSteps(node, i, cols[0]!));
@@ -35394,16 +35453,41 @@ export class Engine {
               : null;
             const a = x.kind === "int" ? x.int : null;
             const b = y?.kind === "int" ? y.int : null;
-            let bucket = positions.get(a);
-            if (!bucket) positions.set(a, (bucket = new Map()));
-            const part = bucket.get(b);
-            if (part) part.weight++;
-            else {
-              const fresh = { a, b, weight: 1n };
-              bucket.set(b, fresh);
-              batch.push(fresh);
-              if (batch.length === capacity) yield* flush();
+            let base = 0;
+            if (capacity > 0) {
+              let bucket = positions.get(a);
+              if (!bucket) positions.set(a, (bucket = new Map()));
+              let part = bucket.get(b);
+              if (!part) {
+                part = { a, b, weight: 0n, base: batch.length * slots };
+                bucket.set(b, part);
+                batch.push(part);
+              }
+              part.weight++;
+              base = part.base;
             }
+            if (sums) {
+              const flag = colAtNow(node, i, sums.flag) ?? (yield* readLeafColumnSteps(node, i, sums.flag));
+              let amount: Value | undefined;
+              for (const arm of sums.arms) {
+                const slot = base + arm.slot;
+                if (flag.kind !== "int" || flag.int !== arm.match) {
+                  if (arm.zero) totals[slot] ??= 0n;
+                  continue;
+                }
+                amount ??= colAtNow(node, i, sums.amount) ?? (yield* readLeafColumnSteps(node, i, sums.amount));
+                if (amount.kind === "int") totals[slot] = (totals[slot] ?? 0n) + amount.int;
+              }
+              if (capacity === 0) {
+                row[rel.offset + cols[0]!] = x;
+                if (y) row[rel.offset + cols[1]!] = y;
+                yield* fold(1n, 0);
+                totals.fill(null);
+                continue;
+              }
+              pending++;
+            }
+            if (batch.length === capacity || pending === 4096) yield* flush();
           }
         },
       );
@@ -35464,7 +35548,7 @@ export class Engine {
         },
       };
     }
-    const sink = this.spillSink!;
+    const sink = this.spillSink;
     const budget = this.session.workMem;
     const acct = this.session.queryAccount;
     const resources: { close(): void }[] = [];
@@ -36142,7 +36226,7 @@ export class Engine {
         const sorter = new SpoolSorter(
           (a, b) => cmpRowsByOrder(a, b, distinctOrder),
           this.session.workMem,
-          this.spillSink!,
+          this.spillSink,
           new StateCharge(this.session.queryAccount),
         );
         resources.push(sorter);
@@ -36214,7 +36298,7 @@ export class Engine {
   ): Steps<RowSpool> {
     // Finish expression evaluation for every row before collation decoration can fail.
     const budget = this.session.workMem;
-    const sink = this.spillSink!;
+    const sink = this.spillSink;
     const acct = this.session.queryAccount;
     const extended = spool();
     for (const original of rows) {
@@ -61122,7 +61206,7 @@ function* finalizeBlockingCollectionSteps(
   synthetic: Row,
   env: EvalEnv,
   budget: number,
-  sink: SpillSink,
+  sink: SpillSink | null,
   acct: QueryAccount,
   meter: Meter,
 ): Steps<Value> {

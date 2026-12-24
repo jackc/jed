@@ -111,9 +111,9 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 		// scanBlockingBase evaluates the filter in order and appends survivors.
 		return nil
 	}
-	// An eager input cannot spill. Its admission follows the read
-	// charge, including on the first row the account rejects.
-	eagerCharge := out.spill == nil && m.queryMemoryActive()
+	// A resident scan charges the owning spool, so a grouped hash build
+	// can release its input as soon as the hash table owns the rows.
+	eagerCharge := (out.spill == nil || out.budget == 0) && m.queryMemoryActive()
 	return func(n *pnode, first, last int) (int, error) {
 		if out.native == nil || n.packed == nil || !inputs.accepts(n.packed.dirs) {
 			return 0, nil
@@ -144,7 +144,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 				}
 				if eagerCharge {
 					m.chargeStepsBeforeCheckpoint(1, costs.StorageRowRead)
-					if err := m.reserveQuery(size); err != nil {
+					if err := out.charge.reserve(m, size); err != nil {
 						return start - first + i, err
 					}
 				}

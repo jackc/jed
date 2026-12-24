@@ -36,7 +36,11 @@ func newRowSpool(db *engine) *rowSpool {
 // exceeds work_mem or when the account rejects the reservation — the rejected row is never charged
 // and goes to scratch with the resident rows (memory.md §6.6).
 func (s *rowSpool) push(row storedRow) error {
-	if s.file == nil {
+	if s.spill == nil || s.budget == 0 {
+		if err := s.charge.reserveDirect(int64(rowBytes(row))); err != nil {
+			return err
+		}
+	} else if s.file == nil {
 		bytes := rowBytes(row)
 		rejected := !s.charge.tryReserveDirect(int64(bytes))
 		s.bytes += bytes
@@ -385,6 +389,13 @@ func (h *hashRows) push(hash uint64, row storedRow) error {
 	}
 	// A row the account rejects spills the table, the row with it, uncharged (memory.md §6.6).
 	bytes := memHashRowBytes(row)
+	if h.spill == nil || h.budget == 0 {
+		if err := h.charge.reserveDirect(bytes); err != nil {
+			return err
+		}
+		h.mem[hash] = append(h.mem[hash], row)
+		return nil
+	}
 	rejected := !h.charge.tryReserveDirect(bytes)
 	h.bytes += bytes
 	h.mem[hash] = append(h.mem[hash], row)

@@ -70,6 +70,25 @@ NULL
 east
 850
 
+# One selector and one measure per row. Repeated labels merge multiple
+# probe keys, and a miss or NULL key contributes nothing.
+# max_cost: 200000
+# max_query_memory_bytes: 16777216
+# cost: 101332
+query TIIII nosort
+SELECT a.label,count(*),sum(CASE WHEN r.flag=1 THEN r.src ELSE 0 END),sum(CASE WHEN r.flag=0 THEN r.src END),sum(CASE WHEN r.flag=1 THEN r.src END) FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.label ORDER BY a.label NULLS LAST
+----
+east
+1700
+850
+0
+850
+NULL
+850
+0
+1700
+NULL
+
 # Mixed ordered folds. Repeated probes must preserve the charge for every
 # lookup, comparison, conditional expression and decimal accumulation.
 # max_cost: 75661
@@ -206,3 +225,45 @@ Full scan; touched=2
 34
 35
 35
+
+# Two large positive terms overflow an i64 subtotal before cancellation.
+# The NULL label group has only selected NULLs for flag 1. Unknown
+# comparisons select the ELSE, and the unmatched amount is ignored.
+statement ok
+CREATE TABLE sales (id i32 PRIMARY KEY, area i32, flag i32, amount i64)
+
+statement ok
+INSERT INTO sales VALUES (1,0,1,9000000000000000000),(2,0,1,9000000000000000000),(3,0,1,-9000000000000000000),(4,1,1,-8999999999999999999),(5,1,NULL,99),(6,2,1,NULL),(7,4,1,42),(8,NULL,1,42)
+
+statement ok
+INSERT INTO sales SELECT g,2,1,NULL FROM generate_series(9,5100) g
+
+statement ok
+ANALYZE sales
+
+# max_cost: 5000
+statement error 54P01
+SELECT a.label,sum(CASE WHEN s.flag=1 THEN s.amount ELSE 0 END) FROM sales s JOIN areas a ON a.id=s.area GROUP BY a.label
+
+# With spilling disabled, a refused resident reservation must fail cleanly.
+# work_mem: 0
+# max_query_memory_bytes: 128
+statement error 54P05
+SELECT a.label,sum(CASE WHEN s.flag=1 THEN s.amount ELSE 0 END) FROM sales s JOIN areas a ON a.id=s.area GROUP BY a.label
+
+# max_cost: 300000
+# max_query_memory_bytes: 16777216
+# cost: 122583
+query TIIII nosort
+SELECT a.label,count(*),CAST(sum(CASE WHEN s.flag=1 THEN s.amount ELSE 0 END) AS bigint),CAST(sum(CASE WHEN s.flag=2 THEN s.amount ELSE 0 END) AS bigint),CAST(sum(CASE WHEN s.flag=2 THEN s.amount END) AS bigint) FROM sales s JOIN areas a ON a.id=s.area GROUP BY a.label ORDER BY a.label NULLS LAST
+----
+east
+5
+1
+0
+NULL
+NULL
+5093
+NULL
+0
+NULL

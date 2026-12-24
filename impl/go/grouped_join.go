@@ -98,15 +98,153 @@ type countPair struct {
 	nulls uint8
 }
 
+// Conditional sums share one selector and one measure. Slot numbers
+// stay aligned with the packed aggregate state, including COUNT(*) gaps.
+type conditionalSums struct {
+	flag, amount int
+	cost         int64
+	arms         []sumArm
+}
+
+type sumArm struct {
+	slot  int
+	match int64
+	zero  bool
+}
+
+func (db *engine) conditionalSums(p *selectPlan, r planRel, cols []int, size int64) *conditionalSums {
+	if len(p.aggSpecs) > 8 {
+		return nil
+	}
+	for _, key := range p.groupSets[0].keyCols {
+		if key >= r.offset && key < r.offset+r.colCount && key-r.offset != cols[0] && (len(cols) == 1 || key-r.offset != cols[1]) {
+			return nil
+		}
+	}
+	var sums conditionalSums
+	for i, s := range p.aggSpecs {
+		if s.plan == planCountStar {
+			continue
+		}
+		if s.plan != planSumDecimal && (s.plan != planSumInt || size > 1<<32-1) {
+			return nil
+		}
+		e := s.operand
+		if e == nil || e.kind != reCase || e.caseDecimal || len(e.caseArms) != 1 ||
+			!(e.caseEls.kind == reConstNull || e.caseEls.kind == reConstInt && e.caseEls.cInt == 0) {
+			return nil
+		}
+		a := e.caseArms[0]
+		c := a.cond
+		if c.kind != reCompare || c.op != opEq || c.lhs.kind != reColumn || c.rhs.kind != reConstInt || a.result.kind != reColumn {
+			return nil
+		}
+		flag, amount := c.lhs.index-r.offset, a.result.index-r.offset
+		if len(sums.arms) == 0 {
+			scope, ok := db.planRelScope(r)
+			if !ok || flag < 0 || amount < 0 || flag >= r.colCount || amount >= r.colCount ||
+				!scope.table.Columns[flag].Type.IsInteger() || !scope.table.Columns[amount].Type.IsInteger() {
+				return nil
+			}
+			sums.flag, sums.amount = flag, amount
+		} else if flag != sums.flag || amount != sums.amount {
+			return nil
+		}
+		sums.arms = append(sums.arms, sumArm{i, c.rhs.cInt, e.caseEls.kind == reConstInt})
+	}
+	if len(sums.arms) == 0 {
+		return nil
+	}
+	sums.cost = int64(len(sums.arms)) * (costs.OperatorEval + operatorCost(opEq.catalogName()) + costs.AggregateAccumulate)
+	return &sums
+}
+
+type conditionalTotal struct {
+	mag       u128
+	neg, seen bool
+}
+
+func (s *conditionalSums) add(totals []conditionalTotal, n *pnode, ri int) error {
+	flag, err := n.colAtResolved(ri, s.flag)
+	if err != nil {
+		return err
+	}
+	var amount Value
+	loaded := false
+	for _, arm := range s.arms {
+		t := &totals[arm.slot]
+		if flag.IsNull() || flag.num != arm.match {
+			if arm.zero {
+				t.seen = true
+			}
+			continue
+		}
+		if !loaded {
+			amount, err = n.colAtResolved(ri, s.amount)
+			if err != nil {
+				return err
+			}
+			loaded = true
+		}
+		if !amount.IsNull() {
+			v := amount.num
+			mag := uint64(v)
+			if v < 0 {
+				mag = -mag
+			}
+			// At most 4096 signed 64-bit inputs fit comfortably in 128 bits.
+			t.mag, t.neg, _ = addSigned128(t.mag, t.neg, u128{lo: mag}, v < 0)
+			t.seen = true
+		}
+	}
+	return nil
+}
+
+func (t conditionalTotal) merge(state storedRow, i int, plan aggPlan) {
+	if !t.seen {
+		return
+	}
+	prev := (*state[i+1].composite())[0]
+	var value Value
+	if plan == planSumInt {
+		v := int64(t.mag.lo)
+		if t.neg {
+			v = -v
+		}
+		value = IntValue(prev.num + v)
+	} else {
+		value = DecimalValue(prev.decimal().addUncapped(decimalFromWide(t.neg, t.mag, 0)))
+	}
+	state[i+1] = CompositeValue(storedRow{value, BoolValue(true)})
+}
+
+// Use the same operator and accounting with or without a scratch host.
+func (db *engine) residentConditionalJoin(p *selectPlan) bool {
+	if !p.isAgg || len(p.rels) < 2 {
+		return false
+	}
+	steps := db.groupProbes(p)
+	if steps == nil {
+		return false
+	}
+	r := p.rels[physicalRelOrdinal(p, 0)]
+	var cols [2]int
+	for i, s := range steps {
+		cols[i] = s.hash.keys[0].left - r.offset
+	}
+	size, _ := db.lkpStoreScoped(r.db, r.tableName).Count()
+	return db.conditionalSums(p, r, cols[:len(steps)], size) != nil
+}
+
 // Stream a compact driver projection through the probes into the final
-// groups. The ordered partial counts are bounded independently of input size.
+// groups. The ordered partials are bounded independently of input size.
 func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
 	driver := physicalRelOrdinal(p, 0)
 	r := p.rels[driver]
 	mask := p.relMasks[driver]
 	store := db.lkpStoreScoped(r.db, r.tableName)
 	size, _ := store.Count()
-	capacity := int(min(size, 32768, int64(db.session.workMem/256)))
+
 	var scanWork [3]int64
 	start := m.Accrued
 	var joinWork [2]int64
@@ -127,19 +265,29 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 		joinWork[i] = m.Accrued - before
 		input.close()
 	}
-	for c, touched := range mask {
-		if touched && c != cols[0] && (len(steps) == 1 || c != cols[1]) {
-			capacity = 0
+	sums := db.conditionalSums(p, r, cols[:len(steps)], size)
+	entryBytes, maxEntries := 256, 32768
+	rowCost := costs.StorageRowRead
+	if sums != nil {
+		entryBytes += 32 * len(p.aggSpecs)
+		maxEntries = 4096
+		rowCost += sums.cost
+	} else {
+		for c, touched := range mask {
+			if touched && c != cols[0] && (len(steps) == 1 || c != cols[1]) {
+				maxEntries = 0
+			}
+		}
+		for _, spec := range p.aggSpecs {
+			if spec.plan != planCountStar {
+				maxEntries = 0
+			}
 		}
 	}
-	for _, spec := range p.aggSpecs {
-		if spec.plan != planCountStar {
-			capacity = 0
-		}
-	}
+	capacity := int(min(size, int64(maxEntries), int64(db.session.workMem/entryBytes)))
 	charge := m.stateCharge()
 	defer charge.releaseAll()
-	for capacity > 0 && !charge.tryReserveDirect(int64(capacity)*256) {
+	for capacity > 0 && !charge.tryReserveDirect(int64(capacity*entryBytes)) {
 		capacity /= 2
 	}
 	gs := p.groupSets[0]
@@ -158,7 +306,7 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 		}
 	}
 	row := make(storedRow, logicalJoinRowWidth(p))
-	probe := func(weight int64) error {
+	probe := func(weight int64, totals []conditionalTotal) error {
 		if err := m.Step(); err != nil {
 			return err
 		}
@@ -217,6 +365,10 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 			return err
 		}
 		for i, spec := range p.aggSpecs {
+			if totals != nil && spec.plan != planCountStar {
+				totals[i].merge(state, i, spec.plan)
+				continue
+			}
 			m.Charge(costs.AggregateAccumulate)
 			if spec.plan == planCountStar {
 				n := (*state[i+1].composite())[0].num
@@ -240,8 +392,14 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 	}
 	positions := make(map[countPair]int)
 	var batch []partial
+	var totals []conditionalTotal
+	slots := 0
+	if sums != nil {
+		slots = len(p.aggSpecs)
+		totals = make([]conditionalTotal, max(1, capacity)*slots)
+	}
 	flush := func() error {
-		for _, part := range batch {
+		for j, part := range batch {
 			for i, s := range steps {
 				v := IntValue(part.pair.keys[i])
 				if part.pair.nulls&(1<<i) != 0 {
@@ -249,10 +407,11 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 				}
 				row[s.hash.keys[0].left] = v
 			}
-			if err := probe(part.weight); err != nil {
+			if err := probe(part.weight, totals[j*slots:(j+1)*slots]); err != nil {
 				return err
 			}
 		}
+		clear(totals[:len(batch)*slots])
 		clear(positions)
 		batch = batch[:0]
 		return nil
@@ -265,11 +424,26 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 	scanWork[driver] = costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs)
 	m.Charge(scanWork[driver])
 	scanWork[driver] += costs.StorageRowRead * size
+	pending := 0
 	_, _, err = store.rows.foldScanWithLeaf(bound, store.leafSrc(), nil, func(n *pnode, ri int) error {
 		if err := m.Step(); err != nil {
 			return err
 		}
-		m.Charge(costs.StorageRowRead)
+		m.Charge(rowCost)
+		if capacity == 0 && sums != nil {
+			clear(totals)
+			for i, c := range cols[:len(steps)] {
+				v, err := n.colAtResolved(ri, c)
+				if err != nil {
+					return err
+				}
+				row[steps[i].hash.keys[0].left] = v
+			}
+			if err := sums.add(totals, n, ri); err != nil {
+				return err
+			}
+			return probe(1, totals)
+		}
 		if capacity == 0 {
 			for c, touched := range mask {
 				if touched {
@@ -280,7 +454,7 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 					row[r.offset+c] = v
 				}
 			}
-			return probe(1)
+			return probe(1, nil)
 		}
 		var pair countPair
 		for i := range steps {
@@ -294,13 +468,21 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 				pair.keys[i] = v.num
 			}
 		}
-		if pos, ok := positions[pair]; ok {
-			batch[pos].weight++
-			return nil
+		pos, ok := positions[pair]
+		if !ok {
+			pos = len(batch)
+			positions[pair] = pos
+			batch = append(batch, partial{pair: pair})
 		}
-		positions[pair] = len(batch)
-		batch = append(batch, partial{pair, 1})
-		if len(batch) == capacity {
+		batch[pos].weight++
+		if sums != nil {
+			if err := sums.add(totals[pos*slots:(pos+1)*slots], n, ri); err != nil {
+				return err
+			}
+			pending++
+		}
+		if len(batch) == capacity || pending == 4096 {
+			pending = 0
 			return flush()
 		}
 		return nil

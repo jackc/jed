@@ -26,7 +26,7 @@ impl Engine {
     fn blocking_spool(&self) -> RowSpool {
         RowSpool::new(
             self.session.work_mem,
-            self.spill.clone().unwrap(),
+            self.spill.clone(),
             crate::cost::StateCharge::new(self.session.query_account()),
         )
     }
@@ -37,14 +37,14 @@ impl Engine {
     fn blocking_map(&self) -> StateMap {
         StateMap::new(
             self.session.work_mem,
-            self.spill.clone().unwrap(),
+            self.spill.clone(),
             crate::cost::StateCharge::new(self.session.query_account()),
         )
     }
     fn blocking_hash_rows(&self) -> HashRows {
         HashRows::new(
             self.session.work_mem,
-            self.spill.clone().unwrap(),
+            self.spill.clone(),
             crate::cost::StateCharge::new(self.session.query_account()),
         )
     }
@@ -66,13 +66,14 @@ impl Engine {
     }
 
     pub(crate) fn blocking_spill_eligible(&self, plan: &SelectPlan) -> bool {
-        self.session.work_mem > 0
-            && self.spill.is_some()
-            && (plan.is_agg
-                || plan.distinct
-                || plan.distinct_on > 0
-                || plan.phys.hash_join.is_some()
-                || !plan.phys.join_steps.is_empty())
+        if self.session.work_mem == 0 || self.spill.is_none() {
+            return self.resident_conditional_join(plan);
+        }
+        plan.is_agg
+            || plan.distinct
+            || plan.distinct_on > 0
+            || plan.phys.hash_join.is_some()
+            || !plan.phys.join_steps.is_empty()
     }
 
     fn scan_blocking_relation(
@@ -1906,7 +1907,7 @@ struct SpillHashTable {
     left_indices: Vec<usize>,
     types: Vec<Type>,
     budget: usize,
-    spill: std::sync::Arc<dyn crate::spillhost::SpillHost>,
+    spill: Option<std::sync::Arc<dyn crate::spillhost::SpillHost>>,
     acct: crate::cost::QueryAccount,
 }
 impl SpillHashTable {
@@ -1921,7 +1922,7 @@ impl SpillHashTable {
         let left_indices = hash.keys.iter().map(|k| k.left - probe_offset).collect();
         let right_indices: Vec<usize> = hash.keys.iter().map(|k| k.right - build_offset).collect();
         let types: Vec<&Type> = hash.keys.iter().map(|k| &k.ty).collect();
-        let spill = engine.spill.clone().unwrap();
+        let spill = engine.spill.clone();
         let budget = engine.session.work_mem;
         let mut entries = engine.blocking_hash_rows();
         let mut build = rows.reader()?;
@@ -2242,7 +2243,7 @@ mod tests {
             left_indices: vec![0],
             types: vec![ty],
             budget: 1,
-            spill,
+            spill: Some(spill),
             acct: crate::cost::QueryAccount::default(),
         };
         let mut meter = Meter::new();

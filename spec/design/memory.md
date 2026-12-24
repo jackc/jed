@@ -660,6 +660,34 @@ its weight to its final group. Failed probes drop the entire weight. NULL
 keys follow the usual probe rules, including charges before a miss. First
 occurrences survive in driver order even across batches.
 
+**Conditional integer sums.** The same probes can carry up to eight aggregate
+slots consisting of one or more `SUM(CASE WHEN flag = K THEN amount ELSE 0 END)`
+and optional `COUNT(*)`. Allow a NULL or omitted ELSE too. Require a shared
+pair of bare driver integer columns, integer literals K, and no driver grouping
+column outside the probe keys. The narrow SUM with a signed 64-bit result
+requires at most 2^32−1 driver rows, so even the worst prefix of signed
+32-bit inputs fits. Wider integer input uses the exact decimal sum.
+
+Retain a signed 128-bit subtotal and a seen bit per sum. A true comparison
+contributes only a non-NULL amount. False and unknown select the ELSE,
+so zero marks the subtotal seen and NULL does not. A match creates a group
+even if every subtotal is unseen. Merge each seen subtotal once, without
+multiplying by the probe weight. A miss discards the subtotals. This is exact
+because a probe cannot multiply driver rows and every matched row for a key
+has the same group. Retain the usual first-seen order.
+
+Use these conditional probes on both memory and disk. With no scratch host
+or with spilling disabled, the grouped operator uses resident buffers
+throughout. A refused buffer reservation raises the ordinary query memory
+error. The partial table can still shrink to fit. This keeps the conditional
+cost schedule independent of the storage host.
+
+Bound a conditional batch by 4096 driver rows and at most 4096 distinct
+probe tuples. Reserve 256 base bytes plus 32 bytes per aggregate slot
+for each entry. Cap entries by driver count and `work_mem` as for counts. Halve on failed reservation. With no capacity
+use a single row's local subtotals and no partial table. See
+[cost.md](cost.md#61-the-columnar-lanes-under-a-ceiling) for charging.
+
 Other folds stream in driver order with their usual per-row evaluation,
 overflow and decimal charges. With no partial batch, cache successful integer
 lookups in probe order. Each entry holds the matched build row and the

@@ -25,7 +25,7 @@ type Scratch = Arc<dyn SpillFile>;
 
 pub(crate) struct RowSpool {
     budget: usize,
-    spill: Arc<dyn SpillHost>,
+    spill: Option<Arc<dyn SpillHost>>,
     bytes: usize,
     rows: Arc<Vec<Row>>,
     scratch: Option<Scratch>,
@@ -45,10 +45,14 @@ impl Drop for RowSpool {
 }
 
 impl RowSpool {
-    pub(crate) fn new(budget: usize, spill: Arc<dyn SpillHost>, charge: StateCharge) -> Self {
+    pub(crate) fn new(
+        budget: usize,
+        spill: impl Into<Option<Arc<dyn SpillHost>>>,
+        charge: StateCharge,
+    ) -> Self {
         Self {
             budget,
-            spill,
+            spill: spill.into().filter(|_| budget > 0),
             bytes: 0,
             rows: Arc::new(Vec::new()),
             scratch: None,
@@ -67,11 +71,18 @@ impl RowSpool {
         let mut rejected = false;
         if self.file.is_none() {
             let bytes = row_bytes(&row);
-            rejected = !self.charge.try_reserve_direct(bytes as i64);
+            if self.spill.is_some() {
+                rejected = !self.charge.try_reserve_direct(bytes as i64);
+            } else {
+                self.charge.reserve_direct(bytes as i64)?;
+            }
             self.bytes = self.bytes.saturating_add(bytes);
         }
-        if self.file.is_none() && (rejected || self.bytes > self.budget) {
-            let scratch: Scratch = Arc::from(self.spill.create(crate::spillhost::SpillKind::Rows)?);
+        if let Some(spill) = &self.spill
+            && self.file.is_none()
+            && (rejected || self.bytes > self.budget)
+        {
+            let scratch: Scratch = Arc::from(spill.create(crate::spillhost::SpillKind::Rows)?);
             let mut file = BufWriter::new(SpillAppender::new(scratch.clone(), 0));
             self.scratch = Some(scratch);
             for old in self.rows.iter() {
@@ -211,7 +222,7 @@ impl SpoolReader {
 /// encodes the key) copies them.
 pub(crate) struct StateMap {
     budget: usize,
-    spill: Arc<dyn SpillHost>,
+    spill: Option<Arc<dyn SpillHost>>,
     bytes: usize,
     /// The resident entries in insertion order, found through `index` by key.
     memory: Vec<(Row, Row)>,
@@ -283,10 +294,14 @@ impl SeenRows {
     }
 }
 impl StateMap {
-    pub(crate) fn new(budget: usize, spill: Arc<dyn SpillHost>, charge: StateCharge) -> Self {
+    pub(crate) fn new(
+        budget: usize,
+        spill: impl Into<Option<Arc<dyn SpillHost>>>,
+        charge: StateCharge,
+    ) -> Self {
         Self {
             budget,
-            spill,
+            spill: spill.into().filter(|_| budget > 0),
             bytes: 0,
             memory: Vec::new(),
             index: RowIndex::default(),
@@ -378,15 +393,22 @@ impl StateMap {
         // A growth the account rejects spills the map, the new entry with it, uncharged.
         let mut rejected = false;
         if delta > 0 {
-            rejected = !self.charge.try_reserve_direct(delta);
+            if self.spill.is_some() {
+                rejected = !self.charge.try_reserve_direct(delta);
+            } else {
+                self.charge.reserve_direct(delta)?;
+            }
         } else {
             self.charge.release(-delta);
         }
         self.bytes = usize::try_from(self.bytes as i64 + delta).unwrap_or(0);
+        let Some(spill) = &self.spill else {
+            return Ok(());
+        };
         if !rejected && self.bytes <= self.budget {
             return Ok(());
         }
-        let scratch: Scratch = Arc::from(self.spill.create(crate::spillhost::SpillKind::Hash)?);
+        let scratch: Scratch = Arc::from(spill.create(crate::spillhost::SpillKind::Hash)?);
         self.disk = Some(StateDisk {
             table: SpillTable::new(scratch)?,
             last: None,
@@ -468,7 +490,7 @@ impl StateMap {
 /// first and last rows, so a reader visits only its own hash's rows.
 pub(crate) struct HashRows {
     budget: usize,
-    spill: Arc<dyn SpillHost>,
+    spill: Option<Arc<dyn SpillHost>>,
     bytes: usize,
     memory: HashMap<u64, Arc<Vec<Row>>>,
     /// The disk table once spilled, shared with readers so they outlive the table.
@@ -558,10 +580,14 @@ impl HashDisk {
 }
 
 impl HashRows {
-    pub(crate) fn new(budget: usize, spill: Arc<dyn SpillHost>, charge: StateCharge) -> Self {
+    pub(crate) fn new(
+        budget: usize,
+        spill: impl Into<Option<Arc<dyn SpillHost>>>,
+        charge: StateCharge,
+    ) -> Self {
         Self {
             budget,
-            spill,
+            spill: spill.into().filter(|_| budget > 0),
             bytes: 0,
             memory: HashMap::new(),
             disk: None,
@@ -575,13 +601,21 @@ impl HashRows {
         }
         // A row the account rejects spills the table, the row with it, uncharged.
         let bytes = hash_row_bytes(&row);
-        let rejected = !self.charge.try_reserve_direct(bytes);
+        let rejected = if self.spill.is_some() {
+            !self.charge.try_reserve_direct(bytes)
+        } else {
+            self.charge.reserve_direct(bytes)?;
+            false
+        };
         self.bytes = self.bytes.saturating_add(bytes as usize);
         Arc::make_mut(self.memory.entry(hash).or_default()).push(row);
+        let Some(spill) = &self.spill else {
+            return Ok(());
+        };
         if !rejected && self.bytes <= self.budget {
             return Ok(());
         }
-        let scratch: Scratch = Arc::from(self.spill.create(crate::spillhost::SpillKind::Hash)?);
+        let scratch: Scratch = Arc::from(spill.create(crate::spillhost::SpillKind::Hash)?);
         let disk = Rc::new(RefCell::new(HashDisk {
             table: SpillTable::new(scratch)?,
             last: None,
