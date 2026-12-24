@@ -721,7 +721,7 @@ func TestLeafTypedCTEPrefix(t *testing.T) {
 			for limit := int64(1); limit <= base.cost+1; limit++ {
 				want := run(sql, true, high, limit)
 				got := run(sql, false, high, limit)
-				if !reflect.DeepEqual(got, want) {
+				if !got.matches(want, high) {
 					t.Fatalf("%s %s at %d: got %+v want %+v", file, sql, limit, got, want)
 				}
 			}
@@ -795,7 +795,7 @@ func TestLeafTypedPipelineCeilings(t *testing.T) {
 			want := run(sql, true, limits[0], limits[1])
 			start := tools.pipelineBatches
 			got := run(sql, false, limits[0], limits[1])
-			if !reflect.DeepEqual(got, want) {
+			if !got.matches(want, limits[0]) {
 				t.Fatalf("%s limits %v: got %.90s cost %d peak %d spills %v, want %.90s cost %d peak %d spills %v", sql, limits, got.out, got.cost, got.peak, got.files, want.out, want.cost, want.peak, want.files)
 			}
 			if limits[0] == high && limits[1] == base.cost+1 {

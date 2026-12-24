@@ -390,7 +390,7 @@ if the transaction is writable (`25006` otherwise) **and** the session holds the
 ### 5.2 Per-statement cost ceiling (relocated)
 
 `max_cost` is the existing per-statement ceiling ([api.md §8](api.md), [cost.md §6](cost.md)) —
-the instant a statement's accrued cost reaches it, execution aborts `54P01`. Unchanged except
+at the first bounded checkpoint that reaches or exceeds it, execution aborts `54P01`. Unchanged except
 that it lives on the session.
 
 ### 5.3 Privileges — the GRANT/REVOKE model
@@ -564,11 +564,14 @@ the two gates compose:
   and missed charges when the physical execution path changes.
 - `lifetime_max_cost <= 0` (the **default**, `0`) ⇒ **unlimited** (the cumulative total is still
   tracked and readable, nothing aborts).
-- `lifetime_max_cost > 0` ⇒ the instant the **session's cumulative** accrued cost reaches it,
+- `lifetime_max_cost > 0` ⇒ at the first bounded checkpoint that reaches the **session's cumulative** limit,
   the running statement aborts with **`54P02 session_cost_limit_exceeded`** (a new jed-specific
   `P`-subclass code, sibling to `54P01`). A statement aborts at whichever ceiling it reaches
   first — its own `max_cost` (`54P01`) or the session budget (`54P02`).
-- The budget is a hard, monotonic allowance: an aborted statement's **partial** cost still counts
+  Ties go to the statement. A final batch can run past the threshold. Direct charges
+  debit only the remaining room under both limits ([cost.md §6](cost.md)). This bounds
+  runaway work without making the meter a precise measure of CPU time.
+- The budget is a monotonic allowance: an aborted statement's **partial** cost still counts
   (the work happened), and once the budget is spent **every** further statement on the session is
   rejected `54P02` at admission (it cannot accrue). The meter is **session state, not snapshot
   state**, so it does **not** roll back when an aborted statement (or an explicit `ROLLBACK`)
@@ -765,7 +768,7 @@ Not one slice — a sequence of vertical slices (CLAUDE.md §10), each independe
    cumulative cost total (`lifetime_cost`); the per-statement `Meter` live-charges into it through a
    shared handle (`Rc<Cell<i64>>` / `*int64` / object reference), so **partial cost of an aborted
    statement counts automatically** and the cumulative is **session state, not snapshot state** (it
-   does not roll back with a transaction). The instant the total reaches `lifetime_max_cost` the
+   does not roll back with a transaction). At the first checkpoint where the total reaches `lifetime_max_cost` the
    in-flight statement aborts `54P02`; a statement aborts at whichever ceiling it reaches first (its
    own `max_cost`/`54P01` or the session budget/`54P02`, the per-statement ceiling winning an exact
    tie). Once the budget is spent, every further statement is rejected `54P02` at **admission**

@@ -240,7 +240,7 @@ impl Engine {
 
     /// Set the execution-cost ceiling for statements run on this handle (CLAUDE.md §13;
     /// spec/design/api.md §8). A positive `limit` bounds every subsequent statement: it
-    /// aborts with `54P01` the instant accrued cost reaches `limit` (spec/design/cost.md §6).
+    /// aborts with `54P01` at a checkpoint if accrued cost reaches `limit` (spec/design/cost.md §6).
     /// `limit <= 0` (the default) is **unlimited**. The primary guard for safely evaluating
     /// untrusted, user-supplied queries; a handle setting, not stored in the file.
     pub fn set_max_cost(&mut self, limit: i64) {
@@ -249,8 +249,8 @@ impl Engine {
 
     /// Set the **per-session cumulative cost budget** on the default session (spec/design/session.md
     /// §5.4); `limit <= 0` (the default) is **unlimited**. Where `max_cost` bounds one statement
-    /// (`54P01`), this bounds the whole session: the instant the session's running cumulative cost
-    /// reaches `limit` the in-flight statement aborts `54P02`, and once spent every further statement
+    /// (`54P01`), this bounds the whole session: once the session's running cumulative cost
+    /// reaches `limit` the next checkpoint aborts `54P02`, and once spent every further statement
     /// is rejected `54P02` at admission. The multi-tenant / untrusted-host gate atop `max_cost`; a
     /// handle setting, not stored in the file.
     pub fn set_lifetime_max_cost(&mut self, limit: i64) {

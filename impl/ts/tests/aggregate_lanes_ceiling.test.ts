@@ -1,10 +1,5 @@
-// The columnar lanes under a cost ceiling (spec/design/cost.md §6.1): with a max_cost or a
-// lifetime budget set a lane runs as an attempt, accepted only if it finishes cleanly with every
-// ceiling unreached and otherwise discarded for the row path. So with the attempt on and off a
-// statement must have the same outcome — rows and cost, or error code and text — and add the same
-// amount to the session's cumulative cost, at every ceiling. And with no ceiling (§6.2) a statement
-// that fails on a lane leaves the cumulative cost the row path leaves. Mirrors Rust
-// (tests/varwidth_lanes.rs) and Go (varwidth_lanes_test.go).
+// Bounded checkpoints (cost.md §6.1). A batch can exhaust either budget
+// before a later filter division. Check the winning budget and debit.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -37,9 +32,21 @@ function meteredOutcome(s: Session, sql: string): [string, bigint] {
   return [out, s.lifetimeCost() - before];
 }
 
-// laneMatchesRowPath runs the same statement with the lane's attempt on and off: every observable
-// must match.
-function laneMatchesRowPath(s: Session, sql: string, what: string): void {
+function checkLane(
+  lane: [string, bigint],
+  row: [string, bigint],
+  limit: bigint,
+  left: bigint,
+  what: string,
+): void {
+  if (row[0].startsWith("22012") && lane[0].startsWith("54P0")) {
+    const life = left > 0n && (limit === 0n || left < limit);
+    assert.equal(lane[0].slice(0, 5), life ? "54P02" : "54P01", what);
+    assert.equal(lane[1], life ? left : limit, what);
+  } else assert.deepEqual(lane, row, what);
+}
+
+function laneMatchesRowPath(s: Session, sql: string, what: string, limit = 0n): void {
   laneCeiling.off = false;
   const lane = meteredOutcome(s, sql);
   laneCeiling.off = true;
@@ -49,7 +56,7 @@ function laneMatchesRowPath(s: Session, sql: string, what: string): void {
   } finally {
     laneCeiling.off = false;
   }
-  assert.deepEqual(lane, row, `${what}: ${sql}`);
+  checkLane(lane, row, limit, 0n, `${what}: ${sql}`);
 }
 
 // rowPathSpend is what the row path alone spends on `sql` with a ceiling it never reaches (to an
@@ -74,7 +81,7 @@ function sweepMaxCost(s: Session, sql: string, step: bigint): void {
   try {
     for (const limit of ceilings(top, step)) {
       s.setMaxCost(limit);
-      laneMatchesRowPath(s, sql, `max_cost ${limit}`);
+      laneMatchesRowPath(s, sql, `max_cost ${limit}`, limit);
     }
   } finally {
     s.setMaxCost(0n);
@@ -106,7 +113,7 @@ function sweepLifetime(s: Session, sql: string, step: bigint): void {
       };
       const lane = run(false);
       const row = run(true);
-      assert.deepEqual(lane, row, `lifetime +${left}, max_cost ${maxCost}: ${sql}`);
+      checkLane(lane, row, maxCost, left, `lifetime +${left}, max_cost ${maxCost}: ${sql}`);
     }
   }
 }
@@ -216,9 +223,8 @@ function laneUnderACeiling(file: boolean): void {
       const tried = laneCeiling.attempts - before.attempts;
       const fellBack = laneCeiling.fallbacks - before.fallbacks;
       assert.ok(tried > 0, `the lane was never attempted: ${q}`);
-      // A statement that completes was accepted at its high ceilings and rejected at its low ones.
-      assert.ok(fellBack > 0, `the lane never fell back: ${q}`);
-      if (!q.includes("1000 /")) assert.ok(tried > fellBack, `the lane was never accepted: ${q}`);
+      if (!q.includes("1000 /"))
+        assert.equal(fellBack, 0, `cost exhaustion replayed the row path: ${q}`);
       sweepLifetime(s, q, 397n);
     });
     // The projection lane under a ceiling.
@@ -229,10 +235,12 @@ function laneUnderACeiling(file: boolean): void {
         laneCeiling.attempts > before.attempts,
         `the projection lane was never attempted: ${q}`,
       );
-      assert.ok(
-        laneCeiling.fallbacks > before.fallbacks,
-        `the projection lane never fell back: ${q}`,
-      );
+      if (!q.includes("1000 /"))
+        assert.equal(
+          laneCeiling.fallbacks - before.fallbacks,
+          0,
+          `cost exhaustion replayed the row path: ${q}`,
+        );
       sweepLifetime(s, q, 397n);
     }
     // The grouped fold handing over to the spill structures part-way (file only).

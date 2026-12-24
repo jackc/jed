@@ -17,7 +17,8 @@ func main() {
 
 	ctx := context.Background()
 
-	// Serve untrusted queries through a session with independent work and memory limits:
+	// Work limits are checked at bounded checkpoints. A final batch can cross
+	// a limit, but the debit stops at the first exhausted budget.
 	//   MaxCost         — a per-STATEMENT ceiling: one runaway query aborts 54P01.
 	//   LifetimeMaxCost — a per-SESSION budget: the session's cumulative cost is capped, so a flood
 	//                     of cheap queries can't burn unbounded CPU. It aborts 54P02.

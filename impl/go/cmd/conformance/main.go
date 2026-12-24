@@ -1014,12 +1014,9 @@ var (
 	peakRel  string
 )
 
-// recordPeak writes the peak query-memory balance of record ordinal of the current file when the
-// peak mode is on. Every core writes the same file<TAB>ordinal<TAB>peak lines, so a diff of the three
-// outputs checks every record's minimal passing budget across cores (memory.md §8). Each line also
-// carries the main database's committed storage after the record (memory.md §8.4): the cross-core
-// check that in-memory page allocation and compaction agree record by record.
-func recordPeak(ordinal int, db *jed.Database) {
+// Record peak memory and committed storage. On cost exhaustion the harness
+// compares the session debit instead of the interrupted scratch peak (memory.md §9).
+func recordPeak(ordinal int, db *jed.Database, stoppedCost int64) {
 	if peakSink == nil {
 		path := os.Getenv("JED_CONFORMANCE_QUERY_MEMORY_PEAKS")
 		if path == "" {
@@ -1035,7 +1032,7 @@ func recordPeak(ordinal int, db *jed.Database) {
 	if err != nil {
 		panic(fmt.Sprintf("main is always present: %v", err))
 	}
-	fmt.Fprintf(peakSink, "%s\t%d\t%d\t%d\n", peakRel, ordinal, jed.QueryMemoryPeak(), storage)
+	fmt.Fprintf(peakSink, "%s\t%d\t%d\t%d\t%d\n", peakRel, ordinal, jed.QueryMemoryPeak(), storage, stoppedCost)
 }
 
 func runFile(text string, disk bool) error {
@@ -1466,6 +1463,7 @@ func runFile(text string, disk bool) error {
 		pendingQueryMemory = nil
 		underflowsBefore := jed.QueryMemoryUnderflows()
 		jed.ResetQueryMemoryPeak()
+		stoppedCost := int64(-1)
 		recordOrdinal++
 		mustLimit(sess.SetMaxTempStorageBytes(specLimit(maxTempStorage)))
 		pendingMaxTempStorage = nil
@@ -1497,6 +1495,7 @@ func runFile(text string, disk bool) error {
 			i++
 			sql := takeSQL(lines, &i)
 			// A statement runs through the total Query seam too (a no-row statement is a valid Query).
+			before := sess.LifetimeCost()
 			_, _, _, cost, err := drainQuery(sess, sql, params, "nosort", 1)
 			switch expect {
 			case "ok":
@@ -1513,6 +1512,9 @@ func runFile(text string, disk bool) error {
 				}
 				if err == nil {
 					return fmt.Errorf("statement expected error %s, but it succeeded\n  SQL: %s", want, sql)
+				}
+				if want == "54P01" || want == "54P02" {
+					stoppedCost = sess.LifetimeCost() - before
 				}
 				if got := codeOf(err); got != want {
 					return fmt.Errorf("statement expected error %s, got %s\n  SQL: %s", want, got, sql)
@@ -1562,7 +1564,7 @@ func runFile(text string, disk bool) error {
 		default:
 			return fmt.Errorf("unknown record kind %q", fields[0])
 		}
-		recordPeak(recordOrdinal, db)
+		recordPeak(recordOrdinal, db, stoppedCost)
 		if jed.QueryMemoryUnderflows() != underflowsBefore {
 			return fmt.Errorf("query-memory accounting released more than it reserved (memory.md §5)\n  record: %s", line)
 		}

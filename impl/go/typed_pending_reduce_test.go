@@ -209,7 +209,11 @@ func TestPendingTextCeiling(t *testing.T) {
 			}
 			m.Charge(11)
 			err := r.preparePacked(active, accs, d, m, pending)
-			if m.Accrued != 11 || r.cost != want || accs[0].hasCur || r.ops[0].text != nil {
+			wantDebit := int64(11)
+			if margin == 0 {
+				wantDebit = limit
+			}
+			if m.Accrued != wantDebit || r.cost != want || accs[0].hasCur || r.ops[0].text != nil {
 				t.Fatalf("probe changed state or mischarged comparisons: %d, %d", m.Accrued, r.cost)
 			}
 			if margin == 0 {
@@ -348,8 +352,8 @@ func TestPendingDecimalMemoryCost(t *testing.T) {
 	op.computed = &x
 	m := newMeterWithLimit(250 * costs.DecimalWork)
 	err := r.preparePacked([4]uint64{1 << 63}, nil, &denseGroups{}, m, 0)
-	if err == nil || m.Accrued != 0 || op.total.scratch[0].sum.wide != nil {
-		t.Fatal("exhausted probe advanced the meter or expanded the coefficient")
+	if err == nil || m.Accrued != m.Limit || op.total.scratch[0].sum.wide != nil {
+		t.Fatal("exhausted probe missed the debit or expanded the coefficient")
 	}
 }
 

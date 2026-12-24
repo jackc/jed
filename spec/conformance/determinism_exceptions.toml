@@ -17,6 +17,16 @@
 #   status        ratified | proposed | unratified
 #   reason        why the non-determinism is intrinsic (not an accidental artifact)
 
+[[exception]]
+id           = "interrupted-query-scratch-peak"
+surface      = "Internal query-memory high-water mark on 54P01 and 54P02 (memory.md §9)"
+class        = "P"
+drops        = ["G4"]
+blast_radius = "Only comparison of tooling peaks on interrupted prefixes. No SQL result, error, debit, configured memory limit or stored byte is exempt."
+test         = "conformance:query_memory records each peak, compares the session debit on cost aborts and checks storage and release accounting in every mode."
+status       = "ratified"
+reason       = "A partially evaluated batch may hold different scratch buffers at interruption. Reconstructing a reference prefix would repeat the work the limit was meant to stop."
+
 # --- f64: transcendental function values ---------------------------------
 [[exception]]
 id           = "float-transcendental"

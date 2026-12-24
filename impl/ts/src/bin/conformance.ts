@@ -885,16 +885,16 @@ function assertTypes(expected: string[] | null, actual: string[], sql: string): 
 // mode, mise run conformance:query_memory).
 let peakRel = "";
 
-// recordPeak appends the peak query-memory balance of record `ordinal` of the current file when the
-// peak mode is on. Every core writes the same file<TAB>ordinal<TAB>peak lines, so a diff of the three
-// outputs checks every record's minimal passing budget across cores (memory.md §8). Each line also
-// carries the main database's committed storage after the record (memory.md §8.4): the cross-core check
-// that in-memory page allocation and compaction agree record by record.
-function recordPeak(ordinal: number, db: Database): void {
+// Record peak memory and committed storage. On cost exhaustion the harness
+// compares the session debit instead of the interrupted scratch peak (memory.md §9).
+function recordPeak(ordinal: number, db: Database, stoppedCost: bigint): void {
   const path = process.env.JED_CONFORMANCE_QUERY_MEMORY_PEAKS;
   if (path === undefined || path === "") return;
   const storage = db.storageBytes("main");
-  appendFileSync(path, `${peakRel}\t${ordinal}\t${queryMemoryPeak.value}\t${storage}\n`);
+  appendFileSync(
+    path,
+    `${peakRel}\t${ordinal}\t${queryMemoryPeak.value}\t${storage}\t${stoppedCost}\n`,
+  );
 }
 
 // forcedTempBuffers is the forced temp-spill mode's resident budget (JED_CONFORMANCE_TEMP_BUFFERS,
@@ -1322,6 +1322,7 @@ async function runFile(text: string, disk: boolean): Promise<void> {
       pendingQueryMemory = null;
       const underflowsBefore = queryMemoryUnderflows.count;
       queryMemoryPeak.value = 0;
+      let stoppedCost = -1n;
       recordOrdinal++;
       // Apply the per-record temp-storage ceiling (temp-tables.md §7); absent ⇒ unlimited (0), so a
       // `# max_temp_storage_bytes:` directive never leaks past its record. Mirrors `# max_cost:`.
@@ -1346,6 +1347,7 @@ async function runFile(text: string, disk: boolean): Promise<void> {
         const sql = takeSQL(lines, c);
         let err: unknown = null;
         let outcome: Outcome | null = null;
+        const before = db.lifetimeCost();
         try {
           outcome = (
             asyncCodec ? await drainQueryAsync(db, sql, params) : drainQuery(db, sql, params)
@@ -1360,6 +1362,7 @@ async function runFile(text: string, disk: boolean): Promise<void> {
           assertCost(expectedCost, outcome!.cost, sql);
         } else if (expect === "error") {
           const want = fields[2] ?? "";
+          if (want === "54P01" || want === "54P02") stoppedCost = db.lifetimeCost() - before;
           if (err === null) {
             throw new Error(`statement expected error ${want}, but it succeeded\n  SQL: ${sql}`);
           }
@@ -1411,7 +1414,7 @@ async function runFile(text: string, disk: boolean): Promise<void> {
       } else {
         throw new Error(`unknown record kind "${fields[0]}"`);
       }
-      recordPeak(recordOrdinal, attachDb);
+      recordPeak(recordOrdinal, attachDb, stoppedCost);
       if (queryMemoryUnderflows.count !== underflowsBefore) {
         throw new Error(
           `query-memory accounting released more than it reserved (memory.md §5)\n  record: ${line}`,

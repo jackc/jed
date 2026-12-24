@@ -42,14 +42,14 @@ func TestResourceCounterSaturation(t *testing.T) {
 	total := int64(math.MaxInt64 - 2)
 	m := &costMeter{Limit: math.MaxInt64, lifetimeTotal: &total, lifetimeLimit: math.MaxInt64 - 1}
 	m.Charge(math.MaxInt64)
-	if m.Accrued != math.MaxInt64 || total != math.MaxInt64 {
+	if m.Accrued != 1 || total != math.MaxInt64-1 {
 		t.Fatal("cost wrapped")
 	}
 	if e, ok := m.Guard().(*EngineError); !ok || e.Code() != "54P02" {
 		t.Fatal("lost first-crossed ceiling")
 	}
 	m.Charge(10)
-	if m.Accrued != math.MaxInt64 {
+	if m.Accrued != 1 || total != math.MaxInt64-1 {
 		t.Fatal("cost wrapped after saturation")
 	}
 }

@@ -1006,7 +1006,7 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // Per-row key metering — sorts, grouping, dedup, and partitioning charge each row's keys by
   // size (cost.md §3 "sort_key / hash_key").
   "resource.key_metering",
-  // Cost ceiling — a caller-set `max_cost` aborts a query (54P01) the instant accrued cost
+  // Cost ceiling — a caller-set `max_cost` aborts a query (54P01) at a checkpoint if accrued cost
   // reaches it; the `# max_cost:` directive runs a record under a ceiling (cost.md §6).
   "resource.cost_limit",
   "resource.scalar_memory",

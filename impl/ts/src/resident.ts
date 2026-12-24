@@ -127,10 +127,9 @@ function* read(
     const d = env.ctes.buffers[rel.cte]!;
     if (Array.isArray(d) || d.mixed || test || !b.phase(prior, d.rowBytes * d.length)) return null;
     const cost = COSTS.cteScanRow * BigInt(d.length);
-    if (m.pendingTrips(cost)) return null;
     m.charge(cost);
     for (const block of d.blocks) {
-      cancellationCheckpoint();
+      m.guard();
       if (shouldCooperate(block[0]!.length)) yield COOPERATE;
       for (let c = 0; c < block.length; c++) if (mask[c]) data.cols[c]!.push(...block[c]!);
     }
@@ -163,13 +162,9 @@ function* read(
   yield* store
     .scanRowsStepsIter(bound, false)
     .foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
-      cancellationCheckpoint();
       const cost = unit * BigInt(end - first);
-      if (m.pendingTrips(cost)) {
-        failed = true;
-        return false;
-      }
       m.charge(cost);
+      m.guard();
       for (let i = first; i < end; i++) {
         if (test && pred) {
           const v = pred(node, i);

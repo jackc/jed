@@ -661,9 +661,9 @@ expanded row vectors.
   **Budgets.** The lane choice decides which buffers a statement reserves, so under a query-memory
   budget it decides where `54P05` trips; memory.md §5.4 and §6.6.1 specify the choice and the
   bounded group table's charges, and `mise run conformance:query_memory` holds the three cores to the
-  same peak on every corpus record. Under a cost ceiling or lifetime budget the aggregate lane runs
-  as an attempt that the row path may replace (cost.md §6.1), and so does the columnar projection
-  lane.
+  same peak on completed queries ([memory.md §9](memory.md)). Under a cost ceiling or lifetime budget the aggregate lane runs
+  with bounded checkpoints, as does the columnar projection lane. Cost exhaustion is terminal
+  on both lanes ([cost.md §6.1](cost.md)).
   Verified by the `varwidth_lanes` battery
   (lane against row path on rows **and** cost: the decimal folds over sums that grow past 2⁶⁴ and
   2¹²⁸; grouped folds at `work_mem` settings that place the hand-over after the first row, after a few

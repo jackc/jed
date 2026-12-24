@@ -273,13 +273,7 @@ func (k *scalarKernel) evalMode(row storedRow, env *evalEnv, m *costMeter, filte
 }
 
 func compareKernel(op binaryOp, a, b Value, m *costMeter) (Value, error) {
-	// Preserve BOTH zero-charge/guard sites of the ordinary comparator, including
-	// ceilingHit bookkeeping. No cancellation checks occur at expression nodes.
-	m.Charge(0)
-	if err := m.Guard(); err != nil {
-		return Value{}, err
-	}
-	m.Charge(0)
+	// The comparator's two zero-cost checks have the same outcome.
 	if err := m.Guard(); err != nil {
 		return Value{}, err
 	}

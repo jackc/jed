@@ -284,21 +284,9 @@ pub(crate) fn fetch_block_cost(pages: usize, slabs: usize, fetches: usize) -> i6
 pub(crate) struct MeterMark {
     accrued: i64,
     lifetime: Option<i64>,
-    ceiling_hit: CeilingHit,
     scalar_bytes: i64,
     query_used: i64,
     query_peak: i64,
-}
-
-/// Which cost ceiling a charge crossed first (see `Meter::charge`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum CeilingHit {
-    #[default]
-    None,
-    /// The per-statement `max_cost` (`54P01`).
-    Statement,
-    /// The session `lifetime_max_cost` budget (`54P02`).
-    Lifetime,
 }
 
 /// Accrues deterministic execution cost and enforces an optional per-statement ceiling **and** an
@@ -307,9 +295,6 @@ enum CeilingHit {
 /// reported on `Outcome`, while the session cumulative is updated live through [`Lifetime`].
 #[derive(Default)]
 pub struct Meter {
-    /// Which ceiling the first over-limit charge crossed, latched so the reported error does not
-    /// change as later charges accrue.
-    ceiling_hit: CeilingHit,
     pub(crate) scalar_bytes: Rc<Cell<i64>>,
     pub(crate) scalar_limit: i64,
     /// The statement's live query-memory account (spec/design/memory.md §2), shared by every meter
@@ -320,7 +305,7 @@ pub struct Meter {
     /// the per-statement ceiling compares against this counter.
     pub accrued: i64,
     /// The caller-set per-statement cost ceiling, or `0` (the default) for **unlimited**. A positive
-    /// value bounds an untrusted query: the instant accrued cost reaches it, the next
+    /// value bounds an untrusted query: once accrued cost reaches it, the next
     /// [`guard`](Meter::guard) aborts with `54P01` (spec/design/cost.md §6). Carried from the
     /// session's `max_cost` setting (spec/design/api.md §8).
     pub limit: i64,
@@ -524,33 +509,18 @@ impl Meter {
         self.charge(fetch_block_cost(pages, slabs, fetches));
     }
 
-    /// Charge `units` of cost. The single accrual chokepoint. Accrues into both the per-statement
-    /// counter (the `# cost:` contract) **and** — when a session lifetime budget is attached — the
-    /// session's cumulative total (live), so partial cost of an aborted statement counts. Enforcement
-    /// is **not** here: [`guard`](Meter::guard) does the comparisons at the work loops, so the
-    /// cross-core accrual count is untouched.
+    /// Debit only the available budget. Further charges in the same batch
+    /// debit zero until guard reports the exhausted ceiling (cost.md §6).
     #[inline]
-    pub fn charge(&mut self, units: i64) {
-        if self.ceiling_hit == CeilingHit::None {
-            let stmt = self.limit > 0 && units >= self.limit - self.accrued;
-            let life = self
-                .lifetime
-                .as_ref()
-                .is_some_and(|l| l.limit > 0 && units >= l.limit - l.total.get());
-            if stmt {
-                self.ceiling_hit = CeilingHit::Statement;
-            }
-            if life
-                && (!stmt
-                    || self
-                        .lifetime
-                        .as_ref()
-                        .is_some_and(|l| l.limit - l.total.get() < self.limit - self.accrued))
-            {
-                self.ceiling_hit = CeilingHit::Lifetime;
-            }
+    pub fn charge(&mut self, mut units: i64) {
+        if self.limit > 0 {
+            units = units.min((self.limit - self.accrued).max(0));
         }
-
+        if let Some(l) = &self.lifetime
+            && l.limit > 0
+        {
+            units = units.min((l.limit - l.total.get()).max(0));
+        }
         self.accrued = self.accrued.saturating_add(units);
         if let Some(l) = &self.lifetime {
             l.total.set(l.total.get().saturating_add(units));
@@ -562,12 +532,11 @@ impl Meter {
     /// only the statement total, and its ceiling, take it here.
     pub(crate) fn charge_nested(&mut self, units: i64) {
         self.nested = self.nested.saturating_add(units);
-        if self.ceiling_hit == CeilingHit::None
-            && self.limit > 0
-            && units >= self.limit - self.accrued
-        {
-            self.ceiling_hit = CeilingHit::Statement;
-        }
+        let units = if self.limit > 0 {
+            units.min((self.limit - self.accrued).max(0))
+        } else {
+            units
+        };
         self.accrued = self.accrued.saturating_add(units);
     }
 
@@ -583,7 +552,7 @@ impl Meter {
 
     /// The cost still payable before a ceiling trips — the smaller remaining per-statement /
     /// lifetime budget — or `None` when neither is armed. Bounds how far a host-function batch
-    /// prefetch may run ahead of replay (extensibility.md §4.2.1); never consulted by enforcement.
+    /// prefetch may run ahead of replay (extensibility.md §4.2.1).
     pub(crate) fn headroom(&self) -> Option<i64> {
         let stmt = (self.limit > 0).then(|| self.limit - self.accrued);
         let life = self
@@ -598,13 +567,12 @@ impl Meter {
     }
 
     /// Record what a discarded lane attempt must give back (cost.md §6.1): the accrued cost, the
-    /// session cumulative total, the first-ceiling-crossed mark, the scalar-byte allowance, and the
+    /// session cumulative total, the scalar-byte allowance, and the
     /// query-memory balance (with the tooling peak).
     pub(crate) fn mark(&self) -> MeterMark {
         MeterMark {
             accrued: self.accrued,
             lifetime: self.lifetime.as_ref().map(|l| l.total.get()),
-            ceiling_hit: self.ceiling_hit,
             scalar_bytes: self.scalar_bytes.get(),
             query_used: self.query.used.get(),
             query_peak: query_memory_peak(),
@@ -618,7 +586,6 @@ impl Meter {
         if let (Some(l), Some(total)) = (&self.lifetime, mark.lifetime) {
             l.total.set(total);
         }
-        self.ceiling_hit = mark.ceiling_hit;
         self.scalar_bytes.set(mark.scalar_bytes);
         self.query.used.set(mark.query_used);
         // A discarded attempt's reservations are no part of what the statement needed (the tooling
@@ -669,14 +636,7 @@ impl Meter {
         Ok(())
     }
 
-    /// Enforce the ceilings: abort if the per-statement `max_cost` (`54P01`) **or** the session
-    /// `lifetime_max_cost` (`54P02`) has been **reached** (`>=`, CLAUDE.md §13 — "the instant accrued
-    /// cost reaches it, execution aborts"). When both are over, the one **reached first** wins — the
-    /// ceiling crossed at the lower accrued value, i.e. the larger excess; an exact tie breaks to the
-    /// per-statement `54P01` (the inner gate). Called at the unbounded-work points — the same mirrored
-    /// points in every core, so the abort is deterministic and cross-core identical
-    /// (spec/design/cost.md §6, spec/design/session.md §5.4). A no-op (one or two comparisons) when
-    /// both are unlimited, so it is free on the hot path by default.
+    /// Direct charges stop at the first ceiling. Statement wins a tie.
     #[inline]
     pub fn guard(&self) -> Result<()> {
         let stmt_over = self.limit > 0 && self.accrued >= self.limit;
@@ -688,20 +648,8 @@ impl Meter {
         if !stmt_over && !life_over {
             return Ok(());
         }
-        // Pick the ceiling reached first. Both counters grow in lockstep, so the one crossed at the
-        // lower accrued value has the larger excess by the time this guard fires; a tie breaks to the
-        // per-statement ceiling.
-        let mut pick_life = if stmt_over && life_over {
-            let (total, limit) = life.expect("life_over implies a budget");
-            (total - limit) > (self.accrued - self.limit)
-        } else {
-            life_over
-        };
-        if self.ceiling_hit != CeilingHit::None {
-            pick_life = self.ceiling_hit == CeilingHit::Lifetime;
-        }
-        if pick_life {
-            let (total, limit) = life.expect("pick_life implies a budget");
+        if !stmt_over {
+            let (total, limit) = life.expect("exhausted lifetime budget");
             Err(EngineError::new(
                 SqlState::SessionCostLimitExceeded,
                 format!("session exceeded the lifetime cost limit of {limit} (accrued {total})"),
@@ -753,10 +701,10 @@ mod resource_tests {
             None,
         );
         m.charge(i64::MAX);
-        assert_eq!(m.accrued, i64::MAX);
-        assert_eq!(total.get(), i64::MAX);
+        assert_eq!(m.accrued, 1);
+        assert_eq!(total.get(), i64::MAX - 1);
         assert_eq!(m.guard().unwrap_err().code(), "54P02");
         m.charge(10);
-        assert_eq!(m.accrued, i64::MAX);
+        assert_eq!(m.accrued, 1);
     }
 }

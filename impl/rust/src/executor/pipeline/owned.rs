@@ -49,7 +49,7 @@ impl CteBuffer {
             Self::Integers(data) => {
                 let mut rows = Vec::new();
                 for (b, block) in data.blocks.iter().enumerate() {
-                    meter.poll()?;
+                    meter.checkpoint()?;
                     for i in 0..block[0].len() {
                         if let Some(m) = &data.mixed {
                             let row = block
@@ -106,7 +106,7 @@ impl Engine {
         let meter = self.session.new_meter();
         let mut list = Vec::with_capacity(data.len);
         for block in &data.blocks {
-            meter.poll()?;
+            meter.checkpoint()?;
             list.extend(block[0].iter().map(|v| v.map_or(Value::Null, Value::Int)));
         }
         Ok(Some((list, cost)))
@@ -292,7 +292,7 @@ impl Engine {
         let mut input_bytes = 0;
         let mut keep = vec![0; INTEGER_BATCH];
         scan.fold_prefix(width, &mut |node, span| {
-            meter.poll()?;
+            meter.checkpoint()?;
             // Count first so a refused reservation never allocates a wide block.
             let mut scanned = 0;
             let mut projected = 0;
@@ -343,7 +343,7 @@ impl Engine {
             input_bytes += eager * scanned;
             let live = (data.len + n) as i64 * (row_bytes + gather + eager);
             let peak = live.max(input_bytes);
-            if meter.pending_trips(total) || !meter.query.try_reserve(peak - held) {
+            if !meter.query.try_reserve(peak - held) {
                 declined = true;
                 return Ok(false);
             }
@@ -470,7 +470,7 @@ impl IntegerBlocks {
         // References scan and admit before the WHERE phase. On spill-capable
         // hosts the reference's charge transfers to an equal-size input spool.
         let scan = COSTS.cte_scan_row * n;
-        if meter.pending_trips(scan) || !meter.query.try_reserve(bytes) {
+        if !meter.query.try_reserve(bytes) {
             return Ok(None);
         }
         meter.charge(scan);
@@ -483,7 +483,7 @@ impl IntegerBlocks {
         let mut kept = 0;
         let mut selection = vec![0; INTEGER_BATCH];
         for block in &self.blocks {
-            meter.poll()?;
+            meter.checkpoint()?;
             let len = block[0].len();
             let mut count = 0;
             for i in 0..len {
@@ -497,9 +497,6 @@ impl IntegerBlocks {
             }
             let pending =
                 unit * len as i64 + COSTS.aggregate_accumulate * count as i64 * accs.len() as i64;
-            if meter.pending_trips(pending) {
-                return Ok(None);
-            }
             meter.charge(pending);
             kept += count as i64;
             for (a, spec) in accs.iter_mut().zip(&plan.agg_specs) {

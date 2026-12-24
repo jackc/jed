@@ -174,6 +174,10 @@ A standing requirement on the engine and its built-in surface
 - **Bounded resources** — new execution work is metered by the deterministic cost meter (identical
   in every core) and charged to the memory accounts. These limits are guardrails, not a
   whole-engine heap cap; never claim otherwise.
+- **Optimize with limits enabled.** Cost protects against abuse and accidents. Keep fast paths
+  available under both ceilings. Use bounded, deterministic checkpoints and change accounting
+  pins across all cores when they impede execution ([cost.md §6](spec/design/cost.md)).
+  Never replay work just to reconstruct an earlier charge order or an exact stopping point.
 
 These guarantees bind **jed's own surface only**. A host extension may relax any of them and owns
 the consequence; don't argue host extensions down on core guarantees

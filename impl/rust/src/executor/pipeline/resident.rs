@@ -136,12 +136,9 @@ fn read(
             return Ok(None);
         }
         let cost = COSTS.cte_scan_row * d.len as i64;
-        if m.pending_trips(cost) {
-            return Ok(None);
-        }
         m.charge(cost);
         for block in &d.blocks {
-            m.poll()?;
+            m.checkpoint()?;
             for (c, col) in block.iter().enumerate() {
                 if mask[c] {
                     data.cols[c].extend_from_slice(col)
@@ -178,13 +175,10 @@ fn read(
     store
         .store_scan(bound, false)
         .fold_prefix(INTEGER_BATCH, &mut |node, span| {
-            m.poll()?;
+            m.checkpoint()?;
             let cost = unit * span.len() as i64;
-            if m.pending_trips(cost) {
-                failed = true;
-                return Ok(false);
-            }
             m.charge(cost);
+            m.guard()?;
             for i in span {
                 if let Some((c, f)) = &test {
                     let ColType::Scalar(t) = store.col_types()[*c] else {
@@ -311,13 +305,11 @@ fn distinct(
     let mut seen = HashSet::new();
     let mut values = vec![];
     for chunk in input.cols[c].chunks(INTEGER_BATCH) {
-        m.poll()?;
+        m.checkpoint()?;
         if count {
             let cost = COSTS.aggregate_accumulate * chunk.len() as i64;
-            if m.pending_trips(cost) {
-                return Ok(None);
-            }
             m.charge(cost);
+            m.guard()?;
         }
         for &v in chunk {
             if (count && v.is_none()) || !seen.insert(v) {

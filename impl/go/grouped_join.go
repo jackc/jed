@@ -1,6 +1,6 @@
 package jed
 
-// Only pure operands can be replayed after a ceiling crossing.
+// Only pure operands can move into the probe loop.
 func joinFoldOperand(e *rExpr) bool {
 	switch e.kind {
 	case reColumn, reConstInt, reConstNull:
@@ -78,26 +78,19 @@ func (db *engine) groupProbes(p *selectPlan) []groupProbe {
 	return steps
 }
 
-// A failed cost guard replays only the pure input prefix, so the ordinary
-// schedule decides the exact abort. Successful limited queries keep the groups.
+// The streaming plan owns the result, including any cost failure.
 func (db *engine) tryGroupedJoin(p *selectPlan, env *evalEnv, m *costMeter) (*rowSpool, error) {
 	steps := db.groupProbes(p)
-	if steps == nil || m.Guard() != nil {
+	if steps == nil {
 		return nil, nil
 	}
 	own := &blockingOwner{db: db}
-	mark := m.mark()
-	out, err := db.groupedJoin(p, steps, env, m, own)
-	if err == nil {
-		own.closeAll(out)
-		return out, nil
-	}
-	own.closeAll(nil)
-	if e, ok := err.(*EngineError); ok && e.State == QueryCanceled || m.canBatchCosts() {
+	if err := m.Guard(); err != nil {
 		return nil, err
 	}
-	m.rewind(mark)
-	return nil, nil
+	out, err := db.groupedJoin(p, steps, env, m, own)
+	own.closeAll(out)
+	return out, err
 }
 
 type countPair struct {

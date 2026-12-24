@@ -42,18 +42,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Record the peak query-memory balance of record `ordinal` of the current file, when the peak mode
-/// is on. Every core writes the same `file<TAB>ordinal<TAB>peak` lines, so a diff of the three
-/// outputs is the cross-core check of every record's minimal passing budget (memory.md §8).
-/// Each line also carries the main database's committed storage after the record (memory.md §8.4):
-/// the cross-core check that in-memory page allocation and compaction agree record by record.
-fn record_peak(ordinal: usize, db: &Database) {
+/// Record peak memory and committed storage. On cost exhaustion the harness
+/// compares the session debit instead of the interrupted scratch peak (memory.md §9).
+fn record_peak(ordinal: usize, db: &Database, stopped_cost: i64) {
     use std::io::Write;
     PEAK_SINK.with(|sink| {
         if let Some((out, rel)) = sink.borrow_mut().as_mut() {
             let peak = jed::tooling::query_memory_peak();
             let storage = db.storage_bytes("main").expect("main is always present");
-            writeln!(out, "{rel}\t{ordinal}\t{peak}\t{storage}").expect("write query-memory peaks");
+            writeln!(out, "{rel}\t{ordinal}\t{peak}\t{storage}\t{stopped_cost}")
+                .expect("write query-memory peaks");
         }
     });
 }
@@ -1415,6 +1413,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
         let underflows_before =
             jed::tooling::QUERY_MEMORY_UNDERFLOWS.load(std::sync::atomic::Ordering::Relaxed);
         jed::tooling::reset_query_memory_peak();
+        let mut stopped_cost = -1;
         record_ordinal += 1;
         // Apply the per-record temp-storage ceiling (temp-tables.md §7); absent ⇒ unlimited (`0`), so a
         // `# max_temp_storage_bytes:` directive never leaks past its record. Mirrors `# max_cost:`.
@@ -1437,6 +1436,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
                 }
                 let expect = parts.next().unwrap_or("");
                 let sql = take_sql(&mut lines);
+                let before = sess.lifetime_cost();
                 let result = drain_query(&mut sess, &sql, &params);
                 match expect {
                     "ok" => match result {
@@ -1457,7 +1457,11 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
                                     "statement expected error {want}, but it succeeded\n  SQL: {sql}"
                                 ));
                             }
-                            Err(e) if e.code() == want => {}
+                            Err(e) if e.code() == want => {
+                                if matches!(want, "54P01" | "54P02") {
+                                    stopped_cost = sess.lifetime_cost() - before;
+                                }
+                            }
                             Err(e) => {
                                 return Err(format!(
                                     "statement expected error {want}, got {}\n  SQL: {sql}",
@@ -1504,7 +1508,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
             }
             other => return Err(format!("unknown record kind '{other}'")),
         }
-        record_peak(record_ordinal, &db);
+        record_peak(record_ordinal, &db, stopped_cost);
         if jed::tooling::QUERY_MEMORY_UNDERFLOWS.load(std::sync::atomic::Ordering::Relaxed)
             != underflows_before
         {

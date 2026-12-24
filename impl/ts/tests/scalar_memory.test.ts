@@ -35,12 +35,12 @@ test("saturation preserves the first crossed ceiling", () => {
   life.total = max - 2n;
   const m = new Meter(max, life);
   m.charge(max);
-  assert.equal(m.accrued, max);
-  assert.equal(life.total, max);
+  assert.equal(m.accrued, 1n);
+  assert.equal(life.total, max - 1n);
   assert.throws(
     () => m.guard(),
     (e: unknown) => e instanceof EngineError && e.code() === "54P02",
   );
   m.charge(10n);
-  assert.equal(m.accrued, max);
+  assert.equal(m.accrued, 1n);
 });

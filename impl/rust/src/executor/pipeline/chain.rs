@@ -388,10 +388,6 @@ impl Window {
                     declined = true;
                     return Ok(false);
                 };
-                if meter.pending_trips(pending) {
-                    declined = true;
-                    return Ok(false);
-                }
                 meter.charge(pending);
                 for stage in &mut self.stages[..reached] {
                     stage.left -= 1;
@@ -401,6 +397,7 @@ impl Window {
                     self.stages[reached].skip -= 1;
                 }
                 if reached == self.stages.len() {
+                    meter.guard()?;
                     output = Some(self.output(text));
                 }
                 Ok(true)
@@ -1110,7 +1107,7 @@ fn scan_leaves(
     let mut survivors = 0;
     let mut declined = false;
     scan.fold_prefix(INTEGER_BATCH, &mut |node, span| {
-        meter.poll()?;
+        meter.checkpoint()?;
         let mut scanned = 0;
         let mut pending = 0;
         let mut units = crate::format::ScanUnits {
@@ -1172,10 +1169,6 @@ fn scan_leaves(
         pending += COSTS.storage_row_read * scanned
             + COSTS.page_read * units.pages as i64
             + COSTS.value_decompress * units.decompress as i64;
-        if meter.pending_trips(pending) {
-            declined = true;
-            return Ok(false);
-        }
         meter.charge(pending);
         Ok(!fold.done)
     })?;
@@ -1302,7 +1295,7 @@ pub(super) fn materialized(
     };
     let mark = meter.mark();
     let scan = COSTS.cte_scan_row * data.len as i64;
-    if meter.pending_trips(scan) || !fold.budget.admit(meter, fold.budget.original) {
+    if !fold.budget.admit(meter, fold.budget.original) {
         return Ok(None);
     }
     meter.charge(scan);
@@ -1315,7 +1308,7 @@ pub(super) fn materialized(
         });
     }
     for block in &data.blocks {
-        meter.poll()?;
+        meter.checkpoint()?;
         let mut pending = 0;
         for i in 0..block[0].len() {
             if fold
@@ -1326,14 +1319,12 @@ pub(super) fn materialized(
                 return Ok(None);
             }
         }
-        if meter.pending_trips(pending)
-            || !fold.budget.reader(
-                meter,
-                fold.stages.first(),
-                fold.kept,
-                fold.groups.len() as i64,
-            )
-        {
+        if !fold.budget.reader(
+            meter,
+            fold.stages.first(),
+            fold.kept,
+            fold.groups.len() as i64,
+        ) {
             meter.rewind(mark);
             return Ok(None);
         }

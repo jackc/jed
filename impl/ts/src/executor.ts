@@ -254,7 +254,7 @@ import {
   eraseDecl,
   typeHasComposite,
 } from "./domain.ts";
-import { Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
+import { executionStopped, Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
 import { HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
 import {
   classInteger,
@@ -3187,7 +3187,7 @@ export class Engine {
 
   // setMaxCost sets the execution-cost ceiling for statements run on this handle (CLAUDE.md §13;
   // spec/design/api.md §8). A positive limit bounds every subsequent statement: it aborts with 54P01
-  // the instant accrued cost reaches limit (spec/design/cost.md §6). limit <= 0n (the default) is
+  // at a checkpoint if accrued cost reaches limit (spec/design/cost.md §6). limit <= 0n (the default) is
   // unlimited. The primary guard for safely evaluating untrusted, user-supplied queries; a handle
   // setting, not stored in the file.
   setMaxCost(limit: bigint): void {
@@ -3196,8 +3196,8 @@ export class Engine {
 
   // setLifetimeMaxCost sets the PER-SESSION cumulative cost budget on the default session
   // (spec/design/session.md §5.4); limit <= 0n (the default) is unlimited. Where maxCost bounds one
-  // statement (54P01), this bounds the whole session: the instant the session's running cumulative
-  // cost reaches limit the in-flight statement aborts 54P02, and once spent every further statement is
+  // statement (54P01), this bounds the whole session: once the session's running cumulative
+  // cost reaches limit the next checkpoint aborts 54P02, and once spent every further statement is
   // rejected 54P02 at admission. The multi-tenant / untrusted-host gate atop maxCost; a handle
   // setting, not stored in the file.
   setLifetimeMaxCost(limit: bigint): void {
@@ -24338,7 +24338,7 @@ export class Engine {
     if (maxCost > 0n && total >= maxCost) {
       throw engineError(
         "cost_limit_exceeded",
-        `query exceeded the cost limit of ${maxCost} (accrued ${total})`,
+        `query exceeded the cost limit of ${maxCost} (accrued ${maxCost})`,
       );
     }
   }
@@ -33828,18 +33828,15 @@ export class Engine {
           if ((visited & 255) === 0) {
             // Cancellation and the ceilings, at most every 256 records (the Rust core's cadence).
             meter.guard();
-            // Under a ceiling this gather is an attempt (cost.md §6.1): stop within a batch of the
-            // cost it has earned but not yet charged reaching the ceiling.
             if (metered) {
               const pending =
                 COSTS.storageRowRead * BigInt(visited) +
                 COSTS.pageRead * BigInt(units.pages) +
                 COSTS.valueDecompress * BigInt(units.decompress);
-              if (meter.pendingTrips(pending))
-                throw engineError(
-                  "cost_limit_exceeded",
-                  "the columnar gather reached the cost limit",
-                );
+              if (meter.pendingTrips(pending)) {
+                meter.charge(pending);
+                meter.guard();
+              }
             }
           }
           visited++;
@@ -34295,20 +34292,16 @@ export class Engine {
               flushDecWork();
               // Cancellation and the ceilings, at most every 256 records (the Rust core's cadence).
               meter.guard();
-              // Under a ceiling this fold is an attempt (cost.md §6.1): once the cost it has
-              // earned but not yet charged would trip, the statement cannot complete, so stop
-              // within this batch. The caller discards the attempt and its error.
               if (metered) {
                 const pending =
                   COSTS.storageRowRead * BigInt(visited) +
                   COSTS.pageRead * BigInt(units.pages) +
                   COSTS.valueDecompress * BigInt(units.decompress) +
                   COSTS.aggregateAccumulate * BigInt(nsurv) * BigInt(plan.aggSpecs.length);
-                if (meter.pendingTrips(pending))
-                  throw engineError(
-                    "cost_limit_exceeded",
-                    "the columnar fold reached the cost limit",
-                  );
+                if (meter.pendingTrips(pending)) {
+                  meter.charge(pending);
+                  meter.guard();
+                }
               }
             }
             visited++;
@@ -35343,7 +35336,6 @@ export class Engine {
     env: EvalEnv,
     meter: Meter,
     params: Value[],
-    allowGroupedJoin = true,
   ): Steps<Emitter> {
     if (
       plan.rels.length >= 3 &&
@@ -35388,8 +35380,7 @@ export class Engine {
     const n = plan.rels.length;
     // After a pushdown only the residual WHERE remains over joined rows (planner.md §3.2).
     const residual = postJoinFilter(plan);
-    const groupProbes = allowGroupedJoin && !plan.phys.joinPkOrdered ? this.groupProbes(plan) : null;
-    let attempt = groupProbes && meter.hasCeiling() ? meter.mark() : null;
+    const groupProbes = !plan.phys.joinPkOrdered ? this.groupProbes(plan) : null;
     try {
       const relations: RowSpool[] = [];
       const relWork: bigint[] = [];
@@ -35658,7 +35649,6 @@ export class Engine {
         rows = yield* this.groupedJoinSteps(
           plan, groupProbes, env, meter, relations, relWork, spool, map, buildHashTable, probeHashTable,
         );
-        attempt = null;
       } else if (plan.phys.joinPkOrdered) {
         // Streaming top-N: every step but the last completes, then the final step streams its
         // filtered, projected rows into the output spool and stops once the LIMIT window fills.
@@ -36075,12 +36065,6 @@ export class Engine {
         sortedIdentity: plan.distinct || plan.phys.joinPkOrdered,
         sortedFinal: plan.phys.joinPkOrdered,
       };
-    } catch (e) {
-      // A ceiling crossing replays the ordinary schedule for the precise abort.
-      if (!attempt || !(e instanceof EngineError) || e.state === "query_canceled") throw e;
-      for (const resource of resources.splice(0)) resource.close();
-      meter.rewind(attempt);
-      return yield* this.execBoundedBlockingLaneSteps(plan, env, meter, params, false);
     } finally {
       if (!transferred)
         for (const resource of resources) {
@@ -36466,13 +36450,7 @@ export class Engine {
     const exprOps = lane && laneEvaluatesExpressions(plan);
     if (lane && !exprOps && meter.isUnmetered())
       return yield* this.execVectorizedAggSteps(plan, env, meter, params);
-    // Under a cost ceiling or lifetime budget (cost.md §6.1) the lane is an attempt: its result
-    // stands only if it finished cleanly with every ceiling still unreached, which is exactly when
-    // the row path would have completed with the same rows and cost. Anything else — an error, a
-    // tripped guard — is discarded and the general branch below runs from the start, so which error
-    // is raised, its text, and the cost it leaves accrued are the row path's. The attempt must be
-    // safe to discard. Its reservations are the lane's; a rejected attempt returns them, and the row
-    // path makes its own (memory.md §5.4).
+    // Only a semantic fallback may rewind the meter (cost.md §6.1).
     if (
       lane &&
       !laneCeiling.off &&
@@ -36485,15 +36463,11 @@ export class Engine {
       let accepted: Emitter | null = null;
       beginAttemptInits();
       try {
-        const attempt = yield* this.execVectorizedAggSteps(plan, env, meter, params);
-        if (guardPasses(meter)) accepted = attempt;
-        // Closed here, before the rewind, so the attempt's own releases run first.
-        else attempt.sorted?.close();
+        accepted = yield* this.execVectorizedAggSteps(plan, env, meter, params);
       } catch (error) {
-        // Cancellation is best effort and reported at once, as on every path; a failure that is not
-        // a SQL error is an engine fault, never an outcome to replace.
-        if (!(error instanceof EngineError) || error.state === "query_canceled") {
+        if (executionStopped(error)) {
           endAttemptInits(false);
+          laneCeiling.attempts++;
           throw error;
         }
       }
@@ -36608,16 +36582,12 @@ export class Engine {
       let declined = false;
       beginAttemptInits();
       try {
-        const attempt = yield* this.projectColumnarSteps(plan, env, meter, params);
-        if (attempt === null) declined = true;
-        else if (guardPasses(meter)) accepted = attempt;
-        // Released here, before the rewind, so the attempt's own releases run first.
-        else attempt.columnarCharge?.releaseAll();
+        accepted = yield* this.projectColumnarSteps(plan, env, meter, params);
+        declined = accepted === null;
       } catch (error) {
-        // Cancellation is best effort and reported at once, as on every path; a failure that is not
-        // a SQL error is an engine fault, never an outcome to replace.
-        if (!(error instanceof EngineError) || error.state === "query_canceled") {
+        if (executionStopped(error)) {
           endAttemptInits(false);
+          laneCeiling.attempts++;
           throw error;
         }
       }
@@ -52912,7 +52882,7 @@ function combinePhysicalRelationRows(
   return result;
 }
 
-// Only pure expressions can be replayed after a cost guard fails.
+// Only pure expressions can move into the probe loop.
 function joinFoldOperand(e: RExpr): boolean {
   switch (e.kind) {
     case "column":

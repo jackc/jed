@@ -92,6 +92,16 @@ impl fmt::Debug for EngineError {
 }
 
 impl EngineError {
+    /// These failures must also stop a speculative executor.
+    pub(crate) fn execution_stopped(&self) -> bool {
+        matches!(
+            self.state,
+            SqlState::QueryCanceled
+                | SqlState::CostLimitExceeded
+                | SqlState::SessionCostLimitExceeded
+        )
+    }
+
     // Out of line and cold: the field block is built in this frame, not in every caller's, so the
     // recursive resolve/eval frames stay within the MAX_EXPR_DEPTH stack budget (cost.md §7.1).
     #[cold]

@@ -117,7 +117,7 @@ NULL
 NULL
 0
 
-# A refused batch must replay at the ordinary limit boundary.
+# The shared SUM and AVG include the work of both logical accumulators.
 # max_cost: 98
 statement error 54P01
 SELECT k,sum(p)::text,avg(p)::text,count(p),count(*) FROM (SELECT k,price*qty AS p FROM prices ORDER BY id) d GROUP BY k ORDER BY k

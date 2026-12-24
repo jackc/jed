@@ -1,7 +1,7 @@
 package jed
 
 // Cost ceiling + deterministic abort (CLAUDE.md §13; spec/design/cost.md §6). A caller sets
-// max_cost on the handle; the instant a statement's accrued execution cost reaches it, execution
+// max_cost on the handle; at a checkpoint with no budget left, execution
 // aborts with 54P01. The conformance corpus (spec/conformance/suites/resource/cost_limit.test) pins
 // the cross-core abort points on small tables; this exercises what it cannot — that the bound is on
 // ACTUAL accrued cost (a cheap point lookup survives a ceiling a full scan blows) and that the abort
@@ -82,7 +82,7 @@ func TestCostLimitExactBoundaryAborts(t *testing.T) {
 	t.Parallel()
 	db := rowTable(t, 20)
 	full := mustCost(t, db, "SELECT v FROM t")
-	// The ceiling is the first DISALLOWED value: accrued reaching it aborts (CLAUDE.md §13).
+	// This query needs another step after reaching the ceiling (cost.md §6).
 	db.setMaxCostRaw(full)
 	assertAborts(t, db, "SELECT v FROM t")
 	db.setMaxCostRaw(full + 1)

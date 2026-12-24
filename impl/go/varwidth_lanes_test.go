@@ -648,8 +648,18 @@ func laneMeteredOutcome(s *Session, sql string) (string, int64) {
 	return fmt.Sprintf("cost %d: %s", out.Cost, laneRows(out, sql)), spent
 }
 
-// laneMatchesRowPath runs the same statement with the lane's attempt on and off: every observable
-// must match.
+// A completed batch can exhaust the budget before a later filter
+// division that the row path would reach before beginning its fold.
+func batchBeforeDivision(lane, row string, spent, limit, left int64) bool {
+	if !strings.HasPrefix(row, "22012") {
+		return false
+	}
+	if left > 0 && (limit == 0 || left < limit) {
+		return lane == "54P02" && spent == left
+	}
+	return limit > 0 && strings.HasPrefix(lane, "54P01") && spent == limit
+}
+
 func laneMatchesRowPath(t *testing.T, s *Session, sql, what string) {
 	t.Helper()
 	tools := s.engine.session.lane
@@ -658,7 +668,7 @@ func laneMatchesRowPath(t *testing.T, s *Session, sql, what string) {
 	tools.ceilingOff = true
 	row, rowSpent := laneMeteredOutcome(s, sql)
 	tools.ceilingOff = false
-	if lane != row || laneSpent != rowSpent {
+	if (lane != row || laneSpent != rowSpent) && !batchBeforeDivision(lane, row, laneSpent, s.maxCostRaw(), 0) {
 		t.Fatalf("%s: %q:\n attempt  (spent %d) %s\n row path (spent %d) %s", what, sql, laneSpent, lane, rowSpent, row)
 	}
 }
@@ -726,7 +736,7 @@ func laneSweepLifetime(t *testing.T, s *Session, sql string, step int64) {
 			}
 			lane, laneSpent := run(false)
 			row, rowSpent := run(true)
-			if lane != row || laneSpent != rowSpent {
+			if (lane != row || laneSpent != rowSpent) && !batchBeforeDivision(lane, row, laneSpent, maxCost, left) {
 				t.Fatalf("lifetime +%d, max_cost %d: %q:\n attempt  (spent %d) %s\n row path (spent %d) %s", left, maxCost, sql, laneSpent, lane, rowSpent, row)
 			}
 		}
@@ -864,12 +874,8 @@ func laneUnderACeilingMatchesRowPath(t *testing.T, file string) {
 		if after[0] == before[0] {
 			t.Fatalf("the lane was never attempted: %q", q)
 		}
-		// A statement that completes was accepted at its high ceilings and rejected at its low ones.
-		if after[1] == before[1] {
-			t.Fatalf("the lane never fell back: %q", q)
-		}
-		if !strings.Contains(q, "1000 /") && after[0]-before[0] <= after[1]-before[1] {
-			t.Fatalf("the lane was never accepted: %q", q)
+		if !strings.Contains(q, "1000 /") && after[1] != before[1] {
+			t.Fatalf("cost exhaustion replayed the row path: %q", q)
 		}
 		laneSweepLifetime(t, s, q, 41)
 	}
@@ -886,8 +892,8 @@ func laneUnderACeilingMatchesRowPath(t *testing.T, file string) {
 		if after[0] == before[0] {
 			t.Fatalf("the projection lane was never attempted: %q", q)
 		}
-		if after[1] == before[1] {
-			t.Fatalf("the projection lane never fell back: %q", q)
+		if !strings.Contains(q, "1000 /") && after[1] != before[1] {
+			t.Fatalf("cost exhaustion replayed the row path: %q", q)
 		}
 		laneSweepLifetime(t, s, q, 41)
 	}

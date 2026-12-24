@@ -10,7 +10,7 @@ struct GroupProbe<'a> {
 
 type Pair = [Option<i64>; 2];
 
-// No calls or subqueries in a replayable fold.
+// No calls or subqueries in a fold moved into the probe loop.
 fn join_fold_operand(e: &RExpr) -> bool {
     match e {
         RExpr::Column(_) | RExpr::ConstInt(_) | RExpr::ConstNull => true,
@@ -90,8 +90,6 @@ impl Engine {
         Some(steps)
     }
 
-    // The input prefix is pure. On a cost abort replay the ordinary schedule
-    // to get the same first error and partial charge at every work_mem.
     pub(super) fn try_grouped_join(
         &self,
         p: &SelectPlan,
@@ -101,18 +99,8 @@ impl Engine {
         let Some(steps) = self.group_probes(p) else {
             return Ok(None);
         };
-        if m.guard().is_err() {
-            return Ok(None);
-        }
-        let mark = m.mark();
-        match self.grouped_join(p, steps, env, m) {
-            Ok(rows) => Ok(Some(rows)),
-            Err(e) if e.state == SqlState::QueryCanceled || m.can_batch_costs() => Err(e),
-            Err(_) => {
-                m.rewind(mark);
-                Ok(None)
-            }
-        }
+        m.guard()?;
+        self.grouped_join(p, steps, env, m).map(Some)
     }
 
     fn grouped_join(

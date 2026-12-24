@@ -1,5 +1,5 @@
 //! Cost ceiling + deterministic abort (CLAUDE.md §13; spec/design/cost.md §6). A caller sets
-//! `max_cost` on the handle; the instant a statement's accrued execution cost reaches it,
+//! `max_cost` on the handle; at a checkpoint with no budget left,
 //! execution aborts with `54P01`. The conformance corpus
 //! (spec/conformance/suites/resource/cost_limit.test) pins the cross-core abort points on small
 //! tables; this exercises what it cannot — that the bound is on *actual* accrued cost, so a cheap
@@ -81,8 +81,7 @@ fn ceiling_above_cost_succeeds_below_aborts() {
 fn ceiling_at_exact_cost_aborts() {
     let mut db = table(20);
     let full = cost(&mut db, "SELECT v FROM t");
-    // The ceiling is the first *disallowed* value — accrued reaching it aborts (CLAUDE.md §13
-    // "the instant accrued cost reaches it"). So a ceiling equal to the true cost aborts...
+    // The final projection checks the budget after the row charge.
     db.set_max_cost(full);
     assert_aborts(&mut db, "SELECT v FROM t");
     // ...but one above it succeeds.

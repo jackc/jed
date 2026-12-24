@@ -110,8 +110,6 @@ func observesGroupAccount(e *rExpr) bool {
 	return false
 }
 
-// Under a ceiling the packed scan can replay the whole blocking stage.
-// A materialized CTE can instead replay from its finalized groups.
 func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *costMeter, bounded bool) groupOutput {
 	// Amortize block allocation and binding over at least half a block.
 	if n < typedBatchRows/2 || p.hasWindow || p.distinct || p.distinctOn != 0 ||
@@ -572,9 +570,7 @@ func (out *groupOutput) emit(p *selectPlan, env *evalEnv, m *costMeter, own *blo
 		if em.typed != nil {
 			return em, nil
 		}
-		// Cancellation ends the statement. For a packed scan, a cost
-		// failure already causes the enclosing attempt to rewind.
-		if e, ok := err.(*EngineError); ok && (e.State == QueryCanceled || !localReplay && m.Guard() != nil) {
+		if executionStopped(err) {
 			m.releaseQuery(out.reader.retained)
 			return emitter{}, err
 		}

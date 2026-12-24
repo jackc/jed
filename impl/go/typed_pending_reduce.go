@@ -200,7 +200,7 @@ func (op *pendingReduction) stepGroup(input *batchColumn, row, slot, id, n int, 
 		// Use the same pre-addition guard as the ordinary fold without
 		// advancing the statement or lifetime meter on a rejected probe.
 		m := costMeter{Limit: *left}
-		if dst.sum.addSlot(input.words(row), input.decScale, costs.DecimalWork, &m) != nil {
+		if dst.sum.addSlot(input.words(row), input.decScale, decimalWorkCost(op.extra), &m) != nil {
 			return 0, false
 		}
 		*left -= m.Accrued
@@ -269,16 +269,16 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 	t.probe(active, accs, d, math.MaxInt64)
 }
 
-// The meter stays unchanged until commit. Grouped scans have yet to
-// charge the selection, operands and keys. An exhausted budget
-// rejects the entire packed attempt, including its scratch positions.
+// Keep the probe provisional until commit, except for an exhausted
+// budget. Settle that debit immediately, without publishing winners.
 func (t *pendingReductions) preparePacked(active [4]uint64, accs []*acc, d *denseGroups, m *costMeter, pending int64) error {
 	left, limited := m.headroom()
 	if !limited {
 		left = math.MaxInt64
 	}
 	if left <= pending || !t.probe(active, accs, d, left-pending) {
-		return newError(CostLimitExceeded, "the columnar fold reached the cost limit")
+		m.Charge(left)
+		return m.Guard()
 	}
 	return nil
 }

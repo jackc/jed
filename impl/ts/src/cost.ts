@@ -216,11 +216,20 @@ export class LifetimeBudget {
   }
 }
 
+// Cost and cancellation errors must also stop a speculative executor.
+export function executionStopped(error: unknown): boolean {
+  return (
+    !(error instanceof EngineError) ||
+    error.state === "query_canceled" ||
+    error.state === "cost_limit_exceeded" ||
+    error.state === "session_cost_limit_exceeded"
+  );
+}
+
 // MeterMark is a Meter's state at the start of a lane attempt that may be discarded (cost.md §6.1).
 export type MeterMark = {
   accrued: bigint;
   lifetime: bigint | undefined;
-  ceilingHit: number;
   scalarBytes: bigint;
   queryUsed: number;
   queryPeak: number;
@@ -233,7 +242,6 @@ export type MeterMark = {
 // bigint for i64 parity with the Rust/Go cores — a number is f64, which loses integer precision
 // above 2^53 and would silently diverge (CLAUDE.md §8).
 export class Meter {
-  private ceilingHit = 0;
   // nested is the total of this meter's nested charges (chargeNested): a scratch meter's caller
   // forwards it, so a subquery that unmetered work runs on first use still charges the statement
   // (cost.md "Subqueries").
@@ -342,7 +350,7 @@ export class Meter {
   // and asserted by the `# cost:` directive.
   accrued: bigint = 0n;
   // The caller-set per-statement cost ceiling, or 0 (the default) for unlimited. A positive value
-  // bounds an untrusted query: the instant accrued cost reaches it, the next guard() throws 54P01
+  // bounds an untrusted query: once accrued cost reaches it, the next guard() throws 54P01
   // (spec/design/cost.md §6). Carried from the session's maxCost setting (spec/design/api.md §8).
   limit: bigint;
   // The session lifetime budget (spec/design/session.md §5.4), or undefined for a meter with no
@@ -355,22 +363,14 @@ export class Meter {
     this.lifetime = lifetime;
   }
 
-  // charge adds units of cost. The single accrual chokepoint. Accrues into both the per-statement
-  // counter (the `# cost:` contract) AND — when a session lifetime budget is attached — the session's
-  // cumulative total (live), so partial cost of an aborted statement counts. Enforcement is NOT here:
-  // guard() does the comparisons at the work loops, so the cross-core accrual count is untouched.
+  // Debit only the available budget. Further charges in the same batch
+  // debit zero until guard reports the exhausted ceiling (cost.md §6).
   charge(units: bigint): void {
-    if (this.ceilingHit === 0) {
-      const stmt = this.limit > 0n && units >= this.limit - this.accrued;
-      const l = this.lifetime;
-      const life = l !== undefined && l.limit > 0n && units >= l.limit - l.total;
-      if (stmt) this.ceilingHit = 1;
-      if (life && l !== undefined && (!stmt || l.limit - l.total < this.limit - this.accrued))
-        this.ceilingHit = 2;
-    }
-
+    const l = this.lifetime;
+    if (this.limit > 0n && units > this.limit - this.accrued) units = this.limit - this.accrued;
+    if (l !== undefined && l.limit > 0n && units > l.limit - l.total) units = l.limit - l.total;
     // Adding nothing leaves both totals as they are.
-    if (units === 0n) return;
+    if (units <= 0n) return;
     this.accrued = saturatingCostAdd(this.accrued, units);
     if (this.lifetime !== undefined)
       this.lifetime.total = saturatingCostAdd(this.lifetime.total, units);
@@ -381,19 +381,18 @@ export class Meter {
   // budget, so only the statement total, and its ceiling, take it here.
   chargeNested(units: bigint): void {
     this.nested = saturatingCostAdd(this.nested, units);
-    if (this.ceilingHit === 0 && this.limit > 0n && units >= this.limit - this.accrued)
-      this.ceilingHit = 1;
+    if (this.limit > 0n && units > this.limit - this.accrued) units = this.limit - this.accrued;
+    if (units <= 0n) return;
     this.accrued = saturatingCostAdd(this.accrued, units);
   }
 
   // mark records what a discarded lane attempt must give back (cost.md §6.1): the accrued cost, the
-  // session cumulative total, the first-ceiling-crossed mark, the scalar-byte allowance, and the
+  // session cumulative total, the scalar-byte allowance, and the
   // query-memory balance (with the tooling peak).
   mark(): MeterMark {
     return {
       accrued: this.accrued,
       lifetime: this.lifetime?.total,
-      ceilingHit: this.ceilingHit,
       scalarBytes: this.scalarBytes.used,
       queryUsed: this.query.used,
       queryPeak: queryMemoryPeak.value,
@@ -406,7 +405,6 @@ export class Meter {
     this.accrued = mark.accrued;
     if (this.lifetime !== undefined && mark.lifetime !== undefined)
       this.lifetime.total = mark.lifetime;
-    this.ceilingHit = mark.ceilingHit;
     this.scalarBytes.used = mark.scalarBytes;
     if (this.query.limit > 0) {
       this.query.used = mark.queryUsed;
@@ -438,7 +436,7 @@ export class Meter {
 
   // headroom is the cost still payable before a ceiling trips — the smaller remaining per-statement /
   // lifetime budget — or undefined when neither is armed. Bounds how far a host-function batch
-  // prefetch may run ahead of replay (extensibility.md §4.2.1); never consulted by enforcement.
+  // prefetch may run ahead of replay (extensibility.md §4.2.1).
   headroom(): bigint | undefined {
     const stmt = this.limit > 0n ? this.limit - this.accrued : undefined;
     const l = this.lifetime;
@@ -447,40 +445,19 @@ export class Meter {
     return stmt ?? life;
   }
 
-  // isUnmetered reports whether NO cost ceiling is armed — no per-statement maxCost and no session
-  // lifetime budget — so guard() is a no-op. The gate for the columnar fast paths (packed-leaf.md
-  // §11): they charge the scan block in bulk (not per row with an intervening guard), which
-  // reproduces the row path's exact total only when there is nothing to abort against. Under a
-  // ceiling the projection lane keeps the row path, and the aggregate lane runs as an attempt the row
-  // path may replace (cost.md §6.1), so the deterministic 54P01/54P02 abort is unchanged.
-  // A cancellation check does not change the lane (memory.md §5.4 — the choice is the other cores'):
-  // the lanes poll it themselves at least every 256 records, and polling never adds logical cost.
+  // Unlimited meters can defer charges without budget checkpoints.
   isUnmetered(): boolean {
     return this.limit <= 0n && (this.lifetime === undefined || this.lifetime.limit <= 0n);
   }
 
-  // guard enforces the ceilings: it throws if the per-statement maxCost (54P01) OR the session
-  // lifetimeMaxCost (54P02) has been REACHED (>=, CLAUDE.md §13 — "the instant accrued cost reaches
-  // it, execution aborts"). When both are over, the one REACHED FIRST wins — the ceiling crossed at
-  // the lower accrued value, i.e. the larger excess; an exact tie breaks to the per-statement 54P01
-  // (the inner gate). Called at the unbounded-work points — the same mirrored points in every core,
-  // so the abort is deterministic and cross-core identical (spec/design/cost.md §6, session.md §5.4).
-  // The throw unwinds to the public API boundary, exactly like every other SQL error in the TS core.
+  // Direct charges stop at the first ceiling. Statement wins a tie.
   guard(): void {
     cancellationCheckpoint();
     const stmtOver = this.limit > 0n && this.accrued >= this.limit;
     const l = this.lifetime;
     const lifeOver = l !== undefined && l.limit > 0n && l.total >= l.limit;
     if (!stmtOver && !lifeOver) return;
-    // Pick the ceiling reached first. Both counters grow in lockstep, so the one crossed at the lower
-    // accrued value has the larger excess by the time this guard fires; a tie breaks to the
-    // per-statement ceiling.
-    let pickLife = lifeOver;
-    if (stmtOver && lifeOver && l !== undefined) {
-      pickLife = l.total - l.limit > this.accrued - this.limit;
-    }
-    if (this.ceilingHit !== 0) pickLife = this.ceilingHit === 2;
-    if (pickLife && l !== undefined) {
+    if (!stmtOver && l !== undefined) {
       throw engineError(
         "session_cost_limit_exceeded",
         `session exceeded the lifetime cost limit of ${l.limit} (accrued ${l.total})`,

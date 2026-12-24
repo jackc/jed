@@ -3,7 +3,8 @@ use jed::{Database, SessionOptions};
 fn main() -> jed::Result<()> {
     let db = Database::open("tracker.jed")?;
 
-    // Serve untrusted queries through a session with independent work and memory limits:
+    // Work limits are checked at bounded checkpoints. A final batch can cross
+    // a limit, but the debit stops at the first exhausted budget.
     //   max_cost          — a per-STATEMENT ceiling: one runaway query aborts 54P01.
     //   lifetime_max_cost — a per-SESSION budget: the session's cumulative cost is capped, so a
     //                       flood of cheap queries can't burn unbounded CPU. It aborts 54P02.

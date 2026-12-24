@@ -280,7 +280,7 @@ happens and *when* cost accrues, never *what* a fully-drained query observes.**
   value body is resolved (and can error) on first pull. Charging the up-front block records a reached
   cost ceiling without adding a new enforcement checkpoint: the first pulled row checks the meter
   before `storage_row_read`, and residual/projection retain their existing checks. A missing point
-  or `LIMIT 0` reaches no row checkpoint and can finish with cost at or above the ceiling. The direct
+  or `LIMIT 0` reaches no row checkpoint and can finish even if the charge reaches or exceeds the ceiling. The budget still records the debit ([cost.md §6](cost.md)). The direct
   cursor removes the former second descent/reconstruction without moving any of these boundaries.
 - **The conformance harness drains fully.** The corpus contract is a query's complete result
   multiset + total cost (compared `rowsort` where unordered — CLAUDE.md §8). The per-core harness
@@ -291,16 +291,12 @@ happens and *when* cost accrues, never *what* a fully-drained query observes.**
   same errors. So streaming adds **no new corpus capability flag**; it is internal machinery whose
   only contract is results + cost, exactly like the buffer pool, the spill sorter, and P5.3
   concurrency.
-- **The mirrored-loop accrual-order rule.** A streaming non-blocking pipeline **interleaves**
-  accrual (scan row, then produce row, then next scan) where the eager path **phased** it (scan all,
-  then produce all). The total and the result are identical; only the *instant* accrued cost would
-  cross a `max_cost` ceiling shifts — and a ceiling fires at exactly `accrued == limit` either way
-  ([cost.md §6](cost.md)), so *whether* a statement aborts is invariant (it depends on the total,
-  which is invariant). [spill.md §6](spill.md) already set this precedent for the fused scan→sort
-  feed; the binding requirement is that **all three cores mirror the streaming loop structure** so
-  the accrual order — and thus the deterministic abort point — is identical cross-core. No corpus or
-  per-core test pins the intermediate abort *position*; the contract is the total and the
-  whether-it-aborts.
+- **Streaming checkpoints.** A streaming pipeline charges as it reads and emits
+  rows. An eager pipeline may have charged the whole scan before producing the
+  first row. Keep completed totals, visible cursor prefixes, errors and debits
+  identical across cores. Check the budget before continuing work, including
+  the next pull when it would do work. A completed query needs no final veto
+  ([cost.md §6](cost.md)).
 - **`cost()` is final only after drain.** While a cursor is mid-iteration, `cost()` reflects rows
   pulled so far. Documented on the cursor (api.md §4); the harness reads it post-drain.
 - **Early termination is outside the corpus, like cancellation.** A caller that stops pulling before

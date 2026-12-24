@@ -72,7 +72,7 @@ func TestTypedDecimalSlotLimit(t *testing.T) {
 	m.Limit = costs.DecimalWork
 	a := newAcc(planAvg)
 	err := a.addSlot(signedWords(-1), -1000, costs.DecimalWork, m)
-	if cancelCode(t, err) != "54P01" || a.count != 0 || a.sumDec != (decimalSum{}) || m.Accrued != 250*costs.DecimalWork {
+	if cancelCode(t, err) != "54P01" || a.count != 0 || a.sumDec != (decimalSum{}) || m.Accrued != m.Limit {
 		t.Fatalf("expected a charged but uncommitted addition, got %v, count %d, cost %d", err, a.count, m.Accrued)
 	}
 }

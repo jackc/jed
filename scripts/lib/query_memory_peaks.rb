@@ -4,8 +4,8 @@
 # `mise run conformance:query_memory` and `mise run conformance:all` (spec/design/memory.md §9).
 #
 # Each core's runner, given JED_CONFORMANCE_QUERY_MEMORY_PEAKS, writes one line per record:
-# file<TAB>record-ordinal<TAB>peak<TAB>main-storage-bytes. A task walks every core in each MODE and
-# fails unless the cores' files agree.
+# file<TAB>record-ordinal<TAB>peak<TAB>main-storage-bytes<TAB>stopped-cost.
+# The final field is the session debit on cost exhaustion, otherwise -1.
 
 require "set"
 require_relative "tasks"
@@ -41,8 +41,10 @@ module QueryMemoryPeaks
       next {} unless File.exist?(path)
 
       File.readlines(path, chomp: true).to_h do |line|
-        file, ordinal, peak, storage = line.split("\t")
-        measured = FIXTURE_FILES.include?(file) ? "peak=#{peak}" : "peak=#{peak} storage=#{storage}"
+        file, ordinal, peak, storage, stopped_cost = line.split("\t")
+        # Only an interrupted prefix can have a different scratch peak (memory.md §9).
+        measured = stopped_cost == "-1" ? "peak=#{peak}" : "stopped-cost=#{Integer(stopped_cost)}"
+        measured += " storage=#{storage}" unless FIXTURE_FILES.include?(file)
         [[file, ordinal.to_i], measured]
       end
     end

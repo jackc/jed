@@ -1,5 +1,5 @@
 // Cost ceiling + deterministic abort (CLAUDE.md §13; spec/design/cost.md §6). A caller sets
-// maxCost on the handle; the instant a statement's accrued execution cost reaches it, execution
+// maxCost on the handle; at a checkpoint with no budget left, execution
 // aborts with 54P01. The conformance corpus (spec/conformance/suites/resource/cost_limit.test) pins
 // the cross-core abort points on small tables; this exercises what it cannot — that the bound is on
 // ACTUAL accrued cost (a cheap point lookup survives a ceiling a full scan blows) and that the abort
@@ -62,7 +62,7 @@ test("a ceiling above the cost succeeds, below aborts", () => {
 test("a ceiling equal to the true cost aborts; one above succeeds", () => {
   const db = rowTable(20);
   const full = cost(db, "SELECT v FROM t");
-  // The ceiling is the first DISALLOWED value: accrued reaching it aborts (CLAUDE.md §13).
+  // This query needs another step after reaching the ceiling (cost.md §6).
   db.setMaxCost(full);
   assertAborts(db, "SELECT v FROM t");
   db.setMaxCost(full + 1n);

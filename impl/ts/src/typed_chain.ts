@@ -437,7 +437,7 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
       reached++;
       i = 0;
     }
-    if (!addDecimalWork(work) || meter.pendingTrips(work.units)) return -1;
+    if (!addDecimalWork(work)) return -1;
     meter.charge(work.units);
     for (let j = 0; j < reached; j++) {
       if (--stages[j]!.left === 0) done = true;
@@ -466,6 +466,7 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
             return cursor;
           }
           if (reached === stages.length) {
+            meter.guard();
             const value = output.map((slot, c) => {
               const lane = text[c];
               if (lane) return lane.missing ? nullValue() : textValue(lane.decode());
@@ -525,7 +526,7 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
     yield* store
       .scanRowsStepsIter(bound, false)
       .foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
-        cancellationCheckpoint();
+        meter.guard();
         inputs.reset(first);
         const block: Float64Array[] = [];
         let n = 0;
@@ -783,7 +784,7 @@ export function* typedChainSteps(
   }
 
   function batch(node: PNode | null, first: number, end: number) {
-    cancellationCheckpoint();
+    meter.guard();
     inputs.reset(first);
     let scanned = 0;
     let tested = 0;
@@ -944,7 +945,7 @@ export function* typedChainSteps(
     for (const s of stages) {
       pending += BigInt(s.tested) * s.testCost + BigInt(s.emitted - s.previous) * s.emitCost;
     }
-    if (meter.pendingTrips(pending) || (data && !resident(data))) return false;
+    if (data && !resident(data)) return false;
     meter.charge(pending);
     return true;
   }
@@ -969,11 +970,7 @@ export function* typedChainSteps(
     if (declined) return null;
   } else if (data && input) {
     const scan = COSTS.cteScanRow * BigInt(data.length);
-    if (
-      meter.pendingTrips(scan) ||
-      !admit(mixed && (work || producers.length) ? 2 * original : original)
-    )
-      return null;
+    if (!admit(mixed && (work || producers.length) ? 2 * original : original)) return null;
     meter.charge(scan);
     for (const block of data.blocks) {
       const n = block[0]!.length;

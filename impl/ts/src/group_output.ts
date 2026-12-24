@@ -1,7 +1,7 @@
 // Resident synthetic rows stay in finalized columns until pulled. A spill
 // or unsupported ordering reads these same slots in creation order.
 import { cancellationCheckpoint } from "./cancel.ts";
-import type { Meter, StateCharge } from "./cost.ts";
+import { executionStopped, type Meter, type StateCharge } from "./cost.ts";
 import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import { Decimal } from "./decimal.ts";
 import { decimalPayload } from "./pipeline_decimal.ts";
@@ -17,7 +17,6 @@ import {
   discardSafe,
   estimatorExpressionChildren,
 } from "./executor.ts";
-import { EngineError } from "./errors.ts";
 import { evalExprMaybeSteps, evalFilterMaybeSteps, isPendingEval } from "./eval.ts";
 import { callsHostKernel } from "./session.ts";
 import { NULL_INTEGER } from "./integer_pipeline.ts";
@@ -372,7 +371,7 @@ export function* groupWindow(
     try {
       prepared = yield* prepareKeys(plan, groups, work, env, meter, charge);
     } catch (error) {
-      if (!(error instanceof EngineError) || error.state === "query_canceled") throw error;
+      if (executionStopped(error)) throw error;
     }
     if (!prepared) {
       charge.releaseAll();
@@ -502,12 +501,12 @@ function* prepareKeys(
   let keyBytes = 0;
   for (const key of plan.order) keyBytes += sizes[key.idx]!;
   const cost = COSTS.sortKey * BigInt(keyBytes);
-  if (meter.pendingTrips(cost)) return null;
   if (bounded) {
     const sorted = bytes + n * plan.order.length * MEMORY_VALUE + keyBytes;
     if (sorted > work || !charge.tryReserveDirect(2 * sorted - bytes - original)) return null;
     charge.release(sorted);
   }
   meter.charge(cost);
+  if (n && plan.order.length) meter.guard();
   return { slots, kept: plan.having ? kept : null };
 }

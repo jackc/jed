@@ -204,25 +204,6 @@ func insertDistinctBytes(seen map[string]struct{}, key []byte) bool {
 	return true
 }
 
-// Encoding already measured the tuple. Only a crossing needs the
-// individual sizes to stop at the first disallowed component.
-func (t *tupleKey) chargeHash(m *costMeter, i int, payload int64) error {
-	units := costs.HashKey * payload
-	if units == 0 {
-		return nil
-	}
-	if m.pendingTrips(units) {
-		for j := range t.parts {
-			if err := m.chargeKey(costs.HashKey * t.parts[j].column.payloadBytes(i)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	m.Charge(units)
-	return nil
-}
-
 // Preserve the first source position, never the normalized lookup key.
 func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 	keys := r.plan.projections
@@ -287,7 +268,7 @@ func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 				switch {
 				case len(keys) > 1:
 					payload = tuple.encodeBatch(i)
-					if err := tuple.chargeHash(m, i, payload); err != nil {
+					if err := m.chargeKey(costs.HashKey * payload); err != nil {
 						return err
 					}
 					inserted = insertDistinctBytes(spans, tuple.scratch)

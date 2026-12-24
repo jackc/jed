@@ -297,7 +297,7 @@ type sessionState struct {
 	// §2.2) is derived from this (txStatusOf).
 	tx *activeTx
 	// maxCost is the execution-cost ceiling (CLAUDE.md §13; spec/design/api.md §8), or 0 for
-	// unlimited. Bounds every statement run on this session: its Meter aborts 54P01 the instant
+	// unlimited. Bounds every statement run on this session: its Meter aborts 54P01 at a checkpoint if
 	// accrued cost reaches it. The primary guard for untrusted queries.
 	maxCost int64
 	// All meters and frozen cursors of one statement share this allocation account.
@@ -332,8 +332,8 @@ type sessionState struct {
 	// whole statement, PostgreSQL's end-of-statement RI-trigger timing (writable-cte.md §7).
 	fkStatementDefer bool
 	// lifetimeMaxCost is the per-session cumulative cost budget (spec/design/session.md §5.4), or 0
-	// for unlimited. Bounds the whole session: the instant lifetimeTotal reaches it the in-flight
-	// statement aborts 54P02, and once spent every further statement is rejected 54P02 at admission.
+	// for unlimited. Bounds the whole session: once lifetimeTotal reaches it the next
+	// checkpoint reports 54P02, and once spent every further statement is rejected 54P02 at admission.
 	// Sibling to maxCost (one statement).
 	lifetimeMaxCost int64
 	// lifetimeTotal points at the session's running CUMULATIVE execution cost (spec/design/session.md
@@ -1253,15 +1253,15 @@ func (db *engine) Path() string { return db.path }
 
 // SetMaxCost sets the execution-cost ceiling for statements run on this handle (CLAUDE.md §13;
 // spec/design/api.md §8). A positive limit bounds every subsequent statement: it aborts with
-// 54P01 the instant accrued cost reaches limit (spec/design/cost.md §6). limit <= 0 (the default)
+// 54P01 at a checkpoint if accrued cost reaches limit (spec/design/cost.md §6). limit <= 0 (the default)
 // is unlimited. The primary guard for safely evaluating untrusted, user-supplied queries; a handle
 // setting, not stored in the file.
 func (db *engine) SetMaxCost(limit int64) { db.session.maxCost = limit }
 
 // SetLifetimeMaxCost sets the PER-SESSION cumulative cost budget on the default session
 // (spec/design/session.md §5.4); limit <= 0 (the default) is unlimited. Where max_cost bounds one
-// statement (54P01), this bounds the whole session: the instant the session's running cumulative
-// cost reaches limit the in-flight statement aborts 54P02, and once spent every further statement is
+// statement (54P01), this bounds the whole session: once the session's running cumulative
+// cost reaches limit the next checkpoint aborts 54P02, and once spent every further statement is
 // rejected 54P02 at admission. The multi-tenant / untrusted-host gate atop max_cost; a handle
 // setting, not stored in the file.
 func (db *engine) SetLifetimeMaxCost(limit int64) { db.session.lifetimeMaxCost = limit }
@@ -1402,7 +1402,7 @@ func (s *sessionState) MaxCost() int64         { return s.maxCost }
 func (s *sessionState) SetMaxCost(limit int64) { s.maxCost = limit }
 
 // LifetimeMaxCost / SetLifetimeMaxCost — the per-session cumulative cost budget (0 ⇒ unlimited,
-// spec/design/session.md §5.4). Bounds the whole session: a statement aborts 54P02 the instant the
+// spec/design/session.md §5.4). Bounds the whole session: a statement aborts 54P02 at a checkpoint if the
 // session's cumulative cost reaches limit, and once spent every further statement is rejected 54P02
 // at admission.
 func (s *sessionState) LifetimeMaxCost() int64         { return s.lifetimeMaxCost }

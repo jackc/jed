@@ -2438,6 +2438,14 @@ sibling bench-family harness: the Layer 3 stress runner (`spec/design/concurrenc
 §6) shares these modules' machinery (the splitmix64 PRNG, the FNV-1a answer checksum) via a
 `stress` binary per core, run by `mise run stress` — see §2.
 
+### Cost checkpoints
+
+Measure with limits enabled. Include a budget large enough to finish and one that
+stops the query during execution. A rejected query should stop on its active path.
+`mise run bench:go-cost` measures time and allocations for a filtered count and a
+grouped primary-key join over a generated local database. Both modes also arm
+the session budget. This focused diagnostic is separate from the comparison suite.
+
 ## 2. Layout
 
 ```

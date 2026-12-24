@@ -63,7 +63,7 @@ func (r *typedReader) windowPartitions(keys []int, charge *stateCharge, m *costM
 				part := 0
 				if index != nil {
 					payload := tuple.encodeBatch(i)
-					if err := tuple.chargeHash(m, i, payload); err != nil {
+					if err := m.chargeKey(costs.HashKey * payload); err != nil {
 						return nil, err
 					}
 					var ok bool

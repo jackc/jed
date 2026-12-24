@@ -636,12 +636,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			if err := meter.Checkpoint(); err != nil {
 				return err
 			}
-			// Under a ceiling this fold is an attempt (cost.md §6.1): once the cost it has earned
-			// but not yet charged would trip, the caller discards the attempt and its error.
 			pending := costs.StorageRowRead*int64(visited) + costs.PageRead*int64(unitPages) +
 				costs.ValueDecompress*int64(unitSlabs) + costs.AggregateAccumulate*int64(nsurv)*int64(len(plan.aggSpecs))
 			if meter.pendingTrips(pending) {
-				return newError(CostLimitExceeded, "the columnar fold reached the cost limit")
+				meter.Charge(pending)
+				return meter.Guard()
 			}
 			return nil
 		}
@@ -1215,11 +1214,10 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 			if err := meter.Checkpoint(); err != nil {
 				return err
 			}
-			// Under a ceiling this gather is an attempt (cost.md §6.1). Stop
-			// within a batch of the pending scan cost reaching the ceiling.
 			pending := costs.StorageRowRead*int64(visited) + costs.PageRead*int64(unitPages) + costs.ValueDecompress*int64(unitSlabs)
 			if meter.pendingTrips(pending) {
-				return newError(CostLimitExceeded, "the columnar gather reached the cost limit")
+				meter.Charge(pending)
+				return meter.Guard()
 			}
 			return nil
 		}

@@ -559,7 +559,7 @@ impl Engine {
         if max_cost > 0 && total >= max_cost {
             return Err(EngineError::new(
                 SqlState::CostLimitExceeded,
-                format!("query exceeded the cost limit of {max_cost} (accrued {total})"),
+                format!("query exceeded the cost limit of {max_cost} (accrued {max_cost})"),
             ));
         }
         Ok(())

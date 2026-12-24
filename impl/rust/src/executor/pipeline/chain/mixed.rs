@@ -104,7 +104,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     store
         .store_scan(bound, false)
         .fold_prefix(INTEGER_BATCH, &mut |node, span| {
-            meter.poll()?;
+            meter.checkpoint()?;
             let mut text = vec![None; cols.len()];
             let mut block = vec![vec![]; data.types.len()];
             let mut pending = 0;
@@ -171,10 +171,6 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                     break;
                 }
             }
-            if meter.pending_trips(pending) {
-                declined = true;
-                return Ok(false);
-            }
             meter.charge(pending);
             if data.len > start {
                 m.starts.push(start);
@@ -217,7 +213,7 @@ pub(super) fn consume(
     }
     let mut text = vec![None; fold.text_cols.len()];
     for (b, block) in data.blocks.iter().enumerate() {
-        meter.poll()?;
+        meter.checkpoint()?;
         let mut pending = 0;
         for i in 0..block[0].len() {
             let j = m.starts[b] + i;
@@ -250,9 +246,6 @@ pub(super) fn consume(
             {
                 return Ok(None);
             }
-        }
-        if meter.pending_trips(pending) {
-            return Ok(None);
         }
         meter.charge(pending);
     }

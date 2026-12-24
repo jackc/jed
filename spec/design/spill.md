@@ -184,12 +184,9 @@ This is the load-bearing simplification, identical in spirit to the buffer pool'
   feed ([§5](#5-streaming-the-input-the-single-table-feed)) scans, filters, and produces exactly
   the rows the eager path did, charging the same `page_read` block, `storage_row_read` per
   scanned row, filter `operator_eval`, and `row_produced` per windowed row — so the accrued
-  **total is unchanged**, and every `# cost:` corpus value holds. (The fused feed *interleaves*
-  scan and filter accrual where the eager path charged them in two phases; this changes neither
-  the total nor any result, only the *instant* at which accrued cost would cross a `max_cost`
-  ceiling **if a filter trapped mid-scan** — an unobservable detail on a trapping statement,
-  made cross-core-identical by mirroring the fused loop in all three cores. No corpus or per-core
-  test pins it.)
+  **total is unchanged**, and every `# cost:` corpus value holds. The fused feed interleaves
+  scan and filter charges. Use the same [checkpoints](cost.md) across cores
+  wherever the schedule affects a result, an error or a session debit.
 - **Not a §8 byte contract.** Like the buffer pool and P5.3's concurrency, the sorter, the spill
   format, and the merge are **internal performance machinery**: each core implements them
   idiomatically, the only contract being that results and cost stay byte-identical. So no golden

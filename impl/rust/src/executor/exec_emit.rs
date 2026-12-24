@@ -611,13 +611,7 @@ impl Engine {
         if lane && !expr_ops && meter.can_batch_costs() {
             return self.exec_vectorized_agg(plan, &env, meter);
         }
-        // Under a cost ceiling or lifetime budget (cost.md §6.1) the lane is an attempt: its result
-        // stands only if it finished cleanly with every ceiling still unreached, which is exactly
-        // when the row path would have completed with the same rows and cost. Anything else — an
-        // error, a tripped guard — is discarded and the general branch below runs from the start, so
-        // which error is raised, its text, and the cost it leaves accrued are the row path's. The
-        // attempt must be safe to discard. Its reservations are the lane's; a rejected attempt
-        // returns them, and the row path makes its own (memory.md §5.4).
+        // Only a semantic fallback may rewind the meter (cost.md §6.1).
         if lane
             && !LANE_CEILING_OFF.get()
             && meter.guard().is_ok()
@@ -629,10 +623,11 @@ impl Engine {
             begin_attempt_inits();
             let attempt = self.exec_vectorized_agg(plan, &env, meter);
             let accepted = match attempt {
-                Ok(em) if meter.guard().is_ok() => Some(em),
-                // Cancellation is best effort and reported at once, as on every path.
-                Err(e) if e.state == SqlState::QueryCanceled => {
+                Ok(em) => Some(em),
+                Err(e) if e.execution_stopped() => {
                     end_attempt_inits(false);
+                    let (attempts, fallbacks) = LANE_CEILING_ATTEMPTS.get();
+                    LANE_CEILING_ATTEMPTS.set((attempts + 1, fallbacks));
                     return Err(e);
                 }
                 // Dropped here, before the rewind, so the attempt's own releases run first.
@@ -769,9 +764,11 @@ impl Engine {
             let attempt = self.project_columnar(plan, &env, params, outer, meter);
             let declined = matches!(attempt, Ok(None));
             let accepted = match attempt {
-                Ok(Some(em)) if meter.guard().is_ok() => Some(em),
-                Err(e) if e.state == SqlState::QueryCanceled => {
+                Ok(Some(em)) => Some(em),
+                Err(e) if e.execution_stopped() => {
                     end_attempt_inits(false);
+                    let (attempts, fallbacks) = LANE_CEILING_ATTEMPTS.get();
+                    LANE_CEILING_ATTEMPTS.set((attempts + 1, fallbacks));
                     return Err(e);
                 }
                 other => {

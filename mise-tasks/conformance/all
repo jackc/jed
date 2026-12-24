@@ -128,7 +128,7 @@ Dir.mktmpdir("jed-conformance-all") do |dir|
     next if mismatches.empty?
 
     warn mismatches.first(50).join("\n")
-    failures << "query-memory peaks disagree across cores on #{mismatches.size} #{mode} record(s)"
+    failures << "query-memory peaks or interrupted-query costs disagree across cores on #{mismatches.size} #{mode} record(s)"
   end
 
   if walks.select { |walk| walk.name.start_with?("encrypted ") }.all?(&:status)
@@ -146,5 +146,5 @@ Dir.mktmpdir("jed-conformance-all") do |dir|
   walk_time = walks.sum(&:seconds)
   puts format("\n%d walks in %.1fs (%.1fs of walk time)", walks.size, elapsed, walk_time)
   abort "conformance failed:\n  #{failures.join("\n  ")}" unless failures.empty?
-  puts "query-memory peaks: all cores agree"
+  puts "query-memory peaks and interrupted-query costs: all cores agree"
 end

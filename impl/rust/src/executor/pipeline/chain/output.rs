@@ -399,7 +399,7 @@ fn window(
     let mark = meter.mark();
     match attempt(cols, n, plan, work, env, meter) {
         Ok(Some(window)) => Ok(Some(window)),
-        Err(e) if e.state == SqlState::QueryCanceled => Err(e),
+        Err(e) if e.execution_stopped() => Err(e),
         _ => {
             meter.rewind(mark);
             Ok(None)
@@ -521,9 +521,6 @@ fn attempt(
         cost += COSTS.sort_key * size;
         copies += count as i64 * MEMORY_VALUE + size;
     }
-    if meter.pending_trips(cost) {
-        return Ok(None);
-    }
     if bounded_sort {
         // Move from survivors + decorated rows to sorter + sorted output.
         let sorted = bytes + copies;
@@ -535,6 +532,9 @@ fn attempt(
         charge.release(sorted);
     }
     meter.charge(cost);
+    if count > 0 && !plan.order.is_empty() {
+        meter.guard()?;
+    }
     if plan.having.is_some() && count < n {
         for col in cols.iter_mut() {
             col.compact(&kept);

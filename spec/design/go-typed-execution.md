@@ -3,7 +3,11 @@
 This is an internal execution plan under [layout classes §7](layout-classes.md#7-column-kernels-and-simd).
 It changes no SQL behavior, physical plan, cost, memory threshold, format or public API.
 The common [cost](cost.md), [memory](memory.md) and [streaming](streaming.md)
-contracts apply even when another core uses rows.
+contracts apply even when another core uses rows. The current [checkpoint
+rules](cost.md#61-the-columnar-lanes-under-a-ceiling) supersede earlier experiments
+that disabled optimizations or repeated work to preserve exact abort charges.
+A failed cost guard is terminal. Local fallback before committing a speculative
+batch remains available for semantic traps, unsupported layouts and spill.
 
 ## What held up
 
@@ -4062,9 +4066,8 @@ accumulator. COUNT can read AVG's count without
 owing any coefficient work. Keep argument, accumulation and logical
 group size charges for every occurrence, including hidden aggregates.
 
-A guard can trip earlier inside the attempt when several logical
-charges are combined. Discard and replay from the meter checkpoint
-to determine the exact error, spend and winning ceiling. Restore
+Combined charges can exhaust the budget in one step. Stop at the
+checkpoint without reconstructing the individual additions. Restore
 independent states on a transition to ordinary rows or spill within
 the attempt. Pending counts need no value comparisons. See also
 [metered extrema](#packed-extrema-under-cost-ceilings). Keep the
@@ -4135,8 +4138,8 @@ fold, compare every selected non-NULL candidate after the first
 against the current winner. Count the shorter length in code points
 and include all logical copies of the comparison, even on ties.
 If that charge reaches the remaining budget, stop before the byte
-comparison and discard the attempt. Ordinary execution determines
-the error, the winning limit and the exact spend.
+comparison, settle the remaining debit and report the winning limit.
+Do not publish the tentative winners.
 
 Probing may update scratch positions only. Commit the comparison
 charge once with the winners after group admission. If a reservation
@@ -4348,7 +4351,7 @@ the table or output would spill, or a reservation would fail. The
 ordinary executor then determines the exact spill or error prefix.
 
 The optimization applies to eligible single-input aggregate readers.
-Cost ceilings use the sealed input replay described below. Filters
+Cost exhaustion ends the attempt and the statement. Filters
 that could observe the account during a speculative pass retain ordinary
 admission. DISTINCT, windows and joins keep their existing eligibility
 rules. No shared charge, spill or ordering rule changes.
@@ -4612,13 +4615,11 @@ the attempt. Keep the [cost contract](cost.md#61-the-columnar-lanes-under-a-ceil
 for statement and lifetime ceilings, including when a query memory
 account is active. Check the meter at least once per input batch.
 
-A predicate batch that could reach a ceiling runs in row order. A fold
-uses private accumulators. If a ceiling, expression error or admission
-failure interrupts it, discard the tentative state, restore the meter
-and fold the filtered input in order. HAVING and ordering can similarly
-resume from the finalized groups before the first output row. Never
-replay cancellation, host effects or a published result. Preserve the
-existing spill owners, peak charges and lazy projection boundaries.
+Debit a completed predicate or fold batch directly. Propagate a cost failure.
+If an expression trap or admission failure requires ordered execution, discard the
+tentative state and restore the meter. HAVING and ordering can similarly resume
+from finalized groups before the first output row. Never replay cancellation, host
+effects or published results. Preserve spill ownership and lazy projection.
 
 The next section covers DISTINCT and window readers. Expressions that cannot be safely replayed keep the ordinary reader.
 [Inline pipelines](#inline-pipelines-with-both-limits) check each batch
@@ -4840,9 +4841,9 @@ changing their observable order.
 Take the smaller remaining cost budget. Subtract the scan, each link's
 actual filter and projection charges, and the consumer's key, hash and fold
 work before advancing any input window. Stage text winners and exact running
-totals privately, checking decimal work before each addition. A batch that
-would reach either ceiling, trap or cross a memory or spill boundary resumes
-ordered pulls at its first row. Only committed groups and totals survive.
+totals privately, checking decimal work before each addition. An exhausted
+checkpoint ends execution. A trap or memory or spill boundary can require
+ordered pulls from the first row of a speculative batch. Only committed groups and totals survive.
 Completed groups can replay HAVING and ordering from the finalized output.
 For each run of up to 256 cancellation steps the meter can advance the
 sampling counter once and poll if the run includes the sampling point.
@@ -5105,7 +5106,7 @@ largest phase reached so far, including the key spool and output overlap
 on a bounded host. For an inline fold reserve only the group state during
 accumulation. Keep speculation to pure fixed-cost expressions, check
 headroom in bounded batches and restore the attempted fold before ordinary
-execution on a trap, representation miss, ceiling or spill. Never rebuild
+execution on a trap, representation miss or spill. Stop on a cost error. Never rebuild
 the materialized producer. EXPLAIN ANALYZE keeps its existing attribution.
 
 ### Text in Rust and TypeScript inline chains
@@ -5227,7 +5228,7 @@ Use the [columnar attempt rules](cost.md#61-the-columnar-lanes-under-a-ceiling) 
 [resident group accounting](memory.md#661-the-bounded-group-table).
 Count page, point-fetch, large-value and row work for the actual scan.
 Check pending costs at bounded batch boundaries. A declined width,
-arithmetic trap, cost ceiling or group admission must leave the ordinary
+arithmetic trap or group admission failure must leave the ordinary
 fold able to run from the start, with the original meter and spill
 thresholds. Cancellation propagates. Only a completed fold hands its
 groups to the resident window. An in-memory scan also accounts for
@@ -5409,7 +5410,7 @@ as for addition, including the shift for a zero coefficient.
 Keep charges for every arithmetic occurrence even when both sides share
 a product. A skipped predicate or projection does no work.
 
-Use the existing replay boundary on a width miss or possible cost
+Use the existing replay boundary on a width miss. Stop on a cost
 crossing. In particular, a cursor resumes at its first uncommitted input
 and retains all previously returned rows. Unsupported expressions use
 ordinary evaluation with the same cost and memory limits.

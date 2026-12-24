@@ -8,13 +8,20 @@
 > The separate, unmetered plan-time consumer of these units is specified in
 > [estimator.md](estimator.md); it owns no private cost weights.
 
-A first-class use case is **safely evaluating untrusted, user-supplied queries**
-(CLAUDE.md §13). That requires the engine to **deterministically meter the cost of
-executing a query** and to **abort when a caller-supplied ceiling is reached**. Both halves
-have landed: the metering **seam** — the cost counter threaded through the executor,
-expression evaluator, and storage reads — and the **ceiling + deterministic abort** built on
-it (§6). A caller sets `max_cost` on the handle (spec/design/api.md §8); the instant a
-statement's accrued cost reaches it, execution aborts with `54P01` (`cost_limit_exceeded`).
+Cost protects hosts from runaway queries, whether accidental or hostile. **Design and measure
+the fast path with statement and session limits enabled.** Cost units approximate work. They
+do not measure elapsed time or provide exact billing. Finishing a small, bounded chunk before
+detecting exhaustion is fine. A delay that grows in proportion to a large budget is not.
+For example, noticing a 100,000-unit ceiling after a batch worth 102,000 units in total
+can be appropriate. Allowing a fixed percentage extra on a ten-minute workload could waste
+minutes. Neither number sets a time guarantee or a universal batch size.
+
+The guarantee is deterministic protection. Given the same inputs and settings, every core
+must agree on results, errors, visible charges and session balances. The unit weights,
+batch boundaries and accounting conventions are replaceable pins. Change them together
+when they obstruct efficient execution. Never disable a fast path, duplicate a scan or
+replay a query merely to reproduce a historical abort point. See §6 for the current rules.
+
 A **second**, independent untrusted-query gate guards the *native call stack* rather than
 accrued cost: a fixed maximum expression/query **nesting depth**, checked in the parser,
 aborting with `54001` (`statement_too_complex`) before deeply-nested input can overflow the
@@ -23,7 +30,7 @@ stack — a hazard the cost ceiling structurally cannot catch (it strikes before
 
 ## 1. Why cost is a shared contract, not an implementation detail
 
-> **Tiers** ([spec-tiers.md](spec-tiers.md)). This section and §6–§7g are decisions: that cost is
+> **Tiers** ([spec-tiers.md](spec-tiers.md)). The decisions in this section and §6–§7g are that cost is
 > metered, deterministic, identical across cores, and enforced by the ceiling. The accrual rules of
 > §3 and the unit weights are compatibility pins: change them whenever a better accounting exists,
 > in every core at once. Paragraphs labelled **Decision.** or **Pin (artifact).** override that.
@@ -2396,50 +2403,41 @@ It is now built:
 - **Host session bindings.** A [key lookup](session.md#61-typed-host-session-bindings) is
   covered by the function's declared cost. A speculative call must defer first initialization
   until execution. Host code owns any additional work and storage, as for other callback inputs.
-- **Deterministic abort via `guard()`.** `charge` stays a pure accrual chokepoint (so the
-  `# cost:` accrual contract is **byte-unchanged**); a separate `Meter::guard()` does the
-  comparison and **aborts when accrued cost has reached the ceiling** (`accrued >= limit`,
-  CLAUDE.md §13 — "the instant accrued cost reaches it"). The ceiling is therefore the first
-  *disallowed* value: a query whose true cost equals the ceiling aborts, one costing
-  `ceiling − 1` completes. `guard()` is consulted at the **unbounded-work points** — once per
-  scanned row (the SELECT/JOIN materialization, the DELETE and UPDATE scans, the streaming
-  LIMIT walk), once per produced row, once per expression node (the recursive evaluator's
-  entry), once per aggregate fold row, and **immediately after each size-scaled
-  `decimal_work` (or `varlen_compare`) charge** (§3 — so the ceiling aborts *before* the
-  big-decimal limb work, or the long text/bytea byte scan, runs — not at the next node). These
-  points are **mirrored identically across
-  Rust, Go, and TS**, and accrual order is fixed (§3), so the abort is deterministic and
-  **cross-core identical**: the same `(query, db, ceiling)` aborts (or completes) in every
-  core. A subquery executes through the same path with the same `max_cost`, so a runaway
-  correlated re-scan aborts within its own execution; the outer meter additionally accrues the
-  subquery's cost (`charge(r.cost)`), so the outer scan guard sees the running total. The
-  guard is a single comparison and a **no-op when unlimited**, so it is free on the hot path
-  by default.
-  - **Surfacing differs per core, the abort point does not.** Rust returns `Result` (the
-    guard is `m.guard()?`), Go returns `error` (`if err := m.Guard(); err != nil`), TS
-    **throws** the `EngineError` (which unwinds to the API boundary like every other SQL
-    error) — each its own idiom, all aborting at the same guarded point. The abort is an
-    **ordinary engine error**, so it flows through the existing rollback-on-error paths
-    untouched: an aborted autocommit DELETE/UPDATE discards its working set and leaves the
-    table unchanged, and inside an explicit block the abort poisons the block (§transactions).
-  - **Bounded overshoot, by design.** Because `guard()` is checked at the work-loop
-    boundaries rather than inside every `charge`, accrued cost can pass the ceiling by at most
-    the work of one unit between two guards — one row's filter/projection, one expression
-    subtree, or one folded row (a membership probe guards each logical comparison).
-    The overshoot is itself deterministic and cross-core identical. Tightening `page_read`'s single up-front block
-    charge, and a single global running counter across subquery nesting, are possible later
-    refinements; neither changes the abort *decision* for a `(query, db, ceiling)`.
+- **Decision.** Bound the work between checks independently of input size and budget.
+  Check when a loop, batch or expensive operation is about to do more work.
+  Do not add a final check merely to reject a completed query. An empty scan
+  that spent its budget on the last page can return its result ([streaming.md](streaming.md) §6).
+  Write admission, rollback, resource reservation and host calls retain their own checks. Scalar loops
+  can check each row or expression. Vector kernels can combine charges across a bounded
+  batch. Charge and guard expensive size-dependent work such as decimal limb operations,
+  long comparisons and host calls before doing it. A bounded row count alone cannot bound
+  arbitrary per-row work. Keep cancellation checks and memory admission independent.
+- **Pin.** At a checkpoint, a reached or exceeded limit stops further work. For a direct nonnegative charge,
+  debit the smaller of the charge and the remaining room under every active ceiling.
+  Add that debit to both statement and session counters with saturating arithmetic.
+  Once exhausted, further direct charges before the guard debit zero. A nested execution
+  already debited the session. Its parent incorporates the nested cost only in its
+  statement counter, capped at its own ceiling, without refunding the child's work.
+  An unlimited counter still saturates at the signed 64-bit maximum.
+- At a checkpoint, include outstanding batch work when testing remaining room. If it
+  reaches a limit, settle the charge and stop. The error and session balance reflect the
+  debit, regardless of the physical work completed inside the final chunk. The smaller
+  remaining budget wins, with statement first on a tie (54P01, lifetime 54P02).
+  For example, a 100,000-unit statement limit and 150,000 remaining lifetime units leave
+  50,000 lifetime units after the over-budget batch above. A 99,999-unit statement succeeds.
+  No failed statement may publish writes. The normal statement and transaction rollback
+  rules apply, and spent session cost survives rollback.
 - **Cost-ceiling error code — `54P01` `cost_limit_exceeded`.** Authored in
   [../errors/registry.toml](../errors/registry.toml), class `54` *program_limit_exceeded* (a
   caller-imposed limit was exceeded). jed-specific — PostgreSQL has no execution-cost ceiling,
   so it is a documented divergence (CLAUDE.md §1/§13), the `P` subclass marking it as jed's,
   like the existing `22P02`/`42P18`/`25P02`.
 - **Conformance.** The `# max_cost: N` directive (mirroring `# cost:`) runs the next record
-  under a ceiling of N; an over-ceiling record is `statement error 54P01`, an under-ceiling
-  record runs normally and may assert its `# cost:`.
+  under a ceiling of N. A checkpoint abort is `statement error 54P01`. A completed
+  statement may assert its `# cost:`.
   [../conformance/suites/resource/cost_limit.test](../conformance/suites/resource/cost_limit.test)
   pins both directions cross-core, gated by the `resource.cost_limit` capability — the single-table
-  scan / point-lookup / DELETE / UPDATE / RETURNING cases plus the exact first-disallowed boundary.
+  scan / point-lookup / DELETE / UPDATE / RETURNING cases include both a checkpoint abort and a completed empty scan.
   [../conformance/suites/resource/dos_amplification.test](../conformance/suites/resource/dos_amplification.test)
   extends it to the **work-amplifying shapes** an untrusted query reaches for — a cartesian product
   (`row_produced` per emitted row, so N-way self-joins are bounded), a correlated subquery (the inner
@@ -2450,81 +2448,33 @@ It is now built:
 
 ### 6.1 The columnar lanes under a ceiling
 
-The columnar aggregate lane and the columnar projection lane ([packed-leaf.md](packed-leaf.md) §11)
-accrue most of their cost in bulk when their scan ends, so they used to run only with no `max_cost`
-and no lifetime budget, and a session that set either ran those statements on the row path —
-several times slower
-([benchmarks.md](benchmarks.md) §11). This section specifies how the lane runs under a ceiling
-without changing anything a statement can observe. It is part of the cross-core contract, because with a query-memory budget also set the lane choice
-is observable (below).
+The aggregate and projection lanes ([packed-leaf.md](packed-leaf.md) §11) accumulate
+scan and fold charges in bulk. Include pending row reads, overflow pages, decompression
+and applicable accumulator work in the checkpoint test at least every 256 input rows.
+Check the pending charges after each complete 256-row prefix, before evaluating
+a filter on the following row. An exhausted prefix takes precedence over a division
+by zero on that later row, even if an implementation that filters every row before
+folding would have reached the division first. Live charges such as filter evaluation
+already count toward the limit. Settle deferred charges once at completion or
+when the checkpoint trips. A final partial batch pays its charge even when no
+more work follows. A cost failure is terminal, including one raised inside a kernel. Release temporary state and propagate the error directly.
+Never rewind a meter or fall back to find a finer crossing.
 
-**What a ceiling makes observable.** Three things, all measured on the row path by sweeping every
-ceiling from 1 to a statement's cost + 2 over lane-shaped queries (whole-table and grouped folds,
-ordered groups, filters that raise `22012`):
+**Other typed operators.** Once a typed scan, materialized CTE reader, group or
+sort has established a batch's work and admission, debit and check it directly.
+Do not restart a successful prefix for cost accounting. A speculative kernel that
+cannot establish the work (for example, a width miss or a trapping expression)
+can decline before commit. A lazy cursor must still stop on the correct output row.
+Keep guards before expensive comparisons and host callbacks.
 
-1. *Whether the statement completes.* It completes exactly when its total cost is below the ceiling:
-   every ceiling up to and including the cost aborts, every one above completes (§6 "the first
-   disallowed value").
-2. *Which error it raises.* A data error wins only if the row path reaches it before a guard trips.
-   The row path scans, then filters, then folds, so a filter error at row 400 of 600 surfaces only
-   once the ceiling exceeds the cost of scanning all 600 rows plus filtering 399.
-3. *What an abort or error has accrued.* The error text carries the accrued cost, and a session's
-   cumulative total keeps a failed statement's partial cost (session.md §5.4). The value depends on
-   where the row path's guards sit: it overshoots the ceiling by 0–8 units in the sweeps.
-
-The eager (in-memory) and bounded-spill (file-backed) row paths agree on all three at every ceiling,
-so the row path's sequence is one canonical sequence. The lane's is not that sequence: it interleaves
-filter and fold work and settles its scan charges at the end.
-
-**The rule: attempt the lane, accept only a clean success, otherwise run the row path.** With a
-ceiling or lifetime budget set, an eligible statement's blocking part runs as follows.
-
-1. Record the meter's accrued cost, the session cumulative total, the first-ceiling-crossed mark,
-   the statement's scalar-byte allowance (§8), and the query-memory balance.
-2. Run the lane. Its charges are the ones it always made. At every batch boundary (at most 256
-   records, where it already polls for cancellation) it also compares the cost it has earned but
-   not yet charged with the budget remaining, and stops there if a ceiling would trip.
-3. **Accept** the lane's groups if it finished without error and `guard()` passes on the accrued
-   total. Emission then proceeds as it does today.
-4. **Otherwise** discard everything the lane produced, restore the five values recorded in step 1,
-   and run the row path from the start. Whatever the row path does is the statement's outcome. A
-   cancellation (`57014`) is the one exception: it is reported at once, as today.
-
-**Why this is exact.** The lane and the row path charge the same blocking total `T` for a statement
-that completes; that is the lane's existing contract, and the corpus holds both to one `# cost:`.
-Every charge is non-negative, so each value the row path's guards see is at most `T`.
-
-- If the lane is accepted, `T` is below every active ceiling, so no row-path guard would have
-  tripped; the row path would have completed with the same groups and the same accrued cost, and the
-  two then emit identically.
-- If the lane is not accepted, the row path decides. By (1) it cannot complete when `T` has reached a
-  ceiling, and it raises the same data error the lane did unless a guard trips first, so a statement
-  that succeeds is never run twice (bar a lane-only `54P05`, below).
-
-So the lane changes no rows, no cost, no error, no error text, and no cumulative total.
-
-**Work stays bounded.** The lane stops within one batch of the guard tripping, and the row path that
-follows stops at the ceiling as it does today. A statement that exceeds its ceiling therefore does at
-most the lane's work up to the ceiling, one batch, and the row path's work up to the ceiling — about
-twice today's bound, and only for statements that fail.
-
-**The trade-off: rerun on failure rather than redefine the abort.** The rerun is not a stopgap for
-cores that lack the lane; it would remain if every core had it, because what an abort reports is
-defined by the row path's order of work, which the lane does not follow. Two alternatives would
-remove it, and both change the contract:
-
-- *Define the abort by the lane's order.* Every core would then have to match the lane's charge
-  order and batch boundaries exactly, making the lane's internals part of this spec, and a statement
-  would abort differently according to whether its shape takes the lane.
-- *Make the abort coarser* — drop the accrued cost from the error text and charge a failed statement
-  exactly its ceiling — so the lane could report an abort itself once its total reaches the ceiling.
-  Which error wins, cost or data, would still need a rule the lane can evaluate.
-
-The rerun is chosen because it leaves the abort contract of §6 untouched and the lane free to change
-internally. Its price falls only on statements that fail: they do the lane's work up to the ceiling
-and then the row path's, where today they do the row path's alone. A statement that completes runs
-once, on the lane. If failing statements under a ceiling ever dominate a workload, the coarser abort
-is the alternative to revisit.
+**Semantic fallback.** An attempt can still decline a shape, run out of space for a
+speculative representation or encounter a SQL trap whose precedence depends on evaluation
+order. Only in those cases can the ordinary path be needed to determine the result.
+Cancellation propagates immediately. A retry for a semantic conflict must be safe to
+discard and restore provisional charges, scalar allowance, memory reservations, tooling
+peak and any initialized subqueries. The successful total and the final emitted row
+boundary remain the same. Physical checkpoint placement is private wherever it changes
+no observable. When a checkpoint can change which error wins, pin the order in all cores.
 
 **Eligibility: the lane's work must be safe to discard.** A discarded attempt must leave nothing
 behind, so an attempt additionally requires that the expressions the lane evaluates (its `WHERE`,
@@ -2540,7 +2490,7 @@ contain:
   An uncorrelated subquery the attempt runs is forgotten if the attempt is discarded, so the row
   path that replaces it runs it again at its own first use, with the same cost and result.
 
-Everything else the attempt touches is restored in step 4 or is unobservable (page cache, read-ahead,
+Everything else a discarded attempt touches is restored or is unobservable (page cache, read-ahead,
 scratch files).
 
 The contract applies this as an **allowlist** of resolved expression nodes, narrower than the rule
@@ -2579,13 +2529,13 @@ sees only the constant. A statement outside the
 allowlist keeps the row path wherever its lane run would be an attempt.
 
 The [streaming grouped hash join](memory.md#streaming-grouped-hash-joins)
-uses the same attempt protocol with either or both ceilings set. Only the
-input through group finalization participates. Charge probes, comparisons,
-group keys and aggregate accumulations by their logical multiplicity.
-Check the guard between partials and before handing off groups. On a ceiling
-crossing or fold error under a ceiling, discard the bounded state and replay
-the ordinary schedule to determine the exact abort. HAVING, windows, sorting
-and projection run once after acceptance.
+runs directly under either or both ceilings. Charge every driver row as it is read.
+Check each distinct partial before probing and check again before handing off groups.
+A weighted charge covers logical repetitions of a single physical probe. Even a very
+large weight requires only one probe and one update, never a loop over the weight.
+The bounded partial table does not defer the charge for reading the driver. On exhaustion
+release the table and stop. HAVING, windows, sorting and projection follow successful
+group finalization.
 
 For ANALYZE, record each scan in physical order. Each join checkpoint includes
 all scans and the builds and weighted probe work through that step, excluding
@@ -2602,8 +2552,7 @@ reserves its own. A `54P05` raised inside the attempt is a rejection like any ot
 is deliberate: a statement the lane fails `54P05` with no ceiling may complete with one, through the
 row path, which spills on a file. Treating the lane's `54P05` as final instead would make the
 outcome depend on what the lane had accrued when the reservation was rejected, and so on its
-internal charge order. For the same reason the early stop in step 2 is not contract: whether an
-attempt is accepted depends only on its total and its reservations, never on where it gave up. The
+internal charge order. The
 conformance harness's per-record memory peak excludes a rejected attempt.
 
 **Expression operands: always an attempt.** An aggregate over an expression (`sum(a * b)`) takes the
@@ -2611,7 +2560,7 @@ lane only when that expression is on the allowlist ([memory.md](memory.md) §5.4
 an attempt **even with no ceiling**. The lane evaluates each survivor's operands as it filters,
 where the row path filters every row before it folds any; so when both an operand and a later row's
 filter would raise, the row path reports the filter's error and the lane would report the
-operand's. Running it as an attempt makes that unobservable: any error discards the run and the row
+operand's. Running it as an attempt makes that unobservable: a competing SQL error discards the run and the row
 path reports its own. With no ceiling the acceptance guard always passes, so a statement that
 completes still runs once. This ordering can differ from PostgreSQL.
 In [the operand corpus](../conformance/suites/query/operand_packed.test),
@@ -2642,32 +2591,17 @@ emission guards at the same point, so both stop at the same row.
 
 **Not covered.** Shapes neither lane takes still run on the row path.
 
-**Verification.** Each core's `varwidth_lanes` battery runs each statement with the attempt on and off
-(a per-thread tooling switch) and requires the same outcome — rows and cost, or error code and text —
-and the same addition to the session's cumulative cost: at **every** `max_cost` from 1 to past the
-statement's cost over a 300-row file-backed table (whole-table and grouped folds, ordered groups, a
-`LIMIT` window, no survivors, filters that raise `22012` part-way, a folded subquery); at every third
-in memory; under a lifetime budget alone and beside a `max_cost` one unit either side of it (which
-ceiling's error wins); at `work_mem` settings that hand the grouped fold over mid-scan; sampled over a
-3,000-row table; and at a fitting ceiling over a writer's uncommitted leaves. It also asserts that
-the lane was attempted, accepted, and rejected where expected, and never attempted for entropy, a
-function call, a correlated subquery, a regex, or under a query-memory budget. Removing the rewind,
-the acceptance guard, or the safe-to-discard check each fails it. The corpus's `# max_cost:` records
-now run through the attempt as well.
-
-**Measured** (Rust, 200k rows, file-backed, a ceiling that is never reached, ms): `count(*),
-sum(numeric)` 95 → 8.8; `sum(bigint)` 81 → 5.3; a 50-group `sum(numeric)` 106 → 14.3, and the same
-ordered 100 → 14.4 — each now equal to its time with no ceiling. A bare-column projection of all 200k
-rows 110 → 43; `sum(a * b), sum(a + b)` over decimals 111 → 39 with or without limits.
+**Verification.** Sweep both limits including equality, lifetime ties and the final
+partial batch. Check successful costs, SQLSTATEs, session debits and the absence of
+fallback on exhaustion. Exercise spill, grouped joins, predicates and expression traps.
 
 ### 6.2 What a failed statement has accrued
 
 A session's cumulative cost keeps a failed statement's partial cost (session.md §5.4), so what a
-statement has accrued when it raises is observable, with or without a ceiling. It is **the row
-path's accrual at that error**, whichever lane ran:
+statement has accrued when it raises is observable, with or without a ceiling. Cost exhaustion follows §6 even if a vector batch ends past the limit.
 
-- Under a ceiling, and for any lane run with an expression operand, the lane is an attempt (§6.1): an
-  error discards it and the row path raises its own, with its own accrual.
+- For other errors that need semantic fallback (§6.1), the ordinary path determines
+  the error and its accrual.
 - Otherwise a columnar lane that stops on a **filter error** settles to what the row path has accrued
   when it raises the same error. The row path scans its whole bound, then filters, then folds, so at a
   filter error it owes the whole scan block (`page_read` and `value_decompress` for the bound), one

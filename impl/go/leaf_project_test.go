@@ -148,7 +148,6 @@ func TestLeafProjectBudgets(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT note, k, v, note FROM r WHERE k >= 90",
 		"SELECT id, s, v, s FROM r WHERE (s LIKE '東%' OR k IS NULL) AND v > 0",
-		"SELECT s FROM r WHERE k < 0",
 		"SELECT note, id, s FROM r WHERE id >= 31 AND id < 1211 AND NOT (s < '東京' AND k = 9)",
 		"SELECT k, note FROM r WHERE k = 0 OR 100 / k > 1",
 	} {
@@ -156,6 +155,20 @@ func TestLeafProjectBudgets(t *testing.T) {
 		laneSweepMaxCost(t, s, sql, 499)
 		laneCheckUnderBudgets(t, s, sql)
 	}
+	// A completed empty gather has no projection left to guard. An
+	// earlier checkpoint still stops a scan with a small budget.
+	const empty = "SELECT s FROM r WHERE k < 0"
+	laneCheck(t, s, empty)
+	laneCheckUnderBudgets(t, s, empty)
+	s.setMaxCostRaw(laneRowPathSpend(s, empty) - 1)
+	if out, err := queryOutcome(s, empty, nil); err != nil || len(out.Rows) != 0 {
+		t.Fatalf("empty gather: %v, %v", out.Rows, err)
+	}
+	s.setMaxCostRaw(100)
+	if _, err := queryOutcome(s, empty, nil); !executionStopped(err) {
+		t.Fatalf("expected cost exhaustion, got %v", err)
+	}
+	s.setMaxCostRaw(0)
 	laneSweepLifetime(t, s, "SELECT id, note, v FROM r WHERE k >= 10 AND (s <> '東京' OR k > 90)", 911)
 }
 

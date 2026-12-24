@@ -146,13 +146,6 @@ func (p *groupFold) bindLive(groups []laneGroup) {
 			}
 		}
 	}
-	// The second finalizer reads the shared total in its original
-	// position. Identical calls borrow the finished result instead.
-	for j, slot := range p.reuse {
-		if slot.fold != 0 && slot.result == 0 {
-			d.liveResults[j] = d.liveResults[slot.fold-1]
-		}
-	}
 	p.extrema = p.extrema.compact(p.reuse)
 	if t := p.extrema; t != nil {
 		for k := range t.ops {
@@ -183,6 +176,13 @@ func (p *groupFold) bindLive(groups []laneGroup) {
 					}
 				}
 			}
+		}
+	}
+	// The second finalizer reads the shared total in its original
+	// position. Identical calls borrow the finished result instead.
+	for j, slot := range p.reuse {
+		if slot.fold != 0 && slot.result == 0 {
+			d.liveResults[j] = d.liveResults[slot.fold-1]
 		}
 	}
 }

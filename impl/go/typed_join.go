@@ -76,7 +76,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 		return nil
 	}
 	single := (directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, env, m)) &&
-		db.explainActual == nil && !db.laneTools().relationsOff && m.canBatchCosts()
+		db.explainActual == nil && !db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)
 	if !single && !db.typedJoinEligible(p, m) {
 		return nil
 	}

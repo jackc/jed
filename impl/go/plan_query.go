@@ -497,7 +497,7 @@ func (db *engine) guardWithCost(total int64) error {
 	maxCost := db.session.maxCost
 	if maxCost > 0 && total >= maxCost {
 		return newError(CostLimitExceeded, fmt.Sprintf(
-			"query exceeded the cost limit of %d (accrued %d)", maxCost, total,
+			"query exceeded the cost limit of %d (accrued %d)", maxCost, maxCost,
 		))
 	}
 	return nil

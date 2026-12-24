@@ -10,12 +10,9 @@
 # reservations. Results, errors, and costs must be unchanged. Both storage modes, since the eager
 # and bounded-spill lanes account differently.
 #
-# Each core also writes every record's PEAK balance (JED_CONFORMANCE_QUERY_MEMORY_PEAKS) — the
-# minimal budget under which that record passes — and the task fails unless the three cores agree
-# on every record's peak in each mode: the whole corpus becomes the cross-core check of the
-# reserve/release sites, not only the records that pin a threshold (memory.md §9). Each line also
-# carries main's committed storage bytes after the record, so the same comparison checks that the
-# cores allocate and compact pages identically — the basis of the 54P06 limit (memory.md §8.4).
+# Compare peak balances across cores in each mode. For a cost abort compare the session
+# debit instead, since the scratch peak of an interrupted batch can vary (memory.md §9).
+# Also compare committed storage to check page allocation and compaction (memory.md §8.4).
 
 require "tmpdir"
 require_relative "../../scripts/lib/tasks"
@@ -37,7 +34,7 @@ Dir.mktmpdir("jed-query-memory-peaks") do |dir|
   end
   unless mismatches.empty?
     warn mismatches.first(50).join("\n")
-    abort "query-memory peaks disagree across cores on #{mismatches.size} record(s)"
+    abort "query-memory peaks or interrupted-query costs disagree across cores on #{mismatches.size} record(s)"
   end
-  puts "query-memory peaks: all cores agree"
+  puts "query-memory peaks and interrupted-query costs: all cores agree"
 end

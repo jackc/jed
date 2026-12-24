@@ -1099,9 +1099,11 @@ A first-class use case is **safely evaluating untrusted, user-supplied queries**
 
 - `limit <= 0` (the **default**, `0`) ⇒ **unlimited** (the metered cost is still reported on
   `Rows`, nothing aborts).
-- `limit > 0` ⇒ the instant a statement's accrued cost **reaches** `limit`, execution aborts
-  with **`54P01`** (`cost_limit_exceeded`). The ceiling is the first *disallowed* value: a query
-  whose true cost equals `limit` aborts, one costing `limit − 1` completes.
+- `limit > 0` ⇒ at the first bounded checkpoint where cost **reaches** or passes `limit`, execution aborts
+  with **`54P01`** (`cost_limit_exceeded`). A checkpoint stops further work.
+  A completed query with no checkpoint left, such as an empty scan, can succeed.
+  The final batch may finish past that threshold. Direct charges stop at the first
+  exhausted budget ([cost.md §6](cost.md)). Cost units approximate work, without a timing guarantee.
 
 The abort is **deterministic and cross-core identical** — the same `(query, db, max_cost)`
 aborts (or completes) in Rust, Go, and TS alike (cost.md §6) — and it is an **ordinary engine

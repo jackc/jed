@@ -90,7 +90,7 @@ export class SessionState {
   // status (session.md §2.2) is derived from this.
   tx: ActiveTx | null;
   // The execution-cost ceiling (CLAUDE.md §13; api.md §8), or 0n for unlimited. Bounds every statement
-  // run on this session: its Meter aborts 54P01 the instant accrued cost reaches it.
+  // run on this session: its Meter aborts 54P01 at a checkpoint if accrued cost reaches it.
   maxCost: bigint;
   // Recursive generated referential-action statement depth (constraints.md §6.6).
   fkActionDepth: number;
@@ -99,7 +99,7 @@ export class SessionState {
   // statement Meter, which live-charges into it — so partial cost of an aborted statement counts and
   // the cumulative survives the swap (TS swaps the session object by reference). SESSION state, not
   // snapshot state: the cumulative does NOT roll back with a transaction. The budget is 0n ⇒ unlimited
-  // (track-only); a statement aborts 54P02 the instant lifetime.total reaches lifetime.limit.
+  // (track-only); a statement aborts 54P02 at a checkpoint with no lifetime budget left.
   lifetime: LifetimeBudget;
   // The maximum input SQL length in bytes (CLAUDE.md §13; cost.md §7); 0 = unlimited; default
   // DEFAULT_MAX_SQL_LENGTH. Over-limit input is rejected 54000 at parse, before lexing.
@@ -342,7 +342,7 @@ export class SessionState {
     this.maxCost = limit;
   }
   // setLifetimeMaxCost sets the per-session cumulative cost budget (spec/design/session.md §5.4);
-  // <= 0n ⇒ unlimited. A statement aborts 54P02 the instant the session's cumulative cost reaches it,
+  // <= 0n ⇒ unlimited. A statement aborts 54P02 at a checkpoint if the session's cumulative cost reaches it,
   // and once spent every further statement is rejected 54P02 at admission.
   setLifetimeMaxCost(limit: bigint): void {
     this.lifetime.limit = limit;

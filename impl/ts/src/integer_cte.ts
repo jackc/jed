@@ -155,6 +155,7 @@ export function* integerBlocksSteps(
   let declined = false;
   try {
     yield* cursor.foldPrefixSteps(width, (node, first, end) => {
+      meter.guard();
       inputs.reset(first);
       declined = true;
       let count = 0;
@@ -208,7 +209,7 @@ export function* integerBlocksSteps(
       // An eager scan owns every input, then only survivors overlap the result.
       inputBytes += eager * scanned;
       const peak = Math.max(inputBytes, (rowBytes + gatherBytes + eager) * (data.length + count));
-      if (meter.pendingTrips(total) || !meter.query.tryReserve(peak - held)) return false;
+      if (!meter.query.tryReserve(peak - held)) return false;
       held = peak;
       if (count > 0) {
         const block: Float64Array[] = [];
@@ -267,12 +268,13 @@ export function* foldIntegerBlocksSteps(
   const bytes = data.length * data.rowBytes;
   if (bounded && (bytes > budget || entry > budget)) return false;
   const scan = COSTS.cteScanRow * BigInt(data.length);
-  if (meter.pendingTrips(scan) || !meter.query.tryReserve(bytes)) return false;
+  if (!meter.query.tryReserve(bytes)) return false;
   meter.charge(scan);
   const fold = COSTS.aggregateAccumulate * BigInt(accs.length);
   const selection = new Uint16Array(INTEGER_BATCH);
   let kept = 0;
   for (const block of data.blocks) {
+    meter.guard();
     const n = block[0]!.length;
     if (shouldCooperate(n)) yield COOPERATE;
     let count = 0;
@@ -280,7 +282,6 @@ export function* foldIntegerBlocksSteps(
       if (!test || test.test(block[test.lhs.index]![i]!)) selection[count++] = i;
     }
     const pending = (test?.cost ?? 0n) * BigInt(n) + fold * BigInt(count);
-    if (meter.pendingTrips(pending)) return false;
     meter.charge(pending);
     kept += count;
     for (let j = 0; j < accs.length; j++) {

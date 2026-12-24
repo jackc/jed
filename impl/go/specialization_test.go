@@ -47,7 +47,7 @@ func TestSpecializationBudgetPrefixes(t *testing.T) {
 						row := storedRow{a, b}
 						v1, err1 := e.eval(row, &evalEnv{}, m1)
 						v2, err2 := k.eval(row, &evalEnv{}, m2)
-						if !reflect.DeepEqual(v1, v2) || !reflect.DeepEqual(err1, err2) || m1.Accrued != m2.Accrued || life1 != life2 || m1.ceilingHit != m2.ceilingHit {
+						if !reflect.DeepEqual(v1, v2) || !reflect.DeepEqual(err1, err2) || m1.Accrued != m2.Accrued || life1 != life2 || !reflect.DeepEqual(m1.Guard(), m2.Guard()) {
 							t.Fatalf("kind=%v op=%v row=%v limits=%d/%d: ordinary %v %v %d; kernel %v %v %d", e.kind, e.op, row, limit, lifeLimit, v1, err1, m1.Accrued, v2, err2, m2.Accrued)
 						}
 					}

@@ -3011,16 +3011,12 @@ impl Engine {
             let mut visit = |node: &crate::pmap::Node, i: usize| -> Result<()> {
                 if visited & 255 == 0 {
                     meter.checkpoint()?;
-                    // Under a ceiling this gather is an attempt (cost.md §6.1): stop within a batch of
-                    // the cost it has earned but not yet charged reaching the ceiling.
                     let pending = COSTS.storage_row_read * visited as i64
                         + COSTS.page_read * units.pages as i64
                         + COSTS.value_decompress * units.decompress as i64;
                     if meter.pending_trips(pending) {
-                        return Err(EngineError::new(
-                            SqlState::CostLimitExceeded,
-                            "the columnar gather reached the cost limit",
-                        ));
+                        meter.charge(pending);
+                        meter.guard()?;
                     }
                 }
                 visited += 1;
@@ -3523,18 +3519,13 @@ impl Engine {
             let mut visit = |node: &crate::pmap::Node, i: usize| -> Result<()> {
                 if visited & 255 == 0 {
                     meter.checkpoint()?;
-                    // Under a ceiling this fold is an attempt (cost.md §6.1): once the cost it has
-                    // earned but not yet charged would trip, the statement cannot complete, so stop
-                    // within this batch. The caller discards the attempt and its error.
                     let pending = COSTS.storage_row_read * visited as i64
                         + COSTS.page_read * units.pages as i64
                         + COSTS.value_decompress * units.decompress as i64
                         + COSTS.aggregate_accumulate * nsurv as i64 * plan.agg_specs.len() as i64;
                     if meter.pending_trips(pending) {
-                        return Err(EngineError::new(
-                            SqlState::CostLimitExceeded,
-                            "the columnar fold reached the cost limit",
-                        ));
+                        meter.charge(pending);
+                        meter.guard()?;
                     }
                 }
                 visited += 1;

@@ -1639,7 +1639,7 @@ export type SessionOptions = {
   maxQueryMemoryBytes?: bigint;
   maxCost?: bigint;
   // The per-session cumulative cost budget (spec/design/session.md §5.4); absent ⇒ unlimited (the
-  // default). Bounds the whole session: the instant the session's running total reaches it, the
+  // default). Bounds the whole session: when a checkpoint finds the session's running total at the limit, the
   // in-flight statement aborts 54P02 (and once spent, every further statement is rejected at
   // admission). Sibling to maxCost, which bounds one statement.
   lifetimeMaxCost?: bigint;

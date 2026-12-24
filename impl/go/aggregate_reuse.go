@@ -14,11 +14,6 @@ func sharedAggregates(specs []aggSpec, roots []*typedExpr, m *costMeter, grouped
 	if len(specs) < 2 || len(specs) > maxTypedSlots || m.cancel != nil || m.queryMemoryActive() {
 		return nil
 	}
-	// Only packed scans can discard a reordered fold and replay from
-	// the meter checkpoint when a statement or lifetime ceiling trips.
-	if roots != nil && !m.canBatchCosts() {
-		return nil
-	}
 	var reuse aggregateReuse
 	var inputs [maxTypedSlots]int
 	for i := range specs {

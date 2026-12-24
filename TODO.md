@@ -257,6 +257,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ host scratch storage for OPFS/WASI (see *OPFS disk-spill*).
   - [ ] _follow-on:_ page the interior skeleton and bound the workspace of GiST bulk builds
     ([memory.md §8](spec/design/memory.md)).
+- [x] **Bounded cost checks with limits enabled.** Stop grouped joins and columnar scans
+  directly at exhaustion across all three cores. → [cost.md §6](spec/design/cost.md)
 - [x] **Per-row key metering.** → [cost.md §3](spec/design/cost.md)
   - [ ] _follow-on:_ price the key units in the estimator from analyzed widths ([estimator.md §2](spec/design/estimator.md)).
 - [x] **Point-lookup, cold-read and INSERT performance.** → [benchmarks.md](spec/design/benchmarks.md), [pager.md](spec/design/pager.md)

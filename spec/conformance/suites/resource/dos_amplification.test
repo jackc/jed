@@ -5,10 +5,8 @@
 # relation is re-scanned per outer row), and a BIG-DECIMAL operation (one multiply can be ~10^9 limb
 # operations). Each is bounded by the SAME deterministic, cross-core-identical `max_cost` abort (54P01).
 #
-# The pattern, per shape: pin the TRUE cost with `# cost:` (no ceiling) so the abort points are measured
-# against a known number; then show a ceiling at or below it aborts (54P01) while one above it completes
-# — the ceiling is the first DISALLOWED value (accrued *reaching* it aborts), exactly as in
-# cost_limit.test. The runaway-SRF vector (generate_series over a giant range) is pinned in
+# Measure each shape without a ceiling, then exercise checkpoints that stop further work
+# and budgets sufficient to finish. The runaway-SRF vector is pinned in
 # query/generate_series.test; this suite covers the join / correlation / decimal vectors.
 #
 # jed-SPECIFIC (PostgreSQL has no execution-cost ceiling — a documented divergence, CLAUDE.md §1/§13),
@@ -44,7 +42,7 @@ SELECT a.v FROM s a CROSS JOIN s b CROSS JOIN s c
 statement error 54P01
 SELECT a.v FROM s a CROSS JOIN s b CROSS JOIN s c
 
-# Boundary: a ceiling EQUAL to the true cost (17) aborts (first disallowed value)...
+# Boundary: a ceiling EQUAL to the true cost (17) stops at a checkpoint...
 # max_cost: 17
 statement error 54P01
 SELECT a.v FROM s a CROSS JOIN s b CROSS JOIN s c

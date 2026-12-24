@@ -3152,6 +3152,14 @@ def gen_hash_join(seed)
     q(out, "I", "SELECT count(*) FROM probes a JOIN builds b ON a.k=#{key} AND a.id>b.id", [matches.to_s])
   end
 
+  # Compare metered grouped probes with a count computed directly from
+  # the nullable driver keys. Every non-NULL key references a build row.
+  counts_by_key = (1...modulus).flat_map { |k| [k.to_s, ((601 - k) / modulus + 1).to_s] }
+  ["probes a JOIN builds b ON b.id=a.k", "probes a WHERE a.k IS NOT NULL"].each do |input|
+    out << "# max_cost: 10000000"
+    q(out, "II", "SELECT a.k,count(*) FROM #{input} GROUP BY a.k ORDER BY a.k", counts_by_key)
+  end
+
   # Compare a window crossing duplicate buckets against a nested loop.
   # The descending build id and ascending probe id give a total order.
   window = 589.downto(1).flat_map do |j|

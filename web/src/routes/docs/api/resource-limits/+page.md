@@ -9,24 +9,27 @@
 
 # Resource limits
 
-jed meters the **execution cost** of every query deterministically — the same query against the same
-database always costs the same, on every core. Cost ceilings bound metered work; a separate
-scalar allocation budget rejects large repeat/padding results and decimal scratch allocations
-before construction; an opt-in query-memory budget bounds retained rows, operator state, and
-pending writes; and an opt-in storage limit bounds committed in-memory pages or live file pages. These are
-independent limits, with the coverage described below.
+Use cost limits to stop runaway queries and to protect a session from a flood of
+small requests. Cost units approximate execution work. The same inputs and settings give
+the same cost and outcome in every core. Elapsed time depends on the machine and workload.
+Separate limits cover scalar allocations, query memory and storage.
 
 ## Two ceilings
 
-- **`max_cost` — per statement (`54P01`).** A ceiling on a **single** statement: the instant a
-  query's accrued cost reaches it, execution aborts with `54P01`. This stops one runaway query — a
-  cross join, a giant `generate_series`, an expensive expression over a huge input.
-- **`lifetime_max_cost` — per session (`54P02`).** A budget on the **whole session's cumulative**
-  cost. The session holds a running total into which every statement accrues; the instant that total
-  reaches the budget, the in-flight statement aborts with `54P02`. This stops a *flood* of cheap
-  statements that each slip under `max_cost` but together burn unbounded CPU.
+- **`max_cost` per statement** stops a single query with `54P01` when it reaches its limit.
+- **`lifetime_max_cost` per session** stops the running statement with `54P02` when the
+  session exhausts its cumulative budget.
 
-Both default to `0` (unlimited). A statement aborts at whichever ceiling it reaches first.
+Both default to `0` (unlimited). The smaller remaining budget wins. A tie goes to the
+statement. The engine checks before
+continuing work. An empty scan can finish on its last page without needing another
+check. Its result is returned and its cost still counts toward the session budget.
+
+jed checks at bounded intervals so it can process rows in batches with limits enabled.
+For example, if a batch takes a query from 99,000 to 102,000 units with a 100,000-unit
+statement limit, jed stops at the checkpoint and charges 100,000 units in total.
+The extra work within the final batch does not increase the debit. Use cancellation
+when you also need a wall-clock deadline.
 
 In Go, every size and count limit follows one rule instead: a positive value is the limit, `0`
 selects the documented default, `jed.Unlimited` removes the limit, and any other negative value

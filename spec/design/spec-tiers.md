@@ -55,7 +55,7 @@ observables. The spec should allow every one of them.
 
 A pin fixes an observable and stops there. The observables are:
 - statement results, column types, errors and their SQLSTATEs;
-- the actual cost (`# cost:`), cost-ceiling abort points and the accrued cost they report;
+- the actual cost (`# cost:`), cost-limit decisions and reported debits. Checkpoint granularity and charge order are replaceable pins ([cost.md §6](cost.md));
 - estimates, the selected plan and every byte of `EXPLAIN` output, with or without `ANALYZE`;
 - query-memory (`54P05`) and storage (`54P06`) abort points, and the balances reported to the host;
 - the bytes of a file and its key encodings;

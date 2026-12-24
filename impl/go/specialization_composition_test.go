@@ -60,7 +60,7 @@ func TestSpecializationCompositionPrefixes(t *testing.T) {
 									v1, err1 = e.eval(row, env, m1)
 									v2, err2 = k.eval(row, env, m2)
 								}
-								if !reflect.DeepEqual(v1, v2) || !reflect.DeepEqual(err1, err2) || m1.Accrued != m2.Accrued || life1 != life2 || m1.ceilingHit != m2.ceilingHit {
+								if !reflect.DeepEqual(v1, v2) || !reflect.DeepEqual(err1, err2) || m1.Accrued != m2.Accrued || life1 != life2 || !reflect.DeepEqual(m1.Guard(), m2.Guard()) {
 									t.Fatalf("kind=%v filter=%v row=%v limit=%d/%d: %v/%v %v/%v costs=%d/%d", e.kind, filter, row, limit, lifeLimit, v1, v2, err1, err2, m1.Accrued, m2.Accrued)
 								}
 							}

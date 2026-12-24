@@ -1,5 +1,5 @@
 # Shared arithmetic operands, NULLs, overflow and grouping across batches.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.having, query.comparison_order, query.logical_connectives, query.is_null, query.set_returning, types.i16, types.i32, types.i64, types.text, types.f32, types.f64, types.decimal, cast.operator, cast.string_literal, expr.arithmetic, expr.case, expr.coalesce, func.casing, null.three_valued, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.having, query.comparison_order, query.logical_connectives, query.is_null, query.set_returning, types.i16, types.i32, types.i64, types.text, types.f32, types.f64, types.decimal, cast.operator, cast.string_literal, expr.arithmetic, expr.case, expr.coalesce, func.casing, null.three_valued, resource.cost_metering, resource.cost_limit
 
 statement ok
 CREATE TABLE line (id i32 PRIMARY KEY, price i32, qty i32, k i16, b i64, x f32, y f64)
@@ -91,6 +91,17 @@ CREATE TABLE items (id i32 PRIMARY KEY, p i32, q i32, label text, k i32)
 
 statement ok
 INSERT INTO items SELECT g,CASE WHEN g%17=0 THEN NULL ELSE g%123-61 END,CASE WHEN g%13=0 THEN NULL ELSE g%31-15 END,CASE WHEN g%5=0 THEN NULL WHEN g%3=0 THEN 'North' ELSE 'NORTH' END,g%5 FROM generate_series(1,2400) AS g
+
+# The ninth 256-row checkpoint includes scan, filter and fold work.
+# It stops the query before the next row's division. A larger budget
+# reaches the SQL error. No result rows are emitted in either case.
+# max_cost: 10400
+statement error 54P01
+SELECT count(*) FROM items WHERE 1/(id-2305)=0
+
+# max_cost: 20000
+statement error 22012
+SELECT count(*) FROM items WHERE 1/(id-2305)=0
 
 query IIIIII nosort
 SELECT k,count(*),count(p*q),sum(p*q),min(p*q),max(p*q) FROM items WHERE p>0 OR q<0 GROUP BY k ORDER BY k

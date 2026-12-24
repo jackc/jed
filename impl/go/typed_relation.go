@@ -458,7 +458,7 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 // The producer finishes before the parent starts filtering. A crossing
 // can be resolved from its sealed input without repeating that work.
 func (db *engine) meteredRelationReader(p *selectPlan, env *evalEnv) bool {
-	return !db.laneTools().ceilingOff && p.rels[0].sealedInput(&env.ctes) &&
+	return !db.laneTools().ceilingOff && (p.rels[0].cte == nil && p.rels[0].derived == nil || p.rels[0].sealedInput(&env.ctes)) &&
 		discardSafe(p.filter) && !observesGroupAccount(p.filter) && residentGroupExpressions(p)
 }
 
@@ -680,9 +680,8 @@ func (r *typedReader) filterBlocks(m *costMeter, predicate *rExpr, poll bool) er
 		r.loadInputs(b, r.inputs[:r.filterInputs])
 		pb := predicateBatch{native: &r.batch, rows: b.rows}
 		found := r.filter.eval(&pb, active, n)
-		// Settle a crossing block in expression order, including the
-		// precise cost of the final reached operand.
-		if pb.failed || !m.canBatchCosts() && predicate != r.plan.having && m.pendingTrips(pb.charge+r.batch.extra) {
+		// Only an expression trap requires ordered evaluation.
+		if pb.failed {
 			r.env.exec.laneTools().typed.replayed++
 			if scratch == nil {
 				scratch = filterScratch(predicate, len(b.columns))
@@ -1106,7 +1105,7 @@ func (r *typedReader) replayFold(m *costMeter, mark meterMark, err error) error 
 	if m.canBatchCosts() {
 		return err
 	}
-	if e, ok := err.(*EngineError); ok && e.State == QueryCanceled {
+	if executionStopped(err) {
 		return err
 	}
 	m.rewind(mark)
@@ -1238,7 +1237,7 @@ func (r *typedReader) filterSpool(dst *rowSpool, m *costMeter) error {
 		if dst.keepTyped(r) {
 			return nil
 		}
-	} else if e, ok := err.(*EngineError); ok && e.State == QueryCanceled {
+	} else if executionStopped(err) {
 		return err
 	}
 	r.count, r.retained, r.selected = count, size, nil

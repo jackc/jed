@@ -425,6 +425,15 @@ type blockingMemoryOutcome struct {
 	files      *joinTestSpill
 }
 
+// Scratch peaks can differ when execution stops within a batch. Keep
+// checking the actual bound, budget debit, result and spill cleanup.
+func (got blockingMemoryOutcome) matches(want blockingMemoryOutcome, memory int64) bool {
+	if strings.HasPrefix(got.out, "54P01") && (memory == 0 || got.peak <= memory && want.peak <= memory) {
+		return got.out == want.out && got.cost == want.cost && reflect.DeepEqual(got.files, want.files)
+	}
+	return reflect.DeepEqual(got, want)
+}
+
 func blockingMemoryRun(t *testing.T, s *Session, disk bool) func(string, bool, int64, int64) blockingMemoryOutcome {
 	tools := s.engine.session.lane
 	return func(sql string, off bool, mem, limit int64) blockingMemoryOutcome {
@@ -475,7 +484,7 @@ func TestLeafTypedGroupMemory(t *testing.T) {
 			for _, limits := range [][2]int64{{high, 0}, {base.peak, 0}, {base.peak - 1, 0}, {high, base.cost + 1}, {base.peak, base.cost - 2}} {
 				want := run(sql, true, limits[0], limits[1])
 				got := run(sql, false, limits[0], limits[1])
-				if !reflect.DeepEqual(got, want) {
+				if !got.matches(want, limits[0]) {
 					t.Fatalf("%s %s limits %v: got %.80s cost %d peak %d spills %v, want %.80s cost %d peak %d spills %v", file, sql, limits, got.out, got.cost, got.peak, got.files, want.out, want.cost, want.peak, want.files)
 				}
 				if limits[1] == 0 && limits[0] >= base.peak && strings.HasPrefix(base.out, "cost ") && tools.typed.groupResults != 1 {

@@ -557,23 +557,18 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	if lane && !exprOps && meter.canBatchCosts() {
 		return db.execVectorizedAgg(plan, outer, params, ctes, rng, meter)
 	}
-	// Under a cost ceiling or lifetime budget (cost.md §6.1) the lane is an attempt: its result stands
-	// only if it finished cleanly with every ceiling still unreached, which is exactly when the row
-	// path would have completed with the same rows and cost. Anything else — an error, a tripped guard
-	// — is discarded and the general branch below runs from the start, so which error is raised, its
-	// text, and the cost it leaves accrued are the row path's. The attempt must be safe to discard.
-	// Its reservations are the lane's; a rejected attempt returns them, and the row path makes its own
-	// (memory.md §5.4).
+	// An ordinary SQL trap can require row-order evaluation. A cost
+	// failure settles the batch and ends the statement (cost.md §6.1).
 	if lane && !db.laneTools().ceilingOff && meter.Guard() == nil && laneDiscardSafe(plan) {
 		mark := meter.mark()
 		db.beginAttemptInits()
 		em, err := db.execVectorizedAgg(plan, outer, params, ctes, rng, meter)
-		// Cancellation is best effort and reported at once, as on every path.
-		if e, ok := err.(*EngineError); ok && e.State == QueryCanceled {
+		if executionStopped(err) {
 			db.endAttemptInits(false)
+			db.laneTools().attempts++
 			return emitter{}, err
 		}
-		accepted := err == nil && meter.Guard() == nil
+		accepted := err == nil
 		db.endAttemptInits(accepted)
 		db.laneTools().attempts++
 		if accepted {
@@ -615,12 +610,12 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		mark := meter.mark()
 		db.beginAttemptInits()
 		em, ok, err := db.projectColumnar(plan, env, meter, dest)
-		// Cancellation is best effort and reported at once, as on every path.
-		if e, isEngine := err.(*EngineError); isEngine && e.State == QueryCanceled {
+		if executionStopped(err) {
 			db.endAttemptInits(false)
+			db.laneTools().attempts++
 			return emitter{}, err
 		}
-		accepted := err == nil && ok && meter.Guard() == nil
+		accepted := err == nil && ok
 		db.endAttemptInits(accepted)
 		if err != nil || ok { // a declined gather (no error, not ok) is no attempt
 			db.laneTools().attempts++

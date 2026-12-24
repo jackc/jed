@@ -741,6 +741,10 @@ arg "[baseline]" help="The results directory to diff against"
 '''
 run = 'ruby scripts/bench_diff.rb ${usage_dir:+"$usage_dir"} ${usage_baseline:+"$usage_baseline"}'
 
+[tasks."bench:go-cost"]
+description = "Measure completed and interrupted scans and grouped joins with both budgets active"
+run = 'cd impl/go && go test -run "^$" -bench "^BenchmarkCostCheckpoints$" -benchmem -benchtime=100ms .'
+
 [tasks."bench:go-decimal"]
 description = "Measure exact SUM on prepared decimal operands across scales and coefficient widths"
 run = 'cd impl/go && go test -run "^$" -bench "^BenchmarkDecimalSum$" -benchmem -count=6 .'

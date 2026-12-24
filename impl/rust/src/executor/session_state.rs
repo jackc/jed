@@ -21,7 +21,7 @@ pub struct SessionOptions {
     /// Execution-cost ceiling (CLAUDE.md §13); `0` ⇒ unlimited (the default).
     pub max_cost: i64,
     /// Per-session cumulative cost budget (spec/design/session.md §5.4); `0` ⇒ unlimited (the
-    /// default). Bounds the whole session: the instant the session's running total reaches it, the
+    /// default). Bounds the whole session: when a checkpoint finds the session's running total at the limit, the
     /// in-flight statement aborts `54P02` (and once spent, every further statement is rejected at
     /// admission). Sibling to `max_cost`, which bounds one statement.
     pub lifetime_max_cost: i64,
@@ -165,11 +165,11 @@ pub struct SessionState {
     pub(crate) tx: Option<ActiveTx>,
     /// The execution-cost ceiling (CLAUDE.md §13; spec/design/api.md §8), or `0` for **unlimited**.
     /// Bounds every statement run on this session: its [`Meter`](crate::cost::Meter) is built with
-    /// this limit and aborts `54P01` the instant accrued cost reaches it.
+    /// this limit and aborts `54P01` at a checkpoint if accrued cost reaches it.
     pub(crate) max_cost: i64,
     /// The per-session cumulative cost budget (spec/design/session.md §5.4), or `0` for
-    /// **unlimited**. Bounds the whole session: the instant [`lifetime_total`](SessionState::lifetime_total)
-    /// reaches it the in-flight statement aborts `54P02`, and once spent every further statement is
+    /// **unlimited**. Bounds the whole session: once [`lifetime_total`](SessionState::lifetime_total)
+    /// reaches it the next checkpoint aborts `54P02`, and once spent every further statement is
     /// rejected `54P02` at admission. Sibling to [`max_cost`](SessionState::max_cost) (one statement).
     pub(crate) lifetime_max_cost: i64,
     /// The session's running **cumulative** execution cost (spec/design/session.md §5.4) — the gauge
@@ -494,7 +494,7 @@ impl SessionState {
         self.max_cost
     }
     /// Set the per-session cumulative cost budget (spec/design/session.md §5.4); `<= 0` ⇒ unlimited.
-    /// Bounds the whole session: a statement aborts `54P02` the instant the session's cumulative cost
+    /// Bounds the whole session: a statement aborts `54P02` at a checkpoint if the session's cumulative cost
     /// reaches `limit`, and once spent every further statement is rejected `54P02` at admission.
     pub fn set_lifetime_max_cost(&mut self, limit: i64) {
         self.lifetime_max_cost = limit;

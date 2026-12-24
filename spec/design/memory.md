@@ -316,10 +316,9 @@ EXPLAIN result construction.
 
 Every execution lane follows the same rules for the buffers it actually holds,
 and the lane choice is itself deterministic and mirrored across cores — so a
-threshold can depend on the lane (and thus on settings such as `max_cost`, which
-gates the columnar projection lane and makes the aggregate lane an attempt
-([cost.md](cost.md) §6.1), or file versus in-memory backing, which gates the
-bounded-spill lane) but never on the core.
+threshold can depend on the lane (for example, file versus in-memory backing
+gates the bounded-spill lane) but never on the core. Both cost limits work on
+the columnar lanes ([cost.md](cost.md) §6.1).
 
 - A **streaming lane** that hands each row to the host as it is produced (the pull
   scan) holds no row buffer and reserves nothing for its output. A single-table scan
@@ -438,7 +437,8 @@ contract, because it decides what a statement reserves:
 - Under a cost ceiling or lifetime budget — and, for a run that folds an expression
   operand or groups by an expression key, always — the lane is an attempt that the
   row path may replace ([cost.md](cost.md) §6.1): an accepted attempt keeps the lane's
-  reservations; a rejected one returns them all before the row path makes its own. An
+  reservations. Cost exhaustion stops execution and releases scratch state directly.
+  Only a semantic fallback returns reservations before the row path makes its own. An
   attempt also requires its `WHERE`, `HAVING`, and `ORDER BY` expressions to be on the
   allowlist; a statement that is not keeps the row path.
 - *Membership lookup storage.* An optional lookup index belongs to its folded result and
@@ -1354,7 +1354,10 @@ process or heap limit.
 
 `mise run conformance:query_memory` runs the whole corpus with accounting active in
 both storage modes, and once more on disk with `work_mem` forced low so every
-spill-capable structure spills. Each core records every record's **peak balance**
-(its minimal passing budget) and the task fails unless all cores agree on every
-record — the whole corpus, not only the records that pin a threshold, is the
-cross-core check of the reserve and release sites.
+spill-capable structure spills. Each core records every record's **peak balance**.
+Compare it across cores except when cost exhaustion interrupts the statement.
+An interrupted prefix has no minimal passing budget. Its scratch peak depends
+on which batch was active at the checkpoint. In that case compare the actual
+session debit across cores, retaining the peak for diagnostics. The SQLSTATE,
+committed storage, admission limits and release checks still apply. See
+[cost.md §6](cost.md) and the [exception ledger](../conformance/determinism_exceptions.toml).

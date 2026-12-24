@@ -33,8 +33,6 @@ import (
 // pointer through the executor and the recursive expression evaluator; the accrued
 // (per-statement) total is reported on outcome, while the session cumulative is updated live.
 type costMeter struct {
-	ceilingHit uint8 // first crossed ceiling: 1 statement, 2 lifetime
-
 	scalarBytes *int64
 	scalarLimit int64
 	// query is the statement's live query-memory account (spec/design/memory.md §2), shared by
@@ -46,7 +44,7 @@ type costMeter struct {
 	// integer; the per-statement ceiling compares against this counter.
 	Accrued int64
 	// Limit is the caller-set per-statement cost ceiling, or 0 (the default) for unlimited. A
-	// positive value bounds an untrusted query: the instant accrued cost reaches it, the next
+	// positive value bounds an untrusted query: once accrued cost reaches it, the next
 	// Guard aborts with 54P01 (spec/design/cost.md §6). Carried from the session's max_cost
 	// setting (spec/design/api.md §8).
 	Limit int64
@@ -72,16 +70,15 @@ func newMeter() *costMeter {
 	return &costMeter{scalarLimit: defaultScalarBytes}
 }
 
-// canBatchCosts permits bulk cost accrual only without deterministic cost ceilings.
-// Cancellation does not constrain the cost schedule: batch loops poll at least every
-// 256 records, while scalar execution samples cancellation separately from cost guards.
+// Unlimited meters may defer charges without checkpoints. Limited meters
+// can still batch work with bounded checkpoints (cost.md §6).
 func (m *costMeter) canBatchCosts() bool {
 	return m.Limit == 0 && m.lifetimeLimit == 0
 }
 
 // headroom reports the cost still payable before a ceiling trips — the smaller remaining
 // per-statement / lifetime budget — or ok=false when neither is armed. Bounds how far a host-function
-// batch prefetch may run ahead of replay (extensibility.md §4.2.1); never consulted by enforcement.
+// batch prefetch may run ahead of replay (extensibility.md §4.2.1).
 func (m *costMeter) headroom() (int64, bool) {
 	var h int64
 	ok := false
@@ -102,17 +99,16 @@ func (m *costMeter) headroom() (int64, bool) {
 type meterMark struct {
 	accrued     int64
 	lifetime    int64
-	ceilingHit  uint8
 	scalarBytes int64
 	queryUsed   int64
 	queryPeak   int64
 }
 
 // mark records what a discarded lane attempt must give back (cost.md §6.1): the accrued cost, the
-// session cumulative total, the first-ceiling-crossed mark, the scalar-byte allowance, and the
+// session cumulative total, the scalar-byte allowance, and the
 // query-memory balance (with the tooling peak).
 func (m *costMeter) mark() meterMark {
-	mk := meterMark{accrued: m.Accrued, ceilingHit: m.ceilingHit, queryPeak: queryMemoryPeak.Load()}
+	mk := meterMark{accrued: m.Accrued, queryPeak: queryMemoryPeak.Load()}
 	if m.lifetimeTotal != nil {
 		mk.lifetime = *m.lifetimeTotal
 	}
@@ -132,7 +128,6 @@ func (m *costMeter) rewind(mk meterMark) {
 	if m.lifetimeTotal != nil {
 		*m.lifetimeTotal = mk.lifetime
 	}
-	m.ceilingHit = mk.ceilingHit
 	if m.scalarBytes != nil {
 		*m.scalarBytes = mk.scalarBytes
 	}
@@ -151,8 +146,8 @@ func (m *costMeter) rewind(mk meterMark) {
 // budget, so only the statement total, and its ceiling, take it here.
 func (m *costMeter) chargeNested(units int64) {
 	m.nested = saturatingCostAdd(m.nested, units)
-	if m.ceilingHit == 0 && m.Limit > 0 && units >= m.Limit-m.Accrued {
-		m.ceilingHit = 1
+	if m.Limit > 0 {
+		units = min(units, max(0, m.Limit-m.Accrued))
 	}
 	m.Accrued = saturatingCostAdd(m.Accrued, units)
 }
@@ -181,23 +176,15 @@ func newMeterWithLimit(limit int64) *costMeter {
 	return &costMeter{Limit: limit, scalarLimit: defaultScalarBytes}
 }
 
-// Charge adds units of cost. The single accrual chokepoint. Accrues into both the per-statement
-// counter (the `# cost:` contract) AND — when a session lifetime budget is attached — the
-// session's cumulative total (live), so partial cost of an aborted statement counts. Enforcement
-// is NOT here: Guard does the comparisons at the work loops, so the cross-core accrual count is
-// untouched.
+// Charge debits only the available budget. Once a batch crosses either
+// ceiling, further charges debit zero until Guard reports it (cost.md §6).
 func (m *costMeter) Charge(units int64) {
-	if m.ceilingHit == 0 {
-		stmt := m.Limit > 0 && units >= m.Limit-m.Accrued
-		life := m.lifetimeTotal != nil && m.lifetimeLimit > 0 && units >= m.lifetimeLimit-*m.lifetimeTotal
-		if stmt {
-			m.ceilingHit = 1
-		}
-		if life && (!stmt || m.lifetimeLimit-*m.lifetimeTotal < m.Limit-m.Accrued) {
-			m.ceilingHit = 2
-		}
+	if m.Limit > 0 {
+		units = min(units, max(0, m.Limit-m.Accrued))
 	}
-
+	if m.lifetimeTotal != nil && m.lifetimeLimit > 0 {
+		units = min(units, max(0, m.lifetimeLimit-*m.lifetimeTotal))
+	}
 	m.Accrued = saturatingCostAdd(m.Accrued, units)
 	if m.lifetimeTotal != nil {
 		*m.lifetimeTotal = saturatingCostAdd(*m.lifetimeTotal, units)
@@ -309,13 +296,14 @@ func (m *costMeter) pollBatch(n int) error {
 	return nil
 }
 
-// Guard enforces the ceilings: it aborts if the per-statement max_cost (54P01) OR the session
-// lifetime_max_cost (54P02) has been REACHED (>=, CLAUDE.md §13 — "the instant accrued cost
-// reaches it, execution aborts"). When both are over, the one REACHED FIRST wins — the ceiling
-// crossed at the lower accrued value, i.e. the larger excess; an exact tie breaks to the
-// per-statement 54P01 (the inner gate). Called at the unbounded-work points — the same mirrored
-// points in every core, so the abort is deterministic and cross-core identical (spec/design/cost.md
-// §6, spec/design/session.md §5.4). A no-op (one or two comparisons) when both are unlimited.
+// A cost or cancellation error ends execution even inside a speculative lane.
+func executionStopped(err error) bool {
+	e, ok := err.(*EngineError)
+	return ok && (e.State == QueryCanceled || e.State == CostLimitExceeded || e.State == SessionCostLimitExceeded)
+}
+
+// Guard reports the exhausted budget. Direct charges stop at the first
+// ceiling, so both counters reach their limits only on a tie.
 func (m *costMeter) Guard() error {
 	// Keep the common unlimited path small enough to inline into expression
 	// evaluation and execution steps. Finite limits retain the exact comparisons.
@@ -331,17 +319,7 @@ func (m *costMeter) guardLimits() error {
 	if !stmtOver && !lifeOver {
 		return nil
 	}
-	// Pick the ceiling reached first. Both counters grow in lockstep, so the one crossed at the
-	// lower accrued value has the larger excess by the time this guard fires; a tie breaks to the
-	// per-statement ceiling.
-	pickLife := lifeOver
-	if stmtOver && lifeOver {
-		pickLife = (*m.lifetimeTotal - m.lifetimeLimit) > (m.Accrued - m.Limit)
-	}
-	if m.ceilingHit != 0 {
-		pickLife = m.ceilingHit == 2
-	}
-	if pickLife {
+	if !stmtOver {
 		return newError(SessionCostLimitExceeded, fmt.Sprintf(
 			"session exceeded the lifetime cost limit of %d (accrued %d)", m.lifetimeLimit, *m.lifetimeTotal,
 		))
