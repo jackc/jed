@@ -401,6 +401,7 @@ import {
   UNIT_HASH_BUILD,
   UNIT_HASH_PROBE,
   UNIT_INDEX_FETCH,
+  UNIT_NESTED_PAIR,
   REPEATED_PROBE_THRESHOLD,
   UNIT_OPERATOR_EVAL,
   UNIT_PAGE_READ,
@@ -7074,6 +7075,7 @@ export class Engine {
     root.rows = rows;
     root.logicalRows = logicalRows;
     const invocations = physicalPairs;
+    if (!boundByOuter) addPlanUnit(root, UNIT_NESTED_PAIR, physicalPairs);
     addPlanUnit(
       root,
       UNIT_OPERATOR_EVAL,
@@ -7214,6 +7216,8 @@ export class Engine {
         outerCalls,
         invocations,
       );
+    } else if (!boundByOuter) {
+      addPlanUnit(root, UNIT_NESTED_PAIR, visitedPairs);
     }
     let onNodes = 0n;
     for (const onIndex of step.onIndices) {
@@ -7343,6 +7347,8 @@ export class Engine {
         outerCalls,
         invocations,
       );
+    } else if (!boundByOuter) {
+      addPlanUnit(root, UNIT_NESTED_PAIR, visitedPairs);
     }
     addPlanUnit(
       root,
@@ -33702,6 +33708,7 @@ export class Engine {
           }
           for (const right of innerRows) {
             if (shouldCooperate()) yield COOPERATE;
+            if (!rightINL && hashTable === null) chargeNestedPair(meter);
             const combined = combinePhysicalRelationRows(
               plan,
               outerOrdinal,
@@ -33860,6 +33867,7 @@ export class Engine {
         }
         for (const right of candidates) {
           if (shouldCooperate()) yield COOPERATE;
+          if (!innerINL && hashTable === null) chargeNestedPair(meter);
           const combined = left.slice();
           combined.splice(plan.rels[inner]!.offset, right.length, ...right);
           let keep = true;
@@ -35908,6 +35916,7 @@ export class Engine {
       }
       for (const innerRow of candidates) {
         if (shouldCooperate()) yield COOPERATE;
+        if (!innerINL && hashTable === null) chargeNestedPair(meter);
         const combined = combinePhysicalRelationRows(
           plan,
           outerOrdinal,
@@ -36024,6 +36033,7 @@ export class Engine {
         let leftMatched = false;
         for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
           if (shouldCooperate()) yield COOPERATE;
+          if (!innerINL && hashTable === null) chargeNestedPair(meter);
           const right = candidates[candidateIndex]!;
           const combined = left.slice();
           combined.splice(plan.rels[inner]!.offset, right.length, ...right);
@@ -36763,6 +36773,7 @@ export class Engine {
               ? plan.phys.hashJoin
               : null;
           const table = hp === null ? null : yield* buildHashTable(hp, inner);
+          const nested = hp === null && plan.phys.relINLBounds[inner] === null;
           const emitLeft = onIndices.some((i) => {
             const kind = plan.joins[i]!.kind;
             return kind === "left" || kind === "full";
@@ -36785,6 +36796,7 @@ export class Engine {
               let ordinal = 0;
               for (const right of owned ?? relations[inner]!) {
                 if (shouldCooperate()) yield COOPERATE;
+                if (nested) chargeNestedPair(meter);
                 const combined = left.slice();
                 combined.splice(plan.rels[inner]!.offset, right.length, ...right);
                 let keep = true;
@@ -36848,6 +36860,7 @@ export class Engine {
         const onIndices = nway ? plan.phys.joinSteps[n - 2]!.onIndices : [0];
         const table =
           hp !== null && (nway || plan.limit !== 0n) ? yield* buildHashTable(hp, inner) : null;
+        const nested = hp === null && plan.phys.relINLBounds[inner] === null;
         if (table !== null) relations[inner]!.close();
         const output = spool();
         let passed = 0n;
@@ -36869,6 +36882,7 @@ export class Engine {
             try {
               for (const right of owned ?? relations[inner]!) {
                 if (shouldCooperate()) yield COOPERATE;
+                if (nested) chargeNestedPair(meter);
                 const combined = left.slice();
                 combined.splice(plan.rels[inner]!.offset, right.length, ...right);
                 let keep = true;
@@ -38049,6 +38063,7 @@ export class Engine {
             let leftMatched = false;
             for (const right of rightRows) {
               if (shouldCooperate()) yield COOPERATE;
+              chargeNestedPair(meter);
               const combined = left.concat(right);
               if (on === null || (yield* evalFilterSteps(on, combined, env, meter))) {
                 meter.admitRowMasked(combined, memMask);
@@ -38152,6 +38167,7 @@ export class Engine {
           let leftMatched = false;
           for (let ri = 0; ri < rightRows.length; ri++) {
             if (shouldCooperate()) yield COOPERATE;
+            chargeNestedPair(meter);
             const combined = left.concat(rightRows[ri]!);
             if (on === null || (yield* evalFilterSteps(on, combined, env, meter))) {
               meter.admitRowMasked(combined, memMask);
@@ -48061,6 +48077,13 @@ export function encodeCompositeKey(fields: ColField[], vals: Value[]): Uint8Arra
     for (const b of encodeColTypeKey(fields[i]!.type, v, null)) out.push(b);
   }
   return Uint8Array.from(out);
+}
+
+// Ordinary nested loops can visit a whole product without an ON predicate.
+// Check before each pair, including CROSS and LATERAL, on every execution path.
+function chargeNestedPair(meter: Meter): void {
+  meter.guard();
+  meter.charge(COSTS.nestedPair);
 }
 
 type HashJoinEntry = { key: Uint8Array; row: number };

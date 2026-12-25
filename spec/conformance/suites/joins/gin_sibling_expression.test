@@ -90,7 +90,7 @@ NULL
 NULL
 
 # an operand reading the inner's own column is not a sibling bound (nested loop over a full scan)
-# cost: 7600
+# cost: 8120
 query II nosort
 SELECT p.id, d.id FROM p JOIN d ON d.tags @> (d.alt || p.q) ORDER BY p.id, d.id
 ----

@@ -101,7 +101,7 @@ SELECT * FROM generate_series(1, 5) WHERE generate_series > 2
 5
 
 # --- ORDER BY + LIMIT over the generated rows (the SRF takes the eager path) ----------
-# 5 generated_row + 2 row_produced (the sort/limit are unmetered — cost.md §3).
+# Five generated rows cost 5, ordering costs 10 and two outputs cost 2.
 # cost: 17
 query I nosort
 SELECT * FROM generate_series(1, 5) ORDER BY generate_series DESC LIMIT 2
@@ -146,9 +146,9 @@ CREATE TABLE t (id i32 PRIMARY KEY, n i32)
 statement ok
 INSERT INTO t VALUES (1, 0), (2, 2), (3, 3)
 
-# id-keyed scan of t (page_read + 3 storage_row_read) + 3 generated_row + 9 row_produced.
+# Scanning t costs 4, generating the series costs 3 and the nine pairs cost 18 plus 9 outputs.
 # names: id, n, generate_series
-# cost: 16
+# cost: 34
 query III rowsort
 SELECT * FROM t CROSS JOIN generate_series(1, 3)
 ----

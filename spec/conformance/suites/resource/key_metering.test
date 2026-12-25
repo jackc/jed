@@ -348,22 +348,22 @@ abcc
 # ============================================================================================
 
 # One 10,000-byte value repeated across 100 rows. repeat() charges its output once, but the sort
-# works on the value in every row: 11104 + sort_key 100 × 10000 = 1011104.
-# cost: 1011104
+# works on the value in every row: 11304 + sort_key 100 × 10000 = 1011304.
+# cost: 1011304
 query I nosort
 SELECT count(*) FROM (SELECT g FROM (SELECT repeat('a', 10000) AS s) x, generate_series(1, 100) g ORDER BY x.s, g OFFSET 0) q
 ----
 100
 
-# Collated, the sort builds a 10,000-code-point UCA key for every row: 11104 + collate 1000000.
-# cost: 1011104
+# Collated, the sort builds a 10,000-code-point UCA key for every row: 11304 + collate 1000000.
+# cost: 1011304
 query I nosort
 SELECT count(*) FROM (SELECT g FROM (SELECT repeat('a', 10000) AS s) x, generate_series(1, 100) g ORDER BY x.s COLLATE "unicode", g OFFSET 0) q
 ----
 100
 
-# DISTINCT hashes the value in every projected row: 11504 + hash_key 125700.
-# cost: 137204
+# DISTINCT hashes the value in every projected row: 11704 + hash_key 125700.
+# cost: 137404
 query I nosort
 SELECT count(*) FROM (SELECT DISTINCT x.s, g FROM (SELECT repeat('a', 10000) AS s) x, generate_series(1, 100) g) q
 ----

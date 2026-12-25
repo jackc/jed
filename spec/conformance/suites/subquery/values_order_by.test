@@ -74,7 +74,7 @@ statement error 42P10
 SELECT * FROM (VALUES (3, 4), (1, 2) ORDER BY 3) AS v
 
 # A LATERAL VALUES body orders per outer row.
-# cost: 33
+# cost: 41
 query II rowsort
 SELECT t.id, v.x FROM t, LATERAL (VALUES (t.a), (t.a + 5), (t.a + 1) ORDER BY 1 DESC LIMIT 2) AS v (x)
 ----

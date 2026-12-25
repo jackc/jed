@@ -233,7 +233,7 @@ CREATE TABLE names (tenant i32 PRIMARY KEY, name text)
 statement ok
 INSERT INTO names VALUES (1, 'one'), (2, 'two'), (3, 'three')
 
-# cost: 48
+# cost: 44
 query TI rowsort
 SELECT n.name, c.v FROM names n JOIN cp c ON c.tenant = n.tenant WHERE c.tenant IN (2, 3) AND c.id = ANY(ARRAY[1, 2])
 ----

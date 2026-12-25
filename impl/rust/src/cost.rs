@@ -622,6 +622,18 @@ impl Meter {
         self.guard()
     }
 
+    /// Visiting an ordinary SELECT pair costs work even without an ON expression.
+    /// Index and hash probes already charge for their candidate access.
+    #[inline]
+    pub(crate) fn join_pair(&mut self, ordinary: bool) -> Result<()> {
+        self.poll()?;
+        if ordinary {
+            self.guard()?;
+            self.charge(crate::costs::COSTS.nested_pair);
+        }
+        Ok(())
+    }
+
     /// Check cancellation without moving a deterministic cost guard.
     #[inline]
     pub fn poll(&self) -> Result<()> {

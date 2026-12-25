@@ -8,7 +8,7 @@ statement ok
 INSERT INTO sites VALUES (1,'a'),(2,'b'),(3,'c'),(4,NULL)
 
 # The residual must discard (a,a) and (b,b), including when the arms swap inputs.
-# cost: 72
+# cost: 80
 query II nosort
 SELECT p.id,q.id FROM sites p CROSS JOIN sites q
 WHERE (p.label='a' AND q.label='b') OR (q.label='a' AND p.label='b')

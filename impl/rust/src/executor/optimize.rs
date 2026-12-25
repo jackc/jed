@@ -585,22 +585,31 @@ impl Engine {
         for ordered in [false, true] {
             completed.extend(frontiers[frontier_index(full_mask, ordered)].clone());
         }
-        completed.sort_by(compare_nway_state);
-        let mut winner: Option<(i64, JoinSearchState)> = None;
-        for state in completed {
-            let cost = if state.order.len() == plan.rels.len() {
-                self.install_nway_state(plan, scope, memo, &state);
-                plan.phys.join_pk_ordered =
-                    state.satisfies_query_order && self.join_pk_ordered_for_candidate(plan, scope);
-                self.estimate_select_plan_cost(plan)
-            } else {
-                state.estimate.cost()
-            };
-            if winner.as_ref().is_none_or(|(prior, _)| cost < *prior) {
-                winner = Some((cost, state));
-            }
+        if completed.len() <= 1 {
+            return completed.pop();
         }
-        winner.map(|(_, state)| state)
+        completed.sort_by(compare_nway_state);
+        completed
+            .into_iter()
+            .min_by_key(|state| self.nway_completion_cost(plan, scope, memo, state))
+    }
+
+    /// Both searches compare final plans with ORDER BY, LIMIT and the rest
+    /// of the SELECT pipeline. A fence ends the island at its prefix cost.
+    fn nway_completion_cost(
+        &self,
+        plan: &mut SelectPlan,
+        scope: &Scope<'_>,
+        memo: &mut NwayInventoryMemo,
+        state: &JoinSearchState,
+    ) -> i64 {
+        if state.order.len() != plan.rels.len() {
+            return state.estimate.cost();
+        }
+        self.install_nway_state(plan, scope, memo, state);
+        plan.phys.join_pk_ordered =
+            state.satisfies_query_order && self.join_pk_ordered_for_candidate(plan, scope);
+        self.estimate_select_plan_cost(plan)
     }
 
     fn search_nway_greedy(
@@ -612,35 +621,66 @@ impl Engine {
         island: &[usize],
     ) -> Option<JoinSearchState> {
         let prefix_len = prefix.as_ref().map_or(0, |state| state.order.len());
-        let mut state = if let Some(state) = prefix {
-            state
+        let mut starts = Vec::with_capacity(2);
+        if let Some(state) = prefix {
+            starts.push(state);
         } else {
-            let mut drivers = Vec::new();
+            // One cheapest access per source. The second walk can reach a
+            // selective driver whose own scan is relatively expensive.
+            let mut drivers = Vec::with_capacity(island.len());
             for &ordinal in island {
-                let identities = memo.scan(plan, scope, ordinal);
-                for (identity, _) in identities.iter().cloned() {
-                    drivers.push(self.initial_nway_state(plan, scope, memo, ordinal, identity));
+                let scans = memo.scan(plan, scope, ordinal);
+                if let Some(driver) = scans
+                    .iter()
+                    .map(|(id, _)| self.initial_nway_state(plan, scope, memo, ordinal, id.clone()))
+                    .min_by(compare_nway_cost)
+                {
+                    drivers.push(driver);
                 }
             }
-            drivers.sort_by(compare_nway_state);
-            drivers.into_iter().min_by(|a, b| {
-                a.estimate
-                    .cost()
-                    .cmp(&b.estimate.cost())
-                    .then_with(|| compare_nway_state(a, b))
-            })?
-        };
-        while state.order.len() < prefix_len + island.len() {
-            let mut next = self.expand_nway_state(plan, scope, memo, &state, island);
-            next.sort_by(compare_nway_state);
-            state = next.into_iter().min_by(|a, b| {
-                a.estimate
-                    .cost()
-                    .cmp(&b.estimate.cost())
-                    .then_with(|| compare_nway_state(a, b))
-            })?;
+            drivers.sort_by(compare_nway_cost);
+            let mut drivers = drivers.into_iter();
+            let first = drivers.next()?;
+            let rows = first.estimate.rows;
+            starts.push(first);
+            // The cost and structural ordering above resolves equal row counts.
+            if let Some(second) = drivers
+                .filter(|d| d.estimate.rows < rows || plan.pushed_filter(d.order[0]).is_some())
+                .min_by_key(|d| d.estimate.rows)
+            {
+                starts.push(second);
+            }
         }
-        Some(state)
+        // Try the selective start first. Without LIMIT, remaining steps
+        // and the final SELECT pipeline only add cost (§10.3).
+        let competing = starts.len() > 1;
+        let mut winner: Option<(i64, JoinSearchState)> = None;
+        for mut state in starts.into_iter().rev() {
+            while state.order.len() < prefix_len + island.len() {
+                if plan.limit.is_none()
+                    && winner
+                        .as_ref()
+                        .is_some_and(|(cost, _)| state.estimate.cost() > *cost)
+                {
+                    return winner.map(|(_, state)| state);
+                }
+                // Expansions already come in canonical structural order.
+                state = self
+                    .expand_nway_state(plan, scope, memo, &state, island)
+                    .into_iter()
+                    .min_by_key(|candidate| candidate.estimate.cost())?;
+            }
+            if !competing {
+                return Some(state);
+            }
+            let cost = self.nway_completion_cost(plan, scope, memo, &state);
+            if winner.as_ref().is_none_or(|(prior, best)| {
+                cost < *prior || cost == *prior && compare_nway_state(&state, best).is_lt()
+            }) {
+                winner = Some((cost, state));
+            }
+        }
+        winner.map(|(_, state)| state)
     }
 
     fn append_fixed_nway_relation(
@@ -706,13 +746,7 @@ impl Engine {
         next.satisfies_query_order = false;
         self.refresh_nway_state(plan, scope, memo, &mut next);
         alternatives.into_iter().fold(next, |winner, candidate| {
-            if candidate
-                .estimate
-                .cost()
-                .cmp(&winner.estimate.cost())
-                .then_with(|| compare_nway_state(&candidate, &winner))
-                .is_lt()
-            {
+            if compare_nway_cost(&candidate, &winner).is_lt() {
                 candidate
             } else {
                 winner
@@ -813,9 +847,9 @@ impl Engine {
         out
     }
 
-    /// Install `state` and estimate it. A state is always built by appending one relation to a
-    /// refreshed state, so on entry `state.estimate` is the estimate of all but its last relation and
-    /// only the last join step is estimated here.
+    /// Each candidate already carries its prefix estimate. Install only the
+    /// appended access and pass its order and step directly to the estimator.
+    /// Reconstruct the complete physical tree only for final scoring or use.
     fn refresh_nway_state(
         &self,
         plan: &mut SelectPlan,
@@ -823,13 +857,15 @@ impl Engine {
         memo: &mut NwayInventoryMemo,
         state: &mut JoinSearchState,
     ) {
-        self.install_nway_state(plan, scope, memo, state);
+        let last = state.order.len() - 1;
+        self.install_nway_access(plan, scope, memo, state, last);
         plan.phys.join_pk_ordered = false;
-        let relations = state.order.len();
-        state.estimate = if relations == 1 {
-            self.estimate_join_search_prefix(plan, 1)
+        plan.phys.index_order = None;
+        state.estimate = if last == 0 {
+            self.estimate_join_search_relation(plan, state.order[0])
+                .root
         } else {
-            let last = relations - 1;
+            let step = self.nway_physical_step(plan, scope, state, last - 1);
             let access = state.access[last].clone();
             let prefix = match access {
                 JoinSearchAccess::Ordinary(_) => Vec::new(),
@@ -840,10 +876,67 @@ impl Engine {
                 .entry((state.order[last], access, prefix))
                 .or_insert_with(|| {
                     Rc::new(self.estimate_join_search_relation(plan, state.order[last]))
-                })
-                .clone();
-            self.estimate_join_search_step(plan, relations, &state.estimate, &inner)
+                });
+            self.estimate_join_search_step(plan, &state.order, &step, &state.estimate, inner)
         };
+    }
+
+    fn install_nway_access(
+        &self,
+        plan: &mut SelectPlan,
+        scope: &Scope<'_>,
+        memo: &mut NwayInventoryMemo,
+        state: &JoinSearchState,
+        position: usize,
+    ) {
+        let ordinal = state.order[position];
+        match &state.access[position] {
+            JoinSearchAccess::Ordinary(identity) => {
+                plan.phys.rel_inl_bounds[ordinal] = None;
+                plan.phys.rel_bounds[ordinal] = memo
+                    .scan(plan, scope, ordinal)
+                    .iter()
+                    .find(|(candidate, _)| candidate == identity)
+                    .and_then(|(_, bound)| bound.clone());
+            }
+            JoinSearchAccess::Inl { identity, on_index } => {
+                plan.phys.rel_bounds[ordinal] = None;
+                plan.phys.rel_inl_bounds[ordinal] =
+                    if let Some(bound) = memo.fixed_inl.get(&ordinal) {
+                        Some(bound.clone())
+                    } else {
+                        memo.inl(plan, scope, ordinal, *on_index, &state.order[..position])
+                            .iter()
+                            .find(|(candidate, _)| candidate == identity)
+                            .and_then(|(_, bound)| bound.clone())
+                    };
+            }
+        }
+    }
+
+    fn nway_physical_step(
+        &self,
+        plan: &SelectPlan,
+        scope: &Scope<'_>,
+        state: &JoinSearchState,
+        position: usize,
+    ) -> PhysicalJoinStep {
+        let step = &state.steps[position];
+        let hash_join = (step.algorithm == JoinSearchAlgorithm::Hash)
+            .then(|| {
+                self.hash_join_plan_for_ons(
+                    plan,
+                    scope,
+                    &state.order[..position + 1],
+                    state.order[position + 1],
+                    &step.on_indices,
+                )
+            })
+            .flatten();
+        PhysicalJoinStep {
+            on_indices: step.on_indices.clone(),
+            hash_join,
+        }
     }
 
     fn install_nway_state(
@@ -853,58 +946,15 @@ impl Engine {
         memo: &mut NwayInventoryMemo,
         state: &JoinSearchState,
     ) {
-        let n = plan.rels.len();
-        plan.phys.relation_order = state.order.clone();
-        plan.phys
-            .relation_order
-            .extend((0..n).filter(|ordinal| !state.order.contains(ordinal)));
-        plan.phys.rel_bounds = (0..n).map(|_| None).collect();
-        plan.phys.rel_inl_bounds = (0..n).map(|_| None).collect();
+        debug_assert_eq!(state.order.len(), plan.rels.len());
+        plan.phys.relation_order.clone_from(&state.order);
+        for position in 0..state.order.len() {
+            self.install_nway_access(plan, scope, memo, state, position);
+        }
         plan.phys.hash_join = None;
-        plan.phys.join_steps.clear();
-
-        for (position, access) in state.access.iter().enumerate() {
-            let ordinal = state.order[position];
-            match access {
-                JoinSearchAccess::Ordinary(identity) => {
-                    plan.phys.rel_bounds[ordinal] = memo
-                        .scan(plan, scope, ordinal)
-                        .iter()
-                        .find(|(candidate, _)| candidate == identity)
-                        .and_then(|(_, bound)| bound.clone());
-                }
-                JoinSearchAccess::Inl { identity, on_index } => {
-                    if let Some(bound) = memo.fixed_inl.get(&ordinal) {
-                        plan.phys.rel_inl_bounds[ordinal] = Some(bound.clone());
-                        continue;
-                    }
-                    plan.phys.rel_inl_bounds[ordinal] = memo
-                        .inl(plan, scope, ordinal, *on_index, &state.order[..position])
-                        .iter()
-                        .find(|(candidate, _)| candidate == identity)
-                        .and_then(|(_, bound)| bound.clone());
-                }
-            }
-        }
-
-        for (position, step) in state.steps.iter().enumerate() {
-            let inner = state.order[position + 1];
-            let hash_join = (step.algorithm == JoinSearchAlgorithm::Hash)
-                .then(|| {
-                    self.hash_join_plan_for_ons(
-                        plan,
-                        scope,
-                        &state.order[..position + 1],
-                        inner,
-                        &step.on_indices,
-                    )
-                })
-                .flatten();
-            plan.phys.join_steps.push(PhysicalJoinStep {
-                on_indices: step.on_indices.clone(),
-                hash_join,
-            });
-        }
+        plan.phys.join_steps = (0..state.steps.len())
+            .map(|position| self.nway_physical_step(plan, scope, state, position))
+            .collect();
         plan.phys.pk_ordered = false;
         plan.phys.pk_reverse = false;
         plan.phys.index_order = None;
@@ -990,6 +1040,13 @@ impl Engine {
                 self,
             ) == Some(false)
     }
+}
+
+fn compare_nway_cost(a: &JoinSearchState, b: &JoinSearchState) -> std::cmp::Ordering {
+    a.estimate
+        .cost()
+        .cmp(&b.estimate.cost())
+        .then_with(|| compare_nway_state(a, b))
 }
 
 fn compare_nway_state(a: &JoinSearchState, b: &JoinSearchState) -> std::cmp::Ordering {

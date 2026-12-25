@@ -80,7 +80,7 @@ WITH d AS (DELETE FROM t WHERE id = 6 RETURNING id, v) SELECT id, v FROM d
 # A data-modifying CTE referenced TWICE is materialized once (it runs to completion once, its
 # buffer is re-scanned): the self-cross-join sees the two inserted ids paired four ways.
 # names: x, y
-# cost: 50
+# cost: 58
 query II rowsort
 WITH ins AS (INSERT INTO t VALUES (7, 70, 700), (8, 80, 800) RETURNING id)
 SELECT a.id AS x, b.id AS y FROM ins a CROSS JOIN ins b

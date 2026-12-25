@@ -960,7 +960,7 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 			matched := false
 			var ordinal int64
 			if err := source.each(func(right storedRow) error {
-				if err := m.PollStep(); err != nil {
+				if err := m.joinCandidate(table == nil && p.phys.relINLBounds[inner] == nil); err != nil {
 					return err
 				}
 				index := ordinal
@@ -1122,7 +1122,7 @@ func (db *engine) boundedJoinTopN(p *selectPlan, own *blockingOwner, env *evalEn
 				source = inputs[inner]
 			}
 			return source.each(func(right storedRow) error {
-				if err := m.PollStep(); err != nil {
+				if err := m.joinCandidate(table == nil && p.phys.relINLBounds[inner] == nil); err != nil {
 					return err
 				}
 				combined := append(storedRow(nil), left...)

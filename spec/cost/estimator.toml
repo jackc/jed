@@ -28,7 +28,7 @@ parameter_strategy = "custom_per_execution"
 join_dp_limit = 8
 repeated_probe_threshold = 4096
 join_extension_policy = "connected_if_available"
-large_join_strategy = "greedy_cheapest_next"
+large_join_strategy = "greedy_cheapest_and_selective"
 
 # Row-count-only fallbacks retained when P9 has no applicable column statistics.
 default_distinct_values = 200

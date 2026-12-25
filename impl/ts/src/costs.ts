@@ -59,6 +59,7 @@ export interface CostSchedule {
   valueBlock: bigint;
   orderWork: bigint;
   stateEntry: bigint;
+  nestedPair: bigint;
 }
 
 // The canonical cost schedule — weights accrued per unit during query execution.
@@ -98,4 +99,5 @@ export const COSTS: CostSchedule = {
   valueBlock: 1n,
   orderWork: 1n,
   stateEntry: 12n,
+  nestedPair: 2n,
 };

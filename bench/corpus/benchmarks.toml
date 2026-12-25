@@ -1596,6 +1596,48 @@ setup_sql = [
   "INSERT INTO p8_link VALUES (1,5),(2,2),(3,8),(4,7)",
 ]
 
+# A one-row driver has a cheap scan but reaches the large input on a
+# non-key column. The filtered driver reaches it through its primary key.
+[[bench]]
+name = "join_selective_start_9"
+description = "A selective driver competes with a cheaper scan in a nine-way join"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM js_one a JOIN js_fact f ON a.id=f.k JOIN js_dim d ON d.id=f.id JOIN js_dim p ON p.id=f.id JOIN js_dim q ON q.id=f.id JOIN js_dim r ON r.id=f.id JOIN js_dim s ON s.id=f.id JOIN js_dim t ON t.id=f.id JOIN js_dim u ON u.id=f.id WHERE d.flag=1"
+warmup = 5
+iterations = 300
+seed = 6831
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS js_one",
+  "DROP TABLE IF EXISTS js_dim",
+  "DROP TABLE IF EXISTS js_fact",
+  "CREATE TABLE js_one (id bigint PRIMARY KEY)",
+  "CREATE TABLE js_fact (id bigint PRIMARY KEY, k bigint)",
+  "CREATE TABLE js_dim (id bigint PRIMARY KEY, flag bigint)",
+  "INSERT INTO js_one VALUES (1)",
+  "INSERT INTO js_fact SELECT g, 1 FROM generate_series(1, 1000) AS g",
+  "INSERT INTO js_dim SELECT g, g % 100 FROM generate_series(1, 100) AS g"
+]
+
+[[bench]]
+name = "join_pair_crossover"
+description = "Eight-row equality join without indexes on the join keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM jp_small a JOIN jp_small b ON a.k=b.k"
+warmup = 100
+iterations = 10000
+seed = 6832
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS jp_small",
+  "CREATE TABLE jp_small (id bigint PRIMARY KEY, k bigint)",
+  "INSERT INTO jp_small SELECT g, g FROM generate_series(1, 8) AS g"
+]
+
 # Nine movable relations are the first size above join_dp_limit=8, so this permanently exercises
 # deterministic cheapest-next construction rather than the subset-DP implementation.
 [[bench]]

@@ -24,12 +24,13 @@ const CASES: { sql: string; ok: string[] | null }[] = [
   { sql: "SELECT sum(CASE WHEN id > 2 THEN length(body) ELSE 0 END) FROM t", ok: ["604"] },
   { sql: "SELECT count(body) FILTER (WHERE id > 2) FROM t", ok: ["2"] },
   { sql: "SELECT sum(length(body)) FROM t", ok: null },
-  // Join: b.body is no join key, so it is read only where the CASE takes it.
+  // Use expression keys so both inputs are buffered once. An indexed inner
+  // would read b.body on each probe before the CASE chooses a branch (§16).
   {
-    sql: "SELECT a.id, CASE WHEN a.id > 2 THEN length(b.body) END FROM t a JOIN t b ON a.id = b.id",
+    sql: "SELECT a.id, CASE WHEN a.id > 2 THEN length(b.body) END FROM t a JOIN t b ON a.id + 1 = b.id + 1",
     ok: ["1|NULL", "2|NULL", "3|600", "4|4"],
   },
-  { sql: "SELECT a.id, length(b.body) FROM t a JOIN t b ON a.id = b.id", ok: null },
+  { sql: "SELECT a.id, length(b.body) FROM t a JOIN t b ON a.id + 1 = b.id + 1", ok: null },
   // Window: the window reads only its key and the projection reads body only for rows 3 and 4.
   {
     sql: "SELECT id, CASE WHEN id > 2 THEN length(body) END, row_number() OVER (ORDER BY id) FROM t",

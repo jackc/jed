@@ -2404,7 +2404,7 @@ func (db *engine) execStreamingJoin(plan *selectPlan, env *evalEnv, meter *costM
 				}
 			}
 			for _, right := range innerRows {
-				if err := meter.PollStep(); err != nil {
+				if err := meter.joinCandidate(!rightINL && hashTable == nil); err != nil {
 					return selectResult{}, err
 				}
 				combined := combinePhysicalRelationRows(plan, outerOrdinal, left, innerOrdinal, right)
@@ -2552,7 +2552,7 @@ func (db *engine) execStreamingNWayJoin(plan *selectPlan, env *evalEnv, meter *c
 				}
 			}
 			for _, right := range candidates {
-				if err := meter.PollStep(); err != nil {
+				if err := meter.joinCandidate(table == nil && plan.phys.relINLBounds[inner] == nil); err != nil {
 					return selectResult{}, err
 				}
 				combined := append(storedRow(nil), left...)

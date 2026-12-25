@@ -739,11 +739,13 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   table with duplicate keys exercises order-only index walks in both directions under a
   limit and offset, checking which primary key survives each tie in memory and on disk.
   **hash_join** — same-type bare-column equality selects deterministic hash build/probe while
-  wrapping the left key in `+ 0` retains nested loop; INNER/LEFT, duplicates, NULLs, and multiple
+  wrapping the left key twice with `+ 0` retains nested loop; INNER/LEFT, duplicates, NULLs, and multiple
   equality keys must return the same total-ordered rows. For a derived driver with repeated
   keys and misses, INNER and LEFT joins into a multi-leaf PK must match counts and maxima
   computed directly over the driver with CASE. Expression and partial indexes on the
-  nullable input must also preserve the driver's exact miss count.
+  nullable input must also preserve the driver's exact miss count. Above the DP
+  boundary, a nine-way join with a selective driver must agree with a reordered
+  spelling and an equivalent point lookup under an execution ceiling.
   **index** — a secondary-index equality (`v = K` on an indexed column) fetches via the index
   tree + per-row point lookups ([indexes.md §5](indexes.md)), defeated by `v + 0 = K`, checked
   across UPDATE/DELETE maintenance and a NULL indexed value (3VL through the index); **or_in** — an

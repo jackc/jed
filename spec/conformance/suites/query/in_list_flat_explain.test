@@ -243,12 +243,12 @@ EXPLAIN SELECT a.id, b.id FROM t a, t b WHERE a.x IN (6, b.x, 7, a.id)
 Filter
 conjuncts=1
 22
-209
+259
 1
 Nested Loop
 cross
 25
-12
+62
 2
 Scan t
 Full scan; touched=2

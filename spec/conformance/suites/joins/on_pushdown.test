@@ -4,8 +4,8 @@
 # FULL — and a left input only when no earlier join NULL-extends it. It then runs as the relation's
 # rows are read (and may bound its scan), and the join evaluates only its residual ON. A conjunct on a
 # PRESERVED side is never pushed: it decides which preserved rows match, not which survive. The rows
-# are PostgreSQL's; the `# cost:` pins are jed's cross-core contract. All units weigh 1; every table
-# is one leaf page.
+# are PostgreSQL's and the cost pins are jed's cross-core contract. Each table fits on one
+# leaf page.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.qualified_column, query.join_inner, query.join_left, query.join_right, query.join_full, query.cross_join, query.join_pushdown, query.hash_join, query.index_nested_loop, query.where_pushdown, query.derived_pushdown, query.on_pushdown, query.derived_table, query.is_null, query.is_distinct_from, expr.arithmetic, null.three_valued, types.i32, resource.cost_metering
 
 statement ok
@@ -26,10 +26,10 @@ INSERT INTO b VALUES (11, 1, 5), (12, 2, NULL), (13, 2, 7), (14, 7, 0), (15, 8, 
 statement ok
 INSERT INTO c VALUES (21, 1), (22, 2), (23, 3)
 
-# INNER: `a.v >= 20` moves to a and `b.w IS NOT NULL` to b; the join keeps only `a.k = b.k`. a: 1
-# page + 4 rows + 4 filter = 9; b: 1 + 5 + 5 = 11; the residual ON over 2 x 4 pairs = 8; 1 produced.
-# 9 + 11 + 8 + 1 = 29.
-# cost: 37
+# The INNER join pushes a.v >= 20 to a and b.w IS NOT NULL to b. Building the hash
+# table from the two surviving a rows and probing with the four surviving b rows
+# costs 39 units including both scans. Sorting and emitting the single match adds 9.
+# cost: 48
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND a.v >= 20 AND b.w IS NOT NULL ORDER BY a.id, b.id
 ----
@@ -37,16 +37,16 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND a.v >= 20 AND b.w IS NOT NULL O
 13
 
 # The same predicate written in the WHERE gives the same rows (an INNER ON conjunct is a filter).
-# cost: 37
+# cost: 48
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.v >= 20 AND b.w IS NOT NULL ORDER BY a.id, b.id
 ----
 2
 13
 
-# INNER with an ON that references one side only: nothing is left for the join, so every a row pairs
-# with the one surviving b row. a 1 + 4; b 1 + 5 + 5 filter; no ON; 4 produced. 5 + 11 + 4 = 20.
-# cost: 52
+# Only the filter on b remains. Reading both inputs costs 16, pairing the surviving
+# b row with four a rows costs 8 and sorting and emitting those four rows adds 36.
+# cost: 60
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON b.w = 0 ORDER BY a.id, b.id
 ----
@@ -61,7 +61,7 @@ SELECT a.id, b.id FROM a JOIN b ON b.w = 0 ORDER BY a.id, b.id
 
 # LEFT: `b.w > 4` filters the NULL-extended side, so it moves to b. a(2) still matches b(13); a(3)
 # and a(4) find nothing and are NULL-extended, exactly as before.
-# cost: 60
+# cost: 76
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND b.w > 4 ORDER BY a.id, b.id
 ----
@@ -76,7 +76,7 @@ NULL
 
 # LEFT with a non-strict conjunct on the NULL-extended side: `b.w IS NULL` keeps only b(12), which
 # matches a(2); every other a row is NULL-extended (and keeps its NULL b.w in the output).
-# cost: 56
+# cost: 64
 query III nosort
 SELECT a.id, b.id, b.w FROM a LEFT JOIN b ON a.k = b.k AND b.w IS NULL ORDER BY a.id, b.id
 ----
@@ -95,7 +95,7 @@ NULL
 
 # LEFT with a conjunct on the PRESERVED side: `a.v >= 20` stays in the ON. a(1) and a(3) fail it and
 # are NULL-extended rather than removed.
-# cost: 99
+# cost: 139
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND a.v >= 20 ORDER BY a.id, b.id
 ----
@@ -112,7 +112,7 @@ NULL
 
 # RIGHT: `a.v > 10` filters the NULL-extended (left) side and moves to a; `b.w > 0` filters the
 # preserved side and stays in the ON. Every b row survives.
-# cost: 42
+# cost: 62
 query II rowsort
 SELECT a.id, b.id FROM a RIGHT JOIN b ON a.k = b.k AND a.v > 10 AND b.w > 0
 ----
@@ -128,7 +128,7 @@ NULL
 15
 
 # FULL: both sides are preserved, so nothing moves.
-# cost: 84
+# cost: 124
 query II rowsort
 SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k AND a.v > 10 AND b.w > 4
 ----
@@ -152,7 +152,7 @@ NULL
 # Three relations. b is NULL-extended by the earlier LEFT JOIN, so the later INNER ON's `b.w IS NULL`
 # cannot move to b: filtering b first would NULL-extend a(1) and a(2), which the ON would then accept.
 # It stays in the second join's ON; `c.id > 21` moves to c.
-# cost: 77
+# cost: 137
 query III nosort
 SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON a.k = b.k JOIN c ON c.k = a.k AND b.w IS NULL AND c.id > 21 ORDER BY a.id, b.id, c.id
 ----
@@ -164,7 +164,7 @@ NULL
 23
 
 # a is never NULL-extended, so a conjunct on it in a later INNER ON moves to a.
-# cost: 73
+# cost: 127
 query III nosort
 SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON a.k = b.k JOIN c ON c.k = a.k AND a.v IS NOT NULL ORDER BY a.id, b.id, c.id
 ----
@@ -179,7 +179,7 @@ SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON a.k = b.k JOIN c ON c.k = a.k AND 
 22
 
 # A pushed ON conjunct is an access-path input for its relation: `b.id = 13` bounds b's PK.
-# cost: 21
+# cost: 29
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND b.id = 13 ORDER BY a.id, b.id
 ----
@@ -201,7 +201,7 @@ NULL
 NULL
 
 # ON and WHERE conjuncts on the same relation form one pushed filter (ON first, source order).
-# cost: 43
+# cost: 55
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND b.w > 0 WHERE b.w < 7 AND a.v > 0 ORDER BY a.id, b.id
 ----
@@ -209,7 +209,7 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND b.w > 0 WHERE b.w < 7 AND a.v >
 11
 
 # OR, NOT, and IS [NOT] DISTINCT FROM over one relation are pushdown-safe.
-# cost: 88
+# cost: 104
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND (b.w IS NULL OR NOT (b.w < 6)) AND b.id IS DISTINCT FROM 11 ORDER BY a.id, b.id
 ----
@@ -224,10 +224,10 @@ NULL
 4
 NULL
 
-# Arithmetic is not pushdown-safe: `b.w + 0 > 4` stays in the ON (same rows as the pushed form above,
-# which cost 28). a 1 + 4; b 1 + 5; the ON over 4 x 5 pairs is 2 nodes on the 17 pairs where
-# `a.k = b.k` is FALSE and 4 on the 3 matches = 46; 4 produced. 5 + 6 + 46 + 4 = 61.
-# cost: 93
+# The arithmetic in b.w + 0 > 4 stays in ON. The pushed form above costs 76 for the
+# same result. Here the scans cost 11 and 20 pairs cost 40. ON costs 46 for two
+# operators on 17 misses and four on three matches. Sorting and output cost 36.
+# cost: 133
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND b.w + 0 > 4 ORDER BY a.id, b.id
 ----
@@ -242,7 +242,7 @@ NULL
 
 # An ON conjunct over a derived table's bare output column moves INTO the body (planner.md §3.2's
 # body form); a(3) and a(4) are still NULL-extended.
-# cost: 62
+# cost: 78
 query II nosort
 SELECT a.id, d.id FROM a LEFT JOIN (SELECT id, k, w FROM b) d ON a.k = d.k AND d.w > 4 ORDER BY a.id, d.id
 ----
@@ -256,7 +256,7 @@ NULL
 NULL
 
 # A comma-joined relation has no ON; a later INNER ON still pushes to its own inputs.
-# cost: 65
+# cost: 105
 query III nosort
 SELECT a.id, b.id, c.id FROM a, b JOIN c ON c.k = b.k AND c.id < 23 WHERE a.k = b.k ORDER BY a.id, b.id, c.id
 ----

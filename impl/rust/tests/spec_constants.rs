@@ -565,6 +565,7 @@ fn cost_schedule_matches_spec() {
             "window_result" => COSTS.window_result,
             "hash_build" => COSTS.hash_build,
             "hash_probe" => COSTS.hash_probe,
+            "nested_pair" => COSTS.nested_pair,
             "window_frame_step" => COSTS.window_frame_step,
             "varlen_compare" => COSTS.varlen_compare,
             "sort_key" => COSTS.sort_key,

@@ -268,7 +268,8 @@ INSERT INTO kv VALUES (1, 'a=1;b=2'), (2, 'c=3'), (3, ''), (4, NULL)
 # Cost — the constant pattern compiles ONCE for the statement although the lateral call runs per kv
 # row; each call charges its own operator_eval + regex_step, its capture arrays' scalar_byte (each
 # two-letter pair 16 + 2 × 33 = 82), and each produced match a generated_row.
-# cost: 391
+# Joining the three matches to their source rows adds 6 units.
+# cost: 397
 query IT rowsort
 SELECT kv.id, m FROM kv CROSS JOIN regexp_matches(kv.s, '(\w)=(\d)', 'g') AS m
 ----
@@ -332,7 +333,8 @@ c
 
 # Cost — the flags are per-row, so the (constant) pattern compiles on every call — 3 × regex_compile.
 # The capture arrays add 82 + 82 + 85 scalar_byte ('😀' is 4 UTF-8 bytes).
-# cost: 481
+# The three lateral pairs add 6 units.
+# cost: 487
 query IT rowsort
 SELECT pats.id, m FROM pats CROSS JOIN regexp_matches(pats.s, '(.)(.)$', pats.f) AS m
 ----

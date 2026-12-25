@@ -102,9 +102,9 @@ SELECT co.id FROM co WHERE EXISTS (SELECT 1 FROM cp WHERE cp.a = co.a AND cp.b =
 1
 2
 
-# Index-nested-loop accepts a usable leading tuple from sibling columns. Outer materialization is 4;
-# the two hits and one miss charge 3 pages + 2 rows = 5, ON recheck is 3 nodes × 2 hits, outputs 2.
-# cost: 46
+# The sibling columns supply a complete PK for an index nested loop. The outer scan costs 4,
+# the two hits and one miss cost 5, ON rechecks cost 6, sorting costs 16 and the outputs cost 2.
+# cost: 33
 query IT nosort
 SELECT co.id, cp.v FROM co JOIN cp ON cp.a = co.a AND cp.b = co.b ORDER BY co.id
 ----
@@ -113,9 +113,9 @@ one
 2
 three
 
-# A sibling predicate on only the non-leading member cannot seed composite INL, so the inner scans
-# once; the same-type equality selects the cheaper small-pair nested loop and emits two matches.
-# cost: 35
+# The non-leading member alone cannot seed a composite probe. The ordinary nested loop scans
+# each input once and checks all nine pairs. Its two matches need a two-key sort.
+# cost: 53
 query II nosort
 SELECT co.id, cp.a FROM co JOIN cp ON cp.a = co.a ORDER BY co.id, cp.a
 ----

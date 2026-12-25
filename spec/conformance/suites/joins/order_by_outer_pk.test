@@ -3,15 +3,11 @@
 # primary-key order, so a two-table INNER/CROSS join whose ORDER BY is a prefix of the outer
 # relation's PK — and which has a LIMIT — needs no sort: the join output already arrives in
 # `(outer PK, inner key)` order. The engine elides the sort and STOPS the probe loop once the
-# LIMIT/OFFSET window is filled, so the ON/WHERE operator_evals and row_produced drop to the
-# combinations actually examined. Both tables are still materialized in full; an eligible equality
-# join also builds the complete right hash table before its left probes short-circuit.
+# LIMIT/OFFSET window is filled. These equality joins build the full inner hash table
+# and can stop probing early. An ordinary CROSS JOIN pays only for visited pairs.
 #
-# Every ORDER BY here is the outer `a.id` over a 1:1 join, so it is a TOTAL order (oracle-clean); the
-# outer-PK tie-break beyond SQL (a strict prefix with inner-key ties) is left to the NoREC sweep. All
-# units weigh 1, so for every record:
-#   cost = materialization + hash build/probe/candidate verification (for equality joins) + ON/WHERE
-#          evaluation + row production/projection over the rows reached before short-circuit.
+# The 1:1 examples have a total order on a.id. The comparison query also names b.id,
+# requiring a top-K sort. The NoREC sweep covers ties on the outer key.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.cross_join, query.order_by, query.order_by_keys, query.qualified_column, query.table_alias, query.where_eq, query.comparison_order, query.limit, query.offset, query.order_by_join_scan, query.hash_join, types.i32, resource.cost_metering, query.where_pushdown
 
 statement ok
@@ -27,9 +23,8 @@ INSERT INTO a VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)
 statement ok
 INSERT INTO b VALUES (101, 10), (102, 20), (103, 30), (104, 40), (105, 50)
 
-# ORDER BY the selected OUTER PK `a.id` with a LIMIT: the nested loop drives a in id order and stops
-# once two matches are produced. Later a rows incur no ON/output work.
-# cost: 21
+# Probing in a.id order stops after two matches. Later a rows incur no probe or output work.
+# cost: 52
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id LIMIT 2
 ----
@@ -38,10 +33,9 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id LIMIT 2
 2
 102
 
-# CONTRAST — `ORDER BY a.id, b.id` references the INNER PK too, so it is NOT satisfied by the outer
-# scan order alone (the inner key is the tie-break, not part of `a`'s PK): the eager path completes
-# every nested-loop pair, sorts, then windows. Same rows; higher cost proves short-circuit.
-# cost: 49
+# The extra b.id key requires a top-K sort. The hash join now probes all five a rows,
+# then the sort retains two results.
+# cost: 74
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id, b.id LIMIT 2
 ----
@@ -51,7 +45,7 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id, b.id LIMIT 2
 102
 
 # OFFSET composes: probe/match a.id=1 and skip it, then take matches for a.id=2 and 3 before stopping.
-# cost: 27
+# cost: 56
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id LIMIT 2 OFFSET 1
 ----
@@ -65,7 +59,7 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id LIMIT 2 OFFSET 1
 # scan order still elides the sort and short-circuits. The inner contains only b=103..105; a=1,2
 # miss, then a=3,4 match and fill the window. The WHERE is pushed to b's scan (planner.md §3.2), so
 # it rechecks all three materialized b rows rather than the two joined pairs.
-# cost: 26
+# cost: 43
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE b.id >= 103 ORDER BY a.id LIMIT 2
 ----
@@ -76,14 +70,14 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE b.id >= 103 ORDER BY a.id LIM
 
 # CROSS JOIN to a single-row inner: every a row pairs with the one b row, so `ORDER BY a.id` is a
 # TOTAL order and the loop short-circuits with NO ON evals (a CROSS has no ON). LIMIT 2 → a.id 1,2.
-# 2 page + 6 scanned (5 a + 1 b) + 0 ON + 2 produced = 10.
+# Reading both inputs costs 8. The two visited pairs cost 4 and producing two rows adds 2.
 statement ok
 CREATE TABLE one (id i32 PRIMARY KEY)
 
 statement ok
 INSERT INTO one VALUES (7)
 
-# cost: 10
+# cost: 14
 query II nosort
 SELECT a.id, one.id FROM a CROSS JOIN one ORDER BY a.id LIMIT 2
 ----

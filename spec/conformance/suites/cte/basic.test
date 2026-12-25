@@ -164,9 +164,9 @@ WITH c AS (SELECT id, n FROM t) SELECT id, n FROM c ORDER BY id
 3
 30
 
-# MATERIALIZED (two references): body once = 7, then 3 + 3 = 6 cte_scan_row for the two buffer
-# scans, then 9 row_produced for the 3x3 product = 22.
-# cost: 34
+# MATERIALIZED (two references): body once = 7, then 6 buffer reads at three units each,
+# nine ordinary pairs at two units each and nine outputs give 52.
+# cost: 52
 query II rowsort
 WITH c AS (SELECT id, n FROM t)
 SELECT a.id AS x, b.id AS y FROM c a CROSS JOIN c b

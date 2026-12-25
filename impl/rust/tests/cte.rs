@@ -2,7 +2,7 @@
 //! <query>` (spec/design/cte.md, spec/design/recursive-cte.md). The row/name/error assertions and
 //! the inline/materialize cost contract live in the shared conformance corpus
 //! (spec/conformance/suites/cte/*.test). What remains here is what the corpus cannot express: the
-//! MATERIALIZED / NOT MATERIALIZED hint cost split (43/23), and — for `WITH RECURSIVE` — the
+//! MATERIALIZED / NOT MATERIALIZED hint cost split (43/41), and — for `WITH RECURSIVE` — the
 //! cost-ceiling termination of a non-terminating recursion (`54P01`, a host-API `max_cost`) and the
 //! inert materialization hint.
 
@@ -46,13 +46,13 @@ fn materialized_hint_forces_buffering() {
         43
     );
     // NOT MATERIALIZED forces a two-reference CTE to inline (each reference re-runs the body): two
-    // bodies (2x7) + 9 row_produced = 23 (vs the materialized 34).
+    // bodies (2x7) + 9 nested pairs (2x9) + 9 row_produced = 41 (vs the materialized 52).
     assert_eq!(
         cost(
             &mut db,
             "WITH c AS NOT MATERIALIZED (SELECT id FROM t) SELECT a.id, b.id FROM c a CROSS JOIN c b"
         ),
-        23
+        41
     );
 }
 

@@ -1798,6 +1798,20 @@ is pinned here because, with no reference implementation, the count is a cross-c
   (`query.join_pushdown`, "Bounded scan / JOIN" above), only its in-range rows are materialized, so
   its `storage_row_read` (and `page_read`) is the bounded count, not the full cardinality — a miss
   materializes zero. The bound never changes the result, only which rows are scanned.
+- Charge one **`nested_pair`** when visiting a real pair in an ordinary SELECT nested
+  loop. Check the budget, charge the pair, then test ON. Count rejected pairs, CROSS products and lateral pairs.
+  A LIMIT counts only visited pairs. Neither an unmatched null extension nor an
+  empty inner produces a pair. This covers navigating the pair and assembling
+  its evaluation context even if there is no predicate. It applies equally to
+  streaming, resident and spilled loops. Hash and index nested-loop probes already
+  pay for their candidate access and are excluded. MERGE is a separate operation.
+  The weight of two covers traversal and row assembly. It is the smallest integral
+  weight at which even the five-by-five estimate with one match prefers hashing
+  an eight-byte key (74 units versus 75). A 20 × 20 loop with a one-node ON
+  costs 1,200 units beyond its inputs.
+  With 52 matches on a single eight-byte key, hashing instead costs 488 for build,
+  probe, verification and ON. Previously the loop was priced at 400 even though
+  both native cores ran the hash join faster.
 - **Nested-loop fallback `ON` cost is per candidate combination** — for an `INNER JOIN`, once per
   (running-row × right-row) pair, the `ON` tree's
   interior nodes firing pre-order with `AND`/`OR` short-circuiting left to right, exactly like a
@@ -1825,24 +1839,24 @@ is pinned here because, with no reference implementation, the count is a cross-c
   conjunct in the WHERE's order, or the original WHERE when none moved — is charged per **surviving
   combined row** (post-join); with no residual there is no post-join WHERE charge.
   **`row_produced`** is per emitted output row (post-`LIMIT`/`OFFSET`); the combined row is simply
-  wider. Join materialization buffering, physical control flow, and row concatenation are
-  **unmetered**, like the `ORDER BY` sort's comparisons and the `LIMIT` slice.
+  wider. The pair charge covers loop control and context assembly. There is no
+  additional charge for the physical representation of a combined row.
 
 **Nested-loop worked example.** Tables `a` (3 rows), `b` (2 rows), each small enough to be a single
-leaf page; `SELECT * FROM a JOIN b ON a.k + 0 = b.k`, with 2 pairs surviving. The expression key
+leaf page; `SELECT * FROM a JOIN b ON a.k + 1 = b.k`, with 2 pairs surviving. The expression key
 keeps nested loop. Materialize `a` → 1 `page_read` + 3 `storage_row_read`; materialize `b` → 1 + 2;
 the `ON` has two interior nodes (`+`, `=`) over 3 × 2 = 6 candidate pairs → 12 `operator_eval`; no
 WHERE; `*` is bare-column projection; 2 emitted rows → 2 `row_produced`. **Total =
-(1 + 3) + (1 + 2) + 12 + 2 = 21.** A
-`CROSS JOIN` of the same tables emits all 6 pairs and evaluates no `ON`: 1 + 3 + 1 + 2 + 0 + 6 =
-**13**.
+(1 + 3) + (1 + 2) + 6 × 2 + 12 + 2 = 33.** A
+`CROSS JOIN` of the same tables emits all 6 pairs and evaluates no `ON`: 1 + 3 + 1 + 2 + 6 × 2 + 0 + 6 =
+**25**.
 
 **Pushdown worked example.** Add `WHERE a.v > 0` to the INNER join above, where one of `a`'s three
 rows has `v ≤ 0` and both surviving pairs pass. The conjunct is pushed to `a`: each of `a`'s 3 rows
 charges its one node (3), the rejected row never joins, so the `ON` runs over 2 × 2 = 4 pairs (8), and
-no residual remains: (1 + 3 + 3) + (1 + 2) + 8 + 2 = **20**. Without pushdown the `ON` would run over
-6 pairs (12) and the WHERE over the 2 survivors (2): 4 + 3 + 12 + 2 + 2 = 23. Writing the same
-conjunct in the `ON` instead (`ON a.k + 0 = b.k AND a.v > 0`) gives the same 20: it is pushed to `a`
+no residual remains: (1 + 3 + 3) + (1 + 2) + 4 × 2 + 8 + 2 = **28**. Without pushdown the `ON` would run over
+6 pairs (12) and the WHERE over the 2 survivors (2): 4 + 3 + 6 × 2 + 12 + 2 + 2 = 35. Writing the same
+conjunct in the `ON` instead (`ON a.k + 1 = b.k AND a.v > 0`) gives the same 28: it is pushed to `a`
 ([planner.md](planner.md) §3.3) and the join's residual ON is the original 2-node key comparison.
 
 **Nested-loop OUTER joins charge identically — only the produced-row count grows.** `LEFT`/`RIGHT`/
@@ -1853,8 +1867,8 @@ a row that matches nothing is then **NULL-extended on the absent side and added 
 without re-evaluating `ON`** — the NULL-extension itself is unmetered, like row concatenation. Those
 NULL-extended rows are ordinary surviving combined rows, so they incur residual WHERE `operator_eval` and
 `row_produced` exactly like matched rows. For the expression-key example with one match and two
-unmatched left rows: materialization is 7, ON is 12, and 3 rows emit → **22** (the INNER form emits
-one row → **20**; the +2 is the preserved-left rows).
+unmatched left rows: materialization is 7, pairs cost 12, ON is 12, and 3 rows emit → **34** (the INNER form emits
+one row → **32**; the +2 is the preserved-left rows).
 
 **Deterministic in-memory hash JOIN.** For the established exactly-two-input path, a non-lateral
 INNER or LEFT `ON` predicate with one or more same-resolved-type bare-column equalities across the
@@ -1962,8 +1976,8 @@ final hash build remain complete, matching the executor rather than assigning an
 saving.
 
 `joins/order_by_outer_pk.test` pins the top-N (with the ON-eval drop), the OFFSET, the inner-PK-bound
-composition, the CROSS form, and the `ORDER BY a.id, b.id` contrast that keeps the full nested loop +
-sort. `joins/order_by_inl_topn.test` pins PK hit/miss/NULL probes, residual rejection, OFFSET,
+composition, the CROSS form, and the `ORDER BY a.id, b.id` case that finishes all hash probes
+before sorting. `joins/order_by_inl_topn.test` pins PK hit/miss/NULL probes, residual rejection, OFFSET,
 secondary-index fanout, LIMIT 0, EXPLAIN composition, and the blocking inner-key contrast.
 `query/cost_plan_join_p8.test` pins the N-way materialized-left estimate and physical result order.
 Narrowings (follow-ons): `DESC` (a reverse driver scan), per-level recursive streaming/discount,
@@ -2017,7 +2031,7 @@ but charges no `row_produced`. Worked examples (all asserted in the corpus):
   [regex.md](regex.md) §8c, §8.1 below) + 4 `generated_row` + 4 `row_produced` = **244**.
 - `SELECT * FROM t CROSS JOIN generate_series(1, 3)` over a 3-row `t` — `t`'s scan block
   (`page_read` + 3 `storage_row_read`) **+ 3 `generated_row`** (the series is materialized once,
-  like any join operand) + 9 `row_produced` for the product.
+  like any join operand) + 9 `nested_pair` at two units each + 9 `row_produced` for the product.
 
 **A host set-returning function** ([extensibility.md](extensibility.md) §4.2.9) charges the same
 unit plus its **declared cost per row** (PostgreSQL's `COST` of a set-returning function is per
@@ -2151,8 +2165,8 @@ planned and type-checked but **not executed** — it adds **0** exec cost. A CTE
   (1) + 3 `storage_row_read` + 3 `row_produced` = **7**; the outer scans the computed relation `c`
   (no store, no `cte_scan_row`) and emits 3 rows = 3 `row_produced`. Total **10**.
 - `WITH c AS (SELECT * FROM t) SELECT * FROM c a CROSS JOIN c b` — **materialized** (two
-  references): body once = **7**, then `(3 + 3) × 3 = 18` units of `cte_scan_row` for the two buffer scans, then 9
-  `row_produced` for the 3×3 product. Total **34**.
+  references): body once = **7**, then `(3 + 3) × 3 = 18` units of `cte_scan_row` for the two buffer scans,
+  then 18 units for nine pairs and 9 `row_produced`. Total **52**.
 - `WITH c AS (SELECT * FROM t) SELECT 1` — `c` unreferenced: **0** cost for `c`; only the
   FROM-less `SELECT 1` (1 `row_produced`). Total **1**.
 

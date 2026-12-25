@@ -96,7 +96,8 @@ func main() {
 	stats := byName.Stats()
 	if stats.Complete {
 		for _, op := range stats.Plan {
-			fmt.Println(op.Node, op.EstimatedRows, op.ActualRows, op.EstimatedCost, op.ActualCost)
+			// Detail identifies the index probe, if any, under a nested loop.
+			fmt.Println(op.Node, op.Detail, op.EstimatedRows, op.ActualRows, op.EstimatedCost, op.ActualCost)
 		}
 	}
 

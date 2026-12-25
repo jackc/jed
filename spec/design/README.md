@@ -85,6 +85,7 @@ engine in context (CLAUDE.md §10). A doc's own status line says what is built; 
 ## Planning and execution
 
 - [planner.md](planner.md) — the planner's passes, rule inventory and access-path policies.
+- [plan-controls-investigation.md](plan-controls-investigation.md) — proposal for diagnostic plan selection and reuse.
 - [estimator.md](estimator.md) — the deterministic cardinality and cost estimator.
 - [statistics.md](statistics.md) — `ANALYZE` and column statistics.
 - [explain.md](explain.md) — `EXPLAIN` rendering.

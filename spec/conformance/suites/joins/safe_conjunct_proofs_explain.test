@@ -23,42 +23,42 @@ EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k / 2 =
 Filter
 filter=((#2 % -1) = 0); output=[#0, #6]
 1
-39
+48
 1
-Nested Loop
-inner; on=(#0 = #5)
+Hash Join
+inner; keys=1; on=(#0 = #5)
 1
-36
-2
-Scan a
-Full scan; touched=2; filter=((#2 / 2) = 1)
-1
-19
+45
 2
 Scan b
 Full scan; touched=2
 8
 9
+2
+Scan a
+Full scan; touched=2; filter=((#2 / 2) = 1)
+1
+19
 
 # params: 2
 query ITTII nosort
 EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k % $1 = 0
 ----
 0
-Nested Loop
-inner; on=(#0 = #5); output=[#0, #6]
+Hash Join
+inner; keys=1; on=(#0 = #5); output=[#0, #6]
 1
-37
-1
-Scan a
-Full scan; touched=2; filter=((#2 % $1) = 0)
-1
-19
+46
 1
 Scan b
 Full scan; touched=2
 8
 9
+1
+Scan a
+Full scan; touched=2; filter=((#2 % $1) = 0)
+1
+19
 
 # params: 0
 query ITTII nosort
@@ -89,40 +89,40 @@ query ITTII nosort
 EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ '^ab' AND CAST(a.dt AS text) LIKE '2024-%'
 ----
 0
-Nested Loop
-inner; on=(#0 = #5); output=[#0, #6]
+Hash Join
+inner; keys=1; on=(#0 = #5); output=[#0, #6]
 1
-49
-1
-Scan a
-Full scan; touched=3; filter=((#1 ~ '^ab') and (cast(#3 as text) like '2024-%'))
-1
-31
+58
 1
 Scan b
 Full scan; touched=2
 8
 9
+1
+Scan a
+Full scan; touched=3; filter=((#1 ~ '^ab') and (cast(#3 as text) like '2024-%'))
+1
+31
 
 # params: 'a.$'
 query ITTII nosort
 EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ $1
 ----
 0
-Nested Loop
-inner; on=(#0 = #5); output=[#0, #6]
+Hash Join
+inner; keys=1; on=(#0 = #5); output=[#0, #6]
 1
-31
-1
-Scan a
-Full scan; touched=2; filter=(#1 ~ $1)
-1
-13
+40
 1
 Scan b
 Full scan; touched=2
 8
 9
+1
+Scan a
+Full scan; touched=2; filter=(#1 ~ $1)
+1
+13
 
 # params: '('
 query ITTII nosort
@@ -155,14 +155,14 @@ query ITT nosort
 EXPLAIN (COSTS FALSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE regexp_like(a.s, '^a', $1) AND a.s SIMILAR TO $2 ESCAPE $3 AND substr(a.s, 1, $4) = 'ab'
 ----
 0
-Nested Loop
-inner; on:conjuncts=1
-1
-Scan a
-Full scan; touched=2; filter:conjuncts=3
+Hash Join
+inner; keys=1; on:conjuncts=1
 1
 Scan b
 Full scan; touched=2
+1
+Scan a
+Full scan; touched=2; filter:conjuncts=3
 
 # A forbidden flag, invalid escape and negative length all stay in the Filter
 # above the hash join. The key equality still runs in ON.
@@ -194,14 +194,14 @@ EXPLAIN (COSTS FALSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE regex
 Filter
 conjuncts=3
 1
-Nested Loop
-inner; on:conjuncts=1
-2
-Scan a
-Full scan; touched=2; filter:conjuncts=2
+Hash Join
+inner; keys=1; on:conjuncts=1
 2
 Scan b
 Full scan; touched=2
+2
+Scan a
+Full scan; touched=2; filter:conjuncts=2
 
 statement ok
 CREATE TABLE ha (id i32 PRIMARY KEY, k i32, v i32)

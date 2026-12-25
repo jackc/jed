@@ -118,7 +118,7 @@ SELECT d.id, d.v, d.n FROM (SELECT id, v, count(*) AS n FROM t GROUP BY id) d WH
 1
 
 # A grouped body that joins: the moved conjunct is pushed again inside it, onto u.
-# cost: 49
+# cost: 64
 query III nosort
 SELECT d.k, d.w, d.n FROM (SELECT t.k, u.w, count(*) AS n FROM t JOIN u ON t.k = u.id GROUP BY t.k, u.w) d WHERE d.w > 10
 ----
@@ -127,7 +127,7 @@ SELECT d.k, d.w, d.n FROM (SELECT t.k, u.w, count(*) AS n FROM t JOIN u ON t.k =
 3
 
 # A grouped body in a join takes the body form too.
-# cost: 87
+# cost: 107
 query III nosort
 SELECT d.k, d.n, u.w FROM (SELECT k, count(*) AS n FROM t GROUP BY k) d JOIN u ON d.k = u.id WHERE d.k < 3 ORDER BY d.k
 ----

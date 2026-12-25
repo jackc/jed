@@ -2229,7 +2229,7 @@ impl Engine {
                     &right_rows
                 };
                 for right in current_right {
-                    meter.poll()?;
+                    meter.join_pair(!right_inl && hash_table.is_none())?;
                     let combined = super::exec_emit::combine_physical_relation_rows(
                         plan,
                         outer_ordinal,
@@ -2423,7 +2423,7 @@ impl Engine {
                     inner_rows
                 };
                 for right in candidates {
-                    meter.poll()?;
+                    meter.join_pair(!inner_inl && hash_table.is_none())?;
                     let mut combined = left.clone();
                     let inner_offset = plan.rels[inner].offset;
                     combined[inner_offset..inner_offset + right.len()].clone_from_slice(right);

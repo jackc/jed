@@ -276,12 +276,12 @@ EXPLAIN SELECT count(*) FROM (VALUES (1::bigint), (2::bigint)) d(k) JOIN pk_i i 
 Aggregate
 groups=0 aggs=1
 1
-44
+48
 1
 Nested Loop
 inner; on:conjuncts=1
 1
-42
+46
 2
 Subquery d
 -

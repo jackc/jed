@@ -1,7 +1,7 @@
 # CROSS JOIN (spec/design/grammar.md §15): the Cartesian product of two tables, no ON. Output
 # cardinality is |left| x |right|; an empty side yields the empty result. Cost (cost.md §3 JOIN):
-# storage_row_read per materialized row (sum of cardinalities), NO ON operator_eval (every pair
-# is kept), WHERE per surviving combined row, row_produced per emitted row.
+# storage_row_read per materialized row and nested_pair per pair. A plain CROSS has
+# no ON expression. Filters, ordering and output have their own charges.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.order_by, query.order_by_keys, query.cross_join, query.qualified_column, types.i32, resource.cost_metering, query.where_pushdown
 
 statement ok
@@ -19,10 +19,10 @@ INSERT INTO x VALUES (1, 100), (2, 200), (3, 300)
 statement ok
 INSERT INTO y VALUES (1, 10), (2, 20)
 
-# 3 x 2 = 6 pairs, every pair kept. 3 + 2 materialized (5 storage_row_read) + 6 produced = 11
-# (the cost.md §3 worked example). No ON, so no operator_eval; projection is bare columns.
+# All 3 × 2 pairs survive. Reads cost 7 units and six pairs cost 12.
+# The sort adds 48 and producing the six rows adds 6.
 # names: id, id
-# cost: 61
+# cost: 73
 query II nosort
 SELECT x.id, y.id FROM x CROSS JOIN y ORDER BY x.id, y.id
 ----
@@ -39,7 +39,7 @@ SELECT x.id, y.id FROM x CROSS JOIN y ORDER BY x.id, y.id
 3
 2
 
-# An empty right table makes the product empty. 3 + 0 materialized + 0 produced = 3.
+# An empty right table leaves no pairs. Reading x costs one page and three rows.
 # names: id, id
 # cost: 4
 query II nosort
@@ -47,10 +47,10 @@ SELECT x.id, z.id FROM x CROSS JOIN z
 ----
 
 # A single-relation WHERE conjunct runs as its relation is read (planner.md §3.2): `x.v = 200` is
-# evaluated on x's 3 rows and keeps row 2, crossed with both y rows. 5 materialize + 2 page + 3 filter
-# + 0 ON + 2 produced = 12.
+# evaluated on x's three rows and keeps row 2, crossed with both y rows. Reads cost 7,
+# the filter costs 3, two pairs cost 4, ordering costs 16 and output costs 2.
 # names: v, w
-# cost: 28
+# cost: 32
 query II nosort
 SELECT x.v, y.w FROM x CROSS JOIN y WHERE x.v = 200 ORDER BY y.w
 ----

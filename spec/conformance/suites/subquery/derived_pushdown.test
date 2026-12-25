@@ -123,7 +123,7 @@ SELECT * FROM (SELECT * FROM (SELECT id, v FROM t) x) y WHERE y.id = 3
 30
 
 # A body that joins: the moved conjuncts are pushed again inside it, each to its own base table.
-# cost: 33
+# cost: 37
 query II nosort
 SELECT d.tid, d.w FROM (SELECT t.id AS tid, u.w FROM t JOIN u ON t.k = u.id) d WHERE d.w > 10 AND d.tid < 6 ORDER BY d.tid
 ----
@@ -161,7 +161,7 @@ NULL
 
 # A body that does not qualify still takes a scan pushdown in a join: the LIMIT body runs whole and
 # its rows are filtered before the join.
-# cost: 71
+# cost: 67
 query II nosort
 SELECT d.id, u.w FROM (SELECT id, k FROM t ORDER BY id LIMIT 6) d JOIN u ON d.k = u.id WHERE d.id > 2 ORDER BY d.id
 ----
@@ -175,7 +175,7 @@ NULL
 30
 
 # A UNION ALL body takes the conjunct into each arm, where it bounds the arm's primary key.
-# cost: 120
+# cost: 124
 query II nosort
 SELECT s.id, u.w FROM (SELECT id FROM t UNION ALL SELECT id FROM u) s JOIN u ON s.id = u.id WHERE s.id >= 2 ORDER BY s.id, u.w
 ----
@@ -189,7 +189,7 @@ NULL
 30
 
 # A VALUES body likewise.
-# cost: 39
+# cost: 33
 query II nosort
 SELECT v.x, u.w FROM (VALUES (1), (2), (3), (4)) v(x) JOIN u ON v.x = u.id WHERE v.x > 1 ORDER BY v.x
 ----
@@ -200,7 +200,7 @@ NULL
 
 # A materialized CTE reference is filtered as its rows are read (an inlined CTE's body is pushed into
 # instead — subquery/cte_window_pushdown.test).
-# cost: 125
+# cost: 147
 query II nosort
 WITH c AS MATERIALIZED (SELECT id, k FROM t) SELECT c.id, u.w FROM c JOIN u ON c.k = u.id WHERE c.id < 5 ORDER BY c.id
 ----
@@ -214,7 +214,7 @@ NULL
 10
 
 # A materialized CTE: each reference filters the buffer it copies.
-# cost: 125
+# cost: 147
 query II nosort
 WITH c AS MATERIALIZED (SELECT id, k FROM t) SELECT c.id, u.w FROM c JOIN u ON c.k = u.id WHERE c.id < 5 ORDER BY c.id
 ----
@@ -228,7 +228,7 @@ NULL
 10
 
 # A set-returning function is filtered as it generates.
-# cost: 49
+# cost: 39
 query II nosort
 SELECT g.g, u.w FROM generate_series(1, 6) AS g JOIN u ON g.g = u.id WHERE g.g > 1 ORDER BY g.g
 ----
@@ -238,7 +238,7 @@ NULL
 30
 
 # A LATERAL derived table is re-produced per left row. Each invocation uses the pushed id bound.
-# cost: 76
+# cost: 82
 query II nosort
 SELECT u.id, l.id FROM u, LATERAL (SELECT t.id FROM t WHERE t.k = u.id) l WHERE l.id > 8 ORDER BY u.id, l.id
 ----
@@ -250,7 +250,7 @@ SELECT u.id, l.id FROM u, LATERAL (SELECT t.id FROM t WHERE t.k = u.id) l WHERE 
 9
 
 # Both prefix relations are in scope when the body is planned again. Only id is a local output.
-# cost: 78
+# cost: 100
 query III nosort
 SELECT a.id, b.id, d.id FROM u a CROSS JOIN u b CROSS JOIN LATERAL
   (SELECT id FROM t WHERE k = a.id AND v > b.w) d WHERE d.id = 4 ORDER BY a.id, b.id
@@ -263,7 +263,7 @@ SELECT a.id, b.id, d.id FROM u a CROSS JOIN u b CROSS JOIN LATERAL
 4
 
 # LEFT JOIN can push a predicate on the right side from ON, preserving unmatched left rows.
-# cost: 45
+# cost: 47
 query II nosort
 SELECT u.id, d.id FROM u LEFT JOIN LATERAL (SELECT id FROM t WHERE k = u.id) d ON d.id = 5 ORDER BY u.id
 ----
@@ -275,7 +275,7 @@ NULL
 NULL
 
 # The same predicate in WHERE must run after NULL extension.
-# cost: 110
+# cost: 132
 query II nosort
 SELECT u.id, d.id FROM u LEFT JOIN LATERAL (SELECT id FROM t WHERE k = u.id) d ON true WHERE d.id = 5 ORDER BY u.id
 ----
@@ -283,13 +283,13 @@ SELECT u.id, d.id FROM u LEFT JOIN LATERAL (SELECT id FROM t WHERE k = u.id) d O
 5
 
 # LIMIT applies per left row before the outer filter, so the second matching id is excluded.
-# cost: 25
+# cost: 31
 query II nosort
 SELECT u.id, d.id FROM u CROSS JOIN LATERAL (SELECT id FROM t WHERE k = u.id ORDER BY id LIMIT 1) d WHERE d.id = 5
 ----
 
 # Pushing into a correlated UNION ALL must supply the prefix to each arm.
-# cost: 42
+# cost: 46
 query II nosort
 SELECT u.id, d.id FROM u CROSS JOIN LATERAL
   (SELECT id FROM t WHERE k = u.id UNION ALL SELECT id FROM t WHERE id = u.id) d
@@ -302,7 +302,7 @@ WHERE d.id = 2 ORDER BY u.id
 
 # A later RIGHT JOIN cannot make the earlier whole-row reference to l nullable at the
 # point where d sees it. l has no declared NOT NULL column and needs no presence test.
-# cost: 47
+# cost: 55
 query II nosort
 SELECT r.id, d.id FROM (VALUES (1), (2)) AS l(x)
 JOIN LATERAL (SELECT t.id, l AS p FROM t WHERE t.k = l.x) AS d ON d.id = 1

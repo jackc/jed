@@ -125,11 +125,11 @@ order-only B-tree walk. Exact ties use a fixed access-kind order and then lowerc
 Estimates are planner heuristics, not a resource limit or a promise to equal execution; runtime cost
 ceilings always use the actual meter. For base-table `INNER`/`CROSS` joins, jed jointly compares
 physical relation order, access paths, and legal nested-loop, index-nested-loop, and hash alternatives.
-EXPLAIN's child order is the chosen execution order, not necessarily SQL source order. Search is
-exhaustive and left-deep through eight movable relations, then uses deterministic cheapest-next
-construction. Outer joins and dependency-bearing inputs are hard fences: nothing crosses them, but
-base-table islands on either side may still be searched. Mutation target scans retain their staged
-policy.
+EXPLAIN lists children in execution order. Up to eight movable relations, jed uses
+dynamic programming to compare left-deep join orders. Above eight it builds a plan
+from the cheapest scan and can try a second start from a selective input. It compares
+the completed plans, so paying for a filter early can win when that saves later probes.
+Outer joins and dependencies limit which tables can move. A fixed prefix stays in place.
 
 ## A blocking sort and bounded top-k
 
@@ -241,6 +241,11 @@ Here the query lists `issues` first. The planner can start with `comments` and l
 corresponding issue by its primary key.
 
 <LiveSql demo="indexNestedLoop" query={indexNestedLoop} rows={8} />
+
+An ordinary nested loop charges two units per pair visited, including pairs
+rejected by `ON` and pairs in a cross join. Compare that with the work of an
+index lookup or a hash probe. The number of output rows alone can hide a large
+difference in the amount of work.
 
 ## A hash join
 

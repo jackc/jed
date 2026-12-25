@@ -458,6 +458,7 @@ type joinSearchAccess struct {
 }
 
 type joinSearchStep struct {
+	hash      *hashJoinPlan
 	algorithm joinAlgorithm
 	onIndices []int
 }
@@ -758,7 +759,7 @@ nextOn:
 	return ready
 }
 
-func (db *engine) installJoinSearchState(plan *selectPlan, rels []scopeRel, state joinSearchState) {
+func (db *engine) installJoinSearchState(plan *selectPlan, state joinSearchState) {
 	n := len(plan.rels)
 	plan.phys.relationOrder = append([]int(nil), state.order...)
 	present := make([]bool, n)
@@ -783,26 +784,33 @@ func (db *engine) installJoinSearchState(plan *selectPlan, rels []scopeRel, stat
 	}
 	plan.phys.joinSteps = make([]physicalJoinStep, len(state.steps))
 	for position, step := range state.steps {
-		inner := state.order[position+1]
-		var hash *hashJoinPlan
-		if step.algorithm == joinAlgorithmHash {
-			hash = buildHashJoinPlanForOns(plan, rels, state.order[:position+1], inner, step.onIndices, true)
-		}
-		plan.phys.joinSteps[position] = physicalJoinStep{onIndices: append([]int(nil), step.onIndices...), hashJoin: hash}
+		plan.phys.joinSteps[position] = physicalJoinStep{onIndices: step.onIndices, hashJoin: step.hash}
 	}
 	plan.phys.pkOrdered, plan.phys.pkReverse, plan.phys.joinPkOrdered = false, false, false
 	plan.phys.indexOrder, plan.phys.topK = nil, nil
 }
 
-func (db *engine) refreshJoinSearchState(plan *selectPlan, rels []scopeRel, state *joinSearchState) {
-	db.installJoinSearchState(plan, rels, *state)
-	// The copied state holds the undiscounted estimate of the previous prefix.
+// The prefix is already costed. Reuse scratch slots for the latest
+// access and step. Only a complete comparison or the final winner needs
+// every physical step installed together.
+func (db *engine) refreshJoinSearchState(plan *selectPlan, state *joinSearchState) {
 	n := len(state.order)
-	if n == 1 {
-		state.estimate = db.estimateRelation(plan, state.order[0], nil).root
+	inner, access := state.order[n-1], state.access[n-1]
+	plan.phys.relBounds[inner], plan.phys.relINLBounds[inner] = nil, nil
+	if access.inl {
+		plan.phys.relINLBounds[inner] = access.bound
 	} else {
-		state.estimate = db.estimateNWayJoinStep(plan, n, nil, estimatedPlan{root: state.estimate}).root
+		plan.phys.relBounds[inner] = access.bound
 	}
+	if n == 1 {
+		state.estimate = db.estimateRelation(plan, inner, nil).root
+		return
+	}
+	copy(plan.phys.relationOrder, state.order)
+	step := state.steps[n-2]
+	plan.phys.joinSteps[n-2] = physicalJoinStep{onIndices: step.onIndices, hashJoin: step.hash}
+	plan.phys.joinPkOrdered = false
+	state.estimate = db.estimateNWayJoinStep(plan, n, nil, estimatedPlan{root: state.estimate}).root
 }
 
 func (db *engine) nwayDriverSatisfiesOrder(plan *selectPlan, rels []scopeRel, driver int) bool {
@@ -833,7 +841,7 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 	type extension struct {
 		inner int
 		inl   []inlChoice
-		hash  bool
+		hash  *hashJoinPlan
 	}
 	ready := readyJoinOns(deps, present)
 	var extensions []extension
@@ -852,8 +860,8 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 		for _, candidate := range plan.inventoryINLCandidates(-1, plan.filter, rels[inner], siblingColumns, db) {
 			inl = append(inl, inlChoice{candidate, -1})
 		}
-		hash := buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true) != nil
-		connected = connected || hash || len(inl) > 0
+		hash := buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true)
+		connected = connected || hash != nil || len(inl) > 0
 		extensions = append(extensions, extension{inner, inl, hash})
 	}
 
@@ -861,7 +869,7 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 	var out []joinSearchState
 	for _, ext := range extensions {
 		inner, inl := ext.inner, ext.inl
-		if connected && !ext.hash && len(inl) == 0 {
+		if connected && ext.hash == nil && len(inl) == 0 {
 			continue
 		}
 		onIndices := ready[inner]
@@ -876,27 +884,26 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 			candidate.order = append(candidate.order, inner)
 			candidate.access = append(candidate.access, joinSearchAccess{identity: choice.candidate.identity, bound: choice.candidate.bound, inl: true, onIndex: choice.onIndex})
 			candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmINL, onIndices: onIndices})
-			db.refreshJoinSearchState(plan, rels, &candidate)
+			db.refreshJoinSearchState(plan, &candidate)
 			out = append(out, candidate)
 		}
 		for _, access := range scans[inner] {
-			if ext.hash {
+			if ext.hash != nil {
 				candidate := cloneJoinSearchState(state)
 				candidate.order = append(candidate.order, inner)
 				candidate.access = append(candidate.access, joinSearchAccess{identity: access.identity, bound: access.bound, onIndex: -1})
-				candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmHash, onIndices: onIndices})
-				db.refreshJoinSearchState(plan, rels, &candidate)
+				candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmHash, hash: ext.hash, onIndices: onIndices})
+				db.refreshJoinSearchState(plan, &candidate)
 				out = append(out, candidate)
 			}
 			candidate := cloneJoinSearchState(state)
 			candidate.order = append(candidate.order, inner)
 			candidate.access = append(candidate.access, joinSearchAccess{identity: access.identity, bound: access.bound, onIndex: -1})
 			candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmNested, onIndices: onIndices})
-			db.refreshJoinSearchState(plan, rels, &candidate)
+			db.refreshJoinSearchState(plan, &candidate)
 			out = append(out, candidate)
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return compareJoinSearchState(out[i], out[j]) < 0 })
 	return out
 }
 
@@ -940,9 +947,52 @@ func joinSearchSegments(plan *selectPlan) []joinSearchSegment {
 
 func (db *engine) initialJoinSearchState(plan *selectPlan, rels []scopeRel, ordinal int, access scanCandidate) joinSearchState {
 	state := joinSearchState{order: []int{ordinal}, access: []joinSearchAccess{{identity: access.identity, bound: access.bound, onIndex: -1}}}
-	db.refreshJoinSearchState(plan, rels, &state)
+	db.refreshJoinSearchState(plan, &state)
 	state.satisfiesQueryOrder = db.nwayDriverSatisfiesOrder(plan, rels, ordinal)
 	return state
+}
+
+func cheaperJoinState(a, b *joinSearchState) bool {
+	if ac, bc := a.estimate.cost(), b.estimate.cost(); ac != bc {
+		return ac < bc
+	}
+	return compareJoinSearchState(*a, *b) < 0
+}
+
+// Keep the cheapest access per source. A second start can pay more to
+// filter early, reducing work at every later join (estimator.md §10.3).
+func (db *engine) greedyJoinStarts(plan *selectPlan, rels []scopeRel, island []int, scans [][]scanCandidate) []joinSearchState {
+	drivers := make([]joinSearchState, 0, len(island))
+	first := 0
+	for _, ordinal := range island {
+		var best joinSearchState
+		for i, access := range scans[ordinal] {
+			state := db.initialJoinSearchState(plan, rels, ordinal, access)
+			if i == 0 || cheaperJoinState(&state, &best) {
+				best = state
+			}
+		}
+		drivers = append(drivers, best)
+		if cheaperJoinState(&best, &drivers[first]) {
+			first = len(drivers) - 1
+		}
+	}
+	second := -1
+	for i := range drivers {
+		rows := drivers[i].estimate.rows
+		pushed, _ := plan.pushedFilter(island[i])
+		if i == first || (pushed == nil && rows >= drivers[first].estimate.rows) {
+			continue
+		}
+		if second < 0 || rows < drivers[second].estimate.rows || rows == drivers[second].estimate.rows && cheaperJoinState(&drivers[i], &drivers[second]) {
+			second = i
+		}
+	}
+	starts := []joinSearchState{drivers[first]}
+	if second >= 0 {
+		starts = append(starts, drivers[second])
+	}
+	return starts
 }
 
 func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *joinSearchState, island []int) (joinSearchState, bool) {
@@ -953,7 +1003,19 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 		scans[ordinal] = inventoryJoinScanCandidates(plan, rels[ordinal], db)
 	}
 	var winner joinSearchState
+	var winnerCost int64
 	haveWinner := false
+	consider := func(state joinSearchState, competing bool) {
+		cost := state.estimate.cost()
+		if competing && len(state.order) == len(plan.rels) {
+			db.installJoinSearchState(plan, state)
+			plan.phys.joinPkOrdered = state.satisfiesQueryOrder && db.joinPKOrderedForCandidate(plan, rels)
+			cost = db.estimateSelectPlan(plan, nil).root.cost()
+		}
+		if !haveWinner || cost < winnerCost || cost == winnerCost && compareJoinSearchState(state, winner) < 0 {
+			winner, winnerCost, haveWinner = state, cost, true
+		}
+	}
 	if len(island) <= joinDPLimit {
 		frontiers := make([][]joinSearchState, (1<<len(island))*2)
 		firstSize := 1
@@ -986,56 +1048,41 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 			}
 		}
 		full := (1 << len(island)) - 1
-		completed := append(append([]joinSearchState(nil), frontiers[joinFrontierIndex(full, false)]...), frontiers[joinFrontierIndex(full, true)]...)
-		sort.SliceStable(completed, func(i, j int) bool { return compareJoinSearchState(completed[i], completed[j]) < 0 })
-		var winnerCost int64
-		for _, state := range completed {
-			cost := state.estimate.cost()
-			if len(state.order) == len(plan.rels) {
-				db.installJoinSearchState(plan, rels, state)
-				plan.phys.joinPkOrdered = state.satisfiesQueryOrder && db.joinPKOrderedForCandidate(plan, rels)
-				cost = db.estimateSelectPlan(plan, nil).root.cost()
-			}
-			if !haveWinner || cost < winnerCost {
-				winner, winnerCost, haveWinner = state, cost, true
+		unordered, ordered := frontiers[joinFrontierIndex(full, false)], frontiers[joinFrontierIndex(full, true)]
+		for _, states := range [][]joinSearchState{unordered, ordered} {
+			for _, state := range states {
+				consider(state, len(unordered)+len(ordered) > 1)
 			}
 		}
 	} else {
-		if prefix != nil {
-			winner, haveWinner = cloneJoinSearchState(*prefix), true
-		} else {
-			var drivers []joinSearchState
-			for _, ordinal := range island {
-				for _, access := range scans[ordinal] {
-					drivers = append(drivers, db.initialJoinSearchState(plan, rels, ordinal, access))
-				}
-			}
-			sort.SliceStable(drivers, func(i, j int) bool {
-				if drivers[i].estimate.cost() != drivers[j].estimate.cost() {
-					return drivers[i].estimate.cost() < drivers[j].estimate.cost()
-				}
-				return compareJoinSearchState(drivers[i], drivers[j]) < 0
-			})
-			if len(drivers) > 0 {
-				winner, haveWinner = drivers[0], true
-			}
-		}
+		var starts []joinSearchState
 		target := len(island)
 		if prefix != nil {
+			starts = []joinSearchState{*prefix}
 			target += len(prefix.order)
+		} else {
+			starts = db.greedyJoinStarts(plan, rels, island, scans)
 		}
-		for haveWinner && len(winner.order) < target {
-			next := db.expandJoinSearchState(plan, rels, winner, island, deps, scans)
-			sort.SliceStable(next, func(i, j int) bool {
-				if next[i].estimate.cost() != next[j].estimate.cost() {
-					return next[i].estimate.cost() < next[j].estimate.cost()
+		// Try the selective start first. Without LIMIT, a losing
+		// prefix can never make up the difference (§10.3).
+		for i := len(starts) - 1; i >= 0; i-- {
+			state := starts[i]
+			for len(state.order) < target {
+				if haveWinner && plan.limit == nil && state.estimate.cost() > winnerCost {
+					return winner, true
 				}
-				return compareJoinSearchState(next[i], next[j]) < 0
-			})
-			if len(next) == 0 {
-				return joinSearchState{}, false
+				next := db.expandJoinSearchState(plan, rels, state, island, deps, scans)
+				if len(next) == 0 {
+					return joinSearchState{}, false
+				}
+				state = next[0]
+				for i := 1; i < len(next); i++ {
+					if cheaperJoinState(&next[i], &state) {
+						state = next[i]
+					}
+				}
 			}
-			winner = next[0]
+			consider(state, len(starts) > 1)
 		}
 	}
 	return winner, haveWinner
@@ -1056,22 +1103,25 @@ func (db *engine) appendFixedJoinRelation(plan *selectPlan, rels []scopeRel, pre
 		state.steps = append(state.steps, joinSearchStep{algorithm: algorithm, onIndices: []int{ordinal - 1}})
 	}
 	state.satisfiesQueryOrder = false
-	db.refreshJoinSearchState(plan, rels, &state)
+	db.refreshJoinSearchState(plan, &state)
 	if access.inl {
 		// Preserve the original probe, including partial-index proofs using both ON
 		// and WHERE. Every alternative appends the same relation and authored edge.
-		hasHash := buildHashJoinPlanForOns(plan, rels, prefix.order, ordinal, []int{ordinal - 1}, true) != nil
+		hash := buildHashJoinPlanForOns(plan, rels, prefix.order, ordinal, []int{ordinal - 1}, true)
 		for _, scan := range inventoryJoinScanCandidates(plan, rels[ordinal], db) {
 			for _, algorithm := range []joinAlgorithm{joinAlgorithmHash, joinAlgorithmNested} {
-				if algorithm == joinAlgorithmHash && !hasHash {
+				if algorithm == joinAlgorithmHash && hash == nil {
 					continue
 				}
 				candidate := cloneJoinSearchState(*prefix)
 				candidate.order = append(candidate.order, ordinal)
 				candidate.access = append(candidate.access, joinSearchAccess{identity: scan.identity, bound: scan.bound})
 				candidate.steps = append(candidate.steps, joinSearchStep{algorithm: algorithm, onIndices: []int{ordinal - 1}})
+				if algorithm == joinAlgorithmHash {
+					candidate.steps[len(candidate.steps)-1].hash = hash
+				}
 				candidate.satisfiesQueryOrder = false
-				db.refreshJoinSearchState(plan, rels, &candidate)
+				db.refreshJoinSearchState(plan, &candidate)
 				if candidate.estimate.cost() < state.estimate.cost() ||
 					candidate.estimate.cost() == state.estimate.cost() && compareJoinSearchState(candidate, state) < 0 {
 					state = candidate
@@ -1106,6 +1156,10 @@ func (db *engine) ruleCostedNWayJoin(plan *selectPlan, rels []scopeRel) {
 		}
 		legacy[ordinal] = joinSearchAccess{identity: scanCandidateForBound(bound, nil).identity, bound: bound, inl: inl, onIndex: ordinal - 1}
 	}
+	plan.phys = physicalPlan{
+		relationOrder: make([]int, n), joinSteps: make([]physicalJoinStep, n-1),
+		relBounds: make([]*scanBound, n), relINLBounds: make([]*scanBound, n),
+	}
 	var state joinSearchState
 	haveState := false
 	for _, segment := range segments {
@@ -1128,7 +1182,7 @@ func (db *engine) ruleCostedNWayJoin(plan *selectPlan, rels []scopeRel) {
 	if !haveState {
 		return
 	}
-	db.installJoinSearchState(plan, rels, state)
+	db.installJoinSearchState(plan, state)
 	plan.phys.joinPkOrdered = state.satisfiesQueryOrder && db.joinPKOrderedForCandidate(plan, rels)
 }
 

@@ -1174,15 +1174,15 @@ impl Engine {
     fn cap_hash_matches(
         &self,
         sp: &SelectPlan,
-        n: usize,
+        order: &[usize],
         hash: &HashJoinPlan,
         outer: &PlanEstimate,
         inner: &PlanEstimate,
         mut rows: i64,
         mut logical: i64,
     ) -> (i64, i64) {
-        let covers = |position, build| {
-            let rel = &sp.rels[super::optimize::physical_rel_ordinal(sp, position)];
+        let covers = |position: usize, build| {
+            let rel = &sp.rels[order[position]];
             if rel.srf.is_some() || rel.derived.is_some() || rel.cte.is_some() {
                 return false;
             }
@@ -1198,11 +1198,11 @@ impl Engine {
                     })
                 })
         };
-        if covers(n - 1, true) {
+        if covers(order.len() - 1, true) {
             rows = rows.min(outer.rows);
             logical = logical.min(outer.logical_rows);
         }
-        if n == 2 && covers(0, false) {
+        if order.len() == 2 && covers(0, false) {
             rows = rows.min(inner.rows);
             logical = logical.min(inner.logical_rows);
         }
@@ -1297,6 +1297,9 @@ impl Engine {
         root.rows = rows;
         root.logical_rows = logical_rows;
         let invocations = physical_pairs;
+        if !bound_by_outer {
+            root.add_unit(UNIT_NESTED_PAIR, invocations);
+        }
         self.add_join_on_units(&mut root, on.as_ref(), invocations, ctx);
         EstimatedPlan::parent(root, &[&left, &right])
     }
@@ -1312,7 +1315,14 @@ impl Engine {
         }
         let outer = self.estimate_nway_join_tree(sp, n - 1, ctx);
         let inner = self.estimate_relation(sp, sp.phys.relation_order[n - 1], ctx);
-        self.estimate_nway_join_step(sp, n, &outer, &inner, ctx)
+        self.estimate_nway_join_step(
+            sp,
+            &sp.phys.relation_order[..n],
+            &sp.phys.join_steps[n - 2],
+            &outer,
+            &inner,
+            ctx,
+        )
     }
 
     /// The estimate of the first `n` (≥ 2) relations in physical order, given the estimate `outer`
@@ -1321,17 +1331,18 @@ impl Engine {
     fn estimate_nway_join_step(
         &self,
         sp: &SelectPlan,
-        n: usize,
+        order: &[usize],
+        step: &PhysicalJoinStep,
         outer: &EstimatedPlan,
         inner_per_call: &EstimatedPlan,
         ctx: Option<&EstimateCteCtx>,
     ) -> EstimatedPlan {
-        let inner_ordinal = sp.phys.relation_order[n - 1];
+        let n = order.len();
+        let inner_ordinal = order[n - 1];
         let bound_by_outer = sp.phys.rel_inl_bounds[inner_ordinal].is_some();
         let lateral = sp.rels[inner_ordinal].lateral;
         let full_pairs = sat_mul(outer.root.rows, inner_per_call.root.rows);
         let full_logical_pairs = sat_mul(outer.root.logical_rows, inner_per_call.root.logical_rows);
-        let step = &sp.phys.join_steps[n - 2];
         let mut full_rows = full_pairs;
         let mut full_logical_rows = if bound_by_outer {
             full_pairs
@@ -1339,13 +1350,14 @@ impl Engine {
             full_logical_pairs
         };
         // Each join's residual ON after an ON pushdown (planner.md §3.3), else its complete ON.
-        let join_ons = sp.join_ons();
+        let join_ons: Vec<_> = step
+            .on_indices
+            .iter()
+            .filter_map(|&i| sp.join_on(i))
+            .collect();
         if !bound_by_outer {
             let join_max = Some(outer.root.rows.max(inner_per_call.root.rows));
-            for &on_index in &step.on_indices {
-                let Some(on) = &join_ons[on_index] else {
-                    continue;
-                };
+            for on in &join_ons {
                 let selectivity = self.estimate_chain_selectivity(sp, on, join_max);
                 full_rows = estimate_rows(&selectivity, full_rows);
                 full_logical_rows = estimate_rows(&selectivity, full_logical_rows);
@@ -1354,7 +1366,7 @@ impl Engine {
         if let Some(hash) = &step.hash_join {
             (full_rows, full_logical_rows) = self.cap_hash_matches(
                 sp,
-                n,
+                order,
                 hash,
                 &outer.root,
                 &inner_per_call.root,
@@ -1442,51 +1454,36 @@ impl Engine {
                 outer_calls,
                 invocations,
             );
+        } else if !bound_by_outer {
+            root.add_unit(UNIT_NESTED_PAIR, visited_pairs);
         }
-        let on_nodes = step.on_indices.iter().fold(0, |total, on_index| {
-            sat_add(
-                total,
-                join_ons[*on_index]
-                    .as_ref()
-                    .map_or(0, FilterChain::operator_nodes),
-            )
-        });
+        let on_nodes = join_ons
+            .iter()
+            .fold(0, |total, on| sat_add(total, on.operator_nodes()));
         root.add_unit(UNIT_OPERATOR_EVAL, sat_mul(on_nodes, invocations));
-        for &on_index in &step.on_indices {
-            if let Some(on) = &join_ons[on_index] {
-                // An AND node holds no subquery, so the chain's subqueries are its conjuncts' in order.
-                self.add_expression_list_subqueries(
-                    &mut root,
-                    on.conjuncts.iter().copied(),
-                    invocations,
-                    ctx,
-                );
-            }
+        for on in &join_ons {
+            // An AND node holds no subquery, so the chain's subqueries are its conjuncts' in order.
+            self.add_expression_list_subqueries(
+                &mut root,
+                on.conjuncts.iter().copied(),
+                invocations,
+                ctx,
+            );
         }
         EstimatedPlan::parent(root, &[outer, &inner])
     }
 
-    pub(crate) fn estimate_join_search_prefix(
-        &self,
-        sp: &SelectPlan,
-        relations: usize,
-    ) -> PlanEstimate {
-        self.estimate_nway_join_tree(sp, relations, None).root
-    }
-
-    /// [`Self::estimate_join_search_prefix`] for `relations` ≥ 2, from the estimate `outer` of the
-    /// prefix one relation shorter and the estimate `inner` of one read of the last relation
-    /// ([`Self::estimate_join_search_relation`]), so a search that grows a prefix one relation at a
-    /// time does not estimate the whole tree again at every step.
+    /// Extend a prefix without installing its earlier access paths or join steps.
     pub(crate) fn estimate_join_search_step(
         &self,
         sp: &SelectPlan,
-        relations: usize,
+        order: &[usize],
+        step: &PhysicalJoinStep,
         outer: &PlanEstimate,
         inner: &EstimatedPlan,
     ) -> PlanEstimate {
         let outer = EstimatedPlan::leaf(outer.clone());
-        self.estimate_nway_join_step(sp, relations, &outer, inner, None)
+        self.estimate_nway_join_step(sp, order, step, &outer, inner, None)
             .root
     }
 
@@ -1528,7 +1525,7 @@ impl Engine {
         if let Some(hash) = &sp.phys.hash_join {
             (full_rows, full_logical_rows) = self.cap_hash_matches(
                 sp,
-                2,
+                &[outer_ordinal, inner_ordinal],
                 hash,
                 &outer.root,
                 &inner_per_call.root,
@@ -1604,6 +1601,8 @@ impl Engine {
                 outer_calls,
                 invocations,
             );
+        } else if !bound_by_outer {
+            root.add_unit(UNIT_NESTED_PAIR, visited_pairs);
         }
         self.add_join_on_units(&mut root, on.as_ref(), invocations, ctx);
         EstimatedPlan::parent(root, &[&outer, &inner])
@@ -2097,8 +2096,10 @@ impl Engine {
     ) -> EstimatedPlan {
         match plan {
             QueryPlan::Select(select) => self.estimate_select_plan(select, ctx),
-            QueryPlan::SetOp(set_op) => self.estimate_set_op_plan(set_op, ctx),
-            QueryPlan::Values(values) => self.estimate_values_plan(values, ctx),
+            // Keep the set-op and VALUES estimate buffers out of every recursive
+            // WITH frame as the unit vector grows (cost.md §7.1).
+            QueryPlan::SetOp(set_op) => outline(|| self.estimate_set_op_plan(set_op, ctx)),
+            QueryPlan::Values(values) => outline(|| self.estimate_values_plan(values, ctx)),
             QueryPlan::With(with) => self.estimate_with_plan(with, ctx, false),
         }
     }

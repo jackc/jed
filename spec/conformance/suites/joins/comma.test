@@ -6,8 +6,8 @@
 # `FROM t, LATERAL (…)` (a lateral item still sees earlier comma items). A later comma item whose chain
 # holds a RIGHT or FULL join is that join, parenthesized (`FROM e, a RIGHT JOIN b` is `FROM e, (a RIGHT
 # JOIN b)`): its preserved rows repeat once per row of the items before it. Cost is the CROSS-JOIN
-# contract of cost.md §3 (JOIN): storage_row_read per materialized row (sum of cardinalities), NO
-# ON operator_eval for a comma cross, WHERE per surviving combined row, row_produced per emitted row.
+# contract of cost.md §3. A plain cross pays nested_pair per pair even without ON.
+# Scans, WHERE, ordering and emitted rows have their own charges.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.where_eq, query.order_by, query.order_by_keys, query.comma_from, query.cross_join, query.join_inner, query.index_nested_loop, query.qualified_column, query.derived_table, query.lateral, query.subquery_correlated, expr.arithmetic, types.i32, resource.cost_metering, query.where_pushdown
 
 statement ok
@@ -32,9 +32,9 @@ statement ok
 INSERT INTO c VALUES (1, 20), (2, 40)
 
 # `FROM a, b` is the Cartesian product, identical to `a CROSS JOIN b`. 3 x 2 = 6 pairs, every pair
-# kept (no ON). 3 + 2 materialized + 2 page + 6 produced.
+# kept without ON. Reads cost 7, pairs cost 12, sorting costs 48 and output costs 6.
 # names: id, id
-# cost: 61
+# cost: 73
 query II nosort
 SELECT a.id, b.id FROM a, b ORDER BY a.id, b.id
 ----
@@ -60,9 +60,9 @@ SELECT a.id, e.id FROM a, e
 
 # A single-relation WHERE conjunct runs as its relation is read (planner.md §3.2): `a.k = 20` is
 # evaluated on a's 3 rows (3) and keeps row 2, whose product with b leaves nothing residual.
-# 3 + 2 materialize + 2 page + 3 filter + 2 produced.
+# Reads cost 7, the filter costs 3, two pairs cost 4, ordering costs 16 and output costs 2.
 # names: k, w
-# cost: 28
+# cost: 32
 query II nosort
 SELECT a.k, b.w FROM a, b WHERE a.k = 20 ORDER BY b.w
 ----
@@ -71,9 +71,9 @@ SELECT a.k, b.w FROM a, b WHERE a.k = 20 ORDER BY b.w
 20
 200
 
-# Three comma items chain left-deep: a x b x c = 3 x 2 x 2 = 12 rows.
+# Joining b and c first visits 4 pairs, then crossing with a visits 12 more.
 # names: id, id, id
-# cost: 118
+# cost: 150
 query III nosort
 SELECT a.id, b.id, c.id FROM a, b, c ORDER BY a.id, b.id, c.id
 ----
@@ -116,14 +116,10 @@ SELECT a.id, b.id, c.id FROM a, b, c ORDER BY a.id, b.id, c.id
 
 # The comma binds LOOSER than JOIN: `a, b JOIN c ON b.id = c.id` is `a x (b JOIN c)`. The join's ON
 # references only its own comma item (b, c). b JOIN c on id → (b1,c1),(b2,c2); crossed with a's 3
-# rows → 6. The ON `b.id = c.id` compares c's PK to the sibling b.id, so c is bound per outer row by
-# index-nested-loop (query.index_nested_loop): a: 1 page + 3 rows; b: 1 page + 2 rows; c seeks once
-# per (a,b) combined row — 6 point lookups, each `c.id = b.id` a HIT (b.id ∈ {1,2} = c's PKs), 1 page
-# + 1 row each = 6 page + 6 rows; 6 ON evals over the 6 hits; 6 produced. 4 + 3 + 12 + 6 + 6 = 31.
-# (The pre-INL full-inner-scan baseline was 28 — for a single-leaf inner the per-outer seeks cost a
-# little more; the win shows when the inner is large, N·log M ≪ N·M.)
+# rows → 6. The selected order crosses a and b, then probes a hash table built from c.
+# The first step costs 19 units, the hash join reaches 58, and ordering and output add 54.
 # names: id, id, id
-# cost: 76
+# cost: 112
 query III nosort
 SELECT a.id, b.id, c.id FROM a, b JOIN c ON b.id = c.id ORDER BY a.id, b.id
 ----
@@ -149,7 +145,7 @@ SELECT a.id, b.id, c.id FROM a, b JOIN c ON b.id = c.id ORDER BY a.id, b.id
 # SELECT * expands across the comma items in FROM order, each in catalog order: a(id, k) then
 # b(id, w). a row 1 crossed with both b rows; `a.id = 1` bounds a and is rechecked by its scan.
 # names: id, k, id, w
-# cost: 24
+# cost: 28
 query IIII nosort
 SELECT * FROM a, b WHERE a.id = 1 ORDER BY b.id
 ----
@@ -168,7 +164,7 @@ SELECT k FROM a, c
 
 # A qualified column from either comma item resolves. a.id = 1 keeps a's one row crossed with c.
 # names: k, k
-# cost: 24
+# cost: 28
 query II nosort
 SELECT a.k, c.k FROM a, c WHERE a.id = 1 ORDER BY c.k
 ----
@@ -187,7 +183,7 @@ SELECT a.id FROM a, b JOIN c ON a.k = c.k
 # (a). For each a row the body finds c where c.k = a.k * 2: a.k=10 -> c(20); a.k=20 -> c(40);
 # a.k=30 -> none.
 # names: id, k
-# cost: 45
+# cost: 49
 query II nosort
 SELECT a.id, t.k FROM a, LATERAL (SELECT c.k FROM c WHERE c.k = a.k * 2) AS t(k) ORDER BY a.id
 ----
@@ -199,14 +195,14 @@ SELECT a.id, t.k FROM a, LATERAL (SELECT c.k FROM c WHERE c.k = a.k * 2) AS t(k)
 # --- A RIGHT or FULL join in a later comma item -------------------------------------------------
 
 # The RIGHT JOIN binds tighter than the comma: no e row, so no row at all.
-# cost: 16
+# cost: 28
 query I nosort
 SELECT count(*) FROM e, a RIGHT JOIN b ON a.id = b.id
 ----
 0
 
 # Each preserved b row repeats once per c row.
-# cost: 60
+# cost: 80
 query III nosort
 SELECT x.id, a.id, b.id FROM c x, a RIGHT JOIN b ON a.id = b.id + 5 ORDER BY 1, 3
 ----
@@ -223,7 +219,7 @@ NULL
 NULL
 2
 
-# cost: 98
+# cost: 126
 query III nosort
 SELECT x.id, a.id, b.id FROM c x, a FULL JOIN b ON a.id = b.id + 2 ORDER BY 1, 2, 3
 ----
@@ -253,13 +249,13 @@ NULL
 2
 
 # The item's chain continues after the RIGHT JOIN, and a third comma item follows it.
-# cost: 47
+# cost: 91
 query I nosort
 SELECT count(*) FROM c x, a RIGHT JOIN b ON a.id = b.id + 5 JOIN c ON c.id = b.id, a y
 ----
 12
 
-# cost: 64
+# cost: 84
 query IIII nosort
 SELECT x.id, a.id, b.id, c.id FROM c x, a RIGHT JOIN b ON a.id = b.id + 1 LEFT JOIN c ON c.id = a.id ORDER BY 1, 3
 ----
@@ -281,7 +277,7 @@ NULL
 NULL
 
 # `*` lays out the item's merged USING column first, as for any join.
-# cost: 54
+# cost: 74
 query IIIII nosort
 SELECT * FROM c, a RIGHT JOIN b USING (id) ORDER BY 1, 3
 ----

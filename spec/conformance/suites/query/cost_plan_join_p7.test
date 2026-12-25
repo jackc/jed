@@ -27,7 +27,7 @@ EXPLAIN SELECT a.id, b.id FROM p7_ta a JOIN p7_tb b ON a.k = b.k
 Nested Loop
 inner; on:conjuncts=1
 1
-11
+19
 1
 Scan p7_ta
 Full scan; touched=2
@@ -39,7 +39,7 @@ Full scan; touched=2
 2
 3
 
-# cost: 28
+# cost: 36
 query II nosort
 SELECT a.id, b.id FROM p7_ta a JOIN p7_tb b ON a.k = b.k ORDER BY a.id
 ----
@@ -73,12 +73,12 @@ EXPLAIN SELECT a.id, b.id FROM p7_ra a JOIN p7_rb b ON a.id + 0 > 0 ORDER BY a.i
 Limit
 limit=2
 2
-39
+51
 1
 Nested Loop
 inner; on:conjuncts=1; ordered: join pk ordered
 2
-37
+49
 2
 Scan p7_ra
 Full scan; touched=1
@@ -90,7 +90,7 @@ Full scan; touched=1
 3
 4
 
-# cost: 31
+# cost: 35
 query II nosort
 SELECT a.id, b.id FROM p7_ra a JOIN p7_rb b ON a.id + 0 > 0 ORDER BY a.id LIMIT 2
 ----
@@ -108,12 +108,12 @@ EXPLAIN SELECT a.id, b.id FROM p7_ra a JOIN p7_rb b ON a.id + 0 > 0 ORDER BY b.i
 Limit
 limit=2
 2
-67
+107
 1
 Nested Loop
 inner; on:conjuncts=1; ordered: join pk ordered
 7
-65
+105
 2
 Scan p7_rb
 Full scan; touched=1
@@ -125,7 +125,7 @@ Full scan; touched=1
 20
 21
 
-# cost: 31
+# cost: 35
 query II nosort
 SELECT a.id, b.id FROM p7_ra a JOIN p7_rb b ON a.id + 0 > 0 ORDER BY b.id LIMIT 2
 ----

@@ -37,6 +37,14 @@ Use the same post-warmup bindings across cores. For DML without native
 plans, use `EXPLAIN (ANALYZE, VERBOSE)` and omit its wrapper. Record ALTER as a cursor total only. Distinguish
 these sources in the report.
 
+Run `mise run bench:cost --filter join_selective_start_9,join_pair_crossover,where_pushdown_join`
+to check [join search](estimator.md#103-larger-islands) and charging.
+The nine-way query pits a cheap one-row scan against a filtered driver with a
+primary-key path to the fact table. Check both first use and repeated execution
+when evaluating changes to search effort. The eight-row self-join tests the
+hash crossover with exact input sizes. The pushdown case also exercises
+underestimated inputs. Keep the original SQL and compare with and without ANALYZE.
+
 For a small check of the [filtered join and grouping estimates](estimator.md#73-filtered-joins-and-joint-grouping-estimates),
 run `mise run bench:cost --filter statistics_filtered_join,statistics_group_skew`.
 Both cases build and analyze their own tables. Check the join's output

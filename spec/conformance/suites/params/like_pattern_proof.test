@@ -26,42 +26,42 @@ query ITTII nosort
 EXPLAIN SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE $1
 ----
 0
-Nested Loop
-inner; on:conjuncts=1
+Hash Join
+inner; keys=1; on:conjuncts=1
 1
-31
-1
-Scan a
-Full scan; touched=2; filter:conjuncts=1
-1
-13
+40
 1
 Scan b
 Full scan; touched=2
 8
 9
+1
+Scan a
+Full scan; touched=2; filter:conjuncts=1
+1
+13
 
 query ITTII nosort
 EXPLAIN SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE 'ab%'
 ----
 0
-Nested Loop
-inner; on:conjuncts=1
+Hash Join
+inner; keys=1; on:conjuncts=1
 1
-31
-1
-Scan a
-Full scan; touched=2; filter:conjuncts=1
-1
-13
+40
 1
 Scan b
 Full scan; touched=2
 8
 9
+1
+Scan a
+Full scan; touched=2; filter:conjuncts=1
+1
+13
 
 # params: 'ab%'
-# cost: 65
+# cost: 78
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE $1 ORDER BY b.w
 ----
@@ -72,7 +72,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE $1 ORDER BY b.w
 5
 501
 
-# cost: 65
+# cost: 78
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE 'ab%' ORDER BY b.w
 ----
@@ -85,7 +85,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE 'ab%' ORDER BY b.w
 
 # A NULL pattern never matches and never traps, so it moves too: a's scan rejects every row.
 # params: NULL
-# cost: 22
+# cost: 30
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ILIKE $1 ORDER BY b.w
 ----
@@ -126,7 +126,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE 'ab\'
 
 # An escape that pairs with the next character is safe: 'a\\b' matches the literal 'a\b'.
 # params: 'a\\b'
-# cost: 39
+# cost: 48
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE $1 ORDER BY b.w
 ----

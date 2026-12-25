@@ -85,8 +85,8 @@ WHERE i.id IS NULL";
     if stats.complete {
         for op in stats.plan {
             println!(
-                "{} {} {} {} {}",
-                op.node, op.estimated_rows, op.actual_rows, op.estimated_cost, op.actual_cost
+                "{} {} {} {} {} {}",
+                op.node, op.detail, op.estimated_rows, op.actual_rows, op.estimated_cost, op.actual_cost
             );
         }
     }

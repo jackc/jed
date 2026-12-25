@@ -178,6 +178,7 @@ fn physical_step_kind(plan: &SelectPlan, step: &PhysicalJoinStep) -> JoinKind {
 /// width of its right relation, and whether it preserves unmatched left rows.
 struct NestedLoopStep<'a> {
     on: Option<&'a FilterChain<'a>>,
+    ordinary: bool,
     env: &'a EvalEnv<'a>,
     mem_mask: &'a [bool],
     emit_left: bool,
@@ -201,7 +202,7 @@ impl NestedLoopStep<'_> {
         // The candidate pair is assembled in one scratch row, so a pair ON rejects allocates nothing.
         let mut combined = left.clone();
         for (ri, right) in candidates {
-            meter.poll()?;
+            meter.join_pair(self.ordinary)?;
             combined.truncate(left.len());
             combined.extend_from_slice(right);
             let keep = match self.on {
@@ -318,7 +319,7 @@ impl Engine {
                 let mut combined = left.clone();
                 let offset = plan.rels[inner].offset;
                 for (candidate_index, right) in candidates.iter().enumerate() {
-                    meter.poll()?;
+                    meter.join_pair(!inner_inl && hash_table.is_none())?;
                     combined[offset..offset + right.len()].clone_from_slice(right);
                     let mut keep = true;
                     for &on_index in &step.on_indices {
@@ -458,7 +459,7 @@ impl Engine {
                 &mut inner_rows.iter()
             };
             for inner_row in candidates {
-                meter.poll()?;
+                meter.join_pair(!inner_inl && hash_table.is_none())?;
                 combined[inner_offset..inner_offset + inner_row.len()].clone_from_slice(inner_row);
                 let keep = match &on {
                     None => true,
@@ -1060,6 +1061,8 @@ impl Engine {
                     let mut next: Vec<Row> = Vec::new();
                     let step = NestedLoopStep {
                         on: on.as_ref(),
+                        ordinary: plan.phys.rel_inl_bounds[k + 1].is_none()
+                            && (k != 0 || plan.phys.hash_join.is_none()),
                         env: &env,
                         mem_mask: &mem_mask,
                         emit_left,

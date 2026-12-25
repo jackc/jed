@@ -507,6 +507,8 @@ func TestCostScheduleMatchesSpec(t *testing.T) {
 			return costs.ValueBlock
 		case "order_work":
 			return costs.OrderWork
+		case "nested_pair":
+			return costs.NestedPair
 		case "state_entry":
 			return costs.StateEntry
 		case "index_fetch":

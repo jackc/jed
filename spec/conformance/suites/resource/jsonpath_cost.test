@@ -102,7 +102,7 @@ SELECT jsonb_path_query_array(j, '$.keyvalue().key') FROM d
 ["a", "b", "s"]
 
 # JSON_TABLE meters its row path and each column path per row item.
-# cost: 29
+# cost: 35
 query II rowsort
 SELECT t.v, t.w FROM d, JSON_TABLE(d.j, '$.a[*]' COLUMNS (v i32 PATH '$', w i32 PATH '$')) t
 ----

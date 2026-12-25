@@ -125,7 +125,7 @@ SELECT * FROM unnest(ARRAY[1,2,3,4,5]) AS u WHERE u > 2 ORDER BY u
 5
 
 # --- ORDER BY DESC + LIMIT over the produced rows (the SRF takes the eager path) --------
-# 1 ARRAY operator_eval + 4 generated_row + 2 row_produced (the sort/limit are unmetered).
+# Building the array costs 1, generating four rows costs 4, ordering costs 8 and two outputs cost 2.
 # cost: 15
 query I nosort
 SELECT * FROM unnest(ARRAY[10,20,30,40]) AS u ORDER BY u DESC LIMIT 2
@@ -140,9 +140,10 @@ CREATE TABLE t (id i32 PRIMARY KEY, xs i32[])
 statement ok
 INSERT INTO t VALUES (1, ARRAY[10,20]), (2, '{30}'), (3, NULL), (4, '{}')
 
-# id-keyed scan of t (page_read + 4 storage_row_read) + 2 generated_row + 8 row_produced.
+# Scanning t costs 5, generating two rows costs 2, the eight pairs cost 16,
+# ordering costs 64 and the eight outputs cost 8.
 # names: id, u
-# cost: 79
+# cost: 95
 query II nosort
 SELECT t.id, u FROM t CROSS JOIN unnest('{7,8}'::i32[]) AS u ORDER BY t.id, u
 ----

@@ -3123,7 +3123,7 @@ def gen_hash_join(seed)
   multi = inner.select { |_aid, _bid, ax, bx| ax == bx }
   flat = ->(rows) { rows.flat_map { |aid, bid, _ax, _bx| [aid.to_s, sqlv.call(bid)] } }
 
-  req = HASH_JOIN_REQ + %w[query.group_by query.group_by_expr query.order_by_expr maintenance.analyze
+  req = HASH_JOIN_REQ + %w[cast.explicit query.group_by query.group_by_expr query.order_by_expr maintenance.analyze
                            expr.like expr.text_concat types.text types.i64 resource.query_memory
                            resource.cost_metering resource.cost_limit query.order_by_topk query.limit
                            query.offset expr.nullif expr.decimal_arithmetic query.cte query.table_alias
@@ -3133,6 +3133,24 @@ def gen_hash_join(seed)
   stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "INSERT INTO a VALUES #{av.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
   stmt(out, "INSERT INTO b VALUES #{bv.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
+
+  # Above the DP boundary, a cheap singleton can lead into a non-key scan.
+  # Compare two ways of filtering a PK probe chain with its direct lookup.
+  stmt(out, "CREATE TABLE anchor (id i32 PRIMARY KEY)")
+  stmt(out, "INSERT INTO anchor VALUES (1)")
+  stmt(out, "CREATE TABLE fact (id i32 PRIMARY KEY, k i32)")
+  stmt(out, "INSERT INTO fact SELECT g::i32, 1 FROM generate_series(1, 200) g")
+  chosen = av.sample(random: rng).first
+  tail = %w[p r s t u v].map { |name| "JOIN a #{name} ON #{name}.id = f.id" }.join(" ")
+  out << "# Selective driver, reordered source and direct lookup agree under a ceiling"
+  [
+    "SELECT f.id FROM anchor z JOIN fact f ON z.id = f.k JOIN a d ON d.id = f.id #{tail} WHERE d.id = #{chosen}",
+    "SELECT f.id FROM a d JOIN fact f ON d.id = f.id JOIN anchor z ON z.id = f.k #{tail} WHERE d.id = #{chosen}",
+    "SELECT id FROM a WHERE id = #{chosen}",
+  ].each do |sql|
+    out << "# max_cost: 100000"
+    q(out, "I", sql, [chosen.to_s])
+  end
 
   # Repeated dimension lookups versus a wrapped key. All sampled names share the prefix.
   stmt(out, "CREATE TABLE zones (id i32 PRIMARY KEY, label text)")

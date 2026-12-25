@@ -16,14 +16,10 @@ INSERT INTO emp VALUES (1, 'ceo', NULL), (2, 'vp', 1), (3, 'eng', 2), (4, 'eng2'
 statement ok
 INSERT INTO region VALUES (1, 'us'), (2, 'eu')
 
-# Employee-to-manager self-join: e.mgr = m.id. The CEO (mgr NULL) matches no manager (3-valued
-# ON). The ON compares m's PK (m.id) to the sibling e.mgr, so m is bound per outer row by
-# index-nested-loop (query.index_nested_loop): e (outer) 1 page + 4 rows = 5; m seeks `m.id = e.mgr`
-# per e-row — e1 mgr NULL → 3VL-empty (0 page, 0 row), e2/e3/e4 → hit (1 page + 1 row each) = 3 page
-# + 3 rows = 6; 3 ON evals over the 3 hits; 3 produced. 5 + 6 + 3 + 3 = 17. (Pre-INL: emp full-scanned
-# twice + 16 ON = 27.)
+# The employee-to-manager join hashes the manager side. The CEO's NULL manager
+# matches no entry. The three matches cost 47 through the join and 27 to sort and emit.
 # names: name, name
-# cost: 53
+# cost: 74
 query TT nosort
 SELECT e.name, m.name FROM emp AS e JOIN emp AS m ON e.mgr = m.id ORDER BY e.id
 ----
@@ -35,8 +31,8 @@ eng2
 vp
 
 # No ORDER BY -> order unspecified, compared rowsort (the exact row set is the contract).
-# e1 (mgr NULL) yields nothing; then e2->m1, e3->m2, e4->m2. Same index-nested-loop bound on m as
-# above: e 5 + m (3 seek pages + 3 rows) 6 + 3 ON + 3 produced = 17.
+# With no sort, PK probes on m win. Reading e costs 5, three hits cost 6, ON costs 3
+# and producing the three matching rows costs 3. The CEO's NULL key needs no probe.
 # names: id, id
 # cost: 17
 query II rowsort
@@ -53,7 +49,7 @@ SELECT e.id, m.id FROM emp AS e JOIN emp AS m ON e.mgr = m.id
 # (3VL ON), but LEFT keeps it with the manager side NULL-extended. So all four employees appear,
 # the CEO carrying a NULL manager name. Index-nested-loop is SOUND for the LEFT join's nullable
 # side: the CEO's empty per-outer bound (mgr NULL) NULL-extends it, exactly as a full scan with no
-# match would. e 5 + m (3 seek pages + 3 rows) 6 + 3 ON + 4 produced (3 matched + CEO extended) = 18.
+# match would. Scans and ON cost 14 and ordering and emitting all four employees adds 36.
 # names: name, name
 # cost: 50
 query TT nosort
@@ -68,12 +64,11 @@ vp
 eng2
 vp
 
-# 3-table chain: (emp e JOIN emp m ON e.mgr = m.id) CROSS JOIN region. The self-join yields 3
-# rows, CROSS region (2) gives 6. m is bound per outer row by index-nested-loop (as above); region
-# is a CROSS (materialized once). e 5 + m (3 seek pages + 3 rows) 6 + 3 ON + region (1 page + 2 rows)
-# 3 + 6 produced = 23. (Pre-INL: emp full-scanned twice + 16 ON = 32.)
+# The three-table chain hashes the manager side as in the first query, producing three
+# matches at a cost of 47. Reading region adds 3, the six CROSS pairs cost 12 and
+# ordering and producing six rows adds 54.
 # names: name, name, rname
-# cost: 83
+# cost: 116
 query TTT nosort
 SELECT e.name, m.name, region.rname FROM emp AS e JOIN emp AS m ON e.mgr = m.id CROSS JOIN region ORDER BY e.id, region.id
 ----

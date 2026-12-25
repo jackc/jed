@@ -46,7 +46,7 @@ Full scan; touched=1
 1
 2
 
-# P7 chooses the lower estimated nested loop for this small equality join; each input is a Scan child.
+# The planner reverses the input order to probe t's primary key using u.tid.
 query ITTII nosort
 EXPLAIN SELECT * FROM t JOIN u ON u.tid = t.id
 ----
@@ -56,13 +56,13 @@ inner; on:conjuncts=1
 1
 6
 1
-Scan t
-Full scan; touched=3
+Scan u
+Full scan; touched=2
 1
 2
 1
-Scan u
-Full scan; touched=2
+Scan t
+Index-nested-loop PK bound: id = join; touched=3
 1
 2
 
@@ -121,7 +121,7 @@ EXPLAIN SELECT * FROM t CROSS JOIN u WHERE t.id = 1
 Nested Loop
 cross
 1
-6
+8
 1
 Scan t
 PK bound: id = 1; touched=3; filter:conjuncts=1

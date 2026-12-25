@@ -160,6 +160,8 @@ export function clonePlanEstimate(estimate: PlanEstimate): PlanEstimate {
 export function planEstimateCost(estimate: PlanEstimate): bigint {
   let cost = 0n;
   for (let i = 0; i < ESTIMATOR_UNIT_COUNT; i++) {
+    // Most counters are zero, especially while scoring join prefixes.
+    if (estimate.units[i] === 0n) continue;
     cost = saturatingEstimateAdd(
       cost,
       saturatingEstimateMultiply(estimate.units[i]!, ESTIMATOR_UNIT_WEIGHTS[i]!),
@@ -170,8 +172,10 @@ export function planEstimateCost(estimate: PlanEstimate): bigint {
 
 export function addPlanEstimates(lhs: PlanEstimate, rhs: PlanEstimate): PlanEstimate {
   const out = clonePlanEstimate(lhs);
-  for (let i = 0; i < ESTIMATOR_UNIT_COUNT; i++)
+  for (let i = 0; i < ESTIMATOR_UNIT_COUNT; i++) {
+    if (rhs.units[i] === 0n) continue;
     out.units[i] = saturatingEstimateAdd(out.units[i]!, rhs.units[i]!);
+  }
   return out;
 }
 

@@ -21,8 +21,8 @@ CREATE TABLE u (id i32 PRIMARY KEY, n i32, d decimal)
 statement ok
 INSERT INTO u VALUES (1, 1, 1.0), (2, 3, 3), (3, 4, 4.0), (4, 9, 9)
 
-# Filler rows with NULL n and d: no join or predicate below admits them, and they make u large enough
-# that the index-nested-loop bounds' point fetches beat scanning u (cost.md §3 "index_fetch").
+# Filler rows with NULL n and d make u large enough for repeated point probes to win
+# on equality. The two range joins still select full scans.
 statement ok
 INSERT INTO u SELECT g, NULL, NULL FROM generate_series(1001, 1050) g
 
@@ -51,8 +51,8 @@ SELECT t.id, u.id FROM t JOIN u ON u.n = t.d
 3
 2
 
-# A fractional range endpoint drops that half-bound; the residual keeps the answer exact.
-# cost: 282
+# The ordinary nested loop checks all pairs, including fractional range endpoints.
+# cost: 714
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.n < t.d
 ----
@@ -93,7 +93,7 @@ SELECT t.id, u.id FROM t JOIN u ON u.d = t.big
 4
 3
 
-# cost: 285
+# cost: 717
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.d > t.n
 ----

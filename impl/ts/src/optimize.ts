@@ -14,6 +14,7 @@ import type {
   Engine,
   HashJoinPlan,
   IndexOrder,
+  PhysicalJoinStep,
   RExpr,
   ScanBound,
   ScanCandidate,
@@ -666,12 +667,10 @@ type JoinSearchAccess = {
   onIndex: number;
 };
 
-type JoinSearchStep = { algorithm: JoinAlgorithm; onIndices: number[] };
-
 type JoinSearchState = {
   order: number[];
   access: JoinSearchAccess[];
-  steps: JoinSearchStep[];
+  steps: PhysicalJoinStep[];
   estimate: PlanEstimate & { cost: bigint };
   satisfiesQueryOrder: boolean;
 };
@@ -693,6 +692,11 @@ function compareNumberArrays(a: number[], b: number[]): number {
   return a.length - b.length;
 }
 
+function joinAlgorithmRank(state: JoinSearchState, step: number): number {
+  if (state.access[step + 1]!.inl) return 0;
+  return state.steps[step]!.hashJoin !== null ? 1 : 2;
+}
+
 function compareJoinSearchState(a: JoinSearchState, b: JoinSearchState): number {
   let comparison = compareNumberArrays(a.order, b.order);
   if (comparison !== 0) return comparison;
@@ -703,9 +707,8 @@ function compareJoinSearchState(a: JoinSearchState, b: JoinSearchState): number 
       return a.access[i]!.onIndex - b.access[i]!.onIndex;
     }
   }
-  const algorithmRank: Record<JoinAlgorithm, number> = { inl: 0, hash: 1, nested: 2 };
   for (let i = 0; i < a.steps.length; i++) {
-    comparison = algorithmRank[a.steps[i]!.algorithm] - algorithmRank[b.steps[i]!.algorithm];
+    comparison = joinAlgorithmRank(a, i) - joinAlgorithmRank(b, i);
     if (comparison !== 0) return comparison;
     comparison = compareNumberArrays(a.steps[i]!.onIndices, b.steps[i]!.onIndices);
     if (comparison !== 0) return comparison;
@@ -776,7 +779,7 @@ function readyJoinOns(deps: number[][], present: boolean[]): number[][] {
   return ready;
 }
 
-function installJoinSearchState(plan: SelectPlan, rels: ScopeRel[], state: JoinSearchState): void {
+function installJoinSearchState(plan: SelectPlan, state: JoinSearchState): void {
   const n = plan.rels.length;
   plan.phys.relationOrder = [...state.order];
   const present = new Set(state.order);
@@ -792,21 +795,9 @@ function installJoinSearchState(plan: SelectPlan, rels: ScopeRel[], state: JoinS
     if (access.inl) plan.phys.relINLBounds[ordinal] = access.bound;
     else plan.phys.relBounds[ordinal] = access.bound;
   }
-  plan.phys.joinSteps = state.steps.map((step, position) => {
-    const inner = state.order[position + 1]!;
-    const hashJoin =
-      step.algorithm === "hash"
-        ? buildHashJoinPlanForOns(
-            plan,
-            rels,
-            state.order.slice(0, position + 1),
-            inner,
-            step.onIndices,
-            true,
-          )
-        : null;
-    return { onIndices: [...step.onIndices], hashJoin };
-  });
+  // The extension inventory already built the hash keys. The steps and
+  // their ON lists stay immutable when the search grows another prefix.
+  plan.phys.joinSteps = state.steps;
   plan.phys.pkOrdered = false;
   plan.phys.pkReverse = false;
   plan.phys.indexOrder = null;
@@ -814,13 +805,8 @@ function installJoinSearchState(plan: SelectPlan, rels: ScopeRel[], state: JoinS
   plan.phys.topK = null;
 }
 
-function refreshJoinSearchState(
-  plan: SelectPlan,
-  rels: ScopeRel[],
-  state: JoinSearchState,
-  eng: Engine,
-): void {
-  installJoinSearchState(plan, rels, state);
+function refreshJoinSearchState(plan: SelectPlan, state: JoinSearchState, eng: Engine): void {
+  installJoinSearchState(plan, state);
   state.estimate = eng.estimateJoinSearchPrefix(plan, state.order.length, state.estimate);
 }
 
@@ -896,15 +882,14 @@ function expandJoinSearchState(
     )) {
       inl.push({ candidate, onIndex: -1 });
     }
-    const hasHash =
-      buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true) !== null;
-    connected ||= hasHash || inl.length > 0;
-    extensions.push({ inner, inl, hasHash, onIndices });
+    const hashJoin = buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true);
+    connected ||= hashJoin !== null || inl.length > 0;
+    extensions.push({ inner, inl, hashJoin, onIndices });
   }
   // Restrict the next relation, never the algorithms for it (§10.2).
   const out: JoinSearchState[] = [];
-  for (const { inner, inl, hasHash, onIndices } of extensions) {
-    if (connected && !hasHash && inl.length === 0) continue;
+  for (const { inner, inl, hashJoin, onIndices } of extensions) {
+    if (connected && hashJoin === null && inl.length === 0) continue;
     inl.sort((a, b) => {
       const access = compareScanIdentity(a.candidate.identity, b.candidate.identity);
       return access !== 0 ? access : a.onIndex - b.onIndex;
@@ -918,12 +903,12 @@ function expandJoinSearchState(
         inl: true,
         onIndex: choice.onIndex,
       });
-      candidate.steps.push({ algorithm: "inl", onIndices });
-      refreshJoinSearchState(plan, rels, candidate, eng);
+      candidate.steps.push({ hashJoin: null, onIndices });
+      refreshJoinSearchState(plan, candidate, eng);
       out.push(candidate);
     }
     for (const access of scans[inner]!) {
-      if (hasHash) {
+      if (hashJoin !== null) {
         const candidate = cloneJoinSearchState(state);
         candidate.order.push(inner);
         candidate.access.push({
@@ -932,8 +917,8 @@ function expandJoinSearchState(
           inl: false,
           onIndex: -1,
         });
-        candidate.steps.push({ algorithm: "hash", onIndices });
-        refreshJoinSearchState(plan, rels, candidate, eng);
+        candidate.steps.push({ hashJoin, onIndices });
+        refreshJoinSearchState(plan, candidate, eng);
         out.push(candidate);
       }
       const candidate = cloneJoinSearchState(state);
@@ -944,8 +929,8 @@ function expandJoinSearchState(
         inl: false,
         onIndex: -1,
       });
-      candidate.steps.push({ algorithm: "nested", onIndices });
-      refreshJoinSearchState(plan, rels, candidate, eng);
+      candidate.steps.push({ hashJoin: null, onIndices });
+      refreshJoinSearchState(plan, candidate, eng);
       out.push(candidate);
     }
   }
@@ -986,9 +971,54 @@ function initialJoinSearchState(
     estimate: { ...emptyPlanEstimate(), cost: 0n },
     satisfiesQueryOrder: false,
   };
-  refreshJoinSearchState(plan, rels, state, eng);
+  refreshJoinSearchState(plan, state, eng);
   state.satisfiesQueryOrder = nwayDriverSatisfiesOrder(plan, rels, ordinal, snap);
   return state;
+}
+
+function cheaperJoinState(a: JoinSearchState, b: JoinSearchState): boolean {
+  return (
+    a.estimate.cost < b.estimate.cost ||
+    (a.estimate.cost === b.estimate.cost && compareJoinSearchState(a, b) < 0)
+  );
+}
+
+// §10.3. Preserve the cheapest start and give one selective relation a
+// chance to cut fan-out, even if accessing it is relatively expensive.
+function greedyJoinStarts(
+  plan: SelectPlan,
+  rels: ScopeRel[],
+  island: number[],
+  scans: ScanCandidate[][],
+  snap: Snapshot,
+  eng: Engine,
+): JoinSearchState[] {
+  const drivers: JoinSearchState[] = [];
+  let first: JoinSearchState | null = null;
+  for (const ordinal of island) {
+    let best: JoinSearchState | null = null;
+    for (const access of scans[ordinal]!) {
+      const candidate = initialJoinSearchState(plan, rels, ordinal, access, snap, eng);
+      if (best === null || cheaperJoinState(candidate, best)) best = candidate;
+    }
+    if (best === null) continue;
+    drivers.push(best);
+    if (first === null || cheaperJoinState(best, first)) first = best;
+  }
+  if (first === null) return [];
+  let second: JoinSearchState | null = null;
+  for (const driver of drivers) {
+    if (driver === first) continue;
+    const rows = driver.estimate.rows;
+    if (rows >= first.estimate.rows && pushedFilter(plan, driver.order[0]!).glob === null) continue;
+    if (
+      second === null ||
+      rows < second.estimate.rows ||
+      (rows === second.estimate.rows && cheaperJoinState(driver, second))
+    )
+      second = driver;
+  }
+  return second === null ? [first] : [first, second];
 }
 
 function searchJoinIsland(
@@ -1005,7 +1035,14 @@ function searchJoinIsland(
   for (const ordinal of island) {
     scans[ordinal] = inventoryJoinScanCandidates(plan, rels[ordinal]!, snap, eng);
   }
-  let winner: JoinSearchState | null = null;
+  function completionCost(state: JoinSearchState): bigint {
+    if (state.order.length !== plan.rels.length) return state.estimate.cost;
+    installJoinSearchState(plan, state);
+    plan.phys.joinPkOrdered =
+      state.satisfiesQueryOrder && joinPkOrderedForCandidate(plan, rels, snap);
+    return eng.estimateSelectPlanCost(plan);
+  }
+  let completed: JoinSearchState[];
   if (island.length <= JOIN_DP_LIMIT) {
     const frontiers: JoinSearchState[][] = Array.from(
       { length: (1 << island.length) * 2 },
@@ -1053,54 +1090,51 @@ function searchJoinIsland(
       }
     }
     const full = (1 << island.length) - 1;
-    const completed = [
+    completed = [
       ...frontiers[joinFrontierIndex(full, false)]!,
       ...frontiers[joinFrontierIndex(full, true)]!,
-    ].sort(compareJoinSearchState);
+    ];
+  } else {
+    const starts =
+      prefix === null ? greedyJoinStarts(plan, rels, island, scans, snap, eng) : [prefix];
+    const targetLength = (prefix?.order.length ?? 0) + island.length;
+    let winner: JoinSearchState | null = null;
     let winnerCost = 0n;
-    for (const state of completed) {
-      let cost = state.estimate.cost;
-      if (state.order.length === plan.rels.length) {
-        installJoinSearchState(plan, rels, state);
-        plan.phys.joinPkOrdered =
-          state.satisfiesQueryOrder && joinPkOrderedForCandidate(plan, rels, snap);
-        cost = eng.estimateSelectPlanCost(plan);
+    // Try the selective start first. Without LIMIT the prefix cost
+    // is a lower bound on the completed score (§10.3).
+    for (let state of starts.reverse()) {
+      while (state.order.length < targetLength) {
+        if (winner !== null && plan.limit === null && state.estimate.cost > winnerCost)
+          return winner;
+        // The inventory is already in structural order. Keep the first minimum.
+        const next = expandJoinSearchState(plan, rels, state, island, deps, scans, snap, eng);
+        if (next.length === 0) return null;
+        state = next[0]!;
+        for (const candidate of next) {
+          if (candidate.estimate.cost < state.estimate.cost) state = candidate;
+        }
       }
-      if (winner === null || cost < winnerCost) {
+      if (starts.length === 1) return state;
+      const cost = completionCost(state);
+      if (
+        winner === null ||
+        cost < winnerCost ||
+        (cost === winnerCost && compareJoinSearchState(state, winner) < 0)
+      ) {
         winner = state;
         winnerCost = cost;
       }
     }
-  } else {
-    if (prefix !== null) {
-      winner = prefix;
-    } else {
-      const drivers: JoinSearchState[] = [];
-      for (const ordinal of island) {
-        for (const access of scans[ordinal]!) {
-          drivers.push(initialJoinSearchState(plan, rels, ordinal, access, snap, eng));
-        }
-      }
-      drivers.sort((a, b) =>
-        a.estimate.cost === b.estimate.cost
-          ? compareJoinSearchState(a, b)
-          : a.estimate.cost < b.estimate.cost
-            ? -1
-            : 1,
-      );
-      winner = drivers[0] ?? null;
-    }
-    const targetLength = (prefix?.order.length ?? 0) + island.length;
-    while (winner !== null && winner.order.length < targetLength) {
-      const next = expandJoinSearchState(plan, rels, winner, island, deps, scans, snap, eng).sort(
-        (a, b) =>
-          a.estimate.cost === b.estimate.cost
-            ? compareJoinSearchState(a, b)
-            : a.estimate.cost < b.estimate.cost
-              ? -1
-              : 1,
-      );
-      winner = next[0] ?? null;
+    return winner;
+  }
+  if (completed.length === 1) return completed[0]!;
+  let winner: JoinSearchState | null = null;
+  let winnerCost = 0n;
+  for (const state of completed.sort(compareJoinSearchState)) {
+    const cost = completionCost(state);
+    if (winner === null || cost < winnerCost) {
+      winner = state;
+      winnerCost = cost;
     }
   }
   return winner;
@@ -1156,23 +1190,18 @@ function appendFixedJoinRelation(
     next.access.push(access);
     // Include the authored join ordinal even for ON-less barrier steps so LEFT/RIGHT/FULL and the
     // exact INNER/CROSS spelling remain recoverable by the mixed-tree estimator/executor.
-    next.steps.push({
-      algorithm: inlBound === null ? "nested" : "inl",
-      onIndices: [ordinal - 1],
-    });
+    next.steps.push({ hashJoin: null, onIndices: [ordinal - 1] });
   }
   next.satisfiesQueryOrder = false;
-  refreshJoinSearchState(plan, rels, next, eng);
+  refreshJoinSearchState(plan, next, eng);
   if (inlBound === null || state === null) return next;
   // Keep the probe with its joint ON/WHERE proof. All alternatives append
   // the same edge, preserving the authored join kind and predicate.
   let winner = next;
   const onIndices = [ordinal - 1];
-  const hasHash =
-    buildHashJoinPlanForOns(plan, rels, state.order, ordinal, onIndices, true) !== null;
+  const hashJoin = buildHashJoinPlanForOns(plan, rels, state.order, ordinal, onIndices, true);
   for (const scan of inventoryJoinScanCandidates(plan, rels[ordinal]!, snap, eng)) {
-    for (const algorithm of ["hash", "nested"] as const) {
-      if (!hasHash && algorithm === "hash") continue;
+    for (const hash of hashJoin === null ? [null] : [hashJoin, null]) {
       const candidate = cloneJoinSearchState(state);
       candidate.order.push(ordinal);
       candidate.access.push({
@@ -1181,16 +1210,10 @@ function appendFixedJoinRelation(
         inl: false,
         onIndex: -1,
       });
-      candidate.steps.push({ algorithm, onIndices });
+      candidate.steps.push({ hashJoin: hash, onIndices });
       candidate.satisfiesQueryOrder = false;
-      refreshJoinSearchState(plan, rels, candidate, eng);
-      if (
-        candidate.estimate.cost < winner.estimate.cost ||
-        (candidate.estimate.cost === winner.estimate.cost &&
-          compareJoinSearchState(candidate, winner) < 0)
-      ) {
-        winner = candidate;
-      }
+      refreshJoinSearchState(plan, candidate, eng);
+      if (cheaperJoinState(candidate, winner)) winner = candidate;
     }
   }
   return winner;
@@ -1262,7 +1285,7 @@ function ruleCostedNWayJoin(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, 
     }
   }
   if (state === null) return;
-  installJoinSearchState(plan, rels, state);
+  installJoinSearchState(plan, state);
   plan.phys.joinPkOrdered =
     state.satisfiesQueryOrder && joinPkOrderedForCandidate(plan, rels, snap);
 }

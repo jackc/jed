@@ -69,7 +69,7 @@ WITH c AS MATERIALIZED (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) SELE
 
 # A LATERAL body run once per outer row: the subquery runs once, the key set reads its values on
 # every run.
-# cost: 522
+# cost: 538
 query II rowsort
 SELECT o.id, l.v FROM o, LATERAL (SELECT v FROM big WHERE id IN (SELECT k FROM pick) AND id > o.id * 10) AS l
 ----
@@ -113,7 +113,7 @@ SELECT d.id, d.m FROM (SELECT id, (SELECT max(k) FROM pick) AS m FROM o) AS d
 1500
 
 # In a LATERAL body's WHERE, once for the statement although the body runs per outer row.
-# cost: 96
+# cost: 104
 query II rowsort
 SELECT o.id, l.n FROM o, LATERAL (SELECT count(*) AS n FROM pick WHERE k < (SELECT min(k) FROM pick) + o.id * 10) AS l
 ----

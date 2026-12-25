@@ -20,7 +20,7 @@ statement ok
 INSERT INTO b VALUES (10, 1, 100), (11, 2, 200), (12, 3, 300), (13, 5, 500), (14, 5, 501), (15, 7, 700), (16, 4, 4000), (17, 6, 60)
 
 # Integer division by a literal outside {0, −1} cannot trap, so the conjunct runs as `a` is read.
-# cost: 62
+# cost: 72
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k / 2 = 1 ORDER BY b.w
 ----
@@ -29,7 +29,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k / 2 = 1 ORDER BY b.w
 3
 300
 
-# cost: 88
+# cost: 102
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k % 2 = 0 ORDER BY b.w
 ----
@@ -44,7 +44,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k % 2 = 0 ORDER BY b.w
 
 # The same, with the divisor bound as a parameter: the custom plan reads its value.
 # params: 2
-# cost: 88
+# cost: 102
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k % $1 = 0 ORDER BY b.w
 ----
@@ -74,7 +74,7 @@ statement error 22012
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k % $1 = 1
 
 # A regular expression whose literal pattern compiled at resolve moves.
-# cost: 186
+# cost: 199
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ '^ab' ORDER BY b.w
 ----
@@ -94,7 +94,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s !~* 'B' ORDER BY b.w
 
 # A parameter pattern is compiled from its bound value at plan time; one that compiles moves.
 # params: 'a.$'
-# cost: 230
+# cost: 240
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ $1 ORDER BY b.w
 ----
@@ -109,7 +109,7 @@ statement error 2201B
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s ~ $1
 
 # The further non-trapping built-ins.
-# cost: 124
+# cost: 139
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE left(a.s, 2) = 'ab' OR right(a.s, 1) = 'a' ORDER BY b.w
 ----
@@ -124,7 +124,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE left(a.s, 2) = 'ab' OR righ
 5
 501
 
-# cost: 87
+# cost: 100
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE to_hex(a.k) = '4' OR sign(a.d) = -1 ORDER BY b.w
 ----
@@ -135,14 +135,14 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE to_hex(a.k) = '4' OR sign(a
 4
 4000
 
-# cost: 61
+# cost: 70
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE scale(a.d) = 1 AND min_scale(a.d) = 1 AND trim_scale(a.d) = 1.5 ORDER BY b.w
 ----
 1
 100
 
-# cost: 54
+# cost: 63
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE uuid_extract_version(a.u) = 4 AND length(sha256(a.bt)) = 32 ORDER BY b.w
 ----
@@ -150,7 +150,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE uuid_extract_version(a.u) =
 100
 
 # The timestamp, date and interval renders.
-# cost: 72
+# cost: 82
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.dt AS text) LIKE '2024-%' AND CAST(a.ts AS text) LIKE '% 12:%' ORDER BY b.w
 ----
@@ -159,7 +159,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.dt AS text) LIKE '20
 4
 4000
 
-# cost: 65
+# cost: 74
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.iv AS text) = '1 day' ORDER BY b.w
 ----

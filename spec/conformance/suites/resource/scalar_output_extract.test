@@ -57,7 +57,7 @@ SELECT js->>'o' FROM t
 {"k": 1}
 
 # jsonb_each_text renders each container member: 15 bytes for a, 13 for o, nothing for the string s.
-# cost: 63
+# cost: 69
 query TT nosort
 SELECT key, value FROM t, jsonb_each_text(t.j) ORDER BY key
 ----
@@ -69,7 +69,7 @@ s
 q"r
 
 # jsonb_array_elements_text renders the container element {"x": "y"} (10 bytes); the number 1 is free.
-# cost: 17
+# cost: 21
 query T nosort
 SELECT value FROM t, jsonb_array_elements_text(t.j->'a')
 ----

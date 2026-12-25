@@ -31,18 +31,18 @@ EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE ord_value
 0
 Nested Loop
 inner; on=(#0 = #5); output=[#0, #6]
-1
-33
-1
-Scan a
-Full scan; touched=2; filter=(ord_value(#1) > 1)
-2
-16
+5
+36
 1
 Scan b
 Full scan; touched=2
 5
 6
+1
+Scan a
+Index-nested-loop PK bound: id = join; touched=2; filter=(ord_value(#1) > 1)
+5
+20
 
 # step_value declares nothing, so it may trap: its conjunct stays in the residual Filter, evaluated
 # only on joined rows.
@@ -78,26 +78,26 @@ EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.o::i64 
 0
 Filter
 filter=(step_value(#2) > 1); output=[#0, #6]
-1
-35
+4
+45
 1
 Nested Loop
 inner; on=(#0 = #5)
-1
-32
-2
-Scan a
-Full scan; touched=3; filter=(ord_value(#1) > 1)
-2
-16
+5
+31
 2
 Scan b
 Full scan; touched=2
 5
 6
+2
+Scan a
+Index-nested-loop PK bound: id = join; touched=3; filter=(ord_value(#1) > 1)
+5
+20
 
 # Moving changes only where the conjunct runs and what it costs, never the rows.
-# cost: 64
+# cost: 81
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE ord_value(a.o) > 1 ORDER BY a.id
 ----
@@ -108,7 +108,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE ord_value(a.o) > 1 ORDER BY
 4
 400
 
-# cost: 74
+# cost: 99
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE step_value(a.s) > 1 ORDER BY a.id
 ----
@@ -126,18 +126,18 @@ EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE flag_valu
 0
 Nested Loop
 inner; on=(#0 = #5); output=[#0, #6]
-1
-28
-1
-Scan a
-Full scan; touched=2; filter=flag_value(#3)
-2
-11
+5
+31
 1
 Scan b
 Full scan; touched=2
 5
 6
+1
+Scan a
+Index-nested-loop PK bound: id = join; touched=2; filter=flag_value(#3)
+5
+15
 
 # ---- into a derived table's body ----------------------------------------------------------------
 

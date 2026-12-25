@@ -22,13 +22,14 @@ const CASES: &[(&str, Option<&[&str]>)] = &[
         Some(&["2"]),
     ),
     ("SELECT sum(length(body)) FROM t", None),
-    // Join: b.body is no join key, so it is read only where the CASE takes it.
+    // An expression key keeps this a buffered join even when a PK probe
+    // would be cheaper. Only the CASE arm reads b.body.
     (
-        "SELECT a.id, CASE WHEN a.id > 2 THEN length(b.body) END FROM t a JOIN t b ON a.id = b.id",
+        "SELECT a.id, CASE WHEN a.id > 2 THEN length(b.body) END FROM t a JOIN t b ON a.id + 1 = b.id + 1",
         Some(&["1|NULL", "2|NULL", "3|600", "4|4"]),
     ),
     (
-        "SELECT a.id, length(b.body) FROM t a JOIN t b ON a.id = b.id",
+        "SELECT a.id, length(b.body) FROM t a JOIN t b ON a.id + 1 = b.id + 1",
         None,
     ),
     // Window: the window reads only its key and the projection reads body only for rows 3 and 4.

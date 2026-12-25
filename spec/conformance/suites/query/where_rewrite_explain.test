@@ -26,27 +26,27 @@ EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.v >= 20 AND b.w IS 
 Sort
 keys=2
 1
-38
+49
 1
 Filter
 conjuncts=1
 1
-29
+40
 2
-Nested Loop
-inner; on:conjuncts=1
+Hash Join
+inner; keys=1; on:conjuncts=1
 1
-28
-3
-Scan a
-Full scan; touched=3; filter:conjuncts=1
-2
-9
+39
 3
 Scan b
 Full scan; touched=3; filter:conjuncts=1
 4
 11
+3
+Scan a
+Full scan; touched=3; filter:conjuncts=1
+2
+9
 
 # VERBOSE spells each pushed filter in global column slots, left-deep in source order.
 query ITTII nosort
@@ -56,17 +56,17 @@ EXPLAIN (VERBOSE) SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.v >= 20 A
 Sort
 keys=2; output=[#0, #3]
 1
-40
+44
 1
 Filter
 filter=(#2 > #5)
 1
-31
+35
 2
 Nested Loop
 inner; on=(#1 = #4)
 1
-30
+34
 3
 Scan a
 Full scan; touched=3; filter=((#2 >= 20) and (#2 < 50))
@@ -87,12 +87,12 @@ EXPLAIN SELECT a.id, b.id FROM a CROSS JOIN b WHERE a.id <= 2 AND b.w > 4 ORDER 
 Sort
 keys=2
 4
-52
+60
 1
 Nested Loop
 cross
 4
-16
+24
 2
 Scan a
 PK bound: id <= 2; touched=1; filter:conjuncts=1
@@ -144,29 +144,29 @@ EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE 100 / b.w > 0 ORDER B
 Sort
 keys=2
 1
-42
+54
 1
 Filter
 conjuncts=1
 1
-33
+45
 2
-Nested Loop
-inner; on:conjuncts=1
+Hash Join
+inner; keys=1; on:conjuncts=1
 1
-31
-3
-Scan a
-Full scan; touched=2
-4
-5
+43
 3
 Scan b
 Full scan; touched=3
 5
 6
+3
+Scan a
+Full scan; touched=2
+4
+5
 
-# cost: 55
+# cost: 73
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE 100 / b.w > 0 ORDER BY a.id, b.id
 ----
@@ -181,36 +181,36 @@ EXPLAIN ANALYZE SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.v >= 20 AND
 ----
 0
 Analyze
-cost=37 rows=1
+cost=48 rows=1
 1
-37
-37
+48
+48
 1
 Sort
 keys=2
 1
-37
-37
+48
+48
 2
-Nested Loop
-inner; on:conjuncts=1
+Hash Join
+inner; keys=1; on:conjuncts=1
 1
-28
-28
-3
-Scan a
-Full scan; touched=3; filter:conjuncts=1
-2
-9
-9
+39
+39
 3
 Scan b
 Full scan; touched=3; filter:conjuncts=1
 4
 11
 11
+3
+Scan a
+Full scan; touched=3; filter:conjuncts=1
+2
+9
+9
 
-# An index-nested-loop inner evaluates its pushed filter on each per-outer-row fetch.
+# The inner scan evaluates the pushed filter once per b row before the hash build.
 statement ok
 CREATE TABLE o (id i32 PRIMARY KEY, bid i32)
 
@@ -222,22 +222,22 @@ EXPLAIN ANALYZE SELECT o.id, b.id FROM o JOIN b ON b.id = o.bid WHERE b.w > 0 OR
 ----
 0
 Analyze
-cost=46 rows=2
+cost=62 rows=2
 1
-33
-46
+44
+62
 1
 Sort
 keys=1
 1
-33
-46
+44
+62
 2
-Nested Loop
-inner; on:conjuncts=1
+Hash Join
+inner; keys=1; on:conjuncts=1
 1
-24
-28
+35
+44
 3
 Scan o
 Full scan; touched=2
@@ -360,17 +360,17 @@ EXPLAIN (VERBOSE) SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE b.w IS NOT 
 Sort
 keys=2; output=[#0, #3]
 1
-69
+93
 1
 Filter
 filter=(((#0 <> #3) and ((#2 + 0) > 15)) and ((#2 + 0) < 35))
 1
-60
+84
 2
-Nested Loop
-inner; on=(#1 = #4)
+Hash Join
+inner; keys=1; on=(#1 = #4)
 4
-32
+56
 3
 Scan a
 Full scan; touched=3

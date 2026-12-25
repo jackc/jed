@@ -168,6 +168,9 @@ type planEstimate struct {
 func (e planEstimate) cost() int64 {
 	var cost int64
 	for i, count := range e.units {
+		if count == 0 {
+			continue
+		}
 		cost = satEstimateAdd(cost, satEstimateMul(count, estimatorUnitWeights[i]))
 	}
 	return cost
@@ -3240,6 +3243,9 @@ func (db *engine) estimateJoinTree(sp *selectPlan, n int, ctx *estimateCTECtx) e
 	root := addPlanEstimates(left.root, right.root)
 	root.rows, root.logicalRows = rows, logicalRows
 	invocations := physicalPairs
+	if !boundByOuter {
+		addPlanUnit(&root, estimatorUnitNestedPair, invocations)
+	}
 	addPlanUnit(&root, estimatorUnitOperatorEval, satEstimateMul(estimatorOperatorNodes(on), invocations))
 	db.addExpressionSubqueries(&root, on, invocations, ctx)
 	return parentEstimatedPlan(root, left, right)
@@ -3346,6 +3352,8 @@ func (db *engine) estimateNWayJoinStep(sp *selectPlan, n int, ctx *estimateCTECt
 		// LEFT adds unmatched rows, while a streaming INNER prefix can stop early.
 		invocations = min64(matches, deliveredRows)
 		db.addHashJoinUnits(&root, sp, step.hashJoin, innerPerCall.root.rows, outerCalls, invocations)
+	} else if !boundByOuter {
+		addPlanUnit(&root, estimatorUnitNestedPair, invocations)
 	}
 	onNodes := int64(0)
 	for _, onIndex := range step.onIndices {
@@ -3435,6 +3443,8 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 		// LEFT adds unmatched rows, while a streaming INNER prefix can stop early.
 		invocations = min64(matches, deliveredRows)
 		db.addHashJoinUnits(&root, sp, sp.phys.hashJoin, innerPerCall.root.rows, outerCalls, invocations)
+	} else if !boundByOuter {
+		addPlanUnit(&root, estimatorUnitNestedPair, invocations)
 	}
 	addPlanUnit(&root, estimatorUnitOperatorEval, satEstimateMul(estimatorOperatorNodes(on), invocations))
 	db.addExpressionSubqueries(&root, on, invocations, ctx)

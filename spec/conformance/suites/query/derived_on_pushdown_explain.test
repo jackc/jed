@@ -151,40 +151,40 @@ query ITTII nosort
 EXPLAIN SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND a.v >= 20 AND b.w IS NOT NULL
 ----
 0
-Nested Loop
-inner; on:conjuncts=1
+Hash Join
+inner; keys=1; on:conjuncts=1
 1
-29
-1
-Scan a
-Full scan; touched=3; filter:conjuncts=1
-2
-9
+40
 1
 Scan b
 Full scan; touched=3; filter:conjuncts=1
 4
 11
+1
+Scan a
+Full scan; touched=3; filter:conjuncts=1
+2
+9
 
 # VERBOSE spells the residual ON and each pushed filter.
 query ITTII nosort
 EXPLAIN (VERBOSE) SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND a.v >= 20 AND b.w IS NOT NULL
 ----
 0
-Nested Loop
-inner; on=(#1 = #4); output=[#0, #3]
+Hash Join
+inner; keys=1; on=(#1 = #4); output=[#0, #3]
 1
-29
-1
-Scan a
-Full scan; touched=3; filter=(#2 >= 20)
-2
-9
+40
 1
 Scan b
 Full scan; touched=3; filter=(#5 is not null)
 4
 11
+1
+Scan a
+Full scan; touched=3; filter=(#2 >= 20)
+2
+9
 
 # Nothing remains of the ON, so the join renders only its kind.
 query ITTII nosort
@@ -194,7 +194,7 @@ EXPLAIN SELECT a.id, b.id FROM a JOIN b ON b.w = 0
 Nested Loop
 inner
 4
-20
+28
 1
 Scan a
 Full scan; touched=1
@@ -235,7 +235,7 @@ EXPLAIN SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND a.v >= 20
 Nested Loop
 left; on:conjuncts=2
 4
-75
+115
 1
 Scan a
 Full scan; touched=3

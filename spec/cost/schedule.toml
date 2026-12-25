@@ -476,3 +476,8 @@ event  = "blocking ordering work"
 id     = "state_entry"
 weight = 12
 event  = "new grouped or distinct state"
+
+[[unit]]
+id     = "nested_pair"
+weight = 2
+event  = "ordinary SELECT nested-loop candidate pair visited before ON, including CROSS and lateral"

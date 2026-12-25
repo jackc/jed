@@ -302,17 +302,17 @@ EXPLAIN SELECT r.id FROM targets p CROSS JOIN targets t LEFT JOIN readings r ON 
 Filter
 conjuncts=1
 6
-440
+448
 1
 Nested Loop
 left; on:conjuncts=1
 12
-434
+442
 2
 Nested Loop
 cross
 4
-6
+14
 3
 Scan targets
 Full scan; touched=1

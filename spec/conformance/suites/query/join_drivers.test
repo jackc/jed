@@ -1,0 +1,193 @@
+# Join costs and physical choices are Jed-specific (estimator.md §§8 and 10).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.qualified_column, query.table_alias, query.set_returning, query.join_inner, query.index_nested_loop, query.hash_join, query.where_eq, query.explain, query.explain_analyze, expr.arithmetic, types.i64, resource.cost_metering, resource.cost_limit
+
+statement ok
+CREATE TABLE js_one (id bigint PRIMARY KEY)
+
+statement ok
+CREATE TABLE js_fact (id bigint PRIMARY KEY, k bigint)
+
+statement ok
+CREATE TABLE js_dim (id bigint PRIMARY KEY, flag bigint)
+
+statement ok
+INSERT INTO js_one VALUES (1)
+
+statement ok
+INSERT INTO js_fact SELECT g, 1 FROM generate_series(1, 1000) AS g
+
+statement ok
+INSERT INTO js_dim SELECT g, g % 100 FROM generate_series(1, 100) AS g
+
+# The cheap one-row start would need to scan all of js_fact on its unindexed
+# key. The second start visits one filtered dimension row and eight PK hits.
+# max_cost: 500
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM js_one a
+JOIN js_fact f ON a.id=f.k
+JOIN js_dim d ON d.id=f.id
+JOIN js_dim p ON p.id=f.id
+JOIN js_dim q ON q.id=f.id
+JOIN js_dim r ON r.id=f.id
+JOIN js_dim s ON s.id=f.id
+JOIN js_dim t ON t.id=f.id
+JOIN js_dim u ON u.id=f.id WHERE d.flag=1
+----
+0
+Analyze
+cost=227 rows=1
+1
+227
+227
+1
+Aggregate
+groups=0 aggs=1
+1
+227
+227
+2
+Nested Loop
+inner; on:conjuncts=1
+1
+225
+225
+3
+Nested Loop
+inner; on:conjuncts=1
+1
+222
+222
+4
+Nested Loop
+inner; on:conjuncts=1
+1
+219
+219
+5
+Nested Loop
+inner; on:conjuncts=1
+1
+216
+216
+6
+Nested Loop
+inner; on:conjuncts=1
+1
+213
+213
+7
+Nested Loop
+inner; on:conjuncts=1
+1
+210
+210
+8
+Nested Loop
+inner; on:conjuncts=1
+1
+207
+207
+9
+Nested Loop
+inner; on:conjuncts=1
+1
+204
+204
+10
+Scan js_dim
+Full scan; touched=2; filter:conjuncts=1
+1
+201
+201
+10
+Scan js_fact
+Index-nested-loop PK bound: id = join; touched=2
+1
+2
+2
+9
+Scan js_one
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+2
+8
+Scan js_dim
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+2
+7
+Scan js_dim
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+2
+6
+Scan js_dim
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+2
+5
+Scan js_dim
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+2
+4
+Scan js_dim
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+2
+3
+Scan js_dim
+Index-nested-loop PK bound: id = join; touched=1
+1
+2
+2
+
+statement ok
+CREATE TABLE jp_small (id bigint PRIMARY KEY, k bigint)
+
+statement ok
+INSERT INTO jp_small SELECT g, g FROM generate_series(1, 8) AS g
+
+# Both scans visit eight rows. A nested loop would charge 64 pairs and
+# 64 predicates. The one-key hash needs just eight verifications at runtime.
+# max_cost: 500
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM jp_small a
+JOIN jp_small b ON a.k=b.k
+----
+0
+Analyze
+cost=171 rows=1
+1
+136
+171
+1
+Aggregate
+groups=0 aggs=1
+1
+136
+171
+2
+Hash Join
+inner; keys=1; on:conjuncts=1
+1
+134
+162
+3
+Scan jp_small
+Full scan; touched=1
+8
+9
+9
+3
+Scan jp_small
+Full scan; touched=1
+8
+9
+9

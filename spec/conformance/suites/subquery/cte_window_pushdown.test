@@ -271,7 +271,7 @@ WITH c AS (SELECT id, k, v FROM t) SELECT * FROM c WHERE c.id = 5
 NULL
 
 # The same through a join: c's conjunct moves into its body, and the hash join reads only its rows.
-# cost: 65
+# cost: 87
 query II nosort
 WITH c AS (SELECT id, k FROM t) SELECT c.id, u.w FROM c JOIN u ON c.k = u.id WHERE c.id < 5 ORDER BY c.id
 ----
@@ -395,7 +395,7 @@ SELECT s.id, s.v FROM (WITH c AS (SELECT id, v FROM t) SELECT id, v FROM c WHERE
 70
 
 # The NULL-extended side of a LEFT JOIN keeps a WHERE conjunct outside; its ON conjunct moves in.
-# cost: 56
+# cost: 80
 query II nosort
 WITH c AS (SELECT id, k FROM t) SELECT u.id, c.id FROM u LEFT JOIN c ON c.k = u.id AND c.id > 8 ORDER BY u.id, c.id
 ----

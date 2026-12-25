@@ -4,7 +4,7 @@ package jed
 // <query> (spec/design/cte.md, spec/design/recursive-cte.md). The row/name/error assertions and the
 // inline/materialize cost contract live in the shared conformance corpus
 // (spec/conformance/suites/cte/*.test). What remains here is what the corpus cannot express: the
-// MATERIALIZED / NOT MATERIALIZED hint cost split (43/23), and — for WITH RECURSIVE — the
+// MATERIALIZED / NOT MATERIALIZED hint cost split (43/41), and — for WITH RECURSIVE — the
 // cost-ceiling termination of a non-terminating recursion (54P01) and the inert materialization hint.
 
 import "testing"
@@ -50,10 +50,10 @@ func TestCteMaterializedHintForcesBuffering(t *testing.T) {
 		t.Errorf("MATERIALIZED cost got %d want 43", got)
 	}
 	// NOT MATERIALIZED forces a two-reference CTE to inline (each reference re-runs the body): two
-	// bodies (2x7) + 9 row_produced = 23 (vs the materialized 34).
+	// bodies (2x7) + 18 pair units + 9 row_produced = 41 (vs materialized 52).
 	if got := cteCost(t, db,
-		"WITH c AS NOT MATERIALIZED (SELECT id FROM t) SELECT a.id, b.id FROM c a CROSS JOIN c b"); got != 23 {
-		t.Errorf("NOT MATERIALIZED cost got %d want 23", got)
+		"WITH c AS NOT MATERIALIZED (SELECT id FROM t) SELECT a.id, b.id FROM c a CROSS JOIN c b"); got != 41 {
+		t.Errorf("NOT MATERIALIZED cost got %d want 41", got)
 	}
 }
 

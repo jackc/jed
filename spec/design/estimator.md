@@ -704,8 +704,10 @@ The following rules cover additional units:
 Join candidates count their different repetition shapes explicitly:
 
 - the current materializing nested loop scans each base input once, evaluates its ON expression for
-  every saturated Cartesian candidate pair, and emits the §7.2 join-row estimate; unmetered loop
-  control and row concatenation add nothing;
+  every candidate pair, charges one `nested_pair` per visited pair even without ON, and emits
+  the §7.2 join-row estimate. Count the saturated product, scaled for an ordered prefix.
+  For a lateral inner, count the repeated inner rows once. Hash and index probes have their
+  own charges and never add this unit. Unmatched outer rows add no pair.
 - an index nested loop multiplies the inner access candidate's structural reads, access-method
   units, fetched rows, and residual/ON invocations by outer rows, in outer-row order; and
 - a hash join scans each input once, charges `hash_build` for build rows/bytes and `hash_probe` for
@@ -1118,7 +1120,7 @@ algorithm and ordinary access for each retained member. Drivers and fixed steps
 are unchanged.
 
 An unconnected scan can look cheap because a product without a predicate
-pays no predicate units. Repeating that choice can multiply several full
+pays for pair visits but no predicate units. Repeating that choice can multiply several full
 tables before reaching the first selective join. The rule trades the possible
 benefit of a small early product for less planning work and fewer such plans.
 It is a restriction on orders, independent of the cost tie breaker. It does
@@ -1168,22 +1170,28 @@ uses the complete SELECT pipeline, including the final ordering/LIMIT rule, then
 
 ### 10.3 Larger islands
 
-For a larger island:
+Keep the same connected extensions as §10.2. Use at most **two** greedy starts.
+For a post-fence island the fixed prefix is the only start. Apply the following
+selection rules to an initial island.
 
-1. choose the cheapest one-relation driver candidate;
-2. repeatedly append the not-yet-chosen relation plus legal access/join algorithm producing the
-   cheapest new cumulative plan; and
-3. break every tie by §9.
+1. Choose the lowest estimated cost access for each source, with §9 structural ties.
+   Call the cheapest of these the primary driver.
+2. Among the remaining sources consider those with a scan-pushed filter or fewer
+   estimated physical output rows than the primary driver. Take the smallest physical
+   output, breaking ties by cost then §9. If none qualify, omit the second search.
+   This gives a selective scan a chance even when its own access is expensive.
+3. From each start repeatedly choose the extension with lowest cumulative prefix
+   cost, then §9. Keep one state per start. Compare completed states exactly as in
+   §10.2, including the full SELECT pipeline at the final island and §9 on ties.
+   Evaluate the selective start first when present. Without LIMIT, every
+   extension and the final pipeline add nonnegative units. Stop the remaining
+   walk as soon as its prefix cost is strictly greater than the completed
+   score. Equality must still reach the structural tie breaker. With LIMIT
+   finish both walks, since the final step can receive a discount.
 
-This deterministic cheapest-next fallback is polynomial and uses no random/GEQO path. Eight follows
-PostgreSQL's default join-collapse boundary; the overriding reason for not adopting GEQO beyond it
-is cross-core identity and reproducibility.
-
-For a post-fence island, the already-fixed prefix is the driver state and step 1 is omitted. Greedy
-selection retains one state. Every round applies the connected extension rule in §10.2,
-then inventories retained source ordinals,
-access identities, and algorithms in the same order as §10.2 and retains the first minimum under
-§9. Planning exposes no counter or timing-dependent early exit.
+This bounds the number of greedy walks independently of join count. The DP limit
+stays eight. A larger subset search can cost more to prepare than many executions
+would save. The search never uses elapsed time, machine features or session history.
 
 ### 10.4 Final ordering and LIMIT
 

@@ -300,6 +300,8 @@ test("cost schedule matches spec/cost/schedule.toml", () => {
         return COSTS.hashBuild;
       case "hash_probe":
         return COSTS.hashProbe;
+      case "nested_pair":
+        return COSTS.nestedPair;
       case "aggregate_accumulate":
         return COSTS.aggregateAccumulate;
       case "generated_row":

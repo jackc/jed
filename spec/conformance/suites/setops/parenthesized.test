@@ -165,7 +165,7 @@ WITH RECURSIVE r (n) AS ((SELECT 1) UNION ALL (SELECT n + 1 FROM r WHERE n < 3))
 3
 
 # A recursive term's own ORDER BY / LIMIT applies per iteration (to each step's new rows).
-# cost: 65
+# cost: 77
 query I rowsort
 WITH RECURSIVE r (n) AS ((SELECT 1) UNION ALL (SELECT n + k FROM r CROSS JOIN (VALUES (1), (10)) AS v (k) WHERE n < 30 ORDER BY 1 DESC LIMIT 1)) SELECT n FROM r
 ----
@@ -256,7 +256,7 @@ SELECT s.a FROM ((SELECT a FROM t ORDER BY a LIMIT 1) UNION ALL (SELECT a FROM u
 
 # A FROM `(` whose inner `(SELECT …)` is followed by an alias or a join keyword is still a
 # parenthesized join.
-# cost: 3
+# cost: 5
 query II rowsort
 SELECT * FROM ((SELECT 1 AS x) AS l CROSS JOIN (SELECT 2 AS y) AS r)
 ----

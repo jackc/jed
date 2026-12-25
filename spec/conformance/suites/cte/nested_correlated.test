@@ -188,7 +188,7 @@ SELECT o.id, (WITH c AS (SELECT o.x AS v) SELECT v FROM c) FROM o ORDER BY o.id
 NULL
 
 # Materialized: per outer row the body runs once and each of the two references scans the buffer.
-# cost: 60
+# cost: 70
 query II nosort
 SELECT o.id, (WITH c AS (SELECT t.n FROM t WHERE t.n > o.x) SELECT count(*) FROM c c1, c c2) FROM o ORDER BY o.id
 ----

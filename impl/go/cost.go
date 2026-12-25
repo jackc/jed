@@ -268,6 +268,19 @@ func (m *costMeter) chargeFixedRun(left int, units int64) (int, error) {
 	return 1, nil
 }
 
+// joinCandidate checks the ordinary nested-loop budget even for a CROSS
+// product with no expression to evaluate. Probes have their own charges.
+func (m *costMeter) joinCandidate(ordinary bool) error {
+	if !ordinary {
+		return m.PollStep()
+	}
+	if err := m.Step(); err != nil {
+		return err
+	}
+	m.Charge(costs.NestedPair)
+	return nil
+}
+
 // PollStep samples work that has no deterministic cost guard at this point.
 func (m *costMeter) PollStep() error {
 	if m.cancel != nil {

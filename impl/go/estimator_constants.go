@@ -71,7 +71,7 @@ var estimatorAccessPathOrder = [...]string{
 	"full",
 }
 
-const estimatorUnitCount = 35
+const estimatorUnitCount = 36
 const (
 	estimatorUnitStorageRowRead      = 0
 	estimatorUnitStatisticsValue     = 1
@@ -108,6 +108,7 @@ const (
 	estimatorUnitValueBlock          = 32
 	estimatorUnitOrderWork           = 33
 	estimatorUnitStateEntry          = 34
+	estimatorUnitNestedPair          = 35
 )
 
 var estimatorUnitIDs = [...]string{
@@ -146,6 +147,7 @@ var estimatorUnitIDs = [...]string{
 	"value_block",
 	"order_work",
 	"state_entry",
+	"nested_pair",
 }
 
 var estimatorUnitWeights = [...]int64{
@@ -184,4 +186,5 @@ var estimatorUnitWeights = [...]int64{
 	1,
 	1,
 	12,
+	2,
 }

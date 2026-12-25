@@ -161,7 +161,7 @@ func (db *engine) execCostedTwoRelationJoin(plan *selectPlan, env *evalEnv, mete
 			}
 		}
 		for _, innerRow := range candidates {
-			if err := meter.PollStep(); err != nil {
+			if err := meter.joinCandidate(!innerINL && table == nil); err != nil {
 				return nil, err
 			}
 			combined := combinePhysicalRelationRows(plan, outerOrdinal, outerRow, innerOrdinal, innerRow)
@@ -252,7 +252,7 @@ func (db *engine) execCostedNWayJoin(plan *selectPlan, env *evalEnv, meter *cost
 			}
 			leftMatched := false
 			for ri, right := range candidates {
-				if err := meter.PollStep(); err != nil {
+				if err := meter.joinCandidate(table == nil && plan.phys.relINLBounds[inner] == nil); err != nil {
 					return nil, err
 				}
 				combined := append(storedRow(nil), left...)
@@ -850,7 +850,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 					relWork[k+1] += meter.Accrued - before
 					leftMatched := false
 					for _, right := range rightRows {
-						if err := meter.PollStep(); err != nil {
+						if err := meter.joinCandidate(true); err != nil {
 							return emitter{}, err
 						}
 						combined := make(storedRow, 0, len(left)+len(right))
@@ -1003,7 +1003,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			for _, left := range running {
 				leftMatched := false
 				for ri, right := range rightRows {
-					if err := meter.PollStep(); err != nil {
+					if err := meter.joinCandidate(true); err != nil {
 						return emitter{}, err
 					}
 					combined := make(storedRow, 0, len(left)+len(right))

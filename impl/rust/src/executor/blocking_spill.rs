@@ -626,7 +626,8 @@ impl Engine {
                     inputs[inner].reader()?
                 };
                 while let Some(right) = candidates.next()? {
-                    meter.poll()?;
+                    meter
+                        .join_pair(table.is_none() && plan.phys.rel_inl_bounds[inner].is_none())?;
                     let mut combined = left.clone();
                     let offset = plan.rels[inner].offset;
                     combined[offset..offset + right.len()].clone_from_slice(&right);
@@ -834,7 +835,8 @@ impl Engine {
                 let mut matched = false;
                 let mut ordinal = 0i64;
                 while let Some(right) = candidates.next()? {
-                    meter.poll()?;
+                    meter
+                        .join_pair(table.is_none() && plan.phys.rel_inl_bounds[inner].is_none())?;
                     let mut combined = left.clone();
                     let offset = plan.rels[inner].offset;
                     combined[offset..offset + right.len()].clone_from_slice(&right);
