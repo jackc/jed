@@ -370,9 +370,11 @@ an equality, `IN`, `OR` of equalities, inequality, or their complement keeps the
 [estimator.md §7](estimator.md) even when the column has fresh facts; only its NULL facts and, for a term-eligible column, the GIN
 rules of §6.1 apply.
 
-AND still folds source order; OR remains the deterministic disjoint-union upper bound. Statistics
-replace individual leaf estimates and exact NULL complements but do not introduce multi-column
-correlation or OR-overlap models.
+AND still folds source order and OR remains the deterministic disjoint-union upper bound.
+The planner combines these marginal facts with estimated input populations for filtered
+equijoins and with MCV frequencies and projected text bounds for grouping
+([estimator.md §7.3](estimator.md#73-filtered-joins-and-joint-grouping-estimates)).
+No joint distribution is collected. Neither overlap nor independence is a semantic proof.
 
 ### 6.1 GIN predicates
 

@@ -1,0 +1,265 @@
+# Conditional equality and group estimates (estimator.md §7.3). EXPLAIN estimates are Jed-specific.
+# requires: maintenance.analyze, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.logical_connectives, query.aggregates, query.group_by, query.group_by_expr, query.join_inner, query.hash_join, query.qualified_column, query.table_alias, query.explain, query.explain_analyze, expr.arithmetic, expr.case, expr.text_concat, cast.explicit, types.i64, types.text, resource.cost_metering
+
+statement ok
+CREATE TABLE ca (id bigint PRIMARY KEY, k bigint, flag bigint)
+
+statement ok
+CREATE TABLE cb (id bigint PRIMARY KEY, k bigint, flag bigint)
+
+statement ok
+INSERT INTO ca
+SELECT g,g%100,CASE WHEN g%10=0 THEN 1 ELSE 0 END
+FROM generate_series(1,200) g
+
+statement ok
+INSERT INTO cb
+SELECT g,g%100,CASE WHEN g%10=0 THEN 1 ELSE 0 END
+FROM generate_series(1,200) g
+
+statement ok
+ANALYZE ca
+
+statement ok
+ANALYZE cb
+
+# Both filters retain 20 of 200 rows. Use 20 instead of the base NDV of 100.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM ca JOIN cb ON ca.k=cb.k WHERE ca.flag=1 AND cb.flag=1
+----
+0
+Analyze
+cost=1283 rows=1
+1
+1183
+1283
+1
+Aggregate
+groups=0 aggs=1
+1
+1183
+1283
+2
+Hash Join
+inner; keys=1; on:conjuncts=1
+20
+1162
+1242
+3
+Scan ca
+Full scan; touched=2; filter:conjuncts=1
+20
+401
+401
+3
+Scan cb
+Full scan; touched=2; filter:conjuncts=1
+20
+401
+401
+
+# With one full input the ordinary denominator of 100 still applies.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ca JOIN cb ON ca.k=cb.k WHERE ca.flag=1
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1443
+1
+Hash Join
+inner; keys=1; on:conjuncts=1
+40
+1402
+2
+Scan cb
+Full scan; touched=1
+200
+201
+2
+Scan ca
+Full scan; touched=2; filter:conjuncts=1
+20
+401
+
+# The ON conjunction also has a residual inequality.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ca JOIN cb ON ca.k=cb.k AND ca.id<>cb.id WHERE ca.flag=1 AND cb.flag=1
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1216
+1
+Hash Join
+inner; keys=1; on:conjuncts=2
+19
+1196
+2
+Scan ca
+Full scan; touched=3; filter:conjuncts=1
+20
+401
+2
+Scan cb
+Full scan; touched=3; filter:conjuncts=1
+20
+401
+
+statement ok
+CREATE TABLE histogram_keys (id bigint PRIMARY KEY,k bigint,band bigint,tag text)
+
+statement ok
+INSERT INTO histogram_keys
+SELECT g,CASE WHEN g<=128 THEN 0 ELSE g END,CASE WHEN g<=128 THEN 0 ELSE g END,CASE WHEN g%2=0 THEN '🌱A' ELSE '🌱B' END || CAST(g AS text)
+FROM generate_series(1,256) g
+
+statement ok
+ANALYZE histogram_keys
+
+# The two common halves overlap in an estimated 64 rows. Those rows fill
+# one bucket and the remaining 192 rows can each fill a separate bucket.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT k,band,count(*) FROM histogram_keys GROUP BY k,band
+----
+0
+Analyze
+cost=2190 rows=129
+193
+3022
+2190
+1
+Aggregate
+groups=2 aggs=1
+193
+3022
+2190
+2
+Scan histogram_keys
+Full scan; touched=2
+256
+257
+257
+
+# The extra projected key gives the common partition two buckets.
+query ITTII nosort
+EXPLAIN SELECT k,band,substr(tag,2,1),count(*) FROM histogram_keys GROUP BY k,band,substr(tag,2,1)
+----
+0
+Aggregate
+groups=3 aggs=1
+194
+3547
+1
+Scan histogram_keys
+Full scan; touched=3
+256
+257
+
+# Unicode positions select A and B. Distinct histogram strings collapse.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT substr(tag,2,1),count(*) FROM histogram_keys GROUP BY substr(tag,2,1)
+----
+0
+Analyze
+cost=1051 rows=2
+2
+1051
+1051
+1
+Aggregate
+groups=1 aggs=1
+2
+1051
+1051
+2
+Scan histogram_keys
+Full scan; touched=1
+256
+257
+257
+
+# No observed collision. Retain the unknown-key fallback.
+query ITTII nosort
+EXPLAIN SELECT substr(tag,1,120),count(*) FROM histogram_keys GROUP BY substr(tag,1,120)
+----
+0
+Aggregate
+groups=1 aggs=1
+200
+5417
+1
+Scan histogram_keys
+Full scan; touched=1
+256
+257
+
+statement ok
+CREATE TABLE complete_keys (id bigint PRIMARY KEY, tag text)
+
+statement ok
+INSERT INTO complete_keys VALUES (1,'🌱A1'),(2,'🌱A2'),(3,'🌱B'),(4,NULL)
+
+statement ok
+ANALYZE complete_keys
+
+# Complete MCV coverage. A1 and A2 collapse and NULL adds a third group.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT substr(tag,2,1), count(*) FROM complete_keys GROUP BY substr(tag,2,1)
+----
+0
+Analyze
+cost=55 rows=3
+3
+56
+55
+1
+Aggregate
+groups=1 aggs=1
+3
+56
+55
+2
+Scan complete_keys
+Full scan; touched=1
+4
+5
+5
+
+# The larger domain of 100 values cannot fit a table of 50 rows. Keep
+# the denominator at 100. The 20 and 10 filtered rows predict two pairs.
+
+statement ok
+CREATE TABLE compact (id bigint PRIMARY KEY, k bigint, flag bigint)
+
+statement ok
+INSERT INTO compact SELECT g,g%25,CASE WHEN g%5=0 THEN 1 ELSE 0 END FROM generate_series(1,50) g
+
+statement ok
+ANALYZE compact
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ca JOIN compact c ON ca.k=c.k WHERE ca.flag=1 AND c.flag=1
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+673
+1
+Hash Join
+inner; keys=1; on:conjuncts=1
+2
+670
+2
+Scan ca
+Full scan; touched=2; filter:conjuncts=1
+20
+401
+2
+Scan compact
+Full scan; touched=2; filter:conjuncts=1
+10
+101

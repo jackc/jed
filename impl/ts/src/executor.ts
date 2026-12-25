@@ -373,6 +373,7 @@ import {
   SELECTIVITY_NULL_TEST,
   SELECTIVITY_PAIRED_RANGE,
   STATISTICS_INTERPOLATION_SCALE,
+  STATISTICS_MAX_VALUE_BYTES,
   STATISTICS_NDV_SCALE_DENOMINATOR,
   STATISTICS_NDV_SCALE_NUMERATOR,
   ACCESS_GIN_CONTAINS,
@@ -906,6 +907,7 @@ import {
   typeEquatable,
   typeIsJson,
   typeIsCollatable,
+  typeIsText,
   typeIsTextLike,
   typeIsTimestamp,
   typeIsTimestamptz,
@@ -6372,6 +6374,7 @@ export class Engine {
   private estimatePredicateSelectivityWithStatistics(
     sp: SelectPlan,
     expr: RExpr | null,
+    joinPopulation = 0n,
   ): Selectivity {
     if (expr === null) return { kind: "all" };
     if (
@@ -6390,12 +6393,22 @@ export class Engine {
         right.statistics.ndv !== null
       ) {
         const population = saturatingEstimateMultiply(left.statistics.rows, right.statistics.rows);
-        const denominator =
+        let denominator =
           left.statistics.ndv > right.statistics.ndv ? left.statistics.ndv : right.statistics.ndv;
+        if (denominator < 1n) denominator = 1n;
+        // Only a top-level ON equality sees the reduced domains of two filtered
+        // inputs, and only when both base populations can cover the larger domain.
+        if (
+          joinPopulation > 0n &&
+          denominator <= left.statistics.rows &&
+          denominator <= right.statistics.rows &&
+          joinPopulation < denominator
+        )
+          denominator = joinPopulation;
         let rows = ceilEstimateMultiplyDivide(
           left.statistics.nonnullRows,
           right.statistics.nonnullRows,
-          denominator < 1n ? 1n : denominator,
+          denominator,
         );
         if (rows > population) rows = population;
         return statisticsSelectivity(rows, population);
@@ -6409,8 +6422,8 @@ export class Engine {
     switch (expr.kind) {
       case "and":
         return andSelectivity(
-          this.estimatePredicateSelectivityWithStatistics(sp, expr.lhs),
-          this.estimatePredicateSelectivityWithStatistics(sp, expr.rhs),
+          this.estimatePredicateSelectivityWithStatistics(sp, expr.lhs, joinPopulation),
+          this.estimatePredicateSelectivityWithStatistics(sp, expr.rhs, joinPopulation),
         );
       case "or":
         return orSelectivity(
@@ -6491,6 +6504,51 @@ export class Engine {
     return j >= 0 && j < sp.groupExprs.length ? j : -1;
   }
 
+  // Project only the bounded observations retained by ANALYZE. Repeated histogram
+  // bounds alone give no evidence that distinct strings share a projected key.
+  private estimateSubstringBuckets(
+    sp: SelectPlan,
+    args: RExpr[],
+  ): { offset: number; buckets: bigint } | null {
+    if (args.length !== 3 || args[0]!.kind !== "column") return null;
+    const start = estimatorValue(args[1]!);
+    const length = estimatorValue(args[2]!);
+    if (
+      start?.kind !== "constInt" ||
+      start.value <= 0n ||
+      start.value > STATISTICS_MAX_VALUE_BYTES ||
+      length?.kind !== "constInt" ||
+      length.value < 0n ||
+      length.value > STATISTICS_MAX_VALUE_BYTES
+    )
+      return null;
+    const column = this.estimateBaseColumn(sp, args[0]!.index);
+    if (!column) return null;
+    const { rel, col } = column;
+    const def = rel.table.columns[col]!;
+    if (!typeIsText(def.type) || def.collation !== null) return null;
+    const current = currentColumnStatistics(this, rel, col);
+    if (current?.ndv == null || (!current.completeMcv && !current.histogram.length)) return null;
+    const fact = this.estimatorColumnStatistics(rel.db, rel.table.name, col)!;
+    const sources = new Set<string>();
+    const projections = new Set<string>();
+    for (const entry of fact.mcv) {
+      const value = entry.value.value;
+      if (value.kind !== "text") return null;
+      sources.add(value.text);
+    }
+    for (const { value } of fact.histogram) {
+      if (value.kind !== "text") return null;
+      sources.add(value.text);
+    }
+    for (const text of sources) projections.add(substrChars(text, start.value, length.value));
+    if (!projections.size || (!current.completeMcv && projections.size === sources.size))
+      return null;
+    const count = BigInt(projections.size);
+    const ndv = count < current.ndv ? count : current.ndv;
+    return { offset: rel.offset, buckets: ndv + (current.nullRows > 0n ? 1n : 0n) };
+  }
+
   // Preserve known buckets even when another key has no statistics.
   private estimateBuckets(sp: SelectPlan, keys: number[], input: bigint, skipNull = -1): bigint {
     if (!keys.length) return 1n;
@@ -6501,19 +6559,30 @@ export class Engine {
         if (pk.length && pk.every((k) => keys.includes(k + rel.offset))) return input;
       }
     }
-    let groups = 1n, unknown: bigint = DEFAULT_DISTINCT_VALUES;
-    for (const k of new Set(keys)) {
+    const distinct = new Set(keys);
+    let groups = 1n;
+    let unknown: bigint = DEFAULT_DISTINCT_VALUES;
+    let sameRelation = distinct.size > 1;
+    let source: number | undefined;
+    const splits: GroupSplit[] = [];
+    for (const k of distinct) {
       const column = this.estimateBaseColumn(sp, k);
+      let offset = column?.rel.offset;
+      let st: CurrentColumnStatistics | null = null;
       let buckets: bigint | undefined;
       if (column) {
         const { rel, col } = column;
-        const st = currentColumnStatistics(this, rel, col);
+        st = currentColumnStatistics(this, rel, col);
         if (st?.ndv != null)
           buckets = saturatingEstimateAdd(st.ndv, k !== skipNull && st.nullRows > 0n ? 1n : 0n);
         else if (typeIsBoolean(rel.table.columns[col]!.type)) buckets = k === skipNull ? 2n : 3n;
       }
       const expr = sp.groupExprs[this.estimateGroupExprSlot(sp, k)];
-      if (expr?.kind === "arith" && expr.op === "mod" && isInteger(expr.result)) {
+      if (expr?.kind === "scalarFunc" && expr.func === "substr") {
+        const projected = this.estimateSubstringBuckets(sp, expr.args);
+        offset = projected?.offset;
+        buckets = projected?.buckets;
+      } else if (expr?.kind === "arith" && expr.op === "mod" && isInteger(expr.result)) {
         const d = estimatorValue(expr.rhs);
         if (d?.kind === "constInt" && d.value > 0n && d.value <= DEFAULT_DISTINCT_VALUES / 2n)
           buckets = 2n * d.value;
@@ -6522,8 +6591,21 @@ export class Engine {
         buckets = unknown;
         unknown = ADDITIONAL_KEY_BUCKETS;
       }
+      source ??= offset;
+      if (offset === undefined || offset !== source) sameRelation = false;
+      if (sameRelation && splits.length < 2 && st?.mcv.length) {
+        const common = BigInt(st.mcv.length);
+        const commonRows = st.mcv.reduce((sum, entry) => sum + entry.rows, 0n);
+        if (common < buckets && commonRows > 0n && commonRows < st.rows) {
+          splits.push({ buckets, common, commonRows, rows: st.rows });
+          continue;
+        }
+      }
       groups = saturatingEstimateMultiply(groups, buckets);
     }
+    if (sameRelation && splits.length) return estimateJointBuckets(input, groups, splits);
+    // A later expression or relation can disqualify a previously eligible key.
+    for (const split of splits) groups = saturatingEstimateMultiply(groups, split.buckets);
     return groups < input ? groups : input;
   }
 
@@ -6948,6 +7030,7 @@ export class Engine {
     if (n === 1) return this.estimateRelation(sp, 0, ctx);
     const left = this.estimateJoinTree(sp, n - 1, ctx);
     let right = this.estimateRelation(sp, n - 1, ctx);
+    const joinPopulation = left.root.rows > right.root.rows ? left.root.rows : right.root.rows;
     const rightPerCallLogical = right.root.logicalRows;
     const boundByOuter = sp.phys.relINLBounds[n - 1] !== null;
     if (boundByOuter || sp.rels[n - 1]!.lateral === true) {
@@ -6968,7 +7051,7 @@ export class Engine {
     let rows = physicalPairs;
     let logicalRows = logicalPairs;
     if (on !== null && !boundByOuter) {
-      const selectivity = this.estimatePredicateSelectivityWithStatistics(sp, on);
+      const selectivity = this.estimatePredicateSelectivityWithStatistics(sp, on, joinPopulation);
       rows = estimateSelectivity(selectivity, rows);
       logicalRows = estimateSelectivity(selectivity, logicalRows);
     }
@@ -7031,10 +7114,13 @@ export class Engine {
     const step = sp.phys.joinSteps[n - 2]!;
     let fullRows = fullPairs;
     if (!boundByOuter) {
+      const joinPopulation =
+        outer.root.rows > innerPerCall.root.rows ? outer.root.rows : innerPerCall.root.rows;
       for (const onIndex of step.onIndices) {
         const selectivity = this.estimatePredicateSelectivityWithStatistics(
           sp,
           joinOn(sp, onIndex),
+          joinPopulation,
         );
         fullRows = estimateSelectivity(selectivity, fullRows);
         fullLogicalRows = estimateSelectivity(selectivity, fullLogicalRows);
@@ -7173,7 +7259,9 @@ export class Engine {
     let fullRows = fullPairs;
     let fullLogicalRows = fullLogicalPairs;
     if (on !== null && !boundByOuter) {
-      const selectivity = this.estimatePredicateSelectivityWithStatistics(sp, on);
+      const joinPopulation =
+        outer.root.rows > innerPerCall.root.rows ? outer.root.rows : innerPerCall.root.rows;
+      const selectivity = this.estimatePredicateSelectivityWithStatistics(sp, on, joinPopulation);
       fullRows = estimateSelectivity(selectivity, fullRows);
       fullLogicalRows = estimateSelectivity(selectivity, fullLogicalRows);
     }
@@ -40507,6 +40595,31 @@ type CurrentColumnStatistics = {
   interpolates: boolean;
   completeMcv: boolean;
 };
+
+type GroupSplit = { buckets: bigint; common: bigint; commonRows: bigint; rows: bigint };
+
+// Each of at most two skewed keys divides the input between its MCVs and
+// remaining buckets. Cap each of the resulting partitions separately (§7.3).
+function estimateJointBuckets(input: bigint, groups: bigint, splits: GroupSplit[]): bigint {
+  const partitions = [{ rows: input, buckets: groups }];
+  for (const split of splits) {
+    const count = partitions.length;
+    for (let i = 0; i < count; i++) {
+      const part = partitions[i]!;
+      // commonRows < rows, so even the ceiling cannot exceed this partition.
+      const commonRows = ceilEstimateMultiplyDivide(part.rows, split.commonRows, split.rows);
+      partitions.push({
+        rows: part.rows - commonRows,
+        buckets: saturatingEstimateMultiply(part.buckets, split.buckets - split.common),
+      });
+      part.rows = commonRows;
+      part.buckets = saturatingEstimateMultiply(part.buckets, split.common);
+    }
+  }
+  let result = 0n;
+  for (const { rows, buckets } of partitions) result += rows < buckets ? rows : buckets;
+  return result;
+}
 
 // A plan-time comparison operand converted to the column's type: its statistics key and the typed
 // value §6.2's within-bucket interpolation measures.

@@ -2461,6 +2461,12 @@ func estimateExpressionOwner(sp *selectPlan, expr *rExpr) (int, int) {
 }
 
 func (db *engine) estimatePredicateSelectivityWithStatistics(sp *selectPlan, expr *rExpr) selectivityExpr {
+	return db.estimateJoinSelectivity(sp, expr, 0)
+}
+
+// Only conjuncts of an unbound ON condition see the surviving populations.
+// An OR branch or a negated predicate makes no such restriction.
+func (db *engine) estimateJoinSelectivity(sp *selectPlan, expr *rExpr, largerInput int64) selectivityExpr {
 	if expr == nil {
 		return selectivityExpr{kind: selectivityAll}
 	}
@@ -2470,6 +2476,9 @@ func (db *engine) estimatePredicateSelectivityWithStatistics(sp *selectPlan, exp
 		if leftOK && rightOK && leftRel != rightRel && left.ndv != nil && right.ndv != nil {
 			population := satEstimateMul(left.rows, right.rows)
 			denominator := max64(1, max64(*left.ndv, *right.ndv))
+			if largerInput > 0 && denominator <= min(left.rows, right.rows) {
+				denominator = min(denominator, largerInput)
+			}
 			rows := ceilEstimateMulDiv(left.nonnullRows, right.nonnullRows, denominator)
 			if rows > population {
 				rows = population
@@ -2484,8 +2493,8 @@ func (db *engine) estimatePredicateSelectivityWithStatistics(sp *selectPlan, exp
 	}
 	switch expr.kind {
 	case reAnd:
-		return db.estimatePredicateSelectivityWithStatistics(sp, expr.lhs).And(
-			db.estimatePredicateSelectivityWithStatistics(sp, expr.rhs),
+		return db.estimateJoinSelectivity(sp, expr.lhs, largerInput).And(
+			db.estimateJoinSelectivity(sp, expr.rhs, largerInput),
 		)
 	case reOr:
 		return db.estimatePredicateSelectivityWithStatistics(sp, expr.lhs).Or(
@@ -2579,6 +2588,79 @@ func estimateGroupExprSlot(sp *selectPlan, key int) int {
 	return key
 }
 
+// Project only bounded statistics values. A duplicate histogram endpoint
+// says nothing about whether a substring collapses different inputs.
+func (db *engine) substringBuckets(sp *selectPlan, e *rExpr) (buckets int64, offset int) {
+	if e.kind != reScalarFunc || e.sfunc != sfSubstr || len(e.sargs) != 3 || e.sargs[0].kind != reColumn {
+		return -1, -1
+	}
+	start, length := estimatorValue(e.sargs[1]), estimatorValue(e.sargs[2])
+	if start == nil || start.kind != reConstInt || start.cInt < 1 || start.cInt > statisticsMaxValueBytes ||
+		length == nil || length.kind != reConstInt || length.cInt < 0 || length.cInt > statisticsMaxValueBytes {
+		return -1, -1
+	}
+	rel, col, ok := db.estimateBaseColumn(sp, e.sargs[0].index)
+	if !ok || !rel.table.Columns[col].Type.IsText() || rel.table.Columns[col].Collation != "" {
+		return -1, -1
+	}
+	st := db.currentColumnStatistics(rel, col)
+	if st == nil || st.ndv == nil || !st.completeMCV && len(st.histogram) == 0 {
+		return -1, -1
+	}
+	seen := make(map[string]string)
+	collapsed := false
+	observe := func(v statisticsValue) {
+		source := v.Value.str()
+		key, _ := substrChars(source, start.cInt, &length.cInt) // nonnegative length checked above
+		if old, found := seen[key]; found && old != source {
+			collapsed = true
+		}
+		seen[key] = source
+	}
+	for _, m := range db.columnStatisticsScoped(rel.db, rel.table.Name, col).MCV {
+		observe(m.Value)
+	}
+	for _, v := range st.histogram {
+		observe(v)
+	}
+	if len(seen) == 0 || !st.completeMCV && !collapsed {
+		return -1, -1
+	}
+	buckets = min(int64(len(seen)), *st.ndv)
+	if st.nullRows > 0 {
+		buckets++
+	}
+	return buckets, rel.offset
+}
+
+// Split at most two keys, so a wide GROUP BY has at most four partitions.
+// Rare combinations can only fill as many buckets as they have rows.
+type bucketPartition struct {
+	rows, buckets int64
+}
+
+func splitBuckets(parts []bucketPartition, buckets int64, st *currentColumnStatistics) []bucketPartition {
+	if st != nil && len(parts) < cap(parts) && len(st.mcv) > 0 && int64(len(st.mcv)) < buckets {
+		var common int64
+		for _, m := range st.mcv {
+			common += m.rows
+		}
+		if common > 0 && common < st.rows {
+			n := int64(len(st.mcv))
+			for i, p := range parts {
+				rows := ceilEstimateMulDiv(p.rows, common, st.rows)
+				parts[i] = bucketPartition{rows, satEstimateMul(p.buckets, n)}
+				parts = append(parts, bucketPartition{p.rows - rows, satEstimateMul(p.buckets, buckets-n)})
+			}
+			return parts
+		}
+	}
+	for i := range parts {
+		parts[i].buckets = satEstimateMul(parts[i].buckets, buckets)
+	}
+	return parts
+}
+
 // Preserve known buckets even when a sibling key has no statistics.
 func (db *engine) estimateBuckets(sp *selectPlan, keys []int, input int64, skipNull int) int64 {
 	if len(keys) == 0 {
@@ -2594,13 +2676,22 @@ func (db *engine) estimateBuckets(sp *selectPlan, keys []int, input int64, skipN
 	}
 	groups := int64(1)
 	unknown := defaultDistinctValues
+	var storage [4]bucketPartition
+	storage[0] = bucketPartition{input, 1}
+	parts := storage[:1]
+	owner := -1
+	partition := slices.ContainsFunc(keys[1:], func(k int) bool { return k != keys[0] })
 	for i, k := range keys {
 		if slices.Contains(keys[:i], k) {
 			continue
 		}
 		buckets := int64(-1)
+		offset := -1
+		var st *currentColumnStatistics
 		if rel, col, ok := db.estimateBaseColumn(sp, k); ok {
-			if st := db.currentColumnStatistics(rel, col); st != nil && st.ndv != nil {
+			offset = rel.offset
+			st = db.currentColumnStatistics(rel, col)
+			if st != nil && st.ndv != nil {
 				buckets = *st.ndv
 				if k != skipNull && st.nullRows > 0 {
 					buckets = satEstimateAdd(buckets, 1)
@@ -2617,6 +2708,8 @@ func (db *engine) estimateBuckets(sp *selectPlan, keys []int, input int64, skipN
 				if d := estimatorValue(e.rhs); d != nil && d.kind == reConstInt && d.cInt > 0 && d.cInt <= defaultDistinctValues/2 {
 					buckets = 2 * d.cInt
 				}
+			} else {
+				buckets, offset = db.substringBuckets(sp, e)
 			}
 		}
 		if buckets < 0 {
@@ -2624,6 +2717,19 @@ func (db *engine) estimateBuckets(sp *selectPlan, keys []int, input int64, skipN
 			unknown = additionalKeyBuckets
 		}
 		groups = satEstimateMul(groups, buckets)
+		if offset < 0 || owner >= 0 && owner != offset {
+			partition = false
+		}
+		if partition {
+			owner = offset
+			parts = splitBuckets(parts, buckets, st)
+		}
+	}
+	if partition && len(parts) > 1 {
+		groups = 0
+		for _, p := range parts {
+			groups = satEstimateAdd(groups, min(p.rows, p.buckets))
+		}
 	}
 	return min(groups, input)
 }
@@ -3015,10 +3121,10 @@ func (db *engine) estimateRelationProduced(sp *selectPlan, index int, ctx *estim
 	}
 }
 
-func (db *engine) joinEstimatedRows(sp *selectPlan, kind joinKind, on *rExpr, physicalPairs, logicalPairs, preservedLeft, preservedRight int64, boundByOuter bool) (int64, int64) {
+func (db *engine) joinEstimatedRows(sp *selectPlan, kind joinKind, on *rExpr, physicalPairs, logicalPairs, preservedLeft, preservedRight, largerInput int64, boundByOuter bool) (int64, int64) {
 	physicalRows, logicalRows := physicalPairs, logicalPairs
 	if on != nil && !boundByOuter {
-		selectivity := db.estimatePredicateSelectivityWithStatistics(sp, on)
+		selectivity := db.estimateJoinSelectivity(sp, on, largerInput)
 		physicalRows = estimateSelectivity(selectivity, physicalPairs)
 		logicalRows = estimateSelectivity(selectivity, logicalPairs)
 	}
@@ -3111,6 +3217,7 @@ func (db *engine) estimateJoinTree(sp *selectPlan, n int, ctx *estimateCTECtx) e
 	left := db.estimateJoinTree(sp, n-1, ctx)
 	right := db.estimateRelation(sp, n-1, ctx)
 	rightPerCallLogical := right.root.logicalRows
+	largerInput := max(left.root.rows, right.root.rows)
 	boundByOuter := n-1 < len(sp.phys.relINLBounds) && sp.phys.relINLBounds[n-1] != nil
 	if boundByOuter || sp.rels[n-1].lateral {
 		right.root = repeatPlanEstimate(right.root, left.root.rows)
@@ -3129,7 +3236,7 @@ func (db *engine) estimateJoinTree(sp *selectPlan, n int, ctx *estimateCTECtx) e
 	}
 	join := sp.joins[n-2]
 	on := sp.joinOn(n - 2)
-	rows, logicalRows := db.joinEstimatedRows(sp, join.kind, on, physicalPairs, logicalPairs, left.root.rows, right.root.rows, boundByOuter)
+	rows, logicalRows := db.joinEstimatedRows(sp, join.kind, on, physicalPairs, logicalPairs, left.root.rows, right.root.rows, largerInput, boundByOuter)
 	root := addPlanEstimates(left.root, right.root)
 	root.rows, root.logicalRows = rows, logicalRows
 	invocations := physicalPairs
@@ -3160,7 +3267,7 @@ func (db *engine) estimateNWayJoinStep(sp *selectPlan, n int, ctx *estimateCTECt
 	fullRows := fullPairs
 	if !boundByOuter {
 		for _, onIndex := range step.onIndices {
-			selectivity := db.estimatePredicateSelectivityWithStatistics(sp, sp.joinOn(onIndex))
+			selectivity := db.estimateJoinSelectivity(sp, sp.joinOn(onIndex), max(outer.root.rows, innerPerCall.root.rows))
 			fullRows = estimateSelectivity(selectivity, fullRows)
 			fullLogicalRows = estimateSelectivity(selectivity, fullLogicalRows)
 		}
@@ -3264,7 +3371,7 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 	on := sp.joinOn(0)
 	fullRows, fullLogicalRows := db.joinEstimatedRows(
 		sp, joinInner, on, fullPairs, fullLogicalPairs,
-		outer.root.rows, innerPerCall.root.rows, boundByOuter,
+		outer.root.rows, innerPerCall.root.rows, max(outer.root.rows, innerPerCall.root.rows), boundByOuter,
 	)
 
 	if sp.phys.hashJoin != nil {

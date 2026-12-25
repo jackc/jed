@@ -183,6 +183,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   and measure [hash work](spec/design/cost.md) in four-byte blocks for both planning and execution.
 - [x] Estimate [group cardinality and payload work](spec/design/estimator.md#111-payload-and-array-estimates)
   from primary keys, grouping sets, analyzed widths, distinct counts and array terms.
+- [x] Refine [filtered equality joins and multi-key grouping](spec/design/estimator.md#73-filtered-joins-and-joint-grouping-estimates)
+  using input populations, common-value frequencies and projected text statistics.
 - [ ] Eliminate redundant `COUNT(DISTINCT column)` when uniqueness holds at
   the aggregate input. Preserve NULL handling and test joins that repeat a key.
 - [x] Use GIN term statistics for custom plans with cast parameters in array
@@ -201,7 +203,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   point joins on demand and derive necessary filters for disjunctions
   ([planner](spec/design/planner.md), [prepared statements](spec/design/api.md)).
 - [x] **Cost as a plan input.** → [estimator.md](spec/design/estimator.md), [statistics.md](spec/design/statistics.md), [explain.md](spec/design/explain.md)
-  - [ ] _follow-on:_ statistics quality — broader pattern selectivity beyond full-prefix matches, multi-column correlation, configurable
+  - [ ] _follow-on:_ statistics quality — broader pattern selectivity beyond full-prefix matches, collected joint distributions, configurable
     targets, MCV-aware join skew, automatic analyze, facts for composite/array/json, GIN term
     statistics for `<@`, an element-count histogram for array `=`, and histogram interpolation for
     floats and `interval` ([statistics.md §6.2](spec/design/statistics.md)).

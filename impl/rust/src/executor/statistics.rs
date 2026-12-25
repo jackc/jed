@@ -315,10 +315,46 @@ pub(crate) struct CurrentColumnStatistics<'a> {
     // The keys borrow the snapshot's immutable fact: planning reads them on every estimate, so a
     // copy per call dominated the planning of a statement over analyzed columns.
     mcv: Vec<(&'a [u8], i64)>,
-    histogram: &'a [StatisticsValue],
+    fact: &'a ColumnStatistics,
     // Whether the column type interpolates within a bucket (statistics.md §6.2).
     interpolates: bool,
     complete_mcv: bool,
+}
+
+impl CurrentColumnStatistics<'_> {
+    /// MCV frequencies are already scaled and capped at the current non-NULL population.
+    pub(super) fn mcv_population(&self) -> (i64, i64) {
+        (self.mcv.len() as i64, self.mcv.iter().map(|(_, n)| n).sum())
+    }
+
+    /// Project only retained text samples (estimator.md §7.3). A repeated
+    /// histogram bound alone says nothing about how many keys collapse.
+    pub(super) fn substring_ndv(&self, window: &SubstringWindow) -> Option<i64> {
+        let ndv = self.ndv?;
+        if !self.complete_mcv && self.fact.histogram.is_empty() {
+            return None;
+        }
+        let mut seen = HashMap::new();
+        let mut collapsed = false;
+        for sample in self
+            .fact
+            .mcv
+            .iter()
+            .map(|entry| &entry.value)
+            .chain(&self.fact.histogram)
+        {
+            let Value::Text(source) = &sample.value else {
+                return None;
+            };
+            let value = window.select(source);
+            if let Some(previous) = seen.insert(value, source)
+                && previous != source
+            {
+                collapsed = true;
+            }
+        }
+        (!seen.is_empty() && (self.complete_mcv || collapsed)).then_some(ndv.min(seen.len() as i64))
+    }
 }
 
 /// A plan-time comparison operand converted to the column's type: its statistics key and the
@@ -400,7 +436,7 @@ fn statistics_histogram_cdf(
 ) -> i64 {
     let scale = STATISTICS_INTERPOLATION_SCALE;
     let key = probe.key.as_slice();
-    let histogram = current.histogram;
+    let histogram = &current.fact.histogram;
     let below = histogram.partition_point(|bound| bound.key.as_slice() < key);
     let through = histogram.partition_point(|bound| bound.key.as_slice() <= key);
     if !current.interpolates {
@@ -430,7 +466,7 @@ fn statistics_histogram_rows(current: &CurrentColumnStatistics, residual: i64, s
     statistics_scale(
         residual,
         span.max(0),
-        (current.histogram.len() as i64 - 1) * STATISTICS_INTERPOLATION_SCALE,
+        (current.fact.histogram.len() as i64 - 1) * STATISTICS_INTERPOLATION_SCALE,
     )
     .min(residual)
 }
@@ -524,7 +560,7 @@ pub(crate) fn current_column_statistics<'a>(
         ndv,
         average_width,
         mcv,
-        histogram: &fact.histogram,
+        fact,
         interpolates: statistics_interpolates(&rel.table.columns[column].ty),
         complete_mcv,
     })
@@ -983,7 +1019,7 @@ fn statistics_less_rows(
         .fold(0i64, |sum, (_, rows)| sum.saturating_add(*rows))
         .min(current.nonnull_rows);
     let residual = current.nonnull_rows - all_mcv_rows;
-    let histogram_rows = if current.histogram.len() >= 2 {
+    let histogram_rows = if current.fact.histogram.len() >= 2 {
         statistics_histogram_rows(
             current,
             residual,
@@ -1125,7 +1161,7 @@ pub(crate) fn statistics_bound_terms_selectivity(
             .fold(0i64, |sum, (_, rows)| sum.saturating_add(*rows))
             .min(current.nonnull_rows);
         let residual = current.nonnull_rows - all_mcv_rows;
-        let histogram_rows = if current.histogram.len() >= 2 {
+        let histogram_rows = if current.fact.histogram.len() >= 2 {
             let span = statistics_histogram_cdf(&current, &upper_probe, upper.op == CmpOp::Le)
                 - statistics_histogram_cdf(&current, &lower_probe, lower.op == CmpOp::Gt);
             statistics_histogram_rows(&current, residual, span)
@@ -1167,7 +1203,7 @@ pub(crate) fn statistics_leaf_selectivity(
         && let Some(column) = statistics_column(lhs, rel)
         && let Some(st) = current_column_statistics(rel, column, catalog)
         && st.mcv.is_empty()
-        && let (Some(first), Some(last)) = (st.histogram.first(), st.histogram.last())
+        && let (Some(first), Some(last)) = (st.fact.histogram.first(), st.fact.histogram.last())
         && let (Value::Text(lo), Value::Text(hi)) = (&first.value, &last.value)
         && lo.starts_with(prefix)
         && hi.starts_with(prefix)
@@ -1642,7 +1678,7 @@ pub(crate) fn statistics_paired_range_selectivity(
         .fold(0i64, |sum, (_, rows)| sum.saturating_add(*rows))
         .min(current.nonnull_rows);
     let residual = current.nonnull_rows - all_mcv_rows;
-    let histogram_rows = if current.histogram.len() >= 2 {
+    let histogram_rows = if current.fact.histogram.len() >= 2 {
         let span = statistics_histogram_cdf(&current, &upper, upper_op == CmpOp::Le)
             - statistics_histogram_cdf(&current, &lower, lower_op == CmpOp::Gt);
         statistics_histogram_rows(&current, residual, span)

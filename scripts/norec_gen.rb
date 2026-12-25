@@ -115,7 +115,8 @@
 #   hash_join — same-type bare-column equality selects the deterministic hash operator; wrapping the
 #              left key in `+ 0 + 0` defeats it and retains nested loop. INNER, LEFT, duplicates, NULLs,
 #              and multiple keys must produce the same total-ordered rows. A separate PK join
-#              with a fixed driver compares aggregate hits with the driver alone.
+#              with a fixed driver compares aggregate hits with the driver alone. Filtered,
+#              analyzed inputs compare grouped matches with the product of per-input counts.
 #   index_order — `ORDER BY v LIMIT k` over a secondary-indexed non-PK column walks the index tree
 #              (a top-N, cost.md §3 "secondary-index order"); `ORDER BY v` with no LIMIT keeps the
 #              eager sort. Over a total order (distinct `v`, NULLS LAST) the index top-N windows and
@@ -3122,7 +3123,12 @@ def gen_hash_join(seed)
   multi = inner.select { |_aid, _bid, ax, bx| ax == bx }
   flat = ->(rows) { rows.flat_map { |aid, bid, _ax, _bx| [aid.to_s, sqlv.call(bid)] } }
 
-  out = header(seed, HASH_JOIN_REQ + %w[query.group_by maintenance.analyze expr.like types.text resource.query_memory resource.cost_limit query.order_by_topk query.limit query.offset expr.nullif expr.decimal_arithmetic query.cte query.table_alias query.column_alias types.boolean_storable types.decimal types.decimal_signed_scale], "deterministic in-memory hash join")
+  req = HASH_JOIN_REQ + %w[query.group_by query.group_by_expr query.order_by_expr maintenance.analyze
+                           expr.like expr.text_concat types.text types.i64 resource.query_memory
+                           resource.cost_metering resource.cost_limit query.order_by_topk query.limit
+                           query.offset expr.nullif expr.decimal_arithmetic query.cte query.table_alias
+                           query.column_alias types.boolean_storable types.decimal types.decimal_signed_scale]
+  out = header(seed, req, "deterministic in-memory hash join")
   stmt(out, "CREATE TABLE a (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "INSERT INTO a VALUES #{av.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
@@ -3268,7 +3274,56 @@ def gen_hash_join(seed)
   q(out, "I", "SELECT count(*) FROM #{driver} LEFT JOIN keyset i ON i.id = d.k WHERE coalesce(i.v, 0) = 0", [(2 * (span - 3000)).to_s])
   q(out, "I", "SELECT count(*) FROM #{driver} LEFT JOIN keyset i ON i.id = d.k AND i.v = 3 WHERE i.id IS NULL", [(2 * span - 2).to_s])
 
+  filtered_join_groups(out, rng)
   out.join("\n") + "\n"
+end
+
+# Estimator §7.3. Both filters leave fewer rows than the full key NDV.
+# A tail of 128 singletons keeps the correlated k and band values in
+# the frequent-value lists while leaving a histogram for each column.
+def filtered_join_groups(out, rng)
+  spread = rng.rand(6..12)
+  left = rng.rand(35..70)
+  right = rng.rand(25..55)
+  rows = (1..256).map do |id|
+    k = id <= 128 ? id % spread : id
+    [id, k, id <= 128 ? k % 3 : id, "京#{id % 4}#{id}"]
+  end
+  stmt(out, "CREATE TABLE skewed (id i32 PRIMARY KEY, k i32, band i32, tag text)")
+  tuples = rows.map { |id, k, band, tag| "(#{id},#{k},#{band},'#{tag}')" }
+  stmt(out, "INSERT INTO skewed VALUES #{tuples.join(',')}")
+  stmt(out, "CREATE TABLE peers (id i32 PRIMARY KEY, k i32)")
+  stmt(out, "INSERT INTO peers SELECT id,nullif(k,0) FROM skewed")
+  stmt(out, "ANALYZE skewed")
+  stmt(out, "ANALYZE peers")
+
+  # Count matching pairs directly. SQL can instead group each side
+  # before joining on a wrapped key, then multiply the multiplicities.
+  pairs = Hash.new(0)
+  right_keys = rows.first(right).filter_map { |_, k,| k unless k.zero? }
+  rows.first(left).each do |_, k, band,|
+    n = right_keys.count(k)
+    pairs[[k, band]] += n if n.positive?
+  end
+  expected = pairs.sort.flat_map { |(k, band), n| [k.to_s, band.to_s, n.to_s] }
+  direct = "SELECT a.k,a.band,count(*) FROM skewed a JOIN peers b ON a.k=b.k " \
+           "WHERE a.id<=#{left} AND b.id<=#{right} GROUP BY a.k,a.band"
+  reference = "SELECT a.k,a.band,a.n*b.n FROM " \
+              "(SELECT k,band,count(*) AS n FROM skewed WHERE id<=#{left} GROUP BY k,band) a " \
+              "JOIN (SELECT k,count(*) AS n FROM peers WHERE id<=#{right} GROUP BY k) b ON a.k=b.k+0+0"
+  [direct, reference].each do |sql|
+    out << "# max_cost: 1000000"
+    q(out, "III", "#{sql} ORDER BY a.k,a.band", expected)
+  end
+
+  # The second character repeats across distinct tags. Wrapping every
+  # key removes both the column statistics and the substring estimate.
+  groups = rows.map { |_, k, band, tag| [k, band, tag[1]] }.tally
+  expected = groups.sort.flat_map { |key, n| [*key, n].map(&:to_s) }
+  ["k,band,substr(tag,2,1)", "k+0+0,band+0+0,substr('x'||tag,3,1)"].each do |keys|
+    out << "# max_cost: 1000000"
+    q(out, "IITI", "SELECT #{keys},count(*) FROM skewed GROUP BY #{keys} ORDER BY #{keys}", expected)
+  end
 end
 
 # --- scenario: two-table join ORDER BY the OUTER PK (nested-loop top-N reconstructs the order) ----

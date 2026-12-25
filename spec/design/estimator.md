@@ -482,6 +482,8 @@ the plan contract; the chosen plan still returns identical rows.
 - CROSS JOIN: `sat_mul(left_rows, right_rows)`.
 - INNER equality join without NDV facts: equality selectivity over the saturated product; multiple
   equality keys apply left to right. Other ON predicates use their structural fractions.
+- For an unbound join step with analyzed column equality, use the filtered
+  populations in §7.3. A bound inner has already applied its lookup restriction.
 - A hash key covering every member of a base table's nonempty primary key proves at most
   one match per opposite row. Cap the estimated matches and logical matches by that opposite
   population before applying outer preservation. Apply both caps when both inputs qualify.
@@ -504,7 +506,8 @@ the plan contract; the chosen plan still returns identical rows.
   assumption for correlated keys. An integer remainder by a small positive
   literal divisor D has at most 2D buckets including NULL (signed residues).
   Use that bound when 2D fits the first unknown key budget. Other grouping
-  expressions lack NDV facts.
+  expressions lack NDV facts except for the bounded text projection in §7.3.
+  Refine the product for skewed keys as described there.
 - Plain DISTINCT over bare input columns uses the grouping rule. With a
   computed projection use the default product capped by input rows.
 - DISTINCT ON with `K` dedup keys: the same group-count rule over the keys, capped by input rows.
@@ -519,6 +522,57 @@ the plan contract; the chosen plan still returns identical rows.
 
 `sat_pow` multiplies left to right with `sat_mul`; zero keys are handled by each node's semantic rule,
 not by the generic power.
+
+### 7.3 Filtered joins and joint grouping estimates
+
+At the start of an unbound join step let `M` be the larger estimated input
+row count, before repetition, multiplication, ON selectivity or outer preservation.
+For an equality of bare columns from different relations with NDV facts,
+let D be the usual maximum NDV denominator. If the larger domain fits
+both base populations (`D <= min(N_left, N_right)`), use `min(D, M)`
+when M is positive. Otherwise retain D. This avoids a sudden change in
+the estimate when M reaches the size of a much smaller table with a
+different key domain. Use the same M for each equality
+in the top-level AND of residual ON clauses at this step, including
+N-way extensions. Retain the ordinary non-NULL fractions, key uniqueness
+caps and outer preservation. Other predicate contexts keep the ordinary rule.
+This estimates overlapping surviving domains when both inputs have shrunk,
+including a join prefix restricted by prior steps. A full fact table
+joined to a filtered dimension keeps its ordinary selectivity. Even two
+small inputs may have independent or disjoint keys. This heuristic cannot
+prove membership, remove a recheck or establish uniqueness.
+
+For a three-argument text `substr` grouping expression over a bare analyzed
+column, use known positive integer start and nonnegative integer length
+within the statistics value byte limit. Project the persisted MCV values
+and histogram bounds by Unicode character position and count distinct
+projected strings using byte equality. Use the count, capped by current
+non-NULL NDV, plus one for observed NULLs, if the MCVs cover the column or
+a histogram exists. Require at least one non-NULL observation. For an
+incomplete MCV list require two different source strings that project to
+the same result, so repeated histogram bounds alone cannot qualify.
+Only use ordinary uncollated text and
+known integer literals after the usual estimator unwrapping. This is a
+bounded estimate for projections with repeated values. It never evaluates
+SQL functions or reads table rows during planning.
+
+For a product with at least two different slots, partition the first two eligible bare
+keys in key order into common and remaining values. A key qualifies with
+current statistics, nonempty MCVs, at least one remaining bucket, and
+positive scaled mass on both sides. Split only when all participating
+keys belong to the same base relation (a substring with a known estimate
+above counts as its source). Preserve the single-table full primary key rule first.
+Start with all input rows in one partition. For each qualifying key
+split every partition of R rows into `min(R, ceil(R × common_rows / N))`
+and its complement. Common rows are the sum of the current MCV counts,
+and N is the current table population. Multiply the corresponding
+bucket products by MCV count and remaining bucket count, respectively.
+Other keys multiply every partition by their ordinary bucket count.
+Sum the smaller of rows and buckets in each partition. Use saturating
+products throughout. There are at most four partitions. This keeps
+rare combinations from borrowing rows from frequent ones while retaining
+the unsplit estimate for uniform data. The approximation assumes independent
+frequencies across columns and cannot recover an arbitrary joint distribution.
 
 ## 8. Estimating runtime units
 
@@ -1101,8 +1155,10 @@ deterministic Pareto frontier over:
 State A dominates B only when all three values are `<=` and at least one is `<`. For identical
 physical/logical rows, retain only the lower-cost state; for an exact triple tie retain §9's
 canonical structural winner. An incoming winner replaces any prior state with
-the same triple, even when encountered later in enumeration. Future left-deep extensions are monotone in all three dimensions, so a
-dominated state cannot become a winner. Saturation does not weaken that property.
+the same triple, even when encountered later in enumeration. This is a
+deterministic pruning heuristic. With input-dependent selectivity (§7.3),
+especially multiple join keys, a later extension can change the ranking.
+The search makes no global optimality guarantee for discarded states.
 
 Enumeration is independent of maps: process subset cardinality ascending, subset masks numerically
 ascending, retained states in §9 structural order, not-yet-joined source ordinals ascending, access
@@ -1157,8 +1213,9 @@ complete formulas. The estimator-facing summary is:
   histogram, interpolated within a bucket for integer, date, timestamp, and decimal columns
   ([statistics.md §6.2](statistics.md)); an unbound parameter may use average NDV density but never
   a value bucket;
-- eligible equality joins use both inputs' non-NULL rows and maximum NDV; simple-column GROUP BY /
-  DISTINCT uses the product of per-column NDVs plus a NULL group; and
+- eligible equality joins use non-NULL populations and maximum NDV,
+  and GROUP BY / DISTINCT use NDVs with a bucket for observed NULLs,
+  refined for filtered joins, text projections and unequal frequencies (§7.3), and
 - average canonical key width replaces the variable-width hash fallback where present.
 
 Facts never change §3 arithmetic or §9 ties. A stale/sample statistic is heuristic and cannot turn

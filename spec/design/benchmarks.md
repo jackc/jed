@@ -37,6 +37,12 @@ Use the same post-warmup bindings across cores. For DML without native
 plans, use `EXPLAIN (ANALYZE, VERBOSE)` and omit its wrapper. Record ALTER as a cursor total only. Distinguish
 these sources in the report.
 
+For a small check of the [filtered join and grouping estimates](estimator.md#73-filtered-joins-and-joint-grouping-estimates),
+run `mise run bench:cost --filter statistics_filtered_join,statistics_group_skew`.
+Both cases build and analyze their own tables. Check the join's output
+against 800 matches and the aggregate's output against 6,002 groups.
+These are observed counts. The estimates need not be exact.
+
 Compare plan structure, charges and observed cardinalities per binding across cores. Count each root
 once per statement. Derive an operator's own cost by subtracting only its direct
 children's inclusive costs. Flag trees with negative residuals and leave their

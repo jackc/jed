@@ -1716,6 +1716,50 @@ setup_sql = [
   "ANALYZE p9_skew (v)"
 ]
 
+# Estimator §7.3. The two filters select the same eight keys, ten times
+# each. Compare the join's estimated rows with the 800 actual matches.
+[[bench]]
+name = "statistics_filtered_join"
+description = "Filtered inputs with overlapping keys after ANALYZE"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM corr_l l JOIN corr_r r ON l.k = r.k WHERE l.flag = 1 AND r.flag = 1"
+warmup = 5
+iterations = 500
+seed = 6829
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS corr_l",
+  "DROP TABLE IF EXISTS corr_r",
+  "CREATE TABLE corr_l (id bigint PRIMARY KEY, k bigint, flag bigint)",
+  "CREATE TABLE corr_r (id bigint PRIMARY KEY, k bigint, flag bigint)",
+  "INSERT INTO corr_l SELECT g, g % 400, CASE WHEN g % 50 = 0 THEN 1 ELSE 0 END FROM generate_series(1, 4000) AS g",
+  "INSERT INTO corr_r SELECT * FROM corr_l",
+  "ANALYZE corr_l",
+  "ANALYZE corr_r"
+]
+
+# Half the input contributes just two groups. The other half contributes
+# one per row. Keep the grouped operator visible in the native profile.
+[[bench]]
+name = "statistics_group_skew"
+description = "Two skewed keys and a low-cardinality text projection after ANALYZE"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, band, substr(tag,1,1) AS prefix, count(*) FROM corr_groups GROUP BY k, band, substr(tag,1,1) ORDER BY k, band, prefix"
+warmup = 2
+iterations = 50
+seed = 6830
+expect_rows_per_iter = 6002
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS corr_groups",
+  "CREATE TABLE corr_groups (id bigint PRIMARY KEY, k bigint, band bigint, tag text)",
+  "INSERT INTO corr_groups SELECT g, CASE WHEN g <= 6000 THEN 0 ELSE g END, CASE WHEN g <= 6000 THEN 0 ELSE g END, CASE WHEN g % 2 = 0 THEN 'A' ELSE 'B' END || CAST(g AS text) FROM generate_series(1, 12000) AS g",
+  "ANALYZE corr_groups"
+]
+
 # Within-bucket histogram interpolation (statistics.md §6.2). k takes 10,000 values ten times each, so
 # a histogram bucket spans about 100 of them. The step CDF placed `k < 520` (5,190 rows) at its
 # bucket's upper edge, about 5,900 rows, and chose the full scan; interpolation estimates about 5,260

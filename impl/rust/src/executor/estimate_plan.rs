@@ -344,27 +344,28 @@ impl Engine {
         self.estimate_plan_rel_scope(&sp.rels[estimate_expression_owner(sp, expr).ok()??])
     }
 
-    /// `estimate_predicate_selectivity_with_statistics` of a post-join WHERE chain — the left-deep
-    /// AND of its conjuncts (rewrite.rs `FilterChain`), recursing exactly as that function does on
-    /// the equivalent `RExpr::And` tree.
+    /// A residual filter is the left-deep AND of its conjuncts (rewrite.rs `FilterChain`).
+    /// Only ON passes a join population, and only through the top-level AND.
     fn estimate_chain_selectivity(
         &self,
         sp: &SelectPlan,
         chain: &FilterChain<'_>,
+        join_max: Option<i64>,
     ) -> crate::estimator::Selectivity {
-        self.estimate_conjunct_prefix_selectivity(sp, &chain.conjuncts)
+        self.estimate_conjunct_prefix_selectivity(sp, &chain.conjuncts, join_max)
     }
 
     fn estimate_conjunct_prefix_selectivity(
         &self,
         sp: &SelectPlan,
         conjuncts: &[&RExpr],
+        join_max: Option<i64>,
     ) -> crate::estimator::Selectivity {
         let (last, prefix) = conjuncts
             .split_last()
             .expect("a filter chain has at least one conjunct");
         if prefix.is_empty() {
-            return self.estimate_predicate_selectivity_with_statistics(sp, Some(last));
+            return self.estimate_predicate_selectivity(sp, last, join_max);
         }
         // An AND node: the cross-relation column-equality rule never applies; a single-relation AND
         // takes the relation-aware conjunction program; otherwise AND the two sides.
@@ -376,19 +377,17 @@ impl Engine {
         {
             return estimator_conjunction_selectivity_with_statistics(conjuncts, &rel, self);
         }
-        self.estimate_conjunct_prefix_selectivity(sp, prefix)
-            .and(self.estimate_predicate_selectivity_with_statistics(sp, Some(last)))
+        self.estimate_conjunct_prefix_selectivity(sp, prefix, join_max)
+            .and(self.estimate_predicate_selectivity(sp, last, join_max))
     }
 
-    fn estimate_predicate_selectivity_with_statistics(
+    fn estimate_predicate_selectivity(
         &self,
         sp: &SelectPlan,
-        expr: Option<&RExpr>,
+        expr: &RExpr,
+        join_max: Option<i64>,
     ) -> crate::estimator::Selectivity {
         use crate::estimator::Selectivity;
-        let Some(expr) = expr else {
-            return Selectivity::All;
-        };
         if let RExpr::Compare {
             op: CmpOp::Eq,
             lhs,
@@ -404,12 +403,18 @@ impl Engine {
             && let (Some(left_ndv), Some(right_ndv)) = (left_stats.ndv, right_stats.ndv)
         {
             let population = sat_mul(left_stats.rows, right_stats.rows);
-            let rows = ceil_estimate_mul_div(
-                left_stats.nonnull_rows,
-                right_stats.nonnull_rows,
-                left_ndv.max(right_ndv).max(1),
-            )
-            .min(population);
+            // Only restrict a domain that fits both base populations
+            // (estimator.md §7.3).
+            let mut domain = left_ndv.max(right_ndv).max(1);
+            if let Some(m) = join_max
+                && m > 0
+                && domain <= left_stats.rows.min(right_stats.rows)
+            {
+                domain = domain.min(m);
+            }
+            let rows =
+                ceil_estimate_mul_div(left_stats.nonnull_rows, right_stats.nonnull_rows, domain)
+                    .min(population);
             return if rows == 0 || population == 0 {
                 Selectivity::Zero
             } else if rows >= population {
@@ -426,11 +431,11 @@ impl Engine {
         }
         match expr {
             RExpr::And(lhs, rhs, _) => self
-                .estimate_predicate_selectivity_with_statistics(sp, Some(lhs))
-                .and(self.estimate_predicate_selectivity_with_statistics(sp, Some(rhs))),
+                .estimate_predicate_selectivity(sp, lhs, join_max)
+                .and(self.estimate_predicate_selectivity(sp, rhs, join_max)),
             RExpr::Or(lhs, rhs, _) => self
-                .estimate_predicate_selectivity_with_statistics(sp, Some(lhs))
-                .or(self.estimate_predicate_selectivity_with_statistics(sp, Some(rhs))),
+                .estimate_predicate_selectivity(sp, lhs, None)
+                .or(self.estimate_predicate_selectivity(sp, rhs, None)),
             // The left-deep chain's recursion, unrolled: descend the prefixes `o1 … ok` until one
             // has a single owning relation (priced by its statistics, as the chain's node is) or
             // only `o1` is left, then OR in each later operand. The OR rule's capped sum is
@@ -451,10 +456,7 @@ impl Engine {
                 let mut parts = Vec::with_capacity(operands.len());
                 loop {
                     if k == 1 {
-                        parts.push(self.estimate_predicate_selectivity_with_statistics(
-                            sp,
-                            Some(&operands[0]),
-                        ));
+                        parts.push(self.estimate_predicate_selectivity(sp, &operands[0], None));
                         break;
                     }
                     if let Ok(Some(rel)) = owners[k - 1]
@@ -469,13 +471,11 @@ impl Engine {
                     k -= 1;
                 }
                 for o in &operands[k..] {
-                    parts.push(self.estimate_predicate_selectivity_with_statistics(sp, Some(o)));
+                    parts.push(self.estimate_predicate_selectivity(sp, o, None));
                 }
                 crate::estimator::or_selectivities(parts)
             }
-            RExpr::Not(child, _) => self
-                .estimate_predicate_selectivity_with_statistics(sp, Some(child))
-                .not(),
+            RExpr::Not(child, _) => self.estimate_predicate_selectivity(sp, child, None).not(),
             _ => estimator_predicate_selectivity(Some(expr)),
         }
     }
@@ -523,6 +523,32 @@ impl Engine {
         key.checked_sub(width).filter(|&j| j < sp.group_exprs.len())
     }
 
+    /// The source offset identifies a single FROM input even for a self-join.
+    fn estimate_substring_buckets(&self, sp: &SelectPlan, args: &[RExpr]) -> Option<(usize, i64)> {
+        let [RExpr::Column(source), start, length] = args else {
+            return None;
+        };
+        let position = |e: &RExpr| match estimator_value(e)?.as_ref() {
+            RExpr::ConstInt(n) if (0..=STATISTICS_MAX_VALUE_BYTES as i64).contains(n) => Some(*n),
+            _ => None,
+        };
+        let (Some(start), Some(length)) = (position(start), position(length)) else {
+            return None;
+        };
+        if start == 0 {
+            return None;
+        }
+        let (rel, col) = self.estimate_base_column(sp, *source)?;
+        let column = &rel.table.columns[col];
+        if !column.ty.is_text() || column.collation.is_some() {
+            return None;
+        }
+        let st = current_column_statistics(&rel, col, self)?;
+        let window = SubstringWindow::new(start, Some(length))?;
+        let ndv = st.substring_ndv(&window)?;
+        Some((rel.offset, sat_add(ndv, i64::from(st.null_rows > 0))))
+    }
+
     // Preserve known buckets even when another key has no statistics.
     fn estimate_buckets(
         &self,
@@ -544,41 +570,94 @@ impl Engine {
         }
         let mut groups = 1;
         let mut unknown = DEFAULT_DISTINCT_VALUES;
+        // At most two MCV splits (estimator.md §7.3). Keep the ordinary
+        // product too, in case a later key belongs to another relation.
+        let mut partitions = [(input, 1); 4];
+        let mut active = 1;
+        let mut owner = None;
+        let mut same_relation = keys[1..].iter().any(|&key| key != keys[0]);
         for (i, &key) in keys.iter().enumerate() {
             if keys[..i].contains(&key) {
                 continue;
             }
             let include_null = Some(key) != skip_null;
-            let known = self.estimate_base_column(sp, key).and_then(|(rel, col)| {
+            let mut source = None;
+            let mut split = None;
+            let known = if let Some((rel, col)) = self.estimate_base_column(sp, key) {
+                source = Some(rel.offset);
                 if let Some(st) = current_column_statistics(&rel, col, self)
                     && let Some(ndv) = st.ndv
                 {
-                    Some(sat_add(ndv, i64::from(include_null && st.null_rows > 0)))
+                    let buckets = sat_add(ndv, i64::from(include_null && st.null_rows > 0));
+                    if same_relation && active < partitions.len() {
+                        let (common, mass) = st.mcv_population();
+                        if common > 0 && common < buckets && mass > 0 && mass < st.rows {
+                            split = Some((common, mass, st.rows));
+                        }
+                    }
+                    Some(buckets)
                 } else if rel.table.columns[col].ty.is_bool() {
                     Some(2 + i64::from(include_null))
                 } else {
                     None
                 }
-            });
-            let known = known.or_else(|| {
-                let j = Self::estimate_group_expr_slot(sp, key)?;
-                if let RExpr::Arith {
+            } else if let Some(j) = Self::estimate_group_expr_slot(sp, key) {
+                let expr = &sp.group_exprs[j];
+                if let RExpr::ScalarFunc {
+                    func: ScalarFunc::Substr,
+                    args,
+                    ..
+                } = expr
+                    && let Some((offset, buckets)) = self.estimate_substring_buckets(sp, args)
+                {
+                    source = Some(offset);
+                    Some(buckets)
+                } else if let RExpr::Arith {
                     op: ArithOp::Mod,
                     result,
                     rhs,
                     ..
-                } = &sp.group_exprs[j]
+                } = expr
                     && result.is_integer()
-                    && let RExpr::ConstInt(d) = &*estimator_value(rhs)?
+                    && let Some(RExpr::ConstInt(d)) = estimator_value(rhs).as_deref()
                     && (1..=DEFAULT_DISTINCT_VALUES / 2).contains(d)
                 {
-                    return Some(2 * d);
+                    Some(2 * d)
+                } else {
+                    None
                 }
+            } else {
                 None
-            });
+            };
             let buckets =
                 known.unwrap_or_else(|| std::mem::replace(&mut unknown, ADDITIONAL_KEY_BUCKETS));
             groups = sat_mul(groups, buckets);
+            if i == 0 {
+                owner = source;
+            }
+            same_relation &= source.is_some() && source == owner;
+            if !same_relation {
+                continue;
+            }
+            if let Some((common, mass, population)) = split {
+                for j in 0..active {
+                    let (rows, product) = partitions[j];
+                    let frequent = ceil_estimate_mul_div(rows, mass, population).min(rows);
+                    partitions[j] = (frequent, sat_mul(product, common));
+                    partitions[j + active] = (rows - frequent, sat_mul(product, buckets - common));
+                }
+                active *= 2;
+            } else {
+                for (_, product) in &mut partitions[..active] {
+                    *product = sat_mul(*product, buckets);
+                }
+            }
+        }
+        if same_relation && active > 1 {
+            return partitions[..active]
+                .iter()
+                .map(|&(rows, product)| rows.min(product))
+                .sum();
         }
         groups.min(input)
     }
@@ -935,7 +1014,7 @@ impl Engine {
         if let Some(pushed) = sp.pushed_filter(index) {
             let produced = plan.root.rows;
             plan.root.logical_rows = estimate_rows(
-                &self.estimate_predicate_selectivity_with_statistics(sp, Some(pushed)),
+                &self.estimate_predicate_selectivity(sp, pushed, None),
                 plan.root.logical_rows,
             );
             plan.root.rows = plan.root.logical_rows.min(produced);
@@ -1037,7 +1116,7 @@ impl Engine {
             && rel.cte.is_none()
         {
             let scan_rows = estimate.rows;
-            let selectivity = self.estimate_predicate_selectivity_with_statistics(sp, Some(pushed));
+            let selectivity = self.estimate_predicate_selectivity(sp, pushed, None);
             estimate.logical_rows = estimate_rows(&selectivity, estimate.logical_rows);
             if sp.phys.rel_inl_bounds[index].is_some() {
                 estimate.rows = estimate_rows(&selectivity, scan_rows);
@@ -1061,13 +1140,13 @@ impl Engine {
         logical_pairs: i64,
         preserved_left: i64,
         preserved_right: i64,
-        bound_by_outer: bool,
+        unbound_join_max: Option<i64>,
     ) -> (i64, i64) {
         let (mut rows, mut logical_rows) = (physical_pairs, logical_pairs);
         if let Some(on) = on
-            && !bound_by_outer
+            && unbound_join_max.is_some()
         {
-            let selectivity = self.estimate_chain_selectivity(sp, on);
+            let selectivity = self.estimate_chain_selectivity(sp, on, unbound_join_max);
             rows = estimate_rows(&selectivity, rows);
             logical_rows = estimate_rows(&selectivity, logical_rows);
         }
@@ -1182,6 +1261,7 @@ impl Engine {
         let mut right = self.estimate_relation(sp, n - 1, ctx);
         let right_per_call_logical = right.root.logical_rows;
         let bound_by_outer = sp.phys.rel_inl_bounds[n - 1].is_some();
+        let join_max = (!bound_by_outer).then_some(left.root.rows.max(right.root.rows));
         if bound_by_outer || sp.rels[n - 1].lateral {
             right.root = right.root.repeated(left.root.rows);
             right.nodes = right
@@ -1211,7 +1291,7 @@ impl Engine {
             logical_pairs,
             left.root.rows,
             right.root.rows,
-            bound_by_outer,
+            join_max,
         );
         let mut root = left.root.add(&right.root);
         root.rows = rows;
@@ -1261,11 +1341,12 @@ impl Engine {
         // Each join's residual ON after an ON pushdown (planner.md §3.3), else its complete ON.
         let join_ons = sp.join_ons();
         if !bound_by_outer {
+            let join_max = Some(outer.root.rows.max(inner_per_call.root.rows));
             for &on_index in &step.on_indices {
                 let Some(on) = &join_ons[on_index] else {
                     continue;
                 };
-                let selectivity = self.estimate_chain_selectivity(sp, on);
+                let selectivity = self.estimate_chain_selectivity(sp, on, join_max);
                 full_rows = estimate_rows(&selectivity, full_rows);
                 full_logical_rows = estimate_rows(&selectivity, full_logical_rows);
             }
@@ -1310,7 +1391,10 @@ impl Engine {
         {
             let target = sat_add(limit, sp.offset.unwrap_or(0));
             let post_filter_rows = sp.post_join_filter().map_or(full_rows, |filter| {
-                estimate_rows(&self.estimate_chain_selectivity(sp, &filter), full_rows)
+                estimate_rows(
+                    &self.estimate_chain_selectivity(sp, &filter, None),
+                    full_rows,
+                )
             });
             if target == 0 {
                 outer_calls = 0;
@@ -1438,7 +1522,7 @@ impl Engine {
             full_logical_pairs,
             outer.root.rows,
             inner_per_call.root.rows,
-            bound_by_outer,
+            (!bound_by_outer).then_some(outer.root.rows.max(inner_per_call.root.rows)),
         );
 
         if let Some(hash) = &sp.phys.hash_join {
@@ -1464,7 +1548,10 @@ impl Engine {
         {
             let target = sat_add(limit, sp.offset.unwrap_or(0));
             let post_filter_rows = sp.post_join_filter().map_or(full_rows, |filter| {
-                estimate_rows(&self.estimate_chain_selectivity(sp, &filter), full_rows)
+                estimate_rows(
+                    &self.estimate_chain_selectivity(sp, &filter, None),
+                    full_rows,
+                )
             });
             if target == 0 {
                 outer_calls = 0;
@@ -1567,9 +1654,10 @@ impl Engine {
                 || self.window_top_n_eligible(sp))
         {
             let mut target = sat_add(limit, sp.offset.unwrap_or(0));
-            let selectivity = sp.filter.get().map(|filter| {
-                self.estimate_predicate_selectivity_with_statistics(sp, Some(filter))
-            });
+            let selectivity = sp
+                .filter
+                .get()
+                .map(|filter| self.estimate_predicate_selectivity(sp, filter, None));
             if sp.distinct_on > 0 {
                 // One survivor starts the last run. Earlier runs consume their average length.
                 if limit == 0 {
@@ -1610,7 +1698,7 @@ impl Engine {
             let target = sat_add(limit, sp.offset.unwrap_or(0));
             let cap = sp.filter.get().map_or(target, |filter| {
                 required_estimate_input(
-                    &self.estimate_predicate_selectivity_with_statistics(sp, Some(filter)),
+                    &self.estimate_predicate_selectivity(sp, filter, None),
                     target,
                     plan.root.rows,
                     plan.root.logical_rows,
@@ -1622,7 +1710,7 @@ impl Engine {
         if let Some(filter) = sp.post_join_filter() {
             let input_rows = plan.root.rows;
             let logical_rows = estimate_rows(
-                &self.estimate_chain_selectivity(sp, &filter),
+                &self.estimate_chain_selectivity(sp, &filter, None),
                 plan.root.logical_rows,
             );
             let rows = logical_rows.min(plan.root.rows);
