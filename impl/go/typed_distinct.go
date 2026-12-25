@@ -152,6 +152,9 @@ func (r *typedReader) distinct(m *costMeter, bounded bool) (emitter, error) {
 		m.releaseQuery(d.keys)
 		r.retained = d.rows
 	}
+	if selectActualRootNode(r.plan) != "Distinct" {
+		r.env.exec.explainActual.recordParent("Distinct", m.Accrued)
+	}
 	r.env.exec.laneTools().typed.distinct++
 	var em emitter
 	if len(r.plan.order) == 0 {
@@ -268,7 +271,7 @@ func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 				switch {
 				case len(keys) > 1:
 					payload = tuple.encodeBatch(i)
-					if err := m.chargeKey(costs.HashKey * payload); err != nil {
+					if err := m.chargeKey(costs.HashKey * tuple.hashUnits); err != nil {
 						return err
 					}
 					inserted = insertDistinctBytes(spans, tuple.scratch)
@@ -278,13 +281,13 @@ func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 				case first.class == layoutVarbytes:
 					key := first.textAt(i)
 					payload = int64(len(key))
-					if err := m.chargeKey(payload * costs.HashKey); err != nil {
+					if err := m.chargeKey(hashWork(payload) * costs.HashKey); err != nil {
 						return err
 					}
 					inserted = insertDistinctBytes(spans, key)
 				case first.class == layoutDecimal:
 					payload = first.decimalBytes(i)
-					if err := m.chargeKey(payload * costs.HashKey); err != nil {
+					if err := m.chargeKey(hashWork(payload) * costs.HashKey); err != nil {
 						return err
 					}
 					before := len(decimals)
@@ -303,6 +306,9 @@ func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 					if err := mem.admit(m, payload); err != nil {
 						return err
 					}
+				}
+				if inserted {
+					m.Charge(costs.StateEntry)
 				}
 			}
 		}

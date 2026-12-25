@@ -59,7 +59,7 @@ WITH c AS (SELECT v FROM big WHERE id = ANY (SELECT k FROM pick)) SELECT v FROM 
 70
 
 # A MATERIALIZED CTE body runs once and bounds the same way.
-# cost: 132
+# cost: 138
 query I rowsort
 WITH c AS MATERIALIZED (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) SELECT v FROM c
 ----
@@ -135,7 +135,7 @@ SELECT * FROM (VALUES ((SELECT max(k) FROM pick)), (2)) AS v (x)
 2
 
 # In a recursive CTE's recursive term: once, although the term runs per iteration.
-# cost: 33
+# cost: 49
 query I rowsort
 WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < (SELECT count(*) FROM pick)) SELECT n FROM r
 ----
@@ -162,7 +162,7 @@ SELECT o.id, (SELECT count(*) FROM (SELECT k FROM pick WHERE k > (SELECT min(k) 
 # --- a nested WITH tests each subquery's CTE dependencies separately --------------------------------
 
 # The key-bound subquery in this CTE body reads no local CTE. Its picks are ready at scan setup.
-# cost: 135
+# cost: 141
 query I rowsort
 SELECT d.v FROM (WITH c AS MATERIALIZED (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) SELECT v FROM c) AS d
 ----
@@ -171,7 +171,7 @@ SELECT d.v FROM (WITH c AS MATERIALIZED (SELECT v FROM big WHERE id IN (SELECT k
 70
 
 # The scalar subquery reads a statement-level CTE. Only the local operand changes per outer row.
-# cost: 51
+# cost: 59
 query II rowsort
 WITH top_pick AS MATERIALIZED (SELECT k FROM pick)
 SELECT o.id, (WITH c AS (SELECT o.id AS n) SELECT (SELECT n FROM c) + (SELECT max(k) FROM top_pick)) FROM o
@@ -186,7 +186,7 @@ SELECT o.id, (WITH c AS (SELECT o.id AS n) SELECT (SELECT n FROM c) + (SELECT ma
 1504
 
 # A reference through a derived table and another nested WITH must still see the current row.
-# cost: 41
+# cost: 49
 query II rowsort
 SELECT o.id, (WITH c AS MATERIALIZED (SELECT o.id AS n)
   SELECT (WITH d AS (SELECT n FROM c) SELECT n FROM (SELECT n FROM d) AS r)) FROM o
@@ -217,7 +217,7 @@ SELECT o.id, (WITH c AS (SELECT o.id AS n)
 
 # The subquery reads the nested CTE c, whose rows change with each outer row, so it runs with each run
 # of the body.
-# cost: 193
+# cost: 289
 query II rowsort
 SELECT o.id, (WITH c AS (SELECT k FROM pick WHERE k > o.id) SELECT count(*) FROM c WHERE k > (SELECT min(k) FROM c)) FROM o
 ----

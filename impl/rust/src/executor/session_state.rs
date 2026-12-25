@@ -11,6 +11,8 @@ use super::*;
 /// spec/design/environment.md.)
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
+    /// Include the selected read plan, estimates and inclusive costs in Rows::stats.
+    pub capture_plan: bool,
     /// Explicit host values available to execution callbacks (spec/design/session.md §6.1).
     pub bindings: crate::SessionBindings,
     /// Cumulative scalar allocation bytes per statement; zero restores the finite default.
@@ -85,6 +87,7 @@ impl Default for SessionOptions {
             max_scalar_bytes: crate::costs::DEFAULT_SCALAR_BYTES,
             max_query_memory_bytes: 0,
             max_cost: 0,
+            capture_plan: false,
             lifetime_max_cost: 0,
             max_sql_length: DEFAULT_MAX_SQL_LENGTH,
             lock_timeout_ms: 0,
@@ -167,6 +170,7 @@ pub struct SessionState {
     /// Bounds every statement run on this session: its [`Meter`](crate::cost::Meter) is built with
     /// this limit and aborts `54P01` at a checkpoint if accrued cost reaches it.
     pub(crate) max_cost: i64,
+    pub(crate) capture_plan: bool,
     /// The per-session cumulative cost budget (spec/design/session.md §5.4), or `0` for
     /// **unlimited**. Bounds the whole session: once [`lifetime_total`](SessionState::lifetime_total)
     /// reaches it the next checkpoint aborts `54P02`, and once spent every further statement is
@@ -417,6 +421,7 @@ impl SessionState {
             stmt_rng: std::rc::Rc::new(crate::seam::StmtRng::new()),
             tx_clock: crate::seam::TxClock::new(),
             max_cost: opts.max_cost,
+            capture_plan: opts.capture_plan,
             lifetime_max_cost: opts.lifetime_max_cost,
             lifetime_total: std::rc::Rc::new(std::cell::Cell::new(0)),
             cancel: None,

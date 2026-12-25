@@ -880,3 +880,57 @@ test("storage controls address attachments and reject malformed worker requests"
     await db.close();
   }
 });
+
+test("worker stats count deliveries independently of batch prefetch", async () => {
+  const { db, connection } = harness(createMemoryDatabase());
+  await connection.call("open");
+  try {
+    const s = await db.session({ capturePlan: true, maxCost: 100000n });
+    const cursor = await s.query("SELECT 1 UNION ALL SELECT 2");
+    assert.equal(cursor.stats.plan.length, 0);
+    await cursor.next();
+    assert.equal(cursor.stats.actualRows, 1);
+    assert.ok(cursor.stats.plan.length > 0);
+    assert.equal(cursor.stats.plan[0]!.actualCost, 0n);
+    await cursor.close();
+    assert.equal(cursor.stats.complete, false);
+    const full = await s.query("SELECT 1");
+    assert.ok(full.stats.plan.length > 0);
+    for await (const _row of full) {
+    }
+    assert.equal(full.stats.complete, true);
+    assert.equal(full.stats.actualCost, full.cost);
+    assert.equal(full.stats.plan[0]!.actualCost, full.cost);
+    const deferred = await s.query("SELECT 1 UNION ALL SELECT 2");
+    for await (const _row of deferred) {
+    }
+    assert.equal(deferred.stats.plan[0]!.actualCost, deferred.cost);
+    assert.deepEqual(
+      deferred.stats.plan.slice(1).map((p) => p.actualCost),
+      [1n, 1n],
+    );
+    await s.close();
+  } finally {
+    await db.close();
+  }
+});
+
+test("a small worker transport budget drops optional plan metadata without losing rows", async () => {
+  const { db, connection } = harness(createMemoryDatabase(), {
+    maxBatchBytes: 768,
+    maxResultBytes: 768,
+  });
+  await connection.call("open", { limits: connection.limits });
+  try {
+    const s = await db.session({ capturePlan: true, maxCost: 100000n });
+    const cursor = await s.query("SELECT 1 UNION ALL SELECT 2");
+    const values = [];
+    for await (const row of cursor) values.push(render(row[0]!));
+    assert.deepEqual(values, ["1", "2"]);
+    assert.equal(cursor.stats.plan.length, 0);
+    assert.equal(cursor.stats.complete, true);
+    await s.close();
+  } finally {
+    await db.close();
+  }
+});

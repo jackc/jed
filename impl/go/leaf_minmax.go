@@ -78,6 +78,15 @@ func mergeIntegerExtrema(ty *colType, accs []*acc, width int, lo, hi uint64, m *
 		if a.plan == planMax {
 			u = hi
 		}
+		// A built-in integer already has its comparison order in the
+		// signed slot. Only replace the accumulator on a new winner.
+		if ty.Host == nil && ty.DecSlot == 0 && ty.Scalar.IsInteger() {
+			x := int64(u - uint64(1)<<(8*width-1))
+			if !a.hasCur || a.plan == planMin && x < a.cur.num || a.plan == planMax && x > a.cur.num {
+				a.cur, a.hasCur = IntValue(x), true
+			}
+			continue
+		}
 		v, err := forValue(ty, width, u)
 		if err != nil {
 			return err

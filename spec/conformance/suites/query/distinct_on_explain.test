@@ -17,17 +17,17 @@ EXPLAIN SELECT DISTINCT ON (g) g, v FROM ke ORDER BY g, v DESC LIMIT 2
 Limit
 limit=2
 2
-8
+48
 1
 Distinct
 on=1
 5
-6
+46
 2
 Sort
 keys=2
 5
-6
+46
 3
 Scan ke
 Full scan; touched=2
@@ -60,12 +60,12 @@ EXPLAIN SELECT DISTINCT ON (g, v) g FROM ke
 Distinct
 on=2
 5
-11
+51
 1
 Sort
 keys=2
 5
-6
+46
 2
 Scan ke
 Full scan; touched=2
@@ -77,28 +77,28 @@ EXPLAIN (ANALYZE) SELECT DISTINCT ON (g) g, v + 1 FROM ke ORDER BY g, v DESC LIM
 ----
 0
 Analyze
-cost=8 rows=1
+cost=48 rows=1
 1
-8
-8
+48
+48
 1
 Limit
 limit=1
 1
-8
-8
+48
+48
 2
 Distinct
 on=1
 5
-6
-6
+46
+46
 3
 Sort
 keys=2
 5
-6
-6
+46
+46
 4
 Scan ke
 Full scan; touched=2

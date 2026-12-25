@@ -95,7 +95,7 @@ SELECT sum(id) OVER w FROM t WINDOW w AS (ORDER BY k ROWS BETWEEN 1 FOLLOWING AN
 # Merely empty frames are legal: 1 FOLLOWING .. 0 FOLLOWING frames nothing (sum NULL), 3 PRECEDING ..
 # 2 PRECEDING frames keys in [k-3, k-2] (only id3 sees {1}), 2 FOLLOWING .. 1 FOLLOWING is empty (count 0).
 # names: id, a, b, c
-# cost: 17
+# cost: 41
 query IIII nosort
 SELECT id, sum(id) OVER (ORDER BY k ROWS BETWEEN 1 FOLLOWING AND 0 FOLLOWING) AS a, sum(id) OVER (ORDER BY k RANGE BETWEEN 3 PRECEDING AND 2 PRECEDING) AS b, count(*) OVER (ORDER BY k GROUPS BETWEEN 2 FOLLOWING AND 1 FOLLOWING) AS c FROM t ORDER BY id
 ----

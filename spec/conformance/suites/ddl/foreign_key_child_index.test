@@ -25,7 +25,7 @@ INSERT INTO ci_c VALUES (10, 1, 0), (20, 1, 0), (30, 2, 0)
 
 # The parent point delete is 1 page + 1 row + 1 filter eval = 3. The reverse scan of ci_c (no key
 # leads with pid) adds 1 page + 3 rows pulled = 4, for 7 in total.
-# cost: 7
+# cost: 23
 statement ok
 DELETE FROM ci_p WHERE id = 6
 
@@ -37,7 +37,7 @@ DELETE FROM ci_p WHERE id = 2
 statement ok
 CREATE INDEX ci_c_other_pid ON ci_c (other, pid)
 
-# cost: 7
+# cost: 23
 statement ok
 DELETE FROM ci_p WHERE id = 5
 
@@ -52,7 +52,7 @@ CREATE INDEX ci_c_pid_expr ON ci_c ((pid + 0))
 statement ok
 INSERT INTO ci_p VALUES (5)
 
-# cost: 7
+# cost: 23
 statement ok
 DELETE FROM ci_p WHERE id = 5
 
@@ -63,7 +63,7 @@ DELETE FROM ci_p WHERE id = 5
 statement ok
 CREATE INDEX ci_c_pid ON ci_c (pid, other)
 
-# cost: 4
+# cost: 20
 statement ok
 DELETE FROM ci_p WHERE id = 4
 
@@ -75,17 +75,17 @@ statement error 23503
 DELETE FROM ci_p WHERE id = 2
 
 # Deleting the last child releases the parent. The child delete itself is 1 page + 1 row + 1 eval.
-# cost: 3
+# cost: 19
 statement ok
 DELETE FROM ci_c WHERE id = 30
 
-# cost: 4
+# cost: 20
 statement ok
 DELETE FROM ci_p WHERE id = 2
 
 # A parent key UPDATE re-probes the parent (unmetered), then probes the child for the old key.
 # The parent UPDATE is 1 page + 1 row + 1 filter eval = 3; the child probe is 1 page.
-# cost: 4
+# cost: 20
 statement ok
 UPDATE ci_p SET id = 30 WHERE id = 3
 
@@ -110,7 +110,7 @@ statement ok
 INSERT INTO ci_line VALUES (7, 1), (7, 2)
 
 # Two referencing tables (ci_c by its index, ci_line by its PK prefix): one page each. 3 + 1 + 1 = 5.
-# cost: 5
+# cost: 21
 statement ok
 DELETE FROM ci_p WHERE id = 8
 
@@ -133,7 +133,7 @@ INSERT INTO ci_cc VALUES (1, 1, 2), (2, 2, 1), (3, NULL, 1)
 
 # Unindexed: the parent point delete (1 page + 1 row + 3 filter evals: two `=` and the AND) plus
 # the scan (1 page + 3 rows) = 9. The (NULL, 1) child references nothing (MATCH SIMPLE).
-# cost: 9
+# cost: 25
 statement ok
 DELETE FROM ci_cp WHERE a = 1 AND b = 1
 
@@ -145,7 +145,7 @@ INSERT INTO ci_cp VALUES (1, 1)
 statement ok
 CREATE INDEX ci_cc_yx ON ci_cc (y, x)
 
-# cost: 6
+# cost: 22
 statement ok
 DELETE FROM ci_cp WHERE a = 1 AND b = 1
 
@@ -167,7 +167,7 @@ INSERT INTO ci_cp VALUES (3, 3)
 
 # 5 (parent) + 1 page (the ci_cc probe) + 0 (the ci_cc2 scan: an empty table has no root, so
 # its scan block is 0 pages and it pulls no row) = 6.
-# cost: 6
+# cost: 22
 statement ok
 DELETE FROM ci_cp WHERE a = 3 AND b = 3
 
@@ -199,7 +199,7 @@ SELECT count(*) FROM big_p
 
 # Without a ceiling the DELETE completes. The parent range scan is 1 page + 100 rows + 100 filter
 # evals = 201. Each of the 100 reverse scans charges big_c's 7 pages + 3000 rows: 201 + 300700.
-# cost: 300501
+# cost: 302101
 statement ok
 DELETE FROM big_p WHERE id > 100
 
@@ -211,8 +211,8 @@ CREATE INDEX big_c_pid ON big_c (pid)
 
 # Indexed, each parent is one descent of the two-level index: 201 + 100 × 2 = 401, well under the
 # same ceiling.
-# max_cost: 100000
-# cost: 401
+# max_cost: 101600
+# cost: 2001
 statement ok
 DELETE FROM big_p WHERE id > 100
 

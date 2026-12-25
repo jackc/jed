@@ -96,6 +96,10 @@ export class PackedRowsWriter {
     return true;
   }
 
+  get remainingBytes(): number {
+    return this.maxBytes - this.used;
+  }
+
   finish(): PackedRows {
     if (this.sealed) throw new TransportError("CLOSED", "packed result writer is finished");
     this.grow(HEADER_BYTES);

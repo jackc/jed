@@ -52,7 +52,7 @@ statement error 42P19
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM c WHERE n < 3 UNION ALL SELECT 10 FROM c WHERE n < 2)) SELECT n FROM c
 
 # INTERSECT keeps the reference in either operand.
-# cost: 61
+# cost: 109
 query I nosort
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM c WHERE n < 5 INTERSECT SELECT v FROM nums)) SELECT n FROM c ORDER BY n
 ----
@@ -104,7 +104,7 @@ WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT m FROM (SELECT n + 1 AS m FROM
 3
 4
 
-# cost: 21
+# cost: 57
 query I nosort
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT m FROM (SELECT n + 1 AS m FROM c) s WHERE m < 4) SELECT n FROM c ORDER BY n
 ----
@@ -231,7 +231,7 @@ WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT 1 FROM (SELECT 1) x LEFT JOIN 
 # --- the RECURSIVE list's dependency order ---
 
 # A CTE may read one declared after it.
-# cost: 26
+# cost: 62
 query I nosort
 WITH RECURSIVE a(n) AS (SELECT n FROM b), b(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM b WHERE n < 3), c(n) AS (SELECT n * 10 FROM a) SELECT n FROM c ORDER BY n
 ----

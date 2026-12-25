@@ -56,8 +56,7 @@ DELETE FROM t WHERE id >= 1001
 # page(1) + rows(5) + filters(5) + produced(2) = 13, plus the four passing names' sort_key; the
 # sort's comparisons remain unmetered. The estimator counts sort_key as zero, so it does not see
 # that the index walk would now cost less (cost.md §3 "sort_key / hash_key").
-# Per-row keys add 26 (cost.md §3 "sort_key / hash_key"): 13 before them.
-# cost: 39
+# cost: 47
 query IT nosort
 SELECT id, name FROM t WHERE amt >= 20 ORDER BY name LIMIT 2
 ----
@@ -68,8 +67,7 @@ cherry
 
 # With OFFSET, the estimator prices the full scan plus blocking sort below the three-look-up index
 # prefix. Runtime charges one table page + five rows + two produced = 8.
-# Per-row keys add 31 (cost.md §3 "sort_key / hash_key"): 8 before them.
-# cost: 39
+# cost: 49
 query IT nosort
 SELECT id, name FROM t ORDER BY name LIMIT 2 OFFSET 1
 ----
@@ -81,8 +79,7 @@ cherry
 # CONTRAST — no LIMIT keeps the eager full scan + sort (the index walk + a lookup per row would cost
 # more). The full result is name order, computed by reading every row. 1 table page + 5 storage_row_read
 # + 5 produced = 11. (No collate units — `name` is the default C-collation text, byte order.)
-# Per-row keys add 31 (cost.md §3 "sort_key / hash_key"): 11 before them.
-# cost: 42
+# cost: 82
 query IT nosort
 SELECT id, name FROM t ORDER BY name
 ----
@@ -100,7 +97,7 @@ elderberry
 # CONTRAST — ORDER BY a NON-indexed column (`amt`) with a LIMIT keeps the eager scan + sort: there is
 # no index to walk. amt ascending is 10,20,… → rows 2,3. 1 table page + 5 storage_row_read + 2
 # produced = 8 — higher than the cost-7 indexed case, the proof the index walk is what short-circuits.
-# cost: 8
+# cost: 18
 query IT nosort
 SELECT id, name FROM t ORDER BY amt LIMIT 2
 ----

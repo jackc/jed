@@ -117,7 +117,7 @@ PK bound: a >= <value>; touched=2
 2
 3
 
-# cost: 25
+# cost: 41
 query I nosort
 SELECT v FROM k WHERE a >= '10.0.0.1'::inet + 2 ORDER BY v
 ----
@@ -163,7 +163,7 @@ SELECT masklen('10.0.0.0/8'::cidr) + masklen(set_masklen('10.0.0.1'::inet, 33)) 
 statement ok
 CREATE TABLE nets (n cidr PRIMARY KEY, CHECK (masklen(n) >= masklen('10.0.0.0/8'::cidr)))
 
-# cost: 6
+# cost: 38
 statement ok
 INSERT INTO nets VALUES ('10.1.0.0/16'), ('10.0.0.0/8')
 

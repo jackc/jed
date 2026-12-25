@@ -1,0 +1,78 @@
+# Mixed compact and general grouping probes (memory.md §5.4).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, types.i32, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE keys_sample (id integer PRIMARY KEY, a integer, b integer, s text)
+
+statement ok
+INSERT INTO keys_sample VALUES (1,-32768,0,'東京駅ab'),(2,32768,0,'東京駅ab'),(3,-32768,0,'東京駅abc'),(4,NULL,0,'東京駅ab'),(5,-32768,NULL,'東京駅ab'),(6,0,0,NULL),(7,0,0,''),(8,-32768,0,'東京駅ab'),(9,32768,0,'東京駅ab'),(10,-32768,0,'東京駅abc')
+
+# Keys with the same low integer bits stay separate. Both classes of key
+# reappear after NULL, empty, 11-byte and 12-byte components.
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query IIIII nosort
+SELECT a,b,length(s),count(*),sum(id) FROM keys_sample GROUP BY a,s,b ORDER BY a,b,s
+----
+-32768
+0
+5
+2
+9
+-32768
+0
+6
+2
+13
+-32768
+NULL
+5
+1
+5
+0
+0
+0
+1
+7
+0
+0
+NULL
+1
+6
+32768
+0
+5
+2
+11
+NULL
+0
+5
+1
+4
+
+# An expression and an aggregate operand share the source value.
+# max_cost: 10000
+query IIII nosort
+SELECT length(substr(s,1,5)),a,count(*),count(s) FROM keys_sample
+GROUP BY substr(s,1,5),a ORDER BY substr(s,1,5),a
+----
+0
+0
+1
+1
+5
+-32768
+5
+5
+5
+32768
+2
+2
+5
+NULL
+1
+1
+NULL
+0
+1
+0

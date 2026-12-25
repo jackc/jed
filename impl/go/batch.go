@@ -240,6 +240,7 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 		return emitter{}, err
 	}
 
+	db.explainActual.record(selectActualRelNode(plan.rels[0]), meter.Accrued)
 	// WHERE: evaluate the residual predicate per scanned row through the ordinary evaluator, so its
 	// operator_eval charges and its 3VL survivor test (keep iff TRUE — the same IsTrue as the scalar
 	// WHERE loop) are byte-identical. Filter in place: survivors is a prefix of rows.
@@ -261,6 +262,9 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 		}
 	}
 
+	if plan.filter != nil {
+		db.explainActual.recordMeter("Filter", meter.Accrued)
+	}
 	// Build synthetic rows [keys…, aggregate results…] in first-appearance order.
 	// The projection reads each result positionally, as on the row path.
 	var srows []storedRow
@@ -308,14 +312,14 @@ func (db *engine) emitGroupSpool(plan *selectPlan, spool *rowSpool, env *evalEnv
 		}
 	}
 	if db.explainActual != nil && selectActualRootNode(plan) != "Aggregate" {
-		db.explainActual.recordParent("Aggregate", meter.Accrued)
+		db.explainActual.recordMeter("Aggregate", meter.Accrued)
 	}
 	if len(plan.order) > 0 {
 		if spool, err = db.blockingOrder(plan, spool, env, meter, own); err != nil {
 			return emitter{}, meter.costFirst(err)
 		}
 		if db.explainActual != nil && selectActualRootNode(plan) != "Sort" {
-			db.explainActual.recordParent("Sort", meter.Accrued)
+			db.explainActual.recordMeter("Sort", meter.Accrued)
 		}
 	}
 	return emitGroupWindow(plan, spool, escaped)
@@ -392,9 +396,10 @@ func orderAggSyntheticRows(plan *selectPlan, srows []storedRow, env *evalEnv, me
 		srows = kept
 	}
 	if env.exec.explainActual != nil && selectActualRootNode(plan) != "Aggregate" {
-		env.exec.explainActual.recordParent("Aggregate", meter.Accrued)
+		env.exec.explainActual.recordMeter("Aggregate", meter.Accrued)
 	}
 	if len(plan.order) > 0 {
+		chargeOrderInput(meter, plan, int64(len(srows)))
 		if err := materializeOrderExprs(srows, plan.orderExprs, env, meter); err != nil {
 			return emitter{}, err
 		}
@@ -402,7 +407,7 @@ func orderAggSyntheticRows(plan *selectPlan, srows []storedRow, env *evalEnv, me
 			return emitter{}, err
 		}
 		if env.exec.explainActual != nil && selectActualRootNode(plan) != "Sort" {
-			env.exec.explainActual.recordParent("Sort", meter.Accrued)
+			env.exec.explainActual.recordMeter("Sort", meter.Accrued)
 		}
 	}
 	return emitAggSyntheticRows(plan, srows), nil
@@ -679,6 +684,17 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		var native *packedGroupKeys
 		var expr *leafExpressions
+		// A stored mixed key can use the same compact index as a
+		// computed key. Preserve the specialized all-integer reader.
+		if packed && len(plan.groupExprs) == 0 && !decimalKey && len(gset.keyCols) >= 2 && len(gset.keyCols) <= 3 {
+			var layouts [3]layoutClass
+			for j, c := range gset.keyCols {
+				layouts[j], _ = typedLayout(&store.colTypes[c])
+			}
+			if shortTextShape(layouts[:len(gset.keyCols)]) {
+				native = bindPackedGroupKeys(plan, store.colTypes, env)
+			}
+		}
 		if packed && (decimalKey || len(plan.groupExprs) > 0) {
 			native = bindPackedGroupKeys(plan, store.colTypes, env)
 			if native == nil && decimalKey {
@@ -688,7 +704,36 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				packed = expr != nil
 			}
 		}
-		if packed {
+		var counts []int
+		if !grouped && !spillable && plan.filter == nil {
+			counts = countColumns(plan.aggSpecs, store.colTypes)
+		}
+		if counts != nil {
+			leaf = func(n *pnode, first, last int) (int, error) {
+				if n.packed == nil {
+					return 0, nil
+				}
+				for i := first; i < last; {
+					if visited&255 == 0 {
+						if err := checkpoint(); err != nil {
+							return i - first, err
+						}
+					}
+					end := min(last, i+256-(visited&255))
+					for slot, c := range counts {
+						count := end - i
+						if c >= 0 {
+							count = countFixed(n.packed.dirs.regions[c].bitmap, i, end)
+						}
+						accs[slot].count += int64(count)
+					}
+					visited += end - i
+					nsurv += end - i
+					i = end
+				}
+				return last - first, nil
+			}
+		} else if packed {
 			stageTotals := bounded && charge.active() && meter.cancel == nil
 			fold, ok := compileGroupRangeFold(plan, store.colTypes, unitCols, env, keyCols, stageTotals)
 			// Preserve ordered cancellation checks for exact additions.
@@ -888,7 +933,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 		}
 		var werr error
-		rowCount, nodes, werr = store.rows.foldScanWithLeaf(b, store.leafSrc(), leaf, func(n *pnode, i int) error {
+		rowCount, nodes, werr = store.rows.foldScanWithLeaf(b, store.scanSrc(), leaf, func(n *pnode, i int) error {
 			if groupedFold != nil && groupedFold.dense != nil {
 				// A record can add groups or hand the table over to spill.
 				// Materialize all compact states before either can happen.
@@ -1046,11 +1091,18 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	// per (survivor × spec), in bulk (charge order is invisible: the caller accepts the lane's result
 	// only where the totals decide — cost.md §6.1). The filter's operator_eval was charged per scanned
 	// row inside foldScan.
-	meter.Charge(costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount))
+	scanCost := costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount)
+	meter.Charge(scanCost)
+	if db.explainActual != nil {
+		db.explainActual.record(selectActualRelNode(plan.rels[0]), scanCost)
+		if plan.filter != nil {
+			db.explainActual.recordMeter("Filter", meter.Accrued-foldLive)
+		}
+	}
 	meter.Charge(costs.AggregateAccumulate * int64(nsurv) * int64(len(plan.aggSpecs)))
 
 	if spilled != nil {
-		out, e := db.laneGroupFinish(spilled, plan.aggSpecs, own)
+		out, e := db.laneGroupFinish(spilled, plan.aggSpecs, own, meter)
 		if e != nil {
 			return groupOutput{}, false, e
 		}
@@ -1254,7 +1306,7 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 			}
 		}
 		var err error
-		rowCount, nodes, err = store.rows.foldScanWithLeaf(b, store.leafSrc(), leaf, func(n *pnode, i int) error {
+		rowCount, nodes, err = store.rows.foldScanWithLeaf(b, store.scanSrc(), leaf, func(n *pnode, i int) error {
 			if visited&255 == 0 {
 				if err := checkpoint(); err != nil {
 					return err
@@ -1321,7 +1373,17 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	// pages), value_decompress × slabs, storage_row_read × rowCount. On the unmetered lane (the caller
 	// gates) this bulk charge reproduces the scanSource's per-row accrual. The filter's operator_eval
 	// was charged per scanned record inside the walk.
-	meter.Charge(costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount))
+	scanCost := costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount)
+	meter.Charge(scanCost)
+	if db.explainActual != nil {
+		root, scan := selectActualRootNode(plan), selectActualRelNode(plan.rels[0])
+		if root != scan {
+			db.explainActual.record(scan, scanCost)
+		}
+		if plan.filter != nil && root != "Filter" {
+			db.explainActual.recordMeter("Filter", meter.Accrued)
+		}
+	}
 	// The gathered lanes are operator state, reserved once the bulk gather completes (memory.md §6.5)
 	// and returned when the emission completes.
 	charge := meter.stateCharge()
@@ -1501,6 +1563,7 @@ func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors
 				return nil, err
 			}
 		}
+		meter.Charge(costs.StateEntry)
 		srow, ferr := finalizeGroup(groups[i].keys(), groups[i].accs)
 		if ferr != nil {
 			return nil, ferr
@@ -1837,7 +1900,7 @@ func (db *engine) laneBaseRelPaged(plan *selectPlan) bool {
 // On a spill-capable host a grouped fold must be able to hand its table
 // over to spill. Both forms can sort the finalized groups (memory.md §5.4).
 func (db *engine) aggregateLaneEligible(plan *selectPlan) bool {
-	if db.explainActual != nil || !db.vectorizedAggEligible(plan) {
+	if !db.vectorizedAggEligible(plan) {
 		return false
 	}
 	bounded := db.boundedBlockingEligible(plan)
@@ -1995,9 +2058,10 @@ func (db *engine) laneGroupHandover(groups []laneGroup, own *blockingOwner) (*la
 
 // laneGroupFinish finalizes a handed-over group table into its synthetic rows [keys…, agg…], in
 // group-creation order, as a spool; the map and the key spool are discarded once it is filled.
-func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *blockingOwner) (*rowSpool, error) {
+func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *blockingOwner, m *costMeter) (*rowSpool, error) {
 	zone := db.session.timeZone
 	output := own.spool()
+	m.Charge(spill.keys.count * costs.StateEntry)
 	err := spill.keys.each(func(key storedRow) error {
 		state, _, err := spill.groups.get(key)
 		if err != nil {

@@ -299,7 +299,7 @@ SELECT id FROM vm WHERE a = 0 AND b > 'k2'
 8
 
 # a LIMIT streams the bound in index order
-# cost: 308
+# cost: 324
 query IT nosort
 SELECT id, b FROM vm WHERE a = 1 AND b >= 'k3' ORDER BY id LIMIT 3
 ----

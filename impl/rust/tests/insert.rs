@@ -74,7 +74,7 @@ fn int32_and_int64_overflow_boundaries() {
         db.query_outcome("INSERT INTO t VALUES (2, 2147483647)", &[])
             .unwrap(),
         Outcome::Statement {
-            cost: 0,
+            cost: 16,
             rows_affected: Some(1)
         }
     );
@@ -157,19 +157,19 @@ fn insert_select_param_in_source_where() {
 }
 
 #[test]
-fn insert_select_cost_is_the_embedded_select_cost() {
+fn insert_select_cost_includes_source_and_writes() {
     let mut db = db_with(&[
         "CREATE TABLE src (id i32 PRIMARY KEY, a i16, b i64)",
         "INSERT INTO src VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)",
         "CREATE TABLE dst (id i32 PRIMARY KEY, a i16, b i64)",
     ]);
     // 1 page_read (src is one leaf) + 3 scanned + 3 produced + 0 projection (bare columns) = 7;
-    // storing the rows is unmetered.
+    // three logical writes add 48 units.
     assert_eq!(
         db.query_outcome("INSERT INTO dst SELECT id, a, b FROM src", &[])
             .unwrap(),
         Outcome::Statement {
-            cost: 7,
+            cost: 55,
             rows_affected: Some(3)
         }
     );

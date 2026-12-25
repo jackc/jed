@@ -38,6 +38,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     store: &TableStore,
     bound: KeyBound,
     mut meter: Meter,
+    engine: &Engine,
 ) -> Result<Option<(CteBuffer, i64)>> {
     let Some(types) = projected_types(plan) else {
         return Ok(None);
@@ -100,6 +101,8 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     let mark = meter.mark();
     let (pages, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
     meter.charge_fetch_block(pages, slabs, store.point_fetches(&bound));
+    let mut scan = meter.accrued;
+    let mut filter = 0;
     let mut declined = false;
     store
         .store_scan(bound, false)
@@ -111,6 +114,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             let start = data.len;
             for i in span {
                 pending += COSTS.storage_row_read;
+                scan += COSTS.storage_row_read;
                 for (v, &c) in text.iter_mut().zip(&cols) {
                     let Ok(s) = node.text_at(i, c) else {
                         declined = true;
@@ -120,7 +124,10 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                 }
                 let row = Source::Leaf(node, i);
                 if let Some(test) = &p.test {
-                    match test.passes(row, &text, &mut pending, &mut fixed) {
+                    let before = pending;
+                    let pass = test.passes(row, &text, &mut pending, &mut fixed);
+                    filter += pending - before;
+                    match pass {
                         Ok(false) => continue,
                         Err(()) => {
                             declined = true;
@@ -185,6 +192,11 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     if gather {
         meter.release_query(extra * data.len as i64 + m.payload)
     }
+    if let Some(p) = engine.explain_actual.borrow_mut().as_mut() {
+        p.begin_frame();
+        p.block(plan, scan, filter, meter.accrued);
+        p.end_frame();
+    }
     data.mixed = Some(m);
     Ok(Some((CteBuffer::Integers(Rc::new(data)), meter.accrued)))
 }
@@ -229,7 +241,7 @@ pub(super) fn consume(
                 }
             }
             if fold
-                .push(Source::Block(block, i), &text, &mut pending, meter)
+                .push(Source::Block(block, i), &mut text, &mut pending, meter)
                 .is_err()
             {
                 return Ok(None);
@@ -250,7 +262,13 @@ pub(super) fn consume(
         meter.charge(pending);
     }
     let n = fold.groups.len() as i64;
-    let result = output::finalize(fold.groups, fold.folds, fold.totals, plan, meter)?;
+    let result = output::finalize(
+        std::mem::replace(&mut fold.groups, Groups::Whole),
+        std::mem::take(&mut fold.folds),
+        std::mem::take(&mut fold.totals),
+        plan,
+        meter,
+    )?;
     let a = &mut fold.budget;
     let overlap = if work.is_some() {
         n * (a.state + a.key_row) + 2 * a.key_payload + a.variable
@@ -263,5 +281,10 @@ pub(super) fn consume(
         return Ok(None);
     }
     meter.release_query(a.held);
+    if env.exec.explain_actual.borrow().is_some() {
+        let producers = producers(plan);
+        let stages = producers.iter().map(|s| s.plan).collect::<Vec<_>>();
+        fold.record(env, plan, &stages, COSTS.cte_scan_row * data.len as i64);
+    }
     result.emit(work, plan, env, meter).map(Some)
 }

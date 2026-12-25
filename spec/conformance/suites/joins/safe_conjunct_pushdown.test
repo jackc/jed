@@ -33,7 +33,7 @@ statement ok
 INSERT INTO n VALUES (2), (5000000000)
 
 # A non-trapping function of one relation's column runs as that relation is read.
-# cost: 56
+# cost: 88
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE length(a.s) > 3 ORDER BY b.w
 ----
@@ -47,7 +47,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE length(a.s) > 3 ORDER BY b.
 501
 
 # The text case folders are classified too.
-# cost: 49
+# cost: 57
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE lower(a.s) = 'beta' ORDER BY b.w
 ----
@@ -55,7 +55,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE lower(a.s) = 'beta' ORDER B
 200
 
 # A boolean function is a conjunct by itself.
-# cost: 41
+# cost: 65
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE starts_with(a.s, 'ab') ORDER BY b.w
 ----
@@ -67,7 +67,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE starts_with(a.s, 'ab') ORDE
 501
 
 # A LIKE with a literal pattern that cannot trap moves, over a classified function as well.
-# cost: 44
+# cost: 75
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE upper(a.s) LIKE 'AB%' AND b.w > 100 ORDER BY b.w
 ----
@@ -78,7 +78,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE upper(a.s) LIKE 'AB%' AND b
 5
 501
 
-# cost: 33
+# cost: 41
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s NOT ILIKE '%B%' ORDER BY b.w
 ----
@@ -86,7 +86,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s NOT ILIKE '%B%' ORDER B
 100
 
 # A pattern whose escape pairs with the next character is safe: 'a\\b' matches the literal 'a\b'.
-# cost: 31
+# cost: 39
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE 'a\\b' ORDER BY b.w
 ----
@@ -99,7 +99,7 @@ statement error 22025
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE 'ab\'
 
 # Non-trapping casts: an integer to text, decimal, and f64.
-# cost: 47
+# cost: 71
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.k AS text) = '2' ORDER BY b.w
 ----
@@ -110,7 +110,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.k AS text) = '2' ORD
 5
 501
 
-# cost: 59
+# cost: 83
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.k AS decimal) >= 2 AND CAST(a.k AS f64) < 3 ORDER BY b.w
 ----
@@ -122,7 +122,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.k AS decimal) >= 2 A
 501
 
 # A decimal render separates 1.5 from 1.50; on a scan that only filters rows, it is still safe.
-# cost: 48
+# cost: 56
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.d AS text) = '1.50' ORDER BY b.w
 ----
@@ -130,7 +130,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.d AS text) = '1.50' 
 4000
 
 # ... and so it is in a derived body that matches no rows.
-# cost: 32
+# cost: 40
 query ID nosort
 SELECT q.id, q.d FROM (SELECT id, d FROM a) q WHERE CAST(q.d AS text) = '1.50' ORDER BY q.id
 ----
@@ -138,7 +138,7 @@ SELECT q.id, q.d FROM (SELECT id, d FROM a) q WHERE CAST(q.d AS text) = '1.50' O
 1.50
 
 # An ON conjunct over the NULL-extended side of a LEFT JOIN moves to that side.
-# cost: 83
+# cost: 139
 query II nosort
 SELECT a.id, b.w FROM a LEFT JOIN b ON a.id = b.aid AND length(CAST(b.w AS text)) = 3 ORDER BY a.id, b.w
 ----
@@ -158,7 +158,7 @@ NULL
 NULL
 
 # FULL JOIN preserves both sides, so its ON keeps the conjunct.
-# cost: 137
+# cost: 225
 query II nosort
 SELECT a.id, b.w FROM a FULL JOIN b ON a.id = b.aid AND length(a.s) > 3 ORDER BY a.id, b.w
 ----
@@ -194,8 +194,7 @@ SELECT s.id FROM (SELECT id FROM a UNION ALL SELECT id FROM n) s WHERE s.id = 50
 5000000000
 
 # An i32 arm under a decimal output reads its column through CAST(… AS decimal).
-# Per-row keys add 32 (cost.md §3 "sort_key / hash_key"): 49 before them.
-# cost: 81
+# cost: 105
 query D nosort
 SELECT s.x FROM (SELECT k AS x FROM a UNION SELECT d FROM a WHERE d <> 1.5) s WHERE s.x >= 2 ORDER BY s.x
 ----
@@ -204,8 +203,7 @@ SELECT s.x FROM (SELECT k AS x FROM a UNION SELECT d FROM a WHERE d <> 1.5) s WH
 3
 
 # Nested: the inner set operation is i32, the outer decimal; the conversion composes.
-# Per-row keys add 8 (cost.md §3 "sort_key / hash_key"): 61 before them.
-# cost: 69
+# cost: 85
 query D nosort
 SELECT s.x FROM ((SELECT k AS x FROM a UNION ALL SELECT w FROM b) UNION ALL SELECT d FROM a) s WHERE s.x = 2 ORDER BY s.x
 ----
@@ -213,7 +211,7 @@ SELECT s.x FROM ((SELECT k AS x FROM a UNION ALL SELECT w FROM b) UNION ALL SELE
 2
 
 # An f32 arm under an f64 output reads its column through CAST(… AS f64): 1.25 widens exactly.
-# cost: 51
+# cost: 83
 query R nosort
 SELECT s.v FROM (SELECT v FROM r UNION ALL SELECT f FROM a) s WHERE s.v > 1 AND s.v <> 1.25 ORDER BY s.v
 ----
@@ -222,7 +220,7 @@ SELECT s.v FROM (SELECT v FROM r UNION ALL SELECT f FROM a) s WHERE s.v > 1 AND 
 3.5
 4
 
-# cost: 55
+# cost: 79
 query R nosort
 SELECT s.v FROM (SELECT v FROM r UNION SELECT f FROM a) s WHERE s.v IS NULL OR s.v < 1 ORDER BY s.v
 ----
@@ -233,7 +231,7 @@ NULL
 # The planner classifies only explicitly non-trapping catalog cast pairs. An identity
 # cast has no such row: neither its parameter nor column form moves into a scan.
 # params: 2
-# cost: 46
+# cost: 54
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.id = CAST($1 AS i32) ORDER BY b.w
 ----
@@ -241,7 +239,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.id = CAST($1 AS i32) ORDE
 200
 
 # params: 2
-# cost: 46
+# cost: 54
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.id AS i32) = $1 ORDER BY b.w
 ----
@@ -250,7 +248,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.id AS i32) = $1 ORDE
 
 # The literal-cast form folds to the plain literal 2 at plan time (planner.md §3.7), so it bounds `a`
 # like `a.id = 2` and costs less than the bound-parameter forms above.
-# cost: 21
+# cost: 29
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.id = CAST(2 AS i32) ORDER BY b.w
 ----
@@ -259,7 +257,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.id = CAST(2 AS i32) ORDER
 
 # An explicitly classified widening cast still pushes and charges on each base row.
 # params: 2
-# cost: 37
+# cost: 45
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.id AS i64) = $1 ORDER BY b.w
 ----

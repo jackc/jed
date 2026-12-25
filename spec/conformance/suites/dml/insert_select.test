@@ -5,15 +5,15 @@
 # VALUES form (22003 / 23502 / 23505), with two checks done UP FRONT before any row is
 # produced — so they fire even over an empty source: the SELECT's output arity must match
 # the target (42601), and each projected column's TYPE must be assignable to its target
-# (42804, the full-PostgreSQL behavior). Cost = the embedded SELECT's accrued cost (not the
-# VALUES form's zero). The source is materialized BEFORE any write, so a self-insert reads
+# (42804, the full-PostgreSQL behavior). The INSERT pays for both the source and logical writes.
+# The source is materialized BEFORE any write, so a self-insert reads
 # the pre-insert snapshot. Format + the `requires` directive: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, ddl.not_null, ddl.column_default, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.offset, query.distinct, query.aggregates, query.group_by, query.join_inner, query.table_alias, query.qualified_column, expr.arithmetic, types.i16, types.i32, types.i64, types.text, error.overflow_trap, resource.cost_metering
 
 # --- basic copy + cost ----------------------------------------------------------------
-# Cost is the embedded SELECT's accrued cost: src_c has 3 rows, the SELECT scans 3
+# Source cost includes one page. src_c has 3 rows, the SELECT scans 3
 # (storage_row_read) + produces 3 (row_produced); a bare-column projection is free (leaves)
-# = 6. Storing the rows is unmetered, like every INSERT.
+# = 7. Three logical writes add 48.
 statement ok
 CREATE TABLE src_c (id i32 PRIMARY KEY, a i16, b i64)
 
@@ -23,7 +23,7 @@ INSERT INTO src_c VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)
 statement ok
 CREATE TABLE dst_c (id i32 PRIMARY KEY, a i16, b i64)
 
-# cost: 7
+# cost: 55
 statement ok
 INSERT INTO dst_c SELECT id, a, b FROM src_c
 

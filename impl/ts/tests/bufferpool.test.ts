@@ -90,3 +90,27 @@ test("bufferpool: setCapacity evicts down and then bounds inserts", () => {
   pool.setCapacity(0); // clamped to one
   assert.equal(pool.resident(), 1);
 });
+
+test("bufferpool: repeated large scans preserve the prefix and allow later point admission", () => {
+  const pool = new BufferPool(2 * LEAF);
+  let loads = 0;
+  for (let pass = 0; pass < 3; pass++) {
+    const scan = { bytes: 0 };
+    for (let page = 1; page <= 4; page++) {
+      const node = pool.getOrLoad(
+        page,
+        () => {
+          loads++;
+          return leaf(page);
+        },
+        scan,
+      );
+      assert.equal(node.page, page);
+    }
+  }
+  assert.equal(loads, 8);
+  assert.ok(pool.contains(1) && pool.contains(2));
+  assert.equal(pool.resident(), 2);
+  pool.getOrLoad(4, () => leaf(4));
+  assert.ok(pool.contains(4));
+});

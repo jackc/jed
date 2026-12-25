@@ -154,8 +154,8 @@ func (r *paxRegion) matchOffsets(first, rows int, f rangeFold32, match *[32]byte
 	w := r.forBW
 	f.start -= r.bias32()
 	f.matchOffsets(r.forOff[first*w:(first+rows)*w], w, uint32(r.forBase), match[:(rows+7)/8])
-	for k := 0; k < len(r.pfRows)/2; k++ {
-		j := int(binary.BigEndian.Uint16(r.pfRows[2*k:])) - first
+	for k := 0; r.exc != nil && k < len(r.exc.rows)/2; k++ {
+		j := int(binary.BigEndian.Uint16(r.exc.rows[2*k:])) - first
 		if j < 0 || j >= rows {
 			continue
 		}

@@ -63,6 +63,10 @@ impl PreparedStatement {
 /// is the same either way, so callers are unchanged.
 #[must_use = "a cursor does nothing until it is iterated"]
 pub struct Rows {
+    delivered: i64,
+    exhausted: bool,
+    closed: bool,
+    pub(crate) plan: Option<std::rc::Rc<[PlanNode]>>,
     column_names: std::rc::Rc<[String]>,
     /// The canonical type name of each output column (parallel to `column_names`), carried on the
     /// total `query` seam so a streaming read exposes its types like the materialized [`Outcome`] did
@@ -90,7 +94,44 @@ pub struct Rows {
     _pin: Option<Box<dyn std::any::Any>>,
 }
 
+/// A selected operator in preorder. Cost is cumulative.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanNode {
+    pub depth: i64,
+    pub node: String,
+    pub detail: String,
+    pub estimated_rows: i64,
+    pub estimated_cost: i64,
+    /// Inclusive cost, valid when the cursor reached clean EOF.
+    pub actual_cost: i64,
+    pub(crate) frame: usize,
+}
+
+/// A snapshot of ordinary cursor execution. Complete means clean exhaustion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionStats<'a> {
+    pub actual_rows: i64,
+    pub actual_cost: i64,
+    pub complete: bool,
+    /// Empty unless capture_plan is enabled and a plan is available.
+    /// The first node holds the statement estimates.
+    pub plan: &'a [PlanNode],
+}
+
 impl Rows {
+    /// Observe the cursor without advancing it, including after close.
+    pub fn stats(&self) -> ExecutionStats<'_> {
+        ExecutionStats {
+            actual_rows: self.delivered,
+            actual_cost: self.cost(),
+            complete: self.exhausted,
+            plan: self
+                .plan
+                .as_deref()
+                .unwrap_or_else(|| self.cursor.deferred_plan()),
+        }
+    }
+
     /// Wrap a materialized [`Outcome`] as a `Rows`. **Total**: a non-query statement is observably a
     /// `Rows` with no output columns — an empty buffered cursor seeded with the accrued cost, carrying
     /// the command tag (rows-affected). This is the single exec/query seam: the exec-side path (`run`)
@@ -114,6 +155,10 @@ impl Rows {
                 cursor: Cursor::buffered(rows, cost, account, cost_ceiling),
                 rows_affected: None,
                 failed: false,
+                delivered: 0,
+                exhausted: false,
+                closed: false,
+                plan: None,
                 on_error: None,
                 _pin: None,
             },
@@ -126,6 +171,10 @@ impl Rows {
                 cursor: Cursor::buffered(Vec::new(), cost, account, cost_ceiling),
                 rows_affected,
                 failed: false,
+                delivered: 0,
+                exhausted: false,
+                closed: false,
+                plan: None,
                 on_error: None,
                 _pin: None,
             },
@@ -145,6 +194,10 @@ impl Rows {
             cursor: Cursor::streaming(source),
             rows_affected: None,
             failed: false,
+            delivered: 0,
+            exhausted: false,
+            closed: false,
+            plan: None,
             on_error: None,
             _pin: None,
         }
@@ -218,6 +271,7 @@ impl Rows {
     /// Idempotent; a no-op for a buffered cursor (it pins nothing). Draining to exhaustion and `Drop`
     /// are the other release paths.
     pub fn close(&mut self) {
+        self.closed = matches!(self.cursor, Cursor::Streaming(_));
         self.cursor.close();
         self._pin = None;
     }
@@ -245,11 +299,19 @@ impl Iterator for Rows {
     type Item = Result<Vec<Value>>;
 
     fn next(&mut self) -> Option<Result<Vec<Value>>> {
-        if self.failed {
+        if self.failed || self.closed || self.exhausted {
             return None;
         }
         match self.cursor.next_row() {
-            Ok(row) => row.map(Ok),
+            Ok(Some(row)) => {
+                self.delivered += 1;
+                Some(Ok(row))
+            }
+            Ok(None) => {
+                self.cursor.finish_plan(&mut self.plan);
+                self.exhausted = true;
+                None
+            }
             Err(e) => {
                 self.failed = true;
                 // Fire the block-poison hook once (transactions.md §6): a drain-time read fault inside

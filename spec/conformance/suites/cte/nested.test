@@ -26,7 +26,7 @@ INSERT INTO e VALUES (7), (8)
 # row_produced = 7, then the inner main SELECT emits 3 rows = 3 row_produced); the outer derived table
 # then re-emits those 3 rows = +3 row_produced = 13.
 # names: x
-# cost: 13
+# cost: 37
 query I nosort
 SELECT x FROM (WITH c AS (SELECT n FROM t) SELECT n AS x FROM c) s ORDER BY x
 ----
@@ -112,7 +112,7 @@ SELECT v FROM (WITH inner_c AS (SELECT v FROM e) SELECT v FROM inner_c) s
 # References from inherited child scopes participate in the enclosing binding's static reference
 # count. The two inner bodies make `e` multi-reference, so it materializes once and both scan it.
 # names: cnt
-# cost: 30
+# cost: 42
 query I nosort
 WITH e AS (SELECT n FROM t)
 SELECT cnt FROM (
@@ -183,7 +183,7 @@ SELECT x, y FROM (WITH c (x, y) AS (SELECT id, n FROM t) SELECT x, y FROM c) s O
 # materialize-then-execute cost is the cross-core contract (spec/design/cost.md §3). The cost is
 # byte-identical across Rust / Go / TS.
 # names: cnt
-# cost: 24
+# cost: 36
 query I nosort
 SELECT cnt FROM (WITH c AS (SELECT n FROM t) SELECT count(*) AS cnt FROM c a CROSS JOIN c b) s
 ----

@@ -9,8 +9,8 @@ INSERT INTO coeff VALUES (1,1,-99990,-999999999000,-999999999999999999,-99999999
 
 # Exercise each signed slot width. The widest total crosses 10^38 before cancellation.
 # max_query_memory_bytes: 65536
-# max_cost: 269
-# cost: 268
+# max_cost: 369
+# cost: 368
 query ITTTTTT nosort
 SELECT k,sum(a)::text,sum(b)::text,sum(c)::text,sum(d)::text,avg(d)::text,sum(e)::text FROM coeff GROUP BY k ORDER BY k
 ----
@@ -52,8 +52,8 @@ NULL
 
 # Scale alignment charges shifted digits even when the smaller coefficient is zero.
 # max_query_memory_bytes: 65536
-# max_cost: 431
-# cost: 430
+# max_cost: 531
+# cost: 530
 query ITTT nosort
 SELECT k,sum(c+0.000000001)::text,avg(c+0.000000001)::text,sum(d*e)::text FROM coeff GROUP BY k ORDER BY k
 ----

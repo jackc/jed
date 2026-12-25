@@ -344,3 +344,46 @@ fn insert_values_slot_subquery_plans_per_value() {
         }
     }
 }
+
+#[test]
+fn frequency_reuse_keeps_the_execution_binding() {
+    let mut s = mem();
+    seed(&mut s);
+    exec(
+        &mut s,
+        "CREATE TABLE ints (id bigint PRIMARY KEY, tags bigint[])",
+    );
+    exec(
+        &mut s,
+        "INSERT INTO ints SELECT g, ARRAY[0,g] FROM generate_series(1,1000) AS g",
+    );
+    exec(&mut s, "CREATE INDEX by_tag ON ints USING gin(tags)");
+    exec(&mut s, "ANALYZE ints");
+    for (sql, entries) in [
+        ("SELECT id FROM items WHERE cat = $1", 2),
+        (
+            "SELECT id FROM ints WHERE tags @> ARRAY[$1::bigint] ORDER BY id",
+            2,
+        ),
+        (
+            "SELECT id FROM ints WHERE tags && ARRAY[$1::bigint] ORDER BY id",
+            2,
+        ),
+        (
+            "SELECT id FROM ints WHERE tags @> ARRAY[$1::bigint] ORDER BY id LIMIT $1",
+            8,
+        ),
+        ("SELECT id FROM items WHERE cat = $1 AND $1 < 560", 8),
+    ] {
+        let stmt = s.prepare(sql).unwrap();
+        for v in [510, 520, 530, 540, 550, 560, 570, 580, 590, 600] {
+            let bound = [Value::Int(v)];
+            assert_eq!(drain(&mut s, &stmt, &bound), drain_sql(&mut s, sql, &bound));
+        }
+        assert_eq!(cached(&stmt).1, entries, "{sql}");
+        for v in [Value::Int(0), Value::Int(1), Value::Null, Value::Int(520)] {
+            let bound = [v];
+            assert_eq!(drain(&mut s, &stmt, &bound), drain_sql(&mut s, sql, &bound));
+        }
+    }
+}

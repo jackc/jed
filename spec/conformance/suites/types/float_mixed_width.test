@@ -301,7 +301,7 @@ SELECT max(a) FILTER (WHERE a < b) FROM t
 ----
 -Infinity
 
-# cost: 25
+# cost: 85
 query BI nosort
 SELECT a = b AS eq, count(*) FROM t GROUP BY a = b ORDER BY 1
 ----
@@ -480,7 +480,7 @@ ANALYZE u
 
 # u_a holds f32 keys; the f64 probe 1.5 is exactly an f32, so it probes u_a. 16777217 is no f32
 # (16777217 stored as f32 is 16777216, which equals no f64 16777217), so the equality is empty.
-# cost: 37
+# cost: 45
 query I nosort
 SELECT id FROM u WHERE a = 1.5::f64 ORDER BY id
 ----
@@ -493,7 +493,7 @@ SELECT id FROM u WHERE a = 16777217::f64 ORDER BY id
 
 # An f32 literal against the f64 key folds at plan time (planner.md §3.7) to a constant the u_b
 # index probes as the equal f64, like a plain literal.
-# cost: 37
+# cost: 45
 query I nosort
 SELECT id FROM u WHERE b = 1.5::f32 ORDER BY id
 ----
@@ -508,21 +508,21 @@ SELECT id FROM u WHERE a > 0.1::f64 ORDER BY id
 3
 5
 
-# cost: 73
+# cost: 89
 query I nosort
 SELECT id FROM u WHERE b < 0.1::f32 ORDER BY id
 ----
 2
 4
 
-# cost: 39
+# cost: 47
 query I nosort
 SELECT id FROM u WHERE a IN (1.5::f64, 0.1::f64, 16777217::f64) ORDER BY id
 ----
 1
 
 # A same-width f32 equality bounds the f32 index too.
-# cost: 37
+# cost: 45
 query I nosort
 SELECT id FROM u WHERE a = 1.5 ORDER BY id
 ----

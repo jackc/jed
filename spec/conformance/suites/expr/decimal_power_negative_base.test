@@ -20,7 +20,7 @@ SELECT power(-1.0, 2147483648.0), power(-1.0, 2147483649), power(-1.0, 1e10), po
 
 # |base| < 1: the power underflows to 0 at the display scale (1000 fractional digits), positive
 # whatever the exponent's parity (no negative zero)
-# cost: 184101
+# cost: 184351
 query IBI nosort
 SELECT length(power(-0.5, 2147483648.0)::text), power(-0.5, 2147483648.0) = 0, length(power(-0.5, 2147483649.0)::text)
 ----

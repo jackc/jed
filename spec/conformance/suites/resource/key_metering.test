@@ -7,7 +7,7 @@
 #     and `collate × codepoints(v)` for a collated text key instead (its UCA sort key is built once per
 #     row);
 #   - GROUP BY, SELECT DISTINCT, a DISTINCT aggregate, a set operation's dedup or count table, a
-#     recursive CTE's UNION, and a window's PARTITION BY charge `hash_key × payload(v)` for each key
+#     recursive CTE's UNION, and a window's PARTITION BY charge `hash_key × hashWork(payload(v))` for each key
 #     value of every row they receive.
 #
 # `payload` is the shared logical size measure of the query-memory account (spec/design/memory.md §3):
@@ -47,8 +47,8 @@ INSERT INTO tk VALUES ('abc'), ('de'), ('ünï')
 # Sorts — sort_key per non-collated key value, collate per collated key
 # ============================================================================================
 
-# Fixed-width keys have payload 0: an integer ORDER BY charges nothing new. 11 + 0.
-# cost: 11
+# Fixed-width keys have zero payload. Ordering five inputs adds 40.
+# cost: 51
 query I nosort
 SELECT id FROM t ORDER BY n, id
 ----
@@ -58,9 +58,9 @@ SELECT id FROM t ORDER BY n, id
 2
 4
 
-# A text key charges its payload on every row the sort receives: 11 + sort_key 13 = 24. The i32 tie
+# A text key charges its payload on every row the sort receives: 51 + sort_key 13 = 64. The i32 tie
 # key adds nothing.
-# cost: 24
+# cost: 64
 query I nosort
 SELECT id FROM t ORDER BY s, id
 ----
@@ -71,8 +71,8 @@ SELECT id FROM t ORDER BY s, id
 3
 
 # A collated key charges collate per code point instead, never sort_key as well:
-# 11 + collate 11 = 22.
-# cost: 22
+# 51 + collate 11 = 62.
+# cost: 62
 query I nosort
 SELECT id FROM t ORDER BY s COLLATE "unicode", id
 ----
@@ -83,16 +83,16 @@ SELECT id FROM t ORDER BY s COLLATE "unicode", id
 3
 
 # A top-k heap receives every row, including those it discards, so LIMIT does not lower the key
-# charge: 7 + sort_key 13 = 20.
-# cost: 20
+# charge: 7 + 10 + sort_key 13 = 30.
+# cost: 30
 query I nosort
 SELECT id FROM t ORDER BY s, id LIMIT 1
 ----
 1
 
 # An expression key charges its own evaluation as before, then its result's payload: 'abc!' 4,
-# 'de!' 3, NULL 0, 'ünï!' 6, 'abc!' 4. 33 + sort_key 17 = 50.
-# cost: 50
+# 'de!' 3, NULL 0, 'ünï!' 6, 'abc!' 4. 73 + sort_key 17 = 90.
+# cost: 90
 query I nosort
 SELECT id FROM t ORDER BY s || '!', id
 ----
@@ -103,8 +103,8 @@ SELECT id FROM t ORDER BY s || '!', id
 3
 
 # A container key is measured whole: payload(ARRAY[n]) = ARRAY_DIM 16 + one element's value_bytes
-# 32 = 48 per row, although its element is fixed-width. 256 + sort_key 5 × 48 = 496.
-# cost: 496
+# 32 = 48 per row, although its element is fixed-width. 296 + sort_key 5 × 48 = 536.
+# cost: 536
 query I nosort
 SELECT id FROM t ORDER BY ARRAY[n], id
 ----
@@ -125,8 +125,8 @@ de
 ünï
 
 # DISTINCT ON sorts by its ON keys and ORDER BY keys and keeps the first row of each group; the
-# keep-first pass adds no charge. 10 + sort_key 13 = 23.
-# cost: 23
+# keep-first pass adds no charge. 50 + sort_key 13 = 63.
+# cost: 63
 query TI nosort
 SELECT DISTINCT ON (s) s, id FROM t ORDER BY s, id
 ----
@@ -195,8 +195,8 @@ SELECT id, rank() OVER (ORDER BY s), dense_rank() OVER (ORDER BY s) FROM t
 # Grouping, dedup, and partitioning — hash_key per key value
 # ============================================================================================
 
-# GROUP BY charges every input row's grouping keys: 15 + hash_key 13 = 28.
-# cost: 28
+# GROUP BY charges every input row's grouping keys: 15 + 48 + hash_key 13 = 76.
+# cost: 76
 query TI rowsort
 SELECT s, count(*) FROM t GROUP BY s
 ----
@@ -209,8 +209,8 @@ de
 ünï
 1
 
-# SELECT DISTINCT charges every projected row it dedups: 10 + hash_key 13 = 23.
-# cost: 23
+# SELECT DISTINCT charges every projected row it dedups: 10 + 48 + hash_key 13 = 71.
+# cost: 71
 query T rowsort
 SELECT DISTINCT s FROM t
 ----
@@ -220,7 +220,7 @@ de
 ünï
 
 # Hash all five keys (13 bytes), then sort four representatives (10 bytes).
-# cost: 33
+# cost: 113
 query T nosort
 SELECT DISTINCT s FROM t ORDER BY s
 ----
@@ -229,19 +229,19 @@ de
 ünï
 NULL
 
-# Even LIMIT 0 completes both phases. The last sort charge reaches 29.
-# cost: 29
+# Even LIMIT 0 completes both phases. The last sort charge reaches 109.
+# cost: 109
 query T nosort
 SELECT DISTINCT s FROM t ORDER BY s LIMIT 0
 ----
 
-# max_cost: 29
+# max_cost: 109
 statement error 54P01
 SELECT DISTINCT s FROM t ORDER BY s LIMIT 0
 
 # Reorder the output, repeat a slot, and sort by a subset. Membership
-# charges 26 bytes and sorting charges 10. The base cost is 10.
-# cost: 46
+# charges 26 bytes and sorting charges 10. State and ordering add 80 to the base cost of 10.
+# cost: 126
 query ITT nosort
 SELECT DISTINCT n,s,s FROM t ORDER BY s
 ----
@@ -259,7 +259,7 @@ NULL
 NULL
 
 # A computed projection preserves the source sort and its full charge.
-# cost: 41
+# cost: 129
 query TI nosort
 SELECT DISTINCT s,n+0 FROM t ORDER BY s
 ----
@@ -272,8 +272,8 @@ de
 NULL
 1
 
-# A DISTINCT aggregate charges every input it checks against its value set: 12 + hash_key 13 = 25.
-# cost: 25
+# A DISTINCT aggregate charges every input it checks against its value set: 12 + 36 + hash_key 13 = 61.
+# cost: 61
 query I nosort
 SELECT count(DISTINCT s) FROM t
 ----
@@ -334,8 +334,8 @@ SELECT id, row_number() OVER (PARTITION BY s ORDER BY id) FROM t
 2
 
 # A recursive CTE's UNION checks every row each step produces: 'ab' (2), 'abc' (3), 'abcc' (4).
-# 27 + hash_key 9 = 36.
-# cost: 36
+# 39 + hash_key 9 = 48.
+# cost: 48
 query T rowsort
 WITH RECURSIVE r(x) AS (SELECT 'ab' UNION SELECT x || 'c' FROM r WHERE length(x) < 4) SELECT x FROM r
 ----
@@ -348,22 +348,22 @@ abcc
 # ============================================================================================
 
 # One 10,000-byte value repeated across 100 rows. repeat() charges its output once, but the sort
-# works on the value in every row: 10304 + sort_key 100 × 10000 = 1010304.
-# cost: 1010304
+# works on the value in every row: 11104 + sort_key 100 × 10000 = 1011104.
+# cost: 1011104
 query I nosort
 SELECT count(*) FROM (SELECT g FROM (SELECT repeat('a', 10000) AS s) x, generate_series(1, 100) g ORDER BY x.s, g OFFSET 0) q
 ----
 100
 
-# Collated, the sort builds a 10,000-code-point UCA key for every row: 10304 + collate 1000000.
-# cost: 1010304
+# Collated, the sort builds a 10,000-code-point UCA key for every row: 11104 + collate 1000000.
+# cost: 1011104
 query I nosort
 SELECT count(*) FROM (SELECT g FROM (SELECT repeat('a', 10000) AS s) x, generate_series(1, 100) g ORDER BY x.s COLLATE "unicode", g OFFSET 0) q
 ----
 100
 
-# DISTINCT hashes the value in every projected row: 10304 + hash_key 1000000.
-# cost: 1010304
+# DISTINCT hashes the value in every projected row: 11504 + hash_key 125700.
+# cost: 137204
 query I nosort
 SELECT count(*) FROM (SELECT DISTINCT x.s, g FROM (SELECT repeat('a', 10000) AS s) x, generate_series(1, 100) g) q
 ----

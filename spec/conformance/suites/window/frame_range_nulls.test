@@ -35,7 +35,7 @@ INSERT INTO wp VALUES (1, 1, 1), (2, 1, 2), (3, 1, NULL), (4, 2, 5), (5, 2, NULL
 # A FOLLOWING start that overshoots every non-NULL key stops at the first NULL row (NULLS LAST): id3 (k=3)
 # frames nothing, while the NULL rows frame their peer group {4,5}.
 # names: id, s
-# cost: 21
+# cost: 61
 query II nosort
 SELECT id, sum(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS s FROM w ORDER BY id
 ----
@@ -52,7 +52,7 @@ NULL
 
 # array_agg over the same frame: an empty frame is NULL, the NULL rows see {4,5}.
 # names: id, a
-# cost: 44
+# cost: 84
 query IT nosort
 SELECT id, array_agg(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING)::text AS a FROM w ORDER BY id
 ----
@@ -69,7 +69,7 @@ NULL
 
 # With an UNBOUNDED FOLLOWING end the overshot start still frames the trailing NULLs: id3 sees {4,5}.
 # names: id, s
-# cost: 25
+# cost: 65
 query II nosort
 SELECT id, sum(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS s FROM w ORDER BY id
 ----
@@ -86,7 +86,7 @@ SELECT id, sum(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLL
 
 # count(*) and count(k) over the same frame: the NULL keys are framed but not counted by count(k).
 # names: id, c, ck
-# cost: 33
+# cost: 73
 query III nosort
 SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS c, count(k) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS ck FROM w ORDER BY id
 ----
@@ -108,7 +108,7 @@ SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOL
 
 # first_value picks the first NULL row (id4) once the start overshoots.
 # names: id, f
-# cost: 16
+# cost: 56
 query II nosort
 SELECT id, first_value(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS f FROM w ORDER BY id
 ----
@@ -125,7 +125,7 @@ SELECT id, first_value(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUN
 
 # min/max over the overshooting frame.
 # names: id, mn, mx
-# cost: 39
+# cost: 79
 query III nosort
 SELECT id, min(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS mn, max(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS mx FROM w ORDER BY id
 ----
@@ -148,7 +148,7 @@ SELECT id, min(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLL
 # NULLS FIRST: the leading NULLs sort before every bound, so an UNBOUNDED PRECEDING start with an offset
 # end includes them for every non-NULL row (id1 sees {4,5,1,2}=12); the NULL rows frame their peers.
 # names: id, s
-# cost: 21
+# cost: 61
 query II nosort
 SELECT id, sum(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS s FROM w ORDER BY id
 ----
@@ -165,7 +165,7 @@ SELECT id, sum(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDIN
 
 # last_value / nth_value over the NULLS FIRST expanding frame.
 # names: id, l, n
-# cost: 21
+# cost: 61
 query III nosort
 SELECT id, last_value(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS l, nth_value(id, 2) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS n FROM w ORDER BY id
 ----
@@ -187,7 +187,7 @@ SELECT id, last_value(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN UNBOUNDED P
 
 # NULLS FIRST with offsets on both sides: the leading NULLs are skipped by the start bound.
 # names: id, s
-# cost: 23
+# cost: 63
 query II nosort
 SELECT id, sum(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s FROM w ORDER BY id
 ----
@@ -204,7 +204,7 @@ SELECT id, sum(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 1 
 
 # NULLS FIRST, PRECEDING .. CURRENT ROW and CURRENT ROW .. FOLLOWING.
 # names: id, a, b
-# cost: 34
+# cost: 74
 query III nosort
 SELECT id, sum(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS a, sum(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING) AS b FROM w ORDER BY id
 ----
@@ -226,7 +226,7 @@ SELECT id, sum(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN 1 PRECEDING AND CU
 
 # NULLS FIRST, both bounds PRECEDING: the start skips the NULLs, the end stops before the current key.
 # names: id, mn, mx
-# cost: 29
+# cost: 69
 query III nosort
 SELECT id, min(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) AS mn, max(id) OVER (ORDER BY k NULLS FIRST RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) AS mx FROM w ORDER BY id
 ----
@@ -249,7 +249,7 @@ NULL
 # DESC (NULLS FIRST by default): the leading NULLs are inside every UNBOUNDED PRECEDING frame — id1 (k=1)
 # sees {4,5,3,2}=14 under 1 PRECEDING, i.e. keys >= 2.
 # names: id, s
-# cost: 20
+# cost: 60
 query II nosort
 SELECT id, sum(id) OVER (ORDER BY k DESC RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS s FROM w ORDER BY id
 ----
@@ -266,7 +266,7 @@ SELECT id, sum(id) OVER (ORDER BY k DESC RANGE BETWEEN UNBOUNDED PRECEDING AND 1
 
 # DESC NULLS LAST with an UNBOUNDED FOLLOWING end: every non-NULL row reaches the trailing NULLs.
 # names: id, s
-# cost: 27
+# cost: 67
 query II nosort
 SELECT id, sum(id) OVER (ORDER BY k DESC NULLS LAST RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) AS s FROM w ORDER BY id
 ----
@@ -283,7 +283,7 @@ SELECT id, sum(id) OVER (ORDER BY k DESC NULLS LAST RANGE BETWEEN 1 PRECEDING AN
 
 # DESC NULLS LAST, FOLLOWING .. FOLLOWING (keys below the current one): id1's start overshoots to the NULLs.
 # names: id, a
-# cost: 44
+# cost: 84
 query IT nosort
 SELECT id, array_agg(id) OVER (ORDER BY k DESC NULLS LAST RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING)::text AS a FROM w ORDER BY id
 ----
@@ -301,7 +301,7 @@ NULL
 # ASC NULLS LAST, both bounds PRECEDING and PRECEDING .. FOLLOWING: the trailing NULLs are never reached by
 # an offset end.
 # names: id, a, b
-# cost: 32
+# cost: 72
 query III nosort
 SELECT id, sum(id) OVER (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) AS a, sum(id) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS b FROM w ORDER BY id
 ----
@@ -324,7 +324,7 @@ NULL
 # GROUPS mode for contrast: offsets count peer groups, so the NULL peer group is the group after k=3 and
 # id3 sees {4,5}=9 under 1 FOLLOWING .. 2 FOLLOWING; the NULL rows have no following group.
 # names: id, s
-# cost: 23
+# cost: 63
 query II nosort
 SELECT id, sum(id) OVER (ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS s FROM w ORDER BY id
 ----
@@ -341,7 +341,7 @@ NULL
 
 # EXCLUDE TIES drops the NULL row's peer (id4 keeps itself), EXCLUDE GROUP empties the NULL rows' frame.
 # names: id, t, g
-# cost: 29
+# cost: 69
 query III nosort
 SELECT id, sum(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING EXCLUDE TIES) AS t, sum(id) OVER (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE GROUP) AS g FROM w ORDER BY id
 ----
@@ -364,7 +364,7 @@ NULL
 # EXCLUDE CURRENT ROW over the overshooting frame: id3's frame (the NULLs) never held it, the NULL rows lose
 # themselves.
 # names: id, s
-# cost: 27
+# cost: 67
 query II nosort
 SELECT id, sum(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS s FROM w ORDER BY id
 ----
@@ -381,7 +381,7 @@ SELECT id, sum(id) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLL
 
 # FILTER over the overshooting frame.
 # names: id, s
-# cost: 42
+# cost: 82
 query II nosort
 SELECT id, sum(id) FILTER (WHERE id <> 2) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS s FROM w ORDER BY id
 ----
@@ -398,7 +398,7 @@ SELECT id, sum(id) FILTER (WHERE id <> 2) OVER (ORDER BY k RANGE BETWEEN 1 FOLLO
 
 # A decimal key: the NULL placement rule is type-independent (id3 at 3.5 overshoots to the NULLs).
 # names: id, s
-# cost: 31
+# cost: 63
 query ID nosort
 SELECT id, sum(d) OVER (ORDER BY d RANGE BETWEEN 0.5 FOLLOWING AND UNBOUNDED FOLLOWING) AS s FROM wd ORDER BY id
 ----
@@ -414,7 +414,7 @@ NULL
 # Partitions: each partition's NULLs sit at its own edge (NULLS LAST here), so an overshot start stops at the
 # partition's first NULL row and never crosses into the next partition.
 # names: id, s
-# cost: 25
+# cost: 73
 query II nosort
 SELECT id, sum(id) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS s FROM wp ORDER BY id
 ----
@@ -433,7 +433,7 @@ SELECT id, sum(id) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1 FOLLOWING AND
 
 # Partitions, NULLS FIRST, expanding frame with an offset end.
 # names: id, s
-# cost: 25
+# cost: 73
 query II nosort
 SELECT id, sum(id) OVER (PARTITION BY p ORDER BY k NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS s FROM wp ORDER BY id
 ----

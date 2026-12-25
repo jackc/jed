@@ -98,13 +98,13 @@ SELECT id FROM items WHERE cat = 70
 70
 
 # params: 1
-# cost: 1802
+# cost: 60
 query I nosort
 SELECT count(*) FROM items WHERE cat = $1
 ----
 900
 
-# cost: 1802
+# cost: 60
 query I nosort
 SELECT count(*) FROM items WHERE cat = 1
 ----
@@ -180,7 +180,7 @@ EXPLAIN SELECT id FROM items WHERE tags @> ARRAY[$1]
 Filter
 conjuncts=1
 1000
-4005
+18005
 1
 Scan items
 Full scan; touched=2
@@ -194,7 +194,7 @@ EXPLAIN SELECT id FROM items WHERE tags @> ARRAY['a']
 Filter
 conjuncts=1
 1000
-3005
+17005
 1
 Scan items
 Full scan; touched=2
@@ -209,7 +209,7 @@ EXPLAIN SELECT id FROM items WHERE tags @> ARRAY[$1]
 Filter
 conjuncts=1
 1
-41
+55
 1
 Scan items
 GIN bound: using items_tags; touched=2
@@ -223,7 +223,7 @@ EXPLAIN SELECT id FROM items WHERE tags @> ARRAY['r7']
 Filter
 conjuncts=1
 1
-40
+54
 1
 Scan items
 GIN bound: using items_tags; touched=2
@@ -311,7 +311,7 @@ EXPLAIN SELECT id FROM items WHERE tags @> $1
 Filter
 conjuncts=1
 1000
-3005
+17005
 1
 Scan items
 Full scan; touched=2
@@ -325,7 +325,7 @@ EXPLAIN SELECT id FROM items WHERE tags @> '{a}'::text[]
 Filter
 conjuncts=1
 1000
-3005
+17005
 1
 Scan items
 Full scan; touched=2
@@ -340,7 +340,7 @@ EXPLAIN SELECT id FROM items WHERE tags @> $1
 Filter
 conjuncts=1
 1
-40
+54
 1
 Scan items
 GIN bound: using items_tags; touched=2
@@ -354,7 +354,7 @@ EXPLAIN SELECT id FROM items WHERE tags @> '{r7}'::text[]
 Filter
 conjuncts=1
 1
-40
+54
 1
 Scan items
 GIN bound: using items_tags; touched=2
@@ -362,13 +362,13 @@ GIN bound: using items_tags; touched=2
 38
 
 # params: ARRAY['r7']
-# cost: 40
+# cost: 54
 query I nosort
 SELECT id FROM items WHERE tags @> $1
 ----
 7
 
-# cost: 40
+# cost: 54
 query I nosort
 SELECT id FROM items WHERE tags @> '{r7}'::text[]
 ----
@@ -409,14 +409,14 @@ PK interval set: id; intervals=1; arrays=1; touched=2
 68
 
 # params: ARRAY[70, 80]
-# cost: 77
+# cost: 93
 query I nosort
 SELECT cat FROM items WHERE id = ANY($1) ORDER BY cat
 ----
 70
 80
 
-# cost: 77
+# cost: 93
 query I nosort
 SELECT cat FROM items WHERE id = ANY('{70,80}'::i32[]) ORDER BY cat
 ----
@@ -484,14 +484,14 @@ Index interval set: using items_cat; intervals=1; arrays=1; touched=2
 71
 
 # params: ARRAY[10, 20]
-# cost: 79
+# cost: 95
 query I nosort
 SELECT id FROM items WHERE cat = ANY($1) ORDER BY id
 ----
 10
 20
 
-# cost: 79
+# cost: 95
 query I nosort
 SELECT id FROM items WHERE cat = ANY('{10,20}'::i32[]) ORDER BY id
 ----
@@ -539,7 +539,7 @@ EXPLAIN UPDATE items SET tags = NULL WHERE cat = $1
 Update items
 sets=1
 1
-37
+53
 1
 Filter
 conjuncts=1
@@ -558,7 +558,7 @@ EXPLAIN UPDATE items SET tags = NULL WHERE cat = 70
 Update items
 sets=1
 1
-37
+53
 1
 Filter
 conjuncts=1
@@ -578,7 +578,7 @@ EXPLAIN DELETE FROM items WHERE cat = $1
 Delete items
 -
 1
-37
+53
 1
 Filter
 conjuncts=1
@@ -597,7 +597,7 @@ EXPLAIN DELETE FROM items WHERE cat = 70
 Delete items
 -
 1
-37
+53
 1
 Filter
 conjuncts=1
@@ -617,7 +617,7 @@ EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = $1)
 Delete items
 -
 10
-383
+543
 1
 Filter
 conjuncts=1
@@ -636,7 +636,7 @@ EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = 70)
 Delete items
 -
 10
-383
+543
 1
 Filter
 conjuncts=1
@@ -655,16 +655,16 @@ EXPLAIN ANALYZE DELETE FROM items WHERE cat = $1
 ----
 0
 Analyze
-cost=37 rows=1
+cost=53 rows=1
 1
-37
-37
+53
+53
 1
 Delete items
 -
 1
-37
-37
+53
+53
 2
 Filter
 conjuncts=1
@@ -686,16 +686,16 @@ EXPLAIN ANALYZE DELETE FROM items WHERE cat = 70
 ----
 0
 Analyze
-cost=37 rows=1
+cost=53 rows=1
 1
-37
-37
+53
+53
 1
 Delete items
 -
 1
-37
-37
+53
+53
 2
 Filter
 conjuncts=1
@@ -722,16 +722,16 @@ EXPLAIN ANALYZE INSERT INTO picked SELECT id FROM items WHERE cat = $1
 ----
 0
 Analyze
-cost=38 rows=1
+cost=54 rows=1
 1
-38
-38
+54
+54
 1
 Insert picked
 -
 1
-38
-38
+54
+54
 2
 Filter
 conjuncts=1
@@ -753,16 +753,16 @@ EXPLAIN ANALYZE INSERT INTO picked SELECT id FROM items WHERE cat = 70
 ----
 0
 Analyze
-cost=38 rows=1
+cost=54 rows=1
 1
-38
-38
+54
+54
 1
 Insert picked
 -
 1
-38
-38
+54
+54
 2
 Filter
 conjuncts=1
@@ -783,14 +783,14 @@ statement ok
 DELETE FROM picked
 
 # params: 1
-# cost: 2906
+# cost: 2922
 statement ok
 INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = $1))
 
 statement ok
 DELETE FROM picked
 
-# cost: 2906
+# cost: 2922
 statement ok
 INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = 1))
 
@@ -802,14 +802,14 @@ statement ok
 DELETE FROM picked
 
 # params: 1
-# cost: 2906
+# cost: 2922
 statement ok
 INSERT INTO picked_v VALUES ((SELECT min(id) FROM items WHERE cat = $1))
 
 statement ok
 DELETE FROM picked
 
-# cost: 2906
+# cost: 2922
 statement ok
 INSERT INTO picked_v VALUES ((SELECT min(id) FROM items WHERE cat = 1))
 
@@ -817,7 +817,7 @@ statement ok
 DELETE FROM picked
 
 # params: 1
-# cost: 2909
+# cost: 2927
 query I nosort
 WITH w AS (INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = $1)) RETURNING id) SELECT id FROM w
 ----
@@ -826,7 +826,7 @@ WITH w AS (INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = $1)
 statement ok
 DELETE FROM picked
 
-# cost: 2909
+# cost: 2927
 query I nosort
 WITH w AS (INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = 1)) RETURNING id) SELECT id FROM w
 ----
@@ -836,14 +836,14 @@ statement ok
 DELETE FROM picked
 
 # params: 1
-# cost: 2906
+# cost: 2938
 statement ok
 INSERT INTO picked VALUES (5000), ((SELECT max(id) FROM items WHERE cat = $1))
 
 statement ok
 DELETE FROM picked
 
-# cost: 2906
+# cost: 2938
 statement ok
 INSERT INTO picked VALUES (5000), ((SELECT max(id) FROM items WHERE cat = 1))
 

@@ -18,7 +18,7 @@ INSERT INTO src VALUES (1, 1.5, 'ab', 'x'), (2, 2.25, 'cde', NULL), (3, 10, NULL
 
 # --- the rows and the column names -----------------------------------------------------------------
 
-# cost: 7
+# cost: 55
 statement ok
 CREATE TABLE c1 AS SELECT * FROM src
 
@@ -42,7 +42,7 @@ z
 statement ok
 CREATE TABLE c1b AS SELECT * FROM src WITH NO DATA
 
-# cost: 7
+# cost: 55
 statement ok
 INSERT INTO c1b SELECT * FROM src
 

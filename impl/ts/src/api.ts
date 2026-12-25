@@ -15,7 +15,14 @@ import {
   type RunResult,
   Statement as ErgoStatement,
 } from "./ergonomic.ts";
-import type { Engine, InsertCacheHolder, Outcome, ScanCacheHolder } from "./executor.ts";
+import type {
+  DeferredPlan,
+  Engine,
+  InsertCacheHolder,
+  Outcome,
+  ScanCacheHolder,
+  PlanNode,
+} from "./executor.ts";
 import { copyHostValue, renderIn, type Value } from "./value.ts";
 
 // PreparedStatement is a parsed, reusable statement (spec/design/api.md §2.4): a standalone value
@@ -97,6 +104,16 @@ export function* drainRunSteps(rows: Rows): Steps<RunResult> {
   }
 }
 
+/** A snapshot of the ordinary cursor. Complete means clean exhaustion. */
+export type ExecutionStats = {
+  readonly actualRows: number;
+  readonly actualCost: bigint;
+  readonly complete: boolean;
+  /** The first node holds the statement estimates. Empty if unavailable or disabled. */
+  readonly plan: readonly PlanNode[];
+};
+const noPlan: readonly PlanNode[] = Object.freeze([]);
+
 // Rows is a cursor over a query's rows (spec/design/api.md §4). It is a thin wrapper over a Cursor
 // pull source (cursor.ts) and is iterable (for..of yields one Value[] per row). As of S1 the
 // cursor's only shape is buffered — the executor materializes the full result and Rows walks it —
@@ -111,6 +128,34 @@ export class Rows implements Iterable<Value[]> {
   // statement.
   readonly columnTypes: string[];
   private readonly cursor: Cursor;
+  private delivered = 0;
+  private exhausted = false;
+  private stopped = false;
+  private plan: readonly PlanNode[] | DeferredPlan;
+  private finishPlan?: (count: bigint) => readonly PlanNode[];
+
+  get stats(): ExecutionStats {
+    return {
+      actualRows: this.delivered,
+      actualCost: this.cost,
+      complete: this.exhausted,
+      plan: "length" in this.plan ? this.plan : (this.plan.plan ?? noPlan),
+    };
+  }
+
+  private deliveredRow(row: Value[] | undefined): IteratorResult<Value[]> {
+    if (row === undefined) {
+      if (!this.stopped && !this.exhausted) {
+        if (this.finishPlan) this.plan = this.finishPlan(BigInt(this.delivered));
+        this.finishPlan = undefined;
+        this.exhausted = true;
+      }
+      return { done: true, value: undefined };
+    }
+    const value = row.map(copyHostValue);
+    this.delivered++;
+    return { done: false, value };
+  }
   // The command tag for a statement run through the now-total query seam (spec/design/api.md §4): how
   // many rows a DML statement (INSERT/UPDATE/DELETE without RETURNING) touched. null for a SELECT / DDL
   // / transaction control, which carry no count. This is how the exec-side path (Statement.run) reads
@@ -131,7 +176,11 @@ export class Rows implements Iterable<Value[]> {
     columnTypes: string[],
     cursor: Cursor,
     rowsAffected: number | null,
+    plan: readonly PlanNode[] | DeferredPlan = noPlan,
+    finishPlan?: (count: bigint) => readonly PlanNode[],
   ) {
+    this.plan = plan;
+    this.finishPlan = finishPlan;
     this.columnNames = columnNames;
     this.columnTypes = columnTypes;
     this.cursor = cursor;
@@ -171,6 +220,7 @@ export class Rows implements Iterable<Value[]> {
   // fireErr fires the drain-time error hook exactly once (the iterator short-circuits after, so it
   // cannot double-fire).
   private fireErr(): void {
+    this.stopped = true;
     if (this.onErr) {
       const hook = this.onErr;
       this.onErr = undefined;
@@ -196,6 +246,8 @@ export class Rows implements Iterable<Value[]> {
   // advancing oldestLiveTxid. Idempotent; a no-op for a buffered cursor (it pins nothing). The
   // ergonomic iterators close on loop exit; a raw streaming Rows must be closed (JS has no destructor).
   close(): void {
+    this.finishPlan = undefined;
+    this.stopped = true;
     const releasePin = this.onClose;
     this.onClose = undefined;
     try {
@@ -217,9 +269,7 @@ export class Rows implements Iterable<Value[]> {
         // resident/buffered rows avoid another driver plus two adapter generators per result row.
         try {
           const row = self.cursor.nextRow();
-          return row !== undefined
-            ? { done: false, value: row.map(copyHostValue) }
-            : { done: true, value: undefined as unknown as Value[] };
+          return self.deliveredRow(row);
         } catch (error) {
           self.fireErr();
           throw error;
@@ -236,9 +286,7 @@ export class Rows implements Iterable<Value[]> {
       this.fireErr();
       throw error;
     }
-    return row !== undefined
-      ? { done: false, value: row.map(copyHostValue) }
-      : { done: true, value: undefined as unknown as Value[] };
+    return this.deliveredRow(row);
   }
 }
 
@@ -316,12 +364,28 @@ function* queryStmtSteps(
     if (isRead) db.gateReadLanes(stmt);
     const scanned = yield* db.tryScanQuerySteps(stmt, params, holder);
     if (scanned !== null) {
-      return attachPoison(new Rows(scanned.columnNames, scanned.columnTypes, scanned.cursor, null));
+      return attachPoison(
+        new Rows(
+          scanned.columnNames,
+          scanned.columnTypes,
+          scanned.cursor,
+          null,
+          scanned.plan,
+          scanned.finishPlan,
+        ),
+      );
     }
     const deferred = db.tryDeferredQuery(stmt, params, holder);
     if (deferred !== null) {
       return attachPoison(
-        new Rows(deferred.columnNames, deferred.columnTypes, deferred.cursor, null),
+        new Rows(
+          deferred.columnNames,
+          deferred.columnTypes,
+          deferred.cursor,
+          null,
+          deferred.plan,
+          deferred.finishPlan,
+        ),
       );
     }
   } catch (e) {

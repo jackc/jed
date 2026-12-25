@@ -55,13 +55,23 @@ WHERE i.id IS NULL`;
 
   // Preparation lives in the worker. get/all/run accept native JS parameters;
   // query accepts typed Value[] and yields typed rows through async iteration.
-  const stmt = await db.prepare('SELECT id, title FROM issues ORDER BY id');
+  const session = await db.session({ maxCost: 100000n, capturePlan: true });
   try {
-    for await (const issue of await stmt.query()) {
-      console.log(`${render(issue[0])}: ${render(issue[1])}`);
+    const stmt = await session.prepare('SELECT id, title FROM issues ORDER BY id');
+    try {
+      const rows = await stmt.query();
+      for await (const issue of rows) {
+        console.log(`${render(issue[0])}: ${render(issue[1])}`);
+      }
+      const { plan, complete } = rows.stats;
+      if (complete) {
+        for (const op of plan) console.log(op.node, op.estimatedCost, op.actualCost);
+      }
+    } finally {
+      await stmt.close();
     }
   } finally {
-    await stmt.close();
+    await session.close();
   }
 } finally {
   await db.close();

@@ -259,7 +259,7 @@ func (r relationBuffer) readCTE(m *costMeter, mask []bool) (int64, error) {
 // A completed grouping or sort may also publish owned blocks. Its blocking
 // phases and spill decisions still run before result admission.
 func (db *engine) relationSchema(q *queryPlan, ctes *cteCtx) []colType {
-	if db.explainActual != nil || db.laneTools().relationsOff {
+	if db.laneTools().relationsOff {
 		return nil
 	}
 	if q.setop != nil {
@@ -376,6 +376,7 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 	if arm != dest && arm.n != 0 {
 		dest.appendDense(arm, nil)
 	}
+	db.explainActual.recordParent(selectActualRootNode(p), m.Accrued)
 	return m.Accrued, nil
 }
 
@@ -434,7 +435,7 @@ func (r *typedReader) columnPayload(j int) int64 {
 // Pushed predicates in the body already ran. A sort operates on a
 // private vector of source ordinals after the complete filter pass.
 func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedReader, error) {
-	if db.explainActual != nil || db.laneTools().relationsOff ||
+	if db.laneTools().relationsOff ||
 		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow && !directRowNumber(p) || p.distinctOn != 0 ||
 		p.whereContradiction() || !typedConsumerShape(p, env, m) ||
 		p.distinct && !directDistinct(p) || !m.canBatchCosts() && !db.meteredRelationReader(p, env) {

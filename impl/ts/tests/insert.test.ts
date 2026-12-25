@@ -67,17 +67,17 @@ test("INSERT ... SELECT binds a $N inside the source query", () => {
   assert.deepStrictEqual(query(db, "SELECT id FROM dst ORDER BY id"), [["2"], ["3"]]);
 });
 
-test("INSERT ... SELECT cost is the embedded SELECT's accrued cost", () => {
+test("INSERT ... SELECT cost includes source rows and writes", () => {
   const db = dbWith([
     "CREATE TABLE src (id i32 PRIMARY KEY, a i16, b i64)",
     "INSERT INTO src VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)",
     "CREATE TABLE dst (id i32 PRIMARY KEY, a i16, b i64)",
   ]);
   // 1 page_read (src is one leaf) + 3 scanned + 3 produced + 0 projection (bare columns) = 7;
-  // storing the rows is unmetered.
+  // three logical writes add 48 units.
   const o = queryOutcome(db, "INSERT INTO dst SELECT id, a, b FROM src");
   assert.equal(o.kind, "statement");
-  assert.equal(o.cost, 7n);
+  assert.equal(o.cost, 55n);
 });
 
 // --- general expressions in VALUES slots (spec/design/grammar.md §16) ---------------------------

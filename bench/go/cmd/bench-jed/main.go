@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	jed "github.com/jackc/jed/impl/go"
 
@@ -15,7 +16,10 @@ import (
 )
 
 // Read the run profile once, outside measured opens.
+var instrumentation = os.Getenv("JED_BENCH_INSTRUMENTATION")
+
 var limits = jed.SessionOptions{
+	CapturePlan:         instrumentation == "plan",
 	MaxCost:             benchLimit("MAX_COST"),
 	LifetimeMaxCost:     benchLimit("LIFETIME_MAX_COST"),
 	MaxQueryMemoryBytes: benchLimit("MAX_QUERY_MEMORY_BYTES"),
@@ -245,6 +249,47 @@ func (e *engine) Exec(sql string) error {
 	return drainExec(e.sess.Query(context.Background(), sql))
 }
 
+// CostProbe samples the same prepared cursor as the regular driver. Materialized
+// DML has no native plan, so its diagnostic step returns SQL plan rows.
+func (s *jedStmt) CostProbe(sql string, args []any) ([]bench.CostNode, error) {
+	rows, err := s.sess.QueryPrepared(context.Background(), s.stmt, jedArgs(args)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var nodes []bench.CostNode
+	dml := strings.HasPrefix(sql, "EXPLAIN ANALYZE ")
+	for rows.Next() {
+		if dml {
+			var depth, n, est, actual int64
+			var node, detail string
+			if err := rows.Scan(&depth, &node, &detail, &n, &est, &actual); err != nil {
+				return nil, err
+			}
+			if depth > 0 {
+				nodes = append(nodes, bench.CostNode{depth - 1, n, est, actual, node, detail})
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if dml {
+		return nodes, nil
+	}
+	stats := rows.Stats()
+	if strings.HasPrefix(sql, "ALTER ") {
+		return []bench.CostNode{{0, -1, -1, stats.ActualCost, "Alter", ""}}, nil
+	}
+	if !stats.Complete || len(stats.Plan) == 0 || stats.Plan[0].ActualCost != stats.ActualCost {
+		return nil, fmt.Errorf("missing or inconsistent native profile for %q", sql)
+	}
+	for _, p := range stats.Plan {
+		nodes = append(nodes, bench.CostNode{p.Depth, p.EstimatedRows, p.EstimatedCost, p.ActualCost, p.Node, p.Detail})
+	}
+	return nodes, nil
+}
+
 func (e *engine) QueryInt(sql string) (int64, error) {
 	rows, err := e.sess.Query(context.Background(), sql)
 	if err != nil {
@@ -330,6 +375,12 @@ func (s *jedStmt) Query(args []any, sum *bench.Checksum) (int, error) {
 			}
 		}
 		sum.EndRow()
+	}
+	if instrumentation != "" && rows.Err() == nil {
+		stats := rows.Stats()
+		if !stats.Complete || stats.ActualRows != int64(n) || stats.ActualCost != rows.Cost() || limits.CapturePlan && (len(stats.Plan) == 0 || stats.Plan[0].ActualCost != stats.ActualCost) {
+			return n, fmt.Errorf("invalid execution stats: %+v", stats)
+		}
 	}
 	return n, rows.Err()
 }

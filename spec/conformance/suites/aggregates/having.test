@@ -16,7 +16,7 @@ INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, 3, 50)
 # 5 scanned + 2 specs x 5 accumulate (projected COUNT + HAVING COUNT) + 3 HAVING evals (one per
 # group) + 2 produced = 20.
 # names: g, count
-# cost: 21
+# cost: 73
 query II nosort
 SELECT g, COUNT(*) FROM t GROUP BY g HAVING COUNT(*) > 1 ORDER BY g
 ----
@@ -28,7 +28,7 @@ SELECT g, COUNT(*) FROM t GROUP BY g HAVING COUNT(*) > 1 ORDER BY g
 # HAVING on an aggregate NOT in the SELECT list: SUM(a) is computed only for the filter.
 # 5 scanned + 1 spec x 5 accumulate + 3 HAVING evals + 1 produced = 14.
 # names: g
-# cost: 15
+# cost: 59
 query I nosort
 SELECT g FROM t GROUP BY g HAVING SUM(a) > 60 ORDER BY g
 ----

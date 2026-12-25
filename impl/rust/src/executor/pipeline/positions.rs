@@ -102,18 +102,29 @@ impl Engine {
         let mark = meter.mark();
         let mut data = vec![];
         let mut cost = 0;
+        let profile = self.explain_actual.borrow().clone();
         for arm in [&plan.lhs, &plan.rhs] {
             if let QueryPlan::Select(p) = arm
                 && !p.deferred_bound_inits
                 && let Some((CteBuffer::Integers(d), units)) =
-                    self.integer_cte(arm, outer, params, ctx)?
+                    self.integer_cte(arm, outer, params, ctx, true)?
                 && d.mixed.is_none()
             {
                 data.push(d);
                 cost += units;
             } else {
                 meter.rewind(mark);
+                self.explain_actual.replace(profile);
                 return Ok(None);
+            }
+        }
+        if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+            profile.record_parent("Union".into(), cost);
+            if !plan.order.is_empty() {
+                profile.record_parent("Sort".into(), cost);
+            }
+            if plan.limit.is_some() || plan.offset.is_some() {
+                profile.record_parent("Limit".into(), cost);
             }
         }
         let blocks = Positions::new(data, &meter)?;
@@ -165,7 +176,6 @@ pub(crate) fn window_positions(
             .order
             .iter()
             .any(|k| k.collation.is_some() || k.col >= d.types.len())
-        || env.exec.explain_actual.borrow().is_some()
         || calls_host_function(plan)
         || plan.window_specs.iter().any(|s| {
             !matches!(s.plan, WindowPlan::RowNumber)
@@ -213,7 +223,18 @@ pub(crate) fn window_positions(
     if let Some(k) = plan.phys.top_k {
         charge.release((n - k).max(0) * size)
     }
+    crate::executor::charge_order_input(meter, plan, d.len);
     meter.charge(cost);
+    if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
+        p.record(select_actual_rel_node(rel), n * COSTS.cte_scan_row);
+        p.record_parent("Window".into(), cost);
+        if !plan.order.is_empty() {
+            p.record_parent(
+                "Sort".into(),
+                cost + n * crate::executor::order_units(plan) * COSTS.order_work,
+            );
+        }
+    }
     let blocks = Positions::new(vec![d.clone()], meter)?;
     let start = plan.offset.unwrap_or(0).min(n);
     // Include the prefix only when the first surviving rank depends on it.

@@ -2,7 +2,7 @@
 //! <query>` (spec/design/cte.md, spec/design/recursive-cte.md). The row/name/error assertions and
 //! the inline/materialize cost contract live in the shared conformance corpus
 //! (spec/conformance/suites/cte/*.test). What remains here is what the corpus cannot express: the
-//! MATERIALIZED / NOT MATERIALIZED hint cost split (13/23), and — for `WITH RECURSIVE` — the
+//! MATERIALIZED / NOT MATERIALIZED hint cost split (43/23), and — for `WITH RECURSIVE` — the
 //! cost-ceiling termination of a non-terminating recursion (`54P01`, a host-API `max_cost`) and the
 //! inert materialization hint.
 
@@ -36,17 +36,17 @@ fn t3() -> Session {
 #[test]
 fn materialized_hint_forces_buffering() {
     let mut db = t3();
-    // MATERIALIZED forces a single-reference CTE to buffer: body once (7) + 3 cte_scan_row + 3
-    // row_produced = 13 (vs the inlined 10).
+    // MATERIALIZED forces a single-reference CTE to buffer: body once (7) + 9 scan + 24 order + 3
+    // row_produced = 43.
     assert_eq!(
         cost(
             &mut db,
             "WITH c AS MATERIALIZED (SELECT id FROM t) SELECT id FROM c ORDER BY id"
         ),
-        13
+        43
     );
     // NOT MATERIALIZED forces a two-reference CTE to inline (each reference re-runs the body): two
-    // bodies (2x7) + 9 row_produced = 23 (vs the materialized 22).
+    // bodies (2x7) + 9 row_produced = 23 (vs the materialized 34).
     assert_eq!(
         cost(
             &mut db,
@@ -82,11 +82,11 @@ fn recursive_under_ceiling_succeeds() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
-    // The 5-row counter accrues 29 (the corpus cost contract); a ceiling above it lets it through.
+    // The 5-row counter accrues 49 (the corpus cost contract); a ceiling above it lets it through.
     db.set_max_cost(1000);
     let r = db.query_outcome("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT n FROM c", &[])
     .expect("a terminating recursion under the ceiling must succeed");
-    assert_eq!(r.cost(), 29);
+    assert_eq!(r.cost(), 49);
 }
 
 /// A recursive CTE is ALWAYS materialized — `NOT MATERIALIZED` is inert (recursive-cte.md §1), so a
@@ -107,7 +107,7 @@ fn recursive_hint_is_inert() {
         match r {
             jed::Outcome::Query { rows, cost, .. } => {
                 assert_eq!(rows.len(), 3, "hint {hint:?}");
-                assert_eq!(cost, 17, "hint {hint:?} cost");
+                assert_eq!(cost, 53, "hint {hint:?} cost");
             }
             _ => panic!("expected a query result"),
         }

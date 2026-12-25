@@ -3,6 +3,7 @@
 // the operator. The comparisons and probes inside them stay unmetered. Each charge is guarded when it
 // is nonzero, so a fixed-width or NULL key moves no abort point.
 
+import type { SelectPlan } from "./executor.ts";
 import type { Collation } from "./collation.ts";
 import { type Meter, smallMultiples } from "./cost.ts";
 import { COSTS, MEMORY_DECIMAL_GROUP } from "./costs.ts";
@@ -66,7 +67,7 @@ export function chargeSortKeys(
 // chargeHashKey charges one key value a grouping, dedup, or partition table receives: hash_key per
 // payload byte.
 export function chargeHashKey(m: Meter, v: Value): void {
-  const units = hashKeyCost(payloadBytes(v));
+  const units = hashKeyCost(hashWork(payloadBytes(v)));
   if (units === 0n) return;
   m.charge(units);
   m.guard();
@@ -81,6 +82,38 @@ export function chargeHashKeys(m: Meter, keys: readonly Value[]): void {
 // meter).
 export function hashKeyUnits(row: readonly Value[]): bigint {
   let n = 0;
-  for (const v of row) n += payloadBytes(v);
+  for (const v of row) n += hashWork(payloadBytes(v));
   return COSTS.hashKey * BigInt(n);
+}
+
+export function hashWork(n: number): number {
+  return n <= 8 ? n : 8 + Math.floor((n - 1) / 8);
+}
+
+export function orderUnits(plan: SelectPlan): bigint {
+  if (!plan.order.length) return 0n;
+  const w = plan.windowSpecs[0];
+  if (
+    w &&
+    plan.windowSpecs.length === 1 &&
+    w.plan === "rowNumber" &&
+    !w.partition.length &&
+    w.order.length === plan.order.length &&
+    w.order.every((k, i) => {
+      const o = plan.order[i]!;
+      return (
+        !k.collation &&
+        !o.collation &&
+        k.idx === o.idx &&
+        k.descending === o.descending &&
+        k.nullsFirst === o.nullsFirst
+      );
+    })
+  )
+    return 0n;
+  const k = plan.phys.topK;
+  return k === null ? 8n : k <= 32n ? 2n : 4n;
+}
+export function chargeOrderInput(m: Meter, plan: SelectPlan, n: number): void {
+  m.charge(BigInt(n) * orderUnits(plan) * COSTS.orderWork);
 }

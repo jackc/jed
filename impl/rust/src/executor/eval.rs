@@ -3060,15 +3060,20 @@ impl RExpr {
                     // length(text) → i32 — the number of characters (Unicode code points). Rust
                     // String is UTF-8, so `chars()` yields one item per code point (string-functions.md §3).
                     // Over bytea, length is the byte count (string-functions.md §4).
-                    ScalarFunc::Length => match &vals[0] {
-                        Value::Text(s) => Ok(Value::Int(s.chars().count() as i64)),
-                        // length(bpchar) ignores the trailing spaces (bpchar.md §7).
-                        Value::Bpchar(s) => Ok(Value::Int(
-                            crate::value::bpchar_trim(s).chars().count() as i64,
-                        )),
-                        Value::Bytea(b) => Ok(Value::Int(b.len() as i64)),
-                        _ => unreachable!("resolver restricts length to text/bytea"),
-                    },
+                    ScalarFunc::Length => {
+                        if let Value::Text(s) | Value::Bpchar(s) = &vals[0] {
+                            m.charge(COSTS.value_block * (s.len() / 8) as i64);
+                        }
+                        match &vals[0] {
+                            Value::Text(s) => Ok(Value::Int(s.chars().count() as i64)),
+                            // length(bpchar) ignores the trailing spaces (bpchar.md §7).
+                            Value::Bpchar(s) => Ok(Value::Int(
+                                crate::value::bpchar_trim(s).chars().count() as i64,
+                            )),
+                            Value::Bytea(b) => Ok(Value::Int(b.len() as i64)),
+                            _ => unreachable!("resolver restricts length to text/bytea"),
+                        }
+                    }
                     // octet_length(text) → i32 — the UTF-8 byte count (`len()` of the String's
                     // bytes), distinct from length's code-point count (string-functions.md §3).
                     ScalarFunc::OctetLength => match &vals[0] {

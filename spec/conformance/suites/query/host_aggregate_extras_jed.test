@@ -196,7 +196,7 @@ SELECT null_moving(id::i64 - 3 + 0 * length(uuidv4()::text)) OVER (ORDER BY id R
 # window_frame_step per row folded, removed or refolded, and the declared cost (1) per step and per
 # inverse call — the inverse that returned NULL for 3 included, then the refold of [4, 6]. The same
 # frames refolded from scratch (a FILTER takes the refold path, window.md §6) cost 4 more.
-# cost: 45
+# cost: 93
 query I nosort
 SELECT win_sum(id::i64) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
 ----
@@ -207,7 +207,7 @@ SELECT win_sum(id::i64) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT R
 12
 15
 
-# cost: 49
+# cost: 97
 query I nosort
 SELECT win_sum(id::i64) FILTER (WHERE true) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
 ----

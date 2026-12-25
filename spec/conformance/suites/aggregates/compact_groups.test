@@ -10,8 +10,8 @@ INSERT INTO samples VALUES (1,1,2.00,7,'東'),(2,2,NULL,5,'baa'),(3,NULL,-1.25,3
 # Revisit the first keys after the ninth group. Interleave independent
 # totals and leave one group's operands entirely NULL.
 # max_query_memory_bytes: 16384
-# max_cost: 489
-# cost: 488
+# max_cost: 669
+# cost: 668
 query IITTTITTIT nosort
 SELECT k,count(*),'['||min(tag)||']',sum(p)::text,avg(p*q)::text,count(p),'['||max(tag)||']',avg(p)::text,sum(q),sum(p*q)::text FROM samples GROUP BY k ORDER BY k
 ----
@@ -108,8 +108,8 @@ NULL
 
 # Compact selected groups before reading the LIMIT window.
 # max_query_memory_bytes: 16384
-# max_cost: 326
-# cost: 325
+# max_cost: 498
+# cost: 497
 query ITTIII nosort
 SELECT k,'['||min(tag)||']','['||max(tag)||']',min(q),max(q),count(tag) FROM samples GROUP BY k HAVING count(tag)>0 ORDER BY max(tag),k LIMIT 5
 ----

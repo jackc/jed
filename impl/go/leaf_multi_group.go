@@ -10,8 +10,9 @@ import (
 // Each numeric component has a presence tag and a normalized word.
 // A text length plus one distinguishes empty text from the zero NULL tag.
 type tupleKey struct {
-	parts   []tuplePart
-	scratch []byte
+	hashUnits int64 // priced payload of the last encoded key
+	parts     []tuplePart
+	scratch   []byte
 }
 
 type tupleGroups struct {
@@ -20,6 +21,7 @@ type tupleGroups struct {
 	expr    *leafExpressions
 	index   map[string]int
 	fixed   *fixedGroupIndex
+	short   *shortTextIndex
 	pending [256][]Value
 }
 
@@ -114,6 +116,8 @@ func (t *tupleGroups) appendValue(k Value, width int) int64 {
 
 // A record callback may have created groups on an earlier leaf.
 func (t *tupleGroups) seed(keys []Value, id int, regions []paxRegion, typed bool) {
+	// Keep probes in the same index as an existing record prefix.
+	t.short = nil
 	if t.fixed != nil {
 		var key fixedGroupKey
 		for j, v := range keys {
@@ -178,14 +182,19 @@ func tupleText(r *paxRegion, row, dw int) []byte {
 func (t *tupleGroups) encode(l *paxLeaf, first, i int) int64 {
 	t.scratch = t.scratch[:0]
 	var size int64
+	t.hashUnits = 0
 	for j, c := range t.cols {
 		if c >= len(l.regions) {
-			size += t.appendValue(t.expr.row[c], 0)
+			n := t.appendValue(t.expr.row[c], 0)
+			size += n
+			t.hashUnits += hashWork(n)
 			continue
 		}
 		part := &t.parts[j]
 		if part.text {
-			size += t.text(tupleText(&l.regions[c], first+i, l.dw))
+			n := t.text(tupleText(&l.regions[c], first+i, l.dw))
+			size += n
+			t.hashUnits += hashWork(n)
 		} else if l.isNull(c, first+i) {
 			t.scratch = append(t.scratch, 0)
 		} else {
@@ -254,7 +263,7 @@ func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup,
 				return false
 			}
 			size := t.encode(l, first, i)
-			p.hashCharge += size * costs.HashKey
+			p.hashCharge += t.hashUnits * costs.HashKey
 			id, found := t.index[string(t.scratch)]
 			if !found {
 				keys := make([]Value, len(t.cols))

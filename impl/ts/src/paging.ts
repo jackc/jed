@@ -17,13 +17,22 @@ import { type Cap, capOf, NO_TAG } from "./cap.ts";
 import type { ColType } from "./catalog.ts";
 import type { PageCodec } from "./crypto.ts";
 import type { PNode } from "./pmap.ts";
-import { BufferPool } from "./bufferpool.ts";
+import { BufferPool, type ScanAdmission } from "./bufferpool.ts";
 import { runSync, type Steps } from "./execution.ts";
 import { engineError } from "./errors.ts";
 import { decodeLeafNode, sameLeafShape } from "./format.ts";
 import type { ManifestEntry } from "./commit_manifest.ts";
 import { RemapState } from "./remap.ts";
-import type { BatchMirror, CommitFault, Pager, PageRead, PageTransform } from "./pager.ts";
+import {
+  type BatchMirror,
+  type CommitFault,
+  type Pager,
+  type PageRead,
+  type PageTransform,
+  ScanWindow,
+} from "./pager.ts";
+
+export type LeafScan = ScanAdmission & { window?: ScanWindow };
 
 // DEFAULT_CACHE_BYTES is the default memory budget for the resident leaf cache, in bytes (256 MiB) — the
 // OpenOptions.cacheBytes default (spec/design/pager.md §3, api.md §2.1). Sized so the dominant case —
@@ -79,6 +88,10 @@ export class SharedPaging {
     if (codec !== null) pager.setEncrypted();
   }
 
+  newScan(): LeafScan {
+    return { bytes: 0, window: this.pager.coalescesScans() ? new ScanWindow() : undefined };
+  }
+
   // trustsMeta reports whether the pager trusts the meta it is served (a page client's — pager.ts).
   trustsMeta(): boolean {
     return this.pager.trustMeta;
@@ -107,10 +120,10 @@ export class SharedPaging {
     return runSync(this.readBodySteps(index, tag));
   }
 
-  *readBodySteps(index: number, tag: Uint8Array = NO_TAG): Steps<Uint8Array> {
+  *readBodySteps(index: number, tag: Uint8Array = NO_TAG, window?: ScanWindow): Steps<Uint8Array> {
     const hit = this.prefetched?.get(index);
     if (hit !== undefined) return hit;
-    return yield* this.openBodySteps(index, tag, yield* this.pager.readBlockSteps(index));
+    return yield* this.openBodySteps(index, tag, yield* this.pager.readBlockSteps(index, window));
   }
 
   *readBodyPageSteps(index: number, tag: Uint8Array = NO_TAG): Steps<Uint8Array> {
@@ -149,11 +162,16 @@ export class SharedPaging {
   // evicting under CLOCK if full. A page id belongs to exactly one table, so caching by global page id
   // with a caller-supplied decoder is consistent (pager.md §4). tag is the tag the leaf's parent binds
   // in an encrypted file.
-  faultLeaf(page: number, colTypes: ColType[], tag: Uint8Array = NO_TAG): PNode {
-    return runSync(this.faultLeafSteps(page, colTypes, tag));
+  faultLeaf(page: number, colTypes: ColType[], tag: Uint8Array = NO_TAG, scan?: LeafScan): PNode {
+    return runSync(this.faultLeafSteps(page, colTypes, tag, scan));
   }
 
-  *faultLeafSteps(page: number, colTypes: ColType[], tag: Uint8Array = NO_TAG): Steps<PNode> {
+  *faultLeafSteps(
+    page: number,
+    colTypes: ColType[],
+    tag: Uint8Array = NO_TAG,
+    scan?: LeafScan,
+  ): Steps<PNode> {
     // Materialize any external value by following its overflow chain through the pager (the leaf
     // block holds only the pointer — spec/design/large-values.md §12).
     // Lazy decode (spec/design/large-values.md §14): an external/compressed value stays an
@@ -162,16 +180,20 @@ export class SharedPaging {
     // external value so a touched-set miss self-resolves (the B4 demand-fault backstop,
     // format.ts resolveUnfetchedSelf).
     const paging = this;
-    const node = yield* this.pool.getOrLoadSteps(page, function* () {
-      return decodeLeafNode(
-        yield* paging.readBodySteps(page, tag),
-        page,
-        colTypes,
-        paging,
-        paging.pageCodec === null ? undefined : tag,
-        paging.ownsReads(),
-      );
-    });
+    const node = yield* this.pool.getOrLoadSteps(
+      page,
+      function* () {
+        return decodeLeafNode(
+          yield* paging.readBodySteps(page, tag, scan?.window),
+          page,
+          colTypes,
+          paging,
+          paging.pageCodec === null ? undefined : tag,
+          paging.ownsReads(),
+        );
+      },
+      scan,
+    );
     // The pool is keyed by page alone, so a pointer into another tree's leaf can return a node
     // decoded for that tree's columns. Its directories were validated against those columns, not
     // these, so serving it would index regions that do not exist (storage.md §7).

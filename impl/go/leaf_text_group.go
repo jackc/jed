@@ -73,7 +73,7 @@ func (p *groupFold) prepareText(l *paxLeaf, first, end int, groups []laneGroup, 
 				group = p.internText(groupTextAt(r, row, t.dw), d.n)
 			}
 			d.ids[i] = group.id - 1
-			p.hashCharge += int64(group.size) * costs.HashKey
+			p.hashCharge += hashWork(int64(group.size)) * costs.HashKey
 		}
 	}
 }

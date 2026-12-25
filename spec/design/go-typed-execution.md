@@ -9,6 +9,10 @@ that disabled optimizations or repeated work to preserve exact abort charges.
 A failed cost guard is terminal. Local fallback before committing a speculative
 batch remains available for semantic traps, unsupported layouts and spill.
 
+The [operator attribution contract](explain.md#3-analyze-and-actual-attribution)
+also supersedes the historical exclusions for EXPLAIN ANALYZE below. Collect
+charges in the selected kernel with all active limits.
+
 ## What held up
 
 At the first review (integer hash grouping, 1369fd11c) the hypothesis was

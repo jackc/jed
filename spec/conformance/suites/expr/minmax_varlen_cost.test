@@ -51,7 +51,7 @@ INSERT INTO t VALUES (1, 1, 'xxxxxxxxxx'), (2, 1, 'xxxxxxxxxy'), (3, 2, 'yy'), (
 
 # A grouped fold over a table: group 1 compares once (W = 10, charged 9), group 2 once (W = 2,
 # charged 1).
-# cost: 23
+# cost: 63
 query IT nosort
 SELECT g, max(v) FROM t GROUP BY g ORDER BY g
 ----
@@ -70,7 +70,7 @@ xxxxxxxxxx
 
 # A window aggregate folds the same way, once per input as its running frame grows (charged
 # 9 + 1 + 1; the NULL row compares with nothing).
-# cost: 32
+# cost: 72
 query IT nosort
 SELECT id, max(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY id
 ----

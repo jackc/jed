@@ -233,6 +233,9 @@ func (s *rowSpool) orderedPairs(p *selectPlan, env *evalEnv, m *costMeter) (emit
 	if err := r.filter(f, env, m, s.charge); err != nil {
 		return emitter{}, err
 	}
+	if f != nil && selectActualRootNode(p) != "Filter" {
+		env.exec.explainActual.recordParent("Filter", m.Accrued)
+	}
 	if m.queryMemoryActive() {
 		// The filtered copy coexists with the original. Without a
 		// predicate the two have exactly the same measure.
@@ -251,6 +254,7 @@ func (s *rowSpool) orderedPairs(p *selectPlan, env *evalEnv, m *costMeter) (emit
 			}
 		}
 	}
+	chargeOrderInput(m, p, int64(len(r.pairs)))
 	if err := r.chargeOrder(m, s.charge); err != nil {
 		return emitter{}, err
 	}
@@ -262,6 +266,9 @@ func (s *rowSpool) orderedPairs(p *selectPlan, env *evalEnv, m *costMeter) (emit
 			return emitter{}, err
 		}
 		s.charge.release(sorted)
+	}
+	if len(p.order) > 0 && selectActualRootNode(p) != "Sort" {
+		env.exec.explainActual.recordParent("Sort", m.Accrued)
 	}
 	count := len(r.pairs)
 	keep := count

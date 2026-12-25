@@ -9,8 +9,8 @@ INSERT INTO sale VALUES (1,9,1.20,2,'🍎'),(2,3,2,1,'Ａ'),(3,7,4,2,NULL),(4,8,
 
 # Equal rounded averages, a hidden aggregate slot and two different NULL placements.
 # max_query_memory_bytes: 65536
-# max_cost: 275
-# cost: 274
+# max_cost: 475
+# cost: 474
 query ITT nosort
 SELECT k,avg(p)::text,sum(p)::text FROM (SELECT k,price*qty AS p FROM sale ORDER BY id DESC) d GROUP BY k ORDER BY avg(p) DESC NULLS FIRST,k NULLS FIRST LIMIT 3 OFFSET 2
 ----
@@ -26,8 +26,8 @@ NULL
 
 # Byte order puts the emoji before fullwidth A in descending order.
 # max_query_memory_bytes: 65536
-# max_cost: 95
-# cost: 94
+# max_cost: 295
+# cost: 294
 query IIT nosort
 SELECT k,count(*),min(tag) AS name FROM (SELECT k,tag FROM sale) d GROUP BY k ORDER BY name DESC NULLS LAST,k DESC LIMIT 4 OFFSET 1
 ----
@@ -46,8 +46,8 @@ bar
 
 # Sort on an unprojected text extremum including NULL and empty strings.
 # max_query_memory_bytes: 65536
-# max_cost: 95
-# cost: 94
+# max_cost: 295
+# cost: 294
 query II nosort
 SELECT k,sum(q) AS n FROM (SELECT k,qty AS q,tag FROM sale) d GROUP BY k ORDER BY min(tag) ASC NULLS FIRST,n DESC,k LIMIT 4
 ----
@@ -62,8 +62,8 @@ SELECT k,sum(q) AS n FROM (SELECT k,qty AS q,tag FROM sale) d GROUP BY k ORDER B
 
 # The larger window crosses several equal SUM keys.
 # max_query_memory_bytes: 65536
-# max_cost: 124
-# cost: 123
+# max_cost: 324
+# cost: 323
 query IT nosort
 SELECT k,avg(p)::text FROM (SELECT k,price*qty AS p FROM sale) d GROUP BY k ORDER BY sum(p),k DESC NULLS LAST LIMIT 8 OFFSET 1
 ----
@@ -86,24 +86,24 @@ NULL
 
 # Repeated decimal keys are charged even with zero output.
 # max_query_memory_bytes: 65536
-# max_cost: 158
-# cost: 157
+# max_cost: 358
+# cost: 357
 query IT nosort
 SELECT k,sum(p)::text FROM (SELECT k,price*qty AS p FROM sale) d GROUP BY k ORDER BY sum(p),sum(p),k LIMIT 0
 ----
 
 # Clamp the offset before indexing the window.
 # max_query_memory_bytes: 65536
-# max_cost: 81
-# cost: 80
+# max_cost: 281
+# cost: 280
 query IT nosort
 SELECT k,max(tag) FROM (SELECT k,tag FROM sale) d GROUP BY k ORDER BY max(tag) OFFSET 9223372036854775807
 ----
 
 # A materialized reader can order by a projected aggregate alias.
 # max_query_memory_bytes: 65536
-# max_cost: 89
-# cost: 88
+# max_cost: 317
+# cost: 316
 query III nosort
 WITH a AS MATERIALIZED (SELECT k,qty FROM sale) SELECT k,count(*),sum(qty) AS n FROM a GROUP BY k ORDER BY n DESC NULLS LAST,k LIMIT 3 OFFSET 1
 ----
@@ -119,8 +119,8 @@ WITH a AS MATERIALIZED (SELECT k,qty FROM sale) SELECT k,count(*),sum(qty) AS n 
 
 # The bounded sorter and output cannot coexist at this budget.
 # max_query_memory_bytes: 4096
-# max_cost: 275
-# cost: 274
+# max_cost: 475
+# cost: 474
 query ITT nosort
 SELECT k,avg(p)::text,sum(p)::text FROM (SELECT k,price*qty AS p FROM sale ORDER BY id DESC) d GROUP BY k ORDER BY avg(p) DESC NULLS FIRST,k NULLS FIRST LIMIT 3 OFFSET 2
 ----
@@ -137,8 +137,8 @@ NULL
 # The eager sort retains its appended expressions without a second sort run.
 # work_mem: 0
 # max_query_memory_bytes: 4096
-# max_cost: 275
-# cost: 274
+# max_cost: 475
+# cost: 474
 query ITT nosort
 SELECT k,avg(p)::text,sum(p)::text FROM (SELECT k,price*qty AS p FROM sale ORDER BY id DESC) d GROUP BY k ORDER BY avg(p) DESC NULLS FIRST,k NULLS FIRST LIMIT 3 OFFSET 2
 ----

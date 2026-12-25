@@ -27,7 +27,7 @@ INSERT INTO c VALUES (3, 3000), (5, 5000)
 
 # NATURAL JOIN derives USING(k) (the common column). `*` → merged k, then a's x, then b's y.
 # names: k, x, y
-# cost: 19
+# cost: 35
 query III nosort
 SELECT * FROM a NATURAL JOIN b ORDER BY k
 ----
@@ -40,7 +40,7 @@ SELECT * FROM a NATURAL JOIN b ORDER BY k
 
 # A bare `k` is the merged column; explicit columns work too.
 # names: k, x, y
-# cost: 19
+# cost: 35
 query III nosort
 SELECT k, x, y FROM a NATURAL JOIN b ORDER BY k
 ----
@@ -53,7 +53,7 @@ SELECT k, x, y FROM a NATURAL JOIN b ORDER BY k
 
 # NATURAL LEFT JOIN: every left row kept; unmatched-left k=1 keeps the left value.
 # names: k, x, y
-# cost: 53
+# cost: 77
 query III nosort
 SELECT k, x, y FROM a NATURAL LEFT JOIN b ORDER BY k
 ----
@@ -69,7 +69,7 @@ NULL
 
 # NATURAL RIGHT JOIN: every right row kept; unmatched-right k=4 keeps the right value.
 # names: k, x, y
-# cost: 20
+# cost: 44
 query III nosort
 SELECT k, x, y FROM a NATURAL RIGHT JOIN b ORDER BY k
 ----
@@ -85,7 +85,7 @@ NULL
 
 # A NATURAL chain re-merges k across all three: only k present in all (k=3).
 # names: k, x, y, z
-# cost: 21
+# cost: 29
 query IIII nosort
 SELECT * FROM a NATURAL JOIN b NATURAL JOIN c ORDER BY k
 ----
@@ -108,7 +108,7 @@ statement ok
 INSERT INTO m2 VALUES (1, 2, 200), (1, 3, 300)
 
 # names: k, m, x, y
-# cost: 19
+# cost: 27
 query IIII nosort
 SELECT * FROM m1 NATURAL JOIN m2 ORDER BY k, m
 ----
@@ -131,7 +131,7 @@ statement ok
 INSERT INTO e VALUES (10), (20)
 
 # names: p, q
-# cost: 10
+# cost: 42
 query II nosort
 SELECT * FROM d NATURAL JOIN e ORDER BY p, q
 ----

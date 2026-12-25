@@ -551,7 +551,8 @@ pub(crate) fn statistics_gin_estimate(
 ) -> Option<GinTermEstimate> {
     let fact = catalog.column_statistics_scoped(rel.db.as_deref(), &rel.table.name, column)?;
     let term_facts = fact.terms.as_ref()?;
-    let value = statistics_gin_operand_value(operand)?;
+    let value = gin_frequency_operand(operand, &rel.table.columns[column].ty, strategy, term_facts)
+        .or_else(|| statistics_gin_operand_value(operand))?;
     let current = current_column_statistics(rel, column, catalog)?;
     let n = current.rows;
     let total_entries = statistics_scale(n, term_facts.occurrences, fact.analyzed_rows);
@@ -676,8 +677,89 @@ pub(crate) fn statistics_gin_total_entries(
     ))
 }
 
-/// A GIN query operand's plan-time value (statistics.md §6.1): a literal, a folded array literal, or
-/// a one-dimensional `ARRAY[...]` of literals.
+// Casts can expose a binding only if the value fits without conversion.
+fn gin_parameter_cast(expr: &RExpr) -> Option<(usize, ScalarType)> {
+    if let RExpr::Cast {
+        inner,
+        target,
+        typmod: None,
+        varchar_len: None,
+        temporal: None,
+        kreg: None,
+        to_entry: None,
+        ..
+    } = expr
+    {
+        let RExpr::Param(i) = inner.as_ref() else {
+            return None;
+        };
+        return Some((*i, *target));
+    }
+    None
+}
+
+/// Read a term without executing a cast. The probe records the parameter read
+/// before the custom plan tests whether its value already fits the target.
+fn statistics_gin_constant(expr: &RExpr) -> Option<Value> {
+    if let Some((i, target)) = gin_parameter_cast(expr) {
+        let value = plan_params::param_bound_value(i)?;
+        return access_path::gin_value_fits(&ColType::Scalar(target), &value).then_some(value);
+    }
+    let value = estimator_value(expr)?;
+    match value.as_ref() {
+        RExpr::ConstArray(array) => Some(Value::Array((**array).clone())),
+        constant => rexpr_const_to_value(constant).ok(),
+    }
+}
+
+// A single term determines both rows and posting work. Multiple terms
+// would also make identity matter for deduplication.
+fn gin_frequency_operand(
+    operand: &RExpr,
+    col: &Type,
+    strategy: GinStrategy,
+    facts: &TermStatistics,
+) -> Option<Value> {
+    if !matches!(strategy, GinStrategy::Contains | GinStrategy::Overlaps) {
+        return None;
+    }
+    let Type::Array(element) = col else {
+        return None;
+    };
+    let Type::Scalar(ty) = element.as_ref() else {
+        return None;
+    };
+    let RExpr::Array {
+        elems,
+        nested: false,
+        ..
+    } = operand
+    else {
+        return None;
+    };
+    let [elem] = elems.as_slice() else {
+        return None;
+    };
+    let i = match elem {
+        RExpr::Param(i) => *i,
+        _ => {
+            let (i, target) = gin_parameter_cast(elem)?;
+            if target != *ty {
+                return None;
+            }
+            i
+        }
+    };
+    let v = plan_params::frequency_param(
+        i,
+        *ty,
+        facts.entries.iter().map(|(k, r)| (k.as_slice(), *r)),
+    )?;
+    Some(Value::Array(ArrayVal::one_dim(vec![v])))
+}
+
+/// A scalar, folded array or one-dimensional ARRAY[...] whose elements are all
+/// known (statistics.md §6.1).
 fn statistics_gin_operand_value(operand: &RExpr) -> Option<Value> {
     match operand {
         RExpr::Array {
@@ -686,16 +768,10 @@ fn statistics_gin_operand_value(operand: &RExpr) -> Option<Value> {
             ..
         } => elems
             .iter()
-            .map(|elem| estimator_value(elem).and_then(|c| rexpr_const_to_value(&c).ok()))
+            .map(statistics_gin_constant)
             .collect::<Option<Vec<_>>>()
             .map(|values| Value::Array(ArrayVal::one_dim(values))),
-        other => {
-            let value = estimator_value(other)?;
-            match value.as_ref() {
-                RExpr::ConstArray(array) => Some(Value::Array((**array).clone())),
-                constant => rexpr_const_to_value(constant).ok(),
-            }
-        }
+        other => statistics_gin_constant(other),
     }
 }
 
@@ -980,8 +1056,8 @@ pub(crate) fn statistics_bound_source_selectivity(
         return Some(crate::estimator::Selectivity::Zero);
     }
     let key_type = rel.table.columns[column].ty.scalar();
-    if matches!(source, BoundSrc::Param(_))
-        && let Some(rows) = statistics_value_blind_rows(&current, op, rel, column)
+    if let BoundSrc::Param(i) = source
+        && let Some(rows) = statistics_param_rows(&current, op, *i, rel, column, catalog)
     {
         return Some(statistics_fraction(rows, current.rows));
     }
@@ -1261,7 +1337,9 @@ fn statistics_literal_rows(
     catalog: &Engine,
 ) -> Option<i64> {
     let param = matches!(literal, RExpr::Param(_));
-    if param && let Some(rows) = statistics_value_blind_rows(current, op, rel, column) {
+    if let RExpr::Param(i) = literal
+        && let Some(rows) = statistics_param_rows(current, op, *i, rel, column, catalog)
+    {
         return Some(rows);
     }
     if let Some(key) = statistics_literal_key(literal, rel, column, catalog) {
@@ -1276,6 +1354,30 @@ fn statistics_literal_rows(
     } else {
         current.nonnull_rows.saturating_sub(equality)
     })
+}
+
+// Logical selectivity and access pricing must both use the same proof.
+fn statistics_param_rows(
+    current: &CurrentColumnStatistics,
+    op: CmpOp,
+    i: usize,
+    rel: &ScopeRel<'_>,
+    column: usize,
+    catalog: &Engine,
+) -> Option<i64> {
+    if let Some(rows) = statistics_value_blind_rows(current, op, rel, column) {
+        return Some(rows);
+    }
+    let col = &rel.table.columns[column];
+    if !matches!(op, CmpOp::Eq | CmpOp::Ne) || col.collation.is_some() {
+        return None;
+    }
+    let Type::Scalar(ty) = col.ty else {
+        return None;
+    };
+    let v = plan_params::frequency_param(i, ty, current.mcv.iter().copied())?;
+    let key = statistics_value_key(&v, rel, column, catalog)?;
+    Some(statistics_comparison_rows(current, op, &key))
 }
 
 /// An equality (or `<>`) estimate that no non-NULL value can change (estimator.md §6.1): the facts

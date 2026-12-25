@@ -55,7 +55,7 @@ Full scan; touched=2
 2
 3
 
-# cost: 19
+# cost: 35
 query III nosort
 SELECT a.id, b.id, c.id
 FROM p8_ta a JOIN p8_tb b ON a.k = b.k JOIN p8_tc c ON b.k = c.k
@@ -153,7 +153,7 @@ Full scan; touched=1
 2
 3
 
-# cost: 18
+# cost: 50
 query III nosort
 SELECT i.id, d.id, t.id
 FROM p8_ix i JOIN p8_drv d ON i.id = d.ixid CROSS JOIN p8_tag t
@@ -239,7 +239,7 @@ Full scan; touched=1
 2
 3
 
-# cost: 130
+# cost: 146
 query III nosort
 SELECT a.id, b.id, c.id
 FROM p8_ca a JOIN p8_cb b ON a.id = b.aid CROSS JOIN p8_cc c
@@ -306,7 +306,7 @@ Full scan; touched=2
 10
 11
 
-# cost: 313
+# cost: 393
 query III nosort
 SELECT a.id, b.id, c.id
 FROM p8_ha a JOIN p8_hb b ON a.k = b.k JOIN p8_hc c ON b.k = c.k

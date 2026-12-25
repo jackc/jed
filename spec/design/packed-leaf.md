@@ -520,6 +520,27 @@ expanded row vectors.
      value, or a body that is not exactly well-formed (length overruns, trailing bytes, invalid UTF-8,
      a malformed array header). So a malformed inline body still surfaces `XX001` through the decoder,
      and results, charges, and errors are those of the evaluator by construction.
+     **Integer batches.** A scan can decode a bounded window of fixed integer
+     slots once per input and reuse the values for comparisons, group folds,
+     or aggregate operands. Keep NULL distinct from every representable value.
+     Compare in the logical signed domain or an equivalent biased interval.
+     Propagate separate TRUE and FALSE sets through AND, OR and NOT. UNKNOWN
+     belongs to neither set. At the top of a WHERE conjunction only TRUE
+     continues. In a value context UNKNOWN also reaches the right side of AND.
+     For OR only TRUE short-circuits. Charge each operator for exactly the
+     active rows reaching it, even if a pure comparison covers a full vector.
+     Keep the [scan checkpoints](cost.md), selected
+     row order, and independent operand nullness. Use the slot reader for
+     unsupported layouts, key-backed values and pending writes.
+
+     For grouping, signed 64-bit values can use the same bounded windows.
+     All bit patterns are valid, so resolve any ambiguous marker against
+     the NULL bitmap. For a patched base-plus-offset region, decode the
+     ordinary offsets and replace only the exception positions in this
+     window with their full-width values before probing groups or folding
+     operands. A short direct lookup table can map an exact interval of
+     integer keys to group ordinals. Misses still use ordinary first-seen
+     admission and must respect the [group budget](cost.md).
   3. **Aggregates.** `COUNT(col)` folds the column's nullness only — no value is decoded; every other
      eligible aggregate operand resolves its value. Go can also feed byte comparisons, LIKE prefixes and NULL
      atoms into the [shared batch selection](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)

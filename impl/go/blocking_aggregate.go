@@ -302,6 +302,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 					before = measureVariable(state)
 				}
 				if !ok {
+					m.Charge(costs.StateEntry)
 					state = fresh(keys.count)
 					if err := keys.push(append(storedRow(nil), key...)); err != nil {
 						return err
@@ -364,6 +365,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 						if !inserted {
 							continue
 						}
+						m.Charge(costs.StateEntry)
 					}
 					// An ordered aggregate spools its [keys…, argument] tuple; finalize sorts and folds
 					// them.

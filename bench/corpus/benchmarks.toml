@@ -2219,6 +2219,29 @@ seed = 4239
 expect_rows_per_iter = 1
 
 [[bench]]
+name = "full_scan_count_columns"
+description = "Row and column counts over an elided key and two integer columns on 1M rows"
+dataset = "large"
+kind = "query"
+sql = "SELECT count(*), count(id), count(customer_id), count(amount) FROM orders"
+warmup = 3
+iterations = 23
+seed = 4239
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "full_scan_count_cold"
+description = "Count 1M rows with a 64 KiB Jed cache to isolate leaf reads and directory validation"
+dataset = "large"
+kind = "query"
+cache_bytes = 65536
+sql = "SELECT count(*) FROM orders"
+warmup = 3
+iterations = 23
+seed = 4239
+expect_rows_per_iter = 1
+
+[[bench]]
 name = "full_scan_minmax"
 description = "Full-table MIN/MAX over 1M rows — exercises the Go core's vectorized integer fold (batch.go); a whole-table aggregate on every engine"
 dataset = "large"
@@ -2235,6 +2258,18 @@ description = "MIN/MAX over 1M rows with a 4 MiB Jed cache to exercise leaf faul
 dataset = "large"
 kind = "query"
 cache_bytes = 4194304
+sql = "SELECT min(amount), max(amount) FROM orders"
+warmup = 2
+iterations = 14
+seed = 4220
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "full_scan_minmax_partial"
+description = "Repeated MIN/MAX over 1M rows with room for part of the scan in a 16 MiB Jed cache"
+dataset = "large"
+kind = "query"
+cache_bytes = 16777216
 sql = "SELECT min(amount), max(amount) FROM orders"
 warmup = 2
 iterations = 14
@@ -2496,6 +2531,17 @@ min = 0
 max = 99999
 
 [[bench]]
+name = "full_scan_multi_sparse"
+description = "Shared sparse selection over two plain integer columns"
+dataset = "large"
+kind = "query"
+sql = "SELECT count(*), sum(amount), min(amount), max(amount), sum(customer_id), min(customer_id), max(customer_id) FROM orders WHERE amount > 99900"
+warmup = 2
+iterations = 68
+seed = 4499
+expect_rows_per_iter = 1
+
+[[bench]]
 name = "full_scan_multi_split"
 description = "Extrema and sum on separate order columns"
 dataset = "large"
@@ -2620,6 +2666,40 @@ setup_sql = [
   "DROP TABLE IF EXISTS measures",
   "CREATE TABLE measures (id integer PRIMARY KEY, k integer, v integer, w integer, t integer)",
   "INSERT INTO measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 42 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_logic_window"
+description = "Repeated offset bounds and nullable operands under a negated conjunction"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v), min(k), max(w) FROM measures WHERE k >= -40 AND k < 60 AND NOT (v >= 0 AND w < 0)"
+warmup = 5
+iterations = 15
+seed = 4751
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS measures",
+  "CREATE TABLE measures (id integer PRIMARY KEY, k integer, v integer, w integer, t integer)",
+  "INSERT INTO measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 42 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_logic_bitmap"
+description = "Count from mixed equality, inequality and NULL masks with a partial final word"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM mask_input WHERE (v <> 0 OR v IS NULL) AND (k = 1 OR k <= -72)"
+warmup = 5
+iterations = 60
+seed = 4752
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS mask_input",
+  "CREATE TABLE mask_input (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO mask_input SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g % 3 END FROM generate_series(1, 100003) AS g"
 ]
 
 [[bench]]
@@ -4017,6 +4097,23 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_egroup_substr"
+description = "Group nullable UTF-8 slices and an integer key, with repeated and distinct source strings"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, substr(s, 2, 2) AS part, count(*), sum(v) FROM readings GROUP BY k, substr(s, 2, 2) ORDER BY k, part"
+warmup = 3
+iterations = 11
+seed = 46891
+expect_rows_per_iter = 85
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text, v integer)",
+  "INSERT INTO readings SELECT g, g%17, CASE g%5 WHEN 0 THEN NULL WHEN 1 THEN 'a' WHEN 2 THEN '東京駅' WHEN 3 THEN 'a🦀b' ELSE 'x42' || g::text END, g%251 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_egroup_text"
 description = "Lowercase nullable dictionary entries"
 dataset = "scratch"
@@ -4116,6 +4213,23 @@ setup_sql = [
   "DROP TABLE IF EXISTS readings",
   "CREATE TABLE readings (id integer PRIMARY KEY, k smallint, w bigint, a text, x real, v integer)",
   "INSERT INTO readings SELECT g, (g%4)::smallint, (g%17)::bigint*10000000000, CASE WHEN g%7=0 THEN NULL WHEN g%3=0 THEN '東京' WHEN g%5=0 THEN 'shipped' ELSE 'pending' END, (g%11-5)::real, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_mgroup_short"
+description = "Two integers and a text key spanning compact and general group indexes"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a, b, s, count(*), sum(v) FROM readings GROUP BY a, b, s ORDER BY a, b, s"
+warmup = 3
+iterations = 11
+seed = 46721
+expect_rows_per_iter = 1105
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a integer, b integer, s text, v integer)",
+  "INSERT INTO readings SELECT g, g%17-8, g%13, CASE g%5 WHEN 0 THEN NULL WHEN 1 THEN 'north' WHEN 2 THEN '東京' WHEN 3 THEN 'a' ELSE 'long-text-component' END, g%251 FROM generate_series(1, 100000) AS g"
 ]
 
 [[bench]]
@@ -4952,6 +5066,23 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_group_compressed_i64"
+description = "Compressed bigint keys and nullable bigint totals with occasional full-width exceptions"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), CAST(sum(v) AS bigint), min(v), max(v) FROM wide_groups GROUP BY k ORDER BY k NULLS LAST"
+warmup = 3
+iterations = 20
+seed = 4753
+expect_rows_per_iter = 259
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS wide_groups",
+  "CREATE TABLE wide_groups (id integer PRIMARY KEY, k bigint, v bigint)",
+  "INSERT INTO wide_groups SELECT g, CASE WHEN g % 4096 = 0 THEN 9223372036854775807 WHEN g % 13 = 0 THEN NULL ELSE g % 257 END, CASE WHEN g % 4096 = 1 THEN 5000000000 WHEN g % 7 = 0 THEN NULL ELSE g % 10000 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_group_count"
 description = "Count rows in four narrow integer groups"
 dataset = "scratch"
@@ -5003,6 +5134,23 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_group_collisions"
+description = "Two repeated key ranges with matching low bits and independent NULL operands"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v), sum(w), max(w) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4698
+expect_rows_per_iter = 128
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer, w integer)",
+  "INSERT INTO grouped_measures SELECT g, g % 64 + (g / 64 % 2) * 4096, CASE WHEN g % 7 = 0 THEN NULL ELSE g % 251 END, CASE WHEN g % 5 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_group_wide"
 description = "Four widely separated integer keys and two-byte value offsets"
 dataset = "scratch"
@@ -5051,6 +5199,23 @@ setup_sql = [
   "DROP TABLE IF EXISTS grouped_measures",
   "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer, w integer)",
   "INSERT INTO grouped_measures SELECT g, g % 8, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_filtered_and"
+description = "Selective conjunction with independent NULLs on both grouped inputs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v), sum(w), max(w) FROM grouped_measures WHERE v >= 24000 AND w < 0 GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4699
+expect_rows_per_iter = 8
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer, w integer)",
+  "INSERT INTO grouped_measures SELECT g, g % 8, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 5 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
 ]
 
 [[bench]]
@@ -6814,7 +6979,7 @@ setup_sql = [
 # '1 + g % 1000' in 100 rows each). Before custom plans a bound tag took the generic GIN default
 # (1/100), so the common tag read every posting entry plus a point fetch per row; with its value
 # visible it full-scans, as the literal query does. The rare tag gathers its posting list either way
-# on this table, so it measures what planning each execution with its value costs.
+# on this table, measuring planning overhead when exact bindings rarely repeat.
 [[bench]]
 name = "custom_plan_gin_common_tag"
 description = "Custom plan: count rows whose tags contain the bound tag 0 (every row) — a full scan once the value reaches the GIN term facts"
@@ -6840,8 +7005,34 @@ min = 0
 max = 0
 
 [[bench]]
+name = "custom_plan_gin_mixed_tags"
+description = "Reuse one prepared GIN predicate across common and rare tags on the same analyzed table"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT count(*) FROM tstats_int WHERE tags @> ARRAY[$1::bigint]"
+# After five warmups this seed alternates 0, 1 four times. Keep the mix fixed.
+warmup = 5
+iterations = 8
+seed = 4324
+expect_rows_per_iter = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS tstats_int",
+  "CREATE TABLE tstats_int (id bigint PRIMARY KEY, tags bigint[], n bigint)",
+  "INSERT INTO tstats_int SELECT g, ARRAY[0, 1 + g % 1000], g % 10 FROM generate_series(1, 100000) AS g",
+  "CREATE INDEX tstats_int_tags_gin ON tstats_int USING gin (tags)",
+  "CREATE INDEX tstats_int_n ON tstats_int (n)",
+  "ANALYZE tstats_int"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 1
+
+[[bench]]
 name = "custom_plan_gin_rare_tag"
-description = "Custom plan: rows whose tags contain a bound rare tag (100 rows) and n = 7 (10,000 rows) — the GIN bound, planned with each execution's value"
+description = "Custom plan: rows whose tags contain a bound rare tag (100 rows) and n = 7 (10,000 rows) — the GIN bound across changing bindings"
 dataset = "scratch"
 kind = "query"
 engines = ["jed", "postgres"]
@@ -6893,7 +7084,7 @@ max = 0
 
 [[bench]]
 name = "custom_plan_mcv_rare"
-description = "Custom plan: the row whose k is a bound rare value (1 row) — the index plan, planned with each execution's value"
+description = "Custom plan: the row whose k is a bound rare value (1 row) — index lookup across changing bindings"
 dataset = "scratch"
 kind = "query"
 engines = ["jed", "postgres"]
@@ -6914,6 +7105,32 @@ setup_sql = [
 gen = "int_uniform"
 min = 1
 max = 10000
+
+# Every listed key has 32 rows. The binding stream exceeds the eight-plan memo.
+# Unlike custom_plan_mcv_rare this exercises equal-frequency MCV hits.
+[[bench]]
+name = "custom_plan_mcv_peers"
+description = "Prepared equality across 64 equally frequent analyzed B-tree keys"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT max(pad) FROM peers WHERE k = $1"
+warmup = 100
+iterations = 10000
+seed = 4382
+expect_rows_per_iter = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS peers",
+  "CREATE TABLE peers (id bigint PRIMARY KEY, k bigint, pad bigint)",
+  "INSERT INTO peers SELECT g, g % 64, g * 7 FROM generate_series(1, 2048) AS g",
+  "CREATE INDEX peers_k ON peers (k)",
+  "ANALYZE peers"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 63
 
 # GIN jsonb_ops (spec/design/gin.md §2.1; query.gin_jsonb_ops). A 100k-row scratch table of small
 # documents behind a jsonb GIN index: `n` takes 1000 values (100 rows each) and the `tag<g % 97>`

@@ -1,5 +1,6 @@
 // Resident synthetic rows stay in finalized columns until pulled. A spill
 // or unsupported ordering reads these same slots in creation order.
+import { chargeOrderInput } from "./key_meter.ts";
 import { cancellationCheckpoint } from "./cancel.ts";
 import { executionStopped, type Meter, type StateCharge } from "./cost.ts";
 import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
@@ -349,7 +350,7 @@ function compact(groups: GroupOutput, kept: number[]) {
   groups.length = kept.length;
 }
 
-type PreparedKeys = { slots: (Column | undefined)[]; kept: number[] | null };
+type PreparedKeys = { aggregate: bigint; slots: (Column | undefined)[]; kept: number[] | null };
 
 export function* groupWindow(
   plan: SelectPlan,
@@ -357,6 +358,7 @@ export function* groupWindow(
   work: number,
   env: EvalEnv,
   meter: Meter,
+  record: (aggregate: bigint) => void,
 ): Steps<Emitter | null> {
   if (
     plan.order.some((k) => k.collation !== null) ||
@@ -378,6 +380,7 @@ export function* groupWindow(
       meter.rewind(mark);
       return null;
     }
+    record(prepared.aggregate);
     const { slots, kept } = prepared;
     if (kept && kept.length < groups.length) compact(groups, kept);
     const n = groups.length;
@@ -457,6 +460,7 @@ function* prepareKeys(
     }
     charge.release(work ? input : input - bytes);
   }
+  const aggregate = meter.accrued;
   const n = plan.having ? kept.length : groups.length;
   const original = bytes;
   const bounded = work !== 0 && plan.order.length > 0;
@@ -507,6 +511,7 @@ function* prepareKeys(
     charge.release(sorted);
   }
   meter.charge(cost);
+  chargeOrderInput(meter, plan, n);
   if (n && plan.order.length) meter.guard();
-  return { slots, kept: plan.having ? kept : null };
+  return { aggregate, slots, kept: plan.having ? kept : null };
 }

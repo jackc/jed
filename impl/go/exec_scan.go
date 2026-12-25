@@ -78,6 +78,7 @@ func (db *engine) snapshotEngine() *engine {
 // signature they were resolved against. Built once, published via stmtCache.p, and never mutated
 // after — so a concurrent reader sees a complete entry or none.
 type scanCache struct {
+	captured []PlanNode // reusable for non-NULL bindings only
 	// core identifies the Database the plan was resolved against (including relation-free plans).
 	// inputs is the exact P2 relation-scoped estimator signature in source ordinal order.
 	core        *sharedCore
@@ -87,7 +88,7 @@ type scanCache struct {
 	plabels     []string
 	resultTypes []string
 	// sensitive: the probe plan read a parameter's value (estimator.md §6.1), so sp is not reused —
-	// each execution takes its custom plan, from memo when this exact binding was planned before.
+	// each execution takes its custom plan, from memo on an exact or proven equivalent binding.
 	sensitive bool
 	// nullRead: the probe plan assumed a parameter non-NULL; a binding with a NULL takes its custom
 	// plan.
@@ -95,7 +96,7 @@ type scanCache struct {
 	memo     *planMemo
 }
 
-// planMemo holds a parameter-sensitive entry's custom plans by exact binding (planMemoKey), oldest
+// planMemo holds a parameter-sensitive entry's custom plans and optional frequency proofs, oldest
 // first, at most planMemoCapacity. Shared by every goroutine executing the statement.
 type planMemo struct {
 	mu      sync.Mutex
@@ -103,22 +104,28 @@ type planMemo struct {
 }
 
 type planMemoEntry struct {
-	key string
-	sp  *selectPlan
+	reuse    *planReuse
+	captured []PlanNode // estimates for this plan, captured before its planning frame ends
+	key      string
+	sp       *selectPlan
 }
 
 func (m *planMemo) get(key string) *selectPlan {
+	return m.lookup(key, nil).sp
+}
+
+func (m *planMemo) lookup(key string, bound []Value) planMemoEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range m.entries {
-		if e.key == key {
-			return e.sp
+		if e.key == key || e.reuse.matches(bound) {
+			return e
 		}
 	}
-	return nil
+	return planMemoEntry{}
 }
 
-func (m *planMemo) put(key string, sp *selectPlan) {
+func (m *planMemo) put(key string, sp *selectPlan, captured []PlanNode, reuse *planReuse) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range m.entries {
@@ -129,7 +136,7 @@ func (m *planMemo) put(key string, sp *selectPlan) {
 	if len(m.entries) == planMemoCapacity {
 		m.entries = append(m.entries[:0:0], m.entries[1:]...)
 	}
-	m.entries = append(m.entries, planMemoEntry{key: key, sp: sp})
+	m.entries = append(m.entries, planMemoEntry{key: key, sp: sp, captured: captured, reuse: reuse})
 }
 
 func (m *planMemo) len() int {
@@ -334,19 +341,53 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 			if err != nil {
 				return nil, false, err
 			}
+			// Resolved parameter expressions refer to the frame in which they
+			// were built. Never rebind that frame on a shared prepared plan.
+			cached := func(sp *selectPlan, snapshot []PlanNode) (*Rows, bool, error) {
+				if db.session.capturePlan && snapshot == nil && len(bound) > 0 {
+					// Only needed for a plan published without capture, or a
+					// generic plan whose estimates depend on the binding.
+					err := db.withPlanValues(bound, func() error {
+						q, err := db.planQuery(queryExpr{Select: stmt.Select}, nil, nil, &paramTypes{})
+						if err == nil {
+							snapshot = db.capturePlan(q)
+						}
+						return err
+					})
+					if err != nil {
+						return nil, false, err
+					}
+				}
+				return db.buildScanRows(sp, c.resultTypes, bound, false, snapshot)
+			}
 			if !c.sensitive && !(c.nullRead && hasNullValue(bound)) {
-				return db.buildScanRows(c.sp, c.resultTypes, bound, false)
+				if hasNullValue(bound) {
+					return cached(c.sp, nil)
+				}
+				return cached(c.sp, c.captured)
 			}
 			key := planMemoKey(bound)
 			if c.sensitive {
-				if sp := c.memo.get(key); sp != nil {
-					return db.buildScanRows(sp, c.resultTypes, bound, false)
+				if entry := c.memo.lookup(key, bound); entry.sp != nil {
+					return cached(entry.sp, entry.captured)
 				}
 			}
 			ptypes := &paramTypes{}
 			var plan queryPlan
+			var captured []PlanNode
+			var reuse *planReuse
 			if err := db.withPlanValues(bound, func() (err error) {
+				frame := db.currentPlanFrame()
+				if c.sensitive && len(bound) == 1 && bound[0].kind == ValInt {
+					frame.reuse = &planReuse{}
+				}
 				plan, err = db.planQuery(queryExpr{Select: stmt.Select}, nil, nil, ptypes)
+				if err == nil && db.session.capturePlan {
+					captured = db.capturePlan(plan)
+				}
+				if frame.reuse != nil && frame.reuse.entries != nil {
+					reuse = frame.reuse
+				}
 				return err
 			}); err != nil {
 				return nil, false, err
@@ -356,10 +397,10 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 			}
 			db.prepareSpecialization(plan.sel, c.ptys)
 			if c.sensitive && rsnap == db.committed && !ptypes.uncacheable && db.planCacheable(plan.sel) {
-				c.memo.put(key, plan.sel)
-				return db.buildScanRows(plan.sel, c.resultTypes, bound, false)
+				c.memo.put(key, plan.sel, captured, reuse)
+				return db.buildScanRows(plan.sel, c.resultTypes, bound, false, captured)
 			}
-			return db.buildScanRows(plan.sel, c.resultTypes, bound, true)
+			return db.buildScanRows(plan.sel, c.resultTypes, bound, true, captured)
 		}
 	}
 	// MISS: plan in a probe frame, bind, and plan again with the values when the probe read one
@@ -386,6 +427,17 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 		return nil, false, err
 	}
 	sensitive, nullRead := planning.probeFacts()
+	var reusable, captured []PlanNode
+	if sc != nil && db.session.capturePlan && planning.probing() && !sensitive && !hasNullValue(bound) {
+		// Probe the estimator independently while the expression frame is
+		// live. Its observations must not change the selected plan.
+		saved := *planning.frame
+		candidate := db.capturePlan(queryPlan{sel: probe})
+		if !planning.frame.sensitive {
+			reusable = candidate
+		}
+		*planning.frame = saved
+	}
 	sp, customReusable := probe, false
 	if planning.bind(bound) {
 		cp := &paramTypes{}
@@ -400,23 +452,43 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 	if sp != probe {
 		db.prepareSpecialization(sp, ptys)
 	}
-	// The frame stops answering before a plan is shared.
+	if db.session.capturePlan {
+		captured = reusable
+		if captured == nil {
+			captured = db.capturePlan(queryPlan{sel: sp})
+		}
+	}
 	planning.end()
-	// Fill only from committed state, so a working transaction can consume an entry whose exact
-	// signature matches but can never publish its working revision into the committed cache slot.
-	// Also require a reusable plan and a core identity (a core-less engine never fills).
 	inputs, inputsOK := db.estimatorInputs(probe)
 	if sc != nil && db.core != nil && rsnap == db.committed && !ptypes.uncacheable && db.planCacheable(probe) && inputsOK {
 		memo := &planMemo{}
 		if customReusable {
-			memo.put(planMemoKey(bound), sp)
+			memo.put(planMemoKey(bound), sp, captured, nil)
 		}
 		sc.p.Store(&scanCache{
 			core: db.core, inputs: inputs, sp: probe, ptys: ptys, plabels: plabels,
-			resultTypes: resultTypes, sensitive: sensitive, nullRead: nullRead, memo: memo,
+			captured: reusable, resultTypes: resultTypes, sensitive: sensitive, nullRead: nullRead, memo: memo,
 		})
 	}
-	return db.buildScanRows(sp, resultTypes, bound, true)
+	return db.buildScanRows(sp, resultTypes, bound, true, captured)
+}
+
+// capturePlan renders the selected plan before subquery folding.
+func (db *engine) capturePlan(sp queryPlan) []PlanNode {
+	var e estimatedPlan
+	if sp.with != nil {
+		e = db.estimateWithPlan(sp.with, nil, true)
+	} else {
+		e = db.estimateQueryPlan(sp, nil)
+	}
+	r := explainRender{estimates: e.nodes, plan: make([]PlanNode, 0, len(e.nodes))}
+	if sp.with != nil {
+		r.frameDepth = -1
+	}
+	if db.renderQueryPlan(&r, sp, 0) != nil {
+		return nil
+	}
+	return r.plan
 }
 
 // buildScanRows takes the bound params, optionally folds uncorrelated subqueries to constants (doFold — done on
@@ -425,12 +497,27 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 // doFold is false, sp is a shared cached plan and stays strictly read-only. The direct branch handles
 // full/contiguous-PK scans; generalized bounded streams run through the buffered cursor on first pull.
 // Under full drain the rows + total cost are byte-identical to the eager path.
-func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Value, doFold bool) (*Rows, bool, error) {
+func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Value, doFold bool, captured []PlanNode) (*Rows, bool, error) {
+	if !db.session.capturePlan {
+		captured = nil
+	} else if captured == nil {
+		_ = db.withPlanValues(bound, func() error {
+			captured = db.capturePlan(queryPlan{sel: sp})
+			return nil
+		})
+	}
 	// Fold globally-uncorrelated subqueries to constants (at top level every surviving subquery is
 	// uncorrelated) so the per-row eval re-enters nothing — keeping the cursor self-contained. The
 	// fold's own cost was already charged to the shared lifetime gauge by its sub-executions; it is
 	// added to the cursor's reported cost below (mirroring runQueryExpr's r.cost += …). A cached plan
 	// has no subquery, so the fold is skipped (it would be a no-op anyway) — cost stays identical.
+	var profile *actualCostProfile
+	if doFold && len(captured) > 0 {
+		profile = newActualCostProfile()
+		prev := db.explainActual
+		db.explainActual = profile
+		defer func() { db.explainActual = prev }()
+	}
 	var subqueryCost int64
 	if doFold {
 		if err := db.foldUncorrelatedInSelect(sp, bound, cteCtx{}, &subqueryCost); err != nil {
@@ -516,13 +603,32 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 				cur.trySelection = sp.filter != nil || !projectsOnlyColumns(sp)
 			}
 		}
-		return &Rows{columnNames: sp.columnNames, columnTypes: resultTypes, cursor: specializeScanCursor(cur)}, true, nil
+		rows := &Rows{plan: captured, columnNames: sp.columnNames, columnTypes: resultTypes}
+		if len(captured) > 0 {
+			rows.direct = cur
+			cur.profile = &pipelineCosts{scanCost: meter.Accrued - subqueryCost}
+			if profile != nil {
+				for _, cost := range profile.folded[actualCostKey{frame: 1, node: "Filter"}] {
+					cur.profile.filterCost += cost
+				}
+			}
+		}
+		rows.cursor = specializeScanCursor(cur)
+		return rows, true, nil
 	}
 
 	// Blocking (buffered) shape: buffers its input but yields the output one row at a time via
 	// bufferedScanCursor — bounding peak output memory and letting a caller's early exit skip the
 	// projection of rows it never pulls (the top-N-over-the-buffer win, streaming.md §4).
 	snap := db.snapshotEngine()
+	if profile == nil && len(captured) > 0 {
+		profile = newActualCostProfile()
+	}
+	profile.beginFrame()
+	snap.explainActual = profile
+	if profile != nil {
+		profile.cursorBase = subqueryCost
+	}
 	meter := snap.session.newMeter()
 	meter.Accrued = subqueryCost // the folded constant cost (lifetime already charged)
 	c := &bufferedScanCursor{
@@ -532,7 +638,7 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 		rng:    snap.session.statementRng(),
 		meter:  meter,
 	}
-	return &Rows{columnNames: sp.columnNames, columnTypes: resultTypes, cursor: c}, true, nil
+	return &Rows{profile: profile, plan: captured, columnNames: sp.columnNames, columnTypes: resultTypes, cursor: c}, true, nil
 }
 
 // streamingCursor is the lazy pull pipeline behind a streaming Rows cursor (spec/design/streaming.md
@@ -544,7 +650,7 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 // path — so a fully-drained streaming query observes the same rows + total cost (streaming.md §6),
 // while a caller that stops early reads (and charges) less.
 type streamingCursor struct {
-	profile  *pipelineCosts // ANALYZE only
+	profile  *pipelineCosts // optional scan and filter counters
 	eng      *engine
 	plan     *selectPlan
 	env      *evalEnv
@@ -616,6 +722,12 @@ func (c *streamingCursor) nextProjected(dst []Value) ([]Value, bool, error) {
 			if c.trySelection && c.input != nil {
 				c.trySelection = false
 				c.typed, c.selection = bindStreamingScan(c.plan, c.scan.store, c.env, c.offset)
+				if c.typed != nil {
+					c.typed.profile = c.profile
+				}
+				if c.selection != nil {
+					c.selection.profile = c.profile
+				}
 			}
 			if c.typed != nil {
 				if output, handled, err := c.typed.next(c.scan.cur, &c.passed, c.meter); handled {
@@ -844,7 +956,11 @@ func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
 	}
 	switch c.em.mode {
 	case emitPipeline:
-		return c.em.pipeline.next()
+		row, ok, err := c.em.pipeline.next()
+		if !ok && err == nil {
+			c.em.pipeline.record(c.eng.explainActual)
+		}
+		return row, ok, err
 	case emitTyped:
 		if c.idx >= c.em.end {
 			c.em.typed.release(c.meter)
@@ -1062,7 +1178,10 @@ func (db *engine) tryDeferredQuery(stmt statement, params []Value, sc *stmtCache
 		}
 	}
 	c.eng = db.snapshotEngine()
-	return &Rows{columnNames: names, columnTypes: types, cursor: c}, true, nil
+	if db.session.capturePlan {
+		c.eng.explainActual = newActualCostProfile()
+	}
+	return &Rows{profile: c.eng.explainActual, columnNames: names, columnTypes: types, cursor: c}, true, nil
 }
 
 // deferredColumnMeta resolves the output column names + type names of a top-level set operation /
@@ -1113,6 +1232,7 @@ type deferredQuery struct {
 // wrapped in an eager outcome. Under full drain the rows + total cost are byte-identical to the eager
 // path (it drives the SAME runSetOp / runWith, §6).
 type deferredCursor struct {
+	plan   []PlanNode
 	cached *cachedWith
 	fill   *stmtCache
 	core   *sharedCore
@@ -1136,13 +1256,20 @@ func (c *deferredCursor) nextRow() ([]Value, bool, error) {
 	if !c.ran {
 		var r selectResult
 		var err error
+		var capture *[]PlanNode
+		if c.eng.session.capturePlan {
+			capture = &c.plan
+		}
 		if c.query.setop != nil {
-			r, err = c.eng.runSetOp(c.query.setop, c.params)
+			r, err = c.eng.runQueryExpr(queryExpr{SetOp: c.query.setop}, c.params, capture)
 		} else {
 			if c.cached != nil {
+				if capture != nil {
+					*capture = c.eng.capturePlan(queryPlan{with: &c.cached.withPlan})
+				}
 				r, err = c.eng.execWithPlan(&c.cached.withPlan, nil, nil, cteCtx{})
 			} else {
-				r, err = c.eng.runWithDeferred(c.query.with, c.params, c.fill, c.core)
+				r, err = c.eng.runWithDeferred(c.query.with, c.params, c.fill, c.core, capture)
 			}
 		}
 		if err != nil {
@@ -1363,12 +1490,21 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		}
 		// Use the same pull position as a direct cursor. Each interval
 		// has its own bitmap, while OFFSET counts across intervals.
-		// ANALYZE keeps visitRow's per-operator attribution. A whole-key
+		// A whole-key
 		// point has at most one row, so use visitRow without building a
 		// batch for each seek (particularly in correlated subqueries).
-		if db.explainActual == nil && !b.isPoint() {
+		if !b.isPoint() {
 			if typed, selection := bindStreamingScan(plan, store, env, offset); typed != nil || selection != nil {
 				scan := store.storeScan(b, reverse)
+				if db.explainActual != nil {
+					prof := &pipelineCosts{}
+					if typed != nil {
+						typed.profile = prof
+					} else {
+						selection.profile = prof
+					}
+					defer func() { filterWork += prof.filterCost; outputWork += prof.outputCost }()
+				}
 				var input storedRow
 				for {
 					if typed != nil {
@@ -1853,7 +1989,7 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 	if plan.phys.relBounds[0] != nil && plan.phys.relBounds[0].pk != nil {
 		b, empty = db.buildKeyBound(plan.phys.relBounds[0].pk, params, env.outer, nil)
 	}
-	input := sortInput{store: store, plan: plan, env: env, meter: meter}
+	input := sortInput{orderPrice: orderUnits(plan) * costs.OrderWork, store: store, plan: plan, env: env, meter: meter}
 	collated := false
 	for _, k := range plan.order {
 		if k.collation != nil {
@@ -1958,13 +2094,14 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 		}
 	}
 	blockingWork := meter.Accrued - profileStart
-	scanWork := blockingWork - input.filterWork
+	filterEnd := blockingWork - total*input.orderPrice
+	scanWork := filterEnd - input.filterWork
 	scanNode := selectActualRelNode(plan.rels[0])
 	if selectActualRootNode(plan) != scanNode {
 		db.explainActual.record(scanNode, scanWork)
 	}
 	if plan.filter != nil && selectActualRootNode(plan) != "Filter" {
-		db.explainActual.recordParent("Filter", blockingWork)
+		db.explainActual.recordParent("Filter", filterEnd)
 	}
 	if selectActualRootNode(plan) != "Sort" {
 		db.explainActual.recordParent("Sort", blockingWork)

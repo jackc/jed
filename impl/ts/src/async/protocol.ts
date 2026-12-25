@@ -1,4 +1,5 @@
 // Worker transport v2. This is a host contract, separate from SQL cost and file bytes.
+import type { ExecutionStats } from "../api.ts";
 import type { WireError } from "./errors.ts";
 import type { PackedRows } from "./packed.ts";
 
@@ -57,6 +58,7 @@ export type RuntimeReply =
   | { version: typeof RUNTIME_VERSION; id: number; ok: false; error: WireError };
 
 export type QueryReply = {
+  plan?: ExecutionStats["plan"];
   cursor: number;
   columnNames: string[];
   columnTypes: string[];
@@ -64,7 +66,13 @@ export type QueryReply = {
   cost: bigint;
 };
 
-export type FetchReply = { rows: PackedRows; done: boolean; cost: bigint };
+export type FetchReply = {
+  actualCosts?: bigint[];
+  plan?: ExecutionStats["plan"];
+  rows: PackedRows;
+  done: boolean;
+  cost: bigint;
+};
 
 export interface RuntimeTransport {
   postMessage(request: RuntimeRequest): void;

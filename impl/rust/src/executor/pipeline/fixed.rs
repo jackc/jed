@@ -266,7 +266,21 @@ pub(super) struct Total {
     pub charge: i64,
 }
 
+// Decimal storage and work depend on groups of four digits. Avoid a
+// full integer logarithm for the common small coefficients.
+#[inline]
+fn coefficient_groups(x: i128) -> u32 {
+    match x.unsigned_abs() {
+        0 => 0,
+        1..=9_999 => 1,
+        10_000..=99_999_999 => 2,
+        100_000_000..=999_999_999_999 => 3,
+        _ => digits(x).div_ceil(4),
+    }
+}
+
 impl Total {
+    #[inline]
     pub fn add(&mut self, x: i128, slot: Slot) -> std::result::Result<(), ()> {
         self.before = self.groups;
         let old = if self.count == 0 {
@@ -274,10 +288,10 @@ impl Total {
         } else {
             self.groups
         };
-        self.charge = i64::from(old.max(work(digits(x))) - 1) * COSTS.decimal_work;
+        self.charge = i64::from(old.max(coefficient_groups(x).max(1)) - 1) * COSTS.decimal_work;
         self.sum = self.sum.checked_add(x).ok_or(())?;
         self.count += 1;
-        self.groups = digits(self.sum).div_ceil(4);
+        self.groups = coefficient_groups(self.sum);
         Ok(())
     }
 

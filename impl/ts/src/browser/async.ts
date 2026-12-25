@@ -214,3 +214,6 @@ export function deserializeDatabase(
 ): Promise<AsyncDatabase> {
   return connect("deserialize", { ...options, image });
 }
+
+export type { ExecutionStats } from "../api.ts";
+export type { PlanNode } from "../executor.ts";

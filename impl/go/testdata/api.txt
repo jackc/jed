@@ -298,6 +298,10 @@ field EngineKernelInfo.Volatility Volatility
 field EngineKernelSlot.Classes []string
 field EngineKernelSlot.Polymorphic string
 field EngineKernelSlot.Types []string
+field ExecutionStats.ActualCost int64
+field ExecutionStats.ActualRows int64
+field ExecutionStats.Complete bool
+field ExecutionStats.Plan []PlanNode
 field HostColumn.Name string
 field HostColumn.Type string
 field HostGinOpclass.ComponentID string
@@ -398,6 +402,12 @@ field OpenOptions.SkipFsync bool
 field OpenOptions.Synchronous Synchronous
 field OpenOptions.WorkMem int
 field OpenOptions.YieldGrace *time.Duration
+field PlanNode.ActualCost int64
+field PlanNode.Depth int
+field PlanNode.Detail string
+field PlanNode.EstimatedCost int64
+field PlanNode.EstimatedRows int64
+field PlanNode.Node string
 field RangeVal.Empty bool
 field RangeVal.Lower *Value
 field RangeVal.LowerInc bool
@@ -410,6 +420,7 @@ field SessionOptions.AllowDDL *bool
 field SessionOptions.AllowHostKernels *bool
 field SessionOptions.AllowTempDDL *bool
 field SessionOptions.Bindings []SessionBinding
+field SessionOptions.CapturePlan bool
 field SessionOptions.DefaultPrivileges *PrivilegeSet
 field SessionOptions.LifetimeMaxCost int64
 field SessionOptions.LockTimeout time.Duration
@@ -704,6 +715,7 @@ method (*Rows) Next() bool
 method (*Rows) Row() []Value
 method (*Rows) RowsAffected() (int64, bool)
 method (*Rows) Scan(...any) error
+method (*Rows) Stats() ExecutionStats
 method (*Rows) Text(int) (string, error)
 method (*Rows) Value(int) Value
 method (*Rows) Values() ([]any, error)
@@ -842,6 +854,7 @@ type EngineKernelInfo struct
 type EngineKernelSlot struct
 type Environment struct
 type EnvironmentBuilder struct
+type ExecutionStats struct
 type GinSearchMode int
 type HostAggregate struct
 type HostAggregateFinal func(*HostContext, Value) (Value, error)
@@ -925,6 +938,7 @@ type MemoryOptions struct
 type Null[T any] struct
 type OpenOptions struct
 type Ownership uint8
+type PlanNode struct
 type PreparedStatement struct
 type Privilege int
 type PrivilegeSet uint8

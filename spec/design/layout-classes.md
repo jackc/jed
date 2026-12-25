@@ -405,7 +405,7 @@ rules:
 | Core | Route | Standing rule it meets |
 |---|---|---|
 | Rust | loops written so the compiler vectorizes them | none; safe code, no dependency; results depend on the compiler |
-| Rust | `core::arch` intrinsics | the core has no `unsafe` today; CLAUDE.md §13 requires a justification |
+| Rust | `core::arch` intrinsics | checked CPU dispatch, with a safety justification under CLAUDE.md §13 |
 | Rust | a SIMD crate | a new dependency; CLAUDE.md §14 clause 2, with confirmation |
 | Go | portable standard library `simd` package (below) | pure Go, no dependency |
 | Go | hand-written assembly | not cgo, but outside "pure Go" in spirit; needs a decision |
@@ -413,6 +413,22 @@ rules:
 
 Because results, cost and errors are fixed by §7.3, cores may differ here freely, and a core with
 no SIMD is fully conforming.
+
+**Rust integer selection.** For the [bounded integer windows](packed-leaf.md)
+the Rust core may use AVX2 on x86-64 to build comparison and NULL masks.
+The low bit corresponds to the first row. Intersect with the active rows
+before exposing either truth set, including on the last partial word.
+UNKNOWN belongs to neither set for an ordinary comparison. IS NULL and
+IS NOT NULL classify every active position. CPU features affect only how
+the masks are computed. The expression tree owns short-circuiting, charges,
+checkpoint placement and row order on every CPU.
+
+The portable build retains scalar evaluation. The only unsafe operation
+needed here is calling the target-feature function after the standard
+library's runtime AVX2 check. Use initialized, bounds-checked arrays for
+all lanes, including padding. No raw pointers, alignment assumptions or
+reads beyond a borrowed region are needed. Test both routes against the
+same scalar predicates and active masks (§7.7).
 
 **Go numeric kernels.** Go 1.28's `simd` package selects the vector width and
 provides software emulation when hardware instructions are unavailable. The same
@@ -2007,8 +2023,9 @@ Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
    - use the latitude the `float-sum-order` ledger entry already withholds, and let cores differ
      in the low bits. Gives up the cross-core identity that holds in practice today.
 4. **SIMD routes per core — partly open** (§7.6). Go uses the standard library's
-   portable SIMD package by default. Rust's
-   `unsafe` and dependency questions remain open (CLAUDE.md §13, §14).
+   portable SIMD package by default. Rust uses runtime AVX2 dispatch for
+   integer selection with a portable fallback and no extra dependency.
+   Other kernels still require their own safety and performance review.
 5. **Which classes a host may claim first — decided.** `varbytes`, `bytes(n)`, `int*`, `bool`.
    `float*`, `decimal` and `interval` follow when a host type needs one. *Revised 2026-12-11 (C1,
    [builtin-registration.md §7](builtin-registration.md) step 6c item 6, sub-step 6d; built in every

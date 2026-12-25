@@ -72,7 +72,7 @@ groups=1 aggs=2; having=((#2 - 1) > 2)
 Scan ledger
 Full scan; touched=2
 
-# cost: 28
+# cost: 88
 query IT nosort
 SELECT grp, sum(amount)::text FROM ledger GROUP BY grp HAVING sum(amount) - 1 > 2 ORDER BY grp
 ----

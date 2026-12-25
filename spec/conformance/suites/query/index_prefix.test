@@ -41,7 +41,7 @@ ANALYZE t
 # the equality prefix (a=1, b=2) seeks the exact key range — index node(1) + 2 point lookups(2)
 # + 2 rows + 2×3 filter evals + 2 produced + 2 index_fetch (64) = 77. (A single-column bound on a=1 alone would scan
 # 4 entries; the prefix scans exactly 2.)
-# cost: 77
+# cost: 93
 query I nosort
 SELECT id FROM t WHERE a = 1 AND b = 2 ORDER BY id
 ----
@@ -50,7 +50,7 @@ SELECT id FROM t WHERE a = 1 AND b = 2 ORDER BY id
 
 # equality prefix (a=1) + a trailing range (b > 1): index(1) + 3 lookups(3) + 3 rows
 # + 3×3 evals + 3 produced + 3 index_fetch (96) = 115
-# cost: 115
+# cost: 139
 query I nosort
 SELECT id FROM t WHERE a = 1 AND b > 1 ORDER BY id
 ----
@@ -60,7 +60,7 @@ SELECT id FROM t WHERE a = 1 AND b > 1 ORDER BY id
 
 # equality prefix + a two-sided trailing range b in [2, 3): index(1) + 2(2) + 2 rows
 # + 2×5 evals (=, >=, <, AND, AND) + 2 produced + 2 index_fetch (64) = 81
-# cost: 81
+# cost: 97
 query I nosort
 SELECT id FROM t WHERE a = 1 AND b >= 2 AND b < 3 ORDER BY id
 ----
@@ -68,7 +68,7 @@ SELECT id FROM t WHERE a = 1 AND b >= 2 AND b < 3 ORDER BY id
 7
 
 # a leading-equality-only bound (a = 2), b unbounded: index(1) + 3(3) + 3 rows + 3 evals + 3 + 3 index_fetch (96) = 109
-# cost: 109
+# cost: 133
 query I nosort
 SELECT id FROM t WHERE a = 2 ORDER BY id
 ----
@@ -84,7 +84,7 @@ SELECT id FROM t WHERE a = 1 AND b = 2 AND b = 3
 
 # a leading-equality-only bound admits every trailing value, NULL included (b is unbounded):
 # index(1) + 4(4) + 4 rows + 4 evals + 4 produced + 4 index_fetch (128) = 145
-# cost: 145
+# cost: 177
 query I nosort
 SELECT id FROM t WHERE a = 1 ORDER BY id
 ----
@@ -100,7 +100,7 @@ UPDATE t SET b = NULL WHERE id = 3
 
 # a trailing RANGE excludes the NULL (id 3's b is now NULL): a=1 AND b>1 admits only b=2
 # (ids 2, 7) — index(1) + 2(2) + 2 rows + 2×3 evals + 2 produced + 2 index_fetch (64) = 77
-# cost: 77
+# cost: 93
 query I nosort
 SELECT id FROM t WHERE a = 1 AND b > 1 ORDER BY id
 ----
@@ -108,7 +108,7 @@ SELECT id FROM t WHERE a = 1 AND b > 1 ORDER BY id
 7
 
 # but a leading-equality-only bound still admits the NULL-b row (b unbounded): ids 1,2,3,7
-# cost: 145
+# cost: 177
 query I nosort
 SELECT id FROM t WHERE a = 1 ORDER BY id
 ----
@@ -140,7 +140,7 @@ ANALYZE u
 # is usable even though `name` is variable-width; then the fixed-width range v > 15 tightens it.
 # (Cost includes the text `=`'s varlen_compare over the 5-code-point 'alice': index(1)+2(2)+2 rows
 # + 2×[=(1)+varlen(4)+>(1)+AND(1)] + 2 produced + 2 index_fetch (64) = 85.)
-# cost: 85
+# cost: 101
 query I nosort
 SELECT id FROM u WHERE name = 'alice' AND v > 15 ORDER BY id
 ----
@@ -149,7 +149,7 @@ SELECT id FROM u WHERE name = 'alice' AND v > 15 ORDER BY id
 
 # a single text-equality prefix (name = 'bob', 3 code points): index(1)+2(2)+2 rows
 # + 2×[=(1)+varlen(2)] + 2 produced + 2 index_fetch (64) = 77
-# cost: 77
+# cost: 93
 query I nosort
 SELECT id FROM u WHERE name = 'bob' ORDER BY id
 ----
@@ -157,7 +157,7 @@ SELECT id FROM u WHERE name = 'bob' ORDER BY id
 5
 
 # text prefix + a two-sided fixed-width range v in [20, 40]
-# cost: 89
+# cost: 105
 query I nosort
 SELECT id FROM u WHERE name = 'alice' AND v >= 20 AND v <= 40 ORDER BY id
 ----
@@ -166,7 +166,7 @@ SELECT id FROM u WHERE name = 'alice' AND v >= 20 AND v <= 40 ORDER BY id
 
 # a bare RANGE on the variable-width LEADING column is eligible: the range column's text slot is
 # skipped by its terminator (indexes.md §5.1), so this range-scans the index
-# cost: 117
+# cost: 141
 query I nosort
 SELECT id FROM u WHERE name > 'alice' ORDER BY id
 ----

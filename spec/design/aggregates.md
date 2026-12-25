@@ -593,6 +593,21 @@ lands once and the node is then a leaf, so `GROUP BY (SELECT 1)` is a constant k
 per-row work. A correlated one re-executes per row. The bucketing / finalize stay unmetered. Deterministic and identical across cores. New capability
 `query.group_by_expr`.
 
+**Substring keys in typed groups.** A typed fold may bind positional
+`substr` / `substring` on a text column with a literal integer start and
+an optional nonnegative literal integer count. Intersect the window with
+the input in Unicode code points per [string-functions.md §3](string-functions.md).
+A result can borrow the corresponding UTF-8 span through the current probe.
+Keep independent views for repeated uses of one input, including the
+unsliced column. A present empty span and NULL form different groups.
+A new group owns its representative before the source can advance.
+
+Charge one `operator_eval` per such key per surviving row, including NULL
+inputs, and the normal hash work on the **result** bytes. Retained key
+payload, group admission, spill and bounded cost checkpoints follow
+the other typed keys. Dynamic bounds and potentially failing counts
+keep ordinary expression semantics, including strict NULL propagation.
+
 ## 16. Functional-dependency grouping
 
 The grouping-error rule (§6/§10) requires every non-aggregated select-list / `HAVING` / `ORDER BY`

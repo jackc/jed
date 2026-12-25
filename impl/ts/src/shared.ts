@@ -60,6 +60,7 @@ import {
   type Outcome,
   type InsertCacheHolder,
   type ScanCacheHolder,
+  type BuiltRows,
   type SessionOptions,
   type TxStatus,
   type FileCoordinatorHost,
@@ -90,7 +91,6 @@ import { capOf } from "./cap.ts";
 import type { SpillSink } from "./spill.ts";
 import { Environment } from "./environment.ts";
 import type { Row } from "./storage.ts";
-import type { Cursor } from "./cursor.ts";
 import { throwIfAborted } from "./cancel.ts";
 import {
   type IntegrityCheckOptions,
@@ -3671,7 +3671,7 @@ export class Session {
       !this.engine.stmtIsWriteWithViews(stmt);
     // pin registers the cursor's snapshot version in the watermark (streaming.md §5); the deregister
     // runs on cursor close (JS has no destructor), advancing oldestLiveTxid.
-    const pin = (built: { columnNames: string[]; columnTypes: string[]; cursor: Cursor }): Rows => {
+    const pin = (built: BuiltRows): Rows => {
       const version = this.baseVersion;
       const gen = this.core.roleGen;
       this.core.register(version);
@@ -3681,7 +3681,14 @@ export class Session {
       // tree lazily, so a temp commit must not reclaim a page it may still read (temp-tables.md §6). The
       // counter is on the session's engine (single-threaded), like the write path it gates.
       this.engine.openStreams++;
-      const rows = new Rows(built.columnNames, built.columnTypes, built.cursor, null);
+      const rows = new Rows(
+        built.columnNames,
+        built.columnTypes,
+        built.cursor,
+        null,
+        built.plan,
+        built.finishPlan,
+      );
       rows.attachPin(() => {
         this.engine.openStreams--;
         this.core.deregister(version, gen);

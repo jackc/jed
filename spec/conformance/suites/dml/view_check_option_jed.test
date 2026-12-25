@@ -95,8 +95,8 @@ CREATE VIEW mv AS SELECT id, x FROM m WHERE y > 0 AND x < 100
 statement ok
 CREATE VIEW mc AS SELECT id, x FROM m WHERE y > 0 AND x < 100 WITH CHECK OPTION
 
-# A literal INSERT evaluates nothing, so through a view without a check option it costs 0.
-# cost: 0
+# A literal INSERT evaluates nothing, so through a view without a check option it pays only row_write.
+# cost: 16
 statement ok
 INSERT INTO mv VALUES (3, 30)
 
@@ -108,17 +108,17 @@ statement ok
 CREATE VIEW mcy AS SELECT id, x, y FROM m WHERE y > 0 AND x < 100 WITH CHECK OPTION
 
 # Each row: the AND + `>` + `<` = 3, so two rows cost 6.
-# cost: 6
+# cost: 38
 statement ok
 INSERT INTO mcy VALUES (4, 40, 1), (5, 50, 1)
 
 # The UPDATE is the base statement — 1 page + 1 row + the 5-node WHERE + the assignment's `+` = 8 —
 # plus the check on the new row (3) = 11.
-# cost: 11
+# cost: 27
 statement ok
 UPDATE mcy SET x = x + 1 WHERE id = 4
 
-# cost: 8
+# cost: 24
 statement ok
 UPDATE mv SET x = x + 1 WHERE id = 4
 
@@ -132,7 +132,7 @@ EXPLAIN UPDATE mcy SET x = x + 1 WHERE id = 4
 Update m
 sets=1
 1
-7
+23
 1
 Filter
 conjuncts=3
@@ -153,7 +153,7 @@ EXPLAIN UPDATE mv SET x = x + 1 WHERE id = 4
 Update m
 sets=1
 1
-7
+23
 1
 Filter
 conjuncts=3

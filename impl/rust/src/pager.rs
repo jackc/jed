@@ -451,6 +451,18 @@ impl Pager {
         )
     }
 
+    pub(crate) fn coalesce_reads(&self) -> bool {
+        self.store.coalesce_reads()
+    }
+
+    pub(crate) fn read_run(&mut self, first: u32, count: usize, buf: &mut Vec<u8>) -> Result<()> {
+        self.store.read_into(
+            first as u64 * self.page_size as u64,
+            count * self.page_size as usize,
+            buf,
+        )
+    }
+
     pub(crate) fn read_block_into(&mut self, index: u32, buf: &mut Vec<u8>) -> Result<()> {
         self.store.read_into(
             index as u64 * self.page_size as u64,

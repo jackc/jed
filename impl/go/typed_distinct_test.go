@@ -161,6 +161,7 @@ func TestLeafTypedDistinctKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 			if s := distinctRowKey(key); !seen[s] {
+				ref.Charge(costs.StateEntry)
 				seen[s] = true
 				want[k][i/64] |= bit
 			}

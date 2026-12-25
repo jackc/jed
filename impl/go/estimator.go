@@ -856,11 +856,18 @@ func estimatorConjunctionContradictory(conjuncts []*rExpr) bool {
 }
 
 func normalizedRangeOperand(expr *rExpr) (*rExpr, bool, bool) {
-	comparison, ok := estimatorComparisonParts(expr)
-	if !ok || comparison.op == opEq {
+	if expr == nil || expr.kind != reCompare || (expr.op != opGt && expr.op != opGe && expr.op != opLt && expr.op != opLe) {
 		return nil, false, false
 	}
-	return comparison.operand, comparison.op == opGt || comparison.op == opGe, true
+	// Pair by structure alone. An endpoint like $1 + 15 need not be a literal.
+	left, right := rexprIsConstant(expr.lhs), rexprIsConstant(expr.rhs)
+	if left == right {
+		return nil, false, false
+	}
+	if left {
+		return expr.rhs, expr.op == opLt || expr.op == opLe, true
+	}
+	return expr.lhs, expr.op == opGt || expr.op == opGe, true
 }
 
 func pairedRangeConjunction(lhs, rhs *rExpr) bool {
@@ -2359,13 +2366,20 @@ func (db *engine) estimateSelectedScan(rel scopeRel, bound *scanBound, residual 
 	if store != nil {
 		logicalRows, _ = store.Count()
 	}
+	rows := candidateEstimate.units[estimatorUnitStorageRowRead]
+	if bound != nil && bound.index != nil && bound.index.countOnly {
+		candidateEstimate.units[estimatorUnitStorageRowRead] = satEstimateAdd(rows, 31) / 32
+	}
 	return planEstimate{
-		rows: candidateEstimate.units[estimatorUnitStorageRowRead], logicalRows: logicalRows,
+		rows: rows, logicalRows: logicalRows,
 		units: candidateEstimate.units,
 	}
 }
 
 func (db *engine) planRelScope(rel planRel) (scopeRel, bool) {
+	if rel.derived != nil || rel.cte != nil || rel.srf != nil {
+		return scopeRel{}, false
+	}
 	table, ok := db.lkpTableScoped(rel.db, rel.tableName)
 	if !ok {
 		return scopeRel{}, false
@@ -2543,26 +2557,186 @@ func (db *engine) independentGroupKeys(sp *selectPlan) []int {
 	return keys
 }
 
-func (db *engine) estimateSimpleDistinctRows(sp *selectPlan, globals []int, inputRows int64) (int64, bool) {
-	if len(globals) == 0 {
-		return 0, false
+// Only a base input slot has catalog facts. Expression slots follow the input.
+func (db *engine) estimateBaseColumn(sp *selectPlan, global int) (scopeRel, int, bool) {
+	for _, r := range sp.rels {
+		if global >= r.offset && global < r.offset+r.colCount {
+			rel, ok := db.planRelScope(r)
+			return rel, global - r.offset, ok
+		}
+	}
+	return scopeRel{}, 0, false
+}
+
+func estimateGroupExprSlot(sp *selectPlan, key int) int {
+	if n := len(sp.rels); n > 0 {
+		last := sp.rels[n-1]
+		key -= last.offset + last.colCount
+	}
+	if key < 0 || key >= len(sp.groupExprs) {
+		return -1
+	}
+	return key
+}
+
+// Preserve known buckets even when a sibling key has no statistics.
+func (db *engine) estimateBuckets(sp *selectPlan, keys []int, input int64, skipNull int) int64 {
+	if len(keys) == 0 {
+		return 1
+	}
+	if len(sp.rels) == 1 {
+		if rel, ok := db.planRelScope(sp.rels[0]); ok {
+			pk := rel.table.PKIndices()
+			if len(pk) > 0 && !slices.ContainsFunc(pk, func(i int) bool { return !slices.Contains(keys, i+rel.offset) }) {
+				return input
+			}
+		}
 	}
 	groups := int64(1)
-	for _, global := range globals {
-		_, statistics, ok := db.estimateColumnStatistics(sp, global)
-		if !ok || statistics.ndv == nil {
-			return 0, false
+	unknown := defaultDistinctValues
+	for i, k := range keys {
+		if slices.Contains(keys[:i], k) {
+			continue
 		}
-		buckets := *statistics.ndv
-		if statistics.nullRows > 0 {
-			buckets++
+		buckets := int64(-1)
+		if rel, col, ok := db.estimateBaseColumn(sp, k); ok {
+			if st := db.currentColumnStatistics(rel, col); st != nil && st.ndv != nil {
+				buckets = *st.ndv
+				if k != skipNull && st.nullRows > 0 {
+					buckets = satEstimateAdd(buckets, 1)
+				}
+			} else if rel.table.Columns[col].Type.IsBool() {
+				buckets = 2
+				if k != skipNull {
+					buckets++
+				}
+			}
+		}
+		if j := estimateGroupExprSlot(sp, k); j >= 0 {
+			if e := sp.groupExprs[j]; e.kind == reArith && e.op == opMod && e.result.IsInteger() {
+				if d := estimatorValue(e.rhs); d != nil && d.kind == reConstInt && d.cInt > 0 && d.cInt <= defaultDistinctValues/2 {
+					buckets = 2 * d.cInt
+				}
+			}
+		}
+		if buckets < 0 {
+			buckets = unknown
+			unknown = additionalKeyBuckets
 		}
 		groups = satEstimateMul(groups, buckets)
 	}
-	if groups > inputRows {
-		groups = inputRows
+	return min(groups, input)
+}
+
+// Estimate total work after applying the per-value curve (estimator.md §11.1).
+func (db *engine) estimatePayload(sp *selectPlan, key int, rows int64, unit int) int64 {
+	if j := estimateGroupExprSlot(sp, key); j >= 0 && unit == estimatorUnitHashKey {
+		ty, ok := resolvedToKeyType(sp.groupExprTypes[j])
+		if !ok || !(ty.IsTextLike() || ty.IsBytea() || ty.IsDecimal()) {
+			return 0
+		}
+		w := defaultPayloadBytes
+		if e := sp.groupExprs[j]; e.kind == reScalarFunc && e.sfunc == sfSubstr && len(e.sargs) == 3 {
+			if n := estimatorValue(e.sargs[2]); n != nil && n.kind == reConstInt && n.cInt >= 0 {
+				w = min(w, n.cInt)
+			}
+		}
+		return satEstimateMul(rows, hashWork(w))
 	}
-	return groups, true
+	rel, col, ok := db.estimateBaseColumn(sp, key)
+	if !ok || rows == 0 {
+		return 0
+	}
+	ty := rel.table.Columns[col].Type
+	if !ty.IsTextLike() && (unit == estimatorUnitValueBlock || !(ty.IsBytea() || ty.IsDecimal())) {
+		return 0
+	}
+	width := defaultPayloadBytes
+	st := db.currentColumnStatistics(rel, col)
+	if st != nil {
+		rows = ceilEstimateMulDiv(st.nonnullRows, rows, st.rows)
+		if st.averageWidth != nil && !ty.IsDecimal() {
+			width = *st.averageWidth
+		}
+	} else if !ty.IsDecimal() && rel.db == nil {
+		if table := db.lkpStoreScoped(rel.db, rel.table.Name); table != nil {
+			if n, known := table.Count(); known && n >= defaultDistinctValues {
+				density := satEstimateMul(int64(table.NodeCount()), int64(db.pageSize)) / n / int64(len(rel.table.Columns))
+				if density >= wideColumnBytes {
+					width = density
+				}
+			}
+		}
+	}
+	switch unit {
+	case estimatorUnitHashKey:
+		width = hashWork(width)
+	case estimatorUnitValueBlock:
+		width /= 8
+	}
+	return satEstimateMul(width, rows)
+}
+
+func (db *engine) estimateElements(sp *selectPlan, arg *rExpr) int64 {
+	if n, ok := estimatorKnownArrayLen(arg); ok {
+		return n
+	}
+	if arg.kind != reColumn {
+		return defaultArrayElements
+	}
+	if rel, col, ok := db.estimateBaseColumn(sp, arg.index); ok {
+		if fact := db.columnStatisticsScoped(rel.db, rel.table.Name, col); fact != nil && fact.Terms != nil && fact.AnalyzedRows > fact.NullCount {
+			return ceilEstimateMulDiv(1, fact.Terms.Occurrences, fact.AnalyzedRows-fact.NullCount)
+		}
+	}
+	return defaultStoredElements
+}
+
+func (db *engine) estimateTraversal(sp *selectPlan, e *rExpr, rows int64) int64 {
+	if e == nil || rows == 0 {
+		return 0
+	}
+	if e.kind == reScalarFunc && e.sfunc == sfLength {
+		a := e.sargs[0]
+		if a.kind == reColumn {
+			return db.estimatePayload(sp, a.index, rows, estimatorUnitValueBlock)
+		}
+		if v := estimatorValue(a); v != nil && (v.kind == reConstText || v.kind == reConstBpchar) {
+			return satEstimateMul(int64(len(v.cText)/8), rows)
+		}
+	}
+	if e.kind == reArrayFunc && (e.afunc == afContains || e.afunc == afContainedBy || e.afunc == afOverlaps) {
+		if estimatorIsNull(e.sargs[0]) || estimatorIsNull(e.sargs[1]) {
+			return 0
+		}
+		a, b := db.estimateElements(sp, e.sargs[0]), db.estimateElements(sp, e.sargs[1])
+		return satEstimateMul(rows, satEstimateAdd(satEstimateMul(4, satEstimateAdd(a, b)), satEstimateMul(a, b)))
+	}
+	if e.kind == reAnd || e.kind == reOr {
+		var parts []*rExpr
+		flattenEstimatorBoolean(e, e.kind, &parts)
+		var n int64
+		first := 0
+		for i, p := range parts {
+			work := db.estimateTraversal(sp, p, rows)
+			if work == 0 {
+				continue
+			}
+			if e.kind == reAnd && i > first {
+				for _, prev := range parts[first:i] {
+					rows = estimateSelectivity(predicateSelectivity(prev), rows)
+				}
+				first = i
+				work = db.estimateTraversal(sp, p, rows)
+			}
+			n = satEstimateAdd(n, work)
+		}
+		return n
+	}
+	if e.kind == reCompare {
+		return satEstimateAdd(db.estimateTraversal(sp, e.lhs, rows), db.estimateTraversal(sp, e.rhs, rows))
+	}
+	return 0
 }
 
 func (db *engine) estimateHashWidth(sp *selectPlan, global int, ty dataType) int64 {
@@ -2787,6 +2961,8 @@ func (db *engine) estimateRelationProduced(sp *selectPlan, index int, ctx *estim
 		rows := defaultSRFRows
 		if rel.srf.kind == srfScalar {
 			rows = 1
+		} else if rel.srf.kind == srfUnnest || rel.srf.kind == srfUnnestRecord {
+			rows = db.estimateElements(sp, rel.srf.args[0])
 		} else if rel.srf.kind == srfGenerateSeries {
 			rows = estimateGenerateSeriesRows(rel.srf)
 		} else if rel.srf.kind >= srfJedTables {
@@ -3178,8 +3354,8 @@ func (db *engine) estimateDistinctOnRows(sp *selectPlan, input int64) int64 {
 			}
 			globals = append(globals, k.idx)
 		}
-		if estimated, ok := db.estimateSimpleDistinctRows(sp, globals, input); ok {
-			rows = estimated
+		if len(globals) > 0 {
+			rows = db.estimateBuckets(sp, globals, input, -1)
 		}
 	}
 	return rows
@@ -3250,6 +3426,12 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		capHostSetEstimate(&plan, sp, cap)
 	}
 
+	// The exact index interval proves the WHERE. Keep the Filter node and
+	// its cardinality, with no residual work.
+	var exact *indexBoundPlan
+	if len(sp.phys.relBounds) == 1 && sp.phys.relBounds[0] != nil {
+		exact = sp.phys.relBounds[0].index
+	}
 	if filter := sp.postJoinFilter(); filter != nil {
 		inputRows := plan.root.rows
 		logicalRows := estimateSelectivity(db.estimatePredicateSelectivityWithStatistics(sp, filter), plan.root.logicalRows)
@@ -3258,7 +3440,10 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 			rows = plan.root.rows
 		}
 		var local [estimatorUnitCount]int64
-		local[estimatorUnitOperatorEval] = satEstimateMul(estimatorOperatorNodes(filter), inputRows)
+		if exact == nil || (!exact.countOnly && exact.sumColumn == nil) {
+			local[estimatorUnitOperatorEval] = satEstimateMul(estimatorOperatorNodes(filter), inputRows)
+			local[estimatorUnitValueBlock] = db.estimateTraversal(sp, filter, inputRows)
+		}
 		plan = wrapEstimatedPlan(plan, rows, logicalRows, local)
 		db.addExpressionSubqueries(&plan.root, filter, inputRows, ctx)
 		plan.nodes[0] = plan.root
@@ -3266,29 +3451,40 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 
 	if sp.isAgg {
 		inputRows := plan.root.rows
-		rows := int64(1)
-		if len(sp.groupKeys) > 0 {
-			rows = inputRows
-			keys := db.independentGroupKeys(sp)
-			if estimated, ok := db.estimateSimpleDistinctRows(sp, keys, inputRows); ok {
-				rows = estimated
-			} else {
-				maxGroups := satEstimatePow(defaultDistinctValues, len(keys))
-				if rows > maxGroups {
-					rows = maxGroups
+		var rows int64
+		var local [estimatorUnitCount]int64
+		for _, set := range sp.groupSets {
+			keys := set.keyCols
+			if len(sp.groupSets) == 1 {
+				keys = db.independentGroupKeys(sp)
+			}
+			groups := db.estimateBuckets(sp, keys, inputRows, -1)
+			rows = satEstimateAdd(rows, groups)
+			if len(keys) > 0 {
+				local[estimatorUnitStateEntry] = satEstimateAdd(local[estimatorUnitStateEntry], groups)
+			}
+			for _, k := range set.keyCols {
+				local[estimatorUnitHashKey] = satEstimateAdd(local[estimatorUnitHashKey], db.estimatePayload(sp, k, inputRows, estimatorUnitHashKey))
+			}
+			for _, agg := range sp.aggSpecs {
+				if !agg.distinct {
+					continue
 				}
+				entries := min(inputRows, satEstimateMul(groups, defaultDistinctValues))
+				if a := agg.operand; a != nil && a.kind == reColumn {
+					entries = db.estimateBuckets(sp, append(slices.Clone(keys), a.index), inputRows, a.index)
+					local[estimatorUnitHashKey] = satEstimateAdd(local[estimatorUnitHashKey], db.estimatePayload(sp, a.index, inputRows, estimatorUnitHashKey))
+				}
+				local[estimatorUnitStateEntry] = satEstimateAdd(local[estimatorUnitStateEntry], entries)
 			}
-			if len(sp.groupSets) > 1 {
-				rows = satEstimateMul(rows, int64(len(sp.groupSets)))
-			}
-		} else if len(sp.groupSets) > 1 {
-			rows = int64(len(sp.groupSets))
 		}
 		groupRows := rows
 		logicalRows := rows
-		var local [estimatorUnitCount]int64
+
 		local[estimatorUnitOperatorEval] = satEstimateMul(sumExprNodes(sp.groupExprs), inputRows)
 		for _, agg := range sp.aggSpecs {
+			local[estimatorUnitValueBlock] = satEstimateAdd(local[estimatorUnitValueBlock], db.estimateTraversal(sp, agg.operand, inputRows))
+			local[estimatorUnitValueBlock] = satEstimateAdd(local[estimatorUnitValueBlock], db.estimateTraversal(sp, agg.filter, inputRows))
 			nodes := estimatorOperatorNodes(agg.operand) + estimatorOperatorNodes(agg.filter)
 			if agg.hypo != nil {
 				nodes = satEstimateAdd(nodes, sumExprNodes(agg.hypo.keys))
@@ -3300,7 +3496,13 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 			local[estimatorUnitOperatorEval] = satEstimateAdd(local[estimatorUnitOperatorEval], satEstimateMul(estimatorOperatorNodes(agg.osaFrac), rows))
 			local[estimatorUnitOperatorEval] = satEstimateAdd(local[estimatorUnitOperatorEval], satEstimateMul(sumExprNodes(agg.direct), rows))
 		}
-		local[estimatorUnitAggregateAccumulate] = satEstimateMul(inputRows, int64(len(sp.aggSpecs)))
+		visits := inputRows
+		if len(sp.phys.relBounds) == 1 {
+			if b := sp.phys.relBounds[0]; b != nil && b.index != nil && b.index.countOnly {
+				visits = satEstimateAdd(visits, 31) / 32
+			}
+		}
+		local[estimatorUnitAggregateAccumulate] = satEstimateMul(visits, int64(len(sp.aggSpecs)))
 		if sp.having != nil {
 			local[estimatorUnitOperatorEval] = satEstimateAdd(local[estimatorUnitOperatorEval], satEstimateMul(estimatorOperatorNodes(sp.having), rows))
 			rows = estimateSelectivity(predicateSelectivity(sp.having), rows)
@@ -3360,20 +3562,34 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 			}
 			globals = append(globals, projection.index)
 		}
-		if estimated, ok := db.estimateSimpleDistinctRows(sp, globals, rows); ok {
-			rows = estimated
+		if len(globals) > 0 && !sp.isAgg {
+			rows = db.estimateBuckets(sp, globals, rows, -1)
 		} else {
 			maxRows := satEstimatePow(defaultDistinctValues, len(sp.projections))
 			if rows > maxRows {
 				rows = maxRows
 			}
 		}
-		plan = wrapEstimatedPlan(plan, rows, rows, [estimatorUnitCount]int64{})
+		local := [estimatorUnitCount]int64{estimatorUnitStateEntry: rows}
+		if !sp.isAgg {
+			for _, k := range globals {
+				local[estimatorUnitHashKey] = satEstimateAdd(local[estimatorUnitHashKey], db.estimatePayload(sp, k, distinctInputRows, estimatorUnitHashKey))
+			}
+		}
+		plan = wrapEstimatedPlan(plan, rows, rows, local)
 	}
 
 	orderElided := sp.phys.pkOrdered || sp.phys.indexOrder != nil || sp.phys.nearest != nil || sp.phys.joinPkOrdered
 	if len(sp.order) > 0 && !orderElided {
 		var local [estimatorUnitCount]int64
+		local[estimatorUnitOrderWork] = satEstimateMul(orderUnits(sp), plan.root.rows)
+		if !sp.isAgg {
+			for _, k := range sp.order {
+				if k.collation == nil {
+					local[estimatorUnitSortKey] = satEstimateAdd(local[estimatorUnitSortKey], db.estimatePayload(sp, k.idx, plan.root.rows, estimatorUnitSortKey))
+				}
+			}
+		}
 		local[estimatorUnitOperatorEval] = satEstimateMul(sumExprNodes(sp.orderExprs), plan.root.rows)
 		plan = wrapEstimatedPlan(plan, plan.root.rows, plan.root.logicalRows, local)
 		db.addExpressionListSubqueries(&plan.root, sp.orderExprs, plan.root.rows, ctx)
@@ -3398,6 +3614,11 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		projectionRows = distinctInputRows
 	}
 	addEstimatedRoot(&plan, estimatorUnitOperatorEval, satEstimateMul(sumExprNodes(sp.projections), projectionRows))
+	if !sp.isAgg {
+		for _, p := range sp.projections {
+			addEstimatedRoot(&plan, estimatorUnitValueBlock, db.estimateTraversal(sp, p, projectionRows))
+		}
+	}
 	db.addExpressionListSubqueries(&plan.root, sp.projections, projectionRows, ctx)
 	addEstimatedRoot(&plan, estimatorUnitRowProduced, plan.root.rows)
 	plan.nodes[0] = plan.root
@@ -3450,7 +3671,7 @@ func (db *engine) estimateSetOpPlan(sop *setOpPlan, ctx *estimateCTECtx) estimat
 	return plan
 }
 
-func (db *engine) estimateWithPlan(wp *withPlan, inherited *estimateCTECtx) estimatedPlan {
+func (db *engine) estimateWithPlan(wp *withPlan, inherited *estimateCTECtx, native bool) estimatedPlan {
 	ctx := &estimateCTECtx{base: wp.inheritedLen}
 	if inherited != nil {
 		ctx.base = min(inherited.base, wp.inheritedLen)
@@ -3468,7 +3689,9 @@ func (db *engine) estimateWithPlan(wp *withPlan, inherited *estimateCTECtx) esti
 	var bindingContribution planEstimate
 	for i, binding := range wp.bindings {
 		body := estimatedPlan{root: planEstimate{}, nodes: []planEstimate{{}}}
-		if !binding.isDml() {
+		// Native execution can keep only metadata at an expanded definition.
+		// Its physical producer is estimated at the reference.
+		if !binding.isDml() && !(native && binding.expanded) {
 			body = db.estimateQueryPlan(binding.plan, ctx)
 		}
 		ctx.bodies[localBase+i] = body
@@ -3505,7 +3728,7 @@ func (db *engine) estimateQueryPlan(qp queryPlan, ctx *estimateCTECtx) estimated
 	case qp.values != nil:
 		return db.estimateValuesPlan(qp.values, ctx)
 	case qp.with != nil:
-		return db.estimateWithPlan(qp.with, ctx)
+		return db.estimateWithPlan(qp.with, ctx, false)
 	default:
 		return leafEstimatedPlan(planEstimate{})
 	}
@@ -3567,8 +3790,10 @@ func (db *engine) estimateMerge(m *mergeStmt, visible []*cteBinding, ctx *estima
 		root = addPlanEstimates(root, full.root)
 		root.rows = satEstimateAdd(sourceRows, full.root.rows)
 		root.logicalRows = root.rows
+		addPlanUnit(&root, estimatorUnitRowWrite, root.rows)
 		return parentEstimatedPlan(root, matching, full), nil
 	}
+	addPlanUnit(&root, estimatorUnitRowWrite, root.rows)
 	return parentEstimatedPlan(root, matching), nil
 }
 
@@ -3648,6 +3873,7 @@ func (db *engine) estimateExplainScoped(inner *statement, bindings []*cteBinding
 			source = leafEstimatedPlan(planEstimate{rows: rows, logicalRows: rows})
 		}
 		root := source.root
+		addPlanUnit(&root, estimatorUnitRowWrite, root.rows)
 		return parentEstimatedPlan(root, source).nodes, nil
 	case inner.Update != nil:
 		upd, vw, err := db.rewriteUpdateTarget(inner.Update)
@@ -3664,6 +3890,7 @@ func (db *engine) estimateExplainScoped(inner *statement, bindings []*cteBinding
 		}
 		scan := db.estimateMutationScan(table, upd.DB, filter, ctx)
 		root := scan.root
+		addPlanUnit(&root, estimatorUnitRowWrite, root.rows)
 		return parentEstimatedPlan(root, scan).nodes, nil
 	case inner.Merge != nil:
 		plan, err := db.estimateMerge(inner.Merge, bindings, ctx)
@@ -3686,6 +3913,7 @@ func (db *engine) estimateExplainScoped(inner *statement, bindings []*cteBinding
 		}
 		scan := db.estimateMutationScan(table, del.DB, filter, ctx)
 		root := scan.root
+		addPlanUnit(&root, estimatorUnitRowWrite, root.rows)
 		return parentEstimatedPlan(root, scan).nodes, nil
 	default:
 		plan, err := db.planExplainInner(inner)

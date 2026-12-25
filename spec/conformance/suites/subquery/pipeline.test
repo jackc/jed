@@ -63,7 +63,7 @@ SELECT id FROM (SELECT id FROM pipe_t ORDER BY id LIMIT 0) d LIMIT 1
 ----
 
 # A materialized reference pays all six reads, outputs and CTE scan charges.
-# cost: 20
+# cost: 32
 query I nosort
 WITH d AS MATERIALIZED (SELECT id FROM pipe_t ORDER BY id) SELECT id FROM d LIMIT 1
 ----

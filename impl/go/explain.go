@@ -2,6 +2,7 @@ package jed
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 )
@@ -26,6 +27,7 @@ import (
 
 // explainRender accumulates the rendered plan rows.
 type explainRender struct {
+	plan      []PlanNode // native sink, avoids constructing SQL rows
 	rows      [][]Value
 	estimates []planEstimate
 	actual    []int64
@@ -47,6 +49,10 @@ func (r *explainRender) emit(depth int, node, detail string) {
 		estimate = r.estimates[r.next]
 	}
 	r.next++
+	if r.plan != nil {
+		r.plan = append(r.plan, PlanNode{frame: r.frameDepth, Depth: depth, Node: node, Detail: detail, EstimatedRows: estimate.rows, EstimatedCost: estimate.cost()})
+		return
+	}
 	r.rows = append(r.rows, []Value{
 		IntValue(int64(depth)), TextValue(node), TextValue(detail),
 		IntValue(estimate.rows), IntValue(estimate.cost()), IntValue(r.actualCost(r.next - 1)),
@@ -162,46 +168,87 @@ func (db *engine) executeExplainAnalyze(ex *explain, inner, run *statement, para
 	if run == nil {
 		run = inner
 	}
-	// Render the plan tree first (plan-only, no execution — pre-mutation).
-	estimates, err := db.estimateExplain(inner)
-	if err != nil {
-		return outcome{}, err
-	}
-	body := explainRender{estimates: estimates, verbose: ex.Verbose}
-	if err := db.renderExplain(&body, inner, 0); err != nil {
-		return outcome{}, err
-	}
 	// Execute the inner statement for real, capturing its actual accrued cost + row count. Privileges
 	// and the lifetime budget were already admitted on the EXPLAIN (dispatchStmt recurses into the
 	// inner), and the write gate / commit are handled by the outer autocommit.
-	profile := &actualCostProfile{byNode: make(map[actualCostKey][]int64)}
-	previousProfile := db.explainActual
-	db.explainActual = profile
-	innerOut, err := db.dispatchStmtBody(*run, params)
-	db.explainActual = previousProfile
+	acct := db.session.queryAccount()
+	beforeRead := *acct.used
+	prev := db.session.capturePlan
+	db.session.capturePlan = true
+	read, ok, err := db.tryScanQuery(*run, params, nil)
+	if !ok && err == nil {
+		read, ok, err = db.tryDeferredQuery(*run, params, nil)
+	}
+	db.session.capturePlan = prev
 	if err != nil {
 		return outcome{}, err
 	}
-	actualRows := int64(len(innerOut.Rows))
-	if innerOut.Kind == outcomeStatement {
-		actualRows = innerOut.RowsAffected // a DML statement without RETURNING
+	native := ok && run.Select != nil && !ex.Verbose
+	body := explainRender{verbose: ex.Verbose}
+	if !native {
+		if ok {
+			defer read.Close()
+		}
+		// Writes need the pre-mutation catalog. VERBOSE and WITH have
+		// SQL-specific details or definition estimates.
+		body.estimates, err = db.estimateExplain(inner)
+		if err != nil {
+			return outcome{}, err
+		}
+		if err = db.renderExplain(&body, inner, 0); err != nil {
+			return outcome{}, err
+		}
 	}
-	// The analyzed statement's result is counted, then discarded (memory.md §5.3).
-	if innerOut.Kind == outcomeQuery {
-		acct := db.session.queryAccount()
-		acct.release(measureRows(acct, innerOut.Rows))
-	}
-	body.actual = explainActualCosts(estimates, innerOut.Cost)
-	profile.apply(body.rows, body.frameDepths, body.actual)
-	for i := range body.rows {
-		body.rows[i][5] = IntValue(body.actualCost(i))
+	var actualRows, total int64
+	if ok {
+		for read.Next() {
+		}
+		if read.Err() != nil {
+			return outcome{}, read.Err()
+		}
+		actualRows, total = read.delivered, read.Cost()
+		for i, node := range read.snapshotPlan() {
+			if native {
+				body.rows = append(body.rows, []Value{IntValue(int64(node.Depth)), TextValue(node.Node), TextValue(node.Detail), IntValue(node.EstimatedRows), IntValue(node.EstimatedCost), IntValue(node.ActualCost)})
+			} else {
+				body.rows[i][5] = IntValue(node.ActualCost)
+			}
+		}
+		// Next closed the read. Its buffers and folds cannot outlive it (memory.md §5.3).
+		acct.release(*acct.used - beforeRead)
+	} else {
+		profile := newActualCostProfile()
+		previousProfile := db.explainActual
+		db.explainActual = profile
+		innerOut, err := db.dispatchStmtBody(*run, params)
+		db.explainActual = previousProfile
+		if err != nil {
+			return outcome{}, err
+		}
+		actualRows = int64(len(innerOut.Rows))
+		if innerOut.Kind == outcomeStatement {
+			actualRows = innerOut.RowsAffected // a DML statement without RETURNING
+		}
+		// The analyzed statement's result is counted, then discarded (memory.md §5.3).
+		if innerOut.Kind == outcomeQuery {
+			acct.release(measureRows(acct, innerOut.Rows))
+		}
+		total = innerOut.Cost
+		nodes := make([]PlanNode, len(body.rows))
+		for i, row := range body.rows {
+			nodes[i] = PlanNode{Node: row[1].str(), Depth: int(row[0].num), frame: body.frameDepths[i]}
+		}
+		profile.apply(nodes, total)
+		for i := range nodes {
+			body.rows[i][5] = IntValue(nodes[i].ActualCost)
+		}
 	}
 	// Assemble: the Analyze root carries the actual figures; the plan tree sits one level deeper.
-	r := explainRender{estimates: []planEstimate{}, actual: []int64{innerOut.Cost}}
-	if len(estimates) > 0 {
-		r.estimates = append(r.estimates, estimates[0])
+	r := explainRender{actual: []int64{total}}
+	r.emit(0, "Analyze", fmt.Sprintf("cost=%d rows=%d", total, actualRows))
+	if len(body.rows) > 0 {
+		copy(r.rows[0][3:5], body.rows[0][3:5])
 	}
-	r.emit(0, "Analyze", fmt.Sprintf("cost=%d rows=%d", innerOut.Cost, actualRows))
 	for _, row := range body.rows {
 		shifted := append([]Value{IntValue(row[0].num + 1)}, row[1:]...)
 		r.rows = append(r.rows, shifted)
@@ -220,6 +267,7 @@ type actualCostFrame struct {
 }
 
 type actualCostProfile struct {
+	cursorBase   int64 // folded work included in absolute cursor checkpoints
 	byNode       map[actualCostKey][]int64
 	frames       []actualCostFrame
 	folded       map[actualCostKey][]int64
@@ -238,6 +286,15 @@ func (p *actualCostProfile) record(node string, cost int64) {
 		}
 		key := p.key(node)
 		target[key] = append(target[key], cost)
+	}
+}
+
+func (p *actualCostProfile) recordMeter(node string, cost int64) {
+	if p != nil {
+		if len(p.frames) == 1 {
+			cost -= p.cursorBase
+		}
+		p.recordParent(node, cost)
 	}
 }
 
@@ -275,6 +332,23 @@ func (p *actualCostProfile) recordFolded(frame int, node string, cost int64) {
 	p.folded[key] = append(p.folded[key], cost)
 }
 
+// A declined vectorized attempt rewinds the meter. Its checkpoints and
+// any folded work consumed by them must be rewound together.
+func (p *actualCostProfile) mark() *actualCostProfile {
+	if p == nil {
+		return nil
+	}
+	saved := *p
+	saved.frames = append([]actualCostFrame(nil), p.frames...)
+	if i := len(saved.frames) - 1; i >= 0 {
+		saved.frames[i].byNode = maps.Clone(saved.frames[i].byNode)
+	} else {
+		saved.byNode = maps.Clone(p.byNode)
+	}
+	saved.folded = maps.Clone(p.folded)
+	return &saved
+}
+
 func (p *actualCostProfile) beginFrame() {
 	if p != nil {
 		p.frames = append(p.frames, actualCostFrame{byNode: make(map[actualCostKey][]int64)})
@@ -303,32 +377,31 @@ func (p *actualCostProfile) discardFrame() {
 	}
 }
 
-func (p *actualCostProfile) apply(rows [][]Value, frameDepths []int, actual []int64) {
+func newActualCostProfile() *actualCostProfile {
+	return &actualCostProfile{byNode: make(map[actualCostKey][]int64)}
+}
+
+func (p *actualCostProfile) apply(plan []PlanNode, total int64) {
 	used := make(map[actualCostKey]int)
 	cteUsed := make(map[actualCostKey]int)
 	suppressedDepth := -1
-	for i, row := range rows {
-		if len(row) < 2 || row[1].kind != ValText {
-			continue
+	for i, op := range plan {
+		if i == 0 {
+			plan[i].ActualCost = total
 		}
-		depth := int(row[0].num)
+		depth, node, frame := op.Depth, op.Node, op.frame
 		if suppressedDepth >= 0 {
 			if depth > suppressedDepth {
 				continue
 			}
 			suppressedDepth = -1
 		}
-		node := row[1].str()
-		frame := 0
-		if i < len(frameDepths) {
-			frame = frameDepths[i]
-		}
 		key := actualCostKey{frame: frame, node: node}
 		values := p.byNode[key]
 		at := used[key]
 		if at < len(values) {
 			if i != 0 {
-				actual[i] = values[at]
+				plan[i].ActualCost = values[at]
 			} // the rendered plan root already owns the exact whole-statement total
 			used[key] = at + 1
 		}
@@ -345,17 +418,6 @@ func (p *actualCostProfile) apply(rows [][]Value, frameDepths []int, actual []in
 			}
 		}
 	}
-}
-
-// explainActualCosts seeds execution-only attribution. The root owns the exact statement total;
-// every descendant starts at zero and is populated only by an execution checkpoint. In particular,
-// an informational subtree under an unexecuted CTE definition must never inherit its estimate.
-func explainActualCosts(estimates []planEstimate, total int64) []int64 {
-	actual := make([]int64, len(estimates))
-	if len(actual) > 0 {
-		actual[0] = total
-	}
-	return actual
 }
 
 // explainOutcome wraps rendered plan rows as a query outcome, charging the EXPLAIN's own cost — one

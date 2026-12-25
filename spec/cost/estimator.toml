@@ -32,6 +32,10 @@ large_join_strategy = "greedy_cheapest_next"
 
 # Row-count-only fallbacks retained when P9 has no applicable column statistics.
 default_distinct_values = 200
+default_stored_elements = 3
+wide_column_bytes = 128
+default_payload_bytes = 8
+additional_key_buckets = 14
 default_srf_rows = 1000
 default_variable_key_bytes = 1
 # Elements assumed for a `= ANY(array)` operand whose value the estimator cannot read (a probe pass,

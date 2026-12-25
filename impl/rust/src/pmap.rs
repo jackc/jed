@@ -2511,14 +2511,14 @@ impl PMap {
 
     /// The columnar lanes' walk (packed-leaf.md §11 Tracks A2–A4): the same windowed walk as
     /// [`range_entries_counted`](PMap::range_entries_counted) (identical visited-node set → identical
-    /// `page_read`), calling `visit(node, i)` per admitted leaf record — which reads only the record's
-    /// touched columns via [`Node::col_at`] or their stored bytes — instead of reconstructing a row.
+    /// `page_read`), calling `visit(node, first, end)` for the remaining leaf range.
+    /// The callback reports how many records it consumed from that range.
     /// Preserves partial counts on error for cancellation accounting.
     pub(crate) fn fold_scan(
         &self,
         b: &KeyBound,
         src: Option<&dyn LeafSource>,
-        visit: &mut dyn FnMut(&Node, usize) -> Result<()>,
+        visit: &mut dyn FnMut(&Node, usize, usize) -> Result<usize>,
     ) -> (usize, usize, Result<()>) {
         let mut row_count = 0usize;
         let mut nodes = 0usize;
@@ -3676,16 +3676,19 @@ fn fold_walk(
     b: &KeyBound,
     src: Option<&dyn LeafSource>,
     ahead: &mut ReadAhead,
-    visit: &mut dyn FnMut(&Node, usize) -> Result<()>,
+    visit: &mut dyn FnMut(&Node, usize, usize) -> Result<usize>,
     row_count: &mut usize,
     nodes: &mut usize,
 ) -> Result<()> {
     *nodes += 1;
     if node.is_leaf() {
         let (ef, el) = b.entry_window(node);
-        for i in ef..el {
-            visit(node, i)?;
-            *row_count += 1;
+        let mut i = ef;
+        while i < el {
+            let consumed = visit(node, i, el)?;
+            debug_assert!(consumed > 0 && consumed <= el - i);
+            i += consumed;
+            *row_count += consumed;
         }
         return Ok(());
     }

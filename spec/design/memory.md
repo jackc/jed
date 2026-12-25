@@ -292,8 +292,12 @@ them:
   rows are deduplicated (below), and releases it when the next iteration begins and
   the new working table replaces it; so a working table and the term rows produced
   from it are charged together (`resource/query_memory_recursive_union.test`). The
-  copy of the earlier buffers is released at the end. `EXPLAIN ANALYZE` releases the analyzed
-  statement's result after counting it.
+  copy of the earlier buffers is released at the end. `EXPLAIN ANALYZE` drains reads under the
+  ordinary cursor rules and releases a materialized result after counting it.
+  A read-only inner cursor owns its buffers and folded values until drain
+  at the latest. Close it and return the query account to its pre-read
+  balance before admitting the plan rows. Keep the peak reached while
+  running the read. This scope cannot change the pending-write floor.
 - **Recursive `UNION` dedup drops.** A `UNION` (distinct) recursive CTE takes the
   anchor's rows, and then each iteration's term rows, one at a time in the order
   the term produced them. A row equal to one already in the CTE's result is
@@ -310,7 +314,7 @@ them:
 Rows retained for the rest of the statement stay charged until it ends: folded
 uncorrelated subquery results and the source rows of `INSERT ... SELECT` and
 `MERGE`. This includes the outer statement's remaining writable CTE parts and
-EXPLAIN result construction.
+EXPLAIN result construction for a write.
 
 ### 5.4 Lanes
 
@@ -392,6 +396,11 @@ contract, because it decides what a statement reserves:
   for output and spill. Reserve one entry per distinct tuple, with one
   value slot per component and each component’s payload (§6.1). Charge
   hash work for each survivor in key order.
+  A typed index may pack short tuples or intern repeated components to
+  reduce probe work. Preserve every component boundary, length, presence
+  bit and equality rule. Compact and general probes must find the same
+  group for equal keys, even across pages and spills. Keep representatives
+  in first-occurrence order and account for the original payload.
 - *Float key.* A float key has the same fixed size as an integer key
   and needs no payload charge. This lets all cores apply the same reservation and
   hand-over schedule. Bucket by [float equality](float.md) §3,
@@ -436,8 +445,8 @@ contract, because it decides what a statement reserves:
   the buffer is sorted in place.
 - *Bounded form* (§6.6.1): the grouped shape over a file-backed table when the
   statement is eligible for the bounded-spill lane, with or without an `ORDER BY`.
-- Anything else, and every shape while `EXPLAIN ANALYZE` profiles it, takes the eager
-  or bounded-spill lane.
+- Remaining shapes take the eager or bounded-spill lane. Native plan capture
+  and `EXPLAIN ANALYZE` preserve the same lane eligibility and reservations.
 - Under a cost ceiling or lifetime budget — and, for a run that folds an expression
   operand or groups by an expression key, always — the lane is an attempt that the
   row path may replace ([cost.md](cost.md) §6.1): an accepted attempt keeps the lane's

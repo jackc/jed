@@ -9,8 +9,8 @@ INSERT INTO pipe_g VALUES (1, 3), (2, NULL), (3, 7), (4, 4), (5, 2), (6, 9)
 
 # Two groups fit without keeping the six projected rows.
 # max_query_memory_bytes: 256
-# max_cost: 34
-# cost: 33
+# max_cost: 74
+# cost: 73
 query II nosort
 SELECT k,sum(v) FROM (SELECT id%2 AS k,x+1 AS v FROM pipe_g) d GROUP BY k ORDER BY k
 ----

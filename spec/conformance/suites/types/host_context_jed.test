@@ -244,7 +244,7 @@ SELECT c.id FROM c LEFT JOIN d ON d.id = c.id WHERE ord_or_zero(d.o) = '#0' ORDE
 # those of the pulled site above.
 
 # The sort alone.
-# cost: 18
+# cost: 42
 query I nosort
 SELECT id FROM c ORDER BY s
 ----
@@ -253,7 +253,7 @@ SELECT id FROM c ORDER BY s
 3
 
 # The sort, three declared costs and 3 + 5 units: the pulled site's 11 more.
-# cost: 29
+# cost: 53
 query II nosort
 SELECT id, ctx_burn(n) FROM c ORDER BY s
 ----
@@ -264,7 +264,7 @@ SELECT id, ctx_burn(n) FROM c ORDER BY s
 3
 NULL
 
-# max_cost: 30
+# max_cost: 54
 query I nosort
 SELECT ctx_burn(n) FROM c ORDER BY s
 ----
@@ -272,7 +272,7 @@ SELECT ctx_burn(n) FROM c ORDER BY s
 5
 NULL
 
-# max_cost: 12
+# max_cost: 36
 statement error 54P01
 SELECT ctx_burn(n) FROM c ORDER BY s
 
@@ -304,7 +304,7 @@ statement error 38004
 SELECT zone_offset_immutable(ts) FROM c ORDER BY s
 
 # The size charge is measured by the prefetch and charged at each row's replay.
-# cost: 32
+# cost: 56
 query II nosort
 SELECT id, sized_len(s) FROM c ORDER BY s
 ----
@@ -315,7 +315,7 @@ SELECT id, sized_len(s) FROM c ORDER BY s
 3
 NULL
 
-# max_cost: 12
+# max_cost: 36
 statement error 54P01
 SELECT id, sized_len(s) FROM c ORDER BY s
 

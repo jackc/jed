@@ -270,6 +270,26 @@ func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width i
 				d.ids[i] = int(slot.id) - 1
 			}
 			active <<= i - j
+		} else if d.hash == nil {
+			// Filtered batches usually revisit existing ordinals. Resolve
+			// those directly up to the first unrecognized survivor.
+			for ; active != 0; active &= active - 1 {
+				b := bits.TrailingZeros64(active)
+				i := j + b
+				if missing>>b&1 != 0 {
+					if d.null < 0 {
+						break
+					}
+					d.ids[i] = d.null
+					continue
+				}
+				x := uint64(keys[i])
+				slot := &d.slots[x&(denseKeySlots-1)]
+				if slot.id == 0 || slot.word != x {
+					break
+				}
+				d.ids[i] = int(slot.id) - 1
+			}
 		}
 		// The on-page bitmap is MSB first. Visit its first survivor
 		// first even when the group is new in the middle of a word.
@@ -285,6 +305,16 @@ func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width i
 					d.null = next
 				}
 				id = d.null
+			case d.hash != nil && next <= denseKeySlots:
+				// After promotion, reuse the old direct table as a hint
+				// for strided keys. Every miss still uses the full index.
+				slot := &d.slots[(x^(x>>12)^(x>>16))&(denseKeySlots-1)]
+				if slot.id != 0 && slot.word == x {
+					id = int(slot.id) - 1
+				} else {
+					id = d.hash.intern(x, next)
+					*slot = denseSlot{word: x, id: uint16(id + 1)}
+				}
 			case d.hash != nil:
 				id = d.hash.intern(x, next)
 			default:
@@ -339,8 +369,15 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 				}
 				continue
 			}
-			for ; keep != 0; keep &= keep - 1 {
-				*d.counts.at(d.ids[j+63-bits.TrailingZeros64(keep)])++
+			if len(d.counts) == 1 {
+				counts := d.counts[0]
+				for ; keep != 0; keep &= keep - 1 {
+					counts[d.ids[j+63-bits.TrailingZeros64(keep)]]++
+				}
+			} else {
+				for ; keep != 0; keep &= keep - 1 {
+					*d.counts.at(d.ids[j+63-bits.TrailingZeros64(keep)])++
+				}
 			}
 		}
 	}
@@ -451,16 +488,34 @@ func scatterInteger[T groupWord, V groupWord | int16 | int32](d *denseGroups, st
 	stats = stats.grow(d.n)
 	for j := 0; j < len(values); j += 64 {
 		present := d.selected[j/64] &^ leafBitmapWord(nulls, first+j)
-		active := bits.Reverse64(present)
+		if present == math.MaxUint64 {
+			// Every row contributes. Read adjacent values and group
+			// ordinals directly, without enumerating set bits.
+			ids, xs := d.ids[j:j+64], values[j:j+64]
+			if len(stats) == 1 {
+				block := stats[0]
+				for i, id := range ids {
+					block[id].add(T(xs[i])^sign, needValues)
+				}
+			} else {
+				for i, id := range ids {
+					stats.at(id).add(T(xs[i])^sign, needValues)
+				}
+			}
+			continue
+		}
+		// Counts, extrema and bounded integer subtotals can consume
+		// this MSB-first bitmap from either end. Avoid a bit reversal.
+		active := present
 		if len(stats) == 1 {
 			block := stats[0]
 			for ; active != 0; active &= active - 1 {
-				i := j + bits.TrailingZeros64(active)
+				i := j + 63 - bits.TrailingZeros64(active)
 				block[d.ids[i]].add(T(values[i])^sign, needValues)
 			}
 		} else {
 			for ; active != 0; active &= active - 1 {
-				i := j + bits.TrailingZeros64(active)
+				i := j + 63 - bits.TrailingZeros64(active)
 				stats.at(d.ids[i]).add(T(values[i])^sign, needValues)
 			}
 		}

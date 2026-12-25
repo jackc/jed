@@ -123,7 +123,7 @@ EXPLAIN SELECT id FROM t WHERE a @> ARRAY[3] OR b && ARRAY['7']
 Filter
 conjuncts=1
 24
-962
+1874
 1
 Scan t
 GIN bound: using t_a_gin, t_b_gin; touched=3
@@ -140,7 +140,7 @@ EXPLAIN SELECT id FROM t WHERE a @> ARRAY[3] OR b && ARRAY['7']
 Filter
 conjuncts=1
 54
-2162
+3404
 1
 Scan t
 GIN bound: using t_a_gin, t_b_gin; touched=3
@@ -154,7 +154,7 @@ EXPLAIN SELECT id FROM t WHERE a && ARRAY[1,2] OR b @> ARRAY['4'] OR a @> ARRAY[
 Filter
 conjuncts=1
 134
-5630
+11392
 1
 Scan t
 GIN bound: using t_a_gin, t_b_gin; touched=3
@@ -195,7 +195,7 @@ EXPLAIN SELECT id FROM m WHERE x @> ARRAY[1] OR y @> ARRAY[1]
 Filter
 conjuncts=1
 24
-937
+1369
 1
 Scan m
 GIN bound: using m_xy_gin; touched=3

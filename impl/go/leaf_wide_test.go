@@ -11,14 +11,14 @@ import (
 func TestLeafWideWords(t *testing.T) {
 	const size = 263
 	for _, w := range []int{0, 1, 2, 4, 8} {
-		r := paxRegion{width: 8, bitmap: make([]byte, (size+7)/8)}
+		r := paxRegion{exc: &paxExceptions{}, width: 8, bitmap: make([]byte, (size+7)/8)}
 		if w == 8 {
 			r.body = make([]byte, 8*size)
 		} else {
 			r.isFOR, r.forBW, r.forBase = true, w, 1<<63+1<<34-8
 			r.forOff = make([]byte, w*size)
-			r.pfRows = []byte{0, 64, 1, 0}
-			r.pfBodies = binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, 0), math.MaxUint64)
+			r.exc.rows = []byte{0, 64, 1, 0}
+			r.exc.bodies = binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, 0), math.MaxUint64)
 		}
 		var signed [size]int64
 		for i := range signed {

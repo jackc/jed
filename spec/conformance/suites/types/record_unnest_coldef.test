@@ -10,7 +10,7 @@
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.where_eq, query.order_by, query.qualified_column, query.table_alias, query.aggregates, query.group_by, query.join_inner, query.lateral, query.subquery_scalar, query.cte, query.derived_table, func.unnest, func.array, func.array_agg, func.coldeflist, func.json_record, func.unnest_record, types.record_column, types.composite, types.array, types.i16, types.i32, types.i64, types.text, types.decimal, types.jsonb, resource.cost_metering
 
 # Each element charges one generated_row at the source, like unnest (cost.md §3).
-# cost: 7
+# cost: 23
 query IT nosort
 SELECT * FROM unnest(ARRAY[ROW(1, 'a'::text), ROW(2, 'b'::text)]) AS u(a i32, b text) ORDER BY a
 ----

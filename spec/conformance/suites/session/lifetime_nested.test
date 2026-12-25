@@ -6,19 +6,19 @@
 
 # The materialized CTE produces one row. The derived table scans it, adds
 # one and produces a row. The outer query accumulates and produces a row.
-# The session and statement must each spend 6, leaving one unit of headroom.
-# lifetime_max_cost: 7
-# max_cost: 7
+# The session and statement must each spend 8, leaving one unit of headroom.
+# lifetime_max_cost: 9
+# max_cost: 9
 # max_query_memory_bytes: 4096
-# cost: 6
+# cost: 8
 query I
 WITH c AS MATERIALIZED (SELECT 1 AS v) SELECT sum(z) FROM (SELECT v+1 AS z FROM c) d
 ----
 2
 
 # Raising the budget preserves the cumulative total. A one-row inline CTE
-# and its caller each produce one row. Total 6 + 2 = 8.
-# lifetime_max_cost: 9
+# and its caller each produce one row. Total 8 + 2 = 10.
+# lifetime_max_cost: 11
 # max_cost: 3
 # cost: 2
 query I
@@ -26,8 +26,8 @@ WITH c AS NOT MATERIALIZED (SELECT 3 AS v) SELECT v FROM c
 ----
 3
 
-# Derived row, outer row, correlated operator and inner row. Total 12.
-# lifetime_max_cost: 13
+# Derived row, outer row, correlated operator and inner row. Total 14.
+# lifetime_max_cost: 15
 # max_cost: 5
 # cost: 4
 query I
@@ -40,9 +40,9 @@ statement error 54P02
 SELECT 1
 
 # After extending the session budget, check the statement ceiling exactly.
-# Its six units are still spent on failure, bringing the session to 19.
-# lifetime_max_cost: 20
-# max_cost: 6
+# Its eight units are still spent on failure, bringing the session to 23.
+# lifetime_max_cost: 24
+# max_cost: 8
 statement error 54P01
 WITH c AS MATERIALIZED (SELECT 1 AS v) SELECT sum(z) FROM (SELECT v+1 AS z FROM c) d
 

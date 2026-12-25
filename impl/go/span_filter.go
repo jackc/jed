@@ -186,6 +186,7 @@ type spanAtom struct {
 	text     bool
 	k        []byte
 	kWidth   int
+	kCount   int64
 	op       arrayOpKind
 	elem     elemCodec
 	kElems   [][]byte
@@ -367,7 +368,18 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 	if err := m.Guard(); err != nil {
 		return false, false, err
 	}
-	m.Charge(a.base)
+	// Spans omit NULLs. The validated dimensions give the complete cardinality.
+	cardinality := int64(len(a.spans))
+	if colHasNull {
+		cardinality = 1
+		for d := 0; d < int(body[0]); d++ {
+			cardinality *= int64(binary.BigEndian.Uint32(body[2+8*d:]))
+		}
+	}
+	m.Charge(a.base + arrayTraversal(cardinality, a.kCount))
+	if err := m.Guard(); err != nil {
+		return false, false, err
+	}
 	inCol := func(kb []byte) bool {
 		for _, s := range a.spans {
 			if bytes.Equal(body[s[0]:s[1]], kb) {
@@ -680,7 +692,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		if !ok || k.kind != ValArray {
 			return nil
 		}
-		a := &spanAtom{expr: e, col: col, kind: atomArrayOp, op: op, elem: elem, base: costs.OperatorEval + charge}
+		a := &spanAtom{expr: e, col: col, kind: atomArrayOp, kCount: int64(len(k.arrayVal().Elements)), op: op, elem: elem, base: costs.OperatorEval + charge}
 		for _, v := range k.arrayVal().Elements {
 			var fits bool
 			switch {

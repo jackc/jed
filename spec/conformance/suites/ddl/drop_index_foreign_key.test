@@ -41,7 +41,7 @@ statement ok
 INSERT INTO p SELECT g, g FROM generate_series(1001, 1050) g
 
 # The refused drop changed nothing: the FK still enforces on both sides.
-# cost: 39
+# cost: 71
 statement ok
 DELETE FROM p WHERE id = 1
 

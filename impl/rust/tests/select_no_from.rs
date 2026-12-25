@@ -181,7 +181,7 @@ fn subqueries_uncorrelated_and_correlated() {
 fn insert_select_source() {
     let mut db = db_with(&["CREATE TABLE t (id i32 PRIMARY KEY)"]);
     let out = db.query_outcome("INSERT INTO t SELECT 3", &[]).unwrap();
-    assert_eq!(out.cost(), 1); // exactly the embedded SELECT's cost
+    assert_eq!(out.cost(), 17); // one source row plus one write
     assert_eq!(
         query(&mut db, "SELECT id FROM t"),
         vec![vec![Value::Int(3)]]

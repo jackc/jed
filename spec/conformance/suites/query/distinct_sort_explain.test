@@ -14,28 +14,28 @@ EXPLAIN (ANALYZE) SELECT DISTINCT s FROM words ORDER BY s LIMIT 1
 ----
 0
 Analyze
-cost=30 rows=1
+cost=110 rows=1
 1
-7
-30
+187
+110
 1
 Limit
 limit=1
 1
-7
-30
+187
+110
 2
 Sort
 keys=1
 5
-6
-29
+186
+109
 3
 Distinct
 -
 5
-6
-19
+106
+67
 4
 Scan words
 Full scan; touched=1

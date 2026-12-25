@@ -3,6 +3,7 @@ package jed
 import (
 	"encoding/binary"
 	"math/bits"
+	"slices"
 )
 
 // A blocking sort consumes the whole scan in input order. A heap keeps
@@ -13,6 +14,7 @@ type sortInput struct {
 	plan              *selectPlan
 	env               *evalEnv
 	meter             *costMeter
+	orderPrice        int64
 	heap              *topKKeeper
 	rowLimit          int64
 	unitCols          []int
@@ -92,11 +94,12 @@ func (s *sortInput) visit(n *pnode, i int) error {
 		}
 	}
 	s.total++
+	s.meter.Charge(s.orderPrice)
 	return s.offer(row)
 }
 
 func (s *sortInput) scan(b keyBound) error {
-	_, _, err := s.store.rows.foldScanWithLeaf(b, s.store.leafSrc(), s.bitmapFold(), s.visit)
+	_, _, err := s.store.rows.foldScanWithLeaf(b, s.store.scanSrc(), s.bitmapFold(), s.visit)
 	return err
 }
 
@@ -140,7 +143,7 @@ func (s *sortInput) bitmapFold() leafFold {
 			}
 		}
 		for i := first; i < last; {
-			rows := s.meter.stepsBeforeCheckpoint(min(256, last-i), costs.StorageRowRead+p.selection.charge)
+			rows := s.meter.stepsBeforeCheckpoint(min(256, last-i), costs.StorageRowRead+p.selection.charge+s.orderPrice)
 			if rows == 0 {
 				if err := s.visit(n, i); err != nil {
 					return i - first + 1, err
@@ -190,7 +193,7 @@ func (s *sortInput) batch(p *leafProjection, n *pnode, rank *paxRegion, first, r
 					kept, charge, _ = p.selectRows(l, first, filtered, &[32]byte{})
 				}
 				s.total += int64(kept)
-				s.chargeBatch(at+1, charge)
+				s.chargeBatch(at+1, charge, int64(kept))
 				return at + 1, err
 			}
 		}
@@ -201,13 +204,13 @@ func (s *sortInput) batch(p *leafProjection, n *pnode, rank *paxRegion, first, r
 		// for pruned positions before the next batch or record walk.
 		s.heap.nextPos = uint64(s.total)
 	}
-	s.chargeBatch(rows, charge)
+	s.chargeBatch(rows, charge, int64(kept))
 	return rows, nil
 }
 
-func (s *sortInput) chargeBatch(rows int, filter int64) {
+func (s *sortInput) chargeBatch(rows int, filter, kept int64) {
 	s.filterWork += filter
-	s.meter.chargeStepsBeforeCheckpoint(rows, int64(rows)*costs.StorageRowRead+filter)
+	s.meter.chargeStepsBeforeCheckpoint(rows, int64(rows)*costs.StorageRowRead+filter+kept*s.orderPrice)
 }
 
 // The worst retained first key can only improve during this batch.
@@ -246,4 +249,29 @@ func (t *topKKeeper) narrowByFirstKey(r *paxRegion, first, rows int, match *[4]u
 		}
 		match[j] = word & keep
 	}
+}
+
+func orderUnits(p *selectPlan) int64 {
+	if len(p.order) == 0 {
+		return 0
+	}
+	if len(p.windowSpecs) == 1 {
+		w := p.windowSpecs[0]
+		if w.plan == planRowNumber && len(w.partition) == 0 && slices.EqualFunc(w.order, p.order, func(a, b orderSlot) bool {
+			return a.collation == nil && b.collation == nil && a.idx == b.idx && a.descending == b.descending && a.nullsFirst == b.nullsFirst
+		}) {
+			return 0
+		}
+	}
+	if k := p.phys.topK; k != nil {
+		if *k <= 32 {
+			return 2
+		}
+		return 4
+	}
+	return 8
+}
+
+func chargeOrderInput(m *costMeter, p *selectPlan, n int64) {
+	m.Charge(n * orderUnits(p) * costs.OrderWork)
 }

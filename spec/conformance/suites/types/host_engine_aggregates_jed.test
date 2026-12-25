@@ -151,7 +151,7 @@ SELECT sum(x), count(*) FROM ka
 9223372036854775808
 5
 
-# cost: 21
+# cost: 61
 query T nosort
 SELECT kgather(x) OVER (PARTITION BY g ORDER BY id) FROM ka ORDER BY id
 ----
@@ -161,7 +161,7 @@ SELECT kgather(x) OVER (PARTITION BY g ORDER BY id) FROM ka ORDER BY id
 {NULL,-3}
 {NULL,-3,-3}
 
-# cost: 21
+# cost: 61
 query T nosort
 SELECT array_agg(x) OVER (PARTITION BY g ORDER BY id) FROM ka ORDER BY id
 ----

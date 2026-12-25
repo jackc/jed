@@ -3155,6 +3155,7 @@ pub(crate) fn reject_params_for_ddl(params: &[Value]) -> Result<()> {
 /// Accumulates the rendered plan rows.
 #[derive(Default)]
 pub(crate) struct ExplainRender {
+    pub(crate) plan: Option<Vec<crate::PlanNode>>,
     pub(crate) rows: Vec<Vec<Value>>,
     pub(crate) frame_depths: Vec<usize>,
     pub(crate) frame_depth: usize,
@@ -3168,6 +3169,7 @@ impl ExplainRender {
     pub(crate) fn with_estimates(estimates: Vec<(i64, i64)>) -> Self {
         Self {
             rows: Vec::new(),
+            plan: None,
             frame_depths: Vec::new(),
             frame_depth: 0,
             estimates,
@@ -3189,6 +3191,18 @@ impl ExplainRender {
             .copied()
             .unwrap_or((0, 0));
         self.next_estimate += 1;
+        if let Some(plan) = &mut self.plan {
+            plan.push(crate::PlanNode {
+                depth,
+                node: node.into(),
+                detail,
+                estimated_rows: est_rows,
+                estimated_cost: est_cost,
+                actual_cost: 0,
+                frame: self.frame_depth,
+            });
+            return;
+        }
         let actual_cost = self
             .actual
             .get(self.next_estimate - 1)

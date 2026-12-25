@@ -132,7 +132,7 @@ EXPLAIN DELETE FROM big WHERE id = ANY(SELECT k FROM pick WHERE k < 100)
 Delete big
 -
 10
-356
+516
 1
 Filter
 conjuncts=1

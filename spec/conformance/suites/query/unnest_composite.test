@@ -20,8 +20,7 @@ CREATE TYPE addr AS (street text, zip i32)
 # composite total order puts (Main,…) before (Side,…). One column named `u`, typed addr.
 # names: u
 # types: addr
-# Per-row keys add 136 (cost.md §3 "sort_key / hash_key"): 4 before them.
-# cost: 140
+# cost: 156
 query T nosort
 SELECT u FROM unnest('{"(Main,90210)","(Side,5)"}'::addr[]) AS u ORDER BY u
 ----
@@ -32,8 +31,7 @@ SELECT u FROM unnest('{"(Main,90210)","(Side,5)"}'::addr[]) AS u ORDER BY u
 # (ORDER BY u — the whole composite — since ORDER BY by a bare field expression is a separate
 # follow-on; the composite order puts Main before Side.)
 # names: street, zip
-# Per-row keys add 136 (cost.md §3 "sort_key / hash_key"): 8 before them.
-# cost: 144
+# cost: 160
 query TI nosort
 SELECT (u).street, (u).zip FROM unnest('{"(Main,90210)","(Side,5)"}'::addr[]) AS u ORDER BY u
 ----
@@ -64,8 +62,7 @@ SELECT count(*) FROM unnest('{"(Main,90210)",NULL}'::addr[])
 2
 
 # --- a multidimensional array flattens in row-major order -------------------------------
-# Per-row keys add 260 (cost.md §3 "sort_key / hash_key"): 8 before them.
-# cost: 268
+# cost: 300
 query T nosort
 SELECT u FROM unnest('{{"(a,1)","(b,2)"},{"(c,3)","(d,4)"}}'::addr[]) AS u ORDER BY u
 ----

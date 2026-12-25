@@ -69,6 +69,11 @@ pub(crate) struct LeafShape {
     pub(crate) key_len: usize,
     /// Per column: the key offset of an elided column's value body.
     pub(crate) key_at: Vec<Option<usize>>,
+    /// Immutable facts used on every leaf fault. Index by column instead
+    /// of searching the list of compressible columns for each region.
+    pub(crate) widths: Vec<Option<usize>>,
+    pub(crate) can_offset: Vec<bool>,
+    pub(crate) key_need: usize,
     pub(crate) for_cols: Vec<ForCol>,
     pub(crate) item_cols: Vec<ItemCol>,
     /// The bytes the stored fixed-width columns add to every record.
@@ -215,15 +220,20 @@ impl LeafShape {
             };
         }
         let (mut fixed, mut elided, mut fixed_bytes, mut bits) = (0, 0, 0, 0);
+        let widths: Vec<_> = col_types.iter().map(fixed_value_width).collect();
+        let mut can_offset = vec![false; k];
+        let mut key_need = 0;
         let mut for_cols = Vec::new();
         let mut item_cols = Vec::new();
         for (c, ty) in col_types.iter().enumerate() {
-            if key_at[c].is_some() {
+            if let Some(at) = key_at[c] {
+                key_need = key_need.max(at + widths[c].expect("elided column is fixed"));
                 elided += 1;
-            } else if let Some(w) = fixed_value_width(ty) {
+            } else if let Some(w) = widths[c] {
                 fixed += 1;
                 fixed_bytes += w;
                 if for_eligible(ty) {
+                    can_offset[c] = true;
                     for_cols.push(ForCol { col: c, w });
                 }
                 if bit_eligible(ty) {
@@ -243,6 +253,9 @@ impl LeafShape {
             var: k - fixed - elided,
             key_len,
             key_at,
+            widths,
+            can_offset,
+            key_need,
             for_cols,
             item_cols,
             fixed_bytes,

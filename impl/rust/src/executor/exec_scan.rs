@@ -4,6 +4,7 @@
 
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
+mod whole;
 
 /// Replace each untouched slot (`!mask[i]`) with NULL, so a row entering sort or spill state holds
 /// only what the plan reads and measures in full (spec/design/memory.md §6.1).
@@ -817,6 +818,7 @@ impl Engine {
         let src = &self.session;
         let dst = &mut e.session;
         dst.max_cost = src.max_cost;
+        dst.capture_plan = src.capture_plan;
         dst.max_scalar_bytes = src.max_scalar_bytes;
         dst.scalar_bytes = src.scalar_bytes.clone();
         dst.max_query_memory_bytes = src.max_query_memory_bytes;
@@ -858,6 +860,23 @@ impl Engine {
         params: &[Value],
         cache: Option<&std::cell::RefCell<Option<CachedPlan>>>,
     ) -> Result<Option<Rows>> {
+        if !self.session.capture_plan {
+            return self.open_scan(ast, params, cache);
+        }
+        let previous = self
+            .explain_actual
+            .replace(Some(ActualCostProfile::default()));
+        let read = self.open_scan(ast, params, cache);
+        self.explain_actual.replace(previous);
+        read
+    }
+
+    fn open_scan(
+        &self,
+        ast: &Statement,
+        params: &[Value],
+        cache: Option<&std::cell::RefCell<Option<CachedPlan>>>,
+    ) -> Result<Option<Rows>> {
         // Only a bare top-level SELECT is a scan lane: a set operation / WITH / VALUES / DML is
         // blocking or not a scan; a write-classified SELECT (a sequence mutator) buffers too.
         let Statement::Select(sel) = ast else {
@@ -877,7 +896,7 @@ impl Engine {
         // `plan_query`, no fold. A cached plan carries no subquery to fold (`plan_cacheable`
         // rejected any), so the shared `Rc` plan is never mutated; params are still bound per
         // execute. A parameter-sensitive statement (estimator.md §6.1) takes its custom plan: from
-        // the memo for a binding planned before, else planned once with the values.
+        // the memo for an exact or proven equivalent binding, else planned with the values.
         if let (Some(cell), Some(core)) = (cache, &self.core) {
             let hit = {
                 let cached = cell.borrow();
@@ -901,28 +920,47 @@ impl Engine {
                             cp.memo
                                 .borrow()
                                 .iter()
-                                .find(|(k, _)| *k == key)
-                                .map(|(_, plan)| std::rc::Rc::clone(plan))
+                                .find(|e| {
+                                    e.key == key
+                                        || e.reuse.as_ref().is_some_and(|r| r.matches(&bound))
+                                })
+                                .map(|e| std::rc::Rc::clone(&e.plan))
                         } else {
                             None
                         };
-                        Some((plan, bound, cp.metadata.clone(), cp.sensitive))
+                        let captured = if self.session.capture_plan && !cp.sensitive && !has_null {
+                            cp.captured.clone()
+                        } else {
+                            None
+                        };
+                        Some((plan, bound, cp.metadata.clone(), cp.sensitive, captured))
                     }
                 }
             };
-            if let Some((plan, bound_params, metadata, sensitive)) = hit {
+            if let Some((plan, bound_params, metadata, sensitive, mut captured)) = hit {
                 let (plan, subquery_cost) = match plan {
-                    Some(plan) => (plan, 0),
+                    Some(plan) => {
+                        if self.session.capture_plan && captured.is_none() {
+                            captured = plan_params::with_values(&bound_params, || {
+                                self.capture_select(&plan)
+                            });
+                        }
+                        (plan, 0)
+                    }
                     None => {
                         let qe = QueryExpr::Select(Box::new(sel.clone()));
                         let mut ptypes = ParamTypes::default();
-                        let QueryPlan::Select(mut sp) =
-                            plan_params::with_values(&bound_params, || {
-                                self.plan_query(&qe, None, &[], &mut ptypes)
-                            })?
-                        else {
+                        let (planned, reuse) = plan_params::plan_for_memo(&bound_params, || {
+                            self.plan_query(&qe, None, &[], &mut ptypes)
+                        });
+                        let QueryPlan::Select(mut sp) = planned? else {
                             return Ok(None);
                         };
+                        if self.session.capture_plan {
+                            captured = plan_params::with_values(&bound_params, || {
+                                self.capture_select(&sp)
+                            });
+                        }
                         let reusable = from_committed
                             && sensitive
                             && !ptypes.uncacheable
@@ -940,17 +978,19 @@ impl Engine {
                             if memo.len() == plan_params::MEMO_CAPACITY {
                                 memo.remove(0);
                             }
-                            memo.push((
-                                plan_params::memo_key(&bound_params),
-                                std::rc::Rc::clone(&plan),
-                            ));
+                            memo.push(MemoPlan {
+                                key: plan_params::memo_key(&bound_params),
+                                plan: std::rc::Rc::clone(&plan),
+                                reuse,
+                            });
                         }
                         (plan, subquery_cost)
                     }
                 };
-                if let Some(rows) =
+                if let Some(mut rows) =
                     self.build_scan_rows(plan, bound_params, subquery_cost, metadata)?
                 {
+                    rows.plan = captured;
                     return Ok(Some(rows));
                 }
             }
@@ -978,6 +1018,28 @@ impl Engine {
             None
         };
         drop(planning);
+        // Probe estimate sensitivity independently. Only reuse estimates that did
+        // not consult a bound value, and only for non-NULL bindings.
+        let mut reusable_plan = None;
+        let captured = if self.session.capture_plan {
+            if cache.is_some()
+                && custom.is_none()
+                && !bound_params.iter().any(|v| matches!(v, Value::Null))
+            {
+                let probe_frame = plan_params::begin();
+                let snapshot = self.capture_select(&probe);
+                if !probe_frame.probe_facts().0 {
+                    reusable_plan = snapshot;
+                }
+            }
+            reusable_plan.clone().or_else(|| {
+                plan_params::with_values(&bound_params, || {
+                    self.capture_select(custom.as_ref().map_or(&probe, |(sp, _)| sp))
+                })
+            })
+        } else {
+            None
+        };
         // Fill only from committed state, so a working transaction can consume an entry whose exact
         // signature matches but can never publish its working revision into the committed cache slot.
         // Also require a reusable plan and a core identity (a bare/transient engine never fills).
@@ -1012,10 +1074,11 @@ impl Engine {
                 )?;
                 let plan = std::rc::Rc::new(*sp);
                 let memo = if reusable {
-                    vec![(
-                        plan_params::memo_key(&bound_params),
-                        std::rc::Rc::clone(&plan),
-                    )]
+                    vec![MemoPlan {
+                        key: plan_params::memo_key(&bound_params),
+                        plan: std::rc::Rc::clone(&plan),
+                        reuse: None,
+                    }]
                 } else {
                     Vec::new()
                 };
@@ -1025,6 +1088,7 @@ impl Engine {
         let metadata = ResultMetadata::from_plan(&plan);
         if let (Some(cell), true, Some(core)) = (cache, cacheable, &self.core) {
             *cell.borrow_mut() = Some(CachedPlan {
+                captured: reusable_plan,
                 core: std::sync::Arc::downgrade(core),
                 inputs: inputs.expect("cacheable plans have estimator inputs"),
                 plan: probe,
@@ -1036,7 +1100,40 @@ impl Engine {
                 memo: std::cell::RefCell::new(memo),
             });
         }
-        self.build_scan_rows(plan, bound_params, subquery_cost, metadata)
+        let mut result = self.build_scan_rows(plan, bound_params, subquery_cost, metadata)?;
+        if let Some(rows) = &mut result {
+            rows.plan = captured;
+        }
+        Ok(result)
+    }
+
+    fn capture_select(&self, sp: &SelectPlan) -> Option<std::rc::Rc<[crate::PlanNode]>> {
+        Self::capture_nodes(self.estimate_select_plan(sp, None), |r| {
+            r.frame_depth = 1;
+            self.render_select_plan(r, sp, 0)
+        })
+    }
+
+    pub(super) fn capture_with(&self, wp: &WithPlan) -> Option<std::rc::Rc<[crate::PlanNode]>> {
+        Self::capture_nodes(self.estimate_with_plan(wp, None, true), |r| {
+            self.render_with_plan(r, wp, 0)
+        })
+    }
+
+    pub(super) fn capture_nodes(
+        estimate: crate::estimator::EstimatedPlan,
+        emit: impl FnOnce(&mut ExplainRender) -> Result<()>,
+    ) -> Option<std::rc::Rc<[crate::PlanNode]>> {
+        let estimates = estimate
+            .nodes
+            .into_iter()
+            .map(|e| (e.rows, e.cost()))
+            .collect::<Vec<_>>();
+        let plan = Vec::with_capacity(estimates.len());
+        let mut render = ExplainRender::with_estimates(estimates);
+        render.plan = Some(plan);
+        emit(&mut render).ok()?;
+        render.plan.map(Into::into)
     }
 
     /// Classify a resolved plan (already folded + params bound) as direct-pull or buffered and build
@@ -1136,6 +1233,18 @@ impl Engine {
             // statement on the live session mints its own and never moves this one's clock.
             let rng = snap.session.statement_rng();
             let stream = StreamingScan {
+                scan_cost: meter.accrued - subquery_cost,
+                filter_cost: self
+                    .explain_actual
+                    .borrow()
+                    .as_ref()
+                    .and_then(|p| {
+                        p.folded.get(&ActualCostKey {
+                            frame: 1,
+                            node: "Filter".into(),
+                        })
+                    })
+                    .map_or(0, |v| v.iter().sum()),
                 engine: snap,
                 plan,
                 params: bound_params,
@@ -1167,6 +1276,12 @@ impl Engine {
         let mut meter = snap.session.new_meter();
         meter.accrued = subquery_cost; // the folded constant cost (lifetime already charged)
         let rng = snap.session.statement_rng();
+        if self.session.capture_plan {
+            let mut profile = self.explain_actual.take().unwrap_or_default();
+            profile.cursor_base = subquery_cost;
+            profile.begin_frame();
+            snap.explain_actual.replace(Some(profile));
+        }
         let stream = BufferedScan {
             engine: snap,
             plan,
@@ -1339,7 +1454,15 @@ impl Engine {
             _ => self.deferred_column_names(ast)?,
         };
         let stream = DeferredResult {
-            engine: self.snapshot_engine(),
+            captured: None,
+            engine: {
+                let snap = self.snapshot_engine();
+                if self.session.capture_plan {
+                    snap.explain_actual
+                        .replace(Some(ActualCostProfile::default()));
+                }
+                snap
+            },
             query: Some(query),
             params: params.to_vec(),
             state: DeferredState::Pending,
@@ -1596,8 +1719,9 @@ impl Engine {
         // 1e), and collation is in-memory only this slice — so materialize the survivors and sort
         // them with the collation-aware decorate sorter (spec/design/collation.md §8), then wrap the
         // sorted `Vec` as an in-memory `SortedRows`. The metered costs (storage_row_read per scanned
-        // row, row_produced per windowed output) are identical to the Sorter path; the sort itself is
-        // unmetered like every sort (cost.md §3).
+        // row, row_produced per windowed output) are identical to the Sorter path; order_work applies
+        // to every survivor (cost.md §3).
+        let order_price = order_units(plan) * COSTS.order_work;
         let (total, mut sorted) = if collated {
             let mut rows: Vec<Row> = Vec::new();
             // The collated survivor buffer is sort state (memory.md §6.4).
@@ -1630,6 +1754,7 @@ impl Engine {
                         if charge.active() {
                             charge.reserve(meter, crate::memsize::row_bytes(&owned))?;
                         }
+                        meter.charge(order_price);
                         rows.push(owned);
                     }
                     Ok(true)
@@ -1746,6 +1871,7 @@ impl Engine {
                             && read(plan.order[0].col).is_some_and(|x| k.rejects_integer(x))
                         {
                             total += 1;
+                            meter.charge(order_price);
                             return Ok(());
                         }
                     }
@@ -1768,6 +1894,7 @@ impl Engine {
                     };
                     if keep {
                         total += 1;
+                        meter.charge(order_price);
                         if let (Some(k), Some(limit)) = (&keeper, row_limit)
                             && crate::spill::row_bytes(&scratch) > limit
                             && k.competitive(&scratch)
@@ -1818,14 +1945,15 @@ impl Engine {
         }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let blocking_work = meter.accrued - profile_start;
-            let scan_work = blocking_work - filter_work;
+            let filter_end = blocking_work - total * order_price;
+            let scan_work = filter_end - filter_work;
             let scan_node = select_actual_rel_node(&plan.rels[0]);
             let root = select_actual_root_node(plan);
             if root != scan_node {
                 profile.record(scan_node, scan_work);
             }
             if plan.filter.is_some() && root != "Filter" {
-                profile.record_parent("Filter".to_string(), blocking_work);
+                profile.record_parent("Filter".to_string(), filter_end);
             }
             if root != "Sort" {
                 profile.record_parent("Sort".to_string(), blocking_work);
@@ -3082,7 +3210,7 @@ impl Engine {
                 }
             };
             if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-                profile.record_parent(select_actual_root_node(plan), meter.accrued);
+                profile.record_meter(select_actual_root_node(plan), meter.accrued);
             }
             Ok(SelectResult {
                 column_names: plan.column_names.clone(),
@@ -3186,7 +3314,11 @@ impl Engine {
         let mut filter_failed = false;
         let (row_count, pages) = if do_scan {
             let mut visited = 0usize;
-            let mut visit = |node: &crate::pmap::Node, i: usize| -> Result<()> {
+            let mut selection = plan
+                .filter
+                .get()
+                .and_then(|e| pipeline::selection::Selection::bind(e, col_types, params));
+            let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
                 if visited & 255 == 0 {
                     meter.checkpoint()?;
                     let pending = COSTS.storage_row_read * visited as i64
@@ -3197,6 +3329,27 @@ impl Engine {
                         meter.guard()?;
                     }
                 }
+                let stop = end.min(i + 256 - (visited & 255));
+                if let Some(filter) = &mut selection
+                    && let Some((kept, cost)) = filter.select(node, i..stop, meter)
+                {
+                    meter.charge(cost);
+                    visited += stop - i;
+                    if spillable {
+                        for at in i..stop {
+                            let u = node.record_scan_units(at, store.shape(), cap, mask);
+                            units.pages += u.pages;
+                            units.decompress += u.decompress;
+                        }
+                    }
+                    for &pos in &filter.rows[..kept] {
+                        for &c in &gather_cols {
+                            cols[c].push(node.col_at_resolved(i + pos as usize, c)?);
+                        }
+                    }
+                    n_emit += kept;
+                    return Ok(stop - i);
+                }
                 visited += 1;
                 if spillable {
                     let u = node.record_scan_units(i, store.shape(), cap, mask);
@@ -3206,7 +3359,7 @@ impl Engine {
                 if let Some(filter) = &span {
                     match filter.keep(node, i, &mut scratch, env, meter) {
                         Ok(true) => {}
-                        Ok(false) => return Ok(()),
+                        Ok(false) => return Ok(1),
                         Err(e) => {
                             filter_failed = true;
                             return Err(e);
@@ -3222,9 +3375,9 @@ impl Engine {
                     });
                 }
                 n_emit += 1;
-                Ok(())
+                Ok(1)
             };
-            let (rows, pages, result) = store.fold_scan_masked(&b, &mut visit);
+            let (rows, pages, result) = store.fold_ranges(&b, &mut visit);
             if let Err(e) = result {
                 if e.state == SqlState::QueryCanceled {
                     // Preserve consumed work even though successful scans charge in bulk.
@@ -3257,12 +3410,21 @@ impl Engine {
         // chain pages), value_decompress × slabs, storage_row_read × row_count. On the unmetered lane (the
         // caller gates) this bulk charge reproduces the per-row accrual. The filter's operator_eval
         // was charged per scanned record inside the walk.
-        meter.charge(
-            COSTS.page_read * (pages + units.pages) as i64
-                + fetch_cost
-                + COSTS.value_decompress * units.decompress as i64
-                + COSTS.storage_row_read * row_count as i64,
-        );
+        let scan = COSTS.page_read * (pages + units.pages) as i64
+            + fetch_cost
+            + COSTS.value_decompress * units.decompress as i64
+            + COSTS.storage_row_read * row_count as i64;
+        meter.charge(scan);
+        if let Some(p) = self.explain_actual.borrow_mut().as_mut() {
+            let root = select_actual_root_node(plan);
+            let leaf = select_actual_rel_node(&plan.rels[0]);
+            if root != leaf {
+                p.record(leaf, scan);
+            }
+            if plan.filter.get().is_some() && root != "Filter" {
+                p.record_meter("Filter".into(), meter.accrued);
+            }
+        }
         // The gathered lanes are operator state, reserved once the bulk gather completes (memory.md
         // §6.5) and returned when the emission completes.
         let mut charge = meter.state_charge();
@@ -3398,6 +3560,9 @@ impl Engine {
                 )?;
                 // The same row-buffer accounting as the scalar aggregate branch (memory.md §5).
                 let mask = &plan.rel_masks[0];
+                if let Some(p) = self.explain_actual.borrow_mut().as_mut() {
+                    p.record(select_actual_rel_node(&plan.rels[0]), meter.accrued);
+                }
                 let survivors: Vec<Row> = match plan.filter.get() {
                     None => rows,
                     Some(f) => {
@@ -3412,6 +3577,9 @@ impl Engine {
                         out
                     }
                 };
+                if plan.filter.get().is_some() {
+                    self.record_actual_parent(plan, "Filter", meter.accrued);
+                }
                 let src = LaneSrc::Rows(&survivors);
                 let srows = if gset.key_cols.is_empty() {
                     vec![fold_agg_whole(
@@ -3521,6 +3689,7 @@ impl Engine {
         }
         self.record_actual_parent(plan, "Aggregate", meter.accrued);
         if !plan.order.is_empty() {
+            crate::executor::charge_order_input(meter, plan, srows.len());
             materialize_order_exprs(&mut srows, &plan.order_exprs, env, meter)?;
             let acct = meter.query.clone();
             let r = sort_rows(&mut srows, &plan.order, &acct, meter);
@@ -3694,7 +3863,12 @@ impl Engine {
 
         let (row_count, pages) = if do_scan {
             let mut visited = 0usize;
-            let mut visit = |node: &crate::pmap::Node, i: usize| -> Result<()> {
+            let mut batch = if !grouped && !spillable {
+                whole::WholeFold::bind(plan, col_types, env.params)
+            } else {
+                None
+            };
+            let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
                 if visited & 255 == 0 {
                     meter.checkpoint()?;
                     let pending = COSTS.storage_row_read * visited as i64
@@ -3706,6 +3880,14 @@ impl Engine {
                         meter.guard()?;
                     }
                 }
+                let stop = end.min(i + 256 - (visited & 255));
+                if let Some(fold) = &mut batch
+                    && let Some(kept) = fold.reduce(node, i..stop, &mut whole, meter)
+                {
+                    visited += stop - i;
+                    nsurv += kept;
+                    return Ok(stop - i);
+                }
                 visited += 1;
                 if spillable {
                     let u = node.record_scan_units(i, store.shape(), cap, mask);
@@ -3715,7 +3897,7 @@ impl Engine {
                 match &span {
                     Some(filter) => match filter.keep(node, i, &mut scratch, env, meter) {
                         Ok(true) => {}
-                        Ok(false) => return Ok(()),
+                        Ok(false) => return Ok(1),
                         Err(e) => {
                             filter_failed = true;
                             return Err(e);
@@ -3759,7 +3941,7 @@ impl Engine {
                         whole[si].fold(v, meter)?;
                     }
                     fold_live += meter.accrued - fold_start;
-                    return Ok(());
+                    return Ok(1);
                 }
                 // Read keys in grouping order, before any operands.
                 keys.clear();
@@ -3781,9 +3963,9 @@ impl Engine {
                     operand(operands[si], &mut scratch, m)
                 })?;
                 fold_live += meter.accrued - fold_start;
-                Ok(())
+                Ok(1)
             };
-            let (rows, pages, result) = store.fold_scan_masked(&b, &mut visit);
+            let (rows, pages, result) = store.fold_ranges(&b, &mut visit);
             if let Err(e) = result {
                 if e.state == SqlState::QueryCanceled {
                     // Preserve consumed work even though successful scans charge in bulk.
@@ -3824,12 +4006,17 @@ impl Engine {
         // (page_read × (nodes + chain pages); value_decompress × slabs; storage_row_read × row_count)
         // and aggregate_accumulate once per (survivor × spec). The filter's operator_eval was charged
         // per scanned row inside the walk.
-        meter.charge(
-            COSTS.page_read * (pages + units.pages) as i64
-                + fetch_cost
-                + COSTS.value_decompress * units.decompress as i64
-                + COSTS.storage_row_read * row_count as i64,
-        );
+        let scan = COSTS.page_read * (pages + units.pages) as i64
+            + fetch_cost
+            + COSTS.value_decompress * units.decompress as i64
+            + COSTS.storage_row_read * row_count as i64;
+        meter.charge(scan);
+        if let Some(p) = self.explain_actual.borrow_mut().as_mut() {
+            p.record(select_actual_rel_node(&plan.rels[0]), scan);
+            if plan.filter.get().is_some() {
+                p.record_meter("Filter".into(), meter.accrued - fold_live);
+            }
+        }
         meter.charge(COSTS.aggregate_accumulate * nsurv as i64 * plan.agg_specs.len() as i64);
 
         if let Some(table) = table {
@@ -3964,11 +4151,13 @@ impl<'a> GroupTable<'a> {
 
         Ok(())
     }
-    pub(crate) fn finish(mut self, meter: &Meter) -> Result<LaneGroups> {
+    pub(crate) fn finish(mut self, meter: &mut Meter) -> Result<LaneGroups> {
         if let Some(spill) = self.spilled {
-            return Ok(LaneGroups::Spool(
-                self.db.lane_group_finish(spill, &self.plan.agg_specs)?,
-            ));
+            return Ok(LaneGroups::Spool(self.db.lane_group_finish(
+                spill,
+                &self.plan.agg_specs,
+                meter,
+            )?));
         }
         let output = pipeline::GroupOutput::finalize(self.groups, self.plan, meter)?;
         self.charge.release_all();

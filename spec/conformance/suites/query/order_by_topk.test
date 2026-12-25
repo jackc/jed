@@ -24,7 +24,7 @@ INSERT INTO tk VALUES
 # PK input order.
 # Cost = page_read 1 + eight storage reads + three produced rows.
 # names: id
-# cost: 12
+# cost: 28
 query I nosort
 SELECT id FROM tk ORDER BY a DESC, b ASC LIMIT 3 OFFSET 2
 ----
@@ -34,7 +34,7 @@ SELECT id FROM tk ORDER BY a DESC, b ASC LIMIT 3 OFFSET 2
 
 # Explicit NULL placement and full ties. NULL a leads; within it b DESC NULLS LAST puts id5 first.
 # names: id
-# cost: 12
+# cost: 28
 query I nosort
 SELECT id FROM tk ORDER BY a ASC NULLS FIRST, b DESC NULLS LAST, id LIMIT 3
 ----
@@ -44,7 +44,7 @@ SELECT id FROM tk ORDER BY a ASC NULLS FIRST, b DESC NULLS LAST, id LIMIT 3
 
 # K >= cardinality is the full stable order, then the ordinary OFFSET window applies.
 # names: id
-# cost: 16
+# cost: 32
 query I nosort
 SELECT id FROM tk ORDER BY a, id LIMIT 20 OFFSET 1
 ----
@@ -58,7 +58,7 @@ SELECT id FROM tk ORDER BY a, id LIMIT 20 OFFSET 1
 
 # A large OFFSET retains every input row but returns an empty window without integer truncation.
 # names: id
-# cost: 9
+# cost: 41
 query I nosort
 SELECT id FROM tk ORDER BY a DESC LIMIT 2 OFFSET 100
 ----
@@ -66,7 +66,7 @@ SELECT id FROM tk ORDER BY a DESC LIMIT 2 OFFSET 100
 # Expression keys are evaluated for every post-filter row before top-k reduction. `a + b` is one
 # operator_eval per row; NULL results sort last. Cost = 1 + 8 reads + 8 evals + 3 produced.
 # names: id
-# cost: 20
+# cost: 36
 query I nosort
 SELECT id FROM tk ORDER BY a + b, id DESC LIMIT 3
 ----
@@ -76,8 +76,7 @@ SELECT id FROM tk ORDER BY a + b, id DESC LIMIT 3
 
 # Collated keys build every UCA decoration before selection. unicode orders a < A < ä < b < n < ñ < z.
 # names: id
-# Per-row keys add 8 (cost.md §3 "sort_key / hash_key"): 12 before them.
-# cost: 20
+# cost: 36
 query I nosort
 SELECT id FROM tk ORDER BY s COLLATE "unicode", id LIMIT 3
 ----

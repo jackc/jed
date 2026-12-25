@@ -377,6 +377,7 @@ func (r *Rows) Close() error {
 		return nil
 	}
 	r.closed = true
+	r.profile = nil
 	r.valid = false
 	r.done = nil
 	r.cancelErr = nil

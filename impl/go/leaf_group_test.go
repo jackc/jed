@@ -11,15 +11,15 @@ import (
 func TestLeafGroupMasks(t *testing.T) {
 	const size = 263
 	for _, width := range []int{0, 1, 2, 4} {
-		r := paxRegion{width: 4, bitmap: make([]byte, (size+7)/8)}
+		r := paxRegion{exc: &paxExceptions{}, width: 4, bitmap: make([]byte, (size+7)/8)}
 		if width == 4 {
 			r.body = make([]byte, 4*size)
 		} else {
 			r.isFOR, r.forBW, r.forBase = true, width, 1<<31-3
 			r.forOff = make([]byte, width*size)
-			r.pfRows = []byte{0, 64, 1, 0}
-			r.pfBodies = []byte{0, 0, 0, 0, 255, 255, 255, 255}
-			r.pfShift, r.pfMask = 3, math.MaxUint64
+			r.exc.rows = []byte{0, 64, 1, 0}
+			r.exc.bodies = []byte{0, 0, 0, 0, 255, 255, 255, 255}
+			r.exc.shift, r.exc.mask = 3, math.MaxUint64
 		}
 		var keys [size]int64
 		const missing = 1 << 40

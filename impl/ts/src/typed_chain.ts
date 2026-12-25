@@ -31,7 +31,8 @@ import type { Row, TableStore } from "./storage.ts";
 import { Decimal } from "./decimal.ts";
 import { floatTotalCmp, decimalValue, intValue, nullValue, textValue } from "./value.ts";
 import { isDecimal, isText, isBool, isFloat, isInteger, minOf, maxOf } from "./types.ts";
-import { bindPredicate, chargeText, TextSlot } from "./pipeline_text.ts";
+import { bindPredicate, bindSubstringKey, chargeText, TextSlot } from "./pipeline_text.ts";
+import { bindIntegerGroups } from "./integer_groups.ts";
 import { GroupIndex } from "./typed_group_keys.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
 
@@ -293,6 +294,15 @@ function bindProject(
       cols.push(null);
       continue;
     }
+    if (direct && c < plan.groupKeys.length && expr.kind === "scalarFunc") {
+      const slice = bindSubstringKey(expr, text);
+      if (!slice) return null;
+      ops.push(slice.read);
+      aliases.push(slice.slot);
+      cols.push(null);
+      emitCost += COSTS.operatorEval;
+      continue;
+    }
     const slot = expr.kind === "column" ? text[expr.index] : undefined;
     aliases.push(slot);
     if (slot) {
@@ -391,7 +401,21 @@ function textInputs(store: TableStore | null, mask: boolean[]) {
 
 // A terminal projection suspends after each output. Only the current
 // source position can be declined, even if earlier rows were returned.
-export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Meter) {
+export type ChainCosts = { scan: bigint; stages: { filter: bigint; output: bigint }[] };
+export function chainCosts(n: number): ChainCosts {
+  return { scan: 0n, stages: Array.from({ length: n }, () => ({ filter: 0n, output: 0n })) };
+}
+function dynamicUnits(work: BatchWork) {
+  return work.units + BigInt(work.decimal) * COSTS.decimalWork;
+}
+
+export function bindTerminal(
+  plans: SelectPlan[],
+  store: TableStore,
+  meter: Meter,
+  costs?: ChainCosts,
+) {
+  const trial = costs && chainCosts(plans.length);
   const body = plans[0]!;
   const inputs = new IntegerInputs(store.columnTypes(), body.filter, body.projections);
   const work: BatchWork = { units: 0n, decimal: 0 };
@@ -422,9 +446,13 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
     let reached = 0;
     let skip = false;
     for (const s of stages) {
+      const charge = trial?.stages[reached];
+      if (charge) charge.filter = 0n;
       if (s.pass) {
+        const start = charge ? dynamicUnits(work) : 0n;
         work.units += s.testCost;
         const pass = s.pass(node, i);
+        if (charge) charge.filter = dynamicUnits(work) - start;
         if (pass === null) return -1;
         if (!pass) break;
       }
@@ -432,13 +460,22 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
         skip = true;
         break;
       }
+      const start = charge ? dynamicUnits(work) : 0n;
       work.units += s.emitCost;
       if (!projectSlots(s, node, i)) return -1;
+      if (charge) charge.output = dynamicUnits(work) - start;
       reached++;
       i = 0;
     }
     if (!addDecimalWork(work)) return -1;
     meter.charge(work.units);
+    if (costs && trial) {
+      costs.scan += COSTS.storageRowRead;
+      for (let j = 0; j <= reached && j < stages.length; j++) {
+        costs.stages[j]!.filter += trial.stages[j]!.filter;
+        if (j < reached) costs.stages[j]!.output += trial.stages[j]!.output;
+      }
+    }
     for (let j = 0; j < reached; j++) {
       if (--stages[j]!.left === 0) done = true;
     }
@@ -522,6 +559,7 @@ export function bindTerminal(plans: SelectPlan[], store: TableStore, meter: Mete
         COSTS.valueDecompress * BigInt(u.slabs) +
         COSTS.indexFetch * BigInt(store.pointFetches(bound)),
     );
+    if (costs) costs.scan = meter.accrued;
     let failed = false;
     yield* store
       .scanRowsStepsIter(bound, false)
@@ -588,6 +626,7 @@ export function* typedChainSteps(
   entry: number,
   work: number,
   meter: Meter,
+  costs?: ChainCosts,
 ): Steps<GroupOutput | null> {
   const leaf = producers[0] ?? plan;
   const base = "store" in source && source.bound ? source : null;
@@ -598,6 +637,11 @@ export function* typedChainSteps(
   const variable = base?.store.anySpillableTouched(mask);
   const dynamic: BatchWork = { units: 0n, decimal: 0 };
   const { reads, text: sourceText } = textInputs("store" in source ? source.store : null, mask);
+  // TextSlot.read validates all touched text before the filter and
+  // declines non-bare spans. Only other variable inputs can add units
+  // on a packed leaf. Decoded rows still use the full mask.
+  const checkUnits =
+    variable && base!.store.anySpillableTouched(mask.map((used, i) => used && !sourceText[i]));
   let text = sourceText;
   const data = "data" in source ? source.data : null;
   const input: Slots | undefined = data
@@ -783,6 +827,11 @@ export function* typedChainSteps(
       : admit(filtered + Math.max(state, rows));
   }
 
+  const integers =
+    base && !eager && !variable && reads.length === 0 && stages[0]!.emitCost === 0n
+      ? bindIntegerGroups(plan, inputs.types, groups, folds, values[0], create)
+      : null;
+
   function batch(node: PNode | null, first: number, end: number) {
     meter.guard();
     inputs.reset(first);
@@ -796,12 +845,27 @@ export function* typedChainSteps(
     }
     dynamic.units = 0n;
     dynamic.decimal = 0;
+    if (integers && node?.packed && first < end) {
+      const stage = stages[0]!;
+      const n = integers.batch(node, node.packed, first, end, stage.pass, meter);
+      if (n < 0 || !addDecimalWork(dynamic)) return false;
+      const scan = BigInt(end - first) * COSTS.storageRowRead;
+      const filter = integers.filterCost ?? dynamic.units + BigInt(end - first) * stage.testCost;
+      kept += n;
+      meter.charge(scan + filter + BigInt(n) * unit);
+      if (costs) {
+        costs.scan += scan;
+        costs.stages[0]!.filter += filter;
+      }
+      return true;
+    }
     const units = { pages: 0, decompress: 0 };
     const step = first <= end ? 1 : -1;
     next: for (let i = first; i !== end; i += step) {
       if (done && !data) break;
       scanned++;
-      if (variable) base!.store.laneScanUnits(node!, i, mask, units);
+      if (variable && (checkUnits || !node!.packed))
+        base!.store.laneScanUnits(node!, i, mask, units);
       const size = eager ? rowBytesMasked(node!.vals[i]!, mask) : 0;
       eagerInput += size;
       for (let c = 0; c < reads.length; c++) if (!reads[c]!.read(node!, i)) return false;
@@ -824,10 +888,14 @@ export function* typedChainSteps(
         position++;
       }
       let j = i;
+      let index = 0;
       for (const s of stages) {
+        const charge = costs?.stages[index++];
         s.tested++;
         if (s.pass) {
+          const start = charge ? dynamicUnits(dynamic) : 0n;
           const pass = s.pass(node, j);
+          if (charge) charge.filter += dynamicUnits(dynamic) - start;
           if (pass === null) return false;
           if (!pass) continue next;
         }
@@ -838,18 +906,22 @@ export function* typedChainSteps(
         }
         if (s.left === 0) continue next;
         if (--s.left === 0) done = true;
+        const start = charge ? dynamicUnits(dynamic) : 0n;
         if (!projectSlots(s, node, j)) return false;
+        if (charge) charge.output += dynamicUnits(dynamic) - start;
         s.emitted++;
         j = 0;
       }
       tested++;
       if (pass) {
+        const start = costs ? dynamicUnits(dynamic) : 0n;
         const accepted = pass(node, j);
+        if (costs) costs.stages[producers.length]!.filter += dynamicUnits(dynamic) - start;
         if (accepted === null) return false;
         if (!accepted) continue;
       }
       const at = groups.probe(j) ?? create();
-      hashBytes += groups.payload;
+      hashBytes += groups.hashUnits;
       if (at < 0) return false;
       folded++;
       survivors += size;
@@ -947,6 +1019,17 @@ export function* typedChainSteps(
     }
     if (data && !resident(data)) return false;
     meter.charge(pending);
+    if (costs) {
+      if (!data) costs.scan += BigInt(scanned) * COSTS.storageRowRead;
+      if (variable)
+        costs.scan +=
+          BigInt(units.pages) * COSTS.pageRead + BigInt(units.decompress) * COSTS.valueDecompress;
+      for (const [i, s] of stages.entries()) {
+        costs.stages[i]!.filter += BigInt(s.tested) * s.testCost;
+        costs.stages[i]!.output += BigInt(s.emitted - s.previous) * s.emitCost;
+      }
+      costs.stages[producers.length]!.filter += BigInt(tested) * testCost;
+    }
     return true;
   }
   if ("store" in source) {
@@ -960,11 +1043,15 @@ export function* typedChainSteps(
         COSTS.valueDecompress * BigInt(units.slabs) +
         COSTS.indexFetch * BigInt(store.pointFetches(bound)),
     );
+    if (costs) costs.scan = meter.accrued;
     if (!keys.length && create() < 0) return null;
+    // Derived key slots can borrow the same page as their inputs.
+    // Drop every view before advancing the cursor.
+    const borrowed = Array.from(new Set([...reads, ...text]));
     const cursor = store.scanRowsStepsIter(bound, direct ? false : leaf.phys.pkReverse);
     yield* cursor.foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
       declined = !batch(node, first, end);
-      for (const lane of reads) lane.release();
+      for (const lane of borrowed) lane?.release();
       return !declined && !done;
     });
     if (declined) return null;
@@ -972,6 +1059,7 @@ export function* typedChainSteps(
     const scan = COSTS.cteScanRow * BigInt(data.length);
     if (!admit(mixed && (work || producers.length) ? 2 * original : original)) return null;
     meter.charge(scan);
+    if (costs) costs.scan = scan;
     for (const block of data.blocks) {
       const n = block[0]!.length;
       if (shouldCooperate(n)) yield COOPERATE;
@@ -980,6 +1068,7 @@ export function* typedChainSteps(
     }
   }
   cancellationCheckpoint();
+  if (plan.groupKeys.length) meter.charge(BigInt(groups.size) * COSTS.stateEntry);
   const result = yield* finalizeGroups(groups.size, groups.columns(), folds);
   if (mixed && !mixedOverlap(groupBytes(result))) return null;
   meter.releaseQuery(held);

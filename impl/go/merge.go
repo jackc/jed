@@ -1309,7 +1309,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 			cunits += int64(store.WriteCompressUnits(a.newKey, a.newRow))
 		}
 	}
-	meter.Charge(costs.ValueCompress * cunits)
+	meter.Charge(costs.RowWrite*int64(len(actions)) + costs.ValueCompress*cunits)
 	if err := meter.Checkpoint(); err != nil {
 		return outcome{}, err
 	}

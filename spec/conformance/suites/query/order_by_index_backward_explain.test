@@ -122,7 +122,7 @@ SELECT id, a FROM r WHERE a IN (3, 17, 30) ORDER BY a DESC LIMIT 4 OFFSET 13
 17
 
 # The DESC index walked backward for ASC order: the NULL group last, PK-ascending.
-# cost: 608
+# cost: 3008
 query II nosort
 SELECT id, c FROM r ORDER BY c LIMIT 7 OFFSET 593
 ----
@@ -192,12 +192,12 @@ EXPLAIN SELECT id, a FROM r ORDER BY a DESC, id DESC LIMIT 3
 Limit
 limit=3
 3
-604
+1804
 1
 Sort
 keys=2, top-k=3
 600
-601
+1801
 2
 Scan r
 Full scan; touched=2
@@ -263,22 +263,17 @@ EXPLAIN SELECT id, a, b FROM r WHERE a = 5 ORDER BY a DESC, b DESC, id LIMIT 4
 Limit
 limit=4
 3
-109
+110
 1
-Sort
-keys=3, top-k=4
-3
-106
-2
 Filter
 conjuncts=1
 3
-106
-3
+107
+2
 Scan r
-Index bound: using r_a; touched=3
+Index bound: using r_ab; touched=3; ordered: index order: r_ab (reverse)
 3
-103
+104
 
 query ITTII nosort
 EXPLAIN SELECT id, c FROM r ORDER BY c, id LIMIT 6
@@ -302,7 +297,7 @@ EXPLAIN SELECT id, a FROM r ORDER BY a DESC
 Sort
 keys=1
 600
-1201
+6001
 1
 Scan r
 Full scan; touched=2

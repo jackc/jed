@@ -1,3 +1,4 @@
+import { arrayTraversal } from "./eval_ops.ts";
 import { runSync, type Steps } from "./execution.ts";
 // Encoded-span predicates for the columnar lanes (spec/design/packed-leaf.md §11 Track A4).
 //
@@ -248,6 +249,7 @@ type SpanAtom = { expr: RExpr; col: number } & (
       kind: "arrayOp";
       op: ArrayOpKind;
       elem: ElemCodec;
+      kCount: bigint;
       kElems: Uint8Array[];
       kHasNull: boolean;
       base: bigint;
@@ -452,7 +454,15 @@ function evalSpan(a: SpanAtom, n: PNode, i: number, m: Meter): boolean | null {
   const colHasNull = arrayElementSpans(buf, start, end, a.elem, a.spans);
   if (colHasNull === null) return null;
   m.guard();
-  m.charge(a.base);
+  // Validated array dimensions include NULLs omitted from the spans.
+  let cardinality = a.spans.length / 2;
+  if (colHasNull) {
+    cardinality = 1;
+    const view = new DataView(buf.buffer, buf.byteOffset + start, end - start);
+    for (let d = 0; d < buf[start]!; d++) cardinality *= view.getUint32(2 + 8 * d);
+  }
+  m.charge(a.base + arrayTraversal(BigInt(cardinality), a.kCount));
+  m.guard();
   const spans = a.spans;
   const inCol = (kb: Uint8Array): boolean => {
     for (let s = 0; s < spans.length; s += 2) {
@@ -819,6 +829,7 @@ function compileSpanAtom(
         kind: "arrayOp",
         op,
         elem,
+        kCount: BigInt(k.value.elements.length),
         kElems,
         kHasNull,
         base: COSTS.operatorEval + k.charge,

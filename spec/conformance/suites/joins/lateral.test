@@ -30,7 +30,7 @@ INSERT INTO lc VALUES (1, '{10,20}'), (2, '{}'), (3, '{30}')
 # generate_series(1, lt.n) re-runs per lt row; lt.id=2 (n=0) yields zero rows. The single-column
 # function-alias rule names the column after the alias (g).
 # names: id, g
-# cost: 14
+# cost: 54
 query II nosort
 SELECT lt.id, g FROM lt CROSS JOIN generate_series(1, lt.n) AS g ORDER BY lt.id, g
 ----
@@ -47,7 +47,7 @@ SELECT lt.id, g FROM lt CROSS JOIN generate_series(1, lt.n) AS g ORDER BY lt.id,
 
 # B — the EXPLICIT LATERAL keyword before the SRF is accepted and redundant (same result as A).
 # names: id, g
-# cost: 14
+# cost: 54
 query II nosort
 SELECT lt.id, g FROM lt CROSS JOIN LATERAL generate_series(1, lt.n) AS g ORDER BY lt.id, g
 ----
@@ -64,7 +64,7 @@ SELECT lt.id, g FROM lt CROSS JOIN LATERAL generate_series(1, lt.n) AS g ORDER B
 
 # C — a LATERAL sub-SELECT derived table (FROM-less body) referencing the earlier sibling lt.
 # names: id, x
-# cost: 13
+# cost: 37
 query II nosort
 SELECT lt.id, s.x FROM lt CROSS JOIN LATERAL (SELECT lt.n + 100 AS x) s ORDER BY lt.id
 ----
@@ -78,7 +78,7 @@ SELECT lt.id, s.x FROM lt CROSS JOIN LATERAL (SELECT lt.n + 100 AS x) s ORDER BY
 # D — [INNER] JOIN LATERAL ... ON: the ON predicate filters the dependent rows (g is a local column
 # of the combined row). lt.id=2 (n=0) drops out (no row passes / generated).
 # names: id, g
-# cost: 17
+# cost: 41
 query II nosort
 SELECT lt.id, g FROM lt JOIN generate_series(1, lt.n) AS g ON g > 1 ORDER BY lt.id, g
 ----
@@ -92,7 +92,7 @@ SELECT lt.id, g FROM lt JOIN generate_series(1, lt.n) AS g ON g > 1 ORDER BY lt.
 # E — LEFT JOIN LATERAL ... ON true keeps every left row, NULL-extending it when the lateral side
 # yields ZERO rows (lt.id=2, n=0). The common "optional explode".
 # names: id, g
-# cost: 15
+# cost: 63
 query II nosort
 SELECT lt.id, g FROM lt LEFT JOIN generate_series(1, lt.n) AS g ON true ORDER BY lt.id, g
 ----
@@ -112,7 +112,7 @@ NULL
 # F — implicitly-lateral unnest: explode an array column (the natural FROM t, unnest(t.arr) shape).
 # The empty array (lc.id=2) yields zero rows.
 # names: id, u
-# cost: 10
+# cost: 34
 query II nosort
 SELECT lc.id, u FROM lc CROSS JOIN unnest(lc.arr) AS u ORDER BY lc.id, u
 ----
@@ -125,7 +125,7 @@ SELECT lc.id, u FROM lc CROSS JOIN unnest(lc.arr) AS u ORDER BY lc.id, u
 
 # G — LEFT JOIN unnest ON true: the empty array (lc.id=2) NULL-extends rather than dropping the row.
 # names: id, u
-# cost: 11
+# cost: 43
 query II nosort
 SELECT lc.id, u FROM lc LEFT JOIN unnest(lc.arr) AS u ON true ORDER BY lc.id, u
 ----
@@ -140,7 +140,7 @@ NULL
 
 # H — a LATERAL (VALUES …) body: the values reference the earlier sibling lt (general expressions).
 # names: id, x
-# cost: 19
+# cost: 67
 query II nosort
 SELECT lt.id, v.x FROM lt CROSS JOIN LATERAL (VALUES (lt.n), (lt.n + 100)) AS v(x) ORDER BY lt.id, v.x
 ----
@@ -160,7 +160,7 @@ SELECT lt.id, v.x FROM lt CROSS JOIN LATERAL (VALUES (lt.n), (lt.n + 100)) AS v(
 # I — CHAINED laterals: the second lateral (b) references the FIRST lateral's output column (a.g),
 # so a lateral item's correlation scope is the cumulative left prefix.
 # names: id, g, h
-# cost: 16
+# cost: 40
 query III nosort
 SELECT lt.id, a.g, b.h FROM lt CROSS JOIN LATERAL (SELECT lt.n AS g) a CROSS JOIN LATERAL (SELECT a.g + 1 AS h) b ORDER BY lt.id
 ----
@@ -176,7 +176,7 @@ SELECT lt.id, a.g, b.h FROM lt CROSS JOIN LATERAL (SELECT lt.n AS g) a CROSS JOI
 
 # J — a lateral body referencing a column from TWO FROM items back (a, across the b join).
 # names: id, id, c
-# cost: 35
+# cost: 107
 query III nosort
 SELECT a.id, b.id, s.c FROM lt a CROSS JOIN lt b CROSS JOIN LATERAL (SELECT a.n + b.n AS c) s ORDER BY a.id, b.id
 ----
@@ -211,7 +211,7 @@ SELECT a.id, b.id, s.c FROM lt a CROSS JOIN lt b CROSS JOIN LATERAL (SELECT a.n 
 # K — the canonical top-N-per-group: a LATERAL subquery with ORDER BY + LIMIT, correlated to the
 # left row. Here: the greatest n in lt that does not exceed lt.n.
 # names: id, n
-# cost: 31
+# cost: 67
 query II nosort
 SELECT lt.id, top.n FROM lt CROSS JOIN LATERAL (SELECT o.n FROM lt o WHERE o.n <= lt.n ORDER BY o.n DESC LIMIT 1) top ORDER BY lt.id
 ----
@@ -225,7 +225,7 @@ SELECT lt.id, top.n FROM lt CROSS JOIN LATERAL (SELECT o.n FROM lt o WHERE o.n <
 # O — a RIGHT JOIN to an UNcorrelated table function (its args do not reference the left side) is
 # NOT a dependent join, so it is materialized once and allowed (PG); every right row is kept.
 # names: id, g
-# cost: 12
+# cost: 60
 query II nosort
 SELECT lt.id, g FROM lt RIGHT JOIN generate_series(1, 2) AS g ON true ORDER BY lt.id, g
 ----
@@ -329,7 +329,7 @@ SELECT lt.id, (SELECT sum(v.k) FROM lt x RIGHT JOIN LATERAL (VALUES (lt.n), (lt.
 
 # The lateral item references an earlier comma item: the comma item holding the RIGHT JOIN is joined
 # to lc per lc row (an empty array yields no row, so lc 2 contributes nothing).
-# cost: 43
+# cost: 67
 query III nosort
 SELECT lc.id, lt.id, u FROM lc, lt RIGHT JOIN unnest(lc.arr) u ON lt.n * 10 = u ORDER BY 1, 3
 ----
@@ -343,7 +343,7 @@ NULL
 3
 30
 
-# cost: 57
+# cost: 137
 query III nosort
 SELECT lc.id, lt.id, u FROM lc, lt FULL JOIN unnest(lc.arr) u ON lt.n * 10 = u ORDER BY 1, 2, 3
 ----
@@ -378,7 +378,7 @@ NULL
 3
 30
 
-# cost: 34
+# cost: 58
 query III nosort
 SELECT lt.id, x.id, s.m FROM lt, lt x RIGHT JOIN LATERAL (SELECT lt.n AS m) s ON x.id = s.m ORDER BY 1, 2
 ----
@@ -393,7 +393,7 @@ NULL
 3
 
 # A comma ends the RIGHT JOIN's left side: a later comma item may reference it again.
-# cost: 10
+# cost: 18
 query II nosort
 SELECT lt.id, s2.g FROM lt RIGHT JOIN LATERAL (SELECT 1 AS k) s ON lt.id = s.k, LATERAL (SELECT lt.n AS g) s2 ORDER BY 1
 ----

@@ -43,7 +43,7 @@ CREATE INDEX t_v_idx ON t (v)
 
 # the same query now index-bounds: index node(1) + 4 point lookups(4) + 4 index_fetch(4 × 32) + 4 rows
 # + 4 filter evals + 4 produced = 145 — identical rows, lower cost (the planner USES the temp index)
-# cost: 145
+# cost: 177
 query I nosort
 SELECT id FROM t WHERE v = 3 ORDER BY id
 ----

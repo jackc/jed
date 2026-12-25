@@ -167,11 +167,10 @@ affects only future rows. A statement resolves only the defaults it can apply, s
 function is `42883` only for a statement that would call it.
 
 **Cost.** A constant default is pre-evaluated, so applying one evaluates no expression tree — an
-`INSERT` with only literal defaults accrues the same zero cost as one with literal values (a
+`INSERT` with only literal defaults accrues the same base write cost as one with literal values (a
 general expression *slot*, grammar.md §16, charges like an expression default). An
 **expression default** evaluates a tree per row, so each application accrues `operator_eval` per
-interior node (and the function's own units) — the same documented exception `CHECK` carries to
-"VALUES inserts cost zero" (§4.4, grammar.md §12, CLAUDE.md §13). The ceiling (`max_cost`) aborts
+interior node (and the function's own units) in addition to the ordinary write charge (§4.4, grammar.md §12, CLAUDE.md §13). The ceiling (`max_cost`) aborts
 mid-evaluation deterministically.
 
 **Explicit all-default INSERT.** `INSERT INTO t DEFAULT VALUES` inserts exactly one row with every
@@ -377,8 +376,7 @@ definition order). The first FALSE aborts the statement with `23514`; nothing is
 **Cost.** A check evaluation is ordinary expression evaluation through the metered
 evaluator: `operator_eval` per interior node (and `decimal_work` where decimal arithmetic
 fires), per check, per candidate row ([cost.md](cost.md) §3). An `INSERT … VALUES` into a
-checked table therefore accrues nonzero cost — the documented exception to "VALUES inserts
-cost zero". The ceiling (`max_cost`) aborts mid-validation deterministically like any other
+checked table therefore pays evaluation cost in addition to `row_write`. The ceiling (`max_cost`) aborts mid-validation deterministically like any other
 expression work.
 
 ### 4.5 Persistence

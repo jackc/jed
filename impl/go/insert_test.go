@@ -113,7 +113,7 @@ func TestInsertSelectParamInSourceWhere(t *testing.T) {
 	}
 }
 
-func TestInsertSelectCostIsEmbeddedSelectCost(t *testing.T) {
+func TestInsertSelectCostIncludesSourceAndWrites(t *testing.T) {
 	t.Parallel()
 	db := dbWith(
 		t,
@@ -122,10 +122,10 @@ func TestInsertSelectCostIsEmbeddedSelectCost(t *testing.T) {
 		"CREATE TABLE dst (id i32 PRIMARY KEY, a i16, b i64)",
 	)
 	// 1 page_read (src is one leaf) + 3 scanned + 3 produced + 0 projection (bare columns) = 7;
-	// storing the rows is unmetered.
+	// three logical writes add 48 units.
 	out := mustCreate(t, db, "INSERT INTO dst SELECT id, a, b FROM src")
-	if out.Kind != outcomeStatement || out.Cost != 7 {
-		t.Errorf("got kind=%v cost=%d, want statement cost=7", out.Kind, out.Cost)
+	if out.Kind != outcomeStatement || out.Cost != 55 {
+		t.Errorf("got kind=%v cost=%d, want statement cost=55", out.Kind, out.Cost)
 	}
 }
 

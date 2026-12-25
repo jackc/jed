@@ -23,6 +23,10 @@ use crate::value::Value;
 /// Implemented by the executor's `StreamingScan`; kept as a trait so `cursor.rs` does not depend on
 /// the executor's plan/engine internals.
 pub(crate) trait RowStream {
+    fn finish_plan(&mut self, _plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>) {}
+    fn deferred_plan(&self) -> &[crate::PlanNode] {
+        &[]
+    }
     /// The next projected output row, `Ok(None)` at end. May raise mid-drain (a `54P01` cost abort,
     /// a `57014` cancellation, or an arithmetic trap) — surfaced as the statement's error
     /// (streaming.md §6).
@@ -92,6 +96,18 @@ impl Cursor {
                 Ok(row)
             }
             Cursor::Streaming(s) => s.next_row(),
+        }
+    }
+
+    pub(crate) fn finish_plan(&mut self, plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>) {
+        if let Cursor::Streaming(s) = self {
+            s.finish_plan(plan)
+        }
+    }
+    pub(crate) fn deferred_plan(&self) -> &[crate::PlanNode] {
+        match self {
+            Cursor::Streaming(s) => s.deferred_plan(),
+            Cursor::Buffered { .. } => &[],
         }
     }
 

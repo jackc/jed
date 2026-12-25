@@ -281,3 +281,25 @@ func TestBufferPoolInvalidateDuringLoadPreventsStaleReinsertion(t *testing.T) {
 		t.Fatalf("cached page = %d, want fresh 91 (old flight replaced it)", fresh.page)
 	}
 }
+
+func TestBufferPoolScanPrefix(t *testing.T) {
+	t.Parallel()
+	pool := newBufferPool(2 * testLeaf)
+	loads := 0
+	for range 3 {
+		var prior uint64
+		for page := uint32(1); page <= 4; page++ {
+			n, err := pool.getOrLoadAfter(page, prior, counting(&loads, page))
+			if err != nil || n.page != page {
+				t.Fatalf("page %d: %v %v", page, n, err)
+			}
+			prior += uint64(n.residentBytes())
+		}
+	}
+	if loads != 8 || !pool.contains(1) || !pool.contains(2) || pool.resident() != 2 {
+		t.Fatalf("expected two hot pages, %d loads", loads)
+	}
+	if _, err := pool.getOrLoad(4, counting(&loads, 4)); err != nil || !pool.contains(4) {
+		t.Fatalf("point admission: %v", err)
+	}
+}

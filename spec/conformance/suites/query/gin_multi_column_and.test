@@ -38,7 +38,7 @@ INSERT INTO t SELECT g, NULL, NULL, NULL, NULL FROM generate_series(1001, 1060) 
 
 # ---- ALL-mode columns: one skip-scan over every column's terms --------------------------------------
 
-# cost: 129
+# cost: 208
 query I nosort
 SELECT id FROM t WHERE a @> '{1}' AND b @> '{x}' ORDER BY id
 ----
@@ -46,7 +46,7 @@ SELECT id FROM t WHERE a @> '{1}' AND b @> '{x}' ORDER BY id
 3
 9
 
-# cost: 91
+# cost: 131
 query I nosort
 SELECT id FROM t WHERE a @> '{1,2}' AND d ? 'k' ORDER BY id
 ----
@@ -61,7 +61,7 @@ SELECT id FROM t WHERE 1 = ANY(a) AND b = '{x}' AND d @> '{"k": 1}' ORDER BY id
 
 # ---- a mode ANY column is intersected after -------------------------------------------------------
 
-# cost: 85
+# cost: 148
 query I nosort
 SELECT id FROM t WHERE a && '{3,7}' AND b @> '{y}' ORDER BY id
 ----
@@ -69,7 +69,7 @@ SELECT id FROM t WHERE a && '{3,7}' AND b @> '{y}' ORDER BY id
 8
 
 # `<@` gathers its elements and the empty item
-# cost: 209
+# cost: 339
 query I nosort
 SELECT id FROM t WHERE a <@ '{1,2}' AND b && '{x,z}' ORDER BY id
 ----
@@ -86,7 +86,7 @@ SELECT id FROM t WHERE a @> NULL::i32[] AND b @> '{x}' ORDER BY id
 ----
 
 # a column the index cannot enumerate is left to the residual; the other still gathers
-# cost: 233
+# cost: 315
 query I nosort
 SELECT id FROM t WHERE a @> '{}' AND b @> '{x}' ORDER BY id
 ----
@@ -97,7 +97,7 @@ SELECT id FROM t WHERE a @> '{}' AND b @> '{x}' ORDER BY id
 9
 
 # every column falls back: the full scan
-# cost: 227
+# cost: 283
 query I nosort
 SELECT id FROM t WHERE a @> '{}' AND d @> '{}' ORDER BY id
 ----
@@ -110,14 +110,14 @@ SELECT id FROM t WHERE a @> '{}' AND d @> '{}' ORDER BY id
 10
 
 # a column's first conjunct bounds it; the second is residual
-# cost: 131
+# cost: 258
 query I nosort
 SELECT id FROM t WHERE a @> '{1}' AND a && '{3,7}' AND b @> '{x}' ORDER BY id
 ----
 3
 
 # a non-GIN conjunct stays residual
-# cost: 172
+# cost: 239
 query I nosort
 SELECT id FROM t WHERE n > 2 AND a @> '{1}' AND b && '{x,y}' ORDER BY id
 ----
@@ -126,7 +126,7 @@ SELECT id FROM t WHERE n > 2 AND a @> '{1}' AND b && '{x,y}' ORDER BY id
 
 # ---- UPDATE / DELETE --------------------------------------------------------------------------------
 
-# cost: 128
+# cost: 250
 query II nosort
 UPDATE t SET n = n + 100 WHERE a @> '{2}' AND b @> '{x}' RETURNING id, n
 ----
@@ -137,7 +137,7 @@ UPDATE t SET n = n + 100 WHERE a @> '{2}' AND b @> '{x}' RETURNING id, n
 4
 104
 
-# cost: 44
+# cost: 69
 statement ok
 DELETE FROM t WHERE a @> '{7}' AND d ? 'j'
 

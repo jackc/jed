@@ -1631,6 +1631,8 @@ export type SavepointFrame = {
 // Passed to (db.newSession). An absent field takes its default. The entropy/clock sources are the
 // handle's Environment's (spec/design/environment.md §4), not a session setting.
 export type SessionOptions = {
+  /** Include the selected read plan and estimates in Rows.stats. */
+  capturePlan?: boolean;
   // Typed extension values fixed for this session (session.md §6.1).
   bindings?: readonly SessionBinding[];
   maxScalarBytes?: bigint;

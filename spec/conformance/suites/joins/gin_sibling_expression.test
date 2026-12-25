@@ -38,7 +38,7 @@ statement ok
 INSERT INTO d SELECT g, NULL, NULL, NULL FROM generate_series(1001, 1060) g
 
 # an array constructor over a sibling scalar
-# cost: 180
+# cost: 229
 query II nosort
 SELECT p.id, d.id FROM p JOIN d ON d.tags @> ARRAY[p.term] ORDER BY p.id, d.id
 ----
@@ -48,7 +48,7 @@ SELECT p.id, d.id FROM p JOIN d ON d.tags @> ARRAY[p.term] ORDER BY p.id, d.id
 11
 
 # array concatenation of two sibling columns
-# cost: 504
+# cost: 632
 query II nosort
 SELECT p.id, d.id FROM p JOIN d ON d.tags && (p.q || p.r) ORDER BY p.id, d.id
 ----
@@ -64,7 +64,7 @@ SELECT p.id, d.id FROM p JOIN d ON d.tags && (p.q || p.r) ORDER BY p.id, d.id
 10
 
 # arithmetic over a sibling scalar, as the membership's scalar
-# cost: 126
+# cost: 150
 query II nosort
 SELECT p.id, d.id FROM p JOIN d ON p.term + 1 = ANY(d.tags) ORDER BY p.id, d.id
 ----
@@ -76,7 +76,7 @@ SELECT p.id, d.id FROM p JOIN d ON p.term + 1 = ANY(d.tags) ORDER BY p.id, d.id
 10
 
 # a jsonb key built from a sibling column; a LEFT join extends the misses with NULLs
-# cost: 51
+# cost: 83
 query II nosort
 SELECT p.id, d.id FROM p LEFT JOIN d ON d.doc ? (p.key || 'b') ORDER BY p.id, d.id
 ----
@@ -90,7 +90,7 @@ NULL
 NULL
 
 # an operand reading the inner's own column is not a sibling bound (nested loop over a full scan)
-# cost: 7320
+# cost: 7600
 query II nosort
 SELECT p.id, d.id FROM p JOIN d ON d.tags @> (d.alt || p.q) ORDER BY p.id, d.id
 ----

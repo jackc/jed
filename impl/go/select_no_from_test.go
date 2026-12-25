@@ -161,8 +161,8 @@ func TestNoFromInsertSelectSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("INSERT INTO t SELECT 3: %v", err)
 	}
-	if out.Cost != 1 { // exactly the embedded SELECT's cost
-		t.Errorf("INSERT ... SELECT cost = %d, want 1", out.Cost)
+	if out.Cost != 17 { // one source row plus one write
+		t.Errorf("INSERT ... SELECT cost = %d, want 17", out.Cost)
 	}
 	if got := queryIDs(t, db, "SELECT id FROM t"); !eqInts(got, 3) {
 		t.Errorf("rows after insert: %v", got)

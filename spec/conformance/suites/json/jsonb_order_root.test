@@ -52,7 +52,7 @@ true
 false
 
 # The whole order: [] first, scalars by rank, non-empty arrays by count, objects (keys bytewise).
-# cost: 241
+# cost: 337
 query T nosort
 SELECT x FROM (VALUES ('[]'::jsonb),('null'::jsonb),('"a"'::jsonb),('1'::jsonb),('true'::jsonb),('[1]'::jsonb),('{}'::jsonb),('[[]]'::jsonb),('[null]'::jsonb),('{"a":1}'::jsonb),('{"b":1}'::jsonb),('{"aa":1}'::jsonb)) v(x) ORDER BY x
 ----
@@ -69,7 +69,7 @@ true
 {"aa": 1}
 {"b": 1}
 
-# cost: 83
+# cost: 115
 query T nosort
 SELECT x FROM (VALUES ('{"b":1}'::jsonb),('{"aa":1}'::jsonb),('[]'::jsonb),('false'::jsonb)) v(x) ORDER BY x DESC
 ----
@@ -117,7 +117,7 @@ CREATE TABLE t (id i32 PRIMARY KEY, b jsonb)
 statement ok
 INSERT INTO t VALUES (1, '{"b":1}'), (2, '{"aa":1}'), (3, '[]'), (4, 'null'), (5, '[1]'), (6, '"s"')
 
-# cost: 125
+# cost: 173
 query I nosort
 SELECT id FROM t ORDER BY b, id
 ----

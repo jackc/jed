@@ -12,14 +12,14 @@ import (
 func TestLeafSmallWords(t *testing.T) {
 	const size = 263
 	for _, w := range []int{0, 1, 2} {
-		r := paxRegion{width: 2, bitmap: make([]byte, (size+7)/8)}
+		r := paxRegion{exc: &paxExceptions{}, width: 2, bitmap: make([]byte, (size+7)/8)}
 		if w == 2 {
 			r.body = make([]byte, size*2)
 		} else {
 			r.isFOR, r.forBW, r.forBase = true, w, 1<<15-85
 			r.forOff = make([]byte, size*w)
-			r.pfRows = []byte{0, 64, 1, 0}
-			r.pfBodies = []byte{0, 0, 255, 255}
+			r.exc.rows = []byte{0, 64, 1, 0}
+			r.exc.bodies = []byte{0, 0, 255, 255}
 		}
 		var signed [size]int64
 		for i := range signed {

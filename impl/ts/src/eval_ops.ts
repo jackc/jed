@@ -100,6 +100,16 @@ import { Decimal, MAX_PRECISION } from "./decimal.ts";
 import type { Expr, OrderKey, QueryExpr, SelectItem, SetOpKind, TypeMod } from "./ast.ts";
 import { forEachGroupExpr, integerModifiers } from "./ast.ts";
 export function evalArrayFunc(func: ArrayFuncName, vals: Value[], m: Meter): Value {
+  if (
+    (func === "contains" || func === "contained_by" || func === "overlaps") &&
+    vals[0]?.kind === "array" &&
+    vals[1]?.kind === "array"
+  ) {
+    const a = BigInt(vals[0].elements.length),
+      b = BigInt(vals[1].elements.length);
+    m.charge(arrayTraversal(a, b));
+    m.guard();
+  }
   switch (func) {
     case "array_ndims": {
       const a = vals[0]!;
@@ -1654,4 +1664,8 @@ export function evalOptBound(
   m: Meter,
 ): bigint | null | "null" {
   return runSync(evalOptBoundSteps(e, row, synchronousEvalEnv(env), m));
+}
+
+export function arrayTraversal(a: bigint, b: bigint): bigint {
+  return COSTS.valueBlock * (4n * (a + b) + a * b);
 }

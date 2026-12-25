@@ -174,6 +174,7 @@ impl Engine {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<RowSpool> {
+        crate::executor::charge_order_input(meter, plan, rows.len());
         // Finish expression evaluation for every row before collation decoration can fail.
         let mut decorated = self.blocking_spool();
         let mut scan = rows.into_reader()?;
@@ -320,7 +321,7 @@ impl Engine {
                     "Nested Loop"
                 };
                 if root != node {
-                    profile.record_parent(node.to_string(), meter.accrued);
+                    profile.record_meter(node.to_string(), meter.accrued);
                 }
             }
         }
@@ -345,7 +346,7 @@ impl Engine {
             && root != "Filter"
             && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
         {
-            profile.record_parent("Filter".to_string(), meter.accrued);
+            profile.record_meter("Filter".to_string(), meter.accrued);
         }
         if plan.has_window && !plan.is_agg {
             rows = self.blocking_window(plan, rows, env, meter)?;
@@ -382,7 +383,7 @@ impl Engine {
             if root != "Aggregate"
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_parent("Aggregate".to_string(), meter.accrued);
+                profile.record_meter("Aggregate".to_string(), meter.accrued);
             }
             if plan.has_window {
                 rows = self.blocking_window(plan, rows, env, meter)?;
@@ -394,7 +395,7 @@ impl Engine {
             if root != "Sort"
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_parent("Sort".to_string(), meter.accrued);
+                profile.record_meter("Sort".to_string(), meter.accrued);
             }
         }
         if plan.distinct_on > 0 {
@@ -435,7 +436,7 @@ impl Engine {
             if root != "Distinct"
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_parent("Distinct".to_string(), meter.accrued);
+                profile.record_meter("Distinct".to_string(), meter.accrued);
             }
         }
         let mode = if plan.distinct {
@@ -451,6 +452,7 @@ impl Engine {
                     .collect::<Result<Row>>()?;
                 charge_hash_keys(meter, &out)?;
                 if seen.insert(&out.iter().collect::<Vec<_>>())? {
+                    meter.charge(COSTS.state_entry);
                     distinct.push(out)?;
                 }
             }
@@ -458,13 +460,14 @@ impl Engine {
             if root != "Distinct"
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_parent("Distinct".to_string(), meter.accrued);
+                profile.record_meter("Distinct".to_string(), meter.accrued);
             }
             EmitMode::Identity
         } else {
             EmitMode::Project
         };
         if let Some(order) = distinct_order {
+            crate::executor::charge_order_input(meter, plan, rows.len());
             // Direct keys already live in the projected row. Spill that
             // exact tuple at every stage (memory.md §6.6).
             let mut sorter = self.new_sorter(&order);
@@ -850,14 +853,18 @@ impl Engine {
                 && position + 1 < plan.phys.join_steps.len()
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_parent(
+                profile.record_meter(
                     if hash.is_some() {
                         "Hash Join"
                     } else {
                         "Nested Loop"
                     }
                     .to_string(),
-                    meter.accrued,
+                    meter.accrued
+                        - order[position + 2..]
+                            .iter()
+                            .map(|&i| rel_work[i])
+                            .sum::<i64>(),
                 );
             }
         }
@@ -932,6 +939,7 @@ impl Engine {
                 let (state, at, new) = match slot {
                     Some(Ok(at)) => (groups.resident_value_mut(at), Some(at), false),
                     Some(Err(hash)) => {
+                        meter.charge(COSTS.state_entry);
                         let state = fresh(keys.len());
                         let owned: Row = key.iter().map(|v| (*v).clone()).collect();
                         keys.push(owned.clone())?;
@@ -942,6 +950,7 @@ impl Engine {
                         loaded = match groups.get(&key)? {
                             Some(state) => state,
                             None => {
+                                meter.charge(COSTS.state_entry);
                                 let state = fresh(keys.len());
                                 keys.push(key.iter().map(|v| (*v).clone()).collect())?;
                                 state
@@ -993,6 +1002,7 @@ impl Engine {
                         if !seen.insert(&[&Value::Int(group), &Value::Int(si as i64), &v])? {
                             continue;
                         }
+                        meter.charge(COSTS.state_entry);
                     }
                     // An ordered aggregate spools its `[keys…, argument]` tuple; finalize sorts and
                     // folds them.
@@ -1634,8 +1644,10 @@ impl Engine {
         &self,
         spill: LaneGroupSpill,
         specs: &[AggSpec],
+        meter: &mut Meter,
     ) -> Result<RowSpool> {
         let LaneGroupSpill { mut groups, keys } = spill;
+        meter.charge(keys.len() as i64 * COSTS.state_entry);
         let zone = &self.session.time_zone;
         let mut output = self.blocking_spool();
         let mut key_scan = keys.into_reader()?;

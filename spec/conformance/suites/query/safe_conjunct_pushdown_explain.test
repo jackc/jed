@@ -123,12 +123,12 @@ EXPLAIN (VERBOSE) SELECT g.s, g.c FROM (SELECT s, count(*) AS c FROM a GROUP BY 
 Subquery g
 output=[#0, #1]
 1
-22
+42
 1
 Aggregate
 groups=1 aggs=1; output=[#0, #1]
 1
-21
+41
 2
 Filter
 filter=(lower(#1) = 'beta')
@@ -149,17 +149,17 @@ EXPLAIN (VERBOSE) SELECT q.d FROM (SELECT DISTINCT d FROM a) q WHERE CAST(q.d AS
 Filter
 filter=(cast(#0 as text) = '1.50'); output=[#0]
 1
-26
+146
 1
 Subquery q
 -
 6
-13
+133
 2
 Distinct
 output=[#3]
 6
-13
+133
 3
 Scan a
 Full scan; touched=1

@@ -5,6 +5,10 @@ export type EstimatorFraction = { numerator: bigint; denominator: bigint };
 
 export const MAX_ESTIMATE = 9223372036854775807n;
 export const DEFAULT_DISTINCT_VALUES = 200n;
+export const DEFAULT_STORED_ELEMENTS = 3n;
+export const WIDE_COLUMN_BYTES = 128n;
+export const DEFAULT_PAYLOAD_BYTES = 8n;
+export const ADDITIONAL_KEY_BUCKETS = 14n;
 export const DEFAULT_SRF_ROWS = 1000n;
 export const DEFAULT_VARIABLE_KEY_BYTES = 1n;
 export const DEFAULT_ARRAY_ELEMENTS = 10;
@@ -56,7 +60,7 @@ export const ESTIMATOR_ACCESS_PATH_ORDER = [
   "full",
 ] as const;
 
-export const ESTIMATOR_UNIT_COUNT = 31;
+export const ESTIMATOR_UNIT_COUNT = 35;
 export const UNIT_STORAGE_ROW_READ = 0;
 export const UNIT_STATISTICS_VALUE = 1;
 export const UNIT_PAGE_READ = 2;
@@ -88,6 +92,10 @@ export const UNIT_JSONPATH_STEP = 27;
 export const UNIT_SORT_KEY = 28;
 export const UNIT_HASH_KEY = 29;
 export const UNIT_INDEX_FETCH = 30;
+export const UNIT_ROW_WRITE = 31;
+export const UNIT_VALUE_BLOCK = 32;
+export const UNIT_ORDER_WORK = 33;
+export const UNIT_STATE_ENTRY = 34;
 export const ESTIMATOR_UNIT_IDS = [
   "storage_row_read",
   "statistics_value",
@@ -120,6 +128,10 @@ export const ESTIMATOR_UNIT_IDS = [
   "sort_key",
   "hash_key",
   "index_fetch",
+  "row_write",
+  "value_block",
+  "order_work",
+  "state_entry",
 ] as const;
 export const ESTIMATOR_UNIT_WEIGHTS = [
   1n,
@@ -134,7 +146,7 @@ export const ESTIMATOR_UNIT_WEIGHTS = [
   1n,
   1n,
   1n,
-  1n,
+  3n,
   1n,
   1n,
   1n,
@@ -153,4 +165,8 @@ export const ESTIMATOR_UNIT_WEIGHTS = [
   1n,
   1n,
   32n,
+  16n,
+  1n,
+  1n,
+  12n,
 ] as const;

@@ -10,8 +10,8 @@ INSERT INTO ig VALUES (1,9,100),(2,-4,5),(3,NULL,NULL),(4,4,7),(5,-7,-3),(6,8,NU
 # The sixth match exhausts b before a would overflow. NULL is a key,
 # and the group with only NULL operands still contributes one star.
 # max_query_memory_bytes: 4096
-# max_cost: 100
-# cost: 99
+# max_cost: 180
+# cost: 179
 query IIIIII nosort
 WITH a AS (SELECT id,k,x*2 AS v FROM ig ORDER BY id LIMIT 9 OFFSET 1), b AS (SELECT k%3 AS g,v+1 AS w FROM a WHERE id%4<>0 LIMIT 6) SELECT g,count(*),count(z),sum(z),min(z),max(z) FROM (SELECT g,w*2 AS z FROM b OFFSET 1) c GROUP BY g ORDER BY g
 ----
@@ -42,8 +42,8 @@ NULL
 
 # The owned reader scans all six rows. Its projection has its own window.
 # max_query_memory_bytes: 4096
-# max_cost: 106
-# cost: 105
+# max_cost: 198
+# cost: 197
 query IIIIII nosort
 WITH a AS (SELECT id,k,x*2 AS v FROM ig ORDER BY id LIMIT 9 OFFSET 1), b AS MATERIALIZED (SELECT k%3 AS g,v+1 AS w FROM a WHERE id%4<>0 LIMIT 6) SELECT g,count(*),count(z),sum(z),min(z),max(z) FROM (SELECT g,w*2 AS z FROM b OFFSET 1) c GROUP BY g ORDER BY g
 ----

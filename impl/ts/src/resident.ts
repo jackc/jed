@@ -1,5 +1,6 @@
 // Column position readers for the resident part of bounded execution.
 // The caller rewinds a declined attempt before opening any scratch files.
+import { chargeOrderInput } from "./key_meter.ts";
 import { cancellationCheckpoint } from "./cancel.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import type { Meter } from "./cost.ts";
@@ -37,6 +38,11 @@ function value(x: number) {
   return x === NULL_INTEGER ? nullValue() : intValue(BigInt(x));
 }
 class Budget {
+  first = 0n;
+  second = 0n;
+  joined = 0n;
+  filtered = 0n;
+  distinct = 0n;
   held = 0;
   readonly work: number;
   readonly meter: Meter;
@@ -217,6 +223,7 @@ export function* residentSteps(
   store: Store,
   work: number,
   state: number,
+  record: (b: Budget) => void,
 ): Steps<Emitter | null> {
   if (
     plan.phys.joinPkOrdered ||
@@ -239,6 +246,7 @@ export function* residentSteps(
         ? yield* join(plan, env, store, b, state)
         : null;
   if (!result) m.rewind(mark);
+  else record(b);
   return result;
 }
 
@@ -279,6 +287,7 @@ function* distinct(
     c = p.index;
   }
   const input = yield* read(plan, 0, env, store, b, 0);
+  b.first = m.accrued;
   if (!input || !b.phase(input.bytes, input.bytes)) return null;
   const seen = new Set<number>(),
     values: number[] = [];
@@ -294,6 +303,7 @@ function* distinct(
     }
     const x = input.get(c, i);
     if ((count && x === NULL_INTEGER) || seen.has(x)) continue;
+    m.charge(COSTS.stateEntry);
     seen.add(x);
     if (!count) values.push(x);
     if (!b.phase(input.bytes, state, keys, entry * seen.size, width(1) * values.length))
@@ -304,6 +314,8 @@ function* distinct(
     values.push(seen.size);
   }
   const out = width(1) * values.length;
+  b.distinct = m.accrued;
+  chargeOrderInput(m, plan, values.length);
   const k = plan.order[0];
   if (k) {
     if (!b.phase(out, out)) return null;
@@ -430,8 +442,10 @@ function* join(
   } else if (!isInteger(ty)) return null;
   const a = yield* read(plan, 0, env, store, b, 0, columns[0]);
   if (!a) return null;
+  b.first = m.accrued;
   const z = yield* read(plan, 1, env, store, b, a.bytes, columns[1]);
   if (!z) return null;
+  b.second = m.accrued - b.first;
   const probe = driver ? z : a,
     build = driver ? a : z;
   const split = plan.rels[1]!.offset,
@@ -533,6 +547,7 @@ function* join(
     }
   }
   table.clear();
+  b.joined = m.accrued;
   let n = left.length;
   if (filter) {
     n = 0;
@@ -545,9 +560,11 @@ function* join(
     }
     left.length = right.length = n;
   }
+  b.filtered = m.accrued;
   const filtered = decimal ? joined : row * n;
   if (!b.phase(joined, filtered)) return null;
   if (plan.isAgg) return yield* foldMatches(plan, b, state, filtered, n, get);
+  chargeOrderInput(m, plan, n);
   const out = filtered + n * plan.order.length * MEMORY_VALUE;
   if (plan.order.length && !b.phase(out, out)) return null;
   const end = Math.min(n, Number(plan.limit ?? BigInt(n)) + Number(plan.offset ?? 0n));

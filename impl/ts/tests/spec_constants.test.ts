@@ -330,6 +330,14 @@ test("cost schedule matches spec/cost/schedule.toml", () => {
         return COSTS.sortKey;
       case "hash_key":
         return COSTS.hashKey;
+      case "row_write":
+        return COSTS.rowWrite;
+      case "value_block":
+        return COSTS.valueBlock;
+      case "order_work":
+        return COSTS.orderWork;
+      case "state_entry":
+        return COSTS.stateEntry;
       case "index_fetch":
         return COSTS.indexFetch;
       default:

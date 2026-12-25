@@ -30,7 +30,7 @@ SELECT decode('a', 'BASE65')
 # --- encode's line wrap: 57·k input bytes end with a newline ------------------------------
 # 56 bytes: 18 full groups + a padded group = 76 chars, no newline; 57: 76 + '\n'; 58: 76 + '\n' +
 # 'YQ=='; 60: 81 (the former pin); 114: two full lines, each newline-terminated; 115: 154 + 4
-# cost: 491
+# cost: 567
 query IIIIIII nosort
 SELECT length(encode(repeat('a', 56)::bytea, 'base64')), length(encode(repeat('a', 57)::bytea, 'base64')), length(encode(repeat('a', 58)::bytea, 'base64')), length(encode(repeat('a', 60)::bytea, 'base64')), length(encode(repeat('a', 114)::bytea, 'base64')), length(encode(repeat('a', 115)::bytea, 'base64')), length(encode(''::bytea, 'base64'))
 ----

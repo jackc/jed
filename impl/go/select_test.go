@@ -69,7 +69,7 @@ func TestLimitOffsetWindowReducesProducedCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Cost != 8 {
-		t.Errorf("cost got %d want 8", out.Cost)
+	if out.Cost != 18 {
+		t.Errorf("cost got %d want 18", out.Cost)
 	}
 }

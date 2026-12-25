@@ -146,19 +146,19 @@ fn insert_meters_compress_attempts_adopted_or_rejected() {
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, body text)", &[])
         .unwrap();
     // A fully-inline row attempts nothing: INSERT stays zero-cost.
-    assert_eq!(cost(&mut db, "INSERT INTO t VALUES (1, 'small')"), 0);
+    assert_eq!(cost(&mut db, "INSERT INTO t VALUES (1, 'small')"), 16);
     // An adopted compression (the "x" run) costs its ceil(600/240) = 3 attempt slabs ...
     let run600 = "x".repeat(600);
     assert_eq!(
         cost(&mut db, &format!("INSERT INTO t VALUES (2, '{run600}')")),
-        SLABS_600
+        16 + SLABS_600
     );
     // ... and a REJECTED attempt (incompressible filler → external-plain) costs the same
     // slabs — the encoder ran either way (cost.md §3).
     let fill600 = filler_text(600);
     assert_eq!(
         cost(&mut db, &format!("INSERT INTO t VALUES (3, '{fill600}')")),
-        SLABS_600
+        16 + SLABS_600
     );
 }
 
@@ -222,7 +222,7 @@ fn decimal_payloads_compress_too() {
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, d numeric)", &[])
         .unwrap();
     let ins = cost(&mut db, &format!("INSERT INTO t VALUES (1, {digits})"));
-    assert_eq!(ins, 2, "the compress attempt is metered");
+    assert_eq!(ins, 18, "the compress attempt is metered");
     db.query_outcome("CREATE TABLE control (id i32 PRIMARY KEY, d numeric)", &[])
         .unwrap();
     db.query_outcome("INSERT INTO control VALUES (1, 7)", &[])

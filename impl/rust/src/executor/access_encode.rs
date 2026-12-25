@@ -1857,11 +1857,20 @@ pub(crate) fn estimator_conjunction_contradictory(conjuncts: &[&RExpr]) -> bool 
 }
 
 fn estimator_range_operand(expr: &RExpr) -> Option<(&RExpr, bool)> {
-    let comparison = estimator_comparison_parts(expr)?;
-    (comparison.op != CmpOp::Eq).then_some((
-        comparison.operand,
-        matches!(comparison.op, CmpOp::Gt | CmpOp::Ge),
-    ))
+    let RExpr::Compare { op, lhs, rhs, .. } = expr else {
+        return None;
+    };
+    let lower = match op {
+        CmpOp::Gt | CmpOp::Ge => true,
+        CmpOp::Lt | CmpOp::Le => false,
+        _ => return None,
+    };
+    // Pair by structure alone. An endpoint like $1 + 15 need not be a literal.
+    match (rexpr_is_constant(lhs), rexpr_is_constant(rhs)) {
+        (false, true) => Some((lhs, lower)),
+        (true, false) => Some((rhs, !lower)),
+        _ => None,
+    }
 }
 
 fn estimator_paired_range(lhs: &RExpr, rhs: &RExpr) -> bool {
@@ -2189,7 +2198,7 @@ pub(crate) fn estimator_null_array(array: &RExpr) -> bool {
 /// The element count of a quantified comparison's array operand when the estimator knows it
 /// (estimator.md §8.2): an `ARRAY[...]` constructor's elements, or a plan-time-readable array's
 /// flattened elements (a NULL array has none). `None` for any other operand.
-fn estimator_known_array_len(array: &RExpr) -> Option<i64> {
+pub(super) fn estimator_known_array_len(array: &RExpr) -> Option<i64> {
     if let RExpr::Array {
         elems,
         nested: false,
@@ -3664,8 +3673,13 @@ pub(crate) fn estimate_selected_scan(
     }
     candidate.units[crate::estimator_constants::UNIT_OPERATOR_EVAL] = 0;
     candidate.units[crate::estimator_constants::UNIT_ROW_PRODUCED] = 0;
+    let rows = candidate.units[crate::estimator_constants::UNIT_STORAGE_ROW_READ];
+    if matches!(bound, Some(ScanBound::Index(b)) if b.count_only) {
+        candidate.units[crate::estimator_constants::UNIT_STORAGE_ROW_READ] =
+            rows.saturating_add(31) / 32;
+    }
     PlanEstimate {
-        rows: candidate.units[crate::estimator_constants::UNIT_STORAGE_ROW_READ],
+        rows,
         logical_rows: row_count,
         units: candidate.units,
     }

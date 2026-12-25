@@ -22,6 +22,72 @@ batch boundaries and accounting conventions are replaceable pins. Change them to
 when they obstruct efficient execution. Never disable a fast path, duplicate a scan or
 replay a query merely to reproduce a historical abort point. See §6 for the current rules.
 
+### Calibration after native profiling
+
+The cost suite exposed uncharged bound inserts, array traversal, ordering,
+group cardinality and materialization. Bulk counts and wide repeated keys
+were expensive in units relative to both native calibration targets. These
+changes are accounting pins. They apply with either ceiling enabled, regardless
+of kernel, capture, residency or spill. Use the weights in schedule.toml.
+
+- Charge `row_write` for each logical row mutation before applying a batch.
+  Count inserted, updated and deleted rows once, including MERGE actions.
+  A skipped conflict incurs no write charge. Ordinary index maintenance
+  is included in the base price. Incremental GiST work is separate.
+  Commit and durability remain outside this deterministic charge.
+- For length(text) and length(bpchar) charge one value_block per eight
+  complete UTF-8 bytes before trimming. For non-null array containment or
+  overlap charge 4(a+b)+ab value_block units before matching, where a and b
+  count all elements including nulls. This bounds pairwise comparison work
+  without walking elements just to measure them. Keep expression charges.
+- For an exact secondary-index COUNT over a range, count storage visits and
+  accumulator work once per 32 entries rounded up across the range. Continue
+  to pay for the actual pages. Fetching values for SUM still pays per entry.
+- Charge three units per materialized buffer row read. For a SELECT's
+  blocking ORDER BY charge order_work per input before slicing. Use 8 units
+  per row for full ordering, 2 for a planned top-K of up to 32, 4 for larger
+  top-K. An unpartitioned row_number with the same uncollated order
+  already provides that order. Waive the additional order_work in that
+  case on every core, even if an implementation actually sorts twice.
+  Charge all candidates including rejected ones, in batches during a
+  streaming scan or at handoff of a buffered input. This proxy excludes
+  comparisons, physical spill passes and internal sorts such as aggregate
+  argument ordering. Key payload charges are separate.
+- Charge state_entry once per nonempty grouping key admitted to a grouping
+  set and per new SELECT DISTINCT or aggregate DISTINCT entry. A scalar
+  aggregate has no grouping key. Grouped lanes can charge the cardinality
+  at the handoff to finalization before HAVING. In particular, a repeated
+  probe can pay the creation cost once even when other work is weighted by
+  its multiplicity. Spill and hash collisions do not change cardinality.
+- Group and dedup key work uses a short byte prefix and coarser subsequent
+  blocks. Repeated wide keys otherwise dominate the budget even when the
+  number of groups stays tiny.
+
+### One model of logical work
+
+**Decision.** Metered work should track relative execution expense reasonably closely
+across the workload. The planner predicts that work and the executor accounts for it
+using the same [schedule](../cost/schedule.toml). Check prediction against measured
+units separately from checking units against elapsed time. When a substantial class
+of work is systematically underpriced, improve the shared model. Prefer cheap
+deterministic proxies computed in bounded batches over counting implementation
+steps such as comparisons in a particular library sort.
+
+Calibrate shared weights offline against **Go and Rust**, the performance targets.
+Check the fit for each separately on representative machines. Use relative
+work and plan crossover points within each core so differences in absolute
+speed don't give one implementation more influence. TypeScript uses the same
+weights and remains in correctness, resource protection and performance checks.
+Report its timing fit separately and investigate expensive implementation paths
+there without tuning shared weights to TypeScript overhead.
+
+Given identical SQL, bindings, logical session inputs, database snapshot and statistics,
+the plan, estimates and charges must be reproducible. Cache hits, physical spills,
+available RAM, I/O latency, allocation, scheduling, language, previous timings and
+machine-specific calibration cannot affect them. An implementation may choose a
+faster kernel transparently. A better logical accounting convention can change the
+pins across all cores together. Measure overhead with the limits enabled.
+
 A **second**, independent untrusted-query gate guards the *native call stack* rather than
 accrued cost: a fixed maximum expression/query **nesting depth**, checked in the parser,
 aborting with `54001` (`statement_too_complex`) before deeply-nested input can overflow the
@@ -741,8 +807,10 @@ cross-core in `spec/conformance/suites/query/index_scan.test` (and `index_range.
 
 For an exact index-only count ([indexes.md §5.1](indexes.md)), omit the
 table descent and `index_fetch` from the scan and its estimate. Charge the
-overlapping index pages, one `storage_row_read` per entry and one
-`aggregate_accumulate` per entry for each count occurrence. The bound
+overlapping index pages and one `storage_row_read` plus one
+`aggregate_accumulate` per count occurrence for each block of 32 entries.
+Round up once over the interval. For each leaf window debit the difference
+between the rounded cumulative block counts before and after the window. The bound
 proves the filter, so there is no per-entry predicate evaluation. Check
 cost and cancellation before each nonempty leaf window. A window can
 finish before an overage is observed. Never replay it.
@@ -798,10 +866,10 @@ empty table charges 0. `CREATE UNIQUE INDEX` charges **exactly the same** — it
 verification (indexes.md §8) is unmetered validation, like the uniqueness probes below.
 `DROP INDEX` charges 0 (a pure catalog edit, like DROP TABLE). `REINDEX` charges, for each index it
 rebuilds, exactly that index's `CREATE INDEX` build scan, summed in target order; a target with no
-index charges 0 (indexes.md §10). Index **maintenance** at
-INSERT/UPDATE/DELETE is unmetered ("What is NOT metered" below).
+index charges 0 (indexes.md §10). The base `row_write` price includes
+ordinary index maintenance at INSERT/UPDATE/DELETE ("What is NOT metered" below).
 `CREATE TABLE … AS` charges exactly what `INSERT INTO t <query>` charges for its fill — the query's
-accrued cost, storing unmetered (grammar.md §24) — and `WITH NO DATA` charges 0
+accrued cost plus logical writes (grammar.md §24) — and `WITH NO DATA` charges 0
 ([create-table-as.md](create-table-as.md) §3).
 
 ### GIN-bounded scan — an inverted index narrows an array-column scan
@@ -863,7 +931,7 @@ additionally admits an earlier-sibling column or expression; the array operators
 mutation selector ([estimator.md §9.3](estimator.md)) chooses it; so a
 `DELETE … WHERE col @> Q` costs the matching `SELECT`'s scan minus the `row_produced` a bare mutation
 omits (a `RETURNING` clause restores it plus its projection units), plus any GiST edit traversal. Other
-index maintenance and row writes remain unmetered ("What is NOT metered" below).
+index maintenance is included in the base row_write rate ("What is NOT metered" below).
 **DDL cost:** `CREATE INDEX … USING gin` charges its
 build scan — `page_read` × the table's node count + `storage_row_read` per row, plus the array
 column's overflow-chain `page_read` / `value_decompress` if its values spilled (the build's touched
@@ -1129,7 +1197,11 @@ primary-key order", and its index and join variants) and a `DISTINCT` streamed i
 Window definitions that share a partition/sort group are charged once for the group, not once per
 definition, because they share one sort.
 
-**Grouping and dedup tables.** Every row a table **receives** charges **`hash_key` × `payload(v)`**
+Define `hashWork(n)` as n through eight payload bytes, then
+`8 + ceil((n-8)/8)`. Apply independently to each value. Memory reservations
+continue to use full payload sizes.
+
+**Grouping and dedup tables.** Every row a table **receives** charges **`hash_key` × `hashWork(payload(v))`**
 for each of its key values, in key order, before the row is inserted or checked, each nonzero charge
 guarded at once:
 
@@ -1649,7 +1721,7 @@ keeps together:
   window — unchanged from its "one per row in the result set, post-`LIMIT`/`OFFSET`"
   definition (now also post-`DISTINCT`). So `row_produced` always equals the output row
   count.
-- **Dedup charges each checked row's key once**: `hash_key` × the payload of every projected value
+- **Dedup charges each checked row's key once** using the hash work of every projected value
   (§ "`sort_key` / `hash_key`"). The set probes themselves stay unmetered, like the `ORDER BY` sort's
   comparisons and the `LIMIT` slice.
 
@@ -2063,8 +2135,8 @@ planned and type-checked but **not executed** — it adds **0** exec cost. A CTE
   (1) + 3 `storage_row_read` + 3 `row_produced` = **7**; the outer scans the computed relation `c`
   (no store, no `cte_scan_row`) and emits 3 rows = 3 `row_produced`. Total **10**.
 - `WITH c AS (SELECT * FROM t) SELECT * FROM c a CROSS JOIN c b` — **materialized** (two
-  references): body once = **7**, then `3 + 3 = 6` `cte_scan_row` for the two buffer scans, then 9
-  `row_produced` for the 3×3 product. Total **22**.
+  references): body once = **7**, then `(3 + 3) × 3 = 18` units of `cte_scan_row` for the two buffer scans, then 9
+  `row_produced` for the 3×3 product. Total **34**.
 - `WITH c AS (SELECT * FROM t) SELECT 1` — `c` unreferenced: **0** cost for `c`; only the
   FROM-less `SELECT 1` (1 `row_produced`). Total **1**.
 
@@ -2095,7 +2167,7 @@ operand costs plus the combine's key charge**:
 
 > `cost(a ⊕ b) = cost(a) + cost(b) + keys(a ⊕ b)`
 
-where `keys` is `hash_key` × the payload of every output column of every row of both operands for
+where `keys` is `hash_key` × the hash work of every output column of every row of both operands for
 `UNION`, `INTERSECT`, `EXCEPT`, `INTERSECT ALL`, and `EXCEPT ALL` (§ "`sort_key` / `hash_key`"), and 0 for `UNION
 ALL`, which builds no table. It is 0 whenever every column is fixed-width.
 
@@ -2115,18 +2187,13 @@ common-type site ([types.md](types.md) §4). (A `CASE`/`COALESCE`/`GREATEST`/`LE
 `ARRAY[…]` of `f64`, is instead wrapped in an ordinary `f32 → f64` cast, whose `operator_eval` is
 charged when that arm or element evaluates.)
 
-This **follows the `INSERT … SELECT` precedent** (§24, where the wrapping statement adds nothing
-to the embedded `SELECT`'s cost), not the single-`SELECT` shape. A deliberate consequence: the
-`DISTINCT` invariant "`row_produced` equals the output row count" **does not hold** for a set
-operation — the operands charge `row_produced` for their *pre-combine* rows, and the combine that
+The output count can differ from `row_produced` for set operations because the operands charge `row_produced` for their *pre-combine* rows, and the combine that
 drops/duplicates rows charges no `row_produced`, so the accrued `row_produced` reflects what the operands
 produced, not the set operation's final output. This is correct and intended: cost composes from
 the independently-metered subqueries.
 
-As an `INSERT … SELECT` source (grammar.md §24) a set operation composes the same way: the
-statement's cost is the set operation's `cost(a) + cost(b) + keys(a ⊕ b)` and the INSERT adds nothing, so
-`INSERT INTO t SELECT … UNION SELECT …` costs exactly what the same set operation costs as a
-query.
+An INSERT fed by a set operation pays for both operands, key processing
+and each logical row inserted, as in [grammar.md §24](grammar.md).
 
 A **`VALUES` query** (grammar.md §25) — a statement, a set-operation operand, or a subquery body — is
 the query `SELECT * FROM (VALUES …)`, so it costs exactly that: each row's value `operator_eval`s and
@@ -2392,10 +2459,10 @@ evaluation. It deliberately does **not** meter:
   row's key is charged once (`hash_key`, § "`sort_key` / `hash_key`"). Its cost effect is the
   asymmetry above: projection `operator_eval` is charged for every filtered row, but
   `row_produced` only for the surviving distinct, windowed rows.
-- **Phase-2 row writes** in `UPDATE`/`DELETE` — the two-phase mutation's write pass does
-  no eval and produces no row.
+- **Physical rewrites** of pages and tree splits have no separate charge beyond the logical
+  `row_write` and any compression or incremental GiST work.
 - **Secondary-index maintenance** — computing and writing/removing index entries at
-  DML time is unmetered like the row writes themselves, except for incremental
+  DML time is included in `row_write`, except for incremental
   GiST traversal (§3). The *build* scan of `CREATE INDEX` over
   existing rows **is** metered (the index-bounded-scan subsection above), and so is the same build
   scan when `REINDEX` rebuilds an index; `DROP INDEX` charges 0.
@@ -2502,6 +2569,49 @@ already count toward the limit. Settle deferred charges once at completion or
 when the checkpoint trips. A final partial batch pays its charge even when no
 more work follows. A cost failure is terminal, including one raised inside a kernel. Release temporary state and propagate the error directly.
 Never rewind a meter or fall back to find a finer crossing.
+
+**Grouped integer reductions.** A batch may resolve each surviving key
+to a group ordinal once and reuse it across the aggregate columns. Assign
+ordinals in first-appearance order, admitting each new group under the
+usual memory and spill rules. Check the complete key on a lookup collision
+and keep NULL separate. Share a column's non-NULL count, total and extrema
+across consumers. COUNT(*) still counts every survivor. Charge each
+logical aggregate on every survivor and retain the filter's short-circuit
+charges, scan checkpoints and operator attribution. Preserve overflow
+checks for every prefix of an integer SUM.
+
+For bare integer operands with exact decimal totals, decoding and group
+lookup may be shared. Apply the decimal transition in input order,
+including each occurrence's work and payload change before admitting
+the next row's group. NULL operands contribute no decimal transition.
+Batching these reads does not change the ordinary scan checkpoints.
+
+For a grouped WHERE, reuse the selected positions and any decoded integer
+operands within the batch. With two comparisons joined by AND or OR, charge
+the connective and left comparison for every candidate. Charge the right
+comparison only for rows that reach it (left TRUE for a top-level AND,
+left FALSE or UNKNOWN for OR). Reading a plain integer for an aggregate
+does not imply its comparison ran. Exclude rejected rows before admitting
+groups and apply each operand's own NULL bitmap to the survivors.
+
+**Whole-table reductions.** A leaf range can supply its row count, the
+population of a fixed column's null bitmap, and shared integer totals and
+extrema. Count each aggregate occurrence on each surviving row even when
+several use one reduction. `COUNT(*)` includes NULL rows. COUNT(column),
+SUM, MIN and MAX ignore NULL inputs. An empty reduction contributes no
+value to SUM or either extremum. Split ranges at the scan's global
+256-row checkpoints, including when a range starts partway through a
+batch. Keep the ordinary scan's page faults, cost attribution and group
+reservation. A batch may combine integer additions when every intermediate
+sum fits. Otherwise continue in row order from the first unconsumed input.
+Charge a fused comparison for every tested row, including NULLs. When
+one comparison selects inputs for several columns, share the selected
+positions in the batch. Apply each column's own NULLs at those positions.
+A reduction may use a comparison immediately for both columns, or retain
+the matching positions within the batch. A NULL in the second column
+does not remove the row from the first column's aggregates or COUNT(*).
+Reading packed slots and comparing integer extrema directly leaves the
+logical filter and aggregate charges unchanged.
 
 **Other typed operators.** Once a typed scan, materialized CTE reader, group or
 sort has established a batch's work and admission, debit and check it directly.

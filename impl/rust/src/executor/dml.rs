@@ -1713,6 +1713,8 @@ impl Engine {
             // checks and its index keys, before the batch EXCLUDE and FOREIGN KEY passes.
             eval_view_checks(view_checks, &row, &env, meter)?;
             entry_prefixes.push(row_prefixes);
+            meter.charge(COSTS.row_write);
+            meter.checkpoint()?;
             prepared.push((key, row));
         }
 
@@ -1966,7 +1968,7 @@ impl Engine {
             self.fk_child_check(&relation, columns, &fk, Some(probe), &row, fk_temp)?;
         }
 
-        meter.charge(COSTS.value_compress * cunits);
+        meter.charge(COSTS.row_write + COSTS.value_compress * cunits);
         meter.checkpoint()?;
 
         let returned = match returning {
@@ -2757,7 +2759,10 @@ impl Engine {
             for (_, key, row, _) in &updates {
                 cunits += store.write_compress_units(key, row, memo) as i64;
             }
-            meter.charge(COSTS.value_compress * cunits);
+            meter.charge(
+                COSTS.row_write * (inserts.len() + updates.len()) as i64
+                    + COSTS.value_compress * cunits,
+            );
             meter.checkpoint()?;
         }
 
@@ -4408,6 +4413,8 @@ impl Engine {
         }
         // Phase 2: remove the rows, then their secondary-index entries (indexes.md §4).
         let store = self.store_mut_scoped(del.db.as_deref(), &del.table);
+        meter.charge(COSTS.row_write * matched.len() as i64);
+        meter.checkpoint()?;
         store.remove_keys(&matched, &mut meter)?;
         for (kx, def) in indexes.iter().enumerate() {
             let istore = self.index_store_mut_scoped(del.db.as_deref(), &del.table, &def.name);
@@ -5176,7 +5183,7 @@ impl Engine {
         for (_, new_key, row, _) in &updates {
             cunits += store.write_compress_units(new_key, row, self.compress_memo()) as i64;
         }
-        meter.charge(COSTS.value_compress * cunits);
+        meter.charge(COSTS.row_write * updates.len() as i64 + COSTS.value_compress * cunits);
         meter.checkpoint()?;
 
         // The RETURNING projection (grammar.md §32, cost.md §3): evaluate over the matched

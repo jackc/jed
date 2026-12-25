@@ -120,8 +120,8 @@ func LoadCorpus(corpusDir string) (*Corpus, error) {
 	for i := range c.Bench {
 		b := &c.Bench[i]
 		switch b.Kind {
-		case "transaction":
-			if b.Dataset != "scratch" || len(b.Step) == 0 || b.VerifySQL == "" {
+		case "cost", "transaction":
+			if len(b.Step) == 0 || (b.Kind == "transaction" && (b.Dataset != "scratch" || b.VerifySQL == "")) {
 				return nil, fmt.Errorf("bench %q: transaction requires scratch, steps and verify_sql", b.Name)
 			}
 			for _, step := range b.Step {

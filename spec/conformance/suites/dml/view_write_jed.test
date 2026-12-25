@@ -194,7 +194,7 @@ EXPLAIN UPDATE mv SET x = x + 1 WHERE id = 3
 Update m
 sets=1
 1
-5
+21
 1
 Filter
 conjuncts=2
@@ -215,7 +215,7 @@ EXPLAIN UPDATE m SET x = x + 1 WHERE y > 0 AND id = 3
 Update m
 sets=1
 1
-5
+21
 1
 Filter
 conjuncts=2
@@ -230,7 +230,7 @@ PK bound: id = 3; touched=3
 # The write is the base statement `UPDATE m SET x = x + 1 WHERE y > 0 AND id = 3 RETURNING id, s`,
 # and costs what it does: 1 page + 1 row + the 3-node WHERE + the assignment's `+` + `x + y` for
 # `s` + 1 produced = 8.
-# cost: 8
+# cost: 24
 query II nosort
 UPDATE mv SET x = x + 1 WHERE id = 3 RETURNING id, s
 ----
@@ -240,7 +240,7 @@ UPDATE mv SET x = x + 1 WHERE id = 3 RETURNING id, s
 # The view's WHERE is the first conjunct of a filter, so `x * 2 > 50` runs only where `y > 0` is
 # TRUE: 1 page + 3 rows + the AND on every row (4 nodes on rows 1 and 3, 2 on row 2) + 1 produced
 # = 15.
-# cost: 15
+# cost: 31
 query I nosort
 DELETE FROM mv WHERE x * 2 > 50 RETURNING id
 ----
@@ -250,7 +250,7 @@ statement ok
 INSERT INTO m VALUES (3, 31, 1)
 
 # The hand-written base statement over the same rows costs the same.
-# cost: 15
+# cost: 31
 query I nosort
 DELETE FROM m WHERE y > 0 AND x * 2 > 50 RETURNING id
 ----
@@ -269,7 +269,7 @@ EXPLAIN INSERT INTO mv (id, x) VALUES (2, 7) ON CONFLICT (id) DO UPDATE SET x = 
 Insert m
 on conflict do update
 1
-0
+16
 1
 Values
 rows=1
@@ -280,14 +280,14 @@ rows=1
 # UPDATE SET x = excluded.x + (m.x + m.y) RETURNING id, x + y` — the SET's two `+` + `x + y` for `s`
 # + 1 produced = 4 — plus the view's WHERE (`y > 0`, 1 node), which the existing row must pass before
 # the update (§15.7): 5.
-# cost: 5
+# cost: 21
 query II nosort
 INSERT INTO mv (id, x) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET x = excluded.x + mv.s RETURNING id, s
 ----
 1
 19
 
-# cost: 4
+# cost: 20
 query II nosort
 INSERT INTO m (id, x) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET x = excluded.x + m.x + m.y RETURNING id, x + y
 ----

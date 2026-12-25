@@ -370,7 +370,7 @@ fn costs_are_unchanged_by_unique() {
     // The unique build charges the same page_read(1) + 80 rows = 81 as a plain build.
     assert_eq!(cost(&mut db, "CREATE UNIQUE INDEX t_w_idx ON t (w)"), 81);
     // INSERT ... VALUES stays zero-cost — the probe is unmetered.
-    assert_eq!(cost(&mut db, "INSERT INTO t VALUES (21, 9, 21)"), 0);
+    assert_eq!(cost(&mut db, "INSERT INTO t VALUES (21, 9, 21)"), 16);
     // The unique index bounds a scan exactly like a plain one: 1 index node + 1 point
     // lookup + 1 index_fetch (32) + 1 row + 1 filter eval + 1 produced = 37.
     assert_eq!(cost(&mut db, "SELECT id FROM t WHERE w = 7"), 37);

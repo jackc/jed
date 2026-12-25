@@ -87,8 +87,9 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 					return 0, err
 				}
 				n := int64(last - first)
+				before := (count + 31) / 32
 				count += n
-				m.Charge(n * (costs.StorageRowRead + accumulate))
+				m.Charge(((count+31)/32 - before) * (costs.StorageRowRead + accumulate))
 				return last - first, nil
 			}
 			var keys keyChunk
@@ -118,15 +119,19 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 			}
 			return last - first, nil
 		}
-		_, nodes, err := store.rows.foldScanWithLeaf(b, store.leafSrc(), visit, nil)
+		_, nodes, err := store.rows.foldScanWithLeaf(b, store.scanSrc(), visit, nil)
 		if err != nil {
 			return emitter{}, err
 		}
 		m.Charge(costs.PageRead * int64(nodes))
 	}
 	if db.explainActual != nil {
-		db.explainActual.record(selectActualRelNode(rel), m.Accrued-count*accumulate)
-		db.explainActual.recordParent("Filter", m.Accrued-count*accumulate)
+		billed := count
+		if ib.countOnly {
+			billed = (count + 31) / 32
+		}
+		db.explainActual.record(selectActualRelNode(rel), m.Accrued-billed*accumulate)
+		db.explainActual.recordParent("Filter", m.Accrued-billed*accumulate)
 	}
 	row := make(storedRow, len(p.aggSpecs))
 	if ib.countOnly {

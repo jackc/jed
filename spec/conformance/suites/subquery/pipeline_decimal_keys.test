@@ -10,8 +10,8 @@ INSERT INTO prices VALUES (1,0,1.20,3,0.00001,9999999999999999999999999999999999
 # Hash both occurrences of 81.34. Zero has no payload but has a group
 # of its own, distinct from the single NULL group.
 # max_query_memory_bytes: 8192
-# max_cost: 71
-# cost: 70
+# max_cost: 191
+# cost: 190
 query DII nosort
 SELECT price,count(*),count(price) FROM prices GROUP BY price ORDER BY price
 ----
@@ -44,8 +44,8 @@ SELECT lot,count(*) FROM prices GROUP BY lot HAVING count(*)>1 ORDER BY lot
 2
 
 # Both the key and the total owe the product's work on every input.
-# max_cost: 178
-# cost: 177
+# max_cost: 298
+# cost: 297
 query DID nosort
 SELECT price*qty,count(*),sum(price*qty) FROM prices GROUP BY price*qty ORDER BY 1
 ----
@@ -103,8 +103,8 @@ NULL
 # A computed key above a filtered producer aligns scales before
 # grouping and survives a computed order expression and window.
 # max_query_memory_bytes: 8192
-# max_cost: 196
-# cost: 195
+# max_cost: 252
+# cost: 251
 query DID nosort
 WITH a AS NOT MATERIALIZED (SELECT id,price*qty AS x FROM prices ORDER BY id DESC LIMIT 8) SELECT x+0.125,count(*),min(x) FROM a WHERE id>2 GROUP BY x+0.125 HAVING min(x)<1.00 ORDER BY x+0.125+count(*) DESC LIMIT 2 OFFSET 1
 ----

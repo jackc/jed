@@ -10,8 +10,8 @@ INSERT INTO tags VALUES (1,0,'shale'),(2,1,NULL),(3,0,'東京'),(4,1,'shipped'),
 # Duplicate aliases share a slot. The emoji sorts above fullwidth A in
 # code-point order. Group 2 has no non-NULL winner.
 # max_query_memory_bytes: 4096
-# max_cost: 143
-# cost: 142
+# max_cost: 203
+# cost: 202
 query ITTIII nosort
 WITH a AS (SELECT id,k,s AS tag FROM tags ORDER BY id DESC LIMIT 10 OFFSET 1), b AS (SELECT id,k,tag AS name,tag AS dup FROM a WHERE tag IS NULL OR tag LIKE 'sh%' OR id>6 LIMIT 8 OFFSET 1) SELECT k,min(name),max(dup),count(name),count(*),sum(id) FROM (SELECT id,k,name,dup FROM b WHERE name IS NULL OR name<>'') c GROUP BY k ORDER BY k
 ----

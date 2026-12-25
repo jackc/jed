@@ -39,7 +39,7 @@ statement ok
 INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
 
 # trailing spaces are insignificant: 'a', 'a  ', and 'a' padded to char(3) are one term
-# cost: 77
+# cost: 105
 query I nosort
 SELECT id FROM t WHERE c @> ARRAY['a  '::bpchar] ORDER BY id
 ----

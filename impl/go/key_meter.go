@@ -73,7 +73,7 @@ func chargeHashKeysAt(m *costMeter, row []Value, indices []int) error {
 }
 
 func chargeHashKey(m *costMeter, v Value) error {
-	return m.chargeKey(costs.HashKey * memPayloadBytes(v))
+	return m.chargeKey(costs.HashKey * hashWork(memPayloadBytes(v)))
 }
 
 func (m *costMeter) chargeKey(units int64) error {
@@ -82,4 +82,12 @@ func (m *costMeter) chargeKey(units int64) error {
 	}
 	m.Charge(units)
 	return m.Guard()
+}
+
+// Short payloads retain their setup price. Subsequent bytes are processed a word at a time.
+func hashWork(n int64) int64 {
+	if n <= 8 {
+		return n
+	}
+	return 8 + (n-1)/8
 }

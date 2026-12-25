@@ -25,7 +25,7 @@ INSERT INTO b VALUES (10, 10), (20, 20), (30, 99)
 
 # INNER, WHERE on a's PK bounds a to one row; b materializes fully. The selected nested loop checks
 # that row against b, rechecks ON/WHERE, and produces the one match.
-# cost: 11
+# cost: 19
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 1 ORDER BY a.id, b.id
 ----
@@ -40,7 +40,7 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 999
 
 # INNER, range `a.id >= 2` bounds a to rows 2,3, and a's scan rechecks the pushed conjunct on both.
 # Their nested-loop pairs yield one match.
-# cost: 16
+# cost: 24
 query I nosort
 SELECT a.id FROM a JOIN b ON a.k = b.k WHERE a.id >= 2 ORDER BY a.id, b.id
 ----
@@ -48,7 +48,7 @@ SELECT a.id FROM a JOIN b ON a.k = b.k WHERE a.id >= 2 ORDER BY a.id, b.id
 
 # Both sides bounded to one row and rechecked by their scans; the one nested-loop pair matches, and
 # nothing is left to apply after the join.
-# cost: 8
+# cost: 16
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 1 AND b.id = 10 ORDER BY a.id
 ----
@@ -57,7 +57,7 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 1 AND b.id = 10 ORDER 
 
 # LEFT JOIN, WHERE on the LEFT (preserved) side's PK bounds a to row 3, which has no b match and is
 # NULL-extended. Its hash probe misses, then WHERE keeps the extended row.
-# cost: 24
+# cost: 32
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE a.id = 3 ORDER BY a.id
 ----
@@ -68,7 +68,7 @@ NULL
 # to one row; a is a full scan. The two a rows that do not match the single b row are NULL-extended,
 # then `b.id = 10` (NULL = 10 -> unknown) discards them — exactly as a full scan would. b: 1 page + 1
 # row. Three probes yield one match and two NULL-extensions; WHERE keeps only the match.
-# cost: 35
+# cost: 43
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.id = 10 ORDER BY a.id
 ----
@@ -77,7 +77,7 @@ SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.id = 10 ORDER BY a.id
 
 # Contrast 1 — a NON-key WHERE does not bound: `a.k = 10` full-scans a, but a's scan applies it to
 # each row, so only row 1 reaches the nested-loop ON.
-# cost: 15
+# cost: 23
 query I nosort
 SELECT a.id FROM a JOIN b ON a.k = b.k WHERE a.k = 10 ORDER BY a.id
 ----

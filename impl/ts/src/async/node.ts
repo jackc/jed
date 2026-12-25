@@ -171,3 +171,6 @@ export function openRemoteDatabase(
 ): Promise<AsyncDatabase> {
   return connect("remote", { ...options, command: [...command], name });
 }
+
+export type { ExecutionStats } from "../api.ts";
+export type { PlanNode } from "../executor.ts";

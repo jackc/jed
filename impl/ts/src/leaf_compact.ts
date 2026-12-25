@@ -191,6 +191,9 @@ export function putBits(b: Uint8Array, at: number, bw: number, v: bigint): void 
 
 // beUintN reads the w-byte (w at most 4) big-endian unsigned integer at b[at] as a number.
 export function beUintN(b: Uint8Array, at: number, w: number): number {
+  if (w === 1) return b[at]!;
+  if (w === 2) return (b[at]! << 8) | b[at + 1]!;
+  if (w === 4) return ((b[at]! << 24) | (b[at + 1]! << 16) | (b[at + 2]! << 8) | b[at + 3]!) >>> 0;
   let v = 0;
   for (let i = 0; i < w; i++) v = v * 256 + b[at + i]!;
   return v;

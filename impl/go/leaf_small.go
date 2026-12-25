@@ -34,8 +34,8 @@ func (r *paxRegion) unpack16(first, end int, dst *[256]uint16) {
 	for ; i < len(out); i++ {
 		out[i] = uint16(r.forBase + r.forAt(first+i))
 	}
-	for k := 0; k < len(r.pfRows)/2; k++ {
-		row := int(binary.BigEndian.Uint16(r.pfRows[2*k:]))
+	for k := 0; r.exc != nil && k < len(r.exc.rows)/2; k++ {
+		row := int(binary.BigEndian.Uint16(r.exc.rows[2*k:]))
 		if row >= first && row < end {
 			out[row-first] = uint16(r.exception32(k))
 		}

@@ -151,7 +151,7 @@ CREATE TABLE rows_ (id i32 PRIMARY KEY, base pt, doc jsonb)
 statement ok
 INSERT INTO rows_ VALUES (1, ROW(1, 'one'), '{"y": "uno"}'), (2, ROW(2, 'two'), '{"x": 22}'), (3, NULL, '{"x": 3}'), (4, ROW(4, 'four'), NULL)
 
-# cost: 13
+# cost: 45
 query IIT nosort
 SELECT r.id, p.x, p.y FROM rows_ r CROSS JOIN jsonb_populate_record(r.base, r.doc) AS p ORDER BY r.id
 ----

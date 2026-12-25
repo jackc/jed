@@ -12,6 +12,15 @@
 > construction above the cap, the retained transactional `ANALYZE` facts specified in
 > [statistics.md](statistics.md), and costed UPDATE/DELETE target selection (§9.3).
 
+### Work calibration
+
+Price logical writes using estimated affected rows. Scale eligible exact
+secondary count ranges in the same blocks as execution. Include blocking
+order work and group or duplicate elimination state in cumulative estimates.
+Use public cardinality facts and deterministic estimates only. Never sample
+cache residency or timings to select a plan. Check the same query shape on
+both sides of an access path crossover when adjusting weights.
+
 ## 1. Decision and scope
 
 Path B resolves [determinism.md](determinism.md) §8's plan-dependent-observable fork by
@@ -59,6 +68,13 @@ concatenation, LIMIT slicing, buffer residency, physical I/O latency — contrib
 plan performs, for example an ordered LIMIT stopping a scan early. If an unmetered operation should
 become a plan objective, add a runtime unit to `schedule.toml`, specify and re-pin its actual accrual
 first, then let the estimator count it. The optimizer cannot grow a shadow wall-clock schedule.
+
+Use [the shared model](cost.md#one-model-of-logical-work) for plan comparisons.
+Planning can estimate event counts from logical properties including key widths,
+cardinality, statistics and expected probe multiplicity. An estimate may differ
+from the actual charge, as in §10.1. A newly observed timing discrepancy is evidence
+to investigate the estimates and schedule, never a runtime input to selection.
+Remember that a host-specific plan decision would also change the meter events.
 
 ## 3. Representation and exact arithmetic
 
@@ -251,7 +267,8 @@ when its probe read a value. The reads are:
   `<>` over facts that hold no MCV list and no complete-MCV absence proof, on a column without a
   collation, whose NDV average is the literal estimate for every value;
 - a GIN-served operand on a column with GIN term facts ([statistics.md §6.1](statistics.md)),
-  including an `ARRAY[...]` of parameters;
+  including an `ARRAY[...]` of parameters and eligible scalar casts such as
+  `ARRAY[$1::bigint]`. Probe the binding even when its fit can only be checked after binding;
 - the array operand of an `x = ANY(array)` (§7), and so of a `key = ANY(array)` interval set: its
   element count shapes every such estimate, so a bound list always plans per execution;
 - a contradiction proof that compares two literals: two comparisons on one operand, a comparison
@@ -279,11 +296,34 @@ statement re-derives it exactly when its cache signature changes.
 statement keeps today's single cached plan, which is the custom plan for every value, so a point
 lookup pays no extra planning; a binding with a NULL that the probe assumed non-NULL takes its
 custom plan without disturbing the entry. A sensitive statement keeps its parameter types and
-signature and plans once with its values at each execution (no probe), memoizing up to 8 custom
-plans by the exact bytes of their bound values, oldest evicted first. A memo hit equals fresh
-planning by construction, so the memo is invisible to results, plans, estimates, and cost; it is
-discarded with its entry. The one-shot `query(sql, params)` has no entry and plans probe-then-custom.
+signature. A miss plans once with the values (no probe). Keep up to 8 custom plans, oldest
+evicted first. Exact bindings may reuse the corresponding plan. The memo is discarded with its
+entry. The one-shot `query(sql, params)` has no entry and plans probe-then-custom.
 Planning stays unmetered ([cost.md](cost.md)).
+
+**Reuse across bindings.** A hit must reproduce fresh planning, including all estimates, the
+physical plan, error behavior and charges. For a single non-NULL integer binding, a core may
+record the observations made while constructing a custom plan and share it when the next
+binding makes all the same observations. This is an internal optimization. It does not
+change the eight-plan bound or cache invalidation. The execution expressions still read
+the new binding. No probing or planning decision may depend on timing or cache history.
+
+Besides NULL checks, the observations eligible for sharing are
+
+- equality or inequality (`=`, `<>`) against an integer column where only the equality row
+  estimate is read. Listed keys must match the same **scaled** MCV row count. All unlisted
+  keys take the same residual estimate, including proven absence on a complete list.
+- a single integer term in an array containment or overlap predicate. Listed terms must match
+  the same term count. Unlisted terms share the column's untracked estimate. This applies
+  to direct parameters and casts that already fit the element type (§6.1 of
+  [statistics.md](statistics.md)). The one term fully determines both rows and posting work.
+
+Keep listed and unlisted values separate and check the integer range. A different observation,
+any other read of the bound value (including LIMIT, contradiction or partial-index proofs,
+range endpoints and multi-term deduplication), or missing proof requires exact binding reuse.
+Apply the same rule to any captured estimates reused with the plan. A core can always
+recompute estimates with the current binding. The only extra data needed per plan is bounded
+by the existing MCV or term list.
 
 **EXPLAIN** with bound values (plain or ANALYZE) probes the whole statement for parameter types,
 including DML expressions outside the estimate tree ([explain.md §1](explain.md)). It then
@@ -341,7 +381,10 @@ Let `N` be a base relation's exact row count.
 - `<>`: `N - equality_rows`.
 - One-sided `<`, `<=`, `>`, or `>=`: `scale_ceil(N, inequality)`.
 - A lower and upper comparison on the same resolved operand in one AND chain:
-  `scale_ceil(N, paired_range)`; the pair is consumed once, not as two inequalities.
+  `scale_ceil(N, paired_range)`; consume the pair once. For this structural rule the
+  opposite sides must be independent of input columns. They can be expressions
+  such as `$1 + 15` on either side of the comparison. This test neither evaluates
+  those expressions nor proves them usable as access bounds or histogram probes.
 - Positive `BETWEEN` is that paired-range rule. `NOT BETWEEN` is the §7.1 OR of its two
   one-sided inequalities. A known literal NULL bound proves zero true rows for positive BETWEEN;
   for NOT BETWEEN the remaining non-NULL bound contributes its one outward inequality, or zero if
@@ -418,7 +461,7 @@ the plan contract; the chosen plan still returns identical rows.
 - A FROM-less `Result`: one virtual row before WHERE; the ordinary predicate may reduce it to zero.
 - Literal `VALUES`: exact authored row count.
 - A scalar function in FROM: one row per invocation, one `generated_row` plus the call expression.
-- `generate_series` with plan-time literal bounds/step: exact checked cardinality; other SRFs and
+- `generate_series` with plan-time literal bounds/step: exact checked cardinality; unnest uses the array length rule below. Other SRFs and
   non-literal bounds: `default_srf_rows`. For the numeric overload ([functions.md](functions.md)
   §10) the bounds and step are taken at the largest of their scales: when every unscaled integer
   fits `i64`, the integer rule applies to those unscaled values (`generate_series(1, 3, 0.5)` → 5);
@@ -447,20 +490,23 @@ the plan contract; the chosen plan still returns identical rows.
 - LEFT/RIGHT outer join: at least the preserved side's rows. FULL JOIN: at least the larger input.
   Until cost-based outer reordering exists these are EXPLAIN estimates, never reorder permission.
 - Aggregate without GROUP BY: exactly one row, including empty input.
-- GROUP BY with `K` key expressions: `min(input_rows, sat_pow(default_distinct_values, K))`; an
-  empty input yields zero groups.
-  For an inner join with a single grouping set, remove the dependent columns
-  of any base relation whose entire primary key is grouped before estimating
-  the group count (including the §11 NDV product). Keep the key columns.
-  This also covers columns added by functional dependency expansion. Execution
-  still receives the complete grouping slots.
-- GROUP BY with `S > 1` grouping sets ([aggregates.md](aggregates.md) §12): `K` is the number of
-  master grouping columns (the ordered union of every set's keys), the group count above (or its
-  §11 statistics form) is computed over them once and multiplied by `S` with `sat_mul`; with no
-  master column (`GROUPING SETS ((), ())`) the estimate is `S`. Duplicate sets count separately.
-  Every set is estimated as if it grouped all `K` keys: a coarse upper bound kept for agreement,
-  where a per-set sum would be more accurate.
-- DISTINCT over `K` projected expressions: the same group-count rule, capped by input rows.
+- For each nonempty grouping set multiply the estimated bucket counts of its
+  different columns, capped by input rows. A full primary key on a single base
+  relation preserves every surviving row. For a single-set inner join, remove
+  dependent columns of a fully grouped primary key from the cardinality product.
+  Keep the complete slots for execution and key costs. Count each set separately,
+  adding one row and no keyed state for each empty set, even on empty input.
+- Each analyzed column contributes its current NDV plus one for observed NULLs.
+  Keep these facts when some keys lack statistics. A boolean without statistics
+  has two values plus a possible NULL. Use `default_distinct_values` for the
+  first unknown key and `additional_key_buckets` for each further unknown
+  (rounded square root of the default). This discounts the independence
+  assumption for correlated keys. An integer remainder by a small positive
+  literal divisor D has at most 2D buckets including NULL (signed residues).
+  Use that bound when 2D fits the first unknown key budget. Other grouping
+  expressions lack NDV facts.
+- Plain DISTINCT over bare input columns uses the grouping rule. With a
+  computed projection use the default product capped by input rows.
 - DISTINCT ON with `K` dedup keys: the same group-count rule over the keys, capped by input rows.
   When every key is a bare input column of a non-grouped query, the statistics rule for simple
   DISTINCT applies to those columns (§11).
@@ -579,7 +625,16 @@ The following rules cover additional units:
   `default_variable_key_bytes` for a variable-width or unknown key, never less than the runtime
   minimum of one per inspected key; estimated bucket verification uses estimated join candidates
   and includes each composite part's four-byte length frame;
-- `aggregate_accumulate` is `input_rows × aggregate_count`;
+- `aggregate_accumulate` is `input_rows × aggregate_count`. An exact secondary
+  COUNT bills visits and folds per 32 entries rounded up. Keep logical row
+  counts intact. An exact index COUNT or SUM has no residual filter work.
+- `state_entry` counts estimated keyed groups before HAVING, estimated
+  distinct output before slicing, and estimated non-NULL distinct arguments
+  per DISTINCT aggregate. A grouped DISTINCT uses the joint grouping and
+  argument keys, capped by input rows per set. An unknown argument uses the
+  default cardinality per estimated group.
+- `order_work` counts SELECT ordering inputs at the [execution rate](cost.md#calibration-after-native-profiling).
+  See [§11.1](#111-payload-and-array-estimates) for blocking SELECT key and traversal work.
 - `cte_scan_row` is materialized rows per reference;
 - `generated_row` is the SRF cardinality (a declared cardinality for a host set-returning function
   waits for host set-returning functions, [builtin-registration.md §3.3 item 5](builtin-registration.md));
@@ -731,11 +786,11 @@ DML access-path policy remains authoritative:
   rendered source-query estimate;
 - `UPDATE`/`DELETE` own the selected (§9.3) mutation scan plus residual-filter estimate, including
   a filter expression's scalar subplans; and
-- a DML root's `est_rows` is affected rows. `ON CONFLICT DO NOTHING` / `DO UPDATE` keeps the source
+- a DML root adds one `row_write` per estimated affected row. Its `est_rows` is affected rows. `ON CONFLICT DO NOTHING` / `DO UPDATE` keeps the source
   candidate count until conflict-frequency statistics exist.
 
 Mutation-only work with no current rendered node — VALUES/default/assignment/check/`RETURNING`
-expressions, uniqueness probes, compression, and phase-two writes — uses the initial zero fallback.
+expressions, uniqueness probes, compression and page rewrites — uses the initial zero fallback.
 That is an explicit precision boundary, not an assertion that execution performs no such work; the
 runtime meter remains authoritative. A later DML-estimator slice may add those units without changing
 §9.3's access choice or root cardinality: they are per affected row, and affected rows are estimated
@@ -801,8 +856,8 @@ that index's order like any bound.
 For every pipeline, the estimator applies the selected access work, residual, projection and other
 nodes at their real stages, then applies any ordering/streaming `OFFSET + LIMIT` prefix. This makes a
 plain `LIMIT` as well as an `ORDER BY ... LIMIT` capable of changing the winner when it changes
-scheduled page, row, access-method, or expression work. A blocking sort comparison still adds zero:
-the estimator does not price unmetered sorting, and §8 counts a sort's per-row key charge as zero. The winner is the lowest cumulative `est_cost`
+scheduled page, row, access-method, or expression work. Price a blocking SELECT sort by its estimated input and the same
+`order_work` multipliers as execution, regardless of comparison algorithm. The winner is the lowest cumulative `est_cost`
 after those effects, followed by §9's access-kind/name tie order. A natural-order form is canonical for its
 access identity, so an otherwise-identical blocking-sort duplicate is not inventoried.
 
@@ -1107,6 +1162,41 @@ complete formulas. The estimator-facing summary is:
 Facts never change §3 arithmetic or §9 ties. A stale/sample statistic is heuristic and cannot turn
 an unobserved literal into a structural zero. No-statistics and ineligible shapes retain §§4/7's
 stable defaults.
+
+### 11.1 Payload and array estimates
+
+Only direct base columns own statistics. Never resolve a derived relation,
+CTE or SRF by its display name. Read catalog and tree metadata only. A
+parameter uses the same custom-plan frame as other estimator literals.
+
+- Estimate payload for text-like and variable byte strings using analyzed
+  non-NULL average width as a proxy. Scale cost by the non-NULL fraction
+  with ceiling division. Use canonical width directly, even when collation
+  or escaping changes it. For decimal payload use the default payload size.
+  Computed grouping keys of these same payload types use that default too,
+  capped at a known nonnegative substring length as a byte proxy.
+  Fixed scalars contribute zero payload. In the absence of analyzed width
+  use `default_payload_bytes`. For a wide unqualified base table with at
+  least `default_distinct_values` rows, use the larger density proxy when
+  it reaches `wide_column_bytes`: table node count × database page size
+  divided by row count and column count, rounded down. This only approximates
+  inline width. Compressed and external values can be much larger.
+- Apply the runtime hash work curve per direct grouping, SELECT DISTINCT and
+  aggregate DISTINCT key on each input. Estimate uncollated blocking ORDER BY
+  payload for direct pre-aggregate columns. Apply the length traversal rule to
+  text columns and literal UTF-8 lengths. Count SELECT projection, aggregate
+  argument and filter work on the rows delivered to each stage.
+  Within AND, each earlier conjunct reduces the traversal population
+  using its structural selectivity in evaluation order. This approximates
+  short-circuiting and leaves the full operator-node estimate intact.
+- For array containment, overlap and unnest use the flattened bound or
+  constant length, or flat constructor length. Otherwise use a column's
+  analyzed GIN term occurrences divided by analyzed non-NULL rows, rounded
+  up. Distinct terms can undercount repeats. Use `default_stored_elements`
+  for an unknown column and `default_array_elements` for other unknowns.
+  A known NULL contributes zero traversal. Apply the shared traversal
+  formula to the two lengths with saturating arithmetic. These estimates
+  never run a function or read a row to discover its size.
 
 ## 12. EXPLAIN contract
 

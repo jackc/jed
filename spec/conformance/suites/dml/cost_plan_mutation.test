@@ -29,7 +29,7 @@ EXPLAIN DELETE FROM m WHERE a = 10
 Delete m
 -
 1
-3
+19
 1
 Filter
 conjuncts=1
@@ -42,7 +42,7 @@ Full scan; touched=1
 2
 
 # Full scan: page_read 1 + storage_row_read 1 + filter 1. The m_a bound would add a table fetch.
-# cost: 3
+# cost: 19
 statement ok
 UPDATE m SET x = x WHERE a = 10
 
@@ -64,7 +64,7 @@ EXPLAIN UPDATE m SET x = x + 1 WHERE id > 0 AND b >= 1 AND b <= 2
 Update m
 sets=1
 1
-40
+56
 1
 Filter
 conjuncts=3
@@ -79,7 +79,7 @@ Index bound: using m_b; touched=3
 # m_b: index page 1 + two table fetches 2 + two index_fetch 2×32 + storage_row_read 2 + filter 5×2 +
 # assignment 1×2 = 81.
 # The former PK bound read all six rows and evaluated the filter six times.
-# cost: 81
+# cost: 113
 statement ok
 UPDATE m SET x = x + 1 WHERE id > 0 AND b >= 1 AND b <= 2
 
@@ -176,7 +176,7 @@ EXPLAIN DELETE FROM m WHERE id > 0 AND b >= 1 AND b <= 2
 Delete m
 -
 1
-40
+56
 1
 Filter
 conjuncts=3
@@ -189,7 +189,7 @@ Index bound: using m_b; touched=2
 35
 
 # m_b: index page 1 + two table fetches 2 + two index_fetch 2×32 + storage_row_read 2 + filter 5×2 = 79.
-# cost: 79
+# cost: 111
 statement ok
 DELETE FROM m WHERE id > 0 AND b >= 1 AND b <= 2
 
@@ -240,7 +240,7 @@ EXPLAIN DELETE FROM g WHERE tags @> ARRAY[1] AND span && i32range(3, 4)
 Delete g
 -
 1
-40
+56
 1
 Filter
 conjuncts=2
@@ -255,7 +255,7 @@ GiST bound: using g_span; touched=2
 # g_span gathers the three overlapping spans (ids 1, 2, 5), each point-fetched (3 index_fetch of 32);
 # the residual keeps ids 1 and 5. Add seven to the 116 scan units for the two
 # GiST removals (two root visits, two descent charges and three leaf visits).
-# cost: 123
+# cost: 192
 statement ok
 DELETE FROM g WHERE tags @> ARRAY[1] AND span && i32range(3, 4)
 

@@ -21,6 +21,7 @@ type multiFold struct {
 	operands *operandBatch
 	extrema  *pendingReductions
 	leafFilter
+	pair        bool // two dense integer inputs sharing one comparison
 	producer    *multiColumn
 	inputs      []multiColumn
 	stars, accs []*acc
@@ -102,6 +103,15 @@ func (p *multiFold) eligible(l *paxLeaf) bool {
 			return false
 		}
 	}
+	p.pair = false
+	if p.producer != nil && p.logic == nil && len(p.inputs) == 1 && p.extrema == nil {
+		a, b := p.producer, &p.inputs[0]
+		if (a.sum || a.extrema) && (b.sum || b.extrema) && !b.floating && !b.slots {
+			x, y := &regions[a.index], &regions[b.index]
+			p.pair = x.width == 4 && y.width == 4 && !x.isFOR && !y.isFOR &&
+				zeroBytes(x.bitmap) && zeroBytes(y.bitmap)
+		}
+	}
 	return p.bindFilter(l) && (p.operands == nil || p.operands.bind(l)) && (p.extrema == nil || p.extrema.source.accepts(l))
 }
 
@@ -120,6 +130,21 @@ func (p *multiFold) fold(l *paxLeaf, first, end int, m *costMeter) (int, int, er
 	f := p.selection
 	if !f.canFold(end-first, p.accs, m) {
 		return 0, 0, nil
+	}
+	if p.pair {
+		a, b := p.producer, &p.inputs[0]
+		x := regions[a.index].body[first*4 : end*4]
+		y := regions[b.index].body[first*4 : end*4]
+		left, right := leafPair32(x, y, f, a.sum, b.sum)
+		p.filterCost = int64(end-first) * f.charge
+		m.Charge(p.filterCost)
+		for _, star := range p.stars {
+			star.count += int64(left.count)
+		}
+		if err := a.merge(left, m); err != nil {
+			return 0, 0, err
+		}
+		return end - first, left.count, b.merge(right, m)
 	}
 	var match [32]byte
 	var kept int

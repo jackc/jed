@@ -97,7 +97,7 @@ SELECT 1 HAVING false
 
 # --- DISTINCT and the window ----------------------------------------------------------
 # DISTINCT over one row: its integer key charges no hash_key; the literal projection is a leaf.
-# cost: 1
+# cost: 13
 query I nosort
 SELECT DISTINCT 1
 ----
@@ -198,8 +198,8 @@ SELECT (SELECT o.id) FROM t o ORDER BY id
 2
 
 # INSERT ... SELECT with a FROM-less source costs exactly the embedded SELECT's cost
-# (the §24 rule: storing is unmetered).
-# cost: 1
+# (the §24 rule: each insertion adds row_write).
+# cost: 17
 statement ok
 INSERT INTO t SELECT 3
 

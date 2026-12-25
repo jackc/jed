@@ -89,7 +89,7 @@ test("subqueries: uncorrelated fold and correlated outward resolution", () => {
 test("INSERT ... SELECT source", () => {
   const db = dbWith(["CREATE TABLE t (id i32 PRIMARY KEY)"]);
   const out = queryOutcome(db, "INSERT INTO t SELECT 3");
-  assert.equal(out.cost, 1n); // exactly the embedded SELECT's cost
+  assert.equal(out.cost, 17n); // one source row plus one write
   assert.deepStrictEqual(query(db, "SELECT id FROM t"), [["3"]]);
 });
 

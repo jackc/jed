@@ -45,7 +45,7 @@ SELECT DISTINCT a, count(*) FROM t GROUP BY a ORDER BY a
 # Cost: 5 storage_row_read + 5 aggregate_accumulate + 1 count(*) projection operator_eval +
 # 1 row_produced = 12 (the one group row is projected once, then emitted).
 # names: count
-# cost: 12
+# cost: 24
 query I nosort
 SELECT DISTINCT count(*) FROM t
 ----

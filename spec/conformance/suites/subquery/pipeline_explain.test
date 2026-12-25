@@ -111,28 +111,28 @@ EXPLAIN ANALYZE SELECT k,sum(v) FROM (SELECT id%2 AS k,n*2 AS v FROM pipe_t ORDE
 ----
 0
 Analyze
-cost=24 rows=1
+cost=64 rows=1
 1
-24
-24
+64
+64
 1
 Limit
 limit=1
 1
-24
-24
+64
+64
 2
 Sort
 keys=1
 2
-23
-23
+63
+63
 3
 Aggregate
 groups=1 aggs=1
 2
-23
-23
+47
+47
 4
 Filter
 conjuncts=1

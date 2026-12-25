@@ -97,7 +97,7 @@ Full scan; touched=2
 6
 
 # Moving changes only where the conjunct runs and what it costs, never the rows.
-# cost: 40
+# cost: 64
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE ord_value(a.o) > 1 ORDER BY a.id
 ----
@@ -108,7 +108,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE ord_value(a.o) > 1 ORDER BY
 4
 400
 
-# cost: 34
+# cost: 74
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE step_value(a.s) > 1 ORDER BY a.id
 ----
@@ -209,12 +209,12 @@ EXPLAIN (VERBOSE) SELECT * FROM (SELECT DISTINCT o FROM a) d WHERE d.o::i64 > 1
 Subquery d
 output=[#0]
 2
-20
+44
 1
 Distinct
 output=[#1]
 2
-18
+42
 2
 Filter
 filter=(ord_value(#1) > 1)
@@ -233,17 +233,17 @@ EXPLAIN (VERBOSE) SELECT * FROM (SELECT DISTINCT f FROM a) d WHERE flag_value(d.
 Filter
 filter=flag_value(#0); output=[#0]
 2
-18
+78
 1
 Subquery d
 -
 5
-11
+71
 2
 Distinct
 output=[#3]
 5
-11
+71
 3
 Scan a
 Full scan; touched=1
@@ -257,12 +257,12 @@ EXPLAIN (VERBOSE) SELECT * FROM (SELECT o, count(*) AS n FROM a GROUP BY o) g WH
 Subquery g
 output=[#0, #1]
 2
-22
+46
 1
 Aggregate
 groups=1 aggs=1; output=[#0, #1]
 2
-20
+44
 2
 Filter
 filter=(ord_value(#1) > 1)
@@ -274,7 +274,7 @@ Full scan; touched=1
 5
 6
 
-# cost: 23
+# cost: 63
 query TI nosort
 SELECT * FROM (SELECT o, count(*) AS n FROM a GROUP BY o) g WHERE ord_value(g.o) > 1 ORDER BY g.o
 ----
@@ -283,7 +283,7 @@ SELECT * FROM (SELECT o, count(*) AS n FROM a GROUP BY o) g WHERE ord_value(g.o)
 #3
 1
 
-# cost: 13
+# cost: 49
 query T nosort
 SELECT * FROM (SELECT DISTINCT f FROM a) d WHERE flag_value(d.f)
 ----

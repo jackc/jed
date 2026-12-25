@@ -16,7 +16,7 @@ INSERT INTO t VALUES (1, 1, 10), (2, 1, 10), (3, 1, 30), (4, 2, 20), (5, 2, 20),
 # rank() OVER (ORDER BY v) — peer groups {10:id1,id2}, {20:id4,id5,id6}, {30:id3}. rank 1,1,3,3,3,6.
 # Displayed ORDER BY id. 6 scanned + 6 window_result + 6 produced + page_read.
 # names: id, rnk
-# cost: 19
+# cost: 67
 query II nosort
 SELECT id, rank() OVER (ORDER BY v) AS rnk FROM t ORDER BY id
 ----

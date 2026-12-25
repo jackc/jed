@@ -92,9 +92,10 @@ A `start ≤ 0` or past the end **clips** rather than erroring, matching Postgre
 `substr('alphabet', -2, 5) = 'al'`, `substr('alphabet', 100, 2) = ''`,
 `substr('alphabet', 5, 100) = 'abet'`. A **negative `count`** traps **`22011`**
 (`substring_error`, *"negative substring length not allowed"*) — PostgreSQL's exact code. Any
-NULL argument propagates. The shared per-core kernel works on a code-point vector
-(`chars().collect()` / `[]rune` / `[...s]`) and computes the window with a saturating add so a
-huge `start + count` cannot overflow (TS bigint is already exact). PostgreSQL's `substr` accepts
+NULL argument propagates. Compute the window with saturating addition or exact arithmetic so a
+huge `start + count` cannot overflow. On validated UTF-8, a reader can locate the two
+boundaries directly and stop at the end of the window. Only the retained result
+needs independent storage (see [typed groups](aggregates.md#15-group-by-by-ordinal--output-alias--general-expression)). PostgreSQL's `substr` accepts
 `bigint` positions; jed's `integer` family accepts any width, so `substr('x', 1, 2)` (two `i32`
 literals) and `substr('x', 1::i64)` both resolve directly.
 

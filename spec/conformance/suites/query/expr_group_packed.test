@@ -10,7 +10,7 @@ INSERT INTO e VALUES (1,-5,'Ab','-0',0,10),(2,-4,'ab',0,'-0',NULL),(3,0,'AB',0,N
 
 # One page, eight reads, eight expressions, eight increments, four output
 # rows and eighteen bytes of text hash work, including repeated keys.
-# cost: 47
+# cost: 95
 query I rowsort
 SELECT count(*) FROM e GROUP BY lower(s)
 ----

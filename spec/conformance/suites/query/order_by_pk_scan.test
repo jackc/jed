@@ -149,7 +149,7 @@ SELECT a, b FROM t ORDER BY a DESC, b DESC LIMIT 2 OFFSET 1
 # (here `a` is unique so the rows happen to coincide, but the planner cannot assume that). It keeps
 # the full scan + sort. 1 page + 5 scanned + 2 produced = 8 — the proof the reverse short-circuit is
 # full-PK-only.
-# cost: 8
+# cost: 18
 query II nosort
 SELECT a, b FROM t ORDER BY a DESC LIMIT 2
 ----
@@ -161,7 +161,7 @@ SELECT a, b FROM t ORDER BY a DESC LIMIT 2
 # CONTRAST — a NON-PK leading key (`c`) is a blocking sort the scan does not satisfy, so it reads
 # every row before windowing. `c` ascending is 100,200,… → rows (2,20),(4,40). 1 page + 5 scanned +
 # 2 produced = 8.
-# cost: 8
+# cost: 18
 query II nosort
 SELECT a, b FROM t ORDER BY c LIMIT 2
 ----

@@ -432,10 +432,32 @@ impl ParamStream {
 
 // --- the engine contract ---
 
+/// Depth, estimated rows and cost, inclusive cost, name and detail.
+pub struct CostNode(pub i64, pub i64, pub i64, pub i64, pub String, pub String);
+
+// Plan details can contain SQL identifiers, quotes and control characters.
+fn json_string(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\0'..='\x1f' => write!(out, "\\u{:04x}", ch as u32).unwrap(),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// One open handle onto one dataset's database. `prepare` takes the corpus's $N SQL as
 /// authored (a driver that needs ?N rewrites it itself) and stores the statement
 /// internally in consecutive slots starting at zero. rusqlite re-prepares via its cache.
 pub trait Engine {
+    fn cost_probe(&mut self, _slot: usize, _sql: &str, _args: &[Arg]) -> BoxResult<Vec<CostNode>> {
+        Err("cost profiling requires Jed".into())
+    }
     fn exec(&mut self, sql: &str) -> BoxResult<()>;
     fn prepare(&mut self, sql: &str) -> BoxResult<()>;
     fn query_prepared(
@@ -659,6 +681,34 @@ fn run_one(
     for sql in b.setup_sql_for(cfg.engine) {
         eng.exec(sql)
             .map_err(|e| format!("setup_sql {sql:?}: {e}"))?;
+    }
+    // Diagnostic runs have their own manifest and stdout, separate from timed JSONL.
+    if b.kind == "cost" {
+        let mut stream = ParamStream::new(b);
+        for _ in 0..b.warmup {
+            stream.next_args();
+        }
+        for step in &b.steps {
+            eng.prepare(&step.sql)?;
+        }
+        let mut nodes = Vec::new();
+        for _ in 0..b.iterations {
+            let params = stream.next_args();
+            for (slot, step) in b.steps.iter().enumerate() {
+                let args: Vec<_> = step.args.iter().map(|&j| params[j].clone()).collect();
+                for CostNode(depth, n, est, cost, name, detail) in
+                    eng.cost_probe(slot, &step.sql, &args)?
+                {
+                    nodes.push(format!(
+                        "[{depth},{n},{est},{cost},{},{}]",
+                        json_string(&name),
+                        json_string(&detail)
+                    ));
+                }
+            }
+        }
+        println!("[{},[{}]]", json_string(&b.name), nodes.join(","));
+        return Ok(None);
     }
     // A scratch write table is built by setup_sql, so its expected post-run count starts from the
     // count observed now rather than a dataset spec row count (benchmarks.md §8).

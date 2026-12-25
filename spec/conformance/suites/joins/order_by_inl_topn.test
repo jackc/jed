@@ -112,7 +112,7 @@ SELECT p.id, c.id FROM p JOIN c ON c.pref = p.id ORDER BY p.id LIMIT 3
 # An inner ORDER BY tie-break is still blocking. The eager INL path opens all three bounds, evaluates
 # all five ON pairs, sorts, then emits three rows: outer 4 + inner 13 + five index_fetch (160) + ON 5 +
 # produced 3 = 185.
-# cost: 185
+# cost: 195
 query II nosort
 SELECT p.id, c.id FROM p JOIN c ON c.pref = p.id ORDER BY p.id, c.id LIMIT 3
 ----

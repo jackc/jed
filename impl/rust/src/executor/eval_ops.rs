@@ -29,6 +29,15 @@ pub(crate) fn count_nulls<'a>(vals: impl Iterator<Item = &'a Value>, want_nulls:
 /// NOT a propagated NULL). The resolver guarantees the array operand is an array or NULL, so the
 /// `_` arms are genuinely unreachable.
 pub(crate) fn eval_array_func(func: &ArrayFunc, vals: &[Value], m: &mut Meter) -> Result<Value> {
+    if matches!(
+        func,
+        ArrayFunc::Contains | ArrayFunc::ContainedBy | ArrayFunc::Overlaps
+    ) && let [Value::Array(a), Value::Array(b)] = vals
+    {
+        let (a, b) = (a.elements.len() as i64, b.elements.len() as i64);
+        m.charge(super::array_traversal(a, b));
+        m.guard()?;
+    }
     match func {
         ArrayFunc::ArrayNdims => match &vals[0] {
             Value::Null => Ok(Value::Null),

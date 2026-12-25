@@ -242,6 +242,7 @@ func (src *typedRelation) orderPositions(order []orderSlot, selected [][4]uint64
 }
 
 func (r *typedReader) ordered(m *costMeter) (emitter, error) {
+	chargeOrderInput(m, r.plan, int64(r.count))
 	positions, err := r.orderPositions(m)
 	if err != nil {
 		return emitter{}, err
@@ -256,6 +257,9 @@ func (r *typedReader) ordered(m *costMeter) (emitter, error) {
 			}
 			r.retained += n
 		}
+	}
+	if selectActualRootNode(r.plan) != "Sort" {
+		r.env.exec.explainActual.recordParent("Sort", m.Accrued)
 	}
 	return r.positionWindow(positions), nil
 }

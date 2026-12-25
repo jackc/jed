@@ -12,7 +12,7 @@ CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED, c int)
 # --- INSERT: only DEFAULT may target a generated column -------------------------------------------
 
 # one interior node (*) per row
-# cost: 2
+# cost: 34
 statement ok
 INSERT INTO t (a, c) VALUES (1, 10), (2, 20)
 

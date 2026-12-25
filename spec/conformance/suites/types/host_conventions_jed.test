@@ -116,11 +116,11 @@ CREATE TABLE dh (id i32 PRIMARY KEY, v hex16 DEFAULT '00000000000000000000000000
 statement ok
 CREATE TABLE du (id i32 PRIMARY KEY, v uuid DEFAULT '00000000-0000-0000-0000-000000000007', n uuid DEFAULT NULL)
 
-# cost: 40
+# cost: 360
 statement ok
 INSERT INTO dh (id) SELECT g FROM generate_series(1, 20) g
 
-# cost: 40
+# cost: 360
 statement ok
 INSERT INTO du (id) SELECT g FROM generate_series(1, 20) g
 
@@ -301,7 +301,7 @@ EXPLAIN SELECT id FROM ga WHERE hs @> ARRAY['00000000000000000000000000000005'::
 Filter
 conjuncts=1
 20
-762
+1142
 1
 Scan ga
 GIN bound: using ga_h; touched=2
@@ -315,7 +315,7 @@ EXPLAIN SELECT id FROM ga WHERE us @> ARRAY['00000000-0000-0000-0000-00000000000
 Filter
 conjuncts=1
 20
-762
+1142
 1
 Scan ga
 GIN bound: using ga_u; touched=2

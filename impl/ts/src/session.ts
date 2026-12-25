@@ -91,6 +91,7 @@ export class SessionState {
   tx: ActiveTx | null;
   // The execution-cost ceiling (CLAUDE.md §13; api.md §8), or 0n for unlimited. Bounds every statement
   // run on this session: its Meter aborts 54P01 at a checkpoint if accrued cost reaches it.
+  capturePlan: boolean;
   maxCost: bigint;
   // Recursive generated referential-action statement depth (constraints.md §6.6).
   fkActionDepth: number;
@@ -176,6 +177,7 @@ export class SessionState {
     this.maxScalarBytes = opts.maxScalarBytes ?? 0n;
     this.maxQueryMemoryBytes = opts.maxQueryMemoryBytes ?? 0n;
     this.queryAccount = newQueryAccount(this.maxQueryMemoryBytes);
+    this.capturePlan = opts.capturePlan ?? false;
     this.maxCost = opts.maxCost ?? 0n;
     this.fkActionDepth = 0;
     this.lifetime = new LifetimeBudget(opts.lifetimeMaxCost ?? 0n);
@@ -218,6 +220,7 @@ export class SessionState {
   static frozenRead(source: SessionState, tempCommitted: Snapshot): SessionState {
     const frozen = Object.create(SessionState.prototype) as SessionState;
     frozen.tx = null;
+    frozen.capturePlan = source.capturePlan;
     frozen.maxCost = source.maxCost;
     frozen.maxScalarBytes = source.maxScalarBytes;
     frozen.scalarBytes = source.scalarBytes;
@@ -717,6 +720,7 @@ export function* groupByLaneKeySteps(
       }
     }
 
+    meter.charge(BigInt(groups.length) * COSTS.stateEntry);
     return yield* finalizeLaneGroups(groups, keyCols.length + specs.length, meter);
   } finally {
     charge.releaseAll();

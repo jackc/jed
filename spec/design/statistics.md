@@ -376,6 +376,16 @@ correlation or OR-overlap models.
 
 ### 6.1 GIN predicates
 
+For term lookup, a direct scalar cast of a parameter (including an element of a
+one-dimensional `ARRAY[...]`) can expose the binding. With term facts present,
+probe the parameter through the custom-plan frame. Use its bound value only
+when it already fits the scalar target exactly under [gin.md §4.6](gin.md)
+(including NULL and integer range checks). A length, precision or temporal
+modifier, a registered conversion or a host target disqualifies the cast.
+This rule applies to both logical selectivity and index pricing. Never run a
+conversion for this proof, peel nested conversions or remove the runtime cast.
+If any element is unknown, keep the structural estimate for the operand.
+
 A GIN-served predicate over a bare term-eligible column with facts — the conjunct shapes a GIN
 index accelerates ([gin.md §1/§2.1](gin.md): `col @> Q`, `col && Q`, `c = ANY(col)`, `col ? k`,
 `col ?| K`, `col ?& K`, `jsonb` `col @> Q` / `Q <@ col`, and the jsonpath `col @? P` / `col @@ P`
@@ -429,9 +439,13 @@ An equality join between two bare distribution-eligible columns with facts on bo
 ceil(left_nonnull × right_nonnull / max(left_ndv, right_ndv))
 ```
 
-with saturation. MCV-to-MCV join skew is deferred. GROUP BY/DISTINCT over bare columns uses the
-product of each column's `current_ndv + (current_null > 0 ? 1 : 0)`, capped by input rows; any other
-expression keeps `default_distinct_values`. Multi-column dependency statistics are deferred.
+with saturation. MCV-to-MCV join skew is deferred. Each analyzed grouping
+column contributes `current_ndv + (current_null > 0 ? 1 : 0)` to the
+product in [estimator.md §7](estimator.md#7-base-cardinality). DISTINCT
+aggregate arguments omit the NULL bucket. Retain usable statistics
+alongside unknown keys. The [payload estimates](estimator.md#111-payload-and-array-estimates)
+use the average non-NULL width and array term occurrences. Multi-column
+dependency statistics are deferred.
 
 ### 6.2 Histogram position
 

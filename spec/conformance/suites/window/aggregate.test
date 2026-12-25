@@ -15,7 +15,7 @@ INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, 2, 50)
 
 # Running sum + running count ordered by the (unique) PK — each row its own peer group.
 # names: id, rs, rc
-# cost: 31
+# cost: 71
 query III nosort
 SELECT id, sum(v) OVER (ORDER BY id) AS rs, count(*) OVER (ORDER BY id) AS rc FROM t ORDER BY id
 ----

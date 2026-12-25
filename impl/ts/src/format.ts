@@ -9272,7 +9272,7 @@ export function parsePage(block: Uint8Array): Page {
 // payload[codes + i].
 // An "arr" region is packed integer arrays (kind 4): NULL-ness and span lengths come from the count
 // bytes, and a value is decoded alone when read (paxArrSpan).
-type FixedRegion = {
+export type FixedRegion = {
   kind: "fixed";
   width: number;
   bitmap: number; // payload offset of the null bitmap, or -1 for a column that is never NULL (elided)
@@ -9349,6 +9349,27 @@ function paxU16(payload: Uint8Array, cur: Cursor, end: number): number {
   return v;
 }
 
+// Bound the directory once, then validate every end offset in place.
+// Equal ends represent empty spans and are valid.
+function paxDirectory(
+  payload: Uint8Array,
+  cur: Cursor,
+  end: number,
+  count: number,
+  error: string,
+): number {
+  const limit = cur.pos + count * 2;
+  if (limit > end) throw engineError("data_corrupted", "PAX leaf directory overruns page");
+  let prev = 0;
+  for (let p = cur.pos; p < limit; p += 2) {
+    const next = (payload[p]! << 8) | payload[p + 1]!;
+    if (next < prev) throw engineError("data_corrupted", error);
+    prev = next;
+  }
+  cur.pos = limit;
+  return prev;
+}
+
 // Immutable schema facts are shared across faults. A schema change installs
 // a new column array. Never cache page-specific validation or offsets here.
 type LeafColumns = {
@@ -9415,11 +9436,7 @@ function parsePaxLeaf(
   if (keyLen > 0) {
     prev = n * (keyLen - kp);
   } else {
-    for (let i = 0; i < n; i++) {
-      const e = paxU16(payload, cur, len);
-      if (e < prev) throw engineError("data_corrupted", "PAX leaf key directory not ascending");
-      prev = e;
-    }
+    prev = paxDirectory(payload, cur, len, n, "PAX leaf key directory not ascending");
   }
   const keyBlob = cur.pos;
   cur.pos = keyBlob + prev;
@@ -9591,13 +9608,13 @@ function parsePaxLeaf(
       if (d === 0 || d > 256)
         throw engineError("data_corrupted", "PAX leaf dictionary entry count is invalid");
       const ends = dc.pos;
-      let vprev = 0;
-      for (let j = 0; j < d; j++) {
-        const e = paxU16(payload, dc, end);
-        if (e < vprev)
-          throw engineError("data_corrupted", "PAX leaf dictionary directory not ascending");
-        vprev = e;
-      }
+      const vprev = paxDirectory(
+        payload,
+        dc,
+        end,
+        d,
+        "PAX leaf dictionary directory not ascending",
+      );
       const codes = dc.pos + vprev;
       if (codes + n !== end)
         throw engineError("data_corrupted", "PAX leaf dictionary region extent mismatch");
@@ -9630,13 +9647,7 @@ function parsePaxLeaf(
       regions.push({ kind: "arr", w, counts: p, bits, data, starts });
     } else if (rkind === 0) {
       const vc = { pos: p };
-      let vprev = 0;
-      for (let i = 0; i < n; i++) {
-        const e = paxU16(payload, vc, end);
-        if (e < vprev)
-          throw engineError("data_corrupted", "PAX leaf value directory not ascending");
-        vprev = e;
-      }
+      const vprev = paxDirectory(payload, vc, end, n, "PAX leaf value directory not ascending");
       if (vc.pos + vprev !== end)
         throw engineError("data_corrupted", "PAX leaf variable region extent mismatch");
       regions.push({ kind: "var", ends: p, body: vc.pos, codes: -1 });
@@ -9970,6 +9981,15 @@ function fixedSlotNum(buf: Uint8Array, at: number, w: number): number {
   const lo =
     ((buf[at + 4]! << 24) | (buf[at + 5]! << 16) | (buf[at + 6]! << 8) | buf[at + 7]!) >>> 0;
   return safeSlot64(first, lo);
+}
+
+// The region was bound once for this window. These layouts have no
+// exception directory or elided key to resolve at the selected position.
+export function narrowSlot(reg: FixedRegion, payload: Uint8Array, i: number): number {
+  if ((payload[reg.bitmap + (i >> 3)]! & (0x80 >> (i & 7))) !== 0) return Number.POSITIVE_INFINITY;
+  return reg.lazy === 0
+    ? fixedSlotNum(payload, reg.body + i * reg.width, reg.width)
+    : paxForNum(reg, payload, i);
 }
 
 // FIXED_SPAN_SCRATCH holds one fixed-width value a reader decodes at once (the widest is a host
@@ -10444,9 +10464,39 @@ export function decodeLeafNode(
   let inline = 0; // inlineOnly's cached answer: 0 not yet known, 1 yes, 2 no
   const packed: PackedLeaf = {
     numSlot,
+    narrowRegion(c) {
+      const r = regions[c]!;
+      if (!numCol[c] || r.kind !== "fixed" || r.width > 4 || r.bitmap < 0) return undefined;
+      return r.lazy === 0 || (r.lazy === 2 && r.pf === null) ? r : undefined;
+    },
+    fixedNullCount(c, first, end) {
+      const reg = regions[c]!;
+      if (reg.kind !== "fixed") throw new Error("expected fixed column");
+      if (reg.bitmap < 0) return 0;
+      let nulls = 0;
+      for (let j = first >> 3; j < Math.ceil(end / 8); j++) {
+        const left = Math.max(0, first - j * 8);
+        const right = Math.max(0, j * 8 + 8 - end);
+        let b = payload[reg.bitmap + j]! & (255 >> left) & (255 << right);
+        while (b) {
+          b &= b - 1;
+          nulls++;
+        }
+      }
+      return nulls;
+    },
     bindNumSlot(c: number) {
       const reg = regions[c]!;
-      if (!numCol[c] || reg.kind !== "fixed" || reg.lazy !== 2 || reg.pf !== null) return undefined;
+      if (!numCol[c] || reg.kind !== "fixed") return undefined;
+      if (reg.lazy === 0) {
+        const { bitmap, body, width } = reg;
+        return function readPlain(i: number) {
+          if (bitmap >= 0 && (payload[bitmap + (i >> 3)]! & (0x80 >> (i & 7))) !== 0)
+            return Number.POSITIVE_INFINITY;
+          return fixedSlotNum(payload, body + i * width, width);
+        };
+      }
+      if (reg.lazy !== 2 || reg.pf !== null) return undefined;
       const bitmap = reg.bitmap;
       return function readOffset(i: number) {
         if (bitmap >= 0 && (payload[bitmap + (i >> 3)]! & (0x80 >> (i & 7))) !== 0)

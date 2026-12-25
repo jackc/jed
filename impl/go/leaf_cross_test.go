@@ -83,15 +83,15 @@ func TestLeafCrossOffsetBitmap(t *testing.T) {
 		for _, base := range []uint32{0, 1<<31 - limit/2, math.MaxUint32 - limit} {
 			bitmap, nulls := make([]byte, (size+7)/8), make([]byte, (size+7)/8)
 			plain := paxRegion{width: 4, body: make([]byte, size*4), bitmap: bitmap}
-			r := paxRegion{width: 4, bitmap: bitmap, isFOR: true, forBW: w, forBase: uint64(base), forOff: make([]byte, 1+size*w)[1:]}
+			r := paxRegion{exc: &paxExceptions{}, width: 4, bitmap: bitmap, isFOR: true, forBW: w, forBase: uint64(base), forOff: make([]byte, 1+size*w)[1:]}
 			for i := range size {
 				off := rng.Uint32() & limit
 				x := base + off
 				switch i {
 				case 0, 7, 31, 32, 255, 256, 262:
 					x = ^base
-					r.pfRows = binary.BigEndian.AppendUint16(r.pfRows, uint16(i))
-					r.pfBodies = binary.BigEndian.AppendUint32(r.pfBodies, x)
+					r.exc.rows = binary.BigEndian.AppendUint16(r.exc.rows, uint16(i))
+					r.exc.bodies = binary.BigEndian.AppendUint32(r.exc.bodies, x)
 				default:
 					if i%5 == 0 {
 						bitmap[i/8] |= 0x80 >> (i % 8)

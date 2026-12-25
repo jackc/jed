@@ -73,6 +73,51 @@ export class TextSlot implements Span {
   }
 }
 
+// Bind a positional substring once. Both limits are zero-based code
+// point offsets. Clip before conversion to numbers so even enormous
+// literal positions cannot lose precision in start + count.
+export function bindSubstringKey(expr: RExpr, text: (TextSlot | undefined)[]) {
+  if (expr.kind !== "scalarFunc" || expr.func !== "substr") return null;
+  const [column, start, count] = expr.args;
+  if (
+    column?.kind !== "column" ||
+    start?.kind !== "constInt" ||
+    (count && (count.kind !== "constInt" || count.value < 0n))
+  )
+    return null;
+  const source = text[column.index];
+  if (!source) return null;
+  const lo = Math.max(0, Number(start.value - 1n));
+  const hi = count ? Math.max(lo, Number(start.value + count.value - 1n)) : Infinity;
+  const slot = new TextSlot(source.col);
+  const read = () => {
+    slot.missing = source.missing;
+    if (slot.missing) return true;
+    const a = Math.min(source.points, lo),
+      b = Math.min(source.points, hi);
+    slot.buf = source.buf;
+    slot.points = b - a;
+    if (source.points === source.end - source.start) {
+      slot.start = source.start + a;
+      slot.end = source.start + b;
+    } else {
+      slot.start = advance(source.buf, source.start, source.end, a);
+      slot.end = advance(source.buf, slot.start, source.end, b - a);
+    }
+    return true;
+  };
+  return { slot, read };
+}
+
+// TextSlot.read has already validated this UTF-8 span.
+function advance(buf: Uint8Array, at: number, end: number, points: number) {
+  for (let n = 0; n < points; n++) {
+    at++;
+    while (at < end && (buf[at]! & 0xc0) === 0x80) at++;
+  }
+  return at;
+}
+
 export function winnerText(bytes: Uint8Array): string {
   return decoder.decode(bytes);
 }

@@ -46,8 +46,8 @@ CREATE TABLE fixed_terms (id i32 PRIMARY KEY, k i32, x numeric(28,2))
 statement ok
 INSERT INTO fixed_terms VALUES (1,1,12345678901234567890.25),(2,2,NULL),(3,1,-12345678901234567889.25),(4,1,NULL)
 
-# max_cost: 81
-# cost: 80
+# max_cost: 121
+# cost: 120
 query IIDDD nosort
 SELECT k,count(x),sum(x),avg(x),sum(x) FROM fixed_terms GROUP BY k HAVING avg(x)>0 OR count(x)=0 ORDER BY k
 ----
@@ -71,8 +71,8 @@ statement ok
 INSERT INTO payments SELECT g,g%2,CASE WHEN g%2=1 THEN NULL WHEN g<=512 THEN 99999999999999999999999999999999999999 ELSE -99999999999999999999999999999999999999 END,CASE WHEN g<=512 THEN 'earlier' ELSE 'a' END FROM generate_series(1,1024) g
 
 # max_query_memory_bytes: 1000000
-# max_cost: 1000000
-# cost: 19048
+# max_cost: 1000040
+# cost: 19088
 query IDTDDI nosort
 SELECT k,sum(d),min(label),avg(d),max(d),count(d) FROM payments GROUP BY k ORDER BY k
 ----

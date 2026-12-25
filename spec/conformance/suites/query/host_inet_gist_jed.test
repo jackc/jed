@@ -174,7 +174,7 @@ EXPLAIN UPDATE h SET r = int4range(0, 1) WHERE live AND a <<= '10.8.0.0/16'
 Update h
 sets=1
 10
-374
+534
 1
 Filter
 conjuncts=2
@@ -201,7 +201,7 @@ EXPLAIN DELETE FROM h WHERE a && '10.9.0.0/16' AND r && int4range(0, 2000)
 Delete h
 -
 1
-43
+59
 1
 Filter
 conjuncts=2

@@ -95,7 +95,7 @@ EXPLAIN UPDATE t SET room = room WHERE live AND r && int4range(4,6)
 Update t
 sets=1
 1
-39
+55
 1
 Filter
 conjuncts=2
@@ -114,7 +114,7 @@ EXPLAIN DELETE FROM t WHERE room = 4
 Delete t
 -
 1
-37
+53
 1
 Filter
 conjuncts=1

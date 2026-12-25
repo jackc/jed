@@ -55,7 +55,7 @@ INSERT INTO t SELECT g, NULL, NULL, NULL FROM generate_series(1001, 1060) g
 # ---- composite elements ------------------------------------------------------------------------
 
 # two NULL fields compare equal inside an array (record_eq), so (2,NULL) is in rows 1 and 2
-# cost: 79
+# cost: 102
 query I nosort
 SELECT id FROM t WHERE ps @> ARRAY[ROW(2, NULL)::pt] ORDER BY id
 ----
@@ -148,7 +148,7 @@ SELECT id FROM t WHERE ms = ARRAY['happy'::mood, 'happy'::mood] ORDER BY id
 # ---- jsonb elements ----------------------------------------------------------------------------
 
 # numbers compare by value: {"a": 1.00} contains-matches {"a": 1}
-# cost: 77
+# cost: 100
 query I nosort
 SELECT id FROM t WHERE js @> ARRAY['{"a": 1}'::jsonb] ORDER BY id
 ----

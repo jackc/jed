@@ -40,7 +40,7 @@ SELECT '5'::ticks(0)
 
 # Runtime text: one node reading each row under the typmod, charged as the I/O cast and the typmod
 # call it replaces (two operator_eval per row).
-# cost: 12
+# cost: 28
 query T nosort
 SELECT t::ticks(60) FROM (VALUES ('5'), ('7')) v(t) ORDER BY 1
 ----

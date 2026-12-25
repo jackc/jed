@@ -9,7 +9,7 @@ statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32 GENERATED ALWAYS AS (a * 2), d decimal(6,1) GENERATED ALWAYS AS (a + 1))
 
 # no interior node evaluated: an unreferenced virtual column is never computed (or written)
-# cost: 0
+# cost: 48
 statement ok
 INSERT INTO t (id, a) VALUES (1, 10), (2, 20), (3, 30)
 
@@ -63,12 +63,12 @@ SELECT id FROM t WHERE b = 40
 statement ok
 CREATE TABLE w (id i32 PRIMARY KEY, a i32, b i32 GENERATED ALWAYS AS (a + 1) NOT NULL, c i32 GENERATED ALWAYS AS (a - 1), CHECK (c >= 0))
 
-# cost: 6
+# cost: 38
 statement ok
 INSERT INTO w (id, a) VALUES (1, 1), (2, 2)
 
 # an UPDATE re-checks both on every updated row, whatever it assigns
-# cost: 11
+# cost: 43
 statement ok
 UPDATE w SET id = id + 10
 

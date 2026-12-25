@@ -28,7 +28,7 @@ CREATE TABLE t (id i32 PRIMARY KEY, a i32)
 
 # UNION dedups (2,20) -> 5 rows. Cost is the set operation's: each bare-column operand scans and
 # produces 3 rows, exactly the same query's cost as a top-level statement (below).
-# cost: 14
+# cost: 94
 statement ok
 INSERT INTO t SELECT id, a FROM s1 UNION SELECT id, a FROM s2
 

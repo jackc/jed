@@ -120,7 +120,7 @@ SELECT id FROM t WHERE id = 3 AND a < 0
 
 # UPDATE pushes the bound down too: `id = 5` scans 1 row (not 6). 1 page + 1 scanned + 1 filter
 # (`id = 5`) + 0 (the `0` RHS is a leaf) = 3. No rows produced (a mutation).
-# cost: 3
+# cost: 19
 statement ok
 UPDATE t SET a = 0 WHERE id = 5
 
@@ -130,6 +130,6 @@ statement ok
 DELETE FROM t WHERE id > 5 AND id < 3
 
 # DELETE point lookup: `id = 6` scans 1 row. 1 page + 1 scanned + 1 filter = 3.
-# cost: 3
+# cost: 19
 statement ok
 DELETE FROM t WHERE id = 6

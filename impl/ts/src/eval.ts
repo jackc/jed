@@ -2739,6 +2739,9 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     // Over bytea, length is the byte count (string-functions.md §4).
     const v0 = vals[0]!;
     if (isByteaValue(v0)) return intValue(BigInt(v0.body.length));
+    m.charge(
+      COSTS.valueBlock * BigInt(Math.floor(utf8ByteLength((v0 as { text: string }).text) / 8)),
+    );
     // length(bpchar) ignores the trailing spaces (bpchar.md §7).
     if (v0.kind === "bpchar") return intValue(BigInt(codePointCount(bpcharTrim(v0.text))));
     const s = (v0 as { text: string }).text;

@@ -66,7 +66,12 @@ impl Engine {
     /// folds it to a constant (preserving the once-only cost — spec/design/cost.md §3);
     /// (4) EXECUTE the plan against an empty outer-row environment. Correlated subqueries that
     /// survive the fold are re-executed per outer row by the evaluator (grammar.md §26).
-    pub(crate) fn run_query_expr(&self, qe: QueryExpr, params: &[Value]) -> Result<SelectResult> {
+    pub(crate) fn run_query_expr(
+        &self,
+        qe: QueryExpr,
+        params: &[Value],
+        capture: Option<&mut Option<std::rc::Rc<[crate::PlanNode]>>>,
+    ) -> Result<SelectResult> {
         let mut planning = plan_params::begin();
         let mut ptypes = ParamTypes::default();
         let mut plan = self.plan_query(&qe, None, &[], &mut ptypes)?;
@@ -75,6 +80,11 @@ impl Engine {
         // plan (estimator.md §6.1).
         if planning.bind(&bound) {
             plan = self.plan_query(&qe, None, &[], &mut ParamTypes::default())?;
+        }
+        if let Some(dest) = capture {
+            *dest = Self::capture_nodes(self.estimate_query_plan(&plan, None), |r| {
+                self.render_query_plan(r, &plan, 0)
+            });
         }
         let mut subquery_cost: i64 = 0;
         self.fold_uncorrelated_in_plan(&mut plan, &bound, CteCtx::empty(), &mut subquery_cost)?;
@@ -511,13 +521,14 @@ impl Engine {
     /// EXECUTE the main body with the CTE context. Cost composes like set operations — a sum of the
     /// parts.
     pub(crate) fn run_with(&self, wq: WithQuery, params: &[Value]) -> Result<SelectResult> {
-        self.run_with_deferred(wq, params, None)
+        self.run_with_deferred(wq, params, None, None)
     }
     pub(crate) fn run_with_deferred(
         &self,
         wq: WithQuery,
         params: &[Value],
         fill: Option<WithFill>,
+        capture: Option<&mut Option<std::rc::Rc<[crate::PlanNode]>>>,
     ) -> Result<SelectResult> {
         let body_q = wq.body.as_query().expect("run_with is the pure-query path");
         // The single direct reference owns physical planning of the producer.
@@ -553,7 +564,17 @@ impl Engine {
             (bindings, plan) = plan_all(&mut ParamTypes::default())?;
         }
         self.fold_uncorrelated_in_bindings(&mut bindings, &bound)?;
-        let modes = cte_modes(&mut bindings);
+        let mut modes = cte_modes(&mut bindings);
+        if let Some(dest) = capture {
+            let wp = WithPlan {
+                bindings,
+                modes,
+                body: plan,
+                inherited_len: 0,
+            };
+            *dest = self.capture_with(&wp);
+            (bindings, modes, plan) = (wp.bindings, wp.modes, wp.body);
+        }
         let (buffers, total_cost) =
             self.materialize_ctes(&bindings, &modes, &bound, CteCtx::empty(), &[])?;
         // (5) Fold + execute the main body against the full CTE context.
@@ -656,7 +677,7 @@ impl Engine {
                         );
                         let ctx = view.ctx();
                         if let Some((buf, cost)) =
-                            outline(|| self.integer_cte(plan, outer, bound, ctx))?
+                            outline(|| self.integer_cte(plan, outer, bound, ctx, true))?
                         {
                             total_cost += cost;
                             buf
@@ -749,7 +770,10 @@ impl Engine {
             }
             let units: i64 = row
                 .iter()
-                .map(|v| COSTS.hash_key * crate::memsize::payload_bytes(v))
+                .map(|v| {
+                    COSTS.hash_key
+                        * crate::executor::key_meter::hash_work(crate::memsize::payload_bytes(v))
+                })
                 .sum();
             if units == 0 {
                 return Ok(());
@@ -1147,12 +1171,12 @@ impl Engine {
 
     /// Run a lone `SELECT` — the entry point `execute_select` and `INSERT ... SELECT` use.
     pub(crate) fn run_select(&self, sel: Select, params: &[Value]) -> Result<SelectResult> {
-        self.run_query_expr(QueryExpr::Select(Box::new(sel)), params)
+        self.run_query_expr(QueryExpr::Select(Box::new(sel)), params, None)
     }
 
     /// Run a set operation as a top-level statement.
     pub(crate) fn run_set_op(&self, so: SetOp, params: &[Value]) -> Result<SelectResult> {
-        self.run_query_expr(QueryExpr::SetOp(Box::new(so)), params)
+        self.run_query_expr(QueryExpr::SetOp(Box::new(so)), params, None)
     }
 
     /// Resolve a query expression into an owned `QueryPlan` against the scope chain (`parent` =

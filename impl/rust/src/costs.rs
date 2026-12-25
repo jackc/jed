@@ -53,6 +53,10 @@ pub struct CostSchedule {
     pub sort_key: i64,
     pub hash_key: i64,
     pub index_fetch: i64,
+    pub row_write: i64,
+    pub value_block: i64,
+    pub order_work: i64,
+    pub state_entry: i64,
 }
 
 /// The canonical cost schedule — weights accrued per unit during query execution.
@@ -69,7 +73,7 @@ pub const COSTS: CostSchedule = CostSchedule {
     hash_build: 1,
     hash_probe: 1,
     aggregate_accumulate: 1,
-    cte_scan_row: 1,
+    cte_scan_row: 3,
     generated_row: 1,
     sequence_advance: 1,
     gin_entry: 1,
@@ -88,4 +92,8 @@ pub const COSTS: CostSchedule = CostSchedule {
     sort_key: 1,
     hash_key: 1,
     index_fetch: 32,
+    row_write: 16,
+    value_block: 1,
+    order_work: 1,
+    state_entry: 12,
 };

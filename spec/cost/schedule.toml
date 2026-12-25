@@ -204,7 +204,7 @@ event  = "one aggregate accumulator update — one (input row x aggregate) folde
 
 [[unit]]
 id     = "cte_scan_row"
-weight = 1
+weight = 3
 event  = "one row read from a MATERIALIZED common-table-expression buffer at a reference site"
 # Landed with non-recursive CTEs (../design/cte.md, ../design/cost.md §3 "cte_scan_row"). A CTE
 # evaluated under PostgreSQL's hybrid rule is MATERIALIZED when referenced two or more times (or
@@ -431,11 +431,11 @@ event  = "one logical payload byte of a non-collated sort-key value, charged onc
 [[unit]]
 id     = "hash_key"
 weight = 1
-event  = "one logical payload byte of a grouping, dedup, or partition key value, charged once per row a table receives"
+event  = "one hash work unit of a grouping, dedup, or partition key value, charged once per row a table receives"
 # resource.key_metering; ../design/cost.md §3 "sort_key / hash_key".
 # Every row that GROUP BY (per grouping set), SELECT DISTINCT, a DISTINCT aggregate, a set
 # operation's dedup or count table (not UNION ALL), a recursive CTE's UNION, or a window's PARTITION
-# BY receives charges payload(v) for each key value, in key order, before the row is inserted or
+# BY receives charges hashWork(payload(v)) for each key value, in key order, before the row is inserted or
 # checked, guarded after each key. NULL and fixed-width values measure 0. Hashing reads each key once,
 # so this is the work; probes and collision checks stay unmetered. A hash join keeps hash_build /
 # hash_probe instead. Charged once per logical row, so spill does not change it.
@@ -456,5 +456,24 @@ event  = "one point descent to a table row: a row a secondary B-tree, GIN, or Gi
 # or the streaming fetch's per-row block. A PK point descent (a whole-key interval of a PK bound or
 # interval set, per probe) is the same work and fires one too, whether or not a row is there, unless
 # the table's root is its only leaf (the descent is then one page already in hand); a PK range,
-# prefix, or full scan does not. The weight is the one tuning knob; 32 puts a count(*) range's
-# break-even near 8% selectivity.
+# prefix, or full scan does not. An exact index-only count avoids this charge.
+
+[[unit]]
+id     = "row_write"
+weight = 16
+event  = "one logical row inserted, updated or deleted"
+
+[[unit]]
+id     = "value_block"
+weight = 1
+event  = "variable-length value traversal work"
+
+[[unit]]
+id     = "order_work"
+weight = 1
+event  = "blocking ordering work"
+
+[[unit]]
+id     = "state_entry"
+weight = 12
+event  = "new grouped or distinct state"

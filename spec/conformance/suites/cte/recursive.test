@@ -174,7 +174,7 @@ WITH RECURSIVE c AS (SELECT 1 AS n) SELECT n FROM c
 # projection n+1 (1 operator_eval), and emits 1 row (1 row_produced) = 4; the 5th iteration scans
 # {5}, fails n<5 and emits nothing = 2. The main reference scans the 5-row materialized buffer
 # (5 cte_scan_row) and projects n (5 row_produced) = 10. Total 1 + 4*4 + 2 + 10 = 29.
-# cost: 29
+# cost: 89
 query I nosort
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT n FROM c ORDER BY n
 ----

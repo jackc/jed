@@ -23,6 +23,36 @@ is the permanent blocking-sort top-k lane: one million fixed
 rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memory payoff. This document is the
 canonical record for the `bench/` subsystem.
 
+### Cost calibration
+
+`mise run bench:cost` measures the three native Jed drivers sequentially with
+statement, lifetime and memory limits. Use the standard manifest and optionally
+a saved application manifest with the corresponding prepared data. Preserve SQL,
+parameter generators and setup. Keep profiling separate from timing. Fully drain
+prepared reads with native plan capture. Require clean EOF and root cost equal
+to the cursor meter. Record each operator in preorder with depth, estimated
+rows and cost, inclusive actual cost, name and detail. Use the same post-warmup
+bindings across cores. For commands without native plans, use EXPLAIN ANALYZE
+on DML and omit its wrapper. Record ALTER as a cursor total only. Distinguish
+these sources in the report.
+
+Compare plan structure and charges per binding across cores. Count each root
+once per statement. Derive an operator's own cost by subtracting only its direct
+children's inclusive costs. Flag trees with negative residuals and leave their
+own costs unavailable. Preserve the [attribution rules](explain.md#3-analyze-and-actual-attribution)
+for projections, fused work and repeated execution. These are logical charges.
+Query timings alone cannot isolate operator time. Use matched workloads and
+check both calibration cores before recommending changes. Report the
+sample size, zero and unavailable values, checksum or cost disagreements and any
+differences in scope between the SQL sample and an operation. Analyze ordinary
+reads separately from writes, cold opens and concurrent throughput. Compare
+estimated units, actual units and mean operation time per core, including ranks
+and log scale to avoid letting the largest cases dominate. Do not weight by
+iteration counts. These observations are offline evidence only. Use Go and
+Rust as the calibration targets for the [shared work model](cost.md#one-model-of-logical-work).
+Report each core separately. Validate TypeScript against the same plans and
+charges and track its performance independently.
+
 **Go packed numeric folds.** `mise run bench:go-leaves` builds one Go 1.28
 executable and compares default SIMD dispatch with software emulation
 (`GODEBUG=simd=0`). On machines without supported hardware both runs use
@@ -1773,6 +1803,18 @@ pair retained checksum `52e015d7a68673bd` and improved after ANALYZE by **18.7×
 5.7× TypeScript** in this rerun. These environment-relative timings do not replace the phase-local
 before/after records above; they verify that the final integrated branch retains their plan shapes,
 answers, and performance direction.
+
+**Reuse across bindings.** `custom_plan_mcv_peers` binds 64 listed keys with
+equal row counts. Compare with `custom_plan_mcv_rare` (unlisted values),
+`custom_plan_gin_rare_tag` (changing posting lists) and the two common-key
+controls. Check native estimates and charges as well as checksums against
+fresh planning under the [reuse rule](estimator.md#61-parameter-sensitive-plans).
+
+**GIN binding changes.** `custom_plan_gin_mixed_tags` reuses the common-tag
+statement with bindings drawn from 0 (all 100,000 rows) and 1 (100 rows).
+After ANALYZE the plan should switch between the full scan and GIN as bindings
+change, including when the plan cache sees a previous value again. Keep the
+cast in `ARRAY[$1::bigint]` to exercise [term lookup](statistics.md#61-gin-predicates).
 
 **Parameter-sensitive (custom) plans (2026-10-13).** `custom_plan_gin_common_tag`,
 `custom_plan_gin_rare_tag`, `custom_plan_mcv_common`, and `custom_plan_mcv_rare` bind the value a
@@ -4529,3 +4571,15 @@ Compare `delete_range_rollback` with `delete_indexed_runs_rollback`. The latter
 keeps every 128th id and maintains an index on a monotone non-key column, so
 both trees encounter short runs with surviving rows between them. It uses
 the same range parameters, table size and rollback boundary.
+
+### Native cursor instrumentation overhead
+
+Use `mise run bench:instrumentation` on the standard large dataset. Compare the
+ordinary drain, reading statistics, and capturing the selected plan plus reading
+statistics including inclusive costs. Also measure SQL ANALYZE separately, with
+a different result checksum because the statement returns a plan. Compare
+the complete profile rows across cores. Keep the statement, lifetime and query
+memory limits on in all modes.
+Rotate order, use identical prepared SQL and seeds, check the results and compare
+median time per execution within each core. Include a point lookup to expose fixed
+overhead and a full scan aggregate to catch accidental loss of vectorization.

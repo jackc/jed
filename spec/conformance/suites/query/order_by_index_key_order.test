@@ -76,7 +76,7 @@ SELECT id, a FROM o ORDER BY a DESC LIMIT 3 OFFSET 6
 
 # A mismatched NULL placement is a different order: the blocking top-k sort serves it (made total by
 # the id key, since a top-k sort's ties are not the oracle's).
-# cost: 1206
+# cost: 3606
 query II nosort
 SELECT id, a FROM o ORDER BY a DESC NULLS LAST, id LIMIT 3
 ----

@@ -114,7 +114,7 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 	// Amortize block allocation and binding over at least half a block.
 	if n < typedBatchRows/2 || p.hasWindow || p.distinct || p.distinctOn != 0 ||
 		(m.queryMemoryActive() || meteredRelationGroups(p, m)) && !residentGroupExpressions(p) ||
-		env.exec.explainActual != nil || env.exec.laneTools().relationsOff {
+		env.exec.laneTools().relationsOff {
 		return groupOutput{}
 	}
 	types := groupResultTypes(p, input)
@@ -253,6 +253,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 		dense = fold.dense
 		n = dense.n
 	}
+	m.Charge(int64(n) * costs.StateEntry)
 	out := typedGroupOutput(p, input, n, env, m, bounded)
 	installed := false
 	if out.reader == nil {
@@ -487,7 +488,23 @@ func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 	if live && r.plan.having != nil && !r.admitHaving(m, bounded) {
 		return emitter{}, nil
 	}
+	aggregate := m.Accrued
+	if len(out.order) > 0 {
+		chargeOrderInput(m, r.plan, int64(r.count))
+	}
+	record := func() {
+		if r.env.exec.explainActual != nil {
+			root := selectActualRootNode(r.plan)
+			if root != "Aggregate" {
+				r.env.exec.explainActual.recordParent("Aggregate", aggregate)
+			}
+			if len(out.order) > 0 && root != "Sort" {
+				r.env.exec.explainActual.recordParent("Sort", m.Accrued)
+			}
+		}
+	}
 	if len(out.order) == 0 || r.count == 0 {
+		record()
 		return r.project(), nil
 	}
 	var size int64
@@ -546,6 +563,7 @@ func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 		return emitter{}, m.costFirst(err)
 	}
 	tools.ordered++
+	record()
 	return r.positionWindow(positions), nil
 }
 

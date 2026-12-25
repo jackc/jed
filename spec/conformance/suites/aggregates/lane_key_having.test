@@ -12,7 +12,7 @@ statement ok
 INSERT INTO lk VALUES (1, 15, 1), (2, 3, 2), (3, 27, 3), (4, NULL, 4), (5, 11, 5), (6, 21, 6), (7, 8, 7), (8, NULL, 8), (9, 19, 9), (10, 5, 10), (11, -4, 11), (12, 14, 12)
 
 # An expression key: a / 10 buckets a, its NULLs one group (a NULL result groups like any key).
-# cost: 65
+# cost: 145
 query IIII nosort
 SELECT a / 10 AS b, count(*), sum(v), max(a) FROM lk GROUP BY a / 10 ORDER BY b
 ----
@@ -33,7 +33,7 @@ NULL
 12
 NULL
 
-# cost: 65
+# cost: 145
 query IIII nosort
 SELECT a / 10 AS b, count(*) FILTER (WHERE TRUE), sum(v), max(a) FROM lk GROUP BY a / 10 ORDER BY b
 ----
@@ -55,7 +55,7 @@ NULL
 NULL
 
 # With a WHERE, and the groups left in creation order (scan order of first appearance).
-# cost: 69
+# cost: 117
 query III rowsort
 SELECT (a + v) % 4, count(*), min(v) FROM lk WHERE v > 2 GROUP BY ((a + v) % 4)
 ----
@@ -72,7 +72,7 @@ NULL
 2
 4
 
-# cost: 69
+# cost: 117
 query III rowsort
 SELECT (a + v) % 4, count(*) FILTER (WHERE TRUE), min(v) FROM lk WHERE v > 2 GROUP BY ((a + v) % 4)
 ----
@@ -90,7 +90,7 @@ NULL
 4
 
 # HAVING over a bare-column key and over the aggregates, then ORDER BY and LIMIT.
-# cost: 67
+# cost: 131
 query III nosort
 SELECT a / 10, count(*), sum(v) FROM lk GROUP BY a / 10 HAVING count(*) >= 3 ORDER BY 1 DESC
 ----
@@ -101,7 +101,7 @@ SELECT a / 10, count(*), sum(v) FROM lk GROUP BY a / 10 HAVING count(*) >= 3 ORD
 4
 30
 
-# cost: 67
+# cost: 131
 query III nosort
 SELECT a / 10, count(*) FILTER (WHERE TRUE), sum(v) FROM lk GROUP BY a / 10 HAVING count(*) >= 3 ORDER BY 1 DESC
 ----
@@ -112,14 +112,14 @@ SELECT a / 10, count(*) FILTER (WHERE TRUE), sum(v) FROM lk GROUP BY a / 10 HAVI
 4
 30
 
-# cost: 58
+# cost: 102
 query II nosort
 SELECT v % 3, sum(a) FROM lk GROUP BY v % 3 HAVING v % 3 > 0 AND sum(a) > 20 ORDER BY 1 LIMIT 1
 ----
 1
 28
 
-# cost: 58
+# cost: 102
 query II nosort
 SELECT v % 3, sum(a) FILTER (WHERE TRUE) FROM lk GROUP BY v % 3 HAVING v % 3 > 0 AND sum(a) > 20 ORDER BY 1 LIMIT 1
 ----
@@ -127,7 +127,7 @@ SELECT v % 3, sum(a) FILTER (WHERE TRUE) FROM lk GROUP BY v % 3 HAVING v % 3 > 0
 28
 
 # HAVING over a bare integer column key, with an aggregate only HAVING reads.
-# cost: 53
+# cost: 229
 query II nosort
 SELECT v, count(*) FROM lk GROUP BY v HAVING sum(a) > 14 ORDER BY v
 ----
@@ -140,7 +140,7 @@ SELECT v, count(*) FROM lk GROUP BY v HAVING sum(a) > 14 ORDER BY v
 9
 1
 
-# cost: 53
+# cost: 229
 query II nosort
 SELECT v, count(*) FILTER (WHERE TRUE) FROM lk GROUP BY v HAVING sum(a) > 14 ORDER BY v
 ----
@@ -182,7 +182,7 @@ SELECT a / 10, count(*) FROM lk GROUP BY a / 10 HAVING CASE WHEN a / 10 = 0 THEN
 
 # Under a cost ceiling the lane is an attempt, accepted only below every ceiling (cost.md §6.1):
 # the ceiling one unit above the statement's cost completes, and the cost itself aborts.
-# max_cost: 68
+# max_cost: 132
 query III nosort
 SELECT a / 10, count(*), sum(v) FROM lk GROUP BY a / 10 HAVING count(*) >= 3 ORDER BY 1 DESC
 ----
@@ -193,6 +193,6 @@ SELECT a / 10, count(*), sum(v) FROM lk GROUP BY a / 10 HAVING count(*) >= 3 ORD
 4
 30
 
-# max_cost: 67
+# max_cost: 131
 statement error 54P01
 SELECT a / 10, count(*), sum(v) FROM lk GROUP BY a / 10 HAVING count(*) >= 3 ORDER BY 1 DESC

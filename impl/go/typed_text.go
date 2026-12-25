@@ -2,8 +2,10 @@ package jed
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 	"strconv"
+	"unicode/utf8"
 )
 
 // Inputs are validated UTF-8. A continuation byte has high bits 10.
@@ -123,9 +125,59 @@ func (w *textWindow) reset(leaf *paxLeaf, first int) {
 
 type typedTextOp struct {
 	expr       *rExpr
+	skip, take int64
 	properties *propertyTable
 	growth     bool
 	payload    int64 // bytes of this result alone, excluding intermediate slots
+}
+
+// Bind positional substr only for a plain text input and infallible
+// integer bounds. Clip in code points before converting to byte offsets.
+func (program *typedExpressions) bindSubstringKey(e *rExpr, types []colType) *typedExpr {
+	a := e.sargs
+	if len(a) < 2 || len(a) > 3 || a[0].kind != reColumn || !leafTextKey(&types[a[0].index]) || a[1].kind != reConstInt {
+		return nil
+	}
+	start := a[1].cInt
+	from, to := max(start, 1), int64(math.MaxInt64)
+	if len(a) == 3 {
+		if a[2].kind != reConstInt || a[2].cInt < 0 {
+			return nil
+		}
+		to = satAddInt64(start, a[2].cInt)
+	}
+	input := program.input(a[0].index, layoutVarbytes)
+	if input == nil {
+		return nil
+	}
+	x := program.add(layoutVarbytes)
+	if x == nil {
+		return nil
+	}
+	x.left = input
+	x.cost = costs.OperatorEval
+	x.text = &typedTextOp{expr: e, skip: from - 1, take: max(from, to) - from}
+	program.batch.columns[x.slot].resetText(0)
+	if program.batch.text == nil {
+		program.batch.text = new(textWindow)
+	}
+	return x
+}
+
+// The input is validated UTF-8. Stop at the requested boundary, even
+// when the rest of the column value is very large.
+func textOffset(v []byte, points int64) int {
+	if points >= int64(len(v)) {
+		return len(v)
+	}
+	i := 0
+	for ; i < len(v) && points > 0; points-- {
+		i++
+		for i < len(v) && !utf8.RuneStart(v[i]) {
+			i++
+		}
+	}
+	return i
 }
 
 func computedText(e *rExpr) bool {
@@ -256,6 +308,12 @@ func (op *typedTextOp) eval(b *typedBatch, active *[4]uint64, out, a, rhs *batch
 					}
 				}
 			case reScalarFunc:
+				if op.expr.sfunc == sfSubstr {
+					v := a.textAt(i)
+					v = v[textOffset(v, op.skip):]
+					span = v[:textOffset(v, op.take)]
+					break
+				}
 				x, y := a.textAt(i), rhs.textAt(i)
 				if len(x) > left-len(y) {
 					return nil

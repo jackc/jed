@@ -615,3 +615,102 @@ fn rows_affected_reports_dml_counts() {
         _ => panic!("RETURNING must yield a query outcome"),
     }
 }
+
+#[test]
+fn execution_stats() {
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    let mut s = db.session(SessionOptions {
+        capture_plan: true,
+        max_cost: 100000,
+        lifetime_max_cost: 1000000,
+        ..Default::default()
+    });
+    let mut plain = db.session(SessionOptions {
+        max_cost: 100000,
+        ..Default::default()
+    });
+    s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
+        .unwrap();
+    s.execute("INSERT INTO t VALUES (1,10),(2,20),(3,30)", &[])
+        .unwrap();
+    for sql in [
+        "SELECT id FROM t",
+        "SELECT count(*),sum(v) FROM t",
+        "SELECT count(*),sum(v) FROM t WHERE v>0",
+        "SELECT v FROM t WHERE v>0 LIMIT 2",
+        "SELECT x FROM (SELECT v+1 AS x FROM t WHERE v>0 LIMIT 4) d WHERE x>0 LIMIT 2",
+        "SELECT id FROM t ORDER BY v LIMIT 2",
+        "WITH a AS (SELECT id FROM t) SELECT id FROM a",
+        "SELECT id FROM t UNION ALL SELECT id FROM t",
+    ] {
+        let stmt = s.prepare(sql).unwrap();
+        for _ in 0..2 {
+            let before = s.lifetime_cost();
+            let mut rows = s.query_prepared(&stmt, &[]).unwrap();
+            assert!(!rows.stats().complete);
+            assert_eq!(rows.stats().actual_rows, 0);
+            let result = rows.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+            rows.close();
+            let stats = rows.stats();
+            assert!(stats.complete);
+            assert_eq!(stats.actual_rows, result.len() as i64);
+            assert_eq!(stats.actual_cost, s.lifetime_cost() - before);
+            assert!(stats.plan[0].estimated_cost > 0);
+            assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+            let profile = plain
+                .query(&format!("EXPLAIN ANALYZE {sql}"), &[])
+                .unwrap()
+                .collect::<jed::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(profile.len(), stats.plan.len() + 1);
+            for (row, op) in profile.iter().skip(1).zip(stats.plan) {
+                assert_eq!(row[1], Value::Text(op.node.clone()));
+                assert_eq!(row[5], Value::Int(op.actual_cost));
+            }
+            let mut other = plain.query_prepared(&stmt, &[]).unwrap();
+            assert_eq!(
+                other.by_ref().collect::<jed::Result<Vec<_>>>().unwrap(),
+                result
+            );
+            assert_eq!(other.cost(), stats.actual_cost);
+            assert!(other.stats().plan.is_empty());
+        }
+    }
+    let sql = "SELECT id FROM t WHERE id = $1";
+    let point = s.prepare(sql).unwrap();
+    for value in [Value::Int(1), Value::Null, Value::Int(3), Value::Int(1)] {
+        let args = [value];
+        let mut read = s.query_prepared(&point, &args).unwrap();
+        read.close();
+        let stats = read.stats();
+        let explain = plain
+            .query(&format!("EXPLAIN {sql}"), &args)
+            .unwrap()
+            .collect::<jed::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(stats.plan.len(), explain.len());
+        for (node, row) in stats.plan.iter().zip(explain) {
+            assert_eq!(
+                row,
+                vec![
+                    Value::Int(node.depth),
+                    Value::Text(node.node.clone()),
+                    Value::Text(node.detail.clone()),
+                    Value::Int(node.estimated_rows),
+                    Value::Int(node.estimated_cost)
+                ]
+            );
+        }
+    }
+    let mut early = s.query("SELECT id FROM t", &[]).unwrap();
+    early.next().unwrap().unwrap();
+    early.close();
+    assert!(early.next().is_none());
+    assert!(!early.stats().complete);
+    assert_eq!(early.stats().actual_rows, 1);
+    s.set_max_cost(1);
+    let mut failed = s.query("SELECT sum(v) FROM t", &[]).unwrap();
+    assert_eq!(failed.next().unwrap().unwrap_err().code(), "54P01");
+    assert!(!failed.stats().complete);
+    assert_eq!(failed.stats().actual_rows, 0);
+}

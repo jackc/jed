@@ -6054,13 +6054,8 @@ type paxRegion struct {
 	forBW   int
 	forBase uint64
 	forOff  []byte
-	// pfRows and pfBodies, for a base-plus-offsets region with exceptions (kind 6, leaf_pfor.go), are
-	// its ascending u16 exception rows and their whole bodies; nil for kind 1.
-	pfRows, pfBodies []byte
-	// pfMask has bit b set when some exception row r has r >> pfShift == b, so a row in a clear
-	// bucket skips the search (built at parse from the row list; no per-row state).
-	pfMask  uint64
-	pfShift uint8
+	// Only kind 6 needs exception rows, bodies and the search mask.
+	exc *paxExceptions
 	// bits, for a bool column stored as a bit region (kind 7, leaf_bits.go), is its value bitmap: value
 	// i is bit i, MSB-first. body is nil; width is 1.
 	bits []byte
@@ -6123,6 +6118,28 @@ func paxDirEnd(directory []byte, i, dw int) uint32 {
 		uint32(directory[at+3])
 }
 
+// Check the extent once, then validate every offset directly in the
+// page. Equal adjacent offsets denote an empty span.
+func paxDirectory(payload []byte, pos *int, count int, unordered string) (int, error) {
+	if count < 0 || count > len(payload)/2 {
+		return 0, newError(DataCorrupted, "unexpected end of page data")
+	}
+	dir, err := take(payload, pos, 2*count)
+	if err != nil {
+		return 0, err
+	}
+	var prev uint16
+	for len(dir) >= 2 {
+		end := binary.BigEndian.Uint16(dir)
+		if end < prev {
+			return 0, newError(DataCorrupted, unordered)
+		}
+		prev = end
+		dir = dir[2:]
+	}
+	return int(prev), nil
+}
+
 // parsePaxLeaf decodes a v24 PAX leaf payload's directories into key spans and per-column regions
 // (format.md "Leaf node"). Column regions are validated to be contiguous, in order, within the
 // payload, and matching their class shape; a malformed directory, a set region flags bit, or a
@@ -6165,54 +6182,46 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 		pos += int(pl)
 	}
 	sufLen := keyLen - len(keyPrefix) // the stored length of each key, when fixed
-	readDir := func(pos *int) (uint32, error) {
-		if dw == 2 {
-			v, err := readU16(payload, pos)
-			return uint32(v), err
-		}
-		return readU32(payload, pos)
-	}
 	keyDir := pos
-	prev := uint32(0)
+	prev := 0
 	if keyLen > 0 {
-		prev = uint32(n * sufLen)
-	}
-	for i := 0; i < n && keyLen == 0; i++ {
-		e, err := readDir(&pos)
+		// Bound the product before multiplying a stored row count on 32-bit hosts.
+		if n < 0 || n > (len(payload)-pos)/sufLen {
+			return nil, newError(DataCorrupted, "PAX leaf key blob overruns page")
+		}
+		prev = n * sufLen
+	} else {
+		prev, err = paxDirectory(payload, &pos, n, "PAX leaf key directory not ascending")
 		if err != nil {
 			return nil, err
 		}
-		if e < prev {
-			return nil, newError(DataCorrupted, "PAX leaf key directory not ascending")
-		}
-		prev = e
 	}
 	keyEnd := payload[keyDir:pos]
 	keyBlob := pos
-	if keyBlob+int(prev) > len(payload) {
+	if keyBlob+prev > len(payload) {
 		return nil, newError(DataCorrupted, "PAX leaf key blob overruns page")
 	}
-	keyBytes := payload[keyBlob : keyBlob+int(prev)]
-	pos = keyBlob + int(prev)
+	keyBytes := payload[keyBlob : keyBlob+prev]
+	pos = keyBlob + prev
 	keyStored := pos
 	colDir := pos
 	colRegions := colDir + (k+1)*dw
 	colPos := colDir
-	start32, err := readDir(&colPos)
+	start16, err := readU16(payload, &colPos)
 	if err != nil {
 		return nil, err
 	}
-	if int(start32) != colRegions {
+	if int(start16) != colRegions {
 		return nil, newError(DataCorrupted, "PAX leaf column directory start mismatch")
 	}
 	regions := make([]paxRegion, k)
-	start := int(start32)
+	start := int(start16)
 	for c, ty := range colTypes {
-		end32, err := readDir(&colPos)
+		end16, err := readU16(payload, &colPos)
 		if err != nil {
 			return nil, err
 		}
-		end := int(end32)
+		end := int(end16)
 		if start > end || end > len(payload) {
 			return nil, newError(DataCorrupted, "PAX leaf column region out of range")
 		}
@@ -6318,28 +6327,21 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 			}
 			d := int(d16)
 			endsStart := p
-			vprev := uint32(0)
-			for j := 0; j < d; j++ {
-				e, err := readDir(&p)
-				if err != nil {
-					return nil, err
-				}
-				if e < vprev {
-					return nil, newError(DataCorrupted, "PAX leaf dictionary directory not ascending")
-				}
-				vprev = e
+			vprev, err := paxDirectory(payload, &p, d, "PAX leaf dictionary directory not ascending")
+			if err != nil {
+				return nil, err
 			}
 			blob := p
-			if d == 0 || d > 256 || blob+int(vprev)+n != end {
+			if d == 0 || d > 256 || blob+vprev+n != end {
 				return nil, newError(DataCorrupted, "PAX leaf dictionary region extent mismatch")
 			}
-			codes := payload[blob+int(vprev) : end]
+			codes := payload[blob+vprev : end]
 			for _, code := range codes {
 				if int(code) >= d {
 					return nil, newError(DataCorrupted, "PAX leaf dictionary code out of range")
 				}
 			}
-			regions[c] = paxRegion{textState: textUnchecked, ends: payload[endsStart:blob], body: payload[blob : blob+int(vprev)], codes: codes, stored: end - start}
+			regions[c] = paxRegion{textState: textUnchecked, ends: payload[endsStart:blob], body: payload[blob : blob+vprev], codes: codes, stored: end - start}
 			start = end
 			continue
 		}
@@ -6383,18 +6385,11 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 			regions[c] = paxRegion{width: w, bitmap: payload[p:body], body: payload[body:end]}
 		} else {
 			endsStart := p
-			vprev := uint32(0)
-			for i := 0; i < n; i++ {
-				e, err := readDir(&p)
-				if err != nil {
-					return nil, err
-				}
-				if e < vprev {
-					return nil, newError(DataCorrupted, "PAX leaf value directory not ascending")
-				}
-				vprev = e
+			vprev, err := paxDirectory(payload, &p, n, "PAX leaf value directory not ascending")
+			if err != nil {
+				return nil, err
 			}
-			if p > end || p+int(vprev) != end {
+			if p > end || p+vprev != end {
 				return nil, newError(DataCorrupted, "PAX leaf variable region extent mismatch")
 			}
 			regions[c] = paxRegion{textState: textUnchecked, ends: payload[endsStart:p], body: payload[p:end]}
@@ -6422,7 +6417,10 @@ func (l *paxLeaf) trimTo(used []byte) {
 	for c := range l.regions {
 		r := &l.regions[c]
 		r.bitmap, r.ends, r.body, r.codes, r.forOff = move(r.bitmap), move(r.ends), move(r.body), move(r.codes), move(r.forOff)
-		r.pfRows, r.pfBodies, r.bits = move(r.pfRows), move(r.pfBodies), move(r.bits)
+		r.bits = move(r.bits)
+		if r.exc != nil {
+			r.exc.rows, r.exc.bodies = move(r.exc.rows), move(r.exc.bodies)
+		}
 		if r.lazy != nil {
 			r.lazy.raw = move(r.lazy.raw)
 		}
@@ -6627,7 +6625,7 @@ func (l *paxLeaf) fixedSlot(r *paxRegion, i int, buf *[16]byte) []byte {
 		buf[0] = r.bit(i)
 		return buf[:1]
 	case r.isFOR:
-		if r.pfMask>>(uint(i)>>r.pfShift)&1 != 0 {
+		if r.exc != nil && r.exc.mask>>(uint(i)>>r.exc.shift)&1 != 0 {
 			if b := r.pfExc(i); b != nil {
 				return b
 			}
@@ -6643,7 +6641,7 @@ func (l *paxLeaf) fixedSlot(r *paxRegion, i int, buf *[16]byte) []byte {
 // forValue is present value i of a base-plus-offsets region as a big-endian unsigned integer: the
 // exception's stored body, or the base plus offset i.
 func (r *paxRegion) forValue(i int) uint64 {
-	if r.pfMask>>(uint(i)>>r.pfShift)&1 != 0 {
+	if r.exc != nil && r.exc.mask>>(uint(i)>>r.exc.shift)&1 != 0 {
 		if b := r.pfExc(i); b != nil {
 			return beUint(b)
 		}
@@ -6764,6 +6762,9 @@ func (p *packedLeaf) structBytes() int {
 		heapAllocSize(int(unsafe.Sizeof(paxLeaf{}))) +
 		heapAllocSize(cap(p.dirs.regions)*int(unsafe.Sizeof(paxRegion{})))
 	for c := range p.dirs.regions {
+		if p.dirs.regions[c].exc != nil {
+			n += heapAllocSize(int(unsafe.Sizeof(paxExceptions{})))
+		}
 		if lz := p.dirs.regions[c].lazy; lz != nil {
 			n += heapAllocSize(int(unsafe.Sizeof(lazyRegion{}))) + heapAllocSize(4*cap(lz.arrStart))
 		}

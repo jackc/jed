@@ -33,7 +33,7 @@ INSERT INTO c VALUES (1, 5), (3, 6)
 
 # The group is re-evaluated once per a row: each evaluation scans b and runs s once per b row.
 # names: id, id, v
-# cost: 37
+# cost: 85
 query III nosort
 SELECT a.id, b.id, s.v FROM a JOIN (b JOIN LATERAL (SELECT a.x + b.y AS v) s ON true) ON true ORDER BY 1, 2
 ----
@@ -76,7 +76,7 @@ SELECT a.id, s.v FROM a JOIN (b JOIN LATERAL (SELECT x AS v) s ON true) ON true 
 
 # LEFT JOIN to the group: a left row the whole group cannot extend is NULL-extended.
 # names: id, id, v
-# cost: 26
+# cost: 50
 query III nosort
 SELECT a.id, b.id, s.v FROM a LEFT JOIN (b JOIN LATERAL (SELECT a.x AS v WHERE a.id = b.id) s ON true) ON true ORDER BY 1, 2
 ----
@@ -467,7 +467,7 @@ SELECT 1 FROM a JOIN (b RIGHT JOIN LATERAL (SELECT b.y AS v) s ON true) ON true
 # The right side of a RIGHT or FULL join may reference a relation outside that join. Here the RIGHT
 # JOIN is inside the group and its lateral item references a, to the group's left: s is evaluated once
 # per evaluation of the group, which is re-evaluated once per a row.
-# cost: 34
+# cost: 58
 query III nosort
 SELECT a.id, b.id, s.v FROM a JOIN (b RIGHT JOIN LATERAL (SELECT a.x AS v) s ON b.y = s.v * 10) ON true ORDER BY 1, 2
 ----
@@ -481,7 +481,7 @@ SELECT a.id, b.id, s.v FROM a JOIN (b RIGHT JOIN LATERAL (SELECT a.x AS v) s ON 
 NULL
 30
 
-# cost: 42
+# cost: 98
 query III nosort
 SELECT a.id, b.id, s.v FROM a JOIN (b FULL JOIN LATERAL (SELECT a.x AS v) s ON b.y = s.v * 10) ON true ORDER BY 1, 2, 3
 ----
@@ -509,7 +509,7 @@ NULL
 
 # ... and here the group references x, an earlier comma item rather than the RIGHT JOIN's left side:
 # the comma item holding the RIGHT JOIN is re-evaluated once per x row.
-# cost: 45
+# cost: 77
 query IIII nosort
 SELECT x.id, a.id, b.id, s.v FROM c AS x, a RIGHT JOIN (b JOIN LATERAL (SELECT x.z AS v) s ON true) ON a.id = b.id ORDER BY 1, 3
 ----

@@ -18,7 +18,7 @@ INSERT INTO t VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)
 # folds at plan time — planner.md §3.7), so 1 page + 5 storage_row_read + 5 aggregate_accumulate +
 # 1 row_produced = 12, plus the subquery's 1 = 13.
 # names: count
-# cost: 13
+# cost: 25
 query I nosort
 SELECT count(*) FROM t GROUP BY (SELECT 1)
 ----
@@ -26,7 +26,7 @@ SELECT count(*) FROM t GROUP BY (SELECT 1)
 
 # Two folded keys: each subquery is counted once (12 + 1 + 1).
 # names: count
-# cost: 14
+# cost: 26
 query I nosort
 SELECT count(*) FROM t GROUP BY (SELECT 1), (SELECT 2)
 ----
@@ -36,7 +36,7 @@ SELECT count(*) FROM t GROUP BY (SELECT 1), (SELECT 2)
 # operand is a leaf. 1 page + 5 read + 5 `+` + 5 accumulate + 3 groups produced + sort over the
 # three groups, and the subquery once.
 # names: ?column?, count
-# cost: 20
+# cost: 80
 query II nosort
 SELECT a + (SELECT 1), count(*) FROM t GROUP BY a + (SELECT 1) ORDER BY 1
 ----
@@ -49,7 +49,7 @@ SELECT a + (SELECT 1), count(*) FROM t GROUP BY a + (SELECT 1) ORDER BY 1
 
 # A folded key inside ROLLUP: the constant key is one grouping column like any other.
 # names: a, count
-# cost: 27
+# cost: 115
 query II nosort
 SELECT a, count(*) FROM t GROUP BY ROLLUP ((SELECT 1), a) ORDER BY 1 NULLS LAST
 ----
@@ -68,21 +68,21 @@ NULL
 # (HAVING repeats count(*), a second aggregate; a HAVING `(SELECT 1)` would instead match the GROUP
 # BY key structurally and read the group value — aggregates.md §15.)
 # names: count
-# cost: 19
+# cost: 31
 query I nosort
 SELECT count(*) FROM t GROUP BY (SELECT 1) HAVING count(*) > 2
 ----
 5
 
 # names: count
-# cost: 20
+# cost: 32
 query I nosort
 SELECT count(*) FROM t GROUP BY (SELECT 1) HAVING count(*) > (SELECT 2)
 ----
 5
 
 # A GROUP BY subquery nested inside an uncorrelated scalar subquery folds once with it.
-# cost: 24
+# cost: 36
 query I nosort
 SELECT (SELECT count(*) FROM t GROUP BY (SELECT 1)) FROM t ORDER BY id
 ----
@@ -94,7 +94,7 @@ SELECT (SELECT count(*) FROM t GROUP BY (SELECT 1)) FROM t ORDER BY id
 
 # A globally-uncorrelated GROUP BY subquery nested inside a CORRELATED one is still folded once;
 # only the correlated subquery re-runs per outer row.
-# cost: 86
+# cost: 146
 query I nosort
 SELECT (SELECT count(*) FROM t i WHERE i.a = o.a GROUP BY (SELECT 1)) FROM t o ORDER BY id
 ----
@@ -106,7 +106,7 @@ SELECT (SELECT count(*) FROM t i WHERE i.a = o.a GROUP BY (SELECT 1)) FROM t o O
 
 # A CORRELATED GROUP BY key is not folded: it re-executes per input row.
 # names: count
-# cost: 39
+# cost: 75
 query I rowsort
 SELECT count(*) FROM t GROUP BY (SELECT o.a FROM t o WHERE o.id = t.id)
 ----
@@ -116,7 +116,7 @@ SELECT count(*) FROM t GROUP BY (SELECT o.a FROM t o WHERE o.id = t.id)
 
 # ORDER BY keys. A bare constant key: 1 page + 5 read + 5 produced + the subquery once.
 # names: id
-# cost: 12
+# cost: 52
 query I nosort
 SELECT id FROM t ORDER BY (SELECT 1), id
 ----
@@ -128,7 +128,7 @@ SELECT id FROM t ORDER BY (SELECT 1), id
 
 # Literal twin of the next record: the `+` is one operator_eval per row.
 # names: id
-# cost: 16
+# cost: 56
 query I nosort
 SELECT id FROM t ORDER BY id + 1
 ----
@@ -139,7 +139,7 @@ SELECT id FROM t ORDER BY id + 1
 5
 
 # names: id
-# cost: 17
+# cost: 57
 query I nosort
 SELECT id FROM t ORDER BY id + (SELECT 1)
 ----
@@ -151,7 +151,7 @@ SELECT id FROM t ORDER BY id + (SELECT 1)
 
 # DISTINCT ON a folded key keeps the first row of its one run.
 # names: id
-# cost: 8
+# cost: 48
 query I nosort
 SELECT DISTINCT ON ((SELECT 1)) id FROM t ORDER BY (SELECT 1), id
 ----
@@ -159,7 +159,7 @@ SELECT DISTINCT ON ((SELECT 1)) id FROM t ORDER BY (SELECT 1), id
 
 # Window ORDER BY key: literal twin, then the folded form (+1).
 # names: row_number
-# cost: 21
+# cost: 61
 query I nosort
 SELECT row_number() OVER (ORDER BY id + 1) FROM t ORDER BY id
 ----
@@ -170,7 +170,7 @@ SELECT row_number() OVER (ORDER BY id + 1) FROM t ORDER BY id
 5
 
 # names: row_number
-# cost: 22
+# cost: 62
 query I nosort
 SELECT row_number() OVER (ORDER BY id + (SELECT 1)) FROM t ORDER BY id
 ----
@@ -182,7 +182,7 @@ SELECT row_number() OVER (ORDER BY id + (SELECT 1)) FROM t ORDER BY id
 
 # Window function argument: literal twin, then the folded form (+1).
 # names: sum
-# cost: 26
+# cost: 66
 query I nosort
 SELECT sum(a + 1) OVER (ORDER BY id) FROM t ORDER BY id
 ----
@@ -193,7 +193,7 @@ SELECT sum(a + 1) OVER (ORDER BY id) FROM t ORDER BY id
 14
 
 # names: sum
-# cost: 27
+# cost: 67
 query I nosort
 SELECT sum(a + (SELECT 1)) OVER (ORDER BY id) FROM t ORDER BY id
 ----
@@ -220,14 +220,14 @@ SELECT count(*) FILTER (WHERE a > (SELECT 1)) FROM t
 
 # Window aggregate FILTER: literal twin, then the folded form (+1).
 # names: count
-# cost: 22
+# cost: 62
 query I nosort
 SELECT count(*) FILTER (WHERE a > 1) OVER () FROM t ORDER BY id LIMIT 1
 ----
 3
 
 # names: count
-# cost: 23
+# cost: 63
 query I nosort
 SELECT count(*) FILTER (WHERE a > (SELECT 1)) OVER () FROM t ORDER BY id LIMIT 1
 ----

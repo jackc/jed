@@ -19,7 +19,7 @@ INSERT INTO t2 VALUES (1, 100, 33), (2, 999, 44)
 # `only1` / `only2` each exist in exactly one relation, so they resolve UNQUALIFIED. The join
 # t1.shared = t2.shared matches only (t1.1, t2.1) through P7's small-pair nested loop.
 # names: only1, only2
-# cost: 11
+# cost: 19
 query II nosort
 SELECT only1, only2 FROM t1 JOIN t2 ON t1.shared = t2.shared ORDER BY only1
 ----
@@ -61,7 +61,7 @@ SELECT t1.nope FROM t1 JOIN t2 ON t1.shared = t2.shared
 # (outer) 1 page + 2 rows = 3; t2 seeks `t2.id = t1.id` twice, both HITs (1 page + 1 row each) = 4;
 # 2 ON evals; 2 produced (the sort is unmetered). 3 + 4 + 2 + 2 = 11.
 # names: id, shared
-# cost: 11
+# cost: 28
 query II nosort
 SELECT t1.id, t1.shared FROM t1 JOIN t2 ON t1.id = t2.id ORDER BY t2.shared DESC
 ----

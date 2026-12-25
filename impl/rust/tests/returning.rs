@@ -253,28 +253,28 @@ fn returning_subqueries_pre_statement_snapshot() {
 #[test]
 fn returning_costs() {
     let mut db = setup();
-    // A plain VALUES insert still costs zero; RETURNING adds row_produced per stored row
+    // A plain VALUES insert costs 16 per row; RETURNING adds row_produced per stored row
     // plus the items' metered evaluation (bare columns are leaves).
-    assert_eq!(cost(&mut db, "INSERT INTO t VALUES (60, 1, 1)"), 0);
+    assert_eq!(cost(&mut db, "INSERT INTO t VALUES (60, 1, 1)"), 16);
     assert_eq!(
         cost(&mut db, "INSERT INTO t VALUES (61, 1, 1) RETURNING id, v"),
-        1
+        17
     );
     assert_eq!(
         cost(
             &mut db,
             "INSERT INTO t VALUES (62, 1, 1), (63, 2, 2) RETURNING v + 1"
         ),
-        4 // 2 x (row_produced + one operator_eval)
+        36 // 2 x (row_write + row_produced + one operator_eval)
     );
     // UPDATE/DELETE under a PK point bound: page_read(1) + storage_row_read(1) +
     // the residual filter eval(1), plus the projection (row_produced 1, leaves 0).
-    assert_eq!(cost(&mut db, "UPDATE t SET v = 9 WHERE id = 1"), 3);
+    assert_eq!(cost(&mut db, "UPDATE t SET v = 9 WHERE id = 1"), 19);
     assert_eq!(
         cost(&mut db, "UPDATE t SET v = 8 WHERE id = 1 RETURNING v"),
-        4
+        20
     );
-    assert_eq!(cost(&mut db, "DELETE FROM t WHERE id = 60 RETURNING v"), 4);
+    assert_eq!(cost(&mut db, "DELETE FROM t WHERE id = 60 RETURNING v"), 20);
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn returning_subquery_costs() {
             &mut db,
             "INSERT INTO t VALUES (64, 1, 1), (65, 1, 2) RETURNING (SELECT max(v) FROM t)"
         ),
-        10
+        42
     );
     // A correlated one re-runs per RETURNED row: outer DELETE bound = page 1 + row 1 +
     // filter 1 + row_produced 1; the subquery node charges operator_eval 1 + the inner
@@ -300,7 +300,7 @@ fn returning_subquery_costs() {
             &mut db,
             "DELETE FROM t WHERE id = 1 RETURNING (SELECT count(*) FROM t AS s WHERE s.id = t.id)"
         ),
-        10
+        26
     );
 }
 
@@ -367,13 +367,13 @@ fn returning_grows_the_touched_set() {
     let mut db = fresh();
     assert_eq!(
         cost(&mut db, "DELETE FROM big WHERE id = 1 RETURNING id, w"),
-        4
+        20
     );
     // RETURNING the compressed column adds its 13 slabs.
     let mut db = fresh();
     assert_eq!(
         cost(&mut db, "DELETE FROM big WHERE id = 1 RETURNING t"),
-        17
+        33
     );
     // UPDATE: an ASSIGNED column's returned value is the freshly computed one — not a
     // storage read, so no decompression (and the shrunken row re-stores inline-plain:
@@ -384,17 +384,17 @@ fn returning_grows_the_touched_set() {
             &mut db,
             "UPDATE big SET t = 'short' WHERE id = 1 RETURNING t"
         ),
-        4
+        20
     );
     // RETURNING an UNASSIGNED compressed column is a logical read: the rewrite's own
     // 13 value_compress attempts (the over-RECORD_MAX row re-stores) + the projection's
     // 13 value_decompress + row_produced, over the 3-unit bounded scan.
     let mut db = fresh();
-    assert_eq!(cost(&mut db, "UPDATE big SET w = 1 WHERE id = 1"), 16);
+    assert_eq!(cost(&mut db, "UPDATE big SET w = 1 WHERE id = 1"), 32);
     let mut db = fresh();
     assert_eq!(
         cost(&mut db, "UPDATE big SET w = 1 WHERE id = 1 RETURNING t"),
-        30
+        46
     );
 }
 
@@ -568,21 +568,21 @@ fn old_new_touched_set() {
             &mut db,
             "UPDATE big SET t = 'short' WHERE id = 1 RETURNING old.t"
         ),
-        17
+        33
     );
     // An unassigned column's old side costs the same as its new side (both storage reads):
     // 3 + 13 decompress + 13 rewrite-compress + 1 row_produced.
     let mut db = fresh();
     assert_eq!(
         cost(&mut db, "UPDATE big SET w = 1 WHERE id = 1 RETURNING old.t"),
-        30
+        46
     );
     // DELETE RETURNING new.t reads nothing (NULL side): the 4-unit shape, value NULL.
     let mut db = fresh();
     match run(&mut db, "DELETE FROM big WHERE id = 1 RETURNING new.t") {
         Outcome::Query { rows, cost, .. } => {
             assert_eq!(rows, vec![vec![Value::Null]]);
-            assert_eq!(cost, 4);
+            assert_eq!(cost, 20);
         }
         Outcome::Statement { .. } => panic!("expected a query result"),
     }

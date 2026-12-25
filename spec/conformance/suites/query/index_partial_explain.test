@@ -69,7 +69,7 @@ EXPLAIN DELETE FROM ex WHERE gone IS NULL
 Delete ex
 -
 1
-36
+52
 1
 Filter
 conjuncts=1

@@ -48,7 +48,7 @@ func TestLeafFixedGroupDecimal(t *testing.T) {
 		t.Fatal("fixed decimal pair declined")
 	}
 	size := c.decimalBytes(0) + c.decimalBytes(1)
-	if got := [6]int(p.dense.ids[:6]); got != [6]int{0, 1, 0, 2, 2, 1} || p.added != 3 || p.keyBytes != size || p.hashCharge != 2*size*costs.HashKey {
+	if got := [6]int(p.dense.ids[:6]); got != [6]int{0, 1, 0, 2, 2, 1} || p.added != 3 || p.keyBytes != size || p.hashCharge != 2*(hashWork(c.decimalBytes(0))+hashWork(c.decimalBytes(1)))*costs.HashKey {
 		t.Fatalf("ordinals %v, bytes %d, charge %d", got, p.keyBytes, p.hashCharge)
 	}
 }

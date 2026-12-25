@@ -270,7 +270,7 @@ SELECT a, b, count(*) FROM t GROUP BY ROW(a, b)
 # uncorrelated, so it folds once at plan setup to a constant leaf key (cost.md "Subqueries"):
 # 1 page + 5 storage_row_read + 5 aggregate_accumulate + 1 row_produced, plus the subquery once (1).
 # names: count
-# cost: 13
+# cost: 25
 query I nosort
 SELECT count(*) FROM t GROUP BY (SELECT 1)
 ----

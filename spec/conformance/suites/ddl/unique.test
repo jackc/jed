@@ -151,8 +151,8 @@ INSERT INTO d VALUES (4, 9, 5)
 statement ok
 INSERT INTO d VALUES (4, 9, NULL)
 
-# an INSERT into a uniquely-indexed table still costs zero (the probe is unmetered)
-# cost: 0
+# an INSERT into a uniquely-indexed table still costs one row_write (the probe is unmetered)
+# cost: 16
 statement ok
 INSERT INTO d VALUES (5, 1, 1)
 

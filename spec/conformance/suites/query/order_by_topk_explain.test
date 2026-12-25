@@ -1,5 +1,5 @@
 # EXPLAIN surface and exclusion gates for blocking ORDER BY LIMIT top-k (planner.md §4).
-# requires: ddl.create_table, ddl.primary_key, dml.insert_multi_row, query.select, query.order_by, query.order_by_topk, query.limit, query.offset, query.explain, query.distinct, query.aggregates, query.group_by, query.union, types.i32
+# requires: ddl.create_table, ddl.primary_key, dml.insert_multi_row, query.select, query.order_by, query.order_by_topk, query.limit, query.offset, query.explain, query.explain_analyze, query.distinct, query.aggregates, query.group_by, query.union, types.i32
 
 statement ok
 CREATE TABLE tkx (id i32 PRIMARY KEY, a i32)
@@ -21,12 +21,12 @@ EXPLAIN SELECT id FROM tkx ORDER BY a DESC, id LIMIT 3 OFFSET 2
 Limit
 limit=3 offset=2
 1
-5
+11
 1
 Sort
 keys=2, top-k=5
 3
-4
+10
 2
 Scan tkx
 Full scan; touched=2
@@ -41,12 +41,12 @@ EXPLAIN SELECT id FROM tkx ORDER BY a LIMIT 0 OFFSET 9223372036854775807
 Limit
 limit=0 offset=9223372036854775807
 0
-4
+10
 1
 Sort
 keys=1, top-k=0
 3
-4
+10
 2
 Scan tkx
 Full scan; touched=2
@@ -61,12 +61,12 @@ EXPLAIN SELECT id FROM tkx ORDER BY a LIMIT 1 OFFSET 9223372036854775807
 Limit
 limit=1 offset=9223372036854775807
 0
-4
+28
 1
 Sort
 keys=1
 3
-4
+28
 2
 Scan tkx
 Full scan; touched=2
@@ -81,21 +81,56 @@ EXPLAIN SELECT DISTINCT a FROM tkx ORDER BY a LIMIT 2
 Limit
 limit=2
 2
-6
+66
 1
 Sort
 keys=1
 3
-4
+64
 2
 Distinct
 -
 3
-4
+40
 3
 Scan tkx
 Full scan; touched=1
 3
+4
+
+# The two surviving keys contribute 24 to Distinct and 16 to Sort.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT DISTINCT a FROM tkx ORDER BY a LIMIT 2
+----
+0
+Analyze
+cost=46 rows=2
+2
+66
+46
+1
+Limit
+limit=2
+2
+66
+46
+2
+Sort
+keys=1
+3
+64
+44
+3
+Distinct
+-
+3
+40
+28
+4
+Scan tkx
+Full scan; touched=1
+3
+4
 4
 
 query ITTII nosort
@@ -105,17 +140,17 @@ EXPLAIN SELECT a, count(*) FROM tkx GROUP BY a ORDER BY a LIMIT 2
 Limit
 limit=2
 2
-9
+69
 1
 Sort
 keys=1
 3
-7
+67
 2
 Aggregate
 groups=1 aggs=1
 3
-7
+43
 3
 Scan tkx
 Full scan; touched=1

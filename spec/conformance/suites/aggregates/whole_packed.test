@@ -1,0 +1,62 @@
+# Independent null bitmaps, key-backed columns and shared integer operands.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.aggregates, query.where_eq, query.comparison_order, types.i32, types.i64, resource.cost_metering, resource.cost_limit, harness.params
+
+statement ok
+CREATE TABLE readings (id i64 PRIMARY KEY, x i32, y i32)
+
+# max_cost: 500
+query IIIII nosort
+SELECT count(*), count(x), sum(x), min(x), max(x) FROM readings
+----
+0
+0
+NULL
+NULL
+NULL
+
+statement ok
+INSERT INTO readings VALUES (1,NULL,10),(2,2,NULL),(3,4,1),(4,NULL,2),(5,0,NULL),(6,-6,3),(7,NULL,0),(8,NULL,4),(9,1,NULL),(10,NULL,5),(11,NULL,6)
+
+# max_cost: 500
+# cost: 57
+query IIII nosort
+SELECT count(*),count(id),count(x),count(y) FROM readings
+----
+11
+11
+5
+8
+
+# max_cost: 500
+query IIIIIII nosort
+SELECT count(*),count(x),sum(x),min(x),max(x),count(y),sum(y) FROM readings
+----
+11
+5
+1
+-6
+4
+8
+31
+
+# params: 0
+# max_cost: 500
+# cost: 44
+query IIIII nosort
+SELECT count(*),count(x),sum(x),min(x),max(x) FROM readings WHERE x >= $1
+----
+4
+4
+7
+0
+4
+
+# max_cost: 500
+query IIIII nosort
+SELECT count(*),count(x),sum(x),min(x),max(x) FROM readings WHERE x > 4
+----
+0
+0
+NULL
+NULL
+NULL

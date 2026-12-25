@@ -37,12 +37,12 @@ EXPLAIN SELECT d.a, d.s FROM (SELECT a, sum(c) AS s FROM g GROUP BY a) d WHERE d
 Subquery d
 -
 1
-6
+18
 1
 Aggregate
 groups=1 aggs=1
 1
-5
+17
 2
 Filter
 conjuncts=1
@@ -63,17 +63,17 @@ EXPLAIN (VERBOSE) SELECT d.k, d.s FROM (SELECT k, sum(v) AS s FROM t GROUP BY k 
 Filter
 filter=(#1 < 300); output=[#0, #1]
 1
-42
+90
 1
 Subquery d
 -
 2
-39
+87
 2
 Aggregate
 groups=1 aggs=2; having=(#2 > 150); output=[#0, #1]
 2
-39
+87
 3
 Filter
 filter=(#1 >= 2)
@@ -93,17 +93,17 @@ EXPLAIN SELECT d.k, d.n FROM (SELECT k, count(*) AS n FROM t GROUP BY ROLLUP (k)
 Filter
 conjuncts=1
 1
-74
+196
 1
 Subquery d
 -
-24
-49
+13
+182
 2
 Aggregate
 groups=1 aggs=1; sets=2
-24
-49
+13
+182
 3
 Scan t
 Full scan; touched=1
@@ -154,17 +154,17 @@ EXPLAIN (VERBOSE) SELECT s.k FROM (SELECT k FROM t GROUP BY k UNION SELECT id FR
 Subquery s
 output=[#0]
 5
-67
+115
 1
 Union
 distinct
 5
-62
+110
 2
 Aggregate
 groups=1 aggs=0; output=[#0]
 4
-29
+77
 3
 Filter
 filter=(#1 > 1)

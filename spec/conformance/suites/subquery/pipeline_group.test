@@ -8,7 +8,7 @@ statement ok
 INSERT INTO pipe_g VALUES (1, 1, 3, 'red'), (2, 2, NULL, 'blue'), (3, 1, 7, NULL), (4, 2, 4, 'blue'), (5, NULL, 2, 'red'), (6, 1, 9, 'red')
 
 # 1 page, 6 reads, 6 products, 6 inner outputs, 30 folds, 3 results.
-# cost: 52
+# cost: 112
 query IIIIII nosort
 SELECT k,count(*),count(v),sum(v),min(v),max(v) FROM (SELECT k,x*2 AS v FROM pipe_g) d GROUP BY k ORDER BY k
 ----
@@ -90,7 +90,7 @@ CREATE TABLE pipe_text (id i32 PRIMARY KEY, k i32, s text)
 statement ok
 INSERT INTO pipe_text VALUES (1,1,'café'),(2,1,'東京'),(3,2,NULL),(4,1,'apple'),(5,2,NULL),(6,3,'z'),(7,3,'z'),(8,1,'apricot')
 
-# cost: 47
+# cost: 107
 query ITTI nosort
 SELECT k,min(s),max(s),count(s) FROM pipe_text GROUP BY k ORDER BY k
 ----
@@ -107,7 +107,7 @@ z
 z
 2
 
-# cost: 51
+# cost: 111
 query ITTI nosort
 WITH a AS (SELECT k,s AS tag,id FROM pipe_text ORDER BY id DESC LIMIT 7), b AS (SELECT tag AS name,k FROM a WHERE id>1 OFFSET 1) SELECT k,min(name),max(name),count(name) FROM b GROUP BY k ORDER BY k
 ----

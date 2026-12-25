@@ -2,9 +2,7 @@
 
 require "tmpdir"
 require "stringio"
-require_relative "lib/bench_run"
-require_relative "lib/bundle_setup"
-require "toml-rb"
+require_relative "lib/bench_cost_report"
 
 def check(condition, message)
   raise message unless condition
@@ -99,4 +97,41 @@ Dir.mktmpdir do |root|
   File.binwrite(path, "")
   rejected("modified completed") { run.rows(driver) }
 end
-puts "Benchmark scheduling and checkpoint checks passed"
+
+# Cost profiles must sample the same bindings, without applying EXPLAIN
+# to the statement the timing harness runs.
+b = {"name" => "x", "kind" => "query", "iterations" => 200, "warmup" => 5,
+     "check_iterations" => 8, "sql" => "SELECT $1", "param" => [{"gen" => "serial", "start" => 1}]}
+probe = BenchCost.probe(b)
+check(probe.values_at("warmup", "iterations") == [5, 8], "cost sample window")
+check(probe["step"] == [{"sql" => "SELECT $1", "args" => [1]}], "cost statement")
+check(b["sql"] == "SELECT $1", "original SQL retained")
+writes = BenchCost.probe(b.merge("kind" => "write_rollback", "batch" => 11, "sql" => "DELETE FROM t WHERE id=$1"))
+check(writes["step"][0]["sql"] == "EXPLAIN ANALYZE DELETE FROM t WHERE id=$1", "DML fallback")
+check(writes.values_at("warmup", "iterations", "setup_sql") == [0, 11, ["BEGIN"]], "cost write batch")
+cte = BenchCost.probe(b.merge("sql" => "WITH u AS (UPDATE t SET i=$1 RETURNING i) SELECT i FROM u"))
+check(cte["step"][0]["sql"].start_with?("EXPLAIN ANALYZE WITH"), "DML in a read-shaped CTE")
+check(BenchCost.ranks([1, 3, 3, 2]) == [0, 2.5, 2.5, 1], "tied ranks")
+check(BenchCost.pearson([1, 1], [1, 2]).nil?, "degenerate sample")
+pairs = [[0, 1], [nil, 2], [1, 4], [2, 2], [4, 1]].map { |x, y| {x: x, y: y} }
+n, raw, log, rank = BenchCost.metrics(pairs, :x, :y)
+check(n == 3 && (raw + 13.0 / 14).abs < 1e-10 && (log + 1).abs < 1e-10 && rank == -1, "pair selection")
+Dir.mktmpdir do |dir|
+  path = "#{dir}/profile.jsonl"
+  programs = {"x" => probe.merge("iterations" => 1)}
+  nodes = [[0, 1, 38, 38, "Limit", "limit=1"], [1, 1, 35, 35, "Join", ""],
+           [2, 1, 8, 8, "Scan a", ""], [2, 1, 22, 22, "Scan b", ""]]
+  parents, own = BenchCost.operator_costs(nodes)
+  check(parents == [nil, 0, 1, 1] && own == [3, 5, 8, 22] && own.sum == 38, "own cost attribution")
+  check(BenchCost.operator_costs([nodes[2].dup.tap { |r| r[0] = 0 }, nodes[1]]).last.nil?, "negative residual")
+  csv = []
+  BenchCost.write_operators(csv, "test", "x", "go", probe, nodes * 2)
+  check(csv[4][3..7] == [2, 1, "native", 1, nil] && csv[7].last == 22, "new binding resets tree")
+  line = JSON.generate(["x", nodes]) + "\n"
+  File.write(path, line + "[")
+  rejected("incomplete profile") { BenchCost.profile(path, programs) }
+  check(BenchCost.profile(path, programs, repair: true) == {"x" => nodes}, "torn profile recovery")
+  File.write(path, line + line)
+  rejected("invalid cost profile") { BenchCost.profile(path, programs) }
+end
+puts "Benchmark scheduling, calibration and checkpoint checks passed"

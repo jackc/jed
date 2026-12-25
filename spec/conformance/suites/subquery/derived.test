@@ -243,7 +243,7 @@ SELECT * FROM (WITH c AS (SELECT 1 AS one) SELECT one FROM c) AS d
 # A derived table takes the inline path — its body runs in place at the FROM position and charges its
 # intrinsic cost (never cte_scan_row): body = page_read(1) + 3 storage_row_read + 3 row_produced = 7;
 # the outer scans the computed relation d (no store) and emits 3 rows = 3 row_produced.
-# cost: 10
+# cost: 34
 query II nosort
 SELECT d.id, d.n FROM (SELECT id, n FROM t) AS d ORDER BY d.id
 ----
@@ -256,7 +256,7 @@ SELECT d.id, d.n FROM (SELECT id, n FROM t) AS d ORDER BY d.id
 
 # Nested derived tables charge each level's inline cost: innermost body 7, the middle derived select
 # 3 row_produced, the outer 3 row_produced = 13.
-# cost: 13
+# cost: 37
 query I nosort
 SELECT x FROM (SELECT id AS x FROM (SELECT id FROM t) AS inner_d) AS d ORDER BY x
 ----

@@ -9,8 +9,8 @@ INSERT INTO bids VALUES (1,4,NULL,0.01,NULL),(2,8,1,1.23,'東京'),(3,1,0,0.02,'
 
 # The adjacent integer keys at 2^53 and 2^53+1 must remain distinct.
 # max_query_memory_bytes: 65536
-# max_cost: 118
-# cost: 117
+# max_cost: 298
+# cost: 297
 query II nosort
 WITH c AS MATERIALIZED (SELECT k,v FROM bids) SELECT k,sum(v) FROM c GROUP BY k HAVING sum(v)>=0 AND count(v)>0 ORDER BY sum(v)+9007199254740992::bigint DESC,k LIMIT 2 OFFSET 4
 ----
@@ -21,8 +21,8 @@ WITH c AS MATERIALIZED (SELECT k,v FROM bids) SELECT k,sum(v) FROM c GROUP BY k 
 
 # Hidden AVG and a decimal expression over reverse-ordered groups.
 # max_query_memory_bytes: 65536
-# max_cost: 137
-# cost: 136
+# max_cost: 277
+# cost: 276
 query IT nosort
 SELECT k,sum(p)::text FROM (SELECT k,price*v AS p FROM bids ORDER BY id DESC) d GROUP BY k HAVING avg(p)>0 ORDER BY sum(p)+0.25 DESC,k LIMIT 3 OFFSET 1
 ----
@@ -35,8 +35,8 @@ SELECT k,sum(p)::text FROM (SELECT k,price*v AS p FROM bids ORDER BY id DESC) d 
 
 # Leading NULL key and descending Unicode byte order.
 # max_query_memory_bytes: 65536
-# max_cost: 174
-# cost: 173
+# max_cost: 354
+# cost: 353
 query II nosort
 SELECT k,count(*) FROM (SELECT k,tag FROM bids) d GROUP BY k HAVING count(*)>0 ORDER BY min(tag)||max(tag) DESC NULLS FIRST,k LIMIT 4
 ----
@@ -51,8 +51,8 @@ SELECT k,count(*) FROM (SELECT k,tag FROM bids) d GROUP BY k HAVING count(*)>0 O
 
 # The rejected group owns the only zero divisor.
 # max_query_memory_bytes: 65536
-# max_cost: 66
-# cost: 65
+# max_cost: 238
+# cost: 237
 query II nosort
 SELECT k,sum(v) FROM (SELECT k,v FROM bids) d GROUP BY k HAVING k<>2 ORDER BY 24/(k-2),k LIMIT 3
 ----
@@ -65,8 +65,8 @@ SELECT k,sum(v) FROM (SELECT k,v FROM bids) d GROUP BY k HAVING k<>2 ORDER BY 24
 
 # An empty selection never evaluates the order expression.
 # max_query_memory_bytes: 65536
-# max_cost: 59
-# cost: 58
+# max_cost: 167
+# cost: 166
 query II nosort
 SELECT k,count(*) FROM (SELECT k,v FROM bids) d GROUP BY k HAVING count(*)>100 ORDER BY 24/(k-2)
 ----
@@ -74,8 +74,8 @@ SELECT k,count(*) FROM (SELECT k,v FROM bids) d GROUP BY k HAVING count(*)>100 O
 # Variable-size sort keys exceed work memory after the group table fits.
 # work_mem: 4096
 # max_query_memory_bytes: 65536
-# max_cost: 17506
-# cost: 17505
+# max_cost: 17678
+# cost: 17677
 query II nosort
 SELECT k,count(*) FROM (SELECT k,tag FROM bids) d GROUP BY k HAVING min(tag) IS NOT NULL ORDER BY repeat(min(tag),512),k LIMIT 2 OFFSET 1
 ----
@@ -86,8 +86,8 @@ SELECT k,count(*) FROM (SELECT k,tag FROM bids) d GROUP BY k HAVING min(tag) IS 
 
 # Computed alias, a second computed key and a direct tie breaker.
 # max_query_memory_bytes: 65536
-# max_cost: 117
-# cost: 116
+# max_cost: 289
+# cost: 288
 query II nosort
 SELECT k,abs(sum(v)) AS score FROM (SELECT k,v FROM bids ORDER BY id) d GROUP BY k HAVING sum(v) IS NOT NULL ORDER BY score DESC,max(v)-min(v),k LIMIT 3
 ----
@@ -100,8 +100,8 @@ SELECT k,abs(sum(v)) AS score FROM (SELECT k,v FROM bids ORDER BY id) d GROUP BY
 
 # A tight query account can force spill without lowering work memory.
 # max_query_memory_bytes: 12000
-# max_cost: 17506
-# cost: 17505
+# max_cost: 17678
+# cost: 17677
 query II nosort
 SELECT k,count(*) FROM (SELECT k,tag FROM bids) d GROUP BY k HAVING min(tag) IS NOT NULL ORDER BY repeat(min(tag),512),k LIMIT 2 OFFSET 1
 ----

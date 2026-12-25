@@ -5,6 +5,7 @@ import "math"
 // The two streaming drives share the same speculative window. No row,
 // meter step or position in the range cursor is committed by preparing it.
 type typedScan struct {
+	profile *pipelineCosts
 	typedExpressions
 	filter               *leafPredicate
 	output               []typedOutput
@@ -180,8 +181,15 @@ func (s *typedScan) next(cur *rangeCursor, passed *int64, m *costMeter) (index i
 			if *passed <= s.offset {
 				continue
 			}
+			if s.profile != nil {
+				s.profile.addScan(j+1, charge)
+				s.profile.outputCost += costs.RowProduced + s.projectCost
+			}
 			m.chargeStepsBeforeCheckpoint(j+1, charge+costs.RowProduced+s.projectCost)
 			return i, true, nil
+		}
+		if s.profile != nil {
+			s.profile.addScan(n, charge)
 		}
 		m.chargeStepsBeforeCheckpoint(n, charge)
 	}

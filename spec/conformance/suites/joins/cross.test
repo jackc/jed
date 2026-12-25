@@ -22,7 +22,7 @@ INSERT INTO y VALUES (1, 10), (2, 20)
 # 3 x 2 = 6 pairs, every pair kept. 3 + 2 materialized (5 storage_row_read) + 6 produced = 11
 # (the cost.md §3 worked example). No ON, so no operator_eval; projection is bare columns.
 # names: id, id
-# cost: 13
+# cost: 61
 query II nosort
 SELECT x.id, y.id FROM x CROSS JOIN y ORDER BY x.id, y.id
 ----
@@ -50,7 +50,7 @@ SELECT x.id, z.id FROM x CROSS JOIN z
 # evaluated on x's 3 rows and keeps row 2, crossed with both y rows. 5 materialize + 2 page + 3 filter
 # + 0 ON + 2 produced = 12.
 # names: v, w
-# cost: 12
+# cost: 28
 query II nosort
 SELECT x.v, y.w FROM x CROSS JOIN y WHERE x.v = 200 ORDER BY y.w
 ----

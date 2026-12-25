@@ -9,8 +9,8 @@ INSERT INTO readings VALUES (1,2,1,1.25),(2,NULL,2,0.25),(3,5,NULL,1.00),(4,-2,1
 
 # The two large ids would overflow id*id. OR skips one and AND skips the other.
 # max_query_memory_bytes: 16384
-# max_cost: 90
-# cost: 89
+# max_cost: 150
+# cost: 149
 query IIIIT nosort
 SELECT id%3,count(*),min(p+p),max(id+q),sum(price*id)::text FROM readings WHERE p>0 AND (q>0 OR id*id>0) GROUP BY id%3 ORDER BY 1
 ----
@@ -32,8 +32,8 @@ NULL
 
 # A NULL q suppresses the first use of id in the projection.
 # max_query_memory_bytes: 16384
-# max_cost: 64
-# cost: 63
+# max_cost: 74
+# cost: 73
 query IIII nosort
 WITH d AS MATERIALIZED (SELECT p*p AS x,q+id AS y,id*2 AS z FROM readings WHERE p>0) SELECT count(*),sum(x),sum(y),sum(z) FROM d
 ----

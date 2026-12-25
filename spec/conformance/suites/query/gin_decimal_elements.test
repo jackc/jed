@@ -49,7 +49,7 @@ SELECT id FROM td WHERE d @> '{1.500}'::decimal[] ORDER BY id
 1
 2
 
-# cost: 43
+# cost: 63
 query I nosort
 SELECT id FROM td WHERE d @> '{2,1.5}'::decimal[] ORDER BY id
 ----

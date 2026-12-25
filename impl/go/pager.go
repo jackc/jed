@@ -168,6 +168,13 @@ func (p *pager) readBlock(index uint32) ([]byte, error) {
 	return p.store.readAt(int64(index)*int64(p.pageSize), int(p.pageSize))
 }
 
+// readRun fills the scan's reusable scratch space with adjacent pages.
+// Only ordinary local files opt in. A failed hint falls back to readBlock.
+func (p *pager) readRun(first uint32, buf []byte) bool {
+	file, ok := p.store.(*fileBlockStore)
+	return ok && file.readInto(int64(first)*int64(p.pageSize), buf) == nil
+}
+
 // readBlocks reads several pages in one store request when the store batches reads (a page client,
 // spec/design/page-service.md §5.3), page by page otherwise.
 func (p *pager) readBlocks(indices []uint32) ([][]byte, error) {

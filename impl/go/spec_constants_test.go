@@ -501,6 +501,14 @@ func TestCostScheduleMatchesSpec(t *testing.T) {
 			return costs.SortKey
 		case "hash_key":
 			return costs.HashKey
+		case "row_write":
+			return costs.RowWrite
+		case "value_block":
+			return costs.ValueBlock
+		case "order_work":
+			return costs.OrderWork
+		case "state_entry":
+			return costs.StateEntry
 		case "index_fetch":
 			return costs.IndexFetch
 		default:

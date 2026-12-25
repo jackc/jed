@@ -174,12 +174,12 @@ EXPLAIN (ANALYZE, COSTS OFF) INSERT INTO t VALUES ($1, $2) RETURNING id + $3
 ----
 0
 Analyze
-cost=2 rows=1
-2
+cost=18 rows=1
+18
 1
 Insert t
 -
-2
+18
 2
 Values
 rows=1

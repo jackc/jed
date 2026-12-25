@@ -4,7 +4,7 @@ package jed
 // <query> (spec/design/cte.md, spec/design/recursive-cte.md). The row/name/error assertions and the
 // inline/materialize cost contract live in the shared conformance corpus
 // (spec/conformance/suites/cte/*.test). What remains here is what the corpus cannot express: the
-// MATERIALIZED / NOT MATERIALIZED hint cost split (13/23), and — for WITH RECURSIVE — the
+// MATERIALIZED / NOT MATERIALIZED hint cost split (43/23), and — for WITH RECURSIVE — the
 // cost-ceiling termination of a non-terminating recursion (54P01) and the inert materialization hint.
 
 import "testing"
@@ -43,14 +43,14 @@ func eqStrs(a []string, b ...string) bool {
 func TestCteMaterializedHintForcesBuffering(t *testing.T) {
 	t.Parallel()
 	db := cteT3(t)
-	// MATERIALIZED forces a single-reference CTE to buffer: body once (7) + 3 cte_scan_row + 3
-	// row_produced = 13 (vs the inlined 10).
+	// MATERIALIZED forces a single-reference CTE to buffer: body once (7) + 9 scan + 24 order + 3
+	// row_produced = 43.
 	if got := cteCost(t, db,
-		"WITH c AS MATERIALIZED (SELECT id FROM t) SELECT id FROM c ORDER BY id"); got != 13 {
-		t.Errorf("MATERIALIZED cost got %d want 13", got)
+		"WITH c AS MATERIALIZED (SELECT id FROM t) SELECT id FROM c ORDER BY id"); got != 43 {
+		t.Errorf("MATERIALIZED cost got %d want 43", got)
 	}
 	// NOT MATERIALIZED forces a two-reference CTE to inline (each reference re-runs the body): two
-	// bodies (2x7) + 9 row_produced = 23 (vs the materialized 22).
+	// bodies (2x7) + 9 row_produced = 23 (vs the materialized 34).
 	if got := cteCost(t, db,
 		"WITH c AS NOT MATERIALIZED (SELECT id FROM t) SELECT a.id, b.id FROM c a CROSS JOIN c b"); got != 23 {
 		t.Errorf("NOT MATERIALIZED cost got %d want 23", got)
@@ -75,20 +75,20 @@ func TestCteRecursiveUnboundedAbortsAtCostCeiling(t *testing.T) {
 }
 
 // A recursion whose total cost fits under the ceiling runs to completion (the ceiling bounds the
-// actual accrued cost, not a per-iteration figure); the 5-row counter accrues 29 (the corpus cost
+// actual accrued cost, not a per-iteration figure); the 5-row counter accrues 49 (the corpus cost
 // contract).
 func TestCteRecursiveUnderCeilingSucceeds(t *testing.T) {
 	t.Parallel()
 	db := mustSession(memDB(), SessionOptions{})
 	db.setMaxCostRaw(1000)
 	if got := cteCost(t, db,
-		"WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT n FROM c"); got != 29 {
-		t.Errorf("recursive cost got %d want 29", got)
+		"WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT n FROM c"); got != 49 {
+		t.Errorf("recursive cost got %d want 49", got)
 	}
 }
 
 // A recursive CTE is ALWAYS materialized — NOT MATERIALIZED is inert (recursive-cte.md §1), so a
-// single-reference recursive CTE still iterates to a fixpoint (3 rows, cost 17) rather than inlining.
+// single-reference recursive CTE still iterates to a fixpoint (3 rows, cost 53) rather than inlining.
 func TestCteRecursiveHintIsInert(t *testing.T) {
 	t.Parallel()
 	db := mustSession(memDB(), SessionOptions{})
@@ -102,8 +102,8 @@ func TestCteRecursiveHintIsInert(t *testing.T) {
 		if len(out.Rows) != 3 {
 			t.Errorf("hint %q: got %d rows want 3", hint, len(out.Rows))
 		}
-		if out.Cost != 17 {
-			t.Errorf("hint %q: cost got %d want 17", hint, out.Cost)
+		if out.Cost != 53 {
+			t.Errorf("hint %q: cost got %d want 53", hint, out.Cost)
 		}
 	}
 }

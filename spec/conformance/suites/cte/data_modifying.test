@@ -16,7 +16,7 @@ INSERT INTO t VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)
 # An INSERT-CTE projects its RETURNING rows forward as the relation `ins`; the main query scans
 # that buffer. The two rows are inserted (always to completion) before the SELECT runs.
 # names: id, v
-# cost: 6
+# cost: 58
 query II nosort
 WITH ins AS (INSERT INTO t VALUES (4, 40, 400), (5, 50, 500) RETURNING id, v)
 SELECT id, v FROM ins ORDER BY id
@@ -29,7 +29,7 @@ SELECT id, v FROM ins ORDER BY id
 # The shared-snapshot gotcha (PostgreSQL-verbatim): the MAIN query reads the PRE-statement `t`, so
 # count is 5 even though the CTE inserts a 6th row. The insert still lands.
 # names: c
-# cost: 13
+# cost: 29
 query I nosort
 WITH a AS (INSERT INTO t VALUES (6, 60, 600) RETURNING *) SELECT count(*) AS c FROM t
 ----
@@ -44,7 +44,7 @@ SELECT count(*) FROM t
 
 # An UPDATE-CTE returns the NEW (post-assignment) rows; two rows match the range bound.
 # names: id, v
-# cost: 13
+# cost: 65
 query II nosort
 WITH u AS (UPDATE t SET v = v + 1 WHERE id <= 2 RETURNING id, v)
 SELECT id, v FROM u ORDER BY id
@@ -57,7 +57,7 @@ SELECT id, v FROM u ORDER BY id
 # Row-version aliases participate in the CTE's planned output schema and its materialized
 # RETURNING buffer exactly like the standard old/new qualifiers.
 # names: v, v
-# cost: 7
+# cost: 25
 query II nosort
 WITH u AS (
   UPDATE t SET v = v + 1 WHERE id = 3
@@ -70,7 +70,7 @@ SELECT * FROM u
 
 # A DELETE-CTE returns the deleted OLD row, fed to the main query (id 6 was added above).
 # names: id, v
-# cost: 6
+# cost: 24
 query II nosort
 WITH d AS (DELETE FROM t WHERE id = 6 RETURNING id, v) SELECT id, v FROM d
 ----
@@ -80,7 +80,7 @@ WITH d AS (DELETE FROM t WHERE id = 6 RETURNING id, v) SELECT id, v FROM d
 # A data-modifying CTE referenced TWICE is materialized once (it runs to completion once, its
 # buffer is re-scanned): the self-cross-join sees the two inserted ids paired four ways.
 # names: x, y
-# cost: 10
+# cost: 50
 query II rowsort
 WITH ins AS (INSERT INTO t VALUES (7, 70, 700), (8, 80, 800) RETURNING id)
 SELECT a.id AS x, b.id AS y FROM ins a CROSS JOIN ins b
@@ -100,7 +100,7 @@ statement ok
 CREATE TABLE dst (x i32)
 
 # names: x
-# cost: 15
+# cost: 67
 query I nosort
 WITH a AS (SELECT id FROM t WHERE id <= 2),
      b AS (INSERT INTO dst SELECT id FROM a RETURNING x)
@@ -111,7 +111,7 @@ SELECT x FROM b ORDER BY x
 
 # The column-rename list renames a data-modifying CTE's RETURNING output columns.
 # names: k
-# cost: 3
+# cost: 21
 query I nosort
 WITH ins (k) AS (INSERT INTO t VALUES (9, 90, 900) RETURNING id) SELECT k FROM ins
 ----
@@ -120,7 +120,7 @@ WITH ins (k) AS (INSERT INTO t VALUES (9, 90, 900) RETURNING id) SELECT k FROM i
 # A side-effect-only data-modifying CTE (no RETURNING), unreferenced, still runs to completion: the
 # SELECT primary returns its own row while the DELETE removes id 9.
 # names: ok
-# cost: 4
+# cost: 20
 query I nosort
 WITH d AS (DELETE FROM t WHERE id = 9) SELECT 1 AS ok
 ----

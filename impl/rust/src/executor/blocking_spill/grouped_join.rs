@@ -483,17 +483,17 @@ impl Engine {
                     scan_work[ri],
                 );
             }
-            for work in scan_work {
-                through = through.saturating_add(work);
-            }
-            for work in &join_work[..steps.len()] {
+            through = through.saturating_add(scan_work[driver]);
+            for (s, work) in steps.iter().zip(join_work.iter()) {
+                through = through.saturating_add(scan_work[s.inner]);
                 through = through.saturating_add(*work);
-                profile.record_parent("Hash Join".to_string(), through);
+                profile.record_meter("Hash Join".to_string(), through);
             }
         }
         let mut out = self.blocking_spool();
         let mut scan = spill.keys.into_reader()?;
         while let Some(key) = scan.next()? {
+            m.charge(COSTS.state_entry);
             m.poll()?;
             let state = spill.groups.get(&key.iter().collect::<Vec<_>>())?.unwrap();
             let mut values: Row = gs

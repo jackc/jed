@@ -19,7 +19,7 @@ INSERT INTO t VALUES (6,6)
 statement ok
 BEGIN
 
-# cost: 3
+# cost: 19
 statement ok
 INSERT INTO t VALUES (6,6)
 
@@ -45,7 +45,7 @@ SELECT id FROM t WHERE v=6
 ----
 6
 
-# cost: 9
+# cost: 25
 statement ok
 UPDATE t SET v=0 WHERE id=6
 

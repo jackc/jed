@@ -46,7 +46,7 @@ statement ok
 INSERT INTO d SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
 
 # a correlated `@>`: an empty Q falls back to the full scan, a NULL Q or a NULL element reads nothing
-# cost: 314
+# cost: 419
 query II nosort
 SELECT o.id, (SELECT count(*) FROM d WHERE d.tags @> o.q) FROM o ORDER BY o.id
 ----
@@ -78,7 +78,7 @@ SELECT o.id, (SELECT count(*) FROM d WHERE o.k = ANY(d.tags)) FROM o ORDER BY o.
 2
 
 # an expression over the outer column
-# cost: 856
+# cost: 1008
 query II nosort
 SELECT o.id, (SELECT count(*) FROM d WHERE d.tags && ARRAY[o.k, 99]) FROM o ORDER BY o.id
 ----
@@ -94,7 +94,7 @@ SELECT o.id, (SELECT count(*) FROM d WHERE d.tags && ARRAY[o.k, 99]) FROM o ORDE
 2
 
 # `<@`, with its empty item
-# cost: 468
+# cost: 635
 query II nosort
 SELECT o.id, (SELECT count(*) FROM d WHERE d.tags <@ o.q) FROM o ORDER BY o.id
 ----
@@ -126,7 +126,7 @@ SELECT o.id, (SELECT count(*) FROM d WHERE d.doc ? o.key) FROM o ORDER BY o.id
 2
 
 # EXISTS, with a residual conjunct
-# cost: 382
+# cost: 487
 query I nosort
 SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM d WHERE d.tags @> o.q AND d.id > 10) ORDER BY o.id
 ----
@@ -134,7 +134,7 @@ SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM d WHERE d.tags @> o.q AND d.id > 
 3
 
 # an UPDATE's correlated subquery
-# cost: 317
+# cost: 544
 statement ok
 UPDATE o SET k = (SELECT count(*) FROM d WHERE d.tags && o.q)
 

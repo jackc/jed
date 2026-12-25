@@ -156,7 +156,7 @@ func (p *groupFold) probeFixedTuple(l *paxLeaf, first, base int) bool {
 					}
 				}
 				id = f.intern(key, next)
-				p.hashCharge += size * costs.HashKey
+				p.hashCharge += hashWork(size) * costs.HashKey
 				if id == next {
 					p.keyBytes += size
 				}

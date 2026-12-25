@@ -142,11 +142,13 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 			}
 		}
 	}
-	s.setMaxCostRaw(0)
+	s.setMaxCostRaw(1 << 30)
+	s.setMaxQueryMemoryBytesRaw(1 << 26)
+	s.setWorkMemRaw(high)
 	const explain = "EXPLAIN ANALYZE SELECT count(*) FROM a JOIN b ON a.k=b.k WHERE a.v>0"
 	want, wcost, _ := run(explain, true)
 	got, cost, _ := run(explain, false)
-	if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || tools.typed.joined != 0 {
+	if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || tools.typed.joined != 1 {
 		t.Errorf("EXPLAIN ANALYZE: %.150s cost %d, want %.150s cost %d, paths %+v", got, cost, want, wcost, tools.typed)
 	}
 	if !baseInputSpill || !baseHashSpill || !baseOutputSpill {

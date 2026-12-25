@@ -289,6 +289,11 @@ func (db *engine) queryStmt(stmt statement, params []Value, sc *stmtCache, ic *i
 //	}
 //	return rows.Err()
 type Rows struct {
+	delivered int64
+	exhausted bool
+	plan      []PlanNode
+	profile   *actualCostProfile
+	direct    *streamingCursor
 	// executionComplete marks materialized results, whose execution and any commit
 	// finished before Query returned. Later cancellation cannot undo that success.
 	executionComplete bool
@@ -388,9 +393,12 @@ func (r *Rows) Next() bool {
 		return false
 	}
 	if !ok {
+		r.exhausted = true
+		r.finishPlan()
 		r.Close()
 		return false
 	}
+	r.delivered++
 	r.current = row
 	r.valid = true
 	return true
@@ -402,6 +410,77 @@ func (r *Rows) Row() []Value { return r.current }
 // ColumnNames returns the names of the result columns. A statement that returns no rows has
 // none.
 func (r *Rows) ColumnNames() []string { return r.columnNames }
+
+// PlanNode describes one operator in preorder, with cumulative estimated cost.
+type PlanNode struct {
+	Depth                        int
+	Node, Detail                 string
+	EstimatedRows, EstimatedCost int64
+	// ActualCost is inclusive and valid only when ExecutionStats.Complete.
+	ActualCost int64
+	frame      int
+}
+
+// ExecutionStats describes one cursor. Complete means Next reached clean EOF.
+type ExecutionStats struct {
+	ActualRows, ActualCost int64
+	Complete               bool
+	// Plan is empty unless CapturePlan is enabled and a plan is available.
+	// The first node holds the statement estimates.
+	Plan []PlanNode
+}
+
+func (r *Rows) finishPlan() {
+	p := r.profile
+	if p == nil {
+		return
+	}
+	r.profile = nil
+	if c, ok := r.cursor.(*deferredCursor); ok {
+		r.plan = c.plan
+	}
+	if len(r.plan) == 0 {
+		return
+	}
+	r.plan = append([]PlanNode(nil), r.plan...)
+	p.endFrame()
+	p.apply(r.plan, r.Cost())
+}
+
+func (r *Rows) snapshotPlan() []PlanNode {
+	plan := r.plan
+	if c, ok := r.cursor.(*deferredCursor); ok && !r.exhausted {
+		plan = c.plan
+	}
+	// Direct pulls have one input. Apply the counters to the caller's copy,
+	// keeping the cached plan immutable without another copy at EOF.
+	plan = append([]PlanNode(nil), plan...)
+	if s := r.direct; s != nil && r.exhausted {
+		through := s.profile.scanCost + s.profile.filterCost
+		total := r.Cost()
+		for i, op := range plan {
+			cost := through
+			switch {
+			case i == 0:
+				cost = total
+			case op.Node == "Distinct" && s.distinct:
+				cost = total - r.delivered*costs.RowProduced
+			case i == len(plan)-1:
+				cost = s.profile.scanCost
+			}
+			plan[i].ActualCost = cost
+		}
+	}
+	return plan
+}
+
+// Stats takes a snapshot without advancing the cursor. It remains valid after Close.
+func (r *Rows) Stats() ExecutionStats {
+	return ExecutionStats{
+		ActualRows: r.delivered, ActualCost: r.Cost(), Complete: r.exhausted,
+		Plan: r.snapshotPlan(),
+	}
+}
 
 // Cost returns the execution cost the statement has accrued so far; once every row has been read,
 // it is the statement's total. Cost is deterministic: the same statement on the same data always

@@ -49,7 +49,7 @@ SELECT DISTINCT v FROM t ORDER BY v LIMIT 1
 
 # The source consumes 387 bytes. Its first hash charge reaches cost 5
 # before set admission. No sort charge can precede the failing admission.
-# max_cost: 7
+# max_cost: 19
 # max_query_memory_bytes: 387
 statement error 54P05
 SELECT DISTINCT v FROM t ORDER BY v

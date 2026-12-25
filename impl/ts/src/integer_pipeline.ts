@@ -188,7 +188,7 @@ export function integerComparison(expr: RExpr) {
         throw new Error("unexpected comparison");
     }
   };
-  return { lhs: expr.lhs, cost: operatorCost(op), test };
+  return { lhs: expr.lhs, cost: operatorCost(op), test, op, k };
 }
 
 function integerOp(expr: RExpr) {

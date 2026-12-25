@@ -166,17 +166,17 @@ test("RETURNING subqueries observe the pre-statement snapshot", () => {
 
 test("RETURNING costs", () => {
   const db = setup();
-  // A plain VALUES insert still costs zero; RETURNING adds row_produced per stored row
+  // A plain VALUES insert costs 16 per row; RETURNING adds row_produced per stored row
   // plus the items' metered evaluation (bare columns are leaves).
-  assert.equal(cost(db, "INSERT INTO t VALUES (60, 1, 1)"), 0n);
-  assert.equal(cost(db, "INSERT INTO t VALUES (61, 1, 1) RETURNING id, v"), 1n);
-  // 2 x (row_produced + one operator_eval)
-  assert.equal(cost(db, "INSERT INTO t VALUES (62, 1, 1), (63, 2, 2) RETURNING v + 1"), 4n);
+  assert.equal(cost(db, "INSERT INTO t VALUES (60, 1, 1)"), 16n);
+  assert.equal(cost(db, "INSERT INTO t VALUES (61, 1, 1) RETURNING id, v"), 17n);
+  // 2 x (row_write + row_produced + one operator_eval)
+  assert.equal(cost(db, "INSERT INTO t VALUES (62, 1, 1), (63, 2, 2) RETURNING v + 1"), 36n);
   // UPDATE/DELETE under a PK point bound: page_read(1) + storage_row_read(1) + the
   // residual filter eval(1), plus the projection (row_produced 1, leaves 0).
-  assert.equal(cost(db, "UPDATE t SET v = 9 WHERE id = 1"), 3n);
-  assert.equal(cost(db, "UPDATE t SET v = 8 WHERE id = 1 RETURNING v"), 4n);
-  assert.equal(cost(db, "DELETE FROM t WHERE id = 60 RETURNING v"), 4n);
+  assert.equal(cost(db, "UPDATE t SET v = 9 WHERE id = 1"), 19n);
+  assert.equal(cost(db, "UPDATE t SET v = 8 WHERE id = 1 RETURNING v"), 20n);
+  assert.equal(cost(db, "DELETE FROM t WHERE id = 60 RETURNING v"), 20n);
 });
 
 test("RETURNING subquery costs: fold once vs correlated per returned row", () => {
@@ -187,7 +187,7 @@ test("RETURNING subquery costs: fold once vs correlated per returned row", () =>
   let db = setup();
   assert.equal(
     cost(db, "INSERT INTO t VALUES (64, 1, 1), (65, 1, 2) RETURNING (SELECT max(v) FROM t)"),
-    10n,
+    42n,
   );
   // A correlated one re-runs per RETURNED row: outer DELETE bound = page 1 + row 1 +
   // filter 1 + row_produced 1; the subquery node charges operator_eval 1 + the inner
@@ -198,7 +198,7 @@ test("RETURNING subquery costs: fold once vs correlated per returned row", () =>
       db,
       "DELETE FROM t WHERE id = 1 RETURNING (SELECT count(*) FROM t AS s WHERE s.id = t.id)",
     ),
-    10n,
+    26n,
   );
 });
 
@@ -240,18 +240,18 @@ test("RETURNING grows the touched set", () => {
   const fresh = () => dbWith(["CREATE TABLE big (id i32 PRIMARY KEY, w i32, t text)", big]);
   // RETURNING only fixed-width columns: no decompression (page 1 + row 1 + filter 1 +
   // row_produced 1).
-  assert.equal(cost(fresh(), "DELETE FROM big WHERE id = 1 RETURNING id, w"), 4n);
+  assert.equal(cost(fresh(), "DELETE FROM big WHERE id = 1 RETURNING id, w"), 20n);
   // RETURNING the compressed column adds its 13 slabs.
-  assert.equal(cost(fresh(), "DELETE FROM big WHERE id = 1 RETURNING t"), 17n);
+  assert.equal(cost(fresh(), "DELETE FROM big WHERE id = 1 RETURNING t"), 33n);
   // UPDATE: an ASSIGNED column's returned value is the freshly computed one — not a
   // storage read, so no decompression (and the shrunken row re-stores inline-plain: no
   // compression attempt either).
-  assert.equal(cost(fresh(), "UPDATE big SET t = 'short' WHERE id = 1 RETURNING t"), 4n);
+  assert.equal(cost(fresh(), "UPDATE big SET t = 'short' WHERE id = 1 RETURNING t"), 20n);
   // RETURNING an UNASSIGNED compressed column is a logical read: the rewrite's own
   // 13 value_compress attempts (the over-RECORD_MAX row re-stores) + the projection's
   // 13 value_decompress + row_produced, over the 3-unit bounded scan.
-  assert.equal(cost(fresh(), "UPDATE big SET w = 1 WHERE id = 1"), 16n);
-  assert.equal(cost(fresh(), "UPDATE big SET w = 1 WHERE id = 1 RETURNING t"), 30n);
+  assert.equal(cost(fresh(), "UPDATE big SET w = 1 WHERE id = 1"), 32n);
+  assert.equal(cost(fresh(), "UPDATE big SET w = 1 WHERE id = 1 RETURNING t"), 46n);
 });
 
 test("RETURNING in transactions", () => {
@@ -357,10 +357,10 @@ test("old/new touched-set sides", () => {
   // RETURNING the ASSIGNED column's old version forces the decompress the new version
   // avoided (4 there): 3-unit bounded scan + 13 value_decompress + row_produced (the
   // shrunken rewrite attempts no compression).
-  assert.equal(cost(fresh(), "UPDATE big SET t = 'short' WHERE id = 1 RETURNING old.t"), 17n);
+  assert.equal(cost(fresh(), "UPDATE big SET t = 'short' WHERE id = 1 RETURNING old.t"), 33n);
   // An unassigned column's old side costs the same as its new side (both storage reads):
   // 3 + 13 decompress + 13 rewrite-compress + 1 row_produced.
-  assert.equal(cost(fresh(), "UPDATE big SET w = 1 WHERE id = 1 RETURNING old.t"), 30n);
+  assert.equal(cost(fresh(), "UPDATE big SET w = 1 WHERE id = 1 RETURNING old.t"), 46n);
   // DELETE RETURNING new.t reads nothing (NULL side): the 4-unit shape, value NULL.
   const db = fresh();
   const o = queryOutcome(db, "DELETE FROM big WHERE id = 1 RETURNING new.t");
@@ -370,5 +370,5 @@ test("old/new touched-set sides", () => {
     o.rows.map((r) => r.map(render)),
     [["NULL"]],
   );
-  assert.equal(o.cost, 4n);
+  assert.equal(o.cost, 20n);
 });

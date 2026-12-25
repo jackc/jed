@@ -67,7 +67,7 @@ PK interval set: a, d; intervals=5; touched=3
 3
 133
 
-# cost: 172
+# cost: 204
 query I nosort
 SELECT v FROM ck WHERE a IN (1, 2) AND d IN (interval '2 days', interval '3 days', interval '72:00:00') ORDER BY v
 ----
@@ -95,7 +95,7 @@ PK interval set: a, d; intervals=4; touched=3
 2
 4
 
-# cost: 36
+# cost: 68
 query I nosort
 SELECT v FROM ck WHERE a IN (1, 2) AND d IN (interval '2 days', interval '48:00:00.000001') ORDER BY v
 ----
@@ -121,7 +121,7 @@ statement ok
 INSERT INTO fc SELECT g, g % 20 + 1, g * interval '1 minute' FROM generate_series(1, 200) g
 
 # A parent no child references (21..40): the probe over the child index finds nothing.
-# cost: 4
+# cost: 20
 statement ok
 DELETE FROM fp WHERE id = 30
 
@@ -183,20 +183,20 @@ INSERT INTO ta SELECT g,
   ARRAY[time '00:00' + g * interval '1 minute']
   FROM generate_series(1, 60) g
 
-# cost: 123
+# cost: 963
 query I nosort
 SELECT id FROM ta WHERE ds @> '{2024-01-11}' ORDER BY id
 ----
 5
 10
 
-# cost: 184
+# cost: 1384
 query I nosort
 SELECT count(*) FROM ta WHERE tz && ARRAY[timestamptz '2024-01-03 00:00+00', timestamptz '2024-01-05 00:00+00']
 ----
 2
 
-# cost: 184
+# cost: 1042
 query I nosort
 SELECT id FROM ta WHERE ts <@ '{"2024-01-01 07:00", "2024-01-01 09:00"}' AND tm @> '{00:07}' ORDER BY id
 ----
@@ -223,7 +223,7 @@ CREATE TABLE ev (id i32 PRIMARY KEY, day date, at timestamp, v i32)
 statement ok
 INSERT INTO ev SELECT g, date '2024-03-01' + g % 5, timestamp '2024-03-01 00:00' + (g % 3) * interval '1 hour', g FROM generate_series(1, 50) g
 
-# cost: 156
+# cost: 256
 query TII nosort
 SELECT day, count(*), sum(v) FROM ev GROUP BY day ORDER BY day
 ----
@@ -243,7 +243,7 @@ SELECT day, count(*), sum(v) FROM ev GROUP BY day ORDER BY day
 10
 265
 
-# cost: 104
+# cost: 164
 query TI nosort
 SELECT at, max(v) FROM ev GROUP BY at ORDER BY at
 ----

@@ -762,8 +762,8 @@ pub struct Engine {
     /// Relations whose estimator revision was already advanced by the current top-level statement.
     /// Data-modifying CTEs may touch the same table more than once; the P2 contract advances it once.
     pub(crate) estimator_touched: HashSet<(String, String)>,
-    /// Populated only while EXPLAIN ANALYZE executes its inner statement. Exact operator sub-meter
-    /// snapshots are recorded here; ordinary execution pays only a RefCell/Option nil check.
+    /// Native plan capture and EXPLAIN ANALYZE share these operator checkpoints.
+    /// Kernel selection must be independent of the recorder.
     pub(crate) explain_actual: std::cell::RefCell<Option<ActualCostProfile>>,
     /// Makes the uncorrelated pass mark subqueries without running the key-bound ones, for DML
     /// EXPLAIN (`mark_uncorrelated_for_explain`).
@@ -816,14 +816,15 @@ pub(crate) struct ActualCostKey {
     node: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ActualCostFrame {
     by_node: HashMap<ActualCostKey, Vec<i64>>,
     inclusive: i64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ActualCostProfile {
+    pub(crate) cursor_base: i64,
     pub(crate) by_node: HashMap<ActualCostKey, Vec<i64>>,
     frames: Vec<ActualCostFrame>,
     folded: HashMap<ActualCostKey, Vec<i64>>,
@@ -846,6 +847,15 @@ impl ActualCostProfile {
             .map(|frame| &mut frame.by_node)
             .unwrap_or(&mut self.by_node);
         target.entry(key).or_default().push(cost);
+    }
+
+    pub(crate) fn record_meter(&mut self, node: String, cost: i64) {
+        let base = if self.frames.len() == 1 {
+            self.cursor_base
+        } else {
+            0
+        };
+        self.record_parent(node, cost - base);
     }
 
     pub(crate) fn record_parent(&mut self, node: String, mut cost: i64) {
@@ -909,18 +919,28 @@ impl ActualCostProfile {
         self.frames.pop();
     }
 
-    pub(crate) fn apply(&self, rows: &[Vec<Value>], frame_depths: &[usize], actual: &mut [i64]) {
+    fn finish(mut self, plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>, total: i64) {
+        if !self.frames.is_empty() {
+            self.end_frame();
+        }
+        if let Some(plan) = plan {
+            let nodes = std::rc::Rc::make_mut(plan);
+            if let Some(root) = nodes.first_mut() {
+                root.actual_cost = total;
+            }
+            self.apply(
+                nodes
+                    .iter_mut()
+                    .map(|op| (op.depth, &op.node, op.frame, &mut op.actual_cost)),
+            );
+        }
+    }
+
+    fn apply<'a>(&self, nodes: impl Iterator<Item = (i64, &'a String, usize, &'a mut i64)>) {
         let mut used: HashMap<ActualCostKey, usize> = HashMap::new();
         let mut cte_used: HashMap<ActualCostKey, usize> = HashMap::new();
         let mut suppressed_depth: Option<i64> = None;
-        for (i, row) in rows.iter().enumerate() {
-            let Some(Value::Text(node)) = row.get(1) else {
-                continue;
-            };
-            let depth = match row.first() {
-                Some(Value::Int(depth)) => *depth,
-                _ => continue,
-            };
+        for (i, (depth, node, frame, actual)) in nodes.enumerate() {
             if let Some(suppressed) = suppressed_depth {
                 if depth > suppressed {
                     continue;
@@ -928,13 +948,13 @@ impl ActualCostProfile {
                 suppressed_depth = None;
             }
             let key = ActualCostKey {
-                frame: frame_depths.get(i).copied().unwrap_or(0),
+                frame,
                 node: node.clone(),
             };
             let at = used.entry(key.clone()).or_default();
             if let Some(cost) = self.by_node.get(&key).and_then(|values| values.get(*at)) {
                 if i != 0 {
-                    actual[i] = *cost;
+                    *actual = *cost;
                 } // the rendered plan root already owns the exact whole-statement total
                 *at += 1;
             }
@@ -942,7 +962,7 @@ impl ActualCostProfile {
                 && !node.starts_with("CTE Scan ")
             {
                 let marker_key = ActualCostKey {
-                    frame: frame_depths.get(i).copied().unwrap_or(0),
+                    frame,
                     node: format!("@cte-body {name}"),
                 };
                 let at = cte_used.entry(marker_key.clone()).or_default();
@@ -981,4 +1001,31 @@ impl Default for Engine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn order_units(plan: &SelectPlan) -> i64 {
+    if plan.order.is_empty() {
+        return 0;
+    }
+    if let [w] = plan.window_specs.as_slice()
+        && matches!(w.plan, WindowPlan::RowNumber)
+        && w.partition.is_empty()
+        && w.order == plan.order
+        && plan.order.iter().all(|k| k.collation.is_none())
+    {
+        return 0;
+    }
+    match plan.phys.top_k {
+        Some(k) if k <= 32 => 2,
+        Some(_) => 4,
+        None => 8,
+    }
+}
+
+fn charge_order_input(m: &mut Meter, plan: &SelectPlan, n: usize) {
+    m.charge(n as i64 * order_units(plan) * COSTS.order_work);
+}
+
+fn array_traversal(a: i64, b: i64) -> i64 {
+    COSTS.value_block * (4 * (a + b) + a * b)
 }

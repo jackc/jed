@@ -327,8 +327,8 @@ func TestUniqueCostsAreUnchanged(t *testing.T) {
 		t.Fatalf("build cost = %d, want 21", c)
 	}
 	// INSERT ... VALUES stays zero-cost — the probe is unmetered.
-	if c := uqCost(t, db, "INSERT INTO t VALUES (21, 9, 21)"); c != 0 {
-		t.Fatalf("insert cost = %d, want 0", c)
+	if c := uqCost(t, db, "INSERT INTO t VALUES (21, 9, 21)"); c != 16 {
+		t.Fatalf("insert cost = %d, want 16", c)
 	}
 	// The unique index bounds a scan exactly like a plain one: 1 index node + 1 point
 	// lookup + 1 index_fetch (32) + 1 row + 1 filter eval + 1 produced = 37.

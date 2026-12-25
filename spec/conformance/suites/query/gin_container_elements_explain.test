@@ -133,7 +133,7 @@ EXPLAIN SELECT id FROM t WHERE js @> ARRAY['{"a": 3}'::jsonb]
 Filter
 conjuncts=1
 20
-782
+1162
 1
 Scan t
 GIN bound: using t_js_gin; touched=2
@@ -164,7 +164,7 @@ EXPLAIN SELECT id FROM t WHERE js @> ARRAY['{"a": 3}'::jsonb]
 Filter
 conjuncts=1
 40
-1562
+1922
 1
 Scan t
 GIN bound: using t_js_gin; touched=2
@@ -192,7 +192,7 @@ EXPLAIN SELECT id FROM t WHERE ps && ARRAY[ROW(2, 'x')::pt, ROW(3, 'x')::pt]
 Filter
 conjuncts=1
 20
-821
+1101
 1
 Scan t
 GIN bound: using t_ps_gin; touched=2
@@ -208,7 +208,7 @@ EXPLAIN SELECT id FROM t WHERE ps && '{"(2,x)","(3,x)"}'::pt[]
 Filter
 conjuncts=1
 80
-3041
+4161
 1
 Scan t
 GIN bound: using t_ps_gin; touched=2

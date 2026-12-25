@@ -9,8 +9,8 @@ INSERT INTO prices VALUES (1,0,1.20,3,0.00001,9999999999999999999999999999999999
 
 # Cancel products beyond the safe integer range. Keep the NULL key and all-NULL group.
 # max_query_memory_bytes: 8192
-# max_cost: 99
-# cost: 98
+# max_cost: 179
+# cost: 178
 query ITTII nosort
 SELECT k,sum(p)::text,avg(p)::text,count(p),count(*) FROM (SELECT k,price*qty AS p FROM prices ORDER BY id) d GROUP BY k ORDER BY k
 ----
@@ -37,8 +37,8 @@ NULL
 
 # Reverse scan, mixed scales and interleaved totals led by different aggregates.
 # max_query_memory_bytes: 8192
-# max_cost: 169
-# cost: 168
+# max_cost: 249
+# cost: 248
 query ITTTT nosort
 WITH a AS (SELECT k,price*qty AS x,fee FROM prices ORDER BY id DESC LIMIT 7 OFFSET 1), b AS (SELECT k,x+fee AS p,x-fee AS q FROM a) SELECT k,avg(p)::text,sum(q)::text,sum(p)::text,avg(q)::text FROM b GROUP BY k ORDER BY k
 ----
@@ -65,8 +65,8 @@ NULL
 
 # 16-byte coefficients, negative storage scale, and zero after cancellation.
 # max_query_memory_bytes: 8192
-# max_cost: 128
-# cost: 127
+# max_cost: 208
+# cost: 207
 query ITTT nosort
 SELECT k,avg(x)::text,sum(x)::text,sum(y)::text FROM (SELECT k,wide AS x,lot*price AS y FROM prices) d GROUP BY k ORDER BY k
 ----

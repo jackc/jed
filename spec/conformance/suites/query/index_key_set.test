@@ -153,11 +153,11 @@ SELECT v FROM ix WHERE a IN (2, 3) AND b = ANY(ARRAY[30, 10]) ORDER BY a, b LIMI
 3010
 
 # UPDATE and DELETE share the path.
-# cost: 83
+# cost: 115
 statement ok
 UPDATE ix SET v = 0 WHERE a = 2 AND b IN (1, 3)
 
-# cost: 172
+# cost: 236
 statement ok
 DELETE FROM ix WHERE a IN (1, 3) AND b = ANY(ARRAY[1, 4])
 

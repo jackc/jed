@@ -63,10 +63,10 @@ func TestLeafOffset32(t *testing.T) {
 // Runs must include each exception exactly once, even when it is the first
 // or last input of a batch or immediately follows another exception.
 func TestLeafOffset32Exceptions(t *testing.T) {
-	r := paxRegion{width: 4, isFOR: true, forBase: 1<<31 + 7, forBW: 1, forOff: make([]byte, 520)}
+	r := paxRegion{exc: &paxExceptions{}, width: 4, isFOR: true, forBase: 1<<31 + 7, forBW: 1, forOff: make([]byte, 520)}
 	for k, i := range []int{0, 1, 255, 256, 279, 511, 519} {
-		r.pfRows = binary.BigEndian.AppendUint16(r.pfRows, uint16(i))
-		r.pfBodies = binary.BigEndian.AppendUint32(r.pfBodies, uint32(k))
+		r.exc.rows = binary.BigEndian.AppendUint16(r.exc.rows, uint16(i))
+		r.exc.bodies = binary.BigEndian.AppendUint32(r.exc.bodies, uint32(k))
 	}
 	for i, k := 0, 0; i < len(r.forOff); {
 		end := min(len(r.forOff), i+256-(i&255))
@@ -75,13 +75,13 @@ func TestLeafOffset32Exceptions(t *testing.T) {
 			t.Fatalf("invalid run at %d: %d", i, run.n)
 		}
 		want := uint32(r.forBase)
-		if i == int(binary.BigEndian.Uint16(r.pfRows[2*k:])) {
+		if i == int(binary.BigEndian.Uint16(r.exc.rows[2*k:])) {
 			want = uint32(k)
 			k++
 			if run.n != 1 {
 				t.Fatal("exception combined with another row")
 			}
-		} else if i+run.n > int(binary.BigEndian.Uint16(r.pfRows[2*k:])) {
+		} else if i+run.n > int(binary.BigEndian.Uint16(r.exc.rows[2*k:])) {
 			t.Fatal("run crossed exception")
 		}
 		if lo, hi := run.offsetMinMax(); lo != want || hi != want {

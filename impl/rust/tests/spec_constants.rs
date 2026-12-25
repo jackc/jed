@@ -569,6 +569,10 @@ fn cost_schedule_matches_spec() {
             "varlen_compare" => COSTS.varlen_compare,
             "sort_key" => COSTS.sort_key,
             "hash_key" => COSTS.hash_key,
+            "row_write" => COSTS.row_write,
+            "value_block" => COSTS.value_block,
+            "order_work" => COSTS.order_work,
+            "state_entry" => COSTS.state_entry,
             "index_fetch" => COSTS.index_fetch,
             other => panic!("cost unit {other} has no COSTS field — update this cross-check"),
         }

@@ -300,6 +300,9 @@ impl Engine {
     }
 
     fn estimate_plan_rel_scope<'a>(&'a self, rel: &PlanRel) -> Option<ScopeRel<'a>> {
+        if rel.srf.is_some() || rel.derived.is_some() || rel.cte.is_some() {
+            return None;
+        }
         let table = self.table_scoped(rel.db.as_deref(), &rel.table_name)?;
         Some(ScopeRel {
             label: rel.table_name.to_string(),
@@ -503,23 +506,234 @@ impl Engine {
         keys
     }
 
-    fn estimate_simple_distinct_rows<'a>(
+    fn estimate_base_column(
         &self,
         sp: &SelectPlan,
-        globals: impl IntoIterator<Item = &'a usize>,
-        input_rows: i64,
-    ) -> Option<i64> {
-        let mut groups = 1i64;
-        let mut any = false;
-        for global in globals {
-            any = true;
-            let (_, statistics) = self.estimate_column_statistics(sp, *global)?;
-            let buckets = statistics
-                .ndv?
-                .saturating_add(i64::from(statistics.null_rows > 0));
+        global: usize,
+    ) -> Option<(ScopeRel<'_>, usize)> {
+        let r = sp
+            .rels
+            .iter()
+            .find(|r| global >= r.offset && global < r.offset + r.col_count)?;
+        Some((self.estimate_plan_rel_scope(r)?, global - r.offset))
+    }
+
+    fn estimate_group_expr_slot(sp: &SelectPlan, key: usize) -> Option<usize> {
+        let width = sp.rels.last().map_or(0, |r| r.offset + r.col_count);
+        key.checked_sub(width).filter(|&j| j < sp.group_exprs.len())
+    }
+
+    // Preserve known buckets even when another key has no statistics.
+    fn estimate_buckets(
+        &self,
+        sp: &SelectPlan,
+        keys: &[usize],
+        input: i64,
+        skip_null: Option<usize>,
+    ) -> i64 {
+        if keys.is_empty() {
+            return 1;
+        }
+        if let [r] = sp.rels.as_slice()
+            && let Some(rel) = self.estimate_plan_rel_scope(r)
+        {
+            let pk = rel.table.pk_indices();
+            if !pk.is_empty() && pk.iter().all(|c| keys.contains(&(c + r.offset))) {
+                return input;
+            }
+        }
+        let mut groups = 1;
+        let mut unknown = DEFAULT_DISTINCT_VALUES;
+        for (i, &key) in keys.iter().enumerate() {
+            if keys[..i].contains(&key) {
+                continue;
+            }
+            let include_null = Some(key) != skip_null;
+            let known = self.estimate_base_column(sp, key).and_then(|(rel, col)| {
+                if let Some(st) = current_column_statistics(&rel, col, self)
+                    && let Some(ndv) = st.ndv
+                {
+                    Some(sat_add(ndv, i64::from(include_null && st.null_rows > 0)))
+                } else if rel.table.columns[col].ty.is_bool() {
+                    Some(2 + i64::from(include_null))
+                } else {
+                    None
+                }
+            });
+            let known = known.or_else(|| {
+                let j = Self::estimate_group_expr_slot(sp, key)?;
+                if let RExpr::Arith {
+                    op: ArithOp::Mod,
+                    result,
+                    rhs,
+                    ..
+                } = &sp.group_exprs[j]
+                    && result.is_integer()
+                    && let RExpr::ConstInt(d) = &*estimator_value(rhs)?
+                    && (1..=DEFAULT_DISTINCT_VALUES / 2).contains(d)
+                {
+                    return Some(2 * d);
+                }
+                None
+            });
+            let buckets =
+                known.unwrap_or_else(|| std::mem::replace(&mut unknown, ADDITIONAL_KEY_BUCKETS));
             groups = sat_mul(groups, buckets);
         }
-        any.then_some(groups.min(input_rows))
+        groups.min(input)
+    }
+
+    // Estimate total work after applying the per-value curve (estimator.md §11.1).
+    fn estimate_payload(&self, sp: &SelectPlan, key: usize, mut rows: i64, unit: usize) -> i64 {
+        if unit == UNIT_HASH_KEY
+            && let Some(j) = Self::estimate_group_expr_slot(sp, key)
+        {
+            if !resolved_to_key_type(&sp.group_expr_types[j])
+                .is_some_and(|t| t.is_text_like() || t.is_decimal() || t.is_bytea())
+            {
+                return 0;
+            }
+            let mut w = DEFAULT_PAYLOAD_BYTES;
+            if let RExpr::ScalarFunc {
+                func: ScalarFunc::Substr,
+                args,
+                ..
+            } = &sp.group_exprs[j]
+                && args.len() == 3
+                && let Some(RExpr::ConstInt(n)) = estimator_value(&args[2]).as_deref()
+                && *n >= 0
+            {
+                w = w.min(*n);
+            }
+            return sat_mul(rows, key_meter::hash_work(w));
+        }
+        let Some((rel, col)) = self.estimate_base_column(sp, key) else {
+            return 0;
+        };
+        let ty = &rel.table.columns[col].ty;
+        if rows == 0
+            || !(ty.is_text_like()
+                || unit != UNIT_VALUE_BLOCK && (ty.is_decimal() || ty.is_bytea()))
+        {
+            return 0;
+        }
+        let mut width = DEFAULT_PAYLOAD_BYTES;
+        if let Some(st) = current_column_statistics(&rel, col, self) {
+            rows = ceil_estimate_mul_div(st.nonnull_rows, rows, st.rows);
+            if !ty.is_decimal()
+                && let Some(w) = st.average_width
+            {
+                width = w;
+            }
+        } else if !ty.is_decimal() && rel.db.is_none() {
+            let store = self.store_scoped(None, &rel.table.name);
+            if let Some(n) = store.count()
+                && n >= DEFAULT_DISTINCT_VALUES
+            {
+                let density = sat_mul(store.node_count() as i64, i64::from(self.page_size))
+                    / n
+                    / rel.table.columns.len() as i64;
+                if density >= WIDE_COLUMN_BYTES {
+                    width = density;
+                }
+            }
+        }
+        let work = match unit {
+            UNIT_HASH_KEY => key_meter::hash_work(width),
+            UNIT_VALUE_BLOCK => width / 8,
+            _ => width,
+        };
+        sat_mul(rows, work)
+    }
+
+    fn estimate_elements(&self, sp: &SelectPlan, arg: &RExpr) -> i64 {
+        if let Some(n) = estimator_known_array_len(arg) {
+            return n;
+        }
+        let RExpr::Column(k) = arg else {
+            return DEFAULT_ARRAY_ELEMENTS as i64;
+        };
+        if let Some((rel, col)) = self.estimate_base_column(sp, *k)
+            && let Some(fact) =
+                self.column_statistics_scoped(rel.db.as_deref(), &rel.table.name, col)
+            && let Some(terms) = &fact.terms
+            && fact.analyzed_rows > fact.null_count
+        {
+            return ceil_estimate_mul_div(
+                1,
+                terms.occurrences,
+                fact.analyzed_rows - fact.null_count,
+            );
+        }
+        DEFAULT_STORED_ELEMENTS
+    }
+
+    fn estimate_traversal_chain(
+        &self,
+        sp: &SelectPlan,
+        parts: &[&RExpr],
+        mut rows: i64,
+        and: bool,
+    ) -> i64 {
+        let mut first = 0;
+        let mut total = 0;
+        for (i, &p) in parts.iter().enumerate() {
+            let mut work = self.estimate_traversal(sp, p, rows);
+            if work == 0 {
+                continue;
+            }
+            if and && i > first {
+                for &prev in &parts[first..i] {
+                    rows = estimate_rows(&estimator_predicate_selectivity(Some(prev)), rows);
+                }
+                first = i;
+                work = self.estimate_traversal(sp, p, rows);
+            }
+            total = sat_add(total, work);
+        }
+        total
+    }
+
+    fn estimate_traversal(&self, sp: &SelectPlan, e: &RExpr, rows: i64) -> i64 {
+        match e {
+            RExpr::ScalarFunc {
+                func: ScalarFunc::Length,
+                args,
+                ..
+            } => {
+                if let RExpr::Column(k) = &args[0] {
+                    return self.estimate_payload(sp, *k, rows, UNIT_VALUE_BLOCK);
+                }
+                match estimator_value(&args[0]).as_deref() {
+                    Some(RExpr::ConstText(v) | RExpr::ConstBpchar(v)) => {
+                        sat_mul(rows, (v.len() / 8) as i64)
+                    }
+                    _ => 0,
+                }
+            }
+            RExpr::ArrayFunc {
+                func: ArrayFunc::Contains | ArrayFunc::ContainedBy | ArrayFunc::Overlaps,
+                args,
+                ..
+            } => {
+                if estimator_is_null(&args[0]) || estimator_is_null(&args[1]) {
+                    return 0;
+                }
+                let a = self.estimate_elements(sp, &args[0]);
+                let b = self.estimate_elements(sp, &args[1]);
+                sat_mul(rows, sat_add(sat_mul(4, sat_add(a, b)), sat_mul(a, b)))
+            }
+            RExpr::And(..) | RExpr::Or(..) => {
+                let mut parts = Vec::new();
+                estimator_flatten_boolean(e, matches!(e, RExpr::And(..)), &mut parts);
+                self.estimate_traversal_chain(sp, &parts, rows, matches!(e, RExpr::And(..)))
+            }
+            RExpr::Compare { lhs, rhs, .. } => sat_add(
+                self.estimate_traversal(sp, lhs, rows),
+                self.estimate_traversal(sp, rhs, rows),
+            ),
+            _ => 0,
+        }
     }
 
     fn estimate_hash_width(&self, sp: &SelectPlan, global: usize, ty: &Type) -> i64 {
@@ -781,6 +995,7 @@ impl Engine {
         if let Some(srf) = &rel.srf {
             let rows = match srf.kind {
                 SrfKind::Scalar => 1,
+                SrfKind::Unnest | SrfKind::UnnestRecord => self.estimate_elements(sp, &srf.args[0]),
                 SrfKind::GenerateSeries => Self::estimate_generate_series_rows(srf),
                 kind if kind.is_catalog() => self.estimate_catalog_rows(srf),
                 _ => DEFAULT_SRF_ROWS,
@@ -1317,18 +1532,22 @@ impl Engine {
                 .iter()
                 .all(|SortKey { col: slot, .. }| *slot < input_width)
         {
-            self.estimate_simple_distinct_rows(
+            self.estimate_buckets(
                 sp,
-                keys.iter().map(|SortKey { col: slot, .. }| slot),
+                &keys.iter().map(|k| k.col).collect::<Vec<_>>(),
                 input,
+                None,
             )
-            .unwrap_or_else(default)
         } else {
             default()
         }
     }
 
-    fn estimate_select_plan(&self, sp: &SelectPlan, ctx: Option<&EstimateCteCtx>) -> EstimatedPlan {
+    pub(super) fn estimate_select_plan(
+        &self,
+        sp: &SelectPlan,
+        ctx: Option<&EstimateCteCtx>,
+    ) -> EstimatedPlan {
         let mut plan = if sp.rels.is_empty() {
             // One virtual row, unless a WHERE contradiction removes it (planner.md §3.1).
             EstimatedPlan::leaf(PlanEstimate::empty(if sp.where_contradiction() {
@@ -1408,7 +1627,12 @@ impl Engine {
             );
             let rows = logical_rows.min(plan.root.rows);
             let mut local = [0; ESTIMATOR_UNIT_COUNT];
-            local[UNIT_OPERATOR_EVAL] = sat_mul(filter.operator_nodes(), plan.root.rows);
+            if !matches!(sp.phys.rel_bounds.as_slice(),[Some(ScanBound::Index(b))] if b.count_only || b.sum_column.is_some())
+            {
+                local[UNIT_OPERATOR_EVAL] = sat_mul(filter.operator_nodes(), plan.root.rows);
+                local[UNIT_VALUE_BLOCK] =
+                    self.estimate_traversal_chain(sp, &filter.conjuncts, input_rows, true);
+            }
             plan = EstimatedPlan::wrap(plan, rows, logical_rows, local);
             // An AND node holds no subquery, so the chain's subqueries are its conjuncts' in order.
             self.add_expression_list_subqueries(
@@ -1422,27 +1646,55 @@ impl Engine {
 
         if sp.is_agg {
             let input_rows = plan.root.rows;
-            let mut rows = if sp.group_keys.is_empty() {
-                1
-            } else {
-                let keys = self.independent_group_keys(sp);
-                self.estimate_simple_distinct_rows(sp, keys.iter(), input_rows)
-                    .unwrap_or_else(|| {
-                        input_rows.min(estimate_pow(DEFAULT_DISTINCT_VALUES, keys.len()))
-                    })
-            };
-            if sp.group_sets.len() > 1 {
-                rows = if sp.group_keys.is_empty() {
-                    sp.group_sets.len() as i64
+            let mut rows = 0;
+            let mut local = [0; ESTIMATOR_UNIT_COUNT];
+            for set in &sp.group_sets {
+                let independent;
+                let keys = if sp.group_sets.len() == 1 {
+                    independent = self.independent_group_keys(sp);
+                    &independent
                 } else {
-                    sat_mul(rows, sp.group_sets.len() as i64)
+                    &set.key_cols
                 };
+                let groups = self.estimate_buckets(sp, keys, input_rows, None);
+                rows = sat_add(rows, groups);
+                if !keys.is_empty() {
+                    local[UNIT_STATE_ENTRY] = sat_add(local[UNIT_STATE_ENTRY], groups);
+                }
+                for &k in &set.key_cols {
+                    local[UNIT_HASH_KEY] = sat_add(
+                        local[UNIT_HASH_KEY],
+                        self.estimate_payload(sp, k, input_rows, UNIT_HASH_KEY),
+                    );
+                }
+                for agg in sp.agg_specs.iter().filter(|agg| agg.distinct) {
+                    let entries = if let Some(RExpr::Column(k)) = &agg.operand {
+                        let mut joint = keys.clone();
+                        joint.push(*k);
+                        local[UNIT_HASH_KEY] = sat_add(
+                            local[UNIT_HASH_KEY],
+                            self.estimate_payload(sp, *k, input_rows, UNIT_HASH_KEY),
+                        );
+                        self.estimate_buckets(sp, &joint, input_rows, Some(*k))
+                    } else {
+                        input_rows.min(sat_mul(groups, DEFAULT_DISTINCT_VALUES))
+                    };
+                    local[UNIT_STATE_ENTRY] = sat_add(local[UNIT_STATE_ENTRY], entries);
+                }
             }
             let group_rows = rows;
             let mut logical_rows = rows;
-            let mut local = [0; ESTIMATOR_UNIT_COUNT];
             local[UNIT_OPERATOR_EVAL] = sat_mul(sum_expr_nodes(&sp.group_exprs), input_rows);
             for agg in &sp.agg_specs {
+                for e in [agg.operand.as_ref(), agg.filter.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    local[UNIT_VALUE_BLOCK] = sat_add(
+                        local[UNIT_VALUE_BLOCK],
+                        self.estimate_traversal(sp, e, input_rows),
+                    );
+                }
                 let mut nodes = sat_add(
                     estimator_operator_nodes(agg.operand.as_ref()),
                     estimator_operator_nodes(agg.filter.as_ref()),
@@ -1465,7 +1717,13 @@ impl Engine {
                     sat_mul(sum_expr_nodes(&agg.direct), rows),
                 );
             }
-            local[UNIT_AGGREGATE_ACCUMULATE] = sat_mul(input_rows, sp.agg_specs.len() as i64);
+            let visits = if matches!(sp.phys.rel_bounds.as_slice(), [Some(ScanBound::Index(b))] if b.count_only)
+            {
+                sat_add(input_rows, 31) / 32
+            } else {
+                input_rows
+            };
+            local[UNIT_AGGREGATE_ACCUMULATE] = sat_mul(visits, sp.agg_specs.len() as i64);
             if let Some(having) = &sp.having {
                 local[UNIT_OPERATOR_EVAL] = sat_add(
                     local[UNIT_OPERATOR_EVAL],
@@ -1545,31 +1803,31 @@ impl Engine {
         let mut distinct_input_rows = None;
         if sp.distinct {
             distinct_input_rows = Some(plan.root.rows);
-            let rows = if sp
+            let mut local = [0; ESTIMATOR_UNIT_COUNT];
+            let globals: Vec<usize> = sp
                 .projections
                 .iter()
-                .all(|projection| matches!(projection, RExpr::Column(_)))
+                .filter_map(|p| match p {
+                    RExpr::Column(k) => Some(*k),
+                    _ => None,
+                })
+                .collect();
+            let rows = if !sp.is_agg && !globals.is_empty() && globals.len() == sp.projections.len()
             {
-                let globals: Vec<usize> = sp
-                    .projections
-                    .iter()
-                    .filter_map(|projection| match projection {
-                        RExpr::Column(global) => Some(*global),
-                        _ => None,
-                    })
-                    .collect();
-                self.estimate_simple_distinct_rows(sp, globals.iter(), plan.root.rows)
-                    .unwrap_or_else(|| {
-                        plan.root
-                            .rows
-                            .min(estimate_pow(DEFAULT_DISTINCT_VALUES, sp.projections.len()))
-                    })
+                for &k in &globals {
+                    local[UNIT_HASH_KEY] = sat_add(
+                        local[UNIT_HASH_KEY],
+                        self.estimate_payload(sp, k, plan.root.rows, UNIT_HASH_KEY),
+                    );
+                }
+                self.estimate_buckets(sp, &globals, plan.root.rows, None)
             } else {
                 plan.root
                     .rows
                     .min(estimate_pow(DEFAULT_DISTINCT_VALUES, sp.projections.len()))
             };
-            plan = EstimatedPlan::wrap(plan, rows, rows, [0; ESTIMATOR_UNIT_COUNT]);
+            local[UNIT_STATE_ENTRY] = rows;
+            plan = EstimatedPlan::wrap(plan, rows, rows, local);
         }
 
         let order_elided = sp.phys.pk_ordered
@@ -1578,6 +1836,17 @@ impl Engine {
             || sp.phys.join_pk_ordered;
         if !sp.order.is_empty() && !order_elided {
             let mut local = [0; ESTIMATOR_UNIT_COUNT];
+            local[UNIT_ORDER_WORK] = sat_mul(order_units(sp), plan.root.rows);
+            if !sp.is_agg {
+                for k in &sp.order {
+                    if k.collation.is_none() {
+                        local[UNIT_SORT_KEY] = sat_add(
+                            local[UNIT_SORT_KEY],
+                            self.estimate_payload(sp, k.col, plan.root.rows, UNIT_SORT_KEY),
+                        );
+                    }
+                }
+            }
             local[UNIT_OPERATOR_EVAL] = sat_mul(sum_expr_nodes(&sp.order_exprs), plan.root.rows);
             let rows = plan.root.rows;
             let logical_rows = plan.root.logical_rows;
@@ -1602,6 +1871,14 @@ impl Engine {
             UNIT_OPERATOR_EVAL,
             sat_mul(sum_expr_nodes(&sp.projections), projection_rows),
         );
+        if !sp.is_agg {
+            for p in &sp.projections {
+                plan.add_root_unit(
+                    UNIT_VALUE_BLOCK,
+                    self.estimate_traversal(sp, p, projection_rows),
+                );
+            }
+        }
         self.add_expression_list_subqueries(&mut plan.root, &sp.projections, projection_rows, ctx);
         plan.add_root_unit(UNIT_ROW_PRODUCED, plan.root.rows);
         plan.nodes[0] = plan.root.clone();
@@ -1662,10 +1939,11 @@ impl Engine {
         out
     }
 
-    fn estimate_with_plan(
+    pub(super) fn estimate_with_plan(
         &self,
         plan: &WithPlan,
         inherited: Option<&EstimateCteCtx>,
+        native: bool,
     ) -> EstimatedPlan {
         let mut ctx = match inherited {
             Some(inherited) => {
@@ -1693,6 +1971,11 @@ impl Engine {
         let mut binding_contribution = PlanEstimate::empty(0);
         for (index, binding) in plan.bindings.iter().enumerate() {
             let body = match &binding.source {
+                // An expanded native definition can be metadata only. Its
+                // physical producer is estimated at the reference.
+                CteSource::Query(_) if native && binding.expanded.get() => {
+                    EstimatedPlan::leaf(PlanEstimate::empty(0))
+                }
                 CteSource::Query(query) => self.estimate_query_plan(query, Some(&ctx)),
                 CteSource::Dml(_) => EstimatedPlan::leaf(PlanEstimate::empty(0)),
             };
@@ -1728,7 +2011,7 @@ impl Engine {
             QueryPlan::Select(select) => self.estimate_select_plan(select, ctx),
             QueryPlan::SetOp(set_op) => self.estimate_set_op_plan(set_op, ctx),
             QueryPlan::Values(values) => self.estimate_values_plan(values, ctx),
-            QueryPlan::With(with) => self.estimate_with_plan(with, ctx),
+            QueryPlan::With(with) => self.estimate_with_plan(with, ctx, false),
         }
     }
 
@@ -1826,8 +2109,10 @@ impl Engine {
             root = root.add(&full.root);
             root.rows = sat_add(source_rows, full.root.rows);
             root.logical_rows = root.rows;
+            root.add_unit(UNIT_ROW_WRITE, root.rows);
             return Ok(EstimatedPlan::parent(root, &[&matching, &full]));
         }
+        root.add_unit(UNIT_ROW_WRITE, root.rows);
         Ok(EstimatedPlan::parent(root, &[&matching]))
     }
 
@@ -1946,7 +2231,9 @@ impl Engine {
                         EstimatedPlan::leaf(PlanEstimate::empty(rows.len() as i64))
                     }
                 };
-                EstimatedPlan::parent(source.root.clone(), &[&source])
+                let mut root = source.root.clone();
+                root.add_unit(UNIT_ROW_WRITE, root.rows);
+                EstimatedPlan::parent(root, &[&source])
             }
             Statement::Update(update) => {
                 let mut update = update.clone();
@@ -1965,7 +2252,9 @@ impl Engine {
                     self.explain_update_target(table, update, &visible, vw.as_ref())?;
                 let scan =
                     self.estimate_mutation_scan(table, update.db.as_deref(), filter.as_ref(), ctx);
-                EstimatedPlan::parent(scan.root.clone(), &[&scan])
+                let mut root = scan.root.clone();
+                root.add_unit(UNIT_ROW_WRITE, root.rows);
+                EstimatedPlan::parent(root, &[&scan])
             }
             Statement::Delete(delete) => {
                 let mut delete = delete.clone();
@@ -1984,7 +2273,9 @@ impl Engine {
                     self.explain_delete_target(table, delete, &visible, vw.as_ref())?;
                 let scan =
                     self.estimate_mutation_scan(table, delete.db.as_deref(), filter.as_ref(), ctx);
-                EstimatedPlan::parent(scan.root.clone(), &[&scan])
+                let mut root = scan.root.clone();
+                root.add_unit(UNIT_ROW_WRITE, root.rows);
+                EstimatedPlan::parent(root, &[&scan])
             }
             Statement::Merge(merge) => self.estimate_merge(merge, &visible, ctx)?,
             _ => self.estimate_query_plan(&self.plan_explain_inner(inner)?, None),

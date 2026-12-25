@@ -163,6 +163,26 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 > and a rewrite that drops `operator_eval` charges (folding, CSE) needs an explicit cost decision.
 > Every optimization adds a NoREC relation (§7).
 
+- [x] Native [cursor statistics](spec/design/api.md#native-execution-statistics) and optional
+  plan capture alongside ordinary execution on all three cores. Native plans and
+  [EXPLAIN ANALYZE](spec/design/explain.md) share inclusive operator charges.
+- [x] Collect native operator profiles alongside separate cost-limited timings
+  in the [cost benchmarks](spec/design/benchmarks.md#cost-calibration).
+- [x] First calibration of the [shared work model](spec/design/cost.md#one-model-of-logical-work)
+  against [cost profiles](spec/design/benchmarks.md#cost-calibration). Include logical
+  writes, value traversal, ordering, keyed state, materialization and bulk index
+  counts. Check scan, lookup and ordered-limit crossover points with limits enabled.
+- [x] Estimate [group cardinality and payload work](spec/design/estimator.md#111-payload-and-array-estimates)
+  from primary keys, grouping sets, analyzed widths, distinct counts and array terms.
+- [ ] Eliminate redundant `COUNT(DISTINCT column)` when uniqueness holds at
+  the aggregate input. Preserve NULL handling and test joins that repeat a key.
+- [x] Use GIN term statistics for custom plans with cast parameters in array
+  constructors when the value is known safely. Compare common and rare tags
+  with equivalent literals and preserve cast errors.
+- [x] Reuse prepared custom plans across integer bindings with proven equivalent
+  [frequency observations](spec/design/estimator.md#61-parameter-sensitive-plans).
+- [ ] Check repeated dimension joins, covering reads and top-K replacements against
+  paired controls. Recheck crossover points on Go and Rust before changing prices.
 - [x] **Runtime query-compilation investigation.** → [investigation](spec/design/query-compilation-investigation.md), [experiment contract](spec/design/execution-specialization-experiments.md), [Go results](bench/go-specialization/README.md)
   - [ ] **Rust cached typed programs** — [proposal](spec/design/rust-expression-specialization.md).
   - [ ] **TS CSP-compatible specialization** — [proposal](spec/design/ts-expression-specialization.md).
@@ -265,7 +285,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **Bounded cost checks with limits enabled.** Stop grouped joins and columnar scans
   directly at exhaustion across all three cores. → [cost.md §6](spec/design/cost.md)
 - [x] **Per-row key metering.** → [cost.md §3](spec/design/cost.md)
-  - [ ] _follow-on:_ price the key units in the estimator from analyzed widths ([estimator.md §2](spec/design/estimator.md)).
+  - [x] Price direct SELECT grouping and sorting keys from [analyzed widths](spec/design/estimator.md#111-payload-and-array-estimates).
 - [x] **Leaf faults under a bounded cache.** → [pager.md §2–3](spec/design/pager.md)
 - [x] **Point-lookup, cold-read and INSERT performance.** → [benchmarks.md](spec/design/benchmarks.md), [pager.md](spec/design/pager.md)
   - [x] Share unchanged interior separators and batch adjacent DELETEs across all cores.
@@ -457,7 +477,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     Rust `uuid_range_scan` and `json_float_render`, Go `decimal_group_by`, `decimal_order_by_limit`,
     `bytea_functions`, `uuid_pk_lookup` and `bool_point_lookup`, and `cold_open_pk*` across cores
     ([benchmarks.md](spec/design/benchmarks.md)).
-  - [ ] Decide how each core will implement SIMD column kernels (§14 item 4). Go uses
+  - [ ] Decide how each core will implement SIMD column kernels (§14 item 4). Rust uses
+    AVX2 on supported x86-64 processors for comparisons and NULL masks over
+    decoded 16- and 32-bit integer batches, with a portable fallback. Its
+    grouped scans decode compressed integer keys and operands through 64 bits,
+    including patched exceptions and a shared exact total. Go uses
     standard library SIMD by default for filtered and unfiltered integer
     MIN/MAX and COUNT/SUM over plain and base-plus-offset regions, including NULLs
     and a filter on a different integer column. Compressed filters produce selection

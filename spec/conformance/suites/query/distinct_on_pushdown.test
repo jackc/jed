@@ -28,17 +28,17 @@ EXPLAIN SELECT * FROM (SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY
 Subquery s
 -
 1
-5
+13
 1
 Distinct
 on=1
 1
-4
+12
 2
 Sort
 keys=2
 1
-3
+11
 3
 Filter
 conjuncts=1
@@ -50,7 +50,7 @@ PK bound: cust = 2; touched=3
 1
 2
 
-# cost: 7
+# cost: 23
 query III nosort
 SELECT * FROM (SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY cust, id DESC) s WHERE cust = 2
 ----
@@ -59,7 +59,7 @@ SELECT * FROM (SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY cust, i
 3
 
 # A range over the ON key.
-# cost: 13
+# cost: 45
 query III nosort
 SELECT * FROM (SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY cust, id DESC) s WHERE cust >= 4
 ----
@@ -71,7 +71,7 @@ SELECT * FROM (SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY cust, i
 8
 
 # Through an alias of the ON key.
-# cost: 9
+# cost: 33
 query III nosort
 SELECT * FROM (SELECT DISTINCT ON (cust) cust AS c, id, total FROM o ORDER BY cust, id DESC) s WHERE c = 1
 ----
@@ -87,22 +87,22 @@ EXPLAIN SELECT * FROM (SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY
 Filter
 conjuncts=1
 2
-19
+51
 1
 Subquery s
 -
 4
-13
+45
 2
 Distinct
 on=1
 4
-13
+45
 3
 Sort
 keys=2
 4
-9
+41
 4
 Filter
 conjuncts=1
@@ -114,7 +114,7 @@ PK bound: cust <= 3; touched=3
 4
 5
 
-# cost: 21
+# cost: 85
 query III nosort
 SELECT * FROM (SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY cust, id DESC) s WHERE cust <= 3 AND total > 5 ORDER BY cust
 ----
@@ -126,7 +126,7 @@ SELECT * FROM (SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY cust, i
 9
 
 # The same through an inlined CTE.
-# cost: 7
+# cost: 23
 query III nosort
 WITH s AS (SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY cust, id DESC) SELECT * FROM s WHERE cust = 5
 ----
@@ -152,22 +152,22 @@ EXPLAIN SELECT * FROM (SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY
 Filter
 conjuncts=1
 4
-35
+115
 1
 Subquery s
 -
 10
-21
+101
 2
 Distinct
 on=1
 10
-21
+101
 3
 Sort
 keys=2
 10
-11
+91
 4
 Scan o
 Full scan; touched=3
@@ -209,22 +209,22 @@ EXPLAIN SELECT * FROM (SELECT DISTINCT ON (cust % 2) cust % 2 AS par, cust, id F
 Filter
 conjuncts=1
 1
-52
+132
 1
 Subquery s
 -
 10
-41
+121
 2
 Distinct
 on=1
 10
-41
+121
 3
 Sort
 keys=2
 10
-21
+101
 4
 Scan o
 Full scan; touched=2
@@ -257,7 +257,7 @@ SELECT * FROM (SELECT DISTINCT ON (cust, id) cust, id, total FROM o ORDER BY cus
 10
 
 # A grouped body: the ON key is a grouping column.
-# cost: 15
+# cost: 75
 query II nosort
 SELECT * FROM (SELECT DISTINCT ON (cust) cust, sum(total) AS s FROM o GROUP BY cust, id ORDER BY cust, sum(total) DESC) d WHERE cust = 1
 ----
@@ -267,7 +267,7 @@ SELECT * FROM (SELECT DISTINCT ON (cust) cust, sum(total) AS s FROM o GROUP BY c
 statement ok
 CREATE VIEW latest AS SELECT DISTINCT ON (cust) cust, id, total FROM o ORDER BY cust, id DESC
 
-# cost: 5
+# cost: 13
 query III nosort
 SELECT * FROM latest WHERE cust = 3
 ----
@@ -283,12 +283,12 @@ EXPLAIN SELECT * FROM ((SELECT DISTINCT ON (cust) cust, id FROM o ORDER BY cust,
 Subquery u
 -
 2
-10
+18
 1
 Union
 all
 2
-8
+16
 2
 Distinct
 on=1
@@ -308,12 +308,12 @@ PK bound: cust = 4; touched=2; ordered: pk ordered
 Distinct
 on=1
 1
-4
+12
 3
 Sort
 keys=2
 1
-3
+11
 4
 Filter
 conjuncts=1

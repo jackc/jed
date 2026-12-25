@@ -36,7 +36,7 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.w)
 Merge t
 when=2
 2
-10
+42
 1
 Nested Loop
 left; on:conjuncts=1
@@ -79,7 +79,7 @@ WHEN MATCHED THEN DELETE
 Merge t
 when=1
 2
-76
+108
 1
 Nested Loop
 left; on:conjuncts=1
@@ -109,7 +109,7 @@ WHEN MATCHED THEN DELETE
 Merge t
 when=1
 2
-325
+357
 1
 Nested Loop
 left; on:conjuncts=1
@@ -135,16 +135,16 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.w)
 ----
 0
 Analyze
-cost=115 rows=3
+cost=163 rows=3
 55
-64
-115
+944
+163
 1
 Merge t
 when=3
 55
-64
-115
+944
+163
 2
 Nested Loop
 left; on:conjuncts=1
@@ -217,7 +217,7 @@ WHEN NOT MATCHED THEN INSERT VALUES (a.k + 1, o.v)
 Merge t
 when=1
 2
-331
+363
 1
 Nested Loop
 left; on:conjuncts=1
@@ -257,17 +257,17 @@ SELECT id FROM m
 WITH
 ctes=1
 1
-7
+25
 1
 CTE m
 materialized
 1
-5
+21
 2
 Merge t
 when=1
 1
-5
+21
 3
 Nested Loop
 left; on:conjuncts=1
@@ -292,7 +292,7 @@ PK bound: id = outer; touched=1
 CTE Scan m
 -
 1
-2
+4
 
 # Into a view: the base-table statement, whose join condition leads with the view's WHERE, and
 # whose not-matched-by-source scan filters by it.
@@ -314,7 +314,7 @@ WHEN NOT MATCHED BY SOURCE THEN DELETE
 Merge t
 when=2
 4
-113
+177
 1
 Nested Loop
 left; on:conjuncts=2
@@ -368,7 +368,7 @@ WHEN MATCHED THEN UPDATE SET n = hs.d
 Merge hb
 when=1
 60
-421
+1381
 1
 Nested Loop
 left; on:conjuncts=2
@@ -393,13 +393,13 @@ WHEN MATCHED THEN UPDATE SET n = hs.d
 Analyze
 cost=36181 rows=0
 60
-60181
+61141
 36181
 1
 Merge hb
 when=1
 60
-60181
+61141
 36181
 2
 Nested Loop
@@ -428,13 +428,13 @@ WHEN MATCHED AND hb.id > 1000 THEN UPDATE SET n = hs.d
 Analyze
 cost=6162 rows=0
 60
-2022
+2982
 6162
 1
 Merge hb
 when=1
 60
-2022
+2982
 6162
 2
 Hash Join
@@ -466,28 +466,28 @@ SELECT id FROM m
 ----
 0
 Analyze
-cost=10 rows=1
+cost=28 rows=1
 1
-9
-10
+27
+28
 1
 WITH
 ctes=1
 1
-9
-10
+27
+28
 2
 CTE m
 materialized
 1
-7
-8
+23
+24
 3
 Merge t
 when=1
 1
-7
-8
+23
+24
 4
 Nested Loop
 left; on:conjuncts=2
@@ -516,5 +516,5 @@ PK bound: id = outer; touched=2
 CTE Scan m
 -
 1
-2
-2
+4
+4

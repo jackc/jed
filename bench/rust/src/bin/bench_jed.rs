@@ -9,8 +9,13 @@ use jed::{
 };
 
 use jed_bench::{
-    Arg, BoxResult, Checksum, ConcurrentOutcome, Config, Engine, main_with, read_sidecar,
+    Arg, BoxResult, Checksum, ConcurrentOutcome, Config, CostNode, Engine, main_with, read_sidecar,
 };
+
+fn instrumentation() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| std::env::var("JED_BENCH_INSTRUMENTATION").unwrap_or_default())
+}
 
 fn session_options() -> SessionOptions {
     static LIMITS: std::sync::OnceLock<[i64; 3]> = std::sync::OnceLock::new();
@@ -28,6 +33,7 @@ fn session_options() -> SessionOptions {
         })
     });
     SessionOptions {
+        capture_plan: instrumentation() == "plan",
         max_cost,
         lifetime_max_cost,
         max_query_memory_bytes,
@@ -327,20 +333,20 @@ impl Engine for JedEngine {
     ) -> BoxResult<usize> {
         let params = bind_args(args);
         let stmt = &self.stmts[slot];
-        let rows = self
+        let mut rows = self
             .sess
             .query_prepared(stmt, &params)
             .map_err(|e| e.to_string())?;
         let mut n = 0;
         match sum {
             None => {
-                for row in rows {
+                for row in rows.by_ref() {
                     row.map_err(|e| e.to_string())?;
                     n += 1;
                 }
             }
             Some(sum) => {
-                for row in rows {
+                for row in rows.by_ref() {
                     let row = row.map_err(|e| e.to_string())?;
                     n += 1;
                     for v in row {
@@ -358,6 +364,17 @@ impl Engine for JedEngine {
                     }
                     sum.end_row();
                 }
+            }
+        }
+        if !instrumentation().is_empty() {
+            let stats = std::hint::black_box(rows.stats());
+            if !stats.complete
+                || stats.actual_rows != n as i64
+                || stats.actual_cost != rows.cost()
+                || (instrumentation() == "plan"
+                    && stats.plan.first().map(|op| op.actual_cost) != Some(stats.actual_cost))
+            {
+                return Err(format!("invalid execution stats: {stats:?}").into());
             }
         }
         Ok(n)
@@ -384,6 +401,74 @@ impl Engine for JedEngine {
             Some(Value::Int(n)) => Ok(n),
             other => Err(format!("invalid observer result {other:?}").into()),
         }
+    }
+
+    fn cost_probe(&mut self, slot: usize, sql: &str, args: &[Arg]) -> BoxResult<Vec<CostNode>> {
+        let mut rows = self
+            .sess
+            .query_prepared(&self.stmts[slot], &bind_args(args))
+            .map_err(|e| e.to_string())?;
+        let mut nodes = Vec::new();
+        let dml = sql.starts_with("EXPLAIN ANALYZE ");
+        for row in rows.by_ref() {
+            let row = row.map_err(|e| e.to_string())?;
+            if !dml {
+                continue;
+            }
+            match row.as_slice() {
+                [
+                    Value::Int(depth),
+                    Value::Text(node),
+                    Value::Text(detail),
+                    Value::Int(n),
+                    Value::Int(est),
+                    Value::Int(actual),
+                ] => {
+                    if *depth > 0 {
+                        nodes.push(CostNode(
+                            depth - 1,
+                            *n,
+                            *est,
+                            *actual,
+                            node.clone(),
+                            detail.clone(),
+                        ));
+                    }
+                }
+                _ => return Err("unexpected EXPLAIN ANALYZE row".into()),
+            }
+        }
+        if dml {
+            return Ok(nodes);
+        }
+        let stats = rows.stats();
+        if sql.starts_with("ALTER ") {
+            return Ok(vec![CostNode(
+                0,
+                -1,
+                -1,
+                stats.actual_cost,
+                "Alter".into(),
+                String::new(),
+            )]);
+        }
+        if !stats.complete || stats.plan.first().map(|p| p.actual_cost) != Some(stats.actual_cost) {
+            return Err(format!("missing or inconsistent native profile for {sql}").into());
+        }
+        Ok(stats
+            .plan
+            .iter()
+            .map(|p| {
+                CostNode(
+                    p.depth,
+                    p.estimated_rows,
+                    p.estimated_cost,
+                    p.actual_cost,
+                    p.node.clone(),
+                    p.detail.clone(),
+                )
+            })
+            .collect())
     }
 
     fn query_int(&mut self, sql: &str) -> BoxResult<i64> {

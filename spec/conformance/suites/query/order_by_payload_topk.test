@@ -8,7 +8,7 @@ statement ok
 INSERT INTO trips VALUES (1,5,'one'),(2,5,'two'),(3,6,'three'),(4,4,repeat('z',20000)),(5,NULL,'five'),(6,5,NULL)
 
 # One leaf, six row reads, three decompression slabs for the loser and three outputs.
-# cost: 13
+# cost: 25
 query IT nosort
 SELECT id, note FROM trips ORDER BY score DESC NULLS LAST, id DESC LIMIT 3 OFFSET 1
 ----

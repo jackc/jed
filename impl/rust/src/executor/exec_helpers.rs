@@ -247,6 +247,12 @@ pub(crate) fn expanded_input(plan: &QueryPlan) -> Option<&SelectPlan> {
     Some(producer)
 }
 
+pub(crate) struct MemoPlan {
+    pub(crate) key: String,
+    pub(crate) plan: std::rc::Rc<SelectPlan>,
+    pub(crate) reuse: Option<plan_params::PlanReuse>,
+}
+
 /// A prepared statement's memoized scan plan (spec/design/api.md §2.4): the resolved [`SelectPlan`]
 /// (shared `Rc`, so a cache hit rebuilds the cursor around the SAME plan allocation and re-plans
 /// nothing) plus the finalized `$N` param types, stamped with the shared-core identity and each base
@@ -257,6 +263,7 @@ pub(crate) fn expanded_input(plan: &QueryPlan) -> Option<&SelectPlan> {
 /// is `!Send` (it holds a regex `Cell`), so a `PreparedStatement` carrying one is `!Send` too — a
 /// non-regression, the whole query/cursor path is already thread-affine.
 pub(crate) struct CachedPlan {
+    pub(crate) captured: Option<std::rc::Rc<[crate::PlanNode]>>,
     // Fields are private to the executor: api.rs / shared.rs only name the type (to hold the
     // `RefCell<Option<CachedPlan>>` cache and thread it), never touch the fields — which keeps the
     // more-private `SelectPlan` out of a pub(crate) field.
@@ -271,13 +278,13 @@ pub(crate) struct CachedPlan {
     pub(crate) param_labels: Vec<String>,
     pub(crate) metadata: ResultMetadata,
     /// The probe plan read a parameter's value (estimator.md §6.1): `plan` is then not reused —
-    /// each execution takes its custom plan, from `memo` when this exact binding was planned.
+    /// each execution takes its custom plan, from `memo` on an exact or proven equivalent binding.
     pub(crate) sensitive: bool,
     /// The probe plan assumed a parameter non-NULL: a binding with a NULL takes its custom plan.
     pub(crate) null_read: bool,
-    /// Custom plans by exact binding ([`plan_params::memo_key`]), oldest first, at most
+    /// Custom plans with optional frequency proofs ([`plan_params::memo_key`]), oldest first, at most
     /// [`plan_params::MEMO_CAPACITY`].
-    pub(crate) memo: std::cell::RefCell<Vec<(String, std::rc::Rc<SelectPlan>)>>,
+    pub(crate) memo: std::cell::RefCell<Vec<MemoPlan>>,
 }
 
 #[derive(Clone)]
@@ -351,6 +358,8 @@ impl StreamingFeed {
 }
 
 pub(crate) struct StreamingScan {
+    pub(crate) scan_cost: i64,
+    pub(crate) filter_cost: i64,
     pub(crate) engine: Engine,
     /// The resolved plan, shared (`Rc`) so a prepared statement's plan cache and this cursor hold the
     /// same allocation — a cache hit rebinds params + rebuilds the cursor but re-plans nothing
@@ -379,6 +388,22 @@ pub(crate) struct StreamingScan {
 }
 
 impl crate::cursor::RowStream for StreamingScan {
+    fn finish_plan(&mut self, plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>) {
+        let Some(plan) = plan else { return };
+        let nodes = std::rc::Rc::make_mut(plan);
+        let last = nodes.len().saturating_sub(1);
+        for (i, op) in nodes.iter_mut().enumerate() {
+            op.actual_cost = if i == 0 {
+                self.meter.accrued
+            } else if op.node == "Distinct" && self.distinct {
+                self.meter.accrued - self.produced * COSTS.row_produced
+            } else if i == last {
+                self.scan_cost
+            } else {
+                self.scan_cost + self.filter_cost
+            };
+        }
+    }
     fn next_row(&mut self) -> Result<Option<Vec<Value>>> {
         if self.done {
             return Ok(None);
@@ -444,6 +469,8 @@ impl crate::cursor::RowStream for StreamingScan {
                     (&pulled, None)
                 }
             };
+            self.scan_cost += COSTS.storage_row_read;
+            let before = self.meter.accrued;
             let filter_env = EvalEnv {
                 host_batch: ahead.and_then(|(ra, _)| ra.filter.as_ref()),
                 ..env
@@ -463,6 +490,7 @@ impl crate::cursor::RowStream for StreamingScan {
                 }
                 None => true,
             };
+            self.filter_cost += self.meter.accrued - before;
             if !keep {
                 continue;
             }
@@ -631,6 +659,14 @@ pub(crate) enum BufState {
 }
 
 impl crate::cursor::RowStream for BufferedScan {
+    fn finish_plan(&mut self, plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>) {
+        if let Some(mut p) = self.engine.explain_actual.take() {
+            if let BufState::Pipeline(pipe) = &self.state {
+                pipe.record(&self.plan, &mut p);
+            }
+            p.finish(plan, self.meter.accrued);
+        }
+    }
     fn next_row(&mut self) -> Result<Option<Vec<Value>>> {
         // Run the blocking part on the FIRST pull (streaming.md §4 — `Buffered` runs the blocking part
         // then yields its buffer lazily). A mid-blocking cost abort / cancellation / trap surfaces HERE
@@ -1060,6 +1096,7 @@ pub(crate) enum DeferredQuery {
 /// rather than wrapped in an eager `Outcome`. Under full drain the rows + total cost are byte-identical
 /// to the eager path (it drives the SAME `run_*`, §6).
 pub(crate) struct DeferredResult {
+    pub(crate) captured: Option<std::rc::Rc<[crate::PlanNode]>>,
     pub(crate) engine: Engine,
     /// The query to run, taken on the first pull (`None` afterwards).
     pub(crate) query: Option<DeferredQuery>,
@@ -1080,6 +1117,16 @@ pub(crate) enum DeferredState {
 }
 
 impl crate::cursor::RowStream for DeferredResult {
+    fn finish_plan(&mut self, plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>) {
+        if let Some(p) = self.engine.explain_actual.take() {
+            *plan = self.captured.take();
+            p.finish(plan, self.cost);
+        }
+    }
+    fn deferred_plan(&self) -> &[crate::PlanNode] {
+        self.captured.as_deref().unwrap_or_default()
+    }
+
     fn next_row(&mut self) -> Result<Option<Vec<Value>>> {
         // Run the whole set op / WITH on the FIRST pull (streaming.md §7), reusing the eager
         // `run_set_op` / `run_with` verbatim so the rows + cost match `execute()` exactly. A mid-run
@@ -1087,12 +1134,25 @@ impl crate::cursor::RowStream for DeferredResult {
         // `query()` (streaming.md §6). `query.take()` releases its borrow before the `&self.engine`
         // run, so the later `self.cost`/`self.state` writes do not alias.
         if let Some(query) = self.query.take() {
+            let capture = self
+                .engine
+                .session
+                .capture_plan
+                .then_some(&mut self.captured);
             let r = match query {
-                DeferredQuery::SetOp(so) => self.engine.run_set_op(so, &self.params)?,
+                DeferredQuery::SetOp(so) => self.engine.run_query_expr(
+                    QueryExpr::SetOp(Box::new(so)),
+                    &self.params,
+                    capture,
+                )?,
                 DeferredQuery::With(wq, fill) => {
-                    self.engine.run_with_deferred(wq, &self.params, fill)?
+                    self.engine
+                        .run_with_deferred(wq, &self.params, fill, capture)?
                 }
                 DeferredQuery::CachedWith(hit) => {
+                    if let Some(dest) = capture {
+                        *dest = self.engine.capture_with(&hit.plan);
+                    }
                     self.engine
                         .exec_with_plan(&hit.plan, &[], &[], CteCtx::empty())?
                 }

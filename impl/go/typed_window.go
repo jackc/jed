@@ -63,7 +63,7 @@ func (r *typedReader) windowPartitions(keys []int, charge *stateCharge, m *costM
 				part := 0
 				if index != nil {
 					payload := tuple.encodeBatch(i)
-					if err := m.chargeKey(costs.HashKey * payload); err != nil {
+					if err := m.chargeKey(costs.HashKey * tuple.hashUnits); err != nil {
 						return nil, err
 					}
 					var ok bool
@@ -157,12 +157,16 @@ func (r *typedReader) rowNumber(m *costMeter) (emitter, error) {
 			}
 		}
 	}
+	if selectActualRootNode(r.plan) != "Window" {
+		r.env.exec.explainActual.recordParent("Window", m.Accrued)
+	}
 	r.retained += growth
 	charge.releaseAll()
 	if len(r.plan.order) == 0 {
 		return r.project(), nil
 	}
 	if len(spec.partition) == 0 && slices.Equal(spec.order, r.plan.order) {
+		chargeOrderInput(m, r.plan, int64(r.count))
 		paths.reusedWindowOrder++
 		if keyCost > 0 && m.pendingTrips(keyCost) {
 			if _, err := r.chargeWindowOrder(spec.order, m); err != nil {
@@ -170,6 +174,9 @@ func (r *typedReader) rowNumber(m *costMeter) (emitter, error) {
 			}
 		} else {
 			m.Charge(keyCost)
+		}
+		if selectActualRootNode(r.plan) != "Sort" {
+			r.env.exec.explainActual.recordParent("Sort", m.Accrued)
 		}
 		return r.positionWindow(parts[0]), nil
 	}

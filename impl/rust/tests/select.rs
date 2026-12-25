@@ -101,7 +101,7 @@ fn limit_offset_window_reduces_produced_cost() {
         .query_outcome("SELECT id FROM t ORDER BY v LIMIT 2", &[])
         .unwrap()
         .cost();
-    assert_eq!(cost, 8);
+    assert_eq!(cost, 18);
 }
 
 #[test]

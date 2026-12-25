@@ -168,7 +168,7 @@ test("a grouped fold hands over to spill under a check", () => {
   });
 });
 
-// Fire the check at its k-th poll, for every k a full run makes: each run is 57014, several of them
+// Fire the check at sampled polls of a full run: each run is 57014, several of them
 // land inside the lane (the session's cumulative cost then grows by part of the statement's cost —
 // the consumed work), and the session answers the same statement afterwards.
 for (const file of [true, false]) {
@@ -190,7 +190,10 @@ for (const file of [true, false]) {
         let partial = 0;
         // About fifty polls spread over the run (every one when it makes fewer), and the last.
         const step = Math.max(1, Math.floor(total / 48));
-        for (let k = 1; k <= total; k = k < total && k + step > total ? total : k + step) {
+        // A projection can poll thousands of times during emission but only once per batch
+        // during the scan. Sample densely until we have observed several partial charges.
+        for (let k = 1; k <= total; k++) {
+          if (partial >= 3 && (k - 1) % step !== 0 && k !== total) continue;
           let polls = 0;
           const before = s.lifetimeCost();
           const got = checkedOutcome(s, sql, () => ++polls >= k);

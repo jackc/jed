@@ -98,12 +98,12 @@ test("INSERT meters compress attempts, adopted or rejected", () => {
   const db = smallPageDb();
   db.execute("CREATE TABLE t (id i32 PRIMARY KEY, body text)");
   // A fully-inline row attempts nothing: INSERT stays zero-cost.
-  assert.equal(cost(db, "INSERT INTO t VALUES (1, 'small')"), 0n);
+  assert.equal(cost(db, "INSERT INTO t VALUES (1, 'small')"), 16n);
   // An adopted compression (the "x" run) costs its ceil(600/240) = 3 attempt slabs ...
-  assert.equal(cost(db, `INSERT INTO t VALUES (2, '${"x".repeat(600)}')`), SLABS_600);
+  assert.equal(cost(db, `INSERT INTO t VALUES (2, '${"x".repeat(600)}')`), 16n + SLABS_600);
   // ... and a REJECTED attempt (incompressible filler → external-plain) costs the same
   // slabs — the encoder ran either way (cost.md §3).
-  assert.equal(cost(db, `INSERT INTO t VALUES (3, '${fillerText(600)}')`), SLABS_600);
+  assert.equal(cost(db, `INSERT INTO t VALUES (3, '${fillerText(600)}')`), 16n + SLABS_600);
 });
 
 test("UPDATE meters compress attempts per rewritten row", () => {
@@ -146,7 +146,7 @@ test("decimal payloads compress too", () => {
   db.execute("CREATE TABLE t (id i32 PRIMARY KEY, d numeric)");
   assert.equal(
     cost(db, `INSERT INTO t VALUES (1, ${digits})`),
-    2n,
+    18n,
     "the compress attempt is metered",
   );
   db.execute("CREATE TABLE control (id i32 PRIMARY KEY, d numeric)");

@@ -21,6 +21,23 @@ import {
 import { type EngineError, engineError } from "./errors.ts";
 import { deviceSteps, ioSteps, runSync, type Steps } from "./execution.ts";
 
+// A scan hint names leaves in visit order. Only a demand miss starts
+// a read. The raw buffer is local to this cursor and its snapshot.
+const SCAN_WINDOW_BYTES = 64 * 1024;
+export class ScanWindow {
+  pages: { page: number }[] = [];
+  first = 0;
+  data?: Uint8Array;
+
+  count(page: number, size: number): number {
+    const at = this.pages.findIndex((p) => p.page === page);
+    if (at < 0) return 1;
+    let n = 1;
+    while ((n + 1) * size <= SCAN_WINDOW_BYTES && this.pages[at + n]?.page === page + n) n++;
+    return n;
+  }
+}
+
 // PREALLOC_CHUNK_BYTES is the MAXIMUM file-growth step — ~1 MiB worth of pages. The file grows
 // geometrically (≈doubling its current size — reserve), so a small database's file stays proportional
 // to its data instead of jumping to a fixed 1 MiB; this caps a step so a large database never
@@ -319,11 +336,51 @@ export class Pager {
     return runSync(this.readBlockSteps(index));
   }
 
-  *readBlockSteps(index: number): Steps<Uint8Array> {
+  coalescesScans(): boolean {
+    return this.store.coalesceReads === true && this.pageSize * 2 <= SCAN_WINDOW_BYTES;
+  }
+
+  *readBlockSteps(index: number, window?: ScanWindow): Steps<Uint8Array> {
     const store = this.store;
     const offset = index * this.pageSize;
     const length = this.pageSize;
-    const stored = yield* ioSteps(
+    let stored: Uint8Array | undefined;
+    if (window && store.coalesceReads) {
+      const at = (index - window.first) * length;
+      if (window.data && at >= 0 && at + length <= window.data.length) {
+        stored = new Uint8Array(window.data.subarray(at, at + length));
+      } else {
+        const n = window.count(index, length);
+        if (n > 1) {
+          // Catch device failures inside the effect, so cancellation still
+          // propagates. Retry just the demanded page on a failed run.
+          window.data = undefined;
+          window.data = yield* ioSteps(
+            () => {
+              try {
+                return store.readAt(offset, n * length);
+              } catch {
+                return undefined;
+              }
+            },
+            store.readAtAsync === undefined
+              ? undefined
+              : async () => {
+                  try {
+                    return await store.readAtAsync!(offset, n * length);
+                  } catch {
+                    return undefined;
+                  }
+                },
+          );
+          window.first = index;
+          if (window.data?.length === n * length)
+            stored = new Uint8Array(window.data.subarray(0, length));
+          else window.data = undefined;
+        }
+      }
+    }
+    stored ??= yield* ioSteps(
       () => store.readAt(offset, length),
       store.readAtAsync === undefined ? undefined : () => store.readAtAsync!(offset, length),
     );

@@ -9,6 +9,7 @@ mod positions;
 pub(super) mod resident;
 pub(crate) use positions::window_positions;
 mod predicate;
+pub(super) mod selection;
 pub(crate) use owned::CteBuffer;
 const INTEGER_BATCH: usize = 256;
 
@@ -115,6 +116,21 @@ fn pipeline_child<'a>(parent: &'a SelectPlan, ctes: CteCtx) -> Option<&'a Select
     Some(body)
 }
 
+impl ActualCostProfile {
+    // A producer in a fused pipeline still has its own query frame.
+    fn block(&mut self, plan: &SelectPlan, scan: i64, filter: i64, total: i64) {
+        let root = select_actual_root_node(plan);
+        let leaf = select_actual_rel_node(&plan.rels[0]);
+        if root != leaf {
+            self.record(leaf, scan);
+        }
+        if plan.has_post_join_filter() && root != "Filter" {
+            self.record_parent("Filter".into(), scan + filter);
+        }
+        self.record_parent(root, total);
+    }
+}
+
 impl Pipeline {
     pub(crate) fn open(
         plan: &SelectPlan,
@@ -185,7 +201,7 @@ impl Pipeline {
                 let (pages, slabs) = store.overlap_scan_units(&bound, &body.rel_masks[0])?;
                 meter.charge_fetch_block(pages, slabs, store.point_fetches(&bound));
                 pipe.scan = Some(store.store_scan(bound, body.phys.pk_reverse));
-                if !plan.is_agg && env.exec.explain_actual.borrow().is_none() {
+                if !plan.is_agg {
                     pipe.window = chain::Window::bind(&inputs, plan, store.col_types());
                 }
             }
@@ -282,11 +298,15 @@ impl Pipeline {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<Option<Row>> {
-        if let (Some(window), Some(scan)) = (&mut self.window, &mut self.scan) {
-            match window.next(scan, meter)? {
-                chain::Pull::Emit(row) => return Ok(Some(row)),
-                chain::Pull::End => return Ok(None),
-                chain::Pull::Retry => {}
+        if let Some(mut window) = self.window.take() {
+            let pull = window.next(self, meter)?;
+            if let chain::Pull::Emit(row) = pull {
+                self.window = Some(window);
+                return Ok(Some(row));
+            }
+            if matches!(pull, chain::Pull::End) {
+                self.window = Some(window);
+                return Ok(None);
             }
             // Only the current position was declined. Continue with the
             // committed producer and consumer windows, including OFFSETs.
@@ -463,12 +483,30 @@ impl IntegerInput {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct IntegerPredicate {
     op: CmpOp,
     rhs: i64,
 }
 
 impl IntegerPredicate {
+    pub(super) fn bound_column(expr: &RExpr, params: &[Value]) -> Option<(usize, Self)> {
+        if let RExpr::Compare {
+            op,
+            lhs,
+            rhs,
+            kreg: None,
+            collation: None,
+        } = expr
+            && let RExpr::Column(c) = **lhs
+            && let RExpr::Param(i) = **rhs
+            && let Value::Int(rhs) = *params.get(i)?
+        {
+            return Some((c, Self { op: *op, rhs }));
+        }
+        Self::bind(expr)
+    }
+
     pub(super) fn bind(expr: &RExpr) -> Option<(usize, Self)> {
         let (RExpr::Column(c), test) = Self::comparison(expr)? else {
             return None;
@@ -491,6 +529,24 @@ impl IntegerPredicate {
             return None;
         };
         Some((lhs, Self { op: *op, rhs: *n }))
+    }
+
+    // In the sign-flipped i32 slot domain every comparison is one
+    // wrapping unsigned interval. None means the interval is empty.
+    pub(super) fn word_range(&self) -> Option<(u32, u32)> {
+        let Ok(x) = i32::try_from(self.rhs) else {
+            return self.passes(Some(0)).then_some((0, u32::MAX));
+        };
+        let k = (x as u32) ^ (1 << 31);
+        let top = u32::MAX;
+        Some(match self.op {
+            CmpOp::Eq => (k, 0),
+            CmpOp::Ne => (k.wrapping_add(1), top - 1),
+            CmpOp::Lt => (0, k.checked_sub(1)?),
+            CmpOp::Le => (0, k),
+            CmpOp::Gt => (k.checked_add(1)?, top - k - 1),
+            CmpOp::Ge => (k, top - k),
+        })
     }
 
     pub(super) fn passes(&self, x: Option<i64>) -> bool {

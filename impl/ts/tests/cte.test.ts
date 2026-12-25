@@ -2,7 +2,7 @@
 // <query>` (spec/design/cte.md, spec/design/recursive-cte.md). The row/name/error assertions and the
 // inline/materialize cost contract live in the shared conformance corpus
 // (spec/conformance/suites/cte/*.test). What remains here is what the corpus cannot express: the
-// MATERIALIZED / NOT MATERIALIZED hint cost split (13/23), and — for WITH RECURSIVE — the
+// MATERIALIZED / NOT MATERIALIZED hint cost split (43/23), and — for WITH RECURSIVE — the
 // cost-ceiling termination of a non-terminating recursion (54P01) and the inert materialization hint.
 
 import assert from "node:assert/strict";
@@ -25,14 +25,14 @@ function cost(db: Handle, sql: string): bigint {
 
 test("MATERIALIZED / NOT MATERIALIZED hints force the mode", () => {
   const db = t3();
-  // MATERIALIZED forces a single-reference CTE to buffer: body once (7) + 3 cte_scan_row + 3
-  // row_produced = 13 (vs the inlined 10).
+  // MATERIALIZED forces a single-reference CTE to buffer: body once (7) + 9 scan + 24 order + 3
+  // row_produced = 43.
   assert.strictEqual(
     cost(db, "WITH c AS MATERIALIZED (SELECT id FROM t) SELECT id FROM c ORDER BY id"),
-    13n,
+    43n,
   );
   // NOT MATERIALIZED forces a two-reference CTE to inline (each reference re-runs the body): two
-  // bodies (2x7) + 9 row_produced = 23 (vs the materialized 22).
+  // bodies (2x7) + 9 row_produced = 23 (vs the materialized 34).
   assert.strictEqual(
     cost(
       db,
@@ -58,7 +58,7 @@ test("WITH RECURSIVE unbounded recursion aborts at the cost ceiling", () => {
 });
 
 // A recursion whose total cost fits under the ceiling runs to completion (the ceiling bounds the
-// actual accrued cost); the 5-row counter accrues 29 (the corpus cost contract).
+// actual accrued cost); the 5-row counter accrues 49 (the corpus cost contract).
 test("WITH RECURSIVE under the ceiling succeeds", () => {
   const db = memDb().session();
   db.setMaxCost(1000n);
@@ -67,12 +67,12 @@ test("WITH RECURSIVE under the ceiling succeeds", () => {
       db,
       "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT n FROM c",
     ),
-    29n,
+    49n,
   );
 });
 
 // A recursive CTE is ALWAYS materialized — NOT MATERIALIZED is inert (recursive-cte.md §1), so a
-// single-reference recursive CTE still iterates to a fixpoint (3 rows, cost 17) rather than inlining.
+// single-reference recursive CTE still iterates to a fixpoint (3 rows, cost 53) rather than inlining.
 test("WITH RECURSIVE materialization hint is inert", () => {
   const db = memDb().session();
   for (const hint of ["", "MATERIALIZED ", "NOT MATERIALIZED "]) {
@@ -83,6 +83,6 @@ test("WITH RECURSIVE materialization hint is inert", () => {
     assert.equal(r.kind, "query", `hint ${JSON.stringify(hint)} kind`);
     if (r.kind !== "query") throw new Error("unreachable");
     assert.strictEqual(r.rows.length, 3, `hint ${JSON.stringify(hint)} rows`);
-    assert.strictEqual(r.cost, 17n, `hint ${JSON.stringify(hint)} cost`);
+    assert.strictEqual(r.cost, 53n, `hint ${JSON.stringify(hint)} cost`);
   }
 });

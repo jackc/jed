@@ -39,6 +39,8 @@ func (db *engine) unionSchema(s *setOpPlan, ctes *cteCtx) []colType {
 // Flatten only the transfer of admitted rows. Each leaf still finishes
 // on its own meter, in the order execSetOpPlan would run it.
 func (db *engine) appendQuery(q *queryPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx) (int64, error) {
+	db.explainActual.beginFrame()
+	defer db.explainActual.endFrame()
 	s := q.setop
 	if s == nil {
 		return db.appendSelect(q.sel, dest, outer, params, ctes)
@@ -67,6 +69,7 @@ func (db *engine) appendUnionArms(s *setOpPlan, dest *typedRelation, outer []sto
 	if err != nil {
 		return 0, err
 	}
+	db.explainActual.recordParent(setOpNodeName(s.op), left+right)
 	db.laneTools().typed.unionAll++
 	return left + right, nil
 }
@@ -105,6 +108,10 @@ func (db *engine) typedUnionWindow(s *setOpPlan, types []colType, outer []stored
 		}
 		cost = m.Accrued
 		db.laneTools().typed.ordered++
+		db.explainActual.recordParent("Sort", cost)
+	}
+	if s.limit != nil || s.offset != nil {
+		db.explainActual.recordParent("Limit", cost)
 	}
 	// The set operation transfers the surviving rows' reservations.
 	// Release the rest before a subsequent arm or reader can run.

@@ -42,6 +42,51 @@ pub(crate) fn cache_budget(cache_bytes: usize) -> usize {
     }
 }
 
+const SCAN_WINDOW_BYTES: usize = 64 << 10;
+
+/// The cursor owns the raw run. A shared node takes its own page so
+/// retaining one leaf cannot keep the entire read window alive.
+#[derive(Default)]
+pub(crate) struct ScanWindow {
+    pages: Vec<u32>,
+    first: u32,
+    buf: Vec<u8>,
+}
+
+impl ScanWindow {
+    pub(crate) fn hint(&mut self, pages: &[PageRef]) {
+        self.pages.clear();
+        self.pages.extend(pages.iter().map(|p| p.page));
+    }
+
+    fn read(&mut self, paging: &SharedPaging, page: u32) -> Option<Vec<u8>> {
+        let ps = paging.page_size as usize;
+        let offset = page.wrapping_sub(self.first) as usize;
+        if offset < self.buf.len() / ps {
+            return Some(self.buf[offset * ps..(offset + 1) * ps].to_vec());
+        }
+        let at = self.pages.iter().position(|&p| p == page)?;
+        let mut count = 1;
+        while count < SCAN_WINDOW_BYTES / ps
+            && at + count < self.pages.len()
+            && self.pages[at + count] as u64 == page as u64 + count as u64
+        {
+            count += 1;
+        }
+        if count < 2 {
+            return None;
+        }
+        let mut pager = paging.pager.lock().expect("pager mutex poisoned");
+        if !pager.coalesce_reads() || pager.read_run(page, count, &mut self.buf).is_err() {
+            self.buf.clear();
+            return None; // let the ordinary demand read report any error
+        }
+        drop(pager);
+        self.first = page;
+        Some(self.buf[..ps].to_vec())
+    }
+}
+
 /// One database's pager + leaf buffer pool, shared (`Arc`) by all its stores and snapshots.
 pub(crate) struct SharedPaging {
     pager: Mutex<Pager>,
@@ -49,6 +94,7 @@ pub(crate) struct SharedPaging {
     /// The store fetches several pages in one request (a page client): scans read ahead
     /// ([`prefetch_leaves`](Self::prefetch_leaves)).
     batches: bool,
+    pub(crate) coalesce: bool,
     /// An encrypted database's page codec (spec/fileformat/encrypted.md): every body page read
     /// through this context is opened, and every commit page sealed, under its keys. `None` for a
     /// plaintext file and every in-memory or temp store.
@@ -79,6 +125,7 @@ impl SharedPaging {
         let cap = Cap::of(pager.page_size(), codec.is_some());
         let page_size = pager.page_size();
         Arc::new(SharedPaging {
+            coalesce: pager.coalesce_reads() && page_size as usize <= SCAN_WINDOW_BYTES / 2,
             pager: Mutex::new(pager),
             pool: BufferPool::new(capacity),
             batches,
@@ -150,8 +197,21 @@ impl SharedPaging {
         page: PageRef,
         shape: &Arc<crate::format::LeafShape>,
     ) -> Result<Arc<Node>> {
-        let node = self.pool.get_or_load(page.page, || {
-            let block = self.read_body_shared(page)?;
+        self.fault_leaf_after(page, shape, 0, None)
+    }
+
+    pub(crate) fn fault_leaf_after(
+        self: &Arc<Self>,
+        page: PageRef,
+        shape: &Arc<crate::format::LeafShape>,
+        prior: usize,
+        window: Option<&std::cell::RefCell<ScanWindow>>,
+    ) -> Result<Arc<Node>> {
+        let node = self.pool.get_or_load_after(page.page, prior, || {
+            let block = match window.and_then(|w| w.borrow_mut().read(self, page.page)) {
+                Some(bytes) => Arc::new(self.open_block(page, bytes)?),
+                None => self.read_body_shared(page)?,
+            };
             // Packed decode (packed-leaf.md §5): retain the page block + PAX directories, decode no
             // values — a spillable value is reconstructed as an unfetched reference only when a
             // column the query touches is read. The shared `col_types` `Arc` is cloned into the leaf
@@ -315,5 +375,38 @@ impl SharedPaging {
     /// The bytes the resident leaves are charged together (≤ the budget, or one leaf).
     pub(crate) fn resident_bytes(&self) -> usize {
         self.pool.charged()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blockstore::FileBlockStore;
+
+    #[test]
+    fn scan_window_stops_at_gaps_and_discards_partial_reads() {
+        const PS: usize = 16384;
+        let path = std::env::temp_dir().join(format!("jed_scan_window_{}.jed", std::process::id()));
+        let mut image = vec![0; 11 * PS];
+        image[8..12].copy_from_slice(&(PS as u32).to_be_bytes());
+        for page in 2..11 {
+            image[page * PS] = page as u8;
+        }
+        std::fs::write(&path, image).unwrap();
+        let store = FileBlockStore::new(std::fs::File::open(&path).unwrap(), true);
+        let paging = SharedPaging::new(Pager::from_store(Box::new(store)).unwrap(), PS);
+        let mut w = ScanWindow::default();
+        w.hint(&[2, 3, 4, 5, 6, 8, 9, 10, 11].map(PageRef::plain));
+        let first = w.read(&paging, 2).unwrap();
+        assert_eq!(w.buf.len(), SCAN_WINDOW_BYTES);
+        assert_eq!(w.read(&paging, 3).unwrap()[0], 3);
+        assert!(w.read(&paging, 6).is_none());
+        assert!(w.read(&paging, 8).is_none()); // run ended beyond EOF
+        assert!(w.buf.is_empty());
+        assert_eq!(first[0], 2);
+        assert_eq!(paging.read_body_shared(PageRef::plain(8)).unwrap()[0], 8);
+        assert!(paging.read_body_shared(PageRef::plain(11)).is_err());
+        drop(paging);
+        std::fs::remove_file(path).unwrap();
     }
 }

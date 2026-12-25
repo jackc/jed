@@ -59,7 +59,7 @@ SELECT array_length('{"(a,1)","(b,2)"}'::addr[], 1), cardinality('{"(a,1)"}'::ad
 # --- containment / overlap: strict at the value level, total-order at the field level ---
 # A composite element with a NULL FIELD is comparable (record_eq) → @> matches it; but a WHOLE
 # element NULL matches nothing, including another NULL (strict). && / <@ likewise.
-# cost: 5
+# cost: 56
 query BBBB nosort
 SELECT '{"(a,)"}'::addr[] @> '{"(a,)"}'::addr[],
        '{"(a,1)",NULL}'::addr[] @> '{NULL}'::addr[],

@@ -212,21 +212,21 @@ func TestReturningSubqueriesPreStatementSnapshot(t *testing.T) {
 func TestReturningCosts(t *testing.T) {
 	t.Parallel()
 	db := retSetup(t)
-	// A plain VALUES insert still costs zero; RETURNING adds row_produced per stored row
+	// A plain VALUES insert costs 16 per row; RETURNING adds row_produced per stored row
 	// plus the items' metered evaluation (bare columns are leaves).
 	costs := []struct {
 		sql  string
 		want int64
 	}{
-		{"INSERT INTO t VALUES (60, 1, 1)", 0},
-		{"INSERT INTO t VALUES (61, 1, 1) RETURNING id, v", 1},
-		// 2 x (row_produced + one operator_eval)
-		{"INSERT INTO t VALUES (62, 1, 1), (63, 2, 2) RETURNING v + 1", 4},
+		{"INSERT INTO t VALUES (60, 1, 1)", 16},
+		{"INSERT INTO t VALUES (61, 1, 1) RETURNING id, v", 17},
+		// 2 x (row_write + row_produced + one operator_eval)
+		{"INSERT INTO t VALUES (62, 1, 1), (63, 2, 2) RETURNING v + 1", 36},
 		// UPDATE/DELETE under a PK point bound: page_read(1) + storage_row_read(1) + the
 		// residual filter eval(1), plus the projection (row_produced 1, leaves 0).
-		{"UPDATE t SET v = 9 WHERE id = 1", 3},
-		{"UPDATE t SET v = 8 WHERE id = 1 RETURNING v", 4},
-		{"DELETE FROM t WHERE id = 60 RETURNING v", 4},
+		{"UPDATE t SET v = 9 WHERE id = 1", 19},
+		{"UPDATE t SET v = 8 WHERE id = 1 RETURNING v", 20},
+		{"DELETE FROM t WHERE id = 60 RETURNING v", 20},
 	}
 	for _, c := range costs {
 		if got := retCost(t, db, c.sql); got != c.want {
@@ -243,16 +243,16 @@ func TestReturningSubqueryCosts(t *testing.T) {
 	// a leaf): total 10.
 	db := retSetup(t)
 	if got := retCost(t, db,
-		"INSERT INTO t VALUES (64, 1, 1), (65, 1, 2) RETURNING (SELECT max(v) FROM t)"); got != 10 {
-		t.Fatalf("uncorrelated: cost %d want 10", got)
+		"INSERT INTO t VALUES (64, 1, 1), (65, 1, 2) RETURNING (SELECT max(v) FROM t)"); got != 42 {
+		t.Fatalf("uncorrelated: cost %d want 42", got)
 	}
 	// A correlated one re-runs per RETURNED row: outer DELETE bound = page 1 + row 1 +
 	// filter 1 + row_produced 1; the subquery node charges operator_eval 1 + the inner
 	// bounded count (page 1 + row 1 + filter 1 + accumulate 1 + row_produced 1 = 5).
 	db = retSetup(t)
 	if got := retCost(t, db,
-		"DELETE FROM t WHERE id = 1 RETURNING (SELECT count(*) FROM t AS s WHERE s.id = t.id)"); got != 10 {
-		t.Fatalf("correlated: cost %d want 10", got)
+		"DELETE FROM t WHERE id = 1 RETURNING (SELECT count(*) FROM t AS s WHERE s.id = t.id)"); got != 26 {
+		t.Fatalf("correlated: cost %d want 26", got)
 	}
 }
 
@@ -304,27 +304,27 @@ func TestReturningGrowsTheTouchedSet(t *testing.T) {
 	}
 	// RETURNING only fixed-width columns: no decompression (page 1 + row 1 + filter 1 +
 	// row_produced 1).
-	if got := retCost(t, fresh(), "DELETE FROM big WHERE id = 1 RETURNING id, w"); got != 4 {
-		t.Fatalf("fixed-width: cost %d want 4", got)
+	if got := retCost(t, fresh(), "DELETE FROM big WHERE id = 1 RETURNING id, w"); got != 20 {
+		t.Fatalf("fixed-width: cost %d want 20", got)
 	}
 	// RETURNING the compressed column adds its 13 slabs.
-	if got := retCost(t, fresh(), "DELETE FROM big WHERE id = 1 RETURNING t"); got != 17 {
-		t.Fatalf("compressed: cost %d want 17", got)
+	if got := retCost(t, fresh(), "DELETE FROM big WHERE id = 1 RETURNING t"); got != 33 {
+		t.Fatalf("compressed: cost %d want 33", got)
 	}
 	// UPDATE: an ASSIGNED column's returned value is the freshly computed one — not a
 	// storage read, so no decompression (and the shrunken row re-stores inline-plain:
 	// no compression attempt either).
-	if got := retCost(t, fresh(), "UPDATE big SET t = 'short' WHERE id = 1 RETURNING t"); got != 4 {
-		t.Fatalf("assigned: cost %d want 4", got)
+	if got := retCost(t, fresh(), "UPDATE big SET t = 'short' WHERE id = 1 RETURNING t"); got != 20 {
+		t.Fatalf("assigned: cost %d want 20", got)
 	}
 	// RETURNING an UNASSIGNED compressed column is a logical read: the rewrite's own
 	// 13 value_compress attempts (the over-RECORD_MAX row re-stores) + the projection's
 	// 13 value_decompress + row_produced, over the 3-unit bounded scan.
-	if got := retCost(t, fresh(), "UPDATE big SET w = 1 WHERE id = 1"); got != 16 {
-		t.Fatalf("rewrite only: cost %d want 16", got)
+	if got := retCost(t, fresh(), "UPDATE big SET w = 1 WHERE id = 1"); got != 32 {
+		t.Fatalf("rewrite only: cost %d want 32", got)
 	}
-	if got := retCost(t, fresh(), "UPDATE big SET w = 1 WHERE id = 1 RETURNING t"); got != 30 {
-		t.Fatalf("unassigned: cost %d want 30", got)
+	if got := retCost(t, fresh(), "UPDATE big SET w = 1 WHERE id = 1 RETURNING t"); got != 46 {
+		t.Fatalf("unassigned: cost %d want 46", got)
 	}
 }
 
@@ -450,18 +450,18 @@ func TestOldNewTouchedSet(t *testing.T) {
 	// RETURNING the ASSIGNED column's old version forces the decompress the new version
 	// avoided (4 there — see TestReturningGrowsTheTouchedSet): 3-unit bounded scan +
 	// 13 value_decompress + row_produced (the shrunken rewrite attempts no compression).
-	if got := retCost(t, fresh(), "UPDATE big SET t = 'short' WHERE id = 1 RETURNING old.t"); got != 17 {
-		t.Fatalf("assigned old side: cost %d want 17", got)
+	if got := retCost(t, fresh(), "UPDATE big SET t = 'short' WHERE id = 1 RETURNING old.t"); got != 33 {
+		t.Fatalf("assigned old side: cost %d want 33", got)
 	}
 	// An unassigned column's old side costs the same as its new side (both storage reads):
 	// 3 + 13 decompress + 13 rewrite-compress + 1 row_produced.
-	if got := retCost(t, fresh(), "UPDATE big SET w = 1 WHERE id = 1 RETURNING old.t"); got != 30 {
-		t.Fatalf("unassigned old side: cost %d want 30", got)
+	if got := retCost(t, fresh(), "UPDATE big SET w = 1 WHERE id = 1 RETURNING old.t"); got != 46 {
+		t.Fatalf("unassigned old side: cost %d want 46", got)
 	}
 	// DELETE RETURNING new.t reads nothing (NULL side): the 4-unit shape, value NULL.
 	db := fresh()
 	o := retRun(t, db, "DELETE FROM big WHERE id = 1 RETURNING new.t")
-	if o.Kind != outcomeQuery || retGrid(o.Rows) != "NULL" || o.Cost != 4 {
+	if o.Kind != outcomeQuery || retGrid(o.Rows) != "NULL" || o.Cost != 20 {
 		t.Fatalf("delete new side: got %+v", o)
 	}
 }

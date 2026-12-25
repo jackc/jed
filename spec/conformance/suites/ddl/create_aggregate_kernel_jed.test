@@ -55,7 +55,7 @@ INSERT INTO t VALUES
 
 # ---- grouped: the accumulator's result, NULL handling and the overflow-free sums -----------------
 
-# cost: 46
+# cost: 86
 query IITTIIT nosort
 SELECT g, tsum(x), tsum(y), tsum(o), tcount(*), tcount(s), tmin(s) FROM t GROUP BY g ORDER BY g
 ----
@@ -74,7 +74,7 @@ a
 2
 a
 
-# cost: 46
+# cost: 86
 query IITTIIT nosort
 SELECT g, sum(x), sum(y), sum(y), count(*), count(s), min(s) FROM t GROUP BY g ORDER BY g
 ----
@@ -154,7 +154,7 @@ SELECT count(DISTINCT x), count(*) FILTER (WHERE g = 2), sum(x) FILTER (WHERE id
 
 # ---- window: the same kernels as window aggregates ------------------------------------------------
 
-# cost: 51
+# cost: 91
 query ITIIT nosort
 SELECT id, tsum(x) OVER (ORDER BY id), tcount(*) OVER (PARTITION BY g), tmin(x) OVER (PARTITION BY g), tgather(s) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id
 ----
@@ -184,7 +184,7 @@ SELECT id, tsum(x) OVER (ORDER BY id), tcount(*) OVER (PARTITION BY g), tmin(x) 
 -3
 {NULL,c,a}
 
-# cost: 51
+# cost: 91
 query ITIIT nosort
 SELECT id, sum(x) OVER (ORDER BY id), count(*) OVER (PARTITION BY g), min(x) OVER (PARTITION BY g), array_agg(s) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id
 ----

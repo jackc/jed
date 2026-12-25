@@ -195,7 +195,7 @@ SELECT id, score FROM k WHERE score > 25 AND score < 29
 28
 
 # an index-bounded UPDATE through the partial DESC index (moves 31 -> 32 and 32 -> 33)
-# cost: 153
+# cost: 217
 statement ok
 UPDATE k SET score = score + 1 WHERE score > 30 AND score < 33
 
@@ -217,7 +217,7 @@ SELECT id, score FROM k WHERE score >= 31 AND score <= 33
 33
 
 # an index-bounded DELETE through the DESC text element
-# cost: 43
+# cost: 59
 statement ok
 DELETE FROM k WHERE g = 1 AND name > 'n8' AND name < 'n85'
 

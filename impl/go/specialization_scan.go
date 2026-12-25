@@ -51,6 +51,9 @@ func (c *kernelScanCursor) nextRow() ([]Value, bool, error) {
 			return nil, false, err
 		}
 		c.meter.Charge(costs.StorageRowRead)
+		if c.profile != nil {
+			c.profile.scanCost += costs.StorageRowRead
+		}
 		if c.point != nil {
 			row, err = c.point.resolveColumns(row, c.plan.relMasks[0])
 		} else {
@@ -60,7 +63,11 @@ func (c *kernelScanCursor) nextRow() ([]Value, bool, error) {
 			return nil, false, err
 		}
 		if c.kernels.filter != nil {
+			before := c.meter.Accrued
 			keep, err := c.kernels.filter.evalFilter(row, c.env, c.meter)
+			if c.profile != nil {
+				c.profile.filterCost += c.meter.Accrued - before
+			}
 			if err != nil {
 				return nil, false, err
 			}

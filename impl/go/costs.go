@@ -59,6 +59,10 @@ type costSchedule struct {
 	SortKey             int64
 	HashKey             int64
 	IndexFetch          int64
+	RowWrite            int64
+	ValueBlock          int64
+	OrderWork           int64
+	StateEntry          int64
 }
 
 // Costs is the canonical cost schedule — weights accrued per unit during query execution.
@@ -75,7 +79,7 @@ var costs = costSchedule{
 	HashBuild:           1,
 	HashProbe:           1,
 	AggregateAccumulate: 1,
-	CteScanRow:          1,
+	CteScanRow:          3,
 	GeneratedRow:        1,
 	SequenceAdvance:     1,
 	GinEntry:            1,
@@ -94,4 +98,8 @@ var costs = costSchedule{
 	SortKey:             1,
 	HashKey:             1,
 	IndexFetch:          32,
+	RowWrite:            16,
+	ValueBlock:          1,
+	OrderWork:           1,
+	StateEntry:          12,
 }

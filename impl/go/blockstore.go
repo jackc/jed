@@ -66,10 +66,17 @@ type fileBlockStore struct {
 
 func (s *fileBlockStore) readAt(off int64, length int) ([]byte, error) {
 	buf := make([]byte, length)
-	if _, err := s.f.ReadAt(buf, off); err != nil {
-		return nil, ioError(err)
+	if err := s.readInto(off, buf); err != nil {
+		return nil, err
 	}
 	return buf, nil
+}
+
+func (s *fileBlockStore) readInto(off int64, buf []byte) error {
+	if _, err := s.f.ReadAt(buf, off); err != nil {
+		return ioError(err)
+	}
+	return nil
 }
 
 func (s *fileBlockStore) writeAt(off int64, p []byte) error {

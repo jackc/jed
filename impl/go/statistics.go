@@ -373,7 +373,7 @@ func (db *engine) statisticsGinEstimate(rel scopeRel, column int, opclass ginOpc
 		return nil
 	}
 	termFacts := fact.Terms
-	value, ok := statisticsGinOperandValue(operand)
+	value, ok := statisticsGinOperandValue(operand, rel.table.Columns[column].Type, strategy, termFacts)
 	if !ok {
 		return nil
 	}
@@ -494,25 +494,21 @@ func (db *engine) statisticsGinTotalEntries(rel scopeRel, column int) (int64, bo
 	return statisticsScale(current.rows, fact.Terms.Occurrences, fact.AnalyzedRows), true
 }
 
-// statisticsGinOperandValue is a GIN query operand's plan-time value (statistics.md §6.1): a
-// literal, a folded array literal, or a one-dimensional ARRAY[...] of literals.
-func statisticsGinOperandValue(operand *rExpr) (Value, bool) {
-	if operand.kind == reArray && !operand.nested {
-		values := make([]Value, len(operand.sargs))
-		for i, elem := range operand.sargs {
-			c := estimatorValue(elem)
-			if c == nil {
-				return Value{}, false
-			}
-			value, err := rExprConstToValue(c)
-			if err != nil {
-				return Value{}, false
-			}
-			values[i] = value
-		}
-		return ArrayValue(values), true
+// A cast can expose a binding only when the value fits without conversion.
+func ginParameterCast(expr *rExpr) bool {
+	return expr.kind == reCast && expr.operand.kind == reParam && expr.typmod == nil &&
+		expr.varchar == nil && expr.temporal == nil && expr.kreg == nil && expr.castElem == nil
+}
+
+// statisticsGinConstant reads a term without running a cast. Reading the parameter
+// through its frame also marks the probe sensitive before we can test the fit.
+func statisticsGinConstant(expr *rExpr) (Value, bool) {
+	if ginParameterCast(expr) {
+		param := expr.operand
+		v, ok := param.plan.boundValue(param.index)
+		return v, ok && ginValueFits(colType{Scalar: expr.result}, v)
 	}
-	c := estimatorValue(operand)
+	c := estimatorValue(expr)
 	if c == nil {
 		return Value{}, false
 	}
@@ -521,6 +517,38 @@ func statisticsGinOperandValue(operand *rExpr) (Value, bool) {
 	}
 	value, err := rExprConstToValue(c)
 	return value, err == nil
+}
+
+// statisticsGinOperandValue reads a scalar, folded array or one-dimensional
+// ARRAY[...] whose elements are all known (statistics.md §6.1).
+func statisticsGinOperandValue(operand *rExpr, col dataType, strategy ginStrategy, facts *termStatistics) (Value, bool) {
+	if operand.kind != reArray || operand.nested {
+		return statisticsGinConstant(operand)
+	}
+	// One integer term determines both rows and posting work. A second
+	// term would also make key identity matter for deduplication.
+	if len(operand.sargs) == 1 && (strategy == ginContains || strategy == ginOverlaps) && col.Array != nil && col.Array.IsInteger() {
+		elem := operand.sargs[0]
+		typ := col.Array.Scalar
+		if ginParameterCast(elem) && elem.result == typ {
+			elem = elem.operand
+		}
+		if v, ok := frequencyParam(elem, typ, len(facts.Entries), func(i int) ([]byte, int64) {
+			e := facts.Entries[i]
+			return e.Term, e.Rows
+		}); ok {
+			return ArrayValue([]Value{v}), true
+		}
+	}
+	values := make([]Value, len(operand.sargs))
+	for i, elem := range operand.sargs {
+		v, ok := statisticsGinConstant(elem)
+		if !ok {
+			return Value{}, false
+		}
+		values[i] = v
+	}
+	return ArrayValue(values), true
 }
 
 // statisticsGinLeafSelectivity is the logical selectivity of a GIN-served leaf from term statistics
@@ -624,7 +652,7 @@ func (db *engine) statisticsLiteralProbe(literal *rExpr, rel scopeRel, column in
 func (db *engine) statisticsLiteralRows(current *currentColumnStatistics, op binaryOp, literal *rExpr, rel scopeRel, column int) (int64, bool) {
 	param := literal.kind == reParam
 	if param {
-		if rows, ok := statisticsValueBlindRows(current, op, rel, column); ok {
+		if rows, ok := db.statisticsParamRows(current, op, literal, rel, column); ok {
 			return rows, true
 		}
 	}
@@ -639,6 +667,30 @@ func (db *engine) statisticsLiteralRows(current *currentColumnStatistics, op bin
 		equality = current.nonnullRows - equality
 	}
 	return equality, true
+}
+
+// Both logical selectivity and access pricing see the same equality
+// frequency. A range read must still go through the exact value path.
+func (db *engine) statisticsParamRows(current *currentColumnStatistics, op binaryOp, param *rExpr, rel scopeRel, column int) (int64, bool) {
+	if rows, ok := statisticsValueBlindRows(current, op, rel, column); ok {
+		return rows, true
+	}
+	col := rel.table.Columns[column]
+	if (op != opEq && op != opNe) || !col.Type.IsInteger() || col.Collation != "" {
+		return 0, false
+	}
+	v, ok := frequencyParam(param, col.Type.Scalar, len(current.mcv), func(i int) ([]byte, int64) {
+		e := current.mcv[i]
+		return e.key, e.rows
+	})
+	if !ok {
+		return 0, false
+	}
+	probe, ok := db.statisticsValueProbe(v, rel, column)
+	if !ok {
+		return 0, false
+	}
+	return statisticsComparisonRows(current, op, probe), true
 }
 
 // statisticsValueBlindRows is an equality (or <>) estimate no non-NULL value can change
@@ -816,7 +868,7 @@ func (db *engine) statisticsBoundSourceSelectivity(rel scopeRel, column int, op 
 		return selectivityExpr{kind: selectivityZero}, true
 	}
 	if source.kind == reParam {
-		if rows, ok := statisticsValueBlindRows(current, op, rel, column); ok {
+		if rows, ok := db.statisticsParamRows(current, op, source, rel, column); ok {
 			return statisticsSelectivity(rows, current.rows), true
 		}
 	}

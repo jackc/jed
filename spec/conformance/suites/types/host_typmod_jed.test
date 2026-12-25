@@ -324,15 +324,15 @@ INSERT INTO k VALUES (1, 'abc', '{a,b}', 'abcd')
 
 # Each typmod_apply call charges one operator_eval (host-types.md §2.5): one per typmod'd column a
 # store writes, one per non-NULL element of an array; a NULL charges nothing.
-# cost: 0
+# cost: 16
 statement ok
 INSERT INTO k (id, v) VALUES (2, 'abc')
 
-# cost: 1
+# cost: 17
 statement ok
 INSERT INTO k (id, b) VALUES (3, 'abc')
 
-# cost: 2
+# cost: 18
 statement ok
 INSERT INTO k (id, b, bs) VALUES (4, NULL, '{a,NULL,b}')
 
@@ -371,19 +371,19 @@ ab
 # A store calls typmod_apply even for a value that has the typmod already (a compatibility pin: the
 # store coerces a value, not its expression), so copying b costs one more than copying v. An UPDATE
 # calls it only for the columns it sets.
-# cost: 4
+# cost: 20
 statement ok
 INSERT INTO k (id, v) SELECT 5, v FROM k WHERE id = 1
 
-# cost: 5
+# cost: 21
 statement ok
 INSERT INTO k (id, b) SELECT 6, b FROM k WHERE id = 1
 
-# cost: 3
+# cost: 19
 statement ok
 UPDATE k SET v = 'z' WHERE id = 1
 
-# cost: 4
+# cost: 20
 statement ok
 UPDATE k SET b = 'z' WHERE id = 1
 

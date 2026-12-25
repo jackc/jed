@@ -2702,6 +2702,10 @@ func (db *engine) insertRows(table *catTable, store *tableStore, dbScope *string
 				return nil, err
 			}
 		}
+		meter.Charge(costs.RowWrite)
+		if err := meter.Checkpoint(); err != nil {
+			return nil, err
+		}
 		prepared = append(prepared, preparedRow{key: key, row: row, prefixes: rowPrefixes})
 	}
 
@@ -2969,7 +2973,7 @@ func (db *engine) insertOne(table *catTable, store *tableStore, dbScope *string,
 		}
 	}
 
-	meter.Charge(costs.ValueCompress * cunits)
+	meter.Charge(costs.RowWrite + costs.ValueCompress*cunits)
 	if err := meter.Checkpoint(); err != nil {
 		return nil, err
 	}
@@ -4103,7 +4107,7 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 	for _, u := range updates {
 		cunits += int64(store.WriteCompressUnits(u.newKey, u.newRow))
 	}
-	meter.Charge(costs.ValueCompress * cunits)
+	meter.Charge(costs.RowWrite*int64(len(inserts)+len(updates)) + costs.ValueCompress*cunits)
 	if err := meter.Checkpoint(); err != nil {
 		return 0, nil, err
 	}
@@ -5015,6 +5019,10 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 	}
 	// Phase 2: remove the rows, then their secondary-index entries (indexes.md §4).
 	// Writes land in working (writeStore), even when the scan above read the pin.
+	meter.Charge(costs.RowWrite * int64(len(matched)))
+	if err := meter.Checkpoint(); err != nil {
+		return outcome{}, err
+	}
 	if err := writeStore.removeKeys(len(matched), func(i int) []byte { return matched[i].key }, meter); err != nil {
 		return outcome{}, err
 	}
@@ -5756,7 +5764,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 	for _, u := range updates {
 		cunits += int64(store.WriteCompressUnits(u.newKey, u.row))
 	}
-	meter.Charge(costs.ValueCompress * cunits)
+	meter.Charge(costs.RowWrite*int64(len(updates)) + costs.ValueCompress*cunits)
 	if err := meter.Checkpoint(); err != nil {
 		return outcome{}, err
 	}

@@ -410,13 +410,21 @@ func parsePFOR(payload []byte, p, end, n, w int) (paxRegion, error) {
 	}
 	return paxRegion{
 		width: w, bitmap: bitmap, isFOR: true, forBW: bw, forBase: base, forOff: offs,
-		pfRows: rows, pfBodies: bodies, pfMask: mask, pfShift: uint8(shift),
+		exc: &paxExceptions{rows: rows, bodies: bodies, mask: mask, shift: uint8(shift)},
 	}, nil
+}
+
+// Kind 6 only. A clear bucket in mask excludes an exception
+// without searching the sorted u16 rows.
+type paxExceptions struct {
+	rows, bodies []byte
+	mask         uint64
+	shift        uint8
 }
 
 // pfExc is row i's exception body in a kind 6 region, nil when row i is not one.
 func (r *paxRegion) pfExc(i int) []byte {
-	rows := r.pfRows
+	rows := r.exc.rows
 	lo, hi := 0, len(rows)/2
 	for lo < hi {
 		m := int(uint(lo+hi) >> 1)
@@ -427,7 +435,7 @@ func (r *paxRegion) pfExc(i int) []byte {
 		}
 	}
 	if lo < len(rows)/2 && int(binary.BigEndian.Uint16(rows[2*lo:])) == i {
-		return r.pfBodies[lo*r.width : (lo+1)*r.width]
+		return r.exc.bodies[lo*r.width : (lo+1)*r.width]
 	}
 	return nil
 }

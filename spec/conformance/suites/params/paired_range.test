@@ -1,0 +1,24 @@
+# Structural paired ranges use a row-independent expression as an endpoint.
+# Jed plan estimates are cross-core checks (estimator.md §7).
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.order_by, query.explain, expr.arithmetic, expr.between, types.i32, types.i64
+
+statement ok
+CREATE TABLE r (id integer PRIMARY KEY, v integer)
+
+statement ok
+INSERT INTO r SELECT g, g * 3 FROM generate_series(1, 10000) AS g
+
+# params: 17
+query ITTII nosort
+EXPLAIN SELECT v FROM r WHERE id BETWEEN $1 AND $1 + 15 ORDER BY id
+----
+0
+Filter
+conjuncts=2
+50
+16723
+1
+Scan r
+PK bound: id >= $1; touched=2; ordered: pk ordered
+3334
+3337

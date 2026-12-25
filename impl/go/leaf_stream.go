@@ -5,6 +5,7 @@ import "math/bits"
 // A streaming scan keeps at most one selection on the current leaf. The
 // frame, not the end of this bitmap, is the position reached by the caller.
 type leafStream struct {
+	profile *pipelineCosts
 	*leafProjection
 	node       *pnode
 	bound      bool
@@ -85,6 +86,9 @@ func (s *leafStream) skip(cur *rangeCursor, passed *int64, offset int64, m *cost
 				}
 				_, charge, _ = s.selectRows(l, start, take, &[32]byte{})
 			}
+		}
+		if s.profile != nil {
+			s.profile.addScan(take, int64(take)*costs.StorageRowRead+charge)
 		}
 		m.chargeStepsBeforeCheckpoint(take, int64(take)*costs.StorageRowRead+charge)
 		*passed += int64(kept)

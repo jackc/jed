@@ -68,10 +68,15 @@ pub(crate) fn charge_hash_keys<'a>(
 }
 
 pub(crate) fn charge_hash_key(m: &mut Meter, v: &Value) -> Result<()> {
-    let units = COSTS.hash_key * crate::memsize::payload_bytes(v);
+    let units =
+        COSTS.hash_key * crate::executor::key_meter::hash_work(crate::memsize::payload_bytes(v));
     if units == 0 {
         return Ok(());
     }
     m.charge(units);
     m.guard()
+}
+
+pub(crate) fn hash_work(n: i64) -> i64 {
+    if n <= 8 { n } else { 8 + (n - 1) / 8 }
 }

@@ -99,7 +99,7 @@ SELECT id FROM t WHERE tags IN (ARRAY[1,NULL], ARRAY[6,7]) ORDER BY id
 
 # ---- OR of mixed strategies -----------------------------------------------------------------------
 
-# cost: 196
+# cost: 315
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[3] OR tags && ARRAY[5,7] ORDER BY id
 ----
@@ -109,7 +109,7 @@ SELECT id FROM t WHERE tags @> ARRAY[3] OR tags && ARRAY[5,7] ORDER BY id
 8
 10
 
-# cost: 88
+# cost: 114
 query I nosort
 SELECT id FROM t WHERE 4 = ANY(tags) OR tags @> ARRAY[2,3] ORDER BY id
 ----
@@ -117,7 +117,7 @@ SELECT id FROM t WHERE 4 = ANY(tags) OR tags @> ARRAY[2,3] ORDER BY id
 7
 
 # an arm may be an AND holding the accelerable conjunct
-# cost: 241
+# cost: 325
 query I nosort
 SELECT id FROM t WHERE (tags @> ARRAY[1] AND n > 2) OR tags = ARRAY[5] ORDER BY id
 ----
@@ -126,7 +126,7 @@ SELECT id FROM t WHERE (tags @> ARRAY[1] AND n > 2) OR tags = ARRAY[5] ORDER BY 
 9
 
 # an OR combined with another conjunct: the disjunction bounds the scan, the rest filters
-# cost: 237
+# cost: 312
 query I nosort
 SELECT id FROM t WHERE n < 8 AND (tags @> ARRAY[1] OR tags @> ARRAY[5]) ORDER BY id
 ----
@@ -136,7 +136,7 @@ SELECT id FROM t WHERE n < 8 AND (tags @> ARRAY[1] OR tags @> ARRAY[5]) ORDER BY
 7
 
 # an arm the index cannot serve (n = 3) leaves the query a full scan
-# cost: 282
+# cost: 393
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[4] OR n = 3 ORDER BY id
 ----
@@ -204,7 +204,7 @@ SELECT id FROM d WHERE doc IN ('{"a": 2}'::jsonb, '{}'::jsonb) ORDER BY id
 
 # ---- GIN-bounded mutations ------------------------------------------------------------------------
 
-# cost: 155
+# cost: 187
 statement ok
 UPDATE t SET n = n + 100 WHERE tags IN (ARRAY[3], ARRAY[5])
 
@@ -216,7 +216,7 @@ SELECT id, n FROM t WHERE n > 100 ORDER BY id
 8
 108
 
-# cost: 115
+# cost: 189
 statement ok
 DELETE FROM t WHERE tags @> ARRAY[6] OR tags = ARRAY[3]
 

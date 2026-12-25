@@ -18,7 +18,7 @@ statement ok
 ANALYZE orders
 
 # Both nullable slots, signed extremes and composite PK suffix.
-# cost: 114
+# cost: 138
 query IIII nosort
 SELECT seq, tenant, k, v FROM orders WHERE k = -2 ORDER BY seq
 ----
@@ -95,3 +95,19 @@ query I nosort
 SELECT sum(payload) FROM orders WHERE k > 40000
 ----
 NULL
+
+# Round visits and folds by logical count blocks. The second range
+# includes one more matching entry in the same index leaf.
+# max_cost: 8
+# cost: 5
+query I nosort
+SELECT count(*) FROM orders WHERE k = 1 AND v >= 101 AND v <= 132
+----
+32
+
+# max_cost: 8
+# cost: 7
+query I nosort
+SELECT count(*) FROM orders WHERE k = 1 AND v >= 101 AND v <= 133
+----
+33

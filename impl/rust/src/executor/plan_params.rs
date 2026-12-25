@@ -26,6 +26,7 @@ enum Frame {
     },
     Custom {
         values: Vec<Value>,
+        reuse: Observation,
         /// A restarted statement adopts this frame at its own `begin` instead of probing again.
         adopt: bool,
     },
@@ -44,7 +45,10 @@ pub(crate) fn param_value(i: usize) -> Option<RExpr> {
             *sensitive = true;
             None
         }
-        Some(Frame::Custom { values, .. }) => values.get(i).and_then(value_const),
+        Some(Frame::Custom { values, reuse, .. }) => {
+            *reuse = Observation::Exact;
+            values.get(i).and_then(value_const)
+        }
         None => None,
     })
 }
@@ -58,7 +62,10 @@ pub(crate) fn param_bound_value(i: usize) -> Option<Value> {
             *sensitive = true;
             None
         }
-        Some(Frame::Custom { values, .. }) => values.get(i).cloned(),
+        Some(Frame::Custom { values, reuse, .. }) => {
+            *reuse = Observation::Exact;
+            values.get(i).cloned()
+        }
         None => None,
     })
 }
@@ -67,8 +74,11 @@ pub(crate) fn param_bound_value(i: usize) -> Option<Value> {
 /// after [`param_value`] confirmed each is available (the estimator's readable key-set intervals,
 /// estimator.md §8.1). Empty outside a custom frame.
 pub(crate) fn custom_param_values() -> Vec<Value> {
-    FRAMES.with(|frames| match frames.borrow().last() {
-        Some(Frame::Custom { values, .. }) => values.clone(),
+    FRAMES.with(|frames| match frames.borrow_mut().last_mut() {
+        Some(Frame::Custom { values, reuse, .. }) => {
+            *reuse = Observation::Exact;
+            values.clone()
+        }
         _ => Vec::new(),
     })
 }
@@ -176,6 +186,7 @@ pub(crate) fn value_const(v: &Value) -> Option<RExpr> {
 fn custom_frame(bound: &[Value], adopt: bool) -> Frame {
     Frame::Custom {
         values: bound.to_vec(),
+        reuse: Observation::Exact,
         adopt,
     }
 }
@@ -304,6 +315,95 @@ pub(crate) fn with_values<T>(bound: &[Value], f: impl FnOnce() -> T) -> T {
             }
         });
         f()
+    })
+}
+
+// Only a prepared custom-plan miss records a proof. Every raw value
+// read permanently switches this frame back to exact binding reuse.
+enum Observation {
+    Pending,
+    Frequency(PlanReuse),
+    Exact,
+}
+
+/// One bounded MCV or GIN term list. Absence is a distinct class (§6.1).
+pub(crate) struct PlanReuse {
+    ty: ScalarType,
+    entries: Vec<(i64, i64)>,
+    rows: Option<i64>,
+}
+
+impl PlanReuse {
+    pub(crate) fn matches(&self, bound: &[Value]) -> bool {
+        let [Value::Int(n)] = bound else { return false };
+        (self.ty.min()..=self.ty.max()).contains(n)
+            && self.entries.iter().find(|(k, _)| k == n).map(|e| e.1) == self.rows
+    }
+}
+
+/// A read that uses only the frequency of a single integer parameter.
+/// Unsupported reads fall through to the ordinary exact value path.
+pub(crate) fn frequency_param<'a>(
+    i: usize,
+    ty: ScalarType,
+    entries: impl Iterator<Item = (&'a [u8], i64)>,
+) -> Option<Value> {
+    if i != 0 || !ty.is_integer() {
+        return None;
+    }
+    FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        let Frame::Custom { values, reuse, .. } = frames.last_mut()? else {
+            return None;
+        };
+        let [Value::Int(n)] = values.as_slice() else {
+            return None;
+        };
+        if matches!(reuse, Observation::Exact) || !(ty.min()..=ty.max()).contains(n) {
+            return None;
+        }
+        let mut decoded = Vec::with_capacity(entries.size_hint().0);
+        for (key, rows) in entries {
+            if key.len() != ty.width_bytes() {
+                return None;
+            }
+            decoded.push((crate::encoding::decode_int(ty, key), rows));
+        }
+        match reuse {
+            Observation::Pending => {
+                let rows = decoded.iter().find(|(k, _)| k == n).map(|e| e.1);
+                *reuse = Observation::Frequency(PlanReuse {
+                    ty,
+                    entries: decoded,
+                    rows,
+                });
+            }
+            Observation::Frequency(r) if r.ty == ty && r.entries == decoded => {}
+            _ => *reuse = Observation::Exact,
+        }
+        Some(Value::Int(*n))
+    })
+}
+
+pub(crate) fn plan_for_memo<T>(bound: &[Value], f: impl FnOnce() -> T) -> (T, Option<PlanReuse>) {
+    with_values(bound, || {
+        FRAMES.with(|frames| {
+            if let Some(Frame::Custom { reuse, .. }) = frames.borrow_mut().last_mut() {
+                *reuse = Observation::Pending;
+            }
+        });
+        let result = f();
+        let proof = FRAMES.with(|frames| {
+            let mut frames = frames.borrow_mut();
+            let Frame::Custom { reuse, .. } = frames.last_mut()? else {
+                return None;
+            };
+            match std::mem::replace(reuse, Observation::Exact) {
+                Observation::Frequency(r) => Some(r),
+                _ => None,
+            }
+        });
+        (result, proof)
     })
 }
 

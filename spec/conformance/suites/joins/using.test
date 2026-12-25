@@ -29,7 +29,7 @@ INSERT INTO c VALUES (3, 3000), (5, 5000)
 # INNER USING: `*` expands the MERGED k first, then a's other cols, then b's: k, x, y. Only matched
 # rows (k in {2,3}).
 # names: k, x, y
-# cost: 19
+# cost: 35
 query III nosort
 SELECT * FROM a JOIN b USING(k) ORDER BY k
 ----
@@ -42,7 +42,7 @@ SELECT * FROM a JOIN b USING(k) ORDER BY k
 
 # A bare `k` resolves to the merged column (unambiguous despite both tables having k).
 # names: k, x, y
-# cost: 19
+# cost: 35
 query III nosort
 SELECT k, x, y FROM a JOIN b USING(k) ORDER BY k
 ----
@@ -55,7 +55,7 @@ SELECT k, x, y FROM a JOIN b USING(k) ORDER BY k
 
 # The qualified a.k / b.k still reach each side (here equal, so both = the merged value).
 # names: k, k, x, y
-# cost: 19
+# cost: 35
 query IIII nosort
 SELECT a.k, b.k, x, y FROM a JOIN b USING(k) ORDER BY a.k
 ----
@@ -79,7 +79,7 @@ SELECT x, y FROM a JOIN b USING(k) WHERE k = 3
 
 # LEFT USING: every left row kept; the merged k of an unmatched-left row (k=1) is the LEFT value.
 # names: k, x, y
-# cost: 53
+# cost: 77
 query III nosort
 SELECT k, x, y FROM a LEFT JOIN b USING(k) ORDER BY k
 ----
@@ -95,7 +95,7 @@ NULL
 
 # RIGHT USING: every right row kept; the merged k of an unmatched-right row (k=4) is the RIGHT value.
 # names: k, x, y
-# cost: 20
+# cost: 44
 query III nosort
 SELECT k, x, y FROM a RIGHT JOIN b USING(k) ORDER BY k
 ----
@@ -112,7 +112,7 @@ NULL
 # A USING CHAIN re-merges the same column: `a JOIN b USING(k) JOIN c USING(k)` keeps one k, then
 # x, y, z. Only k present in all three (k=3) survives.
 # names: k, x, y, z
-# cost: 21
+# cost: 29
 query IIII nosort
 SELECT * FROM a JOIN b USING(k) JOIN c USING(k) ORDER BY k
 ----
@@ -136,7 +136,7 @@ INSERT INTO q VALUES (1, 2, 200), (1, 3, 300)
 
 # Both k and m are merged, FIRST and in USING order: k, m, x, y. Match is (k=1, m=2).
 # names: k, m, x, y
-# cost: 19
+# cost: 27
 query IIII nosort
 SELECT * FROM p JOIN q USING(k, m) ORDER BY k, m
 ----

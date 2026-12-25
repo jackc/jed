@@ -10,8 +10,8 @@ INSERT INTO lines VALUES (1,1,123456789012345.67,70003),(2,2,NULL,3),(3,1,-12345
 # AVG leads. The inner multiply also feeds a separate total. A NULL q
 # suppresses dynamic multiply work but still owes both operator bases.
 # max_query_memory_bytes: 16384
-# max_cost: 253
-# cost: 252
+# max_cost: 333
+# cost: 332
 query ITITT nosort
 SELECT k,avg(p*q+0.250)::text,count(p*q+0.250),sum(p*q+0.250)::text,sum(p*q)::text FROM lines GROUP BY k ORDER BY k
 ----
@@ -38,8 +38,8 @@ NULL
 
 # Numeric equality alone cannot identify a slot. Keep scale, signs and operand order.
 # max_query_memory_bytes: 16384
-# max_cost: 356
-# cost: 355
+# max_cost: 436
+# cost: 435
 query ITTTTT nosort
 SELECT k,sum(p*q+0.25)::text,sum(p*q+0.250)::text,avg(p*q+0.250)::text,sum(0.250-p*q)::text,sum(p*q-0.250)::text FROM lines GROUP BY k ORDER BY k
 ----
@@ -71,8 +71,8 @@ NULL
 # Identical column ordinals in consecutive projections refer to different
 # inputs. The second application of (x+0.250) must use the first result.
 # max_query_memory_bytes: 16384
-# max_cost: 114
-# cost: 113
+# max_cost: 174
+# cost: 173
 query ITTI nosort
 SELECT k,sum(a)::text,avg(b)::text,count(b) FROM (SELECT k,x+0.250 AS a,x+0.250 AS b FROM (SELECT k,id,p+0.250 AS x FROM lines ORDER BY id LIMIT 7) s) d GROUP BY k ORDER BY k
 ----

@@ -85,7 +85,7 @@ aaaaa
 🦊🦊
 932
 
-# cost: 9658
+# cost: 11748
 query ITT nosort
 WITH t AS MATERIALIZED (SELECT k,s FROM widths) SELECT k,min(s),max(s) FROM t GROUP BY k ORDER BY k
 ----
@@ -98,8 +98,8 @@ aaaaa
 
 # Repeated UTF-8 winners share the same comparisons physically. Each
 # occurrence owes its full charge. Fixed-scale bounds add no decimal work.
-# max_cost: 15638
-# cost: 15637
+# max_cost: 15678
+# cost: 15677
 query ITTTDD nosort
 SELECT k,min(s),max(s),min(s),max(id*1.00),min(id*1.00) FROM widths GROUP BY k ORDER BY k
 ----

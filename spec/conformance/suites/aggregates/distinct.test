@@ -18,7 +18,7 @@ INSERT INTO t VALUES (1,1,10),(2,1,20),(3,2,10),(4,2,10),(5,3,NULL),(6,NULL,5)
 # DISTINCT argument is a leaf (no operator_eval), its integer values charge no hash_key, and the
 # dedup probes and finalize are unmetered (§8).
 # names: count
-# cost: 14
+# cost: 50
 query I nosort
 SELECT COUNT(DISTINCT a) FROM t
 ----

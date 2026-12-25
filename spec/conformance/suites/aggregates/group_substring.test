@@ -1,0 +1,70 @@
+# Positional text windows as group keys (aggregates.md §15).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.where_eq, query.comparison_order, types.i32, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE parts (id integer PRIMARY KEY, k integer, s text)
+
+statement ok
+INSERT INTO parts VALUES (1,1,'a🦀京'),(2,1,'b🦀京'),(3,1,''),(4,1,NULL),(5,NULL,'aéx'),(6,1,'aéy'),(7,2,'b🦀京'),(8,1,'c')
+
+# A present empty slice groups separately from NULL. Read the original
+# input as well as a key across both two-byte and four-byte characters.
+# max_cost: 10000
+# max_query_memory_bytes: 32768
+query IITII nosort
+SELECT k,length(substr(s,2,1)),max(s),count(*),count(s) FROM parts
+WHERE id > 1 GROUP BY k,substr(s,2,1) ORDER BY k,substr(s,2,1)
+----
+1
+0
+c
+2
+2
+1
+1
+aéy
+1
+1
+1
+1
+b🦀京
+1
+1
+1
+NULL
+NULL
+1
+0
+2
+1
+b🦀京
+1
+1
+NULL
+1
+aéx
+1
+1
+
+# A clipped prefix and open-ended suffix are independent views.
+# max_cost: 10000
+query TTI nosort
+SELECT substr(s,0,2),substring(s FROM 2),count(*) FROM parts
+WHERE id < 3 GROUP BY substr(s,0,2),substring(s FROM 2) ORDER BY 1,2
+----
+a
+🦀京
+1
+b
+🦀京
+1
+
+# Strict NULL propagation precedes the negative-count error.
+query TI nosort
+SELECT substr(s,1,-1), count(*) FROM parts WHERE id=4 GROUP BY substr(s,1,-1)
+----
+NULL
+1
+
+statement error 22011
+SELECT substr(s,1,-1), count(*) FROM parts GROUP BY substr(s,1,-1)

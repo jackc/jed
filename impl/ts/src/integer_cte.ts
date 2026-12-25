@@ -92,6 +92,7 @@ export function* integerBlocksSteps(
   gather: boolean,
   meter: Meter,
   sink: { plan: SelectPlan; filter: RExpr | null } | null,
+  costs?: import("./typed_chain.ts").ChainCosts,
 ): Steps<IntegerBlocks | null> {
   const types = store.columnTypes();
   // With no inline sink the filter and column writers visit a range
@@ -148,6 +149,7 @@ export function* integerBlocksSteps(
       COSTS.valueDecompress * BigInt(units.slabs) +
       COSTS.indexFetch * BigInt(store.pointFetches(bound)),
   );
+  if (costs) costs.scan = meter.accrued;
   // Without a filter or an inline stage, the writer reads one contiguous
   // source range. OFFSET and LIMIT only move its endpoints.
   const keep = source || slots ? new Uint32Array(width) : null;
@@ -226,6 +228,12 @@ export function* integerBlocksSteps(
         data.length += count;
       }
       meter.charge(total);
+      if (costs) {
+        costs.scan += COSTS.storageRowRead * BigInt(scanned);
+        costs.stages[0]!.filter += (source?.cost ?? 0n) * BigInt(scanned);
+        costs.stages[0]!.output += project * BigInt(projected);
+        if (sink) costs.stages[1]!.filter += (test?.cost ?? 0n) * BigInt(projected);
+      }
       declined = false;
       return left > 0 && outerLeft > 0;
     });
@@ -250,6 +258,7 @@ export function* foldIntegerBlocksSteps(
   budget: number,
   entry: number,
   meter: Meter,
+  record: (scan: bigint, filter: bigint) => void,
 ): Steps<boolean> {
   if (data.mixed) return false;
   const test = filter && integerPredicate(filter);
@@ -328,5 +337,6 @@ export function* foldIntegerBlocksSteps(
   if (!meter.query.tryReserve(output)) return false;
   if (bounded) meter.releaseQuery(output + state);
   meter.releaseQuery(filtered);
+  record(scan, (test?.cost ?? 0n) * BigInt(data.length));
   return true;
 }

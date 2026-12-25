@@ -34,8 +34,8 @@ type engine struct {
 	// dirSynced is whether this single handle has made its file's directory entry durable; the first
 	// durable commit after open does it once (storage.syncDirectoryOnce, validated-cow.md §3).
 	dirSynced bool
-	// explainActual is non-nil only while EXPLAIN ANALYZE executes its inner statement. Execution
-	// records exact operator sub-meter snapshots here; ordinary statements pay only this nil check.
+	// Native plan capture and EXPLAIN ANALYZE share this checkpoint recorder.
+	// Kernel selection must never depend on whether it is installed.
 	explainActual *actualCostProfile
 	// explainMarkOnly makes the uncorrelated pass mark subqueries without running the key-bound
 	// ones, for DML EXPLAIN (markUncorrelatedForExplain).
@@ -190,6 +190,8 @@ type estimatorTouchedRelation struct {
 // the default, Unlimited sets no limit, and any other negative value makes Database.Session fail
 // with SQLSTATE 22023. Each limit has a Session setter of the same name.
 type SessionOptions struct {
+	// CapturePlan includes the selected read plan, estimates and inclusive costs in Rows.Stats.
+	CapturePlan bool
 	// Bindings supplies values to host functions. A duplicate key or invalid binding fails
 	// session creation with SQLSTATE 22023. See [SessionKey].
 	Bindings []SessionBinding
@@ -299,7 +301,8 @@ type sessionState struct {
 	// maxCost is the execution-cost ceiling (CLAUDE.md §13; spec/design/api.md §8), or 0 for
 	// unlimited. Bounds every statement run on this session: its Meter aborts 54P01 at a checkpoint if
 	// accrued cost reaches it. The primary guard for untrusted queries.
-	maxCost int64
+	maxCost     int64
+	capturePlan bool
 	// All meters and frozen cursors of one statement share this allocation account.
 	scalarBytes    *int64
 	maxScalarBytes int64
@@ -462,6 +465,7 @@ func newSessionWithOptions(opts SessionOptions, env *Environment) (sessionState,
 	}
 	s := sessionState{
 		maxCost:             opts.MaxCost,
+		capturePlan:         opts.CapturePlan,
 		maxScalarBytes:      opts.MaxScalarBytes,
 		maxQueryMemoryBytes: opts.MaxQueryMemoryBytes,
 		lifetimeMaxCost:     opts.LifetimeMaxCost,

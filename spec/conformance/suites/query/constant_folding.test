@@ -166,7 +166,7 @@ statement ok
 CREATE TABLE f (id i32 PRIMARY KEY, a i32, n i32 DEFAULT abs(-2) * (2 * 3), CHECK (a < 10 * 10))
 
 # ORDER BY and GROUP BY keys: `2 * 3` folds, so each key charges one `+` per row, not two.
-# cost: 10
+# cost: 34
 query I nosort
 SELECT id FROM t ORDER BY x + 2 * 3, id
 ----
@@ -174,7 +174,7 @@ SELECT id FROM t ORDER BY x + 2 * 3, id
 2
 3
 
-# cost: 13
+# cost: 73
 query II nosort
 SELECT x - 3 * 2, count(*) FROM t GROUP BY x - 3 * 2 ORDER BY 1
 ----
@@ -186,7 +186,7 @@ NULL
 1
 
 # A window PARTITION BY / ORDER BY key folds the same way.
-# cost: 16
+# cost: 40
 query II nosort
 SELECT id, row_number() OVER (PARTITION BY x * (1 - 1) ORDER BY id + (2 - 2)) FROM t ORDER BY id
 ----
@@ -200,13 +200,13 @@ SELECT id, row_number() OVER (PARTITION BY x * (1 - 1) ORDER BY id + (2 - 2)) FR
 # INSERT … VALUES slots, the column DEFAULT `abs(-2) * (2 * 3)` (wholly constant: abs is an immutable
 # call), and the CHECK `a < 10 * 10` fold as they resolve: per row the default charges nothing, the
 # CHECK one `<`.
-# cost: 2
+# cost: 34
 statement ok
 INSERT INTO f (id, a) VALUES (1, 4 * 5), (2, 9 - 1)
 
 # UPDATE assignments and RETURNING fold: `a = 7 * 7` assigns a constant, and RETURNING charges
 # only the `+` over the column (plus the CHECK's `<`).
-# cost: 6
+# cost: 22
 query II nosort
 UPDATE f SET a = 7 * 7 WHERE id = 1 RETURNING n, a + 1 * 1
 ----
@@ -357,7 +357,7 @@ SELECT id FROM t WHERE x = length(lower('abababababababababababababababababababa
 ----
 1
 
-# cost: 17
+# cost: 401
 query I nosort
 SELECT id FROM t WHERE x = length(lower('ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababc')) - 1019
 ----

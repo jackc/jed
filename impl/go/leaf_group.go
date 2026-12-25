@@ -223,7 +223,10 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 			at++
 			continue
 		}
-		if p.n == len(p.masks) {
+		// A mask for each additional key costs another pass over
+		// every value column. Switch to one ordinal per survivor
+		// sooner when sharing several integer reductions.
+		if p.n == len(p.masks) || (p.n == 5 && len(p.specs) > 1 && p.floatKeys == nil) {
 			return p.prepareDense(l, first, end, groups, survivors)
 		}
 		g := &p.masks[p.n]

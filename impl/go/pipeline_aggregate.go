@@ -24,7 +24,7 @@ func (p *inlinePipeline) aggregate() (emitter, error) {
 		return emitter{}, err
 	}
 	// Resume at the first uncommitted record. This is also the complete
-	// path for unsupported inputs, boundary folds and EXPLAIN ANALYZE.
+	// path for unsupported inputs, boundary folds.
 	for !p.child.done {
 		ok, err := p.nextInput()
 		if err != nil {
@@ -77,7 +77,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 	c := &p.child
 	m := c.meter
 	tools := c.eng.laneTools()
-	if c.done || p.left == 0 || c.profile != nil || c.scan.store.paging == nil ||
+	if c.done || p.left == 0 || c.scan.store.paging == nil ||
 		tools.relationsOff || tools.ceilingOff && !m.canBatchCosts() {
 		return nil
 	}
@@ -155,6 +155,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		for _, cost := range scan.charges[:n] {
 			charge += cost
 		}
+		producerCharge := charge
 		if charge >= left {
 			tools.typed.replayed++
 			return nil
@@ -234,6 +235,17 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 				}
 			}
 		}
+		if c.profile != nil {
+			p.producerCost += producerCharge
+			p.addScan(n, producerCharge-produced*(costs.RowProduced+scan.projectCost))
+			if produced > 0 {
+				for i := range p.stages {
+					p.stages[i].filterCost += chain[i].filterCost
+					p.stages[i].cost += chain[i].cost - chain[i].filterCost
+				}
+				p.consumerFilter += chain[len(chain)-1].filterCost
+			}
+		}
 		c.passed += passed
 		c.produced += produced
 		if cur.reverse {
@@ -279,6 +291,7 @@ func (r *typedReader) stagePipelineTotals(accs []*acc) {
 // Each link borrows just the slots its reader references. Window changes
 // stay provisional until every downstream expression and group probe succeeds.
 type batchLink struct {
+	filterCost        int64
 	reader            *typedReader
 	inputs            []*batchColumn
 	window            *pipelineWindow // nil for the final aggregate reader
@@ -337,6 +350,7 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 }
 
 func (link *batchLink) prepare(active *[4]uint64, n, count int, reverse bool) bool {
+	link.filterCost = 0
 	link.skipped, link.produced, link.cost = 0, 0, 0
 	if count == 0 {
 		return true
@@ -351,6 +365,7 @@ func (link *batchLink) prepare(active *[4]uint64, n, count int, reverse bool) bo
 			return false
 		}
 		link.cost = b.charge + r.batch.extra
+		link.filterCost = link.cost
 		r.batch.extra = 0
 		count = selectedCount(active)
 	}

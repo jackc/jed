@@ -12,7 +12,7 @@ statement ok
 CREATE TABLE dst (id i32 PRIMARY KEY, v i32)
 
 # The primary's predicate can move through both CTEs.
-# cost: 7
+# cost: 23
 query II nosort
 WITH c AS (SELECT id, v FROM src), d AS (SELECT * FROM c)
 INSERT INTO dst SELECT id, v FROM d WHERE id = 2 RETURNING id, v
@@ -21,7 +21,7 @@ INSERT INTO dst SELECT id, v FROM d WHERE id = 2 RETURNING id, v
 20
 
 # A statement-wide parameter still bounds a point read in an assignment.
-# cost: 8
+# cost: 24
 # params: 3
 query II nosort
 WITH c AS (SELECT id, v FROM src)
@@ -31,7 +31,7 @@ UPDATE dst SET v = (SELECT v FROM c WHERE id = $1) RETURNING id, v
 30
 
 # MERGE uses an ordinary derived source query.
-# cost: 10
+# cost: 26
 query II nosort
 WITH c AS (SELECT id, v FROM src)
 MERGE INTO dst USING (SELECT id, v FROM c WHERE id = 2) AS s ON dst.id = s.id
@@ -41,7 +41,7 @@ WHEN MATCHED THEN UPDATE SET v = s.v RETURNING dst.id, dst.v
 20
 
 # A writable CTE resolves this RETURNING subquery once for metadata before planning the write.
-# cost: 8
+# cost: 26
 query II nosort
 WITH c AS (SELECT id, v FROM src),
   ins AS (INSERT INTO dst VALUES (4, 0) RETURNING id, (SELECT v FROM c WHERE id = 4) AS x)
@@ -51,7 +51,7 @@ SELECT id, x FROM ins
 40
 
 # A CTE explicitly marked MATERIALIZED remains a buffer.
-# cost: 30
+# cost: 58
 query II nosort
 WITH c AS MATERIALIZED (SELECT id, v FROM src)
 UPDATE dst SET v = (SELECT v FROM c WHERE id = 4) WHERE id = 4 RETURNING id, v
@@ -60,7 +60,7 @@ UPDATE dst SET v = (SELECT v FROM c WHERE id = 4) WHERE id = 4 RETURNING id, v
 40
 
 # A reference from the INSERT plus a reference from the primary still means two.
-# cost: 40
+# cost: 80
 query II nosort
 WITH c AS (SELECT id, v FROM src),
   ins AS (INSERT INTO dst SELECT id, v FROM c WHERE id = 1 RETURNING id)
@@ -69,7 +69,7 @@ SELECT id, v FROM c WHERE id = 6
 6
 60
 
-# cost: 10
+# cost: 26
 query II nosort
 WITH c AS (SELECT id, v FROM src)
 DELETE FROM dst WHERE id IN (SELECT id FROM c WHERE id = 2) RETURNING id, v
@@ -105,7 +105,7 @@ INSERT INTO dst SELECT c.id, c.v FROM c CROSS JOIN d WHERE c.id = 5 RETURNING id
 50
 
 # A forward reference is the only use of c. The primary can push through both bodies.
-# cost: 7
+# cost: 23
 query II nosort
 WITH RECURSIVE d AS (SELECT * FROM c), c AS (SELECT id, v FROM src)
 INSERT INTO dst SELECT id, v FROM d WHERE id = 6 RETURNING id, v

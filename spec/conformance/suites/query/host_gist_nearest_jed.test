@@ -161,7 +161,7 @@ INSERT INTO steps SELECT i, i FROM generate_series(1,200) s(i)
 statement ok
 CREATE INDEX steps_part ON steps USING gist(band64(n)) WHERE id > 100
 
-# cost: 604
+# cost: 1004
 query I nosort
 SELECT id FROM steps ORDER BY band64(n) <^> '#9'::band64,id LIMIT 3
 ----

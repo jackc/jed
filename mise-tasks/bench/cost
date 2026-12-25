@@ -1,0 +1,33 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Profile Jed estimates, actual costs and timings on all three cores"
+#MISE depends=["bench:workloads:build"]
+#USAGE flag "--workloads <dir>" help="Also run the cases from a saved application manifest using prepared local data"
+#USAGE flag "--filter <names>" help="Comma-separated exact case names"
+#USAGE flag "--time-ms <ms>" help="Target per repeatable case (default 100)"
+#USAGE flag "--resume <dir>" help="Continue a cost run with its saved options"
+
+require_relative "../../scripts/lib/bench_cost_report"
+resume = ENV["usage_resume"]
+dir = resume || "bench/results/cost-#{Tasks.stamp}"
+BenchRun.lock do
+  if resume
+    abort "resume restores all options" if ENV.values_at("usage_filter", "usage_workloads", "usage_time_ms").any?
+    options = JSON.parse(File.read("#{dir}/options.json"))
+  else
+    options = {"workloads" => ENV["usage_workloads"], "filter" => ENV.fetch("usage_filter", "").split(","),
+               "time_ms" => BenchRun.time_ms(ENV.fetch("usage_time_ms", "100"))}
+    Dir.mkdir(dir)
+    BenchRun.write("#{dir}/options.json", JSON.pretty_generate(options))
+  end
+  warn "To resume: mise run bench:cost --resume #{dir}"
+  sources = {"standard" => ["bench/corpus", "bench/data"]}
+  sources["applications"] = [options["workloads"], "bench/data/workloads"] if options["workloads"]
+  names = sources.values.flat_map { |source, _| TomlRB.load_file("#{source}/benchmarks.toml").fetch("bench").map { |b| b["name"] } }
+  missing = options["filter"] - names
+  abort "unknown benchmark names: #{missing.join(', ')}" unless missing.empty?
+  sources.each do |suite, (source, data)|
+    BenchCost.collect("#{dir}/#{suite}", source, data, options.fetch("time_ms"), options.fetch("filter"), resume)
+  end
+end
+BenchCost.report(dir)

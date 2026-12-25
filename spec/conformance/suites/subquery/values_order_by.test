@@ -12,7 +12,7 @@ statement ok
 INSERT INTO t VALUES (1, 10), (2, 20)
 
 # ORDER BY an ordinal + LIMIT keeps the smallest rows.
-# cost: 7
+# cost: 13
 query I rowsort
 SELECT * FROM (VALUES (3), (1), (2) ORDER BY 1 LIMIT 2) AS v
 ----
@@ -20,8 +20,7 @@ SELECT * FROM (VALUES (3), (1), (2) ORDER BY 1 LIMIT 2) AS v
 2
 
 # ORDER BY a default column name, descending.
-# Per-row keys add 3 (cost.md §3 "sort_key / hash_key"): 5 before them.
-# cost: 8
+# cost: 14
 query IT rowsort
 SELECT * FROM (VALUES (3, 'a'), (1, 'b'), (2, 'c') ORDER BY column2 DESC LIMIT 1) AS v
 ----
@@ -29,7 +28,7 @@ SELECT * FROM (VALUES (3, 'a'), (1, 'b'), (2, 'c') ORDER BY column2 DESC LIMIT 1
 c
 
 # An expression key.
-# cost: 8
+# cost: 14
 query I rowsort
 SELECT * FROM (VALUES (3), (1), (2) ORDER BY column1 * -1 LIMIT 1) AS v
 ----
@@ -48,7 +47,7 @@ SELECT count(*) FROM (VALUES (3), (1), (2) OFFSET 1) AS v
 ----
 2
 
-# cost: 7
+# cost: 31
 query I rowsort
 SELECT * FROM (VALUES (3), (1), (2) ORDER BY 1 OFFSET 1) AS v
 ----
@@ -56,7 +55,7 @@ SELECT * FROM (VALUES (3), (1), (2) ORDER BY 1 OFFSET 1) AS v
 3
 
 # The rename list applies to the body's output; the outer query orders by the new name.
-# cost: 7
+# cost: 29
 query I nosort
 SELECT x FROM (VALUES (3), (1), (2) ORDER BY 1 DESC LIMIT 2) AS v (x) ORDER BY x
 ----
@@ -75,7 +74,7 @@ statement error 42P10
 SELECT * FROM (VALUES (3, 4), (1, 2) ORDER BY 3) AS v
 
 # A LATERAL VALUES body orders per outer row.
-# cost: 21
+# cost: 33
 query II rowsort
 SELECT t.id, v.x FROM t, LATERAL (VALUES (t.a), (t.a + 5), (t.a + 1) ORDER BY 1 DESC LIMIT 2) AS v (x)
 ----
@@ -90,7 +89,7 @@ SELECT t.id, v.x FROM t, LATERAL (VALUES (t.a), (t.a + 5), (t.a + 1) ORDER BY 1 
 
 # A scalar subquery inside the body's ORDER BY runs once, not once per body row
 # (subquery/fold_bodies.test).
-# cost: 5
+# cost: 9
 query I rowsort
 SELECT * FROM (VALUES (3), (1) ORDER BY (SELECT 1), 1 LIMIT 1) AS v
 ----

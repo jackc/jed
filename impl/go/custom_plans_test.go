@@ -334,3 +334,48 @@ func TestCustomPlanInsertValuesSlotSubquery(t *testing.T) {
 		}
 	}
 }
+
+// Distinct parameters with identical frequency observations must share a plan
+// while the executor and native instrumentation still see each binding.
+func TestCustomPlanFrequencyReuse(t *testing.T) {
+	s := mustSession(memDB(), SessionOptions{MaxCost: 250000000, CapturePlan: true})
+	defer s.Close()
+	seedItems(t, s)
+	mustExec(t, s, "CREATE TABLE ints (id bigint PRIMARY KEY, tags bigint[])")
+	mustExec(t, s, "INSERT INTO ints SELECT g, ARRAY[0,g] FROM generate_series(1,1000) AS g")
+	mustExec(t, s, "CREATE INDEX by_tag ON ints USING gin(tags)")
+	mustExec(t, s, "ANALYZE ints")
+	for _, tc := range []struct {
+		sql     string
+		entries int
+	}{
+		{"SELECT id FROM items WHERE cat = $1", 2},
+		{"SELECT id FROM ints WHERE tags @> ARRAY[$1::bigint] ORDER BY id", 2},
+		{"SELECT id FROM ints WHERE tags && ARRAY[$1::bigint] ORDER BY id", 2},
+		{"SELECT id FROM ints WHERE tags @> ARRAY[$1::bigint] ORDER BY id LIMIT $1", 8},
+		{"SELECT id FROM items WHERE cat = $1 AND $1 < 560", 8},
+	} {
+		sql := tc.sql
+		stmt, err := s.Prepare(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range []int64{510, 520, 530, 540, 550, 560, 570, 580, 590, 600} {
+			rows, c := drainValues(t, s, stmt, &stmt.sc, IntValue(v))
+			want, cost := runValues(t, s, sql, IntValue(v))
+			if !reflect.DeepEqual(rows, want) || c != cost {
+				t.Fatalf("%s (%d): cached results or charges differ", sql, v)
+			}
+		}
+		if n := stmt.sc.p.Load().memo.len(); n != tc.entries {
+			t.Errorf("%s: got %d memo entries, want %d", sql, n, tc.entries)
+		}
+		for _, v := range []Value{IntValue(0), IntValue(1), NullValue(), IntValue(520)} {
+			got, c := drainValues(t, s, stmt, &stmt.sc, v)
+			want, cost := runValues(t, s, sql, v)
+			if !reflect.DeepEqual(got, want) || c != cost {
+				t.Fatalf("%s (%v): results or charges differ after class change", sql, v)
+			}
+		}
+	}
+}

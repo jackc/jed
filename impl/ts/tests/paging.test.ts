@@ -12,6 +12,9 @@ import { close, create, EngineError, execute, loadEngine, open } from "../src/to
 import { createMemoryDatabase, residentLeaves } from "../src/file.ts";
 import type { Engine } from "../src/executor.ts";
 import type { Value } from "../src/lib.ts";
+import { Pager, ScanWindow } from "../src/pager.ts";
+import { MemoryBlockStore } from "../src/memoryblockstore.ts";
+import { runSync, runAsync } from "../src/execution.ts";
 
 function intOf(v: Value): bigint {
   if (v.kind !== "int") throw new Error("expected an int value");
@@ -282,3 +285,38 @@ function assertPoolBounded(db: Engine, budget: number): void {
   );
   assert.ok(leaves > 0, "no leaf resident after reading the table");
 }
+
+test("scan read-ahead respects gaps, ownership and demand error order", async () => {
+  const size = 16384;
+  const image = new Uint8Array(11 * size);
+  new DataView(image.buffer).setUint32(8, size);
+  for (let i = 2; i < 11; i++) image[i * size] = i;
+  class Device extends MemoryBlockStore {
+    readonly coalesceReads = true;
+    readonly reads: number[] = [];
+    override readAt(off: number, len: number) {
+      this.reads.push(len);
+      if (off + len > image.length) throw new Error("past EOF");
+      return super.readAt(off, len);
+    }
+    async readAtAsync(off: number, len: number) {
+      return this.readAt(off, len);
+    }
+  }
+  for (const run of [runSync, runAsync]) {
+    const store = new Device(image);
+    const pager = Pager.fromStore(store);
+    store.reads.length = 0;
+    const window = new ScanWindow();
+    window.pages = [2, 3, 4, 5, 6, 8, 9, 10, 11].map((page) => ({ page }));
+    const read = async (i: number) => run(pager.readBlockSteps(i, window));
+    const first = await read(2);
+    assert.equal(first.buffer.byteLength, size);
+    assert.equal((await read(3))[0], 3);
+    assert.equal((await read(6))[0], 6);
+    assert.equal((await read(8))[0], 8);
+    assert.deepEqual(store.reads, [4 * size, size, 4 * size, size]);
+    assert.equal(first[0], 2);
+    await assert.rejects(read(11), /past EOF/);
+  }
+});

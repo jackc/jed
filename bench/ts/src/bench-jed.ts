@@ -26,6 +26,7 @@ import {
   type Arg,
   Checksum,
   type ConcurrentOutcome,
+  type CostNode,
   type Engine,
   mainWith,
   readSidecar,
@@ -39,7 +40,9 @@ function benchLimit(key: string): bigint {
   return value;
 }
 
+const instrumentation = process.env.JED_BENCH_INSTRUMENTATION;
 const limits = {
+  capturePlan: instrumentation === "plan",
   maxCost: benchLimit("MAX_COST"),
   lifetimeMaxCost: benchLimit("LIFETIME_MAX_COST"),
   maxQueryMemoryBytes: benchLimit("MAX_QUERY_MEMORY_BYTES"),
@@ -92,6 +95,46 @@ class JedEngine implements Engine {
       throw new Error("invalid observer result");
     } finally {
       reader.close();
+    }
+  }
+
+  costProbe(slot: number, sql: string, args: Arg[]): CostNode[] {
+    const rows = this.sess.queryPrepared(this.stmts[slot], bindArgs(args));
+    try {
+      const nodes: CostNode[] = [];
+      const dml = sql.startsWith("EXPLAIN ANALYZE ");
+      for (const row of rows) {
+        if (!dml) continue;
+        const [depth, node, detail, n, est, actual] = row;
+        if (
+          depth.kind !== "int" ||
+          node.kind !== "text" ||
+          detail.kind !== "text" ||
+          n.kind !== "int" ||
+          est.kind !== "int" ||
+          actual.kind !== "int"
+        ) {
+          throw new Error("unexpected EXPLAIN ANALYZE row");
+        }
+        if (depth.int > 0n)
+          nodes.push([Number(depth.int) - 1, n.int, est.int, actual.int, node.text, detail.text]);
+      }
+      if (dml) return nodes;
+      const stats = rows.stats;
+      if (sql.startsWith("ALTER ")) return [[0, -1n, -1n, stats.actualCost, "Alter", ""]];
+      if (!stats.complete || stats.plan[0]?.actualCost !== stats.actualCost) {
+        throw new Error(`missing or inconsistent native profile for ${sql}`);
+      }
+      return stats.plan.map((p) => [
+        p.depth,
+        p.estimatedRows,
+        p.estimatedCost,
+        p.actualCost,
+        p.node,
+        p.detail,
+      ]);
+    } finally {
+      rows.close();
     }
   }
 
@@ -305,6 +348,16 @@ function drainRows(rows: Rows, sum: Checksum | null): number {
         }
       }
       sum.endRow();
+    }
+    if (instrumentation) {
+      const stats = rows.stats;
+      if (
+        !stats.complete ||
+        stats.actualRows !== n ||
+        stats.actualCost !== rows.cost ||
+        (limits.capturePlan && stats.plan[0]?.actualCost !== stats.actualCost)
+      )
+        throw new Error("invalid execution stats");
     }
     return n;
   } finally {

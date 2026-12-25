@@ -10,8 +10,8 @@ INSERT INTO sale VALUES (1,1,1.20,2,'a','bc'),(2,1,1.20,2,'ab','c'),(3,1,0,1,'a'
 # The low 64 bits of both wide coefficients are zero. The NULLs in
 # (NULL,0), (0,NULL) and (NULL,NULL) have different positions.
 # max_query_memory_bytes: 16384
-# max_cost: 147
-# cost: 146
+# max_cost: 287
+# cost: 286
 query IDII nosort
 SELECT k,d,count(*),sum(qty) FROM sale GROUP BY k,d ORDER BY k,d
 ----
@@ -84,8 +84,8 @@ NULL
 1
 
 # Four forwarded and computed components in an inline chain.
-# max_cost: 280
-# cost: 279
+# max_cost: 432
+# cost: 431
 query TIDDI nosort
 WITH a AS NOT MATERIALIZED (SELECT id,tag,k,d*qty AS p FROM sale ORDER BY id DESC LIMIT 10) SELECT tag,k,p+0.125,min(p),count(*) FROM (SELECT id,tag,k,p FROM a WHERE id>2) b GROUP BY tag,k,p+0.125,id%2 ORDER BY 3 DESC,2,1,5 LIMIT 2 OFFSET 3
 ----

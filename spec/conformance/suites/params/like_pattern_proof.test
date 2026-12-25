@@ -61,7 +61,7 @@ Full scan; touched=2
 9
 
 # params: 'ab%'
-# cost: 41
+# cost: 65
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE $1 ORDER BY b.w
 ----
@@ -72,7 +72,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE $1 ORDER BY b.w
 5
 501
 
-# cost: 41
+# cost: 65
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE 'ab%' ORDER BY b.w
 ----
@@ -126,7 +126,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE 'ab\'
 
 # An escape that pairs with the next character is safe: 'a\\b' matches the literal 'a\b'.
 # params: 'a\\b'
-# cost: 31
+# cost: 39
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE $1 ORDER BY b.w
 ----

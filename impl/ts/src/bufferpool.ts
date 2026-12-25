@@ -25,6 +25,10 @@ export function nodeBytes(node: PNode): number {
   return node.packed?.held ?? 8192;
 }
 
+// Owned by one traversal. Include hits in the prefix so a repeated
+// pass over a large table cannot cycle the whole pool (pager.md §3).
+export type ScanAdmission = { bytes: number };
+
 // A CLOCK cache from page id to a decoded leaf node, bounded in bytes.
 export class BufferPool {
   // capacity is the byte budget the resident leaves are charged against together (carried over to the
@@ -44,21 +48,29 @@ export class BufferPool {
   // getOrLoad returns the decoded node for page: a cache hit returns the cached node (setting its
   // reference bit), a miss calls load (read + decode the page), caches it — evicting one page under
   // CLOCK if at capacity — and returns it.
-  getOrLoad(page: number, load: () => PNode): PNode {
-    return runSync(this.getOrLoadSteps(page, () => ioSteps(load)));
+  getOrLoad(page: number, load: () => PNode, scan?: ScanAdmission): PNode {
+    return runSync(this.getOrLoadSteps(page, () => ioSteps(load), scan));
   }
 
-  *getOrLoadSteps(page: number, load: () => Steps<PNode>): Steps<PNode> {
+  *getOrLoadSteps(page: number, load: () => Steps<PNode>, scan?: ScanAdmission): Steps<PNode> {
     const i = this.index.get(page);
     if (i !== undefined) {
       this.slots[i].referenced = true;
+      if (scan) scan.bytes += this.slots[i].bytes;
       return this.slots[i].node;
     }
     const generation = this.generation;
     const node = yield* load();
     // A failed or canceled load changes no cache state. An invalidation during a suspended
     // load prevents its old decode from being installed into the newer cache generation.
-    if (generation === this.generation && !this.index.has(page)) this.insertSlot(page, node);
+    const prior = scan?.bytes ?? 0;
+    if (scan) scan.bytes += nodeBytes(node);
+    if (
+      (!scan || prior === 0 || scan.bytes <= this.capacity) &&
+      generation === this.generation &&
+      !this.index.has(page)
+    )
+      this.insertSlot(page, node);
     return node;
   }
 

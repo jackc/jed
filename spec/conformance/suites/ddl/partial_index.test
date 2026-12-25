@@ -40,7 +40,7 @@ CREATE INDEX pt_amt_active ON pt (amt) WHERE status = 'active'
 # GATED — the WHERE contains status = 'active' (the index predicate), so the amt = 30 access
 # predicate seeks the partial index: identical rows, LOWER cost (query.index_partial). A core that
 # ignored the partial index would compute the higher full-scan cost above.
-# cost: 130
+# cost: 154
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----
@@ -67,7 +67,7 @@ SELECT id FROM pt WHERE amt = 30 ORDER BY id
 statement ok
 INSERT INTO pt VALUES (11,'active',30)
 
-# cost: 173
+# cost: 205
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----
@@ -80,7 +80,7 @@ SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 statement ok
 UPDATE pt SET status = 'active' WHERE id = 8
 
-# cost: 216
+# cost: 256
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----
@@ -94,7 +94,7 @@ SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 statement ok
 UPDATE pt SET status = 'inactive' WHERE id = 3
 
-# cost: 173
+# cost: 205
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----
@@ -107,7 +107,7 @@ SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 statement ok
 DELETE FROM pt WHERE id = 7
 
-# cost: 130
+# cost: 154
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----

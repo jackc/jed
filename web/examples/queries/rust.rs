@@ -1,4 +1,4 @@
-use jed::Database;
+use jed::{Database, SessionOptions};
 
 fn main() -> jed::Result<()> {
     let db = Database::open("tracker.jed")?;
@@ -71,6 +71,22 @@ WHERE i.id IS NULL";
         row.get_by_name("title")
     })?;
     println!("{} issue(s): {names:?}", names.len());
+
+    let mut session = db.session(SessionOptions {
+        max_cost: 100_000,
+        capture_plan: true,
+        ..SessionOptions::default()
+    });
+    let mut rows = session.query("SELECT count(*) FROM issues", &[])?;
+    for row in rows.by_ref() {
+        println!("{:?}", row?);
+    }
+    let stats = rows.stats();
+    if stats.complete {
+        for op in stats.plan {
+            println!("{} {} {}", op.node, op.estimated_cost, op.actual_cost);
+        }
+    }
 
     Ok(())
 }

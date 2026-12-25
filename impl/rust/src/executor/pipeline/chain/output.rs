@@ -207,10 +207,13 @@ pub(super) fn finalize(
     mut folds: Vec<Fold>,
     totals: Vec<Vec<fixed::Total>>,
     plan: &SelectPlan,
-    meter: &Meter,
+    meter: &mut Meter,
 ) -> Result<GroupOutput> {
     let n = groups.len();
     let width = plan.group_keys.len();
+    if width != 0 {
+        meter.charge(n as i64 * COSTS.state_entry);
+    }
     let mut cols = Vec::with_capacity(width + folds.len());
     match groups {
         Groups::Whole => {}
@@ -271,9 +274,10 @@ impl GroupOutput {
     pub(crate) fn finalize(
         groups: Vec<(Row, Vec<Acc>)>,
         plan: &SelectPlan,
-        meter: &Meter,
+        meter: &mut Meter,
     ) -> Result<Self> {
         let n = groups.len();
+        meter.charge(n as i64 * COSTS.state_entry);
         let width = plan.group_keys.len();
         let mut cols: Vec<_> = (0..width + plan.agg_specs.len())
             .map(|_| Column::Null)
@@ -325,7 +329,6 @@ impl GroupOutput {
         let Self { mut cols, n } = self;
         if !plan.group_keys.is_empty()
             && !cols.iter().any(|c| matches!(c, Column::Other(_)))
-            && env.exec.explain_actual.borrow().is_none()
             && let Some((positions, charge)) = window(&mut cols, n, plan, work, env, meter)?
         {
             let remaining = positions.len();
@@ -483,6 +486,7 @@ fn attempt(
             payload.push(0);
         }
     }
+    let aggregate = meter.accrued;
     let bounded_sort = work.is_some() && !plan.order.is_empty();
     let overlap = if bounded_sort { original } else { 0 };
     if work.is_some_and(|w| bytes > w) || !charge.try_reserve_direct(bytes - original + overlap) {
@@ -532,6 +536,7 @@ fn attempt(
         charge.release(sorted);
     }
     meter.charge(cost);
+    crate::executor::charge_order_input(meter, plan, count);
     if count > 0 && !plan.order.is_empty() {
         meter.guard()?;
     }
@@ -542,6 +547,10 @@ fn attempt(
     }
     let positions = ordered_positions(cols, &keys, &slots, count, plan);
     meter.poll()?;
+    env.exec.record_actual_parent(plan, "Aggregate", aggregate);
+    if !plan.order.is_empty() {
+        env.exec.record_actual_parent(plan, "Sort", meter.accrued);
+    }
     Ok(Some((positions, charge)))
 }
 

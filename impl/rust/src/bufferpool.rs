@@ -145,6 +145,17 @@ impl<T: Weigh> BufferPool<T> {
         page_id: u32,
         load: impl FnOnce() -> Result<T>,
     ) -> Result<Arc<T>> {
+        self.get_or_load_after(page_id, 0, load)
+    }
+
+    /// Preserve a large scan's prefix. Hits and followers consume the
+    /// same traversal budget as faults, independent of other readers.
+    pub(crate) fn get_or_load_after(
+        &self,
+        page_id: u32,
+        prior: usize,
+        load: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
         let (flight, leader) = {
             let mut state = self.state.lock().expect("buffer pool mutex poisoned");
             if let Some(&i) = state.index.get(&page_id) {
@@ -175,6 +186,7 @@ impl<T: Weigh> BufferPool<T> {
                 .is_some_and(|current| Arc::ptr_eq(current, &flight));
             if !flight.is_invalidated()
                 && let Ok(value) = &result
+                && (prior == 0 || value.weigh() <= state.capacity.saturating_sub(prior))
             {
                 state.insert(page_id, Arc::clone(value));
             }
@@ -336,6 +348,27 @@ mod tests {
             loads.set(loads.get() + 1);
             Ok(v)
         }
+    }
+
+    #[test]
+    fn large_scans_preserve_their_prefix() {
+        let pool = BufferPool::<u32>::new(2);
+        let loads = Cell::new(0);
+        for _ in 0..3 {
+            let mut prior = 0;
+            for page in 1..=4 {
+                let value = pool
+                    .get_or_load_after(page, prior, counting(&loads, page))
+                    .unwrap();
+                assert_eq!(*value, page);
+                prior += value.weigh();
+            }
+        }
+        assert_eq!(loads.get(), 8);
+        assert!(pool.contains(1) && pool.contains(2));
+        assert_eq!(pool.resident(), 2);
+        pool.get_or_load(4, counting(&loads, 4)).unwrap();
+        assert!(pool.contains(4));
     }
 
     #[test]

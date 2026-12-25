@@ -153,7 +153,7 @@ In PostgreSQL's order (parse analysis, then `CreateTableAsRelExists`, then `into
 7. **`WITH DATA`**: the table is filled by running `INSERT INTO <db>.<name> <query>` in the same
    statement — the rows, their order (and so the synthetic rowids), the errors (`22012`, `22003`, …),
    and the **cost** are that `INSERT … SELECT`'s ([grammar.md](grammar.md) §24, [cost.md](cost.md)):
-   the query's accrued cost, storing being unmetered. A failure rolls the statement back with the
+   the query's accrued cost, plus ordinary insertion charges. A failure rolls the statement back with the
    table. The affected-row count is the number of rows inserted. **`WITH NO DATA`** stops after step
    6: cost `0`, no row count, and the query is never run, so its runtime errors cannot fire.
 

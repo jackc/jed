@@ -176,7 +176,7 @@ EXPLAIN SELECT id FROM t WHERE tags @> ARRAY[3] OR tags && ARRAY[5,7] OR 8 = ANY
 Filter
 conjuncts=1
 131
-5372
+9826
 1
 Scan t
 GIN bound: using t_tags_gin; touched=2

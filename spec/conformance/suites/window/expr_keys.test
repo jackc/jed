@@ -23,7 +23,7 @@ INSERT INTO we VALUES (1,1,1,1),(2,1,2,1),(3,2,1,2),(4,2,2,2),(5,3,0,1),(6,0,3,2
 # expression is materialized per row (one operator_eval each), so the cost includes that work — and
 # it is identical across every core (the cross-core cost contract, CLAUDE.md §8/§13).
 # names: id, rn, s
-# cost: 43
+# cost: 91
 query III nosort
 SELECT id, row_number() OVER (PARTITION BY a + b ORDER BY id) AS rn,
        sum(id) OVER (PARTITION BY a + b ORDER BY id) AS s
@@ -99,7 +99,7 @@ FROM we ORDER BY id
 # window key, resolved to its agg slot, NOT materialized) and PARTITION BY g % 2 (an expression
 # over the grouping column g, materialized) are both valid.
 # names: g, sa, rk, rn
-# cost: 33
+# cost: 73
 query IIII nosort
 SELECT g, sum(a) AS sa,
        rank() OVER (ORDER BY sum(a)) AS rk,

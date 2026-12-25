@@ -26,6 +26,11 @@ use crate::error::{EngineError, Result, SqlState};
 /// host knows only offsets and lengths. `Send` so the pager (held behind a `Mutex` in
 /// [`SharedPaging`](crate::paging)) can be shared across the concurrency layer's threads.
 pub(crate) trait BlockStore: Send {
+    /// Only local files opt into contiguous scan reads. Other hosts keep
+    /// their own page sharing, batching or fault injection semantics.
+    fn coalesce_reads(&self) -> bool {
+        false
+    }
     /// Read `len` bytes at byte `offset`. A short read past [`size`](BlockStore::size) is the host's
     /// error, surfaced as `58030 io_error` (hosts.md §2.1).
     fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>>;
@@ -104,6 +109,10 @@ impl FileBlockStore {
 }
 
 impl BlockStore for FileBlockStore {
+    fn coalesce_reads(&self) -> bool {
+        true
+    }
+
     fn skips_sync(&self) -> bool {
         self.no_sync
     }

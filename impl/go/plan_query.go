@@ -433,7 +433,7 @@ func (db *engine) planDmCte(lname string, body *cteBody, bindings []*cteBinding,
 // in list order (a later body sees the earlier buffers); (5) fold + EXECUTE the main body with the
 // CTE context. Cost composes like set operations — a sum of the parts.
 func (db *engine) runWith(wq *withQuery, params []Value) (selectResult, error) {
-	return db.runWithDeferred(wq, params, nil, nil)
+	return db.runWithDeferred(wq, params, nil, nil, nil)
 }
 
 // The sole expanded input accounts for every persistent relation in this WITH.
@@ -445,7 +445,7 @@ type cachedWith struct {
 	producer *selectPlan
 }
 
-func (db *engine) runWithDeferred(wq *withQuery, params []Value, fill *stmtCache, core *sharedCore) (selectResult, error) {
+func (db *engine) runWithDeferred(wq *withQuery, params []Value, fill *stmtCache, core *sharedCore, capture *[]PlanNode) (selectResult, error) {
 	bodyQ := wq.Body.AsQuery()
 	primary := ctePrimary{body: &wq.Body}
 	// A single direct reference plans this producer at the reference. Its
@@ -492,6 +492,9 @@ func (db *engine) runWithDeferred(wq *withQuery, params []Value, fill *stmtCache
 		return selectResult{}, err
 	}
 	modes := cteModes(bindings)
+	if capture != nil {
+		*capture = db.capturePlan(queryPlan{with: &withPlan{bindings: bindings, modes: modes, body: plan}})
+	}
 	buffers, totalCost, err := db.materializeCtes(bindings, modes, bound, cteCtx{}, nil)
 	if err != nil {
 		return selectResult{}, err
@@ -637,7 +640,7 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 		}
 		var units int64
 		for _, v := range row {
-			units += costs.HashKey * memPayloadBytes(v)
+			units += costs.HashKey * hashWork(memPayloadBytes(v))
 		}
 		if units == 0 {
 			return nil
@@ -2198,7 +2201,7 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 // globally-uncorrelated subquery once and folds it to a constant (preserving the once-only cost),
 // and finally EXECUTE against an empty outer-row environment. Correlated subqueries that survive
 // the fold are re-executed per outer row by the evaluator.
-func (db *engine) runQueryExpr(qe queryExpr, params []Value) (selectResult, error) {
+func (db *engine) runQueryExpr(qe queryExpr, params []Value, capture *[]PlanNode) (selectResult, error) {
 	planning := db.beginPlanning()
 	defer planning.end()
 	ptypes := &paramTypes{}
@@ -2221,6 +2224,9 @@ func (db *engine) runQueryExpr(qe queryExpr, params []Value) (selectResult, erro
 			return selectResult{}, err
 		}
 	}
+	if capture != nil {
+		*capture = db.capturePlan(plan)
+	}
 	var subqueryCost int64
 	if err := db.foldUncorrelatedInPlan(&plan, bound, cteCtx{}, &subqueryCost); err != nil {
 		return selectResult{}, err
@@ -2235,12 +2241,12 @@ func (db *engine) runQueryExpr(qe queryExpr, params []Value) (selectResult, erro
 
 // runSelect runs a lone SELECT — the entry point executeSelect and INSERT ... SELECT use.
 func (db *engine) runSelect(sel *selectStmt, params []Value) (selectResult, error) {
-	return db.runQueryExpr(queryExpr{Select: sel}, params)
+	return db.runQueryExpr(queryExpr{Select: sel}, params, nil)
 }
 
 // runSetOp runs a set operation as a top-level statement.
 func (db *engine) runSetOp(so *setOp, params []Value) (selectResult, error) {
-	return db.runQueryExpr(queryExpr{SetOp: so}, params)
+	return db.runQueryExpr(queryExpr{SetOp: so}, params, nil)
 }
 
 // planQuery resolves a query expression into an owned queryPlan against the scope chain (parent

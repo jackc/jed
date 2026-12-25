@@ -20,7 +20,7 @@ func TestLeafMultiIntegerAvg(t *testing.T) {
 		width := typ.classBodyWidth()
 		bias := uint64(1) << (8*width - 1)
 		for _, packed := range []bool{false, true} {
-			r := paxRegion{width: width, bitmap: make([]byte, (end+7)/8), isFOR: packed, forBase: bias - 90, forBW: 1, pfShift: 3}
+			r := paxRegion{exc: &paxExceptions{shift: 3}, width: width, bitmap: make([]byte, (end+7)/8), isFOR: packed, forBase: bias - 90, forBW: 1}
 			r.bitmap[10] = 0x40
 			want, ref := &acc{plan: planAvg}, newMeter()
 			for i := range end {
@@ -36,9 +36,9 @@ func TestLeafMultiIntegerAvg(t *testing.T) {
 				if !packed {
 					r.body = append(r.body, word...)
 				} else if exception {
-					r.pfMask |= 1 << (i >> r.pfShift)
-					r.pfRows = binary.BigEndian.AppendUint16(r.pfRows, uint16(i))
-					r.pfBodies = append(r.pfBodies, word...)
+					r.exc.mask |= 1 << (i >> r.exc.shift)
+					r.exc.rows = binary.BigEndian.AppendUint16(r.exc.rows, uint16(i))
+					r.exc.bodies = append(r.exc.bodies, word...)
 					r.forOff = append(r.forOff, 0)
 				} else {
 					r.forOff = append(r.forOff, byte(x+90))

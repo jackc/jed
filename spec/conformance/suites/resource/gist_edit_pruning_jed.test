@@ -14,8 +14,8 @@ CREATE INDEX b_g ON b USING gist(v band_ops)
 
 # Three units for the PK lookup, three to remove the old entry, three to
 # insert. An unnecessary visit to the left leaf would reach the ceiling.
-# max_cost: 10
-# cost: 9
+# max_cost: 26
+# cost: 25
 statement ok
 UPDATE b SET v='#6' WHERE id=5
 
@@ -33,19 +33,19 @@ statement ok
 CREATE INDEX b_pair ON b USING gist(v band_eq_ops, v band_ops)
 
 # max_query_memory_bytes: 16424
-# max_cost: 7
-# cost: 6
+# max_cost: 23
+# cost: 22
 statement ok
 DELETE FROM b WHERE id=5
 
 # The remaining right leaf has a single entry. Its first component would
 # reject its own key if the canonical test were applied to the wrong class.
-# cost: 7
+# cost: 23
 statement ok
 DELETE FROM b WHERE id=4
 
 # A single visit to the promoted leaf.
-# cost: 4
+# cost: 20
 statement ok
 DELETE FROM b WHERE id=3
 

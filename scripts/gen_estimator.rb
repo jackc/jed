@@ -53,6 +53,10 @@ def rust_file(data, units)
 
     pub const MAX_ESTIMATE: i64 = #{data.fetch('max_estimate')};
     pub const DEFAULT_DISTINCT_VALUES: i64 = #{data.fetch('default_distinct_values')};
+    pub const DEFAULT_STORED_ELEMENTS: i64 = #{data.fetch('default_stored_elements')};
+    pub const WIDE_COLUMN_BYTES: i64 = #{data.fetch('wide_column_bytes')};
+    pub const DEFAULT_PAYLOAD_BYTES: i64 = #{data.fetch('default_payload_bytes')};
+    pub const ADDITIONAL_KEY_BUCKETS: i64 = #{data.fetch('additional_key_buckets')};
     pub const DEFAULT_SRF_ROWS: i64 = #{data.fetch('default_srf_rows')};
     pub const DEFAULT_VARIABLE_KEY_BYTES: i64 = #{data.fetch('default_variable_key_bytes')};
     pub const DEFAULT_ARRAY_ELEMENTS: usize = #{data.fetch('default_array_elements')};
@@ -117,6 +121,10 @@ def go_file(data, units)
     const (
     \tmaxEstimate             int64 = #{data.fetch('max_estimate')}
     \tdefaultDistinctValues   int64 = #{data.fetch('default_distinct_values')}
+    \tdefaultStoredElements   int64 = #{data.fetch('default_stored_elements')}
+    \twideColumnBytes   int64 = #{data.fetch('wide_column_bytes')}
+    \tdefaultPayloadBytes   int64 = #{data.fetch('default_payload_bytes')}
+    \tadditionalKeyBuckets   int64 = #{data.fetch('additional_key_buckets')}
     \tdefaultSRFRows          int64 = #{data.fetch('default_srf_rows')}
     \tdefaultVariableKeyBytes int64 = #{data.fetch('default_variable_key_bytes')}
     \tdefaultArrayElements          = #{data.fetch('default_array_elements')}
@@ -180,6 +188,10 @@ def ts_file(data, units)
 
     export const MAX_ESTIMATE = #{data.fetch('max_estimate')}n;
     export const DEFAULT_DISTINCT_VALUES = #{data.fetch('default_distinct_values')}n;
+    export const DEFAULT_STORED_ELEMENTS = #{data.fetch('default_stored_elements')}n;
+    export const WIDE_COLUMN_BYTES = #{data.fetch('wide_column_bytes')}n;
+    export const DEFAULT_PAYLOAD_BYTES = #{data.fetch('default_payload_bytes')}n;
+    export const ADDITIONAL_KEY_BUCKETS = #{data.fetch('additional_key_buckets')}n;
     export const DEFAULT_SRF_ROWS = #{data.fetch('default_srf_rows')}n;
     export const DEFAULT_VARIABLE_KEY_BYTES = #{data.fetch('default_variable_key_bytes')}n;
     export const DEFAULT_ARRAY_ELEMENTS = #{data.fetch('default_array_elements')};

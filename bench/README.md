@@ -84,6 +84,48 @@ The terminal report accepts an explicit partial directory and returns a
 failure status to signal incomplete coverage. Automatic reports and diffs
 skip unfinished runs.
 
+## Cursor instrumentation
+
+After `mise run bench:setup`, run `mise run bench:instrumentation` to compare an
+ordinary drain, reading the cursor stats once, capturing the selected read
+plan with actual costs, and executing SQL `EXPLAIN ANALYZE`. The SQL mode
+returns plan rows and has a separate cross-core checksum. The task keeps
+statement and lifetime limits on, rotates mode order over four passes and
+reports median ns/op. The default target is 100 ms per case per pass, subject
+to iteration caps. Set `--time-ms` to change the target. The raw results and
+limits are saved under `bench/results/instrumentation-*`.
+
+## Cost calibration
+
+Run the native Jed drivers against prepared data. The optional application
+directory supplies the saved SQL and dataset manifests only. The task checks
+dataset fingerprints and makes fresh measurements. Pick a run with the desired
+taxi scale, tracker size and indexes. The default timing target is 100 ms.
+
+```sh
+mise run bench:cost --filter control_pk_range,full_scan_agg
+mise run bench:cost --workloads bench/results/WORKLOAD_RUN
+mise run bench:cost --resume bench/results/cost-RUN
+mise run bench:cost_report bench/results/cost-RUN
+```
+
+Each run writes `costs.csv`, `operators.csv` and `calibration.md`. The [calibration protocol](../spec/design/benchmarks.md#cost-calibration)
+uses a 250 million unit statement budget, one billion lifetime units and
+512 MiB of query memory. Timing runs use the regular prepared drivers.
+Profiling runs use separate processes and the same parameter stream. Reads
+skip the warmup bindings and drain up to eight bindings of the original prepared
+query with native plan capture. Each `profiles/*.jsonl` line holds the benchmark
+name and a list of `[depth, est_rows, est_cost, actual_cost, node, detail]`
+records. Depth zero identifies each statement total. DML uses EXPLAIN ANALYZE
+with its wrapper removed. ALTER supplies only the cursor cost, with -1 for
+both estimate fields. Treat plan details as sensitive. Nested costs are
+inclusive. `operators.csv` also identifies the source, binding, statement and
+parent and subtracts direct child charges for the operator's own cost. These
+costs do not measure operator timings. Write costs cover SQL
+in one initial operation, including all batch statements. They omit
+transaction controls and physical durability. Profiles record the observer
+query against the initial committed state before applying the edit.
+
 ## Typed execution
 
 `mise run bench:typed-executor` runs the [shared plan](typed-execution/plan.json)

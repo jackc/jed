@@ -109,7 +109,7 @@ n203
 
 # --- UPDATE / DELETE targets take the walk too -----------------------------------------------------
 
-# cost: 235
+# cost: 331
 query II rowsort
 UPDATE sd SET rank = rank + 1000 WHERE deleted_at IS NULL AND rank < 50 RETURNING id, rank
 ----
@@ -126,7 +126,7 @@ UPDATE sd SET rank = rank + 1000 WHERE deleted_at IS NULL AND rank < 50 RETURNIN
 75
 1048
 
-# cost: 482
+# cost: 546
 query I rowsort
 DELETE FROM sd WHERE deleted_at IS NULL AND name >= 'n275' RETURNING id
 ----
@@ -138,7 +138,7 @@ DELETE FROM sd WHERE deleted_at IS NULL AND name >= 'n275' RETURNING id
 # a bare boolean predicate estimates at the default boolean selectivity (on this un-analyzed table
 # the partial index's own `hot` conjunct is estimated structurally, 1/2, whatever the data), so this
 # DELETE's full scan is cheaper than walking the index with a point lookup (index_fetch) per entry
-# cost: 305
+# cost: 433
 query I rowsort
 DELETE FROM sd WHERE hot RETURNING id
 ----
@@ -192,7 +192,7 @@ SELECT count(*) FROM sa WHERE hot
 ----
 10
 
-# cost: 77
+# cost: 109
 query I rowsort
 DELETE FROM sa WHERE hot AND name < 'n2' RETURNING id
 ----

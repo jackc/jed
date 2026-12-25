@@ -106,7 +106,7 @@ INSERT INTO s SELECT n, NULL, 0 FROM generate_series(1001, 1100) AS n
 statement ok
 ANALYZE s
 
-# cost: 153
+# cost: 185
 query I nosort
 SELECT id FROM s WHERE x < 20 OR x >= 40 ORDER BY id
 ----
@@ -127,7 +127,7 @@ SELECT id FROM s WHERE x <= 40 OR x >= 40 ORDER BY id
 6
 
 # Mutation consumers gather the canonical union once from the pre-mutation state.
-# cost: 153
+# cost: 217
 statement ok
 UPDATE s SET v = v + 100 WHERE x < 20 OR x >= 40
 
@@ -138,7 +138,7 @@ UPDATE s SET v = v + 1 WHERE x <= 40 OR x >= 40
 statement ok
 DELETE FROM s WHERE id >= 1001
 
-# cost: 9
+# cost: 41
 statement ok
 DELETE FROM t WHERE id < 2 OR id >= 8
 

@@ -498,10 +498,10 @@ type leafSource interface {
 }
 
 // leafPrefetcher is a leafSource that benefits from read-ahead: one that fetches several pages in one
-// request (a page client over the stream transport, spec/design/page-service.md §5.3). prefetch is a
-// hint that the scan will fault these leaf pages next, in this order; it brings the ones not already
-// resident in with one request and leaves errors for the fault that follows. Invisible to cost, which
-// counts logical page reads (cost.md).
+// request. A page client batches missing pages (page-service.md §5.3).
+// A file scan can use the hint to combine adjacent reads on a later miss
+// (pager.md §3). In both cases, faults report errors in visit order and
+// cost counts logical reads.
 type leafPrefetcher interface {
 	prefetches() bool
 	prefetch(pages []pageRef)
@@ -511,7 +511,7 @@ type leafPrefetcher interface {
 const readAheadMax = 64
 
 // noReadAhead is what leafReadAhead.hint returns when the source does not prefetch: a count of descents
-// the caller never exhausts, so it never hints again.
+// the caller never exhausts, so it skips the remaining siblings of this node.
 const noReadAhead = int(^uint(0) >> 1)
 
 // leafReadAhead is a scan's read-ahead (spec/design/page-service.md §5.3): when the traversal descends
@@ -533,7 +533,7 @@ func (ra *leafReadAhead) hint(n *pnode, at func(k int) (int, bool), src leafSour
 		return noReadAhead
 	}
 	taken := 0
-	var pages []pageRef
+	pages := make([]pageRef, 0, ra.window)
 	for ; taken < ra.window; taken++ {
 		i, ok := at(taken)
 		if !ok {

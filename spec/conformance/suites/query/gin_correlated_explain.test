@@ -34,7 +34,7 @@ EXPLAIN SELECT o.id, (SELECT count(*) FROM d WHERE d.tags @> o.q) FROM o
 Scan o
 Full scan; touched=2
 20
-8981
+28661
 
 query ITT nosort
 EXPLAIN (COSTS false) SELECT o.id, (SELECT count(*) FROM d WHERE o.k = ANY(d.tags)) FROM o

@@ -1,0 +1,424 @@
+//! Whole-table reductions over bounded leaf spans. The caller owns scan
+//! progress, the group reservation and all logical aggregate charges.
+use super::*;
+use crate::pmap::Node;
+use std::ops::Range;
+
+#[derive(Default)]
+struct Column {
+    col: usize,
+    // COUNT(column) needs only the bitmap, including for wide fixed types.
+    values: Option<ScalarType>,
+    need_extrema: bool,
+    need_sum: bool,
+    count: i64,
+    sum: i64,
+    lo: i64,
+    hi: i64,
+}
+
+impl Column {
+    #[inline]
+    fn add(&mut self, x: i64) {
+        self.count += 1;
+        self.sum += x;
+        self.lo = self.lo.min(x);
+        self.hi = self.hi.max(x);
+    }
+
+    fn reset(&mut self) {
+        self.count = 0;
+        self.sum = 0;
+        self.lo = i64::MAX;
+        self.hi = i64::MIN;
+    }
+
+    fn reduce(
+        &mut self,
+        node: &Node,
+        range: Range<usize>,
+        test: Option<&pipeline::IntegerPredicate>,
+    ) {
+        self.reset();
+        let Some(ty) = self.values else {
+            self.count = match &node.packed {
+                Some(p) => range.len() - p.fixed_null_count(self.col, range),
+                None => range.filter(|&i| !node.col_is_null(i, self.col)).count(),
+            } as i64;
+            return;
+        };
+        // A plain signed word is a sign-flipped unsigned word minus its
+        // bias. A narrow run just shifts that origin by the stored base.
+        if let Some(p) = &node.packed
+            && let Some((base, width, bytes)) = p
+                .integer_run(self.col, range.clone())
+                .and_then(|run| run.dense())
+        {
+            let mut add = |x: i64| {
+                if test.is_none_or(|t| t.passes(Some(x))) {
+                    self.add(x);
+                }
+            };
+            match width {
+                0 => {
+                    add(base);
+                    self.count *= range.len() as i64;
+                    self.sum *= range.len() as i64;
+                }
+                1 => {
+                    for &x in bytes {
+                        add(base + i64::from(x));
+                    }
+                }
+                2 => {
+                    for b in bytes.chunks_exact(2) {
+                        add(base + i64::from(u16::from_be_bytes([b[0], b[1]])));
+                    }
+                }
+                4 if test.is_none() => {
+                    // The run has no NULLs or filter. Reduce the unsigned
+                    // words directly and apply the common bias just once.
+                    let words = bytes
+                        .chunks_exact(4)
+                        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                    self.count = range.len() as i64;
+                    if self.need_extrema {
+                        let (mut lo, mut hi, mut sum) = (u32::MAX, 0, 0i64);
+                        for x in words {
+                            lo = lo.min(x);
+                            hi = hi.max(x);
+                            if self.need_sum {
+                                sum += i64::from(x);
+                            }
+                        }
+                        self.lo = base + i64::from(lo);
+                        self.hi = base + i64::from(hi);
+                        self.sum = sum + base * self.count;
+                    } else {
+                        self.sum = words.map(i64::from).sum::<i64>() + base * self.count;
+                    }
+                }
+                4 => {
+                    for b in bytes.chunks_exact(4) {
+                        add(base + i64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])));
+                    }
+                }
+                _ => unreachable!("bound narrow integer width"),
+            }
+            return;
+        }
+        // A NULL bitmap does not require slot-by-slot page lookup.
+        if let Some(run) = node
+            .packed
+            .as_ref()
+            .and_then(|p| p.integer_run(self.col, range.clone()))
+        {
+            let mut values = [0i64; 256];
+            run.decode(&mut values[..range.len()]);
+            for &x in &values[..range.len()] {
+                if x != i64::MAX && test.is_none_or(|t| t.passes(Some(x))) {
+                    self.add(x);
+                }
+            }
+            return;
+        }
+        // Key-backed slots, exceptions and pending writes.
+        for i in range {
+            if let Some(x) = node.integer_at(i, self.col, ty)
+                && test.is_none_or(|t| t.passes(Some(x)))
+            {
+                self.add(x);
+            }
+        }
+    }
+}
+
+pub(super) struct WholeFold {
+    columns: Vec<Column>,
+    slots: Vec<Option<usize>>,
+    test: Option<pipeline::IntegerPredicate>,
+    has_sum: bool,
+    selection: Option<pipeline::selection::Selection>,
+    test_cost: i64,
+}
+
+impl WholeFold {
+    pub(super) fn bind(plan: &SelectPlan, types: &[ColType], params: &[Value]) -> Option<Self> {
+        let mut columns = Vec::<Column>::new();
+        let mut slots = Vec::with_capacity(plan.agg_specs.len());
+        let mut has_sum = false;
+        let integer = |c: usize| match types.get(c)? {
+            ColType::Scalar(t) if t.is_integer() && t.class_body_width() <= 4 => Some(*t),
+            _ => None,
+        };
+        let mut selection = None;
+        let test = if let Some(expr) = plan.filter.get() {
+            if let Some((col, test)) = pipeline::IntegerPredicate::bound_column(expr, params) {
+                columns.push(Column {
+                    col,
+                    values: Some(integer(col)?),
+                    ..Default::default()
+                });
+                Some(test)
+            } else {
+                selection = Some(pipeline::selection::Selection::bind(expr, types, params)?);
+                None
+            }
+        } else {
+            None
+        };
+        for spec in &plan.agg_specs {
+            if spec.plan == AggPlan::CountStar {
+                slots.push(None);
+                continue;
+            }
+            let col = operand_col(spec)?;
+            let idx = columns
+                .iter()
+                .position(|c| c.col == col)
+                .unwrap_or_else(|| {
+                    columns.push(Column {
+                        col,
+                        ..Default::default()
+                    });
+                    columns.len() - 1
+                });
+            match spec.plan {
+                AggPlan::Count => {
+                    crate::format::fixed_value_width(types.get(col)?)?;
+                }
+                AggPlan::SumInt | AggPlan::Min | AggPlan::Max => {
+                    columns[idx].values = Some(integer(col)?);
+                    columns[idx].need_extrema |= spec.plan != AggPlan::SumInt;
+                    columns[idx].need_sum |= spec.plan == AggPlan::SumInt;
+                    has_sum |= spec.plan == AggPlan::SumInt;
+                }
+                _ => return None,
+            }
+            slots.push(Some(idx));
+        }
+        Some(Self {
+            columns,
+            slots,
+            selection,
+            test_cost: test.as_ref().map_or(0, |t| t.cost()),
+            test,
+            has_sum,
+        })
+    }
+
+    // Decline before touching state if a live filter charge can trip the
+    // meter or a prefix could overflow even though the final sum fits.
+    pub(super) fn reduce(
+        &mut self,
+        node: &Node,
+        range: Range<usize>,
+        accs: &mut [Acc],
+        meter: &mut Meter,
+    ) -> Option<usize> {
+        let n = range.len() as i64;
+        let mut cost = self.test_cost * n;
+        if cost > 0 && meter.pending_trips(cost) {
+            return None;
+        }
+        if self.has_sum
+            && accs.iter().any(|a| match a {
+                Acc::SumInt { sum, .. } => {
+                    *sum < i64::MIN - n * i64::from(i32::MIN)
+                        || *sum > i64::MAX - n * i64::from(i32::MAX)
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        let kept = if let Some(filter) = &mut self.selection {
+            let (kept, units) = filter.select(node, range.clone(), meter)?;
+            cost = units;
+            for col in &mut self.columns {
+                col.reduce_rows(
+                    node,
+                    range.clone(),
+                    &filter.rows[..kept],
+                    filter.values(col.col),
+                );
+            }
+            kept as i64
+        } else {
+            if let Some(test) = &self.test
+                && self.columns.len() > 1
+            {
+                reduce_selected(node, range, test, &mut self.columns);
+            } else {
+                for col in &mut self.columns {
+                    col.reduce(node, range.clone(), self.test.as_ref());
+                }
+            }
+            if self.test.is_some() {
+                self.columns[0].count
+            } else {
+                n
+            }
+        };
+        if cost != 0 {
+            meter.charge(cost);
+        }
+        for (a, slot) in accs.iter_mut().zip(&self.slots) {
+            if let Acc::CountStar(count) = a {
+                *count += kept;
+                continue;
+            }
+            let col = &self.columns[slot.unwrap()];
+            if col.count == 0 {
+                continue;
+            }
+            match a {
+                Acc::Count(v) => *v += col.count,
+                Acc::SumInt { sum, seen } => {
+                    *sum += col.sum;
+                    *seen = true;
+                }
+                Acc::MinMax { cur, is_min, .. } => {
+                    let x = if *is_min { col.lo } else { col.hi };
+                    if let Some(Value::Int(old)) = cur {
+                        *old = if *is_min { x.min(*old) } else { x.max(*old) };
+                    } else {
+                        *cur = Some(Value::Int(x));
+                    }
+                }
+                _ => unreachable!("bound whole-table aggregate"),
+            }
+        }
+        Some(kept as usize)
+    }
+}
+
+// Offsets are relative to this prefix, so the 256-row checkpoint bounds
+// both the scratch and each index. Preserve row alignment across NULLs.
+fn reduce_selected(
+    node: &Node,
+    range: Range<usize>,
+    test: &pipeline::IntegerPredicate,
+    columns: &mut [Column],
+) {
+    let (key, rest) = columns.split_first_mut().unwrap();
+    let start = range.start;
+    let bind = |col| node.packed.as_ref()?.integer_run(col, range.clone());
+    let input = bind(key.col);
+    key.reset();
+    if let [other] = rest
+        && other.values.is_some()
+        && let Some((_, 4, left)) = input.as_ref().and_then(|r| r.dense())
+        && let Some((_, 4, right)) = bind(other.col).and_then(|r| r.dense())
+    {
+        other.reset();
+        if let Some((start, span)) = test.word_range() {
+            reduce_pair(left, right, start, span, key, other);
+        }
+        return;
+    }
+
+    let mut offsets = [0u8; 256];
+    if let Some(run) = input {
+        let mut values = [0i64; 256];
+        run.decode(&mut values[..range.len()]);
+        let kept = pipeline::selection::matching_rows(test, &values, range.len(), &mut offsets);
+        if key.need_sum || key.need_extrema {
+            for &j in &offsets[..kept] {
+                key.add(values[j as usize]);
+            }
+        } else {
+            key.count = kept as i64;
+        }
+    } else {
+        for j in 0..range.len() {
+            if let Some(x) = node.integer_at(start + j, key.col, key.values.unwrap())
+                && test.passes(Some(x))
+            {
+                offsets[key.count as usize] = j as u8;
+                key.add(x);
+            }
+        }
+    }
+    let selected = &offsets[..key.count as usize];
+    for col in rest {
+        col.reduce_rows(node, range.clone(), selected, None);
+    }
+}
+
+impl Column {
+    #[inline]
+    fn reduce_rows(
+        &mut self,
+        node: &Node,
+        range: Range<usize>,
+        selected: &[u8],
+        saved: Option<&[i64]>,
+    ) {
+        self.reset();
+        if let Some(xs) = saved {
+            for &j in selected {
+                let x = xs[j as usize];
+                if x != i64::MAX {
+                    self.add(x);
+                }
+            }
+        } else if let Some(ty) = self.values {
+            let start = range.start;
+            let input = node
+                .packed
+                .as_ref()
+                .and_then(|p| p.integer_run(self.col, range));
+            for &offset in selected {
+                let j = usize::from(offset);
+                let value = match &input {
+                    Some(run) => run.get(j),
+                    None => node.integer_at(start + j, self.col, ty),
+                };
+                if let Some(x) = value {
+                    self.add(x);
+                }
+            }
+        } else {
+            self.count = selected
+                .iter()
+                .filter(|&&offset| !node.col_is_null(range.start + usize::from(offset), self.col))
+                .count() as i64;
+        }
+    }
+}
+
+// The two dense inputs share both the comparison and the count. Keep
+// words in stored order through the reductions, then remove the bias.
+fn reduce_pair(
+    left: &[u8],
+    right: &[u8],
+    start: u32,
+    span: u32,
+    key: &mut Column,
+    other: &mut Column,
+) {
+    let (mut lo, mut hi) = (u32::MAX, 0);
+    let (mut min, mut max) = (u32::MAX, 0);
+    let (mut sum, mut total, mut count) = (0i64, 0i64, 0i64);
+    for (a, b) in left.chunks_exact(4).zip(right.chunks_exact(4)) {
+        let x = u32::from_be_bytes(a.try_into().unwrap());
+        let y = u32::from_be_bytes(b.try_into().unwrap());
+        let keep = x.wrapping_sub(start) <= span;
+        count += i64::from(keep);
+        lo = lo.min(if keep { x } else { u32::MAX });
+        min = min.min(if keep { y } else { u32::MAX });
+        let x = if keep { x } else { 0 };
+        let y = if keep { y } else { 0 };
+        hi = hi.max(x);
+        max = max.max(y);
+        sum += i64::from(x);
+        total += i64::from(y);
+    }
+    for (col, low, high, s) in [(key, lo, hi, sum), (other, min, max, total)] {
+        col.count = count;
+        col.lo = i64::from(low) - (1 << 31);
+        col.hi = i64::from(high) - (1 << 31);
+        col.sum = s - (count << 31);
+    }
+}

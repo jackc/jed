@@ -9,8 +9,8 @@ INSERT INTO t VALUES (1,'b',3,true),(2,'a',3,NULL),(3,'b',3,true),(4,'a',3,NULL)
 
 # Repeated text payloads count in both the set and survivor rows.
 # max_query_memory_bytes: 1000000
-# max_cost: 50
-# cost: 49
+# max_cost: 168
+# cost: 167
 query TIT nosort
 WITH c AS MATERIALIZED (SELECT tag,k FROM t)
 SELECT DISTINCT tag,k,tag FROM c ORDER BY tag,k LIMIT 3 OFFSET 1
@@ -27,8 +27,8 @@ b
 
 # The NULL tag survives deduplication but adds no COUNT membership.
 # max_query_memory_bytes: 1000000
-# max_cost: 46
-# cost: 45
+# max_cost: 88
+# cost: 87
 query I nosort
 WITH c AS MATERIALIZED (SELECT tag,k FROM t)
 SELECT count(DISTINCT tag) FROM c

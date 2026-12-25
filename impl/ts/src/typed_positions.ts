@@ -1,5 +1,6 @@
 // Positions span block and arm boundaries. Only the surviving window
 // crosses back to ordinary rows, with the original ordinal breaking ties.
+import { chargeOrderInput } from "./key_meter.ts";
 import { cancellationCheckpoint } from "./cancel.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_VALUE } from "./costs.ts";
@@ -136,6 +137,7 @@ export function* ownedWindow(data: IntegerBlocks, plan: SelectPlan, meter: Meter
       charge.release(seen.size * entry);
     } else if (n) charge.release(MEMORY_ENTRY);
     if (plan.phys.topK !== null) charge.release(Math.max(0, n - Number(plan.phys.topK)) * size);
+    chargeOrderInput(meter, plan, n);
     meter.charge(cost);
     const { start, end, row, get } = yield* select([data], plan);
     let i = start,

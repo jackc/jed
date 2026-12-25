@@ -13,6 +13,9 @@
 //! govern when a node splits (spec/fileformat/format.md). The store holds the column types and
 //! `cap` so it can compute weights ([`crate::format::record_size`]) the map itself never needs.
 
+use crate::bufferpool::Weigh;
+use crate::paging::ScanWindow;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Weak};
 
 use crate::catalog::ColType;
@@ -26,26 +29,48 @@ use crate::value::{Unfetched, Value};
 /// A stored row: one value per column, in column order.
 pub type Row = Vec<Value>;
 
+#[derive(Default)]
+struct ScanState {
+    bytes: Cell<usize>,
+    window: RefCell<ScanWindow>,
+}
+
 /// The buffer-pool leaf source for one store (spec/design/pager.md §4): faults a clean leaf page
 /// through this database's shared pool, decoding it with this table's column types. Built per call
 /// from the store's `paging` + `col_types` (disjoint field borrows, so it composes with a `&mut`
 /// mutation of `rows`). A store with no `paging` (in-memory) builds none and never faults.
 struct PagedSource<'a> {
+    scanned: Option<&'a ScanState>,
     paging: &'a Arc<SharedPaging>,
     shape: &'a Arc<crate::format::LeafShape>,
 }
 
 impl LeafSource for PagedSource<'_> {
     fn load_leaf(&self, page: crate::format::PageRef) -> Result<Arc<Node>> {
-        self.paging.fault_leaf(page, self.shape)
+        let Some(scan) = self.scanned else {
+            return self.paging.fault_leaf(page, self.shape);
+        };
+        let prior = scan.bytes.get();
+        let node = self.paging.fault_leaf_after(
+            page,
+            self.shape,
+            prior,
+            self.paging.coalesce.then_some(&scan.window),
+        )?;
+        scan.bytes.set(prior.saturating_add(node.weigh()));
+        Ok(node)
     }
 
     fn prefetches(&self) -> bool {
-        self.paging.batches_reads()
+        self.paging.batches_reads() || (self.scanned.is_some() && self.paging.coalesce)
     }
 
     fn prefetch(&self, pages: &[crate::format::PageRef]) {
-        self.paging.prefetch_leaves(pages, self.shape);
+        if let Some(scan) = self.scanned {
+            scan.window.borrow_mut().hint(pages);
+        } else {
+            self.paging.prefetch_leaves(pages, self.shape);
+        }
     }
 }
 
@@ -58,6 +83,7 @@ impl LeafSource for PagedSource<'_> {
 /// the cursor borrows nothing and is `'static`: a streaming `Rows` can own it and outlive the handle
 /// that produced it. Built by [`TableStore::store_scan`].
 pub(crate) struct StoreScan {
+    scanned: ScanState,
     store: TableStore,
     cursor: crate::pmap::RangeCursor,
 }
@@ -70,14 +96,14 @@ impl StoreScan {
     /// LIMIT short-circuit, cost.md §3). The returned row is **owned** (cloned out), eviction-safe
     /// under demand paging (pager.md §4), exactly like [`PMap::iter`].
     pub(crate) fn next(&mut self) -> Result<Option<(Vec<u8>, Row)>> {
-        let src = make_src(&self.store.paging, &self.store.shape);
+        let src = scan_src(&self.store.paging, &self.store.shape, &self.scanned);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         self.cursor.next(src_ref)
     }
 
     /// SELECT's row-only pull: identical traversal without cloning an unused storage key.
     pub(crate) fn next_row(&mut self) -> Result<Option<Row>> {
-        let src = make_src(&self.store.paging, &self.store.shape);
+        let src = scan_src(&self.store.paging, &self.store.shape, &self.scanned);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         self.cursor.next_row(src_ref)
     }
@@ -86,7 +112,7 @@ impl StoreScan {
     /// window's recycled rows, extensibility.md §4.2.1): `false` at the end. On error `out` holds a
     /// partial row the caller must discard.
     pub(crate) fn next_row_into(&mut self, out: &mut Row) -> Result<bool> {
-        let src = make_src(&self.store.paging, &self.store.shape);
+        let src = scan_src(&self.store.paging, &self.store.shape, &self.scanned);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         self.cursor.next_row_into(src_ref, out)
     }
@@ -99,7 +125,7 @@ impl StoreScan {
         &mut self,
         visit: impl FnOnce(&crate::pmap::Node, usize) -> Result<bool>,
     ) -> Result<bool> {
-        let src = make_src(&self.store.paging, &self.store.shape);
+        let src = scan_src(&self.store.paging, &self.store.shape, &self.scanned);
         self.cursor
             .try_slot(src.as_ref().map(|s| s as &dyn LeafSource), visit)
     }
@@ -109,7 +135,7 @@ impl StoreScan {
         width: usize,
         visit: &mut dyn FnMut(&crate::pmap::Node, std::ops::Range<usize>) -> Result<bool>,
     ) -> Result<()> {
-        let src = make_src(&self.store.paging, &self.store.shape);
+        let src = scan_src(&self.store.paging, &self.store.shape, &self.scanned);
         self.cursor
             .fold_prefix(src.as_ref().map(|s| s as &dyn LeafSource), width, visit)
     }
@@ -158,7 +184,25 @@ fn make_src<'a>(
     paging: &'a Option<Arc<SharedPaging>>,
     shape: &'a Arc<crate::format::LeafShape>,
 ) -> Option<PagedSource<'a>> {
-    paging.as_ref().map(|p| PagedSource { paging: p, shape })
+    paging.as_ref().map(|p| PagedSource {
+        paging: p,
+        shape,
+        scanned: None,
+    })
+}
+
+// The cursor owns the counter across pulls. Page-service prefetch keeps
+// its existing batched admission policy.
+fn scan_src<'a>(
+    paging: &'a Option<Arc<SharedPaging>>,
+    shape: &'a Arc<crate::format::LeafShape>,
+    scanned: &'a ScanState,
+) -> Option<PagedSource<'a>> {
+    let mut src = make_src(paging, shape)?;
+    if !src.paging.batches_reads() {
+        src.scanned = Some(scanned);
+    }
+    Some(src)
 }
 
 /// A single table's rows, keyed by encoded primary key. Cloning is O(1) and yields an
@@ -816,7 +860,19 @@ impl TableStore {
         b: &KeyBound,
         visit: &mut dyn FnMut(&crate::pmap::Node, usize) -> Result<()>,
     ) -> (usize, usize, Result<()>) {
-        let src = make_src(&self.paging, &self.shape);
+        self.fold_ranges(b, &mut |n, i, _| {
+            visit(n, i)?;
+            Ok(1)
+        })
+    }
+
+    pub(crate) fn fold_ranges(
+        &self,
+        b: &KeyBound,
+        visit: &mut dyn FnMut(&Node, usize, usize) -> Result<usize>,
+    ) -> (usize, usize, Result<()>) {
+        let scanned = ScanState::default();
+        let src = scan_src(&self.paging, &self.shape, &scanned);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         self.rows.fold_scan(b, src_ref, visit)
     }
@@ -1156,6 +1212,7 @@ impl TableStore {
     /// This is what lets a streaming `Rows` cursor outlive the handle that produced it.
     pub(crate) fn store_scan(&self, b: KeyBound, reverse: bool) -> StoreScan {
         StoreScan {
+            scanned: ScanState::default(),
             cursor: self.rows.range_cursor(b, reverse),
             store: self.clone(),
         }

@@ -114,6 +114,13 @@ func countNulls(vals []Value, wantNulls bool) int {
 // out-of-shape request; the builders are non-strict (a NULL array argument is the identity/empty,
 // NOT a propagated NULL). The resolver guarantees the array operand is an array or NULL.
 func evalArrayFunc(fn arrayFunc, vals []Value, m *costMeter) (Value, error) {
+	if (fn == afContains || fn == afContainedBy || fn == afOverlaps) && vals[0].kind == ValArray && vals[1].kind == ValArray {
+		a, b := int64(len(vals[0].arrayVal().Elements)), int64(len(vals[1].arrayVal().Elements))
+		m.Charge(arrayTraversal(a, b))
+		if err := m.Guard(); err != nil {
+			return Value{}, err
+		}
+	}
 	switch fn {
 	case afNdims:
 		if vals[0].kind == ValNull {
@@ -3596,6 +3603,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			if vals[0].isBytea() {
 				return IntValue(int64(len(vals[0].str()))), nil
 			}
+			m.Charge(costs.ValueBlock * int64(len(vals[0].str())/8))
 			// length(bpchar) ignores the trailing spaces (bpchar.md §7).
 			if vals[0].kind == ValBpchar {
 				return IntValue(int64(utf8.RuneCountInString(bpcharTrim(vals[0].str())))), nil
@@ -5950,3 +5958,5 @@ func (e *rExpr) checkHostOut(hf *hostFuncEntry, out Value) (Value, error) {
 	}
 	return out, nil
 }
+
+func arrayTraversal(a, b int64) int64 { return costs.ValueBlock * (4*(a+b) + a*b) }

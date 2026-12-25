@@ -26,7 +26,7 @@ statement error 42803
 SELECT * FROM t GROUP BY CUBE(a, b)
 
 # Every column grouped, in an order unlike the table's: each output column reads ITS key.
-# cost: 7
+# cost: 67
 query III nosort
 SELECT * FROM t GROUP BY b, a, id ORDER BY id
 ----
@@ -41,7 +41,7 @@ SELECT * FROM t GROUP BY b, a, id ORDER BY id
 300
 
 # Grouping by the primary key makes every column of the table functionally dependent on it.
-# cost: 7
+# cost: 67
 query III nosort
 SELECT * FROM t GROUP BY id ORDER BY id
 ----
@@ -55,7 +55,7 @@ SELECT * FROM t GROUP BY id ORDER BY id
 20
 300
 
-# cost: 7
+# cost: 67
 query III nosort
 SELECT t.* FROM t GROUP BY id ORDER BY id
 ----
@@ -70,7 +70,7 @@ SELECT t.* FROM t GROUP BY id ORDER BY id
 300
 
 # The qualified star mixes with other items.
-# cost: 10
+# cost: 70
 query IIII nosort
 SELECT t.*, count(*) FROM t GROUP BY id, a, b ORDER BY id
 ----
@@ -87,7 +87,7 @@ SELECT t.*, count(*) FROM t GROUP BY id, a, b ORDER BY id
 300
 1
 
-# cost: 9
+# cost: 61
 query III nosort
 SELECT * FROM t GROUP BY a, b, id HAVING a = 10 ORDER BY id
 ----
@@ -98,7 +98,7 @@ SELECT * FROM t GROUP BY a, b, id HAVING a = 10 ORDER BY id
 10
 200
 
-# cost: 7
+# cost: 67
 query III nosort
 SELECT * FROM t GROUP BY id, a, b ORDER BY b DESC
 ----
@@ -113,7 +113,7 @@ SELECT * FROM t GROUP BY id, a, b ORDER BY b DESC
 100
 
 # A ROLLUP over every column: a column grouped away in a row's set projects as NULL.
-# cost: 14
+# cost: 202
 query III nosort
 SELECT * FROM t GROUP BY ROLLUP(id, a, b) ORDER BY id, a, b
 ----
@@ -153,7 +153,7 @@ statement error 42803
 SELECT * FROM t GROUP BY ROLLUP(id) ORDER BY id
 
 # A grouped query that also windows evaluates `*` over the grouped row.
-# cost: 7
+# cost: 67
 query III nosort
 SELECT * FROM t GROUP BY id WINDOW w AS (ORDER BY sum(b)) ORDER BY id
 ----
@@ -167,7 +167,7 @@ SELECT * FROM t GROUP BY id WINDOW w AS (ORDER BY sum(b)) ORDER BY id
 20
 300
 
-# cost: 16
+# cost: 76
 query IIII nosort
 SELECT t.*, sum(b) OVER w FROM t GROUP BY id WINDOW w AS (ORDER BY sum(b)) ORDER BY id
 ----
@@ -185,7 +185,7 @@ SELECT t.*, sum(b) OVER w FROM t GROUP BY id WINDOW w AS (ORDER BY sum(b)) ORDER
 600
 
 # A join: the qualified star of one relation under the other's grouping.
-# cost: 16
+# cost: 80
 query III nosort
 SELECT l.* FROM t l JOIN t r ON l.id = r.id GROUP BY l.id, r.id ORDER BY l.id
 ----
@@ -199,7 +199,7 @@ SELECT l.* FROM t l JOIN t r ON l.id = r.id GROUP BY l.id, r.id ORDER BY l.id
 20
 300
 
-# cost: 16
+# cost: 80
 query III nosort
 SELECT l.* FROM t l JOIN t r ON l.id = r.id GROUP BY l.id ORDER BY l.id
 ----

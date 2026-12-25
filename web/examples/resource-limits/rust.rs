@@ -3,6 +3,7 @@ use jed::{Database, SessionOptions};
 fn main() -> jed::Result<()> {
     let db = Database::open("tracker.jed")?;
 
+    // Each distinct event name incurs a state charge. Only unique names reach the sort.
     // Work limits are checked at bounded checkpoints. A final batch can cross
     // a limit, but the debit stops at the first exhausted budget.
     //   max_cost          — a per-STATEMENT ceiling: one runaway query aborts 54P01.

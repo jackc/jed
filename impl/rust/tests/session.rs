@@ -77,10 +77,10 @@ fn additional_session_shares_storage_with_independent_settings() {
 
     // A second session with its own cost ceiling — `a`'s is untouched.
     let mut s = db.session(SessionOptions {
-        max_cost: 5,
+        max_cost: 21,
         ..SessionOptions::default()
     });
-    assert_eq!(s.max_cost(), 5);
+    assert_eq!(s.max_cost(), 21);
     assert_eq!(a.max_cost(), 0);
 
     // It sees `a`'s committed data (committed storage is shared via the core).

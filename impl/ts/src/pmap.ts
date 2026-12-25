@@ -21,7 +21,7 @@
 
 import { type Cap, capPtr } from "./cap.ts";
 import type { ColType } from "./catalog.ts";
-import type { CompressMemo } from "./format.ts";
+import type { CompressMemo, FixedRegion } from "./format.ts";
 import type { Row } from "./storage.ts";
 import type { Value } from "./value.ts";
 import { leafPrefixSaving } from "./leaf_compact.ts";
@@ -82,6 +82,10 @@ export interface PackedLeaf {
   // +Infinity for NULL; NaN when the value must be read through col/colNow (another column class
   // or a magnitude of 2^53 or more). Includes elided integer keys. No value is built.
   numSlot(i: number, c: number): number;
+  // Borrow a narrow numeric region with plain or exception-free offset slots.
+  narrowRegion(c: number): FixedRegion | undefined;
+  // NULL bits in [first, end) of a bound fixed-width column.
+  fixedNullCount(c: number, first: number, end: number): number;
   // Same contract for one borrowed range. Use numSlot if this layout has no bound reader.
   bindNumSlot(c: number): ((i: number) => number) | undefined;
   // The retained page payload (packed-leaf.md §11 Track A4).

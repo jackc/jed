@@ -16,7 +16,7 @@ INSERT INTO we VALUES (1, 10, 5), (2, 10, 3), (3, 20, 7), (4, 20, 1), (5, 20, 4)
 # A window aggregate folds over an AGGREGATE result: sum(sum(x)) OVER () is the grand total of every
 # group's sum (29), constant across the grouped rows. The inner sum(x) is the per-group sum.
 # names: g, s, tot
-# cost: 28
+# cost: 88
 query IID nosort
 SELECT g, sum(x) AS s, sum(sum(x)) OVER () AS tot FROM we GROUP BY g ORDER BY g
 ----

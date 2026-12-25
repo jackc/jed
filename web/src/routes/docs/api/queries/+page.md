@@ -115,6 +115,31 @@ How a row arrives depends on the idiom:
   (or `undefined`) and `all` gives an array, both through promises. `query` yields positional
   typed values through async iteration with bounded batch fetching.
 
+### Execution statistics
+
+Use Go `rows.Stats()`, Rust `rows.stats()`, or TypeScript `rows.stats` to inspect a
+query without fetching another row. The snapshot gives you the number of rows
+delivered, the execution cost so far and whether iteration reached the end
+successfully. A cursor closed early or stopped by an error stays incomplete.
+In the TypeScript worker the cost can include rows fetched ahead of the application.
+
+For estimates and actual costs by operator, enable `CapturePlan` in Go, `capture_plan` in Rust, or
+`capturePlan` in TypeScript on the session. The first entry in the plan gives
+the estimated rows and cost for the query. Each following entry describes an
+operator, with depth showing how the operators nest. After successful exhaustion,
+each entry reports its inclusive cost in `ActualCost` (Go), `actual_cost` (Rust)
+or `actualCost` (TypeScript). The root equals the final cursor cost. Each parent
+already includes the work below it, so adding the entries would double count.
+Before completion, use the cursor total and ignore the zeroes on the nodes.
+[EXPLAIN ANALYZE](../../sql/explain/) uses the same operator measurements.
+
+Plan capture defaults to off. Repeated prepared reads can reuse a captured plan.
+Queries that need fresh estimates pay for that work at each execution.
+A `WITH` or set operation supplies its plan on the first pull. The list is empty
+for commands without a captured plan and when worker transport limits leave
+insufficient space. Plan details can contain literals, so treat them like SQL
+when logging.
+
 ### NULL
 
 SQL `NULL` needs an explicit home, so it can't silently become a zero. Each layer has a nullable

@@ -169,24 +169,24 @@ EXPLAIN SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c, n DESC LIMIT 2
 Limit
 limit=2
 2
-13
+93
 1
 Distinct
 on=1
 10
-11
+91
 2
 Sort
 keys=2
 10
-11
+91
 3
 Scan o
 Full scan; touched=3
 10
 11
 
-# cost: 13
+# cost: 93
 query III nosort
 SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c, n DESC LIMIT 2
 ----
@@ -198,7 +198,7 @@ SELECT DISTINCT ON (c) c, n, amt FROM o ORDER BY c, n DESC LIMIT 2
 21
 
 # An expression key always sorts.
-# cost: 23
+# cost: 103
 query III nosort
 SELECT DISTINCT ON (c + 0) c, n, amt FROM o ORDER BY c + 0, n LIMIT 2
 ----
@@ -274,7 +274,7 @@ SELECT DISTINCT ON (k) k, at, id FROM ev WHERE k >= 97 ORDER BY k, at
 199
 
 # The same rows through the sort: `k + 0` defeats the index.
-# cost: 6065
+# cost: 6545
 query III nosort
 SELECT DISTINCT ON (k + 0) k, at, id FROM ev WHERE k + 0 >= 97 ORDER BY k + 0, at LIMIT 2
 ----

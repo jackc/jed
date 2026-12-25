@@ -14,7 +14,7 @@ INSERT INTO src VALUES (1, 1.5, 'ab'), (2, 2.25, 'cd'), (3, 10, NULL)
 
 # --- the forms --------------------------------------------------------------------------------------
 
-# cost: 7
+# cost: 55
 statement ok
 SELECT id, price, name INTO s1 FROM src
 

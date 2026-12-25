@@ -78,7 +78,7 @@ NULL
 NULL
 NULL
 
-# cost: 43
+# cost: 59
 query IT nosort
 SELECT d.id, jt.tag FROM docs d, JSON_TABLE(d.body, '$.tags[*]' COLUMNS (tag text PATH '$')) jt ORDER BY d.id, jt.tag
 ----

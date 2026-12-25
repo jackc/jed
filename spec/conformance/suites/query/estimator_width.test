@@ -1,0 +1,226 @@
+# Public plan estimates for known keys, mixed statistics and variable work
+# (estimator.md §§7, 11.1). EXPLAIN costs are Jed-specific.
+# requires: ddl.create_table, ddl.primary_key, maintenance.analyze, maintenance.analyze_gin_terms, dml.insert_select, dml.insert_multi_row, query.select, query.set_returning, query.explain, query.explain_analyze, query.group_by, query.grouping_sets, query.distinct, query.order_by, query.aggregates, query.aggregate_distinct, query.where_eq, query.logical_connectives, expr.arithmetic, types.i32, types.i64, types.boolean, types.boolean_storable, types.text, types.array, func.unnest, func.array, func.array_containment
+
+statement ok
+CREATE TABLE observations (id bigint PRIMARY KEY, flag boolean, label text, tags i32[])
+
+statement ok
+INSERT INTO observations SELECT g,g%2=0,'abcdefghijklmnop',ARRAY[1,2] FROM generate_series(1, 500) g
+
+# Single-table primary key cardinality does not stop at the default.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(DISTINCT id) FROM observations
+----
+0
+Analyze
+cost=7002 rows=1
+1
+7002
+7002
+1
+Aggregate
+groups=0 aggs=1
+1
+7002
+7002
+2
+Scan observations
+Full scan; touched=1
+500
+501
+501
+
+# An unanalyzed boolean has at most three buckets including NULL.
+query ITTII nosort
+EXPLAIN SELECT flag,count(*) FROM observations GROUP BY flag
+----
+0
+Aggregate
+groups=1 aggs=1
+3
+1040
+1
+Scan observations
+Full scan; touched=1
+500
+501
+
+# A compound projection that includes the entire key is unique.
+query ITTII nosort
+EXPLAIN SELECT DISTINCT flag,id FROM observations
+----
+0
+Distinct
+-
+500
+7001
+1
+Scan observations
+Full scan; touched=2
+500
+501
+
+# Unanalyzed text has the default payload width.
+query ITTII nosort
+EXPLAIN SELECT sum(length(label)) FROM observations
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+2002
+1
+Scan observations
+Full scan; touched=1
+500
+501
+
+statement ok
+ANALYZE observations
+
+# The observed non-NULL width replaces the fallback.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT sum(length(label)) FROM observations
+----
+0
+Analyze
+cost=2502 rows=1
+1
+2502
+2502
+1
+Aggregate
+groups=0 aggs=1
+1
+2502
+2502
+2
+Scan observations
+Full scan; touched=1
+500
+501
+501
+
+# A full-population two-term array fact and a one-element constant.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM observations WHERE tags @> ARRAY[1]
+----
+0
+Analyze
+cost=8502 rows=1
+1
+8502
+8502
+1
+Aggregate
+groups=0 aggs=1
+1
+8502
+8502
+2
+Filter
+conjuncts=1
+500
+8001
+8001
+3
+Scan observations
+Full scan; touched=1
+500
+501
+501
+
+# Cardinalities of the two nonempty sets and one grand total add separately.
+query ITTII nosort
+EXPLAIN SELECT flag,label,count(*) FROM observations GROUP BY GROUPING SETS ((flag,label),(label),())
+----
+0
+Aggregate
+groups=2 aggs=1; sets=3
+4
+11041
+1
+Scan observations
+Full scan; touched=2
+500
+501
+
+# Two flag values and at most 26 signed remainder buckets including NULL.
+query ITTII nosort
+EXPLAIN SELECT flag, id%13, count(*) FROM observations GROUP BY flag, id%13
+----
+0
+Aggregate
+groups=2 aggs=1
+52
+2177
+1
+Scan observations
+Full scan; touched=2
+500
+501
+
+# Distinct aggregate state uses the two analyzed flag values.
+query ITTII nosort
+EXPLAIN SELECT count(DISTINCT flag) FROM observations
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1026
+1
+Scan observations
+Full scan; touched=1
+500
+501
+
+# Payload work for sorting is charged on every candidate.
+query ITTII nosort
+EXPLAIN SELECT label FROM observations ORDER BY label
+----
+0
+Sort
+keys=1
+500
+14001
+1
+Scan observations
+Full scan; touched=1
+500
+501
+
+# A flat constructor supplies the number of generated rows.
+query ITTII nosort
+EXPLAIN SELECT * FROM unnest(ARRAY[7,9])
+----
+0
+SRF unnest
+-
+2
+5
+
+# An all-NULL population has no non-NULL argument states.
+statement ok
+CREATE TABLE absent (id bigint PRIMARY KEY, v text)
+
+statement ok
+INSERT INTO absent VALUES (1,NULL),(2,NULL)
+
+statement ok
+ANALYZE absent
+
+query ITTII nosort
+EXPLAIN SELECT count(DISTINCT v) FROM absent
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+6
+1
+Scan absent
+Full scan; touched=1
+2
+3

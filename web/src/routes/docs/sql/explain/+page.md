@@ -394,9 +394,11 @@ the side an outer join preserves stays in the `ON`.
 Plain `EXPLAIN` only **plans** the statement — it never runs it, so `EXPLAIN DELETE …` deletes
 nothing. `EXPLAIN ANALYZE` also **executes** the statement and reports its **actual** accrued
 [cost](../select/) and row count on an `Analyze` node. Because jed's cost is deterministic, this
-figure is exact and reproducible — not a wall-clock estimate. The `actual_cost` column gives inclusive
-measured attribution for every plan node; `est_rows` and `est_cost` remain the independent planner
-estimate columns. Nested query frames keep same-labeled scans distinct, and work from a folded
+figure is reproducible. For reads, jed drains the same cursor used by applications
+with [plan capture](../../api/queries/). Profiling keeps optimizations
+and cost limits active. The `actual_cost` column includes a node's children.
+Compare it with `est_cost` to see where estimated and measured work differ.
+Use a separate timer to measure elapsed time. Nested query frames keep same-labeled scans distinct, and work from a folded
 uncorrelated expression subquery is included at its containing visible operator and parents.
 
 <LiveSql demo="analyze" query={analyze} rows={8} />

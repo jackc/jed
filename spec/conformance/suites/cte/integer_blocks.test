@@ -9,9 +9,9 @@ statement ok
 INSERT INTO factors VALUES (1,NULL,5),(2,-3,3),(3,2,-4),(4,3,NULL),(5,4,3),(6,1,2)
 
 # Body 19, two full reads with comparisons, four folds and three outputs.
-# max_cost: 51
+# max_cost: 75
 # max_query_memory_bytes: 2048
-# cost: 50
+# cost: 74
 query II nosort
 WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
 SELECT (SELECT sum(z) FROM c WHERE z>0),(SELECT count(*) FROM c WHERE z<0)
@@ -19,7 +19,7 @@ SELECT (SELECT sum(z) FROM c WHERE z>0),(SELECT count(*) FROM c WHERE z<0)
 14
 2
 
-# max_cost: 50
+# max_cost: 74
 statement error 54P01
 WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
 SELECT (SELECT sum(z) FROM c WHERE z>0),(SELECT count(*) FROM c WHERE z<0)
@@ -28,8 +28,8 @@ SELECT (SELECT sum(z) FROM c WHERE z>0),(SELECT count(*) FROM c WHERE z<0)
 # synthetic group. The outer result is collected after the reference dies.
 # work_mem: 0
 # max_query_memory_bytes: 896
-# max_cost: 45
-# cost: 44
+# max_cost: 57
+# cost: 56
 query III nosort
 WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
 SELECT count(*),count(z),sum(z) FROM c
@@ -47,8 +47,8 @@ SELECT count(*),count(z),sum(z) FROM c
 # With scratch enabled on disk, the filtered spool cannot coexist with
 # the input at this limit. The ordinary spill path must still succeed.
 # max_query_memory_bytes: 896
-# max_cost: 45
-# cost: 44
+# max_cost: 57
+# cost: 56
 query III nosort
 WITH c AS MATERIALIZED (SELECT p*q AS z FROM factors)
 SELECT count(*),count(z),sum(z) FROM c
@@ -105,8 +105,8 @@ NULL
 
 # Two windows. Read through id 3, project ids 2 and 3, store only id 3.
 # max_query_memory_bytes: 2048
-# max_cost: 18
-# cost: 17
+# max_cost: 20
+# cost: 19
 query III nosort
 WITH a AS NOT MATERIALIZED (SELECT id,p*q AS z FROM factors ORDER BY id LIMIT 4 OFFSET 1),
 b AS MATERIALIZED (SELECT z+id AS w FROM a WHERE z<0 LIMIT 1 OFFSET 1)
@@ -133,7 +133,7 @@ statement ok
 INSERT INTO series SELECT CAST(g AS i32) FROM generate_series(1,1024) AS g
 
 # work_mem: 4096
-# max_cost: 15000
+# max_cost: 21144
 # max_query_memory_bytes: 250000
 query III nosort
 WITH c AS MATERIALIZED (SELECT id+1 AS z FROM series)
@@ -147,7 +147,7 @@ SELECT (SELECT sum(z) FROM c WHERE z<=257),(SELECT count(*) FROM c WHERE z>257),
 # An overflow at id 948 follows the last requested input (569). Moving
 # the window by one at the trap must demand the failing projection.
 # max_query_memory_bytes: 200000
-# max_cost: 6000
+# max_cost: 6600
 query II nosort
 WITH a AS NOT MATERIALIZED (SELECT id*2 AS v,id+2147482700 AS z FROM series ORDER BY id LIMIT 810 OFFSET 201),
 b AS MATERIALIZED (SELECT v+1 AS w FROM a WHERE v>500 LIMIT 300 OFFSET 19)

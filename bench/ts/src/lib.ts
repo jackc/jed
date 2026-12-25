@@ -341,10 +341,13 @@ export class ParamStream {
 
 // --- the engine contract ---
 
+export type CostNode = [number, bigint, bigint, bigint, string, string];
+
 // One open handle onto one dataset's database. prepare() takes the corpus's $N SQL as
 // authored (a driver that needs ?N rewrites it itself) and stores the statement
 // internally. Native drivers assign consecutive slots starting at zero.
 export interface Engine {
+  costProbe?(slot: number, sql: string, args: Arg[]): CostNode[];
   exec(sql: string): Promise<void>;
   prepare(sql: string): Promise<void>;
   queryPrepared(args: Arg[], sum: Checksum | null, slot?: number): Promise<number>;
@@ -515,6 +518,27 @@ async function runOne(
     }
     for (const sql of setupSqlFor(b, cfg.engine)) {
       await eng.exec(sql);
+    }
+    // Diagnostic runs have their own manifest and stdout, separate from timed JSONL.
+    if (b.kind === "cost") {
+      if (!eng.costProbe) throw new Error("cost profiling requires Jed");
+      const stream = new ParamStream(b);
+      for (let i = 0; i < b.warmup; i++) stream.next();
+      for (const step of b.steps) await eng.prepare(step.sql);
+      const nodes: string[] = [];
+      for (let i = 0; i < b.iterations; i++) {
+        const params = stream.next();
+        for (const [slot, step] of b.steps.entries()) {
+          const args = step.args.map((j) => params[j - 1]);
+          for (const [depth, n, est, cost, name, detail] of eng.costProbe(slot, step.sql, args)) {
+            nodes.push(
+              `[${depth},${n},${est},${cost},${JSON.stringify(name)},${JSON.stringify(detail)}]`,
+            );
+          }
+        }
+      }
+      process.stdout.write(`[${JSON.stringify(b.name)},[${nodes.join(",")}]]\n`);
+      return null;
     }
     // A scratch write table is built by setup_sql, so its expected post-run count starts from the
     // count observed now rather than a dataset spec row count (benchmarks.md §8).

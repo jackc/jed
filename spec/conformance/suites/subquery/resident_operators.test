@@ -96,8 +96,8 @@ SELECT id AS i,k FROM a WHERE v>0 ORDER BY k DESC NULLS LAST,id LIMIT 3 OFFSET 1
 statement error 54P01
 SELECT id AS i,k FROM a WHERE v>0 ORDER BY k DESC NULLS LAST,id LIMIT 3 OFFSET 1
 
-# max_cost: 17
-# cost: 16
+# max_cost: 27
+# cost: 26
 query II nosort
 SELECT id,k FROM a WHERE v>0 ORDER BY k DESC NULLS LAST,id LIMIT 3 OFFSET 1
 ----

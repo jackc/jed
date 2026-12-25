@@ -237,13 +237,13 @@ test("check evaluation is metered", () => {
   const db = dbWith(["CREATE TABLE c (a int CHECK (a > 0))"]);
   // One interior node (>) × one row.
   let o = queryOutcome(db, "INSERT INTO c VALUES (1)");
-  assert.equal(o.cost, 1n);
+  assert.equal(o.cost, 17n);
   // Two rows × one node.
   o = queryOutcome(db, "INSERT INTO c VALUES (2), (3)");
-  assert.equal(o.cost, 2n);
-  // UPDATE: page_read(1) + 3×storage_row_read + 3×(a + 1) + 3×(a > 0) = 10.
+  assert.equal(o.cost, 34n);
+  // UPDATE: page_read(1) + 3×storage_row_read + 3×(a + 1) + 3×(a > 0) + 3 writes = 58.
   o = queryOutcome(db, "UPDATE c SET a = a + 1");
-  assert.equal(o.cost, 10n);
+  assert.equal(o.cost, 58n);
   // The ceiling aborts mid-validation deterministically.
   db.setMaxCost(2n);
   assert.equal(

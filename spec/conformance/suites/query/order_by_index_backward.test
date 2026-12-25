@@ -65,7 +65,7 @@ NULL
 39
 
 # OFFSET composes with the walk; the window starts inside a tie group.
-# cost: 606
+# cost: 618
 query II nosort
 SELECT id, a FROM r ORDER BY a DESC, id LIMIT 5 OFFSET 13
 ----
@@ -97,7 +97,7 @@ SELECT id, a FROM r ORDER BY a, id LIMIT 5
 0
 
 # A mismatched NULL placement is neither direction: the blocking top-k sort.
-# cost: 604
+# cost: 1804
 query II nosort
 SELECT id, a FROM r ORDER BY a DESC NULLS LAST, id LIMIT 3
 ----
@@ -109,7 +109,7 @@ SELECT id, a FROM r ORDER BY a DESC NULLS LAST, id LIMIT 3
 39
 
 # A DESC PK tail is not the walk's tie-break: the blocking top-k sort.
-# cost: 604
+# cost: 1804
 query II nosort
 SELECT id, a FROM r ORDER BY a DESC, id DESC LIMIT 3
 ----
@@ -145,7 +145,7 @@ NULL
 3
 
 # Mixed directions over r_ab are neither direction.
-# cost: 607
+# cost: 1807
 query III nosort
 SELECT id, a, b FROM r ORDER BY a DESC, b, id LIMIT 6
 ----
@@ -204,7 +204,7 @@ SELECT id, a FROM r WHERE a IN (3, 17, 30) ORDER BY a DESC, id LIMIT 5
 
 # An equality prefix: the cheaper r_a bound plus a top-k sort wins over r_ab's backward walk (the
 # plan is pinned in query/order_by_index_backward_explain.test).
-# cost: 530
+# cost: 146
 query III nosort
 SELECT id, a, b FROM r WHERE a = 5 ORDER BY a DESC, b DESC, id LIMIT 4
 ----
@@ -242,7 +242,7 @@ SELECT id, c FROM r ORDER BY c, id LIMIT 6
 1
 
 # The tail of the walk: the highest c values, then the NULLs.
-# cost: 605
+# cost: 3005
 query II nosort
 SELECT id, c FROM r ORDER BY c, id LIMIT 4 OFFSET 594
 ----
@@ -256,7 +256,7 @@ NULL
 NULL
 
 # c NULLS FIRST inverts only the NULL placement: the blocking sort.
-# cost: 604
+# cost: 1804
 query II nosort
 SELECT id, c FROM r ORDER BY c NULLS FIRST, id LIMIT 3
 ----
@@ -294,7 +294,7 @@ SELECT id, a, b FROM r WHERE a > 30 ORDER BY b DESC, id LIMIT 6
 6
 
 # Without the implying conjunct the partial index is not walked.
-# cost: 1205
+# cost: 1761
 query III nosort
 SELECT id, a, b FROM r WHERE a > 20 ORDER BY b DESC, id LIMIT 4
 ----

@@ -120,7 +120,7 @@ fn json_format_quiet_matches_golden() {
 fn script_stops_at_the_first_error_with_exit_2() {
     let r = run(&[], &testdata("errors.sql"));
     assert_eq!(r.code, 2);
-    assert_eq!(r.stdout, "OK (cost 0)\nOK, 1 row (cost 0)\n");
+    assert_eq!(r.stdout, "OK (cost 0)\nOK, 1 row (cost 16)\n");
     assert_eq!(
         r.stderr,
         "<stdin>:3: ERROR 23505: duplicate key value violates unique constraint: t_pkey\n\
@@ -350,7 +350,7 @@ fn output_redirection_writes_results_to_the_file() {
     let written = std::fs::read_to_string(&out_path).unwrap();
     assert_eq!(
         written,
-        "OK (cost 0)\nOK, 1 row (cost 0)\n a\n---\n 7\n(1 row, cost 3)\n"
+        "OK (cost 0)\nOK, 1 row (cost 16)\n a\n---\n 7\n(1 row, cost 3)\n"
     );
     let _ = std::fs::remove_file(&out_path);
 
@@ -394,7 +394,7 @@ fn import_csv_inserts_atomically_in_command_line_order() {
     );
     assert_eq!((r.code, r.stderr.as_str()), (0, ""));
     assert!(
-        r.stdout.contains("OK, 2 rows (cost 0)"),
+        r.stdout.contains("OK, 2 rows (cost 32)"),
         "stdout: {}",
         r.stdout
     );

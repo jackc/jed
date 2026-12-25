@@ -87,9 +87,9 @@ func TestAdditionalSessionSharesStorageWithIndependentSettings(t *testing.T) {
 	}
 
 	// A second session with its own cost ceiling — a's is untouched.
-	s := mustSession(db, SessionOptions{MaxCost: 5})
-	if s.maxCostRaw() != 5 {
-		t.Fatalf("session MaxCost: want 5, got %d", s.maxCostRaw())
+	s := mustSession(db, SessionOptions{MaxCost: 21})
+	if s.maxCostRaw() != 21 {
+		t.Fatalf("session MaxCost: want 21, got %d", s.maxCostRaw())
 	}
 	if a.maxCostRaw() != 0 {
 		t.Fatalf("a MaxCost: want 0, got %d", a.maxCostRaw())

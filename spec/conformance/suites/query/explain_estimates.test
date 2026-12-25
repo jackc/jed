@@ -87,7 +87,7 @@ EXPLAIN SELECT k, count(*) FROM p5_l GROUP BY k
 Aggregate
 groups=1 aggs=1
 4
-13
+61
 1
 Scan p5_l
 Full scan; touched=1

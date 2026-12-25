@@ -23,7 +23,7 @@ SELECT DISTINCT id FROM spill_left ORDER BY id LIMIT 1
 ----
 1
 
-# cost: 369
+# cost: 413
 query III nosort
 SELECT l.id, r.id, r.v FROM spill_left l JOIN spill_right r ON l.k = r.k AND r.v > l.id ORDER BY l.id, r.id LIMIT 14 OFFSET 2
 ----
@@ -70,7 +70,7 @@ SELECT l.id, r.id, r.v FROM spill_left l JOIN spill_right r ON l.k = r.k AND r.v
 3
 10
 
-# cost: 92
+# cost: 236
 query II nosort
 SELECT l.id, r.id FROM spill_left l LEFT JOIN spill_right r ON l.k = r.k AND r.v < 40 ORDER BY l.id, r.id
 ----
@@ -111,8 +111,7 @@ NULL
 12
 NULL
 
-# Per-row keys add 40 (cost.md §3 "sort_key / hash_key"): 68 before them.
-# cost: 108
+# cost: 500
 query IIIII nosort
 SELECT k, count(*), count(DISTINCT n), sum(id), sum(DISTINCT id) FROM spill_left GROUP BY k ORDER BY k NULLS FIRST
 ----
@@ -152,7 +151,7 @@ NULL
 12
 12
 
-# cost: 32
+# cost: 172
 query ID nosort
 SELECT k, avg(n) FROM spill_left GROUP BY k ORDER BY k
 ----
@@ -171,7 +170,7 @@ SELECT k, avg(n) FROM spill_left GROUP BY k ORDER BY k
 NULL
 1.00000000000000000000
 
-# cost: 361
+# cost: 481
 query III nosort
 SELECT l.k, count(*), sum(r.v) FROM spill_left l JOIN spill_right r ON l.k = r.k GROUP BY l.k ORDER BY l.k
 ----
@@ -195,7 +194,7 @@ SELECT l.k, count(*), sum(r.v) FROM spill_left l JOIN spill_right r ON l.k = r.k
 110
 
 # Hash 13 bytes before sorting 7 surviving bytes, plus 18 for scan and output.
-# cost: 38
+# cost: 178
 query T nosort
 SELECT DISTINCT s FROM spill_left ORDER BY s NULLS FIRST LIMIT 5 OFFSET 1
 ----
@@ -206,7 +205,7 @@ q
 z
 
 # Hash 40 bytes before sorting 24 surviving bytes. Keep the first scale.
-# cost: 84
+# cost: 224
 query D nosort
 SELECT DISTINCT n FROM spill_left ORDER BY n NULLS FIRST
 ----
@@ -218,7 +217,7 @@ NULL
 5.0
 6.0
 
-# cost: 45
+# cost: 193
 query III nosort
 SELECT k, count(*), GROUPING(k) FROM spill_left GROUP BY GROUPING SETS ((k), ()) ORDER BY GROUPING(k), k NULLS FIRST
 ----
@@ -247,8 +246,7 @@ NULL
 12
 1
 
-# Per-row keys add 28 (cost.md §3 "sort_key / hash_key"): 56 before them.
-# cost: 84
+# cost: 276
 query II nosort
 SELECT k, count(DISTINCT n) FILTER (WHERE id > 3) FROM spill_left GROUP BY k HAVING count(*) > 1 ORDER BY k NULLS FIRST
 ----

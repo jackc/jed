@@ -248,7 +248,7 @@ conjuncts=2
 Scan bh
 PK bound: k = true and id < 10; touched=2
 
-# cost: 16
+# cost: 40
 query I nosort
 SELECT id FROM fh WHERE k = 'yes' AND id < 10 ORDER BY id
 ----
@@ -256,7 +256,7 @@ SELECT id FROM fh WHERE k = 'yes' AND id < 10 ORDER BY id
 6
 9
 
-# cost: 16
+# cost: 40
 query I nosort
 SELECT id FROM bh WHERE k = true AND id < 10 ORDER BY id
 ----
@@ -285,14 +285,14 @@ conjuncts=2
 Scan bh
 Index bound: using bh_v; touched=2
 
-# cost: 743
+# cost: 759
 query I nosort
 SELECT id FROM fh WHERE v = 'no' AND id > 35 ORDER BY id
 ----
 37
 39
 
-# cost: 743
+# cost: 759
 query I nosort
 SELECT id FROM bh WHERE v = false AND id > 35 ORDER BY id
 ----

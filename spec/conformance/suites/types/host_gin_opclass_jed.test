@@ -120,7 +120,7 @@ EXPLAIN SELECT id FROM w WHERE s && 'blue' AND tags @> '{b}'
 Filter
 conjuncts=2
 1
-41
+60
 1
 Scan w
 GIN bound: using w_st; touched=3

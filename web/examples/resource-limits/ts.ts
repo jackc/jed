@@ -3,6 +3,7 @@ import { EngineError, openDatabase } from 'jed-ts';
 const db = await openDatabase('tracker.jed');
 
 try {
+  // Each distinct event name incurs a state charge. Only unique names reach the sort.
   // Work limits are checked at bounded checkpoints. A final batch can cross
   // a limit, but the debit stops at the first exhausted budget.
   //   maxCost         — a per-STATEMENT ceiling: one runaway query aborts 54P01.

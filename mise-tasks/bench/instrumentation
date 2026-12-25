@@ -1,0 +1,85 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Compare native cursor stats and plan capture with resource limits enabled"
+#MISE depends=["bench:workloads:build"]
+#USAGE flag "--time-ms <ms>" help="Target per case and pass (default 100)"
+
+require_relative "../../scripts/lib/bench_cost"
+include Tasks
+
+# Same seeds, warmup, verification prefix and maximum iterations in each mode.
+# The point lookup uses a shorter warmup than the separate buffer-pool ramp study.
+cases = {
+  "point_lookup_pk" => [10_000, 170_000],
+  "order_by_pk_limit" => [500, 21_000],
+  "index_range" => [40, 740],
+  "full_scan_agg" => [3, 250],
+  "full_scan_agg_filter" => [1, 80],
+  "group_by_agg" => [1, 16],
+  "hash_join_equijoin" => [18, 1800],
+  "order_by_limit" => [2, 180],
+  "derived_pushdown_pk" => [500, 41_000]
+}
+modes = %w[ordinary stats plan analyze]
+budget = BenchRun.time_ms(ENV.fetch("usage_time_ms", "100"))
+dir = "bench/results/instrumentation-#{Tasks.stamp}"
+limits = BenchRun.limits(true, "512").to_h { |key, value| ["JED_BENCH_#{key.upcase}", value.to_s] }
+samples = Hash.new { |h, k| h[k] = [] }
+checks = {}
+BenchRun.lock do
+  abort "Run mise run bench:setup to prepare the large dataset" unless File.file?("bench/data/large.jed")
+  source = TomlRB.load_file("bench/corpus/benchmarks.toml").fetch("bench").to_h { |b| [b.fetch("name"), b] }
+  probes = cases.map do |name, (warmup, cap)|
+    b = source.fetch(name)
+    abort "expected a read for #{name}" unless b["kind"] == "query"
+    b.merge("warmup" => warmup, "iterations" => cap, "time_ms" => budget,
+            "check_iterations" => b.key?("param") ? 8 : 1)
+  end
+  # ANALYZE returns the plan instead of the original result. Keep setup,
+  # parameter generation, warmups and timing targets identical.
+  analyzed = probes.map do |b|
+    b.except("expect_rows_per_iter").merge("sql" => "EXPLAIN ANALYZE #{b.fetch('sql')}")
+  end
+  {"query" => probes, "analyze" => analyzed}.each do |kind, entries|
+    path = "#{dir}/#{kind}"
+    FileUtils.mkdir_p(path)
+    FileUtils.cp("bench/corpus/datasets.toml", path)
+    BenchRun.write("#{path}/benchmarks.toml", TomlRB.dump({"schema_version" => 1, "bench" => entries}))
+  end
+  BenchRun.write("#{dir}/limits.json", JSON.pretty_generate(limits))
+  modes.length.times do |pass|
+    BenchCost::DRIVERS.each do |driver|
+      modes.rotate(pass).each do |mode|
+        kind = mode == "analyze" ? "analyze" : "query"
+        FileUtils.mkdir_p("#{dir}/#{mode}")
+        path = "#{dir}/#{mode}/#{driver.lang}-#{pass}.jsonl"
+        env = limits.merge("JED_BENCH_INSTRUMENTATION" => %w[stats plan].include?(mode) ? mode : nil)
+        sh(*driver.command, "#{dir}/#{kind}", "bench/data", path, env: env)
+        rows = File.readlines(path).map { |line| JSON.parse(line) }
+        abort "incomplete results in #{path}" unless rows.map { |r| r.fetch("bench") } == cases.keys
+        rows.each do |r|
+          name = r.fetch("bench")
+          check = r.values_at("checksum", "fingerprint")
+          checks[[kind, name]] ||= check
+          abort "result mismatch for #{name} in #{path}" unless checks[[kind, name]] == check
+          samples[[driver.lang, name, mode]] << r.fetch("ns_per_op")
+        end
+      end
+    end
+  end
+end
+
+report = ["Median ns/op across #{modes.length} passes. Raw results in #{dir}"]
+report << (["core", "case"] + modes + modes.drop(1).map { |mode| "#{mode} vs ordinary" }).join("\t")
+BenchCost::DRIVERS.each do |driver|
+  cases.each_key do |name|
+    medians = modes.map do |mode|
+      times = samples.fetch([driver.lang, name, mode]).sort
+      (times[(times.length - 1) / 2] + times[times.length / 2]) / 2.0
+    end
+    changes = medians.drop(1).map { |t| format("%+.1f%%", (t / medians.first - 1) * 100) }
+    report << ([driver.lang, name] + medians + changes).join("\t")
+  end
+end
+puts report
+BenchRun.write("#{dir}/report.txt", report.join("\n") + "\n")

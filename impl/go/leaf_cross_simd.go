@@ -31,27 +31,31 @@ func leafCrossSum32(filter, values []byte, f rangeFold32) (int, int64) {
 
 // Each matching lane contributes one distinct high bit. Adding the bits
 // packs the comparison into the same MSB-first order as the page bitmap.
+var leafMatchWeights = func() [32]uint32 {
+	var weights [32]uint32
+	for i := range weights {
+		weights[i] = 1 << (31 - i)
+	}
+	return weights
+}()
+
 func leafPlainMatches(body []byte, f rangeFold32, match *[32]byte) {
-	var lanes [16]uint32
-	var weights simd.Uint32s
-	n := weights.Len()
+	n := (simd.Uint32s{}).Len()
 	rows := len(body) / 4
 	i := 0
-	if n <= len(lanes) && 32%n == 0 && rows >= n {
-		for j := range n {
-			lanes[j] = 1 << (31 - j)
-		}
-		weights = simd.LoadUint32s(lanes[:])
+	if n <= 16 && 32%n == 0 && rows >= n {
 		start, span := simd.BroadcastUint32s(f.start), simd.BroadcastUint32s(f.span)
+		// Merge disjoint lane weights before the horizontal reduction.
+		// Each full bitmap word needs just one reduction.
 		for i+n <= rows {
-			var word uint32
+			var word simd.Uint32s
 			at := i / 8
 			for j := 0; j < 32 && i+n <= rows; j += n {
 				keep := loadLeaf32(body[4*i:]).Sub(start).LessEqual(span)
-				word |= weights.Masked(keep).ReduceSum() >> j
+				word = word.Or(simd.LoadUint32s(leafMatchWeights[j:]).Masked(keep))
 				i += n
 			}
-			binary.BigEndian.PutUint32(match[at:], word)
+			binary.BigEndian.PutUint32(match[at:], word.ReduceSum())
 		}
 	}
 	for ; i < rows; i++ {
@@ -88,6 +92,18 @@ func leafOffsetMatches(body []byte, w int, lo, span uint32, match []byte) {
 		}
 	} else {
 		start, width := simd.BroadcastUint16s(uint16(lo)), simd.BroadcastUint16s(uint16(span))
+		if start.Len() == 16 {
+			// Sixteen halfwords fit exactly in one bitmap word.
+			weights := simd.LoadUint16s([]uint16{32768, 16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1})
+			for len(body) >= stride {
+				x := simd.LoadUint8s(body).ReshapeToUint16s().RotateAllLeft(8)
+				keep := x.Sub(start).LessEqual(width)
+				binary.BigEndian.PutUint16(match, weights.Masked(keep).ReduceSum())
+				body, match = body[stride:], match[2:]
+			}
+			scalarOffsetMatches(body, w, lo, span, match)
+			return
+		}
 		one := simd.BroadcastUint16s(1)
 		for len(body) >= stride {
 			x := simd.LoadUint8s(body).ReshapeToUint16s().RotateAllLeft(8)

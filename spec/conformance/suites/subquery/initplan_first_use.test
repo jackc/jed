@@ -128,7 +128,7 @@ SELECT id, z FROM t
 # third record's attempt fails, so it is discarded with the subquery's result, and the row path that
 # replaces it runs the subquery afresh and raises its own error.
 
-# cost: 29
+# cost: 65
 query II rowsort
 SELECT g, sum(id + (SELECT 1)) FROM big GROUP BY g
 ----
@@ -139,8 +139,8 @@ SELECT g, sum(id + (SELECT 1)) FROM big GROUP BY g
 3
 24
 
-# max_cost: 100000
-# cost: 29
+# max_cost: 100036
+# cost: 65
 query II rowsort
 SELECT g, sum(id + (SELECT 1)) FROM big GROUP BY g
 ----

@@ -73,7 +73,12 @@ func main() {
 		SELECT p.project_name, count(*) AS n
 		FROM backlog JOIN projects p ON p.id = backlog.project_id
 		GROUP BY p.project_name ORDER BY p.project_name`
-	byName, err := db.Query(ctx, grouped)
+	session, err := db.Session(jed.SessionOptions{MaxCost: 100000, CapturePlan: true})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer session.Close()
+	byName, err := session.Query(ctx, grouped)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -86,6 +91,13 @@ func main() {
 	}
 	if err := byName.Err(); err != nil {
 		log.Fatal(err)
+	}
+
+	stats := byName.Stats()
+	if stats.Complete {
+		for _, op := range stats.Plan {
+			fmt.Println(op.Node, op.EstimatedCost, op.ActualCost)
+		}
 	}
 
 	// A LEFT JOIN keeps requests for unknown IDs. Count those with no match.

@@ -197,11 +197,11 @@ query I nosort
 SELECT id FROM d WHERE doc @? NULL ORDER BY id
 ----
 
-# cost: 76
+# cost: 92
 statement ok
 UPDATE d SET doc = '{"a": 5}' WHERE doc @@ '$.c.d == "x"'
 
-# cost: 61
+# cost: 77
 statement ok
 DELETE FROM d WHERE doc @? '$ ? (@.a == 5)'
 

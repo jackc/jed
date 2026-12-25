@@ -233,7 +233,6 @@ pub(crate) fn attempt(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter) -> Result
         || !plan.grouping_specs.is_empty()
         || !plan.order_exprs.is_empty()
         || plan.order.iter().any(|k| k.collation.is_some())
-        || env.exec.explain_actual.borrow().is_some()
         || calls_host_function(plan)
     {
         return Ok(None);
@@ -291,6 +290,7 @@ fn distinct(
     let Some(input) = read(plan, 0, env, m, &mut b, 0, None)? else {
         return Ok(None);
     };
+    let scan = m.accrued;
     let bytes = input.bytes();
     if !b.phase(m, &[bytes, bytes]) {
         return Ok(None);
@@ -315,6 +315,7 @@ fn distinct(
             if (count && v.is_none()) || !seen.insert(v) {
                 continue;
             }
+            m.charge(COSTS.state_entry);
             if !count {
                 values.push(v)
             }
@@ -342,11 +343,23 @@ fn distinct(
         values.push(Some(seen.len() as i64));
     }
     let out = width(1) * values.len() as i64;
+    let before_order = m.accrued;
+    crate::executor::charge_order_input(m, plan, values.len());
     if let Some(k) = plan.order.first() {
         if !b.phase(m, &[out, out]) {
             return Ok(None);
         }
         values.sort_unstable_by(|&x, &y| positions::compare(x, y, k));
+    }
+    if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
+        p.record(select_actual_rel_node(&plan.rels[0]), scan);
+        p.record_parent(
+            if count { "Aggregate" } else { "Distinct" }.into(),
+            before_order,
+        );
+        if !plan.order.is_empty() {
+            p.record_parent("Sort".into(), m.accrued);
+        }
     }
     b.emit(m, out, plan, values.len(), move |i| {
         vec![values[i].map_or(Value::Null, Value::Int)]
@@ -508,9 +521,11 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     let Some(a) = read(plan, 0, env, m, &mut b, 0, columns[0])? else {
         return Ok(None);
     };
+    let first = m.accrued;
     let Some(z) = read(plan, 1, env, m, &mut b, a.bytes(), columns[1])? else {
         return Ok(None);
     };
+    let scans = [first, m.accrued - first];
     let mut pairs = Matches {
         inputs: [a, z],
         split: plan.rels[1].offset,
@@ -628,6 +643,7 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
             pairs.positions.push(pair(i, usize::MAX))
         }
     }
+    let joined_cost = m.accrued;
     drop(table);
     if let Some(f) = filter {
         let mut n = 0;
@@ -641,6 +657,24 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         pairs.positions.truncate(n)
     }
     let n = pairs.positions.len();
+    let filter_cost = m.accrued;
+    let record = |total| {
+        if let Some(profile) = env.exec.explain_actual.borrow_mut().as_mut() {
+            for i in [driver, inner] {
+                profile.record(select_actual_rel_node(&plan.rels[i]), scans[i]);
+            }
+            profile.record_parent("Hash Join".into(), joined_cost);
+            if plan.has_post_join_filter() {
+                profile.record_parent("Filter".into(), filter_cost);
+            }
+            if plan.is_agg {
+                profile.record_parent("Aggregate".into(), total);
+            }
+            if !plan.order.is_empty() {
+                profile.record_parent("Sort".into(), total);
+            }
+        }
+    };
     let filtered = if decimal { joined } else { n as i64 * row };
     if !b.phase(m, &[joined, filtered]) {
         return Ok(None);
@@ -682,12 +716,14 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
                 *v = Some(next)
             }
         }
+        record(m.accrued);
         return b.emit(m, out, plan, 1, move |_| {
             sums.iter()
                 .map(|v| v.map_or(Value::Null, Value::Int))
                 .collect()
         });
     }
+    crate::executor::charge_order_input(m, plan, n);
     let out = filtered + n as i64 * plan.order.len() as i64 * MEMORY_VALUE;
     if !plan.order.is_empty() && !b.phase(m, &[out, out]) {
         return Ok(None);
@@ -711,6 +747,7 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
             i.cmp(&j)
         })
     };
+    record(m.accrued);
     b.emit(m, out, plan, n, move |i| {
         let mut row = vec![Value::Null; total_width];
         pairs.fill(pairs.positions[selected[i - start]], &mut row);

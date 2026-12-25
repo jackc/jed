@@ -1065,7 +1065,7 @@ fn array_query_terms(strategy: GinStrategy, elem: &ColType, qv: &Value) -> Resul
 /// Whether `v` is a value of the resolved type `ct` exactly — the kind the column stores, an integer
 /// within its width — so its key is the key of an equal stored value (gin.md §4.6). NULL fits
 /// anywhere (a NULL field keys as the NULL slot).
-fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
+pub(super) fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
     match (ct, v) {
         (_, Value::Null) => true,
         (ColType::Composite { fields, .. }, Value::Composite(vals)) => {

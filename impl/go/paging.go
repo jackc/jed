@@ -15,7 +15,10 @@ package jed
 // internally locks only hit/flight/CLOCK bookkeeping; pagerMu separately serializes physical reads
 // against commit writes. Checksum + PAX parsing run outside both locks.
 
-import "sync"
+import (
+	"slices"
+	"sync"
+)
 
 // DefaultCacheBytes is the default memory budget for the resident leaf cache, in bytes (256 MiB) — the
 // OpenOptions.CacheBytes default (spec/design/pager.md §3, api.md §2.1). Sized so the dominant case —
@@ -39,14 +42,16 @@ type sharedPaging struct {
 	pool    *bufferPool
 	// batches is set when the store fetches several pages in one request (a page client over the
 	// stream transport): scans read ahead (prefetchLeaves).
-	batches bool
+	batches  bool
+	coalesce bool
 	// Deferral (remap.go): the committed remap list.
 	remap *remapState
 }
 
 // newSharedPaging wraps an open pager with a CLOCK pool whose leaves hold at most budget bytes.
 func newSharedPaging(p *pager, budget int) *sharedPaging {
-	return &sharedPaging{pgr: p, pool: newBufferPool(budget), batches: p.batchesReads()}
+	_, file := p.store.(*fileBlockStore)
+	return &sharedPaging{pgr: p, pool: newBufferPool(budget), batches: p.batchesReads(), coalesce: file && p.pageSize <= scanWindowBytes/2}
 }
 
 // codec is the database's page codec when its file is encrypted (spec/fileformat/encrypted.md): every
@@ -92,8 +97,12 @@ func (s *sharedPaging) openBlock(ref pageRef, block []byte) ([]byte, error) {
 // evicting under CLOCK if full. A page id belongs to exactly one table, so caching by global page id
 // with a caller-supplied decoder is consistent (pager.md §4).
 func (s *sharedPaging) faultLeaf(page pageRef, colTypes []colType) (*pnode, error) {
-	node, err := s.pool.getOrLoad(page.page, func() (*pnode, error) {
-		block, err := s.readBody(page)
+	return s.faultLeafAfter(page, colTypes, 0, nil)
+}
+
+func (s *sharedPaging) faultLeafAfter(page pageRef, colTypes []colType, prior uint64, window *scanWindow) (*pnode, error) {
+	node, err := s.pool.getOrLoadAfter(page.page, prior, func() (*pnode, error) {
+		block, err := s.readLeaf(page, window)
 		if err != nil {
 			return nil, err
 		}
@@ -113,6 +122,54 @@ func (s *sharedPaging) faultLeaf(page pageRef, colTypes []colType) (*pnode, erro
 		return nil, newError(DataCorrupted, "leaf page belongs to a different tree")
 	}
 	return node, nil
+}
+
+const scanWindowBytes = 64 << 10
+
+// scanWindow holds only raw file bytes for this snapshot. The scan's
+// immutable leaf must outlive the window, even when another reader joins
+// this fault. Copy out one block before decoding or sharing it.
+type scanWindow struct {
+	missed bool
+	pages  []pageRef
+	first  uint32
+	buf    []byte
+}
+
+func (s *sharedPaging) readLeaf(page pageRef, w *scanWindow) ([]byte, error) {
+	if w == nil || !s.coalesce {
+		return s.readBody(page)
+	}
+	w.missed = true
+	ps := int(s.pgr.pageSize)
+	if page.page >= w.first && page.page-w.first < uint32(len(w.buf)/ps) {
+		at := int(page.page-w.first) * ps
+		return s.openBlock(page, slices.Clone(w.buf[at:at+ps]))
+	}
+	// Hits can skip entries in the hint. Only start a run at a miss.
+	for len(w.pages) > 0 && w.pages[0].page != page.page {
+		w.pages = w.pages[1:]
+	}
+	n := 1
+	for n < len(w.pages) && n < scanWindowBytes/ps && uint64(w.pages[n].page) == uint64(page.page)+uint64(n) {
+		n++
+	}
+	if n < 2 {
+		return s.readBody(page)
+	}
+	if cap(w.buf) < n*ps {
+		w.buf = make([]byte, n*ps)
+	}
+	w.buf = w.buf[:n*ps]
+	s.pagerMu.Lock()
+	ok := s.pgr.readRun(page.page, w.buf)
+	s.pagerMu.Unlock()
+	if !ok {
+		w.buf = w.buf[:0]
+		return s.readBody(page)
+	}
+	w.first = page.page
+	return s.openBlock(page, slices.Clone(w.buf[:ps]))
 }
 
 // prefetchLeaves reads ahead (spec/design/page-service.md §5.3): it brings the leaves at pages that

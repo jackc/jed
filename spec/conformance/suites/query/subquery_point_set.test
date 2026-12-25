@@ -173,7 +173,7 @@ SELECT v FROM narrow WHERE id = ANY (SELECT hi FROM float_picks)
 70
 
 # A mutation uses the same exact conversion over the folded values.
-# cost: 131
+# cost: 179
 statement ok
 UPDATE narrow SET v = 99 WHERE id IN (SELECT hi FROM float_picks)
 
@@ -230,11 +230,11 @@ SELECT w FROM tp WHERE tenant = 2 AND id IN (SELECT k FROM pick)
 
 # --- mutations ---------------------------------------------------------------------------------------
 
-# cost: 128
+# cost: 176
 statement ok
 UPDATE big SET v = -v WHERE id IN (SELECT k FROM pick)
 
-# cost: 89
+# cost: 121
 statement ok
 DELETE FROM big WHERE id = ANY(SELECT k FROM pick WHERE k < 100)
 

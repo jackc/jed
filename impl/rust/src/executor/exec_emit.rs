@@ -366,14 +366,18 @@ impl Engine {
             if position + 1 < plan.phys.join_steps.len()
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_parent(
+                profile.record_meter(
                     if step.hash_join.is_some() {
                         "Hash Join"
                     } else {
                         "Nested Loop"
                     }
                     .to_string(),
-                    meter.accrued,
+                    meter.accrued
+                        - plan.phys.relation_order[position + 2..]
+                            .iter()
+                            .map(|&i| rel_work[i])
+                            .sum::<i64>(),
                 );
             }
         }
@@ -520,6 +524,7 @@ impl Engine {
                     seen_charge += bytes;
                 }
                 meter.admit_row(&out)?;
+                meter.charge(COSTS.state_entry);
                 seen.insert(hash, distinct_rows.len());
                 distinct_rows.push(out);
             }
@@ -603,8 +608,12 @@ impl Engine {
                             } else {
                                 meter.checkpoint()?;
                                 let n = range.len() as i64;
+                                let before = (count + 31) / 32;
                                 count += n;
-                                meter.charge(n * (COSTS.storage_row_read + accumulate));
+                                meter.charge(
+                                    ((count + 31) / 32 - before)
+                                        * (COSTS.storage_row_read + accumulate),
+                                );
                             }
                             Ok(true)
                         },
@@ -612,11 +621,17 @@ impl Engine {
                     meter.charge(nodes as i64 * COSTS.page_read);
                 }
                 if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+                    let billed = if ib.count_only {
+                        (count + 31) / 32
+                    } else {
+                        count
+                    };
                     profile.record(
                         select_actual_rel_node(rel),
-                        meter.accrued - count * accumulate,
+                        meter.accrued - billed * accumulate,
                     );
-                    profile.record_parent("Filter".to_string(), meter.accrued - count * accumulate);
+                    profile
+                        .record_parent("Filter".to_string(), meter.accrued - billed * accumulate);
                 }
                 let row = if ib.count_only {
                     vec![Value::Int(count); plan.agg_specs.len()]
@@ -667,7 +682,6 @@ impl Engine {
             && (!self.blocking_spill_eligible(plan)
                 || self.bounded_whole_aggregate(plan)
                 || self.handover_grouped_aggregate(plan))
-            && self.explain_actual.borrow().is_none()
             && self.vectorized_agg_eligible(plan);
         // A run that folds an expression or groups by one is always an attempt (below): it
         // interleaves filter and expression evaluation where the row path filters every row first.
@@ -684,6 +698,7 @@ impl Engine {
             && plan.order_exprs.iter().all(discard_safe)
         {
             let mark = meter.mark();
+            let profile = self.explain_actual.borrow().clone();
             begin_attempt_inits();
             let attempt = self.exec_vectorized_agg(plan, &env, meter);
             let accepted = match attempt {
@@ -707,6 +722,7 @@ impl Engine {
                 return Ok(em);
             }
             meter.rewind(mark);
+            self.explain_actual.replace(profile);
         }
 
         // Bounded streaming scan (spec/design/cost.md §3): a single-table query whose chosen access
@@ -806,7 +822,6 @@ impl Engine {
         // Cost-neutral by construction.
         if fast
             && meter.can_batch_costs()
-            && self.explain_actual.borrow().is_none()
             && vectorized_project_eligible(plan)
             && let Some(em) = self.project_columnar(plan, &env, params, outer, meter)?
         {
@@ -817,13 +832,13 @@ impl Engine {
         // everything before it emits, so the two differ only in how they accrue on the way.
         if fast
             && !meter.can_batch_costs()
-            && self.explain_actual.borrow().is_none()
             && vectorized_project_eligible(plan)
             && !LANE_CEILING_OFF.get()
             && meter.guard().is_ok()
             && plan.filter.get().is_none_or(discard_safe)
         {
             let mark = meter.mark();
+            let profile = self.explain_actual.borrow().clone();
             begin_attempt_inits();
             let attempt = self.project_columnar(plan, &env, params, outer, meter);
             let declined = matches!(attempt, Ok(None));
@@ -849,6 +864,7 @@ impl Engine {
                 return Ok(em);
             }
             meter.rewind(mark);
+            self.explain_actual.replace(profile);
         }
 
         if fast && self.blocking_spill_eligible(plan) {
@@ -1154,7 +1170,7 @@ impl Engine {
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
                 && select_actual_root_node(plan) != "Filter"
             {
-                profile.record_parent("Filter".to_string(), meter.accrued);
+                profile.record_meter("Filter".to_string(), meter.accrued);
             }
 
             // WINDOW stage (spec/design/window.md §5.2): a blocking operator over the post-WHERE rows,
@@ -1187,6 +1203,7 @@ impl Engine {
                 // post-WHERE (post-window) row and append the value, so its sort slot `final_width + k` reads
                 // the appended column and the slot-based sort below is unchanged — the window-key precedent.
                 // The evaluation is metered per node (cost.md §3); empty for a column/ordinal-only ORDER BY.
+                crate::executor::charge_order_input(meter, plan, rows.len());
                 materialize_order_exprs(&mut rows, &plan.order_exprs, &env, meter)?;
                 if let Some(k) = plan.phys.top_k {
                     // Rows the top-k selection drops are discarded (memory.md §5.3): release the input,
@@ -1368,6 +1385,7 @@ impl Engine {
                                 meter.reserve_query(entry)?;
                                 let i = groups.len();
                                 index.insert(hash, i);
+                                meter.charge(COSTS.state_entry);
                                 groups.push((key, new_accs(), new_seen(), entry));
                                 i
                             }
@@ -1448,6 +1466,7 @@ impl Engine {
                                     meter.reserve_query(bytes)?;
                                     groups[gi].3 += bytes;
                                 }
+                                meter.charge(COSTS.state_entry);
                             }
                             // An ordered aggregate buffers the tuple (its retention charged like the
                             // hypothetical-set tuples); the fold runs in key order at finalize.
@@ -1596,6 +1615,7 @@ impl Engine {
                 // ORDER BY over the grouped output (a column/ordinal key is a synthetic group-key slot; an
                 // expression key is materialized against the grouped row and appended — grammar.md §10).
                 if !plan.order.is_empty() {
+                    crate::executor::charge_order_input(meter, plan, group_rows.len());
                     materialize_order_exprs(&mut group_rows, &plan.order_exprs, &env, meter)?;
                     let acct = meter.query.clone();
                     let r = sort_rows(&mut group_rows, &plan.order, &acct, meter);
@@ -1651,6 +1671,7 @@ impl Engine {
                 self.record_actual_parent(plan, "Distinct", meter.accrued);
                 if let Some(order) = distinct_order {
                     let acct = meter.query.clone();
+                    crate::executor::charge_order_input(meter, plan, distinct_rows.len());
                     let sorted = sort_rows(&mut distinct_rows, &order, &acct, meter);
                     meter.cost_first(sorted)?;
                     self.record_actual_parent(plan, "Sort", meter.accrued);

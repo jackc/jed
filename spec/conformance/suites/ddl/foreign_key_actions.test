@@ -32,7 +32,7 @@ INSERT INTO act_g VALUES (100, 10), (200, 20), (300, 30)
 # 1 page + 1 row + 1 filter eval + 1 returned row = 4. The keyed cascade into act_c (no key leads
 # with pid) is one full scan, 1 page + 3 rows; the tuple match and old->new lookup are unmetered
 # (constraints.md §6.11). 4 + 4 = 8.
-# cost: 8
+# cost: 56
 query I nosort
 UPDATE act_p SET id = 11 WHERE id = 1 RETURNING id
 ----

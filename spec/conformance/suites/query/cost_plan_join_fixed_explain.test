@@ -120,7 +120,7 @@ EXPLAIN WITH c AS MATERIALIZED (SELECT k FROM pk_o) SELECT count(*) FROM c JOIN 
 WITH
 ctes=1
 1
-214509
+229509
 1
 CTE c
 materialized
@@ -135,17 +135,17 @@ Full scan; touched=1
 Aggregate
 groups=0 aggs=1
 1
-199504
+214504
 2
 Hash Join
 inner; keys=1; on:conjuncts=1
 7500
-192003
+207003
 3
 CTE Scan c
 -
 7500
-7500
+22500
 3
 Scan pk_i
 Full scan; touched=1
@@ -248,7 +248,7 @@ Hash Join
 left; keys=1; on:conjuncts=1
 7500
 192008
-175511
+172508
 4
 Scan pk_o
 Full scan; touched=1
@@ -441,7 +441,7 @@ EXPLAIN WITH RECURSIVE c(k) AS (SELECT k FROM pk_o UNION ALL SELECT k FROM c WHE
 WITH
 ctes=1
 1
-214509
+229509
 1
 CTE c
 materialized; recursive
@@ -456,17 +456,17 @@ Full scan; touched=1
 Aggregate
 groups=0 aggs=1
 1
-199504
+214504
 2
 Hash Join
 left; keys=1; on:conjuncts=1
 7500
-192003
+207003
 3
 CTE Scan c
 -
 7500
-7500
+22500
 3
 Scan pk_i
 Full scan; touched=1
@@ -480,7 +480,7 @@ EXPLAIN WITH c AS MATERIALIZED (SELECT k FROM pk_o) SELECT count(*) FROM (WITH d
 WITH
 ctes=1
 1
-237009
+267009
 1
 CTE c
 materialized
@@ -495,37 +495,37 @@ Full scan; touched=1
 Aggregate
 groups=0 aggs=1
 1
-222004
+252004
 2
 Hash Join
 left; keys=1; on:conjuncts=1
 7500
-214503
+244503
 3
 Subquery s
 -
 7500
-30000
+60000
 4
 WITH
 ctes=1
 7500
-30000
+60000
 5
 CTE d
 materialized
 7500
-15000
+30000
 6
 CTE Scan c
 -
 7500
-15000
+30000
 5
 CTE Scan d
 -
 7500
-15000
+30000
 3
 Scan pk_i
 Full scan; touched=1

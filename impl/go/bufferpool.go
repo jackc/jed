@@ -77,6 +77,12 @@ func newBufferPool(budget int) *bufferPool {
 // reference bit), a miss calls load (read + decode the page), caches it — evicting one page under
 // CLOCK if at capacity — and returns it. load's error propagates uncached.
 func (p *bufferPool) getOrLoad(page uint32, load func() (*pnode, error)) (*pnode, error) {
+	return p.getOrLoadAfter(page, 0, load)
+}
+
+// prior counts bytes traversed by this scan, including hits. A large scan
+// can keep its prefix hot without cycling the entire pool (pager.md §3).
+func (p *bufferPool) getOrLoadAfter(page uint32, prior uint64, load func() (*pnode, error)) (*pnode, error) {
 	p.mu.Lock()
 	if i, ok := p.index[page]; ok {
 		p.slots[i].referenced = true
@@ -98,7 +104,7 @@ func (p *bufferPool) getOrLoad(page uint32, load func() (*pnode, error)) (*pnode
 	node, err := load()
 
 	p.mu.Lock()
-	if err == nil && !flight.invalidated {
+	if err == nil && !flight.invalidated && (prior == 0 || prior <= uint64(p.budget) && uint64(node.residentBytes()) <= uint64(p.budget)-prior) {
 		p.insertLocked(page, node)
 	}
 	flight.node = node

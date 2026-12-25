@@ -25,17 +25,17 @@ statement error 54P05
 DELETE FROM b WHERE id=5
 
 # max_query_memory_bytes: 16460
-# cost: 7
+# cost: 23
 statement ok
 DELETE FROM b WHERE id=5
 
 # Slot order puts the 0x00 union before the surviving 0x01-prefixed leaf.
 # Search both children, then promote the previously visited left child.
-# cost: 8
+# cost: 24
 statement ok
 DELETE FROM b WHERE id=4
 
-# cost: 4
+# cost: 20
 statement ok
 DELETE FROM b WHERE id=3
 

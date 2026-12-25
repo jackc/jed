@@ -7559,6 +7559,84 @@ pub(crate) struct PackedLeaf {
     held: usize,
 }
 
+/// Borrowed slots of an integer column in one leaf window.
+/// Offsets into this view are relative to the start of the window.
+pub(crate) struct IntegerRun<'a> {
+    base: i64,
+    width: usize,
+    bytes: &'a [u8],
+    nulls: &'a [u8],
+    first_bit: usize,
+}
+
+impl<'a> IntegerRun<'a> {
+    pub(crate) fn dense(&self) -> Option<(i64, usize, &'a [u8])> {
+        self.nulls
+            .iter()
+            .all(|&b| b == 0)
+            .then_some((self.base, self.width, self.bytes))
+    }
+
+    /// Widen a whole window with one width dispatch. Narrow slots have
+    /// a spare NULL marker. Full-width readers must check the bitmap
+    /// when a decoded slot equals the marker.
+    pub(crate) fn decode(&self, out: &mut [i64]) {
+        let base = self.base;
+        match self.width {
+            0 => out.fill(base),
+            1 => {
+                for (v, &x) in out.iter_mut().zip(self.bytes) {
+                    *v = base + i64::from(x);
+                }
+            }
+            2 => {
+                for (v, b) in out.iter_mut().zip(self.bytes.chunks_exact(2)) {
+                    *v = base + i64::from(u16::from_be_bytes([b[0], b[1]]));
+                }
+            }
+            4 => {
+                for (v, b) in out.iter_mut().zip(self.bytes.chunks_exact(4)) {
+                    *v = base + i64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                }
+            }
+            8 => {
+                for (v, b) in out.iter_mut().zip(self.bytes.as_chunks::<8>().0) {
+                    *v = i64::from_be_bytes(*b) ^ i64::MIN;
+                }
+            }
+            _ => unreachable!("integer width"),
+        }
+        for (i, &byte) in self.nulls.iter().enumerate() {
+            let mut bits = byte;
+            while bits != 0 {
+                let j = 8 * i + 7 - bits.trailing_zeros() as usize;
+                if let Some(v) = out.get_mut(j.wrapping_sub(self.first_bit)) {
+                    *v = i64::MAX;
+                }
+                bits &= bits - 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> Option<i64> {
+        let bit = self.first_bit + i;
+        if self.nulls[bit / 8] & (0x80 >> (bit % 8)) != 0 {
+            return None;
+        }
+        let offset = match self.width {
+            0 => 0,
+            1 => u32::from(self.bytes[i]),
+            2 => u32::from(u16::from_be_bytes(
+                self.bytes[2 * i..2 * i + 2].try_into().unwrap(),
+            )),
+            4 => u32::from_be_bytes(self.bytes[4 * i..4 * i + 4].try_into().unwrap()),
+            _ => unreachable!("narrow integer offset"),
+        };
+        Some(self.base + i64::from(offset))
+    }
+}
+
 impl PackedLeaf {
     pub(crate) fn len(&self) -> usize {
         self.n
@@ -7647,11 +7725,118 @@ impl PackedLeaf {
         if self.dirs.is_null(payload, c, i) {
             return None;
         }
-        let mut buf = [0; 8];
-        Some(crate::encoding::decode_int(
-            ty,
-            self.dirs.slot(payload, c, i, &mut buf),
-        ))
+        // Keep the offset decoder's word in a register. Truncate to the
+        // declared width before unbiasing and sign extending, as slot does.
+        let word = self.dirs.fixed_u64(payload, c, i);
+        let shift = 64 - ty.width_bytes() * 8;
+        Some((((word << shift) as i64) ^ i64::MIN) >> shift)
+    }
+
+    /// Count only bits in the requested span. The first and last byte
+    /// may include another batch, another key range, or padding.
+    pub(crate) fn fixed_null_count(&self, c: usize, r: std::ops::Range<usize>) -> usize {
+        let bitmap = match self.dirs.regions[c] {
+            RegionDir::Elided { .. } => return 0,
+            RegionDir::Fixed { bitmap, .. }
+            | RegionDir::For { bitmap, .. }
+            | RegionDir::Bits { bitmap, .. } => bitmap,
+            _ => unreachable!("bound fixed column"),
+        };
+        let bytes = &self.payload()[bitmap..];
+        let mut nulls = 0;
+        for i in r.start / 8..r.end.div_ceil(8) {
+            let left = r.start.saturating_sub(i * 8);
+            let right = (i * 8 + 8).saturating_sub(r.end);
+            nulls += (bytes[i] & (0xff >> left) & (0xff << right)).count_ones() as usize;
+        }
+        nulls
+    }
+
+    /// A 16/32-bit integer run as a signed origin and unsigned
+    /// offsets. Leave exceptional and key-backed layouts to integer_slot.
+    pub(crate) fn integer_run(
+        &self,
+        c: usize,
+        r: std::ops::Range<usize>,
+    ) -> Option<IntegerRun<'_>> {
+        self.integer_window(c, r, false)
+    }
+
+    /// Group keys and operands use the full signed domain. Patch the
+    /// validated, sorted exception list once per window, not once per row.
+    /// A decoded i64::MAX in an eight-byte column still needs is_null().
+    pub(crate) fn decode_group_integers(
+        &self,
+        c: usize,
+        r: std::ops::Range<usize>,
+        out: &mut [i64],
+    ) -> bool {
+        let Some(run) = self.integer_window(c, r.clone(), true) else {
+            return false;
+        };
+        debug_assert_eq!(r.len(), out.len());
+        run.decode(out);
+        if let RegionDir::For {
+            width, exc, exc_n, ..
+        } = self.dirs.regions[c]
+            && exc_n != 0
+        {
+            let p = self.payload();
+            let bodies = exc + 2 * usize::from(exc_n);
+            for (k, row) in p[exc..bodies].as_chunks::<2>().0.iter().enumerate() {
+                let i = usize::from(u16::from_be_bytes(*row));
+                if i >= r.end {
+                    break;
+                }
+                if i >= r.start {
+                    let at = bodies + k * width;
+                    out[i - r.start] =
+                        be_uint(&p[at..at + width]).wrapping_sub(1 << (8 * width - 1)) as i64;
+                }
+            }
+        }
+        true
+    }
+
+    fn integer_window(
+        &self,
+        c: usize,
+        r: std::ops::Range<usize>,
+        grouped: bool,
+    ) -> Option<IntegerRun<'_>> {
+        let (width, bitmap, base, bw, offs) = match self.dirs.regions[c] {
+            RegionDir::Fixed {
+                width,
+                bitmap,
+                body,
+            } => (width, bitmap, 0, width, body),
+            RegionDir::For {
+                width,
+                bitmap,
+                base,
+                bw,
+                offs,
+                exc_n,
+                ..
+            } if grouped || exc_n == 0 => (width, bitmap, base, bw, offs),
+            _ => return None,
+        };
+        let p = self.payload();
+        if !(matches!(width, 2 | 4) || grouped && width == 8) {
+            return None;
+        }
+        let bias = 1u64 << (8 * width - 1);
+        // Leave a possible wrapped offset to the slot decoder.
+        if bw < width && base > (u64::MAX >> (64 - width * 8)) - ((1u64 << (8 * bw)) - 1) {
+            return None;
+        }
+        Some(IntegerRun {
+            base: base.wrapping_sub(bias) as i64,
+            width: bw,
+            bytes: &p[offs + bw * r.start..offs + bw * r.end],
+            nulls: &p[bitmap + r.start / 8..bitmap + r.end.div_ceil(8)],
+            first_bit: r.start % 8,
+        })
     }
 
     /// Reconstruct value `(record i, column c)` — the O(1) PAX column span decoded by the **same**
@@ -7873,13 +8058,7 @@ fn parse_pax_leaf(payload: &[u8], n: usize, shape: &LeafShape) -> Result<PaxDirs
         pos += prefix_len;
     }
     // The shortest key must hold every elided column's bytes.
-    let key_need = shape
-        .key_at
-        .iter()
-        .zip(col_types)
-        .filter_map(|(at, ty)| Some((*at)? + fixed_value_width(ty)?))
-        .max()
-        .unwrap_or(0);
+    let key_need = shape.key_need;
     let key_dir = pos;
     let blob_len = if key_len > 0 {
         if key_len < key_need {
@@ -7919,7 +8098,7 @@ fn parse_pax_leaf(payload: &[u8], n: usize, shape: &LeafShape) -> Result<PaxDirs
         if start > end || end > payload.len() {
             return Err(corrupt("PAX leaf column region out of range"));
         }
-        let fixed = fixed_value_width(ty);
+        let fixed = shape.widths[c];
         if let (Some(at), Some(width)) = (shape.key_at[c], fixed) {
             if start != end {
                 return Err(corrupt("PAX leaf key column has a stored region"));
@@ -7932,8 +8111,9 @@ fn parse_pax_leaf(payload: &[u8], n: usize, shape: &LeafShape) -> Result<PaxDirs
         // A directory of `count` ascending end offsets at `p`: its last entry.
         let read_dir = |p: &mut usize, count: usize, what: &str| -> Result<usize> {
             let mut prev = 0usize;
-            for _ in 0..count {
-                let e = read_u16(payload, p)? as usize;
+            let dir = take(payload, p, count.saturating_mul(2))?;
+            for pair in dir.chunks_exact(2) {
+                let e = u16::from_be_bytes([pair[0], pair[1]]) as usize;
                 if e < prev {
                     return Err(corrupt(what));
                 }
@@ -7962,7 +8142,7 @@ fn parse_pax_leaf(payload: &[u8], n: usize, shape: &LeafShape) -> Result<PaxDirs
                 }
                 regions.push(RegionDir::Var { ends, body: p });
             }
-            (REGION_FOR, Some(width)) if shape.for_cols.iter().any(|fc| fc.col == c) => {
+            (REGION_FOR, Some(width)) if shape.can_offset[c] => {
                 let bitmap = p;
                 p += n.div_ceil(8);
                 if p + width + 1 > end {
@@ -7986,7 +8166,7 @@ fn parse_pax_leaf(payload: &[u8], n: usize, shape: &LeafShape) -> Result<PaxDirs
                     exc_mask: 0,
                 });
             }
-            (REGION_PFOR, Some(width)) if shape.for_cols.iter().any(|fc| fc.col == c) => {
+            (REGION_PFOR, Some(width)) if shape.can_offset[c] => {
                 // Base plus offsets with exceptions: the bitmap, the base, the offset width, the
                 // exception count, the exceptions' rows and bodies, then N offsets (the
                 // exceptions' zero). Nothing is rebuilt but the bucket mask.

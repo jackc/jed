@@ -1592,7 +1592,7 @@ impl Engine {
                     Planned::Delete { .. } => 0,
                 };
             }
-            meter.charge(COSTS.value_compress * cunits);
+            meter.charge(COSTS.row_write * actions.len() as i64 + COSTS.value_compress * cunits);
             meter.checkpoint()?;
         }
 

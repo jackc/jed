@@ -265,7 +265,7 @@ test("costs are unchanged by unique", () => {
   // The unique build charges the same page_read(1) + 20 rows = 21 as a plain build.
   assert.equal(cost(db, "CREATE UNIQUE INDEX t_w_idx ON t (w)"), 21n);
   // INSERT ... VALUES stays zero-cost — the probe is unmetered.
-  assert.equal(cost(db, "INSERT INTO t VALUES (21, 9, 21)"), 0n);
+  assert.equal(cost(db, "INSERT INTO t VALUES (21, 9, 21)"), 16n);
   // The unique index bounds a scan exactly like a plain one: 1 index node + 1 point
   // lookup + 1 row + 1 filter eval + 1 produced = 5, plus one index_fetch (32) = 37.
   assert.equal(cost(db, "SELECT id FROM t WHERE w = 7"), 37n);

@@ -446,8 +446,9 @@ a host that wants to retry closes a clone.)
   or unique-key lookup, a statement whose parameters reach no statistics) caches that one plan and
   reuses it, as above; a binding with a NULL the probe assumed non-NULL is planned with its values
   without replacing it. A **parameter-sensitive** statement (an MCV-skewed column, a histogram range,
-  a GIN tag after `ANALYZE`) caches its parameter types and signature and plans once per execution
-  with the values, memoizing up to 8 custom plans by the exact bound values; a memo hit equals fresh
+  a GIN tag after `ANALYZE`) caches its parameter types and signature and memoizes up to 8
+  custom plans. Reuse requires an exact binding or a proof of equivalent planning observations
+  ([estimator.md §6.1](estimator.md#61-parameter-sensitive-plans)). A memo hit equals fresh
   planning, and the memo is discarded with its entry. Unlike PostgreSQL, a sensitive statement never
   switches to a generic plan after some number of executions, and there is no `plan_cache_mode`.
 
@@ -846,6 +847,41 @@ rows it filled the table with (PostgreSQL's `SELECT n` tag), and no count under 
 when `IF NOT EXISTS` skips it ([create-table-as.md](create-table-as.md) §3). DML *with* RETURNING is a
 query result; its count is the result's row length. A query result carries `column_names`,
 the materialized `rows`, and `cost`.
+
+### Native execution statistics
+
+Every native query cursor exposes a snapshot via Go `Rows.Stats()`, Rust
+`Rows::stats()`, or TypeScript `rows.stats`. `actual_cost` is the cursor's existing
+deterministic meter reading. `actual_rows` counts successful row deliveries, including
+RETURNING rows. Affected rows stay on the command tag. `complete` means the caller
+observed clean exhaustion. Early close and terminal iteration errors leave it false,
+including on subsequent pulls. Reading the snapshot never pulls or retains result rows,
+releases a pin, or spends budget. It remains available after close.
+
+Set the session option `capture_plan` (default false) for a structured plan on read
+cursors. Each node carries depth, node, detail, estimated rows and cumulative estimated
+cost in [EXPLAIN](explain.md) preorder. The first node gives the statement estimates.
+The plan is empty when disabled or when the execution path has no captured plan,
+including materialized commands. Treat plan details as sensitive like EXPLAIN output.
+Capture uses the selected plan and bound inputs. For a SELECT it precedes
+subquery folding. Deferred WITH and set operations supply their plans on the first
+pull, after binding. An expanded CTE can have only metadata at the definition.
+Its definition has zero estimated rows and work in native capture. Its physical
+producer appears at the reference. A prepared statement may reuse the snapshot
+under the ordinary estimator input checks when the estimate did not consult a
+parameter value and all bindings are non-NULL.
+It must preserve prepared reuse, specialization, vectorization, early exit, cancellation,
+errors and all resource limits. At clean EOF each node supplies its inclusive
+actual cost using the [ANALYZE attribution rules](explain.md#3-analyze-and-actual-attribution).
+The root equals the cursor meter total. Before EOF or on failure, node actuals
+are zero and must be ignored. The cursor total remains available throughout.
+Never modify a previously returned snapshot or a cached plan to publish actuals.
+The plan and returned snapshots are host metadata, independent of result buffering.
+
+TypeScript worker cursors count rows delivered to the application. Their cost is the
+latest worker reading, which can include prefetched rows. The optional plan travels
+with cursor metadata or the first deferred batch. Final actuals travel at EOF. Omit it if it would
+exceed the transport byte budget. Never change batching or reject a query for it.
 
 ## 5. Parameters (`$N`)
 

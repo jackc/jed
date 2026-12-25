@@ -69,7 +69,7 @@ INSERT INTO t VALUES
   (5, 2, '-1 day', NULL, 0.5, NULL)
 
 # The interval kernels: the field-wise sum, and its negation.
-# cost: 24
+# cost: 64
 # types: i32, interval, interval
 query ITT nosort
 SELECT g, agi(iv), agin(iv) FROM t GROUP BY g ORDER BY g

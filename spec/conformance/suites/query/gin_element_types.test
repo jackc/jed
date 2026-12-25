@@ -45,7 +45,7 @@ statement ok
 INSERT INTO u SELECT g, NULL FROM generate_series(1001, 1060) g
 
 # @> (contains): rows whose tags contain BOTH aa and bb → ids 1, 4 (the two-posting-list intersection)
-# cost: 81
+# cost: 127
 query I nosort
 SELECT id FROM u WHERE tags @> '{00000000-0000-0000-0000-0000000000aa,00000000-0000-0000-0000-0000000000bb}'::uuid[] ORDER BY id
 ----
@@ -53,7 +53,7 @@ SELECT id FROM u WHERE tags @> '{00000000-0000-0000-0000-0000000000aa,00000000-0
 4
 
 # && (overlaps): rows sharing dd → ids 2, 3 (the posting-list union)
-# cost: 75
+# cost: 103
 query I nosort
 SELECT id FROM u WHERE tags && '{00000000-0000-0000-0000-0000000000dd}'::uuid[] ORDER BY id
 ----
@@ -85,7 +85,7 @@ SELECT id FROM u WHERE tags @> '{00000000-0000-0000-0000-0000000000ff}'::uuid[] 
 
 # GIN-bounded DELETE: remove the rows containing dd → ids 2, 3; the index is maintained (a probe after
 # the delete finds dd in no surviving row)
-# cost: 76
+# cost: 108
 statement ok
 DELETE FROM u WHERE '00000000-0000-0000-0000-0000000000dd'::uuid = ANY(tags)
 
@@ -126,7 +126,7 @@ statement ok
 INSERT INTO d SELECT g, NULL FROM generate_series(1001, 1060) g
 
 # @> (contains): rows holding 2026-02-02 → ids 1, 2
-# cost: 75
+# cost: 103
 query I nosort
 SELECT id FROM d WHERE ds @> '{2026-02-02}'::date[] ORDER BY id
 ----
@@ -142,7 +142,7 @@ SELECT id FROM d WHERE '2026-03-03'::date = ANY(ds) ORDER BY id
 3
 
 # && (overlaps): rows sharing 2026-01-01 or 2026-03-03 → ids 1, 2, 3
-# cost: 113
+# cost: 167
 query I nosort
 SELECT id FROM d WHERE ds && '{2026-01-01,2026-03-03}'::date[] ORDER BY id
 ----
@@ -172,7 +172,7 @@ statement ok
 INSERT INTO ts SELECT g, NULL FROM generate_series(1001, 1060) g
 
 # @> (contains): rows holding 2026-06-15 12:30:00 → ids 1, 2
-# cost: 75
+# cost: 98
 query I nosort
 SELECT id FROM ts WHERE t @> '{2026-06-15 12:30:00}'::timestamp[] ORDER BY id
 ----
@@ -218,7 +218,7 @@ SELECT id FROM b WHERE true = ANY(flags) ORDER BY id
 2
 
 # @> (contains): rows holding false → ids 1, 3
-# cost: 75
+# cost: 98
 query I nosort
 SELECT id FROM b WHERE flags @> '{f}'::boolean[] ORDER BY id
 ----

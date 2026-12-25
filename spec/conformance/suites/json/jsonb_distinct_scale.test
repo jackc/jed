@@ -16,7 +16,7 @@ INSERT INTO t VALUES (1, '{"a":1}'), (2, '{"a":1.0}'), (3, '{"a":1.00}'), (4, '{
 
 # DISTINCT: four spellings of {"a": 1} are one value (the first occurrence is kept).
 # Hash all 337 payload bytes. The four representatives sort on 150 bytes.
-# cost: 501
+# cost: 344
 query T nosort
 SELECT DISTINCT b FROM t ORDER BY b
 ----
@@ -26,7 +26,7 @@ SELECT DISTINCT b FROM t ORDER BY b
 {"a": 2}
 
 # GROUP BY buckets by value.
-# cost: 514
+# cost: 357
 query TI nosort
 SELECT b, count(*)::i32 FROM t GROUP BY b ORDER BY b
 ----
@@ -40,14 +40,14 @@ SELECT b, count(*)::i32 FROM t GROUP BY b ORDER BY b
 1
 
 # count(DISTINCT).
-# cost: 358
+# cost: 169
 query I nosort
 SELECT count(DISTINCT b)::i32 FROM t
 ----
 4
 
 # UNION dedups across the arms by value.
-# cost: 276
+# cost: 151
 query T nosort
 SELECT b FROM t WHERE id <= 4 UNION SELECT b FROM t WHERE id = 9 ORDER BY b
 ----
@@ -55,13 +55,13 @@ SELECT b FROM t WHERE id <= 4 UNION SELECT b FROM t WHERE id = 9 ORDER BY b
 {"a": 2}
 
 # EXCEPT: every left row has a value-equal right row.
-# cost: 268
+# cost: 106
 query T nosort
 SELECT b FROM t WHERE id IN (1, 5, 7) EXCEPT SELECT b FROM t WHERE id IN (2, 6, 8) ORDER BY b
 ----
 
 # INTERSECT keeps the value-equal pairs (the left arm's spelling).
-# cost: 410
+# cost: 223
 query T nosort
 SELECT b FROM t WHERE id IN (1, 5, 9) INTERSECT SELECT b FROM t WHERE id IN (2, 6, 8) ORDER BY b
 ----
@@ -69,7 +69,7 @@ SELECT b FROM t WHERE id IN (1, 5, 9) INTERSECT SELECT b FROM t WHERE id IN (2, 
 {"a": 1}
 
 # A window PARTITION BY partitions by value.
-# cost: 383
+# cost: 218
 query II nosort
 SELECT id, count(*) OVER (PARTITION BY b)::i32 FROM t ORDER BY id
 ----
@@ -93,28 +93,28 @@ SELECT id, count(*) OVER (PARTITION BY b)::i32 FROM t ORDER BY id
 1
 
 # array_agg(DISTINCT …) dedups by value.
-# cost: 694
+# cost: 505
 query T nosort
 SELECT array_agg(DISTINCT b ORDER BY b) FROM t
 ----
 {7,"[1, 2.50]","{\"a\": 1}","{\"a\": 2}"}
 
 # A jsonb nested in a composite or an array dedups by the same structural key.
-# cost: 714
+# cost: 504
 query T nosort
 SELECT DISTINCT ROW(b, 1) FROM t WHERE id IN (1, 2, 7, 8) ORDER BY 1
 ----
 (7,1)
 ("{""a"": 1}",1)
 
-# cost: 1134
+# cost: 980
 query T nosort
 SELECT DISTINCT ARRAY[b] FROM t WHERE id IN (1, 2, 7, 8) ORDER BY 1
 ----
 {7}
 {"{\"a\": 1}"}
 
-# cost: 357
+# cost: 168
 query I nosort
 SELECT count(*)::i32 FROM (SELECT DISTINCT b FROM t) d
 ----

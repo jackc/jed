@@ -68,8 +68,8 @@ test("additional session shares storage with independent settings", () => {
   a.execute("INSERT INTO t VALUES (1, 10)");
 
   // A second session with its own cost ceiling — a's is untouched.
-  const s = db.session({ maxCost: 5n });
-  assert.strictEqual(s.maxCost, 5n);
+  const s = db.session({ maxCost: 21n });
+  assert.strictEqual(s.maxCost, 21n);
   assert.strictEqual(a.maxCost, 0n);
 
   // It sees a's committed data (committed storage is shared via the core).

@@ -17,11 +17,15 @@
 // parameters to unrelated work in the same realm.
 
 import type { ColType } from "./catalog.ts";
+import { decodeInt } from "./encoding.ts";
+import { type ScalarType, isInteger, inRange, widthBytes } from "./types.ts";
 import { runSync, type Steps } from "./execution.ts";
 import type { Value } from "./value.ts";
 import { render } from "./value.ts";
 
 interface Frame {
+  // null while collecting, undefined for exact binding only.
+  reuse?: PlanReuse | null | undefined;
   custom: boolean;
   values: Value[];
   sensitive: boolean;
@@ -62,6 +66,7 @@ export function paramValue(i: number): Value | null {
     f.sensitive = true;
     return null;
   }
+  f.reuse = undefined;
   return f.values[i] ?? null;
 }
 
@@ -70,6 +75,7 @@ export function paramValue(i: number): Value | null {
 export function customParamValues(): Value[] | null {
   const f = top();
   if (f === undefined || !f.custom) return null;
+  f.reuse = undefined;
   return f.values;
 }
 
@@ -236,6 +242,68 @@ export function* restartPlanningSteps<T>(bound: Value[], f: () => Steps<T>): Ste
 // no probe of its own — a prepared statement's cached types).
 export function withPlanValues<T>(bound: Value[], f: () => T): T {
   return withFrame(bound, false, f);
+}
+
+// The only value reads eligible for sharing are observations of one
+// bounded MCV or GIN frequency list. Missing keys form a separate class.
+export class PlanReuse {
+  readonly type: ScalarType;
+  readonly entries: ReadonlyMap<bigint, bigint>;
+  readonly rows: bigint | undefined;
+
+  constructor(type: ScalarType, entries: Map<bigint, bigint>, rows: bigint | undefined) {
+    this.type = type;
+    this.entries = entries;
+    this.rows = rows;
+  }
+
+  matches(bound: Value[]): boolean {
+    const v = bound[0];
+    return (
+      bound.length === 1 &&
+      v?.kind === "int" &&
+      inRange(this.type, v.int) &&
+      this.entries.get(v.int) === this.rows
+    );
+  }
+}
+
+export function frequencyParam(
+  i: number,
+  type: ScalarType,
+  entries: () => [Uint8Array, bigint][],
+): Value | null {
+  const f = top();
+  if (i !== 0 || f?.reuse === undefined || f.values.length !== 1 || !isInteger(type)) return null;
+  const v = f.values[0]!;
+  if (v.kind !== "int" || !inRange(type, v.int)) return null;
+  const decoded = new Map<bigint, bigint>();
+  for (const [key, rows] of entries()) {
+    if (key.length !== widthBytes(type)) return null;
+    decoded.set(decodeInt(type, key), rows);
+  }
+  const previous = f.reuse;
+  if (previous === null) {
+    f.reuse = new PlanReuse(type, decoded, decoded.get(v.int));
+  } else if (previous.type !== type || previous.entries.size !== decoded.size) {
+    f.reuse = undefined;
+  } else {
+    for (const [key, rows] of decoded)
+      if (previous.entries.get(key) !== rows) {
+        f.reuse = undefined;
+        break;
+      }
+  }
+  return v;
+}
+
+export function planForMemo<T>(bound: Value[], plan: () => T): [T, PlanReuse | null] {
+  return withPlanValues(bound, () => {
+    const f = top()!;
+    f.reuse = null;
+    const result = plan();
+    return [result, f.reuse ?? null];
+  });
 }
 
 // PLAN_MEMO_CAPACITY bounds how many custom plans a parameter-sensitive prepared statement remembers

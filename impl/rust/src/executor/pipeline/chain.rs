@@ -1,4 +1,5 @@
 //! Fold a packed scan or owned integer blocks through transient SELECT slots.
+mod integer_groups;
 mod mixed;
 mod output;
 pub(super) use mixed::{Mixed, mixed_cte};
@@ -62,6 +63,8 @@ fn projected_types(plan: &SelectPlan) -> Option<Vec<ColType>> {
 }
 
 struct Project {
+    filtered: i64,
+    projected: i64,
     test: Option<Test>,
     skip: i64,
     left: i64,
@@ -97,6 +100,40 @@ fn decimal_extrema(plan: &SelectPlan, types: &[ColType]) -> bool {
     })
 }
 
+struct SubstringKey {
+    source: usize,
+    window: SubstringWindow,
+}
+
+impl SubstringKey {
+    fn bind<'a>(expr: &'a RExpr, text: &[Option<usize>]) -> Option<(Self, &'a RExpr)> {
+        let RExpr::ScalarFunc {
+            func: ScalarFunc::Substr,
+            args,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        let [
+            input @ RExpr::Column(c),
+            RExpr::ConstInt(start),
+            length @ ..,
+        ] = args.as_slice()
+        else {
+            return None;
+        };
+        let count = match length {
+            [] => None,
+            [RExpr::ConstInt(n)] => Some(*n),
+            _ => return None,
+        };
+        let source = text[*c]?;
+        let window = SubstringWindow::new(*start, count)?;
+        Some((Self { source, window }, input))
+    }
+}
+
 impl Project {
     // Grouping keys occupy the leading slots in grouping order. The
     // operands follow, reusing bare keys and bound decimal operations.
@@ -106,9 +143,12 @@ impl Project {
         text: &mut Vec<Option<usize>>,
         fixed: &mut fixed::Program,
         leaf: bool,
+        text_inputs: usize,
+        substrings: &mut Vec<SubstringKey>,
     ) -> Option<(Self, Vec<Option<usize>>)> {
         let mut fields = Vec::new();
         let mut columns = HashMap::new();
+        let mut sliced = Vec::new();
         let bare: Vec<_> = plan.group_keys.iter().copied().map(RExpr::Column).collect();
         for (&c, column) in plan.group_keys.iter().zip(&bare) {
             let key = if c < types.len() {
@@ -116,6 +156,14 @@ impl Project {
             } else {
                 plan.group_exprs.get(c - types.len())?
             };
+            // Bind the source as a text alias. Give each derived key
+            // its own slot, even if another field needs the original.
+            if let Some((slice, input)) = SubstringKey::bind(key, text) {
+                sliced.push(fields.len());
+                substrings.push(slice);
+                fields.push((input, false));
+                continue;
+            }
             let exact = decimal_operand(key, types);
             if let RExpr::Column(i) = key {
                 columns.insert((*i, exact), fields.len());
@@ -143,7 +191,11 @@ impl Project {
             };
             operands.push(Some(index));
         }
-        let stage = Self::bind(plan, types, text, fixed, leaf, Some(&fields))?;
+        let mut stage = Self::bind(plan, types, text, fixed, leaf, Some(&fields))?;
+        for (i, c) in sliced.into_iter().enumerate() {
+            text[c] = Some(text_inputs + i);
+            stage.unit += COSTS.operator_eval;
+        }
         Some((stage, operands))
     }
 
@@ -210,6 +262,8 @@ impl Project {
             )
         };
         Some(Self {
+            filtered: 0,
+            projected: 0,
             test,
             skip,
             left,
@@ -321,15 +375,20 @@ impl Window {
     ) -> std::result::Result<(usize, bool), ()> {
         let width = self.stages.len();
         for (i, stage) in self.stages.iter_mut().enumerate() {
-            if let Some(test) = &stage.test
-                && !test.passes(row, text, pending, &mut self.fixed)?
-            {
+            let start = *pending;
+            let pass = match &stage.test {
+                Some(test) => test.passes(row, text, pending, &mut self.fixed)?,
+                None => true,
+            };
+            stage.filtered = *pending - start;
+            if !pass {
                 return Ok((i, false));
             }
             if stage.skip > 0 {
                 return Ok((i, true));
             }
             stage.project_slots(row, &mut self.fixed, pending)?;
+            stage.projected = *pending - start - stage.filtered;
             row = Source::Slots(&stage.slots);
         }
         Ok((width, false))
@@ -354,11 +413,17 @@ impl Window {
             .collect()
     }
 
-    pub(super) fn next(
-        &mut self,
-        scan: &mut crate::storage::StoreScan,
-        meter: &mut Meter,
-    ) -> Result<Pull> {
+    pub(super) fn next(&mut self, pipeline: &mut Pipeline, meter: &mut Meter) -> Result<Pull> {
+        let Pipeline {
+            stages,
+            scan,
+            filter_cost,
+            scan_cost,
+            producer_cost,
+            consumer_filter,
+            ..
+        } = pipeline;
+        let scan = scan.as_mut().expect("a typed window has a store scan");
         while !self.done {
             let mut declined = false;
             let mut output = None;
@@ -389,6 +454,21 @@ impl Window {
                     return Ok(false);
                 };
                 meter.charge(pending);
+                // Publish only after every reached expression accepted this position.
+                *scan_cost += COSTS.storage_row_read;
+                *producer_cost += COSTS.storage_row_read;
+                for (i, stage) in self.stages.iter().take(reached + 1).enumerate() {
+                    let project = if i < reached { stage.projected } else { 0 };
+                    if i == 0 {
+                        *filter_cost += stage.filtered;
+                        *producer_cost += stage.filtered + project;
+                    } else if let Some(s) = stages.get_mut(i) {
+                        s.filter_cost += stage.filtered;
+                        s.cost += project;
+                    } else {
+                        *consumer_filter += stage.filtered;
+                    }
+                }
                 for stage in &mut self.stages[..reached] {
                     stage.left -= 1;
                     self.done |= stage.left == 0;
@@ -682,8 +762,11 @@ impl Groups {
 }
 
 struct Chain {
+    scan_cost: i64,
+    filter_cost: i64,
     fixed: fixed::Program,
     text_cols: Vec<usize>,
+    substrings: Vec<SubstringKey>,
     stages: Vec<Project>,
     test: Option<Test>,
     groups: Groups,
@@ -695,6 +778,30 @@ struct Chain {
 }
 
 impl Chain {
+    fn record(&self, env: &EvalEnv, plan: &SelectPlan, stages: &[&SelectPlan], initial: i64) {
+        if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
+            let mut total = initial + self.scan_cost;
+            for _ in stages {
+                p.begin_frame();
+            }
+            for (stage, body) in self.stages.iter().zip(stages) {
+                let input = total;
+                total += stage.filtered + stage.projected;
+                p.block(body, input, stage.filtered, total);
+                p.end_frame();
+            }
+            p.record(select_actual_rel_node(&plan.rels[0]), total);
+            if plan.has_post_join_filter() {
+                p.record_parent(
+                    "Filter".into(),
+                    total
+                        + self.filter_cost
+                        + self.stages.get(stages.len()).map_or(0, |s| s.filtered),
+                );
+            }
+        }
+    }
+
     fn bind(
         plan: &SelectPlan,
         producers: &[&SelectPlan],
@@ -703,10 +810,7 @@ impl Chain {
         data: Option<&owned::IntegerBlocks>,
     ) -> Option<Self> {
         let direct = producers.is_empty() && data.is_none();
-        if (data.is_some() && !plan.group_exprs.is_empty())
-            || plan.agg_specs.is_empty()
-            || db.explain_actual.borrow().is_some()
-        {
+        if (data.is_some() && !plan.group_exprs.is_empty()) || plan.agg_specs.is_empty() {
             return None;
         }
         let base = producers.first().copied().unwrap_or(plan);
@@ -741,9 +845,17 @@ impl Chain {
                         Some(RExpr::Arith { .. } | RExpr::ConstDecimal(_))
                     )
                 }));
+        let mut substrings = Vec::new();
         let (test, operands) = if direct || computed {
-            let (stage, operands) =
-                Project::aggregate(plan, schema, &mut text, &mut fixed, direct)?;
+            let (stage, operands) = Project::aggregate(
+                plan,
+                schema,
+                &mut text,
+                &mut fixed,
+                direct,
+                text_cols.len(),
+                &mut substrings,
+            )?;
             stages.push(stage);
             (None, operands)
         } else {
@@ -826,8 +938,11 @@ impl Chain {
             output: MEMORY_ROW + (width + folds.len()) as i64 * MEMORY_VALUE,
         };
         Some(Self {
+            scan_cost: 0,
+            filter_cost: 0,
             fixed,
             text_cols,
+            substrings,
             stages,
             test,
             groups,
@@ -863,16 +978,19 @@ impl Chain {
     fn push<'a>(
         &'a mut self,
         mut row: Source<'a>,
-        text: &[Option<&str>],
+        text: &mut [Option<&str>],
         pending: &mut i64,
         meter: &Meter,
     ) -> std::result::Result<(), ()> {
         // A materialized reader must still filter after its LIMIT is filled.
         for stage in &mut self.stages {
-            if let Some(f) = &stage.test
-                && !f.passes(row, text, pending, &mut self.fixed)?
-            {
-                return Ok(());
+            if let Some(f) = &stage.test {
+                let start = *pending;
+                let pass = f.passes(row, text, pending, &mut self.fixed)?;
+                stage.filtered += *pending - start;
+                if !pass {
+                    return Ok(());
+                }
             }
             stage.matches += 1;
             if stage.skip > 0 {
@@ -885,13 +1003,18 @@ impl Chain {
             stage.left -= 1;
             self.done |= stage.left == 0;
             stage.count += 1;
+            let start = *pending;
             stage.project_slots(row, &mut self.fixed, pending)?;
+            stage.projected += *pending - start;
             row = Source::Slots(&stage.slots);
         }
-        if let Some(test) = &self.test
-            && !test.passes(row, text, pending, &mut self.fixed)?
-        {
-            return Ok(());
+        if let Some(test) = &self.test {
+            let start = *pending;
+            let pass = test.passes(row, text, pending, &mut self.fixed)?;
+            self.filter_cost += *pending - start;
+            if !pass {
+                return Ok(());
+            }
         }
         self.kept += 1;
         let get = |c: usize| match row {
@@ -900,6 +1023,9 @@ impl Chain {
             Source::Leaf(..) => unreachable!(),
         };
         let n = self.groups.len();
+        for (i, slice) in self.substrings.iter().enumerate() {
+            text[self.text_cols.len() + i] = text[slice.source].map(|s| slice.window.select(s));
+        }
         let at = match &mut self.groups {
             Groups::Whole => 0,
             Groups::Tuple(index) => {
@@ -909,7 +1035,7 @@ impl Chain {
             Groups::Decimal(slot, index) => {
                 let key = self.fixed.values[slot.index];
                 let payload = key.map_or(0, fixed::payload) as i64;
-                *pending += payload * COSTS.hash_key;
+                *pending += crate::executor::key_meter::hash_work(payload) * COSTS.hash_key;
                 index.probe(key, payload, &mut self.budget, meter)?
             }
         };
@@ -1066,12 +1192,14 @@ pub(super) fn inline(
     let Some(mut fold) = Chain::bind(plan, &plans, store.col_types(), env.exec, None) else {
         return Ok(None);
     };
+    let initial = meter.accrued;
     let mark = meter.mark();
     if scan_leaves(
         &mut fold,
         store,
         KeyBound::unbounded(),
         base.phys.pk_reverse,
+        None,
         None,
         None,
         meter,
@@ -1081,6 +1209,7 @@ pub(super) fn inline(
         meter.rewind(mark);
         return Ok(None);
     }
+    fold.record(env, plan, &plans, initial);
     fold.finish(plan, env, meter).map(Some)
 }
 
@@ -1093,6 +1222,7 @@ fn scan_leaves(
     reverse: bool,
     variable: Option<&[bool]>,
     eager: Option<&[bool]>,
+    mut integers: Option<integer_groups::IntegerGroups>,
     meter: &mut Meter,
 ) -> Result<Option<i64>> {
     // A whole-table fold owns one group even if WHERE rejects every row.
@@ -1102,19 +1232,37 @@ fn scan_leaves(
         }
         Chain::create(&mut fold.folds, &mut fold.totals);
     }
+    // text_at below reads every touched text span, including filtered
+    // rows, and declines unless each is bare or NULL. Such packed
+    // inputs cannot contribute chain or decompression units.
+    let check_units = variable.is_some_and(|mask| {
+        store.col_types().iter().enumerate().any(|(c, ty)| {
+            mask[c] && crate::format::is_spillable(ty) && !fold.text_cols.contains(&c)
+        })
+    });
     let mut scan = store.store_scan(bound, reverse);
     let mut eager_input = 0;
     let mut survivors = 0;
     let mut declined = false;
     scan.fold_prefix(INTEGER_BATCH, &mut |node, span| {
         meter.checkpoint()?;
+        if let Some(groups) = &mut integers {
+            let scan = COSTS.storage_row_read * span.len() as i64;
+            let Ok(pending) = groups.batch(fold, node, span, meter) else {
+                declined = true;
+                return Ok(false);
+            };
+            fold.scan_cost += scan;
+            meter.charge(pending + scan);
+            return Ok(true);
+        }
         let mut scanned = 0;
         let mut pending = 0;
         let mut units = crate::format::ScanUnits {
             pages: 0,
             decompress: 0,
         };
-        let mut text = vec![None; fold.text_cols.len()];
+        let mut text = vec![None; fold.text_cols.len() + fold.substrings.len()];
         for j in 0..span.len() {
             let i = if reverse {
                 span.end - 1 - j
@@ -1122,7 +1270,9 @@ fn scan_leaves(
                 span.start + j
             };
             scanned += 1;
-            if let Some(mask) = variable {
+            if let Some(mask) = variable
+                && (check_units || node.packed.is_none())
+            {
                 let u = node.record_scan_units(i, store.shape(), store.cap(), mask);
                 units.pages += u.pages;
                 units.decompress += u.decompress;
@@ -1136,7 +1286,7 @@ fn scan_leaves(
                 *v = s;
             }
             if fold
-                .push(Source::Leaf(node, i), &text, &mut pending, meter)
+                .push(Source::Leaf(node, i), &mut text, &mut pending, meter)
                 .is_err()
             {
                 declined = true;
@@ -1166,12 +1316,16 @@ fn scan_leaves(
             declined = true;
             return Ok(false);
         }
-        pending += COSTS.storage_row_read * scanned
+        let scan = COSTS.storage_row_read * scanned
             + COSTS.page_read * units.pages as i64
             + COSTS.value_decompress * units.decompress as i64;
-        meter.charge(pending);
+        fold.scan_cost += scan;
+        meter.charge(pending + scan);
         Ok(!fold.done)
     })?;
+    if !declined && let Some(groups) = integers {
+        groups.finish(&mut fold.folds);
+    }
     Ok((!declined).then_some(survivors))
 }
 
@@ -1206,6 +1360,12 @@ pub(crate) fn direct(
         0,
         store.point_fetches(bound),
     );
+    let initial = meter.accrued;
+    let integers = if !variable && !eager {
+        integer_groups::IntegerGroups::bind(plan, store.col_types(), &fold)
+    } else {
+        None
+    };
     let Some(survivors) = scan_leaves(
         &mut fold,
         store,
@@ -1213,17 +1373,28 @@ pub(crate) fn direct(
         false,
         variable.then_some(mask),
         eager.then_some(mask),
+        integers,
         meter,
     )?
     else {
         meter.rewind(mark);
         return Ok(None);
     };
+    let scan = initial + fold.scan_cost;
     let output = output::finalize(fold.groups, fold.folds, fold.totals, plan, meter)?;
     meter.release_query(fold.budget.held);
     if eager && !output.try_overlap(survivors, meter) {
         meter.rewind(mark);
         return Ok(None);
+    }
+    if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
+        p.record(select_actual_rel_node(&plan.rels[0]), scan);
+        if plan.has_post_join_filter() {
+            p.record_parent(
+                "Filter".into(),
+                scan + fold.filter_cost + fold.stages.first().map_or(0, |s| s.filtered),
+            );
+        }
     }
     Ok(Some(exec_scan::LaneGroups::Columns(
         output,
@@ -1312,7 +1483,7 @@ pub(super) fn materialized(
         let mut pending = 0;
         for i in 0..block[0].len() {
             if fold
-                .push(Source::Block(block, i), &[], &mut pending, meter)
+                .push(Source::Block(block, i), &mut [], &mut pending, meter)
                 .is_err()
             {
                 meter.rewind(mark);
@@ -1330,5 +1501,6 @@ pub(super) fn materialized(
         }
         meter.charge(pending);
     }
+    fold.record(env, plan, stage.as_slice(), scan);
     fold.finish(plan, env, meter).map(Some)
 }

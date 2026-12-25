@@ -13,11 +13,11 @@ statement ok
 INSERT INTO t SELECT n::i32, (n % 20)::i32, 'item ' || n::text FROM generate_series(1, 400) AS n
 
 # the fill costs what CREATE TABLE … AS costs
-# cost: 901
+# cost: 5701
 statement ok
 CREATE TABLE tc AS SELECT id, g, label FROM t WHERE id > 100
 
-# cost: 901
+# cost: 5701
 statement ok
 CREATE MATERIALIZED VIEW mv AS SELECT id, g, label FROM t WHERE id > 100
 
@@ -30,11 +30,11 @@ CREATE MATERIALIZED VIEW mn AS SELECT id, g, label FROM t WITH NO DATA
 statement ok
 DELETE FROM tc
 
-# cost: 901
+# cost: 5701
 statement ok
 INSERT INTO tc SELECT id, g, label FROM t WHERE id > 100
 
-# cost: 901
+# cost: 5701
 statement ok
 REFRESH MATERIALIZED VIEW mv
 
@@ -68,13 +68,13 @@ ANALYZE tc
 statement ok
 ANALYZE mv
 
-# cost: 32
+# cost: 4
 query I nosort
 SELECT count(*) FROM tc WHERE g = 7
 ----
 15
 
-# cost: 32
+# cost: 4
 query I nosort
 SELECT count(*) FROM mv WHERE g = 7
 ----

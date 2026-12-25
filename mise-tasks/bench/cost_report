@@ -1,0 +1,7 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Regenerate the calibration report and per-case CSV from a completed cost run"
+#USAGE arg "<dir>" help="Cost benchmark directory"
+
+require_relative "../../scripts/lib/bench_cost_report"
+BenchCost.report(ENV.fetch("usage_dir"))

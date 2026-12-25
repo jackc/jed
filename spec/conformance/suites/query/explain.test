@@ -105,7 +105,7 @@ EXPLAIN SELECT * FROM t ORDER BY v
 Sort
 keys=1
 32
-65
+321
 1
 Scan t
 Full scan; touched=3
@@ -140,7 +140,7 @@ EXPLAIN SELECT DISTINCT v FROM t
 Distinct
 -
 32
-65
+449
 1
 Scan t
 Full scan; touched=1

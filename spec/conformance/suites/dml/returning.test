@@ -23,9 +23,8 @@ INSERT INTO t VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)
 
 # --- INSERT ... VALUES RETURNING -------------------------------------------------------
 
-# Each stored row projects back; cost = 2 x (row_produced + one operator_eval). A plain
-# VALUES insert still costs zero — the projection is the only metered work here.
-# cost: 4
+# Each row costs one row_write, one row_produced and one operator_eval.
+# cost: 36
 query II rowsort
 INSERT INTO t VALUES (4, 40, 400), (5, 50, 500) RETURNING id, v + 1
 ----
@@ -36,7 +35,7 @@ INSERT INTO t VALUES (4, 40, 400), (5, 50, 500) RETURNING id, v + 1
 
 # `*` expands every column in declaration order; the DEFAULT fills in (v = 7) and the
 # omitted column is NULL. Bare columns are leaves: one row_produced only.
-# cost: 1
+# cost: 17
 query III nosort
 INSERT INTO t (id) VALUES (6) RETURNING *
 ----
@@ -47,7 +46,7 @@ NULL
 # Output names follow §8: the AS label, the fixed ?column? for an expression, the
 # catalog's canonical name for a bare column.
 # names: id, dbl, ?column?
-# cost: 3
+# cost: 19
 query III nosort
 INSERT INTO t VALUES (7, 1, 2) RETURNING id, v * 2 AS dbl, w - 2
 ----
@@ -59,7 +58,7 @@ INSERT INTO t VALUES (7, 1, 2) RETURNING id, v * 2 AS dbl, w - 2
 
 # UPDATE returns the NEW (post-assignment) values. Under the PK point bound:
 # page_read(1) + storage_row_read(1) + filter(1) + assignment v+1 (1) + row_produced(1).
-# cost: 5
+# cost: 21
 query II nosort
 UPDATE t SET v = v + 1 WHERE id = 1 RETURNING id, v
 ----
@@ -73,7 +72,7 @@ UPDATE t SET v = 0 WHERE id = 999 RETURNING id
 ----
 
 # DELETE returns the deleted row's OLD values.
-# cost: 4
+# cost: 20
 query II nosort
 DELETE FROM t WHERE id = 7 RETURNING id, v
 ----
@@ -90,7 +89,7 @@ INSERT INTO src VALUES (100), (101)
 
 # The clause belongs to the INSERT: it projects the INSERTED rows (defaults filled), after
 # the source ran. Cost = the source (page 1 + 2 rows + 2 produced) + 2 returned rows.
-# cost: 7
+# cost: 39
 query II rowsort
 INSERT INTO t (id) SELECT a FROM src RETURNING id, v
 ----
@@ -108,7 +107,7 @@ INSERT INTO t (id) SELECT a FROM src returning
 
 # Uncorrelated: folds once, reading the snapshot BEFORE the statement's writes — the
 # count excludes the two rows being inserted (8 rows live here).
-# cost: 20
+# cost: 52
 query II rowsort
 INSERT INTO t VALUES (8, 0, 0), (9, 0, 0) RETURNING id, (SELECT count(*) FROM t)
 ----
@@ -118,14 +117,14 @@ INSERT INTO t VALUES (8, 0, 0), (9, 0, 0) RETURNING id, (SELECT count(*) FROM t)
 8
 
 # An UPDATE's subquery sees the pre-update values: ids 8 and 9 still sum to 0.
-# cost: 16
+# cost: 32
 query I nosort
 UPDATE t SET v = 99 WHERE id = 8 RETURNING (SELECT sum(v) FROM t WHERE id > 7 AND id < 100)
 ----
 0
 
 # A DELETE's subquery sees the row still present: ids 8, 9, 100, 101 all count.
-# cost: 18
+# cost: 34
 query I nosort
 DELETE FROM t WHERE id = 9 RETURNING (SELECT count(*) FROM t WHERE id >= 8)
 ----
@@ -133,7 +132,7 @@ DELETE FROM t WHERE id = 9 RETURNING (SELECT count(*) FROM t WHERE id >= 8)
 
 # Correlated: the outer reference reads the row being returned (the deleted row itself —
 # its own w is 0); the inner re-scan is PK-bounded per returned row.
-# cost: 9
+# cost: 25
 query I nosort
 DELETE FROM t WHERE id = 8 RETURNING (SELECT s.w FROM t AS s WHERE s.id = t.id)
 ----
@@ -163,7 +162,7 @@ SELECT v FROM t returning
 # --- the old./new. row-version qualifiers (PG 18 semantics, probed; grammar.md §32) -----
 
 # INSERT: old is the all-NULL row (the key included); new = bare = the stored row.
-# cost: 1
+# cost: 17
 query IIII nosort
 INSERT INTO t VALUES (70, 5, 700) RETURNING old.v, new.v, v, old.id
 ----
@@ -175,7 +174,7 @@ NULL
 # UPDATE: old = pre-assignment, new = bare = post-assignment; expressions span both
 # versions, and the qualifier never leaks into the output name (§8).
 # names: v, v, ?column?
-# cost: 6
+# cost: 22
 query III nosort
 UPDATE t SET v = v + 9 WHERE id = 70 RETURNING old.v, new.v, new.v - old.v
 ----
@@ -185,7 +184,7 @@ UPDATE t SET v = v + 9 WHERE id = 70 RETURNING old.v, new.v, new.v - old.v
 
 # DELETE: old = bare = the deleted row; new is the all-NULL row (which reads nothing —
 # cost.md §3).
-# cost: 4
+# cost: 20
 query II nosort
 DELETE FROM t WHERE id = 70 RETURNING old.v, new.v
 ----
@@ -194,7 +193,7 @@ NULL
 
 # old/new resolve inside item subqueries like any outer reference; the correlated old.id
 # bounds the inner re-scan (the pre-statement snapshot still holds the row).
-# cost: 9
+# cost: 25
 query I nosort
 DELETE FROM t WHERE id = 100 RETURNING (SELECT s.v FROM t AS s WHERE s.id = old.id)
 ----
@@ -205,13 +204,13 @@ DELETE FROM t WHERE id = 100 RETURNING (SELECT s.v FROM t AS s WHERE s.id = old.
 statement ok
 CREATE TABLE old (x i32)
 
-# cost: 1
+# cost: 17
 query I nosort
 INSERT INTO old VALUES (1) RETURNING old.x
 ----
 1
 
-# cost: 4
+# cost: 20
 query I nosort
 UPDATE old SET x = x + 1 RETURNING old.x
 ----
@@ -220,7 +219,7 @@ UPDATE old SET x = x + 1 RETURNING old.x
 # Explicit aliases recover the hidden old-row pseudo-relation while `old.x` keeps its ordinary
 # target-table meaning (the new row). Qualified-star expansion works under an alias too.
 # names: x, x, x
-# cost: 4
+# cost: 20
 query III nosort
 UPDATE old SET x = x + 1 RETURNING WITH (OLD AS o, NEW AS n) old.x, o.*, n.x
 ----
@@ -231,7 +230,7 @@ UPDATE old SET x = x + 1 RETURNING WITH (OLD AS o, NEW AS n) old.x, o.*, n.x
 # Both versions may be renamed in either order. On INSERT, the aliased old row is all-NULL;
 # the aliased new row is the stored row.
 # names: id, v, v
-# cost: 1
+# cost: 17
 query III nosort
 INSERT INTO t VALUES (71, 8, 710) RETURNING WITH (NEW AS n, OLD AS o) o.id, n.v, n.v
 ----
@@ -241,7 +240,7 @@ NULL
 
 # Aliasing OLD hides only `old`; the unaliased NEW name remains available, including in a
 # correlated item subquery.
-# cost: 7
+# cost: 23
 query II nosort
 UPDATE t SET v = v + 1 WHERE id = 71 RETURNING WITH (OLD AS o) o.v, (SELECT new.v)
 ----
@@ -250,7 +249,7 @@ UPDATE t SET v = v + 1 WHERE id = 71 RETURNING WITH (OLD AS o) o.v, (SELECT new.
 
 # An explicit alias is installed before unaliased defaults. Here `new` names the OLD version,
 # suppressing the ordinary new-row pseudo-relation.
-# cost: 4
+# cost: 20
 query I nosort
 DELETE FROM t WHERE id = 71 RETURNING WITH (OLD AS new) new.v
 ----
@@ -297,7 +296,7 @@ INSERT INTO m VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)
 # qualifiers span the pre-/post-assignment versions per row. Order is unspecified (rowsort).
 # page_read(1) + 2 storage_row_read + 2 filter + 2 assignment (v+1) + 2 row_produced = 9.
 # names: id, v, v
-# cost: 9
+# cost: 41
 query III rowsort
 UPDATE m SET v = v + 1 WHERE id >= 4 RETURNING id, old.v, new.v
 ----
@@ -311,7 +310,7 @@ UPDATE m SET v = v + 1 WHERE id >= 4 RETURNING id, old.v, new.v
 # DELETE ... RETURNING * over the same two-row range returns each deleted OLD row (now v+1).
 # page_read(1) + 2 storage_row_read + 2 filter + 2 row_produced (bare columns, no eval) = 7.
 # names: id, v
-# cost: 7
+# cost: 39
 query II rowsort
 DELETE FROM m WHERE id >= 4 RETURNING *
 ----
@@ -329,7 +328,7 @@ CREATE TABLE qs (id i32 PRIMARY KEY, v i32)
 
 # new.* / qs.* both expand the new row's columns; old.* is the all-NULL old version on an INSERT.
 # names: id, v
-# cost: 1
+# cost: 17
 query II nosort
 INSERT INTO qs VALUES (1, 10) RETURNING new.*
 ----
@@ -337,7 +336,7 @@ INSERT INTO qs VALUES (1, 10) RETURNING new.*
 10
 
 # names: id, v
-# cost: 1
+# cost: 17
 query II nosort
 INSERT INTO qs VALUES (2, 20) RETURNING qs.*
 ----
@@ -346,7 +345,7 @@ INSERT INTO qs VALUES (2, 20) RETURNING qs.*
 
 # old.* under INSERT is the all-NULL old row version.
 # names: id, v
-# cost: 1
+# cost: 17
 query II nosort
 INSERT INTO qs VALUES (3, 30) RETURNING old.*
 ----
@@ -355,7 +354,7 @@ NULL
 
 # UPDATE: old.* is the pre-image, new.* the post-image, mixable with other items.
 # names: id, v, v
-# cost: 5
+# cost: 21
 query III nosort
 UPDATE qs SET v = v + 1 WHERE id = 1 RETURNING old.*, new.v
 ----
@@ -397,7 +396,7 @@ UPDATE keyword_alias SET v = v RETURNING WITH (OLD AS current_date) current_date
 
 # jed reserves no words (§3): an explicit `AS returning` source alias parses, with the
 # clause after it. PostgreSQL fully reserves RETURNING and rejects this (42601).
-# cost: 9
+# cost: 41
 query I rowsort
 INSERT INTO t (id) SELECT a + 100 FROM src AS returning RETURNING id
 ----

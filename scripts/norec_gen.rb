@@ -244,6 +244,7 @@
 #   leaf_pipeline — compare two independent windows with a materialized control.
 #   leaf_relation — numeric results crossing derived, CTE and expression subquery boundaries.
 #   leaf_typed — checked arithmetic and comparisons versus CASE and blocking sorts.
+#   leaf_whole — shared fixed-width reductions agree with aggregate FILTER.
 #   leaf_stream — streaming windows agree with a blocking sort over the same key.
 #   leaf_small — int16 key and value columns use the same relations as int64.
 #   leaf_float — stored floats vs computed values in comparisons, groups and top-k.
@@ -467,6 +468,7 @@ DISK_SCENARIOS = {
   "leaf_multi_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_text_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_project" => [{}],
+  "leaf_whole" => [{}],
   "leaf_stream" => [{}],
   "leaf_typed" => [{}],
   "leaf_pipeline_chain" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "4096" }],
@@ -800,7 +802,7 @@ GIN_STATS_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index ddl.gin_
                    query.gin_any_eq maintenance.analyze maintenance.analyze_gin_terms dml.insert
                    dml.insert_select query.select query.set_returning query.order_by query.where_eq
                    types.i32 types.i64 types.array func.array func.array_containment
-                   func.array_quantified expr.arithmetic cast.operator].freeze
+                   func.array_quantified expr.arithmetic cast.operator harness.params].freeze
 GIST_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_index_expr ddl.index_expr expr.arithmetic query.gist_scan dml.insert
               dml.insert_multi_row query.select query.order_by types.i32 types.range
               func.range_constructors func.range_operators].freeze
@@ -4375,6 +4377,21 @@ def gen_gin_stats(seed)
   ]
   [false, true].each do |analyzed|
     stmt(out, "ANALYZE t") if analyzed
+    # The same prepared SQL must follow each binding, including a return to the common tag.
+    [0, rare, rare + 1, rare + 2, 0].each do |tag|
+      hits = ids.call(->(g) { tags.call(g).include?(tag) })
+      out << "# params: #{tag}"
+      q(out, "I", "SELECT id FROM t WHERE tags @> ARRAY[$1::i32] ORDER BY id", hits)
+      q(out, "I", "SELECT id FROM t WHERE '{#{tag}}'::i32[] <@ COALESCE(tags, tags) ORDER BY id", hits)
+    end
+    # Equal-frequency keys can share a custom plan. Wrapping the indexed
+    # column disables the bound and tests that each lookup uses its own value.
+    [0, 1, 2, m, k].each do |key|
+      hits = ids.call(->(g) { g % m == key })
+      out << "# params: #{key}"
+      q(out, "I", "SELECT id FROM t WHERE n = $1 ORDER BY id", hits)
+      q(out, "I", "SELECT id FROM t WHERE COALESCE(n, n) = #{key} ORDER BY id", hits)
+    end
     queries.each do |gin_pred, scan_pred, pred|
       out << "# #{analyzed ? 'after' : 'before'} ANALYZE: #{gin_pred}"
       q(out, "I", "SELECT id FROM t WHERE #{gin_pred} ORDER BY id", ids.call(pred))
@@ -7160,6 +7177,7 @@ def gen_leaf_cross(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates types.i32 expr.arithmetic expr.case query.where_eq query.comparison_order
            query.logical_connectives query.is_null expr.parens null.three_valued]
+  req.concat(%w[resource.cost_metering resource.cost_limit query.aggregate_filter])
   out = header(seed, req, "cross-column count, sum and extrema")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)")
   # Vary widths independently. Include matching rows with no aggregate
@@ -7179,6 +7197,11 @@ def gen_leaf_cross(seed)
     run[255, 3] = [[2_000_000_000, nil], [1, -2_000_000_000], [nil, 1_000_000_000]] unless key == wide
     run
   end
+  # Sparse bitmap gathers must carry the original row offsets into v,
+  # including partial bytes on either side of a batch.
+  rows.concat(Array.new(1801) do |i|
+    [i % 11 == 0 ? rng.rand(-30_000..30_000) : nil, i - 900]
+  end)
   rows.each_index.each_slice(300) do |ids|
     tuples = ids.map { |i| "(#{i}, #{rows[i][0] || 'NULL'}, #{rows[i][1] || 'NULL'})" }
     stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
@@ -7204,12 +7227,28 @@ def gen_leaf_cross(seed)
     arg = "CASE WHEN k #{sql} 0 THEN v ELSE NULL END"
     q(out, "II", "SELECT min(#{arg}), max(#{arg}) FROM t", extrema)
   end
+  # Share the predicate across two sets of extrema and totals. A FILTER
+  # on the star count forces ordinary aggregation on the control side.
+  # Include sparse selections and an empty interval at the signed maximum.
+  [0, 899_000_000, 2_147_483_647].each do |cut|
+    matches = rows.select { |key, _| key && key > cut }
+    keys = matches.map(&:first)
+    values = matches.map(&:last).compact
+    sums = [keys, values].flat_map { |xs| [xs.empty? ? nil : xs.sum, *xs.minmax] }
+    expected = [keys.size, *sums].map { |x| x.nil? ? "NULL" : x.to_s }
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      out << "# max_cost: 1000000"
+      q(out, "IIIIIII", "SELECT count(*)#{filter},sum(k),min(k),max(k),sum(v),min(v),max(v) FROM t WHERE k > #{cut}", expected)
+    end
+  end
   # Move the predicate into each aggregate operand. WHERE rejects
   # UNKNOWN, and the corresponding CASE arm substitutes NULL.
   {
     "k >= 0 AND v < 0" => ->(k, v) { k && k >= 0 && v && v < 0 },
     "k < -40 OR k > 40" => ->(k, _) { k && k.abs > 40 },
     "(k IS NULL OR k >= 0) AND (v < 0 OR v IS NULL)" => ->(k, v) { (!k || k >= 0) && (!v || v < 0) },
+    "k >= -40 AND k < 60 AND NOT (v >= 0 AND k < 0)" => ->(k, v) { k && k >= -40 && k < 60 && (k >= 0 || (v && v < 0)) },
+    "(v <> 0 OR v IS NULL) AND (k = 1 OR k <= -72)" => ->(k, v) { v != 0 && k && (k == 1 || k <= -72) },
     "NOT (k >= 0 AND v <> 0)" => ->(k, v) { (k && k < 0) || v == 0 },
     "(v >= 0 AND k < 0) OR k = 0" => ->(k, v) { (v && v >= 0 && k && k < 0) || k == 0 }
   }.each do |pred, keep|
@@ -7259,7 +7298,9 @@ def packed_group_queries(seed, shape)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.group_by query.group_by_expr query.order_by expr.arithmetic
            query.comparison_order query.logical_connectives query.is_null types.i32]
-  req.concat(%w[query.limit query.offset query.order_by_keys query.order_by_expr query.having query.aggregate_filter resource.cost_limit]) if shape == :hash
+  req.concat(%w[query.aggregate_filter resource.cost_limit resource.cost_metering])
+  req.concat(%w[types.i64 types.decimal]) if shape == :small
+  req.concat(%w[query.limit query.offset query.order_by_keys query.order_by_expr query.having]) if shape == :hash
   out = header(seed, req, "packed grouping by column and expression")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, w i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -7297,7 +7338,14 @@ def packed_group_queries(seed, shape)
     tuples = chunk.map { |row| "(#{row.map(&str).join(', ')})" }
     stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
   end
-  { "" => rows, " WHERE v >= 0 OR w IS NULL" => rows.select { |_, _, v, w| (v && v >= 0) || !w } }.each do |where, kept|
+  # Feed both operands back into the folds. A true left side of OR
+  # skips the comparison on w, but its aggregate still needs the value.
+  {
+    "" => rows,
+    " WHERE v >= 0 OR w IS NULL" => rows.select { |_, _, v, w| (v && v >= 0) || !w },
+    " WHERE v >= 0 OR w < 0" => rows.select { |_, _, v, w| (v && v >= 0) || (w && w < 0) },
+    " WHERE v >= 80 AND w < 0" => rows.select { |_, _, v, w| v && v >= 80 && w && w < 0 }
+  }.each do |where, kept|
     groups = kept.group_by { |row| row[1] }
     exp = groups.keys.sort_by { |k| k || (1 << 31) }.flat_map do |k|
       vs = groups[k].map { |r| r[2] }.compact
@@ -7306,6 +7354,13 @@ def packed_group_queries(seed, shape)
     end
     ["k", "k + 0"].each do |key|
       q(out, "IIIIIIII", "SELECT #{key}, count(*), count(v), sum(v), min(v), max(v), sum(w), max(w) FROM t#{where} GROUP BY #{key} ORDER BY #{key}", exp)
+    end
+    # A true aggregate filter takes the ordinary route. Count the key
+    # itself to distinguish the NULL group from NULL value operands.
+    counts = exp.each_slice(8).flat_map { |key, n, _, sum, lo, hi, *_| [key, n, key == "NULL" ? "0" : n, sum, lo, hi] }
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      out << "# max_cost: 1000000"
+      q(out, "IIIIII", "SELECT k,count(*)#{filter},count(k),sum(v),min(v),max(v) FROM t#{where} GROUP BY k ORDER BY k", counts)
     end
     next unless shape == :hash
 
@@ -7335,7 +7390,34 @@ def packed_group_queries(seed, shape)
       q(out, "III", "SELECT k,count(*)#{filter},sum(v) FROM t#{where} GROUP BY k HAVING sum(v)>0 AND count(v)>1 ORDER BY sum(v)+count(*) DESC,k LIMIT 9 OFFSET #{skip}", window)
     end
   end
+  wide_group_queries(out, rng, str) if shape == :small
   out.join("\n") + "\n"
+end
+
+# Force the scalar route with an aggregate FILTER. A maximum-width
+# key and value must remain distinct from NULL, even at patched offsets.
+def wide_group_queries(out, rng, str)
+  stmt(out, "CREATE TABLE wide_groups (id i32 PRIMARY KEY, k i64, v i64)")
+  top = (1 << 63) - 1
+  rows = Array.new(1801) do |i|
+    key = rng.rand(8).zero? ? nil : rng.rand(-3..3)
+    [i, key, (rng.rand(-9999..9999) unless rng.rand(5).zero?)]
+  end
+  rows[254, 6] = [[254, top, nil], [255, nil, top], [256, top, top],
+                  [257, -top - 1, -top - 1], [258, top, top], [259, 4096, nil]]
+  rows.each_slice(300) do |chunk|
+    tuples = chunk.map { |row| "(#{row.map(&str).join(', ')})" }
+    stmt(out, "INSERT INTO wide_groups VALUES #{tuples.join(', ')}")
+  end
+  groups = rows.group_by { |r| r[1] }
+  expected = groups.keys.sort_by { |k| k || top + 1 }.flat_map do |key|
+    vs = groups[key].map(&:last).compact
+    [key, groups[key].size, vs.size, *vs.minmax, vs.empty? ? nil : vs.sum].map(&str) + [tlp_avg(vs.sum, vs.size)]
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 1000000"
+    q(out, "IIIIIDD", "SELECT k,count(*)#{filter},count(v),min(v),max(v),sum(v),avg(v) FROM wide_groups GROUP BY k ORDER BY k", expected)
+  end
 end
 
 # Concatenating an empty string preserves NULL and byte identity but forces
@@ -8189,11 +8271,48 @@ def gen_leaf_typed(seed)
   out.join("\n") + "\n"
 end
 
+# FILTER on the first count forces ordinary aggregation. Compare the two
+# paths against the generated data, including independent NULL patterns.
+def gen_leaf_whole(seed)
+  extra = %w[query.aggregates query.aggregate_filter resource.cost_metering resource.cost_limit]
+  out, rows, str = seed_leaf_projections(seed, "whole-table leaf reductions", extra)
+  k = rows.map { |row| row[1] }.compact
+  v = rows.map(&:last).compact
+  selected = k.select { |x| x >= -35 }
+  others = rows.filter_map { |_, key, _, value| value if key && key >= -35 }
+  [
+    ["count(id),count(k),count(v)", "", [rows.size, rows.size, k.size, v.size]],
+    ["count(k),sum(k),min(k),max(k),count(v),sum(v)", "",
+     [rows.size, k.size, k.sum, k.min, k.max, v.size, v.sum]],
+    ["count(k),sum(k),count(v),min(v),max(v)", " WHERE k >= -35",
+     [selected.size, selected.size, selected.sum, others.size, others.min, others.max]],
+    ["count(k),sum(k),min(k),max(k)", " WHERE k >= -35",
+     [selected.size, selected.size, selected.sum, selected.min, selected.max]],
+  ].each do |exprs, where, expected|
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      out << "# max_cost: 1000000"
+      q(out, "I" * expected.size, "SELECT count(*)#{filter},#{exprs} FROM t#{where}", expected.map(&str))
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 # Adding zero to the order key forces sorting all survivors before slicing.
 def gen_leaf_stream(seed)
   extra = %w[query.order_by query.order_by_pk_scan query.limit query.offset query.limit_short_circuit
              query.interval_set query.bounded_limit_streaming]
-  out, rows, str = seed_leaf_projections(seed, "packed streaming windows", extra)
+  out, rows, str = seed_leaf_projections(seed, "packed streaming windows", extra + %w[resource.cost_metering resource.cost_limit])
+  # Force the cursor past several read windows. Compare the same text,
+  # NULLs and signed outliers read in opposite physical directions.
+  lo = 10 + seed % 32
+  hi = 1079 - seed % 17
+  kept = rows.select { |i,| (lo..hi).cover?(i) }
+  ["ASC", "DESC"].each do |dir|
+    ordered = dir == "ASC" ? kept : kept.reverse
+    expected = ordered.flat_map { |row| row.map(&str) }
+    out << "# max_cost: 1000000"
+    q(out, "IITI", "SELECT id,k,s,v FROM t WHERE id >= #{lo} AND id <= #{hi} ORDER BY id #{dir}", expected)
+  end
   {
     "k >= -35" => rows.select { |_, k, _, _| k && k >= -35 },
     "id <= 39 OR id >= 1040" => rows.select { |i, _, _, _| i <= 39 || i >= 1040 },
@@ -8345,6 +8464,24 @@ def gen_leaf_expr_group(seed)
           "FROM t WHERE v > 0 OR n < 0 GROUP BY #{keys} ORDER BY #{keys}"
     q(out, "TIRIIIII", sql, expected)
   end
+  # Distinct source strings share a slice. Compare typed grouping with
+  # the ordinary FILTER path across pages, NULL keys and spill budgets.
+  slices = rows.group_by { |_, s, n, _, _| [n, s && s[1]] }
+  expected = slices.sort_by { |(n, part), _| [n || Float::INFINITY, part.nil? ? 1 : 0, part] }.flat_map do |key, rs|
+    [*key, rs.size, rs.sum(&:last)].map(&str)
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 1048576"
+    sql = "SELECT n, substr(s,2,1), count(*)#{filter}, sum(v) FROM t " \
+          "GROUP BY n, substr(s,2,1) ORDER BY n, substr(s,2,1)"
+    q(out, "ITII", sql, expected)
+  end
+  # Exhaust the budget while grouping, before producing any results.
+  out << "# max_cost: 500"
+  out << "statement error 54P01"
+  out << "SELECT substr(s,2), count(*) FROM t GROUP BY substr(s,2)"
+  out << ""
   # Only the selected CASE arm may divide. The stored component
   # repeats across leaves, including rows with a NULL divisor.
   keys = "CASE WHEN n = 0 THEN 0 ELSE 420 / n END, v"
@@ -8591,7 +8728,7 @@ def gen_leaf_multi_group(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by query.order_by_expr
            query.logical_connectives query.comparison_order expr.like expr.text_concat types.i32
-           types.text types.f64 null.three_valued]
+           types.text types.f64 null.three_valued resource.cost_metering resource.cost_limit]
   out = header(seed, req, "mixed key tuples versus computed group keys")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, x f64, n i32, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -8629,6 +8766,26 @@ def gen_leaf_multi_group(seed)
             "GROUP BY #{keys} ORDER BY #{keys}"
       q(out, signature + "II", sql, expected)
     end
+  end
+  # The same key reappears after both compact integer boundaries,
+  # a long text value and more distinct strings than the symbol cache.
+  stmt(out, "CREATE TABLE u (id i32 PRIMARY KEY, a i32, b i32, s text)")
+  mixed = Array.new(1800) do |i|
+    j = i % 900
+    a = [-32769, -32768, 32767, 32768, nil, 0, 65536, 1][j % 8]
+    b = j % 3 == 0 ? nil : j % 11
+    s = j < 810 ? "v#{j}" : [nil, "東京駅ab", "東京駅abc", "a", "a very long component", "b"].sample(random: rng)
+    [a, b, s]
+  end
+  mixed.each_with_index.each_slice(200) do |chunk|
+    values = chunk.map { |(a, b, s), i| "(#{i},#{str.call(a)},#{str.call(b)},#{s ? "'#{s}'" : "NULL"})" }
+    stmt(out, "INSERT INTO u VALUES #{values.join(',')}")
+  end
+  buckets = mixed.tally.sort_by { |key, _| key.map { |v| [v.nil? ? 1 : 0, v] } }
+  expected = buckets.flat_map { |key, count| [*key, count].map(&str) }
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 1000000"
+    q(out, "IITI", "SELECT a,b,s,count(*)#{filter} FROM u GROUP BY a,s,b ORDER BY a,b,s", expected)
   end
   out.join("\n") + "\n"
 end
@@ -10482,6 +10639,7 @@ SCENARIOS = {
   "leaf_multi_group" => method(:gen_leaf_multi_group),
   "leaf_text_group" => method(:gen_leaf_text_group),
   "leaf_project" => method(:gen_leaf_project),
+  "leaf_whole" => method(:gen_leaf_whole),
   "leaf_stream" => method(:gen_leaf_stream),
   "leaf_typed" => method(:gen_leaf_typed),
   "leaf_pipeline_chain" => method(:gen_leaf_pipeline_chain),

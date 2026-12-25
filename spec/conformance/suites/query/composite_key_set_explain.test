@@ -211,7 +211,7 @@ EXPLAIN UPDATE cp SET v = 0 WHERE tenant = 2 AND id IN (1, 3)
 Update cp
 sets=1
 2
-78
+110
 1
 Filter
 conjuncts=2

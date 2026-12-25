@@ -214,3 +214,27 @@ test("custom plans: an INSERT ... VALUES slot subquery plans per value", () => {
     }
   }
 });
+
+test("custom plans reuse a frequency class and execute with the new binding", () => {
+  const db = seed();
+  execute(db, "CREATE TABLE ints (id bigint PRIMARY KEY, tags bigint[])");
+  execute(db, "INSERT INTO ints SELECT g, ARRAY[0,g] FROM generate_series(1,1000) AS g");
+  execute(db, "CREATE INDEX by_tag ON ints USING gin(tags)");
+  execute(db, "ANALYZE ints");
+  for (const [sql, entries] of [
+    ["SELECT id FROM items WHERE cat = $1", 2],
+    ["SELECT id FROM ints WHERE tags @> ARRAY[$1::bigint] ORDER BY id", 2],
+    ["SELECT id FROM ints WHERE tags && ARRAY[$1::bigint] ORDER BY id", 2],
+    ["SELECT id FROM ints WHERE tags @> ARRAY[$1::bigint] ORDER BY id LIMIT $1", 8],
+    ["SELECT id FROM items WHERE cat = $1 AND $1 < 560", 8],
+  ] as const) {
+    const stmt = prepare(db, sql);
+    for (const v of [510, 520, 530, 540, 550, 560, 570, 580, 590, 600]) {
+      const bound = [intValue(BigInt(v))];
+      assert.deepEqual(drain(db, stmt, bound), run(db, sql, bound));
+    }
+    assert.equal(cacheOf(stmt)!.memo.length, entries, sql);
+    for (const v of [intValue(0n), intValue(1n), nullValue(), intValue(520n)])
+      assert.deepEqual(drain(db, stmt, [v]), run(db, sql, [v]));
+  }
+});

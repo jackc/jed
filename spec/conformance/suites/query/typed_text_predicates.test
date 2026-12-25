@@ -15,7 +15,7 @@ SELECT count(*) FROM words WHERE '🦊🦊' > a
 768
 
 # The two long equal values require their full width, even on a miss.
-# cost: 7298
+# cost: 9346
 query I nosort
 WITH c AS MATERIALIZED (SELECT a,b FROM words) SELECT count(*) FROM c WHERE a<b
 ----
@@ -42,7 +42,7 @@ SELECT count(*),sum(id),min(id),max(id) FROM words WHERE a||''=a
 1023
 
 # Include the NULL grouping key and a partial selection in every batch.
-# cost: 34948
+# cost: 29888
 query IIII nosort
 SELECT count(id),sum(id),min(id),max(id) FROM words WHERE a||''=a GROUP BY b ORDER BY min(id)
 ----
@@ -61,7 +61,7 @@ SELECT count(id),sum(id),min(id),max(id) FROM words WHERE a||''=a GROUP BY b ORD
 
 # Two columns outlive their expression windows. Include the row number so
 # later windows cannot silently overwrite an earlier value with a repeat.
-# cost: 343340
+# cost: 345388
 query II nosort
 WITH c AS MATERIALIZED (SELECT id,a,b,'東京東京東京東京東京東京'||id::text||a AS x,b||id::text||'大阪大阪大阪大阪大阪大阪' AS y FROM words) SELECT count(*),sum(id) FROM c WHERE x='東京東京東京東京東京東京'||id::text||a AND y=b||id::text||'大阪大阪大阪大阪大阪大阪'
 ----

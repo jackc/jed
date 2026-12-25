@@ -371,16 +371,16 @@ EXPLAIN (ANALYZE, COSTS FALSE) SELECT v + 1 FROM t WHERE id = 1 ORDER BY v + 1 L
 ----
 0
 Analyze
-cost=6 rows=1
-6
+cost=8 rows=1
+8
 1
 Limit
 limit=1
-6
+8
 2
 Sort
 keys=1, top-k=1
-4
+6
 3
 Filter
 conjuncts=1
@@ -635,16 +635,16 @@ EXPLAIN (ANALYZE, COSTS FALSE) SELECT id FROM ss WHERE w = 1 ORDER BY v LIMIT 1
 ----
 0
 Analyze
-cost=8 rows=1
-8
+cost=10 rows=1
+10
 1
 Limit
 limit=1
-8
+10
 2
 Sort
 keys=1, top-k=1
-7
+9
 3
 Filter
 conjuncts=1
@@ -720,8 +720,38 @@ Scan t
 Index-nested-loop PK bound: id = join; touched=1
 4
 
-# Same-named operators in sibling query branches retain pre-order attribution rather than being
-# reversed by each branch's inclusive completion checkpoint.
+# A typed UNION can order integer positions without copying the arm rows.
+# Each arm reads one page and two rows, then emits two rows. The window
+# keeps the aggregate charge even though only one row reaches the cursor.
+query ITTI nosort
+EXPLAIN (ANALYZE, COSTS FALSE) SELECT v FROM t UNION ALL SELECT v FROM t ORDER BY v LIMIT 1
+----
+0
+Analyze
+cost=10 rows=1
+10
+1
+Limit
+limit=1
+10
+2
+Sort
+keys=1
+10
+3
+Union
+all
+10
+4
+Scan t
+Full scan; touched=1
+5
+4
+Scan t
+Full scan; touched=1
+5
+
+# Sibling filters have the same label and different costs. Each arm keeps its own checkpoint.
 query ITTI nosort
 EXPLAIN (ANALYZE, COSTS FALSE) SELECT v FROM t WHERE id = 1 UNION ALL SELECT v FROM t WHERE id >= 1
 ----
@@ -762,12 +792,12 @@ EXPLAIN (ANALYZE, COSTS FALSE) UPDATE ad SET v = v + 1 WHERE id = 1
 ----
 0
 Analyze
-cost=4 rows=1
-4
+cost=20 rows=1
+20
 1
 Update ad
 sets=1
-4
+20
 2
 Filter
 conjuncts=1
@@ -790,20 +820,20 @@ EXPLAIN (ANALYZE, COSTS FALSE) WITH u AS (UPDATE aw SET v = v + 1 WHERE id = 1 R
 ----
 0
 Analyze
-cost=7 rows=1
-7
+cost=25 rows=1
+25
 1
 WITH
 ctes=1
-7
+25
 2
 CTE u
 materialized
-5
+21
 3
 Update aw
 sets=1
-5
+21
 4
 Filter
 conjuncts=1
@@ -815,7 +845,7 @@ PK bound: id = 1; touched=2
 2
 CTE Scan u
 -
-2
+4
 
 query II nosort
 SELECT id, v FROM aw
@@ -836,20 +866,20 @@ EXPLAIN (ANALYZE, COSTS FALSE) WITH a AS (UPDATE ax SET v = v + 1 WHERE id = 1 R
 ----
 0
 Analyze
-cost=13 rows=1
-13
+cost=47 rows=1
+47
 1
 WITH
 ctes=2
-13
+47
 2
 CTE a
 materialized
-5
+21
 3
 Update ax
 sets=1
-5
+21
 4
 Filter
 conjuncts=1
@@ -861,11 +891,11 @@ PK bound: id = 1; touched=2
 2
 CTE b
 materialized
-6
+22
 3
 Update ax
 sets=1
-6
+22
 4
 Filter
 conjuncts=1
@@ -877,4 +907,4 @@ Full scan; touched=2
 2
 CTE Scan b
 -
-2
+4

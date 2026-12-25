@@ -87,16 +87,16 @@ EXPLAIN ANALYZE INSERT INTO t VALUES (3, 30, 'c')
 ----
 0
 Analyze
-cost=0 rows=1
+cost=16 rows=1
 1
-0
-0
+16
+16
 1
 Insert t
 -
 1
-0
-0
+16
+16
 2
 Values
 rows=1

@@ -42,7 +42,7 @@ EXPLAIN UPDATE g SET id = id WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
 Update g
 sets=1
 10
-407
+567
 1
 Filter
 conjuncts=1
@@ -61,7 +61,7 @@ EXPLAIN DELETE FROM g WHERE tags @> ARRAY[(SELECT max(n) FROM g WHERE id <= 10)]
 Delete g
 -
 20
-815
+1135
 1
 Filter
 conjuncts=1
@@ -80,7 +80,7 @@ EXPLAIN UPDATE g SET id = id WHERE (SELECT max(n) FROM g WHERE id <= 10) = ANY(t
 Update g
 sets=1
 20
-795
+1115
 1
 Filter
 conjuncts=1
@@ -94,11 +94,11 @@ GIN bound: using g_tags; touched=2
 
 # GiST scalar `=`: the literal twin, then the subquery operand (+33). A full scan would cost
 # thousands, so both use the GiST bound.
-# cost: 58
+# cost: 74
 statement ok
 UPDATE g SET id = id WHERE n = 10
 
-# cost: 91
+# cost: 107
 statement ok
 UPDATE g SET id = id WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
 
@@ -109,21 +109,21 @@ UPDATE g SET id = id WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
 
 # GIN `@>` with the subquery inside the operand: the literal twin folds its ARRAY to a constant, while
 # ARRAY[(SELECT …)] stays a node the residual recheck evaluates per candidate (2 rows, +2), plus 33.
-# cost: 76
+# cost: 136
 statement ok
 UPDATE g SET id = id WHERE tags @> ARRAY[10]
 
-# cost: 111
+# cost: 171
 statement ok
 UPDATE g SET id = id WHERE tags @> ARRAY[(SELECT max(n) FROM g WHERE id <= 10)]
 
 # GIN scalar `= ANY`.
-# cost: 112
+# cost: 144
 statement ok
 UPDATE g SET id = id WHERE (SELECT max(n) FROM g WHERE id <= 10) = ANY(tags)
 
 # DELETE takes the same scan path (91) and removes one GiST entry (22).
-# cost: 113
+# cost: 129
 statement ok
 DELETE FROM g WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
 

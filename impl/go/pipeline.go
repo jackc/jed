@@ -28,8 +28,14 @@ type inlinePipeline struct {
 	pipelineCosts
 }
 
+func (p *pipelineCosts) addScan(n int, charge int64) {
+	read := int64(n) * costs.StorageRowRead
+	p.scanCost += read
+	p.filterCost += charge - read
+}
+
 type pipelineCosts struct {
-	scanCost, filterCost, producerCost, consumerFilter int64
+	scanCost, filterCost, producerCost, consumerFilter, outputCost int64
 }
 
 func pipelineBlock(p *selectPlan) bool {
@@ -169,9 +175,8 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 		p.scanRow = make(storedRow, len(body.projections))
 		if db.explainActual != nil {
 			p.child.profile = &p.pipelineCosts
-		} else {
-			p.child.trySelection = !db.laneTools().relationsOff && (body.filter != nil || !projectsOnlyColumns(body))
 		}
+		p.child.trySelection = !db.laneTools().relationsOff && (body.filter != nil || !projectsOnlyColumns(body))
 	}
 	p.scanCost = m.Accrued - start
 	p.producerCost = p.scanCost

@@ -9,6 +9,10 @@ pub struct EstimatorFraction {
 
 pub const MAX_ESTIMATE: i64 = 9223372036854775807;
 pub const DEFAULT_DISTINCT_VALUES: i64 = 200;
+pub const DEFAULT_STORED_ELEMENTS: i64 = 3;
+pub const WIDE_COLUMN_BYTES: i64 = 128;
+pub const DEFAULT_PAYLOAD_BYTES: i64 = 8;
+pub const ADDITIONAL_KEY_BUCKETS: i64 = 14;
 pub const DEFAULT_SRF_ROWS: i64 = 1000;
 pub const DEFAULT_VARIABLE_KEY_BYTES: i64 = 1;
 pub const DEFAULT_ARRAY_ELEMENTS: usize = 10;
@@ -84,7 +88,7 @@ pub const ACCESS_PATH_ORDER: [&str; 7] = [
     "full",
 ];
 
-pub const ESTIMATOR_UNIT_COUNT: usize = 31;
+pub const ESTIMATOR_UNIT_COUNT: usize = 35;
 pub const UNIT_STORAGE_ROW_READ: usize = 0;
 pub const UNIT_STATISTICS_VALUE: usize = 1;
 pub const UNIT_PAGE_READ: usize = 2;
@@ -116,6 +120,10 @@ pub const UNIT_JSONPATH_STEP: usize = 27;
 pub const UNIT_SORT_KEY: usize = 28;
 pub const UNIT_HASH_KEY: usize = 29;
 pub const UNIT_INDEX_FETCH: usize = 30;
+pub const UNIT_ROW_WRITE: usize = 31;
+pub const UNIT_VALUE_BLOCK: usize = 32;
+pub const UNIT_ORDER_WORK: usize = 33;
+pub const UNIT_STATE_ENTRY: usize = 34;
 pub const ESTIMATOR_UNIT_IDS: [&str; ESTIMATOR_UNIT_COUNT] = [
     "storage_row_read",
     "statistics_value",
@@ -148,6 +156,10 @@ pub const ESTIMATOR_UNIT_IDS: [&str; ESTIMATOR_UNIT_COUNT] = [
     "sort_key",
     "hash_key",
     "index_fetch",
+    "row_write",
+    "value_block",
+    "order_work",
+    "state_entry",
 ];
 #[rustfmt::skip]
 pub const ESTIMATOR_UNIT_WEIGHTS: [i64; ESTIMATOR_UNIT_COUNT] = [
@@ -163,7 +175,7 @@ pub const ESTIMATOR_UNIT_WEIGHTS: [i64; ESTIMATOR_UNIT_COUNT] = [
     1,
     1,
     1,
-    1,
+    3,
     1,
     1,
     1,
@@ -182,4 +194,8 @@ pub const ESTIMATOR_UNIT_WEIGHTS: [i64; ESTIMATOR_UNIT_COUNT] = [
     1,
     1,
     32,
+    16,
+    1,
+    1,
+    12,
 ];

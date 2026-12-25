@@ -178,6 +178,37 @@ func (s *tableStore) leafSrc() leafSource {
 	return &pagedSource{paging: s.paging, colTypes: s.colTypes}
 }
 
+// Each cursor owns a source. Never share the admission counter with
+// another scan or with point lookups on the same table.
+type scanLeafSource struct {
+	pagedSource
+	seen   uint64
+	window scanWindow
+}
+
+// Skip hint construction on a hot scan. After the first file miss the
+// traversal starts hinting at the next interior node.
+func (ps *scanLeafSource) prefetches() bool { return ps.window.missed }
+
+func (ps *scanLeafSource) prefetch(pages []pageRef) {
+	ps.window.pages = pages
+}
+
+func (ps *scanLeafSource) loadLeaf(page pageRef) (*pnode, error) {
+	n, err := ps.paging.faultLeafAfter(page, ps.colTypes, ps.seen, &ps.window)
+	if err == nil {
+		ps.seen += uint64(n.residentBytes())
+	}
+	return n, err
+}
+
+func (s *tableStore) scanSrc() leafSource {
+	if s.paging == nil || s.paging.batches {
+		return s.leafSrc()
+	}
+	return &scanLeafSource{pagedSource: pagedSource{paging: s.paging, colTypes: s.colTypes}}
+}
+
 // storeScan is a PULL scan cursor over a tableStore snapshot — the pull-model equivalent of ScanRange
 // (spec/design/streaming.md §4/§5, the S3 streaming cursor). It holds the store (the snapshot pin —
 // the persistent map shares structure and the GC keeps its pages alive for the cursor's life,
@@ -191,7 +222,7 @@ type storeScan struct {
 // storeScan builds a pull cursor over this store within b, ascending (reverse=false) or descending
 // (reverse=true) — the same sequence as ScanRange / ScanRangeRev.
 func (s *tableStore) storeScan(b keyBound, reverse bool) *storeScan {
-	return &storeScan{store: s, cur: s.rows.rangeCursor(b, s.leafSrc(), reverse)}
+	return &storeScan{store: s, cur: s.rows.rangeCursor(b, s.scanSrc(), reverse)}
 }
 
 // next yields the next in-bound (key, row), or ok=false at end (faulting a leaf only on descent — the
@@ -489,7 +520,7 @@ func (s *tableStore) ScanUnits(mask []bool) (pages, slabs int, err error) {
 // never off a reconstructed row. The same units recordScanUnits counts for the row.
 func (s *tableStore) largeValueUnits(b keyBound, mask []bool) (pages, slabs int, err error) {
 	cols := spillUnitCols(s.colTypes, mask)
-	_, _, err = s.rows.foldScan(b, s.leafSrc(), func(n *pnode, i int) error {
+	_, _, err = s.rows.foldScan(b, s.scanSrc(), func(n *pnode, i int) error {
 		p, d := n.recordScanUnitsCols(i, cols, s.colTypes, s.cap, mask)
 		pages += p
 		slabs += d
@@ -506,7 +537,7 @@ func (s *tableStore) chargeWholeBound(b keyBound, mask []bool, m *costMeter) err
 	if err != nil {
 		return err
 	}
-	rows, _, err := s.rows.foldScan(b, s.leafSrc(), func(*pnode, int) error { return nil })
+	rows, _, err := s.rows.foldScan(b, s.scanSrc(), func(*pnode, int) error { return nil })
 	if err != nil {
 		return err
 	}

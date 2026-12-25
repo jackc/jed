@@ -360,7 +360,7 @@ SELECT id FROM d WHERE doc ? 'tags' ORDER BY id
 1
 112
 
-# cost: 183
+# cost: 231
 statement ok
 DELETE FROM d WHERE doc ?| '{red,x}'
 

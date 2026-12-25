@@ -425,7 +425,7 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 	m.Charge(scanWork[driver])
 	scanWork[driver] += costs.StorageRowRead * size
 	pending := 0
-	_, _, err = store.rows.foldScanWithLeaf(bound, store.leafSrc(), nil, func(n *pnode, ri int) error {
+	_, _, err = store.rows.foldScanWithLeaf(bound, store.scanSrc(), nil, func(n *pnode, ri int) error {
 		if err := m.Step(); err != nil {
 			return err
 		}
@@ -501,11 +501,12 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 		for i := range p.rels {
 			ri := physicalRelOrdinal(p, i)
 			db.explainActual.record(selectActualRelNode(p.rels[ri]), scanWork[ri])
-			start = saturatingCostAdd(start, scanWork[ri])
 		}
-		for i := range steps {
+		start = saturatingCostAdd(start, scanWork[driver])
+		for i, s := range steps {
+			start = saturatingCostAdd(start, scanWork[s.inner])
 			start = saturatingCostAdd(start, joinWork[i])
-			db.explainActual.recordParent("Hash Join", start)
+			db.explainActual.recordMeter("Hash Join", start)
 		}
 	}
 	for _, s := range steps {
@@ -513,6 +514,7 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 	}
 	out := own.spool()
 	err = order.each(func(key storedRow) error {
+		m.Charge(costs.StateEntry)
 		if err := m.PollStep(); err != nil {
 			return err
 		}

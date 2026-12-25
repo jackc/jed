@@ -99,17 +99,17 @@ func TestCompressedCostInsertMetersAttemptsAdoptedOrRejected(t *testing.T) {
 	db := mustSession(newInMemoryWithPageSize(compressedPageSize, NewEnvironment()), SessionOptions{})
 	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, body text)")
 	// A fully-inline row attempts nothing: INSERT stays zero-cost.
-	if c := mustCost(t, db, "INSERT INTO t VALUES (1, 'small')"); c != 0 {
-		t.Fatalf("inline INSERT cost = %d, want 0", c)
+	if c := mustCost(t, db, "INSERT INTO t VALUES (1, 'small')"); c != 16 {
+		t.Fatalf("inline INSERT cost = %d, want 16", c)
 	}
 	// An adopted compression (the "x" run) costs its ceil(600/240) = 3 attempt slabs ...
-	if c := mustCost(t, db, "INSERT INTO t VALUES (2, '"+strings.Repeat("x", 600)+"')"); c != slabs600 {
-		t.Fatalf("adopted-attempt INSERT cost = %d, want %d", c, slabs600)
+	if c := mustCost(t, db, "INSERT INTO t VALUES (2, '"+strings.Repeat("x", 600)+"')"); c != 16+slabs600 {
+		t.Fatalf("adopted-attempt INSERT cost = %d, want %d", c, 16+slabs600)
 	}
 	// ... and a REJECTED attempt (incompressible filler → external-plain) costs the same
 	// slabs — the encoder ran either way (cost.md §3).
-	if c := mustCost(t, db, "INSERT INTO t VALUES (3, '"+fillerText(600)+"')"); c != slabs600 {
-		t.Fatalf("rejected-attempt INSERT cost = %d, want %d", c, slabs600)
+	if c := mustCost(t, db, "INSERT INTO t VALUES (3, '"+fillerText(600)+"')"); c != 16+slabs600 {
+		t.Fatalf("rejected-attempt INSERT cost = %d, want %d", c, 16+slabs600)
 	}
 }
 
@@ -166,8 +166,8 @@ func TestCompressedCostDecimalPayloadsCompressToo(t *testing.T) {
 	db := mustSession(newInMemoryWithPageSize(compressedPageSize, NewEnvironment()), SessionOptions{})
 	digits := strings.Repeat("12", 400) + ".5"
 	mustExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, d numeric)")
-	if c := mustCost(t, db, fmt.Sprintf("INSERT INTO t VALUES (1, %s)", digits)); c != 2 {
-		t.Fatalf("decimal INSERT cost = %d, want 2 (the compress attempt)", c)
+	if c := mustCost(t, db, fmt.Sprintf("INSERT INTO t VALUES (1, %s)", digits)); c != 18 {
+		t.Fatalf("decimal INSERT cost = %d, want 18 (the compress attempt)", c)
 	}
 	mustExec(t, db, "CREATE TABLE control (id i32 PRIMARY KEY, d numeric)")
 	mustExec(t, db, "INSERT INTO control VALUES (1, 7)")

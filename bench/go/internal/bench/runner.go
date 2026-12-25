@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,9 @@ import (
 	"sync"
 	"time"
 )
+
+// CostNode holds depth, estimated rows and cost, inclusive cost, name and detail.
+type CostNode [6]any
 
 // Engine is one open handle onto one dataset's database. Adapters in the cmd/bench-*
 // binaries implement it per driver; everything else (param streams, timing, checksums,
@@ -222,6 +226,49 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 		if err := eng.Exec(sql); err != nil {
 			return res, fmt.Errorf("setup_sql %q: %w", sql, err)
 		}
+	}
+	// A separate, untimed diagnostic manifest. Emit one complete sample set on
+	// stdout and no timing line. The ordinary result/checksum protocol is unchanged.
+	if b.Kind == "cost" {
+		type profiler interface {
+			CostProbe(string, []any) ([]CostNode, error)
+		}
+		probes := make([]profiler, len(b.Step))
+		for i, step := range b.Step {
+			stmt, err := eng.Prepare(step.SQL)
+			if err != nil {
+				return res, err
+			}
+			defer stmt.Close()
+			p, ok := stmt.(profiler)
+			if !ok {
+				return res, errors.New("cost profiling requires Jed")
+			}
+			probes[i] = p
+		}
+		stream := NewParamStream(b)
+		for range b.Warmup {
+			stream.Next()
+		}
+		var nodes []CostNode
+		for range b.Iterations {
+			params := stream.Next()
+			for i, step := range b.Step {
+				args := make([]any, len(step.Args))
+				for j, index := range step.Args {
+					args[j] = params[index-1]
+				}
+				part, err := probes[i].CostProbe(step.SQL, args)
+				if err != nil {
+					return res, err
+				}
+				nodes = append(nodes, part...)
+			}
+		}
+		if err := json.NewEncoder(os.Stdout).Encode([]any{b.Name, nodes}); err != nil {
+			return res, err
+		}
+		return res, errSkip
 	}
 	// A scratch write table is built by setup_sql, so its expected post-run count starts from the
 	// count observed now rather than a dataset spec row count (benchmarks.md §8).

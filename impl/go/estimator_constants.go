@@ -11,6 +11,10 @@ type estimatorFraction struct {
 const (
 	maxEstimate                   int64 = 9223372036854775807
 	defaultDistinctValues         int64 = 200
+	defaultStoredElements         int64 = 3
+	wideColumnBytes               int64 = 128
+	defaultPayloadBytes           int64 = 8
+	additionalKeyBuckets          int64 = 14
 	defaultSRFRows                int64 = 1000
 	defaultVariableKeyBytes       int64 = 1
 	defaultArrayElements                = 10
@@ -67,7 +71,7 @@ var estimatorAccessPathOrder = [...]string{
 	"full",
 }
 
-const estimatorUnitCount = 31
+const estimatorUnitCount = 35
 const (
 	estimatorUnitStorageRowRead      = 0
 	estimatorUnitStatisticsValue     = 1
@@ -100,6 +104,10 @@ const (
 	estimatorUnitSortKey             = 28
 	estimatorUnitHashKey             = 29
 	estimatorUnitIndexFetch          = 30
+	estimatorUnitRowWrite            = 31
+	estimatorUnitValueBlock          = 32
+	estimatorUnitOrderWork           = 33
+	estimatorUnitStateEntry          = 34
 )
 
 var estimatorUnitIDs = [...]string{
@@ -134,6 +142,10 @@ var estimatorUnitIDs = [...]string{
 	"sort_key",
 	"hash_key",
 	"index_fetch",
+	"row_write",
+	"value_block",
+	"order_work",
+	"state_entry",
 }
 
 var estimatorUnitWeights = [...]int64{
@@ -149,7 +161,7 @@ var estimatorUnitWeights = [...]int64{
 	1,
 	1,
 	1,
-	1,
+	3,
 	1,
 	1,
 	1,
@@ -168,4 +180,8 @@ var estimatorUnitWeights = [...]int64{
 	1,
 	1,
 	32,
+	16,
+	1,
+	1,
+	12,
 }

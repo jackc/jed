@@ -214,7 +214,7 @@ NULL
 # 2 sets x 5 rows accumulate (10) + 3 row_produced (a=1, a=2, grand total) + the aggregate-query
 # constant.
 # names: a, count
-# cost: 19
+# cost: 67
 query II nosort
 SELECT a, COUNT(*) FROM gt GROUP BY ROLLUP(a) ORDER BY a
 ----

@@ -79,7 +79,7 @@ EXPLAIN SELECT id FROM p6a WHERE a = 7 ORDER BY id
 Sort
 keys=1
 1
-37
+45
 1
 Filter
 conjuncts=1
@@ -198,7 +198,7 @@ EXPLAIN UPDATE p6a SET a = a WHERE id > 0 AND b = 1
 Update p6a
 sets=1
 1
-38
+54
 1
 Filter
 conjuncts=2

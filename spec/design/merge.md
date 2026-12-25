@@ -269,8 +269,8 @@ form, the one full scan and `hash_build` before the first source row, then per s
 `hash_probe` and the join condition per candidate; the
 not-matched-by-source scan when present; every tried `WHEN` condition; each action's `SET`,
 `VALUES`, default, and `CHECK` evaluation (`operator_eval`, `decimal_work`, …); the touched large
-values' `value_chain`/`value_decompress` units; `value_compress`; and `RETURNING`. Validation probes
-and row writes are unmetered. Incremental GiST edits add the same per-node charges as
+values' `value_chain`/`value_decompress` units; `value_compress`; and `RETURNING`. Each logical insertion, update or deletion adds `row_write`. Validation
+probes have no separate charge. Incremental GiST edits add the same per-node charges as
 ordinary DML ([gist.md §4.1](gist.md)). The **touched set** of a target row is every
 target column any part of the statement reads — the join condition, every `MATCHED` and `NOT
 MATCHED BY SOURCE` condition and `SET` right-hand side, and `RETURNING` (target, `old.`, and

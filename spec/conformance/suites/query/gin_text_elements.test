@@ -48,7 +48,7 @@ SELECT id FROM tx WHERE tags @> '{red}'::text[] ORDER BY id
 1
 2
 
-# cost: 43
+# cost: 63
 query I nosort
 SELECT id FROM tx WHERE tags @> '{red,blue}'::text[] ORDER BY id
 ----
@@ -61,7 +61,7 @@ SELECT id FROM tx WHERE tags @> '{blue,blue}'::text[] ORDER BY id
 1
 3
 
-# cost: 113
+# cost: 173
 query I nosort
 SELECT id FROM tx WHERE tags && '{green,red}'::text[] ORDER BY id
 ----

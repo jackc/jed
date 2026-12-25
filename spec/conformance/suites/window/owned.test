@@ -10,8 +10,8 @@ INSERT INTO t VALUES (1, 'bb'), (2, NULL), (3, 'a'), (4, ''), (5, 'a'), (6, NULL
 
 # Body 13, CTE scan 6, window results 6, two orders of 4 bytes each, output 3.
 # max_query_memory_bytes: 1000000
-# max_cost: 37
-# cost: 36
+# max_cost: 49
+# cost: 48
 query II nosort
 WITH c AS MATERIALIZED (SELECT id,k FROM t)
 SELECT id,row_number() OVER (ORDER BY k NULLS FIRST,id) FROM c ORDER BY k NULLS FIRST,id LIMIT 3 OFFSET 2
@@ -24,7 +24,7 @@ SELECT id,row_number() OVER (ORDER BY k NULLS FIRST,id) FROM c ORDER BY k NULLS 
 5
 
 # Different NULL placement changes only the final order.
-# cost: 36
+# cost: 96
 query II nosort
 WITH c AS MATERIALIZED (SELECT id,k FROM t)
 SELECT id,row_number() OVER (ORDER BY k NULLS FIRST,id) FROM c ORDER BY k NULLS LAST,id LIMIT 3 OFFSET 2
@@ -38,8 +38,8 @@ SELECT id,row_number() OVER (ORDER BY k NULLS FIRST,id) FROM c ORDER BY k NULLS 
 
 # Separate NULL and empty text partitions. The partition keys cost 4 bytes.
 # max_query_memory_bytes: 1000000
-# max_cost: 36
-# cost: 35
+# max_cost: 96
+# cost: 95
 query II nosort
 WITH c AS MATERIALIZED (SELECT id,k FROM t)
 SELECT id,row_number() OVER (PARTITION BY k ORDER BY id DESC) FROM c ORDER BY id

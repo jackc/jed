@@ -40,7 +40,7 @@ set
 none
 
 # applying defaults adds no cost — they are pre-evaluated constants, like literal rows
-# cost: 0
+# cost: 16
 statement ok
 INSERT INTO t (id) VALUES (9)
 

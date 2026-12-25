@@ -102,7 +102,7 @@ SELECT quote_literal(s) FROM t
 
 # The geometric-growth hole: quote_literal doubles every quote, so each recursive step more than
 # doubles the string, and the output charge makes the cost grow with the bytes built.
-# cost: 3156
+# cost: 3578
 query I nosort
 WITH RECURSIVE r(i, v) AS (SELECT 1, s FROM t UNION ALL SELECT i + 1, quote_literal(v) FROM r WHERE i < 10) SELECT max(length(v)) FROM r
 ----

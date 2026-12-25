@@ -727,31 +727,50 @@ pub(crate) fn initcap_ascii(s: &str) -> String {
     out
 }
 
+// Clip positional bounds once. A typed key borrows the selected bytes,
+// while the scalar evaluator returns an owned result.
+pub(crate) struct SubstringWindow {
+    skip: usize,
+    take: usize,
+}
+
+impl SubstringWindow {
+    pub(crate) fn new(start: i64, count: Option<i64>) -> Option<Self> {
+        let from = start.max(1);
+        let to = match count {
+            Some(n) if n < 0 => return None,
+            Some(n) => start.saturating_add(n),
+            None => i64::MAX,
+        };
+        Some(Self {
+            skip: usize::try_from(from - 1).unwrap_or(usize::MAX),
+            take: usize::try_from(to.max(from) - from).unwrap_or(usize::MAX),
+        })
+    }
+
+    pub(crate) fn select<'a>(&self, s: &'a str) -> &'a str {
+        fn offset(s: &str, n: usize) -> usize {
+            if n >= s.len() {
+                return s.len();
+            }
+            s.char_indices().nth(n).map_or(s.len(), |(i, _)| i)
+        }
+        let tail = &s[offset(s, self.skip)..];
+        &tail[..offset(tail, self.take)]
+    }
+}
+
 /// `substr(s, start[, count])` over CODE POINTS (string-functions.md §3): 1-based; the window
 /// `[start, start+count)` (or `[start, ∞)` for the 2-arg form) intersected with `[1, n]`. A start
 /// ≤ 0 / past the end clips; a NEGATIVE count traps 22011. Matches PostgreSQL's text `substr`.
 pub(crate) fn substr_chars(s: &str, start: i64, count: Option<i64>) -> Result<String> {
-    let chars: Vec<char> = s.chars().collect();
-    let n = chars.len() as i64;
-    let to = match count {
-        Some(c) => {
-            if c < 0 {
-                return Err(EngineError::new(
-                    SqlState::SubstringError,
-                    "negative substring length not allowed",
-                ));
-            }
-            start.saturating_add(c).min(n + 1)
-        }
-        None => n + 1,
-    };
-    let from = start.max(1);
-    if to <= from {
-        return Ok(String::new());
-    }
-    Ok(chars[(from - 1) as usize..(to - 1) as usize]
-        .iter()
-        .collect())
+    let window = SubstringWindow::new(start, count).ok_or_else(|| {
+        EngineError::new(
+            SqlState::SubstringError,
+            "negative substring length not allowed",
+        )
+    })?;
+    Ok(window.select(s).to_owned())
 }
 
 /// `substr(b, start[, count])` over BYTES (string-functions.md §4): `substr_chars`'s window rule

@@ -9,8 +9,8 @@ INSERT INTO events VALUES (-12,1000,-9007199254740991,'a'),(-12,1000,-9007199254
 
 # Read a member in the shared prefix, one crossing its end and one in each suffix.
 # max_query_memory_bytes: 16384
-# max_cost: 34
-# cost: 33
+# max_cost: 74
+# cost: 73
 query IIIII nosort
 SELECT bucket%2,count(*),min(tenant),min(seq),max(seq) FROM events GROUP BY bucket%2 ORDER BY 1
 ----
@@ -41,8 +41,8 @@ INSERT INTO events VALUES (-12,1000,-9007199254740992,'f'),(-12,1000,-9007199254
 
 # A retry must preserve adjacent keys on either side of the safe integer range.
 # max_query_memory_bytes: 16384
-# max_cost: 38
-# cost: 37
+# max_cost: 218
+# cost: 217
 query III nosort
 SELECT seq,count(*),min(bucket) FROM events GROUP BY seq ORDER BY seq
 ----

@@ -1084,15 +1084,21 @@ test('the queries API page wires up the idiomatic example for each language', as
   await expect(page.getByTestId('code-rust')).toBeVisible();
   await expect(page.getByTestId('code-rust')).toContainText('db.run');
   await expect(page.getByTestId('code-rust')).toContainText('query_row');
+  await expect(page.getByTestId('code-rust')).toContainText('rows.stats()');
+  await expect(page.getByTestId('code-rust')).toContainText('op.actual_cost');
 
   // Go: the database/sql-style Exec/QueryRow + struct mapping.
   await page.getByTestId('lang-go').click();
   await expect(page.getByTestId('code-go')).toContainText('db.Exec');
   await expect(page.getByTestId('code-go')).toContainText('RowToStructByName');
+  await expect(page.getByTestId('code-go')).toContainText('byName.Stats()');
+  await expect(page.getByTestId('code-go')).toContainText('op.ActualCost');
 
   // TypeScript: async preparation and iteration through the public worker API.
   await page.getByTestId('lang-ts').click();
-  await expect(page.getByTestId('code-ts')).toContainText('db.prepare');
+  await expect(page.getByTestId('code-ts')).toContainText('session.prepare');
+  await expect(page.getByTestId('code-ts')).toContainText('rows.stats');
+  await expect(page.getByTestId('code-ts')).toContainText('op.actualCost');
   await expect(page.getByTestId('code-ts')).toContainText('jed-ts');
 });
 

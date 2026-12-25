@@ -34,7 +34,7 @@ SELECT a.* FROM a ORDER BY a.id
 # (query.index_nested_loop): a 1 page + 2 rows = 3; b seeks `b.id = a.id` twice, both HITs = 4; 2 ON;
 # 2 produced = 11 (the same shape for every `a JOIN b ON a.id = b.id` case below).
 # names: id, w, label
-# cost: 11
+# cost: 28
 query IIT nosort
 SELECT b.* FROM a JOIN b ON a.id = b.id ORDER BY a.id
 ----
@@ -47,7 +47,7 @@ y
 
 # A qualified star is MIXABLE with ordinary select items (unlike bare `*`): `a.*, b.label`.
 # names: id, k, label
-# cost: 11
+# cost: 28
 query IIT nosort
 SELECT a.*, b.label FROM a JOIN b ON a.id = b.id ORDER BY a.id
 ----
@@ -60,7 +60,7 @@ y
 
 # Two qualified stars expand each relation in turn, in catalog order: a(id, k) then b(id, w, label).
 # names: id, k, id, w, label
-# cost: 11
+# cost: 28
 query IIIIT nosort
 SELECT a.*, b.* FROM a JOIN b ON a.id = b.id ORDER BY a.id
 ----
@@ -77,7 +77,7 @@ y
 
 # A star need not be the first item — `b.label, a.*` expands a after the bare column.
 # names: label, id, k
-# cost: 11
+# cost: 28
 query TII nosort
 SELECT b.label, a.* FROM a JOIN b ON a.id = b.id ORDER BY a.id
 ----
@@ -101,7 +101,7 @@ SELECT x.* FROM a AS x ORDER BY x.id
 
 # A derived table's alias is also a relation label, so `d.*` expands its output columns.
 # names: id, k
-# cost: 7
+# cost: 23
 query II nosort
 SELECT d.* FROM (SELECT id, k FROM a) AS d ORDER BY d.id
 ----

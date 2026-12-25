@@ -46,7 +46,7 @@ INSERT INTO t VALUES (5, NULL, NULL)
 # `a` is a bare column (a leaf) so projection charges no operator_eval: 5 scanned + 3
 # produced = 8.
 # names: a
-# cost: 9
+# cost: 45
 query I rowsort
 SELECT DISTINCT a FROM t
 ----
@@ -58,7 +58,7 @@ NULL
 # single NULL (NULL-safe equality, not three-valued `=`). Distinct values 5, 7, NULL (rowsort).
 # 5 scanned + 3 produced = 8.
 # names: b
-# cost: 9
+# cost: 45
 query I rowsort
 SELECT DISTINCT b FROM t
 ----
@@ -69,7 +69,7 @@ NULL
 # DISTINCT + ORDER BY (allowed — `a` is bare-projected). ASC defaults to NULLS LAST (the
 # PostgreSQL model, §10): 10, then 20, then NULL last. 5 scanned + 3 produced = 8.
 # names: a
-# cost: 9
+# cost: 69
 query I nosort
 SELECT DISTINCT a FROM t ORDER BY a
 ----
@@ -80,7 +80,7 @@ NULL
 # The same ordering by an ordinal: position 1 (`a`) is bare-projected, so it satisfies the
 # DISTINCT "key must appear in the select list" restriction (grammar.md §11). Identical result.
 # names: a
-# cost: 9
+# cost: 69
 query I nosort
 SELECT DISTINCT a FROM t ORDER BY 1
 ----
@@ -93,7 +93,7 @@ NULL
 # (10,5) duplicate (rows 1,2) collapses, and (NULL,NULL) sorts last. 5 scanned + 4
 # produced = 9.
 # names: a, b
-# cost: 10
+# cost: 90
 query II nosort
 SELECT DISTINCT a, b FROM t ORDER BY a
 ----
@@ -134,7 +134,7 @@ NULL
 # column, so the restriction passes. Orders by b ASC, default NULLS LAST: b=5 (rows 1,2),
 # then b=7 (row 3), then b NULL (rows 4,5). 5 scanned + 5 produced = 10.
 # names: id, a, b
-# cost: 11
+# cost: 111
 query III nosort
 SELECT DISTINCT * FROM t ORDER BY b
 ----
@@ -159,7 +159,7 @@ NULL
 # duplicates collapse. NULL + 0 is NULL. The un-aliased expression names the column ?column?.
 # 5 scanned + 5 projection operator_eval + 3 produced = 13.
 # names: ?column?
-# cost: 14
+# cost: 50
 query I rowsort
 SELECT DISTINCT a + 0 FROM t
 ----
@@ -172,7 +172,7 @@ NULL
 # `a` over those rows is 10, 20, NULL (rowsort — order not asserted). 1 page + 4 scanned + 4 filter
 # + 3 produced = 12.
 # names: a
-# cost: 12
+# cost: 48
 query I rowsort
 SELECT DISTINCT a FROM t WHERE id >= 2
 ----
@@ -184,7 +184,7 @@ NULL
 # 10,20,NULL; OFFSET 1 LIMIT 1 yields just 20. Only the one emitted row charges
 # row_produced. 5 scanned + 1 produced = 6.
 # names: a
-# cost: 7
+# cost: 67
 query I nosort
 SELECT DISTINCT a FROM t ORDER BY a LIMIT 1 OFFSET 1
 ----
@@ -194,7 +194,7 @@ SELECT DISTINCT a FROM t ORDER BY a LIMIT 1 OFFSET 1
 # distinct booleans are false then NULL (the two unknowns collapse). One compare per filtered
 # row. 5 scanned + 5 projection operator_eval + 2 produced = 12.
 # names: ?column?
-# cost: 13
+# cost: 37
 query B rowsort
 SELECT DISTINCT a = b FROM t
 ----
@@ -205,7 +205,7 @@ false
 # bare name binds an output column first, then an input column (§10). Either way it is the projected
 # value, so it is allowed under DISTINCT. 5 scanned + 3 produced = 8.
 # names: x
-# cost: 9
+# cost: 69
 query I nosort
 SELECT DISTINCT a AS x FROM t ORDER BY a
 ----
@@ -284,7 +284,7 @@ statement ok
 INSERT INTO t2 VALUES (2, 12, 3)
 
 # names: x, y
-# cost: 5
+# cost: 29
 query II rowsort
 SELECT DISTINCT x, y FROM t2
 ----
@@ -348,7 +348,7 @@ statement ok
 INSERT INTO eq VALUES (1, 7), (2, 7), (3, 7)
 
 # names: v
-# cost: 5
+# cost: 17
 query I rowsort
 SELECT DISTINCT v FROM eq LIMIT 1
 ----
@@ -381,7 +381,7 @@ SELECT distinct FROM tk
 # `SELECT DISTINCT distinct FROM tk`: the FIRST `distinct` is the modifier (next token is not
 # FROM), the second is the column. Now the 100s collapse. 3 scanned + 2 produced = 5.
 # names: distinct
-# cost: 6
+# cost: 30
 query I rowsort
 SELECT DISTINCT distinct FROM tk
 ----

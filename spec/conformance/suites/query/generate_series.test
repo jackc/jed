@@ -102,7 +102,7 @@ SELECT * FROM generate_series(1, 5) WHERE generate_series > 2
 
 # --- ORDER BY + LIMIT over the generated rows (the SRF takes the eager path) ----------
 # 5 generated_row + 2 row_produced (the sort/limit are unmetered — cost.md §3).
-# cost: 7
+# cost: 17
 query I nosort
 SELECT * FROM generate_series(1, 5) ORDER BY generate_series DESC LIMIT 2
 ----

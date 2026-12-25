@@ -279,18 +279,18 @@ func TestCheckEvaluationIsMetered(t *testing.T) {
 	db := dbWith(t, "CREATE TABLE c (a int CHECK (a > 0))")
 	// One interior node (>) × one row.
 	out, err := queryOutcome(db, "INSERT INTO c VALUES (1)", nil)
-	if err != nil || out.Cost != 1 {
-		t.Fatalf("1-row insert cost = %d (%v), want 1", out.Cost, err)
+	if err != nil || out.Cost != 17 {
+		t.Fatalf("1-row insert cost = %d (%v), want 17", out.Cost, err)
 	}
 	// Two rows × one node.
 	out, err = queryOutcome(db, "INSERT INTO c VALUES (2), (3)", nil)
-	if err != nil || out.Cost != 2 {
-		t.Fatalf("2-row insert cost = %d (%v), want 2", out.Cost, err)
+	if err != nil || out.Cost != 34 {
+		t.Fatalf("2-row insert cost = %d (%v), want 34", out.Cost, err)
 	}
-	// UPDATE: page_read(1) + 3×storage_row_read + 3×(a + 1) + 3×(a > 0) = 10.
+	// UPDATE: page_read(1) + 3×storage_row_read + 3×(a + 1) + 3×(a > 0) + 3 writes = 58.
 	out, err = queryOutcome(db, "UPDATE c SET a = a + 1", nil)
-	if err != nil || out.Cost != 10 {
-		t.Fatalf("update cost = %d (%v), want 10", out.Cost, err)
+	if err != nil || out.Cost != 58 {
+		t.Fatalf("update cost = %d (%v), want 58", out.Cost, err)
 	}
 	// The ceiling aborts mid-validation deterministically.
 	db.setMaxCostRaw(2)

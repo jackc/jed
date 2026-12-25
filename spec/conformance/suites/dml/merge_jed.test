@@ -59,7 +59,7 @@ c
 
 # The source (a 2-row VALUES), one primary-key probe per source row, the join condition, the WHEN
 # condition, and the SET.
-# cost: 10
+# cost: 42
 statement ok
 MERGE INTO j USING (VALUES (1, 5), (9, 9)) AS s(k, w) ON j.id = s.k
 WHEN MATCHED AND s.w > 0 THEN UPDATE SET v = j.v + s.w
@@ -79,7 +79,7 @@ INSERT INTO j SELECT g, 0, NULL FROM generate_series(1001, 1050) g
 
 # A join condition on a unique secondary index probes that index once per source row (and point-fetches
 # each admitted row: index_fetch).
-# cost: 42
+# cost: 58
 statement ok
 MERGE INTO j USING (VALUES ('a', 1), ('zz', 2)) AS s(c, w) ON j.code = s.c
 WHEN MATCHED THEN UPDATE SET v = j.v + s.w
@@ -88,7 +88,7 @@ statement ok
 DELETE FROM j WHERE id > 1000
 
 # NOT MATCHED BY SOURCE adds one full scan.
-# cost: 14
+# cost: 30
 query TI rowsort
 MERGE INTO j USING (VALUES (1)) AS s(k) ON j.id = s.k
 WHEN NOT MATCHED BY SOURCE AND j.id = 9 THEN DELETE

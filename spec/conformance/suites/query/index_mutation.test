@@ -30,26 +30,26 @@ ANALYZE idxmut_m
 
 # index leaf(1) + two table point lookups(2) + two row reads + two Eq residuals + two index_fetch
 # (64) = 71.
-# cost: 71
+# cost: 103
 statement ok
 UPDATE idxmut_m SET w = 99 WHERE v = 10
 
 # The candidate key is retained while the PK changes. 2 pages + 1 row + Eq + Add + produced +
 # index_fetch (32) = 38.
-# cost: 38
+# cost: 54
 query I nosort
 UPDATE idxmut_m SET id = id + 100 WHERE v = 20 RETURNING id
 ----
 103
 
 # Updating the indexed column itself is safe because both old candidates were gathered first.
-# cost: 71
+# cost: 103
 statement ok
 UPDATE idxmut_m SET v = 50 WHERE v = 10
 
 # The range admits v={30,40,50,50}: index(1) + four row lookups (each a page, a row read and an
 # index_fetch) + four residuals.
-# cost: 141
+# cost: 205
 statement ok
 DELETE FROM idxmut_m WHERE v >= 30
 
@@ -68,7 +68,7 @@ NULL
 
 # The equivalent but non-matching expression spelling keeps the full-scan cost: one table page,
 # two row reads, and Add/Eq residual evaluation on both rows = 1+2+4=7.
-# cost: 7
+# cost: 23
 statement ok
 UPDATE idxmut_m SET w = 0 WHERE v + 0 = 20
 
@@ -95,7 +95,7 @@ statement ok
 INSERT INTO idxmut_c SELECT n, NULL, NULL, 0 FROM generate_series(1001, 1060) AS n
 
 # index(1) + two lookups + two reads + 2 × And(Eq,Ge)=6 + two index_fetch (64) = 75.
-# cost: 75
+# cost: 107
 statement ok
 UPDATE idxmut_c SET w = 9 WHERE a = 1 AND b >= 2
 
@@ -132,7 +132,7 @@ statement ok
 INSERT INTO idxmut_e SELECT n, 0, NULL FROM generate_series(1001, 1060) AS n
 
 # index(1) + one lookup + one read + Add/Eq residual + one index_fetch (32) = 37.
-# cost: 37
+# cost: 53
 statement ok
 UPDATE idxmut_e SET v = 9 WHERE w + 1 = 3
 
@@ -165,7 +165,7 @@ statement ok
 INSERT INTO idxmut_p SELECT n, NULL, NULL FROM generate_series(1001, 1060) AS n
 
 # index(1) + two lookups + two reads + 2 × And(Gt,Eq)=6 + two index_fetch (64) = 75.
-# cost: 75
+# cost: 107
 statement ok
 DELETE FROM idxmut_p WHERE w > 0 AND v = 10
 
@@ -215,7 +215,7 @@ SELECT id, w FROM idxmut_s WHERE id IN (2, 4) ORDER BY id
 # residual (3 or + 4 eq) stops at its first TRUE element — 4 nodes for x=20, all 7 for x=40 — the
 # PK assignment is one per row, RETURNING produces two, and two rows are index_fetched (64):
 # 4+2+11+2+2+64=85.
-# cost: 85
+# cost: 117
 query I rowsort
 UPDATE idxmut_s SET id = id + 100 WHERE x IN (20, 20, NULL, 40) RETURNING id
 ----
@@ -224,7 +224,7 @@ UPDATE idxmut_s SET id = id + 100 WHERE x IN (20, 20, NULL, 40) RETURNING id
 
 # Non-unique x=10 admits two rows, x=30 one: 5 pages + 3 reads + residual 2 + 2 + 3 = 15 (the OR
 # stops at `x = 10` on the x=10 rows) + three index_fetch (96) = 111.
-# cost: 111
+# cost: 159
 statement ok
 DELETE FROM idxmut_s WHERE x IN (10, 30)
 

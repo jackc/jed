@@ -54,7 +54,7 @@ func (p *inlinePipeline) grouped() (emitter, error) {
 	}
 	p.record(db.explainActual)
 	if g.spill != nil {
-		out, err := db.laneGroupFinish(g.spill, p.plan.aggSpecs, g.own)
+		out, err := db.laneGroupFinish(g.spill, p.plan.aggSpecs, g.own, m)
 		if err != nil {
 			return emitter{}, err
 		}
@@ -344,11 +344,14 @@ func (part *tuplePart) loadColumn(c *batchColumn, n int) {
 func (t *tupleKey) encodeBatch(i int) int64 {
 	t.scratch = t.scratch[:0]
 	var size int64
+	t.hashUnits = 0
 	for j := range t.parts {
 		part := &t.parts[j]
 		c := part.column
 		if c.class == layoutVarbytes {
-			size += t.text(c.textAt(i))
+			n := t.text(c.textAt(i))
+			size += n
+			t.hashUnits += hashWork(n)
 		} else if c.missing(i) {
 			t.scratch = append(t.scratch, 0)
 		} else if c.class == layoutDecimal {
@@ -357,7 +360,9 @@ func (t *tupleKey) encodeBatch(i int) int64 {
 			if len(c.i64) > typedBatchRows {
 				t.scratch = binary.LittleEndian.AppendUint64(t.scratch, uint64(c.i64[typedBatchRows+i]))
 			}
-			size += c.decimalBytes(i)
+			n := c.decimalBytes(i)
+			size += n
+			t.hashUnits += hashWork(n)
 		} else {
 			t.word(part.words[i])
 		}

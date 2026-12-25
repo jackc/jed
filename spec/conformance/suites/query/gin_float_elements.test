@@ -73,14 +73,14 @@ SELECT id FROM f WHERE '0.1'::f64 = ANY(v) ORDER BY id
 7
 
 # @> (contains): a NaN and a zero together → id 8 (the two-posting-list intersection)
-# cost: 43
+# cost: 75
 query I nosort
 SELECT id FROM f WHERE v @> '{0,NaN}'::f64[] ORDER BY id
 ----
 8
 
 # @> with a -0 query element finds +0 rows too → ids 1, 2, 8
-# cost: 112
+# cost: 164
 query I nosort
 SELECT id FROM f WHERE v @> '{-0}'::f64[] ORDER BY id
 ----
@@ -95,7 +95,7 @@ SELECT id FROM f WHERE v @> '{2.5}'::f64[] ORDER BY id
 ----
 
 # && (overlaps): either infinity → ids 3, 4 (the posting-list union)
-# cost: 76
+# cost: 116
 query I nosort
 SELECT id FROM f WHERE v && '{Infinity,-Infinity}'::f64[] ORDER BY id
 ----
@@ -124,7 +124,7 @@ SELECT id FROM f WHERE '0.1'::f32 = ANY(v) ORDER BY id
 
 # GIN-bounded DELETE: remove the NaN rows → ids 3, 8; the index is maintained (a probe after the
 # delete finds NaN in no surviving row)
-# cost: 75
+# cost: 107
 statement ok
 DELETE FROM f WHERE 'NaN'::f64 = ANY(v)
 
@@ -189,14 +189,14 @@ SELECT id FROM g WHERE 'NaN'::f32 = ANY(w) ORDER BY id
 3
 
 # @> (contains) → id 2
-# cost: 38
+# cost: 47
 query I nosort
 SELECT id FROM g WHERE w @> '{0.1}'::f32[] ORDER BY id
 ----
 2
 
 # && (overlaps): the largest finite f32 or 0.1 → ids 2, 4
-# cost: 76
+# cost: 110
 query I nosort
 SELECT id FROM g WHERE w && '{3.4028235e38,0.1}'::f32[] ORDER BY id
 ----
@@ -225,7 +225,7 @@ SELECT id FROM g WHERE '0.1'::f64 = ANY(w) ORDER BY id
 ----
 
 # GIN-bounded UPDATE: rewrite the rows holding a zero; the entry set moves with the new value
-# cost: 37
+# cost: 67
 statement ok
 UPDATE g SET w = '{2.5}' WHERE w @> '{-0}'::f32[]
 

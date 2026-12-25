@@ -15,6 +15,7 @@ import {
   isControlOperation,
   RUNTIME_VERSION,
   type FetchReply,
+  type QueryReply,
   type RuntimeLimits,
   type RuntimeReply,
   type RuntimeRequest,
@@ -23,13 +24,15 @@ import {
 import { decodeValues, WireBudget, type WireValue } from "./wire.ts";
 import { PackedRowsWriter } from "./packed.ts";
 
-type SessionHandle = { session: Session; transaction?: number };
+type SessionHandle = { session: Session; capturePlan?: boolean; transaction?: number };
 type StatementHandle = { statement: PreparedStatement; session: number };
 type CursorHandle = {
   rows: Rows;
   session: number;
   owner: SessionHandle;
   pending?: Value[];
+  pendingPlan?: boolean;
+  sentPlan?: boolean;
   request: Job;
 };
 type Job = {
@@ -441,7 +444,7 @@ export class RuntimeServer {
       }
       const session = args.mode === "read" ? db.readSession(options) : db.session(options);
       const id = this.nextHandle++;
-      this.sessions.set(id, { session });
+      this.sessions.set(id, { session, capturePlan: options.capturePlan });
       return { session: id };
     }
     if (op === "session.close") {
@@ -570,14 +573,15 @@ export class RuntimeServer {
             throw new TransportError("QUEUE_FULL", "cursor limit reached");
           const rows = yield* session.queryPreparedSteps(statement, job.params);
           const id = this.nextHandle++;
-          const reply = {
+          const reply: QueryReply = {
             cursor: id,
             columnNames: rows.columnNames,
             columnTypes: rows.columnTypes,
             rowsAffected: rows.rowsAffected,
             cost: rows.cost,
           };
-          if (messageBytes(reply, this.limits.maxBatchBytes) > this.limits.maxBatchBytes) {
+          const metadataBytes = messageBytes(reply, this.limits.maxBatchBytes);
+          if (metadataBytes > this.limits.maxBatchBytes) {
             rows.close();
             throw new TransportError(
               "RESULT_TOO_LARGE",
@@ -585,7 +589,17 @@ export class RuntimeServer {
               "unknown",
             );
           }
+          // Optional diagnostics must never displace result data or force another fetch.
+          const plan = owner.capturePlan ? rows.stats.plan : undefined;
+          if (
+            plan?.length &&
+            messageBytes({ plan }, this.limits.maxBatchBytes) <=
+              this.limits.maxBatchBytes - metadataBytes
+          )
+            reply.plan = plan;
           this.cursors.set(id, {
+            sentPlan: !!reply.plan,
+            pendingPlan: owner.capturePlan && !plan?.length,
             rows,
             owner,
             session: sessionId,
@@ -641,8 +655,20 @@ export class RuntimeServer {
         count++;
       }
       const cost = cursor.rows.cost;
+      const reply: FetchReply = { rows: batch.finish(), done, cost };
+      if (cursor.pendingPlan) {
+        cursor.pendingPlan = false;
+        const plan = cursor.rows.stats.plan;
+        if (plan.length && messageBytes({ plan }, batch.remainingBytes) <= batch.remainingBytes)
+          reply.plan = plan;
+        cursor.sentPlan = !!reply.plan;
+      } else if (done && cursor.sentPlan) {
+        const actualCosts = cursor.rows.stats.plan.map((node) => node.actualCost);
+        if (messageBytes({ actualCosts }, batch.remainingBytes) <= batch.remainingBytes)
+          reply.actualCosts = actualCosts;
+      }
       if (done) this.closeCursor(id);
-      return { rows: batch.finish(), done, cost } satisfies FetchReply;
+      return reply;
     } catch (error) {
       this.closeCursor(id);
       throw error;

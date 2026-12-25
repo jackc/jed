@@ -124,6 +124,9 @@ import type {
 } from "./ast.ts";
 import {
   customParamValues,
+  frequencyParam,
+  planForMemo,
+  type PlanReuse,
   paramIsNull,
   paramValue,
   PLAN_MEMO_CAPACITY,
@@ -298,7 +301,9 @@ import { residentSteps } from "./resident.ts";
 import { ownedWindow, unionPositions } from "./typed_positions.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerListSteps, integerRowsSteps } from "./integer_cte.ts";
 import { groupWindow, groupRow, type GroupOutput, finalizeLaneGroups, groupBytes } from "./group_output.ts";
-import { bindTerminal, hasDecimalExtrema, typedChainSteps, type ChainSource } from "./typed_chain.ts";
+import { chainCosts, type ChainCosts, bindTerminal, hasDecimalExtrema, typedChainSteps, type ChainSource } from "./typed_chain.ts";
+import { bindSelection } from "./integer_selection.ts";
+import { bindWholeFold } from "./whole_fold.ts";
 import { bindIntegerFold, INTEGER_BATCH, integerPredicate } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -308,7 +313,7 @@ import {
   MEMORY_ROW,
   MEMORY_VALUE,
 } from "./costs.ts";
-import { chargeDecimalSortSlot, chargeHashKey, chargeHashKeys, chargeSortKey, chargeSortKeys, hashKeyUnits } from "./key_meter.ts";
+import { orderUnits, chargeOrderInput, chargeDecimalSortSlot, chargeHashKey, chargeHashKeys, chargeSortKey, chargeSortKeys, hashKeyUnits } from "./key_meter.ts";
 import {
   entryBytes,
   entryBytesAt,
@@ -383,6 +388,9 @@ import {
   DEFAULT_ARRAY_ELEMENTS,
   SELECTIVITY_OPAQUE,
   UNIT_AGGREGATE_ACCUMULATE,
+  UNIT_ROW_WRITE, UNIT_ORDER_WORK, UNIT_STATE_ENTRY,
+  UNIT_SORT_KEY, UNIT_HASH_KEY, UNIT_VALUE_BLOCK,
+  DEFAULT_STORED_ELEMENTS, DEFAULT_PAYLOAD_BYTES, WIDE_COLUMN_BYTES, ADDITIONAL_KEY_BUCKETS,
   UNIT_CTE_SCAN_ROW,
   UNIT_GENERATED_ROW,
   UNIT_HASH_BUILD,
@@ -2946,8 +2954,8 @@ export class Engine {
   // convenience methods operate on it. newSession mints additional independent sessions (run
   // sequentially on this single-threaded handle by swapping into this slot for a call).
   session: SessionState;
-  // Non-null only while EXPLAIN ANALYZE executes its inner statement. Execution records exact
-  // operator sub-meter snapshots here; ordinary statements pay only this null check.
+  // Native plan capture and EXPLAIN ANALYZE share these operator checkpoints.
+  // Kernel selection must be independent of the recorder.
   private explainActualProfile: Map<string, bigint[]> | null = null;
   // explainMarkOnly makes the uncorrelated pass mark subqueries without running the key-bound ones,
   // for DML EXPLAIN (markUncorrelatedForExplain).
@@ -6258,10 +6266,13 @@ export class Engine {
     units[UNIT_OPERATOR_EVAL] = 0n;
     units[UNIT_ROW_PRODUCED] = 0n;
     const logicalRows = this.estimatorStore(rel.db, rel.table.name).count() ?? 0n;
-    return { rows: units[UNIT_STORAGE_ROW_READ]!, logicalRows, units };
+    const rows = units[UNIT_STORAGE_ROW_READ]!;
+    if (bound?.kind === "index" && bound.index.countOnly) units[UNIT_STORAGE_ROW_READ] = (rows + 31n) / 32n;
+    return { rows, logicalRows, units };
   }
 
   private estimatePlanRelScope(rel: PlanRel): ScopeRel | null {
+    if (rel.derived !== undefined || rel.srf !== undefined || rel.cte !== undefined) return null;
     const table = this.lkpTableScoped(rel.db, rel.tableName);
     if (table === undefined) return null;
     return {
@@ -6455,19 +6466,144 @@ export class Engine {
     return keys;
   }
 
-  private estimateSimpleDistinctRows(
-    sp: SelectPlan,
-    globals: number[],
-    inputRows: bigint,
-  ): bigint | null {
-    if (globals.length === 0) return null;
-    let groups = 1n;
-    for (const global of globals) {
-      const current = this.estimateColumnStatistics(sp, global)?.statistics;
-      if (current === undefined || current.ndv === null) return null;
-      groups = saturatingEstimateMultiply(groups, current.ndv + (current.nullRows > 0n ? 1n : 0n));
+  private estimateBaseColumn(sp: SelectPlan, key: number): { rel: ScopeRel; col: number } | null {
+    const r = sp.rels.find((item) => key >= item.offset && key < item.offset + item.colCount);
+    if (!r) return null;
+    const rel = this.estimatePlanRelScope(r);
+    return rel ? { rel, col: key - r.offset } : null;
+  }
+
+  private estimateGroupExprSlot(sp: SelectPlan, key: number): number {
+    const last = sp.rels.at(-1);
+    const j = key - (last ? last.offset + last.colCount : 0);
+    return j >= 0 && j < sp.groupExprs.length ? j : -1;
+  }
+
+  // Preserve known buckets even when another key has no statistics.
+  private estimateBuckets(sp: SelectPlan, keys: number[], input: bigint, skipNull = -1): bigint {
+    if (!keys.length) return 1n;
+    if (sp.rels.length === 1) {
+      const rel = this.estimatePlanRelScope(sp.rels[0]!);
+      if (rel) {
+        const pk = pkIndices(rel.table);
+        if (pk.length && pk.every((k) => keys.includes(k + rel.offset))) return input;
+      }
     }
-    return groups > inputRows ? inputRows : groups;
+    let groups = 1n, unknown: bigint = DEFAULT_DISTINCT_VALUES;
+    for (const k of new Set(keys)) {
+      const column = this.estimateBaseColumn(sp, k);
+      let buckets: bigint | undefined;
+      if (column) {
+        const { rel, col } = column;
+        const st = currentColumnStatistics(this, rel, col);
+        if (st?.ndv != null)
+          buckets = saturatingEstimateAdd(st.ndv, k !== skipNull && st.nullRows > 0n ? 1n : 0n);
+        else if (typeIsBoolean(rel.table.columns[col]!.type)) buckets = k === skipNull ? 2n : 3n;
+      }
+      const expr = sp.groupExprs[this.estimateGroupExprSlot(sp, k)];
+      if (expr?.kind === "arith" && expr.op === "mod" && isInteger(expr.result)) {
+        const d = estimatorValue(expr.rhs);
+        if (d?.kind === "constInt" && d.value > 0n && d.value <= DEFAULT_DISTINCT_VALUES / 2n)
+          buckets = 2n * d.value;
+      }
+      if (buckets === undefined) {
+        buckets = unknown;
+        unknown = ADDITIONAL_KEY_BUCKETS;
+      }
+      groups = saturatingEstimateMultiply(groups, buckets);
+    }
+    return groups < input ? groups : input;
+  }
+
+  // Apply the per-value curve before multiplying by the non-NULL rows (estimator.md §11.1).
+  private estimatePayload(sp: SelectPlan, key: number, rows: bigint, unit: number): bigint {
+    const j = this.estimateGroupExprSlot(sp, key);
+    if (unit === UNIT_HASH_KEY && j >= 0) {
+      const t = resolvedToKeyType(sp.groupExprTypes[j]!);
+      if (!t || !(typeIsTextLike(t) || typeIsBytea(t) || typeIsDecimal(t))) return 0n;
+      let w: bigint = DEFAULT_PAYLOAD_BYTES;
+      const e = sp.groupExprs[j]!;
+      if (e.kind === "scalarFunc" && e.func === "substr" && e.args.length === 3) {
+        const n = estimatorValue(e.args[2]!);
+        if (n?.kind === "constInt" && n.value >= 0n && n.value < w) w = n.value;
+      }
+      return saturatingEstimateMultiply(rows, w <= 8n ? w : 8n + (w - 1n) / 8n);
+    }
+    const column = this.estimateBaseColumn(sp, key);
+    if (!column || !rows) return 0n;
+    const { rel, col } = column;
+    const ty = rel.table.columns[col]!.type;
+    if (!typeIsTextLike(ty) && (unit === UNIT_VALUE_BLOCK || !(typeIsBytea(ty) || typeIsDecimal(ty))))
+      return 0n;
+    let width: bigint = DEFAULT_PAYLOAD_BYTES;
+    const st = currentColumnStatistics(this, rel, col);
+    if (st) {
+      rows = ceilEstimateMultiplyDivide(st.nonnullRows, rows, st.rows);
+      if (!typeIsDecimal(ty) && st.averageWidth !== null) width = st.averageWidth;
+    } else if (!typeIsDecimal(ty) && rel.db === undefined) {
+      const store = this.estimatorStore(rel.db, rel.table.name);
+      const n = store.count() ?? 0n;
+      if (n >= DEFAULT_DISTINCT_VALUES) {
+        const density = saturatingEstimateMultiply(BigInt(store.nodeCount()), BigInt(this.pageSize)) /
+          n / BigInt(rel.table.columns.length);
+        if (density >= WIDE_COLUMN_BYTES) width = density;
+      }
+    }
+    if (unit === UNIT_HASH_KEY && width > 8n) width = 8n + (width - 1n) / 8n;
+    if (unit === UNIT_VALUE_BLOCK) width /= 8n;
+    return saturatingEstimateMultiply(rows, width);
+  }
+
+  private estimateElements(sp: SelectPlan, arg: RExpr): bigint {
+    const n = estimatorKnownArrayLen(arg);
+    if (n !== null) return n;
+    if (arg.kind !== "column") return BigInt(DEFAULT_ARRAY_ELEMENTS);
+    const column = this.estimateBaseColumn(sp, arg.index);
+    if (column) {
+      const { rel, col } = column;
+      const fact = this.estimatorColumnStatistics(rel.db, rel.table.name, col);
+      if (fact?.terms && fact.analyzedRows > fact.nullCount)
+        return ceilEstimateMultiplyDivide(1n, fact.terms.occurrences, fact.analyzedRows - fact.nullCount);
+    }
+    return DEFAULT_STORED_ELEMENTS;
+  }
+
+  private estimateTraversal(sp: SelectPlan, e: RExpr | null | undefined, rows: bigint): bigint {
+    if (!e || !rows) return 0n;
+    if (e.kind === "scalarFunc" && e.func === "length") {
+      const arg = e.args[0]!;
+      if (arg.kind === "column") return this.estimatePayload(sp, arg.index, rows, UNIT_VALUE_BLOCK);
+      const v = estimatorValue(arg);
+      if (v?.kind === "constText" || v?.kind === "constBpchar")
+        return saturatingEstimateMultiply(rows, BigInt(utf8Length(v.value)) / 8n);
+    }
+    if (e.kind === "arrayFunc" &&
+        (e.func === "contains" || e.func === "contained_by" || e.func === "overlaps")) {
+      if (estimatorIsNull(e.args[0]!) || estimatorIsNull(e.args[1]!)) return 0n;
+      const a = this.estimateElements(sp, e.args[0]!);
+      const b = this.estimateElements(sp, e.args[1]!);
+      return saturatingEstimateMultiply(rows, 4n * (a + b) + a * b);
+    }
+    if (e.kind === "and" || e.kind === "or") {
+      const parts: RExpr[] = [];
+      estimatorFlattenBoolean(e, e.kind, parts);
+      let first = 0;
+      let total = 0n;
+      for (const [i, p] of parts.entries()) {
+        let work = this.estimateTraversal(sp, p, rows);
+        if (work === 0n) continue;
+        if (e.kind === "and" && i > first) {
+          for (; first < i; first++)
+            rows = estimateSelectivity(estimatorPredicateSelectivity(parts[first]!), rows);
+          work = this.estimateTraversal(sp, p, rows);
+        }
+        total = saturatingEstimateAdd(total, work);
+      }
+      return total;
+    }
+    if (e.kind === "compare") return saturatingEstimateAdd(
+      this.estimateTraversal(sp, e.lhs, rows), this.estimateTraversal(sp, e.rhs, rows));
+    return 0n;
   }
 
   private estimateHashWidth(sp: SelectPlan, global: number, type: Type): bigint {
@@ -6479,7 +6615,8 @@ export class Engine {
     );
   }
 
-  private estimateSrfRows(srf: SrfPlan): bigint {
+  private estimateSrfRows(sp: SelectPlan, srf: SrfPlan): bigint {
+    if (srf.kind === "unnest" || srf.kind === "unnest_record") return this.estimateElements(sp, srf.args[0]!);
     if (srf.kind === "scalar") return 1n;
     if (srf.kind !== "generate_series" || srf.args.length < 2 || srf.args.length > 3) {
       return DEFAULT_SRF_ROWS;
@@ -6668,7 +6805,7 @@ export class Engine {
     if (rel.srf !== undefined) {
       const rows = rel.srf.kind.startsWith("jed_")
         ? this.estimateCatalogRows(rel.srf)
-        : this.estimateSrfRows(rel.srf);
+        : this.estimateSrfRows(sp, rel.srf);
       const estimate = emptyPlanEstimate(rows);
       addPlanUnit(estimate, UNIT_GENERATED_ROW, rows);
       addPlanUnit(estimate, UNIT_OPERATOR_EVAL, this.estimateSumExprNodes(rel.srf.args));
@@ -7122,12 +7259,7 @@ export class Engine {
     const inputWidth = sp.rels.reduce((w, r) => w + r.colCount, 0);
     const simple = !sp.isAgg && keys.every((k) => k.idx < inputWidth);
     if (simple) {
-      const groups = this.estimateSimpleDistinctRows(
-        sp,
-        keys.map((k) => k.idx),
-        input,
-      );
-      if (groups !== null) return groups;
+      return this.estimateBuckets(sp, keys.map((k) => k.idx), input);
     }
     const maxRows = this.estimatePow(DEFAULT_DISTINCT_VALUES, keys.length);
     return input > maxRows ? maxRows : input;
@@ -7207,35 +7339,49 @@ export class Engine {
       );
       const rows = logicalRows > plan.root.rows ? plan.root.rows : logicalRows;
       const local = Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n);
-      local[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(
-        estimatorOperatorNodes(filter),
-        inputRows,
-      );
+      const access = sp.phys.relBounds.length === 1 ? sp.phys.relBounds[0] : null;
+      const exact = access?.kind === "index" && (access.index.countOnly || access.index.sumColumn !== undefined);
+      if (!exact) local[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(estimatorOperatorNodes(filter), inputRows);
+      if (!exact) local[UNIT_VALUE_BLOCK] = this.estimateTraversal(sp, filter, inputRows);
       plan = wrapEstimatedPlan(plan, rows, logicalRows, local);
       this.addExpressionSubqueries(plan.root, filter, inputRows, ctx);
       plan.nodes[0] = plan.root;
     }
     if (sp.isAgg) {
       const inputRows = plan.root.rows;
-      let rows = 1n;
-      if (sp.groupKeys.length > 0) {
-        const keys = this.independentGroupKeys(sp);
-        rows =
-          this.estimateSimpleDistinctRows(sp, keys, inputRows) ??
-          (() => {
-            const maxGroups = this.estimatePow(DEFAULT_DISTINCT_VALUES, keys.length);
-            return inputRows > maxGroups ? maxGroups : inputRows;
-          })();
-        if (sp.groupSets.length > 1)
-          rows = saturatingEstimateMultiply(rows, BigInt(sp.groupSets.length));
-      } else if (sp.groupSets.length > 1) rows = BigInt(sp.groupSets.length);
-      const groupRows = rows;
+      let rows = 0n;
       const local = Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n);
+      for (const set of sp.groupSets) {
+        const keys = sp.groupSets.length === 1 ? this.independentGroupKeys(sp) : set.keyCols;
+        const groups = this.estimateBuckets(sp, keys, inputRows);
+        rows = saturatingEstimateAdd(rows, groups);
+        if (keys.length)
+          local[UNIT_STATE_ENTRY] = saturatingEstimateAdd(local[UNIT_STATE_ENTRY]!, groups);
+        for (const k of set.keyCols)
+          local[UNIT_HASH_KEY] = saturatingEstimateAdd(
+            local[UNIT_HASH_KEY]!, this.estimatePayload(sp, k, inputRows, UNIT_HASH_KEY));
+        for (const agg of sp.aggSpecs) {
+          if (!agg.distinct) continue;
+          let entries = saturatingEstimateMultiply(groups, DEFAULT_DISTINCT_VALUES);
+          if (agg.operand?.kind === "column") {
+            const k = agg.operand.index;
+            entries = this.estimateBuckets(sp, [...keys, k], inputRows, k);
+            local[UNIT_HASH_KEY] = saturatingEstimateAdd(
+              local[UNIT_HASH_KEY]!, this.estimatePayload(sp, k, inputRows, UNIT_HASH_KEY));
+          }
+          local[UNIT_STATE_ENTRY] = saturatingEstimateAdd(
+            local[UNIT_STATE_ENTRY]!, entries < inputRows ? entries : inputRows);
+        }
+      }
+      const groupRows = rows;
       local[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(
         this.estimateSumExprNodes(sp.groupExprs),
         inputRows,
       );
       for (const agg of sp.aggSpecs) {
+        for (const e of [agg.operand, agg.filter])
+          local[UNIT_VALUE_BLOCK] = saturatingEstimateAdd(
+            local[UNIT_VALUE_BLOCK]!, this.estimateTraversal(sp, e, inputRows));
         let nodes = saturatingEstimateAdd(
           estimatorOperatorNodes(agg.operand),
           estimatorOperatorNodes(agg.filter ?? null),
@@ -7259,8 +7405,9 @@ export class Engine {
           );
         }
       }
+      const only = sp.phys.relBounds.length === 1 ? sp.phys.relBounds[0] : null;
       local[UNIT_AGGREGATE_ACCUMULATE] = saturatingEstimateMultiply(
-        inputRows,
+        only?.kind === "index" && only.index.countOnly ? (inputRows + 31n) / 32n : inputRows,
         BigInt(sp.aggSpecs.length),
       );
       let logicalRows = rows;
@@ -7329,18 +7476,30 @@ export class Engine {
             (projection) => (projection as Extract<RExpr, { kind: "column" }>).index,
           )
         : [];
-      const rows =
-        this.estimateSimpleDistinctRows(sp, globals, plan.root.rows) ??
-        (() => {
-          const maxRows = this.estimatePow(DEFAULT_DISTINCT_VALUES, sp.projections.length);
-          return plan.root.rows > maxRows ? maxRows : plan.root.rows;
-        })();
-      plan = wrapEstimatedPlan(plan, rows, rows, Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n));
+      const local = Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n);
+      let rows: bigint;
+      if (globals.length && !sp.isAgg) {
+        rows = this.estimateBuckets(sp, globals, plan.root.rows);
+        for (const k of globals)
+          local[UNIT_HASH_KEY] = saturatingEstimateAdd(
+            local[UNIT_HASH_KEY]!, this.estimatePayload(sp, k, plan.root.rows, UNIT_HASH_KEY));
+      } else {
+        const maxRows = this.estimatePow(DEFAULT_DISTINCT_VALUES, sp.projections.length);
+        rows = plan.root.rows > maxRows ? maxRows : plan.root.rows;
+      }
+      local[UNIT_STATE_ENTRY] = rows;
+      plan = wrapEstimatedPlan(plan, rows, rows, local);
     }
     const orderElided =
       sp.phys.pkOrdered || sp.phys.indexOrder !== null || sp.phys.nearest !== null || sp.phys.joinPkOrdered;
     if (sp.order.length > 0 && !orderElided) {
       const local = Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n);
+      local[UNIT_ORDER_WORK] = saturatingEstimateMultiply(orderUnits(sp), plan.root.rows);
+      if (!sp.isAgg) {
+        for (const k of sp.order)
+          if (!k.collation) local[UNIT_SORT_KEY] = saturatingEstimateAdd(
+            local[UNIT_SORT_KEY]!, this.estimatePayload(sp, k.idx, plan.root.rows, UNIT_SORT_KEY));
+      }
       local[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(
         this.estimateSumExprNodes(sp.orderExprs),
         plan.root.rows,
@@ -7363,6 +7522,10 @@ export class Engine {
       UNIT_OPERATOR_EVAL,
       saturatingEstimateMultiply(this.estimateSumExprNodes(sp.projections), projectionRows),
     );
+    if (!sp.isAgg) {
+      for (const p of sp.projections)
+        addPlanUnit(plan.root, UNIT_VALUE_BLOCK, this.estimateTraversal(sp, p, projectionRows));
+    }
     this.addExpressionListSubqueries(plan.root, sp.projections, projectionRows, ctx);
     addPlanUnit(plan.root, UNIT_ROW_PRODUCED, plan.root.rows);
     plan.nodes[0] = plan.root;
@@ -7417,7 +7580,7 @@ export class Engine {
     return out;
   }
 
-  private estimateWithPlan(plan: WithPlan, inherited: EstimateCteContext | null): EstimatedPlan {
+  private estimateWithPlan(plan: WithPlan, inherited: EstimateCteContext | null, native = false): EstimatedPlan {
     const base = Math.min(inherited?.base ?? plan.inheritedCount, plan.inheritedCount);
     const localBase = plan.inheritedCount - base;
     if (localBase > (inherited?.bodies.length ?? 0)) {
@@ -7435,8 +7598,9 @@ export class Engine {
     let bindingContribution = emptyPlanEstimate();
     for (let i = 0; i < plan.bindings.length; i++) {
       const binding = plan.bindings[i]!;
+      // An expanded native definition may be metadata only. Estimate its physical producer at the reference.
       const body =
-        binding.source.kind === "query"
+        binding.source.kind === "query" && !(native && binding.expanded)
           ? this.estimateQueryPlan(binding.source.plan, ctx)
           : leafEstimatedPlan(emptyPlanEstimate());
       ctx.bodies[localBase + i] = body;
@@ -7521,7 +7685,9 @@ export class Engine {
               ctx,
             )
           : leafEstimatedPlan(emptyPlanEstimate(BigInt(ins.source.rows.length)));
-      return parentEstimatedPlan(source.root, source).nodes;
+      const root = clonePlanEstimate(source.root);
+      addPlanUnit(root, UNIT_ROW_WRITE, root.rows);
+      return parentEstimatedPlan(root, source).nodes;
     }
     if (inner.kind === "update" || inner.kind === "delete") {
       let stmt: Update | Delete;
@@ -7538,7 +7704,9 @@ export class Engine {
           ? this.explainUpdateTarget(table, stmt, bindings, vw)
           : this.explainDeleteTarget(table, stmt, bindings, vw);
       const scan = this.estimateMutationScan(table, stmt.db, filter, ctx);
-      return parentEstimatedPlan(scan.root, scan).nodes;
+      const root = clonePlanEstimate(scan.root);
+      addPlanUnit(root, UNIT_ROW_WRITE, root.rows);
+      return parentEstimatedPlan(root, scan).nodes;
     }
     if (inner.kind === "merge") return this.estimateMerge(inner, bindings, ctx).nodes;
     return this.estimateQueryPlan(this.planExplainInner(inner), null).nodes;
@@ -7578,8 +7746,10 @@ export class Engine {
       const total = addPlanEstimates(root, full.root);
       total.rows = saturatingEstimateAdd(sourceRows, full.root.rows);
       total.logicalRows = total.rows;
-      return parentEstimatedPlan(total, matching, full);
+      addPlanUnit(total, UNIT_ROW_WRITE, total.rows);
+    return parentEstimatedPlan(total, matching, full);
     }
+    addPlanUnit(root, UNIT_ROW_WRITE, root.rows);
     return parentEstimatedPlan(root, matching);
   }
 
@@ -7796,50 +7966,100 @@ export class Engine {
     params: Value[],
   ): Steps<Outcome> {
     const inner = ex.inner;
-    // Render the plan tree first (plan-only, no execution — pre-mutation).
-    const estimates = this.estimateExplain(inner).map((estimate) => ({
-      rows: estimate.rows,
-      cost: planEstimateCost(estimate),
-    }));
-    const body = new ExplainRender(estimates);
-    body.verbose = ex.verbose;
-    this.renderExplain(body, inner, 0);
     // Execute the inner statement for real, capturing its actual accrued cost + row count. Privileges
     // and the lifetime budget were already admitted on the EXPLAIN (dispatchStmt recurses into the
     // inner), and the write gate / commit are handled by the outer autocommit.
-    const profile = new Map<string, bigint[]>();
-    const previousProfile = this.explainActualProfile;
-    const previousFrames = this.explainActualFrames;
-    const previousFolded = this.explainActualFolded;
-    const previousFoldSuppress = this.explainActualFoldSuppress;
-    this.explainActualProfile = profile;
-    this.explainActualFrames = [];
-    this.explainActualFolded = new Map();
-    this.explainActualFoldSuppress = 0;
-    let innerOut: Outcome;
+    const account = this.session.queryAccount;
+    const beforeRead = account.used;
+    const capture = this.session.capturePlan;
+    let built: BuiltRows | null;
     try {
-      innerOut = yield* this.dispatchStmtBodySteps(run ?? inner, params);
+      this.session.capturePlan = true;
+      built = (yield* this.tryScanQuerySteps(run ?? inner, params, null)) ??
+        this.tryDeferredQuery(run ?? inner, params, null);
     } finally {
-      this.explainActualProfile = previousProfile;
-      this.explainActualFrames = previousFrames;
-      this.explainActualFolded = previousFolded;
-      this.explainActualFoldSuppress = previousFoldSuppress;
+      this.session.capturePlan = capture;
     }
-    const actualRows =
-      innerOut.kind === "statement"
-        ? BigInt(innerOut.rowsAffected ?? 0) // a DML statement without RETURNING
-        : BigInt(innerOut.rows.length);
-    // The analyzed statement's result is counted, then discarded (memory.md §5.3).
-    if (innerOut.kind === "query") {
-      const acct = this.session.queryAccount;
-      acct.release(acct.measureRows(innerOut.rows));
+    const native = built && inner.kind === "select" && !ex.verbose;
+    const estimates = native ? [] : this.estimateExplain(inner).map((estimate) => ({
+      rows: estimate.rows, cost: planEstimateCost(estimate),
+    }));
+    const body = new ExplainRender(estimates);
+    body.verbose = ex.verbose;
+    if (!native) this.renderExplain(body, inner, 0);
+    let total: bigint;
+    let actualRows = 0n;
+    if (built) {
+      try {
+        while ((yield* built.cursor.nextRowSteps()) !== undefined) {
+          if (shouldCooperate()) yield COOPERATE;
+          actualRows++;
+        }
+        total = built.cursor.cost();
+        const nodes = built.finishPlan!(actualRows);
+        for (const [i, node] of nodes.entries()) {
+          if (native) {
+            const { depth, node: label, detail, estimatedRows: estRows, estimatedCost: estCost, actualCost } = node;
+            if (i === 0) estimates.push({ rows: estRows, cost: estCost });
+            body.rows.push({ depth, node: label, detail, estRows, estCost, actualCost, frameDepth: 1 });
+          } else body.rows[i]!.actualCost = node.actualCost;
+        }
+      } finally {
+        built.cursor.close();
+      }
+      // The read's buffers and folds cannot outlive it (memory.md §5.3).
+      account.release(account.used - beforeRead);
+    } else {
+      const profile = new Map<string, bigint[]>();
+      const previousProfile = this.explainActualProfile;
+      const previousFrames = this.explainActualFrames;
+      const previousFolded = this.explainActualFolded;
+      const previousFoldSuppress = this.explainActualFoldSuppress;
+      this.explainActualProfile = profile;
+      this.explainActualFrames = [];
+      this.explainActualFolded = new Map();
+      this.explainActualFoldSuppress = 0;
+      let innerOut: Outcome;
+      try {
+        innerOut = yield* this.dispatchStmtBodySteps(run ?? inner, params);
+      } finally {
+        this.explainActualProfile = previousProfile;
+        this.explainActualFrames = previousFrames;
+        this.explainActualFolded = previousFolded;
+        this.explainActualFoldSuppress = previousFoldSuppress;
+      }
+      actualRows =
+        innerOut.kind === "statement"
+          ? BigInt(innerOut.rowsAffected ?? 0) // a DML statement without RETURNING
+          : BigInt(innerOut.rows.length);
+      // The analyzed statement's result is counted, then discarded (memory.md §5.3).
+      if (innerOut.kind === "query") {
+        const acct = this.session.queryAccount;
+        acct.release(acct.measureRows(innerOut.rows));
+      }
+      body.setActualCosts(explainActualCosts(estimates, innerOut.cost));
+      total = innerOut.cost;
+      this.applyActuals(profile, body.rows);
     }
-    body.setActualCosts(explainActualCosts(estimates, innerOut.cost));
+    // Assemble: the Analyze root carries the actual figures; the plan tree sits one level deeper.
+    const rootEstimate = estimates[0] ?? { rows: 0n, cost: 0n };
+    const r = new ExplainRender([rootEstimate], [total]);
+    r.emit(0, "Analyze", `cost=${total} rows=${actualRows}`);
+    for (const row of body.rows) {
+      if (shouldCooperate()) yield COOPERATE;
+      r.rows.push({ ...row, depth: row.depth + 1 });
+    }
+    return this.explainOutcome(r.rows, ex, run ?? inner);
+  }
+
+  private applyActuals(
+    profile: Map<string, bigint[]>,
+    rows: { depth: number; frameDepth: number; node: string; actualCost: bigint }[],
+  ): void {
     const used = new Map<string, number>();
     const cteUsed = new Map<string, number>();
     let suppressedDepth: number | null = null;
-    for (const [index, row] of body.rows.entries()) {
-      if (shouldCooperate()) yield COOPERATE;
+    for (const [index, row] of rows.entries()) {
       if (suppressedDepth !== null) {
         if (row.depth > suppressedDepth) continue;
         suppressedDepth = null;
@@ -7863,15 +8083,16 @@ export class Engine {
         }
       }
     }
-    // Assemble: the Analyze root carries the actual figures; the plan tree sits one level deeper.
-    const rootEstimate = estimates[0] ?? { rows: 0n, cost: 0n };
-    const r = new ExplainRender([rootEstimate], [innerOut.cost]);
-    r.emit(0, "Analyze", `cost=${innerOut.cost} rows=${actualRows}`);
-    for (const row of body.rows) {
-      if (shouldCooperate()) yield COOPERATE;
-      r.rows.push({ ...row, depth: row.depth + 1 });
-    }
-    return this.explainOutcome(r.rows, ex, run ?? inner);
+  }
+
+  private finishPlan(plan: readonly PlanNode[], total: bigint): readonly PlanNode[] {
+    this.endExplainActualFrame();
+    const frames = planFrames.get(plan)!;
+    const rows = plan.map((op, i) => ({
+      ...op, frameDepth: frames[i]!, actualCost: i === 0 ? total : 0n,
+    }));
+    this.applyActuals(this.explainActualProfile!, rows);
+    return Object.freeze(rows.map(({ frameDepth: _, ...op }) => Object.freeze(op)));
   }
 
   private recordExplainActual(node: string, cost: bigint): void {
@@ -7880,6 +8101,12 @@ export class Engine {
     const costs = target?.get(key) ?? [];
     costs.push(cost);
     target?.set(key, costs);
+  }
+
+  private profileCursorBase = 0n;
+
+  private recordExplainMeter(node: string, cost: bigint): void {
+    this.recordExplainActualParent(node, this.explainActualFrames?.length === 1 ? cost - (this.profileCursorBase ?? 0n) : cost);
   }
 
   private recordExplainActualParent(node: string, cost: bigint): void {
@@ -7909,6 +8136,22 @@ export class Engine {
     const costs = this.explainActualFolded.get(key) ?? [];
     costs.push(cost);
     this.explainActualFolded.set(key, costs);
+  }
+
+  private markActuals() {
+    if (!this.explainActualProfile) return;
+    const frame = this.explainActualFrames.at(-1);
+    const target = frame?.byNode ?? this.explainActualProfile;
+    const entries = new Map([...target].map(([key, costs]) => [key, costs.slice()]));
+    const inclusive = frame?.inclusive ?? 0n;
+    const folded = new Map([...this.explainActualFolded].map(([key, costs]) => [key, costs.slice()]));
+    return () => {
+      if (frame) {
+        frame.byNode = entries;
+        frame.inclusive = inclusive;
+      } else this.explainActualProfile = entries;
+      this.explainActualFolded = folded;
+    };
   }
 
   private beginExplainActualFrame(): void {
@@ -19374,6 +19617,8 @@ export class Engine {
       // The check option (views.md §15.6), after the row's own NOT NULL / CHECK / PK / UNIQUE
       // checks and its index keys, before the batch EXCLUDE and FOREIGN KEY passes.
       if (viewChecks.length > 0) yield* evalViewChecksSteps(viewChecks, row, env, meter);
+      meter.charge(COSTS.rowWrite);
+      meter.guard();
       prepared.push({ key, row });
     }
 
@@ -19683,7 +19928,7 @@ export class Engine {
       yield* this.fkChildCheckSteps(relation, table.columns, fk, probe, row, fkTemp);
     }
 
-    meter.charge(COSTS.valueCompress * cunits);
+    meter.charge(COSTS.rowWrite + COSTS.valueCompress * cunits);
     meter.guard();
 
     const returned =
@@ -20986,7 +21231,7 @@ export class Engine {
       if (shouldCooperate()) yield COOPERATE;
       cunits += BigInt(store.writeCompressUnits(u.newKey, u.newRow));
     }
-    meter.charge(COSTS.valueCompress * cunits);
+    meter.charge(COSTS.rowWrite * BigInt(inserts.length + updates.length) + COSTS.valueCompress * cunits);
     meter.guard();
 
     // RETURNING (grammar.md §32): project the affected rows — inserts (old side all-NULL) then
@@ -21904,6 +22149,8 @@ export class Engine {
     }
     // Phase 2: remove the rows, then their secondary-index entries (indexes.md §4).
     const writeStore = this.writeStoreScoped(del.db, del.table);
+    meter.charge(COSTS.rowWrite * BigInt(matched.length));
+    meter.guard();
     yield* writeStore.removeKeysSteps(matched, meter);
     for (let kx = 0; kx < table.indexes.length; kx++) {
       if (shouldCooperate()) yield COOPERATE;
@@ -22564,7 +22811,7 @@ export class Engine {
       if (shouldCooperate()) yield COOPERATE;
       cunits += BigInt(store.writeCompressUnits(u.newKey, u.row));
     }
-    meter.charge(COSTS.valueCompress * cunits);
+    meter.charge(COSTS.rowWrite * BigInt(updates.length) + COSTS.valueCompress * cunits);
     meter.guard();
 
     // The RETURNING projection (grammar.md §32, cost.md §3): evaluate over the matched rows'
@@ -23716,7 +23963,7 @@ export class Engine {
         else if (a.kind === "update")
           cunits += BigInt(store.writeCompressUnits(a.newKey, a.newRow));
       }
-      meter.charge(COSTS.valueCompress * cunits);
+      meter.charge(COSTS.rowWrite * BigInt(actions.length) + COSTS.valueCompress * cunits);
       meter.guard();
 
       // RETURNING (§7): one row per action over [source | target | old | new | action].
@@ -23932,7 +24179,11 @@ export class Engine {
     return runSync(this.runQueryExprSteps(qe, params));
   }
 
-  private *runQueryExprSteps(qe: QueryExpr, params: Value[]): Steps<SelectResult> {
+  private *runQueryExprSteps(
+    qe: QueryExpr,
+    params: Value[],
+    capture?: DeferredPlan,
+  ): Steps<SelectResult> {
     const planning = Planning.begin();
     try {
       const ptypes = new ParamTypes();
@@ -23941,6 +24192,7 @@ export class Engine {
       // A plan that read a parameter's value is planned again with the bound values: the custom
       // plan (estimator.md §6.1).
       if (planning.bind(bound)) plan = this.planQuery(qe, null, [], new ParamTypes());
+      if (capture) capture.plan = this.captureQuery(plan);
       const subqueryCost = { value: 0n };
       yield* this.foldUncorrelatedInPlanSteps(plan, bound, EMPTY_CTE_CTX, subqueryCost);
       const r = yield* this.execQueryPlanSteps(plan, [], bound, EMPTY_CTE_CTX);
@@ -24286,10 +24538,15 @@ export class Engine {
     return runSync(this.runWithSteps(wq, params));
   }
 
-  private *runWithSteps(wq: WithQuery, params: Value[], fill?: WithFill): Steps<SelectResult> {
+  private *runWithSteps(
+    wq: WithQuery,
+    params: Value[],
+    fill?: WithFill,
+    capture?: DeferredPlan,
+  ): Steps<SelectResult> {
     const planning = Planning.begin();
     try {
-      return yield* this.runWithPlannedSteps(wq, params, planning, fill);
+      return yield* this.runWithPlannedSteps(wq, params, planning, fill, capture);
     } finally {
       planning.end();
     }
@@ -24304,6 +24561,7 @@ export class Engine {
     params: Value[],
     planning: Planning,
     fill?: WithFill,
+    capture?: DeferredPlan,
   ): Steps<SelectResult> {
     const bodyQuery = cteBodyAsQuery(wq.body);
     if (bodyQuery === null) {
@@ -24333,6 +24591,16 @@ export class Engine {
     if (planning.bind(bound)) ({ bindings, plan } = planAll(new ParamTypes()));
     yield* this.foldUncorrelatedInBindingsSteps(bindings, bound);
     const modes = cteModes(bindings);
+    if (capture)
+      capture.plan = this.captureQuery({
+        kind: "with",
+        bindings,
+        modes,
+        body: plan,
+        inheritedCount: 0,
+        columnNames: plan.columnNames,
+        columnTypes: plan.columnTypes,
+      });
     const { buffers, totalCost } = yield* this.materializeCtesSteps(
       bindings,
       modes,
@@ -24394,9 +24662,30 @@ export class Engine {
     }
   }
 
+  private recordChain(plan: SelectPlan, producers: SelectPlan[], costs: ChainCosts, total?: bigint): void {
+    if (total !== undefined) this.beginExplainActualFrame();
+    for (const _ of producers) this.beginExplainActualFrame();
+    let scan = costs.scan;
+    for (const [i, body] of [...producers, plan].entries()) {
+      const stage = costs.stages[i]!;
+      const root = selectActualRootNode(body);
+      const rel = selectActualRelNode(body.rels[0]!);
+      const completed = i < producers.length || total !== undefined;
+      if (!completed || root !== rel) this.recordExplainActual(rel, scan);
+      scan += stage.filter;
+      if (body.filter !== null && (!completed || root !== "Filter"))
+        this.recordExplainActualParent("Filter", scan);
+      scan += stage.output;
+      if (completed) {
+        this.recordExplainActualParent(root, i < producers.length ? scan : total!);
+        this.endExplainActualFrame();
+      }
+    }
+  }
+
   private *integerCteSteps(plan: SelectPlan, outer: Row[], params: Value[], ctx: CteCtx) {
     if (plan.isAgg || !pipelineBlock(plan) || plan.projections.length === 0 ||
-        plan.order.length || plan.limit === 0n || this.explainActualProfile !== null) return null;
+        plan.order.length || plan.limit === 0n) return null;
     let scan = plan;
     const input = plan.rels[0]!;
     if (input.derived) {
@@ -24417,14 +24706,16 @@ export class Engine {
     if (gather && (!vectorizedProjectEligible(plan) || pushedFilter(plan, 0).local !== null)) return null;
     const meter = this.session.newMeter();
     const sink = scan === plan ? null : { plan, filter: postJoinFilter(plan) };
+    const costs = this.explainActualProfile ? chainCosts(sink ? 2 : 1) : undefined;
+    const record = () => { if (costs) this.recordChain(plan, sink ? [scan] : [], costs, meter.accrued); };
     if (!sink && plan.columnTypes.some(t => t.kind === "decimal" || t.kind === "text")) {
-      const writer = bindTerminal([plan], store, meter);
+      const writer = bindTerminal([plan], store, meter, costs);
       if (!writer) return null;
       const data = yield* writer.materialize(bound, gather);
-      return data && { data, cost: meter.accrued };
+      return data && { data, cost: meter.accrued, record };
     }
-    const data = yield* integerBlocksSteps(scan, store, bound, gather, meter, sink);
-    return data && { data, cost: meter.accrued };
+    const data = yield* integerBlocksSteps(scan, store, bound, gather, meter, sink, costs);
+    return data && { data, cost: meter.accrued, record };
   }
 
   // materializeCtes materializes each CTE once, in list order (spec/design/cte.md §3) — the shared
@@ -24494,6 +24785,7 @@ export class Engine {
         const typed = src.plan.kind === "select"
           ? yield* this.integerCteSteps(src.plan, outer, bound, ctx) : null;
         if (typed) {
+          typed.record();
           totalCost.value += typed.cost;
           buf = typed.data;
         } else {
@@ -27503,7 +27795,13 @@ export class Engine {
       const b = a && (yield* this.integerCteSteps(plan.rhs, outer, params, ctes));
       if (a && b && !a.data.mixed && !b.data.mixed) {
         const rows = yield* unionPositions([a.data, b.data], plan, attempt);
-        return { rows, cost: a.cost + b.cost, columnNames: plan.columnNames, columnTypes: plan.columnTypes };
+        a.record();
+        b.record();
+        const cost = a.cost + b.cost;
+        this.recordExplainActualParent("Union", cost);
+        if (plan.order.length) this.recordExplainActualParent("Sort", cost);
+        if (plan.limit !== null || plan.offset !== null) this.recordExplainActualParent("Limit", cost);
+        return { rows, cost, columnNames: plan.columnNames, columnTypes: plan.columnTypes };
       }
       attempt.rewind(mark);
     }
@@ -27774,7 +28072,7 @@ export class Engine {
       meter.admitRow(out); // a materialized relation row (memory.md §5.1)
       rows.push(out);
     }
-    this.recordExplainActualParent("Values", meter.accrued);
+    this.recordExplainMeter("Values", meter.accrued);
     return {
       columnNames: plan.columnNames,
       columnTypes: plan.columnTypes,
@@ -31213,10 +31511,10 @@ export class Engine {
     e.viewExpansions = 0;
     e.viewColumns = new Map();
     e.unseenFrames = [];
-    // Not profiling EXPLAIN ANALYZE: the lane gates test `explainActualProfile === null`, so leaving it
-    // undefined would silently disable the vectorized/columnar lanes on every cursor — a lane choice
-    // that must match the other cores (memory.md §5.4).
-    e.explainActualProfile = null;
+    e.explainActualProfile = this.session.capturePlan ? new Map() : null;
+    e.explainActualFrames = [];
+    e.explainActualFolded = new Map();
+    e.explainActualFoldSuppress = 0;
     return e;
   }
 
@@ -31231,11 +31529,7 @@ export class Engine {
   // (Returns a Cursor, not a Rows, to avoid the executor↔api import cycle.) The conformance corpus
   // drives the materialized execute() path, so this lane stays invisible to it (unit-tested to yield
   // identical rows + total cost under full drain, streaming.md §6).
-  tryScanQuery(
-    stmt: Statement,
-    params: Value[],
-    holder: ScanCacheHolder | null,
-  ): { columnNames: string[]; columnTypes: string[]; cursor: Cursor } | null {
+  tryScanQuery(stmt: Statement, params: Value[], holder: ScanCacheHolder | null): BuiltRows | null {
     return runSync(this.tryScanQuerySteps(stmt, params, holder));
   }
 
@@ -31243,7 +31537,25 @@ export class Engine {
     stmt: Statement,
     params: Value[],
     holder: ScanCacheHolder | null,
-  ): Steps<{ columnNames: string[]; columnTypes: string[]; cursor: Cursor } | null> {
+  ): Steps<BuiltRows | null> {
+    if (!this.session.capturePlan) return yield* this.openScanSteps(stmt, params, holder);
+    const previous = this.explainActualProfile;
+    const folded = this.explainActualFolded;
+    this.explainActualProfile = new Map();
+    this.explainActualFolded = new Map();
+    try {
+      return yield* this.openScanSteps(stmt, params, holder);
+    } finally {
+      this.explainActualProfile = previous;
+      this.explainActualFolded = folded;
+    }
+  }
+
+  private *openScanSteps(
+    stmt: Statement,
+    params: Value[],
+    holder: ScanCacheHolder | null,
+  ): Steps<BuiltRows | null> {
     if (stmt.kind !== "select" || this.stmtIsWriteWithViews(stmt)) return null;
     const snap = this.readSnap();
     // The cache entry's identity key: the shared core when this engine belongs to one, else the bare
@@ -31267,17 +31579,24 @@ export class Engine {
       const c = holder.cache;
       const bound = bindParams(params, c.ptys, this.inputZone(), c.plabels);
       if (!c.sensitive && !(c.nullRead && bound.some((v) => v.kind === "null"))) {
-        return yield* this.buildScanRowsSteps(c.sp, bound, 0n, c.resultTypes);
+        const captured =
+          this.session.capturePlan && !bound.some((v) => v.kind === "null")
+            ? c.captured
+            : undefined;
+        return yield* this.buildScanRowsSteps(c.sp, bound, 0n, c.resultTypes, captured);
       }
       const key = planMemoKey(bound);
       if (c.sensitive) {
-        const hit = c.memo.find((m) => m.key === key);
+        const hit = c.memo.find((m) => m.key === key || m.reuse?.matches(bound));
         if (hit !== undefined)
           return yield* this.buildScanRowsSteps(hit.sp, bound, 0n, c.resultTypes);
       }
       const ptypes = new ParamTypes();
-      const plan = withPlanValues(bound, () => this.planQuery(stmt, null, [], ptypes));
+      const [plan, reuse] = planForMemo(bound, () => this.planQuery(stmt, null, [], ptypes));
       if (plan.kind !== "select") return null;
+      const captured = this.session.capturePlan
+        ? withPlanValues(bound, () => this.captureQuery(plan))
+        : undefined;
       const subqueryCost = { value: 0n };
       yield* this.foldUncorrelatedInSelectSteps(plan, bound, EMPTY_CTE_CTX, subqueryCost);
       if (
@@ -31287,9 +31606,15 @@ export class Engine {
         this.planCacheable(plan)
       ) {
         if (c.memo.length === PLAN_MEMO_CAPACITY) c.memo.shift();
-        c.memo.push({ key, sp: plan });
+        c.memo.push({ key, sp: plan, reuse });
       }
-      return yield* this.buildScanRowsSteps(plan, bound, subqueryCost.value, c.resultTypes);
+      return yield* this.buildScanRowsSteps(
+        plan,
+        bound,
+        subqueryCost.value,
+        c.resultTypes,
+        captured,
+      );
     }
     // MISS: plan in a probe frame, bind, and plan again with the values when the probe read one
     // (estimator.md §6.1).
@@ -31323,6 +31648,22 @@ export class Engine {
       planning.end();
     }
     const resultTypes = typeNames(probe.columnTypes);
+    // The estimator can read values even when plan selection didn't. Probe it
+    // independently so instrumentation cannot affect custom planning.
+    let reusable: readonly PlanNode[] | undefined;
+    let captured: readonly PlanNode[] | undefined;
+    if (this.session.capturePlan) {
+      if (holder && sp === probe && !bound.some((v) => v.kind === "null")) {
+        const frame = Planning.begin();
+        try {
+          const snapshot = this.captureQuery(sp);
+          if (!frame.probeFacts().sensitive) reusable = snapshot;
+        } finally {
+          frame.end();
+        }
+      }
+      captured = reusable ?? withPlanValues(bound, () => this.captureQuery(sp));
+    }
     // Fold globally-uncorrelated subqueries to constants (at top level every surviving subquery is
     // uncorrelated) so the per-row eval re-enters nothing — keeping the cursor self-contained. The
     // fold's own cost was already charged to the shared lifetime gauge by its sub-executions; it is
@@ -31342,6 +31683,7 @@ export class Engine {
       inputs !== null
     ) {
       holder.cache = {
+        captured: reusable,
         core: ident,
         inputs,
         sp: probe,
@@ -31353,7 +31695,33 @@ export class Engine {
         memo: customReusable ? [{ key: planMemoKey(bound), sp }] : [],
       };
     }
-    return yield* this.buildScanRowsSteps(sp, bound, subqueryCost.value, resultTypes);
+    return yield* this.buildScanRowsSteps(sp, bound, subqueryCost.value, resultTypes, captured);
+  }
+
+  private captureQuery(sp: QueryPlan): readonly PlanNode[] {
+    const estimate =
+      sp.kind === "with" ? this.estimateWithPlan(sp, null, true) : this.estimateQueryPlan(sp, null);
+    const estimates = estimate.nodes.map((e) => ({
+      rows: e.rows,
+      cost: planEstimateCost(e),
+    }));
+    const render = new ExplainRender(estimates);
+    if (sp.kind === "with") render.frameDepth = -1;
+    this.renderQueryPlan(render, sp, 0);
+    const plan = Object.freeze(
+      render.rows.map(({ depth, node, detail, estRows, estCost }) =>
+        Object.freeze({
+          depth,
+          node,
+          detail,
+          estimatedRows: estRows,
+          estimatedCost: estCost,
+          actualCost: 0n,
+        }),
+      ),
+    );
+    planFrames.set(plan, render.rows.map((row) => row.frameDepth));
+    return plan;
   }
 
   // buildScanRows classifies a resolved plan as direct-pull or buffered. The direct branch handles
@@ -31366,7 +31734,7 @@ export class Engine {
     bound: Value[],
     subqueryCost: bigint,
     resultTypes: string[],
-  ): { columnNames: string[]; columnTypes: string[]; cursor: Cursor } {
+  ): BuiltRows {
     return runSync(this.buildScanRowsSteps(sp, bound, subqueryCost, resultTypes));
   }
 
@@ -31375,7 +31743,11 @@ export class Engine {
     bound: Value[],
     subqueryCost: bigint,
     resultTypes: string[],
-  ): Steps<{ columnNames: string[]; columnTypes: string[]; cursor: Cursor }> {
+    captured?: readonly PlanNode[],
+  ): Steps<BuiltRows> {
+    const plan = this.session.capturePlan
+      ? (captured ?? withPlanValues(bound, () => this.captureQuery(sp)))
+      : undefined;
     if (pullStreamingScanEligible(sp)) {
       // Resolve the scan bound (the PK pushdown, if any) and the up-front cost block. An empty bound
       // (e.g. pk = NULL) admits no row.
@@ -31439,12 +31811,27 @@ export class Engine {
         ctes: EMPTY_CTE_CTX,
         exec: snap,
       };
-      const gen = streamRowsSteps(sp, env, meter, store, keyB, empty, pointInput);
+      const actual = plan ? {
+        scan: meter.accrued - subqueryCost,
+        filter: this.explainActualFolded.get(this.explainActualKey("Filter", 1))?.[0] ?? 0n,
+      } : undefined;
+      const gen = streamRowsSteps(sp, env, meter, store, keyB, empty, pointInput, actual);
       const source = stepRowSource(gen, meter);
       return {
         columnNames: sp.columnNames,
         columnTypes: resultTypes,
         cursor: Cursor.streaming(source),
+        plan,
+        finishPlan: plan && actual ? (count) => {
+          return Object.freeze(plan.map((op, i) => {
+            let actualCost = actual.scan + actual.filter;
+            if (i === 0) actualCost = meter.accrued;
+            else if (op.node === "Distinct" && sp.distinct)
+              actualCost = meter.accrued - count * COSTS.rowProduced;
+            else if (i === plan.length - 1) actualCost = actual.scan;
+            return Object.freeze({ ...op, actualCost });
+          }));
+        } : undefined,
       };
     }
 
@@ -31462,12 +31849,19 @@ export class Engine {
       ctes: EMPTY_CTE_CTX,
       exec: snap,
     };
+    if (plan) {
+      snap.explainActualFolded = this.explainActualFolded;
+      snap.beginExplainActualFrame();
+      snap.profileCursorBase = subqueryCost;
+    }
     const gen = bufferedRowsSteps(snap, sp, env, meter, bound);
     const source = stepRowSource(gen, meter);
     return {
       columnNames: sp.columnNames,
       columnTypes: resultTypes,
       cursor: Cursor.streaming(source),
+      plan,
+      finishPlan: plan ? () => snap.finishPlan(plan, meter.accrued) : undefined,
     };
   }
 
@@ -31577,7 +31971,7 @@ export class Engine {
     stmt: Statement,
     params: Value[],
     holder: ScanCacheHolder | null,
-  ): { columnNames: string[]; columnTypes: string[]; cursor: Cursor } | null {
+  ): BuiltRows | null {
     // A write-classified statement (a data-modifying WITH, a sequence mutator) must take the write gate
     // and never streams (streaming.md §7 / sequences.md §4).
     if (this.stmtIsWriteWithViews(stmt)) return null;
@@ -31604,12 +31998,13 @@ export class Engine {
     const snap = this.snapshotEngine();
     // Run the whole set op / WITH on the FIRST pull (streaming.md §7), reusing the eager runSetOp /
     // runWith verbatim so the rows + cost match execute() exactly.
+    const deferred: DeferredPlan | undefined = this.session.capturePlan ? {} : undefined;
     const run =
       stmt.kind === "setOp"
-        ? () => snap.runSetOpSteps(stmt, params)
+        ? () => snap.runQueryExprSteps(stmt, params, deferred)
         : hit
           ? () => snap.execWithPlanSteps(hit, [], [], EMPTY_CTE_CTX)
-          : () => snap.runWithSteps(stmt, params, fill);
+          : () => snap.runWithSteps(stmt, params, fill, deferred);
     let ran = false;
     let rows: Value[][] = [];
     let idx = 0;
@@ -31619,6 +32014,7 @@ export class Engine {
       if (done) return undefined;
       if (!ran) {
         // A mid-run cost abort / arithmetic trap throws HERE (during iteration), not at query() (§6).
+        if (hit && deferred) deferred.plan = snap.captureQuery(hit);
         const r = yield* run();
         rows = r.rows;
         cost = r.cost;
@@ -31647,7 +32043,10 @@ export class Engine {
         rows = [];
       },
     };
-    return { columnNames, columnTypes, cursor: Cursor.streaming(source) };
+    return {
+      columnNames, columnTypes, cursor: Cursor.streaming(source), plan: deferred,
+      finishPlan: deferred ? () => snap.finishPlan(deferred.plan!, cost) : undefined,
+    };
   }
 
   // deferredColumnNames resolves the output column names of a top-level set operation / pure-query WITH
@@ -31715,11 +32114,28 @@ export class Engine {
         if (group?.active()) group.reserve(meter, entryBytes([]));
         let remaining: StepIterator<Row> | undefined;
         let scanPlan = body;
-        if (!plan.isAgg && this.explainActualProfile === null) {
-          const terminal = bindTerminal([body, ...stages.map((s) => s.plan), plan], store, meter);
+        if (!plan.isAgg) {
+          const costs = this.explainActualProfile ? chainCosts(stages.length + 2) : undefined;
+          const terminal = bindTerminal([body, ...stages.map((s) => s.plan), plan], store, meter, costs);
           if (terminal) {
             const cursor = yield* terminal.rows(bound);
-            if (!cursor) return;
+            if (costs) {
+              actual.scan += costs.scan;
+              actual.filter += costs.stages[0]!.filter;
+              producer += costs.scan + costs.stages[0]!.filter + costs.stages[0]!.output;
+              for (const [i, stage] of stages.entries()) {
+                stage.filterCost += costs.stages[i+1]!.filter;
+                stage.cost += costs.stages[i+1]!.output;
+              }
+              consumerFilter += costs.stages.at(-1)!.filter;
+            }
+            if (!cursor) {
+              if (costs) {
+                costs.scan = actual.scan;
+                this.recordChain(plan, [body, ...stages.map(s => s.plan)], costs);
+              }
+              return;
+            }
             remaining = cursor;
             // Re-enter the ordinary pull with the committed windows. The
             // plans can belong to a prepared statement, so never edit them.
@@ -31907,7 +32323,10 @@ export class Engine {
           const state = spilled.states.get(key);
           first = state === undefined;
           accs = state === undefined ? fresh() : decodeBlockingAccs(state, plan.aggSpecs, zone).accs;
-          if (first) spilled.order.push(keys);
+          if (first) {
+            meter.charge(COSTS.stateEntry);
+            spilled.order.push(keys);
+          }
         } else {
           const existing = index.get(key);
           if (existing === undefined) {
@@ -31918,6 +32337,7 @@ export class Engine {
             } else if (charge.active()) charge.reserve(meter, entryBytes(keys));
             accs = fresh();
             index.set(key, accs);
+            meter.charge(COSTS.stateEntry);
             groups.push({ keys, accs });
           } else accs = existing;
         }
@@ -32539,7 +32959,7 @@ export class Engine {
   // (the §4/§7 output-laziness follow-on: the output array is never built and an early exit skips the
   // rows it never pulls). Results + cost under full drain are byte-identical to the eager sort: the same
   // pageRead block, storageRowRead per scanned row, filter operator_eval, and rowProduced per windowed
-  // row accrue — only the sort, which is unmetered (cost.md §3), now spills. Gated (by the caller) to a
+  // row accrue — spill adds no extra ordering work (cost.md §3). Gated (by the caller) to a
   // single table, no join, non-aggregate, non-DISTINCT, with an ORDER BY and no index bound.
   private execStreamingSort(
     plan: SelectPlan,
@@ -32556,6 +32976,7 @@ export class Engine {
     meter: Meter,
     params: Value[],
   ): Steps<Emitter> {
+    const orderPrice = orderUnits(plan) * COSTS.orderWork;
     const profileStart = meter.accrued;
     let filterWork = 0n;
     const store = this.lkpStoreScoped(plan.rels[0]!.db, plan.rels[0]!.tableName);
@@ -32594,7 +33015,7 @@ export class Engine {
     // collation is in-memory only this slice — so materialize the survivors and sort them with the
     // collation-aware decorate sorter (spec/design/collation.md §8), then wrap the sorted array as an
     // in-memory SortedRows. The metered costs (storageRowRead per scanned row, rowProduced per windowed
-    // output) are identical to the Sorter path; the sort itself is unmetered like every sort (cost.md §3).
+    // output) are identical to the Sorter path; orderWork is charged per survivor (cost.md §3).
     let total: bigint;
     let sorted: Pick<SortedRows, "next" | "close">;
     if (collated) {
@@ -32617,6 +33038,7 @@ export class Engine {
             }
             const owned = nullUntouched(row, mask);
             if (charge.active()) charge.reserve(meter, rowBytes(owned));
+            meter.charge(orderPrice);
             rows.push(owned);
             return true;
           }.bind(this),
@@ -32724,6 +33146,7 @@ export class Engine {
                   if (Number.isSafeInteger(u) && (lead.descending ? u < cutoff : u > cutoff)) {
                     if (scale >= 0) chargeDecimalSortSlot(meter, u);
                     survivors++;
+                meter.charge(orderPrice);
                     continue;
                   }
                 }
@@ -32741,6 +33164,7 @@ export class Engine {
                   if (!keep) continue;
                 }
                 survivors++;
+                meter.charge(orderPrice);
                 // A survivor's sort keys are charged as the sorter receives it (cost.md §3
                 // "sort_key / hash_key"); the keeper charges its own. A structure reserving without
                 // the meter reports a reached cost ceiling first (§6.7).
@@ -32802,11 +33226,12 @@ export class Engine {
       throw e;
     }
     const blockingWork = meter.accrued - profileStart;
-    const scanWork = blockingWork - filterWork;
+    const filterEnd = blockingWork - total * orderPrice;
+    const scanWork = filterEnd - filterWork;
     const scanNode = selectActualRelNode(plan.rels[0]!);
     if (selectActualRootNode(plan) !== scanNode) this.recordExplainActual(scanNode, scanWork);
     if (plan.filter !== null && selectActualRootNode(plan) !== "Filter")
-      this.recordExplainActualParent("Filter", blockingWork);
+      this.recordExplainActualParent("Filter", filterEnd);
     if (selectActualRootNode(plan) !== "Sort") this.recordExplainActualParent("Sort", blockingWork);
     return sortedEmitter(sorted, Number(end - start));
   }
@@ -33797,7 +34222,7 @@ export class Engine {
     const meter = this.session.newMeter();
     const em = yield* this.execSelectEmitSteps(plan, env, meter, params);
     const rows = yield* this.drainEmitterEagerSteps(em, plan, env, meter);
-    this.recordExplainActualParent(selectActualRootNode(plan), meter.accrued);
+    this.recordExplainMeter(selectActualRootNode(plan), meter.accrued);
     return {
       columnNames: plan.columnNames,
       columnTypes: plan.columnTypes,
@@ -34009,6 +34434,7 @@ export class Engine {
     let rowCount = 0;
     let pages = 0;
     if (doScan) {
+      const selection = bindSelection(plan.filter, store.columnTypes(), params);
       const reuse = laneReuse(store.columnTypes(), span !== null);
       const metered = meter.hasCeiling();
       let inFilter = false;
@@ -34034,6 +34460,27 @@ export class Engine {
                 meter.charge(pending);
                 meter.guard();
               }
+            }
+          }
+          if (selection && n.packed) {
+            const end = Math.min(last + 1, i + INTEGER_BATCH - (visited & 255));
+            const kept = selection.select(n.packed, i, end, meter);
+            if (kept >= 0) {
+              meter.charge(selection.cost);
+              visited += end - i;
+              if (spillable) {
+                for (let at = i; at < end; at++) store.laneScanUnits(n, at, mask, units);
+              }
+              for (let j = 0; j < kept; j++) {
+                const at = i + selection.rows[j]!;
+                for (const c of gatherCols) {
+                  if (shouldCooperate()) yield COOPERATE;
+                  cols[c]!.push(colAtNow(n, at, c) ?? (yield* readLeafColumnSteps(n, at, c)));
+                }
+              }
+              nEmit += kept;
+              i = end - 1;
+              continue;
             }
           }
           visited++;
@@ -34089,12 +34536,18 @@ export class Engine {
     // pages), value_decompress × slabs, storage_row_read × rowCount. On the unmetered lane (the caller
     // gates) this bulk charge reproduces the per-row accrual (guard is a no-op); the filter's
     // operator_eval was charged per scanned record inside the walk.
-    meter.charge(
-      COSTS.pageRead * BigInt(pages + units.pages) +
-        fetchCost +
-        COSTS.valueDecompress * BigInt(units.decompress) +
-        COSTS.storageRowRead * BigInt(rowCount),
-    );
+    const scan = COSTS.pageRead * BigInt(pages + units.pages) +
+            fetchCost +
+            COSTS.valueDecompress * BigInt(units.decompress) +
+            COSTS.storageRowRead * BigInt(rowCount);
+    meter.charge(scan);
+    if (this.explainActualProfile) {
+      const root = selectActualRootNode(plan);
+      const leaf = selectActualRelNode(plan.rels[0]!);
+      if (root !== leaf) this.recordExplainActual(leaf, scan);
+      if (plan.filter !== null && root !== "Filter")
+        this.recordExplainMeter("Filter", meter.accrued);
+    }
     // The gathered lanes are operator state, reserved once the bulk gather completes (memory.md §6.5)
     // and returned when the emission completes.
     const charge = meter.stateCharge();
@@ -34213,6 +34666,7 @@ export class Engine {
       // apply the residual WHERE per scanned row through the ordinary evaluator (its operatorEval charges
       // + 3VL survivor test byte-identical to the scalar WHERE loop).
       const rows = yield* this.materializeRelSteps(plan, 0, env.outer, [], env, params, meter);
+      this.recordExplainActual(selectActualRelNode(plan.rels[0]!), meter.accrued);
       // The same row-buffer accounting as the scalar aggregate branch (memory.md §5).
       const mask = plan.relMasks[0]!;
       let survivors: Row[];
@@ -34226,6 +34680,7 @@ export class Engine {
           else meter.releaseRowMasked(r, mask);
         }
       }
+      if (plan.filter !== null) this.recordExplainMeter("Filter", meter.accrued);
       const at: LaneAt = (j, col) => survivors[j]![col]!;
       const rowAt = (j: number): Row => survivors[j]!;
       if (gset.keyCols.length !== 0) {
@@ -34273,16 +34728,17 @@ export class Engine {
       srows = kept;
     }
     if (selectActualRootNode(plan) !== "Aggregate")
-      this.recordExplainActualParent("Aggregate", meter.accrued);
+      this.recordExplainMeter("Aggregate", meter.accrued);
     // An ORDER BY over the groups of the unbounded form: the eager aggregate branch's own stage —
     // each order-expression value appended to its group row and admitted, then the in-place sort
     // (memory.md §5.4).
     if (plan.order.length > 0) {
+      chargeOrderInput(meter, plan, srows.length);
       const ordered = srows;
       yield* materializeOrderExprsSteps(ordered, plan.orderExprs, env, meter);
       meter.costFirst(() => sortRows(ordered, plan.order, meter.query, meter));
       if (selectActualRootNode(plan) !== "Sort")
-        this.recordExplainActualParent("Sort", meter.accrued);
+        this.recordExplainMeter("Sort", meter.accrued);
     }
     // LIMIT/OFFSET window over the synthetic rows, mirroring the scalar branch's windowBounds (clamped in
     // the bigint domain before indexing). Emit as "project" — the drive charges rowProduced + the
@@ -34405,6 +34861,7 @@ export class Engine {
       plan.filter === null ? null : compileLaneFilter(plan.filter, store.columnTypes(), mask, env);
     const scratch = new ScratchRow(mask.length);
     const units = { pages: 0, decompress: 0 };
+    let filterCost = 0n;
     let nsurv = 0;
     let rowCount = 0;
     let pages = 0;
@@ -34475,6 +34932,7 @@ export class Engine {
           if (settle) foldLive += owed;
         };
         let inFilter = false;
+        const batch = !grouped && !spillable ? bindWholeFold(plan, colTypes, params) : null;
         let visited = 0;
         // One loop per leaf (packed-leaf.md §11 Track A5): a record whose filter and operands need
         // no page read builds no continuation of its own.
@@ -34501,13 +34959,26 @@ export class Engine {
                 }
               }
             }
+            if (batch) {
+              const end = Math.min(last + 1, i + 256 - (visited & 255));
+              const kept = batch.reduce(n, i, end, whole, meter);
+              if (kept >= 0) {
+                visited += end - i;
+                nsurv += kept;
+                if (this.explainActualProfile) filterCost += batch.filterCost;
+                i = end - 1;
+                continue;
+              }
+            }
             visited++;
             if (spillable) store.laneScanUnits(n, i, mask, units);
             if (span !== null) {
               inFilter = true;
+              const before = meter.accrued;
               const keep = laneKeepMaybe(span, n, i, scratch, env, meter);
               const kept = isPendingEval(keep) ? yield* keep : keep;
               inFilter = false;
+              if (this.explainActualProfile) filterCost += meter.accrued - before;
               if (!kept) continue;
             } else if (exprOps) {
               // No filter started a scratch record; an expression operand fills one.
@@ -34624,7 +35095,10 @@ export class Engine {
                 previous === undefined
                   ? fresh()
                   : decodeBlockingAccs(previous, plan.aggSpecs, zone).accs;
-              if (previous === undefined) spilled.order.push(keys);
+              if (previous === undefined) {
+                meter.charge(COSTS.stateEntry);
+                spilled.order.push(keys);
+              }
               for (let s = 0; s < plan.aggSpecs.length; s++) {
                 if (shouldCooperate()) yield COOPERATE;
                 const k = opKind[s]!;
@@ -34680,6 +35154,7 @@ export class Engine {
               if (!Number.isNaN(kn)) indexN.set(kn, gi);
               else if (ki !== null) index.set(ki, gi);
               else nullGi = gi;
+              meter.charge(COSTS.stateEntry);
               groups.push({ keys, accs: fresh() });
               resident += entry;
             }
@@ -34803,12 +35278,16 @@ export class Engine {
       // (pageRead × (nodes + chain pages); valueDecompress × slabs; storageRowRead × rowCount) and
       // aggregateAccumulate once per (survivor × spec). The filter's operator_eval was charged per scanned
       // row inside the walk.
-      meter.charge(
-        COSTS.pageRead * BigInt(pages + units.pages) +
-        fetchCost +
-          COSTS.valueDecompress * BigInt(units.decompress) +
-          COSTS.storageRowRead * BigInt(rowCount),
-      );
+      const scan = COSTS.pageRead * BigInt(pages + units.pages) +
+              fetchCost +
+                COSTS.valueDecompress * BigInt(units.decompress) +
+                COSTS.storageRowRead * BigInt(rowCount);
+      meter.charge(scan);
+      if (this.explainActualProfile) {
+        this.recordExplainActual(selectActualRelNode(plan.rels[0]!), scan);
+        if (plan.filter !== null && selectActualRootNode(plan) !== "Filter")
+          this.recordExplainActualParent("Filter", scan + filterCost);
+      }
       meter.charge(COSTS.aggregateAccumulate * BigInt(nsurv) * BigInt(plan.aggSpecs.length));
 
       if (grouped)
@@ -34919,11 +35398,11 @@ export class Engine {
         rows = filtered;
       }
       if (selectActualRootNode(plan) !== "Aggregate")
-        this.recordExplainActualParent("Aggregate", meter.accrued);
+        this.recordExplainMeter("Aggregate", meter.accrued);
       if (plan.order.length > 0) {
         rows = yield* this.blockingOrderSteps(plan, rows, env, meter, spool, resources);
         if (selectActualRootNode(plan) !== "Sort")
-          this.recordExplainActualParent("Sort", meter.accrued);
+          this.recordExplainMeter("Sort", meter.accrued);
       }
       const total = BigInt(rows.length);
       const start = (plan.offset ?? 0n) < total ? (plan.offset ?? 0n) : total;
@@ -35216,10 +35695,10 @@ export class Engine {
       meter.releaseRowsMasked(running, mask);
       hashTable?.release();
       running = next;
-      if (position + 1 < plan.phys.joinSteps.length) {
-        this.recordExplainActualParent(
+      if (this.explainActualProfile && position + 1 < plan.phys.joinSteps.length) {
+        this.recordExplainMeter(
           step.hashJoin === null ? "Nested Loop" : "Hash Join",
-          meter.accrued,
+          meter.accrued - plan.phys.relationOrder.slice(position + 2).reduce((cost, i) => cost + relWork[i]!, 0n),
         );
       }
     }
@@ -35270,7 +35749,7 @@ export class Engine {
     params: Value[],
   ): Steps<Emitter> {
     try {
-      if (this.explainActualProfile === null && plan.rels.length <= 2 &&
+      if (plan.rels.length <= 2 &&
           (plan.distinct || plan.phys.hashJoin || plan.aggSpecs[0]?.distinct) &&
           !plan.projections.some(callsHostKernel) &&
           !plan.joins.some(j => j.on && callsHostKernel(j.on)) &&
@@ -35281,7 +35760,18 @@ export class Engine {
         const em = yield* residentSteps(plan, env, meter, i => {
           const r = plan.rels[i]!;
           return this.relationSnap(r.db, r.tableName).store(r.tableName);
-        }, this.session.workMem, state);
+        }, this.session.workMem, state, (costs) => {
+          if (!this.explainActualProfile) return;
+          const order = plan.phys.relationOrder.length === plan.rels.length
+            ? plan.phys.relationOrder : plan.rels.map((_,i) => i);
+          for (const i of order)
+            this.recordExplainActual(selectActualRelNode(plan.rels[i]!), i ? costs.second : costs.first);
+          if (plan.phys.hashJoin) this.recordExplainActualParent("Hash Join", costs.joined);
+          if (postJoinFilter(plan)) this.recordExplainActualParent("Filter", costs.filtered);
+          if (plan.isAgg) this.recordExplainMeter("Aggregate", meter.accrued);
+          if (plan.distinct) this.recordExplainMeter("Distinct", costs.distinct);
+          if (plan.order.length) this.recordExplainMeter("Sort", meter.accrued);
+        });
         if (em) return em;
       }
       return yield* this.execBoundedBlockingLaneSteps(plan, env, meter, params);
@@ -35590,13 +36080,15 @@ export class Engine {
         this.recordExplainActual(selectActualRelNode(plan.rels[ri]!), relWork[ri]!);
       }
       through = saturatingEstimateAdd(through, relWork[driver]!);
-      for (const work of joinWork) {
-        through = saturatingEstimateAdd(through, work);
-        this.recordExplainActualParent("Hash Join", through);
+      for (const step of steps) through -= relWork[step.inner]!;
+      for (const [i, work] of joinWork.entries()) {
+        through = saturatingEstimateAdd(through, relWork[steps[i]!.inner]! + work);
+        this.recordExplainMeter("Hash Join", through);
       }
     }
     const out = spool();
     for (const keys of order) {
+      meter.charge(COSTS.stateEntry);
       if (shouldCooperate()) yield COOPERATE;
       const key = distinctRowKey(keys);
       const accs = groups.liveGet<Acc[]>(key) ??
@@ -35925,10 +36417,10 @@ export class Engine {
           rightMatches.close();
           table?.close();
           running = next;
-          if (nway && position + 1 < plan.phys.joinSteps.length)
-            this.recordExplainActualParent(
+          if (this.explainActualProfile && nway && position + 1 < plan.phys.joinSteps.length)
+            this.recordExplainMeter(
               hp === null ? "Nested Loop" : "Hash Join",
-              meter.accrued,
+              meter.accrued - plan.phys.relationOrder.slice(position + 2).reduce((cost, i) => cost + relWork[i]!, 0n),
             );
         }
         return running;
@@ -36051,7 +36543,7 @@ export class Engine {
         rows.close();
         rows = filtered;
         if (residual !== null && selectActualRootNode(plan) !== "Filter")
-          this.recordExplainActualParent("Filter", meter.accrued);
+          this.recordExplainMeter("Filter", meter.accrued);
       }
       const applyWindow = function* (this: Engine, input: RowSpool): Steps<RowSpool> {
         // Window partition state remains an upstream materialization owner. While materialized it is a
@@ -36073,7 +36565,7 @@ export class Engine {
         }
         input.close(); // the window stage completed (memory.md §6.6)
         if (selectActualRootNode(plan) !== "Window")
-          this.recordExplainActualParent("Window", meter.accrued);
+          this.recordExplainMeter("Window", meter.accrued);
         return out;
       }.bind(this);
       if (plan.hasWindow && !plan.isAgg) rows = yield* applyWindow(rows);
@@ -36145,7 +36637,10 @@ export class Engine {
               created = live === undefined;
               accs = live ?? fresh();
             }
-            if (created) order.push(keys);
+            if (created) {
+              meter.charge(COSTS.stateEntry);
+              order.push(keys);
+            }
             for (let si = 0; si < plan.aggSpecs.length; si++) {
               if (shouldCooperate()) yield COOPERATE;
               const spec = plan.aggSpecs[si]!;
@@ -36178,6 +36673,7 @@ export class Engine {
                 // The entry is (group ordinal, aggregate ordinal, value).
                 const dk = `${key.length}:${key}${si}:${distinctRowKey([value])}`;
                 if (!seen.insert(dk, 2 * MEMORY_VALUE + valueBytes(value))) continue;
+                meter.charge(COSTS.stateEntry);
               }
               // An ordered aggregate spools its [keys…, argument] tuple; finalize sorts and folds them.
               if (tuple !== null) {
@@ -36261,14 +36757,14 @@ export class Engine {
           rows = filtered;
         }
         if (selectActualRootNode(plan) !== "Aggregate")
-          this.recordExplainActualParent("Aggregate", meter.accrued);
+          this.recordExplainMeter("Aggregate", meter.accrued);
         if (plan.hasWindow) rows = yield* applyWindow(rows);
       }
       const distinctOrder = projectedDistinctOrder(plan);
       if (!plan.phys.joinPkOrdered && plan.order.length > 0 && distinctOrder === null) {
         rows = yield* this.blockingOrderSteps(plan, rows, env, meter, spool, resources);
         if (selectActualRootNode(plan) !== "Sort")
-          this.recordExplainActualParent("Sort", meter.accrued);
+          this.recordExplainMeter("Sort", meter.accrued);
       }
       if (plan.distinctOn > 0) {
         // DISTINCT ON (grammar.md §11.1): the sorted spool keeps the first row of each run of equal
@@ -36291,7 +36787,7 @@ export class Engine {
         rows.close();
         rows = kept;
         if (selectActualRootNode(plan) !== "Distinct")
-          this.recordExplainActualParent("Distinct", meter.accrued);
+          this.recordExplainMeter("Distinct", meter.accrued);
       }
       if (plan.distinct) {
         const seen = map();
@@ -36300,15 +36796,19 @@ export class Engine {
           if (shouldCooperate()) yield COOPERATE;
           const projected = yield* evalExpressionsSteps(plan.projections, row, env, meter);
           chargeHashKeys(meter, projected); // the dedup table receives the row (cost.md §3)
-          if (seen.insert(distinctRowKey(projected), keyBytes(projected))) unique.push(projected);
+          if (seen.insert(distinctRowKey(projected), keyBytes(projected))) {
+            meter.charge(COSTS.stateEntry);
+            unique.push(projected);
+          }
         }
         rows.close();
         seen.close();
         rows = unique;
         if (selectActualRootNode(plan) !== "Distinct")
-          this.recordExplainActualParent("Distinct", meter.accrued);
+          this.recordExplainMeter("Distinct", meter.accrued);
       }
       if (distinctOrder !== null) {
+        chargeOrderInput(meter, plan, rows.length);
         // The sorter reads the projected slots directly (memory.md §6.6).
         const sorter = new SpoolSorter(
           (a, b) => cmpRowsByOrder(a, b, distinctOrder),
@@ -36325,7 +36825,7 @@ export class Engine {
         rows.close();
         rows = yield* this.sortedSpoolSteps(sorter, spool);
         if (selectActualRootNode(plan) !== "Sort")
-          this.recordExplainActualParent("Sort", meter.accrued);
+          this.recordExplainMeter("Sort", meter.accrued);
       }
       const total = BigInt(rows.length);
       const start = plan.phys.joinPkOrdered
@@ -36383,6 +36883,7 @@ export class Engine {
     spool: () => RowSpool,
     resources: { close(): void }[],
   ): Steps<RowSpool> {
+    chargeOrderInput(meter, plan, rows.length);
     // Finish expression evaluation for every row before collation decoration can fail.
     const budget = this.session.workMem;
     const sink = this.spillSink;
@@ -36453,7 +36954,7 @@ export class Engine {
   private *typedChainAggregateSteps(
     plan: SelectPlan, chain: PipelineChain | null, env: EvalEnv, meter: Meter,
   ): Steps<Emitter | null> {
-    if ((!chain && plan.groupExprs.length) || this.explainActualProfile !== null)
+    if ((!chain && plan.groupExprs.length))
       return null;
     const grouped = plan.groupKeys.length > 0;
     let source: ChainSource;
@@ -36502,8 +37003,10 @@ export class Engine {
     let entry = MEMORY_ENTRY + plan.groupKeys.length * MEMORY_VALUE;
     if (work) entry += packedStateBytes(plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone)));
     const mark = meter.mark();
-    const groups = yield* typedChainSteps(plan, producers, source, entry, work, meter);
+    const costs = this.explainActualProfile ? chainCosts(producers.length + 1) : undefined;
+    const groups = yield* typedChainSteps(plan, producers, source, entry, work, meter, costs);
     if (!groups) meter.rewind(mark);
+    else if (costs) this.recordChain(plan, producers, costs);
     return groups;
   }
 
@@ -36514,8 +37017,12 @@ export class Engine {
     env: EvalEnv,
     meter: Meter,
   ): Steps<Emitter> {
-    if (plan.groupKeys.length && this.explainActualProfile === null) {
-      const window = yield* groupWindow(plan, groups, work, env, meter);
+    if (plan.groupKeys.length) {
+      const window = yield* groupWindow(plan, groups, work, env, meter, (aggregate) => {
+        if (selectActualRootNode(plan) !== "Aggregate") this.recordExplainActualParent("Aggregate", aggregate);
+        if (plan.order.length && selectActualRootNode(plan) !== "Sort")
+          this.recordExplainMeter("Sort", meter.accrued);
+      });
       if (window) return window;
     }
     const rows: Row[] = [];
@@ -36544,14 +37051,17 @@ export class Engine {
     const data = env.ctes.buffers[ci]!;
     if (Array.isArray(data) || !pipelineBlock(plan) || plan.groupKeys.length || plan.groupExprs.length ||
         plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
-        pushedFilter(plan, 0).local !== null || this.explainActualProfile !== null ||
+        pushedFilter(plan, 0).local !== null ||
         !plan.aggSpecs.every(vectorizedSpecEligible)) return null;
     const bounded = this.boundedBlockingEligible(plan);
     const accs = plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone));
     const entry = bounded ? MEMORY_ENTRY + packedStateBytes(accs) : entryBytes([]);
     const mark = meter.mark();
     const accepted = yield* foldIntegerBlocksSteps(data, plan, postJoinFilter(plan), accs,
-      bounded ? this.session.workMem : 0, entry, meter);
+      bounded ? this.session.workMem : 0, entry, meter, (scan, filter) => {
+        this.recordExplainActual(selectActualRelNode(plan.rels[0]!), scan);
+        if (postJoinFilter(plan)) this.recordExplainActualParent("Filter", scan + filter);
+      });
     if (!accepted) {
       meter.rewind(mark);
       return null;
@@ -36612,8 +37122,9 @@ export class Engine {
               if (shouldCooperate()) yield COOPERATE;
               meter.guard();
               const n = BigInt(last - first + 1);
+              const before = (count + 31n) / 32n;
               count += n;
-              meter.charge(n * (COSTS.storageRowRead + accumulate));
+              meter.charge(((count + 31n) / 32n - before) * (COSTS.storageRowRead + accumulate));
               return;
             }
             for (let i = first; i <= last; i++) {
@@ -36632,7 +37143,8 @@ export class Engine {
         );
         meter.charge(BigInt(nodes) * COSTS.pageRead);
       }
-      const scanCost = meter.accrued - count * accumulate;
+      const billed = sum === null ? (count + 31n) / 32n : count;
+      const scanCost = meter.accrued - billed * accumulate;
       this.recordExplainActual(selectActualRelNode(rel), scanCost);
       this.recordExplainActualParent("Filter", scanCost);
       const row = sum ? [finalizeAcc(sum, meter)] : plan.aggSpecs.map(() => intValue(count));
@@ -36640,11 +37152,16 @@ export class Engine {
       return yield* this.orderAggregateRowsSteps(plan, [row], env, meter);
     }
     if (fast && plan.hasWindow && plan.rels.length === 1 && plan.rels[0]!.cte !== undefined &&
-        this.explainActualProfile === null && !plan.projections.some(exprCallsHostFunction)) {
+        !plan.projections.some(exprCallsHostFunction)) {
       const data = env.ctes.buffers[plan.rels[0]!.cte]!;
       if (!Array.isArray(data)) {
         const window = yield* ownedWindow(data, plan, meter);
-        if (window) return window;
+        if (window) {
+          this.recordExplainActual(selectActualRelNode(plan.rels[0]!), COSTS.cteScanRow * BigInt(data.length));
+          this.recordExplainMeter("Window", meter.accrued - BigInt(data.length) * orderUnits(plan) * COSTS.orderWork);
+          if (plan.order.length) this.recordExplainMeter("Sort", meter.accrued);
+          return window;
+        }
       }
     }
     if (fast && plan.isAgg && !plan.groupKeys.length && plan.rels[0]?.cte !== undefined) {
@@ -36790,7 +37307,6 @@ export class Engine {
     // for clarity, mirroring the Go/Rust cores' ordering.)
     const lane =
       fast &&
-      this.explainActualProfile === null &&
       this.vectorizedAggEligible(plan) &&
       (!this.boundedBlockingEligible(plan) ||
         this.boundedWholeAggregate(plan) ||
@@ -36810,6 +37326,7 @@ export class Engine {
       plan.orderExprs.every((e) => discardSafe(e))
     ) {
       const mark = meter.mark();
+      const restore = this.markActuals();
       let accepted: Emitter | null = null;
       beginAttemptInits();
       try {
@@ -36826,6 +37343,7 @@ export class Engine {
       if (accepted !== null) return accepted;
       laneCeiling.fallbacks++;
       meter.rewind(mark);
+      restore?.();
     }
     if (fast && this.boundedBlockingEligible(plan))
       return yield* this.execBoundedBlockingSteps(plan, env, meter, params);
@@ -36851,7 +37369,7 @@ export class Engine {
     // above) streams scan→filter→sorter, so the input is never materialized in the executor heap and
     // the sort spills sorted runs to disk under workMem (file-backed databases). DISTINCT/aggregate/
     // join take the eager path below, and an incompatible index bound does not stream through this
-    // sorter. Results + cost are identical to the eager sort (the sort is unmetered —
+    // sorter. Results + cost are identical to the eager sort (
     // cost.md §3; spill.md §6).
     if (
       fast &&
@@ -36909,7 +37427,6 @@ export class Engine {
     if (
       fast &&
       meter.isUnmetered() &&
-      this.explainActualProfile === null &&
       vectorizedProjectEligible(plan)
     ) {
       const em = yield* this.projectColumnarSteps(plan, env, meter, params);
@@ -36921,13 +37438,13 @@ export class Engine {
     if (
       fast &&
       !meter.isUnmetered() &&
-      this.explainActualProfile === null &&
       vectorizedProjectEligible(plan) &&
       !laneCeiling.off &&
       guardPasses(meter) &&
       (plan.filter === null || discardSafe(plan.filter))
     ) {
       const mark = meter.mark();
+      const restore = this.markActuals();
       let accepted: Emitter | null = null;
       let declined = false;
       beginAttemptInits();
@@ -36948,6 +37465,7 @@ export class Engine {
       }
       if (accepted !== null) return accepted;
       meter.rewind(mark);
+      restore?.();
     }
     return null;
   }
@@ -37225,7 +37743,7 @@ export class Engine {
         (lastStep !== undefined && lastStep.hashJoin !== null)
           ? "Hash Join"
           : "Nested Loop";
-      if (selectActualRootNode(plan) !== node) this.recordExplainActualParent(node, meter.accrued);
+      if (selectActualRootNode(plan) !== node) this.recordExplainMeter(node, meter.accrued);
     }
 
     // WHERE over the combined rows. A WHERE arithmetic can throw (22003/22012); each surviving
@@ -37250,7 +37768,7 @@ export class Engine {
     }
     if (filter !== null) {
       if (selectActualRootNode(plan) !== "Filter")
-        this.recordExplainActualParent("Filter", meter.accrued);
+        this.recordExplainMeter("Filter", meter.accrued);
     }
 
     // WINDOW stage (spec/design/window.md §5.2): a blocking operator over the post-WHERE rows,
@@ -37263,7 +37781,7 @@ export class Engine {
     if (plan.hasWindow && !plan.isAgg) {
       yield* applyWindowStageSteps(rows, plan.windowSpecs, plan.windowKeys, env, meter);
       if (selectActualRootNode(plan) !== "Window")
-        this.recordExplainActualParent("Window", meter.accrued);
+        this.recordExplainMeter("Window", meter.accrued);
     }
 
     // ORDER BY: stable sort applying each key left to right — the first non-equal key decides,
@@ -37277,6 +37795,7 @@ export class Engine {
       // post-WHERE (post-window) row and append the value, so its sort slot finalWidth+k reads the
       // appended column and the slot-based sort below is unchanged — the window-key precedent. The
       // evaluation is metered per node (cost.md §3); a no-op for a column/ordinal-only ORDER BY.
+      chargeOrderInput(meter, plan, rows.length);
       yield* materializeOrderExprsSteps(rows, plan.orderExprs, env, meter);
       if (plan.phys.topK !== null) {
         // Rows the top-k selection drops are discarded (memory.md §5.3): release the input, then
@@ -37294,7 +37813,7 @@ export class Engine {
         meter.costFirst(() => sortRows(input, plan.order, meter.query, meter));
       }
       if (selectActualRootNode(plan) !== "Sort")
-        this.recordExplainActualParent("Sort", meter.accrued);
+        this.recordExplainMeter("Sort", meter.accrued);
       if (plan.distinctOn > 0) {
         // DISTINCT ON (grammar.md §11.1): keep the first row of each key run; only the survivors are
         // windowed and projected below.
@@ -37302,7 +37821,7 @@ export class Engine {
           meter.releaseRowMasked(row, memMask),
         );
         if (selectActualRootNode(plan) !== "Distinct")
-          this.recordExplainActualParent("Distinct", meter.accrued);
+          this.recordExplainMeter("Distinct", meter.accrued);
       }
     }
 
@@ -37413,6 +37932,7 @@ export class Engine {
             meter.reserveQuery(entry);
             gi = groups.length;
             index.set(k, gi);
+            meter.charge(COSTS.stateEntry);
             groups.push({ keys, accs: newAccs(), seen: newSeen(), charge: entry });
           }
           const group = groups[gi]!;
@@ -37472,6 +37992,7 @@ export class Engine {
                 meter.reserveQuery(bytes);
                 group.charge += bytes;
               }
+              meter.charge(COSTS.stateEntry);
             }
             // An ordered aggregate buffers the tuple (its retention charged like the hypothetical-set
             // tuples); the fold runs in key order at finalize.
@@ -37578,7 +38099,7 @@ export class Engine {
         groupRows = kept;
       }
       if (selectActualRootNode(plan) !== "Aggregate")
-        this.recordExplainActualParent("Aggregate", meter.accrued);
+        this.recordExplainMeter("Aggregate", meter.accrued);
       // WINDOW stage over the grouped rows (spec/design/window.md §2): runs AFTER GROUP BY/HAVING and
       // BEFORE the query ORDER BY. It appends each window result to the grouped row [group_keys…,
       // agg_results…], so the projection reads window result w at slot groupKeys+aggSpecs+w (the
@@ -37587,22 +38108,23 @@ export class Engine {
       if (plan.hasWindow) {
         yield* applyWindowStageSteps(groupRows, plan.windowSpecs, plan.windowKeys, env, meter);
         if (selectActualRootNode(plan) !== "Window")
-          this.recordExplainActualParent("Window", meter.accrued);
+          this.recordExplainMeter("Window", meter.accrued);
       }
       // ORDER BY over the grouped output (a column/ordinal key is a synthetic group-key slot; an
       // expression key is materialized against the grouped row and appended — grammar.md §10).
       if (plan.order.length > 0) {
+        chargeOrderInput(meter, plan, groupRows.length);
         yield* materializeOrderExprsSteps(groupRows, plan.orderExprs, env, meter);
         meter.costFirst(() => sortRows(groupRows, plan.order, meter.query, meter));
         if (selectActualRootNode(plan) !== "Sort")
-          this.recordExplainActualParent("Sort", meter.accrued);
+          this.recordExplainMeter("Sort", meter.accrued);
         if (plan.distinctOn > 0) {
           // DISTINCT ON over the sorted group rows (grammar.md §11.1).
           groupRows = dedupSortedRuns(groupRows, plan.order.slice(0, plan.distinctOn), (row) =>
             meter.releaseRow(row),
           );
           if (selectActualRootNode(plan) !== "Distinct")
-            this.recordExplainActualParent("Distinct", meter.accrued);
+            this.recordExplainMeter("Distinct", meter.accrued);
         }
       }
       if (plan.distinct) {
@@ -37627,13 +38149,14 @@ export class Engine {
               seenCharge += bytes;
             }
             meter.admitRow(tuple);
-            distinctRows.push(tuple);
+            meter.charge(COSTS.stateEntry);
+          distinctRows.push(tuple);
           }
         }
         meter.releaseQuery(seenCharge);
         meter.releaseRows(groupRows);
         if (selectActualRootNode(plan) !== "Distinct")
-          this.recordExplainActualParent("Distinct", meter.accrued);
+          this.recordExplainMeter("Distinct", meter.accrued);
         // The dedup already projected every grouped row (the §3 asymmetry, charged above), so emission
         // is Identity — window + charge rowProduced, deferred to the drive (streaming.md §4).
         const [start, end] = windowBounds(distinctRows.length);
@@ -37664,17 +38187,19 @@ export class Engine {
             seenCharge += bytes;
           }
           meter.admitRow(tuple);
+          meter.charge(COSTS.stateEntry);
           distinctRows.push(tuple);
         }
       }
       meter.releaseQuery(seenCharge);
       meter.releaseRowsMasked(rows, memMask);
       if (selectActualRootNode(plan) !== "Distinct")
-        this.recordExplainActualParent("Distinct", meter.accrued);
+        this.recordExplainMeter("Distinct", meter.accrued);
       if (distinctOrder !== null) {
+        chargeOrderInput(meter, plan, distinctRows.length);
         meter.costFirst(() => sortRows(distinctRows, distinctOrder, meter.query, meter));
         if (selectActualRootNode(plan) !== "Sort")
-          this.recordExplainActualParent("Sort", meter.accrued);
+          this.recordExplainMeter("Sort", meter.accrued);
       }
       // LIMIT / OFFSET applies to the DISTINCT rows; only the emitted rows charge rowProduced
       // (spec/design/cost.md §3). The rows were already projected for their dedup key (the §3
@@ -39882,7 +40407,7 @@ function statisticsLiteralRows(
 ): bigint | null {
   const param = literal.kind === "param";
   if (param) {
-    const blind = statisticsValueBlindRows(current, op, rel, column);
+    const blind = statisticsParamRows(current, op, literal.index, rel, column, engine);
     if (blind !== null) return blind;
   }
   const probe = statisticsLiteralProbe(literal, rel, column, engine);
@@ -39890,6 +40415,26 @@ function statisticsLiteralRows(
   if (!param || (op !== "eq" && op !== "ne") || current.ndv === null) return null;
   const equality = statisticsScale(current.nonnullRows, 1n, current.ndv < 1n ? 1n : current.ndv);
   return op === "ne" ? current.nonnullRows - equality : equality;
+}
+
+// Both logical selectivity and access pricing see the same frequency.
+function statisticsParamRows(
+  current: CurrentColumnStatistics,
+  op: BinaryOp,
+  index: number,
+  rel: ScopeRel,
+  column: number,
+  engine: Engine,
+): bigint | null {
+  const blind = statisticsValueBlindRows(current, op, rel, column);
+  if (blind !== null) return blind;
+  const col = rel.table.columns[column]!;
+  if ((op !== "eq" && op !== "ne") || col.type.kind !== "scalar" || col.collation !== null)
+    return null;
+  const v = frequencyParam(index, col.type.scalar, () => current.mcv.map((e) => [e.key, e.rows]));
+  if (v === null) return null;
+  const probe = statisticsValueProbe(v, rel, column, engine);
+  return probe === null ? null : statisticsComparisonRows(current, op, probe);
 }
 
 // statisticsValueBlindRows is an equality (or <>) estimate no non-NULL value can change
@@ -40048,7 +40593,7 @@ function statisticsBoundSourceSelectivity(
   if (current === null) return null;
   if (estimatorIsNull(source)) return { kind: "zero" };
   if (source.kind === "param") {
-    const blind = statisticsValueBlindRows(current, op, rel, column);
+    const blind = statisticsParamRows(current, op, source.index, rel, column, engine);
     if (blind !== null) return statisticsSelectivity(blind, current.rows);
   }
   const probe = statisticsLiteralProbe(source, rel, column, engine);
@@ -40139,7 +40684,7 @@ function statisticsGinEstimate(
   const fact = engine.estimatorColumnStatistics(rel.db, rel.table.name, column);
   if (fact === undefined || fact.terms === null) return null;
   const termFacts = fact.terms;
-  const value = statisticsGinOperandValue(operand);
+  const value = statisticsGinOperandValue(operand, rel.table.columns[column]!.type, strategy, termFacts.entries);
   if (value === null) return null;
   const current = currentColumnStatistics(engine, rel, column);
   if (current === null) return null;
@@ -40240,10 +40785,30 @@ function statisticsGinTotalEntries(rel: ScopeRel, column: number, engine: Engine
   return statisticsScale(current.rows, fact.terms.occurrences, fact.analyzedRows);
 }
 
+// A cast can expose a binding only when its value fits without conversion.
+function ginParameterCast(expr: RExpr): expr is Extract<RExpr, { kind: "cast" }> & {
+  operand: Extract<RExpr, { kind: "param" }>;
+} {
+  return expr.kind === "cast" && expr.operand.kind === "param" &&
+    expr.typmod === null && expr.varcharLen === null && expr.temporal === null &&
+    expr.kreg === undefined && expr.to === undefined;
+}
+
 // statisticsGinOperandValue is a GIN query operand's plan-time value (statistics.md §6.1): a literal,
 // a folded array literal, or a one-dimensional ARRAY[...] of literals.
-function statisticsGinOperandValue(operand: RExpr): Value | null {
+function statisticsGinOperandValue(
+  operand: RExpr,
+  col: Type,
+  strategy: GinStrategy,
+  entries: [Uint8Array, bigint][],
+): Value | null {
   const constant = (expr: RExpr): Value | null => {
+    // Read through the planning frame even in the probe. Never execute a cast
+    // for a term estimate, only use a binding that already fits the target.
+    if (ginParameterCast(expr)) {
+      const v = paramValue(expr.operand.index);
+      return v !== null && ginValueFits({ kind: "scalar", scalar: expr.target }, v) ? v : null;
+    }
     const e = estimatorValue(expr);
     if (e === null) return null;
     if (e.kind === "constRange" || e.kind === "constArray") return e.value;
@@ -40254,6 +40819,20 @@ function statisticsGinOperandValue(operand: RExpr): Value | null {
     }
   };
   if (operand.kind === "array" && !operand.nested) {
+    // With a single term, both row and posting estimates use only its frequency.
+    if (
+      operand.elements.length === 1 &&
+      (strategy === "contains" || strategy === "overlaps") &&
+      col.kind === "array" &&
+      col.elem.kind === "scalar"
+    ) {
+      let elem = operand.elements[0]!;
+      if (ginParameterCast(elem) && elem.target === col.elem.scalar) elem = elem.operand;
+      if (elem.kind === "param") {
+        const value = frequencyParam(elem.index, col.elem.scalar, () => entries);
+        if (value !== null) return arrayValue([value]);
+      }
+    }
     const values: Value[] = [];
     for (const elem of operand.elements) {
       const v = constant(elem);
@@ -53454,6 +54033,25 @@ export function queryPlanColumnDecls(plan: QueryPlan): OutputDecl[] {
   return plan.columnDecls;
 }
 
+/** One operator in preorder. Estimated cost is cumulative. */
+export type PlanNode = Readonly<{
+  depth: number;
+  node: string;
+  detail: string;
+  estimatedRows: bigint;
+  actualCost: bigint;
+  estimatedCost: bigint;
+}>;
+const planFrames = new WeakMap<readonly PlanNode[], number[]>();
+export type DeferredPlan = { plan?: readonly PlanNode[] };
+export type BuiltRows = {
+  columnNames: string[];
+  columnTypes: string[];
+  cursor: Cursor;
+  plan?: readonly PlanNode[] | DeferredPlan;
+  finishPlan?: (count: bigint) => readonly PlanNode[];
+};
+
 // ScanCache is a prepared statement's memoized scan plan (spec/design/api.md §2.4): the resolved
 // SelectPlan (shared by reference, so a cache hit rebuilds the cursor around the SAME plan object and
 // re-plans nothing) plus the finalized $N param types, stamped with the database identity (core) and
@@ -53463,6 +54061,7 @@ export function queryPlanColumnDecls(plan: QueryPlan): OutputDecl[] {
 // engine's shared core when it has one, else the bare Engine itself
 // (object identity is GC-safe in JS) — so the low-level tooling path caches too, without aliasing.
 export type ScanCache = {
+  captured?: readonly PlanNode[];
   core: AttachmentCore | Engine;
   inputs: EstimatorInputSignature[];
   sp: SelectPlan;
@@ -53470,13 +54069,13 @@ export type ScanCache = {
   plabels: string[];
   resultTypes: string[];
   // sensitive: the probe plan read a parameter's value (estimator.md §6.1), so sp is not reused —
-  // each execution takes its custom plan, from memo when this exact binding was planned before.
+  // each execution takes its custom plan, from memo on an exact or proven equivalent binding.
   sensitive: boolean;
   // nullRead: the probe plan assumed a parameter non-NULL; a binding with a NULL takes its custom
   // plan.
   nullRead: boolean;
-  // memo: custom plans by exact binding (planMemoKey), oldest first, at most PLAN_MEMO_CAPACITY.
-  memo: { key: string; sp: SelectPlan }[];
+  // memo: custom plans with optional frequency proofs, oldest first, at most PLAN_MEMO_CAPACITY.
+  memo: { key: string; sp: SelectPlan; reuse?: PlanReuse | null }[];
 };
 export type EstimatorInputSignature = {
   database: object;
@@ -55515,7 +56114,7 @@ export function* evalDirectArgsSteps(
 
 // sortAggOrderRows stable-sorts an ordered aggregate's buffered [key…, value] tuples by its ORDER BY
 // (each key's direction + NULL placement; ties keep input order) and returns the values in that order
-// (aggregates.md §22). The sort is unmetered, like the query ORDER BY sort.
+// (aggregates.md §22). Internal comparisons have no separate charge.
 export function sortAggOrderRows(rows: Value[][], order: AggOrder): Value[] {
   const sorted = [...rows].sort((a, b) => {
     for (let k = 0; k < order.sorts.length; k++) {

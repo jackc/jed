@@ -3,6 +3,7 @@ package jed
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Parameter-sensitive ("custom") planning (spec/design/estimator.md §6.1).
@@ -26,6 +27,9 @@ import (
 // a frame shared through a cached plan is never written after it is bound.
 
 type planFrame struct {
+	// Only a prepared custom-plan miss records a proof. Any unclassified
+	// read of the binding rules out sharing this plan across values.
+	reuse  *planReuse
 	custom bool
 	ended  bool
 	values []Value
@@ -52,6 +56,7 @@ func (f *planFrame) value(i int) *rExpr {
 	if i >= len(f.values) {
 		return nil
 	}
+	f.reuse = nil
 	c := valueToRExpr(f.values[i])
 	if !estimatorLiteral(c) {
 		return nil
@@ -74,6 +79,7 @@ func (f *planFrame) boundValue(i int) (Value, bool) {
 	if i >= len(f.values) {
 		return Value{}, false
 	}
+	f.reuse = nil
 	return f.values[i], true
 }
 
@@ -219,6 +225,64 @@ func (db *engine) withPlanValues(bound []Value, f func() error) error {
 	return f()
 }
 
+// A single integer parameter can be reused across bindings if every read
+// during planning observes the same frequency class (estimator.md §6.1).
+// The keys are bounded by one MCV or GIN term list. A miss is its own class.
+type (
+	planFrequency struct{ key, rows int64 }
+	planReuse     struct {
+		typ     scalarType
+		entries []planFrequency
+		rows    int64
+	}
+)
+
+func (r *planReuse) frequency(n int64) int64 {
+	for _, e := range r.entries {
+		if e.key == n {
+			return e.rows
+		}
+	}
+	return -1
+}
+
+func (r *planReuse) matches(bound []Value) bool {
+	return r != nil && len(bound) == 1 && bound[0].kind == ValInt &&
+		r.typ.InRange(bound[0].num) && r.frequency(bound[0].num) == r.rows
+}
+
+// frequencyParam is the only non-NULL value read allowed to retain a proof.
+// Fall back to the ordinary read for an unsupported operand or key.
+func frequencyParam(p *rExpr, typ scalarType, count int, entry func(int) ([]byte, int64)) (Value, bool) {
+	if p.kind != reParam || p.index != 0 || !typ.IsInteger() {
+		return Value{}, false
+	}
+	f := p.plan
+	if f == nil || f.ended || !f.custom || f.reuse == nil || len(f.values) != 1 {
+		return Value{}, false
+	}
+	v := f.values[0]
+	if v.kind != ValInt || !typ.InRange(v.num) {
+		return Value{}, false
+	}
+	entries := make([]planFrequency, count)
+	for i := range entries {
+		key, rows := entry(i)
+		if len(key) != typ.WidthBytes() {
+			return Value{}, false
+		}
+		entries[i] = planFrequency{decodeInt(typ, key), rows}
+	}
+	r := f.reuse
+	if r.entries == nil {
+		r.typ, r.entries = typ, entries
+		r.rows = r.frequency(v.num)
+	} else if typ != r.typ || !slices.Equal(entries, r.entries) {
+		f.reuse = nil
+	}
+	return v, true
+}
+
 // planMemoCapacity bounds how many custom plans a parameter-sensitive prepared statement remembers
 // (estimator.md §6.1: any bounded policy; the memo is invisible).
 const planMemoCapacity = 8
@@ -325,6 +389,7 @@ func (db *engine) resolveRowCount(c *rowCount, isLimit bool, ptypes *paramTypes)
 	if idx0 >= len(f.values) {
 		return nil, nil
 	}
+	f.reuse = nil
 	v := f.values[idx0]
 	switch v.kind {
 	case ValNull:

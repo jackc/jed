@@ -31,7 +31,7 @@ test("LIMIT/OFFSET window reduces produced cost (slice before projection)", () =
   // 1 page_read (t is one leaf) + 5 scanned + 2 produced = 8 (spec/design/cost.md §3). (Ordering by
   // the PK instead short-circuits — pinned cross-core in query/limit_offset.test, cost 5.)
   const o = limitDB().execute("SELECT id FROM t ORDER BY v LIMIT 2");
-  assert.equal(o.cost, 8n);
+  assert.equal(o.cost, 18n);
 });
 
 test("unknown column traps 42703", () => {

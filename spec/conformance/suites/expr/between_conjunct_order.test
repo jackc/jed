@@ -37,7 +37,7 @@ INSERT INTO f SELECT i, i % 50, i % 13, CASE WHEN i % 7 = 0 THEN 'q' ELSE 'p' EN
 
 # A positive BETWEEN under an index bound: the residual `b = 3` sorts with the bound's two
 # comparisons.
-# cost: 2407
+# cost: 2447
 query I nosort
 SELECT id FROM o WHERE a BETWEEN 5 AND 9 AND b = 3 ORDER BY id
 ----
@@ -49,7 +49,7 @@ SELECT id FROM o WHERE a BETWEEN 5 AND 9 AND b = 3 ORDER BY id
 
 # The other written order: `b = 3`, `a >= 5` and `a <= 9` weigh the same, and the stable sort keeps
 # equal conjuncts in written order, so this chain differs from the one above.
-# cost: 2242
+# cost: 2282
 query I nosort
 SELECT id FROM o WHERE b = 3 AND a BETWEEN 5 AND 9 ORDER BY id
 ----
@@ -140,7 +140,7 @@ SELECT count(*) FROM f JOIN o ON f.id = o.id WHERE o.a + 1 > 10 AND f.b BETWEEN 
 
 # An aggregate BETWEEN subject in HAVING: the desugar `count(*) >= 2 AND count(*) <= 20` names
 # count(*) twice, and each is accumulated and charged, exactly as the written-out form below.
-# cost: 2705
+# cost: 3337
 query II nosort
 SELECT a, count(*) FROM f GROUP BY a HAVING a * 2 > 90 AND count(*) BETWEEN 2 AND 20 ORDER BY a
 ----
@@ -154,7 +154,7 @@ SELECT a, count(*) FROM f GROUP BY a HAVING a * 2 > 90 AND count(*) BETWEEN 2 AN
 12
 
 # The written-out form costs the same.
-# cost: 2705
+# cost: 3337
 query II nosort
 SELECT a, count(*) FROM f GROUP BY a HAVING a * 2 > 90 AND count(*) >= 2 AND count(*) <= 20 ORDER BY a
 ----
@@ -168,7 +168,7 @@ SELECT a, count(*) FROM f GROUP BY a HAVING a * 2 > 90 AND count(*) >= 2 AND cou
 12
 
 # Another aggregate subject, without a key filter.
-# cost: 2543
+# cost: 3207
 query II nosort
 SELECT a, sum(b) FROM f GROUP BY a HAVING sum(b) BETWEEN 70 AND 71 ORDER BY a
 ----
@@ -190,7 +190,7 @@ SELECT a, sum(b) FROM f GROUP BY a HAVING sum(b) BETWEEN 70 AND 71 ORDER BY a
 70
 
 # An aggregate BETWEEN in the select list.
-# cost: 1830
+# cost: 2018
 query IB nosort
 SELECT b, count(*) BETWEEN 2 AND 46 FROM f GROUP BY b HAVING b < 4 ORDER BY b
 ----
@@ -204,11 +204,11 @@ false
 true
 
 # A searched UPDATE's WHERE sorts the same way.
-# cost: 5473
+# cost: 5825
 statement ok
 UPDATE o SET pad = 'q' WHERE id * 2 > 900 AND b BETWEEN 2 AND 3
 
 # And a DELETE's.
-# cost: 3094
+# cost: 3174
 statement ok
 DELETE FROM f WHERE id * 3 > 1700 AND b BETWEEN 2 AND 3

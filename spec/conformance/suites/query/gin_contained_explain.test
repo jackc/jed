@@ -108,7 +108,7 @@ EXPLAIN SELECT id FROM t WHERE tags <@ ARRAY[1,2]
 Filter
 conjuncts=1
 11
-408
+694
 1
 Scan t
 GIN bound: using t_tags_gin; touched=2
@@ -139,7 +139,7 @@ EXPLAIN SELECT id FROM t WHERE tags <@ ARRAY[1,2]
 Filter
 conjuncts=1
 11
-408
+628
 1
 Scan t
 GIN bound: using t_tags_gin; touched=2
@@ -167,7 +167,7 @@ EXPLAIN SELECT id FROM t WHERE '{1,2}' <@ tags
 Filter
 conjuncts=1
 3
-201
+261
 1
 Scan t
 GIN bound: using t_tags_gin; touched=2

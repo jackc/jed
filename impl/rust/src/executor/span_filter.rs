@@ -157,6 +157,7 @@ enum AtomKind {
         op: ArrayOpKind,
         elem: ElemCodec,
         k: Vec<Vec<u8>>,
+        k_count: i64,
         k_has_null: bool,
         base: i64,
         spans: std::cell::RefCell<Vec<(usize, usize)>>,
@@ -305,6 +306,7 @@ impl SpanAtom<'_> {
                 op,
                 elem,
                 k,
+                k_count,
                 k_has_null,
                 base,
                 spans,
@@ -326,7 +328,18 @@ impl SpanAtom<'_> {
                     return Ok(None);
                 };
                 m.guard()?;
-                m.charge(*base);
+                // NULLs have no span, but still contribute to the validated dimensions.
+                let n = if col_has_null {
+                    body[2..]
+                        .chunks_exact(8)
+                        .take(body[0] as usize)
+                        .map(|d| u32::from_be_bytes(d[..4].try_into().unwrap()) as i64)
+                        .product()
+                } else {
+                    spans.len() as i64
+                };
+                m.charge(*base + super::array_traversal(n, *k_count));
+                m.guard()?;
                 let elem_at = |s: &(usize, usize)| &body[s.0..s.1];
                 let in_col = |kb: &[u8]| spans.iter().any(|s| elem_at(s) == kb);
                 let in_k = |s: &(usize, usize)| k.iter().any(|kb| kb.as_slice() == elem_at(s));
@@ -615,6 +628,7 @@ fn compile_atom<'a>(
                 kind: AtomKind::ArrayOp {
                     op,
                     elem,
+                    k_count: arr.elements.len() as i64,
                     k: bodies,
                     k_has_null,
                     base: COSTS.operator_eval + charge,

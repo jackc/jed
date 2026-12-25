@@ -175,7 +175,7 @@ SELECT o.id, (SELECT d.n FROM (SELECT t.id, t.n + o.x AS n FROM t) d WHERE d.id 
 
 # --- cost contract (spec/design/cost.md §3) ---
 
-# cost: 25
+# cost: 49
 query I nosort
 SELECT (SELECT z FROM (SELECT o.x AS z) d) FROM o ORDER BY 1
 ----

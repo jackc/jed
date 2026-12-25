@@ -32,7 +32,7 @@ a
 b
 
 # A trailing ORDER BY names a column, an ordinal, or an expression over the columns.
-# cost: 6
+# cost: 30
 query IT nosort
 VALUES (1, 'a'), (2, 'b'), (3, 'c') ORDER BY column1 DESC
 ----
@@ -43,8 +43,7 @@ b
 1
 a
 
-# Per-row keys add 3 (cost.md §3 "sort_key / hash_key"): 5 before them.
-# cost: 8
+# cost: 14
 query IT nosort
 VALUES (1, 'a'), (2, 'b'), (3, 'c') ORDER BY 2 DESC LIMIT 2 OFFSET 1
 ----
@@ -230,7 +229,7 @@ SELECT 1 UNION VALUES (DEFAULT)
 
 # --- in WITH, derived tables, subqueries, and views ---------------------------------------------
 
-# cost: 6
+# cost: 22
 query I nosort
 WITH v AS (VALUES (1), (2)) SELECT * FROM v ORDER BY 1
 ----
@@ -393,7 +392,7 @@ DELETE FROM u
 
 # A set operator or a trailing ORDER BY / LIMIT makes the source a query whose operand is a VALUES
 # list.
-# cost: 3
+# cost: 35
 statement ok
 INSERT INTO u VALUES (1, 'a') UNION ALL SELECT 2, 'b'
 

@@ -164,7 +164,7 @@ SELECT id FROM t WHERE h = 36900
 ----
 1
 
-# cost: 27
+# cost: 59
 query I nosort
 SELECT id FROM t WHERE h IS NOT NULL ORDER BY h DESC, id
 ----

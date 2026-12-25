@@ -36,7 +36,7 @@ INSERT INTO n VALUES (2), (5)
 
 # A conjunct over a grouping column moves below the grouping into the body's WHERE, where it bounds
 # g's primary-key prefix: only the a = 2 rows are read and aggregated.
-# cost: 12
+# cost: 24
 query II nosort
 SELECT d.a, d.s FROM (SELECT a, sum(c) AS s FROM g GROUP BY a) d WHERE d.a = 2
 ----
@@ -44,7 +44,7 @@ SELECT d.a, d.s FROM (SELECT a, sum(c) AS s FROM g GROUP BY a) d WHERE d.a = 2
 15
 
 # The body's HAVING stays in the body and judges only the groups the moved conjunct kept.
-# cost: 45
+# cost: 85
 query II nosort
 SELECT d.k, d.s FROM (SELECT k, sum(v) AS s FROM t GROUP BY k HAVING sum(v) > 150) d WHERE d.k >= 2 ORDER BY d.k
 ----
@@ -55,7 +55,7 @@ SELECT d.k, d.s FROM (SELECT k, sum(v) AS s FROM t GROUP BY k HAVING sum(v) > 15
 
 # An aggregate output column is not a grouping column, so `d.n > 3` stays in the outer WHERE while
 # `d.k IS NOT NULL` moves.
-# cost: 44
+# cost: 96
 query II nosort
 SELECT d.k, d.n FROM (SELECT k, count(*) AS n FROM t GROUP BY k) d WHERE d.n > 3 AND d.k IS NOT NULL ORDER BY d.k
 ----
@@ -65,7 +65,7 @@ SELECT d.k, d.n FROM (SELECT k, count(*) AS n FROM t GROUP BY k) d WHERE d.n > 3
 4
 
 # The NULL group: grouping keeps NULLs together, and `IS NULL` judges every member alike.
-# cost: 28
+# cost: 40
 query II nosort
 SELECT d.k, d.n FROM (SELECT k, count(*) AS n FROM t GROUP BY k) d WHERE d.k IS NULL
 ----
@@ -73,7 +73,7 @@ NULL
 1
 
 # An expression grouping key is not a bare column of the body, so the conjunct stays outside.
-# cost: 46
+# cost: 94
 query II nosort
 SELECT d.kk, d.n FROM (SELECT k + 0 AS kk, count(*) AS n FROM t GROUP BY k + 0) d WHERE d.kk = 1
 ----
@@ -81,7 +81,7 @@ SELECT d.kk, d.n FROM (SELECT k + 0 AS kk, count(*) AS n FROM t GROUP BY k + 0) 
 4
 
 # Neither is an expression over a grouping column.
-# cost: 38
+# cost: 86
 query II nosort
 SELECT d.kk, d.n FROM (SELECT k * 10 AS kk, count(*) AS n FROM t GROUP BY k) d WHERE d.kk = 10
 ----
@@ -90,7 +90,7 @@ SELECT d.kk, d.n FROM (SELECT k * 10 AS kk, count(*) AS n FROM t GROUP BY k) d W
 
 # Several grouping sets block it: the rolled-up total row has k NULL, and filtering the input
 # would change it.
-# cost: 49
+# cost: 113
 query II nosort
 SELECT d.k, d.n FROM (SELECT k, count(*) AS n FROM t GROUP BY ROLLUP (k)) d WHERE d.k IS NULL ORDER BY d.n
 ----
@@ -100,7 +100,7 @@ NULL
 12
 
 # A column grouped through its table's primary key (functional dependency) is a grouping column too.
-# cost: 37
+# cost: 117
 query III nosort
 SELECT d.id, d.v, d.n FROM (SELECT id, v, count(*) AS n FROM t GROUP BY id) d WHERE d.v > 80 ORDER BY d.id
 ----
@@ -118,7 +118,7 @@ SELECT d.id, d.v, d.n FROM (SELECT id, v, count(*) AS n FROM t GROUP BY id) d WH
 1
 
 # A grouped body that joins: the moved conjunct is pushed again inside it, onto u.
-# cost: 37
+# cost: 49
 query III nosort
 SELECT d.k, d.w, d.n FROM (SELECT t.k, u.w, count(*) AS n FROM t JOIN u ON t.k = u.id GROUP BY t.k, u.w) d WHERE d.w > 10
 ----
@@ -127,7 +127,7 @@ SELECT d.k, d.w, d.n FROM (SELECT t.k, u.w, count(*) AS n FROM t JOIN u ON t.k =
 3
 
 # A grouped body in a join takes the body form too.
-# cost: 43
+# cost: 87
 query III nosort
 SELECT d.k, d.n, u.w FROM (SELECT k, count(*) AS n FROM t GROUP BY k) d JOIN u ON d.k = u.id WHERE d.k < 3 ORDER BY d.k
 ----
@@ -140,7 +140,7 @@ NULL
 
 # Moving the conjunct skips the k = 3 group, whose aggregate argument divides by zero (v = 30);
 # PostgreSQL pushes the qual the same way.
-# cost: 39
+# cost: 51
 query II nosort
 SELECT d.k, d.q FROM (SELECT k, sum(60 / (v - 30)) AS q FROM t GROUP BY k) d WHERE d.k = 1
 ----
@@ -148,7 +148,7 @@ SELECT d.k, d.q FROM (SELECT k, sum(60 / (v - 30)) AS q FROM t GROUP BY k) d WHE
 4
 
 # DISTINCT and ORDER BY in a grouped body do not block the move.
-# cost: 36
+# cost: 116
 query I nosort
 SELECT d.k FROM (SELECT DISTINCT k, count(*) AS n FROM t GROUP BY k ORDER BY k) d WHERE d.k <> 2 ORDER BY d.k
 ----
@@ -156,7 +156,7 @@ SELECT d.k FROM (SELECT DISTINCT k, count(*) AS n FROM t GROUP BY k ORDER BY k) 
 3
 
 # The body's own WHERE is kept and the moved conjunct appended to it.
-# cost: 55
+# cost: 95
 query II nosort
 SELECT d.k, d.n FROM (SELECT k, count(*) AS n FROM t WHERE v > 20 GROUP BY k) d WHERE d.k <= 2 ORDER BY d.k
 ----
@@ -174,7 +174,7 @@ SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM u) s WHERE s.id = 2
 2
 
 # UNION deduplicates whole rows, and equal rows judge a pushdown-safe conjunct alike.
-# cost: 48
+# cost: 80
 query I nosort
 SELECT s.k FROM (SELECT k FROM t UNION SELECT w FROM u) s WHERE s.k < 20 ORDER BY s.k
 ----
@@ -191,14 +191,14 @@ SELECT s.k FROM (SELECT k FROM t UNION SELECT w FROM u) s WHERE s.k IS NULL
 NULL
 
 # INTERSECT: filtering both arms keeps exactly the matching classes the filter admits.
-# cost: 41
+# cost: 57
 query I nosort
 SELECT s.k FROM (SELECT k FROM t INTERSECT SELECT id FROM u) s WHERE s.k > 1 ORDER BY s.k
 ----
 2
 3
 
-# cost: 43
+# cost: 59
 query I nosort
 SELECT s.k FROM (SELECT k FROM t INTERSECT ALL SELECT id FROM u) s WHERE s.k <> 1 ORDER BY s.k
 ----
@@ -206,7 +206,7 @@ SELECT s.k FROM (SELECT k FROM t INTERSECT ALL SELECT id FROM u) s WHERE s.k <> 
 3
 
 # EXCEPT ALL: the right arm loses only rows no admitted left row could match, so the counts agree.
-# cost: 44
+# cost: 84
 query I nosort
 SELECT s.k FROM (SELECT k FROM t EXCEPT ALL SELECT id FROM u) s WHERE s.k >= 2 ORDER BY s.k
 ----
@@ -223,7 +223,7 @@ SELECT s.k FROM (SELECT k FROM t EXCEPT SELECT w FROM u) s WHERE s.k IS NULL
 ----
 
 # Conjuncts over two output columns both move into each arm.
-# cost: 36
+# cost: 76
 query II nosort
 SELECT s.a, s.b FROM (SELECT id AS a, k AS b FROM t UNION ALL SELECT id, w FROM u) s WHERE s.a < 4 AND s.b IS NOT NULL ORDER BY s.a, s.b
 ----
@@ -239,7 +239,7 @@ SELECT s.a, s.b FROM (SELECT id AS a, k AS b FROM t UNION ALL SELECT id, w FROM 
 30
 
 # Nested set operations: the conjunct reaches every SELECT of the tree.
-# cost: 51
+# cost: 83
 query I nosort
 SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM u INTERSECT SELECT k FROM t) s WHERE s.id <= 2 ORDER BY s.id
 ----
@@ -265,7 +265,7 @@ SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM u ORDER BY id LIMIT 
 2
 
 # A set-operation ORDER BY without LIMIT does not.
-# cost: 10
+# cost: 26
 query I nosort
 SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM u ORDER BY id) s WHERE s.id >= 11 ORDER BY s.id
 ----
@@ -273,7 +273,7 @@ SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM u ORDER BY id) s WHE
 12
 
 # A grouped arm takes the conjunct below its grouping.
-# cost: 35
+# cost: 63
 query II nosort
 SELECT s.k, s.n FROM (SELECT k, count(*) AS n FROM t GROUP BY k UNION ALL SELECT id, w FROM u) s WHERE s.k = 3 ORDER BY s.n
 ----

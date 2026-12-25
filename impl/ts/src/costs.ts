@@ -55,6 +55,10 @@ export interface CostSchedule {
   sortKey: bigint;
   hashKey: bigint;
   indexFetch: bigint;
+  rowWrite: bigint;
+  valueBlock: bigint;
+  orderWork: bigint;
+  stateEntry: bigint;
 }
 
 // The canonical cost schedule — weights accrued per unit during query execution.
@@ -71,7 +75,7 @@ export const COSTS: CostSchedule = {
   hashBuild: 1n,
   hashProbe: 1n,
   aggregateAccumulate: 1n,
-  cteScanRow: 1n,
+  cteScanRow: 3n,
   generatedRow: 1n,
   sequenceAdvance: 1n,
   ginEntry: 1n,
@@ -90,4 +94,8 @@ export const COSTS: CostSchedule = {
   sortKey: 1n,
   hashKey: 1n,
   indexFetch: 32n,
+  rowWrite: 16n,
+  valueBlock: 1n,
+  orderWork: 1n,
+  stateEntry: 12n,
 };

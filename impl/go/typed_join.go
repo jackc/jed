@@ -34,7 +34,7 @@ func (s *rowSpool) admitTyped(size int64) (bool, error) {
 }
 
 func (db *engine) typedJoinEligible(p *selectPlan, m *costMeter) bool {
-	return len(p.rels) == 2 && p.phys.hashJoin != nil && !p.phys.joinPkOrdered && db.explainActual == nil &&
+	return len(p.rels) == 2 && p.phys.hashJoin != nil && !p.phys.joinPkOrdered &&
 		!db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)
 }
 
@@ -76,7 +76,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 		return nil
 	}
 	single := (directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, env, m)) &&
-		db.explainActual == nil && !db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)
+		!db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)
 	if !single && !db.typedJoinEligible(p, m) {
 		return nil
 	}

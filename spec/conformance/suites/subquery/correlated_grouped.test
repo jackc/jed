@@ -20,7 +20,7 @@ statement ok
 INSERT INTO b VALUES (1, 1), (2, 1), (3, NULL), (5, 5), (6, 40)
 
 # HAVING: the EXISTS runs per group over the group's x.
-# cost: 62
+# cost: 118
 query II nosort
 SELECT x, count(*) FROM a GROUP BY x HAVING EXISTS (SELECT 1 FROM b WHERE b.x = a.x) ORDER BY 1
 ----
@@ -28,7 +28,7 @@ SELECT x, count(*) FROM a GROUP BY x HAVING EXISTS (SELECT 1 FROM b WHERE b.x = 
 1
 
 # The select list, beside and without an aggregate.
-# cost: 69
+# cost: 149
 query III nosort
 SELECT x, max(y), (SELECT count(*) FROM b WHERE b.x = a.x) FROM a GROUP BY x ORDER BY 1
 ----
@@ -45,7 +45,7 @@ NULL
 30
 0
 
-# cost: 64
+# cost: 144
 query II nosort
 SELECT x, (SELECT count(*) FROM b WHERE b.x = a.x) FROM a GROUP BY x ORDER BY 1
 ----
@@ -58,7 +58,7 @@ SELECT x, (SELECT count(*) FROM b WHERE b.x = a.x) FROM a GROUP BY x ORDER BY 1
 NULL
 0
 
-# cost: 64
+# cost: 192
 query II nosort
 SELECT DISTINCT x, (SELECT count(*) FROM b WHERE b.x = a.x) FROM a GROUP BY x ORDER BY 1
 ----
@@ -72,7 +72,7 @@ NULL
 0
 
 # ORDER BY, as a key expression and through an alias.
-# cost: 64
+# cost: 144
 query I nosort
 SELECT x FROM a GROUP BY x ORDER BY (SELECT count(*) FROM b WHERE b.x = a.x) DESC, x
 ----
@@ -81,7 +81,7 @@ SELECT x FROM a GROUP BY x ORDER BY (SELECT count(*) FROM b WHERE b.x = a.x) DES
 4
 NULL
 
-# cost: 118
+# cost: 198
 query II nosort
 SELECT x, (SELECT count(*) FROM b WHERE b.x = a.x) AS n FROM a GROUP BY x ORDER BY n DESC, x
 ----
@@ -95,7 +95,7 @@ NULL
 0
 
 # Window keys over the grouped rows.
-# cost: 73
+# cost: 153
 query III nosort
 SELECT x, max(y), rank() OVER (ORDER BY (SELECT count(*) FROM b WHERE b.x = a.x)) FROM a GROUP BY x ORDER BY 1
 ----
@@ -112,7 +112,7 @@ NULL
 30
 1
 
-# cost: 82
+# cost: 162
 query III nosort
 SELECT x, max(y), sum(max(y)) OVER (PARTITION BY (SELECT count(*) FROM b WHERE b.x = a.x)) FROM a GROUP BY x ORDER BY 1
 ----
@@ -130,7 +130,7 @@ NULL
 100
 
 # Grouping sets: a column grouped away in a row's set is NULL inside the subquery too.
-# cost: 98
+# cost: 186
 query III nosort
 SELECT x, count(*), (SELECT count(*) FROM b WHERE b.x = a.x) FROM a GROUP BY ROLLUP(x) ORDER BY 1, 2
 ----
@@ -150,7 +150,7 @@ NULL
 5
 0
 
-# cost: 157
+# cost: 337
 query IIII nosort
 SELECT x, y, (SELECT count(*) FROM b WHERE b.x = a.x), (SELECT count(*) FROM b WHERE b.id = a.y) FROM a GROUP BY GROUPING SETS ((x), (y)) ORDER BY 1, 2
 ----
@@ -192,7 +192,7 @@ NULL
 0
 
 # Grouping by the primary key: every column is reachable.
-# cost: 42
+# cost: 142
 query III nosort
 SELECT id, x, (SELECT count(*) FROM b WHERE b.id = a.id AND b.x = a.y) FROM a GROUP BY id ORDER BY 1
 ----
@@ -213,7 +213,7 @@ NULL
 0
 
 # Two levels down, and the grouped column projected back by a FROM-less subquery.
-# cost: 94
+# cost: 174
 query II nosort
 SELECT x, (SELECT count(*) FROM b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM b b2 WHERE b2.id = a.x)) FROM a GROUP BY x ORDER BY 1
 ----
@@ -226,7 +226,7 @@ SELECT x, (SELECT count(*) FROM b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM b b2
 NULL
 0
 
-# cost: 18
+# cost: 98
 query II nosort
 SELECT x, (SELECT x) FROM a GROUP BY x ORDER BY 1
 ----
@@ -240,7 +240,7 @@ NULL
 NULL
 
 # The subquery groups by the enclosing group's column: one group of every b row.
-# cost: 62
+# cost: 190
 query II nosort
 SELECT x, (SELECT count(*) FROM b GROUP BY a.x) FROM a GROUP BY x ORDER BY 1
 ----
@@ -254,7 +254,7 @@ NULL
 5
 
 # A membership subquery correlated to the group.
-# cost: 50
+# cost: 130
 query IB nosort
 SELECT x, x IN (SELECT b.x FROM b WHERE b.id > a.x) FROM a GROUP BY x ORDER BY 1
 ----
@@ -268,7 +268,7 @@ NULL
 false
 
 # An aggregate's argument and the WHERE clause see the INPUT row, so any column is in reach there.
-# cost: 81
+# cost: 161
 query ID nosort
 SELECT x, sum((SELECT count(*) FROM b WHERE b.x = a.y)) FROM a GROUP BY x ORDER BY 1
 ----
@@ -281,7 +281,7 @@ SELECT x, sum((SELECT count(*) FROM b WHERE b.x = a.y)) FROM a GROUP BY x ORDER 
 NULL
 0
 
-# cost: 69
+# cost: 89
 query I nosort
 SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.x = a.x) GROUP BY x ORDER BY 1
 ----

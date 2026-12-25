@@ -878,13 +878,10 @@ phase two, after every row has validated, and proceeds in `VALUES` order — so 
 fails validation burns no rowids, and a batch that succeeds assigns consecutive rowids
 left-to-right. This keeps the assignment deterministic and identical across the three cores.
 
-**Cost (for the `VALUES` source).** When a row's values are literals and **pre-evaluated
-constant defaults** (folded to a value at CREATE TABLE — §16), an `INSERT ... VALUES` reads no
-storage and evaluates no expression tree, so it accrues **zero** cost ([cost.md](cost.md)). An
-**expression default** (`DEFAULT now()` / `1 + 1`, §16) is the exception: it evaluates an
-expression tree per row at INSERT, accruing that evaluation's cost, and so does a **general
-expression slot** (`VALUES (1 + 1)`, §16). An `INSERT ... SELECT` is different again: it accrues
-exactly the embedded `SELECT`'s cost (§24).
+**Cost.** A literal or pre-evaluated constant default has no expression
+charge. General expression slots and expression defaults pay evaluation
+work. Each logical insertion pays `row_write` in either case, plus any
+additional work such as compression ([cost.md](cost.md)).
 
 ## 13. `DROP TABLE`
 
@@ -1456,7 +1453,7 @@ the column count) is `42601`. Then the usual per-value checks apply in declarati
 (`22003` / `42804` / `23502`), inside the same two-phase / all-or-nothing pass as §12.
 
 **Constant defaults** are pre-evaluated at CREATE TABLE, so applying one at INSERT substitutes
-a constant — no expression is evaluated and cost stays zero (§12). **Expression defaults**
+a constant — no expression is evaluated and only the ordinary insertion charges apply (§12). **Expression defaults**
 (`DEFAULT now()`, `DEFAULT 1 + 1`) have since landed: a non-constant default is evaluated per
 row at INSERT through the per-statement seam ([constraints.md](constraints.md) §2), accruing
 that evaluation's cost. The column list and `DEFAULT` keyword apply unchanged when the source is
@@ -2104,12 +2101,8 @@ new rows back (no Halloween problem). A self-insert whose keys collide with the 
 traps `23505` and stores nothing; a key-shifting self-insert (`INSERT INTO t SELECT id + 100, a
 FROM t`) doubles the table.
 
-**Cost = the embedded query's accrued cost** ([cost.md](cost.md)) — for a set operation its
-`lhs + rhs` (§25). The `SELECT` already
-charges `storage_row_read` per scanned row and `row_produced` per emitted row (plus expression
-`operator_eval`s); storing the rows is unmetered, like every `INSERT`. So the statement's
-deterministic, cross-core cost is exactly what the source query accrues — unlike the
-`VALUES` source's zero (§12). The output order the `SELECT` produces is itself deterministic and
+The statement pays the source query's accrued cost plus the ordinary
+INSERT charges, including `row_write` for each row inserted. The output order the `SELECT` produces is itself deterministic and
 identical across cores (key-ordered scans, insertion-ordered grouping/distinct, left-deep
 joins — [encoding.md](encoding.md), CLAUDE.md §8), so the rowids assigned to
 a no-PK target are byte-identical across the three cores.

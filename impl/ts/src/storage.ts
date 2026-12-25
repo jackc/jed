@@ -36,7 +36,7 @@ import {
   unboundedBound,
 } from "./pmap.ts";
 import type { DeleteRun, KeyBound, LeafShape, LeafSource, PNode, Span } from "./pmap.ts";
-import type { SharedPaging } from "./paging.ts";
+import type { LeafScan, SharedPaging } from "./paging.ts";
 import { COOPERATE, shouldCooperate, runSync, type StepIterator, type Steps } from "./execution.ts";
 import {
   resolveUnfetched,
@@ -85,27 +85,33 @@ export type Entry = { key: Uint8Array; row: Row };
 // leaf page through this database's shared pool, decoding it with this table's column types. A store
 // with no paging (in-memory) builds none (null) and never faults.
 class PagedSource implements LeafSource {
+  private readonly scan?: LeafScan;
   private paging: SharedPaging;
   private colTypes: ColType[];
 
-  constructor(paging: SharedPaging, colTypes: ColType[]) {
+  constructor(paging: SharedPaging, colTypes: ColType[], scan = false) {
+    if (scan && !paging.batches) this.scan = paging.newScan();
     this.paging = paging;
     this.colTypes = colTypes;
   }
 
   loadLeaf(page: number, tag?: Uint8Array): PNode {
-    return this.paging.faultLeaf(page, this.colTypes, tag ?? NO_TAG);
+    return this.paging.faultLeaf(page, this.colTypes, tag ?? NO_TAG, this.scan);
   }
 
   loadLeafSteps(page: number, tag?: Uint8Array): Steps<PNode> {
-    return this.paging.faultLeafSteps(page, this.colTypes, tag ?? NO_TAG);
+    return this.paging.faultLeafSteps(page, this.colTypes, tag ?? NO_TAG, this.scan);
   }
 
   prefetches(): boolean {
-    return this.paging.batches;
+    return this.paging.batches || this.scan?.window !== undefined;
   }
 
   prefetch(pages: { page: number; tag?: Uint8Array }[]): void {
+    if (this.scan?.window) {
+      this.scan.window.pages = pages;
+      return;
+    }
     this.paging.prefetchLeaves(
       pages.map((p) => ({ page: p.page, tag: p.tag ?? NO_TAG })),
       this.colTypes,
@@ -339,8 +345,8 @@ export class TableStore {
   }
 
   // leafSrc builds this store's leaf source, or null for an in-memory store that never faults.
-  private leafSrc(): LeafSource | null {
-    return this.paging === null ? null : new PagedSource(this.paging, this.colTypes);
+  private leafSrc(scan = false): LeafSource | null {
+    return this.paging === null ? null : new PagedSource(this.paging, this.colTypes, scan);
   }
 
   // weight is this row's on-disk record size — the weight the page-backed B-tree splits on. Accounts
@@ -729,7 +735,7 @@ export class TableStore {
     b: KeyBound,
     visit: (n: PNode, i: number) => void,
   ): { rowCount: number; nodes: number } {
-    return this.rows.foldScan(b, this.leafSrc(), visit);
+    return this.rows.foldScan(b, this.leafSrc(true), visit);
   }
 
   foldScanMaskedSteps(
@@ -737,7 +743,7 @@ export class TableStore {
     visit: (n: PNode, i: number) => Steps<void>,
     progress?: { nodes: number },
   ): Steps<{ rowCount: number; nodes: number }> {
-    return this.rows.foldScanSteps(b, this.leafSrc(), visit, progress);
+    return this.rows.foldScanSteps(b, this.leafSrc(true), visit, progress);
   }
 
   // foldLeavesMaskedSteps is foldScanMaskedSteps a leaf at a time (PMap.foldLeavesSteps).
@@ -746,7 +752,7 @@ export class TableStore {
     visitLeaf: (n: PNode, first: number, last: number) => Steps<void>,
     progress?: { nodes: number },
   ): Steps<{ rowCount: number; nodes: number }> {
-    return this.rows.foldLeavesSteps(b, this.leafSrc(), visitLeaf, progress);
+    return this.rows.foldLeavesSteps(b, this.leafSrc(true), visitLeaf, progress);
   }
 
   // isFileBacked reports whether this store has a demand-paging pool — the gate for the Track A2/A3
@@ -1042,11 +1048,11 @@ export class TableStore {
   }
 
   scanRowsIter(b: KeyBound, reverse: boolean): Generator<Row> {
-    return this.rows.scanRowsIter(b, this.leafSrc(), reverse);
+    return this.rows.scanRowsIter(b, this.leafSrc(true), reverse);
   }
 
   scanRowsStepsIter(b: KeyBound, reverse: boolean) {
-    return this.rows.scanRowsStepsIter(b, this.leafSrc(), reverse);
+    return this.rows.scanRowsStepsIter(b, this.leafSrc(true), reverse);
   }
 
   // checkPackedSizes compares, for every Packed leaf of the store's tree, the size facts read from

@@ -247,9 +247,9 @@ func columnRegionStatsFill(t *testing.T, path, table string, cols []string) (map
 			plain := 1 + (rows+7)/8 + rows*w
 			st.plain += plain
 			switch {
-			case r.pfRows != nil:
+			case r.exc != nil:
 				st.kinds[6]++
-				st.excs += len(r.pfRows) / 2
+				st.excs += len(r.exc.rows) / 2
 				st.bytes += r.stored
 			case r.isFOR:
 				st.kinds[1]++

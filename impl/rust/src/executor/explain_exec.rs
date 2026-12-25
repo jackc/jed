@@ -197,38 +197,101 @@ impl Engine {
         run: Option<Statement>,
         params: &[Value],
     ) -> Result<Outcome> {
-        // Render the plan tree first (plan-only, no execution — pre-mutation).
-        let estimates: Vec<_> = self
-            .estimate_explain(&inner)?
-            .into_iter()
-            .map(|estimate| (estimate.rows, estimate.cost()))
-            .collect();
-        let mut body = ExplainRender::with_estimates(estimates.clone());
-        body.verbose = _verbose;
-        self.render_explain(&mut body, &inner, 0)?;
         // Execute the inner statement for real, capturing its actual accrued cost + row count.
         let inner_for_output = run.clone().unwrap_or_else(|| inner.clone());
-        self.explain_actual
-            .replace(Some(ActualCostProfile::default()));
-        let inner_result = self.dispatch_stmt_body(run.unwrap_or(inner), params);
-        let profile = self.explain_actual.replace(None).unwrap_or_default();
-        let inner_out = inner_result?;
-        let actual_rows = match &inner_out {
-            // A DML statement without RETURNING reports its affected-row count; a query its row count.
-            Outcome::Statement { rows_affected, .. } => rows_affected.unwrap_or(0),
-            Outcome::Query { rows, .. } => rows.len() as i64,
+        let account = self.session.query_account();
+        let before_read = account.used.get();
+        let previous = std::mem::replace(&mut self.session.capture_plan, true);
+        let read = self
+            .try_scan_query(&inner_for_output, params, None)
+            .and_then(|rows| match rows {
+                Some(_) => Ok(rows),
+                None => self.try_deferred_query(&inner_for_output, params, None),
+            });
+        self.session.capture_plan = previous;
+        let read = read?;
+        let native =
+            read.is_some() && matches!(inner_for_output, Statement::Select(_)) && !_verbose;
+        let mut estimates = if native {
+            Vec::new()
+        } else {
+            self.estimate_explain(&inner)?
+                .into_iter()
+                .map(|e| (e.rows, e.cost()))
+                .collect::<Vec<_>>()
         };
-        // The analyzed statement's result is counted, then discarded (memory.md §5.3).
-        if let Outcome::Query { rows, .. } = &inner_out {
-            let acct = self.session.query_account();
-            acct.release(acct.measure_rows(rows));
+        let mut body = ExplainRender::with_estimates(estimates.clone());
+        if !native {
+            body.verbose = _verbose;
+            self.render_explain(&mut body, &inner, 0)?;
         }
-        let inner_cost = inner_out.cost();
-        body.actual = explain_actual_costs(&estimates, inner_cost);
-        profile.apply(&body.rows, &body.frame_depths, &mut body.actual);
-        for (i, row) in body.rows.iter_mut().enumerate() {
-            row[5] = Value::Int(body.actual.get(i).copied().unwrap_or(0));
-        }
+        let (inner_cost, actual_rows) = if let Some(mut rows) = read {
+            for row in rows.by_ref() {
+                row?;
+            }
+            let stats = rows.stats();
+            if native {
+                estimates.extend(
+                    stats
+                        .plan
+                        .first()
+                        .map(|op| (op.estimated_rows, op.estimated_cost)),
+                );
+                for op in stats.plan {
+                    body.rows.push(vec![
+                        Value::Int(op.depth),
+                        Value::Text(op.node.clone()),
+                        Value::Text(op.detail.clone()),
+                        Value::Int(op.estimated_rows),
+                        Value::Int(op.estimated_cost),
+                        Value::Int(op.actual_cost),
+                    ]);
+                }
+            } else {
+                for (row, node) in body.rows.iter_mut().zip(stats.plan) {
+                    row[5] = Value::Int(node.actual_cost);
+                }
+            }
+            // The read's buffers and folds cannot outlive it (memory.md §5.3).
+            let result = (stats.actual_cost, stats.actual_rows);
+            drop(rows);
+            account.release(account.used.get() - before_read);
+            result
+        } else {
+            self.explain_actual
+                .replace(Some(ActualCostProfile::default()));
+            let inner_result = self.dispatch_stmt_body(run.unwrap_or(inner), params);
+            let profile = self.explain_actual.replace(None).unwrap_or_default();
+            let inner_out = inner_result?;
+            let actual_rows = match &inner_out {
+                // A DML statement without RETURNING reports its affected-row count; a query its row count.
+                Outcome::Statement { rows_affected, .. } => rows_affected.unwrap_or(0),
+                Outcome::Query { rows, .. } => rows.len() as i64,
+            };
+            // The analyzed statement's result is counted, then discarded (memory.md §5.3).
+            if let Outcome::Query { rows, .. } = &inner_out {
+                let acct = self.session.query_account();
+                acct.release(acct.measure_rows(rows));
+            }
+            let inner_cost = inner_out.cost();
+            body.actual = explain_actual_costs(&estimates, inner_cost);
+            profile.apply(
+                body.rows
+                    .iter()
+                    .zip(&body.frame_depths)
+                    .zip(&mut body.actual)
+                    .map(|((row, &frame), cost)| {
+                        let (Value::Int(depth), Value::Text(node)) = (&row[0], &row[1]) else {
+                            unreachable!()
+                        };
+                        (*depth, node, frame, cost)
+                    }),
+            );
+            for (i, row) in body.rows.iter_mut().enumerate() {
+                row[5] = Value::Int(body.actual.get(i).copied().unwrap_or(0));
+            }
+            (inner_cost, actual_rows)
+        };
         // Assemble: the Analyze root carries the actual figures; the plan tree sits one level deeper.
         let mut r = ExplainRender::with_estimates(estimates.first().copied().into_iter().collect());
         r.actual.push(inner_cost);

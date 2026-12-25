@@ -42,16 +42,16 @@ func (r *paxRegion) canFoldInteger() bool {
 
 func (r *paxRegion) exception32(k int) uint32 {
 	if r.width == 2 {
-		return uint32(binary.BigEndian.Uint16(r.pfBodies[2*k:]))
+		return uint32(binary.BigEndian.Uint16(r.exc.bodies[2*k:]))
 	}
-	return binary.BigEndian.Uint32(r.pfBodies[4*k:])
+	return binary.BigEndian.Uint32(r.exc.bodies[4*k:])
 }
 
 // offsetRun32 stops before the next exception. At the exception itself, consume
 // its stored word as a constant run and never fold the placeholder offset.
 func (r *paxRegion) offsetRun32(first, end int) leafRun32 {
-	for k := 0; k < len(r.pfRows)/2; k++ {
-		at := int(binary.BigEndian.Uint16(r.pfRows[2*k:]))
+	for k := 0; r.exc != nil && k < len(r.exc.rows)/2; k++ {
+		at := int(binary.BigEndian.Uint16(r.exc.rows[2*k:]))
 		if at == first {
 			return leafRun32{base: r.bias32() + r.exception32(k), n: 1}
 		}

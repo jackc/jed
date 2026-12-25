@@ -76,3 +76,47 @@ func leafShared32(r *leafRun32, present, match *[32]byte, f rangeFold32) leafSta
 	}
 	return stats
 }
+
+// The same vector comparison selects both dense columns. Keep it in
+// lanes through both reductions instead of packing and expanding bits.
+func leafPair32(x, y []byte, f rangeFold32, sumX, sumY bool) (leafStats32, leafStats32) {
+	var counts, hiX, hiY simd.Uint32s
+	var wideX, wideY simd.Uint64s
+	top := simd.BroadcastUint32s(math.MaxUint32)
+	loX, loY := top, top
+	one := simd.BroadcastUint32s(1)
+	start, span := simd.BroadcastUint32s(f.start), simd.BroadcastUint32s(f.span)
+	i, n, step := 0, len(x)/4, counts.Len()
+	for ; i+step <= n; i += step {
+		a, b := loadLeaf32(x[4*i:]), loadLeaf32(y[4*i:])
+		keep := a.Sub(start).LessEqual(span)
+		counts = counts.Add(one.Masked(keep))
+		loX, loY = loX.Min(a.IfElse(keep, top)), loY.Min(b.IfElse(keep, top))
+		a, b = a.Masked(keep), b.Masked(keep)
+		hiX, hiY = hiX.Max(a), hiY.Max(b)
+		if sumX {
+			wideX = addLeaf32(wideX, a)
+		}
+		if sumY {
+			wideY = addLeaf32(wideY, b)
+		}
+	}
+	count := int(counts.ReduceSum())
+	left := leafStats32{count: count, lo: loX.ReduceMin(), hi: hiX.ReduceMax()}
+	right := leafStats32{count: count, lo: loY.ReduceMin(), hi: hiY.ReduceMax()}
+	if sumX {
+		left.sum = sumLeaf64(wideX)
+	}
+	if sumY {
+		right.sum = sumLeaf64(wideY)
+	}
+	if i < n {
+		f.sum = sumX
+		left.tail(&leafRun32{body: x, width: 4, n: n}, nil, nil, f, i, nil)
+		f.sum = sumY
+		right.tail(&leafRun32{body: y, width: 4, n: n}, x, nil, f, i, nil)
+	}
+	left.restoreBase(0, sumX)
+	right.restoreBase(0, sumY)
+	return left, right
+}

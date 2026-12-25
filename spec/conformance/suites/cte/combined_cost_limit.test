@@ -16,9 +16,9 @@ SELECT 1/(d.v-1) FROM (WITH c AS MATERIALIZED (SELECT 1 AS v) SELECT v FROM c) d
 statement ok
 CREATE TABLE spent (id i32 PRIMARY KEY)
 
-# One unit for the producer, one for the scan and one for the source row.
+# One unit for the producer, three for the scan, one for the source row and 16 for the write.
 # The write must roll back when the combined total reaches the ceiling.
-# max_cost: 3
+# max_cost: 21
 statement error 54P01
 WITH c AS MATERIALIZED (SELECT 1 AS v) INSERT INTO spent SELECT v FROM c
 
@@ -27,8 +27,8 @@ SELECT count(*) FROM spent
 ----
 0
 
-# max_cost: 4
-# cost: 3
+# max_cost: 22
+# cost: 21
 statement ok
 WITH c AS MATERIALIZED (SELECT 1 AS v) INSERT INTO spent SELECT v FROM c
 

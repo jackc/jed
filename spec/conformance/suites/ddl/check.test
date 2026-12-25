@@ -4,7 +4,7 @@
 # rejections: non-boolean 42804, subquery 0A000, aggregate 42803, bind parameter 42P02,
 # unknown column 42703, unknown qualifier 42P01, duplicate name 42710. Check evaluation is
 # metered expression work (operator_eval per interior node per row) — the documented
-# exception to "VALUES inserts cost zero". spec/design/constraints.md §4, grammar.md §29.
+# evaluation charge in addition to row_write. spec/design/constraints.md §4, grammar.md §29.
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, ddl.check, ddl.not_null, ddl.column_default, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.update, query.select, query.order_by, query.aggregates, types.i32, types.text, types.boolean_storable, types.decimal, expr.case, expr.between, expr.like, expr.in_list, resource.cost_metering
 
@@ -13,7 +13,7 @@ CREATE TABLE t (a int CHECK (a > 0), b int, CHECK (b > a))
 
 # a row that satisfies both checks stores; check evaluation is metered: 2 checks × 1
 # interior node (>) each × 1 row = 2
-# cost: 2
+# cost: 18
 statement ok
 INSERT INTO t VALUES (1, 5)
 
@@ -99,7 +99,7 @@ SELECT k, v FROM u ORDER BY k
 
 # a passing UPDATE applies; cost = page_read(1) + 2×storage_row_read + 2×(v + 1) +
 # 2×(v > 0 check) = 7
-# cost: 7
+# cost: 39
 statement ok
 UPDATE u SET v = v + 1
 

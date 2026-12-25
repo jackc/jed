@@ -80,6 +80,23 @@ one level deeper. `C` is the inner statement's exact meter total. `R` is returne
 rows for DML without `RETURNING`. The wrapper repeats the planned root estimate when COSTS is on and
 has `actual_cost = C`.
 
+ANALYZE uses the same operator checkpoints as [native plan capture](api.md#native-execution-statistics).
+Capturing costs must never change plan selection, kernel eligibility, batching,
+early exit within the query, or the budget checks. Record work on the chosen
+path. Fused operators can partition a batch charge using its existing counters.
+Discard speculative counters when a batch falls back. Never re-execute a
+statement to recover attribution or allocate actual charges by estimated shares.
+
+The inner total must match ordinary complete execution with the same inputs and
+limits. ANALYZE drains the inner statement even when an application might stop
+early. These are logical costs. They do not measure elapsed time.
+
+A checkpoint includes each folded predicate exactly once. Where the cursor
+already includes the fold in its initial meter, remove that starting balance
+before adding folded charges to their owning stages. An intermediate left-deep
+join excludes the preloaded scans of relations joined at later steps.
+Render prepared estimates with the current bindings, including on cache hits.
+
 Every plan row also has an inclusive `actual_cost`: the charges the node owns plus those of every
 node rendered below it. Each meter charge is owned by exactly one node, the one whose stage incurs
 it: a scan its access work and row reads (and a scan-pushed filter, §5); a join its ON evaluation and

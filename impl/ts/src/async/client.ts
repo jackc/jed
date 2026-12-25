@@ -1,4 +1,5 @@
 // Platform-neutral async embedding API. Only the adapters import platform worker APIs.
+import type { ExecutionStats } from "../api.ts";
 import type { Value } from "../value.ts";
 import { hostOutput } from "../host_type.ts";
 import type { JsonNode } from "../json.ts";
@@ -374,6 +375,20 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
   readonly columnTypes: string[];
   readonly rowsAffected: number | null;
   cost: bigint;
+  private delivered = 0;
+  private exhausted = false;
+  private plan: ExecutionStats["plan"] = [];
+  private finalPlan?: ExecutionStats["plan"];
+
+  get stats(): ExecutionStats {
+    return {
+      actualRows: this.delivered,
+      actualCost: this.cost,
+      complete: this.exhausted,
+      plan: this.exhausted ? (this.finalPlan ?? this.plan) : this.plan,
+    };
+  }
+
   private readonly connection: RuntimeConnection;
   private readonly cursor: number;
   private readonly session?: number;
@@ -404,6 +419,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
     this.columnTypes = result.columnTypes;
     this.rowsAffected = result.rowsAffected;
     this.cost = result.cost;
+    if (result.plan) this.plan = result.plan;
   }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<Value[]> {
@@ -420,6 +436,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
     // its cursor is live even when a previous batch has resident rows left.
     if (this.pendingPulls === 0 && this.closing === undefined) {
       if (this.closed || (this.done && this.batch.length === 0)) {
+        if (!this.closed) this.exhausted = true;
         this.closed = true;
         return Promise.resolve({ done: true, value: undefined });
       }
@@ -446,6 +463,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
 
   private takeRow(): IteratorYieldResult<Value[]> {
     const row = this.batch[this.index++]!;
+    this.delivered++;
     if (this.index === this.batch.length) this.clearBatch();
     return { done: false, value: row };
   }
@@ -457,6 +475,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
       if (this.index === this.batch.length) {
         this.clearBatch();
         if (this.done) {
+          this.exhausted = true;
           this.closed = true;
           return { done: true, value: undefined };
         }
@@ -486,9 +505,21 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
         budget.reserve(128);
         const decoded = decodePackedRows(reply.rows, budget);
         this.cost = reply.cost;
+        if (reply.plan && reply.done) {
+          this.finalPlan = reply.plan;
+          this.plan = reply.plan.map((node) => ({ ...node, actualCost: 0n }));
+        } else if (reply.plan) this.plan = reply.plan;
+        else if (reply.done && this.plan.length) {
+          const costs = reply.actualCosts;
+          this.finalPlan =
+            costs?.length === this.plan.length
+              ? this.plan.map((node, i) => ({ ...node, actualCost: costs[i]! }))
+              : [];
+        }
         this.done = reply.done;
         this.batch = decoded.rows;
         if (this.batch.length === 0) {
+          this.exhausted = true;
           this.clearBatch();
           this.closed = true;
           return { done: true, value: undefined };

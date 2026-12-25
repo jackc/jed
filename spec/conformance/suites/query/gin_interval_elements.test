@@ -103,7 +103,7 @@ SELECT id FROM iv WHERE NULL::interval = ANY(v) ORDER BY id
 ----
 
 # @> (contains): a span-equal spelling of each query element → ids 1, 2, 3, 7
-# cost: 149
+# cost: 195
 query I nosort
 SELECT id FROM iv WHERE v @> '{30 days}'::interval[] ORDER BY id
 ----
@@ -113,14 +113,14 @@ SELECT id FROM iv WHERE v @> '{30 days}'::interval[] ORDER BY id
 7
 
 # @> with two elements (the two-posting-list intersection): 720 hours and 48 hours → id 1
-# cost: 41
+# cost: 61
 query I nosort
 SELECT id FROM iv WHERE v @> '{720 hours,48 hours}'::interval[] ORDER BY id
 ----
 1
 
 # @> with 1 day spelled as 24 hours: row 9's {1 day,24:00:00} (one term) → id 9
-# cost: 38
+# cost: 52
 query I nosort
 SELECT id FROM iv WHERE v @> '{24 hours}'::interval[] ORDER BY id
 ----
@@ -133,7 +133,7 @@ SELECT id FROM iv WHERE v @> '{2 mon}'::interval[] ORDER BY id
 ----
 
 # && (overlaps): 360 days is 1 year's span, -24 hours is -1 day's → ids 4, 8 (the posting-list union)
-# cost: 76
+# cost: 116
 query I nosort
 SELECT id FROM iv WHERE v && '{360 days,-24 hours}'::interval[] ORDER BY id
 ----
@@ -158,7 +158,7 @@ SELECT id FROM iv WHERE v = '{720:00:00,1 mon}'::interval[] ORDER BY id
 
 # GIN-bounded DELETE: remove every row holding a span-equal 1 mon → ids 1, 2, 3, 7; the index is
 # maintained (a probe after the delete finds that span in no surviving row)
-# cost: 149
+# cost: 213
 statement ok
 DELETE FROM iv WHERE '30 days'::interval = ANY(v)
 
@@ -218,14 +218,14 @@ SELECT id FROM jv WHERE '-720 days'::interval = ANY(w) ORDER BY id
 4
 
 # @> across spellings: {30 days, 86400 seconds} → id 1
-# cost: 41
+# cost: 61
 query I nosort
 SELECT id FROM jv WHERE w @> '{30 days,86400 seconds}'::interval[] ORDER BY id
 ----
 1
 
 # && (overlaps): 1 day (ids 1, 2) or the zero span (row 4's 1 mon -30 days) → ids 1, 2, 4
-# cost: 113
+# cost: 167
 query I nosort
 SELECT id FROM jv WHERE w && '{1 day,0 seconds}'::interval[] ORDER BY id
 ----
@@ -234,7 +234,7 @@ SELECT id FROM jv WHERE w && '{1 day,0 seconds}'::interval[] ORDER BY id
 4
 
 # GIN-bounded UPDATE: rewrite the rows holding a 1-day span; the entry set moves with the new value
-# cost: 73
+# cost: 128
 statement ok
 UPDATE jv SET w = '{3 days}' WHERE w @> '{1440 minutes}'::interval[]
 

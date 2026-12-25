@@ -1,9 +1,11 @@
 package jed
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -474,5 +476,50 @@ func assertPoolBounded(t *testing.T, db *engine, budget int) {
 	}
 	if leaves == 0 {
 		t.Fatalf("no leaf resident after reading the table")
+	}
+}
+
+// A short last run must not surface the next leaf's failure early.
+// The first leaf must remain usable after its read window is reused.
+func TestScanWindow(t *testing.T) {
+	const ps = 16384
+	f, err := os.CreateTemp(t.TempDir(), "scan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for i := 0; i < 11; i++ {
+		if _, err := f.Write(bytes.Repeat([]byte{byte(i)}, ps)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := newSharedPaging(&pager{store: &fileBlockStore{f: f}, pageSize: ps}, ps)
+	w := &scanWindow{}
+	for _, i := range []uint32{2, 3, 4, 5, 6, 8, 9, 10, 11} {
+		w.pages = append(w.pages, plainRef(i))
+	}
+	read := func(i uint32) []byte {
+		t.Helper()
+		b, err := s.readLeaf(plainRef(i), w)
+		if err != nil || len(b) != ps || b[0] != byte(i) {
+			t.Fatalf("read page %d: %v", i, err)
+		}
+		return b
+	}
+	first := read(2)
+	if len(w.buf) != scanWindowBytes {
+		t.Fatal("unexpected run size")
+	}
+	read(3)
+	read(6)
+	if w.first != 2 {
+		t.Fatal("read ahead across a gap")
+	}
+	read(8) // short read including page 11, retry 8 alone
+	if len(w.buf) != 0 || first[0] != 2 {
+		t.Fatal("partial read escaped the window")
+	}
+	if _, err := s.readLeaf(plainRef(11), w); err == nil {
+		t.Fatal("missing page must fail on demand")
 	}
 }

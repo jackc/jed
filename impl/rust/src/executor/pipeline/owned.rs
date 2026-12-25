@@ -99,7 +99,7 @@ impl Engine {
             return Ok(None);
         }
         let Some((CteBuffer::Integers(data), cost)) =
-            self.integer_cte(&slot.plan, &[], params, ctx)?
+            self.integer_cte(&slot.plan, &[], params, ctx, false)?
         else {
             return Ok(None);
         };
@@ -118,6 +118,7 @@ impl Engine {
         outer: &[&[Value]],
         params: &[Value],
         ctx: CteCtx,
+        visible: bool,
     ) -> Result<Option<(CteBuffer, i64)>> {
         let QueryPlan::Select(plan) = query else {
             return Ok(None);
@@ -127,7 +128,6 @@ impl Engine {
             || plan.projections.is_empty()
             || !plan.order.is_empty()
             || plan.limit == Some(0)
-            || self.explain_actual.borrow().is_some()
         {
             return Ok(None);
         }
@@ -173,7 +173,7 @@ impl Engine {
                 }
                 _ => return Ok(None),
             };
-            return chain::mixed_cte(plan, store, bound, self.session.new_meter());
+            return chain::mixed_cte(plan, store, bound, self.session.new_meter(), self);
         }
         let Some(cols) = plan
             .projections
@@ -286,6 +286,9 @@ impl Engine {
         let mark = meter.mark();
         let (pages, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
         meter.charge_fetch_block(pages, slabs, store.point_fetches(&bound));
+        let mut scan_cost = meter.accrued;
+        let mut filter_cost = 0;
+        let mut sink_filter = 0;
         let mut scan = store.store_scan(bound, false);
         let mut declined = false;
         let mut held = 0;
@@ -372,6 +375,9 @@ impl Engine {
                 data.blocks.push(block);
                 data.len += n;
             }
+            scan_cost += scanned * COSTS.storage_row_read;
+            filter_cost += scanned * (read - COSTS.storage_row_read);
+            sink_filter += projected * test.as_ref().map_or(0, |(_, f)| f.cost());
             meter.charge(total);
             Ok(left > 0 && outer_left > 0)
         })?;
@@ -380,6 +386,19 @@ impl Engine {
             return Ok(None);
         }
         meter.release_query(held - row_bytes * data.len as i64);
+        if visible && let Some(p) = self.explain_actual.borrow_mut().as_mut() {
+            p.begin_frame();
+            if sink.is_some() {
+                p.begin_frame();
+            }
+            let inner = meter.accrued - sink_filter - emit * data.len as i64;
+            p.block(plan, scan_cost, filter_cost, inner);
+            p.end_frame();
+            if let Some(s) = sink {
+                p.block(s, inner, sink_filter, meter.accrued);
+                p.end_frame();
+            }
+        }
         Ok(Some((CteBuffer::Integers(Rc::new(data)), meter.accrued)))
     }
 
@@ -405,7 +424,6 @@ impl Engine {
             || plan.group_sets.len() != 1
             || !plan.grouping_specs.is_empty()
             || plan.pushed_filter(0).is_some()
-            || self.explain_actual.borrow().is_some()
             || !plan.agg_specs.iter().all(|s| {
                 vectorized_spec_eligible(s)
                     && matches!(
@@ -552,6 +570,12 @@ impl IntegerBlocks {
             meter.release_query(output + state)
         }
         meter.release_query(filtered);
+        if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
+            p.record(select_actual_rel_node(&plan.rels[0]), scan);
+            if filter.is_some() {
+                p.record_parent("Filter".into(), scan + unit * n);
+            }
+        }
         Ok(Some(group))
     }
 }

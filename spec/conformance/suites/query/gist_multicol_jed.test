@@ -109,7 +109,7 @@ EXPLAIN UPDATE booking SET during = int4range(1,2) WHERE room = 4 AND during && 
 Update booking
 sets=1
 1
-40
+56
 1
 Filter
 conjuncts=2
@@ -131,7 +131,7 @@ EXPLAIN DELETE FROM booking WHERE room = 4 AND during && int4range(0,3)
 Delete booking
 -
 1
-40
+56
 1
 Filter
 conjuncts=2

@@ -181,6 +181,29 @@ A byte-bounded cache mapping `page_id → decoded page`, with:
   to an old reader is not eligible for reuse until that reader unpins it. TypeScript is
   single-threaded and retains its direct synchronous load path. This coordination is internal
   performance machinery, not an observable cross-core contract.
+- **Admission during scans.** A range cursor or aggregate fold may spend up to
+  one pool capacity admitting a prefix of clean leaves. Count resident bytes
+  traversed, including hits. Otherwise each pass over a relation larger than
+  the cache could evict all the pages the next pass needs. Admit at least the
+  first leaf even in a tiny pool. Beyond that prefix keep looking up hits and
+  sharing concurrent loads. A miss still reads, authenticates and validates
+  the page normally, and may return it directly without evicting another leaf.
+  The counter belongs to the traversal and resets on a new scan. Point lookups
+  and batched page-service prefetch keep ordinary admission. Neither cache
+  hits nor skipped insertions change the logical scan, charges or checkpoints.
+- **Adjacent file reads.** A scan may combine consecutive file pages named
+  by the B-tree's bounded read-ahead hint into one positioned read on a
+  cache miss. Keep at most 64 KiB of raw read-ahead per active cursor,
+  scoped to its pinned snapshot. Never expand a hint across a gap. Read
+  a single page on a failed combined read so a later I/O error cannot
+  surface early. Check and decode only the demanded page, in visit order,
+  through the usual authentication, checksum and directory checks. A
+  directory's full byte extent may be checked once before walking all its
+  offsets for monotonicity. Only schema facts are reusable across pages.
+  Retained leaves own their individual backing, so one survivor cannot
+  pin a whole read window. Admission, page charges, error and cancellation
+  checkpoints stay per logical operation. Page-service batching and
+  memory-backed sharing are independent of this file optimization.
 - **Eviction — CLOCK (second-chance).** A simple per-core CLOCK over the resident pages: a
   reference bit set on access, a hand that sweeps and evicts the first unreferenced, unpinned,
   clean page. CLOCK over strict LRU because it needs no per-access list surgery and is the
