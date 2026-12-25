@@ -1381,16 +1381,6 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	// was charged per scanned record inside the walk.
 	scanCost := costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount)
 	meter.Charge(scanCost)
-	if db.explainActual != nil {
-		db.explainActual.selection(int64(rowCount), int64(lanes.rows))
-		root, scan := selectActualRootNode(plan), selectActualRelNode(plan.rels[0])
-		if root != scan {
-			db.explainActual.record(scan, scanCost)
-		}
-		if plan.filter != nil && root != "Filter" {
-			db.explainActual.recordMeter("Filter", meter.Accrued)
-		}
-	}
 	// The gathered lanes are operator state, reserved once the bulk gather completes (memory.md §6.5)
 	// and returned when the emission completes.
 	charge := meter.stateCharge()
@@ -1401,6 +1391,20 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	}
 	if dest != nil {
 		db.laneTools().typed.packedProjectionRows += uint64(lanes.owned.packedRows)
+	}
+	if p := db.explainActual; p != nil {
+		if p.cachedRoot == plan {
+			p.gather = projectionCounts{read: int64(rowCount), scanCost: scanCost, complete: true}
+		} else {
+			p.selection(int64(rowCount), int64(lanes.rows))
+			root, scan := selectActualRootNode(plan), selectActualRelNode(plan.rels[0])
+			if root != scan {
+				p.record(scan, scanCost)
+			}
+			if plan.filter != nil && root != "Filter" {
+				p.recordMeter("Filter", meter.Accrued)
+			}
+		}
 	}
 	return emitter{cols: lanes.cols, projCols: projCols, start: 0, end: int64(lanes.rows), mode: emitColumnar, colCharge: charge}, true, nil
 }

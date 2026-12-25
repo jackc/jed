@@ -5,6 +5,26 @@ import (
 	"strings"
 )
 
+// A completed columnar projection consists of one scan and, optionally,
+// a Filter. It has no ordering, deduplication or window that could change
+// the number of rows between the filter and a fully drained cursor.
+type projectionCounts struct {
+	read, scanCost int64
+	complete       bool
+}
+
+func (g projectionCounts) apply(plan []PlanNode, total, delivered int64) {
+	for i := range plan {
+		n := &plan[i]
+		n.clearCounts()
+		n.ActualCost = g.scanCost
+		n.InputRows, n.ActualRows, n.RowsRemoved, n.Loops = g.read, g.read, 0, 1
+	}
+	root := &plan[0]
+	root.ActualCost = total
+	root.ActualRows, root.RowsRemoved = delivered, g.read-delivered
+}
+
 // Row observations follow the same query frames and physical order as
 // inclusive costs. Keep repeated lookups by relation ordinal until a frame
 // closes, since self-joins can render several scans with the same name.

@@ -188,6 +188,11 @@ schedule weight, rescan input, or change dispatch to produce a count.
 
 Accumulate counts at the existing checkpoints or from batch sizes, offsets
 and mask populations. A fused operation reports each represented stage.
+For a standalone columnar projection, the completed gather supplies the
+scan cost and candidate count. The optional Filter emits the rows delivered
+at clean exhaustion. Those observations suffice to populate a snapshot
+without allocating queues for nested operators. An abandoned gather
+contributes neither counts nor charges to its replacement.
 Publish counts only on clean exhaustion of the captured plan. Discard
 declined attempts together with their cost checkpoints. The counters are
 diagnostics and have no effect on planning, metering or resource limits.

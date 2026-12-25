@@ -17,6 +17,7 @@ func TestExecutionStats(t *testing.T) {
 	seedOrders(t, s, 5)
 	for _, sql := range []string{
 		"SELECT id FROM orders",
+		"SELECT id FROM orders WHERE amount > 0", // the in-memory store declines a columnar gather
 		"SELECT count(*), sum(amount) FROM orders",
 		"SELECT count(*), sum(amount) FROM orders WHERE amount > 0",
 		"SELECT amount FROM orders WHERE amount > 0 LIMIT 2",
@@ -183,6 +184,78 @@ func TestExecutionStatsActualRows(t *testing.T) {
 			if scan.InputRows != read || scan.ActualRows != read || scan.RowsRemoved != 0 || scan.Loops != 1 ||
 				filter.InputRows != read || filter.ActualRows != read-cutoff || filter.RowsRemoved != cutoff || filter.Loops != 1 {
 				t.Fatal(sql, cutoff, st)
+			}
+		}
+	}
+}
+
+// A cached columnar projection can publish its scan and optional Filter
+// without the general checkpoint queues. Compare all fields, including
+// inapplicable ones, with the same query on a fresh planning boundary.
+func TestExecutionStatsCachedProjection(t *testing.T) {
+	s := laneSession(t, "projection.jed", []string{
+		"CREATE TABLE t (id i32 PRIMARY KEY, v i32)",
+		"INSERT INTO t VALUES (1,10),(2,NULL),(3,30)",
+	})
+	s.engine.session.capturePlan = true
+	if err := s.SetMaxCost(100000); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		sql  string
+		args []any
+	}{
+		{"SELECT id, v FROM t", nil},
+		{"SELECT id, v FROM t WHERE v > 15", nil},
+		{"SELECT id, v FROM t WHERE id = $1", []any{1}},
+		{"SELECT id, v FROM t WHERE id = $1", []any{99}},
+	} {
+		stmt, err := s.Prepare(tc.sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var first []PlanNode
+		for i := range 3 {
+			// Compare fresh and cached gathers with a cached row scan.
+			s.engine.session.lane = &laneTooling{ceilingOff: i == 2}
+			rows, err := s.QueryPrepared(ctx, stmt, tc.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows.Next() {
+				st := rows.Stats()
+				if st.Complete || st.Plan[0].ActualRows != -1 || st.Plan[0].ActualCost != 0 {
+					t.Fatal(st)
+				}
+				for rows.Next() {
+				}
+			}
+			st := rows.Stats()
+			if rows.Err() != nil || !st.Complete || len(st.Plan) == 0 || st.Plan[0].ActualRows != st.ActualRows {
+				t.Fatal(tc.sql, rows.Err(), st)
+			}
+			if i == 0 {
+				first = st.Plan
+				continue
+			}
+			c := rows.cursor.(*bufferedScanCursor)
+			if c.eng.explainActual.gather.complete != (i == 1) || !slices.Equal(first, st.Plan) {
+				t.Fatal(tc.sql, first, st.Plan)
+			}
+			st.Plan[0].ActualRows = 99
+			if !slices.Equal(first, rows.Stats().Plan) {
+				t.Fatal("snapshot aliases the prepared plan")
+			}
+			if i == 1 && st.ActualRows > 1 {
+				partial, err := s.QueryPrepared(ctx, stmt, tc.args...)
+				if err != nil || !partial.Next() {
+					t.Fatal("expected a nonempty cached scan", err)
+				}
+				partial.Close()
+				if st := partial.Stats(); st.Complete || st.ActualRows != 1 || st.Plan[0].ActualRows != -1 {
+					t.Fatal("early close exposed the completed gather", st)
+				}
 			}
 		}
 	}

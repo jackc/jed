@@ -287,6 +287,8 @@ type actualCostFrame struct {
 
 type actualCostProfile struct {
 	rows         observedRows
+	cachedRoot   *selectPlan // buffered cursor with no subqueries to fold
+	gather       projectionCounts
 	cursorBase   int64 // folded work included in absolute cursor checkpoints
 	byNode       map[actualCostKey][]int64
 	frames       []actualCostFrame

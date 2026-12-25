@@ -612,7 +612,12 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	if fast && !meter.canBatchCosts() && db.vectorizedProjectEligible(plan) &&
 		!db.laneTools().ceilingOff && meter.Guard() == nil && discardSafe(plan.filter) {
 		mark := meter.mark()
-		profile := db.explainActual.mark()
+		// The cached root publishes a single checkpoint after the gather
+		// succeeds. Other plans may have nested observations to rewind.
+		var profile *actualCostProfile
+		if p := db.explainActual; p != nil && p.cachedRoot != plan {
+			profile = p.mark()
+		}
 		db.beginAttemptInits()
 		em, ok, err := db.projectColumnar(plan, env, meter, dest)
 		if executionStopped(err) {

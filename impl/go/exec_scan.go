@@ -709,6 +709,7 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 	snap := db.snapshotEngine()
 	if profile == nil && len(captured) > 0 {
 		profile = newActualCostProfile()
+		profile.cachedRoot = sp
 	}
 	profile.beginFrame()
 	snap.explainActual = profile

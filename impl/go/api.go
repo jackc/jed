@@ -439,6 +439,10 @@ func (r *Rows) finishPlan() {
 		return
 	}
 	r.profile = nil
+	if p.gather.complete {
+		// Apply the compact observation directly to each caller's copy.
+		return
+	}
 	if c, ok := r.cursor.(*deferredCursor); ok {
 		r.plan = c.plan
 	}
@@ -497,6 +501,10 @@ func (r *Rows) snapshotPlan() []PlanNode {
 			input = n.ActualRows
 		}
 		plan[0].ActualCost = total
+	} else if c, ok := r.cursor.(*bufferedScanCursor); ok && len(plan) > 0 {
+		if p := c.eng.explainActual; p != nil && p.gather.complete {
+			p.gather.apply(plan, r.Cost(), r.delivered)
+		}
 	}
 	return plan
 }
