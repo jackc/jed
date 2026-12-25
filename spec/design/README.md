@@ -89,6 +89,7 @@ engine in context (CLAUDE.md §10). A doc's own status line says what is built; 
 - [plan-controls-investigation.md](plan-controls-investigation.md) — design alternatives for plan selection and statement reuse.
 - [estimator.md](estimator.md) — the deterministic cardinality and cost estimator.
 - [statistics.md](statistics.md) — `ANALYZE` and column statistics.
+- [multicolumn-statistics-investigation.md](multicolumn-statistics-investigation.md) — filtered join keys, collection overhead and plan replay.
 - [explain.md](explain.md) — `EXPLAIN` rendering.
 - [cost.md](cost.md) — the deterministic cost meter: units, accrual rules, ceilings.
 - [memory.md](memory.md) — memory admission: scalar, query-memory and committed-storage accounts.

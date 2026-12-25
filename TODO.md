@@ -211,7 +211,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [ ] Evaluate [automatic preparation](spec/design/plan-controls-investigation.md#automatic-preparation-is-independent)
   with bounded retention, invalidation and mixed one-shot/repeated workloads.
 - [x] **Cost as a plan input.** → [estimator.md](spec/design/estimator.md), [statistics.md](spec/design/statistics.md), [explain.md](spec/design/explain.md)
-  - [ ] _follow-on:_ statistics quality — broader pattern selectivity beyond full-prefix matches, collected joint distributions, configurable
+  - [ ] _follow-on:_ statistics quality — broader pattern selectivity beyond full-prefix matches,
+    [joint distributions and filtered join keys](spec/design/multicolumn-statistics-investigation.md), configurable
     targets, MCV-aware join skew, automatic analyze, facts for composite/array/json, GIN term
     statistics for `<@`, an element-count histogram for array `=`, and histogram interpolation for
     floats and `interval` ([statistics.md §6.2](spec/design/statistics.md)).
