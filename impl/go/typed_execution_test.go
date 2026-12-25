@@ -78,10 +78,12 @@ func TestLeafTypedExecutionPaths(t *testing.T) {
 
 // More than one window of matches for a single probe. A post-join filter can
 // trap in the second window after the first has already been committed.
+// Keep b as the smaller build input even after estimating a.k > 0, so
+// one a row still probes all 300 matches in the filtered case.
 func TestLeafTypedJoinWindows(t *testing.T) {
 	s := laneSession(t, "join_windows.jed", []string{
 		"CREATE TABLE a(id i32 PRIMARY KEY, k i32)",
-		"INSERT INTO a SELECT g,g FROM generate_series(1,1200) g",
+		"INSERT INTO a SELECT g,g FROM generate_series(1,4200) g",
 		"CREATE TABLE b(id i32 PRIMARY KEY, k i32)",
 		"INSERT INTO b SELECT g,CASE WHEN g<=300 THEN 1 ELSE g END FROM generate_series(1,1050) g",
 	})

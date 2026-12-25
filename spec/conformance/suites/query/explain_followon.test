@@ -257,12 +257,12 @@ EXPLAIN (ANALYZE, COSTS FALSE) SELECT o.id FROM t o JOIN (SELECT id FROM t WHERE
 ----
 0
 Analyze
-cost=29 rows=1
-29
+cost=19 rows=1
+19
 1
 Hash Join
 inner; keys=1; on:conjuncts=1
-29
+19
 2
 Scan t
 Full scan; touched=1

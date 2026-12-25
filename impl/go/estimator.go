@@ -3086,16 +3086,16 @@ func (db *engine) capHashMatches(sp *selectPlan, n int, hash *hashJoinPlan, oute
 }
 
 func (db *engine) addHashJoinUnits(root *planEstimate, sp *selectPlan, hash *hashJoinPlan, buildRows, outerCalls, matches int64) {
-	buildBytes, probeBytes, framedBytes := int64(0), int64(0), int64(0)
+	var buildWork, probeWork, framedBytes int64
 	for _, key := range hash.keys {
 		buildWidth := db.estimateHashWidth(sp, key.right, key.ty)
 		probeWidth := db.estimateHashWidth(sp, key.left, key.ty)
-		buildBytes = satEstimateAdd(buildBytes, buildWidth)
-		probeBytes = satEstimateAdd(probeBytes, probeWidth)
+		buildWork = satEstimateAdd(buildWork, hashJoinWork(buildWidth))
+		probeWork = satEstimateAdd(probeWork, hashJoinWork(probeWidth))
 		framedBytes = satEstimateAdd(framedBytes, satEstimateAdd(4, min64(buildWidth, probeWidth)))
 	}
-	addPlanUnit(root, estimatorUnitHashBuild, satEstimateMul(buildRows, buildBytes))
-	addPlanUnit(root, estimatorUnitHashProbe, satEstimateAdd(satEstimateMul(outerCalls, probeBytes), satEstimateMul(matches, framedBytes)))
+	addPlanUnit(root, estimatorUnitHashBuild, satEstimateMul(buildRows, buildWork))
+	addPlanUnit(root, estimatorUnitHashProbe, satEstimateAdd(satEstimateMul(outerCalls, probeWork), satEstimateMul(matches, hashJoinWork(framedBytes))))
 }
 
 func (db *engine) estimateJoinTree(sp *selectPlan, n int, ctx *estimateCTECtx) estimatedPlan {
@@ -3816,7 +3816,7 @@ func (db *engine) estimateMergeLoop(table *catTable, dbScope *string, source est
 	rel := scopeRel{label: table.Name, table: table, offset: 0, db: dbScope}
 	// Each key's width is its target column's: the type's fixed width, else the column's analyzed
 	// average width, else the default variable-width key (§8.4).
-	var width int64
+	var work, framedBytes int64
 	for _, key := range hash.keys {
 		var w int64
 		if pw := key.ty.peelWidth(); pw > 0 {
@@ -3826,14 +3826,14 @@ func (db *engine) estimateMergeLoop(table *catTable, dbScope *string, source est
 		} else {
 			w = max64(1, defaultVariableKeyBytes)
 		}
-		width = satEstimateAdd(width, w)
+		work = satEstimateAdd(work, hashJoinWork(w))
+		framedBytes = satEstimateAdd(framedBytes, satEstimateAdd(4, w))
 	}
-	framed := satEstimateAdd(satEstimateMul(4, int64(len(hash.keys))), width)
 	scan := per.nodes[1]
 	matched := probes.rows
 	root := addPlanEstimates(source.root, scan)
-	addPlanUnit(&root, estimatorUnitHashBuild, satEstimateMul(scan.rows, width))
-	addPlanUnit(&root, estimatorUnitHashProbe, satEstimateAdd(satEstimateMul(sourceRows, width), satEstimateMul(matched, framed)))
+	addPlanUnit(&root, estimatorUnitHashBuild, satEstimateMul(scan.rows, work))
+	addPlanUnit(&root, estimatorUnitHashProbe, satEstimateAdd(satEstimateMul(sourceRows, work), satEstimateMul(matched, hashJoinWork(framedBytes))))
 	addPlanUnit(&root, estimatorUnitOperatorEval, satEstimateMul(estimatorOperatorNodes(on), matched))
 	root.rows, root.logicalRows = matched, probes.logicalRows
 	hashed := parentEstimatedPlan(root, source, leafEstimatedPlan(scan))

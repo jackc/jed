@@ -1139,24 +1139,24 @@ impl Engine {
         outer_calls: i64,
         matches: i64,
     ) {
-        let (build_bytes, probe_bytes, framed_bytes) =
+        let (build_work, probe_work, framed_bytes) =
             hash.keys
                 .iter()
                 .fold((0, 0, 0), |(build, probe, framed), key| {
                     let build_width = self.estimate_hash_width(sp, key.right, &key.ty);
                     let probe_width = self.estimate_hash_width(sp, key.left, &key.ty);
                     (
-                        sat_add(build, build_width),
-                        sat_add(probe, probe_width),
+                        sat_add(build, hash_join_work(build_width)),
+                        sat_add(probe, hash_join_work(probe_width)),
                         sat_add(framed, sat_add(4, build_width.min(probe_width))),
                     )
                 });
-        root.add_unit(UNIT_HASH_BUILD, sat_mul(build_rows, build_bytes));
+        root.add_unit(UNIT_HASH_BUILD, sat_mul(build_rows, build_work));
         root.add_unit(
             UNIT_HASH_PROBE,
             sat_add(
-                sat_mul(outer_calls, probe_bytes),
-                sat_mul(matches, framed_bytes),
+                sat_mul(outer_calls, probe_work),
+                sat_mul(matches, hash_join_work(framed_bytes)),
             ),
         );
     }
@@ -2157,7 +2157,7 @@ impl Engine {
             };
             // Each key's width is its target column's: the type's fixed width, else the column's
             // analyzed average width, else the default variable-width key (§8.4).
-            let width: i64 = hash
+            let (work, framed_bytes) = hash
                 .keys
                 .iter()
                 .map(|key| match key.ty.peel_width() {
@@ -2167,15 +2167,22 @@ impl Engine {
                         .unwrap_or(DEFAULT_VARIABLE_KEY_BYTES)
                         .max(1),
                 })
-                .fold(0, sat_add);
-            let framed = sat_add(sat_mul(4, hash.keys.len() as i64), width);
+                .fold((0, 0), |(work, framed), width| {
+                    (
+                        sat_add(work, hash_join_work(width)),
+                        sat_add(framed, sat_add(4, width)),
+                    )
+                });
             let scan = per.nodes[1].clone();
             let matched = probes.rows;
             let mut root = source.root.add(&scan);
-            root.add_unit(UNIT_HASH_BUILD, sat_mul(scan.rows, width));
+            root.add_unit(UNIT_HASH_BUILD, sat_mul(scan.rows, work));
             root.add_unit(
                 UNIT_HASH_PROBE,
-                sat_add(sat_mul(source_rows, width), sat_mul(matched, framed)),
+                sat_add(
+                    sat_mul(source_rows, work),
+                    sat_mul(matched, hash_join_work(framed_bytes)),
+                ),
             );
             root.add_unit(
                 UNIT_OPERATOR_EVAL,

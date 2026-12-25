@@ -40,6 +40,7 @@ class Column {
   private readonly present = new Uint8Array(INTEGER_BATCH);
   readonly index: number;
   values = false;
+  needSum = false;
   count = 0;
   sum = 0;
   lo = 0;
@@ -111,7 +112,7 @@ class Column {
     let sum = 0;
     let lo = Infinity;
     let hi = -Infinity;
-    // At most 256 signed 32-bit inputs. All intermediate sums are exact.
+    // Only signed 16/32-bit inputs can request a sum. A window fits exactly.
     for (let j = 0; j < length; j++) {
       const i = first + (rows ? rows[j]! : j);
       const x = batch
@@ -123,7 +124,7 @@ class Column {
       if (x === NULL_INTEGER || (test && !test.test(x))) continue;
       if (offsets && test) offsets[count] = i - first;
       count++;
-      sum += x;
+      if (this.needSum) sum += x;
       lo = Math.min(lo, x);
       hi = Math.max(hi, x);
     }
@@ -137,7 +138,7 @@ class Column {
 
 function denseBody(p: PackedLeaf, c: number, first: number, end: number) {
   const r = p.narrowRegion(c);
-  if (!r || r.width !== 4 || r.lazy !== 0) return -1;
+  if (r?.width !== 4 || r.lazy !== 0) return -1;
   // Boundary bytes may include another window. An adjacent NULL merely
   // sends this window through the ordinary selected-slot reader.
   const stop = r.bitmap + Math.ceil(end / 8);
@@ -261,7 +262,7 @@ class WholeFold {
           const x = xs[rows[i]!]!;
           if (x === NULL_INTEGER) continue;
           count++;
-          sum += x;
+          if (col.needSum) sum += x;
           lo = Math.min(lo, x);
           hi = Math.max(hi, x);
         }
@@ -299,11 +300,12 @@ class WholeFold {
         } else {
           const min = a.plan === "min";
           const x = min ? col.lo : col.hi;
+          const value = BigInt(x);
           if (
             a.cur === null ||
-            (a.cur.kind === "int" && (min ? x < Number(a.cur.int) : x > Number(a.cur.int)))
+            (a.cur.kind === "int" && (min ? value < a.cur.int : value > a.cur.int))
           )
-            a.cur = intValue(BigInt(x));
+            a.cur = intValue(value);
         }
       }
     }
@@ -316,14 +318,14 @@ export function bindWholeFold(
   types: ColType[],
   params: Value[],
 ): WholeFold | null {
-  const integer = (c: number) => {
+  const integer = (c: number, wide = false) => {
     const t = types[c];
     return (
       t?.kind === "scalar" &&
       t.host === undefined &&
       t.fixedDec === undefined &&
       isInteger(t.scalar) &&
-      classBodyWidth(t.scalar) <= 4
+      (wide || classBodyWidth(t.scalar) <= 4)
     );
   };
   let filter = plan.filter;
@@ -335,7 +337,7 @@ export function bindWholeFold(
       filter = { ...filter, rhs: { kind: "constInt", value: p.int } };
     }
     test = integerPredicate(filter);
-    if (!test || !integer(test.lhs.index)) return null;
+    if (test && !integer(test.lhs.index)) test = null;
   }
   const fold = new WholeFold(test);
   if (filter && !test) {
@@ -353,9 +355,12 @@ export function bindWholeFold(
     if (spec.plan === "count") {
       if (fixedValueWidth(types[c]!) === null) return null;
     } else if (spec.plan === "sumInt" || spec.plan === "min" || spec.plan === "max") {
-      if (!integer(c)) return null;
+      if (!integer(c, spec.plan !== "sumInt")) return null;
       col.values = true;
-      if (spec.plan === "sumInt") fold.hasSum = true;
+      if (spec.plan === "sumInt") {
+        col.needSum = true;
+        fold.hasSum = true;
+      }
     } else return null;
     fold.slots.push(col);
   }

@@ -144,7 +144,7 @@ SELECT d.id, u.w FROM (SELECT id, k FROM t) d JOIN u ON d.k = u.id WHERE d.id < 
 
 # A NULL-extended derived table keeps its conjunct after the join: `d.w IS NULL` must also see the
 # NULL-extended rows (t rows whose k matches no u row).
-# cost: 233
+# cost: 140
 query II nosort
 SELECT t.id, d.id FROM t LEFT JOIN (SELECT id, w FROM u) d ON t.k = d.id WHERE d.w IS NULL ORDER BY t.id
 ----

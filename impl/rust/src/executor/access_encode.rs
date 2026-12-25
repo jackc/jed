@@ -617,6 +617,17 @@ pub(crate) struct IndexBound {
     pub(crate) suffix: Vec<KeySlot>,
 }
 
+impl IndexBound {
+    /// Locate a fixed-width storage key without traversing variable slots.
+    pub(super) fn gather_key<'a>(&self, entry: &'a [u8], prefix: usize, width: usize) -> &'a [u8] {
+        if width > 0 && entry.len() >= prefix + self.suffix.len() + width {
+            &entry[entry.len() - width..]
+        } else {
+            index_entry_row_key(entry, prefix, &self.suffix)
+        }
+    }
+}
+
 /// The outcome of encoding a const-source into the PK key space.
 pub(crate) enum BoundKey {
     /// A NULL const — the comparison is 3VL-unknown, so the range is provably empty.
@@ -649,19 +660,22 @@ pub(crate) fn exact_aggregate_bound(
     {
         return None;
     }
-    let sum_column = match plan.agg_specs.as_slice() {
-        [a] if a.plan == AggPlan::SumInt => {
-            let RExpr::Column(c) = a.operand.as_ref()? else {
-                return None;
-            };
-            if !matches!(rel.table.columns[*c].ty, Type::Scalar(t) if t.is_integer()) {
-                return None;
-            }
-            Some(*c)
+    let mut sum_column = None;
+    for spec in &plan.agg_specs {
+        if spec.plan == AggPlan::CountStar {
+            continue;
         }
-        specs if specs.iter().all(|a| a.plan == AggPlan::CountStar) => None,
-        _ => return None,
-    };
+        let RExpr::Column(c) = spec.operand.as_ref()? else {
+            return None;
+        };
+        if sum_column.is_some()
+            || !matches!(spec.plan, AggPlan::SumInt | AggPlan::SumDecimal)
+            || !rel.table.columns.get(*c)?.ty.is_integer()
+        {
+            return None;
+        }
+        sum_column = Some(*c);
+    }
     let filter = plan.filter.get()?;
     let index = rel
         .table
@@ -673,8 +687,9 @@ pub(crate) fn exact_aggregate_bound(
     let n = bound.eq_cols.len() + usize::from(bound.range.is_some());
     let mut seen = std::collections::HashSet::new();
     for &c in &cols[..n] {
-        if !seen.insert(c) || !matches!(rel.table.columns[c].ty, Type::Scalar(t) if t.is_integer())
-        {
+        let key = &rel.table.columns[c];
+        let text = sum_column.is_some() && key.ty.is_text() && key.collation.is_none();
+        if !seen.insert(c) || !(key.ty.is_integer() || text) {
             return None;
         }
     }
@@ -1629,7 +1644,7 @@ pub(crate) fn estimator_bound_value(
         BoundSrc::Param(i) => plan_params::param_value(*i)
             .and_then(|c| const_source(&c, key_type, None))
             .map(Cow::Owned),
-        BoundSrc::Outer { .. } | BoundSrc::Sibling(_) => None,
+        BoundSrc::ParamOffset(..) | BoundSrc::Outer { .. } | BoundSrc::Sibling(_) => None,
         _ => Some(Cow::Borrowed(src)),
     }
 }
@@ -2380,7 +2395,7 @@ fn estimator_source_readable(src: &BoundSrc, reads_params: &mut bool) -> bool {
             *reads_params = true;
             true
         }
-        BoundSrc::Outer { .. } | BoundSrc::Sibling(_) => false,
+        BoundSrc::ParamOffset(..) | BoundSrc::Outer { .. } | BoundSrc::Sibling(_) => false,
         _ => true,
     }
 }
@@ -7715,12 +7730,13 @@ pub(crate) fn detect_pk_bound(
         };
         let mut terms = Vec::new();
         for filter in filters {
-            collect_bound_terms(
+            collect_bound_terms_inner(
                 filter,
                 &KeyMatch::Column(rel.offset + *ci),
                 ty,
                 coll.as_ref().map(|c| c.name.as_str()),
                 sibling_columns,
+                true,
                 &mut terms,
             );
         }
@@ -8047,10 +8063,22 @@ pub(crate) fn collect_bound_terms(
     sibling_columns: Option<&[(usize, usize)]>,
     terms: &mut Vec<BoundTerm>,
 ) {
+    collect_bound_terms_inner(e, key, pk_type, col_coll, sibling_columns, false, terms);
+}
+
+fn collect_bound_terms_inner(
+    e: &RExpr,
+    key: &KeyMatch,
+    pk_type: ScalarType,
+    col_coll: Option<&str>,
+    sibling_columns: Option<&[(usize, usize)]>,
+    offsets: bool,
+    terms: &mut Vec<BoundTerm>,
+) {
     match e {
         RExpr::And(l, r, _) => {
-            collect_bound_terms(l, key, pk_type, col_coll, sibling_columns, terms);
-            collect_bound_terms(r, key, pk_type, col_coll, sibling_columns, terms);
+            collect_bound_terms_inner(l, key, pk_type, col_coll, sibling_columns, offsets, terms);
+            collect_bound_terms_inner(r, key, pk_type, col_coll, sibling_columns, offsets, terms);
         }
         // `<>` is not a contiguous range, so it never seeds an index/PK bound — it stays in the
         // residual filter (a full scan + filter). Skipping it here keeps the deterministic cost
@@ -8083,10 +8111,28 @@ pub(crate) fn collect_bound_terms(
             let is_pk = |x: &RExpr| key.matches(x);
             // The key operand on either side (op flipped when it is on the right); the other side a
             // matching-type const-source. Anything else contributes no term.
+            let source = |x: &RExpr| {
+                if offsets
+                    && !matches!(op, CmpOp::Eq)
+                    && pk_type.is_integer()
+                    && let RExpr::Arith {
+                        op: arith @ (ArithOp::Add | ArithOp::Sub),
+                        result,
+                        lhs,
+                        rhs,
+                        kreg: None,
+                    } = x
+                    && *result == pk_type
+                    && let (RExpr::Param(i), RExpr::ConstInt(c)) = (lhs.as_ref(), rhs.as_ref())
+                {
+                    return Some(BoundSrc::ParamOffset(*i, *arith, *c));
+                }
+                const_source(x, pk_type, sibling_columns)
+            };
             let term = if is_pk(lhs) {
-                const_source(rhs, pk_type, sibling_columns).map(|src| BoundTerm { op: *op, src })
+                source(rhs).map(|src| BoundTerm { op: *op, src })
             } else if is_pk(rhs) {
-                const_source(lhs, pk_type, sibling_columns).map(|src| BoundTerm {
+                source(lhs).map(|src| BoundTerm {
                     op: flip_cmp(*op),
                     src,
                 })
@@ -9012,6 +9058,15 @@ pub(crate) fn encode_bound_key(
         BoundSrc::Float64(v) => encode_value_key(pk_ty, &Value::Float64(*v), coll),
         BoundSrc::Interval(iv) => BoundKey::Key(iv.encode_key()),
         BoundSrc::Param(i) => encode_value_key(pk_ty, &params[*i], coll),
+        BoundSrc::ParamOffset(i, op, c) => match params[*i] {
+            Value::Int(x) => match eval_arith(*op, x, *c, pk_ty) {
+                Ok(value) => encode_value_key(pk_ty, &value, coll),
+                // Keep the residual responsible for any reachable overflow.
+                Err(_) => BoundKey::OutOfRange,
+            },
+            Value::Null => BoundKey::Null,
+            _ => BoundKey::OutOfRange,
+        },
         // A correlated reference: column `index` of the enclosing row `level` hops out — the same
         // indexing the evaluator uses for `RExpr::OuterColumn` (innermost outer row is last).
         BoundSrc::Outer { level, index } => {

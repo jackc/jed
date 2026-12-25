@@ -833,6 +833,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			} else if ok && fold.selection.mode == leafMulti {
 				reuse := sharedAggregates(fold.specs, nil, meter, false)
 				multi := fold.bindMulti(accs, reuse)
+				multi.shareWideInput()
 				leaf = func(n *pnode, first, last int) (int, error) {
 					if n.packed == nil || !multi.eligible(n.packed.dirs) {
 						return 0, nil

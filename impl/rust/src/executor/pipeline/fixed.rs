@@ -27,6 +27,7 @@ pub(super) struct Comparison {
 enum Op {
     Stored(usize, i16, i128),
     Integer(IntegerInput),
+    Checked(ArithOp, Slot, Slot, ScalarType),
     Constant(i128),
     Binary(ArithOp, Slot, Slot, i128, i128, i64),
 }
@@ -39,6 +40,7 @@ enum Key {
     Integer(i64),
     Decimal(i128, u32),
     Binary(ArithOp, usize, usize),
+    Checked(ArithOp, usize, usize, usize),
 }
 
 #[derive(Default)]
@@ -88,7 +90,87 @@ fn aligned_work(a: Slot, b: Slot, x: i128, y: i128) -> u32 {
     work((digits(x) + scale - a.scale).max(digits(y) + scale - b.scale))
 }
 
+// Left-associated integer arithmetic in an exact aggregate. The slots
+// and the packed batch share the same checked operation at every step.
+pub(super) struct IntegerSeries {
+    pub first: IntegerInput,
+    pub steps: Vec<(ArithOp, IntegerInput, ScalarType)>,
+}
+
+#[inline]
+pub(super) fn checked_integer(
+    op: ArithOp,
+    ty: ScalarType,
+    x: i64,
+    y: i64,
+) -> std::result::Result<i64, ()> {
+    let value = match op {
+        ArithOp::Add => x.checked_add(y),
+        ArithOp::Sub => x.checked_sub(y),
+        ArithOp::Mul => x.checked_mul(y),
+        _ => unreachable!(),
+    };
+    value.filter(|&v| ty.in_range(v)).ok_or(())
+}
+
 impl Program {
+    // Only direct group operands admit these nodes. Other decimal
+    // programs retain their own arithmetic and variable-work rules.
+    pub fn bind_group(
+        &mut self,
+        expr: &RExpr,
+        types: &[ColType],
+        stage: &mut Bindings,
+    ) -> Option<Slot> {
+        let RExpr::Arith {
+            op,
+            lhs,
+            rhs,
+            result,
+            kreg: None,
+        } = expr
+        else {
+            return self.bind(expr, types, stage);
+        };
+        if !result.is_integer() {
+            return self.bind(expr, types, stage);
+        }
+        if !matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul) {
+            return None;
+        }
+        IntegerInput::bind(rhs, types)?;
+        let a = self.bind_group(lhs, types, stage)?;
+        let b = self.bind(rhs, types, stage)?;
+        stage.base += operator_cost(op.op_name());
+        let key = Key::Checked(*op, a.index, b.index, result.class_body_width());
+        let slot = *stage.slots.entry(key).or_insert_with(|| {
+            let slot = Slot {
+                index: self.ops.len(),
+                scale: 0,
+            };
+            self.ops.push(Op::Checked(*op, a, b, *result));
+            self.values.push(None);
+            slot
+        });
+        Some(slot)
+    }
+
+    pub fn series(&self, mut slot: Slot) -> Option<IntegerSeries> {
+        let mut steps = Vec::new();
+        while let Op::Checked(op, lhs, rhs, ty) = self.ops[slot.index] {
+            let Op::Integer(input) = self.ops[rhs.index] else {
+                return None;
+            };
+            steps.push((op, input, ty));
+            slot = lhs;
+        }
+        let Op::Integer(first) = self.ops[slot.index] else {
+            return None;
+        };
+        steps.reverse();
+        Some(IntegerSeries { first, steps })
+    }
+
     pub fn comparison(
         &mut self,
         op: CmpOp,
@@ -183,6 +265,7 @@ impl Program {
             Op::Integer(IntegerInput::Literal(n)) => Key::Integer(n),
             Op::Constant(n) => Key::Decimal(n, scale),
             Op::Binary(op, a, b, ..) => Key::Binary(op, a.index, b.index),
+            Op::Checked(..) => unreachable!("only group operands bind checked integer arithmetic"),
         };
         if let Some(&slot) = stage.slots.get(&key) {
             // Each occurrence owes variable work for non-NULL inputs.
@@ -226,6 +309,12 @@ impl Program {
                 }
                 Op::Integer(input) => row.read(input).map(i128::from),
                 Op::Constant(n) => Some(n),
+                Op::Checked(op, a, b, ty) => match (self.values[a.index], self.values[b.index]) {
+                    (Some(x), Some(y)) => {
+                        Some(i128::from(checked_integer(op, ty, x as i64, y as i64)?))
+                    }
+                    _ => None,
+                },
                 Op::Binary(op, a, b, fx, fy, unit) => {
                     let (Some(x), Some(y)) = (self.values[a.index], self.values[b.index]) else {
                         self.values[i] = None;
@@ -310,5 +399,28 @@ impl Total {
         } else {
             d.check_cap()?
         }))
+    }
+}
+
+/// Exact SUM over a bare integer input. At most i64::MAX i64 values
+/// fit in a signed 128-bit coefficient. No scratch program is required.
+#[derive(Default)]
+pub(in crate::executor) struct IntegerSum(Total);
+
+impl IntegerSum {
+    const INPUT: Slot = Slot { index: 0, scale: 0 };
+
+    pub fn add(&mut self, value: i64) -> Result<i64> {
+        self.0
+            .add(i128::from(value), Self::INPUT)
+            .map_err(|_| overflow(ScalarType::Int64))?;
+        Ok(self.0.charge)
+    }
+
+    pub fn finish(self) -> Result<Value> {
+        Ok(self
+            .0
+            .finish(Self::INPUT, false)?
+            .map_or(Value::Null, Value::Decimal))
     }
 }

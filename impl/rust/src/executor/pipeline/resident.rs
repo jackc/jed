@@ -551,14 +551,14 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         m.checkpoint()?;
         if decimal {
             let frame = &input.keys[i].frame;
-            m.charge(cost * frame.len().saturating_sub(4).max(1) as i64);
+            m.charge(cost * hash_join_work(frame.len().saturating_sub(4) as i64));
             return Ok((!frame.is_empty()).then(|| (hash_join_fnv1a(frame), frame.len())));
         }
         let Some(x) = v else {
             m.charge(cost);
             return Ok(None);
         };
-        m.charge(cost * len as i64);
+        m.charge(cost * hash_join_work(len as i64));
         // A single framed integer. Preserve the same collision buckets
         // and comparison charges as the spill-capable table.
         let mut frame = [0u8; 12];
@@ -602,7 +602,7 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
                 } else {
                     size
                 };
-                m.charge(COSTS.hash_probe * work as i64);
+                m.charge(COSTS.hash_probe * hash_join_work(work as i64));
                 if equal(j) {
                     candidates += build_row + build.extra(j);
                 }

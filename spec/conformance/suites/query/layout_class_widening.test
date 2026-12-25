@@ -148,12 +148,12 @@ EXPLAIN SELECT count(*) FROM ja JOIN jb ON ja.d = jb.d
 Aggregate
 groups=0 aggs=1
 1
-20103
+12153
 1
 Hash Join
 inner; keys=1; on:conjuncts=1
 450
-19652
+11702
 2
 Scan ja
 Full scan; touched=1
@@ -165,7 +165,7 @@ Full scan; touched=1
 300
 301
 
-# cost: 208203
+# cost: 72003
 query I nosort
 SELECT count(*) FROM ja JOIN jb ON ja.d = jb.d
 ----

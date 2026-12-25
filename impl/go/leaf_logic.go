@@ -10,6 +10,7 @@ import (
 // A single integer comparison can also be fused into an aggregate
 // run. Other consumers use selectRows for every supported filter.
 type leafFilter struct {
+	wide       *wideWindow
 	predicate  int // integer comparison column, -1 otherwise
 	selection  rangeFold32
 	logic      *leafPredicate
@@ -278,7 +279,23 @@ func (c *batchColumn) storeTruth(t leafTruth) {
 	}
 }
 
+// A compound filter and its aggregate may share one restored i64
+// column. Populate only on the first comparison reached in this batch.
+type wideWindow struct {
+	column int
+	loaded bool
+	values [typedBatchRows]uint64
+}
+
+func (p *leafPredicate) comparesInteger(c int) bool {
+	if p.left != nil {
+		return p.left.comparesInteger(c) || p.right != nil && p.right.comparesInteger(c)
+	}
+	return p.kind == reCompare && p.column == c && !p.floating && p.bytes == nil && p.computed == nil
+}
+
 type predicateBatch struct {
+	wide        *wideWindow
 	regions     []paxRegion
 	first, rows int
 	charge      int64
@@ -323,7 +340,10 @@ func (p *leafFilter) selectRows(l *paxLeaf, first, rows int, match *[32]byte) (i
 		kept, _ := c.selectRows(first, rows, p.selection, nil, match)
 		return kept, int64(rows) * p.selection.charge, true
 	}
-	b := predicateBatch{regions: l.regions, first: first, rows: rows}
+	b := predicateBatch{regions: l.regions, first: first, rows: rows, wide: p.wide}
+	if b.wide != nil {
+		b.wide.loaded = false
+	}
 	if p.native != nil {
 		p.native.load(l, first, rows)
 		b.native = &p.native.batch
@@ -435,6 +455,12 @@ func (p *leafPredicate) numeric(b *predicateBatch, active *[4]uint64) leafTruth 
 	if p.kind == reCompare {
 		if p.floating {
 			r.matchFloat(b.first, b.rows, p.test, &match)
+		} else if w := b.wide; w != nil && w.column == p.column {
+			if !w.loaded {
+				r.unpack64(b.first, b.first+b.rows, &w.values)
+				w.loaded = true
+			}
+			matchWide(w.values[:b.rows], p.test, &match)
 		} else {
 			r.matchInteger(b.first, b.rows, p.test, &match)
 		}

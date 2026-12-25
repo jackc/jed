@@ -858,7 +858,7 @@ impl Engine {
         &self,
         ast: &Statement,
         params: &[Value],
-        cache: Option<&std::cell::RefCell<Option<CachedPlan>>>,
+        cache: Option<&PreparedCache>,
     ) -> Result<Option<Rows>> {
         if !self.session.capture_plan {
             return self.open_scan(ast, params, cache);
@@ -875,16 +875,17 @@ impl Engine {
         &self,
         ast: &Statement,
         params: &[Value],
-        cache: Option<&std::cell::RefCell<Option<CachedPlan>>>,
+        cache: Option<&PreparedCache>,
     ) -> Result<Option<Rows>> {
         // Only a bare top-level SELECT is a scan lane: a set operation / WITH / VALUES / DML is
         // blocking or not a scan; a write-classified SELECT (a sequence mutator) buffers too.
         let Statement::Select(sel) = ast else {
             return Ok(None);
         };
-        if self.stmt_is_write_with_views(ast) {
+        if self.query_is_write(ast, cache) {
             return Ok(None);
         }
+        let cache = cache.map(|c| &c.scan);
         let from_committed = {
             let snap = self.read_snap();
             std::ptr::eq(snap, &self.committed)
@@ -901,7 +902,9 @@ impl Engine {
             let hit = {
                 let cached = cell.borrow();
                 match cached.as_ref().filter(|cp| {
-                    std::sync::Weak::ptr_eq(&cp.core, &std::sync::Arc::downgrade(core))
+                    // The cached Weak keeps the allocation identity alive.
+                    // Comparing addresses needs no strong or weak count update.
+                    std::ptr::eq(cp.core.as_ptr(), std::sync::Arc::as_ptr(core))
                         && self.estimator_inputs_match(&cp.plan, &cp.inputs)
                 }) {
                     None => None,
@@ -1043,9 +1046,16 @@ impl Engine {
         // Fill only from committed state, so a working transaction can consume an entry whose exact
         // signature matches but can never publish its working revision into the committed cache slot.
         // Also require a reusable plan and a core identity (a bare/transient engine never fills).
-        let inputs = self.estimator_inputs(&probe);
-        let cacheable =
-            from_committed && !uncacheable && self.plan_cacheable(&probe) && inputs.is_some();
+        let inputs = if cache.is_some()
+            && self.core.is_some()
+            && from_committed
+            && !uncacheable
+            && self.plan_cacheable(&probe)
+        {
+            self.estimator_inputs(&probe)
+        } else {
+            None
+        };
         // Fold globally-uncorrelated subqueries (in the executed plan) to constants (at top level
         // every surviving subquery is uncorrelated) so the per-row eval re-enters nothing — keeping
         // the cursor self-contained. The fold's own cost was already charged to the shared lifetime
@@ -1065,7 +1075,10 @@ impl Engine {
                 (std::rc::Rc::clone(&probe), probe, Vec::new())
             }
             Some((mut sp, custom_uncacheable)) => {
-                let reusable = sensitive && !custom_uncacheable && self.plan_cacheable(&sp);
+                let reusable = inputs.is_some()
+                    && sensitive
+                    && !custom_uncacheable
+                    && self.plan_cacheable(&sp);
                 self.fold_uncorrelated_in_select(
                     &mut sp,
                     &bound_params,
@@ -1086,11 +1099,11 @@ impl Engine {
             }
         };
         let metadata = ResultMetadata::from_plan(&plan);
-        if let (Some(cell), true, Some(core)) = (cache, cacheable, &self.core) {
+        if let (Some(cell), Some(inputs), Some(core)) = (cache, inputs, &self.core) {
             *cell.borrow_mut() = Some(CachedPlan {
                 captured: reusable_plan,
                 core: std::sync::Arc::downgrade(core),
-                inputs: inputs.expect("cacheable plans have estimator inputs"),
+                inputs,
                 plan: probe,
                 param_types: ptys,
                 param_labels: labels,
@@ -1385,7 +1398,7 @@ impl Engine {
                 && std::sync::Arc::ptr_eq(&snap.estimator_identity, &want.database)
                 && snap.cat_gen == want.cat_gen
                 && std::sync::Arc::ptr_eq(
-                    &snap.estimator_revision_by_key(&want.table),
+                    snap.estimator_revision_by_key(&want.table),
                     &want.revision,
                 )
         })
@@ -1412,16 +1425,15 @@ impl Engine {
     ) -> Result<Option<Rows>> {
         // A write-classified statement (a data-modifying WITH, a sequence mutator) must take the write
         // gate and never streams (streaming.md §7 / sequences.md §4).
-        if self.stmt_is_write_with_views(ast) {
+        if self.query_is_write(ast, cache) {
             return Ok(None);
         }
         let query = match ast {
             Statement::SetOp(so) => DeferredQuery::SetOp(so.clone()),
             Statement::With(wq) => {
                 if let (Some(slot), Some(core), true) = (cache, &self.core, params.is_empty()) {
-                    let core = std::sync::Arc::downgrade(core);
                     let hit = slot.with.borrow().clone().filter(|c| {
-                        std::sync::Weak::ptr_eq(&c.core, &core)
+                        std::ptr::eq(c.core.as_ptr(), std::sync::Arc::as_ptr(core))
                             && expanded_input(&c.plan.body)
                                 .is_some_and(|sp| self.estimator_inputs_match(sp, &c.inputs))
                     });
@@ -1431,7 +1443,7 @@ impl Engine {
                         let fill =
                             std::ptr::eq(self.read_snap(), &self.committed).then(|| WithFill {
                                 slot: slot.with.clone(),
-                                core,
+                                core: std::sync::Arc::downgrade(core),
                             });
                         DeferredQuery::With(wq.clone(), fill)
                     }
@@ -2740,6 +2752,8 @@ impl Engine {
                         let cover = snap
                             .table(&rel.table_name)
                             .and_then(|t| IntegerCover::new(t, &ib.name_key, touched));
+                        let mut slots = store.index_slots();
+                        let spillable = store.any_spillable_touched(touched);
                         let height = store.height();
                         meter.charge_block(index.overlap_node_count(&bound), 0);
                         index.scan_range(&bound, &mut |key, _| {
@@ -2752,15 +2766,21 @@ impl Engine {
                                 })?;
                                 (row, height, 0)
                             } else {
-                                let (row, pages, slabs) = store.get_with_units_touched(
-                                    index_entry_row_key(key, prefix, &ib.suffix),
-                                    touched,
-                                )?;
-                                let mut row = row.ok_or_else(|| {
-                                    crate::error::EngineError::data_corrupted(
-                                        "an index entry references a stored row",
-                                    )
-                                })?;
+                                let pk = ib.gather_key(key, prefix, store.shape().key_len);
+                                let (leaf, slot) = slots.locate(pk)?;
+                                let mut row = leaf.row_at_masked(slot, touched)?;
+                                let mut pages = height;
+                                let mut slabs = 0;
+                                if spillable {
+                                    let units = leaf.record_scan_units(
+                                        slot,
+                                        store.shape(),
+                                        store.cap(),
+                                        touched,
+                                    );
+                                    pages += units.pages;
+                                    slabs = units.decompress;
+                                }
                                 store.resolve_columns_buffering(&mut row, touched, buffer)?;
                                 (row, pages, slabs)
                             };

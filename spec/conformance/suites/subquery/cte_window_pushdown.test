@@ -240,7 +240,7 @@ SELECT d.id, d.k, d.n FROM (SELECT id, k, count(*) OVER (PARTITION BY k) AS n FR
 4
 
 # An ON conjunct over the window body's partition key moves below the window too.
-# cost: 137
+# cost: 112
 query III nosort
 SELECT u.id, d.id, d.rn FROM u JOIN (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id DESC) AS rn FROM t) d ON d.k = u.id AND d.k = 2 ORDER BY d.id
 ----
@@ -303,7 +303,7 @@ WITH c AS MATERIALIZED (SELECT id, k, v FROM t) SELECT * FROM c WHERE c.id = 5
 NULL
 
 # Two references materialize the CTE; each reference filters the buffer (scan pushdown only).
-# cost: 164
+# cost: 170
 query II nosort
 WITH c AS (SELECT id, k FROM t) SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.k = c2.k WHERE c1.id = 3 AND c2.id > 6 ORDER BY c2.id
 ----
@@ -311,7 +311,7 @@ WITH c AS (SELECT id, k FROM t) SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.k 
 9
 
 # NOT MATERIALIZED with two references runs the body at each reference, but takes no pushdown.
-# cost: 117
+# cost: 123
 query II nosort
 WITH c AS NOT MATERIALIZED (SELECT id, k FROM t) SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.k = c2.k WHERE c1.id = 3 AND c2.id > 6 ORDER BY c2.id
 ----

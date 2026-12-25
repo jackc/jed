@@ -1040,7 +1040,10 @@ fn statistics_bound_value(src: &BoundSrc, col: &Type) -> Option<Value> {
         BoundSrc::Float64(value) => Value::Float64(*value),
         BoundSrc::Interval(value) => Value::Interval(*value),
         BoundSrc::Null => Value::Null,
-        BoundSrc::Param(_) | BoundSrc::Outer { .. } | BoundSrc::Sibling(_) => return None,
+        BoundSrc::Param(_)
+        | BoundSrc::ParamOffset(..)
+        | BoundSrc::Outer { .. }
+        | BoundSrc::Sibling(_) => return None,
     })
 }
 

@@ -1332,7 +1332,7 @@ test('the explain page shows an ON conjunct pushed to the NULL-extended side', a
   await page.goto('./docs/sql/explain/');
   // `c.id > 5` runs in the scan of comments; the LEFT join keeps one ON conjunct (§3.3).
   const panel = livePanel(page, 'onPushdown');
-  await expect(panel.getByTestId('result-rows')).toContainText('left; on:conjuncts=1');
+  await expect(panel.getByTestId('result-rows')).toContainText('left; keys=1; on:conjuncts=1');
   await expect(panel.getByTestId('result-rows')).toContainText('filter:conjuncts=1');
 });
 

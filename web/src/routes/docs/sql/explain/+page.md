@@ -244,8 +244,10 @@ corresponding issue by its primary key.
 
 At an eligible `INNER` equality step, jed compares an in-memory `Hash Join` in each legal physical
 orientation with its nested-loop and INL alternatives. The selected physical inner is the hash
-build and the accumulated left prefix is the probe. Bare same-type `ON` column equalities become hash keys;
-multiple keys follow source order. NULL keys never match, and the complete `ON` predicate is still
+build and the accumulated left prefix is the probe. Equalities between columns of the same type
+can supply hash keys. The planner recognizes integer identities such as `a.id + 0 = b.id`
+and matching widening casts when it can prove equality is preserved across the full input
+domain. Multiple keys follow source order. NULL keys never match, and the complete `ON` predicate is still
 checked on candidates. `keys=N` makes the choice visible. `LEFT` joins retain their authored order,
 and a `CROSS JOIN ... WHERE a = b` is not rewritten into hash form. The query below pairs issues opened on the same day.
 
@@ -377,8 +379,8 @@ combined column holds.
 
 The same applies to a join's `ON`: a condition on one table moves to that table when the join allows
 it — either side of an inner join, or the side an outer join fills with NULLs. Here `c.id > 5` only
-decides which comments can match, so it bounds the scan of `comments`. The join keeps
-`i.id = c.issue_id`, and issues without matching comments are still returned with NULLs. A condition on
+decides which comments can match, so it bounds the scan of `comments`. In this example the
+hash join keeps `i.id = c.issue_id` as its one key (`keys=1`), and issues without matching comments are still returned with NULLs. A condition on
 the side an outer join preserves stays in the `ON`.
 
 <LiveSql demo="onPushdown" query={onPushdown} rows={4} />

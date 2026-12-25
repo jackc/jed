@@ -7752,6 +7752,32 @@ impl PackedLeaf {
         nulls
     }
 
+    /// Transpose the stored MSB-first bitmap to selection order, aligned
+    /// to the first row of this window. Bits past the window are inactive.
+    pub(crate) fn integer_nulls(&self, c: usize, r: std::ops::Range<usize>) -> [u64; 4] {
+        debug_assert!(r.len() <= 256);
+        let mut out = [0; 4];
+        let bitmap = match self.dirs.regions[c] {
+            RegionDir::Elided { .. } => return out,
+            RegionDir::Fixed { bitmap, .. } | RegionDir::For { bitmap, .. } => bitmap,
+            _ => unreachable!("integer column"),
+        };
+        let first = r.start / 8;
+        let bytes = &self.payload()[bitmap + first..bitmap + r.end.div_ceil(8)];
+        let shift = r.start % 8;
+        for (word, chunk) in out.iter_mut().zip(bytes.chunks(8)) {
+            let mut buf = [0; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            *word = u64::from_be_bytes(buf).reverse_bits() >> shift;
+        }
+        if shift != 0 {
+            for (word, &carry) in out.iter_mut().zip(bytes.iter().skip(8).step_by(8)) {
+                *word |= u64::from(carry.reverse_bits()) << (64 - shift);
+            }
+        }
+        out
+    }
+
     /// A 16/32-bit integer run as a signed origin and unsigned
     /// offsets. Leave exceptional and key-backed layouts to integer_slot.
     pub(crate) fn integer_run(
@@ -13911,5 +13937,78 @@ mod tests {
         let mut long = bits.clone();
         long.push(0);
         corrupt(&leaf(&long), &bool_shape, "a long extent");
+    }
+
+    #[test]
+    fn packed_integer_nulls_follow_unaligned_windows() {
+        // The two columns have different NULL patterns. One spans the
+        // entire signed domain, the other has a single large exception.
+        let rows: Vec<[Value; 2]> = (0..264)
+            .map(|i| {
+                let a = match i % 11 {
+                    0 | 3 => Value::Null,
+                    1 | 7 => Value::Int(i64::MAX),
+                    _ => Value::Int(i64::MIN),
+                };
+                let b = match i {
+                    129 => Value::Int(i64::MAX),
+                    _ if i % 64 < 6 => Value::Null,
+                    _ => Value::Int(i),
+                };
+                [a, b]
+            })
+            .collect();
+        let keys: Vec<_> = (0..rows.len() as u32).map(u32::to_be_bytes).collect();
+        let refs: Vec<_> = rows.iter().map(|row| row.as_slice()).collect();
+        let shape = Arc::new(LeafShape::plain(vec![
+            ColType::Scalar(ScalarType::Int64);
+            2
+        ]));
+        let payload = encode_leaf_pax(
+            &shape,
+            &keys,
+            &refs,
+            Sealer::plain(8192),
+            &mut || unreachable!("fixed integers never spill"),
+            &mut Vec::new(),
+            &mut ChainSource::resident(),
+            None,
+        )
+        .unwrap();
+        let block = make_page(8192, PAGE_LEAF, rows.len() as u32, 0, &payload);
+        let node = decode_leaf_node(
+            Arc::new(block),
+            PageRef::plain(2),
+            shape,
+            std::sync::Weak::new(),
+            Cap::plain(8192),
+        )
+        .unwrap();
+        let packed = node.packed.as_ref().unwrap();
+
+        for c in 0..2 {
+            for start in 0..8 {
+                for len in [1, 63, 64, 65, 129, 191, 255, 256] {
+                    let span = start..start + len;
+                    let bits = packed.integer_nulls(c, span.clone());
+                    let mut xs = [0; 256];
+                    assert!(packed.decode_group_integers(c, span.clone(), &mut xs[..len]));
+                    // MAX and NULL decode to the same word. Only the
+                    // separate bitmap can distinguish them reliably.
+                    for (j, row) in rows[span].iter().enumerate() {
+                        let missing = bits[j / 64] & (1 << (j % 64)) != 0;
+                        let actual = if missing {
+                            Value::Null
+                        } else {
+                            Value::Int(xs[j])
+                        };
+                        assert_eq!(
+                            actual, row[c],
+                            "column {c} start {start} len {len} lane {j}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

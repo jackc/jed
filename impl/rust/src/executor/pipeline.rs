@@ -4,6 +4,7 @@ use super::*;
 mod chain;
 pub(crate) use chain::{GroupOutput, direct};
 mod fixed;
+pub(super) use fixed::IntegerSum;
 mod owned;
 mod positions;
 pub(super) mod resident;

@@ -4,15 +4,23 @@ use super::{CmpOp, Mask, NULL, Test, Truth};
 use std::arch::x86_64::*;
 
 #[target_feature(enable = "avx2")]
-pub(super) fn evaluate(test: &Test, values: &[i64], active: Mask) -> Truth {
-    // Express all ordered tests as x < limit. Even a saturated limit
-    // exceeds every admitted (signed 16/32-bit) non-NULL input.
+pub(super) fn evaluate(test: &Test, values: &[i64], active: Mask, validity: Option<Mask>) -> Truth {
+    if let (Test::Null(negated), Some(bits)) = (test, validity) {
+        let yes = std::array::from_fn(|i| active[i] & if *negated { !bits[i] } else { bits[i] });
+        return Truth {
+            yes,
+            no: std::array::from_fn(|i| active[i] & !yes[i]),
+        };
+    }
+    // Reverse the comparison for > and <=. Adding one to the
+    // threshold cannot represent the inclusive upper endpoint of i64.
+    let reverse = matches!(test,Test::Compare(t) if matches!(t.op,CmpOp::Le|CmpOp::Gt));
     let (limit, equal, negate) = match test {
         Test::Null(negated) => (NULL, true, *negated),
         Test::Compare(t) => match t.op {
             CmpOp::Eq | CmpOp::Ne => (t.rhs, true, t.op == CmpOp::Ne),
             CmpOp::Lt | CmpOp::Ge => (t.rhs, false, t.op == CmpOp::Ge),
-            CmpOp::Le | CmpOp::Gt => (t.rhs.saturating_add(1), false, t.op == CmpOp::Gt),
+            CmpOp::Le | CmpOp::Gt => (t.rhs, false, t.op == CmpOp::Le),
         },
     };
     let pivot = _mm256_set1_epi64x(limit);
@@ -31,6 +39,8 @@ pub(super) fn evaluate(test: &Test, values: &[i64], active: Mask) -> Truth {
             let x = _mm256_setr_epi64x(a, b, c, d);
             let pass = if equal {
                 _mm256_cmpeq_epi64(x, pivot)
+            } else if reverse {
+                _mm256_cmpgt_epi64(x, pivot)
             } else {
                 _mm256_cmpgt_epi64(pivot, x)
             };
@@ -41,7 +51,7 @@ pub(super) fn evaluate(test: &Test, values: &[i64], active: Mask) -> Truth {
         let known = if matches!(test, Test::Null(_)) {
             word
         } else {
-            word & !nulls
+            word & !validity.map_or(nulls, |bits| bits[i])
         };
         if negate {
             hits = !hits;

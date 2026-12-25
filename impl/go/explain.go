@@ -1441,6 +1441,12 @@ func renderBoundSrc(e *rExpr) string {
 		return "?"
 	}
 	switch e.kind {
+	case reArith:
+		op := "+"
+		if e.op == opSub {
+			op = "-"
+		}
+		return "(" + renderBoundSrc(e.lhs) + " " + op + " " + renderBoundSrc(e.rhs) + ")"
 	case reParam:
 		return "$" + strconv.Itoa(e.index+1)
 	case reOuterColumn:

@@ -9,10 +9,8 @@
 # (§2), the cost is part of the shared contract and is asserted in the conformance
 # corpus (the `# cost:` directive — conformance.md). Enforcement (a caller-set ceiling
 # + a deterministic abort) has LANDED: a handle's `max_cost` aborts a statement with
-# `54P01` the instant accrued cost reaches it (spec/design/cost.md §6, api.md §8); this
-# table only defines the unit weights the seam accrues. Weights are uniform (all 1) for
-# this slice — the point is that the seam reads them from DATA, tunable later with no
-# code change.
+# `54P01` at deterministic work checkpoints (spec/design/cost.md §6, api.md §8); this
+# table only defines the unit weights the seam accrues. All cores consume the same weights.
 
 schema_version = 1
 
@@ -73,7 +71,7 @@ event  = "one row read from a table store during a scan"
 [[unit]]
 id     = "statistics_value"
 weight = 1
-event  = "one canonical value/key byte inspected while ANALYZE collects a column statistic (NULL contributes one unit)"
+event  = "one canonical value/key byte inspected while ANALYZE collects a column statistic (NULL contributes one block)"
 # P9 (../design/statistics.md §4). ANALYZE scans one requested column at a time and charges
 # max(1, canonical_width) before hashing/sampling each row: the order-preserving comparison-key
 # bytes for a distribution-eligible value, ordinary canonical value-body bytes otherwise, and one
@@ -173,10 +171,11 @@ event  = "one function/operator (interior expression node) evaluation"
 
 [[unit]]
 id     = "hash_build"
-weight = 1
-event  = "one canonical join-key byte processed while building a hash table (NULL contributes one unit)"
-# A hash JOIN builds the right/FROM-order input. For every selected equality key of every build row,
-# it charges max(1, encoded_key_len) before inserting the non-NULL tuple. The encoding is the shared
+weight = 6
+event  = "one started four-byte block of canonical join key processed while building a hash table (NULL contributes one block)"
+# A hash JOIN builds its physical inner. Build blocks pay for retaining the key
+# and populating buckets. A probe visits existing state. For every selected equality key of every build row,
+# it charges max(1, ceil(encoded_key_len / 4)) before inserting the non-NULL tuple. The encoding is the shared
 # order-preserving key encoding, so the count is deterministic across cores; the minimum-one rule
 # meters NULL inspection even though SQL NULL keys are not inserted. This unit replaces no expression
 # cost: the full ON predicate is still re-evaluated for bucket candidates (../design/cost.md §3).
@@ -184,10 +183,10 @@ event  = "one canonical join-key byte processed while building a hash table (NUL
 [[unit]]
 id     = "hash_probe"
 weight = 1
-event  = "one canonical join-key byte processed while probing or verifying a hash bucket (NULL contributes one unit)"
-# The probe-side twin of hash_build. For every selected equality key of every left/FROM-order row,
-# it charges max(1, encoded_key_len); any NULL component makes the probe miss after all components
-# have been inspected. Every bucket entry additionally charges max(1, min(probe_len, entry_len))
+event  = "one started four-byte block of canonical join key processed while probing or verifying a hash bucket (NULL contributes one block)"
+# The probe-side twin of hash_build. For every selected equality key of every probe row,
+# it charges max(1, ceil(encoded_key_len / 4)); any NULL component makes the probe miss after all components
+# have been inspected. Every bucket entry additionally charges max(1, ceil(min(probe_len, entry_len) / 4))
 # before its full-byte collision check. Candidate ON evaluation and output use their ordinary
 # operator_eval / row_produced units.
 

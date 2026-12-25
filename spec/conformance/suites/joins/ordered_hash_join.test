@@ -37,8 +37,8 @@ WHERE a.id>50 ORDER BY b.tag DESC NULLS LAST,a.id,b.id DESC LIMIT 5 OFFSET 9
 # A finite account retains the logical sorted rows including all keys
 # and payloads outside the requested window.
 # max_query_memory_bytes: 4000000
-# max_cost: 58055
-# cost: 58054
+# max_cost: 38353
+# cost: 38352
 query III nosort
 WITH c AS MATERIALIZED (SELECT id,k FROM a)
 SELECT c.id,b.id,c.id+b.id FROM c JOIN b ON c.k=b.k AND c.id<>b.id
@@ -61,8 +61,8 @@ WHERE c.id>50 ORDER BY b.tag DESC NULLS LAST,c.id,b.id DESC LIMIT 5 OFFSET 9
 622
 
 # max_query_memory_bytes: 4000000
-# max_cost: 50037
-# cost: 50036
+# max_cost: 28385
+# cost: 28384
 query II nosort
 WITH c AS MATERIALIZED (SELECT id,k FROM a)
 SELECT count(*),count(b.id) FROM c LEFT JOIN b ON c.k=b.k AND c.id<b.id

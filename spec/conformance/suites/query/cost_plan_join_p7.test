@@ -189,7 +189,7 @@ EXPLAIN SELECT i.id, d.id FROM p7_ix i LEFT JOIN p7_drv d ON i.id = d.ixid
 Hash Join
 left; keys=1; on:conjuncts=1
 20
-146
+86
 1
 Scan p7_ix
 Full scan; touched=1
@@ -224,7 +224,7 @@ EXPLAIN SELECT a.id, b.id FROM p7_ha a JOIN p7_hb b ON a.k = b.k
 Hash Join
 inner; keys=1; on:conjuncts=1
 1
-112
+96
 1
 Scan p7_ha
 Full scan; touched=2
@@ -236,7 +236,7 @@ Full scan; touched=2
 10
 11
 
-# cost: 282
+# cost: 212
 query II nosort
 SELECT a.id, b.id FROM p7_ha a JOIN p7_hb b ON a.k = b.k ORDER BY a.id
 ----

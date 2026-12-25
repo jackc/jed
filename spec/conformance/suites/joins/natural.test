@@ -53,7 +53,7 @@ SELECT k, x, y FROM a NATURAL JOIN b ORDER BY k
 
 # NATURAL LEFT JOIN: every left row kept; unmatched-left k=1 keeps the left value.
 # names: k, x, y
-# cost: 77
+# cost: 62
 query III nosort
 SELECT k, x, y FROM a NATURAL LEFT JOIN b ORDER BY k
 ----

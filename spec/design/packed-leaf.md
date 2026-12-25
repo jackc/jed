@@ -533,7 +533,12 @@ expanded row vectors.
      row order, and independent operand nullness. Use the slot reader for
      unsupported layouts, key-backed values and pending writes.
 
-     For grouping, signed 64-bit values can use the same bounded windows.
+     Selection, projection, whole-table reductions and grouping may share
+     the same signed integer windows through 64 bits. Keep validity separate
+     for full-width comparisons. A NULL test can use the column bitmap alone.
+     Carry the selection into each consumer in source order. A numeric
+     representation with a narrower exact range must decline the window
+     before committing results or charges if a value is unrepresentable.
      All bit patterns are valid, so resolve any ambiguous marker against
      the NULL bitmap. For a patched base-plus-offset region, decode the
      ordinary offsets and replace only the exception positions in this

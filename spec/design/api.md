@@ -426,6 +426,15 @@ a host that wants to retry closes a clone.)
 - One-shot convenience: `db.execute(sql, params)` (command tag) / `db.query(sql, params)` (cursor)
   are sugar for prepare-then-run (autocommit). The internal free function `execute(db, sql)` (zero
   parameters, kept for the conformance harnesses / white-box tests) drains the same `query` seam.
+- **Routing.** A prepared statement may record whether its immutable syntax
+  contains a write, including sequence mutation or data-modifying WITH.
+  Recheck view bodies in the executing session against the visible catalog
+  after every refresh. Never memoize a privilege decision, pin, budget or
+  transaction state. An ad hoc query need not construct cache signatures.
+  A scalar integer already supplied as an integer and within its declared
+  range can be copied directly when binding. Preserve argument order,
+  range errors and the caller's ownership of the input.
+
 - **Plan cache.** A prepared query caches its **resolved plan** (not just the parsed AST) and
   reuses it across executes, so a repeated query skips planning entirely — the dominant
   cost of a trivial-plan / high-frequency lookup (planning is ~⅔ of a point lookup's latency and

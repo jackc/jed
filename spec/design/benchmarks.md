@@ -53,6 +53,27 @@ Rust as the calibration targets for the [shared work model](cost.md#one-model-of
 Report each core separately. Validate TypeScript against the same plans and
 charges and track its performance independently.
 
+**Integer execution and join controls.** Keep the historical SQL of
+`hash_join_nested_fallback`, `join_reverse_nested_fallback` and the two
+`*_pushdown_join_residual` queries. Their names describe earlier plans.
+A single integer identity in ON now exposes the join key. Use the
+[derived-predicate tests](../../scripts/norec_derived.rb) for a
+nested-loop comparison. Inspect the actual plan before attributing time
+to an operator.
+
+- Compare `control_join_identity` with the bare and expression-key joins.
+  Compare `control_pk_offset` with `control_pk_range`. Both range queries
+  return 16 rows. They exercise opposite ends of a parameterized interval.
+- `control_route_prepared` returns six expressions from one primary-key hit.
+  Use `point_lookup_pk` to check the effect on a simple prepared query.
+- `index_gather_text_sum` reads a non-covering integer value for each
+  matching text key. Keep the scattered integer-key `secondary_amount_range`
+  and `secondary_amount_lookup` cases alongside it to check the cost of
+  attempting to reuse a previous leaf.
+- `full_scan_logic_wide` shares a bigint between a compound predicate
+  and a reduction. `full_scan_group_pair_expression` groups a checked
+  expression total by two integer keys, including NULLs.
+
 **Go packed numeric folds.** `mise run bench:go-leaves` builds one Go 1.28
 executable and compares default SIMD dispatch with software emulation
 (`GODEBUG=simd=0`). On machines without supported hardware both runs use
@@ -66,7 +87,7 @@ except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. The
 scratch size except for the suffixes `plain`, `cross` and `all`. The
 `full_scan_multi_` queries use scratch tables for `cross`, `offsets`
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
-`nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
+`nested`, `wide` and `empty`. All `full_scan_group_`, `full_scan_text_`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
 `full_scan_sort_`, `full_scan_small_`, `full_scan_wide_`, `full_scan_float_`,
 `full_scan_fgroup_`, `full_scan_tgroup_`, `full_scan_mgroup_`, `full_scan_egroup_`,

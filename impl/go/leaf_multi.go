@@ -88,6 +88,21 @@ func (f *leafPlan) bindMulti(accs []*acc, reuse aggregateReuse) *multiFold {
 	return p
 }
 
+// Called once for a whole-table fold. A grouped fold consumes
+// each group's selection separately and needs no per-group scratch.
+func (p *multiFold) shareWideInput() {
+	if p.logic == nil || p.logic.left == nil || p.operands != nil || p.native != nil {
+		return
+	}
+	for i := range p.inputs {
+		c := &p.inputs[i]
+		if !c.slots && !c.floating && (c.sum || c.extrema) && c.ty.Scalar.isClass(layoutInt64) && p.logic.comparesInteger(c.index) {
+			p.wide = &wideWindow{column: c.index}
+			return
+		}
+	}
+}
+
 func (p *multiFold) eligible(l *paxLeaf) bool {
 	regions := l.regions
 	for i := range p.inputs {
@@ -229,6 +244,14 @@ func (p *multiFold) accumulate(regions []paxRegion, first, end int, match *[32]b
 		col := &p.inputs[i]
 		if col.native != nil {
 			if err := col.foldBatch(col.native, p.operands.batch.rows, selected, m); err != nil {
+				return err
+			}
+			continue
+		}
+		if w := p.wide; w != nil && w.loaded && w.column == col.index {
+			var present [32]byte
+			count := selectedBitmap(end-first, regions[col.index].bitmap, first, selected, 0, &present)
+			if err := col.reduce64(w.values[:end-first], &present, count, m); err != nil {
 				return err
 			}
 			continue

@@ -1,6 +1,6 @@
 // Column position readers for the resident part of bounded execution.
 // The caller rewinds a declined attempt before opening any scratch files.
-import { chargeOrderInput } from "./key_meter.ts";
+import { chargeOrderInput, hashJoinWork } from "./key_meter.ts";
 import { cancellationCheckpoint } from "./cancel.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import type { Meter } from "./cost.ts";
@@ -469,7 +469,7 @@ function* join(
     m.guard();
     if (decimal) {
       const bytes = input.keys[i]!.frame;
-      m.charge(cost * BigInt(Math.max(1, bytes.length - 4)));
+      m.charge(cost * hashJoinWork(bytes.length - 4));
       return bytes.length ? bytes : null;
     }
     if (x === NULL_INTEGER) {
@@ -477,7 +477,7 @@ function* join(
       return null;
     }
     encodeIntInto(frame, 4, ty, BigInt(x));
-    m.charge(cost * BigInt(len));
+    m.charge(cost * hashJoinWork(len));
     return frame;
   }
   for (let i = 0; i < build.n; i++) {
@@ -520,7 +520,7 @@ function* join(
         if (shouldCooperate()) yield COOPERATE;
         m.guard();
         const work = decimal ? Math.min(k.length, build.keys[j]!.frame.length) : k.length;
-        m.charge(COSTS.hashProbe * BigInt(work));
+        m.charge(COSTS.hashProbe * hashJoinWork(work));
         if (equal(j, k, x)) candidates += decimal ? buildRow + build.extra(j) : buildRow;
       }
       if (!b.phase(running, bytes, candidates, joined)) return null;

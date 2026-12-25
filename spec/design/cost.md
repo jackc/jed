@@ -817,7 +817,10 @@ finish before an overage is observed. Never replay it.
 
 For an exact integer index SUM the interval also proves the filter.
 Charge each hit one logical table descent (table height in pages), one
-`index_fetch`, one `storage_row_read` and one `aggregate_accumulate`.
+`index_fetch`, one `storage_row_read` and one `aggregate_accumulate` per
+aggregate, including accompanying COUNT(*) calls. Exact decimal SUM
+adds the ordinary `decimal_work` for each non-NULL transition in entry
+order. All fold work belongs to Aggregate, including that decimal work.
 Check cost and cancellation before each group of up to 32 hits within
 a leaf. Charge the overlapping index pages after the walk as for COUNT.
 Charge the aggregate row as usual, with no materialized input rows.
@@ -1884,9 +1887,22 @@ source-conjunct order, never map order.
 
 The build table uses the canonical order-preserving key bytes for each component, framed in key-list
 order. SQL NULL never matches: every component is inspected and metered, but a tuple with any NULL is
-not inserted/probed. `hash_build` charges `max(1, encoded_key_len)` per selected component of every
-right row; `hash_probe` charges the same per component of every left row, plus
-`max(1, min(probe_key_len, bucket_key_len))` before each full-byte bucket collision/candidate check.
+not inserted/probed. Define `blocks(n) = max(1, ceil(n / 4))`. Charge `hash_build` for
+`blocks(encoded_key_len)` per selected component of every build row and `hash_probe` the same
+per component of every probe row. A NULL or empty component counts as one block. For each bucket entry
+charge another `blocks(min(probe_key_len, bucket_key_len))` before comparing the complete
+framed keys. Round each component independently during encoding and the whole framed key once
+during verification. Physical keys, framing, collision checks and memory charges stay byte-based.
+
+The four-byte quantum reflects native Go and Rust hash-join measurements. Per-byte charges
+dominated the cost of repeated fixed-width probes, particularly the taxi dimension joins.
+Rounding retains a minimum per inspected part and per collision and scales with long keys.
+The build weight is six per block and the probe weight is one. Build work
+includes retaining keys and populating buckets. Pricing it like a probe made
+selective issue-tracker queries build full lookup tables and more than doubled
+native search times. Neither the quantum nor the selected plan depends on
+host features or runtime measurements.
+
 The full `ON` predicate is then reapplied to exact-key candidates, charging its ordinary
 `operator_eval` and size-scaled comparison units only there. This is a deliberate cost change from
 nested loop: the new hash units represent key construction/lookup/collision verification, while

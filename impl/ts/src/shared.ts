@@ -3613,7 +3613,7 @@ export class Session {
     if (
       this.access !== "ro" &&
       this.engine.session.tx === null &&
-      !this.engine.stmtIsWriteWithViews(stmt)
+      !this.engine.stmtIsWriteWithViews(stmt, holder)
     ) {
       // Under the page service the read begins on the current role (re-electing when needed), and on
       // every file attachment under it (page-service.md §5.5).
@@ -3668,7 +3668,7 @@ export class Session {
       stmt.kind !== "commit" &&
       stmt.kind !== "rollback" &&
       stmt.kind !== "savepoint" &&
-      !this.engine.stmtIsWriteWithViews(stmt);
+      !this.engine.stmtIsWriteWithViews(stmt, holder);
     // pin registers the cursor's snapshot version in the watermark (streaming.md §5); the deregister
     // runs on cursor close (JS has no destructor), advancing oldestLiveTxid.
     const pin = (built: BuiltRows): Rows => {

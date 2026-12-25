@@ -867,6 +867,14 @@ func (m *pMap) getCountedMasked(key []byte, src leafSource, mask []bool) (stored
 	if err != nil || i < 0 {
 		return nil, false, nodes, 0, err
 	}
+	row, err := n.maskedRowAt(i, mask)
+	if err != nil {
+		return nil, false, 0, 0, err
+	}
+	return row, true, nodes, 1, nil
+}
+
+func (n *pnode) maskedRowAt(i int, mask []bool) (storedRow, error) {
 	if mask != nil {
 		if p, at := n.stored(i); p != nil && len(mask) == len(p.colTypes) {
 			row := make(storedRow, len(mask))
@@ -874,19 +882,15 @@ func (m *pMap) getCountedMasked(key []byte, src leafSource, mask []bool) (stored
 				if want {
 					v, err := p.value(c, at)
 					if err != nil {
-						return nil, false, 0, 0, err
+						return nil, err
 					}
 					row[c] = v
 				}
 			}
-			return row, true, nodes, 1, nil
+			return row, nil
 		}
 	}
-	row, err := n.rowAt(i)
-	if err != nil {
-		return nil, false, 0, 0, err
-	}
-	return row, true, nodes, 1, nil
+	return n.rowAt(i)
 }
 
 // Insert inserts or overwrites key with val (on-disk record size weight); cap is the page payload

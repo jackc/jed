@@ -158,7 +158,7 @@ var estimatorUnitWeights = [...]int64{
 	1,
 	1,
 	1,
-	1,
+	6,
 	1,
 	1,
 	3,

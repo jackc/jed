@@ -1097,7 +1097,9 @@ impl Engine {
                             hints: on_hints,
                         };
                         seg_star.extend(rel_star(k + 1));
-                        Some(resolve_ordered_filter(&partial, on_expr, ptypes)?)
+                        let mut pred = resolve_ordered_filter(&partial, on_expr, ptypes)?;
+                        simplify_join_equalities(&partial, &mut pred);
+                        Some(pred)
                     } else {
                         seg_star.extend(rel_star(k + 1));
                         None
@@ -2464,6 +2466,105 @@ impl Engine {
             _ => unreachable!("a body-pushed query is a SELECT or a set operation of them"),
         }
     }
+}
+
+// Expose plain equality keys to the existing join planner (planner.md §3.8).
+fn simplify_join_equalities(scope: &Scope, e: &mut RExpr) {
+    match e {
+        RExpr::And(lhs, rhs, None) => {
+            simplify_join_equalities(scope, lhs);
+            simplify_join_equalities(scope, rhs);
+        }
+        RExpr::Compare {
+            op: CmpOp::Eq,
+            lhs,
+            rhs,
+            kreg: None,
+            ..
+        } => {
+            let l = join_transform(scope, lhs);
+            let r = join_transform(scope, rhs);
+            let cancel =
+                matches!((&l, &r), (Some(x), Some(y)) if x.input == y.input && x.image == y.image);
+            if let Some(x) = l
+                && (x.identity || cancel)
+            {
+                **lhs = RExpr::Column(x.column);
+            }
+            if let Some(y) = r
+                && (y.identity || cancel)
+            {
+                **rhs = RExpr::Column(y.column);
+            }
+        }
+        _ => {}
+    }
+}
+
+// On an affine integer transform, checking both extrema proves every
+// intermediate input is safe. Distinct images imply a nonzero slope.
+struct JoinTransform {
+    column: usize,
+    input: ScalarType,
+    image: (i64, i64),
+    identity: bool,
+}
+
+fn join_transform(scope: &Scope, e: &RExpr) -> Option<JoinTransform> {
+    let (column, target, op, c, reversed) = match e {
+        RExpr::Cast {
+            inner,
+            target,
+            kreg: None,
+            to_entry: None,
+            ..
+        } if target.is_integer() => {
+            let RExpr::Column(i) = inner.as_ref() else {
+                return None;
+            };
+            (*i, *target, ArithOp::Add, 0, false)
+        }
+        RExpr::Arith {
+            op,
+            lhs,
+            rhs,
+            result,
+            kreg: None,
+        } if result.is_integer() => {
+            let (i, n, reverse) = match (lhs.as_ref(), rhs.as_ref()) {
+                (RExpr::Column(i), RExpr::ConstInt(c)) => (*i, *c, false),
+                (RExpr::ConstInt(c), RExpr::Column(i)) => (*i, *c, true),
+                _ => return None,
+            };
+            if !matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
+                && !(*op == ArithOp::Div && !reverse && n == 1)
+            {
+                return None;
+            }
+            (i, *result, *op, n, reverse)
+        }
+        _ => return None,
+    };
+    let Type::Scalar(input) = scope.column_at(column).ty else {
+        return None;
+    };
+    if !input.is_integer() {
+        return None;
+    }
+    let apply = |x| {
+        let (a, b) = if reversed { (c, x) } else { (x, c) };
+        match eval_arith(op, a, b, target).ok()? {
+            Value::Int(v) => Some(v),
+            _ => None,
+        }
+    };
+    let image = (apply(input.min())?, apply(input.max())?);
+    (image.0 != image.1).then_some(JoinTransform {
+        column,
+        input,
+        image,
+        identity: input == target && image == (input.min(), input.max()),
+    })
 }
 
 /// Compute the TOUCHED SET per relation (cost.md §3 "The touched set"; large-values.md §14):

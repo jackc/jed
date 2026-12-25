@@ -6,7 +6,15 @@ import "math/bits"
 // values, word 3 marks NULL positions. A decimal's high word uses slot 2.
 type fixedGroupKey [4]uint64
 
+// An ordinal hint for repeated pairs. Always verify both complete words,
+// including when a key has the same low bits as another page's keys.
+type pairHint struct {
+	a, b    uint64
+	ordinal int
+}
+
 type fixedGroupIndex struct {
+	recent   *[256]pairHint
 	pairs    map[uint64]int
 	twoWords map[[2]uint64]int
 	// A triple can pack two narrow components into the first word.
@@ -49,6 +57,7 @@ func newFixedGroupIndex(classes []layoutClass) *fixedGroupIndex {
 	case len(classes) == 2 && narrow == 2:
 		f.pairs = make(map[uint64]int)
 	case len(classes) == 2:
+		f.recent = new([256]pairHint)
 		f.twoWords = make(map[[2]uint64]int)
 	case narrow >= 2:
 		f.triple = true
@@ -77,11 +86,22 @@ func (f *fixedGroupIndex) two(a, b, c uint64, next int) int {
 		k[0] = words[f.order[0]]<<32 | uint64(uint32(words[f.order[1]]))
 		k[1] = words[f.order[2]]
 	}
-	if id, ok := f.twoWords[k]; ok {
-		return id
+	var hint *pairHint
+	if f.recent != nil {
+		hint = &f.recent[byte(a*31^b)]
+		if hint.ordinal != 0 && hint.a == a && hint.b == b {
+			return hint.ordinal - 1
+		}
 	}
-	f.twoWords[k] = next
-	return next
+	id, ok := f.twoWords[k]
+	if !ok {
+		id = next
+		f.twoWords[k] = id
+	}
+	if hint != nil {
+		*hint = pairHint{a, b, id + 1}
+	}
+	return id
 }
 
 func (f *fixedGroupIndex) intern(key fixedGroupKey, next int) int {

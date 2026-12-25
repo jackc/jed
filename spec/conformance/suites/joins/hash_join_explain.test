@@ -1,6 +1,6 @@
 # jed-specific hash-join plan shapes and structural fallbacks. PostgreSQL exposes different plan
 # text, so this suite is cross-core checked and intentionally not oracle-imported.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.join_right, query.qualified_column, query.logical_connectives, query.explain, query.hash_join, query.index_nested_loop, types.i32, resource.cost_limit, types.text, expr.like, dml.insert_select, expr.arithmetic, query.aggregates, query.set_returning, maintenance.analyze
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.join_right, query.qualified_column, query.logical_connectives, query.explain, query.hash_join, query.index_nested_loop, types.i32, resource.cost_limit, types.i64, cast.operator, cast.explicit, types.text, expr.like, dml.insert_select, expr.arithmetic, query.aggregates, query.set_returning, maintenance.analyze
 
 statement ok
 CREATE TABLE hx_l (id i32 PRIMARY KEY, k i32, v i32)
@@ -33,7 +33,7 @@ Full scan; touched=2
 2
 3
 
-# Hash build/probe work is cost-bounded. This ceiling is intentionally below the full query.
+# This tiny nested loop exceeds the ceiling before it can produce both matches.
 # max_cost: 10
 statement error 54P01
 SELECT l.id, r.id FROM hx_l l JOIN hx_r r ON l.k = r.k
@@ -45,7 +45,7 @@ EXPLAIN SELECT l.id, r.id FROM hx_l l LEFT JOIN hx_r r ON l.k = r.k AND l.v = r.
 Hash Join
 left; keys=2; on:conjuncts=2
 2
-59
+43
 1
 Scan hx_l
 Full scan; touched=3
@@ -77,9 +77,29 @@ Index-nested-loop PK bound: id = join; touched=1
 2
 4
 
-# Expression keys and potentially trapping residuals retain nested loop.
+# Integer identities expose the same key and estimate as the bare equality.
 query ITTII nosort
 EXPLAIN SELECT l.id, r.id FROM hx_l l JOIN hx_r r ON l.k + 0 = r.k
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+1
+11
+1
+Scan hx_l
+Full scan; touched=2
+2
+3
+1
+Scan hx_r
+Full scan; touched=2
+2
+3
+
+# Potentially trapping arithmetic and residuals retain nested loop.
+query ITTII nosort
+EXPLAIN SELECT l.id, r.id FROM hx_l l JOIN hx_r r ON l.k + 1 = r.k
 ----
 0
 Nested Loop
@@ -204,12 +224,12 @@ EXPLAIN SELECT count(*) FROM fact f JOIN z ON f.zone=z.id
 Aggregate
 groups=0 aggs=1
 1
-76005
+31405
 1
 Hash Join
 inner; keys=1; on:conjuncts=1
 5000
-71004
+26404
 2
 Scan fact
 Full scan; touched=1
@@ -220,3 +240,66 @@ Scan z
 Full scan; touched=1
 200
 201
+
+# Equal affine maps of i32 into i64 cancel without risking overflow.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM fact f JOIN z ON f.zone + 5000000000 = 5000000000 + z.id
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+31405
+1
+Hash Join
+inner; keys=1; on:conjuncts=1
+5000
+26404
+2
+Scan fact
+Full scan; touched=1
+5000
+5003
+2
+Scan z
+Full scan; touched=1
+200
+201
+
+# Identical widening casts preserve the same equality key.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM fact f JOIN z ON f.zone::i64 = z.id::i64
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+31405
+1
+Hash Join
+inner; keys=1; on:conjuncts=1
+5000
+26404
+2
+Scan fact
+Full scan; touched=1
+5000
+5003
+2
+Scan z
+Full scan; touched=1
+200
+201
+
+# A tight budget stops a genuine hash join on the simplified key.
+# max_cost: 8000
+statement error 54P01
+SELECT count(*) FROM fact f JOIN z ON f.zone::i64 = z.id::i64
+
+# Matching arithmetic on two columns may still overflow. Even if all
+# observed values are equal, x + 1 must remain checked at execution.
+statement ok
+INSERT INTO hx_l VALUES (3, 2147483647, 99)
+
+statement error 22003
+SELECT l.id FROM hx_l l JOIN hx_r r ON l.k + 1 = r.k + 1

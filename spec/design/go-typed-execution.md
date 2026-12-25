@@ -5499,6 +5499,29 @@ and materialized schedules separate. The latter also accounts for every
 key in the first-occurrence spool. A failed typed attempt replays through
 the ordinary evaluator with the original reservations and meter.
 
+### Batched integer tuples and exact operands
+
+A direct grouped scan may reuse the same ordinal and accumulator
+columns for one key or a pair of integer columns. Decode one bounded
+window per column. Resolve pairs in grouping order, including a separate
+presence bit for each component. A compact lookup can accept a repeated
+pair if the stored ordinal identifies that exact tuple. Otherwise probe
+the normal tuple index, including admission and first-occurrence order.
+Neither a cache miss nor a change of packed width creates a second
+representative. Keep the same group columns through finalization.
+
+For an integer expression feeding an exact SUM or AVG, fold signed
+addition, subtraction and multiplication in the resolved order. Check
+the result width after each operation. Charge every operator occurrence
+on surviving rows, including NULL results. Reuse a decoded window for
+the next operand, keeping only the current partial results and validity.
+Preserve the exact total's digit work and memory transitions in input
+order. A native representation that cannot safely hold a value or an
+arithmetic trap follows the ordinary typed-attempt rules above. Never
+disable these operations because a cost ceiling is active. Compressed
+keys and operands, with their independent NULL maps, follow the
+[packed integer rules](packed-leaf.md).
+
 ## Resident operators in Rust and TypeScript
 
 Extend the port across seven boundaries. Keep immutable typed columns and use

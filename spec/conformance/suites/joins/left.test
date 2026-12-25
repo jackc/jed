@@ -29,7 +29,7 @@ INSERT INTO b VALUES (10, 10, 'ten'), (20, 20, 'twenty'), (21, 20, 'twentyish'),
 # a.k=NULL → no b (preserved, NULL). The two unmatched a rows (id 3, 4) NULL-extend the b side.
 # Hash join produces 3 exact-key matches and NULL-extends the 2 empty probes.
 # names: id, label
-# cost: 108
+# cost: 92
 query IT nosort
 SELECT a.id, b.label FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.id, b.id
 ----
@@ -47,7 +47,7 @@ NULL
 # SELECT * expands a(id, k) then b(id, k, label) — five columns. The two unmatched a rows carry
 # NULLs across all three b columns, with the same hash build/probe and output count.
 # names: id, k, id, k, label
-# cost: 108
+# cost: 92
 query IIIIT nosort
 SELECT * FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.id, b.id
 ----
@@ -83,7 +83,7 @@ NULL
 # to b's scan (planner.md §3.3) and only b(20) enters the hash table; the residual ON is the key
 # equality alone, charged on the hash candidates.
 # names: id, id
-# cost: 92
+# cost: 79
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND b.label = 'twenty' ORDER BY a.id, b.id
 ----
@@ -102,7 +102,7 @@ NULL
 # The 3 matched text compares charge varlen work; the two NULL rows charge none. Hash/ON, WHERE,
 # and the one output compose into the pinned cost.
 # names: id, id
-# cost: 89
+# cost: 73
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.label = 'twenty' ORDER BY a.id, b.id
 ----
@@ -112,7 +112,7 @@ SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.label = 'twenty' ORDER
 # IS NULL on the nullable key is the anti-join: keep only the left rows that matched no right row.
 # `b.id IS NULL` runs on the 3 matched + 2 NULL-extended hash rows and keeps a id 3,4.
 # names: id
-# cost: 86
+# cost: 70
 query I nosort
 SELECT a.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.id IS NULL ORDER BY a.id
 ----
@@ -123,7 +123,7 @@ SELECT a.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.id IS NULL ORDER BY a.id
 # scope, not a sampled right row, so an empty right side does not crash). Every hash probe misses,
 # ON evaluates zero times, and all four left rows NULL-extend.
 # names: id, v
-# cost: 54
+# cost: 45
 query II nosort
 SELECT a.id, empt.v FROM a LEFT JOIN empt ON a.k = empt.v ORDER BY a.id
 ----

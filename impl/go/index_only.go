@@ -15,11 +15,11 @@ func (db *engine) exactAggregateBound(p *selectPlan, rel scopeRel, name string) 
 		if a.plan == planCountStar {
 			continue
 		}
-		if len(p.aggSpecs) != 1 || a.plan != planSumInt || a.operand == nil || a.operand.kind != reColumn {
+		if sumColumn != nil || a.plan != planSumInt && a.plan != planSumDecimal || a.operand == nil || a.operand.kind != reColumn {
 			return nil
 		}
 		c := a.operand.index
-		if !rel.table.Columns[c].Type.IsInteger() {
+		if c >= len(rel.table.Columns) || !rel.table.Columns[c].Type.IsInteger() {
 			return nil
 		}
 		sumColumn = &c
@@ -42,7 +42,9 @@ func (db *engine) exactAggregateBound(p *selectPlan, rel scopeRel, name string) 
 		}
 		seen := make(map[int]bool, n)
 		for _, c := range cols[:n] {
-			if seen[c] || !rel.table.Columns[c].Type.IsInteger() {
+			key := rel.table.Columns[c]
+			text := sumColumn != nil && key.Type.IsText() && key.Collation == ""
+			if seen[c] || !key.Type.IsInteger() && !text {
 				return nil
 			}
 			seen[c] = true
@@ -71,15 +73,58 @@ func exactEndpoints(b *indexBoundPlan, env *evalEnv) bool {
 	return true
 }
 
+// When the PK has a fixed width, its suffix can be located without
+// walking every variable-width slot of the secondary key.
+func (ib *indexBoundPlan) gatherKey(entry []byte, prefix, width int) []byte {
+	if width > 0 && len(entry) >= prefix+len(ib.suffix)+width {
+		return entry[len(entry)-width:]
+	}
+	return indexEntryRowKey(entry, prefix, ib.suffix)
+}
+
+// Reuse a previous leaf only after an exact key match, within a single
+// index walk on one snapshot. Every entry pays the logical descent.
+func (m *pMap) indexSlots(src leafSource) func([]byte) (*pnode, int, error) {
+	var prev *pnode
+	var misses uint8
+	return func(key []byte) (*pnode, int, error) {
+		// After two misses wait for the next 32-entry window before
+		// probing again. Scattered keys rarely reuse a leaf.
+		if misses < 2 && prev != nil {
+			if i, ok := prev.search(key); ok {
+				misses = 0
+				return prev, i, nil
+			}
+		}
+		misses = (misses + 1) % 32
+		n, i, _, err := m.pointSlot(key, src)
+		if err != nil {
+			return nil, 0, err
+		}
+		if i < 0 {
+			return nil, 0, newError(DataCorrupted, "an index entry references a stored row")
+		}
+		prev = n
+		return n, i, nil
+	}
+}
+
 func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *evalEnv, m *costMeter) (emitter, error) {
 	var count int64
 	accumulate := costs.AggregateAccumulate * int64(len(p.aggSpecs))
 	rel := p.rels[0]
-	sum := acc{plan: planSumInt}
+	var sum acc
+	var extra int64
+	for _, a := range p.aggSpecs {
+		if a.plan != planCountStar {
+			sum.plan = a.plan
+		}
+	}
 	if b, prefix, empty := db.buildIndexBound(ib, env.params, env.outer, nil); !empty {
 		snap := db.relationSnap(rel.db, rel.tableName)
 		store, table := snap.indexStore(ib.nameKey), snap.store(rel.tableName)
-		src := table.leafSrc()
+		locate := table.rows.indexSlots(table.leafSrc())
+		width := table.shape.keyLen
 		fetch := int64(table.Height())*costs.PageRead + costs.IndexFetch
 		visit := func(leaf *pnode, first, last int) (int, error) {
 			if ib.countOnly {
@@ -99,19 +144,27 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 						return 0, err
 					}
 				}
-				key := indexEntryRowKey(keys.at(leaf, i, first, last, false), prefix, ib.suffix)
-				node, slot, _, err := table.rows.pointSlot(key, src)
+				entry := keys.at(leaf, i, first, last, false)
+				key := ib.gatherKey(entry, prefix, width)
+				node, slot, err := locate(key)
 				if err != nil {
 					return 0, err
-				}
-				if slot < 0 {
-					return 0, newError(DataCorrupted, "an index entry references a stored row")
 				}
 				value, err := node.colAt(slot, *ib.sumColumn)
 				if err != nil {
 					return 0, err
 				}
-				if err := sum.fold(value, m); err != nil {
+				if sum.plan == planSumDecimal && !value.IsNull() {
+					// Even MaxInt64 rows of i64 fit the 128-bit coefficient.
+					neg, mag := signedWords(value.num).signedMagnitude()
+					work := costs.DecimalWork * (decGroups(max(mag.digits(), sum.sumDec.precision())) - 1)
+					if !sum.sumDec.addSmall(mag, neg, 0) {
+						return 0, newError(NumericValueOutOfRange, "integer sum overflow")
+					}
+					sum.seen = true
+					extra += work
+					m.Charge(work)
+				} else if err := sum.fold(value, m); err != nil {
 					return 0, err
 				}
 				count++
@@ -130,18 +183,21 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 		if ib.countOnly {
 			billed = (count + 31) / 32
 		}
-		db.explainActual.record(selectActualRelNode(rel), m.Accrued-billed*accumulate)
-		db.explainActual.recordParent("Filter", m.Accrued-billed*accumulate)
+		scan := max(0, m.Accrued-billed*accumulate-extra)
+		db.explainActual.record(selectActualRelNode(rel), scan)
+		db.explainActual.recordParent("Filter", scan)
 	}
 	row := make(storedRow, len(p.aggSpecs))
-	if ib.countOnly {
-		for i := range row {
+	for i, a := range p.aggSpecs {
+		if a.plan == planCountStar {
 			row[i] = IntValue(count)
+		} else {
+			value, err := sum.finalize(m)
+			if err != nil {
+				return emitter{}, err
+			}
+			row[i] = value
 		}
-	} else if sum.seen {
-		row[0] = IntValue(sum.sumInt)
-	} else {
-		row[0] = NullValue()
 	}
 	rows := []storedRow{row}
 	if err := admitAggRows(rows, m); err != nil {
@@ -239,8 +295,8 @@ func (db *engine) gatherIndexRows(rel planRel, ib *indexBoundPlan, env *evalEnv,
 	def, _ := db.lkpTableScoped(rel.db, rel.tableName)
 	parts := integerCover(def, ib.nameKey, touched)
 	height := table.Height()
-	src := table.leafSrc()
-	spillable := anySpillableMasked(table.colTypes, touched)
+	locate := table.rows.indexSlots(table.leafSrc())
+	unitCols := spillUnitCols(table.colTypes, touched)
 	m.Charge(int64(index.OverlapNodeCount(b)) * costs.PageRead)
 	var out []storedRow
 	err := index.ScanRange(b, func(key []byte, _ storedRow) (bool, error) {
@@ -255,19 +311,19 @@ func (db *engine) gatherIndexRows(rel planRel, ib *indexBoundPlan, env *evalEnv,
 				return false, newError(DataCorrupted, "invalid covering index entry")
 			}
 		} else {
-			var ok bool
-			var err error
-			rowKey := indexEntryRowKey(key, prefix, ib.suffix)
-			if spillable {
-				row, ok, pages, slabs, err = table.GetWithUnits(rowKey, touched)
-			} else {
-				row, ok, pages, _, err = table.rows.getCountedMasked(rowKey, src, touched)
-			}
+			rowKey := ib.gatherKey(key, prefix, table.shape.keyLen)
+			node, slot, err := locate(rowKey)
 			if err != nil {
 				return false, err
 			}
-			if !ok {
-				return false, newError(DataCorrupted, "an index entry references a stored row")
+			row, err = node.maskedRowAt(slot, touched)
+			if err != nil {
+				return false, err
+			}
+			if len(unitCols) != 0 {
+				external, decompress := node.recordScanUnitsCols(slot, unitCols, table.colTypes, table.cap, touched)
+				pages += external
+				slabs = decompress
 			}
 			row, err = table.resolveColumnsBuffering(row, touched, buffer)
 			if err != nil {

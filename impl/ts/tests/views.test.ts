@@ -96,6 +96,32 @@ test("prepared view query follows replace and rename", () => {
   assert.deepStrictEqual(rows(s, "SELECT bb FROM v2"), [[int(20n)]]);
 });
 
+// The prepared syntax stays read-shaped. The visible view body decides
+// whether this execution must take the write gate (api.md §2.4).
+test("prepared view write routing follows snapshot", () => {
+  const db = memDb();
+  const s = db.session();
+  const other = db.session();
+  s.execute("CREATE SEQUENCE seq");
+  s.execute("CREATE VIEW v AS SELECT 41::i64 AS n");
+  s.execute("CREATE VIEW w AS SELECT n FROM v");
+  const stmt = s.prepareStatement("SELECT n FROM w");
+  const read = () => [...s.queryPrepared(stmt, [])];
+  assert.deepStrictEqual(read(), [[int(41n)]]);
+  s.execute("BEGIN READ ONLY");
+  other.execute("CREATE OR REPLACE VIEW v AS SELECT nextval('seq') AS n");
+  assert.deepStrictEqual(read(), [[int(41n)]]);
+  s.execute("ROLLBACK");
+  s.execute("BEGIN READ ONLY");
+  assert.equal(code(read), "25006");
+  s.execute("ROLLBACK");
+  assert.deepStrictEqual(read(), [[int(1n)]]);
+  other.execute("CREATE OR REPLACE VIEW v AS SELECT 42::i64 AS n");
+  s.execute("BEGIN READ ONLY");
+  assert.deepStrictEqual(read(), [[int(42n)]]);
+  s.execute("ROLLBACK");
+});
+
 // The lazy query() lanes classify a read of a view whose body calls nextval as a write (views.md
 // §4.1, sequences.md §4): inside a READ ONLY block it is 25006, and in autocommit it advances the
 // sequence exactly once per read.

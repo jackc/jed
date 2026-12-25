@@ -623,8 +623,10 @@ The following rules cover additional units:
 - `hash_build`/`hash_probe` use exact encoded bytes for fixed-width keys (a constant-key-width layout
   class, `interval`'s 16 included — [layout-classes.md](layout-classes.md) §3) and
   `default_variable_key_bytes` for a variable-width or unknown key, never less than the runtime
-  minimum of one per inspected key; estimated bucket verification uses estimated join candidates
-  and includes each composite part's four-byte length frame;
+  minimum of one per inspected key. Apply the four-byte block rule in [cost.md](cost.md)
+  §3 to each estimated component before multiplying by rows. For verification add the
+  four-byte frames to the original byte widths, round the whole key once and multiply by
+  estimated join candidates;
 - `aggregate_accumulate` is `input_rows × aggregate_count`. An exact secondary
   COUNT bills visits and folds per 32 entries rounded up. Keep logical row
   counts intact. An exact index COUNT or SUM has no residual filter work.
@@ -990,8 +992,8 @@ The estimate (EXPLAIN, explain.md §4) composes, with `S` the source plan's esti
 
 When the probe's selected path is a full scan and the join condition yields hash keys (merge.md
 §3), the **hash** loop is estimated too: `S` plus the full scan `F` (`P`'s scan leaf, once), with
-`hash_build = F.rows × W`, `hash_probe = Rs × W + M × (4K + W)`, and `operator_eval = O × M`, where
-`K` is the key count, `W` the sum of the keys' widths — each its target column's fixed encoded width,
+`hash_build = F.rows × B`, `hash_probe = Rs × B + M × blocks(4K + W)`, and `operator_eval = O × M`, where
+`K` is the key count, `B` the sum of `blocks(width)` per component, `W` the sum of the original widths — each its target column's fixed encoded width,
 else that column's analyzed average width, else `DEFAULT_VARIABLE_KEY_BYTES` — `M` the repeated
 `P`'s rows (the estimated matched pairs), and `O` the join condition's operator nodes; it delivers
 `M` rows. The hash form is chosen iff its cost is strictly below the nested loop's, both computed

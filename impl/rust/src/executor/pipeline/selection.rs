@@ -14,6 +14,9 @@ struct Input {
     col: usize,
     ty: ScalarType,
     values: Vec<i64>,
+    // Narrow decoded slots use the spare NULL marker. Full-width
+    // comparisons and bitmap-only tests carry validity separately.
+    nulls: Option<Mask>,
 }
 #[derive(Default, Debug, PartialEq, Eq)]
 struct Truth {
@@ -27,20 +30,36 @@ enum Test {
 }
 
 impl Test {
-    fn evaluate(&self, values: &[i64], active: Mask) -> Truth {
+    fn evaluate(&self, values: &[i64], active: Mask, nulls: Option<Mask>) -> Truth {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is checked immediately before the call. All
             // lanes come from initialized, bounds-checked slices.
-            return unsafe { avx2::evaluate(self, values, active) };
+            return unsafe { avx2::evaluate(self, values, active, nulls) };
         }
-        self.portable(values, active)
+        self.portable(values, active, nulls)
     }
 
-    fn portable(&self, values: &[i64], active: Mask) -> Truth {
+    fn portable(&self, values: &[i64], active: Mask, nulls: Option<Mask>) -> Truth {
         let mut out = Truth::default();
         for (i, &word) in active.iter().enumerate() {
             if word == 0 {
+                continue;
+            }
+            if let Some(bits) = nulls {
+                let known = word & !bits[i];
+                let (valid, hits) = match self {
+                    Test::Null(negated) => (word, if *negated { known } else { bits[i] }),
+                    Test::Compare(test) => {
+                        let mut hits = 0;
+                        for (j, &x) in values[64 * i..64 * i + 64].iter().enumerate() {
+                            hits |= u64::from(test.passes(Some(x))) << j;
+                        }
+                        (known, hits)
+                    }
+                };
+                out.yes[i] = valid & hits;
+                out.no[i] = valid & !hits;
                 continue;
             }
             let xs = &values[64 * i..64 * i + 64];
@@ -122,7 +141,10 @@ impl Expr {
                     }
                 }
             }
-            Op::Test(slot, test) => return test.evaluate(&cols[*slot].values, active),
+            Op::Test(slot, test) => {
+                let input = &cols[*slot];
+                return test.evaluate(&input.values, active, input.nulls);
+            }
         }
         out
     }
@@ -149,22 +171,30 @@ impl Selection {
             unit: i64,
         }
         impl Bind<'_> {
-            fn slot(&mut self, c: usize) -> Option<usize> {
+            fn slot(&mut self, c: usize, read: bool) -> Option<usize> {
                 let ColType::Scalar(ty) = self.types.get(c)? else {
                     return None;
                 };
-                if !ty.is_integer() || ty.class_body_width() > 4 {
+                if !ty.is_integer() {
                     return None;
                 }
-                if let Some(i) = self.inputs.iter().position(|x| x.col == c) {
-                    return Some(i);
+                let i = self
+                    .inputs
+                    .iter()
+                    .position(|x| x.col == c)
+                    .unwrap_or_else(|| {
+                        self.inputs.push(Input {
+                            col: c,
+                            ty: *ty,
+                            values: Vec::new(),
+                            nulls: None,
+                        });
+                        self.inputs.len() - 1
+                    });
+                if read && self.inputs[i].values.is_empty() {
+                    self.inputs[i].values.resize(INTEGER_BATCH, NULL);
                 }
-                self.inputs.push(Input {
-                    col: c,
-                    ty: *ty,
-                    values: vec![NULL; INTEGER_BATCH],
-                });
-                Some(self.inputs.len() - 1)
+                Some(i)
             }
             fn compile(&mut self, e: &RExpr) -> Option<Box<Expr>> {
                 self.left = self.left.checked_sub(1)?;
@@ -187,14 +217,14 @@ impl Selection {
                             return None;
                         };
                         (
-                            Op::Test(self.slot(c)?, Test::Null(*negated)),
+                            Op::Test(self.slot(c, false)?, Test::Null(*negated)),
                             COSTS.operator_eval,
                         )
                     }
                     _ => {
                         let (c, t) = IntegerPredicate::bound_column(e, self.params)?;
                         let unit = t.cost();
-                        (Op::Test(self.slot(c)?, Test::Compare(t)), unit)
+                        (Op::Test(self.slot(c, true)?, Test::Compare(t)), unit)
                     }
                 };
                 self.unit += unit;
@@ -220,7 +250,7 @@ impl Selection {
     pub(in crate::executor) fn values(&self, col: usize) -> Option<&[i64]> {
         self.inputs
             .iter()
-            .find(|x| x.col == col)
+            .find(|x| x.col == col && !x.values.is_empty())
             .map(|x| x.values.as_slice())
     }
 
@@ -235,17 +265,27 @@ impl Selection {
             return None;
         }
         for input in &mut self.inputs {
-            if let Some(run) = node
-                .packed
-                .as_ref()
-                .and_then(|p| p.integer_run(input.col, span.clone()))
+            let read = !input.values.is_empty();
+            let bitmap = !read || input.ty.class_body_width() == 8;
+            if let Some(p) = &node.packed
+                && (!read
+                    || p.decode_group_integers(input.col, span.clone(), &mut input.values[..n]))
             {
-                run.decode(&mut input.values[..n]);
-            } else {
-                for (dst, i) in input.values.iter_mut().zip(span.clone()) {
-                    *dst = node.integer_at(i, input.col, input.ty).unwrap_or(NULL);
-                }
+                input.nulls = bitmap.then(|| p.integer_nulls(input.col, span.clone()));
+                continue;
             }
+            let mut bits = [0u64; 4];
+            for (j, i) in span.clone().enumerate() {
+                let missing = if read {
+                    let value = node.integer_at(i, input.col, input.ty);
+                    input.values[j] = value.unwrap_or(NULL);
+                    value.is_none()
+                } else {
+                    node.col_is_null(i, input.col)
+                };
+                bits[j / 64] |= u64::from(missing) << (j % 64);
+            }
+            input.nulls = bitmap.then_some(bits);
         }
         let mut cost = 0;
         let yes = self
@@ -271,7 +311,7 @@ pub(in crate::executor) fn matching_rows(
     n: usize,
     rows: &mut [u8; INTEGER_BATCH],
 ) -> usize {
-    let truth = Test::Compare(*test).evaluate(values, prefix(n));
+    let truth = Test::Compare(*test).evaluate(values, prefix(n), None);
     positions(truth.yes, rows)
 }
 
@@ -331,29 +371,42 @@ mod tests {
         let max = i64::from(i32::MAX);
         let cases = [NULL, min, -32768, -1, 0, 1, 32767, max, 42];
         let values: [i64; INTEGER_BATCH] = std::array::from_fn(|i| cases[i % cases.len()]);
+        let wide: [i64; INTEGER_BATCH] = std::array::from_fn(|i| match i % 5 {
+            0 => i64::MIN,
+            1 => i64::MAX,
+            2 => 1 << 53,
+            _ => values[i],
+        });
         let check = |test: Test| {
-            for active in [
-                [0; 4],
-                [u64::MAX; 4],
-                [0x5555_aaaa_5555_aaaa, 0, 1 << 63, 0x1f],
-                [1, 0x8000_0000_0000_0001, 0, u64::MAX],
+            for (values, nulls) in [
+                (&values, None),
+                (&wide, Some([0x41_u64, 0, 1 << 63, 0x55aa])),
             ] {
-                let mut expected = Truth::default();
-                for (i, &x) in values.iter().enumerate() {
-                    let bit = active[i / 64] & (1 << (i % 64));
-                    let pass = match &test {
-                        Test::Null(negated) => (x == NULL) != *negated,
-                        Test::Compare(_) if x == NULL => continue,
-                        Test::Compare(t) => t.passes(Some(x)),
-                    };
-                    if pass {
-                        expected.yes[i / 64] |= bit;
-                    } else {
-                        expected.no[i / 64] |= bit;
+                for active in [
+                    [0; 4],
+                    [u64::MAX; 4],
+                    [0x5555_aaaa_5555_aaaa, 0, 1 << 63, 0x1f],
+                    [1, 0x8000_0000_0000_0001, 0, u64::MAX],
+                ] {
+                    let mut expected = Truth::default();
+                    for (i, &x) in values.iter().enumerate() {
+                        let bit = active[i / 64] & (1 << (i % 64));
+                        let missing =
+                            nulls.map_or(x == NULL, |bits| bits[i / 64] & (1 << (i % 64)) != 0);
+                        let pass = match &test {
+                            Test::Null(negated) => missing != *negated,
+                            Test::Compare(_) if missing => continue,
+                            Test::Compare(t) => t.passes(Some(x)),
+                        };
+                        if pass {
+                            expected.yes[i / 64] |= bit;
+                        } else {
+                            expected.no[i / 64] |= bit;
+                        }
                     }
+                    assert_eq!(test.portable(values, active, nulls), expected);
+                    assert_eq!(test.evaluate(values, active, nulls), expected);
                 }
-                assert_eq!(test.portable(&values, active), expected);
-                assert_eq!(test.evaluate(&values, active), expected);
             }
         };
         check(Test::Null(false));

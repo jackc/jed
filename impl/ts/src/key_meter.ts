@@ -90,6 +90,13 @@ export function hashWork(n: number): number {
   return n <= 8 ? n : 8 + Math.floor((n - 1) / 8);
 }
 
+// Round each encoded part separately, but a candidate comparison once for
+// the whole framed key. Estimates can exceed the safe integer range.
+export function hashJoinWork(bytes: number | bigint): bigint {
+  if (typeof bytes === "bigint") return bytes > 0n ? (bytes + 3n) / 4n : 1n;
+  return BigInt(Math.max(1, Math.ceil(bytes / 4)));
+}
+
 export function orderUnits(plan: SelectPlan): bigint {
   if (!plan.order.length) return 0n;
   const w = plan.windowSpecs[0];

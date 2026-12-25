@@ -187,7 +187,7 @@ EXPLAIN WITH c AS (SELECT id, k FROM t) SELECT c1.id, c2.id FROM c c1 JOIN c c2 
 WITH
 ctes=1
 1
-107
+104
 1
 CTE c
 materialized
@@ -202,7 +202,7 @@ Full scan; touched=2
 Hash Join
 inner; keys=1; on:conjuncts=1
 1
-90
+87
 2
 CTE Scan c
 filter:conjuncts=1

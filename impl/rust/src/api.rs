@@ -557,8 +557,11 @@ impl Engine {
         // A parse error inside an open block aborts it (transactions.md §6).
         let ast = self.parse(sql).map_err(|e| self.poison_on_lane_err(e))?;
         Ok(PreparedStatement {
+            cache: PreparedCache {
+                ast_read: !crate::executor::stmt_is_write(&ast),
+                ..Default::default()
+            },
             ast,
-            cache: PreparedCache::default(),
             insert_cache: RefCell::new(None),
         })
     }
@@ -612,12 +615,12 @@ impl Engine {
         // must work in a failed block; a write is gated inside dispatch on the fall-through). Keeps the
         // bare-engine `query` a safe total seam (CLAUDE.md §13).
         if !ast.is_transaction_control()
-            && !self.stmt_is_write_with_views(ast)
+            && !self.query_is_write(ast, cache)
             && let Err(e) = self.gate_read_lanes(ast)
         {
             return Err(self.poison_on_lane_err(e));
         }
-        match self.try_scan_query(ast, params, cache.map(|c| &c.scan)) {
+        match self.try_scan_query(ast, params, cache) {
             Err(e) => return Err(self.poison_on_lane_err(e)),
             Ok(Some(mut rows)) => {
                 self.attach_block_poison(&mut rows);

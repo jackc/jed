@@ -5075,7 +5075,7 @@ impl Session {
         }
         if self.access == Access::ReadOnly
             && !self.engine.in_transaction()
-            && !self.engine.stmt_is_write_with_views(ast)
+            && !self.engine.query_is_write(ast, cache)
         {
             self.refresh_initial_read()?;
         }
@@ -5089,7 +5089,7 @@ impl Session {
         let mut provisional: Option<Box<dyn std::any::Any>> = None;
         if self.access != Access::ReadOnly
             && !self.engine.in_transaction()
-            && !self.engine.stmt_is_write_with_views(ast)
+            && !self.engine.query_is_write(ast, cache)
         {
             // refresh_and_pin: an owner's adoption of client commits or a page client's begin_read
             // (and each service attachment's read begin), then the atomic load+register.
@@ -5122,7 +5122,7 @@ impl Session {
         // work in a failed block, and a write is gated inside dispatch on the fall-through below (the
         // safe-total-`query` contract, CLAUDE.md §13).
         if !ast.is_transaction_control()
-            && !self.engine.stmt_is_write_with_views(ast)
+            && !self.engine.query_is_write(ast, cache)
             && let Err(e) = self.engine.gate_read_lanes(ast)
         {
             return Err(self.engine.poison_on_lane_err(e));
@@ -5130,10 +5130,7 @@ impl Session {
         // One plan-once scan lane serves streaming AND buffered; a prepared statement reuses its
         // cached plan (`cache`). Register the pinned snapshot version in the watermark (streaming.md
         // §5); the returned guard deregisters on cursor close/drop, advancing `oldest_live_txid`.
-        match self
-            .engine
-            .try_scan_query(ast, params, cache.map(|c| &c.scan))
-        {
+        match self.engine.try_scan_query(ast, params, cache) {
             Err(e) => return Err(self.engine.poison_on_lane_err(e)),
             Ok(Some(mut rows)) => {
                 // Bundle the reader-liveness pin with an open-stream guard: the guard increments the

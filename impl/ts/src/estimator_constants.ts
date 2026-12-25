@@ -143,7 +143,7 @@ export const ESTIMATOR_UNIT_WEIGHTS = [
   1n,
   1n,
   1n,
-  1n,
+  6n,
   1n,
   1n,
   3n,

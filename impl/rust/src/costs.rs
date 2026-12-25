@@ -70,7 +70,7 @@ pub const COSTS: CostSchedule = CostSchedule {
     decimal_work: 1,
     row_produced: 1,
     operator_eval: 1,
-    hash_build: 1,
+    hash_build: 6,
     hash_probe: 1,
     aggregate_accumulate: 1,
     cte_scan_row: 3,

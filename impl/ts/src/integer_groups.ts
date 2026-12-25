@@ -3,9 +3,9 @@
 import type { ColType } from "./catalog.ts";
 import { bindSelection, decodeWindow } from "./integer_selection.ts";
 import type { Meter } from "./cost.ts";
-import type { SelectPlan } from "./executor.ts";
+import type { SelectPlan, RExpr } from "./executor.ts";
 import { narrowSlot } from "./format.ts";
-import { INTEGER_BATCH, NULL_INTEGER } from "./integer_pipeline.ts";
+import { INTEGER_BATCH, NULL_INTEGER, type IntegerInputs, integerOp } from "./integer_pipeline.ts";
 import type { GroupKey } from "./group_output.ts";
 import type { PNode, PackedLeaf } from "./pmap.ts";
 import type { GroupFold } from "./typed_chain.ts";
@@ -16,6 +16,70 @@ type Fold = Extract<GroupFold, { kind: "integer" }>;
 type Input = { col: number; count?: Fold; sumInt?: Fold; min?: Fold; max?: Fold };
 type Predicate = (node: PNode, i: number) => boolean | null;
 
+type Key = Extract<GroupKey, { kind: "integer" }>;
+type Pair = { col: number; slot: Float64Array; keys: Key; values: Float64Array };
+type Exact = {
+  fold: Extract<GroupFold, { kind: "numeric" }>;
+  input: IntegerSeries;
+  values: Float64Array;
+};
+type Apply = (x: number, y: number) => number;
+type Atom = { col: number } | { literal: number };
+type IntegerSeries = { first: Atom; steps: { apply: Apply; right: Atom }[]; cost: bigint };
+
+function series(expr: RExpr, types: ColType[]): IntegerSeries | null {
+  function atom(e: RExpr): Atom | null {
+    if (e.kind === "constInt") {
+      const literal = Number(e.value);
+      return Number.isSafeInteger(literal) ? { literal } : null;
+    }
+    if (e.kind !== "column") return null;
+    const t = types[e.index];
+    return t?.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar)
+      ? { col: e.index }
+      : null;
+  }
+  const steps: IntegerSeries["steps"] = [];
+  let cost = 0n;
+  while (expr.kind === "arith") {
+    const p = integerOp(expr);
+    const right = atom(expr.rhs);
+    if (!p?.apply || !right) return null;
+    steps.push({ apply: p.apply, right });
+    cost += p.cost;
+    expr = expr.lhs;
+  }
+  const first = atom(expr);
+  return first && { first, steps: steps.reverse(), cost };
+}
+
+// Leaves with mutable row slots and packed leaves share the checked
+// arithmetic program. Overflow declines to the ordered SQL evaluator.
+export function bindIntegerSeries(expr: RExpr, inputs: IntegerInputs) {
+  const program = series(expr, inputs.types);
+  if (!program) return null;
+  const read = (atom: Atom) => ("col" in atom ? inputs.column(atom.col) : () => atom.literal);
+  const start = read(program.first);
+  const steps = program.steps.map((s) => ({ apply: s.apply, read: read(s.right) }));
+  return {
+    cost: program.cost,
+    read: (node: PNode, i: number) => {
+      let x = start(node, i);
+      for (const step of steps) {
+        if (x === NULL_INTEGER || Number.isNaN(x)) break;
+        x = step.apply(x, step.read(node, i));
+      }
+      return x;
+    },
+  };
+}
+
+function load(packed: PackedLeaf, input: Atom, first: number, end: number, values: Float64Array) {
+  if ("col" in input) return decodeWindow(packed, input.col, first, end, values);
+  values.fill(input.literal, 0, end - first);
+  return true;
+}
+
 class IntegerGroups {
   private readonly decoded = new Float64Array(INTEGER_BATCH);
   readonly recent = new Uint32Array(4096);
@@ -23,6 +87,10 @@ class IntegerGroups {
   readonly ids = new Uint32Array(INTEGER_BATCH);
   readonly inputs: Input[] = [];
   star?: Fold;
+  pair?: Pair;
+  readonly exact: Exact[] = [];
+  decimalWork = 0;
+  private readonly scratch = new Float64Array(INTEGER_BATCH);
   filter: ReturnType<typeof bindSelection> = null;
   filterCost: bigint | null = null;
 
@@ -53,6 +121,7 @@ class IntegerGroups {
     end: number,
     pass: Predicate | null,
     meter: Meter,
+    replace: (delta: number) => boolean,
   ) {
     const { key, keys, slot, groups, recent, ids } = this;
     const region = packed.narrowRegion(key);
@@ -73,11 +142,26 @@ class IntegerGroups {
       }
     }
     const dense = kept * 2 >= end - first;
+    const pair = this.pair;
+    if (pair && !decodeWindow(packed, pair.col, first, end, pair.values)) return -1;
+    this.decimalWork = 0;
+    for (const { fold, input, values } of this.exact) {
+      if (!fold.first) continue;
+      if (!load(packed, input.first, first, end, values)) return -1;
+      for (const step of input.steps) {
+        if (!load(packed, step.right, first, end, this.scratch)) return -1;
+        for (let j = 0; j < kept; j++) {
+          const r = rows[j]!;
+          if (values[r] === NULL_INTEGER) continue;
+          const x = step.apply(values[r]!, this.scratch[r]!);
+          if (Number.isNaN(x)) return -1;
+          values[r] = x;
+        }
+      }
+    }
     const keyBatch =
       cached?.inputs.get(key) ??
-      (dense && region && decodeWindow(packed, key, first, end, this.decoded)
-        ? this.decoded
-        : null);
+      (dense && decodeWindow(packed, key, first, end, this.decoded) ? this.decoded : null);
     for (let j = 0; j < kept; j++) {
       const i = first + rows[j]!;
       const x = keyBatch
@@ -88,15 +172,28 @@ class IntegerGroups {
       if (Number.isNaN(x)) return -1;
       // Mix high bits for strided keys. Infinity (NULL) is distinct
       // from every integer, including zero, even on a cache collision.
-      const bucket = (x ^ (Math.imul((x + 2048) >> 12, 0x9e3779b1) >>> 4)) & 4095;
+      const y = pair ? pair.values[rows[j]!]! : 0;
+      const bucket = pair
+        ? (Math.imul(x, 257) ^ y) & 4095
+        : (x ^ (Math.imul((x + 2048) >> 12, 0x9e3779b1) >>> 4)) & 4095;
       let id = recent[bucket]! - 1;
-      if (id < 0 || keys.values[id] !== x) {
+      if (id < 0 || keys.values[id] !== x || (pair && pair.keys.values[id] !== y)) {
+        if (pair) pair.slot[0] = y;
         slot[0] = x;
         id = groups.probe(0) ?? this.create();
         if (id < 0) return -1;
         recent[bucket] = id + 1;
       }
       ids[j] = id;
+      for (let k = 0; k < this.exact.length; k++) {
+        const { fold, values } = this.exact[k]!;
+        const v = values[rows[j]!]!;
+        if (v === NULL_INTEGER) continue;
+        const t = fold.totals;
+        if (fold.first && !t.addInteger(id, v)) return -1;
+        this.decimalWork += t.work;
+        if (t.change && !replace(t.change)) return -1;
+      }
     }
     // All necessary groups are admitted. The output columns can no
     // longer move during this batch, so borrow each typed array once.
@@ -108,7 +205,7 @@ class IntegerGroups {
       const c = input.col;
       let saved = cached?.inputs.get(c);
       const run = saved ? null : packed.narrowRegion(c);
-      if (c !== key && dense && run && decodeWindow(packed, c, first, end, this.decoded))
+      if (!saved && c !== key && dense && decodeWindow(packed, c, first, end, this.decoded))
         saved = this.decoded;
       const count = input.count?.values;
       const sum = input.sumInt?.values;
@@ -147,10 +244,12 @@ export function bindIntegerGroups(
   types: ColType[],
   groups: GroupIndex,
   folds: GroupFold[],
-  slot: Float64Array | undefined,
+  slots: (Float64Array | undefined)[],
   create: () => number,
 ) {
-  if (plan.groupKeys.length !== 1 || plan.groupExprs.length || !slot) return null;
+  const slot = slots[0];
+  if (plan.groupKeys.length < 1 || plan.groupKeys.length > 2 || plan.groupExprs.length || !slot)
+    return null;
   const keys = groups.columns()[0];
   if (keys?.kind !== "integer") return null;
   const integer = (col: number) => {
@@ -160,8 +259,27 @@ export function bindIntegerGroups(
   const key = plan.groupKeys[0]!;
   if (!integer(key)) return null;
   const result = new IntegerGroups(key, keys, slot, groups, create);
+  if (plan.groupKeys.length === 2) {
+    const col = plan.groupKeys[1]!,
+      keys = groups.columns()[1],
+      slot = slots[1];
+    if (!integer(col) || keys?.kind !== "integer" || !slot) return null;
+    result.pair = { col, keys, slot, values: new Float64Array(INTEGER_BATCH) };
+  }
   for (let i = 0; i < folds.length; i++) {
     const f = folds[i]!;
+    if (f.kind === "numeric") {
+      const operand = plan.aggSpecs[i]!.operand;
+      if (!operand || result.exact.length >= 4) return null;
+      const input = series(operand, types);
+      if (!input) return null;
+      const values = f.first
+        ? new Float64Array(INTEGER_BATCH)
+        : result.exact.find((t) => t.fold.totals === f.totals)?.values;
+      if (!values) return null;
+      result.exact.push({ fold: f, input, values });
+      continue;
+    }
     if (f.kind !== "integer") return null;
     if (f.op === "countStar") {
       if (result.star) return null;

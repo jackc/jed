@@ -187,7 +187,7 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND b.id = 13 ORDER BY a.id, b.id
 13
 
 # The same holds on the NULL-extended side of a LEFT JOIN: b is read at its key 13 only.
-# cost: 73
+# cost: 57
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND b.id = 13 ORDER BY a.id, b.id
 ----

@@ -769,6 +769,8 @@ pub(crate) enum BoundSrc {
     Host(Value),
     Null,
     Param(usize),
+    /// A checked, execution-time integer range endpoint (planner.md §3.8).
+    ParamOffset(usize, ArithOp, i64),
     Outer {
         level: usize,
         index: usize,

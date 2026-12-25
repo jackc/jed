@@ -1223,6 +1223,12 @@ func bindParamsWithLabels(supplied []Value, types []colType, labels []string, iz
 		var v Value
 		var err error
 		sv := supplied[i]
+		// A native integer needs only a range check. Leave mismatches
+		// to the ordinary conversion for the labelled error.
+		if sv.kind == ValInt && sv.ref == nil && ty.isScalar() && ty.Scalar.IsInteger() && sv.num >= ty.Scalar.Min() && sv.num <= ty.Scalar.Max() {
+			bound[i] = sv
+			continue
+		}
 		if err := checkHostParam(sv); err != nil {
 			return nil, err
 		}

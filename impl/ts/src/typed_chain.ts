@@ -32,7 +32,7 @@ import { Decimal } from "./decimal.ts";
 import { floatTotalCmp, decimalValue, intValue, nullValue, textValue } from "./value.ts";
 import { isDecimal, isText, isBool, isFloat, isInteger, minOf, maxOf } from "./types.ts";
 import { bindPredicate, bindSubstringKey, chargeText, TextSlot } from "./pipeline_text.ts";
-import { bindIntegerGroups } from "./integer_groups.ts";
+import { bindIntegerGroups, bindIntegerSeries } from "./integer_groups.ts";
 import { GroupIndex } from "./typed_group_keys.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
 
@@ -282,6 +282,28 @@ function bindProject(
       if (!("store" in source)) {
         if (expr.kind !== "column" || !prior[expr.index]) return null;
         decimal[c] = prior[expr.index];
+        aliases.push(undefined);
+        cols.push(null);
+        continue;
+      }
+      if (
+        direct &&
+        !slots &&
+        plan.groupKeys.length &&
+        expr.kind === "arith" &&
+        isInteger(expr.result)
+      ) {
+        const program = bindIntegerSeries(expr, inputs);
+        if (!program) return null;
+        const slot: DecimalSlot = { value: null, mulGroups: 0, scale: 0 };
+        decimal[c] = slot;
+        ops.push((node, i) => {
+          const x = program.read(node, i);
+          if (Number.isNaN(x)) return false;
+          slot.value = x === NULL_INTEGER ? null : BigInt(x);
+          return true;
+        });
+        emitCost += program.cost;
         aliases.push(undefined);
         cols.push(null);
         continue;
@@ -828,10 +850,13 @@ export function* typedChainSteps(
   }
 
   const integers =
-    base && !eager && !variable && reads.length === 0 && stages[0]!.emitCost === 0n
-      ? bindIntegerGroups(plan, inputs.types, groups, folds, values[0], create)
+    base && !eager && !variable && reads.length === 0
+      ? bindIntegerGroups(plan, inputs.types, groups, folds, values, create)
       : null;
 
+  function replaceExact(delta: number) {
+    return !work || (replace(delta) && held <= work);
+  }
   function batch(node: PNode | null, first: number, end: number) {
     meter.guard();
     inputs.reset(first);
@@ -847,15 +872,23 @@ export function* typedChainSteps(
     dynamic.decimal = 0;
     if (integers && node?.packed && first < end) {
       const stage = stages[0]!;
-      const n = integers.batch(node, node.packed, first, end, stage.pass, meter);
+      const n = integers.batch(node, node.packed, first, end, stage.pass, meter, replaceExact);
       if (n < 0 || !addDecimalWork(dynamic)) return false;
       const scan = BigInt(end - first) * COSTS.storageRowRead;
       const filter = integers.filterCost ?? dynamic.units + BigInt(end - first) * stage.testCost;
       kept += n;
-      meter.charge(scan + filter + BigInt(n) * unit);
+      const output = BigInt(n) * stage.emitCost;
+      meter.charge(
+        scan +
+          filter +
+          output +
+          BigInt(n) * unit +
+          BigInt(integers.decimalWork) * COSTS.decimalWork,
+      );
       if (costs) {
         costs.scan += scan;
         costs.stages[0]!.filter += filter;
+        costs.stages[0]!.output += output;
       }
       return true;
     }

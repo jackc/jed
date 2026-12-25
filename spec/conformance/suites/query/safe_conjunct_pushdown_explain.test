@@ -98,22 +98,22 @@ EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.k + 0 >
 Filter
 filter=((((#2 + 0) > 1) and (cast(#1 as i32) = 1)) and (abs(#2) > 1)); output=[#0, #7]
 1
-73
+72
 1
-Nested Loop
-inner; on=(#0 = #6)
+Hash Join
+inner; keys=1; on=(#0 = #6)
 1
-64
-2
-Scan a
-Full scan; touched=3
-6
-7
+63
 2
 Scan b
 Full scan; touched=2
 8
 9
+2
+Scan a
+Full scan; touched=3
+6
+7
 
 # A function over a grouping column moves below a grouped body's Aggregate.
 query ITTII nosort

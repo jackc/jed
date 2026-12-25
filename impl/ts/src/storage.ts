@@ -27,7 +27,7 @@ import {
 import {
   decodedLeafCopy,
   decodedRows,
-  colAt,
+  search,
   isPointBound,
   PMap,
   pmapFromSkeleton,
@@ -507,10 +507,29 @@ export class TableStore {
     return this.rows.get(key, this.leafSrc());
   }
 
-  *indexValueSteps(key: Uint8Array, col: number): Steps<Value> {
-    const { leaf, index } = yield* this.rows.pointSlotSteps(key, this.leafSrc());
-    if (!leaf) throw engineError("data_corrupted", "an index entry references a stored row");
-    return colAt(leaf, index, col);
+  // A single leaf hint per index walk. Only an exact hit can avoid
+  // another descent in this snapshot. Logical point costs stay unchanged.
+  indexSlots() {
+    const src = this.leafSrc();
+    const rows = this.rows;
+    let prev: PNode | null = null;
+    let misses = 0;
+    return function* (key: Uint8Array): Steps<{ leaf: PNode; index: number }> {
+      // On scattered keys, skip redundant searches after two misses
+      // and probe again in the next 32-entry window.
+      if (misses < 2 && prev) {
+        const hit = search(prev, key);
+        if (hit.found) {
+          misses = 0;
+          return { leaf: prev, index: hit.index };
+        }
+      }
+      misses = (misses + 1) % 32;
+      const { leaf, index } = yield* rows.pointSlotSteps(key, src);
+      if (!leaf) throw engineError("data_corrupted", "an index entry references a stored row");
+      prev = leaf;
+      return { leaf, index };
+    };
   }
 
   getSteps(key: Uint8Array, mask?: boolean[]): Steps<Row | undefined> {

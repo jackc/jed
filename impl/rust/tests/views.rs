@@ -119,6 +119,43 @@ fn prepared_view_query_follows_replace_and_rename() {
     );
 }
 
+/// The prepared syntax stays read-shaped. The visible view body decides
+/// whether this execution must take the write gate (api.md §2.4).
+#[test]
+fn prepared_view_write_routing_follows_snapshot() {
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    let mut s = db.session(SessionOptions::default());
+    let mut other = db.session(SessionOptions::default());
+    exec(&mut s, "CREATE SEQUENCE seq");
+    exec(&mut s, "CREATE VIEW v AS SELECT 41::i64 AS n");
+    exec(&mut s, "CREATE VIEW w AS SELECT n FROM v");
+    let stmt = s.prepare("SELECT n FROM w").unwrap();
+    assert_eq!(drain(&mut s, &stmt), vec![vec![Value::Int(41)]]);
+    exec(&mut s, "BEGIN READ ONLY");
+    exec(
+        &mut other,
+        "CREATE OR REPLACE VIEW v AS SELECT nextval('seq') AS n",
+    );
+    assert_eq!(drain(&mut s, &stmt), vec![vec![Value::Int(41)]]);
+    exec(&mut s, "ROLLBACK");
+    exec(&mut s, "BEGIN READ ONLY");
+    assert_eq!(
+        s.query_prepared(&stmt, &[])
+            .err()
+            .map(|e| e.code().to_string()),
+        Some("25006".to_string())
+    );
+    exec(&mut s, "ROLLBACK");
+    assert_eq!(drain(&mut s, &stmt), vec![vec![Value::Int(1)]]);
+    exec(
+        &mut other,
+        "CREATE OR REPLACE VIEW v AS SELECT 42::i64 AS n",
+    );
+    exec(&mut s, "BEGIN READ ONLY");
+    assert_eq!(drain(&mut s, &stmt), vec![vec![Value::Int(42)]]);
+    exec(&mut s, "ROLLBACK");
+}
+
 /// The lazy `query()` lanes classify a read of a view whose body calls `nextval` as a write
 /// (views.md §4.1, sequences.md §4): inside a READ ONLY block it is 25006, and in autocommit it
 /// advances the sequence exactly once per read.

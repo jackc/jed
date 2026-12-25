@@ -1400,7 +1400,13 @@ func freezeStars(tokens []token, trace *viewTrace) string {
 // stmtIsWriteWithViews is stmtIsWrite plus the view check: a read-shaped statement that reads a view
 // whose body (transitively) calls a sequence-mutating function is a write (sequences.md §4).
 func (db *engine) stmtIsWriteWithViews(stmt statement) bool {
-	if stmtIsWrite(stmt) {
+	return db.queryIsWrite(stmt, nil)
+}
+
+// Only the syntactic classification belongs to the prepared statement.
+// A view can change at refresh or be shadowed on the executing session.
+func (db *engine) queryIsWrite(stmt statement, sc *stmtCache) bool {
+	if (sc == nil || !sc.astRead) && stmtIsWrite(stmt) {
 		return true
 	}
 	if !db.hasAnyViews() {

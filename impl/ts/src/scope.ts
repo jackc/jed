@@ -81,6 +81,8 @@ import {
   isDecimal,
   isFloat,
   isInteger,
+  minOf,
+  maxOf,
   isInterval,
   isJsonbCarrier,
   isText,
@@ -2258,8 +2260,19 @@ export function bindParams(
   // §2.2), so what is stored shares nothing with the caller's.
   // A json, jsonb or jsonpath value (at any depth) is read through its type's input (api.md §5).
   return types.map((ty, i) => {
-    checkHostParam(supplied[i]!);
-    const v = readHostJsonParam(copyParamValue(supplied[i]!), iz);
+    const arg = supplied[i]!;
+    if (
+      arg.kind === "int" &&
+      ty.kind === "scalar" &&
+      ty.host === undefined &&
+      isInteger(ty.scalar)
+    ) {
+      const n = arg.int;
+      if (typeof n === "bigint" && n >= minOf(ty.scalar) && n <= maxOf(ty.scalar))
+        return { kind: "int", int: n };
+    }
+    checkHostParam(arg);
+    const v = readHostJsonParam(copyParamValue(arg), iz);
     return ty.kind === "scalar" && ty.host === undefined
       ? storeValue(v, ty.scalar, null, null, null, false, labels[i]!, iz)
       : bindContainerParam(v, ty, labels[i]!, iz);
@@ -3554,6 +3567,10 @@ export function boundOpText(op: BinaryOp): string {
 export function renderBoundSrc(e: RExpr | null): string {
   if (e === null) return "?";
   switch (e.kind) {
+    case "arith":
+      return (
+        "(" + renderBoundSrc(e.lhs) + (e.op === "add" ? " + " : " - ") + renderBoundSrc(e.rhs) + ")"
+      );
     case "param":
       return "$" + (e.index + 1);
     case "outerColumn":

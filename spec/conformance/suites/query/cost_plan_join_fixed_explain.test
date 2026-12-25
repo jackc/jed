@@ -20,22 +20,22 @@ EXPLAIN ANALYZE SELECT count(*), max(i.v) FROM pk_o o LEFT JOIN pk_i i ON i.id =
 ----
 0
 Analyze
-cost=187509 rows=1
+cost=100509 rows=1
 1
-207009
-187509
+106509
+100509
 1
 Aggregate
 groups=0 aggs=2
 1
-207009
-187509
+106509
+100509
 2
 Hash Join
 left; keys=1; on:conjuncts=1
 7500
-192008
-172508
+91508
+85508
 3
 Scan pk_o
 Full scan; touched=1
@@ -54,22 +54,22 @@ EXPLAIN ANALYZE SELECT count(*), max(i.v) FROM pk_o o JOIN pk_i i ON i.id = o.k
 ----
 0
 Analyze
-cost=184509 rows=1
+cost=97509 rows=1
 1
-207009
-184509
+106509
+97509
 1
 Aggregate
 groups=0 aggs=2
 1
-207009
-184509
+106509
+97509
 2
 Hash Join
 inner; keys=1; on:conjuncts=1
 7500
-192008
-172508
+91508
+85508
 3
 Scan pk_o
 Full scan; touched=1
@@ -91,12 +91,12 @@ EXPLAIN SELECT count(*) FROM (SELECT k FROM pk_o) d JOIN pk_i i ON i.id = d.k
 Aggregate
 groups=0 aggs=1
 1
-207009
+106509
 1
 Hash Join
 inner; keys=1; on:conjuncts=1
 7500
-199508
+99008
 2
 Subquery d
 -
@@ -120,7 +120,7 @@ EXPLAIN WITH c AS MATERIALIZED (SELECT k FROM pk_o) SELECT count(*) FROM c JOIN 
 WITH
 ctes=1
 1
-229509
+129009
 1
 CTE c
 materialized
@@ -135,12 +135,12 @@ Full scan; touched=1
 Aggregate
 groups=0 aggs=1
 1
-214504
+114004
 2
 Hash Join
 inner; keys=1; on:conjuncts=1
 7500
-207003
+106503
 3
 CTE Scan c
 -
@@ -159,12 +159,12 @@ EXPLAIN SELECT count(*) FROM (SELECT k FROM pk_o UNION ALL SELECT k FROM pk_o) d
 Aggregate
 groups=0 aggs=1
 1
-387014
+174014
 1
 Hash Join
 inner; keys=1; on:conjuncts=1
 15000
-372013
+159013
 2
 Subquery d
 -
@@ -227,28 +227,28 @@ EXPLAIN ANALYZE SELECT count(*), max(i.v) FROM pk_o o LEFT JOIN pk_i i ON i.id =
 ----
 0
 Analyze
-cost=342012 rows=1
+cost=177012 rows=1
 1
-391512
-342012
+190512
+177012
 1
 Aggregate
 groups=0 aggs=2
 1
-391512
-342012
+190512
+177012
 2
 Hash Join
 left; keys=1; on:conjuncts=1
 7500
-376511
-327011
+175511
+162011
 3
 Hash Join
 left; keys=1; on:conjuncts=1
 7500
-192008
-172508
+91508
+85508
 4
 Scan pk_o
 Full scan; touched=1
@@ -337,12 +337,12 @@ EXPLAIN SELECT count(*) FROM pk_o o LEFT JOIN multi_i m ON m.code = o.k
 Aggregate
 groups=0 aggs=1
 1
-1669512
+624012
 1
 Hash Join
 left; keys=1; on:conjuncts=1
 112500
-1557011
+511511
 2
 Scan pk_o
 Full scan; touched=1
@@ -361,12 +361,12 @@ EXPLAIN SELECT count(*) FROM pk_o o LEFT JOIN multi_i m ON m.code = o.k AND m.re
 Aggregate
 groups=0 aggs=1
 1
-201213
+125079
 1
 Hash Join
 left; keys=2; on:conjuncts=2
 7500
-193712
+117578
 2
 Scan pk_o
 Full scan; touched=2
@@ -416,12 +416,12 @@ EXPLAIN SELECT count(*) FROM generate_series(1, 7500) AS s(k) JOIN pk_small i ON
 Aggregate
 groups=0 aggs=1
 1
-127504
+66004
 1
 Hash Join
 inner; keys=1; on:conjuncts=1
 7500
-120003
+58503
 2
 SRF generate_series
 -
@@ -441,7 +441,7 @@ EXPLAIN WITH RECURSIVE c(k) AS (SELECT k FROM pk_o UNION ALL SELECT k FROM c WHE
 WITH
 ctes=1
 1
-229509
+129009
 1
 CTE c
 materialized; recursive
@@ -456,12 +456,12 @@ Full scan; touched=1
 Aggregate
 groups=0 aggs=1
 1
-214504
+114004
 2
 Hash Join
 left; keys=1; on:conjuncts=1
 7500
-207003
+106503
 3
 CTE Scan c
 -
@@ -480,7 +480,7 @@ EXPLAIN WITH c AS MATERIALIZED (SELECT k FROM pk_o) SELECT count(*) FROM (WITH d
 WITH
 ctes=1
 1
-267009
+166509
 1
 CTE c
 materialized
@@ -495,12 +495,12 @@ Full scan; touched=1
 Aggregate
 groups=0 aggs=1
 1
-252004
+151504
 2
 Hash Join
 left; keys=1; on:conjuncts=1
 7500
-244503
+144003
 3
 Subquery s
 -

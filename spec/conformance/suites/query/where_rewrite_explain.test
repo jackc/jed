@@ -112,17 +112,17 @@ EXPLAIN SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.w IS NULL AND 
 Sort
 keys=2
 1
-63
+61
 1
 Filter
 conjuncts=1
 1
-54
+52
 2
 Hash Join
 left; keys=1; on:conjuncts=1
 2
-52
+50
 3
 Scan a
 Full scan; touched=3; filter:conjuncts=1

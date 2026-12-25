@@ -359,7 +359,7 @@ func TestLeafTypedJoinBucket(t *testing.T) {
 	for i := range entries {
 		entries[i] = hashJoinEntry{key: [][]byte{key, []byte("a"), []byte("abcdeff"), nil}[i%4], pos: i}
 	}
-	for _, limit := range []int64{1, 6, 7, 8, 14, 200, 1400, 10000} {
+	for _, limit := range []int64{1, 2, 3, 6, 7, 8, 14, 200, 383, 384, 385, 10000} {
 		m := costMeter{Limit: limit, cancel: make(chan struct{}), cancelSteps: 251}
 		ref := m
 		var want []int

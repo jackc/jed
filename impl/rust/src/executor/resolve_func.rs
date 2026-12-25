@@ -3037,6 +3037,16 @@ pub(crate) fn bind_params_with_labels(
     }
     let mut bound = Vec::with_capacity(types.len());
     for (i, (v, ty)) in supplied.iter().zip(types).enumerate() {
+        // A native integer needs only the target range check. Let
+        // store_value diagnose a mismatch with its usual parameter label.
+        if let (Value::Int(n), ColType::Scalar(s)) = (v, ty)
+            && s.is_integer()
+            && *n >= (*s).min()
+            && *n <= (*s).max()
+        {
+            bound.push(Value::Int(*n));
+            continue;
+        }
         // Check raw array shapes and text encoding before converting any contained values.
         check_host_param(v)?;
         // A json, jsonb or jsonpath value (at any depth) is read through its type's input, as a
@@ -3356,6 +3366,9 @@ pub(crate) fn bound_op_text(op: CmpOp) -> &'static str {
 pub(crate) fn render_bound_src(src: &BoundSrc) -> String {
     match src {
         BoundSrc::Param(idx) => format!("${}", idx + 1),
+        BoundSrc::ParamOffset(idx, op, n) => {
+            format!("(${} {} {})", idx + 1, explain_arith_op(*op), n)
+        }
         BoundSrc::Outer { .. } => "outer".to_string(),
         // An index-nested-loop bound source — a column of an earlier join relation resolved per
         // outer row (cost.md §3 "JOIN"). Rendered generically (the global column index is not a

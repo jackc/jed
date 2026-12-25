@@ -871,6 +871,40 @@ time, so `SELECT 1 / 0 FROM t WHERE false` fails there. jed folds a narrower set
 plan time: that query returns no rows, as it did before folding existed, and so does `SELECT
 chr(-1) FROM t WHERE false`. The rows of every query that succeeds in both are the same.
 
+### 3.8 Integer expressions in access predicates
+
+For a SELECT join's explicit `ON`, after resolving and ordering the
+conjuncts and before pushdown, simplify each direct operand of a top-level
+equality. A bare signed integer column `x` under the built-in arithmetic
+`x + 0`, `0 + x`, `x - 0`, `x * 1`, `1 * x` or `x / 1` becomes `x`
+when the resolved result type equals the column type. Use the folded
+integer constant, never a parameter value. The identity preserves NULL
+and cannot overflow or divide by zero. This exposes the ordinary hash,
+lookup and single-side filter choices. As with a constant fold, the removed
+arithmetic costs nothing.
+
+Also cancel matching injective transformations on both sides. Admit one
+built-in integer cast or one addition, subtraction or multiplication by a
+folded integer constant on either side of a column. Require the same signed
+input type on both sides. Compute the image of its minimum and maximum
+using checked arithmetic in the respective result types. Both endpoint
+images must be representable and distinct, and the two ordered pairs
+must agree. These operations are affine over the domain, so this proves
+both injectivity and absence of overflow for every interior value. Thus
+two matching widened offsets can join by the original columns. Never
+assume data-dependent safety from statistics or cancel host operations.
+
+For a primary-key range comparison, also recognize a signed integer
+endpoint `$n + c` or `$n - c`, with a folded integer constant `c` and
+built-in arithmetic whose result type matches the key. Keep the original
+residual and all its evaluation charges on visited rows. The range term
+counts toward structural selectivity, stays symbolic in EXPLAIN and
+receives no statistical value from the offset. Compute the endpoint
+once when opening the range, as part of the ordinary bound setup.
+NULL means an empty interval. On arithmetic overflow discard just this
+endpoint. The residual can then raise the original error if reached,
+including through a prepared plan reused with different arguments.
+
 ## 4. Stage 3 — physical/access-path selection: the rule inventory
 
 `optimizeSelect` applies the rules below **in this fixed order** (later rules read earlier

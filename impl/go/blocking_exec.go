@@ -347,7 +347,7 @@ func (t *spillHashTable) probe(left storedRow, m *costMeter) (*rowSpool, error) 
 			if err := m.Step(); err != nil {
 				return err
 			}
-			m.Charge(costs.HashProbe * int64(max(1, min(len(stored), len(key)))))
+			m.Charge(costs.HashProbe * hashJoinWork(int64(min(len(stored), len(key)))))
 			if bytes.Equal(stored, key) {
 				return matches.push(*entry[1].composite())
 			}

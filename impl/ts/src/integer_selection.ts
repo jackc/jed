@@ -46,8 +46,11 @@ export function decodeWindow(
 ) {
   const r = p.narrowRegion(c);
   if (!r) {
+    // A wide integer may exceed the exact range of a JS number. The
+    // reader reports NaN before any selection or accumulator is committed.
+    const read = p.bindNumSlot(c);
     for (let i = first; i < end; i++) {
-      const x = p.numSlot(i, c);
+      const x = read ? read(i) : p.numSlot(i, c);
       if (Number.isNaN(x)) return false;
       out[i - first] = x;
     }
@@ -102,14 +105,7 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
     maxUnit = 0n;
   function input(c: number) {
     const t = types[c];
-    if (
-      t?.kind !== "scalar" ||
-      t.host ||
-      t.fixedDec ||
-      !isInteger(t.scalar) ||
-      classBodyWidth(t.scalar) > 4
-    )
-      return null;
+    if (t?.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
     let x = inputs.get(c);
     if (!x) {
       x = new Float64Array(INTEGER_BATCH);
@@ -128,7 +124,8 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
     if (!test) return null;
     const xs = input(test.lhs.index);
     if (!xs) return null;
-    return { xs, test };
+    const t = types[test.lhs.index]!;
+    return { xs, test, wide: t.kind === "scalar" && classBodyWidth(t.scalar) > 4 };
   }
 
   // Two comparisons at the root need only their WHERE truth set.
@@ -138,7 +135,7 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
     if (e.lhs.kind !== "compare" || e.rhs.kind !== "compare") return null;
     const a = comparison(e.lhs),
       b = comparison(e.rhs);
-    if (!a || !b) return null;
+    if (!a || !b || a.wide || b.wide) return null;
     const and = e.kind === "and";
     const left = wordRange(a.test),
       right = wordRange(b.test);
@@ -221,8 +218,18 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
     const cmp = comparison(e);
     if (!cmp) return null;
     const { xs, test } = cmp;
-    const { start, span } = wordRange(test);
     maxUnit += test.cost;
+    if (cmp.wide) {
+      return (_, n, count) => {
+        cost += test.cost * BigInt(count);
+        for (let i = 0; i < n; i++) {
+          const x = xs[i]!;
+          result[i] = x === NULL_INTEGER ? 2 : Number(test.test(x));
+        }
+        return result;
+      };
+    }
+    const { start, span } = wordRange(test);
     return (_, n, count) => {
       cost += test.cost * BigInt(count);
       for (let i = 0; i < n; i++) {

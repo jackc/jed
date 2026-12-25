@@ -136,20 +136,20 @@ query ITTII nosort
 EXPLAIN SELECT q.id, t.id FROM q JOIN t ON t.room = q.k
 ----
 0
-Nested Loop
-inner; on:conjuncts=1
+Hash Join
+inner; keys=1; on:conjuncts=1
 1
-275
-1
-Scan q
-Full scan; touched=2
-2
-3
+200
 1
 Scan t
 Full scan; touched=2
 90
 91
+1
+Scan q
+Full scan; touched=2
+2
+3
 
 query ITTII nosort
 EXPLAIN SELECT q.id, t.id FROM q JOIN t ON t.r && q.w AND t.live

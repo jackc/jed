@@ -74,15 +74,16 @@ impl Snapshot {
 
     /// Exact relation revision used only for prepared-plan cache validation (estimator.md §6).
     pub(crate) fn estimator_revision(&self, name: &str) -> std::sync::Arc<EstimatorRevision> {
-        let key = name.to_string();
-        self.estimator_revision_by_key(&key)
+        self.estimator_revision_by_key(name).clone()
     }
 
-    pub(crate) fn estimator_revision_by_key(&self, key: &str) -> std::sync::Arc<EstimatorRevision> {
+    pub(crate) fn estimator_revision_by_key(
+        &self,
+        key: &str,
+    ) -> &std::sync::Arc<EstimatorRevision> {
         self.estimator_revisions
             .get(key)
-            .cloned()
-            .unwrap_or_else(|| self.estimator_base_revision.clone())
+            .unwrap_or(&self.estimator_base_revision)
     }
 
     /// Replace one relation's transactional revision token. The top-level statement tracker

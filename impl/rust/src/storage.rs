@@ -205,6 +205,35 @@ fn scan_src<'a>(
     Some(src)
 }
 
+/// One pinned table leaf per index walk. The consumer borrows it until
+/// the next lookup, so retaining the hint costs no extra Arc operations.
+pub(crate) struct IndexSlots<'a> {
+    rows: &'a PMap,
+    src: Option<PagedSource<'a>>,
+    leaf: Option<Arc<Node>>,
+    misses: u8,
+}
+
+impl IndexSlots<'_> {
+    pub(crate) fn locate(&mut self, key: &[u8]) -> Result<(&Node, usize)> {
+        // Scattered keys should not pay two searches on every lookup.
+        // After two misses sample only the next 32-entry window.
+        if self.misses < 2
+            && let Some(i) = self.leaf.as_ref().and_then(|leaf| leaf.search(key).ok())
+        {
+            self.misses = 0;
+            return Ok((self.leaf.as_deref().unwrap(), i));
+        }
+        self.misses = (self.misses + 1) % 32;
+        let src = self.src.as_ref().map(|s| s as &dyn LeafSource);
+        let (slot, _) = self.rows.point_slot(key, src)?;
+        let (leaf, i) = slot.ok_or_else(|| {
+            crate::error::EngineError::data_corrupted("an index entry references a stored row")
+        })?;
+        Ok((self.leaf.insert(leaf), i))
+    }
+}
+
 /// A single table's rows, keyed by encoded primary key. Cloning is O(1) and yields an
 /// independent snapshot (the [`PMap`] shares structure; mutating one leaves the other
 /// untouched) — the foundation of the transaction model (spec/design/transactions.md §2).
@@ -900,18 +929,14 @@ impl TableStore {
         self.get_with_units_inner(key, mask, true)
     }
 
-    /// A fixed-width aggregate input needs only its own slot.
-    pub(crate) fn index_value(&self, key: &[u8], col: usize) -> Result<Value> {
-        let src = make_src(&self.paging, &self.shape);
-        let (slot, _) = self
-            .rows
-            .point_slot(key, src.as_ref().map(|s| s as &dyn LeafSource))?;
-        if let Some((leaf, i)) = slot {
-            return leaf.col_at(i, col);
+    /// Every hit still pays a logical table descent in this snapshot.
+    pub(crate) fn index_slots(&self) -> IndexSlots<'_> {
+        IndexSlots {
+            rows: &self.rows,
+            src: make_src(&self.paging, &self.shape),
+            leaf: None,
+            misses: 0,
         }
-        Err(crate::error::EngineError::data_corrupted(
-            "an index entry references a stored row",
-        ))
     }
 
     fn get_with_units_inner(

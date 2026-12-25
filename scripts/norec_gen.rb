@@ -113,7 +113,7 @@
 #              identical SELECT DISTINCT over PK-unique output rows, which gates the rule off and
 #              full-sorts. Mixed directions, NULLs, ties, expression keys, and LIMIT 0 are covered.
 #   hash_join — same-type bare-column equality selects the deterministic hash operator; wrapping the
-#              left key in `+ 0` defeats it and retains nested loop. INNER, LEFT, duplicates, NULLs,
+#              left key in `+ 0 + 0` defeats it and retains nested loop. INNER, LEFT, duplicates, NULLs,
 #              and multiple keys must produce the same total-ordered rows. A separate PK join
 #              with a fixed driver compares aggregate hits with the driver alone.
 #   index_order — `ORDER BY v LIMIT k` over a secondary-indexed non-PK column walks the index tree
@@ -141,7 +141,7 @@
 #              "JOIN"); with a LIMIT it short-circuits the loop. The windows + the no-LIMIT eager full
 #              must reconstruct the SAME by-construction (a.id, b.id)-ordered join.
 #   join_inl_topn — the join top-N opens a PK/secondary-index INL bound once per outer row and stops
-#              later probes at LIMIT; wrapping the inner key and ORDER BY outer key in `+ 0` defeats
+#              later probes at LIMIT; wrapping the inner key twice and ORDER BY key once in `+ 0` defeats
 #              both rules. The bounded and blocking spellings must return the same total-order window.
 #   gin_inl  — a GIN @> query operand from an earlier sibling bounds the inner once per outer row;
 #              the equivalent sibling <@ spelling over the wrapped COALESCE(col, col) defeats the bound.
@@ -188,7 +188,7 @@
 #              RIGHT, FULL and three-relation shapes over NULL-bearing data must match by-construction
 #              rows — a conjunct wrongly pushed to a NULL-extended side changes the answer.
 #   on_pushdown — single-relation ON conjuncts move to the side the join kind allows (planner.md
-#              §3.3); writing each column as `col + 0` keeps them in the ON. INNER/LEFT/RIGHT/FULL, a
+#              §3.3); writing `col + 0 + 0` keeps them in the ON. INNER/LEFT/RIGHT/FULL, a
 #              derived NULL-extended side, and a three-relation chain whose later INNER ON reads a
 #              relation an earlier LEFT JOIN NULL-extends (never pushed) must match by-construction rows.
 #   derived_pushdown — conjuncts over a derived table's bare output columns move INTO its body (and
@@ -452,6 +452,9 @@ CORES = {
 # Scenarios whose optimization runs only on a file-backed database. Their files also run in the disk
 # mode. Grouped folds also run with a tiny work_mem to force every spill-capable structure to spill.
 DISK_SCENARIOS = {
+  "group_batch" => [{}],
+  "range_gather" => [{}],
+  "derived" => [{}],
   "leaf_minmax" => [{}],
   "leaf_range" => [{}],
   "leaf_sum" => [{}],
@@ -1352,7 +1355,7 @@ end
 # --- scenario: index-nested-loop join -----------------------------------------------------------
 # The join analog of `correlated`: a join INNER relation whose pk equals a SIBLING column of an
 # earlier relation (`inr.id = o.k`, in the ON or the WHERE) bounds the inner scan to a per-outer-row
-# seek (cost.md §3 "JOIN", query.index_nested_loop); the equivalent `inr.id + 0 = o.k` is a BinaryOp,
+# seek (cost.md §3 "JOIN", query.index_nested_loop); `inr.id + 0 + 0 = o.k` stays a BinaryOp,
 # so the bare-column detector does NOT push it and the inner full-scans per outer row. Both forms must
 # return identical rows — for INNER and for a LEFT join (whose NULL-extension survives the per-outer
 # bound: an empty bound NULL-extends that outer row exactly as a full scan with no match would).
@@ -1390,16 +1393,16 @@ def gen_index_nested_loop(seed)
     out << "# #{title}"
     out << "# index-nested-loop (inner pk = sibling col -> per-outer-row seek)"
     q(out, "II", opt_sql, flat.call(exp))
-    out << "# full inner scan per outer row (+0 defeats the bare-column bound) — MUST match"
+    out << "# full inner scan per outer row (a wrapped key defeats the bare-column bound) — MUST match"
     q(out, "II", scan_sql, flat.call(exp))
   end
 
   ipair.call("INNER, bound inr by the ON `inr.id = o.k`",
              "SELECT o.id, inr.v FROM o JOIN inr ON inr.id = o.k ORDER BY o.id",
-             "SELECT o.id, inr.v FROM o JOIN inr ON inr.id + 0 = o.k ORDER BY o.id", inner)
+             "SELECT o.id, inr.v FROM o JOIN inr ON (inr.id + 0) + 0 = o.k ORDER BY o.id", inner)
   ipair.call("LEFT, bound the nullable inr by the ON (NULL-extension survives the per-outer bound)",
              "SELECT o.id, inr.v FROM o LEFT JOIN inr ON inr.id = o.k ORDER BY o.id",
-             "SELECT o.id, inr.v FROM o LEFT JOIN inr ON inr.id + 0 = o.k ORDER BY o.id", left)
+             "SELECT o.id, inr.v FROM o LEFT JOIN inr ON (inr.id + 0) + 0 = o.k ORDER BY o.id", left)
   ipair.call("INNER, bound inr by the WHERE (ON true)",
              "SELECT o.id, inr.v FROM o JOIN inr ON true WHERE inr.id = o.k ORDER BY o.id",
              "SELECT o.id, inr.v FROM o JOIN inr ON true WHERE inr.id + 0 = o.k ORDER BY o.id", inner)
@@ -1432,7 +1435,7 @@ def gen_index_nested_loop(seed)
   cflat = ct_rows.flat_map { |oid, id, v| [oid.to_s, id.to_s, v.to_s] }
   out << "# INNER, a tuple set whose leading member is the sibling `ct.t = o.k`"
   q(out, "III", "SELECT o.id, ct.id, ct.v FROM o JOIN ct ON ct.t = o.k AND ct.id IN (#{picks.join(', ')}) ORDER BY o.id, ct.id", cflat)
-  q(out, "III", "SELECT o.id, ct.id, ct.v FROM o JOIN ct ON ct.t + 0 = o.k AND ct.id + 0 IN (#{picks.join(', ')}) ORDER BY o.id, ct.id", cflat)
+  q(out, "III", "SELECT o.id, ct.id, ct.v FROM o JOIN ct ON (ct.t + 0) + 0 = o.k AND ct.id + 0 IN (#{picks.join(', ')}) ORDER BY o.id, ct.id", cflat)
 
   out.join("\n") + "\n"
 end
@@ -1727,9 +1730,9 @@ def gen_cost_plan_p7(seed)
                    .flatten.map(&:to_s)
   out << "# reverse physical orientation + PK INL versus expression-key nested loop"
   q(out, "II", "SELECT i.id,d.id FROM ix i JOIN driver d ON i.id=d.ixid ORDER BY d.id,i.id", expected)
-  q(out, "II", "SELECT i.id,d.id FROM ix i JOIN driver d ON i.id+0=d.ixid ORDER BY d.id,i.id", expected)
+  q(out, "II", "SELECT i.id,d.id FROM ix i JOIN driver d ON (i.id + 0) + 0 = d.ixid ORDER BY d.id,i.id", expected)
 
-  # Ten rows per side cross the deterministic threshold where hash beats nested loop. +0 gates hash
+  # Ten rows per side cross the deterministic threshold where hash beats nested loop. +0+0 gates hash
   # off; both spellings retain the full equality residual and must emit identical pairs.
   ha = (1..10).map { |id| [id, rng.rand(1..4)] }
   hb = (101..110).map { |id| [id, rng.rand(1..4)] }
@@ -1741,7 +1744,7 @@ def gen_cost_plan_p7(seed)
             .sort.flatten.map(&:to_s)
   out << "# cost-selected hash versus deliberately ineligible nested loop"
   q(out, "II", "SELECT a.id,b.id FROM ha a JOIN hb b ON a.k=b.k ORDER BY a.id,b.id", pairs)
-  q(out, "II", "SELECT a.id,b.id FROM ha a JOIN hb b ON a.k+0=b.k ORDER BY a.id,b.id", pairs)
+  q(out, "II", "SELECT a.id,b.id FROM ha a JOIN hb b ON (a.k + 0) + 0 = b.k ORDER BY a.id,b.id", pairs)
 
   # ORDER BY the second source's PK makes it the selected outer and enables join top-N. Adding the
   # first source's PK as a second expression key forces the blocking reference while defining the
@@ -1788,7 +1791,7 @@ def gen_cost_plan_p8(seed)
     "SELECT i.id,d.id,t.id FROM ix i JOIN driver d ON i.id=d.ixid JOIN tag t ON t.id=d.tagid ORDER BY d.id,i.id,t.id",
     rows)
   q(out, "III",
-    "SELECT i.id,d.id,t.id FROM ix i JOIN driver d ON i.id+0=d.ixid JOIN tag t ON t.id+0=d.tagid ORDER BY d.id,i.id,t.id",
+    "SELECT i.id,d.id,t.id FROM ix i JOIN driver d ON (i.id + 0) + 0 = d.ixid JOIN tag t ON (t.id + 0) + 0 = d.tagid ORDER BY d.id,i.id,t.id",
     rows)
 
   # A PK self-join adds exactly one match per row. Compare both sides of
@@ -1844,8 +1847,8 @@ def gen_cost_plan_p8(seed)
   optimized = "SELECT i.id,b.id,c.id,x.id,y.id FROM bi i JOIN bd b ON i.id=b.iid " \
               "LEFT JOIN bc c ON b.id=c.bid CROSS JOIN bx x JOIN byy y ON x.id=y.xid " \
               "ORDER BY b.id,x.id,y.id"
-  reference = "SELECT i.id,b.id,c.id,x.id,y.id FROM bi i JOIN bd b ON i.id+0=b.iid " \
-              "LEFT JOIN bc c ON b.id=c.bid CROSS JOIN bx x JOIN byy y ON x.id+0=y.xid " \
+  reference = "SELECT i.id,b.id,c.id,x.id,y.id FROM bi i JOIN bd b ON (i.id + 0) + 0 = b.iid " \
+              "LEFT JOIN bc c ON b.id=c.bid CROSS JOIN bx x JOIN byy y ON (x.id + 0) + 0 = y.xid " \
               "ORDER BY b.id,x.id,y.id"
   out << "# independently searched islands around a LEFT fence, including NULL extension"
   q(out, "IIIII", optimized, barrier_rows)
@@ -2262,17 +2265,17 @@ def gen_partial_index(seed)
   jflat = ->(rs) { rs.flat_map { |k, id| [k.to_s, id.nil? ? "NULL" : id.to_s] } }
   two.call("INNER JOIN, ON implies st = 'a' OR st = 'b' (partial INL inner)", "II",
            "SELECT u.k, t.id FROM u JOIN t ON t.amt = u.x AND t.st = '#{which}' ORDER BY u.k, t.id",
-           "SELECT u.k, t.id FROM u JOIN t ON t.amt + 0 = u.x AND t.st || '' = '#{which}' ORDER BY u.k, t.id",
+           "SELECT u.k, t.id FROM u JOIN t ON (t.amt + 0) + 0 = u.x AND t.st || '' = '#{which}' ORDER BY u.k, t.id",
            jflat.call(join.call(false, ->(x, r) { r[2] == x && r[1] == which })))
   two.call("LEFT JOIN, ON implies amt > 0", "II",
            "SELECT u.k, t.id FROM u LEFT JOIN t ON t.amt = u.x AND t.amt > 0 ORDER BY u.k, t.id",
-           "SELECT u.k, t.id FROM u LEFT JOIN t ON t.amt + 0 = u.x AND t.amt + 0 > 0 ORDER BY u.k, t.id",
+           "SELECT u.k, t.id FROM u LEFT JOIN t ON (t.amt + 0) + 0 = u.x AND t.amt + 0 > 0 ORDER BY u.k, t.id",
            jflat.call(join.call(true, ->(x, r) { r[2] == x && r[2] > 0 })))
   # WHERE st IS NULL over a LEFT JOIN: a NULL-extended row satisfies it, so the partial index on
   # `st IS NULL` must not serve as the inner.
   two.call("LEFT JOIN WHERE st IS NULL (a NULL-extended row satisfies the predicate)", "II",
            "SELECT u.k, t.id FROM u LEFT JOIN t ON t.w = u.x WHERE t.st IS NULL ORDER BY u.k, t.id",
-           "SELECT u.k, t.id FROM u LEFT JOIN t ON t.w + 0 = u.x WHERE t.st || '' IS NULL ORDER BY u.k, t.id",
+           "SELECT u.k, t.id FROM u LEFT JOIN t ON (t.w + 0) + 0 = u.x WHERE t.st || '' IS NULL ORDER BY u.k, t.id",
            jflat.call(join.call(true, ->(x, r) { r[3] == x }).select { |_k, id| id.nil? || rows.find { |r| r[0] == id }[1].nil? }))
 
   # Analyzed, a partial index's predicate selectivity comes from column statistics (estimator.md §7),
@@ -3130,7 +3133,7 @@ def gen_hash_join(seed)
   stmt(out, "CREATE TABLE trips (id i32 PRIMARY KEY, z i32)")
   n = 4096 + seed % 31
   stmt(out, "INSERT INTO trips SELECT g, g % 4 FROM generate_series(1,#{n}) g")
-  ["z.id", "(z.id+0)"].each do |key|
+  ["z.id", "(z.id+0+0)"].each do |key|
     q(out, "I", "SELECT count(*) FROM trips t JOIN zones z ON t.z=#{key} WHERE z.label LIKE 'Zone %'",
       [(n - (n + 1) / 4).to_s])
   end
@@ -3140,7 +3143,7 @@ def gen_hash_join(seed)
   stmt(out, "INSERT INTO zones SELECT g,'unused' FROM generate_series(10,40) g")
   stmt(out, "ANALYZE zones")
   counts = (0..2).flat_map { |z| [z.to_s, ((n + (4 - z) % 4) / 4).to_s] }
-  ["t.z", "(t.z+0)"].each do |key|
+  ["t.z", "(t.z+0+0)"].each do |key|
     q(out, "II", "SELECT z.id,count(*) FROM trips t JOIN zones z ON z.id=#{key} GROUP BY z.id ORDER BY z.id", counts)
     q(out, "II", "SELECT z.id,sum(CASE WHEN t.z=1 THEN 1 ELSE 0 END) FROM trips t JOIN zones z ON z.id=#{key} GROUP BY z.id ORDER BY z.id",
       ["0", "0", "1", counts[3], "2", "0"])
@@ -3152,7 +3155,7 @@ def gen_hash_join(seed)
     total = (1..n).sum { |v| v % 4 == k ? v : 0 }
     [k.to_s, k == 1 ? total.to_s : "0", k == 2 ? total.to_s : "NULL"]
   end
-  ["t.z", "(t.z+0)"].each do |key|
+  ["t.z", "(t.z+0+0)"].each do |key|
     out << "# max_cost: 10000000"
     out << "# max_query_memory_bytes: 4000000"
     q(out, "III", "SELECT z.id,sum(CASE WHEN t.z=1 THEN t.id ELSE 0 END),sum(CASE WHEN t.z=2 THEN t.id END) FROM trips t JOIN zones z ON z.id=#{key} GROUP BY z.id ORDER BY z.id", totals)
@@ -3160,18 +3163,18 @@ def gen_hash_join(seed)
 
   out << "# INNER: hash equality versus expression-key nested loop"
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id, b.id", flat.call(inner))
-  q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k + 0 = b.k ORDER BY a.id, b.id", flat.call(inner))
+  q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON (a.k + 0) + 0 = b.k ORDER BY a.id, b.id", flat.call(inner))
 
   out << "# LEFT: unmatched probes stay in left order"
   q(out, "II", "SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.id, b.id", flat.call(left))
-  q(out, "II", "SELECT a.id, b.id FROM a LEFT JOIN b ON a.k + 0 = b.k ORDER BY a.id, b.id", flat.call(left))
+  q(out, "II", "SELECT a.id, b.id FROM a LEFT JOIN b ON (a.k + 0) + 0 = b.k ORDER BY a.id, b.id", flat.call(left))
 
   out << "# multiple equality keys versus one wrapped key"
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND a.x = b.x ORDER BY a.id, b.id", flat.call(multi))
-  q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k + 0 = b.k AND a.x = b.x ORDER BY a.id, b.id", flat.call(multi))
+  q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON (a.k + 0) + 0 = b.k AND a.x = b.x ORDER BY a.id, b.id", flat.call(multi))
 
   flags = inner.select { |_aid, _bid, ax, bx| (ax == 1) == (bx == 1) }
-  q(out, "II", "SELECT a.id,b.id FROM a JOIN b ON a.k+0=b.k AND (a.x=1)=(b.x=1) ORDER BY a.id,b.id", flat.call(flags))
+  q(out, "II", "SELECT a.id,b.id FROM a JOIN b ON (a.k + 0) + 0 = b.k AND (a.x=1)=(b.x=1) ORDER BY a.id,b.id", flat.call(flags))
   q(out, "II", "WITH c AS MATERIALIZED (SELECT id,k,x=1 AS flag FROM a), d AS MATERIALIZED (SELECT id,k,x=1 AS flag FROM b) SELECT c.id,d.id FROM c JOIN d ON c.k=d.k AND c.flag=d.flag ORDER BY c.id,d.id", flat.call(flags))
 
   # Multi-leaf PK, repeated probes and misses. The reference counts matches
@@ -3195,7 +3198,7 @@ def gen_hash_join(seed)
   stmt(out, "INSERT INTO probes SELECT g, nullif(g%#{modulus},0) FROM generate_series(1,601) g")
   stmt(out, "INSERT INTO builds SELECT g, nullif(g%#{modulus},0), CASE WHEN g<=#{hi} THEN 1 ELSE 0 END FROM generate_series(1,589) g")
   matches = (1..589).sum { |i| i % modulus == 0 ? 0 : (601 - i) / modulus }
-  ["b.k", "(b.k+0)"].each do |key|
+  ["b.k", "(b.k+0+0)"].each do |key|
     q(out, "I", "SELECT count(*) FROM probes a JOIN builds b ON a.k=#{key} AND a.id>b.id", [matches.to_s])
   end
 
@@ -3213,13 +3216,13 @@ def gen_hash_join(seed)
     next [] if j % modulus == 0
     (j + modulus).step(601, modulus).map { |i| [i.to_s, j.to_s] }
   end.drop(lo).take(11).flatten
-  ["b.k", "(b.k+0)"].each do |key|
+  ["b.k", "(b.k+0+0)"].each do |key|
     q(out, "II", "SELECT a.id,b.id FROM probes a JOIN builds b ON a.k=#{key} AND a.id>b.id ORDER BY b.id DESC,a.id LIMIT 11 OFFSET #{lo}", window)
   end
 
   # Under a finite account compare materialized hash inputs and
   # ordered positions against expression-key nested loops.
-  ["b.k", "(b.k+0)"].each do |key|
+  ["b.k", "(b.k+0+0)"].each do |key|
     out << "# max_cost: 10000000"
     out << "# max_query_memory_bytes: 4000000"
     sql = "WITH c AS MATERIALIZED (SELECT id,k FROM probes) " \
@@ -3236,7 +3239,7 @@ def gen_hash_join(seed)
     (1..hi).count { |j| i != j && i % modulus == j % modulus }
   end
   expected = [counts.sum { |n| [1, n].max }, counts.sum].map(&:to_s)
-  ["b.k", "(b.k+0)"].each do |key|
+  ["b.k", "(b.k+0+0)"].each do |key|
     q(out, "I", "SELECT count(*) FROM probes a JOIN builds b ON a.k=#{key} AND a.id<>b.id WHERE a.id>=#{lo} AND b.eligible=1", [counts.sum.to_s])
     q(out, "II", "SELECT count(*),count(b.id) FROM probes a LEFT JOIN builds b ON a.k=#{key} AND a.id<>b.id AND b.eligible=1 WHERE a.id>=#{lo}", expected)
     out << "# max_cost: 10000000"
@@ -3338,7 +3341,7 @@ def gen_join_inl_topn(seed)
   expected = joined[off, k] || []
   out << "# PK INL + outer-PK top-N versus a blocking full-scan spelling"
   q(out, "II", "SELECT o.id, i.id FROM o JOIN i ON i.id = o.k ORDER BY o.id LIMIT #{k} OFFSET #{off}", flat.call(expected))
-  q(out, "II", "SELECT o.id, i.id FROM o JOIN i ON i.id + 0 = o.k ORDER BY o.id + 0, i.id LIMIT #{k} OFFSET #{off}", flat.call(expected))
+  q(out, "II", "SELECT o.id, i.id FROM o JOIN i ON (i.id + 0) + 0 = o.k ORDER BY o.id + 0, i.id LIMIT #{k} OFFSET #{off}", flat.call(expected))
 
   # Inline the join, then require a disjunction on both inputs. Adding zero
   # makes the reference ineligible for scan inference and ordered probes.
@@ -3350,7 +3353,7 @@ def gen_join_inl_topn(seed)
   end
 
   # Secondary-index fanout: the index emits equal-pref children in PK order, exactly the explicit
-  # reference tie-break. A +0-wrapped inner key defeats INL and outer-key +0 defeats join top-N.
+  # reference tie-break. A +0+0-wrapped inner key defeats INL and outer-key +0 defeats join top-N.
   prows = (1..5).map { |id| [id] }
   crows = (101..112).map { |id| [id, rng.rand(1..5)] }
   fanout = prows.flat_map do |(pid)|
@@ -3365,7 +3368,7 @@ def gen_join_inl_topn(seed)
   stmt(out, "INSERT INTO c VALUES #{crows.map { |id, pref| "(#{id}, #{pref})" }.join(', ')}")
   out << "# secondary-index fanout INL + outer-PK top-N versus blocking full scan"
   q(out, "II", "SELECT p.id, c.id FROM p JOIN c ON c.pref = p.id ORDER BY p.id LIMIT #{fk}", flat.call(expected))
-  q(out, "II", "SELECT p.id, c.id FROM p JOIN c ON c.pref + 0 = p.id ORDER BY p.id + 0, c.id LIMIT #{fk}", flat.call(expected))
+  q(out, "II", "SELECT p.id, c.id FROM p JOIN c ON (c.pref + 0) + 0 = p.id ORDER BY p.id + 0, c.id LIMIT #{fk}", flat.call(expected))
 
   out.join("\n") + "\n"
 end
@@ -8960,7 +8963,7 @@ def packed_integer_queries(seed, rows, type, cutoff, tags)
            query.order_by_topk query.order_by_expr query.limit query.offset query.comparison_order
            query.logical_connectives query.is_null types.i32 expr.arithmetic]
   req << "types.#{type}"
-  req << "types.decimal" if type == "i64"
+  req.concat(%w[types.decimal resource.cost_limit]) if type == "i64"
   req << "expr.case"
   out = header(seed, req, "mixed integer widths with #{type} keys and measures")
   stmt(out, "CREATE TABLE t (id #{type} PRIMARY KEY, k #{type}, v #{type}, n i32)")
@@ -8968,6 +8971,21 @@ def packed_integer_queries(seed, rows, type, cutoff, tags)
   rows.each_slice(300) do |chunk|
     tuples = chunk.map { |row| "(#{row.map(&str).join(', ')})" }
     stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  if type == "i64"
+    # Independent validity matters when MAX is both a legal input and
+    # the spare marker used by narrower slots. Also mix safe and unsafe
+    # JS integer domains in consecutive windows of the same scan.
+    ["v <= 9223372036854775807", "v > 68719476736 AND n < 20"].each_with_index do |test, i|
+      pred = "(#{test}) OR k IS NULL"
+      kept = rows.select { |_, k, v, n| k.nil? || v && (i.zero? || v > (1 << 36) && n < 20) }
+      vs = kept.map { |r| r[2] }.compact
+      expected = [kept.length, vs.length, *vs.minmax, kept.sum(&:last)].map(&str)
+      [pred, "CASE WHEN #{pred} THEN TRUE ELSE FALSE END"].each do |filter|
+        out << "# max_cost: 1000000"
+        q(out, "IIIII", "SELECT count(*),count(v),min(v),max(v),sum(n) FROM t WHERE #{filter}", expected)
+      end
+    end
   end
   # The primary key has no stored column. Read it through a predicate,
   # a computed group key and both extrema, then force ordinary evaluation.
@@ -9514,7 +9532,7 @@ def gen_on_pushdown(seed)
   end
   pick = lambda do |col|
     sql, fn = WHERE_PUSHDOWN_TEMPLATES.sample(random: rng).call(col, rng)
-    [sql, fn, sql.gsub(col, "#{col} + 0")]
+    [sql, fn, sql.gsub(col, "#{col} + 0 + 0")]
   end
   ids = ->(pairs) { pairs.map { |row| row.map { |r| r&.first } } }
 
@@ -9538,7 +9556,7 @@ def gen_on_pushdown(seed)
     sql = ->(pa_x, pb_x) { "SELECT a.id, b.id FROM a #{kind} JOIN b ON a.k = b.k AND #{pa_x} AND #{pb_x} ORDER BY a.id, b.id" }
     out << "# #{kind}: one ON conjunct per side (pushed only to a side the join NULL-extends, or INNER)"
     q(out, "II", sql.call(pa_sql, pb_sql), flat.call(ids.call(rows)))
-    out << "# the same conjuncts over `+ 0` stay in the ON — MUST match"
+    out << "# the same conjuncts over `+ 0 + 0` stay in the ON — MUST match"
     q(out, "II", sql.call(pa_scan, pb_scan), flat.call(ids.call(rows)))
   end
 
@@ -10331,12 +10349,12 @@ def gen_safe_conjunct_pushdown(seed)
   }, flat.call(exp))
 
   # A costed hash join's residual ON may hold any gate-safe conjunct (planner.md §4 rule 3): the
-  # cross-input modulus comparison rides the hash join; `a.k + 0` removes its key.
+  # cross-input modulus comparison rides the hash join; `a.k + 0 + 0` removes its key.
   dm = [2, 3].sample(random: rng)
   exp = matched.select { |ar, br| ar.first % dm != br.first % dm }.map { |ar, br| [ar.first, br.first] }
   out << "# INNER: a gate-safe residual ON beside the hash key"
   pair.call(out, "II", lambda { |m|
-    "SELECT a.id, b.id FROM a JOIN b ON #{["a.k", "a.k + 0"][m]} = b.k AND a.id % #{dm} <> b.id % #{dm} ORDER BY a.id, b.id"
+    "SELECT a.id, b.id FROM a JOIN b ON #{["a.k", "a.k + 0 + 0"][m]} = b.k AND a.id % #{dm} <> b.id % #{dm} ORDER BY a.id, b.id"
   }, flat.call(exp))
 
   # A function over a grouping column moves below the grouping.
@@ -10529,7 +10547,13 @@ def gen_pqs(seed)
   out.join("\n") + "\n"
 end
 
+require_relative "norec_range_gather"
+require_relative "norec_derived"
+require_relative "norec_group_batch"
 SCENARIOS = {
+  "group_batch" => method(:gen_group_batch),
+  "range_gather" => method(:gen_range_gather),
+  "derived" => method(:gen_derived),
   "row_materialization" => method(:gen_row_materialization),
   "execution_specialization" => method(:gen_execution_specialization),
   "pushdown" => method(:gen_pushdown),

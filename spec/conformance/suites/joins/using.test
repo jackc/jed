@@ -79,7 +79,7 @@ SELECT x, y FROM a JOIN b USING(k) WHERE k = 3
 
 # LEFT USING: every left row kept; the merged k of an unmatched-left row (k=1) is the LEFT value.
 # names: k, x, y
-# cost: 77
+# cost: 62
 query III nosort
 SELECT k, x, y FROM a LEFT JOIN b USING(k) ORDER BY k
 ----
@@ -236,7 +236,7 @@ SELECT * FROM ua JOIN ud USING (x) RIGHT JOIN ue USING (k)
 # A parenthesized join on the RIGHT is one input whose own `*` order (x, id, k) follows ue's
 # remaining column: k, y, x, id.
 # names: k, y, x, id
-# cost: 26
+# cost: 19
 query IIII nosort
 SELECT * FROM ue JOIN (ua JOIN ud USING (x)) USING (k)
 ----

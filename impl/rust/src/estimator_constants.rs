@@ -172,7 +172,7 @@ pub const ESTIMATOR_UNIT_WEIGHTS: [i64; ESTIMATOR_UNIT_COUNT] = [
     1,
     1,
     1,
-    1,
+    6,
     1,
     1,
     3,

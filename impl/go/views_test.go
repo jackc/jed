@@ -123,6 +123,44 @@ func TestPreparedViewQueryFollowsReplaceAndRename(t *testing.T) {
 	check(through, 20)
 }
 
+// The prepared syntax stays read-shaped. The visible view body decides
+// whether this execution must take the write gate (api.md §2.4).
+func TestPreparedViewWriteRoutingFollowsSnapshot(t *testing.T) {
+	db := memDB()
+	s := mustSession(db, SessionOptions{})
+	other := mustSession(db, SessionOptions{})
+	viewsExec(t, s, "CREATE SEQUENCE seq")
+	viewsExec(t, s, "CREATE VIEW v AS SELECT 41::i64 AS n")
+	viewsExec(t, s, "CREATE VIEW w AS SELECT n FROM v")
+	stmt, err := s.Prepare("SELECT n FROM w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int64) {
+		t.Helper()
+		var got int64
+		if err := s.QueryRowPrepared(context.Background(), stmt).Scan(&got); err != nil || got != want {
+			t.Fatalf("prepared read = %d, %v, want %d", got, err, want)
+		}
+	}
+	check(41)
+	viewsExec(t, s, "BEGIN READ ONLY")
+	viewsExec(t, other, "CREATE OR REPLACE VIEW v AS SELECT nextval('seq') AS n")
+	check(41)
+	viewsExec(t, s, "ROLLBACK")
+	viewsExec(t, s, "BEGIN READ ONLY")
+	var n int64
+	if err := s.QueryRowPrepared(context.Background(), stmt).Scan(&n); err == nil || err.(*EngineError).Code() != "25006" {
+		t.Fatalf("prepared nextval in read-only block: want 25006, got %v", err)
+	}
+	viewsExec(t, s, "ROLLBACK")
+	check(1)
+	viewsExec(t, other, "CREATE OR REPLACE VIEW v AS SELECT 42::i64 AS n")
+	viewsExec(t, s, "BEGIN READ ONLY")
+	check(42)
+	viewsExec(t, s, "ROLLBACK")
+}
+
 // The lazy Query lanes classify a read of a view whose body calls nextval as a write (views.md §4.1,
 // sequences.md §4): inside a READ ONLY block it is 25006, and in autocommit it advances the sequence
 // exactly once per read.

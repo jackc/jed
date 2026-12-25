@@ -444,21 +444,23 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 			op.stats = op.stats.grow(d.n)
 			growth := d.growth
 			unitCost := decimalWorkCost(op.extra)
+			if !c.slots {
+				if err := d.scatterExactIntegers(op, values[:n], nulls, at, m); err != nil {
+					return err
+				}
+				continue
+			}
 			for j := 0; j < n; j += 64 {
 				present := d.selected[j/64] &^ leafBitmapWord(nulls, at+j)
 				for active := bits.Reverse64(present); active != 0; active &= active - 1 {
 					i := j + bits.TrailingZeros64(active)
 					a := op.stats.at(d.ids[i])
 					before := a.sum.groupBytes()
-					// Integer sums use the restored order words at scale zero.
-					// Narrow AVG and fixed decimals read signed slots directly.
-					v := signedWords(int64(values[i] ^ 1<<63))
-					if c.slots {
-						if native != nil {
-							v = native.words(i)
-						} else {
-							v = r.decimalWords(first + i)
-						}
+					var v u128
+					if native != nil {
+						v = native.words(i)
+					} else {
+						v = r.decimalWords(first + i)
 					}
 					if err := a.sum.addSlot(v, c.scale, unitCost, m); err != nil {
 						return err
@@ -474,6 +476,64 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 		}
 	}
 	return nil
+}
+
+// Exact signed integer operands include computed batch columns. At most
+// MaxInt64 rows of magnitude <= 2^63 fit in 127 bits. Account for each
+// prefix in scan order and charge the bounded window once.
+func (d *denseGroups) scatterExactIntegers(op *denseDecimal, words []uint64, nulls []byte, first int, m *costMeter) error {
+	var units, growth int64
+	var seen int
+	for j := 0; j < len(words); j += 64 {
+		present := d.selected[j/64] &^ leafBitmapWord(nulls, first+j)
+		for active := bits.Reverse64(present); active != 0; active &= active - 1 {
+			i := j + bits.TrailingZeros64(active)
+			row := op.stats.at(d.ids[i])
+			s := &row.sum
+			x := int64(words[i] ^ 1<<63)
+			v := uint64(x)
+			if x < 0 {
+				v = uint64(-x)
+			}
+			old := integerSumGroups(s.mag)
+			units += max(old, integerSumGroups(u128{lo: v}), 1) - 1
+			s.mag, s.neg, _ = addSigned128(s.mag, s.neg, u128{lo: v}, x < 0)
+			growth += integerSumGroups(s.mag) - old
+			row.count++
+			seen++
+		}
+	}
+	d.growth += growth * memoryDecimalGroup * (op.extra + 1)
+	if seen == 0 {
+		return nil
+	}
+	m.Charge(units * decimalWorkCost(op.extra))
+	if err := m.pollBatch(seen); err != nil {
+		return err
+	}
+	return m.Guard()
+}
+
+// Decimal state packs four digits per group, including zero groups
+// for an exact zero. Most short coefficients need no digit count.
+func integerSumGroups(x u128) int64 {
+	if x.hi == 0 {
+		switch {
+		case x.lo == 0:
+			return 0
+		case x.lo < 10000:
+			return 1
+		case x.lo < 100000000:
+			return 2
+		case x.lo < 1000000000000:
+			return 3
+		case x.lo < 10000000000000000:
+			return 4
+		default:
+			return 5
+		}
+	}
+	return int64((x.digits() + 3) / 4)
 }
 
 // Keep decimal addition outside the fixed-size reduction. The word

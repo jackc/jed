@@ -22,14 +22,15 @@ struct Input {
 // One exact total may feed several SUM/AVG results. Apply each
 // logical payload transition before admitting the next group.
 struct Exact {
-    col: usize,
-    ty: ScalarType,
+    operand: fixed::IntegerSeries,
     slot: fixed::Slot,
+    values: Box<[Option<i64>; INTEGER_BATCH]>,
     uses: i64,
 }
 
 pub(super) struct IntegerGroups {
     exact: Option<Exact>,
+    second: Option<(usize, ScalarType)>,
     key: usize,
     ty: ScalarType,
     // Positive entries identify a small key exactly. Negative entries
@@ -43,19 +44,24 @@ pub(super) struct IntegerGroups {
 
 impl IntegerGroups {
     pub(super) fn bind(plan: &SelectPlan, types: &[ColType], fold: &Chain) -> Option<Self> {
-        let [key] = plan.group_keys.as_slice() else {
-            return None;
-        };
-        if !matches!(fold.groups, Groups::Integer(..))
-            || !fold.text_cols.is_empty()
-            || !plan.group_exprs.is_empty()
-            || fold.stages[0].unit != 0
-        {
+        if !fold.text_cols.is_empty() || !plan.group_exprs.is_empty() {
             return None;
         }
         let integer = |c| match types.get(c)? {
             ColType::Scalar(t) if t.is_integer() => Some(*t),
             _ => None,
+        };
+        let (key, second) = match (plan.group_keys.as_slice(), &fold.groups) {
+            ([key], Groups::Integer(..)) => (*key, None),
+            ([key, b], Groups::Tuple(index))
+                if matches!(
+                    index.columns.as_slice(),
+                    [tuple::Key::Integer(0, _), tuple::Key::Integer(1, _)]
+                ) =>
+            {
+                (*key, Some((*b, integer(*b)?)))
+            }
+            _ => return None,
         };
         let mut exact: Option<Exact> = None;
         let mut inputs = Vec::<Input>::new();
@@ -65,24 +71,26 @@ impl IntegerGroups {
                 slots.push(None);
                 continue;
             }
+            if let Fold::Decimal { slot, index: 0, .. } = op {
+                if let Some(t) = &mut exact {
+                    t.uses += 1;
+                } else {
+                    exact = Some(Exact {
+                        operand: fold.fixed.series(*slot)?,
+                        slot: *slot,
+                        uses: 1,
+                        values: Box::new([None; INTEGER_BATCH]),
+                    });
+                }
+                slots.push(None);
+                continue;
+            }
             let Some(RExpr::Column(col)) = spec.operand.as_ref() else {
                 return None;
             };
             let ty = integer(*col)?;
-            match op {
-                Fold::Decimal { slot, index: 0, .. } => {
-                    let total = exact.get_or_insert(Exact {
-                        col: *col,
-                        ty,
-                        slot: *slot,
-                        uses: 0,
-                    });
-                    total.uses += 1;
-                    slots.push(None);
-                    continue;
-                }
-                Fold::Integer(..) => {}
-                _ => return None,
+            if !matches!(op, Fold::Integer(..)) {
+                return None;
             }
             let slot = inputs
                 .iter()
@@ -101,8 +109,9 @@ impl IntegerGroups {
         }
         Some(Self {
             exact,
-            key: *key,
-            ty: integer(*key)?,
+            key,
+            second,
+            ty: integer(key)?,
             recent: Box::new([0; 4096]),
             filter: plan
                 .filter
@@ -128,22 +137,31 @@ impl IntegerGroups {
             .and_then(|f| f.select(node, span.clone(), meter));
         // Keep the unfiltered loop free of indirect loads and checks
         // for saved operands. Exceptional pages use the original test.
-        let (n, cost) = selected.unwrap_or((span.len(), 0));
-        if selected.is_some() {
+        let (n, cost, filtered) = if let Some((n, cost)) = selected {
             rows[..n].copy_from_slice(&self.filter.as_ref().unwrap().rows[..n]);
-        }
-        match (selected.is_some(), self.exact.is_some()) {
-            (false, false) => {
-                self.reduce::<false, false>(fold, node, span, meter, &mut rows, n, cost)
+            (n, cost, true)
+        } else if let Some(test) = &fold.stages[0].test {
+            // Filter before checked arithmetic, even on an unsupported page.
+            let (mut n, mut cost) = (0, 0);
+            for (j, i) in span.clone().enumerate() {
+                if test.passes(Source::Leaf(node, i), &[], &mut cost, &mut fold.fixed)? {
+                    rows[n] = j as u8;
+                    n += 1;
+                }
             }
-            (true, false) => {
-                self.reduce::<true, false>(fold, node, span, meter, &mut rows, n, cost)
-            }
-            (false, true) => {
-                self.reduce::<false, true>(fold, node, span, meter, &mut rows, n, cost)
-            }
-            (true, true) => self.reduce::<true, true>(fold, node, span, meter, &mut rows, n, cost),
-        }
+            (n, cost, true)
+        } else {
+            (span.len(), 0, false)
+        };
+        fold.stages[0].filtered += cost;
+        let cache = selected.is_some();
+        let work = match (filtered, self.exact.is_some()) {
+            (false, false) => self.reduce::<false, false>(fold, node, span, meter, &rows, n, cache),
+            (true, false) => self.reduce::<true, false>(fold, node, span, meter, &rows, n, cache),
+            (false, true) => self.reduce::<false, true>(fold, node, span, meter, &rows, n, cache),
+            (true, true) => self.reduce::<true, true>(fold, node, span, meter, &rows, n, cache),
+        }?;
+        Ok(work + cost)
     }
 
     fn reduce<const SELECTED: bool, const EXACT: bool>(
@@ -152,54 +170,42 @@ impl IntegerGroups {
         node: &Node,
         span: Range<usize>,
         meter: &Meter,
-        rows: &mut [u8; INTEGER_BATCH],
+        rows: &[u8; INTEGER_BATCH],
         count: usize,
-        mut filter_cost: i64,
+        cache: bool,
     ) -> std::result::Result<i64, ()> {
-        let Groups::Integer(_, index) = &mut fold.groups else {
-            unreachable!()
-        };
         let stage = &mut fold.stages[0];
         let bind = |col| node.packed.as_ref()?.integer_run(col, span.clone());
         // Decode contiguous windows in bulk. For sparse selections it is
         // cheaper to gather just the survivors.
         let mut scratch = [0i64; INTEGER_BATCH];
         let dense = count * 2 >= span.len();
+        if EXACT {
+            let t = self.exact.as_mut().unwrap();
+            t.prepare(
+                node,
+                &span,
+                &mut scratch,
+                SELECTED.then_some(&rows[..count]),
+            )?;
+        }
         let keys = dense
             && node.packed.as_ref().is_some_and(|p| {
                 p.decode_group_integers(self.key, span.clone(), &mut scratch[..span.len()])
             });
         let sparse_keys = if dense { None } else { bind(self.key) };
-        let mut exact_values = [0i64; INTEGER_BATCH];
-        let exact_decoded = EXACT
-            && dense
-            && self.exact.as_ref().is_some_and(|t| {
-                t.col != self.key
-                    && node.packed.as_ref().is_some_and(|p| {
-                        p.decode_group_integers(
-                            t.col,
-                            span.clone(),
-                            &mut exact_values[..span.len()],
-                        )
-                    })
+        let mut second = [0i64; INTEGER_BATCH];
+        let second_decoded = dense
+            && self.second.is_some_and(|(c, _)| {
+                node.packed.as_ref().is_some_and(|p| {
+                    p.decode_group_integers(c, span.clone(), &mut second[..span.len()])
+                })
             });
         let wide_key = self.ty.class_body_width() == 8;
         let mut extra = 0;
         let mut ids = [0usize; INTEGER_BATCH];
-        let mut n = 0;
         for i in 0..count {
             let j = if SELECTED { rows[i] as usize } else { i };
-            if !SELECTED
-                && let Some(test) = &stage.test
-                && !test.passes(
-                    Source::Leaf(node, span.start + j),
-                    &[],
-                    &mut filter_cost,
-                    &mut fold.fixed,
-                )?
-            {
-                continue;
-            }
             let key = if keys {
                 decoded(scratch[j], node, span.start + j, self.key, wide_key)
             } else if let Some(run) = &sparse_keys {
@@ -207,14 +213,43 @@ impl IntegerGroups {
             } else {
                 node.integer_at(span.start + j, self.key, self.ty)
             };
-            let id = ordinal(
-                key,
-                &mut self.recent,
-                &mut self.stars,
-                index,
-                &mut fold.budget,
-                meter,
-            )?;
+            let id = match &mut fold.groups {
+                Groups::Integer(_, index) => ordinal(
+                    key,
+                    &mut self.recent,
+                    &mut self.stars,
+                    index,
+                    &mut fold.budget,
+                    meter,
+                )?,
+                Groups::Tuple(index) => {
+                    let (c, ty) = self.second.unwrap();
+                    let b = if second_decoded {
+                        decoded(
+                            second[j],
+                            node,
+                            span.start + j,
+                            c,
+                            ty.class_body_width() == 8,
+                        )
+                    } else {
+                        node.integer_at(span.start + j, c, ty)
+                    };
+                    let id = pair_ordinal(
+                        [key, b],
+                        &mut self.recent,
+                        index,
+                        &fold.fixed,
+                        &mut fold.budget,
+                        meter,
+                    )?;
+                    if id == self.stars.len() {
+                        self.stars.push(0);
+                    }
+                    id
+                }
+                _ => unreachable!(),
+            };
             self.stars[id] += 1;
             if EXACT {
                 let t = self.exact.as_ref().unwrap();
@@ -222,20 +257,7 @@ impl IntegerGroups {
                 if id == totals.len() {
                     totals.push(fixed::Total::default());
                 }
-                let value = if t.col == self.key {
-                    key
-                } else if exact_decoded {
-                    decoded(
-                        exact_values[j],
-                        node,
-                        span.start + j,
-                        t.col,
-                        t.ty.class_body_width() == 8,
-                    )
-                } else {
-                    node.integer_at(span.start + j, t.col, t.ty)
-                };
-                if let Some(x) = value {
+                if let Some(x) = t.values[j] {
                     let total = &mut totals[id];
                     total.add(i128::from(x), t.slot)?;
                     extra += t.uses * total.charge;
@@ -250,25 +272,39 @@ impl IntegerGroups {
                 }
             }
             if !EXACT || !self.inputs.is_empty() {
-                ids[n] = id;
-                if !SELECTED {
-                    rows[n] = j as u8;
-                }
+                ids[i] = id;
             }
-            n += 1;
         }
+        let n = count;
         for input in &mut self.inputs {
             input.values.resize_with(self.stars.len(), Stats::default);
-            let values = if exact_decoded && self.exact.as_ref().is_some_and(|t| t.col == input.col)
-            {
-                Some(exact_values.as_slice())
-            } else if SELECTED {
+            let saved = self.exact.as_ref().filter(|t| {
+                t.operand.steps.is_empty()
+                    && matches!(t.operand.first, IntegerInput::Column(c,_) if c==input.col)
+            });
+            let key_values = match &fold.groups {
+                Groups::Integer(_, index) if input.col == self.key => Some(&index.keys),
+                Groups::Tuple(index) => {
+                    let n = if input.col == self.key { 0 } else { 1 };
+                    match &index.columns[n] {
+                        tuple::Key::Integer(_, vs)
+                            if n == 0 || self.second.unwrap().0 == input.col =>
+                        {
+                            Some(vs)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let values = if cache {
                 self.filter.as_ref().and_then(|f| f.values(input.col))
             } else {
                 None
             };
             let values = if values.is_none()
-                && input.col != self.key
+                && saved.is_none()
+                && key_values.is_none()
                 && n * 2 >= span.len()
                 && node.packed.as_ref().is_some_and(|p| {
                     p.decode_group_integers(input.col, span.clone(), &mut scratch[..span.len()])
@@ -284,9 +320,11 @@ impl IntegerGroups {
             };
             let wide = input.ty.class_body_width() == 8;
             for i in 0..n {
-                let j = rows[i] as usize;
-                let x = if input.col == self.key {
-                    index.keys[ids[i]]
+                let j = if SELECTED { rows[i] as usize } else { i };
+                let x = if let Some(keys) = key_values {
+                    keys[ids[i]]
+                } else if let Some(t) = saved {
+                    t.values[j]
                 } else if let Some(xs) = values {
                     decoded(xs[j], node, span.start + j, input.col, wide)
                 } else if let Some(r) = &run {
@@ -305,9 +343,10 @@ impl IntegerGroups {
                 }
             }
         }
-        stage.filtered += filter_cost;
+        extra += n as i64 * stage.unit;
+        stage.projected += n as i64 * stage.unit;
         fold.kept += n as i64;
-        Ok(extra + filter_cost + n as i64 * fold.folds.len() as i64 * COSTS.aggregate_accumulate)
+        Ok(extra + n as i64 * fold.folds.len() as i64 * COSTS.aggregate_accumulate)
     }
 
     pub(super) fn finish(self, folds: &mut [Fold]) {
@@ -366,5 +405,81 @@ fn ordinal(
     if id == stars.len() {
         stars.push(0);
     }
+    Ok(id)
+}
+
+impl Exact {
+    // Each operation consumes the previous window and one decoded
+    // operand. Never substitute a sentinel for a valid arithmetic result.
+    fn prepare(
+        &mut self,
+        node: &Node,
+        span: &Range<usize>,
+        scratch: &mut [i64; INTEGER_BATCH],
+        selected: Option<&[u8]>,
+    ) -> std::result::Result<(), ()> {
+        let mut apply = |input: IntegerInput, operation: Option<(ArithOp, ScalarType)>| {
+            let packed = match input {
+                IntegerInput::Column(c, ty)
+                    if node.packed.as_ref().is_some_and(|p| {
+                        p.decode_group_integers(c, span.clone(), &mut scratch[..span.len()])
+                    }) =>
+                {
+                    Some((c, ty.class_body_width() == 8))
+                }
+                _ => None,
+            };
+            for i in 0..selected.map_or(span.len(), <[u8]>::len) {
+                let j = selected.map_or(i, |rows| rows[i] as usize);
+                let x = if let Some((col, wide)) = packed {
+                    decoded(scratch[j], node, span.start + j, col, wide)
+                } else {
+                    input.read(node, span.start + j)
+                };
+                self.values[j] = match operation {
+                    Some((op, ty)) => match (self.values[j], x) {
+                        (Some(a), Some(b)) => Some(fixed::checked_integer(op, ty, a, b)?),
+                        _ => None,
+                    },
+                    None => x,
+                };
+            }
+            Ok(())
+        };
+        apply(self.operand.first, None)?;
+        for &(op, input, ty) in &self.operand.steps {
+            apply(input, Some((op, ty)))?;
+        }
+        Ok(())
+    }
+}
+
+// Keep a small, direct ordinal hint for frequent combinations. The
+// tuple index still owns admission, equality (including NULL) and order.
+#[inline]
+fn pair_ordinal(
+    pair: [Option<i64>; 2],
+    recent: &mut [i32; 4096],
+    index: &mut TupleIndex,
+    fixed: &fixed::Program,
+    budget: &mut Budget,
+    meter: &Meter,
+) -> std::result::Result<usize, ()> {
+    let [a, b] = pair;
+    let x = a.unwrap_or(i64::MAX) as usize;
+    let y = b.unwrap_or(i64::MAX) as usize;
+    let bucket = (x.wrapping_mul(257) ^ y) & 4095;
+    let hit = recent[bucket] as usize;
+    if hit != 0
+        && let [tuple::Key::Integer(_, xs), tuple::Key::Integer(_, ys)] = index.columns.as_slice()
+        && xs[hit - 1] == a
+        && ys[hit - 1] == b
+    {
+        return Ok(hit - 1);
+    }
+    let mut work = 0;
+    let id = index.probe(|i| pair[i], &[], fixed, &mut work, budget, meter)?;
+    debug_assert_eq!(work, 0);
+    recent[bucket] = i32::try_from(id + 1).unwrap_or(0);
     Ok(id)
 }

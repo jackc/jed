@@ -215,6 +215,7 @@ pub(crate) fn group_by_lane_key(
 
 #[derive(Default)]
 pub(crate) struct PreparedCache {
+    pub(crate) ast_read: bool,
     pub(crate) scan: std::cell::RefCell<Option<CachedPlan>>,
     pub(crate) with: WithSlot,
 }

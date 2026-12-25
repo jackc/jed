@@ -100,7 +100,7 @@ EXPLAIN SELECT l.id, r.id FROM l JOIN r ON l.a = r.a
 Hash Join
 inner; keys=1; on:conjuncts=1
 13
-293
+504
 1
 Scan l
 Full scan; touched=2

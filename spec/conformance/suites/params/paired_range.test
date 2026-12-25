@@ -16,9 +16,36 @@ EXPLAIN SELECT v FROM r WHERE id BETWEEN $1 AND $1 + 15 ORDER BY id
 Filter
 conjuncts=2
 50
-16723
+302
 1
 Scan r
-PK bound: id >= $1; touched=2; ordered: pk ordered
-3334
-3337
+PK bound: id >= $1 and id <= ($1 + 15); touched=2; ordered: pk ordered
+50
+52
+
+# NULL and out-of-domain endpoints. A bound never raises an arithmetic error
+# for a row the remaining terms exclude.
+# params: NULL
+query I nosort
+SELECT v FROM r WHERE id < $1 + 15
+----
+
+# params: 2147483647
+query I nosort
+SELECT v FROM r WHERE id BETWEEN $1 AND $1 + 15
+----
+
+# params: 2147483647
+statement error 22003
+SELECT v FROM r WHERE id < $1 + 15
+
+# params: -2147483648
+statement error 22003
+SELECT v FROM r WHERE $1 - 15 < id
+
+# params: 4
+query I nosort
+SELECT id FROM r WHERE $1 - 2 <= id AND $1 > id ORDER BY id
+----
+2
+3

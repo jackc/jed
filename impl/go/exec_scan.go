@@ -177,8 +177,9 @@ type estimatorInputSignature struct {
 // entry itself is immutable and last-writer-wins (both candidates are correct for their exact
 // input signature; a statement bounced between databases or snapshots merely re-plans).
 type stmtCache struct {
-	p    atomic.Pointer[scanCache]
-	with atomic.Pointer[cachedWith]
+	astRead bool // immutable after Prepare
+	p       atomic.Pointer[scanCache]
+	with    atomic.Pointer[cachedWith]
 }
 
 // insertStmtCache is the separately typed prepared-INSERT slot (api.md §2.4). Keeping it separate
@@ -323,7 +324,7 @@ func (db *engine) estimatorInputsMatch(sp *selectPlan, want []estimatorInputSign
 // through queryValues), cross-checked to yield identical rows + total cost as the materialized drive
 // under full drain (streaming.md §6).
 func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*Rows, bool, error) {
-	if stmt.Select == nil || db.stmtIsWriteWithViews(stmt) {
+	if stmt.Select == nil || db.queryIsWrite(stmt, sc) {
 		return nil, false, nil
 	}
 	// Cache HIT: the statement still belongs to the same shared Database and every ordered base
@@ -446,7 +447,7 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 			return nil, false, err
 		}
 		sp = custom.sel
-		customReusable = sensitive && !cp.uncacheable && db.planCacheable(sp)
+		customReusable = sc != nil && sensitive && !cp.uncacheable && db.planCacheable(sp)
 	}
 	db.prepareSpecialization(probe, ptys)
 	if sp != probe {
@@ -459,8 +460,11 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 		}
 	}
 	planning.end()
-	inputs, inputsOK := db.estimatorInputs(probe)
-	if sc != nil && db.core != nil && rsnap == db.committed && !ptypes.uncacheable && db.planCacheable(probe) && inputsOK {
+	if sc != nil && db.core != nil && rsnap == db.committed && !ptypes.uncacheable && db.planCacheable(probe) {
+		inputs, ok := db.estimatorInputs(probe)
+		if !ok {
+			return db.buildScanRows(sp, resultTypes, bound, true, captured)
+		}
 		memo := &planMemo{}
 		if customReusable {
 			memo.put(planMemoKey(bound), sp, captured, nil)
@@ -1143,7 +1147,7 @@ func (c *bufferedScanCursor) close() {
 func (db *engine) tryDeferredQuery(stmt statement, params []Value, sc *stmtCache) (*Rows, bool, error) {
 	// A write-classified statement (a data-modifying WITH, a sequence mutator) must take the write gate
 	// and never streams (streaming.md §7 / sequences.md §4).
-	if db.stmtIsWriteWithViews(stmt) {
+	if db.queryIsWrite(stmt, sc) {
 		return nil, false, nil
 	}
 	var q deferredQuery

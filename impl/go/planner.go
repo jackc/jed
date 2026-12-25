@@ -706,6 +706,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			if perr != nil {
 				return nil, perr
 			}
+			simplifyJoinEqualities(partial, pred)
 			joinPreds[k] = pred
 			segStar = append(segStar, rightStar...)
 		default:
@@ -1926,6 +1927,74 @@ func joinGroupOutputs(s *scope, projections *[]*rExpr, names *[]string, types *[
 // isParenJoin reports whether FROM item tref is a parenthesized join (spec/design/grammar.md §15).
 func isParenJoin(tref *tableRef) bool {
 	return tref.Subquery != nil && tref.Subquery.Select != nil && tref.Subquery.Select.ParenJoin
+}
+
+// Expose plain equality keys to the existing join planner (planner.md §3.8).
+func simplifyJoinEqualities(s *scope, e *rExpr) {
+	if e.kind == reAnd && e.kreg == nil {
+		simplifyJoinEqualities(s, e.lhs)
+		simplifyJoinEqualities(s, e.rhs)
+	} else if e.kind == reCompare && e.op == opEq && e.kreg == nil {
+		a, b := joinTransform(s, e.lhs), joinTransform(s, e.rhs)
+		cancel := a.col != nil && b.col != nil && a.input == b.input && a.lo == b.lo && a.hi == b.hi
+		if a.identity || cancel {
+			e.lhs = a.col
+		}
+		if b.identity || cancel {
+			e.rhs = b.col
+		}
+	}
+}
+
+// For an affine transform, both extrema fitting proves the result fits
+// for every input. Distinct images imply a nonzero slope.
+type joinImage struct {
+	col      *rExpr
+	input    scalarType
+	lo, hi   int64
+	identity bool
+}
+
+func joinTransform(s *scope, e *rExpr) joinImage {
+	if (e.kind != reArith && e.kind != reCast) || e.kreg != nil || !e.result.IsInteger() {
+		return joinImage{}
+	}
+	x, op, n, reverse := e.operand, opAdd, int64(0), false
+	if e.kind == reArith {
+		x, op = e.lhs, e.op
+		c := e.rhs
+		if x.kind == reConstInt {
+			x, c, reverse = c, x, true
+		}
+		if c.kind != reConstInt {
+			return joinImage{}
+		}
+		n = c.cInt
+		if op != opAdd && op != opSub && op != opMul && !(op == opDiv && !reverse && n == 1) {
+			return joinImage{}
+		}
+	} else if e.castElem != nil {
+		return joinImage{}
+	}
+	if x.kind != reColumn {
+		return joinImage{}
+	}
+	input, ok := s.columnAt(x.index).Type.AsScalar()
+	if !ok || !input.IsInteger() {
+		return joinImage{}
+	}
+	apply := func(v int64) (int64, error) {
+		if reverse {
+			return checkedInteger(op, n, v, e.result)
+		}
+		return checkedInteger(op, v, n, e.result)
+	}
+	lo, lerr := apply(input.Min())
+	hi, herr := apply(input.Max())
+	if lerr != nil || herr != nil || lo == hi {
+		return joinImage{}
+	}
+	return joinImage{col: x, input: input, lo: lo, hi: hi, identity: e.result == input && lo == input.Min() && hi == input.Max()}
 }
 
 // parenJoinInner is a parenthesized join body's inner relations in FROM order, recursively through

@@ -23,7 +23,7 @@ SELECT DISTINCT id FROM spill_left ORDER BY id LIMIT 1
 ----
 1
 
-# cost: 413
+# cost: 278
 query III nosort
 SELECT l.id, r.id, r.v FROM spill_left l JOIN spill_right r ON l.k = r.k AND r.v > l.id ORDER BY l.id, r.id LIMIT 14 OFFSET 2
 ----
@@ -170,7 +170,7 @@ SELECT k, avg(n) FROM spill_left GROUP BY k ORDER BY k
 NULL
 1.00000000000000000000
 
-# cost: 481
+# cost: 346
 query III nosort
 SELECT l.k, count(*), sum(r.v) FROM spill_left l JOIN spill_right r ON l.k = r.k GROUP BY l.k ORDER BY l.k
 ----

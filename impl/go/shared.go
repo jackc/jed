@@ -3015,7 +3015,7 @@ func (s *Session) queryStmtRouted(stmt statement, params []Value, sc *stmtCache,
 			return nil, err
 		}
 	}
-	if s.engine.session.tx == nil && !s.engine.stmtIsWriteWithViews(stmt) && s.access == accessReadOnly {
+	if s.access == accessReadOnly && s.engine.session.tx == nil && !s.engine.queryIsWrite(stmt, sc) {
 		if err := s.refreshInitialRead(); err != nil {
 			return nil, err
 		}
@@ -3030,7 +3030,7 @@ func (s *Session) queryStmtRouted(stmt statement, params []Value, sc *stmtCache,
 	autoPin := false
 	var autoPinVer, autoPinGen uint64
 	var autoPinAtts []attachPin
-	if s.access != accessReadOnly && s.engine.session.tx == nil && !s.engine.stmtIsWriteWithViews(stmt) {
+	if s.access != accessReadOnly && s.engine.session.tx == nil && !s.engine.queryIsWrite(stmt, sc) {
 		// refreshAndPin: a page client's begin_read (and each service attachment's read begin), then the
 		// atomic load+register.
 		rt, v, gen, atts, err := s.core.refreshAndPinAll()
@@ -3065,7 +3065,7 @@ func (s *Session) queryStmtRouted(stmt statement, params []Value, sc *stmtCache,
 	// privilege resolution sees the snapshot the read will use. Reads only: transaction control must
 	// still work in a failed block, and a write is gated inside dispatch when it falls through below
 	// (executor.go gateReadLanes — the safe-total-Query contract, CLAUDE.md §13).
-	if stmt.Begin == nil && stmt.Commit == nil && stmt.Rollback == nil && stmt.Savepoint == nil && !s.engine.stmtIsWriteWithViews(stmt) {
+	if stmt.Begin == nil && stmt.Commit == nil && stmt.Rollback == nil && stmt.Savepoint == nil && !s.engine.queryIsWrite(stmt, sc) {
 		if err := s.engine.gateReadLanes(stmt); err != nil {
 			return nil, s.engine.poisonOnLaneErr(err)
 		}
@@ -3166,7 +3166,7 @@ func (s *Session) Prepare(sql string) (*PreparedStatement, error) {
 		s.engine.failOpenBlock() // a parse error inside an open block aborts it (transactions.md §6)
 		return nil, err
 	}
-	return &PreparedStatement{ast: stmt}, nil
+	return &PreparedStatement{ast: stmt, sc: stmtCache{astRead: !stmtIsWrite(stmt)}}, nil
 }
 
 // dispatch is the lazy-gate dispatch (spec/design/session.md §2.4). A read-only session rejects

@@ -72,7 +72,7 @@ export const COSTS: CostSchedule = {
   decimalWork: 1n,
   rowProduced: 1n,
   operatorEval: 1n,
-  hashBuild: 1n,
+  hashBuild: 6n,
   hashProbe: 1n,
   aggregateAccumulate: 1n,
   cteScanRow: 3n,

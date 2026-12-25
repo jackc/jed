@@ -23,9 +23,9 @@ statement ok
 ANALYZE rides
 
 # The PK expands the key. ORDER BY also requests the count.
-# max_cost: 58039
+# max_cost: 30057
 # max_query_memory_bytes: 16777216
-# cost: 58038
+# cost: 30056
 query ITI nosort
 SELECT a.id,a.label,count(*) AS n FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.id,a.label ORDER BY n DESC,a.id LIMIT 2
 ----
@@ -38,9 +38,9 @@ east
 
 # Two aliased builds and repeated labels. A tiny work_mem drains partial
 # counts many times. HAVING must see the final combined count.
-# max_cost: 81533
+# max_cost: 36789
 # max_query_memory_bytes: 16777216
-# cost: 81532
+# cost: 36788
 query TTI nosort
 SELECT a.label,b.label,count(*) FROM rides r JOIN areas a ON r.src=a.id JOIN areas b ON b.id=r.dest GROUP BY a.label,b.label HAVING count(*)>175 ORDER BY a.label NULLS LAST,b.label NULLS LAST
 ----
@@ -55,8 +55,8 @@ east
 340
 
 # Grouping on a non-probe driver slot needs the streaming path.
-# max_cost: 55498
-# cost: 55497
+# max_cost: 27516
+# cost: 27515
 query ITI nosort
 SELECT r.flag,a.label,count(*) FROM rides r JOIN areas a ON r.src=a.id GROUP BY r.flag,a.label ORDER BY r.flag,a.label NULLS LAST
 ----
@@ -72,9 +72,9 @@ east
 
 # One selector and one measure per row. Repeated labels merge multiple
 # probe keys, and a miss or NULL key contributes nothing.
-# max_cost: 200040
+# max_cost: 172058
 # max_query_memory_bytes: 16777216
-# cost: 101372
+# cost: 73390
 query TIIII nosort
 SELECT a.label,count(*),sum(CASE WHEN r.flag=1 THEN r.src ELSE 0 END),sum(CASE WHEN r.flag=0 THEN r.src END),sum(CASE WHEN r.flag=1 THEN r.src END) FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.label ORDER BY a.label NULLS LAST
 ----
@@ -91,9 +91,9 @@ NULL
 
 # Mixed ordered folds. Repeated probes must preserve the charge for every
 # lookup, comparison, conditional expression and decimal accumulation.
-# max_cost: 75701
+# max_cost: 47719
 # max_query_memory_bytes: 16777216
-# cost: 75700
+# cost: 47718
 query TIIII nosort
 SELECT a.label,count(*),count(a.label),sum(CASE WHEN r.flag=1 THEN r.flag ELSE 0 END),CAST(sum(CASE WHEN r.flag=0 THEN r.id ELSE 0 END) AS bigint) FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.label ORDER BY a.label NULLS LAST
 ----
@@ -133,34 +133,34 @@ EXPLAIN ANALYZE SELECT a.id,a.label,count(*) AS n FROM rides r JOIN areas a ON a
 ----
 0
 Analyze
-cost=58038 rows=2
+cost=30056 rows=2
 2
-106108
-58038
+65376
+30056
 1
 Limit
 limit=2
 2
-106108
-58038
+65376
+30056
 2
 Sort
 keys=2
 34
-106106
-58036
+65374
+30054
 3
 Aggregate
 groups=3 aggs=2
 34
-105834
-58012
+65102
+30030
 4
 Hash Join
 inner; keys=1; on:conjuncts=1
 4250
-63926
-46076
+23194
+18094
 5
 Scan rides
 Full scan; touched=1
@@ -179,34 +179,34 @@ EXPLAIN ANALYZE SELECT a.label,b.label,count(*) FROM rides r JOIN areas a ON r.s
 ----
 0
 Analyze
-cost=81532 rows=3
+cost=36788 rows=3
 3
-193991
-81532
+115077
+36788
 1
 Sort
 keys=2
 3
-193991
-81532
+115077
+36788
 2
 Aggregate
 groups=2 aggs=2; having:conjuncts=1
 3
-193964
-81489
+115050
+36745
 3
 Hash Join
 inner; keys=1; on:conjuncts=1
 4250
-119347
-70217
+40433
+25473
 4
 Hash Join
 inner; keys=1; on:conjuncts=1
 4250
-63926
-46076
+23194
+18094
 5
 Scan rides
 Full scan; touched=2
@@ -251,9 +251,9 @@ SELECT a.label,sum(CASE WHEN s.flag=1 THEN s.amount ELSE 0 END) FROM sales s JOI
 statement error 54P05
 SELECT a.label,sum(CASE WHEN s.flag=1 THEN s.amount ELSE 0 END) FROM sales s JOIN areas a ON a.id=s.area GROUP BY a.label
 
-# max_cost: 300040
+# max_cost: 254223
 # max_query_memory_bytes: 16777216
-# cost: 122623
+# cost: 76806
 query TIIII nosort
 SELECT a.label,count(*),CAST(sum(CASE WHEN s.flag=1 THEN s.amount ELSE 0 END) AS bigint),CAST(sum(CASE WHEN s.flag=2 THEN s.amount ELSE 0 END) AS bigint),CAST(sum(CASE WHEN s.flag=2 THEN s.amount END) AS bigint) FROM sales s JOIN areas a ON a.id=s.area GROUP BY a.label ORDER BY a.label NULLS LAST
 ----

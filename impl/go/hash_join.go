@@ -119,20 +119,18 @@ func (t *hashJoinTable) bucket(plan *hashJoinPlan, row storedRow, meter *costMet
 	return encoded, entries, nil
 }
 
-// probeEntry compares one bucket entry's full key bytes with the probe key, charging the compared
-// bytes.
+// Round each encoded key part separately, but each candidate comparison
+// once for the whole framed key. Count empty and NULL parts as one.
+func hashJoinWork(n int64) int64 {
+	return 1 + (max(1, n)-1)/4
+}
+
+// probeEntry compares one bucket entry's full key bytes with the probe key.
 func probeEntry(entry *hashJoinEntry, encoded []byte, meter *costMeter) (bool, error) {
 	if err := meter.Step(); err != nil {
 		return false, err
 	}
-	work := len(entry.key)
-	if len(encoded) < work {
-		work = len(encoded)
-	}
-	if work == 0 {
-		work = 1
-	}
-	meter.Charge(costs.HashProbe * int64(work))
+	meter.Charge(costs.HashProbe * hashJoinWork(int64(min(len(entry.key), len(encoded)))))
 	return bytes.Equal(entry.key, encoded), nil
 }
 
@@ -152,11 +150,7 @@ func hashJoinRowKey(row storedRow, indices []int, types []dataType, unit int64, 
 		if err != nil {
 			return nil, false, err
 		}
-		charge := int64(len(part))
-		if charge == 0 {
-			charge = 1
-		}
-		meter.Charge(unit * charge)
+		meter.Charge(unit * hashJoinWork(int64(len(part))))
 		parts[i] = part
 	}
 	if !present {

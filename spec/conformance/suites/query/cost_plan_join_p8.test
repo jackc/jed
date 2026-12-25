@@ -284,12 +284,12 @@ FROM p8_ha a JOIN p8_hb b ON a.k = b.k JOIN p8_hc c ON b.k = c.k
 Nested Loop
 inner; on:conjuncts=1
 1
-133
+117
 1
 Hash Join
 inner; keys=1; on:conjuncts=1
 1
-111
+95
 2
 Scan p8_ha
 Full scan; touched=2
@@ -306,7 +306,7 @@ Full scan; touched=2
 10
 11
 
-# cost: 393
+# cost: 323
 query III nosort
 SELECT a.id, b.id, c.id
 FROM p8_ha a JOIN p8_hb b ON a.k = b.k JOIN p8_hc c ON b.k = c.k

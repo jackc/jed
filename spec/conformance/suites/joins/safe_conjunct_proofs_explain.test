@@ -164,7 +164,8 @@ Full scan; touched=2; filter:conjuncts=3
 Scan b
 Full scan; touched=2
 
-# A forbidden flag, invalid escape and negative length stay in the residual.
+# A forbidden flag, invalid escape and negative length all stay in the Filter
+# above the hash join. The key equality still runs in ON.
 # params: 'g', 'a%', '##', -1
 query ITT nosort
 EXPLAIN (COSTS FALSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE regexp_like(a.s, '^a', $1) AND a.s SIMILAR TO $2 ESCAPE $3 AND substr(a.s, 1, $4) = 'ab'
@@ -173,13 +174,13 @@ EXPLAIN (COSTS FALSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE regex
 Filter
 conjuncts=3
 1
-Nested Loop
-inner; on:conjuncts=1
-2
-Scan a
-Full scan; touched=2
+Hash Join
+inner; keys=1; on:conjuncts=1
 2
 Scan b
+Full scan; touched=2
+2
+Scan a
 Full scan; touched=2
 
 # Only the precompiled i pattern and the omitted length can move. The other
@@ -222,7 +223,7 @@ EXPLAIN (VERBOSE) SELECT a.id, b.id FROM ha a JOIN hb b ON a.k = b.k AND a.v < b
 Hash Join
 inner; keys=1; on=((#1 = #4) and (#2 < (#5 / 2))); output=[#0, #3]
 1
-115
+99
 1
 Scan ha
 Full scan; touched=3

@@ -426,22 +426,22 @@ WHEN MATCHED AND hb.id > 1000 THEN UPDATE SET n = hs.d
 ----
 0
 Analyze
-cost=6162 rows=0
+cost=3982 rows=0
 60
-2982
-6162
+2842
+3982
 1
 Merge hb
 when=1
 60
-2982
-6162
+2842
+3982
 2
 Hash Join
 left; keys=1; on:conjuncts=2
 60
-2022
-5762
+1882
+3582
 3
 Scan hs
 Full scan; touched=2

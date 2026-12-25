@@ -54,7 +54,7 @@ SELECT a.id, b.id FROM a CROSS JOIN b WHERE a.id <= 2 AND b.w > 4 ORDER BY a.id,
 13
 
 # LEFT: a single-relation OR over the PRESERVED side is pushed; a3's NULL-extension survives.
-# cost: 77
+# cost: 75
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE a.v IS NULL OR a.v < 15 ORDER BY a.id, b.id
 ----
@@ -65,7 +65,7 @@ NULL
 
 # LEFT: a conjunct on the NULL-EXTENDED side is never pushed — `b.w IS NULL` must still see the
 # NULL-extended rows of a3/a4 (pushing it would turn them into matches of b12 or drop them).
-# cost: 106
+# cost: 86
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.w IS NULL ORDER BY a.id, b.id
 ----
@@ -77,7 +77,7 @@ NULL
 NULL
 
 # A null-rejecting conjunct on the nullable side is not pushed either; it simply stays residual.
-# cost: 97
+# cost: 77
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.w > 4 ORDER BY a.id, b.id
 ----

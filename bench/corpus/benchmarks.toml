@@ -948,9 +948,9 @@ setup_sql = [
   "INSERT INTO join_inner SELECT g, g * 2 FROM generate_series(1, 100000) AS g"
 ]
 
-# Deterministic in-memory hash join (query.hash_join) and its expression-key nested-loop reference.
-# Both produce 5,000 matches from the same 1,000×1,000 logical inputs. The bare same-type column
-# equality selects hash join; wrapping the left key in +0 deliberately defeats the rule.
+# Keep the original names and SQL so before/after comparisons measure
+# whether a harmless expression still defeats join key recognition.
+# Both return the same 5,000 matches from two 1,000-row inputs.
 [[bench]]
 name = "hash_join_equijoin"
 description = "In-memory hash equijoin: build/probe 1,000-row inputs instead of 1M nested-loop candidates"
@@ -973,7 +973,7 @@ setup_sql = [
 
 [[bench]]
 name = "hash_join_nested_fallback"
-description = "Expression-key nested-loop reference for hash_join_equijoin; identical 5,000-row join result"
+description = "Identity arithmetic on an equijoin key, with the same 5,000 rows as hash_join_equijoin"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT count(*) FROM hash_ref_left l JOIN hash_ref_right r ON l.k + 0 = r.k"
@@ -991,13 +991,11 @@ setup_sql = [
   "INSERT INTO hash_ref_right SELECT g, g % 200 FROM generate_series(1, 1000) AS g"
 ]
 
-# Stage-2 WHERE pushdown (query.where_pushdown) and its results-identical residual reference. Each
-# 1,000-row input keeps 2% of its rows (flag = 1). The expression ON key keeps nested loop in both
-# forms, so the pushed form runs ON over 20 × 20 = 400 pairs while the `+ 0` reference — whose
-# arithmetic conjuncts never move — runs ON over all 1M pairs before filtering.
+# Each scan admits 2% when both WHERE predicates can move. The +0
+# in ON is now removable in both queries. WHERE arithmetic is separate.
 [[bench]]
 name = "where_pushdown_join"
-description = "Single-table WHERE conjuncts run inside each scan: 20×20 nested-loop pairs instead of 1,000×1,000"
+description = "Single-table WHERE conjuncts admit 20 of 1,000 rows per input"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT count(*) FROM pd_left l JOIN pd_right r ON l.k + 0 = r.k WHERE l.flag = 1 AND r.flag = 1"
@@ -1017,7 +1015,7 @@ setup_sql = [
 
 [[bench]]
 name = "where_pushdown_join_residual"
-description = "Residual reference for where_pushdown_join: `+ 0` conjuncts stay above the 1M-pair nested loop"
+description = "Identity arithmetic on single-table WHERE conjuncts of where_pushdown_join"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT count(*) FROM pd_ref_left l JOIN pd_ref_right r ON l.k + 0 = r.k WHERE l.flag + 0 = 1 AND r.flag + 0 = 1"
@@ -1175,8 +1173,7 @@ setup_sql = [
   "INSERT INTO fold_instants SELECT g, CASE WHEN g % 2 = 0 THEN interval '1 hour' ELSE interval '2 hours' END FROM generate_series(1, 10000) AS g"
 ]
 
-# The integer expression in ON keeps a nested loop. The two left predicates each keep
-# 5% of that input, so the prover reduces its pair count from 25,600 to 1,280.
+# Both left predicates admit the same 5% of the input before the join.
 [[bench]]
 name = "safe_conjunct_text_join"
 description = "Prove a bounded substring and a regexp_like flag before the join"
@@ -1197,13 +1194,11 @@ setup_sql = [
   "INSERT INTO sc_keys SELECT g, g % 32 FROM generate_series(1, 32) AS g"
 ]
 
-# The broader safe-conjunct gate (query.safe_conjunct_gate): a classified function (`length`) and a
-# proven LIKE now run inside each scan. Each 4,000-row input keeps 2% of its rows; the expression ON
-# key keeps nested loop, so the pushed form runs ON over 80 × 80 pairs. Before the gate admitted
-# functions, the `length(l.s) = 3` conjunct stayed above the join and ON ran over 4,000 × 80 pairs.
+# A classified function (length) and a proven LIKE run inside the
+# scans, admitting 80 rows on each side of the join.
 [[bench]]
 name = "safe_conjunct_pushdown_join"
-description = "A `length()` and a LIKE conjunct run inside each scan: 80×80 nested-loop pairs instead of 4,000×80"
+description = "A length and a LIKE conjunct admit 80 rows per input"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT count(*) FROM sc_left l JOIN sc_right r ON l.k + 0 = r.k WHERE length(l.s) = 3 AND r.s LIKE 'ab_'"
@@ -1442,12 +1437,11 @@ setup_sql = [
   "INSERT INTO lp_src SELECT g, g % 1000 FROM generate_series(1, 10000) AS g"
 ]
 
-# Stage-2 ON pushdown (query.on_pushdown) and its results-identical ON-resident reference. The pushed
-# `r.flag = 1` filters each 1,000-row input's inner side to 2% before an expression-keyed nested loop;
-# spelled `r.flag + 0 = 1` it stays in the ON and is evaluated over all 1M pairs.
+# The two ON spellings allow the same inner filter after integer
+# identity simplification. It admits 2% of the inner rows.
 [[bench]]
 name = "on_pushdown_join"
-description = "A single-side ON conjunct runs inside the inner scan: 1,000×20 nested-loop pairs instead of 1,000×1,000"
+description = "An inner-only ON conjunct admits 20 of 1,000 rows"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT count(*) FROM op_left l JOIN op_right r ON l.k + 0 = r.k AND r.flag = 1"
@@ -1467,7 +1461,7 @@ setup_sql = [
 
 [[bench]]
 name = "on_pushdown_join_residual"
-description = "Residual reference for on_pushdown_join: `r.flag + 0 = 1` stays in the ON over 1M pairs"
+description = "Identity arithmetic on the inner ON conjunct of on_pushdown_join"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT count(*) FROM op_ref_left l JOIN op_ref_right r ON l.k + 0 = r.k AND r.flag + 0 = 1"
@@ -1485,10 +1479,8 @@ setup_sql = [
   "INSERT INTO op_ref_right SELECT g, g % 400, CASE WHEN g % 50 = 0 THEN 1 ELSE 0 END FROM generate_series(1, 1000) AS g"
 ]
 
-# P7 reverse-orientation INL and its results-identical nested-loop reference. The indexed 10k-row
-# relation deliberately appears first in SQL. Costed two-relation search reverses the physical
-# order so the 100-row driver is left and the PK relation becomes the per-row bound inner; wrapping
-# the PK expression in +0 keeps the same equality result while making the INL bound ineligible.
+# The indexed 10k-row relation appears first. Both spellings now allow
+# reversal to the 100-row driver with a PK lookup for each row.
 [[bench]]
 name = "join_reverse_inl"
 description = "P7 reverse physical order: 100 PK probes although the indexed 10k-row relation appears first"
@@ -1511,7 +1503,7 @@ setup_sql = [
 
 [[bench]]
 name = "join_reverse_nested_fallback"
-description = "Expression-key nested-loop reference for join_reverse_inl; identical 100-row join result"
+description = "Identity arithmetic on a reverse join key, with the same 100 rows as join_reverse_inl"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT count(*) FROM p7_reverse_ref_inner i JOIN p7_reverse_ref_driver d ON i.id + 0 = d.k"
@@ -8805,13 +8797,11 @@ setup_sql = [
   "INSERT INTO unique_join_inner SELECT g, g * 3 FROM generate_series(1, 3000) AS g"
 ]
 
-# The safe-conjunct gate's value proofs (planner.md §3.5): an integer `%` by a literal divisor
-# outside {0, −1} cannot trap, so `l.id % 50 = 0` runs inside the left scan. As in
-# safe_conjunct_pushdown_join, each 4,000-row input keeps 2% and the expression ON key keeps a nested
-# loop: ON runs over 80 × 80 pairs. Before the proof the modulus stayed above the join (4,000 × 80).
+# A literal divisor outside {0, −1} makes the integer remainder safe
+# to push. Each 4,000-row input admits 80 rows before joining.
 [[bench]]
 name = "safe_conjunct_pushdown_join_mod"
-description = "An integer `%` conjunct runs inside the scan: 80×80 nested-loop pairs instead of 4,000×80"
+description = "An integer remainder test admits 80 of 4,000 rows"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT count(*) FROM scm_left l JOIN scm_right r ON l.k + 0 = r.k WHERE l.id % 50 = 0 AND r.s LIKE 'ab_'"
@@ -14753,6 +14743,120 @@ warmup = 5
 iterations = 39000
 seed = 4202
 expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 100000
+
+[[bench]]
+name = "full_scan_group_pair_expression"
+description = "Two nullable integer keys and a checked expression total"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a,b,count(*),CAST(sum(v+w+z) AS bigint) FROM pair_groups GROUP BY a,b ORDER BY a NULLS LAST,b NULLS LAST"
+warmup = 3
+iterations = 30
+seed = 6821
+expect_rows_per_iter = 234
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS pair_groups",
+  "CREATE TABLE pair_groups (id integer PRIMARY KEY, a bigint,b bigint,v bigint,w bigint,z bigint)",
+  "INSERT INTO pair_groups SELECT g,CASE WHEN g%7=0 THEN NULL ELSE g%17 END,g%13,g,CASE WHEN g%5=0 THEN NULL ELSE -g/2 END,g%71 FROM generate_series(1,100000) AS g"
+]
+
+[[bench]]
+name = "index_gather_text_sum"
+description = "Selective secondary text range with exact total and row count"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), CAST(sum(v) AS bigint) FROM gathered WHERE k >= 'A' AND k < 'B'"
+warmup = 3
+iterations = 350
+seed = 6822
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS gathered",
+  "CREATE TABLE gathered (id integer PRIMARY KEY, k text,v bigint)",
+  "INSERT INTO gathered SELECT g,CASE WHEN g%100=0 THEN 'A' ELSE 'Z' END,g FROM generate_series(1,100000) AS g",
+  "CREATE INDEX gather_key ON gathered(k)",
+  "ANALYZE gathered"
+]
+
+[[bench]]
+name = "full_scan_logic_wide"
+description = "Compressed bigint predicates share values with extrema, with independent NULL masks"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),count(a),min(a),max(b) FROM wlogic WHERE (a>5000000031 AND b<60000) OR c IS NULL"
+warmup = 3
+iterations = 60
+seed = 6823
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS wlogic",
+  "CREATE TABLE wlogic (id integer PRIMARY KEY, a bigint,b bigint,c bigint)",
+  "INSERT INTO wlogic SELECT g,CASE WHEN g%13=0 THEN NULL ELSE 5000000000+g%97 END, CASE WHEN g%71=0 THEN NULL ELSE g END, CASE WHEN g%31=0 THEN NULL ELSE g%133 END FROM generate_series(1,100000) AS g"
+]
+
+[[bench]]
+name = "control_pk_offset"
+description = "Prepared lower offset and exact upper bound"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM bounds_test WHERE id >= $1-15 AND id <= $1 ORDER BY id"
+warmup = 3
+iterations = 5000
+seed = 6824
+expect_rows_per_iter = 16
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bounds_test",
+  "CREATE TABLE bounds_test (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO bounds_test SELECT g,g%51 FROM generate_series(1,100000) AS g"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 16
+max = 100000
+
+[[bench]]
+name = "control_join_identity"
+description = "Neutral arithmetic on both sides of an integer join"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM pair_join l JOIN pair_join r ON 1*l.id = r.id - 0"
+warmup = 3
+iterations = 3
+seed = 6825
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS pair_join",
+  "CREATE TABLE pair_join (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO pair_join SELECT g,g%51 FROM generate_series(1,1000) AS g"
+]
+
+[[bench]]
+name = "control_route_prepared"
+description = "Repeated prepared point reads with multiple expressions"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v+1, v+2, v*2, v-1, v+7, v*4 FROM route_test WHERE id=$1"
+warmup = 500
+iterations = 30000
+seed = 6826
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS route_test",
+  "CREATE TABLE route_test (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO route_test SELECT g,g%51 FROM generate_series(1,100000) AS g"
+]
 
 [[bench.param]]
 gen = "int_uniform"

@@ -397,8 +397,9 @@ order-determinism — ORDER BY tie-breaking, DISTINCT first-occurrence — is un
 stays the **residual filter**, re-applied to every fetched row: the bound only narrows which rows
 are scanned, so the result is always correct even where the bound is a superset.
 
-**Index-only reads.** Two cases can dispense with the table lookup on a single
-B-tree interval. Both run with statement, lifetime and memory limits enabled.
+**Exact index aggregates and covered reads.** A single B-tree interval can
+avoid building table rows. These paths run with statement, lifetime and
+memory limits enabled.
 
 - For a global `count(*)` over one base table, an exact interval supplies the
   count directly. Use one ordinary grouping set and only plain counts, without
@@ -408,22 +409,30 @@ B-tree interval. Both run with statement, lifetime and memory limits enabled.
   a widened interval, an implied predicate, a partial index or a dropped endpoint.
   Sum the lengths of the admitted leaf windows. A miss gives the usual one
   aggregate row containing zero. HAVING, projection and window bounds still run.
-- The same interval proof permits a single plain global SUM of a bare
-  integer column whose aggregate uses the checked i64 accumulator. Fetch
-  just that column by the primary key suffix in index order, folding each
-  value immediately. The value may be absent from the index. Skip NULL,
-  return NULL for no values and preserve overflow, HAVING and projection.
-  This needs no input row buffer. Keep the ordinary lookup estimate.
-  A residual, dropped endpoint or unsupported aggregate retains the
-  ordinary execution path.
+- The same proof permits a single plain global SUM of a bare integer
+  column alongside any plain COUNT(*) occurrences. For this gather the
+  bound columns may also be plain text in C collation, whose escaped
+  order preserves byte comparisons. Count every entry, fetch only the
+  SUM operand from the table by its primary key and fold it in index
+  order. Skip NULL operands and return NULL for an empty sum. Use the
+  aggregate's checked integer or exact decimal transition. Preserve
+  overflow, HAVING and projection. A residual, dropped endpoint or
+  unsupported aggregate retains the ordinary execution path.
+  When the storage key has fixed width it is the final bytes of the entry.
+  A gather can reuse the last table leaf for another exact key hit in
+  the same snapshot. A miss takes the ordinary tree descent. This needs
+  no input row buffer and keeps the logical point fetch for every entry.
 - A read whose touched columns are all available from plain integer index
   slots and the integer PK suffix may reconstruct them directly from the
   entry in index order. Undo DESC on each present body, preserve NULL slots,
   and read the bare PK components in declared key order (encoding.md §2).
   Run the normal residual predicate and projection. This substitution keeps
   the logical fetch schedule so the choice of decoder changes no plan or cost.
-  A non-covered read still resolves the table row. Mutation gathers always
-  retain the real row and storage key.
+  A non-covered read still resolves the table row. It can reuse the same
+  snapshot-local leaf hint. Packed leaves need only the touched columns
+  and their stored tags for overflow and decompression charges. Decoded
+  leaves retain the complete row for determining its storage disposition.
+  Mutation gathers always retain the real row and storage key.
 
 An `UPDATE` / `DELETE` target scan uses the same eligible access predicate as SELECT. It gathers
 every admitted `(storage key, old row)` from the pre-mutation index state, rechecks the complete

@@ -92,8 +92,8 @@ impl HashJoinTable {
         if let Some(entries) = self.entries.get(&(self.hash)(&key)) {
             for entry in entries {
                 meter.checkpoint()?;
-                let work = entry.key.len().min(key.len()).max(1);
-                meter.charge(COSTS.hash_probe * i64::try_from(work).unwrap_or(i64::MAX));
+                let bytes = entry.key.len().min(key.len());
+                meter.charge(COSTS.hash_probe * hash_join_work(bytes as i64));
                 if entry.key == key {
                     rows.push(entry.row);
                 }
@@ -101,6 +101,12 @@ impl HashJoinTable {
         }
         Ok(rows)
     }
+}
+
+/// Round each encoded part separately, but each candidate comparison once
+/// for the whole framed key. Empty and NULL parts cost one unit.
+pub(crate) fn hash_join_work(bytes: i64) -> i64 {
+    1 + (bytes.max(1) - 1) / 4
 }
 
 pub(crate) fn hash_join_row_key(
@@ -121,7 +127,7 @@ pub(crate) fn hash_join_row_key(
             continue;
         }
         let part = encode_typed_key(ty, &row[index], None)?;
-        meter.charge(unit * i64::try_from(part.len().max(1)).unwrap_or(i64::MAX));
+        meter.charge(unit * hash_join_work(part.len() as i64));
         parts.push(part);
     }
     if !present {
@@ -171,8 +177,10 @@ mod tests {
         let table =
             HashJoinTable::build_with_hash(&plan, 1, 0, &rows, &mut meter, collide).unwrap();
         let got = table
-            .probe(&plan, &vec![Value::Int(2)], &mut Meter::new())
+            .probe(&plan, &vec![Value::Int(2)], &mut meter)
             .unwrap();
         assert_eq!(got, vec![1, 2]);
+        // Three builds, one probe and three framed comparisons including the miss.
+        assert_eq!(meter.accrued, 3 * 6 + 1 + 3 * 2);
     }
 }

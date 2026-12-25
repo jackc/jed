@@ -21,7 +21,9 @@ impl Column {
     #[inline]
     fn add(&mut self, x: i64) {
         self.count += 1;
-        self.sum += x;
+        if self.need_sum {
+            self.sum += x;
+        }
         self.lo = self.lo.min(x);
         self.hi = self.hi.max(x);
     }
@@ -122,6 +124,21 @@ impl Column {
             }
             return;
         }
+        if ty.class_body_width() == 8
+            && let Some(p) = &node.packed
+        {
+            let mut xs = [0; 256];
+            if p.decode_group_integers(self.col, range.clone(), &mut xs[..range.len()]) {
+                for (j, &x) in xs[..range.len()].iter().enumerate() {
+                    if (x != i64::MAX || !node.col_is_null(range.start + j, self.col))
+                        && test.is_none_or(|t| t.passes(Some(x)))
+                    {
+                        self.add(x);
+                    }
+                }
+                return;
+            }
+        }
         // Key-backed slots, exceptions and pending writes.
         for i in range {
             if let Some(x) = node.integer_at(i, self.col, ty)
@@ -148,12 +165,14 @@ impl WholeFold {
         let mut slots = Vec::with_capacity(plan.agg_specs.len());
         let mut has_sum = false;
         let integer = |c: usize| match types.get(c)? {
-            ColType::Scalar(t) if t.is_integer() && t.class_body_width() <= 4 => Some(*t),
+            ColType::Scalar(t) if t.is_integer() => Some(*t),
             _ => None,
         };
         let mut selection = None;
         let test = if let Some(expr) = plan.filter.get() {
-            if let Some((col, test)) = pipeline::IntegerPredicate::bound_column(expr, params) {
+            if let Some((col, test)) = pipeline::IntegerPredicate::bound_column(expr, params)
+                && integer(col)?.class_body_width() <= 4
+            {
                 columns.push(Column {
                     col,
                     values: Some(integer(col)?),
@@ -188,7 +207,12 @@ impl WholeFold {
                     crate::format::fixed_value_width(types.get(col)?)?;
                 }
                 AggPlan::SumInt | AggPlan::Min | AggPlan::Max => {
-                    columns[idx].values = Some(integer(col)?);
+                    let ty = integer(col)?;
+                    // Wide SUM has an exact decimal transition in the chain.
+                    if spec.plan == AggPlan::SumInt && ty.class_body_width() > 4 {
+                        return None;
+                    }
+                    columns[idx].values = Some(ty);
                     columns[idx].need_extrema |= spec.plan != AggPlan::SumInt;
                     columns[idx].need_sum |= spec.plan == AggPlan::SumInt;
                     has_sum |= spec.plan == AggPlan::SumInt;
@@ -359,7 +383,7 @@ impl Column {
         if let Some(xs) = saved {
             for &j in selected {
                 let x = xs[j as usize];
-                if x != i64::MAX {
+                if x != i64::MAX || !node.col_is_null(range.start + j as usize, self.col) {
                     self.add(x);
                 }
             }

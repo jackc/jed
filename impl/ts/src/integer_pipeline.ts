@@ -191,7 +191,7 @@ export function integerComparison(expr: RExpr) {
   return { lhs: expr.lhs, cost: operatorCost(op), test, op, k };
 }
 
-function integerOp(expr: RExpr) {
+export function integerOp(expr: RExpr) {
   if (expr.kind !== "arith") return { lhs: expr, rhs: null, cost: 0n, apply: null };
   const { op, lhs, rhs, result } = expr;
   if (

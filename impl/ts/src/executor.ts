@@ -313,7 +313,7 @@ import {
   MEMORY_ROW,
   MEMORY_VALUE,
 } from "./costs.ts";
-import { orderUnits, chargeOrderInput, chargeDecimalSortSlot, chargeHashKey, chargeHashKeys, chargeSortKey, chargeSortKeys, hashKeyUnits } from "./key_meter.ts";
+import { orderUnits, chargeOrderInput, chargeDecimalSortSlot, chargeHashKey, chargeHashKeys, chargeSortKey, chargeSortKeys, hashJoinWork, hashKeyUnits } from "./key_meter.ts";
 import {
   entryBytes,
   entryBytesAt,
@@ -825,6 +825,7 @@ import {
   type PNode,
   colAt,
   colAtNow,
+  rowAt as indexedRowAt,
   colNumSlot,
   colIsNull,
   compareBytes,
@@ -877,6 +878,8 @@ import {
   isDecimal,
   isFloat,
   isInteger,
+  minOf,
+  maxOf,
   isText,
   isBpchar,
   isTextLike,
@@ -6895,26 +6898,26 @@ export class Engine {
     outerCalls: bigint,
     matches: bigint,
   ): void {
-    let buildBytes = 0n;
-    let probeBytes = 0n;
+    let buildWork = 0n;
+    let probeWork = 0n;
     let framedBytes = 0n;
     for (const key of hash.keys) {
       const buildWidth = this.estimateHashWidth(sp, key.right, key.type);
       const probeWidth = this.estimateHashWidth(sp, key.left, key.type);
-      buildBytes = saturatingEstimateAdd(buildBytes, buildWidth);
-      probeBytes = saturatingEstimateAdd(probeBytes, probeWidth);
+      buildWork = saturatingEstimateAdd(buildWork, hashJoinWork(buildWidth));
+      probeWork = saturatingEstimateAdd(probeWork, hashJoinWork(probeWidth));
       framedBytes = saturatingEstimateAdd(
         framedBytes,
         saturatingEstimateAdd(4n, buildWidth < probeWidth ? buildWidth : probeWidth),
       );
     }
-    addPlanUnit(root, UNIT_HASH_BUILD, saturatingEstimateMultiply(buildRows, buildBytes));
+    addPlanUnit(root, UNIT_HASH_BUILD, saturatingEstimateMultiply(buildRows, buildWork));
     addPlanUnit(
       root,
       UNIT_HASH_PROBE,
       saturatingEstimateAdd(
-        saturatingEstimateMultiply(outerCalls, probeBytes),
-        saturatingEstimateMultiply(matches, framedBytes),
+        saturatingEstimateMultiply(outerCalls, probeWork),
+        saturatingEstimateMultiply(matches, hashJoinWork(framedBytes)),
       ),
     );
   }
@@ -7784,7 +7787,8 @@ export class Engine {
     };
     // Each key's width is its target column's: the type's fixed width, else the column's analyzed
     // average width, else the default variable-width key (§8.4).
-    let width = 0n;
+    let work = 0n;
+    let framedBytes = 0n;
     for (const key of hash.keys) {
       const pw = typePeelWidth(key.type);
       let w: bigint;
@@ -7794,22 +7798,19 @@ export class Engine {
           currentColumnStatistics(this, rel, key.right)?.averageWidth ?? DEFAULT_VARIABLE_KEY_BYTES;
         if (w < 1n) w = 1n;
       }
-      width = saturatingEstimateAdd(width, w);
+      work = saturatingEstimateAdd(work, hashJoinWork(w));
+      framedBytes = saturatingEstimateAdd(framedBytes, saturatingEstimateAdd(4n, w));
     }
-    const framed = saturatingEstimateAdd(
-      saturatingEstimateMultiply(4n, BigInt(hash.keys.length)),
-      width,
-    );
     const scan = clonePlanEstimate(per.nodes[1]!);
     const matched = probes.rows;
     const root = addPlanEstimates(source.root, scan);
-    addPlanUnit(root, UNIT_HASH_BUILD, saturatingEstimateMultiply(scan.rows, width));
+    addPlanUnit(root, UNIT_HASH_BUILD, saturatingEstimateMultiply(scan.rows, work));
     addPlanUnit(
       root,
       UNIT_HASH_PROBE,
       saturatingEstimateAdd(
-        saturatingEstimateMultiply(sourceRows, width),
-        saturatingEstimateMultiply(matched, framed),
+        saturatingEstimateMultiply(sourceRows, work),
+        saturatingEstimateMultiply(matched, hashJoinWork(framedBytes)),
       ),
     );
     addPlanUnit(
@@ -27005,8 +27006,9 @@ export class Engine {
   // stmtIsWriteWithViews is stmtIsWrite plus the view check: a read-shaped statement that reads a
   // view whose body (transitively) calls a sequence-mutating function is a write (sequences.md §4,
   // views.md §4.1).
-  stmtIsWriteWithViews(stmt: Statement): boolean {
-    if (stmtIsWrite(stmt)) return true;
+  stmtIsWriteWithViews(stmt: Statement, holder?: ScanCacheHolder | null): boolean {
+    // Only the syntax is stable. Resolve views in the current snapshot.
+    if (!holder?.astRead && stmtIsWrite(stmt)) return true;
     if (this.readSnap().views.size === 0 && this.tempSnap().views.size === 0) return false;
     let inner = stmt;
     if (inner.kind === "explain") {
@@ -29471,7 +29473,9 @@ export class Engine {
           onClause: true,
           lateralActive: false,
         };
-        joinPreds.push(resolveOrderedFilter(partial, j.on, ptypes));
+        const pred = resolveOrderedFilter(partial, j.on, ptypes);
+        simplifyJoinEqualities(partial, pred);
+        joinPreds.push(pred);
         segStar.push(...rightStar);
       } else {
         joinPreds.push(null);
@@ -31556,7 +31560,7 @@ export class Engine {
     params: Value[],
     holder: ScanCacheHolder | null,
   ): Steps<BuiltRows | null> {
-    if (stmt.kind !== "select" || this.stmtIsWriteWithViews(stmt)) return null;
+    if (stmt.kind !== "select" || this.stmtIsWriteWithViews(stmt, holder)) return null;
     const snap = this.readSnap();
     // The cache entry's identity key: the shared core when this engine belongs to one, else the bare
     // Engine itself (the low-level tooling path — object identity is GC-safe in JS, so a bare engine
@@ -31642,7 +31646,7 @@ export class Engine {
         const custom = this.planQuery(stmt, null, [], cp);
         if (custom.kind !== "select") return null;
         sp = custom;
-        customReusable = facts.sensitive && !cp.uncacheable && this.planCacheable(sp);
+        customReusable = holder !== null && facts.sensitive && !cp.uncacheable && this.planCacheable(sp);
       }
     } finally {
       planning.end();
@@ -31674,7 +31678,7 @@ export class Engine {
     // Fill only from committed state, so a working transaction can consume an entry whose exact
     // signature matches but can never publish its working revision into the committed cache slot.
     // Also require a reusable plan.
-    const inputs = this.estimatorInputs(probe);
+    const inputs = holder !== null && snap === this.committed && !ptypes.uncacheable ? this.estimatorInputs(probe) : null;
     if (
       holder !== null &&
       snap === this.committed &&
@@ -31974,7 +31978,7 @@ export class Engine {
   ): BuiltRows | null {
     // A write-classified statement (a data-modifying WITH, a sequence mutator) must take the write gate
     // and never streams (streaming.md §7 / sequences.md §4).
-    if (this.stmtIsWriteWithViews(stmt)) return null;
+    if (this.stmtIsWriteWithViews(stmt, holder)) return null;
     if (stmt.kind !== "setOp" && stmt.kind !== "with") return null;
     params = params.map(copyParamValue);
     // Resolve the output column names + types up front (the Rows cursor exposes them before the first
@@ -33992,7 +33996,9 @@ export class Engine {
         const readKey = keyChunker(false);
         const fixedCost =
           COSTS.pageRead * BigInt(store.height()) + COSTS.indexFetch + COSTS.storageRowRead;
+        const locate = store.indexSlots();
         const spillable = store.anySpillableTouched(touched);
+        const width = store.leafKeyLen();
         const result: Row[] = [];
         meter.charge(BigInt(index.overlapNodeCount(built.bound)) * COSTS.pageRead);
         yield* index.foldLeavesMaskedSteps(built.bound, function* (leaf, first, last) {
@@ -34004,19 +34010,15 @@ export class Engine {
             let row: Row | undefined;
             if (cover) row = decodeCoveredRow(key, cover, touched.length);
             else {
-              const rowKey = indexEntryRowKey(key, built.prefixLen, ib.suffix);
+              const rowKey = gatherKey(key, built.prefixLen, ib.suffix, width);
               if (!rowKey) throw engineError("data_corrupted", "invalid index entry");
+              const hit = yield* locate(rowKey);
+              row = indexedRowAt(hit.leaf, hit.index, touched);
               if (spillable) {
-                const u = yield* store.getWithUnitsSteps(rowKey, touched);
-                row = u.row;
-                cost =
-                  COSTS.pageRead * BigInt(u.pages) +
-                  COSTS.valueDecompress * BigInt(u.slabs) +
-                  COSTS.indexFetch +
-                  COSTS.storageRowRead;
-              } else row = yield* store.getSteps(rowKey, touched);
-              if (row === undefined)
-                throw engineError("data_corrupted", "an index entry references a stored row");
+                const units = { pages: 0, decompress: 0 };
+                store.laneScanUnits(hit.leaf, hit.index, touched, units);
+                cost += COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.decompress);
+              }
               if (row.some((v, c) => touched[c] && v.kind === "unfetched"))
                 row = yield* store.resolveColumnsBufferingSteps(row, touched, buffer);
             }
@@ -36327,7 +36329,7 @@ export class Engine {
           if (shouldCooperate()) yield COOPERATE;
           const stored = (entry[0]! as { body: Uint8Array }).body;
           meter.guard();
-          meter.charge(COSTS.hashProbe * BigInt(Math.max(1, Math.min(stored.length, key.length))));
+          meter.charge(COSTS.hashProbe * hashJoinWork(Math.min(stored.length, key.length)));
           if (bytesEq(stored, key)) matches.push(entry.slice(1));
         }
         return matches;
@@ -37106,19 +37108,24 @@ export class Engine {
       const rel = plan.rels[0]!;
       const ib = sb.index;
       const built = buildIndexBound(ib, params, env.outer, []);
-      const sum = ib.sumColumn === undefined ? null : newAcc("sumInt");
+      const decimal = plan.aggSpecs.some((a) => a.plan === "sumDecimal");
+      let total = 0n;
+      let seen = false;
+      let extra = 0n;
       let count = 0n;
       const accumulate = COSTS.aggregateAccumulate * BigInt(plan.aggSpecs.length);
       if (built) {
         const snap = this.relationSnap(rel.db, rel.tableName);
         const store = snap.indexStore(ib.nameKey);
         const table = snap.store(rel.tableName);
+        const locate = table.indexSlots();
+        const width = table.leafKeyLen();
         const fetch = BigInt(table.height()) * COSTS.pageRead + COSTS.indexFetch;
         const readKey = keyChunker(false);
         const { nodes } = yield* store.foldLeavesMaskedSteps(
           built.bound,
           function* (leaf, first, last) {
-            if (sum === null) {
+            if (ib.countOnly) {
               if (shouldCooperate()) yield COOPERATE;
               meter.guard();
               const n = BigInt(last - first + 1);
@@ -37132,10 +37139,22 @@ export class Engine {
                 if (shouldCooperate()) yield COOPERATE;
                 meter.guard();
               }
-              const pk = indexEntryRowKey(readKey(leaf, i), built.prefixLen, ib.suffix);
+              const entry = readKey(leaf, i);
+              const pk = gatherKey(entry, built.prefixLen, ib.suffix, width);
               if (!pk) throw engineError("data_corrupted", "invalid index entry");
-              const value = yield* table.indexValueSteps(pk, ib.sumColumn!);
-              foldAcc(sum, value, meter);
+              const hit = yield* locate(pk);
+              const value = colAt(hit.leaf, hit.index, ib.sumColumn!);
+              if (value.kind === "int") {
+                if (decimal) {
+                  const groups = Math.max(integerSumGroups(total), integerSumGroups(value.int));
+                  const charge = BigInt(groups - 1) * COSTS.decimalWork;
+                  meter.charge(charge);
+                  extra += charge;
+                }
+                total += value.int;
+                if (!decimal && !inRange("i64", total)) throw overflow("i64");
+                seen = true;
+              }
               count++;
               meter.charge(fetch + COSTS.storageRowRead + accumulate);
             }
@@ -37143,11 +37162,16 @@ export class Engine {
         );
         meter.charge(BigInt(nodes) * COSTS.pageRead);
       }
-      const billed = sum === null ? (count + 31n) / 32n : count;
-      const scanCost = meter.accrued - billed * accumulate;
+      const billed = ib.countOnly ? (count + 31n) / 32n : count;
+      const folds = billed * accumulate + extra;
+      const scanCost = meter.accrued > folds ? meter.accrued - folds : 0n;
       this.recordExplainActual(selectActualRelNode(rel), scanCost);
       this.recordExplainActualParent("Filter", scanCost);
-      const row = sum ? [finalizeAcc(sum, meter)] : plan.aggSpecs.map(() => intValue(count));
+      const row = plan.aggSpecs.map((a) => {
+        if (a.plan === "countStar") return intValue(count);
+        if (!seen) return nullValue();
+        return decimal ? decimalValue(Decimal.fromBigInt(total)) : intValue(total);
+      });
       meter.admitRow(row);
       return yield* this.orderAggregateRowsSteps(plan, [row], env, meter);
     }
@@ -39586,6 +39610,13 @@ export function indexEntryRowKey(
   return key.slice(at);
 }
 
+// Borrow the fixed-width PK suffix without visiting variable-width slots.
+function gatherKey(entry: Uint8Array, prefix: number, suffix: KeySlot[], width: number) {
+  return width > 0 && entry.length >= prefix + suffix.length + width
+    ? entry.subarray(entry.length - width)
+    : indexEntryRowKey(entry, prefix, suffix);
+}
+
 // IndexBound is the plan-time result for one eligible ordered index (indexes.md §5.1): a maximal
 // EQUALITY PREFIX on the leading key columns (eqCols) plus an OPTIONAL RANGE on the next column
 // (range). The inventory owns one plan per eligible index; the selector chooses among them. At exec
@@ -39605,6 +39636,12 @@ export type IndexBound = {
   range: IndexRange | null;
   suffix: KeySlot[];
 };
+
+// Scale-zero decimal work for the current sum and its integer input.
+function integerSumGroups(n: bigint): number {
+  const mag = n < 0n ? -n : n;
+  return decGroups(mag <= 9007199254740991n ? safeDigitCount(Number(mag)) : mag.toString().length);
+}
 
 // Rebuild from WHERE. A conjunct can supply at most one term on
 // distinct plain columns, so a matching count excludes any residual.
@@ -39634,24 +39671,28 @@ export function exactAggregateBound(
   if (!cols) return null;
   const b = buildIndexAccessPredicate(plan.filter, rel, idx, null, snap, engine);
   if (!b) return null;
+  for (const a of plan.aggSpecs) {
+    if (a.plan === "countStar") continue;
+    if (
+      b.sumColumn !== undefined ||
+      (a.plan !== "sumInt" && a.plan !== "sumDecimal") ||
+      a.operand?.kind !== "column"
+    ) return null;
+    const col = rel.table.columns[a.operand.index];
+    if (col?.type.kind !== "scalar" || !isInteger(col.type.scalar)) return null;
+    b.sumColumn = a.operand.index;
+  }
   const seen = new Set<number>();
   for (const c of cols.slice(0, b.eqCols.length + (b.range ? 1 : 0))) {
-    const ty = typeAsScalar(rel.table.columns[c]!.type);
-    if (seen.has(c) || ty === undefined || !isInteger(ty)) return null;
+    const key = rel.table.columns[c]!;
+    if (seen.has(c) || key.type.kind !== "scalar") return null;
+    const text = b.sumColumn !== undefined && isText(key.type.scalar) && key.collation === null;
+    if (!isInteger(key.type.scalar) && !text) return null;
     seen.add(c);
   }
   const terms = b.eqCols.reduce((n, eq) => n + eq.srcs.length, b.range?.terms.length ?? 0);
   if (terms !== flattenConjuncts(plan.filter).length) return null;
-  const a = plan.aggSpecs[0]!;
-  if (plan.aggSpecs.length === 1 && a.plan === "sumInt" && a.operand?.kind === "column") {
-    const ty = typeAsScalar(rel.table.columns[a.operand.index]!.type);
-    if (ty === undefined || !isInteger(ty)) return null;
-    b.sumColumn = a.operand.index;
-  } else if (plan.aggSpecs.every((s) => s.plan === "countStar")) {
-    b.countOnly = true;
-  } else {
-    return null;
-  }
+  b.countOnly = b.sumColumn === undefined;
   return b;
 }
 
@@ -42939,6 +42980,54 @@ export function estimatorExpressionChildren(expr: RExpr): RExpr[] {
     default:
       return [];
   }
+}
+
+// Expose plain equality keys to the existing join planner (planner.md §3.8).
+function simplifyJoinEqualities(scope: Scope, e: RExpr): void {
+  if (kregOf(e) !== undefined) return;
+  if (e.kind === "and") {
+    simplifyJoinEqualities(scope, e.lhs);
+    simplifyJoinEqualities(scope, e.rhs);
+  } else if (e.kind === "compare" && e.op === "eq") {
+    const a = joinTransform(scope, e.lhs);
+    const b = joinTransform(scope, e.rhs);
+    const cancel = a && b && a.input === b.input && a.lo === b.lo && a.hi === b.hi;
+    if (a && (a.identity || cancel)) e.lhs = a.col;
+    if (b && (b.identity || cancel)) e.rhs = b.col;
+  }
+}
+
+// On an affine transform, checking both extrema proves the result fits for
+// every input. Distinct images imply a nonzero slope.
+function joinTransform(scope: Scope, e: RExpr) {
+  if ((e.kind !== "arith" && e.kind !== "cast") || e.kreg !== undefined) return null;
+  const result = e.kind === "arith" ? e.result : e.target;
+  if (!isInteger(result)) return null;
+  let col: RExpr;
+  let scale = 1n;
+  let bias = 0n;
+  if (e.kind === "arith") {
+    const reverse = e.lhs.kind === "constInt";
+    col = reverse ? e.rhs : e.lhs;
+    const c = reverse ? e.lhs : e.rhs;
+    if (c.kind !== "constInt") return null;
+    if (e.op === "add") bias = c.value;
+    else if (e.op === "sub") {
+      scale = reverse ? -1n : 1n;
+      bias = reverse ? c.value : -c.value;
+    } else if (e.op === "mul") scale = c.value;
+    else if (e.op !== "div" || reverse || c.value !== 1n) return null;
+  } else {
+    if (e.to !== undefined) return null;
+    col = e.operand;
+  }
+  if (col.kind !== "column") return null;
+  const input = typeAsScalar(scope.columnAt(col.index).type);
+  if (input === undefined || !isInteger(input)) return null;
+  const lo = minOf(input) * scale + bias;
+  const hi = maxOf(input) * scale + bias;
+  if (!inRange(result, lo) || !inRange(result, hi) || lo === hi) return null;
+  return { col, input, lo, hi, identity: input === result && scale === 1n && bias === 0n };
 }
 
 // resolveOrderedFilter resolves a WHERE or join ON clause and cost-orders its top-level conjuncts
@@ -47583,7 +47672,7 @@ export class HashJoinTable {
       if (shouldCooperate()) yield COOPERATE;
       meter.guard();
       meter.charge(
-        COSTS.hashProbe * BigInt(Math.max(1, Math.min(entry.key.length, encoded.length))),
+        COSTS.hashProbe * hashJoinWork(Math.min(entry.key.length, encoded.length)),
       );
       if (bytesEq(entry.key, encoded)) rows.push(entry.row);
     }
@@ -47615,7 +47704,7 @@ function hashJoinRowKey(
       continue;
     }
     const part = encodeTypedKey(types[i]!, value, null);
-    meter.charge(unit * BigInt(Math.max(1, part.length)));
+    meter.charge(unit * hashJoinWork(part.length));
     parts.push(part);
   }
   if (!present) return null;
@@ -48011,13 +48100,8 @@ export function detectPkBound(
         walk(e.rhs);
         return;
       }
-      const t = asBoundTerm(
-        e,
-        { kind: "column", index: rel.offset + ci },
-        ty,
-        colColl,
-        siblingRange,
-      );
+      const key: KeyMatch = { kind: "column", index: rel.offset + ci };
+      const t = asBoundTerm(e, key, ty, colColl, siblingRange) ?? pkOffsetTerm(e, key, ty);
       if (t !== null) terms.push(t);
     };
     for (const filter of filters) walk(filter);
@@ -48037,6 +48121,18 @@ export function detectPkBound(
   return eqCols.length === 0 && range === null
     ? null
     : { eqCols, range, memberCount: members.length };
+}
+
+// A symbolic parameter offset tightens an integer PK range at execution.
+// Only inequalities are eligible. Overflow leaves the residual in charge.
+function pkOffsetTerm(e: RExpr, key: KeyMatch, ty: ScalarType): BoundTerm | null {
+  if (e.kind !== "compare" || e.op === "eq" || e.op === "ne" || !isInteger(ty)) return null;
+  const reversed = keyMatches(key, e.rhs);
+  const src = reversed ? e.lhs : e.rhs;
+  if (!reversed && !keyMatches(key, e.lhs)) return null;
+  if (src.kind !== "arith" || src.kreg !== undefined || src.result !== ty ||
+    (src.op !== "add" && src.op !== "sub") || src.lhs.kind !== "param" || src.rhs.kind !== "constInt") return null;
+  return { op: reversed ? flipCompare(e.op) : e.op, src };
 }
 
 // KeyMatch is what a bound's key operand is (spec/design/indexes.md §5): a plain column at a global
@@ -48602,6 +48698,14 @@ export function encodeBoundKey(
   left: Row,
 ): BoundKey {
   switch (src.kind) {
+    case "arith": { // pkOffsetTerm
+      if (src.lhs.kind !== "param" || src.rhs.kind !== "constInt") return { kind: "outOfRange" };
+      const arg = params[src.lhs.index];
+      if (arg?.kind === "null") return { kind: "null" };
+      if (arg?.kind !== "int") return { kind: "outOfRange" };
+      const n = src.op === "add" ? arg.int + src.rhs.value : arg.int - src.rhs.value;
+      return inRange(pkType, n) ? { kind: "key", key: encodeInt(pkType, n) } : { kind: "outOfRange" };
+    }
     case "constNull":
       return { kind: "null" };
     case "constInt":
@@ -54093,7 +54197,7 @@ type WithCache = {
   plan: WithPlan;
 };
 type WithFill = { holder: ScanCacheHolder; core: AttachmentCore | Engine };
-export type ScanCacheHolder = { cache: ScanCache | null; withPlan?: WithCache };
+export type ScanCacheHolder = { readonly astRead?: boolean; cache: ScanCache | null; withPlan?: WithCache };
 
 // InsertCache is the independent prepared-INSERT slot (spec/design/api.md §2.4). The signature
 // deliberately omits estimator revisions: INSERT planning depends on catalog shape, database

@@ -3,6 +3,7 @@
 // Engine (mirroring the existing `execute(db, sql)` style — and avoiding an executor.ts↔api.ts
 // import cycle). Thin wrappers over the parser + executor — the conformance contract still binds.
 
+import { stmtIsWrite } from "./scope.ts";
 import type { Statement } from "./ast.ts";
 import type { SessionState } from "./session.ts";
 import { throwIfAborted } from "./cancel.ts";
@@ -43,12 +44,13 @@ export class PreparedStatement {
    * execute; invalidated automatically when the catalog generation moves (ScanCache). Query-only —
    * a write / materialized shape never touches it.
    */
-  readonly scHolder: ScanCacheHolder = { cache: null };
+  readonly scHolder: ScanCacheHolder;
   /** @internal The separately typed prepared-INSERT slot (api.md §2.4). */
   readonly icHolder: InsertCacheHolder = { cache: null };
 
   constructor(ast: Statement) {
     this.ast = ast;
+    this.scHolder = { cache: null, astRead: !stmtIsWrite(ast) };
   }
 }
 
@@ -359,7 +361,7 @@ function* queryStmtSteps(
     stmt.kind !== "commit" &&
     stmt.kind !== "rollback" &&
     stmt.kind !== "savepoint" &&
-    !db.stmtIsWriteWithViews(stmt);
+    !db.stmtIsWriteWithViews(stmt, holder);
   try {
     if (isRead) db.gateReadLanes(stmt);
     const scanned = yield* db.tryScanQuerySteps(stmt, params, holder);

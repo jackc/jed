@@ -587,8 +587,8 @@ SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a) ORDER BY id
 3
 4
 
-# A same-width f32 join key.
-# cost: 158
+# The same-width f32 equality can use a hash key and does so here.
+# cost: 197
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON t.a = u.a
 ----
@@ -601,7 +601,7 @@ SELECT t.id, u.id FROM t JOIN u ON t.a = u.a
 4
 4
 
-# cost: 159
+# cost: 198
 query I nosort
 SELECT count(*) FROM t JOIN u USING (a)
 ----

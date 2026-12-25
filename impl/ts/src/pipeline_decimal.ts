@@ -304,10 +304,19 @@ export function bindDecimal(
   return binding;
 }
 
+// A safe integer has at most four groups of four digits.
+function integerGroups(x: number) {
+  const v = Math.abs(x);
+  return v === 0 ? 0 : v < 10000 ? 1 : v < 100000000 ? 2 : v < 1000000000000 ? 3 : 4;
+}
+
 // One set of columns per distinct SUM/AVG input. Only the current
 // transition is needed by the other aggregates sharing this slot.
 export class DecimalTotals {
   private sums: bigint[] = [];
+  // Exact integer prefixes stay in native arrays until widening to
+  // bigint. Row and batch execution may alternate between leaves.
+  private small?: Float64Array;
   private counts = new Float64Array(0);
   private sizes = new Uint8Array(0);
   change = 0;
@@ -327,12 +336,34 @@ export class DecimalTotals {
     this.counts = counts;
     this.sizes = sizes;
     this.sums.length = capacity;
+    if (this.small) {
+      const small = new Float64Array(capacity);
+      small.set(this.small);
+      this.small = small;
+    }
+  }
+
+  addInteger(i: number, x: number) {
+    this.small ??= new Float64Array(this.counts.length);
+    const small = this.small;
+    const count = this.counts[i]!;
+    if (this.sums[i] !== undefined) return this.add(i, BigInt(x));
+    const sum = small[i]! + x;
+    if (!Number.isSafeInteger(sum)) return this.add(i, BigInt(x));
+    const old = this.sizes[i]!;
+    const size = integerGroups(sum);
+    this.work = Math.max(1, old, integerGroups(x)) - 1;
+    this.change = (size - old) * MEMORY_DECIMAL_GROUP;
+    this.counts[i] = count + 1;
+    this.sizes[i] = size;
+    small[i] = sum;
+    return Number.isSafeInteger(count + 1);
   }
 
   add(i: number, x: bigint) {
     const count = this.counts[i]!;
     const old = this.sizes[i]!;
-    const prev = this.sums[i]!;
+    const prev = this.sums[i] ?? BigInt(this.small?.[i] ?? 0);
     const sum = count === 0 ? x : prev + x;
     // With like signs and no carry, the old width covers the input
     // and the result. A zero total has no groups to reuse.
@@ -360,7 +391,7 @@ export class DecimalTotals {
     const count = this.counts[i]!;
     if (count === 0) return null;
     if (this.last !== i) {
-      this.finalized = Decimal.fromCoefficient(this.sums[i]!, this.scale);
+      this.finalized = Decimal.fromCoefficient(this.sums[i] ?? BigInt(this.small![i]!), this.scale);
       this.last = i;
     }
     return avg

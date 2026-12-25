@@ -889,7 +889,7 @@ impl Node {
     /// Binary-search a **leaf**'s keys: `Ok(i)` if `key` sits at index `i`, else `Err(i)` for the
     /// insertion slot. `Vec<u8>::cmp` is lexicographic (memcmp) — the key contract. A Packed leaf
     /// compares the probe with its shared key prefix once and then with the stored suffixes.
-    fn search(&self, key: &[u8]) -> std::result::Result<usize, usize> {
+    pub(crate) fn search(&self, key: &[u8]) -> std::result::Result<usize, usize> {
         if let Some(p) = &self.packed {
             return p.search(key);
         }

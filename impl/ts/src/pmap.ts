@@ -1023,7 +1023,7 @@ function entryWindow(b: KeyBound, n: PNode): [number, number] {
 }
 
 // search binary-searches a LEAF's keys: found ⇒ keys[index] === key, else index is the insertion slot.
-function search(n: PNode, key: Uint8Array): { index: number; found: boolean } {
+export function search(n: PNode, key: Uint8Array): { index: number; found: boolean } {
   if (n.packed?.search !== undefined) return n.packed.search(key);
   let lo = 0;
   let hi = nodeLen(n);

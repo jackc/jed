@@ -76,7 +76,7 @@ var costs = costSchedule{
 	DecimalWork:         1,
 	RowProduced:         1,
 	OperatorEval:        1,
-	HashBuild:           1,
+	HashBuild:           6,
 	HashProbe:           1,
 	AggregateAccumulate: 1,
 	CteScanRow:          3,

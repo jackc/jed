@@ -4061,12 +4061,15 @@ func (db *engine) detectPKBound(filters []*rExpr, rel scopeRel, siblingColumns c
 				walk(e.rhs)
 				return
 			}
-			if t, ok := asBoundTerm(e, columnMatch(rel.offset+ci), ty, colColl, siblingColumns); ok {
+			key := columnMatch(rel.offset + ci)
+			if t, ok := asBoundTerm(e, key, ty, colColl, siblingColumns); ok {
 				if t.op == opEq {
 					eqs = append(eqs, t.src)
 				} else {
 					ranges = append(ranges, t)
 				}
+			} else if t, ok := pkOffsetTerm(e, key, ty); ok {
+				ranges = append(ranges, t)
 			}
 		}
 		for _, filter := range filters {
@@ -4086,6 +4089,23 @@ func (db *engine) detectPKBound(filters []*rExpr, rel scopeRel, siblingColumns c
 		return nil
 	}
 	return bp
+}
+
+// A symbolic parameter offset tightens an integer PK range at execution.
+// Only inequalities are eligible. Overflow leaves the residual in charge.
+func pkOffsetTerm(e *rExpr, key keyMatch, ty scalarType) (boundTerm, bool) {
+	if e.kind != reCompare || e.op == opEq || e.op == opNe || !ty.IsInteger() {
+		return boundTerm{}, false
+	}
+	x, src, op := e.lhs, e.rhs, e.op
+	if key.matches(src) {
+		x, src, op = src, x, flipCompare(op)
+	}
+	if !key.matches(x) || src.kind != reArith || src.kreg != nil || src.result != ty ||
+		(src.op != opAdd && src.op != opSub) || src.lhs.kind != reParam || src.rhs.kind != reConstInt {
+		return boundTerm{}, false
+	}
+	return boundTerm{op: op, src: src}, true
 }
 
 // keyMatch is what a bound's key operand is (spec/design/indexes.md §5): a plain column at a
@@ -4515,6 +4535,16 @@ func (db *engine) buildCompletePKPoint(bp *pkBoundPlan, params []Value, outer []
 // shared path.
 func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) (key []byte, isNull bool, ok bool) {
 	switch src.kind {
+	case reArith: // pkOffsetTerm
+		arg := params[src.lhs.index]
+		if arg.kind != ValInt {
+			return nil, arg.kind == ValNull, false
+		}
+		n, err := checkedInteger(src.op, arg.num, src.rhs.cInt, pkType)
+		if err != nil {
+			return nil, false, false
+		}
+		return encodeInt(pkType, n), false, true
 	case reConstNull:
 		return nil, true, false
 	case reConstInt:

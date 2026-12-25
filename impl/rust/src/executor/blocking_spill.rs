@@ -1976,8 +1976,8 @@ impl SpillHashTable {
                     unreachable!()
                 };
                 meter.checkpoint()?;
-                let work = stored_key.len().min(key.len()).max(1);
-                meter.charge(COSTS.hash_probe * i64::try_from(work).unwrap_or(i64::MAX));
+                let bytes = stored_key.len().min(key.len());
+                meter.charge(COSTS.hash_probe * hash_join_work(bytes as i64));
                 if *stored_key == key {
                     let Value::Composite(row) = entry.pop().unwrap() else {
                         unreachable!()

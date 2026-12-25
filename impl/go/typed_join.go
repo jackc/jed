@@ -198,7 +198,7 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 		default:
 			part = encodeInt(types[j].ScalarTy(), c.integer(i))
 		}
-		m.Charge(unit * int64(max(1, len(part))))
+		m.Charge(unit * hashJoinWork(int64(len(part))))
 		// Reserve the frame and payload together for a new build key.
 		dst = slices.Grow(dst, 4+len(part))
 		dst = binary.BigEndian.AppendUint32(dst, uint32(len(part)))
@@ -424,7 +424,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 // collision has a shorter stored key. Settle at most one batch at a time.
 // A boundary step still checks cancellation and cost before comparing.
 func probeTypedBucket(entries []hashJoinEntry, key []byte, hits []int, m *costMeter) ([]int, error) {
-	unit := costs.HashProbe * int64(max(1, len(key)))
+	unit := costs.HashProbe * hashJoinWork(int64(len(key)))
 	for len(entries) > 0 {
 		n := m.stepsBeforeCheckpoint(min(len(entries), typedBatchRows), unit)
 		if n == 0 {
@@ -440,7 +440,7 @@ func probeTypedBucket(entries []hashJoinEntry, key []byte, hits []int, m *costMe
 		}
 		var work int64
 		for _, entry := range entries[:n] {
-			work += int64(max(1, min(len(entry.key), len(key))))
+			work += hashJoinWork(int64(min(len(entry.key), len(key))))
 			if bytes.Equal(entry.key, key) {
 				hits = append(hits, entry.pos)
 			}

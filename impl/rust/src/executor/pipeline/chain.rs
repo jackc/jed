@@ -226,7 +226,11 @@ impl Project {
                 ),
             };
             if exact {
-                decimal[c] = Some(fixed.bind(expr, types, &mut bindings)?);
+                decimal[c] = Some(if leaf && direct.is_some() && !plan.group_keys.is_empty() {
+                    fixed.bind_group(expr, types, &mut bindings)?
+                } else {
+                    fixed.bind(expr, types, &mut bindings)?
+                });
                 exprs.push(None);
             } else if let RExpr::Column(i) = expr
                 && let Some(slot) = text[*i]

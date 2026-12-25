@@ -14,6 +14,9 @@ test("forced hash collisions recheck full keys", () => {
     [intValue(2n), intValue(20n)],
     [intValue(2n), intValue(21n)],
   ];
-  const table = new HashJoinTable(plan, 1, 0, rows, new Meter(), () => 0n);
-  assert.deepEqual(table.probe(plan, [intValue(2n)], new Meter()), [1, 2]);
+  const meter = new Meter();
+  const table = new HashJoinTable(plan, 1, 0, rows, meter, () => 0n);
+  assert.deepEqual(table.probe(plan, [intValue(2n)], meter), [1, 2]);
+  // Three builds, one probe and three framed comparisons including the miss.
+  assert.equal(meter.accrued, 3n * 6n + 1n + 3n * 2n);
 });

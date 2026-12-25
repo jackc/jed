@@ -52,7 +52,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     format v61, which is always a plain region today: the offset measure and the in-place region
     reads are 64-bit in every core, and an 8-byte offset width would need allowing for a 16-byte
     column ([decimal.md §6a](spec/design/decimal.md), [leaf-structural.md](spec/design/leaf-structural.md)).
-  - [ ] _follow-on:_ widen the columnar aggregate lane — non-integer and multi-column keys, `GROUP BY`
+  - [x] Batch pairs of nullable integer keys and checked arithmetic operands with
+    exact totals ([grouped execution](spec/design/go-typed-execution.md)).
+  - [ ] _follow-on:_ widen the columnar aggregate lane — general mixed and larger keys, `GROUP BY`
     on the primary key, top-N by an expression, and regex/array/range/JSON filters in the
     safe-to-discard allowlist ([memory.md §5.4](spec/design/memory.md), [cost.md §6.1](spec/design/cost.md)).
     The row-path shapes it leaves behind are several times slower, mostly from the bounded-spill
@@ -172,6 +174,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   against [cost profiles](spec/design/benchmarks.md#cost-calibration). Include logical
   writes, value traversal, ordering, keyed state, materialization and bulk index
   counts. Check scan, lookup and ordered-limit crossover points with limits enabled.
+- [x] Share wide integer inputs between [selection and reduction](spec/design/packed-leaf.md),
+  reuse table leaf locations for [secondary gathers](spec/design/indexes.md) and
+  avoid redundant [prepared statement classification](spec/design/api.md).
+- [x] Derive [integer range endpoints and join keys](spec/design/planner.md#38-integer-expressions-in-access-predicates)
+  and measure [hash work](spec/design/cost.md) in four-byte blocks for both planning and execution.
 - [x] Estimate [group cardinality and payload work](spec/design/estimator.md#111-payload-and-array-estimates)
   from primary keys, grouping sets, analyzed widths, distinct counts and array terms.
 - [ ] Eliminate redundant `COUNT(DISTINCT column)` when uniqueness holds at

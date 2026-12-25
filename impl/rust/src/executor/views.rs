@@ -1486,7 +1486,12 @@ impl Engine {
     /// [`stmt_is_write`] plus the view check: a read-shaped statement that reads a view whose body
     /// (transitively) calls a sequence-mutating function is a write (sequences.md §4).
     pub(crate) fn stmt_is_write_with_views(&self, stmt: &Statement) -> bool {
-        if stmt_is_write(stmt) {
+        self.query_is_write(stmt, None)
+    }
+
+    // Cache only syntax. A view can change on refresh or be shadowed.
+    pub(crate) fn query_is_write(&self, stmt: &Statement, cache: Option<&PreparedCache>) -> bool {
+        if !cache.is_some_and(|c| c.ast_read) && stmt_is_write(stmt) {
             return true;
         }
         if self.read_snap().views.is_empty() && self.temp_read_snap().views.is_empty() {

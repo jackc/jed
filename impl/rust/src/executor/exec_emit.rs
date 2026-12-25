@@ -577,33 +577,47 @@ impl Engine {
                 let rel = &plan.rels[0];
                 let mut count = 0i64;
                 let accumulate = COSTS.aggregate_accumulate * plan.agg_specs.len() as i64;
-                let mut sum = Acc::SumInt {
-                    sum: 0,
-                    seen: false,
-                };
+                let decimal = plan.agg_specs.iter().any(|a| a.plan == AggPlan::SumDecimal);
+                let mut total = pipeline::IntegerSum::default();
+                let mut extra = 0;
+                let mut sum: Option<i64> = None;
                 if let Some((bound, prefix)) = build_index_bound(ib, params, outer, &[]) {
                     let snap = self.relation_snap(rel.db.as_deref(), &rel.table_name);
                     let store = snap.index_store(&ib.name_key);
                     let table = snap.store(&rel.table_name);
                     let fetch = table.height() as i64 * COSTS.page_read + COSTS.index_fetch;
+                    let pk_width = table.shape().key_len;
+                    let mut slots = table.index_slots();
                     let mut key = Vec::new();
                     let nodes = store.overlap_node_count(&bound);
                     store.store_scan(bound, false).fold_prefix(
                         u16::MAX as usize, // A full leaf, including on 32-bit hosts.
                         &mut |leaf, range| {
                             if let Some(col) = ib.sum_column {
+                                let ty = table.col_types()[col].scalar();
                                 for (j, i) in range.enumerate() {
                                     if j % 32 == 0 {
                                         meter.checkpoint()?;
                                     }
-                                    let pk = index_entry_row_key(
-                                        leaf.key_into(i, &mut key),
-                                        prefix,
-                                        &ib.suffix,
-                                    );
-                                    sum.fold(table.index_value(pk, col)?, meter)?;
+                                    let entry = leaf.key_into(i, &mut key);
+                                    let pk = ib.gather_key(entry, prefix, pk_width);
+                                    let (node, slot) = slots.locate(pk)?;
+                                    let mut charge = fetch + COSTS.storage_row_read + accumulate;
+                                    if let Some(x) = node.integer_at(slot, col, ty) {
+                                        if decimal {
+                                            let work = total.add(x)?;
+                                            extra += work;
+                                            charge += work;
+                                        } else {
+                                            sum = Some(
+                                                sum.unwrap_or(0)
+                                                    .checked_add(x)
+                                                    .ok_or_else(|| overflow(ScalarType::Int64))?,
+                                            );
+                                        }
+                                    }
                                     count += 1;
-                                    meter.charge(fetch + COSTS.storage_row_read + accumulate);
+                                    meter.charge(charge);
                                 }
                             } else {
                                 meter.checkpoint()?;
@@ -626,18 +640,25 @@ impl Engine {
                     } else {
                         count
                     };
-                    profile.record(
-                        select_actual_rel_node(rel),
-                        meter.accrued - billed * accumulate,
-                    );
-                    profile
-                        .record_parent("Filter".to_string(), meter.accrued - billed * accumulate);
+                    let scan = meter
+                        .accrued
+                        .saturating_sub(billed * accumulate + extra)
+                        .max(0);
+                    profile.record(select_actual_rel_node(rel), scan);
+                    profile.record_parent("Filter".to_string(), scan);
                 }
-                let row = if ib.count_only {
-                    vec![Value::Int(count); plan.agg_specs.len()]
-                } else {
-                    vec![sum.finalize(Some(meter))?]
-                };
+                let mut row = vec![Value::Int(count); plan.agg_specs.len()];
+                if let Some(i) = plan
+                    .agg_specs
+                    .iter()
+                    .position(|a| a.plan != AggPlan::CountStar)
+                {
+                    row[i] = if decimal {
+                        total.finish()?
+                    } else {
+                        sum.map_or(Value::Null, Value::Int)
+                    };
+                }
                 meter.admit_row(&row)?;
                 self.order_aggregate_rows(plan, vec![row], &env, meter)
             });
