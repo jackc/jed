@@ -1621,6 +1621,26 @@ setup_sql = [
   "INSERT INTO js_dim SELECT g, g % 100 FROM generate_series(1, 100) AS g"
 ]
 
+# Each primary key probe preserves all input rows. Building the sparse
+# hash table first avoids seven probes for each of the 90 rejected rows.
+[[bench]]
+name = "join_selective_continuation_9"
+description = "A sparse hash join competes with a chain of cheap primary key probes"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM jc_sparse a JOIN jc_sparse b ON b.id=a.id JOIN jc_sparse c ON c.id=b.id JOIN jc_sparse d ON d.id=c.id JOIN jc_sparse e ON e.id=d.id JOIN jc_sparse f ON f.id=e.id JOIN jc_sparse h ON h.id=f.id JOIN jc_sparse i ON i.id=h.id JOIN jc_sparse s ON s.k=a.id"
+warmup = 5
+iterations = 300
+seed = 6834
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS jc_sparse",
+  "CREATE TABLE jc_sparse (id bigint PRIMARY KEY, k bigint)",
+  "INSERT INTO jc_sparse SELECT x, CASE WHEN x%10=0 THEN x ELSE NULL END FROM generate_series(1,100) x",
+  "ANALYZE jc_sparse"
+]
+
 # In every five driver keys two have an inner match and one passes its filter.
 # Joining the sparse side first saves 80 of the 100 lookups into b.
 [[bench]]

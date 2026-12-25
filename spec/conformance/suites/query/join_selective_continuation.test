@@ -1,0 +1,141 @@
+# Estimated and metered join work is Jed-specific (estimator.md §10.3).
+# requires: maintenance.analyze, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.qualified_column, query.table_alias, query.set_returning, query.join_inner, query.index_nested_loop, query.hash_join, query.where_eq, query.explain, query.explain_analyze, expr.arithmetic, expr.case, null.three_valued, types.i64, resource.cost_metering, resource.cost_limit
+
+statement ok
+CREATE TABLE jc_sparse (id bigint PRIMARY KEY, k bigint)
+
+statement ok
+INSERT INTO jc_sparse SELECT x, CASE WHEN x%10=0 THEN x ELSE NULL END FROM generate_series(1,100) x
+
+statement ok
+ANALYZE jc_sparse
+
+# All scans tie. Seven unfiltered point joins are individually cheaper
+# than the sparse hash join. Moving it first avoids 630 probes and fits
+# the budget. Without the alternate continuation this costs 3,213 units.
+# max_cost: 2000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM jc_sparse a
+JOIN jc_sparse b ON b.id=a.id
+JOIN jc_sparse c ON c.id=b.id
+JOIN jc_sparse d ON d.id=c.id
+JOIN jc_sparse e ON e.id=d.id
+JOIN jc_sparse f ON f.id=e.id
+JOIN jc_sparse h ON h.id=f.id
+JOIN jc_sparse i ON i.id=h.id
+JOIN jc_sparse s ON s.k=a.id
+----
+0
+Analyze
+cost=1323 rows=1
+1
+1863
+1323
+1
+Aggregate
+groups=0 aggs=1
+1
+1863
+1323
+2
+Nested Loop
+inner; on:conjuncts=1
+10
+1852
+1312
+3
+Nested Loop
+inner; on:conjuncts=1
+10
+1822
+1282
+4
+Nested Loop
+inner; on:conjuncts=1
+10
+1792
+1252
+5
+Nested Loop
+inner; on:conjuncts=1
+10
+1762
+1222
+6
+Nested Loop
+inner; on:conjuncts=1
+10
+1732
+1192
+7
+Nested Loop
+inner; on:conjuncts=1
+10
+1702
+1162
+8
+Nested Loop
+inner; on:conjuncts=1
+10
+1672
+1132
+9
+Hash Join
+inner; keys=1; on:conjuncts=1
+10
+1642
+1102
+10
+Scan jc_sparse
+Full scan; touched=1
+100
+101
+101
+10
+Scan jc_sparse
+Full scan; touched=1
+100
+101
+101
+9
+Scan jc_sparse
+Index-nested-loop PK bound: id = join; touched=1
+10
+20
+20
+8
+Scan jc_sparse
+Index-nested-loop PK bound: id = join; touched=1
+10
+20
+20
+7
+Scan jc_sparse
+Index-nested-loop PK bound: id = join; touched=1
+10
+20
+20
+6
+Scan jc_sparse
+Index-nested-loop PK bound: id = join; touched=1
+10
+20
+20
+5
+Scan jc_sparse
+Index-nested-loop PK bound: id = join; touched=1
+10
+20
+20
+4
+Scan jc_sparse
+Index-nested-loop PK bound: id = join; touched=1
+10
+20
+20
+3
+Scan jc_sparse
+Index-nested-loop PK bound: id = join; touched=1
+10
+20
+20

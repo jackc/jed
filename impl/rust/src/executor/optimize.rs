@@ -789,24 +789,36 @@ impl Engine {
         }
         // Try the selective start first. Without LIMIT, remaining steps
         // and the final SELECT pipeline only add cost (§10.3).
-        let competing = starts.len() > 1;
         let mut winner: Option<(i64, JoinSearchState)> = None;
-        for mut state in starts.into_iter().rev() {
+        let mut alternate = None;
+        'walk: loop {
+            // Retain the first selective alternative from each original walk.
+            // After comparing the starts, finish only the winner's alternative.
+            let original = !starts.is_empty();
+            let Some(mut state) = starts.pop().or_else(|| alternate.take()) else {
+                break;
+            };
+            let mut branch = None;
             while state.order.len() < prefix_len + island.len() {
                 if plan.limit.is_none()
                     && winner
                         .as_ref()
                         .is_some_and(|(cost, _)| state.estimate.cost() > *cost)
                 {
-                    return winner.map(|(_, state)| state);
+                    continue 'walk;
                 }
                 // Expansions already come in canonical structural order.
-                state = self
-                    .expand_nway_state(plan, scope, memo, &state, island)
-                    .into_iter()
-                    .min_by_key(|candidate| candidate.estimate.cost())?;
+                let mut next = self.expand_nway_state(plan, scope, memo, &state, island);
+                let (index, best) = next
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, candidate)| candidate.estimate.cost())?;
+                if original && branch.is_none() {
+                    branch = selective_nway_extension(plan, &state, best, &next);
+                }
+                state = next.swap_remove(index);
             }
-            if !competing {
+            if starts.is_empty() && winner.is_none() && branch.is_none() {
                 return Some(state);
             }
             let cost = self.nway_completion_cost(plan, scope, memo, &state);
@@ -814,6 +826,7 @@ impl Engine {
                 cost < *prior || cost == *prior && compare_nway_state(&state, best).is_lt()
             }) {
                 winner = Some((cost, state));
+                alternate = branch;
             }
         }
         winner.map(|(_, state)| state)
@@ -1199,6 +1212,33 @@ impl Engine {
                 self,
             ) == Some(false)
     }
+}
+
+fn selective_nway_extension(
+    plan: &SelectPlan,
+    parent: &JoinSearchState,
+    best: &JoinSearchState,
+    next: &[JoinSearchState],
+) -> Option<JoinSearchState> {
+    let position = parent.order.len();
+    let rows = parent.estimate.rows;
+    if best.estimate.rows < rows
+        || plan.pushed_filter(best.order[position]).is_some()
+        || !next.iter().any(|candidate| candidate.estimate.rows < rows)
+    {
+        return None;
+    }
+    // Source ordinal is the first tie breaker among extensions of a prefix.
+    // A cheaper access to the same source can disqualify a low-row access.
+    next.chunk_by(|a, b| a.order[position] == b.order[position])
+        .filter_map(|group| {
+            group
+                .iter()
+                .min_by_key(|candidate| candidate.estimate.cost())
+        })
+        .filter(|candidate| candidate.estimate.rows < rows)
+        .min_by_key(|candidate| (candidate.estimate.rows, candidate.estimate.cost()))
+        .cloned()
 }
 
 fn compare_nway_cost(a: &JoinSearchState, b: &JoinSearchState) -> std::cmp::Ordering {

@@ -37,10 +37,11 @@ Use the same post-warmup bindings across cores. For DML without native
 plans, use `EXPLAIN (ANALYZE, VERBOSE)` and omit its wrapper. Record ALTER as a cursor total only. Distinguish
 these sources in the report.
 
-Run `mise run bench:cost --filter join_selective_start_9,join_pair_crossover,where_pushdown_join`
+Run `mise run bench:cost --filter join_selective_start_9,join_selective_continuation_9,join_pair_crossover,where_pushdown_join`
 to check [join search](estimator.md#103-larger-islands) and charging.
-The nine-way query pits a cheap one-row scan against a filtered driver with a
-primary-key path to the fact table. Check both first use and repeated execution
+The first nine-way query pits a cheap one-row scan against a filtered driver with a
+primary-key path to the fact table. The second holds the driver fixed and measures
+moving a sparse join ahead of seven probes. Check both first use and repeated execution
 when evaluating changes to search effort. The eight-row self-join tests the
 hash crossover with exact input sizes. The pushdown case also exercises
 underestimated inputs. Keep the original SQL and compare with and without ANALYZE.
@@ -4622,7 +4623,9 @@ the same range parameters, table size and rollback boundary.
 `mise run bench:plans` compares ordinary preparation, exact replay and an
 edited [plan request](plan-replay.md) sequentially across the three cores.
 The default cases hold SQL and setup fixed while varying a two-way join
-method and the driver of a nine-way join. The optional `join_sparse_probes`
+method and the driver of a nine-way join. The optional
+`join_selective_continuation_9` case keeps the driver and delays the
+sparse hash join until the end of the chain. The optional `join_sparse_probes`
 case compares probing a filtered secondary index first with probing a dense
 primary key first, on the same 100 outer keys. The optional `issues_release`
 case uses the indexed medium issue tracker and fixes all ten accesses.

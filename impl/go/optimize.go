@@ -1109,6 +1109,40 @@ func (db *engine) greedyJoinStarts(plan *selectPlan, rels []scopeRel, island []i
 	return starts
 }
 
+// Expansions for the same source are contiguous. Compare row counts only
+// across each source's cheapest access, never between competing algorithms
+// for the same join (estimator.md §10.3).
+func greedyJoinStep(plan *selectPlan, next []joinSearchState, rows int64, allowAlternative bool) (*joinSearchState, *joinSearchState) {
+	var best, smaller *joinSearchState
+	position := len(next[0].order) - 1
+	for len(next) > 0 {
+		source := &next[0]
+		next = next[1:]
+		for len(next) > 0 && next[0].order[position] == source.order[position] {
+			if cheaperJoinState(&next[0], source) {
+				source = &next[0]
+			}
+			next = next[1:]
+		}
+		if best == nil || cheaperJoinState(source, best) {
+			best = source
+		}
+		if allowAlternative && source.estimate.rows < rows && (smaller == nil ||
+			source.estimate.rows < smaller.estimate.rows ||
+			source.estimate.rows == smaller.estimate.rows && cheaperJoinState(source, smaller)) {
+			smaller = source
+		}
+	}
+	if smaller != nil && best.estimate.rows >= rows {
+		if pushed, _ := plan.pushedFilter(best.order[position]); pushed == nil {
+			// Keep only this prefix alive, not the entire expansion slice.
+			branch := *smaller
+			return best, &branch
+		}
+	}
+	return best, nil
+}
+
 func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *joinSearchState, island []int, replay *planReplay) (joinSearchState, bool) {
 	deps := joinDependencies(plan)
 	// Ordinary access depends on the relation and query, never the prefix.
@@ -1133,7 +1167,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 	var winner joinSearchState
 	var winnerCost int64
 	haveWinner := false
-	consider := func(state joinSearchState, competing bool) {
+	consider := func(state joinSearchState, competing bool) bool {
 		cost := state.estimate.cost()
 		if competing && len(state.order) == len(plan.rels) {
 			db.installJoinSearchState(plan, state)
@@ -1142,7 +1176,9 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 		}
 		if !haveWinner || cost < winnerCost || cost == winnerCost && compareJoinSearchState(state, winner) < 0 {
 			winner, winnerCost, haveWinner = state, cost, true
+			return true
 		}
+		return false
 	}
 	if len(island) <= joinDPLimit {
 		memo := newJoinAccessMemo(plan, rels)
@@ -1192,26 +1228,37 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 		} else {
 			starts = db.greedyJoinStarts(plan, rels, drivers, scans)
 		}
-		// Try the selective start first. Without LIMIT, a losing
-		// prefix can never make up the difference (§10.3).
-		for i := len(starts) - 1; i >= 0; i-- {
-			state := starts[i]
+		var alternate *joinSearchState
+		walk := func(state joinSearchState, initial bool) bool {
+			var branch *joinSearchState
 			for len(state.order) < target {
+				// Prune only this walk. The winner may have another continuation.
 				if haveWinner && plan.limit == nil && state.estimate.cost() > winnerCost {
-					return winner, true
+					return true
 				}
 				next := db.expandJoinSearchState(plan, rels, state, island, deps, scans, replay, nil)
 				if len(next) == 0 {
-					return joinSearchState{}, false
+					return false
 				}
-				state = next[0]
-				for i := 1; i < len(next); i++ {
-					if cheaperJoinState(&next[i], &state) {
-						state = next[i]
-					}
+				best, smaller := greedyJoinStep(plan, next, state.estimate.rows, initial && branch == nil)
+				state = *best
+				if smaller != nil {
+					branch = smaller
 				}
 			}
-			consider(state, len(starts) > 1)
+			if consider(state, len(starts) > 1 || branch != nil || !initial) {
+				alternate = branch
+			}
+			return true
+		}
+		// Try the selective driver first, then revisit only the winner.
+		for i := len(starts) - 1; i >= 0; i-- {
+			if !walk(starts[i], true) {
+				return joinSearchState{}, false
+			}
+		}
+		if alternate != nil && !walk(*alternate, false) {
+			return joinSearchState{}, false
 		}
 	}
 	return winner, haveWinner

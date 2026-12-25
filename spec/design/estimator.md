@@ -8,8 +8,8 @@
 > **Status: implemented in all three native cores.** The landed contract includes exact row counts,
 > relation-scoped prepared-plan validity, complete candidate inventory, base and whole-plan
 > estimates, EXPLAIN columns, complete single-relation pipeline selection, hard-fenced N-way join
-> search with Pareto-frontier DP through eight movable relations and deterministic cheapest-next
-> construction above the cap, the retained transactional `ANALYZE` facts specified in
+> search with Pareto-frontier DP through eight movable relations and bounded greedy
+> search above the cap (§10.3), the retained transactional `ANALYZE` facts specified in
 > [statistics.md](statistics.md), and costed UPDATE/DELETE target selection (§9.3).
 
 ### Work calibration
@@ -1232,8 +1232,25 @@ selection rules to an initial island.
    walk as soon as its prefix cost is strictly greater than the completed
    score. Equality must still reach the structural tie breaker. With LIMIT
    finish both walks, since the final step can receive a discount.
+4. On the winning walk, try **one alternate continuation**. Take the first
+   step where the cheapest extension has no pushed scan filter, estimates
+   at least as many physical rows as its parent, and a different source
+   offers a reduction. For this test use only each source's cheapest
+   extension (same tie order as step 3). Among those strictly reducing the
+   parent's physical rows choose the smallest output, then cost, then §9.
+   Finish greedily from that extension and compare against the original
+   winner as in step 3, including the same early stop. Never branch again.
+   A constrained replay position offers only one source. A fixed prefix
+   is eligible for this comparison inside its following large island.
 
-This bounds the number of greedy walks independently of join count. The DP limit
+An inexpensive series of unfiltered point probes can keep deferring a
+sparse join that would remove most of their work. Compare whole continuations
+because the original path may unlock cheaper joins too. Leave a cheap
+filtered step in place even when its row estimate shows no reduction.
+Population rounding and unknown correlations can hide substantial filtering
+there, as with milestones in [the release query](multicolumn-statistics-investigation.md).
+
+This bounds the search to two initial walks and one extra suffix. The DP limit
 stays eight. A larger subset search can cost more to prepare than many executions
 would save. The search never uses elapsed time, machine features or session history.
 

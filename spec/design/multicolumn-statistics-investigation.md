@@ -55,9 +55,20 @@ original estimates chose teams and increased metered work by 31%.
 Starting with milestones, issues, assignments, issue labels and labels
 reduced metered work from 14,210 to 11,766 units. The fully specified
 [replay fixture](../../bench/corpus/plan-requests.toml) spent 11,741 units
-and ran 18–19% faster on Go and Rust. Test whether bounded search can expose
-useful prefixes and whether the estimator can rank them before committing
-to a statistics format.
+and ran 18–19% faster on Go and Rust. The first two inputs alone cost
+3,544 estimated units, already above the 3,258 estimate for the entire
+labels-first plan. Additional search cannot make that prefix win at those
+prices.
+
+The [bounded continuation](estimator.md#103-larger-islands) addresses a
+different failure, a sparse input deferred behind unfiltered lookups.
+Preserving cheap filtered steps matters here. Moving assignments ahead
+of the filtered milestone lookup reduced the estimate to 3,204 but
+increased actual cost to 14,793. A separate experimental probe from
+issue labels directly to assignments through their shared issue ID helped
+the original query but increased work in 125 of 150 Go variants across
+50 organizations and three label names. The planner retains the original
+join predicates and probe inventory.
 
 If persisted groups prove useful, start with explicitly selected, size-capped
 small dimensions. Require aligned facts from one snapshot, full dictionary

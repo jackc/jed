@@ -64,7 +64,7 @@ def main
   expect_equal(data, "join_dp_limit", 8)
   expect_equal(data, "repeated_probe_threshold", 4096)
   expect_equal(data, "join_extension_policy", "connected_if_available")
-  expect_equal(data, "large_join_strategy", "greedy_cheapest_and_selective")
+  expect_equal(data, "large_join_strategy", "greedy_starts_and_selective_continuation")
   expect_equal(data, "default_distinct_values", 200)
   expect_equal(data, "default_stored_elements", 3)
   expect_equal(data, "wide_column_bytes", 128)

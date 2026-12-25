@@ -1123,6 +1123,42 @@ function greedyJoinStarts(
   return second === null ? [first] : [first, second];
 }
 
+// §10.3. A cheap unfiltered join can defer a sparse input to the end.
+// The inventory groups each source's accesses in structural tie order.
+function selectiveJoinContinuation(
+  plan: SelectPlan,
+  parent: JoinSearchState,
+  cheapest: JoinSearchState,
+  next: JoinSearchState[],
+): JoinSearchState | null {
+  const position = parent.order.length;
+  const rows = parent.estimate.rows;
+  if (
+    cheapest.estimate.rows < rows ||
+    next[0]!.order[position] === next[next.length - 1]!.order[position] ||
+    pushedFilter(plan, cheapest.order[position]!).glob !== null
+  )
+    return null;
+
+  let selected: JoinSearchState | null = null;
+  for (let i = 0; i < next.length; ) {
+    let best = next[i++]!;
+    while (i < next.length && next[i]!.order[position] === best.order[position]) {
+      const candidate = next[i++]!;
+      if (candidate.estimate.cost < best.estimate.cost) best = candidate;
+    }
+    const output = best.estimate.rows;
+    if (output >= rows) continue;
+    if (
+      selected === null ||
+      output < selected.estimate.rows ||
+      (output === selected.estimate.rows && cheaperJoinState(best, selected))
+    )
+      selected = best;
+  }
+  return selected;
+}
+
 function searchJoinIsland(
   plan: SelectPlan,
   rels: ScopeRel[],
@@ -1224,21 +1260,29 @@ function searchJoinIsland(
     const targetLength = (prefix?.order.length ?? 0) + island.length;
     let winner: JoinSearchState | null = null;
     let winnerCost = 0n;
-    // Try the selective start first. Without LIMIT the prefix cost
-    // is a lower bound on the completed score (§10.3).
-    for (let state of starts.reverse()) {
+    let continuation: JoinSearchState | null = null;
+    // Try the selective start first. Only the winning walk gets another
+    // continuation, after all initial starts have competed.
+    for (let remaining = starts.length; remaining >= 0; remaining--) {
+      let state: JoinSearchState | null = remaining === 0 ? continuation : starts[remaining - 1]!;
+      if (state === null) break;
+      let alternate: JoinSearchState | null = null;
       while (state.order.length < targetLength) {
-        if (winner !== null && plan.limit === null && state.estimate.cost > winnerCost)
-          return winner;
+        // Without LIMIT the prefix cost is a lower bound on the completed score.
+        if (winner !== null && plan.limit === null && state.estimate.cost > winnerCost) break;
         // The inventory is already in structural order. Keep the first minimum.
         const next = expandJoinSearchState(plan, rels, state, island, deps, scans, snap, eng);
         if (next.length === 0) return null;
-        state = next[0]!;
+        let cheapest = next[0]!;
         for (const candidate of next) {
-          if (candidate.estimate.cost < state.estimate.cost) state = candidate;
+          if (candidate.estimate.cost < cheapest.estimate.cost) cheapest = candidate;
         }
+        if (remaining > 0 && alternate === null)
+          alternate = selectiveJoinContinuation(plan, state, cheapest, next);
+        state = cheapest;
       }
-      if (starts.length === 1) return state;
+      if (state.order.length < targetLength) continue;
+      if (winner === null && starts.length === 1 && alternate === null) return state;
       const cost = completionCost(state);
       if (
         winner === null ||
@@ -1247,6 +1291,7 @@ function searchJoinIsland(
       ) {
         winner = state;
         winnerCost = cost;
+        continuation = alternate;
       }
     }
     return winner;

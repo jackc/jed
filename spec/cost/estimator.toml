@@ -24,11 +24,11 @@ row_rounding = "ceiling"
 parameter_strategy = "custom_per_execution"
 
 # Both N-way searches prefer connected extensions (estimator.md §10.2).
-# Larger islands choose the cheapest retained extension at each step.
+# Larger islands compare greedy starts and one selective continuation (§10.3).
 join_dp_limit = 8
 repeated_probe_threshold = 4096
 join_extension_policy = "connected_if_available"
-large_join_strategy = "greedy_cheapest_and_selective"
+large_join_strategy = "greedy_starts_and_selective_continuation"
 
 # Row-count-only fallbacks retained when P9 has no applicable column statistics.
 default_distinct_values = 200

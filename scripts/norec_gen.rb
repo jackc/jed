@@ -552,10 +552,10 @@ COST_PLAN_P7_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_mul
                       query.join_inner query.qualified_column query.comparison_order query.order_by
                       query.order_by_keys query.limit query.index_nested_loop query.hash_join
                       query.order_by_join_scan expr.arithmetic types.i32].freeze
-COST_PLAN_P8_REQ = %w[query.cte ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+COST_PLAN_P8_REQ = %w[maintenance.analyze query.cte ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                       query.join_inner query.join_left query.cross_join query.qualified_column
                       query.comparison_order query.order_by query.order_by_keys query.limit
-                      query.index_nested_loop query.hash_join query.order_by_join_scan
+                      query.index_nested_loop query.hash_join query.order_by_join_scan query.is_null
                       expr.arithmetic types.i32 null.three_valued].freeze
 COST_PLAN_DML_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index ddl.gin_index
                        ddl.gist_index dml.insert dml.insert_multi_row dml.update dml.delete
@@ -1894,6 +1894,18 @@ def gen_cost_plan_p8(seed)
   out << "# independently searched islands around a LEFT fence, including NULL extension"
   q(out, "IIIII", optimized, barrier_rows)
   q(out, "IIIII", reference, barrier_rows)
+
+  # Every non-NULL key reaches exactly one complete chain, including
+  # repeated keys. A single scan supplies an independent ordered reference.
+  stmt(out, "CREATE TABLE sparse (id i32 PRIMARY KEY, k i32)")
+  keys = (1..64).map { |id| [id, rng.rand(1..8) == 1 ? rng.rand(1..8) : nil] }
+  stmt(out, "INSERT INTO sparse VALUES " + keys.map { |id, k| "(#{id},#{k || 'NULL'})" }.join(","))
+  stmt(out, "ANALYZE sparse")
+  expected = keys.select(&:last).flatten.map(&:to_s)
+  chain = (1..7).map { |i| "JOIN sparse t#{i} ON t#{i}.id=t#{i - 1}.id" }.join(" ")
+  out << "# Selective continuation in a large join versus a single nullable column"
+  q(out, "II", "SELECT s.id,t7.id FROM sparse t0 #{chain} JOIN sparse s ON s.k=t0.id ORDER BY s.id", expected)
+  q(out, "II", "SELECT id,k FROM sparse WHERE k IS NOT NULL ORDER BY id", expected)
 
   out.join("\n") + "\n"
 end
