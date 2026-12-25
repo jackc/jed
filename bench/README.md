@@ -103,10 +103,12 @@ verification bindings. The raw results, limits and profiles are saved under
 ```sh
 mise run bench:plans --smoke
 mise run bench:plans --filter where_pushdown_join --request '["v1","2 scan full","1 nested full"]'
-mise run bench:plans --filter where_pushdown_join,join_selective_start_9,issues_release --time-ms 100
+mise run bench:plans --filter where_pushdown_join,join_selective_start_9,join_sparse_probes,issues_release --time-ms 100
 ```
 
 The two default cases build small scratch databases. The optional
+`join_sparse_probes` case moves a dense primary key join ahead of a sparse,
+filtered secondary lookup on analyzed scratch tables. The optional
 `issues_release` case uses the existing indexed medium issue tracker.
 The runner first captures the optimizer's choices, then replays them
 and compares a separately edited [plan request](../spec/design/plan-replay.md).

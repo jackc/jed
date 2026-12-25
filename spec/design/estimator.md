@@ -790,8 +790,9 @@ The following attribution rules close the remaining current-plan shapes:
   rows `S` and logical rows `N`, the Scan adds `nodes(F) × S` `operator_eval`, its logical rows become
   the statistics-aware selectivity of `F` applied to `N`, and its delivered rows become
   `min(that, S)` — except an index-nested-loop inner, whose per-call `S` is bounded by the join key
-  rather than by `F`, so its delivered rows are `F`'s selectivity applied to `S`. The repetition by
-  outer rows then applies as for any INL inner. On a derived table, CTE reference, SRF, or catalog
+  rather than by `F`, so its delivered rows are `F`'s selectivity applied to `S`. For analyzed
+  equality probes §10.1 replaces that per-call rounding with one estimate over all calls.
+  On a derived table, CTE reference, SRF, or catalog
   relation with produced rows `P` and logical rows `N`, the node adds `nodes(F) × P` `operator_eval`
   and its logical and delivered rows become `F`'s selectivity applied to `N`, capped by `P`. A
   conjunct moved into a derived body is simply part of the body's own WHERE, estimated there (below a
@@ -1099,6 +1100,36 @@ between that prefix and the appended relation. Hash remains legal only when the 
 set passes the safe-conjunct gate of planner.md §3.5 (cost.md §3); every newly-ready tree remains an
 authoritative residual recheck in authored order.
 
+#### Population estimates for repeated equality probes
+
+Rounding a fraction up once per key can turn a sparse relationship into
+one match for every outer row. Estimate the whole series when a primary key
+or non-partial B-tree scan binds just its leading bare column to one bare
+sibling column, with no other bound terms or range. Both columns must have
+current NDV facts. Keep the ordinary per-call estimate for other accesses,
+including count-only scans, endpoints and contradictions.
+
+Let `C` be the prefix's physical rows, `O` and `I` the two base populations
+and `S` the inner logical rows after its pushed filter. Use the current
+non-NULL counts `Oo` and `Ii` and `D = max(1, outer_ndv, inner_ndv)`.
+Use exact products before ceiling division and saturate the quotient.
+Zero population gives zero matches.
+
+1. Eligible probes `P = ceil(C × Oo / O)`. Read `R = ceil(P × Ii / D)`
+   rows. Cap R at P for a complete unique key.
+2. Apply the same overlap heuristic as §7.3 to surviving keys. When
+   `D <= min(O, I)`, use `D' = min(D, max(C, S))`, otherwise use D.
+   Deliver `min(R, ceil(P × ceil(S × Ii / I) / D'))` rows from the scan.
+   These are also the physical and logical pairs before outer preservation.
+   Charge residual ON work on these pairs. Marginal statistics cannot
+   identify a particular hot key selected by a filter on a different column.
+3. For an ordered limit reducing calls to A, scale each of the full read
+   and delivered counts by `ceil(count × A / C)`. Preserve per-call access
+   pages and primary point probes for A calls. Charge storage rows and pushed
+   predicate work on the scaled reads. Secondary table fetches and their
+   table-height page reads also follow the scaled reads. Report the adjusted
+   leaf in EXPLAIN and use the same calculation in every search and replay path.
+
 For a repeated index nested loop, price a series of at least
 `repeated_probe_threshold` outer calls at a minimum of one `index_fetch`
 per call at the join node. A single-leaf inner can otherwise look like a
@@ -1167,6 +1198,19 @@ ascending, retained states in §9 structural order, not-yet-joined source ordina
 identities in canonical access order, and algorithms in canonical algorithm order. Implementations
 may use a map for lookup only; they sort before every decision. A completed state's final comparison
 uses the complete SELECT pipeline, including the final ordering/LIMIT rule, then §9.
+
+Within one search, sibling-dependent access inventory depends on the inner
+source, the predicate being bound and which sibling columns are available.
+It is independent of the order and cardinality of the prefix. A ready ON
+already has every required sibling. For WHERE, only siblings referenced by
+a top-level conjunct that also refers to the inner can contribute a bound.
+Keep every referenced sibling of such a conjunct, including inside OR or
+expressions. If coverage is uncertain, as for an expression index that can
+match without a bare inner column, use the entire prefix set. A cache
+may use this equivalence to reuse the inventory and the cost of **one**
+access through a particular bound. Keep the original predicate for
+implication and rechecks. Always reprice the series for the current prefix
+and preserve candidate order, ties and replay validation.
 
 ### 10.3 Larger islands
 

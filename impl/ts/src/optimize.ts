@@ -50,7 +50,7 @@ import {
   selectCostedScanCandidate,
   selectLegacyScanCandidate,
 } from "./executor.ts";
-import { emptyPlanEstimate, type PlanEstimate } from "./estimator.ts";
+import { emptyPlanEstimate, type EstimatedPlan, type PlanEstimate } from "./estimator.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
 import { BYTEA_HOST, layoutGistScalar, layoutInClass, sigName } from "./host_type.ts";
 import { hasEquality } from "./layout.ts";
@@ -158,7 +158,7 @@ function buildHashJoinPlanForOns(
   for (const onIndex of onIndices) {
     const on = plan.joins[onIndex]!.on;
     if (on === null) return null;
-    flattenHashJoinConjuncts(on, conjuncts);
+    flattenJoinConjuncts(on, conjuncts);
   }
   const innerRange = {
     start: rels[inner]!.offset,
@@ -208,7 +208,7 @@ function buildHashJoinPlanForOns(
 // (left) side, the target as the build (right) side — or null when there is none.
 export function mergeHashJoinPlan(on: RExpr, n: number, rels: ScopeRel[]): HashJoinPlan | null {
   const conjuncts: RExpr[] = [];
-  flattenHashJoinConjuncts(on, conjuncts);
+  flattenJoinConjuncts(on, conjuncts);
   const keys: { left: number; right: number; type: Type }[] = [];
   for (const expr of conjuncts) {
     if (!hashJoinSafeConjunct(expr)) return null;
@@ -242,10 +242,10 @@ export function mergeHashJoinPlan(on: RExpr, n: number, rels: ScopeRel[]): HashJ
   return keys.length > 0 ? { keys } : null;
 }
 
-function flattenHashJoinConjuncts(expr: RExpr, out: RExpr[]): void {
+function flattenJoinConjuncts(expr: RExpr, out: RExpr[]): void {
   if (expr.kind === "and") {
-    flattenHashJoinConjuncts(expr.lhs, out);
-    flattenHashJoinConjuncts(expr.rhs, out);
+    flattenJoinConjuncts(expr.lhs, out);
+    flattenJoinConjuncts(expr.rhs, out);
   } else {
     out.push(expr);
   }
@@ -791,6 +791,47 @@ function joinDependencies(plan: SelectPlan): number[][] {
   });
 }
 
+// One cache per inner in a single bounded search (§10.2). A ready ON has all
+// its siblings. WHERE depends on which relevant siblings are already present.
+type JoinAccessCache = {
+  whereMask: number;
+  where: Map<number, ScanCandidate[]>;
+  on: ScanCandidate[][];
+  estimates: Map<ScanBound | null, EstimatedPlan>;
+};
+
+function joinAccessCaches(plan: SelectPlan, rels: ScopeRel[]): JoinAccessCache[] | undefined {
+  if (plan.rels.length > JOIN_DP_LIMIT) return undefined;
+  const caches = rels.map<JoinAccessCache>((rel) => ({
+    // An expression index may match a key without a bare column of the inner.
+    whereMask: rel.table.indexes.some((i) => i.keys.some((k) => k.kind === "expr")) ? -1 : 0,
+    where: new Map(),
+    on: [],
+    estimates: new Map(),
+  }));
+  if (plan.filter === null) return caches;
+  const conjuncts: RExpr[] = [];
+  flattenJoinConjuncts(plan.filter, conjuncts);
+  const touched = new Array<boolean>(plan.rels.reduce((n, rel) => n + rel.colCount, 0));
+  for (const conjunct of conjuncts) {
+    // Keep OR and its operands intact, including nested expression references.
+    touched.fill(false);
+    collectTouched(conjunct, 0, touched);
+    let mask = 0;
+    for (const [ordinal, rel] of plan.rels.entries()) {
+      for (let i = rel.offset; i < rel.offset + rel.colCount; i++) {
+        if (!touched[i]) continue;
+        mask |= 1 << ordinal;
+        break;
+      }
+    }
+    for (const [ordinal, cache] of caches.entries()) {
+      if (mask & (1 << ordinal)) cache.whereMask |= mask;
+    }
+  }
+  return caches;
+}
+
 // An intact ON becomes ready when we append its sole missing dependency.
 function readyJoinOns(deps: number[][], present: boolean[]): number[][] {
   const ready = present.map((): number[] => []);
@@ -832,9 +873,19 @@ function installJoinSearchState(plan: SelectPlan, state: JoinSearchState): void 
   plan.phys.topK = null;
 }
 
-function refreshJoinSearchState(plan: SelectPlan, state: JoinSearchState, eng: Engine): void {
+function refreshJoinSearchState(
+  plan: SelectPlan,
+  state: JoinSearchState,
+  eng: Engine,
+  cache?: JoinAccessCache,
+): void {
   installJoinSearchState(plan, state);
-  state.estimate = eng.estimateJoinSearchPrefix(plan, state.order.length, state.estimate);
+  state.estimate = eng.estimateJoinSearchPrefix(
+    plan,
+    state.order.length,
+    state.estimate,
+    cache?.estimates,
+  );
 }
 
 function nwayDriverSatisfiesOrder(
@@ -873,11 +924,36 @@ function expandJoinSearchState(
   scans: ScanCandidate[][],
   snap: Snapshot,
   eng: Engine,
+  caches?: JoinAccessCache[],
 ): JoinSearchState[] {
   const n = plan.rels.length;
   const present = new Array<boolean>(n).fill(false);
   const siblingColumns = state.order.flatMap((ordinal) => relationColumnRange(plan, ordinal));
-  for (const ordinal of state.order) present[ordinal] = true;
+  let mask = 0;
+  for (const ordinal of state.order) {
+    present[ordinal] = true;
+    if (caches) mask |= 1 << ordinal;
+  }
+  function inventory(inner: number, onIndex: number | null): ScanCandidate[] {
+    const cache = caches?.[inner];
+    const key = mask & (cache?.whereMask ?? 0);
+    const hit = onIndex === null ? cache?.where.get(key) : cache?.on[onIndex];
+    if (hit !== undefined) return hit;
+    const candidates = inventoryINLCandidates(
+      plan,
+      onIndex,
+      onIndex === null ? plan.filter : null,
+      rels[inner]!,
+      siblingColumns,
+      snap,
+      eng,
+    );
+    if (cache) {
+      if (onIndex === null) cache.where.set(key, candidates);
+      else cache.on[onIndex] = candidates;
+    }
+    return candidates;
+  }
   const ready = readyJoinOns(deps, present);
   const extensions = [];
   let connected = false;
@@ -889,27 +965,11 @@ function expandJoinSearchState(
     const onIndices = ready[inner]!;
     const inl: { candidate: ScanCandidate; onIndex: number }[] = [];
     for (const onIndex of onIndices) {
-      for (const candidate of inventoryINLCandidates(
-        plan,
-        onIndex,
-        null,
-        rels[inner]!,
-        siblingColumns,
-        snap,
-        eng,
-      )) {
+      for (const candidate of inventory(inner, onIndex)) {
         inl.push({ candidate, onIndex });
       }
     }
-    for (const candidate of inventoryINLCandidates(
-      plan,
-      null,
-      plan.filter,
-      rels[inner]!,
-      siblingColumns,
-      snap,
-      eng,
-    )) {
+    for (const candidate of inventory(inner, null)) {
       inl.push({ candidate, onIndex: -1 });
     }
     const hashJoin = buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true);
@@ -939,7 +999,7 @@ function expandJoinSearchState(
         onIndex: choice.onIndex,
       });
       candidate.steps.push({ hashJoin: null, onIndices, probeOn: choice.onIndex });
-      refreshJoinSearchState(plan, candidate, eng);
+      refreshJoinSearchState(plan, candidate, eng, caches?.[inner]);
       out.push(candidate);
     }
     for (const access of scans[inner]!) {
@@ -956,7 +1016,7 @@ function expandJoinSearchState(
           onIndex: -1,
         });
         candidate.steps.push({ hashJoin, onIndices });
-        refreshJoinSearchState(plan, candidate, eng);
+        refreshJoinSearchState(plan, candidate, eng, caches?.[inner]);
         out.push(candidate);
       }
       if (requested && !matchesDecision(requested, inner, "nested", access.identity)) continue;
@@ -969,7 +1029,7 @@ function expandJoinSearchState(
         onIndex: -1,
       });
       candidate.steps.push({ hashJoin: null, onIndices });
-      refreshJoinSearchState(plan, candidate, eng);
+      refreshJoinSearchState(plan, candidate, eng, caches?.[inner]);
       out.push(candidate);
     }
   }
@@ -1003,6 +1063,7 @@ function initialJoinSearchState(
   access: ScanCandidate,
   snap: Snapshot,
   eng: Engine,
+  cache?: JoinAccessCache,
 ): JoinSearchState {
   const state: JoinSearchState = {
     order: [ordinal],
@@ -1011,7 +1072,7 @@ function initialJoinSearchState(
     estimate: { ...emptyPlanEstimate(), cost: 0n },
     satisfiesQueryOrder: false,
   };
-  refreshJoinSearchState(plan, state, eng);
+  refreshJoinSearchState(plan, state, eng, cache);
   state.satisfiesQueryOrder = nwayDriverSatisfiesOrder(plan, rels, ordinal, snap);
   return state;
 }
@@ -1096,6 +1157,7 @@ function searchJoinIsland(
   }
   let completed: JoinSearchState[];
   if (island.length <= JOIN_DP_LIMIT) {
+    const caches = joinAccessCaches(plan, rels);
     const frontiers: JoinSearchState[][] = Array.from(
       { length: (1 << island.length) * 2 },
       () => [],
@@ -1106,7 +1168,15 @@ function searchJoinIsland(
       for (const ordinal of island) {
         if (driver && ordinal !== driver.ordinal) continue;
         for (const access of scans[ordinal]!) {
-          const state = initialJoinSearchState(plan, rels, ordinal, access, snap, eng);
+          const state = initialJoinSearchState(
+            plan,
+            rels,
+            ordinal,
+            access,
+            snap,
+            eng,
+            caches?.[ordinal],
+          );
           insertJoinFrontier(
             frontiers[joinFrontierIndex(islandMask(state, island), state.satisfiesQueryOrder)]!,
             state,
@@ -1130,6 +1200,7 @@ function searchJoinIsland(
               scans,
               snap,
               eng,
+              caches,
             )) {
               insertJoinFrontier(
                 frontiers[

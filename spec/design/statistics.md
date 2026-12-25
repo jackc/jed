@@ -441,7 +441,11 @@ An equality join between two bare distribution-eligible columns with facts on bo
 ceil(left_nonnull × right_nonnull / max(left_ndv, right_ndv))
 ```
 
-with saturation. MCV-to-MCV join skew is deferred. Each analyzed grouping
+with saturation. [Filtered inputs](estimator.md#73-filtered-joins-and-joint-grouping-estimates)
+can narrow that domain. [Repeated index probes](estimator.md#population-estimates-for-repeated-equality-probes)
+apply the fractions to the full series and distinguish scanned entries from
+survivors of the inner filter. Neither rule identifies the key selected by
+a predicate on a different column. MCV-to-MCV join skew is deferred. Each analyzed grouping
 column contributes `current_ndv + (current_null > 0 ? 1 : 0)` to the
 product in [estimator.md §7](estimator.md#7-base-cardinality). DISTINCT
 aggregate arguments omit the NULL bucket. Retain usable statistics

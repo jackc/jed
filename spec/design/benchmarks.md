@@ -4622,7 +4622,9 @@ the same range parameters, table size and rollback boundary.
 `mise run bench:plans` compares ordinary preparation, exact replay and an
 edited [plan request](plan-replay.md) sequentially across the three cores.
 The default cases hold SQL and setup fixed while varying a two-way join
-method and the driver of a nine-way join. The optional `issues_release`
+method and the driver of a nine-way join. The optional `join_sparse_probes`
+case compares probing a filtered secondary index first with probing a dense
+primary key first, on the same 100 outer keys. The optional `issues_release`
 case uses the indexed medium issue tracker and fixes all ten accesses.
 Fixtures are in `bench/corpus/plan-requests.toml`. The runner supports
 these parameter-free, integer-output queries. Save the statement, setup

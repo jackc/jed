@@ -9,6 +9,7 @@
 //! so they are machinery, not rules. Mirrors impl/go optimize.go.
 
 use super::*;
+use crate::estimator_constants::JOIN_DP_LIMIT;
 use std::rc::Rc;
 
 pub(crate) fn physical_rel_ordinal(plan: &SelectPlan, position: usize) -> usize {
@@ -79,6 +80,51 @@ fn inventory_join_scan_candidates<'a>(
 /// would run for it.
 type OwnedCandidates = Rc<Vec<(ScanCandidateIdentity, Option<ScanBound>)>>;
 
+/// Source-ordinal set. DP keys need no allocation. Larger queries keep
+/// the full WHERE prefix without building a relation dependency matrix.
+#[derive(PartialEq, Eq, Hash)]
+enum ProbeSiblings {
+    Mask(usize),
+    Full(Vec<usize>),
+}
+
+/// Only relations sharing a top-level WHERE conjunct with the inner can
+/// supply one of its bounds. Keep whole disjunctions and expressions intact.
+fn where_sibling_masks(plan: &SelectPlan, scope: &Scope<'_>) -> Vec<usize> {
+    if plan.rels.len() > JOIN_DP_LIMIT {
+        return Vec::new();
+    }
+    let mut masks = vec![0; plan.rels.len()];
+    let Some(filter) = plan.filter.get() else {
+        return masks;
+    };
+    // A constant expression key need not mention any column of its table.
+    for (ordinal, rel) in scope.rels.iter().enumerate() {
+        if rel.table.indexes.iter().any(|index| !index.all_columns()) {
+            masks[ordinal] = usize::MAX;
+        }
+    }
+    let mut conjuncts = Vec::new();
+    flatten_hash_join_conjuncts(filter, &mut conjuncts);
+    let mut touched = vec![false; plan.rels.last().map_or(0, |r| r.offset + r.col_count)];
+    for conjunct in conjuncts {
+        touched.fill(false);
+        collect_touched(conjunct, 0, &mut touched);
+        let mut sources = 0;
+        for (ordinal, rel) in plan.rels.iter().enumerate() {
+            if touched[rel.offset..rel.offset + rel.col_count].contains(&true) {
+                sources |= 1 << ordinal;
+            }
+        }
+        for (ordinal, mask) in masks.iter_mut().enumerate() {
+            if sources & (1 << ordinal) != 0 {
+                *mask |= sources;
+            }
+        }
+    }
+    masks
+}
+
 /// The N-way search installs and estimates thousands of candidate states, each naming its access
 /// paths by identity. An inventory is a pure function of the query, the relation and (for an
 /// index-nested-loop probe) the relations joined before it, none of which the search changes, so
@@ -90,17 +136,38 @@ struct NwayInventoryMemo<'a> {
     matched: usize,
     /// Precomputed in authored order. A missing ON has no dependencies.
     dependencies: Vec<Vec<usize>>,
+    where_siblings: Vec<usize>,
     scan: HashMap<usize, OwnedCandidates>,
     // A fixed relation keeps the original INL bound. Its partial-index proof
     // can use both ON and WHERE, unlike a search candidate from just one source.
     fixed_inl: HashMap<usize, ScanBound>,
-    inl: HashMap<(usize, Option<usize>, Vec<usize>), OwnedCandidates>,
-    /// One read of a relation through an access path: keyed by the relation, the path, and (for an
-    /// index-nested-loop probe, whose bound names the relations before it) that prefix.
-    relation: HashMap<(usize, JoinSearchAccess, Vec<usize>), Rc<crate::estimator::EstimatedPlan>>,
+    inl: HashMap<(usize, Option<usize>, ProbeSiblings), OwnedCandidates>,
+    /// One access only. The series is priced separately for each prefix.
+    relation:
+        HashMap<(usize, JoinSearchAccess, ProbeSiblings), Rc<crate::estimator::EstimatedPlan>>,
 }
 
 impl NwayInventoryMemo<'_> {
+    /// A ready ON has all its siblings. The WHERE inventory depends on
+    /// availability, never order, of the relevant siblings (estimator.md §10.2).
+    fn probe_siblings(
+        &self,
+        ordinal: usize,
+        on_index: Option<usize>,
+        prefix: &[usize],
+    ) -> ProbeSiblings {
+        if on_index.is_some() {
+            return ProbeSiblings::Mask(0);
+        }
+        if let Some(&relevant) = self.where_siblings.get(ordinal) {
+            let present = prefix.iter().fold(0, |mask, &i| mask | (1 << i));
+            return ProbeSiblings::Mask(present & relevant);
+        }
+        let mut sources = prefix.to_vec();
+        sources.sort_unstable();
+        ProbeSiblings::Full(sources)
+    }
+
     fn driver_allowed(&mut self, ordinal: usize, identity: &ScanCandidateIdentity) -> bool {
         if let Some(driver) = self.request.first() {
             if !driver.accepts(ordinal, PlanMethod::Scan, identity) {
@@ -136,8 +203,9 @@ impl NwayInventoryMemo<'_> {
         on_index: Option<usize>,
         prefix: &[usize],
     ) -> OwnedCandidates {
+        let siblings = self.probe_siblings(ordinal, on_index, prefix);
         self.inl
-            .entry((ordinal, on_index, prefix.to_vec()))
+            .entry((ordinal, on_index, siblings))
             .or_insert_with(|| {
                 let sibling_columns: Vec<_> = prefix
                     .iter()
@@ -517,6 +585,7 @@ impl Engine {
 
         let memo = &mut NwayInventoryMemo {
             request,
+            where_siblings: where_sibling_masks(plan, scope),
             dependencies: (0..plan.joins.len())
                 .map(|i| join_on_dependencies(plan, i))
                 .collect(),
@@ -566,7 +635,7 @@ impl Engine {
         prefix: Option<JoinSearchState>,
         island: &[usize],
     ) -> Option<JoinSearchState> {
-        if island.len() <= crate::estimator_constants::JOIN_DP_LIMIT {
+        if island.len() <= JOIN_DP_LIMIT {
             self.search_nway_dp(plan, scope, memo, prefix, island)
         } else {
             self.search_nway_greedy(plan, scope, memo, prefix, island)
@@ -951,13 +1020,15 @@ impl Engine {
         } else {
             let step = self.nway_physical_step(plan, scope, state, last - 1);
             let access = state.access[last].clone();
-            let prefix = match access {
-                JoinSearchAccess::Ordinary(_) => Vec::new(),
-                JoinSearchAccess::Inl { .. } => state.order[..last].to_vec(),
+            let siblings = match access {
+                JoinSearchAccess::Ordinary(_) => ProbeSiblings::Mask(0),
+                JoinSearchAccess::Inl { on_index, .. } => {
+                    memo.probe_siblings(state.order[last], on_index, &state.order[..last])
+                }
             };
             let inner = memo
                 .relation
-                .entry((state.order[last], access, prefix))
+                .entry((state.order[last], access, siblings))
                 .or_insert_with(|| {
                     Rc::new(self.estimate_join_search_relation(plan, state.order[last]))
                 });

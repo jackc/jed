@@ -136,13 +136,16 @@ func boolInt64(b bool) int64 {
 	return 0
 }
 
-// currentColumnStatistics is one persisted fact scaled to the owning table's exact current row
-// count. Key slices are copied so planner folds never depend on snapshot-map iteration or mutation.
-type currentColumnStatistics struct {
+// Joins can use the scaled domain without materializing the MCV list for every candidate.
+type columnPopulation struct {
 	rows, nullRows, nonnullRows int64
 	ndv                         *int64
 	averageWidth                *int64
-	mcv                         []currentStatisticsMCV
+}
+
+type currentColumnStatistics struct {
+	columnPopulation
+	mcv []currentStatisticsMCV
 	// histogram shares the snapshot's immutable fact, like the MCV keys.
 	histogram []statisticsValue
 	// interpolates reports whether the column type interpolates within a bucket (statistics.md §6.2).
@@ -287,17 +290,17 @@ func statisticsScale(n, numerator, denominator int64) int64 {
 	return scaleEstimateCeil(n, estimatorFraction{numerator: numerator, denominator: denominator})
 }
 
-func (db *engine) currentColumnStatistics(rel scopeRel, column int) *currentColumnStatistics {
+func (db *engine) currentColumnPopulation(rel scopeRel, column int) (columnPopulation, *columnStatistics) {
 	fact := db.columnStatisticsScoped(rel.db, rel.table.Name, column)
 	if fact == nil {
-		return nil
+		return columnPopulation{}, nil
 	}
 	rows, known := db.lkpStoreScoped(rel.db, rel.table.Name).Count()
 	if !known {
 		rows = 0
 	}
 	if fact.AnalyzedRows == 0 && rows != 0 {
-		return nil
+		return columnPopulation{}, nil
 	}
 	nullRows := int64(0)
 	if fact.AnalyzedRows != 0 {
@@ -313,9 +316,9 @@ func (db *engine) currentColumnStatistics(rel scopeRel, column int) *currentColu
 		current := int64(0)
 		distinct := *fact.DistinctCount
 		if analyzedNonnull != 0 {
-			left := new(big.Int).Mul(big.NewInt(distinct), big.NewInt(statisticsNDVScaleDenominator))
-			right := new(big.Int).Mul(big.NewInt(analyzedNonnull), big.NewInt(statisticsNDVScaleNumerator))
-			if left.Cmp(right) > 0 {
+			lh, ll := bits.Mul64(uint64(distinct), statisticsNDVScaleDenominator)
+			rh, rl := bits.Mul64(uint64(analyzedNonnull), statisticsNDVScaleNumerator)
+			if lh > rh || (lh == rh && ll > rl) {
 				current = statisticsScale(nonnullRows, distinct, analyzedNonnull)
 			} else {
 				current = distinct
@@ -334,11 +337,19 @@ func (db *engine) currentColumnStatistics(rel scopeRel, column int) *currentColu
 		}
 		averageWidth = &width
 	}
-	remaining := nonnullRows
+	return columnPopulation{rows: rows, nullRows: nullRows, nonnullRows: nonnullRows, ndv: ndv, averageWidth: averageWidth}, fact
+}
+
+func (db *engine) currentColumnStatistics(rel scopeRel, column int) *currentColumnStatistics {
+	population, fact := db.currentColumnPopulation(rel, column)
+	if fact == nil {
+		return nil
+	}
+	remaining := population.nonnullRows
 	mcv := make([]currentStatisticsMCV, 0, len(fact.MCV))
 	var sampledMCVRows uint64
 	for _, entry := range fact.MCV {
-		scaled := statisticsScale(rows, int64(entry.Frequency), int64(fact.SampleRows))
+		scaled := statisticsScale(population.rows, int64(entry.Frequency), int64(fact.SampleRows))
 		if scaled > remaining {
 			scaled = remaining
 		}
@@ -349,8 +360,8 @@ func (db *engine) currentColumnStatistics(rel scopeRel, column int) *currentColu
 		sampledMCVRows += uint64(entry.Frequency)
 	}
 	return &currentColumnStatistics{
-		rows: rows, nullRows: nullRows, nonnullRows: nonnullRows, ndv: ndv,
-		averageWidth: averageWidth, mcv: mcv, histogram: fact.Histogram,
+		columnPopulation: population,
+		mcv:              mcv, histogram: fact.Histogram,
 		interpolates: statisticsInterpolates(rel.table.Columns[column].Type),
 		completeMCV: !fact.Stale && int64(fact.SampleRows) == fact.AnalyzedRows &&
 			sampledMCVRows == uint64(fact.SampleNonNullRows),

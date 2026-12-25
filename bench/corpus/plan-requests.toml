@@ -11,6 +11,12 @@ checksum = "45b6df18185ef8c5" # count = 1
 # Start with the tiny unfiltered input, then let greedy search finish.
 request = ["v1", "1 * *"]
 
+[join_sparse_probes]
+sources = 3
+checksum = "179e820b35045fba" # count = 20
+# Probe the dense primary key before applying the selective secondary lookup.
+request = ["v1", "1 scan pk", "2 inl@1 pk", "3 inl@2 btree:fc_k"]
+
 [issues_release]
 sources = 10
 checksum = "9b6a9217feed8239" # indexed medium issue tracker

@@ -59,19 +59,21 @@ func satEstimateMul(a, b int64) int64 {
 	return a * b
 }
 
-// ceilEstimateMulDiv computes ceil(a*b/d) with an exact unsigned 128-bit temporary. Callers use
-// a<=d, so the quotient is at most b and therefore remains in the signed estimator domain.
+// ceilEstimateMulDiv saturates the quotient, keeping the product exact even for high fan-out.
 func ceilEstimateMulDiv(a, b, d int64) int64 {
 	if a <= 0 || b <= 0 || d <= 0 {
 		return 0
 	}
 	hi, lo := bits.Mul64(uint64(a), uint64(b))
+	if hi >= uint64(d) {
+		return maxEstimate
+	}
 	q, r := bits.Div64(hi, lo, uint64(d))
+	if q >= uint64(maxEstimate) {
+		return maxEstimate
+	}
 	if r != 0 {
 		q++
-	}
-	if q > uint64(maxEstimate) {
-		return maxEstimate
 	}
 	return int64(q)
 }
@@ -2390,19 +2392,19 @@ func (db *engine) planRelScope(rel planRel) (scopeRel, bool) {
 	return scopeRel{label: rel.tableName, table: table, offset: rel.offset, db: rel.db}, true
 }
 
-func (db *engine) estimateColumnStatistics(sp *selectPlan, global int) (int, *currentColumnStatistics, bool) {
+func (db *engine) estimateColumnPopulation(sp *selectPlan, global int) (int, columnPopulation, bool) {
 	for ordinal, rel := range sp.rels {
 		if global < rel.offset || global >= rel.offset+rel.colCount {
 			continue
 		}
 		scope, ok := db.planRelScope(rel)
 		if !ok {
-			return 0, nil, false
+			break
 		}
-		statistics := db.currentColumnStatistics(scope, global-rel.offset)
-		return ordinal, statistics, statistics != nil
+		population, fact := db.currentColumnPopulation(scope, global-rel.offset)
+		return ordinal, population, fact != nil
 	}
-	return 0, nil, false
+	return 0, columnPopulation{}, false
 }
 
 // estimateMergeOwner merges two expression owners (ordinal, state: 0 none, 1 one relation, 2 more
@@ -2467,6 +2469,15 @@ func (db *engine) estimatePredicateSelectivityWithStatistics(sp *selectPlan, exp
 	return db.estimateJoinSelectivity(sp, expr, 0)
 }
 
+// joinEqualityDomain applies §7.3 to surviving inputs. Zero asks for the unfiltered domain.
+func joinEqualityDomain(left, right columnPopulation, largerInput int64) int64 {
+	domain := max(int64(1), *left.ndv, *right.ndv)
+	if largerInput > 0 && domain <= min(left.rows, right.rows) {
+		return min(domain, largerInput)
+	}
+	return domain
+}
+
 // Only conjuncts of an unbound ON condition see the surviving populations.
 // An OR branch or a negated predicate makes no such restriction.
 func (db *engine) estimateJoinSelectivity(sp *selectPlan, expr *rExpr, largerInput int64) selectivityExpr {
@@ -2474,14 +2485,11 @@ func (db *engine) estimateJoinSelectivity(sp *selectPlan, expr *rExpr, largerInp
 		return selectivityExpr{kind: selectivityAll}
 	}
 	if expr.kind == reCompare && expr.op == opEq && expr.lhs.kind == reColumn && expr.rhs.kind == reColumn {
-		leftRel, left, leftOK := db.estimateColumnStatistics(sp, expr.lhs.index)
-		rightRel, right, rightOK := db.estimateColumnStatistics(sp, expr.rhs.index)
+		leftRel, left, leftOK := db.estimateColumnPopulation(sp, expr.lhs.index)
+		rightRel, right, rightOK := db.estimateColumnPopulation(sp, expr.rhs.index)
 		if leftOK && rightOK && leftRel != rightRel && left.ndv != nil && right.ndv != nil {
 			population := satEstimateMul(left.rows, right.rows)
-			denominator := max64(1, max64(*left.ndv, *right.ndv))
-			if largerInput > 0 && denominator <= min(left.rows, right.rows) {
-				denominator = min(denominator, largerInput)
-			}
+			denominator := joinEqualityDomain(left, right, largerInput)
 			rows := ceilEstimateMulDiv(left.nonnullRows, right.nonnullRows, denominator)
 			if rows > population {
 				rows = population
@@ -2852,7 +2860,7 @@ func (db *engine) estimateHashWidth(sp *selectPlan, global int, ty dataType) int
 	if w := ty.peelWidth(); w > 0 {
 		return int64(w)
 	}
-	if _, statistics, ok := db.estimateColumnStatistics(sp, global); ok && statistics.averageWidth != nil {
+	if _, statistics, ok := db.estimateColumnPopulation(sp, global); ok && statistics.averageWidth != nil {
 		return max64(1, *statistics.averageWidth)
 	}
 	return defaultVariableKeyBytes
@@ -3207,6 +3215,111 @@ func (db *engine) addHashJoinUnits(root *planEstimate, sp *selectPlan, hash *has
 	addPlanUnit(root, estimatorUnitHashProbe, satEstimateAdd(satEstimateMul(outerCalls, probeWork), satEstimateMul(matches, hashJoinWork(framedBytes))))
 }
 
+// probePopulation separates per-probe work from work per actual index match (§10.1).
+// A zero calls value keeps ordinary per-call estimation for unsupported accesses.
+type probePopulation struct {
+	calls, reads, rows int64
+	filterNodes        int64
+	secondary          bool
+	tableHeight        int64
+}
+
+func (db *engine) estimateProbePopulation(sp *selectPlan, ordinal int, calls int64, leaf planEstimate) probePopulation {
+	if calls == 0 || leaf.units[estimatorUnitStorageRowRead] == 0 || ordinal >= len(sp.phys.relINLBounds) {
+		return probePopulation{}
+	}
+	bound := sp.phys.relINLBounds[ordinal]
+	if bound == nil {
+		return probePopulation{}
+	}
+	scope, ok := db.planRelScope(sp.rels[ordinal])
+	if !ok {
+		return probePopulation{}
+	}
+	column, unique := -1, false
+	var sources []*rExpr
+	switch {
+	case bound.pk != nil:
+		pk := bound.pk
+		if len(pk.eqCols) != 1 || len(pk.rangeTerms) != 0 || len(pk.eqCols[0].ranges) != 0 {
+			return probePopulation{}
+		}
+		column = scope.table.ColumnIndex(pk.eqCols[0].name)
+		sources, unique = pk.eqCols[0].srcs, pk.memberCount == 1
+	case bound.index != nil:
+		ix := bound.index
+		if len(ix.eqCols) != 1 || len(ix.rangeTerms) != 0 || ix.countOnly || ix.endpoint != nil {
+			return probePopulation{}
+		}
+		for _, def := range scope.table.Indexes {
+			if def.Name == ix.nameKey && def.Kind == indexBtree && def.Predicate == nil {
+				if column, ok = def.Keys[0].asColumn(); !ok {
+					return probePopulation{}
+				}
+				sources, unique = ix.eqCols[0].srcs, def.Unique && len(def.Keys) == 1
+				break
+			}
+		}
+	}
+	if column < 0 || len(sources) != 1 || sources[0].kind != reColumn {
+		return probePopulation{}
+	}
+	inner, _ := db.currentColumnPopulation(scope, column)
+	if inner.ndv == nil {
+		return probePopulation{}
+	}
+	other, outer, ok := db.estimateColumnPopulation(sp, sources[0].index)
+	if !ok || other == ordinal || outer.ndv == nil {
+		return probePopulation{}
+	}
+	domain := joinEqualityDomain(outer, inner, 0)
+	eligible := ceilEstimateMulDiv(calls, outer.nonnullRows, outer.rows)
+	reads := ceilEstimateMulDiv(eligible, inner.nonnullRows, domain)
+	if unique {
+		reads = min(reads, eligible)
+	}
+	domain = joinEqualityDomain(outer, inner, max(calls, leaf.logicalRows))
+	surviving := ceilEstimateMulDiv(leaf.logicalRows, inner.nonnullRows, inner.rows)
+	rows := min(reads, ceilEstimateMulDiv(eligible, surviving, domain))
+	filter, _ := sp.pushedFilter(ordinal)
+	probe := probePopulation{calls: calls, reads: reads, rows: rows, filterNodes: estimatorOperatorNodes(filter), secondary: bound.index != nil}
+	if probe.secondary {
+		probe.tableHeight = int64(db.lkpStoreScoped(scope.db, scope.table.Name).Height())
+	}
+	return probe
+}
+
+func (p probePopulation) repeat(inner estimatedPlan, calls int64) estimatedPlan {
+	if p.calls == 0 {
+		inner.root = repeatPlanEstimate(inner.root, calls)
+		for i := range inner.nodes {
+			inner.nodes[i] = repeatPlanEstimate(inner.nodes[i], calls)
+		}
+		return inner
+	}
+	reads, rows := p.reads, p.rows
+	if calls != p.calls {
+		reads = ceilEstimateMulDiv(reads, calls, p.calls)
+		rows = ceilEstimateMulDiv(rows, calls, p.calls)
+	}
+	unit := inner.root.units
+	perCall := unit[estimatorUnitStorageRowRead]
+	root := repeatPlanEstimate(inner.root, calls)
+	root.rows, root.logicalRows = rows, rows
+	root.units[estimatorUnitStorageRowRead] = reads
+	root.units[estimatorUnitOperatorEval] = satEstimateMul(p.filterNodes, reads)
+	if p.secondary {
+		accessPages := unit[estimatorUnitPageRead] - satEstimateMul(perCall, p.tableHeight)
+		root.units[estimatorUnitPageRead] = satEstimateAdd(satEstimateMul(accessPages, calls), satEstimateMul(reads, p.tableHeight))
+		root.units[estimatorUnitIndexFetch] = reads
+	}
+	inner.root = root
+	if len(inner.nodes) != 0 {
+		inner.nodes[0] = root
+	}
+	return inner
+}
+
 func (db *engine) estimateJoinTree(sp *selectPlan, n int, ctx *estimateCTECtx) estimatedPlan {
 	if len(sp.phys.relationOrder) == len(sp.rels) && len(sp.phys.joinSteps)+1 == len(sp.rels) {
 		return db.estimateNWayJoinTree(sp, n, ctx)
@@ -3223,10 +3336,8 @@ func (db *engine) estimateJoinTree(sp *selectPlan, n int, ctx *estimateCTECtx) e
 	largerInput := max(left.root.rows, right.root.rows)
 	boundByOuter := n-1 < len(sp.phys.relINLBounds) && sp.phys.relINLBounds[n-1] != nil
 	if boundByOuter || sp.rels[n-1].lateral {
-		right.root = repeatPlanEstimate(right.root, left.root.rows)
-		for i := range right.nodes {
-			right.nodes[i] = repeatPlanEstimate(right.nodes[i], left.root.rows)
-		}
+		probe := db.estimateProbePopulation(sp, n-1, left.root.rows, right.root)
+		right = probe.repeat(right, left.root.rows)
 	}
 	physicalPairs := satEstimateMul(left.root.rows, right.root.rows)
 	if boundByOuter || sp.rels[n-1].lateral {
@@ -3256,15 +3367,19 @@ func (db *engine) estimateNWayJoinTree(sp *selectPlan, n int, ctx *estimateCTECt
 		return db.estimateRelation(sp, sp.phys.relationOrder[0], ctx)
 	}
 	outer := db.estimateNWayJoinTree(sp, n-1, ctx)
-	return db.estimateNWayJoinStep(sp, n, ctx, outer)
+	inner := db.estimateRelation(sp, sp.phys.relationOrder[n-1], ctx)
+	return db.estimateNWayJoinStep(sp, n, ctx, outer, inner)
 }
 
-func (db *engine) estimateNWayJoinStep(sp *selectPlan, n int, ctx *estimateCTECtx, outer estimatedPlan) estimatedPlan {
+func (db *engine) estimateNWayJoinStep(sp *selectPlan, n int, ctx *estimateCTECtx, outer, innerPerCall estimatedPlan) estimatedPlan {
 	innerOrdinal := sp.phys.relationOrder[n-1]
-	innerPerCall := db.estimateRelation(sp, innerOrdinal, ctx)
 	boundByOuter := sp.phys.relINLBounds[innerOrdinal] != nil
 	lateral := sp.rels[innerOrdinal].lateral
+	probe := db.estimateProbePopulation(sp, innerOrdinal, outer.root.rows, innerPerCall.root)
 	fullPairs := satEstimateMul(outer.root.rows, innerPerCall.root.rows)
+	if probe.calls != 0 {
+		fullPairs = probe.rows
+	}
 	fullLogicalRows := satEstimateMul(outer.root.logicalRows, innerPerCall.root.logicalRows)
 	if boundByOuter {
 		fullLogicalRows = fullPairs
@@ -3334,17 +3449,14 @@ func (db *engine) estimateNWayJoinStep(sp *selectPlan, n int, ctx *estimateCTECt
 	inner := innerPerCall
 	visitedPairs := fullPairs
 	if boundByOuter || lateral {
-		inner.root = repeatPlanEstimate(inner.root, outerCalls)
-		for i := range inner.nodes {
-			inner.nodes[i] = repeatPlanEstimate(inner.nodes[i], outerCalls)
-		}
+		inner = probe.repeat(inner, outerCalls)
 		visitedPairs = inner.root.rows
 	} else if outerCalls < outer.root.rows {
 		visitedPairs = ceilEstimateMulDiv(outerCalls, fullPairs, outer.root.rows)
 	}
 	root := addPlanEstimates(outer.root, inner.root)
-	if boundByOuter && outerCalls >= repeatedProbeThreshold && inner.root.units[estimatorUnitIndexFetch] == 0 {
-		addPlanUnit(&root, estimatorUnitIndexFetch, outerCalls)
+	if boundByOuter && outerCalls >= repeatedProbeThreshold {
+		addPlanUnit(&root, estimatorUnitIndexFetch, max(0, outerCalls-inner.root.units[estimatorUnitIndexFetch]))
 	}
 	root.rows, root.logicalRows = deliveredRows, fullLogicalRows
 	invocations := visitedPairs
@@ -3363,6 +3475,10 @@ func (db *engine) estimateNWayJoinStep(sp *selectPlan, n int, ctx *estimateCTECt
 	for _, onIndex := range step.onIndices {
 		db.addExpressionSubqueries(&root, sp.joinOn(onIndex), invocations, ctx)
 	}
+	if len(outer.nodes) == 0 {
+		// Join search only compares roots. The selected plan builds the EXPLAIN tree.
+		return estimatedPlan{root: root}
+	}
 	return parentEstimatedPlan(root, outer, inner)
 }
 
@@ -3375,6 +3491,10 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 
 	fullPairs := satEstimateMul(outer.root.rows, innerPerCall.root.rows)
 	fullLogicalPairs := satEstimateMul(outer.root.logicalRows, innerPerCall.root.logicalRows)
+	probe := db.estimateProbePopulation(sp, innerOrdinal, outer.root.rows, innerPerCall.root)
+	if probe.calls != 0 {
+		fullPairs, fullLogicalPairs = probe.rows, probe.rows
+	}
 	join := sp.joins[0]
 	on := sp.joinOn(0)
 	fullRows, fullLogicalRows := db.joinEstimatedRows(
@@ -3419,10 +3539,7 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 	inner := innerPerCall
 	visitedPairs := fullPairs
 	if boundByOuter {
-		inner.root = repeatPlanEstimate(inner.root, outerCalls)
-		for i := range inner.nodes {
-			inner.nodes[i] = repeatPlanEstimate(inner.nodes[i], outerCalls)
-		}
+		inner = probe.repeat(inner, outerCalls)
 		visitedPairs = inner.root.rows
 	} else if outerCalls < outer.root.rows {
 		visitedPairs = ceilEstimateMulDiv(outerCalls, fullPairs, outer.root.rows)
@@ -3434,8 +3551,8 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 		outer.nodes[0] = outer.root
 	}
 	root := addPlanEstimates(outer.root, inner.root)
-	if boundByOuter && outerCalls >= repeatedProbeThreshold && inner.root.units[estimatorUnitIndexFetch] == 0 {
-		addPlanUnit(&root, estimatorUnitIndexFetch, outerCalls)
+	if boundByOuter && outerCalls >= repeatedProbeThreshold {
+		addPlanUnit(&root, estimatorUnitIndexFetch, max(0, outerCalls-inner.root.units[estimatorUnitIndexFetch]))
 	}
 	root.rows, root.logicalRows = deliveredRows, fullLogicalRows
 	invocations := visitedPairs

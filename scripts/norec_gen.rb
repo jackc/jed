@@ -519,7 +519,8 @@ CORRELATED_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi
                     query.subquery_scalar query.subquery_in query.subquery_exists
                     query.subquery_correlated query.correlated_pushdown expr.arithmetic types.i32
                     null.three_valued dml.insert_select query.set_returning].freeze
-INL_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+INL_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index maintenance.analyze query.table_alias
+             dml.insert dml.insert_multi_row query.select query.where_pushdown query.on_pushdown
              query.where_eq query.comparison_order query.order_by query.order_by_keys
              query.qualified_column query.join_inner query.join_left query.index_nested_loop
              query.point_lookup expr.arithmetic types.i32 null.three_valued
@@ -1439,6 +1440,43 @@ def gen_index_nested_loop(seed)
   out << "# INNER, a tuple set whose leading member is the sibling `ct.t = o.k`"
   q(out, "III", "SELECT o.id, ct.id, ct.v FROM o JOIN ct ON ct.t = o.k AND ct.id IN (#{picks.join(', ')}) ORDER BY o.id, ct.id", cflat)
   q(out, "III", "SELECT o.id, ct.id, ct.v FROM o JOIN ct ON (ct.t + 0) + 0 = o.k AND ct.id + 0 IN (#{picks.join(', ')}) ORDER BY o.id, ct.id", cflat)
+
+  # Estimator §10.1. The analyzed outer key domain exceeds the inner population.
+  # The eight probes include NULLs, misses, a repeated key with multiple hits,
+  # and keys whose only hits fail the pushed ON filter.
+  probes = [nil, nil, 1, 1, 2, 3, 4, 5].shuffle(random: rng)
+  hits = [[1, 1], [1, 0], [1, 1], [2, 0], [3, nil], [nil, 1]].shuffle(random: rng)
+  stmt(out, "CREATE TABLE p (id i32 PRIMARY KEY, k i32)")
+  stmt(out, "CREATE TABLE c (id i32 PRIMARY KEY, k i32, v i32)")
+  stmt(out, "CREATE INDEX c_k ON c (k)")
+  stmt(out, "INSERT INTO p VALUES #{probes.map.with_index { |k, i| "(#{i + 1}, #{k || 'NULL'})" }.join(', ')}")
+  stmt(out, "INSERT INTO c VALUES #{hits.map.with_index { |(k, v), i| "(#{i + 1}, #{k || 'NULL'}, #{v || 'NULL'})" }.join(', ')}")
+  stmt(out, "INSERT INTO p SELECT g, g FROM generate_series(9, 520) AS g")
+  stmt(out, "INSERT INTO p SELECT g, NULL FROM generate_series(521, 700) AS g")
+  stmt(out, "INSERT INTO c SELECT g, g, g % 2 FROM generate_series(9, 264) AS g")
+  stmt(out, "ANALYZE p")
+  stmt(out, "ANALYZE c")
+  %w[INNER LEFT].each do |kind|
+    rows = probes.each_with_index.flat_map do |key, i|
+      matches = hits.each_index.select { |j| key && hits[j] == [key, 1] }
+      next [[i + 1, nil]] if kind == "LEFT" && matches.empty?
+      matches.map { |j| [i + 1, j + 1] }
+    end
+    out << "# #{kind}: sparse analyzed secondary probes vs wrapped key and filter"
+    ["", " + 0 + 0"].each do |wrap|
+      sql = "SELECT p.id, c.id FROM p #{kind} JOIN c ON c.k#{wrap} = p.k AND c.v#{wrap} = 1 " \
+            "WHERE p.id <= 8 ORDER BY p.id, c.id"
+      q(out, "II", sql, flat.call(rows))
+    end
+    next unless kind == "INNER"
+    # Two possible siblings for the same WHERE probe. Access inventory
+    # must track which ones are available as the search changes order.
+    ["", " + 0 + 0"].each do |wrap|
+      sql = "SELECT p.id, c.id FROM p JOIN p d ON d.id=p.id JOIN c ON true " \
+            "WHERE p.id <= 8 AND c.k#{wrap}=p.k AND c.k#{wrap}=d.k AND c.v=1 ORDER BY p.id, c.id"
+      q(out, "II", sql, flat.call(rows))
+    end
+  end
 
   out.join("\n") + "\n"
 end

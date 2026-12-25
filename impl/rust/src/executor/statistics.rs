@@ -499,11 +499,21 @@ pub(crate) fn statistics_scale(n: i64, numerator: i64, denominator: i64) -> i64 
     }
 }
 
-pub(crate) fn current_column_statistics<'a>(
+/// The scalar facts used for join estimates. Repeated paths in join search
+/// need no MCV vector or histogram.
+pub(super) struct ColumnPopulation<'a> {
+    pub(super) rows: i64,
+    pub(super) nonnull_rows: i64,
+    pub(super) ndv: Option<i64>,
+    pub(super) average_width: Option<i64>,
+    fact: &'a ColumnStatistics,
+}
+
+pub(super) fn current_column_population<'a>(
     rel: &ScopeRel<'_>,
     column: usize,
     catalog: &'a Engine,
-) -> Option<CurrentColumnStatistics<'a>> {
+) -> Option<ColumnPopulation<'a>> {
     let fact = catalog.column_statistics_scoped(rel.db.as_deref(), &rel.table.name, column)?;
     let rows = catalog
         .store_scoped(rel.db.as_deref(), &rel.table.name)
@@ -533,6 +543,28 @@ pub(crate) fn current_column_statistics<'a>(
     let average_width = (analyzed_nonnull > 0).then(|| {
         fact.width_sum / analyzed_nonnull + i64::from(fact.width_sum % analyzed_nonnull != 0)
     });
+    Some(ColumnPopulation {
+        rows,
+        nonnull_rows,
+        ndv,
+        average_width,
+        fact,
+    })
+}
+
+pub(crate) fn current_column_statistics<'a>(
+    rel: &ScopeRel<'_>,
+    column: usize,
+    catalog: &'a Engine,
+) -> Option<CurrentColumnStatistics<'a>> {
+    let ColumnPopulation {
+        rows,
+        nonnull_rows,
+        ndv,
+        average_width,
+        fact,
+    } = current_column_population(rel, column, catalog)?;
+    let null_rows = rows - nonnull_rows;
     let mut remaining = nonnull_rows;
     let mut mcv = Vec::with_capacity(fact.mcv.len());
     for entry in &fact.mcv {

@@ -187,6 +187,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   using input populations, common-value frequencies and projected text statistics.
 - [x] Compare [two bounded greedy starts](spec/design/estimator.md#103-larger-islands) for large joins
   and meter ordinary nested-loop pairs consistently in planning and execution.
+- [x] Estimate [repeated equality probes](spec/design/estimator.md#population-estimates-for-repeated-equality-probes)
+  across the outer population, pricing seeks, matched rows and filter survivors separately.
 - [ ] Eliminate redundant `COUNT(DISTINCT column)` when uniqueness holds at
   the aggregate input. Preserve NULL handling and test joins that repeat a key.
 - [x] Use GIN term statistics for custom plans with cast parameters in array

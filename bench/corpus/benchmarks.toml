@@ -1621,6 +1621,31 @@ setup_sql = [
   "INSERT INTO js_dim SELECT g, g % 100 FROM generate_series(1, 100) AS g"
 ]
 
+# In every five driver keys two have an inner match and one passes its filter.
+# Joining the sparse side first saves 80 of the 100 lookups into b.
+[[bench]]
+name = "join_sparse_probes"
+description = "Sparse filtered secondary lookups compete with a dense primary key join"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM fp p JOIN fp b ON b.id=p.k JOIN fc c ON p.id=c.k WHERE p.id<=100 AND c.flag=1"
+warmup = 5
+iterations = 1000
+seed = 6833
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS fp",
+  "DROP TABLE IF EXISTS fc",
+  "CREATE TABLE fp (id bigint PRIMARY KEY, k bigint)",
+  "CREATE TABLE fc (id bigint PRIMARY KEY, k bigint, flag bigint)",
+  "CREATE INDEX fc_k ON fc (k)",
+  "INSERT INTO fp SELECT g, g FROM generate_series(1, 10000) AS g",
+  "INSERT INTO fc SELECT g, g*2 + g/2, g%2 FROM generate_series(1, 4000) AS g",
+  "ANALYZE fp",
+  "ANALYZE fc",
+]
+
 [[bench]]
 name = "join_pair_crossover"
 description = "Eight-row equality join without indexes on the join keys"

@@ -40,6 +40,55 @@ fn ceil_estimate_mul_div(a: i64, b: i64, d: i64) -> i64 {
     (((a as i128) * (b as i128) + (d as i128) - 1) / (d as i128)).min(MAX_ESTIMATE as i128) as i64
 }
 
+/// Full-series counts for a repeated equality lookup (estimator.md §10.1).
+/// A secondary scan pays for one table descent per row it reads.
+struct ProbePopulation {
+    reads: i64,
+    delivered: i64,
+    filter_nodes: i64,
+    table_height: Option<i64>,
+}
+
+/// Reprice a repeated input for the calls actually started. Keep seek work
+/// per call, even for an equality that usually finds no row.
+fn repeat_inner(
+    inner: &mut EstimatedPlan,
+    calls: i64,
+    outer_rows: i64,
+    probes: Option<ProbePopulation>,
+) {
+    let mut root = inner.root.repeated(calls);
+    if let Some(probes) = probes {
+        let prefix = |rows| {
+            if calls == outer_rows {
+                rows
+            } else {
+                ceil_estimate_mul_div(rows, calls, outer_rows)
+            }
+        };
+        let reads = prefix(probes.reads);
+        root.rows = prefix(probes.delivered);
+        root.logical_rows = root.rows;
+        root.units[UNIT_STORAGE_ROW_READ] = reads;
+        root.units[UNIT_OPERATOR_EVAL] = sat_mul(probes.filter_nodes, reads);
+        if let Some(height) = probes.table_height {
+            let per_call = &inner.root.units;
+            let access_pages =
+                per_call[UNIT_PAGE_READ] - sat_mul(per_call[UNIT_STORAGE_ROW_READ], height);
+            root.units[UNIT_PAGE_READ] =
+                sat_add(sat_mul(access_pages, calls), sat_mul(reads, height));
+            root.units[UNIT_INDEX_FETCH] = reads;
+        }
+        // Only a base-table leaf is eligible.
+        inner.nodes[0] = root.clone();
+    } else {
+        for node in &mut inner.nodes {
+            *node = node.repeated(calls);
+        }
+    }
+    inner.root = root;
+}
+
 /// The rows a filtered streaming scan expects to read to deliver `target` survivors (estimator.md
 /// §8.3). The survivors S are the filter applied once to the logical population and capped by the
 /// scan's maximum rows N, exactly as the Filter node's rows are. Taken as placed at random in scan
@@ -320,17 +369,17 @@ impl Engine {
         })
     }
 
-    fn estimate_column_statistics(
+    fn estimate_column_population(
         &self,
         sp: &SelectPlan,
         global: usize,
-    ) -> Option<(usize, CurrentColumnStatistics<'_>)> {
+    ) -> Option<(usize, ColumnPopulation<'_>)> {
         for (ordinal, rel) in sp.rels.iter().enumerate() {
             if global < rel.offset || global >= rel.offset + rel.col_count {
                 continue;
             }
             let scope = self.estimate_plan_rel_scope(rel)?;
-            return current_column_statistics(&scope, global - rel.offset, self)
+            return current_column_population(&scope, global - rel.offset, self)
                 .map(|statistics| (ordinal, statistics));
         }
         None
@@ -396,8 +445,8 @@ impl Engine {
         } = expr
             && let (RExpr::Column(left), RExpr::Column(right)) = (lhs.as_ref(), rhs.as_ref())
             && let (Some((left_rel, left_stats)), Some((right_rel, right_stats))) = (
-                self.estimate_column_statistics(sp, *left),
-                self.estimate_column_statistics(sp, *right),
+                self.estimate_column_population(sp, *left),
+                self.estimate_column_population(sp, *right),
             )
             && left_rel != right_rel
             && let (Some(left_ndv), Some(right_ndv)) = (left_stats.ndv, right_stats.ndv)
@@ -819,7 +868,7 @@ impl Engine {
         match ty.peel_width() {
             w if w > 0 => w as i64,
             _ => self
-                .estimate_column_statistics(sp, global)
+                .estimate_column_population(sp, global)
                 .and_then(|(_, statistics)| statistics.average_width)
                 .unwrap_or(DEFAULT_VARIABLE_KEY_BYTES)
                 .max(1),
@@ -1131,6 +1180,81 @@ impl Engine {
         EstimatedPlan::leaf(estimate)
     }
 
+    /// Estimate reads and survivors over the whole prefix so a fractional
+    /// match does not round up to a row on every call (estimator.md §10.1).
+    /// The single-read estimate remains reusable across search prefixes.
+    fn estimate_probe_population(
+        &self,
+        sp: &SelectPlan,
+        ordinal: usize,
+        calls: i64,
+        scan: &PlanEstimate,
+    ) -> Option<ProbePopulation> {
+        let bound = sp.phys.rel_inl_bounds[ordinal].as_ref()?;
+        if calls == 0 || scan.units[UNIT_STORAGE_ROW_READ] == 0 {
+            return None;
+        }
+        let rel = self.estimate_plan_rel_scope(&sp.rels[ordinal])?;
+        let (column, sources, unique) = match bound {
+            ScanBound::Pk(key)
+                if key.eq_cols.len() == 1
+                    && key.range.is_none()
+                    && key.eq_cols[0].ranges.is_empty() =>
+            {
+                (
+                    *rel.table.pk_indices().first()?,
+                    &key.eq_cols[0].srcs,
+                    key.member_count == 1,
+                )
+            }
+            ScanBound::Index(key)
+                if key.eq_cols.len() == 1
+                    && key.range.is_none()
+                    && !key.count_only
+                    && key.endpoint.is_none() =>
+            {
+                let idx = rel.table.indexes.iter().find(|idx| {
+                    idx.name == key.name_key
+                        && idx.kind == IndexKind::Btree
+                        && idx.predicate.is_none()
+                })?;
+                (
+                    idx.keys.first()?.as_column()?,
+                    &key.eq_cols[0].srcs,
+                    idx.unique && idx.keys.len() == 1,
+                )
+            }
+            _ => return None,
+        };
+        let [BoundSrc::Sibling(global)] = sources.as_slice() else {
+            return None;
+        };
+        let inner = current_column_population(&rel, column, self)?;
+        let (_, outer) = self.estimate_column_population(sp, *global)?;
+        let domain = outer.ndv?.max(inner.ndv?).max(1);
+        let probes = ceil_estimate_mul_div(calls, outer.nonnull_rows, outer.rows);
+        let mut reads = ceil_estimate_mul_div(probes, inner.nonnull_rows, domain);
+        if unique {
+            reads = reads.min(probes);
+        }
+        let survivors = ceil_estimate_mul_div(scan.logical_rows, inner.nonnull_rows, inner.rows);
+        let filtered_domain = if domain <= outer.rows.min(inner.rows) {
+            domain.min(calls.max(scan.logical_rows))
+        } else {
+            domain
+        };
+        let delivered = ceil_estimate_mul_div(probes, survivors, filtered_domain).min(reads);
+        Some(ProbePopulation {
+            reads,
+            delivered,
+            filter_nodes: estimator_operator_nodes(sp.pushed_filter(ordinal)),
+            table_height: matches!(bound, ScanBound::Index(_)).then(|| {
+                self.store_scoped(rel.db.as_deref(), &rel.table.name)
+                    .height() as i64
+            }),
+        })
+    }
+
     fn estimate_join_rows(
         &self,
         sp: &SelectPlan,
@@ -1263,12 +1387,8 @@ impl Engine {
         let bound_by_outer = sp.phys.rel_inl_bounds[n - 1].is_some();
         let join_max = (!bound_by_outer).then_some(left.root.rows.max(right.root.rows));
         if bound_by_outer || sp.rels[n - 1].lateral {
-            right.root = right.root.repeated(left.root.rows);
-            right.nodes = right
-                .nodes
-                .iter()
-                .map(|node| node.repeated(left.root.rows))
-                .collect();
+            let probes = self.estimate_probe_population(sp, n - 1, left.root.rows, &right.root);
+            repeat_inner(&mut right, left.root.rows, left.root.rows, probes);
         }
         let physical_pairs = if bound_by_outer || sp.rels[n - 1].lateral {
             right.root.rows
@@ -1341,7 +1461,16 @@ impl Engine {
         let inner_ordinal = order[n - 1];
         let bound_by_outer = sp.phys.rel_inl_bounds[inner_ordinal].is_some();
         let lateral = sp.rels[inner_ordinal].lateral;
-        let full_pairs = sat_mul(outer.root.rows, inner_per_call.root.rows);
+        let probes = self.estimate_probe_population(
+            sp,
+            inner_ordinal,
+            outer.root.rows,
+            &inner_per_call.root,
+        );
+        let full_pairs = probes.as_ref().map_or_else(
+            || sat_mul(outer.root.rows, inner_per_call.root.rows),
+            |p| p.delivered,
+        );
         let full_logical_pairs = sat_mul(outer.root.logical_rows, inner_per_call.root.logical_rows);
         let mut full_rows = full_pairs;
         let mut full_logical_rows = if bound_by_outer {
@@ -1422,23 +1551,18 @@ impl Engine {
         let mut inner = inner_per_call.clone();
         let mut visited_pairs = full_pairs;
         if bound_by_outer || lateral {
-            inner.root = inner.root.repeated(outer_calls);
-            inner.nodes = inner
-                .nodes
-                .iter()
-                .map(|node| node.repeated(outer_calls))
-                .collect();
+            repeat_inner(&mut inner, outer_calls, outer.root.rows, probes);
             visited_pairs = inner.root.rows;
         } else if outer_calls < outer.root.rows {
             visited_pairs = ceil_estimate_mul_div(outer_calls, full_pairs, outer.root.rows);
         }
 
         let mut root = outer.root.add(&inner.root);
-        if bound_by_outer
-            && outer_calls >= REPEATED_PROBE_THRESHOLD
-            && inner.root.units[UNIT_INDEX_FETCH] == 0
-        {
-            root.add_unit(UNIT_INDEX_FETCH, outer_calls);
+        if bound_by_outer && outer_calls >= REPEATED_PROBE_THRESHOLD {
+            root.add_unit(
+                UNIT_INDEX_FETCH,
+                (outer_calls - inner.root.units[UNIT_INDEX_FETCH]).max(0),
+            );
         }
         root.rows = delivered_rows;
         root.logical_rows = full_logical_rows;
@@ -1507,8 +1631,20 @@ impl Engine {
         let mut outer = self.estimate_relation(sp, outer_ordinal, ctx);
         let inner_per_call = self.estimate_relation(sp, inner_ordinal, ctx);
         let bound_by_outer = sp.phys.rel_inl_bounds[inner_ordinal].is_some();
-        let full_pairs = sat_mul(outer.root.rows, inner_per_call.root.rows);
-        let full_logical_pairs = sat_mul(outer.root.logical_rows, inner_per_call.root.logical_rows);
+        let probes = self.estimate_probe_population(
+            sp,
+            inner_ordinal,
+            outer.root.rows,
+            &inner_per_call.root,
+        );
+        let (full_pairs, full_logical_pairs) = if let Some(p) = &probes {
+            (p.delivered, p.delivered)
+        } else {
+            (
+                sat_mul(outer.root.rows, inner_per_call.root.rows),
+                sat_mul(outer.root.logical_rows, inner_per_call.root.logical_rows),
+            )
+        };
         let join = &sp.joins[0];
         let on = sp.join_on(0);
         let (mut full_rows, mut full_logical_rows) = self.estimate_join_rows(
@@ -1564,12 +1700,7 @@ impl Engine {
         let mut inner = inner_per_call.clone();
         let mut visited_pairs = full_pairs;
         if bound_by_outer {
-            inner.root = inner.root.repeated(outer_calls);
-            inner.nodes = inner
-                .nodes
-                .iter()
-                .map(|node| node.repeated(outer_calls))
-                .collect();
+            repeat_inner(&mut inner, outer_calls, outer.root.rows, probes);
             visited_pairs = inner.root.rows;
         } else if outer_calls < outer.root.rows {
             visited_pairs = ceil_estimate_mul_div(outer_calls, full_pairs, outer.root.rows);
@@ -1581,11 +1712,11 @@ impl Engine {
             outer.nodes[0] = outer.root.clone();
         }
         let mut root = outer.root.add(&inner.root);
-        if bound_by_outer
-            && outer_calls >= REPEATED_PROBE_THRESHOLD
-            && inner.root.units[UNIT_INDEX_FETCH] == 0
-        {
-            root.add_unit(UNIT_INDEX_FETCH, outer_calls);
+        if bound_by_outer && outer_calls >= REPEATED_PROBE_THRESHOLD {
+            root.add_unit(
+                UNIT_INDEX_FETCH,
+                (outer_calls - inner.root.units[UNIT_INDEX_FETCH]).max(0),
+            );
         }
         root.rows = delivered_rows;
         root.logical_rows = full_logical_rows;

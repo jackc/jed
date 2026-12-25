@@ -2880,6 +2880,46 @@ export type FkDependent = {
 // Earlier bindings lack final modes during selection. Their rows live on PlanRel.
 type EstimateCteContext = { base: number; modes: CteMode[]; bodies: EstimatedPlan[] };
 
+type ProbePopulation = {
+  calls: bigint;
+  reads: bigint;
+  rows: bigint;
+  filterNodes: bigint;
+  fetchHeight: bigint | null;
+};
+
+// An ordered prefix discounts both the number of probes and the rows they find.
+// The scan node owns the fetches and pushed filter, the join owns the ON work.
+function repeatJoinInner(
+  plan: EstimatedPlan,
+  calls: bigint,
+  probe: ProbePopulation | null,
+): EstimatedPlan {
+  const root = repeatPlanEstimate(plan.root, calls);
+  if (probe === null) {
+    return { root, nodes: plan.nodes.map((node) => repeatPlanEstimate(node, calls)) };
+  }
+  const prefix = (count: bigint) =>
+    calls === probe.calls ? count : ceilEstimateMultiplyDivide(count, calls, probe.calls);
+  const reads = prefix(probe.reads);
+  root.rows = prefix(probe.rows);
+  root.logicalRows = root.rows;
+  root.units[UNIT_STORAGE_ROW_READ] = reads;
+  root.units[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(probe.filterNodes, reads);
+  if (probe.fetchHeight !== null) {
+    // Only the descent repeats per call. Secondary table pages follow the hit count.
+    const perCall = plan.root.units;
+    const oldPages = saturatingEstimateMultiply(perCall[UNIT_STORAGE_ROW_READ]!, probe.fetchHeight);
+    const descent = perCall[UNIT_PAGE_READ]! - oldPages;
+    root.units[UNIT_INDEX_FETCH] = reads;
+    root.units[UNIT_PAGE_READ] = saturatingEstimateAdd(
+      saturatingEstimateMultiply(descent, calls),
+      saturatingEstimateMultiply(reads, probe.fetchHeight),
+    );
+  }
+  return leafEstimatedPlan(root);
+}
+
 // Internal selection predicate exported only from this implementation module so the per-core
 // invariant test can pin the fast-path boundary without adding anything to the public lib.ts API.
 export function singleValuesInsertEligible(candidateCount: number, hasConflict: boolean): boolean {
@@ -6309,13 +6349,13 @@ export class Engine {
   private estimateColumnStatistics(
     sp: SelectPlan,
     global: number,
-  ): { ordinal: number; statistics: CurrentColumnStatistics } | null {
+  ): { ordinal: number; statistics: CurrentColumnCounts } | null {
     for (let ordinal = 0; ordinal < sp.rels.length; ordinal++) {
       const rel = sp.rels[ordinal]!;
       if (global < rel.offset || global >= rel.offset + rel.colCount) continue;
       const scope = this.estimatePlanRelScope(rel);
       if (scope === null) return null;
-      const statistics = currentColumnStatistics(this, scope, global - rel.offset);
+      const statistics = currentColumnCounts(this, scope, global - rel.offset);
       return statistics === null ? null : { ordinal, statistics };
     }
     return null;
@@ -6402,18 +6442,7 @@ export class Engine {
         right.statistics.ndv !== null
       ) {
         const population = saturatingEstimateMultiply(left.statistics.rows, right.statistics.rows);
-        let denominator =
-          left.statistics.ndv > right.statistics.ndv ? left.statistics.ndv : right.statistics.ndv;
-        if (denominator < 1n) denominator = 1n;
-        // Only a top-level ON equality sees the reduced domains of two filtered
-        // inputs, and only when both base populations can cover the larger domain.
-        if (
-          joinPopulation > 0n &&
-          denominator <= left.statistics.rows &&
-          denominator <= right.statistics.rows &&
-          joinPopulation < denominator
-        )
-          denominator = joinPopulation;
+        const denominator = joinEqualityDomain(left.statistics, right.statistics, joinPopulation);
         let rows = ceilEstimateMultiplyDivide(
           left.statistics.nonnullRows,
           right.statistics.nonnullRows,
@@ -7022,6 +7051,69 @@ export class Engine {
     );
   }
 
+  // §10.1. Round sparse equality hits and pushed filters once across all
+  // probes. A leading key of a composite index qualifies, but is not unique.
+  private estimateProbePopulation(
+    sp: SelectPlan,
+    ordinal: number,
+    perCall: PlanEstimate,
+    calls: bigint,
+  ): ProbePopulation | null {
+    const bound = sp.phys.relINLBounds[ordinal];
+    if (
+      (bound?.kind !== "pk" && bound?.kind !== "index") ||
+      calls === 0n ||
+      perCall.units[UNIT_STORAGE_ROW_READ] === 0n
+    )
+      return null;
+    const key = bound.kind === "pk" ? bound.pk : bound.index;
+    if (key.eqCols.length !== 1 || key.range !== null) return null;
+    const sources = key.eqCols[0]!.srcs;
+    if (sources.length !== 1 || sources[0]!.kind !== "column") return null;
+    const rel = this.estimatePlanRelScope(sp.rels[ordinal]!);
+    if (rel === null) return null;
+    let column: number;
+    let unique: boolean;
+    if (bound.kind === "pk") {
+      const equality = bound.pk.eqCols[0]!;
+      if (equality.ranges.length !== 0) return null;
+      column = columnIndex(rel.table, equality.name);
+      if (column < 0) return null;
+      unique = bound.pk.memberCount === 1;
+    } else {
+      if (bound.index.countOnly || bound.index.endpoint !== undefined) return null;
+      const index = rel.table.indexes.find((idx) => idx.name === bound.index.nameKey);
+      if (index?.keys[0]?.kind !== "column" || index.predicate !== undefined) return null;
+      column = index.keys[0].column;
+      unique = index.unique && index.keys.length === 1;
+    }
+    const inner = currentColumnCounts(this, rel, column);
+    if (inner === null || inner.ndv === null) return null;
+    const sibling = this.estimateColumnStatistics(sp, sources[0]!.index);
+    if (sibling === null || sibling.ordinal === ordinal || sibling.statistics.ndv === null)
+      return null;
+    const outer = sibling.statistics;
+    const eligible = ceilEstimateMultiplyDivide(calls, outer.nonnullRows, outer.rows);
+    let reads = ceilEstimateMultiplyDivide(
+      eligible,
+      inner.nonnullRows,
+      joinEqualityDomain(outer, inner, 0n),
+    );
+    if (unique && reads > eligible) reads = eligible;
+    const survivors = perCall.logicalRows;
+    const domain = joinEqualityDomain(outer, inner, calls > survivors ? calls : survivors);
+    const nonnull = ceilEstimateMultiplyDivide(survivors, inner.nonnullRows, inner.rows);
+    const rows = ceilEstimateMultiplyDivide(eligible, nonnull, domain);
+    return {
+      calls,
+      reads,
+      rows: rows < reads ? rows : reads,
+      filterNodes: estimatorOperatorNodes(pushedFilter(sp, ordinal).glob),
+      fetchHeight:
+        bound.kind === "pk" ? null : BigInt(this.estimatorStore(rel.db, rel.table.name).height()),
+    };
+  }
+
   private estimateJoinTree(
     sp: SelectPlan,
     n: number,
@@ -7043,10 +7135,8 @@ export class Engine {
     const rightPerCallLogical = right.root.logicalRows;
     const boundByOuter = sp.phys.relINLBounds[n - 1] !== null;
     if (boundByOuter || sp.rels[n - 1]!.lateral === true) {
-      right = {
-        root: repeatPlanEstimate(right.root, left.root.rows),
-        nodes: right.nodes.map((node) => repeatPlanEstimate(node, left.root.rows)),
-      };
+      const probe = this.estimateProbePopulation(sp, n - 1, right.root, left.root.rows);
+      right = repeatJoinInner(right, left.root.rows, probe);
     }
     const physicalPairs =
       boundByOuter || sp.rels[n - 1]!.lateral === true
@@ -7110,12 +7200,19 @@ export class Engine {
     n: number,
     ctx: EstimateCteContext | null,
     outer: EstimatedPlan,
+    innerPerCall = this.estimateRelation(sp, sp.phys.relationOrder[n - 1]!, ctx),
   ): EstimatedPlan {
     const innerOrdinal = sp.phys.relationOrder[n - 1]!;
-    const innerPerCall = this.estimateRelation(sp, innerOrdinal, ctx);
     const boundByOuter = sp.phys.relINLBounds[innerOrdinal] !== null;
     const lateral = sp.rels[innerOrdinal]!.lateral;
-    const fullPairs = saturatingEstimateMultiply(outer.root.rows, innerPerCall.root.rows);
+    const probe = this.estimateProbePopulation(
+      sp,
+      innerOrdinal,
+      innerPerCall.root,
+      outer.root.rows,
+    );
+    const fullPairs =
+      probe?.rows ?? saturatingEstimateMultiply(outer.root.rows, innerPerCall.root.rows);
     let fullLogicalRows = saturatingEstimateMultiply(
       outer.root.logicalRows,
       innerPerCall.root.logicalRows,
@@ -7193,10 +7290,7 @@ export class Engine {
     let inner = innerPerCall;
     let visitedPairs = fullPairs;
     if (boundByOuter || lateral) {
-      inner = {
-        root: repeatPlanEstimate(inner.root, outerCalls),
-        nodes: inner.nodes.map((node) => repeatPlanEstimate(node, outerCalls)),
-      };
+      inner = repeatJoinInner(innerPerCall, outerCalls, probe);
       visitedPairs = inner.root.rows;
     } else if (outerCalls < outer.root.rows) {
       visitedPairs = ceilEstimateMultiplyDivide(outerCalls, fullPairs, outer.root.rows);
@@ -7206,9 +7300,9 @@ export class Engine {
     if (
       boundByOuter &&
       outerCalls >= REPEATED_PROBE_THRESHOLD &&
-      inner.root.units[UNIT_INDEX_FETCH] === 0n
+      inner.root.units[UNIT_INDEX_FETCH]! < outerCalls
     ) {
-      addPlanUnit(root, UNIT_INDEX_FETCH, outerCalls);
+      addPlanUnit(root, UNIT_INDEX_FETCH, outerCalls - inner.root.units[UNIT_INDEX_FETCH]!);
     }
     root.rows = deliveredRows;
     root.logicalRows = fullLogicalRows;
@@ -7242,11 +7336,21 @@ export class Engine {
     sp: SelectPlan,
     relations: number,
     prefix: PlanEstimate,
+    estimates?: Map<ScanBound | null, EstimatedPlan>,
   ): PlanEstimate & { cost: bigint } {
+    // Each appended base access has a stable bound for this search. Only
+    // its single scan is reusable. Reprice the probe series at this prefix.
+    const ordinal = sp.phys.relationOrder[relations - 1]!;
+    const bound = sp.phys.relINLBounds[ordinal] ?? sp.phys.relBounds[ordinal]!;
+    let leaf = estimates?.get(bound);
+    if (leaf === undefined) {
+      leaf = this.estimateRelation(sp, ordinal, null);
+      estimates?.set(bound, leaf);
+    }
     const root =
       relations === 1
-        ? this.estimateRelation(sp, sp.phys.relationOrder[0]!, null).root
-        : this.estimateNWayJoinStep(sp, relations, null, { root: prefix, nodes: [] }).root;
+        ? leaf.root
+        : this.estimateNWayJoinStep(sp, relations, null, { root: prefix, nodes: [] }, leaf).root;
     return { ...root, cost: planEstimateCost(root) };
   }
 
@@ -7256,17 +7360,19 @@ export class Engine {
     const outerOrdinal = physicalRelOrdinal(sp, 0);
     const innerOrdinal = physicalRelOrdinal(sp, 1);
     const outer = this.estimateRelation(sp, outerOrdinal, ctx);
-    let inner = this.estimateRelation(sp, innerOrdinal, ctx);
-    const innerPerCall = {
-      root: clonePlanEstimate(inner.root),
-      nodes: inner.nodes.map(clonePlanEstimate),
-    };
+    const innerPerCall = this.estimateRelation(sp, innerOrdinal, ctx);
     const boundByOuter = sp.phys.relINLBounds[innerOrdinal] !== null;
-    const fullPairs = saturatingEstimateMultiply(outer.root.rows, innerPerCall.root.rows);
-    const fullLogicalPairs = saturatingEstimateMultiply(
-      outer.root.logicalRows,
-      innerPerCall.root.logicalRows,
+    const probe = this.estimateProbePopulation(
+      sp,
+      innerOrdinal,
+      innerPerCall.root,
+      outer.root.rows,
     );
+    const fullPairs =
+      probe?.rows ?? saturatingEstimateMultiply(outer.root.rows, innerPerCall.root.rows);
+    const fullLogicalPairs =
+      probe?.rows ??
+      saturatingEstimateMultiply(outer.root.logicalRows, innerPerCall.root.logicalRows);
     const on = joinOn(sp, 0);
     let fullRows = fullPairs;
     let fullLogicalRows = fullLogicalPairs;
@@ -7317,12 +7423,10 @@ export class Engine {
       }
     }
 
+    let inner = innerPerCall;
     let visitedPairs = fullPairs;
     if (boundByOuter) {
-      inner = {
-        root: repeatPlanEstimate(inner.root, outerCalls),
-        nodes: inner.nodes.map((node) => repeatPlanEstimate(node, outerCalls)),
-      };
+      inner = repeatJoinInner(innerPerCall, outerCalls, probe);
       visitedPairs = inner.root.rows;
     } else if (outerCalls < outer.root.rows) {
       visitedPairs = ceilEstimateMultiplyDivide(outerCalls, fullPairs, outer.root.rows);
@@ -7337,9 +7441,9 @@ export class Engine {
     if (
       boundByOuter &&
       outerCalls >= REPEATED_PROBE_THRESHOLD &&
-      inner.root.units[UNIT_INDEX_FETCH] === 0n
+      inner.root.units[UNIT_INDEX_FETCH]! < outerCalls
     ) {
-      addPlanUnit(root, UNIT_INDEX_FETCH, outerCalls);
+      addPlanUnit(root, UNIT_INDEX_FETCH, outerCalls - inner.root.units[UNIT_INDEX_FETCH]!);
     }
     root.rows = deliveredRows;
     root.logicalRows = fullLogicalRows;
@@ -40620,12 +40724,15 @@ function estimatorPairedRange(lhs: RExpr, rhs: RExpr): boolean {
   return a !== null && b !== null && a.lower !== b.lower && rexprEqShifted(a.operand, b.operand, 0);
 }
 
-type CurrentColumnStatistics = {
+type CurrentColumnCounts = {
   rows: bigint;
   nullRows: bigint;
   nonnullRows: bigint;
   ndv: bigint | null;
   averageWidth: bigint | null;
+};
+
+type CurrentColumnStatistics = CurrentColumnCounts & {
   mcv: { key: Uint8Array; rows: bigint }[];
   // The bounds share the snapshot's immutable fact, like the MCV keys.
   histogram: StatisticsValue[];
@@ -40633,6 +40740,20 @@ type CurrentColumnStatistics = {
   interpolates: boolean;
   completeMcv: boolean;
 };
+
+// Only reduce a filtered equality's domain when both base populations
+// can cover the larger domain (§7.3). The caller requires both NDV facts.
+function joinEqualityDomain(
+  left: CurrentColumnCounts,
+  right: CurrentColumnCounts,
+  population: bigint,
+): bigint {
+  let domain = left.ndv! > right.ndv! ? left.ndv! : right.ndv!;
+  if (domain < 1n) domain = 1n;
+  if (population > 0n && population < domain && domain <= left.rows && domain <= right.rows)
+    return population;
+  return domain;
+}
 
 type GroupSplit = { buckets: bigint; common: bigint; commonRows: bigint; rows: bigint };
 
@@ -40765,12 +40886,14 @@ function statisticsScale(n: bigint, numerator: bigint, denominator: bigint): big
   return scaleEstimateCeil(n, { numerator, denominator });
 }
 
-function currentColumnStatistics(
+// Join search and hash width only need counts. Avoid scaling a column's MCVs
+// for every occurrence of an equality in the candidate inventory.
+function currentColumnCounts(
   engine: Engine,
   rel: ScopeRel,
   column: number,
-): CurrentColumnStatistics | null {
-  const fact = engine.estimatorColumnStatistics(rel.db, rel.table.name, column);
+  fact = engine.estimatorColumnStatistics(rel.db, rel.table.name, column),
+): CurrentColumnCounts | null {
   if (fact === undefined) return null;
   const rows = engine.estimatorStore(rel.db, rel.table.name).count() ?? 0n;
   if (fact.analyzedRows === 0n && rows !== 0n) return null;
@@ -40797,10 +40920,22 @@ function currentColumnStatistics(
     analyzedNonnull === 0n
       ? null
       : fact.widthSum / analyzedNonnull + (fact.widthSum % analyzedNonnull === 0n ? 0n : 1n);
-  let remaining = nonnullRows;
+  return { rows, nullRows, nonnullRows, ndv, averageWidth };
+}
+
+function currentColumnStatistics(
+  engine: Engine,
+  rel: ScopeRel,
+  column: number,
+): CurrentColumnStatistics | null {
+  const fact = engine.estimatorColumnStatistics(rel.db, rel.table.name, column);
+  if (fact === undefined) return null;
+  const counts = currentColumnCounts(engine, rel, column, fact);
+  if (counts === null) return null;
+  let remaining = counts.nonnullRows;
   let sampledMcvRows = 0;
   const mcv = fact.mcv.map((entry) => {
-    let scaled = statisticsScale(rows, BigInt(entry.frequency), BigInt(fact.sampleRows));
+    let scaled = statisticsScale(counts.rows, BigInt(entry.frequency), BigInt(fact.sampleRows));
     if (scaled > remaining) scaled = remaining;
     remaining -= scaled;
     sampledMcvRows += entry.frequency;
@@ -40809,11 +40944,7 @@ function currentColumnStatistics(
     return { key: entry.value.key, rows: scaled };
   });
   return {
-    rows,
-    nullRows,
-    nonnullRows,
-    ndv,
-    averageWidth,
+    ...counts,
     mcv,
     histogram: fact.histogram,
     interpolates: statisticsInterpolates(rel.table.columns[column]!.type),
@@ -41144,6 +41275,9 @@ function statisticsBoundSourceSelectivity(
   source: RExpr,
   engine: Engine,
 ): Selectivity | null {
+  if (source.kind === "column" || source.kind === "outerColumn") {
+    return statisticsGenericEquality(op, currentColumnCounts(engine, rel, column));
+  }
   const current = currentColumnStatistics(engine, rel, column);
   if (current === null) return null;
   if (estimatorIsNull(source)) return { kind: "zero" };
@@ -41154,15 +41288,18 @@ function statisticsBoundSourceSelectivity(
   const probe = statisticsLiteralProbe(source, rel, column, engine);
   if (probe !== null)
     return statisticsSelectivity(statisticsComparisonRows(current, op, probe), current.rows);
-  // An unbound parameter or a runtime outer/sibling column: the generic estimate.
-  if (source.kind === "param" || source.kind === "column" || source.kind === "outerColumn") {
-    if (op !== "eq" || current.ndv === null) return null;
-    return statisticsSelectivity(
-      statisticsScale(current.nonnullRows, 1n, current.ndv < 1n ? 1n : current.ndv),
-      current.rows,
-    );
-  }
-  return null;
+  return source.kind === "param" ? statisticsGenericEquality(op, current) : null;
+}
+
+function statisticsGenericEquality(
+  op: BinaryOp,
+  current: CurrentColumnCounts | null,
+): Selectivity | null {
+  if (op !== "eq" || current === null || current.ndv === null) return null;
+  return statisticsSelectivity(
+    statisticsScale(current.nonnullRows, 1n, current.ndv < 1n ? 1n : current.ndv),
+    current.rows,
+  );
 }
 
 function statisticsBoundTermsSelectivity(

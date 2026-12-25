@@ -4,7 +4,7 @@
 #MISE depends=["ts:lock_build"]
 #USAGE flag "--smoke" help="Check answers, profiles and requests without timing"
 #USAGE flag "--time-ms <ms>" help="Target per timing phase and pass (default 100)"
-#USAGE flag "--filter <names>" help="Comma-separated where_pushdown_join, join_selective_start_9 (defaults), issues_release (needs indexed medium data)"
+#USAGE flag "--filter <names>" help="Comma-separated where_pushdown_join, join_selective_start_9 (defaults), join_sparse_probes, issues_release (needs indexed medium data)"
 #USAGE flag "--request <json>" help="Override the edited request with a JSON array for one filtered case"
 
 require "open3"
