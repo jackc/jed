@@ -124,6 +124,7 @@ import type {
 } from "./ast.ts";
 import {
   customParamValues,
+  deferReplayProbe,
   frequencyParam,
   planForMemo,
   type PlanReuse,
@@ -267,6 +268,13 @@ import {
   isClass,
 } from "./layout.ts";
 import { mergeHashJoinPlan, optimizeSelect } from "./optimize.ts";
+import {
+  captureChoices,
+  checkPlanRequest,
+  type PlanRequest,
+  replayableRoot,
+  unsupportedPlan,
+} from "./plan_replay.ts";
 import {
   ctasColumns,
   ctasQueryStatement,
@@ -29209,7 +29217,13 @@ export class Engine {
       const rel = scope.rels[i]!;
       if (rel.catalogTable !== undefined) scope.rels[i] = { ...rel, table: rel.catalogTable };
     }
+    if (sel.planRequest) {
+      if (!replayableRoot(plan)) unsupportedPlan();
+      if (ptypes.types.length > 0 && deferReplayProbe()) return plan;
+      plan.planRequest = sel.planRequest;
+    }
     optimizeSelect(plan, scope.rels, this.readSnap(), this);
+    if (sel.planRequest) checkPlanRequest(plan, sel.planRequest);
     return plan;
   }
 
@@ -31824,7 +31838,12 @@ export class Engine {
     params: Value[],
     holder: ScanCacheHolder | null,
   ): Steps<BuiltRows | null> {
-    if (stmt.kind !== "select" || this.stmtIsWriteWithViews(stmt, holder)) return null;
+    if (stmt.kind !== "select") return null;
+    if (this.stmtIsWriteWithViews(stmt, holder)) {
+      // A newly expanded view must not route replay to a materialized write.
+      if (stmt.planRequest) unsupportedPlan();
+      return null;
+    }
     const snap = this.readSnap();
     // The cache entry's identity key: the shared core when this engine belongs to one, else the bare
     // Engine itself (the low-level tooling path — object identity is GC-safe in JS, so a bare engine
@@ -32017,6 +32036,7 @@ export class Engine {
     const plan = this.session.capturePlan
       ? (captured ?? withPlanValues(bound, () => this.captureQuery(sp)))
       : undefined;
+    const planChoices = plan ? captureChoices(sp) : undefined;
     if (pullStreamingScanEligible(sp)) {
       // Resolve the scan bound (the PK pushdown, if any) and the up-front cost block. An empty bound
       // (e.g. pk = NULL) admits no row.
@@ -32096,6 +32116,7 @@ export class Engine {
         columnTypes: resultTypes,
         cursor: Cursor.streaming(source),
         plan,
+        planChoices,
         finishPlan:
           plan && actual
             ? (count) => {
@@ -32148,6 +32169,7 @@ export class Engine {
       columnTypes: resultTypes,
       cursor: Cursor.streaming(source),
       plan,
+      planChoices,
       finishPlan: plan ? (count) => snap.finishPlan(plan, meter.accrued, count) : undefined,
     };
   }
@@ -54233,6 +54255,7 @@ export type OrderSlot = {
 // SelectPlan is a resolved SELECT, executable against an outer-row environment (the execute half
 // of the old runSelect, lifted to a value so a correlated subquery can re-run it per outer row).
 export type SelectPlan = {
+  planRequest?: PlanRequest;
   kind: "select";
   rels: PlanRel[];
   joins: PlanJoin[];
@@ -54432,6 +54455,8 @@ function selectActualRelNode(rel: PlanRel): string {
 // after the resolve half has built the logical plan. A zero-valued PhysicalPlan is always correct —
 // the executor then full-scans and eager-sorts.
 export type PhysicalPlan = {
+  // First requested step with no legal candidate, before installing a winner.
+  unavailableStep?: number;
   // Physical input position to logical source ordinal for P7's selected two-relation orientation.
   // Empty preserves source order for every plan outside that slice.
   relationOrder: number[];
@@ -54540,7 +54565,12 @@ function joinFoldOperand(e: RExpr): boolean {
 type GroupProbe = { inner: number; on: RExpr; hash: HashJoinPlan };
 export type HashJoinPlan = { keys: HashJoinKey[] };
 export type HashJoinKey = { left: number; right: number; type: Type };
-export type PhysicalJoinStep = { onIndices: number[]; hashJoin: HashJoinPlan | null };
+export type PhysicalJoinStep = {
+  onIndices: number[];
+  hashJoin: HashJoinPlan | null;
+  // INL inventory for replay. Authored ON ordinal (zero-based), or -1 for WHERE.
+  probeOn?: number;
+};
 
 // SetOpPlan is a resolved set operation: both operands planned with the same parent scope, the
 // unified output types, and the trailing ORDER BY / LIMIT / OFFSET resolved by output column.
@@ -54650,6 +54680,7 @@ export type PlanNode = Readonly<
 const planFrames = new WeakMap<readonly PlanNode[], number[]>();
 export type DeferredPlan = { plan?: readonly PlanNode[] };
 export type BuiltRows = {
+  planChoices?: readonly string[];
   columnNames: string[];
   columnTypes: string[];
   cursor: Cursor;

@@ -2272,6 +2272,7 @@ type hashJoinPlan struct {
 }
 
 type physicalJoinStep struct {
+	probeOn   int // N-way INL inventory for plan capture (-1 for WHERE)
 	onIndices []int
 	hashJoin  *hashJoinPlan
 }

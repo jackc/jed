@@ -302,6 +302,7 @@ field ExecutionStats.ActualCost int64
 field ExecutionStats.ActualRows int64
 field ExecutionStats.Complete bool
 field ExecutionStats.Plan []PlanNode
+field ExecutionStats.PlanChoices []string
 field HostColumn.Name string
 field HostColumn.Type string
 field HostGinOpclass.ComponentID string
@@ -753,6 +754,7 @@ method (*Session) MaxTempStorageBytes() int
 method (*Session) PageSize() uint32
 method (*Session) Path() string
 method (*Session) Prepare(string) (*PreparedStatement, error)
+method (*Session) PrepareWithPlan(string, []string) (*PreparedStatement, error)
 method (*Session) Privileges() *Privileges
 method (*Session) Query(context.Context, string, ...any) (*Rows, error)
 method (*Session) QueryPrepared(context.Context, *PreparedStatement, ...any) (*Rows, error)

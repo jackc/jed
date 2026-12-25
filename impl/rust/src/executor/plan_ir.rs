@@ -720,6 +720,8 @@ pub(crate) struct HashJoinPlan {
 }
 
 pub(crate) struct PhysicalJoinStep {
+    /// Authored ON that provided a sibling probe. None for a WHERE probe.
+    pub(crate) inl_on: Option<usize>,
     pub(crate) on_indices: Vec<usize>,
     pub(crate) hash_join: Option<HashJoinPlan>,
 }

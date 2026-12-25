@@ -58,6 +58,7 @@ export type RuntimeReply =
   | { version: typeof RUNTIME_VERSION; id: number; ok: false; error: WireError };
 
 export type QueryReply = {
+  planChoices?: ExecutionStats["planChoices"];
   plan?: ExecutionStats["plan"];
   cursor: number;
   columnNames: string[];

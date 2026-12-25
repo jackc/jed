@@ -956,3 +956,26 @@ test("a small worker transport budget drops optional plan metadata without losin
     await db.close();
   }
 });
+
+test("worker replay sends root choices with cursor metadata and enforces edited requests", async () => {
+  const { db, connection } = harness(createMemoryDatabase());
+  await connection.call("open");
+  try {
+    const s = await db.session({ capturePlan: true, maxCost: 100000n, lifetimeMaxCost: 1000000n });
+    await s.execute("CREATE TABLE t (id bigint PRIMARY KEY)");
+    await s.execute("INSERT INTO t VALUES (1),(2)");
+    const sql = "SELECT id FROM t WHERE id = 1";
+    const stmt = await s.prepareWithPlan(sql, ["v1", "1 scan full"]);
+    const rows = await stmt.query();
+    assert.deepEqual(rows.stats.planChoices, ["v1", "1 scan full"]);
+    assert.equal((await rows.next()).done, false);
+    assert.equal((await rows.next()).done, true);
+    await stmt.close();
+    const invalid = await s.prepareWithPlan(sql, ["v1", "2 scan full"]);
+    await assert.rejects(invalid.query(), /22023/);
+    await invalid.close();
+    await s.close();
+  } finally {
+    await db.close();
+  }
+});

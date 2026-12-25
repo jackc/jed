@@ -62,6 +62,12 @@ Two stages that look planner-shaped deliberately are **not** in the planner:
   streaming/spill invariance contracts — [streaming.md §6](streaming.md),
   [spill.md §6](spill.md)); plan choice changes both.
 
+[Diagnostic plan requests](plan-replay.md) restrict stage 3's candidate
+inventory for one root SELECT. Resolve and rewrite remain authoritative.
+A position specified by the caller precedes connected-extension pruning,
+driver selection and cost comparison. No forced plan can supply its own
+predicates, bounds or estimates.
+
 ## 2. Stage 1 — the logical plan
 
 Resolve builds the logical plan: the FROM scope (tables, CTEs, SRFs, derived tables,

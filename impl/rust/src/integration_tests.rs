@@ -235,6 +235,8 @@ mod pageservice_codec;
 mod params;
 #[path = "../tests/plan_cache.rs"]
 mod plan_cache;
+#[path = "../tests/plan_replay.rs"]
+mod plan_replay;
 #[path = "../tests/point_lookup.rs"]
 mod point_lookup;
 #[path = "../tests/privileges.rs"]

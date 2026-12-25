@@ -104,6 +104,7 @@ import {
   Statement as ErgoStatement,
 } from "./ergonomic.ts";
 import { type ManifestEntry, metaChecksum, parseCommitMeta } from "./commit_manifest.ts";
+import { parsePlanRequest, unsupportedPlan } from "./plan_replay.ts";
 import type { BlockStore } from "./blockstore.ts";
 import { EngineError, engineError } from "./errors.ts";
 import { MemoryBlockStore } from "./memoryblockstore.ts";
@@ -3688,6 +3689,7 @@ export class Session {
         null,
         built.plan,
         built.finishPlan,
+        built.planChoices,
       );
       rows.attachPin(() => {
         this.engine.openStreams--;
@@ -3753,6 +3755,24 @@ export class Session {
       return new PreparedStatement(this.engine.parse(sql));
     } catch (e) {
       this.engine.failOpenBlock(); // a parse error inside an open block aborts it (transactions.md §6)
+      throw e;
+    }
+  }
+
+  /** Prepare a read SELECT with strict diagnostic scan and join choices. */
+  prepareStatementWithPlan(sql: string, request: readonly string[]): PreparedStatement {
+    const stmt = this.prepareStatement(sql);
+    try {
+      if (
+        stmt.ast.kind !== "select" ||
+        !stmt.scHolder.astRead ||
+        stmt.ast.from?.values !== undefined
+      )
+        unsupportedPlan();
+      stmt.ast.planRequest = parsePlanRequest(request);
+      return stmt;
+    } catch (e) {
+      this.engine.failOpenBlock();
       throw e;
     }
   }

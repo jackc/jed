@@ -10,6 +10,7 @@
 // is expression-only this slice (it cannot be stored).
 import type { Decimal } from "./decimal.ts";
 import { engineError } from "./errors.ts";
+import type { PlanRequest } from "./plan_replay.ts";
 import type { FkKeyedTarget } from "./executor.ts";
 import type { OnCommitAction } from "./catalog.ts";
 import { intervalQualifier } from "./interval.ts";
@@ -1557,6 +1558,8 @@ export function forEachGroupExpr(item: GroupItem, f: (e: Expr) => void): void {
 // (grammar.md §9); null means the clause is absent.
 export type Select = {
   kind: "select";
+  // Only attached to the root by prepareStatementWithPlan, never by SQL.
+  planRequest?: PlanRequest;
   // SELECT DISTINCT — deduplicate the projected output rows (NULL-safe), applied after
   // ORDER BY and before LIMIT/OFFSET (spec/design/grammar.md §11).
   distinct: boolean;

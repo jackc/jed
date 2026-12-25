@@ -379,6 +379,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
   private delivered = 0;
   private exhausted = false;
   private plan: ExecutionStats["plan"] = [];
+  private readonly planChoices: ExecutionStats["planChoices"];
   private finalPlan?: ExecutionStats["plan"];
 
   get stats(): ExecutionStats {
@@ -386,6 +387,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
       actualRows: this.delivered,
       actualCost: this.cost,
       complete: this.exhausted,
+      planChoices: this.planChoices,
       plan: this.exhausted ? (this.finalPlan ?? this.plan) : this.plan,
     };
   }
@@ -420,6 +422,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
     this.columnTypes = result.columnTypes;
     this.rowsAffected = result.rowsAffected;
     this.cost = result.cost;
+    this.planChoices = Object.freeze(result.planChoices ?? []);
     if (result.plan) this.plan = result.plan;
   }
 
@@ -938,6 +941,15 @@ export class AsyncPreparedStatement {
 
 export class AsyncSession extends AsyncHandle {
   private closing?: Promise<void>;
+
+  /** Prepare a SELECT with strict diagnostic access and join choices. */
+  async prepareWithPlan(sql: string, request: readonly string[]): Promise<AsyncPreparedStatement> {
+    const { statement } = (await this.call("prepareWithPlan", { sql, request })) as {
+      statement: number;
+    };
+    return new AsyncPreparedStatement(this.connection, statement, this.sessionId);
+  }
+
   async begin(writable = true): Promise<AsyncTransaction> {
     const { transaction } = (await this.call("begin", { writable })) as { transaction: number };
     return new AsyncTransaction(this.connection, this.sessionId!, transaction);

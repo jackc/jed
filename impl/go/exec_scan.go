@@ -329,6 +329,10 @@ func (db *engine) estimatorInputsMatch(sp *selectPlan, want []estimatorInputSign
 // under full drain (streaming.md §6).
 func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*Rows, bool, error) {
 	if stmt.Select == nil || db.queryIsWrite(stmt, sc) {
+		// A catalog change can route a SELECT through a mutating view.
+		if stmt.Select != nil && stmt.Select.request != nil {
+			return nil, false, unsupportedReplay()
+		}
 		return nil, false, nil
 	}
 	// Cache HIT: the statement still belongs to the same shared Database and every ordered base
@@ -442,7 +446,9 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 		sp = custom.sel
 		customReusable = sc != nil && sensitive && !cp.uncacheable && db.planCacheable(sp)
 	}
-	db.prepareSpecialization(probe, ptys)
+	if stmt.Select.request == nil || sp == probe {
+		db.prepareSpecialization(probe, ptys)
+	}
 	if sp != probe {
 		db.prepareSpecialization(sp, ptys)
 	}

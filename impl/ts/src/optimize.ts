@@ -54,6 +54,7 @@ import { emptyPlanEstimate, type PlanEstimate } from "./estimator.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
 import { BYTEA_HOST, layoutGistScalar, layoutInClass, sigName } from "./host_type.ts";
 import { hasEquality } from "./layout.ts";
+import { matchesDecision, probeMethod, scanIdentityForBound } from "./plan_replay.ts";
 import { accessPredicate, pushedFilter, pushdownSafe, whereContradiction } from "./rewrite.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { isAttachmentScope } from "./session.ts";
@@ -480,7 +481,18 @@ function ruleCostedSingleRelationPipeline(
 
   let winner: SingleRelationPipelineCandidate | null = null;
   let winnerCost = 0n;
+  const requested = plan.planRequest?.[0];
   for (const candidate of pipelines) {
+    if (
+      requested &&
+      !matchesDecision(
+        requested,
+        0,
+        candidate.pkReverse || candidate.indexOrder?.reverse ? "reverse" : "scan",
+        candidate.identity,
+      )
+    )
+      continue;
     const trial: SelectPlan = {
       ...plan,
       phys: {
@@ -504,7 +516,10 @@ function ruleCostedSingleRelationPipeline(
       winnerCost = cost;
     }
   }
-  if (winner === null) return;
+  if (winner === null) {
+    if (requested) plan.phys.unavailableStep = 1;
+    return;
+  }
   plan.phys.relBounds[0] = winner.bound;
   plan.phys.pkOrdered = winner.pkOrdered;
   plan.phys.pkReverse = winner.pkReverse;
@@ -617,8 +632,17 @@ function ruleCostedTwoRelationJoin(
 
   let winner: TwoRelationCandidate | null = null;
   let winnerCost = 0n;
+  const driver = plan.planRequest?.[0];
+  const join = plan.planRequest?.[1];
+  let matchedDriver = false;
   for (const candidate of candidates) {
     const [outer, inner] = candidate.order;
+    if (driver) {
+      if (!matchesDecision(driver, outer, "scan", candidate.outerIdentity)) continue;
+      matchedDriver = true;
+      if (join && !matchesDecision(join, inner, candidate.algorithm, candidate.innerIdentity))
+        continue;
+    }
     const relBounds: (ScanBound | null)[] = [null, null];
     const relINLBounds: (ScanBound | null)[] = [null, null];
     relBounds[outer] = candidate.outerBound;
@@ -648,7 +672,10 @@ function ruleCostedTwoRelationJoin(
       winnerCost = cost;
     }
   }
-  if (winner === null) return;
+  if (winner === null) {
+    if (driver) plan.phys.unavailableStep = matchedDriver ? 2 : 1;
+    return;
+  }
   const [outer, inner] = winner.order;
   plan.phys.relationOrder = reversible ? [...winner.order] : [];
   plan.phys.relBounds = [null, null];
@@ -854,8 +881,11 @@ function expandJoinSearchState(
   const ready = readyJoinOns(deps, present);
   const extensions = [];
   let connected = false;
+  // Restrict the source before connected-extension pruning. A requested
+  // disconnected step can be legal even when a different source has a key.
+  const requested = plan.planRequest?.[state.order.length];
   for (const inner of allowed) {
-    if (present[inner]) continue;
+    if (present[inner] || (requested && requested.ordinal !== inner)) continue;
     const onIndices = ready[inner]!;
     const inl: { candidate: ScanCandidate; onIndex: number }[] = [];
     for (const onIndex of onIndices) {
@@ -895,6 +925,11 @@ function expandJoinSearchState(
       return access !== 0 ? access : a.onIndex - b.onIndex;
     });
     for (const choice of inl) {
+      if (
+        requested &&
+        !matchesDecision(requested, inner, probeMethod(choice.onIndex), choice.candidate.identity)
+      )
+        continue;
       const candidate = cloneJoinSearchState(state);
       candidate.order.push(inner);
       candidate.access.push({
@@ -903,12 +938,15 @@ function expandJoinSearchState(
         inl: true,
         onIndex: choice.onIndex,
       });
-      candidate.steps.push({ hashJoin: null, onIndices });
+      candidate.steps.push({ hashJoin: null, onIndices, probeOn: choice.onIndex });
       refreshJoinSearchState(plan, candidate, eng);
       out.push(candidate);
     }
     for (const access of scans[inner]!) {
-      if (hashJoin !== null) {
+      if (
+        hashJoin !== null &&
+        (!requested || matchesDecision(requested, inner, "hash", access.identity))
+      ) {
         const candidate = cloneJoinSearchState(state);
         candidate.order.push(inner);
         candidate.access.push({
@@ -921,6 +959,7 @@ function expandJoinSearchState(
         refreshJoinSearchState(plan, candidate, eng);
         out.push(candidate);
       }
+      if (requested && !matchesDecision(requested, inner, "nested", access.identity)) continue;
       const candidate = cloneJoinSearchState(state);
       candidate.order.push(inner);
       candidate.access.push({
@@ -934,6 +973,7 @@ function expandJoinSearchState(
       out.push(candidate);
     }
   }
+  if (requested && out.length === 0) plan.phys.unavailableStep = state.order.length + 1;
   out.sort(compareJoinSearchState);
   return out;
 }
@@ -996,6 +1036,7 @@ function greedyJoinStarts(
   const drivers: JoinSearchState[] = [];
   let first: JoinSearchState | null = null;
   for (const ordinal of island) {
+    if (plan.planRequest && ordinal !== plan.planRequest[0]!.ordinal) continue;
     let best: JoinSearchState | null = null;
     for (const access of scans[ordinal]!) {
       const candidate = initialJoinSearchState(plan, rels, ordinal, access, snap, eng);
@@ -1035,6 +1076,17 @@ function searchJoinIsland(
   for (const ordinal of island) {
     scans[ordinal] = inventoryJoinScanCandidates(plan, rels[ordinal]!, snap, eng);
   }
+  const driver = plan.planRequest?.[0];
+  if (driver) {
+    const accesses = scans[driver.ordinal]?.filter((access) =>
+      matchesDecision(driver, driver.ordinal, "scan", access.identity),
+    );
+    if (!accesses?.length) {
+      plan.phys.unavailableStep = 1;
+      return null;
+    }
+    scans[driver.ordinal] = accesses;
+  }
   function completionCost(state: JoinSearchState): bigint {
     if (state.order.length !== plan.rels.length) return state.estimate.cost;
     installJoinSearchState(plan, state);
@@ -1052,6 +1104,7 @@ function searchJoinIsland(
       insertJoinFrontier(frontiers[joinFrontierIndex(0, prefix.satisfiesQueryOrder)]!, prefix);
     } else {
       for (const ordinal of island) {
+        if (driver && ordinal !== driver.ordinal) continue;
         for (const access of scans[ordinal]!) {
           const state = initialJoinSearchState(plan, rels, ordinal, access, snap, eng);
           insertJoinFrontier(
@@ -1138,24 +1191,6 @@ function searchJoinIsland(
     }
   }
   return winner;
-}
-
-function scanIdentityForBound(bound: ScanBound | null): ScanCandidateIdentity {
-  if (bound === null) return { kind: "full", indexName: "" };
-  switch (bound.kind) {
-    case "pk":
-      return { kind: "pk", indexName: "" };
-    case "index":
-      return { kind: "btree", indexName: bound.index.nameKey };
-    case "gin":
-      return { kind: "gin", indexName: bound.gin.nameKey };
-    case "gist":
-      return { kind: "gist", indexName: bound.gist.nameKey };
-    case "pkSet":
-      return { kind: "pk_interval", indexName: "" };
-    case "indexSet":
-      return { kind: "index_interval", indexName: bound.indexSet.nameKey };
-  }
 }
 
 function appendFixedJoinRelation(

@@ -431,6 +431,9 @@ type ExecutionStats struct {
 	// Plan is empty unless CapturePlan is enabled and a plan is available.
 	// The first node holds the statement estimates.
 	Plan []PlanNode
+	// PlanChoices describes the root accesses and joins for PrepareWithPlan.
+	// Empty when capture is disabled or the query is outside the replay subset.
+	PlanChoices []string
 }
 
 func (r *Rows) finishPlan() {
@@ -513,7 +516,7 @@ func (r *Rows) snapshotPlan() []PlanNode {
 func (r *Rows) Stats() ExecutionStats {
 	return ExecutionStats{
 		ActualRows: r.delivered, ActualCost: r.Cost(), Complete: r.exhausted,
-		Plan: r.snapshotPlan(),
+		Plan: r.snapshotPlan(), PlanChoices: r.snapshotChoices(),
 	}
 }
 

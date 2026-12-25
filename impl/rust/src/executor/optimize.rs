@@ -84,7 +84,10 @@ type OwnedCandidates = Rc<Vec<(ScanCandidateIdentity, Option<ScanBound>)>>;
 /// index-nested-loop probe) the relations joined before it, none of which the search changes, so
 /// each is built once per search and its bounds cloned out.
 #[derive(Default)]
-struct NwayInventoryMemo {
+struct NwayInventoryMemo<'a> {
+    /// Root-only constraints and the longest prefix admitted so far.
+    request: &'a [PlanStep],
+    matched: usize,
     /// Precomputed in authored order. A missing ON has no dependencies.
     dependencies: Vec<Vec<usize>>,
     scan: HashMap<usize, OwnedCandidates>,
@@ -97,7 +100,17 @@ struct NwayInventoryMemo {
     relation: HashMap<(usize, JoinSearchAccess, Vec<usize>), Rc<crate::estimator::EstimatedPlan>>,
 }
 
-impl NwayInventoryMemo {
+impl NwayInventoryMemo<'_> {
+    fn driver_allowed(&mut self, ordinal: usize, identity: &ScanCandidateIdentity) -> bool {
+        if let Some(driver) = self.request.first() {
+            if !driver.accepts(ordinal, PlanMethod::Scan, identity) {
+                return false;
+            }
+            self.matched = 1;
+        }
+        true
+    }
+
     /// The ordinary scan candidates of relation `ordinal`, in inventory order.
     fn scan(&mut self, plan: &SelectPlan, scope: &Scope<'_>, ordinal: usize) -> OwnedCandidates {
         self.scan
@@ -208,7 +221,12 @@ impl Engine {
     /// `rel_inl_bounds`. `scope` is the resolve scope — the rules need the `&Table` references
     /// (and the attachment flag) the owned plan deliberately drops (`PlanRel` carries only names,
     /// so the plan outlives the scope).
-    pub(crate) fn optimize_select(&self, plan: &mut SelectPlan, scope: &Scope<'_>) {
+    pub(crate) fn optimize_select(
+        &self,
+        plan: &mut SelectPlan,
+        scope: &Scope<'_>,
+        request: &[PlanStep],
+    ) -> Result<()> {
         // Single-table order selection can price the prefix through DISTINCT ON.
         // Other shapes still sort and deduplicate the complete result (planner.md §4).
         if plan.distinct_on > 0 && (plan.rels.len() != 1 || plan.is_agg || plan.has_window) {
@@ -216,31 +234,41 @@ impl Engine {
             let limit = plan.limit.take();
             let offset = plan.offset.take();
             let distinct_on = std::mem::take(&mut plan.distinct_on);
-            self.optimize_select_rules(plan, scope);
+            self.optimize_select_rules(plan, scope, request)?;
             plan.order = order;
             plan.limit = limit;
             plan.offset = offset;
             plan.distinct_on = distinct_on;
-            return;
+        } else {
+            self.optimize_select_rules(plan, scope, request)?;
         }
-        self.optimize_select_rules(plan, scope);
+        if !request.is_empty() {
+            plan.verify_plan_request(request)?;
+        }
+        Ok(())
     }
 
-    fn optimize_select_rules(&self, plan: &mut SelectPlan, scope: &Scope<'_>) {
+    fn optimize_select_rules(
+        &self,
+        plan: &mut SelectPlan,
+        scope: &Scope<'_>,
+        request: &[PlanStep],
+    ) -> Result<()> {
         let single_inventory = self.rule_scan_bounds(plan, scope);
         self.rule_index_nested_loop(plan, scope);
         self.rule_hash_join(plan, scope);
         self.rule_order_by_pk_scan(plan, scope);
         self.rule_order_by_index_scan(plan, scope);
-        self.rule_costed_single_relation_pipeline(plan, scope, single_inventory);
-        self.rule_costed_two_relation_join(plan, scope);
-        self.rule_costed_nway_join(plan, scope);
+        self.rule_costed_single_relation_pipeline(plan, scope, single_inventory, request.first());
+        self.rule_costed_two_relation_join(plan, scope, request)?;
+        self.rule_costed_nway_join(plan, scope, request)?;
         self.rule_join_pk_ordered(plan, scope);
         self.rule_order_by_limit_top_k(plan);
         if let Some(nearest) = self.gist_nearest_plan(plan, scope) {
             plan.phys.nearest = Some(nearest);
             plan.phys.top_k = None;
         }
+        Ok(())
     }
 
     /// Select the deterministic two-input in-memory hash operator after INL has had first refusal.
@@ -271,9 +299,14 @@ impl Engine {
     }
 
     /// P7's exhaustive two-base INNER/CROSS selector.
-    fn rule_costed_two_relation_join(&self, plan: &mut SelectPlan, scope: &Scope<'_>) {
+    fn rule_costed_two_relation_join(
+        &self,
+        plan: &mut SelectPlan,
+        scope: &Scope<'_>,
+        request: &[PlanStep],
+    ) -> Result<()> {
         if scope.rels.len() != 2 || plan.rels.len() != 2 || plan.joins.len() != 1 {
-            return;
+            return Ok(());
         }
         // A LEFT edge or a non-base driver fixes the orientation, but a staged
         // sibling probe still competes with building the inner once.
@@ -283,7 +316,7 @@ impl Engine {
                 .iter()
                 .all(|r| !r.lateral && r.srf.is_none() && r.cte.is_none() && r.derived.is_none());
         if !reversible && (plan.phys.rel_inl_bounds[1].is_none() || plan.rels[0].lateral) {
-            return;
+            return Ok(());
         }
 
         struct Candidate {
@@ -364,8 +397,24 @@ impl Engine {
             ordinary[outer] =
                 inventory_join_scan_candidates(plan, &scope.rels[outer], scope.catalog);
         }
-        if candidates.is_empty() {
-            return;
+        if let Some(driver) = request.first() {
+            candidates.retain(|c| driver.accepts(c.order[0], PlanMethod::Scan, &c.outer_identity));
+            if candidates.is_empty() {
+                return Err(unavailable_plan_step(0));
+            }
+            if let Some(step) = request.get(1) {
+                candidates.retain(|c| {
+                    let method = match c.algorithm {
+                        JoinSearchAlgorithm::Inl => PlanMethod::Inl,
+                        JoinSearchAlgorithm::Nested => PlanMethod::Nested,
+                        JoinSearchAlgorithm::Hash => PlanMethod::Hash,
+                    };
+                    step.accepts(c.order[1], method, &c.inner_identity)
+                });
+                if candidates.is_empty() {
+                    return Err(unavailable_plan_step(1));
+                }
+            }
         }
         candidates.sort_by(|a, b| {
             a.order
@@ -425,14 +474,20 @@ impl Engine {
                 .then(|| self.hash_join_plan_for(plan, scope, outer, inner))
                 .flatten();
         }
+        Ok(())
     }
 
     /// P8's bounded deterministic N-way left-deep island search. Semantic fences remain fixed in
     /// source order; each maximal all-base INNER/CROSS run on either side is searched independently.
-    fn rule_costed_nway_join(&self, plan: &mut SelectPlan, scope: &Scope<'_>) {
+    fn rule_costed_nway_join(
+        &self,
+        plan: &mut SelectPlan,
+        scope: &Scope<'_>,
+        request: &[PlanStep],
+    ) -> Result<()> {
         let n = plan.rels.len();
         if n < 3 || scope.rels.len() != n || plan.joins.len() + 1 != n {
-            return;
+            return Ok(());
         }
         let segments = join_search_segments(plan);
         if !segments
@@ -440,7 +495,7 @@ impl Engine {
             .any(|segment| matches!(segment, JoinSearchSegment::Island(_)))
             && plan.phys.rel_inl_bounds.iter().all(Option::is_none)
         {
-            return;
+            return Ok(());
         }
         let legacy_access: Vec<_> = (0..n)
             .map(|ordinal| {
@@ -461,6 +516,7 @@ impl Engine {
             .collect();
 
         let memo = &mut NwayInventoryMemo {
+            request,
             dependencies: (0..plan.joins.len())
                 .map(|i| join_on_dependencies(plan, i))
                 .collect(),
@@ -489,20 +545,24 @@ impl Engine {
                 )),
             };
             if state.is_none() {
-                return;
+                if !request.is_empty() {
+                    return Err(unavailable_plan_step(memo.matched));
+                }
+                return Ok(());
             }
         }
-        let Some(winner) = state else { return };
+        let Some(winner) = state else { return Ok(()) };
         self.install_nway_state(plan, scope, memo, &winner);
         plan.phys.join_pk_ordered =
             winner.satisfies_query_order && self.join_pk_ordered_for_candidate(plan, scope);
+        Ok(())
     }
 
     fn search_nway_island(
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        memo: &mut NwayInventoryMemo,
+        memo: &mut NwayInventoryMemo<'_>,
         prefix: Option<JoinSearchState>,
         island: &[usize],
     ) -> Option<JoinSearchState> {
@@ -517,7 +577,7 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        memo: &mut NwayInventoryMemo,
+        memo: &mut NwayInventoryMemo<'_>,
         ordinal: usize,
         identity: ScanCandidateIdentity,
     ) -> JoinSearchState {
@@ -537,7 +597,7 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        memo: &mut NwayInventoryMemo,
+        memo: &mut NwayInventoryMemo<'_>,
         prefix: Option<JoinSearchState>,
         island: &[usize],
     ) -> Option<JoinSearchState> {
@@ -551,6 +611,9 @@ impl Engine {
             for &ordinal in island {
                 let identities = memo.scan(plan, scope, ordinal);
                 for (identity, _) in identities.iter().cloned() {
+                    if !memo.driver_allowed(ordinal, &identity) {
+                        continue;
+                    }
                     let state = self.initial_nway_state(plan, scope, memo, ordinal, identity);
                     let index = frontier_index(
                         nway_island_mask(&state, island),
@@ -600,7 +663,7 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        memo: &mut NwayInventoryMemo,
+        memo: &mut NwayInventoryMemo<'_>,
         state: &JoinSearchState,
     ) -> i64 {
         if state.order.len() != plan.rels.len() {
@@ -616,7 +679,7 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        memo: &mut NwayInventoryMemo,
+        memo: &mut NwayInventoryMemo<'_>,
         prefix: Option<JoinSearchState>,
         island: &[usize],
     ) -> Option<JoinSearchState> {
@@ -632,7 +695,11 @@ impl Engine {
                 let scans = memo.scan(plan, scope, ordinal);
                 if let Some(driver) = scans
                     .iter()
-                    .map(|(id, _)| self.initial_nway_state(plan, scope, memo, ordinal, id.clone()))
+                    .filter_map(|(id, _)| {
+                        memo.driver_allowed(ordinal, id).then(|| {
+                            self.initial_nway_state(plan, scope, memo, ordinal, id.clone())
+                        })
+                    })
                     .min_by(compare_nway_cost)
                 {
                     drivers.push(driver);
@@ -687,7 +754,7 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        memo: &mut NwayInventoryMemo,
+        memo: &mut NwayInventoryMemo<'_>,
         state: Option<JoinSearchState>,
         ordinal: usize,
         access: JoinSearchAccess,
@@ -758,7 +825,7 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        memo: &mut NwayInventoryMemo,
+        memo: &mut NwayInventoryMemo<'_>,
         state: &JoinSearchState,
         allowed: &[usize],
     ) -> Vec<JoinSearchState> {
@@ -770,8 +837,11 @@ impl Engine {
         let ready = ready_join_ons(&memo.dependencies, &present);
         let mut extensions = Vec::new();
         let mut connected = false;
+        // A constrained source is the only extension to consider for this
+        // position. This also admits deliberately disconnected products.
+        let requested = memo.request.get(state.order.len());
         for &inner in allowed {
-            if present[inner] {
+            if present[inner] || requested.is_some_and(|step| step.ordinal != inner) {
                 continue;
             }
             let on_indices = &ready[inner];
@@ -804,6 +874,11 @@ impl Engine {
             inl_choices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             inl_choices.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
             for (identity, on_index) in inl_choices {
+                if requested.is_some_and(|step| {
+                    !step.accepts(inner, PlanMethod::Probe(on_index), &identity)
+                }) {
+                    continue;
+                }
                 let mut candidate = state.clone();
                 candidate.order.push(inner);
                 candidate
@@ -819,7 +894,9 @@ impl Engine {
 
             let identities = memo.scan(plan, scope, inner);
             for (identity, _) in identities.iter().cloned() {
-                if has_hash {
+                if has_hash
+                    && requested.is_none_or(|step| step.accepts(inner, PlanMethod::Hash, &identity))
+                {
                     let mut candidate = state.clone();
                     candidate.order.push(inner);
                     candidate
@@ -832,6 +909,10 @@ impl Engine {
                     self.refresh_nway_state(plan, scope, memo, &mut candidate);
                     out.push(candidate);
                 }
+                if requested.is_some_and(|step| !step.accepts(inner, PlanMethod::Nested, &identity))
+                {
+                    continue;
+                }
                 let mut candidate = state.clone();
                 candidate.order.push(inner);
                 candidate.access.push(JoinSearchAccess::Ordinary(identity));
@@ -842,6 +923,9 @@ impl Engine {
                 self.refresh_nway_state(plan, scope, memo, &mut candidate);
                 out.push(candidate);
             }
+        }
+        if requested.is_some() && !out.is_empty() {
+            memo.matched = state.order.len() + 1;
         }
         out.sort_by(compare_nway_state);
         out
@@ -854,7 +938,7 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        memo: &mut NwayInventoryMemo,
+        memo: &mut NwayInventoryMemo<'_>,
         state: &mut JoinSearchState,
     ) {
         let last = state.order.len() - 1;
@@ -885,7 +969,7 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        memo: &mut NwayInventoryMemo,
+        memo: &mut NwayInventoryMemo<'_>,
         state: &JoinSearchState,
         position: usize,
     ) {
@@ -934,6 +1018,10 @@ impl Engine {
             })
             .flatten();
         PhysicalJoinStep {
+            inl_on: match &state.access[position + 1] {
+                JoinSearchAccess::Inl { on_index, .. } => *on_index,
+                JoinSearchAccess::Ordinary(_) => None,
+            },
             on_indices: step.on_indices.clone(),
             hash_join,
         }
@@ -943,7 +1031,7 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        memo: &mut NwayInventoryMemo,
+        memo: &mut NwayInventoryMemo<'_>,
         state: &JoinSearchState,
     ) {
         debug_assert_eq!(state.order.len(), plan.rels.len());
@@ -1102,7 +1190,7 @@ fn nway_island_mask(state: &JoinSearchState, island: &[usize]) -> usize {
         })
 }
 
-fn scan_bound_identity(bound: Option<&ScanBound>) -> ScanCandidateIdentity {
+pub(super) fn scan_bound_identity(bound: Option<&ScanBound>) -> ScanCandidateIdentity {
     let (kind, index_name) = match bound {
         None => (ScanCandidateKind::Full, String::new()),
         Some(ScanBound::Pk(_)) => (ScanCandidateKind::Pk, String::new()),
@@ -1396,6 +1484,7 @@ impl Engine {
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
         inventory: Option<Vec<OwnedPipelineAccess>>,
+        request: Option<&PlanStep>,
     ) {
         if scope.rels.len() != 1
             || plan.rels.len() != 1
@@ -1521,6 +1610,12 @@ impl Engine {
 
         let mut winner: Option<(i64, PipelineCandidate)> = None;
         for mut candidate in pipelines {
+            if request.is_some_and(|step| {
+                let method = PlanMethod::scan(candidate.pk_reverse, candidate.index_order.as_ref());
+                !step.accepts(0, method, &candidate.identity)
+            }) {
+                continue;
+            }
             plan.phys.rel_bounds[0] = candidate.bound.take();
             plan.phys.pk_ordered = candidate.pk_ordered;
             plan.phys.pk_reverse = candidate.pk_reverse;

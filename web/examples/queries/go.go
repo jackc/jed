@@ -122,7 +122,8 @@ WHERE i.id IS NULL`
 
 	// Query + the MapRows iterator (Go 1.23+) maps each row to a struct by column name and ranges
 	// them; the cursor closes on loop exit, and a stream error surfaces as the loop's err.
-	rows, err := db.Query(ctx, "SELECT id, title FROM issues ORDER BY id")
+	const list = "SELECT id, title FROM issues ORDER BY id"
+	rows, err := session.Query(ctx, list)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -131,5 +132,14 @@ WHERE i.id IS NULL`
 			log.Fatal(err)
 		}
 		fmt.Printf("%d: %s\n", issue.ID, issue.Title)
+	}
+
+	// Replay the same access path. Unavailable choices fail before execution.
+	replay, err := session.PrepareWithPlan(list, rows.Stats().PlanChoices)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := session.ExecPrepared(ctx, replay); err != nil {
+		log.Fatal(err)
 	}
 }

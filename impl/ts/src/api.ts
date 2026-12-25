@@ -113,8 +113,11 @@ export type ExecutionStats = {
   readonly complete: boolean;
   /** The first node holds the statement estimates. Empty if unavailable or disabled. */
   readonly plan: readonly PlanNode[];
+  /** Strict v1 scan and join choices. Empty when disabled or unsupported. */
+  readonly planChoices: readonly string[];
 };
 const noPlan: readonly PlanNode[] = Object.freeze([]);
+const noChoices: readonly string[] = Object.freeze([]);
 
 // Rows is a cursor over a query's rows (spec/design/api.md §4). It is a thin wrapper over a Cursor
 // pull source (cursor.ts) and is iterable (for..of yields one Value[] per row). As of S1 the
@@ -134,6 +137,7 @@ export class Rows implements Iterable<Value[]> {
   private exhausted = false;
   private stopped = false;
   private plan: readonly PlanNode[] | DeferredPlan;
+  private readonly planChoices: readonly string[];
   private finishPlan?: (count: bigint) => readonly PlanNode[];
 
   get stats(): ExecutionStats {
@@ -141,6 +145,7 @@ export class Rows implements Iterable<Value[]> {
       actualRows: this.delivered,
       actualCost: this.cost,
       complete: this.exhausted,
+      planChoices: this.planChoices,
       plan: "length" in this.plan ? this.plan : (this.plan.plan ?? noPlan),
     };
   }
@@ -180,7 +185,9 @@ export class Rows implements Iterable<Value[]> {
     rowsAffected: number | null,
     plan: readonly PlanNode[] | DeferredPlan = noPlan,
     finishPlan?: (count: bigint) => readonly PlanNode[],
+    planChoices: readonly string[] = noChoices,
   ) {
+    this.planChoices = planChoices;
     this.plan = plan;
     this.finishPlan = finishPlan;
     this.columnNames = columnNames;
@@ -374,6 +381,7 @@ function* queryStmtSteps(
           null,
           scanned.plan,
           scanned.finishPlan,
+          scanned.planChoices,
         ),
       );
     }

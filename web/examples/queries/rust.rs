@@ -77,7 +77,8 @@ WHERE i.id IS NULL";
         capture_plan: true,
         ..SessionOptions::default()
     });
-    let mut rows = session.query("SELECT count(*) FROM issues", &[])?;
+    let sql = "SELECT count(*) FROM issues";
+    let mut rows = session.query(sql, &[])?;
     for row in rows.by_ref() {
         println!("{:?}", row?);
     }
@@ -89,6 +90,9 @@ WHERE i.id IS NULL";
                 op.node, op.detail, op.estimated_rows, op.actual_rows, op.estimated_cost, op.actual_cost
             );
         }
+        // Replay the same access path with ordinary cost limits.
+        let replay = session.prepare_with_plan(sql, stats.plan_choices)?;
+        session.execute_prepared(&replay, &[])?;
     }
 
     Ok(())

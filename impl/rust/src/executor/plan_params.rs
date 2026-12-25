@@ -36,6 +36,18 @@ thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
 }
 
+/// A parameterized plan request needs a bound inventory. Keep the probe
+/// for parameter types and relation signatures, then use the custom memo.
+pub(super) fn defer_replay_probe() -> bool {
+    FRAMES.with(|frames| match frames.borrow_mut().last_mut() {
+        Some(Frame::Probe { sensitive, .. }) => {
+            *sensitive = true;
+            true
+        }
+        _ => false,
+    })
+}
+
 /// The plan-time constant of bound parameter `i`, or `None` when the value is unavailable (a probe
 /// frame — which records the statement as parameter-sensitive — no frame, or a value with no
 /// literal form).

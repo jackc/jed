@@ -34,28 +34,28 @@ func relationColumnRange(plan *selectPlan, ordinal int) columnRanges {
 // (ruleOrderByPkScan); ruleJoinPkOrdered reads relBounds[0] and relINLBounds. rels is the resolve
 // scope's relation list — the rules need the *catTable pointers the owned plan deliberately drops
 // (planRel carries only names, so the plan outlives the scope).
-func (db *engine) optimizeSelect(plan *selectPlan, rels []scopeRel) {
+func (db *engine) optimizeSelect(plan *selectPlan, rels []scopeRel, replay *planReplay) {
 	// Single-table order selection can price the prefix through DISTINCT ON.
 	// Other shapes still sort and deduplicate the complete result (planner.md §4).
 	if plan.distinctOn > 0 && (len(plan.rels) != 1 || plan.isAgg || plan.hasWindow) {
 		order, limit, offset, distinctOn := plan.order, plan.limit, plan.offset, plan.distinctOn
 		plan.order, plan.limit, plan.offset, plan.distinctOn = nil, nil, nil, 0
-		db.optimizeSelectRules(plan, rels)
+		db.optimizeSelectRules(plan, rels, replay)
 		plan.order, plan.limit, plan.offset, plan.distinctOn = order, limit, offset, distinctOn
 		return
 	}
-	db.optimizeSelectRules(plan, rels)
+	db.optimizeSelectRules(plan, rels, replay)
 }
 
-func (db *engine) optimizeSelectRules(plan *selectPlan, rels []scopeRel) {
+func (db *engine) optimizeSelectRules(plan *selectPlan, rels []scopeRel, replay *planReplay) {
 	db.ruleScanBounds(plan, rels)
 	db.ruleIndexNestedLoop(plan, rels)
 	db.ruleHashJoin(plan, rels)
 	db.ruleOrderByPkScan(plan, rels)
 	db.ruleOrderByIndexScan(plan, rels)
-	db.ruleCostedSingleRelationPipeline(plan, rels)
-	db.ruleCostedTwoRelationJoin(plan, rels)
-	db.ruleCostedNWayJoin(plan, rels)
+	db.ruleCostedSingleRelationPipeline(plan, rels, replay)
+	db.ruleCostedTwoRelationJoin(plan, rels, replay)
+	db.ruleCostedNWayJoin(plan, rels, replay)
 	db.ruleJoinPkOrdered(plan, rels)
 	db.ruleOrderByLimitTopK(plan, rels)
 	db.ruleGistNearest(plan, rels)
@@ -340,7 +340,7 @@ type singleRelationPipelineCandidate struct {
 // adds missing order-only B-tree top-N walks, and selects the minimum cumulative scheduled estimate
 // through LIMIT/OFFSET. Sort bookkeeping remains unmetered: an incompatible order simply leaves the
 // ordinary blocking Sort in the trial plan. Exact ties retain canonical access-kind/name order.
-func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scopeRel) {
+func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scopeRel, replay *planReplay) {
 	if len(rels) != 1 || len(plan.rels) != 1 || plan.rels[0].srf != nil || plan.rels[0].cte != nil ||
 		plan.rels[0].derived != nil {
 		return
@@ -417,7 +417,10 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 	})
 
 	winner, winnerCost := -1, int64(0)
-	for i := range pipelines {
+	for i, pipe := range pipelines {
+		if replay != nil && !replay.accept(0, 0, planScanMethod(pipe.pkReverse, pipe.indexOrder), pipe.identity) {
+			continue
+		}
 		trial := *plan
 		trial.phys = plan.phys
 		trial.phys.relBounds = append([]*scanBound(nil), plan.phys.relBounds...)
@@ -493,7 +496,7 @@ func compareScanIdentity(a, b scanCandidateIdentity) int {
 
 // A LEFT edge or a non-base driver fixes the orientation, but its staged probe still
 // competes with building the inner once. Only two base INNER/CROSS inputs may swap.
-func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel) {
+func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel, replay *planReplay) {
 	if len(rels) != 2 || len(plan.rels) != 2 || len(plan.joins) != 1 {
 		return
 	}
@@ -519,6 +522,9 @@ func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel) {
 		outer, inner := order[0], order[1]
 		hash := buildHashJoinPlan(plan, rels, outer, inner)
 		for _, oc := range ordinary[outer] {
+			if replay != nil && !replay.accept(0, outer, "scan", oc.identity) {
+				continue
+			}
 			for _, ic := range ordinary[inner] {
 				base := twoRelationCandidate{
 					order: order, outerIdentity: oc.identity, innerIdentity: ic.identity,
@@ -563,6 +569,9 @@ func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel) {
 
 	winner, winnerCost := -1, int64(0)
 	for i, candidate := range candidates {
+		if replay != nil && !replay.accept(1, candidate.order[1], planJoinMethod(candidate.algorithm, false, 0), candidate.innerIdentity) {
+			continue
+		}
 		trial := *plan
 		trial.phys = plan.phys
 		// An explicit two-input permutation selects the INNER-only executor.
@@ -584,6 +593,9 @@ func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel) {
 		if winner == -1 || cost < winnerCost {
 			winner, winnerCost = i, cost
 		}
+	}
+	if winner < 0 {
+		return
 	}
 	selected := candidates[winner]
 	if len(orders) == 2 {
@@ -784,7 +796,7 @@ func (db *engine) installJoinSearchState(plan *selectPlan, state joinSearchState
 	}
 	plan.phys.joinSteps = make([]physicalJoinStep, len(state.steps))
 	for position, step := range state.steps {
-		plan.phys.joinSteps[position] = physicalJoinStep{onIndices: step.onIndices, hashJoin: step.hash}
+		plan.phys.joinSteps[position] = physicalJoinStep{probeOn: state.access[position+1].onIndex, onIndices: step.onIndices, hashJoin: step.hash}
 	}
 	plan.phys.pkOrdered, plan.phys.pkReverse, plan.phys.joinPkOrdered = false, false, false
 	plan.phys.indexOrder, plan.phys.topK = nil, nil
@@ -825,7 +837,16 @@ func (db *engine) nwayDriverSatisfiesOrder(plan *selectPlan, rels []scopeRel, dr
 	return ok && !reverse
 }
 
-func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state joinSearchState, allowed []int, deps [][]int, scans [][]scanCandidate) []joinSearchState {
+func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state joinSearchState, allowed []int, deps [][]int, scans [][]scanCandidate, replay *planReplay) []joinSearchState {
+	position := len(state.order)
+	if replay != nil && position < len(replay.request) {
+		// Limit the inventory before the connected-extension heuristic.
+		ordinal := replay.request[position].ordinal
+		if ordinal >= len(plan.rels) {
+			return nil
+		}
+		allowed = []int{ordinal}
+	}
 	n := len(plan.rels)
 	present := make([]bool, n)
 	var siblingColumns columnRanges
@@ -880,6 +901,9 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 			return inl[i].onIndex < inl[j].onIndex
 		})
 		for _, choice := range inl {
+			if replay != nil && !replay.accept(position, inner, planJoinMethod(joinAlgorithmINL, true, choice.onIndex), choice.candidate.identity) {
+				continue
+			}
 			candidate := cloneJoinSearchState(state)
 			candidate.order = append(candidate.order, inner)
 			candidate.access = append(candidate.access, joinSearchAccess{identity: choice.candidate.identity, bound: choice.candidate.bound, inl: true, onIndex: choice.onIndex})
@@ -888,13 +912,16 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 			out = append(out, candidate)
 		}
 		for _, access := range scans[inner] {
-			if ext.hash != nil {
+			if ext.hash != nil && (replay == nil || replay.accept(position, inner, "hash", access.identity)) {
 				candidate := cloneJoinSearchState(state)
 				candidate.order = append(candidate.order, inner)
 				candidate.access = append(candidate.access, joinSearchAccess{identity: access.identity, bound: access.bound, onIndex: -1})
 				candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmHash, hash: ext.hash, onIndices: onIndices})
 				db.refreshJoinSearchState(plan, &candidate)
 				out = append(out, candidate)
+			}
+			if replay != nil && !replay.accept(position, inner, "nested", access.identity) {
+				continue
 			}
 			candidate := cloneJoinSearchState(state)
 			candidate.order = append(candidate.order, inner)
@@ -995,12 +1022,26 @@ func (db *engine) greedyJoinStarts(plan *selectPlan, rels []scopeRel, island []i
 	return starts
 }
 
-func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *joinSearchState, island []int) (joinSearchState, bool) {
+func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *joinSearchState, island []int, replay *planReplay) (joinSearchState, bool) {
 	deps := joinDependencies(plan)
 	// Ordinary access depends on the relation and query, never the prefix.
 	scans := make([][]scanCandidate, len(rels))
 	for _, ordinal := range island {
 		scans[ordinal] = inventoryJoinScanCandidates(plan, rels[ordinal], db)
+	}
+	drivers := island
+	if replay != nil {
+		ordinal := replay.request[0].ordinal
+		if ordinal >= len(rels) {
+			return joinSearchState{}, false
+		}
+		scans[ordinal] = slices.DeleteFunc(scans[ordinal], func(c scanCandidate) bool {
+			return !replay.accept(0, ordinal, "scan", c.identity)
+		})
+		if len(scans[ordinal]) == 0 {
+			return joinSearchState{}, false
+		}
+		drivers = []int{ordinal}
 	}
 	var winner joinSearchState
 	var winnerCost int64
@@ -1023,7 +1064,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 			firstSize = 0
 			insertJoinFrontier(&frontiers[joinFrontierIndex(0, prefix.satisfiesQueryOrder)], cloneJoinSearchState(*prefix))
 		} else {
-			for _, ordinal := range island {
+			for _, ordinal := range drivers {
 				for _, access := range scans[ordinal] {
 					state := db.initialJoinSearchState(plan, rels, ordinal, access)
 					idx := joinFrontierIndex(joinIslandMask(state, island), state.satisfiesQueryOrder)
@@ -1039,7 +1080,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 				for _, ordered := range []bool{false, true} {
 					states := append([]joinSearchState(nil), frontiers[joinFrontierIndex(mask, ordered)]...)
 					for _, state := range states {
-						for _, candidate := range db.expandJoinSearchState(plan, rels, state, island, deps, scans) {
+						for _, candidate := range db.expandJoinSearchState(plan, rels, state, island, deps, scans, replay) {
 							idx := joinFrontierIndex(joinIslandMask(candidate, island), candidate.satisfiesQueryOrder)
 							insertJoinFrontier(&frontiers[idx], candidate)
 						}
@@ -1061,7 +1102,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 			starts = []joinSearchState{*prefix}
 			target += len(prefix.order)
 		} else {
-			starts = db.greedyJoinStarts(plan, rels, island, scans)
+			starts = db.greedyJoinStarts(plan, rels, drivers, scans)
 		}
 		// Try the selective start first. Without LIMIT, a losing
 		// prefix can never make up the difference (§10.3).
@@ -1071,7 +1112,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 				if haveWinner && plan.limit == nil && state.estimate.cost() > winnerCost {
 					return winner, true
 				}
-				next := db.expandJoinSearchState(plan, rels, state, island, deps, scans)
+				next := db.expandJoinSearchState(plan, rels, state, island, deps, scans, replay)
 				if len(next) == 0 {
 					return joinSearchState{}, false
 				}
@@ -1132,7 +1173,7 @@ func (db *engine) appendFixedJoinRelation(plan *selectPlan, rels []scopeRel, pre
 	return state
 }
 
-func (db *engine) ruleCostedNWayJoin(plan *selectPlan, rels []scopeRel) {
+func (db *engine) ruleCostedNWayJoin(plan *selectPlan, rels []scopeRel, replay *planReplay) {
 	n := len(plan.rels)
 	if n < 3 || len(rels) != n || len(plan.joins)+1 != n {
 		return
@@ -1172,7 +1213,7 @@ func (db *engine) ruleCostedNWayJoin(plan *selectPlan, rels []scopeRel) {
 			haveState = true
 		} else {
 			var ok bool
-			state, ok = db.searchJoinIsland(plan, rels, prefix, segment.island)
+			state, ok = db.searchJoinIsland(plan, rels, prefix, segment.island, replay)
 			if !ok {
 				return
 			}

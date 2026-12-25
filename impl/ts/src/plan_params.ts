@@ -57,6 +57,15 @@ function top(): Frame | undefined {
   return frames[frames.length - 1];
 }
 
+// A requested access may depend on a bound value. Keep only the
+// metadata from the typing probe and use the custom plan memo.
+export function deferReplayProbe(): boolean {
+  const f = top();
+  if (!f || f.custom) return false;
+  f.sensitive = true;
+  return true;
+}
+
 // paramValue is bound parameter i's value for the estimator, or null when it is unavailable (a probe
 // frame — which records the statement as parameter-sensitive — or no frame).
 export function paramValue(i: number): Value | null {

@@ -874,15 +874,22 @@ impl Engine {
         params: &[Value],
         cache: Option<&PreparedCache>,
     ) -> Result<Option<Rows>> {
-        if !self.session.capture_plan {
-            return self.open_scan(ast, params, cache);
+        let read = if self.session.capture_plan {
+            let previous = self
+                .explain_actual
+                .replace(Some(ActualCostProfile::default()));
+            let read = self.open_scan(ast, params, cache);
+            self.explain_actual.replace(previous);
+            read?
+        } else {
+            self.open_scan(ast, params, cache)?
+        };
+        // A view can change write classification on refresh. Strict requests
+        // must never fall through to deferred execution or a materialized write.
+        if read.is_none() && cache.is_some_and(|c| !c.request.is_empty()) {
+            return Err(unsupported_plan_request());
         }
-        let previous = self
-            .explain_actual
-            .replace(Some(ActualCostProfile::default()));
-        let read = self.open_scan(ast, params, cache);
-        self.explain_actual.replace(previous);
-        read
+        Ok(read)
     }
 
     fn open_scan(
@@ -899,6 +906,10 @@ impl Engine {
         if self.query_is_write(ast, cache) {
             return Ok(None);
         }
+        let request = cache.map_or(&[][..], |c| c.request.as_ref());
+        let plan_root = |ptypes: &mut ParamTypes| {
+            self.plan_select_pushed(sel, None, &[], ptypes, Vec::new(), request)
+        };
         let cache = cache.map(|c| &c.scan);
         let from_committed = {
             let snap = self.read_snap();
@@ -965,14 +976,10 @@ impl Engine {
                         (plan, 0)
                     }
                     None => {
-                        let qe = QueryExpr::Select(Box::new(sel.clone()));
                         let mut ptypes = ParamTypes::default();
-                        let (planned, reuse) = plan_params::plan_for_memo(&bound_params, || {
-                            self.plan_query(&qe, None, &[], &mut ptypes)
-                        });
-                        let QueryPlan::Select(mut sp) = planned? else {
-                            return Ok(None);
-                        };
+                        let (planned, reuse) =
+                            plan_params::plan_for_memo(&bound_params, || plan_root(&mut ptypes));
+                        let mut sp = planned?;
                         if self.session.capture_plan {
                             captured = plan_params::with_values(&bound_params, || {
                                 self.capture_select(&sp)
@@ -1004,22 +1011,20 @@ impl Engine {
                         (plan, subquery_cost)
                     }
                 };
-                if let Some(mut rows) =
-                    self.build_scan_rows(plan, bound_params, subquery_cost, metadata)?
-                {
-                    rows.plan = captured;
-                    return Ok(Some(rows));
-                }
+                return self.open_planned_scan(
+                    plan,
+                    bound_params,
+                    subquery_cost,
+                    metadata,
+                    captured,
+                );
             }
         }
         // MISS: plan in a probe frame, bind, and plan again with the values when the probe read one
         // (estimator.md §6.1).
-        let qe = QueryExpr::Select(Box::new(sel.clone()));
         let mut planning = plan_params::begin();
         let mut ptypes = ParamTypes::default();
-        let QueryPlan::Select(probe) = self.plan_query(&qe, None, &[], &mut ptypes)? else {
-            return Ok(None); // set-op / VALUES / WITH — a scan lane does not cover it
-        };
+        let probe = plan_root(&mut ptypes)?;
         let uncacheable = ptypes.uncacheable;
         let ptys = ptypes.finalize()?;
         let labels = param_labels(ptys.len());
@@ -1027,9 +1032,7 @@ impl Engine {
         let (sensitive, null_read) = planning.probe_facts();
         let custom = if planning.bind(&bound_params) {
             let mut ptypes = ParamTypes::default();
-            let QueryPlan::Select(sp) = self.plan_query(&qe, None, &[], &mut ptypes)? else {
-                return Ok(None);
-            };
+            let sp = plan_root(&mut ptypes)?;
             Some((sp, ptypes.uncacheable))
         } else {
             None
@@ -1127,9 +1130,26 @@ impl Engine {
                 memo: std::cell::RefCell::new(memo),
             });
         }
+        self.open_planned_scan(plan, bound_params, subquery_cost, metadata, captured)
+    }
+
+    fn open_planned_scan(
+        &self,
+        plan: std::rc::Rc<SelectPlan>,
+        bound_params: Vec<Value>,
+        subquery_cost: i64,
+        metadata: ResultMetadata,
+        captured: Option<std::rc::Rc<[crate::PlanNode]>>,
+    ) -> Result<Option<Rows>> {
+        let choices = if self.session.capture_plan {
+            plan.plan_choices()
+        } else {
+            Vec::new()
+        };
         let mut result = self.build_scan_rows(plan, bound_params, subquery_cost, metadata)?;
         if let Some(rows) = &mut result {
             rows.plan = captured;
+            rows.plan_choices = choices;
         }
         Ok(result)
     }

@@ -1370,6 +1370,8 @@ type joinClause struct {
 // Select is a SELECT. The FROM clause is a left-deep chain: From followed by zero or more
 // Joins (empty = single-table). Filter (the WHERE expression) must resolve to boolean.
 type selectStmt struct {
+	// Only the root of a PrepareWithPlan statement carries a request.
+	request []planDecision
 	// Distinct is SELECT DISTINCT — deduplicate the projected output rows (NULL-safe),
 	// applied after ORDER BY and before LIMIT/OFFSET (spec/design/grammar.md §11).
 	Distinct bool

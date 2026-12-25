@@ -145,6 +145,47 @@ for commands without a captured plan and when worker transport limits leave
 insufficient space. Plan details can contain literals, so treat them like SQL
 when logging.
 
+### Compare two plans for the same query
+
+For a read from base tables, the captured statistics also give you
+`PlanChoices` in Go, `plan_choices` in Rust or `planChoices` in TypeScript.
+Pass the array back with the same SQL to `session.PrepareWithPlan`,
+`session.prepare_with_plan` or `session.prepareWithPlan`, respectively.
+Run the resulting prepared statement as usual. You can turn capture off
+for timed runs. A request affects only that statement.
+
+For example, suppose you are investigating this query.
+
+```sql
+SELECT count(*) FROM issues i JOIN projects p ON p.id = i.project_id
+```
+
+The numbers below identify tables in the original FROM list, starting at
+one. Each entry gives a source, method and access path in execution order.
+
+| Request | What it fixes |
+| --- | --- |
+| `["v1", "2 * *"]` | Start with projects and let the planner choose the rest. |
+| `["v1", "1 scan full", "2 hash full"]` | Scan both tables and build a hash table on projects. |
+| `["v1", "1 scan full", "2 inl pk"]` | Probe the project primary key for each issue. |
+| `["v1", "1 scan full", "2 nested full"]` | Visit every pair with ordinary nested loops. |
+
+Use `scan` or `reverse` for the driver. For three or more inputs a captured
+index probe includes its predicate source, such as `inl@2` for the second
+JOIN or `inl@where`. Use `inl` to allow any eligible probe. Access choices
+include `full`, `pk`, `pk_interval` and a named index such as `btree:by_project`,
+`index_interval:by_project`, `gin:tags` or `gist:locations`. Either field can
+be `*`. A request can end after any step.
+
+An empty capture means no request is available. Version 1 covers the outermost
+SELECT with up to 64 base tables and inner or cross joins. It leaves nested
+queries, sorting, grouping and execution kernels to Jed. It excludes nearest
+neighbor and single-endpoint aggregate plans. Requests must fit in 16 KiB.
+An unsupported query raises `0A000`. A malformed request or unavailable choice
+raises `22023`. A dropped index can make a previously valid request fail at
+execution. Jed will never silently substitute another choice. Keep cost limits
+enabled, and compare results under a total ordering if row order matters.
+
 ### NULL
 
 SQL `NULL` needs an explicit home, so it can't silently become a zero. Each layer has a nullable

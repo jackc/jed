@@ -57,13 +57,14 @@ WHERE i.id IS NULL`;
   // query accepts typed Value[] and yields typed rows through async iteration.
   const session = await db.session({ maxCost: 100000n, capturePlan: true });
   try {
-    const stmt = await session.prepare('SELECT id, title FROM issues ORDER BY id');
+    const sql = 'SELECT id, title FROM issues ORDER BY id';
+    const stmt = await session.prepare(sql);
     try {
       const rows = await stmt.query();
       for await (const issue of rows) {
         console.log(`${render(issue[0])}: ${render(issue[1])}`);
       }
-      const { plan, complete } = rows.stats;
+      const { plan, planChoices, complete } = rows.stats;
       if (complete) {
         for (const op of plan)
           console.log(
@@ -74,6 +75,14 @@ WHERE i.id IS NULL`;
             op.estimatedCost,
             op.actualCost
           );
+        if (planChoices.length) {
+          const replay = await session.prepareWithPlan(sql, planChoices);
+          try {
+            await replay.run();
+          } finally {
+            await replay.close();
+          }
+        }
       }
     } finally {
       await stmt.close();

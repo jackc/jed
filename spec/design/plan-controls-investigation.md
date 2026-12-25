@@ -1,7 +1,8 @@
 # Plan control and statement reuse
 
-Status — investigation. This document proposes a diagnostic tool. It makes no
-change to SQL, the embedding API, the file format or the default optimizer.
+Status — rationale. [Diagnostic plan replay v1](plan-replay.md) implements
+the root access and join controls through the host API. The wider options for
+storage, preference mode and automatic preparation remain proposals.
 
 ## What a benchmark needs to prove
 

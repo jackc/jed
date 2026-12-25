@@ -4617,6 +4617,31 @@ keeps every 128th id and maintains an index on a monotone non-key column, so
 both trees encounter short runs with surviving rows between them. It uses
 the same range parameters, table size and rollback boundary.
 
+### Diagnostic plan comparisons
+
+`mise run bench:plans` compares ordinary preparation, exact replay and an
+edited [plan request](plan-replay.md) sequentially across the three cores.
+The default cases hold SQL and setup fixed while varying a two-way join
+method and the driver of a nine-way join. The optional `issues_release`
+case uses the indexed medium issue tracker and fixes all ten accesses.
+Fixtures are in `bench/corpus/plan-requests.toml`. The runner supports
+these parameter-free, integer-output queries. Save the statement, setup
+or dataset fingerprint, limits, choices, source revision and raw results
+under the ignored benchmark results directory.
+
+Require identical answers for every variant. Check complete profiles
+(including estimates, actual costs and cardinalities) and decisions across
+cores for each variant. Also require an exact match between ordinary
+planning and exact replay. Reject unsatisfied edits. `--smoke` stops there.
+Otherwise, with capture off and statement, lifetime and memory limits on,
+measure fresh preparation plus execution and execution on a reused statement.
+Check row counts and charges on each drain. Alternate phase order, discard
+the first pair, then report medians over three pairs with a default target
+of 100 ms per phase, shortened if necessary to stay within the session budget.
+Report preparation separately. Estimate planning overhead per pair by
+subtracting preparation and reuse time from first-use time. This residual
+includes cache construction and other first-use costs and can be noisy.
+
 ### Native cursor instrumentation overhead
 
 Use `mise run bench:instrumentation` on the standard large dataset. Compare the

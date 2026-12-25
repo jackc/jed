@@ -35,6 +35,17 @@ pub struct PreparedStatement {
 }
 
 impl PreparedStatement {
+    pub(crate) fn with_plan(mut self, request: &[impl AsRef<str>]) -> Result<Self> {
+        let Statement::Select(sel) = &self.ast else {
+            return Err(crate::executor::unsupported_plan_request());
+        };
+        if !self.cache.ast_read || sel.from.as_ref().is_some_and(|r| r.values.is_some()) {
+            return Err(crate::executor::unsupported_plan_request());
+        }
+        self.cache.request = crate::executor::parse_plan_request(request)?;
+        Ok(self)
+    }
+
     /// The parsed statement. The public prepared-execution path is on
     /// [`Database`](crate::Database) / [`Session`](crate::Session) / [`Transaction`]
     /// (`prepare` + `execute_prepared` / `query_prepared`), which dispatch this AST through the
@@ -67,6 +78,7 @@ pub struct Rows {
     exhausted: bool,
     closed: bool,
     pub(crate) plan: Option<std::rc::Rc<[PlanNode]>>,
+    pub(crate) plan_choices: Vec<String>,
     column_names: std::rc::Rc<[String]>,
     /// The canonical type name of each output column (parallel to `column_names`), carried on the
     /// total `query` seam so a streaming read exposes its types like the materialized [`Outcome`] did
@@ -200,6 +212,8 @@ pub struct ExecutionStats<'a> {
     /// Empty unless capture_plan is enabled and a plan is available.
     /// The first node holds the statement estimates.
     pub plan: &'a [PlanNode],
+    /// Replayable root decisions. Empty when capture is disabled or unsupported.
+    pub plan_choices: &'a [String],
 }
 
 impl Rows {
@@ -209,6 +223,7 @@ impl Rows {
             actual_rows: self.delivered,
             actual_cost: self.cost(),
             complete: self.exhausted,
+            plan_choices: &self.plan_choices,
             plan: self
                 .plan
                 .as_deref()
@@ -243,6 +258,7 @@ impl Rows {
                 exhausted: false,
                 closed: false,
                 plan: None,
+                plan_choices: Vec::new(),
                 on_error: None,
                 _pin: None,
             },
@@ -259,6 +275,7 @@ impl Rows {
                 exhausted: false,
                 closed: false,
                 plan: None,
+                plan_choices: Vec::new(),
                 on_error: None,
                 _pin: None,
             },
@@ -282,6 +299,7 @@ impl Rows {
             exhausted: false,
             closed: false,
             plan: None,
+            plan_choices: Vec::new(),
             on_error: None,
             _pin: None,
         }

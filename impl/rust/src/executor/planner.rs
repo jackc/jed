@@ -28,20 +28,21 @@ impl Engine {
         ctes: &'a [&'a CteBinding],
         ptypes: &mut ParamTypes,
     ) -> Result<Box<SelectPlan>> {
-        self.plan_select_pushed(sel, parent, ctes, ptypes, Vec::new())
+        self.plan_select_pushed(sel, parent, ctes, ptypes, Vec::new(), &[])
     }
 
     /// `plan_select` with stage-2 body-pushed conjuncts (spec/design/planner.md §3.2) appended to
     /// the resolved WHERE, in order, before the plan is rewritten and optimized: a derived body
     /// planned again by its enclosing SELECT. The conjuncts are already resolved against this
     /// SELECT's FROM slots.
-    fn plan_select_pushed<'a>(
+    pub(super) fn plan_select_pushed<'a>(
         &'a self,
         sel: &Select,
         parent: Option<&Scope<'a>>,
         ctes: &'a [&'a CteBinding],
         ptypes: &mut ParamTypes,
         pushed: Vec<RExpr>,
+        request: &[PlanStep],
     ) -> Result<Box<SelectPlan>> {
         // Build the FROM scope (spec/design/grammar.md §15/§44): resolve each table reference (42P01
         // if unknown), compute its flat column offset in FROM order, reject a duplicate label (42712),
@@ -2231,7 +2232,15 @@ impl Engine {
                 for rel in &mut scope.rels {
                     rel.table = rel.catalog_table();
                 }
-                self.optimize_select(&mut plan, &scope);
+                if !request.is_empty() {
+                    if !plan.replay_supported() {
+                        return Err(unsupported_plan_request());
+                    }
+                    if !ptypes.types.is_empty() && plan_params::defer_replay_probe() {
+                        return Ok(plan);
+                    }
+                }
+                self.optimize_select(&mut plan, &scope, request)?;
                 Ok(plan)
             })
         })
@@ -2425,9 +2434,14 @@ impl Engine {
                     .iter()
                     .map(|c| substitute_body_columns(c, &first, want))
                     .collect();
-                Ok(QueryPlan::Select(
-                    self.plan_select_pushed(sel, parent, ctes, ptypes, moved)?,
-                ))
+                Ok(QueryPlan::Select(self.plan_select_pushed(
+                    sel,
+                    parent,
+                    ctes,
+                    ptypes,
+                    moved,
+                    &[],
+                )?))
             }
             (QueryExpr::SetOp(so), QueryPlan::SetOp(first)) => {
                 let SetOpPlan {

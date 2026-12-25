@@ -509,10 +509,17 @@ export class RuntimeServer {
     const owner = this.owner(job);
     const session = owner.session;
     switch (op) {
-      case "prepare": {
+      case "prepare":
+      case "prepareWithPlan": {
         if (this.statements.size >= this.limits.maxStatements)
           throw new TransportError("QUEUE_FULL", "prepared statement limit reached");
-        const statement = session.prepareStatement(args.sql as string);
+        const statement =
+          op === "prepareWithPlan"
+            ? session.prepareStatementWithPlan(
+                args.sql as string,
+                args.request as readonly string[],
+              )
+            : session.prepareStatement(args.sql as string);
         const id = this.nextHandle++;
         this.statements.set(id, { statement, session: sessionId });
         return { statement: id };
@@ -590,13 +597,21 @@ export class RuntimeServer {
             );
           }
           // Optional diagnostics must never displace result data or force another fetch.
-          const plan = owner.capturePlan ? rows.stats.plan : undefined;
-          if (
-            plan?.length &&
-            messageBytes({ plan }, this.limits.maxBatchBytes) <=
-              this.limits.maxBatchBytes - metadataBytes
-          )
-            reply.plan = plan;
+          const stats = owner.capturePlan ? rows.stats : undefined;
+          const plan = stats?.plan;
+          if (plan?.length) {
+            const remaining = this.limits.maxBatchBytes - metadataBytes;
+            const planBytes = messageBytes({ plan }, remaining);
+            if (planBytes <= remaining) {
+              reply.plan = plan;
+              const planChoices = stats!.planChoices;
+              if (
+                planChoices.length &&
+                messageBytes({ planChoices }, remaining) <= remaining - planBytes
+              )
+                reply.planChoices = planChoices;
+            }
+          }
           this.cursors.set(id, {
             sentPlan: !!reply.plan,
             pendingPlan: owner.capturePlan && !plan?.length,

@@ -110,6 +110,8 @@ pub(crate) use key_meter::*;
 mod optimize;
 mod plan_params;
 mod plan_query;
+mod plan_request;
+pub(crate) use plan_request::*;
 mod planner;
 mod srf;
 pub(crate) use kernels::*;

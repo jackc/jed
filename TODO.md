@@ -204,6 +204,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **Join execution follow-up.** Reuse eligible prepared WITH plans, pull ordered
   point joins on demand and derive necessary filters for disjunctions
   ([planner](spec/design/planner.md), [prepared statements](spec/design/api.md)).
+- [x] [Capture and replay root accesses and joins](spec/design/plan-replay.md)
+  through prepared statements and compare forced plans with `mise run bench:plans`.
+- [ ] Evaluate [automatic preparation](spec/design/plan-controls-investigation.md#automatic-preparation-is-independent)
+  with bounded retention, invalidation and mixed one-shot/repeated workloads.
 - [x] **Cost as a plan input.** → [estimator.md](spec/design/estimator.md), [statistics.md](spec/design/statistics.md), [explain.md](spec/design/explain.md)
   - [ ] _follow-on:_ statistics quality — broader pattern selectivity beyond full-prefix matches, collected joint distributions, configurable
     targets, MCV-aware join skew, automatic analyze, facts for composite/array/json, GIN term

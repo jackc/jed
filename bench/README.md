@@ -98,6 +98,24 @@ pass checks native operator profiles across all three cores for the same
 verification bindings. The raw results, limits and profiles are saved under
 `bench/results/instrumentation-*`.
 
+## Diagnostic plan comparisons
+
+```sh
+mise run bench:plans --smoke
+mise run bench:plans --filter where_pushdown_join --request '["v1","2 scan full","1 nested full"]'
+mise run bench:plans --filter where_pushdown_join,join_selective_start_9,issues_release --time-ms 100
+```
+
+The two default cases build small scratch databases. The optional
+`issues_release` case uses the existing indexed medium issue tracker.
+The runner first captures the optimizer's choices, then replays them
+and compares a separately edited [plan request](../spec/design/plan-replay.md).
+Use `--request` with one case to override the edit in
+[plan-requests.toml](corpus/plan-requests.toml). Ordinals count from one
+in the original FROM list. For example, `["v1","5 * *"]` forces only
+the driver. Full profiles and timing samples are in the printed results
+directory. See the [measurement protocol](../spec/design/benchmarks.md#diagnostic-plan-comparisons).
+
 ## Cost calibration
 
 Run the native Jed drivers against prepared data. The optional application

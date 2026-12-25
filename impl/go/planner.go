@@ -1526,7 +1526,25 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	for i := range s.rels {
 		s.rels[i].table = s.rels[i].catalogTable()
 	}
-	db.optimizeSelect(plan, s.rels)
+	var replay *planReplay
+	if sel.request != nil {
+		if !plan.supportsReplay() {
+			return nil, unsupportedReplay()
+		}
+		// A generic probe can lack a legal parameter-dependent access. Keep
+		// only its metadata and use the bound plan memo for execution.
+		if f := db.currentPlanFrame(); f != nil && !f.custom && len(ptypes.types) != 0 {
+			f.sensitive = true
+			return plan, nil
+		}
+		replay = &planReplay{request: sel.request}
+	}
+	db.optimizeSelect(plan, s.rels, replay)
+	if replay != nil {
+		if err := replay.verify(plan); err != nil {
+			return nil, err
+		}
+	}
 	return plan, nil
 }
 

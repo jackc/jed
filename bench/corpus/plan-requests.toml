@@ -1,0 +1,30 @@
+# Diagnostic edits for the original benchmark SQL. Each checksum covers one
+# complete ordered answer using the shared benchmark checksum (benchmarks.md §6).
+[where_pushdown_join]
+sources = 2
+checksum = "9f61bbcfa9ec8fff" # count = 52
+request = ["v1", "1 scan full", "2 nested full"]
+
+[join_selective_start_9]
+sources = 9
+checksum = "45b6df18185ef8c5" # count = 1
+# Start with the tiny unfiltered input, then let greedy search finish.
+request = ["v1", "1 * *"]
+
+[issues_release]
+sources = 10
+checksum = "9b6a9217feed8239" # indexed medium issue tracker
+# Start at milestones, then reach tickets through their milestone index.
+request = [
+  "v1",
+  "5 scan btree:ix_milestones_project_id",
+  "4 inl@4 btree:ix_issues_milestone_id",
+  "8 inl@7 btree:ix_assignments_issue_id",
+  "9 inl@8 btree:ix_issue_labels_issue_id",
+  "10 nested btree:ix_labels_org_id",
+  "2 inl@3 pk",
+  "1 nested pk",
+  "3 inl@2 pk",
+  "6 inl@5 pk",
+  "7 inl@6 btree:ix_memberships_person_id",
+]

@@ -6114,6 +6114,21 @@ impl Session {
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
         self.engine.prepare(sql)
     }
+
+    /// Prepare a read SELECT with strict physical choices for its root query.
+    /// Pass [`ExecutionStats::plan_choices`](crate::ExecutionStats::plan_choices)
+    /// unchanged to replay a capture, or edit it to test a different plan.
+    /// Availability is checked against the executing snapshot and bindings.
+    pub fn prepare_with_plan(
+        &self,
+        sql: &str,
+        request: &[impl AsRef<str>],
+    ) -> Result<PreparedStatement> {
+        self.prepare(sql)?
+            .with_plan(request)
+            .map_err(|e| self.engine.poison_on_lane_err(e))
+    }
+
     /// Run a [`PreparedStatement`] on this session, binding `$N` params — the prepared analogue of
     /// [`execute`](Session::execute), dispatched through the session's lazy-gate lifecycle (§2.4).
     pub fn execute_prepared(&mut self, stmt: &PreparedStatement, params: &[Value]) -> Result<u64> {

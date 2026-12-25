@@ -410,6 +410,11 @@ a host that wants to retry closes a clone.)
   The preparing handle only supplies the parse; the statement outlives it. (Introspecting a
   statement's inferred parameter count before binding is deferred — the count is enforced at
   execute time via the `42601` count-mismatch check.)
+- **`session.prepare_with_plan(sql, request) -> PreparedStatement`** attaches a
+  [strict diagnostic plan request](plan-replay.md) to a single read SELECT.
+  Parsing and request validation happen at prepare. Physical legality is
+  checked under the current snapshot and bindings at planning. Reuse is
+  scoped to the prepared handle. Ordinary preparation ignores all requests.
 - **`handle.query_prepared(stmt, params) -> Rows`** runs a prepared (possibly mutating)
   statement over the one total seam and returns a cursor (a non-query statement yields a
   no-column `Rows` carrying its command tag). **`handle.execute_prepared(stmt, params)`** is the
@@ -872,6 +877,10 @@ cursors. Each node carries depth, node, detail, estimated rows and cumulative es
 cost in [EXPLAIN](explain.md) preorder. The first node gives the statement estimates.
 The plan is empty when disabled or when the execution path has no captured plan,
 including materialized commands. Treat plan details as sensitive like EXPLAIN output.
+For supported root SELECTs, `plan_choices` supplies a complete
+[request](plan-replay.md) describing the chosen access paths and join order
+and methods. It is empty when unavailable. Execution never needs capture enabled
+to enforce a request.
 Capture uses the selected plan and bound inputs. For a SELECT it precedes
 subquery folding. Deferred WITH and set operations supply their plans on the first
 pull, after binding. An expanded CTE can have only metadata at the definition.

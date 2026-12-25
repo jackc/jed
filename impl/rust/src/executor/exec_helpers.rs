@@ -215,6 +215,8 @@ pub(crate) fn group_by_lane_key(
 
 #[derive(Default)]
 pub(crate) struct PreparedCache {
+    /// Immutable per-statement diagnostic constraints. Empty for ordinary prepared statements.
+    pub(crate) request: Box<[PlanStep]>,
     pub(crate) ast_read: bool,
     pub(crate) scan: std::cell::RefCell<Option<CachedPlan>>,
     pub(crate) with: WithSlot,
