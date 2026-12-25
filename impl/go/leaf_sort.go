@@ -23,6 +23,7 @@ type sortInput struct {
 	charge            *stateCharge
 	scratch           storedRow
 	total, filterWork int64
+	read              int
 }
 
 func (s *sortInput) offer(row storedRow) error {
@@ -99,7 +100,8 @@ func (s *sortInput) visit(n *pnode, i int) error {
 }
 
 func (s *sortInput) scan(b keyBound) error {
-	_, _, err := s.store.rows.foldScanWithLeaf(b, s.store.scanSrc(), s.bitmapFold(), s.visit)
+	var err error
+	s.read, _, err = s.store.rows.foldScanWithLeaf(b, s.store.scanSrc(), s.bitmapFold(), s.visit)
 	return err
 }
 

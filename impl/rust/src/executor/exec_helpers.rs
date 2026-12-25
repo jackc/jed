@@ -359,7 +359,9 @@ impl StreamingFeed {
 }
 
 pub(crate) struct StreamingScan {
-    pub(crate) scan_cost: i64,
+    pub(crate) rejected: i64,
+    pub(crate) duplicates: i64,
+    pub(crate) access_cost: i64,
     pub(crate) filter_cost: i64,
     pub(crate) engine: Engine,
     /// The resolved plan, shared (`Rc`) so a prepared statement's plan cache and this cursor hold the
@@ -391,17 +393,32 @@ pub(crate) struct StreamingScan {
 impl crate::cursor::RowStream for StreamingScan {
     fn finish_plan(&mut self, plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>) {
         let Some(plan) = plan else { return };
+        // Every candidate either failed the filter, was a duplicate, or
+        // advanced passed (including OFFSET). No extra counter on a hit.
+        let kept = self.passed + self.duplicates;
+        let visited = kept + self.rejected;
+        let scan_cost = self.access_cost + visited * COSTS.storage_row_read;
         let nodes = std::rc::Rc::make_mut(plan);
         let last = nodes.len().saturating_sub(1);
         for (i, op) in nodes.iter_mut().enumerate() {
+            op.loops = 1;
+            if i == last {
+                op.input_rows = visited;
+                op.actual_rows = visited;
+            } else if op.node == "Filter" {
+                op.input_rows = visited;
+                op.actual_rows = kept;
+            } else if op.node == "Distinct" {
+                op.actual_rows = self.passed;
+            }
             op.actual_cost = if i == 0 {
                 self.meter.accrued
             } else if op.node == "Distinct" && self.distinct {
                 self.meter.accrued - self.produced * COSTS.row_produced
             } else if i == last {
-                self.scan_cost
+                scan_cost
             } else {
-                self.scan_cost + self.filter_cost
+                scan_cost + self.filter_cost
             };
         }
     }
@@ -470,8 +487,6 @@ impl crate::cursor::RowStream for StreamingScan {
                     (&pulled, None)
                 }
             };
-            self.scan_cost += COSTS.storage_row_read;
-            let before = self.meter.accrued;
             let filter_env = EvalEnv {
                 host_batch: ahead.and_then(|(ra, _)| ra.filter.as_ref()),
                 ..env
@@ -480,20 +495,19 @@ impl crate::cursor::RowStream for StreamingScan {
                 host_batch: ahead.and_then(|(ra, _)| ra.project.as_ref()),
                 ..env
             };
-            let keep = match self.plan.filter.get() {
-                Some(f) => {
-                    if let Some((ra, i)) = ahead
-                        && let Some(b) = &ra.filter
-                    {
-                        ra.set_row(b, i, &env, &self.meter);
-                    }
-                    f.eval_filter(row, &filter_env, &mut self.meter)?
+            if let Some(f) = self.plan.filter.get() {
+                let before = self.meter.accrued;
+                if let Some((ra, i)) = ahead
+                    && let Some(b) = &ra.filter
+                {
+                    ra.set_row(b, i, &env, &self.meter);
                 }
-                None => true,
-            };
-            self.filter_cost += self.meter.accrued - before;
-            if !keep {
-                continue;
+                let keep = f.eval_filter(row, &filter_env, &mut self.meter)?;
+                self.filter_cost += self.meter.accrued - before;
+                if !keep {
+                    self.rejected += 1;
+                    continue;
+                }
             }
             // The projection's prefetch is made current just before each projection evaluation.
             let set_project_row = |meter: &Meter| {
@@ -510,6 +524,7 @@ impl crate::cursor::RowStream for StreamingScan {
                     .seen
                     .on_new_run(row, &self.plan.order[..self.plan.distinct_on])
             {
+                self.duplicates += 1;
                 continue;
             }
             if self.distinct {
@@ -524,6 +539,7 @@ impl crate::cursor::RowStream for StreamingScan {
                 charge_hash_keys(&mut self.meter, &projected)?;
                 let inserted = self.seen.seen.insert(&projected);
                 if !self.meter.cost_first(inserted)? {
+                    self.duplicates += 1;
                     continue;
                 }
                 self.passed += 1;

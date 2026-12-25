@@ -73,12 +73,12 @@ func (db *engine) snapshotEngine() *engine {
 	}
 }
 
-// scanCache is one immutable filled entry of a prepared statement's plan cache (stmtCache): the
+// scanCache is one filled entry of a prepared statement's plan cache (stmtCache): the
 // resolved scan plan + finalized param types, stamped with the exact ordered estimator-input
-// signature they were resolved against. Built once, published via stmtCache.p, and never mutated
-// after — so a concurrent reader sees a complete entry or none.
+// signature they were resolved against. The selected plan stays immutable.
+// A later capturing session may atomically publish its estimates.
 type scanCache struct {
-	captured []PlanNode // reusable for non-NULL bindings only
+	capture planCapture
 	// core identifies the Database the plan was resolved against (including relation-free plans).
 	// inputs is the exact P2 relation-scoped estimator signature in source ordinal order.
 	core        *sharedCore
@@ -104,28 +104,32 @@ type planMemo struct {
 }
 
 type planMemoEntry struct {
-	reuse    *planReuse
-	captured []PlanNode // estimates for this plan, captured before its planning frame ends
-	key      string
-	sp       *selectPlan
+	reuse   *planReuse
+	capture *planCapture
+	key     string
+	sp      *selectPlan
 }
 
 func (m *planMemo) get(key string) *selectPlan {
-	return m.lookup(key, nil).sp
+	return m.lookup(key, nil, false).sp
 }
 
-func (m *planMemo) lookup(key string, bound []Value) planMemoEntry {
+func (m *planMemo) lookup(key string, bound []Value, capture bool) planMemoEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, e := range m.entries {
+	for i := range m.entries {
+		e := &m.entries[i]
 		if e.key == key || e.reuse.matches(bound) {
-			return e
+			if capture && e.capture == nil {
+				e.capture = &planCapture{}
+			}
+			return *e
 		}
 	}
 	return planMemoEntry{}
 }
 
-func (m *planMemo) put(key string, sp *selectPlan, captured []PlanNode, reuse *planReuse) {
+func (m *planMemo) put(key string, sp *selectPlan, capture *planCapture, reuse *planReuse) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range m.entries {
@@ -136,7 +140,7 @@ func (m *planMemo) put(key string, sp *selectPlan, captured []PlanNode, reuse *p
 	if len(m.entries) == planMemoCapacity {
 		m.entries = append(m.entries[:0:0], m.entries[1:]...)
 	}
-	m.entries = append(m.entries, planMemoEntry{key: key, sp: sp, captured: captured, reuse: reuse})
+	m.entries = append(m.entries, planMemoEntry{key: key, sp: sp, capture: capture, reuse: reuse})
 }
 
 func (m *planMemo) len() int {
@@ -342,52 +346,41 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 			if err != nil {
 				return nil, false, err
 			}
-			// Resolved parameter expressions refer to the frame in which they
-			// were built. Never rebind that frame on a shared prepared plan.
-			cached := func(sp *selectPlan, snapshot []PlanNode) (*Rows, bool, error) {
-				if db.session.capturePlan && snapshot == nil && len(bound) > 0 {
-					// Only needed for a plan published without capture, or a
-					// generic plan whose estimates depend on the binding.
-					err := db.withPlanValues(bound, func() error {
-						q, err := db.planQuery(queryExpr{Select: stmt.Select}, nil, nil, &paramTypes{})
-						if err == nil {
-							snapshot = db.capturePlan(q)
-						}
-						return err
-					})
-					if err != nil {
-						return nil, false, err
-					}
-				}
-				return db.buildScanRows(sp, c.resultTypes, bound, false, snapshot)
-			}
 			if !c.sensitive && !(c.nullRead && hasNullValue(bound)) {
-				if hasNullValue(bound) {
-					return cached(c.sp, nil)
-				}
-				return cached(c.sp, c.captured)
+				return db.cachedScanRows(stmt.Select, c, c.sp, bound, &c.capture, nil)
 			}
 			key := planMemoKey(bound)
 			if c.sensitive {
-				if entry := c.memo.lookup(key, bound); entry.sp != nil {
-					return cached(entry.sp, entry.captured)
+				if entry := c.memo.lookup(key, bound, db.session.capturePlan); entry.sp != nil {
+					return db.cachedScanRows(stmt.Select, c, entry.sp, bound, entry.capture, entry.reuse)
 				}
 			}
 			ptypes := &paramTypes{}
 			var plan queryPlan
 			var captured []PlanNode
 			var reuse *planReuse
+			var captureKey string
 			if err := db.withPlanValues(bound, func() (err error) {
 				frame := db.currentPlanFrame()
 				if c.sensitive && len(bound) == 1 && bound[0].kind == ValInt {
 					frame.reuse = &planReuse{}
 				}
 				plan, err = db.planQuery(queryExpr{Select: stmt.Select}, nil, nil, ptypes)
-				if err == nil && db.session.capturePlan {
-					captured = db.capturePlan(plan)
-				}
+				// Only planning reads determine the physical reuse proof.
 				if frame.reuse != nil && frame.reuse.entries != nil {
 					reuse = frame.reuse
+				}
+				if err == nil && db.session.capturePlan {
+					// Extra estimate reads can invalidate snapshot reuse without
+					// invalidating the selected plan. Continue a private proof.
+					if reuse != nil {
+						proof := *reuse
+						frame.reuse = &proof
+					}
+					captured = db.capturePlan(plan)
+					if reuse != nil && frame.reuse == nil {
+						captureKey = key
+					}
 				}
 				return err
 			}); err != nil {
@@ -398,7 +391,7 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 			}
 			db.prepareSpecialization(plan.sel, c.ptys)
 			if c.sensitive && rsnap == db.committed && !ptypes.uncacheable && db.planCacheable(plan.sel) {
-				c.memo.put(key, plan.sel, captured, reuse)
+				c.memo.put(key, plan.sel, memoCapture(captured, captureKey), reuse)
 				return db.buildScanRows(plan.sel, c.resultTypes, bound, false, captured)
 			}
 			return db.buildScanRows(plan.sel, c.resultTypes, bound, true, captured)
@@ -467,14 +460,103 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 		}
 		memo := &planMemo{}
 		if customReusable {
-			memo.put(planMemoKey(bound), sp, captured, nil)
+			memo.put(planMemoKey(bound), sp, memoCapture(captured, ""), nil)
 		}
-		sc.p.Store(&scanCache{
+		entry := &scanCache{
 			core: db.core, inputs: inputs, sp: probe, ptys: ptys, plabels: plabels,
-			captured: reusable, resultTypes: resultTypes, sensitive: sensitive, nullRead: nullRead, memo: memo,
-		})
+			resultTypes: resultTypes, sensitive: sensitive, nullRead: nullRead, memo: memo,
+		}
+		entry.capture.publish(reusable, "")
+		sc.p.Store(entry)
 	}
 	return db.buildScanRows(sp, resultTypes, bound, true, captured)
+}
+
+// A statement may first be prepared by a session without plan capture.
+// Publish immutable snapshots on demand, separately from the plan and
+// its reuse proof. Concurrent first captures can safely race to publish.
+type planCapture struct {
+	shared atomic.Pointer[boundCapture]
+	exact  atomic.Pointer[boundCapture]
+}
+
+type boundCapture struct {
+	key   string
+	nodes []PlanNode
+}
+
+func memoCapture(nodes []PlanNode, key string) *planCapture {
+	if nodes == nil {
+		return nil
+	}
+	capture := &planCapture{}
+	capture.publish(nodes, key)
+	return capture
+}
+
+func (c *planCapture) publish(nodes []PlanNode, exactKey string) {
+	if nodes == nil {
+		return
+	}
+	if exactKey == "" {
+		c.shared.Store(&boundCapture{nodes: nodes})
+	} else {
+		c.exact.Store(&boundCapture{key: exactKey, nodes: nodes})
+	}
+}
+
+func (db *engine) cachedScanRows(sel *selectStmt, c *scanCache, sp *selectPlan, bound []Value, capture *planCapture, reuse *planReuse) (*Rows, bool, error) {
+	if !db.session.capturePlan {
+		return db.buildScanRows(sp, c.resultTypes, bound, false, nil)
+	}
+	if shared := capture.shared.Load(); shared != nil && (c.sensitive || !hasNullValue(bound)) {
+		return db.buildScanRows(sp, c.resultTypes, bound, false, shared.nodes)
+	}
+	if exact := capture.exact.Load(); exact != nil && exact.key == planMemoKey(bound) {
+		return db.buildScanRows(sp, c.resultTypes, bound, false, exact.nodes)
+	}
+	var nodes []PlanNode
+	share := true
+	if len(bound) == 0 {
+		nodes = db.capturePlan(queryPlan{sel: sp})
+	} else {
+		// Resolved parameters belong to their original, now closed frame.
+		// Derive the first snapshot in a private frame. For a frequency hit
+		// continue the saved proof, including any extra estimator reads.
+		err := db.withPlanValues(bound, func() error {
+			f := db.currentPlanFrame()
+			if reuse != nil {
+				proof := *reuse
+				f.reuse = &proof
+			} else if !c.sensitive {
+				f.reuse = &planReuse{}
+			}
+			q, err := db.planQuery(queryExpr{Select: sel}, nil, nil, &paramTypes{})
+			if err != nil {
+				return err
+			}
+			nodes = db.capturePlan(q)
+			switch {
+			case !c.sensitive:
+				// Generic captures are shared only if no value was read and no
+				// NULL binding could have changed a non-NULL assumption.
+				share = !hasNullValue(bound) && f.reuse != nil && f.reuse.entries == nil
+			case reuse != nil:
+				// Without a frequency proof a custom entry already uses exact keys.
+				share = f.reuse != nil
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	var exactKey string
+	if !share {
+		exactKey = planMemoKey(bound)
+	}
+	capture.publish(nodes, exactKey)
+	return db.buildScanRows(sp, c.resultTypes, bound, false, nodes)
 }
 
 // capturePlan renders the selected plan before subquery folding.
@@ -765,6 +847,7 @@ func (c *streamingCursor) nextProjected(dst []Value) ([]Value, bool, error) {
 		c.meter.Charge(costs.StorageRowRead)
 		if c.profile != nil {
 			c.profile.scanCost += costs.StorageRowRead
+			c.profile.scanned++
 		}
 		// Materialize the touched columns left unfetched by the lazy load (large-values.md §14); the
 		// chain reads were already metered in the up-front block (cost.md §3).
@@ -806,6 +889,9 @@ func (c *streamingCursor) nextProjected(dst []Value) ([]Value, bool, error) {
 		// DISTINCT ON over the scan's own order (planner.md §4): a row of the previous kept row's key
 		// run is dropped unprojected, as after the sort (grammar.md §11.1).
 		if c.plan.distinctOn > 0 && !c.onRun.newRun(row, c.plan.order[:c.plan.distinctOn]) {
+			if c.profile != nil {
+				c.profile.duplicates++
+			}
 			continue
 		}
 		if c.distinct {
@@ -831,6 +917,9 @@ func (c *streamingCursor) nextProjected(dst []Value) ([]Value, bool, error) {
 				return nil, false, err
 			}
 			if !inserted {
+				if c.profile != nil {
+					c.profile.duplicates++
+				}
 				continue
 			}
 			c.passed++
@@ -1333,7 +1422,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	}
 	// DISTINCT ON over a scan that already yields its sort order (planner.md §4): the last kept key.
 	var onRun distinctOnRun
-	var passed int64
+	var passed, scanned, duplicates int64
 	// A host call in the WHERE or projection reads each table interval ahead into a window and replays
 	// it row by row (extensibility.md §4.2.1 "In-hand and pulled sites"); the filter's and the
 	// projection's prefetches each run on their own env.
@@ -1351,6 +1440,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 				return false, err
 			}
 		}
+		scanned++
 		meter.Charge(costs.StorageRowRead)
 		// Materialize the touched columns if the lazy load left them unfetched
 		// (large-values.md §14) — a fresh copy only when needed (resolveColumns).
@@ -1376,6 +1466,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		// equals the previous kept row's is dropped unprojected, as dedupSortedRuns drops it after the
 		// sort (grammar.md §11.1).
 		if plan.distinctOn > 0 && !onRun.newRun(row, plan.order[:plan.distinctOn]) {
+			duplicates++
 			return true, nil
 		}
 		if plan.distinct {
@@ -1403,6 +1494,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 				return false, err
 			}
 			if !inserted {
+				duplicates++
 				return true, nil
 			}
 			passed++
@@ -1507,7 +1599,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 					} else {
 						selection.profile = prof
 					}
-					defer func() { filterWork += prof.filterCost; outputWork += prof.outputCost }()
+					defer func() { filterWork += prof.filterCost; outputWork += prof.outputCost; scanned += prof.scanned }()
 				}
 				var input storedRow
 				for {
@@ -1715,6 +1807,10 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			}
 		}
 	}
+	db.explainActual.selection(scanned, passed+duplicates)
+	if plan.distinct || plan.distinctOn > 0 {
+		db.explainActual.output("Distinct", passed)
+	}
 	totalWork := meter.Accrued - profileStart
 	scanWork := totalWork - filterWork - distinctWork - outputWork
 	scanNode := "Scan " + plan.rels[0].tableName
@@ -1743,7 +1839,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 // short-circuits, like the streaming scan).
 func (db *engine) execWindowTopN(plan *selectPlan, env *evalEnv, meter *costMeter, params []Value) (emitter, error) {
 	profileStart := meter.Accrued
-	var filterWork int64
+	var filterWork, scanned int64
 	store := db.lkpStoreScoped(plan.rels[0].db, plan.rels[0].tableName)
 
 	// The scan bound (the PK pushdown, if any) + its page_read block, exactly as execStreamingScan.
@@ -1783,6 +1879,7 @@ func (db *engine) execWindowTopN(plan *selectPlan, env *evalEnv, meter *costMete
 			if err := meter.Step(); err != nil { // enforce the cost ceiling per scanned row (CLAUDE.md §13)
 				return false, err
 			}
+			scanned++
 			meter.Charge(costs.StorageRowRead)
 			row, err := store.resolveColumns(row, plan.relMasks[0])
 			if err != nil {
@@ -1821,6 +1918,7 @@ func (db *engine) execWindowTopN(plan *selectPlan, env *evalEnv, meter *costMete
 	if err := applyWindowStage(rows, plan.windowSpecs, plan.windowKeys, env, meter); err != nil {
 		return emitter{}, err
 	}
+	db.explainActual.selection(scanned, int64(len(rows)))
 	scanAndFilter := beforeWindow - profileStart
 	scanWork := scanAndFilter - filterWork
 	scanNode := selectActualRelNode(plan.rels[0])
@@ -1861,7 +1959,7 @@ func (db *engine) execWindowTopN(plan *selectPlan, env *evalEnv, meter *costMete
 // storage_row_read, plus row_produced and projection operator_evals per produced row.
 func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *evalEnv, meter *costMeter) (selectResult, error) {
 	profileStart := meter.Accrued
-	var filterWork, outputWork int64
+	var filterWork, outputWork, scanned, duplicates, passed int64
 	snap := db.relationSnap(plan.rels[0].db, plan.rels[0].tableName)
 	store := snap.store(plan.rels[0].tableName)
 	istore := snap.indexStore(io.nameKey)
@@ -1874,7 +1972,7 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 	}
 	out := make([][]Value, 0)
 	if plan.limit == nil || *plan.limit > 0 {
-		var passed int64
+
 		var onRun distinctOnRun
 		visit := func(ekey []byte, _ storedRow) (bool, error) {
 			if err := meter.Step(); err != nil { // enforce the cost ceiling per scanned entry (CLAUDE.md §13)
@@ -1895,6 +1993,7 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 				return false, newError(DataCorrupted, "an index entry references a stored row")
 			}
 			meter.Charge(costs.PageRead*int64(n) + costs.ValueDecompress*int64(sl) + costs.IndexFetch + costs.StorageRowRead)
+			scanned++
 			row, err = store.resolveColumns(row, plan.relMasks[0])
 			if err != nil {
 				return false, err
@@ -1911,6 +2010,7 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 				}
 			}
 			if plan.distinctOn > 0 && !onRun.newRun(row, plan.order[:plan.distinctOn]) {
+				duplicates++
 				return true, nil
 			}
 			passed++
@@ -1955,6 +2055,10 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 		if err != nil {
 			return selectResult{}, err
 		}
+	}
+	db.explainActual.selection(scanned, passed+duplicates)
+	if plan.distinctOn > 0 {
+		db.explainActual.output("Distinct", passed)
 	}
 	totalWork := meter.Accrued - profileStart
 	scanWork := totalWork - filterWork - outputWork
@@ -2043,6 +2147,7 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 		}
 	}
 	total := input.total
+	db.explainActual.selection(int64(input.read), total)
 	var sorted *sortedRows
 	switch {
 	case collated:
@@ -2223,7 +2328,7 @@ func nextProbeDriver(scan *storeScan, mask []bool, m *costMeter) (storedRow, err
 func (db *engine) execStreamingJoin(plan *selectPlan, env *evalEnv, meter *costMeter, params []Value, outer []storedRow, rng *stmtRng) (selectResult, error) {
 	profileStart := meter.Accrued
 	relWork := make(map[int]int64, 2)
-	var filterWork, outputWork int64
+	var filterWork, outputWork, joined, passed, probes int64
 	outerOrdinal := physicalRelOrdinal(plan, 0)
 	innerOrdinal := physicalRelOrdinal(plan, 1)
 	before := meter.Accrued
@@ -2262,7 +2367,6 @@ func (db *engine) execStreamingJoin(plan *selectPlan, env *evalEnv, meter *costM
 	out := make([][]Value, 0)
 	var inlRows []storedRow
 	if plan.limit == nil || *plan.limit > 0 {
-		var passed int64
 	outerLoop:
 		for index := 0; driver != nil || index < len(leftRows); index++ {
 			var left storedRow
@@ -2278,6 +2382,7 @@ func (db *engine) execStreamingJoin(plan *selectPlan, env *evalEnv, meter *costM
 			} else {
 				left = leftRows[index]
 			}
+			probes++
 			// The previous outer row's INL re-materialization is consumed (memory.md §5.3).
 			releaseRowsMasked(meter, inlRows, plan.relMasks[innerOrdinal])
 			inlRows = nil
@@ -2312,6 +2417,7 @@ func (db *engine) execStreamingJoin(plan *selectPlan, env *evalEnv, meter *costM
 						continue
 					}
 				}
+				joined++
 				// The residual WHERE over the combined row (per surviving pair).
 				if plan.postJoinFilter() != nil {
 					before = meter.Accrued
@@ -2358,6 +2464,10 @@ func (db *engine) execStreamingJoin(plan *selectPlan, env *evalEnv, meter *costM
 	releaseRowsMasked(meter, inlRows, plan.relMasks[innerOrdinal])
 	releaseRowsMasked(meter, leftRows, plan.relMasks[outerOrdinal])
 	releaseRowsMasked(meter, rightRows, plan.relMasks[innerOrdinal])
+	if driver != nil {
+		db.explainActual.scan(outerOrdinal, probes, probes)
+	}
+	db.explainActual.streamJoin(plan.phys.hashJoin != nil, hashTable != nil, probes, joined, passed)
 	totalWork := meter.Accrued - profileStart
 	for _, ordinal := range []int{outerOrdinal, innerOrdinal} {
 		node := selectActualRelNode(plan.rels[ordinal])
@@ -2415,12 +2525,13 @@ func (db *engine) execStreamingNWayJoin(plan *selectPlan, env *evalEnv, meter *c
 	if plan.offset != nil {
 		offset = *plan.offset
 	}
-	var passed int64
+	var passed, joined, probes int64
 	var out [][]Value
 	var inlRows []storedRow
 	if plan.limit == nil || *plan.limit > 0 {
 	outerLoop:
 		for _, left := range running {
+			probes++
 			// The previous left row's INL re-materialization is consumed (memory.md §5.3).
 			releaseRowsMasked(meter, inlRows, plan.relMasks[inner])
 			inlRows = nil
@@ -2463,6 +2574,7 @@ func (db *engine) execStreamingNWayJoin(plan *selectPlan, env *evalEnv, meter *c
 				if !keep {
 					continue
 				}
+				joined++
 				if plan.postJoinFilter() != nil {
 					before := meter.Accrued
 					v, err := plan.postJoinFilter().evalFilter(combined, env, meter)
@@ -2511,6 +2623,7 @@ func (db *engine) execStreamingNWayJoin(plan *selectPlan, env *evalEnv, meter *c
 	for _, ordinal := range plan.phys.relationOrder {
 		db.explainActual.record(selectActualRelNode(plan.rels[ordinal]), relWork[ordinal])
 	}
+	db.explainActual.streamJoin(step.hashJoin != nil, table != nil, probes, joined, passed)
 	throughJoin := meter.Accrued - profileStart - filterWork - outputWork
 	joinNode := "Nested Loop"
 	if step.hashJoin != nil {
@@ -2559,7 +2672,9 @@ func (db *engine) materializeRelBuffering(plan *selectPlan, ri int, params []Val
 	rel := plan.rels[ri]
 	_, pushed := plan.pushedFilter(ri)
 	if pushed == nil || rel.srf == nil && rel.cte == nil && rel.derived == nil {
-		return db.materializeRelRows(plan, ri, params, outer, left, rng, ctes, meter, buffer)
+		rows, err := db.materializeRelRows(plan, ri, params, outer, left, rng, ctes, meter, buffer)
+		db.explainActual.scan(ri, int64(len(rows)), int64(len(rows)))
+		return rows, err
 	}
 	// A computed relation's scan-pushed filter (planner.md §3.2) runs over its produced rows in
 	// production order; each rejected row's reservation is released before the join reads them.
@@ -2580,6 +2695,7 @@ func (db *engine) materializeRelBuffering(plan *selectPlan, ri int, params []Val
 			meter.releaseRowMasked(row, plan.relMasks[ri])
 		}
 	}
+	db.explainActual.scan(ri, int64(len(rows)), int64(len(kept)))
 	return kept, nil
 }
 
@@ -2689,6 +2805,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 			if rel.derived != nil {
 				cplan = *rel.derived
 			}
+			db.explainActual.beginBody(ri)
 			r, err := db.execQueryPlan(&cplan, env.ctes.outers[ci], params, env.ctes)
 			if err != nil {
 				return nil, err
@@ -2705,6 +2822,14 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 	// cte_scan_row. Non-lateral it was planned against the enclosing scope and reads this query's
 	// outer as its own; a LATERAL body (§44) reads the left-hand row from outer.
 	if rel.derived != nil {
+		// The wrapper owns every lookup. A repeated LATERAL body reports
+		// only its first invocation (explain.md §3). Suppress the entire
+		// nested recording, including descendants, while retaining every
+		// charge on the execution meter. The parent scan resumes on return.
+		if p := db.explainActual; !p.beginBody(ri) {
+			db.explainActual = nil
+			defer func() { db.explainActual = p }()
+		}
 		r, err := db.execQueryPlan(rel.derived, outer, params, env.ctes)
 		if err != nil {
 			return nil, err
@@ -2906,6 +3031,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		}
 		tableRows = append(tableRows, row)
 	}
+	db.explainActual.rejected(ri, int64(len(rows)-len(tableRows)))
 	return tableRows, nil
 }
 
@@ -2938,6 +3064,9 @@ func (db *engine) execSelectPlan(plan *selectPlan, outer []storedRow, params []V
 	out, err := em.drainEager(db, plan, outer, params, ctes, rng, meter)
 	if err != nil {
 		return selectResult{}, err
+	}
+	if db.explainActual != nil && selectActualRootNode(plan) == "Limit" {
+		db.explainActual.output("Limit", int64(len(out)))
 	}
 	db.explainActual.recordParent(selectActualRootNode(plan), meter.Accrued)
 	return selectResult{columnNames: plan.columnNames, columnTypes: plan.columnTypes, rows: out, cost: meter.Accrued}, nil

@@ -310,18 +310,7 @@ func (db *engine) execCostedNWayJoin(plan *selectPlan, env *evalEnv, meter *cost
 		releaseRowsMasked(meter, running, mask)
 		table.release()
 		running = next
-		if db.explainActual != nil && position+1 < len(plan.phys.joinSteps) {
-			node := "Nested Loop"
-			if step.hashJoin != nil {
-				node = "Hash Join"
-			}
-			// Future inputs may have been preloaded, but are not children of this join.
-			work := meter.Accrued
-			for _, ordinal := range plan.phys.relationOrder[position+2:] {
-				work -= relWork[ordinal]
-			}
-			db.explainActual.recordMeter(node, work)
-		}
+		db.explainActual.joinStep(plan, position, step.hashJoin != nil, int64(len(next)), meter.Accrued, relWork)
 	}
 	return running, nil
 }
@@ -522,6 +511,7 @@ func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, pa
 // (bufferedCursor, the Query path). The shared rng threads the per-statement entropy through both the
 // blocking part and the (possibly deferred) projection (streaming.md §6).
 func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []Value, ctes cteCtx, rng *stmtRng, meter *costMeter, dest *typedRelation) (emitter, error) {
+	db.explainActual.startSelect(plan)
 	// A deferred body's key-bound uncorrelated subqueries run as its block is set up, before any scan
 	// opens (cost.md §3 "Subqueries").
 	if err := db.runBlockBoundInits(plan, params, ctes, meter); err != nil {
@@ -750,6 +740,9 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 				return emitter{}, err
 			}
 			native.releaseRejected(meter)
+			if plan.filter != nil {
+				db.explainActual.output("Filter", int64(native.count))
+			}
 			if !plan.isAgg && plan.filter != nil && selectActualRootNode(plan) != "Filter" {
 				db.explainActual.recordMeter("Filter", meter.Accrued)
 			}
@@ -809,6 +802,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	} else if len(plan.phys.relationOrder) == 2 {
 		var err error
 		running, err = db.execCostedTwoRelationJoin(plan, env, meter, params, outer, materialized, relWork)
+		db.explainActual.join(plan.phys.hashJoin != nil, int64(len(running)))
 		if err != nil {
 			return emitter{}, err
 		}
@@ -889,6 +883,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 				}
 				releaseRowsMasked(meter, running, memMask)
 				running = next
+				db.explainActual.joinStep(plan, k, false, int64(len(next)), meter.Accrued, relWork)
 				continue
 			}
 			// An INDEX-NESTED-LOOP inner relation (cost.md §3 "JOIN"): re-materialize it ONCE PER combined
@@ -945,6 +940,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 				}
 				releaseRowsMasked(meter, running, memMask)
 				running = next
+				db.explainActual.joinStep(plan, k, false, int64(len(next)), meter.Accrued, relWork)
 				continue
 			}
 			rightRows := materialized[k+1]
@@ -995,6 +991,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 				releaseRowsMasked(meter, running, memMask)
 				table.release() // the join step completed (memory.md §6.2)
 				running = next
+				db.explainActual.joinStep(plan, k, true, int64(len(next)), meter.Accrued, relWork)
 				continue
 			}
 			rightMatched := make([]bool, len(rightRows))
@@ -1056,6 +1053,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			}
 			releaseRowsMasked(meter, running, memMask)
 			running = next
+			db.explainActual.joinStep(plan, k, false, int64(len(next)), meter.Accrued, relWork)
 		}
 	}
 	// The join phase is complete: its relation buffers are consumed (memory.md §5.3). A relation
@@ -1129,6 +1127,9 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		}
 	}
 	if filter != nil {
+		if native == nil {
+			db.explainActual.output("Filter", int64(len(rows)))
+		}
 		if selectActualRootNode(plan) != "Filter" {
 			db.explainActual.recordMeter("Filter", meter.Accrued)
 		}
@@ -1178,7 +1179,9 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// GROUP rows in the aggregate branch below — not these pre-aggregation rows — so this is
 	// gated to plain queries.
 	distinctOrder := plan.projectedDistinctOrder()
+	earlySort := int64(-1)
 	if !plan.isAgg && len(plan.order) > 0 && distinctOrder == nil {
+		before := meter.Accrued
 		// Materialize each general-expression ORDER BY key (grammar.md §10): evaluate it against the
 		// post-WHERE (post-window) row and append the value, so its sort slot final_width+k reads the
 		// appended column and the slot-based sort below is unchanged — the window-key precedent. The
@@ -1206,15 +1209,14 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 				return emitter{}, err
 			}
 		}
-		if selectActualRootNode(plan) != "Sort" {
-			db.explainActual.recordMeter("Sort", meter.Accrued)
-		}
+		earlySort = db.explainActual.sorted(plan, before, meter.Accrued)
 		if plan.distinctOn > 0 {
 			// DISTINCT ON (grammar.md §11.1): keep the first row of each key run; only the survivors
 			// are windowed and projected below.
 			rows = dedupSortedRuns(rows, plan.order[:plan.distinctOn], func(row storedRow) {
 				meter.releaseRowMasked(row, memMask)
 			})
+			db.explainActual.output("Distinct", int64(len(rows)))
 			if selectActualRootNode(plan) != "Distinct" {
 				db.explainActual.recordMeter("Distinct", meter.Accrued)
 			}
@@ -1585,6 +1587,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			}
 			groupRows = kept
 		}
+		db.explainActual.output("Aggregate", int64(len(groupRows)))
 		if selectActualRootNode(plan) != "Aggregate" {
 			db.explainActual.recordMeter("Aggregate", meter.Accrued)
 		}
@@ -1604,6 +1607,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		// ORDER BY over the grouped output (a column/ordinal key is a synthetic group-key slot; an
 		// expression key is materialized against the grouped row and appended — grammar.md §10).
 		if len(plan.order) > 0 {
+			before := meter.Accrued
 			chargeOrderInput(meter, plan, int64(len(groupRows)))
 			if err := materializeOrderExprs(groupRows, plan.orderExprs, env, meter); err != nil {
 				return emitter{}, err
@@ -1611,14 +1615,13 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			if err := meter.costFirst(sortRows(groupRows, plan.order, meter.query, meter)); err != nil {
 				return emitter{}, err
 			}
-			if selectActualRootNode(plan) != "Sort" {
-				db.explainActual.recordMeter("Sort", meter.Accrued)
-			}
+			earlySort = db.explainActual.sorted(plan, before, meter.Accrued)
 			if plan.distinctOn > 0 {
 				// DISTINCT ON over the sorted group rows (grammar.md §11.1).
 				groupRows = dedupSortedRuns(groupRows, plan.order[:plan.distinctOn], func(row storedRow) {
 					meter.releaseRow(row)
 				})
+				db.explainActual.output("Distinct", int64(len(groupRows)))
 				if selectActualRootNode(plan) != "Distinct" {
 					db.explainActual.recordMeter("Distinct", meter.Accrued)
 				}
@@ -1662,9 +1665,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			}
 			meter.releaseQuery(seenCharge)
 			releaseRows(meter, groupRows)
-			if selectActualRootNode(plan) != "Distinct" {
-				db.explainActual.recordMeter("Distinct", meter.Accrued)
-			}
+			db.explainActual.plainDistinct(plan, int64(len(distinctRows)), meter.Accrued, earlySort)
 			// The dedup already projected every grouped row (the §3 asymmetry, charged above), so
 			// emission is Identity — window + charge row_produced, deferred to the drive (streaming.md §4).
 			start, end := plan.windowBounds(int64(len(distinctRows)))
@@ -1712,9 +1713,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		}
 		meter.releaseQuery(seenCharge)
 		releaseRowsMasked(meter, rows, memMask)
-		if selectActualRootNode(plan) != "Distinct" {
-			db.explainActual.recordMeter("Distinct", meter.Accrued)
-		}
+		db.explainActual.plainDistinct(plan, int64(len(distinctRows)), meter.Accrued, earlySort)
 		if distinctOrder != nil {
 			chargeOrderInput(meter, plan, int64(len(distinctRows)))
 			if err := meter.costFirst(sortRows(distinctRows, distinctOrder, meter.query, meter)); err != nil {

@@ -51,6 +51,9 @@ fn aggregate_eligible(plan: &SelectPlan, body: &SelectPlan) -> bool {
 // Rebind the borrowed plans once per aggregate drive or external pull.
 #[derive(Default)]
 struct Stage {
+    scanned: usize,
+    kept: usize,
+    emitted: usize,
     skip: i64,
     left: Option<i64>,
     cost: i64,
@@ -97,6 +100,7 @@ pub(crate) struct Pipeline {
     filter_cost: i64,
     producer_cost: i64,
     consumer_filter: i64,
+    consumer_kept: usize,
 }
 
 fn pipeline_child<'a>(parent: &'a SelectPlan, ctes: CteCtx) -> Option<&'a SelectPlan> {
@@ -119,16 +123,24 @@ fn pipeline_child<'a>(parent: &'a SelectPlan, ctes: CteCtx) -> Option<&'a Select
 
 impl ActualCostProfile {
     // A producer in a fused pipeline still has its own query frame.
-    fn block(&mut self, plan: &SelectPlan, scan: i64, filter: i64, total: i64) {
+    fn block(
+        &mut self,
+        plan: &SelectPlan,
+        scan: i64,
+        filter: i64,
+        total: i64,
+        (scanned, kept, emitted): (usize, usize, usize),
+    ) {
         let root = select_actual_root_node(plan);
         let leaf = select_actual_rel_node(&plan.rels[0]);
         if root != leaf {
-            self.record(leaf, scan);
+            self.record(leaf, scan).scan(scanned);
         }
         if plan.has_post_join_filter() && root != "Filter" {
-            self.record_parent("Filter".into(), scan + filter);
+            self.record_parent("Filter".into(), scan + filter)
+                .rows(scanned, kept);
         }
-        self.record_parent(root, total);
+        self.record_parent(root, total).emitted(emitted);
     }
 }
 
@@ -242,6 +254,8 @@ impl Pipeline {
                 None => true,
             };
             self.filter_cost += meter.accrued - start - COSTS.storage_row_read;
+            leaf.scanned += 1;
+            leaf.kept += usize::from(pass);
             if !pass || leaf.skip > 0 {
                 if pass {
                     leaf.skip -= 1;
@@ -253,8 +267,10 @@ impl Pipeline {
                 *n -= 1;
             }
             project_into(body, &self.row, &inner, meter, &mut self.input)?;
+            leaf.emitted += 1;
             self.producer_cost += meter.accrued - start;
             for (stage, input) in stages.iter_mut().zip(&inputs[1..]) {
+                stage.scanned += 1;
                 let local = EvalEnv {
                     outer: input.frame.map_or(env.outer, |i| env.ctes.outers[i]),
                     ..*env
@@ -267,6 +283,7 @@ impl Pipeline {
                         continue 'pull;
                     }
                 }
+                stage.kept += 1;
                 if stage.skip > 0 {
                     stage.skip -= 1;
                     continue 'pull;
@@ -277,6 +294,7 @@ impl Pipeline {
                 let start = meter.accrued;
                 meter.checkpoint()?;
                 project_into(input.plan, &self.input, &local, meter, &mut self.scratch)?;
+                stage.emitted += 1;
                 std::mem::swap(&mut self.input, &mut self.scratch);
                 stage.cost += meter.accrued - start;
             }
@@ -288,6 +306,7 @@ impl Pipeline {
                     continue;
                 }
             }
+            self.consumer_kept += 1;
             return Ok(true);
         }
         Ok(false)
@@ -413,30 +432,34 @@ impl Pipeline {
         let mut total = self.scan_cost;
         for (i, (input, stage)) in inputs.iter().zip(&self.stages).enumerate() {
             let body = input.plan;
-            let root = select_actual_root_node(body);
-            let rel = select_actual_rel_node(&body.rels[0]);
-            if root != rel {
-                profile.record(rel, total);
-            }
-            total += if i == 0 {
+            let scan = total;
+            let filter = if i == 0 {
                 self.filter_cost
             } else {
                 stage.filter_cost
             };
-            if body.has_post_join_filter() && root != "Filter" {
-                profile.record_parent("Filter".into(), total);
-            }
             total = if i == 0 {
                 self.producer_cost
             } else {
-                total + stage.cost
+                total + filter + stage.cost
             };
-            profile.record_parent(root, total);
+            profile.block(
+                body,
+                scan,
+                filter,
+                total,
+                (stage.scanned, stage.kept, stage.emitted),
+            );
             profile.end_frame();
         }
-        profile.record(select_actual_rel_node(&plan.rels[0]), total);
+        let scanned = self.stages.last().map_or(0, |stage| stage.emitted);
+        profile
+            .record(select_actual_rel_node(&plan.rels[0]), total)
+            .scan(scanned);
         if plan.has_post_join_filter() {
-            profile.record_parent("Filter".into(), total + self.consumer_filter);
+            profile
+                .record_parent("Filter".into(), total + self.consumer_filter)
+                .rows(scanned, self.consumer_kept);
         }
     }
 }

@@ -425,6 +425,7 @@ impl Window {
             scan_cost,
             producer_cost,
             consumer_filter,
+            consumer_kept,
             ..
         } = pipeline;
         let scan = scan.as_mut().expect("a typed window has a store scan");
@@ -463,6 +464,14 @@ impl Window {
                 *producer_cost += COSTS.storage_row_read;
                 for (i, stage) in self.stages.iter().take(reached + 1).enumerate() {
                     let project = if i < reached { stage.projected } else { 0 };
+                    let kept = usize::from(i < reached || skip);
+                    if let Some(s) = stages.get_mut(i) {
+                        s.scanned += 1;
+                        s.kept += kept;
+                        s.emitted += usize::from(i < reached);
+                    } else {
+                        *consumer_kept += kept;
+                    }
                     if i == 0 {
                         *filter_cost += stage.filtered;
                         *producer_cost += stage.filtered + project;
@@ -766,6 +775,7 @@ impl Groups {
 }
 
 struct Chain {
+    scanned: usize,
     scan_cost: i64,
     filter_cost: i64,
     fixed: fixed::Program,
@@ -785,23 +795,33 @@ impl Chain {
     fn record(&self, env: &EvalEnv, plan: &SelectPlan, stages: &[&SelectPlan], initial: i64) {
         if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
             let mut total = initial + self.scan_cost;
+            let mut scanned = self.scanned;
             for _ in stages {
                 p.begin_frame();
             }
             for (stage, body) in self.stages.iter().zip(stages) {
                 let input = total;
                 total += stage.filtered + stage.projected;
-                p.block(body, input, stage.filtered, total);
+                p.block(
+                    body,
+                    input,
+                    stage.filtered,
+                    total,
+                    (scanned, stage.matches as usize, stage.count as usize),
+                );
+                scanned = stage.count as usize;
                 p.end_frame();
             }
-            p.record(select_actual_rel_node(&plan.rels[0]), total);
+            p.record(select_actual_rel_node(&plan.rels[0]), total)
+                .scan(scanned);
             if plan.has_post_join_filter() {
                 p.record_parent(
                     "Filter".into(),
                     total
                         + self.filter_cost
                         + self.stages.get(stages.len()).map_or(0, |s| s.filtered),
-                );
+                )
+                .rows(scanned, self.kept as usize);
             }
         }
     }
@@ -942,6 +962,7 @@ impl Chain {
             output: MEMORY_ROW + (width + folds.len()) as i64 * MEMORY_VALUE,
         };
         Some(Self {
+            scanned: 0,
             scan_cost: 0,
             filter_cost: 0,
             fixed,
@@ -1251,12 +1272,14 @@ fn scan_leaves(
     scan.fold_prefix(INTEGER_BATCH, &mut |node, span| {
         meter.checkpoint()?;
         if let Some(groups) = &mut integers {
-            let scan = COSTS.storage_row_read * span.len() as i64;
+            let n = span.len();
+            let scan = COSTS.storage_row_read * n as i64;
             let Ok(pending) = groups.batch(fold, node, span, meter) else {
                 declined = true;
                 return Ok(false);
             };
             fold.scan_cost += scan;
+            fold.scanned += n;
             meter.charge(pending + scan);
             return Ok(true);
         }
@@ -1324,6 +1347,7 @@ fn scan_leaves(
             + COSTS.page_read * units.pages as i64
             + COSTS.value_decompress * units.decompress as i64;
         fold.scan_cost += scan;
+        fold.scanned += scanned as usize;
         meter.charge(pending + scan);
         Ok(!fold.done)
     })?;
@@ -1392,12 +1416,14 @@ pub(crate) fn direct(
         return Ok(None);
     }
     if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
-        p.record(select_actual_rel_node(&plan.rels[0]), scan);
+        p.record(select_actual_rel_node(&plan.rels[0]), scan)
+            .scan(fold.scanned);
         if plan.has_post_join_filter() {
             p.record_parent(
                 "Filter".into(),
                 scan + fold.filter_cost + fold.stages.first().map_or(0, |s| s.filtered),
-            );
+            )
+            .rows(fold.scanned, fold.kept as usize);
         }
     }
     Ok(Some(exec_scan::LaneGroups::Columns(
@@ -1470,6 +1496,7 @@ pub(super) fn materialized(
     };
     let mark = meter.mark();
     let scan = COSTS.cte_scan_row * data.len as i64;
+    fold.scanned = data.len;
     if !fold.budget.admit(meter, fold.budget.original) {
         return Ok(None);
     }

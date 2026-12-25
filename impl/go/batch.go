@@ -240,6 +240,7 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 		return emitter{}, err
 	}
 
+	db.explainActual.scan(0, int64(len(rows)), int64(len(rows)))
 	db.explainActual.record(selectActualRelNode(plan.rels[0]), meter.Accrued)
 	// WHERE: evaluate the residual predicate per scanned row through the ordinary evaluator, so its
 	// operator_eval charges and its 3VL survivor test (keep iff TRUE — the same IsTrue as the scalar
@@ -263,6 +264,7 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 	}
 
 	if plan.filter != nil {
+		db.explainActual.output("Filter", int64(len(survivors)))
 		db.explainActual.recordMeter("Filter", meter.Accrued)
 	}
 	// Build synthetic rows [keys…, aggregate results…] in first-appearance order.
@@ -311,6 +313,7 @@ func (db *engine) emitGroupSpool(plan *selectPlan, spool *rowSpool, env *evalEnv
 			return emitter{}, meter.costFirst(err)
 		}
 	}
+	db.explainActual.output("Aggregate", spool.count)
 	if db.explainActual != nil && selectActualRootNode(plan) != "Aggregate" {
 		db.explainActual.recordMeter("Aggregate", meter.Accrued)
 	}
@@ -395,6 +398,7 @@ func orderAggSyntheticRows(plan *selectPlan, srows []storedRow, env *evalEnv, me
 		}
 		srows = kept
 	}
+	env.exec.explainActual.output("Aggregate", int64(len(srows)))
 	if env.exec.explainActual != nil && selectActualRootNode(plan) != "Aggregate" {
 		env.exec.explainActual.recordMeter("Aggregate", meter.Accrued)
 	}
@@ -1095,6 +1099,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	scanCost := costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount)
 	meter.Charge(scanCost)
 	if db.explainActual != nil {
+		db.explainActual.selection(int64(rowCount), int64(nsurv))
 		db.explainActual.record(selectActualRelNode(plan.rels[0]), scanCost)
 		if plan.filter != nil {
 			db.explainActual.recordMeter("Filter", meter.Accrued-foldLive)
@@ -1377,6 +1382,7 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	scanCost := costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount)
 	meter.Charge(scanCost)
 	if db.explainActual != nil {
+		db.explainActual.selection(int64(rowCount), int64(lanes.rows))
 		root, scan := selectActualRootNode(plan), selectActualRelNode(plan.rels[0])
 		if root != scan {
 			db.explainActual.record(scan, scanCost)

@@ -423,9 +423,21 @@ function textInputs(store: TableStore | null, mask: boolean[]) {
 
 // A terminal projection suspends after each output. Only the current
 // source position can be declined, even if earlier rows were returned.
-export type ChainCosts = { scan: bigint; stages: { filter: bigint; output: bigint }[] };
+export type ChainCosts = {
+  scan: bigint;
+  stages: { filter: bigint; output: bigint; input: number; kept: number; emitted: number }[];
+};
 export function chainCosts(n: number): ChainCosts {
-  return { scan: 0n, stages: Array.from({ length: n }, () => ({ filter: 0n, output: 0n })) };
+  return {
+    scan: 0n,
+    stages: Array.from({ length: n }, () => ({
+      filter: 0n,
+      output: 0n,
+      input: 0,
+      kept: 0,
+      emitted: 0,
+    })),
+  };
 }
 function dynamicUnits(work: BatchWork) {
   return work.units + BigInt(work.decimal) * COSTS.decimalWork;
@@ -494,6 +506,9 @@ export function bindTerminal(
     if (costs && trial) {
       costs.scan += COSTS.storageRowRead;
       for (let j = 0; j <= reached && j < stages.length; j++) {
+        costs.stages[j]!.input++;
+        if (j < reached || skip) costs.stages[j]!.kept++;
+        if (j < reached) costs.stages[j]!.emitted++;
         costs.stages[j]!.filter += trial.stages[j]!.filter;
         if (j < reached) costs.stages[j]!.output += trial.stages[j]!.output;
       }
@@ -887,6 +902,9 @@ export function* typedChainSteps(
       );
       if (costs) {
         costs.scan += scan;
+        costs.stages[0]!.input += end - first;
+        costs.stages[0]!.kept += n;
+        costs.stages[0]!.emitted += n;
         costs.stages[0]!.filter += filter;
         costs.stages[0]!.output += output;
       }
@@ -933,6 +951,7 @@ export function* typedChainSteps(
           if (!pass) continue next;
         }
         s.matches++;
+        if (charge) charge.kept++;
         if (s.skip > 0) {
           s.skip--;
           continue next;
@@ -1058,8 +1077,15 @@ export function* typedChainSteps(
         costs.scan +=
           BigInt(units.pages) * COSTS.pageRead + BigInt(units.decompress) * COSTS.valueDecompress;
       for (const [i, s] of stages.entries()) {
+        costs.stages[i]!.input += s.tested;
+        costs.stages[i]!.emitted += s.emitted - s.previous;
         costs.stages[i]!.filter += BigInt(s.tested) * s.testCost;
         costs.stages[i]!.output += BigInt(s.emitted - s.previous) * s.emitCost;
+      }
+      if (!aggregate) {
+        costs.stages[producers.length]!.input += tested;
+        costs.stages[producers.length]!.kept += folded;
+        costs.stages[producers.length]!.emitted += folded;
       }
       costs.stages[producers.length]!.filter += BigInt(tested) * testCost;
     }

@@ -4927,10 +4927,7 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 	}
 	scanActual := meter.Accrued - scanBefore
 	if batch.empty {
-		db.explainActual.record("Scan "+del.Table, scanActual)
-		if filter != nil {
-			db.explainActual.record("Filter", scanActual)
-		}
+		db.explainActual.mutationScan(del.Table, filter, scanActual, scanActual, 0, 0)
 		return dmlOutcome(retNames, retTypes, nil, 0, meter.Accrued), nil
 	}
 	entries, overlap, slabs := batch.entries, batch.pages, batch.slabs
@@ -4977,10 +4974,7 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 			matched = append(matched, matchedRow{key: e.Key, row: row})
 		}
 	}
-	db.explainActual.record("Scan "+del.Table, scanActual)
-	if filter != nil {
-		db.explainActual.record("Filter", filterActual)
-	}
+	db.explainActual.mutationScan(del.Table, filter, scanActual, filterActual, len(entries), len(matched))
 
 	// Parent-side validation and generated referential actions run after phase 2 against the
 	// action-closure state. `table` is the catalog snapshot defining the deleted values.
@@ -5406,10 +5400,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 	}
 	scanActual := meter.Accrued - scanBefore
 	if batch.empty {
-		db.explainActual.record("Scan "+upd.Table, scanActual)
-		if filter != nil {
-			db.explainActual.record("Filter", scanActual)
-		}
+		db.explainActual.mutationScan(upd.Table, filter, scanActual, scanActual, 0, 0)
 		return dmlOutcome(retNames, retTypes, nil, 0, meter.Accrued), nil
 	}
 	entries, overlap, slabs := batch.entries, batch.pages, batch.slabs
@@ -5574,10 +5565,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 		// unless RETURNING reads them from the old side.
 		updates = append(updates, pending{key: e.Key, newKey: newKey, row: newRow, oldRow: retainedOldRow(row, e.Row, oldReturned)})
 	}
-	db.explainActual.record("Scan "+upd.Table, scanActual)
-	if filter != nil {
-		db.explainActual.record("Filter", filterActual)
-	}
+	db.explainActual.mutationScan(upd.Table, filter, scanActual, filterActual, len(entries), len(updates))
 
 	// PRIMARY KEY end-state validation for a re-keying UPDATE (the storage key changed): like
 	// UNIQUE (indexes.md §8) this is an END-STATE check — the new keys must be distinct from each

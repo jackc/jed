@@ -31,6 +31,8 @@ pub(crate) fn rebase_rows_masked(meter: &mut Meter, rows: &[Row], mask: &[bool])
 
 #[derive(Default)]
 struct StreamingActual {
+    visited: usize,
+    kept: usize,
     filter: i64,
     distinct: i64,
     output: i64,
@@ -51,6 +53,7 @@ fn process_streaming_row(
     guarded: bool,
     ahead: Option<(&ReadAhead, usize)>,
 ) -> Result<bool> {
+    actual.visited += 1;
     if !guarded {
         meter.checkpoint()?;
     }
@@ -102,6 +105,7 @@ fn process_streaming_row(
             return Ok(true);
         }
     }
+    actual.kept += 1;
     // DISTINCT ON over a scan that already yields its sort order (planner.md §4): a row whose key
     // equals the previous kept row's is dropped unprojected, as `dedup_sorted_runs` drops it after the
     // sort (grammar.md §11.1).
@@ -552,14 +556,18 @@ impl Engine {
             let scan_node = format!("Scan {}", plan.rels[0].table_name);
             let root = select_actual_root_node(plan);
             if root != scan_node {
-                profile.record(scan_node, scan);
+                profile.record(scan_node, scan).scan(actual.visited);
             }
             let through_filter = scan + actual.filter;
             if plan.filter.is_some() && root != "Filter" {
-                profile.record_parent("Filter".to_string(), through_filter);
+                profile
+                    .record_parent("Filter".to_string(), through_filter)
+                    .rows(actual.visited, actual.kept);
             }
             if (plan.distinct || plan.distinct_on > 0) && root != "Distinct" {
-                profile.record_parent("Distinct".to_string(), through_filter + actual.distinct);
+                profile
+                    .record_parent("Distinct".to_string(), through_filter + actual.distinct)
+                    .emitted(passed as usize);
             }
         }
         Ok(SelectResult {
@@ -722,8 +730,10 @@ impl Engine {
         // survivors are in hand: a genuine early-out, so the window fold sees only the prefix it needs.
         let mem_mask = plan.memory_mask(meter);
         let mut rows: Vec<Row> = Vec::new();
+        let mut visited = 0;
         if !empty && limit > 0 {
             let mut visit = |_key: &[u8], row: &Row| -> Result<bool> {
+                visited += 1;
                 meter.checkpoint()?; // enforce the cost ceiling per scanned row (CLAUDE.md §13)
                 meter.charge(COSTS.storage_row_read);
                 let resolved;
@@ -768,13 +778,17 @@ impl Engine {
             let scan_node = select_actual_rel_node(&plan.rels[0]);
             let root = select_actual_root_node(plan);
             if root != scan_node {
-                profile.record(scan_node, scan_work);
+                profile.record(scan_node, scan_work).scan(visited);
             }
             if plan.filter.is_some() && root != "Filter" {
-                profile.record_parent("Filter".to_string(), scan_and_filter);
+                profile
+                    .record_parent("Filter".to_string(), scan_and_filter)
+                    .rows(visited, rows.len());
             }
             if root != "Window" {
-                profile.record_parent("Window".to_string(), meter.accrued - profile_start);
+                profile
+                    .record_parent("Window".to_string(), meter.accrued - profile_start)
+                    .emitted(rows.len());
             }
         }
 
@@ -1246,7 +1260,9 @@ impl Engine {
             // statement on the live session mints its own and never moves this one's clock.
             let rng = snap.session.statement_rng();
             let stream = StreamingScan {
-                scan_cost: meter.accrued - subquery_cost,
+                rejected: 0,
+                duplicates: 0,
+                access_cost: meter.accrued - subquery_cost,
                 filter_cost: self
                     .explain_actual
                     .borrow()
@@ -1566,8 +1582,8 @@ impl Engine {
         let limit = plan.limit;
         let offset = plan.offset.unwrap_or(0);
         let mut out: Vec<Vec<Value>> = Vec::new();
+        let (mut visited, mut kept, mut passed) = (0usize, 0usize, 0i64);
         if limit != Some(0) {
-            let mut passed: i64 = 0;
             let mut seen = StreamDedup::new(crate::spill_buffer::SeenRows::new(
                 self.session.work_mem,
                 self.spill.clone(),
@@ -1604,6 +1620,8 @@ impl Engine {
                     }
                     None => true,
                 };
+                visited += 1;
+                kept += usize::from(keep);
                 if !keep
                     || (plan.distinct_on > 0
                         && !seen.on_new_run(&row, &plan.order[..plan.distinct_on]))
@@ -1648,13 +1666,17 @@ impl Engine {
             let scan_node = select_actual_rel_node(&plan.rels[0]);
             let root = select_actual_root_node(plan);
             if root != scan_node {
-                profile.record(scan_node, scan_work);
+                profile.record(scan_node, scan_work).scan(visited);
             }
             if plan.filter.is_some() && root != "Filter" {
-                profile.record_parent("Filter".to_string(), scan_work + filter_work);
+                profile
+                    .record_parent("Filter".to_string(), scan_work + filter_work)
+                    .rows(visited, kept);
             }
             if plan.distinct_on > 0 {
-                profile.record_parent("Distinct".to_string(), scan_work + filter_work);
+                profile
+                    .record_parent("Distinct".to_string(), scan_work + filter_work)
+                    .emitted(passed as usize);
             }
         }
         Ok(SelectResult {
@@ -1734,6 +1756,7 @@ impl Engine {
         // row, row_produced per windowed output) are identical to the Sorter path; order_work applies
         // to every survivor (cost.md §3).
         let order_price = order_units(plan) * COSTS.order_work;
+        let mut visited = 0;
         let (total, mut sorted) = if collated {
             let mut rows: Vec<Row> = Vec::new();
             // The collated survivor buffer is sort state (memory.md §6.4).
@@ -1741,6 +1764,7 @@ impl Engine {
             if !empty {
                 // Read-only SELECT feed: reconstruct only the touched columns (Track A1).
                 store.scan_range(&bound, &mut |_key, row| {
+                    visited += 1;
                     meter.checkpoint()?;
                     meter.charge(COSTS.storage_row_read);
                     let resolved = if TableStore::needs_resolution(row, &plan.rel_masks[0]) {
@@ -1930,8 +1954,9 @@ impl Engine {
                     }
                     Ok(()) // never stop early — the sort must see every row
                 };
-                let (_, _, scanned) = store.fold_scan_masked(&bound, &mut visit);
+                let (n, _, scanned) = store.fold_scan_masked(&bound, &mut visit);
                 scanned?;
+                visited = n;
             }
             let sorted = if let Some(k) = keeper {
                 let (rows, charge) = k.finish_charged();
@@ -1962,13 +1987,17 @@ impl Engine {
             let scan_node = select_actual_rel_node(&plan.rels[0]);
             let root = select_actual_root_node(plan);
             if root != scan_node {
-                profile.record(scan_node, scan_work);
+                profile.record(scan_node, scan_work).scan(visited);
             }
             if plan.filter.is_some() && root != "Filter" {
-                profile.record_parent("Filter".to_string(), filter_end);
+                profile
+                    .record_parent("Filter".to_string(), filter_end)
+                    .rows(visited, total as usize);
             }
             if root != "Sort" {
-                profile.record_parent("Sort".to_string(), blocking_work);
+                profile
+                    .record_parent("Sort".to_string(), blocking_work)
+                    .sorted(plan, total as usize);
             }
         }
         Ok(Emitter::Sorted {
@@ -2136,6 +2165,7 @@ impl Engine {
         let offset = plan.offset.unwrap_or(0);
         let mut out: Vec<Vec<Value>> = Vec::new();
         let mut inl_rows: Vec<Row> = Vec::new();
+        let (mut probes, mut joined, mut passed) = (0usize, 0usize, 0i64);
         if limit != Some(0) {
             let hash_table = plan
                 .phys
@@ -2151,7 +2181,6 @@ impl Engine {
                     )
                 })
                 .transpose()?;
-            let mut passed: i64 = 0;
             let mut buffered = left_rows.iter();
             'outer: loop {
                 let row;
@@ -2169,6 +2198,7 @@ impl Engine {
                 } else {
                     break;
                 };
+                probes += 1;
                 // The previous outer row's INL re-materialization is consumed (memory.md §5.3).
                 meter.release_rows_masked(&inl_rows, &plan.rel_masks[inner_ordinal]);
                 let hash_rows;
@@ -2215,6 +2245,7 @@ impl Engine {
                     if !keep {
                         continue;
                     }
+                    joined += 1;
                     // The residual WHERE over the combined row (per surviving pair).
                     let pass = match &post_join_filter {
                         Some(f) => {
@@ -2253,10 +2284,18 @@ impl Engine {
         }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let root = select_actual_root_node(plan);
+            if driver.is_some() {
+                profile.observe_scan(outer_ordinal, probes, probes);
+            }
             for ordinal in [outer_ordinal, inner_ordinal] {
                 let node = select_actual_rel_node(&plan.rels[ordinal]);
                 if root != node {
-                    profile.record(node, rel_work.get(&ordinal).copied().unwrap_or(0));
+                    profile.record_scan(
+                        node,
+                        rel_work.get(&ordinal).copied().unwrap_or(0),
+                        ordinal,
+                        plan,
+                    );
                 }
             }
             let through_join = meter.accrued - profile_start - filter_work - output_work;
@@ -2266,10 +2305,19 @@ impl Engine {
                 "Nested Loop"
             };
             if root != join_node {
-                profile.record_parent(join_node.to_string(), through_join);
+                profile
+                    .record_parent(join_node.to_string(), through_join)
+                    .streaming_join(
+                        joined,
+                        plan.phys.hash_join.is_some(),
+                        limit != Some(0),
+                        probes,
+                    );
             }
             if post_join_filter.is_some() && root != "Filter" {
-                profile.record_parent("Filter".to_string(), through_join + filter_work);
+                profile
+                    .record_parent("Filter".to_string(), through_join + filter_work)
+                    .rows(joined, passed as usize);
             }
         }
         // The join's relation buffers are consumed (memory.md §5.3).
@@ -2350,8 +2398,10 @@ impl Engine {
         let mut passed = 0i64;
         let mut rows = Vec::new();
         let mut inl_rows: Vec<Row> = Vec::new();
+        let (mut probes, mut joined) = (0usize, 0usize);
         if limit != Some(0) {
             'outer: for left in &running {
+                probes += 1;
                 // The previous left row's INL re-materialization is consumed (memory.md §5.3).
                 meter.release_rows_masked(&inl_rows, &plan.rel_masks[inner]);
                 let hash_rows;
@@ -2390,6 +2440,7 @@ impl Engine {
                     if !keep {
                         continue;
                     }
+                    joined += 1;
                     let pass = match &post_join_filter {
                         Some(filter) => {
                             let before = meter.accrued;
@@ -2424,23 +2475,29 @@ impl Engine {
         }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             for &ordinal in &plan.phys.relation_order {
-                profile.record(
+                profile.record_scan(
                     select_actual_rel_node(&plan.rels[ordinal]),
                     rel_work[ordinal],
+                    ordinal,
+                    plan,
                 );
             }
             let through_join = meter.accrued - profile_start - filter_work - output_work;
-            profile.record_parent(
-                if step.hash_join.is_some() {
-                    "Hash Join"
-                } else {
-                    "Nested Loop"
-                }
-                .to_string(),
-                through_join,
-            );
+            profile
+                .record_parent(
+                    if step.hash_join.is_some() {
+                        "Hash Join"
+                    } else {
+                        "Nested Loop"
+                    }
+                    .to_string(),
+                    through_join,
+                )
+                .streaming_join(joined, step.hash_join.is_some(), true, probes);
             if post_join_filter.is_some() {
-                profile.record_parent("Filter".to_string(), through_join + filter_work);
+                profile
+                    .record_parent("Filter".to_string(), through_join + filter_work)
+                    .rows(joined, passed as usize);
             }
         }
         // The join's input buffers are consumed (memory.md §5.3).
@@ -2510,14 +2567,28 @@ impl Engine {
         let rel = &plan.rels[ri];
         let pushed = plan.pushed_local_filter(ri);
         let computed = rel.srf.is_some() || rel.cte.is_some() || rel.derived.is_some();
+        let mut candidates = None;
+        let rows = self.materialize_rel_rows(
+            plan,
+            ri,
+            params,
+            outer,
+            left,
+            rng,
+            ctes,
+            meter,
+            buffer,
+            &mut candidates,
+        )?;
         let (Some(pushed), true) = (pushed, computed) else {
-            return self
-                .materialize_rel_rows(plan, ri, params, outer, left, rng, ctes, meter, buffer);
+            if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+                profile.observe_scan(ri, candidates.unwrap_or(rows.len()), rows.len());
+            }
+            return Ok(rows);
         };
         // A computed relation's scan-pushed filter (planner.md §3.2) runs over its produced rows in
         // production order; each rejected row's reservation is released before the join reads them.
-        let rows =
-            self.materialize_rel_rows(plan, ri, params, outer, left, rng, ctes, meter, buffer)?;
+        let candidates = rows.len();
         // The filter runs in its own frame, off the relation recursion above (cost.md §7.1).
         outline(|| {
             let env = EvalEnv {
@@ -2535,6 +2606,9 @@ impl Engine {
                 } else {
                     meter.release_row_masked(&row, &plan.rel_masks[ri]);
                 }
+            }
+            if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+                profile.observe_scan(ri, candidates, kept.len());
             }
             Ok(kept)
         })
@@ -2554,6 +2628,7 @@ impl Engine {
         ctes: CteCtx,
         meter: &mut Meter,
         buffer: Option<&[bool]>,
+        candidates: &mut Option<usize>,
     ) -> Result<Vec<Row>> {
         let rel = &plan.rels[ri];
         // A WHERE contradiction (planner.md §3.1) reads no relation: nothing is scanned, generated,
@@ -2667,7 +2742,31 @@ impl Engine {
         // cte_scan_row. Non-lateral it was planned against the enclosing scope and reads this
         // query's `outer` as its own; a LATERAL body (§44) reads the left-hand row from `outer`.
         if let Some(dp) = &rel.derived {
-            let r = self.exec_query_plan(dp, outer, params, env.ctes)?;
+            // Only the first invocation owns the displayed subtree (explain.md §3).
+            // Later invocations still charge their work to the wrapper and
+            // contribute to its row and loop counts, without growing the profile.
+            let repeated = rel.lateral
+                && self
+                    .explain_actual
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.scan_totals(ri).loops > 0);
+            let r = if repeated {
+                outline(|| {
+                    let profile = self.explain_actual.take();
+                    let result = self.exec_query_plan(dp, outer, params, env.ctes);
+                    self.explain_actual.replace(profile);
+                    result
+                })
+            } else {
+                if plan.rels.len() > 1
+                    && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
+                    && let Some(parent) = profile.frames.last_mut()
+                {
+                    parent.pending_derived = Some(ri);
+                }
+                self.exec_query_plan(dp, outer, params, env.ctes)
+            }?;
             meter.charge_nested(r.cost);
             rebase_rows_masked(meter, &r.rows, mask);
             return Ok(r.rows);
@@ -2907,6 +3006,7 @@ impl Engine {
             }
             meter
                 .charge(COSTS.value_decompress * slabs as i64 + COSTS.index_fetch * fetches as i64);
+            *candidates = Some(rows.len());
             let mut src = ScanSource::new(rows, node_count as i64);
             // The relation's pushed WHERE conjuncts (planner.md §3.2) run on each admitted row, after its
             // storage_row_read and before it is admitted to the join: a failing row never enters it.
@@ -3230,7 +3330,9 @@ impl Engine {
                 }
             };
             if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-                profile.record_meter(select_actual_root_node(plan), meter.accrued);
+                profile
+                    .record_meter(select_actual_root_node(plan), meter.accrued)
+                    .emitted(out_rows.len());
             }
             Ok(SelectResult {
                 column_names: plan.column_names.clone(),
@@ -3338,6 +3440,7 @@ impl Engine {
                 .filter
                 .get()
                 .and_then(|e| pipeline::selection::Selection::bind(e, col_types, params));
+            let mut retry_at = 0;
             let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
                 if visited & 255 == 0 {
                     meter.checkpoint()?;
@@ -3350,7 +3453,8 @@ impl Engine {
                     }
                 }
                 let stop = end.min(i + 256 - (visited & 255));
-                if let Some(filter) = &mut selection
+                if visited >= retry_at
+                    && let Some(filter) = &mut selection
                     && let Some((kept, cost)) = filter.select(node, i..stop, meter)
                 {
                     meter.charge(cost);
@@ -3370,6 +3474,9 @@ impl Engine {
                     n_emit += kept;
                     return Ok(stop - i);
                 }
+                // A deferred value late in the window must not force a
+                // rescan of the remaining prefix on every row.
+                retry_at = visited + stop - i;
                 visited += 1;
                 if spillable {
                     let u = node.record_scan_units(i, store.shape(), cap, mask);
@@ -3439,10 +3546,11 @@ impl Engine {
             let root = select_actual_root_node(plan);
             let leaf = select_actual_rel_node(&plan.rels[0]);
             if root != leaf {
-                p.record(leaf, scan);
+                p.record(leaf, scan).scan(row_count);
             }
             if plan.filter.get().is_some() && root != "Filter" {
-                p.record_meter("Filter".into(), meter.accrued);
+                p.record_meter("Filter".into(), meter.accrued)
+                    .rows(row_count, n_emit);
             }
         }
         // The gathered lanes are operator state, reserved once the bulk gather completes (memory.md
@@ -3581,7 +3689,12 @@ impl Engine {
                 // The same row-buffer accounting as the scalar aggregate branch (memory.md §5).
                 let mask = &plan.rel_masks[0];
                 if let Some(p) = self.explain_actual.borrow_mut().as_mut() {
-                    p.record(select_actual_rel_node(&plan.rels[0]), meter.accrued);
+                    p.record_scan(
+                        select_actual_rel_node(&plan.rels[0]),
+                        meter.accrued,
+                        0,
+                        plan,
+                    );
                 }
                 let survivors: Vec<Row> = match plan.filter.get() {
                     None => rows,
@@ -3598,7 +3711,7 @@ impl Engine {
                     }
                 };
                 if plan.filter.get().is_some() {
-                    self.record_actual_parent(plan, "Filter", meter.accrued);
+                    self.record_actual_parent(plan, "Filter", meter.accrued, survivors.len());
                 }
                 let src = LaneSrc::Rows(&survivors);
                 let srows = if gset.key_cols.is_empty() {
@@ -3657,11 +3770,11 @@ impl Engine {
                     let kept = self.blocking_having(plan, rows, env, meter);
                     rows = meter.cost_first(kept)?;
                 }
-                self.record_actual_parent(plan, "Aggregate", meter.accrued);
+                self.record_actual_parent(plan, "Aggregate", meter.accrued, rows.len());
                 if !plan.order.is_empty() {
                     let sorted = self.blocking_order(plan, rows, env, meter);
                     rows = meter.cost_first(sorted)?;
-                    self.record_actual_parent(plan, "Sort", meter.accrued);
+                    self.record_actual_parent(plan, "Sort", meter.accrued, rows.len());
                 }
                 let len = rows.len();
                 let start = plan.offset.unwrap_or(0).min(len as i64) as usize;
@@ -3707,14 +3820,14 @@ impl Engine {
             }
             srows = kept;
         }
-        self.record_actual_parent(plan, "Aggregate", meter.accrued);
+        self.record_actual_parent(plan, "Aggregate", meter.accrued, srows.len());
         if !plan.order.is_empty() {
             crate::executor::charge_order_input(meter, plan, srows.len());
             materialize_order_exprs(&mut srows, &plan.order_exprs, env, meter)?;
             let acct = meter.query.clone();
             let r = sort_rows(&mut srows, &plan.order, &acct, meter);
             meter.cost_first(r)?;
-            self.record_actual_parent(plan, "Sort", meter.accrued);
+            self.record_actual_parent(plan, "Sort", meter.accrued, srows.len());
         }
         // LIMIT/OFFSET window over the synthetic rows, mirroring the scalar branch's window_bounds
         // (clamped in the i64 domain before indexing). Emit as Buffer{Project} — the drive charges
@@ -3883,11 +3996,12 @@ impl Engine {
 
         let (row_count, pages) = if do_scan {
             let mut visited = 0usize;
-            let mut batch = if !grouped && !spillable {
+            let mut batch = if !grouped {
                 whole::WholeFold::bind(plan, col_types, env.params)
             } else {
                 None
             };
+            let mut retry_at = 0;
             let mut visit = |node: &crate::pmap::Node, i: usize, end: usize| -> Result<usize> {
                 if visited & 255 == 0 {
                     meter.checkpoint()?;
@@ -3901,13 +4015,16 @@ impl Engine {
                     }
                 }
                 let stop = end.min(i + 256 - (visited & 255));
-                if let Some(fold) = &mut batch
+                if visited >= retry_at
+                    && let Some(fold) = &mut batch
                     && let Some(kept) = fold.reduce(node, i..stop, &mut whole, meter)
                 {
+                    fold_live += fold.fold_cost;
                     visited += stop - i;
                     nsurv += kept;
                     return Ok(stop - i);
                 }
+                retry_at = visited + stop - i;
                 visited += 1;
                 if spillable {
                     let u = node.record_scan_units(i, store.shape(), cap, mask);
@@ -4032,9 +4149,11 @@ impl Engine {
             + COSTS.storage_row_read * row_count as i64;
         meter.charge(scan);
         if let Some(p) = self.explain_actual.borrow_mut().as_mut() {
-            p.record(select_actual_rel_node(&plan.rels[0]), scan);
+            p.record(select_actual_rel_node(&plan.rels[0]), scan)
+                .scan(row_count);
             if plan.filter.get().is_some() {
-                p.record_meter("Filter".into(), meter.accrued - fold_live);
+                p.record_meter("Filter".into(), meter.accrued - fold_live)
+                    .rows(row_count, nsurv);
             }
         }
         meter.charge(COSTS.aggregate_accumulate * nsurv as i64 * plan.agg_specs.len() as i64);

@@ -261,6 +261,7 @@ impl Engine {
         let mut scan_work = [0_i64; 3];
         let mut through = m.accrued;
         let mut join_work = [0_i64; 2];
+        let mut join_rows = [0usize; 2];
         let mut tables = Vec::new();
         let mut cols = Vec::new();
         for (i, s) in steps.iter().enumerate() {
@@ -332,6 +333,7 @@ impl Engine {
                         row[offset..offset + right.len()].clone_from_slice(right);
                         m.charge(*work);
                         join_work[i] = join_work[i].saturating_add(*work);
+                        join_rows[i] += weight as usize;
                         continue;
                     }
                     let mut matches = table.probe(row, m)?.into_reader()?;
@@ -359,6 +361,7 @@ impl Engine {
                         m.charge((m.accrued - before).saturating_mul(weight - 1));
                         return Ok(());
                     }
+                    join_rows[i] += weight as usize;
                 }
                 let key: Vec<&Value> = gs.key_cols.iter().map(|&c| &row[c]).collect();
 
@@ -469,25 +472,31 @@ impl Engine {
             }
             Ok(())
         };
-        store.fold_scan_masked(&bound, &mut visit).2?;
+        let (visited, _, result) = store.fold_scan_masked(&bound, &mut visit);
+        result?;
         if capacity > 0 {
             flush(&mut batch, &mut totals, &mut row, m)?;
         }
         m.guard()?;
         drop((positions, batch, totals, charge, tables, cache));
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+            profile.observe_scan(driver, visited, visited);
             for i in 0..p.rels.len() {
                 let ri = optimize::physical_rel_ordinal(p, i);
-                profile.record(
+                profile.record_scan(
                     super::super::explain_exec::select_actual_rel_node(&p.rels[ri]),
                     scan_work[ri],
+                    ri,
+                    p,
                 );
             }
             through = through.saturating_add(scan_work[driver]);
-            for (s, work) in steps.iter().zip(join_work.iter()) {
+            for (i, (s, work)) in steps.iter().zip(join_work.iter()).enumerate() {
                 through = through.saturating_add(scan_work[s.inner]);
                 through = through.saturating_add(*work);
-                profile.record_meter("Hash Join".to_string(), through);
+                profile
+                    .record_meter("Hash Join".to_string(), through)
+                    .emitted(join_rows[i]);
             }
         }
         let mut out = self.blocking_spool();

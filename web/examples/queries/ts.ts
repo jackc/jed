@@ -65,7 +65,8 @@ WHERE i.id IS NULL`;
       }
       const { plan, complete } = rows.stats;
       if (complete) {
-        for (const op of plan) console.log(op.node, op.estimatedCost, op.actualCost);
+        for (const op of plan)
+          console.log(op.node, op.estimatedRows, op.actualRows, op.estimatedCost, op.actualCost);
       }
     } finally {
       await stmt.close();

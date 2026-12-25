@@ -1086,6 +1086,7 @@ test('the queries API page wires up the idiomatic example for each language', as
   await expect(page.getByTestId('code-rust')).toContainText('query_row');
   await expect(page.getByTestId('code-rust')).toContainText('rows.stats()');
   await expect(page.getByTestId('code-rust')).toContainText('op.actual_cost');
+  await expect(page.getByTestId('code-rust')).toContainText('op.actual_rows');
 
   // Go: the database/sql-style Exec/QueryRow + struct mapping.
   await page.getByTestId('lang-go').click();
@@ -1093,12 +1094,14 @@ test('the queries API page wires up the idiomatic example for each language', as
   await expect(page.getByTestId('code-go')).toContainText('RowToStructByName');
   await expect(page.getByTestId('code-go')).toContainText('byName.Stats()');
   await expect(page.getByTestId('code-go')).toContainText('op.ActualCost');
+  await expect(page.getByTestId('code-go')).toContainText('op.ActualRows');
 
   // TypeScript: async preparation and iteration through the public worker API.
   await page.getByTestId('lang-ts').click();
   await expect(page.getByTestId('code-ts')).toContainText('session.prepare');
   await expect(page.getByTestId('code-ts')).toContainText('rows.stats');
   await expect(page.getByTestId('code-ts')).toContainText('op.actualCost');
+  await expect(page.getByTestId('code-ts')).toContainText('op.actualRows');
   await expect(page.getByTestId('code-ts')).toContainText('jed-ts');
 });
 
@@ -1342,6 +1345,8 @@ test('the explain page runs EXPLAIN ANALYZE with a deterministic cost', async ({
   const panel = livePanel(page, 'analyze');
   await expect(panel.getByTestId('result-rows')).toContainText('Analyze');
   await expect(panel.getByTestId('result-rows')).toContainText('cost=');
+  await expect(panel.getByTestId('result-grid')).toContainText('actual_rows');
+  await expect(panel.getByTestId('result-grid')).toContainText('rows_removed');
 });
 
 test('the pattern-matching page autoruns the regexp_matches and split demos', async ({ page }) => {

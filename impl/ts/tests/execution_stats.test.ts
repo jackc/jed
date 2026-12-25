@@ -35,13 +35,29 @@ test("execution stats observe ordinary prepared cursors and their meters", () =>
       assert.equal(stats.actualCost, s.lifetimeCost() - before);
       assert.ok(stats.plan[0]!.estimatedCost > 0n);
       assert.ok(initial.every((node) => node.actualCost === 0n));
+      assert.ok(initial.every((node) => node.actualRows === -1n && node.loops === -1n));
       assert.equal(stats.plan[0]!.actualCost, stats.actualCost);
+      assert.equal(stats.plan[0]!.actualRows, BigInt(result.length));
+      assert.equal(stats.plan[0]!.loops, 1n);
+      assert.ok(Object.isFrozen(stats.plan));
+      assert.ok(stats.plan.every((node) => Object.isFrozen(node) && !("frameDepth" in node)));
       const profile = plain.query("EXPLAIN ANALYZE " + sql, []);
       assert.deepEqual(
         stats.plan.map((p) => [textValue(p.node), intValue(p.actualCost)]),
         [...profile].slice(1).map((row) => [row[1], row[5]]),
       );
       profile.close();
+      const verbose = plain.query("EXPLAIN (ANALYZE, VERBOSE) " + sql, []);
+      assert.deepEqual(
+        stats.plan.map((p) =>
+          [p.actualRows, p.inputRows, p.rowsRemoved, p.loops, p.hashBuildRows, p.hashProbeRows].map(
+            (count) => intValue(count),
+          ),
+        ),
+        [...verbose].slice(1).map((row) => row.slice(6, 12)),
+        sql,
+      );
+      verbose.close();
       const other = plain.queryPrepared(stmt, []);
       assert.deepEqual([...other], result);
       assert.equal(other.cost, stats.actualCost);
@@ -73,6 +89,7 @@ test("execution stats observe ordinary prepared cursors and their meters", () =>
   assert.equal(early[Symbol.iterator]().next().done, true);
   assert.equal(early.stats.complete, false);
   assert.equal(early.stats.actualRows, 1);
+  assert.equal(early.stats.plan[0]!.actualRows, -1n);
   s.setMaxCost(1n);
   const failed = s.query("SELECT sum(v) FROM t", []);
   assert.throws(
@@ -81,8 +98,38 @@ test("execution stats observe ordinary prepared cursors and their meters", () =>
   );
   assert.equal(failed.stats.complete, false);
   assert.equal(failed.stats.actualRows, 0);
+  assert.ok(failed.stats.plan.every((p) => p.actualRows === -1n && p.inputRows === -1n));
   failed.close();
   s.close();
   plain.close();
+  db.close();
+});
+
+test("actual row counts distinguish materialized inputs from hash probes and repeated lookups", () => {
+  const db = memDb();
+  const s = db.session({ capturePlan: true, maxCost: 1000000n });
+  for (const [name, rows, keys] of [
+    ["t", 100, 12],
+    ["u", 120, 17],
+  ]) {
+    s.execute(`CREATE TABLE ${name} (id i32 PRIMARY KEY, k i32)`);
+    s.execute(`INSERT INTO ${name} SELECT i, i % ${keys} FROM generate_series(1,${rows}) i`);
+  }
+  const ordered = s.query("SELECT t.k FROM t JOIN u ON t.k=u.k ORDER BY t.id LIMIT 4", []);
+  assert.equal([...ordered].length, 4);
+  const hash = ordered.stats.plan.find((p) => p.node === "Hash Join")!;
+  assert.equal(hash.actualRows, 4n);
+  assert.equal(hash.inputRows, 220n);
+  assert.equal(hash.hashBuildRows, 120n);
+  assert.equal(hash.hashProbeRows, 1n);
+  ordered.close();
+  const lookup = s.query("SELECT t.k FROM t JOIN u ON t.id=u.id WHERE t.id<7", []);
+  assert.equal([...lookup].length, 6);
+  const inner = lookup.stats.plan.find((p) => p.node === "Scan u")!;
+  assert.equal(inner.loops, 6n);
+  assert.equal(inner.actualRows, 6n);
+  assert.equal(inner.rowsRemoved, 0n);
+  lookup.close();
+  s.close();
   db.close();
 });

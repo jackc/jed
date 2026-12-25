@@ -230,6 +230,7 @@
 #              INNER ON, HAVING, and a guard pushed into a derived body must all match
 #              by-construction rows (and never raise 22012).
 #   leaf_minmax — bare integer extrema agree with expression operands over the same packed leaves.
+#   text_range — UTF-8 ranges feeding exact sums vs concatenation over the same rows.
 #   leaf_range — filtered counts, sums and extrema agree with a comparison over an arithmetic expression.
 #   leaf_sum — unfiltered counts and sums agree with expression aggregates across mixed leaves.
 #   leaf_offset — packed integer aggregates agree across constant and narrow runs with outliers.
@@ -456,6 +457,7 @@ DISK_SCENARIOS = {
   "range_gather" => [{}],
   "derived" => [{}],
   "leaf_minmax" => [{}],
+  "text_range" => [{}],
   "leaf_range" => [{}],
   "leaf_sum" => [{}],
   "leaf_offset" => [{}],
@@ -8297,6 +8299,21 @@ def gen_leaf_whole(seed)
       q(out, "I" * expected.size, "SELECT count(*)#{filter},#{exprs} FROM t#{where}", expected.map(&str))
     end
   end
+  # Dense, full-width words exercise the unsigned reduction with a common
+  # bias. Include both signs and a partial final window.
+  rng = Random.new(seed)
+  words = Array.new(513) { |i| rng.rand(1_000_000_000..2_000_000_000) * (i.even? ? 1 : -1) }
+  stmt(out, "CREATE TABLE dense (id i32 PRIMARY KEY, v i32)")
+  words.each_with_index.each_slice(128) do |batch|
+    stmt(out, "INSERT INTO dense VALUES " + batch.map { |v, i| "(#{i},#{v})" }.join(","))
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 1000000"
+    q(out, "II", "SELECT count(*)#{filter},sum(v) FROM dense", [words.size, words.sum].map(&str))
+    out << "# max_cost: 1000000"
+    q(out, "IIII", "SELECT count(*)#{filter},sum(v),min(v),max(v) FROM dense",
+      [words.size, words.sum, words.min, words.max].map(&str))
+  end
   out.join("\n") + "\n"
 end
 
@@ -8305,6 +8322,12 @@ def gen_leaf_stream(seed)
   extra = %w[query.order_by query.order_by_pk_scan query.limit query.offset query.limit_short_circuit
              query.interval_set query.bounded_limit_streaming]
   out, rows, str = seed_leaf_projections(seed, "packed streaming windows", extra + %w[resource.cost_metering resource.cost_limit])
+  # Read complete packed rows through the ordered pull cursor and a blocking sort.
+  first = rows.take(100).flat_map { |row| row.map(&str) }
+  ["id", "id + 0"].each do |key|
+    out << "# max_cost: 1000000"
+    q(out, "IITI", "SELECT id,k,s,v FROM t ORDER BY #{key} LIMIT 100", first)
+  end
   # Force the cursor past several read windows. Compare the same text,
   # NULLs and signed outliers read in opposite physical directions.
   lo = 10 + seed % 32
@@ -10550,6 +10573,7 @@ end
 require_relative "norec_range_gather"
 require_relative "norec_derived"
 require_relative "norec_group_batch"
+require_relative "norec_text_range"
 SCENARIOS = {
   "group_batch" => method(:gen_group_batch),
   "range_gather" => method(:gen_range_gather),
@@ -10648,6 +10672,7 @@ SCENARIOS = {
   "right_lateral" => method(:gen_right_lateral),
   "where_pushdown" => method(:gen_where_pushdown),
   "leaf_minmax" => method(:gen_leaf_minmax),
+  "text_range" => method(:gen_text_range),
   "leaf_range" => method(:gen_leaf_range),
   "leaf_sum" => method(:gen_leaf_sum),
   "leaf_offset" => method(:gen_leaf_offset),

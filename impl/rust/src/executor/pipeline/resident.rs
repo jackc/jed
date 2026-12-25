@@ -62,6 +62,7 @@ struct DecimalKey {
     payload: i64,
 }
 struct Input {
+    scanned: usize,
     decimal: Option<usize>,
     keys: Vec<DecimalKey>,
     payload: i64,
@@ -111,6 +112,7 @@ fn read(
         return Ok(None);
     }
     let mut data = Input {
+        scanned: 0,
         decimal,
         keys: vec![],
         payload: 0,
@@ -146,6 +148,7 @@ fn read(
             }
         }
         data.n = d.len;
+        data.scanned = d.len;
         return Ok(Some(data));
     }
     let store = env.exec.store_scoped(rel.db.as_deref(), &rel.table_name);
@@ -177,6 +180,7 @@ fn read(
         .fold_prefix(INTEGER_BATCH, &mut |node, span| {
             m.checkpoint()?;
             let cost = unit * span.len() as i64;
+            data.scanned += span.len();
             m.charge(cost);
             m.guard()?;
             for i in span {
@@ -352,13 +356,16 @@ fn distinct(
         values.sort_unstable_by(|&x, &y| positions::compare(x, y, k));
     }
     if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
-        p.record(select_actual_rel_node(&plan.rels[0]), scan);
+        p.record(select_actual_rel_node(&plan.rels[0]), scan)
+            .rows(input.scanned, input.n);
         p.record_parent(
             if count { "Aggregate" } else { "Distinct" }.into(),
             before_order,
-        );
+        )
+        .emitted(values.len());
         if !plan.order.is_empty() {
-            p.record_parent("Sort".into(), m.accrued);
+            p.record_parent("Sort".into(), m.accrued)
+                .sorted(plan, values.len());
         }
     }
     b.emit(m, out, plan, values.len(), move |i| {
@@ -644,6 +651,7 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         }
     }
     let joined_cost = m.accrued;
+    let joined_rows = pairs.positions.len();
     drop(table);
     if let Some(f) = filter {
         let mut n = 0;
@@ -661,17 +669,24 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     let record = |total| {
         if let Some(profile) = env.exec.explain_actual.borrow_mut().as_mut() {
             for i in [driver, inner] {
-                profile.record(select_actual_rel_node(&plan.rels[i]), scans[i]);
+                let input = &pairs.inputs[i];
+                profile
+                    .record(select_actual_rel_node(&plan.rels[i]), scans[i])
+                    .rows(input.scanned, input.n);
             }
-            profile.record_parent("Hash Join".into(), joined_cost);
+            profile
+                .record_parent("Hash Join".into(), joined_cost)
+                .emitted(joined_rows);
             if plan.has_post_join_filter() {
-                profile.record_parent("Filter".into(), filter_cost);
+                profile
+                    .record_parent("Filter".into(), filter_cost)
+                    .rows(joined_rows, n);
             }
             if plan.is_agg {
-                profile.record_parent("Aggregate".into(), total);
+                profile.record_parent("Aggregate".into(), total).emitted(1);
             }
             if !plan.order.is_empty() {
-                profile.record_parent("Sort".into(), total);
+                profile.record_parent("Sort".into(), total).sorted(plan, n);
             }
         }
     };

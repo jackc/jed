@@ -766,7 +766,7 @@ function* streamRowsSequence(
     | { kind: "deferred"; key: Uint8Array }
     | { kind: "prefetched"; row: Row | undefined }
     | null,
-  actual?: { scan: bigint; filter: bigint },
+  actual?: { scan: bigint; filter: bigint; examined: number; kept: number; distinct: number },
   remaining?: StepIterator<Row>,
 ): SequenceSteps<Value[]> {
   if (empty || sp.limit === 0n) return;
@@ -813,7 +813,10 @@ function* streamRowsSequence(
       if (shouldCooperate()) yield COOPERATE;
       meter.guard(); // enforce the cost ceiling per scanned row (CLAUDE.md §13)
       meter.charge(COSTS.storageRowRead);
-      if (actual) actual.scan += COSTS.storageRowRead;
+      if (actual) {
+        actual.scan += COSTS.storageRowRead;
+        actual.examined++;
+      }
       // Materialize the touched columns left unfetched by the lazy load (large-values.md §14); the chain
       // reads were already metered in the up-front block (cost.md §3).
       const row = yield* store.resolveColumnsSteps(rawRow, sp.relMasks[0]!);
@@ -825,6 +828,7 @@ function* streamRowsSequence(
         if (actual) actual.filter += meter.accrued - before;
         if (!keep) continue;
       }
+      if (actual) actual.kept++;
       // A row of the previous kept row's ON-key run is dropped unprojected, as after the sort
       // (grammar.md §11.1).
       if (onRuns !== null && !onRuns.onNewRun(row)) continue;
@@ -839,12 +843,14 @@ function* streamRowsSequence(
         // A new value reserves its dedup entry until the scan ends (memory.md §6.2).
         if (!meter.costFirst(() => seen.insert(key, tuple))) continue;
         passed += 1n;
+        if (actual) actual.distinct++;
         if (passed <= offset) continue;
         meter.charge(COSTS.rowProduced);
         produced += 1n;
         yield { kind: "item", value: tuple };
       } else {
         passed += 1n;
+        if (actual) actual.distinct++;
         if (passed <= offset) continue;
         meter.charge(COSTS.rowProduced);
         produced += 1n;

@@ -83,12 +83,15 @@ func TestLeafLogic(t *testing.T) {
 		}
 		return &rExpr{kind: reCompare, lhs: col, op: ops[rng.Intn(len(ops))], rhs: &rExpr{kind: reConstInt, cInt: int64(rng.Intn(13) - 6)}}
 	}
-	for n := 1; n <= 256; n++ {
-		e := expr(4)
+	check := func(n int, e *rExpr, pair bool) {
+		t.Helper()
 		var bound int64
 		p := new(typedExpressions).predicate(e, types, []bool{true, true, true, true}, nil, true, &bound)
 		if p == nil || !p.bind(&paxLeaf{regions: regions, dw: 2}) {
 			t.Fatalf("rejected filter at length %d", n)
+		}
+		if pair && (p.bytes == nil || p.bytes.second == nil) {
+			t.Fatal("ordered comparisons did not share a span")
 		}
 		first := size - n
 		var got, want [32]byte
@@ -111,6 +114,20 @@ func TestLeafLogic(t *testing.T) {
 		}
 		if got != want || count != kept || charge != m.Accrued || charge > int64(n)*bound {
 			t.Fatalf("length %d got %d/%x cost %d, want %d/%x cost %d (bound %d)", n, count, got, charge, kept, want, m.Accrued, bound)
+		}
+	}
+	for n := 1; n <= 256; n++ {
+		check(n, expr(4), false)
+	}
+	// Both directory and dictionary readers must charge just the reached
+	// comparisons, including different character limits and reversed keys.
+	for _, c := range []int{2, 3} {
+		col := &rExpr{kind: reColumn, index: c}
+		lo := &rExpr{kind: reCompare, lhs: &rExpr{kind: reConstText, cText: "a\x00"}, op: opLe, rhs: col}
+		hi := &rExpr{kind: reCompare, lhs: col, op: opLt, rhs: &rExpr{kind: reConstText, cText: "東京!"}}
+		for _, n := range []int{1, 31, 64, 127, 129, 255, 256} {
+			check(n, &rExpr{kind: reAnd, lhs: lo, rhs: hi}, true)
+			check(n, &rExpr{kind: reAnd, lhs: hi, rhs: lo}, true)
 		}
 	}
 }

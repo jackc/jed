@@ -892,8 +892,10 @@ test("worker stats count deliveries independently of batch prefetch", async () =
     assert.equal(cursor.stats.actualRows, 1);
     assert.ok(cursor.stats.plan.length > 0);
     assert.equal(cursor.stats.plan[0]!.actualCost, 0n);
+    assert.ok(cursor.stats.plan.every((p) => p.actualRows === -1n && p.loops === -1n));
     await cursor.close();
     assert.equal(cursor.stats.complete, false);
+    assert.equal(cursor.stats.plan[0]!.actualRows, -1n);
     const full = await s.query("SELECT 1");
     assert.ok(full.stats.plan.length > 0);
     for await (const _row of full) {
@@ -901,13 +903,33 @@ test("worker stats count deliveries independently of batch prefetch", async () =
     assert.equal(full.stats.complete, true);
     assert.equal(full.stats.actualCost, full.cost);
     assert.equal(full.stats.plan[0]!.actualCost, full.cost);
+    assert.equal(full.stats.plan[0]!.actualRows, 1n);
     const deferred = await s.query("SELECT 1 UNION ALL SELECT 2");
     for await (const _row of deferred) {
     }
     assert.equal(deferred.stats.plan[0]!.actualCost, deferred.cost);
     assert.deepEqual(
+      deferred.stats.plan.map((p) => [p.actualRows, p.inputRows, p.loops]),
+      [
+        [2n, 2n, 1n],
+        [1n, -1n, 1n],
+        [1n, -1n, 1n],
+      ],
+    );
+    assert.deepEqual(
       deferred.stats.plan.slice(1).map((p) => p.actualCost),
       [1n, 1n],
+    );
+    const many = await s.query("SELECT i FROM generate_series(1,1500) i WHERE i>3");
+    for await (const _row of many) {
+      assert.equal(many.stats.plan[0]!.actualRows, -1n);
+    }
+    assert.deepEqual(
+      many.stats.plan.map((p) => [p.actualRows, p.inputRows, p.rowsRemoved]),
+      [
+        [1497n, 1500n, 3n],
+        [1500n, 1500n, 0n],
+      ],
     );
     await s.close();
   } finally {

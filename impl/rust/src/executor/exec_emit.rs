@@ -366,19 +366,21 @@ impl Engine {
             if position + 1 < plan.phys.join_steps.len()
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_meter(
-                    if step.hash_join.is_some() {
-                        "Hash Join"
-                    } else {
-                        "Nested Loop"
-                    }
-                    .to_string(),
-                    meter.accrued
-                        - plan.phys.relation_order[position + 2..]
-                            .iter()
-                            .map(|&i| rel_work[i])
-                            .sum::<i64>(),
-                );
+                profile
+                    .record_meter(
+                        if step.hash_join.is_some() {
+                            "Hash Join"
+                        } else {
+                            "Nested Loop"
+                        }
+                        .to_string(),
+                        meter.accrued
+                            - plan.phys.relation_order[position + 2..]
+                                .iter()
+                                .map(|&i| rel_work[i])
+                                .sum::<i64>(),
+                    )
+                    .emitted(running.len());
             }
         }
         Ok(running)
@@ -477,11 +479,47 @@ impl Engine {
 
     /// Record `label` as a parent node of the running EXPLAIN ANALYZE profile, unless it is the
     /// plan root (whose cost the statement total already reports). A no-op when no profile is open.
-    pub(crate) fn record_actual_parent(&self, plan: &SelectPlan, label: &'static str, cost: i64) {
+    pub(crate) fn record_actual_parent(
+        &self,
+        plan: &SelectPlan,
+        label: &'static str,
+        cost: i64,
+        rows: usize,
+    ) {
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             && select_actual_root_node(plan) != label
         {
-            profile.record_parent(label.to_string(), cost);
+            let sample = profile.record_parent(label.to_string(), cost);
+            if label == "Sort" {
+                sample.sorted(plan, rows);
+            } else {
+                sample.emitted(rows);
+            }
+        }
+    }
+
+    // Plain DISTINCT renders below Sort. A non-direct projection may
+    // physically sort first. Attribute that work only after deduplication,
+    // when the logical input and output counts of the Sort are known.
+    pub(crate) fn record_distinct(
+        &self,
+        plan: &SelectPlan,
+        meter: &Meter,
+        rows: usize,
+        prior_sort: Option<i64>,
+    ) {
+        if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+            let root = select_actual_root_node(plan);
+            if root != "Distinct" {
+                profile
+                    .record_meter("Distinct".into(), meter.accrued - prior_sort.unwrap_or(0))
+                    .emitted(rows);
+            }
+            if prior_sort.is_some() && root != "Sort" {
+                profile
+                    .record_meter("Sort".into(), meter.accrued)
+                    .sorted(plan, rows);
+            }
         }
     }
 
@@ -556,6 +594,14 @@ impl Engine {
         // A deferred body's key-bound uncorrelated subqueries run as its block is set up, before any
         // scan opens (cost.md §3 "Subqueries").
         self.run_block_bound_inits(plan, params, ctes, meter)?;
+        // A FROM-less SELECT starts with one logical zero-column row.
+        // A bare Result is the root, so its cursor already supplies this count.
+        if plan.rels.is_empty()
+            && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
+            && select_actual_root_node(plan) != "Result"
+        {
+            profile.record("Result".into(), 0).emitted(1);
+        }
         let env = EvalEnv {
             exec: self,
             params,
@@ -644,8 +690,12 @@ impl Engine {
                         .accrued
                         .saturating_sub(billed * accumulate + extra)
                         .max(0);
-                    profile.record(select_actual_rel_node(rel), scan);
-                    profile.record_parent("Filter".to_string(), scan);
+                    profile
+                        .record(select_actual_rel_node(rel), scan)
+                        .scan(count as usize);
+                    profile
+                        .record_parent("Filter".to_string(), scan)
+                        .rows(count as usize, count as usize);
                 }
                 let mut row = vec![Value::Int(count); plan.agg_specs.len()];
                 if let Some(i) = plan
@@ -981,6 +1031,23 @@ impl Engine {
                     std::mem::take(&mut materialized[0])
                 };
                 for (k, pj) in plan.joins.iter().enumerate() {
+                    if k > 0
+                        && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
+                    {
+                        // The previous step has finished. Scans for the
+                        // not-yet-joined right inputs were preloaded.
+                        let node = if k == 1 && plan.phys.hash_join.is_some() {
+                            "Hash Join"
+                        } else {
+                            "Nested Loop"
+                        };
+                        profile
+                            .record_meter(
+                                node.into(),
+                                meter.accrued - rel_work[k + 1..].iter().sum::<i64>(),
+                            )
+                            .emitted(running.len());
+                    }
                     // The residual ON after an ON pushdown (planner.md §3.3), else the complete ON.
                     let on = plan.join_on(k);
                     let emit_left = matches!(pj.kind, JoinKind::Left | JoinKind::Full);
@@ -1128,7 +1195,7 @@ impl Engine {
                 if select_actual_root_node(plan) != node
                     && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
                 {
-                    profile.record(node, rel_work[ordinal]);
+                    profile.record_scan(node, rel_work[ordinal], ordinal, plan);
                 }
             }
 
@@ -1143,10 +1210,12 @@ impl Engine {
                     && select_actual_root_node(plan)
                         != if is_hash { "Hash Join" } else { "Nested Loop" }
                 {
-                    profile.record_parent(
-                        if is_hash { "Hash Join" } else { "Nested Loop" }.to_string(),
-                        meter.accrued,
-                    );
+                    profile
+                        .record_parent(
+                            if is_hash { "Hash Join" } else { "Nested Loop" }.to_string(),
+                            meter.accrued,
+                        )
+                        .emitted(running.len());
                 }
             }
 
@@ -1191,7 +1260,9 @@ impl Engine {
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
                 && select_actual_root_node(plan) != "Filter"
             {
-                profile.record_meter("Filter".to_string(), meter.accrued);
+                profile
+                    .record_meter("Filter".to_string(), meter.accrued)
+                    .rows(running.len(), rows.len());
             }
 
             // WINDOW stage (spec/design/window.md §5.2): a blocking operator over the post-WHERE rows,
@@ -1209,7 +1280,7 @@ impl Engine {
                     &env,
                     meter,
                 )?;
-                self.record_actual_parent(plan, "Window", meter.accrued);
+                self.record_actual_parent(plan, "Window", meter.accrued, rows.len());
             }
 
             // ORDER BY: a stable sort applying each key left to right — the first non-equal key
@@ -1219,7 +1290,9 @@ impl Engine {
             // (Aggregate queries sort their GROUP rows in the aggregate branch below — not these
             // pre-aggregation rows — so the sort here is gated to plain queries.)
             let distinct_order = plan.distinct_order();
+            let mut prior_sort = None;
             if !plan.is_agg && !plan.order.is_empty() && distinct_order.is_none() {
+                let before = meter.accrued;
                 // Materialize each general-expression ORDER BY key (grammar.md §10): evaluate it against the
                 // post-WHERE (post-window) row and append the value, so its sort slot `final_width + k` reads
                 // the appended column and the slot-based sort below is unchanged — the window-key precedent.
@@ -1241,14 +1314,18 @@ impl Engine {
                     let r = sort_rows(&mut rows, &plan.order, &acct, meter);
                     meter.cost_first(r)?;
                 }
-                self.record_actual_parent(plan, "Sort", meter.accrued);
+                if plan.distinct {
+                    prior_sort = Some(meter.accrued - before);
+                } else {
+                    self.record_actual_parent(plan, "Sort", meter.accrued, rows.len());
+                }
                 if plan.distinct_on > 0 {
                     // DISTINCT ON (grammar.md §11.1): keep the first row of each key run; only the
                     // survivors are windowed and projected below.
                     rows = dedup_sorted_runs(rows, &plan.order[..plan.distinct_on], |row| {
                         meter.release_row_masked(row, &mem_mask)
                     });
-                    self.record_actual_parent(plan, "Distinct", meter.accrued);
+                    self.record_actual_parent(plan, "Distinct", meter.accrued, rows.len());
                 }
             }
 
@@ -1617,7 +1694,7 @@ impl Engine {
                     }
                     group_rows = kept;
                 }
-                self.record_actual_parent(plan, "Aggregate", meter.accrued);
+                self.record_actual_parent(plan, "Aggregate", meter.accrued, group_rows.len());
                 // WINDOW stage over the grouped rows (spec/design/window.md §2): runs AFTER GROUP
                 // BY/HAVING and BEFORE the query ORDER BY. It appends each window result to the grouped
                 // row [group_keys…, agg_results…], so the projection reads window result `w` at slot
@@ -1631,24 +1708,34 @@ impl Engine {
                         &env,
                         meter,
                     )?;
-                    self.record_actual_parent(plan, "Window", meter.accrued);
+                    self.record_actual_parent(plan, "Window", meter.accrued, group_rows.len());
                 }
                 // ORDER BY over the grouped output (a column/ordinal key is a synthetic group-key slot; an
                 // expression key is materialized against the grouped row and appended — grammar.md §10).
                 if !plan.order.is_empty() {
+                    let before = meter.accrued;
                     crate::executor::charge_order_input(meter, plan, group_rows.len());
                     materialize_order_exprs(&mut group_rows, &plan.order_exprs, &env, meter)?;
                     let acct = meter.query.clone();
                     let r = sort_rows(&mut group_rows, &plan.order, &acct, meter);
                     meter.cost_first(r)?;
-                    self.record_actual_parent(plan, "Sort", meter.accrued);
+                    if plan.distinct {
+                        prior_sort = Some(meter.accrued - before);
+                    } else {
+                        self.record_actual_parent(plan, "Sort", meter.accrued, group_rows.len());
+                    }
                     if plan.distinct_on > 0 {
                         // DISTINCT ON over the sorted group rows (grammar.md §11.1).
                         group_rows =
                             dedup_sorted_runs(group_rows, &plan.order[..plan.distinct_on], |row| {
                                 meter.release_row(row)
                             });
-                        self.record_actual_parent(plan, "Distinct", meter.accrued);
+                        self.record_actual_parent(
+                            plan,
+                            "Distinct",
+                            meter.accrued,
+                            group_rows.len(),
+                        );
                     }
                 }
                 if plan.distinct {
@@ -1659,7 +1746,7 @@ impl Engine {
                     // group iteration / sort, never set iteration (no hashmap-order leak — CLAUDE.md §8/§10).
                     let distinct_rows =
                         self.distinct_project(plan, group_rows, None, &env, meter)?;
-                    self.record_actual_parent(plan, "Distinct", meter.accrued);
+                    self.record_distinct(plan, meter, distinct_rows.len(), prior_sort);
                     // The dedup already projected every grouped row (the §3 asymmetry, charged above), so
                     // emission is Identity — window + charge row_produced, deferred to the drive (streaming.md §4).
                     let (start, end) = window_bounds(distinct_rows.len());
@@ -1689,13 +1776,13 @@ impl Engine {
                 // still returned only after the pass (memory.md §5.3).
                 let mut distinct_rows =
                     self.distinct_project(plan, rows, Some(&mem_mask), &env, meter)?;
-                self.record_actual_parent(plan, "Distinct", meter.accrued);
+                self.record_distinct(plan, meter, distinct_rows.len(), prior_sort);
                 if let Some(order) = distinct_order {
                     let acct = meter.query.clone();
                     crate::executor::charge_order_input(meter, plan, distinct_rows.len());
                     let sorted = sort_rows(&mut distinct_rows, &order, &acct, meter);
                     meter.cost_first(sorted)?;
-                    self.record_actual_parent(plan, "Sort", meter.accrued);
+                    self.record_actual_parent(plan, "Sort", meter.accrued, distinct_rows.len());
                 }
                 // LIMIT / OFFSET applies to the DISTINCT rows; only the emitted rows charge row_produced
                 // (spec/design/cost.md §3). The rows were already projected for their dedup key (the §3

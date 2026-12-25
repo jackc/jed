@@ -583,7 +583,13 @@ func (db *engine) materializeCtes(bindings []*cteBinding, modes []cteMode, bound
 			return nil, 0, err
 		}
 		buffers = append(buffers, buf)
-		db.explainActual.recordParent("CTE "+bindings[i].name, totalCost-before)
+		if p := db.explainActual; p != nil {
+			node := "CTE " + bindings[i].name
+			p.recordParent(node, totalCost-before)
+			if modes[i] == cteMaterialize {
+				p.output(node, int64(buffers[i].count()))
+			}
+		}
 	}
 	return buffers, totalCost, nil
 }
@@ -925,7 +931,13 @@ func (db *engine) runWithDml(wq *withQuery, params []Value) (outcome, error) {
 			return outcome{}, err
 		}
 		buffers = append(buffers, relationBuffer{rows: buf})
-		db.explainActual.recordParent("CTE "+bindings[i].name, totalCost-before)
+		if p := db.explainActual; p != nil {
+			node := "CTE " + bindings[i].name
+			p.recordParent(node, totalCost-before)
+			if modes[i] == cteMaterialize {
+				p.output(node, int64(buffers[i].count()))
+			}
+		}
 	}
 
 	// (4) Execute the primary against the full CTE context, adding the materialization cost.
@@ -2713,6 +2725,7 @@ func (db *engine) execSetOpPlan(plan *setOpPlan, outer []storedRow, params []Val
 	}
 	acct.release(coerced - measureRows(acct, rows))
 	cost := meter.Accrued
+	db.explainActual.output(setOpNodeName(plan.op), int64(len(rows)))
 	rootNode := setOpNodeName(plan.op)
 	if plan.limit != nil || plan.offset != nil {
 		rootNode = "Limit"
@@ -2724,6 +2737,7 @@ func (db *engine) execSetOpPlan(plan *setOpPlan, outer []storedRow, params []Val
 	}
 
 	if len(plan.order) > 0 {
+		db.explainActual.output("Sort", int64(len(rows)))
 		if err := sortRows(rows, plan.order, acct, meter); err != nil {
 			return selectResult{}, err
 		}
@@ -2736,6 +2750,9 @@ func (db *engine) execSetOpPlan(plan *setOpPlan, outer []storedRow, params []Val
 	start, end := windowBounds(int64(len(rows)), plan.limit, plan.offset)
 	acct.release(measureRows(acct, rows[:start]) + measureRows(acct, rows[end:]))
 	rows = rows[start:end]
+	if rootNode == "Limit" {
+		db.explainActual.output("Limit", int64(len(rows)))
+	}
 	db.explainActual.recordParent(rootNode, cost)
 
 	return selectResult{columnNames: plan.columnNames, columnTypes: plan.columnTypes, rows: rows, cost: cost}, nil
@@ -2904,6 +2921,7 @@ func (db *engine) execValuesPlan(plan *valuesPlan, outer []storedRow, params []V
 		}
 		rows = append(rows, out)
 	}
+	db.explainActual.output("Values", int64(len(rows)))
 	db.explainActual.recordParent("Values", meter.Accrued)
 	return selectResult{columnNames: plan.columnNames, columnTypes: plan.columnTypes, rows: rows, cost: meter.Accrued}, nil
 }

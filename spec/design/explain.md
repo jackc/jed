@@ -60,6 +60,7 @@ Options append columns in this fixed order:
 |---|---|---|---|
 | `COSTS TRUE` (default) | `est_rows`, `est_cost` | `i64`, `i64` | rows delivered to the parent and cumulative scheduled estimate |
 | `ANALYZE TRUE` | `actual_cost` | `i64` | measured inclusive cost attributable through this node |
+| both `ANALYZE` and `VERBOSE` | `actual_rows`, `input_rows`, `rows_removed`, `loops`, `hash_build_rows`, `hash_probe_rows` | six `i64` | observed cardinalities (§3.1) |
 | `LANE TRUE` | `lane` | `text` | statement-wide `streaming`, `buffered`, or `deferred` execution lane |
 
 Thus bare EXPLAIN preserves its five-column compatibility shape. `COSTS FALSE` leaves the three
@@ -122,7 +123,10 @@ of its parent — a LATERAL right side once per left row, a correlated parenthes
 per outer row (`joins/parenthesized_lateral_plan.test`) — the nodes inside the body report the cost
 of its **first** execution only, and the work of every later execution is charged to the body's
 wrapper node (the `Subquery` that renders it), whose inclusive cost therefore covers every execution.
-This applies recursively to a re-run body nested in another. It records how the first profiler
+This applies recursively to a re-run body nested in another. Keep at most one body's
+checkpoints per invocation site. Later invocations must neither grow the profile nor
+supply observations for a sibling with the same node names. An unreached body has
+no checkpoints, even if a sibling ran. This rule records how the first profiler
 matched checkpoints, not a choice; the less accidental behavior is for every node to report the sum
 over all its executions (PostgreSQL instead reports a per-loop average and a `loops` count).
 
@@ -137,6 +141,56 @@ inclusive checkpoint of the containing visible operator (for example `Filter`) a
 The EXPLAIN statement has a separate outcome cost: one `row_produced` per displayed plan row. The
 inner cost appears only in `actual_cost` and the Analyze detail; it is not added to EXPLAIN's own
 outcome cost.
+
+### 3.1 Actual cardinalities
+
+Native plan capture and `EXPLAIN (ANALYZE, VERBOSE)` expose the same counters.
+The verbose spelling keeps the ordinary ANALYZE result compact. These are
+logical row counts over a completed execution. A count of zero is a measurement.
+Use **−1** for a field that does not apply or could not be observed, including
+an uninstrumented stage. Never substitute an estimate, divide charges by a
+schedule weight, rescan input, or change dispatch to produce a count.
+
+* `actual_rows` counts rows emitted by the operator. The root and the Analyze
+  wrapper report rows delivered (affected rows for a command). Count only
+  visited rows on early exit. A predicate pushed into a scan belongs to that
+  scan. A separate Filter receives the scan's survivors. An Aggregate emits
+  groups surviving HAVING, including the one row of a whole-table aggregate
+  on empty input. A FROM-less SELECT starts with one logical `Result` row,
+  even when a constant predicate rejects it. Sort reports the rows passed
+  on by the sort, including a bounded top-k. Limit emits the final slice.
+* `input_rows` counts scan candidates admitted by access bounds before a
+  pushed predicate, or rows supplied to a unary operator by its child.
+  At a join add both input counts (the two children's outputs, counting a
+  materialized input once). This is independent of candidate pair counts.
+  Set operations likewise sum their two inputs. WITH uses its main body.
+  A materialized CTE definition reports the size of the completed buffer
+  as `actual_rows`. An inline definition is metadata and reports −1.
+  Count production and consumption at its physical reference.
+  The Analyze wrapper has the statement root as its input. UPDATE and
+  DELETE report the target scan candidates and the matches at their
+  respective Scan and Filter stages. A write root reports its affected
+  rows. Its input and unobserved write internals use −1.
+* `rows_removed` counts rejected rows at a scan or Filter, including UNKNOWN.
+  It is input minus output there. Do not attribute aggregation, LIMIT,
+  duplicate elimination or join multiplicity to predicate rejection.
+* `loops` counts logical invocations, normally one. An index-nested-loop
+  inner has one invocation per outer row reaching the lookup, including
+  misses. Its row counts sum over those invocations. Count a materialized
+  scan once. An execution checkpoint is one invocation even if no
+  charges accrued. Repeated subplans follow the attribution scope in §3.
+* `hash_build_rows` and `hash_probe_rows` count the respective logical
+  input rows reaching hash key processing, including NULL keys. Build is
+  the right input and probe the left in the rendered physical tree. A
+  batch, cached lookup or spill run does not start another invocation.
+  If LIMIT stops probing a materialized left input, its size still counts
+  toward `input_rows`. Only probes reached count toward `hash_probe_rows`.
+
+Accumulate counts at the existing checkpoints or from batch sizes, offsets
+and mask populations. A fused operation reports each represented stage.
+Publish counts only on clean exhaustion of the captured plan. Discard
+declined attempts together with their cost checkpoints. The counters are
+diagnostics and have no effect on planning, metering or resource limits.
 
 ## 4. Nodes, order, and lanes
 
@@ -159,7 +213,11 @@ Window → …), with detail `on=N`, the number of dedup keys; when the scan ord
 (planner.md §4) the `Sort` is omitted and `Distinct` sits on the ordered FROM root. Plain `DISTINCT` keeps detail `-`.
 For direct-column DISTINCT (grammar.md §11), ANALYZE records the
 Distinct checkpoint after all membership tests and before the first
-sort charge. Sort includes the work of its Distinct child.
+sort charge. Other plain DISTINCT plans may sort the source rows before
+projecting and deduplicating them. Keep the same displayed tree in this
+case. Attribute the measured sort charges to Sort and exclude them from
+Distinct. Sort includes the work of its Distinct child and reports the
+number of unique rows it passes on, even if it physically sorted more rows.
 
 The FROM tree is the selected left-deep physical join order. A sort
 served by scan/join order is omitted and its `ordered:` note is placed on the FROM root: `pk ordered`

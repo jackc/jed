@@ -168,6 +168,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] Native [cursor statistics](spec/design/api.md#native-execution-statistics) and optional
   plan capture alongside ordinary execution on all three cores. Native plans and
   [EXPLAIN ANALYZE](spec/design/explain.md) share inclusive operator charges.
+- [x] Compare estimated and [observed operator rows](spec/design/explain.md#31-actual-cardinalities)
+  in native capture, verbose ANALYZE and the cost benchmarks.
 - [x] Collect native operator profiles alongside separate cost-limited timings
   in the [cost benchmarks](spec/design/benchmarks.md#cost-calibration).
 - [x] First calibration of the [shared work model](spec/design/cost.md#one-model-of-logical-work)
@@ -484,6 +486,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     Rust `uuid_range_scan` and `json_float_render`, Go `decimal_group_by`, `decimal_order_by_limit`,
     `bytea_functions`, `uuid_pk_lookup` and `bool_point_lookup`, and `cold_open_pk*` across cores
     ([benchmarks.md](spec/design/benchmarks.md)).
+  - [x] Feed [packed text selections](spec/design/packed-leaf.md#packed-text-selections-for-integer-reductions)
+    into whole-table integer aggregates in all three cores, including two bounds
+    on one text column with an exact bigint sum under cost limits.
   - [ ] Decide how each core will implement SIMD column kernels (§14 item 4). Rust uses
     AVX2 on supported x86-64 processors for comparisons and NULL masks over
     decoded 16- and 32-bit integer batches, with a portable fallback. Its

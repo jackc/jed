@@ -84,7 +84,10 @@ WHERE i.id IS NULL";
     let stats = rows.stats();
     if stats.complete {
         for op in stats.plan {
-            println!("{} {} {}", op.node, op.estimated_cost, op.actual_cost);
+            println!(
+                "{} {} {} {} {}",
+                op.node, op.estimated_rows, op.actual_rows, op.estimated_cost, op.actual_cost
+            );
         }
     }
 

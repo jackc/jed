@@ -104,7 +104,91 @@ pub struct PlanNode {
     pub estimated_cost: i64,
     /// Inclusive cost, valid when the cursor reached clean EOF.
     pub actual_cost: i64,
+    /// Logical counts over all invocations. -1 means unavailable, including before EOF.
+    pub actual_rows: i64,
+    pub input_rows: i64,
+    pub rows_removed: i64,
+    pub loops: i64,
+    pub hash_build_rows: i64,
+    pub hash_probe_rows: i64,
     pub(crate) frame: usize,
+}
+
+impl PlanNode {
+    /// Complete only the relationships determined by the measured tree.
+    pub(crate) fn finish_rows(nodes: &mut [Self], delivered: i64) {
+        if let Some(root) = nodes.first_mut() {
+            root.actual_rows = delivered;
+        }
+        // In reverse preorder, the stack contains each completed subtree
+        // once, with the physical left child at the top.
+        let mut stack = Vec::<(i64, i64)>::new();
+        for n in nodes.iter_mut().rev() {
+            let mut inputs = [-1i64; 2];
+            let mut last = -1;
+            let mut arity = 0;
+            while stack.last().is_some_and(|(depth, _)| *depth > n.depth) {
+                let (_, rows) = stack.pop().unwrap();
+                last = rows;
+                if arity < 2 {
+                    inputs[arity] = rows;
+                }
+                arity += 1;
+            }
+            let [left, right] = inputs;
+            let scan = ["Scan ", "Catalog Scan ", "CTE Scan ", "SRF ", "Subquery"]
+                .iter()
+                .any(|p| n.node.starts_with(p));
+            // Standalone scans read every candidate they emit. Scans with
+            // a pushed predicate already captured both counts at admission.
+            // CTAS WITH NO DATA reports a command row count but has no scan checkpoint.
+            if scan && n.loops >= 0 && n.actual_rows >= 0 && n.input_rows < 0 {
+                n.input_rows = n.actual_rows;
+            }
+            match n.node.as_str() {
+                "Hash Join" | "Nested Loop" | "Union" | "Intersect" | "Except" if arity == 2 => {
+                    if left >= 0 && right >= 0 {
+                        n.input_rows = left + right;
+                    }
+                    if n.node == "Hash Join" {
+                        if n.hash_build_rows < 0 {
+                            n.hash_build_rows = right;
+                        }
+                        if n.hash_probe_rows < 0 {
+                            n.hash_probe_rows = left;
+                        }
+                    }
+                }
+                "WITH" if arity > 0 && n.input_rows < 0 => {
+                    n.input_rows = last;
+                }
+                "Filter" | "Aggregate" | "Distinct" | "Sort" | "Window" | "Limit" if arity == 1 => {
+                    if left >= 0 {
+                        n.input_rows = left;
+                    }
+                    // DISTINCT may be physically fused with ordering. Its
+                    // output still bounds the logical Sort above it.
+                    if left >= 0 {
+                        match n.node.as_str() {
+                            "Sort" if n.actual_rows < 0 || n.actual_rows > left => {
+                                n.actual_rows = left
+                            }
+                            "Window" if n.actual_rows < 0 => n.actual_rows = left,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if (scan || n.node == "Filter") && n.input_rows >= 0 && n.actual_rows >= 0 {
+                n.rows_removed = n.input_rows - n.actual_rows;
+            }
+            if n.loops < 0 && (n.actual_rows >= 0 || n.input_rows >= 0 || n.actual_cost > 0) {
+                n.loops = 1;
+            }
+            stack.push((n.depth, n.actual_rows));
+        }
+    }
 }
 
 /// A snapshot of ordinary cursor execution. Complete means clean exhaustion.
@@ -309,6 +393,9 @@ impl Iterator for Rows {
             }
             Ok(None) => {
                 self.cursor.finish_plan(&mut self.plan);
+                if let Some(plan) = &mut self.plan {
+                    PlanNode::finish_rows(std::rc::Rc::make_mut(plan), self.delivered);
+                }
                 self.exhausted = true;
                 None
             }

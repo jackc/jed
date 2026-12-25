@@ -358,7 +358,7 @@ export function* groupWindow(
   work: number,
   env: EvalEnv,
   meter: Meter,
-  record: (aggregate: bigint) => void,
+  record: (aggregate: bigint, kept: number) => void,
 ): Steps<Emitter | null> {
   if (
     plan.order.some((k) => k.collation !== null) ||
@@ -380,7 +380,7 @@ export function* groupWindow(
       meter.rewind(mark);
       return null;
     }
-    record(prepared.aggregate);
+    record(prepared.aggregate, prepared.kept?.length ?? groups.length);
     const { slots, kept } = prepared;
     if (kept && kept.length < groups.length) compact(groups, kept);
     const n = groups.length;

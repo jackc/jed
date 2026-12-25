@@ -410,6 +410,22 @@ pub(in crate::executor) struct IntegerSum(Total);
 impl IntegerSum {
     const INPUT: Slot = Slot { index: 0, scale: 0 };
 
+    /// A packed window may follow an ordinary row or a deferred value.
+    /// SUM only needs to know whether any prior value was present.
+    pub fn resume(sum: &Decimal, seen: bool) -> Option<Self> {
+        let sum = sum.unscaled_i128(0)?;
+        Some(Self(Total {
+            sum,
+            count: i64::from(seen),
+            groups: coefficient_groups(sum),
+            ..Total::default()
+        }))
+    }
+
+    pub fn decimal(&self) -> Decimal {
+        Decimal::from_unscaled_i128(self.0.sum, 0)
+    }
+
     pub fn add(&mut self, value: i64) -> Result<i64> {
         self.0
             .add(i128::from(value), Self::INPUT)

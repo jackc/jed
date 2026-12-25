@@ -329,6 +329,7 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx) (int64, error) {
 	// Scans can prefill arm before returning. Pull emitters instead
 	// write directly to dest, including any widening of integer slots.
+	startRows := dest.n
 	arm := dest.scanTarget(p)
 	rng, m := db.session.statementRng(), db.session.newMeter()
 	em, err := db.execSelectEmit(p, outer, params, ctes, rng, m, arm)
@@ -375,6 +376,9 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 	}
 	if arm != dest && arm.n != 0 {
 		dest.appendDense(arm, nil)
+	}
+	if db.explainActual != nil && selectActualRootNode(p) == "Limit" {
+		db.explainActual.output("Limit", int64(dest.n-startRows))
 	}
 	db.explainActual.recordParent(selectActualRootNode(p), m.Accrued)
 	return m.Accrued, nil
@@ -535,6 +539,7 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		if rel.cte != nil {
 			outer = env.ctes.outers[*rel.cte]
 		}
+		db.explainActual.beginBody(ordinal)
 		result, cost, err := db.execRelation(body, outer, env.params, env.ctes)
 		if err != nil {
 			return nil, err
@@ -565,6 +570,7 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		m.releaseQuery(r.retained - kept)
 		r.retained = kept
 	}
+	db.explainActual.scan(ordinal, int64(r.source.n), int64(r.count))
 	db.laneTools().readers++
 	return r, nil
 }

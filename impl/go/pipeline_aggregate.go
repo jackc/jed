@@ -240,10 +240,13 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 			p.addScan(n, producerCharge-produced*(costs.RowProduced+scan.projectCost))
 			if produced > 0 {
 				for i := range p.stages {
+					p.stages[i].passed += int64(chain[i].skipped + chain[i].produced)
+					p.stages[i].produced += int64(chain[i].produced)
 					p.stages[i].filterCost += chain[i].filterCost
 					p.stages[i].cost += chain[i].cost - chain[i].filterCost
 				}
 				p.consumerFilter += chain[len(chain)-1].filterCost
+				p.consumerPassed += int64(chain[len(chain)-1].skipped + chain[len(chain)-1].produced)
 			}
 		}
 		c.passed += passed

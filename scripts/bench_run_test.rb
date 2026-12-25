@@ -107,10 +107,10 @@ check(probe.values_at("warmup", "iterations") == [5, 8], "cost sample window")
 check(probe["step"] == [{"sql" => "SELECT $1", "args" => [1]}], "cost statement")
 check(b["sql"] == "SELECT $1", "original SQL retained")
 writes = BenchCost.probe(b.merge("kind" => "write_rollback", "batch" => 11, "sql" => "DELETE FROM t WHERE id=$1"))
-check(writes["step"][0]["sql"] == "EXPLAIN ANALYZE DELETE FROM t WHERE id=$1", "DML fallback")
+check(writes["step"][0]["sql"] == "EXPLAIN (ANALYZE, VERBOSE) DELETE FROM t WHERE id=$1", "DML fallback")
 check(writes.values_at("warmup", "iterations", "setup_sql") == [0, 11, ["BEGIN"]], "cost write batch")
 cte = BenchCost.probe(b.merge("sql" => "WITH u AS (UPDATE t SET i=$1 RETURNING i) SELECT i FROM u"))
-check(cte["step"][0]["sql"].start_with?("EXPLAIN ANALYZE WITH"), "DML in a read-shaped CTE")
+check(cte["step"][0]["sql"].start_with?("EXPLAIN (ANALYZE, VERBOSE) WITH"), "DML in a read-shaped CTE")
 check(BenchCost.ranks([1, 3, 3, 2]) == [0, 2.5, 2.5, 1], "tied ranks")
 check(BenchCost.pearson([1, 1], [1, 2]).nil?, "degenerate sample")
 pairs = [[0, 1], [nil, 2], [1, 4], [2, 2], [4, 1]].map { |x, y| {x: x, y: y} }
@@ -121,12 +121,22 @@ Dir.mktmpdir do |dir|
   programs = {"x" => probe.merge("iterations" => 1)}
   nodes = [[0, 1, 38, 38, "Limit", "limit=1"], [1, 1, 35, 35, "Join", ""],
            [2, 1, 8, 8, "Scan a", ""], [2, 1, 22, 22, "Scan b", ""]]
+  nodes.each { |row| row << [1, 1, 0, 1, -1, -1] }
   parents, own = BenchCost.operator_costs(nodes)
   check(parents == [nil, 0, 1, 1] && own == [3, 5, 8, 22] && own.sum == 38, "own cost attribution")
   check(BenchCost.operator_costs([nodes[2].dup.tap { |r| r[0] = 0 }, nodes[1]]).last.nil?, "negative residual")
   csv = []
   BenchCost.write_operators(csv, "test", "x", "go", probe, nodes * 2)
-  check(csv[4][3..7] == [2, 1, "native", 1, nil] && csv[7].last == 22, "new binding resets tree")
+  check(csv[4][3..7] == [2, 1, "native", 1, nil] && csv[7][14] == 22, "new binding resets tree")
+  check(csv[7].last(6) == [1, 1, 0, 1, nil, nil], "zero and unavailable counts")
+  legacy = nodes.map { |row| row.take(6) }
+  File.write(path, JSON.generate(["x", legacy]) + "\n")
+  check(BenchCost.profile(path, programs, version: 2)["x"] == legacy, "historical cost-only profiles")
+  rejected("invalid cost profile") { BenchCost.profile(path, programs) }
+  [[1], [1, 1, 0, -2, 0, 0], [1, 1, 0, "1", 0, 0]].each do |bad|
+    File.write(path, JSON.generate(["x", [legacy[0] + [bad]]]) + "\n")
+    rejected("invalid cost profile") { BenchCost.profile(path, programs) }
+  end
   line = JSON.generate(["x", nodes]) + "\n"
   File.write(path, line + "[")
   rejected("incomplete profile") { BenchCost.profile(path, programs) }

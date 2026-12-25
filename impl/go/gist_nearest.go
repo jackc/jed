@@ -204,14 +204,18 @@ func (db *engine) execGistNearest(p *selectPlan, env *evalEnv, m *costMeter) (em
 		out.end++
 		return nil
 	}
-	var filterCost int64
+	var filterCost, read, rejected int64
 	qualifies := func(row storedRow) (bool, error) {
+		read++
 		if p.filter == nil {
 			return true, nil
 		}
 		before := m.Accrued
 		ok, e := p.filter.evalFilter(row, env, m)
 		filterCost += m.Accrued - before
+		if !ok {
+			rejected++
+		}
 		return ok, e
 	}
 
@@ -387,6 +391,7 @@ func (db *engine) execGistNearest(p *selectPlan, env *evalEnv, m *costMeter) (em
 			return out, e
 		}
 	}
+	db.explainActual.selection(read, read-rejected)
 	db.explainActual.record(selectActualRelNode(rel), m.Accrued-start-filterCost)
 	if p.filter != nil {
 		db.explainActual.recordParent("Filter", m.Accrued-start)

@@ -98,7 +98,7 @@ export function* gistNearestSteps(
   nearest: GistNearestPlan,
   env: EvalEnv,
   meter: Meter,
-): Steps<{ rows: Row[]; filterWork: bigint }> {
+): Steps<{ rows: Row[]; filterWork: bigint; examined: number; kept: number }> {
   const expr = plan.orderExprs[0]!;
   if (expr.kind !== "hostFunc") throw new Error("expected a GiST ordering operator");
   const pos = nearest.probeArg;
@@ -111,11 +111,15 @@ export function* gistNearestSteps(
   const limit = plan.limit!;
   const k = offset + limit;
   let filterWork = 0n;
+  let examined = 0,
+    kept = 0;
   function* qualifies(row: Row): Steps<boolean> {
+    examined++;
     if (plan.filter === null) return true;
     const start = meter.accrued;
     const keep = yield* evalFilterSteps(plan.filter, row, env, meter);
     filterWork += meter.accrued - start;
+    if (keep) kept++;
     return keep;
   }
   function emit(row: Row): void {
@@ -246,5 +250,5 @@ export function* gistNearestSteps(
       return BigInt(rows.length) < limit;
     });
   }
-  return { rows, filterWork };
+  return { rows, filterWork, examined, kept };
 }

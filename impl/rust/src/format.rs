@@ -7959,9 +7959,13 @@ impl PackedLeaf {
 
     /// Reconstruct the whole value row `i` (every column). The `row_at` whole-record path.
     pub(crate) fn row(&self, i: usize) -> Result<Vec<Value>> {
-        (0..self.shape.col_types.len())
-            .map(|c| self.value(c, i))
-            .collect()
+        // A fallible iterator loses the exact length of this hot gather.
+        let width = self.shape.col_types.len();
+        let mut row = Vec::with_capacity(width);
+        for c in 0..width {
+            row.push(self.value(c, i)?);
+        }
+        Ok(row)
     }
 
     /// Row `i` with only the columns `mask` touches read; every other column is NULL — the form the
@@ -7983,6 +7987,15 @@ impl PackedLeaf {
     /// with no value decode (packed-leaf.md §11 Track A4).
     pub(crate) fn is_null(&self, c: usize, i: usize) -> bool {
         self.dirs.is_null(self.payload(), c, i)
+    }
+
+    /// Equal codes within one dictionary refer to the same stored span.
+    /// The codes stay borrowed for the duration of the leaf visit.
+    pub(crate) fn dictionary_codes(&self, c: usize) -> Option<&[u8]> {
+        let RegionDir::Dict { codes, .. } = self.dirs.regions[c] else {
+            return None;
+        };
+        Some(&self.payload()[codes..codes + self.n])
     }
 
     /// The stored bytes of a non-NULL value `(record i, column c)`, borrowed from the leaf: a

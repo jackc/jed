@@ -547,9 +547,11 @@ fn attempt(
     }
     let positions = ordered_positions(cols, &keys, &slots, count, plan);
     meter.poll()?;
-    env.exec.record_actual_parent(plan, "Aggregate", aggregate);
+    env.exec
+        .record_actual_parent(plan, "Aggregate", aggregate, count);
     if !plan.order.is_empty() {
-        env.exec.record_actual_parent(plan, "Sort", meter.accrued);
+        env.exec
+            .record_actual_parent(plan, "Sort", meter.accrued, count);
     }
     Ok(Some((positions, charge)))
 }

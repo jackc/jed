@@ -1,4 +1,4 @@
-//! Fixed-width WHERE batches. Every leaf reads one decoded column, while
+//! Bounded WHERE batches. Every leaf reads one decoded column, while
 //! active positions determine the logical work of short-circuit operators.
 use super::*;
 use crate::pmap::Node;
@@ -6,6 +6,7 @@ use std::ops::Range;
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+mod text;
 
 const NULL: i64 = i64::MAX; // outside the admitted signed 16/32-bit domain
 type Mask = [u64; 4];
@@ -14,6 +15,7 @@ struct Input {
     col: usize,
     ty: ScalarType,
     values: Vec<i64>,
+    text: Option<Box<text::Window>>,
     // Narrow decoded slots use the spare NULL marker. Full-width
     // comparisons and bitmap-only tests carry validity separately.
     nulls: Option<Mask>,
@@ -94,6 +96,7 @@ impl Test {
 
 enum Op {
     Test(usize, Test),
+    Text(usize, usize),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
@@ -103,10 +106,15 @@ struct Expr {
     unit: i64,
 }
 
+struct Columns<'a> {
+    inputs: &'a [Input],
+    text: &'a [text::Entry<'a>],
+}
+
 impl Expr {
     // At a WHERE conjunction only TRUE reaches the next test.
     // Nested under OR or NOT, UNKNOWN also reaches the right of AND.
-    fn eval<const QUAL: bool>(&self, cols: &[Input], active: Mask, cost: &mut i64) -> Truth {
+    fn eval<const QUAL: bool>(&self, cols: &Columns<'_>, active: Mask, cost: &mut i64) -> Truth {
         let count = active.iter().map(|w| w.count_ones()).sum::<u32>();
         if count == 0 {
             return Truth::default();
@@ -142,8 +150,18 @@ impl Expr {
                 }
             }
             Op::Test(slot, test) => {
-                let input = &cols[*slot];
+                let input = &cols.inputs[*slot];
                 return test.evaluate(&input.values, active, input.nulls);
+            }
+            Op::Text(slot, test) => {
+                let input = &cols.inputs[*slot];
+                return input.text.as_ref().unwrap().evaluate(
+                    *test,
+                    cols.text,
+                    active,
+                    input.nulls.unwrap(),
+                    cost,
+                );
             }
         }
         out
@@ -175,7 +193,7 @@ impl Selection {
                 let ColType::Scalar(ty) = self.types.get(c)? else {
                     return None;
                 };
-                if !ty.is_integer() {
+                if !ty.is_integer() && (read || !ty.is_text()) {
                     return None;
                 }
                 let i = self
@@ -187,6 +205,7 @@ impl Selection {
                             col: c,
                             ty: *ty,
                             values: Vec::new(),
+                            text: ty.is_text().then(Box::default),
                             nulls: None,
                         });
                         self.inputs.len() - 1
@@ -222,9 +241,15 @@ impl Selection {
                         )
                     }
                     _ => {
-                        let (c, t) = IntegerPredicate::bound_column(e, self.params)?;
-                        let unit = t.cost();
-                        (Op::Test(self.slot(c, true)?, Test::Compare(t)), unit)
+                        if let Some((c, t)) = IntegerPredicate::bound_column(e, self.params) {
+                            (Op::Test(self.slot(c, true)?, Test::Compare(t)), t.cost())
+                        } else {
+                            let (c, test, unit) = text::Predicate::bind(e, self.params)?;
+                            let i = self.slot(c, false)?;
+                            let window = self.inputs[i].text.as_mut()?;
+                            let j = window.add(test, &mut self.unit);
+                            (Op::Text(i, j), unit)
+                        }
                     }
                 };
                 self.unit += unit;
@@ -254,6 +279,14 @@ impl Selection {
             .map(|x| x.values.as_slice())
     }
 
+    pub(in crate::executor) fn reads_text(&self, col: usize) -> bool {
+        self.inputs.iter().any(|x| x.col == col && x.text.is_some())
+    }
+
+    pub(in crate::executor) fn allow_fold_cost(&mut self, max_per_row: i64) {
+        self.max_unit += max_per_row;
+    }
+
     pub(in crate::executor) fn select(
         &mut self,
         node: &Node,
@@ -264,7 +297,12 @@ impl Selection {
         if meter.pending_trips(n as i64 * self.max_unit) {
             return None;
         }
+        let mut entries = Vec::new();
         for input in &mut self.inputs {
+            if let Some(text) = &mut input.text {
+                input.nulls = Some(text.load(node, input.col, span.clone(), &mut entries)?);
+                continue;
+            }
             let read = !input.values.is_empty();
             let bitmap = !read || input.ty.class_body_width() == 8;
             if let Some(p) = &node.packed
@@ -288,10 +326,11 @@ impl Selection {
             input.nulls = bitmap.then_some(bits);
         }
         let mut cost = 0;
-        let yes = self
-            .root
-            .eval::<true>(&self.inputs, prefix(n), &mut cost)
-            .yes;
+        let cols = Columns {
+            inputs: &self.inputs,
+            text: &entries,
+        };
+        let yes = self.root.eval::<true>(&cols, prefix(n), &mut cost).yes;
         Some((positions(yes, &mut self.rows), cost))
     }
 }

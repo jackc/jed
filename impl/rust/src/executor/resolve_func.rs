@@ -3167,7 +3167,6 @@ pub(crate) fn reject_params_for_ddl(params: &[Value]) -> Result<()> {
 pub(crate) struct ExplainRender {
     pub(crate) plan: Option<Vec<crate::PlanNode>>,
     pub(crate) rows: Vec<Vec<Value>>,
-    pub(crate) frame_depths: Vec<usize>,
     pub(crate) frame_depth: usize,
     estimates: Vec<(i64, i64)>,
     pub(crate) actual: Vec<i64>,
@@ -3180,7 +3179,6 @@ impl ExplainRender {
         Self {
             rows: Vec::new(),
             plan: None,
-            frame_depths: Vec::new(),
             frame_depth: 0,
             estimates,
             actual: Vec::new(),
@@ -3209,6 +3207,12 @@ impl ExplainRender {
                 estimated_rows: est_rows,
                 estimated_cost: est_cost,
                 actual_cost: 0,
+                actual_rows: -1,
+                input_rows: -1,
+                rows_removed: -1,
+                loops: -1,
+                hash_build_rows: -1,
+                hash_probe_rows: -1,
                 frame: self.frame_depth,
             });
             return;
@@ -3226,18 +3230,7 @@ impl ExplainRender {
             Value::Int(est_cost),
             Value::Int(actual_cost),
         ]);
-        self.frame_depths.push(self.frame_depth);
     }
-}
-
-pub(crate) fn explain_actual_costs(estimates: &[(i64, i64)], total: i64) -> Vec<i64> {
-    // Actual attribution is execution-only: an unexecuted metadata subtree must not inherit its
-    // estimate. The statement root is exact; descendant checkpoints overwrite these zeroes.
-    let mut actual = vec![0; estimates.len()];
-    if let Some(root) = actual.first_mut() {
-        *root = total;
-    }
-    actual
 }
 
 /// Render an INSERT's ON CONFLICT disposition (or "-" when there is none).

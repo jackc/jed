@@ -61,6 +61,7 @@ func (s *setOpPlan) hasSetWindow() bool {
 }
 
 func (db *engine) appendUnionArms(s *setOpPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx) (int64, error) {
+	start := dest.n
 	left, err := db.appendQuery(&s.lhs, dest, outer, params, ctes)
 	if err != nil {
 		return 0, err
@@ -69,6 +70,7 @@ func (db *engine) appendUnionArms(s *setOpPlan, dest *typedRelation, outer []sto
 	if err != nil {
 		return 0, err
 	}
+	db.explainActual.output(setOpNodeName(s.op), int64(dest.n-start))
 	db.explainActual.recordParent(setOpNodeName(s.op), left+right)
 	db.laneTools().typed.unionAll++
 	return left + right, nil
@@ -108,9 +110,11 @@ func (db *engine) typedUnionWindow(s *setOpPlan, types []colType, outer []stored
 		}
 		cost = m.Accrued
 		db.laneTools().typed.ordered++
+		db.explainActual.output("Sort", int64(src.n))
 		db.explainActual.recordParent("Sort", cost)
 	}
 	if s.limit != nil || s.offset != nil {
+		db.explainActual.output("Limit", end-start)
 		db.explainActual.recordParent("Limit", cost)
 	}
 	// The set operation transfers the surviving rows' reservations.

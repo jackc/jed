@@ -816,16 +816,82 @@ pub(crate) struct ActualCostKey {
     node: String,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ActualSample {
+    cost: i64,
+    input: i64,
+    output: i64,
+    loops: i64,
+    probes: i64,
+    built: i64,
+}
+
+impl ActualSample {
+    fn new(cost: i64) -> Self {
+        Self {
+            cost,
+            input: -1,
+            output: -1,
+            loops: 1,
+            probes: -1,
+            built: -1,
+        }
+    }
+
+    fn emitted(&mut self, rows: usize) {
+        self.output = rows as i64;
+    }
+
+    // Sort passes at most OFFSET + LIMIT to its parent, even when a
+    // materialized or spilled implementation retains the entire input.
+    fn sorted(&mut self, plan: &SelectPlan, rows: usize) {
+        self.output = plan.phys.top_k.unwrap_or(i64::MAX).min(rows as i64);
+    }
+
+    fn rows(&mut self, input: usize, output: usize) {
+        self.input = input as i64;
+        self.output = output as i64;
+    }
+
+    fn scan(&mut self, rows: usize) {
+        self.rows(rows, rows);
+    }
+
+    fn streaming_join(&mut self, rows: usize, hash: bool, built: bool, probes: usize) {
+        self.emitted(rows);
+        if hash {
+            self.probes = probes as i64;
+            if !built {
+                self.built = 0;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScanTotals {
+    input: i64,
+    output: i64,
+    loops: i64,
+}
+
+type ActualSamples = HashMap<ActualCostKey, Vec<ActualSample>>;
+
 #[derive(Clone, Default)]
 struct ActualCostFrame {
-    by_node: HashMap<ActualCostKey, Vec<i64>>,
+    by_node: ActualSamples,
     inclusive: i64,
+    scans: Vec<ScanTotals>,
+    // A static derived table can execute before an earlier LATERAL input.
+    // Stage one body per relation until its scan is published in plan order.
+    pending_derived: Option<usize>,
+    derived: HashMap<usize, ActualSamples>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct ActualCostProfile {
     pub(crate) cursor_base: i64,
-    pub(crate) by_node: HashMap<ActualCostKey, Vec<i64>>,
+    by_node: ActualSamples,
     frames: Vec<ActualCostFrame>,
     folded: HashMap<ActualCostKey, Vec<i64>>,
     fold_suppress: usize,
@@ -839,26 +905,75 @@ impl ActualCostProfile {
         }
     }
 
-    pub(crate) fn record(&mut self, node: String, cost: i64) {
+    pub(crate) fn record(&mut self, node: String, cost: i64) -> &mut ActualSample {
         let key = self.key(node);
         let target = self
             .frames
             .last_mut()
             .map(|frame| &mut frame.by_node)
             .unwrap_or(&mut self.by_node);
-        target.entry(key).or_default().push(cost);
+        let samples = target.entry(key).or_default();
+        samples.push(ActualSample::new(cost));
+        samples.last_mut().unwrap()
     }
 
-    pub(crate) fn record_meter(&mut self, node: String, cost: i64) {
+    // A dynamic relation is visited once per outer row. Keep a single
+    // total per relation ordinal, even for a repeated self join.
+    fn observe_scan(&mut self, ri: usize, input: usize, output: usize) {
+        let Some(frame) = self.frames.last_mut() else {
+            return;
+        };
+        if frame.scans.len() <= ri {
+            frame.scans.resize(ri + 1, ScanTotals::default());
+        }
+        let scan = &mut frame.scans[ri];
+        scan.input += input as i64;
+        scan.output += output as i64;
+        scan.loops += 1;
+    }
+
+    fn scan_totals(&self, ri: usize) -> ScanTotals {
+        self.frames
+            .last()
+            .and_then(|f| f.scans.get(ri))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn record_scan(&mut self, node: String, cost: i64, ri: usize, plan: &SelectPlan) {
+        if let Some(frame) = self.frames.last_mut()
+            && let Some(body) = frame.derived.remove(&ri)
+        {
+            for (key, samples) in body {
+                frame.by_node.entry(key).or_default().extend(samples);
+            }
+        }
+        let totals = self.scan_totals(ri);
+        let sample = self.record(node, cost);
+        if totals.loops > 0
+            || plan.rels[ri].lateral
+            || plan
+                .phys
+                .rel_inl_bounds
+                .get(ri)
+                .is_some_and(Option::is_some)
+        {
+            sample.input = totals.input;
+            sample.output = totals.output;
+            sample.loops = totals.loops;
+        }
+    }
+
+    pub(crate) fn record_meter(&mut self, node: String, cost: i64) -> &mut ActualSample {
         let base = if self.frames.len() == 1 {
             self.cursor_base
         } else {
             0
         };
-        self.record_parent(node, cost - base);
+        self.record_parent(node, cost - base)
     }
 
-    pub(crate) fn record_parent(&mut self, node: String, mut cost: i64) {
+    pub(crate) fn record_parent(&mut self, node: String, mut cost: i64) -> &mut ActualSample {
         let key = self.key(node);
         if let Some(frame) = self.frames.last_mut() {
             if let Some(pending) = self.folded.get_mut(&key)
@@ -873,7 +988,9 @@ impl ActualCostProfile {
             .last_mut()
             .map(|frame| &mut frame.by_node)
             .unwrap_or(&mut self.by_node);
-        target.entry(key).or_default().insert(0, cost);
+        let samples = target.entry(key).or_default();
+        samples.insert(0, ActualSample::new(cost));
+        &mut samples[0]
     }
 
     pub(crate) fn record_folded(&mut self, frame: usize, node: &str, cost: i64) {
@@ -905,6 +1022,12 @@ impl ActualCostProfile {
         let Some(frame) = self.frames.pop() else {
             return;
         };
+        if let Some(parent) = self.frames.last_mut()
+            && let Some(ri) = parent.pending_derived.take()
+        {
+            parent.derived.insert(ri, frame.by_node);
+            return;
+        }
         let target = self
             .frames
             .last_mut()
@@ -920,27 +1043,33 @@ impl ActualCostProfile {
     }
 
     fn finish(mut self, plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>, total: i64) {
-        if !self.frames.is_empty() {
+        let cursor_frame = !self.frames.is_empty();
+        if cursor_frame {
             self.end_frame();
         }
         if let Some(plan) = plan {
             let nodes = std::rc::Rc::make_mut(plan);
             if let Some(root) = nodes.first_mut() {
-                root.actual_cost = total;
+                root.loops = 1;
             }
-            self.apply(
-                nodes
-                    .iter_mut()
-                    .map(|op| (op.depth, &op.node, op.frame, &mut op.actual_cost)),
-            );
+            self.apply(nodes, total, cursor_frame);
         }
     }
 
-    fn apply<'a>(&self, nodes: impl Iterator<Item = (i64, &'a String, usize, &'a mut i64)>) {
+    fn apply(&self, nodes: &mut [crate::PlanNode], total: i64, cursor_frame: bool) {
+        if let Some(root) = nodes.first_mut() {
+            root.actual_cost = total;
+        }
         let mut used: HashMap<ActualCostKey, usize> = HashMap::new();
         let mut cte_used: HashMap<ActualCostKey, usize> = HashMap::new();
         let mut suppressed_depth: Option<i64> = None;
-        for (i, (depth, node, frame, actual)) in nodes.enumerate() {
+        for (i, op) in nodes.iter_mut().enumerate() {
+            let (depth, node, frame) = (op.depth, &op.node, op.frame);
+            // A buffered cursor closes the root itself. Do not consume
+            // an intermediate join's checkpoint when its label repeats.
+            if i == 0 && cursor_frame && matches!(node.as_str(), "Hash Join" | "Nested Loop") {
+                continue;
+            }
             if let Some(suppressed) = suppressed_depth {
                 if depth > suppressed {
                     continue;
@@ -952,11 +1081,19 @@ impl ActualCostProfile {
                 node: node.clone(),
             };
             let at = used.entry(key.clone()).or_default();
-            if let Some(cost) = self.by_node.get(&key).and_then(|values| values.get(*at)) {
+            if let Some(sample) = self.by_node.get(&key).and_then(|values| values.get(*at)) {
                 if i != 0 {
-                    *actual = *cost;
-                } // the rendered plan root already owns the exact whole-statement total
+                    op.actual_cost = sample.cost;
+                }
+                op.input_rows = sample.input;
+                op.actual_rows = sample.output;
+                op.loops = sample.loops;
+                op.hash_probe_rows = sample.probes;
+                op.hash_build_rows = sample.built;
                 *at += 1;
+                if sample.loops == 0 && node.starts_with("Subquery") {
+                    suppressed_depth = Some(depth);
+                }
             }
             if let Some(name) = node.strip_prefix("CTE ")
                 && !node.starts_with("CTE Scan ")
@@ -971,7 +1108,7 @@ impl ActualCostProfile {
                     .get(&marker_key)
                     .and_then(|values| values.get(*at))
                 {
-                    if *marker == 0 {
+                    if marker.cost == 0 {
                         suppressed_depth = Some(depth);
                     }
                     *at += 1;

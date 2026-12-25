@@ -53,6 +53,7 @@ func (c *kernelScanCursor) nextRow() ([]Value, bool, error) {
 		c.meter.Charge(costs.StorageRowRead)
 		if c.profile != nil {
 			c.profile.scanCost += costs.StorageRowRead
+			c.profile.scanned++
 		}
 		if c.point != nil {
 			row, err = c.point.resolveColumns(row, c.plan.relMasks[0])

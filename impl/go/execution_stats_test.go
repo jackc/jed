@@ -2,6 +2,7 @@ package jed
 
 import (
 	"context"
+	"slices"
 	"testing"
 )
 
@@ -107,6 +108,7 @@ func TestExecutionStats(t *testing.T) {
 				t.Fatal(err)
 			}
 			node.frame = 1
+			node.clearCounts()
 			if len(plan) == 0 || plan[0] != node {
 				t.Fatal(arg, plan, node)
 			}
@@ -131,5 +133,142 @@ func TestExecutionStats(t *testing.T) {
 	}
 	if rows.Next() || rows.Err() == nil || rows.Err().(*EngineError).Code() != "54P01" || rows.Stats().Complete || rows.Stats().ActualRows != 0 {
 		t.Fatal(rows.Err(), rows.Stats())
+	}
+}
+
+// The corpus covers the SQL counters. Check that a cached native plan
+// keeps them private to each execution and publishes them only at EOF.
+func TestExecutionStatsActualRows(t *testing.T) {
+	s := laneSession(t, "counts.jed", []string{
+		"CREATE TABLE orders(id i32 PRIMARY KEY, amount i32)",
+		"INSERT INTO orders SELECT g,g FROM generate_series(1,1024) g",
+	})
+	s.engine.session.capturePlan = true
+	if err := s.SetMaxCost(1000000); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, sql := range []string{
+		"SELECT id FROM orders WHERE amount > $1 LIMIT 2",
+		"SELECT count(*) FROM orders WHERE amount > $1",
+		"SELECT DISTINCT amount FROM orders WHERE amount > $1 ORDER BY amount",
+	} {
+		stmt, err := s.Prepare(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cutoff := range []int64{100, 1024, 100} {
+			rows, err := s.QueryPrepared(ctx, stmt, cutoff)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows.Next() {
+				for _, n := range rows.Stats().Plan {
+					if n.ActualRows != -1 || n.InputRows != -1 || n.RowsRemoved != -1 || n.Loops != -1 || n.HashBuildRows != -1 || n.HashProbeRows != -1 {
+						t.Fatalf("%s before EOF: %+v", sql, n)
+					}
+				}
+				for rows.Next() {
+				}
+			}
+			st := rows.Stats()
+			if rows.Err() != nil || !st.Complete || len(st.Plan) < 3 || st.Plan[0].ActualRows != st.ActualRows {
+				t.Fatal(sql, rows.Err(), st)
+			}
+			scan, filter := st.Plan[len(st.Plan)-1], st.Plan[len(st.Plan)-2]
+			read := int64(1024)
+			if st.Plan[0].Node == "Limit" {
+				read = min(read, cutoff+2)
+			}
+			if scan.InputRows != read || scan.ActualRows != read || scan.RowsRemoved != 0 || scan.Loops != 1 ||
+				filter.InputRows != read || filter.ActualRows != read-cutoff || filter.RowsRemoved != cutoff || filter.Loops != 1 {
+				t.Fatal(sql, cutoff, st)
+			}
+		}
+	}
+}
+
+// A prepared statement is shared across sessions. Enabling capture on
+// the second session must not plan afresh on every later cache hit.
+func TestExecutionStatsLateCapture(t *testing.T) {
+	db := memDB()
+	defer db.Close()
+	plain := mustSession(db, SessionOptions{MaxCost: 1000000})
+	defer plain.Close()
+	profiled := mustSession(db, SessionOptions{MaxCost: 1000000, CapturePlan: true})
+	defer profiled.Close()
+	seedItems(t, plain)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		sql        string
+		warm, next int64
+	}{
+		{"SELECT id FROM items WHERE id=$1 LIMIT 1", 1, 7},
+		{"SELECT id FROM items WHERE cat=$1", 1, 1},
+		{"SELECT id FROM items WHERE cat=$1", 510, 520},
+		{"SELECT id FROM items ORDER BY id LIMIT $1", 3, 3},
+	} {
+		stmt, err := plain.Prepare(tc.sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Frequency proofs are installed on a custom memo miss after
+		// the first planning boundary has populated the type signature.
+		if tc.warm == 510 {
+			drainValues(t, plain, stmt, &stmt.sc, IntValue(1))
+		}
+		drainValues(t, plain, stmt, &stmt.sc, IntValue(tc.warm))
+		entry := stmt.sc.p.Load()
+		var snapshot *PlanNode
+		for _, arg := range []int64{tc.next, tc.next, tc.warm} {
+			r, err := profiled.QueryPrepared(ctx, stmt, arg)
+			if err != nil || len(r.plan) == 0 {
+				t.Fatal(tc.sql, err)
+			}
+			if snapshot != nil && snapshot != &r.plan[0] {
+				t.Fatalf("%s (%d) rebuilt a proven capture", tc.sql, arg)
+			}
+			snapshot = &r.plan[0]
+			for r.Next() {
+			}
+			if r.Err() != nil {
+				t.Fatal(r.Err())
+			}
+			fresh, err := profiled.Query(ctx, tc.sql, arg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for fresh.Next() {
+			}
+			if fresh.Err() != nil || !slices.Equal(r.Stats().Plan, fresh.Stats().Plan) || stmt.sc.p.Load() != entry {
+				t.Fatal(tc.sql, arg, r.Stats(), fresh.Stats(), fresh.Err())
+			}
+		}
+	}
+}
+
+// Running a LATERAL body per input may only retain the first execution's
+// checkpoint queues, regardless of the number of outer rows.
+func TestExecutionStatsLateralStorage(t *testing.T) {
+	db := memDB()
+	defer db.Close()
+	s := mustSession(db, SessionOptions{MaxCost: 1000000, CapturePlan: true})
+	defer s.Close()
+	seedOrders(t, s, 40)
+	rows, err := s.Query(context.Background(), "SELECT count(*) FROM orders o CROSS JOIN LATERAL (SELECT o.id AS x WHERE o.id>0) a CROSS JOIN LATERAL (SELECT o.id AS y WHERE o.id>3) b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal(rows.Err())
+	}
+	f := rows.profile.frames[0]
+	key := actualCostKey{frame: 2, node: "Filter"}
+	for _, ri := range []int{1, 2} {
+		body := f.bodies[ri]
+		if len(body.counts[key]) != 1 || len(body.costs[key]) != 1 {
+			t.Fatalf("body %d retained %d counts and %d costs", ri, len(body.counts[key]), len(body.costs[key]))
+		}
 	}
 }

@@ -102,6 +102,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     let (pages, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
     meter.charge_fetch_block(pages, slabs, store.point_fetches(&bound));
     let mut scan = meter.accrued;
+    let (mut scanned, mut kept) = (0, 0);
     let mut filter = 0;
     let mut declined = false;
     store
@@ -115,6 +116,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             for i in span {
                 pending += COSTS.storage_row_read;
                 scan += COSTS.storage_row_read;
+                scanned += 1;
                 for (v, &c) in text.iter_mut().zip(&cols) {
                     let Ok(s) = node.text_at(i, c) else {
                         declined = true;
@@ -136,6 +138,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                         _ => {}
                     }
                 }
+                kept += 1;
                 if p.skip > 0 {
                     p.skip -= 1;
                     continue;
@@ -194,7 +197,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     }
     if let Some(p) = engine.explain_actual.borrow_mut().as_mut() {
         p.begin_frame();
-        p.block(plan, scan, filter, meter.accrued);
+        p.block(plan, scan, filter, meter.accrued, (scanned, kept, data.len));
         p.end_frame();
     }
     data.mixed = Some(m);

@@ -9342,6 +9342,13 @@ function paxDirEnd(payload: Uint8Array, directory: number, i: number): number {
   return (payload[p]! << 8) | payload[p + 1]!;
 }
 
+// The byte codes of a dictionary column start here in the retained payload.
+// Plain columns have no codes. Spans themselves still come from PackedLeaf.span.
+export function dictionaryCodes(p: PackedLeaf, c: number): number {
+  const r = (p.dirs as PaxDirs).regions[c];
+  return r?.kind === "var" ? r.codes : -1;
+}
+
 function paxU16(payload: Uint8Array, cur: Cursor, end: number): number {
   if (cur.pos + 2 > end) throw engineError("data_corrupted", "PAX leaf directory overruns page");
   const v = (payload[cur.pos]! << 8) | payload[cur.pos + 1]!;

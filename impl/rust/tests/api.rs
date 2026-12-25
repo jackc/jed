@@ -634,6 +634,7 @@ fn execution_stats() {
     s.execute("INSERT INTO t VALUES (1,10),(2,20),(3,30)", &[])
         .unwrap();
     for sql in [
+        "SELECT 1 LIMIT 1",
         "SELECT id FROM t",
         "SELECT count(*),sum(v) FROM t",
         "SELECT count(*),sum(v) FROM t WHERE v>0",
@@ -649,6 +650,19 @@ fn execution_stats() {
             let mut rows = s.query_prepared(&stmt, &[]).unwrap();
             assert!(!rows.stats().complete);
             assert_eq!(rows.stats().actual_rows, 0);
+            for op in rows.stats().plan {
+                assert_eq!(
+                    [
+                        op.actual_rows,
+                        op.input_rows,
+                        op.rows_removed,
+                        op.loops,
+                        op.hash_build_rows,
+                        op.hash_probe_rows
+                    ],
+                    [-1; 6]
+                );
+            }
             let result = rows.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
             rows.close();
             let stats = rows.stats();
@@ -657,12 +671,40 @@ fn execution_stats() {
             assert_eq!(stats.actual_cost, s.lifetime_cost() - before);
             assert!(stats.plan[0].estimated_cost > 0);
             assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+            assert_eq!(stats.plan[0].actual_rows, stats.actual_rows);
+            if sql == "SELECT 1 LIMIT 1" {
+                assert_eq!(stats.plan[0].input_rows, 1);
+                assert_eq!(stats.plan[1].node, "Result");
+                assert_eq!(stats.plan[1].actual_rows, 1);
+            }
             let profile = plain
                 .query(&format!("EXPLAIN ANALYZE {sql}"), &[])
                 .unwrap()
                 .collect::<jed::Result<Vec<_>>>()
                 .unwrap();
             assert_eq!(profile.len(), stats.plan.len() + 1);
+            let verbose = plain
+                .query(&format!("EXPLAIN (ANALYZE, VERBOSE) {sql}"), &[])
+                .unwrap()
+                .collect::<jed::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(verbose.len(), profile.len());
+            for (row, op) in verbose.iter().skip(1).zip(stats.plan) {
+                assert_eq!(
+                    row[6..],
+                    [
+                        op.actual_rows,
+                        op.input_rows,
+                        op.rows_removed,
+                        op.loops,
+                        op.hash_build_rows,
+                        op.hash_probe_rows
+                    ]
+                    .map(Value::Int),
+                    "{sql}: {}",
+                    op.node
+                );
+            }
             for (row, op) in profile.iter().skip(1).zip(stats.plan) {
                 assert_eq!(row[1], Value::Text(op.node.clone()));
                 assert_eq!(row[5], Value::Int(op.actual_cost));
@@ -708,6 +750,7 @@ fn execution_stats() {
     assert!(early.next().is_none());
     assert!(!early.stats().complete);
     assert_eq!(early.stats().actual_rows, 1);
+    assert!(early.stats().plan.iter().all(|op| op.actual_rows == -1));
     s.set_max_cost(1);
     let mut failed = s.query("SELECT sum(v) FROM t", &[]).unwrap();
     assert_eq!(failed.next().unwrap().unwrap_err().code(), "54P01");

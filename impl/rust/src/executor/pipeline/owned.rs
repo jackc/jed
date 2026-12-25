@@ -29,12 +29,16 @@ impl CteBuffer {
         }
     }
 
-    // The generic reader still scans the entire buffer before its first admission.
-    pub(crate) fn copy_rows(&self, mask: &[bool], meter: &mut Meter) -> Result<Vec<Row>> {
-        let len = match self {
+    pub(crate) fn len(&self) -> usize {
+        match self {
             Self::Rows(rows) => rows.len(),
             Self::Integers(b) => b.len,
-        };
+        }
+    }
+
+    // The generic reader still scans the entire buffer before its first admission.
+    pub(crate) fn copy_rows(&self, mask: &[bool], meter: &mut Meter) -> Result<Vec<Row>> {
+        let len = self.len();
         for _ in 0..len {
             meter.checkpoint()?;
             meter.charge(COSTS.cte_scan_row);
@@ -289,6 +293,7 @@ impl Engine {
         let mut scan_cost = meter.accrued;
         let mut filter_cost = 0;
         let mut sink_filter = 0;
+        let (mut visited, mut kept, mut emitted, mut sink_kept) = (0usize, 0usize, 0usize, 0usize);
         let mut scan = store.store_scan(bound, false);
         let mut declined = false;
         let mut held = 0;
@@ -311,6 +316,7 @@ impl Engine {
                 {
                     continue;
                 }
+                kept += 1;
                 if skip > 0 {
                     skip -= 1;
                     continue;
@@ -329,6 +335,7 @@ impl Engine {
                     if test.as_ref().is_some_and(|(c, f)| !f.passes(slots[*c][n])) {
                         continue;
                     }
+                    sink_kept += 1;
                     if outer_skip > 0 {
                         outer_skip -= 1;
                         continue;
@@ -376,6 +383,8 @@ impl Engine {
                 data.len += n;
             }
             scan_cost += scanned * COSTS.storage_row_read;
+            visited += scanned as usize;
+            emitted += projected as usize;
             filter_cost += scanned * (read - COSTS.storage_row_read);
             sink_filter += projected * test.as_ref().map_or(0, |(_, f)| f.cost());
             meter.charge(total);
@@ -392,10 +401,22 @@ impl Engine {
                 p.begin_frame();
             }
             let inner = meter.accrued - sink_filter - emit * data.len as i64;
-            p.block(plan, scan_cost, filter_cost, inner);
+            p.block(
+                plan,
+                scan_cost,
+                filter_cost,
+                inner,
+                (visited, kept, emitted),
+            );
             p.end_frame();
             if let Some(s) = sink {
-                p.block(s, inner, sink_filter, meter.accrued);
+                p.block(
+                    s,
+                    inner,
+                    sink_filter,
+                    meter.accrued,
+                    (emitted, sink_kept, data.len),
+                );
                 p.end_frame();
             }
         }
@@ -571,9 +592,11 @@ impl IntegerBlocks {
         }
         meter.release_query(filtered);
         if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
-            p.record(select_actual_rel_node(&plan.rels[0]), scan);
+            p.record(select_actual_rel_node(&plan.rels[0]), scan)
+                .scan(n as usize);
             if filter.is_some() {
-                p.record_parent("Filter".into(), scan + unit * n);
+                p.record_parent("Filter".into(), scan + unit * n)
+                    .rows(n as usize, kept as usize);
             }
         }
         Ok(Some(group))

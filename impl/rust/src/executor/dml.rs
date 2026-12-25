@@ -4346,6 +4346,7 @@ impl Engine {
         scan_actual += block_cost;
         let mut filter_actual = scan_actual;
         let store = self.store_scoped(del.db.as_deref(), &del.table);
+        let candidates = batch.entries.len();
         for (k, mut row) in batch.entries {
             meter.checkpoint()?; // enforce the cost ceiling per scanned row (CLAUDE.md §13)
             meter.charge(COSTS.storage_row_read);
@@ -4375,9 +4376,13 @@ impl Engine {
             }
         }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-            profile.record(format!("Scan {}", del.table), scan_actual);
+            profile
+                .record(format!("Scan {}", del.table), scan_actual)
+                .scan(candidates);
             if filter.is_some() {
-                profile.record("Filter".to_string(), filter_actual);
+                profile
+                    .record("Filter".to_string(), filter_actual)
+                    .rows(candidates, matched.len());
             }
         }
 
@@ -4859,6 +4864,7 @@ impl Engine {
             ..env
         };
         let mut entries = batch.entries;
+        let candidates = entries.len();
         for ei in 0..entries.len() {
             let (key, mut row) = std::mem::take(&mut entries[ei]);
             meter.checkpoint()?; // enforce the cost ceiling per scanned row (CLAUDE.md §13)
@@ -5028,9 +5034,13 @@ impl Engine {
             updates.push((key, new_key, new_row, old_row));
         }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-            profile.record(format!("Scan {}", upd.table), scan_actual);
+            profile
+                .record(format!("Scan {}", upd.table), scan_actual)
+                .scan(candidates);
             if filter.is_some() {
-                profile.record("Filter".to_string(), filter_actual);
+                profile
+                    .record("Filter".to_string(), filter_actual)
+                    .rows(candidates, updates.len());
             }
         }
 

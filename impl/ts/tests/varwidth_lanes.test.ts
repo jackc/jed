@@ -175,6 +175,63 @@ test("variable-width lanes match the row path", () => {
   }
 });
 
+test("packed text selections preserve metered bigint reductions and operator profiles", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jed-text-reductions-"));
+  try {
+    const path = join(dir, "s.jed");
+    const file = createDatabase(path, { skipFsync: true });
+    const seed = file.session();
+    seed.execute("CREATE TABLE t (id i32 PRIMARY KEY, s text, v i64)");
+    // Repeated strings exercise dictionary entries whose first reference
+    // may have been skipped by a short-circuit. Include a late wide value
+    // that makes one window decline after a partial private sum.
+    seed.execute(
+      "INSERT INTO t SELECT g, CASE WHEN g%7=0 THEN NULL WHEN g%7=1 THEN '' " +
+        "WHEN g%7=2 THEN '🦀é' ELSE '東京' || (g%5)::text END, " +
+        "CASE WHEN g=997 THEN 9007199254740993 WHEN g%11=0 THEN NULL " +
+        "ELSE g*987654321::i64 END FROM generate_series(1, 1200) g",
+    );
+    file.close();
+    const db = openDatabase(path, { skipFsync: true });
+    try {
+      const s = db.session({ capturePlan: true, maxCost: 1000000n, lifetimeMaxCost: 10000000n });
+      for (const filter of [
+        "$1 <= s AND s < $2",
+        "NOT (s >= $2 OR (s < $1 AND id < 980)) OR s IS NULL",
+        "id < 900 AND (s LIKE $1 OR s NOT LIKE $2)",
+        "s <> $2 AND (s = $1 OR s IS NOT NULL)",
+      ]) {
+        const stmt = s.prepareStatement(
+          "SELECT count(*), count(s), sum(v), avg(v) FROM t WHERE " + filter,
+        );
+        for (const args of [
+          [textValue("東京%"), textValue("🦀%")],
+          [textValue(""), textValue("🦀é")],
+          [textValue("東京0"), textValue("東京3")],
+        ]) {
+          const observe = () => {
+            const r = s.queryPrepared(stmt, args);
+            const rows = [...r];
+            r.close();
+            return { rows, cost: r.cost, profile: r.stats.plan.map((p) => [p.node, p.actualCost]) };
+          };
+          const batch = observe();
+          laneCeiling.off = true;
+          try {
+            assert.deepEqual(batch, observe(), filter);
+          } finally {
+            laneCeiling.off = false;
+          }
+        }
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 const TEXT_ARRAY: ColType = { kind: "array", elem: { kind: "scalar", scalar: "text" } };
 
 function textArrayBody(elems: (string | null)[]): Uint8Array {

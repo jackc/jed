@@ -211,7 +211,7 @@ func (db *engine) executeExplainAnalyze(ex *explain, inner, run *statement, para
 			if native {
 				body.rows = append(body.rows, []Value{IntValue(int64(node.Depth)), TextValue(node.Node), TextValue(node.Detail), IntValue(node.EstimatedRows), IntValue(node.EstimatedCost), IntValue(node.ActualCost)})
 			} else {
-				body.rows[i][5] = IntValue(node.ActualCost)
+				body.rows[i] = analyzedRow(body.rows[i], node, ex.Verbose)
 			}
 		}
 		// Next closed the read. Its buffers and folds cannot outlive it (memory.md §5.3).
@@ -238,14 +238,17 @@ func (db *engine) executeExplainAnalyze(ex *explain, inner, run *statement, para
 		for i, row := range body.rows {
 			nodes[i] = PlanNode{Node: row[1].str(), Depth: int(row[0].num), frame: body.frameDepths[i]}
 		}
-		profile.apply(nodes, total)
+		profile.apply(nodes, total, actualRows)
 		for i := range nodes {
-			body.rows[i][5] = IntValue(nodes[i].ActualCost)
+			body.rows[i] = analyzedRow(body.rows[i], nodes[i], ex.Verbose)
 		}
 	}
 	// Assemble: the Analyze root carries the actual figures; the plan tree sits one level deeper.
 	r := explainRender{actual: []int64{total}}
 	r.emit(0, "Analyze", fmt.Sprintf("cost=%d rows=%d", total, actualRows))
+	if ex.Verbose {
+		r.rows[0] = analyzedRow(r.rows[0], PlanNode{ActualCost: total, ActualRows: actualRows, InputRows: actualRows, RowsRemoved: -1, Loops: 1, HashBuildRows: -1, HashProbeRows: -1}, true)
+	}
 	if len(body.rows) > 0 {
 		copy(r.rows[0][3:5], body.rows[0][3:5])
 	}
@@ -256,17 +259,34 @@ func (db *engine) executeExplainAnalyze(ex *explain, inner, run *statement, para
 	return db.explainOutcome(r.rows, ex)
 }
 
+func analyzedRow(row []Value, node PlanNode, verbose bool) []Value {
+	row[5] = IntValue(node.ActualCost)
+	if verbose {
+		row = append(row, IntValue(node.ActualRows), IntValue(node.InputRows), IntValue(node.RowsRemoved), IntValue(node.Loops), IntValue(node.HashBuildRows), IntValue(node.HashProbeRows))
+	}
+	return row
+}
+
 type actualCostKey struct {
 	frame int
 	node  string
 }
 
+type relationCheckpoints struct {
+	costs  map[actualCostKey][]int64
+	counts map[actualCostKey][]rowObservation
+}
+
 type actualCostFrame struct {
+	body      int // ordinal+1 of the FROM item opening its child frame
+	bodies    map[int]relationCheckpoints
+	rows      observedRows
 	byNode    map[actualCostKey][]int64
 	inclusive int64
 }
 
 type actualCostProfile struct {
+	rows         observedRows
 	cursorBase   int64 // folded work included in absolute cursor checkpoints
 	byNode       map[actualCostKey][]int64
 	frames       []actualCostFrame
@@ -341,8 +361,11 @@ func (p *actualCostProfile) mark() *actualCostProfile {
 	saved := *p
 	saved.frames = append([]actualCostFrame(nil), p.frames...)
 	if i := len(saved.frames) - 1; i >= 0 {
+		saved.frames[i].rows = saved.frames[i].rows.clone()
+		saved.frames[i].bodies = maps.Clone(saved.frames[i].bodies)
 		saved.frames[i].byNode = maps.Clone(saved.frames[i].byNode)
 	} else {
+		saved.rows = saved.rows.clone()
 		saved.byNode = maps.Clone(p.byNode)
 	}
 	saved.folded = maps.Clone(p.folded)
@@ -355,18 +378,72 @@ func (p *actualCostProfile) beginFrame() {
 	}
 }
 
+// Preloaded inputs can execute before a LATERAL sibling that renders
+// first. Retain one body per FROM item until physical order is known.
+func (p *actualCostProfile) beginBody(ordinal int) bool {
+	if p == nil || len(p.frames) == 0 {
+		return true
+	}
+	parent := &p.frames[len(p.frames)-1]
+	if parent.rows.plan == nil {
+		return true
+	}
+	if _, seen := parent.bodies[ordinal]; seen {
+		return false
+	}
+	parent.body = ordinal + 1
+	return true
+}
+
 func (p *actualCostProfile) endFrame() {
 	if p == nil || len(p.frames) == 0 {
 		return
 	}
+	p.finishScans()
 	last := len(p.frames) - 1
-	frame := p.frames[last]
+	frame := &p.frames[last]
+	if frame.bodies != nil {
+		for position := range frame.rows.plan.rels {
+			ordinal := physicalRelOrdinal(frame.rows.plan, position)
+			if body, ok := frame.bodies[ordinal]; ok {
+				p.mergeCheckpoints(body)
+			}
+		}
+	}
+	queues := relationCheckpoints{frame.byNode, frame.rows.nodes}
+	p.frames[last] = actualCostFrame{}
 	p.frames = p.frames[:last]
+	if last > 0 {
+		parent := &p.frames[last-1]
+		if parent.body > 0 {
+			if parent.bodies == nil {
+				parent.bodies = make(map[int]relationCheckpoints)
+			}
+			parent.bodies[parent.body-1] = queues
+			parent.body = 0
+			return
+		}
+	}
+	p.mergeCheckpoints(queues)
+}
+
+func (p *actualCostProfile) mergeCheckpoints(q relationCheckpoints) {
 	target := p.byNode
 	if len(p.frames) > 0 {
 		target = p.frames[len(p.frames)-1].byNode
 	}
-	for key, costs := range frame.byNode {
+	if len(q.counts) > 0 {
+		t := p.observations()
+		if t.nodes == nil {
+			// A completed frame transfers its queues to the parent.
+			t.nodes = q.counts
+		} else {
+			for key, values := range q.counts {
+				t.nodes[key] = append(t.nodes[key], values...)
+			}
+		}
+	}
+	for key, costs := range q.costs {
 		target[key] = append(target[key], costs...)
 	}
 }
@@ -381,11 +458,12 @@ func newActualCostProfile() *actualCostProfile {
 	return &actualCostProfile{byNode: make(map[actualCostKey][]int64)}
 }
 
-func (p *actualCostProfile) apply(plan []PlanNode, total int64) {
+func (p *actualCostProfile) apply(plan []PlanNode, total, delivered int64) {
 	used := make(map[actualCostKey]int)
 	cteUsed := make(map[actualCostKey]int)
 	suppressedDepth := -1
 	for i, op := range plan {
+		plan[i].clearCounts()
 		if i == 0 {
 			plan[i].ActualCost = total
 		}
@@ -397,13 +475,27 @@ func (p *actualCostProfile) apply(plan []PlanNode, total int64) {
 			suppressedDepth = -1
 		}
 		key := actualCostKey{frame: frame, node: node}
+		if cards := p.rows.nodes[key]; len(cards) > 0 {
+			plan[i].observe(cards[0])
+			p.rows.nodes[key] = cards[1:]
+		}
 		values := p.byNode[key]
 		at := used[key]
 		if at < len(values) {
+			// The checkpoint itself is evidence of one invocation, even when
+			// the stage incurred no charges and no row count was available.
+			if plan[i].Loops < 0 {
+				plan[i].Loops = 1
+			}
 			if i != 0 {
 				plan[i].ActualCost = values[at]
 			} // the rendered plan root already owns the exact whole-statement total
 			used[key] = at + 1
+		}
+		if plan[i].Loops == 0 && strings.HasPrefix(node, "Subquery") {
+			// No outer row reached this LATERAL body. Its subtree must
+			// not consume a same-named sibling's first checkpoint.
+			suppressedDepth = depth
 		}
 		if strings.HasPrefix(node, "CTE ") && !strings.HasPrefix(node, "CTE Scan ") {
 			name := strings.TrimPrefix(node, "CTE ")
@@ -418,6 +510,7 @@ func (p *actualCostProfile) apply(plan []PlanNode, total int64) {
 			}
 		}
 	}
+	finishCounts(plan, delivered)
 }
 
 // explainOutcome wraps rendered plan rows as a query outcome, charging the EXPLAIN's own cost — one
@@ -438,7 +531,7 @@ func (db *engine) explainOutcome(rows [][]Value, ex *explain) (outcome, error) {
 			outRows[i] = append(outRows[i], row[3], row[4])
 		}
 		if ex.Analyze {
-			outRows[i] = append(outRows[i], row[5])
+			outRows[i] = append(outRows[i], row[5:]...)
 		}
 		if ex.Lane {
 			outRows[i] = append(outRows[i], TextValue(lane))
@@ -451,6 +544,10 @@ func (db *engine) explainOutcome(rows [][]Value, ex *explain) (outcome, error) {
 	if ex.Analyze {
 		names = append(names, "actual_cost")
 		types = append(types, "i64")
+		if ex.Verbose {
+			names = append(names, "actual_rows", "input_rows", "rows_removed", "loops", "hash_build_rows", "hash_probe_rows")
+			types = append(types, "i64", "i64", "i64", "i64", "i64", "i64")
+		}
 	}
 	if ex.Lane {
 		names = append(names, "lane")
@@ -959,6 +1056,10 @@ func (db *engine) renderSelectPlan(r *explainRender, sp *selectPlan, depth int) 
 	return nil
 }
 
+func selectActualSort(sp *selectPlan) bool {
+	return len(sp.order) > 0 && !sp.phys.pkOrdered && sp.phys.indexOrder == nil && sp.phys.nearest == nil && !sp.phys.joinPkOrdered
+}
+
 // selectActualRootNode mirrors renderSelectPlan's outermost-node choice. Execution records this
 // checkpoint after emission, when projection and row_produced charges have joined the blocking
 // pipeline, so ANALYZE can attribute the exact inclusive total to nested SELECT roots too.
@@ -969,7 +1070,7 @@ func selectActualRootNode(sp *selectPlan) string {
 	if sp.distinctOn > 0 {
 		return "Distinct"
 	}
-	if len(sp.order) > 0 && !sp.phys.pkOrdered && sp.phys.indexOrder == nil && sp.phys.nearest == nil && !sp.phys.joinPkOrdered {
+	if selectActualSort(sp) {
 		return "Sort"
 	}
 	if sp.distinct {

@@ -119,12 +119,16 @@ impl Engine {
             }
         }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-            profile.record_parent("Union".into(), cost);
+            let rows: usize = data.iter().map(|d| d.len).sum();
+            profile.record_parent("Union".into(), cost).emitted(rows);
             if !plan.order.is_empty() {
-                profile.record_parent("Sort".into(), cost);
+                profile.record_parent("Sort".into(), cost).emitted(rows);
             }
             if plan.limit.is_some() || plan.offset.is_some() {
-                profile.record_parent("Limit".into(), cost);
+                let remaining = (rows as i64 - plan.offset.unwrap_or(0)).max(0);
+                profile
+                    .record_parent("Limit".into(), cost)
+                    .emitted(plan.limit.unwrap_or(remaining).min(remaining) as usize);
             }
         }
         let blocks = Positions::new(data, &meter)?;
@@ -226,13 +230,15 @@ pub(crate) fn window_positions(
     crate::executor::charge_order_input(meter, plan, d.len);
     meter.charge(cost);
     if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
-        p.record(select_actual_rel_node(rel), n * COSTS.cte_scan_row);
-        p.record_parent("Window".into(), cost);
+        p.record(select_actual_rel_node(rel), n * COSTS.cte_scan_row)
+            .scan(d.len);
+        p.record_parent("Window".into(), cost).emitted(d.len);
         if !plan.order.is_empty() {
             p.record_parent(
                 "Sort".into(),
                 cost + n * crate::executor::order_units(plan) * COSTS.order_work,
-            );
+            )
+            .sorted(plan, d.len);
         }
     }
     let blocks = Positions::new(vec![d.clone()], meter)?;

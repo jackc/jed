@@ -102,27 +102,44 @@ class JedEngine implements Engine {
     const rows = this.sess.queryPrepared(this.stmts[slot], bindArgs(args));
     try {
       const nodes: CostNode[] = [];
-      const dml = sql.startsWith("EXPLAIN ANALYZE ");
+      const dml = sql.startsWith("EXPLAIN (ANALYZE, VERBOSE) ");
       for (const row of rows) {
         if (!dml) continue;
-        const [depth, node, detail, n, est, actual] = row;
+        const [depth, node, detail, n, est, actual, ...counts] = row;
         if (
           depth.kind !== "int" ||
           node.kind !== "text" ||
           detail.kind !== "text" ||
           n.kind !== "int" ||
           est.kind !== "int" ||
-          actual.kind !== "int"
+          actual.kind !== "int" ||
+          counts.length !== 6
         ) {
           throw new Error("unexpected EXPLAIN ANALYZE row");
         }
         if (depth.int > 0n)
-          nodes.push([Number(depth.int) - 1, n.int, est.int, actual.int, node.text, detail.text]);
+          nodes.push([
+            Number(depth.int) - 1,
+            n.int,
+            est.int,
+            actual.int,
+            node.text,
+            detail.text,
+            counts.map((v) => {
+              if (v.kind !== "int") throw new Error("invalid cardinality");
+              return v.int;
+            }),
+          ]);
       }
       if (dml) return nodes;
       const stats = rows.stats;
-      if (sql.startsWith("ALTER ")) return [[0, -1n, -1n, stats.actualCost, "Alter", ""]];
-      if (!stats.complete || stats.plan[0]?.actualCost !== stats.actualCost) {
+      if (sql.startsWith("ALTER "))
+        return [[0, -1n, -1n, stats.actualCost, "Alter", "", Array(6).fill(-1n)]];
+      if (
+        !stats.complete ||
+        stats.plan[0]?.actualCost !== stats.actualCost ||
+        stats.plan[0].actualRows !== BigInt(stats.actualRows)
+      ) {
         throw new Error(`missing or inconsistent native profile for ${sql}`);
       }
       return stats.plan.map((p) => [
@@ -132,6 +149,7 @@ class JedEngine implements Engine {
         p.actualCost,
         p.node,
         p.detail,
+        [p.actualRows, p.inputRows, p.rowsRemoved, p.loops, p.hashBuildRows, p.hashProbeRows],
       ]);
     } finally {
       rows.close();
@@ -355,7 +373,9 @@ function drainRows(rows: Rows, sum: Checksum | null): number {
         !stats.complete ||
         stats.actualRows !== n ||
         stats.actualCost !== rows.cost ||
-        (limits.capturePlan && stats.plan[0]?.actualCost !== stats.actualCost)
+        (limits.capturePlan &&
+          (stats.plan[0]?.actualCost !== stats.actualCost ||
+            stats.plan[0].actualRows !== BigInt(stats.actualRows)))
       )
         throw new Error("invalid execution stats");
     }

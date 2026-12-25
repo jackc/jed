@@ -179,6 +179,7 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 		m.Charge(costs.PageRead * int64(nodes))
 	}
 	if db.explainActual != nil {
+		db.explainActual.selection(count, count)
 		billed := count
 		if ib.countOnly {
 			billed = (count + 31) / 32

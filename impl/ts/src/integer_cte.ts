@@ -162,6 +162,8 @@ export function* integerBlocksSteps(
       declined = true;
       let count = 0;
       let projected = 0;
+      const priorSkip = skip,
+        outerPriorSkip = outerSkip;
       let i = first;
       let start = first;
       if (!keep) {
@@ -230,6 +232,14 @@ export function* integerBlocksSteps(
       meter.charge(total);
       if (costs) {
         costs.scan += COSTS.storageRowRead * BigInt(scanned);
+        costs.stages[0]!.input += scanned;
+        costs.stages[0]!.kept += projected + (priorSkip - skip);
+        costs.stages[0]!.emitted += projected;
+        if (sink) {
+          costs.stages[1]!.input += projected;
+          costs.stages[1]!.kept += count + (outerPriorSkip - outerSkip);
+          costs.stages[1]!.emitted += count;
+        }
         costs.stages[0]!.filter += (source?.cost ?? 0n) * BigInt(scanned);
         costs.stages[0]!.output += project * BigInt(projected);
         if (sink) costs.stages[1]!.filter += (test?.cost ?? 0n) * BigInt(projected);
@@ -258,7 +268,7 @@ export function* foldIntegerBlocksSteps(
   budget: number,
   entry: number,
   meter: Meter,
-  record: (scan: bigint, filter: bigint) => void,
+  record: (scan: bigint, filter: bigint, kept: number) => void,
 ): Steps<boolean> {
   if (data.mixed) return false;
   const test = filter && integerPredicate(filter);
@@ -337,6 +347,6 @@ export function* foldIntegerBlocksSteps(
   if (!meter.query.tryReserve(output)) return false;
   if (bounded) meter.releaseQuery(output + state);
   meter.releaseQuery(filtered);
-  record(scan, (test?.cost ?? 0n) * BigInt(data.length));
+  record(scan, (test?.cost ?? 0n) * BigInt(data.length), kept);
   return true;
 }

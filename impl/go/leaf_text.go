@@ -58,15 +58,66 @@ func checkInlineText(r *paxRegion, dw int) bool {
 // One test, rebound at each leaf. Cache only dictionary results, never
 // page slices. Plain regions read the reached positions directly.
 type leafBytes struct {
-	atom  *spanAtom
-	input *typedExpr // native reader, otherwise a packed region
-	dw    int
-	dict  []byteTestResult
+	atom   *spanAtom
+	second *spanAtom  // adjacent ordered comparison on the same packed text column
+	input  *typedExpr // native reader, otherwise a packed region
+	dw     int
+	dict   []byteTestResult
 }
 
 type byteTestResult struct {
 	yes, no bool // neither for a comparison with NULL
 	extra   int64
+}
+
+func (p *leafBytes) canPair(q *leafBytes) bool {
+	return p != nil && q != nil && p.input == nil && q.input == nil &&
+		p.second == nil && q.second == nil && p.atom.col == q.atom.col &&
+		p.atom.kind == atomBytesOrder && q.atom.kind == atomBytesOrder
+}
+
+// Both comparisons use the same validated span and character count.
+// The first base charge is unconditional and belongs to the predicate.
+func (p *leafBytes) compareRange(payload []byte) (bool, int64) {
+	a, b := p.atom, p.second
+	width := cappedTextWidth(payload, max(a.kWidth, b.kWidth))
+	extra := costs.VarlenCompare * int64(max(0, min(width, a.kWidth)-1))
+	if !a.matchesText(payload) {
+		return false, extra
+	}
+	extra += b.base + costs.VarlenCompare*int64(max(0, min(width, b.kWidth)-1))
+	return b.matchesText(payload), extra
+}
+
+// A top-level prefix or pair of bounds starts with every row active.
+// Stream the end offsets once and emit the final selection directly.
+// Empty spans are NULL. Empty strings have a nonempty tagged representation.
+func (p *leafBytes) selectPlain(r *paxRegion, first, rows int, match *[32]byte) (kept int, extra int64) {
+	lo := uint32(0)
+	if first > 0 {
+		lo = paxDirEnd(r.ends, first-1, p.dw)
+	}
+	for i := range rows {
+		hi := paxDirEnd(r.ends, first+i, p.dw)
+		if lo == hi {
+			continue
+		}
+		payload, _ := inlineStringPayload(r.body[lo:hi]) // validated by bind
+		lo = hi
+		var hit bool
+		if p.second == nil {
+			hit = p.atom.matchesText(payload) // LIKE has no length charge.
+		} else {
+			var charge int64
+			hit, charge = p.compareRange(payload)
+			extra += charge
+		}
+		if hit {
+			match[i/8] |= 0x80 >> (i % 8)
+			kept++
+		}
+	}
+	return kept, extra
 }
 
 // The parser has checked directory extents and dictionary codes. Check
@@ -118,6 +169,10 @@ func (p *leafBytes) compare(payload []byte, null bool) byteTestResult {
 	}
 	if null {
 		return byteTestResult{}
+	}
+	if p.second != nil {
+		hit, charge := p.compareRange(payload)
+		return byteTestResult{yes: hit, no: !hit, extra: charge}
 	}
 	hit := a.matchesBytes(payload)
 	return byteTestResult{yes: hit, no: !hit, extra: a.lengthCost(payload)}

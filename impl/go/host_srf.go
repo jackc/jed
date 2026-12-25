@@ -576,6 +576,7 @@ type hostSetStream struct {
 	// genWork and filterWork are the call's and the WHERE's work, which EXPLAIN ANALYZE attributes
 	// to the SRF and Filter nodes when the stream closes.
 	genWork, filterWork int64
+	read, passed        int64
 	closed              bool
 }
 
@@ -587,6 +588,7 @@ func (s *hostSetStream) next() (storedRow, bool, error) {
 		if err != nil || !ok {
 			return nil, false, err
 		}
+		s.read++
 		if s.plan.filter != nil {
 			before = s.m.Accrued
 			keep, err := s.plan.filter.evalFilter(row, s.env, s.m)
@@ -599,6 +601,7 @@ func (s *hostSetStream) next() (storedRow, bool, error) {
 				continue
 			}
 		}
+		s.passed++
 		if s.skipped < s.offset {
 			s.skipped++
 			continue
@@ -616,6 +619,7 @@ func (s *hostSetStream) close() {
 	if s.db.explainActual == nil {
 		return
 	}
+	s.db.explainActual.selection(s.read, s.passed)
 	root := selectActualRootNode(s.plan)
 	if node := selectActualRelNode(s.plan.rels[0]); root != node {
 		s.db.explainActual.record(node, s.genWork)

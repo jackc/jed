@@ -135,12 +135,15 @@ impl Engine {
         };
         let probe = args[nearest.probe].eval_unmetered(&[], env, meter)?;
         let null_probe = matches!(probe, Value::Null);
+        let (mut scanned, mut kept) = (0usize, 0usize);
         let mut passes = |row: &Row, meter: &mut Meter| -> Result<bool> {
+            scanned += 1;
             let Some(f) = plan.filter.get() else {
                 return Ok(true);
             };
             let before = meter.accrued;
             let keep = f.eval_filter(row, env, meter)?;
+            kept += usize::from(keep);
             filter_work += meter.accrued - before;
             Ok(keep)
         };
@@ -236,9 +239,13 @@ impl Engine {
         meter.checkpoint()?;
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let total = meter.accrued - start;
-            profile.record(select_actual_rel_node(rel), total - filter_work);
+            profile
+                .record(select_actual_rel_node(rel), total - filter_work)
+                .scan(scanned);
             if plan.filter.is_some() {
-                profile.record_parent("Filter".to_string(), total);
+                profile
+                    .record_parent("Filter".to_string(), total)
+                    .rows(scanned, kept);
             }
         }
         Ok(Emitter::Buffer {

@@ -37,7 +37,7 @@ module BenchCost
       # The corpus also exercises data-modifying CTEs as kind=query.
       dml = /(?:UPDATE|INSERT|DELETE|MERGE)\b/i
       if text.match?(/\A\s*#{dml}/) || (text.match?(/\A\s*WITH\b/i) && text.match?(/\bAS\s*\(\s*#{dml}/i))
-        step.merge("sql" => "EXPLAIN ANALYZE #{text}")
+        step.merge("sql" => "EXPLAIN (ANALYZE, VERBOSE) #{text}")
       else
         step
       end
@@ -46,7 +46,13 @@ module BenchCost
      .merge("kind" => "cost", "setup_sql" => setup, "step" => program, "iterations" => count, "warmup" => warmup)
   end
 
-  def profile(path, programs, repair: false)
+  PROFILE_VERSION = 3
+  COUNT_FIELDS = %w[actual_rows input_rows rows_removed loops hash_build_rows hash_probe_rows].freeze
+
+  def profile(path, programs, repair: false, version: PROFILE_VERSION)
+    # Older saved runs have cost-only tuples. New runs always require counts.
+    abort "unsupported cost profile version #{version}" unless [2, PROFILE_VERSION].include?(version)
+    width = version == 2 ? 6 : 7
     result = {}
     return result unless File.file?(path)
     File.open(path, repair ? "r+b" : "rb") do |f|
@@ -63,8 +69,12 @@ module BenchCost
         index = -1
         steps = program.fetch("step")
         valid = nodes.all? do |row|
-          next false unless row.is_a?(Array) && row.size == 6 && row.take(4).all?(Integer)
-          depth, n, estimate, actual, node, detail = row
+          next false unless row.is_a?(Array) && row.size == width && row.take(4).all?(Integer)
+          depth, n, estimate, actual, node, detail, counts = row
+          if version >= 3
+            next false unless counts.is_a?(Array) && counts.size == COUNT_FIELDS.size
+            next false unless counts.all? { |c| c.is_a?(Integer) && c >= -1 }
+          end
           next false unless depth.between?(0, last_depth + 1)
           last_depth = depth
           index += 1 if depth.zero?
@@ -89,7 +99,7 @@ module BenchCost
     sql = TomlRB.dump(corpus)
     abort "cost manifest roundtrip" unless TomlRB.parse(sql) == corpus
     datasets = File.binread("#{source}/datasets.toml")
-    metadata = {"suite" => "cost", "profile_version" => 2, "time_ms" => budget, "jed_limits" => BenchRun.limits(true, "512")}
+    metadata = {"suite" => "cost", "profile_version" => PROFILE_VERSION, "time_ms" => budget, "jed_limits" => BenchRun.limits(true, "512")}
     run = BenchRun.new(dir, metadata, sql, datasets, cases, resume: resume && File.exist?("#{dir}/run.json"))
     probes = cases.map { |b| probe(b) }
     programs = probes.to_h { |b| [b.fetch("name"), b] }

@@ -233,6 +233,9 @@ func (s *rowSpool) orderedPairs(p *selectPlan, env *evalEnv, m *costMeter) (emit
 	if err := r.filter(f, env, m, s.charge); err != nil {
 		return emitter{}, err
 	}
+	if f != nil {
+		env.exec.explainActual.output("Filter", int64(len(r.pairs)))
+	}
 	if f != nil && selectActualRootNode(p) != "Filter" {
 		env.exec.explainActual.recordParent("Filter", m.Accrued)
 	}

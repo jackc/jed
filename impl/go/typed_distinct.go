@@ -152,6 +152,7 @@ func (r *typedReader) distinct(m *costMeter, bounded bool) (emitter, error) {
 		m.releaseQuery(d.keys)
 		r.retained = d.rows
 	}
+	r.env.exec.explainActual.output("Distinct", int64(r.count))
 	if selectActualRootNode(r.plan) != "Distinct" {
 		r.env.exec.explainActual.recordParent("Distinct", m.Accrued)
 	}

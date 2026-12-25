@@ -63,7 +63,7 @@ module BenchCost
     nodes.slice_before { |n| n.first.zero? }.each_with_index do |tree, index|
       binding, step = index.divmod(steps.size)
       sql = steps[step].fetch("sql")
-      source = if sql.start_with?("EXPLAIN ANALYZE ")
+      source = if sql.start_with?("EXPLAIN ANALYZE ", "EXPLAIN (ANALYZE, VERBOSE) ")
                  "dml_analyze"
                elsif sql.start_with?("ALTER ")
                  "cursor"
@@ -72,9 +72,10 @@ module BenchCost
                end
       parents, own = operator_costs(tree)
       invalid += 1 unless own
-      tree.each_with_index do |(depth, n, est, cost, node, detail), i|
+      tree.each_with_index do |(depth, n, est, cost, node, detail, counts), i|
+        observed = (counts || Array.new(COUNT_FIELDS.size, -1)).map { |v| v.negative? ? nil : v }
         csv << [suite, name, lang, binding + 1, step + 1, source, i + 1, parents[i]&.succ,
-                depth, node, detail, n.negative? ? nil : n, est.negative? ? nil : est, cost, own&.at(i)]
+                depth, node, detail, n.negative? ? nil : n, est.negative? ? nil : est, cost, own&.at(i), *observed]
       end
     end
     invalid
@@ -86,6 +87,7 @@ module BenchCost
     abort "incomplete timings in #{path}" unless BenchResults.complete?(path)
     programs = TomlRB.load_file("#{path}/profiles/benchmarks.toml").fetch("bench").to_h { |b| [b["name"], b] }
     cases = TomlRB.load_file("#{path}/benchmarks.toml").fetch("bench")
+    version = JSON.parse(File.read("#{path}/run.json")).fetch("profile_version")
     timings = {}
     profiles = {}
     DRIVERS.each do |driver|
@@ -93,13 +95,14 @@ module BenchCost
         r = JSON.parse(line)
         [r.fetch("bench"), r]
       end
-      profiles[driver.lang] = profile("#{path}/profiles/#{driver.key}.jsonl", programs)
+      profiles[driver.lang] = profile("#{path}/profiles/#{driver.key}.jsonl", programs, version: version)
     end
     cases.flat_map do |b|
       name = b.fetch("name")
       plans = profiles.values.map { |p| p.fetch(name) }
       shape_match = plans.map { |nodes| nodes.map { |n| n.values_at(0, 4, 5) } }.uniq.size == 1
       match = plans.map { |nodes| nodes.map { |n| n[3] } }.uniq.size == 1
+      counts_match = plans.map { |nodes| nodes.map { |n| n[6] } }.uniq.size == 1 if version >= 3
       estimates_match = plans.map { |nodes| nodes.map { |n| n.take(3) } }.uniq.size == 1
       verified = timings.values.map { |p| p.fetch(name).fetch("checksum") }.uniq.size == 1
       kind = b.fetch("kind")
@@ -115,7 +118,7 @@ module BenchCost
         ns = row["total_ns"].fdiv(row["iterations"])
         ratio = est&.positive? && actual.positive? ? est / actual : nil
         {suite: suite, bench: name, kind: kind, lang: d.lang, plan_agrees: shape_match, invalid_trees: invalid,
-         estimate_agrees: estimates_match, cost_agrees: match, checksum_agrees: verified,
+         estimate_agrees: estimates_match, cost_agrees: match, cardinality_agrees: counts_match, checksum_agrees: verified,
          samples: samples, iterations: row["iterations"], estimate: est, actual: actual, ns_per_op: ns,
          estimate_over_actual: ratio, ns_per_unit: actual.positive? ? ns / actual : nil}
       end
@@ -124,7 +127,7 @@ module BenchCost
 
   def report(dir)
     rows = CSV.open("#{dir}/operators.csv", "w") do |csv|
-      csv << %w[suite bench lang binding step source id parent depth node detail estimated_rows estimated_cost actual_cost own_cost]
+      csv << %w[suite bench lang binding step source id parent depth node detail estimated_rows estimated_cost actual_cost own_cost] + COUNT_FIELDS
       %w[standard applications].flat_map { |suite| rows_for(dir, suite, csv) }
     end
     raise "no benchmark results" if rows.empty?
@@ -133,9 +136,11 @@ module BenchCost
       csv << rows.first.keys
       rows.each { |row| csv << row.values }
     end
-    bad = rows.reject { |r| r[:plan_agrees] && r[:cost_agrees] && r[:checksum_agrees] }.map { |r| r[:bench] }.uniq
+    valid, rejected = rows.partition do |r|
+      r[:plan_agrees] && r[:cost_agrees] && r[:cardinality_agrees] != false && r[:checksum_agrees]
+    end
+    bad = rejected.map { |r| r[:bench] }.uniq
     different = rows.reject { |r| r[:estimate_agrees] }.map { |r| r[:bench] }.uniq
-    valid = rows.select { |r| r[:plan_agrees] && r[:cost_agrees] && r[:checksum_agrees] }
     reads = valid.select { |r| r[:kind] == "query" }
     groups = {"All cases" => valid, "Reads" => reads,
               "Standard reads" => reads.select { |r| r[:suite] == "standard" },
@@ -144,7 +149,7 @@ module BenchCost
               "Tracker reads" => reads.select { |r| r[:bench].start_with?("issues_") },
               "Writes" => valid.select { |r| %w[write_rollback write_durable transaction].include?(r[:kind]) }}
     lines = ["# Cost calibration", "",
-             "#{rows.size / DRIVERS.size} cases on three Jed cores. #{bad.size} excluded for differing plans, actual charges or checksums.",
+             "#{rows.size / DRIVERS.size} cases on three Jed cores. #{bad.size} excluded for differing plans, actual charges, cardinalities or checksums.",
              "", "Each pair includes only positive values. Each case contributes one observation per core. " \
              "Pearson uses raw values, log Pearson uses both variables on a log scale and Spearman uses average ranks for ties.",
              "", "| Group | Core | Pair | N | Pearson | Log Pearson | Spearman |",
@@ -161,7 +166,7 @@ module BenchCost
     invalid = rows.select { |r| r[:invalid_trees].positive? }.map { |r| r[:bench] }.uniq
     lines.concat(["", "## Operator profiles", "",
       "In operators.csv each statement has a preorder tree. The actual cost includes descendants. " \
-      "The own cost subtracts only immediate child totals. Operator timings are unavailable. " \
+      "Blank row counts are unavailable. The own cost subtracts only immediate child totals. Operator timings are unavailable. " \
       "Projection, repeated execution and fused work follow EXPLAIN attribution. " \
       "Own costs are omitted for trees with negative residuals (#{invalid.size} cases).",
       *invalid.map { |name| "- #{name}" }])
@@ -178,6 +183,6 @@ module BenchCost
     File.write("#{dir}/calibration.md", lines.join("\n") + "\n")
     puts lines.first(25)
     warn "Different estimates: #{different.join(', ')}" unless different.empty?
-    abort "plan, cost or checksum differences: #{bad.join(', ')}" unless bad.empty?
+    abort "plan, cost, cardinality or checksum differences: #{bad.join(', ')}" unless bad.empty?
   end
 end

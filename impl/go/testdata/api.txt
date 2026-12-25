@@ -403,11 +403,17 @@ field OpenOptions.Synchronous Synchronous
 field OpenOptions.WorkMem int
 field OpenOptions.YieldGrace *time.Duration
 field PlanNode.ActualCost int64
+field PlanNode.ActualRows int64
 field PlanNode.Depth int
 field PlanNode.Detail string
 field PlanNode.EstimatedCost int64
 field PlanNode.EstimatedRows int64
+field PlanNode.HashBuildRows int64
+field PlanNode.HashProbeRows int64
+field PlanNode.InputRows int64
+field PlanNode.Loops int64
 field PlanNode.Node string
+field PlanNode.RowsRemoved int64
 field RangeVal.Empty bool
 field RangeVal.Lower *Value
 field RangeVal.LowerInc bool

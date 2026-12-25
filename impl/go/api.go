@@ -418,7 +418,10 @@ type PlanNode struct {
 	EstimatedRows, EstimatedCost int64
 	// ActualCost is inclusive and valid only when ExecutionStats.Complete.
 	ActualCost int64
-	frame      int
+	// Logical counts are -1 before clean exhaustion or when unavailable.
+	ActualRows, InputRows, RowsRemoved, Loops int64
+	HashBuildRows, HashProbeRows              int64
+	frame                                     int
 }
 
 // ExecutionStats describes one cursor. Complete means Next reached clean EOF.
@@ -443,8 +446,13 @@ func (r *Rows) finishPlan() {
 		return
 	}
 	r.plan = append([]PlanNode(nil), r.plan...)
+	// A buffered join root finishes on drain. Reserve its own slot
+	// before applying any same-named checkpoints from lower joins.
+	if _, ok := r.cursor.(*bufferedScanCursor); ok && (r.plan[0].Node == "Hash Join" || r.plan[0].Node == "Nested Loop") {
+		p.recordParent(r.plan[0].Node, r.Cost())
+	}
 	p.endFrame()
-	p.apply(r.plan, r.Cost())
+	p.apply(r.plan, r.Cost(), r.delivered)
 }
 
 func (r *Rows) snapshotPlan() []PlanNode {
@@ -455,21 +463,40 @@ func (r *Rows) snapshotPlan() []PlanNode {
 	// Direct pulls have one input. Apply the counters to the caller's copy,
 	// keeping the cached plan immutable without another copy at EOF.
 	plan = append([]PlanNode(nil), plan...)
-	if s := r.direct; s != nil && r.exhausted {
-		through := s.profile.scanCost + s.profile.filterCost
-		total := r.Cost()
-		for i, op := range plan {
-			cost := through
-			switch {
-			case i == 0:
-				cost = total
-			case op.Node == "Distinct" && s.distinct:
-				cost = total - r.delivered*costs.RowProduced
-			case i == len(plan)-1:
-				cost = s.profile.scanCost
-			}
-			plan[i].ActualCost = cost
+	if !r.exhausted {
+		for i := range plan {
+			plan[i].clearCounts()
 		}
+		return plan
+	}
+	if s := r.direct; s != nil && len(plan) > 0 {
+		// A direct pull is one scan and a chain of unary operators.
+		// Carry the count into each parent as we fill the private copy.
+		total := r.Cost()
+		input := s.profile.scanned
+		for i := len(plan) - 1; i >= 0; i-- {
+			n := &plan[i]
+			n.clearCounts()
+			n.InputRows, n.ActualRows, n.Loops = input, input, 1
+			n.ActualCost = s.profile.scanCost + s.profile.filterCost
+			switch n.Node {
+			case "Filter":
+				n.ActualRows = s.passed + s.profile.duplicates
+				n.RowsRemoved = input - n.ActualRows
+			case "Distinct":
+				n.ActualRows = s.passed
+				if s.distinct {
+					n.ActualCost = total - r.delivered*costs.RowProduced
+				}
+			case "Limit":
+				n.ActualRows = r.delivered
+			default:
+				n.ActualCost = s.profile.scanCost
+				n.RowsRemoved = 0
+			}
+			input = n.ActualRows
+		}
+		plan[0].ActualCost = total
 	}
 	return plan
 }

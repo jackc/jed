@@ -14,6 +14,7 @@ type pipelineStage struct {
 	row  storedRow
 	pipelineWindow
 	filterCost, cost int64
+	passed, produced int64
 }
 
 // The consumer reads the last stage's output, or the scan itself.
@@ -29,12 +30,14 @@ type inlinePipeline struct {
 }
 
 func (p *pipelineCosts) addScan(n int, charge int64) {
+	p.scanned += int64(n)
 	read := int64(n) * costs.StorageRowRead
 	p.scanCost += read
 	p.filterCost += charge - read
 }
 
 type pipelineCosts struct {
+	scanned, duplicates, consumerPassed                            int64
 	scanCost, filterCost, producerCost, consumerFilter, outputCost int64
 }
 
@@ -206,6 +209,7 @@ func (s *pipelineStage) project(row storedRow, m *costMeter) (bool, error) {
 			return false, err
 		}
 	}
+	s.passed++
 	if s.skip > 0 {
 		s.skip--
 		return false, nil
@@ -226,6 +230,7 @@ func (s *pipelineStage) project(row storedRow, m *costMeter) (bool, error) {
 		s.row[i] = v
 	}
 	s.cost += m.Accrued - start
+	s.produced++
 	return true, nil
 }
 
@@ -263,6 +268,7 @@ next:
 				continue
 			}
 		}
+		p.consumerPassed++
 		return true, nil
 	}
 	return false, nil
@@ -336,20 +342,28 @@ func (p *inlinePipeline) record(profile *actualCostProfile) {
 	}
 	total := p.producerCost
 	profile.beginFrame()
-	recordPipelineBlock(profile, p.child.plan, p.scanCost, p.filterCost, total)
+	recordPipelineBlock(profile, p.child.plan, p.scanCost, p.filterCost, total, p.scanned, p.child.passed, p.child.produced)
+	rows := p.child.produced
 	for i := range p.stages {
 		stage := &p.stages[i]
 		child := total
 		total += stage.filterCost + stage.cost
-		recordPipelineBlock(profile, stage.plan, child, stage.filterCost, total)
+		recordPipelineBlock(profile, stage.plan, child, stage.filterCost, total, rows, stage.passed, stage.produced)
+		rows = stage.produced
 	}
+	profile.selection(rows, p.consumerPassed)
 	profile.record(selectActualRelNode(p.plan.rels[0]), total)
 	if p.plan.postJoinFilter() != nil {
 		profile.recordParent("Filter", total+p.consumerFilter)
 	}
 }
 
-func recordPipelineBlock(profile *actualCostProfile, plan *selectPlan, child, filter, total int64) {
+func recordPipelineBlock(profile *actualCostProfile, plan *selectPlan, child, filter, total, scanned, passed, produced int64) {
+	profile.startSelect(plan)
+	profile.selection(scanned, passed)
+	if selectActualRootNode(plan) == "Limit" {
+		profile.output("Limit", produced)
+	}
 	root, rel := selectActualRootNode(plan), selectActualRelNode(plan.rels[0])
 	if root != rel {
 		profile.record(rel, child)

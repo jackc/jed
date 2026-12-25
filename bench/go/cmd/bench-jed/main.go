@@ -249,6 +249,11 @@ func (e *engine) Exec(sql string) error {
 	return drainExec(e.sess.Query(context.Background(), sql))
 }
 
+func validRoot(stats jed.ExecutionStats) bool {
+	return len(stats.Plan) != 0 && stats.Plan[0].ActualCost == stats.ActualCost &&
+		stats.Plan[0].ActualRows == stats.ActualRows
+}
+
 // CostProbe samples the same prepared cursor as the regular driver. Materialized
 // DML has no native plan, so its diagnostic step returns SQL plan rows.
 func (s *jedStmt) CostProbe(sql string, args []any) ([]bench.CostNode, error) {
@@ -258,16 +263,18 @@ func (s *jedStmt) CostProbe(sql string, args []any) ([]bench.CostNode, error) {
 	}
 	defer rows.Close()
 	var nodes []bench.CostNode
-	dml := strings.HasPrefix(sql, "EXPLAIN ANALYZE ")
+	dml := strings.HasPrefix(sql, "EXPLAIN (ANALYZE, VERBOSE) ")
 	for rows.Next() {
 		if dml {
 			var depth, n, est, actual int64
+			var counts [6]int64
 			var node, detail string
-			if err := rows.Scan(&depth, &node, &detail, &n, &est, &actual); err != nil {
+			if err := rows.Scan(&depth, &node, &detail, &n, &est, &actual,
+				&counts[0], &counts[1], &counts[2], &counts[3], &counts[4], &counts[5]); err != nil {
 				return nil, err
 			}
 			if depth > 0 {
-				nodes = append(nodes, bench.CostNode{depth - 1, n, est, actual, node, detail})
+				nodes = append(nodes, bench.CostNode{depth - 1, n, est, actual, node, detail, counts})
 			}
 		}
 	}
@@ -279,13 +286,16 @@ func (s *jedStmt) CostProbe(sql string, args []any) ([]bench.CostNode, error) {
 	}
 	stats := rows.Stats()
 	if strings.HasPrefix(sql, "ALTER ") {
-		return []bench.CostNode{{0, -1, -1, stats.ActualCost, "Alter", ""}}, nil
+		return []bench.CostNode{{0, -1, -1, stats.ActualCost, "Alter", "", [6]int64{-1, -1, -1, -1, -1, -1}}}, nil
 	}
-	if !stats.Complete || len(stats.Plan) == 0 || stats.Plan[0].ActualCost != stats.ActualCost {
+	if !stats.Complete || !validRoot(stats) {
 		return nil, fmt.Errorf("missing or inconsistent native profile for %q", sql)
 	}
 	for _, p := range stats.Plan {
-		nodes = append(nodes, bench.CostNode{p.Depth, p.EstimatedRows, p.EstimatedCost, p.ActualCost, p.Node, p.Detail})
+		nodes = append(nodes, bench.CostNode{
+			p.Depth, p.EstimatedRows, p.EstimatedCost, p.ActualCost, p.Node, p.Detail,
+			[6]int64{p.ActualRows, p.InputRows, p.RowsRemoved, p.Loops, p.HashBuildRows, p.HashProbeRows},
+		})
 	}
 	return nodes, nil
 }
@@ -378,7 +388,7 @@ func (s *jedStmt) Query(args []any, sum *bench.Checksum) (int, error) {
 	}
 	if instrumentation != "" && rows.Err() == nil {
 		stats := rows.Stats()
-		if !stats.Complete || stats.ActualRows != int64(n) || stats.ActualCost != rows.Cost() || limits.CapturePlan && (len(stats.Plan) == 0 || stats.Plan[0].ActualCost != stats.ActualCost) {
+		if !stats.Complete || stats.ActualRows != int64(n) || stats.ActualCost != rows.Cost() || limits.CapturePlan && !validRoot(stats) {
 			return n, fmt.Errorf("invalid execution stats: %+v", stats)
 		}
 	}

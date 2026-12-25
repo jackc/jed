@@ -29,14 +29,15 @@ canonical record for the `bench/` subsystem.
 statement, lifetime and memory limits. Use the standard manifest and optionally
 a saved application manifest with the corresponding prepared data. Preserve SQL,
 parameter generators and setup. Keep profiling separate from timing. Fully drain
-prepared reads with native plan capture. Require clean EOF and root cost equal
-to the cursor meter. Record each operator in preorder with depth, estimated
-rows and cost, inclusive actual cost, name and detail. Use the same post-warmup
-bindings across cores. For commands without native plans, use EXPLAIN ANALYZE
-on DML and omit its wrapper. Record ALTER as a cursor total only. Distinguish
+prepared reads with native plan capture. Require clean EOF and check root cost and
+output rows against cursor totals. Record each operator in preorder with depth, estimated
+rows and cost, inclusive actual cost, name, detail and the six
+[actual cardinalities](explain.md#31-actual-cardinalities) in SQL column order.
+Use the same post-warmup bindings across cores. For DML without native
+plans, use `EXPLAIN (ANALYZE, VERBOSE)` and omit its wrapper. Record ALTER as a cursor total only. Distinguish
 these sources in the report.
 
-Compare plan structure and charges per binding across cores. Count each root
+Compare plan structure, charges and observed cardinalities per binding across cores. Count each root
 once per statement. Derive an operator's own cost by subtracting only its direct
 children's inclusive costs. Flag trees with negative residuals and leave their
 own costs unavailable. Preserve the [attribution rules](explain.md#3-analyze-and-actual-attribution)
@@ -73,6 +74,15 @@ to an operator.
 - `full_scan_logic_wide` shares a bigint between a compound predicate
   and a reduction. `full_scan_group_pair_expression` groups a checked
   expression total by two integer keys, including NULLs.
+
+**Packed text ranges.** `full_scan_text_range_sum` shares one text column
+between two ordered comparisons over distinct strings with a common prefix.
+`full_scan_text_range_dict` reverses the operands and uses repeated values,
+NULLs and bounds of different Unicode widths. Both feed COUNT and SUM(bigint).
+Compare these with the existing `full_scan_prefix_` and `full_scan_text_`
+controls and the unmodified `taxi_one_month` scan. Check the plan for
+`taxi_one_hour` and `taxi_one_day` separately since selective ranges can
+use the secondary index.
 
 **Go packed numeric folds.** `mise run bench:go-leaves` builds one Go 1.28
 executable and compares default SIMD dispatch with software emulation
@@ -4596,11 +4606,16 @@ the same range parameters, table size and rollback boundary.
 ### Native cursor instrumentation overhead
 
 Use `mise run bench:instrumentation` on the standard large dataset. Compare the
-ordinary drain, reading statistics, and capturing the selected plan plus reading
-statistics including inclusive costs. Also measure SQL ANALYZE separately, with
-a different result checksum because the statement returns a plan. Compare
+ordinary drain, reading cursor statistics once and capturing the selected plan
+with inclusive costs and actual cardinalities. Measure `EXPLAIN (ANALYZE, VERBOSE)`
+separately with its own checksum because the statement returns a plan. Compare
 the complete profile rows across cores. Keep the statement, lifetime and query
 memory limits on in all modes.
 Rotate order, use identical prepared SQL and seeds, check the results and compare
 median time per execution within each core. Include a point lookup to expose fixed
-overhead and a full scan aggregate to catch accidental loss of vectorization.
+overhead, a bounded index join to check early exit, a repeated LATERAL body
+to check invocation accounting and a filtered aggregate to catch accidental
+loss of vectorization. Outside the timed passes, retain the native operator
+profiles for the verification bindings. Compare plans, estimates, costs and
+actual counts across the three cores. A checksum of the returned query
+rows alone cannot detect a missing or misattributed operator.

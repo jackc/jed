@@ -244,7 +244,15 @@ export function bindIntegerFold(
   types: ColType[],
   accs: Acc[],
   meter: Meter,
-  record: (scan: bigint, test: bigint, producer: bigint, residual: bigint) => void,
+  record: (
+    scan: bigint,
+    test: bigint,
+    producer: bigint,
+    residual: bigint,
+    examined: number,
+    projected: number,
+    kept: number,
+  ) => void,
 ) {
   if (
     body.projections.length !== 1 ||
@@ -340,7 +348,7 @@ export function bindIntegerFold(
     )
       return false;
     meter.charge(total);
-    record(scan, test, producer, consumer);
+    record(scan, test, producer, consumer, end - first, projected, rows);
     for (const a of accs) {
       if (a.plan === "countStar") a.count += BigInt(rows);
       else if (a.plan === "count") a.count += BigInt(count);

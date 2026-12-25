@@ -38,6 +38,11 @@ function value(x: number) {
   return x === NULL_INTEGER ? nullValue() : intValue(BigInt(x));
 }
 class Budget {
+  readonly examined = [0, 0];
+  readonly emitted = [0, 0];
+  joinedRows = 0;
+  filteredRows = 0;
+  output = 0;
   first = 0n;
   second = 0n;
   joined = 0n;
@@ -62,6 +67,7 @@ class Budget {
     return true;
   }
   emit(bytes: number, plan: SelectPlan, n: number, make: (i: number) => Row): Emitter {
+    this.output = n;
     this.meter.releaseQuery(this.held);
     const charge = this.meter.stateCharge();
     charge.reserveDirect(bytes);
@@ -140,6 +146,7 @@ function* read(
       for (let c = 0; c < block.length; c++) if (mask[c]) data.cols[c]!.push(...block[c]!);
     }
     data.n = d.length;
+    b.examined[ri] = b.emitted[ri] = d.length;
     return data;
   }
   const store = storeAt(ri),
@@ -168,6 +175,7 @@ function* read(
   yield* store
     .scanRowsStepsIter(bound, false)
     .foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
+      b.examined[ri]! += end - first;
       const cost = unit * BigInt(end - first);
       m.charge(cost);
       m.guard();
@@ -213,6 +221,7 @@ function* read(
       }
       return true;
     });
+  b.emitted[ri] = data.n;
   return failed ? null : data;
 }
 
@@ -548,6 +557,7 @@ function* join(
   }
   table.clear();
   b.joined = m.accrued;
+  b.joinedRows = left.length;
   let n = left.length;
   if (filter) {
     n = 0;
@@ -561,6 +571,7 @@ function* join(
     left.length = right.length = n;
   }
   b.filtered = m.accrued;
+  b.filteredRows = n;
   const filtered = decimal ? joined : row * n;
   if (!b.phase(joined, filtered)) return null;
   if (plan.isAgg) return yield* foldMatches(plan, b, state, filtered, n, get);

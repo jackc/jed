@@ -494,6 +494,7 @@ func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 	}
 	record := func() {
 		if r.env.exec.explainActual != nil {
+			r.env.exec.explainActual.output("Aggregate", int64(r.count))
 			root := selectActualRootNode(r.plan)
 			if root != "Aggregate" {
 				r.env.exec.explainActual.recordParent("Aggregate", aggregate)

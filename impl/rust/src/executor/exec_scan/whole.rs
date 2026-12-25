@@ -4,6 +4,12 @@ use super::*;
 use crate::pmap::Node;
 use std::ops::Range;
 
+struct Exact {
+    first: usize,
+    copies: i64,
+    total: pipeline::IntegerSum,
+}
+
 #[derive(Default)]
 struct Column {
     col: usize,
@@ -11,6 +17,7 @@ struct Column {
     values: Option<ScalarType>,
     need_extrema: bool,
     need_sum: bool,
+    exact: Option<Box<Exact>>,
     count: i64,
     sum: i64,
     lo: i64,
@@ -80,13 +87,15 @@ impl Column {
                 4 if test.is_none() => {
                     // The run has no NULLs or filter. Reduce the unsigned
                     // words directly and apply the common bias just once.
-                    let words = bytes
-                        .chunks_exact(4)
-                        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                    // Keep the dense loop over fixed-size words. A generic
+                    // iterator fold can be outlined when the caller grows.
+                    let (words, tail) = bytes.as_chunks::<4>();
+                    debug_assert!(tail.is_empty());
                     self.count = range.len() as i64;
                     if self.need_extrema {
                         let (mut lo, mut hi, mut sum) = (u32::MAX, 0, 0i64);
-                        for x in words {
+                        for &word in words {
+                            let x = u32::from_be_bytes(word);
                             lo = lo.min(x);
                             hi = hi.max(x);
                             if self.need_sum {
@@ -97,7 +106,11 @@ impl Column {
                         self.hi = base + i64::from(hi);
                         self.sum = sum + base * self.count;
                     } else {
-                        self.sum = words.map(i64::from).sum::<i64>() + base * self.count;
+                        let mut sum = 0i64;
+                        for &word in words {
+                            sum += i64::from(u32::from_be_bytes(word));
+                        }
+                        self.sum = sum + base * self.count;
                     }
                 }
                 4 => {
@@ -157,6 +170,7 @@ pub(super) struct WholeFold {
     has_sum: bool,
     selection: Option<pipeline::selection::Selection>,
     test_cost: i64,
+    pub(super) fold_cost: i64,
 }
 
 impl WholeFold {
@@ -186,7 +200,16 @@ impl WholeFold {
         } else {
             None
         };
-        for spec in &plan.agg_specs {
+        // The caller can skip per-record spill accounting only when
+        // every variable-width input is proven inline by the selection.
+        let reads_text = |c| selection.as_ref().is_some_and(|s| s.reads_text(c));
+        for (c, (ty, &used)) in types.iter().zip(&plan.rel_masks[0]).enumerate() {
+            if used && crate::format::is_spillable(ty) && !reads_text(c) {
+                return None;
+            }
+        }
+        let mut exact_unit = 0;
+        for (i, spec) in plan.agg_specs.iter().enumerate() {
             if spec.plan == AggPlan::CountStar {
                 slots.push(None);
                 continue;
@@ -204,7 +227,24 @@ impl WholeFold {
                 });
             match spec.plan {
                 AggPlan::Count => {
-                    crate::format::fixed_value_width(types.get(col)?)?;
+                    if !reads_text(col) {
+                        crate::format::fixed_value_width(types.get(col)?)?;
+                    }
+                }
+                AggPlan::SumDecimal if selection.is_some() => {
+                    let ty = integer(col)?;
+                    columns[idx].values = Some(ty);
+                    let exact = columns[idx].exact.get_or_insert_with(|| {
+                        Box::new(Exact {
+                            first: i,
+                            copies: 0,
+                            total: pipeline::IntegerSum::default(),
+                        })
+                    });
+                    exact.copies += 1;
+                    // At most 39 coefficient digits, or ten groups. The
+                    // first group is covered by aggregate_accumulate.
+                    exact_unit += 9 * COSTS.decimal_work;
                 }
                 AggPlan::SumInt | AggPlan::Min | AggPlan::Max => {
                     let ty = integer(col)?;
@@ -221,6 +261,9 @@ impl WholeFold {
             }
             slots.push(Some(idx));
         }
+        if let Some(filter) = &mut selection {
+            filter.allow_fold_cost(exact_unit);
+        }
         Some(Self {
             columns,
             slots,
@@ -228,6 +271,7 @@ impl WholeFold {
             test_cost: test.as_ref().map_or(0, |t| t.cost()),
             test,
             has_sum,
+            fold_cost: 0,
         })
     }
 
@@ -241,6 +285,7 @@ impl WholeFold {
         meter: &mut Meter,
     ) -> Option<usize> {
         let n = range.len() as i64;
+        self.fold_cost = 0;
         let mut cost = self.test_cost * n;
         if cost > 0 && meter.pending_trips(cost) {
             return None;
@@ -260,6 +305,16 @@ impl WholeFold {
             let (kept, units) = filter.select(node, range.clone(), meter)?;
             cost = units;
             for col in &mut self.columns {
+                if col.exact.is_some() {
+                    self.fold_cost += col.reduce_exact(
+                        node,
+                        range.clone(),
+                        &filter.rows[..kept],
+                        filter.values(col.col),
+                        accs,
+                    )?;
+                    continue;
+                }
                 col.reduce_rows(
                     node,
                     range.clone(),
@@ -284,8 +339,8 @@ impl WholeFold {
                 n
             }
         };
-        if cost != 0 {
-            meter.charge(cost);
+        if cost + self.fold_cost != 0 {
+            meter.charge(cost + self.fold_cost);
         }
         for (a, slot) in accs.iter_mut().zip(&self.slots) {
             if let Acc::CountStar(count) = a {
@@ -300,6 +355,10 @@ impl WholeFold {
                 Acc::Count(v) => *v += col.count,
                 Acc::SumInt { sum, seen } => {
                     *sum += col.sum;
+                    *seen = true;
+                }
+                Acc::SumDecimal { sum, seen } => {
+                    *sum = col.exact.as_ref().unwrap().total.decimal();
                     *seen = true;
                 }
                 Acc::MinMax { cur, is_min, .. } => {
@@ -371,6 +430,57 @@ fn reduce_selected(
 }
 
 impl Column {
+    // Stage one exact running sum per column, including every prefix's
+    // decimal work. Reuse the same selected values for COUNT and extrema.
+    fn reduce_exact(
+        &mut self,
+        node: &Node,
+        range: Range<usize>,
+        selected: &[u8],
+        saved: Option<&[i64]>,
+        accs: &[Acc],
+    ) -> Option<i64> {
+        self.reset();
+        let exact = self.exact.as_mut()?;
+        let Acc::SumDecimal { sum, seen } = &accs[exact.first] else {
+            return None;
+        };
+        exact.total = pipeline::IntegerSum::resume(sum, *seen)?;
+        let mut xs = [0; 256];
+        let values = if saved.is_none()
+            && selected.len() * 2 >= range.len()
+            && node.packed.as_ref().is_some_and(|p| {
+                p.decode_group_integers(self.col, range.clone(), &mut xs[..range.len()])
+            }) {
+            Some(xs.as_slice())
+        } else {
+            saved
+        };
+        let mut work = 0;
+        let ty = self.values?;
+        for &j in selected {
+            let j = usize::from(j);
+            let x = if let Some(values) = values {
+                let x = values[j];
+                if x == i64::MAX && node.col_is_null(range.start + j, self.col) {
+                    continue;
+                }
+                x
+            } else if let Some(x) = node.integer_at(range.start + j, self.col, ty) {
+                x
+            } else {
+                continue;
+            };
+            self.count += 1;
+            work += exact.total.add(x).ok()?;
+            if self.need_extrema {
+                self.lo = self.lo.min(x);
+                self.hi = self.hi.max(x);
+            }
+        }
+        Some(work * exact.copies)
+    }
+
     #[inline]
     fn reduce_rows(
         &mut self,

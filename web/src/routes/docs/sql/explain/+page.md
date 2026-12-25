@@ -76,7 +76,8 @@ WHERE x.id = 3;`;
 FROM issues i LEFT JOIN comments c ON i.id = c.issue_id AND c.id > 5;`;
 	const aggregate = `EXPLAIN SELECT project_id, count(*)
 FROM issues GROUP BY project_id;`;
-	const analyze = `EXPLAIN ANALYZE SELECT title FROM issues WHERE id = 3;`;
+	const analyze = `EXPLAIN (ANALYZE, VERBOSE)
+SELECT count(*) FROM issues WHERE priority > 1;`;
 </script>
 
 <svelte:head>
@@ -109,7 +110,8 @@ EXPLAIN (ANALYZE TRUE, COSTS FALSE) SELECT title FROM issues WHERE id = 3;
 
 `VERBOSE` replaces compact predicate counts with canonical resolved expressions and appends the
 projection list as `output=[...]`. `COSTS` controls the two estimate columns (on by default), `ANALYZE`
-adds `actual_cost`, and `LANE` adds `streaming`, `buffered`, or `deferred`. Boolean options accept
+adds `actual_cost`, and together `ANALYZE` and `VERBOSE` include measured row counts.
+`LANE` adds `streaming`, `buffered`, or `deferred`. Boolean options accept
 `TRUE`/`FALSE` or `ON`/`OFF`; a missing value means true. Exact float bounds are shown as their
 PostgreSQL text rather than a placeholder. SQL/JSON expressions include their resolved
 `RETURNING`, wrapper/quotes, and `ON EMPTY`/`ON ERROR` behavior. Lanes describe the public dispatcher:
@@ -391,7 +393,7 @@ the side an outer join preserves stays in the `ON`.
 
 <LiveSql demo="aggregate" query={aggregate} rows={8} />
 
-## EXPLAIN ANALYZE — the real cost
+## EXPLAIN ANALYZE — measured work and rows
 
 Plain `EXPLAIN` only **plans** the statement — it never runs it, so `EXPLAIN DELETE …` deletes
 nothing. `EXPLAIN ANALYZE` also **executes** the statement and reports its **actual** accrued
@@ -402,6 +404,21 @@ and cost limits active. The `actual_cost` column includes a node's children.
 Compare it with `est_cost` to see where estimated and measured work differ.
 Use a separate timer to measure elapsed time. Nested query frames keep same-labeled scans distinct, and work from a folded
 uncorrelated expression subquery is included at its containing visible operator and parents.
+
+Use `EXPLAIN (ANALYZE, VERBOSE)` to compare **`est_rows`** with **`actual_rows`**
+at each stage. In this example the filter can pass many rows to the aggregate,
+which returns just one. Counts cover the work reached before a limit stopped
+execution. Zero is a measured count and −1 means unavailable or inapplicable.
+
+- `input_rows` counts candidates in a scan, rows from the child of a unary
+  operator, or the sum of both inputs at a join.
+- `rows_removed` counts rows rejected by a scan predicate or a Filter,
+  including rows where the predicate was NULL.
+- `loops` counts invocations. An inner lookup can run once for each outer row,
+  even when some lookups miss. The other counts are totals across those loops.
+  For a correlated `LATERAL` subquery, the `Subquery` row totals all calls.
+  The operators inside it show just the first call.
+- `hash_build_rows` and `hash_probe_rows` show the two inputs to a hash join.
 
 <LiveSql demo="analyze" query={analyze} rows={8} />
 

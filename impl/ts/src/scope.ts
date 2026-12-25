@@ -1,3 +1,4 @@
+import { type RowCounts, unknownRows } from "./actual_rows.ts";
 import { scalarColType, type TimeZoneDeps } from "./catalog.ts";
 import type { Environment } from "./environment.ts";
 import type { HostFunctions } from "./extension.ts";
@@ -3420,7 +3421,7 @@ export function stmtKind(stmt: Statement): string {
 // contract. The Engine methods above walk the plan; these module-level helpers spell each token.
 
 // ExplainRow is one rendered plan row before it becomes a Value tuple in explainOutcome.
-export type ExplainRow = {
+export type ExplainRow = RowCounts & {
   depth: number;
   frameDepth: number;
   node: string;
@@ -3457,6 +3458,7 @@ export class ExplainRender {
       estRows: estimate.rows,
       estCost: estimate.cost,
       actualCost: this.actual[this.next - 1] ?? 0n,
+      ...unknownRows,
     });
   }
 }

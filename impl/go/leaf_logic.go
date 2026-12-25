@@ -105,6 +105,14 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 		if p.right == nil {
 			return nil
 		}
+		// A WHERE conjunction reaches the second comparison only on
+		// TRUE. Both leaves have already contributed their upper bounds.
+		if p.filterAnd && p.left.bytes.canPair(p.right.bytes) {
+			p.left.bytes.second = p.right.bytes.atom
+			p.left.charge += p.charge
+			*bound += p.charge
+			return p.left
+		}
 	case reNot:
 		p.charge = operatorCost("not")
 		p.left = program.predicate(e.operand, types, mask, env, false, bound)
@@ -339,6 +347,13 @@ func (p *leafFilter) selectRows(l *paxLeaf, first, rows int, match *[32]byte) (i
 		c := crossLeaf32{filter: &l.regions[p.predicate]}
 		kept, _ := c.selectRows(first, rows, p.selection, nil, match)
 		return kept, int64(rows) * p.selection.charge, true
+	}
+	if x := p.logic.bytes; x != nil && x.input == nil && (x.second != nil || x.atom.kind == atomLikePrefix) {
+		r := &l.regions[x.atom.col]
+		if r.codes == nil {
+			kept, extra := x.selectPlain(r, first, rows, match)
+			return kept, int64(rows)*p.logic.charge + extra, true
+		}
 	}
 	b := predicateBatch{regions: l.regions, first: first, rows: rows, wide: p.wide}
 	if b.wide != nil {

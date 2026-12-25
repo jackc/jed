@@ -281,13 +281,17 @@ func (a *spanAtom) lengthCost(payload []byte) int64 {
 }
 
 func (a *spanAtom) textLengthCost(payload []byte) int64 {
+	width := cappedTextWidth(payload, a.kWidth)
+	return costs.VarlenCompare * int64(max(0, width-1))
+}
+
+func cappedTextWidth(payload []byte, width int) int {
 	// A valid UTF-8 span holds at least one character per four bytes.
 	// A width of zero or one never incurs an extra charge.
-	width := a.kWidth
 	if width > 1 && width > len(payload)/4 {
 		width = min(width, textCodePoints(payload))
 	}
-	return costs.VarlenCompare * int64(max(0, width-1))
+	return width
 }
 
 func (a *spanAtom) matchesBytes(payload []byte) bool {

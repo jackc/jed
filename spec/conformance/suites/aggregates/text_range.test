@@ -1,0 +1,58 @@
+# Paired text bounds, Unicode widths and an exact sum beyond signed 64 bits.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.aggregates, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, expr.like, expr.parens, types.i32, types.i64, types.decimal, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, harness.params
+
+statement ok
+CREATE TABLE ranges (id i32 PRIMARY KEY, s text, v i64)
+
+statement ok
+INSERT INTO ranges VALUES (1,NULL,42),(2,'',1),(3,'a',2),(4,'ab',3),(5,'é',5),(6,'東京',9223372036854775807),(7,'東京駅',9223372036854775807),(8,'東',NULL),(9,'🦊',-9223372036854775808)
+
+# params: '東', '🦊'
+# cost: 47
+# max_cost: 500
+query ID nosort
+SELECT count(*), sum(v) FROM ranges WHERE s >= $1 AND s < $2
+----
+3
+18446744073709551614
+
+# params: 'a', '東京'
+# cost: 47
+# max_cost: 500
+query ID nosort
+SELECT count(*), sum(v) FROM ranges WHERE s >= $1 AND s < $2
+----
+4
+10
+
+# A short operand limits only its own comparison charge.
+# max_cost: 500
+query IIDII nosort
+SELECT count(*),count(v),sum(v),min(v),max(v) FROM ranges WHERE '東' < s AND '🦊' >= s
+----
+3
+3
+9223372036854775806
+-9223372036854775808
+9223372036854775807
+
+# max_cost: 500
+query ID nosort
+SELECT count(*),sum(v) FROM ranges WHERE NOT (s >= 'é' AND s < '東京駅') OR s IS NULL
+----
+6
+47
+
+# max_cost: 500
+query ID nosort
+SELECT count(*),sum(v) FROM ranges WHERE s LIKE '東%' AND s NOT LIKE '東京%'
+----
+1
+NULL
+
+# max_cost: 500
+query ID nosort
+SELECT count(*),sum(v) FROM ranges WHERE s > '東京' AND s < '東京駅'
+----
+0
+NULL

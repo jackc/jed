@@ -1,14 +1,16 @@
-// Fixed-width WHERE batches. Each input is decoded once, even when several
+// Packed WHERE batches. Each input is decoded once, even when several
 // tests share a column. Only active rows are charged for each operator.
 import type { ColType } from "./catalog.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
 import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
+import { dictionaryCodes } from "./format.ts";
 import { integerPredicate, INTEGER_BATCH, NULL_INTEGER } from "./integer_pipeline.ts";
 import { classBodyWidth } from "./layout.ts";
+import { bindTextTest, TextSlot } from "./pipeline_text.ts";
 import type { PackedLeaf } from "./pmap.ts";
-import { isInteger } from "./types.ts";
+import { isInteger, isText } from "./types.ts";
 import type { Value } from "./value.ts";
 
 type Test = NonNullable<ReturnType<typeof integerPredicate>>;
@@ -95,11 +97,84 @@ export function decodeWindow(
   return true;
 }
 
+// Borrow spans once per column. Inspect every tag for scan charges, but
+// validate UTF-8 only on the first reached test. The local dictionary
+// cache is keyed by the one-byte code, with a fresh verdict per test.
+class TextWindow {
+  private readonly slot: TextSlot;
+  private readonly starts = new Uint32Array(INTEGER_BATCH);
+  private readonly ends = new Uint32Array(INTEGER_BATCH);
+  private readonly points = new Int32Array(INTEGER_BATCH);
+  private readonly cache = new Uint8Array(256);
+  private codes = -1;
+
+  constructor(c: number) {
+    this.slot = new TextSlot(c);
+  }
+
+  read(p: PackedLeaf, first: number, end: number) {
+    const { slot, starts, ends, points, cache } = this;
+    const codes = dictionaryCodes(p, slot.col);
+    this.codes = codes < 0 ? -1 : codes + first;
+    if (codes >= 0) cache.fill(0);
+    for (let i = first; i < end; i++) {
+      const j = codes < 0 ? i - first : p.payload[codes + i]!;
+      if (codes >= 0 && cache[j]) continue;
+      if (!slot.borrow(p, i)) {
+        slot.release();
+        return false;
+      }
+      if (codes >= 0) cache[j] = 1;
+      points[j] = slot.missing ? -1 : -2;
+      starts[j] = slot.start;
+      ends[j] = slot.end;
+    }
+    slot.release();
+    return true;
+  }
+
+  apply(
+    active: Uint8Array,
+    n: number,
+    bytes: Uint8Array,
+    atom: NonNullable<ReturnType<typeof bindTextTest>>,
+    result: Uint8Array,
+  ) {
+    const { slot, starts, ends, points, cache, codes } = this;
+    if (codes >= 0) cache.fill(0);
+    slot.buf = bytes;
+    let extra = 0;
+    for (let i = 0; i < n; i++) {
+      if (!active[i]) continue;
+      const j = codes < 0 ? i : bytes[codes + i]!;
+      if (codes >= 0 && cache[j]) result[i] = cache[j]! - 1;
+      else {
+        slot.start = starts[j]!;
+        slot.end = ends[j]!;
+        slot.missing = points[j] === -1;
+        if (points[j] === -2) {
+          if (!slot.validate()) {
+            slot.release();
+            return -1;
+          }
+          points[j] = slot.points;
+        }
+        result[i] = atom.test(slot);
+        if (codes >= 0) cache[j] = result[i]! + 1;
+      }
+      if (points[j]! > 1 && atom.width > 1) extra += Math.min(points[j]!, atom.width) - 1;
+    }
+    slot.release();
+    return extra;
+  }
+}
+
 // 0 = FALSE, 1 = TRUE, 2 = UNKNOWN. Inactive slots are ignored.
-type Eval = (active: Uint8Array, n: number, count: number) => Uint8Array;
+type Eval = (active: Uint8Array, n: number, count: number, bytes: Uint8Array) => Uint8Array | null;
 export function bindSelection(expr: RExpr | null, types: ColType[], params: Value[]) {
   if (!expr) return null;
   const inputs = new Map<number, Float64Array>();
+  const text = new Map<number, TextWindow>();
   let remaining = 16;
   let cost = 0n,
     maxUnit = 0n;
@@ -171,9 +246,10 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
       const next = new Uint8Array(INTEGER_BATCH);
       const unit = operatorCost(e.kind);
       maxUnit += unit;
-      return (active, n, count) => {
+      return (active, n, count, bytes) => {
         cost += unit * BigInt(count);
-        const a = left(active, n, count);
+        const a = left(active, n, count, bytes);
+        if (!a) return null;
         let reached = 0;
         for (let i = 0; i < n; i++) {
           const pass = filterAnd ? a[i] === 1 : and ? a[i] !== 0 : a[i] !== 1;
@@ -181,7 +257,8 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
           reached += next[i]!;
         }
         if (!reached) return a;
-        const b = right(next, n, reached);
+        const b = right(next, n, reached, bytes);
+        if (!b) return null;
         for (let i = 0; i < n; i++) {
           const x = a[i]!,
             y = b[i]!;
@@ -197,12 +274,32 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
       if (!operand) return null;
       const unit = operatorCost("not");
       maxUnit += unit;
-      return (active, n, count) => {
+      return (active, n, count, bytes) => {
         cost += unit * BigInt(count);
-        const a = operand(active, n, count);
+        const a = operand(active, n, count, bytes);
+        if (!a) return null;
         for (let i = 0; i < n; i++) result[i] = a[i] === 2 ? 2 : 1 - a[i]!;
         return result;
       };
+    }
+    const atom = bindTextTest(e, params);
+    if (atom) {
+      const t = types[atom.col];
+      if (t?.kind === "scalar" && !t.host && isText(t.scalar)) {
+        let window = text.get(atom.col);
+        if (!window) {
+          window = new TextWindow(atom.col);
+          text.set(atom.col, window);
+        }
+        const { unit, width } = atom;
+        maxUnit += unit + COSTS.varlenCompare * BigInt(Math.max(0, width - 1));
+        return (active, n, count, bytes) => {
+          const extra = window.apply(active, n, bytes, atom, result);
+          if (extra < 0) return null;
+          cost += unit * BigInt(count) + COSTS.varlenCompare * BigInt(extra);
+          return result;
+        };
+      }
     }
     if (e.kind === "isNull" && e.operand.kind === "column") {
       const xs = input(e.operand.index);
@@ -243,11 +340,13 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
   const root = fused ? null : compile(expr, true);
   if (!root && !fused) return null;
   const columns = Array.from(inputs);
+  const strings = Array.from(text.values());
   const active = new Uint8Array(INTEGER_BATCH).fill(1);
   const rows = new Uint8Array(INTEGER_BATCH);
   return {
     rows,
     inputs,
+    text,
     cost: 0n,
     select(p: PackedLeaf, first: number, end: number, meter: Meter) {
       const n = end - first;
@@ -256,13 +355,15 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
         const col = columns[i]!;
         if (!decodeWindow(p, col[0], first, end, col[1])) return -1;
       }
+      for (let i = 0; i < strings.length; i++) if (!strings[i]!.read(p, first, end)) return -1;
       if (fused) {
         const kept = fused(n, rows);
         this.cost = cost;
         return kept;
       }
       cost = 0n;
-      const t = root!(active, n, n);
+      const t = root!(active, n, n, p.payload);
+      if (!t) return -1;
       let kept = 0;
       for (let i = 0; i < n; i++) {
         rows[kept] = i;

@@ -488,10 +488,10 @@ expanded row vectors.
        `bpchar`, whose equality is custom, nor `json`/`jsonpath`, which have none), `k` a
        constant: equality is byte identity under every collation (collation.md §7), so the atom
        compares the body's bytes (after the `u16` length) with `k`'s bytes (a host constant's body).
-     - Go also compares inline text with a constant under `C` ordering (`<`, `<=`, `>`, `>=`,
+     - Compare inline text with a constant under `C` ordering (`<`, `<=`, `>`, `>=`,
        either operand order). Compare the validated UTF-8 bytes lexicographically. A comparison
        requiring collation keys stays with the ordinary evaluator.
-     - Go recognizes `col [NOT] LIKE pattern` when the bound text pattern, after any folded
+     - Recognize `col [NOT] LIKE pattern` when the bound text pattern, after any folded
        `ESCAPE` rewrite, consists of literal characters followed by one or more unescaped
        percent signs. Remove backslash quoting from the literal prefix once. An empty prefix
        matches every non-NULL string. Leave other patterns, dangling escapes and `ILIKE` to
@@ -534,8 +534,11 @@ expanded row vectors.
      unsupported layouts, key-backed values and pending writes.
 
      Selection, projection, whole-table reductions and grouping may share
-     the same signed integer windows through 64 bits. Keep validity separate
-     for full-width comparisons. A NULL test can use the column bitmap alone.
+     the same signed integer windows through 64 bits. A dense four-byte
+     reduction can add the unsigned words and apply their shared bias once
+     when the bounded window guarantees that every partial sum fits.
+     Keep validity separate for full-width comparisons. A NULL test can
+     use the column bitmap alone.
      Carry the selection into each consumer in source order. A numeric
      representation with a narrower exact range must decline the window
      before committing results or charges if a value is unrepresentable.
@@ -752,6 +755,13 @@ against `parse_pax_leaf`, not rebased** — a forward-rebase would conflict heav
 logic is rewritten, not replayed. A fresh branch off the PAX master (`feat/packed-leaf-pax`) carries
 this redesign; `origin/feat/packed-leaf` is retained only for reference.
 
+### Full row reconstruction
+
+The validated shape gives the exact slot count of a complete row. A reader
+can allocate that many slots once and decode in column order, stopping on
+the first error. Use the same lazy value decoding and touched-column rules
+as the individual slot reader.
+
 ### Point reads from secondary-index scans
 
 When a non-covering index supplies a table key, a read-only gather can
@@ -765,3 +775,28 @@ slot for consecutive keys. Accept only an in-range slot with an exact
 byte match after verifying the prefix and length. Otherwise use the
 ordinary ordered search for the hit or insertion position. Gaps, composite
 keys and deletes need no density invariant or extra metadata.
+
+### Packed text selections for integer reductions
+
+A text column that can spill may still contain plain inline strings throughout a
+packed window. Select directly over those UTF-8 spans and feed one bounded
+selection to the integer reductions, including `COUNT(*)` with `SUM(bigint)`.
+Use the layout and comparison rules above. A parameter is constant only for
+its current binding. Preserve empty strings, NULLs and the distinction between
+WHERE short-circuiting and three-valued logic inside a predicate.
+
+For two bounds on one column, reuse validation and the span. The
+[comparison charge](cost.md#varlen_compare--a-text--bytea-comparisons-length-scaled-byte-scan)
+uses the shorter character count for each reached non-NULL comparison.
+One count capped at the longer bound suffices. Repeated dictionary entries
+can share the comparison result and width while each occurrence still pays
+for the operations it reaches. A prefix LIKE pays its usual expression charge.
+
+Keep selection and reduction state private to a bounded batch until its
+inputs and arithmetic are supported. If an input needs chain resolution,
+decompression or ordinary error handling, leave that work to the normal
+reader before committing the batch. Preserve exact decimal accumulation,
+including the charges for intermediate totals. Attribute comparison work to
+the filter and reduction work to the aggregate. Cost ceilings and plan capture
+use the same fast path, with the usual deterministic batch checks. No file
+format, planning or cost schedule change is needed.

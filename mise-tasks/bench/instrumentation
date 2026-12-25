@@ -17,6 +17,9 @@ cases = {
   "full_scan_agg_filter" => [1, 80],
   "group_by_agg" => [1, 16],
   "hash_join_equijoin" => [18, 1800],
+  "join_inl_topn" => [22, 5000],
+  "lateral_top_n_per_group" => [30, 2000],
+  "full_scan_text_range_sum" => [3, 180],
   "order_by_limit" => [2, 180],
   "derived_pushdown_pk" => [500, 41_000]
 }
@@ -38,15 +41,32 @@ BenchRun.lock do
   # ANALYZE returns the plan instead of the original result. Keep setup,
   # parameter generation, warmups and timing targets identical.
   analyzed = probes.map do |b|
-    b.except("expect_rows_per_iter").merge("sql" => "EXPLAIN ANALYZE #{b.fetch('sql')}")
+    b.except("expect_rows_per_iter").merge("sql" => "EXPLAIN (ANALYZE, VERBOSE) #{b.fetch('sql')}")
   end
-  {"query" => probes, "analyze" => analyzed}.each do |kind, entries|
+  profiles = probes.map { |b| BenchCost.probe(b) }
+  {"query" => probes, "analyze" => analyzed, "profiles" => profiles}.each do |kind, entries|
     path = "#{dir}/#{kind}"
     FileUtils.mkdir_p(path)
     FileUtils.cp("bench/corpus/datasets.toml", path)
     BenchRun.write("#{path}/benchmarks.toml", TomlRB.dump({"schema_version" => 1, "bench" => entries}))
   end
   BenchRun.write("#{dir}/limits.json", JSON.pretty_generate(limits))
+  # Native plans aren't part of a query result's checksum. Compare the same
+  # verification prefix separately, before spending time on the timed passes.
+  programs = profiles.to_h { |b| [b.fetch("name"), b] }
+  expected = {}
+  BenchCost::DRIVERS.each do |driver|
+    path = "#{dir}/profiles/#{driver.key}.jsonl"
+    env = limits.merge("JED_BENCH_INSTRUMENTATION" => "plan")
+    cmd = [*driver.command, "#{dir}/profiles", "bench/data", File::NULL]
+    abort "native profile failed for #{driver.lang}" unless system(env, *cmd, out: path)
+    actual = BenchCost.profile(path, programs)
+    cases.each_key do |name|
+      nodes = actual.fetch(name)
+      expected[name] ||= nodes
+      abort "native profile mismatch for #{name} in #{path}" unless expected[name] == nodes
+    end
+  end
   modes.length.times do |pass|
     BenchCost::DRIVERS.each do |driver|
       modes.rotate(pass).each do |mode|

@@ -96,7 +96,7 @@ func main() {
 	stats := byName.Stats()
 	if stats.Complete {
 		for _, op := range stats.Plan {
-			fmt.Println(op.Node, op.EstimatedCost, op.ActualCost)
+			fmt.Println(op.Node, op.EstimatedRows, op.ActualRows, op.EstimatedCost, op.ActualCost)
 		}
 	}
 

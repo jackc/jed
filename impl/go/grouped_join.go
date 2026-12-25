@@ -247,7 +247,7 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 
 	var scanWork [3]int64
 	start := m.Accrued
-	var joinWork [2]int64
+	var joinWork, joinRows [2]int64
 	var cols [2]int
 	for i, s := range steps {
 		cols[i] = s.hash.keys[0].left - r.offset
@@ -319,6 +319,7 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 					m.Charge(entry.cost)
 					joinWork[i] = saturatingCostAdd(joinWork[i], entry.cost)
 					copy(row[p.rels[s.inner].offset:], entry.right)
+					joinRows[i] += weight
 					continue
 				}
 			}
@@ -351,6 +352,7 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 				m.Charge(saturatingCostMul(m.Accrued-before, weight-1))
 				return nil
 			}
+			joinRows[i] += weight
 		}
 		key := make(storedRow, len(gs.keyCols))
 		for i, c := range gs.keyCols {
@@ -502,10 +504,12 @@ func (db *engine) groupedJoin(p *selectPlan, steps []groupProbe, env *evalEnv, m
 			ri := physicalRelOrdinal(p, i)
 			db.explainActual.record(selectActualRelNode(p.rels[ri]), scanWork[ri])
 		}
+		db.explainActual.scan(driver, size, size)
 		start = saturatingCostAdd(start, scanWork[driver])
 		for i, s := range steps {
 			start = saturatingCostAdd(start, scanWork[s.inner])
 			start = saturatingCostAdd(start, joinWork[i])
+			db.explainActual.join(true, joinRows[i])
 			db.explainActual.recordMeter("Hash Join", start)
 		}
 	}

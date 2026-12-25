@@ -371,8 +371,15 @@ export class HostSetStream {
   private skipped = 0n;
   private genWork: bigint;
   private filterWork = 0n;
+  private examined = 0;
+  private kept = 0;
   private closed = false;
-  private readonly onClose: (genWork: bigint, filterWork: bigint) => void;
+  private readonly onClose: (
+    genWork: bigint,
+    filterWork: bigint,
+    examined: number,
+    kept: number,
+  ) => void;
 
   constructor(
     run: HostSetRun,
@@ -381,7 +388,7 @@ export class HostSetStream {
     m: Meter,
     offset: bigint,
     genWork: bigint,
-    onClose: (genWork: bigint, filterWork: bigint) => void,
+    onClose: (genWork: bigint, filterWork: bigint, examined: number, kept: number) => void,
   ) {
     this.run = run;
     this.filter = filter;
@@ -402,6 +409,7 @@ export class HostSetStream {
         this.genWork += this.m.accrued - before;
       }
       if (row === null) return null;
+      this.examined++;
       if (this.filter !== null) {
         before = this.m.accrued;
         let keep: boolean;
@@ -415,6 +423,7 @@ export class HostSetStream {
         }
         if (!keep) continue;
       }
+      this.kept++;
       if (this.skipped < this.offset) {
         this.skipped++;
         continue;
@@ -427,6 +436,6 @@ export class HostSetStream {
     this.run.close();
     if (this.closed) return;
     this.closed = true;
-    this.onClose(this.genWork, this.filterWork);
+    this.onClose(this.genWork, this.filterWork, this.examined, this.kept);
   }
 }

@@ -372,7 +372,8 @@ impl Engine for JedEngine {
                 || stats.actual_rows != n as i64
                 || stats.actual_cost != rows.cost()
                 || (instrumentation() == "plan"
-                    && stats.plan.first().map(|op| op.actual_cost) != Some(stats.actual_cost))
+                    && stats.plan.first().map(|p| (p.actual_cost, p.actual_rows))
+                        != Some((stats.actual_cost, stats.actual_rows)))
             {
                 return Err(format!("invalid execution stats: {stats:?}").into());
             }
@@ -409,7 +410,7 @@ impl Engine for JedEngine {
             .query_prepared(&self.stmts[slot], &bind_args(args))
             .map_err(|e| e.to_string())?;
         let mut nodes = Vec::new();
-        let dml = sql.starts_with("EXPLAIN ANALYZE ");
+        let dml = sql.starts_with("EXPLAIN (ANALYZE, VERBOSE) ");
         for row in rows.by_ref() {
             let row = row.map_err(|e| e.to_string())?;
             if !dml {
@@ -423,6 +424,12 @@ impl Engine for JedEngine {
                     Value::Int(n),
                     Value::Int(est),
                     Value::Int(actual),
+                    Value::Int(output),
+                    Value::Int(input),
+                    Value::Int(removed),
+                    Value::Int(loops),
+                    Value::Int(build),
+                    Value::Int(probe),
                 ] => {
                     if *depth > 0 {
                         nodes.push(CostNode(
@@ -432,6 +439,7 @@ impl Engine for JedEngine {
                             *actual,
                             node.clone(),
                             detail.clone(),
+                            [*output, *input, *removed, *loops, *build, *probe],
                         ));
                     }
                 }
@@ -450,9 +458,13 @@ impl Engine for JedEngine {
                 stats.actual_cost,
                 "Alter".into(),
                 String::new(),
+                [-1; 6],
             )]);
         }
-        if !stats.complete || stats.plan.first().map(|p| p.actual_cost) != Some(stats.actual_cost) {
+        if !stats.complete
+            || stats.plan.first().map(|p| (p.actual_cost, p.actual_rows))
+                != Some((stats.actual_cost, stats.actual_rows))
+        {
             return Err(format!("missing or inconsistent native profile for {sql}").into());
         }
         Ok(stats
@@ -466,6 +478,14 @@ impl Engine for JedEngine {
                     p.actual_cost,
                     p.node.clone(),
                     p.detail.clone(),
+                    [
+                        p.actual_rows,
+                        p.input_rows,
+                        p.rows_removed,
+                        p.loops,
+                        p.hash_build_rows,
+                        p.hash_probe_rows,
+                    ],
                 )
             })
             .collect())

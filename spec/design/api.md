@@ -876,14 +876,19 @@ Capture uses the selected plan and bound inputs. For a SELECT it precedes
 subquery folding. Deferred WITH and set operations supply their plans on the first
 pull, after binding. An expanded CTE can have only metadata at the definition.
 Its definition has zero estimated rows and work in native capture. Its physical
-producer appears at the reference. A prepared statement may reuse the snapshot
-under the ordinary estimator input checks when the estimate did not consult a
-parameter value and all bindings are non-NULL.
+producer appears at the reference. A prepared statement may reuse the estimate
+snapshot under the [same input and binding checks](estimator.md#61-parameter-sensitive-plans)
+that justify its estimates. Capture can require a stricter binding match than
+the selected plan. Extra reads for display must not narrow physical plan reuse.
 It must preserve prepared reuse, specialization, vectorization, early exit, cancellation,
 errors and all resource limits. At clean EOF each node supplies its inclusive
 actual cost using the [ANALYZE attribution rules](explain.md#3-analyze-and-actual-attribution).
-The root equals the cursor meter total. Before EOF or on failure, node actuals
-are zero and must be ignored. The cursor total remains available throughout.
+The root equals the cursor meter total. Each node also reports
+[actual cardinalities](explain.md#31-actual-cardinalities) as signed 64-bit
+counts. These include output and input rows, rows removed, loops and hash
+build and probe rows. An unavailable count is −1. Before EOF or on failure,
+node costs are zero and all node counts are −1. The cursor totals remain
+available throughout.
 Never modify a previously returned snapshot or a cached plan to publish actuals.
 The plan and returned snapshots are host metadata, independent of result buffering.
 

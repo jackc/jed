@@ -587,7 +587,9 @@ impl Engine {
         r.cost += subquery_cost + total_cost;
         self.guard_with_cost(r.cost)?;
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-            profile.record_parent("WITH".to_string(), r.cost);
+            profile
+                .record_parent("WITH".to_string(), r.cost)
+                .scan(r.rows.len());
         }
         if let Some(fill) = fill
             && reusable
@@ -693,7 +695,11 @@ impl Engine {
             self.guard_with_cost(total_cost)?;
             buffers.push(buf);
             if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-                profile.record_parent(format!("CTE {}", bindings[i].name), total_cost - before);
+                let sample =
+                    profile.record_parent(format!("CTE {}", bindings[i].name), total_cost - before);
+                if modes[i] == CteMode::Materialize {
+                    sample.emitted(buffers[i].len());
+                }
             }
         }
         Ok((buffers, total_cost))
@@ -1021,7 +1027,11 @@ impl Engine {
             self.guard_with_cost(total_cost)?;
             buffers.push(CteBuffer::Rows(buf));
             if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-                profile.record_parent(format!("CTE {}", bindings[i].name), total_cost - before);
+                let sample =
+                    profile.record_parent(format!("CTE {}", bindings[i].name), total_cost - before);
+                if modes[i] == CteMode::Materialize {
+                    sample.emitted(buffers[i].len());
+                }
             }
         }
 
@@ -1321,7 +1331,9 @@ impl Engine {
         r.cost += total_cost;
         self.guard_with_cost(r.cost)?;
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-            profile.record_parent("WITH".to_string(), r.cost);
+            profile
+                .record_parent("WITH".to_string(), r.cost)
+                .scan(r.rows.len());
         }
         Ok(r)
     }
@@ -1826,7 +1838,9 @@ impl Engine {
             rows.push(out);
         }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-            profile.record_parent("Values".to_string(), meter.accrued);
+            profile
+                .record_parent("Values".to_string(), meter.accrued)
+                .emitted(rows.len());
         }
         Ok(SelectResult {
             column_names: plan.column_names.clone(),
@@ -1909,7 +1923,9 @@ impl Engine {
         if root_node != set_op_node_name(plan.op)
             && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
         {
-            profile.record_parent(set_op_node_name(plan.op).to_string(), cost);
+            profile
+                .record_parent(set_op_node_name(plan.op).to_string(), cost)
+                .emitted(rows.len());
         }
 
         if !plan.order.is_empty() {
@@ -1918,7 +1934,9 @@ impl Engine {
             if root_node != "Sort"
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_parent("Sort".to_string(), cost);
+                profile
+                    .record_parent("Sort".to_string(), cost)
+                    .emitted(rows.len());
             }
         }
 
@@ -1936,7 +1954,9 @@ impl Engine {
         rows.truncate(end);
         rows.drain(..start);
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-            profile.record_parent(root_node.to_string(), cost);
+            profile
+                .record_parent(root_node.to_string(), cost)
+                .emitted(rows.len());
         }
 
         Ok(SelectResult {

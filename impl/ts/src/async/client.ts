@@ -1,4 +1,5 @@
 // Platform-neutral async embedding API. Only the adapters import platform worker APIs.
+import { unknownRows } from "../actual_rows.ts";
 import type { ExecutionStats } from "../api.ts";
 import type { Value } from "../value.ts";
 import { hostOutput } from "../host_type.ts";
@@ -507,13 +508,33 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
         this.cost = reply.cost;
         if (reply.plan && reply.done) {
           this.finalPlan = reply.plan;
-          this.plan = reply.plan.map((node) => ({ ...node, actualCost: 0n }));
+          this.plan = reply.plan.map((node) => ({ ...node, ...unknownRows, actualCost: 0n }));
         } else if (reply.plan) this.plan = reply.plan;
         else if (reply.done && this.plan.length) {
-          const costs = reply.actualCosts;
+          const actuals = reply.actuals;
           this.finalPlan =
-            costs?.length === this.plan.length
-              ? this.plan.map((node, i) => ({ ...node, actualCost: costs[i]! }))
+            actuals?.length === this.plan.length
+              ? this.plan.map((node, i) => {
+                  const [
+                    actualCost,
+                    actualRows,
+                    inputRows,
+                    rowsRemoved,
+                    loops,
+                    hashBuildRows,
+                    hashProbeRows,
+                  ] = actuals[i]!;
+                  return {
+                    ...node,
+                    actualCost,
+                    actualRows,
+                    inputRows,
+                    rowsRemoved,
+                    loops,
+                    hashBuildRows,
+                    hashProbeRows,
+                  };
+                })
               : [];
         }
         this.done = reply.done;

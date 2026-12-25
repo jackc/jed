@@ -341,7 +341,7 @@ export class ParamStream {
 
 // --- the engine contract ---
 
-export type CostNode = [number, bigint, bigint, bigint, string, string];
+export type CostNode = [number, bigint, bigint, bigint, string, string, bigint[]];
 
 // One open handle onto one dataset's database. prepare() takes the corpus's $N SQL as
 // authored (a driver that needs ?N rewrites it itself) and stores the statement
@@ -530,9 +530,13 @@ async function runOne(
         const params = stream.next();
         for (const [slot, step] of b.steps.entries()) {
           const args = step.args.map((j) => params[j - 1]);
-          for (const [depth, n, est, cost, name, detail] of eng.costProbe(slot, step.sql, args)) {
+          for (const [depth, n, est, cost, name, detail, counts] of eng.costProbe(
+            slot,
+            step.sql,
+            args,
+          )) {
             nodes.push(
-              `[${depth},${n},${est},${cost},${JSON.stringify(name)},${JSON.stringify(detail)}]`,
+              `[${depth},${n},${est},${cost},${JSON.stringify(name)},${JSON.stringify(detail)},[${counts.join(",")}]]`,
             );
           }
         }

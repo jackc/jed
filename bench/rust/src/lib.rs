@@ -432,8 +432,16 @@ impl ParamStream {
 
 // --- the engine contract ---
 
-/// Depth, estimated rows and cost, inclusive cost, name and detail.
-pub struct CostNode(pub i64, pub i64, pub i64, pub i64, pub String, pub String);
+/// Depth, estimated rows and cost, inclusive cost, name, detail and row counters.
+pub struct CostNode(
+    pub i64,
+    pub i64,
+    pub i64,
+    pub i64,
+    pub String,
+    pub String,
+    pub [i64; 6],
+);
 
 // Plan details can contain SQL identifiers, quotes and control characters.
 fn json_string(s: &str) -> String {
@@ -696,11 +704,11 @@ fn run_one(
             let params = stream.next_args();
             for (slot, step) in b.steps.iter().enumerate() {
                 let args: Vec<_> = step.args.iter().map(|&j| params[j].clone()).collect();
-                for CostNode(depth, n, est, cost, name, detail) in
+                for CostNode(depth, n, est, cost, name, detail, counts) in
                     eng.cost_probe(slot, &step.sql, &args)?
                 {
                     nodes.push(format!(
-                        "[{depth},{n},{est},{cost},{},{}]",
+                        "[{depth},{n},{est},{cost},{},{},{counts:?}]",
                         json_string(&name),
                         json_string(&detail)
                     ));

@@ -663,9 +663,17 @@ export class RuntimeServer {
           reply.plan = plan;
         cursor.sentPlan = !!reply.plan;
       } else if (done && cursor.sentPlan) {
-        const actualCosts = cursor.rows.stats.plan.map((node) => node.actualCost);
-        if (messageBytes({ actualCosts }, batch.remainingBytes) <= batch.remainingBytes)
-          reply.actualCosts = actualCosts;
+        const actuals: FetchReply["actuals"] = cursor.rows.stats.plan.map((node) => [
+          node.actualCost,
+          node.actualRows,
+          node.inputRows,
+          node.rowsRemoved,
+          node.loops,
+          node.hashBuildRows,
+          node.hashProbeRows,
+        ]);
+        if (messageBytes({ actuals }, batch.remainingBytes) <= batch.remainingBytes)
+          reply.actuals = actuals;
       }
       if (done) this.closeCursor(id);
       return reply;

@@ -113,6 +113,9 @@ impl Engine {
                 Some(b) => b,
                 None => {
                     meter.checkpoint()?;
+                    if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+                        profile.observe_scan(ri, 0, 0);
+                    }
                     return Ok(out);
                 }
             },
@@ -157,8 +160,11 @@ impl Engine {
             out.push(row)?;
             Ok(())
         };
-        let (_, _, scanned) = store.fold_scan_masked(&bound, &mut visit);
+        let (visited, _, scanned) = store.fold_scan_masked(&bound, &mut visit);
         scanned?;
+        if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+            profile.observe_scan(ri, visited, out.len());
+        }
         if !first {
             meter.checkpoint()?;
         }
@@ -305,7 +311,7 @@ impl Engine {
             for ri in order {
                 let node = select_actual_rel_node(&plan.rels[ri]);
                 if root != node {
-                    profile.record(node, rel_work[ri]);
+                    profile.record_scan(node, rel_work[ri], ri, plan);
                 }
             }
             if plan.rels.len() > 1 {
@@ -321,7 +327,9 @@ impl Engine {
                     "Nested Loop"
                 };
                 if root != node {
-                    profile.record_meter(node.to_string(), meter.accrued);
+                    profile
+                        .record_meter(node.to_string(), meter.accrued)
+                        .emitted(rows.len());
                 }
             }
         }
@@ -346,7 +354,9 @@ impl Engine {
             && root != "Filter"
             && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
         {
-            profile.record_meter("Filter".to_string(), meter.accrued);
+            profile
+                .record_meter("Filter".to_string(), meter.accrued)
+                .emitted(rows.len());
         }
         if plan.has_window && !plan.is_agg {
             rows = self.blocking_window(plan, rows, env, meter)?;
@@ -383,19 +393,27 @@ impl Engine {
             if root != "Aggregate"
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_meter("Aggregate".to_string(), meter.accrued);
+                profile
+                    .record_meter("Aggregate".to_string(), meter.accrued)
+                    .emitted(rows.len());
             }
             if plan.has_window {
                 rows = self.blocking_window(plan, rows, env, meter)?;
             }
         }
         let distinct_order = plan.distinct_order();
+        let mut prior_sort = None;
         if !plan.order.is_empty() && distinct_order.is_none() {
+            let before = meter.accrued;
             rows = self.blocking_order(plan, rows, env, meter)?;
-            if root != "Sort"
+            if plan.distinct {
+                prior_sort = Some(meter.accrued - before);
+            } else if root != "Sort"
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_meter("Sort".to_string(), meter.accrued);
+                profile
+                    .record_meter("Sort".to_string(), meter.accrued)
+                    .sorted(plan, rows.len());
             }
         }
         if plan.distinct_on > 0 {
@@ -436,7 +454,9 @@ impl Engine {
             if root != "Distinct"
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_meter("Distinct".to_string(), meter.accrued);
+                profile
+                    .record_meter("Distinct".to_string(), meter.accrued)
+                    .emitted(rows.len());
             }
         }
         let mode = if plan.distinct {
@@ -457,11 +477,7 @@ impl Engine {
                 }
             }
             rows = distinct;
-            if root != "Distinct"
-                && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
-            {
-                profile.record_meter("Distinct".to_string(), meter.accrued);
-            }
+            self.record_distinct(plan, meter, rows.len(), prior_sort);
             EmitMode::Identity
         } else {
             EmitMode::Project
@@ -484,7 +500,7 @@ impl Engine {
                 meter.poll()?;
                 rows.push(row)?;
             }
-            self.record_actual_parent(plan, "Sort", meter.accrued);
+            self.record_actual_parent(plan, "Sort", meter.accrued, rows.len());
         }
         let len = rows.len();
         let start = plan.offset.unwrap_or(0).min(len as i64) as usize;
@@ -574,6 +590,7 @@ impl Engine {
         let mut filter_work = 0i64;
         let mut output_work = 0i64;
         let mut passed = 0i64;
+        let (mut probes, mut joined) = (0usize, 0usize);
         // After a pushdown only the residual WHERE remains over the joined rows (planner.md §3.2).
         let post_join_filter = plan.post_join_filter();
         // Each join evaluates only its residual ON after an ON pushdown (planner.md §3.3).
@@ -594,6 +611,7 @@ impl Engine {
                 } else {
                     break;
                 };
+                probes += 1;
                 let mut candidates = if plan.phys.rel_inl_bounds[inner].is_some() {
                     let before = meter.accrued;
                     let generated = self.materialize_rel(
@@ -624,6 +642,7 @@ impl Engine {
                     if !keep {
                         continue;
                     }
+                    joined += 1;
                     if let Some(filter) = &post_join_filter {
                         let before = meter.accrued;
                         keep = filter.eval_filter(&combined, env, meter)?;
@@ -654,10 +673,13 @@ impl Engine {
         }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let root = select_actual_root_node(plan);
+            if driver.is_some() {
+                profile.observe_scan(order[0], probes, probes);
+            }
             for ri in order {
                 let node = select_actual_rel_node(&plan.rels[ri]);
                 if nway || root != node {
-                    profile.record(node, rel_work[ri]);
+                    profile.record_scan(node, rel_work[ri], ri, plan);
                 }
             }
             let join = if hash.is_some() {
@@ -667,10 +689,14 @@ impl Engine {
             };
             let through_join = meter.accrued - start_cost - filter_work - output_work;
             if nway || root != join {
-                profile.record_parent(join.to_string(), through_join);
+                profile
+                    .record_parent(join.to_string(), through_join)
+                    .streaming_join(joined, hash.is_some(), table.is_some(), probes);
             }
             if post_join_filter.is_some() && (nway || root != "Filter") {
-                profile.record_parent("Filter".to_string(), through_join + filter_work);
+                profile
+                    .record_parent("Filter".to_string(), through_join + filter_work)
+                    .rows(joined, passed as usize);
             }
         }
         let remaining = output.len();
@@ -716,7 +742,7 @@ impl Engine {
         for row in materialized {
             out.push(row)?;
         }
-        self.record_actual_parent(plan, "Window", meter.accrued);
+        self.record_actual_parent(plan, "Window", meter.accrued, out.len());
         Ok(out)
     }
 
@@ -848,24 +874,24 @@ impl Engine {
             }
             rows = next;
             inputs[inner] = self.blocking_spool();
-            if physical
-                && plan.rels.len() >= 3
-                && position + 1 < plan.phys.join_steps.len()
+            if position + 2 < order.len()
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
             {
-                profile.record_meter(
-                    if hash.is_some() {
-                        "Hash Join"
-                    } else {
-                        "Nested Loop"
-                    }
-                    .to_string(),
-                    meter.accrued
-                        - order[position + 2..]
-                            .iter()
-                            .map(|&i| rel_work[i])
-                            .sum::<i64>(),
-                );
+                profile
+                    .record_meter(
+                        if hash.is_some() {
+                            "Hash Join"
+                        } else {
+                            "Nested Loop"
+                        }
+                        .to_string(),
+                        meter.accrued
+                            - order[position + 2..]
+                                .iter()
+                                .map(|&i| rel_work[i])
+                                .sum::<i64>(),
+                    )
+                    .emitted(rows.len());
             }
         }
         Ok(rows)

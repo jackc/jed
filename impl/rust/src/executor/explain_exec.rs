@@ -190,7 +190,7 @@ impl Engine {
     /// plan is its query's (create-table-as.md §7).
     pub(crate) fn execute_explain_analyze(
         &mut self,
-        _verbose: bool,
+        verbose: bool,
         costs: bool,
         lane: bool,
         inner: Statement,
@@ -210,8 +210,7 @@ impl Engine {
             });
         self.session.capture_plan = previous;
         let read = read?;
-        let native =
-            read.is_some() && matches!(inner_for_output, Statement::Select(_)) && !_verbose;
+        let native = read.is_some() && matches!(inner_for_output, Statement::Select(_)) && !verbose;
         let mut estimates = if native {
             Vec::new()
         } else {
@@ -222,7 +221,10 @@ impl Engine {
         };
         let mut body = ExplainRender::with_estimates(estimates.clone());
         if !native {
-            body.verbose = _verbose;
+            body.verbose = verbose;
+            if read.is_none() {
+                body.plan = Some(Vec::new());
+            }
             self.render_explain(&mut body, &inner, 0)?;
         }
         let (inner_cost, actual_rows) = if let Some(mut rows) = read {
@@ -250,6 +252,19 @@ impl Engine {
             } else {
                 for (row, node) in body.rows.iter_mut().zip(stats.plan) {
                     row[5] = Value::Int(node.actual_cost);
+                    if verbose {
+                        row.extend(
+                            [
+                                node.actual_rows,
+                                node.input_rows,
+                                node.rows_removed,
+                                node.loops,
+                                node.hash_build_rows,
+                                node.hash_probe_rows,
+                            ]
+                            .map(Value::Int),
+                        );
+                    }
                 }
             }
             // The read's buffers and folds cannot outlive it (memory.md §5.3).
@@ -274,21 +289,34 @@ impl Engine {
                 acct.release(acct.measure_rows(rows));
             }
             let inner_cost = inner_out.cost();
-            body.actual = explain_actual_costs(&estimates, inner_cost);
-            profile.apply(
-                body.rows
-                    .iter()
-                    .zip(&body.frame_depths)
-                    .zip(&mut body.actual)
-                    .map(|((row, &frame), cost)| {
-                        let (Value::Int(depth), Value::Text(node)) = (&row[0], &row[1]) else {
-                            unreachable!()
-                        };
-                        (*depth, node, frame, cost)
-                    }),
-            );
-            for (i, row) in body.rows.iter_mut().enumerate() {
-                row[5] = Value::Int(body.actual.get(i).copied().unwrap_or(0));
+            let mut nodes = body.plan.take().unwrap();
+            profile.apply(&mut nodes, inner_cost, false);
+            if verbose {
+                crate::PlanNode::finish_rows(&mut nodes, actual_rows);
+            }
+            for op in nodes {
+                let mut row = vec![
+                    Value::Int(op.depth),
+                    Value::Text(op.node),
+                    Value::Text(op.detail),
+                    Value::Int(op.estimated_rows),
+                    Value::Int(op.estimated_cost),
+                    Value::Int(op.actual_cost),
+                ];
+                if verbose {
+                    row.extend(
+                        [
+                            op.actual_rows,
+                            op.input_rows,
+                            op.rows_removed,
+                            op.loops,
+                            op.hash_build_rows,
+                            op.hash_probe_rows,
+                        ]
+                        .map(Value::Int),
+                    );
+                }
+                body.rows.push(row);
             }
             (inner_cost, actual_rows)
         };
@@ -300,25 +328,23 @@ impl Engine {
             "Analyze",
             format!("cost={inner_cost} rows={actual_rows}"),
         );
-        for row in body.rows {
-            let mut it = row.into_iter();
-            let depth = match it.next() {
-                Some(Value::Int(n)) => n,
-                _ => unreachable!("a plan row's depth cell is an Int"),
+        if verbose {
+            r.rows[0].extend([actual_rows, actual_rows, -1, 1, -1, -1].map(Value::Int));
+        }
+        for (i, mut row) in body.rows.into_iter().enumerate() {
+            let Value::Int(depth) = &mut row[0] else {
+                unreachable!()
             };
-            let node = it.next().expect("a plan row has a node cell");
-            let detail = it.next().expect("a plan row has a detail cell");
-            let est_rows = it.next().expect("a plan row has an est_rows cell");
-            let est_cost = it.next().expect("a plan row has an est_cost cell");
-            let actual_cost = it.next().expect("a plan row has an actual_cost cell");
-            r.rows.push(vec![
-                Value::Int(depth + 1),
-                node,
-                detail,
-                est_rows,
-                est_cost,
-                actual_cost,
-            ]);
+            *depth += 1;
+            if verbose && row.len() == 6 {
+                let counts = if i == 0 {
+                    [actual_rows, -1, -1, 1, -1, -1]
+                } else {
+                    [-1; 6]
+                };
+                row.extend(counts.map(Value::Int));
+            }
+            r.rows.push(row);
         }
         self.explain_outcome(r.rows, true, costs, lane, &inner_for_output)
     }
@@ -348,6 +374,19 @@ impl Engine {
         if analyze {
             column_names.push("actual_cost".to_string());
             column_types.push("i64".to_string());
+            if rows.first().is_some_and(|row| row.len() > 6) {
+                for field in [
+                    "actual_rows",
+                    "input_rows",
+                    "rows_removed",
+                    "loops",
+                    "hash_build_rows",
+                    "hash_probe_rows",
+                ] {
+                    column_names.push(field.to_string());
+                    column_types.push("i64".to_string());
+                }
+            }
         }
         if with_lane {
             column_names.push("lane".to_string());
@@ -362,7 +401,7 @@ impl Engine {
                     out.extend_from_slice(&row[3..5]);
                 }
                 if analyze {
-                    out.push(row[5].clone());
+                    out.extend_from_slice(&row[5..]);
                 }
                 if let Some(lane) = &lane {
                     out.push(Value::Text(lane.clone()));
@@ -947,7 +986,7 @@ impl Engine {
         sp: &SelectPlan,
         depth: i64,
     ) -> Result<()> {
-        let start = r.rows.len();
+        let start = r.plan.as_ref().map_or(r.rows.len(), Vec::len);
         let mut d = depth;
         if sp.limit.is_some() || sp.offset.is_some() {
             r.emit(d, "Limit", limit_detail(sp.limit, sp.offset));
@@ -1006,7 +1045,7 @@ impl Engine {
             d += 1;
         }
         self.render_from(r, sp, d, &order_note)?;
-        if r.verbose && r.rows.len() > start {
+        if r.verbose && r.plan.as_ref().map_or(r.rows.len(), Vec::len) > start {
             let output = format!(
                 "output=[{}]",
                 sp.projections
@@ -1015,6 +1054,16 @@ impl Engine {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+            if let Some(nodes) = &mut r.plan {
+                let detail = &mut nodes[start].detail;
+                if detail == "-" {
+                    *detail = output;
+                } else {
+                    detail.push_str("; ");
+                    detail.push_str(&output);
+                }
+                return Ok(());
+            }
             let detail = match &r.rows[start][2] {
                 Value::Text(s) if s != "-" => format!("{s}; {output}"),
                 _ => output,

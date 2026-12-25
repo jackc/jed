@@ -545,6 +545,8 @@ impl Engine {
             skipped: 0,
             gen_work: meter.accrued - start,
             filter_work: 0,
+            scanned: 0,
+            kept: 0,
             closed: false,
         };
         let remaining = match plan.limit {
@@ -761,6 +763,8 @@ pub(crate) struct HostSetStream {
     /// when the stream closes.
     gen_work: i64,
     filter_work: i64,
+    scanned: usize,
+    kept: usize,
     closed: bool,
 }
 
@@ -780,6 +784,7 @@ impl HostSetStream {
             let Some(row) = row? else {
                 return Ok(None);
             };
+            self.scanned += 1;
             if let Some(filter) = plan.filter.get() {
                 let before = m.accrued;
                 let keep = filter.eval_filter(&row, env, m);
@@ -793,6 +798,7 @@ impl HostSetStream {
                     Ok(true) => {}
                 }
             }
+            self.kept += 1;
             if self.skipped < self.offset {
                 self.skipped += 1;
                 continue;
@@ -815,10 +821,12 @@ impl HostSetStream {
         let root = super::explain_exec::select_actual_root_node(plan);
         let node = super::explain_exec::select_actual_rel_node(&plan.rels[0]);
         if root != node {
-            profile.record(node, self.gen_work);
+            profile.record(node, self.gen_work).scan(self.scanned);
         }
         if plan.filter.get().is_some() && root != "Filter" {
-            profile.record_parent("Filter".to_string(), self.gen_work + self.filter_work);
+            profile
+                .record_parent("Filter".to_string(), self.gen_work + self.filter_work)
+                .rows(self.scanned, self.kept);
         }
     }
 }

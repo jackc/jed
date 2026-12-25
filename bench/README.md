@@ -88,12 +88,15 @@ skip unfinished runs.
 
 After `mise run bench:setup`, run `mise run bench:instrumentation` to compare an
 ordinary drain, reading the cursor stats once, capturing the selected read
-plan with actual costs, and executing SQL `EXPLAIN ANALYZE`. The SQL mode
+plan with actual costs and row counts, and executing SQL
+`EXPLAIN (ANALYZE, VERBOSE)`. The SQL mode
 returns plan rows and has a separate cross-core checksum. The task keeps
 statement and lifetime limits on, rotates mode order over four passes and
 reports median ns/op. The default target is 100 ms per case per pass, subject
-to iteration caps. Set `--time-ms` to change the target. The raw results and
-limits are saved under `bench/results/instrumentation-*`.
+to iteration caps. Set `--time-ms` to change the target. A separate untimed
+pass checks native operator profiles across all three cores for the same
+verification bindings. The raw results, limits and profiles are saved under
+`bench/results/instrumentation-*`.
 
 ## Cost calibration
 
@@ -115,8 +118,13 @@ uses a 250 million unit statement budget, one billion lifetime units and
 Profiling runs use separate processes and the same parameter stream. Reads
 skip the warmup bindings and drain up to eight bindings of the original prepared
 query with native plan capture. Each `profiles/*.jsonl` line holds the benchmark
-name and a list of `[depth, est_rows, est_cost, actual_cost, node, detail]`
-records. Depth zero identifies each statement total. DML uses EXPLAIN ANALYZE
+name and a list of `[depth, est_rows, est_cost, actual_cost, node, detail, counts]`
+records. In profile version 3, `counts` holds output rows, input rows, rows removed,
+loops, hash build rows and hash probe rows. The report checks all six across cores
+and exports [these counts](../spec/design/explain.md#31-actual-cardinalities)
+as individual columns in `operators.csv`. Unavailable values (−1) appear as blank
+cells. Measured zeros are preserved. Depth zero identifies each statement total.
+DML uses EXPLAIN (ANALYZE, VERBOSE)
 with its wrapper removed. ALTER supplies only the cursor cost, with -1 for
 both estimate fields. Treat plan details as sensitive. Nested costs are
 inclusive. `operators.csv` also identifies the source, binding, statement and

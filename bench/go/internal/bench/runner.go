@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-// CostNode holds depth, estimated rows and cost, inclusive cost, name and detail.
-type CostNode [6]any
+// CostNode holds depth, estimated rows and cost, inclusive cost, name, detail and row counters.
+type CostNode [7]any
 
 // Engine is one open handle onto one dataset's database. Adapters in the cmd/bench-*
 // binaries implement it per driver; everything else (param streams, timing, checksums,

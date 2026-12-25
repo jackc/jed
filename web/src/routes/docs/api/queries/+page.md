@@ -123,15 +123,20 @@ delivered, the execution cost so far and whether iteration reached the end
 successfully. A cursor closed early or stopped by an error stays incomplete.
 In the TypeScript worker the cost can include rows fetched ahead of the application.
 
-For estimates and actual costs by operator, enable `CapturePlan` in Go, `capture_plan` in Rust, or
+For estimates, actual costs and row counts by operator, enable `CapturePlan` in Go, `capture_plan` in Rust, or
 `capturePlan` in TypeScript on the session. The first entry in the plan gives
 the estimated rows and cost for the query. Each following entry describes an
 operator, with depth showing how the operators nest. After successful exhaustion,
 each entry reports its inclusive cost in `ActualCost` (Go), `actual_cost` (Rust)
 or `actualCost` (TypeScript). The root equals the final cursor cost. Each parent
 already includes the work below it, so adding the entries would double count.
-Before completion, use the cursor total and ignore the zeroes on the nodes.
-[EXPLAIN ANALYZE](../../sql/explain/) uses the same operator measurements.
+Compare `EstimatedRows` with `ActualRows` in Go, `estimated_rows` with
+`actual_rows` in Rust, or `estimatedRows` with `actualRows` in TypeScript.
+Node counts are signed 64-bit integers (`bigint` in TypeScript). A zero means the
+operator produced no rows. A count of −1 means the measurement is unavailable.
+Before completion use only the cursor totals. Node costs are then zero and
+node counts are −1. [EXPLAIN (ANALYZE, VERBOSE)](../../sql/explain/) shows
+the same input and output rows, rejections, loops and hash join counts.
 
 Plan capture defaults to off. Repeated prepared reads can reuse a captured plan.
 Queries that need fresh estimates pay for that work at each execution.

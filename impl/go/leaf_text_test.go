@@ -142,6 +142,9 @@ func TestLeafTextCeilings(t *testing.T) {
 	sql := "SELECT count(*), sum(v), min(v), max(k) FROM r WHERE s = '東京' AND (v > 10 OR v IS NULL)"
 	laneSweepMaxCost(t, s, sql, 653)
 	laneSweepLifetime(t, s, sql, 1231)
+	bounds := "SELECT count(*), sum(v) FROM r WHERE 'café' <= s AND s < '東京'"
+	laneSweepMaxCost(t, s, bounds, 857)
+	laneSweepLifetime(t, s, bounds, 1327)
 	laneSweepMaxCost(t, s, "SELECT sum(v), min(k), max(v) FROM r WHERE s >= 'café' AND (s NOT LIKE '東%' OR v < 0)", 967)
 	laneSweepLifetime(t, s, "SELECT count(*), sum(v) FROM r WHERE s LIKE 'caf%' OR '東京' <= s", 1231)
 	grouped := "SELECT k, count(v), sum(v), min(v), max(v) FROM r WHERE NOT (s <> 'café' AND v >= 0) OR s IS NULL GROUP BY k ORDER BY k"
