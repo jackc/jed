@@ -1,0 +1,37 @@
+# A rekey rebuilds the database in a scratch domain that reclaims its own dead pages. TypeScript's
+# rebuilt free list started at page 2, not at the target layout's first body page, so in an encrypted
+# scratch domain it handed out pages 2 and 3, the key block's. A GiST node written there was then
+# refused as an invalid page reference and the rekey failed XX001, with the file untouched. The first
+# table's GiST index is written after the scratch domain first reclaims. The last two rekeys convert to
+# plaintext and back, so a plaintext source is rebuilt into an encrypted layout too. Reduced from
+# encryption-replay seed 104.
+# format: simulation
+# profile: encryption-replay
+# seed: 104
+# page_size: 1024
+# cache_bytes: 8192
+# encrypted: 1
+# clock: 1700000000000000
+open w1 write
+on w1 CREATE TABLE a (id i32 PRIMARY KEY, r i32range, v text)
+on w1 CREATE INDEX a_r ON a USING gist (r)
+on w1 CREATE TABLE b (id i32 PRIMARY KEY, r i32range, v text)
+on w1 INSERT INTO a SELECT g, i32range(g, g + 4), md5(g::text || '.1') || md5(g::text || '.2') || md5(g::text || '.3') || md5(g::text || '.4') || md5(g::text || '.5') || md5(g::text || '.6') || md5(g::text || '.7') || md5(g::text || '.8') || md5(g::text || '.9') || md5(g::text || '.10') || md5(g::text || '.11') || md5(g::text || '.12') FROM generate_series(1, 200) g
+on w1 INSERT INTO b SELECT g, i32range(g, g + 4), md5(g::text || '.1') || md5(g::text || '.2') || md5(g::text || '.3') || md5(g::text || '.4') || md5(g::text || '.5') || md5(g::text || '.6') || md5(g::text || '.7') || md5(g::text || '.8') || md5(g::text || '.9') || md5(g::text || '.10') || md5(g::text || '.11') || md5(g::text || '.12') FROM generate_series(1, 600) g
+commit w1
+rekey 1
+check
+open r1 read
+on r1 SELECT id FROM a WHERE r && i32range(42, 43) ORDER BY id
+on r1 SELECT id, v FROM b WHERE id < 4 ORDER BY id
+close r1
+crash power survive=0 tear=0
+check
+rekey plain
+rekey 2
+check
+reopen
+open r2 read
+on r2 SELECT id FROM a WHERE r && i32range(42, 43) ORDER BY id
+close r2
+check

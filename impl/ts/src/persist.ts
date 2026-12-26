@@ -14,6 +14,7 @@ import {
   manifestEntriesOf,
   metaChecksum,
 } from "./commit_manifest.ts";
+import { capFirstBody } from "./cap.ts";
 import { unselectedKeyPage } from "./crypto.ts";
 import { engineError } from "./errors.ts";
 import { runSync, type Steps } from "./execution.ts";
@@ -61,7 +62,6 @@ import {
   reachablePages,
   readFloorFreeSteps,
   reclaimDue,
-  ROOT_PAGE,
   unassignPages,
   verifyLiveCountSteps,
 } from "./format.ts";
@@ -235,7 +235,8 @@ function forceCompact(db: Engine, prev: Snapshot): boolean {
   if (budget.lastCatRoot === 0 || db.paging === null) return false; // no commit yet: nothing orphaned
   const reached = reachablePages(prev, db.paging, budget.lastCatRoot);
   const free: number[] = [];
-  for (let p = ROOT_PAGE; p < db.pageCount; p++) if (!reached.has(p)) free.push(p);
+  for (let p = capFirstBody(db.paging.cap()); p < db.pageCount; p++)
+    if (!reached.has(p)) free.push(p);
   if (free.length <= db.freePages.length) return false;
   db.freePages = free;
   db.liveAtCompaction = reached.size;
@@ -888,7 +889,7 @@ export function maybeCompact(
   if (!reclaimDue(db.pageCount, db.freePages.length, db.liveAtCompaction)) return;
   const reached = reachablePages(snap, db.paging, catRoot, catTag);
   const free: number[] = [];
-  for (let p = ROOT_PAGE; p < db.pageCount; p++) {
+  for (let p = capFirstBody(db.paging.cap()); p < db.pageCount; p++) {
     if (!reached.has(p)) free.push(p);
   }
   db.freePages = free;

@@ -365,7 +365,8 @@ compaction (api.md §2.6) with three differences:
 
 The rebuild runs in a **scratch domain** in the target layout — a temp domain sealed under a throwaway
 random key when the target is encrypted — whose pages move to a scratch file of the handle's spill host
-once they pass the handle's page-cache budget, so memory stays bounded. Encrypting is refused (`55000`)
+once they pass the handle's page-cache budget, so memory stays bounded. Like any domain in the
+target layout, an encrypted one never allocates or reclaims pages 2–3 (§1). Encrypting is refused (`55000`)
 through a handle whose scratch files are plaintext (§11), and an encrypted target needs a page size of
 at least 1024 (`0A000`). A rekey keeps compaction's rules: it never waits (`55006` with a reader, a
 write transaction or another process), and it starts a new key lineage, so earlier copies of the file

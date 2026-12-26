@@ -333,7 +333,6 @@ const PAGE_LEAF = 2; // page_type for a B-tree leaf node
 const PAGE_INTERIOR = 3; // page_type for a B-tree interior node
 const PAGE_OVERFLOW = 4; // page_type for an out-of-line value slab (large-values.md §12)
 export const PAGE_FREELIST = 7; // page_type for a persisted free-list page (v25 — item_count u32 free page indices, chained by next_page; spec/fileformat/format.md *Free-list page*)
-export const ROOT_PAGE = 2; // catalog root of a fresh empty db (relocatable thereafter); exported for within-session compaction (persist.ts maybeCompact)
 // Value-codec presence tags beyond 0x00 present-inline-plain / 0x01 NULL (large-values.md
 // §12/§13; format.md "Large values"): 0x02 external-plain (u32 first_page + u32 payload_len),
 // 0x03 inline-compressed (u32 raw_len + u16 comp_len + LZ4 block — lz4.md), 0x04

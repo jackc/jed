@@ -1063,6 +1063,11 @@ primitive) gets a simulated implementation.
       - TypeScript only: the owner resealed a client commit's meta with OS randomness rather than its
         own key-entropy stream, so encrypted service traces with client commits were not byte-identical
         under the seeded source (nor self-deterministic).
+      - TypeScript only, found by a later sweep (`encryption-replay` seed 104): the free list a rekey's
+        scratch domain rebuilds as it reclaims began at page 2 rather than the target layout's first
+        body page, so an encrypted scratch domain reused pages 2–3. Only the GiST reader checks that
+        bound: a rekey that wrote a GiST node there failed `XX001` before its rename
+        (`encryption-rekey-gist-key-block-pages`).
     - **The image checker now counts GiST pages** as live (the reachability walk omits them), which no
       earlier profile had generated.
 

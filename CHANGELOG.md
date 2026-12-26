@@ -383,6 +383,13 @@ All notable changes to jed are documented here. The format follows
   quoted type name could stop working after the file was reopened.
 - **`RETURNING old.…` / `new.…` is NULL for a row version that does not exist**, a view's computed columns
   and a `MERGE`'s virtual generated columns included ([generated-columns.md §5.3](spec/design/generated-columns.md)).
+- **TS: `rekey` to an encrypted layout no longer fails `XX001` on a database with a GiST index**
+  ([encrypted.md §12](spec/fileformat/encrypted.md)). A rekey rebuilds the database in a scratch
+  domain that reclaims its own dead pages, and TypeScript's reclaimed list included pages 2 and 3,
+  which an encrypted layout reserves for its key block. A GiST node written to one was refused as an
+  invalid page reference. The rekey failed before replacing the file, so the database was untouched
+  and stayed usable under its old key; rekeys that succeeded wrote correct files. Go and Rust were
+  not affected (`sim/regress/encryption-rekey-gist-key-block-pages.sim`).
 - **An environment with host types no longer changes a built-in statement's plan or cost.** When
   a host type was registered, an aggregate under a cast to a built-in type (`sum(x)::text`) or
   under an operator symbol a host overloads (`sum(x) + 1` with `inet` loaded) was collected twice,
