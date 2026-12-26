@@ -452,3 +452,59 @@ fn serial_default_text_quotes_the_sequence_name() {
         .unwrap();
     assert_eq!(one_int(&mut db, "SELECT id FROM plain"), Some(1));
 }
+
+/// The 25006 message names the statement, a WITH by its main statement (sequences.md §4). The message
+/// text is never matched by the corpus, so each core pins it here.
+#[test]
+fn read_only_message_names_main_statement() {
+    let mut db = Database::create_memory(MemoryOptions::default())
+        .unwrap()
+        .session(SessionOptions::default());
+    db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
+    db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
+        .unwrap();
+    for (sql, kind) in [
+        ("SELECT nextval('s')", "SELECT"),
+        ("SELECT setval('s', 5)", "SELECT"),
+        ("SELECT 1 UNION ALL SELECT nextval('s')", "SELECT"),
+        (
+            "WITH d AS (DELETE FROM t RETURNING id) SELECT id FROM d",
+            "SELECT",
+        ),
+        (
+            "WITH d AS (SELECT 1 AS id) INSERT INTO t SELECT id FROM d",
+            "INSERT",
+        ),
+        (
+            "WITH d AS (DELETE FROM t RETURNING id) UPDATE t SET id = 2",
+            "UPDATE",
+        ),
+        (
+            "WITH d AS (SELECT 1 AS id) DELETE FROM t WHERE id IN (SELECT id FROM d)",
+            "DELETE",
+        ),
+        (
+            "WITH d AS (SELECT 1 AS id) MERGE INTO t USING d ON t.id = d.id WHEN MATCHED THEN DELETE",
+            "MERGE",
+        ),
+        (
+            "WITH d AS (SELECT 1 AS id) UPDATE t SET id = 2 FROM d WHERE t.id = d.id",
+            "UPDATE",
+        ),
+        (
+            "WITH d AS (SELECT 1 AS id) DELETE FROM t USING d WHERE t.id = d.id",
+            "DELETE",
+        ),
+        ("TRUNCATE t", "TRUNCATE TABLE"),
+    ] {
+        db.query_outcome("BEGIN READ ONLY", &[]).unwrap();
+        let err = db.query_outcome(sql, &[]).unwrap_err();
+        assert_eq!(err.state.code(), "25006", "{sql}");
+        assert_eq!(
+            err.message,
+            format!("cannot execute {kind} in a read-only transaction"),
+            "{sql}"
+        );
+        db.query_outcome("ROLLBACK", &[]).unwrap();
+    }
+}

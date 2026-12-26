@@ -3427,8 +3427,14 @@ export function exprReadsColumns(e: Expr): boolean {
   }
 }
 
+// mergeTag names a merge by the statement it was written as (grammar.md §64).
+function mergeTag(m: Merge): string {
+  return m.origin === "merge" ? "MERGE" : m.origin === "update" ? "UPDATE" : "DELETE";
+}
+
 // stmtKind is a short label for a statement kind, for the 25006 read-only-violation message (the
-// message text is informational — never matched; spec/design/conformance.md §2).
+// message text is informational — never matched; spec/design/conformance.md §2). A WITH is named by
+// its main statement, whatever its CTEs write (sequences.md §4).
 export function stmtKind(stmt: Statement): string {
   switch (stmt.kind) {
     case "analyze":
@@ -3496,11 +3502,27 @@ export function stmtKind(stmt: Statement): string {
     case "delete":
       return "DELETE";
     case "merge":
-      return stmt.origin === "merge" ? "MERGE" : stmt.origin === "update" ? "UPDATE" : "DELETE";
+      return mergeTag(stmt);
     case "truncate":
       return "TRUNCATE TABLE";
     case "explain":
       return "EXPLAIN";
+    case "with":
+      switch (stmt.body.kind) {
+        case "insert":
+          return "INSERT";
+        case "update":
+          return "UPDATE";
+        case "delete":
+          return "DELETE";
+        case "merge":
+          return mergeTag(stmt.body);
+        default:
+          return "SELECT";
+      }
+    case "select":
+    case "setOp":
+      return "SELECT";
     default:
       return "statement";
   }

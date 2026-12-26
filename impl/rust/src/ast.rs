@@ -1363,6 +1363,17 @@ pub enum MergeOrigin {
     Delete,
 }
 
+impl MergeOrigin {
+    /// The statement's command name.
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            MergeOrigin::Merge => "MERGE",
+            MergeOrigin::Update => "UPDATE",
+            MergeOrigin::Delete => "DELETE",
+        }
+    }
+}
+
 /// `TRUNCATE [TABLE] [ONLY] name [*] [, …] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE |
 /// RESTRICT]` (spec/design/grammar.md §65). `ONLY` and `*` mean nothing and are not kept.
 #[derive(Clone, PartialEq, Eq, Debug)]

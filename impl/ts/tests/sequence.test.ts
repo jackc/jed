@@ -323,3 +323,38 @@ test("a serial default's text quotes the sequence name", () => {
   db.execute("INSERT INTO plain DEFAULT VALUES");
   assert.equal(oneInt(db, "SELECT id FROM plain"), 1n);
 });
+
+// The 25006 message names the statement, a WITH by its main statement (sequences.md §4). The message
+// text is never matched by the corpus, so each core pins it here.
+test("the read-only message names the main statement", () => {
+  const db = memDb().session();
+  db.execute("CREATE SEQUENCE s");
+  db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+  for (const [sql, kind] of [
+    ["SELECT nextval('s')", "SELECT"],
+    ["SELECT setval('s', 5)", "SELECT"],
+    ["SELECT 1 UNION ALL SELECT nextval('s')", "SELECT"],
+    ["WITH d AS (DELETE FROM t RETURNING id) SELECT id FROM d", "SELECT"],
+    ["WITH d AS (SELECT 1 AS id) INSERT INTO t SELECT id FROM d", "INSERT"],
+    ["WITH d AS (DELETE FROM t RETURNING id) UPDATE t SET id = 2", "UPDATE"],
+    ["WITH d AS (SELECT 1 AS id) DELETE FROM t WHERE id IN (SELECT id FROM d)", "DELETE"],
+    [
+      "WITH d AS (SELECT 1 AS id) MERGE INTO t USING d ON t.id = d.id WHEN MATCHED THEN DELETE",
+      "MERGE",
+    ],
+    ["WITH d AS (SELECT 1 AS id) UPDATE t SET id = 2 FROM d WHERE t.id = d.id", "UPDATE"],
+    ["WITH d AS (SELECT 1 AS id) DELETE FROM t USING d WHERE t.id = d.id", "DELETE"],
+    ["TRUNCATE t", "TRUNCATE TABLE"],
+  ] as const) {
+    db.execute("BEGIN READ ONLY");
+    assert.throws(
+      () => db.execute(sql),
+      (e) =>
+        e instanceof EngineError &&
+        e.code() === "25006" &&
+        e.message.includes(`cannot execute ${kind} in a read-only transaction`),
+      sql,
+    );
+    db.execute("ROLLBACK");
+  }
+});

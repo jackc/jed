@@ -228,7 +228,8 @@ func hostDepMatches(hf *hostFuncEntry, deps []hostFuncDep) bool {
 }
 
 // stmtKind is a short label for a statement kind, for the 25006 read-only-violation message (the
-// message text is informational — never matched; spec/design/conformance.md §2).
+// message text is informational — never matched; spec/design/conformance.md §2). A WITH is named by
+// its main statement, whatever its CTEs write (sequences.md §4).
 func stmtKind(stmt statement) string {
 	switch {
 	case stmt.Analyze != nil:
@@ -307,6 +308,16 @@ func stmtKind(stmt statement) string {
 		return "TRUNCATE TABLE"
 	case stmt.Explain != nil:
 		return "EXPLAIN"
+	case stmt.With != nil && stmt.With.Body.Insert != nil:
+		return "INSERT"
+	case stmt.With != nil && stmt.With.Body.Update != nil:
+		return "UPDATE"
+	case stmt.With != nil && stmt.With.Body.Delete != nil:
+		return "DELETE"
+	case stmt.With != nil && stmt.With.Body.Merge != nil:
+		return stmt.With.Body.Merge.Origin.tag()
+	case stmt.Select != nil, stmt.SetOp != nil, stmt.With != nil:
+		return "SELECT"
 	default:
 		return "statement"
 	}

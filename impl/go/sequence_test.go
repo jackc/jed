@@ -462,3 +462,40 @@ func TestSerialDefaultTextQuotesTheSequenceName(t *testing.T) {
 	mustCreate(t, db, "INSERT INTO plain DEFAULT VALUES")
 	seqMustInt(t, db, "SELECT id FROM plain", 1)
 }
+
+// The 25006 message names the statement, a WITH by its main statement (sequences.md §4). The message
+// text is never matched by the corpus, so each core pins it here.
+func TestReadOnlyMessageNamesMainStatement(t *testing.T) {
+	t.Parallel()
+	db := mustSession(memDB(), SessionOptions{})
+	for _, sql := range []string{"CREATE SEQUENCE s", "CREATE TABLE t (id i32 PRIMARY KEY)"} {
+		if _, err := queryOutcome(db, sql, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct{ sql, kind string }{
+		{"SELECT nextval('s')", "SELECT"},
+		{"SELECT setval('s', 5)", "SELECT"},
+		{"SELECT 1 UNION ALL SELECT nextval('s')", "SELECT"},
+		{"WITH d AS (DELETE FROM t RETURNING id) SELECT id FROM d", "SELECT"},
+		{"WITH d AS (SELECT 1 AS id) INSERT INTO t SELECT id FROM d", "INSERT"},
+		{"WITH d AS (DELETE FROM t RETURNING id) UPDATE t SET id = 2", "UPDATE"},
+		{"WITH d AS (SELECT 1 AS id) DELETE FROM t WHERE id IN (SELECT id FROM d)", "DELETE"},
+		{"WITH d AS (SELECT 1 AS id) MERGE INTO t USING d ON t.id = d.id WHEN MATCHED THEN DELETE", "MERGE"},
+		{"WITH d AS (SELECT 1 AS id) UPDATE t SET id = 2 FROM d WHERE t.id = d.id", "UPDATE"},
+		{"WITH d AS (SELECT 1 AS id) DELETE FROM t USING d WHERE t.id = d.id", "DELETE"},
+		{"TRUNCATE t", "TRUNCATE TABLE"},
+	} {
+		if _, err := queryOutcome(db, "BEGIN READ ONLY", nil); err != nil {
+			t.Fatal(err)
+		}
+		_, err := queryOutcome(db, c.sql, nil)
+		want := "cannot execute " + c.kind + " in a read-only transaction"
+		if e, ok := err.(*EngineError); !ok || e.Code() != "25006" || e.Message != want {
+			t.Errorf("%s: got %v, want 25006 %q", c.sql, err, want)
+		}
+		if _, err := queryOutcome(db, "ROLLBACK", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

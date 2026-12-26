@@ -186,7 +186,11 @@ normal overload path. Three things make them the first of their kind:
   its resolved expression tree contains a **sequence-mutating** function (`nextval`; `setval` in S2).
   `currval` is pure-read (session state only) and never forces the write path.
 - **Read-only transactions.** `nextval`/`setval` inside a `READ ONLY` transaction (or a read handle)
-  is `25006 read_only_sql_transaction` (PG: "cannot execute nextval() in a read-only transaction").
+  is `25006 read_only_sql_transaction`. jed refuses the statement before it runs, so the message names
+  the statement — `cannot execute SELECT in a read-only transaction` — where PostgreSQL, which refuses
+  the call as it runs, names the function (`cannot execute nextval() in …`). A `WITH` is named by its
+  main statement as in PostgreSQL, whatever its CTEs write: `WITH d AS (DELETE …) SELECT …` is
+  `SELECT`, `WITH … INSERT …` is `INSERT`.
   `currval` is allowed in a read-only transaction.
 
 **`nextval` semantics** (PG-exact, [pg `sequence.c`]): on a sequence with state `(last_value,

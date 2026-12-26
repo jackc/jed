@@ -3,7 +3,7 @@
 //! ParamTypes/PrivReq helpers that fall in this range.
 
 use super::*;
-use crate::ast::{FrameBound, MergeOrigin, SavepointOp, WindowFrame};
+use crate::ast::{FrameBound, SavepointOp, WindowFrame};
 
 /// The error of `f(*)` where f is not an aggregate. PostgreSQL reads `*` as no argument, so the
 /// call is f(): when no zero-argument form of the name resolves it is 42883 ("function f() does
@@ -5452,7 +5452,8 @@ pub(crate) fn expr_reads_columns(e: &Expr) -> bool {
 }
 
 /// A short label for a statement kind, for the 25006 read-only-violation message (the message
-/// text is informational — never matched; spec/design/conformance.md §2).
+/// text is informational — never matched; spec/design/conformance.md §2). A WITH is named by its main
+/// statement, whatever its CTEs write (sequences.md §4).
 pub(crate) fn stmt_kind(stmt: &Statement) -> &'static str {
     match stmt {
         Statement::Analyze(_) => "ANALYZE",
@@ -5490,13 +5491,16 @@ pub(crate) fn stmt_kind(stmt: &Statement) -> &'static str {
         Statement::Insert(_) => "INSERT",
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
-        Statement::Merge(m) => match m.origin {
-            MergeOrigin::Merge => "MERGE",
-            MergeOrigin::Update => "UPDATE",
-            MergeOrigin::Delete => "DELETE",
-        },
+        Statement::Merge(m) => m.origin.tag(),
         Statement::Truncate(_) => "TRUNCATE TABLE",
-        Statement::Select(_) | Statement::SetOp(_) | Statement::With(_) => "SELECT",
+        Statement::With(w) => match &w.body {
+            CteBody::Insert(_) => "INSERT",
+            CteBody::Update(_) => "UPDATE",
+            CteBody::Delete(_) => "DELETE",
+            CteBody::Merge(m) => m.origin.tag(),
+            CteBody::Query(_) => "SELECT",
+        },
+        Statement::Select(_) | Statement::SetOp(_) => "SELECT",
         Statement::Explain { .. } => "EXPLAIN",
         Statement::Begin { .. } => "BEGIN",
         Statement::Commit => "COMMIT",
