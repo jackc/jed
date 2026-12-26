@@ -518,6 +518,46 @@ pub(super) struct ColumnPopulation<'a> {
     fact: &'a ColumnStatistics,
 }
 
+impl ColumnPopulation<'_> {
+    /// Project a positive-divisor quotient over ANALYZE's bounded observations
+    /// (estimator.md §7.4). Histogram endpoints exclude the MCVs.
+    pub(super) fn quotient_ndv(&self, divisor: i64) -> Option<i64> {
+        let ndv = self.ndv?;
+        if divisor == 1 || ndv == 0 {
+            return Some(ndv);
+        }
+        let complete = self.fact.complete_mcv();
+        if !complete && self.fact.histogram.is_empty() {
+            return Some(ndv);
+        }
+        let mut seen = HashSet::new();
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for sample in self
+            .fact
+            .mcv
+            .iter()
+            .map(|m| &m.value)
+            .chain(&self.fact.histogram)
+        {
+            let Value::Int(value) = sample.value else {
+                return None;
+            };
+            let key = value / divisor;
+            if complete {
+                seen.insert(key);
+            } else {
+                lo = lo.min(key);
+                hi = hi.max(key);
+            }
+        }
+        if complete {
+            Some(ndv.min(seen.len() as i64))
+        } else {
+            Some(i128::from(ndv).min(i128::from(hi) - i128::from(lo) + 1) as i64)
+        }
+    }
+}
+
 pub(super) fn current_column_population<'a>(
     rel: &ScopeRel<'_>,
     column: usize,

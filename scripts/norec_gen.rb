@@ -8918,6 +8918,25 @@ def gen_leaf_expr_group(seed)
       q(out, "IIIII", sql, expected)
     end
   end
+  # The sign of SUM(v) follows the guard for every non-NULL key. The
+  # mixed NULL group must still be tested, even when the estimate says
+  # it will fail. Adding zero to the summand bypasses that inference.
+  sign = seed.odd? ? 1 : -1
+  op = sign.positive? ? ">" : "<"
+  key = "CASE WHEN v#{op}0 THEN n/7 END"
+  [["", rows], [" WHERE v#{op}=0", rows.select { |r| sign * r.last >= 0 }]].each do |where, subset|
+    groups = subset.group_by { |_, _, n, _, v| n.quo(7).truncate if n && sign * v > 0 }
+    expected = groups.sort_by { |k, _| k || Float::INFINITY }.flat_map do |k, members|
+      total = members.sum(&:last)
+      sign * total > 0 ? [k, members.size, total].map(&str) : []
+    end
+    ["v", "v+0"].each do |arg|
+      out << "# max_cost: 1000000"
+      sql = "SELECT #{key},count(*),sum(v) FROM t#{where} GROUP BY #{key} " \
+            "HAVING sum(#{arg})#{op}0 ORDER BY #{key} NULLS LAST"
+      q(out, "III", sql, expected)
+    end
+  end
   # Two conditions share n, but must retain independent results and masks.
   keys = "CASE WHEN n=0 THEN 0 ELSE 120/n END, CASE WHEN n>0 THEN v/15 ELSE 0 END"
   pairs = rows.group_by do |_, _, n, _, v|

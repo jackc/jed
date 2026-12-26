@@ -6779,6 +6779,72 @@ export class Engine {
     return j >= 0 && j < sp.groupExprs.length ? j : -1;
   }
 
+  // A guarded integer key partitions its input before the aggregate. Keep
+  // group admission separate from the estimate after HAVING (§7.4).
+  private estimateConditionalGroups(
+    sp: SelectPlan,
+    input: bigint,
+  ): { groups: bigint; survivors?: bigint } | null {
+    if (sp.rels.length !== 1 || sp.groupSets.length !== 1 || sp.groupKeys.length !== 1) return null;
+    const key = sp.groupExprs[this.estimateGroupExprSlot(sp, sp.groupKeys[0]!)];
+    if (key?.kind !== "case" || key.coerceDecimal || key.arms.length !== 1 ||
+        key.els.kind !== "constNull") return null;
+    const { cond, result } = key.arms[0]!;
+    if (cond.kind !== "compare" || kregOf(cond) !== undefined ||
+        cond.lhs.kind !== "column" || cond.rhs.kind !== "constInt")
+      return null;
+    let source = result;
+    let divisor = 1n;
+    if (result.kind === "arith") {
+      if (result.kreg || result.op !== "div" || !isInteger(result.result) ||
+          result.rhs.kind !== "constInt" || result.rhs.value <= 0n) return null;
+      source = result.lhs;
+      divisor = result.rhs.value;
+    }
+    if (source.kind !== "column" || source.index === cond.lhs.index) return null;
+    const column = this.estimateBaseColumn(sp, source.index);
+    if (!column) return null;
+    const { rel, col } = column;
+    const guard = rel.table.columns[cond.lhs.index - rel.offset];
+    const type = rel.table.columns[col]!.type;
+    if (!guard || !typeIsInteger(guard.type) || type.kind !== "scalar" || !isInteger(type.scalar))
+      return null;
+
+    const taken = estimateSelectivity(this.estimatePredicateSelectivityWithStatistics(sp, cond), input);
+    const st = currentColumnStatistics(this, rel, col);
+    const active = st ? ceilEstimateMultiplyDivide(taken, st.nonnullRows, st.rows) : taken;
+    const pk = pkIndices(rel.table);
+    let buckets = active;
+    if (divisor !== 1n || pk.length !== 1 || pk[0] !== col) {
+      if (st?.ndv == null) {
+        // With no NDV use the midpoint of the possible distinct counts.
+        const span = maxOf(type.scalar) / divisor - minOf(type.scalar) / divisor + 1n;
+        buckets = ((active < span ? active : span) + 1n) / 2n;
+      } else {
+        buckets = active < st.ndv ? active : st.ndv;
+        if (divisor > 1n && (st.completeMcv || st.histogram.length)) {
+          const fact = this.estimatorColumnStatistics(rel.db, rel.table.name, col)!;
+          const span = projectedIntegerBuckets(fact, divisor, st.completeMcv);
+          if (span < buckets) buckets = span;
+        }
+      }
+    }
+
+    const groups = buckets + (active < input ? 1n : 0n);
+    const h = sp.having;
+    if ((cond.op === "gt" || cond.op === "lt") && cond.rhs.value === 0n &&
+        h?.kind === "compare" && kregOf(h) === undefined && h.op === cond.op && h.rhs.kind === "constInt" &&
+        h.rhs.value === 0n && h.lhs.kind === "column") {
+      const agg = sp.aggSpecs[h.lhs.index - sp.groupKeys.length];
+      if ((agg?.plan === "sumInt" || agg?.plan === "sumDecimal") && !agg.distinct && !agg.filter &&
+          agg.operand?.kind === "column" && agg.operand.index === cond.lhs.index) {
+        // Only a NULL group containing a selected row might pass as well.
+        return { groups, survivors: buckets + (active < taken ? 1n : 0n) };
+      }
+    }
+    return { groups };
+  }
+
   // Project only the bounded observations retained by ANALYZE. Repeated histogram
   // bounds alone give no evidence that distinct strings share a projected key.
   private estimateSubstringBuckets(
@@ -7812,11 +7878,12 @@ export class Engine {
     }
     if (sp.isAgg) {
       const inputRows = plan.root.rows;
+      const conditional = this.estimateConditionalGroups(sp, inputRows);
       let rows = 0n;
       const local = Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n);
       for (const set of sp.groupSets) {
         const keys = sp.groupSets.length === 1 ? this.independentGroupKeys(sp) : set.keyCols;
-        const groups = this.estimateBuckets(sp, keys, inputRows);
+        const groups = conditional?.groups ?? this.estimateBuckets(sp, keys, inputRows);
         rows = saturatingEstimateAdd(rows, groups);
         if (keys.length)
           local[UNIT_STATE_ENTRY] = saturatingEstimateAdd(local[UNIT_STATE_ENTRY]!, groups);
@@ -7879,7 +7946,7 @@ export class Engine {
           local[UNIT_OPERATOR_EVAL]!,
           saturatingEstimateMultiply(estimatorOperatorNodes(sp.having), rows),
         );
-        rows = estimateSelectivity(estimatorPredicateSelectivity(sp.having), rows);
+        rows = conditional?.survivors ?? estimateSelectivity(estimatorPredicateSelectivity(sp.having), rows);
         logicalRows = rows;
       }
       plan = wrapEstimatedPlan(plan, rows, logicalRows, local);
@@ -41480,6 +41547,26 @@ function joinEqualityDomain(
 }
 
 type GroupSplit = { buckets: bigint; common: bigint; commonRows: bigint; rows: bigint };
+
+// The histogram excludes MCVs, so both sets can supply the extreme
+// quotients. BigInt division truncates toward zero even for negative keys.
+function projectedIntegerBuckets(fact: ColumnStatistics, divisor: bigint, complete: boolean): bigint {
+  const distinct = new Set<bigint>();
+  let lo = MAX_ESTIMATE, hi = -MAX_ESTIMATE - 1n;
+  function observe({ value }: StatisticsValue) {
+    if (value.kind !== "int") return;
+    const q = value.int / divisor;
+    if (complete) distinct.add(q);
+    else {
+      if (q < lo) lo = q;
+      if (q > hi) hi = q;
+    }
+  }
+  for (const entry of fact.mcv) observe(entry.value);
+  if (complete) return BigInt(distinct.size);
+  for (const bound of fact.histogram) observe(bound);
+  return clampEstimate(hi - lo + 1n);
+}
 
 // Each of at most two skewed keys divides the input between its MCVs and
 // remaining buckets. Cap each of the resulting partitions separately (§7.3).

@@ -188,6 +188,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   from primary keys, grouping sets, analyzed widths, distinct counts and array terms.
 - [x] Refine [filtered equality joins and multi-key grouping](spec/design/estimator.md#73-filtered-joins-and-joint-grouping-estimates)
   using input populations, common-value frequencies and projected text statistics.
+- [x] [Estimate conditional integer keys and correlated HAVING](spec/design/estimator.md#74-conditional-integer-keys-and-correlated-having)
+  with separate populations for group state and output.
 - [x] Compare [two bounded greedy starts](spec/design/estimator.md#103-larger-islands) for large joins
   and meter ordinary nested-loop pairs consistently in planning and execution.
 - [x] Compare one [selective continuation](spec/design/estimator.md#103-larger-islands)

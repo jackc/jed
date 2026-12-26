@@ -1,0 +1,188 @@
+# Conditional integer group populations before and after HAVING (estimator.md §7.4).
+# requires: ddl.create_table, ddl.primary_key, dml.insert_select, query.select, query.set_returning, query.aggregates, query.aggregate_filter, query.group_by, query.group_by_expr, query.having, query.comparison_order, query.explain, query.explain_analyze, expr.case, expr.arithmetic, types.i32, types.i64, null.three_valued, maintenance.analyze, resource.cost_metering, resource.cost_limit
+
+statement ok
+CREATE TABLE signs (id i64 PRIMARY KEY, k i32, v i32)
+
+# No rejected rows means no extra NULL bucket.
+# max_cost: 1000
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM signs GROUP BY CASE WHEN v>0 THEN k/10 END HAVING sum(v)>0
+----
+0
+Aggregate
+groups=1 aggs=2; having:conjuncts=1
+0
+0
+1
+Scan signs
+Full scan; touched=2
+0
+0
+
+statement ok
+INSERT INTO signs
+SELECT g, CASE WHEN g%6=0 THEN NULL WHEN g%6=1 THEN -41 WHEN g%6=2 THEN -1
+               WHEN g%6=3 THEN 1 WHEN g%6=4 THEN 40 ELSE 41 END,
+       CASE WHEN g<=18 THEN -1 ELSE 10 END
+FROM generate_series(1,36) g
+
+# Before ANALYZE, 12 selected rows give six estimated non-NULL keys.
+# All seven groups cost state and a HAVING test. Only six reach output.
+# max_cost: 1000
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM signs GROUP BY CASE WHEN v>0 THEN k/10 ELSE NULL END HAVING sum(v)>0
+----
+0
+Aggregate
+groups=1 aggs=2; having:conjuncts=1
+6
+314
+1
+Scan signs
+Full scan; touched=2
+36
+37
+
+# The mirror sign rule also applies to a bare THEN column.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM signs GROUP BY CASE WHEN v<0 THEN k END HAVING sum(v)<0
+----
+0
+Aggregate
+groups=1 aggs=2; having:conjuncts=1
+6
+278
+1
+Scan signs
+Full scan; touched=2
+36
+37
+
+# The wrong source, a filtered sum or a different threshold retains
+# ordinary HAVING selectivity. Each estimates ceil(7/3) survivors.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM signs GROUP BY CASE WHEN v>0 THEN k/10 END HAVING sum(k)>0
+----
+0
+Aggregate
+groups=1 aggs=2; having:conjuncts=1
+3
+311
+1
+Scan signs
+Full scan; touched=2
+36
+37
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM signs GROUP BY CASE WHEN v>0 THEN k/10 END HAVING sum(v) FILTER (WHERE k>0)>0
+----
+0
+Aggregate
+groups=1 aggs=2; having:conjuncts=1
+3
+347
+1
+Scan signs
+Full scan; touched=2
+36
+37
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM signs GROUP BY CASE WHEN v>0 THEN k/10 END HAVING sum(v)>20
+----
+0
+Aggregate
+groups=1 aggs=2; having:conjuncts=1
+3
+311
+1
+Scan signs
+Full scan; touched=2
+36
+37
+
+# An overlapping ELSE or a second key requires the general group model.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM signs GROUP BY CASE WHEN v>0 THEN k/10 ELSE 0 END HAVING sum(v)>0
+----
+0
+Aggregate
+groups=1 aggs=2; having:conjuncts=1
+12
+697
+1
+Scan signs
+Full scan; touched=2
+36
+37
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM signs GROUP BY CASE WHEN v>0 THEN k/10 END, v HAVING sum(v)>0
+----
+0
+Aggregate
+groups=2 aggs=2; having:conjuncts=1
+12
+697
+1
+Scan signs
+Full scan; touched=2
+36
+37
+
+statement ok
+ANALYZE signs
+
+# Five complete MCVs produce only -4, 0 and 4. Of 18 selected rows,
+# three have NULL k, so the mixed NULL group can also pass.
+# max_cost: 1000
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM signs GROUP BY CASE WHEN v>0 THEN k/10 END HAVING sum(v)>0
+----
+0
+Aggregate
+groups=1 aggs=2; having:conjuncts=1
+4
+273
+1
+Scan signs
+Full scan; touched=2
+36
+37
+
+# The histogram covers -128 through 127. Its missing maximum, 128,
+# is an MCV. Together they give quotient buckets -8 through 8.
+statement ok
+CREATE TABLE span_keys (id i64 PRIMARY KEY, k i64, v i32)
+
+statement ok
+INSERT INTO span_keys
+SELECT g, CASE WHEN g>256 THEN 128 ELSE g-129 END, 1 FROM generate_series(1,288) g
+
+statement ok
+ANALYZE span_keys
+
+# max_cost: 5000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM span_keys GROUP BY CASE WHEN v>0 THEN k/16 END HAVING sum(v)>0
+----
+0
+Analyze
+cost=1967 rows=17
+17
+1967
+1967
+1
+Aggregate
+groups=1 aggs=2; having:conjuncts=1
+17
+1967
+1967
+2
+Scan span_keys
+Full scan; touched=2
+288
+289
+289

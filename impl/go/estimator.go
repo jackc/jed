@@ -2603,6 +2603,115 @@ func estimateGroupExprSlot(sp *selectPlan, key int) int {
 	return key
 }
 
+// Count both the states admitted to the aggregate and the rows passed to
+// its parent. A negative count leaves that stage on its ordinary estimate.
+func (db *engine) conditionalGroups(sp *selectPlan, input int64) (int64, int64) {
+	if len(sp.rels) != 1 || len(sp.groupSets) != 1 || len(sp.groupKeys) != 1 {
+		return -1, -1
+	}
+	j := estimateGroupExprSlot(sp, sp.groupKeys[0])
+	if j < 0 {
+		return -1, -1
+	}
+	e := sp.groupExprs[j]
+	if e.kind != reCase || e.caseDecimal || len(e.caseArms) != 1 || e.caseEls.kind != reConstNull {
+		return -1, -1
+	}
+	test, key := e.caseArms[0].cond, e.caseArms[0].result
+	if test.kind != reCompare || test.kreg != nil || test.collation != nil ||
+		test.lhs.kind != reColumn || test.rhs.kind != reConstInt {
+		return -1, -1
+	}
+	d := int64(1)
+	if key.kind == reArith && key.kreg == nil && key.op == opDiv && key.result.IsInteger() &&
+		key.rhs.kind == reConstInt && key.rhs.cInt > 0 {
+		d, key = key.rhs.cInt, key.lhs
+	}
+	if key.kind != reColumn || key.index == test.lhs.index {
+		return -1, -1
+	}
+	rel, k, ok := db.estimateBaseColumn(sp, key.index)
+	if !ok {
+		return -1, -1
+	}
+	_, v, ok := db.estimateBaseColumn(sp, test.lhs.index)
+	if !ok {
+		return -1, -1
+	}
+	kt, vt := rel.table.Columns[k].Type, rel.table.Columns[v].Type
+	if !kt.isScalar() || !kt.Scalar.IsInteger() || !vt.isScalar() || !vt.Scalar.IsInteger() {
+		return -1, -1
+	}
+	taken := estimateSelectivity(db.predicateSelectivityWithStatistics(test, rel), input)
+	st := db.currentColumnStatistics(rel, k)
+	active := taken
+	if st != nil {
+		active = ceilEstimateMulDiv(taken, st.nonnullRows, st.rows)
+	}
+	buckets := db.quotientBuckets(rel, k, d, active, st)
+	groups := buckets + boolInt64(active < input)
+	if !matchingGroupSum(sp, test) {
+		return groups, -1
+	}
+	// Every non-NULL key has only values of the required sign. The NULL
+	// group can pass only if the THEN arm sent some values there too.
+	return groups, buckets + boolInt64(active < taken)
+}
+
+func matchingGroupSum(sp *selectPlan, test *rExpr) bool {
+	h := sp.having
+	if h == nil || h.kind != reCompare || h.kreg != nil || h.collation != nil ||
+		h.op != test.op || h.op != opGt && h.op != opLt ||
+		test.rhs.cInt != 0 || h.rhs.kind != reConstInt || h.rhs.cInt != 0 || h.lhs.kind != reColumn {
+		return false
+	}
+	i := h.lhs.index - len(sp.groupKeys)
+	if i < 0 || i >= len(sp.aggSpecs) {
+		return false
+	}
+	a := sp.aggSpecs[i]
+	return (a.plan == planSumInt || a.plan == planSumDecimal) && !a.distinct && a.filter == nil &&
+		a.operand.kind == reColumn && a.operand.index == test.lhs.index
+}
+
+// The difference fits in an unsigned word even across both signed extremes.
+func integerBucketSpan(lo, hi int64) int64 {
+	return int64(min(uint64(hi)-uint64(lo), uint64(maxEstimate-1))) + 1
+}
+
+func (db *engine) quotientBuckets(rel scopeRel, k int, d, active int64, st *currentColumnStatistics) int64 {
+	if active == 0 {
+		return 0
+	}
+	if pk := rel.table.PKIndices(); d == 1 && len(pk) == 1 && pk[0] == k {
+		return active
+	}
+	if st == nil || st.ndv == nil {
+		t := rel.table.Columns[k].Type.Scalar
+		upper := min(active, integerBucketSpan(t.Min()/d, t.Max()/d))
+		return upper/2 + upper%2
+	}
+	buckets := min(active, *st.ndv)
+	if d == 1 || !st.completeMCV && len(st.histogram) == 0 {
+		return buckets
+	}
+	mcv := db.columnStatisticsScoped(rel.db, rel.table.Name, k).MCV
+	if st.completeMCV {
+		seen := make(map[int64]struct{}, len(mcv))
+		for _, m := range mcv {
+			seen[m.Value.Value.num/d] = struct{}{}
+		}
+		return min(buckets, int64(len(seen)))
+	}
+	// The histogram excludes the most common values, including any
+	// extremes they account for.
+	lo, hi := st.histogram[0].Value.num, st.histogram[len(st.histogram)-1].Value.num
+	for _, m := range mcv {
+		lo, hi = min(lo, m.Value.Value.num), max(hi, m.Value.Value.num)
+	}
+	return min(buckets, integerBucketSpan(lo/d, hi/d))
+}
+
 // Project only bounded statistics values. A duplicate histogram endpoint
 // says nothing about whether a substring collapses different inputs.
 func (db *engine) substringBuckets(sp *selectPlan, e *rExpr) (buckets int64, offset int) {
@@ -3698,12 +3807,16 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		inputRows := plan.root.rows
 		var rows int64
 		var local [estimatorUnitCount]int64
+		conditional, survivors := db.conditionalGroups(sp, inputRows)
 		for _, set := range sp.groupSets {
 			keys := set.keyCols
 			if len(sp.groupSets) == 1 {
 				keys = db.independentGroupKeys(sp)
 			}
-			groups := db.estimateBuckets(sp, keys, inputRows, -1)
+			groups := conditional
+			if groups < 0 {
+				groups = db.estimateBuckets(sp, keys, inputRows, -1)
+			}
 			rows = satEstimateAdd(rows, groups)
 			if len(keys) > 0 {
 				local[estimatorUnitStateEntry] = satEstimateAdd(local[estimatorUnitStateEntry], groups)
@@ -3750,7 +3863,11 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		local[estimatorUnitAggregateAccumulate] = satEstimateMul(visits, int64(len(sp.aggSpecs)))
 		if sp.having != nil {
 			local[estimatorUnitOperatorEval] = satEstimateAdd(local[estimatorUnitOperatorEval], satEstimateMul(estimatorOperatorNodes(sp.having), rows))
-			rows = estimateSelectivity(predicateSelectivity(sp.having), rows)
+			if survivors >= 0 {
+				rows = survivors
+			} else {
+				rows = estimateSelectivity(predicateSelectivity(sp.having), rows)
+			}
 			logicalRows = rows
 		}
 		plan = wrapEstimatedPlan(plan, rows, logicalRows, local)

@@ -650,7 +650,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   and independently computed results across memory, disk and forced spill.
   Conditional keys include a guarded divisor, NULL and UNKNOWN fallthrough,
   and results from a separate column. Check sums of the original inputs and
-  interrupt a grouped scan under a small cost limit.
+  interrupt a grouped scan under a small cost limit. A matching sign test
+  on SUM in HAVING must agree with summing the same values plus zero,
+  including a mixed NULL bucket that can either pass or fail the test.
 - **Streaming and grouped aggregates.** `unnest_fold` compares lateral integer arrays across a batch boundary with expression inputs. `late_join` compares pre-join exact totals to a computed-key join and checks PK-dependent grouping and substring predicates against equivalent expressions. Both run in memory and on disk.
 - **Covered today** (one scenario each): **pushdown** — point-lookup (`pk = K`) and range
   (`pk BETWEEN a AND b`) on an integer primary key; **limit** — `LIMIT` short-circuit, where the

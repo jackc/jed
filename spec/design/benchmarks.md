@@ -4824,3 +4824,10 @@ tests the condition on a different column and sorts groups after HAVING.
 `full_scan_egroup_case_pair` filters first and uses the second key's
 nullable divisor as a summand. Check the logical costs and cardinalities
 independently of physical decoder counts.
+
+Pair `control_pkeys_case` with `control_pkeys_case_analyzed` to measure
+the [conditional group estimate](estimator.md#74-conditional-integer-keys-and-correlated-having).
+Both use the same rows and query. The second runs `ANALYZE` on the two
+input columns during setup. Compare estimated and actual rows **at the
+aggregate**, before the final limit obscures the difference. Each query
+creates 16,385 groups. The NULL group fails HAVING, leaving 16,384 to sort.

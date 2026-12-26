@@ -22,6 +22,48 @@ fn estimate_pow(base: i64, exponent: usize) -> i64 {
     (0..exponent).fold(1, |total, _| sat_mul(total, base))
 }
 
+struct ConditionalGroups {
+    groups: i64,
+    passing: Option<i64>,
+}
+
+fn integer_comparison(expr: &RExpr) -> Option<(usize, CmpOp, i64)> {
+    let RExpr::Compare {
+        op,
+        lhs,
+        rhs,
+        kreg: None,
+        collation: None,
+    } = expr
+    else {
+        return None;
+    };
+    match (&**lhs, &**rhs) {
+        (RExpr::Column(slot), RExpr::ConstInt(n)) => Some((*slot, *op, *n)),
+        _ => None,
+    }
+}
+
+// HAVING references the finalized row. Match the aggregate's original
+// input, not the grouped output slot, against the CASE guard.
+fn same_sign_sum(sp: &SelectPlan, column: usize, sign: CmpOp) -> bool {
+    let Some((slot, op, 0)) = sp.having.as_ref().and_then(integer_comparison) else {
+        return false;
+    };
+    let Some(agg) = slot
+        .checked_sub(sp.group_keys.len())
+        .and_then(|i| sp.agg_specs.get(i))
+    else {
+        return false;
+    };
+    op == sign
+        && matches!(op, CmpOp::Gt | CmpOp::Lt)
+        && matches!(agg.plan, AggPlan::SumInt | AggPlan::SumDecimal)
+        && !agg.distinct
+        && agg.filter.is_none()
+        && matches!(agg.operand, Some(RExpr::Column(c)) if c == column)
+}
+
 fn estimate_window_rows(mut rows: i64, limit: Option<i64>, offset: Option<i64>) -> i64 {
     rows = rows.clamp(0, MAX_ESTIMATE);
     if let Some(offset) = offset {
@@ -604,6 +646,75 @@ impl Engine {
         let window = SubstringWindow::new(start, Some(length))?;
         let ndv = st.substring_ndv(&window)?;
         Some((rel.offset, sat_add(ndv, i64::from(st.null_rows > 0))))
+    }
+
+    /// One nullable CASE key (estimator.md §7.4). Price the group table
+    /// before applying the correlation between the guard and HAVING.
+    fn conditional_groups(&self, sp: &SelectPlan, input: i64) -> Option<ConditionalGroups> {
+        let [key] = sp.group_keys.as_slice() else {
+            return None;
+        };
+        if sp.rels.len() != 1 || sp.group_sets.len() != 1 {
+            return None;
+        }
+        let slot = Self::estimate_group_expr_slot(sp, *key)?;
+        let RExpr::Case {
+            arms,
+            els,
+            coerce_decimal: false,
+        } = &sp.group_exprs[slot]
+        else {
+            return None;
+        };
+        let [(guard, result)] = arms.as_slice() else {
+            return None;
+        };
+        if !matches!(**els, RExpr::ConstNull) {
+            return None;
+        }
+        let (test, op, threshold) = integer_comparison(guard)?;
+        let (source, divisor) = match result {
+            RExpr::Column(c) => (*c, 1),
+            RExpr::Arith {
+                op: ArithOp::Div,
+                lhs,
+                rhs,
+                result,
+                kreg: None,
+            } if result.is_integer() => match (&**lhs, &**rhs) {
+                (RExpr::Column(c), RExpr::ConstInt(d)) if *d > 0 => (*c, *d),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (rel, col) = self.estimate_base_column(sp, source)?;
+        let guard_col = rel.table.columns.get(test.checked_sub(rel.offset)?)?;
+        let Type::Scalar(ty) = rel.table.columns[col].ty else {
+            return None;
+        };
+        if source == test || !guard_col.ty.is_integer() || !ty.is_integer() {
+            return None;
+        }
+        let taken = estimate_rows(&self.estimate_predicate_selectivity(sp, guard, None), input);
+        let stats = current_column_population(&rel, col, self);
+        let nonnull = stats.as_ref().map_or(taken, |s| {
+            ceil_estimate_mul_div(taken, s.nonnull_rows, s.rows)
+        });
+        let buckets = if divisor == 1 && rel.table.pk_indices() == [col] {
+            nonnull
+        } else if let Some(ndv) = stats.and_then(|s| s.quotient_ndv(divisor)) {
+            ndv.min(nonnull)
+        } else {
+            // The full signed domain can span 2^64 values. Cap by the
+            // selected population before taking the midpoint.
+            let span = i128::from(ty.max() / divisor) - i128::from(ty.min() / divisor) + 1;
+            ((span.min(i128::from(nonnull)) + 1) / 2) as i64
+        };
+        Some(ConditionalGroups {
+            groups: buckets + i64::from(nonnull < input),
+            passing: (threshold == 0 && same_sign_sum(sp, test, op))
+                .then_some(buckets + i64::from(nonnull < taken)),
+        })
     }
 
     // Preserve known buckets even when another key has no statistics.
@@ -1894,6 +2005,7 @@ impl Engine {
 
         if sp.is_agg {
             let input_rows = plan.root.rows;
+            let conditional = self.conditional_groups(sp, input_rows);
             let mut rows = 0;
             let mut local = [0; ESTIMATOR_UNIT_COUNT];
             for set in &sp.group_sets {
@@ -1904,7 +2016,10 @@ impl Engine {
                 } else {
                     &set.key_cols
                 };
-                let groups = self.estimate_buckets(sp, keys, input_rows, None);
+                let groups = conditional.as_ref().map_or_else(
+                    || self.estimate_buckets(sp, keys, input_rows, None),
+                    |c| c.groups,
+                );
                 rows = sat_add(rows, groups);
                 if !keys.is_empty() {
                     local[UNIT_STATE_ENTRY] = sat_add(local[UNIT_STATE_ENTRY], groups);
@@ -1977,7 +2092,9 @@ impl Engine {
                     local[UNIT_OPERATOR_EVAL],
                     sat_mul(estimator_operator_nodes(Some(having)), rows),
                 );
-                rows = estimate_rows(&estimator_predicate_selectivity(Some(having)), rows);
+                rows = conditional.and_then(|c| c.passing).unwrap_or_else(|| {
+                    estimate_rows(&estimator_predicate_selectivity(Some(having)), rows)
+                });
                 logical_rows = rows;
             }
             plan = EstimatedPlan::wrap(plan, rows, logical_rows, local);

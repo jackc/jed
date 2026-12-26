@@ -506,7 +506,8 @@ the plan contract; the chosen plan still returns identical rows.
   assumption for correlated keys. An integer remainder by a small positive
   literal divisor D has at most 2D buckets including NULL (signed residues).
   Use that bound when 2D fits the first unknown key budget. Other grouping
-  expressions lack NDV facts except for the bounded text projection in §7.3.
+  expressions lack NDV facts except for the bounded text projection in §7.3
+  and the conditional integer key in §7.4.
   Refine the product for skewed keys as described there.
 - Plain DISTINCT over bare input columns uses the grouping rule. With a
   computed projection use the default product capped by input rows.
@@ -573,6 +574,47 @@ products throughout. There are at most four partitions. This keeps
 rare combinations from borrowing rows from frequent ones while retaining
 the unsplit estimate for uniform data. The approximation assumes independent
 frequencies across columns and cannot recover an arbitrary joint distribution.
+
+### 7.4 Conditional integer keys and correlated HAVING
+
+Consider a single base table with one grouping set and a sole key of
+the form `CASE WHEN v op C THEN K ELSE NULL END`. An implicit NULL
+else qualifies. Use ordinary signed integer columns, a comparison with
+an integer constant, and a different column `k` for K, either bare or
+divided by a positive integer constant D. Use D = 1 for the bare column.
+Require built-in operations and resolved integer literals. Keep the
+ordinary estimates for other shapes. This rule estimates group counts
+only. It never changes execution, removes a predicate or proves a bound.
+
+1. For N input rows, estimate the number T taking the THEN arm by the
+   ordinary statistics-aware comparison rule on N. Treat the columns as
+   independent. Estimate A non-NULL results among T by scaling T by the
+   current non-NULL fraction of k, rounding up. Without statistics use A = T.
+   Zero input produces zero groups.
+2. Estimate distinct non-NULL keys B, capped at A. For D = 1 a single-column
+   primary key contributes A. With a current NDV, start with that count.
+   For D > 1 project the bounded MCV values and histogram endpoints with
+   signed truncation toward zero. When the MCVs cover the population, cap
+   by the number of distinct projected values. Otherwise, if a histogram
+   exists, cap by the inclusive span of the projected observations, including
+   the MCVs. Use a wide temporary for the span and saturate. These bounds
+   from a sample or retained statistics are estimates.
+3. Without NDV or uniqueness information, the number of distinct keys
+   could range from one to U for a nonempty arm. U is the smaller of A
+   and the inclusive quotient span of the source layout's signed extrema.
+   Use the midpoint rounded down, `ceil(U/2)`, or zero when A is zero.
+   This scale-dependent fallback can overestimate repeated values or
+   underestimate nearly unique ones. Prefer ANALYZE for skewed data.
+4. Count B plus one NULL group if A < N. Use this pre-HAVING estimate
+   for group state and HAVING evaluation. For a strict `v > 0` guard
+   and a sole `HAVING sum(v) > 0`, each non-NULL key necessarily passes.
+   The same holds with both comparisons reversed to `< 0`. Match the
+   resolved aggregate slot, the same input column and an ordinary unfiltered,
+   non-DISTINCT integer sum. Use B survivors plus one if A < T (selected
+   rows with a NULL key might make the mixed NULL group pass). With no
+   selected NULLs the NULL group contains only rejected rows and cannot
+   pass. For every other HAVING apply its usual selectivity to the full
+   group count. Sort and LIMIT use the resulting survivor count.
 
 ## 8. Estimating runtime units
 
