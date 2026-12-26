@@ -27,6 +27,23 @@ test('browse by category, find an alias and follow it to the canonical command',
   await expect(page.getByTestId('result-rows')).toHaveText('3');
 });
 
+test('a filter set before the page loads its scripts survives', async ({ page }) => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route('**/_app/**/*.js', async (route) => {
+    await held;
+    await route.continue();
+  });
+  await page.goto('./docs/reference/statements/', { waitUntil: 'commit' });
+  const index = page.getByTestId('reference-index');
+  await index.getByRole('checkbox').check();
+  await index.getByRole('searchbox').fill('start transaction');
+  release();
+  await expect(index.getByRole('heading', { name: 'Transactions' })).toBeVisible();
+  await expect(index.getByRole('checkbox')).toBeChecked();
+  await expect(index.getByRole('searchbox')).toHaveValue('start transaction');
+});
+
 test('SQL keyword contexts separate executable forms from other parser terms', async ({ page }) => {
   await page.goto('./docs/reference/keywords/');
   const filter = page.getByRole('searchbox', { name: 'Filter keywords' });

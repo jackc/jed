@@ -5,8 +5,10 @@
   let { data }: { data: PageData } = $props();
   let query = $state('');
   let grouped = $state(false);
+  // The first load has no `from`. Its callback runs after the scripts start, so resetting there would
+  // discard a filter typed into the prerendered page.
   afterNavigate(({ from, to }) => {
-    if (from?.url.pathname !== to?.url.pathname) {
+    if (from && from.url.pathname !== to?.url.pathname) {
       query = '';
       grouped = false;
     }
