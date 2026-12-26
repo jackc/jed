@@ -4,9 +4,8 @@
 // impl/go rewrite.go. (The executor.ts ↔ rewrite.ts function cycle follows the optimize.ts
 // precedent.)
 //
-// The predicate rewrite owns three decisions, recorded in plan.pushdown and never by mutating
-// plan.filter or a join's ON (the complete predicates stay the input every access-path detector and
-// estimator rule reads):
+// The predicate rewrite keeps the complete WHERE and authored ON trees for access proofs. It
+// can fill an empty CROSS edge with WHERE equalities and records the remaining split in plan.pushdown:
 //
 //   - contradiction: the WHERE's top-level AND-chain is provably never TRUE from plan-time
 //     literals alone, so no relation is read and the FROM produces no rows (planner.md §3.1);
@@ -21,7 +20,8 @@
 // below a grouped SELECT's grouping (bodyPushes).
 
 import type { JoinKind } from "./ast.ts";
-import type { PlanRel, QueryPlan, RExpr, ResolvedType, SelectPlan } from "./executor.ts";
+import type { PlanRel, QueryPlan, RExpr, ResolvedType, ScopeRel, SelectPlan } from "./executor.ts";
+import { hashJoinKeyType } from "./optimize.ts";
 import {
   estimatorComparisonParts,
   estimatorComparisonSatisfied,
@@ -55,7 +55,7 @@ export type WherePushdown = {
   whereSplit: boolean;
   residual: RExpr | null;
   // owners records, per top-level WHERE conjunct in source order, whether it moved (>= 0: the
-  // relation it moved to; -1: residual). The uncorrelated-subquery fold replaces a folded conjunct
+  // relation or its incoming edge; -1: residual). The uncorrelated-subquery fold replaces a folded conjunct
   // node rather than overwriting it in place (Go/Rust do), so refreshPushdownResiduals rebuilds the
   // residuals from the folded predicates.
   owners: number[];
@@ -139,10 +139,54 @@ function contradictionPushdown(): WherePushdown {
   };
 }
 
+// Bind each empty CROSS edge to its first eligible earlier relation. Include all keys
+// for that pair, leaving other partners in WHERE so the edge can become ready early.
+function whereJoinEdges(
+  plan: SelectPlan,
+  rels: ScopeRel[],
+  terms: RExpr[],
+): Map<RExpr, number> | null {
+  if (
+    !terms.length ||
+    terms.length > 64 ||
+    !plan.joins.some((j) => j.kind === "cross" && j.on === null) ||
+    plan.rels.some((r) => r.srf || r.lateral || r.derived || r.cte !== undefined) ||
+    plan.joins.some(
+      (j) => (j.kind !== "inner" && j.kind !== "cross") || (j.on && !pushdownSafe(j.on)),
+    ) ||
+    !terms.every(pushdownSafe)
+  )
+    return null;
+  const moved = new Map<RExpr, number>();
+  const partner = new Map<number, number>();
+  for (const c of terms) {
+    if (c.kind !== "compare" || c.op !== "eq" || c.lhs.kind !== "column" || c.rhs.kind !== "column")
+      continue;
+    const x = relationOfSlot(plan, c.lhs.index);
+    const y = relationOfSlot(plan, c.rhs.index);
+    if (x < 0 || y < 0 || x === y) continue;
+    const earlier = Math.min(x, y);
+    const later = Math.max(x, y);
+    const edge = plan.joins[later - 1]!;
+    if (
+      partner.has(later)
+        ? partner.get(later) !== earlier
+        : edge.kind !== "cross" || edge.on !== null
+    )
+      continue;
+    if (!hashJoinKeyType(rels, c.lhs.index, c.rhs.index)) continue;
+    partner.set(later, earlier);
+    edge.kind = "inner";
+    edge.on = andConjunct(edge.on, c);
+    moved.set(c, later);
+  }
+  return moved;
+}
+
 // rewriteWhere is the stage-2 driver: contradiction detection first (it subsumes pushdown), then
 // ON pushdown (join order) and WHERE pushdown, whose moved conjuncts are collected in that source
 // order. A plan without a WHERE or an ON is untouched.
-export function rewriteWhere(plan: SelectPlan): void {
+export function rewriteWhere(plan: SelectPlan, rels: ScopeRel[]): void {
   const conjuncts: RExpr[] = [];
   if (plan.filter !== null) {
     estimatorFlattenBoolean(plan.filter, "and", conjuncts);
@@ -151,6 +195,7 @@ export function rewriteWhere(plan: SelectPlan): void {
       return;
     }
   }
+  const edges = whereJoinEdges(plan, rels, conjuncts);
   const bodies = plan.rels.map(bodyPushable);
   // target decides the form a pushdown-safe single-relation conjunct takes (planner.md §3.2):
   // into a body-pushable derived body when every referenced output is a bare body column, else
@@ -205,6 +250,12 @@ export function rewriteWhere(plan: SelectPlan): void {
   const owners: number[] = [];
   const nullable = prefixNullable; // after the loop: every relation an outer join NULL-extends
   for (const c of conjuncts) {
+    const edge = edges?.get(c);
+    if (edge !== undefined) {
+      whereSplit = true;
+      owners.push(edge);
+      continue;
+    }
     const ri = conjunctSingleRelation(plan, c);
     if (ri >= 0 && !nullable[ri]) {
       const p = target(c, ri);
@@ -219,7 +270,7 @@ export function rewriteWhere(plan: SelectPlan): void {
     owners.push(-1);
     residual = andConjunct(residual, c);
   }
-  if (pushes.length === 0) return;
+  if (pushes.length === 0 && !whereSplit) return;
   const pd: WherePushdown = {
     contradiction: false,
     relFilters: plan.rels.map(() => null),

@@ -426,6 +426,11 @@ impl IntegerSum {
         Decimal::from_unscaled_i128(self.0.sum, 0)
     }
 
+    pub fn payload_change(&self) -> i64 {
+        let (old, new) = self.0.payload();
+        new as i64 - old as i64
+    }
+
     pub fn add(&mut self, value: i64) -> Result<i64> {
         self.0
             .add(i128::from(value), Self::INPUT)

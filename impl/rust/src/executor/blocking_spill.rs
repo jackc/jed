@@ -747,6 +747,77 @@ impl Engine {
         Ok(out)
     }
 
+    /// Depth-first traversal of an all-indexed inner chain (memory.md §6.6).
+    /// Each open reader owns its spool and charge. The scratch row holds
+    /// only the current path, and only a completed path enters the result.
+    fn indexed_join_chain(
+        &self,
+        plan: &SelectPlan,
+        driver: RowSpool,
+        env: &EvalEnv,
+        rel_work: &mut [i64],
+        meter: &mut Meter,
+    ) -> Result<RowSpool> {
+        let order = &plan.phys.relation_order;
+        let ons = plan.join_ons();
+        let mut row = super::exec_emit::place_physical_relation_row(plan, order[0], &Vec::new());
+        let mut stack = Vec::with_capacity(order.len());
+        stack.push(driver.into_reader()?);
+        let mut out = self.blocking_spool();
+        let mut prefix = meter.accrued;
+        let mut counts = vec![0usize; order.len()];
+        let mut on_work = vec![0i64; order.len()];
+        'path: while !stack.is_empty() {
+            let depth = stack.len() - 1;
+            let rel = &plan.rels[order[depth]];
+            let slots = &mut row[rel.offset..rel.offset + rel.col_count];
+            let Some(mut values) = stack[depth].next()? else {
+                slots.fill(Value::Null);
+                stack.pop();
+                continue;
+            };
+            slots.swap_with_slice(&mut values);
+            drop(values);
+            if depth != 0 {
+                meter.join_pair(false)?;
+                let before = meter.accrued;
+                for &i in &plan.phys.join_steps[depth - 1].on_indices {
+                    if let Some(on) = &ons[i]
+                        && !on.eval_filter(&row, env, meter)?
+                    {
+                        on_work[depth] += meter.accrued - before;
+                        continue 'path;
+                    }
+                }
+                on_work[depth] += meter.accrued - before;
+                counts[depth] += 1;
+            }
+            if depth + 1 == order.len() {
+                out.push(row.clone())?;
+                continue;
+            }
+            let inner = order[depth + 1];
+            let before = meter.accrued;
+            let rows = self.materialize_rel(
+                plan, inner, env.params, env.outer, &row, env.rng, env.ctes, meter,
+            )?;
+            rel_work[inner] += meter.accrued - before;
+            let matches = self.spool_materialized(rows, &plan.rel_masks[inner], meter)?;
+            stack.push(matches.into_reader()?);
+        }
+        // The caller records the last join. Reconstruct the logical
+        // intermediate prefixes independently of physical interleaving.
+        if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+            for depth in 1..order.len() - 1 {
+                prefix += rel_work[order[depth]] + on_work[depth];
+                profile
+                    .record_meter("Nested Loop".into(), prefix)
+                    .emitted(counts[depth]);
+            }
+        }
+        Ok(out)
+    }
+
     fn blocking_join_steps(
         &self,
         plan: &SelectPlan,
@@ -764,6 +835,26 @@ impl Engine {
             (0..plan.rels.len()).collect()
         };
         let driver = order[0];
+        if physical
+            && (3..=64).contains(&order.len())
+            && count + 1 == order.len()
+            && order[1..]
+                .iter()
+                .all(|&i| plan.phys.rel_inl_bounds[i].is_some())
+            && plan
+                .rels
+                .iter()
+                .all(|r| !r.lateral && r.srf.is_none() && r.cte.is_none() && r.derived.is_none())
+            && plan
+                .joins
+                .iter()
+                .all(|j| matches!(j.kind, JoinKind::Inner | JoinKind::Cross))
+            && plan.safe_join_ons()
+            && plan.filter.get().is_none_or(rewrite::pushdown_safe)
+        {
+            let input = std::mem::replace(&mut inputs[driver], self.blocking_spool());
+            return self.indexed_join_chain(plan, input, env, rel_work, meter);
+        }
         // Each join evaluates only its residual ON after an ON pushdown (planner.md §3.3).
         let join_ons = plan.join_ons();
         let mut rows = self.blocking_spool();

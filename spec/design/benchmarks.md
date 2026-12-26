@@ -23,6 +23,50 @@ is the permanent blocking-sort top-k lane: one million fixed
 rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memory payoff. This document is the
 canonical record for the `bench/` subsystem.
 
+### Join and reuse diagnostics
+
+Pair `hash_join_where` with `hash_join_equijoin` to measure the same
+fan-out with the key in WHERE or ON. `hash_join_where_chain` uses three
+small inputs so missing a key exposes a large cross product. Keep the
+integer, UUID and bytea aggregate joins and the indexed three- and
+five-input cases as controls for execution with limits enabled.
+
+For the [automatic preparation experiment](plan-controls-investigation.md#automatic-preparation-is-independent),
+compare ordinary session queries with a session-local, exact-text LRU of
+ordinary prepared statements. Bound both entries and retained SQL bytes.
+Measure changing parameters, repeated multiway joins, one-shot churn, mixed
+traffic, eviction and invalidation after writes. Verify per-call results
+and cost against fresh queries. Report key bytes separately from the
+unknown heap cost of the parsed and planned statements.
+
+For semi-join and anti-join experiments, pair EXISTS with counting distinct
+matching primary keys, and NOT EXISTS with a left join rejecting a non-null
+match marker. Include duplicates, misses and NULL keys. Compare with and
+without a supporting index. Record SQL, cost, plan and cold and reused
+statement times, checking matching results before comparing performance.
+
+`mise run bench:existence` uses 256 parents, 96 with five children each,
+plus two children with NULL foreign keys. PostgreSQL gives 96 matches
+and 160 misses. The primary key on the parent and explicit rejection of
+NULL child keys make the membership controls equivalent here. In particular,
+an unfiltered nullable NOT IN is not a general replacement for NOT EXISTS.
+
+The initial cost-limited run showed a 60–199× gap between an unindexed
+correlated EXISTS and set membership on reused statements. The child
+index narrowed the gap to 1.8–8.1×. Without the index, NOT EXISTS took
+53–138× as long as the NULL-safe membership control. Counting distinct
+parent keys after the join took 2.1–5.9× as long as membership. The
+membership control for misses also ran faster than its charge suggested
+(83,575 units versus 9,745 for the outer join, with lower elapsed time
+on Rust and TypeScript). Treat costs and elapsed times as separate evidence.
+
+Investigate decorrelating safe equality predicates into a single key
+set and probing for presence or absence. A duplicate-insensitive consumer
+can stop at the first qualifying match only when extra matches cannot
+affect any output or observable expression. Preserve residual conditions,
+NULL rules, errors, memory and spill bounds. These comparisons use existing
+SQL forms and do not establish a general rewrite.
+
 ### Cost calibration
 
 `mise run bench:cost` measures the three native Jed drivers sequentially with
@@ -4629,6 +4673,14 @@ sparse hash join until the end of the chain. The optional `join_sparse_probes`
 case compares probing a filtered secondary index first with probing a dense
 primary key first, on the same 100 outer keys. The optional `issues_release`
 case uses the indexed medium issue tracker and fixes all ten accesses.
+Three opt-in controls share that edited plan and vary only the release
+query's WHERE clause. Use explicit organization-local ranges for all three.
+`issues_release_light` and `issues_release_dense` contrast the same label
+and release in organizations with different numbers of assignments and
+labels per issue. `issues_release_rare` changes only the label in the dense
+case. Compare each with its own ordinary plan, verify its own answer and
+record the intermediate row counts. Keep the original SQL and the ordinary
+workload case list unchanged.
 Fixtures are in `bench/corpus/plan-requests.toml`. The runner supports
 these parameter-free, integer-output queries. Save the statement, setup
 or dataset fingerprint, limits, choices, source revision and raw results

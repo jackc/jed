@@ -64,9 +64,9 @@ NULL
 4
 NULL
 
-# The sibling predicate comes from WHERE. Each GiST probe filters out s.id <= 2
-# at the seat scan. This avoids a full product.
-# cost: 219
+# The WHERE equality now competes as an ON edge. The planner prefers
+# hashing the four probes and scanning seats with the id filter.
+# cost: 267
 query II nosort
 SELECT p.id, s.id
 FROM room_probe p CROSS JOIN seat s

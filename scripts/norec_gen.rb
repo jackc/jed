@@ -3173,7 +3173,7 @@ def gen_hash_join(seed)
   multi = inner.select { |_aid, _bid, ax, bx| ax == bx }
   flat = ->(rows) { rows.flat_map { |aid, bid, _ax, _bx| [aid.to_s, sqlv.call(bid)] } }
 
-  req = HASH_JOIN_REQ + %w[cast.explicit query.group_by query.group_by_expr query.order_by_expr maintenance.analyze
+  req = HASH_JOIN_REQ + %w[query.comma_from query.cross_join cast.explicit query.group_by query.group_by_expr query.order_by_expr maintenance.analyze
                            expr.like expr.text_concat types.text types.i64 resource.query_memory
                            resource.cost_metering resource.cost_limit query.order_by_topk query.limit
                            query.offset expr.nullif expr.decimal_arithmetic query.cte query.table_alias
@@ -3240,6 +3240,25 @@ def gen_hash_join(seed)
   out << "# INNER: hash equality versus expression-key nested loop"
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id, b.id", flat.call(inner))
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON (a.k + 0) + 0 = b.k ORDER BY a.id, b.id", flat.call(inner))
+
+  # Compare WHERE edges, hash aggregation and an indexed tail to the
+  # independently enumerated matches, including NULL keys and fan-out.
+  extrema = [inner.size.to_s, sqlv.call(inner.map { |r| r[1] }.max),
+             sqlv.call(inner.empty? ? nil : inner.sum { |r| r[1] })]
+  ["a, b WHERE a.k=b.k", "a JOIN b ON a.k=b.k", "a CROSS JOIN b WHERE a.k+0+0=b.k"].each do |from|
+    out << "# max_cost: 100000"
+    q(out, "III", "SELECT count(*),max(b.id),sum(b.id) FROM #{from}", extrema)
+  end
+  ["a, b, a c WHERE a.k=b.k AND b.x=c.x AND a.id=c.id",
+   "a JOIN b ON a.k=b.k AND a.x=b.x"].each do |from|
+    q(out, "II", "SELECT a.id,b.id FROM #{from} ORDER BY a.id,b.id", flat.call(multi))
+  end
+  ["trips t JOIN zones z ON t.z=z.id JOIN zones y ON z.id=y.id WHERE t.id<=24",
+   "trips t WHERE t.id<=24 AND t.z<>3"].each do |from|
+    out << "# max_cost: 100000"
+    out << "# max_query_memory_bytes: 4000000"
+    q(out, "I", "SELECT count(*) FROM #{from}", ["18"])
+  end
 
   out << "# LEFT: unmatched probes stay in left order"
   q(out, "II", "SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.id, b.id", flat.call(left))
@@ -6992,7 +7011,7 @@ def gen_join_comm(seed)
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id, b.id", exp)
   out << "# INNER JOIN, b then a (commute) — MUST match"
   q(out, "II", "SELECT a.id, b.id FROM b JOIN a ON a.k = b.k ORDER BY a.id, b.id", exp)
-  out << "# CROSS JOIN + WHERE filter (Cartesian product, residual equality) — MUST match"
+  out << "# CROSS JOIN + WHERE equality edge — MUST match"
   q(out, "II", "SELECT a.id, b.id FROM a CROSS JOIN b WHERE a.k = b.k ORDER BY a.id, b.id", exp)
   out << "# CROSS JOIN, b then a + WHERE — MUST match"
   q(out, "II", "SELECT a.id, b.id FROM b CROSS JOIN a WHERE a.k = b.k ORDER BY a.id, b.id", exp)

@@ -40,3 +40,20 @@ request = [
   "6 inl@5 pk",
   "7 inl@6 btree:ix_memberships_person_id",
 ]
+
+# Hold the ten joins, projection, grouping, ordering and edited plan fixed.
+# Each control restricts people and projects to exactly one organization.
+[issues_release.controls.light]
+checksum = "9b6a9217feed8239"
+predicate = """o.id=1 AND t.org_id=1 AND l.org_id=1 AND u.id BETWEEN 1 AND 40 AND a.person_id BETWEEN 1 AND 40
+AND m.project_id BETWEEN 1 AND 10 AND m.milestone_name='Release 2' AND l.label_name='bug'"""
+
+[issues_release.controls.dense]
+checksum = "2713769a8522ec75"
+predicate = """o.id=2 AND t.org_id=2 AND l.org_id=2 AND u.id BETWEEN 41 AND 80 AND a.person_id BETWEEN 41 AND 80
+AND m.project_id BETWEEN 11 AND 20 AND m.milestone_name='Release 2' AND l.label_name='bug'"""
+
+[issues_release.controls.rare]
+checksum = "7a800433d40b3fe7"
+predicate = """o.id=2 AND t.org_id=2 AND l.org_id=2 AND u.id BETWEEN 41 AND 80 AND a.person_id BETWEEN 41 AND 80
+AND m.project_id BETWEEN 11 AND 20 AND m.milestone_name='Release 2' AND l.label_name='feature'"""

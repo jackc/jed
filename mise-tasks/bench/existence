@@ -1,0 +1,69 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Compare semi-join, anti-join and duplicate elimination strategies with and without indexes"
+#MISE depends=["ts:lock_build"]
+#USAGE flag "--smoke" help="Check answers and profiles only"
+#USAGE flag "--time-ms <ms>" help="Target milliseconds per pass (default 100)"
+
+require_relative "../../scripts/lib/bench_plans"
+
+# 96 of 256 parents have five children each. NULL child keys must not
+# poison NOT IN. The parent primary key is unique and non-null.
+setup = [
+  "CREATE TABLE parents (id bigint PRIMARY KEY)",
+  "CREATE TABLE children (id bigint PRIMARY KEY, pid bigint)",
+  "INSERT INTO parents SELECT g FROM generate_series(1,256) AS g",
+  "INSERT INTO children SELECT g,g%96+1 FROM generate_series(1,480) AS g",
+  "INSERT INTO children VALUES (481,NULL),(482,NULL)"
+]
+predicate = "EXISTS (SELECT 1 FROM children c WHERE c.pid=p.id)"
+membership = "IN (SELECT pid FROM children WHERE pid IS NOT NULL)"
+queries = {
+  semi: {
+    correlated: "SELECT count(*) FROM parents p WHERE #{predicate}",
+    membership: "SELECT count(*) FROM parents p WHERE p.id #{membership}",
+    distinct: "SELECT count(DISTINCT p.id) FROM parents p JOIN children c ON c.pid=p.id"
+  },
+  anti: {
+    correlated: "SELECT count(*) FROM parents p WHERE NOT #{predicate}",
+    membership: "SELECT count(*) FROM parents p WHERE p.id NOT #{membership}",
+    unmatched: "SELECT count(*) FROM parents p LEFT JOIN children c ON c.pid=p.id WHERE c.id IS NULL"
+  }
+}
+ms = ENV["usage_smoke"] == "true" ? 0 : BenchRun.time_ms(ENV.fetch("usage_time_ms", "100"))
+limits = BenchRun.limits(true, "512")
+env = limits.to_h { |key, value| [key.upcase, value.to_s] }
+index = "CREATE INDEX children_pid ON children(pid)"
+BenchRun.lock do
+  BenchPlans.build
+  dir = "bench/results/existence-#{Tasks.stamp}-#{Process.pid}"
+  FileUtils.mkdir_p(dir)
+  warn "Results in #{dir}"
+  BenchRun.write("#{dir}/run.json", JSON.pretty_generate(BenchRun.source.merge(
+    time_ms: ms, limits: limits, setup: setup, index: index, queries: queries)))
+  fields = %w[case index variant core estimated actual]
+  fields += %w[prepare_us planning_est_us first_use_us reuse_us] if ms.positive?
+  report = [fields.join("\t")]
+  queries.each do |name, variants|
+    # PostgreSQL returns 96 matching and 160 unmatched parents.
+    answer = {semi: "26daa034dad116df", anti: "2e87f46511070a83"}.fetch(name)
+    [false, true].each do |indexed|
+      variants.each do |variant, sql|
+        query = {setup: indexed ? setup + [index] : setup, sql: sql}
+        expected = nil
+        BenchPlans::DRIVERS.each do |core, driver|
+          label = [name, indexed, variant, core].join("-")
+          result, times = BenchPlans.run(driver, env, ms, query, [], label)
+          BenchRun.write("#{dir}/#{label}.json", JSON.pretty_generate(result.merge(times_ns: times)))
+          expected ||= result
+          abort "#{label} answer mismatch" unless result[:rows] == 1 && result[:checksum] == answer
+          abort "#{label} profile mismatch" unless expected == result
+          root = result.fetch(:nodes).first
+          report << [name, indexed, variant, core, root[2], root[3], *BenchPlans.summary(times)].join("\t")
+        end
+      end
+    end
+  end
+  BenchRun.write("#{dir}/report.tsv", report.join("\n") + "\n")
+  puts report
+end

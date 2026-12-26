@@ -8,11 +8,12 @@ import (
 // Match ordinals stay in probe/bucket order until all spill decisions
 // and residual checks are complete. The pair itself is in FROM order.
 type joinPositions struct {
-	inputs  [2]*typedRelation
-	driver  int
-	pairs   [][2]int
-	order   []int
-	project []*rExpr // direct column projections can return the final row
+	inputs    [2]*typedRelation
+	driver    int
+	pairs     [][2]int
+	aggregate *typedReader
+	order     []int
+	project   []*rExpr // direct column projections can return the final row
 
 	remaining, fixed, keyWidth int64
 	keyBytes                   int64
@@ -29,7 +30,7 @@ func newJoinPositions(inputs []*rowSpool, driver int, types []colType, order []o
 		keyWidth:  int64(len(order)) * memoryValue,
 	}
 	for j, t := range types {
-		if t.DecSlot != 0 || t.Scalar.IsText() {
+		if t.DecSlot != 0 || t.Scalar.IsText() || retainedBinary(&t) {
 			r.payload = append(r.payload, j)
 		}
 	}
@@ -40,6 +41,64 @@ func newJoinPositions(inputs []*rowSpool, driver int, types []colType, order []o
 		}
 	}
 	return r
+}
+
+// A direct integer reduction can omit the columns used solely by ON.
+// Other reductions keep the complete row for their later passes.
+func (r *typedReader) aggregatePositions(types []colType) bool {
+	if len(r.plan.groupKeys) != 0 || r.plan.postJoinFilter() != nil || r.countKey != nil {
+		return false
+	}
+	for _, in := range r.inputs {
+		if !types[in.column].Scalar.IsInteger() {
+			return false
+		}
+	}
+	return true
+}
+
+// Once both logical spools fit, the ungrouped reduction only reads its
+// bound input columns. Preserve the full charge and every match ordinal,
+// but never copy the join keys or unused payloads into the result blocks.
+func (s *rowSpool) gatherAggregate(m *costMeter) error {
+	pairs := s.pairs
+	r := pairs.aggregate
+	r.count = len(pairs.pairs)
+	r.retained = int64(s.budget) - pairs.remaining
+	r.source.n = r.count
+	for rest := pairs.pairs; len(rest) > 0; {
+		if err := m.Poll(); err != nil {
+			return err
+		}
+		n := min(typedBatchRows, len(rest))
+		b := typedBlock{rows: n, columns: make([]batchColumn, len(r.source.types))}
+		// The ordinary fold may read a row after a group-state spill.
+		// Absent slots must still be well-formed NULLs on that path.
+		for j := range b.columns {
+			for i := range b.columns[j].nulls {
+				b.columns[j].nulls[i] = 0xff
+			}
+		}
+		for _, in := range r.inputs {
+			j := in.column
+			col := &b.columns[j]
+			col.init(r.batch.columns[in.expr.slot].class)
+			clear(col.nulls[:])
+			for i, pair := range rest[:n] {
+				src, pos := pairs.slot(pair, j)
+				if src == nil {
+					col.put(i, NullValue())
+				} else {
+					col.copySlot(i, src, pos)
+				}
+			}
+		}
+		r.source.blocks = append(r.source.blocks, b)
+		rest = rest[n:]
+	}
+	s.pairs, s.native = nil, r
+	s.count, s.bytes = int64(r.count), int(r.retained)
+	return nil
 }
 
 func (r *joinPositions) slot(pair [2]int, j int) (*batchColumn, int) {
@@ -91,7 +150,7 @@ func (r *joinPositions) size(pair [2]int) (row, decorated int64) {
 	return row, decorated
 }
 
-// Budget the widest phase, the sort run including keys. On overflow
+// Budget the widest phase, including sort keys for ordered joins. On overflow
 // restore the ordinary joined spool, whose own (smaller) admission size
 // determines the exact row that spills. No predicate is run twice.
 func (s *rowSpool) pushPair(probe, build int) error {

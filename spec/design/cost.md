@@ -1821,6 +1821,14 @@ is pinned here because, with no reference implementation, the count is a cross-c
   iteration order — running/left side outer in PK order, right side inner in PK order, left-deep —
   is fixed so the per-combination evals accrue in the same sequence in every core (a §8 surface;
   it fixes the cost-ceiling abort point even though only the total is asserted today).
+- [Equality edges](planner.md#331-equality-edges-from-where) moved from
+  WHERE incur the ordinary ON charges and no second post-join check.
+  For [indexed chains](memory.md#resident-hash-aggregation-and-indexed-join-chains)
+  use depth-first probe and ON order. Keep the ordinary checks on each probe
+  and candidate. Accumulate work and counts by physical step for native
+  profiles and EXPLAIN ANALYZE. At completion, each prefix includes its
+  driver, scans and ON work through that step. Capturing a profile does
+  not change traversal or require a second execution.
 - **WHERE and ON `operator_eval`** are split by the stage-2 pushdown ([planner.md](planner.md)
   §3.2–§3.5). A **scan-pushed** conjunct — single relation, non-trapping (planner.md §3.5), from the WHERE
   on a side no outer join NULL-extends or from an ON on a side its join allows — is charged per row

@@ -493,11 +493,18 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 			}
 		}
 		if rows.pairs != nil {
-			if rows.pairsFit(p.postJoinFilter(), m) {
+			switch {
+			case !rows.pairsFit(p.postJoinFilter(), m):
+				if err := rows.expandPairs(); err != nil {
+					return emitter{}, err
+				}
+			case rows.pairs.aggregate != nil:
+				if err := rows.gatherAggregate(m); err != nil {
+					return emitter{}, err
+				}
+				db.laneTools().typed.joinAggregate++
+			default:
 				return rows.orderedPairs(p, env, m)
-			}
-			if err := rows.expandPairs(); err != nil {
-				return emitter{}, err
 			}
 		}
 		rows, err = blockingFilter(rows, p, env, m, own)
@@ -891,6 +898,9 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 	if physical {
 		copy(order, p.phys.relationOrder)
 	}
+	if physical && count == n-1 && streamIndexedChain(p, order) {
+		return db.blockingIndexedChain(p, inputs[order[0]], env, work, m, own.spool())
+	}
 	if n == 2 && count == 1 && p.phys.hashJoin != nil && inputs[0].native != nil && inputs[1].native != nil && (p.joins[0].kind == joinInner || p.joins[0].kind == joinLeft && order[0] == 0) {
 		if out, err := db.joinTyped(p, inputs, order, env, m, own); err != nil || out != nil {
 			if out != nil && db.explainActual != nil {
@@ -1023,6 +1033,113 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 		table.close()
 	}
 	return rows, nil
+}
+
+func streamIndexedChain(p *selectPlan, order []int) bool {
+	if len(order) < 3 || len(order) > 64 || p.phys.joinPkOrdered {
+		return false
+	}
+	for _, inner := range order[1:] {
+		if p.phys.relINLBounds[inner] == nil {
+			return false
+		}
+	}
+	return safeInnerChain(p)
+}
+
+// Walk indexed inner joins depth first. Each active probe retains its
+// ordinary spool, while all steps share a single logical expression row.
+// Only a complete match enters the output spool (memory.md §6.6).
+func (db *engine) blockingIndexedChain(p *selectPlan, driver *rowSpool, env *evalEnv, work []int64, m *costMeter, out *rowSpool) (*rowSpool, error) {
+	order := p.phys.relationOrder
+	type level struct {
+		rows         *sortedRows
+		kept, onCost int64
+	}
+	stack := make([]level, len(order))
+	defer func() {
+		for i := range stack {
+			if stack[i].rows != nil {
+				stack[i].rows.close()
+			}
+		}
+	}()
+	var err error
+	stack[0].rows, err = driver.output()
+	if err != nil {
+		return nil, err
+	}
+	start := m.Accrued
+	row := make(storedRow, logicalJoinRowWidth(p))
+	var spare storedRow
+	for depth := 0; depth >= 0; {
+		frame := &stack[depth]
+		inner := order[depth]
+		r := p.rels[inner]
+		if frame.rows == nil {
+			probe, err := db.blockingDynamicRight(p, inner, row, env, m, work)
+			if err != nil {
+				return nil, err
+			}
+			frame.rows, err = probe.output()
+			if err != nil {
+				probe.close()
+				return nil, err
+			}
+		}
+		next, more, err := frame.rows.next()
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			frame.rows.close()
+			frame.rows = nil
+			clear(row[r.offset : r.offset+r.colCount])
+			depth--
+			continue
+		}
+		copy(row[r.offset:], next)
+		if depth > 0 {
+			if err := m.PollStep(); err != nil {
+				return nil, err
+			}
+			before := m.Accrued
+			keep := true
+			for _, k := range p.phys.joinSteps[depth-1].onIndices {
+				if on := p.joinOn(k); on != nil {
+					keep, err = on.evalFilter(row, env, m)
+					if err != nil {
+						return nil, err
+					}
+					if !keep {
+						break
+					}
+				}
+			}
+			frame.onCost += m.Accrued - before
+			if !keep {
+				continue
+			}
+			frame.kept++
+		}
+		if depth+1 < len(order) {
+			depth++
+		} else if err := out.pushMatch(0, 0, row, &spare); err != nil {
+			return nil, err
+		}
+	}
+	// De-interleave join work before publishing inclusive prefix costs.
+	if profile := db.explainActual; profile != nil {
+		for i, step := range stack[1:] {
+			profile.join(false, step.kept)
+			start = saturatingCostAdd(start, work[order[i+1]])
+			start = saturatingCostAdd(start, step.onCost)
+			if i+2 < len(order) {
+				profile.recordMeter("Nested Loop", start)
+			}
+		}
+	}
+	return out, nil
 }
 
 var errBlockingWindowDone = errors.New("blocking join window complete")

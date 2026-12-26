@@ -991,6 +991,58 @@ setup_sql = [
   "INSERT INTO hash_ref_right SELECT g, g % 200 FROM generate_series(1, 1000) AS g"
 ]
 
+[[bench]]
+name = "hash_join_where"
+description = "Same 5,000 matches as hash_join_equijoin with the key in WHERE"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM hash_left l, hash_right r WHERE l.k = r.k"
+warmup = 4
+iterations = 100
+seed = 4257
+expect_rows_per_iter = 1
+engines = ["jed", "postgres", "sqlite"]
+setup_sql = [
+  "DROP TABLE IF EXISTS hash_right",
+  "DROP TABLE IF EXISTS hash_left",
+  "CREATE TABLE hash_left (id bigint PRIMARY KEY, k bigint)",
+  "CREATE TABLE hash_right (id bigint PRIMARY KEY, k bigint)",
+  "INSERT INTO hash_left SELECT g, g % 200 FROM generate_series(1, 1000) AS g",
+  "INSERT INTO hash_right SELECT g, g % 200 FROM generate_series(1, 1000) AS g"
+]
+[bench.setup_sql_override]
+sqlite = [
+  "DROP TABLE IF EXISTS hash_right",
+  "DROP TABLE IF EXISTS hash_left",
+  "CREATE TABLE hash_left (id INTEGER PRIMARY KEY, k INTEGER)",
+  "CREATE TABLE hash_right (id INTEGER PRIMARY KEY, k INTEGER)",
+  "INSERT INTO hash_left WITH RECURSIVE g(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM g WHERE x < 1000) SELECT x, x % 200 FROM g",
+  "INSERT INTO hash_right SELECT * FROM hash_left"
+]
+
+[[bench]]
+name = "hash_join_where_chain"
+description = "Three unindexed equality inputs, 1,250 matches out of 125,000 triples"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM chain a, chain b, chain c WHERE a.k=b.k AND b.k=c.k"
+warmup = 4
+iterations = 100
+seed = 4257
+expect_rows_per_iter = 1
+engines = ["jed", "postgres", "sqlite"]
+setup_sql = [
+  "DROP TABLE IF EXISTS chain",
+  "CREATE TABLE chain (id bigint PRIMARY KEY, k bigint)",
+  "INSERT INTO chain SELECT g,g%10 FROM generate_series(1,50) AS g"
+]
+[bench.setup_sql_override]
+sqlite = [
+  "DROP TABLE IF EXISTS chain",
+  "CREATE TABLE chain (id INTEGER PRIMARY KEY, k INTEGER)",
+  "INSERT INTO chain WITH RECURSIVE g(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM g WHERE x < 50) SELECT x, x % 10 FROM g"
+]
+
 # Each scan admits 2% when both WHERE predicates can move. The +0
 # in ON is now removable in both queries. WHERE arithmetic is separate.
 [[bench]]

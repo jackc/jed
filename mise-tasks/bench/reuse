@@ -1,0 +1,95 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Compare ordinary queries with a bounded automatic statement cache on deterministic traces"
+#MISE depends=["ts:lock_build"]
+#USAGE flag "--smoke" help="Use short traces and one pass for correctness"
+
+require "open3"
+require "tmpdir"
+require_relative "../../scripts/lib/bench_run"
+
+# All queries take exactly one integer and produce one non-null integer.
+# An edit changes a value in the hot set, then the index and statistics.
+def traces(smoke)
+  setup = [
+    "CREATE TABLE items(id bigint PRIMARY KEY, k bigint, v bigint)",
+    "INSERT INTO items SELECT g,g%16,g*3 FROM generate_series(1,512) g"
+  ].map { |sql| ["setup", 0, sql] }
+  point = "SELECT v FROM items WHERE id=$1"
+  join = "SELECT max(d.v) FROM items a JOIN items b ON b.id=a.id JOIN items c ON c.id=b.id JOIN items d ON d.id=c.id WHERE a.id=$1"
+  count = smoke ? 48 : 1024
+  cases = {}
+  {"point" => point, "join" => join, "mixed" => point, "churn" => point}.each do |name, sql|
+    cases[name] = setup + Array.new(count) do |i|
+      text = case name
+             when "mixed" then i%4 == 0 ? "#{sql} /* #{i} */" : join
+             when "churn" then "#{sql} /* #{i} */"
+             else sql
+             end
+      ["query", 1+(37*i)%512, text]
+    end
+  end
+  cases["edits"] = setup + [nil, "UPDATE items SET v=v+1 WHERE k=1", "CREATE INDEX items_k ON items(k)",
+                            "ANALYZE items", "DROP INDEX items_k"].flat_map do |sql|
+    steps = sql ? [["exec", 0, sql]] : []
+    steps + Array.new(smoke ? 4 : 64) { |i| ["query", i%16, "SELECT max(v) FROM items WHERE k=$1"] }
+  end
+  # Exercise both the byte bound and bypass of a single oversized key.
+  cases["bytes"] = setup + Array.new(smoke ? 12 : 128) do |i|
+    ["query", 1, "#{point} /* #{i%6} #{'x' * (i%11 == 0 ? 4096 : 900)} */"]
+  end
+  cases
+end
+
+smoke = ENV["usage_smoke"] == "true"
+drivers = {"go" => ["bench/go/bin/reuse"], "rust" => ["bench/rust/target/release/reuse"], "ts" => %w[node bench/ts/src/reuse.ts]}
+limits = BenchRun.limits(true, "512")
+env = limits.to_h { |key, value| [key.upcase, value.to_s] }
+capacity, key_bytes = 16, 4096
+BenchRun.lock do
+  Tasks.sh("go", "build", "-o", "bin/reuse", "./cmd/reuse", env: {"CGO_ENABLED" => "0"}, chdir: "bench/go")
+  Tasks.sh("cargo", "build", "--release", "--quiet", "--locked", "--manifest-path", "bench/rust/Cargo.toml", "--bin", "reuse")
+  dir = "bench/results/reuse-#{Tasks.stamp}-#{Process.pid}"
+  FileUtils.mkdir_p(dir)
+  warn "Results in #{dir}"
+  BenchRun.write("#{dir}/run.json", JSON.pretty_generate(BenchRun.source.merge(
+    limits: limits, smoke: smoke, capacity: capacity, key_bytes: key_bytes)))
+  report = [%w[case core mode pass queries hits peak_entries peak_sql_bytes total_ns].join("\t")]
+  traces(smoke).each do |name, steps|
+    path = "#{dir}/#{name}.tsv"
+    BenchRun.write(path, steps.map { |s| s.join("\t") + "\n" }.join)
+    queries = steps.count { |op,| op == "query" }
+    expected = stats = nil
+    drivers.each do |lang, driver|
+      (smoke ? 1 : 3).times do |pass|
+        %w[direct auto].rotate(pass).each do |mode|
+          output = Dir.mktmpdir("reuse-", "bench/data") do |tmp|
+            out, err, status = Open3.capture3(env, *driver, "#{tmp}/new.jed", path, mode, capacity.to_s, key_bytes.to_s)
+            abort "#{name} #{lang} #{mode} failed\n#{err}" unless status.success?
+            out.lines(chomp: true)
+          end
+          tag, elapsed, hits, entries, bytes = output.shift.split("\t")
+          abort "invalid measurements" unless tag == "run" && Integer(elapsed).positive? &&
+            Integer(entries).between?(0, capacity) && Integer(bytes).between?(0, key_bytes)
+          expected ||= output
+          abort "#{name} #{lang} #{mode} result or cost mismatch" unless output == expected && output.size == queries &&
+            output.all? { |row| /\A-?\d+\t\d+\z/.match?(row) }
+          if mode == "auto"
+            stats ||= [hits, entries, bytes]
+            abort "#{name} cache mismatch" unless stats == [hits, entries, bytes]
+            want = case name
+                   when "churn", "bytes" then 0
+                   when "mixed" then queries * 3 / 4 - 1
+                   else queries - 1
+                   end
+            abort "#{name} unexpected hits" unless Integer(hits) == want
+          end
+          report << [name, lang, mode, pass, queries, hits, entries, bytes, elapsed].join("\t")
+        end
+      end
+    end
+    BenchRun.write("#{dir}/#{name}-answers.tsv", expected.join("\n")+"\n")
+    BenchRun.write("#{dir}/report.tsv", report.join("\n")+"\n")
+  end
+  puts report
+end

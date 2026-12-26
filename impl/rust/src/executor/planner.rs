@@ -2204,7 +2204,7 @@ impl Engine {
                 // The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
                 // fold_uncorrelated_in_plan is NOT a planner rewrite — it executes subqueries and needs
                 // bound params, so it stays post-bind in run_query_expr.
-                rewrite_where(&mut plan);
+                rewrite_where(&mut plan, &scope);
                 // A shape is read for its outputs and pushability only, then discarded (planner.md §3.2).
                 if shaping {
                     return Ok(plan);

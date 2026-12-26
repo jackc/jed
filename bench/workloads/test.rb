@@ -42,6 +42,34 @@ medium = Workloads::Tracker.new("medium")
 check(medium.issues == 10_000 && medium.projects == 500, "medium scale")
 check(Workloads::Tracker::THREADS.sum == 1000 && Workloads::Tracker::THREADS.size == 100, "thread schedule")
 
+# COUNT(DISTINCT issue) hides intermediate multiplicity. Keep the replay
+# controls distinct even when their final answer checksums still match.
+release_projects = medium.rows("milestones").filter_map do |id, project, name|
+  [id, project] if name == "Release 2" && project <= 20
+end.to_h
+assignments = medium.rows("assignments").map(&:first).tally
+labels_per_issue = Hash.new(0)
+label_counts = Hash.new(0)
+medium.rows("issue_labels").each do |issue, label|
+  labels_per_issue[issue] += 1
+  label_counts[label] += 1
+end
+release_counts = [[0, 0, 0], [0, 0, 0]]
+medium.rows("issues").each do |id, _, _, milestone, *_|
+  project = release_projects[milestone]
+  next unless project
+  counts = release_counts[(project - 1) / 10]
+  n = assignments.fetch(id, 0)
+  counts[0] += 1
+  counts[1] += n
+  counts[2] += n * labels_per_issue[id]
+end
+check(release_counts == [[67, 27, 54], [67, 79, 393]], "release assignment and label skew")
+frequencies = medium.rows("labels").filter_map do |id, org, name|
+  [name, label_counts[id]] if org == 2 && %w[bug feature].include?(name)
+end.to_h
+check(frequencies == {"bug" => 96, "feature" => 10}, "release label frequency")
+
 rows = Workloads::Taxi.rows("trips", Workloads::Taxi.source("smoke")).to_a
 check(rows.size == 8 && rows.first.last == 720 && rows[2].last == -60, "taxi durations")
 check(Workloads.integer_field("10.01", 100) == 1001, "money rounding")

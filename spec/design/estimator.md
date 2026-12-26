@@ -962,12 +962,12 @@ For each legal source-ordinal orientation, inventory in §9 order:
    key and every ON conjunct passes the safe-conjunct gate (planner.md §3.5); and
 5. every legal INL inner access whose bare sibling source belongs to the chosen physical outer.
 
-The selector does not derive a hash key from WHERE and therefore does not turn
-`CROSS JOIN ... WHERE a=b` into a hash join. That is a separate logical-predicate rewrite. For hash,
+The [equality rewrite](planner.md#331-equality-edges-from-where) supplies
+eligible WHERE keys as ON predicates before this search and §10. For hash,
 the physical inner is the build input and the physical outer is the probe input; the selected key
 records those roles explicitly. For INL, constants on the same key may tighten the bound, but a sibling column is legal
-only when its owning relation is already on the physical left. Every full WHERE and ON expression
-remains residual and authoritative.
+only when its owning relation is already on the physical left. The rewritten
+predicates remain authoritative even when used as keys.
 
 Each candidate then recomputes join-order sort elision against its physical outer. The established
 gate remains exact: two base relations, INNER/CROSS, forward outer-PK ORDER BY with no trailing key,

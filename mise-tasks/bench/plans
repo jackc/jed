@@ -4,29 +4,28 @@
 #MISE depends=["ts:lock_build"]
 #USAGE flag "--smoke" help="Check answers, profiles and requests without timing"
 #USAGE flag "--time-ms <ms>" help="Target per timing phase and pass (default 100)"
-#USAGE flag "--filter <names>" help="Comma-separated where_pushdown_join, join_selective_start_9 (defaults), join_selective_continuation_9, join_sparse_probes, issues_release (needs indexed medium data)"
+#USAGE flag "--filter <names>" help="Comma-separated where_pushdown_join, join_selective_start_9 (defaults), join_selective_continuation_9, join_sparse_probes, issues_release, issues_release_light, issues_release_dense, issues_release_rare (issue cases need indexed medium data)"
 #USAGE flag "--request <json>" help="Override the edited request with a JSON array for one filtered case"
 
-require "open3"
-require "tmpdir"
-require_relative "../../scripts/lib/bench_run"
+require_relative "../../scripts/lib/bench_plans"
 require_relative "../../scripts/lib/bundle_setup"
 require "toml-rb"
 
-DRIVERS = {
-  "go" => ["bench/go/bin/plan-replay"],
-  "rust" => ["bench/rust/target/release/plan-replay"],
-  "ts" => %w[node bench/ts/src/plan-replay.ts]
-}.freeze
-
-def program(name)
-  if name == "issues_release"
+def program(name, release_predicate)
+  if name == "issues_release" || release_predicate
     path = "bench/data/workloads/workload_issues_medium.jed"
     abort "Prepare the indexed medium dataset with mise run bench:workloads issues" unless
       File.file?(path) && File.file?("#{path}.fingerprint")
     fingerprint = File.read("#{path}.fingerprint").strip
     abort "Invalid dataset fingerprint for #{path}" unless /\A[0-9a-f]{64}\z/.match?(fingerprint)
     sql = TomlRB.load_file("bench/workloads/issues/queries.toml").fetch("reports").fetch("release")
+    if release_predicate
+      # Use the release report's clause boundaries. Fail if its layout changes.
+      head, where, rest = sql.partition("\nWHERE ")
+      _, group, tail = rest.partition("\nGROUP BY ")
+      abort "Missing WHERE or GROUP BY in release report" if where.empty? || group.empty?
+      sql = head + where + release_predicate + group + tail
+    end
     return {sql: sql, setup: [], path: path, fingerprint: fingerprint}
   end
   b = TomlRB.load_file("bench/corpus/benchmarks.toml").fetch("bench").find { |b| b.fetch("name") == name }
@@ -35,69 +34,13 @@ def program(name)
   {sql: b.fetch("sql"), setup: b.fetch("setup_sql")}
 end
 
-# Verify the actual choices independently, including partial requests. The
-# access field can contain spaces and bare inl allows any N-way probe source.
-def matches?(request, choices)
-  return false if choices.first != "v1" || choices.size < 2 || choices.size < request.size
-  request.drop(1).each_with_index.all? do |step, i|
-    ordinal, method, access = step.split(/ /, 3)
-    o, m, a = choices[i + 1].split(/ /, 3)
-    ordinal == o && (access == "*" || access == a) &&
-      (method == "*" || method == m || (method == "inl" && m.start_with?("inl@")))
-  end
-end
-
-def complete?(choices, sources)
-  ordinals = choices.drop(1).map do |step|
-    ordinal, method, access = step.split(/ /, 3)
-    return false unless method && access && method != "*" && access != "*"
-    return false if sources > 2 && method == "inl"
-    ordinal
-  end
-  ordinals.sort == (1..sources).map(&:to_s).sort
-end
-
-# Each pair measures first use including parse and a hot cached execution. The
-# residual estimates planning overhead, and can be negative due to timing noise.
-def summary(times)
-  return [] if times.empty?
-  passes = times.each_slice(2).map do |pair|
-    fresh, reuse = pair.sort_by { |t| t.fetch(:fresh) ? 0 : 1 }
-    abort "missing phase" unless fresh[:fresh] && !reuse[:fresh]
-    first = fresh[:elapsed].fdiv(fresh[:count])
-    parse = fresh[:prepare].fdiv(fresh[:count])
-    hot = reuse[:elapsed].fdiv(reuse[:count])
-    [parse, first - parse - hot, first, hot]
-  end
-  passes.transpose.map { |ns| format("%.2f", ns.sort.fetch(1) / 1000) }
-end
-
-def run(driver, env, ms, query, request, label)
-  out = Dir.mktmpdir("plan-", "bench/data") do |dir|
-    path = query[:path] || "#{dir}/scratch.jed"
-    setup = query.fetch(:setup)
-    stdout, stderr, status = Open3.capture3(env, *driver, path, ms.to_s, query.fetch(:sql),
-                                          setup.size.to_s, *setup, *request)
-    abort "#{label} failed\n#{stderr}" unless status.success?
-    stdout
-  end
-  lines = out.lines(chomp: true).map { |line| line.split("\t", -1) }
-  tag, rows, checksum, cost, *choices = lines.shift
-  abort "#{label} failed to capture the requested choices" unless tag == "answer" && matches?(request, choices)
-  nodes = lines.take_while { |fields| fields.first == "node" }.map do |_, *fields|
-    abort "invalid operator profile" unless fields.size == 12
-    fields.each_with_index.map { |v, i| [4, 5].include?(i) ? v : Integer(v) }
-  end
-  abort "#{label} inconsistent root profile" unless nodes.first&.values_at(0, 3, 6) == [0, Integer(cost), Integer(rows)]
-  times = lines.drop(nodes.size).map do |kind, fresh, count, elapsed, prepare|
-    abort "invalid timing row" unless kind == "time" && %w[true false].include?(fresh)
-    {fresh: fresh == "true", count: Integer(count), elapsed: Integer(elapsed), prepare: Integer(prepare)}
-  end
-  abort "missing timing rows" unless times.size == (ms.zero? ? 0 : 6)
-  [{rows: Integer(rows), checksum: checksum, choices: choices, nodes: nodes}, times]
-end
-
 fixtures = TomlRB.load_file("bench/corpus/plan-requests.toml")
+release = fixtures.fetch("issues_release")
+release.fetch("controls").each do |suffix, control|
+  fixtures["issues_release_#{suffix}"] = release.slice("sources", "request").merge(
+    "release_predicate" => control.fetch("predicate"), "checksum" => control.fetch("checksum")
+  )
+end
 names = ENV.fetch("usage_filter", "where_pushdown_join,join_selective_start_9").split(",")
 abort "select unique cases from #{fixtures.keys.join(', ')}" if
   names.empty? || names.uniq != names || !(names - fixtures.keys).empty?
@@ -114,11 +57,8 @@ ms = ENV["usage_smoke"] == "true" ? 0 : BenchRun.time_ms(ENV.fetch("usage_time_m
 limits = BenchRun.limits(true, "512")
 env = limits.to_h { |key, value| [key.upcase, value.to_s] }
 BenchRun.lock do
-  programs = names.to_h { |name| [name, program(name)] }
-  Tasks.sh("go", "build", "-o", "bin/plan-replay", "./cmd/plan-replay", env: {"CGO_ENABLED" => "0"}, chdir: "bench/go")
-  Tasks.sh("cargo", "build", "--release", "--quiet", "--locked", "--manifest-path", "bench/rust/Cargo.toml",
-           "--bin", "plan-replay")
-  Tasks.npm_ci_if_stale("bench/ts")
+  programs = names.to_h { |name| [name, program(name, fixtures.fetch(name)["release_predicate"])] }
+  BenchPlans.build
   dir = "bench/results/plans-#{Tasks.stamp}-#{Process.pid}"
   FileUtils.mkdir_p(dir)
   warn "Results in #{dir}"
@@ -137,18 +77,18 @@ BenchRun.lock do
                 when "edited" then custom || fixture.fetch("request")
                 end
       expected = nil
-      DRIVERS.each do |core, driver|
+      BenchPlans::DRIVERS.each do |core, driver|
         label = "#{name}-#{variant}-#{core}"
-        result, times = run(driver, env, ms, query, request, label)
+        result, times = BenchPlans.run(driver, env, ms, query, request, label)
         BenchRun.write("#{dir}/#{label}.json", JSON.pretty_generate(result.merge(request: request, times_ns: times)))
         expected ||= result
         baseline ||= result
-        abort "#{label} incomplete capture" unless complete?(result[:choices], fixture.fetch("sources"))
+        abort "#{label} incomplete capture" unless BenchPlans.complete?(result[:choices], fixture.fetch("sources"))
         abort "#{label} answer mismatch" unless result[:checksum] == fixture.fetch("checksum") && result[:rows] == baseline[:rows]
         abort "#{label} cross-core profile mismatch" unless result == expected
         abort "#{label} replay differs from ordinary execution" if variant == "replay" && result != baseline
         root = result.fetch(:nodes).first
-        report << [name, variant, core, result[:rows], root[2], root[3], *summary(times)].join("\t")
+        report << [name, variant, core, result[:rows], root[2], root[3], *BenchPlans.summary(times)].join("\t")
       end
       puts "#{name} #{variant} #{JSON.generate(expected[:choices])}"
     end

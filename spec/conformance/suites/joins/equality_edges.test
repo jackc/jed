@@ -1,0 +1,111 @@
+# WHERE equality, aggregate consumers and chained probes. The ceilings reject
+# a Cartesian product. Repeated keys and NULLs exercise the ON recheck.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.table_alias, query.qualified_column, query.where_eq, query.logical_connectives, query.hash_join, query.index_nested_loop, query.comma_from, query.cross_join, query.comparison_order, query.set_returning, query.aggregates, query.order_by, expr.arithmetic, types.i64, types.uuid, types.bytea, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, cast.explicit, cast.operator
+
+statement ok
+CREATE TABLE ll(id bigint PRIMARY KEY,k bigint)
+
+statement ok
+CREATE TABLE rr(id bigint PRIMARY KEY,k bigint)
+
+statement ok
+INSERT INTO ll SELECT g,g%80 FROM generate_series(1,400) AS g
+
+statement ok
+INSERT INTO rr SELECT g,g%80 FROM generate_series(1,400) AS g
+
+# max_cost: 30000
+# cost: 16403
+query I nosort
+SELECT count(*) FROM ll, rr WHERE ll.k=rr.k
+----
+2000
+
+# max_cost: 30000
+# cost: 16403
+query I nosort
+SELECT count(*) FROM ll CROSS JOIN rr WHERE ll.k=rr.k
+----
+2000
+
+statement ok
+CREATE INDEX rr_k ON rr(k)
+
+# max_cost: 30000
+query I nosort
+SELECT count(*) FROM ll, rr WHERE ll.k=rr.k
+----
+2000
+
+statement ok
+CREATE TABLE e(id bigint PRIMARY KEY,k bigint)
+
+statement ok
+INSERT INTO e SELECT g,g%10 FROM generate_series(1,50) AS g
+
+# max_cost: 30000
+query I nosort
+SELECT count(*) FROM e a, e b, e c WHERE a.k=b.k AND b.k=c.k
+----
+1250
+
+statement ok
+INSERT INTO e VALUES (51,NULL),(52,NULL)
+
+# max_cost: 50000
+query I nosort
+SELECT count(*) FROM e a, e b, e c WHERE a.k=b.k AND b.k=c.k AND c.id=a.id
+----
+250
+
+# A WHERE equality must still reject the NULL-extended unmatched rows.
+query I nosort
+SELECT count(*) FROM e a LEFT JOIN e b ON a.id=b.id WHERE a.k=b.k
+----
+50
+
+statement ok
+CREATE TABLE keys_in(id bigint PRIMARY KEY, u uuid, b bytea)
+
+statement ok
+CREATE TABLE keys_out(id bigint PRIMARY KEY, u uuid, b bytea, w bigint)
+
+statement ok
+INSERT INTO keys_in VALUES (1,'00000000-0000-0000-0000-000000000001','\x00ff'),(2,NULL,NULL),(3,'00000000-0000-0000-0000-000000000002','\x00')
+
+statement ok
+INSERT INTO keys_out VALUES (1,'00000000-0000-0000-0000-000000000001','\x00ff',-7),(2,'00000000-0000-0000-0000-000000000001','\x00FF',14),(3,NULL,NULL,99),(4,'00000000-0000-0000-0000-000000000002','\x00',NULL)
+
+statement ok
+INSERT INTO keys_in SELECT g,u,b FROM keys_in CROSS JOIN generate_series(4,103) AS g WHERE id=1
+
+# max_cost: 1000000
+# max_query_memory_bytes: 1000000
+query IIIII nosort
+SELECT count(*),count(w),min(w),max(w),cast(sum(w) AS bigint) FROM keys_in a JOIN keys_out b ON a.u=b.u
+----
+203
+202
+-7
+14
+707
+
+# max_cost: 1000000
+# max_query_memory_bytes: 1000000
+query IIIII nosort
+SELECT count(*),count(w),min(w),max(w),cast(sum(w) AS bigint) FROM keys_in a, keys_out b WHERE a.b=b.b
+----
+203
+202
+-7
+14
+707
+
+# A four-row driver, a secondary probe with multiple matches and a point lookup.
+# max_cost: 20000
+# max_query_memory_bytes: 1000000
+query II nosort
+SELECT count(*),max(c.id) FROM ll a JOIN rr b ON a.k=b.k JOIN ll c ON c.id=b.id WHERE a.id<=4
+----
+20
+324

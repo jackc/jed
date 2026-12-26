@@ -37,6 +37,13 @@ func initTypedColumns(cols []batchColumn, schema []colType) bool {
 
 func initBlockColumns(cols []batchColumn, schema []colType, retained bool) bool {
 	for j := range schema {
+		if retained && retainedBinary(&schema[j]) {
+			// Retain the original carrier, including the host type. A join
+			// uses its own SQL key encoder, never a text comparison.
+			cols[j].class = layoutBytes
+			cols[j].binary = new([typedBatchRows]Value)
+			continue
+		}
 		if fixedDecimalColumn(&schema[j]) {
 			cols[j].initDecimal(&schema[j])
 			continue
@@ -74,6 +81,7 @@ type batchColumn struct {
 	truth    *[typedBatchRows / 64]uint64 // TRUE bits, independent of nulls
 	text     *[typedBatchRows][]byte      // owned or borrowed UTF-8, nil span means NULL
 	spans    *textSpans                   // compact alternative for retained UTF-8
+	binary   *[typedBatchRows]Value       // retained hash join operands
 }
 
 // Forward projections can share span headers. An owned result, a scan
@@ -118,6 +126,8 @@ func (c *batchColumn) put(i int, v Value) {
 		return
 	}
 	switch c.class {
+	case layoutBytes:
+		c.binary[i] = v
 	case layoutDecimal:
 		c.putDecimal(i, v.decimal())
 	case layoutBool:
@@ -177,6 +187,7 @@ func typedLayout(t *colType) (layoutClass, bool) {
 type executionPaths struct {
 	packedProjectionRows, mixedProjectionRows, residualRows, joinCTEInputs   uint64
 	ordered, grouped, joined, conditional, distinct, countDistinct, unionAll uint64
+	joinAggregate                                                            uint64
 	groupResults, membership, rowNumber, reusedWindowOrder                   uint64
 	declinedShape, declinedLayout, declinedExpression, declinedBudget        uint64
 	replayed, materializedRows, materializedBlocks, multiWindowProbes        uint64

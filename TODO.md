@@ -210,7 +210,17 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   ([planner](spec/design/planner.md), [prepared statements](spec/design/api.md)).
 - [x] [Capture and replay root accesses and joins](spec/design/plan-replay.md)
   through prepared statements and compare forced plans with `mise run bench:plans`.
-- [ ] Evaluate [automatic preparation](spec/design/plan-controls-investigation.md#automatic-preparation-is-independent)
+- [x] Test [compact dimension statistics](spec/design/multicolumn-statistics-investigation.md#distribution-controls)
+  and retain release-query controls for assignment skew and label frequency.
+- [x] Recognize [safe WHERE equality edges](spec/design/planner.md#331-equality-edges-from-where)
+  in two-way and multiway inner joins.
+- [x] Generalize [resident hash aggregation](spec/design/memory.md#resident-hash-aggregation-and-indexed-join-chains)
+  across binary layouts, counts, integer extrema and sums.
+- [x] Stream [indexed join chains](spec/design/memory.md#resident-hash-aggregation-and-indexed-join-chains)
+  without materializing every prefix.
+- [x] Compare [semi-join, anti-join and duplicate elimination strategies](spec/design/benchmarks.md#join-and-reuse-diagnostics)
+  with and without a child index.
+- [x] Evaluate [automatic preparation](spec/design/plan-controls-investigation.md#automatic-preparation-is-independent)
   with bounded retention, invalidation and mixed one-shot/repeated workloads.
 - [x] **Cost as a plan input.** → [estimator.md](spec/design/estimator.md), [statistics.md](spec/design/statistics.md), [explain.md](spec/design/explain.md)
   - [ ] _follow-on:_ statistics quality — broader pattern selectivity beyond full-prefix matches,

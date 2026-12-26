@@ -2,9 +2,8 @@
 //! resolve has built the logical plan and before `optimize_select` chooses access paths. Its rules
 //! are pure plan→plan transforms: they never execute anything and never read a parameter value.
 //!
-//! The predicate rewrite owns three decisions, recorded in `plan.pushdown` and never by mutating
-//! the WHERE or a join's ON (the complete predicates stay the input every access-path detector and
-//! estimator rule reads):
+//! The predicate rewrite records the split in `plan.pushdown`. It preserves the complete WHERE and
+//! authored ON predicates for access proofs, and can fill empty CROSS edges with WHERE equalities:
 //!
 //!   - contradiction: the WHERE's top-level AND-chain is provably never TRUE from plan-time
 //!     literals alone, so no relation is read and the FROM produces no rows (planner.md §3.1);
@@ -278,10 +277,64 @@ struct PushedConjunct {
     on: bool,
 }
 
+/// Assign one pair of sources to each originally empty CROSS edge (planner.md §3.3.1).
+/// Combining different partners into one ON would delay the equality until all were present.
+fn where_join_edges(plan: &SelectPlan, scope: &Scope, terms: &[&RExpr]) -> Vec<Option<usize>> {
+    if terms.is_empty()
+        || terms.len() > 64
+        || !plan.joins.iter().any(|j| j.kind == JoinKind::Cross)
+        || plan
+            .rels
+            .iter()
+            .any(|r| r.lateral || r.srf.is_some() || r.cte.is_some() || r.derived.is_some())
+        || plan
+            .joins
+            .iter()
+            .any(|j| !matches!(j.kind, JoinKind::Inner | JoinKind::Cross))
+        || !plan.safe_join_ons()
+        || !terms.iter().all(|c| pushdown_safe(c))
+    {
+        return Vec::new();
+    }
+    let mut partners = vec![None; plan.joins.len()];
+    terms
+        .iter()
+        .map(|term| {
+            let RExpr::Compare {
+                op: CmpOp::Eq,
+                lhs,
+                rhs,
+                ..
+            } = term
+            else {
+                return None;
+            };
+            let (RExpr::Column(l), RExpr::Column(r)) = (lhs.as_ref(), rhs.as_ref()) else {
+                return None;
+            };
+            let a = relation_of_slot(plan, *l)?;
+            let b = relation_of_slot(plan, *r)?;
+            if a == b {
+                return None;
+            }
+            let k = a.max(b) - 1;
+            let ty = &scope.column_at(*l).ty;
+            if plan.joins[k].kind != JoinKind::Cross
+                || plan.joins[k].on.is_some()
+                || ty != &scope.column_at(*r).ty
+                || !optimize::hash_join_keyable_type(ty)
+            {
+                return None;
+            }
+            (*partners[k].get_or_insert(a.min(b)) == a.min(b)).then_some(k)
+        })
+        .collect()
+}
+
 /// The stage-2 driver: contradiction detection first (it subsumes pushdown), then ON pushdown (join
 /// order) and WHERE pushdown, whose moved conjuncts are collected in that source order. A plan
 /// without a WHERE or an ON is untouched.
-pub(crate) fn rewrite_where(plan: &mut SelectPlan) {
+pub(crate) fn rewrite_where(plan: &mut SelectPlan, scope: &Scope) {
     let mut conjuncts = Vec::new();
     if let Some(filter) = plan.filter.get() {
         estimator_flatten_boolean(filter, true, &mut conjuncts);
@@ -353,9 +406,14 @@ pub(crate) fn rewrite_where(plan: &mut SelectPlan) {
 
     let mut where_split = false;
     let mut residual = Vec::new();
+    let edges = where_join_edges(plan, scope, &conjuncts);
     // After the loop: every relation an outer join NULL-extends.
     let nullable = prefix_nullable;
     for (pos, c) in conjuncts.iter().enumerate() {
+        if edges.get(pos).is_some_and(Option::is_some) {
+            where_split = true;
+            continue;
+        }
         if let Some(ri) = conjunct_single_relation(plan, c)
             && !nullable[ri]
             && let Some((expr, body)) = target(c, ri)
@@ -374,8 +432,14 @@ pub(crate) fn rewrite_where(plan: &mut SelectPlan) {
         }
         residual.push(pos);
     }
-    drop(conjuncts);
-    if pushes.is_empty() {
+    for (edge, c) in edges.into_iter().zip(conjuncts) {
+        if let Some(k) = edge {
+            let join = &mut plan.joins[k];
+            join.kind = JoinKind::Inner;
+            join.on = Some(and_conjunct(join.on.take(), clone_pushdown_safe(c)));
+        }
+    }
+    if pushes.is_empty() && !where_split {
         return;
     }
     let n = plan.rels.len();

@@ -474,6 +474,29 @@ the residual. The cost decision is §3.2's: per relation row instead of per pair
 monotone, modelled by the estimator. EXPLAIN shows the residual ON on the join node (`on:conjuncts=N`
 / VERBOSE `on=<expr>`, omitted when none remains) and the pushed conjuncts on the relation, as §3.2.
 
+### 3.3.1 Equality edges from WHERE
+
+For a SELECT over two or more non-lateral base tables with only INNER and
+CROSS edges, require every complete WHERE and ON conjunct to pass §3.5.
+Skip this rewrite above 64 top-level WHERE conjuncts to bound the depth
+of synthesized predicates even for a balanced input expression.
+After contradiction detection, move eligible top-level WHERE equalities
+into empty CROSS edges. Use the ordinary costed hash key eligibility
+(same-type hashable bare columns of two distinct local relations). Assign
+the equality to the edge introducing the later authored relation. For
+each such edge take the first eligible earlier partner in WHERE evaluation
+order and include all eligible equalities between that same pair in that
+order. Leave other partners in WHERE. This keeps the edge ready as soon
+as the pair is present, even in a cyclic graph.
+
+Treat each filled edge as INNER with the left-deep conjunction as its ON.
+Keep the complete original WHERE as an access proof (including replay of
+`inl@where`), and omit moved terms from the post-join filter. Each moved
+predicate is rechecked on candidate pairs exactly as for authored ON.
+No changes to the touched set. No movement through an outer join, dependent
+input or potentially trapping predicate. This makes hash joins available
+without requiring them when a point probe or nested loop costs less.
+
 ### 3.4 Inlined CTE bodies (`query.derived_pushdown`)
 
 An inlined CTE runs in place at its reference, like a derived table ([cte.md](cte.md) §3), so a
@@ -1102,7 +1125,7 @@ inventories and a sibling-bound inventory for each possible physical inner. It c
 orientations and all legal nested-loop, hash, and index-nested-loop candidates as complete pipelines.
 A hash candidate needs a same-type bare-column ON equijoin key, and every ON conjunct must pass the
 safe-conjunct gate (§3.5), since the hash form skips the ON on non-candidate pairs; deriving hash
-keys from WHERE is not part of physical selection. A sibling INL source must lie in the selected physical outer relation,
+keys from WHERE is a prior logical rewrite (§3.3.1). A sibling INL source must lie in the selected physical outer relation,
 independent of its original FROM ordinal.
 
 `relationOrder` is physical-position → source-ordinal. The executor materializes/scans by that map,

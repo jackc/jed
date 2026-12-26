@@ -1509,7 +1509,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	// The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
 	// foldUncorrelatedInPlan is NOT a planner rewrite — it executes subqueries and needs bound
 	// params, so it stays post-bind in runQueryExpr.
-	rewriteWhere(plan)
+	rewriteWhere(plan, s.rels)
 	// A shape is read for its outputs and pushability only, then discarded (planner.md §3.2).
 	if shaping {
 		return plan, nil

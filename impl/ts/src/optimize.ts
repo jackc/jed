@@ -186,17 +186,8 @@ function buildHashJoinPlanForOns(
     let right = expr.rhs.index;
     if (contains(innerRange, left) && isOuter(right)) [left, right] = [right, left];
     if (!isOuter(left) || !contains(innerRange, right)) continue;
-    const leftType = hashJoinColumnType(rels, left);
-    const rightType = hashJoinColumnType(rels, right);
-    if (
-      leftType === null ||
-      rightType === null ||
-      !fkTypesEqual(leftType, rightType) ||
-      !hashJoinKeyableType(leftType)
-    ) {
-      continue;
-    }
-    keys.push({ left, right, type: leftType });
+    const type = hashJoinKeyType(rels, left, right);
+    if (type) keys.push({ left, right, type });
   }
   return keys.length > 0 ? { keys } : null;
 }
@@ -227,17 +218,8 @@ export function mergeHashJoinPlan(on: RExpr, n: number, rels: ScopeRel[]): HashJ
     if (a < n && b >= n) [target, source] = [a, b];
     else if (a >= n && b < n) [target, source] = [b, a];
     else continue;
-    const targetType = hashJoinColumnType(rels, target);
-    const sourceType = hashJoinColumnType(rels, source);
-    if (
-      targetType === null ||
-      sourceType === null ||
-      !fkTypesEqual(targetType, sourceType) ||
-      !hashJoinKeyableType(targetType)
-    ) {
-      continue;
-    }
-    keys.push({ left: source, right: target, type: targetType });
+    const type = hashJoinKeyType(rels, target, source);
+    if (type) keys.push({ left: source, right: target, type });
   }
   return keys.length > 0 ? { keys } : null;
 }
@@ -278,6 +260,12 @@ function hashJoinColumnType(rels: ScopeRel[], index: number): Type | null {
     if (local >= 0 && local < rel.table.columns.length) return rel.table.columns[local]!.type;
   }
   return null;
+}
+
+export function hashJoinKeyType(rels: ScopeRel[], left: number, right: number): Type | null {
+  const a = hashJoinColumnType(rels, left);
+  const b = hashJoinColumnType(rels, right);
+  return a && b && fkTypesEqual(a, b) && hashJoinKeyableType(a) ? a : null;
 }
 
 function hashJoinKeyableType(type: Type): boolean {

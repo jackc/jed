@@ -75,7 +75,7 @@ func (r *typedRelation) admitLast(m *costMeter) error {
 func (r *typedRelation) sizeAt(pos int, mask []bool) int64 {
 	n := r.rowBytes()
 	for j := range r.types {
-		if (r.types[j].Scalar.IsText() || r.types[j].Scalar.IsDecimal()) && (j >= len(mask) || mask[j]) {
+		if (r.types[j].Scalar.IsText() || r.types[j].Scalar.IsDecimal() || retainedBinary(&r.types[j])) && (j >= len(mask) || mask[j]) {
 			c, i := r.slot(pos, j)
 			n += c.payloadBytes(i)
 		}
@@ -94,7 +94,7 @@ func (r *typedRelation) measure(mask []bool, selected [][4]uint64) int64 {
 		total += int64(n) * r.rowBytes()
 		for j := range b.columns {
 			c := &b.columns[j]
-			if c.class != layoutVarbytes && c.class != layoutDecimal || j < len(mask) && !mask[j] {
+			if c.class != layoutVarbytes && c.class != layoutDecimal && c.binary == nil || j < len(mask) && !mask[j] {
 				continue
 			}
 			for i := range b.rows {
@@ -156,6 +156,8 @@ func (dst *batchColumn) transfer(at int, src *batchColumn, i int, own *retainedT
 		return
 	}
 	switch dst.class {
+	case layoutBytes:
+		dst.binary[at] = src.binary[i]
 	case layoutVarbytes:
 		if own != nil {
 			own.store(dst, at, src.textAt(i))

@@ -366,6 +366,8 @@ func (c *batchColumn) value(i int) Value {
 		return NullValue()
 	}
 	switch c.class {
+	case layoutBytes:
+		return c.binary[i]
 	case layoutDecimal:
 		return c.decimalValue(i)
 	case layoutBool:

@@ -189,6 +189,9 @@ func (c *batchColumn) decimalValue(i int) Value {
 // payloadBytes follows memory.md, including the logical zeros of a
 // negative scale. Fixed-width integer and floating values owe no payload.
 func (c *batchColumn) payloadBytes(i int) int64 {
+	if c.binary != nil {
+		return memPayloadBytes(c.binary[i])
+	}
 	if c.spans != nil {
 		return max(0, int64(c.spans.refs[i].size())-1)
 	}

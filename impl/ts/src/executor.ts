@@ -29309,7 +29309,7 @@ export class Engine {
     // The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
     // foldUncorrelatedInPlan is NOT a planner rewrite — it executes subqueries and needs bound
     // params, so it stays post-bind in the statement drivers.
-    rewriteWhere(plan);
+    rewriteWhere(plan, scope.rels);
     // A shape is read for its outputs and pushability only, then discarded (planner.md §3.2).
     if (shaping) return plan;
     this.planDerivedBodies(plan, from, ctes, ptypes);
@@ -36263,9 +36263,7 @@ export class Engine {
           !plan.projections.some(callsHostKernel) &&
           !plan.joins.some(j => j.on && callsHostKernel(j.on)) &&
           (!plan.filter || !callsHostKernel(plan.filter))) {
-        const state = plan.isAgg
-          ? MEMORY_ENTRY + packedStateBytes(plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone)))
-          : 0;
+        const accs = plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone));
         const em = yield* residentSteps(
           plan,
           env,
@@ -36275,7 +36273,7 @@ export class Engine {
             return this.relationSnap(r.db, r.tableName).store(r.tableName);
           },
           this.session.workMem,
-          state,
+          accs,
           (costs) => {
             if (!this.explainActualProfile) return;
             const order =
@@ -36325,6 +36323,86 @@ export class Engine {
     params: Value[],
   ): Emitter {
     return runSync(this.execBoundedBlockingLaneSteps(plan, env, meter, params));
+  }
+
+  private indexedChainEligible(plan: SelectPlan): boolean {
+    const n = plan.rels.length;
+    return n >= 3 && n <= 64 &&
+      plan.phys.relationOrder.length === n && plan.phys.joinSteps.length === n - 1 &&
+      !plan.phys.joinPkOrdered &&
+      plan.rels.every(r => !r.lateral && !r.srf && !r.derived && r.cte === undefined) &&
+      plan.joins.every(j => (j.kind === "inner" || j.kind === "cross") &&
+        (j.on === null || pushdownSafe(j.on))) &&
+      (plan.filter === null || pushdownSafe(plan.filter)) &&
+      plan.phys.relationOrder.every((ordinal, i) => i === 0 || plan.phys.relINLBounds[ordinal] != null);
+  }
+
+  // Walk each probe's rows in order, keeping only the active probe at each depth.
+  // A step sees the same logical slots as the blocking path, including after a spill.
+  private *indexedChainSteps(
+    plan: SelectPlan,
+    env: EvalEnv,
+    meter: Meter,
+    driver: RowSpool,
+    probe: (ordinal: number, left: Row) => Steps<RowSpool | null>,
+    relWork: bigint[],
+    out: RowSpool,
+  ): Steps<void> {
+    const order = plan.phys.relationOrder;
+    const last = order.length - 1;
+    const active = [driver];
+    const readers = [driver[Symbol.iterator]()];
+    const row = placePhysicalRelationRow(plan, order[0]!, []);
+    const predicates = plan.phys.joinSteps.map(s => s.onIndices.map(i => joinOn(plan, i)));
+    const onWork = this.explainActualProfile && order.map(() => 0n);
+    const kept = order.map(() => 0);
+    let through = meter.accrued;
+    try {
+      while (readers.length) {
+        if (shouldCooperate()) yield COOPERATE;
+        const depth = readers.length - 1;
+        const rel = plan.rels[order[depth]!]!;
+        const item = readers[depth]!.next();
+        if (item.done) {
+          readers.pop();
+          active.pop()!.close();
+          row.fill(nullValue(), rel.offset, rel.offset + rel.colCount);
+          continue;
+        }
+        const part = item.value;
+        for (let c = 0; c < part.length; c++) row[rel.offset + c] = part[c]!;
+        if (depth > 0) {
+          const start = meter.accrued;
+          let pass = true;
+          for (const on of predicates[depth - 1]!) {
+            if (on === null) continue;
+            const test = evalFilterMaybeSteps(on, row, env, meter);
+            if (!(isPendingEval(test) ? yield* test : test)) {
+              pass = false;
+              break;
+            }
+          }
+          if (onWork) onWork[depth]! += meter.accrued - start;
+          if (!pass) continue;
+          if (onWork) kept[depth]!++;
+        }
+        if (depth === last) out.push(row.slice());
+        else {
+          const right = (yield* probe(order[depth + 1]!, row))!;
+          active.push(right);
+          readers.push(right[Symbol.iterator]());
+        }
+      }
+    } finally {
+      while (active.length) active.pop()!.close();
+    }
+    // The final step is recorded by the caller along with all scan observations.
+    if (onWork) {
+      for (let depth = 1; depth < last; depth++) {
+        through = saturatingEstimateAdd(through, relWork[order[depth]!]! + onWork[depth]!);
+        this.recordExplainMeter("Nested Loop", through, kept[depth]!);
+      }
+    }
   }
 
   private groupProbes(plan: SelectPlan): GroupProbe[] | null {
@@ -36819,11 +36897,17 @@ export class Engine {
         const mask = plan.relMasks[ordinal]!;
         meter.releaseRowsMasked(result, mask);
         const rows = new RowSpool(budget, sink, new StateCharge(acct));
-        for (const row of result) {
-          if (shouldCooperate()) yield COOPERATE;
-          rows.push(nullUntouched(row, mask));
+        let ready = false;
+        try {
+          for (const row of result) {
+            if (shouldCooperate()) yield COOPERATE;
+            rows.push(nullUntouched(row, mask));
+          }
+          ready = true;
+          return rows;
+        } finally {
+          if (!ready) rows.close();
         }
-        return rows;
       }.bind(this);
       // A bounded hash table over an inner relation: each build row with a non-NULL key is resident as
       // ENTRY + row_bytes([key, row-composite]) (memory.md §6.6), in the shape every core stores.
@@ -37054,6 +37138,11 @@ export class Engine {
         relations[inner]!.close();
         running.close();
         rows = output;
+      } else if (this.indexedChainEligible(plan)) {
+        rows = spool();
+        yield* this.indexedChainSteps(
+          plan, env, meter, relations[joinOrder[0]!]!, dynamicRows, relWork, rows,
+        );
       } else if (n >= 2) {
         rows = yield* joinSteps(n - 1);
       } else if (n === 0) {
@@ -62345,7 +62434,7 @@ function decodeBlockingAccs(
 // running value (count; sum + seen; avg sum + count; the five float-fold fields; min/max current;
 // the JSON aggregates' seen flag; nothing for an ordered-set or hypothetical-set aggregate, whose
 // inputs are retained in the collections table).
-function packedStateBytes(accs: Acc[]): number {
+export function packedStateBytes(accs: Acc[]): number {
   let n = MEMORY_VALUE;
   for (const a of accs) {
     n += MEMORY_VALUE;

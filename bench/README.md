@@ -104,6 +104,7 @@ verification bindings. The raw results, limits and profiles are saved under
 mise run bench:plans --smoke
 mise run bench:plans --filter where_pushdown_join --request '["v1","2 scan full","1 nested full"]'
 mise run bench:plans --filter where_pushdown_join,join_selective_start_9,join_selective_continuation_9,join_sparse_probes,issues_release --time-ms 100
+mise run bench:plans --filter issues_release_light,issues_release_dense,issues_release_rare --time-ms 100
 ```
 
 The two default cases build small scratch databases.
@@ -112,6 +113,10 @@ sparse hash join until after seven primary key probes. The optional
 `join_sparse_probes` case moves a dense primary key join ahead of a sparse,
 filtered secondary lookup on analyzed scratch tables. The optional
 `issues_release` case uses the existing indexed medium issue tracker.
+Its three optional controls use the same edited plan. Compare `light` and
+`dense` to see the effect of more assignments and labels per issue, then
+compare `dense` and `rare` to isolate the effect of label frequency. These
+controls use organization-local ranges and run only through `bench:plans`.
 The runner first captures the optimizer's choices, then replays them
 and compares a separately edited [plan request](../spec/design/plan-replay.md).
 Use `--request` with one case to override the edit in
@@ -119,6 +124,26 @@ Use `--request` with one case to override the edit in
 in the original FROM list. For example, `["v1","5 * *"]` forces only
 the driver. Full profiles and timing samples are in the printed results
 directory. See the [measurement protocol](../spec/design/benchmarks.md#diagnostic-plan-comparisons).
+
+### Join and statement reuse experiments
+
+```sh
+mise run bench:existence --time-ms 100
+mise run bench:reuse
+```
+
+Both run all three Jed cores with cost limits and 512 MiB of query memory.
+Add `--smoke` for a quick correctness check. Each saves its inputs and a
+`report.tsv` under `bench/results/`. The existence experiment compares
+equivalent ways to count matched and unmatched parents, with duplicate and
+NULL child keys, before and after indexing. It checks answers and profiles.
+
+The reuse experiment compares fresh session calls with a benchmark-only
+LRU of prepared statements keyed by exact SQL. It checks the answer and
+cost of every call across modes, passes and cores. Compare median trace
+time over three passes. The 16-entry and 4 KiB bounds cover entries and
+their SQL keys. Parsed statements and plans can take additional memory.
+See the [diagnostic protocol](../spec/design/benchmarks.md#join-and-reuse-diagnostics).
 
 ## Cost calibration
 

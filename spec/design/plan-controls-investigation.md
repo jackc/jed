@@ -137,3 +137,31 @@ like fresh planning for the current values, relation revisions, temp names,
 session context, authorization and request. Eviction can change elapsed time
 only. Measure one-shot churn, repeated text, varying parameters, invalidation
 after writes and total retained memory before choosing a default.
+
+### Bounded reuse pilot
+
+`mise run bench:reuse` runs six traces through the public APIs with cost
+limits. A per-session LRU holds up to 16 prepared statements and 4 KiB of
+SQL keys. Prepare on the first call, bypass retention for oversized text,
+and rely on ordinary prepared execution to revalidate. The same statement
+is reused across an UPDATE, index creation, ANALYZE and index removal.
+Every answer and statement cost matched the direct call across three passes
+on all three cores.
+
+On the initial run, the ratio of median direct time to cached time for
+1,024 calls was as follows. These are observations, not acceptance thresholds.
+
+| Trace | Go | Rust | TypeScript |
+| --- | ---: | ---: | ---: |
+| Parameterized point lookup | 6.44× | 3.30× | 3.26× |
+| Parameterized four-table join | 13.77× | 9.65× | 4.60× |
+| Three joins per unique lookup | 7.39× | 6.90× | 2.54× |
+| Unique SQL on every call | 1.02× | 0.97× | 0.97× |
+
+The short byte-pressure trace had no hits and took 2–10% longer. These
+measurements support pursuing bounded reuse for repeated calls. Keep it
+experimental until the byte budget includes parsed and planned state,
+and test how admitting only repeated text affects hot entries amid churn.
+The pilot holds the trace in memory in both modes. It measures key bytes
+and entry counts, so it cannot establish a production heap bound. Keep
+explicit preparation and the ordinary session defaults unchanged.

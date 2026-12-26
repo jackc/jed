@@ -5,18 +5,23 @@ import { cancellationCheckpoint } from "./cancel.ts";
 import { COSTS, MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import type { Meter } from "./cost.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
-import { decimalCmpWork, operatorCost } from "./eval.ts";
+import { decimalCmpWork, operatorCost, varlenCompareCost, varlenCompareWork } from "./eval.ts";
 import { encodeIntInto } from "./encoding.ts";
 import {
   hashJoinFnv1a,
   encodeTypedKey,
+  finalizeAcc,
+  foldSmallDecimal,
+  packedStateBytes,
   projectedDistinctOrder,
+  type Acc,
   type Emitter,
   type EvalEnv,
   type SelectPlan,
   type RExpr,
 } from "./executor.ts";
 import { orderedPositions } from "./group_output.ts";
+import { layoutInClass } from "./host_type.ts";
 import {
   INTEGER_BATCH,
   IntegerInputs,
@@ -28,7 +33,7 @@ import { colAtNow, compareBytes, unboundedBound } from "./pmap.ts";
 import { joinOn, postJoinFilter, pushedFilter, whereContradiction } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { compareInteger } from "./typed_positions.ts";
-import { isDecimal, isInteger, widthBytes } from "./types.ts";
+import { isBytesCarrier, isDecimal, isInteger, isVarbytesCarrier, widthBytes } from "./types.ts";
 import { type Value, intValue, nullValue } from "./value.ts";
 
 function width(n: number) {
@@ -93,12 +98,12 @@ class Input {
     return this.keys[i]?.payload ?? 0;
   }
   value(c: number, i: number) {
-    if (this.decimal === c) return this.keys[i]?.value ?? nullValue();
+    if (this.framedKey === c) return this.keys[i]?.value ?? nullValue();
     return value(this.get(c, i));
   }
-  readonly decimal: number | undefined;
-  constructor(w: number, decimal?: number) {
-    this.decimal = decimal;
+  readonly framedKey: number | undefined;
+  constructor(w: number, framedKey?: number) {
+    this.framedKey = framedKey;
     this.cols = Array.from({ length: w }, () => []);
   }
   get bytes() {
@@ -117,7 +122,7 @@ function* read(
   storeAt: Store,
   b: Budget,
   prior: number,
-  decimal?: number,
+  framedKey?: number,
 ): Steps<Input | null> {
   const rel = plan.rels[ri]!,
     m = b.meter;
@@ -130,11 +135,11 @@ function* read(
   )
     return null;
   const mask = plan.relMasks[ri]!,
-    data = new Input(rel.colCount, decimal);
+    data = new Input(rel.colCount, framedKey);
   const f = pushedFilter(plan, ri).local;
   const test = f && integerPredicate(f);
   if (f && !test) return null;
-  if (decimal !== undefined && (rel.cte !== undefined || !mask[decimal] || f)) return null;
+  if (framedKey !== undefined && (rel.cte !== undefined || !mask[framedKey] || f)) return null;
   if (rel.cte !== undefined) {
     const d = env.ctes.buffers[rel.cte]!;
     if (Array.isArray(d) || d.mixed || test || !b.phase(prior, d.rowBytes * d.length)) return null;
@@ -155,8 +160,10 @@ function* read(
   const readers: { out: number[]; get: ReturnType<IntegerInputs["column"]> }[] = [];
   for (const [c, t] of types.entries()) {
     if (!mask[c]) continue;
-    if (c === decimal) {
-      if (t.kind !== "scalar" || !t.fixedDec || t.host) return null;
+    if (c === framedKey) {
+      if (t.kind !== "scalar") return null;
+      if (t.host ? !isBytesCarrier(t.scalar) && !isVarbytesCarrier(t.scalar) : !t.fixedDec)
+        return null;
       continue;
     }
     if (t.kind !== "scalar" || t.host || t.fixedDec || !isInteger(t.scalar)) return null;
@@ -188,8 +195,8 @@ function* read(
           }
           if (!test.test(v)) continue;
         }
-        if (decimal !== undefined) {
-          const v = colAtNow(node, i, decimal);
+        if (framedKey !== undefined) {
+          const v = colAtNow(node, i, framedKey);
           if (!v) {
             failed = true;
             return false;
@@ -231,7 +238,7 @@ export function* residentSteps(
   m: Meter,
   store: Store,
   work: number,
-  state: number,
+  accs: Acc[],
   record: (b: Budget) => void,
 ): Steps<Emitter | null> {
   if (
@@ -250,9 +257,9 @@ export function* residentSteps(
     b = new Budget(work, m);
   const result =
     plan.rels.length === 1 && !postJoinFilter(plan)
-      ? yield* distinct(plan, env, store, b, state)
+      ? yield* distinct(plan, env, store, b, plan.isAgg ? MEMORY_ENTRY + packedStateBytes(accs) : 0)
       : plan.rels.length === 2 && plan.phys.hashJoin && !plan.distinct
-        ? yield* join(plan, env, store, b, state)
+        ? yield* join(plan, env, store, b, accs)
         : null;
   if (!result) m.rewind(mark);
   else record(b);
@@ -394,7 +401,7 @@ function* join(
   env: EvalEnv,
   store: Store,
   b: Budget,
-  state: number,
+  accs: Acc[],
 ): Steps<Emitter | null> {
   const hp = plan.phys.hashJoin!,
     key = hp.keys[0]!,
@@ -416,17 +423,26 @@ function* join(
             !s.filter &&
             !s.order &&
             (s.plan === "countStar" ||
-              ((s.plan === "count" || s.plan === "sumInt") && s.operand?.kind === "column")),
+              (s.operand?.kind === "column" &&
+                (s.plan === "count" ||
+                  s.plan === "sumInt" ||
+                  s.plan === "sumDecimal" ||
+                  s.plan === "min" ||
+                  s.plan === "max"))),
         )))
   )
     return null;
-  if (key.type.kind !== "scalar") return null;
-  const ty = key.type.scalar,
-    decimal = isDecimal(ty);
+  const ty = key.type.kind === "scalar" ? key.type.scalar : null;
+  const decimal = ty !== null && isDecimal(ty);
+  const binary =
+    key.type.kind === "host" &&
+    key.type.entry?.customKey === false &&
+    (layoutInClass(key.type.layout, "bytes") || layoutInClass(key.type.layout, "varbytes"));
+  const framed = decimal || binary;
   const onExpr = joinOn(plan, 0),
     residual = postJoinFilter(plan);
   const columns: (number | undefined)[] = [];
-  if (decimal) {
+  if (framed) {
     // The canonical bucket proves exactly this one equality.
     if (
       residual ||
@@ -448,7 +464,7 @@ function* join(
       return null;
     columns[driver] = key.left - plan.rels[driver]!.offset;
     columns[inner] = key.right - plan.rels[inner]!.offset;
-  } else if (!isInteger(ty)) return null;
+  } else if (ty === null || !isInteger(ty)) return null;
   const a = yield* read(plan, 0, env, store, b, 0, columns[0]);
   if (!a) return null;
   b.first = m.accrued;
@@ -471,12 +487,12 @@ function* join(
   let bytes = 0;
   // Preserve the canonical framed-key hash. A hash collision still owes
   // its candidate comparison even though native equality will reject it.
-  const len = decimal ? 0 : widthBytes(ty),
+  const len = framed ? 0 : widthBytes(ty!),
     frame = new Uint8Array(4 + len);
   frame[3] = len;
   function encoded(input: Input, i: number, x: number, cost: bigint) {
     m.guard();
-    if (decimal) {
+    if (framed) {
       const bytes = input.keys[i]!.frame;
       m.charge(cost * hashJoinWork(bytes.length - 4));
       return bytes.length ? bytes : null;
@@ -485,7 +501,7 @@ function* join(
       m.charge(cost);
       return null;
     }
-    encodeIntInto(frame, 4, ty, BigInt(x));
+    encodeIntInto(frame, 4, ty!, BigInt(x));
     m.charge(cost * hashJoinWork(len));
     return frame;
   }
@@ -493,7 +509,7 @@ function* join(
     if (shouldCooperate()) yield COOPERATE;
     const k = encoded(build, i, build.get(buildKey, i), COSTS.hashBuild);
     if (!k) continue;
-    bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + (decimal ? build.extra(i) : 0) + k.length;
+    bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + buildRow + (framed ? build.extra(i) : 0) + k.length;
     if (!b.phase(running, build.bytes, bytes)) return null;
     const h = hashJoinFnv1a(k),
       list = table.get(h);
@@ -514,7 +530,7 @@ function* join(
     return out;
   }
   function equal(j: number, k: Uint8Array, x: number) {
-    return decimal ? compareBytes(k, build.keys[j]!.frame) === 0 : build.get(buildKey, j) === x;
+    return framed ? compareBytes(k, build.keys[j]!.frame) === 0 : build.get(buildKey, j) === x;
   }
   let joined = 0;
   for (let i = 0; i < probe.n; i++) {
@@ -528,29 +544,34 @@ function* join(
       for (const j of bucket) {
         if (shouldCooperate()) yield COOPERATE;
         m.guard();
-        const work = decimal ? Math.min(k.length, build.keys[j]!.frame.length) : k.length;
+        const work = framed ? Math.min(k.length, build.keys[j]!.frame.length) : k.length;
         m.charge(COSTS.hashProbe * hashJoinWork(work));
-        if (equal(j, k, x)) candidates += decimal ? buildRow + build.extra(j) : buildRow;
+        if (equal(j, k, x)) candidates += framed ? buildRow + build.extra(j) : buildRow;
       }
       if (!b.phase(running, bytes, candidates, joined)) return null;
       for (const j of bucket) {
         if (shouldCooperate()) yield COOPERATE;
         if (!equal(j, k, x)) continue;
-        if (decimal) {
+        if (framed) {
           m.guard();
           m.charge(operatorCost("eq"));
           m.guard();
-          const work = decimalCmpWork(probe.keys[i]!.value, build.keys[j]!.value);
-          m.charge(COSTS.decimalWork * BigInt(work - 1));
+          const l = probe.keys[i]!.value;
+          const r = build.keys[j]!.value;
+          m.charge(
+            decimal
+              ? COSTS.decimalWork * BigInt(decimalCmpWork(l, r) - 1)
+              : varlenCompareCost(varlenCompareWork(l, r) - 1),
+          );
           m.guard();
         } else if (on && !on(driver ? j : i, driver ? i : j)) continue;
-        joined += decimal ? row + probe.extra(i) + build.extra(j) : row;
+        joined += framed ? row + probe.extra(i) + build.extra(j) : row;
         if (!b.phase(running, bytes, candidates, joined)) return null;
         push(i, j);
       }
     }
     if (edge.kind === "left" && before === left.length) {
-      joined += decimal ? row + probe.extra(i) : row;
+      joined += framed ? row + probe.extra(i) : row;
       if (!b.phase(running, bytes, joined)) return null;
       push(i, -1);
     }
@@ -572,9 +593,9 @@ function* join(
   }
   b.filtered = m.accrued;
   b.filteredRows = n;
-  const filtered = decimal ? joined : row * n;
+  const filtered = framed ? joined : row * n;
   if (!b.phase(joined, filtered)) return null;
-  if (plan.isAgg) return yield* foldMatches(plan, b, state, filtered, n, get);
+  if (plan.isAgg) return yield* foldMatches(plan, b, accs, filtered, n, get);
   chargeOrderInput(m, plan, n);
   const out = filtered + n * plan.order.length * MEMORY_VALUE;
   if (plan.order.length && !b.phase(out, out)) return null;
@@ -600,28 +621,48 @@ function* join(
 function* foldMatches(
   plan: SelectPlan,
   b: Budget,
-  state: number,
+  accs: Acc[],
   filtered: number,
   n: number,
   get: (i: number, c: number) => number,
 ): Steps<Emitter | null> {
   const m = b.meter;
-  const out = width(plan.aggSpecs.length);
-  if (!b.phase(filtered, state, MEMORY_ROW, out)) return null;
-  const sums = plan.aggSpecs.map((s) => (s.plan === "sumInt" ? NULL_INTEGER : 0));
+  const decimal = accs.some((a) => a.plan === "sumDecimal");
+  let state = MEMORY_ENTRY + packedStateBytes(accs);
+  if (!b.phase(filtered, state, MEMORY_ROW)) return null;
+  const totals = accs.map((a) => (a.plan === "countStar" || a.plan === "count" ? 0 : NULL_INTEGER));
   for (let i = 0; i < n; i++) {
     if (shouldCooperate()) yield COOPERATE;
     m.guard();
-    for (let k = 0; k < sums.length; k++) {
+    for (let k = 0; k < totals.length; k++) {
       const s = plan.aggSpecs[k]!;
       m.charge(COSTS.aggregateAccumulate);
       if (s.operand) m.guard();
       const x = s.operand?.kind === "column" ? get(i, s.operand.index) : 1;
       if (x === NULL_INTEGER) continue;
-      const next = (sums[k] === NULL_INTEGER ? 0 : sums[k]!) + (s.plan === "sumInt" ? x : 1);
-      if (!Number.isSafeInteger(next)) return null;
-      sums[k] = next;
+      const prior = totals[k]!;
+      if (s.plan === "sumDecimal") {
+        const work = foldSmallDecimal(accs[k]!, x, 0);
+        if (work < 0) return null;
+        if (work > 0) m.charge(COSTS.decimalWork * BigInt(work));
+        m.guard();
+      } else if (s.plan === "min" || s.plan === "max") {
+        if (prior === NULL_INTEGER || (s.plan === "min" ? x < prior : x > prior)) totals[k] = x;
+      } else {
+        const next = (prior === NULL_INTEGER ? 0 : prior) + (s.plan === "sumInt" ? x : 1);
+        if (!Number.isSafeInteger(next)) return null;
+        totals[k] = next;
+      }
+    }
+    // Decimal sums can grow and shrink while the group is live.
+    if (decimal) {
+      state = MEMORY_ENTRY + packedStateBytes(accs);
+      if (!b.phase(filtered, state, MEMORY_ROW)) return null;
     }
   }
-  return b.emit(out, plan, 1, () => sums.map(value));
+  const result = accs.map((a, k) => (a.plan === "sumDecimal" ? finalizeAcc(a) : value(totals[k]!)));
+  let out = width(result.length);
+  if (decimal) for (const v of result) out += payloadBytes(v);
+  if (!b.phase(filtered, state, MEMORY_ROW, out)) return null;
+  return b.emit(out, plan, 1, () => result);
 }

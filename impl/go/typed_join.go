@@ -38,6 +38,12 @@ func (db *engine) typedJoinEligible(p *selectPlan, m *costMeter) bool {
 		!db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)
 }
 
+// These payloads remain opaque to the expression lanes. They may appear
+// in a retained join input, including when some columns are untouched.
+func retainedBinary(t *colType) bool {
+	return t.Host != nil && (t.Scalar.isClass(layoutBytes) || t.Scalar.isClass(layoutVarbytes))
+}
+
 // Borrow payloads, but give each CTE reference the same NULL slots as
 // topKPruneUntouched. This applies to hash sizing, residuals and spill
 // replay alike. All-NULL text needs no payload or span table.
@@ -83,9 +89,14 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 	var inputs typedExpressions
 	// Only these slots contribute variable bytes to spool admission.
 	var payload []int
+	binary := false
 	for j := range store.colTypes {
 		class, ok := typedLayout(&store.colTypes[j])
 		if !ok {
+			if !single && p.isAgg && len(p.groupKeys) == 0 && retainedBinary(&store.colTypes[j]) {
+				binary = true
+				continue
+			}
 			return nil
 		}
 		if !pushed && (j >= len(mask) || mask[j]) {
@@ -106,7 +117,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 		}
 	}
 	out.startTyped(reader, store.colTypes)
-	if pushed {
+	if pushed || binary {
 		// Leave the typed spool active, but skip the packed leaf copy.
 		// scanBlockingBase evaluates the filter in order and appends survivors.
 		return nil
@@ -184,6 +195,12 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 		}
 		var part []byte
 		switch c.class {
+		case layoutBytes:
+			var err error
+			part, err = encodeTypedKey(types[j], c.binary[i], nil)
+			if err != nil {
+				return nil, false, err
+			}
 		case layoutDecimal:
 			var buf decimalKeyBuffer
 			part = buf.encode(c.words(i), c.decScale)
@@ -230,7 +247,8 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			if !fixedDecimalColumn(&left.types[probe[i]]) || !fixedDecimalColumn(&right.types[build[i]]) {
 				return nil, nil
 			}
-		} else if !t.IsInteger() && !t.IsFloat() && !t.IsText() && !t.IsBool() {
+		} else if !t.IsInteger() && !t.IsFloat() && !t.IsText() && !t.IsBool() &&
+			!(retainedBinary(&left.types[probe[i]]) && retainedBinary(&right.types[build[i]])) {
 			return nil, nil
 		}
 	}
@@ -297,7 +315,13 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	combinedTypes := append(append([]colType(nil), inputs[0].native.source.types...), inputs[1].native.source.types...)
 	if p.isAgg && typedConsumerShape(p, env, m) && len(combinedTypes) <= maxTypedSlots {
 		if reader := bindTypedReader(p, env, combinedTypes); reader != nil {
-			out.startTyped(reader, combinedTypes)
+			if reader.aggregatePositions(combinedTypes) {
+				reader.source = &typedRelation{types: combinedTypes}
+				out.pairs = newJoinPositions(inputs, driver, combinedTypes, nil, out.budget)
+				out.pairs.aggregate = reader
+			} else {
+				out.startTyped(reader, combinedTypes)
+			}
 		}
 	}
 	if !p.isAgg && !p.hasWindow && !p.distinct && p.distinctOn == 0 && len(p.order) > 0 && directOrder(p) {
@@ -305,7 +329,8 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	}
 	on := p.joinOn(0)
 	var matches *typedMatches
-	if (out.native != nil || out.pairs != nil) && on != nil && len(combinedTypes) <= maxTypedSlots {
+	if (out.native != nil || out.pairs != nil) && on != nil && len(combinedTypes) <= maxTypedSlots &&
+		!slices.ContainsFunc(combinedTypes, func(t colType) bool { return retainedBinary(&t) }) {
 		matches = bindMatches(p, env, combinedTypes, on)
 	}
 	row := make(storedRow, len(combinedTypes))

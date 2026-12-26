@@ -1,9 +1,10 @@
 # Multicolumn statistics for filtered joins
 
-Status — investigation at `a7c062440`. The experiments used the indexed medium
-[issue tracker](../../bench/workloads/issues/queries.toml) and the original
-`issues_release` query with resource limits enabled. [ANALYZE](statistics.md)
-and the database format are unchanged.
+Status — investigation at `a7c062440` and `cb8bea53a`. The experiments used the
+indexed medium [issue tracker](../../bench/workloads/issues/queries.toml)
+with resource limits enabled. Keep [ANALYZE](statistics.md) and the database
+format unchanged. The small dimension facts are inexpensive to collect but
+give worse plan choices in the distribution tests below.
 
 ## What the planner needs
 
@@ -70,9 +71,55 @@ the original query but increased work in 125 of 150 Go variants across
 50 organizations and three label names. The planner retains the original
 join predicates and probe inventory.
 
-If persisted groups prove useful, start with explicitly selected, size-capped
-small dimensions. Require aligned facts from one snapshot, full dictionary
-coverage and verified key mapping. Fall back for stale or incomplete facts.
-Account for access permissions, memory, charge, invalidation and file-format
-compatibility. Wider coordinated samples need bounds on both keys and rows
-per key. A sample miss cannot prove an empty join.
+## Distribution controls
+
+Use the [diagnostic replay cases](benchmarks.md#diagnostic-plan-comparisons)
+to compare the ordinary plan and the same milestone-first edit across cores.
+
+```sh
+mise run bench:plans --filter issues_release,issues_release_light,issues_release_dense,issues_release_rare
+```
+
+The light and dense controls each select ten milestones and 67 issues.
+Joining assignments and then labels expands those issues to 27 then 54
+rows in the light case, 79 then 393 in the dense case. The rare case keeps
+the dense organization and changes the label, reducing the labels-first
+path from 96 links to ten. The milestone edit wins on the light case and
+loses on both dense cases. These differences survive identical estimates
+of the number of issues. The aggregate hides repeated tickets.
+
+A second collection trial used one byte per row for each of five columns.
+Four used complete dictionary ranks. Project team IDs fit directly in a
+positive byte on this fixture. Compressing each vector with the existing
+LZ4 codec when smaller reduced 6,200 bytes to 1,087 in all three cores.
+Shuffling rows within tables eliminated the savings in the Go check.
+Median paired collection overhead for the three tables was about 1.5% in
+Go, 3.4% in Rust and 6.3% in TypeScript. These measurements still exclude
+catalog storage and commit.
+
+A Go planner experiment used the collected ranks and the link frequency
+list on 450 local ranges (50 organizations × three releases × three labels).
+Correcting the label frequency and project–team overlap reduced the median
+fold error of the selected plan's estimated cost from 3.68 to 1.89, yet
+increased total metered cost by 98%. The corrections raised the cost of
+labels-first plans while leaving later work on competing paths underpriced.
+On the original query the lookup took about 3 µs. The higher score also
+kept more of the competing walk alive, raising search time by about 320 µs.
+
+An offline test supplied coordinated issue samples to the estimator for
+two known index-probe orders with a common suffix. It scaled conditional
+assignment and link counts from the same sampled keys across tables.
+At a quarter sample 75 choices improved, four worsened and 51 lacked a
+sample on one side and kept the original plan. Total metered work fell
+3.56%. Choosing the cheaper of those two orders for every case would save
+3.74%. This comparison excludes discovering the orders, collecting the
+sample and consulting it during planning. Defer persistence until other
+workloads justify these costs.
+
+Any future groups need aligned facts from one snapshot, verified key
+mapping, bounded storage and fallback for stale or incomplete coverage.
+Account for access permissions, memory, charge, invalidation and the file
+format. A binding that selects a particular join key must distinguish
+equal-frequency values in the [prepared plan cache](estimator.md#61-parameter-sensitive-plans).
+Coordinated samples need bounds on both keys and rows per key. A sample
+miss cannot prove an empty join.

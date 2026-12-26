@@ -26,6 +26,10 @@ func (s *joinTestSpill) create(kind string) (spillFile, error) {
 // the exact spill stream produced on either side of a residency boundary.
 func TestLeafTypedResidentJoin(t *testing.T) {
 	s := laneSession(t, "resident_join.jed", []string{
+		"CREATE TABLE bin_a(id bigint PRIMARY KEY, b bytea, u uuid)",
+		"CREATE TABLE bin_b(id bigint PRIMARY KEY, b bytea, u uuid)",
+		"INSERT INTO bin_a SELECT g,CASE WHEN g%7=0 THEN NULL ELSE (g%97)::text::bytea END,md5((g%97)::text)::uuid FROM generate_series(1,503) g",
+		"INSERT INTO bin_b SELECT g,(g%97)::text::bytea,md5((g%97)::text)::uuid FROM generate_series(1,151) g",
 		"CREATE TABLE a(id i32 PRIMARY KEY,k i32,v i32,tag text)",
 		"INSERT INTO a SELECT g,CASE WHEN g%13=0 THEN NULL ELSE g%183 END,g%23-11,CASE WHEN g%17=0 THEN NULL WHEN g%7=0 THEN '' ELSE '東京' END FROM generate_series(1,1103) g",
 		"CREATE TABLE b(id i32 PRIMARY KEY,k i32,v i32,tag text)",
@@ -59,6 +63,9 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 		refs   uint64
 		prefix string
 	}{
+		{"SELECT count(*),max(b.id),sum(a.id) FROM bin_a a JOIN bin_b b ON a.b=b.b", 0, "cost "},
+		{"SELECT count(*),min(b.id) FROM bin_a a JOIN bin_b b ON a.u=b.u", 0, "cost "},
+		{"SELECT count(*),max(b.v),sum(a.v) FROM a JOIN b ON a.k=b.k", 0, "cost "},
 		{"SELECT da.id,db.id,db.w FROM da LEFT JOIN db ON da.k=db.k AND da.id<>db.id ORDER BY db.w DESC NULLS FIRST,da.n,db.id LIMIT 53 OFFSET 11", 0, "cost "},
 		{"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY b.tag,a.v DESC LIMIT 0", 0, "cost "},
 		{"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY b.tag,a.v DESC OFFSET 6000", 0, "cost "},
@@ -136,6 +143,9 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 				t.Fatalf("%s %+v: %.100s cost %d files %d, want %.100s cost %d files %d, paths %+v", tc.sql, cfg, got, cost, len(files.kinds), want, wcost, len(wfiles.kinds), paths)
 			}
 			if cfg.work == high && (cfg.memory == 0 || cfg.memory == 1<<26) && (cfg.ceiling == 0 || cfg.ceiling == 1<<30) {
+				if strings.Contains(tc.sql, "FROM bin_a") && paths.joinAggregate != 1 {
+					t.Errorf("%s: no positional reduction, paths %+v", tc.sql, paths)
+				}
 				if !strings.HasPrefix(got, tc.prefix) || paths.joinCTEInputs != tc.refs || tc.prefix == "cost " && paths.joined != 1 {
 					t.Errorf("%s: %.90s paths %+v", tc.sql, got, paths)
 				}

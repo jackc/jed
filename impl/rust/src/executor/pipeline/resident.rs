@@ -3,6 +3,7 @@
 // A failed attempt drops all positions and replays in the spill executor.
 use super::*;
 use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
+use crate::layout_gen::LayoutClass;
 use crate::spill_buffer::SpoolReader;
 use std::collections::{HashMap, HashSet};
 
@@ -54,17 +55,12 @@ fn width(n: usize) -> i64 {
     MEMORY_ROW + n as i64 * MEMORY_VALUE
 }
 type Cell = Option<i64>;
-// A fixed-decimal join key keeps the source scale for output and
-// comparison work. The framed key alone determines hash equality.
-struct DecimalKey {
-    value: Value,
-    frame: Vec<u8>,
-    payload: i64,
-}
 struct Input {
     scanned: usize,
-    decimal: Option<usize>,
-    keys: Vec<DecimalKey>,
+    // The single non-integer key keeps its source value for output and
+    // comparison work. Only the hash build retains framed keys.
+    key_column: Option<usize>,
+    keys: Vec<Value>,
     payload: i64,
     cols: Vec<Vec<Cell>>,
     n: usize,
@@ -74,11 +70,11 @@ impl Input {
         width(self.cols.len()) * self.n as i64 + self.payload
     }
     fn extra(&self, i: usize) -> i64 {
-        self.keys.get(i).map_or(0, |k| k.payload)
+        self.keys.get(i).map_or(0, crate::memsize::payload_bytes)
     }
     fn value(&self, c: usize, i: usize) -> Value {
-        if self.decimal == Some(c) {
-            return self.keys.get(i).map_or(Value::Null, |k| k.value.clone());
+        if self.key_column == Some(c) {
+            return self.keys.get(i).cloned().unwrap_or(Value::Null);
         }
         self.get(c, i).map_or(Value::Null, Value::Int)
     }
@@ -94,7 +90,7 @@ fn read(
     m: &mut Meter,
     budget: &mut Budget,
     prior: i64,
-    decimal: Option<usize>,
+    key_column: Option<usize>,
 ) -> Result<Option<Input>> {
     let rel = &plan.rels[ri];
     if rel.srf.is_some()
@@ -106,14 +102,14 @@ fn read(
         return Ok(None);
     }
     let mask = &plan.rel_masks[ri];
-    if decimal
+    if key_column
         .is_some_and(|c| rel.cte.is_some() || !mask[c] || plan.pushed_local_filter(ri).is_some())
     {
         return Ok(None);
     }
     let mut data = Input {
         scanned: 0,
-        decimal,
+        key_column,
         keys: vec![],
         payload: 0,
         cols: vec![vec![]; rel.col_count],
@@ -156,8 +152,10 @@ fn read(
         if !mask[c] {
             continue;
         }
-        if Some(c) == decimal {
-            if !matches!(t, ColType::FixedDecimal { .. }) {
+        if Some(c) == key_column {
+            if !matches!(t, ColType::FixedDecimal { .. })
+                && !matches!(t, ColType::Host(h) if matches!(h.layout.class(), LayoutClass::Bytes | LayoutClass::Varbytes))
+            {
                 return Ok(None);
             }
             continue;
@@ -193,25 +191,10 @@ fn read(
                         continue;
                     }
                 }
-                if let Some(c) = decimal {
-                    let value = node.col_at(i, c)?;
-                    let payload = crate::memsize::payload_bytes(&value);
-                    let mut frame = Vec::new();
-                    if !matches!(value, Value::Null) {
-                        let part = encode_typed_key(
-                            &plan.phys.hash_join.as_ref().unwrap().keys[0].ty,
-                            &value,
-                            None,
-                        )?;
-                        frame.extend_from_slice(&(part.len() as u32).to_be_bytes());
-                        frame.extend_from_slice(&part);
-                    }
-                    data.payload += payload;
-                    data.keys.push(DecimalKey {
-                        value,
-                        frame,
-                        payload,
-                    });
+                if let Some(c) = key_column {
+                    let value = node.col_at_resolved(i, c)?;
+                    data.payload += crate::memsize::payload_bytes(&value);
+                    data.keys.push(value);
                 }
                 if !budget.phase(m, &[prior, data.bytes() + row]) {
                     failed = true;
@@ -471,7 +454,14 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
                         && matches!(
                             (&s.plan, &s.operand),
                             (AggPlan::CountStar, None)
-                                | (AggPlan::SumInt | AggPlan::Count, Some(RExpr::Column(_)))
+                                | (
+                                    AggPlan::SumInt
+                                        | AggPlan::SumDecimal
+                                        | AggPlan::Count
+                                        | AggPlan::Min
+                                        | AggPlan::Max,
+                                    Some(RExpr::Column(_))
+                                )
                         )
                 }))
     {
@@ -486,12 +476,19 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     {
         return Ok(None);
     }
-    let Type::Scalar(ty) = key.ty else {
-        return Ok(None);
+    let integer = match &key.ty {
+        Type::Scalar(t) if t.is_integer() => Some(*t),
+        Type::Scalar(t) if t.is_decimal() => None,
+        Type::Host(h)
+            if !h.layout.custom_key()
+                && matches!(h.layout.class(), LayoutClass::Bytes | LayoutClass::Varbytes) =>
+        {
+            None
+        }
+        _ => return Ok(None),
     };
-    let decimal = ty.is_decimal();
     let mut columns = [None, None];
-    if decimal {
+    if integer.is_none() {
         // ON must be exactly the equality already proven by the bucket.
         let Some(f) = &on else { return Ok(None) };
         let [
@@ -522,8 +519,6 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         }
         columns[driver] = Some(key.left - plan.rels[driver].offset);
         columns[inner] = Some(key.right - plan.rels[inner].offset);
-    } else if !ty.is_integer() {
-        return Ok(None);
     }
     let Some(a) = read(plan, 0, env, m, &mut b, 0, columns[0])? else {
         return Ok(None);
@@ -548,23 +543,38 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     }
     let mut table: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut bytes = 0;
-    let len = if decimal { 0 } else { ty.width_bytes() };
+    let mut frame = Vec::new();
+    let mut frames = if integer.is_none() {
+        vec![Vec::new(); build.n]
+    } else {
+        Vec::new()
+    };
     let encoded = |input: &Input,
                    i: usize,
                    v: Cell,
+                   buffer: &mut Vec<u8>,
                    cost: i64,
                    m: &mut Meter|
      -> Result<Option<(u64, usize)>> {
         m.checkpoint()?;
-        if decimal {
-            let frame = &input.keys[i].frame;
-            m.charge(cost * hash_join_work(frame.len().saturating_sub(4) as i64));
-            return Ok((!frame.is_empty()).then(|| (hash_join_fnv1a(frame), frame.len())));
-        }
+        let Some(ty) = integer else {
+            let value = &input.keys[i];
+            if matches!(value, Value::Null) {
+                m.charge(cost);
+                return Ok(None);
+            }
+            let part = encode_typed_key(&key.ty, value, None)?;
+            m.charge(cost * hash_join_work(part.len() as i64));
+            buffer.clear();
+            buffer.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            buffer.extend_from_slice(&part);
+            return Ok(Some((hash_join_fnv1a(buffer), buffer.len())));
+        };
         let Some(x) = v else {
             m.charge(cost);
             return Ok(None);
         };
+        let len = ty.width_bytes();
         m.charge(cost * hash_join_work(len as i64));
         // A single framed integer. Preserve the same collision buckets
         // and comparison charges as the spill-capable table.
@@ -576,12 +586,15 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     let build_key = key.right - plan.rels[inner].offset;
     for i in 0..build.n {
         let v = build.get(build_key, i);
-        let Some((k, size)) = encoded(build, i, v, COSTS.hash_build, m)? else {
+        let Some((k, size)) = encoded(build, i, v, &mut frame, COSTS.hash_build, m)? else {
             continue;
         };
         bytes += MEMORY_ENTRY + 2 * MEMORY_VALUE + build_row + build.extra(i) + size as i64;
         if !b.phase(m, &[running, build.bytes(), bytes]) {
             return Ok(None);
+        }
+        if integer.is_none() {
+            frames[i] = std::mem::take(&mut frame);
         }
         table.entry(k).or_default().push(i);
     }
@@ -591,12 +604,12 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     for i in 0..probe.n {
         let v = probe.get(key.left - plan.rels[driver].offset, i);
         let before = pairs.positions.len();
-        if let Some((k, size)) = encoded(probe, i, v, COSTS.hash_probe, m)?
+        if let Some((k, size)) = encoded(probe, i, v, &mut frame, COSTS.hash_probe, m)?
             && let Some(bucket) = table.get(&k)
         {
             let equal = |j: usize| {
-                if decimal {
-                    probe.keys[i].frame == build.keys[j].frame
+                if integer.is_none() {
+                    frame == frames[j]
                 } else {
                     build.get(build_key, j) == v
                 }
@@ -604,8 +617,8 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
             let mut candidates = 0;
             for &j in bucket {
                 m.checkpoint()?;
-                let work = if decimal {
-                    size.min(build.keys[j].frame.len())
+                let work = if integer.is_none() {
+                    size.min(frames[j].len())
                 } else {
                     size
                 };
@@ -623,12 +636,15 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
                 }
                 m.poll()?;
                 let p = pair(i, j);
-                if decimal {
+                if integer.is_none() {
                     m.guard()?;
                     m.charge(operator_cost(CmpOp::Eq.op_name()));
                     m.guard()?;
-                    let work = decimal_cmp_work(&probe.keys[i].value, &build.keys[j].value);
+                    let work = decimal_cmp_work(&probe.keys[i], &build.keys[j]);
                     m.charge(COSTS.decimal_work * (work - 1) as i64);
+                    m.guard()?;
+                    let bytes = varlen_compare_work(&probe.keys[i], &build.keys[j]);
+                    m.charge(COSTS.varlen_compare * (bytes - 1));
                     m.guard()?;
                 } else if let Some(f) = &on
                     && !pairs.passes(p, &f.conjuncts, m)?
@@ -653,6 +669,8 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
     let joined_cost = m.accrued;
     let joined_rows = pairs.positions.len();
     drop(table);
+    drop(frames);
+    drop(frame);
     if let Some(f) = filter {
         let mut n = 0;
         for i in 0..pairs.positions.len() {
@@ -690,7 +708,11 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
             }
         }
     };
-    let filtered = if decimal { joined } else { n as i64 * row };
+    let filtered = if integer.is_none() {
+        joined
+    } else {
+        n as i64 * row
+    };
     if !b.phase(m, &[joined, filtered]) {
         return Ok(None);
     }
@@ -701,42 +723,69 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         if !b.phase(m, &[filtered, state, MEMORY_ROW, out]) {
             return Ok(None);
         }
-        let mut sums = vec![None; plan.agg_specs.len()];
-        for (s, v) in plan.agg_specs.iter().zip(&mut sums) {
-            if !matches!(s.plan, AggPlan::SumInt) {
+        // Payload columns are integers. Keep the same widening and decimal
+        // prefix charges as the ordinary integer scan, in match order.
+        let mut values = vec![None; plan.agg_specs.len()];
+        let mut exact = Vec::new();
+        for (s, v) in plan.agg_specs.iter().zip(&mut values) {
+            if matches!(s.plan, AggPlan::CountStar | AggPlan::Count) {
                 *v = Some(0i64)
             }
-        }
-        for &p in &pairs.positions {
-            m.checkpoint()?;
-            for (s, v) in plan.agg_specs.iter().zip(&mut sums) {
-                m.charge(COSTS.aggregate_accumulate);
-                let x = if let Some(RExpr::Column(c)) = s.operand {
-                    m.guard()?;
-                    let Some(x) = pairs.get(p, c) else { continue };
-                    x
-                } else {
-                    1
-                };
-                let Some(next) = v
-                    .unwrap_or(0)
-                    .checked_add(if matches!(s.plan, AggPlan::SumInt) {
-                        x
-                    } else {
-                        1
-                    })
-                else {
-                    return Ok(None);
-                };
-                *v = Some(next)
+            if matches!(s.plan, AggPlan::SumDecimal) {
+                exact.push(IntegerSum::default());
             }
         }
+        let mut payload = 0;
+        for &p in &pairs.positions {
+            m.checkpoint()?;
+            let mut totals = exact.iter_mut();
+            for (s, v) in plan.agg_specs.iter().zip(&mut values) {
+                m.charge(COSTS.aggregate_accumulate);
+                let operand = if let Some(RExpr::Column(c)) = s.operand {
+                    m.guard()?;
+                    pairs.get(p, c)
+                } else {
+                    Some(1)
+                };
+                if matches!(s.plan, AggPlan::SumDecimal) {
+                    let sum = totals.next().unwrap();
+                    if let Some(x) = operand {
+                        m.charge(sum.add(x)?);
+                        m.checkpoint()?;
+                        payload += sum.payload_change();
+                    }
+                    continue;
+                }
+                let Some(x) = operand else { continue };
+                *v = Some(match s.plan {
+                    AggPlan::Min => v.unwrap_or(x).min(x),
+                    AggPlan::Max => v.unwrap_or(x).max(x),
+                    AggPlan::SumInt => v
+                        .unwrap_or(0)
+                        .checked_add(x)
+                        .ok_or_else(|| overflow(ScalarType::Int64))?,
+                    AggPlan::Count | AggPlan::CountStar => v.unwrap() + 1,
+                    _ => unreachable!(),
+                });
+            }
+            if !exact.is_empty() && !b.phase(m, &[filtered, state + payload, MEMORY_ROW]) {
+                return Ok(None);
+            }
+        }
+        if !b.phase(m, &[filtered, state + payload, MEMORY_ROW, out + payload]) {
+            return Ok(None);
+        }
+        let mut exact = exact.into_iter();
+        let mut result = Vec::with_capacity(values.len());
+        for (s, v) in plan.agg_specs.iter().zip(values) {
+            result.push(if matches!(s.plan, AggPlan::SumDecimal) {
+                exact.next().unwrap().finish()?
+            } else {
+                v.map_or(Value::Null, Value::Int)
+            });
+        }
         record(m.accrued);
-        return b.emit(m, out, plan, 1, move |_| {
-            sums.iter()
-                .map(|v| v.map_or(Value::Null, Value::Int))
-                .collect()
-        });
+        return b.emit(m, out + payload, plan, 1, move |_| result.clone());
     }
     crate::executor::charge_order_input(m, plan, n);
     let out = filtered + n as i64 * plan.order.len() as i64 * MEMORY_VALUE;

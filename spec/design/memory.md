@@ -652,6 +652,27 @@ scratch I/O and time, but no metered cost (spill.md §6) and no change in result
 A spool with no residual predicate can pass directly to the next stage when
 the copy has no observable reservations or cancellation checks.
 
+#### Resident hash aggregation and indexed join chains
+
+A two-input resident hash join may feed ordinary ungrouped aggregate
+accumulators directly from its positions. Include equality keys with
+fixed or variable binary layout, integer extrema, counts and exact sums.
+Keep the ordinary logical reservations, NULL and collision handling,
+charge order and fallback to spill. The implementation may avoid physical
+copies of a match row or result pair when it can preserve these checks.
+
+For a complete blocking join of 3–64 non-lateral base tables, stream the
+physical inner chain if every step uses an index nested loop, all joins
+are INNER or CROSS and every ON and WHERE passes the safe-conjunct gate
+of [planner §3.5](planner.md). Exclude streaming join top-N. Use the same
+driver spool and one live probe per active depth. Walk matches depth
+first in the existing probe order. Each probe owns its ordinary inner
+rows until exhausted, then releases them before advancing the parent.
+One transient logical row suffices to evaluate ON. Only complete joined
+rows enter the output spool. No full-width driver or intermediate result
+spools. Retain the usual reservations and spill rules on live inputs,
+probe buffers and output. Close all active probes on failure.
+
 #### Streaming grouped hash joins
 
 A grouped count or sum over one or two inner hash probes can consume the driving

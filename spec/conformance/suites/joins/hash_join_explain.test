@@ -1,6 +1,6 @@
 # jed-specific hash-join plan shapes and structural fallbacks. PostgreSQL exposes different plan
 # text, so this suite is cross-core checked and intentionally not oracle-imported.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.join_right, query.qualified_column, query.logical_connectives, query.explain, query.hash_join, query.index_nested_loop, types.i32, resource.cost_limit, types.i64, cast.operator, cast.explicit, types.text, expr.like, dml.insert_select, expr.arithmetic, query.aggregates, query.set_returning, maintenance.analyze
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.cross_join, query.where_eq, query.comparison_order, query.join_left, query.join_right, query.qualified_column, query.logical_connectives, query.explain, query.hash_join, query.index_nested_loop, types.i32, resource.cost_limit, types.i64, cast.operator, cast.explicit, types.text, expr.like, dml.insert_select, expr.arithmetic, query.aggregates, query.set_returning, maintenance.analyze
 
 statement ok
 CREATE TABLE hx_l (id i32 PRIMARY KEY, k i32, v i32)
@@ -303,3 +303,21 @@ INSERT INTO hx_l VALUES (3, 2147483647, 99)
 
 statement error 22003
 SELECT l.id FROM hx_l l JOIN hx_r r ON l.k + 1 = r.k + 1
+
+# A potential arithmetic error anywhere in WHERE fences the equality
+# rewrite. Even though these keys match one-to-one, the product is visited.
+statement ok
+CREATE TABLE guarded (id bigint PRIMARY KEY, k bigint)
+
+statement ok
+INSERT INTO guarded SELECT g,g FROM generate_series(1,40) g
+
+# max_cost: 2000
+statement error 54P01
+SELECT count(*) FROM guarded a CROSS JOIN guarded b WHERE a.k=b.k AND a.id+b.id>0
+
+# max_cost: 2000
+query I nosort
+SELECT count(*) FROM guarded a CROSS JOIN guarded b WHERE a.k=b.k AND a.id>0
+----
+40

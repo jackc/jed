@@ -4,9 +4,8 @@ package jed
 // resolve has built the logical plan and before optimizeSelect chooses access paths. Its rules are
 // pure plan→plan transforms: they never execute anything and never read a parameter value.
 //
-// The predicate rewrite owns three decisions, recorded in plan.pushdown and never by mutating
-// plan.filter or a join's ON (the complete predicates stay the input every access-path detector and
-// estimator rule reads):
+// The predicate rewrite fills eligible CROSS edges from WHERE equality keys (§3.3.1) and records
+// three decisions in plan.pushdown. The original filter remains available to access-path proofs.
 //
 //   - contradiction: the WHERE's top-level AND-chain is provably never TRUE from plan-time
 //     literals alone, so no relation is read and the FROM produces no rows (planner.md §3.1);
@@ -100,7 +99,7 @@ type pushedConjunct struct {
 // rewriteWhere is the stage-2 driver: contradiction detection first (it subsumes pushdown), then
 // ON pushdown (join order) and WHERE pushdown, whose moved conjuncts are collected in that source
 // order. A plan without a WHERE or an ON is untouched.
-func rewriteWhere(plan *selectPlan) {
+func rewriteWhere(plan *selectPlan, rels []scopeRel) {
 	var conjuncts []*rExpr
 	if plan.filter != nil {
 		flattenEstimatorBoolean(plan.filter, reAnd, &conjuncts)
@@ -109,6 +108,9 @@ func rewriteWhere(plan *selectPlan) {
 			return
 		}
 	}
+	// Keep the complete filter for access proofs, including an inl@where replay.
+	remaining := whereJoinEdges(plan, rels, conjuncts)
+	whereSplit := len(remaining) != len(conjuncts)
 	bodies := make([]*queryPlan, len(plan.rels))
 	for i, rel := range plan.rels {
 		bodies[i] = bodyPushable(rel)
@@ -163,10 +165,9 @@ func rewriteWhere(plan *selectPlan) {
 		markJoinNullable(prefixNullable, j.kind, k)
 	}
 
-	whereSplit := false
 	var residual *rExpr
 	nullable := prefixNullable // after the loop: every relation an outer join NULL-extends
-	for _, c := range conjuncts {
+	for _, c := range remaining {
 		if ri, ok := conjunctSingleRelation(plan, c); ok && !nullable[ri] {
 			if p, ok := target(c, ri); ok {
 				pushes = append(pushes, p)
@@ -179,7 +180,7 @@ func rewriteWhere(plan *selectPlan) {
 		}
 		residual = andConjunct(residual, c)
 	}
-	if len(pushes) == 0 {
+	if !whereSplit && len(pushes) == 0 {
 		return
 	}
 	pd := &wherePushdown{
@@ -210,6 +211,55 @@ func rewriteWhere(plan *selectPlan) {
 		}
 	}
 	plan.pushdown = pd
+}
+
+// whereJoinEdges moves a pair's safe equalities onto the edge introducing
+// its later relation. One partner per edge keeps the whole ON ready as soon
+// as those inputs meet, including in a cyclic join graph (planner.md §3.3.1).
+func whereJoinEdges(plan *selectPlan, rels []scopeRel, terms []*rExpr) []*rExpr {
+	if len(terms) == 0 || len(terms) > 64 || !slices.ContainsFunc(plan.joins, func(j planJoin) bool { return j.kind == joinCross }) ||
+		!safeInnerChain(plan) {
+		return terms
+	}
+	// One-based partner ordinal, zero for an unfilled edge.
+	partners := make([]int, len(plan.joins))
+	remaining := terms[:0]
+	for _, c := range terms {
+		if c.kind != reCompare || c.op != opEq || c.lhs.kind != reColumn || c.rhs.kind != reColumn {
+			remaining = append(remaining, c)
+			continue
+		}
+		a, b := relationOfSlot(plan, c.lhs.index), relationOfSlot(plan, c.rhs.index)
+		l, r := min(a, b), max(a, b)
+		lt, lok := hashJoinColumnType(rels, c.lhs.index)
+		rt, rok := hashJoinColumnType(rels, c.rhs.index)
+		if l < 0 || l == r || !lok || !rok || !hashJoinTypesEqual(lt, rt) || !hashJoinKeyableType(lt) {
+			remaining = append(remaining, c)
+			continue
+		}
+		j := &plan.joins[r-1]
+		if partners[r-1] != l+1 && (j.kind != joinCross || j.on != nil) {
+			remaining = append(remaining, c)
+			continue
+		}
+		partners[r-1] = l + 1
+		j.kind, j.on = joinInner, andConjunct(j.on, c)
+	}
+	return remaining
+}
+
+func safeInnerChain(plan *selectPlan) bool {
+	for _, r := range plan.rels {
+		if r.lateral || r.srf != nil || r.derived != nil || r.cte != nil {
+			return false
+		}
+	}
+	for _, j := range plan.joins {
+		if j.kind != joinCross && j.kind != joinInner {
+			return false
+		}
+	}
+	return !plan.joinMayTrap() && (plan.filter == nil || pushdownSafe(plan.filter))
 }
 
 // onPushdownSide reports whether join k's kind lets an ON conjunct over relation ri move to that
