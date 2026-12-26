@@ -1,0 +1,292 @@
+# First-match cost estimates, hash competition and budgeted execution.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, maintenance.analyze, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.qualified_column, query.table_alias, query.join_inner, query.index_nested_loop, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.aggregates, query.set_returning, query.explain, query.explain_analyze, expr.arithmetic, expr.case, types.i64, null.three_valued, resource.cost_metering, resource.cost_limit
+
+statement ok
+CREATE TABLE probes(id bigint PRIMARY KEY)
+
+statement ok
+INSERT INTO probes SELECT g FROM generate_series(1,96) g
+
+statement ok
+CREATE TABLE edges(pid bigint, blocker bigint)
+
+statement ok
+INSERT INTO edges SELECT (g-1)%64+1,g FROM generate_series(1,4096) g
+
+statement ok
+CREATE INDEX edge_pid ON edges(pid)
+
+# A structural range guess cannot distinguish early and late matches.
+# With no evidence, preserve the hash choice for the rare match.
+# max_cost: 12000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM probes p WHERE EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.id AND e.blocker>4032)
+----
+0
+Analyze
+cost=9414 rows=1
+1
+57766
+9414
+1
+Aggregate
+groups=0 aggs=1
+1
+57766
+9414
+2
+Filter
+conjuncts=1; Hash Semi Join
+32
+57733
+9349
+3
+Scan probes
+Full scan; touched=1
+96
+97
+97
+
+statement ok
+CREATE TABLE dest(id bigint PRIMARY KEY, flag bigint)
+
+statement ok
+INSERT INTO dest SELECT g,CASE WHEN g<=64 THEN 0 ELSE 1 END FROM generate_series(1,4096) g
+
+# With a target lookup the structural equality default predicts one
+# survivor in 21 entries, or 11 visits per invocation.
+# max_cost: 2000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM probes p WHERE EXISTS (SELECT 1 FROM edges e JOIN dest d ON d.id=e.blocker WHERE e.pid=p.id AND d.flag=1) ORDER BY p.id LIMIT 5
+----
+0
+Analyze
+cost=756 rows=5
+5
+12111
+756
+1
+Limit
+limit=5
+5
+12111
+756
+2
+Filter
+conjuncts=1; Index Semi Join
+15
+12106
+751
+3
+Scan probes
+Full scan; touched=1; ordered: pk ordered
+15
+16
+6
+
+statement ok
+ANALYZE edges
+
+statement ok
+ANALYZE dest
+
+# Same joined predicate and actual charges. With statistics, 63 of 64
+# entries qualify. The first match is estimated at position two.
+# max_cost: 2000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM probes p WHERE EXISTS (SELECT 1 FROM edges e JOIN dest d ON d.id=e.blocker WHERE e.pid=p.id AND d.flag=1) ORDER BY p.id LIMIT 5
+----
+0
+Analyze
+cost=756 rows=5
+5
+2256
+756
+1
+Limit
+limit=5
+5
+2256
+756
+2
+Filter
+conjuncts=1; Index Semi Join
+15
+2251
+751
+3
+Scan probes
+Full scan; touched=1; ordered: pk ordered
+15
+16
+6
+
+# The first qualifying entry is at position two for every nonempty key.
+# A hash build or a full walk of each prefix would exceed this ceiling.
+# max_cost: 7000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM probes p WHERE EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.id AND e.blocker>64)
+----
+0
+Analyze
+cost=5186 rows=1
+1
+7522
+5186
+1
+Aggregate
+groups=0 aggs=1
+1
+7522
+5186
+2
+Filter
+conjuncts=1; Index Semi Join
+32
+7489
+5121
+3
+Scan probes
+Full scan; touched=1
+96
+97
+97
+
+# max_cost: 7000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM probes p WHERE NOT EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.id AND e.blocker>64)
+----
+0
+Analyze
+cost=5250 rows=1
+1
+7650
+5250
+1
+Aggregate
+groups=0 aggs=1
+1
+7650
+5250
+2
+Filter
+conjuncts=1; Index Anti Join
+64
+7585
+5217
+3
+Scan probes
+Full scan; touched=1
+96
+97
+97
+
+# Only the last entry qualifies. Build a hash set and charge insertion
+# only for passing rows. The build still tests every input row.
+# max_cost: 12000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM probes p WHERE NOT EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.id AND e.blocker>4032)
+----
+0
+Analyze
+cost=9478 rows=1
+1
+9498
+9478
+1
+Aggregate
+groups=0 aggs=1
+1
+9498
+9478
+2
+Filter
+conjuncts=1; Hash Anti Join
+64
+9433
+9445
+3
+Scan probes
+Full scan; touched=1
+96
+97
+97
+
+statement ok
+CREATE TABLE candidates(pid bigint, ref bigint)
+
+statement ok
+INSERT INTO candidates SELECT (g-1)%32+1, CASE WHEN g<=512 THEN NULL ELSE g END FROM generate_series(1,1024) g
+
+statement ok
+CREATE INDEX cp ON candidates(pid)
+
+statement ok
+ANALYZE candidates
+
+statement ok
+CREATE TABLE target(id bigint PRIMARY KEY)
+
+statement ok
+INSERT INTO target SELECT 512+g FROM generate_series(1,256) g
+
+# Of 32 candidates per prefix, 16 have a key. The target population
+# covers only half the distinct values, giving 8 hits. Estimate four
+# visits, two point lookups and one target hit per invocation.
+# max_cost: 2000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM probes p WHERE EXISTS (SELECT 1 FROM candidates c JOIN target t ON c.ref=t.id WHERE c.pid=p.id) ORDER BY p.id LIMIT 2
+----
+0
+Analyze
+cost=1207 rows=2
+2
+891
+1207
+1
+Limit
+limit=2
+2
+891
+1207
+2
+Filter
+conjuncts=1; Index Semi Join
+6
+889
+1205
+3
+Scan probes
+Full scan; touched=1; ordered: pk ordered
+6
+7
+3
+
+# Both endpoints have statistics. Use the paired interval estimate.
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT count(*) FROM probes p WHERE EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.id AND e.blocker>64 AND e.blocker<=4096)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+Filter
+conjuncts=1; Index Semi Join
+2
+Scan probes
+Full scan; touched=1
+
+# The second condition compares columns. Statistics on the first
+# condition alone cannot justify switching from a hash build.
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT count(*) FROM probes p WHERE EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.id AND e.blocker>64 AND e.blocker>e.pid)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+Filter
+conjuncts=1; Hash Semi Join
+2
+Scan probes
+Full scan; touched=1

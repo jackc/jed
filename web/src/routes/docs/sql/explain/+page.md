@@ -433,6 +433,13 @@ key, look for `Index Semi Join` or `Index Anti Join`. The probe continues
 until a candidate passes all the tests or the matching keys run out.
 The filter's cost includes the lookups it performed.
 
+For an indexed probe, `est_cost` includes the expected number of
+candidates up to the first match. A rare match can require reading most
+of the keys. Running `ANALYZE` on the inner tables can help jed decide
+between probing an index and building a hash set. The estimate assumes
+matches are spread through each group of keys. If matches cluster at
+the end, `actual_cost` can be higher.
+
 ## EXPLAIN ANALYZE — measured work and rows
 
 Plain `EXPLAIN` only **plans** the statement — it never runs it, so `EXPLAIN DELETE …` deletes

@@ -6385,26 +6385,33 @@ export class Engine {
       if (!right) continue;
       const keys = existenceKeys(inner.filter, left, right);
       if (!keys) continue;
-      let join: ExistenceJoin | null = null;
+      let join: ExistenceJoin | null = keys.components.length === 1
+        ? this.indexedExistenceJoin(inner, right, keys.components[0]!, keys.filter, anti)
+        : null;
       if (inner.rels.length === 1 && sp.limit === null && sp.offset === null) {
         probes ??= this.estimateSelectedScan(left, sp.phys.relBounds[0]!, sp.filter).rows;
         if (probes >= 8n) {
           const build = this.estimateSelectedScan(right, null, null);
+          const selectivity = existenceFilterSelectivity(keys.filter, right, this);
+          const passing = selectivity ? estimateSelectivity(selectivity, build.rows) : build.rows;
           let work = 0n;
           for (const key of keys.components)
             work = saturatingEstimateAdd(work, hashJoinWork(this.estimateHashWidth(inner, key.build, key.type)));
-          addPlanUnit(build, UNIT_HASH_BUILD, saturatingEstimateMultiply(build.rows, work));
+          addPlanUnit(build, UNIT_HASH_BUILD, saturatingEstimateMultiply(passing, work));
           addPlanUnit(build, UNIT_OPERATOR_EVAL,
             saturatingEstimateMultiply(build.rows, estimatorOperatorNodes(keys.filter)));
           const hash = clonePlanEstimate(build);
           addPlanUnit(hash, UNIT_HASH_PROBE, saturatingEstimateMultiply(probes, work));
-          const correlated = repeatPlanEstimate(this.estimateQueryPlan(inner, null).root, probes);
+          const indexed = selectivity ? join?.probe : null;
+          const correlated = repeatPlanEstimate(indexed ?? this.estimateQueryPlan(inner, null).root, probes);
+          // Price one search per repeated probe for ranking alone. The
+          // unmodified per-invocation estimate stays on the indexed plan.
+          if (indexed && correlated.units[UNIT_INDEX_FETCH]! < probes)
+            correlated.units[UNIT_INDEX_FETCH] = probes;
           if (planEstimateCost(hash) < planEstimateCost(correlated))
             join = { kind: "hash", ...keys, inner, build, work, anti, slot: sp.phys.existenceJoins?.length ?? 0 };
         }
       }
-      if (!join && keys.components.length === 1)
-        join = this.indexedExistenceJoin(inner, right, keys.components[0]!, keys.filter, anti);
       if (!join) continue;
       e.existence = join;
       (sp.phys.existenceJoins ??= []).push(join);
@@ -6430,6 +6437,8 @@ export class Engine {
     ) return null;
 
     let target: IndexedExistenceJoin["target"] = null;
+    let source: CurrentColumnCounts | null = null;
+    let targetStore: TableStore | null = null;
     if (inner.rels.length === 2) {
       const second = this.estimatePlanRelScope(inner.rels[1]!);
       const edge = inner.joins[0]!;
@@ -6455,6 +6464,8 @@ export class Engine {
         !fkTypesEqual(type, second.table.columns[second.table.pk[0]!]!.type)
       ) return null;
       target = { pk, on: edge.on };
+      source = currentColumnCounts(this, driver, from);
+      targetStore = this.estimatorStore(second.db, second.table.name);
     }
 
     const only = !filter && !target;
@@ -6462,16 +6473,34 @@ export class Engine {
     const pages = this.estimatorIndexStore(driver.db, driver.table.name, index.nameKey).height();
     addPlanUnit(probe, UNIT_PAGE_READ, BigInt(pages));
     const entries = this.estimateSelectedScan(driver, bound, inner.filter).rows;
-    addPlanUnit(probe, UNIT_STORAGE_ROW_READ, only && entries > 1n ? 1n : entries);
-    if (!only) {
-      for (const [i, rel] of inner.rels.entries()) {
-        const height = this.estimatorStore(rel.db, rel.tableName).height();
-        addPlanUnit(probe, UNIT_PAGE_READ, saturatingEstimateMultiply(entries, BigInt(height)));
-        if (i === 0 || height > 1) addPlanUnit(probe, UNIT_INDEX_FETCH, entries);
-        addPlanUnit(probe, UNIT_STORAGE_ROW_READ, entries);
+    if (only) {
+      addPlanUnit(probe, UNIT_STORAGE_ROW_READ, entries > 1n ? 1n : entries);
+    } else {
+      // The index already enforces the correlation. Estimate the eligible PK
+      // probes and hits in a full prefix, then apply the residual like LIMIT 1.
+      const calls = source ? ceilEstimateMultiplyDivide(entries, source.nonnullRows, source.rows) : entries;
+      const size = targetStore?.count();
+      let hits = calls;
+      if (size === 0n) hits = 0n;
+      else if (size != null && source?.ndv && size < source.ndv)
+        hits = ceilEstimateMultiplyDivide(calls, size, source.ndv);
+      const residual = this.estimatePredicateSelectivityWithStatistics(inner, filter);
+      const visited = this.requiredEstimateInput(residual, 1n, entries, hits);
+      const height = this.estimatorStore(driver.db, driver.table.name).height();
+      addPlanUnit(probe, UNIT_STORAGE_ROW_READ, saturatingEstimateMultiply(visited, 2n));
+      addPlanUnit(probe, UNIT_PAGE_READ, saturatingEstimateMultiply(visited, BigInt(height)));
+      addPlanUnit(probe, UNIT_INDEX_FETCH, visited);
+      let tested = visited;
+      if (target && targetStore) {
+        const lookups = ceilEstimateMultiplyDivide(visited, calls, entries);
+        tested = ceilEstimateMultiplyDivide(visited, hits, entries);
+        const targetHeight = targetStore.height();
+        addPlanUnit(probe, UNIT_PAGE_READ, saturatingEstimateMultiply(lookups, BigInt(targetHeight)));
+        if (targetHeight > 1) addPlanUnit(probe, UNIT_INDEX_FETCH, lookups);
+        addPlanUnit(probe, UNIT_STORAGE_ROW_READ, tested);
+        addPlanUnit(probe, UNIT_OPERATOR_EVAL, saturatingEstimateMultiply(tested, estimatorOperatorNodes(target.on)));
       }
-      const ops = saturatingEstimateAdd(estimatorOperatorNodes(filter), estimatorOperatorNodes(target?.on ?? null));
-      addPlanUnit(probe, UNIT_OPERATOR_EVAL, saturatingEstimateMultiply(entries, ops));
+      addPlanUnit(probe, UNIT_OPERATOR_EVAL, saturatingEstimateMultiply(tested, estimatorOperatorNodes(filter)));
     }
     return { kind: "index", index, outerKey: key.probe, target, only, inner, filter, anti, probe };
   }
@@ -52271,6 +52300,18 @@ function existenceKeys(filter: RExpr, left: ScopeRel, right: ScopeRel) {
     residual = residual ? { kind: "and", lhs: residual, rhs: term } : term;
   }
   return components.length ? { components, filter: residual } : null;
+}
+
+// A structural fallback cannot distinguish early matches from rare ones.
+// Require statistics for every conjunct before discounting either side
+// of the hash comparison. Keep the ordinary paired-range estimate.
+function existenceFilterSelectivity(filter: RExpr | null, rel: ScopeRel, engine: Engine): Selectivity | null {
+  if (!filter) return { kind: "all" };
+  if (filter.kind !== "and") return statisticsLeafSelectivity(filter, rel, engine);
+  const terms: RExpr[] = [];
+  estimatorFlattenBoolean(filter, "and", terms);
+  if (terms.some((term) => statisticsLeafSelectivity(term, rel, engine) === null)) return null;
+  return estimatorPredicateSelectivityWithStatistics(filter, rel, engine);
 }
 
 function* existenceTuple(join: HashExistenceJoin, row: Row, build: boolean, m: Meter): Steps<Value[] | null> {

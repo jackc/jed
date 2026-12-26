@@ -224,6 +224,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   for eligible correlated existence predicates, with spillable execution and filter profiles.
 - [x] Stop [indexed existence probes](spec/design/planner.md#333-indexed-existence-joins)
   at the first qualifying key or joined row, including both predicates in `issues_blocked`.
+- [x] Estimate [first-match work](spec/design/estimator.md#existence-join-estimates)
+  from inner selectivity and compare repeated probes with a hash build.
 - [x] Evaluate [automatic preparation](spec/design/plan-controls-investigation.md#automatic-preparation-is-independent)
   with bounded retention, invalidation and mixed one-shot/repeated workloads.
 - [x] **Cost as a plan input.** → [estimator.md](spec/design/estimator.md), [statistics.md](spec/design/statistics.md), [explain.md](spec/design/explain.md)

@@ -171,19 +171,19 @@ EXPLAIN ANALYZE SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c JOIN dest ON de
 Analyze
 cost=782 rows=2
 2
-2199
+1497
 782
 1
 Limit
 limit=2
 2
-2199
+1497
 782
 2
 Filter
 conjuncts=2; Index Semi Join; Index Only Anti Join
 9
-2197
+1495
 780
 3
 Scan p

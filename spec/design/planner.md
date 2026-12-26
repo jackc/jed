@@ -521,7 +521,11 @@ correlated path outside the following proof.
 * Let P be estimated rows read by the selected outer scan, before its
   residual filter. Require P ≥ 8. Compare the [estimated](estimator.md#existence-join-estimates)
   cost of one full inner scan, its local filter, a set build and P probes
-  to P times the original inner plan cost. Use the set only on a strict
+  to P probes of the [first-match path](#333-indexed-existence-joins)
+  when eligible and supported by statistics or index-only, using its
+  search-cost floor, or P times the original inner plan cost otherwise.
+  See the [residual evidence rule](estimator.md#existence-join-estimates).
+  Use the set only on a strict
   win. Use saturated arithmetic throughout. Retain ordinary selective
   probes where the build would cost more.
 
@@ -541,8 +545,9 @@ skip that division under the ordinary evaluation order (§2). See
 
 ### 3.3.3 Indexed existence joins
 
-If §3.3.2 did not select a hash build, specialize an existing indexed
-correlated plan at the same conjunct. This path has no build cost.
+Consider specializing an existing indexed correlated plan at the same
+conjunct before comparing its cost with a hash build (§3.3.2). Use it
+whenever eligible unless the hash build wins. This path has no build cost.
 Allow any outer scan size, including an outer ORDER BY, LIMIT or OFFSET.
 Keep the other eligibility checks in §3.3.2 with these refinements.
 

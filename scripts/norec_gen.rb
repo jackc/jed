@@ -1318,7 +1318,7 @@ def gen_correlated(seed)
   end
 
   out = header(seed, CORRELATED_REQ + %w[query.logical_connectives resource.cost_limit ddl.secondary_index
-                                       query.join_inner query.index_nested_loop query.limit],
+                                       query.join_inner query.index_nested_loop query.limit maintenance.analyze],
                "correlated-subquery pk pushdown and existence joins")
   stmt(out, "CREATE TABLE o (id i32 PRIMARY KEY, k i32)")
   stmt(out, "CREATE TABLE inr (id i32 PRIMARY KEY, v i32)")
@@ -1388,6 +1388,23 @@ def gen_correlated(seed)
         q(out, "I", "SELECT o.id FROM o WHERE #{predicate} (SELECT 1 FROM #{src} WHERE #{match}#{test}) ORDER BY o.id LIMIT 30",
           expected.first(30))
       end
+    end
+  end
+
+  # Move the first qualifying child from the second to the final
+  # position in every prefix. Statistics can change the strategy.
+  # Both placements have exactly the same set of qualifying keys.
+  width = rng.rand(10..16)
+  count = width * 64
+  stmt(out, "CREATE TABLE fan (k i32, pos i32)")
+  stmt(out, "INSERT INTO fan SELECT (g-1)%#{width}+1,g FROM generate_series(1,#{count}) AS g")
+  stmt(out, "CREATE INDEX fan_k ON fan (k)")
+  stmt(out, "ANALYZE fan")
+  ["EXISTS", "NOT EXISTS"].each do |predicate|
+    expected = (o + parents).filter_map { |id, k| id.to_s if (1..width).cover?(k) == (predicate == "EXISTS") }
+    [[width, "fan.k = o.k"], [count - width, "fan.k = o.k"], [width, "fan.k + 1 = o.k + 1"]].each do |cut, key|
+      q(out, "I", "SELECT o.id FROM o WHERE #{predicate} (SELECT 1 FROM fan WHERE #{key} AND fan.pos > #{cut}) ORDER BY o.id",
+        expected)
     end
   end
 

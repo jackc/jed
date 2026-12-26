@@ -1,0 +1,71 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Compare first-match estimates and plan choices before and after ANALYZE"
+#MISE depends=["ts:lock_build"]
+#USAGE flag "--smoke" help="Check answers and native profiles without timing"
+#USAGE flag "--time-ms <ms>" help="Target milliseconds per pass (default 100)"
+
+require_relative "../../scripts/lib/bench_plans"
+require_relative "../../scripts/lib/bundle_setup"
+require "toml-rb"
+
+# Use the same key order, duplicate runs and blocker statuses as the
+# three-engine benchmark. Only ANALYZE changes between runs of each SQL.
+fixture = TomlRB.load_file("bench/corpus/benchmarks.toml").fetch("bench")
+  .find { |b| b["name"] == "indexed_first_match" }
+setup = fixture.fetch("setup_sql")
+parents = ["CREATE TABLE probes (id bigint PRIMARY KEY)",
+           "INSERT INTO probes SELECT g FROM generate_series(1,96) AS g"]
+queries = {"joined" => fixture.fetch("sql")}
+# Each of the first 64 probes has 64 entries. A qualifying blocker
+# occurs at position 2 or 64. The other 32 probes have no entries.
+{"early" => 64, "late" => 4032}.each do |prefix, cutoff|
+  %w[semi anti].each do |mode|
+    test = mode == "semi" ? "EXISTS" : "NOT EXISTS"
+    queries["#{prefix}_#{mode}"] = "SELECT count(*) FROM probes p WHERE #{test} " \
+      "(SELECT 1 FROM edges e WHERE e.pid=p.id AND e.blocker>#{cutoff})"
+  end
+end
+ms = ENV["usage_smoke"] == "true" ? 0 : BenchRun.time_ms(ENV.fetch("usage_time_ms", "100"))
+limits = BenchRun.limits(true, "512")
+env = limits.to_h { |key, value| [key.upcase, value.to_s] }
+BenchRun.lock do
+  BenchPlans.build
+  dir = "bench/results/first-match-#{Tasks.stamp}-#{Process.pid}"
+  FileUtils.mkdir_p(dir)
+  warn "Results in #{dir}"
+  analyze = %w[tasks edges owners].map { |t| "ANALYZE #{t}" }
+  BenchRun.write("#{dir}/run.json", JSON.pretty_generate(BenchRun.source.merge(
+    time_ms: ms, limits: limits, setup: setup, parents: parents, analyze: analyze, queries: queries)))
+  fields = %w[case analyzed core estimate actual filter]
+  fields += %w[prepare_us planning_est_us first_use_us reuse_us] if ms.positive?
+  report = [fields.join("\t")]
+  queries.each do |name, sql|
+    # The joined answer is 2,4,...,40. There are 64 matches and 32 misses.
+    joined = name == "joined"
+    answer = if joined
+      [20, "d984ddd064064a79"]
+    elsif name.end_with?("semi")
+      [1, "d02c2dea8d57ba02"]
+    else
+      [1, "51873c0238551019"]
+    end
+    [false, true].each do |analyzed|
+      steps = setup + (joined ? [] : parents) + (analyzed ? analyze : [])
+      expected = nil
+      BenchPlans::DRIVERS.each do |core, driver|
+        label = "#{name}-#{analyzed}-#{core}"
+        result, times = BenchPlans.run(driver, env, ms, {setup: steps, sql: sql}, [], label)
+        BenchRun.write("#{dir}/#{label}.json", JSON.pretty_generate(result.merge(times_ns: times)))
+        abort "#{label} answer mismatch" unless result.values_at(:rows, :checksum) == answer
+        expected ||= result
+        abort "#{label} profile mismatch" unless result == expected
+        nodes = result.fetch(:nodes)
+        filter = nodes.find { |node| node[4] == "Filter" }.fetch(5)
+        report << [name, analyzed, core, *nodes.first.values_at(2, 3), filter, *BenchPlans.summary(times)].join("\t")
+      end
+    end
+  end
+  BenchRun.write("#{dir}/report.tsv", report.join("\n") + "\n")
+  puts report
+end

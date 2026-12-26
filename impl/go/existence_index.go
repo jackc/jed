@@ -15,15 +15,15 @@ func (db *engine) indexExistenceCandidate(j *existenceJoin, body *selectPlan, dr
 	if src.kind != reOuterColumn || src.level != 1 || src.index != j.outer[0] {
 		return nil
 	}
+	indexed := &existenceJoin{inner: j.inner, outer: j.outer, local: j.local, index: ib}
 	if len(body.rels) == 2 {
-		j.target = db.existenceTarget(body, driver)
-		if j.target == nil {
+		indexed.target = db.existenceTarget(body, driver)
+		if indexed.target == nil {
 			return nil
 		}
 	}
-	j.index = ib
-	j.work = db.estimateIndexExistence(j, body, driver)
-	return j
+	indexed.work = db.estimateIndexExistence(indexed, body, driver)
+	return indexed
 }
 
 // A single sibling equality must resolve to a point on the target's
@@ -71,18 +71,44 @@ func (db *engine) estimateIndexExistence(j *existenceJoin, body *selectPlan, dri
 		addPlanUnit(&work, estimatorUnitStorageRowRead, min(n, 1))
 		return work
 	}
-	addPlanUnit(&work, estimatorUnitStorageRowRead, satEstimateMul(n, 2))
-	addPlanUnit(&work, estimatorUnitPageRead, satEstimateMul(n, int64(snap.store(driver.table.Name).Height())))
-	addPlanUnit(&work, estimatorUnitIndexFetch, n)
-	addPlanUnit(&work, estimatorUnitOperatorEval, satEstimateMul(n, estimatorOperatorNodes(j.local)))
+	// NULL sibling keys skip the PK lookup. A small target domain can
+	// further reduce the number of hits available to the local WHERE.
+	probes, hits := n, n
+	var target *tableStore
 	if j.target != nil {
 		r := body.rels[1]
-		target := db.lkpStoreScoped(r.db, r.tableName)
-		addPlanUnit(&work, estimatorUnitPageRead, satEstimateMul(n, int64(target.Height())))
-		addPlanUnit(&work, estimatorUnitIndexFetch, satEstimateMul(n, int64(target.descentFetches())))
-		addPlanUnit(&work, estimatorUnitStorageRowRead, n)
-		addPlanUnit(&work, estimatorUnitOperatorEval, satEstimateMul(n, estimatorOperatorNodes(body.joins[0].on)))
+		target = db.lkpStoreScoped(r.db, r.tableName)
+		source, _ := db.currentColumnPopulation(driver, j.target.eqCols[0].srcs[0].index)
+		if source.rows > 0 {
+			probes = ceilEstimateMulDiv(n, source.nonnullRows, source.rows)
+		}
+		hits = probes
+		if rows, known := target.Count(); known {
+			if rows == 0 {
+				hits = 0
+			} else if source.ndv != nil && *source.ndv > rows {
+				hits = ceilEstimateMulDiv(probes, rows, *source.ndv)
+			}
+		}
 	}
+	// The correlation is already included in n. Treat the first surviving
+	// candidate like LIMIT 1, spreading the qualifying hits over n entries.
+	residual := db.estimatePredicateSelectivityWithStatistics(body, j.local)
+	visited := requiredEstimateInput(residual, 1, n, hits)
+	addPlanUnit(&work, estimatorUnitStorageRowRead, satEstimateMul(visited, 2))
+	addPlanUnit(&work, estimatorUnitPageRead, satEstimateMul(visited, int64(snap.store(driver.table.Name).Height())))
+	addPlanUnit(&work, estimatorUnitIndexFetch, visited)
+	if target != nil {
+		probes = ceilEstimateMulDiv(probes, visited, n)
+		hits = ceilEstimateMulDiv(hits, visited, n)
+		addPlanUnit(&work, estimatorUnitPageRead, satEstimateMul(probes, int64(target.Height())))
+		addPlanUnit(&work, estimatorUnitIndexFetch, satEstimateMul(probes, int64(target.descentFetches())))
+		addPlanUnit(&work, estimatorUnitStorageRowRead, hits)
+		addPlanUnit(&work, estimatorUnitOperatorEval, satEstimateMul(hits, estimatorOperatorNodes(body.joins[0].on)))
+	} else {
+		hits = visited
+	}
+	addPlanUnit(&work, estimatorUnitOperatorEval, satEstimateMul(hits, estimatorOperatorNodes(j.local)))
 	return work
 }
 

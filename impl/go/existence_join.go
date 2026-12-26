@@ -102,6 +102,7 @@ func (db *engine) existenceCandidate(sub *queryPlan, outer scopeRel, calls int64
 	if len(join.inner) == 0 {
 		return nil
 	}
+	indexed := db.indexExistenceCandidate(join, body, inner)
 	if len(body.rels) == 1 && calls >= 8 {
 		for _, column := range join.inner {
 			ty := inner.table.Columns[column].Type
@@ -111,14 +112,46 @@ func (db *engine) existenceCandidate(sub *queryPlan, outer scopeRel, calls int64
 		}
 		join.work = db.estimateSelectedScan(inner, nil, nil)
 		n := join.work.rows
+		passing, supported := db.existenceBuildRows(join.local, inner, n)
 		addPlanUnit(&join.work, estimatorUnitOperatorEval, satEstimateMul(n, estimatorOperatorNodes(join.local)))
-		addPlanUnit(&join.work, estimatorUnitHashBuild, satEstimateMul(n, join.probeWork))
-		correlated := db.estimateQueryPlan(*sub, nil).root
-		if join.estimate(calls).cost() < satEstimateMul(calls, correlated.cost()) {
+		addPlanUnit(&join.work, estimatorUnitHashBuild, satEstimateMul(passing, join.probeWork))
+		var probe planEstimate
+		if indexed != nil && supported {
+			// A repeated tree search has a cost even for a key-only miss.
+			// Apply the ranking floor to a copy, leaving EXPLAIN unchanged.
+			probe = indexed.work
+			probe.units[estimatorUnitIndexFetch] = max(1, probe.units[estimatorUnitIndexFetch])
+		} else {
+			probe = db.estimateQueryPlan(*sub, nil).root
+		}
+		if join.estimate(calls).cost() < satEstimateMul(calls, probe.cost()) {
 			return join
 		}
 	}
-	return db.indexExistenceCandidate(join, body, inner)
+	return indexed
+}
+
+// Structural defaults cannot distinguish a common early match from a rare
+// late one. Require direct statistics on every residual term to discount
+// the hash build and compare it with a shortened index walk.
+func (db *engine) existenceBuildRows(filter *rExpr, rel scopeRel, rows int64) (int64, bool) {
+	if filter == nil {
+		return rows, true
+	}
+	if filter.kind != reAnd {
+		leaf, ok := db.statisticsLeafSelectivity(filter, rel)
+		if !ok {
+			return rows, false
+		}
+		return estimateSelectivity(leaf, rows), true
+	}
+	for _, term := range flattenConjuncts(filter) {
+		if _, ok := db.statisticsLeafSelectivity(term, rel); !ok {
+			return rows, false
+		}
+	}
+	// Price the conjunction together so paired bounds use the range estimate.
+	return estimateSelectivity(db.predicateSelectivityWithStatistics(filter, rel), rows), true
 }
 
 func existenceKeyTypes(a, b dataType) bool {

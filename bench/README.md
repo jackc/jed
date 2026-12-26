@@ -129,6 +129,7 @@ directory. See the [measurement protocol](../spec/design/benchmarks.md#diagnosti
 
 ```sh
 mise run bench:existence --time-ms 100
+mise run bench:first_match --time-ms 100
 mise run bench:run hash_semi_join,hash_anti_join --limited --memory-mib 512 --time-ms 100
 mise run bench:run indexed_first_match --limited --memory-mib 512 --time-ms 100
 mise run bench:reuse
@@ -144,6 +145,12 @@ NULL child keys, before and after indexing. It checks answers, profiles
 and selection of both hash existence joins. The `indexed_first_match`
 case exercises both predicates of `issues_blocked` with 64 dependencies
 per issue, including a rejected first candidate.
+
+`bench:first_match` reruns that query with and without `ANALYZE`.
+It also tests semi-joins and anti-joins with a qualifying child in
+position 2 or 64. Each run checks the answers and all three native
+profiles, then reports the selected method, estimate, actual cost,
+first use and reuse time. Use `--smoke` to skip timing.
 
 The reuse experiment compares fresh session calls with a benchmark-only
 LRU of prepared statements keyed by exact SQL. It checks the answer and

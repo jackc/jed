@@ -742,10 +742,13 @@ evaluation contract. CTE bodies/references follow the same once-versus-per-refer
 For [existence joins](planner.md#332-existence-joins), start with the
 ordinary unbounded inner scan estimate without output or predicate.
 For N rows read, add N times the local residual's operator count and
-N times the sum of ordinary hash build blocks for the inner columns.
+the estimated number of passing rows times the sum of ordinary hash
+build blocks for the inner columns.
 Use each inner column's ordinary estimated hash width for both build
 and probe. Add one such sum of hash probe blocks per invocation.
-This conservatively budgets a build even if a local filter rejects rows.
+If the residual has statistical support (below), estimate passing rows
+with its ordinary relation-aware selectivity on N. Otherwise budget
+all N. The scan and filter still visit every inner row.
 The exact-key set needs no candidate recheck. The EXISTS node and any
 NOT stay in the enclosing filter. At selection use the outer scan's
 estimated rows read. In the selected plan use the existing expression
@@ -753,17 +756,57 @@ invocation count and charge the build once when it is positive. Keep
 existing selectivity. Attribute all these units to the Filter, like
 other hidden expression work.
 
-For [indexed existence joins](planner.md#333-indexed-existence-joins),
-price one index height in pages per invocation. Use the selected
-driver scan's estimated rows per invocation as the conservative number
-of entries visited, capped at one for index-only. Count a storage read
-per entry. For every non-covering entry add one table-height descent,
-one index fetch and one storage read. For a joined target assume a
-successful point lookup per entry, adding its height in pages, one
-index fetch if its height exceeds one, one storage read and the ON
-operators. Count the residual operators once per entry. Multiply by
-the enclosing invocation count using saturated arithmetic. Keep the
-EXISTS, NOT, selectivity and Filter attribution as above.
+For [indexed existence joins](planner.md#333-indexed-existence-joins)
+estimate the work of a **first qualifying match**. Apply the same
+prefix model as a filtered LIMIT 1 (§8.3) inside each invocation.
+
+1. Let N be the selected driver scan's estimated entries per equality
+   probe. The access estimate already includes the correlation. An
+   index-only probe visits `min(N, 1)` entries.
+2. For a joined target estimate the PK probes P among N entries by
+   scaling N by the source column's non-NULL fraction when available.
+   Estimate hits H as P, capped at `ceil(P × target_rows / source_ndv)`
+   when the source NDV is positive and target size known. A known empty
+   target gives zero hits. With no join use H = N. As elsewhere take
+   exact products before ceiling division and saturate the result.
+3. Apply the ordinary statistics-aware predicate selectivity of the
+   remaining local WHERE to H to obtain S. Use the inner SELECT's
+   column offsets for both tables. There is no further equality factor
+   for ON or the outer key. Without statistics retain §7's structural
+   fallbacks. Assume random order within a prefix. Visit
+   `V = min(N, ceil((N + 1) / (S + 1)))` entries, saturating both
+   additions. Zero survivors require the full prefix, including the
+   empty case. For a join scale P and H by V/N, rounding each up
+   (both zero when N is zero). The position of a qualifying value
+   within a prefix is unknown even with accurate marginal statistics.
+4. Price one index height in pages per invocation and one storage read
+   per visited entry. For every non-covering entry add one table-height
+   descent, one index fetch and one storage read. Add the target height
+   in pages and an index fetch if its height exceeds one per reached
+   PK probe, and a storage read and ON work per target hit. Count the
+   residual operators on hits only, or on V entries for a single table.
+   Multiply by the enclosing invocation count using saturated arithmetic.
+   Keep EXISTS, NOT, output selectivity and Filter attribution as above.
+
+When comparing repeated indexed probes with a hash build, use the
+indexed estimate in place of the ordinary inner plan for index-only
+probes and statistically supported residuals. A single-table residual
+has support when each top-level AND term has a direct statistics leaf
+estimate (§7, before fallback). Use the ordinary conjunction rules
+including paired ranges to estimate the whole residual. If support
+is missing, keep the ordinary inner cost in this comparison. The
+structural defaults cannot distinguish a common value at the start
+of every prefix from a rare value at the end, where abandoning the
+hash build could mean fetching every candidate. The selected indexed
+path still reports the first-match estimate described above.
+
+For ranking alone, floor the number of index fetches at one per
+invocation in this comparison. Even a key-only miss searches a B-tree for every
+outer row. The [existence diagnostic](benchmarks.md#join-and-reuse-diagnostics)
+measured similar times for a 256-probe key-only walk and a 482-row
+hash build in Go and Rust despite a sixfold difference in charged work.
+As with §10.1's repeated probes, keep this adjustment out of the
+reported charge estimate and the runtime meter.
 
 ### 8.3 Per-node and statement totals
 

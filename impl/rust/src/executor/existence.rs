@@ -1,8 +1,9 @@
 //! Hash and indexed semi-joins and anti-joins for WHERE [NOT] EXISTS (planner.md §3.3.2–3).
 //! Keep the resolved expression in place so outer references, masks, short
 //! circuiting and Filter attribution are the same before and after selection.
+use super::estimate_plan::{ceil_estimate_mul_div, required_estimate_input};
 use super::*;
-use crate::estimator::{PlanEstimate, sat_add, sat_mul};
+use crate::estimator::{PlanEstimate, Selectivity, estimate_rows, sat_add, sat_mul};
 use crate::estimator_constants::{
     UNIT_HASH_BUILD, UNIT_HASH_PROBE, UNIT_INDEX_FETCH, UNIT_OPERATOR_EVAL, UNIT_PAGE_READ,
     UNIT_STORAGE_ROW_READ,
@@ -159,6 +160,11 @@ impl Engine {
         if keys.is_empty() {
             return None;
         }
+        let only = inner.rels.len() == 1 && residual.is_none();
+        let indexed = match keys.as_slice() {
+            [key] => self.index_probe_work(inner, &scope, key, residual.as_ref(), only),
+            _ => None,
+        };
         if inner.rels.len() == 1 && probes >= 8 {
             let mut probe_work = 0;
             for key in &keys {
@@ -171,8 +177,23 @@ impl Engine {
                 UNIT_OPERATOR_EVAL,
                 sat_mul(build.rows, estimator_operator_nodes(residual.as_ref())),
             );
-            build.add_unit(UNIT_HASH_BUILD, sat_mul(build.rows, probe_work));
-            let repeated = sat_mul(probes, self.estimate_select_plan_cost(inner));
+            // A structural default cannot distinguish an early match
+            // from a late one. Retain the full build and ordinary scan
+            // comparison unless the residual has statistical support.
+            let support = self.existence_selectivity(residual.as_ref(), &scope);
+            let passing = support
+                .as_ref()
+                .map_or(build.rows, |sel| estimate_rows(sel, build.rows));
+            build.add_unit(UNIT_HASH_BUILD, sat_mul(passing, probe_work));
+            let repeated = if let (Some(indexed), Some(_)) = (&indexed, support) {
+                // Even an index-only miss pays for a search. Apply the
+                // ranking floor only to the candidate used for comparison.
+                let mut rank = indexed.repeated(probes);
+                rank.units[UNIT_INDEX_FETCH] = rank.units[UNIT_INDEX_FETCH].max(probes);
+                rank.cost()
+            } else {
+                sat_mul(probes, self.estimate_select_plan_cost(inner))
+            };
             if hash_estimate(&build, probes, probe_work).cost() < repeated {
                 return Some(ExistenceJoin {
                     anti,
@@ -186,16 +207,36 @@ impl Engine {
                 });
             }
         }
-        let [key] = keys.as_slice() else { return None };
-        let only = inner.rels.len() == 1 && residual.is_none();
-        let work = self.index_probe_work(inner, &scope, key, residual.as_ref(), only)?;
         Some(ExistenceJoin {
             anti,
             keys,
             residual,
-            work,
+            work: indexed?,
             method: Method::Index { only },
         })
+    }
+
+    // Require direct statistics for each residual leaf. Estimate the
+    // whole conjunction together to keep paired-range selectivity.
+    fn existence_selectivity(
+        &self,
+        residual: Option<&RExpr>,
+        scope: &ScopeRel,
+    ) -> Option<Selectivity> {
+        let Some(expr) = residual else {
+            return Some(Selectivity::All);
+        };
+        if !matches!(expr, RExpr::And(..)) {
+            return statistics_leaf_selectivity(expr, scope, self);
+        }
+        let mut terms = Vec::new();
+        estimator_flatten_boolean(expr, true, &mut terms);
+        for term in &terms {
+            statistics_leaf_selectivity(term, scope, self)?;
+        }
+        Some(estimator_conjunction_selectivity_with_statistics(
+            &terms, scope, self,
+        ))
     }
 
     // Specialize only the selected path. The original bounds remain the
@@ -232,29 +273,52 @@ impl Engine {
             snapshot.index_store(&index.name_key).height() as i64,
         );
         let entries = estimate_selected_scan(Some(bound), inner.filter.get(), scope, self).rows;
-        work.add_unit(
-            UNIT_STORAGE_ROW_READ,
-            if only { entries.min(1) } else { entries },
-        );
         if only {
+            work.add_unit(UNIT_STORAGE_ROW_READ, entries.min(1));
             return Some(work);
         }
+
+        // The bound already accounts for the correlation. Estimate which
+        // entries reach the local filter, then price its first survivor
+        // as a filtered LIMIT 1 over the entire candidate prefix.
+        let (probes, hits) = if let Some((store, source)) = target {
+            let stats = current_column_population(scope, source, self);
+            let probes = stats.as_ref().map_or(entries, |s| {
+                ceil_estimate_mul_div(entries, s.nonnull_rows, s.rows)
+            });
+            let hits = match (store.count(), stats.and_then(|s| s.ndv)) {
+                (Some(0), _) => 0,
+                (Some(rows), Some(ndv)) if ndv > 0 => {
+                    ceil_estimate_mul_div(probes, rows, ndv).min(probes)
+                }
+                _ => probes,
+            };
+            (probes, hits)
+        } else {
+            (0, entries)
+        };
+        let selectivity = residual.map_or(Selectivity::All, |expr| {
+            self.estimate_predicate_selectivity(inner, expr, None)
+        });
+        let visited = required_estimate_input(&selectivity, 1, entries, hits);
+        let hits = ceil_estimate_mul_div(hits, visited, entries);
         let driver = snapshot.store(&scope.table.name);
-        work.add_unit(UNIT_PAGE_READ, sat_mul(entries, driver.height() as i64));
-        work.add_unit(UNIT_INDEX_FETCH, entries);
-        work.add_unit(UNIT_STORAGE_ROW_READ, entries);
+        work.add_unit(UNIT_PAGE_READ, sat_mul(visited, driver.height() as i64));
+        work.add_unit(UNIT_INDEX_FETCH, visited);
+        work.add_unit(UNIT_STORAGE_ROW_READ, sat_mul(visited, 2)); // entry and driver
         work.add_unit(
             UNIT_OPERATOR_EVAL,
-            sat_mul(entries, estimator_operator_nodes(residual)),
+            sat_mul(hits, estimator_operator_nodes(residual)),
         );
-        if let Some(store) = target {
-            work.add_unit(UNIT_PAGE_READ, sat_mul(entries, store.height() as i64));
+        if let Some((store, _)) = target {
+            let probes = ceil_estimate_mul_div(probes, visited, entries);
+            work.add_unit(UNIT_PAGE_READ, sat_mul(probes, store.height() as i64));
             work.add_unit(
                 UNIT_INDEX_FETCH,
-                sat_mul(entries, store.descent_fetches() as i64),
+                sat_mul(probes, store.descent_fetches() as i64),
             );
-            work.add_unit(UNIT_STORAGE_ROW_READ, entries);
-            work.add_unit(UNIT_OPERATOR_EVAL, entries);
+            work.add_unit(UNIT_STORAGE_ROW_READ, hits);
+            work.add_unit(UNIT_OPERATOR_EVAL, hits); // ON
         }
         Some(work)
     }
@@ -266,7 +330,7 @@ impl Engine {
         inner: &SelectPlan,
         scope: &ScopeRel,
         target: &PlanRel,
-    ) -> Option<&TableStore> {
+    ) -> Option<(&TableStore, usize)> {
         if target.lateral || inner.phys.relation_order.first().is_some_and(|&i| i != 0) {
             return None;
         }
@@ -304,7 +368,10 @@ impl Engine {
         {
             return None;
         }
-        Some(self.store_scoped(target.db.as_deref(), &target.table_name))
+        Some((
+            self.store_scoped(target.db.as_deref(), &target.table_name),
+            *left,
+        ))
     }
 }
 

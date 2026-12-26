@@ -73,6 +73,16 @@ at the first qualifying joined row and the first covering index key from
 scanning both prefixes to completion. The COUNT DISTINCT and left-join
 controls retain their ordinary plans.
 
+`mise run bench:first_match` compares the unchanged joined fixture
+and four single-table existence predicates before and after ANALYZE.
+For the latter, 64 of 96 parents have 64 children. A cutoff admits
+all but the first child in each prefix or only the last child.
+The matched and unmatched counts are 64 and 32 in both cases. This
+separates the effect of early termination from output cardinality.
+Compare the selected Filter method, total estimate and actual units
+alongside the first-use and reused timings. The diagnostic checks
+the same native statistics on all cores with limits enabled.
+
 ### Cost calibration
 
 `mise run bench:cost` measures the three native Jed drivers sequentially with

@@ -33,7 +33,7 @@ fn estimate_window_rows(mut rows: i64, limit: Option<i64>, offset: Option<i64>) 
     rows
 }
 
-fn ceil_estimate_mul_div(a: i64, b: i64, d: i64) -> i64 {
+pub(super) fn ceil_estimate_mul_div(a: i64, b: i64, d: i64) -> i64 {
     if a <= 0 || b <= 0 || d <= 0 {
         return 0;
     }
@@ -94,7 +94,7 @@ fn repeat_inner(
 /// scan's maximum rows N, exactly as the Filter node's rows are. Taken as placed at random in scan
 /// order, the target-th survivor's expected position is target × (N + 1) / (S + 1), so the scan reads
 /// min(N, ceil(target × (N + 1) / (S + 1))); fewer survivors than target read every row.
-fn required_estimate_input(
+pub(super) fn required_estimate_input(
     selectivity: &crate::estimator::Selectivity,
     target: i64,
     maximum: i64,
@@ -436,7 +436,7 @@ impl Engine {
             .and(self.estimate_predicate_selectivity(sp, last, join_max))
     }
 
-    fn estimate_predicate_selectivity(
+    pub(super) fn estimate_predicate_selectivity(
         &self,
         sp: &SelectPlan,
         expr: &RExpr,
