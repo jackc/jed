@@ -235,7 +235,7 @@ module SimPlant
         path
       end
     end
-    results = Sim.run_core("go", paths, out, jobs: [Etc.nprocessors, 8].min)
+    results = Sim.run_core("go", paths, out, jobs: Jobs.cap([Etc.nprocessors, 8].min))
     failed = results.values.count { |r| r["status"] != "pass" }
     first = results.values.find { |r| r["status"] != "pass" }
     puts "  first: #{first['trace']}: #{first['violation'][0, 160]}" if first

@@ -562,7 +562,8 @@ they run `mise run conformance:all [--checked] [filter]`, which builds each runn
 of those walks concurrently (they are independent single-threaded processes), buffering each walk's
 output and reporting in a fixed order. It then applies the query-memory peak and encrypted-transcript
 comparisons above. `ci`
-passes `--checked`; `JED_CONFORMANCE_JOBS` caps concurrency (1 runs the walks serially). The
+passes `--checked`; `JED_CONFORMANCE_JOBS` caps concurrency (1 runs the walks serially), as does the per-host `JED_JOBS`
+([DEVELOPMENT.md §4](../../DEVELOPMENT.md)). The
 individual tasks remain for running one family alone.
 
 `test` and `ci` themselves run their steps concurrently the same way (`scripts/gate.rb`). No step

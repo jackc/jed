@@ -128,6 +128,28 @@ than importing different answers. Consequences worth internalising:
 | `mise run dev:browsers` | Chromium for the two Playwright suites (~150 MB; `ci` needs it) |
 | `mise run e2e` | both real-browser suites: `e2e:ts` (OPFS host) and `e2e:web` (website) |
 
+### Limiting parallelism on a smaller host
+
+`mise run test` and `mise run ci` start every step at once, and several steps fan out across the CPUs
+themselves. That is sized for a large development machine; on a smaller one it can exhaust memory.
+`JED_JOBS=N` makes N the budget for the whole run:
+
+- The gate runs `N / 4` steps at a time (at least one) and gives each an equal share of N, which
+  also becomes its `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `GOMAXPROCS` unless you set those.
+- A task run on its own (`conformance:all`, `concurrency:process`, `sim:*`, `corpus:norec_sweep`,
+  `unit:ts`, `e2e:*`) uses at most N workers. Single cargo and go commands keep their own defaults.
+
+Unset, nothing is limited. It belongs to the host, not the project, so never set it in `mise.toml`.
+To cover every checkout and worktree on a machine, put it in mise's global config:
+
+```sh
+mise set --global JED_JOBS=8
+```
+
+`mise.local.toml` (gitignored) sets it for one checkout, and `JED_JOBS=4 mise run ci` for one run when
+no config file sets it. `JED_CONFORMANCE_JOBS` and `JED_PROCESS_JOBS` still override their own tasks. The
+logic is in `scripts/lib/jobs.rb`.
+
 `mise tasks` lists every task, including the ones not in this table (`bench:*`, `corpus:*`,
 `rqg:*`, `stress`, `fuzz`, `mutation`, `references:*`), and `mise run <task> --help` shows a task's
 arguments. There is no Rakefile: composite tasks and straight-line commands are shell in `mise.toml`, and

@@ -434,6 +434,7 @@ require "fileutils"
 require "tmpdir"
 require "digest"
 require "date"
+require_relative "lib/jobs"
 require_relative "pqs"
 
 # Each core ships a conformance binary that WALKS a corpus root (spec/conformance/suites, or
@@ -11250,9 +11251,11 @@ end
 
 failures = 0
 begin
-  # The cores are independent processes over the same read-only files, so they run at once; the
-  # report below is still in `cores` order.
-  verdicts = cores.map { |name| Thread.new { check_core(repo, CORES[name], specs, suites_env) } }.map(&:value)
+  # The cores are independent processes over the same read-only files, so they run at once, up
+  # to the host's JED_JOBS; the report below is still in `cores` order.
+  verdicts = cores.each_slice(Jobs.cap(cores.size)).flat_map do |batch|
+    batch.map { |name| Thread.new { check_core(repo, CORES[name], specs, suites_env) } }.map(&:value)
+  end
   cores.zip(verdicts).each do |name, (status, detail)|
     failed = specs.reject { |sp| status[sp[:base]] == "PASS" }
     failures += failed.size

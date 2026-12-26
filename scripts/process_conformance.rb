@@ -9,6 +9,7 @@ require "timeout"
 require "zlib"
 require_relative "lib/bundle_setup" # works under mise and when invoked directly
 require "toml-rb"
+require_relative "lib/jobs"
 
 ROOT = File.expand_path("..", __dir__)
 CORPUS = ENV.fetch("JED_PROCESS_CORPUS", File.join(ROOT, "spec/conformance/process"))
@@ -340,8 +341,8 @@ end
 # Every (scenario, pairing) runs in its own temp directory over its own files, so pairings share no
 # file or lock and can run concurrently. A pairing spends most of its time waiting on the
 # coordinators' real 1 s lease probe, so a serial run is mostly sleep. Results print in corpus order
-# whatever the completion order; JED_PROCESS_JOBS=1 runs serially.
-JOBS = [Integer(ENV.fetch("JED_PROCESS_JOBS", "8")), 1].max
+# whatever the completion order; JED_PROCESS_JOBS=1 runs serially. The default is 8, or the host's JED_JOBS if lower.
+JOBS = [Integer(ENV.fetch("JED_PROCESS_JOBS", Jobs.cap(8).to_s)), 1].max
 
 # JED_PROCESS_FILTER=service runs only the scenarios whose file name contains it.
 filter = ENV["JED_PROCESS_FILTER"]

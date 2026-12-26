@@ -412,7 +412,7 @@ use the default `locking = auto`, so the first opener owns the file and later op
 clients), accepts begin/query/commit/rollback/close and named fault-hook commands over stdin and returns framed results over stdout. The shared Ruby driver
 owns scheduling, deadlines, process kill, and transcript comparison. Each (scenario, pairing) run
 uses its own temporary directory, so the driver runs pairings concurrently (`JED_PROCESS_JOBS`,
-default 8) and reports them in corpus order; ordering *within* a scenario is unchanged.
+default 8, or the per-host `JED_JOBS` if lower) and reports them in corpus order; ordering *within* a scenario is unchanged.
 
 A scenario may specify `fixture = "fileformat/fixtures/<name>.jed"` to seed the shared
 file from an independently authored recovery image before actors open it. With

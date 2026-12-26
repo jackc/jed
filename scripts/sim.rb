@@ -21,6 +21,7 @@ require "json"
 require "open3"
 require "optparse"
 require "time"
+require_relative "lib/jobs"
 require_relative "sim_gen"
 
 module Sim
@@ -442,7 +443,7 @@ end
 if $PROGRAM_NAME == __FILE__
   command = ARGV.shift
   opts = { profile: "mixed", seeds: (1..50).to_a, steps: nil, cores: Sim::ALL_CORES.dup,
-           jobs: [Etc.nprocessors, 8].min }
+           jobs: Jobs.cap([Etc.nprocessors, 8].min) }
   parser = OptionParser.new do |o|
     o.banner = "usage: ruby scripts/sim.rb sweep|regress|replay TRACE|shrink TRACE [options]"
     o.on("--profile NAME", "a profile, or `all` (#{SimGen.profile_names.join(', ')})") { |v| opts[:profile] = v }

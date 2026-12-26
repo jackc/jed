@@ -5,6 +5,7 @@
 // `npm run test:browser`, or `mise run e2e:web` (a `mise run ci` step); needs the Chromium binary
 // (`mise run dev:browsers`; already in PLAYWRIGHT_BROWSERS_PATH in the devcontainer).
 
+import { availableParallelism } from 'node:os';
 import { defineConfig, devices } from '@playwright/test';
 
 // This worktree's allocated preview port (port-tamer.toml -> .dev/ports.env), or the historical
@@ -13,6 +14,9 @@ const PORT = Number(process.env.WEB_PREVIEW_PORT) || 4173;
 // Exercise the production project prefix by default; BASE_PATH='' also supports root hosting.
 const BASE = process.env.BASE_PATH ?? '/jed';
 
+// The host's worker limit, if it sets one (scripts/lib/jobs.rb).
+const JOBS = Number(process.env.JED_STEP_JOBS || process.env.JED_JOBS);
+
 export default defineConfig({
   testDir: 'e2e',
   // Every test gets its own browser context, and Chromium partitions OPFS per context, so tests
@@ -20,7 +24,7 @@ export default defineConfig({
   // the CPU threads (6 on a 24-thread machine) runs the suite in about a third of the serial time
   // (Dec 2026: ~25s vs ~85s); more gain little and add load while the rest of the gate runs.
   fullyParallel: true,
-  workers: '25%',
+  workers: JOBS ? Math.min(JOBS, Math.max(1, Math.floor(availableParallelism() / 4))) : '25%',
   // Each live panel owns a database worker and autoruns independently. Pages with many examples
   // (the select page has 28, types 37) load and execute several workers concurrently, especially
   // expensive while the full gate is running. These bound how long a correct page may take;

@@ -16,10 +16,11 @@
 # as soon as that walk and every walk before it have finished, so output never interleaves. A
 # passing walk prints only its summary; a failing one prints everything but its PASS lines. Every
 # failure is collected before the task exits. JED_CONFORMANCE_JOBS caps how many walks run at once
-# (default: the number of CPUs; 1 runs them one at a time).
+# (default: the number of CPUs, or the host's JED_JOBS if lower; 1 runs them one at a time).
 
 require "etc"
 require "tmpdir"
+require_relative "../../scripts/lib/jobs"
 require_relative "../../scripts/lib/parallel"
 require_relative "../../scripts/lib/tasks"
 require_relative "../../scripts/lib/query_memory_peaks"
@@ -28,9 +29,10 @@ include Tasks
 $stdout.sync = true # keep stdout in order with the abort message on stderr
 
 CHECKED = ENV["usage_checked"] == "true"
-JOBS = [Integer(ENV.fetch("JED_CONFORMANCE_JOBS", Etc.nprocessors.to_s)), 1].max
+JOBS = [Integer(ENV.fetch("JED_CONFORMANCE_JOBS", Jobs.cap(Etc.nprocessors).to_s)), 1].max
 EXE = Gem.win_platform? ? ".exe" : ""
 
+ENV.update(Jobs.tool_env) # bound the builds below too
 started = Parallel.now
 
 # Build each runner once and run the binaries directly: concurrent `cargo run`s queue on cargo's

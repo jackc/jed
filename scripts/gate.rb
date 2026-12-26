@@ -10,7 +10,8 @@
 # another fails, and the gate fails if any did.
 #
 # Steps that already fan out (conformance:all, concurrency:process, unit:ts) share the machine with
-# the rest; the OS schedules them. No step may write into spec/conformance/suites, which `verify` and
+# the rest; the OS schedules them. On a host too small for that, JED_JOBS bounds the steps at once and
+# the workers inside each (scripts/lib/jobs.rb). No step may write into spec/conformance/suites, which `verify` and
 # conformance:all read: corpus:norec_sweep and corpus:reduce_selftest generate their .test files
 # under a scratch corpus root (JED_CONFORMANCE_SUITES), so they start with everything else. The one
 # ordering constraint is e2e:web: it builds the website (`vite build` rewrites web/.svelte-kit),
@@ -19,6 +20,7 @@
 # `ci` is `test` plus the steps below it, by construction: add a step to test_steps and both gates run it.
 
 require "tmpdir"
+require_relative "lib/jobs"
 require_relative "lib/parallel"
 require_relative "lib/tasks"
 include Tasks
@@ -78,10 +80,14 @@ steps = case gate
         else abort "unknown gate #{gate.inspect} (have: test, ci)"
         end
 
+at_once, step_env = Jobs.split(steps.size)
+steps.each { |job| job.env = step_env }
+puts "JED_JOBS=#{Jobs.limit}: #{at_once} step(s) at a time, #{step_env.fetch('JED_STEP_JOBS')} worker(s) each" if Jobs.limit
+
 started = Parallel.now
 Dir.mktmpdir("jed-gate") do |dir|
   rank = ->(job) { SLOW.index(job.argv[2]) || SLOW.size }
-  Parallel.run(steps, dir: dir, rank: rank) do |job|
+  Parallel.run(steps, dir: dir, limit: at_once, rank: rank) do |job|
     puts "==> #{job.name}"
     File.foreach(job.log) { |line| puts line }
     puts "==> #{job.name}: #{job.status ? 'ok' : 'FAILED'} (#{format('%.1f', job.seconds)}s)\n\n"

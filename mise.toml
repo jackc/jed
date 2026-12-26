@@ -481,7 +481,11 @@ run = "node --test --test-isolation=none impl/ts/tests/website_examples.test.ts"
 description = "Run the TS core's unit tests"
 depends = ["ts:lock_build"]
 dir = "{{config_root}}/impl/ts"
-run = "npm run --silent test"
+# `npm test`, plus the host's worker limit (scripts/lib/jobs.rb); Node takes it only as a flag.
+run = '''
+jobs="${JED_STEP_JOBS:-${JED_JOBS:-}}"
+node --test ${jobs:+"--test-concurrency=$jobs"} tests/*.test.ts
+'''
 
 # --- Host programs and artifacts ---------------------------------------------------------------
 # The jed CLI (spec/design/cli.md) is a standalone crate so its TUI dependencies never enter the
