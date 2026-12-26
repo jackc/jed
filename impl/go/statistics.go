@@ -945,6 +945,61 @@ func (db *engine) statisticsBoundSourceSelectivity(rel scopeRel, column int, op 
 	return statisticsSelectivity(statisticsComparisonRows(current, op, probe), current.rows), true
 }
 
+// statisticsTightestBound reduces one side of a key's bound terms to the term the estimate reads
+// (statistics.md §6): a known NULL, else the tightest term with a probe, else the first without one.
+// An integer beyond the column type's range that admits every row counts only when nothing else is
+// there. A side's only term is returned unread, so its parameter stays value-blind (estimator.md
+// §6.1). nil means the side has no term.
+func (db *engine) statisticsTightestBound(rel scopeRel, column int, terms []boundTerm, lower bool) *boundTerm {
+	strict, inclusive := opLt, opLe
+	if lower {
+		strict, inclusive = opGt, opGe
+	}
+	var side []*boundTerm
+	for i := range terms {
+		if terms[i].op == strict || terms[i].op == inclusive {
+			side = append(side, &terms[i])
+		}
+	}
+	if len(side) == 0 {
+		return nil
+	}
+	if len(side) == 1 {
+		return side[0]
+	}
+	var tightest, unread *boundTerm
+	var tightestKey []byte
+	for _, term := range side {
+		if estimatorIsNull(term.src) {
+			return term
+		}
+		probe, ok, _ := db.statisticsKeySourceProbe(term.src, rel, column)
+		if !ok {
+			if unread == nil {
+				unread = term
+			}
+			continue
+		}
+		if probe.beyond != 0 && (probe.beyond < 0) == lower {
+			continue
+		}
+		order := bytes.Compare(probe.key, tightestKey)
+		if !lower {
+			order = -order
+		}
+		if tightest == nil || order > 0 || (order == 0 && term.op == strict && tightest.op != strict) {
+			tightest, tightestKey = term, probe.key
+		}
+	}
+	if tightest != nil {
+		return tightest
+	}
+	if unread != nil {
+		return unread
+	}
+	return side[0]
+}
+
 func (db *engine) statisticsBoundTermsSelectivity(rel scopeRel, column int, terms []boundTerm) (selectivityExpr, bool) {
 	if len(terms) == 0 {
 		return selectivityExpr{kind: selectivityAll}, true
@@ -954,14 +1009,8 @@ func (db *engine) statisticsBoundTermsSelectivity(rel scopeRel, column int, term
 			return db.statisticsBoundSourceSelectivity(rel, column, opEq, term.src, true)
 		}
 	}
-	var lower, upper *boundTerm
-	for i := range terms {
-		if terms[i].op == opGt || terms[i].op == opGe {
-			lower = &terms[i]
-		} else if terms[i].op == opLt || terms[i].op == opLe {
-			upper = &terms[i]
-		}
-	}
+	lower := db.statisticsTightestBound(rel, column, terms, true)
+	upper := db.statisticsTightestBound(rel, column, terms, false)
 	if lower == nil || upper == nil {
 		term := lower
 		if term == nil {

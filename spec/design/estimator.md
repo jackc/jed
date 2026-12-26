@@ -420,7 +420,9 @@ uses `equality`; range GiST and every GIN strategy use `matching` (a multi-colum
 [gist.md §5.2](gist.md), ANDs its components' classes in key order) — unless the column has GIN term
 facts and a literal query operand (or a bound one, §6.1), when [statistics.md §6.1](statistics.md) supplies the GIN
 candidate's rows, `gin_entry`, and pages. Ordered/PK bounds derive their
-program from their equality prefix, optional trailing range, and interval disjunction. Unsupported
+program from their equality prefix, optional trailing range, and interval disjunction; with column
+statistics, several bounds on one side of a key reduce to the tightest readable one
+([statistics.md §6](statistics.md)). Unsupported
 access predicates use `opaque`.
 
 A **partial** B-tree or GiST index holds only its qualifying rows ([indexes.md](indexes.md) §9,

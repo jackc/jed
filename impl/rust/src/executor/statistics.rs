@@ -1250,6 +1250,76 @@ pub(crate) fn statistics_bound_source_selectivity(
     ))
 }
 
+/// The statistics probe of a scan-bound source readable at plan time.
+fn statistics_bound_probe(
+    src: &BoundSrc,
+    rel: &ScopeRel<'_>,
+    column: usize,
+    catalog: &Engine,
+) -> Option<StatisticsProbe> {
+    let ty = &rel.table.columns[column].ty;
+    let value = statistics_bound_value(&*estimator_bound_value(src, ty.scalar())?, ty)?;
+    statistics_value_key(&value, rel, column, catalog)
+}
+
+/// Reduce one side of a key's bound terms to the term the estimate reads (statistics.md §6): a known
+/// NULL, else the tightest term with a probe, else the first without one. An integer beyond the column
+/// type's range that admits every row counts only when nothing else is there. A side's only term is
+/// returned unread, so its parameter stays value-blind (estimator.md §6.1).
+fn statistics_tightest_bound<'t>(
+    rel: &ScopeRel<'_>,
+    column: usize,
+    terms: &'t [BoundTerm],
+    lower: bool,
+    catalog: &Engine,
+) -> Option<&'t BoundTerm> {
+    use std::cmp::Ordering;
+    let (strict, inclusive) = if lower {
+        (CmpOp::Gt, CmpOp::Ge)
+    } else {
+        (CmpOp::Lt, CmpOp::Le)
+    };
+    let side: Vec<&BoundTerm> = terms
+        .iter()
+        .filter(|term| term.op == strict || term.op == inclusive)
+        .collect();
+    if side.len() <= 1 {
+        return side.first().copied();
+    }
+    let admits_all = if lower {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    };
+    let mut tightest: Option<(&BoundTerm, Vec<u8>)> = None;
+    let mut unread: Option<&BoundTerm> = None;
+    for &term in &side {
+        if estimator_bound_is_null(&term.src) {
+            return Some(term);
+        }
+        let Some(probe) = statistics_bound_probe(&term.src, rel, column, catalog) else {
+            unread = unread.or(Some(term));
+            continue;
+        };
+        if probe.beyond == admits_all {
+            continue;
+        }
+        let tighter = tightest.as_ref().is_none_or(|(held, key)| {
+            let order = if lower {
+                probe.key.cmp(key)
+            } else {
+                key.cmp(&probe.key)
+            };
+            order == Ordering::Greater
+                || (order == Ordering::Equal && term.op == strict && held.op != strict)
+        });
+        if tighter {
+            tightest = Some((term, probe.key));
+        }
+    }
+    tightest.map(|(term, _)| term).or(unread).or(Some(side[0]))
+}
+
 pub(crate) fn statistics_bound_terms_selectivity(
     rel: &ScopeRel<'_>,
     column: usize,
@@ -1262,22 +1332,12 @@ pub(crate) fn statistics_bound_terms_selectivity(
     if let Some(equality) = terms.iter().find(|term| term.op == CmpOp::Eq) {
         return statistics_bound_source_selectivity(rel, column, CmpOp::Eq, &equality.src, catalog);
     }
-    let lower = terms
-        .iter()
-        .find(|term| matches!(term.op, CmpOp::Gt | CmpOp::Ge));
-    let upper = terms
-        .iter()
-        .find(|term| matches!(term.op, CmpOp::Lt | CmpOp::Le));
+    let lower = statistics_tightest_bound(rel, column, terms, true, catalog);
+    let upper = statistics_tightest_bound(rel, column, terms, false, catalog);
     if let (Some(lower), Some(upper)) = (lower, upper) {
         let current = current_column_statistics(rel, column, catalog)?;
-        let key_type = rel.table.columns[column].ty.scalar();
-        let col_ty = &rel.table.columns[column].ty;
-        let lower_value =
-            statistics_bound_value(&*estimator_bound_value(&lower.src, key_type)?, col_ty)?;
-        let upper_value =
-            statistics_bound_value(&*estimator_bound_value(&upper.src, key_type)?, col_ty)?;
-        let lower_probe = statistics_value_key(&lower_value, rel, column, catalog)?;
-        let upper_probe = statistics_value_key(&upper_value, rel, column, catalog)?;
+        let lower_probe = statistics_bound_probe(&lower.src, rel, column, catalog)?;
+        let upper_probe = statistics_bound_probe(&upper.src, rel, column, catalog)?;
         let rows = statistics_paired_rows(&current, &lower_probe, lower.op, &upper_probe, upper.op);
         return Some(statistics_fraction(rows, current.rows));
     }

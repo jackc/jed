@@ -1,0 +1,629 @@
+# Several bounds on one side of a key, on an analyzed table (spec/design/statistics.md §6): each side
+# of an access predicate is reduced to its tightest readable term, so a redundant bound or another
+# term order does not change the scan's estimate. Output rows keep the WHERE rule (one-sided
+# conjuncts fold independently), so they stay below the scan rows here. The plans and estimates are
+# jed-owned: cross-core checked, not oracle-checked.
+# Format + `requires`: ../../../design/conformance.md.
+# requires: harness.params, maintenance.analyze, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.logical_connectives, query.aggregates, query.interval_set, query.or_in_point_lookup, query.composite_pk_pushdown, query.composite_key_set, query.explain, query.join_inner, query.qualified_column, expr.arithmetic, types.i32, types.i64, resource.cost_metering
+
+statement ok
+CREATE TABLE sb (id i32 PRIMARY KEY, k i32)
+
+statement ok
+INSERT INTO sb SELECT i, i % 40 FROM generate_series(1, 600) AS x(i)
+
+statement ok
+CREATE INDEX sb_k ON sb (k)
+
+statement ok
+ANALYZE sb
+
+statement ok
+CREATE TABLE sc (a i32, b i32, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO sc SELECT a, b FROM generate_series(1, 3) AS x(a), generate_series(1, 400) AS y(b)
+
+statement ok
+ANALYZE sc
+
+statement ok
+CREATE TABLE sd (x i32)
+
+statement ok
+INSERT INTO sd VALUES (10), (20)
+
+statement ok
+ANALYZE sd
+
+# --- two lower bounds: only the tighter one counts, in either order --------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k > 5 AND k > 9
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+29
+1
+Filter
+conjuncts=2
+383
+16
+2
+Scan sb
+Index bound: using sb_k; touched=1
+450
+16
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k > 9 AND k > 5
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+29
+1
+Filter
+conjuncts=2
+383
+16
+2
+Scan sb
+Index bound: using sb_k; touched=1
+450
+16
+
+# --- two upper bounds ----------------------------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k < 30 AND k <= 12
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+14
+1
+Filter
+conjuncts=2
+147
+8
+2
+Scan sb
+Index bound: using sb_k; touched=1
+195
+8
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k <= 12 AND k < 30
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+14
+1
+Filter
+conjuncts=2
+147
+8
+2
+Scan sb
+Index bound: using sb_k; touched=1
+195
+8
+
+# --- equal keys: the strict operator is the tighter bound ----------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k >= 9 AND k > 9
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+28
+1
+Filter
+conjuncts=2
+349
+16
+2
+Scan sb
+Index bound: using sb_k; touched=1
+450
+16
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k > 9 AND k >= 9
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+28
+1
+Filter
+conjuncts=2
+349
+16
+2
+Scan sb
+Index bound: using sb_k; touched=1
+450
+16
+
+# --- two bounds on each side reduce to one paired range ------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k > 2 AND k < 38 AND k >= 10 AND k <= 14
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+8
+1
+Filter
+conjuncts=4
+66
+4
+2
+Scan sb
+Index bound: using sb_k; touched=1
+75
+4
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k <= 14 AND k >= 10 AND k < 38 AND k > 2
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+8
+1
+Filter
+conjuncts=4
+66
+4
+2
+Scan sb
+Index bound: using sb_k; touched=1
+75
+4
+
+# --- a looser term does not hide a contradiction -------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k > 5 AND k < 20 AND k < 3
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=3; contradiction
+0
+0
+2
+Scan sb
+Index bound: using sb_k; touched=1
+0
+0
+
+# --- an integer outside the column's range is the loosest or the tightest, a known NULL wins ------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k < 20 AND k < 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+22
+1
+Filter
+conjuncts=2
+300
+11
+2
+Scan sb
+Index bound: using sb_k; touched=1
+300
+11
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k < 3000000000 AND k < 20
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+22
+1
+Filter
+conjuncts=2
+300
+11
+2
+Scan sb
+Index bound: using sb_k; touched=1
+300
+11
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k > 20 AND k > 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2
+0
+0
+2
+Scan sb
+Index bound: using sb_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k > 3000000000 AND k > 20
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2
+0
+0
+2
+Scan sb
+Index bound: using sb_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k < -3000000000 AND k < 20 AND k > 5
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=3; contradiction
+0
+0
+2
+Scan sb
+Index bound: using sb_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k > -3000000000 AND k > 30
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+12
+1
+Filter
+conjuncts=2
+135
+6
+2
+Scan sb
+Index bound: using sb_k; touched=1
+135
+6
+
+query I nosort
+SELECT count(*) FROM sb WHERE k > 20 AND k > 3000000000
+----
+0
+
+query I nosort
+SELECT count(*) FROM sb WHERE k > -3000000000 AND k > 30
+----
+135
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k > 5 AND k > NULL
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2; contradiction
+0
+0
+2
+Scan sb
+Index bound: using sb_k; touched=1
+0
+0
+
+# --- bound parameters read as the literals do ----------------------------------------------------
+
+# params: 5, 9
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE k > $1 AND k > $2
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+29
+1
+Filter
+conjuncts=2
+383
+16
+2
+Scan sb
+Index bound: using sb_k; touched=1
+450
+16
+
+# --- a bound with no value at plan time (the join's other side) is passed over --------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sd JOIN sc ON sc.a = sd.x AND sc.b > sd.x
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1346
+1
+Nested Loop
+inner; on:conjuncts=2
+268
+1077
+2
+Scan sd
+Full scan; touched=1
+2
+3
+2
+Scan sc
+Index-nested-loop PK bound: a = join and b > join; touched=2
+268
+270
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sd JOIN sc ON sc.a = sd.x AND sc.b > sd.x AND sc.b > -3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1614
+1
+Nested Loop
+inner; on:conjuncts=2
+268
+1345
+2
+Scan sd
+Full scan; touched=1
+2
+3
+2
+Scan sc
+Index-nested-loop PK bound: a = join and b > join and b > -3000000000; touched=2; filter:conjuncts=1
+268
+538
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sd JOIN sc ON sc.a = sd.x AND sc.b > -3000000000 AND sc.b > sd.x
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1614
+1
+Nested Loop
+inner; on:conjuncts=2
+268
+1345
+2
+Scan sd
+Full scan; touched=1
+2
+3
+2
+Scan sc
+Index-nested-loop PK bound: a = join and b > -3000000000 and b > join; touched=2; filter:conjuncts=1
+268
+538
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sd JOIN sb ON sb.k > sd.x AND sb.k > 38
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+630
+1
+Nested Loop
+inner; on:conjuncts=1
+10
+619
+2
+Scan sd
+Full scan; touched=1
+2
+3
+2
+Scan sb
+Index bound: using sb_k; touched=1; filter:conjuncts=1
+15
+526
+
+# --- inside an OR disjunct: the interval set, its cost, and the plan choice ----------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE (k <= -1 AND k <= 6) OR k = 9
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+602
+1
+Filter
+conjuncts=1
+15
+586
+2
+Scan sb
+Index interval set: using sb_k; intervals=2; touched=1
+15
+511
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE (k > 5 AND k > 38) OR (k < 20 AND k < 1)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1253
+1
+Filter
+conjuncts=1
+21
+1231
+2
+Scan sb
+Index interval set: using sb_k; intervals=2; touched=1
+30
+1021
+
+# --- a clip over an interval set -----------------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE (k < 4 OR k > 30) AND k > 2 AND k > 37
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+422
+1
+Filter
+conjuncts=3
+10
+411
+2
+Scan sb
+Index interval set: using sb_k; intervals=2; touched=1
+10
+341
+
+# --- a PK range, the range after a PK prefix, and the last member of a tuple set -----------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sb WHERE id > 100 AND id > 580
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+99
+1
+Filter
+conjuncts=2
+17
+81
+2
+Scan sb
+PK bound: id > 100 and id > 580; touched=1
+20
+21
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sc WHERE a = 2 AND b > 10 AND b > 390
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+72
+1
+Filter
+conjuncts=3
+10
+61
+2
+Scan sc
+PK bound: a = 2 and b > 10 and b > 390; touched=2
+10
+11
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sc WHERE a IN (1, 3) AND b < 300 AND b < 5
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+90
+1
+Filter
+conjuncts=3
+8
+81
+2
+Scan sc
+PK interval set: a, b; intervals=2; touched=2
+10
+11
+
+# --- the chosen access paths' actual costs -------------------------------------------------------
+
+# cost: 32
+query I nosort
+SELECT count(*) FROM sb WHERE k > 5 AND k > 9
+----
+450
+
+# cost: 588
+query I nosort
+SELECT count(*) FROM sb WHERE (k <= -1 AND k <= 6) OR k = 9
+----
+15
+
+# cost: 1203
+query I nosort
+SELECT count(*) FROM sb WHERE (k > 5 AND k > 38) OR (k < 20 AND k < 1)
+----
+30
+
+# cost: 71
+query I nosort
+SELECT count(*) FROM sc WHERE a IN (1, 3) AND b < 300 AND b < 5
+----
+8

@@ -42552,6 +42552,43 @@ function statisticsGenericEquality(
   );
 }
 
+// statisticsTightestBound reduces one side of a key's bound terms to the term the estimate reads
+// (statistics.md §6): a known NULL, else the tightest term with a probe, else the first without one.
+// An integer beyond the column type's range that admits every row counts only when nothing else is
+// there. A side's only term is returned unread, so its parameter stays value-blind (estimator.md
+// §6.1). null means the side has no term.
+function statisticsTightestBound(
+  rel: ScopeRel,
+  column: number,
+  terms: BoundTerm[],
+  lower: boolean,
+  engine: Engine,
+): BoundTerm | null {
+  const strict = lower ? "gt" : "lt";
+  const inclusive = lower ? "ge" : "le";
+  const side = terms.filter((term) => term.op === strict || term.op === inclusive);
+  if (side.length <= 1) return side[0] ?? null;
+  let tightest: BoundTerm | null = null;
+  let tightestKey: Uint8Array | null = null;
+  let unread: BoundTerm | null = null;
+  for (const term of side) {
+    if (estimatorIsNull(term.src)) return term;
+    const probe = statisticsLiteralProbe(term.src, rel, column, engine);
+    if (probe === null) {
+      unread ??= term;
+      continue;
+    }
+    if (probe.beyond === (lower ? -1 : 1)) continue;
+    const order =
+      tightestKey === null ? 1 : compareBytes(probe.key, tightestKey) * (lower ? 1 : -1);
+    if (order > 0 || (order === 0 && term.op === strict && tightest!.op !== strict)) {
+      tightest = term;
+      tightestKey = probe.key;
+    }
+  }
+  return tightest ?? unread ?? side[0]!;
+}
+
 function statisticsBoundTermsSelectivity(
   rel: ScopeRel,
   column: number,
@@ -42562,11 +42599,11 @@ function statisticsBoundTermsSelectivity(
   const equality = terms.find((term) => term.op === "eq");
   if (equality !== undefined)
     return statisticsBoundSourceSelectivity(rel, column, "eq", equality.src, engine);
-  const lower = terms.find((term) => term.op === "gt" || term.op === "ge");
-  const upper = terms.find((term) => term.op === "lt" || term.op === "le");
-  if (lower === undefined || upper === undefined) {
+  const lower = statisticsTightestBound(rel, column, terms, true, engine);
+  const upper = statisticsTightestBound(rel, column, terms, false, engine);
+  if (lower === null || upper === null) {
     const term = lower ?? upper;
-    return term === undefined
+    return term === null
       ? null
       : statisticsBoundSourceSelectivity(rel, column, term.op, term.src, engine);
   }

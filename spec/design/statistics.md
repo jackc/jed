@@ -367,6 +367,27 @@ fallback remains authoritative.
   rule is the same for WHERE and access estimates. The value never enters the key encoder, which
   keeps only the type's low bytes. One case does not see it: the value-blind parameter equality of
   [estimator.md §6.1](estimator.md) assumes the bound value fits.
+- A key's scan-bound terms (an ordered or PK bound's trailing range, an interval disjunct, a clip, a
+  tuple member) may hold several bounds on one side, such as `k > 5 AND k > 9`. The first equality
+  decides the estimate if there is one. Otherwise each side is first reduced to one term, and the
+  one-sided or paired rule above applies to what is left:
+  - a side with a single term is that term;
+  - a term known to be NULL is chosen before any other;
+  - otherwise it is the tightest term with a probe, compared by statistics key: the greatest key
+    for a lower bound and the least for an upper bound, a strict operator before its inclusive form
+    on equal keys, and the first in source order on a full tie;
+  - an integer outside the column type's range is above or below every key (previous rule): it is the
+    tightest term when it admits nothing, and is passed over when it admits everything;
+  - a term with no probe (an unbound parameter, an outer or sibling column, a value of another
+    family) is passed over;
+  - when no term is left, it is the first term with no probe, or else the side's first.
+
+  So among terms with a probe, neither a redundant bound nor their order changes the access estimate,
+  and a bound that every value of the column's type satisfies by being out of range never does.
+  PostgreSQL likewise keeps the more restrictive of two similar clauses (`addRangeClause`). This
+  reduction applies to the access predicate only: the WHERE's output estimate pairs each comparison
+  with the first unused opposite one and folds the rest as independent conjuncts
+  ([estimator.md §7.1](estimator.md)).
 - Bare boolean uses its TRUE MCV when present, otherwise NDV average.
 - For a positive case-sensitive LIKE on a bare column and a literal with
   one final percent and no other wildcards or escapes, use the non-NULL

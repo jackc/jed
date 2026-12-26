@@ -409,6 +409,11 @@ All notable changes to jed are documented here. The format follows
   composite primary key or an index-nested-loop join probed the range's lower bound as if it were an
   equality. `SELECT` returned too few rows, `UPDATE` and `DELETE` missed rows, and the Go core could
   fail with `XX001`.
+- **Two bounds on the same side of an analyzed key now estimate alike in every core**
+  ([statistics.md §6](spec/design/statistics.md)). For `k > 5 AND k > 9`, Go priced the index scan
+  from the last bound and Rust and TypeScript from the first, so plans, estimates and costs could
+  differ. All three now use the tightest bound, which also stops a redundant loose bound from
+  turning an index scan into a full scan.
 - **An environment with host types no longer changes a built-in statement's plan or cost.** When
   a host type was registered, an aggregate under a cast to a built-in type (`sum(x)::text`) or
   under an operator symbol a host overloads (`sum(x) + 1` with `inet` loaded) was collected twice,
