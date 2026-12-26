@@ -1,5 +1,7 @@
 package jed
 
+import "slices"
+
 // Resolved-expression and plan-node type definitions (mirrors impl/rust executor.rs). This file is
 // the type vocabulary the resolver produces and the executor consumes: the resolved-type lattice
 // (rtKind/resolvedType/compositeRType and promote/assignableTo/rtName), the resolved-expression node
@@ -1546,6 +1548,39 @@ type rExpr struct {
 	// every built-in call.
 	kreg *kernelBinding
 }
+
+// children yields the direct subexpressions of e in evaluation-tree order, the Go counterpart of
+// Rust's estimator_expression_children. A walker over every node kind ranges over it instead of
+// naming the fields itself, so it cannot skip one (TestRExprChildrenVisitsEveryField). A subquery
+// yields its left operand but not its body, whose columns belong to another scope: a walker that
+// needs the body's outer references descends into subPlan itself, as collectTouched does.
+func (e *rExpr) children(yield func(*rExpr) bool) {
+	visit := func(c *rExpr) bool { return c == nil || yield(c) }
+	if !visit(e.operand) || !visit(e.lhs) || !visit(e.rhs) {
+		return
+	}
+	for _, arm := range e.caseArms {
+		if !visit(arm.cond) || !visit(arm.result) {
+			return
+		}
+	}
+	if !visit(e.caseEls) {
+		return
+	}
+	for _, a := range e.sargs {
+		if !visit(a) {
+			return
+		}
+	}
+	for _, s := range e.subs {
+		if !visit(s.index) || !visit(s.lower) || !visit(s.upper) {
+			return
+		}
+	}
+}
+
+// rexprChildren collects children into a slice.
+func rexprChildren(e *rExpr) []*rExpr { return slices.Collect(e.children) }
 
 // initPlan is an uncorrelated subquery's once-per-statement state (grammar.md §26, cost.md §3
 // "Subqueries"): it runs the first time an evaluation reaches its reInitPlan node, or when its query

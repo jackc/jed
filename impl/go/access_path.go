@@ -2548,30 +2548,8 @@ func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 			return false
 		}
 	}
-	if e.operand != nil && !rexprAvailable(e.operand, colOK, outer) {
-		return false
-	}
-	if e.lhs != nil && !rexprAvailable(e.lhs, colOK, outer) {
-		return false
-	}
-	if e.rhs != nil && !rexprAvailable(e.rhs, colOK, outer) {
-		return false
-	}
-	for _, arm := range e.caseArms {
-		if !rexprAvailable(arm.cond, colOK, outer) || !rexprAvailable(arm.result, colOK, outer) {
-			return false
-		}
-	}
-	if e.caseEls != nil && !rexprAvailable(e.caseEls, colOK, outer) {
-		return false
-	}
-	for _, a := range e.sargs {
-		if !rexprAvailable(a, colOK, outer) {
-			return false
-		}
-	}
-	for _, b := range subscriptBounds(e) {
-		if !rexprAvailable(b, colOK, outer) {
+	for c := range e.children {
+		if !rexprAvailable(c, colOK, outer) {
 			return false
 		}
 	}

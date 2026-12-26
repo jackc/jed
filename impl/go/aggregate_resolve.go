@@ -1354,23 +1354,8 @@ func movingSafe(e *rExpr) bool {
 	case e.kind == reScalarFunc && e.volatileCall, e.kind == reHostFunc && e.hostVolatile:
 		return false
 	}
-	for _, c := range []*rExpr{e.operand, e.lhs, e.rhs, e.caseEls} {
+	for c := range e.children {
 		if !movingSafe(c) {
-			return false
-		}
-	}
-	for _, arm := range e.caseArms {
-		if !movingSafe(arm.cond) || !movingSafe(arm.result) {
-			return false
-		}
-	}
-	for _, a := range e.sargs {
-		if !movingSafe(a) {
-			return false
-		}
-	}
-	for _, b := range subscriptBounds(e) {
-		if !movingSafe(b) {
 			return false
 		}
 	}

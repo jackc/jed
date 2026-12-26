@@ -1,0 +1,275 @@
+# The relations an ON reads decide which join step evaluates it (estimator.md §10.1). A condition
+# reads a relation through a subquery's outer reference or an array subscript as well as through a
+# bare column, and one that reads a single relation still applies when the search starts there.
+# Each ON must hold for every row, whatever the join order.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.aggregates, query.join_inner, query.cross_join, query.join_left, query.join_right, query.join_full, query.lateral, query.table_alias, query.qualified_column, query.order_by, query.order_by_keys, query.set_returning, query.subquery_scalar, query.subquery_in, query.subquery_exists, query.subquery_correlated, query.subquery_quantified, expr.arithmetic, expr.array_subscript, expr.array_slice, expr.case, types.i32, types.array, null.three_valued
+
+statement ok
+CREATE TABLE od_p (id i32 PRIMARY KEY, a i32, r i32[])
+
+statement ok
+CREATE TABLE od_q (e i32, r i32[])
+
+statement ok
+INSERT INTO od_p VALUES (1, 1, '{1,7}'), (2, 2, '{2,8}'), (3, 4, '{3,9}')
+
+statement ok
+INSERT INTO od_q VALUES (2, '{2,5}'), (4, '{4,6}')
+
+# A subquery's outer reference is a dependency.
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON (SELECT p.a > 3) JOIN od_q z ON true
+----
+4
+
+query III nosort
+SELECT p.id, x.e, z.e
+FROM od_p p JOIN od_q x ON (SELECT p.a > 3) JOIN od_q z ON true ORDER BY p.id, x.e, z.e
+----
+3
+2
+2
+3
+2
+4
+3
+4
+2
+3
+4
+4
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON (SELECT (SELECT p.a > 3)) JOIN od_q z ON true
+----
+4
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON EXISTS (SELECT 1 FROM od_q y WHERE y.e = p.a) JOIN od_q z ON z.e = x.e
+----
+4
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON x.e IN (SELECT y.e FROM od_q y WHERE y.e = p.a) JOIN od_q z ON true
+----
+4
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON x.e = ANY (SELECT y.e FROM od_q y WHERE y.e >= p.a) JOIN od_q z ON true
+----
+10
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON CASE WHEN (SELECT p.a > 1) THEN x.e = 4 ELSE x.e = 2 END JOIN od_q z ON true
+----
+6
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON (SELECT s.v FROM (SELECT p.a + x.e AS v) s) > 5 JOIN od_q z ON true
+----
+6
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON (SELECT g FROM generate_series(p.a, p.a) g) = x.e JOIN od_q z ON true
+----
+4
+
+# So is a column read by an array subscript, inside a subquery or around one.
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON x.r[p.a] = 5 JOIN od_q z ON true
+----
+2
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON x.r[(SELECT p.a)] = 5 JOIN od_q z ON true
+----
+2
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON (SELECT x.r[p.a]) = 5 JOIN od_q z ON true
+----
+2
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON x.r[p.a:(SELECT p.a)] = '{5}' JOIN od_q z ON true
+----
+2
+
+# A condition on the joined relation alone.
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON x.e * 2 > 5 JOIN od_q z ON true
+----
+6
+
+# An outer join or a LATERAL item keeps its own condition and does not lose a neighbour's.
+query I nosort
+SELECT count(*)
+FROM od_p p LEFT JOIN od_q x ON (SELECT p.a > 3) JOIN od_q z ON true
+----
+8
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON (SELECT p.a > 3) LEFT JOIN od_q z ON (SELECT p.a = z.e)
+----
+2
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON true JOIN od_q z ON (SELECT p.a > 3) LEFT JOIN od_q w ON (SELECT w.e = p.a) AND x.e > 2
+----
+4
+
+query I nosort
+SELECT count(*)
+FROM od_p p RIGHT JOIN od_q x ON (SELECT p.a > 3) JOIN od_q z ON (SELECT z.e = x.e)
+----
+2
+
+query I nosort
+SELECT count(*)
+FROM od_p p FULL JOIN od_q x ON p.a = x.e JOIN od_q z ON (SELECT coalesce(p.a, 0) = z.e) JOIN od_q w ON (SELECT w.e > 2)
+----
+2
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON (SELECT p.a > 3) JOIN od_q z ON true JOIN LATERAL (SELECT z.e + p.a AS v) l ON l.v > 6
+----
+2
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN LATERAL (SELECT p.a + 1 AS v) l ON (SELECT l.v > 2) JOIN od_q z ON (SELECT p.a = z.e) JOIN od_q w ON true
+----
+4
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON true JOIN od_q z ON (SELECT p.a = x.e) CROSS JOIN LATERAL (SELECT x.r[p.a] AS v) l
+----
+4
+
+# The same conditions in WHERE filter the joined rows.
+query I nosort
+SELECT count(*)
+FROM od_p p, od_q x, od_q z WHERE (SELECT p.a > 3)
+----
+4
+
+query I nosort
+SELECT count(*)
+FROM od_p p, od_q x, od_q z WHERE x.r[p.a] = 5 AND z.e * 2 > 5
+----
+1
+
+query I nosort
+SELECT count(*)
+FROM od_p p, od_q x, od_q z WHERE (SELECT x.r[p.a]) = 5
+----
+2
+
+query I nosort
+SELECT count(*)
+FROM od_p p JOIN od_q x ON x.e = 2 JOIN od_q z ON (SELECT p.a > 3) WHERE (SELECT z.e < p.a) OR x.r[p.a] = 5
+----
+1
+
+# A subquery correlated only through a subscript runs again for each outer row.
+query II nosort
+SELECT p.id, (SELECT sum(x.e)
+FROM od_q x WHERE x.r[p.a] > 0) FROM od_p p ORDER BY p.id
+----
+1
+6
+2
+6
+3
+NULL
+
+query II nosort
+SELECT p.id, p.r[(SELECT p.id - 1)]
+FROM od_p p ORDER BY p.id
+----
+1
+NULL
+2
+2
+3
+9
+
+query I nosort
+SELECT p.id
+FROM od_p p WHERE EXISTS (SELECT 1 FROM od_q q WHERE q.r[p.a] = 5) ORDER BY p.id
+----
+2
+
+statement ok
+CREATE TABLE od_a (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO od_a SELECT g, g FROM generate_series(1, 50) g
+
+statement ok
+CREATE TABLE od_b (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO od_b SELECT g, g FROM generate_series(1, 3) g
+
+statement ok
+CREATE TABLE od_c (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO od_c SELECT g, g FROM generate_series(1, 50) g
+
+# The search starts at the small relation od_b, which its own ON alone restricts.
+query I nosort
+SELECT count(*)
+FROM od_a a JOIN od_b b ON b.v * 2 > 3 JOIN od_c c ON c.id = b.id
+----
+100
+
+query I nosort
+SELECT count(*)
+FROM od_a a JOIN od_b b ON (SELECT b.v > 1) JOIN od_c c ON c.id = b.id
+----
+100
+
+query I nosort
+SELECT count(*)
+FROM od_a a JOIN od_b b ON (SELECT false) JOIN od_c c ON c.id = b.id
+----
+0
+
+query I nosort
+SELECT count(*)
+FROM od_a a JOIN od_b b ON b.v = 2 JOIN od_c c ON c.id = b.id
+----
+50
+
+query I nosort
+SELECT count(*)
+FROM od_a a JOIN od_b b ON b.v * 2 > 3 JOIN od_c c ON c.id = b.id LEFT JOIN od_b d ON (SELECT d.v = b.v AND a.v > 25)
+----
+100
+
+# Nine relations take the greedy search (§10.3).
+query I nosort
+SELECT count(*)
+FROM od_a a JOIN od_b b ON b.v * 2 > 3 JOIN od_c c ON c.id = b.id JOIN od_c d ON d.id = c.id JOIN od_c e ON e.id = d.id JOIN od_c f ON f.id = e.id JOIN od_c g ON g.id = f.id JOIN od_c h ON h.id = g.id JOIN od_c i ON (SELECT i.id = h.id AND a.v > 48)
+----
+4
+

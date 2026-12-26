@@ -1248,13 +1248,17 @@ Each authored `ON` expression remains one intact eager expression tree. Its depe
 union of:
 
 - the original right-side/source-owner relation of that join; and
-- every local base relation referenced by the expression.
+- every local base relation referenced by the expression, wherever the reference sits: in a nested
+  subquery's outer references, an array subscript or any other operand. This is the touched set
+  (cost.md §3) taken by relation. An uncorrelated subquery adds nothing.
 
 Within an island, evaluate that complete tree at the earliest physical join step whose joined subset
 contains the dependency set. If several trees become ready at one step, evaluate them by authored
-join ordinal. Never split an `AND` tree merely to schedule or estimate it earlier: splitting would
-change eager evaluation, errors, and `operator_eval` cost. A barrier step evaluates its own `ON` in
-the authored position. The selected physical order defines deterministic error visitation.
+join ordinal. A tree whose dependency set is the driver alone is complete before any join step, so the
+first step evaluates it, whichever relation that step appends. Every tree is therefore evaluated at
+exactly one step in every order. Never split an `AND` tree merely to schedule or estimate it earlier:
+splitting would change eager evaluation, errors, and `operator_eval` cost. A barrier step evaluates
+its own `ON` in the authored position. The selected physical order defines deterministic error visitation.
 
 An INL bound for the newly appended relation may use a sibling column from any relation already in
 the physical left prefix. A hash alternative may use equality keys from any newly-ready `ON` tree

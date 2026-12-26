@@ -390,6 +390,15 @@ All notable changes to jed are documented here. The format follows
   invalid page reference. The rekey failed before replacing the file, so the database was untouched
   and stayed usable under its old key; rekeys that succeeded wrote correct files. Go and Rust were
   not affected (`sim/regress/encryption-rekey-gist-key-block-pages.sim`).
+- **A join of three or more relations applies every `ON` condition** ([estimator.md §10.1](spec/design/estimator.md)).
+  Three planner faults could give wrong rows:
+  - An `ON` that reads only its own relation, such as `a JOIN b ON b.v * 2 > 3 JOIN c ON c.id = b.id`,
+    was dropped in every core when the search started from that relation.
+  - In Rust and Go, an `ON` that reads a relation only inside a correlated subquery
+    (`p JOIN q x ON (SELECT p.a > 3) JOIN q z ON true`) could run before that relation was joined.
+  - In Go, a column read only in an array subscript (`x.r[p.a]`) was invisible to the planner. Such an
+    `ON` could run too early, a subquery correlated only through a subscript panicked, and a subquery
+    inside a subscript was run again for every row.
 - **An environment with host types no longer changes a built-in statement's plan or cost.** When
   a host type was registered, an aggregate under a cast to a built-in type (`sum(x)::text`) or
   under an operator symbol a host overloads (`sum(x) + 1` with `inet` loaded) was collected twice,

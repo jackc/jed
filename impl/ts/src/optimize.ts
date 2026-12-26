@@ -820,9 +820,12 @@ function joinAccessCaches(plan: SelectPlan, rels: ScopeRel[]): JoinAccessCache[]
   return caches;
 }
 
-// An intact ON becomes ready when we append its sole missing dependency.
+// An intact ON becomes ready when we append its sole missing dependency. One that reads only the
+// driver has none missing at any step, so it is ready at the first one whichever relation that
+// appends (estimator.md §10.1).
 function readyJoinOns(deps: number[][], present: boolean[]): number[][] {
   const ready = present.map((): number[] => []);
+  const firstStep = present.filter(Boolean).length === 1;
   deps.forEach((ordinals, index) => {
     let missing = -1;
     for (const ordinal of ordinals) {
@@ -831,6 +834,9 @@ function readyJoinOns(deps: number[][], present: boolean[]): number[][] {
       missing = ordinal;
     }
     if (missing >= 0) ready[missing]!.push(index);
+    else if (firstStep && ordinals.length > 0) {
+      for (const [inner, ons] of ready.entries()) if (!present[inner]) ons.push(index);
+    }
   });
   return ready;
 }

@@ -1421,18 +1421,13 @@ fn insert_nway_frontier(frontier: &mut Vec<JoinSearchState>, candidate: &JoinSea
     frontier.sort_by(compare_nway_state);
 }
 
+/// Mark every relation whose columns `expr` reads, including those a nested subquery reads through
+/// an outer reference: the touched set ([`collect_touched`]) by relation.
 fn expression_relation_dependencies(plan: &SelectPlan, expr: &RExpr, present: &mut [bool]) {
-    if let RExpr::Column(index) = expr
-        && let Some((ordinal, _)) = plan
-            .rels
-            .iter()
-            .enumerate()
-            .find(|(_, rel)| *index >= rel.offset && *index < rel.offset + rel.col_count)
-    {
-        present[ordinal] = true;
-    }
-    for child in estimator_expression_children(expr) {
-        expression_relation_dependencies(plan, child, present);
+    let mut touched = vec![false; plan.rels.last().map_or(0, |r| r.offset + r.col_count)];
+    collect_touched(expr, 0, &mut touched);
+    for (rel, present) in plan.rels.iter().zip(present) {
+        *present |= touched[rel.offset..rel.offset + rel.col_count].contains(&true);
     }
 }
 
@@ -1450,13 +1445,24 @@ fn join_on_dependencies(plan: &SelectPlan, join_index: usize) -> Vec<usize> {
         .collect()
 }
 
-/// An intact ON becomes ready when we append its sole missing dependency.
+/// An intact ON becomes ready when we append its sole missing dependency. One that reads only the
+/// driver has none missing at any step, so it is ready at the first one whichever relation that
+/// appends (estimator.md §10.1).
 fn ready_join_ons(dependencies: &[Vec<usize>], present: &[bool]) -> Vec<Vec<usize>> {
     let mut ready = vec![Vec::new(); present.len()];
+    let first_step = present.iter().filter(|&&joined| joined).count() == 1;
     for (index, deps) in dependencies.iter().enumerate() {
         let mut missing = deps.iter().copied().filter(|&i| !present[i]);
-        if let (Some(inner), None) = (missing.next(), missing.next()) {
-            ready[inner].push(index);
+        match (missing.next(), missing.next()) {
+            (Some(inner), None) => ready[inner].push(index),
+            (None, _) if first_step && !deps.is_empty() => {
+                for (inner, ons) in ready.iter_mut().enumerate() {
+                    if !present[inner] {
+                        ons.push(index);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     ready

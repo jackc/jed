@@ -1772,19 +1772,8 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 		}
 		return satEstimateAdd(total, estimatorOperatorNodes(spine))
 	}
-	total = satEstimateAdd(total, estimatorOperatorNodes(expr.operand))
-	total = satEstimateAdd(total, estimatorOperatorNodes(expr.lhs))
-	total = satEstimateAdd(total, estimatorOperatorNodes(expr.rhs))
-	for _, arm := range expr.caseArms {
-		total = satEstimateAdd(total, estimatorOperatorNodes(arm.cond))
-		total = satEstimateAdd(total, estimatorOperatorNodes(arm.result))
-	}
-	total = satEstimateAdd(total, estimatorOperatorNodes(expr.caseEls))
-	for _, arg := range expr.sargs {
-		total = satEstimateAdd(total, estimatorOperatorNodes(arg))
-	}
-	for _, bound := range subscriptBounds(expr) {
-		total = satEstimateAdd(total, estimatorOperatorNodes(bound))
+	for c := range expr.children {
+		total = satEstimateAdd(total, estimatorOperatorNodes(c))
 	}
 	return total
 }
@@ -2208,19 +2197,8 @@ func (db *engine) addExpressionSubqueries(dst *planEstimate, expr *rExpr, invoca
 		}
 		return
 	}
-	db.addExpressionSubqueries(dst, expr.operand, invocations, ctx)
-	db.addExpressionSubqueries(dst, expr.lhs, invocations, ctx)
-	db.addExpressionSubqueries(dst, expr.rhs, invocations, ctx)
-	for _, arm := range expr.caseArms {
-		db.addExpressionSubqueries(dst, arm.cond, invocations, ctx)
-		db.addExpressionSubqueries(dst, arm.result, invocations, ctx)
-	}
-	db.addExpressionSubqueries(dst, expr.caseEls, invocations, ctx)
-	for _, arg := range expr.sargs {
-		db.addExpressionSubqueries(dst, arg, invocations, ctx)
-	}
-	for _, bound := range subscriptBounds(expr) {
-		db.addExpressionSubqueries(dst, bound, invocations, ctx)
+	for c := range expr.children {
+		db.addExpressionSubqueries(dst, c, invocations, ctx)
 	}
 }
 

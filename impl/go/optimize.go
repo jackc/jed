@@ -712,31 +712,16 @@ func insertJoinFrontier(frontier *[]joinSearchState, candidate joinSearchState) 
 	*frontier = out
 }
 
+// expressionRelationDependencies marks every relation whose columns expr reads, including those a
+// nested subquery reads through an outer reference: the touched set (collectTouched) by relation.
 func expressionRelationDependencies(plan *selectPlan, expr *rExpr, deps []bool) {
-	if expr == nil {
-		return
-	}
-	if expr.kind == reColumn {
-		for ordinal, rel := range plan.rels {
-			if expr.index >= rel.offset && expr.index < rel.offset+rel.colCount {
-				deps[ordinal] = true
-				break
-			}
+	last := plan.rels[len(plan.rels)-1]
+	touched := make([]bool, last.offset+last.colCount)
+	collectTouched(expr, 0, touched)
+	for ordinal, rel := range plan.rels {
+		if slices.Contains(touched[rel.offset:rel.offset+rel.colCount], true) {
+			deps[ordinal] = true
 		}
-	}
-	expressionRelationDependencies(plan, expr.operand, deps)
-	expressionRelationDependencies(plan, expr.lhs, deps)
-	expressionRelationDependencies(plan, expr.rhs, deps)
-	for _, arm := range expr.caseArms {
-		expressionRelationDependencies(plan, arm.cond, deps)
-		expressionRelationDependencies(plan, arm.result, deps)
-	}
-	expressionRelationDependencies(plan, expr.caseEls, deps)
-	for _, arg := range expr.sargs {
-		expressionRelationDependencies(plan, arg, deps)
-	}
-	for _, bound := range subscriptBounds(expr) {
-		expressionRelationDependencies(plan, bound, deps)
 	}
 }
 
@@ -760,8 +745,17 @@ func joinDependencies(plan *selectPlan) [][]int {
 	return deps
 }
 
+// readyJoinOns lists, for each absent relation, the ONs that appending it makes ready. An ON that
+// reads only the driver has no missing dependency at any step, so it is ready at the first one
+// whichever relation that appends (estimator.md §10.1).
 func readyJoinOns(deps [][]int, present []bool) [][]int {
 	ready := make([][]int, len(present))
+	joined := 0
+	for _, yes := range present {
+		if yes {
+			joined++
+		}
+	}
 nextOn:
 	for i, ordinals := range deps {
 		missing := -1
@@ -775,6 +769,12 @@ nextOn:
 		}
 		if missing >= 0 {
 			ready[missing] = append(ready[missing], i)
+		} else if joined == 1 && len(ordinals) > 0 {
+			for inner, yes := range present {
+				if !yes {
+					ready[inner] = append(ready[inner], i)
+				}
+			}
 		}
 	}
 	return ready

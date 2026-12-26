@@ -1,0 +1,244 @@
+# The step that evaluates each ON, its estimate and its cost (estimator.md §10.1). Plans and costs
+# are Jed-specific. Rows for the same shapes are in on_dependencies.test.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.aggregates, query.join_inner, query.table_alias, query.qualified_column, query.set_returning, query.subquery_scalar, query.subquery_correlated, query.index_nested_loop, query.explain, query.explain_analyze, expr.arithmetic, expr.array_subscript, types.i32, types.array, resource.cost_metering
+
+statement ok
+CREATE TABLE od_p (id i32 PRIMARY KEY, a i32, r i32[])
+
+statement ok
+CREATE TABLE od_q (e i32, r i32[])
+
+statement ok
+INSERT INTO od_p VALUES (1, 1, '{1,7}'), (2, 2, '{2,8}'), (3, 4, '{3,9}')
+
+statement ok
+INSERT INTO od_q VALUES (2, '{2,5}'), (4, '{4,6}')
+
+statement ok
+CREATE TABLE od_a (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO od_a SELECT g, g FROM generate_series(1, 50) g
+
+statement ok
+CREATE TABLE od_b (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO od_b SELECT g, g FROM generate_series(1, 3) g
+
+statement ok
+CREATE TABLE od_c (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO od_c SELECT g, g FROM generate_series(1, 50) g
+
+# od_p is joined before the condition that reads it through the subquery.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM od_p p JOIN od_q x ON (SELECT p.a > 3) JOIN od_q z ON true
+----
+0
+Analyze
+cost=53 rows=1
+1
+53
+53
+1
+Aggregate
+groups=0 aggs=1
+1
+53
+53
+2
+Nested Loop
+inner; on:conjuncts=1
+4
+48
+48
+3
+Nested Loop
+inner; on:conjuncts=1
+2
+37
+37
+4
+Scan od_p
+Full scan; touched=1
+3
+4
+4
+4
+Scan od_q
+Full scan
+2
+3
+3
+3
+Scan od_q
+Full scan
+2
+3
+3
+
+# Both the element read and its subscript are dependencies.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM od_p p JOIN od_q x ON x.r[p.a] = 5 JOIN od_q z ON true
+----
+0
+Analyze
+cost=41 rows=1
+1
+41
+41
+1
+Aggregate
+groups=0 aggs=1
+1
+41
+41
+2
+Nested Loop
+inner; on:conjuncts=1
+2
+38
+38
+3
+Nested Loop
+inner; on:conjuncts=1
+1
+31
+31
+4
+Scan od_p
+Full scan; touched=1
+3
+4
+4
+4
+Scan od_q
+Full scan; touched=1
+2
+3
+3
+3
+Scan od_q
+Full scan
+2
+3
+3
+
+# The estimate counts the operator and the subquery inside the subscript.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM od_p p JOIN od_q x ON x.r[(SELECT p.a) + 1] = 5 JOIN od_q z ON true
+----
+0
+Analyze
+cost=59 rows=1
+1
+59
+59
+1
+Aggregate
+groups=0 aggs=1
+1
+59
+59
+2
+Nested Loop
+inner; on:conjuncts=1
+2
+56
+56
+3
+Nested Loop
+inner; on:conjuncts=1
+1
+49
+49
+4
+Scan od_p
+Full scan; touched=1
+3
+4
+4
+4
+Scan od_q
+Full scan; touched=1
+2
+3
+3
+3
+Scan od_q
+Full scan
+2
+3
+3
+
+# The ON reads only the driver, od_b, so the first join step evaluates it.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM od_a a JOIN od_b b ON b.v * 2 > 3 JOIN od_c c ON c.id = b.id
+----
+0
+Analyze
+cost=370 rows=1
+1
+521
+370
+1
+Aggregate
+groups=0 aggs=1
+1
+521
+370
+2
+Nested Loop
+cross
+150
+370
+269
+3
+Nested Loop
+inner; on:predicates=2,conjuncts=2
+3
+19
+18
+4
+Scan od_b
+Full scan; touched=2
+3
+4
+4
+4
+Scan od_c
+Index-nested-loop PK bound: id = join; touched=1
+3
+6
+6
+3
+Scan od_a
+Full scan
+50
+51
+51
+
+# An uncorrelated subquery in a subscript runs once.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(p.r[(SELECT 2)]) FROM od_p p
+----
+0
+Analyze
+cost=12 rows=1
+1
+15
+12
+1
+Aggregate
+groups=0 aggs=1
+1
+15
+12
+2
+Scan od_p
+Full scan; touched=1
+3
+4
+4

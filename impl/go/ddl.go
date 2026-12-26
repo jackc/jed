@@ -15,46 +15,6 @@ import (
 // executeDropTable), CREATE/DROP INDEX, CREATE/DROP TYPE, and CREATE/DROP/ALTER SEQUENCE, plus the
 // sequence-definition builders (buildSequenceDef/applySeqAlter/chooseSerialSeqName).
 
-// rexprChildren returns the direct resolved-expression children of node in a deterministic
-// evaluation-tree order — the Go counterpart of Rust's estimator_expression_children: every
-// subexpression the evaluator would recurse into. Used to walk an index key/predicate expression for
-// host-function dependencies (spec/design/extensibility.md §8.1). A leaf returns none.
-func rexprChildren(node *rExpr) []*rExpr {
-	var out []*rExpr
-	add := func(c *rExpr) {
-		if c != nil {
-			out = append(out, c)
-		}
-	}
-	add(node.operand)
-	add(node.lhs)
-	add(node.rhs)
-	for _, arm := range node.caseArms {
-		add(arm.cond)
-		add(arm.result)
-	}
-	add(node.caseEls)
-	for _, a := range node.sargs {
-		add(a)
-	}
-	return append(out, subscriptBounds(node)...)
-}
-
-// subscriptBounds returns the bound expressions of a reSubscript's specs, in order (an index, or a
-// slice's present lower and upper bounds); none for any other node. The walkers that list a node's
-// children themselves read these too.
-func subscriptBounds(node *rExpr) []*rExpr {
-	var out []*rExpr
-	for _, s := range node.subs {
-		for _, b := range []*rExpr{s.index, s.lower, s.upper} {
-			if b != nil {
-				out = append(out, b)
-			}
-		}
-	}
-	return out
-}
-
 // walkIndexExprHostFuncs invokes visit on every call of a host function reachable in a resolved
 // index key/predicate expression, in evaluation-tree order — the shared traversal
 // collectIndexHostDeps + verifyIndexHostDeps both drive (spec/design/extensibility.md §8.1, step 4).

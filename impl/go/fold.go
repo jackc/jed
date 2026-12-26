@@ -33,27 +33,8 @@ func foldNode(db *engine, e *rExpr) {
 		}
 		return
 	}
-	if e.operand != nil {
-		foldNode(db, e.operand)
-	}
-	if e.lhs != nil {
-		foldNode(db, e.lhs)
-	}
-	if e.rhs != nil {
-		foldNode(db, e.rhs)
-	}
-	for _, a := range e.sargs {
-		foldNode(db, a)
-	}
-	for _, arm := range e.caseArms {
-		foldNode(db, arm.cond)
-		foldNode(db, arm.result)
-	}
-	if e.caseEls != nil {
-		foldNode(db, e.caseEls)
-	}
-	for _, b := range subscriptBounds(e) {
-		foldNode(db, b)
+	for c := range e.children {
+		foldNode(db, c)
 	}
 	if e.kind == reInList {
 		foldInList(db, e)

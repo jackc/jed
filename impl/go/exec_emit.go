@@ -2206,8 +2206,7 @@ func (db *engine) foldUncorrelatedInRExpr(e *rExpr, bound []Value, ctes cteCtx, 
 		// Marked by an earlier pass over the same plan; it keeps its slot.
 		return nil
 	}
-	// Recurse into the children of every other node (a subquery may nest anywhere). The fields
-	// are only set for the relevant node kinds, so this is exhaustive without a per-kind switch.
+	// Recurse into the children of every other node (a subquery may nest anywhere).
 	if (e.kind == reAnd || e.kind == reOr) && e.lhs.kind == e.kind {
 		// A left-deep AND / OR chain (an IN list's desugar, grammar.md §20) is folded along its
 		// left spine iteratively, not by recursing into each lhs, so the stack does not grow with
@@ -2229,41 +2228,8 @@ func (db *engine) foldUncorrelatedInRExpr(e *rExpr, bound []Value, ctes cteCtx, 
 		}
 		return nil
 	}
-	if e.operand != nil {
-		if err := db.foldUncorrelatedInRExpr(e.operand, bound, ctes, cost); err != nil {
-			return err
-		}
-	}
-	if e.lhs != nil {
-		if err := db.foldUncorrelatedInRExpr(e.lhs, bound, ctes, cost); err != nil {
-			return err
-		}
-	}
-	if e.rhs != nil {
-		if err := db.foldUncorrelatedInRExpr(e.rhs, bound, ctes, cost); err != nil {
-			return err
-		}
-	}
-	for _, arm := range e.caseArms {
-		if err := db.foldUncorrelatedInRExpr(arm.cond, bound, ctes, cost); err != nil {
-			return err
-		}
-		if err := db.foldUncorrelatedInRExpr(arm.result, bound, ctes, cost); err != nil {
-			return err
-		}
-	}
-	if e.caseEls != nil {
-		if err := db.foldUncorrelatedInRExpr(e.caseEls, bound, ctes, cost); err != nil {
-			return err
-		}
-	}
-	for _, a := range e.sargs {
-		if err := db.foldUncorrelatedInRExpr(a, bound, ctes, cost); err != nil {
-			return err
-		}
-	}
-	for _, b := range subscriptBounds(e) {
-		if err := db.foldUncorrelatedInRExpr(b, bound, ctes, cost); err != nil {
+	for c := range e.children {
+		if err := db.foldUncorrelatedInRExpr(c, bound, ctes, cost); err != nil {
 			return err
 		}
 	}
@@ -2438,30 +2404,8 @@ func rexprReferencesOuter(e *rExpr, depth int) bool {
 		// An uncorrelated subquery references nothing outside itself; only its IN lhs can.
 		return e.lhs != nil && rexprReferencesOuter(e.lhs, depth)
 	}
-	if e.operand != nil && rexprReferencesOuter(e.operand, depth) {
-		return true
-	}
-	if e.lhs != nil && rexprReferencesOuter(e.lhs, depth) {
-		return true
-	}
-	if e.rhs != nil && rexprReferencesOuter(e.rhs, depth) {
-		return true
-	}
-	for _, arm := range e.caseArms {
-		if rexprReferencesOuter(arm.cond, depth) || rexprReferencesOuter(arm.result, depth) {
-			return true
-		}
-	}
-	if e.caseEls != nil && rexprReferencesOuter(e.caseEls, depth) {
-		return true
-	}
-	for _, a := range e.sargs {
-		if rexprReferencesOuter(a, depth) {
-			return true
-		}
-	}
-	for _, b := range subscriptBounds(e) {
-		if rexprReferencesOuter(b, depth) {
+	for c := range e.children {
+		if rexprReferencesOuter(c, depth) {
 			return true
 		}
 	}
@@ -2506,19 +2450,8 @@ func collectTouched(e *rExpr, depth int, touched []bool) {
 		collectTouched(e.lhs, depth, touched)
 		return
 	}
-	collectTouched(e.operand, depth, touched)
-	collectTouched(e.lhs, depth, touched)
-	collectTouched(e.rhs, depth, touched)
-	for _, arm := range e.caseArms {
-		collectTouched(arm.cond, depth, touched)
-		collectTouched(arm.result, depth, touched)
-	}
-	collectTouched(e.caseEls, depth, touched)
-	for _, a := range e.sargs {
-		collectTouched(a, depth, touched)
-	}
-	for _, b := range subscriptBounds(e) {
-		collectTouched(b, depth, touched)
+	for c := range e.children {
+		collectTouched(c, depth, touched)
 	}
 }
 
@@ -2888,19 +2821,8 @@ func rebasePlaceholderCols(e *rExpr, from, target int) {
 		rebasePlaceholderCols(e.lhs, from, target)
 		return
 	}
-	rebasePlaceholderCols(e.operand, from, target)
-	rebasePlaceholderCols(e.lhs, from, target)
-	rebasePlaceholderCols(e.rhs, from, target)
-	for _, arm := range e.caseArms {
-		rebasePlaceholderCols(arm.cond, from, target)
-		rebasePlaceholderCols(arm.result, from, target)
-	}
-	rebasePlaceholderCols(e.caseEls, from, target)
-	for _, a := range e.sargs {
-		rebasePlaceholderCols(a, from, target)
-	}
-	for _, b := range subscriptBounds(e) {
-		rebasePlaceholderCols(b, from, target)
+	for c := range e.children {
+		rebasePlaceholderCols(c, from, target)
 	}
 }
 
