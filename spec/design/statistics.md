@@ -527,6 +527,10 @@ the size/type gates; terms must be distinct, nonempty, at most 128 bytes, and in
 row-count / ascending byte order, with each row count in `1..=analyzed_rows - null_count`; the
 `term_eligible` bit must equal the column's eligibility. Any violation is `XX001`.
 
+Check the length of the encoded value before decoding and require byte equality
+with its canonical re-encoding. The original length then proves the body size,
+so the loader need only encode once. The comparison key has its own size check.
+
 Files without statistics still move to v29 by the exact-version clean break (version bytes/meta
 CRC). No new page type, meta root, value codec, table B+tree, or planning-time leaf read is added.
 

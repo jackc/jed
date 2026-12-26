@@ -1,0 +1,165 @@
+# Independent conditions on one exact measure share a compact subtotal.
+# requires: ddl.generated_column_virtual, dml.insert_column_list, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.set_returning, query.qualified_column, query.join_inner, query.join_left, query.where_eq, query.aggregates, query.group_by, query.order_by, query.order_by_keys, expr.case, expr.arithmetic, cast.explicit, types.i32, types.i64, types.decimal, types.text, null.three_valued, maintenance.analyze, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE area (id integer PRIMARY KEY, district text)
+
+statement ok
+CREATE TABLE charges (id integer PRIMARY KEY, area_id integer, channel bigint, cents bigint)
+
+statement ok
+INSERT INTO area VALUES (1,'north'),(2,'north'),(3,'west'),(4,NULL),(5,'empty'),(6,'wide'),(7,'wide')
+
+statement ok
+INSERT INTO charges SELECT g,g%4+1,g%3,CASE WHEN g%7=0 THEN NULL ELSE g-500 END FROM generate_series(1,1000) g
+
+# First wide subtotal exceeds bigint, then it cancels across dimension keys.
+# The second would also overflow, but its join key has no match.
+statement ok
+INSERT INTO charges VALUES (1001,6,1,9223372036854775807),(1002,6,1,9223372036854775807),(1003,7,1,-9223372036854775808),(1004,8,2,9223372036854775807),(1005,8,2,9223372036854775807),(1006,5,1,NULL),(1007,NULL,1,333),(1008,4,NULL,44)
+
+statement ok
+ANALYZE area
+
+statement ok
+ANALYZE charges
+
+# ELSE zero contributes even for UNKNOWN. Empty's first result is NULL.
+# max_cost: 100000
+# cost: 2679
+query TII nosort
+SELECT d.district,CAST(SUM(CASE WHEN channel=1 THEN cents ELSE 0 END) AS bigint) AS a,CAST(SUM(CASE WHEN channel=2 THEN cents ELSE 0 END) AS bigint) AS b FROM charges f JOIN area d ON d.id=f.area_id GROUP BY d.district ORDER BY d.district NULLS LAST
+----
+empty
+NULL
+0
+north
+72
+-432
+west
+-218
+288
+wide
+9223372036854775806
+0
+NULL
+289
+285
+
+# NoREC control. The computed key and amount keep the original join.
+# max_cost: 100000
+query TII nosort
+SELECT d.district,CAST(SUM(CASE WHEN channel=1 THEN cents+0 ELSE 0 END) AS bigint) AS a,CAST(SUM(CASE WHEN channel=2 THEN cents+0 ELSE 0 END) AS bigint) AS b FROM charges f JOIN area d ON d.id=f.area_id+0 GROUP BY d.district ORDER BY d.district NULLS LAST
+----
+empty
+NULL
+0
+north
+72
+-432
+west
+-218
+288
+wide
+9223372036854775806
+0
+NULL
+289
+285
+
+# A reverse join, a repeated amount, and both forms of NULL ELSE.
+# max_cost: 100000
+# max_query_memory_bytes: 262144
+query TDDD nosort
+SELECT d.district,SUM(f.cents) AS total,SUM(CASE WHEN f.channel=1 THEN f.cents END) AS a,SUM(CASE WHEN f.channel=2 THEN f.cents ELSE NULL END) AS b FROM area d JOIN charges f ON f.area_id=d.id GROUP BY d.district ORDER BY d.district NULLS LAST
+----
+empty
+NULL
+NULL
+NULL
+north
+215
+72
+-432
+west
+-144
+-218
+288
+wide
+9223372036854775806
+9223372036854775806
+NULL
+NULL
+402
+289
+285
+
+# A nonzero ELSE must account for each row. Do not reduce it to one per category.
+# max_cost: 100000
+query TD nosort
+SELECT d.district,SUM(CASE WHEN channel=1 THEN cents ELSE 1 END) AS a FROM charges f JOIN area d ON d.id=f.area_id GROUP BY d.district ORDER BY d.district NULLS LAST
+----
+empty
+NULL
+north
+404
+west
+-51
+wide
+9223372036854775806
+NULL
+457
+
+# A left join must retain the two unmatched keys and the NULL key.
+# max_cost: 100000
+query TD nosort
+SELECT d.district,SUM(CASE WHEN channel=1 THEN cents ELSE 0 END) AS a FROM charges f LEFT JOIN area d ON d.id=f.area_id GROUP BY d.district ORDER BY d.district NULLS LAST
+----
+empty
+NULL
+north
+72
+west
+-218
+wide
+9223372036854775806
+NULL
+622
+
+# The outer cast must still reject an overflowing final sum.
+# max_cost: 100000
+statement error 22003
+SELECT d.id,CAST(SUM(CASE WHEN channel=1 THEN cents ELSE 0 END) AS bigint) AS a FROM charges f JOIN area d ON d.id=f.area_id GROUP BY d.id
+
+# Bare subtotal, pushed fact filter and ORDER BY a result alias.
+# max_cost: 100000
+query TD nosort
+SELECT d.district,SUM(f.cents) AS amount FROM charges f JOIN area d ON d.id=f.area_id WHERE f.channel=1 GROUP BY d.district ORDER BY amount NULLS LAST
+----
+west
+-218
+north
+72
+NULL
+289
+wide
+9223372036854775806
+empty
+NULL
+
+# A virtual amount can raise in a CASE arm that should never be evaluated.
+statement ok
+CREATE TABLE virtual_facts (id integer PRIMARY KEY, area_id integer, channel integer, denom bigint, cents bigint GENERATED ALWAYS AS (100::bigint / denom) VIRTUAL)
+
+statement ok
+INSERT INTO virtual_facts (id, area_id, channel, denom) SELECT g,1,g%2,g%2 FROM generate_series(1,1000) g
+
+statement ok
+ANALYZE virtual_facts
+
+# max_cost: 100000
+query TD nosort
+SELECT d.district,SUM(CASE WHEN f.channel=1 THEN f.cents ELSE 0 END) AS amount FROM virtual_facts f JOIN area d ON d.id=f.area_id GROUP BY d.district
+----
+north
+50000

@@ -419,9 +419,13 @@ memory limits enabled.
   overflow, HAVING and projection. A residual, dropped endpoint or
   unsupported aggregate retains the ordinary execution path.
   When the storage key has fixed width it is the final bytes of the entry.
-  A gather can reuse the last table leaf for another exact key hit in
-  the same snapshot. A miss takes the ordinary tree descent. This needs
-  no input row buffer and keeps the logical point fetch for every entry.
+  A gather can reuse table leaves for exact key hits in the same snapshot.
+  An integer fold may keep a small, bounded set of recent leaf hints for
+  interleaved keys. Limit retained backing by the pool budget, check the
+  whole key on every hit and take the ordinary tree descent on a miss.
+  Stop updating hints after a run of misses on scattered storage keys.
+  Keep the logical point fetch for every entry. Fold in entry order and
+  debit each bounded batch without materializing a table row buffer.
 - A read whose touched columns are all available from plain integer index
   slots and the integer PK suffix may reconstruct them directly from the
   entry in index order. Undo DESC on each present body, preserve NULL slots,
@@ -1057,8 +1061,11 @@ equality (including a parameter or correlated source). Decline attachments,
 aggregate FILTER, DISTINCT and ordered arguments. Choose the first eligible
 index by bytewise name. Restrict the last slot to present values and read
 only its winning end, reversing physical direction for a descending key.
-The normal aggregate consumes zero or one fetched row, so empty, NULL-only
-and NULL probe results still use SQL's empty aggregate semantics. EXPLAIN
+The winner's slots already contain both the operand and any equality
+column. Decode them directly with the covered integer decoder, ignoring
+the storage-key suffix. Keep the logical point fetch charge of a covered
+read. The normal aggregate consumes zero or one reconstructed row, so
+empty, NULL-only and NULL probe results still use SQL's empty aggregate semantics. EXPLAIN
 labels this access `Index endpoint: using NAME`.
 
 ### 11.1 The backward walk

@@ -249,11 +249,13 @@ sits so the options stay open (CLAUDE.md §9).
   them. v28 appends the table's exact nonnegative `i64` count to its catalog entry and installs it
   with that skeleton; `(root_data_page == 0) == (row_count == 0)` is checked without a leaf walk.
   Working-snapshot insert/remove maintains the count with the root, so rollback restores both.
-  Open remains **O(interior
-  spine)** — catalog + interior pages + ~one leaf per bottom-level interior (the classify peek) + the
-  meta/free-list pages — not O(file). The lone exception is a **no-PK** table, whose synthetic-rowid
-  reconstruction still faults its leaves to find `max key + 1` (most tables have a PK; bounded by the
-  pool).
+  Tree loading remains **O(interior spine)**. For a nonempty table without a primary
+  key, follow the last child at each level of the loaded skeleton and read the
+  rightmost leaf's last key to recover the next synthetic rowid. Check that
+  the key is present, is eight bytes and has a representable successor.
+  Do not infer the next key from the row count, since deletes can leave gaps.
+  Other leaves undergo the usual on-demand checks. This does not change
+  manifest validation, the classify peeks or the full integrity walk.
 - **Live page count** — ✅ **landed (v34).** Meta offset 56 records the exact number of pages
   reachable from the catalog root, so the file-backed `max_storage_bytes` limit
   ([memory.md](memory.md) §8.7) never walks the file at open. Each commit derives the new count from

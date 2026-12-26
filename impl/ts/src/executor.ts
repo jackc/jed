@@ -295,7 +295,9 @@ import {
   type WherePushdown,
   accessPredicate,
   joinOn,
+  placePairFilter,
   postJoinFilter,
+  pruneDependentGroupKeys,
   pushedFilter,
   pushdownSafe,
   refreshPushdownResiduals,
@@ -7564,6 +7566,9 @@ export class Engine {
     for (const onIndex of step.onIndices) {
       this.addExpressionSubqueries(root, joinOn(sp, onIndex), invocations, ctx);
     }
+    // Search uses the root estimate only. Materialize child nodes for
+    // reporting when estimating the selected physical plan.
+    if (outer.nodes.length === 0) return { root, nodes: [] };
     return parentEstimatedPlan(root, outer, inner);
   }
 
@@ -8630,7 +8635,7 @@ export class Engine {
 
   // Materialized relations are consumed once. A dynamic inner instead
   // contributes one observation per lookup, including empty results.
-  private observeScan(rel: PlanRel, rows: number, input = rows): void {
+  private observeScan(rel: PlanRel, rows: number, input = rows, loops = 1): void {
     if (!this.explainActualProfile) return;
     const scans = this.explainActualFrames.at(-1)?.scans;
     if (!scans) return;
@@ -8638,7 +8643,7 @@ export class Engine {
     scans.set(rel, {
       rows: (prev?.rows ?? 0) + rows,
       input: (prev?.input ?? 0) + input,
-      loops: (prev?.loops ?? 0) + 1,
+      loops: (prev?.loops ?? 0) + loops,
     });
   }
 
@@ -18173,6 +18178,25 @@ export class Engine {
     mask: boolean[],
     left: Row,
   ): Steps<{ rows: Row[]; pages: number; slabs: number; fetches: number }> {
+    const endpoint = ib.endpoint;
+    if (endpoint) {
+      const built = buildIndexBound(ib, params, outer, left);
+      if (!built) return { rows: [], pages: 0, slabs: 0, fetches: 0 };
+      const index = snap.indexStore(ib.nameKey);
+      const rows: Row[] = [];
+      function* visit(key: Uint8Array): Steps<boolean> {
+        if (key.length <= endpoint!.width)
+          throw engineError("data_corrupted", "invalid endpoint index entry");
+        const row = new Array<Value>(mask.length).fill(nullValue());
+        decodeCoveredRow(key.subarray(0, endpoint!.width), endpoint!.parts, mask, row);
+        rows.push(row);
+        return false;
+      }
+      if (endpoint.reverse) yield* index.scanRangeRevSteps(built.bound, visit);
+      else yield* index.scanRangeSteps(built.bound, visit);
+      const pages = index.height() + rows.length * snap.store(tableName).height();
+      return { rows, pages, slabs: 0, fetches: rows.length };
+    }
     const r = yield* this.indexBoundEntriesSteps(snap, tableName, ib, params, outer, mask, left);
     return {
       rows: r.entries.map((e) => e.row),
@@ -18213,7 +18237,6 @@ export class Engine {
       built.bound,
       built.prefixLen,
       mask,
-      ib.endpoint,
     );
   }
 
@@ -29216,11 +29239,8 @@ export class Engine {
     const { srfPlans, derivedPlans, lateralFlags, shaping } = from;
     const { scope, joinPreds } = this.planSelectJoins(sel, ctes, ptypes, from);
 
-    const { groupKeys, groupKeyExprs, groupExprs, resolvedSets } = this.planSelectGroupBy(
-      sel,
-      scope,
-      ptypes,
-    );
+    const { groupKeys, groupKeyExprs, groupExprs, resolvedSets, explicitKeys } =
+      this.planSelectGroupBy(sel, scope, ptypes);
 
     // An aggregate query has a GROUP BY or an aggregate in the select list. Its projection
     // resolves in collect mode — aggregates collect into synthetic slots and a non-grouped
@@ -29551,6 +29571,7 @@ export class Engine {
       },
     };
     finishSelectSlots(plan, sel, scope);
+    pruneDependentGroupKeys(plan, explicitKeys);
     plan.relMasks = computeRelMasks(plan);
     // ——— Stage 2: logical rewrite rules (spec/design/planner.md §3) ———
     // The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
@@ -29579,6 +29600,7 @@ export class Engine {
       plan.planRequest = sel.planRequest;
     }
     optimizeSelect(plan, scope.rels, this.readSnap(), this);
+    placePairFilter(plan);
     // The selected interval set proves the same key for every literal.
     const access = plan.phys.relBounds[0];
     if (
@@ -29867,6 +29889,7 @@ export class Engine {
     groupKeyExprs: (GroupKeyExpr | null)[];
     groupExprs: RExpr[];
     resolvedSets: number[][];
+    explicitKeys: number;
   } {
     // Expand GROUP BY (including ROLLUP / CUBE / GROUPING SETS) into a list of grouping sets, resolve
     // each set's columns to flat row indices, and build the master grouping-column list (groupKeys) —
@@ -29945,6 +29968,7 @@ export class Engine {
       }),
     );
 
+    const explicitKeys = groupKeys.length;
     // Functional-dependency grouping (aggregates.md §16, PG): when there is a SINGLE grouping set
     // that contains every primary-key column of a base table T, T's PK functionally determines every
     // column of T, so any T column (and expressions over them) may appear ungrouped. Make them
@@ -29970,7 +29994,7 @@ export class Engine {
         resolvedSets[0]!.push(idx);
       }
     }
-    return { groupKeys, groupKeyExprs, groupExprs, resolvedSets };
+    return { groupKeys, groupKeyExprs, groupExprs, resolvedSets, explicitKeys };
   }
 
   // planSelectJoins resolves a SELECT's join conditions — USING / NATURAL merges and ON predicates —
@@ -32949,6 +32973,101 @@ export class Engine {
     }
     this.recordExplainActual(selectActualRelNode(rel), producer, emitted);
     if (filter !== null) this.recordExplainActualParent("Filter", producer + consumerFilter, kept);
+  }
+
+  private unnestAggregateColumn(p: SelectPlan): number | null {
+    if (!p.isAgg || p.rels.length !== 2 || p.joins.length !== 1 ||
+        p.joins[0]!.kind !== "cross" || joinOn(p, 0) !== null ||
+        p.filter !== null || p.hasWindow || p.distinct || p.distinctOn !== 0 ||
+        p.groupSets.length !== 1 || p.groupKeys.length || p.groupingSpecs.length ||
+        !p.aggSpecs.length || physicalRelOrdinal(p, 0) !== 0) return null;
+    const r = p.rels[0]!, u = p.rels[1]!;
+    if (r.srf || r.derived || r.cte !== undefined || r.lateral ||
+        !u.lateral || u.srf?.kind !== "unnest" ||
+        p.rels.some((_, i) => pushedFilter(p, i).local !== null ||
+          p.phys.relBounds[i] != null || p.phys.relINLBounds[i] != null)) return null;
+    const arg = u.srf.args[0]!;
+    if (arg.kind !== "outerColumn" || arg.level !== 1) return null;
+    const type = this.estimatePlanRelScope(r)?.table.columns[arg.index]?.type;
+    if (type?.kind !== "array" || !typeIsInteger(type.elem)) return null;
+    for (const s of p.aggSpecs) {
+      if (s.distinct || s.filter !== null || s.order != null) return null;
+      if (s.plan === "countStar") continue;
+      if (!["count", "min", "max", "sumInt", "sumDecimal", "avg"].includes(s.plan) ||
+          s.operand?.kind !== "column" || s.operand.index !== u.offset) return null;
+    }
+    return arg.index;
+  }
+
+  // Borrow each array in bounded slices. The aggregate holds all the
+  // persistent state, so there is no array of joined rows to admit.
+  private *aggregateUnnestSteps(
+    p: SelectPlan, col: number, env: EvalEnv, meter: Meter,
+  ): Steps<Emitter> {
+    const r = p.rels[0]!;
+    const store = this.lkpStoreScoped(r.db, r.tableName);
+    const bound = unboundedBound();
+    const mask = p.relMasks[0]!;
+    const units = { pages: 0, decompress: 0 };
+    const start = meter.accrued;
+    let scan = COSTS.pageRead * BigInt(store.nodeCount());
+    meter.charge(scan);
+    const state = meter.stateCharge();
+    const accs = p.aggSpecs.map((spec) => newAccFromSpec(spec, this.session.timeZone));
+    const cost = COSTS.generatedRow + COSTS.nestedPair + BigInt(accs.length) * COSTS.aggregateAccumulate;
+    let visited = 0, produced = 0;
+    let row: Row;
+    try {
+      if (state.active()) state.reserve(meter, entryBytes([]));
+      yield* store.foldLeavesMaskedSteps(bound,
+        function* (node: PNode, first: number, last: number): Steps<void> {
+          visited += last - first + 1;
+          for (let i = first; i <= last; i++) {
+            if (shouldCooperate()) yield COOPERATE;
+            meter.guard();
+            meter.charge(COSTS.storageRowRead);
+            // Account for the stored tags before reading the external array.
+            store.laneScanUnits(node, i, mask, units);
+            if (units.pages || units.decompress) {
+              const work = COSTS.pageRead * BigInt(units.pages) +
+                COSTS.valueDecompress * BigInt(units.decompress);
+              scan += work;
+              meter.charge(work);
+              meter.guard();
+              units.pages = units.decompress = 0;
+            }
+            const v = colAtNow(node, i, col) ?? (yield* readLeafColumnSteps(node, i, col));
+            if (v.kind === "null") continue;
+            if (v.kind !== "array") throw new Error("expected array column");
+            const elements = v.elements;
+            produced += elements.length;
+            for (let pos = 0; pos < elements.length;) {
+              if (shouldCooperate()) yield COOPERATE;
+              meter.guard();
+              const end = Math.min(pos + 64, elements.length);
+              meter.charge(BigInt(end - pos) * cost);
+              for (; pos < end; pos++) {
+                for (const a of accs) foldAcc(a, elements[pos]!, meter);
+              }
+            }
+          }
+        },
+      );
+      if (this.explainActualProfile) {
+        scan += BigInt(visited) * COSTS.storageRowRead;
+        const generated = BigInt(produced) * COSTS.generatedRow;
+        this.observeScan(r, visited);
+        this.observeScan(p.rels[1]!, produced, produced, visited);
+        this.recordRelation(p, 0, scan);
+        this.recordRelation(p, 1, generated);
+        this.recordExplainMeter("Nested Loop", start + scan + generated + BigInt(produced) * COSTS.nestedPair, produced);
+      }
+      row = accs.map((a) => finalizeAcc(a));
+    } finally {
+      state.releaseAll();
+    }
+    meter.admitRow(row);
+    return yield* this.orderAggregateRowsSteps(p, [row], env, meter);
   }
 
   private *aggregatePipelineSteps(
@@ -38092,6 +38211,10 @@ export class Engine {
     // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
     // over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
     const fast = !whereContradiction(plan);
+    if (fast && plan.isAgg && plan.rels.length === 2) {
+      const col = this.unnestAggregateColumn(plan);
+      if (col !== null) return yield* this.aggregateUnnestSteps(plan, col, env, meter);
+    }
     const sb = plan.phys.relBounds[0];
     if (
       fast &&
@@ -38103,6 +38226,7 @@ export class Engine {
       const ib = sb.index;
       const built = buildIndexBound(ib, params, env.outer, []);
       const decimal = plan.aggSpecs.some((a) => a.plan === "sumDecimal");
+      let small: number | undefined = 0;
       let total = 0n;
       let seen = false;
       let extra = 0n;
@@ -38116,6 +38240,9 @@ export class Engine {
         const width = table.leafKeyLen();
         const fetch = BigInt(table.height()) * COSTS.pageRead + COSTS.indexFetch;
         const readKey = keyChunker(false);
+        const hints = ib.countOnly ? undefined : table.integerIndexHints(width);
+        const unit = fetch + COSTS.storageRowRead + accumulate;
+        const minimum = built.prefixLen + ib.suffix.length + width;
         const { nodes } = yield* store.foldLeavesMaskedSteps(
           built.bound,
           function* (leaf, first, last) {
@@ -38128,34 +38255,59 @@ export class Engine {
               meter.charge(((count + 31n) / 32n - before) * (COSTS.storageRowRead + accumulate));
               return;
             }
-            for (let i = first; i <= last; i++) {
-              if ((i - first) % 32 === 0) {
-                if (shouldCooperate()) yield COOPERATE;
-                meter.guard();
-              }
-              const entry = readKey(leaf, i);
-              const pk = gatherKey(entry, built.prefixLen, ib.suffix, width);
-              if (!pk) throw engineError("data_corrupted", "invalid index entry");
-              const hit = yield* locate(pk);
-              const value = colAt(hit.leaf, hit.index, ib.sumColumn!);
-              if (value.kind === "int") {
-                if (decimal) {
-                  const groups = Math.max(integerSumGroups(total), integerSumGroups(value.int));
-                  const charge = BigInt(groups - 1) * COSTS.decimalWork;
-                  meter.charge(charge);
-                  extra += charge;
+            const col = ib.sumColumn!;
+            for (let start = first; start <= last; start += 32) {
+              if (shouldCooperate()) yield COOPERATE;
+              meter.guard();
+              const stop = Math.min(start + 32, last + 1);
+              let groups = 0;
+              let i = start;
+              try {
+                for (; i < stop; i++) {
+                  const pk =
+                    leaf.packed?.indexSuffix?.(i, width, minimum) ??
+                    gatherKey(readKey(leaf, i), built.prefixLen, ib.suffix, width);
+                  if (!pk) throw engineError("data_corrupted", "invalid index entry");
+                  let hit = hints?.lookup(pk);
+                  if (!hit) {
+                    hit = yield* locate(pk);
+                    hints?.remember(pk, hit.leaf, hit.index);
+                  }
+                  // Maintain an exact number until the first wide input or
+                  // sum, then continue in bigint in the same index order.
+                  if (small !== undefined) {
+                    const x = colNumSlot(hit.leaf, hit.index, col);
+                    if (x === Number.POSITIVE_INFINITY) continue;
+                    if (Number.isSafeInteger(small + x)) {
+                      if (decimal) groups += Math.max(1, safeIntegerGroups(small), safeIntegerGroups(x)) - 1;
+                      small += x;
+                      seen = true;
+                      continue;
+                    }
+                    total = BigInt(small);
+                    small = undefined;
+                  }
+                  const value = colAt(hit.leaf, hit.index, col);
+                  if (value.kind === "int") {
+                    if (decimal) groups += Math.max(integerSumGroups(total), integerSumGroups(value.int)) - 1;
+                    total += value.int;
+                    if (!decimal && !inRange("i64", total)) throw overflow("i64");
+                    seen = true;
+                  }
                 }
-                total += value.int;
-                if (!decimal && !inRange("i64", total)) throw overflow("i64");
-                seen = true;
+              } finally {
+                const hits = BigInt(i - start);
+                const work = BigInt(groups) * COSTS.decimalWork;
+                extra += work;
+                count += hits;
+                meter.charge(hits * unit + work);
               }
-              count++;
-              meter.charge(fetch + COSTS.storageRowRead + accumulate);
             }
           },
         );
         meter.charge(BigInt(nodes) * COSTS.pageRead);
       }
+      if (small !== undefined) total = BigInt(small);
       const billed = ib.countOnly ? (count + 31n) / 32n : count;
       const folds = billed * accumulate + extra;
       const scanCost = meter.accrued > folds ? meter.accrued - folds : 0n;
@@ -40719,8 +40871,8 @@ function gatherKey(entry: Uint8Array, prefix: number, suffix: KeySlot[], width: 
 export type IndexBound = {
   countOnly?: boolean;
   sumColumn?: number;
-  // Physical direction for a single MIN/MAX probe, true for reverse.
-  endpoint?: boolean;
+  // Width of the present integer slots, excluding the storage key suffix.
+  endpoint?: { reverse: boolean; width: number; parts: IntegerPart[] };
   nameKey: string;
   eqCols: IndexEqCol[];
   range: IndexRange | null;
@@ -40891,7 +41043,13 @@ export function extremumBound(
       b = buildIndexAccessPredicate(f, rel, idx, null, snap, engine);
       if (!b || b.eqCols.length !== 1 || b.range !== null) continue;
     } else continue;
-    b.endpoint = (a.plan === "max") !== order.desc;
+    const parts = cols.map((col, i) => ({
+      col,
+      ty: typeAsScalar(rel.table.columns[col]!.type)!,
+      order: indexKeyOrder(idx, i),
+    }));
+    const width = parts.reduce((size, p) => size + 1 + widthBytes(p.ty), 0);
+    b.endpoint = { reverse: (a.plan === "max") !== order.desc, width, parts };
     best = b;
   }
   return best;
@@ -48486,22 +48644,10 @@ function* indexStoreBoundEntriesSteps(
   b: KeyBound,
   prefixByteLen: number,
   mask: boolean[],
-  endpoint?: boolean,
 ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
   // The index store has no payload columns, so its mask is empty and its fused scan
   // contributes only the index-tree page_read count (no spill/compress units).
-  let iscan: { entries: Entry[]; pages: number };
-  if (endpoint === undefined) iscan = yield* istore.rangeScanWithUnitsSteps(b, []);
-  else {
-    const entries: Entry[] = [];
-    function* visit(key: Uint8Array): Steps<boolean> {
-      entries.push({ key: key.slice(), row: [] });
-      return false;
-    }
-    if (endpoint) yield* istore.scanRangeRevSteps(b, visit);
-    else yield* istore.scanRangeSteps(b, visit);
-    iscan = { entries, pages: istore.height() };
-  }
+  const iscan = yield* istore.rangeScanWithUnitsSteps(b, []);
   let pages = iscan.pages;
   let slabs = 0;
   let fetches = 0;

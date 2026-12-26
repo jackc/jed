@@ -566,10 +566,10 @@ type indexEqCol struct {
 // each skipped by its self-delimiting encoding so an admitted entry's row-key suffix is recovered
 // past P. An empty eqCols with no range is a FULL partial-index scan (indexes.md §9.2).
 type indexBoundPlan struct {
-	countOnly bool   // exact interval for a global count(*) (indexes.md §5.1)
-	sumColumn *int   // exact interval for a checked integer SUM
-	endpoint  *bool  // physical direction for a single MIN/MAX probe, true for reverse
-	nameKey   string // the index store's key — the exact index name
+	countOnly bool           // exact interval for a global count(*) (indexes.md §5.1)
+	sumColumn *int           // exact interval for a checked integer SUM
+	endpoint  *indexEndpoint // covered MIN/MAX probe
+	nameKey   string         // the index store's key — the exact index name
 	eqCols    []indexEqCol
 	rangeType scalarType // the range column's type (meaningful iff rangeTerms != nil)
 	// rangeColl is the range column's key collation: a collated text column encodes its endpoints
@@ -623,8 +623,13 @@ func (db *engine) extremumBound(p *selectPlan, rel scopeRel) *indexBoundPlan {
 		} else {
 			continue
 		}
-		reverse := (a.plan == planMax) != order.Desc
-		b.endpoint = &reverse
+		e := &indexEndpoint{reverse: (a.plan == planMax) != order.Desc}
+		for i, c := range cols {
+			t := rel.table.Columns[c].Type.Scalar
+			e.parts = append(e.parts, integerKeyPart{column: c, ty: t, tagged: true, order: idx.keyOrder(i)})
+			e.width += 1 + t.WidthBytes()
+		}
+		b.endpoint = e
 		best = b
 	}
 	return best
@@ -2582,6 +2587,30 @@ func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 // scanSource as any bounded scan. A provably empty bound (a NULL / contradictory equality, a
 // NULL / contradictory range, an out-of-range integer) returns nothing and charges nothing.
 func (db *engine) indexBoundRows(scope *string, tableName string, ib *indexBoundPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (rows []storedRow, pages, slabs, fetches int, err error) {
+	if e := ib.endpoint; e != nil {
+		b, _, empty := db.buildIndexBound(ib, params, outer, left)
+		if empty {
+			return nil, 0, 0, 0, nil
+		}
+		snap := db.relationSnap(scope, tableName)
+		index := snap.indexStore(ib.nameKey)
+		pages = index.Height()
+		if index.rows.root == nil {
+			return nil, pages, 0, 0, nil
+		}
+		key, err := index.rows.root.endpointKey(b, index.leafSrc(), e.reverse)
+		if err != nil || key == nil {
+			return nil, pages, 0, 0, err
+		}
+		if len(key) <= e.width {
+			return nil, 0, 0, 0, newError(DataCorrupted, "invalid endpoint index entry")
+		}
+		row := decodeCoveredRow(key[:e.width], e.parts, mask, make(storedRow, len(mask)))
+		if row == nil {
+			return nil, 0, 0, 0, newError(DataCorrupted, "invalid endpoint index entry")
+		}
+		return []storedRow{row}, pages + snap.store(tableName).Height(), 0, 1, nil
+	}
 	entries, pages, slabs, fetches, err := db.indexBoundEntries(scope, tableName, ib, params, outer, mask, left)
 	if err != nil {
 		return nil, 0, 0, 0, err
@@ -2602,7 +2631,7 @@ func (db *engine) indexBoundEntries(scope *string, tableName string, ib *indexBo
 		return nil, 0, 0, 0, nil
 	}
 	snap := db.relationSnap(scope, tableName)
-	return indexStoreBoundEntries(snap.indexStore(ib.nameKey), snap.store(tableName), ib.suffix, b, prefixByteLen, mask, ib.endpoint)
+	return indexStoreBoundEntries(snap.indexStore(ib.nameKey), snap.store(tableName), ib.suffix, b, prefixByteLen, mask)
 }
 
 // buildIndexBound turns an index access predicate into a concrete index-key range at exec time
@@ -2679,23 +2708,10 @@ func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []st
 // suffix-skip that recovers each entry's row storage key (indexes.md §5.1). Shared by the
 // access-predicate bound (indexBoundRows) and the OR / IN-list key-set probes so both
 // drive the identical per-entry fetch — same cost by construction.
-func indexStoreBoundEntries(istore, store *tableStore, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool, endpoint *bool) (out []entry, pages, slabs, fetches int, err error) {
+func indexStoreBoundEntries(istore, store *tableStore, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (out []entry, pages, slabs, fetches int, err error) {
 	// The index store has no payload columns, so its mask is empty and its fused scan contributes
 	// only the index-tree page_read count (no spill/compress units).
-	var entries []entry
-	if endpoint == nil {
-		entries, pages, _, err = istore.RangeScanWithUnits(b, nil)
-	} else {
-		scan := istore.ScanRange
-		if *endpoint {
-			scan = istore.ScanRangeRev
-		}
-		pages = istore.Height()
-		err = scan(b, func(key []byte, _ storedRow) (bool, error) {
-			entries = []entry{{Key: bytes.Clone(key)}}
-			return false, nil
-		})
-	}
+	entries, pages, _, err := istore.RangeScanWithUnits(b, nil)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -3058,7 +3074,7 @@ func (db *engine) indexKeySetEntries(scope *string, tableName string, ks *indexK
 	snap := db.relationSnap(scope, tableName)
 	index, store := snap.indexStore(ks.nameKey), snap.store(tableName)
 	for _, pr := range ks.probes(params, outer, left) {
-		r, p, sl, f, err := indexStoreBoundEntries(index, store, pr.suffix, pr.bound, pr.prefixLen, mask, nil)
+		r, p, sl, f, err := indexStoreBoundEntries(index, store, pr.suffix, pr.bound, pr.prefixLen, mask)
 		if err != nil {
 			return nil, 0, 0, 0, err
 		}

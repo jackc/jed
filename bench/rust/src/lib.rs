@@ -53,11 +53,21 @@ const FNV_PRIME: u64 = 0x100000001b3;
 
 pub struct Checksum {
     h: u64,
+    row_sum: Option<u64>,
+    real_text: bool,
 }
 
 impl Checksum {
     pub fn new() -> Checksum {
-        Checksum { h: FNV_OFFSET }
+        Self::with_options(false, false)
+    }
+
+    fn with_options(unordered_rows: bool, real_text: bool) -> Self {
+        Self {
+            h: FNV_OFFSET,
+            row_sum: unordered_rows.then_some(0),
+            real_text,
+        }
     }
 
     fn bytes(&mut self, s: &[u8]) {
@@ -85,12 +95,29 @@ impl Checksum {
         self.sep(0x1F);
     }
 
+    pub fn text_value(&mut self, s: &str) -> BoxResult<()> {
+        if self.real_text {
+            let value = s.parse::<f32>()?;
+            if !value.is_finite() {
+                return Err(format!("non-finite REAL result {s:?}").into());
+            }
+            self.int(i64::from(value.to_bits()));
+        } else {
+            self.text(s);
+        }
+        Ok(())
+    }
+
     pub fn end_row(&mut self) {
         self.sep(0x1E);
+        if let Some(total) = &mut self.row_sum {
+            *total = total.wrapping_add(self.h);
+            self.h = FNV_OFFSET;
+        }
     }
 
     pub fn hex(&self) -> String {
-        format!("{:016x}", self.h)
+        format!("{:016x}", self.row_sum.unwrap_or(self.h))
     }
 }
 
@@ -140,6 +167,8 @@ pub struct Bench {
     pub iterations: usize,
     pub time_ms: i64,
     pub check_iterations: usize,
+    pub unordered_rows: bool,
+    pub real_text: bool,
     pub seed: u64,
     pub expect_rows_per_iter: Option<usize>,
     pub engines: Vec<String>,
@@ -291,6 +320,11 @@ pub fn load_corpus(corpus_dir: &str) -> BoxResult<Vec<Bench>> {
             iterations: int_field(t, "iterations") as usize,
             time_ms: int_field(t, "time_ms"),
             check_iterations: int_field(t, "check_iterations") as usize,
+            unordered_rows: t
+                .get("unordered_rows")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            real_text: int_field(t, "real_text") > 0,
             seed: int_field(t, "seed") as u64,
             expect_rows_per_iter: t
                 .get("expect_rows_per_iter")
@@ -759,7 +793,7 @@ fn run_one(
 
     let started_at = utc_now_rfc3339();
     let mut stream = ParamStream::new(b);
-    let mut sum = Checksum::new();
+    let mut sum = Checksum::with_options(b.unordered_rows, b.real_text);
     let mut elapsed: Vec<i64> = Vec::with_capacity(b.iterations);
     let mut rows_total: i64 = 0;
 
@@ -914,7 +948,7 @@ fn run_one(
 fn run_cold_open(cfg: &Config, b: &Bench, data_dir: &str, want: &str) -> BoxResult<ResultLine> {
     let started_at = utc_now_rfc3339();
     let mut stream = ParamStream::new(b);
-    let mut sum = Checksum::new();
+    let mut sum = Checksum::with_options(b.unordered_rows, b.real_text);
     let mut elapsed: Vec<i64> = Vec::with_capacity(b.iterations);
     let mut rows_total: i64 = 0;
     let sql = b.sql_for(cfg.engine);
@@ -1128,6 +1162,36 @@ mod tests {
         c.int(-7);
         c.end_row();
         assert_eq!(c.hex(), "dd6e60407d30d28b");
+    }
+
+    #[test]
+    fn unordered_checksum_vector() {
+        for rows in [[1, 2, 1], [1, 1, 2]] {
+            let mut c = Checksum::with_options(true, false);
+            assert_eq!(c.hex(), "0000000000000000");
+            for value in rows {
+                c.int(value);
+                c.end_row();
+            }
+            assert_eq!(c.hex(), "eb50964857fd3e2a");
+        }
+    }
+
+    #[test]
+    fn real_text_checksum_vector() {
+        for text in ["-0.07574654", "-0.07574654042243263"] {
+            let mut c = Checksum::with_options(false, true);
+            c.text_value(text).unwrap();
+            c.end_row();
+            assert_eq!(c.hex(), "3ceb147d8c844804");
+        }
+        for text in ["bad", "NaN", "Inf", "1e100"] {
+            assert!(
+                Checksum::with_options(false, true)
+                    .text_value(text)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

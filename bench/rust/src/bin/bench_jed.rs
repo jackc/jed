@@ -353,7 +353,7 @@ impl Engine for JedEngine {
                         match v {
                             Value::Null => sum.null(),
                             Value::Int(x) => sum.int(x),
-                            Value::Text(s) => sum.text(&s),
+                            Value::Text(s) => sum.text_value(&s)?,
                             // A host value (the bench_value results) hashes as its type's output
                             // text.
                             Value::Host(h) => sum.text(&h.output()),

@@ -454,6 +454,8 @@ CORES = {
 # Scenarios whose optimization runs only on a file-backed database. Their files also run in the disk
 # mode. Grouped folds also run with a tiny work_mem to force every spill-capable structure to spill.
 DISK_SCENARIOS = {
+  "unnest_fold" => [{}],
+  "late_join" => [{}],
   "group_batch" => [{}],
   "range_gather" => [{}],
   "derived" => [{}],
@@ -2150,6 +2152,19 @@ def gen_index_range(seed)
     pred = "#{key} >= #{lo} AND #{key} < #{hi}"
     q(out, "I", "SELECT sum(w) FROM t WHERE #{pred}",
       [selected.empty? ? "NULL" : selected.sum { |_id, _v, w| w }.to_s])
+  end
+  # Compare the one-entry probes with expressions that inspect all rows.
+  # Include the NULL-heavy run and a two-part key whose suffix is the PK.
+  stmt(out, "CREATE INDEX t_v_w ON t (v, w)")
+  bucket = rows.filter_map { |_, v, _| v }.sample(random: rng)
+  amounts = rows.filter_map { |_, v, w| w if v == bucket }
+  values = rows.filter_map { |_, v, _| v }
+  %w[min max].each do |op|
+    ["", " + 0"].each do |plus|
+      q(out, "I", "SELECT #{op}(v#{plus}) FROM t", [values.public_send(op).to_s])
+      q(out, "I", "SELECT #{op}(w#{plus}) FROM t WHERE v#{plus} = #{bucket}",
+        [amounts.public_send(op).to_s])
+    end
   end
   # A gap in a dense key run must not shift a later hit to its neighbour.
   gap = rng.rand(150..350)
@@ -5745,6 +5760,63 @@ def gen_gin_jsonpath(seed)
             ids_where.call(->(d) { lax.call(d, k1, v1) || lax.call(d, k2, v2) }))
   pair.call("@? [*] filter", "@? '$.#{k2}[*] ? (@ == #{jp.call(v2)})'", ids_where.call(->(d) { lax.call(d, k2, v2) }))
 
+  out.join("\n") + "\n"
+end
+
+# --- scenario: lateral integer array batches vs expression fold -------------------------------
+def gen_unnest_fold(seed)
+  rng = Random.new(seed)
+  xs = Array.new(rng.rand(65..153)) { rng.rand(4).zero? ? nil : rng.rand(-50..50) }
+  live = xs.compact
+  expected = [xs.size, live.size, live.min, live.max, live.sum].map(&:to_s)
+  requires = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+                query.aggregates query.cross_join query.table_alias query.set_returning types.array
+                types.i32 types.i64 func.unnest expr.arithmetic null.three_valued]
+  out = header(seed, requires, "lateral array batches vs expression aggregate")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, xs i32[])")
+  values = xs.map { |x| x || "NULL" }.join(",")
+  stmt(out, "INSERT INTO t VALUES (1,NULL),(2,'{}'),(3,'{#{values}}')")
+  ["x", "x+0"].each do |expr|
+    q(out, "IIIII", "SELECT count(*),count(x),min(x),max(#{expr}),sum(x) FROM t CROSS JOIN unnest(xs) AS u(x)", expected)
+  end
+  out.join("\n") + "\n"
+end
+
+# Vary repeated fact keys, including an unmatched key. Changing the join
+# key and the aggregate operand independently disables partial grouping.
+def gen_late_join(seed)
+  rng = Random.new(seed)
+  requires = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+                query.aggregates query.join_inner query.qualified_column query.group_by query.order_by
+                query.group_by_functional_dependency query.where_eq query.logical_connectives
+                query.table_alias query.column_alias expr.case expr.like expr.arithmetic
+                types.i32 types.i64 types.text types.decimal cast.explicit maintenance.analyze]
+  out = header(seed, requires, "grouped CASE totals and dependent-key elimination")
+  stmt(out, "CREATE TABLE d (id integer PRIMARY KEY, label text, unused bigint)")
+  stmt(out, "INSERT INTO d VALUES (1,'red',0),(2,'blue',1),(3,'red',2)")
+  stmt(out, "CREATE TABLE f (id integer PRIMARY KEY, k integer, channel bigint, cents bigint, body text)")
+  rows = Array.new(1000) { |i| [i, rng.rand(1..4), rng.rand(0..2), rng.rand(-999..999)] }
+  rows.each_slice(200) do |chunk|
+    values = chunk.map { |i,k,c,v| "(#{i},#{k},#{c},#{v},'#{c == 1 ? "x猫y" : "absent"}')" }
+    stmt(out, "INSERT INTO f VALUES #{values.join(',')}")
+  end
+  stmt(out, "ANALYZE d")
+  stmt(out, "ANALYZE f")
+  totals = [[2],[1,3]].flat_map.with_index do |ids, i|
+    [i.zero? ? "blue" : "red", *[1,2].map do |code|
+      rows.sum { |_,k,c,v| ids.include?(k) && c == code ? v : 0 }.to_s
+    end]
+  end
+  counts = (1..3).flat_map do |id|
+    n = rows.count { |_,k,c,_| k == id && c == 1 }
+    n.zero? ? [] : [id.to_s, n.to_s]
+  end
+  ["","+0"].each do |op|
+    sums = [1,2].map { |n| "CAST(SUM(CASE WHEN channel=#{n} THEN cents#{op} ELSE 0 END) AS bigint) AS total_#{n}" }
+    q(out,"TII","SELECT d.label,#{sums.join(',')} FROM f JOIN d ON f.k#{op}=d.id GROUP BY d.label ORDER BY d.label",totals)
+    pred = op.empty? ? "f.body LIKE '%猫%'" : "f.channel=1"
+    q(out,"II","SELECT d.id#{op},count(*) FROM f JOIN d ON f.k=d.id WHERE #{pred} GROUP BY d.id#{op} ORDER BY d.id#{op}",counts)
+  end
   out.join("\n") + "\n"
 end
 
@@ -10840,6 +10912,8 @@ SCENARIOS = {
   "gist_inl" => method(:gen_gist_inl),
   "gin" => method(:gen_gin),
   "gin_any" => method(:gen_gin_any),
+  "unnest_fold" => method(:gen_unnest_fold),
+  "late_join" => method(:gen_late_join),
   "gin_eq" => method(:gen_gin_eq),
   "gin_contained" => method(:gen_gin_contained),
   "gin_container" => method(:gen_gin_container),

@@ -206,7 +206,11 @@ entries are whatever the tree holds.
 - **Open.** The loader walks the tree instead of a chain and reads the same bytes. Entry order
   within a group is still ascending name order, so the load passes keep their shape. The load does
   not leave the catalog's leaves in the buffer pool: it is their only reader until an entry on one
-  changes.
+  changes. The catalog has exactly one value column. Its scan can read that column
+  directly through the normal verified leaf reader, including resolution of compressed
+  and external bodies. For a run of statistics entries it can reuse the validated
+  table name only when the entire encoded prefix matches and exactly the five suffix
+  bytes remain. Validate each suffix, body and group independently.
 - **Empty database.** Three pages, as today: the two meta pages and one catalog leaf holding the
   database entry, where today there is one empty catalog page.
 - **Page service.** The delta check that requires the catalog root in every manifest

@@ -1,0 +1,78 @@
+# A lateral array scan can fold borrowed batches without materializing the product.
+# requires: types.decimal, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.aggregates, query.aggregate_order_by, query.aggregate_filter, query.cross_join, query.table_alias, query.qualified_column, func.unnest, func.array_agg, types.i32, types.i64, types.array, types.array_multidim, cast.explicit, null.three_valued, expr.arithmetic, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE batches (id i32 PRIMARY KEY, xs i32[])
+
+# max_query_memory_bytes: 512
+query IIII nosort
+SELECT COUNT(*),COUNT(t),MIN(t),MAX(t) FROM batches, unnest(xs) AS u(t)
+----
+0
+0
+NULL
+NULL
+
+statement ok
+INSERT INTO batches VALUES (1,'{{1,NULL},{2,-3}}'),(2,NULL),(3,'{}'),(4,'[4:5]={9,2}')
+
+# max_cost: 1000
+# max_query_memory_bytes: 512
+query IIIII nosort
+SELECT COUNT(*),COUNT(t),MIN(t),MAX(t),SUM(t) FROM batches CROSS JOIN unnest(xs) AS u(t)
+----
+6
+5
+-3
+9
+11
+
+# NoREC. An expression operand requires the ordinary joined rows.
+query IIIII nosort
+SELECT COUNT(*),COUNT(t),MIN(t),MAX(t+0),SUM(t) FROM batches CROSS JOIN unnest(xs) AS u(t)
+----
+6
+5
+-3
+9
+11
+
+# Exercise external arrays, including a highly compressible repeated value.
+statement ok
+INSERT INTO batches SELECT 5,array_agg(g::i32 ORDER BY g) FROM generate_series(1,4096) g
+
+statement ok
+INSERT INTO batches SELECT 6,array_agg(0::i32 ORDER BY g) FROM generate_series(1,4096) g
+
+# Scan 13, generate 8198, join 16396, accumulate 16396, emit 1.
+# max_query_memory_bytes: 512
+# max_cost: 41005
+# cost: 41004
+query II nosort
+SELECT COUNT(*),MAX(t) FROM batches, unnest(xs) AS u(t)
+----
+8198
+4096
+
+# NoREC. A true aggregate filter takes the ordinary full scan and SRF
+# with the same number of transitions and no additional operator charge.
+# cost: 41004
+query II nosort
+SELECT COUNT(*) FILTER (WHERE true),MAX(t) FROM batches, unnest(xs) AS u(t)
+----
+8198
+4096
+
+# The exact total may exceed bigint even though the average fits.
+statement ok
+CREATE TABLE wide_batches (id i32 PRIMARY KEY, xs i64[])
+
+statement ok
+INSERT INTO wide_batches VALUES (1,'{9223372036854775807,NULL}'),(2,'{9223372036854775805}')
+
+# max_cost: 1000
+query DI nosort
+SELECT SUM(t),CAST(AVG(t) AS bigint) FROM wide_batches, unnest(xs) AS u(t)
+----
+18446744073709551612
+9223372036854775806

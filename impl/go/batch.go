@@ -938,7 +938,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 		}
 		var werr error
-		rowCount, nodes, werr = store.rows.foldScanWithLeaf(b, store.scanSrc(), leaf, func(n *pnode, i int) error {
+		rowCount, nodes, werr = store.rows.foldScanWithLeaf(b, store.integerFoldSrc(mask), leaf, func(n *pnode, i int) error {
 			if groupedFold != nil && groupedFold.dense != nil {
 				// A record can add groups or hand the table over to spill.
 				// Materialize all compact states before either can happen.

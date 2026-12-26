@@ -1852,6 +1852,29 @@ func TestRowidCounterSurvivesLoad(t *testing.T) {
 	}
 }
 
+func TestRowidLoadsOnlyLastLeaf(t *testing.T) {
+	db := newEngine()
+	mustExec(t, db, "CREATE TABLE r (v i64)")
+	mustExec(t, db, "INSERT INTO r SELECT g FROM generate_series(1,4096) g")
+	mustExec(t, db, "DELETE FROM r WHERE v=1")
+	image, err := db.toImage(8192, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadEngine(image, NewEnvironment())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := loaded.ResidentLeaves(); n != 1 {
+		t.Fatalf("expected only the last rowid leaf, got %d", n)
+	}
+	// The maximum key equals the count after the delete.
+	mustExec(t, loaded, "INSERT INTO r VALUES (4097)")
+	if got := len(loaded.rowsInKeyOrder("r")); got != 4096 {
+		t.Fatalf("unexpected row count %d", got)
+	}
+}
+
 // A column DEFAULT survives serialize→load: a fresh INSERT omitting the defaulted columns
 // applies the *persisted* defaults — proving the default value (not just its byte length)
 // round-trips through the catalog (constraints.md §2).

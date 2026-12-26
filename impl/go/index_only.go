@@ -109,6 +109,64 @@ func (m *pMap) indexSlots(src leafSource) func([]byte) (*pnode, int, error) {
 	}
 }
 
+// Nearby primary keys can be interleaved in secondary order. A hint
+// predicts a dense slot from the low key bytes. Verify the entire key
+// before using it, including for sparse and composite storage keys.
+type indexLeafHint struct {
+	leaf *pnode
+	base int
+}
+
+func (t *tableStore) integerIndexSlots(width int) func([]byte) (*pnode, int, error) {
+	locate := t.rows.indexSlots(t.leafSrc())
+	if width < 2 || t.paging == nil {
+		return locate
+	}
+	const hints = 128
+	maxBytes := t.paging.capacity() / 16 / hints
+	if maxBytes < int(t.paging.pgr.pageSize) {
+		return locate
+	}
+	var recent [hints]indexLeafHint
+	misses := 0
+	return func(key []byte) (*pnode, int, error) {
+		if misses >= 64 || len(key) != width {
+			return locate(key)
+		}
+		word := int(key[width-2])<<8 | int(key[width-1])
+		h := &recent[(word>>5)&(hints-1)]
+		if n := h.leaf; n != nil {
+			at := word - h.base
+			if uint(at) < uint(n.keyLen()) && n.compareKeyAt(at, key) == 0 {
+				misses = 0
+				return n, at, nil
+			}
+		}
+		misses++
+		n, i, err := locate(key)
+		if err == nil && n.packed != nil && n.packed.held <= maxBytes {
+			h.leaf, h.base = n, word-i
+		}
+		return n, i, err
+	}
+}
+
+// A bare integer SUM needs only the null bit and the sign-unbiased slot.
+// The fallback includes a writer's private rows in a partially edited leaf.
+func (n *pnode) indexInteger(i, c int) (int64, bool) {
+	if p, at := n.stored(i); p != nil {
+		d := p.dirs
+		if d.isNull(c, at) {
+			return 0, false
+		}
+		r := &d.regions[c]
+		shift := uint(64 - 8*r.width)
+		return (int64(d.fixedU64(r, at)<<shift) ^ (-1 << 63)) >> shift, true
+	}
+	v := n.vals[n.pi(i)][c]
+	return v.num, !v.IsNull()
+}
+
 func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *evalEnv, m *costMeter) (emitter, error) {
 	var count int64
 	accumulate := costs.AggregateAccumulate * int64(len(p.aggSpecs))
@@ -123,8 +181,11 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 	if b, prefix, empty := db.buildIndexBound(ib, env.params, env.outer, nil); !empty {
 		snap := db.relationSnap(rel.db, rel.tableName)
 		store, table := snap.indexStore(ib.nameKey), snap.store(rel.tableName)
-		locate := table.rows.indexSlots(table.leafSrc())
 		width := table.shape.keyLen
+		var locate func([]byte) (*pnode, int, error)
+		if !ib.countOnly {
+			locate = table.integerIndexSlots(width)
+		}
 		fetch := int64(table.Height())*costs.PageRead + costs.IndexFetch
 		visit := func(leaf *pnode, first, last int) (int, error) {
 			if ib.countOnly {
@@ -138,41 +199,56 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 				return last - first, nil
 			}
 			var keys keyChunk
-			for i := first; i < last; i++ {
-				if (i-first)%32 == 0 {
-					if err := m.Checkpoint(); err != nil {
+			c := *ib.sumColumn
+			unit := fetch + costs.StorageRowRead + accumulate
+			for start := first; start < last; start += 32 {
+				if err := m.Checkpoint(); err != nil {
+					return 0, err
+				}
+				stop := min(start+32, last)
+				var work int64
+				for i := start; i < stop; i++ {
+					// The complete storage key often lies in the unshared
+					// tail. Avoid rebuilding the leading indexed value.
+					var key []byte
+					if width > 0 && leaf.packed != nil {
+						d := leaf.packed.dirs
+						tail := d.suffix(i)
+						if len(tail) >= width && len(tail)+len(d.keyPrefix) >= prefix+len(ib.suffix)+width {
+							key = tail[len(tail)-width:]
+						}
+					}
+					if key == nil {
+						key = ib.gatherKey(keys.at(leaf, i, first, last, false), prefix, width)
+					}
+					node, slot, err := locate(key)
+					if err != nil {
+						m.Charge(int64(i-start)*unit + work)
 						return 0, err
 					}
-				}
-				entry := keys.at(leaf, i, first, last, false)
-				key := ib.gatherKey(entry, prefix, width)
-				node, slot, err := locate(key)
-				if err != nil {
-					return 0, err
-				}
-				value, err := node.colAt(slot, *ib.sumColumn)
-				if err != nil {
-					return 0, err
-				}
-				if sum.plan == planSumDecimal && !value.IsNull() {
-					// Even MaxInt64 rows of i64 fit the 128-bit coefficient.
-					neg, mag := signedWords(value.num).signedMagnitude()
-					work := costs.DecimalWork * (decGroups(max(mag.digits(), sum.sumDec.precision())) - 1)
-					if !sum.sumDec.addSmall(mag, neg, 0) {
-						return 0, newError(NumericValueOutOfRange, "integer sum overflow")
+					if x, ok := node.indexInteger(slot, c); ok {
+						if sum.plan == planSumDecimal {
+							groups, _ := sum.sumDec.addInteger(x)
+							work += groups * costs.DecimalWork
+						} else {
+							total := sum.sumInt + x
+							if (x > 0 && total < sum.sumInt) || (x < 0 && total > sum.sumInt) {
+								m.Charge(int64(i-start)*unit + work)
+								return 0, overflowErr(scalarInt64)
+							}
+							sum.sumInt = total
+						}
+						sum.seen = true
 					}
-					sum.seen = true
-					extra += work
-					m.Charge(work)
-				} else if err := sum.fold(value, m); err != nil {
-					return 0, err
 				}
-				count++
-				m.Charge(fetch + costs.StorageRowRead + accumulate)
+				extra += work
+				hits := int64(stop - start)
+				count += hits
+				m.Charge(hits*unit + work)
 			}
 			return last - first, nil
 		}
-		_, nodes, err := store.rows.foldScanWithLeaf(b, store.scanSrc(), visit, nil)
+		_, nodes, err := store.rows.foldScanWithLeaf(b, store.integerFoldSrc(nil), visit, nil)
 		if err != nil {
 			return emitter{}, err
 		}
@@ -208,6 +284,12 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 }
 
 // A secondary key has tagged slots followed by the bare primary key.
+type indexEndpoint struct {
+	reverse bool
+	width   int // all indexed slots are present, excluding the storage key
+	parts   []integerKeyPart
+}
+
 type integerKeyPart struct {
 	column int
 	ty     scalarType

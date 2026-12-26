@@ -209,6 +209,7 @@ import {
   colAt,
   compareBytes,
   decodedRows,
+  keyAt,
   keyViews,
   leafSizesCheckOn,
   nodeLen,
@@ -5163,10 +5164,8 @@ function decodeStatisticsValue(
   // A skewed collation's values were ordered by the file-pinned bundle. Their value bytes remain
   // canonical, but rebuilding comparison keys with the loaded bundle cannot validate the old order.
   // The estimator ignores these facts and upgradeCollations clears them.
-  if (
-    encodeValue(colType, value).length - 1 > STATISTICS_MAX_VALUE_BYTES ||
-    key.length > STATISTICS_MAX_VALUE_BYTES
-  ) {
+  // The length-bounded encoded bytes already matched the canonical form.
+  if (key.length > STATISTICS_MAX_VALUE_BYTES) {
     throw engineError("data_corrupted", "oversized persisted statistics value");
   }
   return { value, key };
@@ -8637,18 +8636,24 @@ function* loadAtMetaSteps(
     if (root.page !== 0) {
       // Reads only the interior spine — leaves stay OnDisk; the exact row count was restored from
       // the v28 catalog entry (spec/design/storage.md §6).
-      store.setSkeleton(yield* readSkeletonSteps(paging, root, colTypes, remap), rowCount);
+      const skeleton = yield* readSkeletonSteps(paging, root, colTypes, remap);
+      store.setSkeleton(skeleton, rowCount);
       if (!hasPK) {
-        // No-PK rowid reconstruction faults the leaves to find the largest key; only for keyless
-        // tables (most have a PK), and bounded by the pool. root !== 0 ⇒ the table is non-empty.
-        // A synchronous storage stack keeps the inline fault path (ts-runtime.md §11.4).
-        const entries = paging.writeSideAsync()
-          ? yield* store.entriesInKeyOrderSteps()
-          : store.entriesInKeyOrder();
-        if (entries.length === 0)
+        // Rowids increase in key order. Deletes can leave gaps, so read
+        // the last key instead of deriving it from the row count.
+        let leaf = skeleton;
+        while (leaf.children.length) {
+          const child = leaf.children[leaf.children.length - 1]!;
+          leaf =
+            child.node ??
+            (paging.writeSideAsync()
+              ? yield* paging.faultLeafSteps(child.page, colTypes, child.tag ?? NO_TAG)
+              : paging.faultLeaf(child.page, colTypes, child.tag ?? NO_TAG));
+        }
+        if (nodeLen(leaf) === 0)
           throw engineError("data_corrupted", "non-empty table tree holds no rows");
         // A rowid key is exactly an encoded i64, and the next rowid must still be one.
-        const last = entries[entries.length - 1]!.key;
+        const last = keyAt(leaf, nodeLen(leaf) - 1);
         const rowid = last.length === 8 ? decodeInt("i64", last) : null;
         if (rowid === null || rowid >= 0x7fff_ffff_ffff_ffffn)
           throw engineError("data_corrupted", "table rowid key out of range");
@@ -10546,6 +10551,13 @@ export function decodeLeafNode(
         : (i: number, probe: Uint8Array): number => paxCompareKey(payload, dirs, i, probe),
     keyLen(i: number): number {
       return paxKeyLen(payload, dirs, i);
+    },
+    indexSuffix(i: number, width: number, minimum: number) {
+      const lo = paxSuffixLo(payload, dirs, i);
+      const hi = paxSuffixHi(payload, dirs, i);
+      return width > 0 && hi - lo >= width && hi - lo + (dirs.prefix?.length ?? 0) >= minimum
+        ? payload.subarray(hi - width, hi)
+        : undefined;
     },
     keyInto(i: number, out: Uint8Array, at: number): number {
       const lo = paxSuffixLo(payload, dirs, i);

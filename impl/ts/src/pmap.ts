@@ -66,6 +66,8 @@ export interface PackedLeaf {
   // keyLen is key i's length; keyInto writes key i at out[at] and returns its length.
   keyLen(i: number): number;
   keyInto(i: number, out: Uint8Array, at: number): number;
+  // Borrow a complete fixed-width storage key when no part of it is prefix-compressed.
+  indexSuffix?(i: number, width: number, minimum: number): Uint8Array | undefined;
   weight(i: number): number;
   // A read-only gather may skip untouched slots. Of the retained columns, fixed-width
   // columns decode eagerly and variable ones defer as self-resolving unfetched values.
@@ -334,7 +336,7 @@ export function keyAt(n: PNode, i: number): Uint8Array {
 }
 
 // compareKeyAt is compareBytes(keyAt(n, i), probe) without building a prefixed leaf's key.
-function compareKeyAt(n: PNode, i: number, probe: Uint8Array): number {
+export function compareKeyAt(n: PNode, i: number, probe: Uint8Array): number {
   const p = storedLeaf(n, i);
   if (!p) return compareBytes(n.keys[i]!, probe);
   const at = storedIndex(n, i);

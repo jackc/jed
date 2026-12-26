@@ -1,0 +1,59 @@
+# Native costs for the spilled input in unnest_stream.test. The array's
+# external storage belongs to Scan. Empty and NULL arrays generate no rows.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.aggregates, query.aggregate_order_by, query.cross_join, query.table_alias, query.qualified_column, func.unnest, func.array_agg, types.i32, types.i64, types.array, types.array_multidim, cast.explicit, null.three_valued, resource.cost_metering, resource.cost_limit, query.explain, query.explain_analyze
+
+statement ok
+CREATE TABLE batches (id i32 PRIMARY KEY, xs i32[])
+
+statement ok
+INSERT INTO batches VALUES (1,'{{1,NULL},{2,-3}}'),(2,NULL),(3,'{}'),(4,'[4:5]={9,2}')
+
+# max_cost: 10
+statement error 54P01
+SELECT COUNT(*),MAX(t) FROM batches, unnest(xs) AS u(t)
+
+statement ok
+INSERT INTO batches SELECT 5,array_agg(g::i32 ORDER BY g) FROM generate_series(1,4096) g
+
+statement ok
+INSERT INTO batches SELECT 6,array_agg(0::i32 ORDER BY g) FROM generate_series(1,4096) g
+
+# The ceiling trips during the first external array's scan, before its batch.
+# max_cost: 40
+statement error 54P01
+SELECT COUNT(*),MAX(t) FROM batches, unnest(xs) AS u(t)
+
+# max_cost: 41005
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT COUNT(*),MAX(t) FROM batches, unnest(xs) AS u(t)
+----
+0
+Analyze
+cost=41004 rows=1
+1
+308
+41004
+1
+Aggregate
+groups=0 aggs=2
+1
+308
+41004
+2
+Nested Loop
+cross
+60
+187
+24607
+3
+Scan batches
+Full scan; touched=1
+6
+7
+13
+3
+SRF unnest
+-
+60
+60
+8198

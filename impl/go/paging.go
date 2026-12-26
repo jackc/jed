@@ -98,7 +98,7 @@ func (s *sharedPaging) faultLeaf(page pageRef, colTypes []colType) (*pnode, erro
 }
 
 func (s *sharedPaging) faultLeafAfter(page pageRef, colTypes []colType, prior uint64, window *scanWindow) (*pnode, error) {
-	node, err := s.pool.getOrLoadAfter(page.page, prior, func() (*pnode, error) {
+	node, err := s.pool.scanLoad(page.page, prior, window != nil && window.borrow, func(private bool) (*pnode, error) {
 		block, backing, err := s.readLeaf(page, window)
 		if err != nil {
 			return nil, err
@@ -110,6 +110,9 @@ func (s *sharedPaging) faultLeafAfter(page pageRef, colTypes []colType, prior ui
 		var layout *scanLeafLayout
 		if window != nil {
 			layout = &window.layout
+		}
+		if private {
+			backing = foldLeafBlock
 		}
 		return decodeLeafWithLayout(block, page, colTypes, s, backing, layout)
 	})
@@ -131,6 +134,7 @@ const scanWindowBytes = 64 << 10
 // immutable leaf must outlive the window, even when another reader joins
 // this fault. Detach the used payload before publishing it.
 type scanWindow struct {
+	borrow bool // consumer drops every page reference before its next fault
 	layout scanLeafLayout
 	missed bool
 	pages  []pageRef

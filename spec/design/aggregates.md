@@ -652,6 +652,19 @@ partition as by `[pk…]` alone. This makes them ordinary grouping-key slots, so
 derived table / SRF has no real PK (a synthetic key), so only base tables contribute. New capability
 `query.group_by_functional_dependency`.
 
+**Physical key pruning.** After resolution and before computing touched
+columns, drop unused *implicit* keys when the single grouping set uses
+the master keys in order, all projection and materialized sort expressions
+are resolved column slots, and no HAVING, window, GROUPING call,
+expression grouping key or ordered-set, hypothetical or host aggregate
+needs another grouped-row layout. Retain all explicit keys and the
+implicit slots read by projection or ordering, in master order.
+Renumber surviving slots, including aggregate results and appended sort
+values. Aggregate operands and filters still use their original input
+slots. The resulting key drives grouping work, memory and estimates
+on every lane. A column used only in an aggregate operand or a join
+remains a touched input without becoming part of the group identity.
+
 ## 17. A non-constant ordered-set-aggregate fraction
 
 §13's first slice required the `percentile_*` direct argument (the fraction) to be a **constant**,

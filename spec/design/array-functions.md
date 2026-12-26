@@ -507,6 +507,25 @@ is contractual. `unnest` composes with `WHERE` / `ORDER BY` / `LIMIT` / cross-jo
 (the alias, else `unnest`), unless an explicit column-alias list supplies the name
 (`unnest(xs) AS u(element)` → `u.element`; [grammar.md §35](grammar.md)).
 
+**Streaming lateral aggregation.** A full scan of one base table crossed with
+`unnest` of its integer array column can pass the array's flattened values directly
+to an ungrouped aggregate. The consumer accepts any combination of `COUNT(*)`,
+`COUNT`, `MIN`, `MAX`, `SUM` and `AVG` of the element, with no expression, filter,
+DISTINCT, aggregate ordering, window, grouping operation or other join condition.
+Other inputs keep the general SRF path. The scan visits rows in storage order.
+Each array supplies consecutive batches of at most 64 elements. The accumulator
+uses the normal fold order and finalization, including NULL and overflow rules.
+The query reserves the empty group and then the single synthetic result.
+The current decoded array is transient input. No element or joined row is retained.
+
+Check the budget at each outer row and each element batch. Charge the usual scan
+work in one pass, checking overflow and decompression costs before loading
+each external array ([cost.md §3](cost.md)). Charge one `generated_row`
+and one `nested_pair` per element, plus normal aggregate work.
+Profiles retain the scan, lateral function, nested loop and aggregate, with one
+function invocation per outer row including empty and NULL arrays. Neither profiling
+nor a finite limit changes eligibility. Checkpoints need no replay.
+
 **Cost.** Each produced element charges one **`generated_row`** ([cost.md §3](cost.md)) — the same
 unit `generate_series` charges, guarded so a `max_cost` ceiling aborts a runaway `unnest` (`54P01`)
 **mid-generation** before the whole array materializes (CLAUDE.md §13). An SRF touches no store, so it

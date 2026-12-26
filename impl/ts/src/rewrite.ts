@@ -42,11 +42,60 @@ import {
   nonTrapping,
 } from "./trap_class.ts";
 
+// Keep dependency expansion available during resolution, then discard implicit
+// keys unused by simple grouped outputs. Aggregate inputs use source slots.
+export function pruneDependentGroupKeys(p: SelectPlan, explicit: number): void {
+  const width = p.groupKeys.length;
+  const set = p.groupSets[0];
+  if (
+    width === explicit ||
+    p.groupSets.length !== 1 ||
+    !set ||
+    set.keyCols.length !== width ||
+    set.keyCols.some((col, i) => col !== p.groupKeys[i]) ||
+    p.groupExprs.length ||
+    p.groupingSpecs.length ||
+    p.hasWindow ||
+    p.having ||
+    p.aggSpecs.some((a) => a.plan === "mode" || a.osaFrac || a.hypo || a.host)
+  ) {
+    return;
+  }
+  const used = new Set(p.order.map((key) => key.idx));
+  const outputs = [p.projections, p.orderExprs];
+  for (const exprs of outputs) {
+    for (const e of exprs) {
+      if (e.kind !== "column") return;
+      used.add(e.index);
+    }
+  }
+  const position: number[] = [];
+  const keys: number[] = [];
+  for (const [i, col] of p.groupKeys.entries()) {
+    if (i < explicit || used.has(i)) {
+      position[i] = keys.length;
+      keys.push(col);
+    }
+  }
+  if (keys.length === width) return;
+  const rebase = (i: number) => (i < width ? position[i]! : i - (width - keys.length));
+  for (const exprs of outputs) {
+    for (const [i, e] of exprs.entries()) {
+      if (e.kind === "column") exprs[i] = { ...e, index: rebase(e.index) };
+    }
+  }
+  for (const key of p.order) key.idx = rebase(key.idx);
+  p.groupKeys = keys;
+  set.keyCols = keys;
+  set.slotSrc.length = keys.length;
+}
+
 // WherePushdown is the stage-2 predicate split. relFilters / relLocal hold one entry per relation
 // (null: nothing scan-pushed); residual is the post-join WHERE when whereSplit (null when every
 // conjunct moved); onResidual[k] is join k's remaining ON when onSplit[k].
 export type WherePushdown = {
   contradiction: boolean;
+  pairPlaced?: boolean;
   // relFilters are the scan-pushed filters in the plan's global slot numbering (EXPLAIN, estimator).
   relFilters: (RExpr | null)[];
   // relLocal are the same filters rebased to the relation's own row (execution).
@@ -316,7 +365,8 @@ export function rewriteWhere(plan: SelectPlan, rels: ScopeRel[]): void {
 // body pushes are unaffected and each split by moved flag is unchanged.
 export function refreshPushdownResiduals(plan: SelectPlan): void {
   const pd = plan.pushdown;
-  if (pd === null || pd.contradiction) return;
+  // Pair placement proves every WHERE and ON safe, excluding any subquery.
+  if (pd === null || pd.contradiction || pd.pairPlaced) return;
   plan.joins.forEach((j, k) => {
     if (!pd.onSplit[k] || j.on === null) return;
     const conjuncts: RExpr[] = [];
@@ -605,6 +655,31 @@ function literalComparisonFalse(c: RExpr & { kind: "compare" }): boolean {
   if ((lhs.kind === "constText" || rhs.kind === "constText") && op !== "eq") return false;
   const order = estimatorLiteralCmp(lhs, rhs);
   return order !== null && !estimatorComparisonSatisfied(order, op);
+}
+
+// After physical selection, reject crossed pairs as soon as both inputs
+// are available, before probing any later relations.
+export function placePairFilter(plan: SelectPlan): void {
+  const n = plan.rels.length;
+  const pd = plan.pushdown;
+  const { relationOrder: order, joinSteps } = plan.phys;
+  if (n < 3 || !pd || pd.contradiction || order.length !== n || joinSteps.length !== n - 1) return;
+  const c = postJoinFilter(plan);
+  if (c?.kind !== "or" || !plan.filter || !pushdownSafe(plan.filter)) return;
+  const pair: PushedConjunct[] = [];
+  appendNecessaryFilters(plan, c, pair);
+  if (pair.length !== 2) return;
+  const pos = Math.max(order.indexOf(pair[0]!.ri), order.indexOf(pair[1]!.ri));
+  if (pos <= 0 || pos === n - 1) return;
+  const k = joinSteps[pos - 1]!.onIndices.at(-1);
+  if (k === undefined) return;
+  const on = joinOn(plan, k);
+  if (on === null) return;
+  pd.onResidual[k] = andConjunct(on, c);
+  pd.onSplit[k] = true;
+  pd.residual = null;
+  pd.whereSplit = true;
+  pd.pairPlaced = true;
 }
 
 // Both inputs must pass their own OR. The complete predicate remains

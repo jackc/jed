@@ -56,12 +56,12 @@ EXPLAIN SELECT id, count(*) FROM p9_scale GROUP BY id
 ----
 0
 Aggregate
-groups=2 aggs=1
+groups=1 aggs=1
 200
 3001
 1
 Scan p9_scale
-Full scan; touched=2
+Full scan; touched=1
 200
 201
 

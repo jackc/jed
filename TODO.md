@@ -203,6 +203,16 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] Batch multiple exact sums, reduce page copies, skip proven integer PK
   membership tests and push safe integer identities through window partitions.
   Stop [single-reader fenced scans](spec/design/cte.md) at a finite LIMIT.
+- [x] Measure first-use phases separately with [bench:first_use](spec/design/benchmarks.md).
+  Recover synthetic row IDs from the rightmost leaf and retain only surviving
+  [join search](spec/design/planner.md) extensions.
+- [x] Stream [integer-array batches](spec/design/array-functions.md) into lateral
+  aggregates. Prune unused dependent keys, filter eligible pairs earlier and
+  recognize literal substring LIKE patterns.
+- [x] Batch [integer index aggregates](spec/design/indexes.md), cover eligible
+  extrema and reuse private page metadata for non-retaining Go scans.
+- [x] Cost grouping by key and selector before dimension joins for
+  [conditional exact sums](spec/design/planner.md).
 - [ ] Check repeated dimension joins, covering reads and top-K replacements against
   paired controls. Recheck crossover points on Go and Rust before changing prices.
 - [x] **Runtime query-compilation investigation.** → [investigation](spec/design/query-compilation-investigation.md), [experiment contract](spec/design/execution-specialization-experiments.md), [Go results](bench/go-specialization/README.md)

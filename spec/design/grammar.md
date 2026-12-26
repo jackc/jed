@@ -1862,6 +1862,11 @@ operator (one `[[operator]]` catalog row, `name = "like"`, text×text → boolea
     growth kernel ([cost.md](cost.md) §8.1 — it can double backslashes, and nests), so a
     non-constant one also charges `scalar_byte` per result byte; a constant pattern + escape
     charges nothing extra.
+- A pattern of the form `%literal%` with no interior `%`, `_` or
+  backslash may use a literal substring search over the text representation.
+  The empty interior matches every non-NULL subject. Apply this test after
+  ESCAPE rewriting, NULL propagation and any case folding. The ordinary
+  LIKE charge and NOT negation apply.
 - **`ILIKE` — case-insensitive `LIKE`** (collation Slice 3e). `x ILIKE p` / `x NOT ILIKE p` is `LIKE`
   with both operands **simple-lowercased** first — ASCII-only when no Unicode property bundle is
   loaded, full simple (1:1) Unicode mappings when one is ([collation.md §16](collation.md)). Simple

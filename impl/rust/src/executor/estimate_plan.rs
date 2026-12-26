@@ -80,7 +80,9 @@ fn repeat_inner(
             root.units[UNIT_INDEX_FETCH] = reads;
         }
         // Only a base-table leaf is eligible.
-        inner.nodes[0] = root.clone();
+        if let Some(scan) = inner.nodes.first_mut() {
+            *scan = root.clone();
+        }
     } else {
         for node in &mut inner.nodes {
             *node = node.repeated(calls);
@@ -1600,6 +1602,12 @@ impl Engine {
                 ctx,
             );
         }
+        if outer.nodes.is_empty() {
+            return EstimatedPlan {
+                root,
+                nodes: Vec::new(),
+            };
+        }
         EstimatedPlan::parent(root, &[outer, &inner])
     }
 
@@ -1612,7 +1620,11 @@ impl Engine {
         outer: &PlanEstimate,
         inner: &EstimatedPlan,
     ) -> PlanEstimate {
-        let outer = EstimatedPlan::leaf(outer.clone());
+        // The search compares roots. Build reporting nodes only for a selected plan.
+        let outer = EstimatedPlan {
+            root: outer.clone(),
+            nodes: Vec::new(),
+        };
         self.estimate_nway_join_step(sp, order, step, &outer, inner, None)
             .root
     }
@@ -1624,7 +1636,9 @@ impl Engine {
         sp: &SelectPlan,
         ordinal: usize,
     ) -> EstimatedPlan {
-        self.estimate_relation(sp, ordinal, None)
+        let mut leaf = self.estimate_relation(sp, ordinal, None);
+        leaf.nodes = Vec::new();
+        leaf
     }
 
     fn estimate_two_relation_join(

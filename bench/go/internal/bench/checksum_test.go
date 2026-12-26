@@ -16,3 +16,26 @@ func TestChecksumVector(t *testing.T) {
 		t.Errorf("checksum: got %s, want dd6e60407d30d28b", got)
 	}
 }
+
+func TestComparisonModes(t *testing.T) {
+	for _, values := range [][]int64{{1, 2, 1}, {2, 1, 1}} {
+		c := NewChecksum()
+		c.unordered = true
+		for _, n := range values {
+			c.Int(n)
+			c.EndRow()
+		}
+		if got := c.Hex(); got != "eb50964857fd3e2a" {
+			t.Errorf("unordered rows %v: %s", values, got)
+		}
+	}
+	for _, s := range []string{"-0.07574654", "-0.07574654042243263"} {
+		c := NewChecksum()
+		c.realText = true
+		c.Text(s)
+		c.EndRow()
+		if got := c.Hex(); got != "3ceb147d8c844804" {
+			t.Errorf("real text %s: %s", s, got)
+		}
+	}
+}

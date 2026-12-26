@@ -1,0 +1,52 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Measure handle open, session, preparation, cursor startup and drain on medium tracker reads"
+#MISE depends=["ts:lock_build"]
+#USAGE flag "--passes <n>" help="Independent opens per report and core, including the cold process sample (default 9)"
+
+require "open3"
+require_relative "../../scripts/lib/bench_run"
+require_relative "../../scripts/lib/bundle_setup"
+require "toml-rb"
+
+path = "bench/data/workloads/workload_issues_medium.jed"
+abort "Run bench:workloads issues with medium indexed data first" unless File.file?(path) && File.file?("#{path}.fingerprint")
+passes = Integer(ENV.fetch("usage_passes", "9"), 10)
+abort "Expected 1 to 1000 passes" unless (1..1000).cover?(passes)
+limits = BenchRun.limits(true, "512")
+env = limits.to_h { |key, value| [key.upcase, value.to_s] }
+sql = TomlRB.load_file("bench/workloads/issues/queries.toml")
+cases = sql.fetch("queries").slice("dashboard").merge(sql.fetch("reports").slice("team_cte", "team_flat", "triage", "release"))
+drivers = {"go"=>["bench/go/bin/first-use"], "rust"=>["bench/rust/target/release/first-use"], "ts"=>["node","bench/ts/src/first-use.ts"]}
+
+BenchRun.lock do
+  Tasks.sh("go", "build", "-o", "bin/", "./cmd/first-use", chdir: "bench/go", env: {"CGO_ENABLED"=>"0"})
+  Tasks.sh("cargo", "build", "--release", "--locked", "--quiet", "--manifest-path", "bench/rust/Cargo.toml", "--bin", "first-use")
+  dir = "bench/results/first-use-#{Tasks.stamp}-#{Process.pid}"
+  FileUtils.mkdir_p(dir)
+  warn "Results in #{dir}"
+  BenchRun.write("#{dir}/run.json", JSON.pretty_generate(BenchRun.source.merge(
+    limits: limits, passes: passes, cases: cases, fingerprint: File.read("#{path}.fingerprint").strip)))
+  report = [%w[case core pass open_ns session_ns prepare_ns start_ns drain_ns reuse_start_ns reuse_drain_ns
+               fresh_prepare_ns fresh_start_ns fresh_drain_ns rows checksum cost].join("\t")]
+  cases.each do |name, query|
+    answer = nil
+    drivers.each do |lang, cmd|
+      out, err, status = Open3.capture3(env, *cmd, path, query, passes.to_s)
+      abort "#{lang} #{name} failed: #{err}" unless status.success?
+      lines = out.lines
+      abort "Missing #{lang} samples" unless lines.length == passes
+      lines.each_with_index do |line, i|
+        fields = line.chomp.split("\t")
+        abort "Malformed sample" unless fields.length == 20
+        first, reuse, fresh = fields.drop(2).each_slice(6).to_a
+        answer ||= first.last(3)
+        abort "#{lang} #{name} rows, checksum or cost changed" unless
+          [first, reuse, fresh].all? { |sample| sample.last(3) == answer }
+        report << [name, lang, i, *fields.first(2), *first.first(3), *reuse[1,2], *fresh.first(3), *answer].join("\t")
+      end
+    end
+    BenchRun.write("#{dir}/report.tsv", report.join("\n")+"\n")
+  end
+  puts report
+end

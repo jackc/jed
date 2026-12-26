@@ -101,6 +101,7 @@ mod existence;
 mod fold;
 mod hash_join;
 mod pipeline;
+mod unnest_aggregate;
 pub(crate) use hash_join::*;
 mod estimate_plan;
 mod execute;
@@ -924,6 +925,10 @@ impl ActualCostProfile {
     // A dynamic relation is visited once per outer row. Keep a single
     // total per relation ordinal, even for a repeated self join.
     fn observe_scan(&mut self, ri: usize, input: usize, output: usize) {
+        self.observe_scan_loops(ri, input as i64, output as i64, 1);
+    }
+
+    fn observe_scan_loops(&mut self, ri: usize, input: i64, output: i64, loops: i64) {
         let Some(frame) = self.frames.last_mut() else {
             return;
         };
@@ -931,9 +936,9 @@ impl ActualCostProfile {
             frame.scans.resize(ri + 1, ScanTotals::default());
         }
         let scan = &mut frame.scans[ri];
-        scan.input += input as i64;
-        scan.output += output as i64;
-        scan.loops += 1;
+        scan.input += input;
+        scan.output += output;
+        scan.loops += loops;
     }
 
     fn scan_totals(&self, ri: usize) -> ScanTotals {

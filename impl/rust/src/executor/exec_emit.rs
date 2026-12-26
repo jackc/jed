@@ -616,6 +616,12 @@ impl Engine {
         // empty input.
         let fast = !plan.where_contradiction();
         if fast
+            && plan.is_agg
+            && let Some(col) = self.unnest_aggregate_column(plan)
+        {
+            return outline(|| self.aggregate_unnest(plan, col, &env, meter));
+        }
+        if fast
             && let [Some(ScanBound::Index(ib))] = plan.phys.rel_bounds.as_slice()
             && (ib.count_only || ib.sum_column.is_some())
             && exact_endpoints(ib, params, outer)
@@ -634,7 +640,11 @@ impl Engine {
                     let table = snap.store(&rel.table_name);
                     let fetch = table.height() as i64 * COSTS.page_read + COSTS.index_fetch;
                     let pk_width = table.shape().key_len;
-                    let mut slots = table.index_slots();
+                    let mut slots = table.integer_index_slots(if ib.sum_column.is_some() {
+                        pk_width
+                    } else {
+                        0
+                    });
                     let mut key = Vec::new();
                     let nodes = store.overlap_node_count(&bound);
                     store.store_scan(bound, false).fold_prefix(
@@ -642,29 +652,48 @@ impl Engine {
                         &mut |leaf, range| {
                             if let Some(col) = ib.sum_column {
                                 let ty = table.col_types()[col].scalar();
-                                for (j, i) in range.enumerate() {
-                                    if j % 32 == 0 {
-                                        meter.checkpoint()?;
-                                    }
-                                    let entry = leaf.key_into(i, &mut key);
-                                    let pk = ib.gather_key(entry, prefix, pk_width);
-                                    let (node, slot) = slots.locate(pk)?;
-                                    let mut charge = fetch + COSTS.storage_row_read + accumulate;
-                                    if let Some(x) = node.integer_at(slot, col, ty) {
-                                        if decimal {
-                                            let work = total.add(x)?;
-                                            extra += work;
-                                            charge += work;
-                                        } else {
-                                            sum = Some(
-                                                sum.unwrap_or(0)
-                                                    .checked_add(x)
-                                                    .ok_or_else(|| overflow(ScalarType::Int64))?,
-                                            );
+                                let minimum = prefix + ib.suffix.len() + pk_width;
+                                let unit = fetch + COSTS.storage_row_read + accumulate;
+                                for start in range.clone().step_by(32) {
+                                    meter.checkpoint()?;
+                                    let mut work = 0;
+                                    let mut hits = 0;
+                                    // Preserve entry order and charge the completed prefix
+                                    // even if a point lookup or checked transition fails.
+                                    let result = (|| -> Result<()> {
+                                        for i in start..range.end.min(start + 32) {
+                                            let pk = leaf
+                                                .packed
+                                                .as_ref()
+                                                .and_then(|p| p.index_suffix(i, pk_width, minimum))
+                                                .unwrap_or_else(|| {
+                                                    ib.gather_key(
+                                                        leaf.key_into(i, &mut key),
+                                                        prefix,
+                                                        pk_width,
+                                                    )
+                                                });
+                                            if let Some(x) = slots.integer(pk, col, ty)? {
+                                                if decimal {
+                                                    work += total.add(x)?;
+                                                } else {
+                                                    sum = Some(
+                                                        sum.unwrap_or(0)
+                                                            .checked_add(x)
+                                                            .ok_or_else(|| {
+                                                                overflow(ScalarType::Int64)
+                                                            })?,
+                                                    );
+                                                }
+                                            }
+                                            hits += 1;
                                         }
-                                    }
-                                    count += 1;
-                                    meter.charge(charge);
+                                        Ok(())
+                                    })();
+                                    count += hits;
+                                    extra += work;
+                                    meter.charge(hits * unit + work);
+                                    result?;
                                 }
                             } else {
                                 meter.checkpoint()?;
@@ -2715,7 +2744,6 @@ impl Engine {
                         &bound,
                         prefix.len(),
                         mask,
-                        None,
                     )?;
                     (entries, pages, slabs, fetches)
                 }

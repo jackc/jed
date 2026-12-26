@@ -368,7 +368,8 @@ exactly the property cost requires.
   full table when unbounded; the in-range records for a bounded scan, so a point lookup pays only
   *its* record's chains and a miss pays none — and a query that never references the spilled
   column pays nothing for it, however many records it admits). The touched set is **static**
-  (below), so the charge normally stays an up-front block (see blocking top-k below)
+  (below), so the charge normally stays an up-front block (see blocking top-k
+  and streaming lateral aggregation below)
   that does **not** short-circuit under `LIMIT`
   (see "LIMIT short-circuit"; tightening to the rows actually emitted is a possible later
   refinement, exactly like the leaves-actually-faulted note there). The chain page count is
@@ -829,7 +830,9 @@ aggregate, including accompanying COUNT(*) calls. Exact decimal SUM
 adds the ordinary `decimal_work` for each non-NULL transition in entry
 order. All fold work belongs to Aggregate, including that decimal work.
 Check cost and cancellation before each group of up to 32 hits within
-a leaf. Charge the overlapping index pages after the walk as for COUNT.
+a leaf. The debits within one group can be combined. On an error, debit
+the successful prefix before propagating it. Charge the overlapping
+index pages after the walk as for COUNT.
 Charge the aggregate row as usual, with no materialized input rows.
 
 A SELECT gather over a single secondary interval (excluding extremum
@@ -2034,6 +2037,15 @@ are evaluated once up front, each charging its own `operator_eval`. The numeric 
 before each element (guarded) and for the step add after it, W per the compare / `+` rows below;
 it is zero for values of at most four aligned digits. So `generate_series(100000.5, 100002.5)`
 costs 3 `generated_row` + 3 `row_produced` + 4 compares × 1 + 3 adds × 1 = **13**.
+
+For [streaming lateral aggregation](array-functions.md#9-af3--the-unnestanyarray-set-returning-function)
+charge the full scan's structural pages up front from the resident tree.
+After each guarded `storage_row_read`, charge that record's touched overflow pages
+and decompression slabs from the stored tags. Check any nonzero charge before
+fetching or decompressing the array. This avoids a separate unguarded pass to
+count the units. The scan owns all of these costs, with the same total as the
+ordinary full scan. The generation guard and debit operate on bounded batches
+within a single array.
 
 `generated_row` meters **generation**; `row_produced` meters **emission** into the final result.
 They are deliberately distinct and **diverge under `WHERE` / `LIMIT`**: a generated row that a

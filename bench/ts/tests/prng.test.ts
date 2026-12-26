@@ -46,6 +46,39 @@ test("checksum pinned vector", () => {
   assert.equal(c.hex(), "dd6e60407d30d28b");
 });
 
+test("unordered checksum counts each row including duplicates", () => {
+  for (const rows of [[1n, 2n, 1n], [2n, 1n, 1n]]) {
+    const c = new Checksum({ unorderedRows: true });
+    assert.equal(c.hex(), "0000000000000000");
+    for (const value of rows) {
+      c.int(value);
+      c.endRow();
+    }
+    assert.equal(c.hex(), "eb50964857fd3e2a");
+  }
+});
+
+test("real text checksum uses binary32 bits and preserves integer and NULL fields", () => {
+  for (const value of ["-0.07574654", "-0.07574654042243263"]) {
+    const single = new Checksum({ realText: 1 });
+    single.text(value);
+    single.endRow();
+    assert.equal(single.hex(), "3ceb147d8c844804");
+    const c = new Checksum({ realText: 2 });
+    c.int(7n);
+    c.text(value);
+    c.null();
+    c.endRow();
+    assert.equal(c.hex(), "b5cef4def0777ed8");
+    const wasm = new Checksum({ realText: 2 });
+    wasm.renderedRow(["7", value, null]);
+    assert.equal(c.hex(), wasm.hex());
+  }
+  for (const value of ["", "NaN", "1.23x", "1e39"]) {
+    assert.throws(() => new Checksum({ realText: 1 }).text(value), /finite real text/);
+  }
+});
+
 test("text draw stays in contract", () => {
   const p = new Prng(1n);
   const s = p.text(8n, 32n);

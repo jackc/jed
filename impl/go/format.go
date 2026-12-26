@@ -1769,7 +1769,7 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 	snap.txid = mt.txid
 	// Bound before any store is registered, so every store takes this file's capacities.
 	snap.storePaging = paging
-	statisticsExpected := make(map[string][3]int)
+	statisticsExpected := make(map[statisticsGroupKey][3]int)
 	var loadedViews []*viewDef
 	// v25: the free-list is read from the persisted chain (below), not reconstructed by a reachability
 	// walk — so the catalog + skeleton load no longer tracks a reached set. The live count is the meta's
@@ -2011,16 +2011,19 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 			}
 			store.setSkeleton(root, rowCount, true)
 			if !hasPK {
-				// No-PK rowid reconstruction faults the leaves to find the largest key; only for
-				// keyless tables (most have a PK), bounded by the pool. tableRoot != 0 ⇒ non-empty.
-				keys, _, err := store.rows.inorder(store.leafSrc())
-				if err != nil {
-					return nil, err
+				// Rowids increase in key order. A delete can leave gaps, so
+				// read the last key instead of deriving it from rowCount.
+				leaf := root
+				for !leaf.isLeaf() {
+					leaf, err = resolveChild(leaf.children[len(leaf.children)-1], store.leafSrc())
+					if err != nil {
+						return nil, err
+					}
 				}
-				if len(keys) == 0 {
+				if leaf.keyLen() == 0 {
 					return nil, newError(DataCorrupted, "non-empty table tree holds no rows")
 				}
-				last := keys[len(keys)-1]
+				last := leaf.keyAt(leaf.keyLen() - 1)
 				if len(last) != 8 || decodeInt(scalarInt64, last) == math.MaxInt64 {
 					return nil, newError(DataCorrupted, "table rowid key out of range")
 				}
@@ -2063,16 +2066,7 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 		return nil, newError(DataCorrupted, "a table state entry names no table")
 	}
 	for groupKey, counts := range statisticsExpected {
-		separator := strings.LastIndexByte(groupKey, 0)
-		if separator < 0 {
-			return nil, newError(DataCorrupted, "invalid statistics group key")
-		}
-		tableKey := groupKey[:separator]
-		var column int
-		if _, err := fmt.Sscanf(groupKey[separator+1:], "%d", &column); err != nil {
-			return nil, newError(DataCorrupted, "invalid statistics group key")
-		}
-		statistics := snap.columnStatistics(tableKey, column)
+		statistics := snap.columnStatistics(groupKey.table, groupKey.column)
 		termCount := 0
 		if statistics != nil && statistics.Terms != nil {
 			termCount = len(statistics.Terms.Entries)
@@ -4974,13 +4968,19 @@ func decodeStatisticsValue(buf []byte, pos *int, s *snapshot, tableKey string, c
 	// The estimator ignores these facts and upgradeCollations clears them. A custom-key type without
 	// its host code (host-types.md §9) has no key at all: its values are kept unkeyed and unchecked
 	// for order, so the database still opens.
-	if len(encodeValue(colType, value))-1 > statisticsMaxValueBytes || len(key) > statisticsMaxValueBytes {
+	// The length-bounded encoded bytes already matched the canonical form.
+	if len(key) > statisticsMaxValueBytes {
 		return statisticsValue{}, newError(DataCorrupted, "oversized persisted statistics value")
 	}
 	return statisticsValue{Value: value, Key: key}, nil
 }
 
-func decodeStatisticsEntry(buf []byte, pos *int, s *snapshot, expected map[string][3]int) error {
+type statisticsGroupKey struct {
+	table  string
+	column int
+}
+
+func decodeStatisticsEntry(buf []byte, pos *int, s *snapshot, expected map[statisticsGroupKey][3]int) error {
 	subkind, err := readU8(buf, pos)
 	if err != nil {
 		return err
@@ -5006,7 +5006,7 @@ func decodeStatisticsEntry(buf []byte, pos *int, s *snapshot, expected map[strin
 	// An unavailable custom-key column's values carry no key (decodeStatisticsValue): skip the
 	// key-order checks as for a skewed collation.
 	collationSkewed = collationSkewed || table.Columns[column].Type.customKeyUnavailable()
-	groupKey := fmt.Sprintf("%s\x00%d", tableKey, column)
+	groupKey := statisticsGroupKey{tableKey, column}
 	switch subkind {
 	case 0:
 		if _, exists := expected[groupKey]; exists {
@@ -6145,12 +6145,24 @@ type leafBacking uint8
 const (
 	sharedLeafBlock leafBacking = iota // retained by the store
 	ownedLeafBlock                     // a fresh, independent read
-	windowLeafBlock                    // valid only until the cursor advances
+	windowLeafBlock                    // detach before publishing the node
+	foldLeafBlock                      // no publication, immediate scalar fold only
 )
 
+// A private fold reuses one set of views. Neither the node nor its
+// descriptors ever enter the pool or a single-flight result.
+type foldLeafScratch struct {
+	node       pnode
+	packed     packedLeaf
+	dirs       paxLeaf
+	regions    []paxRegion
+	exceptions []paxExceptions
+}
+
 // A cursor scans a single immutable set of columns. Compute layout facts
-// on its first miss. Neither page validation nor page bytes are shared here.
+// on its first miss. Never cache validation results between pages.
 type scanLeafLayout struct {
+	scratch *foldLeafScratch
 	columns []paxColumn
 	keyNeed int // minimum length of every key, including any shared prefix
 }
@@ -6258,7 +6270,7 @@ func parsePaxLeafBlock(payload []byte, n int, colTypes []colType, backing leafBa
 	if colRegions > len(payload) {
 		return nil, newError(DataCorrupted, "PAX leaf column directory overruns page")
 	}
-	if backing != sharedLeafBlock {
+	if backing == windowLeafBlock || backing == ownedLeafBlock {
 		used := int(binary.BigEndian.Uint16(payload[colRegions-dw:]))
 		if used < colRegions || used > len(payload) {
 			return nil, newError(DataCorrupted, "PAX leaf column region out of range")
@@ -6274,7 +6286,18 @@ func parsePaxLeafBlock(payload []byte, n int, colTypes []colType, backing leafBa
 	}
 	keyEnd := payload[keyDir:keyBlob]
 	keyBytes := payload[keyBlob:colDir]
-	regions := make([]paxRegion, k)
+	var scratch *foldLeafScratch
+	var regions []paxRegion
+	if backing == foldLeafBlock {
+		if layout.scratch == nil {
+			layout.scratch = &foldLeafScratch{regions: make([]paxRegion, k)}
+		}
+		scratch = layout.scratch
+		clear(scratch.exceptions) // release any previous private block
+		regions = scratch.regions // Each validated region overwrites its whole slot.
+	} else {
+		regions = make([]paxRegion, k)
+	}
 	start := int(start16)
 	for c := range colTypes {
 		end16, err := readU16(payload, &colPos)
@@ -6363,7 +6386,14 @@ func parsePaxLeafBlock(payload []byte, n int, colTypes []colType, backing leafBa
 		}
 		if fixed && flags == regionPFOR && column.canFOR {
 			// Base plus offsets with exceptions (leaf_pfor.go), read in place.
-			r, err := parsePFOR(payload, p, end, n, w)
+			var exc *paxExceptions
+			if scratch != nil {
+				if scratch.exceptions == nil {
+					scratch.exceptions = make([]paxExceptions, k)
+				}
+				exc = &scratch.exceptions[c]
+			}
+			r, err := parsePFORInto(payload, p, end, n, w, exc)
 			if err != nil {
 				return nil, err
 			}
@@ -6451,7 +6481,14 @@ func parsePaxLeafBlock(payload []byte, n int, colTypes []colType, backing leafBa
 		}
 		start = end
 	}
-	return &paxLeaf{keyBlob: keyBytes, keyEnd: keyEnd, regions: regions, dw: dw, keyLen: keyLen, keyPrefix: keyPrefix, n: n, keyStored: keyStored, payload: payload, end: start}, nil
+	var leaf *paxLeaf
+	if scratch != nil {
+		leaf = &scratch.dirs
+	} else {
+		leaf = &paxLeaf{}
+	}
+	*leaf = paxLeaf{keyBlob: keyBytes, keyEnd: keyEnd, regions: regions, dw: dw, keyLen: keyLen, keyPrefix: keyPrefix, n: n, keyStored: keyStored, payload: payload, end: start}
+	return leaf, nil
 }
 
 // key returns record i's key: a borrowed span of the retained page block, or, when the page stores a
@@ -6986,7 +7023,7 @@ func (p *packedLeaf) valueResolved(c, i int) (Value, error) {
 		return Value{}, err
 	}
 	pos := 0
-	if len(vb) > 0 && vb[0] == 0x00 {
+	if len(vb) > 0 && vb[0] == 0x00 && !stringPayload(ty) {
 		pos = 1
 		return readInlineBody(ty, vb, &pos, decodeConstruct)
 	}
@@ -7065,6 +7102,14 @@ func decodeLeafWithLayout(block []byte, pageID pageRef, colTypes []colType, pagi
 	leaf, err := parsePaxLeafBlock(pg.payload, n, colTypes, backing, layout)
 	if err != nil {
 		return nil, err
+	}
+	if backing == foldLeafBlock {
+		// Admission is already exhausted. Count one logical block of
+		// progress without measuring this unpublished scratch node.
+		scratch := layout.scratch
+		scratch.packed = packedLeaf{dirs: leaf, colTypes: colTypes, paging: paging, cap: paging.cap(), n: n, held: len(block)}
+		scratch.node = pnode{packed: &scratch.packed, page: pageID.page, tag: pageID.tag}
+		return &scratch.node, nil
 	}
 	held := heapAllocSize(cap(block))
 	if &leaf.payload[0] != &pg.payload[0] { // detached, no page header or unused tail

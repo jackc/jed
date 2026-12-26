@@ -1,0 +1,84 @@
+# Jed's native profile and cost ceiling on a shared exact subtotal.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.set_returning, query.qualified_column, query.join_inner, query.join_left, query.where_eq, query.aggregates, query.group_by, query.order_by, query.order_by_keys, expr.case, expr.arithmetic, cast.explicit, types.i32, types.i64, types.decimal, types.text, null.three_valued, maintenance.analyze, query.explain, query.explain_analyze, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE area (id integer PRIMARY KEY, district text)
+
+statement ok
+CREATE TABLE charges (id integer PRIMARY KEY, area_id integer, channel bigint, cents bigint)
+
+statement ok
+INSERT INTO area VALUES (1,'north'),(2,'north'),(3,'west'),(4,NULL),(5,'empty'),(6,'wide'),(7,'wide')
+
+statement ok
+INSERT INTO charges SELECT g,g%4+1,g%3,CASE WHEN g%7=0 THEN NULL ELSE g-500 END FROM generate_series(1,1000) g
+
+# First wide subtotal exceeds bigint, then it cancels across dimension keys.
+# The second would also overflow, but its join key has no match.
+statement ok
+INSERT INTO charges VALUES (1001,6,1,9223372036854775807),(1002,6,1,9223372036854775807),(1003,7,1,-9223372036854775808),(1004,8,2,9223372036854775807),(1005,8,2,9223372036854775807),(1006,5,1,NULL),(1007,NULL,1,333),(1008,4,NULL,44)
+
+statement ok
+ANALYZE area
+
+statement ok
+ANALYZE charges
+
+# One bare exact SUM reduces every fact before joining and evaluating CASE.
+# max_cost: 100000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT d.district,CAST(SUM(CASE WHEN channel=1 THEN cents ELSE 0 END) AS bigint) AS a,CAST(SUM(CASE WHEN channel=2 THEN cents ELSE 0 END) AS bigint) AS b FROM charges f JOIN area d ON d.id=f.area_id GROUP BY d.district ORDER BY d.district NULLS LAST
+----
+0
+Analyze
+cost=2679 rows=5
+1
+2456
+2679
+1
+Sort
+keys=1
+1
+2456
+2679
+2
+Aggregate
+groups=1 aggs=2
+1
+2445
+2606
+3
+Hash Join
+inner; keys=1; on:conjuncts=1
+1
+2420
+2387
+4
+Subquery f
+-
+25
+2342
+2271
+5
+Aggregate
+groups=2 aggs=1
+25
+2342
+2271
+6
+Scan charges
+Full scan; touched=3
+1008
+1009
+1009
+4
+Scan area
+Full scan; touched=2
+7
+8
+8
+
+# Resource ceilings still apply within the partial aggregate.
+# max_cost: 500
+statement error 54P01
+SELECT d.district,CAST(SUM(CASE WHEN channel=1 THEN cents ELSE 0 END) AS bigint) AS a,CAST(SUM(CASE WHEN channel=2 THEN cents ELSE 0 END) AS bigint) AS b FROM charges f JOIN area d ON d.id=f.area_id GROUP BY d.district ORDER BY d.district NULLS LAST

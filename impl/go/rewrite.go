@@ -21,6 +21,73 @@ package jed
 
 import "slices"
 
+// The resolver makes every PK-dependent column groupable. For simple grouped
+// outputs we can discard unused dependent keys before choosing scan columns.
+// Only grouped-row slots move. Aggregate inputs remain in source coordinates.
+func pruneDependentGroupKeys(p *selectPlan, explicit int) {
+	width := len(p.groupKeys)
+	if explicit == width || len(p.groupSets) != 1 || !slices.Equal(p.groupSets[0].keyCols, p.groupKeys) ||
+		len(p.groupExprs) != 0 || len(p.groupingSpecs) != 0 || p.hasWindow || p.having != nil {
+		return
+	}
+	for _, a := range p.aggSpecs {
+		if a.plan == planMode || a.osaFrac != nil || a.hypo != nil || a.host != nil {
+			return
+		}
+	}
+	used := make([]bool, width)
+	mark := func(i int) {
+		if i < width {
+			used[i] = true
+		}
+	}
+	outputs := [][]*rExpr{p.projections, p.orderExprs}
+	for _, exprs := range outputs {
+		for _, e := range exprs {
+			if e.kind != reColumn {
+				return
+			}
+			mark(e.index)
+		}
+	}
+	for _, key := range p.order {
+		mark(key.idx)
+	}
+	position := make([]int, width)
+	keys := p.groupKeys[:0]
+	for i, col := range p.groupKeys {
+		if i < explicit || used[i] {
+			position[i] = len(keys)
+			keys = append(keys, col)
+		}
+	}
+	if len(keys) == width {
+		return
+	}
+	rebase := func(i int) int {
+		if i < width {
+			return position[i]
+		}
+		return i - (width - len(keys))
+	}
+	for _, exprs := range outputs {
+		for i, e := range exprs {
+			if idx := rebase(e.index); idx != e.index {
+				// ORDER BY and the projection may share a resolved expression.
+				col := *e
+				col.index = idx
+				exprs[i] = &col
+			}
+		}
+	}
+	for i := range p.order {
+		p.order[i].idx = rebase(p.order[i].idx)
+	}
+	p.groupKeys = keys
+	p.groupSets[0].keyCols = keys
+	p.groupSets[0].slotSrc = p.groupSets[0].slotSrc[:len(keys)]
+}
+
 // wherePushdown is the stage-2 predicate split. relFilters / relLocal hold one entry per relation
 // (nil: nothing scan-pushed); residual is the post-join WHERE when whereSplit (nil when every
 // conjunct moved); onResidual[k] is join k's remaining ON when onSplit[k].
@@ -510,6 +577,38 @@ func literalComparisonFalse(c *rExpr) bool {
 	}
 	order, ok := estimatorLiteralCmp(lhs, rhs)
 	return ok && !estimatorComparisonSatisfied(order, c.op)
+}
+
+// Once physical order is fixed, the exact disjunction can reject crossed
+// pairs at the first step with both inputs, before probing any later tables.
+func placePairFilter(plan *selectPlan) {
+	n := len(plan.rels)
+	pd, order := plan.pushdown, plan.phys.relationOrder
+	if n < 3 || pd == nil || pd.contradiction || len(order) != n || len(plan.phys.joinSteps) != n-1 {
+		return
+	}
+	c := plan.postJoinFilter()
+	if c == nil || c.kind != reOr || !pushdownSafe(plan.filter) {
+		return
+	}
+	pair := appendNecessaryFilters(plan, c, nil)
+	if len(pair) != 2 {
+		return
+	}
+	pos := max(slices.Index(order, pair[0].ri), slices.Index(order, pair[1].ri))
+	if pos <= 0 || pos == n-1 {
+		return
+	}
+	indices := plan.phys.joinSteps[pos-1].onIndices
+	if len(indices) == 0 {
+		return
+	}
+	k := indices[len(indices)-1]
+	if on := plan.joinOn(k); on != nil {
+		pd.onResidual[k] = andConjunct(on, c)
+		pd.onSplit[k] = true
+		pd.residual, pd.whereSplit = nil, true
+	}
 }
 
 // For (A1 AND B1) OR (A2 AND B2) each input must pass its own OR.

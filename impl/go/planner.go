@@ -824,6 +824,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		resolvedSets = append(resolvedSets, idxs)
 	}
 
+	explicitKeys := len(groupKeys)
 	// Functional-dependency grouping (aggregates.md §16, PG): when there is a SINGLE grouping set
 	// that contains every primary-key column of a base table T, T's PK functionally determines every
 	// column of T, so any T column (and expressions over them) may appear ungrouped. Make them
@@ -1504,6 +1505,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	if sel.ParenJoin {
 		plan.joinInner = parenJoinInner(tableRefs, rels, derivedPlans)
 	}
+	pruneDependentGroupKeys(plan, explicitKeys)
 	plan.relMasks = computeRelMasks(plan)
 	// ——— Stage 2: logical rewrite rules (spec/design/planner.md §3) ———
 	// The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
@@ -1552,6 +1554,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		replay = &planReplay{request: sel.request}
 	}
 	db.optimizeSelect(plan, s.rels, replay)
+	placePairFilter(plan)
 	if exactPKMembership(plan) {
 		plan.filter = nil
 	}

@@ -83,6 +83,12 @@ func (p *bufferPool) getOrLoad(page uint32, load func() (*pnode, error)) (*pnode
 // prior counts bytes traversed by this scan, including hits. A large scan
 // can keep its prefix hot without cycling the entire pool (pager.md §3).
 func (p *bufferPool) getOrLoadAfter(page uint32, prior uint64, load func() (*pnode, error)) (*pnode, error) {
+	return p.scanLoad(page, prior, false, func(bool) (*pnode, error) { return load() })
+}
+
+// Only a non-retaining fold may consume an unpublished leaf. Joining an
+// existing load is always safe because its result owns its backing.
+func (p *bufferPool) scanLoad(page uint32, prior uint64, borrow bool, load func(private bool) (*pnode, error)) (*pnode, error) {
 	p.mu.Lock()
 	if i, ok := p.index[page]; ok {
 		p.slots[i].referenced = true
@@ -95,13 +101,17 @@ func (p *bufferPool) getOrLoadAfter(page uint32, prior uint64, load func() (*pno
 		<-flight.done
 		return flight.node, flight.err
 	}
+	if borrow && prior > 0 && prior >= uint64(p.budget) {
+		p.mu.Unlock()
+		return load(true)
+	}
 	flight := &bpLoad{done: make(chan struct{})}
 	p.loading[page] = flight
 	p.mu.Unlock()
 
 	// Deliberately outside the pool mutex: distinct page faults can perform checksum and PAX parsing
 	// concurrently. sharedPaging separately serializes the short physical read against commit.
-	node, err := load()
+	node, err := load(false)
 
 	p.mu.Lock()
 	if err == nil && !flight.invalidated && (prior == 0 || prior <= uint64(p.budget) && uint64(node.residentBytes()) <= uint64(p.budget)-prior) {

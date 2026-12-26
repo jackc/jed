@@ -674,7 +674,7 @@ impl Engine {
         let mut frontiers: Vec<Vec<JoinSearchState>> = vec![Vec::new(); bucket_count];
         let first_size = if let Some(state) = prefix {
             let index = frontier_index(0, state.satisfies_query_order);
-            insert_nway_frontier(&mut frontiers[index], state);
+            insert_nway_frontier(&mut frontiers[index], &state);
             0
         } else {
             for &ordinal in island {
@@ -688,25 +688,38 @@ impl Engine {
                         nway_island_mask(&state, island),
                         state.satisfies_query_order,
                     );
-                    insert_nway_frontier(&mut frontiers[index], state);
+                    insert_nway_frontier(&mut frontiers[index], &state);
                 }
             }
             1
         };
 
+        let mut ordinal_bits = vec![0; plan.rels.len()];
+        for (i, &ordinal) in island.iter().enumerate() {
+            ordinal_bits[ordinal] = 1usize << i;
+        }
         for size in first_size..island.len() {
             for mask in 0usize..(1usize << island.len()) {
                 if mask.count_ones() as usize != size {
                     continue;
                 }
                 for ordered in [false, true] {
-                    let states = frontiers[frontier_index(mask, ordered)].clone();
-                    for state in states {
-                        for candidate in self.expand_nway_state(plan, scope, memo, &state, island) {
-                            let next_mask = nway_island_mask(&candidate, island);
-                            let index = frontier_index(next_mask, candidate.satisfies_query_order);
-                            insert_nway_frontier(&mut frontiers[index], candidate);
-                        }
+                    let states = std::mem::take(&mut frontiers[frontier_index(mask, ordered)]);
+                    for mut state in states {
+                        self.expand_nway_state(
+                            plan,
+                            scope,
+                            memo,
+                            &mut state,
+                            island,
+                            &mut |candidate| {
+                                let next_mask =
+                                    mask | ordinal_bits[*candidate.order.last().unwrap()];
+                                let index =
+                                    frontier_index(next_mask, candidate.satisfies_query_order);
+                                insert_nway_frontier(&mut frontiers[index], candidate);
+                            },
+                        );
                     }
                 }
             }
@@ -807,8 +820,12 @@ impl Engine {
                 {
                     continue 'walk;
                 }
-                // Expansions already come in canonical structural order.
-                let mut next = self.expand_nway_state(plan, scope, memo, &state, island);
+                // The greedy continuation comparison needs all candidates in tie order.
+                let mut next = Vec::new();
+                self.expand_nway_state(plan, scope, memo, &mut state, island, &mut |c| {
+                    next.push(c.clone())
+                });
+                next.sort_by(compare_nway_state);
                 let (index, best) = next
                     .iter()
                     .enumerate()
@@ -908,9 +925,10 @@ impl Engine {
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
         memo: &mut NwayInventoryMemo<'_>,
-        state: &JoinSearchState,
+        state: &mut JoinSearchState,
         allowed: &[usize],
-    ) -> Vec<JoinSearchState> {
+        offer: &mut dyn FnMut(&JoinSearchState),
+    ) {
         let n = plan.rels.len();
         let mut present = vec![false; n];
         for &ordinal in &state.order {
@@ -947,7 +965,30 @@ impl Engine {
         }
 
         // Restrict the next relation, never the algorithms for it (§10.2).
-        let mut out = Vec::new();
+        let mut matched = false;
+        // The frontier can reject a dominated extension without copying the
+        // prefix. Restore the borrowed slots before pricing its sibling.
+        let mut append = |plan: &mut SelectPlan,
+                          memo: &mut NwayInventoryMemo<'_>,
+                          inner: usize,
+                          access: JoinSearchAccess,
+                          algorithm: JoinSearchAlgorithm,
+                          on_indices: &[usize]| {
+            let estimate = state.estimate.clone();
+            state.order.push(inner);
+            state.access.push(access);
+            state.steps.push(JoinSearchStep {
+                algorithm,
+                on_indices: on_indices.to_vec(),
+            });
+            self.refresh_nway_state(plan, scope, memo, state);
+            matched = true;
+            offer(state);
+            state.steps.pop();
+            state.access.pop();
+            state.order.pop();
+            state.estimate = estimate;
+        };
         for (inner, mut inl_choices, has_hash) in extensions {
             if connected && !has_hash && inl_choices.is_empty() {
                 continue;
@@ -961,56 +1002,51 @@ impl Engine {
                 }) {
                     continue;
                 }
-                let mut candidate = state.clone();
-                candidate.order.push(inner);
-                candidate
-                    .access
-                    .push(JoinSearchAccess::Inl { identity, on_index });
-                candidate.steps.push(JoinSearchStep {
-                    algorithm: JoinSearchAlgorithm::Inl,
-                    on_indices: on_indices.clone(),
-                });
-                self.refresh_nway_state(plan, scope, memo, &mut candidate);
-                out.push(candidate);
+                append(
+                    plan,
+                    memo,
+                    inner,
+                    JoinSearchAccess::Inl { identity, on_index },
+                    JoinSearchAlgorithm::Inl,
+                    on_indices,
+                );
             }
 
             let identities = memo.scan(plan, scope, inner);
             for (identity, _) in identities.iter().cloned() {
                 if has_hash
-                    && requested.is_none_or(|step| step.accepts(inner, PlanMethod::Hash, &identity))
+                    && requested
+                        .as_ref()
+                        .is_none_or(|step| step.accepts(inner, PlanMethod::Hash, &identity))
                 {
-                    let mut candidate = state.clone();
-                    candidate.order.push(inner);
-                    candidate
-                        .access
-                        .push(JoinSearchAccess::Ordinary(identity.clone()));
-                    candidate.steps.push(JoinSearchStep {
-                        algorithm: JoinSearchAlgorithm::Hash,
-                        on_indices: on_indices.clone(),
-                    });
-                    self.refresh_nway_state(plan, scope, memo, &mut candidate);
-                    out.push(candidate);
+                    append(
+                        plan,
+                        memo,
+                        inner,
+                        JoinSearchAccess::Ordinary(identity.clone()),
+                        JoinSearchAlgorithm::Hash,
+                        on_indices,
+                    );
                 }
-                if requested.is_some_and(|step| !step.accepts(inner, PlanMethod::Nested, &identity))
+                if requested
+                    .as_ref()
+                    .is_some_and(|step| !step.accepts(inner, PlanMethod::Nested, &identity))
                 {
                     continue;
                 }
-                let mut candidate = state.clone();
-                candidate.order.push(inner);
-                candidate.access.push(JoinSearchAccess::Ordinary(identity));
-                candidate.steps.push(JoinSearchStep {
-                    algorithm: JoinSearchAlgorithm::Nested,
-                    on_indices: on_indices.clone(),
-                });
-                self.refresh_nway_state(plan, scope, memo, &mut candidate);
-                out.push(candidate);
+                append(
+                    plan,
+                    memo,
+                    inner,
+                    JoinSearchAccess::Ordinary(identity),
+                    JoinSearchAlgorithm::Nested,
+                    on_indices,
+                );
             }
         }
-        if requested.is_some() && !out.is_empty() {
+        if requested.is_some() && matched {
             memo.matched = state.order.len() + 1;
         }
-        out.sort_by(compare_nway_state);
-        out
     }
 
     /// Each candidate already carries its prefix estimate. Install only the
@@ -1355,7 +1391,7 @@ fn frontier_index(mask: usize, ordered: bool) -> usize {
     mask * 2 + usize::from(ordered)
 }
 
-fn insert_nway_frontier(frontier: &mut Vec<JoinSearchState>, candidate: JoinSearchState) {
+fn insert_nway_frontier(frontier: &mut Vec<JoinSearchState>, candidate: &JoinSearchState) {
     let candidate_cost = candidate.estimate.cost();
     let candidate_rows = candidate.estimate.rows;
     let candidate_logical = candidate.estimate.logical_rows;
@@ -1371,7 +1407,7 @@ fn insert_nway_frontier(frontier: &mut Vec<JoinSearchState>, candidate: JoinSear
             || (prior_cost == candidate_cost
                 && prior.estimate.rows == candidate_rows
                 && prior.estimate.logical_rows == candidate_logical
-                && compare_nway_state(prior, &candidate) != std::cmp::Ordering::Greater)
+                && compare_nway_state(prior, candidate) != std::cmp::Ordering::Greater)
     }) {
         return;
     }
@@ -1381,7 +1417,7 @@ fn insert_nway_frontier(frontier: &mut Vec<JoinSearchState>, candidate: JoinSear
             && candidate_rows <= prior.estimate.rows
             && candidate_logical <= prior.estimate.logical_rows)
     });
-    frontier.push(candidate);
+    frontier.push(candidate.clone());
     frontier.sort_by(compare_nway_state);
 }
 

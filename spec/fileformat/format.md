@@ -837,7 +837,7 @@ The structural invariant is exact and checked at catalog load:
 
 A mismatch is `XX001` without an eager leaf recount; the checksum-protected catalog value is trusted
 otherwise. This keeps open O(interior spine). The existing no-primary-key exception remains:
-reconstructing the next synthetic rowid still faults leaves to find the maximum key, independently
+reconstructing the next synthetic rowid reads the rightmost leaf to find the maximum key, independently
 of row-count loading. A v27 table entry has no count tail, so v28 is the normal pre-1.0 clean break;
 readers accept only the exact current version and all goldens move atomically.
 
@@ -1193,7 +1193,7 @@ the persisted chain, the *last* reason open touched every leaf — summing the p
 each leaf header — is replaced in v28 by the exact catalog `row_count`, so `read_skeleton` builds the
 interior skeleton without reading the leaf level ([../design/storage.md §6](../design/storage.md)). A
 **no-PK** table is the lone exception:
-its synthetic rowid is reconstructed as `max key + 1`, which still faults its leaves.
+its synthetic rowid is reconstructed as `max key + 1` from the rightmost leaf.
 
 ## Conventions
 
@@ -3103,8 +3103,10 @@ The present-**inline-plain** body depends on the type:
 **Rowid reconstruction (no-PK tables).** The synthetic rowid is allocated from a **monotonic
 counter** that is never reused. It is **not stored** — on load it is set to `max(rowid) + 1`
 over the table's persisted keys (0 for an empty table), exact because a no-PK key is a bare
-`i64` rowid and the rowids issued are `0, 1, 2, …`. Walking the B-tree in key order yields
-the rowids in ascending order; the largest is the rightmost leaf's last key.
+`i64` rowid. The largest is the rightmost leaf's last key. Follow the last child
+at each level and use the ordinary verified leaf and key readers, including
+the key prefix. A missing key, a length other than eight or a successor
+outside `i64` is `XX001`. No row payload is needed.
 
 ### Large values (overflow pages + compression, v3)
 

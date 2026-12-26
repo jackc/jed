@@ -196,6 +196,13 @@ A byte-bounded cache mapping `page_id → decoded page`, with:
   The counter belongs to the traversal and resets on a new scan. Point lookups
   and batched page-service prefetch keep ordinary admission. Neither cache
   hits nor skipped insertions change the logical scan, charges or checkpoints.
+  A synchronous fold retaining only immediate scalar values may use a
+  cursor-private decoder after its admission budget is exhausted. Consult
+  existing hits and in-flight loads first. A private miss may borrow the
+  current window and reuse its descriptors only until the next fault.
+  Never publish these views to the pool, another reader, or a consumer
+  that can retain deferred values, rows, keys or other references into a
+  page. All checksum, authentication and directory checks still apply.
 - **Adjacent file reads.** A scan may combine consecutive file pages named
   by the B-tree's bounded read-ahead hint into one positioned read on a
   cache miss. Keep at most 64 KiB of raw read-ahead per active cursor,

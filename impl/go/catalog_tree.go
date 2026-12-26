@@ -315,16 +315,18 @@ func catScan(store *tableStore, prefix []byte) ([]catEntry, error) {
 		b = keyBound{lo: prefix, loInc: true, hi: prefixEnd(prefix)}
 	}
 	var out []catEntry
-	err := store.ScanRange(b, func(key []byte, row storedRow) (bool, error) {
-		full, err := store.resolveAll(row)
+	// Each catalog record has one bytea column. Resolve it directly,
+	// retaining the ordinary checks for compressed and external values.
+	_, _, err := store.rows.foldScan(b, store.leafSrc(), func(n *pnode, i int) error {
+		body, err := n.colAtResolved(i, 0)
 		if err != nil {
-			return false, err
+			return err
 		}
-		if len(full) != 1 || !full[0].isBytea() {
-			return false, newError(DataCorrupted, "malformed catalog tree entry")
+		if !body.isBytea() {
+			return newError(DataCorrupted, "malformed catalog tree entry")
 		}
-		out = append(out, catEntry{key: append([]byte(nil), key...), body: []byte(full[0].str())})
-		return true, nil
+		out = append(out, catEntry{key: append([]byte(nil), n.keyAt(i)...), body: []byte(body.str())})
+		return nil
 	})
 	return out, err
 }
@@ -1038,13 +1040,27 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 			ordered = append(ordered, e)
 		}
 	}
+	// A statistics run shares one validated table prefix. The suffix
+	// always has exactly five bytes and is checked for each entry.
+	var statsPrefix, named []byte
 	for _, e := range ordered {
-		group, name, suffix, err := catSplitKey(e.key)
-		if err != nil {
-			return nil, err
+		var group byte
+		var suffix []byte
+		if statsPrefix != nil && len(e.key) == len(statsPrefix)+5 && bytes.HasPrefix(e.key, statsPrefix) {
+			group, suffix = catGroupStats, e.key[len(statsPrefix):]
+		} else {
+			var name string
+			group, name, suffix, err = catSplitKey(e.key)
+			if err != nil {
+				return nil, err
+			}
+			named = appendString(named[:0], name)
+			statsPrefix = nil
+			if group == catGroupStats {
+				statsPrefix = e.key[:len(e.key)-5]
+			}
 		}
-		named := appendString(nil, name)
-		var entry []byte
+		entry := out.payload
 		switch group {
 		case catGroupDatabase:
 			if len(e.body) != 0 {
@@ -1069,34 +1085,35 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 			out.definitions = append(out.definitions, e)
 			continue
 		case catGroupType:
-			entry = append(append([]byte{1}, named...), e.body...)
+			entry = append(append(entry, 1), named...)
 		case catGroupSequence:
-			entry = append(append([]byte{2}, named...), e.body...)
+			entry = append(append(entry, 2), named...)
 		case catGroupCollation:
 			if len(e.body) == 0 {
 				return nil, newError(DataCorrupted, "empty collation entry")
 			}
-			entry = append(append([]byte{3, e.body[0]}, named...), e.body[1:]...)
+			entry = append(append(entry, 3, e.body[0]), named...)
+			e.body = e.body[1:]
 		case catGroupTable:
-			entry = append(append([]byte{0}, named...), e.body...)
+			entry = append(append(entry, 0), named...)
 		case catGroupStats:
 			kind := suffix[2]
 			if kind == 0 && (suffix[3] != 0 || suffix[4] != 0) {
 				return nil, newError(DataCorrupted, "a statistics summary's item ordinal is not 0")
 			}
-			entry = append(append([]byte{4, kind}, named...), suffix[0], suffix[1])
+			entry = append(append(entry, 4, kind), named...)
+			entry = append(entry, suffix[0], suffix[1])
 			if kind != 0 {
 				entry = append(entry, suffix[3], suffix[4])
 			}
-			entry = append(entry, e.body...)
 		case catGroupView:
-			entry = append(append([]byte{5}, named...), e.body...)
+			entry = append(append(entry, 5), named...)
 		case catGroupEnum:
-			entry = append(append([]byte{6}, named...), e.body...)
+			entry = append(append(entry, 6), named...)
 		case catGroupDomain:
-			entry = append(append([]byte{7}, named...), e.body...)
+			entry = append(append(entry, 7), named...)
 		}
-		out.payload = append(out.payload, entry...)
+		out.payload = append(entry, e.body...)
 		out.items++
 		out.ends = append(out.ends, len(out.payload))
 	}

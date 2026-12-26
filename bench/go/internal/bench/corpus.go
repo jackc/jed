@@ -31,6 +31,8 @@ type Bench struct {
 	Iterations        int                 `toml:"iterations"`
 	TimeMS            int64               `toml:"time_ms"`
 	CheckIterations   int                 `toml:"check_iterations"`
+	UnorderedRows     bool                `toml:"unordered_rows"`
+	RealText          int                 `toml:"real_text"`
 	Seed              uint64              `toml:"seed"`
 	ExpectRowsPerIter int                 `toml:"expect_rows_per_iter"` // 0 = unchecked
 	Engines           []string            `toml:"engines"`              // empty = all

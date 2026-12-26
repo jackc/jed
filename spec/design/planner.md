@@ -1093,15 +1093,19 @@ fails. The comparison and the chosen plan are independent of host and limits.
   fact population of at least 256 rows, strictly larger than each known
   dimension population. This determines the fact unambiguously. An optional
   WHERE is a built-in equality with a qualified integer fact column on
-  the left and an integer literal on the right. No expressions move across the join that can raise errors
-  or depend on an external input.
-- The select list contains just qualified dimension columns and one explicitly
-  aliased built-in COUNT(*), without FILTER, DISTINCT or ordering. GROUP BY
+  the left and an integer literal on the right. Require stored fact columns
+  for the keys, filter, selector and amount. A virtual column can expand
+  to an expression that raises on an unmatched row or an unselected CASE
+  arm. No expressions move across the join that can raise errors or depend
+  on an external input.
+- The select list contains qualified dimension columns and either one
+  explicitly aliased built-in COUNT(*) or the exact sums below. Exclude
+  aggregate FILTER, DISTINCT and ordering. GROUP BY
   contains only plain qualified dimension columns. ORDER BY admits explicit
   output aliases, ordinals and qualified dimension columns without COLLATE. Preserve ORDER BY,
   LIMIT, OFFSET and output metadata. Exclude an ambiguous synthetic column
-  name (`__jed_partial_count`).
-- Replace the fact input in place by a derived SELECT of its join keys in
+  name (`__jed_partial_count` or `__jed_partial_sum` as applicable).
+- For counts, replace the fact input in place by a derived SELECT of its join keys in
   join-clause order and COUNT(*) AS __jed_partial_count. Apply the original
   WHERE here. Group by exactly those keys. Preserve the fact label and the
   original join predicates. Each key tuple matches at most one dimension
@@ -1111,6 +1115,27 @@ fails. The comparison and the chosen plan are independent of host and limits.
   directly and remove the outer GROUP BY. Otherwise keep the grouping and
   replace COUNT(*) by CAST(SUM(partial_count) AS bigint). Every group is
   nonempty and a result cannot exceed the fact population.
+- For sums, admit one or more explicitly aliased built-in SUMs of the
+  **same** bigint fact column. An operand can also be
+  `CASE WHEN category = integer_literal THEN amount ELSE 0 END`, with
+  a single shared integer fact column as the category. An implicit or
+  explicit NULL else arm is also valid. Fact columns in these operands
+  can be qualified or unambiguous bare names. Allow a final bigint cast.
+  Keep the original comparisons, result names and final casts.
+- Apply the fact WHERE and group the input by the join keys followed by
+  the category, if present and distinct. Admit at most two keys so the
+  [integer grouping kernels](go-typed-execution.md#batched-integer-tuples-and-exact-operands)
+  can reduce one bare `SUM(amount) AS __jed_partial_sum` on the large side.
+  Join these partials and keep the outer GROUP BY, replacing each amount
+  inside the original SUM with the exact partial. Each conditional now
+  evaluates once per joined group. A false or unknown test contributes
+  the original zero or NULL. A true test with only NULL amounts still
+  contributes NULL. This distinction matters when every other partial
+  is NULL. The partial is a scale-zero decimal, with no bigint cast
+  before the final SUM. Even the largest possible fact population of
+  bigint values sums within decimal's precision cap. Later cancellation
+  or a discarded join key can therefore never cause an intermediate
+  overflow.
 - Build this alternative from syntax nodes and use the ordinary planner for
   both levels. The derived input prevents recursion. Charge and profile
   the selected physical operators normally, including grouping, spill,
@@ -1244,6 +1269,15 @@ arbitrary Boolean tree. Preserve the existing pushdown safety fences. Charge
 each derived predicate where evaluated, as for a written scan predicate.
 See [cost.md §3](cost.md) for the ordered join window.
 
+After selecting a complete physical order of three or more such inputs,
+check whether the sole remaining WHERE term is this proven two-input
+disjunction. When the entire WHERE also passes §3.5, evaluate the term
+at the first join that has both inputs if another join follows and this
+step has an ON predicate. Append it after the step's last residual ON
+as an ordinary AND, with the same evaluation order, metering, estimates
+and profiling. Omit the final Filter. Keep the original access proofs,
+join keys and choice of probes. All other residuals stay in place.
+
 ### 5.3 Two-relation SELECT policy
 
 An eligible exactly-two-base-relation INNER/CROSS SELECT consumes both complete ordinary access
@@ -1292,6 +1326,13 @@ its final join step eligible for N-way streaming top-N.
 A search extension can reuse its parent's cumulative estimate and charge just
 the new step. The parent's estimate must be the full prefix without a final
 LIMIT discount. Recompute the complete pipeline for final DP comparisons.
+During subset search candidates may share a temporary prefix and go directly
+to the destination frontier. Only a surviving state needs to own its lists.
+The subset and ordering flag identify the destination, and the same dominance
+test and structural tie order apply, independent of generation order. A partial
+estimate needs its root work and both row counts. Child estimates for reporting
+can be built when the selected plan is installed. This reuse ends with the
+search. It changes no parameter, catalog or authorization cache lifetime.
 The output metadata pass of a deferred WITH or set operation resolves and
 validates the query but needs no physical plan. Its first pull still plans
 against the frozen snapshot with the actual bindings.

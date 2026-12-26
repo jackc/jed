@@ -4034,21 +4034,29 @@ impl Engine {
                 // restored from the v28 catalog entry (spec/design/storage.md §6).
                 let root = read_skeleton(&paging, root_data_page, &shape, &remap)?;
                 let store = snap.store_mut(&name);
-                store.set_skeleton(Some(root), Some(row_count));
                 if !has_pk {
-                    // No-PK rowid reconstruction faults the leaves to find the largest key; only
-                    // for keyless tables (most have a PK), and bounded by the pool.
-                    let entries = store.iter_entries()?;
-                    let Some((k, _)) = entries.last() else {
-                        return Err(corrupt("non-empty table tree holds no rows"));
-                    };
+                    // Rowids increase in key order. Deletes can leave gaps,
+                    // so read the last key instead of using the row count.
+                    let mut leaf = Arc::clone(&root);
+                    while let Some(child) = leaf.children.last() {
+                        leaf = match child {
+                            Child::Resident(n) => Arc::clone(n),
+                            Child::OnDisk(page) => store.fault_leaf(*page)?,
+                        };
+                    }
+                    let last = leaf
+                        .len()
+                        .checked_sub(1)
+                        .ok_or_else(|| corrupt("non-empty table tree holds no rows"))?;
+                    let k = leaf.key_at(last);
                     // A rowid key is the 8-byte i64 encoding; the next rowid must not overflow.
                     let next = (k.len() == 8)
-                        .then(|| decode_int(ScalarType::Int64, k).checked_add(1))
+                        .then(|| decode_int(ScalarType::Int64, &k).checked_add(1))
                         .flatten()
                         .ok_or_else(|| corrupt("table rowid key out of range"))?;
                     store.bump_rowid_to(next);
                 }
+                store.set_skeleton(Some(root), Some(row_count));
             }
             // The table's index trees (v5): zero-column demand-paged stores of entry
             // keys (spec/design/indexes.md §3); no spillable columns, so no overflow
@@ -5600,11 +5608,7 @@ fn decode_statistics_value(
         .as_deref()
         .is_some_and(|name| snapshot.collation_skew(name).is_some())
         || declared.ty.custom_key_unavailable();
-    let ty = snapshot
-        .store(table_key)
-        .column_type(column)
-        .value_type()
-        .into_owned();
+    let ty = snapshot.store(table_key).column_type(column).value_type();
     let coll = declared
         .collation
         .as_deref()
@@ -5637,10 +5641,8 @@ fn decode_statistics_value(
         crate::executor::encode_typed_key(&declared.ty, &value, coll.as_deref())
             .map_err(|_| corrupt("invalid statistics comparison value"))?
     };
-    let body_len = encode_value(&ty, &value).len().saturating_sub(1);
-    if body_len > crate::estimator_constants::STATISTICS_MAX_VALUE_BYTES
-        || key.len() > crate::estimator_constants::STATISTICS_MAX_VALUE_BYTES
-    {
+    // The length-bounded encoded bytes already matched the canonical form.
+    if key.len() > crate::estimator_constants::STATISTICS_MAX_VALUE_BYTES {
         return Err(corrupt("oversized persisted statistics value"));
     }
     Ok(StatisticsValue { value, key })
@@ -5653,11 +5655,10 @@ fn decode_statistics_entry(
     expected: &mut std::collections::HashMap<(String, usize), (usize, usize, usize)>,
 ) -> Result<()> {
     let subkind = read_u8(buf, pos)?;
-    let table_name = read_string(buf, pos)?;
-    let table_key = table_name.to_string();
-    let column = read_u16(buf, pos)? as usize;
+    let group_key = (read_string(buf, pos)?, read_u16(buf, pos)? as usize);
+    let (ref table_key, column) = group_key;
     let table = snapshot
-        .table(&table_key)
+        .table(table_key)
         .ok_or_else(|| corrupt("statistics reference an unknown table"))?;
     if column >= table.columns.len() {
         return Err(corrupt("statistics reference an unknown column"));
@@ -5669,7 +5670,6 @@ fn decode_statistics_entry(
         .as_deref()
         .is_some_and(|name| snapshot.collation_skew(name).is_some())
         || table.columns[column].ty.custom_key_unavailable();
-    let group_key = (table_key.clone(), column);
     match subkind {
         0 => {
             if expected.contains_key(&group_key) {
@@ -5713,9 +5713,7 @@ fn decode_statistics_entry(
                 || (histogram_count != 0 && histogram_count < 2)
                 || distribution != crate::executor::distribution_eligible(&table.columns[column].ty)
                 || term_flag
-                    != crate::executor::term_eligible(
-                        snapshot.store(&table_key).column_type(column),
-                    )
+                    != crate::executor::term_eligible(snapshot.store(table_key).column_type(column))
                 || term_occurrences < 0
                 || untracked_rows < 0
                 || untracked_rows > analyzed_rows - null_count
@@ -5723,9 +5721,8 @@ fn decode_statistics_entry(
             {
                 return Err(corrupt("invalid statistics summary"));
             }
-            expected.insert(group_key, (mcv_count, histogram_count, term_count));
             snapshot.put_column_statistics(
-                &table_key,
+                table_key,
                 column,
                 ColumnStatistics {
                     analyzed_rows,
@@ -5744,6 +5741,7 @@ fn decode_statistics_entry(
                     }),
                 },
             );
+            expected.insert(group_key, (mcv_count, histogram_count, term_count));
         }
         1 => {
             let (mcv_count, _, _) = *expected
@@ -5751,9 +5749,9 @@ fn decode_statistics_entry(
                 .ok_or_else(|| corrupt("statistics MCV precedes its summary"))?;
             let ordinal = read_u16(buf, pos)? as usize;
             let frequency = read_u32(buf, pos)?;
-            let value = decode_statistics_value(buf, pos, snapshot, &table_key, column)?;
+            let value = decode_statistics_value(buf, pos, snapshot, table_key, column)?;
             let statistics = snapshot
-                .column_statistics_mut(&table_key, column)
+                .column_statistics_mut(table_key, column)
                 .expect("summary was installed");
             if ordinal != statistics.mcv.len()
                 || ordinal >= mcv_count
@@ -5786,9 +5784,9 @@ fn decode_statistics_entry(
                 .get(&group_key)
                 .ok_or_else(|| corrupt("statistics histogram precedes its summary"))?;
             let ordinal = read_u16(buf, pos)? as usize;
-            let value = decode_statistics_value(buf, pos, snapshot, &table_key, column)?;
+            let value = decode_statistics_value(buf, pos, snapshot, table_key, column)?;
             let statistics = snapshot
-                .column_statistics_mut(&table_key, column)
+                .column_statistics_mut(table_key, column)
                 .expect("summary was installed");
             if ordinal != statistics.histogram.len() || ordinal >= histogram_count {
                 return Err(corrupt("invalid statistics histogram ordinal"));
@@ -5819,7 +5817,7 @@ fn decode_statistics_entry(
             let term = buf[*pos..*pos + term_len].to_vec();
             *pos += term_len;
             let statistics = snapshot
-                .column_statistics_mut(&table_key, column)
+                .column_statistics_mut(table_key, column)
                 .expect("summary was installed");
             let nonnull = statistics.analyzed_rows - statistics.null_count;
             let Some(terms) = statistics.terms.as_mut() else {
@@ -7680,6 +7678,16 @@ impl PackedLeaf {
     /// Key `i` as a span: of the page, or — under a shared prefix — built into `buf`.
     pub(crate) fn key_into<'a>(&'a self, i: usize, buf: &'a mut Vec<u8>) -> &'a [u8] {
         self.dirs.key_into(self.payload(), i, buf)
+    }
+
+    /// Borrow the fixed-width storage key from the tail of an index
+    /// entry when even its first byte is outside the shared prefix.
+    pub(crate) fn index_suffix(&self, i: usize, width: usize, minimum: usize) -> Option<&[u8]> {
+        let tail = self.dirs.suffix(self.payload(), i);
+        if width == 0 || tail.len() + self.dirs.prefix_len < minimum {
+            return None;
+        }
+        tail.get(tail.len().checked_sub(width)?..)
     }
 
     /// `key(i).cmp(probe)` without building key `i`.
@@ -12341,6 +12349,23 @@ mod tests {
     #[test]
     fn crc32_known_vector() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn rowid_loads_only_last_leaf() {
+        let mut db = Engine::new();
+        execute(&mut db, "CREATE TABLE r (v i64)").unwrap();
+        execute(
+            &mut db,
+            "INSERT INTO r SELECT g FROM generate_series(1,4096) g",
+        )
+        .unwrap();
+        execute(&mut db, "DELETE FROM r WHERE v=1").unwrap();
+        let mut loaded = Engine::from_image(&db.to_image(8192, 1).unwrap()).unwrap();
+        assert_eq!(loaded.resident_leaves(), 1);
+        // The maximum key equals the count after the delete.
+        execute(&mut loaded, "INSERT INTO r VALUES (4097)").unwrap();
+        assert_eq!(loaded.rows_in_key_order("r").unwrap().len(), 4096);
     }
 
     fn crc32_slow_update(mut crc: u32, data: &[u8]) -> u32 {

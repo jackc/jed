@@ -1230,6 +1230,7 @@ impl Engine {
                 })?;
             }
 
+            let explicit_keys = group_keys.len();
             // Functional-dependency grouping (aggregates.md §16, PG): when there is a SINGLE grouping set
             // that contains every primary-key column of a base table T, T's PK functionally determines
             // every column of T, so any T column (and expressions over them) may appear ungrouped. Make
@@ -2200,6 +2201,7 @@ impl Engine {
                         deferred_bound_inits: false,
                     },
                 );
+                prune_dependent_group_keys(&mut plan, explicit_keys);
                 plan.rel_masks = compute_rel_masks(&plan);
                 // ——— Stage 2: logical rewrite rules (spec/design/planner.md §3) ———
                 // The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
@@ -2252,6 +2254,7 @@ impl Engine {
                     }
                 }
                 self.optimize_select(&mut plan, &scope, request)?;
+                place_pair_filter(&mut plan);
                 // The selected interval set proves the same key for every literal.
                 if let [Some(ScanBound::PkSet(set))] = plan.phys.rel_bounds.as_slice()
                     && let Some(RExpr::InList(terms)) = plan.filter.get()

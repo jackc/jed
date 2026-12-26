@@ -35,6 +35,36 @@ class VectorsTest < Minitest::Test
     assert_equal "dd6e60407d30d28b", c.hex
   end
 
+  def test_unordered_checksum_counts_duplicates
+    [[1, 2, 1], [2, 1, 1]].each do |rows|
+      c = Bench::Checksum.new(unordered_rows: true)
+      assert_equal "0000000000000000", c.hex
+      rows.each do |value|
+        c.int(value)
+        c.end_row
+      end
+      assert_equal "eb50964857fd3e2a", c.hex
+    end
+  end
+
+  def test_real_text_checksum_preserves_integer_and_null_fields
+    ["-0.07574654", "-0.07574654042243263"].each do |value|
+      single = Bench::Checksum.new(real_text: 1)
+      single.text(value)
+      single.end_row
+      assert_equal "3ceb147d8c844804", single.hex
+      c = Bench::Checksum.new(real_text: 2)
+      c.int(7)
+      c.text(value)
+      c.null
+      c.end_row
+      assert_equal "b5cef4def0777ed8", c.hex
+    end
+    ["", "NaN", "1.23x", "1e39"].each do |value|
+      assert_raises(ArgumentError) { Bench::Checksum.new(real_text: 1).text(value) }
+    end
+  end
+
   def test_lower_sample_percentiles
     samples = (0..10).to_a
     assert_equal 5, Bench.percentile(samples, 50)

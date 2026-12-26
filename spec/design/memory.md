@@ -214,7 +214,9 @@ appended, at:
 
 - **Relation materialization** (eager SELECT path): each scanned base-table or
   index-bounded row that passes the relation's scan-pushed filter, if any
-  ([planner.md](planner.md) §3.2–§3.3 — a rejected row is never reserved); each row of `generate_series` and `unnest` as it is generated;
+  ([planner.md](planner.md) §3.2–§3.3 — a rejected row is never reserved); each row of `generate_series` and `unnest` as it is generated
+  (the [streaming lateral aggregate](array-functions.md#9-af3--the-unnestanyarray-set-returning-function)
+  borrows batches directly from the array and holds only the empty group);
   the whole output of the other set-returning functions (JSON producers,
   `JSON_TABLE`, `jed_*` catalog functions), which are bounded by an existing value
   or the catalog, once produced; each row of a `VALUES` body; each row a
@@ -371,6 +373,12 @@ group, spill and output charges are unchanged.
 An exact B-tree count ([indexes.md §5.1](indexes.md)) needs only a running
 integer and the usual finalized group row. Admit that row without reserving
 an input buffer. Covered projections retain the ordinary masked row charges.
+An exact indexed integer sum can keep up to 128 verified position hints
+within one scan. These reference immutable table leaves. Limit the extra
+page backing retained by all the hints together to one sixteenth of the
+cursor's starting cache budget. Fall back to the ordinary lookup when a
+leaf does not fit. This is bounded storage scratch and does not alter
+the logical charges or require a table-row buffer.
 
 **Which aggregates take the columnar aggregate lane.** The choice is part of this
 contract, because it decides what a statement reserves:

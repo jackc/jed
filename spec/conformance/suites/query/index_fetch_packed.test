@@ -1,5 +1,5 @@
 # Packed point fetches, gaps after edits, and rebalancing (leaf-write-cost.md §10).
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.aggregates, query.where_eq, query.comparison_order, query.order_by, query.logical_connectives, query.index_range, query.index_mutation, query.point_lookup, query.set_returning, maintenance.analyze, expr.arithmetic, expr.text_concat, cast.explicit, types.i64, types.i32, expr.between, null.three_valued, types.text, resource.cost_limit, resource.query_memory
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.aggregates, query.where_eq, query.comparison_order, query.order_by, query.logical_connectives, query.index_range, query.index_mutation, query.point_lookup, query.set_returning, maintenance.analyze, expr.arithmetic, expr.text_concat, cast.explicit, types.i64, types.i32, types.decimal, ddl.index_key_order, resource.cost_metering, expr.between, null.three_valued, types.text, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE account (id bigint PRIMARY KEY, owner_id bigint, balance bigint, note text)
@@ -115,3 +115,67 @@ query I nosort
 SELECT sum(amount) FROM charges WHERE owner_id BETWEEN 17 AND 19 AND amount > 0
 ----
 38720
+
+# Distinct primary keys with the same low word must not alias in an
+# interleaved gather. Check the transition from small to wide sums.
+statement ok
+INSERT INTO charges VALUES (65553,17,9999),(65554,17,NULL),(65555,19,-500)
+
+# max_cost: 5000
+query II nosort
+SELECT count(*), sum(amount) FROM charges WHERE owner_id >= 17 AND owner_id < 20
+----
+123
+6939
+
+query II nosort
+SELECT count(*), sum(amount + 0) FROM charges WHERE owner_id + 0 >= 17 AND owner_id + 0 < 20
+----
+123
+6939
+
+statement ok
+CREATE TABLE rates (id text PRIMARY KEY, bucket integer, amount bigint)
+
+statement ok
+INSERT INTO rates VALUES ('a',1,17),('b',1,9223372036854775807),('c',1,NULL),('d',1,9223372036854775807),('e',1,-5),('f',2,NULL)
+
+statement ok
+INSERT INTO rates SELECT CAST(g AS text), g, g FROM generate_series(100,1000) AS g
+
+statement ok
+CREATE INDEX by_bucket ON rates (bucket DESC NULLS FIRST, amount DESC NULLS LAST)
+
+statement ok
+ANALYZE rates
+
+# A variable-width storage key is outside the covered slots.
+# max_cost: 100
+query I nosort
+SELECT max(amount) FROM rates WHERE bucket = 1
+----
+9223372036854775807
+
+# max_cost: 100
+query I nosort
+SELECT min(amount) FROM rates WHERE bucket = 1
+----
+-5
+
+query I nosort
+SELECT max(amount) FROM rates WHERE bucket = 2
+----
+NULL
+
+# max_cost: 1000
+query ID nosort
+SELECT count(*), sum(amount) FROM rates WHERE bucket = 1
+----
+5
+18446744073709551626
+
+query ID nosort
+SELECT count(*), sum(amount + 0) FROM rates WHERE bucket + 0 = 1
+----
+5
+18446744073709551626

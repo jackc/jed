@@ -5,6 +5,7 @@ use super::*;
 use crate::ast::SelectItem;
 
 const PARTIAL_COUNT: &str = "__jed_partial_count";
+const PARTIAL_SUM: &str = "__jed_partial_sum";
 
 impl Engine {
     pub(super) fn group_before_join(
@@ -26,8 +27,12 @@ impl Engine {
             || sel.paren_join
             || !sel.tail.is_empty()
             || plan.has_window
-            || !only_aggregate(plan, AggPlan::CountStar)
             || !plan.replay_supported()
+        {
+            return None;
+        }
+        let kind = plan.agg_specs.first()?.plan;
+        if !matches!(kind, AggPlan::CountStar | AggPlan::SumDecimal) || !only_aggregate(plan, kind)
         {
             return None;
         }
@@ -48,7 +53,7 @@ impl Engine {
             }
         }
         let fact = fact?;
-        if largest < 256 || rels[fact].table.column_index(PARTIAL_COUNT).is_some() {
+        if largest < 256 {
             return None;
         }
         if plan.filter.get().is_some_and(|e| e.kreg().is_some())
@@ -60,7 +65,7 @@ impl Engine {
             return None;
         }
         let keys = fact_join_keys(sel, rels, fact)?;
-        let alternative = grouped_fact_query(sel, refs[fact], rels, fact, keys)?;
+        let alternative = grouped_fact_query(sel, refs[fact], rels, fact, keys, kind)?;
         // The derived input fails replay_supported above. The inner SELECT
         // has only one source, so neither can recursively propose this plan.
         let alt = self
@@ -71,7 +76,7 @@ impl Engine {
         };
         if alt.column_names != plan.column_names
             || alt.column_types != plan.column_types
-            || !only_aggregate(inner, AggPlan::CountStar)
+            || !only_aggregate(inner, kind)
             || (alt.is_agg && !only_aggregate(&alt, AggPlan::SumDecimal))
         {
             return None;
@@ -83,10 +88,24 @@ impl Engine {
 // ORDER BY an output alias can resolve another copy of the same aggregate.
 fn only_aggregate(plan: &SelectPlan, kind: AggPlan) -> bool {
     !plan.agg_specs.is_empty()
-        && plan
-            .agg_specs
-            .iter()
-            .all(|s| s.plan == kind && s.host.is_none())
+        && plan.agg_specs.iter().all(|s| {
+            s.plan == kind
+                && s.host.is_none()
+                && match &s.operand {
+                    Some(RExpr::Case { arms, .. }) => matches!(
+                        arms.as_slice(),
+                        [(
+                            RExpr::Compare {
+                                op: CmpOp::Eq,
+                                kreg: None,
+                                ..
+                            },
+                            _
+                        )]
+                    ),
+                    _ => true,
+                }
+        })
 }
 
 fn qualified_column(rels: &[ScopeRel<'_>], expr: &Expr) -> Option<(usize, usize)> {
@@ -116,6 +135,7 @@ fn fact_join_keys(sel: &Select, rels: &[ScopeRel<'_>], fact: usize) -> Option<Ve
         };
         let (ri, col) = qualified_column(rels, lhs)?;
         if ri != fact
+            || is_virtual(&table.columns[col])
             || !table.columns[col].ty.is_integer()
             || !matches!(rhs.as_ref(), Expr::Literal(Literal::Int(_), _))
         {
@@ -152,6 +172,7 @@ fn fact_join_keys(sel: &Select, rels: &[ScopeRel<'_>], fact: usize) -> Option<Ve
         if ri == fact
             || seen[ri]
             || dim.primary_key_index() != Some(dim_col)
+            || is_virtual(&table.columns[col])
             || !ty.is_integer()
             || *ty != dim.columns[dim_col].ty
             || previous_key == Some(col)
@@ -170,21 +191,28 @@ fn grouped_fact_query(
     source: &TableRef,
     rels: &[ScopeRel<'_>],
     fact: usize,
-    keys: Vec<Expr>,
+    mut keys: Vec<Expr>,
+    kind: AggPlan,
 ) -> Option<Select> {
     let label = &rels[fact].label;
-    let SelectItems::Items(items) = &sel.items else {
+    let mut outer = sel.clone();
+    let SelectItems::Items(items) = &mut outer.items else {
         return None;
     };
+    let mut sums = PartialSums::default();
     let mut count = None;
-    for (i, item) in items.iter().enumerate() {
+    for (i, item) in items.iter_mut().enumerate() {
         if let Some((ri, _)) = qualified_column(rels, &item.expr)
             && ri != fact
         {
             continue;
         }
+        item.alias.as_ref()?;
+        if kind == AggPlan::SumDecimal {
+            sums.rewrite(&mut item.expr, &rels[fact])?;
+            continue;
+        }
         if count.is_some()
-            || item.alias.is_none()
             || !matches!(&item.expr,
             Expr::FuncCall { name, star: true, filter: None, distinct: false, agg_order: None,
                 over: None, over_name: None, within_group: None, .. } if name == "count")
@@ -193,7 +221,21 @@ fn grouped_fact_query(
         }
         count = Some(i);
     }
-    let count = count?;
+    let (measure, name) = if let Some(i) = count {
+        (items[i].expr.clone(), PARTIAL_COUNT)
+    } else {
+        if let Some(category) = sums.category
+            && !keys
+                .iter()
+                .any(|e| matches!(e, Expr::QualifiedColumn { name, .. } if name == &category))
+        {
+            keys.push(fact_column(label, category));
+        }
+        (sum_call(fact_column(label, sums.amount?)), PARTIAL_SUM)
+    };
+    if keys.len() > 2 || rels[fact].table.column_index(name).is_some() {
+        return None;
+    }
     for key in &sel.order_by {
         if key.expr.is_some() || key.collation.is_some() || key.qualifier.as_ref() == Some(label) {
             return None;
@@ -235,8 +277,8 @@ fn grouped_fact_query(
         })
         .collect();
     inner_items.push(SelectItem {
-        expr: items[count].expr.clone(),
-        alias: Some(PARTIAL_COUNT.into()),
+        expr: measure,
+        alias: Some(name.into()),
     });
     let inner = Select {
         items: SelectItems::Items(inner_items),
@@ -263,33 +305,36 @@ fn grouped_fact_query(
         subquery: Some(Box::new(QueryExpr::Select(Box::new(inner)))),
         ..source.clone()
     };
-    let mut outer = sel.clone();
     outer.filter = None;
     if fact == 0 {
         outer.from = Some(derived);
     } else {
         outer.joins[fact - 1].table = derived;
     }
-    let SelectItems::Items(outputs) = &mut outer.items else {
-        return None;
+    let Some(count) = count else {
+        return Some(outer);
     };
-    let partial = Expr::QualifiedColumn {
-        qualifier: label.clone(),
-        name: PARTIAL_COUNT.into(),
-        pos: SrcPos::NONE,
-    };
+    let partial = fact_column(label, PARTIAL_COUNT.into());
     // Grouping by every dimension PK already gives one partial per result.
     if grouped[..rels.len()].iter().all(|&g| g) {
         outer.group_by.clear();
-        outputs[count].expr = partial;
+        items[count].expr = partial;
     } else {
-        outputs[count].expr = sum_partials(partial);
+        items[count].expr = sum_partials(partial);
     }
     Some(outer)
 }
 
-fn sum_partials(partial: Expr) -> Expr {
-    let sum = Expr::FuncCall {
+fn fact_column(label: &str, name: String) -> Expr {
+    Expr::QualifiedColumn {
+        qualifier: label.into(),
+        name,
+        pos: SrcPos::NONE,
+    }
+}
+
+fn sum_call(partial: Expr) -> Expr {
+    Expr::FuncCall {
         name: "sum".into(),
         args: vec![partial],
         arg_names: None,
@@ -302,14 +347,127 @@ fn sum_partials(partial: Expr) -> Expr {
         within_group: None,
         agg_order: None,
         pos: SrcPos::NONE,
-    };
+    }
+}
+
+fn sum_partials(partial: Expr) -> Expr {
     Expr::Cast {
-        inner: Box::new(sum),
+        inner: Box::new(sum_call(partial)),
         type_name: "bigint".into(),
         type_mod: None,
         pos: SrcPos::NONE,
         cast_pos: SrcPos::NONE,
         type_pos: SrcPos::NONE,
         noop: Default::default(),
+    }
+}
+
+// A single exact partial can serve every comparison on the same category.
+// Keep the original CASE and final cast, changing just the amount it reads.
+#[derive(Default)]
+struct PartialSums {
+    amount: Option<String>,
+    category: Option<String>,
+}
+
+impl PartialSums {
+    fn rewrite(&mut self, output: &mut Expr, fact: &ScopeRel<'_>) -> Option<()> {
+        let call = if let Expr::Cast {
+            inner,
+            type_name,
+            type_mod: None,
+            ..
+        } = output
+        {
+            let ty = ScalarType::from_name(type_name)?;
+            if !ty.is_integer() || ty.class_body_width() != 8 {
+                return None;
+            }
+            inner.as_mut()
+        } else {
+            output
+        };
+        let Expr::FuncCall {
+            name,
+            args,
+            star: false,
+            distinct: false,
+            filter: None,
+            variadic: false,
+            agg_order: None,
+            within_group: None,
+            over: None,
+            over_name: None,
+            ..
+        } = call
+        else {
+            return None;
+        };
+        let [arg] = args.as_mut_slice() else {
+            return None;
+        };
+        if name != "sum" {
+            return None;
+        }
+        let column = |expr: &Expr, slot: &mut Option<String>, wide: bool| {
+            let name = match expr {
+                Expr::Column(name, _) => name,
+                Expr::QualifiedColumn {
+                    qualifier, name, ..
+                } if qualifier == &fact.label => name,
+                _ => return None,
+            };
+            let column = &fact.table.columns[fact.table.column_index(name)?];
+            let Type::Scalar(ty) = column.ty else {
+                return None;
+            };
+            if is_virtual(column)
+                || !ty.is_integer()
+                || wide && ty.class_body_width() != 8
+                || slot.as_ref().is_some_and(|previous| previous != name)
+            {
+                return None;
+            }
+            *slot = Some(name.clone());
+            Some(())
+        };
+        let amount = if let Expr::Case {
+            operand: None,
+            whens,
+            els,
+            ..
+        } = arg
+        {
+            if !matches!(
+                els.as_deref(),
+                None | Some(Expr::Literal(Literal::Null | Literal::Int(0), _))
+            ) {
+                return None;
+            }
+            let [
+                (
+                    Expr::Binary {
+                        op: BinaryOp::Eq,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                    amount,
+                ),
+            ] = whens.as_mut_slice()
+            else {
+                return None;
+            };
+            if !matches!(rhs.as_ref(), Expr::Literal(Literal::Int(_), _)) {
+                return None;
+            }
+            column(lhs, &mut self.category, false)?;
+            amount
+        } else {
+            arg
+        };
+        column(amount, &mut self.amount, true)?;
+        *amount = fact_column(&fact.label, PARTIAL_SUM.into());
+        Some(())
     }
 }

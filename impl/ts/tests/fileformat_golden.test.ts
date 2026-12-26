@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { Engine, Environment, execute } from "../src/tooling.ts";
 import type { EnvironmentBuilder } from "../src/environment.ts";
 import { catStatsBody } from "../src/catalog_tree.ts";
+import { residentLeaves } from "../src/file.ts";
 import { crc32Ieee, loadEngine, statisticsColumnEntries, toImage } from "../src/format.ts";
 import { scalarT } from "../src/types.ts";
 import type { HostRows, HostSetKernel } from "../src/host_srf.ts";
@@ -2148,6 +2149,18 @@ test("rowid counter survives load", () => {
   // The next insert must get rowid 3, not 0 — otherwise it collides (23505).
   execute(loaded, "INSERT INTO r VALUES (10, 100)");
   assert.equal(loaded.rowsInKeyOrder("r").length, 4);
+});
+
+test("rowid loads only the last leaf", () => {
+  const db = new Engine(GOLDEN_ENV);
+  execute(db, "CREATE TABLE r (v i64)");
+  execute(db, "INSERT INTO r SELECT g FROM generate_series(1,4096) g");
+  execute(db, "DELETE FROM r WHERE v=1");
+  const loaded = loadEngine(toImage(db, 8192, 1n), GOLDEN_ENV);
+  assert.equal(residentLeaves(loaded), 1);
+  // The maximum key equals the count after the delete.
+  execute(loaded, "INSERT INTO r VALUES (4097)");
+  assert.equal(loaded.rowsInKeyOrder("r").length, 4096);
 });
 
 // A column DEFAULT survives serialize→load: a fresh INSERT omitting the defaulted columns

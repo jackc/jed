@@ -234,6 +234,56 @@ impl IndexSlots<'_> {
     }
 }
 
+// Interleaved secondary entries may revisit a small neighborhood of
+// primary keys. Predict a slot from the low bytes but always verify the
+// complete key. A miss takes the existing exact point-lookup path.
+const INTEGER_HINTS: usize = 128;
+pub(crate) struct IntegerIndexSlots<'a> {
+    slots: IndexSlots<'a>,
+    hints: Vec<Option<(Arc<Node>, isize)>>,
+    max_bytes: usize,
+    misses: u8,
+}
+
+impl IntegerIndexSlots<'_> {
+    #[inline]
+    pub(crate) fn integer(
+        &mut self,
+        key: &[u8],
+        col: usize,
+        ty: crate::types::ScalarType,
+    ) -> Result<Option<i64>> {
+        if self.misses >= 64 || self.hints.is_empty() || key.len() < 2 {
+            let (node, slot) = self.slots.locate(key)?;
+            return Ok(node.integer_at(slot, col, ty));
+        }
+        let n = key.len();
+        let word = u16::from_be_bytes([key[n - 2], key[n - 1]]) as usize;
+        let hint = &mut self.hints[(word >> 5) & (INTEGER_HINTS - 1)];
+        if let Some((leaf, base)) = hint {
+            let slot = (word as isize - *base) as usize;
+            if slot < leaf.len() && leaf.cmp_key_at(slot, key).is_eq() {
+                self.misses = 0;
+                return Ok(leaf.integer_at(slot, col, ty));
+            }
+        }
+        self.misses += 1;
+        let (leaf, slot) = self.slots.locate(key)?;
+        let value = leaf.integer_at(slot, col, ty);
+        if leaf
+            .packed
+            .as_ref()
+            .is_some_and(|p| p.held() <= self.max_bytes)
+        {
+            *hint = Some((
+                Arc::clone(self.slots.leaf.as_ref().unwrap()),
+                word as isize - slot as isize,
+            ));
+        }
+        Ok(value)
+    }
+}
+
 /// A single table's rows, keyed by encoded primary key. Cloning is O(1) and yields an
 /// independent snapshot (the [`PMap`] shares structure; mutating one leaves the other
 /// untouched) — the foundation of the transaction model (spec/design/transactions.md §2).
@@ -935,6 +985,24 @@ impl TableStore {
             rows: &self.rows,
             src: make_src(&self.paging, &self.shape),
             leaf: None,
+            misses: 0,
+        }
+    }
+
+    pub(crate) fn integer_index_slots(&self, width: usize) -> IntegerIndexSlots<'_> {
+        let max_bytes = self
+            .paging
+            .as_ref()
+            .map_or(0, |p| p.capacity() / 16 / INTEGER_HINTS);
+        let hints = if width >= 2 && max_bytes >= self.cap.c {
+            vec![None; INTEGER_HINTS]
+        } else {
+            Vec::new()
+        };
+        IntegerIndexSlots {
+            slots: self.index_slots(),
+            hints,
+            max_bytes,
             misses: 0,
         }
     }

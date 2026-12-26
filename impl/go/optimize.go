@@ -702,8 +702,13 @@ func insertJoinFrontier(frontier *[]joinSearchState, candidate joinSearchState) 
 			out = append(out, prior)
 		}
 	}
-	out = append(out, candidate)
-	sort.SliceStable(out, func(i, j int) bool { return compareJoinSearchState(out[i], out[j]) < 0 })
+	// The caller reuses its extension slots. Only a surviving state
+	// needs to keep a private prefix for the next level.
+	pos := len(out)
+	for pos > 0 && compareJoinSearchState(out[pos-1], candidate) > 0 {
+		pos--
+	}
+	out = slices.Insert(out, pos, cloneJoinSearchState(candidate))
 	*frontier = out
 }
 
@@ -904,7 +909,7 @@ func (db *engine) nwayDriverSatisfiesOrder(plan *selectPlan, rels []scopeRel, dr
 	return ok && !reverse
 }
 
-func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state joinSearchState, allowed []int, deps [][]int, scans [][]scanCandidate, replay *planReplay, memo *joinAccessMemo) []joinSearchState {
+func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state joinSearchState, allowed []int, deps [][]int, scans [][]scanCandidate, replay *planReplay, memo *joinAccessMemo, offer func(joinSearchState)) []joinSearchState {
 	position := len(state.order)
 	if replay != nil && position < len(replay.request) {
 		// Limit the inventory before the connected-extension heuristic.
@@ -976,6 +981,23 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 
 	// Restrict the next relation, never the algorithms for it (§10.2).
 	var out []joinSearchState
+	// Every DP prefix has room for one more step. A greedy walk
+	// instead keeps its candidates for the continuation comparison.
+	appendStep := func(inner int, access joinSearchAccess, step joinSearchStep) {
+		candidate := state
+		if offer == nil {
+			candidate = cloneJoinSearchState(state)
+		}
+		candidate.order = append(candidate.order, inner)
+		candidate.access = append(candidate.access, access)
+		candidate.steps = append(candidate.steps, step)
+		db.refreshJoinSearchState(plan, &candidate, memo)
+		if offer != nil {
+			offer(candidate)
+		} else {
+			out = append(out, candidate)
+		}
+	}
 	for _, ext := range extensions {
 		inner, inl := ext.inner, ext.inl
 		if connected && ext.hash == nil && len(inl) == 0 {
@@ -992,31 +1014,16 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 			if replay != nil && !replay.accept(position, inner, planJoinMethod(joinAlgorithmINL, true, choice.onIndex), choice.candidate.identity) {
 				continue
 			}
-			candidate := cloneJoinSearchState(state)
-			candidate.order = append(candidate.order, inner)
-			candidate.access = append(candidate.access, joinSearchAccess{identity: choice.candidate.identity, bound: choice.candidate.bound, inl: true, onIndex: choice.onIndex})
-			candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmINL, onIndices: onIndices})
-			db.refreshJoinSearchState(plan, &candidate, memo)
-			out = append(out, candidate)
+			appendStep(inner, joinSearchAccess{identity: choice.candidate.identity, bound: choice.candidate.bound, inl: true, onIndex: choice.onIndex}, joinSearchStep{algorithm: joinAlgorithmINL, onIndices: onIndices})
 		}
 		for _, access := range scans[inner] {
 			if ext.hash != nil && (replay == nil || replay.accept(position, inner, "hash", access.identity)) {
-				candidate := cloneJoinSearchState(state)
-				candidate.order = append(candidate.order, inner)
-				candidate.access = append(candidate.access, joinSearchAccess{identity: access.identity, bound: access.bound, onIndex: -1})
-				candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmHash, hash: ext.hash, onIndices: onIndices})
-				db.refreshJoinSearchState(plan, &candidate, memo)
-				out = append(out, candidate)
+				appendStep(inner, joinSearchAccess{identity: access.identity, bound: access.bound, onIndex: -1}, joinSearchStep{algorithm: joinAlgorithmHash, hash: ext.hash, onIndices: onIndices})
 			}
 			if replay != nil && !replay.accept(position, inner, "nested", access.identity) {
 				continue
 			}
-			candidate := cloneJoinSearchState(state)
-			candidate.order = append(candidate.order, inner)
-			candidate.access = append(candidate.access, joinSearchAccess{identity: access.identity, bound: access.bound, onIndex: -1})
-			candidate.steps = append(candidate.steps, joinSearchStep{algorithm: joinAlgorithmNested, onIndices: onIndices})
-			db.refreshJoinSearchState(plan, &candidate, memo)
-			out = append(out, candidate)
+			appendStep(inner, joinSearchAccess{identity: access.identity, bound: access.bound, onIndex: -1}, joinSearchStep{algorithm: joinAlgorithmNested, onIndices: onIndices})
 		}
 	}
 	return out
@@ -1187,7 +1194,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 		firstSize := 1
 		if prefix != nil {
 			firstSize = 0
-			insertJoinFrontier(&frontiers[joinFrontierIndex(0, prefix.satisfiesQueryOrder)], cloneJoinSearchState(*prefix))
+			insertJoinFrontier(&frontiers[joinFrontierIndex(0, prefix.satisfiesQueryOrder)], *prefix)
 		} else {
 			for _, ordinal := range drivers {
 				for _, access := range scans[ordinal] {
@@ -1197,19 +1204,24 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 				}
 			}
 		}
+		bitsByOrdinal := make([]int, len(rels))
+		for i, ordinal := range island {
+			bitsByOrdinal[ordinal] = 1 << i
+		}
 		for size := firstSize; size < len(island); size++ {
 			for mask := 0; mask < 1<<len(island); mask++ {
 				if bits.OnesCount(uint(mask)) != size {
 					continue
 				}
 				for _, ordered := range []bool{false, true} {
-					states := frontiers[joinFrontierIndex(mask, ordered)]
-					for _, state := range states {
-						for _, candidate := range db.expandJoinSearchState(plan, rels, state, island, deps, scans, replay, memo) {
-							idx := joinFrontierIndex(joinIslandMask(candidate, island), candidate.satisfiesQueryOrder)
-							insertJoinFrontier(&frontiers[idx], candidate)
-						}
+					idx := joinFrontierIndex(mask, ordered)
+					for _, state := range frontiers[idx] {
+						db.expandJoinSearchState(plan, rels, state, island, deps, scans, replay, memo, func(c joinSearchState) {
+							next := mask | bitsByOrdinal[c.order[len(c.order)-1]]
+							insertJoinFrontier(&frontiers[joinFrontierIndex(next, c.satisfiesQueryOrder)], c)
+						})
 					}
+					frontiers[idx] = nil
 				}
 			}
 		}
@@ -1237,7 +1249,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 				if haveWinner && plan.limit == nil && state.estimate.cost() > winnerCost {
 					return true
 				}
-				next := db.expandJoinSearchState(plan, rels, state, island, deps, scans, replay, nil)
+				next := db.expandJoinSearchState(plan, rels, state, island, deps, scans, replay, nil, nil)
 				if len(next) == 0 {
 					return false
 				}

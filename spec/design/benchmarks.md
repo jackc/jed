@@ -2674,6 +2674,24 @@ Scratch database cleanup must follow session and database shutdown. In particula
 the page service may need its listening socket to wake the accept loop during
 shutdown. Keep the temporary directory alive until these handles have closed.
 
+**Aggregate controls.** Use `int_array_unnest_scan` and `int_array_unnest_mixed`
+to exercise a lateral array source with a simple fold and then with multiple
+accumulators including exact SUM. `join_conditional_totals` varies the selector
+within each dimension key and combines repeated labels across dimensions.
+Compare with the tracker and taxi reads using their original SQL.
+
+**First-use diagnostics.** Run `mise run bench:first_use` on the indexed medium
+tracker. For the dashboard, both team reports, triage and release, measure fresh
+handle open, session creation, parse/prepare, query start and cursor drain. Start
+includes snapshot acquisition, binding, planning and any engine work before the
+cursor returns. Drain includes row production and checksum. Timing the same
+statement again, then a newly prepared copy on that handle, separates reuse
+from the effect of loading pages. These are observable API boundaries. They
+cannot attribute the entire first-call difference to planning. Keep startup
+samples separate from later opens in the same process. Check rows, answer
+checksum and statement cost for every sample with the same limits as the full
+application run. The normal workload timing protocol stays unchanged.
+
 **Finite host limits.** Use `mise run bench:run join_inl_topn --limited --time-ms 100`
 or `mise run bench:workloads issues --limited --time-ms 100` to exercise the
 three native cores with both cost ceilings and query memory accounting active.
@@ -2770,7 +2788,8 @@ rusqlite, the Go drivers, and `node:sqlite`).
 **Ordering rule.** Any benchmark query returning more than one row must carry a
 **total-order `ORDER BY`** — ties broken explicitly (by `id`), because jed's implicit
 primary-key tie-break (§8 of CLAUDE.md) is *not* shared by PostgreSQL or SQLite and the
-checksum (§6) compares rendered rows in order.
+checksum (§6) compares rendered rows in order. For a control specifically
+measuring unordered output, opt into the unordered checksum below.
 
 **Type rule.** Stick to the common subset: jed's `smallint`/`integer`/`bigint` aliases
 parse in all three engines, so one SQL text serves all of them. Aggregates were chosen so
@@ -2982,6 +3001,26 @@ reads include the full measured sequence.
 - per result value: hash the canonical rendering's UTF-8 bytes, then one `0x1F` byte;
 - after each row: one `0x1E` byte;
 - canonical rendering: NULL → `NULL`, integers → decimal string, text → its raw bytes.
+
+Two opt-in query fields specify the comparison when the default would
+reject equivalent results. They operate on the actual result stream and
+leave the SQL, planner and row counts unchanged.
+
+- `unordered_rows = true` for the two unordered grouped controls. Hash
+  each row from the FNV offset including its terminator, then sum the
+  row hashes modulo 2^64. Start the sum at zero. This preserves
+  multiplicities without sorting or buffering. The rows (1), (2), (1)
+  in any order give `eb50964857fd3e2a`.
+- `real_text = 4` for the two real product controls. All text fields
+  must be finite floating-point results in the trailing columns. The
+  count lets untyped wrappers distinguish these from leading integers. Compare at Jed's output width
+  because PostgreSQL widens AVG(real) to double (see [float.md](float.md)).
+  Parse each text value as binary32 and hash its unsigned 32-bit bit
+  pattern in decimal with the usual field separator. Reject malformed or
+  nonfinite input. A single row containing `-0.07574654` or
+  `-0.07574654042243263` gives `3ceb147d8c844804`. Keep integers and
+  NULLs unchanged. This comparison says nothing about text formatting
+  or precision beyond binary32.
 
 For write kinds the checksum is the hash of the post-run sanity `count(*)` rendered the
 same way (one value, one row) — `insert_rollback` proves the rollbacks held,

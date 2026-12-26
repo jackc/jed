@@ -125,7 +125,7 @@ impl Engine for PgEngine {
                             None => sum.null(),
                         },
                         Type::TEXT | Type::VARCHAR => match row.try_get::<_, Option<&str>>(i)? {
-                            Some(v) => sum.text(v),
+                            Some(v) => sum.text_value(v)?,
                             None => sum.null(),
                         },
                         ref other => return Err(format!("unexpected result type {other}").into()),

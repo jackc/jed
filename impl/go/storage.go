@@ -209,6 +209,27 @@ func (s *tableStore) scanSrc() leafSource {
 	return &scanLeafSource{pagedSource: pagedSource{paging: s.paging, colTypes: s.colTypes}}
 }
 
+// integerFoldSrc is only for synchronous aggregate folds. Integer slots
+// copy into immediate values. Any other touched type keeps independent
+// backing so a deferred value or group key may outlive the leaf.
+func (s *tableStore) integerFoldSrc(mask []bool) leafSource {
+	src := s.scanSrc()
+	scan, ok := src.(*scanLeafSource)
+	if !ok || len(mask) != len(s.colTypes) {
+		return src
+	}
+	for c, read := range mask {
+		if read {
+			ty := &s.colTypes[c]
+			if ty.Host != nil || ty.Elem != nil || ty.RangeElem != nil || ty.Composite || !ty.Scalar.IsInteger() {
+				return src
+			}
+		}
+	}
+	scan.window.borrow = true
+	return scan
+}
+
 // storeScan is a PULL scan cursor over a tableStore snapshot — the pull-model equivalent of ScanRange
 // (spec/design/streaming.md §4/§5, the S3 streaming cursor). It holds the store (the snapshot pin —
 // the persistent map shares structure and the GC keeps its pages alive for the cursor's life,

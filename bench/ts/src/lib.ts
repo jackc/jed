@@ -52,6 +52,16 @@ const encoder = new TextEncoder();
 
 export class Checksum {
   private h = FNV_OFFSET;
+  private total = 0n;
+  private readonly unordered: boolean;
+  private readonly real: DataView | null;
+  private readonly realText: number;
+
+  constructor(options: { unorderedRows?: boolean; realText?: number } = {}) {
+    this.unordered = options.unorderedRows === true;
+    this.realText = options.realText ?? 0;
+    this.real = this.realText > 0 ? new DataView(new ArrayBuffer(4)) : null;
+  }
 
   private bytes(s: string): void {
     let h = this.h;
@@ -83,16 +93,41 @@ export class Checksum {
   }
 
   text(s: string): void {
+    if (this.real) {
+      if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) {
+        throw new Error("expected finite real text");
+      }
+      this.real.setFloat32(0, Number(s));
+      if (!Number.isFinite(this.real.getFloat32(0))) throw new Error("expected finite real text");
+      s = this.real.getUint32(0).toString();
+    }
     this.bytes(s);
     this.sep(0x1fn);
   }
 
+  // WASM returns rendered strings without type tags. Only the trailing
+  // real_text fields are real results. Preserve all preceding fields.
+  renderedRow(row: (string | null)[]): void {
+    const firstReal = row.length - this.realText;
+    if (firstReal < 0) throw new Error("real_text exceeds result width");
+    for (const [i, value] of row.entries()) {
+      if (value === null) this.null();
+      else if (i < firstReal) this.intLike(value);
+      else this.text(value);
+    }
+    this.endRow();
+  }
+
   endRow(): void {
     this.sep(0x1en);
+    if (this.unordered) {
+      this.total = (this.total + this.h) & MASK;
+      this.h = FNV_OFFSET;
+    }
   }
 
   hex(): string {
-    return this.h.toString(16).padStart(16, "0");
+    return (this.unordered ? this.total : this.h).toString(16).padStart(16, "0");
   }
 }
 
@@ -135,6 +170,8 @@ export interface Bench {
   iterations: number;
   timeMs: number;
   checkIterations: number;
+  unorderedRows: boolean;
+  realText: number;
   seed: bigint;
   expectRowsPerIter: number; // 0 = unchecked
   engines: string[];
@@ -227,6 +264,8 @@ export function loadCorpus(corpusDir: string): Bench[] {
       iterations: num(raw.iterations),
       timeMs: num(raw.time_ms),
       checkIterations: num(raw.check_iterations),
+      unorderedRows: raw.unordered_rows === true,
+      realText: num(raw.real_text),
       seed: big(raw.seed),
       expectRowsPerIter: num(raw.expect_rows_per_iter),
       engines: strList(raw.engines),
@@ -620,7 +659,7 @@ async function runOne(
     }
 
     const stream = new ParamStream(b);
-    const sum = new Checksum();
+    const sum = new Checksum(b);
     const elapsed: bigint[] = [];
     let rowsTotal = 0;
     let totalNs = 0n;
@@ -768,7 +807,7 @@ async function runColdOpen(
   startedAt: string,
 ): Promise<ResultLine> {
   const stream = new ParamStream(b);
-  const sum = new Checksum();
+  const sum = new Checksum(b);
   const elapsed: bigint[] = [];
   let rowsTotal = 0;
   const sql = sqlFor(b, cfg.engine);

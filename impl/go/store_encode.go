@@ -1984,7 +1984,7 @@ func (db *engine) fkKeyedScan(t *fkKeyedTarget, childTable string, mask []bool) 
 		} else {
 			// Resolve the child's stores in the FK's own domain snapshot, never through the temp-first
 			// name walk a same-named table of the other domain would capture.
-			entries, pages, slabs, fetches, err = indexStoreBoundEntries(snap.indexStore(path.index), store, suffix, bound, len(prefix), mask, nil)
+			entries, pages, slabs, fetches, err = indexStoreBoundEntries(snap.indexStore(path.index), store, suffix, bound, len(prefix), mask)
 		}
 		if err != nil {
 			return mutationScanBatch{}, err

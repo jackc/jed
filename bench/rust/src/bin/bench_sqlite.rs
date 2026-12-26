@@ -121,7 +121,7 @@ impl Engine for SqliteEngine {
                     match row.get_ref(i)? {
                         ValueRef::Null => sum.null(),
                         ValueRef::Integer(v) => sum.int(v),
-                        ValueRef::Text(t) => sum.text(std::str::from_utf8(t)?),
+                        ValueRef::Text(t) => sum.text_value(std::str::from_utf8(t)?)?,
                         other => return Err(format!("unexpected result type {other:?}").into()),
                     }
                 }

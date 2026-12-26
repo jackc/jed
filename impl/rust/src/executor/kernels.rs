@@ -1456,6 +1456,11 @@ pub(crate) fn quantified_cmp3(op: CmpOp, x: &Value, e: &Value) -> ThreeValued {
 /// pattern must not end with escape character") — data-dependent, since an earlier mismatch
 /// returns `false` before the escape is reached.
 pub(crate) fn like_match(subject: &str, pattern: &str) -> Result<bool> {
+    if let Some(literal) = pattern.strip_prefix('%').and_then(|p| p.strip_suffix('%'))
+        && !literal.contains(['%', '_', '\\'])
+    {
+        return Ok(subject.contains(literal));
+    }
     // In ASCII text a byte is a code point, so the walk runs over the bytes in place.
     if subject.is_ascii() && pattern.is_ascii() {
         return like_match_units(subject.as_bytes(), pattern.as_bytes());

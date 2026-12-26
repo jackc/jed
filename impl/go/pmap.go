@@ -1539,6 +1539,26 @@ func (fr *scanFrame) take(reverse bool) int {
 	return fr.lo - 1
 }
 
+// endpointKey visits only the edge of a bounded interval. Borrow a
+// single key without reconstructing a chunk of neighboring entries.
+func (n *pnode) endpointKey(b keyBound, src leafSource, reverse bool) ([]byte, error) {
+	fr := newScanFrame(n, b)
+	for fr.lo < fr.hi {
+		pos := fr.take(reverse)
+		if fr.isLeaf {
+			return n.keyAt(pos), nil
+		}
+		child, err := resolveChild(n.children[pos], src)
+		if err != nil {
+			return nil, err
+		}
+		if key, err := child.endpointKey(b, src, reverse); err != nil || key != nil {
+			return key, err
+		}
+	}
+	return nil, nil
+}
+
 // rangeCursor is a PULL (stateful) cursor over a pMap's (key, row) pairs within a keyBound, in
 // ascending (reverse=false) or descending (reverse=true) key order — the pull-model equivalent of
 // scanRange / scanRangeRev (the S2 pull B+tree scan cursor, spec/design/streaming.md §3/§5). Where

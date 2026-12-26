@@ -640,6 +640,7 @@ optimization or a new evaluable query shape, add a NoREC relation for it** (an o
 a rewrite the planner cannot optimize), in the same change. A passing sweep that silently tests
 only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent caps").
 
+- **Streaming and grouped aggregates.** `unnest_fold` compares lateral integer arrays across a batch boundary with expression inputs. `late_join` compares pre-join exact totals to a computed-key join and checks PK-dependent grouping and substring predicates against equivalent expressions. Both run in memory and on disk.
 - **Covered today** (one scenario each): **pushdown** — point-lookup (`pk = K`) and range
   (`pk BETWEEN a AND b`) on an integer primary key; **limit** — `LIMIT` short-circuit, where the
   windows of an `ORDER BY`-on-pk query (`LIMIT a`, `OFFSET a`, boundaries) must reconstruct the

@@ -608,8 +608,7 @@ pub(crate) fn index_entry_row_key<'a>(
 pub(crate) struct IndexBound {
     pub(crate) count_only: bool,
     pub(crate) sum_column: Option<usize>,
-    /// Physical direction for a single MIN/MAX probe, true for reverse.
-    pub(crate) endpoint: Option<bool>,
+    pub(crate) endpoint: Option<Box<IndexEndpoint>>,
     /// The index store's key — the exact index name.
     pub(crate) name_key: String,
     pub(crate) eq_cols: Vec<IndexEqCol>,
@@ -714,6 +713,15 @@ pub(crate) fn exact_endpoints(b: &IndexBound, params: &[Value], outer: &[&[Value
     })
 }
 
+#[derive(Clone)]
+pub(crate) struct IndexEndpoint {
+    pub(crate) reverse: bool,
+    // All the endpoint slots are present. Exclude the storage key suffix.
+    pub(crate) width: usize,
+    pub(crate) cover: IntegerCover,
+}
+
+#[derive(Clone)]
 pub(crate) struct IntegerCover(Vec<(usize, ScalarType, Option<KeyOrder>)>);
 impl IntegerCover {
     pub(crate) fn new(table: &Table, name: &str, mask: &[bool]) -> Option<Self> {
@@ -824,7 +832,18 @@ pub(crate) fn extremum_bound(
             }
             _ => return None,
         };
-        bound.endpoint = Some((a.plan == AggPlan::Max) != order.desc);
+        let mut parts = Vec::with_capacity(cols.len());
+        let mut width = 0;
+        for (i,&c) in cols.iter().enumerate() {
+            let Type::Scalar(t) = rel.table.columns[c].ty else {return None};
+            parts.push((c,t,Some(idx.key_order(i))));
+            width += 1+t.width_bytes();
+        }
+        bound.endpoint = Some(Box::new(IndexEndpoint {
+            reverse: (a.plan == AggPlan::Max) != order.desc,
+            width,
+            cover: IntegerCover(parts),
+        }));
         Some(bound)
     }).min_by(|a, b| a.name_key.cmp(&b.name_key))
 }

@@ -27,6 +27,66 @@
 
 use super::*;
 
+/// Retain dependency expansion for resolution, then discard implicit keys
+/// unused by simple grouped outputs. Aggregate inputs still use source slots.
+pub(crate) fn prune_dependent_group_keys(p: &mut SelectPlan, explicit: usize) {
+    let width = p.group_keys.len();
+    if width == explicit
+        || p.group_sets.len() != 1
+        || p.group_sets[0].key_cols != p.group_keys
+        || !p.group_exprs.is_empty()
+        || !p.grouping_specs.is_empty()
+        || p.has_window
+        || p.having.is_some()
+        || p.agg_specs
+            .iter()
+            .any(|a| a.osa.is_some() || a.hypo.is_some() || a.host.is_some())
+    {
+        return;
+    }
+    let mut used = vec![false; width];
+    for e in p.projections.iter().chain(&p.order_exprs) {
+        let RExpr::Column(i) = e else { return };
+        if *i < width {
+            used[*i] = true;
+        }
+    }
+    for key in &p.order {
+        if key.col < width {
+            used[key.col] = true;
+        }
+    }
+    let mut position = vec![0; width];
+    let mut keys = Vec::new();
+    for (i, &col) in p.group_keys.iter().enumerate() {
+        if i < explicit || used[i] {
+            position[i] = keys.len();
+            keys.push(col);
+        }
+    }
+    if keys.len() == width {
+        return;
+    }
+    let rebase = |i: usize| {
+        if i < width {
+            position[i]
+        } else {
+            i - (width - keys.len())
+        }
+    };
+    for e in p.projections.iter_mut().chain(&mut p.order_exprs) {
+        if let RExpr::Column(i) = e {
+            *i = rebase(*i);
+        }
+    }
+    for key in &mut p.order {
+        key.col = rebase(key.col);
+    }
+    p.group_sets[0].key_cols.clone_from(&keys);
+    p.group_sets[0].slot_src.truncate(keys.len());
+    p.group_keys = keys;
+}
+
 /// A SELECT's WHERE, owned together with the stage-3 **access predicate** built around it. When no
 /// ON conjunct is scan-pushed (the common case) the tree IS the WHERE. Otherwise stage 2 wraps it as
 /// the left-deep `((WHERE AND c1) AND c2)` of the scan-pushed ON conjuncts in source order (or
@@ -123,6 +183,8 @@ pub(crate) struct WherePushdown {
     /// At least one WHERE conjunct moved, so `residual` replaces the WHERE over joined rows.
     where_split: bool,
     residual: Vec<usize>,
+    /// ON that evaluates the residual pair disjunction instead of a final filter.
+    pair_on: Option<usize>,
     /// `on_split[k]`: join `k`'s ON lost at least one conjunct; `on_residual[k]` then replaces it at
     /// execution (empty: the join has no ON predicate left).
     on_split: Vec<bool>,
@@ -199,6 +261,17 @@ impl SelectPlan {
     /// The WHERE that remains to be evaluated over the joined rows: the residual after a WHERE
     /// pushdown, otherwise the complete WHERE. A contradiction never reaches it (no row is produced).
     pub(crate) fn post_join_filter(&self) -> Option<FilterChain<'_>> {
+        if self
+            .pushdown
+            .as_ref()
+            .is_some_and(|pd| pd.pair_on.is_some())
+        {
+            return None;
+        }
+        self.remaining_where()
+    }
+
+    fn remaining_where(&self) -> Option<FilterChain<'_>> {
         let filter = self.filter.get()?;
         match &self.pushdown {
             Some(pd) if !pd.contradiction && pd.where_split => residual_chain(filter, &pd.residual),
@@ -211,6 +284,7 @@ impl SelectPlan {
     /// Whether [`SelectPlan::post_join_filter`] is present (without building the chain).
     pub(crate) fn has_post_join_filter(&self) -> bool {
         match &self.pushdown {
+            Some(pd) if pd.pair_on.is_some() => false,
             Some(pd) if !pd.contradiction && pd.where_split => !pd.residual.is_empty(),
             _ => self.filter.is_some(),
         }
@@ -220,14 +294,18 @@ impl SelectPlan {
     /// (`None` when nothing remains), otherwise the complete ON (planner.md §3.3).
     pub(crate) fn join_on(&self, k: usize) -> Option<FilterChain<'_>> {
         let on = self.joins[k].on.as_ref()?;
-        match &self.pushdown {
+        let mut chain = match &self.pushdown {
             Some(pd) if !pd.contradiction && pd.on_split.get(k).copied().unwrap_or(false) => {
                 residual_chain(on, &pd.on_residual[k])
             }
             _ => Some(FilterChain {
                 conjuncts: vec![on],
             }),
+        }?;
+        if self.pushdown.as_ref().and_then(|pd| pd.pair_on) == Some(k) {
+            chain.conjuncts.extend(self.remaining_where()?.conjuncts);
         }
+        Some(chain)
     }
 
     /// [`SelectPlan::join_on`] of every join, in join order — built once before a per-pair loop.
@@ -345,6 +423,7 @@ pub(crate) fn rewrite_where(plan: &mut SelectPlan, scope: &Scope) {
                 rel_local: Vec::new(),
                 where_split: false,
                 residual: Vec::new(),
+                pair_on: None,
                 on_split: Vec::new(),
                 on_residual: Vec::new(),
                 body_pushes: Vec::new(),
@@ -473,6 +552,7 @@ pub(crate) fn rewrite_where(plan: &mut SelectPlan, scope: &Scope) {
         rel_local,
         where_split,
         residual,
+        pair_on: None,
         on_split,
         on_residual,
         body_pushes,
@@ -691,6 +771,41 @@ fn literal_comparison_false(c: &RExpr) -> bool {
     }
     estimator_literal_cmp(&lhs, &rhs)
         .is_some_and(|order| !estimator_comparison_satisfied(order, *op))
+}
+
+/// After physical selection reject crossed pairs at the first step that
+/// has both inputs, before probing any later relations.
+pub(crate) fn place_pair_filter(plan: &mut SelectPlan) {
+    fn target(plan: &SelectPlan) -> Option<usize> {
+        let n = plan.rels.len();
+        let order = &plan.phys.relation_order;
+        if n < 3 || order.len() != n || plan.phys.join_steps.len() != n - 1 {
+            return None;
+        }
+        if plan.pushdown.as_ref()?.contradiction {
+            return None;
+        }
+        let residual = plan.post_join_filter()?;
+        let [term] = residual.conjuncts.as_slice() else {
+            return None;
+        };
+        let [a, b] = necessary_filters(plan, term)?;
+        if !pushdown_safe(plan.filter.get()?) {
+            return None;
+        }
+        let pos = order.iter().rposition(|&ri| ri == a.ri || ri == b.ri)?;
+        if pos == 0 || pos == n - 1 {
+            return None;
+        }
+        let k = *plan.phys.join_steps[pos - 1].on_indices.last()?;
+        plan.join_on(k)?;
+        Some(k)
+    }
+    if let Some(k) = target(plan)
+        && let Some(pd) = &mut plan.pushdown
+    {
+        pd.pair_on = Some(k);
+    }
 }
 
 // Both inputs must pass their own OR. Keep the original disjunction

@@ -46,9 +46,12 @@ import {
 } from "./format.ts";
 import type { SharedPaging } from "./paging.ts";
 import {
+  colAt,
+  colAtNow,
   compareBytes,
   copyWithChildren,
   type KeyBound,
+  keyChunker,
   newFreshInterior,
   type PNode,
   residentRef,
@@ -435,13 +438,16 @@ export function* catScanSteps(store: TableStore, prefix: Uint8Array | null): Ste
       ? unboundedBound()
       : { lo: prefix, loInc: true, hi: prefixEnd(prefix), hiInc: false };
   const out: CatEntry[] = [];
-  yield* store.scanRangeSteps(b, function* (key, row) {
-    const full = yield* store.resolveAllSteps(row);
-    const v = full[0];
-    if (full.length !== 1 || v === undefined || !isByteaValue(v))
-      throw engineError("data_corrupted", "malformed catalog tree entry");
-    out.push({ key: key.slice(), body: v.body });
-    return true;
+  // The catalog shape is a single bytea column. Resolve compressed and
+  // external bodies on the stepping path, consuming inline bytes here.
+  const key = keyChunker(false);
+  yield* store.foldLeavesMaskedSteps(b, function* (node, first, last) {
+    for (let i = first; i <= last; i++) {
+      let v = colAtNow(node, i, 0) ?? colAt(node, i, 0);
+      if (v.kind === "unfetched") v = yield* store.resolveValueSteps(0, v.ref);
+      if (!isByteaValue(v)) throw engineError("data_corrupted", "malformed catalog tree entry");
+      out.push({ key: key(node, i).slice(), body: v.body });
+    }
   });
   return out;
 }
@@ -914,11 +920,28 @@ export function* loadCatalogTreeSteps(
     ...entries.filter((e) => e.key[0] === CAT_GROUP_DOMAIN),
     ...entries.filter((e) => e.key[0] !== CAT_GROUP_ENUM && e.key[0] !== CAT_GROUP_DOMAIN),
   ];
+  // Reuse a validated table name only for an exact statistics prefix
+  // followed by the five bytes of this entry's own suffix.
+  let statsPrefix: Uint8Array = EMPTY;
+  let named: Uint8Array = EMPTY;
   for (const e of ordered) {
-    const { group, name, suffix } = catSplitKey(e.key);
+    let group: number;
+    let suffix: Uint8Array;
+    let name = "";
+    if (
+      statsPrefix.length &&
+      e.key.length === statsPrefix.length + 5 &&
+      compareBytes(e.key.subarray(0, statsPrefix.length), statsPrefix) === 0
+    ) {
+      group = CAT_GROUP_STATS;
+      suffix = e.key.subarray(statsPrefix.length);
+    } else {
+      ({ group, name, suffix } = catSplitKey(e.key));
+      const nameBytes = UTF8.encode(name);
+      named = join([[(nameBytes.length >> 8) & 0xff, nameBytes.length & 0xff], nameBytes]);
+      statsPrefix = group === CAT_GROUP_STATS ? e.key.subarray(0, e.key.length - 5) : EMPTY;
+    }
     const body = e.body!;
-    const nameBytes = UTF8.encode(name);
-    const named = join([[(nameBytes.length >> 8) & 0xff, nameBytes.length & 0xff], nameBytes]);
     let entry: Uint8Array;
     switch (group) {
       case CAT_GROUP_DATABASE:

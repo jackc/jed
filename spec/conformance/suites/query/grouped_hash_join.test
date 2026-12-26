@@ -36,7 +36,7 @@ east
 east
 850
 
-# The PK expands the key. ORDER BY also requests the count.
+# Drop the unused PK-dependent column. ORDER BY also requests the count.
 # max_cost: 30057
 # max_query_memory_bytes: 16777216
 # cost: 30056
@@ -165,7 +165,7 @@ keys=2
 30054
 3
 Aggregate
-groups=3 aggs=2
+groups=2 aggs=2
 34
 65102
 30030
@@ -183,7 +183,7 @@ Full scan; touched=1
 5105
 5
 Scan areas
-Full scan; touched=3
+Full scan; touched=2
 34
 35
 35

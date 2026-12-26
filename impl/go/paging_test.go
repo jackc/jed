@@ -48,6 +48,51 @@ func TestOwnedLeafBacking(t *testing.T) {
 	}
 }
 
+func TestIntegerFoldUsesPrivateScratchAfterAdmission(t *testing.T) {
+	const ps = 256
+	f, err := os.CreateTemp(t.TempDir(), "leaf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for i := range 4 {
+		block := makePage(ps, pageLeaf, 1, 0, []byte{leafFlagFixedKey, 0, 1, byte(i), 0, 6})
+		if _, err := f.Write(block); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := newSharedPaging(&pager{store: &fileBlockStore{f: f}, pageSize: ps}, ps)
+	w := &scanWindow{borrow: true, pages: []pageRef{plainRef(2), plainRef(3)}}
+	read := func(page uint32) *pnode {
+		t.Helper()
+		n, err := s.faultLeafAfter(plainRef(page), nil, ps, w)
+		if err != nil || n.packed.key(0)[0] != byte(page) {
+			t.Fatalf("private read of %d: %v", page, err)
+		}
+		return n
+	}
+	n := read(2)
+	if s.pool.contains(2) || len(w.buf) == 0 || &n.packed.dirs.payload[0] != &w.buf[pageHeader] {
+		t.Fatal("private fold did not borrow its read window")
+	}
+	resident, err := s.faultLeaf(plainRef(2), nil)
+	if err != nil || resident == n || read(2) != resident {
+		t.Fatalf("ordinary read must publish an independent node: %v", err)
+	}
+	if read(3) != n || s.pool.contains(3) {
+		t.Fatal("private fold must reuse its descriptors outside the pool")
+	}
+	clear(w.buf)
+	if resident.packed.key(0)[0] != 2 {
+		t.Fatal("resident depends on private window")
+	}
+	table := tableStore{paging: s, colTypes: []colType{{Scalar: scalarInt32}, {Scalar: scalarText}}}
+	if table.integerFoldSrc([]bool{true, true}).(*scanLeafSource).window.borrow ||
+		!table.integerFoldSrc([]bool{true, false}).(*scanLeafSource).window.borrow {
+		t.Fatal("borrowing must be restricted to immediate integer inputs")
+	}
+}
+
 func TestScanWindowValidatesEveryKey(t *testing.T) {
 	// An elided i16 spans the shared prefix and the suffix. The cursor
 	// reuses the same schema facts after its read window is overwritten.

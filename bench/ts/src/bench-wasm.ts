@@ -300,16 +300,7 @@ class WasmEngine implements Engine {
   async queryPrepared(args: Arg[], sum: Checksum | null): Promise<number> {
     const rows = this.w.stmtQuery(this.stmt!, this.db, args);
     if (sum !== null) {
-      for (const row of rows) {
-        for (const v of row) {
-          // A rendered cell hashes byte-identically whether it came from an int or text value
-          // (the FNV int/text paths share the 0x1f separator and `render()` == `toString()` for
-          // integers) — so feeding the render reproduces the cross-engine answer checksum.
-          if (v === null) sum.null();
-          else sum.text(v);
-        }
-        sum.endRow();
-      }
+      for (const row of rows) sum.renderedRow(row);
     }
     return rows.length;
   }

@@ -372,6 +372,10 @@ func encodePFOR(w, n int, vb [][]byte, nulls []bool, p pforPlan) []byte {
 // parsePFOR validates a kind 6 region and returns it as views of the page: payload[p:end] follows
 // the kind byte. Nothing is rebuilt but the bucket mask.
 func parsePFOR(payload []byte, p, end, n, w int) (paxRegion, error) {
+	return parsePFORInto(payload, p, end, n, w, nil)
+}
+
+func parsePFORInto(payload []byte, p, end, n, w int, exc *paxExceptions) (paxRegion, error) {
 	const bad = "PAX leaf narrow region with exceptions is malformed"
 	bm := p
 	p += (n + 7) / 8
@@ -408,9 +412,13 @@ func parsePFOR(payload []byte, p, end, n, w int) (paxRegion, error) {
 		prev = i
 		mask |= 1 << (i >> shift)
 	}
+	if exc == nil {
+		exc = &paxExceptions{}
+	}
+	*exc = paxExceptions{rows: rows, bodies: bodies, mask: mask, shift: uint8(shift)}
 	return paxRegion{
 		width: w, bitmap: bitmap, isFOR: true, forBW: uint8(bw), forBase: base, packed: offs,
-		exc: &paxExceptions{rows: rows, bodies: bodies, mask: mask, shift: uint8(shift)},
+		exc: exc,
 	}, nil
 }
 

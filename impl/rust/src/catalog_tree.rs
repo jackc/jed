@@ -244,15 +244,16 @@ pub(crate) fn cat_scan(store: &TableStore, prefix: Option<&[u8]>) -> Result<Vec<
         },
     };
     let mut out = Vec::new();
-    store.scan_range(&b, &mut |key, row| {
-        let mut full = row.clone();
-        store.resolve_all(&mut full)?;
-        match full.as_mut_slice() {
-            [Value::Bytea(body)] => out.push(CatEntry::put(key.to_vec(), std::mem::take(body))),
-            _ => return Err(corrupt("malformed catalog tree entry")),
-        }
-        Ok(true)
-    })?;
+    // The verified catalog shape has a single bytea column. Read it
+    // directly, through the same overflow and decompression paths.
+    let (_, _, scanned) = store.fold_scan_masked(&b, &mut |node, i| {
+        let Value::Bytea(body) = node.col_at_resolved(i, 0)? else {
+            return Err(corrupt("malformed catalog tree entry"));
+        };
+        out.push(CatEntry::put(node.key_at(i).into_owned(), body));
+        Ok(())
+    });
+    scanned?;
     Ok(out)
 }
 
@@ -1068,11 +1069,27 @@ pub(crate) fn load_catalog_tree(
     let (domains, rest): (Vec<CatEntry>, Vec<CatEntry>) = rest
         .into_iter()
         .partition(|e| e.key.first() == Some(&CAT_GROUP_DOMAIN));
+    // A statistics run shares one validated table name. Only reuse it
+    // for the identical encoded prefix plus a five-byte suffix.
+    let mut stats_prefix = Vec::new();
+    let mut named = Vec::new();
     for e in enums.into_iter().chain(domains).chain(rest) {
-        let (group, name, suffix) = cat_split_key(&e.key)?;
+        let (group, suffix) = if !stats_prefix.is_empty()
+            && e.key.len() == stats_prefix.len() + 5
+            && e.key.starts_with(&stats_prefix)
+        {
+            (CAT_GROUP_STATS, &e.key[stats_prefix.len()..])
+        } else {
+            let (group, name, suffix) = cat_split_key(&e.key)?;
+            named.clear();
+            push_string(&mut named, &name);
+            stats_prefix.clear();
+            if group == CAT_GROUP_STATS {
+                stats_prefix.extend_from_slice(&e.key[..e.key.len() - 5]);
+            }
+            (group, suffix)
+        };
         let body = e.body.expect("a scanned entry has a body");
-        let mut named = Vec::new();
-        push_string(&mut named, &name);
         let p = &mut out.payload;
         match group {
             CAT_GROUP_DATABASE => {

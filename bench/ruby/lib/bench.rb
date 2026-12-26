@@ -50,7 +50,10 @@ module Bench
     FNV_OFFSET = 0xcbf2_9ce4_8422_2325
     FNV_PRIME  = 0x0000_0100_0000_01b3
 
-    def initialize
+    def initialize(unordered_rows: false, real_text: 0)
+      @unordered_rows = unordered_rows
+      @real_text = real_text.positive?
+      @total = 0
       @h = FNV_OFFSET
     end
 
@@ -73,16 +76,28 @@ module Bench
     end
 
     def text(s)
+      if @real_text
+        unless /\A[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\z/.match?(s)
+          raise ArgumentError, "expected finite real text"
+        end
+        packed = [Float(s)].pack("g")
+        raise ArgumentError, "expected finite real text" unless packed.unpack1("g").finite?
+        s = packed.unpack1("N").to_s
+      end
       add_bytes(s)
       sep(0x1F)
     end
 
     def end_row
       sep(0x1E)
+      if @unordered_rows
+        @total = (@total + @h) & MASK64
+        @h = FNV_OFFSET
+      end
     end
 
     def hex
-      format("%016x", @h)
+      format("%016x", @unordered_rows ? @total : @h)
     end
   end
 
@@ -93,8 +108,9 @@ module Bench
   Workload = Struct.new(
     :name, :dataset, :kind, :sql, :warmup, :iterations, :seed, :expect_rows_per_iter,
     :engines, :batch, :setup_sql, :sql_override, :setup_sql_override, :params, :host_functions,
-    :relaxed, :time_ms, :check_iterations
+    :relaxed, :time_ms, :check_iterations, :unordered_rows, :real_text
   ) do
+    def checksum = Checksum.new(unordered_rows: unordered_rows, real_text: real_text)
     def sql_for(engine) = sql_override[engine] || sql
     def setup_sql_for(engine) = setup_sql_override[engine] || setup_sql
     def runs_on?(engine) = engines.empty? || engines.include?(engine)
@@ -116,7 +132,8 @@ module Bench
         t["warmup"] || 0, t["iterations"] || 0, t["seed"] || 0, t["expect_rows_per_iter"],
         t["engines"] || [], t["batch"] || 0, t["setup_sql"] || [],
         t["sql_override"] || {}, t["setup_sql_override"] || {}, params, t["host_functions"] == true,
-        t["relaxed"] == true, t["time_ms"] || 0, t["check_iterations"] || 0
+        t["relaxed"] == true, t["time_ms"] || 0, t["check_iterations"] || 0,
+        t["unordered_rows"] == true, t.fetch("real_text", 0)
       )
     end
   end
@@ -257,7 +274,7 @@ module Bench
 
     started_at = Time.now.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     stream = ParamStream.new(w)
-    sum = Checksum.new
+    sum = w.checksum
     elapsed = []
     checked = nil
     total_ns = 0
@@ -347,7 +364,7 @@ module Bench
   def run_cold_open(cfg, w, data_dir, want)
     started_at = Time.now.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     stream = ParamStream.new(w)
-    sum = Checksum.new
+    sum = w.checksum
     elapsed = []
     rows_total = 0
     sql = w.sql_for(cfg[:engine])

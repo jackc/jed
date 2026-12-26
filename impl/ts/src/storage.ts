@@ -25,8 +25,10 @@ import {
   sameGistOps,
 } from "./gist.ts";
 import {
+  compareKeyAt,
   decodedLeafCopy,
   decodedRows,
+  nodeLen,
   search,
   isPointBound,
   PMap,
@@ -505,6 +507,43 @@ export class TableStore {
   // get looks up a row by its exact encoded key. May fault the holding leaf through the buffer pool.
   get(key: Uint8Array): Row | undefined {
     return this.rows.get(key, this.leafSrc());
+  }
+
+  // Dense keys often preserve the distance between slots even when secondary
+  // index order jumps between leaves. A complete key check rejects aliases,
+  // gaps and wraparound. Keep at most 1/16 of the pool's capacity alive.
+  integerIndexHints(width: number) {
+    if (width < 2 || !this.paging) return undefined;
+    const maxBytes = this.paging.capacity() / 16 / 128;
+    if (maxBytes < this.cap.c) return undefined;
+    const leaves = new Array<PNode | undefined>(128);
+    const bases = new Int32Array(128);
+    let misses = 0;
+    const word = (key: Uint8Array) => (key[width - 2]! << 8) | key[width - 1]!;
+    return {
+      lookup(key: Uint8Array) {
+        if (misses >= 64 || key.length !== width) return undefined;
+        const low = word(key);
+        const slot = (low >> 5) & 127;
+        const leaf = leaves[slot];
+        if (!leaf) return undefined;
+        const index = low - bases[slot]!;
+        if (index >= 0 && index < nodeLen(leaf) && compareKeyAt(leaf, index, key) === 0) {
+          misses = 0;
+          return { leaf, index };
+        }
+        return undefined;
+      },
+      remember(key: Uint8Array, leaf: PNode, index: number) {
+        if (misses >= 64 || key.length !== width) return;
+        misses++;
+        if (!leaf.packed || leaf.packed.held > maxBytes) return;
+        const low = word(key);
+        const slot = (low >> 5) & 127;
+        leaves[slot] = leaf;
+        bases[slot] = low - index;
+      },
+    };
   }
 
   // A single leaf hint per index walk. Only an exact hit can avoid

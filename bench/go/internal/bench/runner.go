@@ -322,6 +322,7 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 
 	stream := NewParamStream(b)
 	sum := NewChecksum()
+	sum.unordered, sum.realText = b.UnorderedRows, b.RealText > 0
 	elapsed := make([]int64, 0, b.Iterations)
 
 	observerWant := int64(0)

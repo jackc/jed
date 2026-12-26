@@ -761,7 +761,7 @@ function insertJoinFrontier(frontier: JoinSearchState[], candidate: JoinSearchSt
     // An exact tie reaching this pass already won the structural comparison.
     if (weak) frontier.splice(i, 1);
   }
-  frontier.push(candidate);
+  frontier.push(cloneJoinSearchState(candidate));
   frontier.sort(compareJoinSearchState);
 }
 
@@ -913,6 +913,7 @@ function expandJoinSearchState(
   snap: Snapshot,
   eng: Engine,
   caches?: JoinAccessCache[],
+  offer?: (state: JoinSearchState, inner: number) => void,
 ): JoinSearchState[] {
   const n = plan.rels.length;
   const present = new Array<boolean>(n).fill(false);
@@ -966,6 +967,35 @@ function expandJoinSearchState(
   }
   // Restrict the next relation, never the algorithms for it (§10.2).
   const out: JoinSearchState[] = [];
+  const prefix = state.estimate;
+  let matched = false;
+  // An extension changes one access and one step. Only surviving
+  // candidates need to retain copies of the prefix.
+  installJoinSearchState(plan, state);
+  const pos = state.order.length;
+  function append(inner: number, access: JoinSearchAccess, step: PhysicalJoinStep) {
+    matched = true;
+    state.order.push(inner);
+    state.access.push(access);
+    state.steps.push(step);
+    plan.phys.relationOrder[pos] = inner;
+    plan.phys.relBounds[inner] = access.inl ? null : access.bound;
+    plan.phys.relINLBounds[inner] = access.inl ? access.bound : null;
+    state.estimate = eng.estimateJoinSearchPrefix(
+      plan,
+      pos + 1,
+      prefix,
+      caches?.[inner]?.estimates,
+    );
+    if (offer) offer(state, inner);
+    else out.push(cloneJoinSearchState(state));
+    state.order.pop();
+    state.access.pop();
+    state.steps.pop();
+    state.estimate = prefix;
+    plan.phys.relBounds[inner] = null;
+    plan.phys.relINLBounds[inner] = null;
+  }
   for (const { inner, inl, hashJoin, onIndices } of extensions) {
     if (connected && hashJoin === null && inl.length === 0) continue;
     inl.sort((a, b) => {
@@ -978,50 +1008,30 @@ function expandJoinSearchState(
         !matchesDecision(requested, inner, probeMethod(choice.onIndex), choice.candidate.identity)
       )
         continue;
-      const candidate = cloneJoinSearchState(state);
-      candidate.order.push(inner);
-      candidate.access.push({
-        identity: choice.candidate.identity,
-        bound: choice.candidate.bound,
-        inl: true,
-        onIndex: choice.onIndex,
-      });
-      candidate.steps.push({ hashJoin: null, onIndices, probeOn: choice.onIndex });
-      refreshJoinSearchState(plan, candidate, eng, caches?.[inner]);
-      out.push(candidate);
+      append(
+        inner,
+        {
+          identity: choice.candidate.identity,
+          bound: choice.candidate.bound,
+          inl: true,
+          onIndex: choice.onIndex,
+        },
+        { hashJoin: null, onIndices, probeOn: choice.onIndex },
+      );
     }
     for (const access of scans[inner]!) {
+      const ordinary = { identity: access.identity, bound: access.bound, inl: false, onIndex: -1 };
       if (
         hashJoin !== null &&
         (!requested || matchesDecision(requested, inner, "hash", access.identity))
       ) {
-        const candidate = cloneJoinSearchState(state);
-        candidate.order.push(inner);
-        candidate.access.push({
-          identity: access.identity,
-          bound: access.bound,
-          inl: false,
-          onIndex: -1,
-        });
-        candidate.steps.push({ hashJoin, onIndices });
-        refreshJoinSearchState(plan, candidate, eng, caches?.[inner]);
-        out.push(candidate);
+        append(inner, ordinary, { hashJoin, onIndices });
       }
       if (requested && !matchesDecision(requested, inner, "nested", access.identity)) continue;
-      const candidate = cloneJoinSearchState(state);
-      candidate.order.push(inner);
-      candidate.access.push({
-        identity: access.identity,
-        bound: access.bound,
-        inl: false,
-        onIndex: -1,
-      });
-      candidate.steps.push({ hashJoin: null, onIndices });
-      refreshJoinSearchState(plan, candidate, eng, caches?.[inner]);
-      out.push(candidate);
+      append(inner, ordinary, { hashJoin: null, onIndices });
     }
   }
-  if (requested && out.length === 0) plan.phys.unavailableStep = state.order.length + 1;
+  if (requested && !matched) plan.phys.unavailableStep = pos + 1;
   out.sort(compareJoinSearchState);
   return out;
 }
@@ -1213,9 +1223,9 @@ function searchJoinIsland(
       for (let mask = 0; mask < 1 << island.length; mask++) {
         if (popcount(mask) !== size) continue;
         for (const ordered of [false, true]) {
-          const states = [...frontiers[joinFrontierIndex(mask, ordered)]!];
-          for (const state of states) {
-            for (const candidate of expandJoinSearchState(
+          const bucket = joinFrontierIndex(mask, ordered);
+          for (const state of frontiers[bucket]!) {
+            expandJoinSearchState(
               plan,
               rels,
               state,
@@ -1225,15 +1235,13 @@ function searchJoinIsland(
               snap,
               eng,
               caches,
-            )) {
-              insertJoinFrontier(
-                frontiers[
-                  joinFrontierIndex(islandMask(candidate, island), candidate.satisfiesQueryOrder)
-                ]!,
-                candidate,
-              );
-            }
+              (candidate, inner) => {
+                const next = mask | (1 << island.indexOf(inner));
+                insertJoinFrontier(frontiers[joinFrontierIndex(next, ordered)]!, candidate);
+              },
+            );
           }
+          frontiers[bucket]!.length = 0;
         }
       }
     }
