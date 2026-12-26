@@ -6034,40 +6034,28 @@ func pageBlock(image []byte, ps int, index uint32) ([]byte, error) {
 // class-dependent: a fixed-width region is a null bitmap + dense untagged slots; a variable region
 // is an end-offset value directory + tagged codec bytes (NULL = a zero-length span).
 type paxRegion struct {
-	// width > 0 ⇒ a fixed-width region (bitmap + body slots are meaningful); width == 0 ⇒ a
-	// variable region (ends + body blob).
-	width  int
-	bitmap []byte // fixed: the ceil(N/8) null bitmap span (MSB-first, set = NULL)
-	ends   []byte // variable: zero-copy N×u32 big-endian end-offset directory in the page
-	body   []byte // the value bodies: N×width dense slots (fixed) or the value blob (variable)
-	// elided marks a region the page does not store (leaf_narrow.go): value i is bytes
-	// [keyAt, keyAt+width) of key i, read from the key in place (fixedSlot). body and bitmap are nil
-	// (a key column is never NULL), and it contributes nothing to recordSize.
-	elided bool
-	// Only immutable parsed variable regions cache inline UTF-8 validation.
-	// Access atomically after publication (leaf_text.go). Zero disables caching.
+	// Keep only one slice for mutually exclusive encodings. A variable region's
+	// packed bytes are its end-offset directory (including dictionaries). For
+	// fixed regions they are either FOR offsets or a bool value bitmap.
+	packed []byte
+	body   []byte         // dense slots, or the variable-length value blob
+	bitmap []byte         // fixed: null bitmap (MSB-first, set = NULL)
+	codes  []byte         // dictionary only: entry number for each row
+	exc    *paxExceptions // kind 6 only: exception rows, bodies and search mask
+	lazy   *lazyRegion    // symbol or typed-array region rebuilt on first use
+
+	width   int    // fixed slot width, or zero for a variable region
+	forBase uint64 // FOR value i is forBase + offset i
+	// Cache UTF-8 validation only on immutable variable regions. Access
+	// atomically after publication (leaf_text.go). Zero disables caching.
 	textState uint32
-	keyAt     int
-	// isFOR marks a base-plus-offsets region (leaf_narrow.go), read in place: value i is
-	// forBase + offset i, the offset forBW bytes (0, 1, 2 or 4) at forOff[i·forBW]. body is nil.
-	isFOR   bool
-	forBW   int
-	forBase uint64
-	forOff  []byte
-	// Only kind 6 needs exception rows, bodies and the search mask.
-	exc *paxExceptions
-	// bits, for a bool column stored as a bit region (kind 7, leaf_bits.go), is its value bitmap: value
-	// i is bit i, MSB-first. body is nil; width is 1.
-	bits []byte
-	// stored, when nonzero, is the region's bytes on the page: a base plus narrow offsets, or a
-	// dictionary (leaf_narrow.go).
-	stored int
-	// codes, when set, makes this variable region a dictionary: ends and body describe the entries,
-	// and value i is entry codes[i].
-	codes []byte
-	// lazy, when set, makes this variable region a symbol-table or typed-array region (leaf_sym.go):
-	// ends and body are unset, and the plain form is rebuilt on first use.
-	lazy *lazyRegion
+	// Region extents and elided column positions fit the page's u16 offsets.
+	stored uint16 // encoded region size when different from the plain size
+	keyAt  uint16 // elided: read width bytes here in the reconstructed key
+	forBW  uint8  // 0, 1, 2 or 4 bytes per offset
+	elided bool
+	isFOR  bool
+	isBits bool // value i is bit i of packed, MSB-first
 }
 
 // variable returns a variable region's end-offset directory, its body, and the directory entry width.
@@ -6076,7 +6064,7 @@ func (l *paxLeaf) variable(r *paxRegion) (ends, body []byte, dw int, err error) 
 		m := r.lazy.plain()
 		return m.ends, m.body, 4, m.err
 	}
-	return r.ends, r.body, l.dw, nil
+	return r.packed, r.body, l.dw, nil
 }
 
 type paxLeaf struct {
@@ -6120,7 +6108,7 @@ func paxDirEnd(directory []byte, i, dw int) uint32 {
 
 // Check the extent once, then validate every offset directly in the
 // page. Equal adjacent offsets denote an empty span.
-func paxDirectory(payload []byte, pos *int, count int, unordered string) (int, error) {
+func paxDirectory(payload []byte, pos *int, count, minSpan int, unordered string) (int, error) {
 	if count < 0 || count > len(payload)/2 {
 		return 0, newError(DataCorrupted, "unexpected end of page data")
 	}
@@ -6131,8 +6119,11 @@ func paxDirectory(payload []byte, pos *int, count int, unordered string) (int, e
 	var prev uint16
 	for len(dir) >= 2 {
 		end := binary.BigEndian.Uint16(dir)
-		if end < prev {
-			return 0, newError(DataCorrupted, unordered)
+		if int(end)-int(prev) < minSpan {
+			if end < prev {
+				return 0, newError(DataCorrupted, unordered)
+			}
+			return 0, newError(DataCorrupted, "PAX leaf key too short for its key column")
 		}
 		prev = end
 		dir = dir[2:]
@@ -6146,11 +6137,48 @@ func paxDirectory(payload []byte, pos *int, count int, unordered string) (int, e
 // region whose extent disagrees with its class shape is data_corrupted. Because the page body is
 // zero-padded to the page size, the authoritative content end is colStart[K], not len(payload).
 func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
+	return parsePaxLeafBlock(payload, n, colTypes, sharedLeafBlock, nil)
+}
+
+type leafBacking uint8
+
+const (
+	sharedLeafBlock leafBacking = iota // retained by the store
+	ownedLeafBlock                     // a fresh, independent read
+	windowLeafBlock                    // valid only until the cursor advances
+)
+
+// A cursor scans a single immutable set of columns. Compute layout facts
+// on its first miss. Neither page validation nor page bytes are shared here.
+type scanLeafLayout struct {
+	columns []paxColumn
+	keyNeed int // minimum length of every key, including any shared prefix
+}
+
+type paxColumn struct {
+	width                     int
+	fixed, canFOR, bits, dict bool
+}
+
+func paxColumnFor(ty colType) paxColumn {
+	w, fixed := fixedValueWidth(ty)
+	return paxColumn{width: w, fixed: fixed, canFOR: forEligible(ty), bits: bitEligible(ty), dict: stringPayload(ty)}
+}
+
+func parsePaxLeafBlock(payload []byte, n int, colTypes []colType, backing leafBacking, layout *scanLeafLayout) (*paxLeaf, error) {
 	k := len(colTypes)
+	if layout != nil && layout.columns == nil {
+		layout.columns = make([]paxColumn, k)
+		for c, ty := range colTypes {
+			layout.columns[c] = paxColumnFor(ty)
+			if ty.keyAt != 0 {
+				layout.keyNeed = max(layout.keyNeed, int(ty.keyAt)-1+layout.columns[c].width)
+			}
+		}
+	}
 	pos := 0
 	// The leaf flags byte (format.md "Leaf node"): fixed key length, shared key prefix.
 	const dw = 2
-	const elide = true
 	keyLen := 0
 	var keyPrefix []byte
 	lflags, err := readU8(payload, &pos)
@@ -6191,17 +6219,27 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 		}
 		prev = n * sufLen
 	} else {
-		prev, err = paxDirectory(payload, &pos, n, "PAX leaf key directory not ascending")
+		// Check all elided key slots in the existing offset walk.
+		need := 0
+		if layout != nil {
+			need = layout.keyNeed
+		} else {
+			for c := range colTypes {
+				if at := colTypes[c].keyAt; at != 0 {
+					w, _ := fixedValueWidth(colTypes[c])
+					need = max(need, int(at)-1+w)
+				}
+			}
+		}
+		prev, err = paxDirectory(payload, &pos, n, max(0, need-len(keyPrefix)), "PAX leaf key directory not ascending")
 		if err != nil {
 			return nil, err
 		}
 	}
-	keyEnd := payload[keyDir:pos]
 	keyBlob := pos
 	if keyBlob+prev > len(payload) {
 		return nil, newError(DataCorrupted, "PAX leaf key blob overruns page")
 	}
-	keyBytes := payload[keyBlob : keyBlob+prev]
 	pos = keyBlob + prev
 	keyStored := pos
 	colDir := pos
@@ -6214,9 +6252,31 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 	if int(start16) != colRegions {
 		return nil, newError(DataCorrupted, "PAX leaf column directory start mismatch")
 	}
+	// Decide on backing before building any column views. A read-ahead
+	// window always detaches. A private block detaches only for a useful
+	// saving. The whole page was checksummed before trusting any offset.
+	if colRegions > len(payload) {
+		return nil, newError(DataCorrupted, "PAX leaf column directory overruns page")
+	}
+	if backing != sharedLeafBlock {
+		used := int(binary.BigEndian.Uint16(payload[colRegions-dw:]))
+		if used < colRegions || used > len(payload) {
+			return nil, newError(DataCorrupted, "PAX leaf column region out of range")
+		}
+		if backing == windowLeafBlock || heapAllocSize(used) <= heapAllocSize(cap(payload)+pageHeader)*7/8 {
+			buf := make([]byte, used)
+			copy(buf, payload)
+			payload = buf
+			if keyPrefix != nil {
+				keyPrefix = payload[keyDir-len(keyPrefix) : keyDir]
+			}
+		}
+	}
+	keyEnd := payload[keyDir:keyBlob]
+	keyBytes := payload[keyBlob:colDir]
 	regions := make([]paxRegion, k)
 	start := int(start16)
-	for c, ty := range colTypes {
+	for c := range colTypes {
 		end16, err := readU16(payload, &colPos)
 		if err != nil {
 			return nil, err
@@ -6225,49 +6285,43 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 		if start > end || end > len(payload) {
 			return nil, newError(DataCorrupted, "PAX leaf column region out of range")
 		}
-		w, fixed := fixedValueWidth(ty)
-		if elide && ty.keyAt != 0 {
-			// No stored region: rebuild the column's dense slots from the keys (leaf_narrow.go).
+		var column paxColumn
+		if layout != nil {
+			column = layout.columns[c]
+		} else {
+			column = paxColumnFor(colTypes[c])
+		}
+		w, fixed := column.width, column.fixed
+		if at := colTypes[c].keyAt; at != 0 {
 			if start != end {
 				return nil, newError(DataCorrupted, "PAX leaf key column has a stored region")
 			}
-			// The value is read from the key in place (fixedSlot); here every key is checked to hold it.
-			at := int(ty.keyAt) - 1
-			kp := len(keyPrefix)
-			if keyLen > 0 {
-				if at+w > keyLen {
-					return nil, newError(DataCorrupted, "PAX leaf key too short for its key column")
-				}
-			} else {
-				lo := uint32(0)
-				for i := 0; i < n; i++ {
-					hi := paxDirEnd(keyEnd, i, dw)
-					if at+w > kp+int(hi-lo) {
-						return nil, newError(DataCorrupted, "PAX leaf key too short for its key column")
-					}
-					lo = hi
-				}
+			if keyLen > 0 && int(at)-1+w > keyLen {
+				return nil, newError(DataCorrupted, "PAX leaf key too short for its key column")
 			}
-			regions[c] = paxRegion{width: w, elided: true, keyAt: at}
+			regions[c] = paxRegion{width: w, elided: true, keyAt: at - 1}
 			continue
+		}
+		if start == end {
+			return nil, newError(DataCorrupted, "PAX leaf column region is empty")
 		}
 		p := start
 		flags, err := readU8(payload, &p)
 		if err != nil {
 			return nil, err
 		}
-		if flags == regionBits && bitEligible(ty) {
+		if flags == regionBits && column.bits {
 			// A bool column as bits (leaf_bits.go), read in place.
 			r, err := parseBits(payload, p, end, n)
 			if err != nil {
 				return nil, err
 			}
-			r.stored = end - start
+			r.stored = uint16(end - start)
 			regions[c] = r
 			start = end
 			continue
 		}
-		if fixed && flags == regionFOR && forEligible(ty) {
+		if fixed && flags == regionFOR && column.canFOR {
 			// Base plus offsets (leaf_narrow.go): rebuild the dense full-width slots.
 			bm := p
 			p += (n + 7) / 8
@@ -6281,44 +6335,44 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 			if (bw != 0 && bw != 1 && bw != 2 && bw != 4) || bw >= w || p+n*bw != end {
 				return nil, newError(DataCorrupted, "PAX leaf narrow region extent mismatch")
 			}
-			regions[c] = paxRegion{width: w, bitmap: bitmap, isFOR: true, forBW: bw, forBase: base, forOff: payload[p:end], stored: end - start}
+			regions[c] = paxRegion{width: w, bitmap: bitmap, isFOR: true, forBW: uint8(bw), forBase: base, packed: payload[p:end], stored: uint16(end - start)}
 			start = end
 			continue
 		}
-		if fixed && flags == regionBlocks && leafBlocks > 0 && forEligible(ty) {
+		if fixed && flags == regionBlocks && leafBlocks > 0 && column.canFOR {
 			// PROTOTYPE (leaf_blocks.go): base plus offsets in fixed blocks.
 			r, err := parseBlocks(payload, p, end, n, w)
 			if err != nil {
 				return nil, err
 			}
-			r.stored = end - start
+			r.stored = uint16(end - start)
 			regions[c] = r
 			start = end
 			continue
 		}
-		if fixed && flags == regionRuns && leafRuns != leafRunsOff && forEligible(ty) {
+		if fixed && flags == regionRuns && leafRuns != leafRunsOff && column.canFOR {
 			// PROTOTYPE (leaf_runs.go): base plus offsets in runs.
 			r, err := parseRuns(payload, p, end, n, w)
 			if err != nil {
 				return nil, err
 			}
-			r.stored = end - start
+			r.stored = uint16(end - start)
 			regions[c] = r
 			start = end
 			continue
 		}
-		if fixed && flags == regionPFOR && forEligible(ty) {
+		if fixed && flags == regionPFOR && column.canFOR {
 			// Base plus offsets with exceptions (leaf_pfor.go), read in place.
 			r, err := parsePFOR(payload, p, end, n, w)
 			if err != nil {
 				return nil, err
 			}
-			r.stored = end - start
+			r.stored = uint16(end - start)
 			regions[c] = r
 			start = end
 			continue
 		}
-		if flags == regionDict && stringPayload(ty) {
+		if flags == regionDict && column.dict {
 			// A dictionary (leaf_narrow.go): the region's directory and blob are the entries', and a
 			// value's span is its code's entry.
 			d16, err := readU16(payload, &p)
@@ -6327,7 +6381,7 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 			}
 			d := int(d16)
 			endsStart := p
-			vprev, err := paxDirectory(payload, &p, d, "PAX leaf dictionary directory not ascending")
+			vprev, err := paxDirectory(payload, &p, d, 0, "PAX leaf dictionary directory not ascending")
 			if err != nil {
 				return nil, err
 			}
@@ -6341,11 +6395,12 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 					return nil, newError(DataCorrupted, "PAX leaf dictionary code out of range")
 				}
 			}
-			regions[c] = paxRegion{textState: textUnchecked, ends: payload[endsStart:blob], body: payload[blob : blob+vprev], codes: codes, stored: end - start}
+			regions[c] = paxRegion{textState: textUnchecked, packed: payload[endsStart:blob], body: payload[blob : blob+vprev], codes: codes, stored: uint16(end - start)}
 			start = end
 			continue
 		}
-		if (flags == regionArr && arrElemWidth(ty) != 0) || ((flags == regionSym || flags == regionSymCol) && (leafSym || leafSymCol) && symEligible(ty)) {
+		if (flags == regionArr && arrElemWidth(colTypes[c]) != 0) || ((flags == regionSym || flags == regionSymCol) && (leafSym || leafSymCol) && symEligible(colTypes[c])) {
+			ty := colTypes[c]
 			// A symbol-table or typed-array region (leaf_sym.go): kept as its bytes. A typed-array value
 			// is decoded alone when read; a symbol-table region is rebuilt on first use.
 			lz := &lazyRegion{kind: flags, ty: ty, raw: payload[p:end], n: n, dw: dw}
@@ -6370,7 +6425,7 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 				}
 				lz.tabSize = size
 			}
-			regions[c] = paxRegion{lazy: lz, stored: end - start}
+			regions[c] = paxRegion{lazy: lz, stored: uint16(end - start)}
 			start = end
 			continue
 		}
@@ -6385,53 +6440,18 @@ func parsePaxLeaf(payload []byte, n int, colTypes []colType) (*paxLeaf, error) {
 			regions[c] = paxRegion{width: w, bitmap: payload[p:body], body: payload[body:end]}
 		} else {
 			endsStart := p
-			vprev, err := paxDirectory(payload, &p, n, "PAX leaf value directory not ascending")
+			vprev, err := paxDirectory(payload, &p, n, 0, "PAX leaf value directory not ascending")
 			if err != nil {
 				return nil, err
 			}
 			if p > end || p+vprev != end {
 				return nil, newError(DataCorrupted, "PAX leaf variable region extent mismatch")
 			}
-			regions[c] = paxRegion{textState: textUnchecked, ends: payload[endsStart:p], body: payload[p:end]}
+			regions[c] = paxRegion{textState: textUnchecked, packed: payload[endsStart:p], body: payload[p:end]}
 		}
 		start = end
 	}
 	return &paxLeaf{keyBlob: keyBytes, keyEnd: keyEnd, regions: regions, dw: dw, keyLen: keyLen, keyPrefix: keyPrefix, n: n, keyStored: keyStored, payload: payload, end: start}, nil
-}
-
-// trimTo moves the leaf's views onto used, a copy of payload[:end], so a resident leaf retains only
-// its used payload and the page's unused tail is freed (pager.md §3). Every view is a slice of
-// payload, so each moves by its offset (cap(payload) − cap(view)). A prototype region that holds a
-// rebuilt copy instead (leaf_runs.go, leaf_blocks.go, leaf_forx.go) cannot move; trimLeaves is off
-// while one is switched on.
-func (l *paxLeaf) trimTo(used []byte) {
-	old := l.payload
-	move := func(v []byte) []byte {
-		if v == nil {
-			return nil
-		}
-		off := cap(old) - cap(v)
-		return used[off : off+len(v)]
-	}
-	l.keyBlob, l.keyEnd, l.keyPrefix = move(l.keyBlob), move(l.keyEnd), move(l.keyPrefix)
-	for c := range l.regions {
-		r := &l.regions[c]
-		r.bitmap, r.ends, r.body, r.codes, r.forOff = move(r.bitmap), move(r.ends), move(r.body), move(r.codes), move(r.forOff)
-		r.bits = move(r.bits)
-		if r.exc != nil {
-			r.exc.rows, r.exc.bodies = move(r.exc.rows), move(r.exc.bodies)
-		}
-		if r.lazy != nil {
-			r.lazy.raw = move(r.lazy.raw)
-		}
-	}
-	l.payload = used
-}
-
-// trimLeaves reports whether a faulted leaf may be trimmed to its used payload: no prototype that
-// keeps rebuilt region copies is switched on (trimTo).
-func trimLeaves() bool {
-	return leafRuns == leafRunsOff && leafBlocks == 0
 }
 
 // key returns record i's key: a borrowed span of the retained page block, or, when the page stores a
@@ -6621,7 +6641,7 @@ func (l *paxLeaf) value(c, i int, buf *[16]byte) ([]byte, error) {
 func (l *paxLeaf) fixedSlot(r *paxRegion, i int, buf *[16]byte) []byte {
 	w := r.width
 	switch {
-	case r.bits != nil:
+	case r.isBits:
 		buf[0] = r.bit(i)
 		return buf[:1]
 	case r.isFOR:
@@ -6633,7 +6653,7 @@ func (l *paxLeaf) fixedSlot(r *paxRegion, i int, buf *[16]byte) []byte {
 		putBEUint(buf[:w], r.forBase+r.forAt(i))
 		return buf[:w]
 	case r.elided:
-		return l.keySlot(i, r.keyAt, w, buf)
+		return l.keySlot(i, int(r.keyAt), w, buf)
 	}
 	return r.body[i*w : (i+1)*w]
 }
@@ -6653,11 +6673,11 @@ func (r *paxRegion) forValue(i int) uint64 {
 func (r *paxRegion) forAt(i int) uint64 {
 	switch r.forBW {
 	case 1:
-		return uint64(r.forOff[i])
+		return uint64(r.packed[i])
 	case 2:
-		return uint64(binary.BigEndian.Uint16(r.forOff[2*i:]))
+		return uint64(binary.BigEndian.Uint16(r.packed[2*i:]))
 	case 4:
-		return uint64(binary.BigEndian.Uint32(r.forOff[4*i:]))
+		return uint64(binary.BigEndian.Uint32(r.packed[4*i:]))
 	}
 	return 0
 }
@@ -6666,13 +6686,13 @@ func (r *paxRegion) forAt(i int) uint64 {
 // key column of width at most 8) read as a big-endian unsigned integer, without building its body.
 func (l *paxLeaf) fixedU64(r *paxRegion, i int) uint64 {
 	switch {
-	case r.bits != nil:
+	case r.isBits:
 		return uint64(r.bit(i))
 	case r.isFOR:
 		return r.forValue(i)
 	case r.elided:
 		var buf [16]byte
-		return beUint(l.keySlot(i, r.keyAt, r.width, &buf))
+		return beUint(l.keySlot(i, int(r.keyAt), r.width, &buf))
 	}
 	return beUint(r.body[i*r.width : (i+1)*r.width])
 }
@@ -6864,7 +6884,7 @@ func (p *packedLeaf) fixedAt(r *paxRegion, c, i int) (Value, error) {
 		w := r.width
 		return fixedBody(&p.colTypes[c], r.body[i*w:(i+1)*w])
 	}
-	if r.bits != nil {
+	if r.isBits {
 		return bitValue(&p.colTypes[c], r, i), nil
 	}
 	return p.fixedValue(c, i)
@@ -6890,7 +6910,7 @@ func fixedBody(ty *colType, slot []byte) (Value, error) {
 func (p *packedLeaf) fixedValue(c, i int) (Value, error) {
 	r := &p.dirs.regions[c]
 	ty := &p.colTypes[c]
-	if r.bits != nil {
+	if r.isBits {
 		return bitValue(ty, r, i), nil
 	}
 	if r.isFOR {
@@ -6899,7 +6919,7 @@ func (p *packedLeaf) fixedValue(c, i int) (Value, error) {
 	var slot []byte
 	if r.elided {
 		l := p.dirs
-		at, w, kp := r.keyAt, r.width, len(l.keyPrefix)
+		at, w, kp := int(r.keyAt), r.width, len(l.keyPrefix)
 		if at < kp && at+w > kp {
 			// The value crosses the shared prefix's end: join its two parts without a buffer.
 			head, tail := l.keyPrefix[at:], l.suffix(i)[:w-(kp-at)]
@@ -7028,9 +7048,12 @@ func (p *packedLeaf) rowInto(i int, row storedRow) (storedRow, error) {
 // resolved later only for the columns a query touches (or on demand at the evaluator's column
 // access — the B4 backstop; paging is stamped into every deferred value for that).
 //
-// own says the caller owns block (a fresh read, not a store's retained buffer): the leaf then keeps a
-// compact copy only if trimming the verified block saves a size class (pager.md §3).
-func decodeLeafNode(block []byte, pageID pageRef, colTypes []colType, paging *sharedPaging, own bool) (*pnode, error) {
+// backing describes how long block stays valid and whether it can be trimmed (pager.md §3).
+func decodeLeafNode(block []byte, pageID pageRef, colTypes []colType, paging *sharedPaging, backing leafBacking) (*pnode, error) {
+	return decodeLeafWithLayout(block, pageID, colTypes, paging, backing, nil)
+}
+
+func decodeLeafWithLayout(block []byte, pageID pageRef, colTypes []colType, paging *sharedPaging, backing leafBacking, layout *scanLeafLayout) (*pnode, error) {
 	pg, err := parsePage(block)
 	if err != nil {
 		return nil, err
@@ -7039,16 +7062,13 @@ func decodeLeafNode(block []byte, pageID pageRef, colTypes []colType, paging *sh
 		return nil, newError(DataCorrupted, "demand-paged a non-leaf page")
 	}
 	n := int(pg.itemCount)
-	leaf, err := parsePaxLeaf(pg.payload, n, colTypes)
+	leaf, err := parsePaxLeafBlock(pg.payload, n, colTypes, backing, layout)
 	if err != nil {
 		return nil, err
 	}
-	held := heapAllocSize(cap(block)) // a retained buffer is the store's, and charged whole
-	if own && trimLeaves() && heapAllocSize(leaf.end) <= held*7/8 {
-		used := make([]byte, leaf.end)
-		copy(used, pg.payload)
-		leaf.trimTo(used)
-		held = heapAllocSize(leaf.end)
+	held := heapAllocSize(cap(block))
+	if &leaf.payload[0] != &pg.payload[0] { // detached, no page header or unused tail
+		held = heapAllocSize(cap(leaf.payload))
 	}
 	// Packed form (packed-leaf.md §5): retain the block (via the paxLeaf's block-view slices) + the
 	// PAX directories, decode NO values. parsePaxLeaf validated + parsed the directories in one pass

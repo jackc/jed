@@ -7533,10 +7533,10 @@ impl PaxDirs {
 /// `Arc` to the table's leaf shape. Nothing is rebuilt on use (format.md "Leaf node"): keys under a
 /// shared prefix, base-plus-offsets and elided key columns, and packed arrays are read in place.
 pub(crate) struct PackedLeaf {
-    /// The whole page image (one `page_size` buffer). Shared across every reconstructed inline value.
+    /// Verified block or detached payload. Shared across every reconstructed inline value.
     block: Arc<Vec<u8>>,
-    /// Offset of the payload within `block` — always `PAGE_HEADER` (the value directories index the
-    /// payload; the shared block is needed whole so `Unfetched::Inline` offsets are block-relative).
+    /// Payload offset in `block`: zero for a detached payload, `PAGE_HEADER` otherwise.
+    /// Directories are payload-relative and `Unfetched::Inline` offsets are block-relative.
     payload_off: usize,
     /// Validated page offsets for the PAX directories plus the per-column region descriptors.
     dirs: PaxDirs,
@@ -8383,6 +8383,12 @@ fn same_leaf_codecs(a: &Arc<Vec<ColType>>, b: &Arc<Vec<ColType>>) -> bool {
         || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_codec(x, y)))
 }
 
+/// A page may be retained directly, or borrowed only until the next read-ahead.
+pub(crate) enum LeafBlock<'a> {
+    Shared(Arc<Vec<u8>>),
+    Window(&'a [u8]),
+}
+
 /// Decode a single **leaf** page block into a resident node, for the demand-paging fault path
 /// (spec/design/pager.md §4; paging.rs `fault_leaf`). `block` is one page; `page` is its page id,
 /// stamped on the node so a later incremental commit keeps it clean. Decoding is **lazy**
@@ -8390,13 +8396,16 @@ fn same_leaf_codecs(a: &Arc<Vec<ColType>>, b: &Arc<Vec<ColType>>) -> bool {
 /// chain read, no decompression — resolved later only for the columns a query touches. Each
 /// weight is the bytes the record occupies on the page (exactly the writer's `record_size`).
 pub(crate) fn decode_leaf_node(
-    block: Arc<Vec<u8>>,
+    block: LeafBlock<'_>,
     page: PageRef,
     shape: Arc<LeafShape>,
     paging: std::sync::Weak<SharedPaging>,
     cap: Cap,
 ) -> Result<Node> {
-    let parsed = parse_page(&block)?;
+    let parsed = parse_page(match &block {
+        LeafBlock::Shared(bytes) => bytes,
+        LeafBlock::Window(bytes) => bytes,
+    })?;
     if parsed.page_type != PAGE_LEAF {
         return Err(corrupt("demand-paged a non-leaf page"));
     }
@@ -8408,20 +8417,29 @@ pub(crate) fn decode_leaf_node(
     // directories alone (§3) — the weight is `key_len + Σ_c value_len(c, i)` (the v24 record_size),
     // exactly what the writer split on — so the resident leaf is `≈ page_size` (§9), never an
     // inflated row vector.
-    let mut shared = block;
-    let dirs = parse_pax_leaf(&shared[PAGE_HEADER..], n, &shape)?;
-    // Dense leaves keep the verified block. Shrink sparse private reads
-    // only, charging the resulting capacity in either case (pager.md §3).
-    let used = PAGE_HEADER + dirs.end;
-    if let Some(block) = Arc::get_mut(&mut shared) {
-        block.truncate(used);
-        if used <= block.capacity() * 7 / 8 {
-            block.shrink_to_fit();
+    let dirs = parse_pax_leaf(parsed.payload, n, &shape)?;
+    let (block, payload_off) = match block {
+        // Copy only validated payload. Sharing a read-ahead run would
+        // keep many pages alive for the lifetime of one deferred value.
+        LeafBlock::Window(bytes) => (
+            Arc::new(bytes[PAGE_HEADER..PAGE_HEADER + dirs.end].to_vec()),
+            0,
+        ),
+        LeafBlock::Shared(mut shared) => {
+            // Retain dense blocks. Shrink sparse private reads only.
+            let used = PAGE_HEADER + dirs.end;
+            if let Some(block) = Arc::get_mut(&mut shared) {
+                block.truncate(used);
+                if used <= block.capacity() * 7 / 8 {
+                    block.shrink_to_fit();
+                }
+            }
+            (shared, PAGE_HEADER)
         }
-    }
+    };
     let mut packed = PackedLeaf {
-        block: shared,
-        payload_off: PAGE_HEADER,
+        block,
+        payload_off,
         dirs,
         shape,
         paging,
@@ -12130,7 +12148,7 @@ pub(crate) fn integrity_read_tree_page(
         // Decoded from the bytes just read, and left out of the pool.
         PAGE_LEAF => leaf(
             decode_leaf_node(
-                Arc::new(block),
+                LeafBlock::Shared(Arc::new(block)),
                 page,
                 Arc::clone(shape),
                 Arc::downgrade(paging),
@@ -12380,9 +12398,21 @@ mod tests {
             payload.extend(0..n);
             payload.extend_from_slice(&[0, n + 5]);
             let block = make_page(256, PAGE_LEAF, n.into(), 0, &payload);
+            let detached = decode_leaf_node(
+                LeafBlock::Window(&block),
+                PageRef::plain(2),
+                Arc::new(LeafShape::plain(vec![])),
+                std::sync::Weak::new(),
+                Cap::plain(256),
+            )
+            .unwrap();
+            let detached = detached.packed.as_ref().unwrap();
+            assert_eq!(detached.payload(), payload);
+            assert_eq!(detached.block.capacity(), payload.len());
+            assert_eq!(detached.held, detached.measure_held());
             let capacity = block.capacity();
             let node = decode_leaf_node(
-                Arc::new(block),
+                LeafBlock::Shared(Arc::new(block)),
                 PageRef::plain(2),
                 Arc::new(LeafShape::plain(vec![])),
                 std::sync::Weak::new(),
@@ -13318,7 +13348,7 @@ mod tests {
         // demand by `row_at`. Reconstruction produces the same Unfetched::Inline block-slices the
         // eager fault used to, so the form-(a) sharing property still holds.
         let node = decode_leaf_node(
-            Arc::new(block),
+            LeafBlock::Shared(Arc::new(block)),
             PageRef::plain(2),
             shape.clone(),
             std::sync::Weak::new(),
@@ -13487,7 +13517,13 @@ mod tests {
 
         let decode = |payload: &[u8]| {
             decode_leaf_node(
-                Arc::new(make_page(ps, PAGE_LEAF, rows.len() as u32, 0, payload)),
+                LeafBlock::Shared(Arc::new(make_page(
+                    ps,
+                    PAGE_LEAF,
+                    rows.len() as u32,
+                    0,
+                    payload,
+                ))),
                 PageRef::plain(2),
                 shape.clone(),
                 std::sync::Weak::new(),
@@ -13639,7 +13675,13 @@ mod tests {
         .unwrap();
         let decode = |payload: &[u8]| {
             decode_leaf_node(
-                Arc::new(make_page(ps, PAGE_LEAF, rows.len() as u32, 0, payload)),
+                LeafBlock::Shared(Arc::new(make_page(
+                    ps,
+                    PAGE_LEAF,
+                    rows.len() as u32,
+                    0,
+                    payload,
+                ))),
                 PageRef::plain(2),
                 shape.clone(),
                 std::sync::Weak::new(),
@@ -13707,7 +13749,7 @@ mod tests {
         let assert_fault_corrupt = |payload: Vec<u8>| {
             let block = make_page(8192, PAGE_LEAF, rows.len() as u32, 0, &payload);
             let err = match decode_leaf_node(
-                Arc::new(block),
+                LeafBlock::Shared(Arc::new(block)),
                 PageRef::plain(2),
                 shape.clone(),
                 std::sync::Weak::new(),
@@ -13786,7 +13828,7 @@ mod tests {
         assert!(ovf.is_empty());
         let block = make_page(ps, PAGE_LEAF, rows.len() as u32, 0, &payload);
         let node = decode_leaf_node(
-            Arc::new(block),
+            LeafBlock::Shared(Arc::new(block)),
             PageRef::plain(2),
             shape.clone(),
             std::sync::Weak::new(),
@@ -13990,7 +14032,7 @@ mod tests {
         .unwrap();
         let block = make_page(8192, PAGE_LEAF, rows.len() as u32, 0, &payload);
         let node = decode_leaf_node(
-            Arc::new(block),
+            LeafBlock::Shared(Arc::new(block)),
             PageRef::plain(2),
             shape,
             std::sync::Weak::new(),

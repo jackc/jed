@@ -1,0 +1,101 @@
+# Secondary intervals in joins (indexes.md §5.1). Repeated, missing and NULL
+# outer probes, descending tagged components and an untagged integer PK suffix.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_key_order, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.qualified_column, query.join_inner, query.join_left, query.cross_join, query.index_nested_loop, query.where_pushdown, query.on_pushdown, query.where_eq, query.comparison_order, query.logical_connectives, query.aggregates, query.order_by, query.order_by_keys, query.is_null, expr.like, expr.case, expr.arithmetic, types.i32, types.text, null.three_valued
+
+statement ok
+CREATE TABLE p (id i32 PRIMARY KEY, k i32)
+
+statement ok
+CREATE TABLE c (id i32 PRIMARY KEY, k i32, v i32, body text)
+
+statement ok
+INSERT INTO p VALUES (1,-2),(2,4),(3,5),(4,NULL),(5,-2)
+
+statement ok
+INSERT INTO c VALUES (-8,-2,-3,'refresh'),(7,-2,NULL,repeat('refresh',1200)),(8,-2,4,NULL),(9,4,1,'no'),(10,NULL,3,'refresh')
+
+statement ok
+INSERT INTO c SELECT g,g,g,'unrelated' FROM generate_series(1001,1500) g
+
+statement ok
+CREATE INDEX c_entries ON c(k DESC, v DESC NULLS LAST)
+
+# Covered by the secondary entry, including the primary key.
+query III nosort
+SELECT p.id,c.id,c.v FROM p LEFT JOIN c ON c.k=p.k ORDER BY p.id,c.id
+----
+1
+-8
+-3
+1
+7
+NULL
+1
+8
+4
+2
+9
+1
+3
+NULL
+NULL
+4
+NULL
+NULL
+5
+-8
+-3
+5
+7
+NULL
+5
+8
+4
+
+# The pushed ON condition discards a whole interval for k=4.
+query II nosort
+SELECT p.id,c.id FROM p LEFT JOIN c ON c.k=p.k AND c.v>1 ORDER BY p.id
+----
+1
+8
+2
+NULL
+3
+NULL
+4
+NULL
+5
+8
+
+# A NULL key after rejected non-NULL values must clear the decoder slot.
+query II nosort
+SELECT p.id,c.id FROM p JOIN c ON c.k=p.k WHERE c.v IS NULL ORDER BY p.id
+----
+1
+7
+5
+7
+
+# Reading inline and compressed bodies needs a table gather. The pushed
+# predicate rejects NULL.
+query II nosort
+SELECT COUNT(*),SUM(c.id) FROM p JOIN c ON c.k=p.k WHERE c.body LIKE '%refresh%'
+----
+4
+-2
+
+# NoREC control evaluates the same condition as data on all pairs.
+query II nosort
+SELECT SUM(CASE WHEN c.k=p.k AND c.body LIKE '%refresh%' THEN 1 ELSE 0 END),
+       SUM(CASE WHEN c.k=p.k AND c.body LIKE '%refresh%' THEN c.id ELSE 0 END)
+FROM p CROSS JOIN c
+----
+4
+-2
+
+# Once-opened interval with the same residual condition.
+query II nosort
+SELECT COUNT(*),SUM(c.id) FROM c JOIN p ON p.k=c.k WHERE c.k=-2 AND c.body LIKE '%refresh%'
+----
+4
+-2

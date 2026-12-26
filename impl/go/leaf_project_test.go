@@ -10,9 +10,9 @@ import (
 func TestLeafTypedBareOwnership(t *testing.T) {
 	text := colType{Scalar: scalarText}
 	r := paxRegion{
-		ends:  []byte{0, 0, 0, 1, 0, 3},
-		body:  []byte{tagInlineBare, tagInlineBare, 'x'},
-		codes: []byte{2, 0, 1, 2},
+		packed: []byte{0, 0, 0, 1, 0, 3},
+		body:   []byte{tagInlineBare, tagInlineBare, 'x'},
+		codes:  []byte{2, 0, 1, 2},
 	}
 	pk := &packedLeaf{colTypes: []colType{text}, dirs: &paxLeaf{dw: 2, regions: []paxRegion{r}}}
 	dest := &typedRelation{types: []colType{text, text}}
@@ -42,9 +42,9 @@ func TestLeafTypedBareOwnership(t *testing.T) {
 // end must not leak into the next append, even across a block boundary.
 func TestLeafTypedPackedRanges(t *testing.T) {
 	flag := colType{Scalar: scalarBool}
-	r := paxRegion{width: 1, bits: make([]byte, 37), bitmap: make([]byte, 37)}
-	for i := range r.bits {
-		r.bits[i] = byte(197*i + 57)
+	r := paxRegion{width: 1, isBits: true, packed: make([]byte, 37), bitmap: make([]byte, 37)}
+	for i := range r.packed {
+		r.packed[i] = byte(197*i + 57)
 		r.bitmap[i] = byte(13*i + 111)
 	}
 	l := &paxLeaf{regions: []paxRegion{r}}
@@ -90,7 +90,7 @@ func TestLeafProjectGather(t *testing.T) {
 			k.bitmap[i/8] |= 0x80
 		}
 		s.body = append(s.body, tagInlineBare, byte('a'+i%26))
-		s.ends = binary.BigEndian.AppendUint16(s.ends, uint16(len(s.body)))
+		s.packed = binary.BigEndian.AppendUint16(s.packed, uint16(len(s.body)))
 	}
 	n := &pnode{packed: &packedLeaf{colTypes: types, dirs: &paxLeaf{dw: 2, regions: []paxRegion{k, s}}}}
 	if p == nil || p.bind(nil) || !p.bind(n.packed) {

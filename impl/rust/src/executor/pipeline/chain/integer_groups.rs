@@ -19,17 +19,21 @@ struct Input {
     values: Vec<Stats>,
 }
 
-// One exact total may feed several SUM/AVG results. Apply each
-// logical payload transition before admitting the next group.
+// One decoded window per distinct exact operand. Repeated SUM/AVG
+// occurrences share the value and the associated group total.
+const MAX_EXACT_WINDOWS: usize = 64;
+
 struct Exact {
     operand: fixed::IntegerSeries,
     slot: fixed::Slot,
     values: Box<[Option<i64>; INTEGER_BATCH]>,
-    uses: i64,
 }
 
 pub(super) struct IntegerGroups {
-    exact: Option<Exact>,
+    exact: Vec<Exact>,
+    // In aggregate order, (total index, first occurrence). The memory
+    // charge can shrink as well as grow, so preserve interleaved uses.
+    transitions: Vec<(usize, bool)>,
     second: Option<(usize, ScalarType)>,
     key: usize,
     ty: ScalarType,
@@ -63,7 +67,8 @@ impl IntegerGroups {
             }
             _ => return None,
         };
-        let mut exact: Option<Exact> = None;
+        let mut exact = Vec::new();
+        let mut transitions = Vec::new();
         let mut inputs = Vec::<Input>::new();
         let mut slots = Vec::new();
         for (spec, op) in plan.agg_specs.iter().zip(&fold.folds) {
@@ -71,17 +76,24 @@ impl IntegerGroups {
                 slots.push(None);
                 continue;
             }
-            if let Fold::Decimal { slot, index: 0, .. } = op {
-                if let Some(t) = &mut exact {
-                    t.uses += 1;
-                } else {
-                    exact = Some(Exact {
+            if let Fold::Decimal {
+                slot, index, first, ..
+            } = op
+            {
+                if *first {
+                    // Keep scratch bounded even for a wide SELECT. The
+                    // chain can still execute its ordinary typed row loop.
+                    if exact.len() == MAX_EXACT_WINDOWS {
+                        return None;
+                    }
+                    debug_assert_eq!(*index, exact.len());
+                    exact.push(Exact {
                         operand: fold.fixed.series(*slot)?,
                         slot: *slot,
-                        uses: 1,
                         values: Box::new([None; INTEGER_BATCH]),
                     });
                 }
+                transitions.push((*index, *first));
                 slots.push(None);
                 continue;
             }
@@ -109,6 +121,7 @@ impl IntegerGroups {
         }
         Some(Self {
             exact,
+            transitions,
             key,
             second,
             ty: integer(key)?,
@@ -155,13 +168,22 @@ impl IntegerGroups {
         };
         fold.stages[0].filtered += cost;
         let cache = selected.is_some();
-        let work = match (filtered, self.exact.is_some()) {
+        let work = match (filtered, !self.exact.is_empty()) {
             (false, false) => self.reduce::<false, false>(fold, node, span, meter, &rows, n, cache),
             (true, false) => self.reduce::<true, false>(fold, node, span, meter, &rows, n, cache),
             (false, true) => self.reduce::<false, true>(fold, node, span, meter, &rows, n, cache),
             (true, true) => self.reduce::<true, true>(fold, node, span, meter, &rows, n, cache),
         }?;
-        Ok(work + cost)
+        // Key-only counts and reductions with operands emit and charge
+        // the same logical rows at the same checkpoint.
+        let stage = &mut fold.stages[0];
+        let projected = n as i64 * stage.unit;
+        stage.projected += projected;
+        fold.kept += n as i64;
+        Ok(work
+            + cost
+            + projected
+            + n as i64 * fold.folds.len() as i64 * COSTS.aggregate_accumulate)
     }
 
     fn reduce<const SELECTED: bool, const EXACT: bool>(
@@ -174,25 +196,50 @@ impl IntegerGroups {
         count: usize,
         cache: bool,
     ) -> std::result::Result<i64, ()> {
-        let stage = &mut fold.stages[0];
         let bind = |col| node.packed.as_ref()?.integer_run(col, span.clone());
         // Decode contiguous windows in bulk. For sparse selections it is
         // cheaper to gather just the survivors.
         let mut scratch = [0i64; INTEGER_BATCH];
         let dense = count * 2 >= span.len();
+        let filter = self.filter.as_ref().filter(|_| cache);
         if EXACT {
-            let t = self.exact.as_mut().unwrap();
-            t.prepare(
-                node,
-                &span,
-                &mut scratch,
-                SELECTED.then_some(&rows[..count]),
-            )?;
+            for t in &mut self.exact {
+                t.prepare(
+                    node,
+                    &span,
+                    &mut scratch,
+                    SELECTED.then_some(&rows[..count]),
+                    filter,
+                )?;
+            }
         }
         let keys = dense
             && node.packed.as_ref().is_some_and(|p| {
                 p.decode_group_integers(self.key, span.clone(), &mut scratch[..span.len()])
             });
+        // A plain COUNT(*) needs no per-row group IDs, second key or
+        // subsequent operand pass. Increment the count while reading keys.
+        if !EXACT
+            && !SELECTED
+            && keys
+            && self.inputs.is_empty()
+            && let Groups::Integer(_, index) = &mut fold.groups
+        {
+            let wide = self.ty.class_body_width() == 8;
+            for (i, &x) in scratch[..count].iter().enumerate() {
+                let key = decoded(x, node, span.start + i, self.key, wide);
+                let id = ordinal(
+                    key,
+                    &mut self.recent,
+                    &mut self.stars,
+                    index,
+                    &mut fold.budget,
+                    meter,
+                )?;
+                self.stars[id] += 1;
+            }
+            return Ok(0);
+        }
         let sparse_keys = if dense { None } else { bind(self.key) };
         let mut second = [0i64; INTEGER_BATCH];
         let second_decoded = dense
@@ -252,21 +299,22 @@ impl IntegerGroups {
             };
             self.stars[id] += 1;
             if EXACT {
-                let t = self.exact.as_ref().unwrap();
-                let totals = &mut fold.totals[0];
-                if id == totals.len() {
-                    totals.push(fixed::Total::default());
-                }
-                if let Some(x) = t.values[j] {
+                for &(index, first) in &self.transitions {
+                    let t = &self.exact[index];
+                    let totals = &mut fold.totals[index];
+                    if id == totals.len() {
+                        totals.push(fixed::Total::default());
+                    }
+                    let Some(x) = t.values[j] else {
+                        continue;
+                    };
                     let total = &mut totals[id];
-                    total.add(i128::from(x), t.slot)?;
-                    extra += t.uses * total.charge;
+                    if first {
+                        total.add(i128::from(x), t.slot)?;
+                    }
+                    extra += total.charge;
                     let (old, new) = total.payload();
-                    if old != new
-                        && !fold
-                            .budget
-                            .replace(meter, old * t.uses as usize, new * t.uses as usize)
-                    {
+                    if old != new && !fold.budget.replace(meter, old, new) {
                         return Err(());
                     }
                 }
@@ -278,7 +326,7 @@ impl IntegerGroups {
         let n = count;
         for input in &mut self.inputs {
             input.values.resize_with(self.stars.len(), Stats::default);
-            let saved = self.exact.as_ref().filter(|t| {
+            let saved = self.exact.iter().find(|t| {
                 t.operand.steps.is_empty()
                     && matches!(t.operand.first, IntegerInput::Column(c,_) if c==input.col)
             });
@@ -297,11 +345,7 @@ impl IntegerGroups {
                 }
                 _ => None,
             };
-            let values = if cache {
-                self.filter.as_ref().and_then(|f| f.values(input.col))
-            } else {
-                None
-            };
+            let values = filter.and_then(|f| f.values(input.col));
             let values = if values.is_none()
                 && saved.is_none()
                 && key_values.is_none()
@@ -343,10 +387,7 @@ impl IntegerGroups {
                 }
             }
         }
-        extra += n as i64 * stage.unit;
-        stage.projected += n as i64 * stage.unit;
-        fold.kept += n as i64;
-        Ok(extra + n as i64 * fold.folds.len() as i64 * COSTS.aggregate_accumulate)
+        Ok(extra)
     }
 
     pub(super) fn finish(self, folds: &mut [Fold]) {
@@ -417,22 +458,25 @@ impl Exact {
         span: &Range<usize>,
         scratch: &mut [i64; INTEGER_BATCH],
         selected: Option<&[u8]>,
+        filter: Option<&selection::Selection>,
     ) -> std::result::Result<(), ()> {
         let mut apply = |input: IntegerInput, operation: Option<(ArithOp, ScalarType)>| {
             let packed = match input {
-                IntegerInput::Column(c, ty)
-                    if node.packed.as_ref().is_some_and(|p| {
-                        p.decode_group_integers(c, span.clone(), &mut scratch[..span.len()])
-                    }) =>
-                {
-                    Some((c, ty.class_body_width() == 8))
-                }
+                IntegerInput::Column(c, ty) => filter
+                    .and_then(|f| f.values(c))
+                    .or_else(|| {
+                        node.packed
+                            .as_ref()?
+                            .decode_group_integers(c, span.clone(), &mut scratch[..span.len()])
+                            .then_some(scratch.as_slice())
+                    })
+                    .map(|xs| (xs, c, ty.class_body_width() == 8)),
                 _ => None,
             };
             for i in 0..selected.map_or(span.len(), <[u8]>::len) {
                 let j = selected.map_or(i, |rows| rows[i] as usize);
-                let x = if let Some((col, wide)) = packed {
-                    decoded(scratch[j], node, span.start + j, col, wide)
+                let x = if let Some((xs, col, wide)) = packed {
+                    decoded(xs[j], node, span.start + j, col, wide)
                 } else {
                     input.read(node, span.start + j)
                 };

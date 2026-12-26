@@ -224,7 +224,9 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 			if err != nil {
 				return nil, err
 			}
-			atReference := candidate && !queryPlanReferencesOuter(&plan, 0)
+			pull := !ptypes.metadataOnly && !recursive && len(ctes) == 1 && cte.Materialized != nil && *cte.Materialized &&
+				singleReaderLimit(primary, lname, plan.sel)
+			atReference := (candidate || pull) && !queryPlanReferencesOuter(&plan, 0)
 			if candidate && !atReference {
 				if err := db.planAgain(visible, planDefinition); err != nil {
 					return nil, err
@@ -1505,6 +1507,22 @@ func countSelfRefsQuery(qe queryExpr, name string) int {
 // writable-CTE analogue of countSelfRefsQuery, spec/design/writable-cte.md §3).
 func countCteRefsDml(body *cteBody, name string) int {
 	return cteRefsDml(body, matchCteName(name))
+}
+
+// A MATERIALIZED producer may run at its sole reader, behind a pushdown
+// fence. Restrict this to a top-level, single-pass base scan (cte.md §3).
+func singleReaderLimit(primary ctePrimary, name string, p *selectPlan) bool {
+	if primary.body == nil || p == nil || p.isAgg || len(p.phys.relBounds) != 1 || !pipelineBlock(p) || !pipelineBase(p) {
+		return false
+	}
+	q := primary.body.AsQuery()
+	if q == nil || q.Select == nil {
+		return false
+	}
+	s := q.Select
+	return s.From != nil && s.From.Name == name && isPlainRelation(s.From) && !s.From.Lateral &&
+		s.Limit != nil && !s.Distinct && len(s.OrderBy) == 0 && len(s.Joins) == 0 &&
+		len(s.GroupBy) == 0 && s.Having == nil && countSelfRefsQuery(*q, name) == 1
 }
 
 // cteInlineCandidates counts the primary, then walks the bindings in reverse planning order

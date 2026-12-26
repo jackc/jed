@@ -739,13 +739,14 @@ impl IntegerCover {
             .all(|(&want, have)| !want || have)
             .then_some(Self(parts))
     }
-    pub(crate) fn decode(&self, mut key: &[u8], width: usize) -> Option<Row> {
-        let mut row = vec![Value::Null; width];
+    pub(crate) fn decode(&self, mut key: &[u8], touched: &[bool], row: &mut Row) -> Option<()> {
+        row.resize(touched.len(), Value::Null);
         for &(col, ty, order) in &self.0 {
             if let Some(order) = order {
                 let (tag, rest) = key.split_first()?;
                 key = rest;
                 if *tag == order.null_tag() {
+                    row[col] = Value::Null;
                     continue;
                 }
                 if *tag != order.present_tag() {
@@ -754,10 +755,12 @@ impl IntegerCover {
             }
             let (body, rest) = key.split_at_checked(ty.width_bytes())?;
             key = rest;
-            let n = crate::encoding::decode_int(ty, body);
-            row[col] = Value::Int(if order.is_some_and(|o| o.desc) { !n } else { n });
+            if touched[col] {
+                let n = crate::encoding::decode_int(ty, body);
+                row[col] = Value::Int(if order.is_some_and(|o| o.desc) { !n } else { n });
+            }
         }
-        key.is_empty().then_some(row)
+        key.is_empty().then_some(())
     }
 }
 

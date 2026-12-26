@@ -1253,7 +1253,7 @@ func packedItemSaving(shape leafShape, l *paxLeaf, n int) int {
 			for _, count := range r.lazy.raw[:n] {
 				plain += arrSpanLen(count, ew)
 			}
-			total += plain - r.stored
+			total += plain - int(r.stored)
 			continue
 		}
 		if r.lazy != nil {
@@ -1261,7 +1261,7 @@ func packedItemSaving(shape leafShape, l *paxLeaf, n int) int {
 			if m.err != nil {
 				return 0
 			}
-			total += 1 + l.dw*n + len(m.body) - r.stored
+			total += 1 + l.dw*n + len(m.body) - int(r.stored)
 			continue
 		}
 		if !shape.itemDict[j] {

@@ -248,7 +248,7 @@ func TestSuperBlockExperiment(t *testing.T) {
 					cur := 1 + len(r.bitmap) + len(r.body)
 					label := "fixed-width, plain"
 					if r.stored != 0 {
-						cur, label = r.stored, "fixed-width, base plus offsets"
+						cur, label = int(r.stored), "fixed-width, base plus offsets"
 					}
 					used += cur
 					tr.acct[label] += cur
@@ -292,11 +292,11 @@ func TestSuperBlockExperiment(t *testing.T) {
 					tr.acct["integer arrays, packed"] += cur
 					tr.extra["typed-array row index"] += 4 * len(r.lazy.arrStart)
 				default:
-					cur := 1 + len(r.ends) + len(r.body)
+					cur := 1 + len(r.packed) + len(r.body)
 					label := "variable-width, plain"
 					if r.codes != nil {
-						cur, label = r.stored, "variable-width, dictionary"
-						if e := len(r.ends) / leaf.dw; e > 0 {
+						cur, label = int(r.stored), "variable-width, dictionary"
+						if e := len(r.packed) / leaf.dw; e > 0 {
 							tr.dictPack += n - (n*bits.Len(uint(e-1))+7)/8
 						}
 					}
@@ -372,7 +372,7 @@ func TestSuperBlockExperiment(t *testing.T) {
 		}
 		hBlocks := sbHeap() - h0
 		for i, ref := range refs {
-			nd, err := decodeLeafNode(blocks[i], ref, colTypes, pin.paging, pin.paging.ownsReads())
+			nd, err := decodeLeafNode(blocks[i], ref, colTypes, pin.paging, pin.paging.leafBacking())
 			if err != nil {
 				t.Fatal(err)
 			}

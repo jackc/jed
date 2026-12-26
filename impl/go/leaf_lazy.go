@@ -120,8 +120,8 @@ func (p *packedLeaf) recordWeights() ([]uint32, int) {
 		case r.codes != nil:
 			var lens [256]uint32
 			lo := uint32(0)
-			for e := 0; e < len(r.ends)/l.dw; e++ {
-				hi := paxDirEnd(r.ends, e, l.dw)
+			for e := 0; e < len(r.packed)/l.dw; e++ {
+				hi := paxDirEnd(r.packed, e, l.dw)
 				lens[e] = hi - lo
 				lo = hi
 			}
@@ -131,7 +131,7 @@ func (p *packedLeaf) recordWeights() ([]uint32, int) {
 		default:
 			lo := uint32(0)
 			for i := range w {
-				hi := paxDirEnd(r.ends, i, l.dw)
+				hi := paxDirEnd(r.packed, i, l.dw)
 				w[i] += hi - lo
 				lo = hi
 			}
@@ -416,8 +416,8 @@ func (p *packedLeaf) regionSaving(c int) int {
 	case r.codes != nil:
 		var lens [256]int
 		lo := uint32(0)
-		for e := 0; e < len(r.ends)/l.dw; e++ {
-			hi := paxDirEnd(r.ends, e, l.dw)
+		for e := 0; e < len(r.packed)/l.dw; e++ {
+			hi := paxDirEnd(r.packed, e, l.dw)
 			lens[e] = int(hi - lo)
 			lo = hi
 		}
@@ -432,7 +432,7 @@ func (p *packedLeaf) regionSaving(c int) int {
 	default:
 		plain += len(r.lazy.plain().body)
 	}
-	return plain - r.stored
+	return plain - int(r.stored)
 }
 
 // forRangeOf is the span and count of base-plus-offsets column fc's present values over a lazy
@@ -526,8 +526,8 @@ func (n *pnode) itemAccOf(shape leafShape, pcap pageCap, j int, scratch []dictIt
 	if byCode {
 		header := inlineHeaderLen(ty)
 		lo := uint32(0)
-		for e := 0; e < len(r.ends)/l.dw; e++ {
-			hi := paxDirEnd(r.ends, e, l.dw)
+		for e := 0; e < len(r.packed)/l.dw; e++ {
+			hi := paxDirEnd(r.packed, e, l.dw)
 			if k := counts[e]; k > 0 {
 				acc.dict.addN(spanDictItem(r.body[lo:hi]), header, k)
 			}
@@ -830,8 +830,8 @@ func (p *packedLeaf) inlineColumn(c int) bool {
 		want = tagInlineBare
 	}
 	lo := uint32(0)
-	for e := 0; e < len(r.ends)/l.dw; e++ {
-		hi := paxDirEnd(r.ends, e, l.dw)
+	for e := 0; e < len(r.packed)/l.dw; e++ {
+		hi := paxDirEnd(r.packed, e, l.dw)
 		if int(hi) > len(r.body) || hi > lo && r.body[lo] != want {
 			return false
 		}

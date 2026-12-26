@@ -598,6 +598,10 @@ is planned.
 the definition, as before): planning a body at every reference of a multiply-referenced CTE would
 re-plan a chain of them exponentially.
 
+**Single-reader fence.** The limited, single-reader case in [cte.md §3](cte.md)
+can also use the reference as its physical execution site. In this case the
+consumer keeps its WHERE intact and the body receives no pushed conjuncts.
+
 **Planning.** The CTE's **definition** is planned when the `WITH` is, as every CTE is, but with
 **reference expansion off**: within it, a reference to another CTE inlined at its reference is not
 expanded. The definition supplies the CTE's output columns and types and surfaces its errors at the
@@ -976,7 +980,8 @@ chr(-1) FROM t WHERE false`. The rows of every query that succeeds in both are t
 
 ### 3.8 Integer expressions in access predicates
 
-For a SELECT join's explicit `ON`, after resolving and ordering the
+For a SELECT join's explicit `ON` and for the WHERE of a SELECT whose sole
+input is a derived SELECT with windows, after resolving and ordering the
 conjuncts and before pushdown, simplify each direct operand of a top-level
 equality. A bare signed integer column `x` under the built-in arithmetic
 `x + 0`, `0 + x`, `x - 0`, `x * 1`, `1 * x` or `x / 1` becomes `x`
@@ -985,6 +990,11 @@ integer constant, never a parameter value. The identity preserves NULL
 and cannot overflow or divide by zero. This exposes the ordinary hash,
 lookup and single-side filter choices. As with a constant fold, the removed
 arithmetic costs nothing.
+
+For the window case, apply §3.2 to the simplified predicate. An equality
+such as `d.g + 0 = 500` can now filter the window input if every window
+partitions on the exposed column. Keep the ordinary checks on LIMIT,
+non-partition columns, potentially trapping operators and collations.
 
 Also cancel matching injective transformations on both sides. Admit one
 built-in integer cast or one addition, subtraction or multiplication by a
@@ -1065,6 +1075,48 @@ code, not in the optimizer pass.
 scan's access-path detail, rule 2 as the `Index-nested-loop` prefix, rule 3 as `Hash Join`, rules
 4–7 as the sort-elision note (`ordered: pk ordered` / `index order: <index>` / `join pk ordered`) —
 rule 8 as `Sort keys=N, top-k=K` and rule 9 as `GiST nearest: using NAME` on Scan.
+
+### Costed grouping before primary-key joins
+
+Consider one additional physical alternative after ordinary access path and join
+selection. Compare **whole plan** estimated costs in the existing units. Keep the
+ordinary plan on ties, if an alternative cannot be built or if any proof below
+fails. The comparison and the chosen plan are independent of host and limits.
+
+- A standalone SELECT with two or three plain, separately labelled catalog
+  tables, no parent scope, CTE, replay request, parameters, pushed predicates,
+  DISTINCT, windows, HAVING or grouping extensions. Use explicit inner joins
+  with one built-in equality per ON between qualified, like-typed integer
+  columns. Exclude views, table column renames, lateral and computed inputs.
+- One fact table supplies one **different** key to each other table. The other
+  end is that dimension's entire, single-column primary key. Require a known
+  fact population of at least 256 rows, strictly larger than each known
+  dimension population. This determines the fact unambiguously. An optional
+  WHERE is a built-in equality with a qualified integer fact column on
+  the left and an integer literal on the right. No expressions move across the join that can raise errors
+  or depend on an external input.
+- The select list contains just qualified dimension columns and one explicitly
+  aliased built-in COUNT(*), without FILTER, DISTINCT or ordering. GROUP BY
+  contains only plain qualified dimension columns. ORDER BY admits explicit
+  output aliases, ordinals and qualified dimension columns without COLLATE. Preserve ORDER BY,
+  LIMIT, OFFSET and output metadata. Exclude an ambiguous synthetic column
+  name (`__jed_partial_count`).
+- Replace the fact input in place by a derived SELECT of its join keys in
+  join-clause order and COUNT(*) AS __jed_partial_count. Apply the original
+  WHERE here. Group by exactly those keys. Preserve the fact label and the
+  original join predicates. Each key tuple matches at most one dimension
+  tuple, and unmatched and NULL keys still disappear at the inner joins.
+  If the outer grouping includes **every** dimension key, the joined partial
+  counts already have the final granularity. Project the partial count
+  directly and remove the outer GROUP BY. Otherwise keep the grouping and
+  replace COUNT(*) by CAST(SUM(partial_count) AS bigint). Every group is
+  nonempty and a result cannot exceed the fact population.
+- Build this alternative from syntax nodes and use the ordinary planner for
+  both levels. The derived input prevents recursion. Charge and profile
+  the selected physical operators normally, including grouping, spill,
+  filtering and join work. A derived plan has the existing replay restriction
+  for derived sources. An explicit replay still plans the requested base
+  sources and bypasses this alternative.
 
 ## 5. Access-path inventory and staged selection (rule 1)
 

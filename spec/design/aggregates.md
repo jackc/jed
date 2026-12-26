@@ -88,6 +88,27 @@ Result types are a **function of the operand type**, the reason aggregates need 
 `COUNT` is always `i64`. Every core must widen **identically** — this is a CLAUDE.md §8
 divergence hotspot, asserted in the corpus.
 
+### Multiple exact integer totals
+
+A direct integer scan may reduce several independent exact sums in one
+bounded window, with or without a filter. The same selected positions
+and group ordinals apply to every operand. Apply each column's own NULL
+bitmap. Keep an independent running coefficient and non-NULL count for
+each distinct input and group. Identical inputs to SUM and AVG can
+share that state. A missing WHERE selects the complete window.
+For COUNT(*) alone, a decoded integer key can increment its group's
+counter directly. No later operand needs the row's group ordinal.
+Both reductions use the same per-window charges and group admission.
+
+An integer input and its running sum have scale zero. The number of
+base-10⁴ groups needed for addition is determined by the greater of
+their absolute magnitudes **before** adding. A bounded representation
+must handle carries, cancellation, and the most negative input exactly
+or decline before committing the affected values. Retain each logical
+aggregate's work and group payload transitions in the order specified
+by [the columnar checkpoints](cost.md#61-the-columnar-lanes-under-a-ceiling).
+The ordinary cost limits and operator profiles apply to these scans.
+
 ## 4. Whole-table aggregation (no `GROUP BY`) — the single-row result
 
 When the select list contains an aggregate and there is **no `GROUP BY`**, the entire

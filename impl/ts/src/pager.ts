@@ -348,7 +348,7 @@ export class Pager {
     if (window && store.coalesceReads) {
       const at = (index - window.first) * length;
       if (window.data && at >= 0 && at + length <= window.data.length) {
-        stored = new Uint8Array(window.data.subarray(at, at + length));
+        stored = window.data.subarray(at, at + length);
       } else {
         const n = window.count(index, length);
         if (n > 1) {
@@ -374,12 +374,14 @@ export class Pager {
                 },
           );
           window.first = index;
-          if (window.data?.length === n * length)
-            stored = new Uint8Array(window.data.subarray(0, length));
+          if (window.data?.length === n * length) stored = window.data.subarray(0, length);
           else window.data = undefined;
         }
       }
     }
+    // The leaf reader detaches the verified payload before publication.
+    // Keep transforms and codecs isolated from neighboring pages.
+    if (stored && (this.transform !== null || this.encrypted)) stored = new Uint8Array(stored);
     stored ??= yield* ioSteps(
       () => store.readAt(offset, length),
       store.readAtAsync === undefined ? undefined : () => store.readAtAsync!(offset, length),

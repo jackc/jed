@@ -86,7 +86,7 @@ func TestLeafMultiOperandKey(t *testing.T) {
 	l.regions[1] = paxRegion{width: 4, elided: true, keyAt: 2}
 	r := &l.regions[2]
 	r.body = append([]byte{tagInlineBare}, "東京"...)
-	r.ends = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 0), uint32(len(r.body)))
+	r.packed = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 0), uint32(len(r.body)))
 	const first = 13
 	var sum, kept int64
 	for i := range l.n {

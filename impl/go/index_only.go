@@ -251,8 +251,7 @@ func integerCover(t *catTable, name string, mask []bool) []integerKeyPart {
 	return nil
 }
 
-func decodeCoveredRow(key []byte, parts []integerKeyPart, width int) storedRow {
-	row := make(storedRow, width)
+func decodeCoveredRow(key []byte, parts []integerKeyPart, touched []bool, row storedRow) storedRow {
 	for _, p := range parts {
 		if p.tagged {
 			if len(key) == 0 {
@@ -261,6 +260,7 @@ func decodeCoveredRow(key []byte, parts []integerKeyPart, width int) storedRow {
 			tag := key[0]
 			key = key[1:]
 			if tag == p.order.nullTag() {
+				row[p.column] = NullValue()
 				continue
 			}
 			if tag != p.order.presentTag() {
@@ -271,11 +271,13 @@ func decodeCoveredRow(key []byte, parts []integerKeyPart, width int) storedRow {
 		if len(key) < w {
 			return nil
 		}
-		n := decodeInt(p.ty, key[:w])
-		if p.order.Desc {
-			n = ^n
+		if touched[p.column] {
+			n := decodeInt(p.ty, key[:w])
+			if p.order.Desc {
+				n = ^n
+			}
+			row[p.column] = IntValue(n)
 		}
-		row[p.column] = IntValue(n)
 		key = key[w:]
 	}
 	if len(key) != 0 {
@@ -284,13 +286,15 @@ func decodeCoveredRow(key []byte, parts []integerKeyPart, width int) storedRow {
 	return row
 }
 
-// Consume borrowed entry keys while the leaf is pinned. Admit each result
-// directly into its relation buffer, with no intermediate key/row vectors.
-func (db *engine) gatherIndexRows(rel planRel, ib *indexBoundPlan, env *evalEnv, m *costMeter, touched, mask, buffer []bool) ([]storedRow, error) {
-	b, prefix, empty := db.buildIndexBound(ib, env.params, env.outer, nil)
+// Consume borrowed entry keys while the leaf is pinned. Only the seek sees
+// the sibling row. The pushed predicate reads relation-local column offsets.
+func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, left storedRow, env *evalEnv, m *costMeter, buffer []bool, emit func(storedRow) error) error {
+	b, prefix, empty := db.buildIndexBound(ib, env.params, env.outer, left)
 	if empty {
-		return nil, nil
+		return nil
 	}
+	rel, touched := plan.rels[ri], plan.relMasks[ri]
+	_, pushed := plan.pushedFilter(ri)
 	snap := db.relationSnap(rel.db, rel.tableName)
 	index, table := snap.indexStore(ib.nameKey), snap.store(rel.tableName)
 	def, _ := db.lkpTableScoped(rel.db, rel.tableName)
@@ -299,15 +303,20 @@ func (db *engine) gatherIndexRows(rel planRel, ib *indexBoundPlan, env *evalEnv,
 	locate := table.rows.indexSlots(table.leafSrc())
 	unitCols := spillUnitCols(table.colTypes, touched)
 	m.Charge(int64(index.OverlapNodeCount(b)) * costs.PageRead)
-	var out []storedRow
+	var rejected int64
+	var scratch storedRow
+	direct := len(plan.rels) > 1 && buffer == nil
 	err := index.ScanRange(b, func(key []byte, _ storedRow) (bool, error) {
 		if err := m.Step(); err != nil {
 			return false, err
 		}
 		pages, slabs := height, 0
-		var row storedRow
+		if (parts != nil || direct) && scratch == nil {
+			scratch = make(storedRow, len(touched))
+		}
+		row := scratch
 		if parts != nil {
-			row = decodeCoveredRow(key, parts, len(touched))
+			row = decodeCoveredRow(key, parts, touched, row)
 			if row == nil {
 				return false, newError(DataCorrupted, "invalid covering index entry")
 			}
@@ -317,26 +326,48 @@ func (db *engine) gatherIndexRows(rel planRel, ib *indexBoundPlan, env *evalEnv,
 			if err != nil {
 				return false, err
 			}
-			row, err = node.maskedRowAt(slot, touched)
-			if err != nil {
-				return false, err
-			}
 			if len(unitCols) != 0 {
 				external, decompress := node.recordScanUnitsCols(slot, unitCols, table.colTypes, table.cap, touched)
 				pages += external
 				slabs = decompress
 			}
-			row, err = table.resolveColumnsBuffering(row, touched, buffer)
-			if err != nil {
-				return false, err
+			if direct {
+				// Decode touched bodies straight into a private row. A rejected
+				// row donates its allocation to the next hit of this interval.
+				for c, want := range touched {
+					if want {
+						row[c], err = node.colAtResolved(slot, c)
+						if err != nil {
+							return false, err
+						}
+					}
+				}
+			} else {
+				row, err = node.maskedRowAt(slot, touched)
+				if err != nil {
+					return false, err
+				}
+				row, err = table.resolveColumnsBuffering(row, touched, buffer)
+				if err != nil {
+					return false, err
+				}
 			}
 		}
 		m.Charge(int64(pages)*costs.PageRead + int64(slabs)*costs.ValueDecompress + costs.IndexFetch + costs.StorageRowRead)
-		if err := m.admitRowMasked(row, mask); err != nil {
-			return false, err
+		if pushed != nil {
+			keep, err := pushed.evalFilter(row, env, m)
+			if err != nil {
+				return false, err
+			}
+			if !keep {
+				rejected++
+				return true, nil
+			}
 		}
-		out = append(out, row)
-		return true, nil
+		scratch = nil
+		err := emit(row)
+		return err == nil, err
 	})
-	return out, err
+	db.explainActual.rejected(ri, rejected)
+	return err
 }

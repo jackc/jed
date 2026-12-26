@@ -668,6 +668,14 @@ accounting. No set, prefix buffer or result list is needed.
 
 #### Resident hash aggregation and indexed join chains
 
+On the bounded-spill join lane a single ordinary secondary interval
+feeds its relation spool directly, including the per-left-row spool
+of an index nested loop. The scan holds one transient row. Null the
+untouched slots of each survivor before its usual spool reservation.
+There is no separate Q1 input buffer for that interval. Other lanes
+that collect a relation as rows retain their Q1 admissions. The
+logical scan and predicate charges are identical for either consumer.
+
 A two-input resident hash join may feed ordinary ungrouped aggregate
 accumulators directly from its positions. Include equality keys with
 fixed or variable binary layout, integer extrema, counts and exact sums.

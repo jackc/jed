@@ -143,9 +143,11 @@ Conventions, fixed here so every implementation renders identically:
   typmod; §7 records that finer granularity as deferred). Coverage: `suites/types/result_types.test`.
 - **`# fixture:` header** — an optional `# fixture: <spec-relative-path>` comment that makes the
   whole file run against a **pre-built on-disk database image** instead of the default fresh
-  in-memory database. The harness loads the image (relative to `spec/`) via the in-memory
-  open-from-bytes path — `Database::from_image` / `LoadDatabase` / `loadDatabase` — read-**write**,
-  then runs the file's records against it. This exists for state that **SQL cannot construct**: the
+  in-memory database. Each core loads the image (relative to `spec/`) once into
+  a writable memory database via `Database::from_image`, `jed.Deserialize`
+  or `Database.fromImage`. These records use the same resident operator state
+  in every walk, so fixture loaders cannot change query-memory reservations.
+  This exists for state that **SQL cannot construct**: the
   engine always pins the loaded collation version and always builds a correct index, so a
   version-**skewed** collation pin paired with a wrong-for-loaded index can only come from a
   hand-authored fixture (the byte-pinned goldens in [../fileformat/fixtures/](../fileformat/fixtures/),

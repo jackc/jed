@@ -190,6 +190,7 @@ export class SharedPaging {
           paging,
           paging.pageCodec === null ? undefined : tag,
           paging.ownsReads(),
+          scan?.window?.data,
         );
       },
       scan,

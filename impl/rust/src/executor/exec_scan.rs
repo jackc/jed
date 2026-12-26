@@ -2547,6 +2547,81 @@ impl Engine {
         )
     }
 
+    /// Borrow each key while its leaf is pinned. Only the seek uses the
+    /// sibling row. Pushed predicates read relation-local column offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gather_index_rows(
+        &self,
+        plan: &SelectPlan,
+        ri: usize,
+        ib: &IndexBound,
+        left: &[Value],
+        env: &EvalEnv,
+        meter: &mut Meter,
+        buffer: Option<&[bool]>,
+        emit: &mut dyn FnMut(Row, &mut Meter) -> Result<()>,
+    ) -> Result<usize> {
+        let Some((bound, prefix)) = build_index_bound(ib, env.params, env.outer, left) else {
+            return Ok(0);
+        };
+        let rel = &plan.rels[ri];
+        let snap = self.relation_snap(rel.db.as_deref(), &rel.table_name);
+        let store = snap.store(&rel.table_name);
+        let index = snap.index_store(&ib.name_key);
+        let touched = &plan.rel_masks[ri];
+        let pushed = plan.pushed_local_filter(ri);
+        let cover = snap
+            .table(&rel.table_name)
+            .and_then(|t| IntegerCover::new(t, &ib.name_key, touched));
+        let mut slots = store.index_slots();
+        let spillable = store.any_spillable_touched(touched);
+        let height = store.height();
+        let mut examined = 0;
+        let mut row = Row::new();
+        meter.charge_block(index.overlap_node_count(&bound), 0);
+        index.scan_range(&bound, &mut |key, _| {
+            meter.checkpoint()?;
+            let mut pages = height;
+            let mut slabs = 0;
+            if let Some(cover) = &cover {
+                cover.decode(key, touched, &mut row).ok_or_else(|| {
+                    crate::error::EngineError::data_corrupted("invalid covering index entry")
+                })?;
+            } else {
+                let pk = ib.gather_key(key, prefix, store.shape().key_len);
+                let (leaf, slot) = slots.locate(pk)?;
+                if spillable {
+                    let units = leaf.record_scan_units(slot, store.shape(), store.cap(), touched);
+                    pages += units.pages;
+                    slabs = units.decompress;
+                }
+                if plan.rels.len() > 1 && buffer.is_none() {
+                    // Only survivors take ownership of the masked row.
+                    row.resize(touched.len(), Value::Null);
+                    for (c, want) in touched.iter().enumerate() {
+                        if *want {
+                            row[c] = leaf.col_at_resolved(slot, c)?;
+                        }
+                    }
+                } else {
+                    row = leaf.row_at_masked(slot, touched)?;
+                    store.resolve_columns_buffering(&mut row, touched, buffer)?;
+                }
+            }
+            meter.charge_fetch_block(pages, slabs, 1);
+            meter.charge(COSTS.storage_row_read);
+            examined += 1;
+            if let Some(filter) = pushed
+                && !filter.eval_filter(&row, env, meter)?
+            {
+                return Ok(true);
+            }
+            emit(std::mem::take(&mut row), meter)?;
+            Ok(true)
+        })?;
+        Ok(examined)
+    }
+
     /// Materialize one FROM relation `ri` into its rows, given the current outer-row stack `outer`
     /// (spec/design/grammar.md §15/§44). A base table is scanned (a PK/index bound may seek via
     /// `outer`); an SRF is generated; a CTE / derived table is delivered / run in place. For a
@@ -2799,12 +2874,32 @@ impl Engine {
             // of a full walk; an empty bound reads nothing. An index-nested-loop bound (`rel_inl_bounds`)
             // takes precedence and resolves its `Sibling` source from the current left row (cost.md §3
             // "JOIN"); else the once-materialized `rel_bounds`.
-            let snap = self.relation_snap(rel.db.as_deref(), &rel.table_name);
-            let store = snap.store(&rel.table_name);
             let inl = plan.phys.rel_inl_bounds[ri].is_some();
             let bound = plan.phys.rel_inl_bounds[ri]
                 .as_ref()
                 .or(plan.phys.rel_bounds[ri].as_ref());
+            if let Some(ScanBound::Index(ib)) = bound
+                && ib.endpoint.is_none()
+            {
+                let mut rows = Vec::new();
+                *candidates = Some(self.gather_index_rows(
+                    plan,
+                    ri,
+                    ib,
+                    left,
+                    &env,
+                    meter,
+                    buffer,
+                    &mut |row, m| {
+                        m.admit_row_masked(&row, mask)?;
+                        rows.push(row);
+                        Ok(())
+                    },
+                )?);
+                return Ok(rows);
+            }
+            let snap = self.relation_snap(rel.db.as_deref(), &rel.table_name);
+            let store = snap.store(&rel.table_name);
             let (inl_filters, sibling_columns): (Vec<&RExpr>, Vec<(usize, usize)>) = if inl
                 && plan.phys.join_steps.len() + 1 == plan.rels.len()
                 && plan.phys.relation_order.len() == plan.rels.len()
@@ -2856,62 +2951,6 @@ impl Engine {
                     }
                     None => (Vec::new(), (0, 0, 0)),
                 },
-                // Borrow entry keys during the walk and admit each row directly
-                // into the relation buffer, without an intermediate key vector.
-                Some(ScanBound::Index(ib))
-                    if plan.rels.len() == 1
-                        && !inl
-                        && plan.pushed_local_filter(ri).is_none()
-                        && ib.endpoint.is_none() =>
-                {
-                    let mut rows = Vec::new();
-                    if let Some((bound, prefix)) = build_index_bound(ib, params, outer, left) {
-                        let index = snap.index_store(&ib.name_key);
-                        let touched = &plan.rel_masks[ri];
-                        let cover = snap
-                            .table(&rel.table_name)
-                            .and_then(|t| IntegerCover::new(t, &ib.name_key, touched));
-                        let mut slots = store.index_slots();
-                        let spillable = store.any_spillable_touched(touched);
-                        let height = store.height();
-                        meter.charge_block(index.overlap_node_count(&bound), 0);
-                        index.scan_range(&bound, &mut |key, _| {
-                            meter.checkpoint()?;
-                            let (row, pages, slabs) = if let Some(cover) = &cover {
-                                let row = cover.decode(key, touched.len()).ok_or_else(|| {
-                                    crate::error::EngineError::data_corrupted(
-                                        "invalid covering index entry",
-                                    )
-                                })?;
-                                (row, height, 0)
-                            } else {
-                                let pk = ib.gather_key(key, prefix, store.shape().key_len);
-                                let (leaf, slot) = slots.locate(pk)?;
-                                let mut row = leaf.row_at_masked(slot, touched)?;
-                                let mut pages = height;
-                                let mut slabs = 0;
-                                if spillable {
-                                    let units = leaf.record_scan_units(
-                                        slot,
-                                        store.shape(),
-                                        store.cap(),
-                                        touched,
-                                    );
-                                    pages += units.pages;
-                                    slabs = units.decompress;
-                                }
-                                store.resolve_columns_buffering(&mut row, touched, buffer)?;
-                                (row, pages, slabs)
-                            };
-                            meter.charge_fetch_block(pages, slabs, 1);
-                            meter.charge(COSTS.storage_row_read);
-                            meter.admit_row_masked(&row, mask)?;
-                            rows.push(row);
-                            Ok(true)
-                        })?;
-                    }
-                    return Ok(rows);
-                }
                 Some(ScanBound::Index(ib)) => snap.index_bound_rows(
                     &rel.table_name,
                     ib,

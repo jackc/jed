@@ -409,7 +409,7 @@ func parsePFOR(payload []byte, p, end, n, w int) (paxRegion, error) {
 		mask |= 1 << (i >> shift)
 	}
 	return paxRegion{
-		width: w, bitmap: bitmap, isFOR: true, forBW: bw, forBase: base, forOff: offs,
+		width: w, bitmap: bitmap, isFOR: true, forBW: uint8(bw), forBase: base, packed: offs,
 		exc: &paxExceptions{rows: rows, bodies: bodies, mask: mask, shift: uint8(shift)},
 	}, nil
 }

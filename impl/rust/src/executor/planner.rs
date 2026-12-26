@@ -2122,6 +2122,7 @@ impl Engine {
                     fold::fold_constants(scope.catalog, p);
                 }
                 let mut filter = filter;
+                let has_pushed = !pushed.is_empty();
                 for c in pushed {
                     filter = Some(match filter {
                         None => c,
@@ -2204,7 +2205,17 @@ impl Engine {
                 // The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
                 // fold_uncorrelated_in_plan is NOT a planner rewrite — it executes subqueries and needs
                 // bound params, so it stays post-bind in run_query_expr.
-                rewrite_where(&mut plan, &scope);
+                if let [rel] = plan.rels.as_slice()
+                    && matches!(rel.derived.as_deref(), Some(QueryPlan::Select(b)) if b.has_window)
+                    && let Some(filter) = plan.filter.get_mut()
+                {
+                    simplify_join_equalities(&scope, filter);
+                }
+                let fenced = matches!(plan.rels.as_slice(), [rel] if rel.derived.is_some() &&
+                    rel.cte.is_some_and(|i| ctes[i].hint == Some(true)));
+                if !fenced {
+                    rewrite_where(&mut plan, &scope);
+                }
                 // A shape is read for its outputs and pushability only, then discarded (planner.md §3.2).
                 if shaping {
                     return Ok(plan);
@@ -2241,6 +2252,29 @@ impl Engine {
                     }
                 }
                 self.optimize_select(&mut plan, &scope, request)?;
+                // The selected interval set proves the same key for every literal.
+                if let [Some(ScanBound::PkSet(set))] = plan.phys.rel_bounds.as_slice()
+                    && let Some(RExpr::InList(terms)) = plan.filter.get()
+                    && set.pk_type.is_integer()
+                    && set.specs.len() == terms.len()
+                    && terms.iter().all(|e| matches!(e, RExpr::Compare {
+                        op: CmpOp::Eq, lhs, rhs, kreg: None, ..
+                    } if matches!(lhs.as_ref(), RExpr::Column(_)) && matches!(rhs.as_ref(), RExpr::ConstInt(_))))
+                {
+                    plan.filter = PlanFilter::new(None);
+                }
+                if plan.is_agg
+                    && parent.is_none()
+                    && ctes.is_empty()
+                    && ptypes.types.is_empty()
+                    && !has_pushed
+                    && request.is_empty()
+                    && !self.view_tracing()
+                    && let Some(candidate) =
+                        self.group_before_join(sel, &plan, &scope.rels, &written_items)
+                {
+                    plan = candidate;
+                }
                 if ptypes.uncacheable {
                     self.plan_existence_joins(&mut plan);
                 }

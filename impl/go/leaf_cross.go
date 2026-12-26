@@ -151,9 +151,9 @@ func (f rangeFold32) matchOffsets(body []byte, w int, base uint32, dst []byte) {
 
 // The predicate's exceptions need not coincide with the aggregate column's.
 func (r *paxRegion) matchOffsets(first, rows int, f rangeFold32, match *[32]byte) {
-	w := r.forBW
+	w := int(r.forBW)
 	f.start -= r.bias32()
-	f.matchOffsets(r.forOff[first*w:(first+rows)*w], w, uint32(r.forBase), match[:(rows+7)/8])
+	f.matchOffsets(r.packed[first*w:(first+rows)*w], w, uint32(r.forBase), match[:(rows+7)/8])
 	for k := 0; r.exc != nil && k < len(r.exc.rows)/2; k++ {
 		j := int(binary.BigEndian.Uint16(r.exc.rows[2*k:])) - first
 		if j < 0 || j >= rows {

@@ -26,8 +26,8 @@ fn main() -> jed::Result<()> {
         db.query_row("SELECT priority FROM issues WHERE id = $1", (101_i64,), |row| row.get(0))?;
     println!("priority = {priority:?}");
 
-    // A finite outer window can stop a single-use inline scan early.
-    let sample = "WITH backlog AS (SELECT title, status FROM issues)
+    // LIMIT can stop a single-reader scan while the filter stays outside.
+    let sample = "WITH backlog AS MATERIALIZED (SELECT title, status FROM issues)
         SELECT title FROM backlog WHERE status = 1 LIMIT 1";
     if let Some(name) = db.query_row(sample, (), |row| row.get::<String>(0))? {
         println!("an open issue: {name}");

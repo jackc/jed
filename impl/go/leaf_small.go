@@ -28,7 +28,7 @@ func (r *paxRegion) unpack16(first, end int, dst *[256]uint16) {
 		}
 	} else {
 		for ; i+2*n <= len(out); i += n {
-			simd.LoadUint8s(r.forOff[first+i:]).ExtendToUint16().Add(base).Store(out[i:])
+			simd.LoadUint8s(r.packed[first+i:]).ExtendToUint16().Add(base).Store(out[i:])
 		}
 	}
 	for ; i < len(out); i++ {

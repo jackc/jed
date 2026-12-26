@@ -1,0 +1,122 @@
+# Whole-plan competition for partial counts across dimension joins.
+# Missing and NULL keys must still be rejected, and repeated dimension
+# labels must merge the weights of *all* matching key tuples.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.qualified_column, query.join_inner, query.join_left, query.where_eq, query.aggregates, query.group_by, query.order_by, query.order_by_keys, query.limit, query.offset, expr.arithmetic, types.i32, types.text, null.three_valued, maintenance.analyze, resource.cost_metering
+
+statement ok
+CREATE TABLE dim (id i32 PRIMARY KEY, label text)
+
+statement ok
+CREATE TABLE facts (id i32 PRIMARY KEY, a i32, b i32, flag i32)
+
+statement ok
+INSERT INTO dim VALUES (1,'x'),(2,'x'),(3,'y'),(4,NULL)
+
+statement ok
+INSERT INTO facts SELECT g,g%5+1,g%4+1,g%2 FROM generate_series(1,1000) g
+
+statement ok
+INSERT INTO facts VALUES (1001,NULL,1,1),(1002,1,NULL,1),(1003,2,9,0)
+
+statement ok
+ANALYZE facts
+
+statement ok
+ANALYZE dim
+
+# The PK fixes the group. Keep the output alias and apply LIMIT last.
+# cost: 2654
+query ITI nosort
+SELECT d.id,d.label,COUNT(*) AS n FROM dim d JOIN facts f ON d.id=f.a WHERE f.flag=1 GROUP BY d.id,d.label ORDER BY n DESC,d.id LIMIT 2 OFFSET 1
+----
+2
+x
+100
+3
+y
+100
+
+# NoREC control. The computed join key and COUNT(1) keep ordinary grouping.
+query ITI nosort
+SELECT d.id,d.label,COUNT(1) AS n FROM dim d JOIN facts f ON d.id=f.a+0 WHERE f.flag=1 GROUP BY d.id,d.label ORDER BY n DESC,d.id LIMIT 2 OFFSET 1
+----
+2
+x
+100
+3
+y
+100
+
+# cost: 2711
+query TTI nosort
+SELECT d.label,e.label,COUNT(*) AS n FROM facts f JOIN dim d ON f.a=d.id JOIN dim e ON e.id=f.b GROUP BY d.label,e.label ORDER BY d.label NULLS LAST,e.label NULLS LAST
+----
+x
+x
+200
+x
+y
+100
+x
+NULL
+100
+y
+x
+100
+y
+y
+50
+y
+NULL
+50
+NULL
+x
+100
+NULL
+y
+50
+NULL
+NULL
+50
+
+query TTI nosort
+SELECT d.label,e.label,COUNT(1) AS n FROM facts f JOIN dim d ON f.a=d.id JOIN dim e ON e.id=f.b GROUP BY d.label,e.label ORDER BY d.label NULLS LAST,e.label NULLS LAST
+----
+x
+x
+200
+x
+y
+100
+x
+NULL
+100
+y
+x
+100
+y
+y
+50
+y
+NULL
+50
+NULL
+x
+100
+NULL
+y
+50
+NULL
+NULL
+50
+
+# A left join includes the missing fact keys in the NULL group.
+query TI nosort
+SELECT d.label,COUNT(*) AS n FROM facts f LEFT JOIN dim d ON f.a=d.id GROUP BY d.label ORDER BY d.label NULLS LAST
+----
+x
+402
+y
+200
+NULL
+401

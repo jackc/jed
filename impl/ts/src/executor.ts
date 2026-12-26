@@ -268,6 +268,7 @@ import {
   isClass,
 } from "./layout.ts";
 import { mergeHashJoinPlan, optimizeSelect } from "./optimize.ts";
+import { groupBeforeJoin } from "./group_before_join.ts";
 import {
   captureChoices,
   checkPlanRequest,
@@ -448,6 +449,7 @@ import {
   decGroups,
   momentVariance,
   safeDigitCount,
+  safeIntegerGroups,
   workLinear,
   workMul,
 } from "./decimal.ts";
@@ -1264,6 +1266,8 @@ import {
   addDmlCteRefs,
   cteBindingsByName,
   cteInlineCandidates,
+  countSelfRefsQuery,
+  isPlainRelation,
   countTrue,
   cteDetail,
   explainActualCosts,
@@ -24985,7 +24989,9 @@ export class Engine {
         let plan = candidate
           ? this.withoutCteExpansion(() => this.planQuery(bodyQuery, parent, visible, ptypes))
           : this.planQuery(bodyQuery, parent, visible, ptypes);
-        const atReference = candidate && !queryPlanReferencesOuter(plan, 0);
+        const pull = !ptypes.metadataOnly && !recursive && !nested && ctes.length === 1 && cte.materialized === true &&
+          singleReaderLimit(primary, lname, plan);
+        const atReference = (candidate || pull) && !queryPlanReferencesOuter(plan, 0);
         if (candidate && !atReference) {
           plan = this.planAgain(visible, () => this.planQuery(bodyQuery, parent, visible, ptypes));
         }
@@ -29550,7 +29556,12 @@ export class Engine {
     // The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
     // foldUncorrelatedInPlan is NOT a planner rewrite — it executes subqueries and needs bound
     // params, so it stays post-bind in the statement drivers.
-    rewriteWhere(plan, scope.rels);
+    const windowInput = plan.rels.length === 1 ? plan.rels[0]!.derived : null;
+    if (plan.filter && windowInput?.kind === "select" && windowInput.hasWindow)
+      simplifyJoinEqualities(scope, plan.filter);
+    const edge = plan.rels.length === 1 ? plan.rels[0] : undefined;
+    if (edge?.derived === undefined || edge.cte === undefined || ctes[edge.cte]!.hint !== true)
+      rewriteWhere(plan, scope.rels);
     // A shape is read for its outputs and pushability only, then discarded (planner.md §3.2).
     if (shaping) return plan;
     this.planDerivedBodies(plan, from, ctes, ptypes);
@@ -29568,8 +29579,27 @@ export class Engine {
       plan.planRequest = sel.planRequest;
     }
     optimizeSelect(plan, scope.rels, this.readSnap(), this);
+    // The selected interval set proves the same key for every literal.
+    const access = plan.phys.relBounds[0];
+    if (
+      plan.rels.length === 1 && access?.kind === "pkSet" && isInteger(access.pkSet.pkType) &&
+      plan.filter?.kind === "inList" && plan.filter.operands.length === access.pkSet.specs.length &&
+      plan.filter.operands.every((e) => e.kind === "compare" && e.op === "eq" &&
+        kregOf(e) === undefined && e.lhs.kind === "column" && e.rhs.kind === "constInt")
+    ) plan.filter = null;
     this.chooseExistenceJoins(plan);
     if (sel.planRequest) checkPlanRequest(plan, sel.planRequest);
+    if (
+      plan.isAgg &&
+      !sel.planRequest &&
+      scope.parent === null &&
+      !ctes.length &&
+      !pushed.length &&
+      !ptypes.types.length &&
+      this.viewTrace === null
+    ) {
+      return groupBeforeJoin(this, sel, plan, scope.rels);
+    }
     return plan;
   }
 
@@ -34656,6 +34686,140 @@ export class Engine {
     return runSync(this.materializeBaseRowsSteps(plan, ri, outer, left, baseEnv, params, meter));
   }
 
+  // Consume borrowed keys leaf by leaf. The seek uses the sibling row,
+  // while the pushed predicate reads relation-local column offsets.
+  private *gatherIndexRowsSteps(
+    plan: SelectPlan,
+    ri: number,
+    ib: IndexBound,
+    left: Row,
+    env: EvalEnv,
+    meter: Meter,
+    buffer: boolean[] | null,
+    spool?: RowSpool,
+  ): Steps<Row[]> {
+    const rel = plan.rels[ri]!;
+    const built = buildIndexBound(ib, env.params, env.outer, left);
+    if (!built) {
+      this.observeScan(rel, 0);
+      return [];
+    }
+    const snap = this.relationSnap(rel.db, rel.tableName);
+    const store = snap.store(rel.tableName);
+    const pushed = pushedFilter(plan, ri).local;
+    let examined = 0;
+    const index = snap.indexStore(ib.nameKey);
+    const touched = plan.relMasks[ri]!;
+    const cover = integerCover(snap.table(rel.tableName)!, ib.nameKey, touched);
+    // One generator per leaf. For fixed-width hits the logical table
+    // descent always costs the tree height, including a covered hit.
+    const readKey = keyChunker(false);
+    const fixedCost =
+      COSTS.pageRead * BigInt(store.height()) + COSTS.indexFetch + COSTS.storageRowRead;
+    const locate = store.indexSlots();
+    const spillable = store.anySpillableTouched(touched);
+    const width = store.leafKeyLen();
+    const result: Row[] = [];
+    const direct = plan.rels.length > 1 && buffer === null;
+    let scratch: Row | undefined;
+    meter.charge(BigInt(index.overlapNodeCount(built.bound)) * COSTS.pageRead);
+    yield* index.foldLeavesMaskedSteps(built.bound, function* (leaf, first, last) {
+      for (let i = first; i <= last; i++) {
+        if (shouldCooperate()) yield COOPERATE;
+        meter.guard();
+        const key = readKey(leaf, i);
+        let cost = fixedCost;
+        if ((cover || direct) && !scratch) {
+          scratch = new Array<Value>(touched.length).fill(nullValue());
+        }
+        let row: Row;
+        if (cover) {
+          row = scratch!;
+          decodeCoveredRow(key, cover, touched, row);
+        } else {
+          const rowKey = gatherKey(key, built.prefixLen, ib.suffix, width);
+          if (!rowKey) throw engineError("data_corrupted", "invalid index entry");
+          const hit = yield* locate(rowKey);
+          if (spillable) {
+            const units = { pages: 0, decompress: 0 };
+            store.laneScanUnits(hit.leaf, hit.index, touched, units);
+            cost +=
+              COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.decompress);
+          }
+          if (direct) {
+            // Inline values need no deferred handles. Only accepted rows
+            // leave the scan, so rejected hits reuse the same allocation.
+            row = scratch!;
+            for (let c = 0; c < touched.length; c++) {
+              if (touched[c]) {
+                row[c] =
+                  colAtNow(hit.leaf, hit.index, c) ??
+                  (yield* readLeafColumnSteps(hit.leaf, hit.index, c));
+              }
+            }
+          } else {
+            row = indexedRowAt(hit.leaf, hit.index, touched);
+            if (row.some((v, c) => touched[c] && v.kind === "unfetched"))
+              row = yield* store.resolveColumnsBufferingSteps(row, touched, buffer);
+          }
+        }
+        meter.charge(cost);
+        examined++;
+        if (pushed !== null) {
+          const keep = evalFilterMaybeSteps(pushed, row, env, meter);
+          if (!(isPendingEval(keep) ? yield* keep : keep)) continue;
+        }
+        scratch = undefined;
+        if (spool) spool.push(row);
+        else {
+          meter.admitRowMasked(row, touched);
+          result.push(row);
+        }
+      }
+    });
+    this.observeScan(rel, spool?.length ?? result.length, examined);
+    return result;
+  }
+
+  // Stream secondary join inputs directly into their spillable owner.
+  // Other producers transfer their ordinary materialized rows to the spool.
+  private *spoolRelationSteps(
+    plan: SelectPlan,
+    ri: number,
+    left: Row,
+    env: EvalEnv,
+    meter: Meter,
+    spool: RowSpool,
+  ): Steps<void> {
+    const lateral = plan.rels[ri]!.lateral;
+    const bound = plan.phys.relINLBounds[ri] ?? plan.phys.relBounds[ri];
+    if (
+      bound?.kind === "index" &&
+      bound.index.endpoint === undefined &&
+      plan.rels.length > 1 &&
+      !lateral &&
+      !whereContradiction(plan)
+    ) {
+      yield* this.gatherIndexRowsSteps(plan, ri, bound.index, left, env, meter, null, spool);
+      return;
+    }
+    const rows = yield* this.materializeRelSteps(
+      plan,
+      ri,
+      lateral ? [...env.outer, left] : env.outer,
+      lateral ? [] : left,
+      env,
+      env.params,
+      meter,
+    );
+    const mask = plan.relMasks[ri]!;
+    meter.releaseRowsMasked(rows, mask);
+    for (const row of rows) {
+      if (shouldCooperate()) yield COOPERATE;
+      spool.push(nullUntouched(row, mask));
+    }
+  }
+
   // buffer marks the touched columns whose large values the eager lane's relation buffer keeps by
   // reference (large-values.md §16, bufferedColumns); null for every caller but the eager lane.
   private *materializeBaseRowsSteps(
@@ -34674,6 +34838,10 @@ export class Engine {
     // A base table: scan in primary-key order via a scanSource (the page_read block + per-row
     // storage_row_read accrue inside the generator — cost.md §3). A PK/index bound seeks/ranges
     // instead of a full walk; an empty bound reads nothing.
+    const relBound = plan.phys.relINLBounds[ri] ?? plan.phys.relBounds[ri]!;
+    if (relBound?.kind === "index" && relBound.index.endpoint === undefined) {
+      return yield* this.gatherIndexRowsSteps(plan, ri, relBound.index, left, env, meter, buffer);
+    }
     const snap = this.relationSnap(rel.db, rel.tableName);
     const store = snap.store(rel.tableName);
     let rows: Row[];
@@ -34709,63 +34877,7 @@ export class Engine {
       if (on !== null) inlFilters = [on];
       siblingRange = [{ start: 0, end: rel.offset }];
     }
-    const relBound = plan.phys.relINLBounds[ri] ?? plan.phys.relBounds[ri]!;
     if (relBound !== null && relBound.kind === "index") {
-      // Consume borrowed keys and admit rows during the index walk.
-      const ib = relBound.index;
-      if (
-        plan.rels.length === 1 &&
-        !inl &&
-        !pushedFilter(plan, ri).local &&
-        ib.endpoint === undefined
-      ) {
-        const built = buildIndexBound(ib, params, outer, left);
-        if (!built) {
-          this.observeScan(rel, 0);
-          return [];
-        }
-        const index = snap.indexStore(ib.nameKey);
-        const touched = plan.relMasks[ri]!;
-        const cover = integerCover(snap.table(rel.tableName)!, ib.nameKey, touched);
-        // One generator per leaf. For fixed-width hits the logical table
-        // descent always costs the tree height, including a covered hit.
-        const readKey = keyChunker(false);
-        const fixedCost =
-          COSTS.pageRead * BigInt(store.height()) + COSTS.indexFetch + COSTS.storageRowRead;
-        const locate = store.indexSlots();
-        const spillable = store.anySpillableTouched(touched);
-        const width = store.leafKeyLen();
-        const result: Row[] = [];
-        meter.charge(BigInt(index.overlapNodeCount(built.bound)) * COSTS.pageRead);
-        yield* index.foldLeavesMaskedSteps(built.bound, function* (leaf, first, last) {
-          for (let i = first; i <= last; i++) {
-            if (shouldCooperate()) yield COOPERATE;
-            meter.guard();
-            const key = readKey(leaf, i);
-            let cost = fixedCost;
-            let row: Row | undefined;
-            if (cover) row = decodeCoveredRow(key, cover, touched.length);
-            else {
-              const rowKey = gatherKey(key, built.prefixLen, ib.suffix, width);
-              if (!rowKey) throw engineError("data_corrupted", "invalid index entry");
-              const hit = yield* locate(rowKey);
-              row = indexedRowAt(hit.leaf, hit.index, touched);
-              if (spillable) {
-                const units = { pages: 0, decompress: 0 };
-                store.laneScanUnits(hit.leaf, hit.index, touched, units);
-                cost += COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.decompress);
-              }
-              if (row.some((v, c) => touched[c] && v.kind === "unfetched"))
-                row = yield* store.resolveColumnsBufferingSteps(row, touched, buffer);
-            }
-            meter.charge(cost);
-            meter.admitRowMasked(row, mask);
-            result.push(row);
-          }
-        });
-        this.observeScan(rel, result.length);
-        return result;
-      }
       const r = yield* this.indexBoundRowsSteps(
         snap,
         rel.tableName,
@@ -37051,22 +37163,7 @@ export class Engine {
           rel.derived !== undefined ||
           needsEagerScan(plan.phys.relBounds[ordinal])
         ) {
-          const materialized = yield* this.materializeRelSteps(
-            plan,
-            ordinal,
-            env.outer,
-            [],
-            env,
-            params,
-            meter,
-          );
-          // Spool residency is operator state bounded by workMem (memory.md §6.6): the rows leave the
-          // query-memory row account and enter the spool with their untouched slots NULLed.
-          meter.releaseRowsMasked(materialized, mask);
-          for (const row of materialized) {
-            if (shouldCooperate()) yield COOPERATE;
-            out.push(nullUntouched(row, mask));
-          }
+          yield* this.spoolRelationSteps(plan, ordinal, [], env, meter, out);
           relations[ordinal] = out;
           relWork[ordinal] = meter.accrued - before;
           continue;
@@ -37118,9 +37215,8 @@ export class Engine {
         relations[ordinal] = out;
         relWork[ordinal] = meter.accrued - before;
       }
-      // A LATERAL or index-nested-loop relation is re-materialized per left row; its rows leave the
-      // query-memory row account and enter a per-row spool, discarded once the left row is joined
-      // (memory.md §5.3/§6.6). null for an ordinary relation.
+      // A LATERAL or index-nested-loop relation owns one spool per left row,
+      // discarded once the left row is joined. null for an ordinary relation.
       const dynamicRows = function* (
         this: Engine,
         ordinal: number,
@@ -37129,27 +37225,11 @@ export class Engine {
         const rel = plan.rels[ordinal]!;
         if (!rel.lateral && plan.phys.relINLBounds[ordinal] === null) return null;
         const before = meter.accrued;
-        const result = rel.lateral
-          ? yield* this.materializeRelSteps(
-              plan,
-              ordinal,
-              [...env.outer, logical],
-              [],
-              env,
-              params,
-              meter,
-            )
-          : yield* this.materializeRelSteps(plan, ordinal, env.outer, logical, env, params, meter);
-        relWork[ordinal] = relWork[ordinal]! + meter.accrued - before;
-        const mask = plan.relMasks[ordinal]!;
-        meter.releaseRowsMasked(result, mask);
         const rows = new RowSpool(budget, sink, new StateCharge(acct));
         let ready = false;
         try {
-          for (const row of result) {
-            if (shouldCooperate()) yield COOPERATE;
-            rows.push(nullUntouched(row, mask));
-          }
+          yield* this.spoolRelationSteps(plan, ordinal, logical, env, meter, rows);
+          relWork[ordinal] = relWork[ordinal]! + meter.accrued - before;
           ready = true;
           return rows;
         } finally {
@@ -40737,24 +40817,27 @@ function integerCover(table: Table, name: string, mask: boolean[]): IntegerPart[
   return mask.every((want, i) => !want || covered.has(i)) ? parts : null;
 }
 
-function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], width: number): Row {
-  const row = new Array<Value>(width).fill(nullValue());
+function decodeCoveredRow(key: Uint8Array, parts: IntegerPart[], touched: boolean[], row: Row): void {
   let at = 0;
   for (const { col, ty, order } of parts) {
     if (order) {
       const tag = key[at++];
-      if (tag === keyOrderNullTag(order)) continue;
+      if (tag === keyOrderNullTag(order)) {
+        row[col] = nullValue();
+        continue;
+      }
       if (tag !== keyOrderPresentTag(order))
         throw engineError("data_corrupted", "invalid covering index entry");
     }
     const w = widthBytes(ty);
     if (at + w > key.length) throw engineError("data_corrupted", "invalid covering index entry");
-    const n = decodeIntAt(ty, key, at);
-    row[col] = intValue(order?.desc ? ~n : n);
+    if (touched[col]) {
+      const n = decodeIntAt(ty, key, at);
+      row[col] = intValue(order?.desc ? ~n : n);
+    }
     at += w;
   }
   if (at !== key.length) throw engineError("data_corrupted", "invalid covering index entry");
-  return row;
 }
 
 // No residual may reject the winning index entry (indexes.md §11).
@@ -56646,8 +56729,8 @@ function foldDecimalPair(a: Acc, pair: DecimalFoldPair, n: PNode, i: number): nu
 // without constructing a Decimal for every subsequent row.
 const SUM_BASE = 1e12;
 
-function sumDigits(high: number, low: number): number {
-  return high === 0 ? safeDigitCount(Math.abs(low)) : 12 + safeDigitCount(Math.abs(high));
+function sumGroups(high: number, low: number): number {
+  return high === 0 ? safeIntegerGroups(low) : 3 + safeIntegerGroups(high);
 }
 
 function settleSmallSum(a: Acc): void {
@@ -56661,15 +56744,13 @@ function settleSmallSum(a: Acc): void {
   a.sumNS = -1;
 }
 
-// The complete state a speculative window needs for a decimal sum or average.
-export type SmallSum = Pick<
-  Acc,
-  "plan" | "sumDec" | "sumN" | "sumNS" | "sumHigh" | "seen" | "count"
->;
+// The coefficient can be shared by SUM and AVG. Each window also
+// counts contributing inputs and publishes that count in one step.
+export type SmallSum = Pick<Acc, "sumDec" | "sumN" | "sumNS" | "sumHigh">;
 
 // Fold a safe coefficient u at scale s. Return decimal_work (W − 1) for the caller to
 // charge, or −1 with the accumulator unchanged for the general fold. The caller guards.
-export function foldSmallDecimal(a: SmallSum, u: number, s: number): number {
+export function foldSmallCoefficient(a: SmallSum, u: number, s: number): number {
   let m: number;
   if (a.sumNS === s) m = a.sumN;
   else {
@@ -56696,13 +56777,19 @@ export function foldSmallDecimal(a: SmallSum, u: number, s: number): number {
     high++;
     r -= SUM_BASE;
   }
-  const d = Math.max(sumDigits(a.sumHigh, m), safeDigitCount(Math.abs(u)));
+  const groups = Math.max(1, sumGroups(a.sumHigh, m), safeIntegerGroups(u));
   a.sumHigh = high;
   a.sumN = r;
   a.sumNS = s;
+  return groups - 1;
+}
+
+export function foldSmallDecimal(a: Acc, u: number, s: number): number {
+  const work = foldSmallCoefficient(a, u, s);
+  if (work < 0) return -1;
   if (a.plan === "avg") a.count += 1n;
   else a.seen = true;
-  return d <= 4 ? 0 : ((d + 3) >> 2) - 1;
+  return work;
 }
 
 // foldSmallValue is the decimal SUM/AVG fold of an integer or decimal value whose unscaled integer is
@@ -63038,7 +63125,7 @@ export function packedStateBytes(accs: Acc[]): number {
 // digit groups (memsize.ts valueBytes) — in either form it is held.
 function decimalSumBytes(a: Acc): number {
   if (a.sumNS < 0) return MEMORY_DECIMAL_GROUP * a.sumDec.limbs.length;
-  return MEMORY_DECIMAL_GROUP * ((sumDigits(a.sumHigh, a.sumN) + 3) >> 2);
+  return MEMORY_DECIMAL_GROUP * sumGroups(a.sumHigh, a.sumN);
 }
 
 // accVariableBytes is the part of an accumulator's packed size that changes as it folds: a decimal
@@ -63055,6 +63142,21 @@ function accVariableBytes(a: Acc): number {
     default:
       return 0;
   }
+}
+
+// A single reader can pull behind a MATERIALIZED fence (cte.md §3).
+function singleReaderLimit(s: CteBody, name: string, body: QueryPlan): boolean {
+  return s.kind === "select" && s.from?.name === name && isPlainRelation(s.from) && !s.from.lateral &&
+    s.limit !== null && !s.distinct && s.orderBy.length === 0 &&
+    s.joins.length === 0 && !s.groupBy.length && s.having === null && body.kind === "select" &&
+    !body.isAgg && body.phys.relBounds.length === 1 && pipelineBlock(body) && pipelineBase(body) && countSelfRefsQuery(s, name) === 1;
+}
+
+function pipelineBase(body: SelectPlan): boolean {
+  const base = body.rels[0]!;
+  const bound = body.phys.relBounds[0]!;
+  return base.derived === undefined && base.srf === undefined && base.cte === undefined &&
+    (body.order.length === 0 || body.phys.pkOrdered) && (bound === null || bound.kind === "pk");
 }
 
 function pipelineBlock(plan: SelectPlan): boolean {
@@ -63127,10 +63229,7 @@ function pipelineChain(plan: SelectPlan, env: EvalEnv): PipelineChain | null {
     if (edge.cte !== undefined) inner = { ...inner, outer: env.ctes.outers[edge.cte]! };
     const base = child.rels[0]!;
     if (base.derived === undefined) {
-      const bound = child.phys.relBounds[0]!;
-      if (base.srf !== undefined || base.cte !== undefined ||
-          (child.order.length > 0 && !child.phys.pkOrdered) ||
-          (bound !== null && bound.kind !== "pk")) return null;
+      if (!pipelineBase(child)) return null;
       return { scan: child, inner, stages: stages.reverse(), width: body.columnTypes.length };
     }
     if (child.order.length > 0) return null;

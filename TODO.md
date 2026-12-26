@@ -198,6 +198,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   with equivalent literals and preserve cast errors.
 - [x] Reuse prepared custom plans across integer bindings with proven equivalent
   [frequency observations](spec/design/estimator.md#61-parameter-sensitive-plans).
+- [x] Compare [grouping before dimension joins](spec/design/planner.md#costed-grouping-before-primary-key-joins)
+  for grouped counts and use covering or batched index reads inside joins.
+- [x] Batch multiple exact sums, reduce page copies, skip proven integer PK
+  membership tests and push safe integer identities through window partitions.
+  Stop [single-reader fenced scans](spec/design/cte.md) at a finite LIMIT.
 - [ ] Check repeated dimension joins, covering reads and top-K replacements against
   paired controls. Recheck crossover points on Go and Rust before changing prices.
 - [x] **Runtime query-compilation investigation.** → [investigation](spec/design/query-compilation-investigation.md), [experiment contract](spec/design/execution-specialization-experiments.md), [Go results](bench/go-specialization/README.md)

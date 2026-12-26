@@ -50,6 +50,16 @@ SELECT v+2147483647 FROM (SELECT 1/(2-id) AS v FROM pipe_t ORDER BY id) d LIMIT 
 statement error 22012
 WITH d AS NOT MATERIALIZED (SELECT 1/(id-4) AS v FROM pipe_t ORDER BY id) (SELECT v FROM d LIMIT 1) UNION ALL (SELECT v FROM d LIMIT 1)
 
-# A materialization fence still evaluates the whole body.
-statement error 22012
+# A fenced, single reader never demands the fourth row.
+query I nosort
 WITH d AS MATERIALIZED (SELECT 1/(id-4) AS v FROM pipe_t ORDER BY id) SELECT v FROM d LIMIT 1
+----
+0
+
+# The consumer's filter cannot skip the first producer evaluation.
+statement error 22012
+WITH d AS MATERIALIZED (SELECT id,1/(id-1) AS v FROM pipe_t) SELECT v FROM d WHERE id > 1 LIMIT 1
+
+# Reusing the binding name as a derived alias is not a direct reader.
+statement error 22012
+WITH d AS MATERIALIZED (SELECT 1/(id-4) AS v FROM pipe_t ORDER BY id) SELECT v FROM (SELECT v FROM d) AS d LIMIT 1

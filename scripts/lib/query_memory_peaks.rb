@@ -7,9 +7,6 @@
 # file<TAB>record-ordinal<TAB>peak<TAB>main-storage-bytes<TAB>stopped-cost.
 # The final field is the session debit on cost exhaustion, otherwise -1.
 
-require "set"
-require_relative "tasks"
-
 module QueryMemoryPeaks
   module_function
 
@@ -25,15 +22,6 @@ module QueryMemoryPeaks
     "disk-spill" => [["disk"], { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   }.freeze
 
-  SUITES = File.join(Tasks::ROOT, "spec/conformance/suites/")
-
-  # Corpus files that open a pre-built `# fixture:` image. The Go harness opens the image as a file and
-  # the Rust and TS harnesses load it in memory, and the two backings measure committed storage
-  # differently (memory.md §8.2 vs §8.7), so only their peaks are compared.
-  FIXTURE_FILES = Dir[File.join(SUITES, "**/*.test")].filter_map do |path|
-    path.delete_prefix(SUITES) if File.read(path).match?(/^# fixture:/)
-  end.to_set.freeze
-
   # Compare the per-record peaks the runners wrote for one storage mode (`paths` is core => file).
   # A record a core did not run (a capability skip) is compared only among the cores that ran it.
   def mismatches(mode, paths)
@@ -44,7 +32,7 @@ module QueryMemoryPeaks
         file, ordinal, peak, storage, stopped_cost = line.split("\t")
         # Only an interrupted prefix can have a different scratch peak (memory.md §9).
         measured = stopped_cost == "-1" ? "peak=#{peak}" : "stopped-cost=#{Integer(stopped_cost)}"
-        measured += " storage=#{storage}" unless FIXTURE_FILES.include?(file)
+        measured += " storage=#{storage}"
         [[file, ordinal.to_i], measured]
       end
     end

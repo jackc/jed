@@ -3,7 +3,7 @@
 import type { ColType } from "./catalog.ts";
 import { bindSelection, wordRange, decodeWindow } from "./integer_selection.ts";
 import type { Meter } from "./cost.ts";
-import { type Acc, foldSmallDecimal, type SelectPlan, type SmallSum } from "./executor.ts";
+import { type Acc, foldSmallCoefficient, type SelectPlan, type SmallSum } from "./executor.ts";
 import { fixedValueWidth, narrowSlot } from "./format.ts";
 import { INTEGER_BATCH, integerPredicate, NULL_INTEGER } from "./integer_pipeline.ts";
 import { classBodyWidth } from "./layout.ts";
@@ -205,7 +205,7 @@ class WholeFold {
   readonly cost: bigint;
   filterCost = 0n;
   decimalWork = 0;
-  readonly exact: { index: number; col: number; next?: SmallSum }[] = [];
+  readonly exact: { indices: number[]; col: number; count: number; next?: SmallSum }[] = [];
   selection: ReturnType<typeof bindSelection> = null;
   pair: ReturnType<typeof wordRange> | null = null;
   hasSum = false;
@@ -273,27 +273,6 @@ class WholeFold {
         col.lo = lo;
         col.hi = hi;
       }
-      // SUM(bigint) and AVG use decimal transitions. Keep every prefix
-      // in the same order as the scalar fold, and publish the private
-      // totals only once all operands have been admitted.
-      this.decimalWork = 0;
-      for (const item of this.exact) {
-        const { plan, sumDec, sumN, sumNS, sumHigh, seen, count } = accs[item.index]!;
-        const next = { plan, sumDec, sumN, sumNS, sumHigh, seen, count };
-        const xs = inputs.get(item.col);
-        const read = xs ? undefined : n.packed.bindNumSlot(item.col);
-        for (let i = 0; i < kept; i++) {
-          const offset = rows[i]!;
-          const at = first + offset;
-          const x = xs ? xs[offset]! : read ? read(at) : n.packed.numSlot(at, item.col);
-          if (x === NULL_INTEGER) continue;
-          if (Number.isNaN(x)) return -1;
-          const work = foldSmallDecimal(next, x, 0);
-          if (work < 0) return -1;
-          this.decimalWork += work;
-        }
-        item.next = next;
-      }
     } else if (
       this.pair &&
       n.packed &&
@@ -306,6 +285,40 @@ class WholeFold {
         const test = j === 0 ? this.test : null;
         if (!col.reduce(n, first, end, test, this.offsets, kept, this.decoded)) return -1;
         if (test) kept = col.count;
+      }
+    }
+    this.decimalWork = 0;
+    if (this.exact.length) {
+      if (!n.packed) return -1;
+      // SUM(bigint) and AVG use decimal transitions. Keep every prefix
+      // in the same order as the scalar fold, and publish the private
+      // totals only once all operands have been admitted.
+      const rows = this.selection?.rows;
+      for (const item of this.exact) {
+        const { sumDec, sumN, sumNS, sumHigh } = accs[item.indices[0]!]!;
+        const next = { sumDec, sumN, sumNS, sumHigh };
+        const xs =
+          this.selection?.inputs.get(item.col) ??
+          (kept * 2 >= size && decodeWindow(n.packed, item.col, first, end, this.decoded)
+            ? this.decoded
+            : undefined);
+        const read = xs ? undefined : n.packed.bindNumSlot(item.col);
+        let count = 0;
+        let units = 0;
+        for (let i = 0; i < kept; i++) {
+          const offset = rows ? rows[i]! : i;
+          const at = first + offset;
+          const x = xs ? xs[offset]! : read ? read(at) : n.packed.numSlot(at, item.col);
+          if (x === NULL_INTEGER) continue;
+          if (Number.isNaN(x)) return -1;
+          const work = foldSmallCoefficient(next, x, 0);
+          if (work < 0) return -1;
+          units += work;
+          count++;
+        }
+        this.decimalWork += units * item.indices.length;
+        item.count = count;
+        item.next = next;
       }
     }
     this.filterCost = cost;
@@ -333,13 +346,16 @@ class WholeFold {
       }
     }
     for (const item of this.exact) {
-      const a = accs[item.index]!;
+      if (!item.count) continue;
       const next = item.next!;
-      a.sumN = next.sumN;
-      a.sumNS = next.sumNS;
-      a.sumHigh = next.sumHigh;
-      a.seen = next.seen;
-      a.count = next.count;
+      for (const index of item.indices) {
+        const a = accs[index]!;
+        a.sumN = next.sumN;
+        a.sumNS = next.sumNS;
+        a.sumHigh = next.sumHigh;
+        if (a.plan === "avg") a.count += BigInt(item.count);
+        else a.seen = true;
+      }
     }
     return kept;
   }
@@ -391,8 +407,10 @@ export function bindWholeFold(
     if (spec.operand?.kind !== "column") return null;
     const c = spec.operand.index;
     if (spec.plan === "sumDecimal" || spec.plan === "avg") {
-      if (!fold.selection || !integer(c, true)) return null;
-      fold.exact.push({ index: fold.slots.length, col: c });
+      if (!integer(c, true)) return null;
+      const prior = fold.exact.find((item) => item.col === c);
+      if (prior) prior.indices.push(fold.slots.length);
+      else fold.exact.push({ indices: [fold.slots.length], col: c, count: 0 });
       fold.slots.push(null);
       continue;
     }

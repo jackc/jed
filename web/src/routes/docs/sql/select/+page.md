@@ -283,7 +283,7 @@ the rows included in the aggregate. An outer `LIMIT` applies to the result.
 This also works through nested derived tables and single-use inline CTEs.
 Each stage filters its input before applying its own `OFFSET` and `LIMIT`.
 When one stage reaches its limit, the scan stops even if the next stage
-rejects the last row. Use `MATERIALIZED` to finish a CTE before reading it.
+rejects the last row. A single reader can also stop a simple `MATERIALIZED` scan early.
 With a simple `GROUP BY`, jed can keep just the groups while scanning and
 spill them if necessary. An error in a grouping key or aggregate expression
 can surface before an error on a later input row.
@@ -433,15 +433,18 @@ each is visible to later ones and to the main query:
 
 <LiveSql demo="cte" query={cte} rows={4} />
 
-CTEs follow PostgreSQL's evaluation rule: a CTE referenced once is **inlined**, one referenced
-several times (or marked `MATERIALIZED`) runs once and its rows are **buffered** and reused. An
+By default, a CTE referenced once is **inlined**. Multiple readers share a **buffered**
+result. `MATERIALIZED` keeps the outer filter above the CTE and runs its body once.
+A single reader with a finite `LIMIT` can still stop a simple scan early. For example,
+`WITH d AS MATERIALIZED (SELECT id FROM issues ORDER BY id) SELECT id FROM d LIMIT 1`
+can stop after reading the first issue. Errors on later rows may never occur. An
 inlined CTE is planned where it is used, so the main query's `WHERE` conditions on it are pushed into
 its body — `WITH c AS (SELECT * FROM t) SELECT * FROM c WHERE id = 5` looks up `id = 5` by key (see
 [EXPLAIN](../explain/)). Add an optional column-rename list (`WITH t (a, b) AS (…)`).
 
 The same rule applies to a single use in a write's source query or subquery. This update
 copies issue 14's priority to issue 1. It can look up issue 14 directly in the
-`queue` CTE. A `MATERIALIZED` CTE still computes its full result.
+`queue` CTE. For a write, a `MATERIALIZED` CTE still computes its full result.
 
 <LiveSql demo="dmlKey" query={dmlKey} rows={1} />
 

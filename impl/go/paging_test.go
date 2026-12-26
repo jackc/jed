@@ -20,7 +20,7 @@ func TestOwnedLeafBacking(t *testing.T) {
 		}
 		payload = append(payload, 0, byte(n+5))
 		block := makePage(256, pageLeaf, uint32(n), 0, payload)
-		node, err := decodeLeafNode(block, plainRef(2), nil, nil, true)
+		node, err := decodeLeafNode(block, plainRef(2), nil, nil, ownedLeafBlock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -35,6 +35,36 @@ func TestOwnedLeafBacking(t *testing.T) {
 		if p.held != p.structBytes()+heapAllocSize(want) {
 			t.Fatalf("wrong buffer charge for %d keys", n)
 		}
+		// A read-ahead leaf must own only its payload, dense or sparse.
+		window, err := decodeLeafNode(block, plainRef(2), nil, nil, windowLeafBlock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(block)
+		q := window.packed
+		if !bytes.Equal(q.dirs.payload, payload) || q.held != q.structBytes()+heapAllocSize(len(payload)) || q.key(n - 1)[0] != byte(n-1) {
+			t.Fatalf("borrowed window retained for %d keys", n)
+		}
+	}
+}
+
+func TestScanWindowValidatesEveryKey(t *testing.T) {
+	// An elided i16 spans the shared prefix and the suffix. The cursor
+	// reuses the same schema facts after its read window is overwritten.
+	cols := []colType{{Scalar: scalarInt16, keyAt: 1}}
+	var layout scanLeafLayout
+	payload := []byte{leafFlagPrefix, 0, 1, 0x80, 0, 1, 7, 0, 11, 0, 11}
+	leaf, err := parsePaxLeafBlock(payload, 1, cols, windowLeafBlock, &layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(payload)
+	if !bytes.Equal(leaf.key(0), []byte{0x80, 7}) {
+		t.Fatal("window reuse changed the retained key")
+	}
+	short := []byte{leafFlagPrefix, 0, 1, 0x80, 0, 0, 0, 10, 0, 10}
+	if _, err := parsePaxLeafBlock(short, 1, cols, windowLeafBlock, &layout); err == nil {
+		t.Fatal("cached schema facts hid a truncated key")
 	}
 }
 
@@ -500,13 +530,13 @@ func TestScanWindow(t *testing.T) {
 	}
 	read := func(i uint32) []byte {
 		t.Helper()
-		b, err := s.readLeaf(plainRef(i), w)
+		b, _, err := s.readLeaf(plainRef(i), w)
 		if err != nil || len(b) != ps || b[0] != byte(i) {
 			t.Fatalf("read page %d: %v", i, err)
 		}
 		return b
 	}
-	first := read(2)
+	read(2)
 	if len(w.buf) != scanWindowBytes {
 		t.Fatal("unexpected run size")
 	}
@@ -516,10 +546,10 @@ func TestScanWindow(t *testing.T) {
 		t.Fatal("read ahead across a gap")
 	}
 	read(8) // short read including page 11, retry 8 alone
-	if len(w.buf) != 0 || first[0] != 2 {
+	if len(w.buf) != 0 {
 		t.Fatal("partial read escaped the window")
 	}
-	if _, err := s.readLeaf(plainRef(11), w); err == nil {
+	if _, _, err := s.readLeaf(plainRef(11), w); err == nil {
 		t.Fatal("missing page must fail on demand")
 	}
 }

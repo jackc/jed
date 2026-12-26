@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::bufferpool::BufferPool;
 use crate::error::Result;
-use crate::format::{Cap, PageRef};
+use crate::format::{Cap, LeafBlock, PageRef};
 use crate::pager::Pager;
 use crate::pmap::Node;
 
@@ -59,11 +59,11 @@ impl ScanWindow {
         self.pages.extend(pages.iter().map(|p| p.page));
     }
 
-    fn read(&mut self, paging: &SharedPaging, page: u32) -> Option<Vec<u8>> {
+    fn read(&mut self, paging: &SharedPaging, page: u32) -> Option<&[u8]> {
         let ps = paging.page_size as usize;
         let offset = page.wrapping_sub(self.first) as usize;
         if offset < self.buf.len() / ps {
-            return Some(self.buf[offset * ps..(offset + 1) * ps].to_vec());
+            return Some(&self.buf[offset * ps..(offset + 1) * ps]);
         }
         let at = self.pages.iter().position(|&p| p == page)?;
         let mut count = 1;
@@ -83,7 +83,7 @@ impl ScanWindow {
         }
         drop(pager);
         self.first = page;
-        Some(self.buf[..ps].to_vec())
+        Some(&self.buf[..ps])
     }
 }
 
@@ -208,9 +208,15 @@ impl SharedPaging {
         window: Option<&std::cell::RefCell<ScanWindow>>,
     ) -> Result<Arc<Node>> {
         let node = self.pool.get_or_load_after(page.page, prior, || {
-            let block = match window.and_then(|w| w.borrow_mut().read(self, page.page)) {
-                Some(bytes) => Arc::new(self.open_block(page, bytes)?),
-                None => self.read_body_shared(page)?,
+            let mut window = window.map(|w| w.borrow_mut());
+            let block = match window.as_mut().and_then(|w| w.read(self, page.page)) {
+                Some(bytes) => match &self.codec {
+                    Some(codec) => {
+                        LeafBlock::Shared(Arc::new(codec.open_body(page.page, bytes, &page.tag)?))
+                    }
+                    None => LeafBlock::Window(bytes),
+                },
+                None => LeafBlock::Shared(self.read_body_shared(page)?),
             };
             // Packed decode (packed-leaf.md §5): retain the page block + PAX directories, decode no
             // values — a spillable value is reconstructed as an unfetched reference only when a
@@ -255,7 +261,7 @@ impl SharedPaging {
     ) -> Result<Arc<Node>> {
         let node = self.pool.get_or_load(page.page, move || {
             crate::format::decode_leaf_node(
-                Arc::new(block),
+                LeafBlock::Shared(Arc::new(block)),
                 page,
                 Arc::clone(shape),
                 Arc::downgrade(self),
@@ -312,7 +318,7 @@ impl SharedPaging {
         for (page, block) in missing.into_iter().zip(blocks) {
             let _ = self.pool.get_or_load(page.page, || {
                 crate::format::decode_leaf_node(
-                    Arc::new(self.open_block(page, block)?),
+                    LeafBlock::Shared(Arc::new(self.open_block(page, block)?)),
                     page,
                     Arc::clone(shape),
                     Arc::downgrade(self),
@@ -397,13 +403,12 @@ mod tests {
         let paging = SharedPaging::new(Pager::from_store(Box::new(store)).unwrap(), PS);
         let mut w = ScanWindow::default();
         w.hint(&[2, 3, 4, 5, 6, 8, 9, 10, 11].map(PageRef::plain));
-        let first = w.read(&paging, 2).unwrap();
+        assert_eq!(w.read(&paging, 2).unwrap()[0], 2);
         assert_eq!(w.buf.len(), SCAN_WINDOW_BYTES);
         assert_eq!(w.read(&paging, 3).unwrap()[0], 3);
         assert!(w.read(&paging, 6).is_none());
         assert!(w.read(&paging, 8).is_none()); // run ended beyond EOF
         assert!(w.buf.is_empty());
-        assert_eq!(first[0], 2);
         assert_eq!(paging.read_body_shared(PageRef::plain(8)).unwrap()[0], 8);
         assert!(paging.read_body_shared(PageRef::plain(11)).is_err());
         drop(paging);

@@ -88,6 +88,22 @@ Compare the selected Filter method, total estimate and actual units
 alongside the first-use and reused timings. The diagnostic checks
 the same native statistics on all cores with limits enabled.
 
+### Serial scan and join controls
+
+Run `mise run bench:run scan_multiple_exact_sums,join_fact_counts,join_grouped_pk_counts,in_list_pk_1000,full_scan_pipe_materialized,window_pushdown_pk_residual --limited --memory-mib 512 --time-ms 100`.
+The multi-column scan isolates three independent signed totals. Compare
+the filtered count by dimension primary key with the existing, unfiltered
+join control. The IN, window and materialization cases retain their original
+SQL. A residual arithmetic identity or a materialization fence can now
+take a fast path, so use a prior revision for the baseline.
+
+In the application suite, check `taxi_totals`, `taxi_efficiency` and
+`taxi_boroughs` along with the `taxi_payments` control. Check indexed join
+reads on `issues_thread_text` and `issues_blocked`, and inspect the chosen
+aggregate placement on `issues_dashboard`. An EXPLAIN with a grouped
+subquery on the large side shows that early grouping won the comparison.
+Compare checksums and native costs independently of elapsed time.
+
 ### Cost calibration
 
 `mise run bench:cost` measures the three native Jed drivers sequentially with

@@ -97,8 +97,9 @@ array element against every other element therefore costs in proportion to the p
 
 Each inserted, updated or deleted row costs 16 units, including a row inserted
 from literal values. Expression evaluation, compression and incremental GiST
-work can add more. A skipped conflict adds no write charge. Reading a
-materialized CTE costs three units per row per reference.
+work can add more. A skipped conflict adds no write charge. Reading a shared CTE buffer costs three units per row per reference.
+A single reader pulling directly from a fenced producer pays for the work it requests
+without a buffer read charge.
 
 A blocking SELECT sort pays for each candidate before LIMIT. Smaller Top-K
 plans cost less per candidate. An order supplied by an index avoids the sort.

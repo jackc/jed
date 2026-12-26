@@ -124,7 +124,10 @@ func TestTypedDecimalReaders(t *testing.T) {
 			{"SELECT sum(w*id),max(w*n) FROM (SELECT id,w,n FROM t ORDER BY id DESC LIMIT 900 OFFSET 37) d WHERE w*n>0", 0, 0, true},
 			{cte + "SELECT sum(w) FROM c WHERE w>0", 1, 0, false},
 			{cte + "SELECT count(*),min(w),max(n),avg(n) FROM c WHERE w>=n AND n<123.005", 1, 0, false},
-			{cte + "SELECT id,w>=n,n<id,0.00001<>w FROM c WHERE w<dup OR n<=w LIMIT 97 OFFSET 257", 1, 0, false},
+			// The direct LIMIT now pulls from the base scan. Ordering the
+			// consumer still exercises the buffered decimal reader.
+			{cte + "SELECT id,w>=n,n<id,0.00001<>w FROM c WHERE w<dup OR n<=w LIMIT 97 OFFSET 257", 0, 0, false},
+			{cte + "SELECT id,w>=n,n<id,0.00001<>w FROM c WHERE w<dup OR n<=w ORDER BY id LIMIT 97 OFFSET 257", 1, 0, false},
 			{"WITH c AS MATERIALIZED (SELECT id%7 AS k,w,n FROM t) SELECT k,count(w),min(n),max(w),sum(n),avg(w) FROM c WHERE -100.03<w GROUP BY k ORDER BY k", 1, 0, false},
 			{"SELECT min(w),max(n) FROM (SELECT id,w,n FROM t ORDER BY id DESC LIMIT 900 OFFSET 37) d WHERE w>n", 0, 0, true},
 			{"SELECT sum(v),min(v),max(v) FROM (SELECT w*id AS v FROM t ORDER BY id DESC LIMIT 897 OFFSET 9) d WHERE v>0", 0, 0, true},

@@ -50,6 +50,25 @@ NULL
 110
 4
 
+# NoREC pair with the plain key above. Integer identity arithmetic exposes
+# exactly the same partition and has the same metered access path.
+# cost: 69
+query III nosort
+SELECT d.id, d.v, d.rn FROM (SELECT id, k, v, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t) d WHERE d.k + 0 = 2 ORDER BY d.id
+----
+2
+20
+1
+5
+NULL
+2
+8
+80
+3
+11
+110
+4
+
 # A conjunct over a column that is not a partition key stays above the window, which numbers every
 # row of each partition first.
 # cost: 94

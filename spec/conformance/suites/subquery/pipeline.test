@@ -62,8 +62,8 @@ query I nosort
 SELECT id FROM (SELECT id FROM pipe_t ORDER BY id LIMIT 0) d LIMIT 1
 ----
 
-# A materialized reference pays all six reads, outputs and CTE scan charges.
-# cost: 32
+# One reader can stop a fenced producer without paying for a shared buffer.
+# cost: 4
 query I nosort
 WITH d AS MATERIALIZED (SELECT id FROM pipe_t ORDER BY id) SELECT id FROM d LIMIT 1
 ----
@@ -98,3 +98,21 @@ rose
 6
 ruby
 10
+
+# The fenced reader applies OFFSET to qualifying rows. The ordinary
+# inlined producer is an independent control for the same output.
+query II nosort
+WITH d AS MATERIALIZED (SELECT id, n*2 AS v FROM pipe_t ORDER BY id) SELECT id,v+id FROM d WHERE v>0 LIMIT 2 OFFSET 1
+----
+3
+63
+4
+84
+
+query II nosort
+WITH d AS NOT MATERIALIZED (SELECT id, n*2 AS v FROM pipe_t ORDER BY id) SELECT id,v+id FROM d WHERE v>0 LIMIT 2 OFFSET 1
+----
+3
+63
+4
+84

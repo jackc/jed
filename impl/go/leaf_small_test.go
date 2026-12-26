@@ -16,8 +16,8 @@ func TestLeafSmallWords(t *testing.T) {
 		if w == 2 {
 			r.body = make([]byte, size*2)
 		} else {
-			r.isFOR, r.forBW, r.forBase = true, w, 1<<15-85
-			r.forOff = make([]byte, size*w)
+			r.isFOR, r.forBW, r.forBase = true, uint8(w), 1<<15-85
+			r.packed = make([]byte, size*w)
 			r.exc.rows = []byte{0, 64, 1, 0}
 			r.exc.bodies = []byte{0, 0, 255, 255}
 		}
@@ -30,7 +30,7 @@ func TestLeafSmallWords(t *testing.T) {
 					off = 0
 				}
 				if w == 1 {
-					r.forOff[i] = off
+					r.packed[i] = off
 				}
 				x = uint16(r.forBase) + uint16(off)
 			}

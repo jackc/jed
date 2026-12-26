@@ -19,7 +19,7 @@ func TestLeafSortFeed(t *testing.T) {
 	for i := range end {
 		id.body = binary.BigEndian.AppendUint32(id.body, uint32(i)^1<<31)
 		k.body = binary.BigEndian.AppendUint32(k.body, uint32(i%11)^1<<31)
-		score.forOff = append(score.forOff, byte(i*17%15))
+		score.packed = append(score.packed, byte(i*17%15))
 		if i%19 == 0 {
 			score.bitmap[i/8] |= 0x80 >> (i % 8)
 		}
@@ -86,7 +86,7 @@ func TestLeafSortFailurePrefix(t *testing.T) {
 	for i := range 8 {
 		k.body = binary.BigEndian.AppendUint32(k.body, uint32(i)^1<<31)
 		txt.body = append(txt.body, tagInlineBare, 'x')
-		txt.ends = binary.BigEndian.AppendUint16(txt.ends, uint16(len(txt.body)))
+		txt.packed = binary.BigEndian.AppendUint16(txt.packed, uint16(len(txt.body)))
 	}
 	dirs := &paxLeaf{n: 8, dw: 2, regions: []paxRegion{k, txt}}
 	n := &pnode{packed: &packedLeaf{dirs: dirs, colTypes: types}}

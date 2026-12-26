@@ -40,10 +40,10 @@ func inlineTextRegion(r *paxRegion, dw int) bool {
 }
 
 func checkInlineText(r *paxRegion, dw int) bool {
-	n := len(r.ends) / dw
+	n := len(r.packed) / dw
 	lo := uint32(0)
 	for i := range n {
-		hi := paxDirEnd(r.ends, i, dw)
+		hi := paxDirEnd(r.packed, i, dw)
 		if lo != hi {
 			payload, ok := inlineStringPayload(r.body[lo:hi])
 			if !ok || !utf8.Valid(payload) {
@@ -95,10 +95,10 @@ func (p *leafBytes) compareRange(payload []byte) (bool, int64) {
 func (p *leafBytes) selectPlain(r *paxRegion, first, rows int, match *[32]byte) (kept int, extra int64) {
 	lo := uint32(0)
 	if first > 0 {
-		lo = paxDirEnd(r.ends, first-1, p.dw)
+		lo = paxDirEnd(r.packed, first-1, p.dw)
 	}
 	for i := range rows {
-		hi := paxDirEnd(r.ends, first+i, p.dw)
+		hi := paxDirEnd(r.packed, first+i, p.dw)
 		if lo == hi {
 			continue
 		}
@@ -136,7 +136,7 @@ func (p *leafBytes) bind(r *paxRegion, dw int) bool {
 	} else if r.lazy != nil || r.width != 0 {
 		return false
 	}
-	n := len(r.ends) / dw
+	n := len(r.packed) / dw
 	if r.codes != nil {
 		if cap(p.dict) < n {
 			p.dict = make([]byteTestResult, n)
@@ -145,7 +145,7 @@ func (p *leafBytes) bind(r *paxRegion, dw int) bool {
 	}
 	lo := uint32(0)
 	for i := range n {
-		hi := paxDirEnd(r.ends, i, dw)
+		hi := paxDirEnd(r.packed, i, dw)
 		var payload []byte
 		if lo != hi {
 			var ok bool
@@ -181,9 +181,9 @@ func (p *leafBytes) compare(payload []byte, null bool) byteTestResult {
 func (p *leafBytes) at(r *paxRegion, i int) byteTestResult {
 	lo := uint32(0)
 	if i > 0 {
-		lo = paxDirEnd(r.ends, i-1, p.dw)
+		lo = paxDirEnd(r.packed, i-1, p.dw)
 	}
-	hi := paxDirEnd(r.ends, i, p.dw)
+	hi := paxDirEnd(r.packed, i, p.dw)
 	payload, _ := inlineStringPayload(r.body[lo:hi]) // validated by bind
 	return p.compare(payload, lo == hi)
 }

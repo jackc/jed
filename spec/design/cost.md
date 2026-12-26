@@ -623,9 +623,16 @@ point-set/range intersection).
   disjunct, so `key IN (...) AND key > c` probes only surviving points. A `NOT`, non-bound
   expression, promoted comparison, unsafe collation, or comparison on a different column makes a
   disjunct non-reducing, so a **mixed**
-  disjunction (`pk = 1 OR x = 2`) correctly does not lower — it stays a full scan. The whole WHERE
-  remains the **residual filter**, so the merged set is always a *superset* of the matching rows and
-  the result is unchanged.
+  disjunction (`pk = 1 OR x = 2`) correctly does not lower — it stays a full scan. Normally
+  the whole WHERE remains the **residual filter** for this superset of the matching rows.
+- **Exact primary-key membership.** After selecting an access path for
+  a single-table SELECT, drop the Filter if the entire WHERE is an IN list
+  of built-in equalities from the bare single integer primary key to
+  integer literals and the selected PK interval set has one point source
+  per operand. Every row reached is a match, including when repeated
+  points or adjacent keys merge. The interval scan retains its normal
+  charges. There is no per-hit OR or equality work. Other paths, including
+  forced full scans, keep the predicate. This rule does not apply to DML.
 - **Precedence.** An interval set is normally the same last resort as the old point set: it is chosen
   only where no contiguous PK / index / GIN /
   GiST bound already applies, so it never displaces an existing plan and no already-bounded cost
@@ -825,11 +832,14 @@ Check cost and cancellation before each group of up to 32 hits within
 a leaf. Charge the overlapping index pages after the walk as for COUNT.
 Charge the aggregate row as usual, with no materialized input rows.
 
-A single-table eager gather with no pushed predicate or extremum probe
-charges the index page block, then admits and charges each row as it
-walks the index. It can stop on a limit without buffering the rest of
-the range. Reconstructing a covered row retains the logical point cost
-(table height, no overflow units).
+A SELECT gather over a single secondary interval (excluding extremum
+probes) charges the index page block once per opened interval. This
+includes join inputs, even when the bound depends on a left row.
+Check the meter at each index entry. Charge its point fetch and
+`storage_row_read` before evaluating a scan-local predicate, and
+admit only survivors. Reconstructing a covered row retains the logical
+point cost (table height, no overflow units). The gather can stop on a
+resource limit without fetching the rest of the range.
 
 The index-bounded scan accrues, in place of the full-scan block:
 
@@ -999,10 +1009,11 @@ A secondary B-tree, GIN, or GiST scan finds a candidate in the index and then lo
 by a fresh root→leaf descent on its storage key. **`index_fetch`** (weight 32,
 [schedule.toml](../cost/schedule.toml)) fires **once per table row so fetched**, beside that
 descent's `page_read`s and the row's `storage_row_read`. It is charged at exactly the point the
-fetch's `page_read`s are: inside the scan's up-front block for an eager gather (B-tree bound, index
-key set, GIN, GiST, a join's index-nested-loop inner, an UPDATE/DELETE/MERGE target, a keyed
-referential action's child gather through a child index), or with each fetched row's point-lookup
-block on a streaming path (a LIMIT-pulled bound, the secondary-index `ORDER BY` walk).
+fetch's `page_read`s are: inside the scan's up-front block for an eager gather (index
+key set, GIN, GiST, an UPDATE/DELETE/MERGE target, a keyed referential action's child
+gather through a child index), or with each fetched row's point-lookup block on a
+streaming path (a SELECT over a single B-tree interval including an index-nested-loop
+probe, a LIMIT-pulled bound, the secondary-index `ORDER BY` walk).
 
 A **PK point descent** is the same work and charges it too: a read of the table's own B-tree over one
 whole storage key (`lo = hi`, both inclusive — every PK column fixed by an equality) fires
@@ -1416,7 +1427,8 @@ Apply this rule after planning and pushdown, under all of these conditions.
 
 - The consumer is a SELECT with a LIMIT and no ORDER BY. Its sole input is a
   non-lateral derived SELECT or a single-reference inline CTE planned at the reference
-  ([cte.md §3](cte.md)). There is no separate scan-pushed relation filter. Use the
+  ([cte.md §3](cte.md)), including the single-reader MATERIALIZED fence there.
+  There is no separate scan-pushed relation filter. Use the
   residual WHERE, so a predicate moved into the body runs only there.
 - The producer reads one base table through a full scan or one contiguous primary-key
   bound. Its optional ORDER BY must be served by primary-key order in either direction.
@@ -2145,7 +2157,8 @@ contract: it decides whether a CTE's body runs once-and-is-buffered or runs in p
   A **view reference** is that derived table, `( <definition> ) AS <label> ( <columns> )`, so it
   costs exactly the same and adds nothing for the view itself ([views.md](views.md) §4). `CREATE
   VIEW` and `DROP VIEW` cost zero, like the other DDL.
-- **Materialized** (referenced ≥ 2 times, or `MATERIALIZED`): the body runs **once**, accruing its
+- **Materialized** (referenced ≥ 2 times, or `MATERIALIZED` outside the
+  [single-reader fence](cte.md) described above): the body runs **once**, accruing its
   full intrinsic cost into a row buffer, and **each reference** charges one **`cte_scan_row`** per
   buffered row — accrued **at the source** (before the row enters the join/WHERE pipeline) with a
   `guard()` first, so a runaway scan aborts `54P01` deterministically. The buffer is a computed

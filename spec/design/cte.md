@@ -98,7 +98,17 @@ cost:
 - A CTE referenced **two or more times** (or marked `MATERIALIZED`) is **MATERIALIZED** — its body
   runs **once**, the rows are buffered, and each reference scans the buffer.
 - `NOT MATERIALIZED` forces inlining even for a multi-reference CTE; `MATERIALIZED` forces
-  buffering even for a single reference.
+  a single evaluation and prevents predicate pushdown.
+
+**Demand through a fence.** A single-use `MATERIALIZED` producer can run at its
+one reader, with the consumer's WHERE kept above the fence. This requires one
+nonrecursive top-level binding, one direct reference in a SELECT with LIMIT,
+no joins, grouping, HAVING, DISTINCT or outer ordering and a simple base scan
+eligible for the [LIMIT pipeline](cost.md#limit-across-one-inline-relation).
+This is physically an inline plan, so there is no shared buffer scan. When
+both blocks qualify for the pipeline, stop at the requested prefix. Like
+PostgreSQL, an error in a later, unrequested row need never occur. Other
+consumers of an expanded producer still evaluate it once in full.
 
 The reference count is a **static property of the parsed query tree** (how many times the CTE name
 appears as a FROM relation in places that can see it — the main query, nested subqueries, and
@@ -128,7 +138,7 @@ or [GROUP BY](cost.md#group-by-across-one-inline-relation)
 without a relation buffer. This includes [chains](cost.md#chains-of-inline-relations)
 of single-use references mixed with derived tables.
 The reference keeps the declaration's outer frame. Multiple references, even with
-`NOT MATERIALIZED`, and materialized bodies keep the existing evaluation rules.
+`NOT MATERIALIZED`, and other materialized bodies keep the existing evaluation rules.
 
 ## 4. Errors
 

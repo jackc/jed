@@ -50,8 +50,8 @@ func main() {
 	}
 	fmt.Printf("priority = %d\n", priority)
 
-	// A finite outer window can stop a single-use inline scan early.
-	const sample = `WITH backlog AS (SELECT title, status FROM issues)
+	// LIMIT can stop a single-reader scan while the filter stays outside.
+	const sample = `WITH backlog AS MATERIALIZED (SELECT title, status FROM issues)
 		SELECT title FROM backlog WHERE status = 1 LIMIT 1`
 	var name string
 	if err := db.QueryRow(ctx, sample).Scan(&name); err != nil {

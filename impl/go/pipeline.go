@@ -83,6 +83,11 @@ func pipelineBlock(p *selectPlan) bool {
 	return true
 }
 
+func pipelineBase(body *selectPlan) bool {
+	base, bound := body.rels[0], body.phys.relBounds[0]
+	return base.derived == nil && base.srf == nil && base.cte == nil && (bound == nil || bound.pk != nil) && (len(body.order) == 0 || body.phys.pkOrdered)
+}
+
 func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*inlinePipeline, error) {
 	if len(plan.rels) != 1 || plan.rels[0].derived == nil || !plan.isAgg && (plan.limit == nil || len(plan.order) > 0) {
 		return nil, nil
@@ -127,10 +132,10 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 		}
 		stages = append(stages, stage)
 	}
-	base, bound := body.rels[0], body.phys.relBounds[0]
-	if base.srf != nil || base.cte != nil || bound != nil && bound.pk == nil || len(body.order) > 0 && !body.phys.pkOrdered || !pipelineBlock(plan) {
+	if !pipelineBase(body) || !pipelineBlock(plan) {
 		return nil, nil
 	}
+	base, bound := body.rels[0], body.phys.relBounds[0]
 	slices.Reverse(stages)
 	p := &inlinePipeline{
 		plan: plan, env: env, stages: stages,

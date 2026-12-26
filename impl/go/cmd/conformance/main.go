@@ -13,7 +13,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -145,8 +144,8 @@ func run() int {
 		}
 		// Disk mode cannot run a file whose semantics can't survive a per-record REOPEN: the
 		// concurrency driver (multi-session schedule on one Database), or a file carrying reopen-fragile
-		// session state — session-local temp tables, a spanning transaction, a sticky lifetime budget, or
-		// a pre-built fixture image (spec/design/conformance.md §3). These are gated with `# skip: disk`
+		// session state — session-local temp tables, a spanning transaction, or a sticky lifetime
+		// budget (spec/design/conformance.md §3). These are gated with `# skip: disk`
 		// and covered by the memory pass only; none exercises the on-disk faulted read path anyway.
 		if disk && (isConc || parseSkip(text, "disk")) {
 			fmt.Printf("SKIP %s  (disk-mode)\n", rel)
@@ -379,40 +378,19 @@ func parseUpgradeCollationsDirective(line string) bool {
 	return strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(line, "#")), "upgrade-collations:")
 }
 
-// openFixture opens the pre-built database image named by a `# fixture:` directive (path relative to
-// spec/). The harness acts as the host: env carries jed's pinned production bundle so any referenced
-// collation resolves on open (a skewed pin still resolves — to a DIFFERENT version, which is the
-// point), and the database is opened via the public host API. The golden image is COPIED to a
-// temp file and that copy is opened read-WRITE — so a write against a skewed table exercises the real
-// XX002 guard (collation.md §12), not a read-only-handle error, while the committed golden stays
-// pristine. The returned cleanup closes the handle and removes the temp file.
-func openFixture(rel string, env *jed.Environment) (*jed.Database, func(), error) {
+// A fixture is a private, writable memory image on every core, even in
+// disk mode. A file-backed copy would change spill and memory accounting.
+func openFixture(rel string, env *jed.Environment) (*jed.Database, error) {
 	path := filepath.Join(repoRoot(), "spec", rel)
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("fixture: read %s: %w", path, err)
+		return nil, fmt.Errorf("fixture: read %s: %w", path, err)
 	}
-	tmp, err := os.CreateTemp("", "jed-fixture-*.jed")
+	db, err := jed.Deserialize(data, jed.DeserializeOptions{Environment: env})
 	if err != nil {
-		return nil, nil, fmt.Errorf("fixture: temp file: %w", err)
+		return nil, fmt.Errorf("fixture: open %s: %w", rel, err)
 	}
-	tmpPath := tmp.Name()
-	_, werr := tmp.Write(data)
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil {
-		os.Remove(tmpPath)
-		return nil, nil, fmt.Errorf("fixture: write temp: %w", cmp.Or(werr, cerr))
-	}
-	db, err := jed.Open(tmpPath, jed.OpenOptions{Environment: env})
-	if err != nil {
-		removeTempDB(tmpPath)
-		return nil, nil, fmt.Errorf("fixture: open %s: %w", rel, err)
-	}
-	cleanup := func() {
-		_ = db.Close()
-		removeTempDB(tmpPath)
-	}
-	return db, cleanup, nil
+	return db, nil
 }
 
 // removeTempDB removes a harness temp database image and the `<path>.lock/` coordination bundle that
@@ -1093,9 +1071,7 @@ func runFile(text string, disk bool) error {
 	}
 	// The handle's default work_mem, restored on every record without `# work_mem:` or the override.
 	defaultWorkMem := sess.WorkMem()
-	// onTemp tracks whether db/sess still point at the reopenable temp-file handle (a `# fixture:` swap
-	// flips it off — but fixtures are `# skip: disk`, so that never coexists with disk mode).
-	onTemp := disk
+	onFixture := false
 	// mainStorageLimit is main's `# max_storage_bytes:` limit, re-applied to each disk-mode reopen (a
 	// handle setting).
 	mainStorageLimit := int64(0)
@@ -1141,8 +1117,7 @@ func runFile(text string, disk bool) error {
 		}
 		return nil
 	}
-	// cleanup releases the current handle; a `# fixture:` directive swaps in a file-backed handle whose
-	// cleanup also removes the temp image. The deferred call reads the latest cleanup.
+	// A fixture directive swaps handles. The deferred call reads the latest cleanup.
 	cleanup := func() {}
 	if disk {
 		cleanup = func() {
@@ -1251,10 +1226,10 @@ func runFile(text string, disk bool) error {
 			// `# fixture:` (file-level) opens a PRE-BUILT image in place of the fresh NewEngine()
 			// above — appears in the header before any record (spec/design/conformance.md).
 			if rel, wantCode, ok := parseFixtureDirective(line); ok {
-				fixtureDB, fixtureCleanup, err := openFixture(rel, env)
+				fixtureDB, err := openFixture(rel, env)
 				if wantCode != "" {
 					if err == nil {
-						fixtureCleanup()
+						fixtureDB.Close()
 						return fmt.Errorf("fixture %s opened, expected error %s", rel, wantCode)
 					}
 					var ee *jed.EngineError
@@ -1268,12 +1243,12 @@ func runFile(text string, disk bool) error {
 				}
 				cleanup() // release the prior (in-memory no-op) handle before swapping in the fixture
 				db = fixtureDB
-				cleanup = fixtureCleanup
+				cleanup = func() { db.Close() }
 				sess, err = db.Session(jed.SessionOptions{})
 				if err != nil {
 					return err
 				}
-				onTemp = false // the handle is now the fixture image, not the reopenable temp file
+				onFixture = true
 				i++
 				continue
 			}
@@ -1344,8 +1319,8 @@ func runFile(text string, disk bool) error {
 		// DISK mode: reopen the temp image before this record so its reads fault leaves from disk (the
 		// committed state carries on the file; the fresh session re-receives the per-record directives
 		// applied just below). Writes reopen too — an UPDATE/DELETE over a faulted leaf exercises the
-		// resolve-and-rewrite path. No-op in memory mode or after a fixture swap (which is `# skip: disk`).
-		if disk && onTemp {
+		// resolve-and-rewrite path. Fixtures keep the same handle through every record.
+		if disk && !onFixture {
 			// In service mode every record, writes included, runs on a page client.
 			if err := reopenDisk(serviceOwner != nil); err != nil {
 				return err

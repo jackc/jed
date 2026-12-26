@@ -60,8 +60,8 @@ func (r *paxRegion) offsetRun32(first, end int) leafRun32 {
 			break
 		}
 	}
-	w := r.forBW
-	return leafRun32{body: r.forOff[first*w : end*w], base: r.bias32() + uint32(r.forBase), width: w, n: end - first}
+	w := int(r.forBW)
+	return leafRun32{body: r.packed[first*w : end*w], base: r.bias32() + uint32(r.forBase), width: w, n: end - first}
 }
 
 func (r *leafRun32) offsetMinMax() (uint32, uint32) {

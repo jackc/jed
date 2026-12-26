@@ -329,7 +329,7 @@ func expFixed(r *paxRegion, n int) expSizes {
 	out := expSizes{cur: 1 + len(r.bitmap) + len(r.body)}
 	out.t1 = out.cur
 	if r.stored != 0 {
-		out.cur = r.stored // written as base plus offsets
+		out.cur = int(r.stored) // written as base plus offsets
 	}
 	bm := 0
 	for _, b := range r.bitmap {
@@ -408,16 +408,16 @@ func expDecimalInt(body []byte) (scale int, v int64, ok bool) {
 }
 
 func expVariable(r *paxRegion, n int, ty colType) expSizes {
-	out := expSizes{cur: 1 + len(r.ends) + len(r.body)}
+	out := expSizes{cur: 1 + len(r.packed) + len(r.body)}
 	if r.codes != nil {
-		out.cur = r.stored // a dictionary region
+		out.cur = int(r.stored) // a dictionary region
 	}
 	entry := func(j int) []byte {
 		lo := uint32(0)
 		if j > 0 {
-			lo = paxDirEnd(r.ends, j-1, expDW)
+			lo = paxDirEnd(r.packed, j-1, expDW)
 		}
-		return r.body[lo:paxDirEnd(r.ends, j, expDW)]
+		return r.body[lo:paxDirEnd(r.packed, j, expDW)]
 	}
 	lenPrefixed := !ty.Composite && ty.Elem == nil && ty.RangeElem == nil && (ty.Scalar == scalarText || ty.Scalar == carrierVarbytes)
 	isDecimal := !ty.Composite && ty.Elem == nil && ty.RangeElem == nil && ty.Scalar == scalarDecimal
@@ -429,7 +429,7 @@ func expVariable(r *paxRegion, n int, ty colType) expSizes {
 		if r.codes != nil {
 			sp = entry(int(r.codes[i]))
 		} else {
-			hi := paxDirEnd(r.ends, i, expDW)
+			hi := paxDirEnd(r.packed, i, expDW)
 			sp = r.body[lo:hi]
 			lo = hi
 		}

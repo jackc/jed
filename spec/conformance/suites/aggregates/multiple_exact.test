@@ -1,0 +1,142 @@
+# Exact integer totals across multiple windows and independent NULL masks.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.set_returning, query.aggregates, query.group_by, query.order_by, types.i32, types.i64, types.decimal, null.three_valued, expr.arithmetic, expr.case, cast.explicit, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE measures (id integer PRIMARY KEY, k integer, x bigint, y bigint, z bigint)
+
+statement ok
+INSERT INTO measures SELECT g, g%3, CASE WHEN g%3=0 THEN NULL ELSE (g-257)*10001 END, CASE WHEN g%7=0 THEN NULL ELSE g%5-1 END, CASE WHEN g%11=0 THEN NULL ELSE (g-223)*1000003 END FROM generate_series(1,513) AS g
+
+# A whole scan with distinct operands and a count sharing one of them.
+# max_cost: 100000
+# cost: 4609
+query IDDID nosort
+SELECT count(*),sum(x),sum(y),count(y),sum(z) FROM measures
+----
+513
+-1710171
+439
+440
+15809047427
+
+# A narrow predicate and shared exact and narrow sums over k.
+# max_cost: 100000
+# cost: 3955
+query DDDDI nosort
+SELECT sum(x),avg(y),sum(z),avg(k),sum(k) FROM measures WHERE k>0
+----
+-1710171
+1.00000000000000000000
+10439031317
+1.5000000000000000
+513
+
+# One group has no x inputs. SUM(y) and AVG(y) straddle an independent sum.
+# max_cost: 100000
+# cost: 2892
+query IDDDDI nosort
+SELECT k,sum(x),sum(y),sum(z),avg(y),count(y) FROM measures WHERE y>0 AND z>0 GROUP BY k ORDER BY k
+----
+0
+NULL
+89
+6699020097
+1.9777777777777778
+45
+1
+49724972
+86
+6468019404
+1.9545454545454545
+44
+2
+52535253
+95
+6851020553
+2.0212765957446809
+47
+
+# NoREC control. Compute selection as data for each operand.
+# max_cost: 100000
+# cost: 12867
+query IDDDDI nosort
+SELECT k,sum(CASE WHEN y>0 AND z>0 THEN x END),sum(CASE WHEN y>0 AND z>0 THEN y END),sum(CASE WHEN y>0 AND z>0 THEN z END),avg(CASE WHEN y>0 AND z>0 THEN y END),count(CASE WHEN y>0 AND z>0 THEN y END) FROM measures GROUP BY k ORDER BY k
+----
+0
+NULL
+89
+6699020097
+1.9777777777777778
+45
+1
+49724972
+86
+6468019404
+1.9545454545454545
+44
+2
+52535253
+95
+6851020553
+2.0212765957446809
+47
+
+# The same exact operands with no filter and two interleaved shared inputs.
+# max_cost: 100000
+# max_query_memory_bytes: 65536
+# cost: 4966
+query IDDDDD nosort
+SELECT k,sum(x),sum(y),sum(z),sum(x),sum(y) FROM measures GROUP BY k ORDER BY k
+----
+0
+NULL
+146
+5370016110
+NULL
+146
+1
+-1710171
+145
+5193015579
+-1710171
+145
+2
+0
+148
+5246015738
+0
+148
+
+# Crossing the unsigned 64-bit boundary, canceling, and ending on a
+# real maximum i64 alongside NULL. The other operand moves independently.
+statement ok
+CREATE TABLE extremes (id integer PRIMARY KEY, k integer, x bigint, y bigint)
+
+statement ok
+INSERT INTO extremes VALUES (1,1,9223372036854775807,-9223372036854775808),(2,1,9223372036854775807,-9223372036854775808),(3,1,9223372036854775807,7),(4,1,-9223372036854775808,NULL),(5,1,-9223372036854775808,1),(6,2,9223372036854775807,NULL),(7,2,NULL,10000)
+
+# max_cost: 1000
+# cost: 81
+query DDII nosort
+SELECT sum(x),sum(y),min(y),max(x) FROM extremes
+----
+18446744073709551612
+-18446744073709541608
+-9223372036854775808
+9223372036854775807
+
+# max_cost: 1000
+# cost: 119
+query IDDII nosort
+SELECT k,sum(x),sum(y),count(x),count(y) FROM extremes GROUP BY k ORDER BY k
+----
+1
+9223372036854775805
+-18446744073709551608
+5
+4
+2
+9223372036854775807
+10000
+1
+1

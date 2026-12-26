@@ -25,11 +25,11 @@ func TestLeafMultiGroupOrdinals(t *testing.T) {
 		if page == 1 {
 			names[0], names[1] = names[1], names[0]
 		}
-		r := paxRegion{ends: binary.BigEndian.AppendUint32(nil, 0), codes: []byte{2, 3, 2, 3, 1, 0, 0}}
+		r := paxRegion{packed: binary.BigEndian.AppendUint32(nil, 0), codes: []byte{2, 3, 2, 3, 1, 0, 0}}
 		for _, s := range []string{"", names[0], names[1]} {
 			r.body = append(r.body, tagInlineBare)
 			r.body = append(r.body, s...)
-			r.ends = binary.BigEndian.AppendUint32(r.ends, uint32(len(r.body)))
+			r.packed = binary.BigEndian.AppendUint32(r.packed, uint32(len(r.body)))
 		}
 		x := floatRegion(8, []float64{math.Copysign(0, -1), math.NaN(), 0, math.Float64frombits(0xfff8000000000001), 0, 0, 0})
 		x.bitmap[0] = 2

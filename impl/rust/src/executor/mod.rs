@@ -113,6 +113,7 @@ mod plan_params;
 mod plan_query;
 mod plan_request;
 pub(crate) use plan_request::*;
+mod group_before_join;
 mod planner;
 mod srf;
 pub(crate) use kernels::*;

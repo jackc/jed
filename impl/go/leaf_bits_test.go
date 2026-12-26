@@ -69,7 +69,7 @@ func TestBitRegionParse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.stored = len(region)
+	r.stored = uint16(len(region))
 	l := &paxLeaf{regions: []paxRegion{r}, n: n}
 	ty := colType{Scalar: scalarBool}
 	p := &packedLeaf{dirs: l, colTypes: []colType{ty}, n: n}

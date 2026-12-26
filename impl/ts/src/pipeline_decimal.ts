@@ -1,7 +1,7 @@
 // Fixed-scale, nullable scratch slots for one row of an inline chain.
 // Operation order is projection order. Aliases forward the same slot.
 import { MEMORY_DECIMAL_GROUP } from "./costs.ts";
-import { Decimal } from "./decimal.ts";
+import { Decimal, safeIntegerGroups } from "./decimal.ts";
 import { operatorCost } from "./eval.ts";
 import type { RExpr } from "./executor.ts";
 import { type IntegerInputs, type IntegerReader, NULL_INTEGER } from "./integer_pipeline.ts";
@@ -304,12 +304,6 @@ export function bindDecimal(
   return binding;
 }
 
-// A safe integer has at most four groups of four digits.
-function integerGroups(x: number) {
-  const v = Math.abs(x);
-  return v === 0 ? 0 : v < 10000 ? 1 : v < 100000000 ? 2 : v < 1000000000000 ? 3 : 4;
-}
-
 // One set of columns per distinct SUM/AVG input. Only the current
 // transition is needed by the other aggregates sharing this slot.
 export class DecimalTotals {
@@ -351,8 +345,8 @@ export class DecimalTotals {
     const sum = small[i]! + x;
     if (!Number.isSafeInteger(sum)) return this.add(i, BigInt(x));
     const old = this.sizes[i]!;
-    const size = integerGroups(sum);
-    this.work = Math.max(1, old, integerGroups(x)) - 1;
+    const size = safeIntegerGroups(sum);
+    this.work = Math.max(1, old, safeIntegerGroups(x)) - 1;
     this.change = (size - old) * MEMORY_DECIMAL_GROUP;
     this.counts[i] = count + 1;
     this.sizes[i] = size;

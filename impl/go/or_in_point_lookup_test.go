@@ -67,13 +67,14 @@ func TestOrInPointSetMultiLeaf(t *testing.T) {
 		t.Errorf("IN-list point-set cost %d should be small (≈ 3 probes), not ~%d", out.Cost, n)
 	}
 
-	// The OR spelling is the identical bound.
+	// The OR spelling uses the same bound but retains the residual.
+	// Two ORs plus 1, 2 and 3 comparisons on the three hits.
 	or, err := queryOutcome(db, "SELECT a FROM t WHERE id = 10 OR id = 500 OR id = 990", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if or.Cost != out.Cost {
-		t.Errorf("OR spelling cost %d should equal the IN spelling cost %d", or.Cost, out.Cost)
+	if or.Cost != out.Cost+12 {
+		t.Errorf("OR spelling cost %d, want %d including the residual", or.Cost, out.Cost+12)
 	}
 
 	// A mix of hits and misses: only the present keys yield rows; every probe still charges its path.

@@ -14,6 +14,40 @@ pub(super) mod selection;
 pub(crate) use owned::CteBuffer;
 const INTEGER_BATCH: usize = 256;
 
+// A single reader with a finite LIMIT can pull behind a MATERIALIZED
+// pushdown fence (cte.md §3). No other reader may need to rewind it.
+pub(super) fn single_reader_limit(primary: CtePrimary, name: &str, plan: &QueryPlan) -> bool {
+    let (CtePrimary::Body(CteBody::Query(q)), QueryPlan::Select(body)) = (primary, plan) else {
+        return false;
+    };
+    let QueryExpr::Select(s) = q else {
+        return false;
+    };
+    s.from
+        .as_ref()
+        .is_some_and(|t| is_plain_relation(t) && t.name == name && !t.lateral)
+        && s.limit.is_some()
+        && !s.distinct
+        && s.order_by.is_empty()
+        && s.joins.is_empty()
+        && s.group_by.is_empty()
+        && s.having.is_none()
+        && !body.is_agg
+        && simple(body)
+        && body.phys.rel_bounds.len() == 1
+        && scan_base(body)
+        && count_self_refs_query(q, name) == 1
+}
+
+fn scan_base(body: &SelectPlan) -> bool {
+    let base = &body.rels[0];
+    base.derived.is_none()
+        && base.srf.is_none()
+        && base.cte.is_none()
+        && (body.order.is_empty() || body.phys.pk_ordered)
+        && matches!(body.phys.rel_bounds[0], None | Some(ScanBound::Pk(_)))
+}
+
 fn simple(plan: &SelectPlan) -> bool {
     plan.rels.len() == 1
         && plan.joins.is_empty()
@@ -162,11 +196,7 @@ impl Pipeline {
             };
             let base = &body.rels[0];
             if base.derived.is_none() {
-                if base.srf.is_some()
-                    || base.cte.is_some()
-                    || (!body.order.is_empty() && !body.phys.pk_ordered)
-                    || !matches!(body.phys.rel_bounds[0], None | Some(ScanBound::Pk(_)))
-                {
+                if !scan_base(body) {
                     return Ok(None);
                 }
                 break;

@@ -14,7 +14,7 @@ func TestLeafOffset32(t *testing.T) {
 	for _, width := range []int{0, 1, 2} {
 		mask := uint32(1)<<(8*width) - 1
 		for _, base := range []uint32{0, 1<<31 - mask/2, math.MaxUint32 - mask} {
-			r := paxRegion{width: 4, isFOR: true, forBW: width, forBase: uint64(base), forOff: make([]byte, 1+256*width)[1:]}
+			r := paxRegion{width: 4, isFOR: true, forBW: uint8(width), forBase: uint64(base), packed: make([]byte, 1+256*width)[1:]}
 			if !r.canFold32() {
 				t.Fatal("valid region declined")
 			}
@@ -24,7 +24,7 @@ func TestLeafOffset32(t *testing.T) {
 				if i%7 == 0 {
 					off = mask
 				}
-				putBEUint(r.forOff[i*width:(i+1)*width], uint64(off))
+				putBEUint(r.packed[i*width:(i+1)*width], uint64(off))
 				binary.BigEndian.PutUint32(plain[4*i:], base+off)
 			}
 			for n := 1; n <= 256; n++ {
@@ -63,13 +63,13 @@ func TestLeafOffset32(t *testing.T) {
 // Runs must include each exception exactly once, even when it is the first
 // or last input of a batch or immediately follows another exception.
 func TestLeafOffset32Exceptions(t *testing.T) {
-	r := paxRegion{exc: &paxExceptions{}, width: 4, isFOR: true, forBase: 1<<31 + 7, forBW: 1, forOff: make([]byte, 520)}
+	r := paxRegion{exc: &paxExceptions{}, width: 4, isFOR: true, forBase: 1<<31 + 7, forBW: 1, packed: make([]byte, 520)}
 	for k, i := range []int{0, 1, 255, 256, 279, 511, 519} {
 		r.exc.rows = binary.BigEndian.AppendUint16(r.exc.rows, uint16(i))
 		r.exc.bodies = binary.BigEndian.AppendUint32(r.exc.bodies, uint32(k))
 	}
-	for i, k := 0, 0; i < len(r.forOff); {
-		end := min(len(r.forOff), i+256-(i&255))
+	for i, k := 0, 0; i < len(r.packed); {
+		end := min(len(r.packed), i+256-(i&255))
 		run := r.offsetRun32(i, end)
 		if run.n <= 0 || run.n > end-i {
 			t.Fatalf("invalid run at %d: %d", i, run.n)

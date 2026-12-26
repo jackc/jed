@@ -37,7 +37,7 @@ func (t *textGroups) bind(r *paxRegion, dw int) bool {
 	}
 	t.dw = dw
 	if r.codes != nil {
-		n := len(r.ends) / dw
+		n := len(r.packed) / dw
 		if cap(t.dict) < n {
 			t.dict = make([]textOrdinal, n)
 		}
@@ -83,9 +83,9 @@ func (p *groupFold) prepareText(l *paxLeaf, first, end int, groups []laneGroup, 
 func groupTextAt(r *paxRegion, i, dw int) []byte {
 	lo := uint32(0)
 	if i > 0 {
-		lo = paxDirEnd(r.ends, i-1, dw)
+		lo = paxDirEnd(r.packed, i-1, dw)
 	}
-	hi := paxDirEnd(r.ends, i, dw)
+	hi := paxDirEnd(r.packed, i, dw)
 	if lo == hi {
 		return nil
 	}

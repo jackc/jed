@@ -24,7 +24,28 @@ test("private leaves retain dense buffers and trim sparse buffers", () => {
     assert.equal(leaf.payload.buffer === block.buffer, n === 228);
     assert.equal(leaf.payloadLen, payload.length);
     assert.deepEqual(leaf.key(n - 1), Uint8Array.of(n - 1));
+    const window = new Uint8Array(512);
+    window.set(block, 256);
+    const detached = decodeLeafNode(window.subarray(256), 2, [], null, undefined, false, window)
+      .packed!;
+    window.fill(0);
+    assert.equal(detached.payload.buffer.byteLength, payload.length);
+    assert.deepEqual(detached.key(n - 1), Uint8Array.of(n - 1));
   }
+});
+
+test("read-ahead validates each key against the cached elided width", () => {
+  const cols: ColType[] = [{ kind: "scalar", scalar: "i16", keyAt: 1 }];
+  const payload = Uint8Array.of(LEAF_FLAG_PREFIX, 0, 1, 0x80, 0, 1, 7, 0, 11, 0, 11);
+  const window = makePage(256, 2, 1, 0, payload);
+  const leaf = decodeLeafNode(window, 2, cols, null, undefined, false, window).packed!;
+  window.fill(0);
+  assert.deepEqual(leaf.key(0), Uint8Array.of(0x80, 7));
+  const short = Uint8Array.of(LEAF_FLAG_PREFIX, 0, 1, 0x80, 0, 0, 0, 10, 0, 10);
+  assert.throws(
+    () => decodeLeafNode(makePage(256, 2, 1, 0, short), 3, cols, null),
+    /key too short/,
+  );
 });
 
 function checkSlots(rows: [bigint, bigint, bigint][], variable: boolean, prefix: number) {

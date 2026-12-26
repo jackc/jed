@@ -1168,6 +1168,13 @@ export function decGroups(n: number): number {
   return Math.max(1, Math.ceil(n / 4));
 }
 
+// A safe integer has at most four groups of four digits. A zero
+// coefficient needs no resident groups, even though work starts at one.
+export function safeIntegerGroups(x: number): number {
+  const v = Math.abs(x);
+  return v === 0 ? 0 : v < 10000 ? 1 : v < 100000000 ? 2 : v < 1000000000000 ? 3 : 4;
+}
+
 // Both operands' digit counts after aligning to the common scale max(s1, s2) (the digit count
 // once the lower-scale coefficient is multiplied up — exactly the add/sub/cmp work).
 function alignedDigits(a: Decimal, b: Decimal): [number, number] {

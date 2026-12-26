@@ -489,16 +489,9 @@ func (d *denseGroups) scatterExactIntegers(op *denseDecimal, words []uint64, nul
 		for active := bits.Reverse64(present); active != 0; active &= active - 1 {
 			i := j + bits.TrailingZeros64(active)
 			row := op.stats.at(d.ids[i])
-			s := &row.sum
-			x := int64(words[i] ^ 1<<63)
-			v := uint64(x)
-			if x < 0 {
-				v = uint64(-x)
-			}
-			old := integerSumGroups(s.mag)
-			units += max(old, integerSumGroups(u128{lo: v}), 1) - 1
-			s.mag, s.neg, _ = addSigned128(s.mag, s.neg, u128{lo: v}, x < 0)
-			growth += integerSumGroups(s.mag) - old
+			work, before := row.sum.addInteger(int64(words[i] ^ 1<<63))
+			units += work
+			growth += integerSumGroups(row.sum.mag) - before
 			row.count++
 			seen++
 		}
@@ -512,28 +505,6 @@ func (d *denseGroups) scatterExactIntegers(op *denseDecimal, words []uint64, nul
 		return err
 	}
 	return m.Guard()
-}
-
-// Decimal state packs four digits per group, including zero groups
-// for an exact zero. Most short coefficients need no digit count.
-func integerSumGroups(x u128) int64 {
-	if x.hi == 0 {
-		switch {
-		case x.lo == 0:
-			return 0
-		case x.lo < 10000:
-			return 1
-		case x.lo < 100000000:
-			return 2
-		case x.lo < 1000000000000:
-			return 3
-		case x.lo < 10000000000000000:
-			return 4
-		default:
-			return 5
-		}
-	}
-	return int64((x.digits() + 3) / 4)
 }
 
 // Keep decimal addition outside the fixed-size reduction. The word

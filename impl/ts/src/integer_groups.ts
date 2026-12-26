@@ -13,11 +13,19 @@ import type { GroupIndex } from "./typed_group_keys.ts";
 import { isInteger } from "./types.ts";
 
 type Fold = Extract<GroupFold, { kind: "integer" }>;
-type Input = { col: number; count?: Fold; sumInt?: Fold; min?: Fold; max?: Fold };
+type Input = {
+  col: number;
+  count?: Fold;
+  sumInt?: Fold;
+  min?: Fold;
+  max?: Fold;
+  saved?: Float64Array;
+};
 type Predicate = (node: PNode, i: number) => boolean | null;
 
 type Key = Extract<GroupKey, { kind: "integer" }>;
 type Pair = { col: number; slot: Float64Array; keys: Key; values: Float64Array };
+const MAX_EXACT_WINDOWS = 64;
 type Exact = {
   fold: Extract<GroupFold, { kind: "numeric" }>;
   input: IntegerSeries;
@@ -147,7 +155,9 @@ class IntegerGroups {
     this.decimalWork = 0;
     for (const { fold, input, values } of this.exact) {
       if (!fold.first) continue;
-      if (!load(packed, input.first, first, end, values)) return -1;
+      const saved = "col" in input.first && cached?.inputs.get(input.first.col);
+      if (saved) values.set(saved);
+      else if (!load(packed, input.first, first, end, values)) return -1;
       for (const step of input.steps) {
         if (!load(packed, step.right, first, end, this.scratch)) return -1;
         for (let j = 0; j < kept; j++) {
@@ -203,7 +213,7 @@ class IntegerGroups {
     }
     for (const input of this.inputs) {
       const c = input.col;
-      let saved = cached?.inputs.get(c);
+      let saved = cached?.inputs.get(c) ?? input.saved;
       const run = saved ? null : packed.narrowRegion(c);
       if (!saved && c !== key && dense && decodeWindow(packed, c, first, end, this.decoded))
         saved = this.decoded;
@@ -266,13 +276,17 @@ export function bindIntegerGroups(
     if (!integer(col) || keys?.kind !== "integer" || !slot) return null;
     result.pair = { col, keys, slot, values: new Float64Array(INTEGER_BATCH) };
   }
+  let windows = 0;
   for (let i = 0; i < folds.length; i++) {
     const f = folds[i]!;
     if (f.kind === "numeric") {
       const operand = plan.aggSpecs[i]!.operand;
-      if (!operand || result.exact.length >= 4) return null;
+      if (!operand) return null;
       const input = series(operand, types);
       if (!input) return null;
+      // Wide SELECTs keep the typed row loop. Only distinct operands
+      // need another window of scratch space.
+      if (f.first && ++windows > MAX_EXACT_WINDOWS) return null;
       const values = f.first
         ? new Float64Array(INTEGER_BATCH)
         : result.exact.find((t) => t.fold.totals === f.totals)?.values;
@@ -295,6 +309,11 @@ export function bindIntegerGroups(
     }
     if (input[f.op]) return null;
     input[f.op] = f;
+  }
+  for (const input of result.inputs) {
+    input.saved = result.exact.find(
+      ({ input: s }) => !s.steps.length && "col" in s.first && s.first.col === input.col,
+    )?.values;
   }
   result.filter = bindSelection(plan.filter, types, []);
   return result;

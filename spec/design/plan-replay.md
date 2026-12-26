@@ -33,6 +33,11 @@ inputs, outer joins, GiST nearest-neighbor and single MIN/MAX endpoint
 shortcuts. Nested scalar subqueries plan normally. The limits below apply
 symmetrically to capture and requests.
 
+An automatic [grouping before joins](planner.md#costed-grouping-before-primary-key-joins)
+plan introduces a derived source and therefore has no v1 capture. An explicit
+request on the original base tables bypasses that alternative and still
+enforces the requested access paths and join order.
+
 ## Format
 
 An array of NUL-free UTF-8 strings totaling at most 16,384 bytes. First element

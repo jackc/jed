@@ -275,9 +275,9 @@ func (p *typedExpressions) load(l *paxLeaf, first, rows int) {
 				binary.BigEndian.PutUint64(c.nulls[j/8:], leafBitmapWord(r.bitmap, first+j))
 			}
 		}
-		if r.bits != nil {
+		if r.isBits {
 			for j := 0; j < rows; j += 64 {
-				c.truth[j/64] = leafBitmapWord(r.bits, first+j)
+				c.truth[j/64] = leafBitmapWord(r.packed, first+j)
 			}
 			continue
 		}

@@ -1,5 +1,5 @@
 # The flat IN-list node (spec/design/cost.md §7f, grammar.md §20) in plans: an `IN (…)` list resolves
-# to one node over its per-element `x = vi`, and every planner observable is the left-deep OR chain's
+# to one node over its per-element `x = vi`, and follows the left-deep OR chain except at an exact integer PK scan
 # — the EXPLAIN rendering, constant folding (planner.md §3.7), estimates, the point-lookup interval set,
 # partial-index implication (indexes.md §9.1), and structural equality with a written OR chain (a GROUP
 # BY key). jed-specific plan text, so not oracle-checked.
@@ -157,15 +157,10 @@ query ITT nosort
 EXPLAIN SELECT id FROM t WHERE id IN (5, 3, 3, 1, 99)
 ----
 0
-Filter
-conjuncts=1
-4
-55
-1
 Scan t
 PK interval set: id; intervals=5; touched=1
 5
-6
+11
 
 query I nosort
 SELECT id FROM t WHERE id IN (5, 3, 3, 1, 99)

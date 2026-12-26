@@ -283,10 +283,6 @@ impl Selection {
         self.inputs.iter().any(|x| x.col == col && x.text.is_some())
     }
 
-    pub(in crate::executor) fn allow_fold_cost(&mut self, max_per_row: i64) {
-        self.max_unit += max_per_row;
-    }
-
     pub(in crate::executor) fn select(
         &mut self,
         node: &Node,

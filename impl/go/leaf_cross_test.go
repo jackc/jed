@@ -83,7 +83,7 @@ func TestLeafCrossOffsetBitmap(t *testing.T) {
 		for _, base := range []uint32{0, 1<<31 - limit/2, math.MaxUint32 - limit} {
 			bitmap, nulls := make([]byte, (size+7)/8), make([]byte, (size+7)/8)
 			plain := paxRegion{width: 4, body: make([]byte, size*4), bitmap: bitmap}
-			r := paxRegion{exc: &paxExceptions{}, width: 4, bitmap: bitmap, isFOR: true, forBW: w, forBase: uint64(base), forOff: make([]byte, 1+size*w)[1:]}
+			r := paxRegion{exc: &paxExceptions{}, width: 4, bitmap: bitmap, isFOR: true, forBW: uint8(w), forBase: uint64(base), packed: make([]byte, 1+size*w)[1:]}
 			for i := range size {
 				off := rng.Uint32() & limit
 				x := base + off
@@ -96,7 +96,7 @@ func TestLeafCrossOffsetBitmap(t *testing.T) {
 					if i%5 == 0 {
 						bitmap[i/8] |= 0x80 >> (i % 8)
 					}
-					putBEUint(r.forOff[i*w:(i+1)*w], uint64(off))
+					putBEUint(r.packed[i*w:(i+1)*w], uint64(off))
 				}
 				if i%7 == 0 {
 					nulls[i/8] |= 0x80 >> (i % 8)

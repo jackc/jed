@@ -39,9 +39,9 @@ func TestLeafMultiIntegerAvg(t *testing.T) {
 					r.exc.mask |= 1 << (i >> r.exc.shift)
 					r.exc.rows = binary.BigEndian.AppendUint16(r.exc.rows, uint16(i))
 					r.exc.bodies = append(r.exc.bodies, word...)
-					r.forOff = append(r.forOff, 0)
+					r.packed = append(r.packed, 0)
 				} else {
-					r.forOff = append(r.forOff, byte(x+90))
+					r.packed = append(r.packed, byte(x+90))
 				}
 				if i >= first && i != 81 {
 					if err := want.fold(IntValue(x), ref); err != nil {

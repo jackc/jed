@@ -311,7 +311,8 @@ test("scan read-ahead respects gaps, ownership and demand error order", async ()
     window.pages = [2, 3, 4, 5, 6, 8, 9, 10, 11].map((page) => ({ page }));
     const read = async (i: number) => run(pager.readBlockSteps(i, window));
     const first = await read(2);
-    assert.equal(first.buffer.byteLength, size);
+    assert.equal(first.buffer, window.data?.buffer);
+    assert.equal(first.length, size);
     assert.equal((await read(3))[0], 3);
     assert.equal((await read(6))[0], 6);
     assert.equal((await read(8))[0], 8);

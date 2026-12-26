@@ -31,17 +31,17 @@ func (r *paxRegion) unpack64(first, end int, dst *[256]uint64) {
 		}
 	case 1:
 		for ; i+8*n <= len(out); i += n {
-			x := simd.LoadUint8s(r.forOff[first+i:]).ExtendToUint16().ExtendToUint32().ExtendToUint64()
+			x := simd.LoadUint8s(r.packed[first+i:]).ExtendToUint16().ExtendToUint32().ExtendToUint64()
 			x.Add(base).Store(out[i:])
 		}
 	case 2:
 		for ; i+4*n <= len(out); i += n {
-			x := simd.LoadUint8s(r.forOff[2*(first+i):]).ReshapeToUint16s().RotateAllLeft(8).ExtendToUint32().ExtendToUint64()
+			x := simd.LoadUint8s(r.packed[2*(first+i):]).ReshapeToUint16s().RotateAllLeft(8).ExtendToUint32().ExtendToUint64()
 			x.Add(base).Store(out[i:])
 		}
 	case 4:
 		for ; i+2*n <= len(out); i += n {
-			loadLeaf32(r.forOff[4*(first+i):]).ExtendToUint64().Add(base).Store(out[i:])
+			loadLeaf32(r.packed[4*(first+i):]).ExtendToUint64().Add(base).Store(out[i:])
 		}
 	}
 	for ; i < len(out); i++ {
@@ -145,10 +145,34 @@ func wideExtrema(values []uint64, present *[32]byte, count int) (uint64, uint64)
 	return lo, hi
 }
 
-// SUM and AVG over 64-bit integers are decimal folds. The work charge depends on each running
-// prefix. Feed the existing accumulator directly, in physical row order.
-func (a *acc) addWide(x uint64, unitCost int64, m *costMeter) error {
-	return a.addSlot(signedWords(int64(x^1<<63)), 0, unitCost, m)
+// Consume at most one 256-row window. Dense inputs need neither a
+// bitmap walk nor a separate meter call for each prefix.
+func (a *acc) addWide(values []uint64, present *[32]byte, count int, unitCost int64, m *costMeter) error {
+	var units int64
+	if count == len(values) {
+		for _, word := range values {
+			work, _ := a.sumDec.addInteger(int64(word ^ 1<<63))
+			units += work
+		}
+	} else {
+		for j := 0; j < len(values); j += 64 {
+			word := binary.BigEndian.Uint64(present[j/8:])
+			for active := bits.Reverse64(word); active != 0; active &= active - 1 {
+				work, _ := a.sumDec.addInteger(int64(values[j+bits.TrailingZeros64(active)] ^ 1<<63))
+				units += work
+			}
+		}
+	}
+	if a.plan == planAvg {
+		a.count += int64(count)
+	} else {
+		a.seen = true
+	}
+	m.Charge(units * unitCost)
+	if err := m.pollBatch(count); err != nil {
+		return err
+	}
+	return m.Guard()
 }
 
 func (c *multiColumn) fold64(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {
@@ -172,13 +196,8 @@ func (c *multiColumn) reduce64(values []uint64, present *[32]byte, count int, m 
 			if a.plan != planSumDecimal && a.plan != planAvg {
 				continue
 			}
-			for j := 0; j < len(values); j += 64 {
-				word := binary.BigEndian.Uint64(present[j/8:])
-				for active := bits.Reverse64(word); active != 0; active &= active - 1 {
-					if err := a.addWide(values[j+bits.TrailingZeros64(active)], unitCost, m); err != nil {
-						return err
-					}
-				}
+			if err := a.addWide(values, present, count, unitCost, m); err != nil {
+				return err
 			}
 		}
 	}

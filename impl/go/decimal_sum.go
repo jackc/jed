@@ -155,3 +155,48 @@ func (s *decimalSum) addSmall(v u128, negative bool, inputScale uint32) bool {
 	}
 	return ok
 }
+
+// An integer SUM or AVG has scale zero. Even MaxInt64 operands of
+// magnitude 2^63 fit in 127 bits. Keep the ordered prefix in place,
+// returning its decimal work and its previous resident group count.
+func (s *decimalSum) addInteger(x int64) (work, before int64) {
+	v := uint64(x)
+	if x < 0 {
+		v = 0 - v // includes MinInt64
+	}
+	before = integerSumGroups(s.mag)
+	work = max(before, integerWordGroups(v), 1) - 1
+	if s.neg == (x < 0) {
+		lo, carry := bits.Add64(s.mag.lo, v, 0)
+		s.mag.lo = lo
+		s.mag.hi += carry
+	} else {
+		s.mag, s.neg, _ = addSigned128(s.mag, s.neg, u128{lo: v}, x < 0)
+	}
+	return work, before
+}
+
+// A coefficient packs four digits per group. Zero has no payload.
+func integerSumGroups(x u128) int64 {
+	if x.hi == 0 {
+		return integerWordGroups(x.lo)
+	}
+	return int64((x.digits() + 3) / 4)
+}
+
+func integerWordGroups(x uint64) int64 {
+	switch {
+	case x == 0:
+		return 0
+	case x < 10000:
+		return 1
+	case x < 100000000:
+		return 2
+	case x < 1000000000000:
+		return 3
+	case x < 10000000000000000:
+		return 4
+	default:
+		return 5
+	}
+}

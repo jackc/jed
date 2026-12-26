@@ -31,6 +31,9 @@ mise run bench:markdown # the same report as Markdown (terminal / VS Code previe
 mise run bench:diff  # machine-readable JSONL diff of two runs (newest vs previous)
 ```
 
+See the [serial scan and join controls](../spec/design/benchmarks.md#serial-scan-and-join-controls)
+for focused runs and their application counterparts.
+
 - `corpus/` — the shared benchmark + dataset definitions (TOML).
 - `go/`, `rust/`, `ts/` — per-language harnesses; **separate modules** with their own
   dependency manifests (PG/SQLite drivers live here, never in `impl/*`). One binary per

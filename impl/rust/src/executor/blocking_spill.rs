@@ -76,6 +76,49 @@ impl Engine {
             || !plan.phys.join_steps.is_empty()
     }
 
+    /// Stream secondary join inputs directly into their spillable owner.
+    /// Other producers keep the ordinary materialize-and-transfer contract.
+    fn spool_relation(
+        &self,
+        plan: &SelectPlan,
+        ri: usize,
+        left: &[Value],
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<RowSpool> {
+        let lateral = plan.rels[ri].lateral;
+        let bound = plan.phys.rel_inl_bounds[ri]
+            .as_ref()
+            .or(plan.phys.rel_bounds[ri].as_ref());
+        if let Some(ScanBound::Index(ib)) = bound
+            && ib.endpoint.is_none()
+            && plan.rels.len() > 1
+            && !lateral
+            && !plan.where_contradiction()
+        {
+            let mut spool = self.blocking_spool();
+            let examined =
+                self.gather_index_rows(plan, ri, ib, left, env, meter, None, &mut |row, _| {
+                    spool.push(row)
+                })?;
+            if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+                profile.observe_scan(ri, examined, spool.len());
+            }
+            return Ok(spool);
+        }
+        let mut extended;
+        let outer = if lateral {
+            extended = env.outer.to_vec();
+            extended.push(left);
+            &extended[..]
+        } else {
+            env.outer
+        };
+        let rows =
+            self.materialize_rel(plan, ri, env.params, outer, left, env.rng, env.ctes, meter)?;
+        self.spool_materialized(rows, &plan.rel_masks[ri], meter)
+    }
+
     fn scan_blocking_relation(
         &self,
         plan: &SelectPlan,
@@ -83,30 +126,15 @@ impl Engine {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<RowSpool> {
-        let mut out = self.blocking_spool();
         let rel = &plan.rels[ri];
         if rel.srf.is_some()
             || rel.cte.is_some()
             || rel.derived.is_some()
             || !matches!(plan.phys.rel_bounds[ri], None | Some(ScanBound::Pk(_)))
         {
-            // Those producers retain their existing upstream materialization contract. Transfer
-            // their owned rows into bounded downstream state instead of disabling spill entirely.
-            let rows = self.materialize_rel(
-                plan,
-                ri,
-                env.params,
-                env.outer,
-                &[],
-                env.rng,
-                env.ctes,
-                meter,
-            )?;
-            // Spool residency is operator state bounded by work_mem (memory.md §6.6): the rows leave
-            // the query-memory row account as they enter the spool.
-            drop(out);
-            return self.spool_materialized(rows, &plan.rel_masks[ri], meter);
+            return self.spool_relation(plan, ri, &[], env, meter);
         }
+        let mut out = self.blocking_spool();
         let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
         let bound = match &plan.phys.rel_bounds[ri] {
             Some(ScanBound::Pk(bp)) => match build_key_bound(bp, env.params, env.outer, &[]) {
@@ -614,12 +642,9 @@ impl Engine {
                 probes += 1;
                 let mut candidates = if plan.phys.rel_inl_bounds[inner].is_some() {
                     let before = meter.accrued;
-                    let generated = self.materialize_rel(
-                        plan, inner, env.params, env.outer, &left, env.rng, env.ctes, meter,
-                    )?;
+                    let generated = self.spool_relation(plan, inner, &left, env, meter)?;
                     rel_work[inner] += meter.accrued - before;
-                    self.spool_materialized(generated, &plan.rel_masks[inner], meter)?
-                        .into_reader()?
+                    generated.into_reader()?
                 } else if let Some(table) = &table {
                     table.probe(&left, meter)?.into_reader()?
                 } else {
@@ -798,11 +823,8 @@ impl Engine {
             }
             let inner = order[depth + 1];
             let before = meter.accrued;
-            let rows = self.materialize_rel(
-                plan, inner, env.params, env.outer, &row, env.rng, env.ctes, meter,
-            )?;
+            let matches = self.spool_relation(plan, inner, &row, env, meter)?;
             rel_work[inner] += meter.accrued - before;
-            let matches = self.spool_materialized(rows, &plan.rel_masks[inner], meter)?;
             stack.push(matches.into_reader()?);
         }
         // The caller records the last join. Reconstruct the logical
@@ -907,17 +929,10 @@ impl Engine {
             while let Some(left) = scan.next()? {
                 let mut candidates =
                     if plan.rels[inner].lateral || plan.phys.rel_inl_bounds[inner].is_some() {
-                        let mut outer = env.outer.to_vec();
-                        if plan.rels[inner].lateral {
-                            outer.push(&left);
-                        }
                         let before = meter.accrued;
-                        let generated = self.materialize_rel(
-                            plan, inner, env.params, &outer, &left, env.rng, env.ctes, meter,
-                        )?;
+                        let generated = self.spool_relation(plan, inner, &left, env, meter)?;
                         rel_work[inner] += meter.accrued - before;
-                        self.spool_materialized(generated, &plan.rel_masks[inner], meter)?
-                            .into_reader()?
+                        generated.into_reader()?
                     } else if let Some(table) = &table {
                         table.probe(&left, meter)?.into_reader()?
                     } else {

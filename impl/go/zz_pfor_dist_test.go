@@ -250,13 +250,13 @@ func columnRegionStatsFill(t *testing.T, path, table string, cols []string) (map
 			case r.exc != nil:
 				st.kinds[6]++
 				st.excs += len(r.exc.rows) / 2
-				st.bytes += r.stored
+				st.bytes += int(r.stored)
 			case r.isFOR:
 				st.kinds[1]++
-				st.bytes += r.stored
+				st.bytes += int(r.stored)
 			case r.stored > 0:
 				st.kinds[8]++ // blocks / runs
-				st.bytes += r.stored
+				st.bytes += int(r.stored)
 			default:
 				st.kinds[0]++
 				st.bytes += plain

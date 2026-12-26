@@ -626,9 +626,12 @@ found one new digit slice per non-NULL input in packed and owned scans.
 Keep the running coefficient inline in the shared decimal SUM and AVG
 accumulator. This covers bigint SUM, decimal SUM and the numerator of
 exact AVG. Inputs still arrive in scan order. Compute the aligned
-`decimal_work` charge before each addition and preserve its cost and
-cancellation checkpoint. Memory counts the actual base-10⁴ digit groups
-of each prefix, including zero groups for zero.
+`decimal_work` from the operands before each addition. Memory counts
+the actual base-10⁴ digit groups of each prefix, including zero groups
+for zero. In a bounded integer window, the sum of at most 2⁶³−1 inputs
+of magnitude at most 2⁶³ fits in 127 bits. A whole-table or grouped
+scan may accumulate the work locally and debit the window once at its
+[cost and cancellation checkpoint](cost.md#61-the-columnar-lanes-under-a-ceiling).
 
 Use the ordinary [uncapped arithmetic](decimal.md) for coefficients or
 scale shifts that do not fit. Convert to an ordinary Decimal at the
@@ -5042,8 +5045,9 @@ or possible ceiling crossing, leave the range untouched and resume the
 existing ordered pull at its first row. Do not replay committed batches.
 TypeScript can use exact safe integers for slots and bounded partial sums
 while keeping the running total in bigint. Check every prefix against the
-SQL accumulator range even if the final sum fits. Keep decimal SUM,
-including SUM of bigint, on its existing exact path.
+SQL accumulator range even if the final sum fits. The separate
+[exact integer totals](aggregates.md#multiple-exact-integer-totals)
+for bigint SUM and integer AVG may also consume these windows.
 
 ## Owned integer CTEs in Rust and TypeScript
 
@@ -5509,6 +5513,16 @@ pair if the stored ordinal identifies that exact tuple. Otherwise probe
 the normal tuple index, including admission and first-occurrence order.
 Neither a cache miss nor a change of packed width creates a second
 representative. Keep the same group columns through finalization.
+
+For several exact operands, retain a decoded column per distinct input
+and reuse any values already decoded by the predicate. Bind each logical
+SUM or AVG to its own input's total. Repeated calls may share the same
+transition, including its non-NULL count. Charge the work for each use
+and apply the corresponding payload changes in aggregate order. Whole
+scans without a predicate use the entire bounded window.
+Bound the number of simultaneous windows as well as their row count.
+A wide SELECT can keep the existing typed row loop without allocating
+a batch for every expression in the query.
 
 For an integer expression feeding an exact SUM or AVG, fold signed
 addition, subtraction and multiplication in the resolved order. Check

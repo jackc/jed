@@ -15,8 +15,8 @@ func TestLeafGroupMasks(t *testing.T) {
 		if width == 4 {
 			r.body = make([]byte, 4*size)
 		} else {
-			r.isFOR, r.forBW, r.forBase = true, width, 1<<31-3
-			r.forOff = make([]byte, width*size)
+			r.isFOR, r.forBW, r.forBase = true, uint8(width), 1<<31-3
+			r.packed = make([]byte, width*size)
 			r.exc.rows = []byte{0, 64, 1, 0}
 			r.exc.bodies = []byte{0, 0, 0, 0, 255, 255, 255, 255}
 			r.exc.shift, r.exc.mask = 3, math.MaxUint64
@@ -29,16 +29,16 @@ func TestLeafGroupMasks(t *testing.T) {
 			case 0:
 				k = -3
 			case 1:
-				r.forOff[i] = byte(k + 3)
+				r.packed[i] = byte(k + 3)
 			case 2:
 				k = (k+3)*3000 - 3
-				binary.BigEndian.PutUint16(r.forOff[2*i:], uint16(k+3))
+				binary.BigEndian.PutUint16(r.packed[2*i:], uint16(k+3))
 			case 4:
 				k *= 600000000
 				binary.BigEndian.PutUint32(r.body[4*i:], uint32(k)^1<<31)
 			}
 			if width != 4 && (i == 64 || i == 256) {
-				clear(r.forOff[i*width : (i+1)*width])
+				clear(r.packed[i*width : (i+1)*width])
 				k = math.MinInt32
 				if i == 256 {
 					k = math.MaxInt32
@@ -93,9 +93,9 @@ func TestLeafGroupMasks(t *testing.T) {
 // The first key beyond the mask limit promotes the entire batch. An
 // unsafe sum must decline before even the WHERE charge advances.
 func TestLeafGroupPreflight(t *testing.T) {
-	r := paxRegion{width: 4, isFOR: true, forBW: 1, forBase: 1 << 31, forOff: make([]byte, maxLeafGroups+1), bitmap: make([]byte, 3)}
-	for i := range r.forOff {
-		r.forOff[i] = byte(i)
+	r := paxRegion{width: 4, isFOR: true, forBW: 1, forBase: 1 << 31, packed: make([]byte, maxLeafGroups+1), bitmap: make([]byte, 3)}
+	for i := range r.packed {
+		r.packed[i] = byte(i)
 	}
 	l := &paxLeaf{regions: []paxRegion{r}}
 	f := rangeFold32{span: math.MaxUint32, filtered: true, charge: costs.OperatorEval, sum: true}
@@ -185,9 +185,9 @@ func checkIndexedGroupBudgets(t *testing.T, key string) {
 // across zero. NULL gets a separate ordinal even when all slots are full.
 func TestLeafGroupDenseOrdinals(t *testing.T) {
 	m := newMeter()
-	r := paxRegion{width: 4, isFOR: true, forBW: 1, forOff: make([]byte, 256), bitmap: make([]byte, 32)}
-	for i := range r.forOff {
-		r.forOff[i] = byte(i)
+	r := paxRegion{width: 4, isFOR: true, forBW: 1, packed: make([]byte, 256), bitmap: make([]byte, 32)}
+	for i := range r.packed {
+		r.packed[i] = byte(i)
 	}
 	l := &paxLeaf{regions: []paxRegion{r}}
 	p := groupFold{types: []colType{{Scalar: scalarInt32}}, specs: []aggSpec{{plan: planCountStar}}}

@@ -16,9 +16,9 @@ try {
   const row = await db.get('SELECT priority FROM issues WHERE id = $1', 101);
   console.log(`priority = ${row?.priority}`);
 
-  // A finite outer window can stop a single-use inline scan early.
+  // LIMIT can stop a single-reader scan while the filter stays outside.
   const sample = await db.get(
-    `WITH backlog AS (SELECT title, status FROM issues)
+    `WITH backlog AS MATERIALIZED (SELECT title, status FROM issues)
     SELECT title FROM backlog WHERE status = 1 LIMIT 1`
   );
   console.log('an open issue:', sample?.title);

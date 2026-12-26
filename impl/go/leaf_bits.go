@@ -73,17 +73,17 @@ func parseBits(payload []byte, p, end, n int) (paxRegion, error) {
 	if r := n & 7; r != 0 && bits[nb-1]&(0xFF>>r) != 0 {
 		return paxRegion{}, newError(DataCorrupted, "PAX leaf bit region sets a padding bit")
 	}
-	return paxRegion{width: 1, bitmap: bitmap, bits: bits}, nil
+	return paxRegion{width: 1, bitmap: bitmap, isBits: true, packed: bits}, nil
 }
 
 func (r *paxRegion) boolRegion() bool {
-	return r.width == 1 && (r.bits != nil || len(r.body) == 1 && r.body[0] <= 1)
+	return r.width == 1 && (r.isBits || len(r.body) == 1 && r.body[0] <= 1)
 }
 
 // Normalized words for the existing group indexes. NULLs are tracked
 // separately, so FALSE and NULL never share a group.
 func (r *paxRegion) boolWords(first int, dst []uint64) {
-	if r.bits == nil {
+	if !r.isBits {
 		for i := range dst {
 			dst[i] = uint64(r.body[first+i])
 		}
@@ -96,7 +96,7 @@ func (r *paxRegion) boolWords(first int, dst []uint64) {
 
 // bit is present value i of a bit region: 1 for true, 0 for false.
 func (r *paxRegion) bit(i int) byte {
-	return r.bits[i>>3] >> (7 - i&7) & 1
+	return r.packed[i>>3] >> (7 - i&7) & 1
 }
 
 // bitValue is value i of a bit region of column ty, present: a boolean, or a bool-class host value

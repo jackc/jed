@@ -69,7 +69,7 @@ func (x *leafExpressions) bind(l *paxLeaf) bool {
 		r := &l.regions[x.cols[0]]
 		x.dict = x.dict[:0]
 		if r.codes != nil {
-			n := len(r.ends) / l.dw
+			n := len(r.packed) / l.dw
 			if cap(x.dict) < n {
 				x.dict = make([]expressionResult, n)
 			} else {

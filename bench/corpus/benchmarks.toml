@@ -1495,7 +1495,7 @@ setup_sql = [
 
 [[bench]]
 name = "window_pushdown_pk_residual"
-description = "Residual reference for window_pushdown_pk: `d.g + 0 = 500` numbers all 100k rows first"
+description = "Window partition pushdown through the integer identity `d.g + 0 = 500`"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT d.g, d.id, d.rn FROM (SELECT g, id, row_number() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM wp_ref_orders) d WHERE d.g + 0 = 500 ORDER BY d.id"
@@ -9016,6 +9016,46 @@ setup_sql = [
   "INSERT INTO tiny_join_outer SELECT g, g % 20 + 1 FROM generate_series(1, 5000) AS g",
   "CREATE TABLE tiny_join_inner (id bigint PRIMARY KEY, v bigint)",
   "INSERT INTO tiny_join_inner SELECT g, g * 3 FROM generate_series(1, 20) AS g"
+]
+
+# Whole-plan choice between grouping facts and grouping joined rows.
+[[bench]]
+name = "join_fact_counts"
+description = "Filtered fact counts by dimension PK and label with a top ten"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT d.id,d.label,COUNT(*) AS n FROM dim_counts d JOIN fact_counts f ON d.id=f.k WHERE f.flag=1 GROUP BY d.id,d.label ORDER BY n DESC,d.id LIMIT 10"
+warmup = 3
+iterations = 500
+seed = 4912
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS fact_counts",
+  "DROP TABLE IF EXISTS dim_counts",
+  "CREATE TABLE dim_counts (id bigint PRIMARY KEY, label bigint)",
+  "INSERT INTO dim_counts SELECT g,g%8 FROM generate_series(1,256) g",
+  "CREATE TABLE fact_counts (id bigint PRIMARY KEY, k bigint, flag bigint)",
+  "INSERT INTO fact_counts SELECT g,g%256+1,g%3 FROM generate_series(1,50000) g",
+  "ANALYZE dim_counts",
+  "ANALYZE fact_counts"
+]
+
+[[bench]]
+name = "scan_multiple_exact_sums"
+description = "Unfiltered independent bigint inputs sharing one scan"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),CAST(sum(a) AS bigint),CAST(sum(b) AS bigint),CAST(sum(c) AS bigint) FROM scan_sums"
+warmup = 3
+iterations = 250
+seed = 4913
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS scan_sums",
+  "CREATE TABLE scan_sums (id bigint PRIMARY KEY, a bigint, b bigint, c bigint)",
+  "INSERT INTO scan_sums SELECT g,g%512,g*7,2000-g FROM generate_series(1,100000) g"
 ]
 
 [[bench]]

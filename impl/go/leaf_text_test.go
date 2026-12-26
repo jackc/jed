@@ -32,7 +32,7 @@ func TestLeafTextValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 		load := func() *paxLeaf {
-			node, err := decodeLeafNode(makePage(ps, pageLeaf, uint32(len(rows)), 0, payload), plainRef(2), types, nil, false)
+			node, err := decodeLeafNode(makePage(ps, pageLeaf, uint32(len(rows)), 0, payload), plainRef(2), types, nil, sharedLeafBlock)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -77,7 +77,7 @@ func TestLeafTextValidation(t *testing.T) {
 	}
 
 	// Joining these payloads would yield valid UTF-8. Neither value is valid.
-	r := paxRegion{textState: textUnchecked, ends: []byte{0, 2, 0, 4}, body: []byte{tagInlineBare, 0xc3, tagInlineBare, 0xa9}}
+	r := paxRegion{textState: textUnchecked, packed: []byte{0, 2, 0, 4}, body: []byte{tagInlineBare, 0xc3, tagInlineBare, 0xa9}}
 	raw := leafBytes{atom: &spanAtom{kind: atomBytesEq}}
 	if !raw.bind(&r, 2) || r.textState != textUnchecked || inlineTextRegion(&r, 2) || r.textState != textNeedsRecords {
 		t.Fatal("text validity must be checked per value, independently of raw bytes")
@@ -99,7 +99,7 @@ func TestLeafTextBinding(t *testing.T) {
 	r := &l.regions[0]
 	// Same codes, different dictionaries on successive pages.
 	r.codes = []byte{0, 1, 0, 1}
-	r.ends = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 5), 5)
+	r.packed = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 5), 5)
 	for i, s := range []string{"hi", "ho"} {
 		r.body = append([]byte{0, 0, 2}, s...)
 		if !fold.bindFilter(l) {
@@ -122,7 +122,7 @@ func TestLeafTextBinding(t *testing.T) {
 		{3},
 	} {
 		r.body = span
-		r.ends = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, uint32(len(span))), uint32(len(span)))
+		r.packed = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, uint32(len(span))), uint32(len(span)))
 		if fold.bindFilter(l) {
 			t.Fatalf("accepted unsupported span %x", span)
 		}
@@ -208,11 +208,11 @@ func TestLeafTextExtremaBinding(t *testing.T) {
 	if !ok || f.extrema == nil || len(f.extrema.source.inputs) != 1 {
 		t.Fatal("missing shared text input")
 	}
-	r := paxRegion{ends: binary.BigEndian.AppendUint32(nil, 0), codes: []byte{1, 2, 0, 3, 2, 4}}
+	r := paxRegion{packed: binary.BigEndian.AppendUint32(nil, 0), codes: []byte{1, 2, 0, 3, 2, 4}}
 	for _, s := range []string{"café", "東京", "apple", ""} {
 		r.body = append(r.body, tagInlineBare)
 		r.body = append(r.body, s...)
-		r.ends = binary.BigEndian.AppendUint32(r.ends, uint32(len(r.body)))
+		r.packed = binary.BigEndian.AppendUint32(r.packed, uint32(len(r.body)))
 	}
 	l := paxLeaf{dw: 4, n: len(r.codes), regions: []paxRegion{r}}
 	accs := newAccsForSpecs(plan.aggSpecs, zoneRef{})

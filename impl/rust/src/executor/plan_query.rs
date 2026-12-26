@@ -279,7 +279,13 @@ impl Engine {
                         } else {
                             self.plan_query(q, parent, &visible, ptypes)?
                         };
-                        let at_reference = candidate && !query_plan_references_outer(&plan, 0);
+                        let pull = !ptypes.metadata_only
+                            && !recursive
+                            && ctes.len() == 1
+                            && cte.materialized == Some(true)
+                            && pipeline::single_reader_limit(primary, &lname, &plan);
+                        let at_reference =
+                            (candidate || pull) && !query_plan_references_outer(&plan, 0);
                         if candidate && !at_reference {
                             plan = self.plan_again(&visible, || {
                                 self.plan_query(q, parent, &visible, ptypes)

@@ -1509,7 +1509,19 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	// The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
 	// foldUncorrelatedInPlan is NOT a planner rewrite — it executes subqueries and needs bound
 	// params, so it stays post-bind in runQueryExpr.
-	rewriteWhere(plan, s.rels)
+	if plan.filter != nil && len(plan.rels) == 1 {
+		if body := plan.rels[0].derived; body != nil && body.sel != nil && body.sel.hasWindow {
+			simplifyJoinEqualities(s, plan.filter)
+		}
+	}
+	fenced := false
+	if len(plan.rels) == 1 && plan.rels[0].derived != nil && plan.rels[0].cte != nil {
+		hint := ctes[*plan.rels[0].cte].hint
+		fenced = hint != nil && *hint
+	}
+	if !fenced {
+		rewriteWhere(plan, s.rels)
+	}
 	// A shape is read for its outputs and pushability only, then discarded (planner.md §3.2).
 	if shaping {
 		return plan, nil
@@ -1540,6 +1552,13 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		replay = &planReplay{request: sel.request}
 	}
 	db.optimizeSelect(plan, s.rels, replay)
+	if exactPKMembership(plan) {
+		plan.filter = nil
+	}
+	if plan.isAgg && parent == nil && len(ctes) == 0 && len(ptypes.types) == 0 &&
+		len(pushed) == 0 && replay == nil && db.viewTrace == nil {
+		plan = db.groupBeforeJoin(sel, plan, s.rels, tableRefs)
+	}
 	if replay != nil {
 		if err := replay.verify(plan); err != nil {
 			return nil, err
@@ -1945,6 +1964,24 @@ func joinGroupOutputs(s *scope, projections *[]*rExpr, names *[]string, types *[
 // isParenJoin reports whether FROM item tref is a parenthesized join (spec/design/grammar.md §15).
 func isParenJoin(tref *tableRef) bool {
 	return tref.Subquery != nil && tref.Subquery.Select != nil && tref.Subquery.Select.ParenJoin
+}
+
+// The selected interval set proves every comparison is a point on the
+// same key. Keep nonliteral sources and every other residual intact.
+func exactPKMembership(p *selectPlan) bool {
+	if len(p.rels) != 1 || p.filter == nil || p.filter.kind != reInList || len(p.phys.relBounds) != 1 {
+		return false
+	}
+	b := p.phys.relBounds[0]
+	if b == nil || b.pkSet == nil || !b.pkSet.pkType.IsInteger() || len(b.pkSet.specs) != len(p.filter.sargs) {
+		return false
+	}
+	for _, e := range p.filter.sargs {
+		if e.kind != reCompare || e.op != opEq || e.kreg != nil || e.lhs.kind != reColumn || e.rhs.kind != reConstInt {
+			return false
+		}
+	}
+	return true
 }
 
 // Expose plain equality keys to the existing join planner (planner.md §3.8).

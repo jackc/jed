@@ -963,11 +963,11 @@ func ccCollect(t *testing.T, db *Database) (cols []*ccColumn, pages [][]byte) {
 					}
 					col.w = r.width
 				default:
-					lc.cur = 1 + len(r.ends) + len(r.body)
+					lc.cur = 1 + len(r.packed) + len(r.body)
 					lc.body = bytes.Clone(r.body)
 					lc.ends = make([]uint16, n)
 					for i := range lc.ends {
-						lc.ends[i] = uint16(paxDirEnd(r.ends, i, leaf.dw))
+						lc.ends[i] = uint16(paxDirEnd(r.packed, i, leaf.dw))
 					}
 					if col.kind == ccKindDecimal {
 						lc.vals = make([]uint64, n)

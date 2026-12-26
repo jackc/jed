@@ -22,12 +22,26 @@ INSERT INTO rides SELECT g,CASE WHEN g%6=5 THEN NULL ELSE g%6 END,(g+1)%5,g%2 FR
 statement ok
 ANALYZE rides
 
+# Ordering by the alias allows grouping on the fact key before joining.
+# max_cost: 10303
+# max_query_memory_bytes: 16777216
+# cost: 10302
+query ITI nosort
+SELECT a.id,a.label,count(*) AS n FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.id,a.label ORDER BY n DESC,a.id LIMIT 2
+----
+0
+east
+850
+1
+east
+850
+
 # The PK expands the key. ORDER BY also requests the count.
 # max_cost: 30057
 # max_query_memory_bytes: 16777216
 # cost: 30056
 query ITI nosort
-SELECT a.id,a.label,count(*) AS n FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.id,a.label ORDER BY n DESC,a.id LIMIT 2
+SELECT a.id,a.label,count(*) AS n FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.id,a.label ORDER BY count(*) DESC,a.id LIMIT 2
 ----
 0
 east
@@ -129,7 +143,7 @@ NULL
 # The grouped PK determines the label and extra column. Its NDV is 34.
 # Check physical order and inclusive costs for one and two hash joins.
 query ITTIII nosort
-EXPLAIN ANALYZE SELECT a.id,a.label,count(*) AS n FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.id,a.label ORDER BY n DESC,a.id LIMIT 2
+EXPLAIN ANALYZE SELECT a.id,a.label,count(*) AS n FROM rides r JOIN areas a ON a.id=r.src GROUP BY a.id,a.label ORDER BY count(*) DESC,a.id LIMIT 2
 ----
 0
 Analyze

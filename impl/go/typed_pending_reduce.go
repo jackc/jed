@@ -196,6 +196,15 @@ func (op *pendingReduction) stepGroup(input *batchColumn, row, slot, id, n int, 
 			}
 			op.pending[slot] = 1
 		}
+		if input.class != layoutDecimal {
+			work, before := dst.sum.addInteger(input.integer(row))
+			*left -= decimalWorkCost(op.extra) * work
+			if *left <= 0 {
+				return 0, false
+			}
+			dst.count++
+			return memoryDecimalGroup * (integerSumGroups(dst.sum.mag) - before), true
+		}
 		before := dst.sum.groupBytes()
 		// Use the same pre-addition guard as the ordinary fold without
 		// advancing the statement or lifetime meter on a rejected probe.

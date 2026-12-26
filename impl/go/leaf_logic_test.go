@@ -14,7 +14,7 @@ func TestLeafLogic(t *testing.T) {
 	types := []colType{{Scalar: scalarInt32}, {Scalar: scalarInt32}, {Scalar: scalarText}, {Scalar: scalarText}}
 	regions := []paxRegion{
 		{width: 4, bitmap: make([]byte, 33), body: make([]byte, 4*size)},
-		{width: 4, bitmap: make([]byte, 33), isFOR: true, forBW: 1, forBase: 1<<31 - 5, forOff: make([]byte, size)},
+		{width: 4, bitmap: make([]byte, 33), isFOR: true, forBW: 1, forBase: 1<<31 - 5, packed: make([]byte, size)},
 	}
 	// Both a dictionary and plain spans, including an empty payload,
 	// a NULL (no span), embedded zeros and multibyte code points.
@@ -25,7 +25,7 @@ func TestLeafLogic(t *testing.T) {
 			r.body = append(r.body, tagInlineBare)
 			r.body = append(r.body, v.str()...)
 		}
-		r.ends = binary.BigEndian.AppendUint16(r.ends, uint16(len(r.body)))
+		r.packed = binary.BigEndian.AppendUint16(r.packed, uint16(len(r.body)))
 	}
 	for _, v := range values {
 		appendValue(&dict, v)
@@ -38,7 +38,7 @@ func TestLeafLogic(t *testing.T) {
 			if c == 0 {
 				binary.BigEndian.PutUint32(regions[c].body[4*i:], uint32(v)^1<<31)
 			} else {
-				regions[c].forOff[i] = byte(v + 5)
+				regions[c].packed[i] = byte(v + 5)
 			}
 			rows[i][c] = IntValue(int64(v))
 			if rng.Intn(3) == 0 {

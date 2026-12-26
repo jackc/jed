@@ -193,6 +193,10 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 			return out, err
 		}
 	}
+	if sb := p.phys.relBounds[i]; len(p.rels) > 1 && sb != nil && sb.index != nil && sb.index.endpoint == nil && !p.whereContradiction() {
+		out := own.spool()
+		return out, db.gatherJoinSpool(p, i, sb.index, nil, env, m, out)
+	}
 	if r.srf != nil || r.cte != nil || r.derived != nil || p.phys.relBounds[i].needsEagerScan() {
 		// Those producers retain their existing upstream materialization contract. Transfer their
 		// owned rows into bounded downstream state instead of disabling spill entirely.
@@ -852,6 +856,16 @@ func (db *engine) blockingWindow(p *selectPlan, rows *rowSpool, env *evalEnv, m 
 	return out, nil
 }
 
+// An indexed join input streams directly into its spillable spool. This
+// accounts for each resident row once, even on a skewed inner probe.
+func (db *engine) gatherJoinSpool(p *selectPlan, ri int, ib *indexBoundPlan, left storedRow, env *evalEnv, m *costMeter, out *rowSpool) error {
+	if err := db.gatherIndexRows(p, ri, ib, left, env, m, nil, out.push); err != nil {
+		return err
+	}
+	db.explainActual.scan(ri, out.count, out.count)
+	return nil
+}
+
 // blockingDynamicRight re-materializes a LATERAL / index-nested-loop inner relation for one left row
 // and spools it; the caller closes the spool once that left row's join work is done.
 func (db *engine) blockingDynamicRight(p *selectPlan, inner int, left storedRow, env *evalEnv, m *costMeter, work []int64) (*rowSpool, error) {
@@ -862,6 +876,16 @@ func (db *engine) blockingDynamicRight(p *selectPlan, inner int, left storedRow,
 		boundLeft = nil
 	}
 	before := m.Accrued
+	if sb := p.phys.relINLBounds[inner]; sb != nil && sb.index != nil && sb.index.endpoint == nil && !p.rels[inner].lateral && !p.whereContradiction() {
+		out := newRowSpool(db)
+		err := db.gatherJoinSpool(p, inner, sb.index, left, env, m, out)
+		work[inner] += m.Accrued - before
+		if err != nil {
+			out.close()
+			return nil, err
+		}
+		return out, nil
+	}
 	rows, err := db.materializeRel(p, inner, env.params, outer, boundLeft, env.rng, env.ctes, m)
 	work[inner] += m.Accrued - before
 	if err != nil {

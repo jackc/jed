@@ -143,8 +143,13 @@ A byte-bounded cache mapping `page_id → decoded page`, with:
   rounding). A store that retains its own blocks keeps sharing them. Charge the
   actual retained allocation either way. The content end stays `colStart[K]`,
   independent of backing length. Shared column metadata may be cached for an
-  immutable schema. Page offsets, tags and validation remain per page. Every
-  region is read in place: plain slots, a base-plus-offsets column (base plus the offset, one load of
+  immutable schema. Page offsets, tags and validation remain per page. A
+  region descriptor can share storage between mutually exclusive encodings
+  such as value offsets, packed differences and boolean bits. The minimum
+  key width needed by all elided columns is a schema fact. It can be checked
+  as each variable key span is validated in the directory walk.
+  Readers access each region in place, including plain slots, a base-plus-offsets column
+  (base plus the offset, one load of
   its width), an elided key column (bytes of the stored key, or the shared prefix), a dictionary, and
   a packed integer array (decoded one value at a time, from a row index of one `u32` per 16 rows built
   at the parse). Keys under a shared prefix are compared prefix-aware in place (point lookups, range
@@ -200,8 +205,13 @@ A byte-bounded cache mapping `page_id → decoded page`, with:
   through the usual authentication, checksum and directory checks. A
   directory's full byte extent may be checked once before walking all its
   offsets for monotonicity. Only schema facts are reusable across pages.
-  Retained leaves own their individual backing, so one survivor cannot
-  pin a whole read window. Admission, page charges, error and cancellation
+  Decode directly from the cursor's raw window where possible. Detach
+  the used bytes once, without an intermediate full-page copy. Authenticate
+  encrypted pages before inspecting their plaintext. All page views,
+  including shared prefixes and deferred values, must refer to independent
+  backing before publication, even for misses outside the admission budget
+  that another reader could be waiting on. No survivor may pin a whole
+  window or observe its reuse. Admission, page charges, error and cancellation
   checkpoints stay per logical operation. Page-service batching and
   memory-backed sharing are independent of this file optimization.
 - **Eviction — CLOCK (second-chance).** A simple per-core CLOCK over the resident pages: a

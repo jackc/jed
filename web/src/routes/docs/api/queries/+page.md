@@ -180,7 +180,9 @@ be `*`. A request can end after any step.
 An empty capture means no request is available. Version 1 covers the outermost
 SELECT with up to 64 base tables and inner or cross joins. It leaves nested
 queries, sorting, grouping and execution kernels to Jed. It excludes nearest
-neighbor and single-endpoint aggregate plans. Requests must fit in 16 KiB.
+neighbor and single-endpoint aggregate plans. If Jed groups rows before a
+join using a derived table, the capture is empty. A request for the original
+base tables keeps grouping after the join. Requests must fit in 16 KiB.
 An unsupported query raises `0A000`. A malformed request or unavailable choice
 raises `22023`. A dropped index can make a previously valid request fail at
 execution. Jed will never silently substitute another choice. Keep cost limits

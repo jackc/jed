@@ -434,6 +434,21 @@ memory limits enabled.
   leaves retain the complete row for determining its storage disposition.
   Mutation gathers always retain the real row and storage key.
 
+The same covered decoder and snapshot-local leaf reuse apply to an
+ordinary secondary interval on a join input. For an index nested loop,
+build a new interval from the current left row for each probe. Walk
+the index in entry order, consuming the borrowed key before advancing
+the cursor. Apply any scan-local pushed predicate to the reconstructed
+row before admitting it. Maintain the input and survivor counts of the
+ordinary scan. The residual ON and WHERE checks, unmatched outer rows
+and order among equal keys are unchanged. In particular an empty
+interval or an all-rejected probe gives no inner rows.
+
+Stream survivors into the receiving relation buffer or the join's
+spillable spool. No vector of index entries, storage keys or unfiltered
+rows is needed. Key-set scans, endpoint scans and mutation targets keep
+their own gathering rules.
+
 An `UPDATE` / `DELETE` target scan uses the same eligible access predicate as SELECT. It gathers
 every admitted `(storage key, old row)` from the pre-mutation index state, rechecks the complete
 WHERE, finishes validation for the whole batch, and only then changes table/index storage. Thus an

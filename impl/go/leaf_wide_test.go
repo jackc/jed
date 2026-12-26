@@ -15,8 +15,8 @@ func TestLeafWideWords(t *testing.T) {
 		if w == 8 {
 			r.body = make([]byte, 8*size)
 		} else {
-			r.isFOR, r.forBW, r.forBase = true, w, 1<<63+1<<34-8
-			r.forOff = make([]byte, w*size)
+			r.isFOR, r.forBW, r.forBase = true, uint8(w), 1<<63+1<<34-8
+			r.packed = make([]byte, w*size)
 			r.exc.rows = []byte{0, 64, 1, 0}
 			r.exc.bodies = binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, 0), math.MaxUint64)
 		}
@@ -29,7 +29,7 @@ func TestLeafWideWords(t *testing.T) {
 					x = 0
 				}
 				for j := range w {
-					r.forOff[w*i+j] = byte(x >> (8 * (w - 1 - j)))
+					r.packed[w*i+j] = byte(x >> (8 * (w - 1 - j)))
 				}
 				x += r.forBase
 			}

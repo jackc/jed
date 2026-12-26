@@ -9364,6 +9364,7 @@ function paxDirectory(
   end: number,
   count: number,
   error: string,
+  minSpan = 0,
 ): number {
   const limit = cur.pos + count * 2;
   if (limit > end) throw engineError("data_corrupted", "PAX leaf directory overruns page");
@@ -9371,6 +9372,8 @@ function paxDirectory(
   for (let p = cur.pos; p < limit; p += 2) {
     const next = (payload[p]! << 8) | payload[p + 1]!;
     if (next < prev) throw engineError("data_corrupted", error);
+    if (next - prev < minSpan)
+      throw engineError("data_corrupted", "PAX leaf key too short for its key column");
     prev = next;
   }
   cur.pos = limit;
@@ -9382,6 +9385,8 @@ function paxDirectory(
 type LeafColumns = {
   refs: TypeRef[];
   widths: (number | null)[];
+  keyNeed: number;
+  forColumns: boolean[];
   numeric: boolean[];
 };
 const leafColumns = new WeakMap<ColType[], LeafColumns>();
@@ -9389,9 +9394,18 @@ const leafColumns = new WeakMap<ColType[], LeafColumns>();
 function columnsForLeaf(cols: ColType[]): LeafColumns {
   let facts = leafColumns.get(cols);
   if (facts === undefined) {
+    const widths = cols.map(fixedValueWidth);
+    let keyNeed = 0;
+    for (let i = 0; i < cols.length; i++) {
+      const ty = cols[i]!;
+      if (ty.kind === "scalar" && isElided(ty) && widths[i] !== null)
+        keyNeed = Math.max(keyNeed, ty.keyAt! - 1 + widths[i]!);
+    }
     facts = {
       refs: cols.map((_, idx) => ({ cols, idx })),
-      widths: cols.map(fixedValueWidth),
+      widths,
+      keyNeed,
+      forColumns: cols.map(forEligible),
       numeric: cols.map(
         (ty) =>
           ty.kind === "scalar" &&
@@ -9415,7 +9429,7 @@ function parsePaxLeaf(
   payload: Uint8Array,
   n: number,
   colTypes: ColType[],
-  widths?: (number | null)[],
+  facts = columnsForLeaf(colTypes),
 ): PaxDirs {
   const k = colTypes.length;
   const len = payload.length;
@@ -9441,9 +9455,19 @@ function parsePaxLeaf(
   const keyEnd = cur.pos;
   let prev = 0;
   if (keyLen > 0) {
+    if (keyLen < facts.keyNeed)
+      throw engineError("data_corrupted", "PAX leaf key too short for its key column");
     prev = n * (keyLen - kp);
   } else {
-    prev = paxDirectory(payload, cur, len, n, "PAX leaf key directory not ascending");
+    // Validate all elided columns during the existing directory walk.
+    prev = paxDirectory(
+      payload,
+      cur,
+      len,
+      n,
+      "PAX leaf key directory not ascending",
+      facts.keyNeed - kp,
+    );
   }
   const keyBlob = cur.pos;
   cur.pos = keyBlob + prev;
@@ -9454,33 +9478,19 @@ function parsePaxLeaf(
   let start = paxU16(payload, colCur, len);
   if (start !== colRegions)
     throw engineError("data_corrupted", "PAX leaf column directory start mismatch");
-  const regions: RegionDir[] = [];
+  const regions = new Array<RegionDir>(k);
   const bm = Math.ceil(n / 8);
   for (let c = 0; c < k; c++) {
     const end = paxU16(payload, colCur, len);
     if (start > end || end > len)
       throw engineError("data_corrupted", "PAX leaf column region out of range");
     const ty = colTypes[c]!;
-    const width = widths === undefined ? fixedValueWidth(ty) : (widths[c] ?? null);
+    const width = facts.widths[c] ?? null;
     if (isElided(ty) && ty.kind === "scalar" && width !== null) {
-      // No stored region: the column's slots are rebuilt from the keys on first use. Every key must
-      // hold the column's bytes.
       if (start !== end)
         throw engineError("data_corrupted", "PAX leaf key column has a stored region");
       const at = ty.keyAt! - 1;
-      if (keyLen > 0) {
-        if (at + width > keyLen)
-          throw engineError("data_corrupted", "PAX leaf key too short for its key column");
-      } else {
-        let lo = 0;
-        for (let i = 0; i < n; i++) {
-          const hi = paxDirEnd(payload, keyEnd, i);
-          if (at + width > kp + hi - lo)
-            throw engineError("data_corrupted", "PAX leaf key too short for its key column");
-          lo = hi;
-        }
-      }
-      regions.push({
+      regions[c] = {
         kind: "fixed",
         width,
         bitmap: -1,
@@ -9492,7 +9502,7 @@ function parsePaxLeaf(
         baseLo: 0,
         offs: 0,
         pf: null,
-      });
+      };
       continue;
     }
     if (start >= end) throw engineError("data_corrupted", "PAX leaf column region is empty");
@@ -9503,7 +9513,7 @@ function parsePaxLeaf(
         // A bool column as bits (leaf_bits.ts), read in place: the null bitmap, the value bitmap.
         const bad = bitsRegionError(payload, p, end, n);
         if (bad !== null) throw engineError("data_corrupted", bad);
-        regions.push({
+        regions[c] = {
           kind: "fixed",
           width,
           bitmap: p,
@@ -9515,8 +9525,8 @@ function parsePaxLeaf(
           baseLo: 0,
           offs: 0,
           pf: null,
-        });
-      } else if (rkind === REGION_FOR && forEligible(ty)) {
+        };
+      } else if (rkind === REGION_FOR && facts.forColumns[c]) {
         // Base plus offsets: the bitmap, the base at the column's width, the offset width, N offsets.
         const base = p + bm;
         if (base + width + 1 > end)
@@ -9526,7 +9536,7 @@ function parsePaxLeaf(
           throw engineError("data_corrupted", "PAX leaf narrow region offset width is invalid");
         if (base + width + 1 + n * bw !== end)
           throw engineError("data_corrupted", "PAX leaf narrow region extent mismatch");
-        regions.push({
+        regions[c] = {
           kind: "fixed",
           width,
           bitmap: p,
@@ -9538,8 +9548,8 @@ function parsePaxLeaf(
           baseLo: width > 4 ? beUintN(payload, base + width - 4, 4) : beUintN(payload, base, width),
           offs: base + width + 1,
           pf: null,
-        });
-      } else if (rkind === REGION_PFOR && forEligible(ty)) {
+        };
+      } else if (rkind === REGION_PFOR && facts.forColumns[c]) {
         // Base plus offsets with exceptions: the bitmap, the base, the offset width, the exception
         // count E, E rows (u16, ascending, present), E whole bodies, then N offsets (the exceptions'
         // zero).
@@ -9575,7 +9585,7 @@ function parsePaxLeaf(
           if (bucket < 32) maskLo |= 1 << bucket;
           else maskHi |= 1 << (bucket - 32);
         }
-        regions.push({
+        regions[c] = {
           kind: "fixed",
           width,
           bitmap: p,
@@ -9587,12 +9597,12 @@ function parsePaxLeaf(
           baseLo: width > 4 ? beUintN(payload, base + width - 4, 4) : beUintN(payload, base, width),
           offs,
           pf: { e, rows, bodies: rows + 2 * e, maskLo, maskHi, shift },
-        });
+        };
       } else if (rkind === 0) {
         const body = p + bm;
         if (body + n * width !== end)
           throw engineError("data_corrupted", "PAX leaf fixed region extent mismatch");
-        regions.push({
+        regions[c] = {
           kind: "fixed",
           width,
           bitmap: p,
@@ -9604,7 +9614,7 @@ function parsePaxLeaf(
           baseLo: 0,
           offs: 0,
           pf: null,
-        });
+        };
       } else {
         throw engineError("data_corrupted", "PAX leaf region kind is invalid for its column");
       }
@@ -9629,14 +9639,16 @@ function parsePaxLeaf(
         if (payload[codes + i]! >= d)
           throw engineError("data_corrupted", "PAX leaf dictionary code out of range");
       }
-      regions.push({ kind: "var", ends, body: dc.pos, codes });
+      regions[c] = { kind: "var", ends, body: dc.pos, codes };
     } else if (rkind === REGION_ARR && arrElemWidth(ty) !== 0) {
       // Packed integer arrays: N count bytes, the base, the bit width, the packed elements.
       const w = arrElemWidth(ty);
       if (p + n + w + 1 > end)
         throw engineError("data_corrupted", "PAX leaf packed-array region overruns its extent");
+      const starts = new Uint32Array(Math.ceil(n / ARR_INDEX_ROWS));
       let total = 0;
       for (let i = 0; i < n; i++) {
+        if (i % ARR_INDEX_ROWS === 0) starts[i / ARR_INDEX_ROWS] = total;
         const cnt = payload[p + i]!;
         if (cnt !== 255) total += cnt;
       }
@@ -9644,20 +9656,13 @@ function parsePaxLeaf(
       const data = p + n + w + 1;
       if (bits > 8 * w || data + Math.ceil((total * bits) / 8) !== end)
         throw engineError("data_corrupted", "PAX leaf packed-array region extent mismatch");
-      const starts = new Uint32Array(Math.ceil(n / ARR_INDEX_ROWS));
-      let seen = 0;
-      for (let i = 0; i < n; i++) {
-        if (i % ARR_INDEX_ROWS === 0) starts[i / ARR_INDEX_ROWS] = seen;
-        const cnt = payload[p + i]!;
-        if (cnt !== 255) seen += cnt;
-      }
-      regions.push({ kind: "arr", w, counts: p, bits, data, starts });
+      regions[c] = { kind: "arr", w, counts: p, bits, data, starts };
     } else if (rkind === 0) {
       const vc = { pos: p };
       const vprev = paxDirectory(payload, vc, end, n, "PAX leaf value directory not ascending");
       if (vc.pos + vprev !== end)
         throw engineError("data_corrupted", "PAX leaf variable region extent mismatch");
-      regions.push({ kind: "var", ends: p, body: vc.pos, codes: -1 });
+      regions[c] = { kind: "var", ends: p, body: vc.pos, codes: -1 };
     } else {
       // Kinds 3 and 5 are reserved; any other kind, or a kind on a column it does not apply to.
       throw engineError("data_corrupted", "PAX leaf region kind is invalid for its column");
@@ -10339,6 +10344,7 @@ export function decodeLeafNode(
   paging: SharedPaging | null,
   tag?: Uint8Array,
   own = false,
+  window?: Uint8Array,
 ): PNode {
   // An encrypted file's external pointers end with their chain's first-page tag (encrypted.md §2).
   const tagLen = paging === null ? 0 : paging.cap().tag;
@@ -10353,10 +10359,15 @@ export function decodeLeafNode(
   // column is touched (§8). Keys and weights are derived from the directories alone (§3): the weight is
   // key.length + Σ_c valueLen(c, i) (the v24 recordSize), exactly what the writer split on — so a
   // resident leaf is ≈ pageSize (§9), never an inflated row vector.
-  const { refs: tyrefs, widths, numeric: numCol } = columnsForLeaf(colTypes);
-  const dirs = parsePaxLeaf(pg.payload, n, colTypes, widths);
+  const facts = columnsForLeaf(colTypes);
+  const { refs: tyrefs, widths, numeric: numCol } = facts;
+  const dirs = parsePaxLeaf(pg.payload, n, colTypes, facts);
   let payload = pg.payload;
-  if (own && (PAGE_HEADER + dirs.end) * 8 <= block.buffer.byteLength * 7) {
+  // A borrowed read-ahead page must detach even if this leaf is dense.
+  if (
+    window?.buffer === block.buffer ||
+    (own && (PAGE_HEADER + dirs.end) * 8 <= block.buffer.byteLength * 7)
+  ) {
     // Every directory is a payload offset below the content end, so only the prefix view moves.
     const used = new Uint8Array(payload.subarray(0, dirs.end));
     if (dirs.prefix !== null) {

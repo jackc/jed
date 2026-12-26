@@ -2859,6 +2859,17 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 	if sb == nil {
 		sb = plan.phys.relBounds[ri]
 	}
+	if sb != nil && sb.index != nil && sb.index.endpoint == nil {
+		var rows []storedRow
+		err := db.gatherIndexRows(plan, ri, sb.index, left, env, meter, buffer, func(row storedRow) error {
+			if err := meter.admitRowMasked(row, mask); err != nil {
+				return err
+			}
+			rows = append(rows, row)
+			return nil
+		})
+		return rows, err
+	}
 	var inlFilters []*rExpr
 	var siblingColumns columnRanges
 	if inl && len(plan.phys.joinSteps)+1 == len(plan.rels) && len(plan.phys.relationOrder) == len(plan.rels) {
@@ -2890,9 +2901,6 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 	var nodeCount, slabs, fetches int
 	if sb != nil && sb.index != nil {
 		var err error
-		if _, pushed := plan.pushedFilter(ri); len(plan.rels) == 1 && !inl && pushed == nil && sb.index.endpoint == nil {
-			return db.gatherIndexRows(rel, sb.index, env, meter, plan.relMasks[ri], mask, buffer)
-		}
 		if rows, nodeCount, slabs, fetches, err = db.indexBoundRows(rel.db, rel.tableName, sb.index, params, outer, plan.relMasks[ri], left); err != nil {
 			return nil, err
 		}

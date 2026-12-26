@@ -120,13 +120,13 @@ func (c *batchColumn) appendFixed(l *paxLeaf, r *paxRegion, first, at, rows int)
 			dst := c.nulls[pos/64*8:]
 			nulls := (leafBitmapWord(r.bitmap, first+i) & mask) >> shift
 			binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(dst)|nulls)
-			if r.bits != nil {
-				c.truth[pos/64] |= (leafBitmapWord(r.bits, first+i) & mask) >> shift
+			if r.isBits {
+				c.truth[pos/64] |= (leafBitmapWord(r.packed, first+i) & mask) >> shift
 			}
 			i += n
 		}
 	}
-	if r.bits == nil {
+	if !r.isBits {
 		c.loadFixed(l, r, first, at, rows)
 	}
 }

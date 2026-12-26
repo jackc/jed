@@ -184,7 +184,13 @@ impl WholeFold {
         };
         let mut selection = None;
         let test = if let Some(expr) = plan.filter.get() {
-            if let Some((col, test)) = pipeline::IntegerPredicate::bound_column(expr, params)
+            // Decimal folds need selected offsets even for a single
+            // narrow comparison. They charge each surviving prefix.
+            if !plan
+                .agg_specs
+                .iter()
+                .any(|s| matches!(s.plan, AggPlan::SumDecimal | AggPlan::Avg))
+                && let Some((col, test)) = pipeline::IntegerPredicate::bound_column(expr, params)
                 && integer(col)?.class_body_width() <= 4
             {
                 columns.push(Column {
@@ -208,7 +214,6 @@ impl WholeFold {
                 return None;
             }
         }
-        let mut exact_unit = 0;
         for (i, spec) in plan.agg_specs.iter().enumerate() {
             if spec.plan == AggPlan::CountStar {
                 slots.push(None);
@@ -231,7 +236,7 @@ impl WholeFold {
                         crate::format::fixed_value_width(types.get(col)?)?;
                     }
                 }
-                AggPlan::SumDecimal if selection.is_some() => {
+                AggPlan::SumDecimal | AggPlan::Avg => {
                     let ty = integer(col)?;
                     columns[idx].values = Some(ty);
                     let exact = columns[idx].exact.get_or_insert_with(|| {
@@ -242,9 +247,6 @@ impl WholeFold {
                         })
                     });
                     exact.copies += 1;
-                    // At most 39 coefficient digits, or ten groups. The
-                    // first group is covered by aggregate_accumulate.
-                    exact_unit += 9 * COSTS.decimal_work;
                 }
                 AggPlan::SumInt | AggPlan::Min | AggPlan::Max => {
                     let ty = integer(col)?;
@@ -260,9 +262,6 @@ impl WholeFold {
                 _ => return None,
             }
             slots.push(Some(idx));
-        }
-        if let Some(filter) = &mut selection {
-            filter.allow_fold_cost(exact_unit);
         }
         Some(Self {
             columns,
@@ -309,7 +308,7 @@ impl WholeFold {
                     self.fold_cost += col.reduce_exact(
                         node,
                         range.clone(),
-                        &filter.rows[..kept],
+                        Some(&filter.rows[..kept]),
                         filter.values(col.col),
                         accs,
                     )?;
@@ -330,7 +329,12 @@ impl WholeFold {
                 reduce_selected(node, range, test, &mut self.columns);
             } else {
                 for col in &mut self.columns {
-                    col.reduce(node, range.clone(), self.test.as_ref());
+                    if col.exact.is_some() {
+                        self.fold_cost +=
+                            col.reduce_exact(node, range.clone(), None, None, accs)?;
+                    } else {
+                        col.reduce(node, range.clone(), self.test.as_ref());
+                    }
                 }
             }
             if self.test.is_some() {
@@ -360,6 +364,10 @@ impl WholeFold {
                 Acc::SumDecimal { sum, seen } => {
                     *sum = col.exact.as_ref().unwrap().total.decimal();
                     *seen = true;
+                }
+                Acc::Avg { sum, count } => {
+                    *sum = col.exact.as_ref().unwrap().total.decimal();
+                    *count += col.count;
                 }
                 Acc::MinMax { cur, is_min, .. } => {
                     let x = if *is_min { col.lo } else { col.hi };
@@ -436,19 +444,22 @@ impl Column {
         &mut self,
         node: &Node,
         range: Range<usize>,
-        selected: &[u8],
+        selected: Option<&[u8]>,
         saved: Option<&[i64]>,
         accs: &[Acc],
     ) -> Option<i64> {
         self.reset();
         let exact = self.exact.as_mut()?;
-        let Acc::SumDecimal { sum, seen } = &accs[exact.first] else {
-            return None;
+        let (sum, seen) = match &accs[exact.first] {
+            Acc::SumDecimal { sum, seen } => (sum, *seen),
+            Acc::Avg { sum, count } => (sum, *count > 0),
+            _ => return None,
         };
-        exact.total = pipeline::IntegerSum::resume(sum, *seen)?;
+        exact.total = pipeline::IntegerSum::resume(sum, seen)?;
         let mut xs = [0; 256];
+        let kept = selected.map_or(range.len(), <[u8]>::len);
         let values = if saved.is_none()
-            && selected.len() * 2 >= range.len()
+            && kept * 2 >= range.len()
             && node.packed.as_ref().is_some_and(|p| {
                 p.decode_group_integers(self.col, range.clone(), &mut xs[..range.len()])
             }) {
@@ -458,8 +469,8 @@ impl Column {
         };
         let mut work = 0;
         let ty = self.values?;
-        for &j in selected {
-            let j = usize::from(j);
+        for i in 0..kept {
+            let j = selected.map_or(i, |rows| usize::from(rows[i]));
             let x = if let Some(values) = values {
                 let x = values[j];
                 if x == i64::MAX && node.col_is_null(range.start + j, self.col) {
@@ -473,6 +484,9 @@ impl Column {
             };
             self.count += 1;
             work += exact.total.add(x).ok()?;
+            if self.need_sum {
+                self.sum += x;
+            }
             if self.need_extrema {
                 self.lo = self.lo.min(x);
                 self.hi = self.hi.max(x);

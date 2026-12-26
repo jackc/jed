@@ -111,9 +111,9 @@ func TestLeafGroupExprDictionary(t *testing.T) {
 	key := &rExpr{kind: reCoalesce, sargs: []*rExpr{{kind: reColumn}, {kind: reConstText, cText: "absent"}}}
 	x := bindLeafExpressions([]*rExpr{key}, []int{0}, types, nil)
 	for _, s := range []string{"first", "second"} {
-		r := paxRegion{ends: binary.BigEndian.AppendUint32(nil, 0), codes: []byte{1, 0, 1, 0}}
+		r := paxRegion{packed: binary.BigEndian.AppendUint32(nil, 0), codes: []byte{1, 0, 1, 0}}
 		r.body = append([]byte{tagInlineBare}, s...)
-		r.ends = binary.BigEndian.AppendUint32(r.ends, uint32(len(r.body)))
+		r.packed = binary.BigEndian.AppendUint32(r.packed, uint32(len(r.body)))
 		l := &paxLeaf{dw: 4, n: 4, regions: []paxRegion{r}}
 		if !x.bind(l) {
 			t.Fatal("dictionary declined")
@@ -290,10 +290,10 @@ func TestLeafGroupTextDictionary(t *testing.T) {
 	}
 	for _, v := range []string{"North", "SOUTH"} {
 		r := paxRegion{codes: []byte{0, 0, 1, 1, 0, 1}, body: []byte{tagInlineBare}}
-		r.ends = binary.BigEndian.AppendUint32(nil, 1)
+		r.packed = binary.BigEndian.AppendUint32(nil, 1)
 		r.body = append(r.body, tagInlineBare)
 		r.body = append(r.body, v...)
-		r.ends = binary.BigEndian.AppendUint32(r.ends, uint32(len(r.body)))
+		r.packed = binary.BigEndian.AppendUint32(r.packed, uint32(len(r.body)))
 		l := &paxLeaf{dw: 4, n: 6, regions: []paxRegion{r}}
 		k.load(l, 1, 5)
 		if !k.keys.evaluate(&k.batch, &[4]uint64{0xb8 << 56}) {

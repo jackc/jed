@@ -20,11 +20,11 @@ func TestLeafTextGroupBinding(t *testing.T) {
 	// The first slot is NULL, the second holds empty text, and the codes
 	// exchange meanings on the next page. Then switch to plain spans.
 	for page, names := range [][]string{{"é", "東京"}, {"東京", "é"}, {"x", "é"}} {
-		r := paxRegion{ends: binary.BigEndian.AppendUint32(nil, 0)}
+		r := paxRegion{packed: binary.BigEndian.AppendUint32(nil, 0)}
 		for _, name := range []string{"", names[0], names[1]} {
 			r.body = append(r.body, tagInlineBare)
 			r.body = append(r.body, name...)
-			r.ends = binary.BigEndian.AppendUint32(r.ends, uint32(len(r.body)))
+			r.packed = binary.BigEndian.AppendUint32(r.packed, uint32(len(r.body)))
 		}
 		if page < 2 {
 			r.codes = []byte{3, 2, 1, 0, 3, 2, 3, 0}
