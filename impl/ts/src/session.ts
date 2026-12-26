@@ -1,4 +1,5 @@
 import { SpillSet } from "./blocking.ts";
+import { PathProfile } from "./execution_paths.ts";
 import type { ActiveTx, SessionOptions, TxStatus } from "./snapshot.ts";
 import { LifetimeBudget, Meter, newQueryAccount, type QueryAccount } from "./cost.ts";
 import { newSessionBindings } from "./session_binding.ts";
@@ -93,6 +94,10 @@ export class SessionState {
   // The execution-cost ceiling (CLAUDE.md §13; api.md §8), or 0n for unlimited. Bounds every statement
   // run on this session: its Meter aborts 54P01 at a checkpoint if accrued cost reaches it.
   capturePlan: boolean;
+  capturePaths: boolean;
+  // Only the frozen read session owns observations. A live session can
+  // have several simultaneous cursors over the same prepared statement.
+  paths?: PathProfile;
   maxCost: bigint;
   // Recursive generated referential-action statement depth (constraints.md §6.6).
   fkActionDepth: number;
@@ -179,6 +184,7 @@ export class SessionState {
     this.maxQueryMemoryBytes = opts.maxQueryMemoryBytes ?? 0n;
     this.queryAccount = newQueryAccount(this.maxQueryMemoryBytes);
     this.capturePlan = opts.capturePlan ?? false;
+    this.capturePaths = opts.capturePaths ?? false;
     this.maxCost = opts.maxCost ?? 0n;
     this.fkActionDepth = 0;
     this.lifetime = new LifetimeBudget(opts.lifetimeMaxCost ?? 0n);
@@ -222,6 +228,8 @@ export class SessionState {
     const frozen = Object.create(SessionState.prototype) as SessionState;
     frozen.tx = null;
     frozen.capturePlan = source.capturePlan;
+    frozen.capturePaths = source.capturePaths;
+    if (source.capturePaths) frozen.paths = source.paths ?? new PathProfile();
     frozen.maxCost = source.maxCost;
     frozen.maxScalarBytes = source.maxScalarBytes;
     frozen.scalarBytes = source.scalarBytes;
@@ -390,6 +398,7 @@ export class SessionState {
     meter.scalarLimit = this.maxScalarBytes;
     meter.scalarBytes = this.scalarBytes;
     meter.query = this.queryAccount;
+    if (this.paths) meter.paths = this.paths;
     return meter;
   }
   setMaxSqlLength(bytes: number): void {
@@ -784,6 +793,7 @@ function* streamRowsSequence(
   remaining?: StepIterator<Row>,
 ): SequenceSteps<Value[]> {
   if (empty || sp.limit === 0n) return;
+  const start = actual?.examined ?? 0;
   const offset = sp.offset ?? 0n;
   const distinct = sp.distinct;
   const seen = new SpillSet(env.exec.session.workMem, env.exec.spillSink, meter.stateCharge());
@@ -878,6 +888,11 @@ function* streamRowsSequence(
       if (sp.limit !== null && produced >= sp.limit) return;
     }
   } finally {
+    if (meter.paths && actual) {
+      const path = point ? "scan/point" : sp.phys.relBounds[0] ? "scan/range" : "scan/stream";
+      meter.paths.record(path, actual.examined - start);
+      if (sp.filter) meter.paths.record("filter/row", actual.examined - start, 0);
+    }
     if (input.returnSteps !== undefined) yield* input.returnSteps();
     seen.close();
   }

@@ -254,6 +254,11 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 		}
 		m.Charge(costs.PageRead * int64(nodes))
 	}
+	if ib.countOnly {
+		db.paths.add("scan/covering", count, 0, 0)
+	} else {
+		db.paths.add("scan/index", count, 0, -1)
+	}
 	if db.explainActual != nil {
 		db.explainActual.selection(count, count)
 		billed := count
@@ -385,7 +390,7 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 	locate := table.rows.indexSlots(table.leafSrc())
 	unitCols := spillUnitCols(table.colTypes, touched)
 	m.Charge(int64(index.OverlapNodeCount(b)) * costs.PageRead)
-	var rejected int64
+	var rejected, visited, materialized int64
 	var scratch storedRow
 	direct := len(plan.rels) > 1 && buffer == nil
 	err := index.ScanRange(b, func(key []byte, _ storedRow) (bool, error) {
@@ -397,6 +402,12 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 			scratch = make(storedRow, len(touched))
 		}
 		row := scratch
+		if db.paths != nil {
+			visited++
+			if parts != nil || direct {
+				materialized++
+			}
+		}
 		if parts != nil {
 			row = decodeCoveredRow(key, parts, touched, row)
 			if row == nil {
@@ -425,6 +436,11 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 					}
 				}
 			} else {
+				if db.paths != nil {
+					if pk, _ := node.stored(slot); pk != nil {
+						materialized++
+					}
+				}
 				row, err = node.maskedRowAt(slot, touched)
 				if err != nil {
 					return false, err
@@ -450,6 +466,11 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 		err := emit(row)
 		return err == nil, err
 	})
+	if parts != nil {
+		db.paths.add("scan/covering", visited, materialized, -1)
+	} else {
+		db.paths.add("scan/index", visited, materialized, -1)
+	}
 	db.explainActual.rejected(ri, rejected)
 	return err
 }

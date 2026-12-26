@@ -254,6 +254,7 @@ impl Engine {
         for (position, step) in plan.phys.join_steps.iter().take(step_count).enumerate() {
             let inner = plan.phys.relation_order[position + 1];
             let inner_inl = plan.phys.rel_inl_bounds[inner].is_some();
+            self.observe_join(step.hash_join.is_some(), inner_inl, running.len());
             let inner_lateral = plan.rels[inner].lateral;
             let inner_rows = &materialized[inner];
             let step_kind = physical_step_kind(plan, step);
@@ -402,6 +403,7 @@ impl Engine {
         let inner_ordinal = super::optimize::physical_rel_ordinal(plan, 1);
         let outer_rows = &materialized[outer_ordinal];
         let inner_inl = plan.phys.rel_inl_bounds[inner_ordinal].is_some();
+        self.observe_join(plan.phys.hash_join.is_some(), inner_inl, outer_rows.len());
         let inner_rows = &materialized[inner_ordinal];
         let on = plan.join_on(0);
         let hash_table = if let Some(hash) = &plan.phys.hash_join {
@@ -710,6 +712,16 @@ impl Engine {
                     )?;
                     meter.charge(nodes as i64 * COSTS.page_read);
                 }
+                self.observe_path(
+                    if ib.count_only {
+                        "scan/metadata"
+                    } else {
+                        "scan/index"
+                    },
+                    count,
+                    0,
+                    -1,
+                );
                 if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
                     let billed = if ib.count_only {
                         (count + 31) / 32
@@ -822,6 +834,16 @@ impl Engine {
             if let Some(em) = accepted {
                 return Ok(em);
             }
+            self.observe_path(
+                if plan.group_keys.is_empty() {
+                    "fallback/aggregate"
+                } else {
+                    "fallback/group"
+                },
+                -1,
+                -1,
+                -1,
+            );
             meter.rewind(mark);
             self.explain_actual.replace(profile);
         }
@@ -964,6 +986,7 @@ impl Engine {
             if let Some(em) = accepted {
                 return Ok(em);
             }
+            self.observe_path("fallback/project", -1, -1, -1);
             meter.rewind(mark);
             self.explain_actual.replace(profile);
         }
@@ -1108,6 +1131,11 @@ impl Engine {
                     //   INNER/CROSS/LEFT join (a preserved side cannot be bounded per outer row).
                     // Neither has an unmatched-RIGHT emission. The whole ON/WHERE stays applied (the
                     // ON here, the WHERE below), so rows are unchanged.
+                    self.observe_join(
+                        k == 0 && plan.phys.hash_join.is_some(),
+                        plan.phys.rel_inl_bounds[k + 1].is_some(),
+                        running.len(),
+                    );
                     let lateral = plan.rels[k + 1].lateral;
                     if lateral || plan.phys.rel_inl_bounds[k + 1].is_some() {
                         debug_assert!(
@@ -1270,6 +1298,9 @@ impl Engine {
                 host_batch: filter_batch.as_ref(),
                 ..env
             };
+            if filter.is_some() {
+                self.observe_path("filter/row", running.len() as i64, 0, 0);
+            }
             let mut rows: Vec<Row> = Vec::new();
             for ri in 0..running.len() {
                 meter.poll()?;
@@ -1380,6 +1411,7 @@ impl Engine {
             // (sorted) filtered row is projected — dedup must see them all — duplicates drop
             // by first occurrence, and the window then slices the DISTINCT rows.
             let emitter = if plan.is_agg {
+                self.observe_row_fold(!plan.group_keys.is_empty(), rows.len());
                 // Aggregate query — group + accumulate (aggregates.md §5). Fold every filtered row into
                 // the accumulators — charging aggregate_accumulate per (row × aggregate) and the
                 // operand's own operator_evals — then finalize to the synthetic row [agg_0..] and

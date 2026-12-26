@@ -979,3 +979,25 @@ test("worker replay sends root choices with cursor metadata and enforces edited 
     await db.close();
   }
 });
+
+test("worker path diagnostics become visible after host EOF even with prefetched rows", async () => {
+  const { db, connection } = harness(createMemoryDatabase());
+  await connection.call("open");
+  try {
+    const s = await db.session({ capturePaths: true, maxCost: 10000n, lifetimeMaxCost: 100000n });
+    await s.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+    await s.execute("INSERT INTO t VALUES (1),(2)");
+    const cursor = await s.query("SELECT id FROM t LIMIT 2");
+    await cursor.next();
+    assert.equal(cursor.stats.paths.length, 0);
+    await cursor.next();
+    assert.equal(cursor.stats.paths.length, 0);
+    assert.equal((await cursor.next()).done, true);
+    await cursor.close();
+    assert.equal(cursor.stats.paths.find((p) => p.path === "scan/stream")?.rows, 2n);
+    assert.deepEqual(cursor.stats.plan, []);
+    await s.close();
+  } finally {
+    await db.close();
+  }
+});

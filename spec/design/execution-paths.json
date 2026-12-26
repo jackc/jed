@@ -1,0 +1,11 @@
+[
+  "scan/point", "scan/range", "scan/index", "scan/covering", "scan/stream",
+  "scan/column", "scan/row", "scan/metadata",
+  "filter/typed", "filter/column", "filter/row",
+  "project/typed", "project/column", "project/row",
+  "aggregate/packed", "aggregate/typed", "aggregate/column", "aggregate/row",
+  "group/packed", "group/typed", "group/column", "group/row",
+  "join/hash", "join/index", "join/nested", "join/aggregate",
+  "sort/top-k", "sort/full", "decode/integer",
+  "fallback/filter", "fallback/project", "fallback/aggregate", "fallback/group", "fallback/scan"
+]

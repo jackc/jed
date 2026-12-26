@@ -683,6 +683,14 @@ fn join(plan: &SelectPlan, env: &EvalEnv, m: &mut Meter, mut b: Budget) -> Resul
         pairs.positions.truncate(n)
     }
     let n = pairs.positions.len();
+    env.exec.observe_join(true, false, pairs.inputs[driver].n);
+    for input in &pairs.inputs {
+        env.exec
+            .observe_path("scan/column", input.scanned as i64, 0, -1);
+    }
+    if plan.is_agg {
+        env.exec.observe_path("aggregate/typed", n as i64, 0, -1);
+    }
     let filter_cost = m.accrued;
     let record = |total| {
         if let Some(profile) = env.exec.explain_actual.borrow_mut().as_mut() {

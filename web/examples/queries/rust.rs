@@ -93,6 +93,7 @@ ORDER BY i.id LIMIT 1";
     let mut session = db.session(SessionOptions {
         max_cost: 100_000,
         capture_plan: true,
+        capture_paths: true,
         ..SessionOptions::default()
     });
     let sql = "SELECT count(*) FROM issues";
@@ -102,6 +103,12 @@ ORDER BY i.id LIMIT 1";
     }
     let stats = rows.stats();
     if stats.complete {
+        for p in stats.paths {
+            println!(
+                "{} {} {} {} {}",
+                p.path, p.calls, p.rows, p.materialized_rows, p.decoded_bytes
+            );
+        }
         for op in stats.plan {
             println!(
                 "{} {} {} {} {} {}",

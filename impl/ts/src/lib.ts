@@ -1289,7 +1289,7 @@ export { attachFile, attachMemory } from "./shared.ts";
 export type { AttachSource, DeserializeOptions } from "./shared.ts";
 // Change notifications (spec/design/change-notifications.md): Database.setCommitHook's event and hook.
 export type { CommitEvent, CommitHook } from "./notify.ts";
-export type { ExecutionStats } from "./api.ts";
+export type { ExecutionPath, ExecutionStats } from "./api.ts";
 export type { PlanNode } from "./executor.ts";
 export { PreparedStatement, Rows, Transaction } from "./api.ts";
 // The better-sqlite3-style ergonomic layer (spec/design/api.md §11): db.prepare(sql) → a Statement

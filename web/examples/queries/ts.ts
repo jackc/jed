@@ -69,7 +69,7 @@ ORDER BY i.id LIMIT 1`);
 
   // Preparation lives in the worker. get/all/run accept native JS parameters;
   // query accepts typed Value[] and yields typed rows through async iteration.
-  const session = await db.session({ maxCost: 100000n, capturePlan: true });
+  const session = await db.session({ maxCost: 100000n, capturePlan: true, capturePaths: true });
   try {
     const sql = 'SELECT id, title FROM issues ORDER BY id';
     const stmt = await session.prepare(sql);
@@ -78,8 +78,10 @@ ORDER BY i.id LIMIT 1`);
       for await (const issue of rows) {
         console.log(`${render(issue[0])}: ${render(issue[1])}`);
       }
-      const { plan, planChoices, complete } = rows.stats;
+      const { plan, planChoices, paths, complete } = rows.stats;
       if (complete) {
+        for (const p of paths)
+          console.log(p.path, p.calls, p.rows, p.materializedRows, p.decodedBytes);
         for (const op of plan)
           console.log(
             op.node,

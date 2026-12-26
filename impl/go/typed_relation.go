@@ -320,6 +320,7 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 	if types == nil {
 		r, err := db.execQueryPlan(q, outer, params, ctes)
 		db.laneTools().typed.materializedRows += uint64(len(r.rows))
+		db.paths.add("project/row", int64(len(r.rows)), int64(len(r.rows)), -1)
 		return relationBuffer{rows: rowsFromValues(r.rows)}, r.cost, err
 	}
 	dest := &typedRelation{types: types}
@@ -676,6 +677,8 @@ func (r *typedReader) filterBlocks(m *costMeter, predicate *rExpr, poll bool) er
 			n = selectedCount(active)
 		}
 		if ordered {
+			r.env.exec.paths.add("fallback/filter", int64(n), 0, 0)
+			r.env.exec.paths.add("filter/row", int64(n), int64(n), -1)
 			if err := r.filterOrdered(k, predicate, scratch, m, poll); err != nil {
 				return err
 			}
@@ -698,6 +701,8 @@ func (r *typedReader) filterBlocks(m *costMeter, predicate *rExpr, poll bool) er
 		found := r.filter.eval(&pb, active, n)
 		// Only an expression trap requires ordered evaluation.
 		if pb.failed {
+			r.env.exec.paths.add("fallback/filter", int64(n), 0, 0)
+			r.env.exec.paths.add("filter/row", int64(n), int64(n), -1)
 			r.env.exec.laneTools().typed.replayed++
 			if scratch == nil {
 				scratch = filterScratch(predicate, len(b.columns))
@@ -708,6 +713,7 @@ func (r *typedReader) filterBlocks(m *costMeter, predicate *rExpr, poll bool) er
 			}
 			continue
 		}
+		r.env.exec.paths.add("filter/typed", int64(n), 0, -1)
 		m.Charge(pb.charge + r.batch.extra)
 		*active = found.yes
 		r.count -= n - selectedCount(active)
@@ -1142,6 +1148,8 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 		// Even the most negative int32 cannot overflow an int64 sum in
 		// this many rows. Beyond that bound check every prefix in order.
 		if int64(r.count) > math.MaxUint32 || !r.evaluate(active) {
+			r.env.exec.paths.add("fallback/aggregate", int64(n), 0, 0)
+			r.env.exec.paths.add("aggregate/row", int64(n), int64(n), -1)
 			for i := range b.rows {
 				if active[i/64]&(uint64(1)<<(63-i%64)) == 0 {
 					continue
@@ -1159,6 +1167,7 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 		if r.extrema != nil {
 			r.extrema.prepare(*active, accs, nil)
 		}
+		r.env.exec.paths.add("aggregate/typed", int64(n), 0, -1)
 		if err := r.reduceBatch(accs, active, n, m, reuse); err != nil {
 			return err
 		}

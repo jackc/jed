@@ -24,6 +24,8 @@ use crate::value::Value;
 /// the executor's plan/engine internals.
 pub(crate) trait RowStream {
     fn finish_plan(&mut self, _plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>) {}
+    /// Only consulted after clean EOF.
+    fn paths(&self) -> &[crate::ExecutionPath];
     fn deferred_plan(&self) -> &[crate::PlanNode] {
         &[]
     }

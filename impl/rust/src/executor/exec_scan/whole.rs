@@ -105,6 +105,7 @@ impl Column {
         node: &Node,
         range: Range<usize>,
         test: Option<&pipeline::IntegerPredicate>,
+        log: Option<&paths::PathLog>,
     ) {
         self.reset();
         let Some(ty) = self.values else {
@@ -121,6 +122,14 @@ impl Column {
                 .integer_run(self.col, range.clone())
                 .and_then(|run| run.dense())
         {
+            if let Some(log) = log {
+                let bytes_read = if test.is_some_and(|t| t.word_range().is_none()) {
+                    0
+                } else {
+                    bytes.len()
+                };
+                log.record("decode/integer", range.len() as i64, 0, bytes_read as i64);
+            }
             match width {
                 0 => {
                     if test.is_none_or(|t| t.passes(Some(base))) {
@@ -312,6 +321,7 @@ impl WholeFold {
         range: Range<usize>,
         accs: &mut [Acc],
         meter: &mut Meter,
+        log: Option<&paths::PathLog>,
     ) -> Option<usize> {
         let n = range.len() as i64;
         self.fold_cost = 0;
@@ -363,7 +373,7 @@ impl WholeFold {
                         self.fold_cost +=
                             col.reduce_exact(node, range.clone(), None, None, accs)?;
                     } else {
-                        col.reduce(node, range.clone(), self.test.as_ref());
+                        col.reduce(node, range.clone(), self.test.as_ref(), log);
                     }
                 }
             }

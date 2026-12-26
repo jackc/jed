@@ -393,12 +393,26 @@ pub(crate) struct StreamingScan {
 }
 
 impl crate::cursor::RowStream for StreamingScan {
+    fn paths(&self) -> &[crate::ExecutionPath] {
+        self.engine.execution_paths()
+    }
+
     fn finish_plan(&mut self, plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>) {
-        let Some(plan) = plan else { return };
         // Every candidate either failed the filter, was a duplicate, or
         // advanced passed (including OFFSET). No extra counter on a hit.
         let kept = self.passed + self.duplicates;
         let visited = kept + self.rejected;
+        if self.engine.paths.is_some() {
+            let label = match self.scan {
+                StreamingFeed::Point(_) => "scan/point",
+                StreamingFeed::Range(_) => "scan/stream",
+            };
+            self.engine.observe_path(label, visited, visited, -1);
+            if self.plan.filter.is_some() {
+                self.engine.observe_path("filter/row", visited, 0, 0);
+            }
+        }
+        let Some(plan) = plan else { return };
         let scan_cost = self.access_cost + visited * COSTS.storage_row_read;
         let nodes = std::rc::Rc::make_mut(plan);
         let last = nodes.len().saturating_sub(1);
@@ -679,6 +693,10 @@ pub(crate) enum BufState {
 }
 
 impl crate::cursor::RowStream for BufferedScan {
+    fn paths(&self) -> &[crate::ExecutionPath] {
+        self.engine.execution_paths()
+    }
+
     fn finish_plan(&mut self, plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>) {
         if let Some(mut p) = self.engine.explain_actual.take() {
             if let BufState::Pipeline(pipe) = &self.state {
@@ -1138,6 +1156,10 @@ pub(crate) enum DeferredState {
 }
 
 impl crate::cursor::RowStream for DeferredResult {
+    fn paths(&self) -> &[crate::ExecutionPath] {
+        self.engine.execution_paths()
+    }
+
     fn finish_plan(&mut self, plan: &mut Option<std::rc::Rc<[crate::PlanNode]>>) {
         if let Some(p) = self.engine.explain_actual.take() {
             *plan = self.captured.take();

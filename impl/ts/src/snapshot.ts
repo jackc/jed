@@ -1633,6 +1633,8 @@ export type SavepointFrame = {
 export type SessionOptions = {
   /** Include the selected read plan and estimates in Rows.stats. */
   capturePlan?: boolean;
+  /** Collect bounded execution kernel diagnostics in Rows.stats at clean EOF. */
+  capturePaths?: boolean;
   // Typed extension values fixed for this session (session.md §6.1).
   bindings?: readonly SessionBinding[];
   maxScalarBytes?: bigint;

@@ -135,6 +135,9 @@ func blockingFilter(rows *rowSpool, p *selectPlan, env *evalEnv, m *costMeter, o
 			}
 		}
 	}
+	if p.postJoinFilter() != nil && filtered.native == nil {
+		own.db.paths.add("filter/row", rows.count, 0, 0)
+	}
 	if filtered.native == nil {
 		err = rows.each(func(row storedRow) error {
 			if err := m.PollStep(); err != nil {
@@ -245,6 +248,8 @@ func (db *engine) scanBlockingBase(p *selectPlan, i int, env *evalEnv, m *costMe
 	// this plan, so it is never reconstructed and enters the spool as NULL. The scan block was charged
 	// above from the same bound and mask.
 	var scratch storedRow
+	coverage := db.paths.newLeafCoverage()
+	leaf = coverage.measure(leaf, "scan/column")
 	read, _, err := store.rows.foldScanWithLeaf(b, store.scanSrc(), leaf, func(n *pnode, ri int) error {
 		if err := m.Step(); err != nil {
 			return err
@@ -284,6 +289,8 @@ func (db *engine) scanBlockingBase(p *selectPlan, i int, env *evalEnv, m *costMe
 	if err != nil {
 		return nil, err
 	}
+	coverage.publish(db.paths)
+	db.paths.remainder(coverage, read, "scan/row", "fallback/scan", true)
 	db.explainActual.scan(i, int64(read), out.count)
 	return out, nil
 }
@@ -442,6 +449,7 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 		return emitter{}, err
 	}
 	if rows != nil {
+		db.paths.add("join/aggregate", -1, -1, -1)
 		own.adopt(rows)
 	} else {
 		n := len(p.rels)
@@ -534,6 +542,7 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 					return emitter{}, err
 				}
 				if ok {
+					db.paths.add("group/typed", rows.count, 0, -1)
 					if result.reader != nil {
 						rows.close()
 						return result.emit(p, env, m, own, &escaped)
@@ -923,10 +932,13 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 		copy(order, p.phys.relationOrder)
 	}
 	if physical && count == n-1 && streamIndexedChain(p, order) {
+		db.paths.join(false, true, inputs[order[0]].count)
 		return db.blockingIndexedChain(p, inputs[order[0]], env, work, m, own.spool())
 	}
 	if n == 2 && count == 1 && p.phys.hashJoin != nil && inputs[0].native != nil && inputs[1].native != nil && (p.joins[0].kind == joinInner || p.joins[0].kind == joinLeft && order[0] == 0) {
+		probes := inputs[order[0]].count
 		if out, err := db.joinTyped(p, inputs, order, env, m, own); err != nil || out != nil {
+			db.paths.join(true, false, probes)
 			if out != nil && db.explainActual != nil {
 				count := out.count
 				if out.pairs != nil {
@@ -1048,6 +1060,7 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 		}
 		old := rows
 		rows = next
+		db.paths.join(hash != nil, p.phys.relINLBounds[inner] != nil, old.count)
 		db.explainActual.joinStep(p, position, hash != nil, next.count, m.Accrued, work)
 		inputs[inner].close()
 		inputs[inner] = own.spool()
@@ -1338,6 +1351,7 @@ func (db *engine) boundedJoinTopN(p *selectPlan, own *blockingOwner, env *evalEn
 	if driver != nil {
 		db.explainActual.scan(order[0], probes, probes)
 	}
+	db.paths.join(hash != nil, p.phys.relINLBounds[inner] != nil, probes)
 	db.explainActual.streamJoin(hash != nil, table != nil, probes, joined, passed)
 	root := selectActualRootNode(p)
 	for _, i := range order {

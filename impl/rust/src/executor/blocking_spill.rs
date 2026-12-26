@@ -190,6 +190,7 @@ impl Engine {
         };
         let (visited, _, scanned) = store.fold_scan_masked(&bound, &mut visit);
         scanned?;
+        self.observe_path("scan/row", visited as i64, visited as i64, -1);
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             profile.observe_scan(ri, visited, out.len());
         }
@@ -208,6 +209,7 @@ impl Engine {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<RowSpool> {
+        self.observe_path("sort/full", rows.len() as i64, -1, -1);
         crate::executor::charge_order_input(meter, plan, rows.len());
         // Finish expression evaluation for every row before collation decoration can fail.
         let mut decorated = self.blocking_spool();
@@ -363,6 +365,9 @@ impl Engine {
         }
         // After a pushdown only the residual remains (planner.md §3.2).
         let filter = plan.post_join_filter();
+        if filter.is_some() {
+            self.observe_path("filter/row", rows.len() as i64, 0, 0);
+        }
         if filter.is_some() || meter.query_memory_active() || meter.has_cancellation() {
             let mut filtered = self.blocking_spool();
             let mut scan = rows.into_reader()?;
@@ -390,6 +395,7 @@ impl Engine {
             rows = self.blocking_window(plan, rows, env, meter)?;
         }
         if plan.is_agg {
+            self.observe_row_fold(!plan.group_keys.is_empty(), rows.len());
             rows = self.blocking_aggregate(plan, rows, env, meter)?;
         }
         Ok(rows)
@@ -697,6 +703,11 @@ impl Engine {
                 }
             }
         }
+        self.observe_join(
+            table.is_some(),
+            plan.phys.rel_inl_bounds[inner].is_some(),
+            probes,
+        );
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let root = select_actual_root_node(plan);
             if driver.is_some() {
@@ -875,6 +886,7 @@ impl Engine {
             && plan.filter.get().is_none_or(rewrite::pushdown_safe)
         {
             let input = std::mem::replace(&mut inputs[driver], self.blocking_spool());
+            self.observe_join(false, true, input.len());
             return self.indexed_join_chain(plan, input, env, rel_work, meter);
         }
         // Each join evaluates only its residual ON after an ON pushdown (planner.md §3.3).
@@ -902,6 +914,11 @@ impl Engine {
             } else {
                 None
             };
+            self.observe_join(
+                hash.is_some(),
+                plan.phys.rel_inl_bounds[inner].is_some(),
+                rows.len(),
+            );
             let table = hash
                 .map(|hash| {
                     SpillHashTable::build(

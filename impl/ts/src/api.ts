@@ -8,6 +8,8 @@ import type { Statement } from "./ast.ts";
 import type { SessionState } from "./session.ts";
 import { throwIfAborted } from "./cancel.ts";
 import { Cursor } from "./cursor.ts";
+import { type ExecutionPath, noPaths, type PathProfile } from "./execution_paths.ts";
+export type { ExecutionPath } from "./execution_paths.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import { runSync, type Steps } from "./execution.ts";
 import {
@@ -111,6 +113,8 @@ export type ExecutionStats = {
   readonly actualRows: number;
   readonly actualCost: bigint;
   readonly complete: boolean;
+  /** Physical kernels visited, when requested, after clean exhaustion. */
+  readonly paths: readonly ExecutionPath[];
   /** The first node holds the statement estimates. Empty if unavailable or disabled. */
   readonly plan: readonly PlanNode[];
   /** Strict v1 scan and join choices. Empty when disabled or unsupported. */
@@ -139,12 +143,14 @@ export class Rows implements Iterable<Value[]> {
   private plan: readonly PlanNode[] | DeferredPlan;
   private readonly planChoices: readonly string[];
   private finishPlan?: (count: bigint) => readonly PlanNode[];
+  private paths: PathProfile | readonly ExecutionPath[];
 
   get stats(): ExecutionStats {
     return {
       actualRows: this.delivered,
       actualCost: this.cost,
       complete: this.exhausted,
+      paths: "finish" in this.paths ? noPaths : this.paths,
       planChoices: this.planChoices,
       plan: "length" in this.plan ? this.plan : (this.plan.plan ?? noPlan),
     };
@@ -155,6 +161,7 @@ export class Rows implements Iterable<Value[]> {
       if (!this.stopped && !this.exhausted) {
         if (this.finishPlan) this.plan = this.finishPlan(BigInt(this.delivered));
         this.finishPlan = undefined;
+        if ("finish" in this.paths) this.paths = this.paths.finish();
         this.exhausted = true;
       }
       return { done: true, value: undefined };
@@ -186,7 +193,9 @@ export class Rows implements Iterable<Value[]> {
     plan: readonly PlanNode[] | DeferredPlan = noPlan,
     finishPlan?: (count: bigint) => readonly PlanNode[],
     planChoices: readonly string[] = noChoices,
+    paths?: PathProfile,
   ) {
+    this.paths = paths ?? noPaths;
     this.planChoices = planChoices;
     this.plan = plan;
     this.finishPlan = finishPlan;
@@ -382,6 +391,7 @@ function* queryStmtSteps(
           scanned.plan,
           scanned.finishPlan,
           scanned.planChoices,
+          scanned.paths,
         ),
       );
     }
@@ -395,6 +405,8 @@ function* queryStmtSteps(
           null,
           deferred.plan,
           deferred.finishPlan,
+          undefined,
+          deferred.paths,
         ),
       );
     }

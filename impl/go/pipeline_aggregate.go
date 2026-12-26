@@ -256,6 +256,13 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		} else {
 			fr.lo += n
 		}
+		if c.eng.paths != nil && dest == nil {
+			if groups != nil {
+				c.eng.paths.add("group/typed", int64(kept), 0, -1)
+			} else {
+				c.eng.paths.add("aggregate/typed", int64(kept), 0, -1)
+			}
+		}
 		tools.pipelineBatches++
 		if kept != 0 {
 			switch {

@@ -242,6 +242,9 @@ export type MeterMark = {
 // bigint for i64 parity with the Rust/Go cores — a number is f64, which loses integer precision
 // above 2^53 and would silently diverge (CLAUDE.md §8).
 export class Meter {
+  // Observations survive a discarded execution attempt. Never inspect
+  // them when choosing kernels or deciding resource admission.
+  declare paths?: import("./execution_paths.ts").PathProfile;
   // nested is the total of this meter's nested charges (chargeNested): a scratch meter's caller
   // forwards it, so a subquery that unmetered work runs on first use still charges the statement
   // (cost.md "Subqueries").

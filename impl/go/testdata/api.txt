@@ -298,9 +298,15 @@ field EngineKernelInfo.Volatility Volatility
 field EngineKernelSlot.Classes []string
 field EngineKernelSlot.Polymorphic string
 field EngineKernelSlot.Types []string
+field ExecutionPath.Calls int64
+field ExecutionPath.DecodedBytes int64
+field ExecutionPath.MaterializedRows int64
+field ExecutionPath.Path string
+field ExecutionPath.Rows int64
 field ExecutionStats.ActualCost int64
 field ExecutionStats.ActualRows int64
 field ExecutionStats.Complete bool
+field ExecutionStats.Paths []ExecutionPath
 field ExecutionStats.Plan []PlanNode
 field ExecutionStats.PlanChoices []string
 field HostColumn.Name string
@@ -427,6 +433,7 @@ field SessionOptions.AllowDDL *bool
 field SessionOptions.AllowHostKernels *bool
 field SessionOptions.AllowTempDDL *bool
 field SessionOptions.Bindings []SessionBinding
+field SessionOptions.CapturePaths bool
 field SessionOptions.CapturePlan bool
 field SessionOptions.DefaultPrivileges *PrivilegeSet
 field SessionOptions.LifetimeMaxCost int64
@@ -862,6 +869,7 @@ type EngineKernelInfo struct
 type EngineKernelSlot struct
 type Environment struct
 type EnvironmentBuilder struct
+type ExecutionPath struct
 type ExecutionStats struct
 type GinSearchMode int
 type HostAggregate struct

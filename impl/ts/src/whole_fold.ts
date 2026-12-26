@@ -58,6 +58,7 @@ class Column {
     offsets: Uint8Array | null,
     selected: number,
     decoded: Float64Array,
+    meter: Meter,
   ): boolean {
     const c = this.index;
     const packed = n.packed;
@@ -89,6 +90,7 @@ class Column {
           lo = Math.min(lo, x);
           hi = Math.max(hi, x);
         }
+        meter.paths?.record("decode/integer", size, 0, size * 4);
         this.count = size;
         this.sum = sum - 0x80000000 * size;
         this.lo = lo - 0x80000000;
@@ -107,7 +109,7 @@ class Column {
       length = presentRows(packed.payload, region.bitmap, first, end, rows);
     }
     const batch = region && sample === 255 && length * 2 >= end - first;
-    if (batch && !decodeWindow(packed, c, first, end, decoded)) return false;
+    if (batch && !decodeWindow(packed, c, first, end, decoded, meter)) return false;
     let count = 0;
     let sum = 0;
     let lo = Infinity;
@@ -128,6 +130,7 @@ class Column {
       lo = Math.min(lo, x);
       hi = Math.max(hi, x);
     }
+    if (!batch && length) meter.paths?.record("decode/integer", length, 0);
     this.count = count;
     this.sum = sum;
     this.lo = lo;
@@ -253,7 +256,7 @@ class WholeFold {
       for (const col of this.columns) {
         const xs = inputs.get(col.index);
         if (!xs) {
-          if (!col.reduce(n, first, end, null, rows, kept, this.decoded)) return -1;
+          if (!col.reduce(n, first, end, null, rows, kept, this.decoded, meter)) return -1;
           continue;
         }
         let count = 0,
@@ -278,12 +281,13 @@ class WholeFold {
       n.packed &&
       reducePair(n.packed, first, end, this.columns[0]!, this.columns[1]!, this.pair)
     ) {
+      meter.paths?.record("decode/integer", size, 0, size * 8);
       kept = this.columns[0]!.count;
     } else {
       for (let j = 0; j < this.columns.length; j++) {
         const col = this.columns[j]!;
         const test = j === 0 ? this.test : null;
-        if (!col.reduce(n, first, end, test, this.offsets, kept, this.decoded)) return -1;
+        if (!col.reduce(n, first, end, test, this.offsets, kept, this.decoded, meter)) return -1;
         if (test) kept = col.count;
       }
     }
@@ -299,7 +303,7 @@ class WholeFold {
         const next = { sumDec, sumN, sumNS, sumHigh };
         const xs =
           this.selection?.inputs.get(item.col) ??
-          (kept * 2 >= size && decodeWindow(n.packed, item.col, first, end, this.decoded)
+          (kept * 2 >= size && decodeWindow(n.packed, item.col, first, end, this.decoded, meter)
             ? this.decoded
             : undefined);
         const read = xs ? undefined : n.packed.bindNumSlot(item.col);

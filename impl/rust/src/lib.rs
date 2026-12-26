@@ -126,7 +126,7 @@ pub mod sim;
 // lower-level single-threaded handle the in-repo conformance bin and the Ruby/WASM C-ABI wraps build
 // on (CLAUDE.md §2 — wrapping the Rust core wraps at this level); it stays public for them, but new
 // embedders should reach for Database/Session. `execute`/`execute_params` are its one-shot helpers.
-pub use api::{ExecutionStats, PlanNode, PreparedStatement, Rows, Transaction};
+pub use api::{ExecutionPath, ExecutionStats, PlanNode, PreparedStatement, Rows, Transaction};
 pub use cancel::CancellationToken;
 pub use crypto::{Argon2Params, Credential};
 pub use decimal::Decimal;

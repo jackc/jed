@@ -188,7 +188,9 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             }
             Ok(p.left > 0)
         })?;
+    engine.observe_path("project/typed", scanned as i64, 0, -1);
     if declined {
+        engine.observe_path("fallback/project", -1, -1, -1);
         meter.rewind(mark);
         return Ok(None);
     }
@@ -284,6 +286,16 @@ pub(super) fn consume(
         return Ok(None);
     }
     meter.release_query(a.held);
+    env.exec.observe_path(
+        if plan.group_keys.is_empty() {
+            "aggregate/typed"
+        } else {
+            "group/typed"
+        },
+        data.len as i64,
+        0,
+        -1,
+    );
     if env.exec.explain_actual.borrow().is_some() {
         let producers = producers(plan);
         let stages = producers.iter().map(|s| s.plan).collect::<Vec<_>>();

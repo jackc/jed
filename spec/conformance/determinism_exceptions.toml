@@ -18,6 +18,16 @@
 #   reason        why the non-determinism is intrinsic (not an accidental artifact)
 
 [[exception]]
+id           = "native-execution-paths"
+surface      = "Opt-in cursor diagnostics ExecutionStats.paths (api.md, Native execution paths)"
+class        = "I"
+drops        = ["G2", "G3"]
+blast_radius = "Only physical kernel labels and their local counters. Plan, EXPLAIN, estimates, costs, rows, errors, memory limits, scheduling and stored bytes stay exact. No optimizer or SQL expression can read these diagnostics."
+test         = "Host API lifecycle and path tests, plus bench:instrumentation compares paths with and without plan capture per core and checks logical profiles, costs and answers across cores."
+status       = "ratified"
+reason       = "These counters identify the actual implementation and work performed. A packed fold and a row loop can implement the same logical operator."
+
+[[exception]]
 id           = "interrupted-query-scratch-peak"
 surface      = "Internal query-memory high-water mark on 54P01 and 54P02 (memory.md §9)"
 class        = "P"

@@ -3,6 +3,7 @@
 require "tmpdir"
 require "stringio"
 require_relative "lib/bench_cost_report"
+require_relative "lib/bench_paths"
 
 def check(condition, message)
   raise message unless condition
@@ -122,6 +123,20 @@ Dir.mktmpdir do |dir|
   nodes = [[0, 1, 38, 38, "Limit", "limit=1"], [1, 1, 35, 35, "Join", ""],
            [2, 1, 8, 8, "Scan a", ""], [2, 1, 22, 22, "Scan b", ""]]
   nodes.each { |row| row << [1, 1, 0, 1, -1, -1] }
+  paths = [["scan/point", 1, 1, 1, -1]]
+  [["stats", [], []], ["paths", [], paths], ["plan_paths", nodes, paths]].each do |mode, plan, observed|
+    samples = [[1, 38, observed]]
+    File.write(path, JSON.generate(["x", plan, samples]) + "\n")
+    check(BenchPaths.verify(path, mode, {"x" => nodes}) == {"x" => samples}, "verified #{mode}")
+  end
+  File.write(path, JSON.generate(["x", [], [[1, 39, paths]]]) + "\n")
+  rejected("changed totals") { BenchPaths.verify(path, "paths", {"x" => nodes}) }
+  rejected("changed plan") { BenchPaths.verify(path, "plan_paths", {"x" => nodes}) }
+  rejected("lost early join exit") { BenchPaths.check_control("join_inl_topn", [["join/index", 1, 1000, 0, -1]], "x") }
+  [paths * 2, [["bogus", 1, 1, 1, -1]], [["scan/point", 0, 1, 1, -1]],
+   [["scan/point", 1, 1, 1, -2]]].each do |bad|
+    rejected("invalid execution paths") { BenchPaths.check_paths(bad, "x") }
+  end
   parents, own = BenchCost.operator_costs(nodes)
   check(parents == [nil, 0, 1, 1] && own == [3, 5, 8, 22] && own.sum == 38, "own cost attribution")
   check(BenchCost.operator_costs([nodes[2].dup.tap { |r| r[0] = 0 }, nodes[1]]).last.nil?, "negative residual")

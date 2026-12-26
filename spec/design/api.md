@@ -906,6 +906,56 @@ latest worker reading, which can include prefetched rows. The optional plan trav
 with cursor metadata or the first deferred batch. Final actuals travel at EOF. Omit it if it would
 exceed the transport byte budget. Never change batching or reject a query for it.
 
+### Native execution paths
+
+Set the independent session option `capture_paths` (default false) to collect
+physical execution diagnostics. It works alone or alongside `capture_plan`.
+After clean exhaustion, `ExecutionStats.paths` contains one `ExecutionPath`
+per observed path, aggregated across this execution only. Disabled, unsupported,
+incomplete and failed executions return an empty sequence. Preserve the snapshot
+after close, across subsequent prepared executions and on detached worker results.
+Worker transport may omit oversized metadata under the same rules as plans.
+
+Each entry has a stable `path` label and nonnegative 64-bit `calls` (visits to
+that kernel or dispatch boundary). Three additional signed 64-bit counters
+use −1 for unavailable observations, including partial coverage within one
+label. `rows` counts inputs actually processed there. `materialized_rows`
+counts row tuples constructed there, including scratch rows, excluding borrowed
+columns and final host delivery. `decoded_bytes` counts encoded payload bytes
+consumed by a measured decoder, excluding headers, padding, cache reads
+and repeated use of decoded values. Report zero only when known. No extra
+decode, sizing walk, page fetch or replay is allowed for diagnostics.
+
+Use the finite [path vocabulary](execution-paths.json). A row can pass through
+multiple stages. Never add stage totals to infer statement cardinality or I/O.
+Record actual dispatch, including mixed kernels and fallback to row processing.
+Count work done by discarded attempts if observed, even when speculative cost
+charges roll back. Keep storage bounded by the vocabulary, independent of row
+count and plan size. No per-row event log, SQL text, values or host timings.
+Prefer local batch counts and one merge per window or operator.
+
+| Label family | Observation |
+|---|---|
+| `scan/*` | Access or delivery mechanism, including point, range, secondary index, covering index, metadata, streaming, column and row scans. |
+| `filter/*`, `project/*`, `aggregate/*`, `group/*` | Consumer dispatch. `packed` operates on packed windows, `typed` uses typed batches, `column` reads columns directly and `row` uses the row evaluator. Fused kernels may report only the enclosing consumer. |
+| `join/*` | Actual hash, index, nested or fused aggregate join. Where reported, rows count outer or probe inputs. |
+| `sort/*` | Bounded top-k or full sorting. |
+| `decode/integer` | Integer windows consumed by instrumented decoders. Shared lanes count once. Column slots count separately when reading multiple columns. |
+| `fallback/*` | The named stage declined a specialization or handed off its remaining input. A generic path chosen directly need not emit a fallback. |
+
+The sequence follows first observation order. A visit can represent a window,
+a leaf or an operator invocation. Do not infer execution order or compare
+call granularity across implementations. Known counts saturate at the signed
+64-bit maximum. Coverage is local to observed sites.
+An absent entry gives no count for that mechanism. In particular the integer
+decoder does not measure bytes for text, array or spill processing.
+
+These are implementation diagnostics like a CPU profile. Physical kernels and
+their counters can differ across builds and cores. The instrumentation is
+write-only during execution. It must never influence planning, prepared reuse,
+kernel eligibility, cancellation, spill, charging, logical profiles or SQL
+results. Keep EXPLAIN output and plan replay independent of it.
+
 ## 5. Parameters (`$N`)
 
 A bind parameter is `$` followed by a 1-based decimal index (`$1`, `$2`, …; grammar.md §5,

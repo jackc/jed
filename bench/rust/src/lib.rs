@@ -477,6 +477,29 @@ pub struct CostNode(
     pub [i64; 6],
 );
 
+/// One untimed read's delivered rows, metered cost and physical path counters.
+pub struct Observation(pub i64, pub i64, pub Vec<jed::ExecutionPath>);
+
+impl Observation {
+    fn json(&self) -> String {
+        let paths = self
+            .2
+            .iter()
+            .map(|p| {
+                format!(
+                    "[{},{},{},{},{}]",
+                    json_string(p.path),
+                    p.calls,
+                    p.rows,
+                    p.materialized_rows,
+                    p.decoded_bytes
+                )
+            })
+            .collect::<Vec<_>>();
+        format!("[{},{},[{}]]", self.0, self.1, paths.join(","))
+    }
+}
+
 // Plan details can contain SQL identifiers, quotes and control characters.
 fn json_string(s: &str) -> String {
     use std::fmt::Write;
@@ -497,7 +520,13 @@ fn json_string(s: &str) -> String {
 /// authored (a driver that needs ?N rewrites it itself) and stores the statement
 /// internally in consecutive slots starting at zero. rusqlite re-prepares via its cache.
 pub trait Engine {
-    fn cost_probe(&mut self, _slot: usize, _sql: &str, _args: &[Arg]) -> BoxResult<Vec<CostNode>> {
+    fn cost_probe(
+        &mut self,
+        _slot: usize,
+        _sql: &str,
+        _args: &[Arg],
+        _observations: &mut Vec<Observation>,
+    ) -> BoxResult<Vec<CostNode>> {
         Err("cost profiling requires Jed".into())
     }
     fn exec(&mut self, sql: &str) -> BoxResult<()>;
@@ -734,12 +763,13 @@ fn run_one(
             eng.prepare(&step.sql)?;
         }
         let mut nodes = Vec::new();
+        let mut observations = Vec::new();
         for _ in 0..b.iterations {
             let params = stream.next_args();
             for (slot, step) in b.steps.iter().enumerate() {
                 let args: Vec<_> = step.args.iter().map(|&j| params[j].clone()).collect();
                 for CostNode(depth, n, est, cost, name, detail, counts) in
-                    eng.cost_probe(slot, &step.sql, &args)?
+                    eng.cost_probe(slot, &step.sql, &args, &mut observations)?
                 {
                     nodes.push(format!(
                         "[{depth},{n},{est},{cost},{},{},{counts:?}]",
@@ -749,7 +779,16 @@ fn run_one(
                 }
             }
         }
-        println!("[{},[{}]]", json_string(&b.name), nodes.join(","));
+        let extra = if observations.is_empty() {
+            String::new()
+        } else {
+            let samples = observations
+                .iter()
+                .map(Observation::json)
+                .collect::<Vec<_>>();
+            format!(",[{}]", samples.join(","))
+        };
+        println!("[{},[{}]{extra}]", json_string(&b.name), nodes.join(","));
         return Ok(None);
     }
     // A scratch write table is built by setup_sql, so its expected post-run count starts from the

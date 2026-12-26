@@ -170,6 +170,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   [EXPLAIN ANALYZE](spec/design/explain.md) share inclusive operator charges.
 - [x] Compare estimated and [observed operator rows](spec/design/explain.md#31-actual-cardinalities)
   in native capture, verbose ANALYZE and the cost benchmarks.
+- [x] Expose [native execution paths](spec/design/api.md#native-execution-paths)
+  independently of plan capture and [measure their overhead](spec/design/benchmarks.md#native-cursor-instrumentation-overhead)
+  under cost and memory limits.
 - [x] Collect native operator profiles alongside separate cost-limited timings
   in the [cost benchmarks](spec/design/benchmarks.md#cost-calibration).
 - [x] First calibration of the [shared work model](spec/design/cost.md#one-model-of-logical-work)

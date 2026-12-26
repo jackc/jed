@@ -73,7 +73,7 @@ func main() {
 		SELECT p.project_name, count(*) AS n
 		FROM backlog JOIN projects p ON p.id = backlog.project_id
 		GROUP BY p.project_name ORDER BY p.project_name`
-	session, err := db.Session(jed.SessionOptions{MaxCost: 100000, CapturePlan: true})
+	session, err := db.Session(jed.SessionOptions{MaxCost: 100000, CapturePlan: true, CapturePaths: true})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -95,6 +95,9 @@ func main() {
 
 	stats := byName.Stats()
 	if stats.Complete {
+		for _, p := range stats.Paths {
+			fmt.Println(p.Path, p.Calls, p.Rows, p.MaterializedRows, p.DecodedBytes)
+		}
 		for _, op := range stats.Plan {
 			// Detail identifies the index probe, if any, under a nested loop.
 			fmt.Println(op.Node, op.Detail, op.EstimatedRows, op.ActualRows, op.EstimatedCost, op.ActualCost)

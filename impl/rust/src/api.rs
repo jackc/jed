@@ -203,6 +203,21 @@ impl PlanNode {
     }
 }
 
+/// One observed physical executor path. Stages can overlap. Counts other
+/// than calls are -1 when this kernel cannot report complete measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionPath {
+    /// Physical kernel or dispatch boundary, independent of the logical plan.
+    pub path: &'static str,
+    pub calls: i64,
+    /// Inputs processed, including inputs later filtered out.
+    pub rows: i64,
+    /// Input or intermediate tuples constructed, excluding host delivery.
+    pub materialized_rows: i64,
+    /// Encoded payload consumed by this decoder, excluding headers.
+    pub decoded_bytes: i64,
+}
+
 /// A snapshot of ordinary cursor execution. Complete means clean exhaustion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionStats<'a> {
@@ -214,6 +229,8 @@ pub struct ExecutionStats<'a> {
     pub plan: &'a [PlanNode],
     /// Replayable root decisions. Empty when capture is disabled or unsupported.
     pub plan_choices: &'a [String],
+    /// Physical diagnostics when capture_paths is enabled, after clean EOF.
+    pub paths: &'a [ExecutionPath],
 }
 
 impl Rows {
@@ -224,6 +241,10 @@ impl Rows {
             actual_cost: self.cost(),
             complete: self.exhausted,
             plan_choices: &self.plan_choices,
+            paths: match &self.cursor {
+                Cursor::Streaming(stream) if self.exhausted => stream.paths(),
+                _ => &[],
+            },
             plan: self
                 .plan
                 .as_deref()

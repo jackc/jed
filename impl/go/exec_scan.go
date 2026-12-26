@@ -58,7 +58,12 @@ func (db *engine) snapshotEngine() *engine {
 	s.pendingCurrval = nil
 	s.pendingLastName = ""
 	s.tempCommitted = tempSnap
+	paths := db.paths
+	if paths == nil && s.capturePaths {
+		paths = &pathCapture{}
+	}
 	return &engine{
+		paths:     paths,
 		committed: mainSnap,
 		session:   s,
 		pageSize:  db.pageSize,
@@ -612,6 +617,10 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 	}
 	var subqueryCost int64
 	if doFold {
+		if db.session.capturePaths && db.paths == nil {
+			db.paths = &pathCapture{}
+			defer func() { db.paths = nil }()
+		}
 		if err := db.foldUncorrelatedInSelect(sp, bound, cteCtx{}, &subqueryCost); err != nil {
 			return nil, false, err
 		}
@@ -695,8 +704,8 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 				cur.trySelection = sp.filter != nil || !projectsOnlyColumns(sp)
 			}
 		}
-		rows := &Rows{plan: captured, columnNames: sp.columnNames, columnTypes: resultTypes}
-		if len(captured) > 0 {
+		rows := &Rows{paths: snap.paths, plan: captured, columnNames: sp.columnNames, columnTypes: resultTypes}
+		if len(captured) > 0 || snap.paths != nil {
 			rows.direct = cur
 			cur.profile = &pipelineCosts{scanCost: meter.Accrued - subqueryCost}
 			if profile != nil {
@@ -731,7 +740,7 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 		rng:    snap.session.statementRng(),
 		meter:  meter,
 	}
-	return &Rows{profile: profile, plan: captured, columnNames: sp.columnNames, columnTypes: resultTypes, cursor: c}, true, nil
+	return &Rows{paths: snap.paths, profile: profile, plan: captured, columnNames: sp.columnNames, columnTypes: resultTypes, cursor: c}, true, nil
 }
 
 // streamingCursor is the lazy pull pipeline behind a streaming Rows cursor (spec/design/streaming.md
@@ -980,6 +989,9 @@ func (c *streamingCursor) costAccrued() int64 { return c.meter.Accrued }
 // close marks the cursor done; the pinned snapshot is owned by eng/scan and reclaimed by the GC, and
 // the watermark deregister (if any) lives on the Rows (streaming.md §5). Idempotent.
 func (c *streamingCursor) close() {
+	if c.profile != nil && c.eng.paths != nil {
+		c.eng.paths.stream(c)
+	}
 	c.done = true
 	c.plan.closeExistenceJoins()
 	c.input = nil
@@ -1283,7 +1295,7 @@ func (db *engine) tryDeferredQuery(stmt statement, params []Value, sc *stmtCache
 	if db.session.capturePlan {
 		c.eng.explainActual = newActualCostProfile()
 	}
-	return &Rows{profile: c.eng.explainActual, columnNames: names, columnTypes: types, cursor: c}, true, nil
+	return &Rows{paths: c.eng.paths, profile: c.eng.explainActual, columnNames: names, columnTypes: types, cursor: c}, true, nil
 }
 
 // deferredColumnMeta resolves the output column names + type names of a top-level set operation /
@@ -1601,14 +1613,25 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		if !b.isPoint() {
 			if typed, selection := bindStreamingScan(plan, store, env, offset); typed != nil || selection != nil {
 				scan := store.storeScan(b, reverse)
-				if db.explainActual != nil {
+				if db.explainActual != nil || db.paths != nil {
 					prof := &pipelineCosts{}
 					if typed != nil {
 						typed.profile = prof
 					} else {
 						selection.profile = prof
 					}
-					defer func() { filterWork += prof.filterCost; outputWork += prof.outputCost; scanned += prof.scanned }()
+					defer func() {
+						filterWork += prof.filterCost
+						outputWork += prof.outputCost
+						scanned += prof.scanned
+						if db.paths != nil && prof.batched > 0 {
+							if typed != nil {
+								db.paths.add("project/typed", prof.batched, 0, -1)
+							} else {
+								db.paths.add("filter/column", prof.batched, 0, -1)
+							}
+						}
+					}()
 				}
 				var input storedRow
 				for {
@@ -1814,6 +1837,13 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 					break
 				}
 			}
+		}
+	}
+	if db.paths != nil {
+		if sb != nil && (sb.index != nil || sb.indexSet != nil) {
+			db.paths.add("scan/index", scanned, scanned, -1)
+		} else {
+			db.paths.add("scan/stream", scanned, -1, -1)
 		}
 	}
 	db.explainActual.selection(scanned, passed+duplicates)
@@ -2065,6 +2095,7 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 			return selectResult{}, err
 		}
 	}
+	db.paths.add("scan/index", scanned, scanned, -1)
 	db.explainActual.selection(scanned, passed+duplicates)
 	if plan.distinctOn > 0 {
 		db.explainActual.output("Distinct", passed)
@@ -2156,6 +2187,13 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 		}
 	}
 	total := input.total
+	if db.paths != nil {
+		if input.heap != nil || collated && plan.phys.topK != nil {
+			db.paths.add("sort/top-k", total, -1, -1)
+		} else {
+			db.paths.add("sort/full", total, -1, -1)
+		}
+	}
 	db.explainActual.selection(int64(input.read), total)
 	var sorted *sortedRows
 	switch {
@@ -2476,6 +2514,7 @@ func (db *engine) execStreamingJoin(plan *selectPlan, env *evalEnv, meter *costM
 	if driver != nil {
 		db.explainActual.scan(outerOrdinal, probes, probes)
 	}
+	db.paths.join(plan.phys.hashJoin != nil, rightINL, probes)
 	db.explainActual.streamJoin(plan.phys.hashJoin != nil, hashTable != nil, probes, joined, passed)
 	totalWork := meter.Accrued - profileStart
 	for _, ordinal := range []int{outerOrdinal, innerOrdinal} {
@@ -2632,6 +2671,7 @@ func (db *engine) execStreamingNWayJoin(plan *selectPlan, env *evalEnv, meter *c
 	for _, ordinal := range plan.phys.relationOrder {
 		db.explainActual.record(selectActualRelNode(plan.rels[ordinal]), relWork[ordinal])
 	}
+	db.paths.join(step.hashJoin != nil, plan.phys.relINLBounds[inner] != nil, probes)
 	db.explainActual.streamJoin(step.hashJoin != nil, table != nil, probes, joined, passed)
 	throughJoin := meter.Accrued - profileStart - filterWork - outputWork
 	joinNode := "Nested Loop"
@@ -3021,6 +3061,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		}
 	}
 	meter.Charge(costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
+	db.paths.add("scan/row", int64(len(rows)), -1, -1)
 	src := &scanSource{rows: rows, nodeCount: nodeCount}
 	// The relation's pushed WHERE conjuncts (planner.md §3.2) run on each admitted row, after its
 	// storage_row_read and before it is admitted to the join: a failing row never enters it.

@@ -37,6 +37,7 @@ type engine struct {
 	// Native plan capture and EXPLAIN ANALYZE share this checkpoint recorder.
 	// Kernel selection must never depend on whether it is installed.
 	explainActual *actualCostProfile
+	paths         *pathCapture
 	// explainMarkOnly makes the uncorrelated pass mark subqueries without running the key-bound
 	// ones, for DML EXPLAIN (markUncorrelatedForExplain).
 	explainMarkOnly bool
@@ -192,6 +193,8 @@ type estimatorTouchedRelation struct {
 type SessionOptions struct {
 	// CapturePlan includes the selected read plan, estimates and inclusive costs in Rows.Stats.
 	CapturePlan bool
+	// CapturePaths includes physical execution diagnostics in Rows.Stats after clean EOF.
+	CapturePaths bool
 	// Bindings supplies values to host functions. A duplicate key or invalid binding fails
 	// session creation with SQLSTATE 22023. See [SessionKey].
 	Bindings []SessionBinding
@@ -301,8 +304,9 @@ type sessionState struct {
 	// maxCost is the execution-cost ceiling (CLAUDE.md §13; spec/design/api.md §8), or 0 for
 	// unlimited. Bounds every statement run on this session: its Meter aborts 54P01 at a checkpoint if
 	// accrued cost reaches it. The primary guard for untrusted queries.
-	maxCost     int64
-	capturePlan bool
+	maxCost      int64
+	capturePlan  bool
+	capturePaths bool
 	// All meters and frozen cursors of one statement share this allocation account.
 	scalarBytes    *int64
 	maxScalarBytes int64
@@ -466,6 +470,7 @@ func newSessionWithOptions(opts SessionOptions, env *Environment) (sessionState,
 	s := sessionState{
 		maxCost:             opts.MaxCost,
 		capturePlan:         opts.CapturePlan,
+		capturePaths:        opts.CapturePaths,
 		maxScalarBytes:      opts.MaxScalarBytes,
 		maxQueryMemoryBytes: opts.MaxQueryMemoryBytes,
 		lifetimeMaxCost:     opts.LifetimeMaxCost,

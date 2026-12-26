@@ -478,6 +478,7 @@ impl Engine {
             flush(&mut batch, &mut totals, &mut row, m)?;
         }
         m.guard()?;
+        self.observe_path("join/aggregate", visited as i64, -1, -1);
         drop((positions, batch, totals, charge, tables, cache));
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             profile.observe_scan(driver, visited, visited);

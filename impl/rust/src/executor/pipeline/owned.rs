@@ -394,6 +394,7 @@ impl Engine {
             meter.rewind(mark);
             return Ok(None);
         }
+        self.observe_path("project/typed", visited as i64, 0, -1);
         meter.release_query(held - row_bytes * data.len as i64);
         if visible && let Some(p) = self.explain_actual.borrow_mut().as_mut() {
             p.begin_frame();
@@ -591,6 +592,7 @@ impl IntegerBlocks {
             meter.release_query(output + state)
         }
         meter.release_query(filtered);
+        env.exec.observe_path("aggregate/typed", n, 0, -1);
         if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
             p.record(select_actual_rel_node(&plan.rels[0]), scan)
                 .scan(n as usize);

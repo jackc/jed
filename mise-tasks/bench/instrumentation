@@ -1,10 +1,11 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-#MISE description="Compare native cursor stats and plan capture with resource limits enabled"
+#MISE description="Compare native cursor stats, paths and plan capture with resource limits enabled"
 #MISE depends=["bench:workloads:build"]
 #USAGE flag "--time-ms <ms>" help="Target per case and pass (default 100)"
+#USAGE flag "--verify-only" help="Check profiles and export physical paths without timing"
 
-require_relative "../../scripts/lib/bench_cost"
+require_relative "../../scripts/lib/bench_paths"
 include Tasks
 
 # Same seeds, warmup, verification prefix and maximum iterations in each mode.
@@ -21,9 +22,13 @@ cases = {
   "lateral_top_n_per_group" => [30, 2000],
   "full_scan_text_range_sum" => [3, 180],
   "order_by_limit" => [2, 180],
-  "derived_pushdown_pk" => [500, 41_000]
+  "derived_pushdown_pk" => [500, 41_000],
+  "full_scan_offset_u16_filter" => [5, 2_200],
+  "full_scan_foperand_shared" => [3, 180],
+  "control_textpred_mixed" => [3, 100],
+  "derived_pushdown_pk_residual" => [2, 32]
 }
-modes = %w[ordinary stats plan analyze]
+modes = %w[ordinary stats paths plan plan_paths analyze]
 budget = BenchRun.time_ms(ENV.fetch("usage_time_ms", "100"))
 dir = "bench/results/instrumentation-#{Tasks.stamp}"
 limits = BenchRun.limits(true, "512").to_h { |key, value| ["JED_BENCH_#{key.upcase}", value.to_s] }
@@ -41,7 +46,8 @@ BenchRun.lock do
   # ANALYZE returns the plan instead of the original result. Keep setup,
   # parameter generation, warmups and timing targets identical.
   analyzed = probes.map do |b|
-    b.except("expect_rows_per_iter").merge("sql" => "EXPLAIN (ANALYZE, VERBOSE) #{b.fetch('sql')}")
+    b.except("expect_rows_per_iter", "real_text", "unordered_rows")
+     .merge("sql" => "EXPLAIN (ANALYZE, VERBOSE) #{b.fetch('sql')}")
   end
   profiles = probes.map { |b| BenchCost.probe(b) }
   {"query" => probes, "analyze" => analyzed, "profiles" => profiles}.each do |kind, entries|
@@ -51,29 +57,20 @@ BenchRun.lock do
     BenchRun.write("#{path}/benchmarks.toml", TomlRB.dump({"schema_version" => 1, "bench" => entries}))
   end
   BenchRun.write("#{dir}/limits.json", JSON.pretty_generate(limits))
+  BenchRun.write("#{dir}/source.json", JSON.pretty_generate(BenchRun.source.merge("modes" => modes, "time_ms" => budget)))
   # Native plans aren't part of a query result's checksum. Compare the same
   # verification prefix separately, before spending time on the timed passes.
   programs = profiles.to_h { |b| [b.fetch("name"), b] }
-  expected = {}
-  BenchCost::DRIVERS.each do |driver|
-    path = "#{dir}/profiles/#{driver.key}.jsonl"
-    env = limits.merge("JED_BENCH_INSTRUMENTATION" => "plan")
-    cmd = [*driver.command, "#{dir}/profiles", "bench/data", File::NULL]
-    abort "native profile failed for #{driver.lang}" unless system(env, *cmd, out: path)
-    actual = BenchCost.profile(path, programs)
-    cases.each_key do |name|
-      nodes = actual.fetch(name)
-      expected[name] ||= nodes
-      abort "native profile mismatch for #{name} in #{path}" unless expected[name] == nodes
-    end
-  end
+  BenchPaths.collect("#{dir}/profiles", limits, programs)
+  puts "Verified plans, costs, rows and execution paths. See #{dir}/profiles/paths.tsv"
+  exit if ENV["usage_verify_only"] == "true"
   modes.length.times do |pass|
     BenchCost::DRIVERS.each do |driver|
       modes.rotate(pass).each do |mode|
         kind = mode == "analyze" ? "analyze" : "query"
         FileUtils.mkdir_p("#{dir}/#{mode}")
         path = "#{dir}/#{mode}/#{driver.lang}-#{pass}.jsonl"
-        env = limits.merge("JED_BENCH_INSTRUMENTATION" => %w[stats plan].include?(mode) ? mode : nil)
+        env = limits.merge("JED_BENCH_INSTRUMENTATION" => %w[stats paths plan plan_paths].include?(mode) ? mode : nil)
         sh(*driver.command, "#{dir}/#{kind}", "bench/data", path, env: env)
         rows = File.readlines(path).map { |line| JSON.parse(line) }
         abort "incomplete results in #{path}" unless rows.map { |r| r.fetch("bench") } == cases.keys
@@ -90,14 +87,16 @@ BenchRun.lock do
 end
 
 report = ["Median ns/op across #{modes.length} passes. Raw results in #{dir}"]
-report << (["core", "case"] + modes + modes.drop(1).map { |mode| "#{mode} vs ordinary" }).join("\t")
+comparisons = modes.drop(1).map { |mode| [mode, "ordinary"] } + [["paths", "stats"], ["plan_paths", "plan"]]
+report << (["core", "case"] + modes + comparisons.map { |mode, base| "#{mode} vs #{base}" }).join("\t")
 BenchCost::DRIVERS.each do |driver|
   cases.each_key do |name|
     medians = modes.map do |mode|
       times = samples.fetch([driver.lang, name, mode]).sort
       (times[(times.length - 1) / 2] + times[times.length / 2]) / 2.0
     end
-    changes = medians.drop(1).map { |t| format("%+.1f%%", (t / medians.first - 1) * 100) }
+    times = modes.zip(medians).to_h
+    changes = comparisons.map { |mode, base| format("%+.1f%%", (times.fetch(mode) / times.fetch(base) - 1) * 100) }
     report << ([driver.lang, name] + medians + changes).join("\t")
   end
 end

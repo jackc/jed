@@ -1234,6 +1234,16 @@ pub(super) fn inline(
         meter.rewind(mark);
         return Ok(None);
     }
+    env.exec.observe_path(
+        if plan.group_keys.is_empty() {
+            "aggregate/typed"
+        } else {
+            "group/typed"
+        },
+        fold.scanned as i64,
+        0,
+        -1,
+    );
     fold.record(env, plan, &plans, initial);
     fold.finish(plan, env, meter).map(Some)
 }
@@ -1394,6 +1404,7 @@ pub(crate) fn direct(
     } else {
         None
     };
+    let packed = integers.is_some();
     let Some(survivors) = scan_leaves(
         &mut fold,
         store,
@@ -1408,6 +1419,14 @@ pub(crate) fn direct(
         meter.rewind(mark);
         return Ok(None);
     };
+    let path = if plan.group_keys.is_empty() {
+        "aggregate/typed"
+    } else if packed {
+        "group/packed"
+    } else {
+        "group/typed"
+    };
+    env.exec.observe_path(path, fold.scanned as i64, 0, -1);
     let scan = initial + fold.scan_cost;
     let output = output::finalize(fold.groups, fold.folds, fold.totals, plan, meter)?;
     meter.release_query(fold.budget.held);
@@ -1532,6 +1551,7 @@ pub(super) fn materialized(
         }
         meter.charge(pending);
     }
+    env.exec.observe_path("group/typed", data.len as i64, 0, -1);
     fold.record(env, plan, stage.as_slice(), scan);
     fold.finish(plan, env, meter).map(Some)
 }

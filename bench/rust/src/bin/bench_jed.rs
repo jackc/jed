@@ -9,7 +9,8 @@ use jed::{
 };
 
 use jed_bench::{
-    Arg, BoxResult, Checksum, ConcurrentOutcome, Config, CostNode, Engine, main_with, read_sidecar,
+    Arg, BoxResult, Checksum, ConcurrentOutcome, Config, CostNode, Engine, Observation, main_with,
+    read_sidecar,
 };
 
 fn instrumentation() -> &'static str {
@@ -33,7 +34,8 @@ fn session_options() -> SessionOptions {
         })
     });
     SessionOptions {
-        capture_plan: instrumentation() == "plan",
+        capture_plan: matches!(instrumentation(), "plan" | "plan_paths"),
+        capture_paths: matches!(instrumentation(), "paths" | "plan_paths"),
         max_cost,
         lifetime_max_cost,
         max_query_memory_bytes,
@@ -371,7 +373,7 @@ impl Engine for JedEngine {
             if !stats.complete
                 || stats.actual_rows != n as i64
                 || stats.actual_cost != rows.cost()
-                || (instrumentation() == "plan"
+                || (matches!(instrumentation(), "plan" | "plan_paths")
                     && stats.plan.first().map(|p| (p.actual_cost, p.actual_rows))
                         != Some((stats.actual_cost, stats.actual_rows)))
             {
@@ -404,7 +406,13 @@ impl Engine for JedEngine {
         }
     }
 
-    fn cost_probe(&mut self, slot: usize, sql: &str, args: &[Arg]) -> BoxResult<Vec<CostNode>> {
+    fn cost_probe(
+        &mut self,
+        slot: usize,
+        sql: &str,
+        args: &[Arg],
+        observations: &mut Vec<Observation>,
+    ) -> BoxResult<Vec<CostNode>> {
         let mut rows = self
             .sess
             .query_prepared(&self.stmts[slot], &bind_args(args))
@@ -462,10 +470,18 @@ impl Engine for JedEngine {
             )]);
         }
         if !stats.complete
-            || stats.plan.first().map(|p| (p.actual_cost, p.actual_rows))
-                != Some((stats.actual_cost, stats.actual_rows))
+            || session_options().capture_plan
+                && stats.plan.first().map(|p| (p.actual_cost, p.actual_rows))
+                    != Some((stats.actual_cost, stats.actual_rows))
         {
             return Err(format!("missing or inconsistent native profile for {sql}").into());
+        }
+        if matches!(instrumentation(), "stats" | "paths" | "plan_paths") {
+            observations.push(Observation(
+                stats.actual_rows,
+                stats.actual_cost,
+                stats.paths.to_vec(),
+            ));
         }
         Ok(stats
             .plan

@@ -261,11 +261,12 @@ func (s *storeScan) resolveColumns(row storedRow, mask []bool) (storedRow, error
 // pointStoreScan is a one-row, row-only cursor. A spillable touched row may already be prefetched by
 // the up-front cost walk; a fixed-width point defers its one descent to first pull.
 type pointStoreScan struct {
-	store      *tableStore
-	key        []byte
-	row        storedRow
-	prefetched bool
-	done       bool
+	store        *tableStore
+	key          []byte
+	row          storedRow
+	prefetched   bool
+	materialized bool
+	done         bool
 }
 
 func (s *tableStore) pointScanDeferred(key []byte) *pointStoreScan {
@@ -284,8 +285,18 @@ func (s *pointStoreScan) next() (storedRow, bool, error) {
 	if s.prefetched {
 		return s.row, s.row != nil, nil
 	}
-	row, found, err := s.store.Get(s.key)
-	return row, found, err
+	// The same single descent as Get. Preserve whether the row was
+	// reconstructed or borrowed while the slot is still available.
+	n, i, _, err := s.store.rows.pointSlot(s.key, s.store.leafSrc())
+	if err != nil || i < 0 {
+		return nil, false, err
+	}
+	if pk, at := n.stored(i); pk != nil {
+		s.materialized = true
+		row, err := pk.row(at)
+		return row, err == nil, err
+	}
+	return n.vals[n.pi(i)], true, nil
 }
 
 func (s *pointStoreScan) resolveColumns(row storedRow, mask []bool) (storedRow, error) {

@@ -45,6 +45,7 @@ export function decodeWindow(
   first: number,
   end: number,
   out: Float64Array,
+  meter: Meter,
 ) {
   const r = p.narrowRegion(c);
   if (!r) {
@@ -56,6 +57,7 @@ export function decodeWindow(
       if (Number.isNaN(x)) return false;
       out[i - first] = x;
     }
+    meter.paths?.record("decode/integer", end - first, 0);
     return true;
   }
   const bytes = p.payload;
@@ -86,6 +88,8 @@ export function decodeWindow(
     default:
       return false;
   }
+  // The decoder above reads every word before patching the bitmap.
+  meter.paths?.record("decode/integer", n, 0, n * bw);
   for (let j = first >> 3; j < Math.ceil(end / 8); j++) {
     let bits = bytes[r.bitmap + j]!;
     while (bits) {
@@ -353,7 +357,7 @@ export function bindSelection(expr: RExpr | null, types: ColType[], params: Valu
       if (meter.pendingTrips(maxUnit * BigInt(n))) return -1;
       for (let i = 0; i < columns.length; i++) {
         const col = columns[i]!;
-        if (!decodeWindow(p, col[0], first, end, col[1])) return -1;
+        if (!decodeWindow(p, col[0], first, end, col[1], meter)) return -1;
       }
       for (let i = 0; i < strings.length; i++) if (!strings[i]!.read(p, first, end)) return -1;
       if (fused) {

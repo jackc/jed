@@ -3690,6 +3690,7 @@ export class Session {
         built.plan,
         built.finishPlan,
         built.planChoices,
+        built.paths,
       );
       rows.attachPin(() => {
         this.engine.openStreams--;

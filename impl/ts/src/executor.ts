@@ -32500,7 +32500,7 @@ export class Engine {
         ctes: EMPTY_CTE_CTX,
         exec: snap,
       };
-      const actual = plan
+      const actual = plan || meter.paths
         ? {
             examined: 0,
             kept: 0,
@@ -32515,6 +32515,7 @@ export class Engine {
         columnNames: sp.columnNames,
         columnTypes: resultTypes,
         cursor: Cursor.streaming(source),
+        paths: meter.paths,
         plan,
         planChoices,
         finishPlan:
@@ -32568,6 +32569,7 @@ export class Engine {
       columnNames: sp.columnNames,
       columnTypes: resultTypes,
       cursor: Cursor.streaming(source),
+      paths: meter.paths,
       plan,
       planChoices,
       finishPlan: plan ? (count) => snap.finishPlan(plan, meter.accrued, count) : undefined,
@@ -32754,6 +32756,7 @@ export class Engine {
     };
     return {
       columnNames, columnTypes, cursor: Cursor.streaming(source), plan: deferred,
+      paths: snap.session.paths,
       finishPlan: deferred ? (count) => snap.finishPlan(deferred.plan!, cost, count) : undefined,
     };
   }
@@ -33053,6 +33056,7 @@ export class Engine {
           }
         },
       );
+      meter.paths?.record("join/aggregate", visited, 0);
       if (this.explainActualProfile) {
         scan += BigInt(visited) * COSTS.storageRowRead;
         const generated = BigInt(produced) * COSTS.generatedRow;
@@ -33477,6 +33481,8 @@ export class Engine {
         }
       }
       seen.release(); // the scan ended (memory.md §6.2)
+      meter.paths?.record(sb === null ? "scan/stream" :
+        sb.kind === "pk" || sb.kind === "pkSet" ? "scan/range" : "scan/index", examined);
       const totalWork = meter.accrued - profileStart;
       const scanWork = totalWork - filterWork - distinctWork - outputWork;
       const scanNode = "Scan " + plan.rels[0]!.tableName;
@@ -33882,6 +33888,7 @@ export class Engine {
         );
       }
       total = BigInt(rows.length);
+      meter.paths?.record(plan.phys.topK !== null ? "sort/top-k" : "sort/full", rows.length);
       let retained = rows;
       if (plan.phys.topK !== null) {
         // The selection discards rows: release the buffer, re-reserve the kept rows.
@@ -34035,6 +34042,7 @@ export class Engine {
           );
         }
         total = survivorCount;
+        meter.paths?.record(keeper !== null ? "sort/top-k" : "sort/full", Number(total));
         if (keeper !== null) {
           const kept = keeper.finishCharged();
           sorted = new SortedRows(kept.rows, null, kept.charge);
@@ -34276,6 +34284,7 @@ export class Engine {
         this.recordRelation(plan, ordinal, relWork.get(ordinal) ?? 0n);
     }
     const throughJoin = totalWork - filterWork - outputWork;
+    meter.paths?.record(rightINL ? "join/index" : plan.phys.hashJoin ? "join/hash" : "join/nested", probes);
     const joinNode = plan.phys.hashJoin === null ? "Nested Loop" : "Hash Join";
     if (this.explainActualProfile && selectActualRootNode(plan) !== joinNode)
       this.recordExplainActualParent(
@@ -34432,6 +34441,7 @@ export class Engine {
       this.recordRelation(plan, ordinal, relWork[ordinal]!);
     }
     const throughJoin = meter.accrued - profileStart - filterWork - outputWork;
+    meter.paths?.record(innerINL ? "join/index" : step.hashJoin ? "join/hash" : "join/nested", probes);
     if (this.explainActualProfile) {
       const node = step.hashJoin === null ? "Nested Loop" : "Hash Join";
       this.recordExplainActualParent(node, throughJoin, orderedJoinRows(node, joined, probes));
@@ -34898,6 +34908,7 @@ export class Engine {
         }
       }
     });
+    meter.paths?.record(cover ? "scan/covering" : "scan/index", examined, examined);
     this.observeScan(rel, spool?.length ?? result.length, examined);
     return result;
   }
@@ -35103,12 +35114,14 @@ export class Engine {
         nodeCount = point.pages;
         slabs = point.slabs;
         fetches = store.descentFetches();
+        meter.paths?.record("scan/point", rows.length);
       } else {
         // Read-only SELECT feed: reconstruct only the touched columns (Track A1) — a Packed leaf skips
         // decoding the untouched ones. Cost- and result-identical for a consumer that reads only the
         // touched set (packed-leaf.md §11).
         const u = yield* store.rangeScanWithUnitsSteps(b, mask);
         rows = u.entries.map((e) => e.row);
+        meter.paths?.record("scan/range", rows.length);
         nodeCount = u.pages;
         slabs = u.slabs;
       }
@@ -35146,6 +35159,7 @@ export class Engine {
       // Read-only full-scan SELECT feed: reconstruct only the touched columns (Track A1).
       const u = yield* store.scanWithUnitsSteps(plan.relMasks[ri]!);
       rows = u.entries.map((e) => e.row);
+      meter.paths?.record("scan/row", rows.length);
       nodeCount = u.pages;
       slabs = u.slabs;
     }
@@ -35538,6 +35552,10 @@ export class Engine {
       if (plan.filter !== null && root !== "Filter")
         this.recordExplainMeter("Filter", meter.accrued, nEmit);
     }
+    if (meter.paths) {
+      if (doScan && isPointBound(b)) meter.paths.record("scan/point", rowCount, 0);
+      meter.paths.record("project/column", rowCount);
+    }
     // The gathered lanes are operator state, reserved once the bulk gather completes (memory.md §6.5)
     // and returned when the emission completes.
     const charge = meter.stateCharge();
@@ -35634,6 +35652,7 @@ export class Engine {
     const gset = plan.groupSets[0]!;
 
     const lane = yield* this.aggColumnarSteps(plan, gset, env, params, meter);
+    if (!lane) meter.paths?.record(gset.keyCols.length ? "fallback/group" : "fallback/aggregate");
     if (lane?.kind === "columns")
       return yield* this.emitGroupColumnsSteps(plan, lane.groups, lane.work, env, meter);
     // A handed-over table stays on the bounded path.
@@ -35671,6 +35690,7 @@ export class Engine {
         }
       }
       if (plan.filter !== null) this.recordExplainMeter("Filter", meter.accrued, survivors.length);
+      meter.paths?.record(gset.keyCols.length ? "group/row" : "aggregate/row", survivors.length);
       const at: LaneAt = (j, col) => survivors[j]![col]!;
       const rowAt = (j: number): Row => survivors[j]!;
       if (gset.keyCols.length !== 0) {
@@ -35923,6 +35943,7 @@ export class Engine {
         };
         let inFilter = false;
         const batch = !grouped ? bindWholeFold(plan, colTypes, params) : null;
+        let packedRows = 0;
         let visited = 0;
         // One loop per leaf (packed-leaf.md §11 Track A5): a record whose filter and operands need
         // no page read builds no continuation of its own.
@@ -35954,6 +35975,10 @@ export class Engine {
               const end = Math.min(last + 1, i + 256 - (visited & 255));
               const kept = batch.reduce(n, i, end, whole, meter);
               if (kept >= 0) {
+                if (meter.paths) {
+                  meter.paths.record("aggregate/packed", end - i, 0);
+                  packedRows += end - i;
+                }
                 visited += end - i;
                 nsurv += kept;
                 decWork += batch.decimalWork;
@@ -35961,6 +35986,7 @@ export class Engine {
                 i = end - 1;
                 continue;
               }
+              meter.paths?.record("fallback/aggregate");
               // A compressed or external value may occur late in the
               // window. Read the declined window once without retrying
               // the same prefix for each record.
@@ -36235,6 +36261,8 @@ export class Engine {
         try {
           const r = yield* store.foldLeavesMaskedSteps(b, visitLeaf, progress);
           rowCount = r.rowCount;
+          if (meter.paths && (rowCount > packedRows || rowCount === 0))
+            meter.paths.record(grouped ? "group/column" : "aggregate/column", rowCount - packedRows);
           pages = r.nodes;
           flushDecWork();
         } catch (error) {
@@ -36506,6 +36534,7 @@ export class Engine {
             innerRows,
             meter,
           );
+    meter.paths?.record(innerINL ? "join/index" : hashTable ? "join/hash" : "join/nested", outerRows.length);
     const on = joinOn(plan, 0);
     const mask = memoryMask(plan, meter);
     const out: Row[] = [];
@@ -36612,6 +36641,7 @@ export class Engine {
               innerRows,
               meter,
             );
+      meter.paths?.record(innerINL ? "join/index" : hashTable ? "join/hash" : "join/nested", running.length);
       const next: Row[] = [];
       const rightMatched = new Array<boolean>(innerRows.length).fill(false);
       for (const left of running) {
@@ -36765,6 +36795,12 @@ export class Engine {
           this.session.workMem,
           accs,
           (costs) => {
+            if (meter.paths) {
+              if (plan.phys.hashJoin)
+                meter.paths.record("join/hash", costs.emitted[plan.phys.relationOrder[0] ?? 0]!, 0);
+              if (plan.isAgg)
+                meter.paths.record("aggregate/typed", plan.phys.hashJoin ? costs.filteredRows : costs.emitted[0]!, 0);
+            }
             if (!this.explainActualProfile) return;
             const order =
               plan.phys.relationOrder.length === plan.rels.length
@@ -37342,6 +37378,7 @@ export class Engine {
             }.bind(this),
           );
         }
+        meter.paths?.record("scan/column", examined, examined);
         this.observeScan(rel, out.length, examined);
         relations[ordinal] = out;
         relWork[ordinal] = meter.accrued - before;
@@ -37442,6 +37479,7 @@ export class Engine {
               : null;
           const table = hp === null ? null : yield* buildHashTable(hp, inner);
           const nested = hp === null && plan.phys.relINLBounds[inner] === null;
+          meter.paths?.record(table ? "join/hash" : nested ? "join/nested" : "join/index", running.length);
           const emitLeft = onIndices.some((i) => {
             const kind = plan.joins[i]!.kind;
             return kind === "left" || kind === "full";
@@ -37515,6 +37553,7 @@ export class Engine {
       }.bind(this);
       let rows: RowSpool;
       if (groupProbes) {
+        meter.paths?.record("join/aggregate");
         rows = yield* this.groupedJoinSteps(
           plan, groupProbes, env, meter, relations, relWork, spool, map, buildHashTable, probeHashTable,
         );
@@ -37591,12 +37630,15 @@ export class Engine {
           }
           running.close();
         }
+        if (plan.limit !== 0n)
+          meter.paths?.record(table ? "join/hash" : nested ? "join/nested" : "join/index", probes);
         // The join completed: its remaining inputs and hash table are discarded.
         table?.close();
         relations[inner]!.close();
         running.close();
         rows = output;
       } else if (this.indexedChainEligible(plan)) {
+        meter.paths?.record("join/index", relations[joinOrder[0]!]!.length);
         rows = spool();
         yield* this.indexedChainSteps(
           plan, env, meter, relations[joinOrder[0]!]!, dynamicRows, relWork, rows,
@@ -37678,6 +37720,7 @@ export class Engine {
       }.bind(this);
       if (plan.hasWindow && !plan.isAgg) rows = yield* applyWindow(rows);
       if (plan.isAgg && !groupProbes) {
+        meter.paths?.record(plan.groupKeys.length ? "group/row" : "aggregate/row", rows.length);
         if (plan.groupExprs.length > 0) {
           const extended = spool();
           for (const original of rows) {
@@ -38119,8 +38162,10 @@ export class Engine {
     const mark = meter.mark();
     const costs = this.explainActualProfile ? chainCosts(producers.length + 1) : undefined;
     const groups = yield* typedChainSteps(plan, producers, source, entry, work, meter, costs);
-    if (!groups) meter.rewind(mark);
-    else if (costs) this.recordChain(plan, producers, costs);
+    if (!groups) {
+      meter.paths?.record(plan.groupKeys.length ? "fallback/group" : "fallback/aggregate");
+      meter.rewind(mark);
+    } else if (costs) this.recordChain(plan, producers, costs);
     return groups;
   }
 
@@ -38188,6 +38233,7 @@ export class Engine {
       meter.rewind(mark);
       return null;
     }
+    meter.paths?.record("aggregate/typed", data.length, 0);
     const row = accs.map(a => finalizeAcc(a));
     if (!bounded) return yield* this.orderAggregateRowsSteps(plan, [row], env, meter);
     const out = new RowSpool(this.session.workMem, this.spillSink!, meter.stateCharge());
@@ -38320,6 +38366,7 @@ export class Engine {
         meter.charge(BigInt(nodes) * COSTS.pageRead);
       }
       if (small !== undefined) total = BigInt(small);
+      meter.paths?.record(ib.countOnly ? "scan/covering" : "scan/index", Number(count), 0);
       const billed = ib.countOnly ? (count + 31n) / 32n : count;
       const folds = billed * accumulate + extra;
       const scanCost = meter.accrued > folds ? meter.accrued - folds : 0n;
@@ -38531,6 +38578,7 @@ export class Engine {
       laneCeiling.attempts++;
       if (accepted !== null) return accepted;
       laneCeiling.fallbacks++;
+      meter.paths?.record(plan.groupKeys.length ? "fallback/group" : "fallback/aggregate");
       meter.rewind(mark);
       restore?.();
     }
@@ -38653,6 +38701,7 @@ export class Engine {
         if (accepted === null) laneCeiling.fallbacks++;
       }
       if (accepted !== null) return accepted;
+      meter.paths?.record("fallback/project");
       meter.rewind(mark);
       restore?.();
     }
@@ -38753,6 +38802,7 @@ export class Engine {
         // subquery mechanism). The plan guarantees INNER/CROSS/LEFT here (RIGHT/FULL to a correlated
         // lateral is 42P10), so there is no unmatched-right emission.
         if (plan.rels[k + 1]!.lateral === true) {
+          meter.paths?.record("join/nested", running.length);
           for (const left of running) {
             if (shouldCooperate()) yield COOPERATE;
             const before = meter.accrued;
@@ -38796,6 +38846,7 @@ export class Engine {
         // excluded — a preserved side cannot be bounded per outer row). The whole ON/WHERE stays applied
         // (the ON here, the WHERE below), so rows are unchanged.
         if (plan.phys.relINLBounds[k + 1] !== null) {
+          meter.paths?.record("join/index", running.length);
           for (const left of running) {
             if (shouldCooperate()) yield COOPERATE;
             const before = meter.accrued;
@@ -38836,6 +38887,7 @@ export class Engine {
         // then probe running rows in left order. Bucket indices retain right order and the full ON is
         // rechecked, reproducing nested-loop enumeration and LEFT null-extension.
         if (k === 0 && plan.phys.hashJoin !== null) {
+          meter.paths?.record("join/hash", running.length);
           const table = yield* HashJoinTable.buildSteps(
             plan.phys.hashJoin,
             plan.rels[1]!.offset,
@@ -38867,6 +38919,7 @@ export class Engine {
           running = next;
           continue;
         }
+        meter.paths?.record("join/nested", running.length);
         const rightMatched: boolean[] = new Array(rightRows.length).fill(false);
         for (const left of running) {
           if (shouldCooperate()) yield COOPERATE;
@@ -38965,6 +39018,7 @@ export class Engine {
         this.recordExplainMeter("Filter", meter.accrued, rows.length);
     }
 
+    if (plan.isAgg) meter.paths?.record(plan.groupKeys.length ? "group/row" : "aggregate/row", rows.length);
     // WINDOW stage (spec/design/window.md §5.2): a blocking operator over the post-WHERE rows,
     // running BEFORE the query ORDER BY / DISTINCT / LIMIT. Each window function's per-row result is
     // APPENDED to its row (so the projection reads result i at flat slot inputWidth + i), the rows
@@ -55678,6 +55732,7 @@ export type PlanNode = Readonly<
 const planFrames = new WeakMap<readonly PlanNode[], number[]>();
 export type DeferredPlan = { plan?: readonly PlanNode[] };
 export type BuiltRows = {
+  paths?: Meter["paths"];
   planChoices?: readonly string[];
   columnNames: string[];
   columnTypes: string[];

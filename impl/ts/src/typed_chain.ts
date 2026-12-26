@@ -530,11 +530,14 @@ export function bindTerminal(
         const leaf = yield* cursor.nextLeafSteps();
         if (!leaf) break;
         inputs.reset(leaf.first);
-        for (let i = leaf.first; i !== leaf.last + step && !done; i += step) {
+        let i = leaf.first;
+        for (; i !== leaf.last + step && !done; i += step) {
           if (shouldCooperate()) yield COOPERATE;
           meter.guard();
           const reached = project(leaf.node, i);
           if (reached < 0) {
+            meter.paths?.record("project/typed", Math.abs(i - leaf.first));
+            meter.paths?.record("fallback/project");
             cursor.resumeLeafAt(i);
             retry = true;
             return cursor;
@@ -555,6 +558,7 @@ export function bindTerminal(
             yield { kind: "item" as const, value };
           }
         }
+        meter.paths?.record("project/typed", Math.abs(i - leaf.first));
         for (const lane of reads) lane.release();
       }
       return null;
@@ -605,7 +609,8 @@ export function bindTerminal(
         inputs.reset(first);
         const block: Float64Array[] = [];
         let n = 0;
-        for (let i = first; i < end && !done; i++) {
+        let i = first;
+        for (; i < end && !done; i++) {
           const reached = project(node, i);
           if (reached < 0) {
             failed = true;
@@ -637,6 +642,7 @@ export function bindTerminal(
           }
           n++;
         }
+        meter.paths?.record("project/typed", i - first, 0);
         if (n) {
           data.blocks.push(block.map((col) => (n === col.length ? col : col.slice(0, n))));
           data.length += n;
@@ -889,6 +895,7 @@ export function* typedChainSteps(
       const stage = stages[0]!;
       const n = integers.batch(node, node.packed, first, end, stage.pass, meter, replaceExact);
       if (n < 0 || !addDecimalWork(dynamic)) return false;
+      meter.paths?.record("group/packed", end - first, 0);
       const scan = BigInt(end - first) * COSTS.storageRowRead;
       const filter = integers.filterCost ?? dynamic.units + BigInt(end - first) * stage.testCost;
       kept += n;
@@ -1057,6 +1064,7 @@ export function* typedChainSteps(
       if (work && !data && held > work) return false;
     }
     kept += folded;
+    meter.paths?.record(keys.length ? "group/typed" : "aggregate/typed", scanned, 0);
     if (!addDecimalWork(dynamic)) return false;
     let pending = dynamic.units + BigInt(folded) * unit + BigInt(tested) * testCost;
     if (!data) pending += BigInt(scanned) * COSTS.storageRowRead;

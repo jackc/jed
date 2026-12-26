@@ -381,12 +381,14 @@ export class ParamStream {
 // --- the engine contract ---
 
 export type CostNode = [number, bigint, bigint, bigint, string, string, bigint[]];
+// One untimed read's delivered rows, metered cost and physical path counters.
+export type Observation = [number, bigint, [string, bigint, bigint, bigint, bigint][]];
 
 // One open handle onto one dataset's database. prepare() takes the corpus's $N SQL as
 // authored (a driver that needs ?N rewrites it itself) and stores the statement
 // internally. Native drivers assign consecutive slots starting at zero.
 export interface Engine {
-  costProbe?(slot: number, sql: string, args: Arg[]): CostNode[];
+  costProbe?(slot: number, sql: string, args: Arg[], observations: Observation[]): CostNode[];
   exec(sql: string): Promise<void>;
   prepare(sql: string): Promise<void>;
   queryPrepared(args: Arg[], sum: Checksum | null, slot?: number): Promise<number>;
@@ -565,6 +567,7 @@ async function runOne(
       for (let i = 0; i < b.warmup; i++) stream.next();
       for (const step of b.steps) await eng.prepare(step.sql);
       const nodes: string[] = [];
+      const observations: Observation[] = [];
       for (let i = 0; i < b.iterations; i++) {
         const params = stream.next();
         for (const [slot, step] of b.steps.entries()) {
@@ -573,6 +576,7 @@ async function runOne(
             slot,
             step.sql,
             args,
+            observations,
           )) {
             nodes.push(
               `[${depth},${n},${est},${cost},${JSON.stringify(name)},${JSON.stringify(detail)},[${counts.join(",")}]]`,
@@ -580,7 +584,14 @@ async function runOne(
           }
         }
       }
-      process.stdout.write(`[${JSON.stringify(b.name)},[${nodes.join(",")}]]\n`);
+      const samples = observations.map(([rows, cost, paths]) => {
+        const entries = paths.map(
+          ([path, ...counts]) => `[${JSON.stringify(path)},${counts.join(",")}]`,
+        );
+        return `[${rows},${cost},[${entries.join(",")}]]`;
+      });
+      const extra = samples.length ? `,[${samples.join(",")}]` : "";
+      process.stdout.write(`[${JSON.stringify(b.name)},[${nodes.join(",")}]${extra}]\n`);
       return null;
     }
     // A scratch write table is built by setup_sql, so its expected post-run count starts from the

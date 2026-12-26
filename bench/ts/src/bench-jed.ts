@@ -28,6 +28,7 @@ import {
   type ConcurrentOutcome,
   type CostNode,
   type Engine,
+  type Observation,
   mainWith,
   readSidecar,
 } from "./lib.ts";
@@ -42,7 +43,8 @@ function benchLimit(key: string): bigint {
 
 const instrumentation = process.env.JED_BENCH_INSTRUMENTATION;
 const limits = {
-  capturePlan: instrumentation === "plan",
+  capturePlan: instrumentation === "plan" || instrumentation === "plan_paths",
+  capturePaths: instrumentation === "paths" || instrumentation === "plan_paths",
   maxCost: benchLimit("MAX_COST"),
   lifetimeMaxCost: benchLimit("LIFETIME_MAX_COST"),
   maxQueryMemoryBytes: benchLimit("MAX_QUERY_MEMORY_BYTES"),
@@ -98,7 +100,7 @@ class JedEngine implements Engine {
     }
   }
 
-  costProbe(slot: number, sql: string, args: Arg[]): CostNode[] {
+  costProbe(slot: number, sql: string, args: Arg[], observations: Observation[]): CostNode[] {
     const rows = this.sess.queryPrepared(this.stmts[slot], bindArgs(args));
     try {
       const nodes: CostNode[] = [];
@@ -137,10 +139,18 @@ class JedEngine implements Engine {
         return [[0, -1n, -1n, stats.actualCost, "Alter", "", Array(6).fill(-1n)]];
       if (
         !stats.complete ||
-        stats.plan[0]?.actualCost !== stats.actualCost ||
-        stats.plan[0].actualRows !== BigInt(stats.actualRows)
+        (limits.capturePlan &&
+          (stats.plan[0]?.actualCost !== stats.actualCost ||
+            stats.plan[0].actualRows !== BigInt(stats.actualRows)))
       ) {
         throw new Error(`missing or inconsistent native profile for ${sql}`);
+      }
+      if (limits.capturePaths || instrumentation === "stats") {
+        observations.push([
+          stats.actualRows,
+          stats.actualCost,
+          stats.paths.map((p) => [p.path, p.calls, p.rows, p.materializedRows, p.decodedBytes]),
+        ]);
       }
       return stats.plan.map((p) => [
         p.depth,

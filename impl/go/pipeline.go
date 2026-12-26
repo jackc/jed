@@ -31,13 +31,14 @@ type inlinePipeline struct {
 
 func (p *pipelineCosts) addScan(n int, charge int64) {
 	p.scanned += int64(n)
+	p.batched += int64(n)
 	read := int64(n) * costs.StorageRowRead
 	p.scanCost += read
 	p.filterCost += charge - read
 }
 
 type pipelineCosts struct {
-	scanned, duplicates, consumerPassed                            int64
+	scanned, batched, duplicates, consumerPassed                   int64
 	scanCost, filterCost, producerCost, consumerFilter, outputCost int64
 }
 
@@ -181,7 +182,7 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 		m.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(store.pointFetches(b)))
 		p.child.scan = store.storeScan(b, body.phys.pkReverse)
 		p.scanRow = make(storedRow, len(body.projections))
-		if db.explainActual != nil {
+		if db.explainActual != nil || db.paths != nil {
 			p.child.profile = &p.pipelineCosts
 		}
 		p.child.trySelection = !db.laneTools().relationsOff && (body.filter != nil || !projectsOnlyColumns(body))

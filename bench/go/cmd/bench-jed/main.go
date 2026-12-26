@@ -19,7 +19,8 @@ import (
 var instrumentation = os.Getenv("JED_BENCH_INSTRUMENTATION")
 
 var limits = jed.SessionOptions{
-	CapturePlan:         instrumentation == "plan",
+	CapturePlan:         instrumentation == "plan" || instrumentation == "plan_paths",
+	CapturePaths:        instrumentation == "paths" || instrumentation == "plan_paths",
 	MaxCost:             benchLimit("MAX_COST"),
 	LifetimeMaxCost:     benchLimit("LIFETIME_MAX_COST"),
 	MaxQueryMemoryBytes: benchLimit("MAX_QUERY_MEMORY_BYTES"),
@@ -256,7 +257,7 @@ func validRoot(stats jed.ExecutionStats) bool {
 
 // CostProbe samples the same prepared cursor as the regular driver. Materialized
 // DML has no native plan, so its diagnostic step returns SQL plan rows.
-func (s *jedStmt) CostProbe(sql string, args []any) ([]bench.CostNode, error) {
+func (s *jedStmt) CostProbe(sql string, args []any, observations *[]bench.Observation) ([]bench.CostNode, error) {
 	rows, err := s.sess.QueryPrepared(context.Background(), s.stmt, jedArgs(args)...)
 	if err != nil {
 		return nil, err
@@ -288,8 +289,15 @@ func (s *jedStmt) CostProbe(sql string, args []any) ([]bench.CostNode, error) {
 	if strings.HasPrefix(sql, "ALTER ") {
 		return []bench.CostNode{{0, -1, -1, stats.ActualCost, "Alter", "", [6]int64{-1, -1, -1, -1, -1, -1}}}, nil
 	}
-	if !stats.Complete || !validRoot(stats) {
+	if !stats.Complete || limits.CapturePlan && !validRoot(stats) {
 		return nil, fmt.Errorf("missing or inconsistent native profile for %q", sql)
+	}
+	if limits.CapturePaths || instrumentation == "stats" {
+		paths := make([][5]any, 0, len(stats.Paths))
+		for _, p := range stats.Paths {
+			paths = append(paths, [5]any{p.Path, p.Calls, p.Rows, p.MaterializedRows, p.DecodedBytes})
+		}
+		*observations = append(*observations, bench.Observation{stats.ActualRows, stats.ActualCost, paths})
 	}
 	for _, p := range stats.Plan {
 		nodes = append(nodes, bench.CostNode{

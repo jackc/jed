@@ -145,6 +145,26 @@ for commands without a captured plan and when worker transport limits leave
 insufficient space. Plan details can contain literals, so treat them like SQL
 when logging.
 
+### See which execution paths ran
+
+Enable `CapturePaths` in Go, `capture_paths` in Rust or `capturePaths` in
+TypeScript. It defaults to off and works with or without plan capture.
+Drain the cursor and inspect `stats.Paths` in Go or `stats.paths` in Rust and
+TypeScript. An empty list means capture was disabled, the cursor did not
+finish successfully, or no diagnostics were available. Worker transport can
+omit diagnostics when the message has insufficient space.
+
+Each entry identifies a path and counts how often it ran. For example,
+`aggregate/packed` identifies a reduction on packed values. A query may use
+several paths, even within one scan. The other counters describe input rows,
+row tuples constructed and encoded payload bytes decoded at that stage.
+Zero is a measured zero. A value of −1 means the counter was unavailable.
+One row can pass through several stages, so use the cursor totals for the
+number of results. Decoded bytes do not measure disk I/O.
+
+These diagnostics can differ across implementations of the same plan.
+They do not change plan selection, cost limits or SQL results.
+
 ### Compare two plans for the same query
 
 For a read from base tables, the captured statistics also give you

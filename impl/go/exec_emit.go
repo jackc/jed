@@ -143,6 +143,7 @@ func (db *engine) execCostedTwoRelationJoin(plan *selectPlan, env *evalEnv, mete
 	}
 
 	mask := plan.memoryMask(meter)
+	db.paths.join(table != nil, innerINL, int64(len(outerRows)))
 	var out []storedRow
 	for _, outerRow := range outerRows {
 		candidates := innerRows
@@ -462,6 +463,8 @@ func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, pa
 			}
 			out = append(out, projected)
 		}
+		// An eager consumer retains the rows assembled from column lanes.
+		db.paths.add("project/row", int64(len(out)), int64(len(out)), 0)
 		em.colCharge.releaseAll() // the emission completed (memory.md §6.5)
 		return out, nil
 	default: // emitProject
@@ -580,6 +583,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		if accepted {
 			return em, nil
 		}
+		db.paths.fallback(len(plan.groupKeys) != 0)
 		db.laneTools().fallbacks++
 		// Discard what the attempt produced (its scratch file and charges) before the rewind.
 		if em.sorted != nil {
@@ -642,6 +646,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			return em, nil
 		}
 		// Drop any provisional output before the ordinary scan reuses dest.
+		db.paths.add("fallback/project", -1, -1, -1)
 		if dest != nil {
 			*dest = typedRelation{types: dest.types}
 		}
@@ -1112,6 +1117,9 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	if filter != nil {
 		filterBatch = newHostBatch([]*rExpr{filter}, db.session.env.hosts)
 	}
+	if filter != nil {
+		db.paths.add("filter/row", int64(len(running)), 0, 0)
+	}
 	var rows []storedRow
 	for ri, row := range running {
 		if err := meter.PollStep(); err != nil {
@@ -1239,6 +1247,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// then applies the window.
 	var em emitter
 	if plan.isAgg {
+		db.paths.rowAggregate(len(plan.groupKeys) != 0, int64(len(rows)))
 		// Aggregate query — group + accumulate (aggregates.md §5). Bucket the post-WHERE rows by
 		// their group-key values; the bucket key is the value-canonical distinctRowKey (it
 		// collapses 1.5/1.50 and groups NULL with NULL), and the map is only an index — output

@@ -116,6 +116,7 @@ impl Engine {
             fold_element_batches(elements, &mut accs, m)
         });
         result?;
+        self.observe_path("join/aggregate", produced, 0, -1);
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             scan += visited as i64 * COSTS.storage_row_read;
             profile.observe_scan(0, visited, visited);

@@ -550,6 +550,14 @@ impl Engine {
             }
         }
         seen.release(); // the scan ended (memory.md §6.2)
+        if let Some(log) = &self.paths {
+            let label = match &plan.phys.rel_bounds[0] {
+                None => "scan/stream",
+                Some(ScanBound::Pk(_) | ScanBound::PkSet(_)) => "scan/range",
+                Some(_) => "scan/index",
+            };
+            log.record(label, actual.visited as i64, actual.visited as i64, -1);
+        }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let total = meter.accrued - profile_start;
             let scan = total - actual.filter - actual.distinct - actual.output;
@@ -833,6 +841,9 @@ impl Engine {
         let dst = &mut e.session;
         dst.max_cost = src.max_cost;
         dst.capture_plan = src.capture_plan;
+        if src.capture_paths {
+            e.paths = Some(Box::default());
+        }
         dst.max_scalar_bytes = src.max_scalar_bytes;
         dst.scalar_bytes = src.scalar_bytes.clone();
         dst.max_query_memory_bytes = src.max_query_memory_bytes;
@@ -1680,6 +1691,7 @@ impl Engine {
                 istore.scan_range(&KeyBound::unbounded(), &mut visit)?;
             }
         }
+        self.observe_path("scan/index", visited as i64, visited as i64, -1);
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let total_work = meter.accrued - profile_start;
             let scan_work = total_work - filter_work - output_work;
@@ -1777,7 +1789,7 @@ impl Engine {
         // to every survivor (cost.md §3).
         let order_price = order_units(plan) * COSTS.order_work;
         let mut visited = 0;
-        let (total, mut sorted) = if collated {
+        let (total, mut sorted, used_top_k) = if collated {
             let mut rows: Vec<Row> = Vec::new();
             // The collated survivor buffer is sort state (memory.md §6.4).
             let mut charge = meter.state_charge();
@@ -1836,6 +1848,7 @@ impl Engine {
             (
                 total,
                 crate::spill::SortedRows::InMemory(rows.into_iter(), charge),
+                plan.phys.top_k.is_some(),
             )
         } else {
             // Stream the scan → filter → sorter. ORDER BY is blocking, so the scan never
@@ -1978,13 +1991,14 @@ impl Engine {
                 scanned?;
                 visited = n;
             }
+            let used_top_k = keeper.is_some();
             let sorted = if let Some(k) = keeper {
                 let (rows, charge) = k.finish_charged();
                 crate::spill::SortedRows::InMemory(rows.into_iter(), charge)
             } else {
                 sorter.unwrap().finish()?
             };
-            (total, sorted)
+            (total, sorted, used_top_k)
         };
 
         // LIMIT / OFFSET window over the sort's total row count (known without materializing the
@@ -2000,6 +2014,17 @@ impl Engine {
         for _ in 0..start {
             sorted.next()?; // skip the OFFSET rows (unwindowed — no row_produced)
         }
+        self.observe_path(
+            if used_top_k {
+                "sort/top-k"
+            } else {
+                "sort/full"
+            },
+            total,
+            -1,
+            -1,
+        );
+        self.observe_path("scan/stream", visited as i64, -1, -1);
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let blocking_work = meter.accrued - profile_start;
             let filter_end = blocking_work - total * order_price;
@@ -2302,6 +2327,7 @@ impl Engine {
                 }
             }
         }
+        self.observe_join(plan.phys.hash_join.is_some(), right_inl, probes);
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let root = select_actual_root_node(plan);
             if driver.is_some() {
@@ -2493,6 +2519,7 @@ impl Engine {
                 }
             }
         }
+        self.observe_join(hash_table.is_some(), inner_inl, probes);
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             for &ordinal in &plan.phys.relation_order {
                 profile.record_scan(
@@ -2619,6 +2646,16 @@ impl Engine {
             emit(std::mem::take(&mut row), meter)?;
             Ok(true)
         })?;
+        self.observe_path(
+            if cover.is_some() {
+                "scan/covering"
+            } else {
+                "scan/index"
+            },
+            examined as i64,
+            examined as i64,
+            -1,
+        );
         Ok(examined)
     }
 
@@ -2805,7 +2842,11 @@ impl Engine {
         if let Some(ci) = rel.cte {
             return outline(|| {
                 let rows = match env.ctes.modes[ci] {
-                    CteMode::Materialize => env.ctes.buffers[ci].copy_rows(mask, meter)?,
+                    CteMode::Materialize => {
+                        let rows = env.ctes.buffers[ci].copy_rows(mask, meter)?;
+                        self.observe_path("scan/row", rows.len() as i64, rows.len() as i64, -1);
+                        rows
+                    }
                     CteMode::Inline => {
                         // Only a plain (query) CTE is ever inlined; a data-modifying CTE is always
                         // materialized (writable-cte.md §3), so its buffer was filled above. A
@@ -2938,9 +2979,11 @@ impl Engine {
             } else {
                 (Vec::new(), Vec::new())
             };
+            let mut point = false;
             let (mut rows, (node_count, slabs, fetches)) = match bound {
                 Some(ScanBound::Pk(bp)) => match build_key_bound(bp, params, outer, left) {
                     Some(b) => {
+                        point = self.paths.is_some() && b.is_point();
                         // Read-only SELECT feed: reconstruct only the touched columns (Track A1) — a Packed
                         // leaf skips decoding the untouched ones. Cost- and result-identical to the whole-row
                         // scan for a consumer that reads only the touched set (packed-leaf.md §11).
@@ -3065,6 +3108,15 @@ impl Engine {
             }
             meter
                 .charge(COSTS.value_decompress * slabs as i64 + COSTS.index_fetch * fetches as i64);
+            if let Some(log) = &self.paths {
+                let path = match bound {
+                    None => "scan/row",
+                    Some(ScanBound::Pk(_)) if point => "scan/point",
+                    Some(ScanBound::Pk(_) | ScanBound::PkSet(_)) => "scan/range",
+                    Some(_) => "scan/index",
+                };
+                log.record(path, rows.len() as i64, rows.len() as i64, -1);
+            }
             *candidates = Some(rows.len());
             let mut src = ScanSource::new(rows, node_count as i64);
             // The relation's pushed WHERE conjuncts (planner.md §3.2) run on each admitted row, after its
@@ -3593,6 +3645,19 @@ impl Engine {
         } else {
             (0, 0)
         };
+        if let Some(log) = &self.paths {
+            log.record(
+                if b.is_point() {
+                    "scan/point"
+                } else {
+                    "scan/column"
+                },
+                row_count as i64,
+                0,
+                -1,
+            );
+            log.record("project/column", row_count as i64, 0, -1);
+        }
         // Charge the scan cost block identically to materialize_rel + ScanSource: page_read × (nodes +
         // chain pages), value_decompress × slabs, storage_row_read × row_count. On the unmetered lane (the
         // caller gates) this bulk charge reproduces the per-row accrual. The filter's operator_eval
@@ -3773,6 +3838,18 @@ impl Engine {
                 if plan.filter.get().is_some() {
                     self.record_actual_parent(plan, "Filter", meter.accrued, survivors.len());
                 }
+                let grouped = !gset.key_cols.is_empty();
+                self.observe_path(
+                    if grouped {
+                        "fallback/group"
+                    } else {
+                        "fallback/aggregate"
+                    },
+                    -1,
+                    -1,
+                    -1,
+                );
+                self.observe_row_fold(grouped, survivors.len());
                 let src = LaneSrc::Rows(&survivors);
                 let srows = if gset.key_cols.is_empty() {
                     vec![fold_agg_whole(
@@ -4042,6 +4119,7 @@ impl Engine {
             pages: 0,
             decompress: 0,
         };
+        let mut packed_rows = 0usize;
         let mut nsurv = 0usize;
         // What the folds themselves have charged (decimal work, long comparisons), and whether the
         // scan stopped on a filter error — for the exact accounting of a failed statement below.
@@ -4077,8 +4155,10 @@ impl Engine {
                 let stop = end.min(i + 256 - (visited & 255));
                 if visited >= retry_at
                     && let Some(fold) = &mut batch
-                    && let Some(kept) = fold.reduce(node, i..stop, &mut whole, meter)
+                    && let Some(kept) =
+                        fold.reduce(node, i..stop, &mut whole, meter, self.paths.as_deref())
                 {
+                    packed_rows += stop - i;
                     fold_live += fold.fold_cost;
                     visited += stop - i;
                     nsurv += kept;
@@ -4199,6 +4279,42 @@ impl Engine {
             (0, 0)
         };
 
+        if let Some(log) = &self.paths {
+            log.record(
+                if b.is_point() {
+                    "scan/point"
+                } else {
+                    "scan/column"
+                },
+                row_count as i64,
+                0,
+                -1,
+            );
+            if packed_rows > 0 {
+                log.record("aggregate/packed", packed_rows as i64, 0, -1);
+            }
+            if packed_rows < row_count || row_count == 0 {
+                let count = (row_count - packed_rows) as i64;
+                // An expression uses a new scratch record per input. A
+                // short-circuit span predicate may populate only some.
+                let scratch = match span {
+                    None if expr_ops => count,
+                    None => 0,
+                    Some(LaneFilter::Plain { .. }) => count,
+                    Some(LaneFilter::Span(_)) => -1,
+                };
+                log.record(
+                    if grouped {
+                        "group/column"
+                    } else {
+                        "aggregate/column"
+                    },
+                    count,
+                    scratch,
+                    -1,
+                );
+            }
+        }
         // Charge the identical cost totals (unmetered lane — charge order is invisible): the scan block
         // (page_read × (nodes + chain pages); value_decompress × slabs; storage_row_read × row_count)
         // and aggregate_accumulate once per (survivor × spec). The filter's operator_eval was charged

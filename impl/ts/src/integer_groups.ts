@@ -82,8 +82,15 @@ export function bindIntegerSeries(expr: RExpr, inputs: IntegerInputs) {
   };
 }
 
-function load(packed: PackedLeaf, input: Atom, first: number, end: number, values: Float64Array) {
-  if ("col" in input) return decodeWindow(packed, input.col, first, end, values);
+function load(
+  packed: PackedLeaf,
+  input: Atom,
+  first: number,
+  end: number,
+  values: Float64Array,
+  meter: Meter,
+) {
+  if ("col" in input) return decodeWindow(packed, input.col, first, end, values, meter);
   values.fill(input.literal, 0, end - first);
   return true;
 }
@@ -151,15 +158,15 @@ class IntegerGroups {
     }
     const dense = kept * 2 >= end - first;
     const pair = this.pair;
-    if (pair && !decodeWindow(packed, pair.col, first, end, pair.values)) return -1;
+    if (pair && !decodeWindow(packed, pair.col, first, end, pair.values, meter)) return -1;
     this.decimalWork = 0;
     for (const { fold, input, values } of this.exact) {
       if (!fold.first) continue;
       const saved = "col" in input.first && cached?.inputs.get(input.first.col);
       if (saved) values.set(saved);
-      else if (!load(packed, input.first, first, end, values)) return -1;
+      else if (!load(packed, input.first, first, end, values, meter)) return -1;
       for (const step of input.steps) {
-        if (!load(packed, step.right, first, end, this.scratch)) return -1;
+        if (!load(packed, step.right, first, end, this.scratch, meter)) return -1;
         for (let j = 0; j < kept; j++) {
           const r = rows[j]!;
           if (values[r] === NULL_INTEGER) continue;
@@ -171,7 +178,7 @@ class IntegerGroups {
     }
     const keyBatch =
       cached?.inputs.get(key) ??
-      (dense && decodeWindow(packed, key, first, end, this.decoded) ? this.decoded : null);
+      (dense && decodeWindow(packed, key, first, end, this.decoded, meter) ? this.decoded : null);
     for (let j = 0; j < kept; j++) {
       const i = first + rows[j]!;
       const x = keyBatch
@@ -215,7 +222,7 @@ class IntegerGroups {
       const c = input.col;
       let saved = cached?.inputs.get(c) ?? input.saved;
       const run = saved ? null : packed.narrowRegion(c);
-      if (!saved && c !== key && dense && decodeWindow(packed, c, first, end, this.decoded))
+      if (!saved && c !== key && dense && decodeWindow(packed, c, first, end, this.decoded, meter))
         saved = this.decoded;
       const count = input.count?.values;
       const sum = input.sumInt?.values;

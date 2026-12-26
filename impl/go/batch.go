@@ -1,5 +1,7 @@
 package jed
 
+import "math"
+
 // Vectorized batch execution (Go-core-internal; CLAUDE.md §2 "execution strategy is a per-core
 // free choice"). The PAX + vectorization program's executor track: a single-base-table aggregate
 // with no blocking operator beyond the fold runs a columnar fast path instead of the row-at-a-time
@@ -227,6 +229,7 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 		}
 		// The lane declined a grouped fold on a spill-capable host: the bounded-spill lane, never the
 		// unbounded row path below.
+		db.paths.fallback(len(gset.keyCols) != 0)
 		if len(gset.keyCols) != 0 && db.boundedBlockingEligible(plan) {
 			return db.execBoundedBlocking(plan, env, meter)
 		}
@@ -269,6 +272,7 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 	}
 	// Build synthetic rows [keys…, aggregate results…] in first-appearance order.
 	// The projection reads each result positionally, as on the row path.
+	db.paths.rowAggregate(len(gset.keyCols) != 0, int64(len(survivors)))
 	var srows []storedRow
 	if len(gset.keyCols) == 0 {
 		accs := newAccsForSpecs(plan.aggSpecs, db.session.timeZone)
@@ -712,7 +716,10 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		if !grouped && !spillable && plan.filter == nil {
 			counts = countColumns(plan.aggSpecs, store.colTypes)
 		}
+		coverage := db.paths.newLeafCoverage()
+		path := "aggregate/packed"
 		if counts != nil {
+			path = "scan/metadata"
 			leaf = func(n *pnode, first, last int) (int, error) {
 				if n.packed == nil {
 					return 0, nil
@@ -745,9 +752,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				ok = false
 			}
 			if ok && grouped {
+				path = "group/packed"
 				groupedFold = &groupFold{decimalGrowth: fold.decimalGrowth, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands, extrema: fold.extrema}
 				groupedFold.reuse = sharedAggregates(fold.specs, nil, meter, true)
 				if native != nil {
+					path = "group/typed"
 					groupedFold.nativeKeys = native
 					groupedFold.initBatchIndex(&native.keys, &native.batch, gset.keyCols)
 				} else if len(keys) > 1 || expr != nil {
@@ -838,6 +847,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				reuse := sharedAggregates(fold.specs, nil, meter, false)
 				multi := fold.bindMulti(accs, reuse)
 				multi.shareWideInput()
+				if multi.operands != nil {
+					path = "aggregate/typed"
+				}
 				leaf = func(n *pnode, first, last int) (int, error) {
 					if n.packed == nil || !multi.eligible(n.packed.dirs) {
 						return 0, nil
@@ -865,6 +877,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			} else if ok {
 				col, predicate, selection := fold.column, fold.predicate, fold.selection
 				needValues := selection.mode != leafCountSum || selection.sum || selection.filtered && predicate < 0
+				trackRuns := coverage != nil && needValues && col >= 0 && predicate < 0 &&
+					(selection.mode != leafCountSum || selection.sum || selection.span != math.MaxUint32)
 				leaf = func(n *pnode, first, last int) (int, error) {
 					var region *paxRegion
 					var nulls []byte
@@ -890,6 +904,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					}
 					// Split at the same global checkpoints as the record callback, including
 					// when a previous leaf used the fallback or ended partway through a batch.
+					countRuns := trackRuns && nulls == nil && region.exc == nil
 					var run leafRun32
 					for i := first; i < last; {
 						if visited&255 == 0 {
@@ -929,6 +944,13 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 								return i - first, nil // resume at i with the ordinary record callback
 							}
 						}
+						// Count the encoded run only when this kernel consumed its
+						// complete payload. Shared inputs are decoded once.
+						if countRuns {
+							coverage.runs++
+							coverage.decoded += int64(run.n)
+							coverage.bytes += int64(len(run.body))
+						}
 						visited += end - i
 						nsurv += kept
 						i = end
@@ -937,6 +959,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 			}
 		}
+		leaf = coverage.measure(leaf, path)
 		var werr error
 		rowCount, nodes, werr = store.rows.foldScanWithLeaf(b, store.integerFoldSrc(mask), leaf, func(n *pnode, i int) error {
 			if groupedFold != nil && groupedFold.dense != nil {
@@ -1072,6 +1095,15 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			return nil
 		})
+		coverage.publish(db.paths)
+		if coverage != nil && plan.filter != nil && coverage.packed > 0 {
+			db.paths.add("filter/column", coverage.packed, 0, -1)
+		}
+		if grouped {
+			db.paths.remainder(coverage, visited, "group/column", "fallback/group", false)
+		} else {
+			db.paths.remainder(coverage, visited, "aggregate/column", "fallback/aggregate", false)
+		}
 		if werr != nil {
 			if e, ok := werr.(*EngineError); ok && e.Code() == "57014" {
 				// Bulk accrual must not erase work already done by a canceled scan.
@@ -1387,6 +1419,19 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	if charge.active() {
 		if err := charge.reserve(meter, lanes.keyBytes()); err != nil {
 			return emitter{}, false, err
+		}
+	}
+	if db.paths != nil {
+		if point {
+			built := int64(-1)
+			if !spillable && dest == nil {
+				built = int64(rowCount)
+			}
+			db.paths.add("scan/point", int64(rowCount), built, -1)
+		} else if dest != nil {
+			db.paths.add("project/typed", int64(rowCount), 0, -1)
+		} else {
+			db.paths.add("project/column", int64(rowCount), -1, -1)
 		}
 	}
 	if dest != nil {

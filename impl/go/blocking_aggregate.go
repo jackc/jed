@@ -425,6 +425,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 				}
 			}
 			if !folded {
+				db.paths.rowAggregate(len(gs.keyCols) != 0, rows.count)
 				if err := rows.each(foldRow); err != nil {
 					return err
 				}

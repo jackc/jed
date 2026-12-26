@@ -172,5 +172,5 @@ export function openRemoteDatabase(
   return connect("remote", { ...options, command: [...command], name });
 }
 
-export type { ExecutionStats } from "../api.ts";
+export type { ExecutionPath, ExecutionStats } from "../api.ts";
 export type { PlanNode } from "../executor.ts";

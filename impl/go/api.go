@@ -293,6 +293,7 @@ type Rows struct {
 	exhausted bool
 	plan      []PlanNode
 	profile   *actualCostProfile
+	paths     *pathCapture
 	direct    *streamingCursor
 	// executionComplete marks materialized results, whose execution and any commit
 	// finished before Query returned. Later cancellation cannot undo that success.
@@ -434,6 +435,8 @@ type ExecutionStats struct {
 	// PlanChoices describes the root accesses and joins for PrepareWithPlan.
 	// Empty when capture is disabled or the query is outside the replay subset.
 	PlanChoices []string
+	// Paths reports physical dispatch when CapturePaths is enabled and Complete is true.
+	Paths []ExecutionPath
 }
 
 func (r *Rows) finishPlan() {
@@ -516,7 +519,7 @@ func (r *Rows) snapshotPlan() []PlanNode {
 func (r *Rows) Stats() ExecutionStats {
 	return ExecutionStats{
 		ActualRows: r.delivered, ActualCost: r.Cost(), Complete: r.exhausted,
-		Plan: r.snapshotPlan(), PlanChoices: r.snapshotChoices(),
+		Plan: r.snapshotPlan(), PlanChoices: r.snapshotChoices(), Paths: r.paths.snapshot(r.exhausted),
 	}
 }
 

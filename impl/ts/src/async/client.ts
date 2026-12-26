@@ -1,6 +1,7 @@
 // Platform-neutral async embedding API. Only the adapters import platform worker APIs.
 import { unknownRows } from "../actual_rows.ts";
 import type { ExecutionStats } from "../api.ts";
+import { noPaths } from "../execution_paths.ts";
 import type { Value } from "../value.ts";
 import { hostOutput } from "../host_type.ts";
 import type { JsonNode } from "../json.ts";
@@ -381,6 +382,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
   private plan: ExecutionStats["plan"] = [];
   private readonly planChoices: ExecutionStats["planChoices"];
   private finalPlan?: ExecutionStats["plan"];
+  private finalPaths: ExecutionStats["paths"] = noPaths;
 
   get stats(): ExecutionStats {
     return {
@@ -388,6 +390,7 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
       actualCost: this.cost,
       complete: this.exhausted,
       planChoices: this.planChoices,
+      paths: this.exhausted ? this.finalPaths : noPaths,
       plan: this.exhausted ? (this.finalPlan ?? this.plan) : this.plan,
     };
   }
@@ -540,6 +543,8 @@ export class AsyncRows implements AsyncIterableIterator<Value[]> {
                 })
               : [];
         }
+        if (reply.done && reply.paths)
+          this.finalPaths = Object.freeze(reply.paths.map((path) => Object.freeze(path)));
         this.done = reply.done;
         this.batch = decoded.rows;
         if (this.batch.length === 0) {

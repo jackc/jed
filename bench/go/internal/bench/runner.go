@@ -15,6 +15,9 @@ import (
 // CostNode holds depth, estimated rows and cost, inclusive cost, name, detail and row counters.
 type CostNode [7]any
 
+// One untimed read's delivered rows, metered cost and physical path counters.
+type Observation [3]any
+
 // Engine is one open handle onto one dataset's database. Adapters in the cmd/bench-*
 // binaries implement it per driver; everything else (param streams, timing, checksums,
 // output) is shared here. Exec runs a bare statement (BEGIN/ROLLBACK/setup_sql);
@@ -231,7 +234,7 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 	// stdout and no timing line. The ordinary result/checksum protocol is unchanged.
 	if b.Kind == "cost" {
 		type profiler interface {
-			CostProbe(string, []any) ([]CostNode, error)
+			CostProbe(string, []any, *[]Observation) ([]CostNode, error)
 		}
 		probes := make([]profiler, len(b.Step))
 		for i, step := range b.Step {
@@ -250,7 +253,8 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 		for range b.Warmup {
 			stream.Next()
 		}
-		var nodes []CostNode
+		nodes := []CostNode{}
+		var observations []Observation
 		for range b.Iterations {
 			params := stream.Next()
 			for i, step := range b.Step {
@@ -258,14 +262,18 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 				for j, index := range step.Args {
 					args[j] = params[index-1]
 				}
-				part, err := probes[i].CostProbe(step.SQL, args)
+				part, err := probes[i].CostProbe(step.SQL, args, &observations)
 				if err != nil {
 					return res, err
 				}
 				nodes = append(nodes, part...)
 			}
 		}
-		if err := json.NewEncoder(os.Stdout).Encode([]any{b.Name, nodes}); err != nil {
+		record := []any{b.Name, nodes}
+		if len(observations) > 0 {
+			record = append(record, observations)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(record); err != nil {
 			return res, err
 		}
 		return res, errSkip

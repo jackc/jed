@@ -24,7 +24,12 @@ import {
 import { decodeValues, WireBudget, type WireValue } from "./wire.ts";
 import { PackedRowsWriter } from "./packed.ts";
 
-type SessionHandle = { session: Session; capturePlan?: boolean; transaction?: number };
+type SessionHandle = {
+  session: Session;
+  capturePlan?: boolean;
+  capturePaths?: boolean;
+  transaction?: number;
+};
 type StatementHandle = { statement: PreparedStatement; session: number };
 type CursorHandle = {
   rows: Rows;
@@ -444,7 +449,11 @@ export class RuntimeServer {
       }
       const session = args.mode === "read" ? db.readSession(options) : db.session(options);
       const id = this.nextHandle++;
-      this.sessions.set(id, { session, capturePlan: options.capturePlan });
+      this.sessions.set(id, {
+        session,
+        capturePlan: options.capturePlan,
+        capturePaths: options.capturePaths,
+      });
       return { session: id };
     }
     if (op === "session.close") {
@@ -689,6 +698,18 @@ export class RuntimeServer {
         ]);
         if (messageBytes({ actuals }, batch.remainingBytes) <= batch.remainingBytes)
           reply.actuals = actuals;
+      }
+      // Preserve the actual data batch and plan metadata. Optional
+      // execution paths can consume only the budget left over at EOF.
+      if (done && cursor.owner.capturePaths) {
+        const paths = cursor.rows.stats.paths;
+        const metadata = reply.plan
+          ? { plan: reply.plan, paths }
+          : reply.actuals
+            ? { actuals: reply.actuals, paths }
+            : { paths };
+        if (paths.length && messageBytes(metadata, batch.remainingBytes) <= batch.remainingBytes)
+          reply.paths = paths;
       }
       if (done) this.closeCursor(id);
       return reply;

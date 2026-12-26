@@ -124,6 +124,7 @@ fn producers(mut plan: &SelectPlan) -> Vec<Producer<'_>> {
 pub(crate) struct Pipeline {
     scan: Option<crate::storage::StoreScan>,
     window: Option<chain::Window>,
+    typed_prefix: usize,
     row: Row,
     input: Row,
     stages: Vec<Stage>,
@@ -354,12 +355,16 @@ impl Pipeline {
                 self.window = Some(window);
                 return Ok(Some(row));
             }
+            self.typed_prefix = self.stages[0].scanned;
+            env.exec
+                .observe_path("project/typed", self.typed_prefix as i64, 0, -1);
             if matches!(pull, chain::Pull::End) {
                 self.window = Some(window);
                 return Ok(None);
             }
             // Only the current position was declined. Continue with the
             // committed producer and consumer windows, including OFFSETs.
+            env.exec.observe_path("fallback/project", -1, -1, -1);
             window.resume(&mut self.stages, &mut self.skip, &mut self.left);
             self.window = None;
         }
@@ -375,6 +380,11 @@ impl Pipeline {
             let mut output = Vec::with_capacity(plan.projections.len());
             project_into(plan, &self.input, env, meter, &mut output)?;
             return Ok(Some(output));
+        }
+        if env.exec.paths.is_some() {
+            let rows = (self.stages[0].scanned - self.typed_prefix) as i64;
+            env.exec.observe_path("scan/stream", rows, rows, -1);
+            env.exec.observe_path("project/row", rows, -1, -1);
         }
         Ok(None)
     }
@@ -411,6 +421,7 @@ impl Pipeline {
                     }
                 })?;
             }
+            env.exec.observe_row_fold(true, self.consumer_kept);
             if let Some(profile) = env.exec.explain_actual.borrow_mut().as_mut() {
                 self.record(plan, profile);
             }
@@ -442,6 +453,8 @@ impl Pipeline {
                 a.fold(v, meter)?;
             }
         }
+        env.exec
+            .observe_path("aggregate/column", self.consumer_kept as i64, -1, -1);
         if let Some(profile) = env.exec.explain_actual.borrow_mut().as_mut() {
             self.record(plan, profile);
         }

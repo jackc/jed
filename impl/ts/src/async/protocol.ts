@@ -68,6 +68,7 @@ export type QueryReply = {
 };
 
 export type FetchReply = {
+  paths?: ExecutionStats["paths"];
   // Compact terminal observations for a plan sent with an earlier batch.
   actuals?: [bigint, bigint, bigint, bigint, bigint, bigint, bigint][];
   plan?: ExecutionStats["plan"];

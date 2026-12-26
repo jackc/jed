@@ -757,3 +757,130 @@ fn execution_stats() {
     assert!(!failed.stats().complete);
     assert_eq!(failed.stats().actual_rows, 0);
 }
+
+#[test]
+fn execution_paths() {
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    let limits = SessionOptions {
+        max_cost: 100_000,
+        lifetime_max_cost: 1_000_000,
+        max_query_memory_bytes: 1 << 20,
+        ..Default::default()
+    };
+    let mut plain = db.session(limits.clone());
+    plain
+        .execute("CREATE TABLE t(id i32 PRIMARY KEY, v i32)", &[])
+        .unwrap();
+    plain
+        .execute("INSERT INTO t VALUES (1,10),(2,20),(3,30)", &[])
+        .unwrap();
+    let mut traced = db.session(SessionOptions {
+        capture_paths: true,
+        ..limits.clone()
+    });
+    let mut both = db.session(SessionOptions {
+        capture_paths: true,
+        capture_plan: true,
+        ..limits
+    });
+    let point = traced.prepare("SELECT v FROM t WHERE id=$1").unwrap();
+    for key in [1, 5, 3] {
+        let args = [Value::Int(key)];
+        let mut a = plain.query_prepared(&point, &args).unwrap();
+        let mut b = traced.query_prepared(&point, &args).unwrap();
+        let mut c = both.query_prepared(&point, &args).unwrap();
+        assert!(b.stats().paths.is_empty());
+        let expected = a.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            b.by_ref().collect::<jed::Result<Vec<_>>>().unwrap(),
+            expected
+        );
+        assert_eq!(
+            c.by_ref().collect::<jed::Result<Vec<_>>>().unwrap(),
+            expected
+        );
+        assert!(a.stats().paths.is_empty());
+        assert!(b.stats().plan.is_empty());
+        assert!(!c.stats().plan.is_empty());
+        assert_eq!(a.cost(), b.cost());
+        assert_eq!(a.cost(), c.cost());
+        b.close();
+        assert_eq!(b.stats().paths, c.stats().paths);
+        let hit = b
+            .stats()
+            .paths
+            .iter()
+            .find(|p| p.path == "scan/point")
+            .unwrap();
+        assert_eq!(hit.calls, 1);
+        assert_eq!(hit.rows, expected.len() as i64);
+        let columnar = b.stats().paths.iter().any(|p| p.path == "project/column");
+        assert_eq!(hit.materialized_rows, if columnar { 0 } else { hit.rows });
+        assert_eq!(hit.decoded_bytes, -1);
+    }
+    let mut first = traced.query("SELECT id FROM t LIMIT 2", &[]).unwrap();
+    first.next().unwrap().unwrap();
+    assert!(first.stats().paths.is_empty());
+    let mut other = traced.query("SELECT id FROM t LIMIT 1", &[]).unwrap();
+    other.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+    first.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+    assert_eq!(other.stats().paths[0].rows, 1);
+    assert_eq!(first.stats().paths[0].rows, 2);
+    let mut early = traced.query("SELECT id FROM t ORDER BY v", &[]).unwrap();
+    early.next().unwrap().unwrap();
+    early.close();
+    assert!(early.stats().paths.is_empty());
+    traced.set_max_cost(1);
+    let mut failed = traced.query("SELECT sum(v) FROM t", &[]).unwrap();
+    assert_eq!(failed.next().unwrap().unwrap_err().code(), "54P01");
+    assert!(failed.stats().paths.is_empty());
+}
+
+#[test]
+fn execution_paths_dense_integer() {
+    let path = tmp("paths-packed.jed");
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Database::create(&path, CreateOptions::default()).unwrap();
+        let mut s = db.session(SessionOptions::default());
+        s.execute("CREATE TABLE t(id i32 PRIMARY KEY, v i32)", &[])
+            .unwrap();
+        s.execute(
+            "INSERT INTO t SELECT g, g * 179 % 60001 - 30000 FROM generate_series(1, 10000) AS g",
+            &[],
+        )
+        .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let mut s = db.session(SessionOptions {
+        capture_paths: true,
+        capture_plan: true,
+        max_cost: 100_000,
+        lifetime_max_cost: 1_000_000,
+        max_query_memory_bytes: 1 << 20,
+        ..Default::default()
+    });
+    let mut rows = s
+        .query("SELECT count(*), sum(v) FROM t WHERE v >= 0", &[])
+        .unwrap();
+    rows.next().unwrap().unwrap();
+    assert!(rows.stats().paths.is_empty());
+    assert!(rows.next().is_none());
+    let stats = rows.stats();
+    assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+    let reduce = stats
+        .paths
+        .iter()
+        .find(|p| p.path == "aggregate/packed")
+        .unwrap();
+    assert_eq!(reduce.rows, 10_000);
+    assert_eq!(reduce.materialized_rows, 0);
+    let decode = stats
+        .paths
+        .iter()
+        .find(|p| p.path == "decode/integer")
+        .unwrap();
+    assert!(decode.calls > 1);
+    assert_eq!(decode.rows, 10_000);
+    assert_eq!(decode.decoded_bytes, 20_000);
+}

@@ -4778,8 +4778,9 @@ includes cache construction and other first-use costs and can be noisy.
 ### Native cursor instrumentation overhead
 
 Use `mise run bench:instrumentation` on the standard large dataset. Compare the
-ordinary drain, reading cursor statistics once and capturing the selected plan
-with inclusive costs and actual cardinalities. Measure `EXPLAIN (ANALYZE, VERBOSE)`
+ordinary drain, reading cursor statistics once, capturing execution paths alone,
+capturing the selected plan with inclusive costs and actual cardinalities, and
+capturing both diagnostics. Measure `EXPLAIN (ANALYZE, VERBOSE)`
 separately with its own checksum because the statement returns a plan. Compare
 the complete profile rows across cores. Keep the statement, lifetime and query
 memory limits on in all modes.
@@ -4791,3 +4792,20 @@ loss of vectorization. Outside the timed passes, retain the native operator
 profiles for the verification bindings. Compare plans, estimates, costs and
 actual counts across the three cores. A checksum of the returned query
 rows alone cannot detect a missing or misattributed operator.
+
+Only in the untimed read probes for stats, paths and combined capture, append
+an array of observations to the usual `[case, nodes]` record. Each execution
+contributes `[actual_rows, actual_cost, paths]`, with entries
+`[path, calls, rows, materialized_rows, decoded_bytes]` as in
+[native execution paths](api.md#native-execution-paths). Compare the totals
+even when a plan is absent. Validate labels and counters and compare paths
+with and without plan capture on the same core. Compare the combined plan
+against plain plan capture across all cores. Never time rendering, serialization
+or cross-core validation.
+
+`mise run bench:instrumentation --verify-only` runs the same untimed checks
+and writes `profiles/paths.tsv`, one row per core, case, verification binding
+and physical path. A two-byte integer control requires a packed reduction on
+100,000 values, 200,000 encoded payload bytes and zero materialized input
+rows. Also require 1,000 hash probes and an ordered index join stopping after
+ten outer rows in the corresponding controls.

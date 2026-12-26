@@ -215,5 +215,5 @@ export function deserializeDatabase(
   return connect("deserialize", { ...options, image });
 }
 
-export type { ExecutionStats } from "../api.ts";
+export type { ExecutionPath, ExecutionStats } from "../api.ts";
 export type { PlanNode } from "../executor.ts";

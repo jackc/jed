@@ -100,6 +100,7 @@ mod exec_scan;
 mod existence;
 mod fold;
 mod hash_join;
+mod paths;
 mod pipeline;
 mod unnest_aggregate;
 pub(crate) use hash_join::*;
@@ -770,6 +771,8 @@ pub struct Engine {
     /// Native plan capture and EXPLAIN ANALYZE share these operator checkpoints.
     /// Kernel selection must be independent of the recorder.
     pub(crate) explain_actual: std::cell::RefCell<Option<ActualCostProfile>>,
+    /// Owned by a single frozen cursor. Never copied into a prepared plan.
+    paths: Option<Box<paths::PathLog>>,
     /// Makes the uncorrelated pass mark subqueries without running the key-bound ones, for DML
     /// EXPLAIN (`mark_uncorrelated_for_explain`).
     pub(crate) explain_mark_only: std::cell::Cell<bool>,

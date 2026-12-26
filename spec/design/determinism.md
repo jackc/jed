@@ -362,6 +362,13 @@ together. Error corpus cases should still prefer one offending row so a plan sli
 intended rule instead of accidentally pinning an unrelated visitation detail. Parallel execution
 remains the separate proposed class-P problem in §7.
 
+The optional [execution path counters](api.md#native-execution-paths) identify
+implementation work inside the chosen plan (class I). A core may, for example,
+consume a compressed window directly where another core evaluates individual
+rows. Only the diagnostic fields describing that work vary. The selected plan
+and the entire logical operator profile still agree. No implementation choice
+reported there may become an input to plan selection or resource accounting.
+
 ---
 
 ## 9. The ledger + admission criteria
