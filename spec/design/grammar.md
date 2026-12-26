@@ -2371,8 +2371,10 @@ resolves a subquery during planning). What happens next depends on correlation:
   the scan opens, before any row, so `WHERE pk = (SELECT 1/0)` over an empty table raises there;
   jed takes no key bound from a scalar subquery and raises only when a row reaches it
   (`subquery/initplan_first_use.test`, override ledger).
-- A **correlated** subquery is **re-executed per outer row** that reaches its node, reading the
-  enclosing-row values its plan references, as in PostgreSQL.
+- A **correlated** subquery tests the enclosing-row values each time its node
+  is reached. It normally runs the inner plan per row. An eligible
+  [existence join](planner.md#332-existence-joins) builds the inner keys once
+  on first use and probes for each reached row.
 
 The fold/validation rules (column count, cardinality, the typed empty NULL, IN three-valued
 membership, EXISTS ignoring the select list) are identical for both — they constrain the
@@ -2401,7 +2403,8 @@ subquery's *result*, which is independent of how many times it ran.
 
 **Cost** for an **uncorrelated** subquery is the enclosing query's own cost **plus** the
 subquery's cost, counted **once** (it ran once); the folded constant is a leaf and charges no
-`operator_eval`. For a **correlated** subquery it is the enclosing query's cost **plus** the
+`operator_eval`. [Existence joins](cost.md#subqueries--initplan-once-on-first-use-correlated-per-outer-row)
+pay for building and probing the key set. For other **correlated** subqueries it is the enclosing query's cost **plus** the
 subquery's cost **per outer row** the node evaluates, plus one `operator_eval` for the
 subquery node itself each time. Membership also charges the node on folded probes
 and the prefix compared on every probe ([cost.md](cost.md) §3).
@@ -2471,8 +2474,8 @@ the full chain visible at that level).
     outer grouping error there). The common, unambiguous case — an argument that mixes an inner
     column with an outer reference, e.g. `sum(inner.v + outer.v)` — agrees with PostgreSQL.
 - The subquery is **planned once** (so a type/structure error in it is raised even when the
-  outer produces zero rows) and **re-executed per outer row** that reaches its expression node,
-  reading the enclosing-row values its plan references.
+  outer produces zero rows). Each outer row reaching it runs the subquery or probes
+  its existence join as described above.
 
 **Bind parameters inside a subquery** are **allowed**. Type inference is statement-wide — one
 parameter-type table threads through the entire plan tree — so a `$N` typed by an **inner** context

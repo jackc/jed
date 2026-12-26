@@ -1,0 +1,146 @@
+# Semi-joins and anti-joins probe a set of distinct qualifying, non-NULL
+# tuples. Repeated parent keys still emit all matching parent rows.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.insert_multi_row, dml.delete, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.offset, query.qualified_column, query.table_alias, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.aggregates, query.set_returning, query.subquery_in, expr.arithmetic, types.i64, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE parents (id bigint PRIMARY KEY, k bigint, tag text)
+
+statement ok
+CREATE TABLE children (id bigint PRIMARY KEY, pid bigint, tag text, flag bigint)
+
+statement ok
+INSERT INTO parents SELECT g,g%8,'abc' FROM generate_series(1,128) AS g
+
+statement ok
+INSERT INTO parents VALUES (129,NULL,'abc'),(130,1,NULL),(131,1,'é'),(132,1,'abcd')
+
+statement ok
+INSERT INTO children SELECT g,g%4,'abc',g%2 FROM generate_series(1,256) AS g
+
+statement ok
+INSERT INTO children VALUES (257,NULL,'abc',1),(258,1,NULL,1),(259,1,'é',1),(260,6,'abcd',NULL)
+
+# Cost ceilings cover one build and all probes. A full scan per row would exceed them.
+# max_cost: 9000
+# max_query_memory_bytes: 65536
+query I nosort
+SELECT count(*) FROM parents p WHERE EXISTS (SELECT 1 FROM children c WHERE p.k=c.pid)
+----
+83
+
+# max_cost: 9000
+# max_query_memory_bytes: 65536
+query I nosort
+SELECT count(*) FROM parents p WHERE NOT EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k)
+----
+49
+
+# Mixed types, reversed operands, local predicates and a NULL on either side of either key.
+# max_cost: 16000
+query I nosort
+SELECT count(*) FROM parents p WHERE EXISTS (SELECT c.pid FROM children c WHERE c.flag=1 AND c.pid=p.k AND p.tag=c.tag AND c.id>1)
+----
+33
+
+# max_cost: 16000
+query I nosort
+SELECT count(*) FROM parents p WHERE NOT EXISTS (SELECT c.pid FROM children c WHERE c.pid=p.k AND c.tag=p.tag AND c.flag=1)
+----
+99
+
+# Multiple sets in the same filter are independent.
+# max_cost: 16000
+query I nosort
+SELECT count(*) FROM parents p WHERE EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k) AND NOT EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k AND c.flag=1)
+----
+48
+
+# A false earlier conjunct must not build the set.
+# max_cost: 1500
+query I nosort
+SELECT count(*) FROM parents p WHERE p.k<0 AND EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k)
+----
+0
+
+# A nullable NOT IN is not an anti-join.
+query I nosort
+SELECT count(*) FROM parents p WHERE p.k NOT IN (SELECT pid FROM children)
+----
+0
+
+# Additional correlations, OFFSET, grouping and non-equality terms cannot be discarded.
+query I nosort
+SELECT count(*) FROM parents p WHERE EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k AND c.id<p.id)
+----
+64
+
+query I nosort
+SELECT count(*) FROM parents p WHERE EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k OFFSET 1)
+----
+67
+
+query I nosort
+SELECT count(*) FROM parents p WHERE EXISTS (SELECT count(*) FROM children c WHERE c.pid=p.k)
+----
+132
+
+query I nosort
+SELECT count(*) FROM parents p WHERE NOT EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k AND c.flag>0 LIMIT 0)
+----
+132
+
+# A local predicate can be unsafe outside the correlation. A zero divisor
+# occurs only on a child with no matching parent.
+statement ok
+INSERT INTO children VALUES (261,99,'abc',0)
+
+query I nosort
+SELECT count(*) FROM parents p WHERE EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k AND 1000/(261-c.id)>0)
+----
+83
+
+statement ok
+CREATE INDEX children_pid ON children(pid)
+
+# An index on a highly duplicated inner key may still lose to one set build.
+# max_cost: 9000
+query I nosort
+SELECT count(*) FROM parents p WHERE NOT EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k)
+----
+49
+
+# A selective outer point probe still needs the ordinary bounded lookup.
+# max_cost: 100
+query I nosort
+SELECT p.id FROM parents p WHERE p.id=6 AND EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k)
+----
+6
+
+statement ok
+DELETE FROM children
+
+query I nosort
+SELECT count(*) FROM parents p WHERE NOT EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k)
+----
+132
+
+# Many distinct keys force the shared disk-spill walk to probe spilled keys.
+statement ok
+INSERT INTO children SELECT g,g,'abc',1 FROM generate_series(1,1024) AS g
+
+# max_cost: 18000
+query I nosort
+SELECT count(*) FROM parents p WHERE EXISTS (SELECT 1 FROM children c WHERE c.pid=p.id)
+----
+132
+
+# Exhaust the budget inside the build. A later execution must start fresh.
+# max_cost: 256
+statement error 54P01
+SELECT count(*) FROM parents p WHERE NOT EXISTS (SELECT 1 FROM children c WHERE p.id=c.pid)
+
+# max_cost: 18000
+query I nosort
+SELECT count(*) FROM parents p WHERE NOT EXISTS (SELECT 1 FROM children c WHERE c.pid=p.id)
+----
+0

@@ -924,6 +924,10 @@ export class SpillSet {
       budget > 0 && sink?.createScratch !== undefined ? new SpillMap(budget, sink, charge) : null;
     this.resident = this.disk === null ? new KeySet() : null;
   }
+  // An existence join probes the completed set without changing membership.
+  has(key: string): boolean {
+    return this.disk !== null ? this.disk.get(key) !== undefined : this.resident!.has(key);
+  }
   // insert adds `row` under its canonical `key` and reports whether it was new; a rejected reservation
   // throws 54P05 for the caller's Meter.costFirst.
   insert(key: string, row: Row): boolean {

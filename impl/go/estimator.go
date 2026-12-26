@@ -2169,6 +2169,10 @@ func (db *engine) addExpressionSubqueries(dst *planEstimate, expr *rExpr, invoca
 		return
 	}
 	if expr.kind == reSubquery || expr.kind == reInitPlan {
+		if join := expr.existence; join != nil {
+			addPlanEstimateUnits(dst, join.estimate(invocations))
+			return
+		}
 		// A marked uncorrelated subquery (reInitPlan) still runs once in the statement, as an
 		// unmarked uncorrelated one does: the estimate counts it once either way, so DML EXPLAIN and
 		// execution, which plan after marking, show the same total as a plan made before it.

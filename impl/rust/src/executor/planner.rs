@@ -2241,6 +2241,9 @@ impl Engine {
                     }
                 }
                 self.optimize_select(&mut plan, &scope, request)?;
+                if ptypes.uncacheable {
+                    self.plan_existence_joins(&mut plan);
+                }
                 Ok(plan)
             })
         })

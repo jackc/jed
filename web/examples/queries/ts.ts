@@ -47,6 +47,12 @@ WHERE i.id IS NULL`;
   const counts = await db.get(unmatched, 101, 102);
   console.log(`missing issues = ${counts?.missing}`);
 
+  // Count issues once, even if they have several comments.
+  const unassigned = await db.get(`SELECT count(*) AS n FROM issues i
+WHERE EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id)
+  AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.issue_id = i.id)`);
+  console.log(`unassigned issues with comments = ${unassigned?.n}`);
+
   // Collect one ordered column as an array and read its SQL text form.
   const ids = await db.get(
     'SELECT ARRAY(SELECT id FROM issues WHERE status = 1 ORDER BY id)::text AS ids'

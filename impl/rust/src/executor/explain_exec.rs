@@ -1041,6 +1041,13 @@ impl Engine {
             if sp.where_contradiction() {
                 detail.push_str("; contradiction");
             }
+            for join in &sp.phys.existence_filters {
+                detail.push_str(if join.anti {
+                    "; Hash Anti Join"
+                } else {
+                    "; Hash Semi Join"
+                });
+            }
             r.emit(d, "Filter", detail);
             d += 1;
         }

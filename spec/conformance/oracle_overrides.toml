@@ -2642,3 +2642,13 @@ reason = "Hash, sort and output charges reach the statement cost ceiling of 146 
 file = "subquery/resident_operators.test"
 sql = "SELECT id AS i,k FROM a WHERE v>0 ORDER BY k DESC NULLS LAST,id LIMIT 3 OFFSET 1"
 reason = "The final scan read and its comparison reach the statement ceilings of 12 and 13 respectively (cost.md §3). PostgreSQL has no matching ceiling."
+
+[[override]]
+file = "subquery/existence_join.test"
+sql = "SELECT count(*) FROM parents p WHERE EXISTS (SELECT 1 FROM children c WHERE c.pid=p.k AND 1000/(261-c.id)>0)"
+reason = "The local division may trap, so the existence join is ineligible. Jed checks the correlation first and never divides for the unmatched child. PostgreSQL evaluates the division while scanning children and raises 22012 (planner.md §3.3.2)."
+
+[[override]]
+file = "subquery/existence_join.test"
+sql = "SELECT count(*) FROM parents p WHERE NOT EXISTS (SELECT 1 FROM children c WHERE p.id=c.pid)"
+reason = "The key set build crosses the statement cost ceiling of 256 (cost.md §3). PostgreSQL has no matching ceiling."

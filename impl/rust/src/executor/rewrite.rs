@@ -828,7 +828,7 @@ pub(crate) fn pushdown_safe(e: &RExpr) -> bool {
 }
 
 /// Append `c` to a left-deep AND chain (source order is preserved by the caller).
-fn and_conjunct(acc: Option<RExpr>, c: RExpr) -> RExpr {
+pub(super) fn and_conjunct(acc: Option<RExpr>, c: RExpr) -> RExpr {
     match acc {
         None => c,
         Some(acc) => RExpr::And(Box::new(acc), Box::new(c), None),
@@ -837,7 +837,7 @@ fn and_conjunct(acc: Option<RExpr>, c: RExpr) -> RExpr {
 
 /// Clone a pushdown-safe tree (only the `pushdown_safe` node kinds and the `estimator_literal`
 /// leaves reach it).
-fn clone_pushdown_safe(e: &RExpr) -> RExpr {
+pub(super) fn clone_pushdown_safe(e: &RExpr) -> RExpr {
     rebase_columns(e, 0)
 }
 

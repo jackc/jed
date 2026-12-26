@@ -655,6 +655,10 @@ impl SelectPlan {
 /// executor then full-scans and eager-sorts.
 #[derive(Default)]
 pub(crate) struct PhysicalPlan {
+    /// An EXISTS body points to its operator, owned by the enclosing Filter in
+    /// conjunct order. Plans containing subqueries are execution-local.
+    pub(super) existence: Option<std::rc::Rc<existence::ExistenceJoin>>,
+    pub(super) existence_filters: Vec<std::rc::Rc<existence::ExistenceJoin>>,
     /// Physical join position -> logical FROM ordinal. P7 sets `[0, 1]` or `[1, 0]` for eligible
     /// two-base INNER/CROSS joins; empty retains source order at barriers. Resolved slots never move.
     pub(crate) relation_order: Vec<usize>,

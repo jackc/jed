@@ -981,6 +981,7 @@ func (c *streamingCursor) costAccrued() int64 { return c.meter.Accrued }
 // the watermark deregister (if any) lives on the Rows (streaming.md §5). Idempotent.
 func (c *streamingCursor) close() {
 	c.done = true
+	c.plan.closeExistenceJoins()
 	c.input = nil
 	c.selection = nil
 	c.typed = nil
@@ -1214,6 +1215,7 @@ func (c *bufferedScanCursor) costAccrued() int64 { return c.meter.Accrued }
 // releases any undrained spill run files (Go has no destructor — streaming.md §5). Idempotent.
 func (c *bufferedScanCursor) close() {
 	c.done = true
+	c.plan.closeExistenceJoins()
 	c.em.typed.release(c.meter)
 	c.em.typed = nil
 	if c.em.pipeline != nil {
@@ -3058,6 +3060,9 @@ func rebaseRowsMasked(meter *costMeter, rows [][]Value, mask []bool) {
 }
 
 func (db *engine) execSelectPlan(plan *selectPlan, outer []storedRow, params []Value, ctes cteCtx) (selectResult, error) {
+	if len(plan.phys.existence) != 0 {
+		defer plan.closeExistenceJoins()
+	}
 	// Run the blocking part to an emitter, then drive the emission EAGERLY into a slice (the
 	// materialized drive). The lazy queryValues drive walks the SAME emitter row by row via
 	// bufferedCursor (streaming.md §4); both charge the identical units at the identical sites, so the

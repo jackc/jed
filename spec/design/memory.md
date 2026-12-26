@@ -652,6 +652,15 @@ scratch I/O and time, but no metered cost (spill.md §6) and no change in result
 A spool with no residual predicate can pass directly to the next stage when
 the copy has no observable reservations or cancellation checks.
 
+#### Existence joins
+
+Each [existence join](planner.md#332-existence-joins) owns one ordinary
+spillable DISTINCT set per execution of its enclosing SELECT. Charge
+one entry and the key tuple per distinct qualifying non-NULL key. Retain
+no projected rows, duplicate lists or NULL markers. Release resident
+reservations and close scratch on completion, error or early close.
+Create new state on each execution including prepared re-execution.
+
 #### Resident hash aggregation and indexed join chains
 
 A two-input resident hash join may feed ordinary ungrouped aggregate

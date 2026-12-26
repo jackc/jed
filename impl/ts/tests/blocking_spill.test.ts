@@ -122,6 +122,33 @@ test("blocking operators actually spill, retain exact rows/costs, and close ever
   }
 });
 
+test("an existence join releases its own scratch on cursor close and interrupted builds", () => {
+  const f = fixture();
+  try {
+    f.db.setWorkMem(64);
+    f.db.setMaxQueryMemoryBytes(65536n);
+    f.db.setMaxCost(10000n);
+    f.db.setLifetimeMaxCost(f.db.lifetimeCost() + 100000n);
+    const sql = "SELECT a.id + 1 FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE a.k = b.k)";
+    const cursor = f.db.query(sql);
+    assert.equal(f.sink.live, 0);
+    assert.equal(cursor[Symbol.iterator]().next().done, false);
+    assert.equal(f.sink.live, 1);
+    cursor.close();
+    assert.equal(f.sink.live, 0);
+    const before = f.sink.created;
+    f.db.setMaxCost(100n);
+    assert.throws(
+      () => queryOutcome(f.db, sql),
+      (error: unknown) => error instanceof EngineError && error.code() === "54P01",
+    );
+    assert.ok(f.sink.created > before);
+    assert.equal(f.sink.live, 0);
+  } finally {
+    f.close();
+  }
+});
+
 test("early cursor close, evaluator/cost failures, and scratch write failure release all files", () => {
   const f = fixture();
   try {

@@ -1037,6 +1037,13 @@ func (db *engine) renderSelectPlan(r *explainRender, sp *selectPlan, depth int) 
 		if sp.whereContradiction() {
 			detail += "; contradiction"
 		}
+		for _, join := range sp.phys.existence {
+			if join.anti {
+				detail += "; Hash Anti Join"
+			} else {
+				detail += "; Hash Semi Join"
+			}
+		}
 		r.emit(d, "Filter", detail)
 		d++
 	}

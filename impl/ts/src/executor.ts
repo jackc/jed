@@ -6041,6 +6041,15 @@ export class Engine {
     };
     switch (expr.kind) {
       case "subquery": {
+        if (expr.existence) {
+          if (invocations > 0n) {
+            const join = expr.existence;
+            for (let i = 0; i < ESTIMATOR_UNIT_COUNT; i++)
+              addPlanUnit(dst, i, join.build.units[i]!);
+            addPlanUnit(dst, UNIT_HASH_PROBE, saturatingEstimateMultiply(invocations, join.work));
+          }
+          return;
+        }
         add(expr.lhs);
         const count = queryPlanReferencesOuter(expr.plan, 0) ? invocations : 1n;
         const extra = repeatPlanEstimate(this.estimateQueryPlan(expr.plan, ctx).root, count);
@@ -6344,6 +6353,54 @@ export class Engine {
       offset: rel.offset,
       ...(rel.db === undefined ? {} : { db: rel.db }),
     };
+  }
+
+  // Existence joins are selected after the original access paths (planner.md §3.3.2).
+  // Leave each occurrence in place so short-circuiting and touched columns are unchanged.
+  private chooseExistenceJoins(sp: SelectPlan): void {
+    if (
+      !sp.filter || (sp.filter.kind !== "and" && sp.filter.kind !== "subquery" && sp.filter.kind !== "not") ||
+      sp.rels.length !== 1 || sp.rels[0]!.lateral ||
+      sp.limit !== null || sp.offset !== null || whereContradiction(sp)
+    ) return;
+    const terms: RExpr[] = [];
+    estimatorFlattenBoolean(sp.filter, "and", terms);
+    let probes: bigint | undefined;
+    for (const term of terms) {
+      const anti = term.kind === "not";
+      const e = anti ? term.operand : term;
+      if (e.kind !== "subquery" || e.subKind !== "exists" || e.plan.kind !== "select") continue;
+      const inner = e.plan;
+      if (
+        !inner.filter || inner.rels.length !== 1 || inner.rels[0]!.lateral ||
+        inner.isAgg || inner.groupKeys.length || inner.having || inner.hasWindow ||
+        inner.distinct || inner.distinctOn || inner.order.length ||
+        inner.limit !== null || inner.offset !== null || whereContradiction(inner) ||
+        inner.projections.some((p) => p.kind !== "column" && !p.kind.startsWith("const"))
+      ) continue;
+      const left = this.estimatePlanRelScope(sp.rels[0]!);
+      if (!left) return;
+      const right = this.estimatePlanRelScope(inner.rels[0]!);
+      if (!right) continue;
+      const keys = existenceKeys(inner.filter, left, right);
+      if (!keys) continue;
+      probes ??= this.estimateSelectedScan(left, sp.phys.relBounds[0]!, sp.filter).rows;
+      if (probes < 8n) return;
+      const build = this.estimateSelectedScan(right, null, null);
+      let work = 0n;
+      for (const key of keys.components)
+        work = saturatingEstimateAdd(work, hashJoinWork(this.estimateHashWidth(inner, key.build, key.type)));
+      addPlanUnit(build, UNIT_HASH_BUILD, saturatingEstimateMultiply(build.rows, work));
+      addPlanUnit(build, UNIT_OPERATOR_EVAL,
+        saturatingEstimateMultiply(build.rows, estimatorOperatorNodes(keys.filter)));
+      const hash = clonePlanEstimate(build);
+      addPlanUnit(hash, UNIT_HASH_PROBE, saturatingEstimateMultiply(probes, work));
+      const correlated = repeatPlanEstimate(this.estimateQueryPlan(inner, null).root, probes);
+      if (planEstimateCost(hash) >= planEstimateCost(correlated)) continue;
+      const joins = (sp.phys.existenceJoins ??= []);
+      e.existence = { ...keys, inner, build, work, anti, slot: joins.length };
+      joins.push(e.existence);
+    }
   }
 
   private estimateColumnStatistics(
@@ -9028,6 +9085,8 @@ export class Engine {
         ? `filter=${renderRExpr(filter)}`
         : `conjuncts=${conjunctCount(filter)}`;
       if (whereContradiction(sp)) detail += "; contradiction";
+      if (sp.phys.existenceJoins)
+        for (const join of sp.phys.existenceJoins) detail += join.anti ? "; Hash Anti Join" : "; Hash Semi Join";
       r.emit(d, "Filter", detail);
       d++;
     }
@@ -29327,6 +29386,7 @@ export class Engine {
       plan.planRequest = sel.planRequest;
     }
     optimizeSelect(plan, scope.rels, this.readSnap(), this);
+    this.chooseExistenceJoins(plan);
     if (sel.planRequest) checkPlanRequest(plan, sel.planRequest);
     return plan;
   }
@@ -34718,15 +34778,20 @@ export class Engine {
       exec: this,
     };
     const meter = this.session.newMeter();
-    const em = yield* this.execSelectEmitSteps(plan, env, meter, params);
-    const rows = yield* this.drainEmitterEagerSteps(em, plan, env, meter);
-    this.recordExplainMeter(selectActualRootNode(plan), meter.accrued, rows.length);
-    return {
-      columnNames: plan.columnNames,
-      columnTypes: plan.columnTypes,
-      rows,
-      cost: meter.accrued,
-    };
+    if (plan.phys.existenceJoins) env.existenceSets = [];
+    try {
+      const em = yield* this.execSelectEmitSteps(plan, env, meter, params);
+      const rows = yield* this.drainEmitterEagerSteps(em, plan, env, meter);
+      this.recordExplainMeter(selectActualRootNode(plan), meter.accrued, rows.length);
+      return {
+        columnNames: plan.columnNames,
+        columnTypes: plan.columnTypes,
+        rows,
+        cost: meter.accrued,
+      };
+    } finally {
+      closeExistenceSets(env);
+    }
   }
 
   // drainEmitterEager builds the full output array from the Emitter — the materialized execute() drive
@@ -38918,6 +38983,37 @@ export class Engine {
     // §4). (ORDER BY's sort comparisons are not metered — spec/design/cost.md §3.)
     const [start, end] = windowBounds(rows.length);
     return { rows, start, end, mode: "project" };
+  }
+
+  // Build once, on demand, in the Filter's meter. Use the live snapshot and
+  // stream through the touched mask without collecting projected rows.
+  *probeExistenceSteps(join: ExistenceJoin, row: Row, env: EvalEnv, m: Meter): Steps<boolean> {
+    const sets = env.existenceSets!;
+    let seen = sets[join.slot];
+    if (!seen) {
+      seen = new SpillSet(this.session.workMem, this.spillSink, m.stateCharge());
+      sets[join.slot] = seen;
+      const rel = join.inner.rels[0]!;
+      const store = this.relationSnap(rel.db, rel.tableName).store(rel.tableName);
+      const mask = join.inner.relMasks[0]!;
+      const bound = unboundedBound();
+      // The outer read-ahead belongs to a different row and predicate.
+      const localEnv: EvalEnv = { ...env, outer: [], hostBatch: undefined, existenceSets: undefined };
+      const units = yield* store.overlapScanUnitsSteps(bound, mask);
+      m.charge(COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.slabs));
+      yield* store.scanRangeSteps(bound, function* (_key, raw) {
+        if (shouldCooperate()) yield COOPERATE;
+        m.guard();
+        m.charge(COSTS.storageRowRead);
+        const input = yield* store.resolveColumnsSteps(raw, mask);
+        if (join.filter && !(yield* evalFilterSteps(join.filter, input, localEnv, m))) return true;
+        const tuple = yield* existenceTuple(join, input, true, m);
+        if (tuple) m.costFirst(() => seen.insert(distinctRowKey(tuple), tuple));
+        return true;
+      });
+    }
+    const probe = yield* existenceTuple(join, row, false, m);
+    return probe !== null && seen.has(distinctRowKey(probe));
   }
 
   // forceInitPlanSteps runs an uncorrelated subquery on its first use and keeps its result
@@ -51977,6 +52073,78 @@ export type InitResult =
 // leaves its field as it is), recursing through a nested composite.
 export type FloatConv = { toF64: true } | { toF64: false; fields: (FloatConv | null)[] };
 
+type ExistenceKey = { build: number; probe: number; type: Type };
+type ExistenceJoin = {
+  components: ExistenceKey[];
+  filter: RExpr | null;
+  inner: SelectPlan;
+  anti: boolean;
+  slot: number;
+  build: PlanEstimate;
+  work: bigint;
+};
+
+// Only an immediate outer reference opposite a local column can be a key.
+// Preserve every other safe, uncorrelated conjunct in evaluation order.
+function existenceKeys(filter: RExpr, left: ScopeRel, right: ScopeRel) {
+  const terms: RExpr[] = [];
+  estimatorFlattenBoolean(filter, "and", terms);
+  if (terms.length > 64) return null;
+  const components: ExistenceKey[] = [];
+  let residual: RExpr | null = null;
+  for (const term of terms) {
+    if (term.kind === "compare" && term.op === "eq") {
+      let { lhs, rhs } = term;
+      if (lhs.kind === "outerColumn") [lhs, rhs] = [rhs, lhs];
+      if (lhs.kind === "column" && rhs.kind === "outerColumn" && rhs.level === 1) {
+        const type = right.table.columns[lhs.index]?.type;
+        const probe = left.table.columns[rhs.index]?.type;
+        if (!type || !probe || !(typeIsInteger(type) || typeIsText(type)) || !fkTypesEqual(type, probe))
+          return null;
+        components.push({ build: lhs.index, probe: rhs.index, type });
+        continue;
+      }
+    }
+    if (!pushdownSafe(term) || rexprReferencesOuter(term, 0)) return null;
+    residual = residual ? { kind: "and", lhs: residual, rhs: term } : term;
+  }
+  return components.length ? { components, filter: residual } : null;
+}
+
+function* existenceTuple(join: ExistenceJoin, row: Row, build: boolean, m: Meter): Steps<Value[] | null> {
+  const tuple: Value[] = [];
+  let present = true;
+  const unit = build ? COSTS.hashBuild : COSTS.hashProbe;
+  for (const key of join.components) {
+    m.guard();
+    let v = row[build ? key.build : key.probe]!;
+    if (v.kind === "unfetched") v = yield* resolveUnfetchedSelfSteps(v.ref);
+    if (v.kind === "null") {
+      present = false;
+      m.charge(unit);
+    } else {
+      // Count the normal key encoding without allocating another copy of
+      // the value. Text escapes each NUL and has a two-byte terminator.
+      let width = typePeelWidth(key.type);
+      if (v.kind === "text") {
+        width = utf8Length(v.text) + 2;
+        for (let i = v.text.indexOf("\0"); i >= 0; i = v.text.indexOf("\0", i + 1)) width++;
+      }
+      m.charge(unit * hashJoinWork(width));
+      tuple.push(v);
+    }
+  }
+  return present ? tuple : null;
+}
+
+export function closeExistenceSets(env: EvalEnv): void {
+  if (env.existenceSets) {
+    // A preceding conjunct may have short-circuited individual builds.
+    for (const set of env.existenceSets) set?.close();
+    env.existenceSets = undefined;
+  }
+}
+
 export type RExpr =
   | { kind: "column"; index: number }
   // A bind parameter, by 0-based index into the bound-values array passed to evalExpr. Its
@@ -52514,6 +52682,7 @@ export type RExpr =
   | {
       kind: "subquery";
       plan: QueryPlan;
+      existence?: ExistenceJoin;
       subKind: SubqueryKind;
       lhs: RExpr | null;
       negated: boolean;
@@ -54681,6 +54850,7 @@ function selectActualRelNode(rel: PlanRel): string {
 // after the resolve half has built the logical plan. A zero-valued PhysicalPlan is always correct —
 // the executor then full-scans and eager-sorts.
 export type PhysicalPlan = {
+  existenceJoins?: ExistenceJoin[];
   // First requested step with no legal candidate, before installing a winner.
   unavailableStep?: number;
   // Physical input position to logical source ordinal for P7's selected two-relation orientation.
@@ -55133,6 +55303,8 @@ export function extendCteCtx(
 // a runSubquery callback (a correlated subquery re-runs its inner plan against the pushed stack).
 // outer is empty at the top level; an outerColumn at frame `level` reads outer[outer.length-level].
 export type EvalEnv = {
+  // Each execution owns its spill files and memory, shared by its filter evaluators.
+  existenceSets?: SpillSet[];
   params: Value[];
   outer: Row[];
   runSubquery(plan: QueryPlan, outer: Row[]): SelectResult;

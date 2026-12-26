@@ -799,7 +799,14 @@ per statement. A membership subquery that can supply lookup keys runs when its q
 Other independent subqueries run on first use. A skipped one raises no error and adds no cost.
 That covers one behind a `CASE`
 branch no row takes, one skipped by `AND`, `OR` or `COALESCE`, and one over an empty table. A
-**correlated** subquery runs again for each outer row that reaches it.
+**correlated** subquery normally runs again for each outer row that reaches it.
+
+For `WHERE EXISTS` and `WHERE NOT EXISTS` with matching integer or text
+columns, jed can instead collect the matching keys once and check each
+outer row against that set. A duplicate inner key never adds another
+copy of the outer row. A `NULL` in either key cannot match, so an outer
+`NULL` passes `NOT EXISTS` for an equality test. See how to recognize
+[semi-joins and anti-joins](../explain/#semi-joins-and-anti-joins).
 
 ## Row comparisons and row-valued subqueries
 

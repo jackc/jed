@@ -3,8 +3,58 @@ package jed
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 )
+
+// Closing before exhaustion must clean up both resident and spilled sets.
+// A subsequent execution must rebuild against its own parameters.
+func TestExistenceJoinCursorLifetime(t *testing.T) {
+	dir := t.TempDir()
+	db := spillDB(dir)
+	defer db.Close()
+	s := mustSession(db, SessionOptions{CapturePlan: true, MaxCost: 100000, LifetimeMaxCost: 1000000, MaxQueryMemoryBytes: 1 << 20})
+	defer s.Close()
+	mustExec(t, s, "CREATE TABLE t(id bigint PRIMARY KEY, flag bigint)")
+	mustExec(t, s, "INSERT INTO t SELECT g,g%2 FROM generate_series(1,128) AS g")
+	stmt := mustPrepare(t, s, "SELECT p.id FROM t p WHERE EXISTS (SELECT 1 FROM t c WHERE c.id=p.id AND c.flag=$1) ORDER BY p.id")
+	var cost int64
+	for _, work := range []int{0, 256} {
+		s.setWorkMemRaw(work)
+		for flag := range 2 {
+			rows, err := s.QueryPrepared(context.Background(), stmt, flag)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rows.Next() || rows.Value(0).num != int64(2-flag) {
+				t.Fatalf("wrong first row for flag %d, error %v", flag, rows.Err())
+			}
+			if rows.direct == nil || len(rows.direct.plan.phys.existence) != 1 {
+				t.Fatalf("expected a streaming existence join, got %+v", rows.Stats())
+			}
+			join := rows.direct.plan.phys.existence[0]
+			if join.keys == nil || (join.keys.disk != nil) != (work > 0) {
+				t.Fatalf("unexpected existence set with work_mem=%d", work)
+			}
+			if flag == 1 {
+				for rows.Next() {
+				}
+				stats := rows.Stats()
+				if rows.Err() != nil || !stats.Complete || stats.ActualRows != 64 ||
+					!strings.Contains(stats.Plan[0].Detail, "Hash Semi Join") ||
+					cost != 0 && cost != stats.ActualCost {
+					t.Fatalf("work_mem=%d: %+v, error %v", work, stats, rows.Err())
+				}
+				cost = stats.ActualCost
+			}
+			rows.Close()
+			if join.keys != nil || *rows.direct.meter.query.used != 0 {
+				t.Fatal("existence set remained live after cursor close")
+			}
+			assertNoBlockingScratch(t, dir)
+		}
+	}
+}
 
 func TestExecutionStats(t *testing.T) {
 	ctx := context.Background()

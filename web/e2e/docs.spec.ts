@@ -1247,6 +1247,13 @@ test('the explain page shows the deterministic hash-join operator', async ({ pag
   await expect(panel.getByTestId('result-rows')).toContainText('inner; keys=1; on:conjuncts=1');
 });
 
+test('the explain page shows both existence joins on the issue filter', async ({ page }) => {
+  await page.goto('./docs/sql/explain/');
+  const rows = livePanel(page, 'existence').getByTestId('result-rows');
+  await expect(rows).toContainText('Hash Semi Join');
+  await expect(rows).toContainText('Hash Anti Join');
+});
+
 test('the explain page costs a LEFT join driven by a series', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
   const rows = livePanel(page, 'leftHash').getByTestId('result-rows');

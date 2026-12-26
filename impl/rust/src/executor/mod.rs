@@ -97,6 +97,7 @@ mod exec_emit;
 mod gist_nearest;
 pub(crate) use exec_emit::FkKeyedTarget;
 mod exec_scan;
+mod existence;
 mod fold;
 mod hash_join;
 mod pipeline;

@@ -95,7 +95,7 @@ join's ON (MERGE's included), and every HAVING. The conjuncts are flattened thro
 and **stable-sorted** by a two-part key, ascending:
 
 1. whether the conjunct contains a **correlated subquery** — a subquery whose plan references this
-   query level or an enclosing one, which the uncorrelated fold leaves in place to re-run per row
+   query level or an enclosing one, which the uncorrelated fold leaves in place to test per row
    ([cost.md](cost.md) "Subqueries"); an uncorrelated subquery does not count, since it runs once;
 2. the conjunct's estimated `operator_eval` count for one evaluation, the estimator's `nodes(c)`
    ([estimator.md](estimator.md) §8.2): every interior node, every short-circuit operand counted,
@@ -136,8 +136,8 @@ Not sorted, as in PostgreSQL, which evaluates them as written: a partial index's
 … DO UPDATE … WHERE`, a view's WHERE evaluated as its check option, a MERGE `WHEN … AND` condition, and
 every value context ([cost.md](cost.md) §3) — an `AND` under `OR`, `NOT`, or `CASE`, the select list,
 `CHECK`. A deliberate difference remains where PostgreSQL's planner moves a qual elsewhere first:
-it turns some correlated `EXISTS` subqueries into semi-joins and evaluates their quals inside the
-join, while jed keeps such a conjunct last; and a `security_barrier` view lets PostgreSQL keep an
+it can reorder correlated `EXISTS` predicates with a join, while jed preserves the
+conjunct's position even for [existence joins](#332-existence-joins). A `security_barrier` view lets PostgreSQL keep an
 expensive (ten operators or more) outer qual after the view's quals, while jed's pushed conjuncts,
 all non-trapping and pure, always sort with the body's.
 
@@ -496,6 +496,48 @@ predicate is rechecked on candidate pairs exactly as for authored ON.
 No changes to the touched set. No movement through an outer join, dependent
 input or potentially trapping predicate. This makes hash joins available
 without requiring them when a point probe or nested loop costs less.
+
+### 3.3.2 Existence joins
+
+After ordinary access selection, consider a top-level WHERE conjunct
+`EXISTS (SELECT ...)` or its direct negation in a SELECT over one base
+table without LIMIT or OFFSET. Preserve the position of the conjunct,
+the original subplan, column masks, binding, validation and access choices.
+This physical choice applies only to that occurrence. Keep the ordinary
+correlated path outside the following proof.
+
+* The inner body is a plain SELECT over one base table. Exclude WITH,
+  lateral or derived sources, set operations, grouping, aggregates, HAVING,
+  windows, DISTINCT, ordering, LIMIT and OFFSET. Require every resolved
+  projected expression to be a literal or a bare local column, to avoid
+  skipping effects. Exclude a proven empty inner or outer WHERE.
+* Split at top-level AND in evaluation order (at most 64 inner terms).
+  Take one or more equalities of bare columns between the local table
+  and the immediately enclosing table in either orientation, with matching
+  signed integer types or matching ordinary text, using exact value
+  equality. The rest must be local, pass §3.5 and contain no outer
+  references. Rejoin those terms in order with left-deep AND. No other
+  outer references may affect the inner result.
+* Let P be estimated rows read by the selected outer scan, before its
+  residual filter. Require P ≥ 8. Compare the [estimated](estimator.md#existence-join-estimates)
+  cost of one full inner scan, its local filter, a set build and P probes
+  to P times the original inner plan cost. Use the set only on a strict
+  win. Use saturated arithmetic throughout. Retain ordinary selective
+  probes where the build would cost more.
+
+On the first evaluation, stream the inner table once at the statement
+snapshot. Retain the distinct non-NULL key tuples passing the local
+filter in a spillable key set. Probe once per reached outer row. A NULL
+component on either side cannot match. Return a two-valued boolean,
+negating it for the anti-join. Preserve outer duplicates. This rule
+does not change IN or NOT IN, which have different NULL semantics.
+No results or spill state survive statement execution.
+
+An unsafe inner predicate can make the difference observable. PostgreSQL
+may evaluate a division while scanning unmatched inner rows of a semi-join.
+Jed keeps the correlated plan in this case. A preceding false equality can
+skip that division under the ordinary evaluation order (§2). See
+`subquery/existence_join.test` and the oracle override ledger.
 
 ### 3.4 Inlined CTE bodies (`query.derived_pushdown`)
 

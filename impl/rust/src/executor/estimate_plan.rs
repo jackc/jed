@@ -264,6 +264,12 @@ impl Engine {
         let Some(expr) = expr else { return };
         if let RExpr::Subquery { plan, lhs, .. } = expr {
             self.add_expression_subqueries(dst, lhs.as_deref(), invocations, ctx);
+            if let QueryPlan::Select(inner) = plan.as_ref()
+                && let Some(join) = &inner.phys.existence
+            {
+                *dst = dst.add(&join.estimate(invocations));
+                return;
+            }
             let count = if query_plan_references_outer(plan, 0) {
                 invocations
             } else {
@@ -348,7 +354,7 @@ impl Engine {
         self.add_expression_list_subqueries(dst, on.conjuncts.iter().copied(), invocations, ctx);
     }
 
-    fn estimate_plan_rel_scope<'a>(&'a self, rel: &PlanRel) -> Option<ScopeRel<'a>> {
+    pub(super) fn estimate_plan_rel_scope<'a>(&'a self, rel: &PlanRel) -> Option<ScopeRel<'a>> {
         if rel.srf.is_some() || rel.derived.is_some() || rel.cte.is_some() {
             return None;
         }
@@ -864,7 +870,7 @@ impl Engine {
         }
     }
 
-    fn estimate_hash_width(&self, sp: &SelectPlan, global: usize, ty: &Type) -> i64 {
+    pub(super) fn estimate_hash_width(&self, sp: &SelectPlan, global: usize, ty: &Type) -> i64 {
         match ty.peel_width() {
             w if w > 0 => w as i64,
             _ => self

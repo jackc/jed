@@ -4782,10 +4782,13 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		}
 		return evalJSONSqlResult(e.jsKind, seq, jsonSqlReturning(e), e.jsWrapper, e.jsOnEmpty, e.jsOnError, defaults, constant, env, m)
 	case reSubquery:
+		m.Charge(costs.OperatorEval)
+		if join := e.existence; join != nil {
+			return join.probe(e.subPlan.sel, row, env, m)
+		}
 		// A correlated subquery (spec/design/grammar.md §26): re-executed once per outer row.
 		// Push the current row onto the outer-row stack, run the inner plan, fold its accrued
 		// cost into this meter, plus one operator_eval for the node.
-		m.Charge(costs.OperatorEval)
 		child := make([]storedRow, len(env.outer)+1)
 		copy(child, env.outer)
 		child[len(env.outer)] = row

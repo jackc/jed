@@ -60,12 +60,16 @@ membership control for misses also ran faster than its charge suggested
 (83,575 units versus 9,745 for the outer join, with lower elapsed time
 on Rust and TypeScript). Treat costs and elapsed times as separate evidence.
 
-Investigate decorrelating safe equality predicates into a single key
-set and probing for presence or absence. A duplicate-insensitive consumer
+The [existence join rule](planner.md#332-existence-joins) now builds a
+spillable key set for qualifying equality predicates. The diagnostic
+checks the selected strategy as well as the original SQL and results.
+`hash_semi_join` and `hash_anti_join` compare a two-column key, a local
+filter, duplicate child matches and NULLs against PostgreSQL and SQLite.
+An additional duplicate-insensitive consumer
 can stop at the first qualifying match only when extra matches cannot
 affect any output or observable expression. Preserve residual conditions,
-NULL rules, errors, memory and spill bounds. These comparisons use existing
-SQL forms and do not establish a general rewrite.
+NULL rules, errors, memory and spill bounds. The COUNT DISTINCT and
+left-join controls retain their ordinary plans.
 
 ### Cost calibration
 

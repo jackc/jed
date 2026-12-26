@@ -42,9 +42,10 @@ func (db *engine) optimizeSelect(plan *selectPlan, rels []scopeRel, replay *plan
 		plan.order, plan.limit, plan.offset, plan.distinctOn = nil, nil, nil, 0
 		db.optimizeSelectRules(plan, rels, replay)
 		plan.order, plan.limit, plan.offset, plan.distinctOn = order, limit, offset, distinctOn
-		return
+	} else {
+		db.optimizeSelectRules(plan, rels, replay)
 	}
-	db.optimizeSelectRules(plan, rels, replay)
+	db.ruleExistenceJoins(plan, rels)
 }
 
 func (db *engine) optimizeSelectRules(plan *selectPlan, rels []scopeRel, replay *planReplay) {

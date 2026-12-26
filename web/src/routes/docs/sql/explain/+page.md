@@ -2,6 +2,9 @@
 	import LiveSql from '$lib/components/LiveSql.svelte';
 
 	const fullScan = `EXPLAIN SELECT title FROM issues ORDER BY title LIMIT 2;`;
+	const existence = `EXPLAIN ANALYZE SELECT count(*) FROM issues i
+WHERE EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id)
+  AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.issue_id = i.id);`;
 	const pkBound = `EXPLAIN SELECT title FROM issues WHERE id = 3;`;
 	const ticketSeed = `CREATE TABLE ticket (id i32 PRIMARY KEY, project_id i32 NOT NULL);
 INSERT INTO ticket SELECT g, g % 100 FROM generate_series(1, 2000) AS g;
@@ -397,6 +400,21 @@ the side an outer join preserves stays in the `ON`.
 `GROUP BY` adds an `Aggregate` node over the scan, carrying the grouping-key and aggregate counts.
 
 <LiveSql demo="aggregate" query={aggregate} rows={8} />
+
+<span id="semi-joins-and-anti-joins"></span>
+
+## Semi-joins and anti-joins
+
+Count issues with at least one comment and no assignees. Each issue counts
+once, regardless of how many comments it has.
+
+<LiveSql demo="existence" query={existence} rows={4} />
+
+Look for `Hash Semi Join` (a match is required) and `Hash Anti Join`
+(a match disqualifies the row) in the `Filter` detail. Each set is built
+when the predicate is first reached. The filter's cost includes building
+and probing the sets. Its row counts refer to issues. When individual
+index lookups cost less, jed can keep the correlated lookup instead.
 
 ## EXPLAIN ANALYZE — measured work and rows
 

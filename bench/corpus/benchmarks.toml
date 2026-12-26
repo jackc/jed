@@ -1043,6 +1043,64 @@ sqlite = [
   "INSERT INTO chain WITH RECURSIVE g(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM g WHERE x < 50) SELECT x, x % 10 FROM g"
 ]
 
+[[bench]]
+name = "hash_semi_join"
+description = "Correlated EXISTS with repeated composite keys, nullable children and a local filter"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM projects p WHERE EXISTS (SELECT 1 FROM tickets t WHERE t.project=p.k AND p.team=t.team AND t.active=1)"
+warmup = 3
+iterations = 300
+seed = 4781
+expect_rows_per_iter = 1
+engines = ["jed", "postgres", "sqlite"]
+setup_sql = [
+  "DROP TABLE IF EXISTS tickets",
+  "DROP TABLE IF EXISTS projects",
+  "CREATE TABLE projects (id bigint PRIMARY KEY, k bigint, team text)",
+  "CREATE TABLE tickets (id bigint PRIMARY KEY, project bigint, team text, active bigint)",
+  "INSERT INTO projects SELECT g,g%64,CASE WHEN g%3=0 THEN 'red' ELSE 'blue' END FROM generate_series(1,512) AS g",
+  "INSERT INTO tickets SELECT g,CASE WHEN g%7=0 THEN NULL ELSE g%48 END,CASE WHEN g%4<2 THEN 'red' ELSE 'blue' END,g%2 FROM generate_series(1,1024) AS g"
+]
+[bench.setup_sql_override]
+sqlite = [
+  "DROP TABLE IF EXISTS tickets",
+  "DROP TABLE IF EXISTS projects",
+  "CREATE TABLE projects (id INTEGER PRIMARY KEY, k INTEGER, team TEXT)",
+  "CREATE TABLE tickets (id INTEGER PRIMARY KEY, project INTEGER, team TEXT, active INTEGER)",
+  "INSERT INTO projects WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM s WHERE g<512) SELECT g,g%64,CASE WHEN g%3=0 THEN 'red' ELSE 'blue' END FROM s",
+  "INSERT INTO tickets WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM s WHERE g<1024) SELECT g,CASE WHEN g%7=0 THEN NULL ELSE g%48 END,CASE WHEN g%4<2 THEN 'red' ELSE 'blue' END,g%2 FROM s"
+]
+
+[[bench]]
+name = "hash_anti_join"
+description = "Correlated NOT EXISTS with repeated composite keys, nullable children and a local filter"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM projects p WHERE NOT EXISTS (SELECT 1 FROM tickets t WHERE t.project=p.k AND p.team=t.team AND t.active=1)"
+warmup = 3
+iterations = 300
+seed = 4782
+expect_rows_per_iter = 1
+engines = ["jed", "postgres", "sqlite"]
+setup_sql = [
+  "DROP TABLE IF EXISTS tickets",
+  "DROP TABLE IF EXISTS projects",
+  "CREATE TABLE projects (id bigint PRIMARY KEY, k bigint, team text)",
+  "CREATE TABLE tickets (id bigint PRIMARY KEY, project bigint, team text, active bigint)",
+  "INSERT INTO projects SELECT g,g%64,CASE WHEN g%3=0 THEN 'red' ELSE 'blue' END FROM generate_series(1,512) AS g",
+  "INSERT INTO tickets SELECT g,CASE WHEN g%7=0 THEN NULL ELSE g%48 END,CASE WHEN g%4<2 THEN 'red' ELSE 'blue' END,g%2 FROM generate_series(1,1024) AS g"
+]
+[bench.setup_sql_override]
+sqlite = [
+  "DROP TABLE IF EXISTS tickets",
+  "DROP TABLE IF EXISTS projects",
+  "CREATE TABLE projects (id INTEGER PRIMARY KEY, k INTEGER, team TEXT)",
+  "CREATE TABLE tickets (id INTEGER PRIMARY KEY, project INTEGER, team TEXT, active INTEGER)",
+  "INSERT INTO projects WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM s WHERE g<512) SELECT g,g%64,CASE WHEN g%3=0 THEN 'red' ELSE 'blue' END FROM s",
+  "INSERT INTO tickets WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM s WHERE g<1024) SELECT g,CASE WHEN g%7=0 THEN NULL ELSE g%48 END,CASE WHEN g%4<2 THEN 'red' ELSE 'blue' END,g%2 FROM s"
+]
+
 # Each scan admits 2% when both WHERE predicates can move. The +0
 # in ON is now removable in both queries. WHERE arithmetic is separate.
 [[bench]]

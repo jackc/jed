@@ -60,6 +60,14 @@ WHERE i.id IS NULL";
         println!("missing issues = {missing}");
     }
 
+    // Count issues once, even if they have several comments.
+    let unassigned = "SELECT count(*) FROM issues i
+WHERE EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id)
+  AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.issue_id = i.id)";
+    if let Some(n) = db.query_row(unassigned, (), |row| row.get::<i64>(0))? {
+        println!("unassigned issues with comments = {n}");
+    }
+
     // Collect one ordered column as an array and read its SQL text form.
     let backlog = "SELECT ARRAY(SELECT id FROM issues WHERE status = 1 ORDER BY id)::text AS ids";
     if let Some(ids) = db.query_row(backlog, (), |row| row.get::<String>(0))? {

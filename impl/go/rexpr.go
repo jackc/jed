@@ -1439,7 +1439,9 @@ type rExpr struct {
 	// + the NOT flag (`negated`). reInValues: `lhs` + the constant `list` + `negated`.
 	subPlan *queryPlan
 	subKind subqueryKind
-	list    []Value
+	// A directly tested correlated EXISTS selected by planner.md §3.3.2.
+	existence *existenceJoin
+	list      []Value
 	// reSubquery: a ROW-VALUED subquery (grammar.md §26 "Row-valued subqueries") — the left operand
 	// is a row constructor, so each body row packages its N columns as one anonymous composite value
 	// instead of yielding its single column. Never set for sqExists.
@@ -2208,6 +2210,8 @@ type selectPlan struct {
 // after the resolve half has built the logical plan. A zero-valued physicalPlan is always correct —
 // the executor then full-scans and eager-sorts.
 type physicalPlan struct {
+	// The WHERE's chosen existence joins, in evaluation order.
+	existence []*existenceJoin
 	// relationOrder maps physical join positions to logical FROM ordinals. P7 sets [0,1] or [1,0]
 	// for eligible two-base INNER/CROSS joins; nil retains source order at every barrier. Resolved
 	// expression slots never change.

@@ -3745,10 +3745,15 @@ function* evalJsonSqlFnNodeSteps(
 }
 
 function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Meter): Steps<Value> {
-  // A correlated subquery (spec/design/grammar.md §26): re-executed once per outer row. Push
-  // the current row onto the outer-row stack, run the inner plan, fold its accrued cost into
-  // this meter, plus one operator_eval for the node.
   m.charge(COSTS.operatorEval);
+  // A selected EXISTS probes its shared key set. The enclosing unary NOT
+  // still negates and charges an anti-join in the normal expression order.
+  if (e.existence) {
+    const found = yield* env.exec.probeExistenceSteps(e.existence, row, env, m);
+    return { kind: "bool", value: found !== e.negated };
+  }
+  // For other correlated subqueries, push the current outer row and
+  // charge the cost of executing the original plan (grammar.md §26).
   if (env.runSubquerySteps === undefined)
     throw new Error("effectful expression requires runSubquerySteps");
   const r = yield* env.runSubquerySteps(e.plan, [...env.outer, row]);

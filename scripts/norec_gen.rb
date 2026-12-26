@@ -1317,7 +1317,8 @@ def gen_correlated(seed)
     [oid.to_s, v.nil? ? "NULL" : v.to_s]
   end
 
-  out = header(seed, CORRELATED_REQ, "correlated-subquery pk pushdown (bound the inner re-scan by the outer row)")
+  out = header(seed, CORRELATED_REQ + %w[query.logical_connectives resource.cost_limit],
+               "correlated-subquery pk pushdown and hash existence joins")
   stmt(out, "CREATE TABLE o (id i32 PRIMARY KEY, k i32)")
   stmt(out, "CREATE TABLE inr (id i32 PRIMARY KEY, v i32)")
   stmt(out, "INSERT INTO o VALUES #{o.map { |oid, k| "(#{oid}, #{k.nil? ? 'NULL' : k})" }.join(', ')}")
@@ -1352,6 +1353,25 @@ def gen_correlated(seed)
              "SELECT o.id FROM o WHERE o.k IN (SELECT inr.id FROM inr WHERE inr.id = o.k) ORDER BY o.id",
              "SELECT o.id FROM o WHERE o.k IN (SELECT inr.id FROM inr WHERE inr.id + 0 = o.k) ORDER BY o.id",
              exists_flat)
+
+  # Widen the driver and use a non-unique inner key. The reference adds
+  # one on both sides, keeping the original correlated plan. Enumerate
+  # independently so even a bug shared by the two plans is observable.
+  parents = (8..48).map { |id| [id, rng.rand(1..15)] }
+  stmt(out, "INSERT INTO o VALUES #{parents.map { |id, k| "(#{id}, #{k})" }.join(', ')}")
+  children = (1..60).map { |id| [id, id % 9 == 0 ? nil : rng.rand(1..12), rng.rand(0..3)] }
+  stmt(out, "CREATE TABLE child (id i32 PRIMARY KEY, k i32, flag i32)")
+  tuples = children.map { |id, k, flag| "(#{id}, #{k || 'NULL'}, #{flag})" }
+  stmt(out, "INSERT INTO child VALUES #{tuples.join(', ')}")
+  keys = children.filter_map { |_, k, flag| k if flag > 1 }
+  ["EXISTS", "NOT EXISTS"].each do |predicate|
+    expected = (o + parents).filter_map { |id, k| id.to_s if keys.include?(k) == (predicate == "EXISTS") }
+    ["child.k = o.k", "child.k + 1 = o.k + 1"].each do |match|
+      out << "# max_cost: 30000"
+      q(out, "I", "SELECT o.id FROM o WHERE #{predicate} (SELECT 1 FROM child WHERE child.flag > 1 AND #{match}) ORDER BY o.id",
+        expected)
+    end
+  end
 
   out.join("\n") + "\n"
 end

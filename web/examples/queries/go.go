@@ -112,6 +112,16 @@ WHERE i.id IS NULL`
 	}
 	fmt.Printf("missing issues = %d\n", missing)
 
+	// Count issues once, even if they have several comments.
+	const unassigned = `SELECT count(*) FROM issues i
+WHERE EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id)
+  AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.issue_id = i.id)`
+	var nUnassigned int64
+	if err := db.QueryRow(ctx, unassigned).Scan(&nUnassigned); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("unassigned issues with comments = %d\n", nUnassigned)
+
 	// Collect one ordered column as an array and read its SQL text form.
 	const backlog = "SELECT ARRAY(SELECT id FROM issues WHERE status = 1 ORDER BY id)::text AS ids"
 	var ids string

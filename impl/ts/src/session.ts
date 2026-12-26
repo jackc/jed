@@ -13,6 +13,7 @@ import {
   DEFAULT_MAX_TEMP_STORAGE_BYTES,
   DEFAULT_TEMP_BUFFERS,
   type Engine,
+  closeExistenceSets,
   discardSafe,
   rexprCallsHost,
   distinctRowKey,
@@ -738,7 +739,19 @@ export function* groupByLaneKeySteps(
 export function streamRowsSteps(
   ...args: Parameters<typeof streamRowsSequence>
 ): StepIterator<Value[]> {
-  return sequenceSteps(streamRowsSequence(...args));
+  const rows = streamRowsSequence(...args);
+  return sequenceSteps(args[0].phys.existenceJoins ? withExistenceSets(rows, args[1]) : rows);
+}
+
+// The owning SELECT may stream or block. Both keep their sets through
+// the last consumed row and close scratch files on early cursor return.
+function* withExistenceSets(rows: SequenceSteps<Value[]>, env: EvalEnv): SequenceSteps<Value[]> {
+  env.existenceSets = [];
+  try {
+    yield* rows;
+  } finally {
+    closeExistenceSets(env);
+  }
 }
 
 export function streamRows(...args: Parameters<typeof streamRowsSequence>): Generator<Value[]> {
@@ -748,7 +761,8 @@ export function streamRows(...args: Parameters<typeof streamRowsSequence>): Gene
 export function bufferedRowsSteps(
   ...args: Parameters<typeof bufferedRowsSequence>
 ): StepIterator<Value[]> {
-  return sequenceSteps(bufferedRowsSequence(...args));
+  const rows = bufferedRowsSequence(...args);
+  return sequenceSteps(args[1].phys.existenceJoins ? withExistenceSets(rows, args[2]) : rows);
 }
 
 export function bufferedRows(...args: Parameters<typeof bufferedRowsSequence>): Generator<Value[]> {

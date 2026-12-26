@@ -730,11 +730,28 @@ except for the two-table ordered PK point-probe path ([cost.md](cost.md) §3).
 That path charges the unrestricted driver scan's structure up front and estimates
 one driver row read per started probe. Keep its full logical population.
 
-An uncorrelated scalar, EXISTS, or IN subquery contributes its subplan once. A correlated subquery
+An uncorrelated scalar, EXISTS, or IN subquery contributes its subplan once. Except for the
+existence joins below, a correlated subquery
 contributes its subplan and owning predicate work once per estimated invoking outer row, using
 saturated multiplication. EXISTS reduces its child pull to at most one row when the physical plan
 can short-circuit; IN uses the materialized subquery rows and the current source-order membership
 evaluation contract. CTE bodies/references follow the same once-versus-per-reference distinction.
+
+#### Existence join estimates
+
+For [existence joins](planner.md#332-existence-joins), start with the
+ordinary unbounded inner scan estimate without output or predicate.
+For N rows read, add N times the local residual's operator count and
+N times the sum of ordinary hash build blocks for the inner columns.
+Use each inner column's ordinary estimated hash width for both build
+and probe. Add one such sum of hash probe blocks per invocation.
+This conservatively budgets a build even if a local filter rejects rows.
+The exact-key set needs no candidate recheck. The EXISTS node and any
+NOT stay in the enclosing filter. At selection use the outer scan's
+estimated rows read. In the selected plan use the existing expression
+invocation count and charge the build once when it is positive. Keep
+existing selectivity. Attribute all these units to the Filter, like
+other hidden expression work.
 
 ### 8.3 Per-node and statement totals
 
@@ -834,7 +851,8 @@ The following attribution rules close the remaining current-plan shapes:
   subtrees remain intrinsically estimated for display, but a `WITH` root sums semantic execution
   contributions rather than blindly summing those metadata edges; and
 - subqueries inside expressions contribute once when uncorrelated and once per estimated invoking
-  row when correlated. Unknown value-size extras remain zero under §8.2's existing fallback.
+  row when correlated, except for [existence joins](#existence-join-estimates).
+  Unknown value-size extras remain zero under §8.2's existing fallback.
 
 ### 8.4 DML estimates
 

@@ -1,0 +1,137 @@
+# Jed's Filter owns one lazy set build and the probes. ANALYZE must use
+# the same execution as the matching plain queries, even under limits.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.limit, query.qualified_column, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.aggregates, query.set_returning, expr.arithmetic, types.i64, query.explain, query.explain_analyze, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE p(id bigint PRIMARY KEY)
+
+statement ok
+INSERT INTO p SELECT g FROM generate_series(1,64) g
+
+statement ok
+CREATE TABLE c(id bigint PRIMARY KEY,k bigint)
+
+statement ok
+INSERT INTO c SELECT g,g%12 FROM generate_series(1,96) g
+
+# 65 + 64 EXISTS evaluations + 97 scan + 96*12 build + 64*2 probe =
+# 1506 at the filter. Add 11 accumulations and one output row.
+# cost: 1518
+# max_cost: 1900
+# max_query_memory_bytes: 16384
+query I nosort
+SELECT count(*) FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id)
+----
+11
+
+# max_cost: 1900
+# max_query_memory_bytes: 16384
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id)
+----
+0
+Analyze
+cost=1518 rows=1
+1
+1529
+1518
+1
+Aggregate
+groups=0 aggs=1
+1
+1529
+1518
+2
+Filter
+conjuncts=1; Hash Semi Join
+22
+1506
+1506
+3
+Scan p
+Full scan; touched=1
+64
+65
+65
+
+# NOT adds 64 units, and 53 parents survive.
+# cost: 1624
+# max_cost: 1900
+query I nosort
+SELECT count(*) FROM p WHERE NOT EXISTS (SELECT 1 FROM c WHERE p.id=c.k)
+----
+53
+
+# max_cost: 1900
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*) FROM p WHERE NOT EXISTS (SELECT 1 FROM c WHERE p.id=c.k)
+----
+0
+Analyze
+cost=1624 rows=1
+1
+1613
+1624
+1
+Aggregate
+groups=0 aggs=1
+1
+1613
+1624
+2
+Filter
+conjuncts=1; Hash Anti Join
+42
+1570
+1570
+3
+Scan p
+Full scan; touched=1
+64
+65
+65
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id)
+----
+0
+Filter
+filter=exists(<subquery>); Hash Semi Join; output=[#0]
+1
+Scan p
+Full scan; touched=1
+
+# A predicate that still needs the current parent cannot enter the build.
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.id<p.id)
+----
+0
+Filter
+conjuncts=1
+1
+Scan p
+Full scan; touched=1
+
+# Retain economical PK probes, and avoid building ahead of a small LIMIT.
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.id=p.id)
+----
+0
+Filter
+conjuncts=1
+1
+Scan p
+Full scan; touched=1
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id) LIMIT 1
+----
+0
+Limit
+limit=1
+1
+Filter
+conjuncts=1
+2
+Scan p
+Full scan; touched=1

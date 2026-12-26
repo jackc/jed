@@ -3733,6 +3733,12 @@ impl RExpr {
                 ..
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
+                if let QueryPlan::Select(inner) = plan.as_ref()
+                    && let Some(join) = &inner.phys.existence
+                {
+                    // NOT EXISTS retains its enclosing NOT (and its ordinary charge).
+                    return join.probe(inner, row, env, m).map(Value::Bool);
+                }
                 let mut child: Vec<&[Value]> = env.outer.to_vec();
                 child.push(row);
                 let r = env

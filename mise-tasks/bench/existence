@@ -58,6 +58,11 @@ BenchRun.lock do
           expected ||= result
           abort "#{label} answer mismatch" unless result[:rows] == 1 && result[:checksum] == answer
           abort "#{label} profile mismatch" unless expected == result
+          if variant == :correlated
+            method = name == :semi ? "Hash Semi Join" : "Hash Anti Join"
+            filter = result.fetch(:nodes).find { |node| node[4] == "Filter" }
+            abort "#{label} did not select #{method}" unless filter && filter[5].include?(method)
+          end
           root = result.fetch(:nodes).first
           report << [name, indexed, variant, core, root[2], root[3], *BenchPlans.summary(times)].join("\t")
         end

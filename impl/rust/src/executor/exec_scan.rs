@@ -3063,6 +3063,7 @@ impl Engine {
         // both charge the identical units at the identical sites, so the totals agree (streaming.md §6).
         let stmt_rng = self.session.statement_rng();
         let mut meter = self.session.new_meter();
+        let _sets = existence::ExecutionSets(plan);
         let emitter = self.exec_select_emit(plan, outer, params, ctes, &stmt_rng, &mut meter)?;
         // Draining the emitter runs in its own frame, off the query-nesting recursion above
         // (spec/design/cost.md §7.1).

@@ -329,6 +329,9 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 }
 
 func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx) (int64, error) {
+	if len(p.phys.existence) != 0 {
+		defer p.closeExistenceJoins()
+	}
 	// Scans can prefill arm before returning. Pull emitters instead
 	// write directly to dest, including any widening of integer slots.
 	startRows := dest.n

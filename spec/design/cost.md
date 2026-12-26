@@ -2264,6 +2264,18 @@ both meters on successful conversion, once per execution of the operand,
 including a first-use or bound-producing initplan. A failed conversion
 leaves the conversion sum uncharged.
 
+**Existence joins.** A [selected semi-join or anti-join](planner.md#332-existence-joins)
+replaces the per-row inner runs below. Charge the EXISTS node its usual
+`operator_eval` before accessing the set. The first reached evaluation
+charges an ordinary full table scan (structure, storage reads and the
+local filter on each row). For each passing row, including duplicates,
+charge `hash_build` for each key component as in a hash join. Charge
+`hash_probe` the same way on every reached outer row, including the
+first. Inspect all components even for a NULL key. Use ordinary per-key
+checkpoints and charge no bucket comparison, inner projection, inner
+`row_produced` or removed equality. Preserve the normal NOT charge.
+The owning Filter accrues this work directly, including during profiling.
+
 **Membership prefix (pin).** Finish the operand and any required element conversions at their
 usual evaluation sites. For each probe, count comparisons in result order through the first
 decisive comparison, inclusive. For `IN`, `NOT IN` and `ANY` that is the first true comparison.
@@ -2313,7 +2325,7 @@ to add the cost of producing the result.
   by structural match (a `HAVING` or select-list expression matching a `GROUP BY` key reads the
   group value — aggregates.md §15). Corpus: `subquery/fold_clauses.test`.
 
-- **Correlated** — re-executed once **per outer row** that reaches its expression node, reading
+- **Other correlated subqueries** — re-executed once **per outer row** that reaches the expression node, reading
   the enclosing-row values its plan references. Each execution adds that execution's full
   operand cost (which can vary per outer row, since the correlated values filter the inner scan
   differently), and the subquery node itself — being a real interior operator now, not a folded

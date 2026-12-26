@@ -584,6 +584,7 @@ impl crate::cursor::RowStream for StreamingScan {
         // done so any further `next_row` is a no-op (streaming.md §5, idempotent).
         self.done = true;
         self.seen.release(); // the scan ended (memory.md §6.2)
+        self.plan.release_existence_sets();
     }
 }
 
@@ -1090,6 +1091,7 @@ impl crate::cursor::RowStream for BufferedScan {
         // The pinned snapshot is owned by `self.engine` and released on `Drop`; mark done so any
         // further `next_row` is a no-op (streaming.md §5, idempotent).
         self.state = BufState::Done;
+        self.plan.release_existence_sets();
     }
 }
 

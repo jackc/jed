@@ -138,6 +138,14 @@ identities, so equal labels in an outer query and derived/CTE/set-op child canno
 An uncorrelated expression subquery has no visible node after folding; its once-only work enters the
 inclusive checkpoint of the containing visible operator (for example `Filter`) and every parent.
 
+A [hash existence join](planner.md#332-existence-joins) belongs to the
+`Filter` that tests the predicate. Append `; Hash Semi Join` for each
+selected EXISTS and `; Hash Anti Join` for each selected NOT EXISTS, in
+conjunct evaluation order, to both normal and verbose detail. This also
+applies to native profiles. The filter owns both set construction and
+probes. Its input and removal counts describe outer rows. Duplicates
+among inner matches add build work without multiplying output rows.
+
 The EXPLAIN statement has a separate outcome cost: one `row_produced` per displayed plan row. The
 inner cost appears only in `actual_cost` and the Analyze detail; it is not added to EXPLAIN's own
 outcome cost.

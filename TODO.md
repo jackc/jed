@@ -220,6 +220,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   without materializing every prefix.
 - [x] Compare [semi-join, anti-join and duplicate elimination strategies](spec/design/benchmarks.md#join-and-reuse-diagnostics)
   with and without a child index.
+- [x] Plan [hash semi-joins and anti-joins](spec/design/planner.md#332-existence-joins)
+  for eligible correlated existence predicates, with spillable execution and filter profiles.
 - [x] Evaluate [automatic preparation](spec/design/plan-controls-investigation.md#automatic-preparation-is-independent)
   with bounded retention, invalidation and mixed one-shot/repeated workloads.
 - [x] **Cost as a plan input.** → [estimator.md](spec/design/estimator.md), [statistics.md](spec/design/statistics.md), [explain.md](spec/design/explain.md)
