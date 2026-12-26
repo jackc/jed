@@ -2264,7 +2264,7 @@ both meters on successful conversion, once per execution of the operand,
 including a first-use or bound-producing initplan. A failed conversion
 leaves the conversion sum uncharged.
 
-**Existence joins.** A [selected semi-join or anti-join](planner.md#332-existence-joins)
+**Hash existence joins.** A [selected semi-join or anti-join](planner.md#332-existence-joins)
 replaces the per-row inner runs below. Charge the EXISTS node its usual
 `operator_eval` before accessing the set. The first reached evaluation
 charges an ordinary full table scan (structure, storage reads and the
@@ -2275,6 +2275,18 @@ first. Inspect all components even for a NULL key. Use ordinary per-key
 checkpoints and charge no bucket comparison, inner projection, inner
 `row_produced` or removed equality. Preserve the normal NOT charge.
 The owning Filter accrues this work directly, including during profiling.
+
+**Indexed existence joins.** Charge the [streaming probe](planner.md#333-indexed-existence-joins)
+to the Filter. An empty bound costs no I/O. Charge one secondary tree
+height in `page_read` per search, then checkpoint and charge one
+`storage_row_read` per visited entry. This prices continuation by entries
+without walking the whole prefix to count pages. An index-only hit ends
+here. For each actual driver fetch and optional target lookup charge
+ordinary point pages, slab work, `index_fetch` (always for driver, for
+target height above one) and `storage_row_read` on a hit. Charge actual
+ON and residual evaluation, EXISTS and NOT as usual. Omit the proven
+correlation, inner projection and inner `row_produced`. Stop charging
+with the probe, including under profiling and resource limits.
 
 **Membership prefix (pin).** Finish the operand and any required element conversions at their
 usual evaluation sites. For each probe, count comparisons in result order through the first

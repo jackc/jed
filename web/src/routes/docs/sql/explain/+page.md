@@ -9,6 +9,12 @@ WHERE EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id)
 	const ticketSeed = `CREATE TABLE ticket (id i32 PRIMARY KEY, project_id i32 NOT NULL);
 INSERT INTO ticket SELECT g, g % 100 FROM generate_series(1, 2000) AS g;
 CREATE INDEX ticket_project ON ticket (project_id);`;
+	const projectSeed = `${ticketSeed}
+CREATE TABLE project (id i32 PRIMARY KEY);
+INSERT INTO project SELECT g FROM generate_series(1, 110) AS g;`;
+	const firstMatch = `EXPLAIN ANALYZE SELECT p.id FROM project p
+WHERE NOT EXISTS (SELECT 1 FROM ticket t WHERE t.project_id = p.id)
+ORDER BY p.id LIMIT 3;`;
 	const indexBound = `EXPLAIN SELECT id FROM ticket WHERE project_id = 1;`;
 	const indexRange = `EXPLAIN SELECT id FROM ticket WHERE project_id > 1;`;
 	const pointSet = `EXPLAIN SELECT title FROM issues WHERE id IN (1, 3, 5);`;
@@ -413,8 +419,19 @@ once, regardless of how many comments it has.
 Look for `Hash Semi Join` (a match is required) and `Hash Anti Join`
 (a match disqualifies the row) in the `Filter` detail. Each set is built
 when the predicate is first reached. The filter's cost includes building
-and probing the sets. Its row counts refer to issues. When individual
-index lookups cost less, jed can keep the correlated lookup instead.
+and probing the sets. Its row counts refer to issues.
+
+Now find the first three projects without tickets. The first matching
+index key disqualifies a project, so jed can skip both the ticket row
+and the rest of that project's keys. Look for `Index Only Anti Join`.
+
+<LiveSql demo="firstMatch" seed={projectSeed} query={firstMatch} rows={4} />
+
+`Index Only Semi Join` uses the same shortcut for `EXISTS`. If a match
+also depends on a column in the row or a related row found by primary
+key, look for `Index Semi Join` or `Index Anti Join`. The probe continues
+until a candidate passes all the tests or the matching keys run out.
+The filter's cost includes the lookups it performed.
 
 ## EXPLAIN ANALYZE — measured work and rows
 

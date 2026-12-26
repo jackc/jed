@@ -1038,10 +1038,17 @@ func (db *engine) renderSelectPlan(r *explainRender, sp *selectPlan, depth int) 
 			detail += "; contradiction"
 		}
 		for _, join := range sp.phys.existence {
-			if join.anti {
-				detail += "; Hash Anti Join"
+			if join.index == nil {
+				detail += "; Hash"
+			} else if join.indexOnly() {
+				detail += "; Index Only"
 			} else {
-				detail += "; Hash Semi Join"
+				detail += "; Index"
+			}
+			if join.anti {
+				detail += " Anti Join"
+			} else {
+				detail += " Semi Join"
 			}
 		}
 		r.emit(d, "Filter", detail)

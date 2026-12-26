@@ -1101,6 +1101,46 @@ sqlite = [
   "INSERT INTO tickets WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM s WHERE g<1024) SELECT g,CASE WHEN g%7=0 THEN NULL ELSE g%48 END,CASE WHEN g%4<2 THEN 'red' ELSE 'blue' END,g%2 FROM s"
 ]
 
+# The second of 64 dependencies qualifies. Every odd issue also has 64 assignments.
+[[bench]]
+name = "indexed_first_match"
+description = "Find 20 blocked and unassigned issues with high fanout on both secondary indexes"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT i.id FROM tasks i WHERE EXISTS (SELECT 1 FROM edges d JOIN tasks b ON b.id=d.blocker WHERE d.pid=i.id AND b.active=1) AND NOT EXISTS (SELECT 1 FROM owners a WHERE a.pid=i.id) ORDER BY i.id LIMIT 20"
+warmup = 3
+iterations = 1000
+seed = 4783
+expect_rows_per_iter = 20
+engines = ["jed", "postgres", "sqlite"]
+setup_sql = [
+  "DROP TABLE IF EXISTS tasks",
+  "DROP TABLE IF EXISTS edges",
+  "DROP TABLE IF EXISTS owners",
+  "CREATE TABLE tasks (id bigint PRIMARY KEY, active bigint)",
+  "CREATE TABLE edges (pid bigint, blocker bigint)",
+  "CREATE TABLE owners (pid bigint)",
+  "INSERT INTO tasks SELECT g,CASE WHEN g<=64 THEN 0 ELSE 1 END FROM generate_series(1,4096) AS g",
+  "INSERT INTO edges SELECT (g-1)%64+1,g FROM generate_series(1,4096) AS g",
+  "INSERT INTO owners SELECT (g%32)*2+1 FROM generate_series(1,2048) AS g",
+  "CREATE INDEX edges_pid ON edges (pid)",
+  "CREATE INDEX owners_pid ON owners (pid)"
+]
+[bench.setup_sql_override]
+sqlite = [
+  "DROP TABLE IF EXISTS tasks",
+  "DROP TABLE IF EXISTS edges",
+  "DROP TABLE IF EXISTS owners",
+  "CREATE TABLE tasks (id INTEGER PRIMARY KEY, active INTEGER)",
+  "CREATE TABLE edges (pid INTEGER, blocker INTEGER)",
+  "CREATE TABLE owners (pid INTEGER)",
+  "INSERT INTO tasks WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM s WHERE g<4096) SELECT g,CASE WHEN g<=64 THEN 0 ELSE 1 END FROM s",
+  "INSERT INTO edges SELECT (id-1)%64+1,id FROM tasks ORDER BY id",
+  "INSERT INTO owners SELECT (id%32)*2+1 FROM tasks WHERE id<=2048",
+  "CREATE INDEX edges_pid ON edges (pid)",
+  "CREATE INDEX owners_pid ON owners (pid)"
+]
+
 # Each scan admits 2% when both WHERE predicates can move. The +0
 # in ON is now removable in both queries. WHERE arithmetic is separate.
 [[bench]]

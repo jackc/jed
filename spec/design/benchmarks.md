@@ -65,11 +65,13 @@ spillable key set for qualifying equality predicates. The diagnostic
 checks the selected strategy as well as the original SQL and results.
 `hash_semi_join` and `hash_anti_join` compare a two-column key, a local
 filter, duplicate child matches and NULLs against PostgreSQL and SQLite.
-An additional duplicate-insensitive consumer
-can stop at the first qualifying match only when extra matches cannot
-affect any output or observable expression. Preserve residual conditions,
-NULL rules, errors, memory and spill bounds. The COUNT DISTINCT and
-left-join controls retain their ordinary plans.
+`indexed_first_match` exercises [indexed probes](planner.md#333-indexed-existence-joins)
+on the same query shape as `issues_blocked`. Each of the first 64 tasks has
+64 dependencies. Only the first blocker is inactive. Odd tasks have 64
+assignments each. The first 20 even IDs qualify. This distinguishes stopping
+at the first qualifying joined row and the first covering index key from
+scanning both prefixes to completion. The COUNT DISTINCT and left-join
+controls retain their ordinary plans.
 
 ### Cost calibration
 

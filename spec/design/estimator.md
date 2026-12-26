@@ -753,6 +753,18 @@ invocation count and charge the build once when it is positive. Keep
 existing selectivity. Attribute all these units to the Filter, like
 other hidden expression work.
 
+For [indexed existence joins](planner.md#333-indexed-existence-joins),
+price one index height in pages per invocation. Use the selected
+driver scan's estimated rows per invocation as the conservative number
+of entries visited, capped at one for index-only. Count a storage read
+per entry. For every non-covering entry add one table-height descent,
+one index fetch and one storage read. For a joined target assume a
+successful point lookup per entry, adding its height in pages, one
+index fetch if its height exceeds one, one storage read and the ON
+operators. Count the residual operators once per entry. Multiply by
+the enclosing invocation count using saturated arithmetic. Keep the
+EXISTS, NOT, selectivity and Filter attribution as above.
+
 ### 8.3 Per-node and statement totals
 
 For EXPLAIN, a node's `est_rows` is the rows it emits to its rendered parent. Its `est_cost` is the

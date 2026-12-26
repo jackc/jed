@@ -53,6 +53,14 @@ WHERE EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id)
   AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.issue_id = i.id)`);
   console.log(`unassigned issues with comments = ${unassigned?.n}`);
 
+  // Any active blocker qualifies, regardless of how many others there are.
+  const blocked = await db.get(`SELECT i.id FROM issues i
+WHERE EXISTS (SELECT 1 FROM dependencies d JOIN issues b ON b.id = d.blocker_id
+              WHERE d.issue_id = i.id AND b.status <> 0)
+  AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.issue_id = i.id)
+ORDER BY i.id LIMIT 1`);
+  console.log(`first unassigned blocked issue = ${blocked?.id}`);
+
   // Collect one ordered column as an array and read its SQL text form.
   const ids = await db.get(
     'SELECT ARRAY(SELECT id FROM issues WHERE status = 1 ORDER BY id)::text AS ids'

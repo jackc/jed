@@ -1317,8 +1317,9 @@ def gen_correlated(seed)
     [oid.to_s, v.nil? ? "NULL" : v.to_s]
   end
 
-  out = header(seed, CORRELATED_REQ + %w[query.logical_connectives resource.cost_limit],
-               "correlated-subquery pk pushdown and hash existence joins")
+  out = header(seed, CORRELATED_REQ + %w[query.logical_connectives resource.cost_limit ddl.secondary_index
+                                       query.join_inner query.index_nested_loop query.limit],
+               "correlated-subquery pk pushdown and existence joins")
   stmt(out, "CREATE TABLE o (id i32 PRIMARY KEY, k i32)")
   stmt(out, "CREATE TABLE inr (id i32 PRIMARY KEY, v i32)")
   stmt(out, "INSERT INTO o VALUES #{o.map { |oid, k| "(#{oid}, #{k.nil? ? 'NULL' : k})" }.join(', ')}")
@@ -1370,6 +1371,23 @@ def gen_correlated(seed)
       out << "# max_cost: 30000"
       q(out, "I", "SELECT o.id FROM o WHERE #{predicate} (SELECT 1 FROM child WHERE child.flag > 1 AND #{match}) ORDER BY o.id",
         expected)
+    end
+  end
+
+  # Correlated prefix probes. Some child keys have many candidates but
+  # only a later one has a qualifying target. Adding one to both sides
+  # disables the lookup, and LIMIT keeps the two controls out of hash plans.
+  stmt(out, "INSERT INTO child SELECT 1000+g, 1000+g, 0 FROM generate_series(1,256) AS g")
+  stmt(out, "CREATE INDEX child_k ON child (k)")
+  any_keys = children.filter_map { |_, k, _| k }
+  joined = children.filter_map { |id, k, _| k if inr_by_id[id]&.positive? }
+  [["child", "", any_keys], ["child JOIN inr ON child.id = inr.id", " AND inr.v > 0", joined]].each do |src, test, hits|
+    ["EXISTS", "NOT EXISTS"].each do |predicate|
+      expected = (o + parents).filter_map { |id, k| id.to_s if hits.include?(k) == (predicate == "EXISTS") }
+      ["child.k = o.k", "child.k + 1 = o.k + 1"].each do |match|
+        q(out, "I", "SELECT o.id FROM o WHERE #{predicate} (SELECT 1 FROM #{src} WHERE #{match}#{test}) ORDER BY o.id LIMIT 30",
+          expected.first(30))
+      end
     end
   end
 

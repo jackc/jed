@@ -2652,3 +2652,8 @@ reason = "The local division may trap, so the existence join is ineligible. Jed 
 file = "subquery/existence_join.test"
 sql = "SELECT count(*) FROM parents p WHERE NOT EXISTS (SELECT 1 FROM children c WHERE p.id=c.pid)"
 reason = "The key set build crosses the statement cost ceiling of 256 (cost.md §3). PostgreSQL has no matching ceiling."
+
+[[override]]
+file = "subquery/indexed_existence.test"
+sql = "SELECT p.id FROM parents p WHERE p.id=4 AND EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.k AND e.target<0) LIMIT 1"
+reason = "The first-match probe exhausts the 256-unit statement budget while rejecting candidates within a single prefix (cost.md §3). PostgreSQL has no matching ceiling."

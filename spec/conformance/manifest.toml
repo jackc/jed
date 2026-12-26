@@ -1022,7 +1022,7 @@ description = "[NOT] EXISTS (SELECT ...) — uncorrelated existence test; boolea
 
 [[capability]]
 id = "query.subquery_correlated"
-description = "Correlated scalar / IN / EXISTS — the subquery references a column of an enclosing query, resolved via a scope chain (inner FROM first, then outward; nearest scope shadows). Planned once (type/structure errors raised even over an empty outer) and tested per reached outer row. Eligible SELECT filters use a spillable hash semi-join or anti-join (planner.md §3.3.2). Other correlated subqueries run per reached row. Any correlation depth (parent, grandparent, ...); outer refs allowed inside an aggregate arg/select-list/HAVING as a per-row constant. A $N inside is allowed, typed by an inner context (uninferable -> 42P18). Narrowing: a correlated GROUP BY / ORDER BY key is 0A000 (degenerate) (spec/design/grammar.md §26)"
+description = "Correlated scalar / IN / EXISTS — the subquery references a column of an enclosing query, resolved via a scope chain (inner FROM first, then outward; nearest scope shadows). Planned once (type/structure errors raised even over an empty outer) and tested per reached outer row. Eligible SELECT filters use a spillable hash or indexed first-match semi-join or anti-join (planner.md §§3.3.2–3.3.3). Other correlated subqueries run per reached row. Any correlation depth (parent, grandparent, ...); outer refs allowed inside an aggregate arg/select-list/HAVING as a per-row constant. A $N inside is allowed, typed by an inner context (uninferable -> 42P18). Narrowing: a correlated GROUP BY / ORDER BY key is 0A000 (degenerate) (spec/design/grammar.md §26)"
 
 [[capability]]
 id = "query.cte"

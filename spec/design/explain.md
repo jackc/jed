@@ -146,6 +146,11 @@ applies to native profiles. The filter owns both set construction and
 probes. Its input and removal counts describe outer rows. Duplicates
 among inner matches add build work without multiplying output rows.
 
+For [indexed probes](planner.md#333-indexed-existence-joins), use
+`Index Semi Join` or `Index Anti Join` in the same position, inserting
+`Only` after `Index` when a secondary key alone decides the result.
+The filter owns the index walk, any table lookups and residual checks.
+
 The EXPLAIN statement has a separate outcome cost: one `row_produced` per displayed plan row. The
 inner cost appears only in `actual_cost` and the Analyze detail; it is not added to EXPLAIN's own
 outcome cost.

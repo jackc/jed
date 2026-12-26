@@ -130,6 +130,7 @@ directory. See the [measurement protocol](../spec/design/benchmarks.md#diagnosti
 ```sh
 mise run bench:existence --time-ms 100
 mise run bench:run hash_semi_join,hash_anti_join --limited --memory-mib 512 --time-ms 100
+mise run bench:run indexed_first_match --limited --memory-mib 512 --time-ms 100
 mise run bench:reuse
 ```
 
@@ -140,7 +141,9 @@ a quick correctness check. Each diagnostic saves its inputs and a
 `report.tsv` under `bench/results/`. The existence experiment compares
 equivalent ways to count matched and unmatched parents, with duplicate and
 NULL child keys, before and after indexing. It checks answers, profiles
-and selection of both hash existence joins.
+and selection of both hash existence joins. The `indexed_first_match`
+case exercises both predicates of `issues_blocked` with 64 dependencies
+per issue, including a rejected first candidate.
 
 The reuse experiment compares fresh session calls with a benchmark-only
 LRU of prepared statements keyed by exact SQL. It checks the answer and

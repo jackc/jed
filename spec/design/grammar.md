@@ -2374,7 +2374,8 @@ resolves a subquery during planning). What happens next depends on correlation:
 - A **correlated** subquery tests the enclosing-row values each time its node
   is reached. It normally runs the inner plan per row. An eligible
   [existence join](planner.md#332-existence-joins) builds the inner keys once
-  on first use and probes for each reached row.
+  on first use and probes for each reached row, or [walks an index](planner.md#333-indexed-existence-joins)
+  only through the first qualifying match.
 
 The fold/validation rules (column count, cardinality, the typed empty NULL, IN three-valued
 membership, EXISTS ignoring the select list) are identical for both — they constrain the
@@ -2404,7 +2405,8 @@ subquery's *result*, which is independent of how many times it ran.
 **Cost** for an **uncorrelated** subquery is the enclosing query's own cost **plus** the
 subquery's cost, counted **once** (it ran once); the folded constant is a leaf and charges no
 `operator_eval`. [Existence joins](cost.md#subqueries--initplan-once-on-first-use-correlated-per-outer-row)
-pay for building and probing the key set. For other **correlated** subqueries it is the enclosing query's cost **plus** the
+pay for building and probing the key set or for the entries and lookups reached by an indexed probe.
+For other **correlated** subqueries it is the enclosing query's cost **plus** the
 subquery's cost **per outer row** the node evaluates, plus one `operator_eval` for the
 subquery node itself each time. Membership also charges the node on folded probes
 and the prefix compared on every probe ([cost.md](cost.md) §3).

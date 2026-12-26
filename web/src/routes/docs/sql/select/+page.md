@@ -803,7 +803,9 @@ branch no row takes, one skipped by `AND`, `OR` or `COALESCE`, and one over an e
 
 For `WHERE EXISTS` and `WHERE NOT EXISTS` with matching integer or text
 columns, jed can instead collect the matching keys once and check each
-outer row against that set. A duplicate inner key never adds another
+outer row against that set. With a suitable index, jed can also look
+up each outer key and stop at the first match that passes the inner
+conditions. A duplicate inner key never adds another
 copy of the outer row. A `NULL` in either key cannot match, so an outer
 `NULL` passes `NOT EXISTS` for an equality test. See how to recognize
 [semi-joins and anti-joins](../explain/#semi-joins-and-anti-joins).

@@ -1,9 +1,12 @@
-//! Hash semi-joins and anti-joins for WHERE [NOT] EXISTS (planner.md §3.3.2).
+//! Hash and indexed semi-joins and anti-joins for WHERE [NOT] EXISTS (planner.md §3.3.2–3).
 //! Keep the resolved expression in place so outer references, masks, short
 //! circuiting and Filter attribution are the same before and after selection.
 use super::*;
 use crate::estimator::{PlanEstimate, sat_add, sat_mul};
-use crate::estimator_constants::{UNIT_HASH_BUILD, UNIT_HASH_PROBE, UNIT_OPERATOR_EVAL};
+use crate::estimator_constants::{
+    UNIT_HASH_BUILD, UNIT_HASH_PROBE, UNIT_INDEX_FETCH, UNIT_OPERATOR_EVAL, UNIT_PAGE_READ,
+    UNIT_STORAGE_ROW_READ,
+};
 use crate::spill_buffer::StateMap;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,12 +20,21 @@ struct Key {
 }
 
 pub(super) struct ExistenceJoin {
-    pub(super) anti: bool,
+    anti: bool,
     keys: Vec<Key>,
     residual: Option<RExpr>,
-    build: PlanEstimate,
-    probe_work: i64,
-    distinct: RefCell<Option<StateMap>>,
+    work: PlanEstimate,
+    method: Method,
+}
+
+enum Method {
+    Hash {
+        probe_work: i64,
+        distinct: RefCell<Option<StateMap>>,
+    },
+    Index {
+        only: bool,
+    },
 }
 
 fn correlation(term: &RExpr) -> Option<(usize, usize)> {
@@ -45,11 +57,7 @@ fn correlation(term: &RExpr) -> Option<(usize, usize)> {
 impl Engine {
     pub(super) fn plan_existence_joins(&self, plan: &mut SelectPlan) {
         let [rel] = plan.rels.as_slice() else { return };
-        if rel.lateral
-            || plan.limit.is_some()
-            || plan.offset.is_some()
-            || plan.where_contradiction()
-        {
+        if rel.lateral || plan.where_contradiction() {
             return;
         }
         let Some(filter) = plan.filter.get() else {
@@ -61,12 +69,12 @@ impl Engine {
         let Some(outer) = self.estimate_plan_rel_scope(rel) else {
             return;
         };
-        let probes =
+        let probes = if plan.limit.is_some() || plan.offset.is_some() {
+            0 // No hash build ahead of a short outer scan.
+        } else {
             estimate_selected_scan(plan.phys.rel_bounds[0].as_ref(), Some(filter), &outer, self)
-                .rows;
-        if probes < 8 {
-            return;
-        }
+                .rows
+        };
         let mut stack = vec![plan.filter.get_mut().unwrap()];
         while let Some(term) = stack.pop() {
             if let RExpr::And(l, r, _) = term {
@@ -100,7 +108,7 @@ impl Engine {
         anti: bool,
         probes: i64,
     ) -> Option<ExistenceJoin> {
-        let [rel] = inner.rels.as_slice() else {
+        let ([rel] | [rel, _]) = inner.rels.as_slice() else {
             return None;
         };
         if rel.lateral
@@ -128,17 +136,12 @@ impl Engine {
         }
         let mut keys = Vec::new();
         let mut residual = None;
-        let mut probe_work = 0;
         for term in terms {
             if let Some((i, o)) = correlation(term) {
                 let ty = &scope.table.columns.get(i)?.ty;
                 if ty != &outer.table.columns.get(o)?.ty || !(ty.is_integer() || ty.is_text()) {
                     return None;
                 }
-                probe_work = sat_add(
-                    probe_work,
-                    hash_join_work(self.estimate_hash_width(inner, i, ty)),
-                );
                 keys.push(Key {
                     inner: i,
                     outer: o,
@@ -156,33 +159,197 @@ impl Engine {
         if keys.is_empty() {
             return None;
         }
-        let mut build = estimate_selected_scan(None, None, &scope, self);
-        build.add_unit(
-            UNIT_OPERATOR_EVAL,
-            sat_mul(build.rows, estimator_operator_nodes(residual.as_ref())),
-        );
-        build.add_unit(UNIT_HASH_BUILD, sat_mul(build.rows, probe_work));
-        let join = ExistenceJoin {
+        if inner.rels.len() == 1 && probes >= 8 {
+            let mut probe_work = 0;
+            for key in &keys {
+                let ty = &scope.table.columns[key.inner].ty;
+                let width = self.estimate_hash_width(inner, key.inner, ty);
+                probe_work = sat_add(probe_work, hash_join_work(width));
+            }
+            let mut build = estimate_selected_scan(None, None, &scope, self);
+            build.add_unit(
+                UNIT_OPERATOR_EVAL,
+                sat_mul(build.rows, estimator_operator_nodes(residual.as_ref())),
+            );
+            build.add_unit(UNIT_HASH_BUILD, sat_mul(build.rows, probe_work));
+            let repeated = sat_mul(probes, self.estimate_select_plan_cost(inner));
+            if hash_estimate(&build, probes, probe_work).cost() < repeated {
+                return Some(ExistenceJoin {
+                    anti,
+                    keys,
+                    residual,
+                    work: build,
+                    method: Method::Hash {
+                        probe_work,
+                        distinct: RefCell::new(None),
+                    },
+                });
+            }
+        }
+        let [key] = keys.as_slice() else { return None };
+        let only = inner.rels.len() == 1 && residual.is_none();
+        let work = self.index_probe_work(inner, &scope, key, residual.as_ref(), only)?;
+        Some(ExistenceJoin {
             anti,
             keys,
             residual,
-            build,
-            probe_work,
-            distinct: RefCell::new(None),
+            work,
+            method: Method::Index { only },
+        })
+    }
+
+    // Specialize only the selected path. The original bounds remain the
+    // authority on index eligibility, key direction, and storage codecs.
+    fn index_probe_work(
+        &self,
+        inner: &SelectPlan,
+        scope: &ScopeRel,
+        key: &Key,
+        residual: Option<&RExpr>,
+        only: bool,
+    ) -> Option<PlanEstimate> {
+        let bound = inner.phys.rel_bounds[0].as_ref()?;
+        let ScanBound::Index(index) = bound else {
+            return None;
         };
-        let repeated = sat_mul(probes, self.estimate_select_plan_cost(inner));
-        (join.estimate(probes).cost() < repeated).then_some(join)
+        let [eq] = index.eq_cols.as_slice() else {
+            return None;
+        };
+        if index.range.is_some()
+            || !matches!(eq.srcs.as_slice(), [BoundSrc::Outer { level: 1, index }] if *index == key.outer)
+        {
+            return None;
+        }
+        let target = if let [_, rel] = inner.rels.as_slice() {
+            Some(self.existence_target(inner, scope, rel)?)
+        } else {
+            None
+        };
+        let snapshot = self.relation_snap(scope.db.as_deref(), &scope.table.name);
+        let mut work = PlanEstimate::empty(0);
+        work.add_unit(
+            UNIT_PAGE_READ,
+            snapshot.index_store(&index.name_key).height() as i64,
+        );
+        let entries = estimate_selected_scan(Some(bound), inner.filter.get(), scope, self).rows;
+        work.add_unit(
+            UNIT_STORAGE_ROW_READ,
+            if only { entries.min(1) } else { entries },
+        );
+        if only {
+            return Some(work);
+        }
+        let driver = snapshot.store(&scope.table.name);
+        work.add_unit(UNIT_PAGE_READ, sat_mul(entries, driver.height() as i64));
+        work.add_unit(UNIT_INDEX_FETCH, entries);
+        work.add_unit(UNIT_STORAGE_ROW_READ, entries);
+        work.add_unit(
+            UNIT_OPERATOR_EVAL,
+            sat_mul(entries, estimator_operator_nodes(residual)),
+        );
+        if let Some(store) = target {
+            work.add_unit(UNIT_PAGE_READ, sat_mul(entries, store.height() as i64));
+            work.add_unit(
+                UNIT_INDEX_FETCH,
+                sat_mul(entries, store.descent_fetches() as i64),
+            );
+            work.add_unit(UNIT_STORAGE_ROW_READ, entries);
+            work.add_unit(UNIT_OPERATOR_EVAL, entries);
+        }
+        Some(work)
+    }
+
+    // Require a single bare ON equality between the driver column used by
+    // the point bound and the entire primary key of the second base table.
+    fn existence_target(
+        &self,
+        inner: &SelectPlan,
+        scope: &ScopeRel,
+        target: &PlanRel,
+    ) -> Option<&TableStore> {
+        if target.lateral || inner.phys.relation_order.first().is_some_and(|&i| i != 0) {
+            return None;
+        }
+        let (pk, on) = target_probe(inner)?;
+        let [eq] = pk.eq_cols.as_slice() else {
+            return None;
+        };
+        let [BoundSrc::Sibling(left)] = eq.srcs.as_slice() else {
+            return None;
+        };
+        if pk.member_count != 1 || pk.range.is_some() || !eq.ranges.is_empty() {
+            return None;
+        }
+        let RExpr::Compare {
+            op: CmpOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } = on
+        else {
+            return None;
+        };
+        let (RExpr::Column(a), RExpr::Column(b)) = (lhs.as_ref(), rhs.as_ref()) else {
+            return None;
+        };
+        let right = self.estimate_plan_rel_scope(target)?;
+        let [member] = right.table.pk.as_slice() else {
+            return None;
+        };
+        let dest = target.offset + member;
+        let ty = &scope.table.columns.get(*left)?.ty;
+        if !((*a == *left && *b == dest) || (*a == dest && *b == *left))
+            || ty != &right.table.columns[*member].ty
+            || !(ty.is_integer() || ty.is_text())
+        {
+            return None;
+        }
+        Some(self.store_scoped(target.db.as_deref(), &target.table_name))
     }
 }
 
+fn target_probe(inner: &SelectPlan) -> Option<(&PkBound, &RExpr)> {
+    let [
+        PlanJoin {
+            kind: JoinKind::Inner,
+            on: Some(on),
+        },
+    ] = inner.joins.as_slice()
+    else {
+        return None;
+    };
+    let ScanBound::Pk(pk) = inner.phys.rel_inl_bounds.get(1)?.as_ref()? else {
+        return None;
+    };
+    Some((pk, on))
+}
+
+fn hash_estimate(build: &PlanEstimate, invocations: i64, probe_work: i64) -> PlanEstimate {
+    let mut cost = build.clone();
+    cost.add_unit(UNIT_HASH_PROBE, sat_mul(invocations, probe_work));
+    cost
+}
+
 impl ExistenceJoin {
+    pub(super) fn explain(&self) -> &'static str {
+        match (&self.method, self.anti) {
+            (Method::Hash { .. }, false) => "; Hash Semi Join",
+            (Method::Hash { .. }, true) => "; Hash Anti Join",
+            (Method::Index { only: false }, false) => "; Index Semi Join",
+            (Method::Index { only: false }, true) => "; Index Anti Join",
+            (Method::Index { only: true }, false) => "; Index Only Semi Join",
+            (Method::Index { only: true }, true) => "; Index Only Anti Join",
+        }
+    }
+
     pub(super) fn estimate(&self, invocations: i64) -> PlanEstimate {
         if invocations == 0 {
             return PlanEstimate::empty(0);
         }
-        let mut cost = self.build.clone();
-        cost.add_unit(UNIT_HASH_PROBE, sat_mul(invocations, self.probe_work));
-        cost
+        match self.method {
+            Method::Hash { probe_work, .. } => hash_estimate(&self.work, invocations, probe_work),
+            Method::Index { .. } => self.work.repeated(invocations),
+        }
     }
 
     // DISTINCT uses the exact SQL values, so it needs neither a framed
@@ -274,28 +441,125 @@ impl ExistenceJoin {
         env: &EvalEnv,
         m: &mut Meter,
     ) -> Result<bool> {
-        let mut distinct = self.distinct.borrow_mut();
-        let set = match distinct.as_mut() {
-            Some(set) => set,
-            None => distinct.insert(self.build_set(inner, env, m)?),
-        };
         // As for an ordinary OuterColumn, permit the touched-column
         // backstop to resolve a value deferred by a buffering lane.
-        if self
+        let mut resolved;
+        let row = if self
             .keys
             .iter()
             .any(|k| matches!(row[k.outer], Value::Unfetched(_)))
         {
-            let mut resolved = row.to_vec();
+            resolved = row.to_vec();
             for k in &self.keys {
                 if let Value::Unfetched(u) = &resolved[k.outer] {
                     resolved[k.outer] = crate::format::resolve_unfetched_self(u)?;
                 }
             }
-            return self.access(set, &resolved, false, m);
+            &resolved
+        } else {
+            row
+        };
+        match &self.method {
+            Method::Index { only } => self.first_match(inner, row, *only, env, m),
+            Method::Hash { distinct, .. } => {
+                let mut distinct = distinct.borrow_mut();
+                let set = match distinct.as_mut() {
+                    Some(set) => set,
+                    None => distinct.insert(self.build_set(inner, env, m)?),
+                };
+                self.access(set, row, false, m)
+            }
         }
-        self.access(set, row, false, m)
     }
+
+    fn first_match(
+        &self,
+        inner: &SelectPlan,
+        outer: &[Value],
+        only: bool,
+        env: &EvalEnv,
+        m: &mut Meter,
+    ) -> Result<bool> {
+        let Some(ScanBound::Index(index)) = &inner.phys.rel_bounds[0] else {
+            unreachable!("indexed existence requires a secondary bound")
+        };
+        let Some((bound, prefix)) = build_index_bound(index, env.params, &[outer], &[]) else {
+            return Ok(false);
+        };
+        let rel = &inner.rels[0];
+        let snapshot = env.exec.relation_snap(rel.db.as_deref(), &rel.table_name);
+        let tree = snapshot.index_store(&index.name_key);
+        let driver = (!only).then(|| snapshot.store(&rel.table_name));
+        let target = target_probe(inner).map(|(pk, on)| {
+            let rel = &inner.rels[1];
+            (
+                pk,
+                on,
+                env.exec.store_scoped(rel.db.as_deref(), &rel.table_name),
+            )
+        });
+        let local = EvalEnv {
+            outer: &[],
+            host_batch: None,
+            ..*env
+        };
+        let mut found = false;
+        m.charge_block(tree.height(), 0);
+        tree.scan_range(&bound, &mut |entry, _| {
+            m.checkpoint()?;
+            m.charge(COSTS.storage_row_read);
+            if let Some(driver) = driver {
+                let key = index.gather_key(entry, prefix, driver.shape().key_len);
+                let Some(mut row) = fetch_point(driver, key, &inner.rel_masks[0], 1, m)? else {
+                    return Err(EngineError::data_corrupted(
+                        "an index entry references a stored row",
+                    ));
+                };
+                if let Some((pk, on, store)) = target {
+                    let CompletePkPoint::Key(key) =
+                        build_complete_pk_point(pk, env.params, &[], &row)
+                    else {
+                        return Ok(true);
+                    };
+                    let Some(right) =
+                        fetch_point(store, &key, &inner.rel_masks[1], store.descent_fetches(), m)?
+                    else {
+                        return Ok(true);
+                    };
+                    row.extend(right);
+                    if !on.eval_filter(&row, &local, m)? {
+                        return Ok(true);
+                    }
+                }
+                if let Some(filter) = &self.residual
+                    && !filter.eval_filter(&row, &local, m)?
+                {
+                    return Ok(true);
+                }
+            }
+            found = true;
+            Ok(false)
+        })?;
+        Ok(found)
+    }
+}
+
+fn fetch_point(
+    store: &TableStore,
+    key: &[u8],
+    mask: &[bool],
+    fetches: usize,
+    m: &mut Meter,
+) -> Result<Option<Row>> {
+    let (mut row, pages, slabs) = store.get_with_units_touched(key, mask)?;
+    m.charge_fetch_block(pages, slabs, fetches);
+    if let Some(row) = &mut row {
+        m.charge(COSTS.storage_row_read);
+        if TableStore::needs_resolution(row, mask) {
+            store.resolve_columns(row, mask)?;
+        }
+    }
+    Ok(row)
 }
 
 // Check for a candidate before estimating the outer scan. Visit right
@@ -328,7 +592,9 @@ fn has_existence(mut expr: &RExpr) -> bool {
 impl SelectPlan {
     pub(super) fn release_existence_sets(&self) {
         for join in &self.phys.existence_filters {
-            join.distinct.take();
+            if let Method::Hash { distinct, .. } = &join.method {
+                distinct.take();
+            }
         }
     }
 }

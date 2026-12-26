@@ -1,0 +1,185 @@
+package jed
+
+// Specialize the selected secondary access only when its prefix proves
+// the entire correlation. The remaining WHERE can run on local rows.
+func (db *engine) indexExistenceCandidate(j *existenceJoin, body *selectPlan, driver scopeRel) *existenceJoin {
+	bound := body.phys.relBounds[0]
+	if len(j.inner) != 1 || bound == nil || bound.index == nil {
+		return nil
+	}
+	ib := bound.index
+	if len(ib.eqCols) != 1 || len(ib.eqCols[0].srcs) != 1 || len(ib.rangeTerms) != 0 {
+		return nil
+	}
+	src := ib.eqCols[0].srcs[0]
+	if src.kind != reOuterColumn || src.level != 1 || src.index != j.outer[0] {
+		return nil
+	}
+	if len(body.rels) == 2 {
+		j.target = db.existenceTarget(body, driver)
+		if j.target == nil {
+			return nil
+		}
+	}
+	j.index = ib
+	j.work = db.estimateIndexExistence(j, body, driver)
+	return j
+}
+
+// A single sibling equality must resolve to a point on the target's
+// entire primary key. Preserve the selected physical order.
+func (db *engine) existenceTarget(body *selectPlan, driver scopeRel) *pkBoundPlan {
+	if physicalRelOrdinal(body, 0) != 0 || body.rels[1].lateral || body.joins[0].kind != joinInner {
+		return nil
+	}
+	bound, on := body.phys.relINLBounds[1], body.joins[0].on
+	if bound == nil || bound.pk == nil || on == nil || on.kind != reCompare || on.op != opEq ||
+		on.lhs.kind != reColumn || on.rhs.kind != reColumn {
+		return nil
+	}
+	pk := bound.pk
+	if pk.memberCount != 1 || len(pk.eqCols) != 1 || len(pk.rangeTerms) != 0 ||
+		len(pk.eqCols[0].srcs) != 1 || len(pk.eqCols[0].ranges) != 0 {
+		return nil
+	}
+	target, ok := db.planRelScope(body.rels[1])
+	if !ok || len(target.table.PK) != 1 {
+		return nil
+	}
+	a, b := on.lhs.index, on.rhs.index
+	if a >= target.offset {
+		a, b = b, a
+	}
+	src := pk.eqCols[0].srcs[0]
+	if a >= target.offset || b != target.offset+target.table.PK[0] || src.kind != reColumn || src.index != a ||
+		!existenceKeyTypes(driver.table.Columns[a].Type, target.table.Columns[b-target.offset].Type) {
+		return nil
+	}
+	return pk
+}
+
+func (j *existenceJoin) indexOnly() bool {
+	return j.target == nil && j.local == nil
+}
+
+func (db *engine) estimateIndexExistence(j *existenceJoin, body *selectPlan, driver scopeRel) planEstimate {
+	snap := db.relationSnap(driver.db, driver.table.Name)
+	n := db.estimateSelectedScan(driver, body.phys.relBounds[0], body.filter).rows
+	var work planEstimate
+	addPlanUnit(&work, estimatorUnitPageRead, int64(snap.indexStore(j.index.nameKey).Height()))
+	if j.indexOnly() {
+		addPlanUnit(&work, estimatorUnitStorageRowRead, min(n, 1))
+		return work
+	}
+	addPlanUnit(&work, estimatorUnitStorageRowRead, satEstimateMul(n, 2))
+	addPlanUnit(&work, estimatorUnitPageRead, satEstimateMul(n, int64(snap.store(driver.table.Name).Height())))
+	addPlanUnit(&work, estimatorUnitIndexFetch, n)
+	addPlanUnit(&work, estimatorUnitOperatorEval, satEstimateMul(n, estimatorOperatorNodes(j.local)))
+	if j.target != nil {
+		r := body.rels[1]
+		target := db.lkpStoreScoped(r.db, r.tableName)
+		addPlanUnit(&work, estimatorUnitPageRead, satEstimateMul(n, int64(target.Height())))
+		addPlanUnit(&work, estimatorUnitIndexFetch, satEstimateMul(n, int64(target.descentFetches())))
+		addPlanUnit(&work, estimatorUnitStorageRowRead, n)
+		addPlanUnit(&work, estimatorUnitOperatorEval, satEstimateMul(n, estimatorOperatorNodes(body.joins[0].on)))
+	}
+	return work
+}
+
+// Stop the secondary cursor on the first passing row. Never gather the
+// prefix or run the inner projection, including for an instrumented call.
+func (j *existenceJoin) probeIndex(body *selectPlan, row storedRow, env *evalEnv, m *costMeter) (Value, error) {
+	db := env.exec
+	// A late-fetched text key may still be an external reference. Resolve
+	// just that column without mutating the enclosing scan's borrowed row.
+	if slot := j.outer[0]; row[slot].kind == valUnfetched {
+		value, err := residentValue(row[slot])
+		if err != nil {
+			return Value{}, err
+		}
+		row = append(storedRow(nil), row...)
+		row[slot] = value
+	}
+	b, prefix, empty := db.buildIndexBound(j.index, env.params, []storedRow{row}, nil)
+	if empty {
+		return BoolValue(false), nil
+	}
+	r := body.rels[0]
+	snap := db.relationSnap(r.db, r.tableName)
+	index := snap.indexStore(j.index.nameKey)
+	m.Charge(int64(index.Height()) * costs.PageRead)
+	var driver, target *tableStore
+	if !j.indexOnly() {
+		driver = snap.store(r.tableName)
+	}
+	if j.target != nil {
+		t := body.rels[1]
+		target = db.lkpStoreScoped(t.db, t.tableName)
+	}
+	local := *env
+	local.outer, local.hostBatch = nil, nil
+	matched := false
+	err := index.ScanRange(b, func(key []byte, _ storedRow) (bool, error) {
+		if err := m.Step(); err != nil {
+			return false, err
+		}
+		m.Charge(costs.StorageRowRead)
+		if driver == nil {
+			matched = true
+			return false, nil
+		}
+		rowKey := j.index.gatherKey(key, prefix, driver.shape.keyLen)
+		candidate, err := driver.existenceRow(rowKey, body.relMasks[0], 1, m)
+		if err != nil {
+			return false, err
+		}
+		if candidate == nil {
+			return false, newError(DataCorrupted, "an index entry references a stored row")
+		}
+		if target != nil {
+			point, empty := db.buildKeyBound(j.target, env.params, nil, candidate)
+			if empty {
+				return true, nil
+			}
+			other, err := target.existenceRow(point.lo, body.relMasks[1], target.descentFetches(), m)
+			if err != nil || other == nil {
+				return true, err
+			}
+			candidate = combinePhysicalRelationRows(body, 0, candidate, 1, other)
+			if keep, err := body.joins[0].on.evalFilter(candidate, &local, m); err != nil || !keep {
+				return true, err
+			}
+		}
+		if j.local != nil {
+			if keep, err := j.local.evalFilter(candidate, &local, m); err != nil || !keep {
+				return true, err
+			}
+		}
+		matched = true
+		return false, nil
+	})
+	return BoolValue(matched), err
+}
+
+// A single point descent, reconstructing only touched columns. The caller
+// consumes each row before the next secondary entry.
+func (s *tableStore) existenceRow(key []byte, mask []bool, fetches int, m *costMeter) (storedRow, error) {
+	node, slot, pages, err := s.rows.pointSlot(key, s.leafSrc())
+	if err != nil {
+		return nil, err
+	}
+	m.Charge(int64(pages)*costs.PageRead + int64(fetches)*costs.IndexFetch)
+	if slot < 0 {
+		return nil, nil
+	}
+	m.Charge(costs.StorageRowRead)
+	if s.anySpillableTouched(mask) {
+		external, slabs := node.recordScanUnits(slot, s.colTypes, s.cap, mask)
+		m.Charge(int64(external)*costs.PageRead + int64(slabs)*costs.ValueDecompress)
+	}
+	row, err := node.maskedRowAt(slot, mask)
+	if err != nil {
+		return nil, err
+	}
+	return s.resolveColumns(row, mask)
+}

@@ -539,6 +539,33 @@ Jed keeps the correlated plan in this case. A preceding false equality can
 skip that division under the ordinary evaluation order (§2). See
 `subquery/existence_join.test` and the oracle override ledger.
 
+### 3.3.3 Indexed existence joins
+
+If §3.3.2 did not select a hash build, specialize an existing indexed
+correlated plan at the same conjunct. This path has no build cost.
+Allow any outer scan size, including an outer ORDER BY, LIMIT or OFFSET.
+Keep the other eligibility checks in §3.3.2 with these refinements.
+
+* Require exactly one correlation equality on the first inner table,
+  served by its selected secondary B-tree bound with one exact equality
+  column, one source (the outer column) and no range. An unbound suffix
+  is fine. Retain the ordinary proof of index eligibility.
+* Optionally allow one further base table in an INNER JOIN in that order.
+  Require a single bare-column equality in ON, in either orientation,
+  of the same allowed types as the correlation. The selected inner probe
+  must fix the second table's entire single-column primary key from the
+  first table with just that source and no range. Keep the local WHERE
+  terms in order as one residual.
+
+For each non-NULL probe, walk matching secondary entries in physical key
+order. A single table without residual needs just the first index key.
+Otherwise fetch each candidate by its storage key. For a join, skip a
+NULL join key or a missing target and evaluate the equality on each hit.
+Test the residual on the resulting row. Stop immediately at the first
+qualifying row. A NULL outer key or exhaustion means no match. Apply
+the original NOT, if present. Do not change outer ordering, bounds,
+duplicate handling or early termination.
+
 ### 3.4 Inlined CTE bodies (`query.derived_pushdown`)
 
 An inlined CTE runs in place at its reference, like a derived table ([cte.md](cte.md) §3), so a

@@ -536,6 +536,11 @@ export class TableStore {
     return this.rows.getSteps(key, this.leafSrc(), mask);
   }
 
+  // A read-only gather can reconstruct and meter just the touched columns.
+  pointSlotSteps(key: Uint8Array) {
+    return this.rows.pointSlotSteps(key, this.leafSrc());
+  }
+
   // iterInKeyOrder returns the rows in primary-key (encoded byte) order. Eager: leaves fault through
   // the pool during the walk and are dropped (GC) as their rows are collected, so the resident leaf
   // set stays bounded by the pool, not the table (spec/design/pager.md §4).

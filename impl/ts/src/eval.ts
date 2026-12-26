@@ -3746,7 +3746,7 @@ function* evalJsonSqlFnNodeSteps(
 
 function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Meter): Steps<Value> {
   m.charge(COSTS.operatorEval);
-  // A selected EXISTS probes its shared key set. The enclosing unary NOT
+  // A selected EXISTS probes its key set or index. The enclosing unary NOT
   // still negates and charges an anti-join in the normal expression order.
   if (e.existence) {
     const found = yield* env.exec.probeExistenceSteps(e.existence, row, env, m);

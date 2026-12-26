@@ -68,6 +68,16 @@ WHERE EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id)
         println!("unassigned issues with comments = {n}");
     }
 
+    // Any active blocker qualifies, regardless of how many others there are.
+    let blocked = "SELECT i.id FROM issues i
+WHERE EXISTS (SELECT 1 FROM dependencies d JOIN issues b ON b.id = d.blocker_id
+              WHERE d.issue_id = i.id AND b.status <> 0)
+  AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.issue_id = i.id)
+ORDER BY i.id LIMIT 1";
+    if let Some(id) = db.query_row(blocked, (), |row| row.get::<i64>(0))? {
+        println!("first unassigned blocked issue = {id}");
+    }
+
     // Collect one ordered column as an array and read its SQL text form.
     let backlog = "SELECT ARRAY(SELECT id FROM issues WHERE status = 1 ORDER BY id)::text AS ids";
     if let Some(ids) = db.query_row(backlog, (), |row| row.get::<String>(0))? {

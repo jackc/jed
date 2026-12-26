@@ -654,12 +654,17 @@ the copy has no observable reservations or cancellation checks.
 
 #### Existence joins
 
-Each [existence join](planner.md#332-existence-joins) owns one ordinary
+Each [hash existence join](planner.md#332-existence-joins) owns one ordinary
 spillable DISTINCT set per execution of its enclosing SELECT. Charge
 one entry and the key tuple per distinct qualifying non-NULL key. Retain
 no projected rows, duplicate lists or NULL markers. Release resident
 reservations and close scratch on completion, error or early close.
 Create new state on each execution including prepared re-execution.
+
+An [indexed existence join](planner.md#333-indexed-existence-joins)
+holds only the current scan position, candidate and optional target
+for the lifetime of a probe. Use ordinary streaming scan and expression
+accounting. No set, prefix buffer or result list is needed.
 
 #### Resident hash aggregation and indexed join chains
 

@@ -1252,6 +1252,9 @@ test('the explain page shows both existence joins on the issue filter', async ({
   const rows = livePanel(page, 'existence').getByTestId('result-rows');
   await expect(rows).toContainText('Hash Semi Join');
   await expect(rows).toContainText('Hash Anti Join');
+  await expect(livePanel(page, 'firstMatch').getByTestId('result-rows')).toContainText(
+    'Index Only Anti Join'
+  );
 });
 
 test('the explain page costs a LEFT join driven by a series', async ({ page }) => {

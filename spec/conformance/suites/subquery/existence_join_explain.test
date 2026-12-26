@@ -1,6 +1,6 @@
 # Jed's Filter owns one lazy set build and the probes. ANALYZE must use
 # the same execution as the matching plain queries, even under limits.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.limit, query.qualified_column, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.aggregates, query.set_returning, expr.arithmetic, types.i64, query.explain, query.explain_analyze, resource.cost_metering, resource.cost_limit, resource.query_memory
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, query.join_inner, query.index_nested_loop, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.limit, query.order_by, query.qualified_column, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.aggregates, query.set_returning, expr.arithmetic, types.i64, query.explain, query.explain_analyze, resource.cost_metering, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE p(id bigint PRIMARY KEY)
@@ -129,6 +129,76 @@ EXPLAIN (COSTS FALSE) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k
 0
 Limit
 limit=1
+1
+Filter
+conjuncts=1
+2
+Scan p
+Full scan; touched=1
+
+# The first qualifying child needs a successful PK lookup. The second
+# predicate only needs the index. Keep both paths in ANALYZE under limits.
+statement ok
+INSERT INTO c SELECT g+100,g+100 FROM generate_series(1,1024) g
+
+statement ok
+CREATE INDEX ck ON c(k)
+
+statement ok
+CREATE TABLE dest(id bigint PRIMARY KEY, active bigint)
+
+statement ok
+INSERT INTO dest SELECT g,g%2 FROM generate_series(1,1024) g
+
+statement ok
+CREATE INDEX dest_active ON dest(active)
+
+# max_cost: 1000
+# max_query_memory_bytes: 16384
+# cost: 782
+query I nosort
+SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c JOIN dest ON dest.id=c.id WHERE c.k=p.id AND dest.active=1) AND NOT EXISTS (SELECT 1 FROM dest WHERE dest.active=p.id) ORDER BY p.id LIMIT 2
+----
+3
+5
+
+# max_cost: 1000
+# max_query_memory_bytes: 16384
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c JOIN dest ON dest.id=c.id WHERE c.k=p.id AND dest.active=1) AND NOT EXISTS (SELECT 1 FROM dest WHERE dest.active=p.id) ORDER BY p.id LIMIT 2
+----
+0
+Analyze
+cost=782 rows=2
+2
+2199
+782
+1
+Limit
+limit=2
+2
+2199
+782
+2
+Filter
+conjuncts=2; Index Semi Join; Index Only Anti Join
+9
+2197
+780
+3
+Scan p
+Full scan; touched=1; ordered: pk ordered
+9
+10
+6
+
+# Do not skip potentially trapping work after a match.
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND 1/c.id=1) LIMIT 2
+----
+0
+Limit
+limit=2
 1
 Filter
 conjuncts=1

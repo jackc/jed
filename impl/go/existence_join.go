@@ -2,7 +2,7 @@ package jed
 
 import "strings"
 
-// A correlated EXISTS selected as a hash semi-join (planner.md §3.3.2).
+// A correlated EXISTS selected as a semi-join (planner.md §3.3.2–3.3.3).
 // Its surrounding NOT, if present, still performs the negation. Keep the
 // original subplan for scope, parameter binding and touched-column walks.
 type existenceJoin struct {
@@ -10,8 +10,10 @@ type existenceJoin struct {
 	local        *rExpr
 	inner, outer []int
 	widths       []int
-	build        planEstimate
+	work         planEstimate // one hash build, or one indexed invocation
 	probeWork    int64
+	index        *indexBoundPlan
+	target       *pkBoundPlan
 
 	// As with initPlan, planSubquery excludes these plans from reuse. A new
 	// execution of the enclosing SELECT, even nested, starts with no set.
@@ -20,7 +22,7 @@ type existenceJoin struct {
 }
 
 func (db *engine) ruleExistenceJoins(plan *selectPlan, rels []scopeRel) {
-	if len(rels) != 1 || plan.limit != nil || plan.offset != nil || plan.whereContradiction() {
+	if len(rels) != 1 || plan.whereContradiction() {
 		return
 	}
 	r := plan.rels[0]
@@ -31,7 +33,7 @@ func (db *engine) ruleExistenceJoins(plan *selectPlan, rels []scopeRel) {
 	if filter == nil || filter.kind != reAnd && filter.kind != reNot && filter.kind != reSubquery {
 		return
 	}
-	var calls int64
+	var calls int64 = -1
 	for _, term := range flattenConjuncts(filter) {
 		anti := term.kind == reNot
 		if anti {
@@ -40,18 +42,10 @@ func (db *engine) ruleExistenceJoins(plan *selectPlan, rels []scopeRel) {
 		if term.kind != reSubquery || term.subKind != sqExists || term.subPlan.sel == nil {
 			continue
 		}
-		if calls == 0 {
+		if calls < 0 && plan.limit == nil && plan.offset == nil && len(term.subPlan.sel.rels) == 1 {
 			calls = db.estimateSelectedScan(rels[0], plan.phys.relBounds[0], plan.filter).rows
-			if calls < 8 {
-				return
-			}
 		}
-		join := db.existenceCandidate(term.subPlan.sel, rels[0])
-		if join == nil {
-			continue
-		}
-		correlated := db.estimateQueryPlan(*term.subPlan, nil).root
-		if join.estimate(calls).cost() < satEstimateMul(calls, correlated.cost()) {
+		if join := db.existenceCandidate(term.subPlan, rels[0], calls); join != nil {
 			join.anti = anti
 			term.existence = join
 			plan.phys.existence = append(plan.phys.existence, join)
@@ -59,8 +53,9 @@ func (db *engine) ruleExistenceJoins(plan *selectPlan, rels []scopeRel) {
 	}
 }
 
-func (db *engine) existenceCandidate(body *selectPlan, outer scopeRel) *existenceJoin {
-	if len(body.rels) != 1 || body.rels[0].lateral || body.filter == nil || body.whereContradiction() ||
+func (db *engine) existenceCandidate(sub *queryPlan, outer scopeRel, calls int64) *existenceJoin {
+	body := sub.sel
+	if len(body.rels) < 1 || len(body.rels) > 2 || body.rels[0].lateral || body.filter == nil || body.whereContradiction() ||
 		body.limit != nil || body.offset != nil || body.isAgg || body.having != nil || body.hasWindow ||
 		body.distinct || body.distinctOn != 0 || len(body.order) != 0 {
 		return nil
@@ -86,15 +81,15 @@ func (db *engine) existenceCandidate(body *selectPlan, outer scopeRel) *existenc
 				a, b = b, a
 			}
 			if a.kind == reColumn && b.kind == reOuterColumn && b.level == 1 {
+				if a.index >= len(inner.table.Columns) {
+					return nil
+				}
 				ty := inner.table.Columns[a.index].Type
-				if !(ty.IsInteger() || ty.IsText()) || !hashJoinTypesEqual(ty, outer.table.Columns[b.index].Type) {
+				if !existenceKeyTypes(ty, outer.table.Columns[b.index].Type) {
 					return nil
 				}
 				join.inner = append(join.inner, a.index)
 				join.outer = append(join.outer, b.index)
-				join.widths = append(join.widths, ty.peelWidth())
-				width := db.estimateHashWidth(body, a.index, ty)
-				join.probeWork = satEstimateAdd(join.probeWork, hashJoinWork(width))
 				continue
 			}
 		}
@@ -107,18 +102,37 @@ func (db *engine) existenceCandidate(body *selectPlan, outer scopeRel) *existenc
 	if len(join.inner) == 0 {
 		return nil
 	}
-	join.build = db.estimateSelectedScan(inner, nil, nil)
-	n := join.build.rows
-	addPlanUnit(&join.build, estimatorUnitOperatorEval, satEstimateMul(n, estimatorOperatorNodes(join.local)))
-	addPlanUnit(&join.build, estimatorUnitHashBuild, satEstimateMul(n, join.probeWork))
-	return join
+	if len(body.rels) == 1 && calls >= 8 {
+		for _, column := range join.inner {
+			ty := inner.table.Columns[column].Type
+			join.widths = append(join.widths, ty.peelWidth())
+			width := db.estimateHashWidth(body, column, ty)
+			join.probeWork = satEstimateAdd(join.probeWork, hashJoinWork(width))
+		}
+		join.work = db.estimateSelectedScan(inner, nil, nil)
+		n := join.work.rows
+		addPlanUnit(&join.work, estimatorUnitOperatorEval, satEstimateMul(n, estimatorOperatorNodes(join.local)))
+		addPlanUnit(&join.work, estimatorUnitHashBuild, satEstimateMul(n, join.probeWork))
+		correlated := db.estimateQueryPlan(*sub, nil).root
+		if join.estimate(calls).cost() < satEstimateMul(calls, correlated.cost()) {
+			return join
+		}
+	}
+	return db.indexExistenceCandidate(join, body, inner)
+}
+
+func existenceKeyTypes(a, b dataType) bool {
+	return (a.IsInteger() || a.IsText()) && hashJoinTypesEqual(a, b)
 }
 
 func (j *existenceJoin) estimate(calls int64) planEstimate {
 	if calls == 0 {
 		return planEstimate{}
 	}
-	e := j.build
+	if j.index != nil {
+		return repeatPlanEstimate(j.work, calls)
+	}
+	e := j.work
 	addPlanUnit(&e, estimatorUnitHashProbe, satEstimateMul(calls, j.probeWork))
 	return e
 }
@@ -131,6 +145,9 @@ func (p *selectPlan) closeExistenceJoins() {
 }
 
 func (j *existenceJoin) probe(body *selectPlan, row storedRow, env *evalEnv, m *costMeter) (Value, error) {
+	if j.index != nil {
+		return j.probeIndex(body, row, env, m)
+	}
 	if j.keys == nil {
 		j.keys = newStateMapCharged(env.exec, m.stateCharge())
 		j.scratch = make([]Value, len(j.inner))

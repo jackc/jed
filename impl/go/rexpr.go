@@ -1439,7 +1439,7 @@ type rExpr struct {
 	// + the NOT flag (`negated`). reInValues: `lhs` + the constant `list` + `negated`.
 	subPlan *queryPlan
 	subKind subqueryKind
-	// A directly tested correlated EXISTS selected by planner.md §3.3.2.
+	// A directly tested correlated EXISTS selected by planner.md §3.3.2–3.3.3.
 	existence *existenceJoin
 	list      []Value
 	// reSubquery: a ROW-VALUED subquery (grammar.md §26 "Row-valued subqueries") — the left operand

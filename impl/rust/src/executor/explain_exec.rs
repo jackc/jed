@@ -1042,11 +1042,7 @@ impl Engine {
                 detail.push_str("; contradiction");
             }
             for join in &sp.phys.existence_filters {
-                detail.push_str(if join.anti {
-                    "; Hash Anti Join"
-                } else {
-                    "; Hash Semi Join"
-                });
+                detail.push_str(join.explain());
             }
             r.emit(d, "Filter", detail);
             d += 1;

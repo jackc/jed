@@ -1,0 +1,113 @@
+# A secondary B-tree supplies matches in storage-key order. A candidate
+# with a missing, NULL or rejected target must not end the search.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.offset, query.qualified_column, query.table_alias, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.set_returning, query.join_inner, query.index_nested_loop, expr.arithmetic, types.i64, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE parents (id bigint PRIMARY KEY, k bigint, tag text)
+
+statement ok
+CREATE TABLE edges (pid bigint, target bigint, tag text)
+
+statement ok
+CREATE TABLE targets (id bigint PRIMARY KEY, flag bigint)
+
+statement ok
+INSERT INTO parents VALUES (1,1,'a'),(2,2,'ab'),(3,1,'a'),(4,3,'é'),(5,NULL,NULL),(6,4,'b'),(7,5,'c'),(8,6,'d')
+
+statement ok
+INSERT INTO targets VALUES (1,0),(2,NULL),(3,1)
+
+statement ok
+INSERT INTO targets SELECT g+100,0 FROM generate_series(1,512) g
+
+statement ok
+INSERT INTO edges VALUES (1,NULL,'a'),(1,7,'a'),(1,1,'a'),(1,2,'a'),(1,3,'a'),(2,1,'ab'),(3,3,'é'),(NULL,3,NULL),(4,NULL,'b'),(5,7,'c')
+
+# Most of this prefix follows a successful match. It must stay unread.
+statement ok
+INSERT INTO edges SELECT 3,3,'é' FROM generate_series(1,512) g
+
+statement ok
+INSERT INTO edges SELECT g+100,1,'other' FROM generate_series(1,512) g
+
+statement ok
+CREATE INDEX edges_parent ON edges (pid)
+
+statement ok
+CREATE INDEX edges_tag ON edges (tag, target)
+
+# max_cost: 2000
+# max_query_memory_bytes: 32768
+query I nosort
+SELECT p.id FROM parents p WHERE EXISTS (SELECT 1 FROM edges e JOIN targets t ON t.id=e.target WHERE e.pid=p.k AND t.flag<>0) ORDER BY p.id LIMIT 8
+----
+1
+3
+4
+
+# Reverse both equalities and negate. A NULL outer key has no match.
+# max_cost: 2000
+query I nosort
+SELECT p.id FROM parents p WHERE NOT EXISTS (SELECT e.pid FROM edges e JOIN targets t ON e.target=t.id WHERE p.k=e.pid AND t.flag<>0) ORDER BY p.id LIMIT 8
+----
+2
+5
+6
+7
+8
+
+# A trailing column on a covering index does not affect membership.
+# max_cost: 300
+query I nosort
+SELECT p.id FROM parents p WHERE NOT EXISTS (SELECT 1 FROM edges e WHERE e.tag=p.tag) ORDER BY p.id LIMIT 8
+----
+5
+8
+
+# max_cost: 300
+query I nosort
+SELECT p.id FROM parents p WHERE EXISTS (SELECT e.target FROM edges e WHERE p.k=e.pid) ORDER BY p.id LIMIT 3 OFFSET 3
+----
+4
+6
+7
+
+# An inner local predicate requires a fetch. Include a second probe of
+# the same table over an independent bound, and keep the earlier filter.
+# max_cost: 2000
+query I nosort
+SELECT p.id FROM parents p WHERE p.id>1 AND EXISTS (SELECT 1 FROM edges e JOIN targets t ON t.id=e.target WHERE e.pid=p.k AND t.flag=1) AND NOT EXISTS (SELECT 1 FROM edges a WHERE a.pid=p.id AND a.target=3) ORDER BY p.id LIMIT 8
+----
+4
+
+# A second correlation cannot be discarded. An inner OFFSET can also
+# turn the first match into a miss.
+query I nosort
+SELECT p.id FROM parents p WHERE EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.k AND e.target=p.id) ORDER BY p.id LIMIT 8
+----
+1
+3
+7
+
+query I nosort
+SELECT p.id FROM parents p WHERE EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.k OFFSET 1) ORDER BY p.id LIMIT 8
+----
+1
+3
+4
+
+# Even a single prefix can require hundreds of rejected candidates.
+# max_cost: 256
+statement error 54P01
+SELECT p.id FROM parents p WHERE p.id=4 AND EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.k AND e.target<0) LIMIT 1
+
+# A long outer key need not fit in an index entry. Its value still
+# participates in the lookup, including when read from overflow pages.
+statement ok
+INSERT INTO parents VALUES (9,9,repeat('z',65536))
+
+query I nosort
+SELECT p.id FROM parents p WHERE p.id>=8 AND NOT EXISTS (SELECT 1 FROM edges e WHERE p.tag=e.tag) ORDER BY p.id LIMIT 2
+----
+8
+9
