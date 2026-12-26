@@ -440,6 +440,13 @@ between probing an index and building a hash set. The estimate assumes
 matches are spread through each group of keys. If matches cluster at
 the end, `actual_cost` can be higher.
 
+When a query asks for the first few matches in primary-key order,
+the position of those keys also matters. If all matches are near the
+smallest IDs, a descending scan can read most of the table before it
+finds one. With complete `ANALYZE` statistics, jed can use the positions
+of matching integer keys to estimate how far the scan will go. Compare
+`est_rows` and `actual_rows` on the scan as well as the limit.
+
 ## EXPLAIN ANALYZE — measured work and rows
 
 Plain `EXPLAIN` only **plans** the statement — it never runs it, so `EXPLAIN DELETE …` deletes

@@ -16,7 +16,19 @@ fixture = TomlRB.load_file("bench/corpus/benchmarks.toml").fetch("bench")
 setup = fixture.fetch("setup_sql")
 parents = ["CREATE TABLE probes (id bigint PRIMARY KEY)",
            "INSERT INTO probes SELECT g FROM generate_series(1,96) AS g"]
-queries = {"joined" => fixture.fetch("sql")}
+joined_sql = fixture.fetch("sql")
+queries = {
+  "joined" => joined_sql,
+  "joined_reverse" => joined_sql.sub("ORDER BY i.id LIMIT", "ORDER BY i.id DESC LIMIT"),
+  "joined_offset" => "#{joined_sql} OFFSET 20"
+}
+# Ascending finds 2,4,...,40. Descending starts at 64 and ends at 26.
+# On the second page only the 12 remaining even IDs qualify.
+joined_answers = {
+  "joined" => [20, "d984ddd064064a79"],
+  "joined_reverse" => [20, "91c0019b818b2549"],
+  "joined_offset" => [12, "666d6b7b7178d15c"]
+}
 # Each of the first 64 probes has 64 entries. A qualifying blocker
 # occurs at position 2 or 64. The other 32 probes have no entries.
 {"early" => 64, "late" => 4032}.each do |prefix, cutoff|
@@ -37,14 +49,14 @@ BenchRun.lock do
   analyze = %w[tasks edges owners].map { |t| "ANALYZE #{t}" }
   BenchRun.write("#{dir}/run.json", JSON.pretty_generate(BenchRun.source.merge(
     time_ms: ms, limits: limits, setup: setup, parents: parents, analyze: analyze, queries: queries)))
-  fields = %w[case analyzed core estimate actual filter]
+  fields = %w[case analyzed core estimate actual filter estimated_scan_rows actual_scan_rows]
   fields += %w[prepare_us planning_est_us first_use_us reuse_us] if ms.positive?
   report = [fields.join("\t")]
   queries.each do |name, sql|
-    # The joined answer is 2,4,...,40. There are 64 matches and 32 misses.
-    joined = name == "joined"
+    # The count cases have 64 matches and 32 misses.
+    joined = joined_answers.key?(name)
     answer = if joined
-      [20, "d984ddd064064a79"]
+      joined_answers.fetch(name)
     elsif name.end_with?("semi")
       [1, "d02c2dea8d57ba02"]
     else
@@ -62,7 +74,9 @@ BenchRun.lock do
         abort "#{label} profile mismatch" unless result == expected
         nodes = result.fetch(:nodes)
         filter = nodes.find { |node| node[4] == "Filter" }.fetch(5)
-        report << [name, analyzed, core, *nodes.first.values_at(2, 3), filter, *BenchPlans.summary(times)].join("\t")
+        scan = nodes.find { |node| node[4].start_with?("Scan ") }
+        report << [name, analyzed, core, *nodes.first.values_at(2, 3), filter,
+                   *scan.values_at(1, 6), *BenchPlans.summary(times)].join("\t")
       end
     end
   end

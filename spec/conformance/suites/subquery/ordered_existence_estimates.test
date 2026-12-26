@@ -1,0 +1,317 @@
+# Positions of matching keys for PK-ordered existence probes (estimator.md §8.3).
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, maintenance.analyze, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.offset, query.order_by_pk_scan, query.limit_short_circuit, query.qualified_column, query.table_alias, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.set_returning, query.explain, query.explain_analyze, expr.arithmetic, types.i64, resource.cost_metering, resource.cost_limit
+
+statement ok
+CREATE TABLE p(id bigint PRIMARY KEY)
+
+statement ok
+INSERT INTO p SELECT g FROM generate_series(1,256) g
+
+statement ok
+CREATE TABLE c(k bigint, v bigint)
+
+statement ok
+INSERT INTO c SELECT (g-1)%64+1,g FROM generate_series(1,4096) g
+
+statement ok
+CREATE INDEX c_k ON c(k)
+
+statement ok
+CREATE TABLE a(k bigint)
+
+statement ok
+INSERT INTO a SELECT 2*((g-1)%32)+1 FROM generate_series(1,2048) g
+
+statement ok
+CREATE INDEX a_k ON a(k)
+
+# Without statistics, retain the ordinary uniform estimate.
+# max_cost: 10000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.v>64) AND NOT EXISTS (SELECT 1 FROM a WHERE a.k=p.id) ORDER BY p.id LIMIT 5
+----
+0
+Analyze
+cost=841 rows=5
+5
+2789
+841
+1
+Limit
+limit=5
+5
+2789
+841
+2
+Filter
+conjuncts=2; Index Semi Join; Index Only Anti Join
+23
+2784
+836
+3
+Scan p
+Full scan; touched=1; ordered: pk ordered
+23
+24
+11
+
+statement ok
+ANALYZE p
+
+statement ok
+ANALYZE c
+
+statement ok
+ANALYZE a
+
+# Full statistics locate the fifth even key at rank 10.
+# max_cost: 10000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.v>64) AND NOT EXISTS (SELECT 1 FROM a WHERE a.k=p.id) ORDER BY p.id LIMIT 5
+----
+0
+Analyze
+cost=841 rows=5
+5
+841
+841
+1
+Limit
+limit=5
+5
+841
+841
+2
+Filter
+conjuncts=2; Index Semi Join; Index Only Anti Join
+5
+836
+836
+3
+Scan p
+Full scan; touched=1; ordered: pk ordered
+10
+11
+11
+
+# The fifth even key in descending order is 56, at rank 201.
+# max_cost: 10000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.v>64) AND NOT EXISTS (SELECT 1 FROM a WHERE a.k=p.id) ORDER BY p.id DESC LIMIT 5
+----
+0
+Analyze
+cost=1717 rows=5
+5
+1717
+1717
+1
+Limit
+limit=5
+5
+1717
+1717
+2
+Filter
+conjuncts=2; Index Semi Join; Index Only Anti Join
+5
+1712
+1712
+3
+Scan p
+Full scan; touched=1; ordered: pk ordered (reverse)
+201
+202
+202
+
+# Only 32 keys survive. A short final page exhausts the scan.
+# max_cost: 10000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.v>64) AND NOT EXISTS (SELECT 1 FROM a WHERE a.k=p.id) ORDER BY p.id LIMIT 5 OFFSET 30
+----
+0
+Analyze
+cost=6307 rows=2
+2
+6307
+6307
+1
+Limit
+limit=5 offset=30
+2
+6307
+6307
+2
+Filter
+conjuncts=2; Index Semi Join; Index Only Anti Join
+32
+6305
+6305
+3
+Scan p
+Full scan; touched=1; ordered: pk ordered
+256
+257
+257
+
+# LIMIT zero requests no rows, regardless of OFFSET.
+# max_cost: 10000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.v>64) AND NOT EXISTS (SELECT 1 FROM a WHERE a.k=p.id) ORDER BY p.id LIMIT 0 OFFSET 5
+----
+0
+Analyze
+cost=1 rows=0
+0
+0
+1
+1
+Limit
+limit=0 offset=5
+0
+0
+1
+2
+Filter
+conjuncts=2; Index Semi Join; Index Only Anti Join
+0
+0
+1
+3
+Scan p
+Full scan; touched=1; ordered: pk ordered
+0
+0
+1
+
+# With only anti probes, gaps in the key list qualify.
+# max_cost: 10000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM p WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.k=p.id) ORDER BY p.id LIMIT 4
+----
+0
+Analyze
+cost=49 rows=4
+4
+49
+49
+1
+Limit
+limit=4
+4
+49
+49
+2
+Filter
+conjuncts=1; Index Only Anti Join
+4
+45
+45
+3
+Scan p
+Full scan; touched=1; ordered: pk ordered
+8
+9
+9
+
+# One estimated survivor per prefix gives insufficient evidence.
+# max_cost: 25000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.v>4032) AND NOT EXISTS (SELECT 1 FROM a WHERE a.k=p.id) ORDER BY p.id LIMIT 5
+----
+0
+Analyze
+cost=23781 rows=5
+5
+28319
+23781
+1
+Limit
+limit=5
+5
+28319
+23781
+2
+Filter
+conjuncts=2; Index Semi Join; Index Only Anti Join
+23
+28314
+23776
+3
+Scan p
+Full scan; touched=1; ordered: pk ordered
+23
+24
+11
+
+statement ok
+CREATE TABLE s(id bigint PRIMARY KEY)
+
+statement ok
+INSERT INTO s VALUES (-300),(1),(3),(23),(27),(40),(99)
+
+statement ok
+ANALYZE s
+
+# Rank the complete sparse list directly, ignoring outside keys.
+# max_cost: 10000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT s.id FROM s WHERE EXISTS (SELECT 1 FROM a WHERE a.k=s.id) ORDER BY s.id DESC LIMIT 3
+----
+0
+Analyze
+cost=27 rows=3
+3
+27
+27
+1
+Limit
+limit=3
+3
+27
+27
+2
+Filter
+conjuncts=1; Index Only Semi Join
+3
+24
+24
+3
+Scan s
+Full scan; touched=1; ordered: pk ordered (reverse)
+5
+6
+6
+
+statement ok
+INSERT INTO a VALUES (2)
+
+# An insertion invalidates the list even when most keys still match.
+# max_cost: 10000
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.k=p.id AND c.v>64) AND NOT EXISTS (SELECT 1 FROM a WHERE a.k=p.id) ORDER BY p.id LIMIT 5
+----
+0
+Analyze
+cost=1009 rows=5
+5
+1938
+1009
+1
+Limit
+limit=5
+5
+1938
+1009
+2
+Filter
+conjuncts=2; Index Semi Join; Index Only Anti Join
+23
+1933
+1004
+3
+Scan p
+Full scan; touched=1; ordered: pk ordered
+23
+24
+13

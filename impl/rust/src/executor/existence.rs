@@ -12,6 +12,8 @@ use crate::spill_buffer::StateMap;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+mod ordered;
+
 const MAX_TERMS: usize = 64;
 
 struct Key {
@@ -36,6 +38,13 @@ enum Method {
     Index {
         only: bool,
     },
+}
+
+struct FirstMatch<'a> {
+    target: Option<&'a TableStore>,
+    probes: i64,
+    hits: i64,
+    selectivity: Selectivity,
 }
 
 fn correlation(term: &RExpr) -> Option<(usize, usize)> {
@@ -261,11 +270,6 @@ impl Engine {
         {
             return None;
         }
-        let target = if let [_, rel] = inner.rels.as_slice() {
-            Some(self.existence_target(inner, scope, rel)?)
-        } else {
-            None
-        };
         let snapshot = self.relation_snap(scope.db.as_deref(), &scope.table.name);
         let mut work = PlanEstimate::empty(0);
         work.add_unit(
@@ -281,7 +285,46 @@ impl Engine {
         // The bound already accounts for the correlation. Estimate which
         // entries reach the local filter, then price its first survivor
         // as a filtered LIMIT 1 over the entire candidate prefix.
-        let (probes, hits) = if let Some((store, source)) = target {
+        let FirstMatch {
+            probes,
+            hits,
+            target,
+            selectivity,
+        } = self.first_match_population(inner, scope, residual, entries)?;
+        let visited = required_estimate_input(&selectivity, 1, entries, hits);
+        let hits = ceil_estimate_mul_div(hits, visited, entries);
+        let driver = snapshot.store(&scope.table.name);
+        work.add_unit(UNIT_PAGE_READ, sat_mul(visited, driver.height() as i64));
+        work.add_unit(UNIT_INDEX_FETCH, visited);
+        work.add_unit(UNIT_STORAGE_ROW_READ, sat_mul(visited, 2)); // entry and driver
+        work.add_unit(
+            UNIT_OPERATOR_EVAL,
+            sat_mul(hits, estimator_operator_nodes(residual)),
+        );
+        if let Some(store) = target {
+            let probes = ceil_estimate_mul_div(probes, visited, entries);
+            work.add_unit(UNIT_PAGE_READ, sat_mul(probes, store.height() as i64));
+            work.add_unit(
+                UNIT_INDEX_FETCH,
+                sat_mul(probes, store.descent_fetches() as i64),
+            );
+            work.add_unit(UNIT_STORAGE_ROW_READ, hits);
+            work.add_unit(UNIT_OPERATOR_EVAL, hits); // ON
+        }
+        Some(work)
+    }
+
+    // Apply the same coverage and residual model to an average index prefix
+    // and to the smallest observed prefix used for ordered key membership.
+    fn first_match_population(
+        &self,
+        inner: &SelectPlan,
+        scope: &ScopeRel,
+        residual: Option<&RExpr>,
+        entries: i64,
+    ) -> Option<FirstMatch<'_>> {
+        let (target, probes, hits) = if let [_, rel] = inner.rels.as_slice() {
+            let (store, source) = self.existence_target(inner, scope, rel)?;
             let stats = current_column_population(scope, source, self);
             let probes = stats.as_ref().map_or(entries, |s| {
                 ceil_estimate_mul_div(entries, s.nonnull_rows, s.rows)
@@ -293,34 +336,18 @@ impl Engine {
                 }
                 _ => probes,
             };
-            (probes, hits)
+            (Some(store), probes, hits)
         } else {
-            (0, entries)
+            (None, 0, entries)
         };
-        let selectivity = residual.map_or(Selectivity::All, |expr| {
-            self.estimate_predicate_selectivity(inner, expr, None)
-        });
-        let visited = required_estimate_input(&selectivity, 1, entries, hits);
-        let hits = ceil_estimate_mul_div(hits, visited, entries);
-        let driver = snapshot.store(&scope.table.name);
-        work.add_unit(UNIT_PAGE_READ, sat_mul(visited, driver.height() as i64));
-        work.add_unit(UNIT_INDEX_FETCH, visited);
-        work.add_unit(UNIT_STORAGE_ROW_READ, sat_mul(visited, 2)); // entry and driver
-        work.add_unit(
-            UNIT_OPERATOR_EVAL,
-            sat_mul(hits, estimator_operator_nodes(residual)),
-        );
-        if let Some((store, _)) = target {
-            let probes = ceil_estimate_mul_div(probes, visited, entries);
-            work.add_unit(UNIT_PAGE_READ, sat_mul(probes, store.height() as i64));
-            work.add_unit(
-                UNIT_INDEX_FETCH,
-                sat_mul(probes, store.descent_fetches() as i64),
-            );
-            work.add_unit(UNIT_STORAGE_ROW_READ, hits);
-            work.add_unit(UNIT_OPERATOR_EVAL, hits); // ON
-        }
-        Some(work)
+        Some(FirstMatch {
+            target,
+            probes,
+            hits,
+            selectivity: residual.map_or(Selectivity::All, |expr| {
+                self.estimate_predicate_selectivity(inner, expr, None)
+            }),
+        })
     }
 
     // Require a single bare ON equality between the driver column used by

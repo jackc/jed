@@ -73,8 +73,13 @@ at the first qualifying joined row and the first covering index key from
 scanning both prefixes to completion. The COUNT DISTINCT and left-join
 controls retain their ordinary plans.
 
-`mise run bench:first_match` compares the unchanged joined fixture
-and four single-table existence predicates before and after ANALYZE.
+`mise run bench:first_match` compares the unchanged joined fixture,
+two pagination variants and four single-table existence predicates
+before and after ANALYZE. The first 20 even IDs require 40 outer
+rows in ascending order. Descending, the twentieth match is ID 26,
+at position 4,071. Skipping the first 20 matches leaves only 12, so
+requesting another 20 exhausts all 4,096 rows. The diagnostic reports
+the estimated and measured scan counts alongside total cost.
 For the latter, 64 of 96 parents have 64 children. A cutoff admits
 all but the first child in each prefix or only the last child.
 The matched and unmatched counts are 64 and 32 in both cases. This

@@ -71,26 +71,7 @@ func (db *engine) estimateIndexExistence(j *existenceJoin, body *selectPlan, dri
 		addPlanUnit(&work, estimatorUnitStorageRowRead, min(n, 1))
 		return work
 	}
-	// NULL sibling keys skip the PK lookup. A small target domain can
-	// further reduce the number of hits available to the local WHERE.
-	probes, hits := n, n
-	var target *tableStore
-	if j.target != nil {
-		r := body.rels[1]
-		target = db.lkpStoreScoped(r.db, r.tableName)
-		source, _ := db.currentColumnPopulation(driver, j.target.eqCols[0].srcs[0].index)
-		if source.rows > 0 {
-			probes = ceilEstimateMulDiv(n, source.nonnullRows, source.rows)
-		}
-		hits = probes
-		if rows, known := target.Count(); known {
-			if rows == 0 {
-				hits = 0
-			} else if source.ndv != nil && *source.ndv > rows {
-				hits = ceilEstimateMulDiv(probes, rows, *source.ndv)
-			}
-		}
-	}
+	probes, hits, target := db.estimateExistenceTargets(j, body, driver, n)
 	// The correlation is already included in n. Treat the first surviving
 	// candidate like LIMIT 1, spreading the qualifying hits over n entries.
 	residual := db.estimatePredicateSelectivityWithStatistics(body, j.local)
@@ -110,6 +91,30 @@ func (db *engine) estimateIndexExistence(j *existenceJoin, body *selectPlan, dri
 	}
 	addPlanUnit(&work, estimatorUnitOperatorEval, satEstimateMul(hits, estimatorOperatorNodes(j.local)))
 	return work
+}
+
+// NULL sibling keys skip the PK lookup. A small target domain can
+// further reduce the number of hits available to the local WHERE.
+func (db *engine) estimateExistenceTargets(j *existenceJoin, body *selectPlan, driver scopeRel, n int64) (probes, hits int64, target *tableStore) {
+	if j.target == nil {
+		return n, n, nil
+	}
+	r := body.rels[1]
+	target = db.lkpStoreScoped(r.db, r.tableName)
+	source, _ := db.currentColumnPopulation(driver, j.target.eqCols[0].srcs[0].index)
+	probes = n
+	if source.rows > 0 {
+		probes = ceilEstimateMulDiv(n, source.nonnullRows, source.rows)
+	}
+	hits = probes
+	if rows, known := target.Count(); known {
+		if rows == 0 {
+			hits = 0
+		} else if source.ndv != nil && *source.ndv > rows {
+			hits = ceilEstimateMulDiv(probes, rows, *source.ndv)
+		}
+	}
+	return probes, hits, target
 }
 
 // Stop the secondary cursor on the first passing row. Never gather the

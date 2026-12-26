@@ -3612,6 +3612,7 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		plan = db.estimateJoinTree(sp, len(sp.rels), ctx)
 	}
 	streamedGroups := int64(-1)
+	var existence *orderedExistenceEstimate
 	if sp.limit != nil && !sp.distinct && (streamingScanEligible(sp) || sp.phys.indexOrder != nil || sp.phys.nearest != nil || db.windowTopNEligible(sp)) {
 		target := *sp.limit
 		if sp.offset != nil {
@@ -3619,7 +3620,10 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		}
 		cap := target
 		var selectivity selectivityExpr
-		if sp.filter != nil {
+		if len(sp.phys.existence) != 0 && plan.root.rows == plan.root.logicalRows {
+			existence = db.estimateOrderedExistence(sp, plan.root.rows, target)
+		}
+		if sp.filter != nil && existence == nil {
 			selectivity = db.estimatePredicateSelectivityWithStatistics(sp, sp.filter)
 		}
 		if sp.distinctOn > 0 {
@@ -3642,7 +3646,9 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 				cap = satEstimateAdd(1, ceilEstimateMulDiv(target-1, survivors, groups))
 			}
 		}
-		if sp.filter != nil {
+		if existence != nil {
+			cap = existence.read
+		} else if sp.filter != nil {
 			cap = requiredEstimateInput(selectivity, cap, plan.root.rows, plan.root.logicalRows)
 		}
 		db.capStreamingScanEstimate(&plan, sp, cap)
@@ -3672,19 +3678,20 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 	}
 	if filter := sp.postJoinFilter(); filter != nil {
 		inputRows := plan.root.rows
-		logicalRows := estimateSelectivity(db.estimatePredicateSelectivityWithStatistics(sp, filter), plan.root.logicalRows)
-		rows := logicalRows
-		if rows > plan.root.rows {
-			rows = plan.root.rows
+		if existence != nil {
+			f := existence.filter
+			plan = wrapEstimatedPlan(plan, f.rows, f.logicalRows, f.units)
+		} else {
+			logicalRows := estimateSelectivity(db.estimatePredicateSelectivityWithStatistics(sp, filter), plan.root.logicalRows)
+			var local [estimatorUnitCount]int64
+			if exact == nil || (!exact.countOnly && exact.sumColumn == nil) {
+				local[estimatorUnitOperatorEval] = satEstimateMul(estimatorOperatorNodes(filter), inputRows)
+				local[estimatorUnitValueBlock] = db.estimateTraversal(sp, filter, inputRows)
+			}
+			plan = wrapEstimatedPlan(plan, min(logicalRows, inputRows), logicalRows, local)
+			db.addExpressionSubqueries(&plan.root, filter, inputRows, ctx)
+			plan.nodes[0] = plan.root
 		}
-		var local [estimatorUnitCount]int64
-		if exact == nil || (!exact.countOnly && exact.sumColumn == nil) {
-			local[estimatorUnitOperatorEval] = satEstimateMul(estimatorOperatorNodes(filter), inputRows)
-			local[estimatorUnitValueBlock] = db.estimateTraversal(sp, filter, inputRows)
-		}
-		plan = wrapEstimatedPlan(plan, rows, logicalRows, local)
-		db.addExpressionSubqueries(&plan.root, filter, inputRows, ctx)
-		plan.nodes[0] = plan.root
 	}
 
 	if sp.isAgg {

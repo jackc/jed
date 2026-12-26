@@ -1782,7 +1782,10 @@ impl Engine {
             self.estimate_join_tree(sp, sp.rels.len(), ctx)
         };
         let mut streamed_groups = None;
-        if let Some(limit) = sp.limit
+        let ordered = self.estimate_ordered_existence(sp, &plan.root);
+        if let Some(prefix) = &ordered {
+            self.cap_streaming_scan_estimate(&mut plan, sp, prefix.input_rows);
+        } else if let Some(limit) = sp.limit
             && !sp.distinct
             && (streaming_scan_eligible(sp)
                 || sp.phys.index_order.is_some()
@@ -1843,7 +1846,14 @@ impl Engine {
             cap_host_set_estimate(&mut plan, sp, cap);
         }
 
-        if let Some(filter) = sp.post_join_filter() {
+        if let Some(prefix) = ordered {
+            plan = EstimatedPlan::wrap(
+                plan,
+                prefix.filter.rows,
+                prefix.filter.logical_rows,
+                prefix.filter.units,
+            );
+        } else if let Some(filter) = sp.post_join_filter() {
             let input_rows = plan.root.rows;
             let logical_rows = estimate_rows(
                 &self.estimate_chain_selectivity(sp, &filter, None),

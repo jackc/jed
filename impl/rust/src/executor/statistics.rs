@@ -37,6 +37,15 @@ pub(crate) struct ColumnStatistics {
     pub(crate) terms: Option<TermStatistics>,
 }
 
+impl ColumnStatistics {
+    pub(super) fn complete_mcv(&self) -> bool {
+        !self.stale
+            && i64::from(self.sample_rows) == self.analyzed_rows
+            && self.mcv.iter().map(|v| u64::from(v.frequency)).sum::<u64>()
+                == u64::from(self.sample_nonnull_rows)
+    }
+}
+
 /// A term-eligible column's GIN term facts (statistics.md §4.5): the saturated count of term
 /// occurrences, the row-count estimate for an unlisted term (0 = the list is complete), and the
 /// most common terms with their row counts, in descending count then ascending byte order.
@@ -577,14 +586,6 @@ pub(crate) fn current_column_statistics<'a>(
         remaining -= scaled;
         mcv.push((entry.value.key.as_slice(), scaled));
     }
-    let sampled_mcv_rows: u64 = fact
-        .mcv
-        .iter()
-        .map(|entry| u64::from(entry.frequency))
-        .sum();
-    let complete_mcv = !fact.stale
-        && i64::from(fact.sample_rows) == fact.analyzed_rows
-        && sampled_mcv_rows == u64::from(fact.sample_nonnull_rows);
     Some(CurrentColumnStatistics {
         rows,
         null_rows,
@@ -594,7 +595,7 @@ pub(crate) fn current_column_statistics<'a>(
         mcv,
         fact,
         interpolates: statistics_interpolates(&rel.table.columns[column].ty),
-        complete_mcv,
+        complete_mcv: fact.complete_mcv(),
     })
 }
 

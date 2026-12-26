@@ -1318,7 +1318,7 @@ def gen_correlated(seed)
   end
 
   out = header(seed, CORRELATED_REQ + %w[query.logical_connectives resource.cost_limit ddl.secondary_index
-                                       query.join_inner query.index_nested_loop query.limit maintenance.analyze],
+                                       query.join_inner query.index_nested_loop query.limit query.offset maintenance.analyze],
                "correlated-subquery pk pushdown and existence joins")
   stmt(out, "CREATE TABLE o (id i32 PRIMARY KEY, k i32)")
   stmt(out, "CREATE TABLE inr (id i32 PRIMARY KEY, v i32)")
@@ -1405,6 +1405,24 @@ def gen_correlated(seed)
     [[width, "fan.k = o.k"], [count - width, "fan.k = o.k"], [width, "fan.k + 1 = o.k + 1"]].each do |cut, key|
       q(out, "I", "SELECT o.id FROM o WHERE #{predicate} (SELECT 1 FROM fan WHERE #{key} AND fan.pos > #{cut}) ORDER BY o.id",
         expected)
+    end
+  end
+
+  # A complete list of probe keys predicts the positions of matches
+  # and misses. Break the index equality and check the same page against
+  # both the correlated scan and an independent enumeration of outer IDs.
+  stmt(out, "ANALYZE o")
+  stmt(out, "CREATE TABLE positions (pid i32)")
+  stmt(out, "INSERT INTO positions SELECT 2*((g-1)%64)+1 FROM generate_series(1,1024) AS g")
+  stmt(out, "CREATE INDEX positions_pid ON positions (pid)")
+  stmt(out, "ANALYZE positions")
+  offset = rng.rand(1..22)
+  [["EXISTS", "DESC"], ["NOT EXISTS", "ASC"]].each do |predicate, direction|
+    ids = (1..48).select { |id| id.odd? == (predicate == "EXISTS") }
+    ids.reverse! if direction == "DESC"
+    ["positions.pid = o.id", "positions.pid + 1 = o.id + 1"].each do |key|
+      q(out, "I", "SELECT o.id FROM o WHERE #{predicate} (SELECT 1 FROM positions WHERE #{key}) " \
+                  "ORDER BY o.id #{direction} LIMIT 5 OFFSET #{offset}", ids.drop(offset).first(5).map(&:to_s))
     end
   end
 

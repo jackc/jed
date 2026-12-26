@@ -6437,8 +6437,6 @@ export class Engine {
     ) return null;
 
     let target: IndexedExistenceJoin["target"] = null;
-    let source: CurrentColumnCounts | null = null;
-    let targetStore: TableStore | null = null;
     if (inner.rels.length === 2) {
       const second = this.estimatePlanRelScope(inner.rels[1]!);
       const edge = inner.joins[0]!;
@@ -6463,9 +6461,7 @@ export class Engine {
         !type || !(typeIsInteger(type) || typeIsText(type)) ||
         !fkTypesEqual(type, second.table.columns[second.table.pk[0]!]!.type)
       ) return null;
-      target = { pk, on: edge.on };
-      source = currentColumnCounts(this, driver, from);
-      targetStore = this.estimatorStore(second.db, second.table.name);
+      target = { pk, on: edge.on, source: from };
     }
 
     const only = !filter && !target;
@@ -6478,13 +6474,9 @@ export class Engine {
     } else {
       // The index already enforces the correlation. Estimate the eligible PK
       // probes and hits in a full prefix, then apply the residual like LIMIT 1.
-      const calls = source ? ceilEstimateMultiplyDivide(entries, source.nonnullRows, source.rows) : entries;
-      const size = targetStore?.count();
-      let hits = calls;
-      if (size === 0n) hits = 0n;
-      else if (size != null && source?.ndv && size < source.ndv)
-        hits = ceilEstimateMultiplyDivide(calls, size, source.ndv);
-      const residual = this.estimatePredicateSelectivityWithStatistics(inner, filter);
+      const { calls, hits, residual, targetStore } = this.estimateExistencePrefix(
+        inner, driver, target, filter, entries,
+      );
       const visited = this.requiredEstimateInput(residual, 1n, entries, hits);
       const height = this.estimatorStore(driver.db, driver.table.name).height();
       addPlanUnit(probe, UNIT_STORAGE_ROW_READ, saturatingEstimateMultiply(visited, 2n));
@@ -6502,7 +6494,87 @@ export class Engine {
       }
       addPlanUnit(probe, UNIT_OPERATOR_EVAL, saturatingEstimateMultiply(tested, estimatorOperatorNodes(filter)));
     }
-    return { kind: "index", index, outerKey: key.probe, target, only, inner, filter, anti, probe };
+    return { kind: "index", index, outerKey: key.probe, innerKey: key.build, target, only, inner, filter, anti, probe };
+  }
+
+  // Share the first-match model between a typical probe and the least frequent
+  // listed key used to estimate coverage of an ordered outer scan.
+  private estimateExistencePrefix(
+    inner: SelectPlan,
+    driver: ScopeRel,
+    target: IndexedExistenceJoin["target"],
+    filter: RExpr | null,
+    entries: bigint,
+  ) {
+    const source = target ? currentColumnCounts(this, driver, target.source) : null;
+    const second = inner.rels[1];
+    const targetStore = second ? this.estimatorStore(second.db, second.tableName) : null;
+    const calls = source ? ceilEstimateMultiplyDivide(entries, source.nonnullRows, source.rows) : entries;
+    const size = targetStore?.count();
+    let hits = calls;
+    if (size === 0n) hits = 0n;
+    else if (size != null && source?.ndv && size < source.ndv)
+      hits = ceilEstimateMultiplyDivide(calls, size, source.ndv);
+    const residual = this.estimatePredicateSelectivityWithStatistics(inner, filter);
+    return { calls, hits, residual, targetStore };
+  }
+
+  private estimateOrderedExistence(
+    sp: SelectPlan,
+    scan: PlanEstimate,
+    target: bigint,
+  ): OrderedExistenceEstimate | null {
+    const joins = sp.phys.existenceJoins;
+    if (
+      !joins?.length || joins.length > 64 || !sp.filter || !sp.phys.pkOrdered ||
+      sp.phys.relBounds[0] !== null || sp.distinctOn || sp.groupKeys.length ||
+      !streamingScanEligible(sp) || scan.rows !== scan.logicalRows
+    ) return null;
+    const terms: RExpr[] = [];
+    estimatorFlattenBoolean(sp.filter, "and", terms);
+    if (terms.length !== joins.length) return null;
+    const outer = this.estimatePlanRelScope(sp.rels[0]!);
+    if (!outer || outer.table.pk.length !== 1) return null;
+    const pk = outer.table.pk[0]!;
+    if (!typeIsInteger(outer.table.columns[pk]!.type)) return null;
+    const keys = populationStatistics(this, outer, pk);
+    if (!keys || keys.analyzedRows !== scan.rows) return null;
+    const rank = primaryKeyRank(keys);
+    if (!rank) return null;
+
+    // One bit per predicate in evaluation order. Unlisted ranks have mask zero.
+    const ranks = new Map<bigint, bigint>();
+    let positives = 0n;
+    const probes: OrderedExistenceProbe[] = [];
+    for (const join of joins) {
+      if (join.kind !== "index" || join.outerKey !== pk || (!join.only && join.anti)) return null;
+      const driver = this.estimatePlanRelScope(join.inner.rels[0]!);
+      if (!driver) return null;
+      const fact = populationStatistics(this, driver, join.innerKey);
+      if (!fact || fact.mcv.reduce((n, entry) => n + entry.frequency, 0) !== fact.sampleNonNullRows)
+        return null;
+      if (!join.only && fact.mcv.length) {
+        // Frequencies are descending. Avoid treating one rounded-up survivor
+        // in the smallest prefix as evidence that every key will pass.
+        const entries = BigInt(fact.mcv[fact.mcv.length - 1]!.frequency);
+        const { hits, residual } = this.estimateExistencePrefix(
+          join.inner, driver, join.target, join.filter, entries,
+        );
+        if (estimateSelectivity(residual, hits) <= 1n) return null;
+      }
+      const bit = 1n << BigInt(probes.length);
+      if (!join.anti) positives |= bit;
+      const pages = this.estimatorIndexStore(driver.db, driver.table.name, join.index.nameKey).height();
+      probes.push({ bit, join, pages: BigInt(pages), matches: 0n, misses: 0n });
+      for (const { value: { value } } of fact.mcv) {
+        if (value.kind !== "int") return null;
+        const pos = rank(value.int);
+        if (pos === undefined) continue;
+        const index = sp.phys.pkReverse ? scan.rows + 1n - pos : pos;
+        ranks.set(index, (ranks.get(index) ?? 0n) | bit);
+      }
+    }
+    return orderedExistencePrefix(ranks, positives, probes, scan.rows, sp.limit === 0n ? 0n : target);
   }
 
   private estimateColumnStatistics(
@@ -7650,6 +7722,7 @@ export class Engine {
         ? leafEstimatedPlan(emptyPlanEstimate(whereContradiction(sp) ? 0n : 1n))
         : this.estimateJoinTree(sp, sp.rels.length, ctx);
     let streamedGroups: bigint | null = null;
+    let ordered: OrderedExistenceEstimate | null = null;
     if (
       sp.limit !== null &&
       !sp.distinct &&
@@ -7659,8 +7732,9 @@ export class Engine {
         this.windowTopNEligible(sp))
     ) {
       let target = saturatingEstimateAdd(sp.limit, sp.offset ?? 0n);
+      if (sp.phys.existenceJoins) ordered = this.estimateOrderedExistence(sp, plan.root, target);
       const selectivity =
-        sp.filter === null ? null : this.estimatePredicateSelectivityWithStatistics(sp, sp.filter);
+        ordered || sp.filter === null ? null : this.estimatePredicateSelectivityWithStatistics(sp, sp.filter);
       if (sp.distinctOn > 0) {
         // One survivor starts the last run. Earlier runs consume their average length.
         if (sp.limit === 0n) target = 0n;
@@ -7682,7 +7756,7 @@ export class Engine {
         selectivity === null
           ? target
           : this.requiredEstimateInput(selectivity, target, plan.root.rows, plan.root.logicalRows);
-      this.capStreamingScanEstimate(plan, sp, cap);
+      this.capStreamingScanEstimate(plan, sp, ordered?.pulled ?? cap);
       if (sp.phys.nearest !== null) {
         addPlanUnit(plan.root, UNIT_INDEX_FETCH, plan.root.rows);
         addPlanUnit(
@@ -7708,7 +7782,10 @@ export class Engine {
       capHostSetEstimate(plan, sp, cap);
     }
     const filter = postJoinFilter(sp);
-    if (filter !== null) {
+    if (ordered) {
+      const { rows, logicalRows, units } = ordered.filter;
+      plan = wrapEstimatedPlan(plan, rows, logicalRows, units);
+    } else if (filter !== null) {
       const inputRows = plan.root.rows;
       const logicalRows = estimateSelectivity(
         this.estimatePredicateSelectivityWithStatistics(sp, filter),
@@ -52245,13 +52322,94 @@ type IndexedExistenceJoin = {
   kind: "index";
   index: IndexBound;
   outerKey: number;
-  target: { pk: PkBound; on: RExpr } | null;
+  innerKey: number;
+  target: { pk: PkBound; on: RExpr; source: number } | null;
   only: boolean;
   inner: SelectPlan;
   filter: RExpr | null;
   anti: boolean;
   probe: PlanEstimate;
 };
+
+function populationStatistics(engine: Engine, rel: ScopeRel, column: number): ColumnStatistics | null {
+  const fact = engine.estimatorColumnStatistics(rel.db, rel.table.name, column);
+  if (!fact || fact.stale || BigInt(fact.sampleRows) !== fact.analyzedRows ||
+      engine.estimatorStore(rel.db, rel.table.name).count() !== fact.analyzedRows) return null;
+  return fact;
+}
+
+function primaryKeyRank(fact: ColumnStatistics): ((key: bigint) => bigint | undefined) | null {
+  if (BigInt(fact.mcv.length) === fact.analyzedRows) {
+    // Unique keys occur once each, so MCV tie order is ascending key order.
+    const ranks = new Map<bigint, bigint>();
+    for (const { value: { value } } of fact.mcv) {
+      if (value.kind !== "int") return null;
+      ranks.set(value.int, BigInt(ranks.size + 1));
+    }
+    return (key) => ranks.get(key);
+  }
+  const low = fact.histogram[0]?.value;
+  const high = fact.histogram[fact.histogram.length - 1]?.value;
+  if (low?.kind !== "int" || high?.kind !== "int" || high.int - low.int + 1n !== fact.analyzedRows)
+    return null;
+  return (key) => key < low.int || key > high.int ? undefined : key - low.int + 1n;
+}
+
+type OrderedExistenceProbe = {
+  bit: bigint;
+  join: IndexedExistenceJoin;
+  pages: bigint;
+  matches: bigint;
+  misses: bigint;
+};
+
+type OrderedExistenceEstimate = { pulled: bigint; filter: PlanEstimate };
+
+// Walk only the union of listed ranks and the gaps between them. After
+// reaching the LIMIT, only the whole intersection's cardinality can change.
+function orderedExistencePrefix(
+  ranks: Map<bigint, bigint>,
+  positives: bigint,
+  probes: OrderedExistenceProbe[],
+  rows: bigint,
+  target: bigint,
+): OrderedExistenceEstimate {
+  let pulled = 0n;
+  let filter = emptyPlanEstimate();
+  const visit = (count: bigint, mask: bigint): void => {
+    if (!count) return;
+    if (mask === positives) filter.logicalRows += count;
+    if (filter.rows >= target) return;
+    if (mask === positives) {
+      if (count > target - filter.rows) count = target - filter.rows;
+      filter.rows += count;
+    }
+    pulled += count;
+    for (const probe of probes) {
+      const match = (mask & probe.bit) !== 0n;
+      if (match) probe.matches += count;
+      else probe.misses += count;
+      if (match === probe.join.anti) break;
+    }
+  };
+  let last = 0n;
+  for (const pos of [...ranks.keys()].sort((a, b) => Number(a - b))) {
+    visit(pos - last - 1n, 0n);
+    visit(1n, ranks.get(pos)!);
+    last = pos;
+  }
+  visit(rows - last, 0n);
+  // AND nodes run per input. Short-circuiting skips the remaining EXISTS
+  // and NOT operators along with their probes.
+  addPlanUnit(filter, UNIT_OPERATOR_EVAL, saturatingEstimateMultiply(BigInt(probes.length - 1), pulled));
+  for (const probe of probes) {
+    filter = addPlanEstimates(filter, repeatPlanEstimate(probe.join.probe, probe.matches));
+    addPlanUnit(filter, UNIT_PAGE_READ, saturatingEstimateMultiply(probe.pages, probe.misses));
+    const reached = probe.matches + probe.misses;
+    addPlanUnit(filter, UNIT_OPERATOR_EVAL, saturatingEstimateMultiply(probe.join.anti ? 2n : 1n, reached));
+  }
+  return { pulled, filter };
+}
 
 // An index entry always pays a fetch. An independent PK lookup pays
 // one only when it descends below the root, even on a miss.

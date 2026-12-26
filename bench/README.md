@@ -147,6 +147,8 @@ case exercises both predicates of `issues_blocked` with 64 dependencies
 per issue, including a rejected first candidate.
 
 `bench:first_match` reruns that query with and without `ANALYZE`.
+It compares estimated and actual outer rows for the first page, a
+descending page and a second page that exhausts the scan.
 It also tests semi-joins and anti-joins with a qualifying child in
 position 2 or 64. Each run checks the answers and all three native
 profiles, then reports the selected method, estimate, actual cost,

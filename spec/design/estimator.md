@@ -836,6 +836,50 @@ stream applies §8.2's deterministic final-step prefix model while retaining its
 subtree, base materialization, and hash-build work. Consequently estimates are computed over a
 complete candidate pipeline rather than by blindly adding immutable logical-node estimates.
 
+#### Ordered existence filters
+
+For a streaming LIMIT over a full, single-table scan ordered by its
+single signed-integer primary key, use key positions when the following
+evidence is available. Exclude DISTINCT, grouping, aggregation and windows.
+This refines the selected pipeline's estimates only. The scan has no
+other restriction from which to derive an alternative bound.
+
+* Require a fresh, whole-population ANALYZE of the outer key. If its
+  most-common-values (MCV) list contains every key, rank the sorted keys
+  directly. Otherwise require the histogram endpoints to span exactly
+  the current row count in consecutive integer values. The primary key
+  is unique and non-NULL, so the one-based position is key minus minimum
+  plus one. Use overflow-safe comparisons and ignore out-of-domain keys.
+  Reverse ranks for descending scans.
+* Require the whole WHERE to be a conjunction of at most 64 selected
+  [indexed existence joins](#existence-join-estimates) on that key.
+  Each driver correlation column needs a fresh complete MCV list,
+  covering every non-NULL row of the table. A key-only predicate can
+  be positive or negative. For a probe with a residual or a joined
+  target, admit only positive EXISTS. Apply the first-match model's
+  PK coverage and residual selectivity to the **smallest** non-NULL
+  frequency instead of the average prefix. Require more than one
+  estimated survivor even there before treating all listed keys as
+  likely matches. This avoids inferring coverage from a single rounded-up
+  survivor. Empty lists give no matches. Within-key correlations are
+  unknown. Use these predictions only for estimates, never for pruning.
+* If any condition fails, retain the ordinary filtered LIMIT model.
+  Otherwise intersect positive ranks and exclude negative ranks in
+  conjunct evaluation order. Gaps require no enumeration. Charge a
+  search for each reached predicate and the remaining per-invocation
+  index work only for a listed key. A rejected row skips later probes.
+  Charge one outer operator evaluation for each reached EXISTS and
+  one more for its NOT, if present. Retain the ordinary estimate of
+  one evaluation per AND node per scan input.
+* Pull through the rank of survivor `OFFSET + LIMIT` (saturated), or
+  the entire input if there are too few. With LIMIT zero pull nothing.
+  The Filter's physical rows are the survivors in that prefix and its
+  logical count is the whole intersection. Apply OFFSET and LIMIT once
+  to the physical output as usual. Keep the computation bounded by the
+  statistics lists, independent of key distance or table size.
+
+#### Other streaming and attribution rules
+
 For an ordered scan feeding `DISTINCT ON`, take the estimated rows surviving the filter
 `S` before capping the scan and the §7 group count `G` on those rows. For a positive
 limit the requested group count `T` is the saturated sum of offset and limit. A zero
@@ -853,7 +897,8 @@ EXPLAIN and adds no Sort node.
 
 The following attribution rules close the remaining current-plan shapes:
 
-- a residual `Filter` applies the complete predicate once to the logical input population, caps the
+- except for [ordered existence filters](#ordered-existence-filters), a residual `Filter` applies
+  the complete predicate once to the logical input population, caps the
   result by rows physically delivered by its child, and adds expression work for the child rows. In
   a join with a stage-2 pushdown ([planner.md](planner.md) §3.2) the Filter's predicate is the
   residual only (no Filter node when it is empty);
