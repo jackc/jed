@@ -10,7 +10,7 @@ import type { GroupKey } from "./group_output.ts";
 import type { PNode, PackedLeaf } from "./pmap.ts";
 import type { GroupFold } from "./typed_chain.ts";
 import type { GroupIndex } from "./typed_group_keys.ts";
-import { isInteger } from "./types.ts";
+import { isInteger, maxOf, minOf } from "./types.ts";
 
 type Fold = Extract<GroupFold, { kind: "integer" }>;
 type Input = {
@@ -23,8 +23,13 @@ type Input = {
 };
 type Predicate = (node: PNode, i: number) => boolean | null;
 
-type Key = Extract<GroupKey, { kind: "integer" }>;
-type Pair = { col: number; slot: Float64Array; keys: Key; values: Float64Array };
+type KeyPart = {
+  col: number;
+  slot: Float64Array;
+  keys: Extract<GroupKey, { kind: "integer" }>;
+  values: Float64Array;
+  bucket?: (source: Float64Array, rows: Uint8Array, kept: number) => Float64Array | null;
+};
 const MAX_EXACT_WINDOWS = 64;
 type Exact = {
   fold: Extract<GroupFold, { kind: "numeric" }>;
@@ -33,7 +38,11 @@ type Exact = {
 };
 type Apply = (x: number, y: number) => number;
 type Atom = { col: number } | { literal: number };
-type IntegerSeries = { first: Atom; steps: { apply: Apply; right: Atom }[]; cost: bigint };
+type IntegerSeries = {
+  first: Atom;
+  steps: { apply: Apply; right: Atom; wideAdd: boolean }[];
+  cost: bigint;
+};
 
 function series(expr: RExpr, types: ColType[]): IntegerSeries | null {
   function atom(e: RExpr): Atom | null {
@@ -53,7 +62,11 @@ function series(expr: RExpr, types: ColType[]): IntegerSeries | null {
     const p = integerOp(expr);
     const right = atom(expr.rhs);
     if (!p?.apply || !right) return null;
-    steps.push({ apply: p.apply, right });
+    const wideAdd =
+      expr.op === "add" &&
+      Number(minOf(expr.result)) <= Number.MIN_SAFE_INTEGER &&
+      Number(maxOf(expr.result)) >= Number.MAX_SAFE_INTEGER;
+    steps.push({ apply: p.apply, right, wideAdd });
     cost += p.cost;
     expr = expr.lhs;
   }
@@ -95,38 +108,62 @@ function load(
   return true;
 }
 
+// Keep the source window intact for another key or aggregate over the
+// same column. A sparse selection only needs values at surviving positions.
+function keyWindow(
+  key: KeyPart,
+  packed: PackedLeaf,
+  first: number,
+  end: number,
+  rows: Uint8Array,
+  kept: number,
+  meter: Meter,
+) {
+  const { col, values } = key;
+  if (kept * 2 >= end - first && decodeWindow(packed, col, first, end, values, meter))
+    return values;
+  const region = packed.narrowRegion(col);
+  for (let j = 0; j < kept; j++) {
+    const r = rows[j]!;
+    const x = region
+      ? narrowSlot(region, packed.payload, first + r)
+      : packed.numSlot(first + r, col);
+    if (Number.isNaN(x)) return null;
+    values[r] = x;
+  }
+  return values;
+}
+
 class IntegerGroups {
   private readonly decoded = new Float64Array(INTEGER_BATCH);
   readonly recent = new Uint32Array(4096);
   readonly rows = new Uint8Array(INTEGER_BATCH);
   readonly ids = new Uint32Array(INTEGER_BATCH);
   readonly inputs: Input[] = [];
-  star?: Fold;
-  pair?: Pair;
+  readonly stars: Fold[] = [];
+  pair?: KeyPart;
   readonly exact: Exact[] = [];
   decimalWork = 0;
   private readonly scratch = new Float64Array(INTEGER_BATCH);
   filter: ReturnType<typeof bindSelection> = null;
   filterCost: bigint | null = null;
 
-  private readonly key: number;
-  private readonly keys: Extract<GroupKey, { kind: "integer" }>;
-  private readonly slot: Float64Array;
+  private readonly key: KeyPart;
   private readonly groups: GroupIndex;
   private readonly create: () => number;
 
-  constructor(
-    key: number,
-    keys: Extract<GroupKey, { kind: "integer" }>,
-    slot: Float64Array,
-    groups: GroupIndex,
-    create: () => number,
-  ) {
+  constructor(key: KeyPart, groups: GroupIndex, create: () => number) {
     this.key = key;
-    this.keys = keys;
-    this.slot = slot;
     this.groups = groups;
     this.create = create;
+  }
+
+  // The selected window may already hold a key column. Otherwise keyWindow
+  // filled its own scratch, once even when both parts use the same column.
+  private keyValues(c: number) {
+    if (c === this.key.col) return this.key.values;
+    if (c === this.pair?.col) return this.pair.values;
+    return undefined;
   }
 
   batch(
@@ -138,8 +175,8 @@ class IntegerGroups {
     meter: Meter,
     replace: (delta: number) => boolean,
   ) {
-    const { key, keys, slot, groups, recent, ids } = this;
-    const region = packed.narrowRegion(key);
+    const { key, pair, groups, recent, ids } = this;
+    const { keys, slot } = key;
     this.filterCost = null;
     let kept = this.filter ? this.filter.select(packed, first, end, meter) : -1;
     const cached = kept >= 0 ? this.filter : null;
@@ -156,40 +193,63 @@ class IntegerGroups {
         rows[kept++] = i - first;
       }
     }
-    const dense = kept * 2 >= end - first;
-    const pair = this.pair;
-    if (pair && !decodeWindow(packed, pair.col, first, end, pair.values, meter)) return -1;
     this.decimalWork = 0;
+    if (!kept) return 0;
+    const dense = kept * 2 >= end - first;
+    const left =
+      cached?.inputs.get(key.col) ?? keyWindow(key, packed, first, end, rows, kept, meter);
+    if (!left) return -1;
+    const right =
+      pair &&
+      (pair.col === key.col
+        ? left
+        : (cached?.inputs.get(pair.col) ?? keyWindow(pair, packed, first, end, rows, kept, meter)));
+    if (pair && !right) return -1;
+    // Dispatch and check expressions once per window. Stored keys can go
+    // straight to the same group lookup with no per-row arithmetic tests.
+    const xs = key.bucket ? key.bucket(left, rows, kept) : left;
+    const ys = pair?.bucket ? pair.bucket(right!, rows, kept) : right;
+    if (!xs || (pair && !ys)) return -1;
     for (const { fold, input, values } of this.exact) {
       if (!fold.first) continue;
-      const saved = "col" in input.first && cached?.inputs.get(input.first.col);
+      const saved =
+        "col" in input.first &&
+        (cached?.inputs.get(input.first.col) ?? this.keyValues(input.first.col));
       if (saved) values.set(saved);
       else if (!load(packed, input.first, first, end, values, meter)) return -1;
       for (const step of input.steps) {
-        if (!load(packed, step.right, first, end, this.scratch, meter)) return -1;
+        const rhs =
+          ("col" in step.right &&
+            (cached?.inputs.get(step.right.col) ?? this.keyValues(step.right.col))) ||
+          this.scratch;
+        if (rhs === this.scratch && !load(packed, step.right, first, end, rhs, meter)) return -1;
+        // The SQL result covers every exact JS integer. Adding a finite
+        // slot to the NULL sentinel (+Infinity) preserves NULL. Decline
+        // at the first inexact prefix, even if a later step could cancel it.
+        if (step.wideAdd) {
+          for (let j = 0; j < kept; j++) {
+            const r = rows[j]!;
+            const x = values[r]! + rhs[r]!;
+            if (!Number.isSafeInteger(x) && x !== NULL_INTEGER) return -1;
+            values[r] = x;
+          }
+          continue;
+        }
         for (let j = 0; j < kept; j++) {
           const r = rows[j]!;
           if (values[r] === NULL_INTEGER) continue;
-          const x = step.apply(values[r]!, this.scratch[r]!);
+          const x = step.apply(values[r]!, rhs[r]!);
           if (Number.isNaN(x)) return -1;
           values[r] = x;
         }
       }
     }
-    const keyBatch =
-      cached?.inputs.get(key) ??
-      (dense && decodeWindow(packed, key, first, end, this.decoded, meter) ? this.decoded : null);
     for (let j = 0; j < kept; j++) {
-      const i = first + rows[j]!;
-      const x = keyBatch
-        ? keyBatch[rows[j]!]!
-        : region
-          ? narrowSlot(region, packed.payload, i)
-          : packed.numSlot(i, key);
-      if (Number.isNaN(x)) return -1;
+      const r = rows[j]!;
+      const x = xs[r]!;
+      const y = ys ? ys[r]! : 0;
       // Mix high bits for strided keys. Infinity (NULL) is distinct
       // from every integer, including zero, even on a cache collision.
-      const y = pair ? pair.values[rows[j]!]! : 0;
       const bucket = pair
         ? (Math.imul(x, 257) ^ y) & 4095
         : (x ^ (Math.imul((x + 2048) >> 12, 0x9e3779b1) >>> 4)) & 4095;
@@ -214,15 +274,16 @@ class IntegerGroups {
     }
     // All necessary groups are admitted. The output columns can no
     // longer move during this batch, so borrow each typed array once.
-    if (this.star) {
-      const values = this.star.values;
+    // A repeated COUNT(*) (e.g. in HAVING) has its own output and charge.
+    for (const star of this.stars) {
+      const values = star.values;
       for (let j = 0; j < kept; j++) values[ids[j]!]!++;
     }
     for (const input of this.inputs) {
       const c = input.col;
-      let saved = cached?.inputs.get(c) ?? input.saved;
+      let saved = cached?.inputs.get(c) ?? this.keyValues(c) ?? input.saved;
       const run = saved ? null : packed.narrowRegion(c);
-      if (!saved && c !== key && dense && decodeWindow(packed, c, first, end, this.decoded, meter))
+      if (!saved && dense && decodeWindow(packed, c, first, end, this.decoded, meter))
         saved = this.decoded;
       const count = input.count?.values;
       const sum = input.sumInt?.values;
@@ -231,14 +292,11 @@ class IntegerGroups {
       for (let j = 0; j < kept; j++) {
         const id = ids[j]!;
         const i = first + rows[j]!;
-        const x =
-          c === key
-            ? keys.values[id]!
-            : saved
-              ? saved[rows[j]!]!
-              : run
-                ? narrowSlot(run, packed.payload, i)
-                : packed.numSlot(i, c);
+        const x = saved
+          ? saved[rows[j]!]!
+          : run
+            ? narrowSlot(run, packed.payload, i)
+            : packed.numSlot(i, c);
         if (Number.isNaN(x)) return -1;
         if (x === NULL_INTEGER) continue;
         if (count) count[id]!++;
@@ -264,24 +322,54 @@ export function bindIntegerGroups(
   slots: (Float64Array | undefined)[],
   create: () => number,
 ) {
-  const slot = slots[0];
-  if (plan.groupKeys.length < 1 || plan.groupKeys.length > 2 || plan.groupExprs.length || !slot)
-    return null;
-  const keys = groups.columns()[0];
-  if (keys?.kind !== "integer") return null;
+  if (plan.groupKeys.length < 1 || plan.groupKeys.length > 2) return null;
   const integer = (col: number) => {
     const t = types[col];
     return t?.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar);
   };
-  const key = plan.groupKeys[0]!;
-  if (!integer(key)) return null;
-  const result = new IntegerGroups(key, keys, slot, groups, create);
+  const columns = groups.columns();
+  function bindKey(part: number): KeyPart | null {
+    const keys = columns[part],
+      slot = slots[part];
+    if (keys?.kind !== "integer" || !slot) return null;
+    let col = plan.groupKeys[part]!;
+    let bucket: KeyPart["bucket"];
+    if (col >= types.length) {
+      const expr = plan.groupExprs[col - types.length];
+      if (
+        expr?.kind !== "arith" ||
+        (expr.op !== "div" && expr.op !== "mod") ||
+        expr.lhs.kind !== "column" ||
+        expr.rhs.kind !== "constInt"
+      )
+        return null;
+      const apply = integerOp(expr)?.apply;
+      const divisor = Number(expr.rhs.value);
+      if (!apply || !Number.isSafeInteger(divisor)) return null;
+      const projected = new Float64Array(INTEGER_BATCH);
+      bucket = (source, rows, kept) => {
+        for (let j = 0; j < kept; j++) {
+          const r = rows[j]!;
+          const x = source[r]!;
+          const v = x === NULL_INTEGER ? x : apply(x, divisor);
+          if (Number.isNaN(v)) return null;
+          projected[r] = v;
+        }
+        return projected;
+      };
+      col = expr.lhs.index;
+    }
+    return integer(col)
+      ? { col, keys, slot, bucket, values: new Float64Array(INTEGER_BATCH) }
+      : null;
+  }
+  const key = bindKey(0);
+  if (!key) return null;
+  const result = new IntegerGroups(key, groups, create);
   if (plan.groupKeys.length === 2) {
-    const col = plan.groupKeys[1]!,
-      keys = groups.columns()[1],
-      slot = slots[1];
-    if (!integer(col) || keys?.kind !== "integer" || !slot) return null;
-    result.pair = { col, keys, slot, values: new Float64Array(INTEGER_BATCH) };
+    const pair = bindKey(1);
+    if (!pair) return null;
+    result.pair = pair;
   }
   let windows = 0;
   for (let i = 0; i < folds.length; i++) {
@@ -303,8 +391,7 @@ export function bindIntegerGroups(
     }
     if (f.kind !== "integer") return null;
     if (f.op === "countStar") {
-      if (result.star) return null;
-      result.star = f;
+      result.stars.push(f);
       continue;
     }
     const operand = plan.aggSpecs[i]!.operand;

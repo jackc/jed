@@ -4809,3 +4809,10 @@ and physical path. A two-byte integer control requires a packed reduction on
 100,000 values, 200,000 encoded payload bytes and zero materialized input
 rows. Also require 1,000 hash probes and an ordered index join stopping after
 ten outer rows in the corresponding controls.
+
+For `group_by_agg` and `group_by_agg_multi_key`, require one million
+inputs to direct packed or typed grouping without scratch rows. The
+large fixture uses four bytes per value in these integer columns. Decode
+`amount` once for the quotient and sum, plus `customer_id` once for the
+two-key query. The separate `full_scan_egroup_shared` benchmark exercises
+a selective scan with signed division, NULL buckets and a nullable sum.

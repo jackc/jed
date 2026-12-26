@@ -7799,15 +7799,15 @@ impl PackedLeaf {
     /// Group keys and operands use the full signed domain. Patch the
     /// validated, sorted exception list once per window, not once per row.
     /// A decoded i64::MAX in an eight-byte column still needs is_null().
+    /// Return the encoded bytes for this window, including its exceptions.
     pub(crate) fn decode_group_integers(
         &self,
         c: usize,
         r: std::ops::Range<usize>,
         out: &mut [i64],
-    ) -> bool {
-        let Some(run) = self.integer_window(c, r.clone(), true) else {
-            return false;
-        };
+    ) -> Option<usize> {
+        let run = self.integer_window(c, r.clone(), true)?;
+        let mut payload = run.bytes.len();
         debug_assert_eq!(r.len(), out.len());
         run.decode(out);
         if let RegionDir::For {
@@ -7823,13 +7823,14 @@ impl PackedLeaf {
                     break;
                 }
                 if i >= r.start {
+                    payload += 2 + width;
                     let at = bodies + k * width;
                     out[i - r.start] =
                         be_uint(&p[at..at + width]).wrapping_sub(1 << (8 * width - 1)) as i64;
                 }
             }
         }
-        true
+        Some(payload)
     }
 
     fn integer_window(
@@ -14072,7 +14073,11 @@ mod tests {
                     let span = start..start + len;
                     let bits = packed.integer_nulls(c, span.clone());
                     let mut xs = [0; 256];
-                    assert!(packed.decode_group_integers(c, span.clone(), &mut xs[..len]));
+                    assert!(
+                        packed
+                            .decode_group_integers(c, span.clone(), &mut xs[..len])
+                            .is_some()
+                    );
                     // MAX and NULL decode to the same word. Only the
                     // separate bitmap can distinguish them reliably.
                     for (j, row) in rows[span].iter().enumerate() {

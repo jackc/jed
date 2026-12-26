@@ -138,6 +138,22 @@ func (p *pathCapture) newLeafCoverage() *leafCoverage {
 	return &leafCoverage{}
 }
 
+// A typed input is loaded once per window, before any of its consumers.
+// A patched run or a reconstructed key has no single payload width.
+func (c *leafCoverage) integerWindow(r *paxRegion, rows int) {
+	c.runs++
+	c.decoded += int64(rows)
+	if r.elided || r.exc != nil {
+		c.bytes = -1
+	} else if c.bytes >= 0 {
+		width := r.width
+		if r.isFOR {
+			width = int(r.forBW)
+		}
+		c.bytes += int64(rows * width)
+	}
+}
+
 func (c *leafCoverage) measure(f leafFold, path string) leafFold {
 	if c == nil || f == nil {
 		return f

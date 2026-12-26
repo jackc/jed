@@ -6,7 +6,8 @@ import "math/bits"
 // input slots with the aggregate operands.
 type packedGroupKeys struct {
 	typedExpressions
-	keys typedGroupKeys
+	keys     typedGroupKeys
+	coverage *leafCoverage
 }
 
 func bindPackedGroupKeys(plan *selectPlan, types []colType, env *evalEnv) *packedGroupKeys {
@@ -177,6 +178,33 @@ func (k *typedGroupKeys) evaluate(b *typedBatch, active *[4]uint64) bool {
 		if x.text != nil {
 			k.payload += x.text.payload
 		}
+	}
+	return true
+}
+
+// A recurring, fully selected bucket can go straight from its input to
+// the group ordinal. Only provisional ordinals are written. On a miss
+// the regular probe handles admission, collisions and representative keys.
+func (d *denseGroups) knownBuckets(k *packedGroupKeys) bool {
+	if d.slots == nil || d.hash != nil {
+		return false
+	}
+	root := k.keys.roots[0]
+	if root.divisor == 0 || root.op != opDiv || len(k.inputs) != 1 || root.left != k.inputs[0].expr {
+		return false
+	}
+	input := &k.batch.columns[root.left.slot]
+	if input.class != layoutInt32 || input.nulls != [typedBatchRows / 8]byte{} {
+		return false
+	}
+	divisor := int32(root.divisor)
+	for i, n := range input.i32[:k.batch.rows] {
+		word := integerWord(int64(n/divisor), 8)
+		slot := &d.slots[word&(denseKeySlots-1)]
+		if slot.id == 0 || slot.word != word {
+			return false
+		}
+		d.ids[i] = int(slot.id) - 1
 	}
 	return true
 }

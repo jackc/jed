@@ -181,3 +181,120 @@ SELECT k,sum(v*2) FROM tx GROUP BY k ORDER BY k LIMIT 1
 # max_cost: 80
 statement error 54P01
 SELECT k,sum(price)::text,avg(price)::text,count(price) FROM tx GROUP BY k ORDER BY k
+
+# Bucket and total share a source. Check NULL validity, signed truncation,
+# two different key inputs and a quotient and remainder of the same input.
+statement ok
+CREATE TABLE bucket (id integer PRIMARY KEY, k integer, v integer)
+
+statement ok
+INSERT INTO bucket VALUES (1,1,-2147483647-1),(2,-1,-31),(3,-1,-37),(4,NULL,4),(5,1,33),(6,1,NULL),(7,2,34),(8,NULL,-4),(9,1,37),(10,2,NULL),(11,1,0)
+
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query III nosort
+SELECT v/10,count(*),sum(v) FROM bucket GROUP BY v/10 ORDER BY v/10 NULLS LAST
+----
+-214748364
+1
+-2147483648
+-3
+2
+-68
+0
+3
+0
+3
+3
+104
+NULL
+2
+NULL
+
+# max_cost: 10000
+query IIII nosort
+SELECT k%3,v/10,count(*),sum(v) FROM bucket WHERE id>1 GROUP BY k%3,v/10 ORDER BY k%3 NULLS LAST,v/10 NULLS LAST
+----
+-1
+-3
+2
+-68
+1
+0
+1
+0
+1
+3
+2
+70
+1
+NULL
+1
+NULL
+2
+3
+1
+34
+2
+NULL
+1
+NULL
+NULL
+0
+2
+0
+
+# max_cost: 10000
+query IIII nosort
+SELECT v%3,v/(-10),count(*),sum(v) FROM bucket GROUP BY v%3,v/(-10) ORDER BY v%3 NULLS LAST,v/(-10) NULLS LAST
+----
+-2
+214748364
+1
+-2147483648
+-1
+0
+1
+-4
+-1
+3
+2
+-68
+0
+-3
+1
+33
+0
+0
+1
+0
+1
+-3
+2
+71
+1
+0
+1
+4
+NULL
+NULL
+2
+NULL
+
+# The predicate excludes the minimum integer before division.
+# max_cost: 10000
+query III nosort
+SELECT v/(-1),count(*),sum(v) FROM bucket WHERE id>1 GROUP BY v/(-1) ORDER BY v/(-1) LIMIT 3
+----
+-37
+1
+37
+-34
+1
+34
+-33
+1
+33
+
+statement error 22003
+SELECT v/(-1),count(*),sum(v) FROM bucket GROUP BY v/(-1)

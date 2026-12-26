@@ -253,7 +253,8 @@
 #   leaf_float_group — bare float grouping keys vs keys computed by adding zero.
 #   leaf_float_operand — native and promoted float arithmetic vs ordinary aggregation.
 #   leaf_operand — shared arithmetic operands vs an ordinary aggregate filter.
-#   leaf_expr_group — computed keys vs the same keys with a no-op aggregate filter.
+#   leaf_expr_group — computed keys vs a no-op aggregate filter, including shared
+#                     integer quotients, remainders and their original summands.
 #   leaf_multi_group — mixed key tuples vs equivalent expressions.
 #   leaf_text_group — stored text keys vs keys computed by appending empty text.
 #   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
@@ -7678,6 +7679,17 @@ def packed_group_queries(seed, shape)
       out << "# max_cost: 1000000"
       q(out, "IIIIII", "SELECT k,count(*)#{filter},count(k),sum(v),min(v),max(v) FROM t#{where} GROUP BY k ORDER BY k", counts)
     end
+    # The count and total share compact state until a late collision
+    # or a new block of groups requires ordinary ordinal lookup.
+    if shape == :dense && where.empty?
+      totals = exp.each_slice(8).flat_map do |key, n, *|
+        [key, n, key == "NULL" ? key : (key.to_i * n.to_i).to_s]
+      end
+      ["", " FILTER (WHERE TRUE)"].each do |filter|
+        out << "# max_cost: 1000000"
+        q(out, "III", "SELECT k/1,count(*)#{filter},sum(k) FROM t GROUP BY k/1 ORDER BY k/1", totals)
+      end
+    end
     next unless shape == :hash
 
     # Compare a hidden SUM with the same rank computed by adding zero.
@@ -7733,6 +7745,16 @@ def wide_group_queries(out, rng, str)
   ["", " FILTER (WHERE TRUE)"].each do |filter|
     out << "# max_cost: 1000000"
     q(out, "IIIIIDD", "SELECT k,count(*)#{filter},count(v),min(v),max(v),sum(v),avg(v) FROM wide_groups GROUP BY k ORDER BY k", expected)
+  end
+  # Neither a quotient above the exact number range nor a decoded maximum
+  # integer may alias a NULL. The aggregate still sees the original value.
+  divided = rows.group_by { |r| r[1]&.quo(3)&.truncate }
+  totals = divided.sort_by { |k, _| k || top + 1 }.flat_map do |k, members|
+    [k, members.size, k && members.sum { |r| r[1] }].map(&str)
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 1000000"
+    q(out, "IID", "SELECT k/3,count(*)#{filter},sum(k) FROM wide_groups GROUP BY k/3 ORDER BY k/3", totals)
   end
 end
 
@@ -8782,7 +8804,7 @@ def gen_leaf_expr_group(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.cte query.aggregates query.aggregate_filter query.having query.group_by query.group_by_expr query.order_by
-           query.order_by_expr query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic expr.decimal_arithmetic
+           query.order_by_expr query.order_by_keys query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic expr.decimal_arithmetic
            expr.case expr.like expr.text_concat func.casing func.abs types.i16 types.i32 types.i64 types.text types.f64 types.decimal cast.operator resource.cost_metering resource.cost_limit resource.query_memory null.three_valued]
   out = header(seed, req, "computed groups versus a no-op aggregate filter")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, n i32, x f64, v i32)")
@@ -8813,6 +8835,28 @@ def gen_leaf_expr_group(seed)
     out << "# max_cost: 1000000"
     q(out, "III", "SELECT #{key}, count(*), sum(n) FROM t GROUP BY #{key} ORDER BY #{key} NULLS LAST", expected)
   end
+  # Swap between one shared input and two different inputs. Signed
+  # remainder follows the dividend. Keep the original n for the sum.
+  source = seed.odd? ? "n" : "v"
+  keys = "#{source} % 5, n / (#{bucket_divisor})"
+  pairs = rows.select { |r| r[4] >= -25 }.group_by do |_, _, n, _, v|
+    [(seed.odd? ? n : v)&.remainder(5), n && n.quo(bucket_divisor).truncate]
+  end
+  expected = pairs.sort_by { |key, _| key.map { |x| x || Float::INFINITY } }.flat_map do |key, group|
+    values = group.filter_map { |r| r[2] }
+    [*key, group.size, values.empty? ? nil : values.sum].map(&str)
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 1048576"
+    sql = "SELECT #{keys}, count(*)#{filter}, sum(n) FROM t WHERE v >= -25 GROUP BY #{keys} ORDER BY #{keys}"
+    q(out, "IIII", sql, expected)
+  end
+  # Stop during grouping, before the LIMIT can return one finished bucket.
+  out << "# max_cost: 500"
+  out << "statement error 54P01"
+  out << "SELECT n/7, count(*), sum(n) FROM t GROUP BY n/7 LIMIT 1"
+  out << ""
   groups = kept.group_by { |_, s, n, x, _| [s&.downcase, n&.remainder(divisor), x && x * 0.5] }
   expected = groups.sort_by { |key, _| key.map { |a| [a.nil? ? 1 : 0, a] } }.flat_map do |key, rs|
     vs = rs.map(&:last)

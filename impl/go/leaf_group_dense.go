@@ -79,6 +79,7 @@ type denseGroups struct {
 	n           int // committed ordinals, including the imported prefix
 	blocks      []*denseBlock
 	committed   bool
+	fusedTotal  bool          // one signed input for COUNT(*) and SUM, without extrema
 	liveResults []denseResult // indexed by aggregate slot for overflow order
 	growth      int64         // actual change in decimal state bytes this batch
 	scratch     []*acc
@@ -203,6 +204,15 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 		c.values = c.values || spec.plan != planCount
 	}
 	p.bindLive(groups)
+	if len(d.stars) != 0 && len(d.columns) == 1 {
+		c := &d.columns[0]
+		d.fusedTotal = c.native != nil && c.native.class == layoutInt32 && c.values && len(c.decimals) == 0
+		for _, j := range c.specs {
+			if p.specs[j].plan != planCount && p.specs[j].plan != planSumInt {
+				d.fusedTotal = false
+			}
+		}
+	}
 }
 
 // The first batch exceeding the mask limit reuses its WHERE result. Only
@@ -360,6 +370,10 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 	d.committed = true
 	d.growth = 0
 	n := end - first
+	if d.fusedTotal && d.n <= typedBatchRows {
+		d.scatterTotal(n)
+		return nil
+	}
 	if len(d.stars) != 0 {
 		d.counts = d.counts.grow(d.n)
 		for j := 0; j < n; j += 64 {
@@ -484,6 +498,42 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 		}
 	}
 	return nil
+}
+
+// A single block needs one ordinal lookup per row for both accumulators.
+// Keep the ordinary states so crossing the first block or handing over to
+// spill needs no conversion. The caller bounds all integer SUM prefixes.
+func (d *denseGroups) scatterTotal(n int) {
+	c := &d.columns[0]
+	d.counts = d.counts.grow(d.n)
+	c.stats32 = c.stats32.grow(d.n)
+	counts, totals := d.counts[0], c.stats32[0]
+	values := c.native.i32[:n]
+	for j := 0; j < n; j += 64 {
+		keep := d.selected[j/64]
+		missing := leafBitmapWord(c.native.nulls[:], j)
+		if keep == math.MaxUint64 && missing == 0 {
+			for i, v := range values[j : j+64] {
+				id := d.ids[j+i]
+				counts[id]++
+				s := &totals[id]
+				s.count++
+				s.sum += int64(v)
+			}
+			continue
+		}
+		for ; keep != 0; keep &= keep - 1 {
+			bit := bits.TrailingZeros64(keep)
+			i := j + 63 - bit
+			id := d.ids[i]
+			counts[id]++
+			if missing>>bit&1 == 0 {
+				s := &totals[id]
+				s.count++
+				s.sum += int64(values[i])
+			}
+		}
+	}
 }
 
 // Exact signed integer operands include computed batch columns. At most

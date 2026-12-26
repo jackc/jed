@@ -176,7 +176,11 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 			if m.pendingTrips(p.charge) {
 				return false
 			}
-			k.load(l, first, rows)
+			k.loadMeasured(l, first, rows, k.coverage)
+			if p.dense != nil && p.kept == rows && p.dense.knownBuckets(k) {
+				p.dense.selected = survivors
+				return true
+			}
 			if !k.keys.evaluate(&k.batch, &survivors) {
 				return false
 			}

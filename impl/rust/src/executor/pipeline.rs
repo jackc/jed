@@ -648,7 +648,7 @@ impl IntegerProjection {
                 kreg: None,
             } if result.is_integer()
                 && (matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
-                    || matches!((op, &**rhs), (ArithOp::Mod, RExpr::ConstInt(n)) if *n > 0)) =>
+                    || matches!((op, &**rhs), (ArithOp::Div | ArithOp::Mod, RExpr::ConstInt(n)) if *n != 0 && *n != -1)) =>
             {
                 Some(Self {
                     left: IntegerInput::bind(lhs, types)?,
@@ -689,8 +689,8 @@ impl IntegerProjection {
             ArithOp::Add => x.checked_add(y),
             ArithOp::Sub => x.checked_sub(y),
             ArithOp::Mul => x.checked_mul(y),
+            ArithOp::Div => x.checked_div(y),
             ArithOp::Mod => x.checked_rem(y),
-            _ => unreachable!(),
         };
         z.filter(|&n| ty.in_range(n)).map(Some).ok_or(())
     }

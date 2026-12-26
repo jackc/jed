@@ -26,7 +26,9 @@ def gen_group_batch(seed)
   [["", rows], [" WHERE z>=0", rows.select { |r| r.last >= 0 }]].each do |where, subset|
     groups = subset.group_by { |row| row.values_at(1, 2) }
     ordered = groups.sort_by { |key, _| key.map { |v| [v.nil? ? 1 : 0, v] } }
-    [["v", ->(v, _, _) { v }], ["(v+w)*z-2", ->(v, w, z) { (v + w) * z - 2 if w }]].each do |operand, eval|
+    [["v", ->(v, _, _) { v }],
+     ["v+w+z", ->(v, w, z) { v + w + z if w }],
+     ["(v+w)*z-2", ->(v, w, z) { (v + w) * z - 2 if w }]].each do |operand, eval|
       expected = ordered.flat_map do |key, members|
         values = members.filter_map { |row| eval.call(*row.last(3)) }
         [*key, members.size, values.empty? ? nil : values.sum].map(&str) + [tlp_avg(values.sum, values.size)]

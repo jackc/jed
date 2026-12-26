@@ -44,6 +44,12 @@ func (c *batchColumn) floats(scratch []float64) []float64 {
 // The wide extrema and ordered decimal kernels share unsigned order words.
 func (c *batchColumn) order64(dst []uint64) {
 	// Grouping keys and integer AVG use the same full-width words.
+	if c.class == layoutInt32 {
+		for i, v := range c.i32[:len(dst)] {
+			dst[i] = integerWord(int64(v), 8)
+		}
+		return
+	}
 	if c.class != layoutInt64 {
 		for i := range dst {
 			dst[i] = integerWord(c.integer(i), 8)

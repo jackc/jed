@@ -200,14 +200,24 @@ export function integerOp(expr: RExpr) {
     (op !== "mul" &&
       op !== "add" &&
       op !== "sub" &&
-      !(op === "mod" && rhs.kind === "constInt" && rhs.value > 0n))
+      !((op === "mod" || op === "div") && rhs.kind === "constInt" && rhs.value !== 0n))
   )
     return null;
   const min = Number(minOf(result));
   const max = Number(maxOf(result));
+  if (op === "div" || op === "mod") {
+    // Both inputs are exact integers below 2^53 in magnitude. The rounding
+    // error of x/y is < 1/abs(y), too small to cross an integer boundary.
+    // The width check still catches a minimum signed value divided by -1.
+    const apply = (x: number, y: number) => {
+      const v = op === "div" ? Math.trunc(x / y) : x % y;
+      return v >= min && v <= max ? v : Number.NaN;
+    };
+    return { lhs, rhs, apply, cost: operatorCost(op) };
+  }
   const apply = (x: number, y: number) => {
     if (y === NULL_INTEGER) return NULL_INTEGER;
-    const v = op === "mul" ? x * y : op === "add" ? x + y : op === "mod" ? x % y : x - y;
+    const v = op === "mul" ? x * y : op === "add" ? x + y : x - y;
     return Number.isSafeInteger(v) && v >= min && v <= max ? v : Number.NaN;
   };
   return { lhs, rhs, apply, cost: operatorCost(op) };

@@ -883,4 +883,31 @@ fn execution_paths_dense_integer() {
     assert!(decode.calls > 1);
     assert_eq!(decode.rows, 10_000);
     assert_eq!(decode.decoded_bytes, 20_000);
+
+    // One decode feeds the predicate, up to two keys and the original
+    // aggregate operand. The logical plan still charges each expression.
+    for sql in [
+        "SELECT v/1000,count(*),sum(v) FROM t GROUP BY v/1000",
+        "SELECT v/1000,count(*),sum(v) FROM t WHERE v>=0 GROUP BY v/1000",
+        "SELECT v%3,v/1000,count(*),sum(v) FROM t GROUP BY v%3,v/1000",
+    ] {
+        let mut rows = s.query(sql, &[]).unwrap();
+        for row in &mut rows {
+            row.unwrap();
+        }
+        let stats = rows.stats();
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+        let group = stats
+            .paths
+            .iter()
+            .find(|p| p.path == "group/packed")
+            .unwrap();
+        assert_eq!((group.rows, group.materialized_rows), (10_000, 0));
+        let decode = stats
+            .paths
+            .iter()
+            .find(|p| p.path == "decode/integer")
+            .unwrap();
+        assert_eq!((decode.rows, decode.decoded_bytes), (10_000, 20_000));
+    }
 }

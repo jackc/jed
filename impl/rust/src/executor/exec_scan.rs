@@ -3567,7 +3567,8 @@ impl Engine {
                 let stop = end.min(i + 256 - (visited & 255));
                 if visited >= retry_at
                     && let Some(filter) = &mut selection
-                    && let Some((kept, cost)) = filter.select(node, i..stop, meter)
+                    && let Some((kept, cost)) =
+                        filter.select(node, i..stop, meter, self.paths.as_deref())
                 {
                     meter.charge(cost);
                     visited += stop - i;

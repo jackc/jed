@@ -11,6 +11,24 @@ mod text;
 const NULL: i64 = i64::MAX; // outside the admitted signed 16/32-bit domain
 type Mask = [u64; 4];
 
+// Record a decode only where the packed bytes are consumed. A later key
+// or reduction that borrows these slots does no additional decoder work.
+pub(super) fn decode(
+    packed: &crate::format::PackedLeaf,
+    col: usize,
+    span: Range<usize>,
+    out: &mut [i64],
+    log: Option<&paths::PathLog>,
+) -> bool {
+    let Some(bytes) = packed.decode_group_integers(col, span, out) else {
+        return false;
+    };
+    if let Some(log) = log {
+        log.record("decode/integer", out.len() as i64, 0, bytes as i64);
+    }
+    true
+}
+
 struct Input {
     col: usize,
     ty: ScalarType,
@@ -288,6 +306,7 @@ impl Selection {
         node: &Node,
         span: Range<usize>,
         meter: &Meter,
+        log: Option<&paths::PathLog>,
     ) -> Option<(usize, i64)> {
         let n = span.len();
         if meter.pending_trips(n as i64 * self.max_unit) {
@@ -302,8 +321,7 @@ impl Selection {
             let read = !input.values.is_empty();
             let bitmap = !read || input.ty.class_body_width() == 8;
             if let Some(p) = &node.packed
-                && (!read
-                    || p.decode_group_integers(input.col, span.clone(), &mut input.values[..n]))
+                && (!read || decode(p, input.col, span.clone(), &mut input.values[..n], log))
             {
                 input.nulls = bitmap.then(|| p.integer_nulls(input.col, span.clone()));
                 continue;

@@ -133,6 +133,15 @@ Dir.mktmpdir do |dir|
   rejected("changed totals") { BenchPaths.verify(path, "paths", {"x" => nodes}) }
   rejected("changed plan") { BenchPaths.verify(path, "plan_paths", {"x" => nodes}) }
   rejected("lost early join exit") { BenchPaths.check_control("join_inl_topn", [["join/index", 1, 1000, 0, -1]], "x") }
+  single = ["decode/integer", 1, 1_000_000, 0, 4_000_000]
+  pair = ["decode/integer", 1, 2_000_000, 0, 8_000_000]
+  group = ["group/typed", 1, 1_000_000, 0, -1]
+  BenchPaths.check_control("group_by_agg", [single, group], "x")
+  BenchPaths.check_control("group_by_agg_multi_key", [pair, group], "x")
+  rejected("unexpected bucket decode") { BenchPaths.check_control("group_by_agg", [pair, group], "x") }
+  rejected("lost direct grouping") do
+    BenchPaths.check_control("group_by_agg", [single, ["group/column", 1, 1_000_000, 1_000_000, -1]], "x")
+  end
   [paths * 2, [["bogus", 1, 1, 1, -1]], [["scan/point", 0, 1, 1, -1]],
    [["scan/point", 1, 1, 1, -2]]].each do |bad|
     rejected("invalid execution paths") { BenchPaths.check_paths(bad, "x") }

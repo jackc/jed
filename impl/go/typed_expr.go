@@ -29,7 +29,7 @@ type typedExpr struct {
 	branch      *typedBranch
 	slot        int
 	cost        int64 // per reached row, including both children
-	divisor     int64 // nonzero for same-width integer division proven safe at bind
+	divisor     int64 // nonzero for same-width division or remainder proven safe at bind
 	result      scalarType
 	op          binaryOp
 	left, right *typedExpr
@@ -199,7 +199,7 @@ func (p *typedExpressions) arithmetic(x *typedExpr, e *rExpr, types []colType, e
 		x.cost = operatorCost(e.op.catalogName()) + x.right.cost
 		// With a same-width numerator, only zero and -1 can trap.
 		// Literal and parameter slots are immutable for this execution.
-		if e.op == opDiv && layoutClasses[class].integer && e.result.isClass(class) &&
+		if (e.op == opDiv || e.op == opMod) && layoutClasses[class].integer && e.result.isClass(class) &&
 			p.batch.columns[x.left.slot].class == class && (e.rhs.kind == reConstInt || e.rhs.kind == reParam) {
 			d := p.batch.columns[x.right.slot].integer(0)
 			if d != -1 && e.result.InRange(d) {
@@ -257,6 +257,10 @@ func (p *typedExpressions) accepts(l *paxLeaf) bool {
 }
 
 func (p *typedExpressions) load(l *paxLeaf, first, rows int) {
+	p.loadMeasured(l, first, rows, nil)
+}
+
+func (p *typedExpressions) loadMeasured(l *paxLeaf, first, rows int, coverage *leafCoverage) {
 	p.batch.rows = rows
 	if p.batch.text != nil {
 		p.batch.text.reset(l, first)
@@ -292,6 +296,9 @@ func (p *typedExpressions) load(l *paxLeaf, first, rows int) {
 			continue
 		}
 		c.loadFixed(l, r, first, 0, rows)
+		if coverage != nil && layoutClasses[c.class].integer {
+			coverage.integerWindow(r, rows)
+		}
 	}
 }
 
@@ -415,11 +422,11 @@ func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn)
 		out.nulls = a.nulls
 		switch out.class {
 		case layoutInt16:
-			divideColumn(out.i16, a.i16, int16(x.divisor), active, &a.nulls)
+			divideColumn(out.i16, a.i16, int16(x.divisor), x.op, active, &a.nulls)
 		case layoutInt32:
-			divideColumn(out.i32, a.i32, int32(x.divisor), active, &a.nulls)
+			divideColumn(out.i32, a.i32, int32(x.divisor), x.op, active, &a.nulls)
 		case layoutInt64:
-			divideColumn(out.i64, a.i64, x.divisor, active, &a.nulls)
+			divideColumn(out.i64, a.i64, x.divisor, x.op, active, &a.nulls)
 		}
 		return out
 	}
@@ -498,19 +505,29 @@ func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn)
 
 // Keep the division in the input width. Costs are charged with the
 // expression as usual, independently of this choice of arithmetic.
-func divideColumn[T int16 | int32 | int64](out, in []T, d T, active *[4]uint64, nulls *[typedBatchRows / 8]byte) {
+func divideColumn[T int16 | int32 | int64](out, in []T, d T, op binaryOp, active *[4]uint64, nulls *[typedBatchRows / 8]byte) {
 	for j, word := range active {
 		live := word &^ binary.BigEndian.Uint64(nulls[8*j:])
 		if live == math.MaxUint64 {
 			x, y := in[64*j:64*j+64], out[64*j:64*j+64]
-			for i, n := range x {
-				y[i] = n / d
+			if op == opMod {
+				for i, n := range x {
+					y[i] = n % d
+				}
+			} else {
+				for i, n := range x {
+					y[i] = n / d
+				}
 			}
 			continue
 		}
 		for ; live != 0; live &= live - 1 {
 			i := 64*j + 63 - bits.TrailingZeros64(live)
-			out[i] = in[i] / d
+			if op == opMod {
+				out[i] = in[i] % d
+			} else {
+				out[i] = in[i] / d
+			}
 		}
 	}
 }

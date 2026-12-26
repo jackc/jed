@@ -1257,7 +1257,7 @@ fn scan_leaves(
     reverse: bool,
     variable: Option<&[bool]>,
     eager: Option<&[bool]>,
-    mut integers: Option<integer_groups::IntegerGroups>,
+    mut integers: Option<integer_groups::IntegerGroups<'_>>,
     meter: &mut Meter,
 ) -> Result<Option<i64>> {
     // A whole-table fold owns one group even if WHERE rejects every row.
@@ -1400,7 +1400,12 @@ pub(crate) fn direct(
     );
     let initial = meter.accrued;
     let integers = if !variable && !eager {
-        integer_groups::IntegerGroups::bind(plan, store.col_types(), &fold)
+        integer_groups::IntegerGroups::bind(
+            plan,
+            store.col_types(),
+            &fold,
+            env.exec.paths.as_deref(),
+        )
     } else {
         None
     };

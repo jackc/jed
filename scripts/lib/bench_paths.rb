@@ -25,6 +25,12 @@ module BenchPaths
   def check_control(name, paths, context)
     by_label = paths.to_h { |label, _, *counts| [label, counts] }
     case name
+    when "group_by_agg", "group_by_agg_multi_key"
+      inputs = name == "group_by_agg" ? 1_000_000 : 2_000_000
+      grouped = by_label["group/packed"] || by_label["group/typed"]
+      abort "lost direct grouping in #{context}" unless grouped&.take(2) == [1_000_000, 0] &&
+        !by_label.key?("fallback/group")
+      abort "unexpected bucket decode in #{context}" unless by_label["decode/integer"] == [inputs, 0, inputs * 4]
     when "full_scan_offset_u16_filter"
       abort "lost packed filter in #{context}" unless by_label["aggregate/packed"]&.take(2) == [100_000, 0] &&
         by_label["decode/integer"] == [100_000, 0, 200_000]

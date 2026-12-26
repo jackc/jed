@@ -180,7 +180,9 @@ impl Column {
             && let Some(p) = &node.packed
         {
             let mut xs = [0; 256];
-            if p.decode_group_integers(self.col, range.clone(), &mut xs[..range.len()]) {
+            if p.decode_group_integers(self.col, range.clone(), &mut xs[..range.len()])
+                .is_some()
+            {
                 for (j, &x) in xs[..range.len()].iter().enumerate() {
                     if (x != i64::MAX || !node.col_is_null(range.start + j, self.col))
                         && test.is_none_or(|t| t.passes(Some(x)))
@@ -341,7 +343,7 @@ impl WholeFold {
             return None;
         }
         let kept = if let Some(filter) = &mut self.selection {
-            let (kept, units) = filter.select(node, range.clone(), meter)?;
+            let (kept, units) = filter.select(node, range.clone(), meter, log)?;
             cost = units;
             for col in &mut self.columns {
                 if col.exact.is_some() {
@@ -502,6 +504,7 @@ impl Column {
             && kept * 2 >= range.len()
             && node.packed.as_ref().is_some_and(|p| {
                 p.decode_group_integers(self.col, range.clone(), &mut xs[..range.len()])
+                    .is_some()
             }) {
             Some(xs.as_slice())
         } else {

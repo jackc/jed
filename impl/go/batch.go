@@ -757,6 +757,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				groupedFold.reuse = sharedAggregates(fold.specs, nil, meter, true)
 				if native != nil {
 					path = "group/typed"
+					native.coverage = coverage
 					groupedFold.nativeKeys = native
 					groupedFold.initBatchIndex(&native.keys, &native.batch, gset.keyCols)
 				} else if len(keys) > 1 || expr != nil {

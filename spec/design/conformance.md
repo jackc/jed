@@ -644,6 +644,10 @@ optimization or a new evaluable query shape, add a NoREC relation for it** (an o
 a rewrite the planner cannot optimize), in the same change. A passing sweep that silently tests
 only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent caps").
 
+- **Integer grouping.** `leaf_expr_group` pairs a remainder and a quotient
+  from the same or different columns, and sums the original nullable
+  dividend. Compare direct grouping with an always-true aggregate filter
+  and independently computed results across memory, disk and forced spill.
 - **Streaming and grouped aggregates.** `unnest_fold` compares lateral integer arrays across a batch boundary with expression inputs. `late_join` compares pre-join exact totals to a computed-key join and checks PK-dependent grouping and substring predicates against equivalent expressions. Both run in memory and on disk.
 - **Covered today** (one scenario each): **pushdown** — point-lookup (`pk = K`) and range
   (`pk BETWEEN a AND b`) on an integer primary key; **limit** — `LIMIT` short-circuit, where the

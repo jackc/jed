@@ -23,6 +23,7 @@ func TestExecutionPaths(t *testing.T) {
 		{"SELECT amount FROM t ORDER BY id LIMIT 3", "scan/stream"},
 		{"SELECT count(*),sum(amount) FROM t WHERE amount>10", "aggregate/packed"},
 		{"SELECT amount/10,count(*),sum(amount) FROM t GROUP BY amount/10", "group/typed"},
+		{"SELECT amount%3,amount/50,count(*),sum(amount) FROM t GROUP BY amount%3,amount/50", "group/typed"},
 		{"SELECT amount FROM (SELECT amount FROM t) AS d WHERE amount+0=4", "filter/row"},
 	} {
 		stmt := mustPrepare(t, s, tc.sql)
@@ -69,7 +70,8 @@ func TestExecutionPaths(t *testing.T) {
 		if tc.path == "scan/stream" && !slices.ContainsFunc(both.Paths, func(p ExecutionPath) bool { return p.Path == "scan/stream" && p.Rows == 3 && p.MaterializedRows == 3 }) {
 			t.Fatal("expected exactly three scratch rows", both.Paths)
 		}
-		if tc.path == "aggregate/packed" && !slices.ContainsFunc(both.Paths, func(p ExecutionPath) bool {
+		// Both grouping expressions and SUM share one physical input.
+		if (tc.path == "aggregate/packed" || tc.path == "group/typed") && !slices.ContainsFunc(both.Paths, func(p ExecutionPath) bool {
 			return p.Path == "decode/integer" && p.Rows == 1024 && p.DecodedBytes > 0 && p.MaterializedRows == 0
 		}) {
 			t.Fatal("missing dense decode", both.Paths)

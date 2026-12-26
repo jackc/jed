@@ -5224,6 +5224,24 @@ by negative one. Keep the active mask, NULLs and expression charges.
 A reduction over the source may reuse its decoded values while the
 window is borrowed.
 
+#### Direct integer buckets and shared inputs
+
+For a grouped base scan, a quotient or remainder of a stored integer by
+a constant can feed group lookup directly from a decoded window. Reuse
+that same input for aggregate arguments, including when it is also used
+in another key. Preserve signed truncation, NULL buckets, and a separate
+validity state for each nullable argument. A zero divisor or an unproved
+overflow case retains checked evaluation on the selected rows.
+
+Use bounded scratch space for group positions. A compact range or a small
+cache of recent keys may accelerate lookup, provided each hit identifies
+the complete key, including NULLs. On a miss, retain all live states and
+use normal group admission in first-encounter order. Keep exact aggregate
+totals, the usual group memory and spill rules, and bounded cost checks
+under both ceilings. Neither a computed key nor a shared decode removes
+logical expression or aggregate charges. Report the actual group kernel
+and measured decode work through [execution paths](api.md#native-execution-paths).
+
 ### Direct resident group output in Rust and TypeScript
 
 Use the same group window for resident columnar folds over a base table,

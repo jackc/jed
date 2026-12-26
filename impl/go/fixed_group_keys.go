@@ -55,6 +55,7 @@ func newFixedGroupIndex(classes []layoutClass) *fixedGroupIndex {
 	case f.decimal >= 0:
 		// Two coefficient words and one other component.
 	case len(classes) == 2 && narrow == 2:
+		f.recent = new([256]pairHint)
 		f.pairs = make(map[uint64]int)
 	case len(classes) == 2:
 		f.recent = new([256]pairHint)
@@ -72,11 +73,24 @@ func newFixedGroupIndex(classes []layoutClass) *fixedGroupIndex {
 // equality. The packed and typed readers each use their own bias at seed.
 func (f *fixedGroupIndex) pair(a, b uint64, next int) int {
 	word := a<<32 | uint64(uint32(b))
-	if id, ok := f.pairs[word]; ok {
-		return id
+	// Small Cartesian products revisit the same pairs in each window.
+	// Consult the hint only while the group set can fit in it.
+	var hint *pairHint
+	if next <= len(f.recent) {
+		hint = &f.recent[byte(a*17^b)]
+		if hint.ordinal != 0 && hint.a == word {
+			return hint.ordinal - 1
+		}
 	}
-	f.pairs[word] = next
-	return next
+	id, ok := f.pairs[word]
+	if !ok {
+		id = next
+		f.pairs[word] = id
+	}
+	if hint != nil {
+		*hint = pairHint{a: word, ordinal: id + 1}
+	}
+	return id
 }
 
 func (f *fixedGroupIndex) two(a, b, c uint64, next int) int {

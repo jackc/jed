@@ -17,6 +17,7 @@ cases = {
   "full_scan_agg" => [3, 250],
   "full_scan_agg_filter" => [1, 80],
   "group_by_agg" => [1, 16],
+  "group_by_agg_multi_key" => [1, 16],
   "hash_join_equijoin" => [18, 1800],
   "join_inl_topn" => [22, 5000],
   "lateral_top_n_per_group" => [30, 2000],

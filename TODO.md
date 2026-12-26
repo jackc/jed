@@ -764,6 +764,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and reuse exact SUM and AVG totals while preserving each logical charge.
   - [x] [Profile and optimize TypeScript decimal scans and finalization](spec/design/go-typed-execution.md#typescript-decimal-scan-and-finalization-costs)
     across packed slot widths, decimal work accounting and grouped AVG.
+  - [x] [Direct integer buckets and shared inputs](spec/design/go-typed-execution.md#direct-integer-buckets-and-shared-inputs)
+    across all three cores, with path checks for single and paired keys.
   - [x] [Compact TypeScript group state](spec/design/go-typed-execution.md#compact-group-state-in-typescript)
     and transfer integer and text columns directly into group output.
   - [x] [Read elided integer primary keys directly in TypeScript](spec/design/packed-leaf.md)
