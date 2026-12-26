@@ -1,0 +1,125 @@
+# A virtual generated column of a NULL-extended row (spec/design/generated-columns.md §5.3) keeps its own type
+# through grouping, aggregation and filters: values beyond 16 and 32 bits. PostgreSQL-oracle-checked.
+# requires: ddl.create_table, ddl.primary_key, ddl.generated_column_virtual, dml.insert, dml.insert_select, dml.insert_column_list, query.set_returning, maintenance.analyze, query.select, query.join_left, query.where_eq, query.comparison_order, query.group_by, query.aggregates, query.order_by, query.table_alias, query.qualified_column, expr.arithmetic, expr.coalesce, expr.case, cast.explicit, types.i32, types.i64, types.decimal, types.text
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, k i32)
+
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, j i32, a i32, v i32 GENERATED ALWAYS AS (coalesce(a, 100000)) VIRTUAL, w i64 GENERATED ALWAYS AS (coalesce(a::i64, 5000000000)) VIRTUAL, n numeric GENERATED ALWAYS AS (coalesce(a, 7) * 1.5) VIRTUAL, s text GENERATED ALWAYS AS (coalesce(a::text, 'none')) VIRTUAL)
+
+statement ok
+INSERT INTO t SELECT i, i % 5, i % 40 FROM generate_series(1, 3000) AS g(i)
+
+statement ok
+INSERT INTO u (id, j, a) SELECT i, i, CASE WHEN i % 3 = 0 THEN NULL ELSE i * 7000 END FROM generate_series(1, 30) AS g(i)
+
+statement ok
+ANALYZE t
+
+statement ok
+ANALYZE u
+
+query II nosort
+SELECT u.v, count(*) FROM t LEFT JOIN u ON t.k = u.j GROUP BY u.v ORDER BY u.v
+----
+7000
+75
+14000
+75
+28000
+75
+35000
+75
+49000
+75
+56000
+75
+70000
+75
+77000
+75
+91000
+75
+98000
+75
+100000
+750
+112000
+75
+119000
+75
+133000
+75
+140000
+75
+154000
+75
+161000
+75
+175000
+75
+182000
+75
+196000
+75
+203000
+75
+NULL
+750
+
+query III nosort
+SELECT sum(u.v), min(u.w), max(u.w) FROM t LEFT JOIN u ON t.k = u.j
+----
+232500000
+7000
+5000000000
+
+query II nosort
+SELECT sum(u.v), min(u.w) FROM t LEFT JOIN u ON t.k = u.j WHERE u.v > 40000
+----
+226200000
+49000
+
+query IIII nosort
+SELECT t.g, sum(u.v), min(u.v), max(u.v) FROM t LEFT JOIN u ON t.k = u.j GROUP BY t.g ORDER BY t.g
+----
+0
+46500000
+35000
+175000
+1
+43350000
+7000
+182000
+2
+40200000
+14000
+154000
+3
+52800000
+56000
+196000
+4
+49650000
+28000
+203000
+
+query IDT nosort
+SELECT t.g, sum(u.n), max(u.s) FROM t LEFT JOIN u ON t.k = u.j GROUP BY t.g ORDER BY t.g
+----
+0
+47251575.0
+none
+1
+42526575.0
+none
+2
+37801575.0
+none
+3
+56701575.0
+none
+4
+51976575.0
+none

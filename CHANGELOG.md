@@ -366,6 +366,8 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **Go: a virtual column of an unmatched `LEFT JOIN` row keeps its type.** On a database file its values
+  could be cut to 16 bits, or the query could panic ([generated-columns.md §5.3](spec/design/generated-columns.md)).
 - **`ORDER BY` a position counts the columns a qualified star produces.** `SELECT v.*, x … ORDER BY 2`
   sorted by the wrong column or raised `42601` ([grammar.md §8](spec/design/grammar.md)).
 - **`lag`, `lead` and `nth_value` read their offset for each row.** An offset or `n` that is a column was

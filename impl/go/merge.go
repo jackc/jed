@@ -1146,8 +1146,8 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 	if plan.hash != nil {
 		loopNode = "Hash Join"
 	}
-	db.explainActual.record(loopNode, loopActual)
-	db.explainActual.record("Scan "+m.Table, probeActual)
+	db.explainActual.unobserved(loopNode, loopActual)
+	db.explainActual.unobserved("Scan "+m.Table, probeActual)
 	// Not matched by source (§3): one full scan in storage-key order.
 	if hasBySource {
 		scanBefore := meter.Accrued
@@ -1197,7 +1197,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 				return outcome{}, err
 			}
 		}
-		db.explainActual.record("Scan "+m.Table, scanActual)
+		db.explainActual.unobserved("Scan "+m.Table, scanActual)
 	}
 
 	// End-state validation (§5). The vacated keys: every updated row's old key and every deleted

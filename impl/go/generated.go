@@ -653,7 +653,7 @@ func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*r
 		node = &rExpr{kind: reAssignCoerce, operand: node, assignTy: &ct, assignTm: tm, assignCol: col.Name}
 	}
 	if test != nil {
-		node = nullUnlessPresent(test, node)
+		node = nullUnlessPresent(test, node, colRT)
 	}
 	return node, colRT, nil
 }
@@ -664,10 +664,13 @@ func presenceColumn(table *catTable) int {
 	return slices.IndexFunc(table.Columns, func(c catColumn) bool { return c.NotNull && !isVirtual(&c) })
 }
 
-// nullUnlessPresent is `CASE WHEN presence IS NULL THEN NULL ELSE node END`.
-func nullUnlessPresent(presence, node *rExpr) *rExpr {
+// nullUnlessPresent is `CASE WHEN presence IS NULL THEN NULL ELSE node END` of node's type ty.
+func nullUnlessPresent(presence, node *rExpr, ty resolvedType) *rExpr {
 	isNull := &rExpr{kind: reIsNull, operand: presence}
-	return &rExpr{kind: reCase, caseArms: []rCaseArm{{cond: isNull, result: &rExpr{kind: reConstNull}}}, caseEls: node}
+	return &rExpr{
+		kind: reCase, result: resolvedToScalarMust(ty), caseDecimal: ty.kind == rtDecimal,
+		caseArms: []rCaseArm{{cond: isNull, result: &rExpr{kind: reConstNull}}}, caseEls: node,
+	}
 }
 
 // atDepth runs f in top as seen from level scopes below it: each intermediate scope has no

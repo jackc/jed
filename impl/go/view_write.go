@@ -716,7 +716,7 @@ func resolveLayerRef(s *scope, ag *aggCtx, r resolved, name string) (*rExpr, res
 	if r.level > 0 {
 		presence = &rExpr{kind: reOuterColumn, level: r.level, index: rel.offset + guard}
 	}
-	return nullUnlessPresent(presence, node), ty, nil
+	return nullUnlessPresent(presence, node, ty), ty, nil
 }
 
 // rewriteInsertTarget retargets an INSERT through an updatable view at its base table (views.md

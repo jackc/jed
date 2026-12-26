@@ -99,6 +99,21 @@ func (p *actualCostProfile) mutationScan(table string, filter *rExpr, scanCost, 
 	}
 }
 
+// unobserved records a node's cost with no row counts. A later mutation in the same WITH can use the
+// same node name, so the entry keeps its cost and row queues in step.
+func (p *actualCostProfile) unobserved(node string, cost int64) {
+	if p == nil {
+		return
+	}
+	r := p.observations()
+	if r.nodes == nil {
+		r.nodes = make(map[actualCostKey][]rowObservation)
+	}
+	p.record(node, cost)
+	k := p.key(node)
+	r.nodes[k] = append(r.nodes[k], rowObservation{in: -1, out: -1, loops: 1, probes: -1})
+}
+
 func (p *actualCostProfile) rejected(ordinal int, n int64) {
 	if p == nil {
 		return

@@ -2032,7 +2032,7 @@ func resolveWholeRowRecord(s *scope, ag *aggCtx, e exprNode, w wholeRow) (*rExpr
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	return nullUnlessPresent(test, row), ty, nil
+	return nullUnlessPresent(test, row, ty), ty, nil
 }
 
 // resolveColumnRef turns a chain resolution into a resolved node + type (§26). A Local column
