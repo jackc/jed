@@ -368,6 +368,8 @@ def reserved_operators
           tuples =
             if b[:args]
               next [] unless b[:args].length == fams.length && b[:args].each_with_index.all? { |t, i| family_of[t] == fams[i] }
+              # A row naming its exact argument types registers only the kernel at those types.
+              next [] unless row["arg_types"].nil? || row["arg_types"] == b[:args]
 
               [b[:args]]
             elsif b[:families] == fams

@@ -489,7 +489,7 @@ func encodeBytea(bytes []byte, format string) (string, error) {
 	case "base64":
 		return base64EncodeWrapped(bytes), nil
 	default:
-		return "", newError(InvalidParameterValue, fmt.Sprintf("unrecognized encoding: %q", format))
+		return "", newError(InvalidParameterValue, fmt.Sprintf("unrecognized encoding: \"%s\"", format))
 	}
 }
 
@@ -641,7 +641,7 @@ func decodeText(s, format string) ([]byte, error) {
 	case "escape":
 		return decodeEscape([]byte(s))
 	default:
-		return nil, newError(InvalidParameterValue, fmt.Sprintf("unrecognized encoding: %q", format))
+		return nil, newError(InvalidParameterValue, fmt.Sprintf("unrecognized encoding: \"%s\"", format))
 	}
 }
 
@@ -1440,7 +1440,7 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 	snap := catalog.readSnap()
 	malformed := func() error {
 		return newError(InvalidTextRepresentation,
-			fmt.Sprintf("malformed record literal: %q for type %s", text, ct.Name))
+			fmt.Sprintf("malformed record literal: \"%s\" for type %s", text, ct.Name))
 	}
 	tokens, ok := parseRecordTokens(text)
 	if !ok || len(tokens) != len(ct.Fields) {
@@ -1990,7 +1990,7 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		return &rExpr{kind: reConstInt, cInt: n}, resolvedType{kind: rtInt, intTy: target}, nil
+		return &rExpr{kind: reConstInt, cInt: n, result: target}, resolvedType{kind: rtInt, intTy: target}, nil
 	}
 }
 

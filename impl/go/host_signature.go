@@ -179,7 +179,7 @@ func (b *EnvironmentBuilder) parseHostSlot(name string) (hostSlot, error) {
 		members := familyMembers(fam)
 		switch len(members) {
 		case 0:
-			return hostSlot{}, newError(UndefinedObject, fmt.Sprintf("type family %q does not exist", fam))
+			return hostSlot{}, newError(UndefinedObject, fmt.Sprintf("type family \"%s\" does not exist", fam))
 		case 1:
 			// A one-member family admits exactly its type: the slot is that type's.
 			return hostSlot{kind: slotExact, sig: members[0]}, nil
@@ -227,7 +227,7 @@ func (b *EnvironmentBuilder) containerType(name string) (*resolvedType, error) {
 	}
 	sig, err := b.sigType(base)
 	if err != nil {
-		return nil, newError(UndefinedObject, fmt.Sprintf("type %q does not exist", name))
+		return nil, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", name))
 	}
 	elem := sig.resolved()
 	return &resolvedType{kind: rtArray, elem: &elem}, nil
@@ -261,7 +261,7 @@ func (b *EnvironmentBuilder) parseHostResult(fn, name string, slots []hostSlot) 
 		if rest, ok := strings.CutPrefix(name, sameAsInputRule+":"); ok {
 			v, err := strconv.Atoi(rest)
 			if err != nil || strconv.Itoa(v) != rest {
-				return hostResultRule{}, invalid(fmt.Sprintf("%q names no argument", name))
+				return hostResultRule{}, invalid(fmt.Sprintf("\"%s\" names no argument", name))
 			}
 			n = v
 		}

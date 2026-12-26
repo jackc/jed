@@ -437,6 +437,12 @@ var engineKernelBinders = func() map[string]kernelBinder {
 		m[class+"_mod"] = arith(opMod)
 		m[class+"_neg"] = neg
 		m[class+"_abs"] = sfKernel(sfAbs, scalarNone)
+		m[class+"_and"] = sfKernel(sfBitAnd, scalarNone)
+		m[class+"_or"] = sfKernel(sfBitOr, scalarNone)
+		m[class+"_xor"] = sfKernel(sfBitXor, scalarNone)
+		m[class+"_not"] = sfKernel(sfBitNot, scalarNone)
+		m[class+"_shl"] = sfKernel(sfShl, scalarNone)
+		m[class+"_shr"] = sfKernel(sfShr, scalarNone)
 		for _, to := range []string{"int16", "int32", "int64"} {
 			if to != class {
 				// An integer conversion: a cast node at the target class's carrier, whose kernel
@@ -1057,7 +1063,7 @@ func volatilityName(v Volatility) string {
 func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry, seeding bool) error {
 	k, ok := engineKernelNamed(f.engineKernel)
 	if !ok {
-		return newError(UndefinedFunction, fmt.Sprintf("host function %s: engine kernel %q does not exist", f.name, f.engineKernel))
+		return newError(UndefinedFunction, fmt.Sprintf("host function %s: engine kernel \"%s\" does not exist", f.name, f.engineKernel))
 	}
 	if !k.host && !seeding {
 		return k.notOffered("host function " + f.name)

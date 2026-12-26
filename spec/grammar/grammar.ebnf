@@ -83,6 +83,7 @@ sql_statement  ::= create_table
                  | update
                  | delete
                  | merge
+                 | truncate
                  | analyze
                  | explain
                  | begin
@@ -395,7 +396,8 @@ index_key      ::= column_ref                    /* a bare column name */
 index_order    ::= ( "ASC" | "DESC" ) ( "NULLS" ( "FIRST" | "LAST" ) )?
                  | "NULLS" ( "FIRST" | "LAST" )  /* the key's sort order (indexes.md §11) */
 using_clause   ::= "USING" identifier
-drop_index     ::= "DROP" "INDEX" identifier
+drop_index     ::= "DROP" "INDEX" ( "IF" "EXISTS" )? qualified_table ( "," qualified_table )*
+                   ( "CASCADE" | "RESTRICT" )?
 
 /* REINDEX rebuilds secondary indexes in place from their stored definitions (../design/indexes.md
  * §10, ../design/grammar.md §59). REINDEX and every word after it are recognized POSITIONALLY and are
@@ -794,20 +796,35 @@ conflict_element ::= index_key collate_clause? identifier?
 conflict_action ::= "DO" "NOTHING"
                   | "DO" "UPDATE" "SET" update_assignment ("," update_assignment)* where_clause?
 
-update         ::= "UPDATE" qualified_table "SET"
+/* The optional alias (AS optional) replaces the table's name as the qualifier; a bare alias is any
+ * word but SET. FROM joins the target to a from_list (../design/grammar.md §64): the assignments,
+ * WHERE and RETURNING see both, and a target row matched more than once is updated once. */
+update         ::= "UPDATE" qualified_table ("AS"? identifier)? "SET"
                    update_assignment ("," update_assignment)*
+                   ( "FROM" from_item ("," from_item)* )?
                    where_clause?
                    returning_clause?
 
 /* UPDATE — standalone and the ON CONFLICT DO UPDATE action — additionally accepts DEFAULT as a
  * COMPLETE assignment source (constraints.md §2, ../design/upsert.md §5). If the RHS continues
  * (`default + 1`), DEFAULT is an ordinary non-reserved identifier in `expr`; it is the complete RHS
- * when the next token is ",", ")", "WHERE", "RETURNING", "WHEN" (a MERGE clause), or the end of the
+ * when the next token is ",", ")", "FROM", "WHERE", "RETURNING", "WHEN" (a MERGE clause), or the end of the
  * statement. The special
  * form applies the target column's declared default else NULL per updated row. */
 update_assignment ::= identifier "=" (expr | "DEFAULT")
 
-delete         ::= "DELETE" "FROM" qualified_table where_clause? returning_clause?
+/* The alias rules are UPDATE's; a bare alias is any word a table_alias may be (not USING, WHERE, RETURNING, ORDER, LIMIT, …). USING is
+ * UPDATE's FROM (../design/grammar.md §64). */
+delete         ::= "DELETE" "FROM" qualified_table ("AS"? identifier)?
+                   ( "USING" from_item ("," from_item)* )?
+                   where_clause? returning_clause?
+
+/* TRUNCATE removes every row of each listed table (../design/grammar.md §65). Every word is
+ * recognized positionally; none is reserved. */
+truncate       ::= "TRUNCATE" "TABLE"? truncate_target ("," truncate_target)*
+                   ( ("RESTART" | "CONTINUE") "IDENTITY" )? ( "CASCADE" | "RESTRICT" )?
+
+truncate_target ::= "ONLY"? qualified_table "*"?
 
 /* MERGE (../design/merge.md): join a data source to the target and run, per joined pair, the first
  * WHEN clause whose kind fits and whose AND condition is TRUE. The target is a base table (a view is
@@ -842,7 +859,7 @@ merge_value    ::= "DEFAULT" | expr
 /* The terminal clause of the three DML statements (../design/grammar.md §32): the statement
  * becomes a query result projecting each affected row — INSERT the stored row, UPDATE the new
  * row, DELETE the old row. The item list is the ordinary select_items production (general
- * expressions, "AS" output labels, the standalone "*" glob), resolved against the target table
+ * expressions, "AS" output labels, "*" and "t.*" beside them), resolved against the target table
  * only; subqueries are allowed (they observe the pre-statement snapshot), aggregates are 42803.
  * The qualifiers "old" and "new" name the row's two versions (old.col = pre-statement, new.col
  * = post-statement; the absent side is the all-NULL row). The optional WITH list renames either
@@ -1275,10 +1292,12 @@ join_type      ::= "INNER"
  * alias is the column's canonical name for a bare column reference, the lowercased function name
  * for an aggregate, and the fixed literal "?column?" for any other expression (see
  * ../design/grammar.md §8). */
-select_items   ::= "*"
-                 | select_item ("," select_item)*
+select_items   ::= select_item ("," select_item)*
 
-select_item    ::= identifier "." "*"
+/* A star may stand at any position, any number of times (`SELECT *, a + 1`, `id, *`); each expands
+ * in place (../design/grammar.md §8). */
+select_item    ::= "*"
+                 | identifier "." "*"
                  | expr ("AS" identifier | bare_label)?
 
 /* Any quoted_identifier, or a bare_identifier that is not a bare_label_stop word. */
@@ -1340,9 +1359,13 @@ collate_clause ::= "COLLATE" quoted_identifier
 limit_offset   ::= limit_clause offset_clause?
                  | offset_clause limit_clause?
 
-limit_clause   ::= "LIMIT" count
+/* FETCH is the standard spelling of LIMIT (one of the two, not both); its count defaults to 1.
+ * WITH TIES is 0A000. */
+limit_clause   ::= "LIMIT" ( count | "ALL" | "NULL" )
+                 | "FETCH" ( "FIRST" | "NEXT" ) ( count | "NULL" )? ( "ROW" | "ROWS" )
+                   ( "ONLY" | "WITH" "TIES" )
 
-offset_clause  ::= "OFFSET" count
+offset_clause  ::= "OFFSET" ( count | "NULL" ) ( "ROW" | "ROWS" )?
 
 /* A non-negative integer literal or a bind parameter — NOT a general expression (the
  * same literal-only narrowing INSERT makes). A leading "-" is well-formed grammar but the
@@ -1425,14 +1448,15 @@ not_expr       ::= "NOT" not_expr
  * (../design/array-functions.md §11.6, disambiguated by a leading "SELECT" (or a nested "WITH", cte.md §7) after "(", folding over
  * the subquery's single column exactly as IN does) — OR a full `expr` resolving to an array (a
  * non-array right side is 42809). "SOME" is a synonym for "ANY". */
-comparison     ::= concat ( compare_op ( ("ANY" | "SOME" | "ALL") "(" ( subquery_expr | expr ) ")" | concat )
+comparison     ::= concat "IS" "NOT"? "DISTINCT" "FROM" concat
+                 | concat ( compare_op ( ("ANY" | "SOME" | "ALL") "(" ( subquery_expr | expr ) ")" | concat )
                             | "IS" "NOT"? "NULL"
-                            | "IS" "NOT"? "DISTINCT" "FROM" concat
                             | "NOT"? "IN" "(" ( subquery_expr | concat ("," concat)* ) ")"
                             | "NOT"? "BETWEEN" concat "AND" concat
                             | "NOT"? ("LIKE" | "ILIKE") concat ("ESCAPE" concat)?
                             | "NOT"? "SIMILAR" "TO" concat ("ESCAPE" concat)?
                             | regex_op concat )?
+                   ( "IS" "NOT"? ( "TRUE" | "FALSE" | "UNKNOWN" ) )*   /* boolean tests chain (../design/grammar.md §66) */
 
 compare_op     ::= "=" | "<" | ">" | "<=" | ">=" | "<>" | "!="   /* "<>" and "!=" are one not-equal operator; the lexer folds "!=" to "<>" (`operator`, lexical layer) */
 
@@ -1556,6 +1580,7 @@ primary        ::= number
                  | substring_expr
                  | position_expr
                  | overlay_expr
+                 | trim_expr
                  | case_expr
                  | coalesce_expr
                  | greatest_least_expr
@@ -1585,6 +1610,12 @@ primary        ::= number
  * date.md §6 — the statement clock's day in the session zone); unlike current_timestamp the
  * fall-through call spelling current_date() RESOLVES (its own catalog row), where PostgreSQL
  * rejects it as a syntax error — a documented jed-lenient divergence. */
+
+/* The SQL-standard TRIM (../design/grammar.md §67): BOTH (the default) is btrim, LEADING ltrim,
+ * TRAILING rtrim, the characters second. TRIM is recognized only before "(", BOTH / LEADING /
+ * TRAILING only there. The comma form trim(s, chars) is btrim(s, chars). */
+trim_expr      ::= "TRIM" "(" ( "BOTH" | "LEADING" | "TRAILING" )?
+                   ( expr? "FROM" expr ("," expr)* | expr ("," expr)* ) ")"
 
 /* A typed string literal (../design/grammar.md §36): ANY type name IMMEDIATELY followed by a
  * single-quoted string, naming the literal's type so it is CONTEXT-FREE (carries that type in
@@ -1929,12 +1960,17 @@ double_colon   ::= ":" ":"
 colon          ::= ":"
 
 /* A single-quoted string literal (the `text` type). An embedded single quote is written
- * by doubling it (`''`) — standard_conforming_strings; there are NO backslash escapes. The
+ * by doubling it (`''`) — standard_conforming_strings; backslash escapes are read only in an
+ * escape_string. The
  * content is UTF-8 and compares by the `C` collation (../design/types.md §11). `char` is any
  * character other than a single quote. */
-string         ::= plain_string | unicode_string
+string         ::= plain_string | escape_string | unicode_string
 
 plain_string   ::= "'" ( char | "''" )* "'"
+
+/* PostgreSQL's E'…' (../design/grammar.md §3): `E` (either case, no space before the quote) opens a
+ * body with C-style backslash escapes, `\'` among them. The result is an ordinary text literal. */
+escape_string  ::= ( "E" | "e" ) "'" ( char_but_backslash | "''" | "\\" any_char )* "'"
 
 /* A Unicode-escape string constant (../design/grammar.md §3, PostgreSQL's U&'…'). `U&` (either case,
  * no space before the quote) opens a body scanned exactly like a plain_string and DECODED after

@@ -13,7 +13,7 @@ type Pair = [Option<i64>; 2];
 // No calls or subqueries in a fold moved into the probe loop.
 fn join_fold_operand(e: &RExpr) -> bool {
     match e {
-        RExpr::Column(_) | RExpr::ConstInt(_) | RExpr::ConstNull => true,
+        RExpr::Column(_) | RExpr::ConstInt(_, _) | RExpr::ConstNull => true,
         RExpr::Compare { lhs, rhs, .. } => join_fold_operand(lhs) && join_fold_operand(rhs),
         RExpr::Case { arms, els, .. } => {
             arms.iter()
@@ -115,13 +115,13 @@ impl Engine {
             else {
                 return None;
             };
-            let (RExpr::Column(test), RExpr::ConstInt(matches)) = (lhs.as_ref(), rhs.as_ref())
+            let (RExpr::Column(test), RExpr::ConstInt(matches, _)) = (lhs.as_ref(), rhs.as_ref())
             else {
                 return None;
             };
             let zero = match els.as_ref() {
                 RExpr::ConstNull => false,
-                RExpr::ConstInt(0) => true,
+                RExpr::ConstInt(0, _) => true,
                 _ => return None,
             };
             if !driver.contains(test) || !driver.contains(value) {

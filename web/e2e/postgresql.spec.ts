@@ -6,9 +6,9 @@ test('PostgreSQL differences filter by SQL form and support', async ({ page }) =
   const search = page.getByRole('searchbox', { name: 'Find a feature' });
   const support = page.getByRole('combobox', { name: 'Support' });
   await search.fill('update from');
-  await support.selectOption('Unsupported');
-  await expect(feature).toBeVisible();
   await support.selectOption('Supported');
+  await expect(feature).toBeVisible();
+  await support.selectOption('Unsupported');
   await expect(feature).toHaveCount(0);
   await search.fill('unmatchedexample');
   await expect(page.getByText(/No matches\. Try a shorter/)).toBeVisible();

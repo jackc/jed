@@ -198,25 +198,57 @@ func notUpdatable(kind writeKind, view string) error {
 	return newError(ObjectNotInPrerequisiteState, fmt.Sprintf("cannot %s view \"%s\"", kind.verb(), view))
 }
 
-// columnRefPosition is the position of the FROM item's column a select item names, when the item
-// is a plain column reference (bare, or qualified by the FROM item's label) — an updatable view
-// column (§15.1) — else -1.
-func columnRefPosition(e *exprNode, label string, below []string) int {
-	var name string
-	switch {
-	case e.Kind == exprColumn:
-		name = e.Column
-	case e.Kind == exprQualifiedColumn && e.Qualifier == label:
-		name = e.Column
-	default:
-		return -1
-	}
-	for i, n := range below {
-		if n == name {
-			return i
+// updatableFromScope is the scope of an updatable body's select items: its FROM item tref, under the
+// names the item exposes. A view's columns carry the types of its plan in metas; without one they are
+// names alone, enough to tell which items are columns.
+func (db *engine) updatableFromScope(tref *tableRef, metas map[string]*valuesPlan) (*scope, error) {
+	table, isTable := db.lkpTable(tref.Name)
+	if !isTable {
+		view := db.visibleView(tref.Name)
+		if meta := metas[view.Name]; meta != nil {
+			synth, err := cteSyntheticTableCols(view.Name, view.Columns, meta.columnTypes, meta.columnDerivs, nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			table = synth
+		} else {
+			table = &catTable{Name: view.Name, Columns: make([]catColumn, len(view.Columns))}
+			for i, name := range view.Columns {
+				table.Columns[i].Name = name
+			}
 		}
 	}
-	return -1
+	if len(tref.ColumnAliases) > 0 {
+		renamed, err := renamedBaseTable(table, tref, tref.ColumnAliases)
+		if err != nil {
+			return nil, err
+		}
+		table = renamed
+	}
+	return &scope{rels: []scopeRel{{label: tableRefLabel(tref), table: table}}, catalog: db, allowSubquery: true}, nil
+}
+
+// updatableColumns is what each output column of an updatable body is (§15.1): the column of its FROM
+// item a plain reference names — bare, `label.c`, or `(label).c`, a column of `(label).*` included —
+// else a read-only expression.
+func updatableColumns(s *scope, sel *selectStmt) ([]layerCol, error) {
+	outputs, err := newOutputColumns(s, sel.Items, &paramTypes{}).columns()
+	if err != nil {
+		return nil, err
+	}
+	cols := make([]layerCol, len(outputs))
+	for i := range outputs {
+		ref, expr, err := outputs[i].target(s)
+		switch {
+		case err != nil:
+			return nil, err
+		case expr != nil:
+			cols[i] = layerCol{expr: expr}
+		default:
+			cols[i] = layerCol{ref: ref.index}
+		}
+	}
+	return cols, nil
 }
 
 // renamedNames applies a column alias list over a relation's column names (a partial rename,
@@ -304,19 +336,22 @@ func (db *engine) updatableShape(body *queryExpr, checkCols bool) (*selectStmt, 
 		return nil, nil
 	}
 	if checkCols {
-		label := tref.Name
-		if tref.Alias != nil {
-			label = *tref.Alias
+		s, err := db.updatableFromScope(tref, nil)
+		if err != nil {
+			return nil, nil
 		}
-		plain := sel.Items.All
-		for _, it := range sel.Items.Items {
-			if it.Expr.Kind == exprColumn ||
-				((it.Expr.Kind == exprQualifiedColumn || it.Expr.Kind == exprQualifiedStar) && it.Expr.Qualifier == label) {
-				plain = true
-				break
+		plain := func(it selectItem) bool {
+			switch it.Expr.Kind {
+			case exprStar, exprQualifiedStar:
+				return true
+			case exprFieldStar:
+				_, isRow, err := s.fieldRow(it.Expr.Base)
+				return isRow && err == nil
 			}
+			_, isColumn, err := s.columnRef(&it.Expr)
+			return isColumn && err == nil
 		}
-		if !plain {
+		if !sel.Items.All && !slices.ContainsFunc(sel.Items.Items, plain) {
 			return nil, nil
 		}
 	}
@@ -407,28 +442,14 @@ func (db *engine) prepareViewWrite(q *string, name string, kind writeKind, targe
 		if sel == nil {
 			return nil, notUpdatable(kind, levelView.Name)
 		}
-		label := tref.Name
-		if tref.Alias != nil {
-			label = *tref.Alias
-		}
-		var belowNames []string
 		base, isTable := db.lkpTable(tref.Name)
-		if isTable {
-			for _, c := range base.Columns {
-				belowNames = append(belowNames, c.Name)
-			}
-		} else {
-			belowNames = db.visibleView(tref.Name).Columns
+		from, err := db.updatableFromScope(tref, metas)
+		if err != nil {
+			return nil, err
 		}
-		belowNames = renamedNames(belowNames, tref.ColumnAliases)
-		cols := make([]layerCol, len(sel.Items.Items))
-		for i := range sel.Items.Items {
-			e := &sel.Items.Items[i].Expr
-			if j := columnRefPosition(e, label, belowNames); j >= 0 {
-				cols[i] = layerCol{ref: j}
-			} else {
-				cols[i] = layerCol{expr: e}
-			}
+		cols, err := updatableColumns(from, sel)
+		if err != nil {
+			return nil, err
 		}
 		if checkCols {
 			first := -1
@@ -464,7 +485,7 @@ func (db *engine) prepareViewWrite(q *string, name string, kind writeKind, targe
 			}
 			cur, setCur = down(cur), down(setCur)
 		}
-		levels = append(levels, chainLevel{view: levelView, rename: rename, label: label, cols: cols, filter: sel.Filter})
+		levels = append(levels, chainLevel{view: levelView, rename: rename, label: tableRefLabel(tref), cols: cols, filter: sel.Filter})
 		if isTable {
 			table, tableRename = base, tref.ColumnAliases
 			break
@@ -630,16 +651,11 @@ func (db *engine) resolveViewQuals(table *catTable, vw *viewWrite, all bool) ([]
 	return out, nil
 }
 
-// writeTargetScope is the target scope of a write (UPDATE / DELETE): singleScope, or, for a write
-// through a view, the base table relabeled with the view's name and exposing the view's columns
-// (views.md §15.2).
-func writeTargetScope(catalog *engine, t *catTable, vw *viewWrite) *scope {
-	s := singleScope(catalog, t)
-	if vw != nil {
-		s.rels[0].label = vw.view
-		s.rels[0].layer = vw.top
-	}
-	return s
+// writeTargetScope is the target scope of a write (UPDATE / DELETE): the one target relation
+// (targetRel) — for a write through a view, the base table exposing the view's columns (views.md
+// §15.2) — labeled by the statement's target alias when it has one (grammar.md §64).
+func writeTargetScope(catalog *engine, t *catTable, vw *viewWrite, alias *string) *scope {
+	return &scope{rels: []scopeRel{targetRel(t, vw, alias)}, catalog: catalog, allowSubquery: true}
 }
 
 // layerBodyScope is the isolated scope a view body's select items and WHERE resolve in during a
@@ -647,7 +663,7 @@ func writeTargetScope(catalog *engine, t *catTable, vw *viewWrite) *scope {
 // exposing layer's columns over the base row at flat offset. No parent and no CTEs.
 func layerBodyScope(catalog *engine, t *catTable, offset int, label string, layer *writeLayer) *scope {
 	return &scope{
-		rels:          []scopeRel{{label: label, table: t, offset: offset, layer: layer}},
+		rels:          []scopeRel{{label: label, table: t, offset: offset, layer: layer, viewBody: true}},
 		catalog:       catalog,
 		allowSubquery: true,
 	}
@@ -656,7 +672,8 @@ func layerBodyScope(catalog *engine, t *catTable, offset int, label string, laye
 // resolveLayerRef resolves a reference to column col of the layered relation rel found level scopes
 // out (views.md §15.2): an updatable column is the base column itself; a read-only one is its select
 // item, resolved in the owning view body's isolated scope placed level scopes out, so its column
-// references read the same base row.
+// references read the same base row. On a RETURNING version of the target that some or no returned row
+// has, the item is NULL as a virtual generated column is (generated-columns.md §5.3).
 func resolveLayerRef(s *scope, ag *aggCtx, r resolved, name string) (*rExpr, resolvedType, error) {
 	anc := s
 	for i := 0; i < r.level; i++ {
@@ -676,12 +693,30 @@ func resolveLayerRef(s *scope, ag *aggCtx, r resolved, name string) (*rExpr, res
 		return &rExpr{kind: reOuterColumn, level: r.level, index: idx},
 			resolvedTypeOfCol(anc.columnAt(idx).Type, s.catalog.readSnap()), nil
 	}
+	if rel.absent {
+		return &rExpr{kind: reConstNull}, resolvedTypeOfCol(rel.layer.columns[r.col].Type, s.catalog.readSnap()), nil
+	}
+	guard := -1
+	if rel.nullable && !nullPropagating(expr, owner.below.columns) {
+		if guard = presenceColumn(rel.table); guard < 0 {
+			return nil, resolvedType{}, virtualNullExtensionError(name)
+		}
+	}
 	body := layerBodyScope(s.catalog, rel.table, rel.offset, owner.belowLabel, owner.below)
+	body.rels[0].nullable = rel.nullable
 	at := body
 	for i := 0; i < r.level; i++ {
 		at = &scope{parent: at, catalog: s.catalog, allowSubquery: true}
 	}
-	return resolve(at, *expr, nil, &aggCtx{collecting: false}, &paramTypes{})
+	node, ty, err := resolve(at, *expr, nil, &aggCtx{collecting: false}, &paramTypes{})
+	if err != nil || guard < 0 {
+		return node, ty, err
+	}
+	presence := &rExpr{kind: reColumn, index: rel.offset + guard}
+	if r.level > 0 {
+		presence = &rExpr{kind: reOuterColumn, level: r.level, index: rel.offset + guard}
+	}
+	return nullUnlessPresent(presence, node), ty, nil
 }
 
 // rewriteInsertTarget retargets an INSERT through an updatable view at its base table (views.md

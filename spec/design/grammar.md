@@ -55,6 +55,25 @@ engine ever sees. This is PostgreSQL's rule (CLAUDE.md §1), adopted exactly:
 - A **Unicode-escape identifier** (`U&"…"`) is a quoted identifier whose body is decoded after
   scanning — see *Unicode escapes* below.
 
+**Escape strings (`E'…'`).** PostgreSQL's escape string constants (`scan.l`'s `xe` state). `E`
+(either case, immediately followed by the quote) opens a body in which `''` is a quote and a
+backslash starts an escape:
+
+- `\b` `\f` `\n` `\r` `\t` `\v` are the control characters; `\o`, `\oo`, `\ooo` (octal digits) a byte, taken
+  modulo 256; `\xh`, `\xhh` a byte; `\uXXXX` and `\UXXXXXXXX` a code point, two of them forming a
+  UTF-16 surrogate pair combining into one. Any other character after the backslash, `\'`, `\\` and a
+  line break among them, stands for itself (`\x` with no hex digit is `x`).
+- `\u` / `\U` without its 4 / 8 hex digits is `22025` *"invalid Unicode escape"*, with a Hint
+  ([error-fields.md](error-fields.md) §11.5). A lone or mismatched
+  surrogate, and a code point of 0 or past U+10FFFF, are `42601` (*"invalid Unicode surrogate pair"*,
+  *"invalid Unicode escape value"*). These errors point at the offending escape, or at the character
+  after an uncompleted high surrogate.
+- Byte escapes write bytes, so the decoded body must be valid UTF-8 with no zero byte: `22021`
+  at the literal's start otherwise (PostgreSQL gives that error no position).
+
+The result is an ordinary text literal wherever one is accepted; stored text renders it as a plain
+string. A backslash-quote does not end the token, which every statement splitter must know too.
+
 **Unicode escapes (`U&'…'`, `U&"…"`).** PostgreSQL's Unicode-escape string constants and
 identifiers, adopted exactly (`scan.l` + `parser.c` `base_yylex` / `str_udeescape`). `U&` (either
 case, immediately followed by the quote) opens a body scanned exactly like the plain form (`''` /
@@ -298,8 +317,7 @@ tracked in [../../TODO.md](../../TODO.md), not an oversight:
 - **Column aliases** are `expr AS name` or a bare label `expr name` (PostgreSQL's
   bare-label rule, with a fixed no-bare-label word set); see §8 for both and the output-name
   rule. A qualified star `t.*` takes neither (§15).
-- **Single-table `UPDATE` / `DELETE`** — those two still take one table (no `JOIN`, no `USING`).
-  `SELECT` is now **multi-table** via `JOIN` (§15): `INNER JOIN ... ON`, `CROSS JOIN`, the
+- **Joined `UPDATE … FROM` / `DELETE … USING`** landed (§64). `SELECT` is **multi-table** via `JOIN` (§15): `INNER JOIN ... ON`, `CROSS JOIN`, the
   `LEFT`/`RIGHT`/`FULL [OUTER] JOIN` family, comma-`FROM`, `JOIN ... USING (cols)`, `NATURAL JOIN`,
   and parenthesized joins `FROM (a JOIN b ON …)` all execute (subqueries / derived tables / `IN` /
   `EXISTS` / correlated landed too). Only **`FULL JOIN USING`** / `NATURAL FULL JOIN` (the
@@ -314,8 +332,8 @@ tracked in [../../TODO.md](../../TODO.md), not an oversight:
   *did* land — multiple keys, per-key `ASC` / `DESC`, per-key `NULLS FIRST | LAST`, and the
   ordinal form — is described in §10.
 - **`LIMIT` / `OFFSET` take a non-negative integer literal or a bind parameter (`$N`)**, not a general expression. The two clauses may appear in either
-  order, each at most once (§9). There is **no `LIMIT ALL`**, **no `OFFSET … ROWS` /
-  `FETCH NEXT … ROWS ONLY`**, and **no SQLite `LIMIT off, cnt` comma form**.
+  order, each at most once (§9). `LIMIT ALL`, `OFFSET … ROWS` and `FETCH … ONLY` are accepted;
+  `FETCH … WITH TIES` is `0A000`, and there is **no SQLite `LIMIT off, cnt` comma form**.
 - **ASCII-only bare identifiers**; a non-ASCII name is written quoted (`"café"`, or with Unicode
   escapes `U&"caf\00e9"`, §3). A bare or quoted identifier longer than **63 bytes** (a quoted
   one measured on its decoded UTF-8 name) is **`42622`** `name_too_long`, where PostgreSQL silently
@@ -434,7 +452,14 @@ this order:
    names the column `c` (`C` folds to `c`, §3); with `"C" i32` declared, the column is `C` and
    is referenced as `"C"`.
 3. **`*`** → expands to each underlying column's canonical name, in column order — the same
-   expansion that produces the projections.
+   expansion that produces the projections. A bare `*` may stand anywhere in the list, any number of
+   times, beside other items (`SELECT *, a + 1 AS b`, `SELECT id, *`), as a qualified `t.*` may;
+   each star expands in place, in `RETURNING` too. It takes no alias. An untyped literal or `$N` beside
+   stars takes the type of the output column it expands to in an `INSERT … SELECT`, and a literal in a set
+   operation, wherever the same item in an explicit list would (§24). A **position** or an **output
+   name** in `ORDER BY`, `GROUP BY` and `DISTINCT ON` always counts and matches the expanded output
+   columns, whichever stars produced them: with `t(a, b)`, `SELECT t.*, a + b FROM t ORDER BY 3`
+   sorts by the sum, and `SELECT *, b AS a FROM t ORDER BY a` is `42702`.
 4. **An un-aliased aggregate function call** → the **lowercased function name**
    (`COUNT(*)` and `COUNT(a)` → `count`, `SUM(x)` → `sum`, likewise `min`/`max`/`avg`),
    matching PostgreSQL (CLAUDE.md §1). This is the one expression form that gets a
@@ -500,6 +525,13 @@ and **each at most once** — `LIMIT n OFFSET m` and `OFFSET m LIMIT n` are equi
 duplicate (`LIMIT 1 LIMIT 2`) is a syntax error (`42601`). PostgreSQL accepts both orders;
 matching it costs only a tiny order-independent parse loop and avoids a gratuitous
 incompatibility.
+
+**Other spellings** (PostgreSQL's). `LIMIT ALL`, `LIMIT NULL` and `OFFSET NULL` are no limit and no
+offset. `FETCH {FIRST | NEXT} [n] {ROW | ROWS} ONLY` is `LIMIT n`, with `n` defaulting to 1, and
+`OFFSET m {ROW | ROWS}` is `OFFSET m`; they plan, cost and error exactly as those do. `LIMIT` and
+`FETCH` in one query are a duplicate (`42601`). `WITH TIES` in place of `ONLY` is **`0A000`**: it
+needs the sort key's peers past the limit. The words are recognized positionally; `FETCH` joins the
+words that are never an implicit table alias (§15).
 
 **Where it applies.** The slice runs **after `ORDER BY` and before projection**, the only
 correct point: the rows must be filtered and ordered before "the first `n`" is meaningful,
@@ -740,6 +772,9 @@ the select list might have several values for one output row. As in
 PostgreSQL, every `ORDER BY` key must match a select-list item after
 resolution (§10). A mismatch is `42P10` (`invalid_column_reference`,
 *"for SELECT DISTINCT, ORDER BY expressions must appear in select list."*).
+Keys match by which column they name, an enclosing query's included, however it is spelled; an item
+written with a `COLLATE` matches a key with the same one, and a key may add a `COLLATE` to an item without
+one, where PostgreSQL raises `42P10`.
 For example, `SELECT DISTINCT a AS b FROM t ORDER BY b` orders by the
 projected `a`. A matching computed item is legal and retains the
 sort-first execution order.
@@ -1122,7 +1157,11 @@ whose fields carry names:
 So `row_to_json`, `to_json`, `to_jsonb`, and the JSON aggregates key each member by its column
 name, and `SELECT t` renders the record text `(1,a)`. The record composes like any record value:
 field selection `(t).name`, comparison, `IS NULL`, `ORDER BY t` (also by an ordinal at a `t`
-item), `GROUP BY t`, and `DISTINCT`. It is resolved in UPDATE, DELETE, and RETURNING scopes too.
+item), `GROUP BY t`, and `DISTINCT`. A field selected directly from it **is the column**: `(t).name`
+resolves as `t.name` does and `(t).*` as `t.*`, exposed names included, at every query level, so grouping,
+`DISTINCT`, `ORDER BY`, index use and cost see a plain column and no record is built. Whatever reads the
+written form agrees: a view stays updatable through it, `ALTER TABLE` follows it in a stored CHECK or view
+body, and a CHECK's derived name counts it. An error about the field carries no position. It is resolved in UPDATE, DELETE, and RETURNING scopes too.
 The RETURNING `old` / `new` and ON CONFLICT `excluded` pseudo-relations, and the target of a write
 through a view, have no whole-row value (`42703`, as before).
 
@@ -1138,7 +1177,7 @@ is the deferred alternative.
 Three further narrowings, each ledgered:
 
 - **Index expressions and predicates.** A whole-row reference in a persisted index expression or
-  partial-index predicate is `0A000`. Their dependencies are the columns they name
+  partial-index predicate is `0A000`, as the base of a field too (`(t).a`; write `t.a`). Their dependencies are the columns they name
   ([index-dependencies.md](index-dependencies.md)), and `ADD COLUMN` would silently change a
   whole-row value. A CHECK constraint may hold one, as in PostgreSQL.
 - **No stored record.** The record cannot be stored: a `CREATE TABLE … AS` or view column of it is
@@ -1187,13 +1226,12 @@ order (PostgreSQL behaviour); duplicate output names across tables are allowed (
 directive asserts them positionally).
 
 **Qualified star `t.*`.** A select item may be `t.*` — the columns of the FROM relation labeled
-`t` alone, in catalog order — the per-relation counterpart of bare `*`. Unlike bare `*` (a
-standalone select list), `t.*` is an ordinary item and **may be mixed** with others
+`t` alone, in catalog order — the per-relation counterpart of bare `*`. It is an ordinary item and **may
+be mixed** with others
 (`SELECT t.*, u.x`, `SELECT b.label, a.*`); two qualified stars expand each relation in turn. The
 parser recognizes it by the three-token shape `identifier "." "*"` *before* the general expression
-parser, so `t.col` (Dot then a word) and `a * b` (no Dot) are unaffected, and a bare `*` is still
-the standalone form. The qualifier resolves against the **local** FROM scope by label exactly as a
-qualified column does — an unknown label is `42P01`. Two deliberate narrowings diverge from
+parser, so `t.col` (Dot then a word) and `a * b` (no Dot) are unaffected. The qualifier resolves by label
+exactly as a qualified column's does, outward through the enclosing queries — an unknown label is `42P01`. Two deliberate narrowings diverge from
 PostgreSQL (both `42601`, recorded in `oracle_overrides.toml`): `t.*` takes **no alias**
 (`t.* AS x` and the bare-label `t.* x` are rejected; PG accepts both), and it is a
 **select-list / RETURNING construct only** — in a scalar position (`WHERE t.*`, `t.* + 1`, `count(t.*)`) the parser rejects it, where PG would
@@ -2660,8 +2698,15 @@ create_index  ::= "CREATE" "UNIQUE"? "INDEX" ( "IF" "NOT" "EXISTS" identifier | 
                   "(" index_element ("," index_element)* ")" ( "WHERE" expr )?
 index_element ::= ( column_ref | function_call | "(" expr ")" ) identifier?
                   ( "ASC" | "DESC" )? ( "NULLS" ( "FIRST" | "LAST" ) )?
-drop_index    ::= "DROP" "INDEX" ( identifier "." )? identifier
+drop_index    ::= "DROP" "INDEX" ( "IF" "EXISTS" )? qualified_table ( "," qualified_table )*
+                  ( "CASCADE" | "RESTRICT" )?
 ```
+
+**`DROP INDEX`'s list and `IF EXISTS`** follow `DROP TABLE` (§13): every name is resolved and checked
+before any index is dropped, a name listed twice counts once, and `IF EXISTS` skips a missing name
+and nothing else (a table, view or constraint-backed index still raises its error). `RESTRICT` is the
+default; `CASCADE` changes nothing, since only a constraint depends on an index and that is `2BP01`
+either way.
 
 **Per-key ordering options** (`a DESC`, `b NULLS FIRST`, `(a + 1) DESC NULLS LAST`) are
 PostgreSQL's `opt_asc_desc opt_nulls_order` ([indexes.md §11](indexes.md)): the words are
@@ -2776,8 +2821,8 @@ overrides like `on`'s — conformance.md §5).
 `returning_clause ::= "RETURNING" returning_aliases? select_items` — turning the statement into one that
 produces a **query result** (column names + rows, the same `Outcome` shape a `SELECT`
 returns; [api.md](api.md) §3). The item list is the ordinary `select_items` production:
-general expressions with optional `AS` output labels, or the standalone `*` glob expanding
-to every column in declaration order. Output names follow §8 unchanged. All semantics
+general expressions with optional `AS` output labels, and `*` or `t.*` beside them, each expanding
+to its columns in declaration order (§8). Output names follow §8 unchanged. All semantics
 below are PostgreSQL's, probed against the live oracle (CLAUDE.md §1).
 
 **Which row each statement returns.**
@@ -3047,10 +3092,10 @@ sibling, so an arg sees only `$N`/outer, as before.)
 
 **Deferred narrowings** (each the relevant error, relaxable later, and shared by both SRFs): the
 **SELECT-list** SRF position (`SELECT generate_series(1, 5)` / `SELECT unnest(…)` — an SRF is not a
-scalar function, `42883`), **`WITH ORDINALITY`**, and `generate_series`'s timestamp variant. A host
+scalar function, `42883`) and **`WITH ORDINALITY`**. A host
 set-returning function or a `RETURNS SETOF` / `TABLE` definition (extensibility.md §4.2.9) is a `FROM`
 item under the same rules and narrowings, with a column-definition list for one returning `record`. The
-`generate_series` integer and numeric forms and their PostgreSQL edge cases (NULL arg → zero rows,
+`generate_series` integer, numeric and timestamp forms and their PostgreSQL edge cases (NULL arg → zero rows,
 step zero → `22023`, overflow → clean stop), and `unnest`'s element-expansion semantics,
 are spec'd in [functions.md](functions.md) §10 and [array-functions.md §9](array-functions.md).
 
@@ -3253,7 +3298,8 @@ field }` for `.field` and `Expr::FieldStar { base }` for `.*`.
   contributes one output column per field, each named after that field, in declaration order.
 
 Field selection adds no on-disk format change and no new cost unit — `(expr).field` is one interior
-expression node (one `operator_eval`), and `(expr).*` is N independent field-selection nodes.
+expression node (one `operator_eval`), and `(expr).*` is N independent field-selection nodes. Over a
+whole-row reference both are the relation's columns instead (§15).
 
 ## 39. The `||` array concatenation operator (`a || b`)
 
@@ -3262,8 +3308,8 @@ operator spelling of the AF1 builders, with three polymorphic overloads (`array 
 `array_cat`, `array || element` → `array_append`, `element || array` → `array_prepend`). It is the
 one grammar change AF2 makes:
 
-- **Token.** `||` is one operator run (§4). A lone `|` is a generic operator — jed has no
-  bitwise-or operator, so `1 | 2` is `42883`.
+- **Token.** `||` is one operator run (§4). A lone `|` is the bitwise-or operator
+  ([functions.md](functions.md) §2.1).
 - **Precedence.** A new `concat` rung sits between the comparison level and the additive level
   ([grammar.ebnf](../grammar/grammar.ebnf) `concat`; `precedence = 37` in
   [../functions/catalog.toml](../functions/catalog.toml)). This is PostgreSQL's "any other
@@ -3285,8 +3331,8 @@ one grammar change AF2 makes:
 operators** ([array-functions.md §10](array-functions.md)) — three polymorphic
 `anyarray <op> anyarray → boolean` operators, the one grammar change AF4 makes:
 
-- **Tokens.** `@>`, `<@` and `&&` are each one operator run (§4). A lone `@` and a lone `&` are
-  generic operators (jed has no prefix `@` or bitwise-and, so they are `42883`).
+- **Tokens.** `@>`, `<@` and `&&` are each one operator run (§4). A lone `&` is the bitwise-and operator
+  ([functions.md](functions.md) §2.1); a lone `@` is a generic operator (jed has no prefix `@`: `42883`).
 - **Precedence.** They join the existing `concat` rung (the "any other operator" level, `precedence
   = 37`) — sharing `||`'s precedence, **left-associative**, binding **tighter than the comparisons**
   and **looser than `+`/`-`**. The `concat` production gains them as alternatives
@@ -4335,3 +4381,104 @@ prefix operator's left operand). `CREATE CAST … WITHOUT FUNCTION` and `WITH IN
 the attribute names are identifiers, and `NONE` is recognized only before a comma. The checks, codes and storage are
 in [builtin-registration.md](builtin-registration.md) D12 item 7 (D12b) and
 [format.md](../fileformat/format.md) *Operator entry*, *Aggregate entry* and *Cast entry*.
+
+## 64. Joined `UPDATE … FROM` / `DELETE … USING`, and target aliases
+
+```
+UPDATE t [[AS] alias] SET col = {expr | DEFAULT} [, …] [FROM from_item [, …]] [WHERE cond] [RETURNING …]
+DELETE FROM t [[AS] alias] [USING from_item [, …]] [WHERE cond] [RETURNING …]
+```
+
+**The alias** replaces the table's name as the qualifier in every clause, `RETURNING` included: after
+`UPDATE t AS x`, `t.id` is `42P01`. A `SET` target stays an unqualified column name:
+the first name of a dotted one is read as a column, so `SET t.v = 1` is `42703`. On an existing column
+it names a field: `42804` as in PostgreSQL when the column's type is not composite, and `0A000`
+*assigning to a field of column v is not supported* when it is.
+
+**The join.** With a `FROM` (`USING`) list the statement is the [`MERGE`](merge.md)
+
+```
+MERGE INTO t [AS alias] USING <the from list> ON <cond, or TRUE>
+WHEN MATCHED THEN {UPDATE SET … | DELETE}
+```
+
+and shares its execution (merge.md §3–§6): the source evaluated once as `SELECT * FROM <list>`, the
+target probe or hash form, the choice between them, end-state validation, the writes, foreign-key
+actions, cost and privileges (`UPDATE` / `DELETE` and `SELECT` on the target). The list is a query's
+`FROM` list, with commas, joins, `LATERAL` and every kind of item, whose labels stay visible to the
+assignments, `WHERE` and `RETURNING`. It differs from that `MERGE` in four ways:
+
+1. **A target row matched by several source rows is changed once**, by the first matched pair in
+   processing order (merge.md §3), where `MERGE` raises `21000`. A later pair still has its join
+   condition evaluated and charged, then is skipped: its assignments are not evaluated. PostgreSQL
+   also uses one pair but does not say which, so the choice is jed's own and pinned (not
+   oracle-tested).
+2. **`RETURNING *` lists the target's columns first**, then the source's. A bare name in both
+   relations is `42702`, as it is everywhere in the statement; `t.*`, `u.*`, `old.` and `new.` work.
+   `merge_action()` stays `42601`.
+3. **The condition is a `WHERE`**: a non-boolean one is `42804`, as any `WHERE` is, and an aggregate in it `42803`.
+4. **`EXPLAIN`** renders the `MERGE` tree with an `Update t` / `Delete t` root ([explain.md](explain.md) §5).
+
+A source label equal to the target's (its alias, else its name), one inside a join included, is
+`42712` *table name t specified more than once*, a query's own message. The list cannot see the
+target, even in a `LATERAL` item (`42P01`; PostgreSQL reports `42P10` there, ledgered). The target may be
+an automatically updatable view, whose `WHERE` and check option apply as in [views.md](views.md)
+§15.8, a temporary table, or a table of an attached database; the statement may take a `WITH` prefix
+or be the body of a data-modifying CTE. Without a list the statement is the single-table one,
+unchanged. A bare alias is any word a `FROM` item's could be, so `DELETE FROM t ORDER` stays `42601`; after
+`UPDATE t`, `SET` is no alias either. Capabilities `dml.update_from`, `dml.delete_using`, `dml.target_alias`.
+
+## 65. `TRUNCATE`
+
+```
+TRUNCATE [TABLE] [ONLY] name [*] [, …] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]
+```
+
+Removes every row of each listed table, all or nothing, without reading one. `ONLY` and `*` are
+accepted and mean nothing: jed has no table inheritance.
+
+- **Targets** are base tables, temporary ones and an attachment's included. A missing name is `42P01`;
+  a view, materialized view, index, sequence or catalog relation is `42809` *"x" is not a table*. A
+  repeated name counts once.
+- **Foreign keys.** A listed table that a table outside the list references is `0A000` *cannot truncate
+  a table referenced in a foreign key constraint*, whether or not it holds rows; a self-reference is
+  no obstacle. The Detail and Hint are PostgreSQL's ([error-fields.md](error-fields.md) §9.2, §11.9). `CASCADE` adds every referencing table to the list, transitively. No `ON DELETE` action
+  runs. `RESTRICT` is the default.
+- **`RESTART IDENTITY`** resets each sequence owned by a column of a truncated table (`serial` or
+  identity) to its start value, transactionally; `CONTINUE IDENTITY` is the default.
+- **Privileges.** The `DELETE` privilege on every truncated table, one that `CASCADE` added included
+  ([session.md](session.md) §5.3); jed has no separate `TRUNCATE` privilege. It is a write, not DDL:
+  `25006` in a read-only transaction or database, and `allow_ddl` does not apply.
+- **Effects.** Row stores and every index of each table become empty trees and the pages are freed as a
+  drop's are. The internal rowid counter of a keyless table is not reset. Statistics stay and go stale
+  as after a `DELETE` of every row. A table that held rows is a changed table for
+  [change-notifications.md](change-notifications.md) §2.1. Cost is zero, like DDL: the work does not
+  grow with the row count beyond page bookkeeping.
+- It takes no parameters, no `WHERE` and no `RETURNING`, and cannot be prefixed by `WITH`. `EXPLAIN
+  TRUNCATE` is `42601`.
+
+Capability `dml.truncate`.
+
+## 66. `IS [NOT] TRUE` / `FALSE` / `UNKNOWN`
+
+PostgreSQL's boolean tests, at the level of `IS NULL`. `x IS TRUE` is true when `x` is true and false
+when it is false **or NULL**; `IS FALSE` likewise; `IS UNKNOWN` is `IS NULL` on a boolean. `NOT` negates
+the result, so none is ever NULL. The operand is a boolean context: another type is `42804`
+*argument of IS TRUE must be type boolean, not type i32* (the message names the test as written,
+`IS NOT UNKNOWN`, and jed's type name), and an untyped `NULL` or `$N` is boolean. One `operator_eval`, no short circuit.
+A boolean test may follow a comparison, `IS [NOT] NULL` or another boolean test (`n > 1 IS UNKNOWN`,
+`x IS NULL IS TRUE`), but not `IS [NOT] DISTINCT FROM`. Nothing else chains: `x IS TRUE IS NULL` is
+`42601`, as `x IS NULL IS NULL` is, where PostgreSQL accepts both.
+`TRUE`, `FALSE` and `UNKNOWN` are recognized positionally after `IS [NOT]`. No access path or estimate
+reads a boolean test; it filters as any opaque predicate does. A partial index's or `ON CONFLICT`'s
+predicate is matched by the same test structurally ([indexes.md](indexes.md) §9), nothing more. Capability
+`expr.is_boolean`.
+
+## 67. `TRIM` ([string-functions.md](string-functions.md))
+
+`TRIM([BOTH | LEADING | TRAILING] [chars] FROM s)` is the standard spelling of `btrim` / `ltrim` /
+`rtrim(s[, chars])`, `BOTH` by default. As in PostgreSQL's grammar the comma forms work too:
+`trim(s)`, `trim(s, chars)`, `trim(FROM s)`, `trim(LEADING s, chars)`. It is pure sugar the parser
+resolves to the function call, so its types (`text`, `bytea`), overload errors, cost and default output
+name (`btrim`, …) are the function's. It stands as a `FROM` item where the function
+could. `TRIM` is recognized only directly before `(` and is not reserved. Capability `func.trim_syntax`.

@@ -151,6 +151,30 @@ func TestCommitsReportTheirTables(t *testing.T) {
 	}
 }
 
+// TestTruncateReportsTheTablesThatHeldRows: §2.1 lists a truncated table only when it held rows, one
+// CASCADE added included, and never as a schema change.
+func TestTruncateReportsTheTablesThatHeldRows(t *testing.T) {
+	db := notifyMemory(t)
+	notifyExec(t, db, "CREATE TABLE t (id i64 PRIMARY KEY, v i64 UNIQUE)")
+	notifyExec(t, db, "CREATE TABLE u (id serial PRIMARY KEY, t_id i64 REFERENCES t)")
+	notifyExec(t, db, "CREATE TABLE empty (id i64 PRIMARY KEY, t_id i64 REFERENCES t)")
+	notifyExec(t, db, "INSERT INTO t VALUES (1, 1), (2, 2)")
+	notifyExec(t, db, "INSERT INTO u (t_id) VALUES (1)")
+	base := dataVersion(t, db, "main")
+	log := recordEvents(db)
+
+	notifyExec(t, db, "TRUNCATE t CASCADE")
+	// An empty table is an unchanged commit.
+	notifyExec(t, db, "TRUNCATE t, u, empty")
+	notifyExec(t, db, "INSERT INTO u (t_id) VALUES (NULL)")
+	notifyExec(t, db, "TRUNCATE u RESTART IDENTITY")
+	expectEvents(t, log.take(),
+		fmt.Sprintf("main %d t,u", base+1),
+		fmt.Sprintf("main %d u", base+2),
+		fmt.Sprintf("main %d u", base+3),
+	)
+}
+
 func TestSequenceDDLChangesTheSchemaAndItsCounterDoesNot(t *testing.T) {
 	db := notifyMemory(t)
 	base := dataVersion(t, db, "main")

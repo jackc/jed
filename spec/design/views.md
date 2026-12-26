@@ -346,7 +346,7 @@ pushed into it.
 
 PostgreSQL expands `*` when the view is defined, so a column later added to the base table does not
 appear in the view. jed matches that by rewriting the stored text. While the body is planned at
-`CREATE VIEW`, each `*` and `rel.*` select item that the planner expands is replaced, in the token
+`CREATE VIEW`, each `*`, `rel.*` and `(rel).*` select item that the planner expands is replaced, in the token
 stream, by the explicit list it expanded to:
 
 - a column of a relation that has a label renders as `"label" . "column"`;
@@ -360,8 +360,8 @@ Example: `CREATE VIEW v AS SELECT * FROM t` over `t(a, b)` stores
 
 This applies to every `*` anywhere in the body: in derived tables, in CTE bodies (a CTE the body
 never references is still planned, so its `*` is frozen too), in set-operation arms, and in
-`IN`/`EXISTS`/scalar subqueries. A composite whole-row `(expr).*` is a value expansion over a composite type's fixed
-fields and is left as written.
+`IN`/`EXISTS`/scalar subqueries. `(expr).*` over a composite value expands a composite type's fixed fields
+and is left as written.
 
 **Verification.** The expanded text is parsed and planned again. It must produce the same output
 column names and types as the original body. If it does not, `CREATE VIEW` fails with **`0A000`**.
@@ -1169,7 +1169,7 @@ of relation "v" does not exist*), then the expression exactly as a table column'
 validates it ([alter.md](alter.md), [constraints.md](constraints.md) §2) against the column's type
 from the planned body (an untyped NULL column is `text`): a column reference or subquery `0A000`,
 an aggregate `42803`, a type mismatch `42804`. A named composite accepts the same default
-expressions as a table column; array and range columns accept only `DEFAULT NULL`. The shared
+expressions as a table column, array and range columns included. The shared
 [composite-default case](../conformance/suites/ddl/views_owned_sequences.test) exercises this
 ordinary ALTER-default validation in all three cores. `SET DEFAULT NULL` is no default
 (PostgreSQL stores none). `DROP DEFAULT` of a column without one is a no-op.

@@ -307,7 +307,11 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // slot (spec/fileformat/format.md v89; builtin-registration.md §7 step 7f).
 // v90: GiST expressions record the result type used by each component bound.
 // v91: pin persisted callable signatures to their source and the roles in which they resolved.
-pub(crate) const FORMAT_VERSION: u16 = 91;
+// v92: an array or range column may carry an expression DEFAULT — column flags bit3
+// (default_is_expr) without bit7, its text (u16 len ‖ UTF-8) after the element descriptor, in the
+// slot a generation expression's text takes and before an array's collation name; an array of a
+// domain takes the same form. Bit2 stays XX001 (spec/fileformat/format.md v92).
+pub(crate) const FORMAT_VERSION: u16 = 92;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -5994,14 +5998,17 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
             }
             Type::Array(elem) => {
                 // An array column (v10): type_code 15, flags, then the element type descriptor
-                // (spec/design/array.md §3), then (v36, flags bit6) a text[] column's collation name.
-                // Arrays carry no default this slice (flags bits 2/3 = 0).
+                // (spec/design/array.md §3), then (v92, flags bit3) an expression DEFAULT's text, then
+                // (v36, flags bit6) a text[] column's collation name. Bit2 is never set.
                 out.push(15);
                 let mut flags = if col.not_null { 0b10u8 } else { 0 };
                 // bit6 has_collation (v36) — a text[] column with a non-`C` effective collation;
                 // the name follows the element descriptor (spec/design/array.md §3).
                 if col.collation.is_some() {
                     flags |= 0b100_0000;
+                }
+                if col.default_expr.is_some() {
+                    flags |= 0b1000;
                 }
                 // bit7 is_generated + bit3 (v55): the generation expression text follows the
                 // element descriptor, before the collation name. bit0 generated_virtual (v62).
@@ -6018,7 +6025,7 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
                     elem,
                     (col.decimal, col.varchar_len, col.temporal),
                 );
-                push_generated_text(&mut out, col);
+                push_default_or_generated_text(&mut out, col);
                 push_generated_flags(&mut out, w, col);
                 if let Some(coll) = &col.collation {
                     let cb = coll.as_bytes();
@@ -6028,10 +6035,13 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
             }
             Type::Range(elem) => {
                 // A range column (v16): type_code 17, flags, then the element type descriptor — one
-                // scalar code (spec/design/ranges.md §3). Ranges carry no default this slice (flags
-                // bits 2/3 = 0), so the entry is type_code ‖ flags ‖ element_code.
+                // scalar code (spec/design/ranges.md §3), then (v92, flags bit3) an expression
+                // DEFAULT's text. Bit2 is never set.
                 out.push(17);
                 let mut flags = if col.not_null { 0b10u8 } else { 0 };
+                if col.default_expr.is_some() {
+                    flags |= 0b1000;
+                }
                 // bit7 is_generated + bit3 (v55): the generation expression text follows the
                 // element descriptor. bit0 generated_virtual (v62).
                 if col.generated.is_some() {
@@ -6042,7 +6052,7 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
                 }
                 out.push(flags);
                 push_range_element_type(&mut out, w, elem);
-                push_generated_text(&mut out, col);
+                push_default_or_generated_text(&mut out, col);
                 push_generated_flags(&mut out, w, col);
             }
             Type::Record(_) => {
@@ -9295,10 +9305,11 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-/// A container column's generation-expression text (v55, flags bit7): u16 length + UTF-8.
-fn push_generated_text(out: &mut Vec<u8>, col: &Column) {
-    if let Some(g) = &col.generated {
-        let et = g.expr_text.as_bytes();
+/// A container column's expression-default text (v92, flags bit3) or generation-expression text (v55,
+/// flags bit3 + bit7), which take one slot: u16 length + UTF-8.
+fn push_default_or_generated_text(out: &mut Vec<u8>, col: &Column) {
+    if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
+        let et = de.expr_text.as_bytes();
         out.extend_from_slice(&(et.len() as u16).to_be_bytes());
         out.extend_from_slice(et);
     }
@@ -9354,7 +9365,7 @@ fn push_domain_column(
     du: &crate::catalog::DomainUse,
 ) {
     let mut flags = if col.not_null { 0b10u8 } else { 0 };
-    if col.default_expr.is_some() && !du.element {
+    if col.default_expr.is_some() {
         flags |= 0b1000;
     }
     if col.collation.is_some() {
@@ -9367,21 +9378,15 @@ fn push_domain_column(
         out.push(15);
         out.push(flags);
         push_named_type(out, 22, &du.name);
-        push_generated_text(out, col);
-        push_generated_flags(out, w, col);
     } else {
         out.push(22);
         out.push(flags);
         let n = du.name.as_bytes();
         out.extend_from_slice(&(n.len() as u16).to_be_bytes());
         out.extend_from_slice(n);
-        if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
-            let et = de.expr_text.as_bytes();
-            out.extend_from_slice(&(et.len() as u16).to_be_bytes());
-            out.extend_from_slice(et);
-        }
-        push_generated_flags(out, w, col);
     }
+    push_default_or_generated_text(out, col);
+    push_generated_flags(out, w, col);
     if let Some(coll) = &col.collation {
         let cb = coll.as_bytes();
         out.extend_from_slice(&(cb.len() as u16).to_be_bytes());
@@ -9831,6 +9836,28 @@ fn container_generated_flag(flags: u8) -> Result<bool> {
     }
 }
 
+/// An array or range column's expression text, after its element descriptor (flags bit3): its
+/// expression default (v92), or with bit7 its generation expression, followed by its
+/// `generated_flags` byte (v84).
+fn read_default_or_generated(
+    buf: &[u8],
+    pos: &mut usize,
+    ld: &mut TypeDirLoad,
+    flags: u8,
+    is_generated: bool,
+) -> Result<(Option<DefaultExpr>, Option<DefaultExpr>)> {
+    if flags & 0b1000 == 0 {
+        return Ok((None, None));
+    }
+    // Text this binary cannot parse is kept, unparsed (unparsable-definitions.md).
+    let mut e = read_stored_expr(buf, pos)?;
+    if !is_generated {
+        return Ok((Some(e), None));
+    }
+    e.host_deps = read_generated_flags(buf, pos, ld, flags & 0b1 != 0)?;
+    Ok((None, Some(e)))
+}
+
 /// Decode one table definition as [`table_entry_bytes`] writes it: the name, then the definition
 /// entry's body, giving the `Table` with its pk list, checks and index definitions. The roots and
 /// the row count come from the table's state entry (`catalog_tree::decode_cat_state`).
@@ -9903,24 +9930,17 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
         }
         if tc == 15 {
             // An array column (v10): flags, then the element type descriptor
-            // (spec/design/array.md §3). Arrays carry no default this slice.
+            // (spec/design/array.md §3), then (v92, flags bit3) an expression DEFAULT's text.
             let flags = read_u8(buf, pos)?;
             // bit0 generated_virtual (v62) only with bit7 is_generated.
             if flags & 0b1000_0001 == 0b1 {
                 return Err(corrupt("generated_virtual set without is_generated"));
             }
-            if container_generated_flag(flags)? != (flags & 0b1000 != 0) {
-                return Err(corrupt("default_is_expr set on an array column"));
-            }
+            let is_generated = container_generated_flag(flags)?;
             let (elem, elem_domain, (decimal, varchar_len, temporal)) =
                 read_array_element_decl(buf, pos, ld)?;
-            let generated = if flags & 0b1000_0000 != 0 {
-                let mut g = read_stored_expr(buf, pos)?;
-                g.host_deps = read_generated_flags(buf, pos, ld, flags & 0b1 != 0)?;
-                Some(g)
-            } else {
-                None
-            };
+            let (default_expr, generated) =
+                read_default_or_generated(buf, pos, ld, flags, is_generated)?;
             // bit6 has_collation (v36): a text[] column's non-`C` collation name follows the
             // element descriptor; the bit on any other element type is corrupt (array.md §3). An
             // array of a domain is checked when the loader erases it (domain.md §7).
@@ -9941,7 +9961,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
                 primary_key: false,
                 not_null: flags & 0b10 != 0,
                 default: None,
-                default_expr: None,
+                default_expr,
                 identity: None,
                 collation,
                 no_collation: false,
@@ -9957,24 +9977,20 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
         }
         if tc == 17 {
             // A range column (v16): flags, then the element type descriptor — one scalar code
-            // (spec/design/ranges.md §3). Ranges carry no default this slice (and never identity).
+            // (spec/design/ranges.md §3), then (v92, flags bit3) an expression DEFAULT's text. A
+            // range is never an identity.
             let flags = read_u8(buf, pos)?;
             // bit0 generated_virtual (v62) only with bit7 is_generated.
             if flags & 0b1000_0001 == 0b1 {
                 return Err(corrupt("generated_virtual set without is_generated"));
             }
-            if flags & 0b100_0000 != 0 || container_generated_flag(flags)? != (flags & 0b1000 != 0)
-            {
+            if flags & 0b100_0000 != 0 {
                 return Err(corrupt("invalid range column flags"));
             }
+            let is_generated = container_generated_flag(flags)?;
             let elem = read_range_element_type(buf, pos, ld)?;
-            let generated = if flags & 0b1000_0000 != 0 {
-                let mut g = read_stored_expr(buf, pos)?;
-                g.host_deps = read_generated_flags(buf, pos, ld, flags & 0b1 != 0)?;
-                Some(g)
-            } else {
-                None
-            };
+            let (default_expr, generated) =
+                read_default_or_generated(buf, pos, ld, flags, is_generated)?;
             columns.push(Column {
                 name: cname,
                 ty: Type::Range(Box::new(elem)),
@@ -9984,7 +10000,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
                 primary_key: false,
                 not_null: flags & 0b10 != 0,
                 default: None,
-                default_expr: None,
+                default_expr,
                 identity: None,
                 collation: None,
                 no_collation: false,

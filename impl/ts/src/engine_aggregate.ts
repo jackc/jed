@@ -36,10 +36,7 @@ import type { EngineKernelSlot as KernelSlotRow } from "./kernels_gen.ts";
 export function engineAggregateKernel(subject: string, kname: string): EngineKernelRow {
   const k = engineKernelNamed(kname);
   if (k === null) {
-    throw engineError(
-      "undefined_function",
-      `${subject}: engine kernel ${JSON.stringify(kname)} does not exist`,
-    );
+    throw engineError("undefined_function", `${subject}: engine kernel "${kname}" does not exist`);
   }
   if (!k.host) throw kernelNotOffered(k, subject);
   if (k.aggregate !== true) throw engineAggregateFail(subject, k, "is not an aggregate kernel");

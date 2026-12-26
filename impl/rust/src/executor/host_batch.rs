@@ -84,7 +84,7 @@ fn trivially_evaluable(e: &RExpr) -> bool {
         RExpr::Column(_)
             | RExpr::OuterColumn { .. }
             | RExpr::Param(_)
-            | RExpr::ConstInt(_)
+            | RExpr::ConstInt(..)
             | RExpr::ConstBool(_)
             | RExpr::ConstText(_)
             | RExpr::ConstBpchar(_)
@@ -113,7 +113,7 @@ fn clone_trivial(e: &RExpr) -> RExpr {
             index: *index,
         },
         RExpr::Param(i) => RExpr::Param(*i),
-        RExpr::ConstInt(v) => RExpr::ConstInt(*v),
+        RExpr::ConstInt(v, ty) => RExpr::ConstInt(*v, *ty),
         RExpr::ConstBool(v) => RExpr::ConstBool(*v),
         RExpr::ConstText(v) => RExpr::ConstText(v.clone()),
         RExpr::ConstDecimal(v) => RExpr::ConstDecimal(v.clone()),

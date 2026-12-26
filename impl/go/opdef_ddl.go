@@ -130,7 +130,7 @@ func (db *engine) executeCreateOperator(co *createOperator) error {
 	if co.HasRestrict {
 		sel, ok := selectivityNamed(co.Restrict)
 		if !ok {
-			return newError(InvalidParameterValue, fmt.Sprintf("operator %s: unknown selectivity class %q (RESTRICT takes match, matching or opaque)", sym, co.Restrict))
+			return newError(InvalidParameterValue, fmt.Sprintf("operator %s: unknown selectivity class \"%s\" (RESTRICT takes match, matching or opaque)", sym, co.Restrict))
 		}
 		if !boolean {
 			return newError(InvalidFunctionDefinition, "only boolean operators can have restriction selectivity")
@@ -522,7 +522,7 @@ func (s *snapshot) checkAggregateUnique(reg *hostRegistry, d *aggDef, args []def
 		}
 	}
 	if dup {
-		return newError(DuplicateFunction, fmt.Sprintf("function %q already exists with same argument types", d.Name))
+		return newError(DuplicateFunction, fmt.Sprintf("function \"%s\" already exists with same argument types", d.Name))
 	}
 	return nil
 }
@@ -739,11 +739,11 @@ func (db *engine) executeCreateCast(cc *createCast) error {
 		}
 		switch len(ids) {
 		case 0:
-			return newError(UndefinedFunction, fmt.Sprintf("could not find a function named %q", cc.Function))
+			return newError(UndefinedFunction, fmt.Sprintf("could not find a function named \"%s\"", cc.Function))
 		case 1:
 			fn = ids[0]
 		default:
-			return newError(AmbiguousFunction, fmt.Sprintf("function name %q is not unique", cc.Function)).
+			return newError(AmbiguousFunction, fmt.Sprintf("function name \"%s\" is not unique", cc.Function)).
 				withHint("Specify the argument list to select the function unambiguously.")
 		}
 	}

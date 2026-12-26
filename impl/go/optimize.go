@@ -735,6 +735,9 @@ func expressionRelationDependencies(plan *selectPlan, expr *rExpr, deps []bool) 
 	for _, arg := range expr.sargs {
 		expressionRelationDependencies(plan, arg, deps)
 	}
+	for _, bound := range subscriptBounds(expr) {
+		expressionRelationDependencies(plan, bound, deps)
+	}
 }
 
 // An intact ON can be scheduled by this extension exactly when its sole

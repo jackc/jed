@@ -25,6 +25,9 @@ pub(crate) fn resolve_builtin_binary(
             outline(|| resolve_regex(scope, lhs, rhs, false, false, false, agg, params))
         }
         BinaryOp::Concat => outline(|| resolve_concat(scope, lhs, rhs, agg, params)),
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+            outline(|| resolve_bitwise(scope, op, lhs, rhs, agg, params))
+        }
         // The containment/overlap operators (@>/<@/&&, shared by arrays and ranges) and the five
         // range-only positional/adjacency operators (<</>>/&</&>/-|-) all dispatch here: the operand
         // type chooses the array axis (array-functions.md §10) or the range axis (range-functions.md §3).
@@ -645,18 +648,23 @@ pub(crate) fn resolve_set_op(
     let mut fl = resolve_first(scope, lhs, agg, params)?;
     let mut fr = resolve_first(scope, rhs, agg, params)?;
     // A bare parameter facing an array or range takes its type (api.md §5): `tags @> $1` binds an
-    // array, `during && $1` a range. A range's element needs a cast (`during @> $1::i32`).
-    let array_or_range =
-        |t: &ResolvedType| matches!(t, ResolvedType::Array(_) | ResolvedType::Range(_));
+    // array, `during && $1` a range. A range's element needs a cast (`during @> $1::i32`). No shift
+    // takes an array, so an untyped operand beside one stays as written (functions.md §2.1).
+    let shift = matches!(op, BinaryOp::StrictlyLeft | BinaryOp::StrictlyRight);
+    let adoptable = |t: &ResolvedType| match t {
+        ResolvedType::Range(_) => true,
+        ResolvedType::Array(_) => !shift,
+        _ => false,
+    };
     let (mut adopted_l, mut adopted_r) = (false, false);
-    if array_or_range(&fl.ty)
+    if adoptable(&fl.ty)
         && let Some(adopted) = adopt_container_param(scope, rhs, &fl.ty, params)?
     {
         fr = FirstPass::opaque(adopted);
         adopted_r = true;
     }
     if !adopted_r
-        && array_or_range(&fr.ty)
+        && adoptable(&fr.ty)
         && let Some(adopted) = adopt_container_param(scope, lhs, &fr.ty, params)?
     {
         fl = FirstPass::opaque(adopted);
@@ -666,6 +674,8 @@ pub(crate) fn resolve_set_op(
     // RANGE axis if either operand is a range. (The five positional operators are range-only; on a
     // non-range pair they fall through to the array branch below, which rejects them as 42883.)
     if matches!(lt, ResolvedType::Range(_)) || matches!(rt, ResolvedType::Range(_)) {
+        // Taken as written, whatever cost a nested operator left.
+        params.operator_cost = 0;
         return resolve_range_op(scope, op, lhs, rhs, fl, fr, agg, params);
     }
 
@@ -676,6 +686,11 @@ pub(crate) fn resolve_set_op(
         && (lt.is_jsonb() || rt.is_jsonb())
     {
         return resolve_jsonb_contains(scope, op, lhs, rhs, fl, fr, agg, params);
+    }
+
+    // The integer shifts (functions.md §2.1).
+    if shift {
+        return resolve_shift(scope, op, lhs, rhs, fl, fr, agg, params);
     }
 
     // ARRAY axis: only @>/<@/&& have an array overload (array-functions.md §10); a
@@ -730,6 +745,92 @@ pub(crate) fn resolve_set_op(
         tier.operator_registrations().bind(&ch, rl, Some(rr)).0,
         ResolvedType::Bool,
     ))
+}
+
+/// Resolve an integer bitwise operator `&` / `|` / `#` (functions.md §2.1), its operands typed as an
+/// arithmetic operator's ([`resolve_operator_operands`]). It has no float row and reads no string
+/// literal, so beside any operand a literal keeps its own type, and an operand of no integer type
+/// types no parameter.
+#[inline(never)]
+fn resolve_bitwise(
+    scope: &Scope,
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if is_unknown_literal(lhs) && is_unknown_literal(rhs) {
+        return Err(ambiguous_operator(binary_op_symbol(op), true));
+    }
+    let is_param = |e: &Expr| matches!(e, Expr::Param(..));
+    // An adaptable operand but a parameter is a literal.
+    let (rl, lt, rr, rt) = if is_adaptable_operand(lhs) && !is_param(lhs) {
+        let l = resolve(scope, lhs, None, agg, params)?;
+        resolve_operator_operands_with_lhs(scope, l, rhs, agg, params)?
+    } else if is_adaptable_operand(rhs) && !is_param(rhs) && !is_param(lhs) {
+        let (rl, lt) = resolve(scope, lhs, None, agg, params)?;
+        let (rr, rt) = resolve(scope, rhs, None, agg, params)?;
+        (rl, lt, rr, rt)
+    } else {
+        resolve_operator_operands(scope, lhs, rhs, agg, params)?
+    };
+    let types_param = |t: &ResolvedType| matches!(t, ResolvedType::Int(_) | ResolvedType::Null);
+    let untyped = (
+        is_param(lhs) && !types_param(&rt),
+        is_param(rhs) && !types_param(&lt),
+    );
+    let lt = if untyped.0 { ResolvedType::Null } else { lt };
+    let rt = if untyped.1 { ResolvedType::Null } else { rt };
+    arith_node(op, (rl, lt, rr, rt), params)
+}
+
+/// Resolve an integer shift `<<` / `>>` (functions.md §2.1) over operands already resolved with no
+/// hint, neither a range. A string literal, NULL or `$N` is unknown to the operator matcher and in the
+/// error; the `$N` then takes the type the chosen operator declares there — the count's is i32
+/// whatever the left operand's width, as PostgreSQL's `oper_select_candidate` has it — and a string
+/// literal takes no integer slot.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn resolve_shift(
+    scope: &Scope,
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    fl: FirstPass,
+    fr: FirstPass,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    params.operator_cost = 0;
+    let sym = binary_op_symbol(op);
+    let is_param = |e: &Expr| matches!(e, Expr::Param(..));
+    let is_string = |e: &Expr| matches!(e, Expr::Literal(Literal::Text(_), _));
+    let (mut rl, lt) = fl.into_pair();
+    let (mut rr, rt) = fr.into_pair();
+    let written = |e: &Expr, t: ResolvedType| {
+        if is_unknown_literal(e) || is_param(e) {
+            ResolvedType::Null
+        } else {
+            t
+        }
+    };
+    let (lt, rt) = (written(lhs, lt), written(rhs, rt));
+    let tier = reserved_of(scope);
+    let ch = match tier.match_binary_operator(sym, &lt, &rt) {
+        OperatorMatch::Ambiguous => return Err(ambiguous_binary_operator(sym, &lt, &rt)),
+        OperatorMatch::Matched(ch) if !is_string(lhs) && !is_string(rhs) => ch,
+        OperatorMatch::Matched(_) | OperatorMatch::None => return Err(no_operator(sym, &lt, &rt)),
+    };
+    if is_param(lhs) {
+        rl = resolve_under(scope, lhs, &ch.at[0], agg, params)?.0;
+    }
+    if is_param(rhs) {
+        rr = resolve_under(scope, rhs, &ch.at[1], agg, params)?.0;
+    }
+    // Ranked against the symbol's host operators (builtin-registration.md D1 item 2).
+    params.operator_cost = i64::from(ch.cost);
+    Ok(tier.operator_registrations().bind(&ch, rl, Some(rr)))
 }
 
 /// Resolve a jsonb containment operator `@>` / `<@` (json-sql-functions.md §1, J5). Both operands
@@ -1687,6 +1788,9 @@ pub(crate) fn binary_op_symbol(op: BinaryOp) -> &'static str {
         BinaryOp::JsonPathExists => "@?",
         BinaryOp::JsonPathMatch => "@@",
         BinaryOp::Tilde => "~",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitOr => "|",
+        BinaryOp::BitXor => "#",
     }
 }
 

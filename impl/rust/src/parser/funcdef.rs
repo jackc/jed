@@ -238,7 +238,7 @@ impl Parser {
                     }
                     if !lang.eq_ignore_ascii_case("internal") {
                         return Err(syntax(format!(
-                            "language {lang:?} is not supported: only LANGUAGE internal is"
+                            "language \"{lang}\" is not supported: only LANGUAGE internal is"
                         )));
                     }
                     has_language = true;
@@ -342,7 +342,7 @@ impl Parser {
                 "security" | "external" | "set" | "parallel" | "support" | "transform" => {
                     return Err(unsupported(&kw.to_ascii_uppercase()));
                 }
-                _ => return Err(syntax(format!("syntax error at or near {kw:?}"))),
+                _ => return Err(syntax(format!("syntax error at or near \"{kw}\""))),
             }
         }
         if !matches!(self.peek(), Token::Eof) {

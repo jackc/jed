@@ -3,12 +3,12 @@
 // executeMergeSteps) live in executor.ts, beside UPDATE and DELETE, whose helpers they share; this
 // file holds the parts that need no Engine. Mirrors impl/rust/src/executor/merge.rs.
 
-import type { Expr, MergeMatch, Overriding, SrcLoc } from "./ast.ts";
+import type { Expr, MergeClause, MergeMatch, MergeOrigin, Overriding, SrcLoc } from "./ast.ts";
 import type { Table } from "./catalog.ts";
 import { columnIndex } from "./catalog.ts";
 import { engineError, generatedAlwaysInsert } from "./errors.ts";
 import { generatedInsertError } from "./generated.ts";
-import type { HashJoinPlan, QueryPlan, RExpr, ScopeRel } from "./executor.ts";
+import type { HashJoinPlan, QueryPlan, RExpr, RowVersion, ScopeRel } from "./executor.ts";
 import type { Deriv, Typmod } from "./resolve.ts";
 import type { ResolvedType } from "./executor.ts";
 import type { Row } from "./storage.ts";
@@ -63,6 +63,9 @@ export type MergeReturning = {
 
 // MergePlan is a resolved MERGE (merge.md §2/§3), owning everything execution needs.
 export type MergePlan = {
+  // The statement the plan was written as: a joined UPDATE / DELETE changes a target row once, by its
+  // first matched pair, where a MERGE raises 21000 (spec/design/grammar.md §64).
+  origin: MergeOrigin;
   source: QueryPlan;
   // The source's width.
   width: number;
@@ -110,17 +113,17 @@ export function mergeSourceRel(table: Table, label: string, offset: number): Sco
   return { label, table, offset };
 }
 
-// mergeVersionRel is a qualifier-only row-version relation (old / new) over the target's columns —
-// a view's columns for a MERGE into a view.
-export function mergeVersionRel(
-  table: Table,
-  vw: ViewWrite | null,
-  label: string,
-  offset: number,
-): ScopeRel {
-  const rel: ScopeRel = { label, table, offset, qualifierOnly: true };
-  if (vw !== null) rel.layer = vw.top;
-  return rel;
+// mergeVersions is whether a MERGE's returned rows have their old and their new version
+// (generated-columns.md §5.3): an INSERT action's row has no old version and a DELETE's no new one. DO
+// NOTHING returns no row.
+export function mergeVersions(clauses: MergeClause[]): { old: RowVersion; new: RowVersion } {
+  const has = (...kinds: string[]): boolean => clauses.some((c) => kinds.includes(c.action.kind));
+  const version = (without: boolean, withIt: boolean): RowVersion =>
+    !without ? "always" : withIt ? "sometimes" : "never";
+  return {
+    old: version(has("insert"), has("update", "delete")),
+    new: version(has("delete"), has("update", "insert")),
+  };
 }
 
 // mergeTargetRel is the target relation at flat offset (Scope.targetRel moved): labeled by its

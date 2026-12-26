@@ -117,7 +117,7 @@ impl SubstringKey {
         };
         let [
             input @ RExpr::Column(c),
-            RExpr::ConstInt(start),
+            RExpr::ConstInt(start, _),
             length @ ..,
         ] = args.as_slice()
         else {
@@ -125,7 +125,7 @@ impl SubstringKey {
         };
         let count = match length {
             [] => None,
-            [RExpr::ConstInt(n)] => Some(*n),
+            [RExpr::ConstInt(n, _)] => Some(*n),
             _ => return None,
         };
         let source = text[*c]?;

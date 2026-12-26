@@ -1156,7 +1156,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             info: info.clone(),
             def: def.clone(),
         },
-        RExpr::ConstInt(v) => RExpr::ConstInt(*v),
+        RExpr::ConstInt(v, ty) => RExpr::ConstInt(*v, *ty),
         RExpr::ConstBool(v) => RExpr::ConstBool(*v),
         RExpr::ConstText(v) => RExpr::ConstText(v.clone()),
         RExpr::ConstBpchar(v) => RExpr::ConstBpchar(v.clone()),

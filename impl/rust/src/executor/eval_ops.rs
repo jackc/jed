@@ -1411,7 +1411,7 @@ pub(crate) fn narrow_assigned_const(
     target: ScalarType,
     e: &Expr,
 ) -> Result<(RExpr, ResolvedType)> {
-    if let (RExpr::ConstInt(v), ResolvedType::Int(t)) = (&node, &ty)
+    if let (RExpr::ConstInt(v, _), ResolvedType::Int(t)) = (&node, &ty)
         && target.is_integer()
         && target.rank() < t.rank()
     {
@@ -1454,6 +1454,32 @@ pub(crate) fn col_idx(table: &Table, name: &str) -> Result<usize> {
     table
         .column_index(name)
         .ok_or_else(|| undefined_column(name))
+}
+
+/// The ordinal of a `SET` target's column. An unknown one is 42703; a field of a column (`SET c.f =
+/// …`) is 42804 when the column is not composite, else 0A000 (spec/design/grammar.md §64). Each is
+/// located at the target's first name.
+pub(crate) fn assigned_column(table: &Table, a: &crate::ast::Assignment) -> Result<usize> {
+    let idx = col_idx(table, &a.column).map_err(|e| e.with_position(a.pos.0))?;
+    let Some(field) = &a.field else {
+        return Ok(idx);
+    };
+    let err = match &table.columns[idx].ty {
+        Type::Composite(_) => EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!(
+                "assigning to a field of column {} is not supported",
+                a.column
+            ),
+        ),
+        ty => type_error(format!(
+            "cannot assign to field \"{field}\" of column \"{}\" because its type {} is not a \
+             composite type",
+            a.column,
+            ty.canonical_name()
+        )),
+    };
+    Err(err.with_position(a.pos.0))
 }
 
 /// 42703 — a column name that no relation in scope defines.
@@ -2343,7 +2369,7 @@ pub(crate) fn coerce_string_literal(
             (RExpr::ConstDecimal(d), ResolvedType::Decimal)
         }
         ScalarType::Int16 | ScalarType::Int32 | ScalarType::Int64 => (
-            RExpr::ConstInt(parse_int_literal(s, target)?),
+            RExpr::ConstInt(parse_int_literal(s, target)?, Some(target)),
             ResolvedType::Int(target),
         ),
         // `float '…'` / `real '…'` / CAST('…' AS f64) — parse via the float input function
@@ -2916,7 +2942,7 @@ pub(crate) fn resolve_arbiters(
     };
     // The scope elements and the predicate resolve in: the table's columns (an index expression's
     // scope), or the view's, each denoting its base column or read-only select item.
-    let mut scope = Scope::write_target(catalog, tdef, vw);
+    let mut scope = Scope::write_target(catalog, tdef, vw, None);
     scope.storage_collation = true;
     let resolve_expr = |e: &Expr| -> Result<RExpr> {
         reject_index_predicate_structure(e)?;

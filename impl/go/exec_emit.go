@@ -2262,6 +2262,11 @@ func (db *engine) foldUncorrelatedInRExpr(e *rExpr, bound []Value, ctes cteCtx, 
 			return err
 		}
 	}
+	for _, b := range subscriptBounds(e) {
+		if err := db.foldUncorrelatedInRExpr(b, bound, ctes, cost); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -2455,6 +2460,11 @@ func rexprReferencesOuter(e *rExpr, depth int) bool {
 			return true
 		}
 	}
+	for _, b := range subscriptBounds(e) {
+		if rexprReferencesOuter(b, depth) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -2506,6 +2516,9 @@ func collectTouched(e *rExpr, depth int, touched []bool) {
 	collectTouched(e.caseEls, depth, touched)
 	for _, a := range e.sargs {
 		collectTouched(a, depth, touched)
+	}
+	for _, b := range subscriptBounds(e) {
+		collectTouched(b, depth, touched)
 	}
 }
 
@@ -2664,23 +2677,31 @@ func expandGroupBy(items []groupItem) ([][]*exprNode, error) {
 
 // groupKeyExpr records a general-expression GROUP BY key (`GROUP BY a + b`, aggregates.md §15): its
 // canonical AST (so a matching projection / HAVING / ORDER BY expression resolves to its synthetic
-// slot) and its resolved type. A key that is a bare enclosing-query column (query.group_by_correlated)
-// also records that column's (level, index), so any spelling of the same outer column — `x` or `o.x` —
-// matches it, as PostgreSQL matches grouping expressions by the resolved column.
+// slot) and its resolved type. A key that is a column — an enclosing query's (query.group_by_correlated)
+// or a virtual generated one (generated-columns.md §5.4) — is matched by which column it is (col), never
+// by its text: any spelling of the column names it, and another column of the same name does not.
 type groupKeyExpr struct {
-	canon exprNode
+	canon exprNode // unset for a column key
 	ty    resolvedType
-	outer *rExpr // the reOuterColumn node when the key is a bare enclosing-query column
+	col   *resolved
 }
 
-// matchGroupOuter reports whether the enclosing-query column at (level, index) is a GROUP BY key in
-// this aggregate context, returning that group's master position (query.group_by_correlated).
-func matchGroupOuter(ag *aggCtx, level, index int) (int, resolvedType, bool) {
+// same reports whether two expression keys are one key: the same column, or equal expressions.
+func (a *groupKeyExpr) same(b *groupKeyExpr) bool {
+	if a.col != nil || b.col != nil {
+		return a.col != nil && b.col != nil && *a.col == *b.col
+	}
+	return exprEqual(a.canon, b.canon)
+}
+
+// matchGroupColumn reports whether column r is an expression GROUP BY key in this aggregate context,
+// returning that group's master position and type.
+func matchGroupColumn(ag *aggCtx, r resolved) (int, resolvedType, bool) {
 	if ag == nil {
 		return 0, resolvedType{}, false
 	}
 	for p, gk := range ag.groupKeyExprs {
-		if gk != nil && gk.outer != nil && gk.outer.level == level && gk.outer.index == index {
+		if gk != nil && gk.col != nil && *gk.col == r {
 			return p, gk.ty, true
 		}
 	}
@@ -2695,48 +2716,65 @@ type groupKeyResolved struct {
 	index    int    // valid when isColumn
 	node     *rExpr // valid when !isColumn — the materialized expression
 	ty       resolvedType
-	canon    exprNode // valid when !isColumn — the canonical AST kept for projection matching
+	canon    exprNode // the canonical AST of an expression that is no column, for projection matching
+	// col is the column a materialized key is: an enclosing query's, or a virtual generated one.
+	col *resolved
+}
+
+// derivation is an expression key's collation derivation (spec/design/collation.md §1).
+func (g *groupKeyResolved) derivation(s *scope) (deriv, error) {
+	if g.col != nil {
+		return catColumnDeriv(s.columnOf(*g.col)), nil
+	}
+	return deriveCollation(s, g.canon)
 }
 
 // resolveGroupTerm resolves one GROUP BY grouping term to a column or a materialized expression
 // (aggregates.md §15). Classifies the term: a bare integer literal is a select-list ORDINAL (1-based;
 // out of range 42P10) whose target select item is then resolved as a term; otherwise it is a column
 // / alias / general expression (resolveGroupNamed).
-func resolveGroupTerm(s *scope, term exprNode, items selectItems, params *paramTypes) (groupKeyResolved, error) {
+func resolveGroupTerm(s *scope, term exprNode, outputs *outputColumns, params *paramTypes) (groupKeyResolved, error) {
 	// Only a *bare* integer literal is an ordinal — `GROUP BY 1`; `GROUP BY 1 + 1` is a constant
 	// expression (PG). The parser folds a unary minus into the value, so a negative is just out of
-	// range. The select list fixes the position count: `*` expands to the scope width.
+	// range. The position counts the expanded output columns (grammar.md §8).
 	if term.Kind == exprLiteral && term.Literal != nil && term.Literal.Kind == literalInt {
-		n := term.Literal.Int
-		var ncols int64
-		if items.All {
-			ncols = int64(s.width())
-		} else {
-			ncols = int64(len(items.Items))
+		c, err := outputs.at(term.Literal.Int, "GROUP BY")
+		if err != nil {
+			return groupKeyResolved{}, err
 		}
-		if n < 1 || n > ncols {
-			return groupKeyResolved{}, newError(InvalidColumnReference,
-				fmt.Sprintf("GROUP BY position %d is not in select list", n))
-		}
-		pos := int(n - 1)
-		if items.All {
-			// `SELECT *` — the ordinal names the column at that scope position directly. A virtual
-			// generated column groups by its expansion (generated-columns.md §5.4).
-			if isVirtualAt(s, pos) {
-				return resolveGroupExpr(s, virtualColumnAST(s, pos), params)
-			}
-			return groupKeyResolved{isColumn: true, index: pos}, nil
-		}
-		return resolveGroupExpr(s, items.Items[pos].Expr, params)
+		return resolveGroupOutput(s, c, params)
 	}
-	return resolveGroupNamed(s, term, items, params)
+	return resolveGroupNamed(s, term, outputs, params)
+}
+
+// resolveGroupOutput groups by an output column: a star's column directly, an item as a grouping
+// expression. A column of an enclosing query's relation is an expression too (query.group_by_correlated).
+func resolveGroupOutput(s *scope, c *outputColumn, params *paramTypes) (groupKeyResolved, error) {
+	if !c.star {
+		return resolveGroupExpr(s, c.item.Expr, params)
+	}
+	return resolveGroupColumn(s, c.ref, c.name)
+}
+
+// resolveGroupColumn groups by the column r. An enclosing-query column is a per-evaluation constant,
+// materialized as an expression key (query.group_by_correlated, grammar.md §26), and so is a virtual
+// generated column, which groups by its expansion (generated-columns.md §5.4).
+func resolveGroupColumn(s *scope, r resolved, name string) (groupKeyResolved, error) {
+	if r.level == 0 && !r.layered && !isVirtualAt(s, r.index) {
+		return groupKeyResolved{isColumn: true, index: r.index}, nil
+	}
+	node, ty, err := resolveColumnRef(s, &aggCtx{}, r, name)
+	if err != nil {
+		return groupKeyResolved{}, err
+	}
+	return groupKeyResolved{node: node, ty: ty, col: &r}, nil
 }
 
 // resolveGroupNamed resolves a non-ordinal grouping term: a bare/qualified column, an output alias,
 // or a general expression (aggregates.md §15). A bare name resolves an INPUT column FIRST, then —
 // only if there is no such column — an output alias (PG's rule, the opposite of ORDER BY's
 // output-first rule).
-func resolveGroupNamed(s *scope, term exprNode, items selectItems, params *paramTypes) (groupKeyResolved, error) {
+func resolveGroupNamed(s *scope, term exprNode, outputs *outputColumns, params *paramTypes) (groupKeyResolved, error) {
 	switch term.Kind {
 	case exprColumn:
 		r, err := s.resolveBareAt(term.Column, term.Pos)
@@ -2744,12 +2782,12 @@ func resolveGroupNamed(s *scope, term exprNode, items selectItems, params *param
 			// No input column of this name: try an output alias (`SELECT a+b AS s … GROUP BY s`). If
 			// none matches either, propagate the original 42703.
 			if se, ok := err.(*EngineError); ok && se.State == UndefinedColumn {
-				aexpr, aerr := orderAliasMatch(items, term.Column, s)
-				if aerr != nil {
-					return groupKeyResolved{}, aerr
+				matched, merr := outputs.named(term.Column)
+				if merr != nil {
+					return groupKeyResolved{}, merr
 				}
-				if aexpr != nil {
-					return resolveGroupExpr(s, *aexpr, params)
+				if matched != nil {
+					return resolveGroupOutput(s, matched, params)
 				}
 				// A whole-row reference groups by the record value (grammar.md §15).
 				if s.isRecordWholeRow(term.Column) {
@@ -2758,42 +2796,29 @@ func resolveGroupNamed(s *scope, term exprNode, items selectItems, params *param
 			}
 			return groupKeyResolved{}, err
 		}
-		// An enclosing-query column is a per-evaluation constant: materialize it as an expression
-		// key (query.group_by_correlated, grammar.md §26). A virtual generated column is an
-		// expression key too (generated-columns.md §5.4).
-		if r.level != 0 || (!r.layered && isVirtualAt(s, r.index)) {
-			return resolveGroupExpr(s, term, params)
-		}
-		return groupKeyResolved{isColumn: true, index: r.index}, nil
-	case exprQualifiedColumn:
-		r, err := s.resolveQualifiedAt(term.Qualifier, term.Column, term.Pos)
+		return resolveGroupColumn(s, r, term.Column)
+	case exprQualifiedColumn, exprFieldAccess:
+		r, ok, err := s.columnRefAt(&term)
 		if err != nil {
 			return groupKeyResolved{}, err
 		}
-		if r.level != 0 || (!r.layered && isVirtualAt(s, r.index)) {
+		if !ok {
 			return resolveGroupExpr(s, term, params)
 		}
-		return groupKeyResolved{isColumn: true, index: r.index}, nil
+		return resolveGroupColumn(s, r, s.columnOf(r).Name)
 	default:
 		return resolveGroupExpr(s, term, params)
 	}
 }
 
 // resolveGroupExpr resolves a grouping expression (the target of an ordinal/alias, or a general
-// `GROUP BY a+b`). A plain column expression stays a COLUMN key (so the projection's bare-column path
+// `GROUP BY a+b`). A column stays that column (resolveGroupColumn, so the projection's column path
 // matches it); anything else is MATERIALIZED — resolved against the input row with aggregates
 // forbidden (an aggregate in GROUP BY is 42803), its canonical AST kept for projection matching
 // (aggregates.md §15).
 func resolveGroupExpr(s *scope, e exprNode, params *paramTypes) (groupKeyResolved, error) {
-	switch e.Kind {
-	case exprColumn:
-		if r, err := s.resolveBare(e.Column); err == nil && r.level == 0 && (r.layered || !isVirtualAt(s, r.index)) {
-			return groupKeyResolved{isColumn: true, index: r.index}, nil
-		}
-	case exprQualifiedColumn:
-		if r, err := s.resolveQualified(e.Qualifier, e.Column); err == nil && r.level == 0 && (r.layered || !isVirtualAt(s, r.index)) {
-			return groupKeyResolved{isColumn: true, index: r.index}, nil
-		}
+	if r, ok, err := s.columnRef(&e); ok && err == nil {
+		return resolveGroupColumn(s, r, s.columnOf(r).Name)
 	}
 	sub := &aggCtx{collecting: false}
 	node, ty, err := resolve(s, e, nil, sub, params)
@@ -2804,8 +2829,8 @@ func resolveGroupExpr(s *scope, e exprNode, params *paramTypes) (groupKeyResolve
 }
 
 // matchGroupExpr reports whether e structurally matches a general-expression GROUP BY key in this
-// aggregate context; if so it returns that group's synthetic key slot (its master position) and
-// resolved type (aggregates.md §15). Only fires in a collecting context with groupKeyExprs; an
+// aggregate context (a column key is matchGroupColumn's); if so it returns that group's synthetic key
+// slot (its master position) and resolved type (aggregates.md §15). Only fires in a collecting context with groupKeyExprs; an
 // aggregate operand / FILTER resolves under Forbidden (no groupKeyExprs), so a grouping expression
 // there is correctly NOT remapped (it is a per-row value, not the group key).
 func matchGroupExpr(ag *aggCtx, e exprNode) (int, resolvedType, bool) {
@@ -2813,7 +2838,7 @@ func matchGroupExpr(ag *aggCtx, e exprNode) (int, resolvedType, bool) {
 		return 0, resolvedType{}, false
 	}
 	for p, gk := range ag.groupKeyExprs {
-		if gk != nil && exprEqual(gk.canon, e) {
+		if gk != nil && gk.col == nil && exprEqual(gk.canon, e) {
 			return p, gk.ty, true
 		}
 	}
@@ -2874,10 +2899,8 @@ func rebasePlaceholderCols(e *rExpr, from, target int) {
 	for _, a := range e.sargs {
 		rebasePlaceholderCols(a, from, target)
 	}
-	for _, sub := range e.subs {
-		rebasePlaceholderCols(sub.index, from, target)
-		rebasePlaceholderCols(sub.lower, from, target)
-		rebasePlaceholderCols(sub.upper, from, target)
+	for _, b := range subscriptBounds(e) {
+		rebasePlaceholderCols(b, from, target)
 	}
 }
 
@@ -3263,7 +3286,7 @@ func subqueryRowValue(row storedRow, rowValued bool) Value {
 func valueToRExpr(v Value) *rExpr {
 	switch v.kind {
 	case ValInt:
-		return &rExpr{kind: reConstInt, cInt: v.num}
+		return &rExpr{kind: reConstInt, cInt: v.num, result: scalarNone}
 	case ValFloat32:
 		return &rExpr{kind: reConstFloat32, cFloat: float64(v.f32())}
 	case ValFloat64:

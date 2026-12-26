@@ -339,6 +339,10 @@ behaviors, including semantic defaults.
   the source's cost, every join-condition evaluation, and the hash form's build and probe work, and the second `Scan` is the full scan's access work and row
   reads; WHEN conditions, actions, and `RETURNING` are attributed only to the root.
 
+- **Joined `UPDATE … FROM` / `DELETE … USING`** ([grammar.md](grammar.md) §64) render the MERGE tree
+  above with an `Update <table>` or `Delete <table>` root whose detail is `joined`. The loop, its
+  children, the estimates and the ANALYZE attribution are MERGE's.
+
 ## 6. Data-modifying WITH
 
 Plain EXPLAIN plans a top-level data-modifying WITH without running any sub-statement. The `WITH`

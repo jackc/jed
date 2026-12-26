@@ -159,3 +159,24 @@ func TestSliceArgBindsAsArray(t *testing.T) {
 		t.Fatalf("nil slice: %d %v, want 0", n, err)
 	}
 }
+
+// A bare $N between two stars of an INSERT … SELECT takes the type of its target column, counted over
+// the expanded list (grammar.md §8).
+func TestParameterBetweenStarsTakesTargetColumnType(t *testing.T) {
+	t.Parallel()
+	db := dbWith(t, "CREATE TABLE dst (a i32, b date, c i32, d text)")
+	from := " FROM (SELECT 60) x, (SELECT 5, 'k'::text) y RETURNING b"
+	for _, sql := range []string{
+		"INSERT INTO dst SELECT x.*, $1, y.*" + from,
+		"INSERT INTO dst WITH w AS (SELECT 1) SELECT (x).*, $1, y.*" + from,
+	} {
+		if got := queryRows(t, db, sql, TextValue("2024-01-02"))[0][0].String(); got != "2024-01-02" {
+			t.Errorf("%q: got %s", sql, got)
+		}
+	}
+	// The noted type unifies with the parameter's other uses.
+	sql := "INSERT INTO dst SELECT x.*, $1, y.* FROM (SELECT 60) x, (SELECT 5, 'k'::text) y WHERE $1 = 5"
+	if code := paramErrCode(t, db, sql, TextValue("2024-01-02")); code != "42804" {
+		t.Errorf("%q: got %s, want 42804", sql, code)
+	}
+}

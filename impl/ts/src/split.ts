@@ -4,7 +4,7 @@
 // database is opened. It yields one statement's source text at a time, lazily (a generator),
 // buffering nothing across statements (an O(n) scan, no parse tree).
 //
-// It scans so a `;` inside a string literal, a quoted identifier, a dollar-quoted string, or a
+// It scans so a `;` inside a string literal (an `E'…'` one included), a quoted identifier, a dollar-quoted string, or a
 // line/block comment is never a statement boundary. It does NOT validate tokens (a lone `!` is just a character to the
 // splitter — the error surfaces when the host feeds the span to parse), so it never throws. Empty
 // spans — a leading/standalone `;`, or whitespace/comment-only text between separators — are
@@ -112,6 +112,30 @@ export function* splitStatements(sql: string): Generator<StatementSpan> {
         i = j;
       } else {
         i++;
+      }
+      lastEnd = i;
+    } else if (isTagAlpha(ch) || isTagDigit(ch) || ch === "_") {
+      // A word or number, taken whole: an `E` that is a word of its own right before a quote opens an
+      // escape string `E'…'` (grammar.md §3), where a backslash takes the next character with it, so
+      // `\'` does not end the token. `note'…'` holds no escape string.
+      if (start < 0) start = i;
+      const word = i;
+      while (i < n && (isTagAlpha(sql[i]) || isTagDigit(sql[i]) || sql[i] === "_")) i++;
+      if (i === word + 1 && (ch === "e" || ch === "E") && sql[i] === "'") {
+        i++;
+        while (i < n) {
+          if (sql[i] === "\\") {
+            i += 2;
+          } else if (sql[i] !== "'") {
+            i++;
+          } else if (sql[i + 1] === "'") {
+            i += 2;
+          } else {
+            i++;
+            break;
+          }
+        }
+        i = Math.min(i, n);
       }
       lastEnd = i;
     } else {

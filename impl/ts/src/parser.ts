@@ -20,6 +20,7 @@ import type {
   Assignment,
   BinaryOp,
   AlterDomainAction,
+  BoolTest,
   CheckDef,
   CheckOption,
   ViewEdit,
@@ -35,6 +36,7 @@ import type {
   UniqueDef,
   ColumnDef,
   Delete,
+  DropIndex,
   Expr,
   GroupItem,
   GeneratedDef,
@@ -59,6 +61,7 @@ import type {
   MergeAction,
   MergeClause,
   MergeMatch,
+  MergeOrigin,
   OnConflict,
   OrderKey,
   Overriding,
@@ -77,6 +80,8 @@ import type {
   TableRef,
   SrcLoc,
   TableRefPos,
+  Truncate,
+  TruncateTarget,
   TypeFieldDef,
   TypeMod,
   Update,
@@ -87,7 +92,7 @@ import type {
   FrameMode,
   FrameExclusion,
 } from "./ast.ts";
-import { cteBodyAsQuery, emptySeqOptions, seqOptionsHasAny } from "./ast.ts";
+import { cteBodyAsQuery, emptySeqOptions, renderTypeMod, seqOptionsHasAny } from "./ast.ts";
 import { Decimal } from "./decimal.ts";
 import type { OnCommitAction } from "./catalog.ts";
 import { EngineError, engineError } from "./errors.ts";
@@ -96,6 +101,8 @@ import { lex, lexWithPositions, operatorSpelling, operatorToken } from "./lexer.
 import { builtinTypeName } from "./host_type.ts";
 import { RESERVED_KEYWORDS } from "./pg_keywords_gen.ts";
 import type { Token, TokenKind } from "./token.ts";
+
+type FuncCall = Extract<Expr, { kind: "funcCall" }>;
 
 const I64_MIN = -9223372036854775808n;
 const I64_MAX = 9223372036854775807n;
@@ -198,9 +205,14 @@ const BARE_LABEL_STOP_KEYWORDS: ReadonlySet<string> = new Set([
   "year",
 ]);
 
+// isBoolTestWord reports whether kw (a peeked keyword) names a boolean test (grammar.md §66).
+function isBoolTestWord(kw: string): kw is BoolTest {
+  return kw === "true" || kw === "false" || kw === "unknown";
+}
+
 // isTableRefStopKeyword reports whether kw (already folded by the lexer) is a keyword that may legally
 // follow a table_ref, and so must NOT be swallowed as an implicit table alias: a trailing clause
-// keyword (where/order/limit/offset) or any join-machinery keyword
+// keyword (where/order/limit/offset/fetch) or any join-machinery keyword
 // (join/inner/cross/left/right/full/outer/on). `as` is handled separately. This set is a
 // CLAUDE.md §8 cross-core determinism surface (spec/design/grammar.md §15).
 function isTableRefStopKeyword(kw: string): boolean {
@@ -211,6 +223,8 @@ function isTableRefStopKeyword(kw: string): boolean {
     case "order":
     case "limit":
     case "offset":
+    // FETCH FIRST … ONLY is LIMIT's standard spelling (grammar.md §9).
+    case "fetch":
     case "join":
     case "inner":
     case "cross":
@@ -263,6 +277,42 @@ function joinGroupBody(from: TableRef, joins: JoinClause[]): Select {
     windows: [],
     parenJoin: true,
   };
+}
+
+// mergeSource is the source query of a MERGE or a joined write over its FROM items
+// (spec/design/merge.md §3), and the source's own label. A single item is `SELECT * FROM item`;
+// several are one unaliased join group, whose inner labels stay visible and which has no label of its
+// own (§2).
+function mergeSource(
+  from: TableRef,
+  joins: JoinClause[],
+): { source: Select; sourceLabel: string | null } {
+  if (joins.length > 0) {
+    const source = joinGroupBody(from, joins);
+    source.joinGroup = true;
+    return { source, sourceLabel: null };
+  }
+  let sourceLabel: string | null = null;
+  if (from.alias !== null) sourceLabel = from.alias;
+  else if (from.subquery === undefined && from.values === undefined && from.name !== "") {
+    sourceLabel = from.name;
+  }
+  const source: Select = {
+    kind: "select",
+    distinct: false,
+    distinctOn: [],
+    items: { kind: "all" },
+    from,
+    joins: [],
+    filter: null,
+    groupBy: [],
+    having: null,
+    orderBy: [],
+    limit: null,
+    offset: null,
+    windows: [],
+  };
+  return { source, sourceLabel };
 }
 
 // groupOuterJoinItem makes a later comma item whose chain holds a RIGHT or FULL join the unaliased
@@ -370,6 +420,21 @@ export function prefixOperatorSymbol(t: Token): string | null {
 export function prefixSymbol(symbol: string): boolean {
   if (symbol === "-") return true;
   return prefixOperatorSymbol(operatorToken(symbol)) !== null;
+}
+
+// opTokenOperator is the operator an infix "op" token spells: a bitwise operator jed has integer rows
+// for (functions.md §2.1), else a generic one.
+function opTokenOperator(symbol: string): BinaryOp {
+  switch (symbol) {
+    case "&":
+      return "bitAnd";
+    case "|":
+      return "bitOr";
+    case "#":
+      return "bitXor";
+    default:
+      return "generic";
+  }
 }
 
 // isCaret: whether a token is the lone `^` — lexed as a generic-operator token but ranked on its own
@@ -524,7 +589,8 @@ function unloggedNotSupported(): EngineError {
 class Parser {
   private tokens: Token[];
   private pos: number;
-  // Populated only for RENAME COLUMN, so a modifier's name never becomes a column reference.
+  // Populated only for RENAME COLUMN: the tokens that name no column though spelled like one, a
+  // modifier's name and a keyword of an expression's own syntax (advanceSyntaxWord).
   modifierNames?: Set<number>;
   // Current expression/query nesting depth (see MAX_EXPR_DEPTH). Incremented once per AST level
   // descended (deepen), restored on the way back up; left stale on the error path because a depth
@@ -728,6 +794,8 @@ class Parser {
         return this.parseDelete();
       case "merge":
         return this.parseMerge();
+      case "truncate":
+        return this.parseTruncate();
       case "explain":
         return this.parseExplain();
       case "begin":
@@ -2491,14 +2559,29 @@ class Parser {
     return { kind: "expr", text, expr };
   }
 
-  // parseDropIndex parses `DROP INDEX [db.]<name>` (spec/design/grammar.md §30). A missing index
+  // parseDropIndex parses `DROP INDEX [IF EXISTS] [db.]<name> [, …] [CASCADE | RESTRICT]`
+  // (spec/design/grammar.md §30), its words recognized as parseDropTable's are. A missing index
   // (42704), a table's name (42809), or an unknown database (42P01) is rejected at execution time,
   // not here.
   private parseDropIndex(): Statement {
     this.expectKeyword("drop");
     this.expectKeyword("index");
-    const [db, name] = this.parseQualifiedTableName();
-    return { kind: "dropIndex", db, name };
+    let ifExists = false;
+    if (this.peekKeyword() === "if" && this.peekKeywordAt(1) === "exists") {
+      this.advance(); // IF
+      this.advance(); // EXISTS
+      ifExists = true;
+    }
+    const names: DropIndex["names"] = [];
+    for (;;) {
+      const [db, name] = this.parseQualifiedTableName();
+      names.push({ db, name });
+      if (this.peek().kind !== "comma") break;
+      this.advance();
+    }
+    // Only a constraint depends on an index, and that is 2BP01 under either mode.
+    if (this.peekKeyword() === "cascade" || this.peekKeyword() === "restrict") this.advance();
+    return { kind: "dropIndex", ifExists, names };
   }
 
   // parseCreateType parses `CREATE TYPE <name> AS ( <field> <type> [NOT NULL] [, …] )` — a
@@ -2933,7 +3016,7 @@ class Parser {
           if (lang.toLowerCase() !== "internal") {
             throw engineError(
               "syntax_error",
-              `language ${JSON.stringify(lang)} is not supported: only LANGUAGE internal is`,
+              `language "${lang}" is not supported: only LANGUAGE internal is`,
             );
           }
           hasLanguage = true;
@@ -3027,7 +3110,7 @@ class Parser {
         case "transform":
           throw unsupported(kw.toUpperCase());
         default:
-          throw engineError("syntax_error", `syntax error at or near ${JSON.stringify(kw)}`);
+          throw engineError("syntax_error", `syntax error at or near "${kw}"`);
       }
     }
     if (this.peek().kind !== "eof") throw engineError("syntax_error", "unexpected trailing input");
@@ -3103,10 +3186,7 @@ class Parser {
 
   // syntaxErrorAtCursor is the 42601 of an unexpected token at the cursor.
   private syntaxErrorAtCursor(): EngineError {
-    return engineError(
-      "syntax_error",
-      `syntax error at or near ${JSON.stringify(renderToken(this.peek()))}`,
-    );
+    return engineError("syntax_error", `syntax error at or near "${renderToken(this.peek())}"`);
   }
 
   // expectOperatorSymbol consumes an operator token and returns its symbol (42601 otherwise).
@@ -3248,10 +3328,7 @@ class Parser {
             `CREATE OPERATOR ... ${name.toUpperCase()} is not supported`,
           );
         default:
-          throw engineError(
-            "syntax_error",
-            `operator attribute ${JSON.stringify(name)} not recognized`,
-          );
+          throw engineError("syntax_error", `operator attribute "${name}" not recognized`);
       }
       if (this.peek().kind !== "comma") break;
       this.advance();
@@ -3345,18 +3422,12 @@ class Parser {
       this.tokens = saved;
     }
     if (at !== orderAt) {
-      throw engineError(
-        "syntax_error",
-        `syntax error at or near ${JSON.stringify(renderToken(saved[at]!))}`,
-      );
+      throw engineError("syntax_error", `syntax error at or near "${renderToken(saved[at]!)}"`);
     }
     this.pos = orderAt + 2; // ORDER BY
     const aggregated = list();
     if (aggregated.length === 0) {
-      throw engineError(
-        "syntax_error",
-        `syntax error at or near ${JSON.stringify(renderToken(this.peek()))}`,
-      );
+      throw engineError("syntax_error", `syntax error at or near "${renderToken(this.peek())}"`);
     }
     return { args: [...direct, ...aggregated], numDirect: direct.length };
   }
@@ -3495,10 +3566,7 @@ class Parser {
             `CREATE AGGREGATE ... ${name.toUpperCase()} is not supported`,
           );
         default:
-          throw engineError(
-            "syntax_error",
-            `aggregate attribute ${JSON.stringify(name)} not recognized`,
-          );
+          throw engineError("syntax_error", `aggregate attribute "${name}" not recognized`);
       }
       if (this.peek().kind !== "comma") break;
       this.advance();
@@ -4551,19 +4619,7 @@ class Parser {
     if (action === "update") {
       this.advance();
       this.expectKeyword("set");
-      const assignments: Assignment[] = [];
-      for (;;) {
-        const loc = this.here();
-        const column = this.expectIdentifier();
-        this.expect("eq");
-        const [isDefault, value] = this.parseAssignmentRhs();
-        assignments.push({ column, loc, isDefault, value });
-        if (this.peek().kind === "comma") {
-          this.advance();
-          continue;
-        }
-        break;
-      }
+      const assignments = this.parseAssignments();
       const filter = this.parseOptionalWhere();
       return { target, indexPredicate, doUpdate: true, assignments, filter };
     }
@@ -4969,7 +5025,7 @@ class Parser {
   // clause (cte.md §7), or a parenthesized query (grammar.md §25) — begins at this.pos + offset. The
   // §26 leading-SELECT lookahead, extended with `VALUES (` and WITH, and with a run of `(`s that ends
   // at a SELECT / `VALUES (` / WITH where EVERY `(` in the run is closed by a `)` followed by a token
-  // that can only continue a query — UNION / INTERSECT / EXCEPT / ORDER / LIMIT / OFFSET or a further
+  // that can only continue a query — UNION / INTERSECT / EXCEPT / ORDER / LIMIT / OFFSET / FETCH or a further
   // `)`. Thus
   // `((SELECT 1) UNION SELECT 2)` and `((SELECT 1))` are subqueries but `((SELECT 1) + 1)` and
   // `((SELECT 1), 2)` are expressions. Precomputed (computeParenQuery), so a long run of `(` can
@@ -5010,7 +5066,7 @@ class Parser {
   }
 
   // isQueryFollowAtIndex reports whether the token at index i may follow a parenthesized query but
-  // never a parenthesized expression: a set operator, a trailing ORDER/LIMIT/OFFSET, or a `)`.
+  // never a parenthesized expression: a set operator, a trailing ORDER/LIMIT/OFFSET/FETCH, or a `)`.
   private isQueryFollowAtIndex(i: number): boolean {
     const t = this.tokens[i];
     if (t === undefined) return false;
@@ -5023,6 +5079,7 @@ class Parser {
       case "order":
       case "limit":
       case "offset":
+      case "fetch":
         return true;
     }
     return false;
@@ -5131,29 +5188,73 @@ class Parser {
     return false;
   }
 
-  // parseLimitOffsetClauses parses an optional `LIMIT <count>` / `OFFSET <count>` pair, in either
-  // order, each at most once (§9). Returns nulls when absent.
+  // parseLimitOffsetClauses parses an optional LIMIT (or FETCH) and OFFSET clause, in either order,
+  // each at most once (§9). A clause that is absent, or written `ALL` / `NULL`, is null.
   private parseLimitOffsetClauses(): {
     limit: RowCount | null;
     offset: RowCount | null;
   } {
     let limit: RowCount | null = null;
     let offset: RowCount | null = null;
+    let haveLimit = false;
+    let haveOffset = false;
     for (;;) {
       const kw = this.peekKeyword();
-      if (kw === "limit") {
-        if (limit !== null) throw engineError("syntax_error", "duplicate LIMIT clause");
-        this.advance();
-        limit = this.parseCount(true);
+      if (kw === "limit" || kw === "fetch") {
+        if (haveLimit) throw engineError("syntax_error", "duplicate LIMIT clause");
+        haveLimit = true;
+        if (kw === "fetch") {
+          limit = this.parseFetch();
+        } else {
+          this.advance();
+          if (this.peekKeyword() === "all") this.advance();
+          else limit = this.parseCountOrNull(true);
+        }
       } else if (kw === "offset") {
-        if (offset !== null) throw engineError("syntax_error", "duplicate OFFSET clause");
+        if (haveOffset) throw engineError("syntax_error", "duplicate OFFSET clause");
+        haveOffset = true;
         this.advance();
-        offset = this.parseCount(false);
+        offset = this.parseCountOrNull(false);
+        if (this.peekKeyword() === "row" || this.peekKeyword() === "rows") this.advance();
       } else {
         break;
       }
     }
     return { limit, offset };
+  }
+
+  // parseFetch parses `FETCH {FIRST | NEXT} [n] {ROW | ROWS} ONLY` (§9), the count LIMIT n would
+  // have, defaulting to 1.
+  private parseFetch(): RowCount | null {
+    this.expectKeyword("fetch");
+    if (this.peekKeyword() !== "first" && this.peekKeyword() !== "next") {
+      throw engineError("syntax_error", "FETCH must be followed by FIRST or NEXT");
+    }
+    this.advance();
+    let count: RowCount | null = { value: 1n, param: 0 };
+    if (this.peekKeyword() !== "row" && this.peekKeyword() !== "rows") {
+      count = this.parseCountOrNull(true);
+      if (this.peekKeyword() !== "row" && this.peekKeyword() !== "rows") {
+        throw engineError("syntax_error", "expected ROW or ROWS");
+      }
+    }
+    this.advance();
+    if (this.peekKeyword() === "with") {
+      this.advance();
+      this.expectKeyword("ties");
+      throw engineError("feature_not_supported", "WITH TIES is not supported");
+    }
+    this.expectKeyword("only");
+    return count;
+  }
+
+  // parseCountOrNull parses a LIMIT / OFFSET count, null for the keyword NULL (no limit, no offset).
+  private parseCountOrNull(isLimit: boolean): RowCount | null {
+    if (this.peekKeyword() === "null") {
+      this.advance();
+      return null;
+    }
+    return this.parseCount(isLimit);
   }
 
   // parseInsertValuesSource parses the plain VALUES source of an INSERT (grammar.md §12/§24): `VALUES
@@ -5590,13 +5691,18 @@ class Parser {
   private parseNamedTableRef(lateral: boolean): TableRef {
     let namePos = this.pos;
     const loc = this.here();
-    let name = this.expectIdentifier();
+    // `trim(…)` stands for a `btrim` / `ltrim` / `rtrim` call (grammar.md §67).
+    const trim =
+      this.peekKeyword() === "trim" && this.peekKindAt(1) === "lparen"
+        ? this.parseTrimForm()
+        : null;
+    let name = trim !== null ? trim.name : this.expectIdentifier();
     // An optional DATABASE qualifier `db "." table` (spec/design/attached-databases.md §3): a `.`
     // after the first identifier makes it the database qualifier and the next identifier the table
     // name. A qualified name is a BASE TABLE only — never a set-returning function (no cross-database
     // SRF) — so the function `(` branch below is guarded off when a qualifier is present.
     let db: string | undefined;
-    if (this.peek().kind === "dot") {
+    if (trim === null && this.peek().kind === "dot") {
       this.advance(); // .
       db = name;
       namePos = this.pos;
@@ -5609,7 +5715,9 @@ class Parser {
     let args: Expr[] | null = null;
     let argNames: (string | null)[] | undefined;
     let star = false;
-    if (this.peek().kind === "lparen") {
+    if (trim !== null) {
+      args = trim.args;
+    } else if (this.peek().kind === "lparen") {
       if (db !== undefined) {
         throw engineError("syntax_error", "a database-qualified name cannot be a function call");
       }
@@ -6204,6 +6312,27 @@ class Parser {
     return v;
   }
 
+  // parseAssignments parses the `column = {expr | DEFAULT} [, …]` list after SET. A dotted target is
+  // keeps the field's name (Assignment.field).
+  private parseAssignments(): Assignment[] {
+    const assignments: Assignment[] = [];
+    for (;;) {
+      const loc = this.here();
+      const column = this.expectIdentifier();
+      let field: string | undefined;
+      while (this.peek().kind === "dot") {
+        this.advance();
+        const name = this.expectIdentifier();
+        field ??= name;
+      }
+      this.expect("eq");
+      const [isDefault, value] = this.parseAssignmentRhs();
+      assignments.push({ column, loc, field, isDefault, value });
+      if (this.peek().kind !== "comma") return assignments;
+      this.advance();
+    }
+  }
+
   // parseAssignmentRhs parses the RHS of one `SET col = …` assignment — shared by standalone UPDATE
   // and ON CONFLICT DO UPDATE. It returns [true, placeholder] for the DEFAULT form, which is special
   // only when it is the complete RHS: keywords are legal identifiers, so `SET x = default + 1` parses
@@ -6216,6 +6345,7 @@ class Parser {
       (nextKind === "comma" ||
         nextKind === "rparen" ||
         nextKind === "eof" ||
+        nextKeyword === "from" ||
         nextKeyword === "where" ||
         nextKeyword === "returning" ||
         nextKeyword === "when")
@@ -6226,34 +6356,69 @@ class Parser {
     return [false, this.parseExpr()];
   }
 
-  // parseUpdate parses
-  // `UPDATE <table> SET <col> = <operand> [, <col> = <operand>]* [WHERE <pred>]`.
-  private parseUpdate(): Update {
+  // parseTargetAlias parses a write target's optional `[AS] alias`. AS is optional (PostgreSQL), so a
+  // bare word is an alias unless it could not be a FROM item's; SET is no alias after UPDATE either
+  // (grammar.md §64).
+  private parseTargetAlias(update: boolean): string | undefined {
+    if (this.peekKeyword() === "as") {
+      this.advance();
+      return this.expectIdentifier();
+    }
+    const t = this.peek();
+    if (t.kind === "word" && (isTableRefStopKeyword(t.word!) || (update && t.word === "set"))) {
+      return undefined;
+    }
+    return isIdentKind(t.kind) ? this.expectIdentifier() : undefined;
+  }
+
+  // parseUpdate parses `UPDATE <table> [[AS] alias] SET <col> = <operand> [, <col> = <operand>]*
+  // [FROM <from_list>] [WHERE <pred>] [RETURNING …]`. With a FROM list the result is the Merge the
+  // statement means (spec/design/grammar.md §64).
+  private parseUpdate(): Update | Merge {
     this.expectKeyword("update");
     const tableLoc = this.here();
     const [db, table] = this.parseQualifiedTableName();
+    const alias = this.parseTargetAlias(true);
     this.expectKeyword("set");
 
-    const assignments: Assignment[] = [];
-    for (;;) {
-      const loc = this.here();
-      const column = this.expectIdentifier();
-      this.expect("eq");
-      const [isDefault, value] = this.parseAssignmentRhs();
-      assignments.push({ column, loc, isDefault, value });
-      if (this.peek().kind === "comma") {
-        this.advance();
-        continue;
-      }
-      break;
+    const assignments = this.parseAssignments();
+    if (this.peekKeyword() === "from") {
+      return {
+        kind: "merge",
+        origin: "update",
+        table,
+        tableLoc,
+        db,
+        alias,
+        ...this.parseJoinedWrite({ kind: "update", assignments }),
+      };
     }
-    if (assignments.length === 0) {
-      throw engineError("syntax_error", "UPDATE must set at least one column");
-    }
-
     const filter = this.parseOptionalWhere();
     const returning = this.parseReturning();
-    return { kind: "update", table, tableLoc, db, assignments, filter, returning };
+    return { kind: "update", table, tableLoc, db, alias, assignments, filter, returning };
+  }
+
+  // parseJoinedWrite parses the rest of a joined UPDATE / DELETE, the cursor on FROM / USING
+  // (spec/design/grammar.md §64): the from list, the WHERE as the join condition (TRUE without one)
+  // and RETURNING. action is that of the statement's one WHEN MATCHED clause.
+  private parseJoinedWrite(
+    action: MergeAction,
+  ): Pick<Merge, "source" | "sourceLabel" | "on" | "clauses" | "returning"> {
+    this.advance(); // FROM / USING
+    const { from, joins } = this.parseFromClause();
+    const { source, sourceLabel } = mergeSource(from, joins);
+    const on: Expr = this.parseOptionalWhere() ?? {
+      kind: "literal",
+      literal: { kind: "bool", value: true },
+    };
+    const returning = this.parseReturning();
+    return {
+      source,
+      sourceLabel,
+      on,
+      clauses: [{ match: "matched", condition: null, action }],
+      returning,
+    };
   }
 
   // parseMerge parses `MERGE INTO target [[AS] alias] USING source_ref ON cond when_clause+
@@ -6266,14 +6431,7 @@ class Parser {
     this.expectKeyword("into");
     const tableLoc = this.here();
     const [db, table] = this.parseQualifiedTableName();
-    // The target alias; AS is optional (PostgreSQL), so any word but USING is an alias.
-    let alias: string | undefined;
-    if (this.peekKeyword() === "as") {
-      this.advance();
-      alias = this.expectIdentifier();
-    } else if (isIdentKind(this.peek().kind) && this.peekKeyword() !== "using") {
-      alias = this.expectIdentifier();
-    }
+    const alias = this.parseTargetAlias(false);
     this.expectKeyword("using");
     // The source is one FROM item: a table_ref, possibly followed by joins (`USING a JOIN b ON p ON
     // cond`). A joined source — written so, or as an unaliased parenthesized join — is the unaliased
@@ -6285,32 +6443,7 @@ class Parser {
       if (j === null) break;
       joins.push(j);
     }
-    let source: Select;
-    let sourceLabel: string | null = null;
-    if (joins.length === 0) {
-      if (from.alias !== null) sourceLabel = from.alias;
-      else if (from.subquery === undefined && from.values === undefined && from.name !== "") {
-        sourceLabel = from.name;
-      }
-      source = {
-        kind: "select",
-        distinct: false,
-        distinctOn: [],
-        items: { kind: "all" },
-        from,
-        joins: [],
-        filter: null,
-        groupBy: [],
-        having: null,
-        orderBy: [],
-        limit: null,
-        offset: null,
-        windows: [],
-      };
-    } else {
-      source = joinGroupBody(from, joins);
-      source.joinGroup = true;
-    }
+    const { source, sourceLabel } = mergeSource(from, joins);
     this.expectKeyword("on");
     const on = this.parseExpr();
     const clauses: MergeClause[] = [];
@@ -6335,6 +6468,7 @@ class Parser {
     const returning = this.parseReturning();
     return {
       kind: "merge",
+      origin: "merge",
       table,
       tableLoc,
       db,
@@ -6385,19 +6519,7 @@ class Parser {
     } else if (kw === "update" && match !== "notMatchedByTarget") {
       this.advance();
       this.expectKeyword("set");
-      const assignments: Assignment[] = [];
-      for (;;) {
-        const loc = this.here();
-        const column = this.expectIdentifier();
-        this.expect("eq");
-        const [isDefault, value] = this.parseAssignmentRhs();
-        assignments.push({ column, loc, isDefault, value });
-        if (this.peek().kind === "comma") {
-          this.advance();
-          continue;
-        }
-        break;
-      }
+      const assignments = this.parseAssignments();
       action = { kind: "update", assignments };
     } else if (kw === "delete" && match !== "notMatchedByTarget") {
       this.advance();
@@ -6470,15 +6592,59 @@ class Parser {
     return { kind: "insert", columns, columnLocs, overriding, values };
   }
 
-  // parseDelete parses `DELETE FROM <table> [WHERE <pred>]`. No WHERE deletes all rows.
-  private parseDelete(): Delete {
+  // parseDelete parses `DELETE FROM <table> [[AS] alias] [USING <from_list>] [WHERE <pred>]
+  // [RETURNING …]`. No WHERE deletes all rows. With a USING list the result is the Merge the statement
+  // means (spec/design/grammar.md §64).
+  private parseDelete(): Delete | Merge {
     this.expectKeyword("delete");
     this.expectKeyword("from");
     const tableLoc = this.here();
     const [db, table] = this.parseQualifiedTableName();
+    const alias = this.parseTargetAlias(false);
+    if (this.peekKeyword() === "using") {
+      return {
+        kind: "merge",
+        origin: "delete",
+        table,
+        tableLoc,
+        db,
+        alias,
+        ...this.parseJoinedWrite({ kind: "delete" }),
+      };
+    }
     const filter = this.parseOptionalWhere();
     const returning = this.parseReturning();
-    return { kind: "delete", table, tableLoc, db, filter, returning };
+    return { kind: "delete", table, tableLoc, db, alias, filter, returning };
+  }
+
+  // parseTruncate parses `TRUNCATE [TABLE] [ONLY] name [*] [, …] [RESTART | CONTINUE IDENTITY]
+  // [CASCADE | RESTRICT]` (spec/design/grammar.md §65). None of its words is reserved: TABLE and ONLY
+  // are keywords only when a name follows.
+  private parseTruncate(): Truncate {
+    this.expectKeyword("truncate");
+    if (this.peekKeyword() === "table" && isIdentKind(this.peekKindAt(1))) this.advance();
+    const targets: TruncateTarget[] = [];
+    for (;;) {
+      if (this.peekKeyword() === "only" && isIdentKind(this.peekKindAt(1))) this.advance();
+      const tableLoc = this.here();
+      const [db, table] = this.parseQualifiedTableName();
+      targets.push({ db, table, tableLoc });
+      if (this.peek().kind === "star") this.advance();
+      if (this.peek().kind !== "comma") break;
+      this.advance();
+    }
+    let restartIdentity = false;
+    if (this.peekKeyword() === "restart" || this.peekKeyword() === "continue") {
+      restartIdentity = this.peekKeyword() === "restart";
+      this.advance();
+      this.expectKeyword("identity");
+    }
+    let cascade = false;
+    if (this.peekKeyword() === "cascade" || this.peekKeyword() === "restrict") {
+      cascade = this.peekKeyword() === "cascade";
+      this.advance();
+    }
+    return { kind: "truncate", targets, restartIdentity, cascade };
   }
 
   // parseOptionalWhere parses an optional trailing `WHERE <expr>` (shared by
@@ -6495,8 +6661,8 @@ class Parser {
   // a clause only in this trailing position (and it joins the table_ref implicit-alias stop
   // set, so an `INSERT ... SELECT` source never swallows it — §15). An optional
   // `WITH (OLD AS o, NEW AS n)` prefix aliases either row-version pseudo-relation; AS is mandatory
-  // and each version may occur once. The item list is the ordinary select-items production (`*` or
-  // expressions with optional AS labels); an empty list fails in parseExpr (42601).
+  // and each version may occur once. The item list is the ordinary select-items production; an empty
+  // list fails in parseExpr (42601).
   private parseReturning(): ReturningClause | null {
     if (this.peekKeyword() !== "returning") return null;
     this.advance(); // RETURNING
@@ -6541,18 +6707,27 @@ class Parser {
   }
 
   private parseSelectItems(): SelectItems {
-    if (this.peek().kind === "star") {
-      const pos = this.pos;
-      const loc = this.here();
-      this.advance();
-      return { kind: "all", pos, loc };
-    }
     const items: SelectItem[] = [];
     for (;;) {
+      // A bare `*`: the whole list, or an item beside others at any position (grammar.md §8). It
+      // takes no alias.
+      if (this.peek().kind === "star") {
+        const pos = this.pos;
+        const loc = this.here();
+        this.advance();
+        if (this.peek().kind !== "comma") {
+          if (items.length === 0) return { kind: "all", pos, loc };
+          items.push({ expr: { kind: "qualifiedStar", qualifier: null, pos, loc }, alias: null });
+          break;
+        }
+        this.advance();
+        items.push({ expr: { kind: "qualifiedStar", qualifier: null, pos, loc }, alias: null });
+        continue;
+      }
       // `t.*` — a qualified star (all columns of the relation labeled `t`), a select-list /
       // RETURNING item MIXABLE with other items (grammar.md §15). Recognized by the three-token
       // shape `identifier "." "*"` before the general expr parser, so `t.col` (Dot then a word)
-      // and `a * b` (no Dot) are untouched, and a bare `*` was already handled above. No `AS` alias.
+      // and `a * b` (no Dot) are untouched. No `AS` alias.
       if (
         isIdentKind(this.peek().kind) &&
         this.peekKindAt(1) === "dot" &&
@@ -6669,11 +6844,38 @@ class Parser {
   // parseComparison parses one comparison, a postfix IS [NOT] NULL, or
   // IS [NOT] DISTINCT FROM, all non-associative: `a = b = c` is a syntax error, and
   // `a + 1 IS NULL` binds as `(a + 1) IS NULL`. After the shared `IS` `NOT`? it
-  // dispatches on the NULL vs DISTINCT FROM keyword (spec/grammar/grammar.ebnf
-  // `comparison`).
+  // dispatches on the keyword (spec/grammar/grammar.ebnf `comparison`). A boolean test may follow
+  // any of them — `a > 1 IS TRUE` tests the comparison (§66).
   private parseComparison(): Expr {
     const start = this.pos;
-    return this.parseComparisonTail(this.parseConcat(), start);
+    const e = this.parseComparisonTail(this.parseConcat(), start);
+    // Not after IS DISTINCT FROM, whose right operand PostgreSQL's non-associative IS level ends.
+    return e.kind !== "isDistinct" && this.atBooleanTest() ? this.parseBooleanTestChain(e) : e;
+  }
+
+  // advanceSyntaxWord consumes a keyword of an expression's own syntax, which a column rename skips.
+  private advanceSyntaxWord(): void {
+    this.modifierNames?.add(this.pos);
+    this.advance();
+  }
+
+  // atBooleanTest reports whether `IS [NOT] TRUE | FALSE | UNKNOWN` follows.
+  private atBooleanTest(): boolean {
+    if (this.peekKeyword() !== "is") return false;
+    const at = this.peekKeywordAt(1) === "not" ? 2 : 1;
+    return isBoolTestWord(this.peekKeywordAt(at));
+  }
+
+  // parseBooleanTestChain parses the boolean tests that follow e, each over the one before.
+  private parseBooleanTestChain(first: Expr): Expr {
+    const base = this.depth;
+    let e = first;
+    while (this.atBooleanTest()) {
+      this.deepen(); // each chained test is one more AST level
+      e = this.parseIsPredicate(e);
+    }
+    this.depth = base;
+    return e;
   }
 
   // parseComparisonTail parses whatever comparison follows lhs, if any. start is the token index
@@ -6779,6 +6981,12 @@ class Parser {
       this.advance();
       negated = true;
     }
+    // IS [NOT] TRUE | FALSE | UNKNOWN (grammar.md §66).
+    const test = this.peekKeyword();
+    if (isBoolTestWord(test)) {
+      this.advanceSyntaxWord();
+      return { kind: "isBool", operand: lhs, test, negated };
+    }
     // IS [NOT] DISTINCT FROM <concat> — NULL-safe equality; else IS [NOT] NULL.
     if (this.peekKeyword() === "distinct") {
       this.advance();
@@ -6871,16 +7079,7 @@ class Parser {
     if (this.peekKeyword() === "escape") {
       this.advance();
       const escapeChar = this.parseConcat();
-      rhs = {
-        kind: "funcCall",
-        name: "like_escape",
-        args: [rhs, escapeChar],
-        argNames: [],
-        star: false,
-        distinct: false,
-        variadic: false,
-        loc: likeLoc,
-      };
+      rhs = ordinaryCall("like_escape", [rhs, escapeChar], likeLoc);
     }
     return { kind: "like", lhs, rhs, negated: predNegated, insensitive, loc: opLoc };
   }
@@ -6897,16 +7096,7 @@ class Parser {
       this.advance();
       args.push(this.parseConcat());
     }
-    const rhs: Expr = {
-      kind: "funcCall",
-      name: "similar_to_escape",
-      args,
-      argNames: [],
-      star: false,
-      distinct: false,
-      variadic: false,
-      loc: similarLoc,
-    };
+    const rhs: Expr = ordinaryCall("similar_to_escape", args, similarLoc);
     return {
       kind: "regex",
       lhs,
@@ -6983,7 +7173,7 @@ class Parser {
       else if (k === "hashMinus") op = "jsonDeletePath";
       // A generic operator (grammar.md §4): left-associative at this rung, as PostgreSQL's `Op`. A
       // lone `^` has its own rung (parseExponentChain).
-      else if (k === "op" && !isCaret(this.peek())) op = "generic";
+      else if (k === "op" && !isCaret(this.peek())) op = opTokenOperator(this.peek().sym!);
       else {
         this.depth = base;
         return lhs;
@@ -7104,16 +7294,7 @@ class Parser {
       this.advance(); // TIME
       this.advance(); // ZONE
       const zone = this.parseUnary();
-      lhs = {
-        kind: "funcCall",
-        name: "timezone",
-        args: [zone, lhs],
-        argNames: [],
-        star: false,
-        distinct: false,
-        variadic: false,
-        loc: at,
-      };
+      lhs = ordinaryCall("timezone", [zone, lhs], at);
     }
     this.depth = base;
     return lhs;
@@ -7231,8 +7412,8 @@ class Parser {
         // parens-required: only on a parenthesized / chained-field base.
         this.advance();
         if (this.peek().kind === "star") {
+          expr = { kind: "fieldStar", base: expr, pos: this.pos };
           this.advance();
-          expr = { kind: "fieldStar", base: expr };
           fieldAccessible = false; // `.*` is terminal
         } else {
           const field = this.expectIdentifier();
@@ -7905,16 +8086,7 @@ class Parser {
       // `(` (a precision typmod, deferred) so that form resolves normally (42883).
       if (w === "current_timestamp" && this.tokens[this.pos + 1]?.kind !== "lparen") {
         this.advance();
-        return {
-          kind: "funcCall",
-          name: "now",
-          args: [],
-          argNames: [],
-          star: false,
-          distinct: false,
-          variadic: false,
-          loc: primLoc,
-        };
+        return ordinaryCall("now", [], primLoc);
       }
       // `current_date` — the SQL-standard bare keyword, desugared to the current_date() catalog
       // function (functions.md §12, date.md §6). Unlike current_timestamp there is no typmod form;
@@ -7922,16 +8094,7 @@ class Parser {
       // syntax error — a documented jed-lenient divergence).
       if (w === "current_date" && this.tokens[this.pos + 1]?.kind !== "lparen") {
         this.advance();
-        return {
-          kind: "funcCall",
-          name: "current_date",
-          args: [],
-          argNames: [],
-          star: false,
-          distinct: false,
-          variadic: false,
-          loc: primLoc,
-        };
+        return ordinaryCall("current_date", [], primLoc);
       }
       const loc = this.here();
       const [qualifier, name] = this.parseColumnRef();
@@ -7963,6 +8126,8 @@ class Parser {
     // An UNQUOTED `position` is only the SQL special form `POSITION(sub IN s)`.
     if (this.peek().kind === "word" && this.peek().word === "position")
       return this.parsePositionForm();
+    // An UNQUOTED `trim` is only the SQL special form `TRIM(… FROM …)` and its comma forms.
+    if (this.peek().kind === "word" && this.peek().word === "trim") return this.parseTrimForm();
     // An UNQUOTED `substring` / `overlay` admits its SQL special form after the first argument
     // (below).
     const substringForm = this.peek().kind === "word" && this.peek().word === "substring";
@@ -8200,16 +8365,41 @@ class Parser {
     const str = this.parseConcat();
     this.undeepen();
     this.expect("rparen");
-    return {
-      kind: "funcCall",
-      name,
-      args: [str, sub],
-      argNames: [],
-      star: false,
-      distinct: false,
-      variadic: false,
-      loc,
-    };
+    return ordinaryCall(name, [str, sub], loc);
+  }
+
+  // parseTrimForm parses the SQL special form `TRIM([BOTH | LEADING | TRAILING] [chars] FROM s)` and
+  // its comma forms (grammar.ebnf `trim_expr`, grammar.md §67), the cursor on the unquoted `trim`.
+  // Desugars to the ordinary call `btrim` / `ltrim` / `rtrim(s[, chars])` — PostgreSQL's rewrite: the
+  // expression before FROM becomes the last argument. BOTH / LEADING / TRAILING are the side only
+  // directly after the `(`. No FILTER / OVER may follow (the form is not a function application).
+  private parseTrimForm(): FuncCall {
+    const loc = this.here();
+    this.advance(); // TRIM
+    this.expect("lparen");
+    let name = "btrim";
+    const side = this.peekKeyword();
+    if (side === "leading") name = "ltrim";
+    else if (side === "trailing") name = "rtrim";
+    if (side === "both" || side === "leading" || side === "trailing") this.advanceSyntaxWord();
+    let chars: Expr | null = null;
+    const args: Expr[] = [];
+    if (this.peekKeyword() !== "from") {
+      const first = this.parseExpr();
+      if (this.peekKeyword() === "from") chars = first;
+      else args.push(first);
+    }
+    if (args.length === 0) {
+      this.advanceSyntaxWord(); // FROM
+      args.push(this.parseExpr());
+    }
+    while (this.peek().kind === "comma") {
+      this.advance();
+      args.push(this.parseExpr());
+    }
+    if (chars !== null) args.push(chars);
+    this.expect("rparen");
+    return ordinaryCall(name, args, loc);
   }
 
   // parseOverlayTail parses the tail of the SQL special form `OVERLAY(s PLACING r FROM start [FOR
@@ -8226,16 +8416,7 @@ class Parser {
       args.push(this.parseExpr());
     }
     this.expect("rparen");
-    return {
-      kind: "funcCall",
-      name,
-      args,
-      argNames: [],
-      star: false,
-      distinct: false,
-      variadic: false,
-      loc,
-    };
+    return ordinaryCall(name, args, loc);
   }
 
   // parseSubstringTail parses the tail of the SQL special form `SUBSTRING(x FROM s [FOR l])` /
@@ -8270,16 +8451,7 @@ class Parser {
     this.expect("rparen");
     const args: Expr[] = [source, start ?? { kind: "literal", literal: { kind: "int", int: 1n } }];
     if (count !== null) args.push(count);
-    return {
-      kind: "funcCall",
-      name,
-      args,
-      argNames: [],
-      star: false,
-      distinct: false,
-      variadic: false,
-      loc,
-    };
+    return ordinaryCall(name, args, loc);
   }
 
   // parseWindowFrame parses an optional window frame clause
@@ -8842,12 +9014,56 @@ export function renderTokens(tokens: Token[]): string {
   return tokens.map(renderToken).join(" ");
 }
 
+// parenthesizedNameAt is the token index of rel in the `( rel ) .` whose dot is at `dot` (any number of
+// parentheses), or -1 when the dot follows no parenthesized bare name.
+export function parenthesizedNameAt(tokens: Token[], dot: number): number {
+  let i = dot - 1;
+  while (tokens[i]?.kind === "rparen") i--;
+  const parens = dot - 1 - i;
+  if (parens === 0 || identName(tokens[i]) === null) return -1;
+  for (let k = 1; k <= parens; k++) if (tokens[i - k]?.kind !== "lparen") return -1;
+  return i;
+}
+
+// wholeRowDots is the token indices of each dot in a stored expression over `table` that selects from
+// its whole-row reference: `( table ) . name`, which is `table . name` (grammar.md §15). With a column
+// of the table's own name, `( table )` is that column instead and there is none.
+function wholeRowDots(tokens: Token[], table: string, columns: readonly string[]): number[] {
+  if (columns.includes(table)) return [];
+  const out: number[] = [];
+  tokens.forEach((t, i) => {
+    if (t.kind !== "dot") return;
+    if (tokenNames(tokens[parenthesizedNameAt(tokens, i)], table)) out.push(i);
+  });
+  return out;
+}
+
+// unwrapWholeRowDots writes each `( table ) . name` at dots as `table . name`: once a column takes the
+// table's name, only the qualified form still reads the relation.
+function unwrapWholeRowDots(tokens: Token[], dots: number[]): Token[] {
+  const gone = new Set<number>();
+  for (const dot of dots) {
+    const name = parenthesizedNameAt(tokens, dot);
+    for (let k = 1; k < dot - name; k++) gone.add(name - k).add(name + k);
+  }
+  return tokens.filter((_t, i) => !gone.has(i));
+}
+
+// renderedExpression is rewritten expression tokens as stored text and its parse.
+function renderedExpression(tokens: Token[]): { text: string; expr: Expr } {
+  if (tokens.at(-1)?.kind === "eof") tokens = tokens.slice(0, -1);
+  const text = renderTokens(tokens);
+  return { text, expr: parseExpression(text) };
+}
+
 // Rewrite one column identifier in persisted expression text (alter.md §2.2). Canonical tokens let
 // us distinguish bare/table-qualified columns from function/type/named-argument names and unrelated
-// composite fields; the result is reparsed before entering the catalog.
+// composite fields; the result is reparsed before entering the catalog. columns is the table's column
+// names before the rename.
 export function rewriteColumnIdentifier(
   text: string,
   table: string,
+  columns: readonly string[],
   oldName: string,
   newName: string,
 ): { text: string; expr: Expr } {
@@ -8856,6 +9072,7 @@ export function rewriteColumnIdentifier(
   const p = new Parser(tokens);
   p.modifierNames = new Set();
   p.parseExpr();
+  const wholeRow = wholeRowDots(tokens, table, columns);
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
     if (!tokenNames(t, oldName) || p.modifierNames.has(i)) continue;
@@ -8868,28 +9085,42 @@ export function rewriteColumnIdentifier(
       next?.kind === "str" ||
       prev?.kind === "doubleColon" ||
       (prev?.kind === "word" && prev.word! === "as") ||
-      (prev?.kind === "dot" && !tokenNames(prev2, table)) ||
+      (prev?.kind === "dot" && !tokenNames(prev2, table) && !wholeRow.includes(i - 1)) ||
       (next?.kind === "dot" && oldName === table);
     if (!skip) tokens[i] = nameToken(newName);
   }
-  if (tokens.at(-1)?.kind === "eof") tokens.pop();
-  const rewritten = renderTokens(tokens);
-  return { text: rewritten, expr: parseExpression(rewritten) };
+  return renderedExpression(newName === table ? unwrapWholeRowDots(tokens, wholeRow) : tokens);
 }
 
+// qualifyWholeRowFields writes each `( table ) . name` of a stored expression as `table . name`, for a
+// column about to take the table's name. columns is the table's column names before it.
+export function qualifyWholeRowFields(
+  text: string,
+  table: string,
+  columns: readonly string[],
+): { text: string; expr: Expr } {
+  const tokens = lex(text);
+  return renderedExpression(unwrapWholeRowDots(tokens, wholeRowDots(tokens, table, columns)));
+}
+
+// rewriteTableQualifier rewrites the table qualifier of a stored expression's column references for
+// RENAME TO (alter.md §2.1). columns is the table's column names.
 export function rewriteTableQualifier(
   text: string,
+  columns: readonly string[],
   oldName: string,
   newName: string,
 ): { text: string; expr: Expr } {
   const tokens = lex(text);
+  const wholeRow = wholeRowDots(tokens, oldName, columns);
   for (let i = 0; i + 1 < tokens.length; i++) {
     const t = tokens[i]!;
     if (tokenNames(t, oldName) && tokens[i + 1]!.kind === "dot") tokens[i] = nameToken(newName);
   }
-  if (tokens.at(-1)?.kind === "eof") tokens.pop();
-  const rewritten = renderTokens(tokens);
-  return { text: rewritten, expr: parseExpression(rewritten) };
+  for (const dot of wholeRow) tokens[parenthesizedNameAt(tokens, dot)] = nameToken(newName);
+  return renderedExpression(
+    columns.includes(newName) ? unwrapWholeRowDots(tokens, wholeRow) : tokens,
+  );
 }
 
 // parseNameText parses a name-valued TEXT argument as exactly one identifier — the sequence
@@ -8967,6 +9198,28 @@ function nameToken(name: string): Token {
 // it matches `[a-z_][a-z0-9_]*`, else double-quoted with each `"` doubled.
 export function quoteIdentifier(name: string): string {
   return isPlainIdentifier(name) ? name : '"' + name.replaceAll('"', '""') + '"';
+}
+
+// TYPE_PHRASES are the type names spelled as several bare words, and CHAR_WORDS the bare words that
+// name the blank-padded type rather than a type of that name (expectTypeName).
+const TYPE_PHRASES: ReadonlySet<string> = new Set([
+  "double precision",
+  "character varying",
+  "timestamp with time zone",
+  "timestamp without time zone",
+  "time without time zone",
+]);
+const CHAR_WORDS: ReadonlySet<string> = new Set(["char", "character", "nchar"]);
+
+// typeNameSql is the SQL text of the type a cast names: its name, quoted where the bare spelling
+// would not read as it, the modifier, then an array's brackets.
+export function typeNameSql(typeName: string, typeMod: TypeMod | null): string {
+  const array = typeName.endsWith("[]");
+  const name = array ? typeName.slice(0, -2) : typeName;
+  let text = CHAR_WORDS.has(name) ? `"${name}"` : quoteIdentifier(name);
+  if (TYPE_PHRASES.has(name)) text = name;
+  if (typeMod !== null) text += ` ${renderTypeMod(typeMod)}`;
+  return array ? `${text} []` : text;
 }
 
 function renderToken(t: Token): string {
@@ -9243,14 +9496,25 @@ function rejectTimetz(name: string): void {
 // clockCall is a zero-argument clock call (`now()`, `localtime()`, `localtimestamp()`) — the
 // desugaring of the SQL clock keywords (functions.md §12).
 function clockCall(name: string, loc: SrcLoc | undefined): Expr {
+  return ordinaryCall(name, [], loc);
+}
+
+// ordinaryCall is the call `name(args)` with no modifiers, the node parseCallSuffix builds for one:
+// what a special form desugars to is indistinguishable from the call (GROUP BY and DISTINCT compare
+// the nodes).
+function ordinaryCall(name: string, args: Expr[], loc: SrcLoc | undefined): FuncCall {
   return {
     kind: "funcCall",
     name,
-    args: [],
+    args,
     argNames: [],
     star: false,
     distinct: false,
+    filter: null,
     variadic: false,
+    over: null,
+    overName: null,
+    withinGroup: null,
     loc,
   };
 }

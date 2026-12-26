@@ -647,8 +647,10 @@ impl Engine {
     /// `pk_ordered` scan (so the window's "preceding" is the scan's preceding — the sort is a no-op);
     /// and a backward plan/frame:
     ///
-    ///   - `row_number` / `rank` / `dense_rank` / `lag` → backward (position, earlier-peer count, or a
-    ///     look-BACK offset); never depend on later rows or the total partition size.
+    ///   - `row_number` / `rank` / `dense_rank` → backward (position or earlier-peer count); never
+    ///     depend on later rows or the total partition size.
+    ///   - `lag` → backward when its offset is absent or a non-negative (or NULL) constant; an offset
+    ///     read from the row, or a negative one, may look forward.
     ///   - an aggregate / `first_value` / `last_value` / `nth_value` window → backward iff its FRAME
     ///     does not look forward ([`frame_backward_safe`]).
     ///   - `percent_rank` / `cume_dist` / `ntile` depend on the total partition size N; `lead` looks
@@ -671,9 +673,12 @@ impl Engine {
         // CURRENT-ROW frame end, which otherwise spans forward peers).
         let unique = spec.order.len() >= table.pk_indices().len();
         match spec.plan {
-            WindowPlan::RowNumber | WindowPlan::Rank | WindowPlan::DenseRank | WindowPlan::Lag => {
-                true
-            }
+            WindowPlan::RowNumber | WindowPlan::Rank | WindowPlan::DenseRank => true,
+            WindowPlan::Lag => match spec.args.get(1) {
+                None | Some(RExpr::ConstNull) => true,
+                Some(RExpr::ConstInt(n, _)) => *n >= 0,
+                Some(_) => false,
+            },
             WindowPlan::Agg(_)
             | WindowPlan::FirstValue
             | WindowPlan::LastValue
@@ -2793,6 +2798,9 @@ impl Engine {
                     }
                     SrfKind::GenerateSeries => {
                         return self.generate_series_rows(srf, &env, meter, mask);
+                    }
+                    SrfKind::GenerateTimestampSeries => {
+                        return self.generate_timestamp_series_rows(srf, &env, meter, mask);
                     }
                     SrfKind::Unnest => return self.unnest_rows(srf, &env, meter, mask),
                     SrfKind::UnnestRecord => {

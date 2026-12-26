@@ -83,6 +83,7 @@ pub(crate) const WORDS: &[&str] = &[
     "timestamptz",
     "transaction",
     "true",
+    "truncate",
     "union",
     "unique",
     "update",

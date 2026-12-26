@@ -1187,7 +1187,9 @@ batch. Results that do not depend on visitation — the affected rows and the en
 successful statement — never depend on the choice, because every path rechecks the complete WHERE.
 `dml/cost_plan_mutation.test` pins a plan flip, both error orders, and `nextval` assignment order.
 
-### 9.4 MERGE
+### 9.4 MERGE and joined UPDATE / DELETE
+
+A joined `UPDATE … FROM` / `DELETE … USING` ([grammar.md](grammar.md) §64) is estimated as its `MERGE`.
 
 A `MERGE` ([merge.md](merge.md) §3) plans one target probe with the §9.3 selector, over its join
 condition with each source column a correlated outer reference (a constant per source row, read as a

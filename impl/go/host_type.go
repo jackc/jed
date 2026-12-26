@@ -1603,7 +1603,7 @@ func (t dataType) unavailableHost(comp func(string) *compositeType) *hostTypeEnt
 // unavailableErr is the XX002 a statement touching an unavailable host type raises
 // (host-types.md §9).
 func (e *hostTypeEntry) unavailableErr() error {
-	return newError(CollationVersionMismatch, fmt.Sprintf("type %q is not available: %s", e.name, e.unavailable))
+	return newError(CollationVersionMismatch, fmt.Sprintf("type \"%s\" is not available: %s", e.name, e.unavailable))
 }
 
 // ---- values ----------------------------------------------------------------------------------
@@ -2661,11 +2661,11 @@ func builtinTypeName(name string) bool {
 // (builtin-registration.md §3.6): only they register under the reserved empty component.
 func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	if !isHostTypeName(t.name) {
-		return newError(InvalidName, fmt.Sprintf("invalid host type name %q", t.name))
+		return newError(InvalidName, fmt.Sprintf("invalid host type name \"%s\"", t.name))
 	}
 	reserved := t.builtin != nil && b.seeding
 	if (!reserved && builtinTypeName(t.name)) || isPolymorphicTypeName(t.name) || b.hostType(t.name) != nil {
-		return newError(DuplicateObject, fmt.Sprintf("type %q already exists", t.name))
+		return newError(DuplicateObject, fmt.Sprintf("type \"%s\" already exists", t.name))
 	}
 	if t.componentID == "" && !reserved {
 		return newError(InvalidParameterValue, "host type "+t.name+": component identity must not be empty")
@@ -2830,7 +2830,7 @@ func (e *hostTypeEntry) gistNamed(name string) *hostGistEntry {
 func (b *EnvironmentBuilder) registerGist(typeName string, op *HostGistOpclass, named bool) error {
 	e := b.hostType(typeName)
 	if e == nil {
-		return newError(UndefinedObject, fmt.Sprintf("type %q does not exist", typeName))
+		return newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", typeName))
 	}
 	if !b.ownsType(e) {
 		// A type is its registering component's (builtin-registration.md D1 item 5's ownership, as
@@ -2845,7 +2845,7 @@ func (b *EnvironmentBuilder) registerGist(typeName string, op *HostGistOpclass, 
 		return newError(UndefinedObject, "register the default GiST operator class first")
 	}
 	if (!named && e.gist != nil) || (op.Name != "" && e.gistNamed(op.Name) != nil) {
-		return newError(DuplicateObject, fmt.Sprintf("type %q already has a GiST operator class", typeName))
+		return newError(DuplicateObject, fmt.Sprintf("type \"%s\" already has a GiST operator class", typeName))
 	}
 	if e.classRule != nil {
 		// A type whose class follows its typmod has the scalar `=` opclass of each use's class, if
@@ -2855,7 +2855,7 @@ func (b *EnvironmentBuilder) registerGist(typeName string, op *HostGistOpclass, 
 	if !hostGistClass(e.class()) {
 		// A type of another class has the scalar `=` opclass of its class, if any, instead
 		// (host-types.md §7): only the bytes, integer and bool classes take an opclass of their own.
-		return newError(FeatureNotSupported, fmt.Sprintf("a GiST operator class on host type %q of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false, e.kind)))
+		return newError(FeatureNotSupported, fmt.Sprintf("a GiST operator class on host type \"%s\" of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false, e.kind)))
 	}
 	g, err := b.resolveGist(e, op)
 	if err != nil {
@@ -2878,19 +2878,19 @@ func (b *EnvironmentBuilder) registerGist(typeName string, op *HostGistOpclass, 
 func (b *EnvironmentBuilder) RegisterGinOpclass(typeName string, op *HostGinOpclass) error {
 	e := b.hostType(typeName)
 	if e == nil {
-		return newError(UndefinedObject, fmt.Sprintf("type %q does not exist", typeName))
+		return newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", typeName))
 	}
 	if !b.ownsType(e) {
 		return newError(InsufficientPrivilege, fmt.Sprintf("must be owner of type %s", typeName))
 	}
 	if e.gin != nil {
-		return newError(DuplicateObject, fmt.Sprintf("type %q already has a GIN operator class", typeName))
+		return newError(DuplicateObject, fmt.Sprintf("type \"%s\" already has a GIN operator class", typeName))
 	}
 	if e.classRule != nil {
 		return newError(InvalidParameterValue, "host type "+typeName+": a type with a class rule takes no GIN operator class")
 	}
 	if !hostGistClass(e.class()) {
-		return newError(FeatureNotSupported, fmt.Sprintf("a GIN operator class on host type %q of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false, e.kind)))
+		return newError(FeatureNotSupported, fmt.Sprintf("a GIN operator class on host type \"%s\" of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false, e.kind)))
 	}
 	if op.Name == "" {
 		return newError(InvalidName, "host type "+typeName+": GIN opclass name must not be empty")
@@ -3024,7 +3024,7 @@ func (b *EnvironmentBuilder) sigType(name string) (hostSigType, error) {
 	if e := b.hostType(strings.ToLower(name)); e != nil {
 		return hostSig(e), nil
 	}
-	return hostSigType{}, newError(UndefinedObject, fmt.Sprintf("type %q does not exist", name))
+	return hostSigType{}, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", name))
 }
 
 // DefaultCoercionCost is an implicit cast's coercion cost when its registration declares none
@@ -3154,7 +3154,7 @@ func (b *EnvironmentBuilder) ownsType(e *hostTypeEntry) bool {
 func (b *EnvironmentBuilder) kernelCastFunction(name string, src, dst hostSigType) (int, error) {
 	k, ok := engineKernelNamed(name)
 	if !ok {
-		return 0, newError(UndefinedFunction, fmt.Sprintf("engine kernel %q does not exist", name))
+		return 0, newError(UndefinedFunction, fmt.Sprintf("engine kernel \"%s\" does not exist", name))
 	}
 	if !k.host {
 		return 0, k.notOffered(fmt.Sprintf("cast from type %s to type %s", src.CanonicalName(), dst.CanonicalName()))
@@ -3392,12 +3392,12 @@ func prefixSymbol(symbol string) bool {
 }
 
 // builtinPrefixAccepts reports whether a built-in prefix operator accepts an operand of type t:
-// unary minus over the numeric families and interval, the only built-in prefix operator.
+// unary minus over the numeric families and interval, and `~` over the integers.
 func builtinPrefixAccepts(symbol string, t resolvedType) bool {
-	if symbol != "-" || t.kind == rtHost {
+	if !builtinPrefixSymbol(symbol) || t.kind == rtHost {
 		return false
 	}
-	_, _, err := negNode(&rExpr{kind: reConstNull}, t)
+	_, _, err := prefixNode(symbol, &rExpr{kind: reConstNull}, t)
 	return err == nil
 }
 
@@ -3515,7 +3515,7 @@ func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 		reason = fmt.Sprintf("the database was written with layout %s, but layout %s is registered",
 			hostLayoutName(ref.ClassCode, ref.Width, ref.Gist, ref.Kind)+decPackName(ref.DecPack), hostLayoutName(useCode, useWidth, e.ownGist(), e.kind)+decPackName(e.decPack))
 	} else if e != nil {
-		reason = fmt.Sprintf("the database was written with component %q version %d, but component %q version %d is registered",
+		reason = fmt.Sprintf("the database was written with component \"%s\" version %d, but component \"%s\" version %d is registered",
 			ref.ComponentID, ref.Version, e.componentID, e.version)
 	}
 	p := &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, decPack: ref.DecPack, kind: ref.Kind, unavailable: reason}
@@ -3740,7 +3740,7 @@ func missingGistErr(h *hostTypeRef) error {
 	if h.entry != nil && h.entry.unavailable != "" {
 		return h.entry.unavailableErr()
 	}
-	return newError(CollationVersionMismatch, fmt.Sprintf("type %q is not available: it registers no GiST operator class", h.Name))
+	return newError(CollationVersionMismatch, fmt.Sprintf("type \"%s\" is not available: it registers no GiST operator class", h.Name))
 }
 
 // gistOpclassDeps collects a GiST index's host opclass dependencies (builtin-registration.md §7 step

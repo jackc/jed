@@ -354,7 +354,7 @@ pub(crate) fn parse_host_slot(hosts: &HostTypeRegistry, d: &DeclaredType) -> Res
         return match members.len() {
             0 => Err(EngineError::new(
                 SqlState::UndefinedObject,
-                format!("type family {fam:?} does not exist"),
+                format!("type family \"{fam}\" does not exist"),
             )),
             // A one-member family admits exactly its type: the slot is that type's.
             1 => Ok(GenSlot::exact(members[0].clone())),
@@ -401,7 +401,7 @@ pub(crate) fn container_type(hosts: &HostTypeRegistry, name: &str) -> Result<Opt
     let sig = hosts.sig_type(base).map_err(|_| {
         EngineError::new(
             SqlState::UndefinedObject,
-            format!("type {name:?} does not exist"),
+            format!("type \"{name}\" does not exist"),
         )
     })?;
     Ok(Some(ResolvedType::Array(Box::new(hosts_resolved(
@@ -452,7 +452,7 @@ pub(crate) fn parse_host_result(
         if let Some(rest) = name.strip_prefix("same_as_input:") {
             match rest.parse::<i64>() {
                 Ok(v) if v.to_string() == rest => n = v,
-                _ => return Err(invalid(format!("{name:?} names no argument"))),
+                _ => return Err(invalid(format!("\"{name}\" names no argument"))),
             }
         }
         if n < 1 || n > slots.len() as i64 {

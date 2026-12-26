@@ -1588,7 +1588,7 @@ pub(crate) fn estimator_flatten_boolean<'a>(expr: &'a RExpr, and: bool, out: &mu
 pub(crate) fn estimator_literal(expr: &RExpr) -> bool {
     matches!(
         expr,
-        RExpr::ConstInt(_)
+        RExpr::ConstInt(..)
             | RExpr::ConstBool(_)
             | RExpr::ConstText(_)
             | RExpr::ConstBpchar(_)
@@ -1689,7 +1689,7 @@ pub(crate) fn estimator_bound_is_null(src: &BoundSrc) -> bool {
 fn estimator_duplicate_equalities(disjuncts: &[&RExpr]) -> Vec<bool> {
     #[derive(PartialEq, Eq, Hash)]
     enum LiteralKey<'a> {
-        Int(i64),
+        Int(i64, Option<ScalarType>),
         Bool(bool),
         Text(&'a str),
         Null,
@@ -1702,7 +1702,7 @@ fn estimator_duplicate_equalities(disjuncts: &[&RExpr]) -> Vec<bool> {
             continue;
         };
         let key = match literal {
-            RExpr::ConstInt(n) => LiteralKey::Int(*n),
+            RExpr::ConstInt(n, ty) => LiteralKey::Int(*n, *ty),
             RExpr::ConstBool(b) => LiteralKey::Bool(*b),
             RExpr::ConstText(t) => LiteralKey::Text(t),
             RExpr::ConstNull => LiteralKey::Null,
@@ -1798,7 +1798,7 @@ fn host_const_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 
 fn estimator_const_cmp(a: &RExpr, b: &RExpr) -> Option<std::cmp::Ordering> {
     match (a, b) {
-        (RExpr::ConstInt(x), RExpr::ConstInt(y)) => Some(x.cmp(y)),
+        (RExpr::ConstInt(x, _), RExpr::ConstInt(y, _)) => Some(x.cmp(y)),
         (RExpr::ConstBool(x), RExpr::ConstBool(y)) => Some(x.cmp(y)),
         (RExpr::ConstText(x), RExpr::ConstText(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
         (RExpr::ConstDecimal(x), RExpr::ConstDecimal(y)) => Some(x.cmp_value(y)),
@@ -2890,7 +2890,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         RExpr::Column(_)
         | RExpr::OuterColumn { .. }
         | RExpr::Param(_)
-        | RExpr::ConstInt(_)
+        | RExpr::ConstInt(..)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
         | RExpr::ConstBpchar(_)
@@ -2989,6 +2989,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         RExpr::Neg { operand, .. }
         | RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }
+        | RExpr::IsBoolean { operand, .. }
         | RExpr::JsonCtor { operand, .. } => estimator_operator_nodes(Some(operand)),
         RExpr::Not(child, _) => estimator_operator_nodes(Some(child)),
         RExpr::Casing { arg, .. } => estimator_operator_nodes(Some(arg)),
@@ -3133,6 +3134,7 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         RExpr::Neg { operand, .. }
         | RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }
+        | RExpr::IsBoolean { operand, .. }
         | RExpr::JsonCtor { operand, .. } => vec![operand],
         RExpr::Not(child, _) => vec![child],
         RExpr::Casing { arg, .. } => vec![arg],
@@ -3212,7 +3214,7 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         RExpr::Column(_)
         | RExpr::OuterColumn { .. }
         | RExpr::Param(_)
-        | RExpr::ConstInt(_)
+        | RExpr::ConstInt(..)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
         | RExpr::ConstBpchar(_)
@@ -3939,7 +3941,7 @@ impl Engine {
                 cte: None,
                 db: db.map(str::to_owned),
                 layer: None,
-                nullable: false,
+                presence: RowPresence::Always,
                 row_names: None,
                 join_hidden: None,
             };
@@ -4855,7 +4857,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
         };
         // For a nullable inner relation, a functional WHERE match may depend on
         // NULL extension. Only ON can supply the probe in that case (§6.1).
-        let allow_where = !rel.nullable || matches!(key, GistKey::Column(_));
+        let allow_where = !rel.presence.nullable() || matches!(key, GistKey::Column(_));
         let mut host_on = None;
         let strategy = if let Some(g) = &host {
             let eligible = |f| gist_host_match(f, &key, g, Some(sibling_columns)).is_some();
@@ -5520,7 +5522,7 @@ pub(crate) fn build_gist_bound_for_index(
     let table = rel.catalog_table();
     let has_expr = !idx.all_columns();
     // A constructor or COALESCE can turn a NULL-extended row into a match.
-    if has_expr && rel.nullable {
+    if has_expr && rel.presence.nullable() {
         return None;
     }
     let mut resolved = if has_expr || idx.predicate.is_some() {
@@ -6010,7 +6012,7 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         // one-time constant: an index operand built from it would be evaluated once for the gather
         // and again per row by the residual (gin.md §6).
         RExpr::ScalarFunc { volatile: true, .. } => false,
-        RExpr::ConstInt(_)
+        RExpr::ConstInt(..)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
         | RExpr::ConstBpchar(_)
@@ -6088,6 +6090,7 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         }
         RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }
+        | RExpr::IsBoolean { operand, .. }
         | RExpr::JsonCtor { operand, .. } => rexpr_available(operand, col_ok, outer),
         RExpr::Case { arms, els, .. } => {
             arms.iter().all(|(c, r)| {
@@ -7841,7 +7844,7 @@ fn expr_matches_shifted(a: &RExpr, b: &RExpr, offset: usize, index_key: bool) ->
     };
     match (a, b) {
         (Column(x), Column(y)) => *x == *y + offset,
-        (ConstInt(x), ConstInt(y)) => x == y,
+        (ConstInt(x, tx), ConstInt(y, ty)) => x == y && tx == ty,
         (ConstBool(x), ConstBool(y)) => x == y,
         (ConstText(x), ConstText(y)) => x == y,
         (ConstNull, ConstNull) => true,
@@ -7858,7 +7861,7 @@ fn expr_matches_shifted(a: &RExpr, b: &RExpr, offset: usize, index_key: bool) ->
                 result: rb,
                 ..
             },
-        ) => fa == fb && (!index_key || ra == rb) && same_args(aa, ab),
+        ) => fa == fb && ra == rb && same_args(aa, ab),
         // A concrete callback's frozen id pins the overload and its input types. Its role,
         // effective strictness and input collation belong to the individual call.
         (
@@ -7956,15 +7959,17 @@ fn expr_matches_shifted(a: &RExpr, b: &RExpr, offset: usize, index_key: bool) ->
                 op: oa,
                 lhs: la,
                 rhs: ra,
+                result: ta,
                 ..
             },
             Arith {
                 op: ob,
                 lhs: lb,
                 rhs: rb,
+                result: tb,
                 ..
             },
-        ) => oa == ob && same(la, lb) && same(ra, rb),
+        ) => oa == ob && ta == tb && same(la, lb) && same(ra, rb),
         (
             Cast {
                 inner: ia,
@@ -8036,6 +8041,19 @@ fn expr_matches_shifted(a: &RExpr, b: &RExpr, offset: usize, index_key: bool) ->
                 ..
             },
         ) => na == nb && same(x, y),
+        // A boolean test (`active IS TRUE`, grammar.md §66): the same test, written the same way.
+        (
+            IsBoolean {
+                operand: x,
+                test: ta,
+                negated: na,
+            },
+            IsBoolean {
+                operand: y,
+                test: tb,
+                negated: nb,
+            },
+        ) => ta == tb && na == nb && same(x, y),
         // `lower(x)` / `upper(x)` (spec/design/collation.md §16) resolve to a dedicated `Casing`
         // node — NOT `ScalarFunc` — so an index on `lower(email)` (the headline expression-index
         // shape) matches ONLY if this arm is present. The fold is deterministic (engine-global
@@ -8145,7 +8163,7 @@ fn collect_bound_terms_inner(
                         kreg: None,
                     } = x
                     && *result == pk_type
-                    && let (RExpr::Param(i), RExpr::ConstInt(c)) = (lhs.as_ref(), rhs.as_ref())
+                    && let (RExpr::Param(i), RExpr::ConstInt(c, _)) = (lhs.as_ref(), rhs.as_ref())
                 {
                     return Some(BoundSrc::ParamOffset(*i, *arith, *c));
                 }
@@ -8189,7 +8207,7 @@ pub(crate) fn const_source(
     match e {
         RExpr::Param(i) => Some(BoundSrc::Param(*i)),
         RExpr::ConstNull => Some(BoundSrc::Null),
-        RExpr::ConstInt(n) if pk_type.is_integer() => Some(BoundSrc::Int(*n)),
+        RExpr::ConstInt(n, _) if pk_type.is_integer() => Some(BoundSrc::Int(*n)),
         RExpr::ConstBool(b) if pk_type.is_bool() => Some(BoundSrc::Bool(*b)),
         // A timestamp constant pairs only with a timestamp key, which seeks by its class's carrier.
         RExpr::ConstTimestamp(m) if pk_type == crate::host_type::timestamp_entry().carrier() => {
@@ -9623,7 +9641,7 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
     match e {
         RExpr::Column(_)
         | RExpr::Param(_)
-        | RExpr::ConstInt(_)
+        | RExpr::ConstInt(..)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
         | RExpr::ConstBpchar(_)
@@ -9858,7 +9876,7 @@ mod candidate_inventory_tests {
             cte: None,
             db: None,
             layer: None,
-            nullable: false,
+            presence: RowPresence::Always,
             row_names: None,
             join_hidden: None,
         };

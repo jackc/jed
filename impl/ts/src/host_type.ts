@@ -1329,7 +1329,7 @@ export class HostTypeEntry {
   unavailableErr(): EngineError {
     return engineError(
       "collation_version_mismatch",
-      `type ${JSON.stringify(this.name)} is not available: ${this.unavailable}`,
+      `type "${this.name}" is not available: ${this.unavailable}`,
     );
   }
 }
@@ -3006,9 +3006,11 @@ export type OperatorLexing = {
 const NONE_LEFT = "" as ScalarType;
 
 // builtinPrefixAccepts reports whether a built-in prefix operator accepts an operand of type t:
-// unary minus over the numeric families and interval, the only built-in prefix operator.
+// unary minus over the numeric families and interval, and the complement `~` over the integers.
 export function builtinPrefixAccepts(symbol: string, t: HostOperand): boolean {
-  if (symbol !== "-" || typeof t !== "string" || arrayOperand(t)) return false;
+  if (typeof t !== "string" || arrayOperand(t)) return false;
+  if (symbol === "~") return isInteger(t);
+  if (symbol !== "-") return false;
   return isInteger(t) || isDecimal(t) || isFloat(t) || isInterval(t);
 }
 
@@ -3084,7 +3086,7 @@ export function sigType(types: readonly HostTypeEntry[], name: string): HostSig 
   if (s !== undefined) return s;
   const e = findHostType(types, name.toLowerCase());
   if (e !== null) return e;
-  throw engineError("undefined_object", `type ${JSON.stringify(name)} does not exist`);
+  throw engineError("undefined_object", `type "${name}" does not exist`);
 }
 
 // registerHostType validates and adds a host type (host-types.md §2): 42602 for a name that is not a
@@ -3107,7 +3109,7 @@ function addHostType(
   builtin: BuiltinType | null,
 ): void {
   if (typeof t.name !== "string" || !isHostTypeName(t.name)) {
-    throw engineError("invalid_name", `invalid host type name ${JSON.stringify(t.name)}`);
+    throw engineError("invalid_name", `invalid host type name "${t.name}"`);
   }
   const reserved = builtin !== null;
   if (
@@ -3115,7 +3117,7 @@ function addHostType(
     POLYMORPHIC_TYPE_NAMES.includes(t.name) ||
     findHostType(reg.types, t.name) !== null
   ) {
-    throw engineError("duplicate_object", `type ${JSON.stringify(t.name)} already exists`);
+    throw engineError("duplicate_object", `type "${t.name}" already exists`);
   }
   if (typeof t.componentId !== "string" || (t.componentId === "" && !reserved)) {
     throw engineError(
@@ -3623,7 +3625,7 @@ function validCategory(c: unknown): c is string {
 // Go's byte and Rust's char are named, anything else as written.
 function categoryText(c: unknown): string {
   if (typeof c === "string" && [...c].length === 1) return String(c.codePointAt(0));
-  return typeof c === "string" ? JSON.stringify(c) : String(c);
+  return typeof c === "string" ? `"${c}"` : String(c);
 }
 
 // parseHostClass reads a registration's `class` (host-types.md §2.1): absent or "varbytes", "int16",
@@ -3660,7 +3662,7 @@ function parseHostClass(name: string, cls: unknown): HostLayout {
   }
   throw engineError(
     "invalid_parameter_value",
-    `host type ${name}: unknown layout class ${JSON.stringify(String(cls))}`,
+    `host type ${name}: unknown layout class "${String(cls)}"`,
   );
 }
 
@@ -3675,7 +3677,7 @@ export function registerHostGistOpclass(
 ): void {
   const e = findHostType(reg.types, typeName);
   if (e === null) {
-    throw engineError("undefined_object", `type ${JSON.stringify(typeName)} does not exist`);
+    throw engineError("undefined_object", `type "${typeName}" does not exist`);
   }
   if (!ownsType(reg, scope, e)) {
     // A type is its registering component's (builtin-registration.md D1 item 5's ownership, as a
@@ -3687,10 +3689,7 @@ export function registerHostGistOpclass(
     throw engineError("undefined_object", "register the default GiST operator class first");
   }
   if ((!named && e.gist !== null) || (op.name && e.gistClass(op.name) !== null)) {
-    throw engineError(
-      "duplicate_object",
-      `type ${JSON.stringify(typeName)} already has a GiST operator class`,
-    );
+    throw engineError("duplicate_object", `type "${typeName}" already has a GiST operator class`);
   }
   if (e.classRule !== null) {
     // A type whose class follows its typmod has the scalar `=` opclass of each use's class, if any
@@ -3705,7 +3704,7 @@ export function registerHostGistOpclass(
     // (host-types.md §7): only the bytes, integer and bool classes take an opclass of their own.
     throw engineError(
       "feature_not_supported",
-      `a GiST operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false, decPack: false })} is not supported yet`,
+      `a GiST operator class on host type "${typeName}" of class ${hostLayoutName({ ...e.layout(), gist: false, decPack: false })} is not supported yet`,
     );
   }
   if (typeof op.name !== "string" || op.name === "") {
@@ -3879,16 +3878,13 @@ export function registerHostGinOpclass(
 ): void {
   const e = findHostType(reg.types, typeName);
   if (e === null) {
-    throw engineError("undefined_object", `type ${JSON.stringify(typeName)} does not exist`);
+    throw engineError("undefined_object", `type "${typeName}" does not exist`);
   }
   if (!ownsType(reg, scope, e)) {
     throw engineError("insufficient_privilege", `must be owner of type ${typeName}`);
   }
   if (e.gin !== null) {
-    throw engineError(
-      "duplicate_object",
-      `type ${JSON.stringify(typeName)} already has a GIN operator class`,
-    );
+    throw engineError("duplicate_object", `type "${typeName}" already has a GIN operator class`);
   }
   if (e.classRule !== null) {
     throw engineError(
@@ -3899,7 +3895,7 @@ export function registerHostGinOpclass(
   if (!hostGistClass(e.cls)) {
     throw engineError(
       "feature_not_supported",
-      `a GIN operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false, decPack: false })} is not supported yet`,
+      `a GIN operator class on host type "${typeName}" of class ${hostLayoutName({ ...e.layout(), gist: false, decPack: false })} is not supported yet`,
     );
   }
   if (typeof op.name !== "string" || op.name === "") {

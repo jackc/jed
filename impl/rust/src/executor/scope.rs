@@ -19,6 +19,54 @@ use super::*;
 // may fold on it (spec/design/grammar.md §15).
 // ============================================================================
 
+/// Whether the row a relation reads exists (spec/design/generated-columns.md §5.3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RowPresence {
+    /// Every row is a real one.
+    Always,
+    /// NULL-extended on some rows: an outer join's inner side, a RETURNING version only some of the
+    /// statement's rows have.
+    Sometimes,
+    /// A RETURNING version the statement never has: `old` of a plain INSERT, `new` of a DELETE.
+    Never,
+}
+
+impl RowPresence {
+    /// The presence of a relation an outer join may (`nullable`) or may not NULL-extend.
+    pub(crate) fn extendable(nullable: bool) -> RowPresence {
+        if nullable {
+            RowPresence::Sometimes
+        } else {
+            RowPresence::Always
+        }
+    }
+
+    /// Whether some row of the relation may be all NULL.
+    pub(crate) fn nullable(self) -> bool {
+        self != RowPresence::Always
+    }
+}
+
+/// What an INSERT, UPDATE or DELETE affects a row by, for the versions its RETURNING reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReturningKind {
+    /// `may_update`: an `ON CONFLICT DO UPDATE` gives some rows an old version.
+    Insert {
+        may_update: bool,
+    },
+    Update,
+    Delete,
+}
+
+impl ReturningKind {
+    pub(crate) fn insert(on_conflict: Option<&OnConflict>) -> ReturningKind {
+        ReturningKind::Insert {
+            may_update: on_conflict
+                .is_some_and(|oc| matches!(oc.action, ConflictAction::DoUpdate { .. })),
+        }
+    }
+}
+
 /// A column alias list changes the names visible to a query. Keep the original table
 /// for resolving its stored expressions as well as for naming whole-row fields.
 #[derive(Clone, Copy)]
@@ -60,10 +108,10 @@ pub(crate) struct ScopeRel<'a> {
     /// base column or a read-only select item. `table` stays the base table, so flat indices keep
     /// the base row's layout. `None` for every other relation.
     pub(crate) layer: Option<&'a WriteLayer>,
-    /// Whether an outer join of this relation's FROM may NULL-extend it (spec/design/grammar.md
-    /// §15 "Whole-row references"). A whole-row reference to a NULL-extendable relation is NULL on a
-    /// NULL-extended row, read off one of its NOT NULL columns.
-    pub(crate) nullable: bool,
+    /// Whether this relation's row exists: `Sometimes` when an outer join of its FROM may NULL-extend
+    /// it (spec/design/grammar.md §15 "Whole-row references"). A whole-row reference to such a
+    /// relation is NULL on a NULL-extended row, read off one of its NOT NULL columns.
+    pub(crate) presence: RowPresence,
     /// The field names of this relation's whole-row value when they differ from the columns it
     /// exposes: a base table or view under a column alias list keeps its catalog names, as in
     /// PostgreSQL (its row type is the table's). `None` = the exposed column names.
@@ -175,7 +223,7 @@ pub(crate) struct FinalRel<'a> {
     pub(crate) db: Option<String>,
     /// The view this FROM item references, carried into the `ScopeRel` (views.md §8).
     pub(crate) view: Option<String>,
-    /// Set once a later outer join NULL-extends this relation (`ScopeRel::nullable`).
+    /// Set once a later outer join NULL-extends this relation (`ScopeRel::presence`).
     pub(crate) nullable: bool,
     /// The whole-row field names when they differ from the exposed columns (`ScopeRel::row_names`).
     pub(crate) row_names: Option<RowNames<'a>>,
@@ -231,7 +279,7 @@ pub(crate) fn build_prefix_scope<'s>(
                 cte: None,
                 db: fr.db.clone(),
                 layer: None,
-                nullable: fr.nullable,
+                presence: RowPresence::extendable(fr.nullable),
                 row_names: fr.row_names,
                 join_hidden: fr.join_hidden.clone(),
             })
@@ -245,6 +293,7 @@ pub(crate) fn build_prefix_scope<'s>(
         sub_rels,
         star: None,
         storage_collation: false,
+        view_body: false,
         subquery_derivs: Default::default(),
         bindings: None,
         host_probes: Default::default(),
@@ -302,6 +351,7 @@ impl<'a> Scope<'a> {
             sub_rels: Vec::new(),
             star: None,
             storage_collation: false,
+            view_body: false,
             subquery_derivs: Default::default(),
             bindings: None,
             host_probes: Default::default(),
@@ -491,7 +541,7 @@ pub(crate) struct RecursiveTerm {
 /// `Local` is a column of one of THIS query's relations (a flat row index into the joined
 /// row); `Outer` is a correlated reference to an enclosing query — `level` hops outward
 /// (1 = immediate parent) and `index` is the flat column index within that ancestor's row.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Resolved {
     Local(usize),
     Outer {
@@ -557,6 +607,8 @@ pub(crate) struct Scope<'a> {
     /// (a column, `COLLATE`, `||`; a function result carries none), so stored key bytes and
     /// partial-index membership never change meaning under the query-side function propagation.
     pub(crate) storage_collation: bool,
+    /// A view body's scope during a write through the view ([`Scope::layer_body`]).
+    pub(crate) view_body: bool,
     /// Each scalar subquery resolved against this scope, keyed by its AST node, with its output
     /// column's collation derivation (spec/design/collation.md §1 "Scalar subqueries") and typmod
     /// (spec/design/create-table-as.md §2). `resolve` records them when it plans the body, so
@@ -730,7 +782,7 @@ impl<'a> Scope<'a> {
                 cte: None,
                 db: None,
                 layer: None,
-                nullable: false,
+                presence: RowPresence::Always,
                 row_names: None,
                 join_hidden: None,
             }],
@@ -743,6 +795,7 @@ impl<'a> Scope<'a> {
             sub_rels: Vec::new(),
             star: None,
             storage_collation: false,
+            view_body: false,
             subquery_derivs: Default::default(),
             bindings: None,
             host_probes: Default::default(),
@@ -758,14 +811,17 @@ impl<'a> Scope<'a> {
 
     /// The target scope of a write (UPDATE / DELETE): [`Scope::single`], or, for a write through a
     /// view, the base table relabeled with the view's name and exposing the view's columns
-    /// (spec/design/views.md §15.2).
+    /// (spec/design/views.md §15.2). A target alias replaces the label (grammar.md §64).
     pub(crate) fn write_target(
         catalog: &'a Engine,
         table: &'a Table,
         vw: Option<&'a ViewWrite>,
+        alias: Option<&str>,
     ) -> Scope<'a> {
         let mut scope = Scope::single(catalog, table);
-        if let Some(vw) = vw {
+        if alias.is_some() {
+            scope.rels[0] = Scope::target_rel(table, vw, alias);
+        } else if let Some(vw) = vw {
             scope.rels[0].label = vw.view.clone();
             scope.rels[0].layer = Some(&vw.top);
         }
@@ -785,16 +841,19 @@ impl<'a> Scope<'a> {
 
     /// The isolated scope a view body's select items and WHERE resolve in during a write through
     /// the view (views.md §4.1, §15.2): the body's single FROM item, labeled `label`, exposing
-    /// `layer`'s columns over the base row at flat `offset`. No parent and no CTEs.
+    /// `layer`'s columns over the base row at flat `offset`, which exists as `presence` says. No
+    /// parent and no CTEs.
     pub(crate) fn layer_body(
         catalog: &'a Engine,
         table: &'a Table,
         offset: usize,
         label: &str,
         layer: &'a WriteLayer,
+        presence: RowPresence,
     ) -> Scope<'a> {
         let mut scope = Scope::empty(catalog);
         scope.allow_subquery = true;
+        scope.view_body = true;
         scope.rels.push(ScopeRel {
             label: label.to_string(),
             table,
@@ -805,7 +864,7 @@ impl<'a> Scope<'a> {
             cte: None,
             db: None,
             layer: Some(layer),
-            nullable: false,
+            presence,
             row_names: None,
             join_hidden: None,
         });
@@ -836,6 +895,7 @@ impl<'a> Scope<'a> {
             sub_rels: Vec::new(),
             star: None,
             storage_collation: false,
+            view_body: false,
             subquery_derivs: Default::default(),
             bindings: None,
             host_probes: Default::default(),
@@ -852,30 +912,42 @@ impl<'a> Scope<'a> {
     /// The scope a RETURNING list resolves against (grammar.md §32): the target table at
     /// offset 0 (bare and table-qualified references read the BASE row), plus the `old`/`new`
     /// row-version pseudo-relations as QUALIFIER-ONLY rels over the concatenated projection
-    /// row `[base | other]`. `base_is_old` says which version the base row is: false for
-    /// INSERT/UPDATE (base = the new row, `old` reads the other half), true for DELETE
-    /// (base = the old row, `new` reads the other half) — the absent version is the all-NULL
-    /// row the caller appends. Explicit `WITH (OLD AS o, NEW AS n)` aliases are installed
+    /// row `[base | other]`. `kind` says which version the base row is: for INSERT/UPDATE the new
+    /// row (`old` reads the other half), for DELETE the old row (`new` reads the other half) — the
+    /// absent version is the all-NULL row the caller appends. Explicit `WITH (OLD AS o, NEW AS n)` aliases are installed
     /// first and hide that version's standard name; an unaliased default is suppressed when
     /// its label is already occupied (including by the target table). Explicit aliases may not
-    /// collide with the target or each other (`42712`). An INSERT's `AS alias` (upsert.md §5)
-    /// replaces the target's label, so the table (or view) name is no longer a visible qualifier —
+    /// collide with the target or each other (`42712`). The target's alias (upsert.md §5,
+    /// grammar.md §64) replaces the target's label, so the table (or view) name is no longer a visible qualifier —
     /// referencing it is `42P01` with the table-alias hint (error-fields.md §11.2).
     pub(crate) fn returning(
         catalog: &'a Engine,
         table: &'a Table,
-        base_is_old: bool,
+        kind: ReturningKind,
         returning: &ReturningClause,
         vw: Option<&'a ViewWrite>,
         alias: Option<&str>,
     ) -> Result<Scope<'a>> {
         let n = table.columns.len();
         let layer = vw.map(|vw| &vw.top);
-        let (old_offset, new_offset) = if base_is_old { (0, n) } else { (n, 0) };
+        let (old_offset, new_offset) = match kind {
+            ReturningKind::Delete => (0, n),
+            ReturningKind::Insert { .. } | ReturningKind::Update => (n, 0),
+        };
+        let (old_row, new_row) = match kind {
+            ReturningKind::Insert { may_update: false } => {
+                (RowPresence::Never, RowPresence::Always)
+            }
+            ReturningKind::Insert { may_update: true } => {
+                (RowPresence::Sometimes, RowPresence::Always)
+            }
+            ReturningKind::Update => (RowPresence::Always, RowPresence::Always),
+            ReturningKind::Delete => (RowPresence::Always, RowPresence::Never),
+        };
         let mut rels = vec![Scope::target_rel(table, vw, alias)];
-        for (alias, offset) in [
-            (returning.old_alias.as_deref(), old_offset),
-            (returning.new_alias.as_deref(), new_offset),
+        for (alias, offset, presence) in [
+            (returning.old_alias.as_deref(), old_offset, old_row),
+            (returning.new_alias.as_deref(), new_offset, new_row),
         ] {
             if let Some(alias) = alias {
                 let alias = alias.to_string();
@@ -895,16 +967,15 @@ impl<'a> Scope<'a> {
                     cte: None,
                     db: None,
                     layer,
-                    // `old` of an INSERT / `new` of a DELETE is all NULL (generated-columns.md §5.3).
-                    nullable: true,
+                    presence,
                     row_names: None,
                     join_hidden: None,
                 });
             }
         }
-        for (pseudo, offset, aliased) in [
-            ("old", old_offset, returning.old_alias.is_some()),
-            ("new", new_offset, returning.new_alias.is_some()),
+        for (pseudo, offset, aliased, presence) in [
+            ("old", old_offset, returning.old_alias.is_some(), old_row),
+            ("new", new_offset, returning.new_alias.is_some(), new_row),
         ] {
             if !aliased && !rels.iter().any(|r| r.label == pseudo) {
                 rels.push(ScopeRel {
@@ -917,7 +988,7 @@ impl<'a> Scope<'a> {
                     cte: None,
                     db: None,
                     layer,
-                    nullable: true,
+                    presence,
                     row_names: None,
                     join_hidden: None,
                 });
@@ -934,6 +1005,7 @@ impl<'a> Scope<'a> {
             sub_rels: Vec::new(),
             star: None,
             storage_collation: false,
+            view_body: false,
             subquery_derivs: Default::default(),
             bindings: None,
             host_probes: Default::default(),
@@ -948,7 +1020,8 @@ impl<'a> Scope<'a> {
     }
 
     /// The target relation of an INSERT's RETURNING / DO UPDATE scope (or an UPDATE/DELETE's
-    /// RETURNING) at offset 0: labeled by the INSERT's `AS alias` when given (upsert.md §5), else by
+    /// RETURNING) at offset 0: labeled by the target's `AS alias` when given (upsert.md §5,
+    /// grammar.md §64), else by
     /// the view's name for a write through a view (views.md §15.2), else by the table's name. The
     /// catalog name is recorded (`base` / `view`) so a reference by the hidden table or view name
     /// gets the table-alias hint (error-fields.md §11.2).
@@ -971,7 +1044,7 @@ impl<'a> Scope<'a> {
             cte: None,
             db: None,
             layer: vw.map(|vw| &vw.top),
-            nullable: false,
+            presence: RowPresence::Always,
             row_names: None,
             join_hidden: None,
         }
@@ -1004,7 +1077,7 @@ impl<'a> Scope<'a> {
                 cte: None,
                 db: None,
                 layer: vw.map(|vw| &vw.top),
-                nullable: false,
+                presence: RowPresence::Always,
                 row_names: None,
                 join_hidden: None,
             },
@@ -1020,6 +1093,7 @@ impl<'a> Scope<'a> {
             sub_rels: Vec::new(),
             star: None,
             storage_collation: false,
+            view_body: false,
             subquery_derivs: Default::default(),
             bindings: None,
             host_probes: Default::default(),
@@ -1165,6 +1239,22 @@ impl<'a> Scope<'a> {
     /// rows off a NOT NULL column; one with no such column is `0A000`. A RETURNING pseudo-relation
     /// and a write-through-view target have no whole-row value here.
     pub(crate) fn resolve_whole_row(&self, name: &str) -> Option<Result<WholeRow>> {
+        match self.local_row(name) {
+            Some(Err(e)) => Some(Err(e)),
+            Some(Ok(row)) if row.scalar => {
+                Some(Ok(WholeRow::Scalar(Resolved::Local(row.slots[0]))))
+            }
+            Some(Ok(row)) => Some(whole_row_record(name, &row)),
+            None => self
+                .parent
+                .and_then(|p| p.resolve_whole_row(name))
+                .map(|r| r.map(WholeRow::outer)),
+        }
+    }
+
+    /// The relation of THIS scope a whole-row reference `name` reads
+    /// ([`resolve_whole_row`](Scope::resolve_whole_row)).
+    fn local_row(&self, name: &str) -> Option<Result<RowRel<'_>>> {
         if name.is_empty() {
             return None;
         }
@@ -1175,12 +1265,9 @@ impl<'a> Scope<'a> {
             if let Err(e) = self.hit(name) {
                 return Some(Err(e));
             }
-            if r.table.scalar_func {
-                return Some(Ok(WholeRow::Scalar(Resolved::Local(r.offset))));
-            }
             // A persisted index expression's dependencies are the columns it names
             // (index-dependencies.md), which a reference to every column would outgrow on ADD COLUMN.
-            if self.storage_collation {
+            if self.storage_collation && !r.table.scalar_func {
                 return Some(Err(EngineError::new(
                     SqlState::FeatureNotSupported,
                     format!(
@@ -1189,33 +1276,90 @@ impl<'a> Scope<'a> {
                 )));
             }
             let shown = r.table.columns.len() - star_hidden_count(r, self.ctes);
-            let slots: Vec<usize> = (r.offset..r.offset + shown).collect();
-            let names = match r.row_names {
-                Some(RowNames::View(names)) => Some(names),
-                _ => None,
-            };
-            return Some(whole_row_record(
-                name,
-                r.catalog_table(),
-                &slots,
-                names,
-                r.nullable,
-            ));
+            return Some(Ok(RowRel {
+                table: r.catalog_table(),
+                slots: (r.offset..r.offset + shown).collect(),
+                names: match r.row_names {
+                    Some(RowNames::View(names)) => Some(names),
+                    _ => None,
+                },
+                nullable: r.presence.nullable(),
+                scalar: r.table.scalar_func,
+            }));
         }
         // An unaliased parenthesized join keeps its inner relations' labels visible. Whether an
         // inner relation was NULL-extended inside the join is not recorded, so it is presumed so.
-        if let Some(sr) = self.sub_rels.iter().find(|sr| sr.label == name) {
-            if let Err(e) = self.hit(name) {
-                return Some(Err(e));
-            }
-            if sr.table.scalar_func {
-                return Some(Ok(WholeRow::Scalar(Resolved::Local(sr.slots[0]))));
-            }
-            return Some(whole_row_record(name, sr.table, &sr.slots, None, true));
+        let sr = self.sub_rels.iter().find(|sr| sr.label == name)?;
+        if let Err(e) = self.hit(name) {
+            return Some(Err(e));
         }
-        self.parent
-            .and_then(|p| p.resolve_whole_row(name))
-            .map(|r| r.map(WholeRow::outer))
+        Some(Ok(RowRel {
+            table: sr.table,
+            slots: sr.slots.clone(),
+            names: None,
+            nullable: true,
+            scalar: sr.table.scalar_func,
+        }))
+    }
+
+    /// The column an expression names, else `None`: a bare or qualified column reference, or a field
+    /// of a whole-row reference ([`whole_row_field`](Scope::whole_row_field)).
+    pub(crate) fn column_ref(&self, e: &Expr) -> Option<Result<Resolved>> {
+        match e {
+            Expr::Column(name, pos) => Some(self.resolve_bare_at(name, *pos)),
+            Expr::QualifiedColumn {
+                qualifier,
+                name,
+                pos,
+            } => Some(self.resolve_qualified_at(qualifier, name, *pos)),
+            Expr::FieldAccess { base, field } => self.whole_row_field(base, field),
+            _ => None,
+        }
+    }
+
+    /// `(t).field` where `t` is a record whole-row reference: what `t.field` resolves to, or its error
+    /// (spec/design/grammar.md §15 "Whole-row references"). `None` when `base` is anything else — a
+    /// composite value, whose field is selected from it.
+    pub(crate) fn whole_row_field(&self, base: &Expr, field: &str) -> Option<Result<Resolved>> {
+        let (label, columns) = self.whole_row_columns(base)?;
+        Some(columns.and_then(|_| self.resolve_qualified(label, field)))
+    }
+
+    /// The label and the columns of the record whole-row reference `base`: `(t).*` is `t.*`, under the
+    /// names the relation exposes. `None` when `base` is no such reference. No record is built, so the
+    /// relation needs no NOT NULL column.
+    pub(crate) fn whole_row_columns<'e>(
+        &self,
+        base: &'e Expr,
+    ) -> Option<(&'e str, Result<Vec<Resolved>>)> {
+        let is_column = |name: &str| !matches!(self.resolve_bare_column(name), Err(e) if e.state == SqlState::UndefinedColumn);
+        let label = base.whole_row_label(is_column)?;
+        Some((label, self.label_columns(label)?))
+    }
+
+    /// The columns of the relation labeled `label`, nearest scope first; `None` when no relation with
+    /// fields has the label.
+    fn label_columns(&self, label: &str) -> Option<Result<Vec<Resolved>>> {
+        // The FROM item of a view body has no whole-row value during a write through the view, but its
+        // columns can be named.
+        if self.view_body
+            && let Some((rel, r)) = self.rels.iter().enumerate().find(|(_, r)| r.label == label)
+        {
+            let layer = r.layer.expect("a view body reads a layer");
+            return Some(Ok((0..layer.columns.len())
+                .map(|col| Resolved::Layer { level: 0, rel, col })
+                .collect()));
+        }
+        match self.local_row(label) {
+            Some(Ok(row)) if row.scalar => None,
+            Some(Ok(row)) => Some(Ok(row.slots.into_iter().map(Resolved::Local).collect())),
+            Some(Err(e)) => Some(Err(e)),
+            None => Some(
+                self.parent?
+                    .label_columns(label)?
+                    .map(|columns| columns.into_iter().map(outer_of).collect()),
+            ),
+        }
     }
 
     /// Resolve a bare column name against THIS scope, then OUTWARD through the parent chain.
@@ -1331,6 +1475,15 @@ impl<'a> Scope<'a> {
                 self.catalog.trace_rel_column(r, idx - r.offset);
                 return;
             }
+        }
+    }
+
+    /// [`trace_flat`](Scope::trace_flat) of a resolved column, in the scope that holds it.
+    pub(crate) fn trace_ref(&self, r: Resolved) {
+        match r {
+            Resolved::Local(index) => self.trace_flat(index),
+            Resolved::Outer { level, index } => self.ancestor(level).trace_flat(index),
+            Resolved::Layer { .. } => {}
         }
     }
 
@@ -1709,29 +1862,38 @@ impl WholeRow {
     }
 }
 
-/// The record whole-row reference to `table`, whose columns sit at the flat `slots`.
-fn whole_row_record(
-    label: &str,
-    table: &Table,
-    slots: &[usize],
-    names: Option<&[String]>,
+/// A FROM relation read as a row ([`Scope::local_row`]): the catalog `table` its fields come from,
+/// whose columns sit at the flat `slots`.
+struct RowRel<'s> {
+    table: &'s Table,
+    slots: Vec<usize>,
+    /// The field names when they are not `table`'s column names (`ScopeRel::row_names`).
+    names: Option<&'s [String]>,
+    /// Whether an outer join may NULL-extend the relation.
     nullable: bool,
-) -> Result<WholeRow> {
-    let fields = slots
+    /// A scalar function's relation, whose row is its one column.
+    scalar: bool,
+}
+
+impl RowRel<'_> {
+    fn field_name(&self, j: usize) -> &String {
+        self.names
+            .and_then(|n| n.get(j))
+            .unwrap_or(&self.table.columns[j].name)
+    }
+}
+
+/// The record whole-row reference to the relation `row`, labeled `label`.
+fn whole_row_record(label: &str, row: &RowRel) -> Result<WholeRow> {
+    let fields = row
+        .slots
         .iter()
         .enumerate()
-        .map(|(j, &slot)| {
-            let name = names
-                .and_then(|n| n.get(j))
-                .unwrap_or(&table.columns[j].name);
-            (name.clone(), Resolved::Local(slot))
-        })
+        .map(|(j, &slot)| (row.field_name(j).clone(), Resolved::Local(slot)))
         .collect();
-    let presence = if nullable {
-        match (0..slots.len())
-            .find(|&j| table.columns[j].not_null && !is_virtual(&table.columns[j]))
-        {
-            Some(j) => Some(Resolved::Local(slots[j])),
+    let presence = if row.nullable {
+        match presence_column(row.table).filter(|&j| j < row.slots.len()) {
+            Some(j) => Some(Resolved::Local(row.slots[j])),
             None => {
                 return Err(EngineError::new(
                     SqlState::FeatureNotSupported,

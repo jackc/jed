@@ -5,7 +5,8 @@
 //! semicolon is stripped and everything else — including comments, which the engine
 //! accepts (grammar.md §33) — passes through verbatim. The state machine mirrors the
 //! engine lexer's rules exactly: `'...'` strings and `"..."` quoted identifiers, each escaping
-//! its delimiter by doubling it (`''`, `""` — grammar.md §3), are the only quoting; `--`
+//! its delimiter by doubling it (`''`, `""` — grammar.md §3), and `E'...'` escape strings, where a
+//! backslash also takes the next character with it (so `\'` ends nothing), are the only quoting; `--`
 //! runs to end of line; `/* */` nests. Whitespace-/comment-only statements are skipped.
 
 /// One split statement: its SQL text (terminator stripped, outer whitespace trimmed)
@@ -27,6 +28,8 @@ enum State {
     Normal,
     /// Inside a `'…'` string literal or a `"…"` quoted identifier; the byte is the delimiter.
     Quoted(u8),
+    /// Inside an `E'…'` escape string.
+    EscapeString,
     LineComment,
     BlockComment(u32),
 }
@@ -78,6 +81,13 @@ pub fn split(input: &str) -> Result<Vec<Stmt>, SplitError> {
                     finalize(&mut buf, &mut content_line);
                     i += 1;
                 }
+                b'e' | b'E' if bytes.get(i + 1) == Some(&b'\'') && !ends_word(bytes, i) => {
+                    content_line.get_or_insert(line);
+                    opener_line = line;
+                    state = State::EscapeString;
+                    buf.extend_from_slice(&bytes[i..i + 2]);
+                    i += 2;
+                }
                 b'\'' | b'"' => {
                     content_line.get_or_insert(line);
                     opener_line = line;
@@ -116,6 +126,24 @@ pub fn split(input: &str) -> Result<Vec<Stmt>, SplitError> {
                     i += 1;
                 }
             }
+            State::EscapeString => {
+                let next = bytes.get(i + 1).copied();
+                if let Some(n) = next
+                    && (c == b'\\' || (c == b'\'' && n == b'\''))
+                {
+                    if n == b'\n' {
+                        line += 1;
+                    }
+                    buf.extend_from_slice(&[c, n]);
+                    i += 2;
+                } else {
+                    if c == b'\'' {
+                        state = State::Normal;
+                    }
+                    buf.push(c);
+                    i += 1;
+                }
+            }
             State::LineComment => {
                 if c == b'\n' || c == b'\r' {
                     state = State::Normal;
@@ -145,6 +173,12 @@ pub fn split(input: &str) -> Result<Vec<Stmt>, SplitError> {
     }
 
     match state {
+        State::EscapeString => {
+            return Err(SplitError {
+                message: "unterminated string literal".to_string(),
+                line: opener_line,
+            });
+        }
         State::Quoted(q) => {
             return Err(SplitError {
                 message: if q == b'"' {
@@ -165,6 +199,12 @@ pub fn split(input: &str) -> Result<Vec<Stmt>, SplitError> {
     }
     finalize(&mut buf, &mut content_line);
     Ok(stmts)
+}
+
+/// Whether the byte at `i` continues a word or number, so an `e` there opens no escape string
+/// (`date'…'`).
+fn ends_word(bytes: &[u8], i: usize) -> bool {
+    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
 }
 
 #[cfg(test)]
@@ -210,6 +250,15 @@ mod tests {
                 &[
                     ("INSERT INTO t VALUES ('it''s; fine')", 1),
                     ("SELECT 1 FROM t", 1),
+                ],
+            ),
+            // A backslash-quote does not end an escape string, and only there is a backslash special.
+            (
+                "SELECT E'it\\'s; \\\n', e'\\\\';\nSELECT date'a\\'; SELECT 3",
+                &[
+                    ("SELECT E'it\\'s; \\\n', e'\\\\'", 1),
+                    ("SELECT date'a\\'", 3),
+                    ("SELECT 3", 3),
                 ],
             ),
             // `;`, `'`, and `--` inside a quoted identifier are text; `""` doubling stays inside.

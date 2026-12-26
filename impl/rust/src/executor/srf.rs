@@ -78,6 +78,7 @@ impl Engine {
             sub_rels: Vec::new(),
             star: None,
             storage_collation: false,
+            view_body: false,
             subquery_derivs: Default::default(),
             bindings: None,
             host_probes: Default::default(),
@@ -518,6 +519,7 @@ impl Engine {
             sub_rels: Vec::new(),
             star: None,
             storage_collation: false,
+            view_body: false,
             subquery_derivs: Default::default(),
             bindings: None,
             host_probes: Default::default(),
@@ -803,7 +805,9 @@ impl Engine {
     }
 
     /// Resolve `generate_series(start, stop[, step])` (spec/design/functions.md §10): 2 or 3
-    /// integer or decimal args (a wrong arity/type → `42883`). The produced column is typed at the
+    /// integer or decimal args, or the timestamp forms
+    /// ([`resolve_timestamp_series`](Self::resolve_timestamp_series)); a wrong arity/type is
+    /// `42883`. The produced column is typed at the
     /// PROMOTED integer type of the args (PG), or `decimal` when any arg is a decimal (the numeric
     /// overload); a NULL-typed arg contributes no width (the call yields zero rows at exec).
     /// All-NULL defaults i64.
@@ -814,17 +818,47 @@ impl Engine {
         arg_scope: &Scope,
         ptypes: &mut ParamTypes,
     ) -> Result<(Box<Table>, Vec<RExpr>, SrfKind)> {
-        if args.len() != 2 && args.len() != 3 {
+        if !(2..=4).contains(&args.len()) {
             return Err(no_func_overload("generate_series"));
+        }
+        // With a step, a string literal or a parameter waits for the typed arguments, which select
+        // the integer or the timestamp form; a parameter an earlier occurrence typed counts as one.
+        let mut firsts: Vec<Option<(RExpr, ResolvedType)>> = Vec::with_capacity(args.len());
+        firsts.resize_with(args.len(), || None);
+        if args.len() > 2 {
+            let mut timestamps = args.len() == 4;
+            let mut tys = Vec::with_capacity(args.len());
+            for (a, first) in args.iter().zip(&mut firsts) {
+                let ty = match a {
+                    Expr::Literal(Literal::Text(_), _) => ResolvedType::Null,
+                    Expr::Param(n1, _) => match ptypes.types.get(*n1 as usize - 1) {
+                        Some(Some(ct)) => resolved_of_param_type(ct),
+                        _ => ResolvedType::Null,
+                    },
+                    _ => {
+                        let (r, t) = resolve(arg_scope, a, None, &mut AggCtx::Forbidden, ptypes)?;
+                        *first = Some((r, t.clone()));
+                        t
+                    }
+                };
+                timestamps |= ty.is_timestamp() || ty.is_timestamptz() || ty.is_interval();
+                tys.push(ty);
+            }
+            if timestamps {
+                return self.resolve_timestamp_series(args, firsts, &tys, alias, arg_scope, ptypes);
+            }
         }
         let mut rargs = Vec::with_capacity(args.len());
         let mut result: Option<ScalarType> = None;
         let mut numeric = false;
-        for a in args {
+        for (a, first) in args.iter().zip(firsts) {
             // An integer literal keeps its own type (types.md §6: generate_series(1, 3) is i32, as
             // in PostgreSQL); a parameter takes i64.
             let ctx = matches!(a, Expr::Param(..)).then_some(ScalarType::Int64);
-            let (r, t) = resolve(arg_scope, a, ctx, &mut AggCtx::Forbidden, ptypes)?;
+            let (r, t) = match first {
+                Some(r) => r,
+                None => resolve(arg_scope, a, ctx, &mut AggCtx::Forbidden, ptypes)?,
+            };
             match t {
                 ResolvedType::Int(st) => {
                     result = Some(match result {
@@ -846,6 +880,52 @@ impl Engine {
         };
         let table = self.srf_table("generate_series", alias, Type::Scalar(result));
         Ok((table, rargs, SrfKind::GenerateSeries))
+    }
+
+    /// Resolve the timestamp forms of `generate_series` (functions.md §10): start and stop of one of
+    /// timestamp / timestamptz, an interval step, and, for timestamptz only, a zone name. `firsts` and
+    /// `tys` are the arguments already resolved and their types; a string literal or parameter is left
+    /// unresolved, and is read here as its slot's type. With neither bound typed they are timestamptz,
+    /// the preferred type of PostgreSQL's date/time category. Anything else, a date bound included, is
+    /// `42883`.
+    fn resolve_timestamp_series(
+        &self,
+        args: &[Expr],
+        firsts: Vec<Option<(RExpr, ResolvedType)>>,
+        tys: &[ResolvedType],
+        alias: Option<&str>,
+        arg_scope: &Scope,
+        ptypes: &mut ParamTypes,
+    ) -> Result<(Box<Table>, Vec<RExpr>, SrfKind)> {
+        let zoneless = args.len() == 3 && tys[..2].iter().any(ResolvedType::is_timestamp);
+        let bound = if zoneless {
+            ResolvedType::timestamp()
+        } else {
+            ResolvedType::timestamptz()
+        };
+        let slots = [
+            bound.clone(),
+            bound.clone(),
+            ResolvedType::interval(),
+            ResolvedType::Text,
+        ];
+        let mut rargs = Vec::with_capacity(args.len());
+        for ((a, first), slot) in args.iter().zip(firsts).zip(&slots) {
+            let mut r = match first {
+                Some(r) => r,
+                None => resolve_arg_adopting(arg_scope, a, slot, &mut AggCtx::Forbidden, ptypes)?,
+            };
+            if *slot == ResolvedType::Text {
+                r = text_operand(r);
+            }
+            let (node, ty) = r;
+            if ty != ResolvedType::Null && ty != *slot {
+                return Err(no_func_overload("generate_series"));
+            }
+            rargs.push(node);
+        }
+        let table = self.srf_table("generate_series", alias, type_from_resolved(&bound)?);
+        Ok((table, rargs, SrfKind::GenerateTimestampSeries))
     }
 
     /// Resolve `unnest(anyarray)` (spec/design/array-functions.md §9, §13): the single argument must
@@ -1632,6 +1712,80 @@ impl Engine {
                 Some(next) => cur = next,
                 None => break,
             }
+        }
+        Ok(out)
+    }
+
+    /// Generate the rows of `generate_series` over timestamp or timestamptz (functions.md §10). A NULL
+    /// argument yields no rows. Each element after the first is the previous plus the step by the
+    /// operator `timestamp[tz] + interval` — a timestamptz on the calendar of the session zone, or of
+    /// the zone argument — so its `22008` past the type's range ends the statement, and a timestamptz
+    /// step charges the operator's `timezone` units. The step's sign, by interval comparison, is the
+    /// direction; a zero step or an unknown zone is `22023`. Each element charges one `generated_row`,
+    /// guarded, so a series that never passes `stop` (an infinite start, a step of no effect) ends at
+    /// the cost ceiling.
+    pub(crate) fn generate_timestamp_series_rows(
+        &self,
+        srf: &SrfPlan,
+        env: &EvalEnv,
+        meter: &mut Meter,
+        mask: &[bool],
+    ) -> Result<Vec<Row>> {
+        let mut vals = Vec::with_capacity(srf.args.len());
+        for e in &srf.args {
+            vals.push(e.eval(&[], env, meter)?);
+        }
+        if vals.iter().any(|v| matches!(v, Value::Null)) {
+            return Ok(Vec::new());
+        }
+        let (start, stop, step, zoned) = match (&vals[0], &vals[1], &vals[2]) {
+            (Value::Timestamp(a), Value::Timestamp(b), Value::Interval(iv)) => (*a, *b, *iv, false),
+            (Value::Timestamptz(a), Value::Timestamptz(b), Value::Interval(iv)) => {
+                (*a, *b, *iv, true)
+            }
+            _ => unreachable!("the resolver restricts a timestamp series to timestamps"),
+        };
+        let zone = match vals.get(3) {
+            None => env.exec.session.time_zone.clone(),
+            Some(Value::Text(name)) => {
+                env.exec.session.env.resolve_zone(name).ok_or_else(|| {
+                    EngineError::new(
+                        SqlState::InvalidParameterValue,
+                        format!("time zone \"{name}\" not recognized"),
+                    )
+                })?
+            }
+            Some(_) => unreachable!("the resolver requires a text zone"),
+        };
+        let span = step.span();
+        if span == 0 {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                "step size cannot equal zero",
+            ));
+        }
+        let mut out: Vec<Row> = Vec::new();
+        let mut cur = start;
+        while if span > 0 { cur <= stop } else { cur >= stop } {
+            meter.checkpoint()?;
+            meter.charge(COSTS.generated_row);
+            let row = vec![if zoned {
+                Value::Timestamptz(cur)
+            } else {
+                Value::Timestamp(cur)
+            }];
+            meter.admit_row_masked(&row, mask)?; // a materialized relation row (memory.md §5.1)
+            out.push(row);
+            cur = if zoned {
+                let n = crate::interval::ts_shift_zone_consults(cur, &step);
+                if n != 0 {
+                    meter.charge(n * COSTS.timezone);
+                    meter.guard()?;
+                }
+                crate::interval::ts_shift_zoned(cur, &step, false, &zone)?
+            } else {
+                crate::interval::ts_shift(cur, &step, false)?
+            };
         }
         Ok(out)
     }

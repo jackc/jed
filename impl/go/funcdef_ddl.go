@@ -104,9 +104,9 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 			return outcome{}, ek.notOffered("function " + d.Name)
 		}
 		if kernelComponent(cf.Kernel) == "" {
-			return outcome{}, newError(UndefinedFunction, fmt.Sprintf("there is no built-in function named %q", cf.Kernel))
+			return outcome{}, newError(UndefinedFunction, fmt.Sprintf("there is no built-in function named \"%s\"", cf.Kernel))
 		}
-		return outcome{}, newError(UndefinedFunction, fmt.Sprintf("there is no kernel named %q", cf.Kernel))
+		return outcome{}, newError(UndefinedFunction, fmt.Sprintf("there is no kernel named \"%s\"", cf.Kernel))
 	}
 	d.Kernel, d.Version = cf.Kernel, k.version()
 	if err := k.checkContract(d.Name, args, result, d.Window); err != nil {
@@ -217,7 +217,7 @@ func (db *engine) defineResult(cf *createFunction, d *funcDef) error {
 		for i, c := range cf.Columns {
 			for _, p := range cf.Columns[:i] {
 				if p.Name == c.Name {
-					return positionError(newError(InvalidFunctionDefinition, fmt.Sprintf("parameter name %q used more than once", c.Name)), c.TypePos)
+					return positionError(newError(InvalidFunctionDefinition, fmt.Sprintf("parameter name \"%s\" used more than once", c.Name)), c.TypePos)
 				}
 			}
 			t, err := snap.funcTypeSpelling(c.TypeName, c.Array)
@@ -299,7 +299,7 @@ func checkFuncParams(d *funcDef) error {
 		if p.Name != "" {
 			for _, q := range d.Params[:i] {
 				if q.Name == p.Name {
-					return invalid(fmt.Sprintf("parameter name %q used more than once", p.Name))
+					return invalid(fmt.Sprintf("parameter name \"%s\" used more than once", p.Name))
 				}
 			}
 		}
@@ -358,7 +358,7 @@ func checkReplaceable(old, d *funcDef) error {
 			detail = "is a window function."
 		}
 		return newError(WrongObjectType, "cannot change routine kind").
-			withDetail(fmt.Sprintf("%q %s", old.Name, detail))
+			withDetail(fmt.Sprintf("\"%s\" %s", old.Name, detail))
 	}
 	if old.Set != d.Set || old.returnType() != d.returnType() {
 		return newError(InvalidFunctionDefinition, "cannot change return type of existing function").
@@ -372,7 +372,7 @@ func checkReplaceable(old, d *funcDef) error {
 	}
 	for i, p := range old.Params {
 		if p.Name != "" && p.Name != d.Params[i].Name {
-			return newError(InvalidFunctionDefinition, fmt.Sprintf("cannot change name of input parameter %q", p.Name)).
+			return newError(InvalidFunctionDefinition, fmt.Sprintf("cannot change name of input parameter \"%s\"", p.Name)).
 				withHint("Use DROP FUNCTION " + old.display() + " first.")
 		}
 	}
@@ -420,17 +420,17 @@ func (db *engine) resolveFuncRef(r funcRef) (*funcDef, error) {
 		if snap.aggregateNamed(r.Name) {
 			return nil, aggregateNotFunction(r.Name)
 		}
-		return nil, newError(UndefinedFunction, fmt.Sprintf("could not find a function named %q", r.Name))
+		return nil, newError(UndefinedFunction, fmt.Sprintf("could not find a function named \"%s\"", r.Name))
 	case 1:
 		return defs[0], nil
 	}
-	return nil, newError(AmbiguousFunction, fmt.Sprintf("function name %q is not unique", r.Name)).
+	return nil, newError(AmbiguousFunction, fmt.Sprintf("function name \"%s\" is not unique", r.Name)).
 		withHint("Specify the argument list to select the function unambiguously.")
 }
 
 // aggregateNotFunction is DROP or ALTER FUNCTION naming an aggregate (PostgreSQL's 42809).
 func aggregateNotFunction(name string) error {
-	return newError(WrongObjectType, fmt.Sprintf("%q is an aggregate function", name)).
+	return newError(WrongObjectType, fmt.Sprintf("\"%s\" is an aggregate function", name)).
 		withHint("Use DROP AGGREGATE to drop aggregate functions.")
 }
 

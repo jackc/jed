@@ -15,7 +15,7 @@ value AT TIME ZONE zone
 left ^ right
 *   /   %
 +   -
-||   @>   <@   &&   ->   ->>   other_operators
+||   &   |   #   ~   <<   >>   @>   <@   &&   ->   ->>   other_operators
 =   <>   !=   <   >   <=   >=   IS   IN   BETWEEN   LIKE   ~
 NOT
 AND
@@ -26,7 +26,9 @@ OR`,
       comparison:
         'Parenthesize subexpressions when combining comparisons or mixing operators with casts. Cast a JSON extraction result as (doc ->> key)::int.',
       operators:
-        'An operator must be defined for the input types. The precedence of a symbol alone does not supply its implementation.'
+        'An operator must be defined for the input types. The precedence of a symbol alone does not supply its implementation.',
+      bitwise:
+        '&, |, #, ~, << and >> are integer AND, OR, exclusive OR, complement and shifts. A shift count wraps at the width of the left operand, so 1 << 32 is 1.'
     },
     result:
       'The expression produces one typed value per input row. Overflow raises 22003 and division by zero raises 22012.',
@@ -39,12 +41,13 @@ OR`,
   },
   predicates: {
     title: 'Comparisons and NULL',
-    aliases: ['IS NULL', 'IS DISTINCT FROM', 'IN', 'BETWEEN', 'ANY', 'SOME', 'ALL'],
+    aliases: ['IS NULL', 'IS TRUE', 'IS DISTINCT FROM', 'IN', 'BETWEEN', 'ANY', 'SOME', 'ALL'],
     group: tests,
     summary: 'Test equality, ordering, membership and missing values.',
     syntax: `value { = | <> | != | < | > | <= | >= } other
 value IS [ NOT ] NULL
 value IS [ NOT ] DISTINCT FROM other
+condition IS [ NOT ] { TRUE | FALSE | UNKNOWN }
 value [ NOT ] IN ( { expression [, ...] | query } )
 value [ NOT ] BETWEEN low AND high
 value comparison { ANY | SOME | ALL } ( { array | query } )
@@ -55,7 +58,7 @@ NOT condition | condition { AND | OR } condition`,
         'Includes both bounds. IN tests for at least one equal value. With no match, a NULL candidate can leave IN and NOT IN unknown.',
       ANY: 'SOME is a synonym. On an empty input ANY is false and ALL is true. A NULL element matters when no decisive comparison exists.',
       Boolean:
-        'FALSE AND NULL is false. TRUE OR NULL is true. NOT NULL as a logical operation yields NULL.'
+        'FALSE AND NULL is false. TRUE OR NULL is true. NOT NULL as a logical operation yields NULL. IS TRUE, IS FALSE and IS UNKNOWN test a condition and never return NULL.'
     },
     result: 'Returns TRUE, FALSE or NULL. A filter keeps only TRUE.',
     example:
@@ -211,22 +214,26 @@ LOCALTIME [ ( precision ) ] | LOCALTIMESTAMP [ ( precision ) ]`,
   },
   strings: {
     title: 'String expressions',
-    aliases: ['SUBSTRING', 'POSITION', 'OVERLAY'],
+    aliases: ['SUBSTRING', 'POSITION', 'OVERLAY', 'TRIM'],
     group: functions,
     summary: 'Find, extract and replace part of a string.',
     syntax: `SUBSTRING ( text FROM start [ FOR length ] )
 SUBSTRING ( text FOR length [ FROM start ] )
 SUBSTRING ( text SIMILAR pattern ESCAPE escape )
 POSITION ( needle IN text )
-OVERLAY ( text PLACING replacement FROM start [ FOR length ] )`,
+OVERLAY ( text PLACING replacement FROM start [ FOR length ] )
+TRIM ( [ LEADING | TRAILING | BOTH ] [ characters ] FROM text )
+TRIM ( text [, characters ] )`,
     parameters: {
       start:
         'Character positions start at one. Use FOR to specify a length. OVERLAY otherwise replaces as many characters as the replacement contains.',
       needle: 'POSITION returns the first match, or zero when absent.',
+      characters:
+        'TRIM removes any of these characters from the ends of the text, or spaces when omitted. BOTH is the default.',
       pattern: 'Use SIMILAR to extract text using a SQL regular expression.'
     },
     result:
-      'SUBSTRING and OVERLAY return text for text operands. POSITION returns a character position.',
+      'SUBSTRING, OVERLAY and TRIM return text for text operands. POSITION returns a character position.',
     example:
       "SELECT id, substring(title FROM 1 FOR 12) AS preview,\n  position('dashboard' IN title) AS hit FROM issues ORDER BY id LIMIT 5;",
     see: ['patterns', 'calls'],

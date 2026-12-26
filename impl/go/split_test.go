@@ -65,6 +65,27 @@ func TestSplitSemicolonInStringIsNotABoundary(t *testing.T) {
 	}
 }
 
+// An `E'…'` escape string (grammar.md §3) ends at the first quote that is neither doubled nor
+// backslash-escaped; a plain string's backslash is an ordinary character.
+func TestSplitEscapeStringBoundaries(t *testing.T) {
+	t.Parallel()
+	for sql, want := range map[string][]string{
+		`SELECT E'a\';b'; SELECT 1`:       {`SELECT E'a\';b'`, "SELECT 1"},
+		`SELECT e'a\''';b'; SELECT 1`:     {`SELECT e'a\''';b'`, "SELECT 1"},
+		`SELECT E'a\\'; SELECT 1`:         {`SELECT E'a\\'`, "SELECT 1"},
+		`SELECT E'a'';b'; SELECT 1`:       {`SELECT E'a'';b'`, "SELECT 1"},
+		`SELECT 'a\'; SELECT 1`:           {`SELECT 'a\'`, "SELECT 1"},
+		`SELECT date'2020-01-01\'; x`:     {`SELECT date'2020-01-01\'`, "x"},
+		`SELECT 1||E'\';'; SELECT 1`:      {`SELECT 1||E'\';'`, "SELECT 1"},
+		`SELECT E'unterminated\'; SELECT`: {`SELECT E'unterminated\'; SELECT`},
+		`SELECT E'at the end\`:            {`SELECT E'at the end\`},
+	} {
+		if got := splitTexts(sql); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %q, want %q", sql, got, want)
+		}
+	}
+}
+
 func TestSplitSemicolonInCommentIsNotABoundary(t *testing.T) {
 	t.Parallel()
 	if got := splitTexts("SELECT 1 -- a; b\n; SELECT 2"); !reflect.DeepEqual(

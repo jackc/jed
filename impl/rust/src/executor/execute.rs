@@ -1275,6 +1275,9 @@ impl Engine {
             functions.extend(through.functions);
             req.functions.extend(functions);
         }
+        if let Statement::Truncate(t) = stmt {
+            self.collect_truncate_cascade_privs(t, &mut req);
+        }
         // REINDEX INDEX reads its owning table's rows: SELECT on that table (indexes.md §10).
         if let Statement::Reindex(rx) = stmt
             && rx.kind == ReindexKind::Index
@@ -1299,38 +1302,54 @@ impl Engine {
             // schema changes. A CREATE TABLE is classified statically (`is_temp_ddl`); the remaining
             // temp-affecting DDL is classified by resolving the name — a DROP TABLE / CREATE INDEX by its
             // target table, a DROP INDEX by the index. An explicit database takes precedence.
-            let allowed = if req.is_temp_ddl
-                || matches!(stmt, Statement::DropTable(dt) if dt.names.iter().any(|n| self.is_temp_table(n)))
-                || matches!(stmt, Statement::CreateIndex(ci) if match ci.db.as_deref() {
-                    Some(q) => q == "temp",
-                    None => self.is_temp_table(&ci.table),
-                })
-                || matches!(stmt, Statement::DropIndex(di) if match di.db.as_deref() {
-                    Some(q) => q == "temp",
-                    None => self.is_temp_index(&di.name),
-                })
-                || matches!(stmt, Statement::DropSequence(ds) if ds.names.iter().any(|n| self.is_temp_sequence(n)))
-                || matches!(stmt, Statement::AlterTable(at) if match at.db.as_deref() {
-                    Some(q) => q == "temp",
-                    None => self.is_temp_table(&at.name) || self.is_temp_view(&at.name),
-                })
+            let (temp, persistent) = match stmt {
+                // A DROP list needs the gate of every object it names; a missing name counts as
+                // persistent unless it is spelled `temp.`.
+                Statement::DropTable(dt) => {
+                    drop_list_domains(dt.names.iter().map(|n| self.is_temp_table(n)))
+                }
+                Statement::DropSequence(ds) => {
+                    drop_list_domains(ds.names.iter().map(|n| self.is_temp_sequence(n)))
+                }
+                Statement::DropIndex(di) => {
+                    drop_list_domains(di.names.iter().map(|(db, n)| match db.as_deref() {
+                        Some(q) => q == "temp",
+                        None => self.is_temp_index(n),
+                    }))
+                }
                 // A temporary view's DDL is temp DDL too (views.md §10): spelled TEMP or `temp.`,
                 // or naming one of the session's temporary views.
-                || matches!(stmt, Statement::CreateView(cv) if cv.temporary || cv.db.as_deref() == Some("temp"))
-                || matches!(stmt, Statement::DropView(dv) if dv.names.iter().any(|(db, n)| match db.as_deref() {
-                    Some(q) => q == "temp",
-                    None => self.is_temp_view(n),
-                }))
-                || matches!(stmt, Statement::AlterView(av) if match av.db.as_deref() {
-                    Some(q) => q == "temp",
-                    None => self.is_temp_view(&av.name),
-                })
-                || matches!(stmt, Statement::AlterSequence(als) if self.is_temp_sequence(&als.name))
-            {
-                self.session.allow_temp_ddl
-            } else {
-                self.session.allow_ddl
+                Statement::DropView(dv) => {
+                    drop_list_domains(dv.names.iter().map(|(db, n)| match db.as_deref() {
+                        Some(q) => q == "temp",
+                        None => self.is_temp_view(n),
+                    }))
+                }
+                _ => {
+                    let temp = match stmt {
+                        Statement::CreateIndex(ci) => match ci.db.as_deref() {
+                            Some(q) => q == "temp",
+                            None => self.is_temp_table(&ci.table),
+                        },
+                        Statement::AlterTable(at) => match at.db.as_deref() {
+                            Some(q) => q == "temp",
+                            None => self.is_temp_table(&at.name) || self.is_temp_view(&at.name),
+                        },
+                        Statement::CreateView(cv) => {
+                            cv.temporary || cv.db.as_deref() == Some("temp")
+                        }
+                        Statement::AlterView(av) => match av.db.as_deref() {
+                            Some(q) => q == "temp",
+                            None => self.is_temp_view(&av.name),
+                        },
+                        Statement::AlterSequence(als) => self.is_temp_sequence(&als.name),
+                        _ => req.is_temp_ddl,
+                    };
+                    (temp, !temp)
+                }
             };
+            let allowed =
+                (!persistent || self.session.allow_ddl) && (!temp || self.session.allow_temp_ddl);
             if !allowed {
                 return Err(EngineError::new(
                     SqlState::InsufficientPrivilege,
@@ -1720,4 +1739,15 @@ fn reindex_outside_block(stmt: &Statement) -> Option<&'static str> {
         ReindexKind::System => Some("REINDEX SYSTEM"),
         _ => None,
     }
+}
+
+/// Whether a DROP list, given whether each of its names is temporary, names a temporary object and
+/// whether it names a persistent one (spec/design/temp-tables.md §5).
+fn drop_list_domains(names: impl Iterator<Item = bool>) -> (bool, bool) {
+    let (mut temp, mut persistent) = (false, false);
+    for is_temp in names {
+        temp |= is_temp;
+        persistent |= !is_temp;
+    }
+    (temp, persistent)
 }

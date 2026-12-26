@@ -49,7 +49,10 @@ fn fold_node(engine: &Engine, e: &mut RExpr) {
         let charged = prep.as_ref().is_some_and(|p| p.charged());
         if let Ok(v) = e.eval(&[], &env, &mut meter) {
             if !fold_reserved_scalar(&meter) && fold_value_in_domain(&v) && fold_size_ok(e, &v) {
-                *e = value_to_rexpr(&v);
+                *e = match value_to_rexpr(&v) {
+                    RExpr::ConstInt(n, _) => RExpr::ConstInt(n, folded_int_type(e)),
+                    constant => constant,
+                };
                 return;
             }
         }
@@ -59,6 +62,32 @@ fn fold_node(engine: &Engine, e: &mut RExpr) {
     }
     fold_connective(e);
     prune_arms(e);
+}
+
+/// The type of an integer constant `e` folds to, where the node or its operands carry it. CASE,
+/// COALESCE and GREATEST / LEAST take the widest of their operands'.
+fn folded_int_type(e: &RExpr) -> Option<ScalarType> {
+    let widest = |operands: &mut dyn Iterator<Item = &RExpr>| {
+        operands
+            .filter_map(|o| match o {
+                RExpr::ConstInt(_, ty) => *ty,
+                _ => None,
+            })
+            .max_by_key(|ty| ty.rank())
+    };
+    match e {
+        RExpr::Cast { target, .. } => Some(*target),
+        RExpr::Neg { result, .. }
+        | RExpr::Arith { result, .. }
+        | RExpr::ScalarFunc { result, .. } => Some(*result),
+        RExpr::Case { arms, els, .. } => {
+            widest(&mut arms.iter().map(|(_, r)| r).chain(std::iter::once(&**els)))
+        }
+        RExpr::Coalesce { args, .. } | RExpr::GreatestLeast { args, .. } => {
+            widest(&mut args.iter())
+        }
+        _ => None,
+    }
 }
 
 /// Fold every child of `e` (bottom-up). A subquery body is resolved — and folded — by its own
@@ -124,6 +153,7 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
         }
         RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }
+        | RExpr::IsBoolean { operand, .. }
         | RExpr::JsonCtor { operand, .. } => fold_constants(engine, operand),
         RExpr::Case { arms, els, .. } => {
             for (c, res) in arms {
@@ -209,7 +239,7 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
         RExpr::Column(_)
         | RExpr::OuterColumn { .. }
         | RExpr::Param(_)
-        | RExpr::ConstInt(_)
+        | RExpr::ConstInt(..)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
         | RExpr::ConstBpchar(_)
@@ -520,7 +550,7 @@ fn fold_operands_constant(e: &RExpr) -> bool {
 fn fold_constant(e: &RExpr) -> bool {
     match e {
         RExpr::ConstNull
-        | RExpr::ConstInt(_)
+        | RExpr::ConstInt(..)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
         | RExpr::ConstBpchar(_)

@@ -1,0 +1,102 @@
+# FETCH FIRST … ONLY, OFFSET … ROWS, LIMIT ALL and NULL counts (spec/design/grammar.md §9).
+# Oracle-checked against PostgreSQL 18 except WITH TIES. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, types.i32, types.text, query.limit, query.offset, query.fetch_first, query.union, query.derived_table
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY)
+
+statement ok
+INSERT INTO t VALUES (1), (2), (3), (4), (5)
+
+query I nosort
+SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY
+----
+1
+2
+
+query I nosort
+SELECT id FROM t ORDER BY id FETCH NEXT ROW ONLY
+----
+1
+
+query I nosort
+SELECT id FROM t ORDER BY id FETCH FIRST ROWS ONLY
+----
+1
+
+query I nosort
+SELECT id FROM t ORDER BY id OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY
+----
+2
+3
+
+query I nosort
+SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY OFFSET 3 ROWS
+----
+4
+5
+
+query I nosort
+SELECT id FROM t ORDER BY id OFFSET 3 ROWS
+----
+4
+5
+
+query I nosort
+SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1 ROWS
+----
+2
+3
+
+query I nosort
+SELECT id FROM t ORDER BY id FETCH FIRST 0 ROWS ONLY
+----
+
+query I nosort
+SELECT id FROM t ORDER BY id LIMIT ALL OFFSET 3
+----
+4
+5
+
+query I nosort
+SELECT id FROM t ORDER BY id LIMIT NULL OFFSET 4
+----
+5
+
+query I nosort
+SELECT id FROM t ORDER BY id LIMIT 1 OFFSET NULL
+----
+1
+
+query I nosort
+SELECT id FROM t UNION SELECT 9 ORDER BY 1 DESC FETCH FIRST 1 ROW ONLY
+----
+9
+
+query I nosort
+SELECT id FROM (SELECT id FROM t ORDER BY id DESC FETCH FIRST 2 ROWS ONLY) d ORDER BY id
+----
+4
+5
+
+statement error 2201W
+SELECT id FROM t FETCH FIRST -1 ROWS ONLY
+
+statement error 2201X
+SELECT id FROM t OFFSET -1 ROWS
+
+statement error 42601
+SELECT id FROM t FETCH FIRST 1 ROWS
+
+statement error 42601
+SELECT id FROM t FETCH 1 ROWS ONLY
+
+statement error 42601
+SELECT id FROM t LIMIT 1 FETCH FIRST 1 ROWS ONLY
+
+statement error 42601
+SELECT id FROM t FETCH FIRST 1 ROWS ONLY FETCH FIRST 1 ROWS ONLY
+
+# jed defers WITH TIES (ledgered).
+statement error 0A000
+SELECT id FROM t ORDER BY id FETCH FIRST 1 ROW WITH TIES

@@ -125,7 +125,7 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 			// PostgreSQL treats it as an illegal recursive reference, not an inherited one.
 			if hasCteBinding(inherited, lname) && countSelfRefsQuery(so.Lhs, lname) > 0 {
 				return nil, newError(InvalidRecursion, fmt.Sprintf(
-					"recursive reference to query %q must not appear within its non-recursive term", lname,
+					"recursive reference to query \"%s\" must not appear within its non-recursive term", lname,
 				))
 			}
 			// A SEARCH / CYCLE clause types its cycle mark before the body is planned (PostgreSQL's
@@ -312,7 +312,7 @@ func hasCteBinding(bindings []*cteBinding, name string) bool {
 // a zero-column relation flagged noReturning (a FROM reference to it is 0A000, §5). The target must
 // be a base table — a CTE name / missing table is 42P01 (§1).
 func (db *engine) planDmCte(lname string, body *cteBody, bindings []*cteBinding, rename []string, ptypes *paramTypes) (*catTable, *dmCte, error) {
-	// A MERGE body (spec/design/merge.md §1): its relation is its RETURNING schema. It is planned here
+	// A MERGE body or a joined write (spec/design/merge.md §1, grammar.md §64): its relation is its RETURNING schema. It is planned here
 	// only for that schema, so the CTE references the planning counts are restored — the orchestrator
 	// static-counts a data-modifying part's references (§3).
 	if written := body.Merge; written != nil {
@@ -344,22 +344,24 @@ func (db *engine) planDmCte(lname string, body *cteBody, bindings []*cteBinding,
 	var tableName string
 	var tablePos srcPos
 	var returning *returningClause
-	var baseIsOld bool
+	var versions rowVersions
 	var alias *string
 	dm := &dmCte{}
 	switch {
 	case body.Insert != nil:
-		tableName, returning, baseIsOld = body.Insert.Table, body.Insert.Returning, false
+		tableName, returning, versions = body.Insert.Table, body.Insert.Returning, insertVersions(body.Insert)
 		tablePos = body.Insert.TablePos
 		alias = body.Insert.Alias
 		dm.insert = body.Insert
 	case body.Update != nil:
-		tableName, returning, baseIsOld = body.Update.Table, body.Update.Returning, false
+		tableName, returning, versions = body.Update.Table, body.Update.Returning, updateVersions
 		tablePos = body.Update.TablePos
+		alias = body.Update.Alias
 		dm.update = body.Update
 	default:
-		tableName, returning, baseIsOld = body.Delete.Table, body.Delete.Returning, true
+		tableName, returning, versions = body.Delete.Table, body.Delete.Returning, deleteVersions
 		tablePos = body.Delete.TablePos
+		alias = body.Delete.Alias
 		dm.delete = body.Delete
 	}
 	// A write through an updatable view targets its base table, and its RETURNING projects the
@@ -412,7 +414,7 @@ func (db *engine) planDmCte(lname string, body *cteBody, bindings []*cteBinding,
 		}
 		return table, dm, nil
 	}
-	s, err := returningScope(db, tdef, baseIsOld, returning, vw, alias)
+	s, err := returningScope(db, tdef, versions, returning, vw, alias)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1124,7 +1126,7 @@ func analyzeRecursiveCte(name string, body queryExpr, searchCycle bool, hosts *h
 	so := body.SetOp
 	if so == nil || so.Op != setOpUnion {
 		return false, false, newError(InvalidRecursion, fmt.Sprintf(
-			"recursive query %q does not have the form non-recursive-term UNION [ALL] recursive-term", name,
+			"recursive query \"%s\" does not have the form non-recursive-term UNION [ALL] recursive-term", name,
 		))
 	}
 	if len(so.OrderBy) > 0 {
@@ -1225,17 +1227,17 @@ func (w *recursionWalk) referenceError(ctx recursionContext) error {
 	var msg string
 	switch ctx {
 	case recursionNonRecursiveTerm:
-		msg = fmt.Sprintf("recursive reference to query %q must not appear within its non-recursive term", name)
+		msg = fmt.Sprintf("recursive reference to query \"%s\" must not appear within its non-recursive term", name)
 	case recursionSublink:
-		msg = fmt.Sprintf("recursive reference to query %q must not appear within a subquery", name)
+		msg = fmt.Sprintf("recursive reference to query \"%s\" must not appear within a subquery", name)
 	case recursionOuterJoin:
-		msg = fmt.Sprintf("recursive reference to query %q must not appear within an outer join", name)
+		msg = fmt.Sprintf("recursive reference to query \"%s\" must not appear within an outer join", name)
 	case recursionIntersect:
-		msg = fmt.Sprintf("recursive reference to query %q must not appear within INTERSECT", name)
+		msg = fmt.Sprintf("recursive reference to query \"%s\" must not appear within INTERSECT", name)
 	case recursionExcept:
-		msg = fmt.Sprintf("recursive reference to query %q must not appear within EXCEPT", name)
+		msg = fmt.Sprintf("recursive reference to query \"%s\" must not appear within EXCEPT", name)
 	default:
-		msg = fmt.Sprintf("recursive reference to query %q must not appear more than once", name)
+		msg = fmt.Sprintf("recursive reference to query \"%s\" must not appear more than once", name)
 	}
 	return newError(InvalidRecursion, msg)
 }
@@ -1692,6 +1694,8 @@ func cteRefsExpr(e exprNode, visit cteRefVisitor) int {
 		return cteRefsExpr(e.IsNullOf.Operand, visit)
 	case exprIsJson:
 		return cteRefsExpr(e.IsJsonOf.Operand, visit)
+	case exprIsBool:
+		return cteRefsExpr(e.IsBoolOf.Operand, visit)
 	case exprJsonCtor:
 		return cteRefsExpr(e.JsonCtorOf.Operand, visit)
 	case exprJsonExists:
@@ -1773,7 +1777,7 @@ func cteRefsExpr(e exprNode, visit cteRefVisitor) int {
 		return n
 	case exprFieldAccess, exprFieldStar:
 		return cteRefsExpr(*e.Base, visit)
-	case exprQualifiedStar:
+	case exprQualifiedStar, exprStar:
 		return 0 // a leaf relation reference — no sublink to recurse into
 
 	case exprSubscript:
@@ -1994,6 +1998,7 @@ func (db *engine) checkRecursiveColumnTypes(anchorAST, recursiveAST queryExpr, a
 	if len(a) != len(r) {
 		return nil, newError(SyntaxError, "each UNION query must have the same number of columns")
 	}
+	anchorAST, recursiveAST = withOutputItems(anchorAST, anchor), withOutputItems(recursiveAST, recursive)
 	var convert []setopConvert
 	for i := range a {
 		// PostgreSQL reports a column the recursive term changes at the non-recursive term's column.
@@ -2006,7 +2011,7 @@ func (db *engine) checkRecursiveColumnTypes(anchorAST, recursiveAST queryExpr, a
 		// column) changed its type, so it is the error below.
 		if rtName(unified) != rtName(a[i]) {
 			return nil, newError(DatatypeMismatch, fmt.Sprintf(
-				"recursive query %q column %d has type %s in non-recursive term but type %s overall",
+				"recursive query \"%s\" column %d has type %s in non-recursive term but type %s overall",
 				name, i+1, rtName(a[i]), rtName(unified),
 			)).hinted(hintRecursiveTermType).withPosition(atCol)
 		}
@@ -2022,7 +2027,7 @@ func (db *engine) checkRecursiveColumnTypes(anchorAST, recursiveAST queryExpr, a
 		overallMod := commonTypmod([]typmod{atMod, recursive.columnDecls()[i].typmod})
 		if !overallMod.equal(atMod) {
 			return nil, newError(DatatypeMismatch, fmt.Sprintf(
-				"recursive query %q column %d has type %s in non-recursive term but type %s overall",
+				"recursive query \"%s\" column %d has type %s in non-recursive term but type %s overall",
 				name, i+1, typmodTypeName(a[i], atMod), typmodTypeName(a[i], overallMod),
 			)).hinted(hintRecursiveTermType).withPosition(atCol)
 		}
@@ -2405,8 +2410,9 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 	}
 	columnTypes := make([]resolvedType, len(lhs.columnTypes()))
 	var lhsConvert, rhsConvert []setopConvert
+	lhsAST, rhsAST := withOutputItems(so.Lhs, &lhs), withOutputItems(so.Rhs, &rhs)
 	for i := range columnTypes {
-		t, lc, rc, err := db.unifySetopArms(so.Op, so.Lhs, so.Rhs, i, lhs.columnTypes()[i], rhs.columnTypes()[i], parent, ptypes)
+		t, lc, rc, err := db.unifySetopArms(so.Op, lhsAST, rhsAST, i, lhs.columnTypes()[i], rhs.columnTypes()[i], parent, ptypes)
 		if err != nil {
 			return nil, err
 		}
@@ -2424,7 +2430,7 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 		// PostgreSQL reports a missing equality operator at the left operand's column.
 		for i, t := range columnTypes {
 			if err := requireSetopEquality(t); err != nil {
-				return nil, positionError(err, outputColumnLocation(so.Lhs, i))
+				return nil, positionError(err, outputColumnLocation(lhsAST, i))
 			}
 		}
 	}

@@ -204,7 +204,7 @@ export class TypeDirWriter {
       // adds a use of a registered type while the file holds an unavailable one of that name fails.
       this.err = engineError(
         "collation_version_mismatch",
-        `type ${JSON.stringify(id.name)} is not available: the database records another component, version or layout for it`,
+        `type "${id.name}" is not available: the database records another component, version or layout for it`,
       );
     }
     const uw = dirWidth(useCode, useWidth);
@@ -218,7 +218,7 @@ export class TypeDirWriter {
       ) {
         this.err = engineError(
           "collation_version_mismatch",
-          `type ${JSON.stringify(id.name)} is not available: the database records two classes for one type modifier`,
+          `type "${id.name}" is not available: the database records two classes for one type modifier`,
         );
       }
       u.pairs.set(tm, p);
@@ -563,7 +563,7 @@ export class TypeDirLoad {
         // host may claim every class, so no entry reaches here.
         throw engineError(
           "collation_version_mismatch",
-          `type ${JSON.stringify(s.name)} is not available: ${reason}`,
+          `type "${s.name}" is not available: ${reason}`,
         );
       }
       s.entry = this.placeholder(s, reason);
@@ -575,7 +575,7 @@ export class TypeDirLoad {
     } else if (e.componentId !== s.componentId || e.version !== s.version) {
       s.entry = this.placeholder(
         s,
-        `the database was written with component ${JSON.stringify(s.componentId)} version ${s.version}, but component ${JSON.stringify(e.componentId)} version ${e.version} is registered`,
+        `the database was written with component "${s.componentId}" version ${s.version}, but component "${e.componentId}" version ${e.version} is registered`,
       );
     } else if (!sameIdent(entryDirIdent(e), s)) {
       s.entry = this.placeholder(

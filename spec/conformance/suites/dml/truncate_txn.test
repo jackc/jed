@@ -1,0 +1,164 @@
+# TRUNCATE, UPDATE … FROM and DELETE … USING in a transaction, and TRUNCATE of a temporary table
+# (spec/design/grammar.md §64, §65). Oracle-checked against PostgreSQL 18.
+# Format: ../../../design/conformance.md.
+# skip: disk — transactions and a temporary table span records
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, types.i32, dml.update, dml.delete, dml.truncate, dml.update_from, dml.delete_using, ddl.identity, ddl.secondary_index, ddl.foreign_key, ddl.temp_table, txn.explicit, txn.read_only, txn.savepoint, query.aggregates, query.where_eq, query.qualified_column, query.cross_join
+
+statement ok
+CREATE TABLE p (id i32 PRIMARY KEY, v i32)
+
+statement ok
+CREATE INDEX p_v ON p (v)
+
+statement ok
+CREATE TABLE c (id i32 GENERATED ALWAYS AS IDENTITY, p i32 REFERENCES p)
+
+statement ok
+INSERT INTO p VALUES (1, 10), (2, 20)
+
+statement ok
+INSERT INTO c (p) VALUES (1), (2), (2)
+
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE p, c RESTART IDENTITY
+
+query II nosort
+SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c)
+----
+0
+0
+
+statement ok
+INSERT INTO p VALUES (7, 70)
+
+query II nosort
+INSERT INTO c (p) VALUES (7) RETURNING id, p
+----
+1
+7
+
+query I nosort
+SELECT id FROM p WHERE v = 70
+----
+7
+
+statement ok
+ROLLBACK
+
+query II nosort
+SELECT * FROM c ORDER BY id
+----
+1
+1
+2
+2
+3
+2
+
+query I nosort
+SELECT id FROM p WHERE v = 20
+----
+2
+
+query II nosort
+INSERT INTO c (p) VALUES (1) RETURNING id, p
+----
+4
+1
+
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE c
+
+statement ok
+SAVEPOINT s
+
+statement ok
+INSERT INTO c (p) VALUES (2)
+
+statement ok
+TRUNCATE c
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+query I nosort
+SELECT count(*) FROM c
+----
+0
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT count(*) FROM c
+----
+4
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE p SET v = c.id FROM c WHERE c.p = p.id AND c.id < 3
+
+query II nosort
+SELECT * FROM p ORDER BY id
+----
+1
+1
+2
+2
+
+statement ok
+DELETE FROM c USING p WHERE p.id = c.p AND p.v = 2
+
+query II nosort
+SELECT * FROM c ORDER BY id
+----
+1
+1
+4
+1
+
+statement ok
+ROLLBACK
+
+query II nosort
+SELECT p.v, c.id FROM p, c WHERE c.p = p.id ORDER BY c.id
+----
+10
+1
+20
+2
+20
+3
+10
+4
+
+statement ok
+BEGIN READ ONLY
+
+statement error 25006
+TRUNCATE c
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TEMP TABLE tt (id i32)
+
+statement ok
+INSERT INTO tt VALUES (1)
+
+statement ok
+TRUNCATE tt
+
+query I nosort
+SELECT count(*) FROM tt
+----
+0

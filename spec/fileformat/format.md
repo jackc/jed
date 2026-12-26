@@ -17,12 +17,22 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 91)
+## Version scope (`format_version` 92)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **92** — **array and range column defaults**
+([../design/constraints.md §2](../design/constraints.md), [../design/ranges.md §8](../design/ranges.md)). An
+array or range column entry's `flags` byte may set bit3 `default_is_expr` without bit7: the
+expression default's text (`u16` length + UTF-8, the rendering a scalar expression default uses)
+then follows the element descriptor, in the slot a generation expression's text takes and before an
+array's collation name. An array of a domain takes the same form. Bit2 `has_default` stays `XX001`
+on both, since their default is always an expression default. The `container_default_table` golden
+pins all three shapes. A file with no such default changes only in the version and meta checksum.
+Readers accept only the current format.
 
 `format_version` **91** — **persisted function and operator bindings**
 ([extensibility.md §8.0](../design/extensibility.md)). The dependency lists for expression and
@@ -1740,12 +1750,14 @@ nominal), so an array column is self-describing. The entry's `flags` byte is a s
 collation, whose name (`u16` length + UTF-8) then follows the element descriptor; the bit on a
 non-`text` element is `XX001`. **New in v55**, bit7 `is_generated` with bit3 marks a stored generated
 column: its generation expression's text (`u16` length + UTF-8) follows the element descriptor,
-then (**v84**) its `generated_flags` byte and optional dependency list, before any collation name. Bit3 without bit7, bit7 without bit3, or bit2, bit4 or bit5 is `XX001`.
+then (**v84**) its `generated_flags` byte and optional dependency list, before any collation name.
+**New in v92**, bit3 without bit7 marks an expression default, whose text takes the same slot with no
+`generated_flags` after it. Bit7 without bit3, or bit2, bit4 or bit5, is `XX001`.
 **New in v62**, bit0 `generated_virtual` with bit7 marks a virtual generated column; bit0 without
 bit7 is `XX001`. A **range column** (`type_code == 17`) appends its element's type reference (**v74**
 — `26 ‖ u16 type_index ‖ i32 typmod`, the typmod `−1`, the type one of `i32`, `i64`, `decimal`,
 `timestamp`, `timestamptz` or `date`; [../design/ranges.md §3](../design/ranges.md)) and takes the
-same v55, v62 and v84 rules, the text (and `generated_flags`) following the element reference; bit6 on a range column is
+same v55, v62, v84 and v92 rules, the text (and `generated_flags`) following the element reference; bit6 on a range column is
 `XX001`. An array column is **not** a key this slice — an
 array `PRIMARY KEY` / index / `UNIQUE` is rejected `0A000` at DDL ([../design/array.md §8](../design/array.md)).
 

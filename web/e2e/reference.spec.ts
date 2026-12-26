@@ -34,7 +34,7 @@ test('SQL keyword contexts separate executable forms from other parser terms', a
   for (const name of ['JOIN', 'MERGE', 'ALTER TABLE', 'CREATE INDEX', 'CYCLE']) {
     await expect(page.locator('#using').getByRole('link', { name, exact: true })).toBeVisible();
   }
-  await filter.fill('FETCH');
+  await filter.fill('NOTNULL');
   await expect(page.getByText('No supported context found.', { exact: false })).toBeVisible();
   await expect(page.locator('dt')).toHaveCount(0);
   await page.getByRole('button', { name: 'Clear filter' }).click();

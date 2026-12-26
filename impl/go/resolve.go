@@ -67,10 +67,16 @@ type scopeRel struct {
 	// base column or a read-only select item. table stays the base table, so flat indices keep the
 	// base row's layout. Nil for every other relation.
 	layer *writeLayer
+	// viewBody marks the FROM item of a view body a write through the view resolves (layerBodyScope):
+	// its layer is what the item exposes, not the statement's target.
+	viewBody bool
 	// nullable is whether an outer join of this relation's FROM may NULL-extend it
 	// (spec/design/grammar.md §15 "Whole-row references"). A whole-row reference to a NULL-extendable
 	// relation is NULL on a NULL-extended row, read off one of its NOT NULL columns.
 	nullable bool
+	// absent marks a RETURNING version the statement never has (rowVersions): every virtual generated
+	// column and computed view column of it reads NULL (generated-columns.md §5.3).
+	absent bool
 	// rowNames retains a view's whole-row field names under a column alias list.
 	rowNames []string
 	// aliasedJoin marks an aliased parenthesized join (`(t JOIN u ON …) j`), a join the hint walk
@@ -286,30 +292,27 @@ func emptyScope(catalog *engine) *scope {
 // returningScope is the scope a RETURNING list resolves against (grammar.md §32): the target
 // table at offset 0 (bare and table-qualified references read the BASE row), plus the old/new
 // row-version pseudo-relations as QUALIFIER-ONLY rels over the concatenated projection row
-// [base | other]. baseIsOld says which version the base row is: false for INSERT/UPDATE
+// [base | other]. versions.baseIsOld says which version the base row is: false for INSERT/UPDATE
 // (base = the new row, `old` reads the other half), true for DELETE (base = the old row,
 // `new` reads the other half) — the absent version is the all-NULL row the caller appends.
 // Explicit WITH (OLD AS o, NEW AS n) aliases are installed first and hide that version's standard
 // name; an unaliased default is suppressed when its label is already occupied (including by the
-// target table). Explicit aliases may not collide with the target or each other (42712). An
-// INSERT's AS alias (upsert.md §5) replaces the target's label, so the table (or view) name is no
+// target table). Explicit aliases may not collide with the target or each other (42712). A target
+// alias (upsert.md §5, grammar.md §64) replaces the target's label, so the table (or view) name is no
 // longer a visible qualifier — referencing it is 42P01 with the table-alias hint (error-fields.md
 // §11.2).
-func returningScope(catalog *engine, t *catTable, baseIsOld bool, returning *returningClause, vw *viewWrite, alias *string) (*scope, error) {
+func returningScope(catalog *engine, t *catTable, versions rowVersions, returning *returningClause, vw *viewWrite, alias *string) (*scope, error) {
 	n := len(t.Columns)
-	var layer *writeLayer
-	if vw != nil {
-		layer = vw.top
-	}
 	oldOffset, newOffset := n, 0
-	if baseIsOld {
+	if versions.baseIsOld {
 		oldOffset, newOffset = 0, n
 	}
 	rels := []scopeRel{targetRel(t, vw, alias)}
 	for _, explicit := range []struct {
-		alias  *string
-		offset int
-	}{{returning.OldAlias, oldOffset}, {returning.NewAlias, newOffset}} {
+		alias    *string
+		offset   int
+		presence versionPresence
+	}{{returning.OldAlias, oldOffset, versions.old}, {returning.NewAlias, newOffset, versions.new}} {
 		if explicit.alias != nil {
 			alias := *explicit.alias
 			for _, rel := range rels {
@@ -317,29 +320,72 @@ func returningScope(catalog *engine, t *catTable, baseIsOld bool, returning *ret
 					return nil, newError(DuplicateAlias, "table name "+alias+" specified more than once")
 				}
 			}
-			// `old` of an INSERT / `new` of a DELETE is all NULL (generated-columns.md §5.3).
-			rels = append(rels, scopeRel{label: alias, table: t, offset: explicit.offset, qualifierOnly: true, layer: layer, nullable: true})
+			rels = append(rels, versionRel(t, vw, alias, explicit.offset, explicit.presence))
 		}
 	}
 	for _, pseudo := range []struct {
-		label   string
-		offset  int
-		aliased bool
-	}{{"old", oldOffset, returning.OldAlias != nil}, {"new", newOffset, returning.NewAlias != nil}} {
+		label    string
+		offset   int
+		aliased  bool
+		presence versionPresence
+	}{{"old", oldOffset, returning.OldAlias != nil, versions.old}, {"new", newOffset, returning.NewAlias != nil, versions.new}} {
 		occupied := false
 		for _, rel := range rels {
 			occupied = occupied || rel.label == pseudo.label
 		}
 		if !pseudo.aliased && !occupied {
-			rels = append(rels, scopeRel{label: pseudo.label, table: t, offset: pseudo.offset, qualifierOnly: true, layer: layer, nullable: true})
+			rels = append(rels, versionRel(t, vw, pseudo.label, pseudo.offset, pseudo.presence))
 		}
 	}
 	return &scope{rels: rels, catalog: catalog, allowSubquery: true}, nil
 }
 
-// targetRel is the target relation of an INSERT's RETURNING / DO UPDATE scope (or an
-// UPDATE/DELETE's RETURNING) at offset 0: labeled by the INSERT's AS alias when given (upsert.md
-// §5), else by the view's name for a write through a view (views.md §15.2), else by the table's
+// versionPresence says which returned rows of a statement have a row version (`old` or `new`).
+type versionPresence int
+
+const (
+	versionAlways versionPresence = iota
+	versionSometimes
+	versionNever
+)
+
+// rowVersions is a statement's RETURNING row versions (generated-columns.md §5.3).
+type rowVersions struct {
+	// baseIsOld is whether the target's own row is the old version (DELETE) rather than the new one.
+	baseIsOld bool
+	old, new  versionPresence
+}
+
+// updateVersions and deleteVersions are the versions of an UPDATE and a DELETE.
+var (
+	updateVersions = rowVersions{}
+	deleteVersions = rowVersions{baseIsOld: true, new: versionNever}
+)
+
+// insertVersions is the versions of an INSERT: only ON CONFLICT DO UPDATE returns a row that had one
+// before.
+func insertVersions(ins *insert) rowVersions {
+	if ins.OnConflict != nil && ins.OnConflict.DoUpdate {
+		return rowVersions{old: versionSometimes}
+	}
+	return rowVersions{old: versionNever}
+}
+
+// versionRel is a qualifier-only row-version relation (old / new) at flat offset over the target's
+// columns — a view's columns for a write through a view.
+func versionRel(t *catTable, vw *viewWrite, label string, offset int, presence versionPresence) scopeRel {
+	rel := scopeRel{
+		label: label, table: t, offset: offset, qualifierOnly: true,
+		nullable: presence == versionSometimes, absent: presence == versionNever,
+	}
+	if vw != nil {
+		rel.layer = vw.top
+	}
+	return rel
+}
+
+// targetRel is the target relation of a write's scopes at offset 0: labeled by the statement's target
+// alias when given (upsert.md §5, grammar.md §64), else by the view's name for a write through a view (views.md §15.2), else by the table's
 // name. The catalog name is recorded (base / view) so a reference by the hidden table or view name
 // gets the table-alias hint (error-fields.md §11.2).
 func targetRel(t *catTable, vw *viewWrite, alias *string) scopeRel {
@@ -520,7 +566,7 @@ func (s *scope) isRecordWholeRow(name string) bool {
 		return false
 	}
 	w, ok, werr := s.resolveWholeRow(name)
-	return werr == nil && ok && !w.scalar
+	return werr == nil && ok && !w.scalar && !w.fieldsOnly && w.unreadable == nil
 }
 
 // wholeRow is a whole-row reference resolved against the scope chain (resolveWholeRow). A scalar one
@@ -533,9 +579,16 @@ type wholeRow struct {
 	col      resolved
 	fields   []wholeRowField
 	presence *resolved
+	// unreadable is the 0A000 of the record of a relation that may be NULL-extended and has no NOT NULL
+	// column to tell a NULL-extended row by. Its fields are readable.
+	unreadable error
+	// fieldsOnly marks the FROM item of a view body during a write through the view: its fields are
+	// columns, but it has no whole-row value.
+	fieldsOnly bool
 }
 
-// wholeRowField is one field of a record whole-row reference: its name and its column.
+// wholeRowField is one field of a record whole-row reference: its name in the record (a base table's
+// catalog column name) and its column. The name the relation EXPOSES is the column's (columnOf).
 type wholeRowField struct {
 	name string
 	col  resolved
@@ -550,7 +603,7 @@ func (w wholeRow) outer() wholeRow {
 	for i, f := range w.fields {
 		fields[i] = wholeRowField{name: f.name, col: outerOf(f.col)}
 	}
-	out := wholeRow{fields: fields}
+	out := wholeRow{fields: fields, unreadable: w.unreadable, fieldsOnly: w.fieldsOnly}
 	if w.presence != nil {
 		p := outerOf(*w.presence)
 		out.presence = &p
@@ -563,19 +616,27 @@ func (w wholeRow) outer() wholeRow {
 // function's row is its one column; any other relation's is a record of the columns `rel.*` would
 // expand to, using catalog names for base tables and views. Searched THIS scope, then outward
 // (nearest wins). A relation an outer join may NULL-extend reads its NULL-extended rows off a NOT
-// NULL column; one with no such column is 0A000. A RETURNING pseudo-relation and a
-// write-through-view target have no whole-row value here. ok is false when no relation has the label.
+// NULL column; with no such column the record is unreadable. A RETURNING pseudo-relation and a
+// write-through-view target have no whole-row value here, and the FROM item of the view's body only
+// fields. ok is false when no relation has the label.
 func (s *scope) resolveWholeRow(name string) (wholeRow, bool, error) {
 	if name == "" {
 		return wholeRow{}, false, nil
 	}
 	for i := range s.rels {
 		r := &s.rels[i]
-		if r.qualifierOnly || r.layer != nil || r.label != name {
+		if r.qualifierOnly || (r.layer != nil && !r.viewBody) || r.label != name {
 			continue
 		}
 		if err := s.hit(name); err != nil {
 			return wholeRow{}, true, err
+		}
+		if r.layer != nil {
+			fields := make([]wholeRowField, len(r.layer.columns))
+			for c := range fields {
+				fields[c] = wholeRowField{name: r.layer.columns[c].Name, col: resolved{layered: true, rel: i, col: c}}
+			}
+			return wholeRow{fields: fields, fieldsOnly: true}, true, nil
 		}
 		if r.table.ScalarFunc {
 			return wholeRow{scalar: true, col: resolved{level: 0, index: r.offset}}, true, nil
@@ -591,8 +652,7 @@ func (s *scope) resolveWholeRow(name string) (wholeRow, bool, error) {
 		for c := range shown {
 			slots[c] = r.offset + c
 		}
-		w, err := wholeRowRecord(name, r.catalogTable(), slots, r.rowNames, r.nullable)
-		return w, true, err
+		return wholeRowRecord(name, r.catalogTable(), slots, r.rowNames, r.nullable), true, nil
 	}
 	// An unaliased parenthesized join keeps its inner relations' labels visible. Whether an inner
 	// relation was NULL-extended inside the join is not recorded, so it is presumed so.
@@ -606,8 +666,7 @@ func (s *scope) resolveWholeRow(name string) (wholeRow, bool, error) {
 		if sr.table.ScalarFunc {
 			return wholeRow{scalar: true, col: resolved{level: 0, index: sr.slots[0]}}, true, nil
 		}
-		w, err := wholeRowRecord(name, sr.table, sr.slots, nil, true)
-		return w, true, err
+		return wholeRowRecord(name, sr.table, sr.slots, nil, true), true, nil
 	}
 	if s.parent != nil {
 		w, ok, err := s.parent.resolveWholeRow(name)
@@ -620,7 +679,7 @@ func (s *scope) resolveWholeRow(name string) (wholeRow, bool, error) {
 }
 
 // wholeRowRecord is the record whole-row reference to table, whose columns sit at the flat slots.
-func wholeRowRecord(label string, table *catTable, slots []int, names []string, nullable bool) (wholeRow, error) {
+func wholeRowRecord(label string, table *catTable, slots []int, names []string, nullable bool) wholeRow {
 	fields := make([]wholeRowField, len(slots))
 	for j, slot := range slots {
 		name := table.Columns[j].Name
@@ -631,21 +690,74 @@ func wholeRowRecord(label string, table *catTable, slots []int, names []string, 
 	}
 	w := wholeRow{fields: fields}
 	if nullable {
-		found := false
-		for j := range slots {
-			if table.Columns[j].NotNull && !isVirtual(&table.Columns[j]) {
-				p := resolved{level: 0, index: slots[j]}
-				w.presence = &p
-				found = true
-				break
-			}
+		if j := presenceColumn(table); j >= 0 && j < len(slots) {
+			p := resolved{level: 0, index: slots[j]}
+			w.presence = &p
+			return w
 		}
-		if !found {
-			return wholeRow{}, newError(FeatureNotSupported,
-				"a whole-row reference to "+label+", which an outer join may NULL-extend, needs a NOT NULL column of "+label)
-		}
+		w.unreadable = newError(FeatureNotSupported,
+			"a whole-row reference to "+label+", which an outer join may NULL-extend, needs a NOT NULL column of "+label)
 	}
-	return w, nil
+	return w
+}
+
+// fieldRow is the whole-row reference a field is selected from when base, the operand of a `(base).f`
+// or `(base).*`, is one: a name that is no column at any level but labels a FROM relation. ok is false
+// for any other base, a scalar function's one column included: its fields are its value's.
+func (s *scope) fieldRow(base *exprNode) (wholeRow, bool, error) {
+	if base.Kind != exprColumn {
+		return wholeRow{}, false, nil
+	}
+	_, err := s.resolveBareColumn(base.Column)
+	if e, isEngine := err.(*EngineError); !isEngine || e.State != UndefinedColumn {
+		return wholeRow{}, false, nil
+	}
+	w, ok, err := s.resolveWholeRow(base.Column)
+	if err != nil {
+		return wholeRow{}, true, err
+	}
+	return w, ok && !w.scalar, nil
+}
+
+// columnRef is the column e names: a bare or qualified column reference, or a field selected directly
+// from a whole-row reference, which IS the relation's column (spec/design/grammar.md §15 "Whole-row
+// references"). ok is false when e is any other expression.
+func (s *scope) columnRef(e *exprNode) (r resolved, ok bool, err error) {
+	switch e.Kind {
+	case exprColumn:
+		r, err = s.resolveBare(e.Column)
+		return r, true, err
+	case exprQualifiedColumn:
+		r, err = s.resolveQualified(e.Qualifier, e.Column)
+		return r, true, err
+	}
+	return s.fieldColumn(e)
+}
+
+// fieldColumn is columnRef for a field access alone: ok is false for a bare or qualified column too.
+// `(t).name` is the column `t.name` names.
+func (s *scope) fieldColumn(e *exprNode) (r resolved, ok bool, err error) {
+	if e.Kind != exprFieldAccess {
+		return resolved{}, false, nil
+	}
+	if _, isRow, err := s.fieldRow(e.Base); err != nil || !isRow {
+		return resolved{}, isRow, err
+	}
+	r, err = s.resolveQualified(e.Base.Column, e.Field)
+	return r, true, err
+}
+
+// columnRefAt is columnRef with a bare or qualified reference's error located (error_hint.go).
+func (s *scope) columnRefAt(e *exprNode) (r resolved, ok bool, err error) {
+	switch e.Kind {
+	case exprColumn:
+		r, err = s.resolveBareAt(e.Column, e.Pos)
+		return r, true, err
+	case exprQualifiedColumn:
+		r, err = s.resolveQualifiedAt(e.Qualifier, e.Column, e.Pos)
+		return r, true, err
+	}
+	return s.fieldColumn(e)
 }
 
 // resolveBareColumn resolves a bare column name against THIS scope, then OUTWARD through the parent
@@ -1033,6 +1145,9 @@ type paramTypes struct {
 	lastSubqueryAttemptSafe bool
 	indexContext            bool
 	timezoneDeps            timeZoneDeps
+	// insertTargets, while an INSERT … SELECT's source is planned, is the target column types of its
+	// SELECT's output columns.
+	insertTargets *insertTargets
 	// frame, when set, also receives every type noted here (the EXPLAIN typing pass, plan_params.go).
 	frame *planFrame
 }
@@ -1561,191 +1676,61 @@ func resolvedTypeOfCol(ty dataType, snap *snapshot) resolvedType {
 // column name (spec/design/grammar.md §8), collation derivation (spec/design/collation.md §1), and
 // typmod (spec/design/create-table-as.md §2).
 // `*` expands across ALL relations in FROM order, each relation's columns in catalog order (§15).
-// expandLayerColumns expands a layered relation's `*` (a write through a view, views.md §15.2): each
-// of the view's columns, by name, resolved through the layer.
-func expandLayerColumns(s *scope, rel int, ag *aggCtx) ([]*rExpr, []string, []resolvedType, []deriv, []outputDecl, error) {
-	layer := s.rels[rel].layer
-	var ps []*rExpr
-	var names []string
-	var types []resolvedType
-	var derivs []deriv
-	var typmods []outputDecl
-	for col := range layer.columns {
-		c := &layer.columns[col]
-		node, ty, err := resolveColumnRef(s, ag, resolved{layered: true, rel: rel, col: col}, c.Name)
-		if err != nil {
-			return nil, nil, nil, nil, nil, err
-		}
-		ps = append(ps, node)
-		names = append(names, c.Name)
-		types = append(types, ty)
-		derivs = append(derivs, catColumnDeriv(c))
-		typmods = append(typmods, columnDecl(c))
-	}
-	return ps, names, types, derivs, typmods, nil
-}
-
 func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTypes) ([]*rExpr, []string, []resolvedType, []deriv, []outputDecl, error) {
-	if items.All {
-		// `*` with nothing to expand — a FROM-less SELECT — is PostgreSQL's exact error
-		// (grammar.md §34). Qualifier-only rels don't count: they are RETURNING's old/new
-		// pseudo-relations, and that scope always also carries the real relation.
-		expandable := false
-		for _, r := range s.rels {
-			if !r.qualifierOnly {
-				expandable = true
-				break
-			}
-		}
-		if !expandable {
-			return nil, nil, nil, nil, nil, newError(SyntaxError, "SELECT * with no tables specified is not valid")
-		}
-		var ps []*rExpr
-		var names []string
-		var types []resolvedType
-		var derivs []deriv
-		var typmods []outputDecl
-		// A write through a view returns the view's columns (views.md §15.2).
-		for ri, r := range s.rels {
-			if r.layer != nil && !r.qualifierOnly {
-				return expandLayerColumns(s, ri, ag)
-			}
-		}
-		// The FROM planner fixed the `*` order (USING/NATURAL merges per join — PostgreSQL,
-		// grammar.md §15); a merge's underlying copies are hidden and so absent from it.
-		star := s.star
-		var starCols []*catColumn
-		if star == nil {
-			// The RETURNING old/new pseudo-relations are qualifier-only: `*` expands the real
-			// relations' columns exactly as before (grammar.md §32).
-			for _, r := range s.rels {
-				if r.qualifierOnly {
-					continue
-				}
-				shown := len(r.table.Columns) - starHiddenCount(&r, s.ctes)
-				for i := range shown {
-					idx := r.offset + i
-					if slices.Contains(s.hidden, idx) {
-						continue
-					}
-					star = append(star, idx)
-					starCols = append(starCols, &r.table.Columns[i])
-				}
-			}
-		} else {
-			for _, idx := range star {
-				starCols = append(starCols, s.columnAt(idx))
-			}
-		}
-		for k, idx := range star {
-			c := starCols[k]
-			if err := starColumnAvailable(s, c.Type); err != nil {
-				return nil, nil, nil, nil, nil, err
-			}
-			// Each expanded column obeys the grouping rule exactly as a written reference would
-			// (aggregates.md §4): in a grouped projection it must be a grouping column (else 42803)
-			// and reads its group-row slot, never the flat input index.
-			node, _, err := collectColumn(s, ag, idx, c.Name)
-			if err != nil {
-				return nil, nil, nil, nil, nil, err
-			}
-			ps = append(ps, node)
-			names = append(names, c.Name)
-			types = append(types, resolvedTypeOfCol(c.Type, s.catalog.readSnap()))
-			derivs = append(derivs, catColumnDeriv(c))
-			typmods = append(typmods, columnDecl(c))
-			s.traceFlat(idx)
-		}
-		// A written `*` in a view body is frozen into its expansion (views.md §5).
-		if items.StarPos != 0 && s.catalog != nil && s.catalog.viewTracing() {
-			cols := make([]starColumn, len(star))
-			for k, idx := range star {
-				label, hasLabel := s.starLabel(idx)
-				cols[k] = starColumn{label: label, hasLabel: hasLabel, column: starCols[k].Name}
-			}
-			s.catalog.traceStar(items.StarPos, false, cols)
-		}
-		return ps, names, types, derivs, typmods, nil
-	}
 	ps := make([]*rExpr, 0, len(items.Items))
 	names := make([]string, 0, len(items.Items))
 	types := make([]resolvedType, 0, len(items.Items))
 	derivs := make([]deriv, 0, len(items.Items))
 	typmods := make([]outputDecl, 0, len(items.Items))
-	for _, it := range items.Items {
-		// `t.*` expands the FROM relation labeled Qualifier into one output column per column, in
-		// catalog order (grammar.md §15) — like bare `*` but for one named relation and mixable with
-		// other items. Resolved against the LOCAL scope only (like bare `*`); an unknown label is
-		// 42P01, exactly as a qualified column ref.
-		if it.Expr.Kind == exprQualifiedStar {
-			want := it.Expr.Qualifier
-			// `v.*` (or `old.*` / `new.*`) over a write through a view (views.md §15.2).
+	for _, it := range items.itemList() {
+		// `*` and `t.*` expand to one output column per column (grammar.md §15).
+		if it.Expr.Kind == exprStar || it.Expr.Kind == exprQualifiedStar {
+			star, err := expandStar(s, &it.Expr)
+			if err != nil {
+				return nil, nil, nil, nil, nil, err
+			}
 			layered := false
-			for ri := range s.rels {
-				if s.rels[ri].label == want && s.rels[ri].layer != nil {
-					lps, lnames, ltypes, lderivs, ltypmods, err := expandLayerColumns(s, ri, ag)
-					if err != nil {
+			for _, c := range star {
+				if c.ref.layered {
+					layered = true
+				} else {
+					if err := starColumnAvailable(s, c.col.Type); err != nil {
 						return nil, nil, nil, nil, nil, err
 					}
-					ps, names = append(ps, lps...), append(names, lnames...)
-					types, derivs = append(types, ltypes...), append(derivs, lderivs...)
-					typmods = append(typmods, ltypmods...)
-					layered = true
-					break
+					s.ancestor(c.ref.level).traceFlat(c.ref.index)
 				}
-			}
-			if layered {
-				continue
-			}
-			var table *catTable
-			var slots []int
-			for i := range s.rels {
-				if s.rels[i].label == want {
-					table = s.rels[i].table
-					for c := range len(table.Columns) - starHiddenCount(&s.rels[i], s.ctes) {
-						slots = append(slots, s.rels[i].offset+c)
-					}
-					break
-				}
-			}
-			// An inner label of an unaliased parenthesized join expands to its own columns (§15). A
-			// label naming both a relation and an inner join relation is ambiguous (42P09), as for a
-			// qualified column (resolveQualified).
-			for i := range s.subRels {
-				if s.subRels[i].label != want {
-					continue
-				}
-				if table != nil {
-					return nil, nil, nil, nil, nil, newError(AmbiguousAlias, "table reference "+want+" is ambiguous")
-				}
-				table, slots = s.subRels[i].table, s.subRels[i].slots
-			}
-			if table == nil {
-				return nil, nil, nil, nil, nil, newError(UndefinedTable, "missing FROM-clause entry for table "+it.Expr.Qualifier)
-			}
-			for i := range slots {
-				if err := starColumnAvailable(s, table.Columns[i].Type); err != nil {
-					return nil, nil, nil, nil, nil, err
-				}
-				// The grouping rule applies per expanded column, as for bare `*` (aggregates.md §4).
-				node, _, err := collectColumn(s, ag, slots[i], table.Columns[i].Name)
+				// Each expanded column obeys the grouping rule exactly as a written reference would
+				// (aggregates.md §4): in a grouped projection it must be a grouping column (else 42803)
+				// and reads its group-row slot, never the flat input index.
+				node, ty, err := resolveColumnRef(s, ag, c.ref, c.col.Name)
 				if err != nil {
 					return nil, nil, nil, nil, nil, err
 				}
-				ps = append(ps, node)
-				names = append(names, table.Columns[i].Name)
-				types = append(types, resolvedTypeOfCol(table.Columns[i].Type, s.catalog.readSnap()))
-				derivs = append(derivs, catColumnDeriv(&table.Columns[i]))
-				typmods = append(typmods, columnDecl(&table.Columns[i]))
-				s.traceFlat(slots[i])
-			}
-			// A written `rel.*` in a view body is frozen into `"rel" . "col"` references (views.md §5).
-			if it.Expr.StarPos != 0 && s.catalog != nil && s.catalog.viewTracing() {
-				cols := make([]starColumn, len(slots))
-				for i := range slots {
-					cols[i] = starColumn{label: want, hasLabel: true, column: table.Columns[i].Name}
+				if !c.ref.layered {
+					ty = resolvedTypeOfCol(c.col.Type, s.catalog.readSnap())
 				}
-				s.catalog.traceStar(it.Expr.StarPos, true, cols)
+				ps = append(ps, node)
+				names = append(names, c.col.Name)
+				types = append(types, ty)
+				derivs = append(derivs, catColumnDeriv(c.col))
+				typmods = append(typmods, columnDecl(c.col))
+			}
+			// A written star in a view body is frozen into its expansion (views.md §5): `rel.*` into
+			// `"rel" . "col"` references.
+			if it.Expr.StarPos != 0 && !layered && s.catalog != nil && s.catalog.viewTracing() {
+				form := starBare
+				if it.Expr.Kind == exprQualifiedStar {
+					form = starQualified
+				}
+				cols := make([]starColumn, len(star))
+				for k, c := range star {
+					label, hasLabel := it.Expr.Qualifier, true
+					if form == starBare {
+						label, hasLabel = s.starLabel(c.ref.index)
+					}
+					cols[k] = starColumn{label: label, hasLabel: hasLabel, column: c.col.Name}
+				}
+				s.catalog.traceStar(it.Expr.StarPos, form, cols)
 			}
 			continue
 		}
@@ -1754,15 +1739,55 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 		// a reField node over a shared base node — the base is pure, so sharing the resolved node is
 		// safe (no clone needed, unlike Rust where RExpr isn't Clone). A non-composite base is 42809.
 		if it.Expr.Kind == exprFieldStar {
-			baseNode, baseTy, err := resolve(s, *it.Expr.Base, nil, ag, params)
+			// Over a whole-row reference it is the relation's columns, as `t.*` is (§15).
+			row, isRow, err := s.fieldRow(it.Expr.Base)
+			if err != nil {
+				return nil, nil, nil, nil, nil, err
+			}
+			if isRow {
+				cols := make([]starColumn, len(row.fields))
+				for k, f := range row.fields {
+					if !f.col.layered {
+						s.ancestor(f.col.level).traceFlat(f.col.index)
+					}
+					col := s.columnOf(f.col)
+					cols[k] = starColumn{label: it.Expr.Base.Column, hasLabel: true, column: col.Name}
+					node, ty, err := resolveColumnRef(s, ag, f.col, col.Name)
+					if err != nil {
+						return nil, nil, nil, nil, nil, err
+					}
+					ps = append(ps, node)
+					names = append(names, col.Name)
+					types = append(types, ty)
+					derivs = append(derivs, catColumnDeriv(col))
+					typmods = append(typmods, columnDecl(col))
+				}
+				if s.catalog != nil {
+					s.catalog.traceStar(it.Expr.StarPos, starOfRow, cols)
+				}
+				continue
+			}
+			grouped := ag.collecting && slices.ContainsFunc(ag.groupKeyExprs, func(k *groupKeyExpr) bool { return k != nil })
+			var baseNode *rExpr
+			var baseTy resolvedType
+			if grouped {
+				var fields []compositeRField
+				fields, err = newOutputColumns(s, items, params).fieldStarFields(it.Expr.Base)
+				baseTy = resolvedType{kind: rtComposite, comp: &compositeRType{fields: fields}}
+			} else {
+				baseNode, baseTy, err = resolve(s, *it.Expr.Base, nil, ag, params)
+			}
 			if err != nil {
 				return nil, nil, nil, nil, nil, err
 			}
 			if baseTy.kind != rtComposite {
-				return nil, nil, nil, nil, nil, newError(WrongObjectType, fmt.Sprintf(
-					"column notation .* applied to type %s, which is not a composite type",
-					rtName(baseTy),
-				))
+				return nil, nil, nil, nil, nil, fieldStarTypeError(baseTy)
+			}
+			// In a grouped query a field may be a grouping key of its own (`GROUP BY 1, 2` over a
+			// `(c).*`), so each is resolved as the field access it stands for.
+			var fieldItems []selectItem
+			if grouped {
+				fieldItems = fieldStarColumns(it.Expr.Base, baseTy.comp.fields)
 			}
 			// Each field keeps its declared typmod (PostgreSQL's FieldSelect).
 			var fieldTypmods []outputDecl
@@ -1772,7 +1797,13 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 				}
 			}
 			for i, f := range baseTy.comp.fields {
-				ps = append(ps, &rExpr{kind: reField, operand: baseNode, index: i})
+				node := &rExpr{kind: reField, operand: baseNode, index: i}
+				if grouped {
+					if node, _, err = resolve(s, fieldItems[i].Expr, nil, ag, params); err != nil {
+						return nil, nil, nil, nil, nil, err
+					}
+				}
+				ps = append(ps, node)
 				names = append(names, f.name)
 				types = append(types, f.ty)
 				derivs = append(derivs, deriv{})
@@ -1858,40 +1889,6 @@ func outputName(s *scope, e exprNode) string {
 	default:
 		return "?column?"
 	}
-}
-
-// orderAliasMatch resolves a bare ORDER BY name against the SELECT output columns — PostgreSQL's
-// SQL92 rule that an ORDER BY simple name binds an OUTPUT column (an AS alias or an item's derived
-// name — grammar.md §8/§10) BEFORE an input column, the opposite of GROUP BY's precedence. Returns
-// the matching select-list item's expression (the caller routes it exactly like the same ordinal:
-// a plain column stays on the slot fast path, a computed item is materialized), or nil when no
-// output name matches (the caller falls back to the FROM scope, the prior behavior). Matching is
-// byte-exact on the folded name (grammar.md §3). Only an explicit list is scanned — with * the output names are the scope
-// columns, so the FROM-scope fallback already binds the same column. Two items of the same name
-// with DIFFERENT expressions are ambiguous (42702); the same expression twice is not, matching PG.
-func orderAliasMatch(items selectItems, name string, s *scope) (*exprNode, error) {
-	if items.All {
-		return nil, nil
-	}
-	var found *exprNode
-	for i := range items.Items {
-		it := &items.Items[i]
-		var oname string
-		if it.Alias != nil {
-			oname = *it.Alias
-		} else {
-			oname = outputName(s, it.Expr)
-		}
-		if oname != name {
-			continue
-		}
-		if found == nil {
-			found = &it.Expr
-		} else if !exprEqual(*found, it.Expr) {
-			return nil, newError(AmbiguousColumn, fmt.Sprintf("ORDER BY \"%s\" is ambiguous", name))
-		}
-	}
-	return found, nil
 }
 
 // resolveBooleanFilter resolves a WHERE / ON expression; it must resolve to boolean (or an
@@ -2013,6 +2010,9 @@ func resolveWholeRowRecord(s *scope, ag *aggCtx, e exprNode, w wholeRow) (*rExpr
 	if slot, ty, ok := matchGroupExpr(ag, e); ok {
 		return &rExpr{kind: reColumn, index: slot}, ty, nil
 	}
+	if w.unreadable != nil {
+		return nil, resolvedType{}, w.unreadable
+	}
 	nodes := make([]*rExpr, len(w.fields))
 	fields := make([]compositeRField, len(w.fields))
 	for i, f := range w.fields {
@@ -2032,8 +2032,7 @@ func resolveWholeRowRecord(s *scope, ag *aggCtx, e exprNode, w wholeRow) (*rExpr
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	isNull := &rExpr{kind: reIsNull, operand: test}
-	return &rExpr{kind: reCase, caseArms: []rCaseArm{{cond: isNull, result: &rExpr{kind: reConstNull}}}, caseEls: row}, ty, nil
+	return nullUnlessPresent(test, row), ty, nil
 }
 
 // resolveColumnRef turns a chain resolution into a resolved node + type (§26). A Local column
@@ -2047,6 +2046,12 @@ func resolveColumnRef(s *scope, ag *aggCtx, r resolved, name string) (*rExpr, re
 		if e := s.columnOf(r).Type.unavailableHost(snap.compositeType); e != nil {
 			return nil, resolvedType{}, e.unavailableErr()
 		}
+	}
+	// A GROUP BY key that is an enclosing query's column or a virtual one reads its group slot
+	// (query.group_by_correlated, generated-columns.md §5.4) — so a ROLLUP grand-total row sees it NULL,
+	// as in PostgreSQL.
+	if slot, ty, ok := matchGroupColumn(ag, r); ok {
+		return &rExpr{kind: reColumn, index: slot}, ty, nil
 	}
 	if r.layered {
 		return resolveLayerRef(s, ag, r, name)
@@ -2062,9 +2067,7 @@ func resolveColumnRef(s *scope, ag *aggCtx, r resolved, name string) (*rExpr, re
 // subquery) hands the subquery its GROUP row, so the column must be one of its grouping keys (else
 // 42803, PostgreSQL's "subquery uses ungrouped column") and the node reads that key's slot; an
 // ungrouped ancestor hands its input row, read at the flat index. The index is thus always a slot of
-// the row the evaluator finds `level` frames out. An enclosing-query column that is itself a GROUP
-// BY key of THIS query reads this query's group slot instead (query.group_by_correlated) — so a
-// ROLLUP grand-total row sees it NULL, as in PostgreSQL.
+// the row the evaluator finds `level` frames out.
 func outerColumnRef(s *scope, ag *aggCtx, level, idx int, ty resolvedType, name string) (*rExpr, resolvedType, error) {
 	// A virtual generated column reads as its expansion (generated-columns.md §5).
 	if isVirtualAt(s.ancestor(level), idx) {
@@ -2075,11 +2078,6 @@ func outerColumnRef(s *scope, ag *aggCtx, level, idx int, ty resolvedType, name 
 		slot = slices.Index(anc.groupKeys, idx)
 		if slot < 0 {
 			return nil, resolvedType{}, newError(GroupingError, "subquery uses ungrouped column "+name+" from outer query")
-		}
-	}
-	if ag != nil && ag.collecting {
-		if gslot, gty, ok := matchGroupOuter(ag, level, slot); ok {
-			return &rExpr{kind: reColumn, index: gslot}, gty, nil
 		}
 	}
 	return &rExpr{kind: reOuterColumn, level: level, index: slot}, ty, nil
@@ -2312,19 +2310,15 @@ func castVerdict(s *scope, e exprNode, slot castOperandSlot, castTy resolvedType
 // operandDomain is the domain e is typed by syntactically — a column declared with a domain, or a
 // cast to one — or "" (spec/design/error-fields.md §10.2).
 func operandDomain(s *scope, e exprNode) string {
+	if r, ok, err := s.columnRef(&e); ok {
+		if err == nil {
+			if d := s.columnOf(r).Domain; d != nil {
+				return d.typeText()
+			}
+		}
+		return ""
+	}
 	switch e.Kind {
-	case exprColumn:
-		if r, err := s.resolveBare(e.Column); err == nil {
-			if d := s.columnOf(r).Domain; d != nil {
-				return d.typeText()
-			}
-		}
-	case exprQualifiedColumn:
-		if r, err := s.resolveQualified(e.Qualifier, e.Column); err == nil {
-			if d := s.columnOf(r).Domain; d != nil {
-				return d.typeText()
-			}
-		}
 	case exprCast:
 		if isDomainCastTarget(s, e.Cast.TypeName) {
 			return e.Cast.TypeName
@@ -2581,21 +2575,38 @@ func collateNode(s *scope, collation string, inner *rExpr, ty resolvedType) (*rE
 	return inner, ty, nil
 }
 
-// negNode is unary minus over its resolved operand: the reserved prefix `-` operator taking the
-// operand's type (integer, decimal and float keeping the width, interval; interval.md §5), bound
-// through its kernel (builtin-registration.md §7 step 6c item 3), from the process-wide reserved tier
-// every registry shares. An unknown-typed operand (an untyped $N) matches every one of them and none
-// is best: PostgreSQL's 42725; any other type has no operator (42883).
+// negNode is unary minus over its resolved operand (prefixNode).
 func negNode(rop *rExpr, ty resolvedType) (*rExpr, resolvedType, error) {
-	ch, ok := builtinTier().prefixOperatorFor("-", ty)
+	return prefixNode("-", rop, ty)
+}
+
+// prefixNode is prefix operator sym over its resolved operand: the reserved prefix operator taking the
+// operand's type (`-` over an integer, decimal and float keeping the width, and an interval —
+// interval.md §5; `~` over an integer — functions.md §2.1), bound through its kernel
+// (builtin-registration.md §7 step 6c item 3), from the process-wide reserved tier every registry
+// shares. An unknown-typed operand (an untyped $N) matches every one of them and none is best:
+// PostgreSQL's 42725; any other type, or a symbol with no reserved prefix operator, has no operator
+// (42883).
+func prefixNode(sym string, rop *rExpr, ty resolvedType) (*rExpr, resolvedType, error) {
+	ch, ok := builtinTier().prefixOperatorFor(sym, ty)
 	if !ok {
-		if ty.kind == rtNull {
-			return nil, resolvedType{}, ambiguousOperator("-", false)
+		if ty.kind == rtNull && builtinPrefixSymbol(sym) {
+			return nil, resolvedType{}, ambiguousOperator(sym, false)
 		}
-		return nil, resolvedType{}, noPrefixOperator("-", ty)
+		return nil, resolvedType{}, noPrefixOperator(sym, ty)
 	}
 	node, rty := bindReservedOperator(ch, rop, nil)
 	return node, rty, nil
+}
+
+// builtinPrefixSymbol reports whether sym spells a built-in prefix operator (`-`, `~`).
+func builtinPrefixSymbol(sym string) bool {
+	for _, o := range builtinTier().symbolRows(sym) {
+		if o.Kind == "arithmetic" && o.Arity == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // noOperator is PostgreSQL's "operator does not exist" (42883) for the binary operator sym over an
@@ -2724,8 +2735,11 @@ func locateNodeError(err error, e exprNode) error {
 		}
 	}
 	// The operator's own type error — not one an operand decided, nor one positioned inside a
-	// subquery — is PostgreSQL's "operator does not exist" (§11.7).
+	// subquery — is PostgreSQL's "operator does not exist", or "operator is not unique" (§11.7).
 	if operatorHint != "" && !ee.located && ee.Position == 0 {
+		if ee.State == AmbiguousFunction {
+			operatorHint = hintOperatorAmbiguous
+		}
 		ee.defaultHint(operatorHint)
 	}
 	return locateError(err, pos)
@@ -2773,6 +2787,8 @@ func exprLocation(e exprNode) srcPos {
 		return exprLocation(e.IsNullOf.Operand)
 	case exprIsJson:
 		return exprLocation(e.IsJsonOf.Operand)
+	case exprIsBool:
+		return exprLocation(e.IsBoolOf.Operand)
 	case exprBinary:
 		return exprLocation(e.Binary.Lhs)
 	case exprIsDistinct:
@@ -3063,6 +3079,55 @@ func containerParamType(s *scope, rt resolvedType) (colType, bool) {
 	return colType{}, false
 }
 
+// resolveBuiltinPrefix resolves prefix operator sym, which has built-in rows (`-`, `~`), over operand,
+// resolved under the hint ctx: the built-in operator, then the host prefix operators of the symbol,
+// then the built-in one over a host operand converted through its implicit cast.
+func resolveBuiltinPrefix(s *scope, sym string, operand exprNode, ctx *scalarType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	m := markProbe(ag, params)
+	if isUnknownLiteral(operand) {
+		// Every built-in one takes an unknown operand and none is best; one of a host's `~` may.
+		if sym != "-" && len(hostRegistryOf(s).prefixOperatorsFor(sym)) > 0 {
+			if r, t, ok, err := resolveHostPrefixOperator(s, sym, operand, ag, params); err != nil || ok {
+				return r, t, err
+			}
+			rewindProbe(ag, params, m)
+		}
+		return nil, resolvedType{}, ambiguousOperator(sym, false)
+	}
+	rop, ty, err := resolve(s, operand, ctx, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	node, nty, err := prefixNode(sym, rop, ty)
+	if err != nil {
+		reg := hostRegistryOf(s)
+		// The host prefix operators of the symbol (builtin-registration.md §3.4 item 2), after the
+		// built-in one, as a binary operator's are (extensibility.md §4.2.2 step 2).
+		if reg != nil && len(reg.prefixOperatorsFor(sym)) > 0 {
+			rewindProbe(ag, params, m)
+			r, t, ok, herr := resolveHostPrefixOperator(s, sym, operand, ag, params)
+			if herr != nil || ok {
+				return r, t, herr
+			}
+			rewindProbe(ag, params, m)
+			if rop, ty, err = resolve(s, operand, ctx, ag, params); err != nil {
+				return nil, resolvedType{}, err
+			}
+			node, nty, err = prefixNode(sym, rop, ty)
+		}
+		// A host operand converts through its implicit cast into the operator's family
+		// (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands otherwise.
+		fams, known := operatorFamilies(reg.reservedTier().symbolRows(sym), func(o *operatorDesc) bool { return o.Kind == "arithmetic" && o.Arity == 1 }, 0)
+		if c := hostFamiliesCast(reg, ty, fams, known); c != nil {
+			if cn, ct, cerr := prefixNode(sym, hostCastNode(reg, c, rop), c.target.resolved()); cerr == nil {
+				noteHostCall(params, reg, c.fn)
+				return cn, ct, nil
+			}
+		}
+	}
+	return node, nty, err
+}
+
 func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	// GROUP BY a general expression (aggregates.md §15): a non-column expression that structurally
 	// matches a grouping-expression key resolves to that group's synthetic key slot — so `SELECT a+b
@@ -3099,7 +3164,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				switch {
 				case werr != nil:
 					return nil, resolvedType{}, werr
-				case !found:
+				case !found || w.fieldsOnly:
 					return nil, resolvedType{}, err
 				case w.scalar:
 					return resolveColumnRef(s, ag, w.col, e.Column)
@@ -3122,6 +3187,12 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		return resolveColumnRef(s, ag, r, e.Column)
 	case exprFieldAccess:
+		// `(t).field` over a whole-row reference is the column t.field (grammar.md §15).
+		if r, ok, err := s.fieldColumn(&e); err != nil {
+			return nil, resolvedType{}, err
+		} else if ok {
+			return resolveColumnRef(s, ag, r, s.columnOf(r).Name)
+		}
 		// `(expr).field` — composite field selection (spec/design/composite.md §S4).
 		node, ty, err := resolve(s, *e.Base, nil, ag, params)
 		if err != nil {
@@ -3289,7 +3360,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// precedes its name lookup; in a window context it names no WINDOW-clause entry — 42704.
 		if e.FuncCall.OverName != "" {
 			if ag.windowing {
-				return nil, resolvedType{}, newError(UndefinedObject, fmt.Sprintf("window %q does not exist", e.FuncCall.OverName))
+				return nil, resolvedType{}, newError(UndefinedObject, fmt.Sprintf("window \"%s\" does not exist", e.FuncCall.OverName))
 			}
 			return nil, resolvedType{}, newError(WindowingError, "window functions are not allowed here")
 		}
@@ -3400,7 +3471,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if !ty.InRange(e.Literal.Int) {
 				return nil, resolvedType{}, overflowErr(ty)
 			}
-			return &rExpr{kind: reConstInt, cInt: e.Literal.Int},
+			return &rExpr{kind: reConstInt, cInt: e.Literal.Int, result: ty},
 				resolvedType{kind: rtInt, intTy: ty}, nil
 		}
 	case exprTypedLiteral:
@@ -3573,6 +3644,13 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		params.nonimmutable = params.nonimmutable || (srcT.isTimestamptz() && !strings.EqualFold(e.Extract.Field, "epoch"))
 		return &rExpr{kind: reExtract, cText: e.Extract.Field, operand: srcR}, resolvedType{kind: rtDecimal}, nil
 	case exprCast:
+		if in := e.Cast.Inner; in.Kind == exprArray && len(in.RowItems) == 0 && strings.HasSuffix(e.Cast.TypeName, "[]") {
+			// `ARRAY[]::T[]` is the empty array (array.md §1): the cast supplies the element type the
+			// constructor has none to infer, as for `'{}'::T[]`.
+			c := *e.Cast
+			c.Inner = exprNode{Kind: exprLiteral, Pos: in.Pos, Literal: &literal{Kind: literalText, Str: "{}"}}
+			e.Cast = &c
+		}
 		if r, t, done, err := resolveHostCast(s, e, ag, params); done {
 			return r, t, err
 		}
@@ -4054,47 +4132,13 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		resultRt := resolvedTypeOf(target)
 		return &rExpr{kind: reCast, operand: inner, result: target, typmod: decTypmod, trap: castTrapClass(ity, target, decTypmod)}, resultRt, nil
 	case exprUnary:
-		if e.Unary.Op == opGenericPrefix {
+		switch {
+		case e.Unary.Op == opNeg:
+			return resolveBuiltinPrefix(s, "-", e.Unary.Operand, ctx, ag, params)
+		case e.Unary.Op == opGenericPrefix && builtinPrefixSymbol(e.Unary.Sym):
+			return resolveBuiltinPrefix(s, e.Unary.Sym, e.Unary.Operand, nil, ag, params)
+		case e.Unary.Op == opGenericPrefix:
 			return resolveGenericOperator(s, e.Unary.Sym, nil, e.Unary.Operand, ag, params)
-		}
-		if e.Unary.Op == opNeg {
-			if isUnknownLiteral(e.Unary.Operand) {
-				return nil, resolvedType{}, ambiguousOperator("-", false)
-			}
-			m := markProbe(ag, params)
-			rop, ty, err := resolve(s, e.Unary.Operand, ctx, ag, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			node, nty, err := negNode(rop, ty)
-			if err != nil {
-				reg := hostRegistryOf(s)
-				// The host prefix operators of `-` (builtin-registration.md §3.4 item 2), after the
-				// built-in one, as a binary operator's are (extensibility.md §4.2.2 step 2).
-				if reg != nil && len(reg.prefixOperatorsFor("-")) > 0 {
-					rewindProbe(ag, params, m)
-					r, t, ok, herr := resolveHostPrefixOperator(s, "-", e.Unary.Operand, ag, params)
-					if herr != nil || ok {
-						return r, t, herr
-					}
-					rewindProbe(ag, params, m)
-					if rop, ty, err = resolve(s, e.Unary.Operand, ctx, ag, params); err != nil {
-						return nil, resolvedType{}, err
-					}
-					node, nty, err = negNode(rop, ty)
-				}
-				// A host operand converts through its implicit cast into unary minus's family
-				// (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands
-				// otherwise.
-				fams, known := operatorFamilies(reg.reservedTier().symbolRows("-"), func(o *operatorDesc) bool { return o.Kind == "arithmetic" && o.Arity == 1 }, 0)
-				if c := hostFamiliesCast(reg, ty, fams, known); c != nil {
-					if cn, ct, cerr := negNode(hostCastNode(reg, c, rop), c.target.resolved()); cerr == nil {
-						noteHostCall(params, reg, c.fn)
-						return cn, ct, nil
-					}
-				}
-			}
-			return node, nty, err
 		}
 		// OpNot
 		rop, ty, err := resolve(s, e.Unary.Operand, nil, ag, params)
@@ -4116,6 +4160,24 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		return mustBindOperator(reservedOf(s).soleKernel(name), rop, nil, scalarNone, 0),
 			resolvedType{kind: rtBool}, nil
+	case exprIsBool:
+		// The operand is a boolean context (grammar.md §66): an untyped $N is boolean.
+		t := e.IsBoolOf
+		want := scalarBool
+		rop, ty, err := resolve(s, t.Operand, &want, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		if ty.kind != rtBool && ty.kind != rtNull {
+			not := ""
+			if t.Negated {
+				not = "NOT "
+			}
+			return nil, resolvedType{}, positionError(typeError(fmt.Sprintf(
+				"argument of IS %s%s must be type boolean, not type %s", not, strings.ToUpper(t.Test.name()), rtName(ty),
+			)), exprLocation(t.Operand))
+		}
+		return &rExpr{kind: reIsBool, operand: rop, boolTest: t.Test, negated: t.Negated}, resolvedType{kind: rtBool}, nil
 	case exprIsJson:
 		// The operand must be a character string / json / jsonb (else 42804); a bare string literal
 		// resolves as text. The predicate is always a definite boolean (NULL operand → NULL at eval).
@@ -4593,7 +4655,7 @@ func resolveCollationName(catalog *engine, name string) (*compiledCollation, err
 	if c := catalog.readSnap().resolveCollation(name); c != nil {
 		return c, nil
 	}
-	return nil, newError(UndefinedObject, fmt.Sprintf("collation %q does not exist", name))
+	return nil, newError(UndefinedObject, fmt.Sprintf("collation \"%s\" does not exist", name))
 }
 
 // A text expression's collation derivation (spec/design/collation.md §1, PG's rules). kind:
@@ -4643,15 +4705,12 @@ func derivAt(d deriv, pos srcPos) deriv {
 // A persisted index expression's scope (storageCollation) keeps the earlier rule (column, COLLATE,
 // ||).
 func deriveCollation(s *scope, e exprNode) (deriv, error) {
+	if r, ok, err := s.columnRef(&e); ok {
+		return derivAt(columnDeriv(s, r, err), e.Pos), nil
+	}
 	switch e.Kind {
 	case exprCollate:
 		return deriv{name: e.Collate.Collation, kind: derivExplicit, pos: e.Collate.CollatePos}, nil
-	case exprColumn:
-		r, err := s.resolveBare(e.Column)
-		return derivAt(columnDeriv(s, r, err), e.Pos), nil
-	case exprQualifiedColumn:
-		r, err := s.resolveQualified(e.Qualifier, e.Column)
-		return derivAt(columnDeriv(s, r, err), e.Pos), nil
 	case exprBinary:
 		// A generic infix operator (grammar.md §4) resolves only to host operators, by its symbol.
 		sym := e.Binary.Sym
@@ -4799,7 +4858,7 @@ func subqueryOutputLocation(q *queryExpr) srcPos {
 		return 0
 	}
 	e := items.Items[0].Expr
-	if e.Kind == exprQualifiedStar {
+	if e.Kind == exprQualifiedStar || e.Kind == exprStar {
 		return e.Pos
 	}
 	return exprLocation(e)
@@ -4868,15 +4927,13 @@ func fieldDecl(f *compositeField) outputDecl {
 }
 
 func deriveOutputDecl(s *scope, e exprNode) outputDecl {
+	if r, ok, err := s.columnRef(&e); ok {
+		if err != nil {
+			return outputDecl{}
+		}
+		return columnDecl(s.columnOf(r))
+	}
 	switch e.Kind {
-	case exprColumn:
-		if r, err := s.resolveBare(e.Column); err == nil {
-			return columnDecl(s.columnOf(r))
-		}
-	case exprQualifiedColumn:
-		if r, err := s.resolveQualified(e.Qualifier, e.Column); err == nil {
-			return columnDecl(s.columnOf(r))
-		}
 	case exprFieldAccess:
 		if def := compositeOfExpr(s, *e.Base); def != nil {
 			for i := range def.Fields {
@@ -4977,17 +5034,13 @@ func commonTypmod(inputs []typmod) typmod {
 // keeps the field's. Every other expression — an operator, a function, an aggregate, a literal, a
 // parameter, a cast without a typmod — has none.
 func deriveTypmod(s *scope, e exprNode) typmod {
+	if r, ok, err := s.columnRef(&e); ok {
+		if err != nil {
+			return typmod{}
+		}
+		return columnTypmod(s.columnOf(r))
+	}
 	switch e.Kind {
-	case exprColumn:
-		if r, err := s.resolveBare(e.Column); err == nil {
-			return columnTypmod(s.columnOf(r))
-		}
-		return typmod{}
-	case exprQualifiedColumn:
-		if r, err := s.resolveQualified(e.Qualifier, e.Column); err == nil {
-			return columnTypmod(s.columnOf(r))
-		}
-		return typmod{}
 	case exprCollate:
 		return deriveTypmod(s, e.Collate.Inner)
 	case exprCast:
@@ -5081,19 +5134,13 @@ func compositeOfExpr(s *scope, e exprNode) *compositeType {
 		}
 		return s.catalog.readSnap().compositeType(ty.Comp.Name)
 	}
+	if r, ok, err := s.columnRef(&e); ok {
+		if err != nil {
+			return nil
+		}
+		return named(s.columnOf(r).Type)
+	}
 	switch e.Kind {
-	case exprColumn:
-		r, err := s.resolveBare(e.Column)
-		if err != nil {
-			return nil
-		}
-		return named(s.columnOf(r).Type)
-	case exprQualifiedColumn:
-		r, err := s.resolveQualified(e.Qualifier, e.Column)
-		if err != nil {
-			return nil
-		}
-		return named(s.columnOf(r).Type)
 	case exprFieldAccess:
 		def := compositeOfExpr(s, *e.Base)
 		if def == nil {
@@ -5302,12 +5349,17 @@ func resolveDomainCast(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	du := er.Domain
-	plan, err := s.catalog.domainPlanFor(dataType{}, &du, params)
+	node, err = domainCoerce(s.catalog, node, er.Domain, params)
+	return node, rt, err
+}
+
+// domainCoerce wraps node, a value of du's erased base, in the domain's check plan.
+func domainCoerce(db *engine, node *rExpr, du domainUse, params *paramTypes) (*rExpr, error) {
+	plan, err := db.domainPlanFor(dataType{}, &du, params)
 	if err != nil {
-		return nil, resolvedType{}, err
+		return nil, err
 	}
-	return &rExpr{kind: reDomainCoerce, operand: node, domPlan: plan, domLabel: du.typeText(), domLabeled: true}, rt, nil
+	return &rExpr{kind: reDomainCoerce, operand: node, domPlan: plan, domLabel: du.typeText(), domLabeled: true}, nil
 }
 
 // compositeCastDomainPlan is the domain plan a cast to a composite type with domain-typed fields —
@@ -5424,7 +5476,7 @@ func combineDeriv(a, b deriv) (deriv, error) {
 	if a.kind == derivExplicit && b.kind == derivExplicit {
 		if a.name != b.name {
 			return deriv{}, newError(CollationMismatch,
-				fmt.Sprintf("collation mismatch between explicit collations %q and %q", a.name, b.name)).noHint().
+				fmt.Sprintf("collation mismatch between explicit collations \"%s\" and \"%s\"", a.name, b.name)).noHint().
 				withPosition(int32(b.pos))
 		}
 		return a, nil
@@ -5667,7 +5719,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		// The operator matcher chooses among the symbol's operators (builtin-registration.md §7 step
 		// 6c item 3): the integer, decimal and float pairs, the temporal pairs, interval scaling and the
 		// range set operations (`+` union, `-` difference, `*` intersection).
-		return resolveArithmeticOperator(s, b.Op, rl, lt, rr, rt, params)
+		return resolveArithmeticOperator(s, b.Op, rl, lt, rr, rt, [2]resolvedType{lt, rt}, params)
 	case opEq, opNe, opLt, opGt, opLe, opGe:
 		// Comparison is overloaded across families: integer×integer or text×text. Resolve
 		// the operands (a literal adapts to its sibling; text literals stay text), then
@@ -5738,9 +5790,22 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		return node, resolvedType{kind: rtBool}, nil
 	case opConcat:
 		return resolveConcat(s, b.Lhs, b.Rhs, ag, params)
+	case opBitAnd, opBitOr, opBitXor:
+		// The integer bitwise operators (functions.md §2.1), their operands typed as an arithmetic
+		// pair's. An error names the operand types as written.
+		if isUnknownLiteral(b.Lhs) && isUnknownLiteral(b.Rhs) {
+			return nil, resolvedType{}, ambiguousOperator(binaryOpSymbol(b.Op), true)
+		}
+		rl, lt, rr, rt, err := resolveBitwiseOperands(s, b.Lhs, b.Rhs, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		named := [2]resolvedType{bitwiseOperandType(b.Lhs, lt, rt), bitwiseOperandType(b.Rhs, rt, lt)}
+		return resolveArithmeticOperator(s, b.Op, rl, lt, rr, rt, named, params)
 	// The containment/overlap operators (@>/<@/&&, shared by arrays and ranges) and the five
-	// range-only positional/adjacency operators (<</>>/&</&>/-|-) all dispatch here: the operand type
-	// chooses the array axis (array-functions.md §10) or the range axis (range-functions.md §3).
+	// range positional/adjacency operators (<</>>/&</&>/-|-) all dispatch here: the operand type
+	// chooses the array axis (array-functions.md §10) or the range axis (range-functions.md §3),
+	// and << / >> with no range operand are the integer shifts (functions.md §2.1).
 	case opContains, opContainedBy, opOverlaps,
 		opStrictlyLeft, opStrictlyRight, opNotExtendRight, opNotExtendLeft, opAdjacent:
 		return resolveSetOp(s, b.Op, b.Lhs, b.Rhs, ag, params)
@@ -6021,6 +6086,51 @@ func literalPairHint(e, other exprNode) *scalarType {
 		t = scalarInt64
 	}
 	return &t
+}
+
+// resolveBitwiseOperands is resolveOperatorOperands for `&` `|` `#` (functions.md §2.1): their operators
+// take only integers, which a string literal is never read as, so one stays text beside any operand.
+func resolveBitwiseOperands(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, *rExpr, resolvedType, error) {
+	switch {
+	case isStringLiteral(lhs):
+		rl, lt, err := resolve(s, lhs, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, nil, resolvedType{}, err
+		}
+		return resolveOperatorOperandsWithLhs(s, rl, lt, rhs, ag, params)
+	case isStringLiteral(rhs) && !isAdaptableOperand(lhs):
+		rl, lt, err := resolve(s, lhs, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, nil, resolvedType{}, err
+		}
+		rr, rt, err := resolve(s, rhs, nil, ag, params)
+		return rl, lt, rr, rt, err
+	}
+	return resolveOperatorOperands(s, lhs, rhs, ag, params)
+}
+
+// bitwiseOperandType is the type a bitwise operator's error names operand e by, resolved to ty beside
+// an operand of type other: a numeric literal's own type, not the float type it takes beside a float,
+// and unknown for a parameter no integer operand typed.
+func bitwiseOperandType(e exprNode, ty, other resolvedType) resolvedType {
+	if e.Kind == exprParam && other.kind != rtInt && other.kind != rtNull {
+		return resolvedType{kind: rtNull}
+	}
+	return numericLiteralType(e, ty)
+}
+
+// numericLiteralType is the type of an integer or decimal literal e before any adaptation to its
+// sibling; ty, e's resolved type, for any other expression.
+func numericLiteralType(e exprNode, ty resolvedType) resolvedType {
+	if e.Kind == exprLiteral && e.Literal != nil {
+		switch e.Literal.Kind {
+		case literalInt:
+			return resolvedTypeOf(integerLiteralType(e.Literal.Int))
+		case literalDecimal:
+			return resolvedType{kind: rtDecimal}
+		}
+	}
+	return ty
 }
 
 // integerLiteralType is the type PostgreSQL gives an integer literal of value v: int4 when it fits,

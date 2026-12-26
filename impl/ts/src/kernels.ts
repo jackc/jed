@@ -33,7 +33,7 @@ import {
 } from "./store.ts";
 import type { Expr, SrcLoc } from "./ast.ts";
 import { typeTarget } from "./domain.ts";
-import type { AggCtx, RExpr, ResolvedType } from "./executor.ts";
+import type { AggCtx, BitwiseFuncName, RExpr, ResolvedType, ScalarFuncName } from "./executor.ts";
 import { EngineError, atPosition, engineError, positionedAt } from "./errors.ts";
 import {
   assignableTo,
@@ -460,6 +460,42 @@ function resolveOperatorOperand(
     adoptContainerParam(scope, e, other, params) ??
     resolve(scope, e, operatorOperandHint(e, other), ag, params)
   );
+}
+
+// resolveBitwiseOperands is resolveOperatorOperands for an operator with no float row (`&` `|` `#`,
+// spec/design/functions.md §2.1), whose mismatch names the operands unconverted: a numeric
+// or string literal keeps its own type, and a parameter is untyped beside an operand of no integer
+// type.
+export function resolveBitwiseOperands(
+  scope: Scope,
+  lhs: Expr,
+  rhs: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType } {
+  let p: { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType };
+  if (isTypedConstant(lhs)) {
+    const l = resolve(scope, lhs, null, ag, params);
+    p = resolveOperatorOperandsWithLhs(scope, l, rhs, ag, params);
+  } else if (isTypedConstant(rhs) && !isAdaptableOperand(lhs)) {
+    const l = resolve(scope, lhs, null, ag, params);
+    const r = resolve(scope, rhs, null, ag, params);
+    p = { rl: l.node, lt: l.type, rr: r.node, rt: r.type };
+  } else {
+    p = resolveOperatorOperands(scope, lhs, rhs, ag, params);
+  }
+  const typesParam = (t: ResolvedType) => t.kind === "int" || t.kind === "null";
+  const { lt, rt } = p;
+  if (lhs.kind === "param" && !typesParam(rt)) p.lt = { kind: "null" };
+  if (rhs.kind === "param" && !typesParam(lt)) p.rt = { kind: "null" };
+  return p;
+}
+
+// isTypedConstant reports a bare integer, decimal or string constant, which has a type of its own
+// without a context.
+function isTypedConstant(e: Expr): boolean {
+  if (e.kind !== "literal") return false;
+  return e.literal.kind === "int" || e.literal.kind === "decimal" || e.literal.kind === "text";
 }
 
 // operatorOperandHint is the type an adaptable operand e of an arithmetic or comparison operator
@@ -1225,7 +1261,7 @@ export function coerceStringLiteral(
       // i16 / i32 / i64
       const n = parseIntLiteral(s, target);
       return {
-        node: { kind: "constInt", value: n },
+        node: { kind: "constInt", value: n, ty: target },
         type: { kind: "int", ty: target },
       };
     }
@@ -1752,4 +1788,59 @@ export function countNulls(vals: Value[], wantNulls: boolean): number {
   let n = 0;
   for (const v of vals) if ((v.kind === "null") === wantNulls) n++;
   return n;
+}
+
+// BITWISE_SYMBOLS spells each integer bitwise operator node (spec/design/functions.md §2.1).
+export const BITWISE_SYMBOLS: Readonly<Record<BitwiseFuncName, string>> = {
+  bitand: "&",
+  bitor: "|",
+  bitxor: "#",
+  bitnot: "~",
+  shl: "<<",
+  shr: ">>",
+};
+
+export function isBitwiseFunc(func: ScalarFuncName): func is BitwiseFuncName {
+  switch (func) {
+    case "bitand":
+    case "bitor":
+    case "bitxor":
+    case "bitnot":
+    case "shl":
+    case "shr":
+      return true;
+    default:
+      return false;
+  }
+}
+
+// evalBitwise is an integer bitwise operator on two's-complement values at the width of result
+// (functions.md §2.1). It never raises: a shift masks its count and drops the bits shifted out, an
+// i16 shift running at 32 bits and then truncating. b is ignored by the complement.
+export function evalBitwise(
+  func: BitwiseFuncName,
+  a: bigint,
+  b: bigint,
+  result: ScalarType,
+): bigint {
+  switch (func) {
+    case "bitand":
+      return a & b;
+    case "bitor":
+      return a | b;
+    case "bitxor":
+      return a ^ b;
+    case "bitnot":
+      return ~a;
+    case "shl":
+    case "shr": {
+      if (result === "i64") {
+        const n = b & 63n;
+        return func === "shl" ? BigInt.asIntN(64, a << n) : a >> n;
+      }
+      const n = Number(b & 31n);
+      const v = func === "shl" ? Number(a) << n : Number(a) >> n;
+      return BigInt(result === "i16" ? (v << 16) >> 16 : v);
+    }
+  }
 }

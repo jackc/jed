@@ -1,0 +1,280 @@
+# DELETE … USING (spec/design/grammar.md §64). Oracle-checked against PostgreSQL 18.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, types.i32, types.text, dml.update, dml.delete, dml.returning, dml.returning_old_new, query.join_inner, query.table_alias, query.qualified_column, dml.target_alias, dml.delete_using, dml.with_clause, query.cte, query.cte_data_modifying, query.derived_table, query.values, query.cross_join, ddl.foreign_key, ddl.view, dml.view_write, dml.insert_on_conflict, ddl.generated_column, ddl.generated_column_virtual, dml.merge, query.aggregates, types.boolean, expr.coalesce
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i32, c text)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')
+
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, w i32)
+
+statement ok
+INSERT INTO u VALUES (1, 100), (3, 300), (4, 400)
+
+query IITII rowsort
+DELETE FROM t USING u WHERE u.id = t.id RETURNING *
+----
+1
+10
+a
+1
+100
+3
+30
+c
+3
+300
+
+query IIT nosort
+SELECT * FROM t ORDER BY id
+----
+2
+20
+b
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c') ON CONFLICT DO NOTHING
+
+query ITI rowsort
+DELETE FROM t AS x USING u y JOIN u z ON z.id = y.id + 1 WHERE y.id = x.id RETURNING x.id, x.c, z.w
+----
+3
+c
+400
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c') ON CONFLICT DO NOTHING
+
+query I rowsort
+DELETE FROM t USING u WHERE u.id > t.id RETURNING t.id
+----
+1
+2
+3
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c') ON CONFLICT DO NOTHING
+
+query I rowsort
+WITH k(n) AS (VALUES (1), (2)) DELETE FROM t USING k WHERE k.n = t.id RETURNING id
+----
+1
+2
+
+query IIT nosort
+SELECT * FROM t ORDER BY id
+----
+3
+30
+c
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c') ON CONFLICT DO NOTHING
+
+query I rowsort
+DELETE FROM t USING u RETURNING t.id
+----
+1
+2
+3
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c') ON CONFLICT DO NOTHING
+
+query I rowsort
+DELETE FROM t USING u WHERE u.id = 77 RETURNING t.id
+----
+
+statement ok
+CREATE TABLE ch (id i32 PRIMARY KEY, p i32 REFERENCES t ON DELETE CASCADE)
+
+statement ok
+INSERT INTO ch VALUES (1, 1), (2, 2), (3, 3)
+
+statement ok
+DELETE FROM t USING u WHERE u.id = t.id AND u.w = 100
+
+query II nosort
+SELECT * FROM ch ORDER BY id
+----
+2
+2
+3
+3
+
+statement ok
+CREATE TABLE r (id i32 PRIMARY KEY, p i32 REFERENCES t)
+
+statement ok
+INSERT INTO r VALUES (1, 3)
+
+statement error 23503
+DELETE FROM t USING u WHERE u.id = t.id
+
+statement ok
+CREATE VIEW big AS SELECT id FROM t WHERE id > 2
+
+query I rowsort
+DELETE FROM big USING u WHERE big.id = 2 RETURNING big.id
+----
+
+statement error 42712
+DELETE FROM t USING t
+
+statement error 42P01
+DELETE FROM t AS x USING u WHERE t.id = u.id
+
+statement error 42702
+DELETE FROM t USING u WHERE id = 1
+
+statement error 42804
+DELETE FROM t USING u WHERE u.w
+
+statement error 42P01
+DELETE FROM t USING nope
+
+statement error 42601
+DELETE FROM t USING
+
+query IIT nosort
+SELECT * FROM t ORDER BY id
+----
+2
+20
+b
+3
+30
+c
+
+# A DELETE has no new row, so new.* is NULL, a virtual generated column's expression included; a clause word
+# is not a target alias.
+statement ok
+CREATE TABLE vg (id i32 PRIMARY KEY, a i32, v i32 GENERATED ALWAYS AS (10 / coalesce(a, 0)) VIRTUAL, st i32 GENERATED ALWAYS AS (coalesce(a, 0) + 1) STORED)
+
+statement ok
+INSERT INTO vg (id, a) VALUES (2, 5), (4, 2), (6, 1), (8, 10)
+
+query IIII nosort
+DELETE FROM vg USING (VALUES (2)) x(k) WHERE vg.id = x.k RETURNING old.v, new.v, new.st, v
+----
+2
+NULL
+NULL
+2
+
+query IIII nosort
+MERGE INTO vg USING (VALUES (4)) x(k) ON vg.id = x.k WHEN MATCHED THEN DELETE RETURNING old.v, new.v, new.st, v
+----
+5
+NULL
+NULL
+5
+
+query IIII nosort
+MERGE INTO vg USING (VALUES (9, 5)) x(k, a) ON vg.id = x.k WHEN NOT MATCHED THEN INSERT (id, a) VALUES (x.k, x.a) RETURNING old.v, old.st, new.v, new.st
+----
+NULL
+NULL
+2
+6
+
+statement error 42601
+DELETE FROM vg ORDER
+
+statement error 42601
+DELETE FROM vg LIMIT
+
+statement error 42601
+UPDATE vg ORDER SET a = 1
+
+query I nosort
+SELECT count(*) FROM vg
+----
+3
+
+# Both versions of an updated row exist, NOT NULL column or not.
+statement ok
+CREATE TABLE nn (a i32, g i32 GENERATED ALWAYS AS (coalesce(a, 1) * 2) VIRTUAL)
+
+statement ok
+INSERT INTO nn (a) VALUES (1), (2)
+
+query III nosort
+UPDATE nn SET a = 5 FROM (VALUES (1)) s(v) WHERE a = v RETURNING old.g, new.g, g
+----
+2
+10
+10
+
+query III nosort
+MERGE INTO nn USING (VALUES (5)) s(v) ON a = v WHEN MATCHED THEN UPDATE SET a = 6 RETURNING old.g, new.g, g
+----
+10
+12
+12
+
+query II nosort
+DELETE FROM nn USING (VALUES (2)) s(v) WHERE a = v RETURNING old.g, new.g
+----
+4
+NULL
+
+# A view's computed columns follow the row version too.
+statement ok
+CREATE TABLE vb (id i32 PRIMARY KEY, a i32)
+
+statement ok
+CREATE VIEW vw AS SELECT id, a, coalesce(a, 5) AS c, a IS NULL AS n, 'k' AS k FROM vb
+
+query TTTIBT nosort
+INSERT INTO vw (id, a) VALUES (1, 1), (2, 2), (3, 3) RETURNING old.c::text, old.n::text, old.k, new.c, new.n, new.k
+----
+NULL
+NULL
+NULL
+1
+false
+k
+NULL
+NULL
+NULL
+2
+false
+k
+NULL
+NULL
+NULL
+3
+false
+k
+
+query TTTI nosort
+DELETE FROM vw WHERE id = 1 RETURNING new.c::text, new.n::text, new.k, old.c
+----
+NULL
+NULL
+NULL
+1
+
+query TTTI nosort
+DELETE FROM vw USING (VALUES (2)) x(i) WHERE id = i RETURNING new.c::text, new.n::text, new.k, old.c
+----
+NULL
+NULL
+NULL
+2
+
+query TTTT rowsort
+MERGE INTO vw USING (VALUES (3), (30)) x(i) ON id = i WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, i) RETURNING old.c::text, old.k, new.c::text, new.k
+----
+3
+k
+NULL
+NULL
+NULL
+NULL
+30
+k

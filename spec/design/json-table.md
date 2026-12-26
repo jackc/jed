@@ -91,7 +91,9 @@ its de-escaped content; any other member is its exact sub-text (a container keep
 and key order, a number its spelling — `1e2` stays `1e2`, so it is not an integer's input text). A
 `json` column takes that sub-text verbatim, except that a string member is re-quoted from its
 de-escaped content; a `jsonb` column parses it (inner duplicate keys collapse); every other column
-type reads the text through its input function. A `jsonb` document has no source text: a container
+type reads the text through its input function. A value takes its column's
+type modifier as a stored value does, not as an explicit cast does: a string too long for `varchar(n)` or
+`char(n)` is `22001` unless the excess is spaces. A `jsonb` document has no source text: a container
 member is its canonical rendering and a number is `numeric` (`1e2` is `100`)
 (`spec/conformance/suites/json/json_record.test`). The `_to_*` forms take the shape from the C0 `AS (…)` list, and a missing member →
 SQL NULL. The `populate_*` forms take the shape from the composite type of the first argument —

@@ -1001,7 +1001,7 @@ func coerceArrayElementText(tok string, elem colType, iz *inputZone) (Value, err
 func coerceRecordTextToValue(text string, ct colType, iz *inputZone) (Value, error) {
 	malformed := func() error {
 		return newError(InvalidTextRepresentation,
-			fmt.Sprintf("malformed record literal: %q for type %s", text, ct.Name))
+			fmt.Sprintf("malformed record literal: \"%s\" for type %s", text, ct.Name))
 	}
 	tokens, ok := parseRecordTokens(text)
 	if !ok || len(tokens) != len(ct.Fields) {

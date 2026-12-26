@@ -818,7 +818,7 @@ export function hostCodecError(typeName: string, codec: string): Error | null {
   if (c === null) {
     return engineError(
       "undefined_function",
-      `host type ${typeName}: type codec ${JSON.stringify(codec)} does not exist`,
+      `host type ${typeName}: type codec "${codec}" does not exist`,
     );
   }
   if (!c.row.host) {

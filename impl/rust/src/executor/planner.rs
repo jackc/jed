@@ -57,7 +57,7 @@ impl Engine {
         // WHILE later ones are still being pushed, the build runs in FROM order, recording each
         // finalized relation in `finalized` (a synthetic table by INDEX, holding no borrow that would
         // block a later push); the persistent `rels`/scope is assembled from `finalized` afterwards.
-        let written_items: Vec<&TableRef> = sel
+        let written_refs: Vec<&TableRef> = sel
             .from
             .iter()
             .chain(sel.joins.iter().map(|j| &j.table))
@@ -65,11 +65,11 @@ impl Engine {
         // A base name that resolves to a VIEW (after a CTE, a catalog relation, and a table —
         // spec/design/views.md §4) is the equivalent derived table `(<definition>) AS <label>
         // (<columns>)`, planned in the isolated view scope below.
-        let view_items: Vec<Option<(TableRef, String, ViewSite)>> = written_items
+        let view_items: Vec<Option<(TableRef, String, ViewSite)>> = written_refs
             .iter()
             .map(|t| self.view_reference(t, ctes))
             .collect::<Result<_>>()?;
-        let from_items: Vec<&TableRef> = written_items
+        let from_items: Vec<&TableRef> = written_refs
             .iter()
             .zip(&view_items)
             .map(|(w, v)| v.as_ref().map_or(*w, |(tref, _, _)| tref))
@@ -190,7 +190,7 @@ impl Engine {
                                 self.plan_view_reference(
                                     view_name,
                                     body,
-                                    written_items[i],
+                                    written_refs[i],
                                     *site,
                                     ptypes,
                                 )
@@ -353,7 +353,7 @@ impl Engine {
                             // under a column alias list on the reference too.
                             if let Some((_, view_name, _)) = &view_items[i] {
                                 row_names = self
-                                    .relation_view(written_items[i].db.as_deref(), view_name)
+                                    .relation_view(written_refs[i].db.as_deref(), view_name)
                                     .map(|v| RowNames::View(&v.columns));
                             }
                             let mut table =
@@ -807,7 +807,7 @@ impl Engine {
                     cte: fr.src.cte(),
                     db: fr.db.clone(),
                     layer: None,
-                    nullable: fr.nullable,
+                    presence: RowPresence::extendable(fr.nullable),
                     row_names: fr.row_names,
                     join_hidden: fr.join_hidden.clone(),
                 })
@@ -877,6 +877,7 @@ impl Engine {
                             sub_rels: Vec::new(),
                             star: None,
                             storage_collation: false,
+                            view_body: false,
                             subquery_derivs: Default::default(),
                             bindings: None,
                             host_probes: Default::default(),
@@ -923,6 +924,7 @@ impl Engine {
                             sub_rels: Vec::new(),
                             star: None,
                             storage_collation: false,
+                            view_body: false,
                             subquery_derivs: Default::default(),
                             bindings: None,
                             host_probes: Default::default(),
@@ -1037,7 +1039,7 @@ impl Engine {
                                     cte: None,
                                     db: None,
                                     layer: None,
-                                    nullable: false,
+                                    presence: RowPresence::Always,
                                     row_names: None,
                                     join_hidden: None,
                                 })
@@ -1051,6 +1053,7 @@ impl Engine {
                             sub_rels: Vec::new(),
                             star: None,
                             storage_collation: false,
+                            view_body: false,
                             subquery_derivs: Default::default(),
                             bindings: None,
                             host_probes: Default::default(),
@@ -1086,6 +1089,7 @@ impl Engine {
                             sub_rels: sub_rels_within(&group_subs, seg, k + 1),
                             star: None,
                             storage_collation: false,
+                            view_body: false,
                             subquery_derivs: Default::default(),
                             bindings: None,
                             host_probes: Default::default(),
@@ -1122,6 +1126,7 @@ impl Engine {
                 sub_rels: sub_rels_within(&group_subs, 0, usize::MAX),
                 star: Some(star),
                 storage_collation: false,
+                view_body: false,
                 subquery_derivs: Default::default(),
                 bindings: None,
                 host_probes: Default::default(),
@@ -1146,7 +1151,7 @@ impl Engine {
             // A column key keeps its real row slot (`group_keys` holds its flat index); an expression key
             // is MATERIALIZED — its node collected into `group_exprs` and evaluated per row into a
             // synthetic column `input_width + k` whose index is the master key. `group_key_exprs` records
-            // each master key's canonical AST (`Some` for expression keys) so a matching projection /
+            // each master key's identity (`Some` for expression keys) so a matching projection /
             // HAVING / ORDER BY expression resolves to its synthetic slot. The whole-row equality bucket
             // machinery (`resolved_sets`, GROUPING SETS) is unchanged — it works on master key indices.
             let expanded = expand_group_by(&sel.group_by)?;
@@ -1156,11 +1161,16 @@ impl Engine {
             let mut group_exprs: Vec<RExpr> = Vec::new();
             let mut group_expr_types: Vec<ResolvedType> = Vec::new();
             let mut resolved_sets: Vec<Vec<usize>> = Vec::with_capacity(expanded.len());
+            let group_cols = match expanded.iter().all(Vec::is_empty) {
+                true => None,
+                false => Some(OutputCols::new(&scope, &sel.items, ptypes)?),
+            };
             for set in &expanded {
                 outline(|| -> Result<()> {
                     let mut idxs: Vec<usize> = Vec::with_capacity(set.len());
                     for key in set {
-                        let idx = match resolve_group_term(&scope, key, &sel.items, ptypes)? {
+                        let cols = group_cols.as_ref().expect("a grouping key");
+                        let idx = match resolve_group_term(&scope, key, cols, ptypes)? {
                             GroupKeyResolved::Column(idx) => {
                                 // `json` has no equality operator (PG ships no hash/btree opclass —
                                 // spec/design/json.md §5), so GROUP BY a json column is 42883. jsonb groups.
@@ -1182,14 +1192,15 @@ impl Engine {
                                 }
                                 idx
                             }
-                            GroupKeyResolved::Expr(rexpr, ty, canon) => {
+                            GroupKeyResolved::Expr {
+                                node,
+                                ty,
+                                key: ident,
+                                deriv,
+                            } => {
                                 // Grouping is byte equality, but an indeterminate key is still 42P21
                                 // (spec/design/collation.md §1 "A sort or grouping target").
-                                if ty.collatable() {
-                                    reject_indeterminate_target(&derive_collation(
-                                        &scope, &canon,
-                                    )?)?;
-                                }
+                                reject_indeterminate_target(&deriv)?;
                                 if !ty.equatable() {
                                     return Err(EngineError::new(
                                         SqlState::UndefinedFunction,
@@ -1201,23 +1212,18 @@ impl Engine {
                                     .no_hint()
                                     .with_position(key.location().0));
                                 }
-                                // Reuse an identical expression key already registered (`GROUP BY a+b, a+b`);
-                                // a bare enclosing-query column key is matched by the column it names,
-                                // whatever its spelling (query.group_by_correlated).
-                                let outer = match rexpr {
-                                    RExpr::OuterColumn { level, index } => Some((level, index)),
-                                    _ => None,
+                                // Reuse an identical key already registered (`GROUP BY a+b, a+b`).
+                                let same = |gk: &Option<GroupKeyExpr>| {
+                                    gk.as_ref().is_some_and(|(k, _)| *k == ident)
                                 };
-                                match group_key_exprs.iter().position(|gk| {
-                                    matches!(gk, Some((e, _, o)) if *e == canon || (outer.is_some() && *o == outer))
-                                }) {
+                                match group_key_exprs.iter().position(same) {
                                     Some(p) => group_keys[p],
                                     None => {
                                         let synth = input_width + group_exprs.len();
-                                        group_exprs.push(rexpr);
+                                        group_exprs.push(node);
                                         group_expr_types.push(ty.clone());
                                         group_keys.push(synth);
-                                        group_key_exprs.push(Some((canon, ty, outer)));
+                                        group_key_exprs.push(Some((ident, ty)));
                                         synth
                                     }
                                 }
@@ -1372,12 +1378,15 @@ impl Engine {
                     &sel.distinct_on
                 };
             let (
-                mut projections,
-                mut column_names,
-                mut column_types,
-                mut column_derivs,
-                mut column_decls,
-            ) = resolve_projections(&scope, items_ref, &mut agg_ctx, ptypes)?;
+                (
+                    mut projections,
+                    mut column_names,
+                    mut column_types,
+                    mut column_derivs,
+                    mut column_decls,
+                ),
+                written_items,
+            ) = resolve_select_list(&scope, items_ref, &mut agg_ctx, ptypes)?;
             // The rest runs in its own frame: the projection's subqueries recurse through the call
             // above, so that recursion carries only this prefix (spec/design/cost.md §7.1).
             outline(|| -> Result<Box<SelectPlan>> {
@@ -1464,6 +1473,7 @@ impl Engine {
                 {
                     return Err(distinct_json_error(
                         &sel.items,
+                        written_items.as_deref(),
                         i,
                         &column_types[i].type_name(),
                     ));
@@ -1584,13 +1594,18 @@ impl Engine {
                 // sort (the ORDER BY plus any appended ON keys) and the dedup-key count. The appended keys
                 // resolve in the loop below like any other key.
                 let written_order_len = order_by_ref.len();
+                let out_cols = if order_by_ref.is_empty() && distinct_on_ref.is_empty() {
+                    OutputCols::none()
+                } else {
+                    OutputCols::new(&scope, items_ref, ptypes)?
+                };
                 let distinct_on_effective;
                 let mut distinct_on = 0usize;
                 let order_by_ref: &[OrderKey] = if distinct_on_ref.is_empty() {
                     order_by_ref
                 } else {
                     let (effective, n) =
-                        distinct_on_order(order_by_ref, distinct_on_ref, items_ref, &scope)?;
+                        distinct_on_order(order_by_ref, distinct_on_ref, &out_cols, &scope)?;
                     distinct_on = n;
                     distinct_on_effective = effective;
                     &distinct_on_effective
@@ -1598,7 +1613,7 @@ impl Engine {
                 // A key naming a whole-row reference sorts by that record's value (grammar.md §15).
                 let whole_row_effective;
                 let order_by_ref: &[OrderKey] =
-                    match whole_row_order_keys(order_by_ref, items_ref, &scope)? {
+                    match whole_row_order_keys(order_by_ref, &out_cols, &scope)? {
                         Some(keys) => {
                             whole_row_effective = keys;
                             &whole_row_effective
@@ -1613,116 +1628,32 @@ impl Engine {
                     outline(|| -> Result<()> {
                         // Classify the key into a row slot (a column / ordinal-to-column) or a source expression
                         // (a general expression, or an ordinal pointing at a computed projection).
-                        enum Target<'a> {
-                            Slot(Resolved),
-                            Expr(&'a Expr),
-                        }
+                        let mut field_coll = None;
                         let target = if let Some(ord) = key.ordinal {
-                            // An ordinal indexes the select list by 1-based position; out of `[1, ncols]` is 42P10.
-                            let ncols = match items_ref {
-                                SelectItems::All(_) => scope.width() as i64,
-                                SelectItems::Items(its) => its.len() as i64,
-                            };
-                            if ord < 1 || ord > ncols {
-                                return Err(EngineError::new(
-                                    SqlState::InvalidColumnReference,
-                                    format!("ORDER BY position {ord} is not in select list"),
-                                ));
-                            }
-                            let pos = (ord - 1) as usize;
-                            match items_ref {
-                                SelectItems::All(_) => Target::Slot(Resolved::Local(pos)),
-                                SelectItems::Items(its) => match &its[pos].expr {
-                                    Expr::Column(name, _) => {
-                                        Target::Slot(scope.resolve_bare(name)?)
-                                    }
-                                    Expr::QualifiedColumn {
-                                        qualifier, name, ..
-                                    } => Target::Slot(scope.resolve_qualified(qualifier, name)?),
-                                    // An ordinal at a computed item sorts by that item's value (grammar.md §10).
-                                    e => Target::Expr(e),
-                                },
-                            }
+                            // An ordinal is a 1-based output column position (grammar.md §10).
+                            out_cols.target(out_cols.at_position(ord, "ORDER BY")?, &scope)?
                         } else if let Some(e) = &key.expr {
-                            Target::Expr(e)
+                            let (e, coll) = field_key(&scope, e);
+                            field_coll = coll;
+                            expr_target(&scope, e)?
                         } else if let Some(q) = &key.qualifier {
                             // A qualified key (`t.a`) is always an input column — never an output alias (PG; §10).
-                            Target::Slot(scope.resolve_qualified_at(q, &key.column, key.pos)?)
+                            ColTarget::Slot(scope.resolve_qualified_at(q, &key.column, key.pos)?)
                         } else {
-                            // A bare name resolves an OUTPUT column (an `AS` alias or an item's derived name) BEFORE
-                            // an input column — PostgreSQL's SQL92 rule (grammar.md §10). A match routes the item
-                            // EXACTLY like the same ORDER BY ordinal (a plain column to a slot, a computed item to a
-                            // materialized key); no match falls through to the FROM scope, the prior behavior.
-                            match order_alias_match(items_ref, &key.column, &scope)? {
-                                Some(Expr::Column(name, _)) => {
-                                    Target::Slot(scope.resolve_bare(name)?)
+                            // A bare name resolves an OUTPUT column (an `AS` alias or a derived name) BEFORE
+                            // an input column — PostgreSQL's SQL92 rule (grammar.md §10). A match routes
+                            // EXACTLY like the same ORDER BY ordinal (a plain column to a slot, a computed
+                            // item to a materialized key); no match falls through to the FROM scope.
+                            match out_cols.named(&key.column, &scope)? {
+                                Some(i) => out_cols.target(i, &scope)?,
+                                None => {
+                                    ColTarget::Slot(scope.resolve_bare_at(&key.column, key.pos)?)
                                 }
-                                Some(Expr::QualifiedColumn {
-                                    qualifier, name, ..
-                                }) => Target::Slot(scope.resolve_qualified(qualifier, name)?),
-                                Some(e) => Target::Expr(e),
-                                None => Target::Slot(scope.resolve_bare_at(&key.column, key.pos)?),
                             }
                         };
 
                         match target {
-                            Target::Slot(r @ (Resolved::Outer { .. } | Resolved::Layer { .. })) => {
-                                // A correlated (outer) column ORDER BY key — the local sort row has no slot for an
-                                // enclosing-query column, so materialize it as an OuterColumn expression evaluated per
-                                // row against the outer-row environment (query.order_by_correlated), exactly like a
-                                // general-expression key. PostgreSQL accepts it (a degenerate constant leading key).
-                                // A column of a view being written through is its column or select item (views.md
-                                // §15.2), also an outer value here.
-                                if !scope.column_of(r).ty.equatable() {
-                                    return Err(order_operator_error(
-                                        &scope.column_of(r).ty.canonical_name(),
-                                    ));
-                                }
-                                let coll = match &key.collation {
-                                    Some(name) => {
-                                        if !scope.column_of(r).ty.is_collatable() {
-                                            return Err(type_error(format!(
-                                                "collations are not supported by type {}",
-                                                scope.column_of(r).ty.canonical_name()
-                                            )));
-                                        }
-                                        resolve_collation_name(scope.catalog, name)?
-                                    }
-                                    None => column_collation(&scope, r)?,
-                                };
-                                let node = match r {
-                                    Resolved::Outer { level, index } => {
-                                        RExpr::OuterColumn { level, index }
-                                    }
-                                    Resolved::Layer { level, rel, col } => {
-                                        resolve_layer_ref(
-                                            &scope,
-                                            &AggCtx::Forbidden,
-                                            level,
-                                            rel,
-                                            col,
-                                            &key.column,
-                                        )?
-                                        .0
-                                    }
-                                    Resolved::Local(_) => unreachable!("matched above"),
-                                };
-                                let k = order_exprs.len();
-                                order_exprs.push(node);
-                                order.push(SortKey {
-                                    col: ORDER_EXPR_BASE + k,
-                                    descending: key.descending,
-                                    nulls_first: key.nulls_first,
-                                    collation: coll,
-                                });
-                            }
-                            Target::Slot(r) => {
-                                let idx = match r {
-                                    Resolved::Local(i) => i,
-                                    Resolved::Outer { .. } | Resolved::Layer { .. } => {
-                                        unreachable!("the outer slot is handled above")
-                                    }
-                                };
+                            ColTarget::Slot(r) => {
                                 // `json` has no ordering operator (PG ships no btree opclass — json.md §5): ORDER BY
                                 // a json column is 42883. jsonb IS orderable (its btree total order, §5).
                                 if !scope.column_of(r).ty.equatable() {
@@ -1733,7 +1664,7 @@ impl Engine {
                                 // The sort key's collation (collation.md §1/§7). An explicit `COLLATE` must be on a
                                 // text / text[] column (42804) and name a loaded collation ("C" → byte order, else 42704);
                                 // absent a clause, the key inherits the column's frozen (implicit) collation.
-                                let coll = match &key.collation {
+                                let coll = match key.collation.as_deref().or(field_coll) {
                                     Some(name) => {
                                         if !scope.column_of(r).ty.is_collatable() {
                                             return Err(type_error(format!(
@@ -1745,36 +1676,62 @@ impl Engine {
                                     }
                                     None => column_collation(&scope, r)?,
                                 };
-                                // A virtual generated column sorts by its expansion, a materialized key
-                                // (generated-columns.md §5.1), under the grouping rule (§5.4).
-                                if is_virtual_at(&scope, idx) {
-                                    let octx = if is_agg {
-                                        AggCtx::Collect {
-                                            group_keys: group_keys.clone(),
-                                            group_key_exprs: group_key_exprs.clone(),
-                                            specs: Vec::new(),
-                                            grouping_specs: Vec::new(),
+                                // A column with no slot in the row being sorted is a materialized key,
+                                // under the grouping rule: a virtual generated column's expansion
+                                // (generated-columns.md §5.1), an enclosing query's column, evaluated per
+                                // row against the outer-row environment (query.order_by_correlated), and a
+                                // column of a view being written through (views.md §15.2).
+                                let idx = match r {
+                                    Resolved::Local(i) if !is_virtual_at(&scope, i) => i,
+                                    _ => {
+                                        let octx = if is_agg {
+                                            AggCtx::Collect {
+                                                group_keys: group_keys.clone(),
+                                                group_key_exprs: group_key_exprs.clone(),
+                                                specs: Vec::new(),
+                                                grouping_specs: Vec::new(),
+                                            }
+                                        } else {
+                                            AggCtx::Forbidden
+                                        };
+                                        let name = scope.column_of(r).name.clone();
+                                        let mut node =
+                                            resolve_column_ref(&scope, &octx, r, &name)?.0;
+                                        // One execution sees one value of an enclosing query's column.
+                                        // As a select item its expansion is charged there, not again
+                                        // for a key that cannot reorder the rows.
+                                        if let Resolved::Outer { level, index } = r
+                                            && is_virtual_at(scope.ancestor(level), index)
+                                            && !matches!(node, RExpr::Column(_))
+                                            && out_cols.has_column(
+                                                r,
+                                                key.collation.as_deref().or(field_coll),
+                                                &scope,
+                                            )
+                                        {
+                                            node = RExpr::ConstNull;
                                         }
-                                    } else {
-                                        AggCtx::Forbidden
-                                    };
-                                    let name = scope.column_at(idx).name.clone();
-                                    let node = collect_column(&scope, &octx, idx, &name)?.0;
-                                    let k = order_exprs.len();
-                                    order_exprs.push(node);
-                                    order.push(SortKey {
-                                        col: ORDER_EXPR_BASE + k,
-                                        descending: key.descending,
-                                        nulls_first: key.nulls_first,
-                                        collation: coll,
-                                    });
-                                    return Ok(());
-                                }
+                                        let k = order_exprs.len();
+                                        order_exprs.push(node);
+                                        order.push(SortKey {
+                                            col: ORDER_EXPR_BASE + k,
+                                            descending: key.descending,
+                                            nulls_first: key.nulls_first,
+                                            collation: coll,
+                                        });
+                                        return Ok(());
+                                    }
+                                };
                                 let slot = if is_agg {
-                                    group_keys
-                                        .iter()
-                                        .position(|&gk| gk == idx)
-                                        .ok_or_else(|| grouping_error_column(&key.column))?
+                                    group_keys.iter().position(|&gk| gk == idx).ok_or_else(
+                                        || {
+                                            grouping_error_column(if key.expr.is_some() {
+                                                &scope.column_at(idx).name
+                                            } else {
+                                                &key.column
+                                            })
+                                        },
+                                    )?
                                 } else {
                                     idx
                                 };
@@ -1785,7 +1742,7 @@ impl Engine {
                                     collation: coll,
                                 });
                             }
-                            Target::Expr(e) => {
+                            ColTarget::Expr(e) => {
                                 // Resolve the key expression in the SAME context the projection used, so a window
                                 // function / GROUPING() / aggregate it contains collects into the shared specs and
                                 // references the same placeholders (rebased together after this loop — grammar.md §10):
@@ -2004,46 +1961,29 @@ impl Engine {
                 // is projected, an ordinal (which names a select-list item by position), or a general expression
                 // that STRUCTURALLY matches a select-list item. Otherwise 42P10 (matching PostgreSQL). Aliases
                 // are invisible to ORDER BY (§8), so an aliased bare column still counts as projecting it. A
-                // `SELECT DISTINCT *` projects every column, so the restriction never bites.
-                if sel.distinct
-                    && sel.distinct_on.is_empty()
-                    && !sel.order_by.is_empty()
-                    && let SelectItems::Items(items) = items_ref
-                {
-                    let mut projected: HashSet<usize> = HashSet::new();
-                    for it in items {
-                        let idx = match &it.expr {
-                            Expr::Column(name, _) => match scope.resolve_bare(name) {
-                                Ok(Resolved::Local(i)) => Some(i),
-                                _ => None,
-                            },
-                            Expr::QualifiedColumn {
-                                qualifier, name, ..
-                            } => match scope.resolve_qualified(qualifier, name) {
-                                Ok(Resolved::Local(i)) => Some(i),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(i) = idx {
-                            projected.insert(i);
-                        }
-                    }
+                // star projects the columns it expands to.
+                if sel.distinct && sel.distinct_on.is_empty() && !sel.order_by.is_empty() {
                     let in_list = |key: &OrderKey| -> bool {
                         if key.ordinal.is_some() {
                             return true;
                         }
                         if let Some(e) = &key.expr {
-                            return items.iter().any(|it| &it.expr == e);
+                            let (inner, coll) = field_key(&scope, e);
+                            if let Ok(ColTarget::Slot(r)) = expr_target(&scope, inner) {
+                                let coll = key.collation.as_deref().or(coll);
+                                return out_cols.has_column(r, coll, &scope);
+                            }
+                            return out_cols.iter().any(|c| match c {
+                                OutputCol::Item(it) => &it.expr == e,
+                                OutputCol::Field(f) => f == e,
+                                OutputCol::Column(_) => false,
+                            });
                         }
                         // A bare name that binds an output column (an alias / derived name) names a
                         // select-list item by definition, so it is projected (the alias form, §10). Any
                         // ambiguity was already raised in the resolution loop above, so `Ok(Some(_))` is safe.
                         if key.qualifier.is_none()
-                            && matches!(
-                                order_alias_match(items_ref, &key.column, &scope),
-                                Ok(Some(_))
-                            )
+                            && matches!(out_cols.named(&key.column, &scope), Ok(Some(_)))
                         {
                             return true;
                         }
@@ -2051,7 +1991,7 @@ impl Engine {
                             Some(q) => scope.resolve_qualified(q, &key.column),
                             None => scope.resolve_bare(&key.column),
                         };
-                        matches!(r, Ok(Resolved::Local(i)) if projected.contains(&i))
+                        r.is_ok_and(|r| out_cols.has_column(r, key.collation.as_deref(), &scope))
                     };
                     if !order_by_ref.iter().all(in_list) {
                         return Err(EngineError::new(
@@ -2189,6 +2129,7 @@ impl Engine {
                         column_types,
                         column_derivs,
                         column_decls,
+                        written_items,
                         distinct: sel.distinct && distinct_on == 0,
                         distinct_on,
                         limit: resolve_row_count(self, sel.limit, true, ptypes)?,
@@ -2262,7 +2203,7 @@ impl Engine {
                     && set.specs.len() == terms.len()
                     && terms.iter().all(|e| matches!(e, RExpr::Compare {
                         op: CmpOp::Eq, lhs, rhs, kreg: None, ..
-                    } if matches!(lhs.as_ref(), RExpr::Column(_)) && matches!(rhs.as_ref(), RExpr::ConstInt(_))))
+                    } if matches!(lhs.as_ref(), RExpr::Column(_)) && matches!(rhs.as_ref(), RExpr::ConstInt(_, _))))
                 {
                     plan.filter = PlanFilter::new(None);
                 }
@@ -2274,7 +2215,7 @@ impl Engine {
                     && request.is_empty()
                     && !self.view_tracing()
                     && let Some(candidate) =
-                        self.group_before_join(sel, &plan, &scope.rels, &written_items)
+                        self.group_before_join(sel, &plan, &scope.rels, &written_refs)
                 {
                     plan = candidate;
                 }
@@ -2426,7 +2367,10 @@ impl Engine {
                         } else {
                             plan.joins[j - 1].kind
                         };
-                        rel.nullable = matches!(kind, JoinKind::Left | JoinKind::Full);
+                        rel.presence = RowPresence::extendable(matches!(
+                            kind,
+                            JoinKind::Left | JoinKind::Full
+                        ));
                         if matches!(kind, JoinKind::Right | JoinKind::Full) {
                             break;
                         }
@@ -2586,8 +2530,8 @@ fn join_transform(scope: &Scope, e: &RExpr) -> Option<JoinTransform> {
             kreg: None,
         } if result.is_integer() => {
             let (i, n, reverse) = match (lhs.as_ref(), rhs.as_ref()) {
-                (RExpr::Column(i), RExpr::ConstInt(c)) => (*i, *c, false),
-                (RExpr::ConstInt(c), RExpr::Column(i)) => (*i, *c, true),
+                (RExpr::Column(i), RExpr::ConstInt(c, _)) => (*i, *c, false),
+                (RExpr::ConstInt(c, _), RExpr::Column(i)) => (*i, *c, true),
                 _ => return None,
             };
             if !matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
@@ -3065,21 +3009,22 @@ fn locate_srf_error(e: EngineError, tref: &TableRef) -> EngineError {
     }
 }
 
-/// SELECT DISTINCT over a non-equatable (`json`, …) output column `i` (42883), reported at that select item when the
-/// list has no `*` expansion to shift the columns (spec/design/error-fields.md §10.2). Cold and out of
+/// SELECT DISTINCT over a non-equatable (`json`, …) output column `i` (42883), reported
+/// at its select item when it has one (spec/design/error-fields.md §10.2). Cold and out of
 /// line, so the planner's frame stays within the stack budget (cost.md §7.1).
 #[cold]
 #[inline(never)]
-fn distinct_json_error(items: &SelectItems, i: usize, type_name: &str) -> EngineError {
+fn distinct_json_error(
+    items: &SelectItems,
+    written_items: Option<&[Option<usize>]>,
+    i: usize,
+    type_name: &str,
+) -> EngineError {
     let at = match items {
-        SelectItems::Items(items)
-            if !items.iter().any(|it| {
-                matches!(it.expr, Expr::QualifiedStar { .. } | Expr::FieldStar { .. })
-            }) =>
-        {
-            items.get(i).map_or(SrcPos::NONE, |it| it.expr.location())
+        SelectItems::Items(items) => {
+            written_item(items, written_items, i).map_or(SrcPos::NONE, |it| it.expr.location())
         }
-        _ => SrcPos::NONE,
+        SelectItems::All(_) => SrcPos::NONE,
     };
     EngineError::new(
         SqlState::UndefinedFunction,
@@ -3119,61 +3064,59 @@ fn at_order_key(e: EngineError, key: &OrderKey) -> EngineError {
 /// of the identity.
 #[derive(PartialEq)]
 enum SortKeyIdentity<'a> {
-    Column((u8, usize, usize, usize), Option<&'a str>),
+    Column(Resolved, Option<&'a str>),
     Expr(&'a Expr, Option<&'a str>),
+}
+
+/// A sort key's expression and its trailing `COLLATE`, split apart when what it wraps is a field of a
+/// whole-row reference: that is a column key, whose collation stands beside it (grammar.md §15).
+fn field_key<'e>(scope: &Scope, e: &'e Expr) -> (&'e Expr, Option<&'e str>) {
+    if let Expr::Collate {
+        inner, collation, ..
+    } = e
+        && let Expr::FieldAccess { base, field } = inner.as_ref()
+        && scope.whole_row_field(base, field).is_some()
+    {
+        return (inner, Some(collation));
+    }
+    (e, None)
 }
 
 /// Classify one key the way the ORDER BY resolution loop targets it, with `clause` naming the
 /// clause in its ordinal and ambiguity errors (`ORDER BY` / `DISTINCT ON`, as PostgreSQL words them).
 fn sort_key_identity<'a>(
     key: &'a OrderKey,
-    items: &'a SelectItems,
+    cols: &'a OutputCols,
     scope: &Scope,
     clause: &str,
 ) -> Result<SortKeyIdentity<'a>> {
-    let id = |r: Resolved| match r {
-        Resolved::Local(i) => (0, i, 0, 0),
-        Resolved::Outer { level, index } => (1, level, index, 0),
-        Resolved::Layer { level, rel, col } => (2, level, rel, col),
-    };
     let coll = key.collation.as_deref();
-    let item_identity = |e: &'a Expr| -> Result<SortKeyIdentity<'a>> {
-        Ok(match e {
-            Expr::Column(name, _) => SortKeyIdentity::Column(id(scope.resolve_bare(name)?), coll),
-            Expr::QualifiedColumn {
-                qualifier, name, ..
-            } => SortKeyIdentity::Column(id(scope.resolve_qualified(qualifier, name)?), coll),
-            e => SortKeyIdentity::Expr(e, coll),
+    let output = |i: usize| -> Result<SortKeyIdentity<'a>> {
+        Ok(match cols.target(i, scope)? {
+            ColTarget::Slot(r) => SortKeyIdentity::Column(r, coll),
+            ColTarget::Expr(e) => SortKeyIdentity::Expr(e, coll),
         })
     };
     if let Some(ord) = key.ordinal {
-        let ncols = match items {
-            SelectItems::All(_) => scope.width() as i64,
-            SelectItems::Items(its) => its.len() as i64,
-        };
-        if ord < 1 || ord > ncols {
-            return Err(EngineError::new(
-                SqlState::InvalidColumnReference,
-                format!("{clause} position {ord} is not in select list"),
-            )
-            .with_position(key.location().0));
-        }
-        let pos = (ord - 1) as usize;
-        return match items {
-            SelectItems::All(_) => Ok(SortKeyIdentity::Column(id(Resolved::Local(pos)), coll)),
-            SelectItems::Items(its) => item_identity(&its[pos].expr),
-        };
+        let i = cols
+            .at_position(ord, clause)
+            .map_err(|e| e.with_position(key.location().0))?;
+        return output(i);
     }
     if let Some(e) = &key.expr {
-        return Ok(SortKeyIdentity::Expr(e, coll));
+        let (e, field_coll) = field_key(scope, e);
+        return Ok(match expr_target(scope, e)? {
+            ColTarget::Slot(r) => SortKeyIdentity::Column(r, coll.or(field_coll)),
+            ColTarget::Expr(e) => SortKeyIdentity::Expr(e, coll),
+        });
     }
     if let Some(q) = &key.qualifier {
         return Ok(SortKeyIdentity::Column(
-            id(scope.resolve_qualified_at(q, &key.column, key.pos)?),
+            scope.resolve_qualified_at(q, &key.column, key.pos)?,
             coll,
         ));
     }
-    let alias = order_alias_match(items, &key.column, scope).map_err(|e| {
+    let alias = cols.named(&key.column, scope).map_err(|e| {
         if e.state == SqlState::AmbiguousColumn {
             EngineError::new(
                 SqlState::AmbiguousColumn,
@@ -3185,9 +3128,9 @@ fn sort_key_identity<'a>(
         }
     })?;
     match alias {
-        Some(e) => item_identity(e),
+        Some(i) => output(i),
         None => Ok(SortKeyIdentity::Column(
-            id(scope.resolve_bare_at(&key.column, key.pos)?),
+            scope.resolve_bare_at(&key.column, key.pos)?,
             coll,
         )),
     }
@@ -3201,7 +3144,7 @@ fn sort_key_identity<'a>(
 pub(crate) fn distinct_on_order(
     order_by: &[OrderKey],
     on: &[OrderKey],
-    items: &SelectItems,
+    cols: &OutputCols,
     scope: &Scope,
 ) -> Result<(Vec<OrderKey>, usize)> {
     let mismatch = |key: &OrderKey| {
@@ -3213,11 +3156,11 @@ pub(crate) fn distinct_on_order(
     };
     let mut on_ids = Vec::with_capacity(on.len());
     for key in on {
-        on_ids.push(sort_key_identity(key, items, scope, "DISTINCT ON")?);
+        on_ids.push(sort_key_identity(key, cols, scope, "DISTINCT ON")?);
     }
     let mut order_ids = Vec::with_capacity(order_by.len());
     for key in order_by {
-        order_ids.push(sort_key_identity(key, items, scope, "ORDER BY")?);
+        order_ids.push(sort_key_identity(key, cols, scope, "ORDER BY")?);
     }
     let mut matched = vec![false; on.len()];
     let mut skipped = false;
@@ -3259,29 +3202,28 @@ pub(crate) fn distinct_on_order(
 /// sorts by the record value, as in PostgreSQL.
 fn whole_row_order_keys(
     keys: &[OrderKey],
-    items: &SelectItems,
+    cols: &OutputCols,
     scope: &Scope,
 ) -> Result<Option<Vec<OrderKey>>> {
     let mut out: Option<Vec<OrderKey>> = None;
     for (k, key) in keys.iter().enumerate() {
-        let name = if let Some(ord) = key.ordinal {
-            match items {
-                SelectItems::Items(its) if ord >= 1 && (ord as usize) <= its.len() => {
-                    match &its[ord as usize - 1].expr {
-                        Expr::Column(name, _) => name.clone(),
-                        _ => continue,
-                    }
-                }
-                _ => continue,
+        let col = if let Some(ord) = key.ordinal {
+            match cols.at_position(ord, "ORDER BY") {
+                Ok(i) => Some(i),
+                Err(_) => continue,
             }
         } else if key.expr.is_none() && key.qualifier.is_none() {
-            match order_alias_match(items, &key.column, scope)? {
-                Some(Expr::Column(name, _)) => name.clone(),
-                Some(_) => continue,
-                None => key.column.clone(),
-            }
+            cols.named(&key.column, scope)?
         } else {
             continue;
+        };
+        let name = match col.map(|i| cols.col(i)) {
+            Some(OutputCol::Item(it)) => match &it.expr {
+                Expr::Column(name, _) => name.clone(),
+                _ => continue,
+            },
+            Some(_) => continue,
+            None => key.column.clone(),
         };
         if !scope.is_record_whole_row(&name) {
             continue;

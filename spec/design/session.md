@@ -401,7 +401,8 @@ holds them on the session and the engine mechanically enforces them. One privile
 kind, exactly PG's:
 
 - **Tables** — the four DML privileges **`SELECT`**, **`INSERT`**, **`UPDATE`**, **`DELETE`** (PG's
-  table privileges, minus the ones jed has no feature for — `TRUNCATE`/`TRIGGER`/`REFERENCES`).
+  table privileges, minus `TRIGGER` and `REFERENCES`, which jed has no feature for, and `TRUNCATE`,
+  whose statement needs `DELETE` instead: it removes the same rows).
 - **Functions** — a single **`EXECUTE`** privilege (PG's function privilege).
 
 The session expresses authorization in three layers — the analogue of `GRANT … ON ALL TABLES`
@@ -442,6 +443,9 @@ default-off + per-function `grant`"; a *deny-list* is "default-on + per-function
   reads and writes a table needs both privileges: `UPDATE t SET … WHERE …` requires `UPDATE` *and*
   `SELECT` on `t`; a bare `INSERT INTO t VALUES …` (no read) requires only `INSERT`. `INSERT … ON
   CONFLICT … DO UPDATE` also requires `UPDATE` (and, through its conflict target, `SELECT`).
+  `UPDATE … FROM` and `DELETE … USING` require `SELECT` on the target beside the write privilege, as
+  `MERGE` does, and `SELECT` on their source tables. `TRUNCATE` requires `DELETE` on every table it
+  empties, those `CASCADE` adds included.
 - **`EXECUTE`** on every **named function** the statement calls. Built-in *operators* are **not**
   gated — they are pure and unavoidable (CLAUDE.md §13); the function privilege is most useful for
   pinning determinism (revoke `uuidv4`/`now()`) or disabling set-returning functions. Every

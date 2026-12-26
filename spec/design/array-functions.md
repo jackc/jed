@@ -398,8 +398,8 @@ hand-written `resolve_concat`.
 declarations backed by `array_cat` / `array_append` / `array_prepend`, and jed does the same. It is
 the surface's one grammar change:
 
-- **Lexer** — a `||` token, one operator run ([grammar.md §4](grammar.md)); a lone `|` is a
-  generic operator, `42883` (jed has no bitwise-or).
+- **Lexer** — a `||` token, one operator run ([grammar.md §4](grammar.md)); a lone `|` is
+  bitwise or ([functions.md](functions.md) §2.1).
 - **Precedence** — a new `parse_concat` rung between the comparison level (35) and the additive
   level (40), so `precedence = 37`. This matches PostgreSQL's "any other operator" rung: `||` binds
   **tighter than the comparisons** (`a || b = c` is `(a || b) = c`) and **looser than `+`/`-`**, and

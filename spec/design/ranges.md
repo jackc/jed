@@ -67,8 +67,8 @@ SELECT * FROM reservations WHERE span @> 7 AND during && tsrange('2020-01-01','2
 - **Declarable + storable from R2; keyable since the range-PK slice.** A range is a valid
   `PRIMARY KEY` / ordered (btree) secondary index / `UNIQUE` key / FK target — its
   order-preserving `range-bounds` key ([encoding.md §2.11](encoding.md)) mirrors the §6 total
-  order (the first *container* key). A range column `DEFAULT` stays `0A000` (the array narrowing,
-  §8), and point-lookup pushdown is **deferred** (a range PK/index `WHERE k = …` full-scans +
+  order (the first *container* key). A range column takes a `DEFAULT` (§8).
+  Point-lookup pushdown is **deferred** (a range PK/index `WHERE k = …` full-scans +
   residual-filters); a PG-style GiST/SP-GiST range index is a deferred follow-on (§10).
 
 ## 2. The open type system — `Type { Scalar | Composite | Array | Range }`
@@ -108,8 +108,8 @@ layout in [../fileformat/format.md](../fileformat/format.md), landed R2):
 
 - **A new `type_code = 17` ("range").** Codes 1–13 were then the scalars, 14 composite, 15 array,
   16 `date`; **17** was the next free. The full column entry is `type_code = 17 ‖ flags ‖ element
-  reference` — the `type_code`, then the **column flags byte** (bit1 `not_null`; bits 0/2/3
-  reserved 0, since a range column carries no `DEFAULT` this slice — §8), then the element's
+  reference` — the `type_code`, then the **column flags byte** (bit1 `not_null`; bits 0/2
+  reserved 0, bit3 set when it has a `DEFAULT` — §8), then the element's
   **type reference** (`format_version` 74, [../fileformat/format.md](../fileformat/format.md) *Type
   reference*): `26 ‖ u16 type_index ‖ i32 −1`, the directory entry one of the six element types
   (`i32`, `i64`, `decimal`, `timestamp`, `timestamptz`, `date`). Through v73 it was a single
@@ -278,14 +278,13 @@ result always):
   a NULL element bound passed to a constructor means **infinite** on that side, not NULL — PG:
   `int4range(NULL, 5)` is `(,5)`, not NULL (range-functions.md RF2 pins this).
 
-## 8. A key (since the range-PK slice), no DEFAULT — staged narrowings
+## 8. A key (since the range-PK slice) — staged narrowings
 
 A range **is** a valid `PRIMARY KEY` / ordered (btree) secondary index / `UNIQUE` key / FK
 target via its order-preserving `range-bounds` key ([encoding.md §2.11](encoding.md)) — the
 first *container* key, recursing into the element codec with empty/±∞/inclusivity framing that
-mirrors the §6 total order. Two narrowings remain (the array narrowings verbatim, CLAUDE.md §4;
-array.md §1/§8): a range-typed column `DEFAULT` is still **`0A000`** (bar a bare `DEFAULT NULL`, the
-same as no default — composite.md §12), and a **GIN** index over a
+mirrors the §6 total order. A range column takes a `DEFAULT` ([constraints.md](constraints.md) §2,
+`format_version` 92). One narrowing remains: a **GIN** index over a
 range column is **`0A000`** (a range is not a GIN element — that is a GiST job, §10). Two
 deliberate scopings on the *key*, both relaxable: **point-lookup pushdown is deferred** (a range
 PK/index `WHERE k = …` is correct via full-scan + residual filter, just unindexed — the

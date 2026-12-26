@@ -12,11 +12,17 @@
 
 use super::*;
 
-/// A general-expression `GROUP BY` key (aggregates.md §15): its canonical AST, its resolved type, and
-/// — when the key is a bare enclosing-query column (query.group_by_correlated) — that column's
-/// `(level, index)`, so every spelling of the same outer column (`x`, `o.x`) matches it, as PostgreSQL
-/// matches grouping expressions by the resolved column.
-pub(crate) type GroupKeyExpr = (Expr, ResolvedType, Option<(usize, usize)>);
+/// A materialized `GROUP BY` key (aggregates.md §15): what it is and its resolved type.
+pub(crate) type GroupKeyExpr = (GroupKey, ResolvedType);
+
+/// What a materialized grouping key is, and so what reads its slot, as PostgreSQL matches grouping
+/// expressions: a column (a virtual generated one, or an enclosing query's) by which column it is,
+/// whatever its spelling and never by its name; anything else by its canonical AST.
+#[derive(Clone, PartialEq)]
+pub(crate) enum GroupKey {
+    Column(Resolved),
+    Expr(Expr),
+}
 
 /// The aggregate-resolution context threaded through `resolve`.
 pub(crate) enum AggCtx {
@@ -30,7 +36,7 @@ pub(crate) enum AggCtx {
     /// projection evaluates against is `[group_key_values…, aggregate_results…]`.
     Collect {
         group_keys: Vec<usize>,
-        /// Parallel to `group_keys`: for each master grouping key, `Some((canonical AST, type))` if
+        /// Parallel to `group_keys`: for each master grouping key, `Some((identity, type))` if
         /// it is a general **expression** key (`GROUP BY a + b`, aggregates.md §15) — so a projection
         /// / HAVING / ORDER BY expression that structurally matches it resolves to that group's
         /// synthetic slot — or `None` for a plain **column** key (matched by the column path instead).

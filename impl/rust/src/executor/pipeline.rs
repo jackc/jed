@@ -537,7 +537,7 @@ impl IntegerInput {
                 ColType::Scalar(t) if t.is_integer() => Some(Self::Column(*i, *t)),
                 _ => None,
             },
-            RExpr::ConstInt(n) => Some(Self::Literal(*n)),
+            RExpr::ConstInt(n, _) => Some(Self::Literal(*n)),
             _ => None,
         }
     }
@@ -592,7 +592,7 @@ impl IntegerPredicate {
         else {
             return None;
         };
-        let RExpr::ConstInt(n) = &**rhs else {
+        let RExpr::ConstInt(n, _) = &**rhs else {
             return None;
         };
         Some((lhs, Self { op: *op, rhs: *n }))
@@ -648,7 +648,7 @@ impl IntegerProjection {
                 kreg: None,
             } if result.is_integer()
                 && (matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
-                    || matches!((op, &**rhs), (ArithOp::Div | ArithOp::Mod, RExpr::ConstInt(n)) if *n != 0 && *n != -1)) =>
+                    || matches!((op, &**rhs), (ArithOp::Div | ArithOp::Mod, RExpr::ConstInt(n, _)) if *n != 0 && *n != -1)) =>
             {
                 Some(Self {
                     left: IntegerInput::bind(lhs, types)?,

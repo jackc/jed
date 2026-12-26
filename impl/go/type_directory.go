@@ -238,7 +238,7 @@ func (w *typeDirWriter) ref(out []byte, id typeDirIdent, tm int32, useCode, useW
 	} else if u.ident != id && w.err == nil {
 		// One file records one identity per name (layout-classes.md §13.8 item 2): a statement that
 		// adds a use of a registered type while the file holds an unavailable one of that name fails.
-		w.err = newError(CollationVersionMismatch, fmt.Sprintf("type %q is not available: the database records another component, version or layout for it", id.name))
+		w.err = newError(CollationVersionMismatch, fmt.Sprintf("type \"%s\" is not available: the database records another component, version or layout for it", id.name))
 	}
 	useWidth = dirWidth(useCode, useWidth)
 	if tm >= 0 && (useCode != id.classCode || useWidth != id.width) {
@@ -247,7 +247,7 @@ func (w *typeDirWriter) ref(out []byte, id typeDirIdent, tm int32, useCode, useW
 		}
 		p := typeDirPair{typmod: tm, classCode: useCode, width: useWidth}
 		if prev, ok := u.pairs[tm]; ok && prev != p && w.err == nil {
-			w.err = newError(CollationVersionMismatch, fmt.Sprintf("type %q is not available: the database records two classes for one type modifier", id.name))
+			w.err = newError(CollationVersionMismatch, fmt.Sprintf("type \"%s\" is not available: the database records two classes for one type modifier", id.name))
 		}
 		u.pairs[tm] = p
 	}
@@ -594,7 +594,7 @@ func (ld *typeDirLoad) resolve(s *typeDirSlot) error {
 		if !hostClassCodeOK[s.classCode] {
 			// A placeholder holds a value form a host may claim (format.md *Load*); from format 83
 			// a host may claim every class, so no entry reaches here.
-			return newError(CollationVersionMismatch, fmt.Sprintf("type %q is not available: %s", s.name, reason))
+			return newError(CollationVersionMismatch, fmt.Sprintf("type \"%s\" is not available: %s", s.name, reason))
 		}
 		s.entry = ld.placeholder(s, reason)
 		return nil
@@ -604,7 +604,7 @@ func (ld *typeDirLoad) resolve(s *typeDirSlot) error {
 	case e == nil:
 		s.entry = ld.placeholder(s, "it is not registered")
 	case e.componentID != s.componentID || e.version != s.version:
-		s.entry = ld.placeholder(s, fmt.Sprintf("the database was written with component %q version %d, but component %q version %d is registered",
+		s.entry = ld.placeholder(s, fmt.Sprintf("the database was written with component \"%s\" version %d, but component \"%s\" version %d is registered",
 			s.componentID, s.version, e.componentID, e.version))
 	case entryDirIdent(e) != s.typeDirIdent:
 		s.entry = ld.placeholder(s, fmt.Sprintf("the database was written with layout %s, but layout %s is registered",

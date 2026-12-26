@@ -1,0 +1,48 @@
+# The record functions store a member under its column's type modifier (spec/design/json-table.md): an
+# overlong string is 22001, not cut. Oracle-checked against PostgreSQL 18.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, types.i32, types.text, func.json_record, func.json_populate, types.json, types.jsonb, types.varchar_length, types.bpchar, types.decimal, types.array, types.composite
+
+statement error 22001
+SELECT * FROM jsonb_to_record('{"a":"abcdef"}') AS x(a varchar(3))
+
+statement error 22001
+SELECT * FROM json_to_record('{"a":"abcdef"}') AS x(a char(3))
+
+statement error 22001
+SELECT * FROM jsonb_to_recordset('[{"a":"ab"},{"a":"abcd"}]') AS x(a varchar(3))
+
+query TI nosort
+SELECT a, length(a) FROM jsonb_to_record('{"a":"abc   "}') AS x(a varchar(3))
+----
+abc
+3
+
+query TI nosort
+SELECT format('[%s]', b), length(b) FROM jsonb_to_record('{"b":"ab"}') AS x(b char(3))
+----
+[ab ]
+2
+
+query D nosort
+SELECT * FROM jsonb_to_record('{"a":123.456}') AS x(a numeric(5,2))
+----
+123.46
+
+statement error 22003
+SELECT * FROM jsonb_to_record('{"a":12345.678}') AS x(a numeric(5,2))
+
+statement ok
+CREATE TYPE rt AS (a varchar(3), n i32)
+
+statement error 22001
+SELECT * FROM jsonb_populate_record(NULL::rt, '{"a":"abcdef"}')
+
+statement error 22001
+SELECT * FROM json_populate_recordset(NULL::rt, '[{"a":"abcdef"}]')
+
+query TI nosort
+SELECT * FROM jsonb_populate_record(NULL::rt, '{"a":"abc","n":4}')
+----
+abc
+4

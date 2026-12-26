@@ -76,25 +76,6 @@ test("range canonical name and aliases", () => {
   assert.ok(msg.includes("i32range"), `message names i32range: ${msg}`);
 });
 
-// The staged `0A000` narrowing PostgreSQL does NOT share that REMAINS after range became a key (R4):
-// a range DEFAULT (PG accepts it outright — spec/design/ranges.md §8). A range PRIMARY KEY /
-// ordered index / UNIQUE now work (oracle-clean, types/range.test) — PG also allows them via its
-// range btree opclass. This remaining case is jed-stricter, so it cannot live in the oracle-clean
-// corpus.
-test("range narrowings are 0A000", () => {
-  const db = dbWith([]);
-  assert.equal(
-    errCode(() => db.execute("CREATE TABLE b (id i32 PRIMARY KEY, r i32range DEFAULT '[1,5)')")),
-    "0A000",
-  );
-  db.execute("CREATE TABLE t (id i32 PRIMARY KEY, r i32range)");
-  // A range ordered (btree) index now WORKS (the range-bounds key, encoding.md §2.11) — a positive
-  // check that the former 0A000 narrowing is lifted.
-  db.execute("CREATE INDEX ri ON t (r)");
-  // INSERT … SELECT into a range column of the same range type now works too (oracle-clean in
-  // dml/insert_select_container.test).
-});
-
 // A type modifier on a range-typed composite field is `0A000`, like one on a range column — a
 // deliberate divergence (PostgreSQL raises `42601`), so it cannot live in the oracle corpus. The
 // agreeing range-field behavior is types/composite_range_field.test.
@@ -151,21 +132,9 @@ test("range constructor divergences", () => {
 });
 
 // The range BOOLEAN operators (RF3) — the error cases the oracle corpus (which only carries
-// value-producing rows) cannot express, plus the one real divergence (spec/design/range-functions.md
-// §3). The agreeing value behavior of all eight operators lives in expr/range_operators.test.
-test("range operator divergences", () => {
+// value-producing rows) does not hold (spec/design/range-functions.md §3). The agreeing value behavior of all eight operators lives in expr/range_operators.test.
+test("range operator errors", () => {
   const db = memDb().session();
-  // THE divergence: jed has no integer bit-shift, so the `<<` / `>>` tokens are RANGE-only. An
-  // integer `<<` / `>>` is "operator does not exist" (42883) — PostgreSQL would compute a bit shift
-  // (5 << 2 = 20). A documented divergence (jed owns its surface), so it cannot live in the corpus.
-  assert.equal(
-    errCode(() => db.execute("SELECT 5 << 2")),
-    "42883",
-  );
-  assert.equal(
-    errCode(() => db.execute("SELECT 5 >> 2")),
-    "42883",
-  );
   // A range operator pairs only with a range over the SAME element type (this AGREES with PG's
   // "operator does not exist" 42883, but an error row is awkward in the value-oriented corpus).
   assert.equal(

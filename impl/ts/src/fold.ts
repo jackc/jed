@@ -13,6 +13,7 @@ import { EngineError } from "./errors.ts";
 import { evalExpr } from "./eval.ts";
 import { type EvalEnv, type RExpr, valueToRExpr } from "./executor.ts";
 import { payloadBytes } from "./memsize.ts";
+import { rank, type ScalarType } from "./types.ts";
 import type { Value } from "./value.ts";
 
 // FOLD_COST_LIMIT bounds one fold attempt's evaluation work (planner.md §3.7). An attempt that
@@ -48,11 +49,42 @@ function foldNode(e: RExpr, env: EvalEnv): RExpr {
       v = null;
     }
     if (v !== null && !foldReservedScalar(m) && foldValueInDomain(v) && foldSizeOk(e, v)) {
-      return valueToRExpr(v);
+      const c = valueToRExpr(v);
+      return c.kind === "constInt" ? { ...c, ty: foldedIntType(e) } : c;
     }
     if (prep !== null) prep.charged = charged;
   }
   return pruneArms(foldConnective(e));
+}
+
+// foldedIntType is the type of an integer constant e folded to, where the node or its operands carry
+// it. CASE, COALESCE and GREATEST / LEAST take the widest of their operands'.
+function foldedIntType(e: RExpr): ScalarType | undefined {
+  switch (e.kind) {
+    case "cast":
+      return e.target;
+    case "neg":
+    case "arith":
+      return e.result;
+    case "scalarFunc":
+      return e.result ?? undefined;
+    case "case":
+      return widestIntType([...e.arms.map((arm) => arm.result), e.els]);
+    case "coalesce":
+    case "greatestLeast":
+      return widestIntType(e.args);
+    default:
+      return undefined;
+  }
+}
+
+function widestIntType(operands: RExpr[]): ScalarType | undefined {
+  let widest: ScalarType | undefined;
+  for (const o of operands) {
+    if (o.kind !== "constInt" || o.ty === undefined) continue;
+    if (widest === undefined || rank(o.ty) > rank(widest)) widest = o.ty;
+  }
+  return widest;
 }
 
 // foldChildren folds every child of e (bottom-up) in place. A subquery body is resolved — and
@@ -75,6 +107,7 @@ function foldChildren(e: RExpr, env: EvalEnv): void {
     case "not":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       e.operand = f(e.operand);
       return;

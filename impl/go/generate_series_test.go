@@ -148,3 +148,60 @@ func TestGenerateSeriesDeferredAndBadCalls(t *testing.T) {
 		}
 	}
 }
+
+// TestGenerateSeriesTimestampCost: a timestamp series charges one generated_row per element, and a
+// timestamptz one also the timezone units of its calendar steps (functions.md §10); a series that never
+// passes stop — an infinite start, a step of no effect — ends at the cost ceiling mid-generation.
+func TestGenerateSeriesTimestampCost(t *testing.T) {
+	t.Parallel()
+	db := mustSession(memDB(), SessionOptions{MaxCost: 1000})
+	for sql, want := range map[string]int64{
+		"SELECT * FROM generate_series(timestamp '2024-01-01', timestamp '2024-01-05', interval '1 day')":                    10,
+		"SELECT * FROM generate_series(timestamptz '2024-01-01 0:00Z', timestamptz '2024-01-05 0:00Z', interval '1 day')":    15,
+		"SELECT * FROM generate_series(timestamptz '2024-01-01 0:00Z', timestamptz '2024-01-05 0:00Z', interval '24 hours')": 10,
+	} {
+		o, err := queryOutcome(db, sql, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		if o.Cost != want {
+			t.Errorf("%s: cost %d, want %d", sql, o.Cost, want)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT * FROM generate_series(timestamp '-infinity', timestamp '2024-01-01', interval '1 day')",
+		"SELECT * FROM generate_series(timestamptz 'infinity', timestamptz 'infinity', interval '1 mon')",
+		"SELECT * FROM generate_series(timestamp '2024-01-31', timestamp '2024-02-01', interval '1 mon -29 days')",
+		"SELECT * FROM generate_series(timestamp '2024-01-01', timestamp '2999-01-01', interval '1 us')",
+	} {
+		if got := genErrCode(t, db, sql); got != "54P01" {
+			t.Errorf("%s: got %s, want 54P01", sql, got)
+		}
+	}
+}
+
+// TestGenerateSeriesTimestampParams: an untyped parameter takes its slot's type from the typed
+// arguments, timestamptz when neither bound is typed.
+func TestGenerateSeriesTimestampParams(t *testing.T) {
+	t.Parallel()
+	db := mustSession(memDB(), SessionOptions{})
+	day := int64(86_400_000_000)
+	iv := IntervalValue(Interval{Days: 1})
+	for _, c := range []struct {
+		sql  string
+		args []Value
+		kind ValueKind
+	}{
+		{"SELECT * FROM generate_series(timestamp '1970-01-01', $1, $2)", []Value{TimestampValue(2 * day), iv}, ValTimestamp},
+		{"SELECT * FROM generate_series($1, $2, interval '1 day')", []Value{TimestamptzValue(0), TimestamptzValue(2 * day)}, ValTimestamptz},
+		{"SELECT * FROM generate_series($1, $2, $3, $4)", []Value{TimestamptzValue(0), TimestamptzValue(2 * day), iv, TextValue("UTC")}, ValTimestamptz},
+	} {
+		o, err := queryOutcome(db, c.sql, c.args)
+		if err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		if len(o.Rows) != 3 || o.Rows[2][0].kind != c.kind || o.Rows[2][0].num != 2*day {
+			t.Errorf("%s: got %v", c.sql, o.Rows)
+		}
+	}
+}

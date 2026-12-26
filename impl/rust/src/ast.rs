@@ -59,8 +59,11 @@ pub enum Statement {
     With(WithQuery),
     Update(Update),
     Delete(Delete),
-    /// `MERGE INTO … USING … ON … WHEN …` (spec/design/merge.md).
+    /// `MERGE INTO … USING … ON … WHEN …` (spec/design/merge.md), and a joined `UPDATE … FROM` /
+    /// `DELETE … USING` (spec/design/grammar.md §64) — see [`Merge::origin`].
     Merge(Merge),
+    /// `TRUNCATE` (spec/design/grammar.md §65).
+    Truncate(Truncate),
     /// `EXPLAIN [ANALYZE] <statement>` — render the planner's chosen plan for the inner statement
     /// instead of running it (spec/design/explain.md). `inner` is the wrapped statement, restricted
     /// by the parser to a query (`SELECT` / set operation / `WITH`, including writable `WITH`) or DML
@@ -499,14 +502,15 @@ pub struct IndexPredicate {
     pub expr: Expr,
 }
 
-/// `DROP INDEX [db.]<name>` — remove one secondary index (spec/design/indexes.md §2). `db` names
-/// the database (`main`, `temp`, or a host attachment — attached-databases.md §3); unqualified, the
-/// name resolves in the session's temporary domain, then `main`. Missing → 42704; a table's name →
-/// 42809; an unknown database → 42P01.
+/// `DROP INDEX [IF EXISTS] [db.]<name> [, …] [CASCADE | RESTRICT]` — remove secondary indexes
+/// (spec/design/indexes.md §2, grammar.md §30), all or none. Each name is its database qualifier
+/// (`main`, `temp`, or a host attachment — attached-databases.md §3) and the name; unqualified, it
+/// resolves in the session's temporary domain, then `main`. Missing → 42704 unless `if_exists`; a
+/// table's name → 42809; an unknown database → 42P01. The trailing keyword changes nothing.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DropIndex {
-    pub db: Option<String>,
-    pub name: String,
+    pub names: Vec<(Option<String>, String)>,
+    pub if_exists: bool,
 }
 
 /// The object kind a `REINDEX` names (spec/design/indexes.md §10). `SCHEMA` is refused 0A000 by
@@ -1252,7 +1256,8 @@ pub enum InsertValue {
     Expr(Box<Expr>),
 }
 
-/// `UPDATE <table> SET <col> = <expr> [, ...] [WHERE <expr>]`. Each assignment's
+/// `UPDATE <table> [[AS] alias] SET <col> = <expr> [, ...] [WHERE <expr>]`; one with a `FROM` list is
+/// a [`Merge`] (spec/design/grammar.md §64). Each assignment's
 /// right-hand side is evaluated against the *pre-update* row (so `SET a = b, b = a`
 /// swaps). Assigning a PRIMARY KEY column re-keys the row — the storage key is recomputed
 /// and the row moves (see the executor). The WHERE expression must resolve to boolean.
@@ -1264,6 +1269,9 @@ pub struct Update {
     /// The optional database qualifier on the target (`UPDATE reports.t SET …`), like
     /// [`TableRef::db`] (spec/design/attached-databases.md §3). `None` = implicit scope.
     pub db: Option<String>,
+    /// The optional target alias (`AS` optional — spec/design/grammar.md §64); it replaces the
+    /// table's name as the target's qualifier in every clause.
+    pub alias: Option<String>,
     pub assignments: Vec<Assignment>,
     pub filter: Option<Expr>,
     /// The optional terminal `RETURNING` clause (spec/design/grammar.md §32): project each
@@ -1281,14 +1289,18 @@ pub struct Assignment {
     pub column: String,
     /// The target name's character position (spec/design/error-fields.md §10.2).
     pub pos: SrcPos,
+    /// The field of `column` a dotted target names (`SET col.f = …`; the first of several), which is
+    /// not supported (spec/design/grammar.md §64).
+    pub field: Option<String>,
     /// `true` for the `SET column = DEFAULT` form (standalone UPDATE and ON CONFLICT DO UPDATE).
     /// The `value` field is a parser placeholder in that case and is never resolved.
     pub is_default: bool,
     pub value: Expr,
 }
 
-/// `DELETE FROM <table> [WHERE <expr>]`. No WHERE deletes every row; the WHERE
-/// expression must resolve to boolean.
+/// `DELETE FROM <table> [[AS] alias] [WHERE <expr>]`; one with a `USING` list is a [`Merge`]
+/// (spec/design/grammar.md §64). No WHERE deletes every row; the WHERE expression must resolve to
+/// boolean.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Delete {
     pub table: String,
@@ -1297,6 +1309,8 @@ pub struct Delete {
     /// The optional database qualifier on the target (`DELETE FROM reports.t …`), like
     /// [`TableRef::db`] (spec/design/attached-databases.md §3). `None` = implicit scope.
     pub db: Option<String>,
+    /// The optional target alias, like [`Update::alias`].
+    pub alias: Option<String>,
     pub filter: Option<Expr>,
     /// The optional terminal `RETURNING` clause (spec/design/grammar.md §32): project each
     /// deleted row's OLD values.
@@ -1310,8 +1324,13 @@ pub struct Delete {
 /// `MERGE INTO target [[AS] alias] USING source ON condition when_clause+ [RETURNING …]`
 /// (spec/design/merge.md). The source is carried as the query `SELECT * FROM source_ref` it is
 /// evaluated as (§3), so CTE references, privileges, and planning see an ordinary query.
+///
+/// It is also a joined `UPDATE … FROM` / `DELETE … USING` (spec/design/grammar.md §64): the MERGE of
+/// the FROM list ON its WHERE (TRUE without one) with one unconditional WHEN MATCHED clause.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Merge {
+    /// The statement this was written as.
+    pub origin: MergeOrigin,
     pub table: String,
     /// The target name's character position (spec/design/error-fields.md §10.2).
     pub table_pos: SrcPos,
@@ -1331,6 +1350,37 @@ pub struct Merge {
     pub clauses: Vec<MergeClause>,
     /// The optional terminal `RETURNING` clause (merge.md §7).
     pub returning: Option<ReturningClause>,
+}
+
+/// The statement a [`Merge`] was written as. For `Update` and `Delete` (spec/design/grammar.md §64) a
+/// target row matched by several source rows is changed once, by the first matched pair; RETURNING
+/// `*` lists the target's columns first and `merge_action()` is refused; every label of the source
+/// list differs from the target's; and EXPLAIN's root is `Update <table>` / `Delete <table>`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MergeOrigin {
+    Merge,
+    Update,
+    Delete,
+}
+
+/// `TRUNCATE [TABLE] [ONLY] name [*] [, …] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE |
+/// RESTRICT]` (spec/design/grammar.md §65). `ONLY` and `*` mean nothing and are not kept.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Truncate {
+    /// The listed tables in written order (at least one; a name may repeat).
+    pub targets: Vec<TruncateTarget>,
+    pub restart_identity: bool,
+    pub cascade: bool,
+}
+
+/// One listed table of a [`Truncate`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TruncateTarget {
+    pub table: String,
+    /// The name's character position (spec/design/error-fields.md §10.2).
+    pub table_pos: SrcPos,
+    /// The optional database qualifier, like [`Update::db`].
+    pub db: Option<String>,
 }
 
 /// Which joined rows a `WHEN` clause applies to (merge.md §4).
@@ -1804,6 +1854,14 @@ pub struct SetOp {
     pub offset: Option<RowCount>,
 }
 
+/// What an `IS [NOT] TRUE | FALSE | UNKNOWN` tests for (spec/design/grammar.md §66).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BooleanTest {
+    True,
+    False,
+    Unknown,
+}
+
 /// A `LIMIT` / `OFFSET` count (spec/design/grammar.md §9): a non-negative integer literal, or a
 /// bind parameter `$n` (1-based) typed `i64` and read at plan time from the bound value — NULL is no
 /// limit / offset 0, a negative value is 2201W / 2201X.
@@ -1822,7 +1880,7 @@ pub enum CteBody {
     Insert(Box<Insert>),
     Update(Box<Update>),
     Delete(Box<Delete>),
-    /// A `MERGE` (spec/design/merge.md §1).
+    /// A `MERGE` (spec/design/merge.md §1), or a joined UPDATE / DELETE (grammar.md §64).
     Merge(Box<Merge>),
 }
 
@@ -1904,9 +1962,10 @@ pub struct WithQuery {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SelectItems {
-    /// `*` — every column; the position of the written `*` (views.md §5).
+    /// `*` alone — every column; the position of the written `*` (views.md §5).
     All(StarPos),
-    /// Projected expressions, one per output column.
+    /// Select items, one per output column but for the stars (`*`, `t.*`, `(c).*`), which each
+    /// expand in place.
     Items(Vec<SelectItem>),
 }
 
@@ -2008,7 +2067,13 @@ pub enum Expr {
     /// projection list (where `*` expands); in any scalar expression position it is 42601.
     FieldStar {
         base: Box<Expr>,
+        /// The `*` token's position (views.md §5); invisible to equality.
+        pos: StarPos,
     },
+    /// A bare `*` beside other select items (`SELECT *, a + 1`, spec/design/grammar.md §8): every
+    /// column, expanded in place. A `*` that is the whole list is [`SelectItems::All`]. Valid only in
+    /// a SELECT/RETURNING projection list.
+    Star(StarPos),
     /// Whole-relation expansion `t.*` (spec/design/grammar.md §15) — expands the FROM relation
     /// labeled `qualifier` into one output column per column, in catalog order. Like bare `*` but
     /// for a single named relation, and (unlike bare `*`) MIXABLE with other select items
@@ -2118,6 +2183,13 @@ pub enum Expr {
     },
     IsNull {
         operand: Box<Expr>,
+        negated: bool,
+    },
+    /// `operand IS [NOT] TRUE | FALSE | UNKNOWN` (spec/design/grammar.md §66): a boolean test, never
+    /// NULL. A non-boolean operand is 42804.
+    IsBoolean {
+        operand: Box<Expr>,
+        test: BooleanTest,
         negated: bool,
     },
     /// `operand IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT] [(WITH|WITHOUT) UNIQUE [KEYS]]` — the
@@ -2397,6 +2469,16 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// The relation this expression, the base of a `(rel).name` or `(rel).*`, labels as a whole-row
+    /// reference: a bare name that is no column in scope (`is_column`). `(rel).name` is then exactly
+    /// `rel.name`, and `(rel).*` `rel.*` (spec/design/grammar.md §15).
+    pub(crate) fn whole_row_label(&self, is_column: impl Fn(&str) -> bool) -> Option<&str> {
+        match self {
+            Expr::Column(name, _) if !is_column(name) => Some(name),
+            _ => None,
+        }
+    }
+
     /// The expression's location for an error that names the whole expression — PostgreSQL's
     /// `exprLocation`, the leftmost character the expression was written at, its folded grouping
     /// parentheses excluded (spec/design/error-fields.md §10.2). `SrcPos::NONE` when jed did not
@@ -2447,7 +2529,9 @@ impl Expr {
             }
             Expr::Collate { inner, .. } => inner.location(),
             Expr::FieldAccess { base, .. } | Expr::Subscript { base, .. } => base.location(),
-            Expr::IsNull { operand, .. } | Expr::IsJson { operand, .. } => operand.location(),
+            Expr::IsNull { operand, .. }
+            | Expr::IsBoolean { operand, .. }
+            | Expr::IsJson { operand, .. } => operand.location(),
             Expr::Binary { lhs, .. }
             | Expr::IsDistinctFrom { lhs, .. }
             | Expr::In { lhs, .. }
@@ -2582,6 +2666,12 @@ pub enum BinaryOp {
     JsonPathMatch,
     /// Plain infix `~` in binary overload resolution. Parsed as Expr::Regex.
     Tilde,
+    // the integer bitwise operators `&` / `|` / `#` (spec/design/functions.md §2.1). `<<` / `>>` are
+    // `StrictlyLeft` / `StrictlyRight`, dispatched by operand type; prefix `~` is an
+    // `Expr::Operator`.
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 
 /// One ORDER BY sort key, in one of three modes resolved at parse time (spec/design/grammar.md §10):

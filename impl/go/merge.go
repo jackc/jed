@@ -3,7 +3,8 @@ package jed
 // MERGE (spec/design/merge.md): resolve the statement against its per-clause scopes (§2), run the
 // matching pass over the buffered source and the target probe (§3), plan one action per joined pair
 // (§4), validate the placed rows against the statement's end state (§5), project RETURNING (§7), and
-// write (§6). Two-phase and all-or-nothing, like every jed write.
+// write (§6). Two-phase and all-or-nothing, like every jed write. A joined UPDATE … FROM / DELETE …
+// USING (grammar.md §64) is a MERGE of another mergeOrigin and runs here too.
 
 import (
 	"fmt"
@@ -106,14 +107,33 @@ func mergeSourceRel(table *catTable, label string, offset int) scopeRel {
 	return scopeRel{label: label, table: table, offset: offset}
 }
 
-// mergeVersionRel is a qualifier-only row-version relation (old / new) over the target's columns — a
-// view's columns for a MERGE into a view.
-func mergeVersionRel(table *catTable, vw *viewWrite, label string, offset int) scopeRel {
-	rel := scopeRel{label: label, table: table, offset: offset, qualifierOnly: true}
-	if vw != nil {
-		rel.layer = vw.top
+// mergeVersions is the row versions of a MERGE or a joined write: an INSERT action's row has no old
+// version and a DELETE action's no new one (generated-columns.md §5.3).
+func mergeVersions(clauses []mergeClause) rowVersions {
+	var inserts, updates, deletes bool
+	for i := range clauses {
+		switch clauses[i].Action {
+		case mergeInsert:
+			inserts = true
+		case mergeUpdate:
+			updates = true
+		case mergeDelete:
+			deletes = true
+		}
 	}
-	return rel
+	// presence is that of the version the action missing leaves out; others is whether another action
+	// returns rows.
+	presence := func(missing, others bool) versionPresence {
+		switch {
+		case !missing:
+			return versionAlways
+		case others:
+			return versionSometimes
+		default:
+			return versionNever
+		}
+	}
+	return rowVersions{old: presence(inserts, updates || deletes), new: presence(deletes, inserts || updates)}
 }
 
 // mergeTargetRel is the target relation at flat offset: targetRel moved.
@@ -178,14 +198,25 @@ func (db *engine) mergeTarget(m *mergeStmt) (*mergeStmt, *mergeView, error) {
 	return m, mv, nil
 }
 
-// mergeNode is the plan-node label of a MERGE (explain.md §5): `Merge <table>`, naming the base table
-// of a view target as EXPLAIN renders it (views.md §15.5). A target the rewrite refuses names itself;
-// its error surfaces when the MERGE runs.
+// mergeNode is the plan-node label of a MERGE (explain.md §5): `Merge <table>` — `Update <table>` /
+// `Delete <table>` for a joined write — naming the base table of a view target as EXPLAIN renders it
+// (views.md §15.5). A target the rewrite refuses names itself; its error surfaces when the MERGE runs.
 func (db *engine) mergeNode(m *mergeStmt) string {
 	if rewritten, _, err := db.rewriteMergeTarget(m); err == nil {
 		m = rewritten
 	}
-	return "Merge " + m.Table
+	return mergeRootNode(m)
+}
+
+func mergeRootNode(m *mergeStmt) string {
+	switch m.Origin {
+	case mergeOriginUpdate:
+		return "Update " + m.Table
+	case mergeOriginDelete:
+		return "Delete " + m.Table
+	default:
+		return "Merge " + m.Table
+	}
 }
 
 // mergeTable is the target table of a MERGE mergeTarget validated.
@@ -300,8 +331,17 @@ func (db *engine) planMerge(m *mergeStmt, table *catTable, mv *mergeView, bindin
 	if m.Alias != nil {
 		targetLabel = *m.Alias
 	}
-	if label != "" && label == targetLabel {
-		return nil, newError(DuplicateAlias, fmt.Sprintf("name \"%s\" specified more than once", label))
+	duplicate := label != "" && label == targetLabel
+	// A joined write's from list shares the target's namespace, so every label in it counts
+	// (grammar.md §64); a MERGE checks only the source's own.
+	if m.Origin != mergeOriginMerge && group != nil {
+		duplicate = duplicate || slices.ContainsFunc(group.subRels, func(sr subRel) bool { return sr.label == targetLabel })
+	}
+	if duplicate && m.Origin != mergeOriginMerge {
+		return nil, newError(DuplicateAlias, "table name "+targetLabel+" specified more than once")
+	}
+	if duplicate {
+		return nil, newError(DuplicateAlias, fmt.Sprintf("name \"%s\" specified more than once", targetLabel))
 	}
 	both := mergeScope(db, []scopeRel{mergeTargetRel(table, vw, m.Alias, 0), mergeSourceRel(srcTable, label, n)}, bindings)
 	withSourceGroup(both, group, n, 1)
@@ -443,11 +483,11 @@ func (db *engine) planMerge(m *mergeStmt, table *catTable, mv *mergeView, bindin
 
 	var returning *mergeReturning
 	if m.Returning != nil {
-		s, err := db.mergeReturningScope(table, vw, m.Alias, srcTable, label, m.Returning)
+		s, sourceRel, err := db.mergeReturningScope(m.Origin, table, vw, m.Alias, srcTable, label, mergeVersions(m.Clauses), m.Returning)
 		if err != nil {
 			return nil, err
 		}
-		withSourceGroup(s, group, 0, 0)
+		withSourceGroup(s, group, 0, sourceRel)
 		s.ctes = bindings
 		nodes, names, types, derivs, typmods, err := resolveProjections(s, m.Returning.Items, &aggCtx{collecting: false}, ptypes)
 		if err != nil {
@@ -556,9 +596,9 @@ func (db *engine) mergeAssignments(s *scope, table *catTable, assigns []assignme
 	plans := make([]assignPlan, 0, len(assigns))
 	var generatedDefaults []int
 	for _, a := range assigns {
-		idx := table.ColumnIndex(a.Column)
-		if idx < 0 {
-			return nil, newError(UndefinedColumn, "column does not exist: "+a.Column).withPosition(int32(a.Pos))
+		idx, err := assignedColumn(table, a)
+		if err != nil {
+			return nil, err
 		}
 		if c := table.Columns[idx].Identity; c != nil && *c == identityAlways && !a.IsDefault {
 			return nil, newGeneratedAlwaysUpdate(a.Column)
@@ -619,44 +659,54 @@ func (db *engine) mergeAssignments(s *scope, table *catTable, assigns []assignme
 
 // mergeReturningScope is the RETURNING scope (merge.md §7): the source at offset 0, the target at m,
 // and the old / new qualifier-only versions at m + n / m + 2n, over the row
-// [source | target | old | new | action]; merge_action() reads the last slot. Aliases follow
-// grammar.md §32.
-func (db *engine) mergeReturningScope(table *catTable, vw *viewWrite, alias *string, srcTable *catTable, label string, ret *returningClause) (*scope, error) {
+// [source | target | old | new | action]; merge_action() reads the last slot. `*` lists the relations
+// in scope order: the source first for a MERGE, the target first for a joined write, which also has no
+// merge_action() (grammar.md §64). Aliases follow grammar.md §32. It returns the source's ordinal too.
+func (db *engine) mergeReturningScope(origin mergeOrigin, table *catTable, vw *viewWrite, alias *string, srcTable *catTable, label string, versions rowVersions, ret *returningClause) (*scope, int, error) {
 	n := len(table.Columns)
 	mw := len(srcTable.Columns)
+	sourceRel := 0
 	rels := []scopeRel{mergeSourceRel(srcTable, label, 0), mergeTargetRel(table, vw, alias, mw)}
+	if origin != mergeOriginMerge {
+		sourceRel = 1
+		rels[0], rels[1] = rels[1], rels[0]
+	}
 	for _, explicit := range []struct {
-		alias  *string
-		offset int
-	}{{ret.OldAlias, mw + n}, {ret.NewAlias, mw + 2*n}} {
+		alias    *string
+		offset   int
+		presence versionPresence
+	}{{ret.OldAlias, mw + n, versions.old}, {ret.NewAlias, mw + 2*n, versions.new}} {
 		if explicit.alias == nil {
 			continue
 		}
 		a := *explicit.alias
 		for _, r := range rels {
 			if r.label == a {
-				return nil, newError(DuplicateAlias, "table name "+a+" specified more than once")
+				return nil, 0, newError(DuplicateAlias, "table name "+a+" specified more than once")
 			}
 		}
-		rels = append(rels, mergeVersionRel(table, vw, a, explicit.offset))
+		rels = append(rels, versionRel(table, vw, a, explicit.offset, explicit.presence))
 	}
 	for _, pseudo := range []struct {
-		label   string
-		offset  int
-		aliased bool
-	}{{"old", mw + n, ret.OldAlias != nil}, {"new", mw + 2*n, ret.NewAlias != nil}} {
+		label    string
+		offset   int
+		aliased  bool
+		presence versionPresence
+	}{{"old", mw + n, ret.OldAlias != nil, versions.old}, {"new", mw + 2*n, ret.NewAlias != nil, versions.new}} {
 		occupied := false
 		for _, r := range rels {
 			occupied = occupied || r.label == pseudo.label
 		}
 		if !pseudo.aliased && !occupied {
-			rels = append(rels, mergeVersionRel(table, vw, pseudo.label, pseudo.offset))
+			rels = append(rels, versionRel(table, vw, pseudo.label, pseudo.offset, pseudo.presence))
 		}
 	}
 	s := mergeScope(db, rels, nil)
-	slot := mw + 3*n
-	s.mergeAction = &slot
-	return s, nil
+	if origin == mergeOriginMerge {
+		slot := mw + 3*n
+		s.mergeAction = &slot
+	}
+	return s, sourceRel, nil
 }
 
 func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cteCtx) (outcome, error) {
@@ -1036,6 +1086,12 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 				continue
 			}
 			anyMatch = true
+			// A joined write changes a target row once: a later pair stops here (grammar.md §64).
+			if m.Origin != mergeOriginMerge {
+				if _, again := affected[string(e.key)]; again {
+					continue
+				}
+			}
 			if hasBySource {
 				matched[string(e.key)] = struct{}{}
 			}

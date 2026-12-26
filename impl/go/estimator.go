@@ -571,6 +571,7 @@ const estimatorDuplicateLinearMax = 32
 type estimatorDuplicateKey struct {
 	kind rExprKind
 	i    int64
+	ty   scalarType // of i
 	b    bool
 	t    string
 }
@@ -612,7 +613,7 @@ func estimatorDuplicateEqualities(disjuncts []*rExpr) []bool {
 		var key estimatorDuplicateKey
 		switch literal.kind {
 		case reConstInt:
-			key = estimatorDuplicateKey{kind: reConstInt, i: literal.cInt}
+			key = estimatorDuplicateKey{kind: reConstInt, i: literal.cInt, ty: literal.result}
 		case reConstBool:
 			key = estimatorDuplicateKey{kind: reConstBool, b: literal.cBool}
 		case reConstText:
@@ -1782,6 +1783,9 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 	for _, arg := range expr.sargs {
 		total = satEstimateAdd(total, estimatorOperatorNodes(arg))
 	}
+	for _, bound := range subscriptBounds(expr) {
+		total = satEstimateAdd(total, estimatorOperatorNodes(bound))
+	}
 	return total
 }
 
@@ -2214,6 +2218,9 @@ func (db *engine) addExpressionSubqueries(dst *planEstimate, expr *rExpr, invoca
 	db.addExpressionSubqueries(dst, expr.caseEls, invocations, ctx)
 	for _, arg := range expr.sargs {
 		db.addExpressionSubqueries(dst, arg, invocations, ctx)
+	}
+	for _, bound := range subscriptBounds(expr) {
+		db.addExpressionSubqueries(dst, bound, invocations, ctx)
 	}
 }
 

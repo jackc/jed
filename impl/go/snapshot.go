@@ -472,7 +472,7 @@ func (s *snapshot) referencedCollations() ([]*compiledCollation, error) {
 		c := s.resolveCollation(name)
 		if c == nil {
 			return nil, newError(UndefinedObject,
-				fmt.Sprintf("collation %q referenced by the schema is not provided by a loaded bundle", name))
+				fmt.Sprintf("collation \"%s\" referenced by the schema is not provided by a loaded bundle", name))
 		}
 		out[i] = c
 	}

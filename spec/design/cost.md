@@ -1707,7 +1707,7 @@ PRECEDING AND CURRENT ROW) … ORDER BY id LIMIT 100`, which touches ~100 rows o
 rather than a million. The full eligibility gate is in [window.md §5.2a](window.md); the cost-relevant
 shape is a single-table PK scan, a plain (non-grouped) window, an outer `ORDER BY` the PK satisfies
 (`pk_ordered`) with a `LIMIT`, and every window function backward (`row_number`/`rank`/`dense_rank`/
-`lag`, or an aggregate / `first_value` / `last_value` / `nth_value` whose frame end never looks
+`lag` with a non-negative constant offset, or an aggregate / `first_value` / `last_value` / `nth_value` whose frame end never looks
 forward). `cume_dist` / `percent_rank` / `ntile` (need the total partition size N) and `lead` (looks
 forward) disable it and keep the whole-table stage.
 

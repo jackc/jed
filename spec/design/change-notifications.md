@@ -59,7 +59,7 @@ not commit to a database.
 
 A table or materialized view is listed when the transaction changed its stored rows: it inserted,
 updated or deleted at least one of its rows (directly, through a foreign-key action, a writable CTE,
-or `MERGE`), refreshed it, created it, dropped it, or rewrote it (an `ALTER` that
+or `MERGE`), truncated it while it held rows, refreshed it, created it, dropped it, or rewrote it (an `ALTER` that
 rewrites rows). A rename lists both names. This is per relation the same test transactions.md §2.1
 applies per database: the relation's committed row store differs from the one the transaction
 started from, so an UPDATE assigning a row its existing value lists the table, and a zero-row DELETE

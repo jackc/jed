@@ -623,6 +623,27 @@ fn array_table_db() -> Session {
     db
 }
 
+/// Expression DEFAULTs on array and range columns (v92, flags bit3): a string literal beside NOT NULL,
+/// a constructor, and a range function; one row applies them, one overrides them. Must match
+/// CONTAINER_DEFAULT_TABLE (spec/fileformat/verify.rb).
+fn container_default_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE TABLE t (id i32 PRIMARY KEY, tags text[] NOT NULL DEFAULT '{}', \
+         xs i32[] DEFAULT ARRAY[1, 2], r i32range DEFAULT int4range(1, 5))",
+    );
+    run(&mut db, "INSERT INTO t (id) VALUES (1)");
+    run(&mut db, "INSERT INTO t VALUES (2, '{a}', NULL, 'empty')");
+    db
+}
+
 /// A table with a GIN inverted index (v13 — the per-index index_kind byte, spec/design/gin.md):
 /// `i_nums_gin` over an i32[] column (kind 1) beside an ordinary ordered index `i_n` over a
 /// scalar column (kind 0 — a btree index cannot sit on the array column). Rows exercise term DEDUP
@@ -3395,6 +3416,7 @@ fn write_matches_goldens() {
         ("matview_table.jed", matview_table_db),
         ("view_options_table.jed", view_options_table_db),
         ("array_table.jed", array_table_db),
+        ("container_default_table.jed", container_default_table_db),
         ("range_table.jed", range_table_db),
         ("range_pk_table.jed", range_pk_table_db),
         ("array_pk_table.jed", array_pk_table_db),
@@ -3523,6 +3545,11 @@ fn read_goldens_reproduces_rows() {
         ("composite_key_table.jed", composite_key_table_db, "t"),
         ("nested_composite_table.jed", nested_composite_table_db, "t"),
         ("array_table.jed", array_table_db, "t"),
+        (
+            "container_default_table.jed",
+            container_default_table_db,
+            "t",
+        ),
         ("range_table.jed", range_table_db, "t"),
         ("range_pk_table.jed", range_pk_table_db, "t"),
         ("array_pk_table.jed", array_pk_table_db, "k"),
@@ -3650,6 +3677,24 @@ fn default_survives_load() {
     assert_eq!(last[3], Value::Null);
     assert_eq!(last[4], Value::Int(7));
     assert_eq!(last[6], Value::Null);
+}
+
+/// An array or range column's expression DEFAULT survives serialize→load (format.md, v92): a fresh
+/// INSERT that omits the columns applies the persisted defaults.
+#[test]
+fn container_default_survives_load() {
+    let mut loaded = Database::from_image(&fixture("container_default_table.jed"), golden_env())
+        .unwrap()
+        .session(SessionOptions::default());
+    run(&mut loaded, "INSERT INTO t (id) VALUES (3)");
+    let rows = loaded.rows_in_key_order("t").unwrap();
+    let last: Vec<String> = rows
+        .last()
+        .expect("a row")
+        .iter()
+        .map(Value::render)
+        .collect();
+    assert_eq!(last, ["3", "{}", "{1,2}", "[1,5)"]);
 }
 
 /// A no-PK table's monotonic rowid counter must be reconstructed on load, so inserts

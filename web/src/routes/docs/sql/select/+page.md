@@ -639,7 +639,7 @@ PostgreSQL. A `RIGHT` or `FULL` join therefore applies within its group: in `FRO
 …` every unmatched `c` row is kept once per row of `a`.
 
 To select all columns of **one** relation in a join, use a qualified star `t.*` — the per-table
-counterpart of `*`. Unlike bare `*`, it can be mixed with other items: `SELECT a.*, b.label FROM a
+counterpart of `*`. Like bare `*`, it can be mixed with other items: `SELECT a.*, b.label FROM a
 JOIN b ON …` expands all of `a`'s columns followed by `b.label`.
 
 `JOIN ... USING (col, …)` is an equi-join on the named columns that **merges** each into a single
@@ -722,7 +722,8 @@ Applying `OVER` to a scalar function such as `lower` gives `42809`.
 A `FROM` item can be a set-returning function — a computed row source instead of a stored table.
 `generate_series(start, stop[, step])` yields an integer series, or a `decimal` series when any
 argument is a `decimal` (`generate_series(0, 1, 0.25)` → `0, 0.25, 0.50, 0.75, 1.00`, exact, as in
-PostgreSQL); `unnest(anyarray)` expands an array
+PostgreSQL). Over `timestamp` or `timestamptz` it takes an `interval` step:
+`generate_series(timestamp '2024-01-01', '2024-06-01', '1 month')`. `unnest(anyarray)` expands an array
 into one row per element (a multidimensional array flattens, a `NULL` element becomes a `NULL` row,
 and a `NULL` or empty array yields no rows). The produced relation has one column, named after the
 function or its alias by default — except that a function with a named output parameter keeps that
@@ -768,10 +769,10 @@ PostgreSQL. Put a space between two operators to keep them apart: `a ->> 'k' = '
 
 From loosest to tightest: `OR`, `AND`, `NOT`, the comparisons (`=`, `<>`/`!=`, `<`, `>`, `<=`,
 `>=`, `LIKE`, `~`, `BETWEEN`, `IN`, `IS`), then every other operator (`||`, `@>`, `<@`, `&&`, the
-JSON and range operators, and any operator a host registers under a new symbol, such as `<->`),
+integer bitwise operators `&`, `|`, `#`, `<<`, `>>` and prefix `~`, the JSON and range operators, and any operator a host registers under a new symbol, such as `<->`),
 then `+` `-`, then `*` `/` `%`, then `^`, then `AT TIME ZONE`, unary `-`, and `::`. jed has no
 built-in `^`; like PostgreSQL it ranks the symbol tighter than `*` and gives it no prefix form. An operator jed has no
-built-in meaning for (`!`, `@`, `#`, `<->`, …) parses at the "other operator" rung and is `42883`
+built-in meaning for (`!`, `@`, `<->`, …) parses at the "other operator" rung and is `42883`
 unless a host operator (see Host types) is registered for its operand types.
 
 ## Quantified comparisons (`ANY` / `ALL`)

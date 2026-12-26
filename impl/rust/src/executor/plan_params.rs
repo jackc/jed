@@ -172,7 +172,7 @@ pub(crate) fn frame_rewind(m: &FrameMark) {
 pub(crate) fn value_const(v: &Value) -> Option<RExpr> {
     Some(match v {
         Value::Null => RExpr::ConstNull,
-        Value::Int(n) => RExpr::ConstInt(*n),
+        Value::Int(n) => RExpr::ConstInt(*n, None),
         Value::Bool(b) => RExpr::ConstBool(*b),
         Value::Float32(f) => RExpr::ConstFloat32(*f),
         Value::Float64(f) => RExpr::ConstFloat64(*f),

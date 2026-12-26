@@ -192,8 +192,8 @@ has a gap so is not).
 
 **New tokens (lexer).** `<<` `>>` `&<` `&>` `-|-` are added to the lexer, each scanned greedily.
 `-|-` is checked **before** the `--` line comment (its middle `|` keeps the two disjoint, but the
-order is explicit). jed has **no integer bit-shift**, so `<<`/`>>` are range-only — `5 << 2` is
-`42883` (`operator does not exist`), a documented divergence from PG (which computes `20`).
+order is explicit). Over integers `<<`/`>>` are the bit shifts
+([functions.md](functions.md) §2.1).
 
 **Per core.** New `BinaryOp` variants (`StrictlyLeft`/`StrictlyRight`/`NotExtendRight`/
 `NotExtendLeft`/`Adjacent`) parsed at the `parse_concat` rung; `resolve_set_op` (array-vs-range

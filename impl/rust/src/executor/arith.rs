@@ -595,6 +595,7 @@ pub(crate) fn eval_float_func(func: ScalarFunc, x: f64, arg2: Option<&Value>) ->
             x.atanh()
         }
         ScalarFunc::Abs
+        | ScalarFunc::Bitwise(_)
         | ScalarFunc::Round
         | ScalarFunc::Pi
         | ScalarFunc::Log
@@ -690,4 +691,33 @@ pub(crate) fn eval_float_func(func: ScalarFunc, x: f64, arg2: Option<&Value>) ->
         }
     };
     Ok(Value::Float64(r))
+}
+
+/// An integer bitwise operator over two's-complement values, at `result`'s width (spec/design/
+/// functions.md §2.1). A shift masks its count (`& 31`, `& 63` for `i64`), runs at 32 bits for a
+/// narrower type and drops the bits past the result's width. Never fails.
+pub(crate) fn eval_bitwise(op: BitwiseOp, a: i64, b: i64, result: ScalarType) -> i64 {
+    match op {
+        BitwiseOp::And => a & b,
+        BitwiseOp::Or => a | b,
+        BitwiseOp::Xor => a ^ b,
+        BitwiseOp::Not => !a,
+        BitwiseOp::Shl | BitwiseOp::Shr if result == ScalarType::Int64 => {
+            let n = (b & 63) as u32;
+            if op == BitwiseOp::Shl { a << n } else { a >> n }
+        }
+        BitwiseOp::Shl | BitwiseOp::Shr => {
+            let n = (b & 31) as u32;
+            let v = if op == BitwiseOp::Shl {
+                (a as i32) << n
+            } else {
+                (a as i32) >> n
+            };
+            if result == ScalarType::Int16 {
+                i64::from(v as i16)
+            } else {
+                i64::from(v)
+            }
+        }
+    }
 }

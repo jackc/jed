@@ -285,7 +285,7 @@ func (p *parser) parseCreateFunction() (*createFunction, error) {
 				return nil, redundant()
 			}
 			if toLowerASCII(t.Word) != "internal" {
-				return nil, newError(SyntaxError, fmt.Sprintf("language %q is not supported: only LANGUAGE internal is", t.Word))
+				return nil, newError(SyntaxError, fmt.Sprintf("language \"%s\" is not supported: only LANGUAGE internal is", t.Word))
 			}
 			cf.HasLanguage = true
 		case "as":
@@ -384,7 +384,7 @@ func (p *parser) parseCreateFunction() (*createFunction, error) {
 		case "security", "external", "set", "parallel", "support", "transform":
 			return nil, unsupported(strings.ToUpper(kw))
 		default:
-			return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", kw))
+			return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near \"%s\"", kw))
 		}
 	}
 	if p.peek().Kind != tokEof {

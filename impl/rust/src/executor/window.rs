@@ -117,6 +117,30 @@ pub(crate) fn range_v_vs_bound(
     }
 }
 
+/// The rows of one frame that `EXCLUDE` keeps ([`FrameCtx::kept_rows`]).
+struct KeptRows {
+    lo: usize,
+    /// The excluded runs `[start, end)` inside the frame, in order; an empty one has `start >= end`.
+    excluded: [(usize, usize); 2],
+    count: usize,
+}
+
+impl KeptRows {
+    /// The sorted position of the `n`th (from 1) kept row. The frame is not walked.
+    fn at(&self, n: i64) -> Option<usize> {
+        if n < 1 || n > self.count as i64 {
+            return None;
+        }
+        let mut k = self.lo + (n as usize - 1);
+        for (start, end) in self.excluded {
+            if start < end && start <= k {
+                k += end - start;
+            }
+        }
+        Some(k)
+    }
+}
+
 /// One partition's peer-group structure (window.md §3/§6), shared across every row's frame lookup.
 /// Peers are rows equal on the window ORDER BY keys; `peer_start`/`peer_end` bracket each row's peer
 /// group, `group_of` is its peer-group ordinal, and `group_spans` lists every group's `[start, end)`.
@@ -207,6 +231,33 @@ impl<'a> FrameCtx<'a> {
             FrameExclusion::CurrentRow => k == pos,
             FrameExclusion::Group => self.peer_start[pos] <= k && k < self.peer_end[pos],
             FrameExclusion::Ties => k != pos && self.peer_start[pos] <= k && k < self.peer_end[pos],
+        }
+    }
+
+    /// The rows of `[lo, hi)` that `EXCLUDE` keeps for the row at `pos`.
+    fn kept_rows(
+        &self,
+        pos: usize,
+        (lo, hi): (usize, usize),
+        exclude: crate::ast::FrameExclusion,
+    ) -> KeptRows {
+        use crate::ast::FrameExclusion;
+        let (start, end) = (self.peer_start[pos], self.peer_end[pos]);
+        let excluded = match exclude {
+            FrameExclusion::NoOthers => [(0, 0), (0, 0)],
+            FrameExclusion::CurrentRow => [(pos, pos + 1), (0, 0)],
+            FrameExclusion::Group => [(start, end), (0, 0)],
+            FrameExclusion::Ties => [(start, pos), (pos + 1, end)],
+        };
+        let excluded = excluded.map(|(start, end)| (start.max(lo), end.min(hi)));
+        let gone: usize = excluded
+            .iter()
+            .map(|(start, end)| end.saturating_sub(*start))
+            .sum();
+        KeptRows {
+            lo,
+            excluded,
+            count: hi.saturating_sub(lo) - gone,
         }
     }
 
@@ -702,8 +753,9 @@ pub(crate) fn apply_window_stage(
                 }
                 // lag/lead (window.md §4): the value `offset` positions back (lag) / forward (lead)
                 // in the partition, else the default (or NULL). Frame-insensitive — offset is by
-                // sorted position. The value is evaluated for every row; offset once (NULL → all
-                // NULL); the default per out-of-range row.
+                // sorted position. The value is evaluated for every row; the offset for each current
+                // row over that row (NULL → NULL, not the default); the default for each row that
+                // uses it.
                 WindowPlan::Lag | WindowPlan::Lead => {
                     let np = ordered.len();
                     // The partition's operand cache is transient operator state (memory.md §6.8),
@@ -717,33 +769,35 @@ pub(crate) fn apply_window_stage(
                         }
                         vals.push(v);
                     }
-                    let offset = if spec.args.len() >= 2 {
-                        match spec.args[1].eval(&rows[ordered[0]], env, meter)? {
-                            Value::Null => None, // NULL offset → NULL for every row (PG)
-                            Value::Int(o) => Some(o),
-                            _ => unreachable!("lag/lead offset resolved to integer"),
-                        }
-                    } else {
-                        Some(1)
-                    };
-                    let dir: i64 = if matches!(spec.plan, WindowPlan::Lead) {
-                        1
-                    } else {
-                        -1
-                    };
+                    let lead = matches!(spec.plan, WindowPlan::Lead);
                     for (pos, &ri) in ordered.iter().enumerate() {
                         meter.checkpoint()?;
                         meter.charge(COSTS.window_result);
+                        let offset = match spec.args.get(1) {
+                            None => Some(1),
+                            Some(e) => match e.eval(&rows[ri], env, meter)? {
+                                Value::Null => None,
+                                Value::Int(o) => Some(o),
+                                _ => unreachable!("lag/lead offset resolved to integer"),
+                            },
+                        };
                         results[ri] = match offset {
                             None => Value::Null,
                             Some(o) => {
-                                let target = pos as i64 + dir * o;
-                                if target >= 0 && (target as usize) < np {
-                                    vals[target as usize].clone()
-                                } else if spec.args.len() == 3 {
-                                    spec.args[2].eval(&rows[ri], env, meter)?
+                                // An offset past the i64 range of positions is out of the partition.
+                                let target = if lead {
+                                    (pos as i64).checked_add(o)
                                 } else {
-                                    Value::Null
+                                    (pos as i64).checked_sub(o)
+                                };
+                                match target {
+                                    Some(t) if t >= 0 && (t as usize) < np => {
+                                        vals[t as usize].clone()
+                                    }
+                                    _ => match spec.args.get(2) {
+                                        Some(d) => d.eval(&rows[ri], env, meter)?,
+                                        None => Value::Null,
+                                    },
                                 }
                             }
                         };
@@ -1002,22 +1056,6 @@ pub(crate) fn apply_window_stage(
                         }
                         vals.push(v);
                     }
-                    // nth_value's position — evaluated once; NULL → NULL for all; < 1 → 22016.
-                    let nth = if matches!(spec.plan, WindowPlan::NthValue) {
-                        match spec.args[1].eval(&rows[ordered[0]], env, meter)? {
-                            Value::Null => None,
-                            Value::Int(n) if n >= 1 => Some(n as usize),
-                            Value::Int(_) => {
-                                return Err(EngineError::new(
-                                    SqlState::InvalidArgumentForNthValue,
-                                    "argument of nth_value must be greater than zero",
-                                ));
-                            }
-                            _ => unreachable!("nth_value position resolved to integer"),
-                        }
-                    } else {
-                        Some(0) // unused for first/last
-                    };
                     let ctx = FrameCtx::new(&ordered, rows, &spec.order, &coll_keys);
                     let exclude = spec
                         .frame
@@ -1026,26 +1064,35 @@ pub(crate) fn apply_window_stage(
                     for pos in 0..np {
                         meter.checkpoint()?;
                         meter.charge(COSTS.window_result);
-                        let (lo, hi) = ctx.bounds(pos, &spec.frame)?;
-                        // first/last/nth pick over the frame's NON-excluded rows (window.md §6); the
-                        // `NoOthers` fast path breaks on the first row, so it stays O(1).
-                        results[ordered[pos]] = match spec.plan {
-                            WindowPlan::FirstValue => (lo..hi)
-                                .find(|&k| !ctx.is_excluded(pos, k, exclude))
-                                .map_or(Value::Null, |k| vals[k].clone()),
-                            WindowPlan::LastValue => (lo..hi)
-                                .rev()
-                                .find(|&k| !ctx.is_excluded(pos, k, exclude))
-                                .map_or(Value::Null, |k| vals[k].clone()),
-                            WindowPlan::NthValue => match nth {
-                                Some(n) => (lo..hi)
-                                    .filter(|&k| !ctx.is_excluded(pos, k, exclude))
-                                    .nth(n - 1)
-                                    .map_or(Value::Null, |k| vals[k].clone()),
-                                None => Value::Null, // NULL n
-                            },
-                            _ => Value::Null,
+                        // nth_value's position, evaluated over the current row: NULL → NULL; < 1 →
+                        // 22016.
+                        let nth = if matches!(spec.plan, WindowPlan::NthValue) {
+                            match spec.args[1].eval(&rows[ordered[pos]], env, meter)? {
+                                Value::Null => None,
+                                Value::Int(n) if n >= 1 => Some(n),
+                                Value::Int(_) => {
+                                    return Err(EngineError::new(
+                                        SqlState::InvalidArgumentForNthValue,
+                                        "argument of nth_value must be greater than zero",
+                                    ));
+                                }
+                                _ => unreachable!("nth_value position resolved to integer"),
+                            }
+                        } else {
+                            None
                         };
+                        let (lo, hi) = ctx.bounds(pos, &spec.frame)?;
+                        // first/last/nth pick over the frame's NON-excluded rows (window.md §6), found
+                        // by position: NULL if fewer than n survive (or a NULL n).
+                        let kept = ctx.kept_rows(pos, (lo, hi), exclude);
+                        let nth = match spec.plan {
+                            WindowPlan::FirstValue => Some(1),
+                            WindowPlan::LastValue => Some(kept.count as i64),
+                            _ => nth,
+                        };
+                        results[ordered[pos]] = nth
+                            .and_then(|n| kept.at(n))
+                            .map_or(Value::Null, |k| vals[k].clone());
                     }
                     cache.release_all();
                 }

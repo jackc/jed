@@ -82,6 +82,7 @@ pub(crate) fn expr_has_aggregate(e: &Expr, hosts: &ExtensionRegistry) -> bool {
         Expr::Unary { operand, .. } => expr_has_aggregate(operand, hosts),
         Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
+        | Expr::IsBoolean { operand, .. }
         | Expr::JsonCtor { operand, .. } => expr_has_aggregate(operand, hosts),
         Expr::JsonExists {
             ctx, path, passing, ..
@@ -120,10 +121,10 @@ pub(crate) fn expr_has_aggregate(e: &Expr, hosts: &ExtensionRegistry) -> bool {
         Expr::Row(items, _) | Expr::Array(items, _) => {
             items.iter().any(|x| expr_has_aggregate(x, hosts))
         }
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => {
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => {
             expr_has_aggregate(base, hosts)
         }
-        Expr::QualifiedStar { .. } => false,
+        Expr::Star(_) | Expr::QualifiedStar { .. } => false,
         Expr::Subscript { base, subscripts } => {
             expr_has_aggregate(base, hosts)
                 || subscripts
@@ -198,6 +199,7 @@ pub(crate) fn expr_has_window(e: &Expr) -> bool {
         Expr::Unary { operand, .. } => expr_has_window(operand),
         Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
+        | Expr::IsBoolean { operand, .. }
         | Expr::JsonCtor { operand, .. } => expr_has_window(operand),
         Expr::JsonExists {
             ctx, path, passing, ..
@@ -227,8 +229,8 @@ pub(crate) fn expr_has_window(e: &Expr) -> bool {
             expr_has_window(lhs) || expr_has_window(rhs)
         }
         Expr::Row(items, _) | Expr::Array(items, _) => items.iter().any(expr_has_window),
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => expr_has_window(base),
-        Expr::QualifiedStar { .. } => false,
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => expr_has_window(base),
+        Expr::Star(_) | Expr::QualifiedStar { .. } => false,
         Expr::Subscript { base, subscripts } => {
             expr_has_window(base)
                 || subscripts
@@ -395,6 +397,7 @@ pub(crate) fn desugar_named_windows(e: &mut Expr, windows: &[(String, WindowDef)
         Expr::Unary { operand, .. }
         | Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
+        | Expr::IsBoolean { operand, .. }
         | Expr::JsonCtor { operand, .. } => {
             desugar_named_windows(operand, windows)?;
         }
@@ -447,8 +450,21 @@ pub(crate) fn desugar_named_windows(e: &mut Expr, windows: &[(String, WindowDef)
                 desugar_named_windows(x, windows)?;
             }
         }
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => {
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => {
             desugar_named_windows(base, windows)?;
+        }
+        Expr::Subscript { base, subscripts } => {
+            desugar_named_windows(base, windows)?;
+            for s in subscripts {
+                match s {
+                    SubscriptSpec::Index(i) => desugar_named_windows(i, windows)?,
+                    SubscriptSpec::Slice(lo, hi) => {
+                        for bound in lo.iter_mut().chain(hi.iter_mut()) {
+                            desugar_named_windows(bound, windows)?;
+                        }
+                    }
+                }
+            }
         }
         Expr::Case {
             operand,
@@ -477,7 +493,7 @@ pub(crate) fn desugar_named_windows(e: &mut Expr, windows: &[(String, WindowDef)
                 desugar_named_windows(a, windows)?;
             }
         }
-        // Leaves, subscripts, and subqueries (independent) carry no top-level window ref to rewrite.
+        // Leaves and subqueries (independent) carry no top-level window ref to rewrite.
         _ => {}
     }
     Ok(())

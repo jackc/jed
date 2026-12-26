@@ -17,7 +17,7 @@
 /// timestamps, the floats, `interval` → 16) but panics on the variable-width / non-key `Text`/
 /// `Decimal`/`Bytea`. Callers route the panicking cases through their own paths (the value codec, the
 /// comparators), never these, so the panic is an internal-invariant guard.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ScalarType {
     Int16,
     Int32,

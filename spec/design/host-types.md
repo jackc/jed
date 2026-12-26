@@ -1479,7 +1479,7 @@ the mask, as PostgreSQL's cast does).
 `- (inet, i64)` and `- (inet, inet) → i64`. A `cidr` operand reaches them through the implicit cast,
 except the four opclass operators also registered over `(cidr, inet)`, `(inet, cidr)` and
 `(cidr, cidr)` so a `cidr` column is indexable without a cast. PostgreSQL's `~`, `&` and `|` are
-not available: jed lexes no `&`/`|` operator and no prefix operator is overloadable
+not available: this host type registers no `&` or `|` rows, and no prefix operator is overloadable
 (extensibility.md §4.2.2).
 
 **GiST opclass `inet_ops`** on both types, accelerating `&&`, `<<`, `<<=`, `>>`, `>>=`. A bound is

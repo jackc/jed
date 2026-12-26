@@ -76,7 +76,7 @@ module SimGen
     "attached_writes" => 0,
     "weights" => {
       "open_write" => 10, "open_read" => 6, "close_read" => 5, "read_query" => 8,
-      "insert" => 14, "update" => 9, "delete" => 5, "upsert" => 4, "update_narrow" => 0,
+      "insert" => 14, "update" => 9, "delete" => 5, "upsert" => 4, "update_narrow" => 0, "truncate" => 0,
       "create_table" => 2, "drop_table" => 1, "create_index" => 2, "drop_index" => 1,
       "add_column" => 1, "drop_column" => 0, "analyze" => 1, "reindex" => 1, "sequence" => 1, "invalid" => 1,
       "commit" => 9, "rollback" => 2, "check" => 2, "reopen" => 1, "clock" => 1,
@@ -927,6 +927,7 @@ module SimGen
       when "update" then update
       when "update_narrow" then update_narrow
       when "delete" then delete
+      when "truncate" then truncate
       when "upsert" then upsert
       when "create_table" then create_table
       when "drop_table" then drop_table
@@ -1460,6 +1461,16 @@ module SimGen
       read_on(@writer, "SELECT count(*) FROM #{t.name} WHERE #{predicate}")
       probe = gist_probe_sql(t)
       read_on(@writer, probe) if probe
+    end
+
+    # TRUNCATE (grammar.md §65) replaces every tree of the table with an empty one and frees the old
+    # pages without visiting a row: the leaf, overflow and index pages of a whole table at once.
+    def truncate
+      t = pick_table or return
+      return if t.next_id <= 1
+
+      @freed = true
+      on("TRUNCATE #{t.name}")
     end
 
     def range_predicate(t)

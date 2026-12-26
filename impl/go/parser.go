@@ -100,9 +100,12 @@ const maxIdentifierLength = 63
 type parser struct {
 	tokens []token
 	pos    int
-	// During a RENAME COLUMN rewrite, mark identifier modifiers by token index.
-	// They can share a spelling with a column but never name one.
+	// During a RENAME COLUMN rewrite, mark identifier modifiers and an expression's own keywords
+	// (advanceSyntaxWord) by token index. They can share a spelling with a column but never name one.
 	modifierNames map[int]bool
+	// During a stored-expression rewrite, the field name of each `( name ) . field`, by token index,
+	// with name's token index: a whole-row reference's column, or a composite column's field.
+	fieldBases map[int]int
 	// depth is the current expression/query nesting depth (see maxExprDepth). Incremented once
 	// per AST level descended (deepen), restored on the way back up; left stale on the error path
 	// because a depth error aborts the whole parse.
@@ -516,23 +519,29 @@ func (p *parser) parseStatement() (statement, error) {
 	case "with":
 		return p.parseIntoQuery(p.parseWithStatement)
 	case "update":
-		upd, err := p.parseUpdate()
+		upd, joined, err := p.parseUpdate()
 		if err != nil {
 			return statement{}, err
 		}
-		return statement{Update: upd}, nil
+		return statement{Update: upd, Merge: joined}, nil
 	case "delete":
-		del, err := p.parseDelete()
+		del, joined, err := p.parseDelete()
 		if err != nil {
 			return statement{}, err
 		}
-		return statement{Delete: del}, nil
+		return statement{Delete: del, Merge: joined}, nil
 	case "merge":
 		m, err := p.parseMerge()
 		if err != nil {
 			return statement{}, err
 		}
 		return statement{Merge: m}, nil
+	case "truncate":
+		t, err := p.parseTruncate()
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{Truncate: t}, nil
 	case "explain":
 		return p.parseExplain()
 	case "begin", "start":
@@ -1489,17 +1498,17 @@ func (p *parser) parseExplainInner() (statement, error) {
 		}
 		return statement{Insert: ins}, nil
 	case "update":
-		upd, err := p.parseUpdate()
+		upd, joined, err := p.parseUpdate()
 		if err != nil {
 			return statement{}, err
 		}
-		return statement{Update: upd}, nil
+		return statement{Update: upd, Merge: joined}, nil
 	case "delete":
-		del, err := p.parseDelete()
+		del, joined, err := p.parseDelete()
 		if err != nil {
 			return statement{}, err
 		}
-		return statement{Delete: del}, nil
+		return statement{Delete: del, Merge: joined}, nil
 	case "merge":
 		m, err := p.parseMerge()
 		if err != nil {
@@ -2271,7 +2280,7 @@ func (p *parser) parseColumnDef(tableName string, checks *[]checkDef, uniques *[
 				always = false
 			default:
 				return columnDef{}, newError(SyntaxError,
-					fmt.Sprintf("expected ALWAYS or BY DEFAULT after GENERATED, found %q", p.peekKeyword()))
+					fmt.Sprintf("expected ALWAYS or BY DEFAULT after GENERATED, found \"%s\"", p.peekKeyword()))
 			}
 			if err := p.expectKeyword("as"); err != nil {
 				return columnDef{}, err
@@ -2890,9 +2899,10 @@ func (p *parser) indexKeyFromExpr(expr exprNode, start, end int) indexKeyElem {
 	return indexKeyElem{Expr: &e, Text: renderTokens(p.tokens[start:end])}
 }
 
-// parseDropIndex parses `DROP INDEX [db.]<name>` (spec/design/grammar.md §30). A missing index
-// (42704), a table's name (42809), or an unknown database (42P01) is rejected at execution time,
-// not here.
+// parseDropIndex parses `DROP INDEX [IF EXISTS] [db.]<name> [, …] [CASCADE | RESTRICT]`
+// (spec/design/grammar.md §30). CASCADE and RESTRICT mean the same: only a constraint depends on an
+// index, and that is refused either way. A missing index (42704), a table's name (42809), or an
+// unknown database (42P01) is rejected at execution time, not here.
 func (p *parser) parseDropIndex() (*dropIndex, error) {
 	if err := p.expectKeyword("drop"); err != nil {
 		return nil, err
@@ -2900,11 +2910,28 @@ func (p *parser) parseDropIndex() (*dropIndex, error) {
 	if err := p.expectKeyword("index"); err != nil {
 		return nil, err
 	}
-	db, name, err := p.parseQualifiedTableName()
-	if err != nil {
-		return nil, err
+	ifExists := p.peekKeyword() == "if" && p.peekKeywordAt(1) == "exists"
+	if ifExists {
+		p.advance() // IF
+		p.advance() // EXISTS
 	}
-	return &dropIndex{DB: db, Name: name}, nil
+	var names []qualifiedName
+	for {
+		db, name, err := p.parseQualifiedTableName()
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, qualifiedName{DB: db, Name: name})
+		if p.peek().Kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	switch p.peekKeyword() {
+	case "cascade", "restrict":
+		p.advance()
+	}
+	return &dropIndex{Names: names, IfExists: ifExists}, nil
 }
 
 // parseCreateType parses `CREATE TYPE <name> AS ( <field> <type> [NOT NULL] [, …] )` — a
@@ -3077,7 +3104,7 @@ func (p *parser) parseCreateDomain() (*createDomain, error) {
 			}
 			cd.Checks = append(cd.Checks, checkDef{Name: cname, Expr: expr, Text: text})
 		default:
-			return nil, newError(SyntaxError, fmt.Sprintf("expected NOT NULL, NULL, or CHECK, found %q", w))
+			return nil, newError(SyntaxError, fmt.Sprintf("expected NOT NULL, NULL, or CHECK, found \"%s\"", w))
 		}
 	}
 }
@@ -3209,7 +3236,7 @@ func (p *parser) parseAlterDomain() (*alterDomain, error) {
 	case "owner":
 		return nil, unsupported
 	default:
-		return nil, newError(SyntaxError, fmt.Sprintf("unexpected ALTER DOMAIN action %q", w))
+		return nil, newError(SyntaxError, fmt.Sprintf("unexpected ALTER DOMAIN action \"%s\"", w))
 	}
 	return ad, nil
 }
@@ -3856,7 +3883,7 @@ func (p *parser) parseOneSeqOption(seq *seqOptions) (bool, error) {
 			seq.Cycle = &f
 		default:
 			return false, newError(SyntaxError,
-				fmt.Sprintf("expected MINVALUE, MAXVALUE, or CYCLE after NO, found %q", p.peekKeyword()))
+				fmt.Sprintf("expected MINVALUE, MAXVALUE, or CYCLE after NO, found \"%s\"", p.peekKeyword()))
 		}
 	case "sequence":
 		// `SEQUENCE NAME name` — identity options only; the executor rejects it elsewhere (42601,
@@ -4275,7 +4302,7 @@ func (p *parser) parseGeneratedWhen() (bool, error) {
 		return false, nil
 	default:
 		return false, newError(SyntaxError,
-			fmt.Sprintf("expected ALWAYS or BY DEFAULT after GENERATED, found %q", p.peekKeyword()))
+			fmt.Sprintf("expected ALWAYS or BY DEFAULT after GENERATED, found \"%s\"", p.peekKeyword()))
 	}
 }
 
@@ -4330,7 +4357,7 @@ func (p *parser) parseAlterIdentityOptions(a *alterColumnAction) error {
 				return err
 			}
 			if !ok {
-				return newError(SyntaxError, fmt.Sprintf("expected an identity option after SET, found %q", next))
+				return newError(SyntaxError, fmt.Sprintf("expected an identity option after SET, found \"%s\"", next))
 			}
 		}
 	}
@@ -4534,7 +4561,7 @@ func (p *parser) parseInsert() (*insert, error) {
 			mode = overridingUser
 		default:
 			return nil, newError(SyntaxError,
-				fmt.Sprintf("expected SYSTEM or USER after OVERRIDING, found %q", p.peekKeyword()))
+				fmt.Sprintf("expected SYSTEM or USER after OVERRIDING, found \"%s\"", p.peekKeyword()))
 		}
 		p.advance()
 		if err := p.expectKeyword("value"); err != nil {
@@ -4717,26 +4744,9 @@ func (p *parser) parseOnConflict() (*onConflict, error) {
 		if err := p.expectKeyword("set"); err != nil {
 			return nil, err
 		}
-		var assignments []assignment
-		for {
-			pos := p.here()
-			column, err := p.expectIdentifier()
-			if err != nil {
-				return nil, err
-			}
-			if err := p.expect(tokEq); err != nil {
-				return nil, err
-			}
-			isDefault, value, err := p.parseAssignmentRHS()
-			if err != nil {
-				return nil, err
-			}
-			assignments = append(assignments, assignment{Column: column, Pos: pos, IsDefault: isDefault, Value: value})
-			if p.peek().Kind == tokComma {
-				p.advance()
-				continue
-			}
-			break
+		assignments, err := p.parseAssignments()
+		if err != nil {
+			return nil, err
 		}
 		filter, err := p.parseOptionalWhere()
 		if err != nil {
@@ -4745,7 +4755,7 @@ func (p *parser) parseOnConflict() (*onConflict, error) {
 		return &onConflict{Target: target, IndexPredicate: indexPredicate, DoUpdate: true, Assignments: assignments, Filter: filter}, nil
 	default:
 		return nil, newError(SyntaxError,
-			fmt.Sprintf("expected NOTHING or UPDATE after ON CONFLICT DO, found %q", p.peekKeyword()))
+			fmt.Sprintf("expected NOTHING or UPDATE after ON CONFLICT DO, found \"%s\"", p.peekKeyword()))
 	}
 }
 
@@ -5034,11 +5044,11 @@ func (p *parser) parseCteBody(parenthesized bool) (cteBody, error) {
 		case "insert":
 			body.Insert, err = p.parseInsert()
 		case "update":
-			body.Update, err = p.parseUpdate()
+			body.Update, body.Merge, err = p.parseUpdate()
 		case "merge":
 			body.Merge, err = p.parseMerge()
 		default:
-			body.Delete, err = p.parseDelete()
+			body.Delete, body.Merge, err = p.parseDelete()
 		}
 		if err != nil {
 			return cteBody{}, err
@@ -5890,16 +5900,29 @@ func (p *parser) parseTableRef() (tableRef, error) {
 	}
 	namePos := p.pos
 	src := p.here()
-	name, err := p.expectIdentifier()
-	if err != nil {
-		return tableRef{}, err
+	var args []*exprNode
+	isFunc := false
+	var name string
+	if p.peekKeyword() == "trim" && p.peekKindAt(1) == tokLParen {
+		// `trim(…)` stands for a `btrim` / `ltrim` / `rtrim` call (grammar.md §67).
+		call, err := p.parseTrimForm()
+		if err != nil {
+			return tableRef{}, err
+		}
+		name, args, isFunc = call.FuncCall.Name, call.FuncCall.Args, true
+	} else {
+		n, err := p.expectIdentifier()
+		if err != nil {
+			return tableRef{}, err
+		}
+		name = n
 	}
 	// An optional DATABASE qualifier `db "." table` (attached-databases.md §3): a `.` after the first
 	// identifier makes it the database qualifier and the next identifier the table name. A qualified
 	// name is a BASE TABLE only — never a set-returning function (no cross-database SRF) — so the
 	// function `(` branch below is guarded off when a qualifier is present.
 	var dbQualifier *string
-	if p.peek().Kind == tokDot {
+	if !isFunc && p.peek().Kind == tokDot {
 		p.advance() // .
 		namePos = p.pos
 		tbl, err := p.expectIdentifier()
@@ -5913,10 +5936,9 @@ func (p *parser) parseTableRef() (tableRef, error) {
 	// A `(` right after the name = a set-returning function call (no `DISTINCT`; `name(*)` parses, as
 	// PostgreSQL's does, and is the resolver's 42883 or 42809). An argument may be named
 	// (`name => value`, grammar.md §17); argNames is nil when every argument is positional.
-	var args []*exprNode
 	var argNames []*string
-	isFunc, star := false, false
-	if p.peek().Kind == tokLParen {
+	star := false
+	if !isFunc && p.peek().Kind == tokLParen {
 		if dbQualifier != nil {
 			return tableRef{}, newError(SyntaxError, "a database-qualified name cannot be a function call")
 		}
@@ -6571,7 +6593,9 @@ func isTableRefStopKeyword(kw string) bool {
 		"returning",
 		// WINDOW ends a SELECT core's FROM — it introduces the named-window clause and must
 		// not be swallowed as an implicit table alias (`FROM t WINDOW w AS …`). window.md §5.
-		"window":
+		"window",
+		// FETCH FIRST … ends a query as LIMIT does (`FROM t FETCH FIRST ROW ONLY`). grammar.md §9.
+		"fetch":
 		return true
 	default:
 		return false
@@ -6869,36 +6893,102 @@ func (p *parser) parseSortSuffix() (string, bool, bool, error) {
 	return collation, descending, nullsFirst, nil
 }
 
-// parseLimitOffset parses an optional trailing `LIMIT <count>` and/or `OFFSET <count>`
-// in either order, each at most once (a repeat is a syntax error, 42601), setting the
-// resolved non-negative counts on sel (spec/grammar/grammar.ebnf `limit_offset`).
+// parseLimitOffset parses an optional trailing `LIMIT <count>` (or its FETCH spelling) and/or
+// `OFFSET <count>` in either order, each at most once (a repeat is a syntax error, 42601), setting
+// the resolved non-negative counts on sel (spec/grammar/grammar.ebnf `limit_offset`). A count of ALL
+// or NULL leaves the count unset: no limit, no offset (grammar.md §9).
 func (p *parser) parseLimitOffset(sel *selectStmt) error {
+	limited, offsetSeen := false, false
 	for {
 		switch p.peekKeyword() {
 		case "limit":
-			if sel.Limit != nil {
+			if limited {
 				return newError(SyntaxError, "duplicate LIMIT clause")
 			}
+			limited = true
 			p.advance()
-			n, err := p.parseCount(true)
+			if p.peekKeyword() == "all" {
+				p.advance()
+				continue
+			}
+			n, err := p.parseOptionalCount(true)
 			if err != nil {
 				return err
 			}
-			sel.Limit = &n
+			sel.Limit = n
+		case "fetch":
+			if limited {
+				return newError(SyntaxError, "duplicate LIMIT clause")
+			}
+			limited = true
+			n, err := p.parseFetchFirst()
+			if err != nil {
+				return err
+			}
+			sel.Limit = n
 		case "offset":
-			if sel.Offset != nil {
+			if offsetSeen {
 				return newError(SyntaxError, "duplicate OFFSET clause")
 			}
+			offsetSeen = true
 			p.advance()
-			n, err := p.parseCount(false)
+			n, err := p.parseOptionalCount(false)
 			if err != nil {
 				return err
 			}
-			sel.Offset = &n
+			sel.Offset = n
+			if k := p.peekKeyword(); k == "row" || k == "rows" {
+				p.advance()
+			}
 		default:
 			return nil
 		}
 	}
+}
+
+// parseFetchFirst parses `FETCH {FIRST | NEXT} [count | NULL] {ROW | ROWS} ONLY`, the standard
+// spelling of LIMIT (grammar.md §9), the cursor on FETCH. The count defaults to 1. WITH TIES is 0A000.
+func (p *parser) parseFetchFirst() (*rowCount, error) {
+	p.advance() // FETCH
+	if k := p.peekKeyword(); k != "first" && k != "next" {
+		return nil, newError(SyntaxError, "FETCH must be followed by FIRST or NEXT")
+	}
+	p.advance()
+	n := &rowCount{Value: 1}
+	if k := p.peekKeyword(); k != "row" && k != "rows" {
+		var err error
+		if n, err = p.parseOptionalCount(true); err != nil {
+			return nil, err
+		}
+		if k := p.peekKeyword(); k != "row" && k != "rows" {
+			return nil, newError(SyntaxError, "expected ROW or ROWS")
+		}
+	}
+	p.advance()
+	if p.peekKeyword() == "with" {
+		p.advance()
+		if err := p.expectKeyword("ties"); err != nil {
+			return nil, err
+		}
+		return nil, newError(FeatureNotSupported, "WITH TIES is not supported")
+	}
+	if err := p.expectKeyword("only"); err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+// parseOptionalCount is parseCount admitting NULL, which is no count (nil).
+func (p *parser) parseOptionalCount(isLimit bool) (*rowCount, error) {
+	if p.peekKeyword() == "null" {
+		p.advance()
+		return nil, nil
+	}
+	n, err := p.parseCount(isLimit)
+	if err != nil {
+		return nil, err
+	}
+	return &n, nil
 }
 
 // parseCount parses a LIMIT/OFFSET count: a non-negative integer literal or a bind parameter
@@ -6938,43 +7028,27 @@ func (p *parser) parseCountLiteral(isLimit bool) (int64, error) {
 	return v, nil
 }
 
-// parseAssignmentRHS parses the RHS of one `SET col = …` assignment — shared by standalone UPDATE
-// and ON CONFLICT DO UPDATE. It reports isDefault for the DEFAULT form, which is special only when
-// it is the complete RHS: keywords are legal identifiers, so `SET x = default + 1` keeps parsing
-// `default` as a column reference (grammar.md §16). The placeholder value is never resolved.
-func (p *parser) parseAssignmentRHS() (bool, exprNode, error) {
-	nextKeyword := p.peekKeywordAt(1)
-	nextKind := p.peekKindAt(1)
-	if p.peekKeyword() == "default" && (nextKind == tokComma || nextKind == tokRParen ||
-		nextKind == tokEof || nextKeyword == "where" || nextKeyword == "returning" || nextKeyword == "when") {
-		p.advance()
-		return true, exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalNull}}, nil
-	}
-	value, err := p.parseExpr()
-	return false, value, err
-}
-
-// parseUpdate parses
-// `UPDATE <table> SET <col> = <operand> [, <col> = <operand>]* [WHERE <pred>]`.
-func (p *parser) parseUpdate() (*update, error) {
-	if err := p.expectKeyword("update"); err != nil {
-		return nil, err
-	}
-	tablePos := p.here()
-	dbQualifier, table, err := p.parseQualifiedTableName()
-	if err != nil {
-		return nil, err
-	}
-	if err := p.expectKeyword("set"); err != nil {
-		return nil, err
-	}
-
+// parseAssignments parses the comma-separated `column = {expr | DEFAULT}` list after SET — UPDATE, a
+// MERGE's UPDATE action, and ON CONFLICT DO UPDATE. A dotted target (`SET x.f = …`) names field f of
+// column x (PostgreSQL); resolution refuses it (42703 for an unknown x).
+func (p *parser) parseAssignments() ([]assignment, error) {
 	var assignments []assignment
 	for {
 		pos := p.here()
 		column, err := p.expectIdentifier()
 		if err != nil {
 			return nil, err
+		}
+		field := ""
+		for p.peek().Kind == tokDot {
+			p.advance()
+			name, err := p.expectIdentifier()
+			if err != nil {
+				return nil, err
+			}
+			if field == "" {
+				field = name
+			}
 		}
 		if err := p.expect(tokEq); err != nil {
 			return nil, err
@@ -6983,26 +7057,140 @@ func (p *parser) parseUpdate() (*update, error) {
 		if err != nil {
 			return nil, err
 		}
-		assignments = append(assignments, assignment{Column: column, Pos: pos, IsDefault: isDefault, Value: value})
-		if p.peek().Kind == tokComma {
-			p.advance()
-			continue
+		assignments = append(assignments, assignment{Column: column, Pos: pos, Field: field, IsDefault: isDefault, Value: value})
+		if p.peek().Kind != tokComma {
+			return assignments, nil
 		}
-		break
+		p.advance()
 	}
-	if len(assignments) == 0 {
-		return nil, newError(SyntaxError, "UPDATE must set at least one column")
+}
+
+// parseAssignmentRHS parses the RHS of one `SET col = …` assignment — shared by standalone UPDATE
+// and ON CONFLICT DO UPDATE. It reports isDefault for the DEFAULT form, which is special only when
+// it is the complete RHS: keywords are legal identifiers, so `SET x = default + 1` keeps parsing
+// `default` as a column reference (grammar.md §16). The placeholder value is never resolved.
+func (p *parser) parseAssignmentRHS() (bool, exprNode, error) {
+	nextKeyword := p.peekKeywordAt(1)
+	nextKind := p.peekKindAt(1)
+	if p.peekKeyword() == "default" && (nextKind == tokComma || nextKind == tokRParen ||
+		nextKind == tokEof || nextKeyword == "from" || nextKeyword == "where" || nextKeyword == "returning" || nextKeyword == "when") {
+		p.advance()
+		return true, exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalNull}}, nil
+	}
+	value, err := p.parseExpr()
+	return false, value, err
+}
+
+// parseTargetAlias parses the optional alias of a write target, its `AS` optional: a bare alias is
+// any word a FROM item's could be (isTableRefStopKeyword) but one of the stop words, which begin the
+// statement's next clause.
+func (p *parser) parseTargetAlias(stop ...string) (*string, error) {
+	if p.peekKeyword() == "as" {
+		p.advance()
+		a, err := p.expectIdentifier()
+		if err != nil {
+			return nil, err
+		}
+		return &a, nil
+	}
+	if t := p.peek(); t.Kind == tokQuotedIdent || (t.Kind == tokWord && !isTableRefStopKeyword(t.Word) && !slices.Contains(stop, t.Word)) {
+		p.advance()
+		a := t.Word
+		return &a, nil
+	}
+	return nil, nil
+}
+
+// parseUpdate parses `UPDATE <table> [[AS] alias] SET <col> = <operand> [, <col> = <operand>]*
+// [FROM <from_list>] [WHERE <pred>] [RETURNING …]`. With a FROM list the result is the mergeStmt the
+// statement means (grammar.md §64), else the update.
+func (p *parser) parseUpdate() (*update, *mergeStmt, error) {
+	if err := p.expectKeyword("update"); err != nil {
+		return nil, nil, err
+	}
+	tablePos := p.here()
+	dbQualifier, table, err := p.parseQualifiedTableName()
+	if err != nil {
+		return nil, nil, err
+	}
+	alias, err := p.parseTargetAlias("set")
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := p.expectKeyword("set"); err != nil {
+		return nil, nil, err
 	}
 
+	assignments, err := p.parseAssignments()
+	if err != nil {
+		return nil, nil, err
+	}
+	if p.peekKeyword() == "from" {
+		joined, err := p.parseJoinedWrite(mergeOriginUpdate, mergeClause{Action: mergeUpdate, Assignments: assignments})
+		if err != nil {
+			return nil, nil, err
+		}
+		joined.Table, joined.TablePos, joined.DB, joined.Alias = table, tablePos, dbQualifier, alias
+		return nil, joined, nil
+	}
+	filter, err := p.parseOptionalWhere()
+	if err != nil {
+		return nil, nil, err
+	}
+	returning, err := p.parseReturning()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &update{Table: table, TablePos: tablePos, DB: dbQualifier, Alias: alias, Assignments: assignments, Filter: filter, Returning: returning}, nil, nil
+}
+
+// parseJoinedWrite parses the rest of a joined UPDATE / DELETE, the cursor on FROM / USING
+// (grammar.md §64): the from list, the WHERE as the join condition (TRUE without one), and RETURNING.
+// clause is the statement's one WHEN MATCHED clause. The caller fills in the target.
+func (p *parser) parseJoinedWrite(origin mergeOrigin, clause mergeClause) (*mergeStmt, error) {
+	p.advance() // FROM / USING
+	from, joins, err := p.parseFromClause()
+	if err != nil {
+		return nil, err
+	}
+	source, sourceLabel := joinedSource(from, joins)
+	on := exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalBool, Bool: true}}
 	filter, err := p.parseOptionalWhere()
 	if err != nil {
 		return nil, err
+	}
+	if filter != nil {
+		on = *filter
 	}
 	returning, err := p.parseReturning()
 	if err != nil {
 		return nil, err
 	}
-	return &update{Table: table, TablePos: tablePos, DB: dbQualifier, Assignments: assignments, Filter: filter, Returning: returning}, nil
+	clause.Kind = mergeMatched
+	return &mergeStmt{
+		Origin: origin, Source: source, SourceLabel: sourceLabel, On: on,
+		Clauses: []mergeClause{clause}, Returning: returning,
+	}, nil
+}
+
+// joinedSource is the source query of a MERGE or a joined write over its FROM items (merge.md §3), and
+// the source's own label. A single item is `SELECT * FROM item`; several are one unaliased join group,
+// whose inner labels stay visible and which has no label of its own (merge.md §2).
+func joinedSource(from tableRef, joins []joinClause) (queryExpr, *string) {
+	if len(joins) > 0 {
+		source := joinGroupBody(from, joins)
+		source.Select.JoinGroup = true
+		return source, nil
+	}
+	var label *string
+	if from.Alias != nil {
+		l := *from.Alias
+		label = &l
+	} else if from.Subquery == nil && from.Values == nil && from.Name != "" {
+		l := from.Name
+		label = &l
+	}
+	return queryExpr{Select: &selectStmt{Items: selectItems{All: true}, From: &from}}, label
 }
 
 // parseMerge parses `MERGE INTO target [[AS] alias] USING source_ref ON cond when_clause+
@@ -7022,19 +7210,9 @@ func (p *parser) parseMerge() (*mergeStmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The target alias; `AS` is optional (PostgreSQL), so any word but USING is an alias.
-	var alias *string
-	if p.peekKeyword() == "as" {
-		p.advance()
-		a, err := p.expectIdentifier()
-		if err != nil {
-			return nil, err
-		}
-		alias = &a
-	} else if t := p.peek(); t.Kind == tokQuotedIdent || (t.Kind == tokWord && t.Word != "using") {
-		p.advance()
-		a := t.Word
-		alias = &a
+	alias, err := p.parseTargetAlias()
+	if err != nil {
+		return nil, err
 	}
 	if err := p.expectKeyword("using"); err != nil {
 		return nil, err
@@ -7058,21 +7236,7 @@ func (p *parser) parseMerge() (*mergeStmt, error) {
 		}
 		joins = append(joins, j)
 	}
-	var source queryExpr
-	var sourceLabel *string
-	if len(joins) == 0 {
-		if from.Alias != nil {
-			l := *from.Alias
-			sourceLabel = &l
-		} else if from.Subquery == nil && from.Values == nil && from.Name != "" {
-			l := from.Name
-			sourceLabel = &l
-		}
-		source = queryExpr{Select: &selectStmt{Items: selectItems{All: true}, From: &from}}
-	} else {
-		source = joinGroupBody(from, joins)
-		source.Select.JoinGroup = true
-	}
+	source, sourceLabel := joinedSource(from, joins)
 	if err := p.expectKeyword("on"); err != nil {
 		return nil, err
 	}
@@ -7169,26 +7333,11 @@ func (p *parser) parseMergeClause() (mergeClause, error) {
 		if err := p.expectKeyword("set"); err != nil {
 			return c, err
 		}
-		for {
-			pos := p.here()
-			column, err := p.expectIdentifier()
-			if err != nil {
-				return c, err
-			}
-			if err := p.expect(tokEq); err != nil {
-				return c, err
-			}
-			isDefault, value, err := p.parseAssignmentRHS()
-			if err != nil {
-				return c, err
-			}
-			c.Assignments = append(c.Assignments, assignment{Column: column, Pos: pos, IsDefault: isDefault, Value: value})
-			if p.peek().Kind == tokComma {
-				p.advance()
-				continue
-			}
-			break
+		assignments, err := p.parseAssignments()
+		if err != nil {
+			return c, err
 		}
+		c.Assignments = assignments
 		c.Action = mergeUpdate
 	case kw == "delete" && c.Kind != mergeNotMatchedByTarget:
 		p.advance()
@@ -7287,28 +7436,42 @@ func (p *parser) parseMergeInsert(c *mergeClause) error {
 	return nil
 }
 
-// parseDelete parses `DELETE FROM <table> [WHERE <pred>]`. No WHERE deletes all rows.
-func (p *parser) parseDelete() (*deleteStmt, error) {
+// parseDelete parses `DELETE FROM <table> [[AS] alias] [USING <from_list>] [WHERE <pred>]
+// [RETURNING …]`. No WHERE deletes all rows. With a USING list the result is the mergeStmt the
+// statement means (grammar.md §64), else the delete.
+func (p *parser) parseDelete() (*deleteStmt, *mergeStmt, error) {
 	if err := p.expectKeyword("delete"); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := p.expectKeyword("from"); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tablePos := p.here()
 	dbQualifier, table, err := p.parseQualifiedTableName()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	alias, err := p.parseTargetAlias()
+	if err != nil {
+		return nil, nil, err
+	}
+	if p.peekKeyword() == "using" {
+		joined, err := p.parseJoinedWrite(mergeOriginDelete, mergeClause{Action: mergeDelete})
+		if err != nil {
+			return nil, nil, err
+		}
+		joined.Table, joined.TablePos, joined.DB, joined.Alias = table, tablePos, dbQualifier, alias
+		return nil, joined, nil
 	}
 	filter, err := p.parseOptionalWhere()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	returning, err := p.parseReturning()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &deleteStmt{Table: table, TablePos: tablePos, DB: dbQualifier, Filter: filter, Returning: returning}, nil
+	return &deleteStmt{Table: table, TablePos: tablePos, DB: dbQualifier, Alias: alias, Filter: filter, Returning: returning}, nil, nil
 }
 
 // parseOptionalWhere parses an optional trailing `WHERE <expr>` (shared by
@@ -7384,7 +7547,7 @@ func (p *parser) parseReturning() (*returningClause, error) {
 }
 
 func (p *parser) parseSelectItems() (selectItems, error) {
-	if p.peek().Kind == tokStar {
+	if p.peek().Kind == tokStar && p.peekKindAt(1) != tokComma {
 		starPos := tokPos(p.pos)
 		starSrcPos := p.here()
 		p.advance()
@@ -7392,10 +7555,20 @@ func (p *parser) parseSelectItems() (selectItems, error) {
 	}
 	var items []selectItem
 	for {
+		// A bare `*` beside other items (grammar.md §8), at any position. No alias.
+		if p.peek().Kind == tokStar {
+			items = append(items, selectItem{Expr: exprNode{Kind: exprStar, Pos: p.here(), StarPos: tokPos(p.pos)}})
+			p.advance()
+			if p.peek().Kind == tokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
 		// `t.*` — a qualified star (all columns of the relation labeled `t`), a select-list /
 		// RETURNING item MIXABLE with other items (grammar.md §15). Recognized by the three-token
 		// shape `identifier "." "*"` before the general expr parser, so `t.col` (Dot then a word)
-		// and `a * b` (no Dot) are untouched, and a bare `*` was already handled above. No `AS` alias.
+		// and `a * b` (no Dot) are untouched, and a bare `*` was already handled above. No alias.
 		if isIdentKind(p.peek().Kind) && p.peekKindAt(1) == tokDot && p.peekKindAt(2) == tokStar {
 			starPos := tokPos(p.pos)
 			qualifierPos := p.here()
@@ -7537,6 +7710,8 @@ func (p *parser) parseNot() (exprNode, error) {
 // IS [NOT] DISTINCT FROM, all non-associative: `a = b = c` is a syntax error, and
 // `a + 1 IS NULL` binds as `(a + 1) IS NULL`. After the shared `IS` `NOT`? it dispatches
 // on the NULL vs DISTINCT FROM keyword (spec/grammar/grammar.ebnf `comparison`).
+// A boolean test may follow any of them but IS DISTINCT FROM, and another boolean test:
+// `a > 1 IS TRUE` tests the comparison (grammar.md §66).
 func (p *parser) parseComparison() (exprNode, error) {
 	// start is the token index where the left operand begins (an IN list's expansion bound).
 	start := p.pos
@@ -7544,6 +7719,42 @@ func (p *parser) parseComparison() (exprNode, error) {
 	if err != nil {
 		return exprNode{}, err
 	}
+	e, err := p.parseComparisonTail(lhs, start)
+	if err != nil || e.Kind == exprIsDistinct {
+		return e, err
+	}
+	base := p.depth
+	for p.atBoolTest() {
+		if err := p.deepen(); err != nil { // each chained test is one more AST level
+			return exprNode{}, err
+		}
+		if e, err = p.parseComparisonTail(e, start); err != nil {
+			return exprNode{}, err
+		}
+	}
+	p.depth = base
+	return e, nil
+}
+
+// atBoolTest reports whether `IS [NOT] {TRUE | FALSE | UNKNOWN}` follows.
+func (p *parser) atBoolTest() bool {
+	if p.peekKeyword() != "is" {
+		return false
+	}
+	at := 1
+	if p.peekKeywordAt(1) == "not" {
+		at = 2
+	}
+	switch p.peekKeywordAt(at) {
+	case "true", "false", "unknown":
+		return true
+	}
+	return false
+}
+
+// parseComparisonTail parses the comparison that follows lhs, or returns lhs when none does. start is
+// the token index where lhs began.
+func (p *parser) parseComparisonTail(lhs exprNode, start int) (exprNode, error) {
 	if p.peekKeyword() == "is" {
 		isPos := p.here()
 		p.advance()
@@ -7563,6 +7774,21 @@ func (p *parser) parseComparison() (exprNode, error) {
 				return exprNode{}, err
 			}
 			return exprNode{Kind: exprIsDistinct, IsDistinct: &isDistinctExpr{Lhs: lhs, Rhs: rhs, Negated: negated}, Pos: isPos}, nil
+		}
+		// IS [NOT] {TRUE | FALSE | UNKNOWN} — the boolean tests (grammar.md §66).
+		test, isTest := boolTestTrue, true
+		switch p.peekKeyword() {
+		case "true":
+		case "false":
+			test = boolTestFalse
+		case "unknown":
+			test = boolTestUnknown
+		default:
+			isTest = false
+		}
+		if isTest {
+			p.advanceSyntaxWord()
+			return exprNode{Kind: exprIsBool, IsBoolOf: &isBoolExpr{Operand: lhs, Test: test, Negated: negated}}, nil
 		}
 		// IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT] [(WITH|WITHOUT) UNIQUE [KEYS]] — the SQL/JSON
 		// well-formedness predicate (json-sql-functions.md §5).
@@ -7871,7 +8097,16 @@ func (p *parser) parseConcat() (exprNode, error) {
 				p.depth = base
 				return lhs, nil
 			}
-			op = opGeneric
+			switch p.peek().Word {
+			case "&":
+				op = opBitAnd
+			case "|":
+				op = opBitOr
+			case "#":
+				op = opBitXor
+			default:
+				op = opGeneric
+			}
 		default:
 			p.depth = base
 			return lhs, nil
@@ -8225,13 +8460,17 @@ func (p *parser) parsePostfix() (exprNode, error) {
 		// `.field` / `.*` — composite field selection (spec/design/composite.md §S4),
 		// parens-required: only on a parenthesized / chained-field base.
 		case p.peek().Kind == tokDot && fieldAccessible:
+			dot := p.pos
 			p.advance()
 			base := expr
 			if p.peek().Kind == tokStar {
+				expr = exprNode{Kind: exprFieldStar, Base: &base, StarPos: tokPos(p.pos)}
 				p.advance()
-				expr = exprNode{Kind: exprFieldStar, Base: &base}
 				fieldAccessible = false // `.*` is terminal
 			} else {
+				if p.fieldBases != nil && base.Kind == exprColumn {
+					p.fieldBases[p.pos] = parenthesizedName(p.tokens, dot-1)
+				}
 				field, err := p.expectIdentifier()
 				if err != nil {
 					return exprNode{}, err
@@ -8890,6 +9129,10 @@ func (p *parser) parseFunctionCall() (exprNode, error) {
 	if p.peekKeyword() == "position" {
 		return p.parsePositionForm()
 	}
+	// An UNQUOTED `trim` is only the SQL special form.
+	if p.peekKeyword() == "trim" {
+		return p.parseTrimForm()
+	}
 	// An UNQUOTED `substring` / `overlay` admits its SQL special form after the first argument
 	// (below).
 	substringForm := p.peekKeyword() == "substring"
@@ -9428,6 +9671,66 @@ func (p *parser) parsePositionForm() (exprNode, error) {
 	return exprNode{Kind: exprFuncCall, FuncCall: &funcCallExpr{Name: name, Args: []*exprNode{&str, &sub}}, Pos: pos}, nil
 }
 
+// parseTrimForm parses the SQL special form `TRIM([BOTH | LEADING | TRAILING] [chars] FROM s)` and its
+// comma forms (grammar.ebnf `trim_expr`, grammar.md §67), the cursor on the unquoted `trim`. It
+// desugars to the ordinary call `btrim` / `ltrim` / `rtrim`, the trimmed characters after the
+// arguments that follow FROM — PostgreSQL's rewrite. BOTH / LEADING / TRAILING are the side only
+// directly after the `(`. No FILTER / OVER may follow (the form is not a function application).
+func (p *parser) parseTrimForm() (exprNode, error) {
+	pos := p.here()
+	p.advance() // TRIM
+	if err := p.expect(tokLParen); err != nil {
+		return exprNode{}, err
+	}
+	name := "btrim"
+	switch p.peekKeyword() {
+	case "both":
+		p.advanceSyntaxWord()
+	case "leading":
+		p.advanceSyntaxWord()
+		name = "ltrim"
+	case "trailing":
+		p.advanceSyntaxWord()
+		name = "rtrim"
+	}
+	var chars *exprNode
+	var args []*exprNode
+	if p.peekKeyword() != "from" {
+		first, err := p.parseExpr()
+		if err != nil {
+			return exprNode{}, err
+		}
+		if p.peekKeyword() == "from" {
+			chars = &first
+		} else {
+			args = append(args, &first)
+		}
+	}
+	if len(args) == 0 {
+		p.advanceSyntaxWord() // FROM
+		first, err := p.parseExpr()
+		if err != nil {
+			return exprNode{}, err
+		}
+		args = append(args, &first)
+	}
+	for p.peek().Kind == tokComma {
+		p.advance()
+		next, err := p.parseExpr()
+		if err != nil {
+			return exprNode{}, err
+		}
+		args = append(args, &next)
+	}
+	if err := p.expect(tokRParen); err != nil {
+		return exprNode{}, err
+	}
+	if chars != nil {
+		args = append(args, chars)
+	}
+	return exprNode{Kind: exprFuncCall, FuncCall: &funcCallExpr{Name: name, Args: args}, Pos: pos}, nil
+}
+
 // parseOverlayTail parses the tail of the SQL special form `OVERLAY(s PLACING r FROM start [FOR
 // count])` (grammar.ebnf `overlay_expr`), the cursor on PLACING. It desugars to the ordinary call
 // `overlay(s, r, start[, count])` — PostgreSQL's rewrite. FROM is required. No FILTER / OVER may
@@ -9603,7 +9906,7 @@ func (p *parser) isValuesAtIndex(i int) bool {
 func (p *parser) isWithClauseAtIndex(i int) bool { return p.isWithClauseAtOffset(i - p.pos) }
 
 // isQueryFollowAtIndex reports whether the token at index i may follow a parenthesized query but
-// never a parenthesized expression: a set operator, a trailing ORDER/LIMIT/OFFSET, or a closing `)`.
+// never a parenthesized expression: a set operator, a trailing ORDER/LIMIT/OFFSET/FETCH, or a closing `)`.
 func (p *parser) isQueryFollowAtIndex(i int) bool {
 	if i >= len(p.tokens) {
 		return false
@@ -9616,7 +9919,7 @@ func (p *parser) isQueryFollowAtIndex(i int) bool {
 		return false
 	}
 	switch t.Word {
-	case "union", "intersect", "except", "order", "limit", "offset":
+	case "union", "intersect", "except", "order", "limit", "offset", "fetch":
 		return true
 	}
 	return false
@@ -9637,6 +9940,15 @@ func (p *parser) advance() token {
 		p.pos++
 	}
 	return t
+}
+
+// advanceSyntaxWord consumes a keyword of an expression's own syntax. A RENAME COLUMN rewrite of
+// stored text skips the token, so a column spelled like it does not rename the syntax.
+func (p *parser) advanceSyntaxWord() {
+	if p.modifierNames != nil {
+		p.modifierNames[p.pos] = true
+	}
+	p.advance()
 }
 
 // expect consumes the current token, requiring its kind to equal want.
@@ -9810,22 +10122,75 @@ func renderTokens(tokens []token) string {
 	return strings.Join(parts, " ")
 }
 
-// rewriteColumnIdentifier rewrites references to one table column in persisted expression text,
-// leaving function/type/named-argument identifiers and unrelated composite fields untouched.
-func rewriteColumnIdentifier(text, table, old, next string) (string, exprNode, error) {
+// storedRewrite is a stored expression's text being rewritten by an ALTER TABLE.
+type storedRewrite struct {
+	tokens []token
+	// modifierNames marks the identifiers that name no column (parser.modifierNames).
+	modifierNames map[int]bool
+	// rowFields is each `( table ) . column`, a field selected from the table's whole row (grammar.md
+	// §15): the column's token index to the table name's.
+	rowFields map[int]int
+}
+
+// lexStored lexes and parses the stored expression text of table, whose columns are columns.
+func lexStored(text, table string, columns []catColumn) (*storedRewrite, error) {
 	tokens, err := lex(text)
+	if err != nil {
+		return nil, err
+	}
+	p := newParser(tokens)
+	p.modifierNames = map[int]bool{}
+	p.fieldBases = map[int]int{}
+	if _, err := p.parseExpr(); err != nil {
+		return nil, err
+	}
+	w := &storedRewrite{tokens: tokens, modifierNames: p.modifierNames, rowFields: map[int]int{}}
+	if !hasColumn(columns, table) {
+		for field, base := range p.fieldBases {
+			if tokenNames(tokens[base], table) {
+				w.rowFields[field] = base
+			}
+		}
+	}
+	return w, nil
+}
+
+// render is the rewritten text and its parse. unwrap writes each `( table ) . column` as
+// `table . column`, for a table that is getting a column of its own name, which a parenthesized name
+// would read.
+func (w *storedRewrite) render(unwrap bool) (string, exprNode, error) {
+	parens := map[int]bool{}
+	if unwrap {
+		for field, base := range w.rowFields {
+			for depth := 1; depth < field-base-1; depth++ {
+				parens[base-depth], parens[base+depth] = true, true
+			}
+		}
+	}
+	var out []token
+	for i, t := range w.tokens {
+		if t.Kind != tokEof && !parens[i] {
+			out = append(out, t)
+		}
+	}
+	text := renderTokens(out)
+	expr, err := parseExpression(text)
+	return text, expr, err
+}
+
+// rewriteColumnIdentifier rewrites references to one column of table (whose columns are columns) in
+// persisted expression text, leaving function/type/named-argument identifiers and unrelated composite
+// fields untouched.
+func rewriteColumnIdentifier(text, table, old, next string, columns []catColumn) (string, exprNode, error) {
+	// A modifier such as shape(point, -12) looks like a function call. Use
+	// the parser's distinction to rewrite only actual column arguments.
+	w, err := lexStored(text, table, columns)
 	if err != nil {
 		return "", exprNode{}, err
 	}
-	// A modifier such as shape(point, -12) looks like a function call. Use
-	// the parser's distinction to rewrite only actual column arguments.
-	p := newParser(tokens)
-	p.modifierNames = make(map[int]bool)
-	if _, err := p.parseExpr(); err != nil {
-		return "", exprNode{}, err
-	}
+	tokens := w.tokens
 	for i := range tokens {
-		if !tokenNames(tokens[i], old) || p.modifierNames[i] {
+		if !tokenNames(tokens[i], old) || w.modifierNames[i] {
 			continue
 		}
 		var prev, prev2, after token
@@ -9838,38 +10203,35 @@ func rewriteColumnIdentifier(text, table, old, next string) (string, exprNode, e
 		if i+1 < len(tokens) {
 			after = tokens[i+1]
 		}
+		_, rowField := w.rowFields[i]
 		skip := after.Kind == tokLParen || after.Kind == tokFatArrow || after.Kind == tokStr ||
 			prev.Kind == tokDoubleColon || (prev.Kind == tokWord && prev.Word == "as") ||
-			(prev.Kind == tokDot && !tokenNames(prev2, table)) ||
+			(prev.Kind == tokDot && !tokenNames(prev2, table) && !rowField) ||
 			(after.Kind == tokDot && old == table)
 		if !skip {
 			tokens[i] = nameToken(next)
 		}
 	}
-	if len(tokens) > 0 && tokens[len(tokens)-1].Kind == tokEof {
-		tokens = tokens[:len(tokens)-1]
-	}
-	rewritten := renderTokens(tokens)
-	expr, err := parseExpression(rewritten)
-	return rewritten, expr, err
+	return w.render(next == table)
 }
 
-func rewriteTableQualifier(text, old, next string) (string, exprNode, error) {
-	tokens, err := lex(text)
+// rewriteTableQualifier rewrites the qualifier of table old's columns (columns) in persisted
+// expression text to next, in `( old ) . column` too.
+func rewriteTableQualifier(text, old, next string, columns []catColumn) (string, exprNode, error) {
+	w, err := lexStored(text, old, columns)
 	if err != nil {
 		return "", exprNode{}, err
+	}
+	tokens := w.tokens
+	for _, base := range w.rowFields {
+		tokens[base] = nameToken(next)
 	}
 	for i := 0; i+1 < len(tokens); i++ {
 		if tokenNames(tokens[i], old) && tokens[i+1].Kind == tokDot {
 			tokens[i] = nameToken(next)
 		}
 	}
-	if len(tokens) > 0 && tokens[len(tokens)-1].Kind == tokEof {
-		tokens = tokens[:len(tokens)-1]
-	}
-	rewritten := renderTokens(tokens)
-	expr, err := parseExpression(rewritten)
-	return rewritten, expr, err
+	return w.render(hasColumn(columns, next))
 }
 
 // parseNameText parses a name-valued TEXT argument as exactly one identifier — the sequence
@@ -9932,6 +10294,15 @@ func parseNameText(text string) (string, error) {
 	return name, nil
 }
 
+// parenthesizedName is the index of the name in a name's parentheses, `( name )` or `( ( name ) )`,
+// whose last `)` is at end.
+func parenthesizedName(tokens []token, end int) int {
+	for tokens[end].Kind == tokRParen {
+		end--
+	}
+	return end
+}
+
 // tokenNames reports whether an identifier token (bare word or quoted) spells exactly name
 // (byte-exact after the lexer's fold, grammar.md §3).
 func tokenNames(t token, name string) bool {
@@ -9967,6 +10338,30 @@ func quoteIdentifier(name string) string {
 		return name
 	}
 	return "\"" + strings.ReplaceAll(name, "\"", "\"\"") + "\""
+}
+
+// typeNameSQL is a parsed type name (expectTypeName, "[]" appended for an array) and its modifier as
+// SQL text that parses back to them: the modifier stands before an array's brackets, and a name the
+// parser would read as another is quoted.
+func typeNameSQL(name string, tm *typeMod) string {
+	base, isArray := strings.CutSuffix(name, "[]")
+	switch base {
+	case "character varying", "double precision", "timestamp with time zone", "timestamp without time zone",
+		"time without time zone":
+		// Written as bare words.
+	case "char", "character", "nchar":
+		// The bare word is the character type, which is parsed as bpchar.
+		base = "\"" + base + "\""
+	default:
+		base = quoteIdentifier(base)
+	}
+	if tm != nil {
+		base += " " + tm.render()
+	}
+	if isArray {
+		base += "[]"
+	}
+	return base
 }
 
 func renderToken(t token) string {

@@ -7,8 +7,8 @@
 # whole-value IS NULL rule, and (R3) the range_cmp total order driving =/</ORDER BY/DISTINCT. The
 # constructor/operator surface lands in follow-ons (RF1–RF4). Since the range-PK slice a range IS a
 # valid PRIMARY KEY / ordered index / UNIQUE key / FK target — the first CONTAINER key (range-bounds,
-# encoding.md §2.11; PG also indexes ranges via its range btree opclass), exercised below; a range
-# DEFAULT stays 0A000 and a cross-element comparison (int4range × int8range) is 42804 (per-core tests —
+# encoding.md §2.11; PG also indexes ranges via its range btree opclass), exercised below; a
+# cross-element comparison (int4range × int8range) is 42804 (per-core tests —
 # PG allows the former and reports 42883 for the latter). The names int4range/int8range are jed aliases
 # of i32range/i64range, used here so the SQL is oracle-clean (the canonical i32range/i64range spelling
 # is a per-core divergence test). range_out matches PostgreSQL byte-for-byte. Format:

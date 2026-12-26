@@ -64,8 +64,8 @@ pub enum Token {
     /// scanned greedily after `=`; the legacy `:=` spelling is not part of jed's surface. See
     /// spec/design/grammar.md §17.
     FatArrow,
-    /// The `||` array concatenation operator (`a || b`). Two `|` scanned greedily; a lone `|` is a
-    /// 42601 syntax error (jed has no bitwise-or). See spec/design/grammar.md §39, array-functions.md §8.
+    /// The `||` array concatenation operator (`a || b`). Two `|` scanned greedily; a lone `|` is an
+    /// `Op`, the bitwise-or. See spec/design/grammar.md §39, array-functions.md §8.
     Concat,
     /// The `->` jsonb accessor operator (`doc -> 'key'` / `doc -> 0`). `-` then `>`, scanned greedily.
     /// See spec/design/json-sql-functions.md §1.
@@ -97,7 +97,7 @@ pub enum Token {
     /// spec/design/grammar.md §40, array-functions.md §10.
     ContainedBy,
     /// The `&&` array overlap operator (`a && b` — do `a` and `b` share an element). Two `&` scanned
-    /// greedily; a lone `&` is a 42601 syntax error. See spec/design/grammar.md §40, array-functions.md §10.
+    /// greedily; a lone `&` is an `Op`, the bitwise-and. See spec/design/grammar.md §40, array-functions.md §10.
     Overlaps,
     /// The `<<` range strictly-left operator (`a << b`). Two `<`. See range-functions.md §3 (RF3).
     StrictlyLeft,

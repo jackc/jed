@@ -9,14 +9,15 @@ func domainCorrupt(msg string) error { return newError(DataCorrupted, msg) }
 
 // pushDomainColumn appends a domain column's entry: a Direct use is type code 22, the flags, the
 // domain's name, then the expression default (or generation expression) text and the collation
-// name; an element use is an array column (15) whose element descriptor is 22 + name.
+// name; an element use is an array column (15) whose element descriptor is 22 + name, laid out the same
+// after it.
 func pushDomainColumn(out []byte, w *typeDirWriter, col *catColumn) []byte {
 	du := col.Domain
 	var flags byte
 	if col.NotNull {
 		flags |= 0b10
 	}
-	if col.DefaultExpr != nil && !du.Element {
+	if col.DefaultExpr != nil {
 		flags |= 0b1000
 	}
 	if col.Collation != "" {
@@ -28,7 +29,7 @@ func pushDomainColumn(out []byte, w *typeDirWriter, col *catColumn) []byte {
 	if du.Element {
 		out = append(out, 15, flags)
 		out = pushNamedType(out, 22, du.Name)
-		out = pushGeneratedText(out, col)
+		out = pushExprText(out, col)
 		out = pushGeneratedFlags(out, w, col)
 	} else {
 		out = append(out, 22, flags)

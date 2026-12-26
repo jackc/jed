@@ -948,6 +948,11 @@ function builtinOperatorCost(op: BinaryOp, params: ParamTypes): number {
     case "mul":
     case "div":
     case "mod":
+    case "bitAnd":
+    case "bitOr":
+    case "bitXor":
+    case "strictlyLeft":
+    case "strictlyRight":
       return params.operatorCost;
     default:
       return 0;
@@ -1357,6 +1362,9 @@ export function isOperatorMismatch(err: unknown): boolean {
 // The binary operators a host may bind, for mapping a registered symbol to its operator.
 const OVERLOADABLE_BINARY_OPS: readonly BinaryOp[] = [
   "tilde",
+  "bitAnd",
+  "bitOr",
+  "bitXor",
   "add",
   "sub",
   "mul",
@@ -1398,7 +1406,7 @@ setOperatorHooks({
       if (slot.ctype === null) return slot.sig;
       if (slot.ctype.kind === "array") return `${rtName(slot.ctype.elem)}[]`;
     }
-    throw engineError("undefined_object", `type ${JSON.stringify(name)} does not exist`);
+    throw engineError("undefined_object", `type "${name}" does not exist`);
   },
   accepts(symbol, left, right, types) {
     const op = OVERLOADABLE_BINARY_OPS.find((o) => binaryOpSymbol(o) === symbol);
@@ -2686,7 +2694,7 @@ export function missingGistErr(h: HostTypeEntry): EngineError {
   if (h.unavailable !== "") return h.unavailableErr();
   return engineError(
     "collation_version_mismatch",
-    `type ${JSON.stringify(h.name)} is not available: it registers no GiST operator class`,
+    `type "${h.name}" is not available: it registers no GiST operator class`,
   );
 }
 

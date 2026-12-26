@@ -17,6 +17,9 @@ import { binaryOpSymbol } from "./resolve.ts";
 // and generic).
 const SYMBOL_OPS: readonly BinaryOp[] = [
   "tilde",
+  "bitAnd",
+  "bitOr",
+  "bitXor",
   "add",
   "sub",
   "mul",

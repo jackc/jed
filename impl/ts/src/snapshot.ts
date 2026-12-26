@@ -1283,27 +1283,44 @@ export class Snapshot {
   // by).
   private checkTruncateForeignKeys(truncates: Set<string>): void {
     for (const parent of [...truncates].sort(compareTextC)) {
-      const children = [...this.tables.keys()]
-        .filter(
-          (key) =>
-            !truncates.has(key) && this.tables.get(key)!.fks.some((fk) => fk.refTable === parent),
-        )
-        .sort(compareTextC);
-      if (children.length > 0) {
+      const child = this.outsideReference(parent, truncates);
+      if (child !== undefined) {
         throw engineError(
           "feature_not_supported",
           "unsupported ON COMMIT and foreign key combination",
         ).withDetail(
-          `Table "${this.tables.get(children[0]!)!.name}" references "${this.tables.get(parent)!.name}", but they do not have the same ON COMMIT setting.`,
+          `Table "${child}" references "${this.tables.get(parent)!.name}", but they do not have the same ON COMMIT setting.`,
         );
       }
     }
   }
 
-  // truncateTable empties a table's rows and every index's entries, keeping its definition (ON COMMIT
-  // DELETE ROWS, temp-tables.md §5.1); its statistics stay, marked stale as after any write. A table
-  // that is already empty is left untouched, so reports false.
-  private truncateTable(t: Table): boolean {
+  // outsideReference is the first table, by name bytes, that references parent and is not in
+  // truncates: emptying parent would strand its rows.
+  outsideReference(parent: string, truncates: Set<string>): string | undefined {
+    return [...this.tables.keys()]
+      .filter(
+        (key) =>
+          !truncates.has(key) && this.tables.get(key)!.fks.some((fk) => fk.refTable === parent),
+      )
+      .sort(compareTextC)[0];
+  }
+
+  // truncateClosure is the tables TRUNCATE … CASCADE empties (spec/design/grammar.md §65): the listed
+  // ones and every table that references one of them, transitively.
+  truncateClosure(listed: Set<string>): Set<string> {
+    const closure = new Set(listed);
+    for (;;) {
+      const added = this.fkDependentsExcluding(closure);
+      if (added.length === 0) return closure;
+      for (const d of added) closure.add(d.refTableKey);
+    }
+  }
+
+  // truncateTable empties a table's rows and every index's entries, keeping its definition (TRUNCATE,
+  // grammar.md §65, and ON COMMIT DELETE ROWS, temp-tables.md §5.1); its statistics stay, marked stale
+  // as after any write. A table that is already empty is left untouched, so reports false.
+  truncateTable(t: Table): boolean {
     let empty = this.stores.get(t.name)!.treeRoot() === null;
     for (const ix of t.indexes) {
       if (this.indexStores.get(ix.name)!.treeRoot() !== null) empty = false;

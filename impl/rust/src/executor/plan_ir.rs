@@ -70,6 +70,16 @@ impl QueryPlan {
         }
     }
 
+    /// The written select item behind each output column ([`SelectPlan::written_items`]), a nested
+    /// WITH's being its body's.
+    pub(crate) fn written_items(&self) -> Option<&[Option<usize>]> {
+        match self {
+            QueryPlan::Select(s) => s.written_items.as_deref(),
+            QueryPlan::With(w) => w.body.written_items(),
+            QueryPlan::SetOp(_) | QueryPlan::Values(_) => None,
+        }
+    }
+
     /// The output column names — the basis for a CTE's synthetic relation when there is no
     /// column-rename list (spec/design/cte.md §1).
     pub(crate) fn column_names(&self) -> &[String] {
@@ -291,6 +301,9 @@ pub(crate) enum SrfKind {
     Scalar,
     /// `generate_series(start, stop[, step])` — an integer series (functions.md §10).
     GenerateSeries,
+    /// `generate_series(start, stop, step interval[, zone])` over timestamp or timestamptz
+    /// (functions.md §10); its row estimate is the default.
+    GenerateTimestampSeries,
     /// `unnest(anyarray)` — one row per array element, flattened row-major (array-functions.md §9).
     Unnest,
     /// `unnest(record[]) AS u(c type, …)` — one row per anonymous-record element, its fields spread
@@ -567,6 +580,9 @@ pub(crate) struct SelectPlan {
     pub(crate) column_derivs: Vec<Deriv>,
     /// Each output column's domain and typmod (create-table-as.md §2), carried the same way.
     pub(crate) column_decls: Vec<OutputDecl>,
+    /// The index of the written select item behind each output column, `None` for a star's column
+    /// (grammar.md §8). `None` when the list has no star or is a lone `*`.
+    pub(crate) written_items: Option<Vec<Option<usize>>>,
     pub(crate) distinct: bool,
     /// `DISTINCT ON`: the number of leading `order` keys that form the dedup key (0 = none). The
     /// sorted rows keep the first of each run of equal keys, before LIMIT/OFFSET and projection

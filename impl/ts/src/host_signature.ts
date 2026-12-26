@@ -192,7 +192,7 @@ export function parseHostSlot(types: readonly HostTypeEntry[], name: string): Ho
     if (e !== null) return exactSlot(e);
     const members = familyMembers(fam);
     if (members.length === 0) {
-      throw engineError("undefined_object", `type family ${JSON.stringify(fam)} does not exist`);
+      throw engineError("undefined_object", `type family "${fam}" does not exist`);
     }
     // A one-member family admits exactly its type: the slot is that type's.
     if (members.length === 1) return exactSlot(members[0]!);
@@ -228,7 +228,7 @@ export function containerType(types: readonly HostTypeEntry[], name: string): Re
   try {
     sig = sigType(types, base);
   } catch {
-    throw engineError("undefined_object", `type ${JSON.stringify(name)} does not exist`);
+    throw engineError("undefined_object", `type "${name}" does not exist`);
   }
   return { kind: "array", elem: sigResolved(sig) };
 }
@@ -265,7 +265,7 @@ export function parseHostResult(
       const rest = name.slice(SAME_AS_INPUT_RULE.length + 1);
       const v = /^[+-]?[0-9]+$/.test(rest) ? Number.parseInt(rest, 10) : Number.NaN;
       if (!Number.isSafeInteger(v) || String(v) !== rest) {
-        throw invalid(`${JSON.stringify(name)} names no argument`);
+        throw invalid(`"${name}" names no argument`);
       }
       n = v;
     }

@@ -144,7 +144,7 @@ export function resolveHostSet(
         if (p.name === c.name) {
           throw fail(
             "invalid_function_definition",
-            `parameter name ${JSON.stringify(c.name)} used more than once`,
+            `parameter name "${c.name}" used more than once`,
           );
         }
       }

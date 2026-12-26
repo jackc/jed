@@ -179,14 +179,14 @@ WHERE status = 1 ORDER BY priority DESC, id LIMIT 2;`,
     title: 'DROP INDEX',
     group: indexes,
     summary: 'Remove a secondary index while keeping its table.',
-    syntax: 'DROP INDEX name',
+    syntax: 'DROP INDEX [ IF EXISTS ] name [, ...] [ CASCADE | RESTRICT ]',
     parameters: {
       name: 'Use the index name. Removing a standalone UNIQUE index also stops its uniqueness checks. For an index owned by a constraint, drop the constraint with ALTER TABLE instead (2BP01).'
     },
     result: 'The table rows remain available. The planner may choose another access path.',
     setup: 'CREATE INDEX issue_titles ON issues (title);',
     example: 'DROP INDEX issue_titles;',
-    difference: 'Supply one name. IF EXISTS and CONCURRENTLY are unavailable for DROP INDEX.',
+    difference: 'CONCURRENTLY is unavailable for DROP INDEX.',
     see: ['create-index', 'alter-table', 'reindex'],
     guide: 'indexes'
   },

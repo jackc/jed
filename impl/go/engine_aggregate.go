@@ -54,7 +54,7 @@ func newAggregateKernel(k *engineKernelRow) aggregateKernel {
 func engineAggregateKernel(subject, name string) (*engineKernelRow, error) {
 	k, ok := engineKernelNamed(name)
 	if !ok {
-		return nil, newError(UndefinedFunction, fmt.Sprintf("%s: engine kernel %q does not exist", subject, name))
+		return nil, newError(UndefinedFunction, fmt.Sprintf("%s: engine kernel \"%s\" does not exist", subject, name))
 	}
 	if !k.host {
 		return nil, k.notOffered(subject)

@@ -88,7 +88,7 @@ enum ProverConst<'a> {
 impl<'a> ProverConst<'a> {
     fn from_rexpr(e: &'a RExpr) -> Option<Self> {
         Some(match e {
-            RExpr::ConstInt(n) => ProverConst::Int(*n),
+            RExpr::ConstInt(n, _) => ProverConst::Int(*n),
             RExpr::ConstText(s) => ProverConst::Text(Cow::Borrowed(s)),
             RExpr::ConstDecimal(d) => ProverConst::Decimal(Cow::Borrowed(d)),
             RExpr::ConstDate(d) => ProverConst::Date(*d),

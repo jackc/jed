@@ -34,7 +34,7 @@ export type TokenKind =
   | "fatArrow" // => — the named-argument arrow (name => value, PostgreSQL named notation); two
   //              chars scanned greedily after "=", the legacy ":=" is not jed's surface (grammar.md §17)
   | "concat" // || — the array concatenation operator (a || b); two "|" scanned greedily, a lone
-  //              "|" is a 42601 syntax error (jed has no bitwise-or) (spec/design/grammar.md §39)
+  //              "|" is an "op" token (spec/design/grammar.md §39)
   | "arrow" // -> — the jsonb accessor operator (doc -> 'key' / doc -> 0); "-" then ">", scanned
   //              greedily (spec/design/json-sql-functions.md §1)
   | "arrowText" // ->> — the jsonb accessor-as-text operator (doc ->> 'key'); "-" then ">>", scanned
@@ -56,14 +56,14 @@ export type TokenKind =
   //              "@" then "@", scanned greedily (spec/design/jsonpath.md §6)
   | "containedBy" // <@ — the array contained-by operator (a <@ b — is a contained by b) (grammar.md §40)
   | "overlaps" // && — the array overlap operator (a && b — do a and b share an element); two "&"
-  //              scanned greedily, a lone "&" is a 42601 syntax error (spec/design/grammar.md §40)
-  | "strictlyLeft" // << — the range strictly-left operator (a << b). Two "<". See range-functions.md §3 (RF3).
-  | "strictlyRight" // >> — the range strictly-right operator (a >> b). Two ">". See range-functions.md §3 (RF3).
+  //              scanned greedily, a lone "&" is an "op" token (spec/design/grammar.md §40)
+  | "strictlyLeft" // << — the range strictly-left operator and the left shift. Two "<". See range-functions.md §3 (RF3).
+  | "strictlyRight" // >> — the range strictly-right operator and the right shift. Two ">". See range-functions.md §3 (RF3).
   | "notExtendRight" // &< — the range not-extend-right operator (a &< b). "&" then "<". See range-functions.md §3.
   | "notExtendLeft" // &> — the range not-extend-left operator (a &> b). "&" then ">". See range-functions.md §3.
   | "adjacent" // -|- — the range adjacency operator (a -|- b). "-" "|" "-", scanned greedily and
   //              checked BEFORE the "--" line comment. See range-functions.md §3 (RF3).
-  | "tilde" // ~ — the regular-expression match operator (s ~ p). See grammar.md §22b, regex.md.
+  | "tilde" // ~ — the regular-expression match operator (s ~ p) and the prefix complement. See grammar.md §22b, regex.md.
   | "tildeStar" // ~* — the case-insensitive regex match operator (s ~* p). "~" then "*", scanned greedily.
   | "bangTilde" // !~ — the negated regex match operator (s !~ p). "!" then "~", checked before "!="→"ne".
   | "bangTildeStar" // !~* — the negated case-insensitive regex match operator (s !~* p). "!" "~" "*".

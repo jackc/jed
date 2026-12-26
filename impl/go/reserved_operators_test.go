@@ -21,7 +21,8 @@ func TestReservedOperatorRegistrations(t *testing.T) {
 		if f.name != row.kernel || f.ekernel == nil || f.ekernel.name != row.kernel {
 			t.Errorf("operator %s(%s, %s) names %s, not its kernel %s", row.symbol, row.left, row.right, f.name, row.kernel)
 		}
-		if o.closed != !overloadableSymbol(row.symbol) {
+		// A closed symbol's prefix form is open: a prefix `~` is not the regular-expression match.
+		if o.closed != (!o.prefix && !overloadableSymbol(row.symbol)) {
 			t.Errorf("operator %s(%s, %s): closed = %v", row.symbol, row.left, row.right, o.closed)
 		}
 		if o.closed {

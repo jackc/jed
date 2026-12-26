@@ -6,40 +6,50 @@ use super::*;
 
 /// Resolve one `GROUP BY` grouping term to a column or a materialized expression (aggregates.md §15).
 /// Classifies the term: a bare integer literal is a select-list ORDINAL (1-based; out of range
-/// 42P10) whose target select item is then resolved as a term; otherwise it is a column / alias /
+/// 42P10) whose target output column is then resolved as a term; otherwise it is a column / alias /
 /// general expression (`resolve_group_named`).
 pub(crate) fn resolve_group_term(
     scope: &Scope,
     term: &Expr,
-    items: &SelectItems,
+    cols: &OutputCols,
     params: &mut ParamTypes,
 ) -> Result<GroupKeyResolved> {
     // Only a *bare* integer literal is an ordinal — `GROUP BY 1`; `GROUP BY 1 + 1` is a constant
     // expression (PG). The parser folds a unary minus into the value, so a negative is just out of
-    // range. The select list fixes the position count: `*` expands to the scope width.
+    // range.
     if let Expr::Literal(Literal::Int(n), _) = term {
-        let ncols = match items {
-            SelectItems::All(_) => scope.width() as i64,
-            SelectItems::Items(its) => its.len() as i64,
-        };
-        if *n < 1 || *n > ncols {
-            return Err(EngineError::new(
-                SqlState::InvalidColumnReference,
-                format!("GROUP BY position {n} is not in select list"),
-            ));
-        }
-        let pos = (*n - 1) as usize;
-        return match items {
-            // `SELECT *` — the ordinal names the column at that scope position directly.
-            // A virtual generated column groups by its expansion (generated-columns.md §5.4).
-            SelectItems::All(_) if is_virtual_at(scope, pos) => {
-                resolve_group_expr(scope, &virtual_column_ast(scope, pos), params)
-            }
-            SelectItems::All(_) => Ok(GroupKeyResolved::Column(pos)),
-            SelectItems::Items(its) => resolve_group_expr(scope, &its[pos].expr, params),
-        };
+        let i = cols.at_position(*n, "GROUP BY")?;
+        return resolve_group_output(scope, cols, i, params);
     }
-    resolve_group_named(scope, term, items, params)
+    resolve_group_named(scope, term, cols, params)
+}
+
+/// Resolve the output column `i` an ordinal or alias names as a grouping term.
+fn resolve_group_output(
+    scope: &Scope,
+    cols: &OutputCols,
+    i: usize,
+    params: &mut ParamTypes,
+) -> Result<GroupKeyResolved> {
+    match cols.col(i) {
+        OutputCol::Item(it) => resolve_group_expr(scope, &it.expr, params),
+        OutputCol::Field(e) => resolve_group_expr(scope, e, params),
+        OutputCol::Column(Resolved::Local(s)) if !is_virtual_at(scope, *s) => {
+            Ok(GroupKeyResolved::Column(*s))
+        }
+        // A virtual generated column groups by its expansion (generated-columns.md §5.4), and an
+        // enclosing query's column is an expression here.
+        OutputCol::Column(r) => {
+            let column = scope.column_of(*r);
+            let (node, ty) = resolve_column_ref(scope, &AggCtx::Forbidden, *r, &column.name)?;
+            Ok(GroupKeyResolved::Expr {
+                node,
+                ty,
+                key: GroupKey::Column(*r),
+                deriv: cat_column_deriv(column),
+            })
+        }
+    }
 }
 
 /// Resolve a non-ordinal grouping term: a bare/qualified column, an output alias, or a general
@@ -48,7 +58,7 @@ pub(crate) fn resolve_group_term(
 pub(crate) fn resolve_group_named(
     scope: &Scope,
     term: &Expr,
-    items: &SelectItems,
+    cols: &OutputCols,
     params: &mut ParamTypes,
 ) -> Result<GroupKeyResolved> {
     match term {
@@ -66,8 +76,8 @@ pub(crate) fn resolve_group_named(
             // No input column of this name: try an output alias (`SELECT a+b AS s … GROUP BY s`).
             // If none matches either, propagate the original 42703.
             Err(e) if e.state == SqlState::UndefinedColumn => {
-                match order_alias_match(items, name, scope)? {
-                    Some(aexpr) => resolve_group_expr(scope, aexpr, params),
+                match cols.named(name, scope)? {
+                    Some(i) => resolve_group_output(scope, cols, i, params),
                     // A whole-row reference groups by the record value (grammar.md §15).
                     None if scope.is_record_whole_row(name) => {
                         resolve_group_expr(scope, term, params)
@@ -124,11 +134,34 @@ pub(crate) fn resolve_group_expr(
                 return Ok(GroupKeyResolved::Column(idx));
             }
         }
+        // A field of a whole-row reference is its column (grammar.md §15).
+        Expr::FieldAccess { base, field } => {
+            if let Some(r) = scope.whole_row_field(base, field)
+                && let Resolved::Local(idx) = r?
+                && !is_virtual_at(scope, idx)
+            {
+                return Ok(GroupKeyResolved::Column(idx));
+            }
+        }
         _ => {}
     }
     let mut sub = AggCtx::Forbidden;
-    let (rexpr, ty) = resolve(scope, e, None, &mut sub, params)?;
-    Ok(GroupKeyResolved::Expr(rexpr, ty, e.clone()))
+    let (node, ty) = resolve(scope, e, None, &mut sub, params)?;
+    let deriv = if ty.collatable() {
+        derive_collation(scope, e)?
+    } else {
+        Deriv::None
+    };
+    let key = match scope.column_ref(e) {
+        Some(Ok(r)) => GroupKey::Column(r),
+        _ => GroupKey::Expr(e.clone()),
+    };
+    Ok(GroupKeyResolved::Expr {
+        node,
+        ty,
+        key,
+        deriv,
+    })
 }
 
 /// If `e` structurally matches a general-expression `GROUP BY` key in this aggregate context, return
@@ -136,41 +169,32 @@ pub(crate) fn resolve_group_expr(
 /// fires in `Collect` / `GroupedWindow`; an aggregate operand / FILTER resolves under `Forbidden`, so
 /// a grouping expression there is correctly NOT remapped (it is a per-row value, not the group key).
 pub(crate) fn match_group_expr(agg: &AggCtx, e: &Expr) -> Option<(usize, ResolvedType)> {
-    let gke = match agg {
-        AggCtx::Collect {
-            group_key_exprs, ..
-        }
-        | AggCtx::GroupedWindow {
-            group_key_exprs, ..
-        } => group_key_exprs,
-        _ => return None,
-    };
-    gke.iter().enumerate().find_map(|(p, gk)| match gk {
-        Some((ge, ty, _)) if ge == e => Some((p, ty.clone())),
-        _ => None,
-    })
+    match_group_key(agg, |k| matches!(k, GroupKey::Expr(ge) if ge == e))
 }
 
-/// If the enclosing-query column at `(level, index)` is a `GROUP BY` key in this aggregate context,
-/// return that group's master position and type (query.group_by_correlated).
-pub(crate) fn match_group_outer(
-    agg: &AggCtx,
-    level: usize,
-    index: usize,
-) -> Option<(usize, ResolvedType)> {
-    let gke = match agg {
-        AggCtx::Collect {
-            group_key_exprs, ..
-        }
-        | AggCtx::GroupedWindow {
-            group_key_exprs, ..
-        } => group_key_exprs,
-        _ => return None,
+/// [`match_group_expr`] for the column `r`: the slot of the materialized key that is this column
+/// (query.group_by_correlated, generated-columns.md §5.4).
+pub(crate) fn match_group_column(agg: &AggCtx, r: Resolved) -> Option<(usize, ResolvedType)> {
+    match_group_key(agg, |k| *k == GroupKey::Column(r))
+}
+
+fn match_group_key(agg: &AggCtx, is: impl Fn(&GroupKey) -> bool) -> Option<(usize, ResolvedType)> {
+    let (AggCtx::Collect {
+        group_key_exprs, ..
+    }
+    | AggCtx::GroupedWindow {
+        group_key_exprs, ..
+    }) = agg
+    else {
+        return None;
     };
-    gke.iter().enumerate().find_map(|(p, gk)| match gk {
-        Some((_, ty, Some(o))) if *o == (level, index) => Some((p, ty.clone())),
-        _ => None,
-    })
+    group_key_exprs
+        .iter()
+        .enumerate()
+        .find_map(|(p, gk)| match gk {
+            Some((k, ty)) if is(k) => Some((p, ty.clone())),
+            _ => None,
+        })
 }
 
 /// Compute a `GROUPING(args)` result for a group from the grouping set whose `mask` is given: bit
@@ -335,12 +359,14 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
                 rebase_placeholder_cols(p, from, target);
             }
         }
-        RExpr::IsJson { operand, .. } | RExpr::JsonCtor { operand, .. } => {
+        RExpr::IsJson { operand, .. }
+        | RExpr::IsBoolean { operand, .. }
+        | RExpr::JsonCtor { operand, .. } => {
             rebase_placeholder_cols(operand, from, target)
         }
         RExpr::OuterColumn { .. }
         | RExpr::Param(_)
-        | RExpr::ConstInt(_)
+        | RExpr::ConstInt(..)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
         | RExpr::ConstBpchar(_)
@@ -2810,31 +2836,19 @@ pub(crate) fn resolve_grouping(
     // GROUPING is meaningful only in a grouped query — `Collect`, or `GroupedWindow` when the query
     // also has window functions (GROUPING SETS + window, aggregates.md §21). Outside one (Forbidden /
     // Window) its arguments cannot be grouping expressions.
-    let (group_keys, group_key_exprs): (Vec<usize>, Vec<Option<GroupKeyExpr>>) = match agg {
-        AggCtx::Collect {
-            group_keys,
-            group_key_exprs,
-            ..
+    let group_keys = match agg {
+        AggCtx::Collect { group_keys, .. } | AggCtx::GroupedWindow { group_keys, .. } => {
+            group_keys.clone()
         }
-        | AggCtx::GroupedWindow {
-            group_keys,
-            group_key_exprs,
-            ..
-        } => (group_keys.clone(), group_key_exprs.clone()),
         _ => return Err(grouping_arg_err()),
     };
     // Map each argument (a grouping column) to its master-grouping-column position.
     let mut positions: Vec<usize> = Vec::with_capacity(args.len());
     for arg in args {
-        let r = match arg {
-            Expr::Column(name, pos) => scope.resolve_bare_at(name, *pos)?,
-            Expr::QualifiedColumn {
-                qualifier,
-                name,
-                pos,
-            } => scope.resolve_qualified_at(qualifier, name, *pos)?,
+        let r = match scope.column_ref(arg) {
+            Some(r) => r?,
             // A non-column argument is never a grouping column (jed groups by columns only).
-            _ => return Err(grouping_arg_err()),
+            None => return Err(grouping_arg_err()),
         };
         let idx = match r {
             Resolved::Local(idx) => idx,
@@ -2842,11 +2856,8 @@ pub(crate) fn resolve_grouping(
         };
         // A virtual generated column's key is the expression key that names it (§5.4).
         if is_virtual_at(scope, idx) {
-            match group_key_exprs.iter().position(|gk| {
-                gk.as_ref()
-                    .is_some_and(|(e, _, _)| group_key_names(scope, e) == Some(idx))
-            }) {
-                Some(p) => positions.push(p),
+            match match_group_column(agg, r) {
+                Some((p, _)) => positions.push(p),
                 None => return Err(grouping_arg_err()),
             }
             continue;
@@ -3281,7 +3292,7 @@ fn resolve_window_row_call(
                 )
                 .hinted(error_hint::FUNCTION_NO_MATCH));
             }
-            let (anode, aty) = resolve(scope, &args[0], None, sub, params)?;
+            let (anode, aty) = resolve_window_integer(scope, &args[0], sub, params)?;
             if !matches!(aty, ResolvedType::Int(_) | ResolvedType::Null) {
                 return Err(type_error(format!("argument of {name} must be integer"))
                     .hinted(error_hint::FUNCTION_NO_MATCH));
@@ -3308,7 +3319,7 @@ fn resolve_window_row_call(
             wargs.push(vnode);
             value = vty;
             if want == 2 {
-                let (nnode, nty) = resolve(scope, &args[1], None, sub, params)?;
+                let (nnode, nty) = resolve_window_integer(scope, &args[1], sub, params)?;
                 if !matches!(nty, ResolvedType::Int(_) | ResolvedType::Null) {
                     return Err(type_error(format!("position of {name} must be integer"))
                         .hinted(error_hint::FUNCTION_NO_MATCH));
@@ -3334,7 +3345,7 @@ fn resolve_window_row_call(
             };
             wargs.push(vnode);
             if args.len() >= 2 {
-                let (onode, oty) = resolve(scope, &args[1], None, sub, params)?;
+                let (onode, oty) = resolve_window_integer(scope, &args[1], sub, params)?;
                 if !matches!(oty, ResolvedType::Int(_) | ResolvedType::Null) {
                     return Err(type_error(format!("offset of {name} must be integer"))
                         .hinted(error_hint::FUNCTION_NO_MATCH));
@@ -3342,7 +3353,13 @@ fn resolve_window_row_call(
                 wargs.push(onode);
             }
             if args.len() == 3 {
-                let (dnode, dty) = resolve(scope, &args[2], hint, sub, params)?;
+                let (dnode, dty) = match &args[2] {
+                    // A bare `$N` takes the value's type.
+                    Expr::Param(..) if vty != ResolvedType::Null => {
+                        resolve_under(scope, &args[2], &vty, sub, params)?
+                    }
+                    _ => resolve(scope, &args[2], hint, sub, params)?,
+                };
                 if dty != ResolvedType::Null && dty != vty {
                     return Err(
                         type_error(format!("default of {name} must match the value type"))
@@ -3357,6 +3374,22 @@ fn resolve_window_row_call(
     Ok(reserved_of(scope)
         .window_kernel_at(w, wargs.len())
         .bind(value))
+}
+
+/// Resolve an integer argument of a window function (window.md §4): ntile's bucket count,
+/// nth_value's position, an offset. A bare `$N` is an i32, PostgreSQL's declared type; any other
+/// operand has no context.
+fn resolve_window_integer(
+    scope: &Scope,
+    e: &Expr,
+    sub: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let ctx = match e {
+        Expr::Param(..) => Some(ScalarType::Int32),
+        _ => None,
+    };
+    resolve(scope, e, ctx, sub, params)
 }
 
 /// Resolve the PARTITION BY and within-partition ORDER BY (→ sort keys) of an `OVER (...)` clause.
@@ -3766,37 +3799,13 @@ pub(crate) fn ambiguous_func_overload(func: &str) -> EngineError {
 /// declared one) and holds no subquery: a window aggregate over it may use its moving-aggregate
 /// implementation (PostgreSQL's contain_volatile_functions and contain_subplans test).
 pub(crate) fn moving_safe(e: &RExpr) -> bool {
-    match e {
-        RExpr::Subquery { .. } | RExpr::InitPlan { .. } | RExpr::InValues { .. } => false,
-        RExpr::ScalarFunc { volatile, args, .. } | RExpr::HostFunc { volatile, args, .. } => {
-            !*volatile && args.iter().all(moving_safe)
-        }
-        RExpr::Row(xs) | RExpr::InList(xs) => xs.iter().all(moving_safe),
-        RExpr::Not(x, _) => moving_safe(x),
-        RExpr::And(l, r, _) | RExpr::Or(l, r, _) => moving_safe(l) && moving_safe(r),
-        RExpr::Cast { inner, .. }
-        | RExpr::ArrayCast { inner, .. }
-        | RExpr::CompositeCast { inner, .. }
-        | RExpr::RowFloat { inner, .. }
-        | RExpr::DomainCoerce { inner, .. }
-        | RExpr::AssignCoerce { inner, .. }
-        | RExpr::HostTypmod { inner, .. }
-        | RExpr::DateConvert { inner, .. } => moving_safe(inner),
-        RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => moving_safe(operand),
-        RExpr::Arith { lhs, rhs, .. }
-        | RExpr::Compare { lhs, rhs, .. }
-        | RExpr::Distinct { lhs, rhs, .. }
-        | RExpr::Like { lhs, rhs, .. } => moving_safe(lhs) && moving_safe(rhs),
-        RExpr::Case { arms, els, .. } => {
-            arms.iter().all(|(c, r)| moving_safe(c) && moving_safe(r)) && moving_safe(els)
-        }
-        RExpr::Coalesce { args, .. }
-        | RExpr::GreatestLeast { args, .. }
-        | RExpr::NullIf { args, .. } => args.iter().all(moving_safe),
-        RExpr::Casing { arg, .. } => moving_safe(arg),
-        RExpr::Extract { value, .. } => moving_safe(value),
-        RExpr::AtTimeZone { zone, value, .. } => moving_safe(zone) && moving_safe(value),
-        RExpr::Quantified { lhs, array, .. } => moving_safe(lhs) && moving_safe(array),
-        _ => true,
-    }
+    let volatile = match e {
+        RExpr::Subquery { .. } | RExpr::InitPlan { .. } | RExpr::InValues { .. } => return false,
+        RExpr::ScalarFunc { volatile, .. } | RExpr::HostFunc { volatile, .. } => *volatile,
+        _ => false,
+    };
+    !volatile
+        && estimator_expression_children(e)
+            .into_iter()
+            .all(moving_safe)
 }

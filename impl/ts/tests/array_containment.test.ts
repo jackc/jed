@@ -91,7 +91,7 @@ test("@> / && — errors", () => {
     ["SELECT ARRAY[1,2] @> ARRAY['a','b']", "42883"], // element-type mismatch
     ["SELECT ARRAY[1] && 5", "42883"],
     ["SELECT 1 @ 2", "42883"], // lone @ — a generic operator nothing defines
-    ["SELECT 1 & 2", "42883"], // lone & — no bitwise-and
+    ["SELECT ARRAY[1] & 2", "42883"], // lone & — the integer bitwise operator
   ];
   for (const [sql, want] of cases)
     assert.equal(

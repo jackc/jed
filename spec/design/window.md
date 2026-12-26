@@ -237,13 +237,13 @@ catalog array (S0+) and reused `[[aggregate]]` rows (S3):
 | `dense_rank()` | — | `i64` | no | no | never | S1 |
 | `percent_rank()` | — | `f64` | no | no | never | S1 |
 | `cume_dist()` | — | `f64` | no | no | never | S1 |
-| `ntile(n)` | `n int` | `i64` | no | no | never (`n ≤ 0` → `22003`†) | S1 |
+| `ntile(n)` | `n int` | `i64` | no | no | never (`n ≤ 0` → `22014`†) | S1 |
 | `lag(e [,off [,def]])` | any | input type | no | no | NULL if offset leaves partition (no default) | S2 |
 | `lead(e [,off [,def]])` | any | input type | no | no | NULL if offset leaves partition (no default) | S2 |
 | `count`/`sum`/`min`/`max`/`avg … OVER` | (aggregate) | (aggregate widening) | **yes** | no | aggregate rule over the frame | S3 |
 | `first_value(e)` | any | input type | **yes** | no | NULL if frame empty | S3 |
 | `last_value(e)` | any | input type | **yes** | no | NULL if frame empty | S4 |
-| `nth_value(e, n)` | any, int | input type | **yes** | no | NULL if frame has `< n` rows (`n < 1` → `22023`) | S4 |
+| `nth_value(e, n)` | any, int | input type | **yes** | no | NULL if frame has `< n` rows (`n < 1` → `22016`) | S4 |
 
 A **host window function** (a host's registration or a `CREATE FUNCTION … WINDOW` definition,
 [extensibility.md](extensibility.md) §4.2.10) declares its arguments, result and frame sensitivity;
@@ -357,7 +357,9 @@ A blocking stage between projection/aggregation and `DISTINCT`/`ORDER BY`:
    - **`PercentRank`/`CumeDist`** → the `f64` ratios (§4, the in-contract correctly-rounded
      division); `Ntile(n)` → the bucket index by the PG distribution rule (larger buckets first).
    - **`Lag`/`Lead`** → the value-expression of the row `offset` positions back/forward in the
-     partition sequence, else the `default` (or `NULL`).
+     partition sequence, else the `default` (or `NULL`). The offset and the default are evaluated
+     **for each current row**, over that row (`lag(v, n)` with a column `n`); a NULL offset gives NULL,
+     not the default. The default is evaluated only when it is used.
    - **`Agg(plan)`** → reuse the existing `Acc` ([executor.rs `Acc`]) folded over the row's
      **frame** (§6) rather than the whole group. S3: the implicit default frame; S4+ the explicit
      frame. For a no-`EXCLUDE` explicit frame the accumulator is **carried** across rows (the
@@ -365,7 +367,9 @@ A blocking stage between projection/aggregation and `DISTINCT`/`ORDER BY`:
      `count`/`count(*)` additionally un-folds the left edge (`Acc::unfold`) — instead of re-folding
      each frame; a moving `sum`/`avg`/`min`/`max`/float and any `EXCLUDE` frame re-fold from scratch.
    - **`FirstValue`/`LastValue`/`NthValue`** → the value-expression of the first/last/nth row of
-     the **frame**.
+     the **frame**. `NthValue`'s `n` is evaluated for each current row: NULL gives NULL, and `n <= 0` is
+     `22016` for that row. The row is found by position, not by walking the frame, so a large or per-row `n`
+     does no unmetered work. A bare `$N` offset, `n` or `ntile` argument is an integer. `Ntile`'s argument alone is read once per partition, from its first row.
 4. The per-spec **finalize** (the `percent_rank`/`cume_dist`/`avg` division, the `Acc` finalize)
    is **unmetered**, like `AVG`'s division today.
 
@@ -397,8 +401,9 @@ partition order); a window `ORDER BY` the PK satisfies in the same direction as 
 (so the window's "preceding" is the scan's preceding — the per-partition sort is a no-op); and a
 **backward** plan —
 
-- `row_number` / `rank` / `dense_rank` (position or earlier-peer count) and `lag` (a look-**back**
-  offset) → always backward;
+- `row_number` / `rank` / `dense_rank` (position or earlier-peer count) → always backward;
+- `lag` → backward **iff** its offset is absent, a NULL literal or a non-negative integer literal: a
+  negative offset looks forward, and any other expression might;
 - an aggregate / `first_value` / `last_value` / `nth_value` → backward **iff** its frame never looks
   forward: the frame **end** is `UNBOUNDED PRECEDING` / `PRECEDING` / `CURRENT ROW`, and a
   `RANGE`/`GROUPS` `CURRENT ROW` end (which spans the current **peer group**, so it pulls in later rows

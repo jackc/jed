@@ -1,0 +1,258 @@
+# UPDATE … FROM (spec/design/grammar.md §64). Oracle-checked against PostgreSQL 18, except the EXPLAIN
+# form (update_from_jed.test). Which source row wins when several match is jed's choice and is pinned
+# there too. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, types.i32, types.text, dml.update, dml.delete, dml.returning, dml.returning_old_new, query.join_inner, query.table_alias, query.qualified_column, dml.target_alias, dml.update_from, dml.update_default, dml.with_clause, query.cte, query.cte_data_modifying, query.derived_table, query.values, query.lateral, query.cross_join, query.join_left, query.aggregates, query.group_by, ddl.secondary_index, ddl.unique, ddl.foreign_key, ddl.view, dml.view_write, ddl.not_null, ddl.column_default, txn.explicit
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i32, c text)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')
+
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, w i32)
+
+statement ok
+INSERT INTO u VALUES (1, 100), (3, 300), (4, 400)
+
+query IITII rowsort
+UPDATE t SET v = u.w FROM u WHERE u.id = t.id RETURNING *
+----
+1
+100
+a
+1
+100
+3
+300
+c
+3
+300
+
+query IIT nosort
+SELECT * FROM t ORDER BY id
+----
+1
+100
+a
+2
+20
+b
+3
+300
+c
+
+query IIII rowsort
+UPDATE t AS x SET v = x.v + w FROM u y WHERE y.id = x.id RETURNING x.id, old.v, new.v, y.w
+----
+1
+100
+200
+100
+3
+300
+600
+300
+
+query II rowsort
+UPDATE t SET v = s.n FROM (SELECT id % 2 AS odd, count(*) AS n FROM u GROUP BY 1) s WHERE t.id % 2 = s.odd RETURNING t.id, v
+----
+1
+2
+2
+1
+3
+2
+
+query II rowsort
+UPDATE t SET v = d.x FROM (VALUES (1, 11), (2, 22), (9, 99)) AS d(k, x) WHERE d.k = t.id RETURNING t.id, t.v
+----
+1
+11
+2
+22
+
+query II rowsort
+UPDATE t SET v = a.w + b.w FROM u a, u b WHERE a.id = t.id AND b.id = a.id RETURNING t.id, t.v
+----
+1
+200
+3
+600
+
+query III rowsort
+UPDATE t SET v = coalesce(b.w, 0) FROM u a LEFT JOIN u b ON b.id = a.id + 1 WHERE a.id = t.id RETURNING t.id, t.v, b.w
+----
+1
+0
+NULL
+3
+400
+400
+
+query II rowsort
+WITH c AS (SELECT id, w * 2 AS z FROM u) UPDATE t SET v = z FROM c WHERE c.id = t.id RETURNING t.id, v
+----
+1
+200
+3
+600
+
+query II rowsort
+WITH c AS (UPDATE t SET v = w FROM u WHERE u.id = t.id RETURNING t.id, v) SELECT * FROM c
+----
+1
+100
+3
+300
+
+# No condition: every target row, once, when the source has one row; none when it has none.
+query II rowsort
+UPDATE t SET v = s.m FROM (SELECT max(w) AS m FROM u) s RETURNING id, v
+----
+1
+400
+2
+400
+3
+400
+
+query II rowsort
+UPDATE t SET v = 0 FROM (SELECT 1 AS one FROM u WHERE id = 77) s RETURNING id, v
+----
+
+# Several source rows match one target row: it is updated once.
+query II rowsort
+UPDATE t SET v = v + 1 FROM u WHERE u.id > t.id RETURNING t.id, v
+----
+1
+401
+2
+401
+3
+401
+
+query I nosort
+SELECT count(*) FROM t WHERE v IN (400, 401)
+----
+3
+
+# DEFAULT before FROM, and a self-join.
+statement ok
+CREATE TABLE d (id i32 PRIMARY KEY, v i32 DEFAULT 7, k i32 UNIQUE, p i32 REFERENCES t)
+
+statement ok
+INSERT INTO d VALUES (1, 1, 1, 1), (2, 2, 2, 2)
+
+query II rowsort
+UPDATE d SET v = DEFAULT FROM u WHERE u.id = d.id RETURNING d.id, d.v
+----
+1
+7
+
+query III rowsort
+UPDATE d SET v = o.v FROM d o WHERE o.id = 3 - d.id RETURNING d.id, d.v, o.id
+----
+1
+2
+2
+2
+7
+1
+
+statement error 23505
+UPDATE d SET k = 5 FROM t WHERE t.id = d.id
+
+statement error 23503
+UPDATE d SET p = 99 FROM t WHERE t.id = d.id
+
+statement error 23502
+UPDATE t SET id = NULL FROM u WHERE u.id = t.id
+
+query IIII nosort
+SELECT * FROM d ORDER BY id
+----
+1
+2
+1
+1
+2
+7
+2
+2
+
+statement ok
+CREATE VIEW big AS SELECT id, v FROM t WHERE id > 1
+
+query II rowsort
+UPDATE big SET v = -1 FROM u WHERE u.id = big.id OR u.id = big.id + 2 RETURNING big.id, v
+----
+2
+-1
+3
+-1
+
+query IIT nosort
+SELECT * FROM t ORDER BY id
+----
+1
+401
+a
+2
+-1
+b
+3
+-1
+c
+
+statement error 42712
+UPDATE t SET v = 1 FROM t WHERE true
+
+statement error 42712
+UPDATE t AS x SET v = 1 FROM u x
+
+statement error 42702
+UPDATE t SET v = id FROM u
+
+statement error 42702
+UPDATE t SET v = 1 FROM u WHERE id = 1
+
+statement error 42702
+UPDATE t SET v = 1 FROM u WHERE u.id = t.id RETURNING id
+
+statement error 42804
+UPDATE t SET v = 1 FROM u WHERE u.id
+
+statement error 42803
+UPDATE t SET v = 1 FROM u WHERE count(*) > 1
+
+statement error 42P01
+UPDATE t SET v = 1 FROM (SELECT * FROM u WHERE u.id = t.id) s
+
+statement error 42P01
+UPDATE t SET v = 1 FROM LATERAL (SELECT * FROM u WHERE u.id = t.id) s
+
+statement error 42P01
+UPDATE t SET v = 1 FROM nope
+
+statement error 42703
+UPDATE t SET w = 1 FROM u
+
+statement error 42601
+UPDATE t SET v = 1 FROM
+
+statement error 42601
+UPDATE t SET v = 1 FROM u WHERE u.id = t.id ORDER BY 1
+
+query IIT nosort
+SELECT * FROM t ORDER BY id
+----
+1
+401
+a
+2
+-1
+b
+3
+-1
+c

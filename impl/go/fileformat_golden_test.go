@@ -996,6 +996,18 @@ func defaultExprTableDB(t *testing.T) *Session {
 	return db
 }
 
+// containerDefaultTableDB covers expression defaults on array and range columns (format v92,
+// spec/design/constraints.md §2): column flags bit3 without bit7, the text after the element
+// reference. Must match spec/fileformat/verify.rb's CONTAINER_DEFAULT_TABLE.
+func containerDefaultTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, tags text[] NOT NULL DEFAULT '{}', "+
+		"xs i32[] DEFAULT ARRAY[1, 2], r i32range DEFAULT int4range(1, 5))")
+	run(t, db, "INSERT INTO t (id) VALUES (1)")
+	run(t, db, "INSERT INTO t VALUES (2, '{a}', NULL, 'empty')")
+	return db
+}
+
 // generatedTableDB covers stored generated columns (format v55, spec/design/generated-columns.md
 // §6): column flags bit7 is_generated with bit3, the generation text in the expr-text slot — scalar,
 // NOT NULL text, array and range entries. EMPTY table — the catalog encoding is the cross-core proof.
@@ -1569,6 +1581,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"uuid_table.jed", uuidTableDB},
 		{"default_table.jed", defaultTableDB},
 		{"default_expr_table.jed", defaultExprTableDB},
+		{"container_default_table.jed", containerDefaultTableDB},
 		{"generated_table.jed", generatedTableDB},
 		{"generated_virtual_table.jed", generatedVirtualTableDB},
 		{"timestamp_table.jed", timestampTableDB},
@@ -1689,6 +1702,7 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"uuid_table.jed", uuidTableDB, "t"},
 		{"default_table.jed", defaultTableDB, "t"},
 		{"default_expr_table.jed", defaultExprTableDB, "t"},
+		{"container_default_table.jed", containerDefaultTableDB, "t"},
 		{"timestamp_table.jed", timestampTableDB, "t"},
 		{"timestamptz_table.jed", timestamptzTableDB, "t"},
 		{"interval_table.jed", intervalTableDB, "t"},

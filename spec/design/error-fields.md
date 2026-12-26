@@ -265,6 +265,7 @@ when `Detail` is set ([cli.md](cli.md) §5).
 | 22P02 | a malformed array literal ([array.md](array.md) §7) | one of PostgreSQL's `array_in` sentences (§9.9.2) |
 | 22P02 | malformed `json` / `jsonb` input ([json.md](json.md) §6.2) | one of PostgreSQL's `json_errdetail` sentences (§9.9.3) |
 | 22003 | a `numeric(p,s)` value whose rounded value does not fit ([decimal.md](decimal.md) §2) | `A field with precision {p}, scale {s} must round to an absolute value less than {bound}.` (§9.10) |
+| 0A000 | `TRUNCATE` of a table a foreign key outside the list references ([grammar.md](grammar.md) §65) | `Table "{child}" references "{parent}".`, for the first such pair: listed tables in the order written, then referencing tables by name bytes |
 | 2BP01 | a drop that other objects depend on, under RESTRICT | one `{dependent} depends on {referenced}` line per dependent (§9.11) |
 
 `{row}` is every column of the target table in ordinal order, from the candidate (new) row.
@@ -635,13 +636,13 @@ query surfaces (CLAUDE.md §13). jed adds it as a sixth structured field.
 | the lexer | every code except class 54 | the first character of the lexeme being scanned (the opening `'` of an unterminated string, the `/*` of an unterminated comment, the bad character); a Unicode-escape decoding or `UESCAPE` error points where PostgreSQL's does ([grammar.md](grammar.md) §3) |
 | the parser | every code except class 54 | the token at which the parse stopped (§10.3) |
 | a column reference in an expression (select list, WHERE, ON, GROUP BY, HAVING, ORDER BY, RETURNING, SET values, …) | `42703`, `42702`, `42P01`, `42P09`, `42P10` | the reference's first character — the qualifier of `t.c` |
-| an `INSERT` column-list name or an `UPDATE … SET` / `ON CONFLICT DO UPDATE SET` target | `42703` | the column name |
+| an `INSERT` column-list name or an `UPDATE … SET` / `ON CONFLICT DO UPDATE SET` target; an `UPDATE`'s also under `EXPLAIN` (`EXPLAIN INSERT` resolves only its source query) | `42703`; `42804`, `0A000` for a dotted target ([grammar.md](grammar.md) §64) | the column name, the first of a dotted one |
 | a FROM-clause table or view name | `42P01` | the name — the database qualifier of `db.t` |
 | an `INSERT` / `UPDATE` / `DELETE` target, also in a writable CTE or under `EXPLAIN` | `42P01` | the name — the database qualifier of `db.t` |
 | a function call, aggregate, window function, or FROM-clause table function with no implementation for its arguments, or with several and none best | `42883`, `42725` | the function name; for a special form the keyword PostgreSQL rewrites from (`SUBSTRING`, `POSITION`, `OVERLAY`, the `AT` of `AT TIME ZONE`, the `LIKE` of `LIKE … ESCAPE`) |
 | a scalar call with `OVER`, a window function without `OVER`, or an ordinary aggregate with `WITHIN GROUP` | `42809` | the function name |
 | an operator with no implementation for its operand types, or an arithmetic operator over only untyped operands | `42883`, `42725` | the operator token; the `NOT` of `NOT IN` / `NOT BETWEEN` / `NOT LIKE`, else the `IN` / `BETWEEN` / `LIKE` / `ILIKE` keyword; the `IS` of `IS [NOT] DISTINCT FROM`; the `NULLIF` keyword; the comparison of `op ANY` / `op ALL` |
-| a non-boolean argument of `WHERE`, `JOIN … ON`, `HAVING`, `AND`, `OR`, `NOT`, a searched `CASE WHEN`, `FILTER`, or `CHECK` | `42804` | the argument's location (below) |
+| a non-boolean argument of `WHERE`, `JOIN … ON`, `HAVING`, `AND`, `OR`, `NOT`, `IS [NOT] TRUE` and its kin, a searched `CASE WHEN`, `FILTER`, or `CHECK` | `42804` | the argument's location (below) |
 | a set of expressions with no common type: `CASE` results, `COALESCE`, `GREATEST` / `LEAST`, `ARRAY[…]` elements, a `VALUES` column, a set-operation column | `42804` | the location of the first expression that does not unify with those before it, in PostgreSQL's order: a `CASE`'s `ELSE` result first, then its `THEN` results; a set operation's right operand's column |
 | a value of the wrong type for its column: an `INSERT … VALUES` expression, an `INSERT … SELECT` column, an `UPDATE … SET` / `DO UPDATE SET` value | `42804` | the value's location |
 | a string literal converted at resolve time: cast (`'abc'::int`, `CAST('abc' AS int)`), typed (`int 'abc'`), or adapting to its context (`uuid_col = 'x'`, `UPDATE … SET range_col = '[1,'`) | any input error (`22P02`, `22003`, `22007`, …) | the literal |
@@ -855,12 +856,13 @@ Position (it is raised at evaluation, as in PostgreSQL). The shared fixtures pin
 ([../errors/detail_cases.txt](../errors/detail_cases.txt),
 [../errors/position_cases.txt](../errors/position_cases.txt)).
 
-### 11.5 Invalid Unicode escape (`42601`)
+### 11.5 Invalid Unicode escape (`42601`, `22025`)
 
 A malformed escape in a `U&'…'` string or `U&"…"` identifier ([grammar.md](grammar.md) §3) raises
 `42601` `invalid Unicode escape` with PostgreSQL's fixed Hint, byte-for-byte:
 `Unicode escapes must be \XXXX or \+XXXXXX.` — naming the backslash even under a `UESCAPE`
-character, as PostgreSQL does. The other Unicode-escape errors (escape value, surrogate pair,
+character, as PostgreSQL does. In an `E'…'` string the error is `22025` and the Hint
+`Unicode escapes must be \uXXXX or \UXXXXXXXX.`. The other Unicode-escape errors (escape value, surrogate pair,
 `UESCAPE`) carry no hint. Constant text, so cross-core identical; the shared position fixture pins it
 ([../errors/position_cases.txt](../errors/position_cases.txt)).
 
@@ -885,7 +887,7 @@ text, so it is cross-core identical, unmetered, and changes no code, cost, or ab
 | several functions match an unknown-typed argument and none is best | `42725` | `Could not choose a best candidate function. You might need to add explicit type casts.` |
 | an infix operator with no implementation for its operand types (`+`, `=`, `\|\|`, `->`, `@>`, `LIKE`, `IN`, `BETWEEN`, `IS DISTINCT FROM`, `NULLIF`, `op ANY` / `ALL`, …) | `42883` | `No operator matches the given name and argument types. You might need to add explicit type casts.` (`parse_oper.c`) |
 | prefix `-` with no implementation for its operand type | `42883` | `No operator matches the given name and argument type. You might need to add an explicit type cast.` |
-| an operator whose every operand is an untyped string literal, `NULL` or parameter (`'1' + '2'`, `NULL + $1`, `- $1`), or whose unknown operand meets several operators of different categories (`date + NULL`) | `42725` for an arithmetic operator (`+ - * / %`, prefix `-`): several operators match `unknown` operands and none is best; `42883` for another operator with no implementation for them | `Could not choose a best candidate operator. You might need to add explicit type casts.` (`parse_oper.c`) |
+| an operator whose every operand is an untyped string literal, `NULL` or parameter (`'1' + '2'`, `NULL + $1`, `- $1`), or whose unknown operand meets several operators of different categories (`date + NULL`) | `42725` for an arithmetic or bitwise operator (`+ - * / % & \| # << >> ~`, prefix `-`): several operators match `unknown` operands and none is best; `42883` for another operator with no implementation for them | `Could not choose a best candidate operator. You might need to add explicit type casts.` (`parse_oper.c`) |
 | a sort key whose type has no ordering operator (`ORDER BY` a `json` column) | `42883` | `Use an explicit ordering operator or modify the query.` (`get_sort_group_operators`) |
 | a value of the wrong type for its column: an `INSERT … VALUES` expression or literal slot, an `INSERT … SELECT` column, an `UPDATE … SET` / `DO UPDATE SET` value, a column `DEFAULT` (`CREATE TABLE`, `ADD COLUMN`, `SET DEFAULT`) | `42804` | `You will need to rewrite or cast the expression.` (`transformAssignedExpr`, `cookDefault`) |
 | a recursive CTE whose recursive term changes a column's type or typmod | `42804` | `Cast the output of the non-recursive term to the correct type.` (`parse_cte.c`) |
@@ -979,7 +981,8 @@ and adds the Detail, PostgreSQL's sentence byte-for-byte:
 The Detail accompanies the error whatever the hint, including when the table above gives none.
 PostgreSQL's other LATERAL condition, a reference from a `LATERAL` item
 across a `RIGHT` or `FULL` join (`42P10`), carries a DETAIL and no hint, as in jed (§9.2), except for an
-`UPDATE … FROM` / `DELETE … USING` target, which jed does not support.
+`UPDATE … FROM` / `DELETE … USING` target, which is an unknown relation in jed, `42P01`
+([grammar.md §64](grammar.md)).
 
 The walk is built only on the error path from names already resolved, so it is unmetered and
 deterministic. The shared fixture ([../errors/position_cases.txt](../errors/position_cases.txt))
@@ -987,7 +990,7 @@ pins every form against PostgreSQL 18.
 
 ### 11.9 Collation, identity-column, dependent-object, and materialized-view hints
 
-PostgreSQL's fixed sentences for three more conditions jed shares, byte-for-byte (constant text, so
+PostgreSQL's fixed sentences for more conditions jed shares, byte-for-byte (constant text, so
 cross-core identical, unmetered, and changing no code, cost, or abort point):
 
 | condition | SQLSTATE | `Hint` | `Detail` |
@@ -998,6 +1001,7 @@ cross-core identical, unmetered, and changing no code, cost, or abort point):
 | an INSERT of a non-DEFAULT value into a `GENERATED ALWAYS` identity column ([sequences.md](sequences.md) §13) | `428C9` | `Use OVERRIDING SYSTEM VALUE to override.` | `Column "{column}" is an identity column defined as GENERATED ALWAYS.` |
 | an UPDATE (or `DO UPDATE`) of such a column to anything but `DEFAULT` | `428C9` | | `Column "{column}" is an identity column defined as GENERATED ALWAYS.` |
 | a `DROP TABLE`, `DROP VIEW`, `ALTER TABLE … DROP COLUMN`, `DROP CONSTRAINT`, or `DROP PRIMARY KEY` that other objects depend on, without `CASCADE` | `2BP01` | `Use DROP ... CASCADE to drop the dependent objects too.` | |
+| a `TRUNCATE` of a table that a table outside the list references ([grammar.md](grammar.md) §65) | `0A000` | `Truncate table "{child}" at the same time, or use TRUNCATE ... CASCADE.` | `Table "{child}" references "{parent}".` |
 | a `DROP INDEX` of the index an `EXCLUDE` constraint owns | `2BP01` | `You can drop constraint {name} on table {table} instead.` | |
 | a `DROP SEQUENCE` (with or without `CASCADE`) of an identity column's sequence ([sequences.md](sequences.md) §12.3) | `2BP01` | `You can drop column {column} of table {table} instead.` | |
 | a read of an unpopulated materialized view ([materialized-views.md](materialized-views.md) §4) | `55000` | `Use the REFRESH MATERIALIZED VIEW command.` | |

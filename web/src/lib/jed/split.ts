@@ -3,7 +3,8 @@
 // (grammar.md §1), so the website (like the CLI) owns splitting a multi-statement editor buffer:
 // `;` outside strings/comments terminates a statement; the semicolon is stripped and everything
 // else — including comments, which the engine accepts — passes through verbatim. The state machine
-// mirrors the engine lexer: strings and quoted identifiers escape their delimiter by doubling it;
+// mirrors the engine lexer: strings and quoted identifiers escape their delimiter by doubling it, and
+// an escape string (E'…') with a backslash too;
 // `--` runs to end of line; `/* */` nests. Whitespace-/comment-only statements are skipped.
 
 export type SplitStmt = { sql: string; line: number };
@@ -27,6 +28,7 @@ type State = 'normal' | 'quoted' | 'lineComment' | 'blockComment';
 export function splitSql(input: string): SplitStmt[] {
   let state: State = 'normal';
   let quote = "'";
+  let escapes = false; // the in-flight string is an E'…' one: a backslash hides the next character
   let depth = 0; // block-comment nesting depth
   const stmts: SplitStmt[] = [];
   let buf = '';
@@ -61,6 +63,7 @@ export function splitSql(input: string): SplitStmt[] {
         openerLine = line;
         state = 'quoted';
         quote = c;
+        escapes = c === "'" && /(^|[^\p{L}\p{N}_$])[eE]$/u.test(input.slice(Math.max(0, i - 3), i));
         buf += c;
         i += 1;
       } else if (c === '-' && at(i + 1) === '-') {
@@ -81,7 +84,11 @@ export function splitSql(input: string): SplitStmt[] {
         i += 1;
       }
     } else if (state === 'quoted') {
-      if (c === quote && at(i + 1) === quote) {
+      if (escapes && c === '\\' && i + 1 < input.length) {
+        if (at(i + 1) === '\n') line += 1;
+        buf += c + input[i + 1]!;
+        i += 2;
+      } else if (c === quote && at(i + 1) === quote) {
         buf += quote + quote;
         i += 2;
       } else if (c === quote) {

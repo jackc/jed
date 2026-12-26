@@ -1,0 +1,80 @@
+# A DROP list naming a persistent object needs allow_ddl whatever else it names (spec/design/temp-tables.md §5):
+# with only allow_temp_ddl it drops nothing. CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
+# skip: disk — temporary objects span records
+# requires: ddl.create_table, ddl.primary_key, ddl.temp_table, ddl.drop_table, ddl.secondary_index, ddl.drop_index_if_exists, ddl.view, ddl.view_temp, ddl.materialized_view, query.select, query.order_by, types.i32, introspect.tables, session.allow_ddl, session.allow_temp_ddl
+
+statement ok
+CREATE TABLE pt (id i32 PRIMARY KEY, a i32)
+
+statement ok
+CREATE INDEX pidx ON pt (a)
+
+statement ok
+CREATE VIEW pv AS SELECT 1 AS x
+
+statement ok
+CREATE TEMP TABLE tt (id i32 PRIMARY KEY, a i32)
+
+statement ok
+CREATE INDEX tidx ON tt (a)
+
+statement ok
+CREATE TEMP VIEW tv AS SELECT 1 AS x
+
+# allow_ddl: false
+# allow_temp_ddl: true
+statement error 42501
+DROP INDEX tidx, pidx
+
+# allow_ddl: false
+# allow_temp_ddl: true
+statement error 42501
+DROP INDEX IF EXISTS temp.nope, pidx
+
+# allow_ddl: false
+# allow_temp_ddl: true
+statement error 42501
+DROP TABLE tt, pt
+
+# allow_ddl: false
+# allow_temp_ddl: true
+statement error 42501
+DROP VIEW tv, pv
+
+# allow_ddl: false
+# allow_temp_ddl: true
+statement error 42501
+DROP VIEW IF EXISTS temp.nope, pv
+
+query T nosort
+SELECT name FROM jed_tables ORDER BY name
+----
+pt
+
+query I nosort
+SELECT x FROM pv
+----
+1
+
+# allow_ddl: true
+# allow_temp_ddl: false
+statement error 42501
+DROP TABLE pt, tt
+
+# allow_ddl: false
+# allow_temp_ddl: true
+statement ok
+DROP INDEX tidx
+
+# allow_ddl: false
+# allow_temp_ddl: true
+statement ok
+DROP VIEW tv
+
+# allow_ddl: false
+# allow_temp_ddl: true
+statement ok
+DROP TABLE tt
+
+statement ok
+DROP INDEX pidx

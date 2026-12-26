@@ -604,6 +604,31 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // `excluded` pseudo-relation, the 21000 second-affect rule, non-arbiter 23505.
     "dml.insert_on_conflict",
     "dml.merge",
+    // `UPDATE t [AS] x` / `DELETE FROM t [AS] x`, the joined `UPDATE … FROM` / `DELETE … USING`
+    // (grammar.md §64), and TRUNCATE (§65).
+    "dml.target_alias",
+    "dml.update_from",
+    "dml.delete_using",
+    "dml.truncate",
+    // A `*` beside other select items, and positions / output names over the expanded columns
+    // (grammar.md §8, §10).
+    "query.select_star_items",
+    // FETCH FIRST … ONLY, OFFSET … ROWS, LIMIT ALL, LIMIT / OFFSET NULL (grammar.md §9).
+    "query.fetch_first",
+    // IS [NOT] TRUE | FALSE | UNKNOWN (grammar.md §66).
+    "expr.is_boolean",
+    // The integer bitwise operators & | # ~ << >> (functions.md §2.1).
+    "expr.bitwise",
+    // DEFAULT on an array or range column, and on an array of a domain (constraints.md §2).
+    "ddl.container_default",
+    // generate_series over timestamp / timestamptz with an interval step (functions.md §10).
+    "func.generate_series_timestamp",
+    // E'…' escape strings (grammar.md §3).
+    "expr.escape_string",
+    // TRIM([BOTH | LEADING | TRAILING] [chars] FROM s) (grammar.md §67).
+    "func.trim_syntax",
+    // DROP INDEX [IF EXISTS] list [CASCADE | RESTRICT] (grammar.md §30).
+    "ddl.drop_index_if_exists",
     // INSERT INTO t AS alias — the alias replaces the target's reference name in DO UPDATE and
     // RETURNING (upsert.md §5).
     "dml.insert_alias",

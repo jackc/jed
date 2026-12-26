@@ -61,6 +61,7 @@ create_table = 6
 drop_table = 4
 create_index = 6
 drop_index = 4
+truncate = 2
 add_column = 4
 drop_column = 3
 sequence = 3

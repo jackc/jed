@@ -1089,7 +1089,7 @@ func (db *engine) resolveArbiters(table *catTable, vw *viewWrite, target *confli
 	}
 	// The scope elements and the predicate resolve in: the table's columns (an index expression's
 	// scope), or the view's, each denoting its base column or read-only select item.
-	s := writeTargetScope(db, table, vw)
+	s := writeTargetScope(db, table, vw, nil)
 	s.storageCollation = true
 	resolveExpr := func(e exprNode) (*rExpr, error) {
 		if err := rejectIndexPredicateStructure(e); err != nil {
@@ -1378,9 +1378,9 @@ func (db *engine) resolveOnConflict(table *catTable, oc *onConflict, alias *stri
 	plans := make([]assignPlan, 0, len(oc.Assignments))
 	var generatedDefaults []int
 	for _, a := range oc.Assignments {
-		idx := table.ColumnIndex(a.Column)
-		if idx < 0 {
-			return nil, newError(UndefinedColumn, "column does not exist: "+a.Column).withPosition(int32(a.Pos))
+		idx, err := assignedColumn(table, a)
+		if err != nil {
+			return nil, err
 		}
 		// A GENERATED ALWAYS identity column can only be set to DEFAULT (sequences.md §13.4): an
 		// ordinary assignment is 428C9; the DEFAULT form advances the owned sequence through its
@@ -1722,23 +1722,25 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 		// A set-operation source is planned by the same set-op planner as a top-level query
 		// (grammar.md §24/§25); its unified column types are what the assignability gate below sees.
 		ptypes := &paramTypes{}
+		sized := withOutputWidth(*ins.Query, arity)
 		// A bare $N select item that PostgreSQL leaves unknown is typed by its target column, as a
 		// VALUES slot is (spec/design/api.md §5). Noted before planning, so a use elsewhere in the
 		// query unifies with it.
+		var targets []insertTarget
 		for i, col := range table.Columns {
 			if p := provided[i]; p >= 0 {
-				if e := outputColumnParam(*ins.Query, p); e != nil {
-					ct := resolveColType(col.Type, db.readSnap().types, db.readSnap().enums)
-					if err := ptypes.noteCol(int(e.Param)-1, &ct); err != nil {
-						return outcome{}, err
-					}
-				}
+				targets = append(targets, insertTarget{pos: p, ty: resolveColType(col.Type, db.readSnap().types, db.readSnap().enums)})
 			}
 		}
+		if err := ptypes.noteOutputs(sized, targets); err != nil {
+			return outcome{}, err
+		}
+		ptypes.insertTargets = newInsertTargets(ins.Query, arity, targets)
 		plan, err := db.planQuery(*ins.Query, nil, ctx.bindings, ptypes)
 		if err != nil {
 			return outcome{}, err
 		}
+		source := withOutputItems(*ins.Query, &plan)
 		// A bare string literal that adapts to its string-native target column converts when the
 		// statement is analyzed, as PostgreSQL's does: a malformed one raises its input error at the
 		// literal before the source runs, even over a zero-row source (grammar.md §24).
@@ -1751,10 +1753,10 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 			if e := col.Type.hostEntry(); e != nil && e.unavailable == "" {
 				// A host column reads the literal by its type's input now, as a built-in
 				// string-native column does (layout-classes.md §13.1).
-				if e.selectLiteralAdapts() && outputColumnIsStringLiteral(*ins.Query, p) {
-					lit := outputColumnUnknownItem(*ins.Query, p).Expr.Literal.Str
+				if e.selectLiteralAdapts() && outputColumnIsStringLiteral(source, p) {
+					lit := outputColumnUnknownItem(source, p).Expr.Literal.Str
 					if _, err := storeHost(TextValue(lit), e, false, col.Name, db.inputZone()); err != nil {
-						return outcome{}, positionError(err, outputColumnLocation(*ins.Query, p))
+						return outcome{}, positionError(err, outputColumnLocation(source, p))
 					}
 				}
 				continue
@@ -1762,19 +1764,19 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 			if _, ok := col.Type.AsScalar(); !ok || !stringLiteralAdaptsTo(col.Type.ScalarTy()) {
 				continue
 			}
-			if !outputColumnIsStringLiteral(*ins.Query, p) {
+			if !outputColumnIsStringLiteral(source, p) {
 				continue
 			}
-			lit := outputColumnUnknownItem(*ins.Query, p).Expr.Literal.Str
+			lit := outputColumnUnknownItem(source, p).Expr.Literal.Str
 			if _, err := storeValue(TextValue(lit), col.Type.ScalarTy(), columnTypmod(col), false, col.Name, db.inputZone()); err != nil {
-				return outcome{}, positionError(err, outputColumnLocation(*ins.Query, p))
+				return outcome{}, positionError(err, outputColumnLocation(source, p))
 			}
 		}
 		var retNodes []*rExpr
 		var retNames []string
 		var retTypes []string
 		if ins.Returning != nil {
-			if retNodes, retNames, retTypes, err = db.resolveReturning(table, *ins.Returning, false, ctx.bindings, ptypes, vw, ins.Alias); err != nil {
+			if retNodes, retNames, retTypes, err = db.resolveReturning(table, *ins.Returning, insertVersions(ins), ctx.bindings, ptypes, vw, ins.Alias); err != nil {
 				return outcome{}, err
 			}
 		}
@@ -1850,7 +1852,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 						storeCasts = append(storeCasts, hostStoreCastAt{pos: p, cast: c})
 						continue
 					}
-					literal := src.kind == rtText && outputColumnIsStringLiteral(*ins.Query, p)
+					literal := src.kind == rtText && outputColumnIsStringLiteral(source, p)
 					if e := col.Type.hostEntry(); e != nil && !e.selectLiteralAdapts() {
 						literal = false
 					}
@@ -1863,7 +1865,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 						if col.Type.IsHost() {
 							// Located at the source column, as a built-in column's mismatch is
 							// (layout-classes.md §13.1).
-							return outcome{}, positionError(err, outputColumnLocation(*ins.Query, p))
+							return outcome{}, positionError(err, outputColumnLocation(source, p))
 						}
 						return outcome{}, err
 					}
@@ -1873,7 +1875,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 					src := q.columnTypes[p]
 					if src.kind == rtComposite && !src.comp.named {
 						return outcome{}, positionError(recordCastError(col.Type.CanonicalName(), ""),
-							outputColumnLocation(*ins.Query, p))
+							outputColumnLocation(source, p))
 					}
 					colRT := resolvedTypeOfCol(col.Type, db.readSnap())
 					// A numeric array assigns element by element (containerAssignable).
@@ -1893,12 +1895,12 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 					continue
 				}
 				literalAdapts := q.columnTypes[p].kind == rtText &&
-					stringLiteralAdaptsTo(col.Type.ScalarTy()) && outputColumnIsStringLiteral(*ins.Query, p)
+					stringLiteralAdaptsTo(col.Type.ScalarTy()) && outputColumnIsStringLiteral(source, p)
 				if !assignableTo(q.columnTypes[p], col.Type.ScalarTy()) && !literalAdapts {
 					return outcome{}, positionError(assignmentError(fmt.Sprintf(
 						"column %s is of type %s but expression is of type %s",
 						col.Name, col.Type.CanonicalName(), rtName(q.columnTypes[p]),
-					)), outputColumnLocation(*ins.Query, p))
+					)), outputColumnLocation(source, p))
 				}
 			}
 		}
@@ -1977,7 +1979,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 	var retTypes []string
 	if ins.Returning != nil {
 		var rerr error
-		if retNodes, retNames, retTypes, rerr = db.resolveReturning(table, *ins.Returning, false, ctx.bindings, ptypes, vw, ins.Alias); rerr != nil {
+		if retNodes, retNames, retTypes, rerr = db.resolveReturning(table, *ins.Returning, insertVersions(ins), ctx.bindings, ptypes, vw, ins.Alias); rerr != nil {
 			return outcome{}, rerr
 		}
 	}
@@ -2418,7 +2420,7 @@ func (db *engine) resolveInsertValuesPlan(ins *insert, ctx cteCtx, vw *viewWrite
 	var retNames []string
 	var retTypes []string
 	if ins.Returning != nil {
-		if retNodes, retNames, retTypes, err = db.resolveReturning(table, *ins.Returning, false, ctx.bindings, ptypes, vw, ins.Alias); err != nil {
+		if retNodes, retNames, retTypes, err = db.resolveReturning(table, *ins.Returning, insertVersions(ins), ctx.bindings, ptypes, vw, ins.Alias); err != nil {
 			return nil, err
 		}
 	}
@@ -4295,6 +4297,26 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 	return affected, returned, nil
 }
 
+// assignedColumn is the ordinal of the column a SET target names. The first name of a dotted target is
+// a column and the next its field (grammar.md §64): no such column is 42703, a field of a column whose
+// type is not composite 42804, and assigning to a field of a composite one is not supported.
+func assignedColumn(table *catTable, a assignment) (int, error) {
+	idx := table.ColumnIndex(a.Column)
+	var err *EngineError
+	switch {
+	case idx < 0:
+		err = newError(UndefinedColumn, "column does not exist: "+a.Column)
+	case a.Field == "":
+		return idx, nil
+	case !table.Columns[idx].Type.IsComposite():
+		err = newError(DatatypeMismatch, fmt.Sprintf("cannot assign to field \"%s\" of column \"%s\" because its type %s is not a composite type",
+			a.Field, a.Column, table.Columns[idx].Type.CanonicalName()))
+	default:
+		err = newError(FeatureNotSupported, "assigning to a field of column "+a.Column+" is not supported")
+	}
+	return 0, err.withPosition(int32(a.Pos))
+}
+
 // defaultOrNull is the column's stored default value, or a NULL value when it has none —
 // the candidate for an omitted column or a DEFAULT keyword slot (constraints.md §2).
 func defaultOrNull(col catColumn) Value {
@@ -4309,11 +4331,11 @@ func defaultOrNull(col catColumn) Value {
 // resolve (and may correlate against the returned row), output names follow §8. Returns the
 // projection nodes and names; the item types have no consumer.
 // The scope is the RETURNING scope (returningScope — the table at offset 0 plus the
-// old/new qualifier-only pseudo-relations over the [base | other] projection row, with
-// baseIsOld true for DELETE). alias is an INSERT's AS alias (upsert.md §5), which replaces the
-// target's label; nil for UPDATE/DELETE.
-func (db *engine) resolveReturning(table *catTable, returning returningClause, baseIsOld bool, ctes []*cteBinding, ptypes *paramTypes, vw *viewWrite, alias *string) ([]*rExpr, []string, []string, error) {
-	s, err := returningScope(db, table, baseIsOld, &returning, vw, alias)
+// old/new qualifier-only pseudo-relations over the [base | other] projection row, as versions
+// says). alias is the target's alias (upsert.md §5, grammar.md §64), which
+// replaces its label.
+func (db *engine) resolveReturning(table *catTable, returning returningClause, versions rowVersions, ctes []*cteBinding, ptypes *paramTypes, vw *viewWrite, alias *string) ([]*rExpr, []string, []string, error) {
+	s, err := returningScope(db, table, versions, &returning, vw, alias)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -4825,7 +4847,7 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 	// projection resolves after it (PostgreSQL's analysis order), against the same scope
 	// (grammar.md §32). The statement's CTE bindings (writable-cte.md) are visible so a WHERE /
 	// RETURNING sublink may reference an earlier CTE.
-	s := writeTargetScope(db, table, vw)
+	s := writeTargetScope(db, table, vw, del.Alias)
 	s.ctes = ctx.bindings
 	ptypes := &paramTypes{}
 	filter, err := db.resolveWriteFilter(s, table, vw, del.Filter, ptypes)
@@ -4837,7 +4859,7 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 	var retTypes []string
 	if del.Returning != nil {
 		var rerr error
-		if retNodes, retNames, retTypes, rerr = db.resolveReturning(table, *del.Returning, true, ctx.bindings, ptypes, vw, nil); rerr != nil {
+		if retNodes, retNames, retTypes, rerr = db.resolveReturning(table, *del.Returning, deleteVersions, ctx.bindings, ptypes, vw, del.Alias); rerr != nil {
 			return outcome{}, rerr
 		}
 	}
@@ -5115,7 +5137,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 	// shared resolver serves it too (a qualified `WHERE t.a` against the sole table is fine). The
 	// statement's CTE bindings (writable-cte.md) are visible so a SET / WHERE / RETURNING sublink may
 	// reference an earlier CTE.
-	s := writeTargetScope(db, table, vw)
+	s := writeTargetScope(db, table, vw, upd.Alias)
 	s.ctes = ctx.bindings
 	ptypes := &paramTypes{}
 
@@ -5146,9 +5168,9 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 	// its ordinals are kept only for the repeated-assignment check.
 	var generatedDefaults []int
 	for _, a := range upd.Assignments {
-		idx := table.ColumnIndex(a.Column)
-		if idx < 0 {
-			return outcome{}, newError(UndefinedColumn, "column does not exist: "+a.Column).withPosition(int32(a.Pos))
+		idx, err := assignedColumn(table, a)
+		if err != nil {
+			return outcome{}, err
 		}
 		// A GENERATED ALWAYS identity column can only be set to DEFAULT (sequences.md §13.4).
 		// An ordinary assignment is 428C9; DEFAULT is allowed and advances the owned sequence.
@@ -5253,7 +5275,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 	var retTypes []string
 	if upd.Returning != nil {
 		var rerr error
-		if retNodes, retNames, retTypes, rerr = db.resolveReturning(table, *upd.Returning, false, ctx.bindings, ptypes, vw, nil); rerr != nil {
+		if retNodes, retNames, retTypes, rerr = db.resolveReturning(table, *upd.Returning, updateVersions, ctx.bindings, ptypes, vw, upd.Alias); rerr != nil {
 			return outcome{}, rerr
 		}
 	}

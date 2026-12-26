@@ -58,6 +58,7 @@ import type {
   AlterType,
   CreateType,
   AlterView,
+  BoolTest,
   CreateView,
   RefreshMatView,
   ConflictColumn,
@@ -90,12 +91,16 @@ import type {
   Merge,
   MergeClause,
   MergeMatch,
+  MergeOrigin,
+  Truncate,
+  TruncateTarget,
   OnConflict,
   OrderKey,
   QueryExpr,
   RefAction,
   ReturningClause,
   Select,
+  SelectItem,
   SelectItems,
   SetOp,
   SetOpKind,
@@ -140,8 +145,9 @@ import {
   cteBodyAsQuery,
   cteBodyIsDataModifying,
   emptySeqOptions,
-  renderTypeMod,
   seqOptionsHasAny,
+  wholeRowFieldRef,
+  wholeRowLabel,
 } from "./ast.ts";
 import { chooseObjectName, indexColumnNames, nameAddition } from "./autoname.ts";
 import {
@@ -155,7 +161,7 @@ import {
   mergeInsertColumns,
   mergeSourceRel,
   mergeTargetRel,
-  mergeVersionRel,
+  mergeVersions,
 } from "./merge.ts";
 import {
   type CheckConstraint,
@@ -238,9 +244,7 @@ import {
   readsVirtual,
   resolveVirtualColumn,
   virtualAlterError,
-  virtualColumnAst,
   virtualUseError,
-  groupKeyNames,
   generatedExprChildren,
   exprNamesType,
   UDT_DETAIL,
@@ -423,7 +427,7 @@ import {
 import { Cursor, type RowSource } from "./cursor.ts";
 // Type-only (erased) — no runtime cycle: the executor↔api value edge stays one-directional.
 import type { RunResult } from "./ergonomic.ts";
-import { InputZone, type TimeZoneInfo, type ZoneRef } from "./timezone.ts";
+import { InputZone, resolveZone, type TimeZoneInfo, type ZoneRef } from "./timezone.ts";
 import { datumToJson, datumToJsonb, jsonAggBreaksLine, jsonKeyText } from "./row_json.ts";
 import {
   crc32Ieee,
@@ -745,6 +749,8 @@ import {
   parseViewDefinitionAt,
   quoteIdentifier,
   renderTokens,
+  typeNameSql,
+  qualifyWholeRowFields,
   rewriteColumnIdentifier,
   rewriteTableQualifier,
   textNamesIdentifier,
@@ -815,6 +821,7 @@ import type { Token } from "./token.ts";
 import { checkEngineAggregateArgs, engineAggregateKernel } from "./engine_aggregate.ts";
 import { matviewNotSupported, notAMatview, qualifiesForConcurrentRefresh } from "./matviews.ts";
 import {
+  type StarForm,
   type TraceItem,
   type ViewAlterChange,
   type ViewAlterPlan,
@@ -975,6 +982,9 @@ import {
   intervalLerp,
   intervalQualifier,
   intervalSpan,
+  tsShift,
+  tsShiftZoneConsults,
+  tsShiftZoned,
 } from "./interval.ts";
 import {
   ARG_COERCIONS,
@@ -1009,6 +1019,7 @@ import {
   arrayValue,
   byteaValue,
   boolValue,
+  bpcharValue,
   canonFloat,
   compositeValue,
   compareBytea,
@@ -1139,6 +1150,8 @@ import {
   assignmentError,
   assignmentHint,
   coerceForStore,
+  coerceBpcharStore,
+  coerceVarcharStore,
   dateClockValue,
   literalToValue,
   materializeInsertValue,
@@ -1161,6 +1174,9 @@ import {
   orderKeyLocation,
   outputColumnIsStringLiteral,
   outputColumnStringLiteral,
+  withOutputItems,
+  hasParamBetweenStars,
+  withOutputWidth,
   outputColumnLocation,
   outputColumnParam,
   requireAssignable,
@@ -1205,12 +1221,17 @@ import {
   type OutputDecl,
   outputDeclOfColumn,
   commonOutputDecl,
+  columnDeriv,
   deriveCollation,
   deriveOutputDecl,
   jsonArgNode,
   jsonpathContextNode,
   objectKeyNull,
   orderAliasMatch,
+  outputsHaveColumn,
+  requireStarTables,
+  type OutputItem,
+  outputItems,
   orderKeyDeriv,
   rejectIndeterminateTarget,
   adoptUnknownArg,
@@ -1623,12 +1644,7 @@ function sortKeyIdentityEqual(a: SortKeyIdentity, b: SortKeyIdentity): boolean {
   if (a.kind === "expr" || b.kind === "expr") {
     return a.kind === "expr" && b.kind === "expr" && exprEqual(a.expr, b.expr);
   }
-  return (
-    a.col.level === b.col.level &&
-    a.col.index === b.col.index &&
-    a.col.layer?.rel === b.col.layer?.rel &&
-    a.col.layer?.col === b.col.layer?.col
-  );
+  return sameColumn(a.col, b.col);
 }
 
 // sortKeyIdentityOf classifies one key the way the ORDER BY resolution loop targets it, with clause
@@ -1636,31 +1652,33 @@ function sortKeyIdentityEqual(a: SortKeyIdentity, b: SortKeyIdentity): boolean {
 // them).
 function sortKeyIdentityOf(
   key: OrderKey,
-  items: SelectItems,
+  items: OutputItem[],
   scope: Scope,
   clause: string,
 ): SortKeyIdentity {
+  key = splitFieldKeyCollation(key, scope);
   const collation = key.collation;
-  const itemIdentity = (e: Expr): SortKeyIdentity => {
-    if (e.kind === "column") return { kind: "column", col: scope.resolveBare(e.name), collation };
-    if (e.kind === "qualifiedColumn")
-      return { kind: "column", col: scope.resolveQualified(e.qualifier, e.name), collation };
-    return { kind: "expr", expr: e, collation };
+  const itemIdentity = (it: OutputItem): SortKeyIdentity => {
+    if (it.kind === "slot") return { kind: "column", col: it.r, collation };
+    const col = scope.columnRef(it.expr);
+    if (col !== null) return { kind: "column", col, collation };
+    return { kind: "expr", expr: it.expr, collation };
   };
   if (key.ordinal !== null) {
     const ord = key.ordinal;
-    const ncols = items.kind === "all" ? scope.width() : items.items.length;
-    if (ord < 1 || ord > ncols) {
+    if (ord < 1 || ord > items.length) {
       throw engineError(
         "invalid_column_reference",
         `${clause} position ${ord} is not in select list`,
       ).withPosition(orderKeyLocation(key));
     }
-    const pos = ord - 1;
-    if (items.kind === "all") return { kind: "column", col: { level: 0, index: pos }, collation };
-    return itemIdentity(items.items[pos]!.expr);
+    return itemIdentity(items[ord - 1]!);
   }
-  if (key.expr !== null) return { kind: "expr", expr: key.expr, collation };
+  if (key.expr !== null) {
+    const col = scope.wholeRowField(key.expr);
+    if (col !== null) return { kind: "column", col, collation };
+    return { kind: "expr", expr: key.expr, collation };
+  }
   if (key.qualifier !== null) {
     return {
       kind: "column",
@@ -1668,7 +1686,7 @@ function sortKeyIdentityOf(
       collation,
     };
   }
-  let matched: Expr | null;
+  let matched: OutputItem | null;
   try {
     matched = orderAliasMatch(items, key.column, scope);
   } catch (e) {
@@ -1683,27 +1701,39 @@ function sortKeyIdentityOf(
   return { kind: "column", col: scope.resolveBareAt(key.column, key.loc), collation };
 }
 
+// splitFieldKeyCollation moves the trailing COLLATE of a key over a whole-row reference's field out of
+// its expression, as the parser does for a column key: the field is the column (grammar.md §15).
+function splitFieldKeyCollation(key: OrderKey, scope: Scope): OrderKey {
+  if (key.expr === null || key.expr.kind !== "collate") return key;
+  const { inner, collation } = key.expr;
+  return scope.wholeRowField(inner) === null ? key : { ...key, expr: inner, collation };
+}
+
 // wholeRowOrderKeys returns the ORDER BY keys with each whole-row reference key rewritten as an
-// expression key, or null when there is none: a bare key that names no output column and no input
+// expression key and each field of one split from its COLLATE, or null when there is none: a bare key that names no output column and no input
 // column but a relation (`ORDER BY t`), or an ordinal at a whole-row select item (`SELECT t … ORDER BY
 // 1`). Such a key sorts by the record value, as in PostgreSQL (grammar.md §15).
-function wholeRowOrderKeys(keys: OrderKey[], items: SelectItems, scope: Scope): OrderKey[] | null {
+function wholeRowOrderKeys(keys: OrderKey[], items: OutputItem[], scope: Scope): OrderKey[] | null {
   let out: OrderKey[] | null = null;
   for (let k = 0; k < keys.length; k++) {
     const key = keys[k]!;
     let name: string;
     if (key.ordinal !== null) {
       const ord = key.ordinal;
-      if (items.kind !== "list" || ord < 1 || ord > items.items.length) continue;
-      const e = items.items[ord - 1]!.expr;
-      if (e.kind !== "column") continue;
-      name = e.name;
+      const it = items[ord - 1];
+      if (it === undefined || it.kind !== "expr" || it.expr.kind !== "column") continue;
+      name = it.expr.name;
     } else if (key.expr === null && key.qualifier === null) {
       const matched = orderAliasMatch(items, key.column, scope);
       if (matched === null) name = key.column;
-      else if (matched.kind === "column") name = matched.name;
+      else if (matched.kind === "expr" && matched.expr.kind === "column") name = matched.expr.name;
       else continue;
     } else {
+      const split = splitFieldKeyCollation(key, scope);
+      if (split !== key) {
+        if (out === null) out = keys.slice();
+        out[k] = split;
+      }
       continue;
     }
     if (!scope.isRecordWholeRow(name)) continue;
@@ -1722,7 +1752,7 @@ function wholeRowOrderKeys(keys: OrderKey[], items: SelectItems, scope: Scope): 
 function distinctOnOrder(
   orderBy: OrderKey[],
   on: OrderKey[],
-  items: SelectItems,
+  items: OutputItem[],
   scope: Scope,
 ): { order: OrderKey[]; prefix: number } {
   const mismatch = (key: OrderKey): EngineError =>
@@ -1757,10 +1787,14 @@ function distinctOnOrder(
   return { order, prefix };
 }
 
-function finishSelectSlots(plan: SelectPlan, sel: Select, scope: Scope): void {
+function finishSelectSlots(
+  plan: SelectPlan,
+  sel: Select,
+  scope: Scope,
+  outputs: OutputItem[],
+): void {
   const { isAgg, hasWindow, groupKeys, aggSpecs, groupingSpecs, windowSpecs, windowKeys } = plan;
   const { projections, orderExprs, having, order } = plan;
-  const items = sel.items;
   // Rebase every placeholder — in the projections, HAVING, AND the materialized ORDER BY expressions
   // — to its real trailing slot (window.md §5.1). The window stage's row is [input… , materialized
   // window keys… , window results…]; inputWidth is the grouped row's width (group keys + every
@@ -1828,33 +1862,20 @@ function finishSelectSlots(plan: SelectPlan, sel: Select, scope: Scope): void {
   // SELECT DISTINCT restriction (spec/design/grammar.md §11): once duplicates collapse, an ORDER BY
   // key must have a per-row value in the projected output — a bare/qualified column that is projected,
   // an ordinal (which names a select-list item by position), or a general expression that STRUCTURALLY
-  // matches a select-list item. Otherwise 42P10 (matching PostgreSQL). Aliases are invisible to ORDER
-  // BY (§8); a SELECT DISTINCT * projects every column, so the restriction never bites.
-  if (sel.distinct && sel.distinctOn.length === 0 && sel.orderBy.length > 0 && items.kind === "list") {
-    const projected = new Set<number>();
-    for (const it of items.items) {
-      if (it.expr.kind === "column") {
-        // A whole-row reference item projects no single input column.
-        let r: Resolved;
-        try {
-          r = scope.resolveBare(it.expr.name);
-        } catch {
-          continue;
-        }
-        if (r.level === 0) projected.add(r.index);
-      } else if (it.expr.kind === "qualifiedColumn") {
-        const r = scope.resolveQualified(it.expr.qualifier, it.expr.name);
-        if (r.level === 0) projected.add(r.index);
-      }
-    }
-    for (const key of wholeRowOrderKeys(sel.orderBy, items, scope) ?? sel.orderBy) {
+  // matches a select-list item. Otherwise 42P10 (matching PostgreSQL). A `*` projects every column it
+  // expands to, which leaves out a merged join column's hidden copies (§15).
+  if (sel.distinct && sel.distinctOn.length === 0 && sel.orderBy.length > 0) {
+    for (const key of wholeRowOrderKeys(sel.orderBy, outputs, scope) ?? sel.orderBy) {
       let inList: boolean;
       if (key.ordinal !== null) {
         inList = true;
       } else if (key.expr !== null) {
         const ke = key.expr;
-        inList = items.items.some((it) => exprEqual(ke, it.expr));
-      } else if (key.qualifier === null && orderAliasMatch(items, key.column, scope) !== null) {
+        const r = scope.wholeRowField(ke);
+        inList =
+          (r !== null && outputsHaveColumn(outputs, scope, r, key.collation)) ||
+          outputs.some((it) => it.kind === "expr" && exprEqual(ke, it.expr));
+      } else if (key.qualifier === null && orderAliasMatch(outputs, key.column, scope) !== null) {
         // A bare name that binds an output column (alias/derived name) names a select-list item, so
         // it is projected (the alias form, §10). Ambiguity was already raised in the loop above.
         inList = true;
@@ -1863,7 +1884,7 @@ function finishSelectSlots(plan: SelectPlan, sel: Select, scope: Scope): void {
           key.qualifier !== null
             ? scope.resolveQualified(key.qualifier, key.column)
             : scope.resolveBare(key.column);
-        inList = r.level === 0 && projected.has(r.index);
+        inList = outputsHaveColumn(outputs, scope, r, key.collation);
       }
       if (!inList) {
         throw engineError(
@@ -2034,8 +2055,9 @@ function selectivityNamed(name: string): OperatorSelectivity | null {
 }
 
 // builtinPrefixAcceptsRT reports whether a built-in prefix operator accepts an operand of type t:
-// unary minus over the numeric families and interval, the only built-in prefix operator.
+// unary minus over the numeric families and interval, and the complement `~` over the integers.
 function builtinPrefixAcceptsRT(symbol: string, t: ResolvedType): boolean {
+  if (symbol === "~") return t.kind === "int";
   if (symbol !== "-") return false;
   return t.kind === "int" || t.kind === "decimal" || t.kind === "float" || rtIsInterval(t);
 }
@@ -2049,7 +2071,7 @@ function overloadableSymbol(symbol: string): boolean {
 
 // aggregateNotFunction is DROP or ALTER FUNCTION naming an aggregate (PostgreSQL's 42809).
 function aggregateNotFunction(name: string): EngineError {
-  return engineError("wrong_object_type", `${JSON.stringify(name)} is an aggregate function`).hinted(
+  return engineError("wrong_object_type", `"${name}" is an aggregate function`).hinted(
     "Use DROP AGGREGATE to drop aggregate functions.",
   );
 }
@@ -2122,7 +2144,7 @@ function checkFuncParams(d: FuncDef): void {
       throw invalid("input parameters after one with a default value must also have defaults");
     }
     if (p.name !== "" && d.params.slice(0, i).some((q) => q.name === p.name)) {
-      throw invalid(`parameter name ${JSON.stringify(p.name)} used more than once`);
+      throw invalid(`parameter name "${p.name}" used more than once`);
     }
   });
 }
@@ -2136,7 +2158,7 @@ function checkReplaceable(old: FuncDef, d: FuncDef): void {
     );
   if (old.window !== d.window) {
     throw engineError("wrong_object_type", "cannot change routine kind").withDetail(
-      `${JSON.stringify(old.name)} ${old.window ? "is a window function." : "is a function."}`,
+      `"${old.name}" ${old.window ? "is a window function." : "is a function."}`,
     );
   }
   if (old.set !== d.set || funcReturnType(old) !== funcReturnType(d)) {
@@ -2150,7 +2172,7 @@ function checkReplaceable(old: FuncDef, d: FuncDef): void {
   }
   old.params.forEach((p, i) => {
     if (p.name !== "" && p.name !== d.params[i]!.name) {
-      throw fail(`cannot change name of input parameter ${JSON.stringify(p.name)}`);
+      throw fail(`cannot change name of input parameter "${p.name}"`);
     }
   });
   const countDefaults = (f: FuncDef) => f.params.filter((p) => p.default !== null).length;
@@ -4435,7 +4457,7 @@ export class Engine {
       if (el.opclass !== "" && !opclassKnown(method, table.columns, column, el.opclass)) {
         throw engineError(
           "undefined_object",
-          `operator class ${JSON.stringify(el.opclass)} does not exist for access method ${JSON.stringify(method)}`,
+          `operator class "${el.opclass}" does not exist for access method "${method}"`,
         );
       }
       let op: ExclusionOp;
@@ -5423,6 +5445,39 @@ export class Engine {
     }
   }
 
+  // ddlTargetsTemp says, for each object a DDL statement creates, drops or alters, whether it is a
+  // temporary one (temp-tables.md §5). A CREATE is classified statically; the rest by resolving the
+  // name — a CREATE INDEX by its target table, a DROP INDEX by the index. An explicit database takes
+  // precedence, and a missing unqualified name is persistent. Only a DROP list has several.
+  private ddlTargetsTemp(stmt: Statement, req: PrivReq): boolean[] {
+    const scoped = (db: string | undefined, isTemp: () => boolean): boolean =>
+      db !== undefined ? db === "temp" : isTemp();
+    switch (stmt.kind) {
+      case "dropTable":
+        return stmt.names.map((n) => this.isTempTable(n));
+      case "dropSequence":
+        return stmt.names.map((n) => this.isTempSequence(n));
+      case "dropIndex":
+        return stmt.names.map(({ db, name }) => scoped(db, () => this.isTempIndex(name)));
+      case "dropView":
+        return stmt.names.map(({ db, name }) => scoped(db, () => this.isTempView(name)));
+      case "createIndex":
+        return [scoped(stmt.db, () => this.isTempTable(stmt.table))];
+      case "alterTable":
+        return [scoped(stmt.db, () => this.isTempTable(stmt.name) || this.isTempView(stmt.name))];
+      // A temporary view's DDL is temp DDL too (views.md §10): spelled TEMP or temp., or naming one
+      // of the session's temporary views.
+      case "createView":
+        return [stmt.temporary || stmt.db === "temp"];
+      case "alterView":
+        return [scoped(stmt.db, () => this.isTempView(stmt.name))];
+      case "alterSequence":
+        return [this.isTempSequence(stmt.name)];
+      default:
+        return [req.isTempDdl];
+    }
+  }
+
   private checkPrivileges(stmt: Statement): void {
     // Fast path: a session that allows ALL DDL (persistent + temp) and grants every privilege pays
     // nothing. Both gates must be on, since temp DDL now has its own gate (§5).
@@ -5441,6 +5496,7 @@ export class Engine {
       isTempDdl: false,
     };
     collectStmtPrivs(stmt, req);
+    if (stmt.kind === "truncate") this.collectTruncateCascadePrivs(stmt, req);
     // The functions a read view's body calls need the reader's EXECUTE (views.md §9).
     this.collectViewFunctionPrivs(req);
     // The functions a read or written table's virtual generated columns call need the statement's
@@ -5488,37 +5544,11 @@ export class Engine {
     }
     if (req.isDdl) {
       // DDL is gated by the kind of relation it targets (temp-tables.md §5): a session-local temp
-      // table by allowTempDdl, everything else (persistent) by allowDdl. A CREATE TABLE is classified
-      // statically; the rest by resolving the name — a DROP TABLE / CREATE INDEX by its target table, a
-      // DROP INDEX by the index. An explicit database takes precedence.
-      let allowed: boolean;
-      if (
-        req.isTempDdl ||
-        (stmt.kind === "dropTable" && stmt.names.some((n) => this.isTempTable(n))) ||
-        (stmt.kind === "createIndex" &&
-          (stmt.db !== undefined ? stmt.db === "temp" : this.isTempTable(stmt.table))) ||
-        (stmt.kind === "dropIndex" &&
-          (stmt.db !== undefined ? stmt.db === "temp" : this.isTempIndex(stmt.name))) ||
-        (stmt.kind === "dropSequence" && stmt.names.some((n) => this.isTempSequence(n))) ||
-        (stmt.kind === "alterTable" &&
-          (stmt.db !== undefined
-            ? stmt.db === "temp"
-            : this.isTempTable(stmt.name) || this.isTempView(stmt.name))) ||
-        // A temporary view's DDL is temp DDL too (views.md §10): spelled TEMP or temp., or naming
-        // one of the session's temporary views.
-        (stmt.kind === "createView" && (stmt.temporary || stmt.db === "temp")) ||
-        (stmt.kind === "dropView" &&
-          stmt.names.some(({ db, name }) =>
-            db !== undefined ? db === "temp" : this.isTempView(name),
-          )) ||
-        (stmt.kind === "alterView" &&
-          (stmt.db !== undefined ? stmt.db === "temp" : this.isTempView(stmt.name))) ||
-        (stmt.kind === "alterSequence" && this.isTempSequence(stmt.name))
-      ) {
-        allowed = this.session.allowTempDdl;
-      } else {
-        allowed = this.session.allowDdl;
-      }
+      // object by allowTempDdl, everything else (persistent) by allowDdl.
+      const targets = this.ddlTargetsTemp(stmt, req);
+      const allowed =
+        (this.session.allowDdl || targets.every((temp) => temp)) &&
+        (this.session.allowTempDdl || !targets.includes(true));
       if (!allowed) {
         throw engineError(
           "insufficient_privilege",
@@ -5864,6 +5894,9 @@ export class Engine {
           return yield* this.executeCreateTableAsSteps(stmt, stmt.asQuery, params);
         rejectParamsForDDL(params);
         return this.executeCreateTable(stmt);
+      case "truncate":
+        rejectParamsForDDL(params);
+        return this.executeTruncate(stmt);
       case "dropTable":
         rejectParamsForDDL(params);
         return this.executeDropTable(stmt);
@@ -6099,6 +6132,7 @@ export class Engine {
       case "not":
       case "isNull":
       case "isJson":
+      case "isBool":
       case "jsonCtor":
         add(expr.operand);
         return;
@@ -9056,7 +9090,11 @@ export class Engine {
     const { m, mv } = this.mergeTarget(written);
     const table = this.mergeTable(m);
     const plan = this.planMergeDetached(m, table, mv, bindings, new ParamTypes());
-    r.emit(depth, "Merge " + m.table, `when=${m.clauses.length}`);
+    r.emit(
+      depth,
+      mergeRootLabel(m.origin) + m.table,
+      m.origin === "merge" ? `when=${m.clauses.length}` : "joined",
+    );
     const on = r.verbose ? `on=${renderRExpr(plan.on)}` : `on:conjuncts=${conjunctCount(plan.on)}`;
     if (plan.hash !== null) {
       r.emit(depth + 1, "Hash Join", `left; keys=${plan.hash.keys.length}; ${on}`);
@@ -9086,8 +9124,9 @@ export class Engine {
     bindings: CteBinding[],
     vw: ViewWrite | null,
     ptypes: ParamTypes,
+    alias: string | undefined,
   ): RExpr | null {
-    const scope = Scope.writeTarget(this, table, vw);
+    const scope = Scope.writeTarget(this, table, vw, alias);
     scope.ctes = bindings;
     const filter = this.resolveWriteFilter(scope, table, vw, where, ptypes);
     return filter === null ? null : this.markUncorrelatedForExplain(filter);
@@ -9140,11 +9179,20 @@ export class Engine {
     vw: ViewWrite | null,
   ): { filter: RExpr | null; mask: boolean[] } {
     const ptypes = new ParamTypes();
-    const filter = this.explainDmlFilter(table, del.filter, bindings, vw, ptypes);
+    const filter = this.explainDmlFilter(table, del.filter, bindings, vw, ptypes, del.alias);
     const mask = new Array<boolean>(table.columns.length).fill(false);
     if (filter !== null) collectTouched(filter, 0, mask);
     if (del.returning !== null) {
-      const ret = this.resolveReturning(table, del.returning, true, bindings, ptypes, vw);
+      const ret = this.resolveReturning(
+        table,
+        del.returning,
+        true,
+        "never",
+        bindings,
+        ptypes,
+        vw,
+        del.alias,
+      );
       const retMask = new Array<boolean>(2 * mask.length).fill(false);
       for (const node of ret.nodes) collectTouched(node, 0, retMask);
       for (let i = 0; i < mask.length; i++) mask[i] ||= retMask[i]!;
@@ -9159,14 +9207,12 @@ export class Engine {
     vw: ViewWrite | null,
   ): { filter: RExpr | null; mask: boolean[] } {
     const mask = new Array<boolean>(table.columns.length).fill(false);
-    const scope = Scope.writeTarget(this, table, vw);
+    const scope = Scope.writeTarget(this, table, vw, upd.alias);
     scope.ctes = bindings;
     const ptypes = new ParamTypes();
     const assigned = new Array<boolean>(mask.length).fill(false);
     for (const assignment of upd.assignments) {
-      const idx = columnIndex(table, assignment.column);
-      if (idx < 0)
-        throw engineError("undefined_column", "column does not exist: " + assignment.column);
+      const idx = assignedColumn(table, assignment);
       assigned[idx] = true;
       if (assignment.isDefault) continue;
       const col = table.columns[idx]!;
@@ -9188,10 +9234,19 @@ export class Engine {
             );
       collectTouched(source, 0, mask);
     }
-    const filter = this.explainDmlFilter(table, upd.filter, bindings, vw, ptypes);
+    const filter = this.explainDmlFilter(table, upd.filter, bindings, vw, ptypes, upd.alias);
     if (filter !== null) collectTouched(filter, 0, mask);
     if (upd.returning !== null) {
-      const ret = this.resolveReturning(table, upd.returning, false, bindings, ptypes, vw);
+      const ret = this.resolveReturning(
+        table,
+        upd.returning,
+        false,
+        "always",
+        bindings,
+        ptypes,
+        vw,
+        upd.alias,
+      );
       const n = mask.length;
       const retMask = new Array<boolean>(2 * n).fill(false);
       for (const node of ret.nodes) collectTouched(node, 0, retMask);
@@ -10066,28 +10121,19 @@ export class Engine {
         if (def.default !== null) {
           def_defaultExpr = this.buildDomainDefault(colType, def.name, def.default);
         }
-      } else if (colType.kind === "composite" || colType.kind === "enum" || colType.kind === "host") {
-        // A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) — a
-        // ROW(…), a record_in string, a same-typed expression — validated against the column's
-        // type now and evaluated per applied row. A bare DEFAULT NULL is the same as no default
-        // (PostgreSQL stores none for it), so it records nothing. An enum column's DEFAULT is
-        // likewise always an expression default (enum.md §4). A host column's bare literal DEFAULT
-        // is a constant default (hostConstDefault).
+      } else if (colType.kind !== "scalar") {
+        // A composite, array or range column's DEFAULT is always an EXPRESSION default
+        // (constraints.md §2, composite.md §12) — a ROW(…) or ARRAY[…], an input-syntax string, a
+        // same-typed expression — validated against the column's type now and evaluated per applied
+        // row. A bare DEFAULT NULL is the same as no default (PostgreSQL stores none for it), so it
+        // records nothing. An enum column's DEFAULT is likewise always an expression default
+        // (enum.md §4). A host column's bare literal DEFAULT is a constant default
+        // (hostConstDefault).
         const hostDefault = this.hostConstDefault(colType, temporal, def.name, def.default);
         if (hostDefault !== undefined) {
           def_default = hostDefault;
         } else if (def.default !== null && !isBareNullDefault(def.default)) {
           def_defaultExpr = this.buildContainerDefault(colType, def.name, def.default);
-        }
-      } else if (colType.kind === "array" || colType.kind === "range") {
-        // A DEFAULT on an array- or range-typed column is not supported this slice (array.md §12 /
-        // ranges.md §8), except a bare DEFAULT NULL: it is the same as no default (PostgreSQL
-        // stores none for it), so it records nothing.
-        if (def.default !== null && !isBareNullDefault(def.default)) {
-          throw engineError(
-            "feature_not_supported",
-            "a DEFAULT on an array- or range-typed column is not supported yet",
-          );
         }
       } else if (def.default !== null) {
         const sty = typeScalar(colType);
@@ -11503,7 +11549,9 @@ export class Engine {
   // exprUsesUserType reports whether a virtual generation expression reaches a user-defined type
   // (generated-columns.md §2.3 step 5): a reference to a column of one (or of a domain), or a cast
   // or typed literal to one.
-  private exprUsesUserType(e: Expr, columns: Column[]): boolean {
+  private exprUsesUserType(expr: Expr, columns: Column[]): boolean {
+    const names = columns.map((c) => c.name);
+    const e = wholeRowFieldRef(expr, names) ?? expr;
     let hit = false;
     if (e.kind === "column" || e.kind === "qualifiedColumn") {
       const c = columns.find((c) => c.name === e.name);
@@ -11766,6 +11814,97 @@ export class Engine {
   // temp-first walk), so the detail can render a virtual generated column as `virtual`.
   detailColumns(relation: string): Column[] | undefined {
     return this.lkpTableScoped(undefined, relation)?.columns;
+  }
+
+  // executeTruncate empties each listed table and its indexes (spec/design/grammar.md §65), all or
+  // nothing: every check precedes the first change. It reads no row and evaluates no expression, so it
+  // accrues zero cost.
+  private executeTruncate(tr: Truncate): Outcome {
+    const sets = this.truncateSets(tr);
+    for (const t of tr.targets) {
+      const scope = this.truncateScope(t);
+      const { tables } = sets.find((s) => s.scope === scope)!;
+      const child = this.snapForScope(scope)!.outsideReference(t.table, tables);
+      if (child === undefined) continue;
+      throw engineError(
+        "feature_not_supported",
+        "cannot truncate a table referenced in a foreign key constraint",
+      )
+        .withDetail(`Table "${child}" references "${t.table}".`)
+        .withHint(`Truncate table "${child}" at the same time, or use TRUNCATE ... CASCADE.`);
+    }
+    for (const { scope, tables } of sets) {
+      for (const name of tables) {
+        const snap = this.writeRelationSnap(scope, name);
+        if (snap.truncateTable(snap.table(name)!)) this.markEstimatorMutation(scope, name);
+        if (!tr.restartIdentity) continue;
+        for (const key of snap.sequencesOwnedBy(name)) {
+          const seq = snap.sequence(key)!;
+          snap.putSequence({ ...seq, lastValue: seq.start, isCalled: false });
+        }
+      }
+    }
+    return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  // truncateSets resolves a TRUNCATE's targets and, under CASCADE, adds every table referencing one of
+  // them. A foreign key never crosses databases (temp-tables.md §8), so each database has its own
+  // set; they are in order of first mention.
+  private truncateSets(tr: Truncate): { scope: string; tables: Set<string> }[] {
+    const listed = new Map<string, Set<string>>();
+    for (const t of tr.targets) {
+      const scope = this.truncateScope(t);
+      const names = listed.get(scope) ?? new Set<string>();
+      names.add(t.table);
+      listed.set(scope, names);
+    }
+    return [...listed].map(([scope, names]) => ({
+      scope,
+      tables: tr.cascade ? this.snapForScope(scope)!.truncateClosure(names) : names,
+    }));
+  }
+
+  // truncateScope resolves a TRUNCATE target to the database holding the table: its qualifier, else
+  // `temp` for a name of the session's temporary domain, else `main` (temp-tables.md §3). A relation
+  // of another kind is 42809.
+  private truncateScope(t: TruncateTarget): string {
+    const wrongKind = (): EngineError =>
+      engineError("wrong_object_type", `"${t.table}" is not a table`);
+    if (isCatalogRelName(t.table)) throw wrongKind();
+    this.checkAttachmentWritable(t.db);
+    const isOther = (snap: Snapshot): boolean =>
+      snap.findIndex(t.table) !== null ||
+      snap.view(t.table) !== undefined ||
+      snap.sequence(t.table) !== undefined;
+    const temp = this.tempSnap();
+    const scope = t.db ?? (this.isTempTable(t.table) || isOther(temp) ? "temp" : "main");
+    const snap = this.snapForScope(scope);
+    // Before the table lookup: a materialized view's rows live in a table of its own name.
+    if (snap !== undefined && isOther(snap)) throw wrongKind();
+    this.checkTargetQualifier(t.db, t.table, t.tableLoc);
+    if (snap!.table(t.table) === undefined) {
+      throw engineError("undefined_table", "table does not exist: " + t.table).atTarget(t.tableLoc);
+    }
+    return scope;
+  }
+
+  // collectTruncateCascadePrivs adds DELETE on each table TRUNCATE … CASCADE adds to its list
+  // (session.md §5.3). A target that is not a table adds nothing: its error is execution's.
+  private collectTruncateCascadePrivs(tr: Truncate, req: PrivReq): void {
+    if (!tr.cascade) return;
+    let sets: { tables: Set<string> }[];
+    try {
+      sets = this.truncateSets(tr);
+    } catch (e) {
+      if (e instanceof EngineError) return;
+      throw e;
+    }
+    const named = new Set(tr.targets.map((t) => t.table));
+    for (const { tables } of sets) {
+      for (const name of [...tables].sort(compareTextC)) {
+        if (!named.has(name)) req.tables.push({ name, priv: "delete" });
+      }
+    }
   }
 
   // executeDropTable runs a DROP TABLE [IF EXISTS] a [, …] [CASCADE | RESTRICT]: remove each named
@@ -12166,16 +12305,13 @@ export class Engine {
     const cascadeUniqueCols: number[][] = [];
     const cascadeDroppedColumnFks = new Set<string>();
     const rewriteExprs = (
-      column?: { oldName: string; newName: string },
-      tableRename?: string,
+      rewrite: (text: string, names: string[]) => { text: string; expr: Expr },
     ): void => {
       // A rename rewrites every stored expression's text, which needs its tokens to parse
       // (spec/design/unparsable-definitions.md §3.2–§3.4).
       assertTableParsed(table, true);
-      const rw = (text: string) =>
-        column
-          ? rewriteColumnIdentifier(text, table.name, column.oldName, column.newName)
-          : rewriteTableQualifier(text, table.name, tableRename!);
+      const names = table.columns.map((c) => c.name);
+      const rw = (text: string) => rewrite(text, names);
       table.checks = table.checks.map((c) => ({
         ...c,
         ...(() => {
@@ -12222,7 +12358,8 @@ export class Engine {
         if (relationTaken(at.action.newName)) {
           throw engineError("duplicate_table", `relation already exists: ${at.action.newName}`);
         }
-        rewriteExprs(undefined, at.action.newName);
+        const newName = at.action.newName;
+        rewriteExprs((text, names) => rewriteTableQualifier(text, names, table.name, newName));
         viewChange = { kind: "renameRelation", newName: at.action.newName };
         table = { ...table, name: at.action.newName };
         renameTable = true;
@@ -12234,7 +12371,10 @@ export class Engine {
           throw engineError("undefined_column", `column does not exist: ${at.action.oldName}`);
         if (columnIndex(table, at.action.newName) >= 0)
           throw engineError("duplicate_column", `column already exists: ${at.action.newName}`);
-        rewriteExprs({ oldName: at.action.oldName, newName: at.action.newName });
+        const { oldName, newName } = at.action;
+        rewriteExprs((text, names) =>
+          rewriteColumnIdentifier(text, table.name, names, oldName, newName),
+        );
         viewChange = { kind: "renameColumn", ordinal: ci, newName: at.action.newName };
         table.columns[ci] = { ...table.columns[ci]!, name: at.action.newName };
         break;
@@ -12310,6 +12450,10 @@ export class Engine {
               tempScope,
               attachmentScope,
             );
+            // A column that takes the table's name captures `(t)` in a stored expression.
+            if (col.name === table.name) {
+              rewriteExprs((text, names) => qualifyWholeRowFields(text, table.name, names));
+            }
             table.columns.push(col);
             // generated-columns.md §2.2.
             if (col.primaryKey && isVirtual(col)) throw virtualUseError("primary keys");
@@ -13306,15 +13450,17 @@ export class Engine {
               }
               const source: Expr = edit.action.using ?? { kind: "column", name: col.name };
               // Without USING, convert to the unbounded base first, then check the length by
-              // assignment (alter.md §3.3). A retained default is checked at its store site.
-              const assignLength =
-                edit.action.using === null && target.domain == null && target.varcharLen !== null;
-              const castMod = assignLength ? null : edit.action.typeMod;
+              // assignment (alter.md §3.3), a domain's own checks following it (domain.md §3). A
+              // retained default is checked at its store site, with USING too.
+              const erased = eraseDecl(this.readSnap(), edit.action.typeName, edit.action.typeMod);
+              const unbounded = erased === null ? edit.action.typeName : erased.typeName;
+              const hasLength = target.varcharLen !== null;
+              const assignLength = edit.action.using === null && hasLength;
               const cast: Expr = {
                 kind: "cast",
                 inner: source,
-                typeName: edit.action.typeName,
-                typeMod: castMod,
+                typeName: assignLength ? unbounded : edit.action.typeName,
+                typeMod: assignLength ? null : edit.action.typeMod,
               };
               const resolved = resolve(
                 Scope.single(this, table),
@@ -13342,12 +13488,12 @@ export class Engine {
               if (oldColumn.default !== null) {
                 // A domain target converts the constant to its erased base: the domain's
                 // constraints apply when the default is applied, not now (domain.md §4).
-                const er = eraseDecl(this.readSnap(), edit.action.typeName, edit.action.typeMod);
+                const baseMod = erased === null ? edit.action.typeMod : erased.typeMod;
                 const defaultCast: Expr = {
                   kind: "cast",
                   inner: { kind: "column", name: oldColumn.name },
-                  typeName: er === null ? edit.action.typeName : er.typeName,
-                  typeMod: er === null ? castMod : er.typeMod,
+                  typeName: unbounded,
+                  typeMod: hasLength ? null : baseMod,
                 };
                 const node = resolve(
                   Scope.single(this, {
@@ -13372,9 +13518,17 @@ export class Engine {
                   m,
                 );
                 prepCost += m.accrued;
-                if (target.type.kind === "enum" || target.domain != null || assignLength) {
-                  // Keep a literal expression when assignment must still check the length,
-                  // as for an enum or domain (enum.md §4, domain.md §7).
+                if (
+                  target.type.kind === "enum" ||
+                  target.type.kind === "composite" ||
+                  target.type.kind === "array" ||
+                  target.type.kind === "range" ||
+                  target.domain != null ||
+                  hasLength
+                ) {
+                  // Keep a literal expression when assignment must still check the length, as for
+                  // an enum, a container (whose default is always an expression, constraints.md §2)
+                  // or a domain (enum.md §4, domain.md §7).
                   if (converted.kind !== "null") {
                     const exprText = sqlLiteral(converted);
                     target = {
@@ -13389,11 +13543,28 @@ export class Engine {
                 if (oldColumn.defaultExpr.unparsed) {
                   throw unparsableDefaultError(original.name, oldColumn.name);
                 }
+                const defaultType = hasLength ? unbounded : edit.action.typeName;
+                const defaultMod = hasLength ? null : edit.action.typeMod;
+                let inner = oldColumn.defaultExpr.expr;
+                let innerText = oldColumn.defaultExpr.exprText;
+                // A string literal default of an array, range or composite column is read as the old
+                // type before it converts to another one (alter.md §3.3).
+                const oldType = typeCanonicalName(oldColumn.type);
+                if (
+                  (oldColumn.type.kind === "array" ||
+                    oldColumn.type.kind === "range" ||
+                    oldColumn.type.kind === "composite") &&
+                  inner.kind === "literal" &&
+                  oldType !== typeCanonicalName(target.type)
+                ) {
+                  inner = { kind: "cast", inner, typeName: oldType, typeMod: null };
+                  innerText = `CAST ( ${innerText} AS ${typeNameSql(oldType, null)} )`;
+                }
                 const defaultCast: Expr = {
                   kind: "cast",
-                  inner: oldColumn.defaultExpr.expr,
-                  typeName: edit.action.typeName,
-                  typeMod: castMod,
+                  inner,
+                  typeName: defaultType,
+                  typeMod: defaultMod,
                 };
                 resolve(
                   Scope.empty(this),
@@ -13402,24 +13573,15 @@ export class Engine {
                   { collecting: false, groupKeys: [], specs: [] },
                   new ParamTypes(),
                 );
-                const tm = castMod,
-                  tmText = tm === null ? "" : renderTypeMod(tm),
-                  typeSql =
-                    tm === null
-                      ? edit.action.typeName
-                      : tmText.startsWith(" ")
-                        ? `${edit.action.typeName}${tmText}`
-                        : `${edit.action.typeName} ${tmText}`;
+                // The canonical token rendering of the cast (format.md "Check-expression text"), as
+                // a DEFAULT written that way stores it.
+                const typeSql = typeNameSql(defaultType, defaultMod);
+                const exprText = renderTokens(
+                  lex(`CAST ( ${innerText} AS ${typeSql} )`).slice(0, -1),
+                );
                 target = {
                   ...target,
-                  defaultExpr: {
-                    // The canonical token rendering of the cast (format.md "Check-expression
-                    // text"), as a DEFAULT written that way stores it.
-                    exprText: renderTokens(
-                      lex(`CAST ( ${oldColumn.defaultExpr.exprText} AS ${typeSql} )`).slice(0, -1),
-                    ),
-                    expr: defaultCast,
-                  },
+                  defaultExpr: { exprText, expr: parseExpression(exprText) },
                 };
               }
               if (oldColumn.identity !== null) {
@@ -13444,15 +13606,21 @@ export class Engine {
               table.columns[ci] = target;
               typeChangedColumns[ci] = true;
               typeChanged = true;
-              const value: RExpr = assignLength
-                ? {
-                    kind: "assignCoerce",
-                    operand: resolved.node,
-                    colType: this.colTypeOf(target.type),
-                    typmod: typmodOfColumn(target),
-                    column: target.name,
-                  }
-                : resolved.node;
+              let value = resolved.node;
+              if (assignLength) {
+                value = {
+                  kind: "assignCoerce",
+                  operand: value,
+                  colType: this.colTypeOf(target.type),
+                  typmod: typmodOfColumn(target),
+                  column: target.name,
+                };
+                const plan = this.columnDomainPlan(target);
+                if (erased !== null && plan !== null) {
+                  const label = domainUseText(erased.domain);
+                  value = { kind: "domainCoerce", operand: value, plan, label };
+                }
+              }
               rowSteps.push({ kind: "setType", column: ci, value });
               for (const check of table.checks) addedConstraints.add(check.name);
               for (const index of table.indexes) addedConstraints.add(index.name);
@@ -14075,12 +14243,12 @@ export class Engine {
     return v;
   }
 
-  // buildContainerDefault validates a composite column's DEFAULT (composite.md §12) and keeps it as
-  // an EXPRESSION default: the structural pre-walk (no column reference, subquery, …), then
-  // resolution against an empty scope by the column assignment rule — a ROW(…) coerces
-  // field-by-field, a string literal parses through record_in now (22P02 at CREATE, as in
-  // PostgreSQL), a bare NULL field adapts — so a bad default fails at DDL time. Every application
-  // re-evaluates it per row.
+  // buildContainerDefault validates a composite, array, range, enum or host column's DEFAULT
+  // (constraints.md §2, composite.md §12) and keeps it as an EXPRESSION default: the structural
+  // pre-walk (no column reference, subquery, …), then resolution against an empty scope by the
+  // column assignment rule — a ROW(…) coerces field-by-field, an ARRAY[…] element-by-element, a
+  // string literal parses through the type's input now (22P02 at CREATE, as in PostgreSQL), a bare
+  // NULL field adapts — so a bad default fails at DDL time. Every application re-evaluates it per row.
   private buildContainerDefault(ty: Type, colName: string, def: DefaultDef): DefaultExpr {
     rejectDefaultStructure(def.expr, this.hostRegistry());
     resolveContainerDefault(
@@ -14096,11 +14264,10 @@ export class Engine {
 
   // buildDomainDefault is the DEFAULT of a domain-typed column, or of a domain itself
   // (spec/design/domain.md §1): always an expression default over the erased base `ty`, validated as a
-  // column expression default and applied (then checked) per row. A bare DEFAULT NULL is no default;
-  // a DEFAULT on an array or range base is 0A000, as on an array or range column.
+  // column expression default and applied (then checked) per row. A bare DEFAULT NULL is no default.
   buildDomainDefault(ty: Type, name: string, def: DefaultDef): DefaultExpr | null {
     if (isBareNullDefault(def)) return null;
-    if (ty.kind === "composite" || ty.kind === "enum" || ty.kind === "host") {
+    if (ty.kind !== "scalar") {
       // A bare literal over a built-in's entry converts now, as a constant default does (the scalar
       // arm below): its conversion error is the DDL's; the text is still what persists. A literal
       // naming the transaction clock (date's 'today') stays an expression (date.md §6).
@@ -14129,37 +14296,31 @@ export class Engine {
       }
       return this.buildContainerDefault(ty, name, def);
     }
-    if (ty.kind === "scalar") {
-      const sty = ty.scalar;
-      // A bare literal converts now, as a constant default does — its conversion error is the
-      // DDL's; the text is still what persists.
-      if (def.expr.kind === "literal") {
-        const lit = literalToValue(def.expr.literal);
-        withAssignmentHint(() =>
-          storeValue(lit, sty, null, null, null, false, name, this.inputZone()),
-        );
-      }
-      rejectDefaultStructure(def.expr, this.hostRegistry());
-      const ds = Scope.empty(this);
-      const dr = resolve(
-        ds,
-        def.expr,
-        sty,
-        { collecting: false, groupKeys: [], specs: [] },
-        new ParamTypes(),
+    const sty = ty.scalar;
+    // A bare literal converts now, as a constant default does — its conversion error is the
+    // DDL's; the text is still what persists.
+    if (def.expr.kind === "literal") {
+      const lit = literalToValue(def.expr.literal);
+      withAssignmentHint(() =>
+        storeValue(lit, sty, null, null, null, false, name, this.inputZone()),
       );
-      // A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
-      const rt = hostAssignToScalar(ds, dr.node, dr.type, sty, null).type;
-      if (!assignableTo(rt, sty))
-        throw assignmentError(
-          `column ${name} is of type ${canonicalName(sty)} but default expression is of type ${rtName(rt)}`,
-        );
-      return { exprText: def.text, expr: def.expr };
     }
-    throw engineError(
-      "feature_not_supported",
-      "a DEFAULT on an array- or range-typed column is not supported yet",
+    rejectDefaultStructure(def.expr, this.hostRegistry());
+    const ds = Scope.empty(this);
+    const dr = resolve(
+      ds,
+      def.expr,
+      sty,
+      { collecting: false, groupKeys: [], specs: [] },
+      new ParamTypes(),
     );
+    // A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+    const rt = hostAssignToScalar(ds, dr.node, dr.type, sty, null).type;
+    if (!assignableTo(rt, sty))
+      throw assignmentError(
+        `column ${name} is of type ${canonicalName(sty)} but default expression is of type ${rtName(rt)}`,
+      );
+    return { exprText: def.text, expr: def.expr };
   }
 
   private buildAlterDefault(col: Column, def: DefaultDef): Column {
@@ -14168,24 +14329,18 @@ export class Engine {
     }
     const sty = typeAsScalar(col.type);
     // A bare DEFAULT NULL on a container column is the same as no default (PostgreSQL stores none
-    // for it); a composite column takes an expression default (composite.md §12); any other
-    // container DEFAULT is not supported yet.
+    // for it); any other default of one is an expression default (constraints.md §2).
     const hostDefault = this.hostConstDefault(col.type, col.temporal, col.name, def);
     if (hostDefault !== undefined) return { ...col, default: hostDefault, defaultExpr: null };
     if (sty === undefined && isBareNullDefault(def))
       return { ...col, default: null, defaultExpr: null };
-    if (col.type.kind === "composite" || col.type.kind === "enum" || col.type.kind === "host") {
+    if (sty === undefined) {
       return {
         ...col,
         default: null,
         defaultExpr: this.buildContainerDefault(col.type, col.name, def),
       };
     }
-    if (sty === undefined)
-      throw engineError(
-        "feature_not_supported",
-        "a DEFAULT on this container type is not supported yet",
-      );
     if (def.expr.kind === "literal") {
       const lit = literalToValue(def.expr.literal);
       return {
@@ -14399,13 +14554,6 @@ export class Engine {
       if (def.default !== null) {
         col = { ...col, defaultExpr: this.buildDomainDefault(col.type, col.name, def.default) };
       }
-    } else if (type.kind === "array" || type.kind === "range") {
-      // A bare DEFAULT NULL is the same as no default (see executeCreateTable).
-      if (def.default !== null && !isBareNullDefault(def.default))
-        throw engineError(
-          "feature_not_supported",
-          "a DEFAULT on an array- or range-typed column is not supported yet",
-        );
     } else if (def.default !== null) col = this.buildAlterDefault(col, def.default);
     return col;
   }
@@ -14793,7 +14941,7 @@ export class Engine {
           if (elem.kind === "expr" || oci >= 0) {
             throw engineError(
               "undefined_object",
-              `operator class ${JSON.stringify(elem.opclass)} does not exist for access method ${JSON.stringify(kind)}`,
+              `operator class "${elem.opclass}" does not exist for access method "${kind}"`,
             );
           }
         }
@@ -14814,7 +14962,7 @@ export class Engine {
           if (elem.opclass !== undefined && !gistClassKnown(ty, elem.opclass)) {
             throw engineError(
               "undefined_object",
-              `operator class ${JSON.stringify(elem.opclass)} does not exist for access method "gist"`,
+              `operator class "${elem.opclass}" does not exist for access method "gist"`,
             );
           }
           this.checkIndexColumnType(kind, ty);
@@ -15306,61 +15454,80 @@ export class Engine {
     return entries;
   }
 
-  // executeDropIndex runs a DROP INDEX (spec/design/indexes.md §2): a table's name is
-  // 42809, a missing one 42704. A pure catalog edit — zero cost, like DROP TABLE. An unqualified
-  // index is resolved along the resolution walk (session-local → persistent — temp-tables.md §8); a
-  // qualifier names the database (`main`, `temp`, or a host attachment — attached-databases.md §3, an
-  // unknown one 42P01, a read-only attachment 25006). The index is removed from the snapshot that
-  // owns it, so dropping a temp table's index makes zero file writes.
+  // executeDropIndex runs a DROP INDEX (spec/design/indexes.md §2, grammar.md §30): every name is
+  // resolved — a table's is 42809, a missing one 42704 or, under IF EXISTS, skipped — then every
+  // index is checked for dependents, and only then is any removed; a name listed twice counts once. A
+  // pure catalog edit — zero cost, like DROP TABLE. An unqualified index is resolved along the
+  // resolution walk (session-local → persistent — temp-tables.md §8); a qualifier names the database
+  // (`main`, `temp`, or a host attachment — attached-databases.md §3, an unknown one 42P01, a
+  // read-only attachment 25006). Each index is removed from the snapshot that owns it, so dropping a
+  // temp table's index makes zero file writes.
   private executeDropIndex(di: DropIndex): Outcome {
-    let scope: string;
-    if (di.db !== undefined) {
-      const q = di.db;
-      this.checkAttachmentWritable(q);
-      if (q !== "main" && q !== "temp" && this.attachReadSnap(q) === undefined) {
-        throw engineError("undefined_table", `database "${q}" is not attached`);
+    const targets: { scope: string; tableKey: string; def: IndexDef }[] = [];
+    for (const { db, name } of di.names) {
+      let scope: string;
+      if (db !== undefined) {
+        this.checkAttachmentWritable(db);
+        if (db !== "main" && db !== "temp" && this.attachReadSnap(db) === undefined) {
+          throw engineError("undefined_table", `database "${db}" is not attached`);
+        }
+        scope = db;
+      } else {
+        scope = this.isTempIndex(name) ? "temp" : "main";
       }
-      scope = q;
-    } else {
-      scope = this.isTempIndex(di.name) ? "temp" : "main";
+      // Unqualified, lkpTable covers both implicit scopes, so DROP INDEX naming a table, view or
+      // sequence is 42809 regardless of kind; qualified, only the named database's relations count.
+      let notIndex: boolean;
+      if (db === undefined) {
+        notIndex = !!this.lkpTable(name) || this.isView(name) || !!this.sequence(name);
+      } else {
+        const snap = this.snapForScope(scope)!;
+        notIndex =
+          snap.table(name) !== undefined ||
+          snap.view(name) !== undefined ||
+          snap.sequence(name) !== undefined;
+      }
+      if (notIndex) {
+        throw engineError("wrong_object_type", name + " is not an index");
+      }
+      const found = this.snapForScope(scope)!.findIndex(name);
+      if (found === null) {
+        if (di.ifExists) continue;
+        throw engineError("undefined_object", "index does not exist: " + name);
+      }
+      const [tableKey, def] = found;
+      if (targets.some((t) => t.scope === scope && t.def.name === def.name)) continue;
+      targets.push({ scope, tableKey, def });
     }
-    // Unqualified, lkpTable covers both implicit scopes, so DROP INDEX naming a table is 42809
-    // regardless of kind; qualified, only the named database's relations count.
-    let notIndex: boolean;
-    if (di.db === undefined) {
-      notIndex = !!this.lkpTable(di.name) || this.isView(di.name);
-    } else {
-      const snap = this.snapForScope(scope)!;
-      notIndex = snap.table(di.name) !== undefined || snap.view(di.name) !== undefined;
+    for (const t of targets) {
+      const dropped = targets.filter((o) => o.scope === t.scope).map((o) => o.def.name);
+      this.checkIndexOwner(t.scope, t.tableKey, t.def, dropped);
     }
-    if (notIndex) {
-      throw engineError("wrong_object_type", di.name + " is not an index");
+    for (const { scope, tableKey, def } of targets) {
+      let snap: Snapshot;
+      if (scope === "temp") {
+        this.session.tx!.tempDirty = true;
+        snap = this.session.tx!.tempWorking;
+      } else if (scope === "main") {
+        snap = this.working();
+      } else {
+        snap = this.attachWriteSnap(scope)!;
+      }
+      snap.removeIndex(tableKey, def.name);
     }
-    const nameKey = di.name;
-    const found = this.snapForScope(scope)!.findIndex(di.name);
-    if (found === null) {
-      throw engineError("undefined_object", "index does not exist: " + di.name);
-    }
-    const [tableKey, def] = found;
-    this.checkIndexOwner(scope, tableKey, def);
-    let snap: Snapshot;
-    if (scope === "temp") {
-      this.session.tx!.tempDirty = true;
-      snap = this.session.tx!.tempWorking;
-    } else if (scope === "main") {
-      snap = this.working();
-    } else {
-      snap = this.attachWriteSnap(scope)!;
-    }
-    snap.removeIndex(tableKey, nameKey);
     return { kind: "statement", cost: 0n, rowsAffected: null };
   }
 
   // checkIndexOwner refuses a DROP INDEX of an index a constraint owns — a UNIQUE constraint's
   // backing index or an EXCLUDE constraint's (constraints.md §5.5, gist.md §7). 2BP01, matching
   // PostgreSQL's "cannot drop index … because constraint … requires it"; ALTER TABLE … DROP
-  // CONSTRAINT drops both.
-  private checkIndexOwner(scope: string, tableKey: string, def: IndexDef): void {
+  // CONSTRAINT drops both. dropped names every index the statement drops from this database.
+  private checkIndexOwner(
+    scope: string,
+    tableKey: string,
+    def: IndexDef,
+    dropped: readonly string[],
+  ): void {
     const t = this.snapForScope(scope)?.table(tableKey);
     if (!t) return;
     let owner = isUniqueConstraint(def) ? def.name : "";
@@ -15368,7 +15535,7 @@ export class Engine {
       if (e.index === def.name) owner = e.name;
     }
     if (owner === "") {
-      this.checkIndexFkDependents(scope, t, def);
+      this.checkIndexFkDependents(scope, t, def, dropped);
       return;
     }
     throw engineError(
@@ -15391,14 +15558,20 @@ export class Engine {
   // key of the parent, so the drop is refused only when neither the primary key nor another unique
   // index still covers the same set — a documented divergence from PostgreSQL, which binds the FK to
   // one index and refuses dropping that one even when a twin exists (§5.5). An FK never crosses
-  // domains (temp-tables.md §8), so only the index's own domain is scanned.
-  private checkIndexFkDependents(scope: string, t: Table, def: IndexDef): void {
+  // domains (temp-tables.md §8), so only the index's own domain is scanned. An index in dropped (every
+  // index the statement drops from this database, def's own included) covers nothing afterwards.
+  private checkIndexFkDependents(
+    scope: string,
+    t: Table,
+    def: IndexDef,
+    dropped: readonly string[],
+  ): void {
     const cols = indexColumnOrdinals(def);
     if (!def.unique || cols === null) return;
     const set = sortedUnique(cols);
     if (t.pk.length > 0 && sameSet(sortedUnique(t.pk), set)) return;
     for (const ix of t.indexes) {
-      if (ix.name === def.name || !ix.unique) continue;
+      if (dropped.includes(ix.name) || !ix.unique) continue;
       const c = indexColumnOrdinals(ix);
       if (c !== null && sameSet(sortedUnique(c), set)) return;
     }
@@ -15718,10 +15891,10 @@ export class Engine {
         if (ek !== null && !ek.host) throw kernelNotOffered(ek, `function ${d.name}`);
         throw engineError(
           "undefined_function",
-          `there is no built-in function named ${JSON.stringify(cf.kernel)}`,
+          `there is no built-in function named "${cf.kernel}"`,
         );
       }
-      throw engineError("undefined_function", `there is no kernel named ${JSON.stringify(cf.kernel)}`);
+      throw engineError("undefined_function", `there is no kernel named "${cf.kernel}"`);
     }
     d.kernel = cf.kernel;
     d.version = kernelVersion(k);
@@ -15779,7 +15952,7 @@ export class Engine {
           throw positionedAt(
             engineError(
               "invalid_function_definition",
-              `parameter name ${JSON.stringify(c.name)} used more than once`,
+              `parameter name "${c.name}" used more than once`,
             ),
             c.typeLoc,
           );
@@ -15906,15 +16079,12 @@ export class Engine {
     const defs = functionsNamed(snap, r.name);
     if (defs.length === 0) {
       if (snap.aggregateNamed(r.name)) throw aggregateNotFunction(r.name);
-      throw engineError(
-        "undefined_function",
-        `could not find a function named ${JSON.stringify(r.name)}`,
-      );
+      throw engineError("undefined_function", `could not find a function named "${r.name}"`);
     }
     if (defs.length === 1) return defs[0]!;
     throw engineError(
       "ambiguous_function",
-      `function name ${JSON.stringify(r.name)} is not unique`,
+      `function name "${r.name}" is not unique`,
     ).hinted("Specify the argument list to select the function unambiguously.");
   }
 
@@ -16439,7 +16609,7 @@ export class Engine {
       if (sel === null) {
         throw engineError(
           "invalid_parameter_value",
-          `operator ${sym}: unknown selectivity class ${JSON.stringify(co.restrict)} (RESTRICT takes match, matching or opaque)`,
+          `operator ${sym}: unknown selectivity class "${co.restrict}" (RESTRICT takes match, matching or opaque)`,
         );
       }
       if (!boolean) {
@@ -17083,15 +17253,12 @@ export class Engine {
         if (reg!.functionAt(i).scalar()) ids.push(i);
       }
       if (ids.length === 0) {
-        throw engineError(
-          "undefined_function",
-          `could not find a function named ${JSON.stringify(cc.func)}`,
-        );
+        throw engineError("undefined_function", `could not find a function named "${cc.func}"`);
       }
       if (ids.length > 1) {
         throw engineError(
           "ambiguous_function",
-          `function name ${JSON.stringify(cc.func)} is not unique`,
+          `function name "${cc.func}" is not unique`,
         ).hinted("Specify the argument list to select the function unambiguously.");
       }
       fn = ids[0]!;
@@ -19362,7 +19529,16 @@ export class Engine {
     }
     const returning =
       ins.returning !== null
-        ? this.resolveReturning(table, ins.returning, false, ctx.bindings, ptypes, null, ins.alias)
+        ? this.resolveReturning(
+            table,
+            ins.returning,
+            false,
+            insertOldVersion(ins),
+            ctx.bindings,
+            ptypes,
+            null,
+            ins.alias,
+          )
         : null;
     // A part of a WITH with data-modifying parts leaves its binding to the statement (stmtParams).
     const partTypes = this.stmtParams !== null ? ptypes : null;
@@ -19682,12 +19858,14 @@ export class Engine {
       // A bare $N select item that PostgreSQL leaves unknown is typed by its target column, as a
       // VALUES slot is (api.md §5). Noted before planning, so a use elsewhere in the query unifies
       // with it.
+      const sized = this.insertSourceColumns(ins.source.query, arity, ctx.bindings);
       for (let i = 0; i < n; i++) {
         const p = provided[i]!;
-        const nn = p >= 0 ? outputColumnParam(ins.source.query, p) : undefined;
+        const nn = p >= 0 ? outputColumnParam(sized, p) : undefined;
         if (nn !== undefined) ptypes.noteCol(nn - 1, this.colTypeOf(table.columns[i]!.type));
       }
       const plan = this.planQuery(ins.source.query, null, ctx.bindings, ptypes);
+      const source = withOutputItems(ins.source.query, plan);
       // A bare string literal that adapts to its string-native target column converts when the
       // statement is analyzed, as PostgreSQL's does: a malformed one raises its input error at the
       // literal before the source runs, even over a zero-row source (grammar.md §24).
@@ -19700,17 +19878,17 @@ export class Engine {
           // column does (layout-classes.md §13.1).
           const e = col.type.entry;
           if (e === null || e.unavailable !== "" || !e.selectLiteralAdapts()) continue;
-          const lit = outputColumnStringLiteral(ins.source.query, p);
+          const lit = outputColumnStringLiteral(source, p);
           if (lit === undefined) continue;
           try {
             storeHost(textValue(lit), e, false, col.name, this.inputZone());
           } catch (err) {
-            throw positionedAt(err, outputColumnLocation(ins.source.query, p));
+            throw positionedAt(err, outputColumnLocation(source, p));
           }
           continue;
         }
         if (col.type.kind !== "scalar" || !stringLiteralAdaptsTo(col.type.scalar)) continue;
-        const lit = outputColumnStringLiteral(ins.source.query, p);
+        const lit = outputColumnStringLiteral(source, p);
         if (lit === undefined) continue;
         try {
           storeValue(
@@ -19724,12 +19902,21 @@ export class Engine {
             this.inputZone(),
           );
         } catch (err) {
-          throw positionedAt(err, outputColumnLocation(ins.source.query, p));
+          throw positionedAt(err, outputColumnLocation(source, p));
         }
       }
       const ret =
         ins.returning !== null
-          ? this.resolveReturning(table, ins.returning, false, ctx.bindings, ptypes, vw, ins.alias)
+          ? this.resolveReturning(
+              table,
+              ins.returning,
+              false,
+              insertOldVersion(ins),
+              ctx.bindings,
+              ptypes,
+              vw,
+              ins.alias,
+            )
           : null;
       const cplan =
         ins.onConflict !== null
@@ -19806,7 +19993,7 @@ export class Engine {
           }
           const literal =
             src.kind === "text" &&
-            outputColumnIsStringLiteral(ins.source.query, p) &&
+            outputColumnIsStringLiteral(source, p) &&
             (col.type.kind !== "host" ||
               col.type.entry === null ||
               col.type.entry.selectLiteralAdapts());
@@ -19823,10 +20010,7 @@ export class Engine {
             // A host column's mismatch is located at the source column, as a built-in column's
             // is (layout-classes.md §13.1).
             if (col.type.kind === "host") {
-              throw positionedAt(
-                err,
-                outputColumnLocation(ins.source.query, p),
-              );
+              throw positionedAt(err, outputColumnLocation(source, p));
             }
             throw err;
           }
@@ -19837,7 +20021,7 @@ export class Engine {
           if (src.kind === "composite" && src.name === null) {
             throw positionedAt(
               recordCastError(typeCanonicalName(col.type), ""),
-              outputColumnLocation(ins.source.query, p),
+              outputColumnLocation(source, p),
             );
           }
           const colRT = resolvedTypeOfCol(col.type, this);
@@ -19867,13 +20051,13 @@ export class Engine {
         const literalAdapts =
           q.columnTypes[p]!.kind === "text" &&
           stringLiteralAdaptsTo(col.type.scalar) &&
-          outputColumnIsStringLiteral(ins.source.query, p);
+          outputColumnIsStringLiteral(source, p);
         if (!assignableTo(q.columnTypes[p]!, col.type.scalar) && !literalAdapts) {
           throw positionedAt(
             assignmentError(
               `column ${col.name} is of type ${typeCanonicalName(col.type)} but expression is of type ${rtName(q.columnTypes[p]!)}`,
             ),
-            outputColumnLocation(ins.source.query, p),
+            outputColumnLocation(source, p),
           );
         }
       }
@@ -19957,7 +20141,16 @@ export class Engine {
     // before binding/execution — a 42703 here beats a would-be 23505 (grammar.md §32).
     const ret =
       ins.returning !== null
-        ? this.resolveReturning(table, ins.returning, false, ctx.bindings, ptypes, vw, ins.alias)
+        ? this.resolveReturning(
+            table,
+            ins.returning,
+            false,
+            insertOldVersion(ins),
+            ctx.bindings,
+            ptypes,
+            vw,
+            ins.alias,
+          )
         : null;
     const cplan =
       ins.onConflict !== null
@@ -21075,12 +21268,7 @@ export class Engine {
     const plans: AssignPlan[] = [];
     const generatedDefaults: number[] = [];
     for (const a of oc.assignments) {
-      const idx = columnIndex(table, a.column);
-      if (idx < 0) {
-        throw engineError("undefined_column", "column does not exist: " + a.column).withPosition(
-          a.loc,
-        );
-      }
+      const idx = assignedColumn(table, a);
       // A GENERATED ALWAYS identity column can only be set to DEFAULT (sequences.md §13.4): an
       // ordinary assignment is 428C9; the DEFAULT form advances the owned sequence through its
       // expression default.
@@ -22119,18 +22307,19 @@ export class Engine {
   // projection nodes, names, and the canonical type names (Outcome columnTypes — conformance.md §7).
   // The scope is the RETURNING scope (Scope.returning — the table at offset 0 plus the
   // old/new qualifier-only pseudo-relations over the [base | other] projection row, with
-  // baseIsOld true for DELETE). alias is an INSERT's AS alias (upsert.md §5), which replaces the
-  // target's label; undefined for UPDATE/DELETE.
+  // baseIsOld true for DELETE); other is whether the returned rows have that opposite version. alias is the target's alias (upsert.md §5, grammar.md §64), which
+  // replaces its label.
   private resolveReturning(
     table: Table,
     returning: ReturningClause,
     baseIsOld: boolean,
+    other: RowVersion,
     ctes: CteBinding[],
     ptypes: ParamTypes,
     vw: ViewWrite | null = null,
     alias?: string,
   ): { nodes: RExpr[]; names: string[]; types: string[] } {
-    const scope = Scope.returning(this, table, baseIsOld, returning, vw, alias);
+    const scope = Scope.returning(this, table, baseIsOld, other, returning, vw, alias);
     scope.ctes = ctes;
     const { nodes, names, types } = resolveProjections(
       scope,
@@ -22661,13 +22850,22 @@ export class Engine {
     // projection resolves after it (PostgreSQL's analysis order), against the same scope
     // (grammar.md §32). The statement's CTE bindings (writable-cte.md) are visible so a WHERE /
     // RETURNING sublink may reference an earlier CTE.
-    const scope = Scope.writeTarget(this, table, vw);
+    const scope = Scope.writeTarget(this, table, vw, del.alias);
     scope.ctes = ctx.bindings;
     const ptypes = new ParamTypes();
     let filter = this.resolveWriteFilter(scope, table, vw, del.filter, ptypes);
     const ret =
       del.returning !== null
-        ? this.resolveReturning(table, del.returning, true, ctx.bindings, ptypes, vw)
+        ? this.resolveReturning(
+            table,
+            del.returning,
+            true,
+            "never",
+            ctx.bindings,
+            ptypes,
+            vw,
+            del.alias,
+          )
         : null;
     const bound = this.bindPartParams(params, ptypes);
     if (planning.bind(bound))
@@ -22950,7 +23148,7 @@ export class Engine {
     // shared resolver serves it too (a qualified `WHERE t.a` against the sole table is fine).
     // The statement's CTE bindings (writable-cte.md) are visible so a SET / WHERE / RETURNING
     // sublink may reference an earlier CTE.
-    const scope = Scope.writeTarget(this, table, vw);
+    const scope = Scope.writeTarget(this, table, vw, upd.alias);
     scope.ctes = ctx.bindings;
     const ptypes = new ParamTypes();
 
@@ -22981,12 +23179,7 @@ export class Engine {
     for (const a of upd.assignments) {
       if (shouldCooperate()) yield COOPERATE;
 
-      const idx = columnIndex(table, a.column);
-      if (idx < 0) {
-        throw engineError("undefined_column", "column does not exist: " + a.column).withPosition(
-          a.loc,
-        );
-      }
+      const idx = assignedColumn(table, a);
       // A GENERATED ALWAYS identity column can only be set to DEFAULT (sequences.md §13.4).
       // An ordinary assignment is 428C9; DEFAULT is allowed and advances the owned sequence.
       if (table.columns[idx]!.identity === "always" && !a.isDefault) {
@@ -23101,7 +23294,16 @@ export class Engine {
     // one-relation scope; it evaluates each matched row's NEW values (grammar.md §32).
     const ret =
       upd.returning !== null
-        ? this.resolveReturning(table, upd.returning, false, ctx.bindings, ptypes, vw)
+        ? this.resolveReturning(
+            table,
+            upd.returning,
+            false,
+            "always",
+            ctx.bindings,
+            ptypes,
+            vw,
+            upd.alias,
+          )
         : null;
     // The CHECK constraints, resolved once per statement in evaluation (name) order;
     // phase 1 evaluates them on each post-assignment row (constraints.md §4.4).
@@ -23699,14 +23901,15 @@ export class Engine {
     return { m, mv };
   }
 
-  // mergeNode is the plan-node label of a MERGE (explain.md §5): `Merge <table>`, naming the base
+  // mergeNode is the plan-node label of a MERGE (explain.md §5): `Merge <table>` (`Update` / `Delete
+  // <table>` for a joined write), naming the base
   // table of a view target as EXPLAIN renders it (views.md §15.5). A target the rewrite refuses names
   // itself; its error surfaces when the MERGE runs.
   private mergeNode(m: Merge): string {
     try {
-      return "Merge " + this.rewriteMergeTarget(m).m.table;
+      return mergeRootLabel(m.origin) + this.rewriteMergeTarget(m).m.table;
     } catch {
-      return "Merge " + m.table;
+      return mergeRootLabel(m.origin) + m.table;
     }
   }
 
@@ -23809,8 +24012,18 @@ export class Engine {
         : cteSyntheticTable(label, source, null);
     const width = srcTable.columns.length;
     const targetLabel = m.alias ?? (vw !== null ? vw.view : table.name);
-    if (label !== "" && label === targetLabel) {
-      throw engineError("duplicate_alias", `name "${label}" specified more than once`);
+    // A joined write's from list shares the target's namespace, so every label it leaves visible
+    // differs from the target's (grammar.md §64). A MERGE checks only the source's own label.
+    if (
+      (label !== "" && label === targetLabel) ||
+      (m.origin !== "merge" && group?.subRels.some((sr) => sr.label === targetLabel))
+    ) {
+      throw engineError(
+        "duplicate_alias",
+        m.origin === "merge"
+          ? `name "${targetLabel}" specified more than once`
+          : `table name ${targetLabel} specified more than once`,
+      );
     }
     const both = new Scope(
       [mergeTargetRel(table, vw, m.alias, 0), mergeSourceRel(srcTable, label, n)],
@@ -23936,7 +24149,7 @@ export class Engine {
 
     let returning: MergeReturning | null = null;
     if (m.returning !== null) {
-      const scope = this.mergeReturningScope(table, vw, m.alias, srcTable, label, m.returning);
+      const scope = this.mergeReturningScope(m, table, vw, srcTable, label, m.returning);
       withSourceGroup(scope, group, 0);
       scope.ctes = bindings;
       returning = resolveProjections(scope, m.returning.items, forbidden(), ptypes);
@@ -23946,6 +24159,7 @@ export class Engine {
       for (let i = 0; i < nodes.length; i++) nodes[i] = foldConstants(nodes[i]!, foldEnv);
     }
     return {
+      origin: m.origin,
       source,
       width,
       on,
@@ -24033,12 +24247,7 @@ export class Engine {
     const plans: AssignPlan[] = [];
     const generatedDefaults: number[] = [];
     for (const a of assigns) {
-      const idx = columnIndex(table, a.column);
-      if (idx < 0) {
-        throw engineError("undefined_column", "column does not exist: " + a.column).withPosition(
-          a.loc,
-        );
-      }
+      const idx = assignedColumn(table, a);
       if (table.columns[idx]!.identity === "always" && !a.isDefault) {
         throw generatedAlwaysUpdate(a.column);
       }
@@ -24093,11 +24302,12 @@ export class Engine {
   // mergeReturningScope is the RETURNING scope (merge.md §7): the source at offset 0, the target at
   // width, and the old / new qualifier-only versions at width + n / width + 2n, over the row
   // [source | target | old | new | action]; merge_action() reads the last slot. Aliases follow
-  // grammar.md §32.
+  // grammar.md §32. A joined UPDATE / DELETE lists the target first, so `*` expands it first over the
+  // same row, and has no merge_action() (grammar.md §64).
   private mergeReturningScope(
+    m: Merge,
     table: Table,
     vw: ViewWrite | null,
-    alias: string | undefined,
     srcTable: Table,
     label: string,
     ret: ReturningClause,
@@ -24106,29 +24316,31 @@ export class Engine {
     const w = srcTable.columns.length;
     const rels: ScopeRel[] = [
       mergeSourceRel(srcTable, label, 0),
-      mergeTargetRel(table, vw, alias, w),
+      mergeTargetRel(table, vw, m.alias, w),
     ];
+    if (m.origin !== "merge") rels.reverse();
+    const versions = mergeVersions(m.clauses);
     for (const explicit of [
-      { alias: ret.oldAlias, offset: w + n },
-      { alias: ret.newAlias, offset: w + 2 * n },
+      { alias: ret.oldAlias, offset: w + n, version: versions.old },
+      { alias: ret.newAlias, offset: w + 2 * n, version: versions.new },
     ]) {
       if (explicit.alias === null) continue;
       const a = explicit.alias;
       if (rels.some((r) => r.label === a)) {
         throw engineError("duplicate_alias", `table name ${a} specified more than once`);
       }
-      rels.push(mergeVersionRel(table, vw, a, explicit.offset));
+      rels.push(rowVersionRel(table, vw, a, explicit.offset, explicit.version));
     }
     for (const pseudo of [
-      { label: "old", offset: w + n, aliased: ret.oldAlias !== null },
-      { label: "new", offset: w + 2 * n, aliased: ret.newAlias !== null },
+      { label: "old", offset: w + n, aliased: ret.oldAlias !== null, version: versions.old },
+      { label: "new", offset: w + 2 * n, aliased: ret.newAlias !== null, version: versions.new },
     ]) {
       if (!pseudo.aliased && !rels.some((r) => r.label === pseudo.label)) {
-        rels.push(mergeVersionRel(table, vw, pseudo.label, pseudo.offset));
+        rels.push(rowVersionRel(table, vw, pseudo.label, pseudo.offset, pseudo.version));
       }
     }
     const scope = new Scope(rels, this, null, true);
-    scope.mergeAction = w + 3 * n;
+    if (m.origin === "merge") scope.mergeAction = w + 3 * n;
     return scope;
   }
 
@@ -24455,6 +24667,8 @@ export class Engine {
           loopActual += meter.accrued - onBefore;
           if (!hit) continue;
           any = true;
+          // A joined write changes a target row once, by its first matched pair (grammar.md §64).
+          if (plan.origin !== "merge" && affected.has(e.key.join(","))) continue;
           if (hasBySource) matched.add(e.key.join(","));
           const ci = yield* choose("matched", combined);
           if (ci < 0) continue;
@@ -25213,8 +25427,9 @@ export class Engine {
       const table = cteSyntheticTableCols(lname, [], [], null, null, rename);
       return { table, dm: { stmt, noReturning: true } };
     }
-    const alias = body.kind === "insert" ? body.alias : undefined;
-    const scope = Scope.returning(this, tdef, baseIsOld, returning, vw, alias);
+    const other: RowVersion =
+      body.kind === "insert" ? insertOldVersion(body) : body.kind === "update" ? "always" : "never";
+    const scope = Scope.returning(this, tdef, baseIsOld, other, returning, vw, body.alias);
     scope.ctes = bindings;
     const { names, types, derivs, typmods } = resolveProjections(
       scope,
@@ -26063,8 +26278,8 @@ export class Engine {
   }
 
   // traceStar records a written star's expansion (views.md §5).
-  traceStar(pos: number, qualified: boolean, cols: [string | null, string][]): void {
-    this.viewTrace?.stars.set(pos, { qualified, cols });
+  traceStar(pos: number, form: StarForm, cols: [string | null, string][]): void {
+    this.viewTrace?.stars.set(pos, { form, cols });
   }
 
   // traceCatalogItem records a built-in catalog relation named by the body (views.md §9). The body
@@ -26381,17 +26596,63 @@ export class Engine {
     if (this.matview(tref.name) !== undefined) return null;
     if (checkCols) {
       const label = tref.alias ?? tref.name;
-      const plain =
-        sel.items.kind === "all" ||
-        items.some(
-          (it) =>
-            it.expr.kind === "column" ||
-            ((it.expr.kind === "qualifiedColumn" || it.expr.kind === "qualifiedStar") &&
-              it.expr.qualifier === label),
+      const below = this.fromItemColumns(tref);
+      const plain = ({ expr }: SelectItem): boolean => {
+        const e = wholeRowFieldRef(expr, below) ?? expr;
+        if (e.kind === "column") return true;
+        if (e.kind === "fieldStar") return wholeRowLabel(e.base, below) === label;
+        return (
+          (e.kind === "qualifiedColumn" || e.kind === "qualifiedStar") &&
+          (e.qualifier === label || e.qualifier === null)
         );
-      if (!plain) return null;
+      };
+      if (sel.items.kind !== "all" && !items.some(plain)) return null;
     }
     return { sel, tref };
+  }
+
+  // fromItemColumns is the column names an updatable body's FROM item exposes, its column alias list
+  // applied.
+  private fromItemColumns(tref: TableRef): string[] {
+    const base = this.lkpTable(tref.name);
+    return renamedNames(
+      base !== undefined ? base.columns.map((c) => c.name) : this.visibleView(tref.name)!.columns,
+      tref.columnAliases,
+    );
+  }
+
+  // viewLayerCols is what each output column of an updatable body is over its FROM item (views.md
+  // §15.2): one per select item, and one per column a `(rel).*` or composite `(c).*` expands to.
+  // metas holds the planned outputs of the views below.
+  private viewLayerCols(sel: Select, tref: TableRef, metas: Map<string, ValuesPlan>): LayerCol[] {
+    const label = tref.alias ?? tref.name;
+    const below = this.fromItemColumns(tref);
+    const layerCol = (expr: Expr): LayerCol => {
+      const j = columnRefPosition(expr, label, below);
+      return j >= 0 ? { kind: "ref", ref: j } : { kind: "expr", expr };
+    };
+    const items = sel.items.kind === "list" ? sel.items.items : [];
+    if (!items.some((it) => it.expr.kind === "fieldStar")) {
+      return items.map((it) => layerCol(it.expr));
+    }
+    let table = this.lkpTable(tref.name);
+    if (table !== undefined) {
+      table = { ...table, columns: table.columns.map((c, i) => ({ ...c, name: below[i]! })) };
+    } else {
+      const meta = metas.get(tref.name)!;
+      table = cteSyntheticTableCols(
+        tref.name,
+        below,
+        meta.columnTypes,
+        meta.columnDerivs,
+        null,
+        null,
+      );
+    }
+    const scope = new Scope([{ label, table, offset: 0 }], this, null, true);
+    return outputItems(scope, sel.items, new ParamTypes()).map((it) =>
+      it.kind === "slot" ? { kind: "ref", ref: it.r.index } : layerCol(it.expr),
+    );
   }
 
   // prepareViewWrite validates a write through name and builds its layer chain (views.md §15.3 steps
@@ -26484,15 +26745,7 @@ export class Engine {
       const { sel, tref } = shape;
       const label = tref.alias ?? tref.name;
       const base = this.lkpTable(tref.name);
-      const belowNames = renamedNames(
-        base !== undefined ? base.columns.map((c) => c.name) : this.visibleView(tref.name)!.columns,
-        tref.columnAliases,
-      );
-      const items = sel.items.kind === "list" ? sel.items.items : [];
-      const cols: LayerCol[] = items.map((it) => {
-        const j = columnRefPosition(it.expr, label, belowNames);
-        return j >= 0 ? { kind: "ref", ref: j } : { kind: "expr", expr: it.expr };
-      });
+      const cols = this.viewLayerCols(sel, tref, metas);
       if (checkCols) {
         const ordered = cur.concat(setCur);
         // An INSERT also targets every column of this view that has a default, which it fills when
@@ -28341,6 +28594,21 @@ export class Engine {
     return r;
   }
 
+  // insertSourceColumns is an INSERT's source query, not yet planned, with one select item per output
+  // column as far as they are known: arity places the items before the first star and after the last
+  // (withOutputWidth). A parameter between two stars needs their widths, read off a plan made for that
+  // alone; the plan that runs reports any error this one meets.
+  private insertSourceColumns(q: QueryExpr, arity: number, ctes: CteBinding[]): QueryExpr {
+    if (hasParamBetweenStars(q)) {
+      try {
+        return withOutputItems(q, this.planQuery(q, null, ctes, new ParamTypes()));
+      } catch (err) {
+        if (!(err instanceof EngineError)) throw err;
+      }
+    }
+    return withOutputWidth(q, arity);
+  }
+
   // planSetOp plans a set operation (spec/design/grammar.md §25): plan both operands with the same
   // parent scope, check arity + unify column types up front (so the 42601/42804 fire even over
   // empty operands), and resolve the trailing ORDER BY by output column name.
@@ -28390,12 +28658,14 @@ export class Engine {
     let lhsConvert: (SetopConvert | null)[] | null = null;
     let rhsConvert: (SetopConvert | null)[] | null = null;
     const hostReg = this.hostRegistry();
+    const lhsItems = withOutputItems(so.lhs, lhs);
+    const rhsItems = withOutputItems(so.rhs, rhs);
     const columnTypes = lhs.columnTypes.map((l, i) => {
       const col = unifySetopArms(
         hostReg,
         so.op,
-        so.lhs,
-        so.rhs,
+        lhsItems,
+        rhsItems,
         i,
         l,
         rhs.columnTypes[i]!,
@@ -28417,7 +28687,7 @@ export class Engine {
     if (so.op !== "union" || !so.all) {
       // PostgreSQL reports a missing equality operator at the left operand's column.
       columnTypes.forEach((t, i) =>
-        atPosition(outputColumnLocation(so.lhs, i), () => requireSetopEquality(t)),
+        atPosition(outputColumnLocation(lhsItems, i), () => requireSetopEquality(t)),
       );
     }
     const columnNames = lhs.columnNames;
@@ -29389,6 +29659,7 @@ export class Engine {
       types: columnTypes,
       derivs: columnDerivs,
       typmods: columnDecls,
+      itemStarts,
     } = resolveProjections(scope, itemsRef, projAgg, ptypes);
     // A SEARCH / CYCLE recursive term's hidden trailing outputs (recursive-cte.md §9).
     for (const e of sel.tail ?? []) {
@@ -29518,18 +29789,22 @@ export class Engine {
     // expression is resolved here (introducing a new aggregate in a grouped query if it names one),
     // collected into orderExprs, and given a placeholder sort slot ORDER_EXPR_BASE+k rebased to
     // finalWidth+k below — the window-key precedent (window.md §5.1).
-    const items = sel.items;
+    // The output columns those keys count and match, stars expanded (grammar.md §8).
+    const outputs =
+      sel.orderBy.length > 0 || sel.distinctOn.length > 0
+        ? outputItems(scope, sel.items, ptypes)
+        : [];
     // DISTINCT ON (grammar.md §11.1): match its keys against the ORDER BY, giving the effective sort
     // (the ORDER BY plus any appended ON keys) and the dedup-key count. The appended keys resolve in
     // planSelectOrder like any other key.
     let distinctOn = 0;
     let orderSel = sel;
     if (sel.distinctOn.length > 0) {
-      const effective = distinctOnOrder(sel.orderBy, sel.distinctOn, items, scope);
+      const effective = distinctOnOrder(sel.orderBy, sel.distinctOn, outputs, scope);
       distinctOn = effective.prefix;
       orderSel = { ...sel, orderBy: effective.order };
     }
-    const ordered = this.planSelectOrder(orderSel, scope, ptypes, {
+    const ordered = this.planSelectOrder(orderSel, scope, ptypes, outputs, {
       writtenOrderLen: sel.orderBy.length,
       isAgg,
       hasWindowSyntax,
@@ -29613,6 +29888,7 @@ export class Engine {
       columnTypes,
       columnDerivs,
       columnDecls,
+      itemStarts,
       distinct: sel.distinct && distinctOn === 0,
       distinctOn,
       limit: this.resolveRowCount(sel.limit, true, ptypes),
@@ -29637,7 +29913,7 @@ export class Engine {
         relINLBounds: [],
       },
     };
-    finishSelectSlots(plan, sel, scope);
+    finishSelectSlots(plan, sel, scope, outputs);
     pruneDependentGroupKeys(plan, explicitKeys);
     plan.relMasks = computeRelMasks(plan);
     // ——— Stage 2: logical rewrite rules (spec/design/planner.md §3) ———
@@ -29699,6 +29975,7 @@ export class Engine {
     sel: Select,
     scope: Scope,
     ptypes: ParamTypes,
+    outputs: OutputItem[],
     ctx: {
       writtenOrderLen: number;
       isAgg: boolean;
@@ -29715,9 +29992,14 @@ export class Engine {
     let { aggSpecs, groupingSpecs } = ctx;
     const order: OrderSlot[] = [];
     const orderExprs: RExpr[] = [];
-    const items = sel.items;
     // A key naming a whole-row reference sorts by that record's value (grammar.md §15).
-    const orderBy = wholeRowOrderKeys(sel.orderBy, items, scope) ?? sel.orderBy;
+    const orderBy = wholeRowOrderKeys(sel.orderBy, outputs, scope) ?? sel.orderBy;
+    // An output column a key names is a row slot, or the expression that computes it.
+    const itemTarget = (it: OutputItem): [Resolved | null, Expr | null] => {
+      if (it.kind === "slot") return [it.r, null];
+      const r = scope.columnRef(it.expr);
+      return r !== null ? [r, null] : [null, it.expr];
+    };
     for (const [keyIndex, key] of orderBy.entries()) {
       // A key with no ordering operator is reported where it was written (error-fields.md §10.2).
       try {
@@ -29727,25 +30009,16 @@ export class Engine {
         let orderExpr: Expr | null = null;
         if (key.ordinal !== null) {
           const ord = key.ordinal;
-          const ncols = items.kind === "all" ? scope.width() : items.items.length;
-          if (ord < 1 || ord > ncols) {
+          if (ord < 1 || ord > outputs.length) {
             throw engineError(
               "invalid_column_reference",
               `ORDER BY position ${ord} is not in select list`,
             );
           }
-          const pos = ord - 1;
-          if (items.kind === "all") {
-            slotRes = { level: 0, index: pos };
-          } else {
-            const e = items.items[pos]!.expr;
-            if (e.kind === "column") slotRes = scope.resolveBare(e.name);
-            else if (e.kind === "qualifiedColumn")
-              slotRes = scope.resolveQualified(e.qualifier, e.name);
-            else orderExpr = e;
-          }
+          [slotRes, orderExpr] = itemTarget(outputs[ord - 1]!);
         } else if (key.expr !== null) {
-          orderExpr = key.expr;
+          slotRes = scope.wholeRowField(key.expr);
+          if (slotRes === null) orderExpr = key.expr;
         } else if (key.qualifier !== null) {
           // A qualified key (`t.a`) is always an input column — never an output alias (PG; §10).
           slotRes = scope.resolveQualifiedAt(key.qualifier, key.column, key.loc);
@@ -29753,12 +30026,9 @@ export class Engine {
           // A bare name resolves an OUTPUT column (an AS alias or item's derived name) BEFORE an input
           // column — PostgreSQL's SQL92 rule (grammar.md §10). A match routes the item EXACTLY like the
           // same ORDER BY ordinal; no match falls through to the FROM scope (the prior behavior).
-          const matched = orderAliasMatch(items, key.column, scope);
+          const matched = orderAliasMatch(outputs, key.column, scope);
           if (matched === null) slotRes = scope.resolveBareAt(key.column, key.loc);
-          else if (matched.kind === "column") slotRes = scope.resolveBare(matched.name);
-          else if (matched.kind === "qualifiedColumn")
-            slotRes = scope.resolveQualified(matched.qualifier, matched.name);
-          else orderExpr = matched;
+          else [slotRes, orderExpr] = itemTarget(matched);
         }
 
         if (orderExpr === null) {
@@ -29788,17 +30058,22 @@ export class Engine {
               oCollation = columnCollation(scope, r);
             }
             const k = orderExprs.length;
-            // A column of a view being written through is its column or select item (views.md §15.2).
-            orderExprs.push(
-              r.layer === undefined
-                ? { kind: "outerColumn", level: r.level, index: r.index }
-                : resolveColumnRef(
-                    scope,
-                    { collecting: false, groupKeys: [], specs: [] },
-                    r,
-                    key.column,
-                  ).node,
-            );
+            // A GROUP BY key reads its group slot; a virtual generated column is its expansion
+            // (generated-columns.md §5.1).
+            const octx: AggCtx = { collecting: isAgg, groupKeys, groupKeyExprs, specs: [] };
+            let node = resolveColumnRef(scope, octx, r, col.name).node;
+            // The expansion of a virtual column the select list also reads is one value for the whole
+            // evaluation, which the item already charges for: the key orders nothing, so it is a
+            // constant.
+            if (
+              r.layer === undefined &&
+              node.kind !== "column" &&
+              node.kind !== "outerColumn" &&
+              outputsHaveColumn(outputs, scope, r, key.collation)
+            ) {
+              node = { kind: "constNull" };
+            }
+            orderExprs.push(node);
             order.push({
               idx: ORDER_EXPR_BASE + k,
               descending: key.descending,
@@ -29857,7 +30132,9 @@ export class Engine {
           let slot = idx;
           if (isAgg) {
             slot = groupKeys.indexOf(idx);
-            if (slot < 0) throw groupingErrorColumn(key.column);
+            if (slot < 0) {
+              throw groupingErrorColumn(key.expr === null ? key.column : scope.columnAt(idx).name);
+            }
           }
           order.push({
             idx: slot,
@@ -29969,18 +30246,35 @@ export class Engine {
     // column — PG's input-column-first rule); or a general EXPRESSION (`GROUP BY a+b`). A column key
     // keeps its real row slot (groupKeys holds its flat index); an expression key is MATERIALIZED —
     // its node collected into groupExprs and evaluated per row into a synthetic column inputWidth+k
-    // whose index is the master key. groupKeyExprs records each master key's canonical AST (non-null
+    // whose index is the master key. groupKeyExprs records each master key's identity (non-null
     // for expression keys) so a matching projection / HAVING / ORDER BY expression resolves to its
     // synthetic slot. The whole-row equality bucket machinery (resolvedSets, GROUPING SETS) is
     // unchanged — it works on master key indices.
     const expanded = expandGroupBy(sel.groupBy);
+    // The output columns a position counts and an alias matches, stars expanded (grammar.md §8);
+    // only a key that may be either needs them.
+    let expandedItems: OutputItem[] | null = null;
+    const outputs = (): OutputItem[] => (expandedItems ??= outputItems(scope, sel.items, ptypes));
+    // The select list's `*` and `t.*` before any `(c).*` are expanded before any key: one with nothing
+    // to expand is its own error, whatever the keys are.
+    if (expanded.some((set) => set.length > 0)) {
+      if (sel.items.kind === "all") requireStarTables(scope);
+      else {
+        for (const { expr } of sel.items.items) {
+          if (expr.kind === "fieldStar") break;
+          if (expr.kind !== "qualifiedStar") continue;
+          if (expr.qualifier === null) requireStarTables(scope);
+          else scope.qualifiedStar(expr.qualifier);
+        }
+      }
+    }
     const inputWidth = scope.width();
     const groupKeys: number[] = [];
     const groupKeyExprs: (GroupKeyExpr | null)[] = [];
     const groupExprs: RExpr[] = [];
     const resolvedSets: number[][] = expanded.map((set) =>
       set.map((key) => {
-        const gr = resolveGroupTerm(scope, key, sel.items, ptypes);
+        const gr = resolveGroupTerm(scope, key, outputs, ptypes);
         if (gr.kind === "column") {
           // `json` has no equality operator (PG ships no hash/btree opclass — spec/design/json.md §5),
           // so GROUP BY a json column is 42883. jsonb IS groupable.
@@ -30002,7 +30296,7 @@ export class Engine {
         }
         // A general EXPRESSION key. Grouping is byte equality, but an indeterminate key is still
         // 42P21 (spec/design/collation.md §1 "A sort or grouping target").
-        if (rtCollatable(gr.ty)) rejectIndeterminateTarget(deriveCollation(scope, gr.canon));
+        if (rtCollatable(gr.ty)) rejectIndeterminateTarget(gr.deriv);
         if (!rtEquatable(gr.ty)) {
           throw engineError(
             "undefined_function",
@@ -30011,26 +30305,13 @@ export class Engine {
             .noHint()
             .withPosition(exprLocation(key));
         }
-        // Reuse an identical expression key already registered (`GROUP BY a+b, a+b`); a bare
-        // enclosing-query column key is matched by the column it names, whatever its spelling
-        // (query.group_by_correlated).
-        const node = gr.node;
-        const outer =
-          node.kind === "outerColumn" ? { level: node.level, index: node.index } : undefined;
-        const pos = groupKeyExprs.findIndex(
-          (gk) =>
-            gk !== null &&
-            (exprEqual(gk.canon, gr.canon) ||
-              (outer !== undefined &&
-                gk.outer !== undefined &&
-                gk.outer.level === outer.level &&
-                gk.outer.index === outer.index)),
-        );
+        // Reuse an identical expression key already registered (`GROUP BY a+b, a+b`).
+        const pos = groupKeyExprs.findIndex((gk) => gk !== null && sameGroupKey(gk.key, gr.key));
         if (pos >= 0) return groupKeys[pos]!;
         const synth = inputWidth + groupExprs.length;
         groupExprs.push(gr.node);
         groupKeys.push(synth);
-        groupKeyExprs.push({ canon: gr.canon, ty: gr.ty, outer });
+        groupKeyExprs.push({ key: gr.key, ty: gr.ty });
         return synth;
       }),
     );
@@ -31232,25 +31513,38 @@ export class Engine {
   }
 
   // resolveGenerateSeries resolves generate_series(start, stop[, step]) (spec/design/functions.md
-  // §10): 2 or 3 integer or decimal args (a wrong arity/type → 42883). The produced column is typed
-  // at the PROMOTED integer type of the args (PG), or decimal when any arg is a decimal (the numeric
-  // overload); a NULL-typed arg contributes no width. All-NULL defaults i64.
+  // §10): 2 or 3 integer or decimal args, or timestamps (resolveInstantSeries); a wrong arity/type →
+  // 42883. The produced column is typed at the PROMOTED integer type of the args (PG), or decimal
+  // when any arg is a decimal (the numeric overload); a NULL-typed arg contributes no width. All-NULL
+  // defaults i64.
   private resolveGenerateSeries(
     args: Expr[],
     alias: string | null,
     argScope: Scope,
     ptypes: ParamTypes,
   ): { table: Table; srf: SrfPlan } {
-    if (args.length !== 2 && args.length !== 3) throw noFuncOverload("generate_series");
+    if (args.length < 2 || args.length > 4) throw noFuncOverload("generate_series");
     const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+    // The typed arguments resolve first: they choose between the numeric and the timestamp forms,
+    // which type a bare string literal or parameter differently.
+    const typed = args.map((a) => {
+      if (a.kind === "literal" && a.literal.kind === "text") return null;
+      // A parameter an earlier occurrence typed has that type.
+      if (a.kind === "param" && (ptypes.types[a.index - 1] ?? null) === null) return null;
+      return resolve(argScope, a, null, forbidden, ptypes);
+    });
+    const instant = seriesInstantType(typed.map((t) => (t === null ? null : t.type)));
+    if (instant !== null) {
+      return this.resolveInstantSeries(args, typed, instant, alias, argScope, ptypes);
+    }
     const rargs: RExpr[] = [];
     let result: ScalarType | null = null;
     let numeric = false;
-    for (const a of args) {
+    for (let i = 0; i < args.length; i++) {
       // An integer literal keeps its own type (types.md §6: generate_series(1, 3) is i32, as in
       // PostgreSQL); a parameter takes i64.
-      const ctx: ScalarType | null = a.kind === "param" ? "i64" : null;
-      const { node, type } = resolve(argScope, a, ctx, forbidden, ptypes);
+      const ctx: ScalarType | null = args[i]!.kind === "param" ? "i64" : null;
+      const { node, type } = typed[i] ?? resolve(argScope, args[i]!, ctx, forbidden, ptypes);
       if (type.kind === "int") {
         if (result === null || rank(type.ty) > rank(result)) result = type.ty;
       } else if (type.kind === "decimal") {
@@ -31269,6 +31563,44 @@ export class Engine {
       "generate_series",
       alias,
       scalarT(colTy),
+    );
+    return { table, srf: { kind: "generate_series", args: rargs } };
+  }
+
+  // resolveInstantSeries resolves generate_series over timestamps (functions.md §10): start and stop
+  // of the one type instant, an interval step, and the timestamptz form's optional zone name. A bare
+  // string literal or parameter takes its slot's type; any other type is 42883.
+  private resolveInstantSeries(
+    args: Expr[],
+    typed: ({ node: RExpr; type: ResolvedType } | null)[],
+    instant: ResolvedType,
+    alias: string | null,
+    argScope: Scope,
+    ptypes: ParamTypes,
+  ): { table: Table; srf: SrfPlan } {
+    const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+    if (args.length < 3) throw noFuncOverload("generate_series");
+    const slots: ResolvedType[] = [instant, instant, INTERVAL_RT, { kind: "text" }];
+    const rargs: RExpr[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const slot = slots[i]!;
+      let r = typed[i] ?? resolveArgAdopting(argScope, args[i]!, slot, forbidden, ptypes);
+      if (slot.kind === "text") r = textOperand(r);
+      if (r.type.kind !== "null" && !resolvedTypeEqual(r.type, slot)) {
+        throw noFuncOverload("generate_series");
+      }
+      rargs.push(r.node);
+    }
+    if (args.length === 4) {
+      ptypes.noteIndexZone(rargs[3]!, argScope.catalog.environment);
+    } else {
+      ptypes.nonimmutable ||= rtIsTimestamptz(instant);
+    }
+    const table = srfTable(
+      reservedTierOf(this.hostRegistry()),
+      "generate_series",
+      alias,
+      typeFromResolved(instant),
     );
     return { table, srf: { kind: "generate_series", args: rargs } };
   }
@@ -31844,6 +32176,9 @@ export class Engine {
     if (vals.some((v) => v.kind === "decimal")) {
       return yield* this.generateNumericSeriesSteps(vals, meter, mask);
     }
+    if (vals[0]!.kind === "timestamp" || vals[0]!.kind === "timestamptz") {
+      return yield* this.generateInstantSeriesSteps(vals, env, meter, mask);
+    }
     const int = (v: Value): bigint => {
       if (v.kind === "int") return v.int;
       throw new Error("the resolver restricts generate_series args to integers/decimals");
@@ -31910,6 +32245,58 @@ export class Engine {
         break;
       }
       cur = next;
+    }
+    return out;
+  }
+
+  // generateInstantSeriesSteps is generate_series over timestamp or timestamptz values
+  // (spec/design/functions.md §10; the values are non-NULL): each element is the previous one plus
+  // the interval step by the timestamp[tz] + interval operator, a timestamptz on the calendar of the
+  // session zone or of the zone argument. The step's sign by interval comparison is the direction; a
+  // zero step or an unknown zone is 22023, a step past the type's range 22008. Each element charges
+  // one generatedRow, guarded, so a series that never passes stop (an infinite start, a step of no
+  // effect) ends at the cost ceiling; a timestamptz step charges one timezone unit per calendar
+  // field, as the operator does (timezones.md §10).
+  private *generateInstantSeriesSteps(
+    vals: Value[],
+    env: EvalEnv,
+    meter: Meter,
+    mask: boolean[],
+  ): Steps<Row[]> {
+    const zoned = vals[0]!.kind === "timestamptz";
+    const stop = (vals[1] as { micros: bigint }).micros;
+    const step = (vals[2] as { iv: Interval }).iv;
+    let zone = env.exec.session.timeZone;
+    if (vals.length === 4) {
+      const name = (vals[3] as { text: string }).text;
+      const z = resolveZone(name, env.environment);
+      if (z === undefined) {
+        throw engineError("invalid_parameter_value", `time zone "${name}" not recognized`);
+      }
+      zone = z;
+    }
+    const span = intervalSpan(step);
+    if (span === 0n) throw engineError("invalid_parameter_value", "step size cannot equal zero");
+    const out: Row[] = [];
+    let cur = (vals[0] as { micros: bigint }).micros;
+    for (;;) {
+      if (shouldCooperate()) yield COOPERATE;
+      if (span > 0n ? cur > stop : cur < stop) break;
+      meter.guard();
+      meter.charge(COSTS.generatedRow);
+      const row = [zoned ? timestamptzValue(cur) : timestampValue(cur)];
+      meter.admitRowMasked(row, mask); // a materialized relation row (memory.md §5.1)
+      out.push(row);
+      if (zoned) {
+        const consults = tsShiftZoneConsults(cur, step);
+        if (consults !== 0n) {
+          meter.charge(COSTS.timezone * consults);
+          meter.guard();
+        }
+        cur = tsShiftZoned(cur, step, false, zone);
+      } else {
+        cur = tsShift(cur, step, false);
+      }
     }
     return out;
   }
@@ -33615,8 +34002,10 @@ export class Engine {
   // order = partition order); a window ORDER BY the PRIMARY KEY satisfies in the SAME direction as the
   // outer pkOrdered scan (so the window's "preceding" is the scan's preceding — the sort is a no-op);
   // and a backward plan/frame:
-  //   - rowNumber / rank / denseRank / lag → backward (position, earlier-peer count, or a look-BACK
-  //     offset); never depend on later rows or the total partition size.
+  //   - rowNumber / rank / denseRank → backward (position or earlier-peer count); never depend on
+  //     later rows or the total partition size.
+  //   - lag → backward when its offset is absent or a non-negative (or NULL) constant; an offset read
+  //     from the row, or a negative one, may look forward.
   //   - an aggregate / firstValue / lastValue / nthValue window → backward iff its FRAME does not look
   //     forward (frameBackwardSafe).
   //   - percentRank / cumeDist / ntile depend on the total partition size N; lead looks FORWARD — all
@@ -33637,8 +34026,12 @@ export class Engine {
       case "rowNumber":
       case "rank":
       case "denseRank":
-      case "lag":
         return true;
+      case "lag": {
+        const offsetArg = spec.args[1];
+        if (offsetArg === undefined || offsetArg.kind === "constNull") return true;
+        return offsetArg.kind === "constInt" && offsetArg.value >= 0n;
+      }
       case "agg":
       case "firstValue":
       case "lastValue":
@@ -40062,6 +40455,7 @@ export class Engine {
       case "not":
       case "isNull":
       case "isJson":
+      case "isBool":
       case "jsonCtor":
         e.operand = yield* this.foldUncorrelatedInRExprSteps(e.operand, bound, ctes, cost);
         return e;
@@ -43190,11 +43584,11 @@ export function estimatorFlattenBoolean(expr: RExpr, kind: "and" | "or", out: RE
 // equality: both `operand = literal` (estimatorEqualityParts) with structurally equal operands and
 // literals (rexprEqShifted). Only an integer, boolean, text or NULL literal is ever structurally
 // equal to another, so the earlier equalities are bucketed by that literal (one map per literal
-// family, keyed by its value; a map is only ever probed, never iterated) and a disjunct is compared
+// family — per type for integers, whose 1 and 1::i64 differ — keyed by its value; a map is only ever probed, never iterated) and a disjunct is compared
 // only with its bucket — the same answer as comparing it with every earlier disjunct, without the
 // quadratic walk over a long `IN` list (cost.md §7f).
 function estimatorDuplicateEqualities(disjuncts: RExpr[]): boolean[] {
-  const ints = new Map<bigint, EqualityBucket>();
+  const ints = new Map<ScalarType | undefined, Map<bigint, EqualityBucket>>();
   const texts = new Map<string, EqualityBucket>();
   const others = new Map<string, EqualityBucket>(); // booleans and NULL
   const out: boolean[] = [];
@@ -43204,7 +43598,9 @@ function estimatorDuplicateEqualities(disjuncts: RExpr[]): boolean[] {
     if (equality !== null) {
       const literal = equality.literal;
       if (literal.kind === "constInt") {
-        duplicate = equalityBucketSeen(ints, literal.value, equality.operand);
+        let ofType = ints.get(literal.ty);
+        if (ofType === undefined) ints.set(literal.ty, (ofType = new Map()));
+        duplicate = equalityBucketSeen(ofType, literal.value, equality.operand);
       } else if (literal.kind === "constText") {
         duplicate = equalityBucketSeen(texts, literal.value, equality.operand);
       } else if (literal.kind === "constBool") {
@@ -44244,6 +44640,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "not":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       children = sum(expr.operand);
       break;
@@ -44380,6 +44777,7 @@ export function estimatorExpressionChildren(expr: RExpr): RExpr[] {
     case "not":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return [expr.operand];
     case "arith":
@@ -46603,6 +47001,7 @@ export function rexprAvailable(
     case "not":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return av(e.operand);
     case "arith":
@@ -46972,7 +47371,7 @@ function requireGistClasses(table: Table, def: IndexDef): void {
     if (!gistClassKnown(ty, key.gistName)) {
       throw engineError(
         "undefined_object",
-        `operator class ${JSON.stringify(key.gistName)} for type ${typeCanonicalName(ty)} does not exist for access method gist`,
+        `operator class "${key.gistName}" for type ${typeCanonicalName(ty)} does not exist for access method gist`,
       );
     }
   }
@@ -49633,7 +50032,7 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number, indexKey = fa
     case "column":
       return b.kind === "column" && a.index === b.index + offset;
     case "constInt":
-      return b.kind === "constInt" && a.value === b.value;
+      return b.kind === "constInt" && a.value === b.value && a.ty === b.ty;
     case "constBool":
       return b.kind === "constBool" && a.value === b.value;
     case "constText":
@@ -49644,7 +50043,7 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number, indexKey = fa
       return (
         b.kind === "scalarFunc" &&
         a.func === b.func &&
-        (!indexKey || a.result === b.result) &&
+        a.result === b.result &&
         rexprArgsEqShifted(a.args, b.args, offset, indexKey)
       );
     case "hostFunc":
@@ -49706,6 +50105,7 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number, indexKey = fa
       return (
         b.kind === "arith" &&
         a.op === b.op &&
+        a.result === b.result &&
         rexprEqShifted(a.lhs, b.lhs, offset, indexKey) &&
         rexprEqShifted(a.rhs, b.rhs, offset, indexKey)
       );
@@ -49767,6 +50167,14 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number, indexKey = fa
     case "isNull":
       return (
         b.kind === "isNull" &&
+        a.negated === b.negated &&
+        rexprEqShifted(a.operand, b.operand, offset, indexKey)
+      );
+    // A boolean test (active IS TRUE) matches the same test only (grammar.md §66).
+    case "isBool":
+      return (
+        b.kind === "isBool" &&
+        a.test === b.test &&
         a.negated === b.negated &&
         rexprEqShifted(a.operand, b.operand, offset, indexKey)
       );
@@ -50845,6 +51253,7 @@ export function rexprReferencesOuter(e: RExpr, depth: number): boolean {
     case "not":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return rexprReferencesOuter(e.operand, depth);
     case "arith":
@@ -51412,6 +51821,34 @@ function withSourceGroup(scope: Scope, group: JoinGroupLayout | null, offset: nu
   scope.hidden = group.hidden.map((h) => offset + h);
 }
 
+// assignedColumn is the ordinal of a SET target's column: an unknown one is 42703. A field of a column
+// (`SET c.f = …`) is 42804 when the column's type has none, else 0A000 (grammar.md §64).
+function assignedColumn(table: Table, a: Assignment): number {
+  const idx = columnIndex(table, a.column);
+  if (idx < 0) {
+    throw engineError("undefined_column", "column does not exist: " + a.column).withPosition(a.loc);
+  }
+  if (a.field !== undefined) {
+    const type = table.columns[idx]!.type;
+    if (type.kind !== "composite") {
+      throw engineError(
+        "datatype_mismatch",
+        `cannot assign to field "${a.field}" of column "${a.column}" because its type ${typeCanonicalName(type)} is not a composite type`,
+      ).withPosition(a.loc);
+    }
+    throw engineError(
+      "feature_not_supported",
+      `assigning to a field of column ${a.column} is not supported`,
+    ).withPosition(a.loc);
+  }
+  return idx;
+}
+
+// mergeRootLabel is the plan-node verb of a MERGE or a joined write (explain.md §5).
+function mergeRootLabel(origin: MergeOrigin): string {
+  return origin === "merge" ? "Merge " : origin === "update" ? "Update " : "Delete ";
+}
+
 // mergeTouched is the touched set of a target row (merge.md §9): every target column the join
 // condition, a MATCHED or NOT MATCHED BY SOURCE condition or SET right-hand side, or RETURNING
 // (target, old., or new.) reads.
@@ -51752,6 +52189,7 @@ export function collectTouched(e: RExpr, depth: number, touched: boolean[]): voi
     case "not":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       collectTouched(e.operand, depth, touched);
       return;
@@ -52026,11 +52464,11 @@ export function expandGroupBy(items: GroupItem[]): Expr[][] {
 }
 
 // GroupKeyResolved is the resolution of one GROUP BY grouping term (aggregates.md §15): either an
-// input COLUMN at a flat row index, or a general EXPRESSION to materialize (its resolved node + type
-// + canonical AST). Mirrors Rust's GroupKeyResolved enum.
+// input COLUMN at a flat row index, or a general EXPRESSION to materialize (its resolved node, type
+// and collation derivation, and what a reference to it matches). Mirrors Rust's GroupKeyResolved enum.
 export type GroupKeyResolved =
   | { kind: "column"; index: number }
-  | { kind: "expr"; node: RExpr; ty: ResolvedType; canon: Expr };
+  | { kind: "expr"; node: RExpr; ty: ResolvedType; deriv: Deriv; key: GroupKeyIdentity };
 
 // resolveGroupTerm resolves one GROUP BY grouping term to a column or a materialized expression
 // (aggregates.md §15). Classifies the term: a bare integer literal is a select-list ORDINAL (1-based;
@@ -52039,30 +52477,38 @@ export type GroupKeyResolved =
 export function resolveGroupTerm(
   scope: Scope,
   term: Expr,
-  items: SelectItems,
+  outputs: () => OutputItem[],
   params: ParamTypes,
 ): GroupKeyResolved {
   // Only a *bare* integer literal is an ordinal — `GROUP BY 1`; `GROUP BY 1 + 1` is a constant
   // expression (PG). The parser folds a unary minus into the value, so a negative is just out of
-  // range. The select list fixes the position count: `*` expands to the scope width.
+  // range. The output columns, stars expanded, fix the position count.
   if (term.kind === "literal" && term.literal.kind === "int") {
     const n = term.literal.int;
-    const ncols = items.kind === "all" ? BigInt(scope.width()) : BigInt(items.items.length);
-    if (n < 1n || n > ncols) {
+    const items = outputs();
+    if (n < 1n || n > BigInt(items.length)) {
       throw engineError("invalid_column_reference", `GROUP BY position ${n} is not in select list`);
     }
-    const pos = Number(n - 1n);
-    if (items.kind === "all") {
-      // A virtual generated column groups by its expansion (generated-columns.md §5.4).
-      if (isVirtualAt(scope, pos)) {
-        return resolveGroupExpr(scope, virtualColumnAst(scope, pos), params);
-      }
-      // `SELECT *` — the ordinal names the column at that scope position directly.
-      return { kind: "column", index: pos };
-    }
-    return resolveGroupExpr(scope, items.items[pos]!.expr, params);
+    return resolveGroupOutput(scope, items[Number(n - 1n)]!, params);
   }
-  return resolveGroupNamed(scope, term, items, params);
+  return resolveGroupNamed(scope, term, outputs, params);
+}
+
+// resolveGroupOutput resolves the output column a GROUP BY position or alias names.
+function resolveGroupOutput(scope: Scope, it: OutputItem, params: ParamTypes): GroupKeyResolved {
+  if (it.kind === "expr") return resolveGroupExpr(scope, it.expr, params);
+  if (isGroupSlot(scope, it.r)) return { kind: "column", index: it.r.index };
+  const sub: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+  const { node, type } = resolveColumnRef(scope, sub, it.r, it.name);
+  const deriv = columnDeriv(scope, () => it.r);
+  return { kind: "expr", node, ty: type, deriv, key: { kind: "column", r: it.r } };
+}
+
+// isGroupSlot reports whether grouping column r is a plain column of the grouped query's own row. An
+// enclosing-query column (query.group_by_correlated, grammar.md §26) and a virtual generated one
+// (generated-columns.md §5.4) are materialized as expression keys.
+function isGroupSlot(scope: Scope, r: Resolved): boolean {
+  return r.level === 0 && r.layer === undefined && !isVirtualAt(scope, r.index);
 }
 
 // resolveGroupNamed resolves a non-ordinal grouping term: a bare/qualified column, an output alias,
@@ -52072,7 +52518,7 @@ export function resolveGroupTerm(
 export function resolveGroupNamed(
   scope: Scope,
   term: Expr,
-  items: SelectItems,
+  outputs: () => OutputItem[],
   params: ParamTypes,
 ): GroupKeyResolved {
   if (term.kind === "column") {
@@ -52083,23 +52529,14 @@ export function resolveGroupNamed(
       // No input column of this name: try an output alias (`SELECT a+b AS s … GROUP BY s`). If none
       // matches either, propagate the original 42703.
       if (e instanceof EngineError && e.state === "undefined_column") {
-        const aexpr = orderAliasMatch(items, term.name, scope);
-        if (aexpr !== null) return resolveGroupExpr(scope, aexpr, params);
+        const item = orderAliasMatch(outputs(), term.name, scope);
+        if (item !== null) return resolveGroupOutput(scope, item, params);
         // A whole-row reference groups by the record value (grammar.md §15).
         if (scope.isRecordWholeRow(term.name)) return resolveGroupExpr(scope, term, params);
       }
       throw e;
     }
-    // An enclosing-query column is a per-evaluation constant: materialize it as an expression key
-    // (query.group_by_correlated, grammar.md §26). A virtual generated column is an expression key
-    // too (generated-columns.md §5.4).
-    if (r.level !== 0 || isVirtualAt(scope, r.index)) return resolveGroupExpr(scope, term, params);
-    return { kind: "column", index: r.index };
-  }
-  if (term.kind === "qualifiedColumn") {
-    const r = scope.resolveQualifiedAt(term.qualifier, term.name, term.loc);
-    if (r.level !== 0 || isVirtualAt(scope, r.index)) return resolveGroupExpr(scope, term, params);
-    return { kind: "column", index: r.index };
+    if (isGroupSlot(scope, r)) return { kind: "column", index: r.index };
   }
   return resolveGroupExpr(scope, term, params);
 }
@@ -52110,30 +52547,31 @@ export function resolveGroupNamed(
 // forbidden (an aggregate in GROUP BY is 42803), its canonical AST kept for projection matching
 // (aggregates.md §15).
 export function resolveGroupExpr(scope: Scope, e: Expr, params: ParamTypes): GroupKeyResolved {
-  if (e.kind === "column") {
-    let r: Resolved | null = null;
-    try {
-      r = scope.resolveBareAt(e.name, e.loc);
-    } catch (err) {
-      // A whole-row reference resolves as a general expression below.
-      if (
-        !(err instanceof EngineError) ||
-        err.state !== "undefined_column" ||
-        !scope.isRecordWholeRow(e.name)
-      ) {
-        throw err;
-      }
+  let r: Resolved | null = null;
+  try {
+    r = scope.columnRef(e);
+  } catch (err) {
+    // A whole-row reference resolves as a general expression below.
+    if (
+      e.kind !== "column" ||
+      !(err instanceof EngineError) ||
+      err.state !== "undefined_column" ||
+      !scope.isRecordWholeRow(e.name)
+    ) {
+      throw err;
     }
-    if (r !== null && r.level === 0 && !isVirtualAt(scope, r.index)) {
-      return { kind: "column", index: r.index };
-    }
-  } else if (e.kind === "qualifiedColumn") {
-    const r = scope.resolveQualifiedAt(e.qualifier, e.name, e.loc);
-    if (r.level === 0 && !isVirtualAt(scope, r.index)) return { kind: "column", index: r.index };
   }
+  if (r !== null && isGroupSlot(scope, r)) return { kind: "column", index: r.index };
   const sub: AggCtx = { collecting: false, groupKeys: [], specs: [] };
   const { node, type } = resolve(scope, e, null, sub, params);
-  return { kind: "expr", node, ty: type, canon: e };
+  const key: GroupKeyIdentity = r === null ? { kind: "expr", canon: e } : { kind: "column", r };
+  return { kind: "expr", node, ty: type, deriv: deriveCollation(scope, e), key };
+}
+
+// sameGroupKey reports whether two materialized grouping keys are one key.
+function sameGroupKey(a: GroupKeyIdentity, b: GroupKeyIdentity): boolean {
+  if (a.kind === "column") return b.kind === "column" && sameColumn(a.r, b.r);
+  return b.kind === "expr" && exprEqual(a.canon, b.canon);
 }
 
 // matchGroupExpr returns the synthetic key slot (master position) and resolved type if e structurally
@@ -52146,24 +52584,24 @@ export function matchGroupExpr(ag: AggCtx, e: Expr): { slot: number; ty: Resolve
   if (gke === undefined) return null;
   for (let p = 0; p < gke.length; p++) {
     const gk = gke[p];
-    if (gk !== null && gk !== undefined && exprEqual(gk.canon, e)) return { slot: p, ty: gk.ty };
+    if (gk?.key.kind === "expr" && exprEqual(gk.key.canon, e)) return { slot: p, ty: gk.ty };
   }
   return null;
 }
 
-// matchGroupOuter returns the master position and type if the enclosing-query column at
-// (level, index) is a GROUP BY key in this aggregate context (query.group_by_correlated).
-export function matchGroupOuter(
+// matchGroupColumn returns the master position and type if column r — an enclosing query's
+// (query.group_by_correlated) or a virtual generated one (generated-columns.md §5.4) — is an
+// expression GROUP BY key in this aggregate context. A plain column of the query's own row is found in
+// ag.groupKeys instead.
+export function matchGroupColumn(
   ag: AggCtx,
-  level: number,
-  index: number,
+  r: Resolved,
 ): { slot: number; ty: ResolvedType } | null {
   const gke = ag.groupKeyExprs;
   if (gke === undefined) return null;
   for (let p = 0; p < gke.length; p++) {
-    const o = gke[p]?.outer;
-    if (o !== undefined && o.level === level && o.index === index)
-      return { slot: p, ty: gke[p]!.ty };
+    const gk = gke[p];
+    if (gk?.key.kind === "column" && sameColumn(gk.key.r, r)) return { slot: p, ty: gk.ty };
   }
   return null;
 }
@@ -52226,6 +52664,7 @@ export function rebasePlaceholderCols(e: RExpr, from: number, target: number): v
     case "not":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       rebasePlaceholderCols(e.operand, from, target);
       return;
@@ -52894,7 +53333,9 @@ export type RExpr =
   // static type was inferred from context at resolve (spec/design/api.md §5); the value is
   // supplied (and coerced) before evaluation.
   | { kind: "param"; index: number }
-  | { kind: "constInt"; value: bigint }
+  // An integer constant. `ty` is its type, recorded by a literal, a typed literal and a fold; only
+  // structural comparison reads it (rexprEqShifted). Absent on a constant of another origin.
+  | { kind: "constInt"; value: bigint; ty?: ScalarType }
   // A float constant: `ty` is the width (f32/f64); for f32 `value` is already
   // Math.fround'd (spec/design/float.md §4).
   | { kind: "constFloat"; ty: ScalarType; value: number }
@@ -53107,6 +53548,8 @@ export type RExpr =
   // scalar (or an integer index into an object) is `22023`.
   | { kind: "jsonDelete"; deleteKind: DeleteKind; base: RExpr; arg: RExpr }
   | { kind: "isNull"; operand: RExpr; negated: boolean }
+  // `operand IS [NOT] TRUE | FALSE | UNKNOWN` (grammar.md §66) over a boolean operand: never NULL.
+  | { kind: "isBool"; operand: RExpr; test: BoolTest; negated: boolean }
   // `operand IS [NOT] JSON …` (json-sql-functions.md §5): well-formedness + optional kind /
   // unique-keys test over a string / json / jsonb operand. A NULL operand → NULL; else a definite
   // boolean (NOT-negated when `negated`).
@@ -53525,11 +53968,16 @@ export type HasKeyKind = "one" | "any" | "all";
 // "keys" `jsonb - text[]` — delete each key; "path" `jsonb #- text[]` — delete the element at a path.
 export type DeleteKind = "key" | "index" | "keys" | "path";
 
+// BitwiseFuncName is an integer bitwise operator's node (spec/design/functions.md §2.1): the catalog's
+// names of `&`, `|`, `#`, prefix `~`, `<<` and `>>`. No call by name reaches one.
+export type BitwiseFuncName = "bitand" | "bitor" | "bitxor" | "bitnot" | "shl" | "shr";
+
 // ScalarFuncName is the internal identity of a scalar-function node. abs/round span int/decimal
 // AND float overloads; the rest (ceil…tan) are float-only (spec/design/float.md §8). The
 // exact-vs-transcendental split is a conformance-layer concern (the R tag + the determinism
 // ledger), not a code distinction here — all are ordinary per-row function nodes.
 export type ScalarFuncName =
+  | BitwiseFuncName
   | "abs"
   | "round"
   | "ceil"
@@ -53948,7 +54396,8 @@ export type PlanRel = {
 
 // SrfKind selects which set-returning function an SrfPlan is, picking the row generator at exec
 // (spec/design/functions.md §10, array-functions.md §9). The dispatch is hand-written per core.
-//   "generate_series" — generate_series(start, stop[, step]), an integer series (functions.md §10).
+//   "generate_series" — generate_series(start, stop[, step]), an integer, numeric or timestamp
+//                       series by its argument types (functions.md §10).
 //   "unnest"          — unnest(anyarray), one row per array element, flattened (array-functions.md §9).
 //   "jsonb_array_elements"      — one `jsonb` row per array element (json-sql-functions.md §3).
 //   "jsonb_array_elements_text" — one `text` row per array element (the `->>`-style render).
@@ -54426,6 +54875,20 @@ export type JtCol =
   // A `NESTED PATH` subtree: expanded over the row item (the default-plan LEFT OUTER / sibling UNION).
   | { kind: "nested"; path: string; columns: JtCol[] };
 
+// seriesInstantType is the start and stop type of a generate_series call over timestamps
+// (functions.md §10), or null for the integer and numeric forms; types holds null for an untyped
+// string literal or parameter. The form with a zone argument is timestamptz's; otherwise a timestamp
+// or timestamptz start or stop gives the type, and with neither typed an interval step means
+// timestamptz, as in PostgreSQL.
+function seriesInstantType(types: (ResolvedType | null)[]): ResolvedType | null {
+  if (types.length === 4) return TIMESTAMPTZ_RT;
+  for (const t of types.slice(0, 2)) {
+    if (t !== null && (rtIsTimestamp(t) || rtIsTimestamptz(t))) return t;
+  }
+  const step = types[2] ?? null;
+  return step !== null && rtIsInterval(step) ? TIMESTAMPTZ_RT : null;
+}
+
 // srfTable builds a set-returning function's SYNTHETIC one-column relation (spec/design/functions.md
 // §10). The table's name is the function name (the un-aliased label fallback); the lone column's
 // NAME is srfColumnName's, and its TYPE is colTy (the promoted integer for generate_series, the
@@ -54574,7 +55037,10 @@ export function jsonRecordRow(
       const v =
         sub === undefined
           ? nullValue()
-          : coerceJsonMemberVerbatim(sub, col.type, typmodOfColumn(col), env, meter);
+          : storeMemberLength(
+              coerceJsonMemberVerbatim(sub, col.type, memberTypmod(col), env, meter),
+              col,
+            );
       if (col.domain != null) env.exec.enforceColumnDomain(col, v, env.rng, meter);
       return v;
     });
@@ -54589,11 +55055,26 @@ export function jsonRecordRow(
     const v =
       member === undefined || member.kind === "null"
         ? nullValue()
-        : coerceJsonMember(member, col.type, typmodOfColumn(col), env, meter);
+        : storeMemberLength(coerceJsonMember(member, col.type, memberTypmod(col), env, meter), col);
     if (col.domain != null) env.exec.enforceColumnDomain(col, v, env.rng, meter);
     row.push(v);
   });
   return row;
+}
+
+// memberTypmod is the typmod a record column's member is read under: the column's own but for a
+// string length, which storeMemberLength applies.
+function memberTypmod(col: Column): Typmod {
+  return { ...typmodOfColumn(col), varcharLen: null };
+}
+
+// storeMemberLength applies a record column's string length to its member's value by the store rule
+// (json-table.md §2): 22001 past varchar(n) / char(n) unless the excess is spaces.
+function storeMemberLength(v: Value, col: Column): Value {
+  const len = col.varcharLen;
+  if (v.kind === "text") return textValue(coerceVarcharStore(v.text, len, col.name));
+  if (v.kind === "bpchar") return bpcharValue(coerceBpcharStore(v.text, len, col.name));
+  return v;
 }
 
 // coerceJsonMemberVerbatim coerces a `json` document's member to a record column's type from its
@@ -55447,6 +55928,8 @@ export type SelectPlan = {
   columnDerivs: Deriv[];
   // columnDecls is each output column's domain and typmod (create-table-as.md §2).
   columnDecls: OutputDecl[];
+  // itemStarts is the first output column of each written select item (withOutputItems).
+  itemStarts: number[];
   distinct: boolean;
   // distinctOn is the number of leading order keys that form a DISTINCT ON dedup key (0 = none). The
   // sorted rows keep the first of each run of equal keys, before LIMIT/OFFSET and projection
@@ -56290,27 +56773,23 @@ export type HypoParams = {
 // base + windowIndex, where base is the input row's flat width — the window stage appends each
 // function's result after the input columns. S0 narrows window + aggregate/GROUP BY to 0A000 (so
 // `collecting` and `window` are never both set), and an aggregate in a window context is 42803.
-// GroupKeyExpr records a general-expression GROUP BY key (`GROUP BY a + b`, aggregates.md §15): its
-// canonical AST (so a matching projection / HAVING / ORDER BY expression resolves to its synthetic
-// slot) and its resolved type.
-// A general-expression GROUP BY key: its canonical AST and resolved type, plus — when the key is a
-// bare enclosing-query column (query.group_by_correlated) — that column's (level, index), so every
-// spelling of the same outer column (`x`, `o.x`) matches it, as PostgreSQL matches grouping
-// expressions by the resolved column.
-export type GroupKeyExpr = {
-  canon: Expr;
-  ty: ResolvedType;
-  outer?: { level: number; index: number } | undefined;
-};
+// GroupKeyIdentity is what a reference must be to read a materialized GROUP BY key's slot: the column
+// itself, whatever its spelling, when the key is one (an enclosing query's or a virtual generated
+// column — generated-columns.md §5.4), else a structurally equal expression (`GROUP BY a + b`,
+// aggregates.md §15).
+export type GroupKeyIdentity = { kind: "column"; r: Resolved } | { kind: "expr"; canon: Expr };
+
+// GroupKeyExpr is a materialized GROUP BY key: its identity and its resolved type.
+export type GroupKeyExpr = { key: GroupKeyIdentity; ty: ResolvedType };
 
 export type AggCtx = {
   collecting: boolean;
   groupKeys: number[];
-  // groupKeyExprs is parallel to groupKeys: for each master grouping key, a non-null GroupKeyExpr
-  // (canonical AST + resolved type) if it is a general EXPRESSION key (`GROUP BY a + b`,
-  // aggregates.md §15) — so a projection / HAVING / ORDER BY expression that structurally matches it
-  // resolves to that group's synthetic slot — or null for a plain COLUMN key (matched by the column
-  // path instead). Undefined in a Forbidden context (no grouping-expression remapping there).
+  // groupKeyExprs is parallel to groupKeys: for each master grouping key, a non-null GroupKeyExpr if
+  // it is a materialized EXPRESSION key (`GROUP BY a + b`, aggregates.md §15) — so a projection /
+  // HAVING / ORDER BY expression that matches it resolves to that group's synthetic slot — or null for
+  // a plain COLUMN key (matched in groupKeys instead). Undefined in a Forbidden context (no
+  // grouping-expression remapping there).
   groupKeyExprs?: (GroupKeyExpr | null)[];
   specs: AggSpec[];
   // window collects window functions (windowSpecs) and the materialized window-key expressions
@@ -58079,6 +58558,7 @@ export function exprHasAggregate(e: Expr, hosts: HostFunctions | null): boolean 
       return exprHasAggregate(e.operand, hosts);
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return exprHasAggregate(e.operand, hosts);
     case "jsonExists":
@@ -58167,6 +58647,7 @@ export function exprHasWindow(e: Expr): boolean {
       return exprHasWindow(e.operand);
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return exprHasWindow(e.operand);
     case "jsonExists":
@@ -58337,6 +58818,7 @@ export function desugarNamedWindows(e: Expr, windows: [string, WindowDef][]): vo
     case "unary":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       desugarNamedWindows(e.operand, windows);
       return;
@@ -58380,6 +58862,10 @@ export function desugarNamedWindows(e: Expr, windows: [string, WindowDef][]): vo
     case "fieldStar":
       desugarNamedWindows(e.base, windows);
       return;
+    case "subscript":
+      desugarNamedWindows(e.base, windows);
+      for (const x of astSubscriptExprs(e.subscripts)) desugarNamedWindows(x, windows);
+      return;
     case "qualifiedStar":
       return; // a leaf relation reference — no named window to desugar
     case "case":
@@ -58395,7 +58881,7 @@ export function desugarNamedWindows(e: Expr, windows: [string, WindowDef][]): vo
     case "nullIf":
       for (const a of e.args) desugarNamedWindows(a, windows);
       return;
-    // Leaves, subscripts, and subqueries (independent) carry no top-level window ref to rewrite.
+    // Leaves and subqueries (independent) carry no top-level window ref to rewrite.
     default:
       return;
   }
@@ -58514,6 +59000,7 @@ export function rejectCheckStructure(e: Expr, hosts: HostFunctions | null): void
     case "unary":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return rejectCheckStructure(e.operand, hosts);
     case "jsonExists":
@@ -58613,6 +59100,7 @@ export function rejectDefaultStructure(e: Expr, hosts: HostFunctions | null): vo
     case "unary":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return rejectDefaultStructure(e.operand, hosts);
     case "jsonExists":
@@ -58708,6 +59196,7 @@ export function indexExprHasSubquery(e: Expr): boolean {
     case "unary":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return indexExprHasSubquery(e.operand);
     case "fieldAccess":
@@ -58790,6 +59279,7 @@ export function indexExprFirstParam(e: Expr): number | null {
     case "unary":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return indexExprFirstParam(e.operand);
     case "fieldAccess":
@@ -58884,6 +59374,7 @@ export function indexExprFirstParam(e: Expr): number | null {
 // like a bare one (oracle-probed).
 export function checkReferencedColumns(e: Expr, columns: Column[]): number[] {
   const out: number[] = [];
+  let names: string[] | null = null;
   const note = (name: string): void => {
     const lower = name;
     const i = columns.findIndex((c) => c.name === lower);
@@ -58904,6 +59395,7 @@ export function checkReferencedColumns(e: Expr, columns: Column[]): number[] {
       case "unary":
       case "isNull":
       case "isJson":
+      case "isBool":
       case "jsonCtor":
         return walk(e.operand);
       case "jsonExists":
@@ -58949,7 +59441,12 @@ export function checkReferencedColumns(e: Expr, columns: Column[]): number[] {
       case "array":
         for (const el of e.elements) walk(el);
         return;
-      case "fieldAccess":
+      case "fieldAccess": {
+        // A field of the table's whole-row reference is its column (grammar.md §15).
+        names ??= columns.map((c) => c.name);
+        const ref = wholeRowFieldRef(e, names);
+        return walk(ref ?? e.base);
+      }
       case "fieldStar":
         return walk(e.base);
       case "qualifiedStar":
@@ -60016,20 +60513,14 @@ export function resolveGrouping(
   if (!ag.collecting) throw groupingArgErr();
   const positions: number[] = [];
   for (const arg of e.args) {
-    let r: { level: number; index: number };
-    if (arg.kind === "column") r = scope.resolveBareAt(arg.name, arg.loc);
-    else if (arg.kind === "qualifiedColumn")
-      r = scope.resolveQualifiedAt(arg.qualifier, arg.name, arg.loc);
+    const r = scope.columnRef(arg);
     // A non-column argument is never a grouping column (jed groups by columns only).
-    else throw groupingArgErr();
-    if (r.level !== 0) throw groupingArgErr();
-    // A virtual generated column's key is the expression key that names it (§5.4).
+    if (r === null || r.level !== 0) throw groupingArgErr();
+    // A virtual generated column's key is the expression key that is the column (§5.4).
     if (isVirtualAt(scope, r.index)) {
-      const p = (ag.groupKeyExprs ?? []).findIndex(
-        (gk) => gk !== null && groupKeyNames(scope, gk.canon) === r.index,
-      );
-      if (p < 0) throw groupingArgErr();
-      positions.push(p);
+      const key = matchGroupColumn(ag, r);
+      if (key === null) throw groupingArgErr();
+      positions.push(key.slot);
       continue;
     }
     const pos = ag.groupKeys.indexOf(r.index);
@@ -60415,7 +60906,7 @@ function resolveWindowRowCall(
         FUNCTION_NO_MATCH,
       );
     }
-    const r = resolve(scope, e.args[0]!, null, sub, params);
+    const r = resolveWindowInteger(scope, e.args[0]!, sub, params);
     if (r.type.kind !== "int" && r.type.kind !== "null") {
       throw typeError(`argument of ${lname} must be integer`).hinted(FUNCTION_NO_MATCH);
     }
@@ -60433,7 +60924,7 @@ function resolveWindowRowCall(
     wargs.push(vr.node);
     value = vr.type;
     if (want === 2) {
-      const nr = resolve(scope, e.args[1]!, null, sub, params);
+      const nr = resolveWindowInteger(scope, e.args[1]!, sub, params);
       if (nr.type.kind !== "int" && nr.type.kind !== "null") {
         throw typeError(`position of ${lname} must be integer`).hinted(FUNCTION_NO_MATCH);
       }
@@ -60456,14 +60947,18 @@ function resolveWindowRowCall(
     wargs.push(vr.node);
     value = vty;
     if (e.args.length >= 2) {
-      const or = resolve(scope, e.args[1]!, null, sub, params);
+      const or = resolveWindowInteger(scope, e.args[1]!, sub, params);
       if (or.type.kind !== "int" && or.type.kind !== "null") {
         throw typeError(`offset of ${lname} must be integer`).hinted(FUNCTION_NO_MATCH);
       }
       wargs.push(or.node);
     }
     if (e.args.length === 3) {
-      const dr = resolve(scope, e.args[2]!, hint, sub, params);
+      const arg = e.args[2]!;
+      const dr =
+        arg.kind === "param" && vty.kind !== "null"
+          ? reResolveUnder(scope, arg, vty, null, sub, params) // $N takes the value's type
+          : resolve(scope, arg, hint, sub, params);
       if (dr.type.kind !== "null" && !resolvedTypeEqual(dr.type, vty)) {
         throw typeError(`default of ${lname} must match the value type`).hinted(FUNCTION_NO_MATCH);
       }
@@ -60472,6 +60967,18 @@ function resolveWindowRowCall(
   }
   const wk = windowKernelAt(reservedOf(scope), row, wargs.length);
   return { plan: wk.plan, result: wk.result ?? value! };
+}
+
+// resolveWindowInteger resolves an integer argument of a window function (window.md §4): ntile's
+// bucket count, nth_value's position, an offset. A bare $N is an i32, PostgreSQL's declared type; any
+// other operand has no context.
+function resolveWindowInteger(
+  scope: Scope,
+  e: Expr,
+  sub: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  return resolve(scope, e, e.kind === "param" ? "i32" : null, sub, params);
 }
 
 // windowKeySlot maps a resolved window-key expression to the slot the window stage indexes
@@ -61733,7 +62240,10 @@ function materializeLiteral(args: readonly Expr[], rargs: RExpr[], i: number): v
   const a = args[i];
   if (a === undefined || a.kind !== "literal") return;
   if (a.literal.kind === "text") rargs[i] = { kind: "constText", value: a.literal.text };
-  else if (a.literal.kind === "int") rargs[i] = { kind: "constInt", value: a.literal.int };
+  else if (a.literal.kind === "int") {
+    const n = a.literal.int;
+    rargs[i] = { kind: "constInt", value: n, ty: integerLiteralType(n) };
+  }
 }
 
 // matchScalarCall resolves a scalar function call of resolved arguments rargs, of types tys, through
@@ -63236,10 +63746,17 @@ export type ScopeRel = {
   // base column or a read-only select item. table stays the base table, so flat indices keep the
   // base row's layout. Undefined for every other relation.
   layer?: WriteLayer;
+  // layerBody marks the FROM item of a view body during a write through the view (Scope.layerBody):
+  // its fields are selectable as `(rel).name`, unlike the statement's own layered target.
+  layerBody?: boolean;
   // nullable is whether an outer join of this relation's FROM may NULL-extend it
   // (spec/design/grammar.md §15 "Whole-row references"). A whole-row reference to a NULL-extendable
-  // relation is NULL on a NULL-extended row, read off one of its NOT NULL columns.
+  // relation is NULL on a NULL-extended row, read off one of its NOT NULL columns. A RETURNING old /
+  // new version that some returned rows lack is nullable too (generated-columns.md §5.3).
   nullable?: boolean;
+  // absent marks a RETURNING old / new version no returned row has (`old` of a plain INSERT, `new` of a
+  // DELETE): every expression column of it is NULL (generated-columns.md §5.3).
+  absent?: boolean;
   // A view under a column alias list retains its catalog names as whole-row field names.
   rowNames?: string[];
   // joinInner marks an ALIASED parenthesized join (spec/design/error-fields.md §11.8): the inner
@@ -63247,6 +63764,32 @@ export type ScopeRel = {
   // Undefined for every other relation; never affects resolution.
   joinInner?: UnseenRel[];
 };
+
+// RowVersion is whether a statement's returned rows have a RETURNING old / new version
+// (generated-columns.md §5.3): each of them, none, or some.
+export type RowVersion = "always" | "never" | "sometimes";
+
+// insertOldVersion is whether the rows an INSERT returns have an old version: only an ON CONFLICT DO
+// UPDATE's updated rows do.
+export function insertOldVersion(ins: Insert): RowVersion {
+  return ins.onConflict !== null && ins.onConflict.doUpdate ? "sometimes" : "never";
+}
+
+// rowVersionRel is a qualifier-only RETURNING old / new relation (grammar.md §32) over the target's
+// columns at flat offset — a view's columns for a write through a view.
+export function rowVersionRel(
+  table: Table,
+  vw: ViewWrite | null,
+  label: string,
+  offset: number,
+  version: RowVersion,
+): ScopeRel {
+  const rel: ScopeRel = { label, table, offset, qualifierOnly: true };
+  if (version === "sometimes") rel.nullable = true;
+  if (version === "never") rel.absent = true;
+  if (vw !== null) rel.layer = vw.top;
+  return rel;
+}
 
 // Resolved is how a column reference resolved against the scope CHAIN (spec/design/grammar.md
 // §26): level === 0 is a LOCAL column of this query (a flat index into the joined row); level >= 1
@@ -63261,6 +63804,16 @@ export type Resolved = { level: number; index: number; layer?: { rel: number; co
 // left column for INNER/LEFT, the right for RIGHT; FULL JOIN USING, a COALESCE, is deferred 0A000).
 // Both underlying copies are recorded in the scope's `hidden` set.
 export type MergeCol = { name: string; index: number };
+
+// sameColumn reports whether two references resolved in one scope are the same column.
+export function sameColumn(a: Resolved, b: Resolved): boolean {
+  return (
+    a.level === b.level &&
+    a.index === b.index &&
+    a.layer?.rel === b.layer?.rel &&
+    a.layer?.col === b.layer?.col
+  );
+}
 
 // outerOf lifts a parent-scope resolution into the child's frame: one more hop outward.
 export function outerOf(r: Resolved): Resolved {
@@ -64295,10 +64848,9 @@ function pushJsonObjectAggPair(out: string[], i: number, key: string, v: Value):
   out.push(v.kind === "json" ? v.text : "null");
 }
 
-// isBareNullDefault reports whether a column DEFAULT is the bare NULL literal — the one DEFAULT a
-// composite-, array-, or range-typed column admits: it is the same as no default (PostgreSQL's
-// AddRelationNewConstraints stores no default for a NULL constant), so it records nothing
-// (composite.md §12).
+// isBareNullDefault reports whether a column DEFAULT is the bare NULL literal: it is the same as no
+// default (PostgreSQL's AddRelationNewConstraints stores no default for a NULL constant), so it
+// records nothing (constraints.md §2, composite.md §12).
 function duplicateDomainConstraint(c: string, d: string): EngineError {
   return engineError("duplicate_object", `constraint "${c}" for domain "${d}" already exists`);
 }
@@ -64538,7 +65090,7 @@ function checkAggregateUnique(
   if (dup) {
     throw engineError(
       "duplicate_function",
-      `function ${JSON.stringify(d.name)} already exists with same argument types`,
+      `function "${d.name}" already exists with same argument types`,
     );
   }
 }

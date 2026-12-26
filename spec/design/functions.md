@@ -80,6 +80,31 @@ The comparisons and the null tests both carry `result = "boolean"`. Their differ
 not in the result *type* but in NULL handling (§3): a null test always lands on a definite
 `true`/`false`, expressed by its `null` field, not by a second result id.
 
+### 2.1 Bitwise operators
+
+`&`, `|`, `#` (exclusive or), prefix `~` (complement), `<<` and `>>` are PostgreSQL's integer bitwise
+operators, at the *any other operator* rung ([grammar.md](grammar.md) §4), on two's-complement values.
+
+- `&`, `|`, `#` on a mixed pair compute at the wider width (`promoted`); PostgreSQL has only the
+  same-width rows and reaches the same result by an implicit cast. `~` keeps its operand's type.
+- `<<` and `>>` keep the **left** operand's type and take an `i32` count; an `i64` count is `42883`, as
+  in PostgreSQL. Only the count's low bits matter: `n & 31` for `i16` and `i32`, `n & 63` for `i64`, so
+  `1 << 32` is `1`, `1 << -1` is `-2147483648`, and `1::i16 << 16` is `0` (the shift is done at 32 bits,
+  then truncated to 16). `>>` copies the sign.
+- None raises. Bits shifted out are dropped, never `22003`. NULL propagates; one `operator_eval`.
+- Untyped operands follow `+`: two of them (`NULL & NULL`, `'1' << '2'`, `~'1'`) are `42725`, except that
+  `$1 & $2` is `i64` as `$1 + $2` is, and a string literal beside an integer is text, so `1 & '3'` and
+  `'1' << 2` are `42883` where PostgreSQL reads an integer. A NULL or `$N` count is `i32`, and a NULL or
+  `$N` beside an `i32` count is `i32`. An untyped left operand beside an `i16` count is `42725`, beside an
+  `i64` one `42883`. A string literal is never read as a non-integer operand's type: `'1' << ARRAY[1]` is
+  `42883`. A range operand still reads it as a range. An unmatched `<<` / `>>` names the operand types as written, an untyped
+  one `unknown`: `operator does not exist: decimal << unknown`; `&`, `|` and `#` also name them unconverted.
+- `EXPLAIN` renders them as operators, `(a & b)` and `(~a)` ([explain.md](explain.md) §5).
+- The symbols stay overloadable: a host type's `&`, `|`, `#`, `~`, `<<`, `>>` and the range `<<` / `>>`
+  resolve beside these rows. The catalog names (`bitand`, `shl`, …) are not callable functions, and
+  `bit_and` / `bit_or` / `bit_xor` are the aggregates ([aggregates.md](aggregates.md)).
+- `^` is power, not exclusive or, and jed has no integer row for it (`42883`). Capability `expr.bitwise`.
+
 ## 3. NULL: propagation vs detection
 
 The three-valued NULL logic itself lives in [../types/compare.toml](../types/compare.toml)
@@ -602,7 +627,7 @@ outer column, **and** a column of an earlier sibling FROM relation (`FROM t CROS
 generate_series(1, t.n) g`) are all legal — a sibling reference re-evaluates the SRF once per
 left-hand row. Its fixed output columns accept PostgreSQL's column-alias-list form
 `AS g(c1, …)` (§35): rename left-to-right, allow a partial list, reject too many names with
-`42P10`. Deferred: the SELECT-list SRF position and the timestamp variant (§35).
+`42P10`. Deferred: the SELECT-list SRF position (§35).
 
 **The numeric overload — `generate_series(numeric, numeric[, numeric])`.** When **any** argument
 resolves to `decimal`, the call is PostgreSQL's numeric series: integer arguments promote to
@@ -636,6 +661,23 @@ only in (a) its column type — the **bound element type** of its `anyarray` arg
 `set_of_element` result, the polymorphic analogue of `generate_series`'s `set_of_promoted`), and (b)
 its generator — one row per element in the value's flattened row-major order (a NULL array or empty
 array → zero rows; a NULL element → a NULL row), rather than a counted series.
+
+**Timestamps.** `generate_series(start, stop, step interval)` over `timestamp` or `timestamptz`, and
+`generate_series(start timestamptz, stop timestamptz, step interval, zone text)`, are PostgreSQL's.
+There is no two-argument form (`42883`). Each element is the previous element plus the step, by the
+`timestamp[tz] + interval` operator, so `'1 month'` from January 31 gives February 29, then March 29;
+a `timestamptz` steps on the calendar of the session zone, or of `zone` (`22023` if unknown). The step's
+sign, by interval comparison, sets the direction, and the series stops past `stop`, inclusive. A NULL
+argument gives no rows. An unknown zone, then a zero step (*step size cannot equal zero*), is `22023`. jed
+has no infinite interval ([interval.md](interval.md) §1). The element after each returned one is computed at
+once, so one past the type's range is `22008` even when `stop` would have excluded it. A `timestamptz`
+step charges the `timezone` units its operator does ([timezones.md](timezones.md) §10), beside one
+`generated_row` per element. An infinite `start` or a
+step whose effect is zero repeats until the cost ceiling stops it, as an unbounded integer series does.
+A bare literal or `$N` adapts to the typed arguments; with neither bound typed the series is
+`timestamptz`, PostgreSQL's preferred type. A `date` argument, or a `timestamp` beside a
+`timestamptz`, is `42883`, where PostgreSQL casts to `timestamptz` implicitly: jed has no such implicit cast
+([date.md](date.md)); write `d::timestamp`. The rows estimate is the default. Capability `func.generate_series_timestamp`.
 
 **The regexp SRFs — `regexp_matches` and `regexp_split_to_table`** ([regex.md](regex.md) §8c) use the
 same machinery. Their single resolved argument is the regexp call node itself: it does the whole

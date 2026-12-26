@@ -80,7 +80,7 @@ export function resolveCallNotation(
       const n = names[i]!;
       if (n === "") continue;
       if (names.slice(0, i).includes(n)) {
-        throw invalid(`parameter name ${JSON.stringify(n)} used more than once`);
+        throw invalid(`parameter name "${n}" used more than once`);
       }
     }
     paramNames = names.slice();

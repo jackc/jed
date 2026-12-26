@@ -121,6 +121,9 @@ func functionTrapClass(e *rExpr) trapClass {
 		if e.sfunc == sfByteaConcat || e.sfunc == sfTextConcat {
 			return trapMay // the || operators: growth kernels, unclassified
 		}
+		if e.sfunc == sfBitNot || bitwiseSymbol(e.sfunc) != "" {
+			return trapMay // operator kernels, unclassified
+		}
 		name = explainScalarFunc(e.sfunc)
 	case reCasing:
 		name = "lower"

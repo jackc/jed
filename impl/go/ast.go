@@ -59,6 +59,8 @@ type statement struct {
 	Delete *deleteStmt
 	// Merge is `MERGE INTO … USING … ON … WHEN …` (spec/design/merge.md). Non-nil only for a MERGE.
 	Merge *mergeStmt
+	// Truncate is `TRUNCATE` (spec/design/grammar.md §65).
+	Truncate *truncateStmt
 	// Explain is `EXPLAIN [ANALYZE] <statement>` — render the planner's chosen plan for the inner
 	// statement instead of running it (spec/design/explain.md). Non-nil only for an EXPLAIN. Plain
 	// EXPLAIN plans but never executes; EXPLAIN ANALYZE runs the inner and reports its actual cost.
@@ -495,13 +497,14 @@ type indexPredicate struct {
 	Expr exprNode
 }
 
-// DropIndex is a DROP INDEX [db.]<name> statement — remove one secondary index
-// (spec/design/indexes.md §2). DB names the database (`main`, `temp`, or a host attachment —
+// DropIndex is a DROP INDEX [IF EXISTS] [db.]<name> [, …] [CASCADE | RESTRICT] statement — remove the
+// named secondary indexes, all or none (spec/design/indexes.md §2, grammar.md §30). IfExists skips a
+// missing name and nothing else; the dependency mode changes nothing, so it is not kept. A name's DB is the database (`main`, `temp`, or a host attachment —
 // attached-databases.md §3); nil, the name resolves in the session's temporary domain, then `main`.
 // Missing → 42704; a table's name → 42809; an unknown database → 42P01.
 type dropIndex struct {
-	DB   *string
-	Name string
+	Names    []qualifiedName
+	IfExists bool
 }
 
 // reindexKind is the object kind a REINDEX names (spec/design/indexes.md §10). SCHEMA is refused
@@ -1062,7 +1065,8 @@ type insertValue struct {
 	Expr   *exprNode // valid when IsExpr
 }
 
-// Update is `UPDATE <table> SET <col> = <expr> [, ...] [WHERE <expr>]`. Each
+// Update is `UPDATE <table> [[AS] alias] SET <col> = <expr> [, ...] [WHERE <expr>]`; with a FROM
+// list the statement is a mergeStmt instead (grammar.md §64). Each
 // assignment's right-hand side is evaluated against the pre-update row (so
 // `SET a = b, b = a` swaps). Assigning a PRIMARY KEY column re-keys the row — the storage
 // key is recomputed and the row moves (see the executor). The WHERE expression must
@@ -1074,7 +1078,10 @@ type update struct {
 	TablePos srcPos
 	// DB is the optional database qualifier on the target (`UPDATE reports.t SET …`), like
 	// tableRef.DB (spec/design/attached-databases.md §3). Nil = implicit scope.
-	DB          *string
+	DB *string
+	// Alias is the optional target alias (`AS` optional — grammar.md §64); it replaces the table's
+	// name as the qualifier in every clause.
+	Alias       *string
 	Assignments []assignment
 	Filter      *exprNode
 	// Returning is the optional terminal RETURNING clause (spec/design/grammar.md §32):
@@ -1091,14 +1098,18 @@ type assignment struct {
 	Column string
 	// Pos is the target name's character position (spec/design/error-fields.md §10.2).
 	Pos srcPos
+	// Field is the field of Column a dotted target names first (`SET col.f = …`), which is not
+	// supported; empty for a plain one.
+	Field string
 	// IsDefault marks the `SET column = DEFAULT` form (standalone UPDATE and ON CONFLICT DO
 	// UPDATE). Value is a parser placeholder in that case and is never resolved.
 	IsDefault bool
 	Value     exprNode
 }
 
-// Delete is `DELETE FROM <table> [WHERE <expr>]`. No WHERE deletes every row; the
-// WHERE expression must resolve to boolean.
+// Delete is `DELETE FROM <table> [[AS] alias] [WHERE <expr>]`; with a USING list the statement is a
+// mergeStmt instead (grammar.md §64). No WHERE deletes every row; the WHERE expression must resolve
+// to boolean.
 type deleteStmt struct {
 	Table string
 	// TablePos is the target name's character position — the database qualifier's for `db.t`
@@ -1106,7 +1117,9 @@ type deleteStmt struct {
 	TablePos srcPos
 	// DB is the optional database qualifier on the target (`DELETE FROM reports.t …`), like
 	// tableRef.DB (spec/design/attached-databases.md §3). Nil = implicit scope.
-	DB     *string
+	DB *string
+	// Alias is the optional target alias (update.Alias).
+	Alias  *string
 	Filter *exprNode
 	// Returning is the optional terminal RETURNING clause (spec/design/grammar.md §32):
 	// project each deleted row's OLD values. Nil = no clause.
@@ -1119,8 +1132,12 @@ type deleteStmt struct {
 // mergeStmt is `MERGE INTO target [[AS] alias] USING source ON condition when_clause+ [RETURNING …]`
 // (spec/design/merge.md). The source is carried as the query `SELECT * FROM source_ref` it is
 // evaluated as (§3), so CTE references, privileges, and planning see an ordinary query.
+//
+// It is also a joined `UPDATE … FROM` / `DELETE … USING` (grammar.md §64): the MERGE of its FROM list
+// ON its WHERE (TRUE without one) with one unconditional WHEN MATCHED clause. Origin tells them apart.
 type mergeStmt struct {
-	Table string
+	Origin mergeOrigin
+	Table  string
 	// TablePos is the target name's character position (spec/design/error-fields.md §10.2).
 	TablePos srcPos
 	// DB is the optional database qualifier on the target, like update.DB.
@@ -1139,6 +1156,31 @@ type mergeStmt struct {
 	Clauses []mergeClause
 	// Returning is the optional terminal RETURNING clause (merge.md §7).
 	Returning *returningClause
+}
+
+// mergeOrigin is the statement a mergeStmt was written as.
+type mergeOrigin uint8
+
+const (
+	mergeOriginMerge mergeOrigin = iota
+	// mergeOriginUpdate is `UPDATE … FROM`, mergeOriginDelete `DELETE … USING`. In both, a target row
+	// matched by several source rows is changed once, by the first matched pair; RETURNING `*` lists
+	// the target first; every label of the source list must differ from the target's; and EXPLAIN's
+	// root is `Update <table>` / `Delete <table>` (grammar.md §64).
+	mergeOriginUpdate
+	mergeOriginDelete
+)
+
+// tag is the statement's command name.
+func (o mergeOrigin) tag() string {
+	switch o {
+	case mergeOriginUpdate:
+		return "UPDATE"
+	case mergeOriginDelete:
+		return "DELETE"
+	default:
+		return "MERGE"
+	}
 }
 
 // mergeMatch says which joined rows a WHEN clause applies to (merge.md §4).
@@ -1612,7 +1654,8 @@ type withQuery struct {
 	Recursive bool
 }
 
-// SelectItems is either all columns (*) or a list of projected expressions.
+// SelectItems is either all columns — a list that is one bare `*` — or a list of projected
+// expressions, where a `*` beside other items is an exprStar item (grammar.md §8).
 type selectItems struct {
 	All   bool
 	Items []selectItem
@@ -1678,6 +1721,9 @@ const (
 	// character string / json / jsonb) well-formed JSON of the optional kind, with optionally unique
 	// object keys. A non-string/json operand → 42804; a NULL operand → NULL; never raises.
 	exprIsJson
+	// exprIsBool is `operand IS [NOT] {TRUE | FALSE | UNKNOWN}` (IsBoolOf; spec/design/grammar.md
+	// §66): never NULL.
+	exprIsBool
 	// ExprJsonCtor is `JSON(expr [(WITH|WITHOUT) UNIQUE [KEYS]])` — the SQL/JSON JSON() constructor
 	// (spec/design/json-sql-functions.md §5): parse a character string to a `json` value (verbatim).
 	// Malformed → 22P02; `WITH UNIQUE KEYS` on a duplicate object key → 22030. STRICT (NULL → NULL).
@@ -1760,6 +1806,10 @@ const (
 	// is 42601. An unknown qualifier is 42P01. Qualifier holds the relation label; Base is unused
 	// (distinct from the composite `(expr).*` ExprFieldStar — `t.*` names a relation, `(c).*` a value).
 	exprQualifiedStar
+	// exprStar is a bare `*` beside other select items (spec/design/grammar.md §8). A select-list
+	// item only, never aliased; resolveProjections expands it. StarPos is its token, Pos its
+	// character position.
+	exprStar
 	// ExprSubscript is array subscript `Base[..][..]` (spec/design/array.md §6) — one or more
 	// bracketed specs (Subscripts) applied to an array Base. Each spec is an index `[i]` or a slice
 	// `[m:n]` (with optionally-omitted bounds). All-index access reads a single 1-based element (the
@@ -1848,8 +1898,8 @@ const (
 	opContainedBy
 	opOverlaps
 	// OpStrictlyLeft/OpStrictlyRight/OpNotExtendRight/OpNotExtendLeft/OpAdjacent are the range boolean
-	// operators `<<`/`>>`/`&<`/`&>`/`-|-` (spec/design/range-functions.md §3, RF3): range-only,
-	// `anyrange <op> anyrange → boolean`.
+	// operators `<<`/`>>`/`&<`/`&>`/`-|-` (spec/design/range-functions.md §3, RF3),
+	// `anyrange <op> anyrange → boolean`. `<<`/`>>` over integers are the shifts (functions.md §2.1).
 	opStrictlyLeft
 	opStrictlyRight
 	opNotExtendRight
@@ -1879,6 +1929,12 @@ const (
 	// OpJsonPathMatch is the `@@` jsonpath-match operator (`jsonb @@ jsonpath` = `jsonb_path_match`)
 	// — jsonpath.md §6.
 	opJsonPathMatch
+	// opBitAnd / opBitOr / opBitXor are the integer bitwise operators `&` / `|` / `#`
+	// (spec/design/functions.md §2.1). (`<<` and `>>` over integers reuse opStrictlyLeft and
+	// opStrictlyRight, dispatched by operand type; prefix `~` is an opGenericPrefix.)
+	opBitAnd
+	opBitOr
+	opBitXor
 	// opTilde lets the binary overload resolver rank plain infix ~ against text regex.
 	opTilde
 	// OpGeneric is a generic infix operator spelled by binaryExpr.Sym (spec/design/grammar.md §4): a
@@ -1905,6 +1961,7 @@ type exprNode struct {
 	Binary      *binaryExpr
 	IsNullOf    *isNullExpr     // ExprIsNull
 	IsJsonOf    *isJsonExpr     // ExprIsJson
+	IsBoolOf    *isBoolExpr     // exprIsBool
 	JsonCtorOf  *jsonCtorExpr   // ExprJsonCtor
 	JsonExists  *jsonExistsExpr // ExprJsonExists
 	JSONValue   *jsonValueExpr  // ExprJsonValue
@@ -1938,8 +1995,8 @@ type exprNode struct {
 	// Subscripts are the bracketed specs of an ExprSubscript (`Base[..][..]`) — one or more index /
 	// slice specs (spec/design/array.md §6). Base holds the array operand.
 	Subscripts []subscriptSpec
-	// StarPos is an ExprQualifiedStar's qualifier-token position (views.md §5: `rel . *` is a
-	// three-token span); invisible to equality.
+	// StarPos is the token position of an exprFieldStar's `*` (views.md §5), or of an
+	// ExprQualifiedStar's qualifier (`rel . *` is a three-token span); invisible to equality.
 	StarPos tokPos
 	// TypeLitPos is an ExprTypedLiteral's type-name position — an unknown type's 42704
 	// (spec/design/error-fields.md §10.2); invisible to equality.
@@ -2077,6 +2134,35 @@ type isJsonExpr struct {
 	Negated    bool
 	Kind       jsonPredicateKind
 	UniqueKeys bool
+}
+
+// boolTest is the truth value an IS [NOT] {TRUE | FALSE | UNKNOWN} test looks for.
+type boolTest int
+
+const (
+	boolTestTrue boolTest = iota
+	boolTestFalse
+	boolTestUnknown
+)
+
+// name is the test's SQL keyword, lowercased.
+func (t boolTest) name() string {
+	switch t {
+	case boolTestTrue:
+		return "true"
+	case boolTestFalse:
+		return "false"
+	default:
+		return "unknown"
+	}
+}
+
+// isBoolExpr is `Operand IS [NOT] {TRUE | FALSE | UNKNOWN}` (spec/design/grammar.md §66). A
+// non-boolean operand is 42804; the result is never NULL.
+type isBoolExpr struct {
+	Operand exprNode
+	Test    boolTest
+	Negated bool
 }
 
 // JsonCtorExpr is `JSON(Operand [(WITH|WITHOUT) UNIQUE [KEYS]])` — the SQL/JSON JSON() constructor

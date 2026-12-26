@@ -89,3 +89,20 @@ test("no trailing semicolon still yields the last statement", () => {
     "SELECT 3",
   ]);
 });
+
+test("a backslash quote does not end an escape string", () => {
+  assert.deepStrictEqual(texts("SELECT E'a\\';b'; SELECT e'\\\\'; SELECT 3"), [
+    "SELECT E'a\\';b'",
+    "SELECT e'\\\\'",
+    "SELECT 3",
+  ]);
+  assert.deepStrictEqual(texts("SELECT E'a''\\';b'; SELECT 2"), ["SELECT E'a''\\';b'", "SELECT 2"]);
+  assert.deepStrictEqual(texts("SELECT E'a\\"), ["SELECT E'a\\"]);
+  // Only an `E` that is a word of its own opens one: elsewhere a backslash is an ordinary character.
+  assert.deepStrictEqual(texts("SELECT date'\\'; SELECT 2"), ["SELECT date'\\'", "SELECT 2"]);
+  assert.deepStrictEqual(texts("SELECT 1 AS x1e'\\'; SELECT 2"), [
+    "SELECT 1 AS x1e'\\'",
+    "SELECT 2",
+  ]);
+  assert.deepStrictEqual(texts("SELECT E '\\'; SELECT 2"), ["SELECT E '\\'", "SELECT 2"]);
+});

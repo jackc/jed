@@ -268,6 +268,31 @@ var supportedCapabilities = []string{
 	"dml.insert_on_conflict",
 	// MERGE INTO … USING … ON … WHEN … (spec/design/merge.md).
 	"dml.merge",
+	// The target alias of UPDATE / DELETE, joined UPDATE … FROM / DELETE … USING (spec/design/grammar.md
+	// §64), and TRUNCATE (§65).
+	"dml.target_alias",
+	"dml.update_from",
+	"dml.delete_using",
+	"dml.truncate",
+	// The integer bitwise operators & | # ~ << >> (spec/design/functions.md §2.1).
+	"expr.bitwise",
+	// A DEFAULT on an array or range column (spec/design/constraints.md §2).
+	"ddl.container_default",
+	// generate_series over timestamp / timestamptz with an interval step (functions.md §10).
+	"func.generate_series_timestamp",
+	// A bare `*` beside other select items, and positions / output names counting the expanded
+	// columns (grammar.md §8/§10).
+	"query.select_star_items",
+	// FETCH FIRST … ONLY, OFFSET … ROWS, LIMIT ALL / NULL (grammar.md §9).
+	"query.fetch_first",
+	// IS [NOT] TRUE / FALSE / UNKNOWN (grammar.md §66).
+	"expr.is_boolean",
+	// E'…' escape string literals (grammar.md §3).
+	"expr.escape_string",
+	// TRIM([BOTH | LEADING | TRAILING] [chars] FROM s) (grammar.md §67).
+	"func.trim_syntax",
+	// DROP INDEX [IF EXISTS] a, b [CASCADE | RESTRICT] (grammar.md §30).
+	"ddl.drop_index_if_exists",
 	// INSERT INTO t AS alias — the alias replaces the target's reference name in DO UPDATE and
 	// RETURNING (upsert.md §5).
 	"dml.insert_alias",

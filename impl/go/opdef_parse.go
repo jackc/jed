@@ -127,7 +127,7 @@ func (p *parser) expectOperatorSymbol() (string, error) {
 	t := p.peek()
 	sym, ok := operatorSpelling(t)
 	if !ok {
-		return "", newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(t)))
+		return "", newError(SyntaxError, fmt.Sprintf("syntax error at or near \"%s\"", renderToken(t)))
 	}
 	p.advance()
 	return sym, nil
@@ -157,7 +157,7 @@ func (p *parser) parseDefTypeName() (funcParamDecl, error) {
 func (p *parser) defAttributeName() (string, bool, error) {
 	t := p.peek()
 	if !isIdentKind(t.Kind) {
-		return "", false, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(t)))
+		return "", false, newError(SyntaxError, fmt.Sprintf("syntax error at or near \"%s\"", renderToken(t)))
 	}
 	p.advance()
 	name := toLowerASCII(t.Word)
@@ -250,7 +250,7 @@ func (p *parser) parseCreateOperator() (*createOperator, error) {
 			// closed (D8).
 			return nil, newError(FeatureNotSupported, "CREATE OPERATOR ... "+strings.ToUpper(name)+" is not supported")
 		default:
-			return nil, newError(SyntaxError, fmt.Sprintf("operator attribute %q not recognized", name))
+			return nil, newError(SyntaxError, fmt.Sprintf("operator attribute \"%s\" not recognized", name))
 		}
 		if p.peek().Kind != tokComma {
 			break
@@ -266,7 +266,7 @@ func (p *parser) parseCreateOperator() (*createOperator, error) {
 // expectEnd reports 42601 for input after a statement's end.
 func (p *parser) expectEnd() error {
 	if p.peek().Kind != tokEof {
-		return newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(p.peek())))
+		return newError(SyntaxError, fmt.Sprintf("syntax error at or near \"%s\"", renderToken(p.peek())))
 	}
 	return nil
 }
@@ -399,7 +399,7 @@ func (p *parser) parseAggregateArgs() ([]funcParamDecl, int, error) {
 		return nil, 0, err
 	}
 	if at != orderAt {
-		return nil, 0, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(saved[at])))
+		return nil, 0, newError(SyntaxError, fmt.Sprintf("syntax error at or near \"%s\"", renderToken(saved[at])))
 	}
 	p.pos = orderAt + 2 // ORDER BY
 	aggregated, err := list()
@@ -407,7 +407,7 @@ func (p *parser) parseAggregateArgs() ([]funcParamDecl, int, error) {
 		return nil, 0, err
 	}
 	if len(aggregated) == 0 {
-		return nil, 0, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(p.peek())))
+		return nil, 0, newError(SyntaxError, fmt.Sprintf("syntax error at or near \"%s\"", renderToken(p.peek())))
 	}
 	return append(direct, aggregated...), len(direct), nil
 }
@@ -563,7 +563,7 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 			"finalfunc_modify", "sspace", "basetype":
 			return nil, newError(FeatureNotSupported, "CREATE AGGREGATE ... "+strings.ToUpper(name)+" is not supported")
 		default:
-			return nil, newError(SyntaxError, fmt.Sprintf("aggregate attribute %q not recognized", name))
+			return nil, newError(SyntaxError, fmt.Sprintf("aggregate attribute \"%s\" not recognized", name))
 		}
 		if p.peek().Kind != tokComma {
 			break
@@ -596,7 +596,7 @@ func (p *parser) parseDefTextValue() (string, error) {
 		p.advance()
 		return t.Word, nil
 	}
-	return "", newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(t)))
+	return "", newError(SyntaxError, fmt.Sprintf("syntax error at or near \"%s\"", renderToken(t)))
 }
 
 // parseDropAggregate parses DROP AGGREGATE: each aggregate names its argument types (42601 without).
@@ -614,7 +614,7 @@ func (p *parser) parseDropAggregate() (*dropAggregate, error) {
 			return nil, err
 		}
 		if p.peek().Kind != tokLParen {
-			return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(p.peek())))
+			return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near \"%s\"", renderToken(p.peek())))
 		}
 		if p.peekKindAt(1) == tokStar {
 			// name(*): the aggregate of no arguments.
@@ -690,7 +690,7 @@ func (p *parser) parseCreateCast() (*createCast, error) {
 			return nil, err
 		}
 	default:
-		return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(p.peek())))
+		return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near \"%s\"", renderToken(p.peek())))
 	}
 	if cc.Function, err = p.expectIdentifier(); err != nil {
 		return nil, err
@@ -709,7 +709,7 @@ func (p *parser) parseCreateCast() (*createCast, error) {
 		case "implicit":
 			cc.Context = CastImplicit
 		default:
-			return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(p.peek())))
+			return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near \"%s\"", renderToken(p.peek())))
 		}
 		p.advance()
 	}

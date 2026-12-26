@@ -419,20 +419,16 @@ impl Engine {
                 "each UNION query must have the same number of columns".to_string(),
             ));
         }
+        let arms = [
+            WrittenItems::planned(anchor_ast, anchor),
+            WrittenItems::planned(recursive_ast, recursive),
+        ];
         let mut convert: Option<Vec<SetopConvert>> = None;
         for (i, (at, rt)) in a.iter().zip(r.iter()).enumerate() {
             // PostgreSQL reports a column the recursive term changes at the non-recursive term's column.
-            let at_col = plan_query::output_column_location(anchor_ast, i).0;
-            let (unified, _, rc) = self.unify_setop_arms(
-                SetOpKind::Union,
-                anchor_ast,
-                recursive_ast,
-                i,
-                at,
-                rt,
-                parent,
-                ptypes,
-            )?;
+            let at_col = arms[0].location(i).0;
+            let (unified, _, rc) =
+                self.unify_setop_arms(SetOpKind::Union, arms, i, at, rt, parent, ptypes)?;
             // An anchor column converted to the common type (a bare literal beside a typed recursive
             // column) changed its type, so it is the error below.
             if &unified != at {
@@ -655,9 +651,9 @@ pub(crate) fn cte_refs_expr(e: &Expr, shadowed: &[&str], visit: &mut CteRefVisit
         | Expr::TypedLiteral { .. }
         | Expr::Param(_, _) => 0,
         Expr::Row(items, _) | Expr::Array(items, _) => items.iter().map(&mut sub).sum(),
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => sub(base),
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => sub(base),
         // `t.*` is a leaf (a relation name, no sub-expression) — no sublink to recurse into.
-        Expr::QualifiedStar { .. } => 0,
+        Expr::Star(_) | Expr::QualifiedStar { .. } => 0,
         Expr::Subscript { base, subscripts } => {
             sub(base)
                 + subscripts
@@ -672,6 +668,7 @@ pub(crate) fn cte_refs_expr(e: &Expr, shadowed: &[&str], visit: &mut CteRefVisit
         Expr::Unary { operand, .. }
         | Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
+        | Expr::IsBoolean { operand, .. }
         | Expr::JsonCtor { operand, .. } => sub(operand),
         Expr::JsonExists {
             ctx, path, passing, ..

@@ -51,7 +51,7 @@ func (s *snapshot) eraseDecl(typeName string, tm *typeMod) (*erasedDecl, error) 
 	}
 	if element {
 		if tm != nil {
-			return nil, newError(SyntaxError, fmt.Sprintf("type modifier is not allowed for type %q", d.Name))
+			return nil, newError(SyntaxError, fmt.Sprintf("type modifier is not allowed for type \"%s\"", d.Name))
 		}
 		if d.Type.IsArray() {
 			return nil, newError(FeatureNotSupported, fmt.Sprintf(
@@ -64,7 +64,7 @@ func (s *snapshot) eraseDecl(typeName string, tm *typeMod) (*erasedDecl, error) 
 		}, nil
 	}
 	if tm != nil {
-		return nil, newError(SyntaxError, fmt.Sprintf("type modifier is not allowed for type %q", d.Name))
+		return nil, newError(SyntaxError, fmt.Sprintf("type modifier is not allowed for type \"%s\"", d.Name))
 	}
 	name, etm := typeTarget(d.Type, d.Decimal, d.VarcharLen, d.Temporal)
 	return &erasedDecl{
@@ -206,7 +206,7 @@ func domainNotNullError(domain string) error {
 
 // domainCheckError is 23514 for a value failing a domain check.
 func domainCheckError(domain, constraint string) error {
-	return newError(CheckViolation, fmt.Sprintf("value for domain %s violates check constraint %q", domain, constraint)).
+	return newError(CheckViolation, fmt.Sprintf("value for domain %s violates check constraint \"%s\"", domain, constraint)).
 		withDataType(domain).withConstraint(constraint)
 }
 
@@ -245,7 +245,7 @@ func (db *engine) compileDomainCheck(d *domainType, c *domainCheck, params *para
 // validation over every stored value can refresh the recorded type identities.
 func (db *engine) resolveDomainCheck(d *domainType, c *domainCheck, params *paramTypes, refresh bool) (*rExpr, error) {
 	if c.Unparsed {
-		return nil, unparsableError(fmt.Sprintf("check constraint %q of domain %q", c.Name, d.Name))
+		return nil, unparsableError(fmt.Sprintf("check constraint \"%s\" of domain \"%s\"", c.Name, d.Name))
 	}
 	// Checks that cast to each other's domains compile inside one another; a cycle is bounded here
 	// (domain.md §3, cost.md §7b). A plan's walk over a type's structure is bounded by the composite
@@ -294,7 +294,7 @@ func (db *engine) domainPlanInner(ty dataType, du *domainUse, params *paramTypes
 		for {
 			d := snap.domains[cur]
 			if d == nil {
-				return nil, newError(UndefinedObject, fmt.Sprintf("type %q does not exist", cur))
+				return nil, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", cur))
 			}
 			chain = append(chain, d)
 			if len(chain) > len(snap.domains) {

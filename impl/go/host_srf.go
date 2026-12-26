@@ -182,7 +182,7 @@ func (b *EnvironmentBuilder) resolveHostSet(f *HostFunction, entry *hostFuncEntr
 			}
 			for _, p := range f.setColumns[:i] {
 				if p.Name == c.Name {
-					return fail(InvalidFunctionDefinition, fmt.Sprintf("parameter name %q used more than once", c.Name))
+					return fail(InvalidFunctionDefinition, fmt.Sprintf("parameter name \"%s\" used more than once", c.Name))
 				}
 			}
 			sl, err := b.parseHostSlot(c.Type)

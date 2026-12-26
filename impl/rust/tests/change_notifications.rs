@@ -87,6 +87,42 @@ fn commits_report_their_tables() {
 }
 
 #[test]
+fn truncate_lists_the_tables_that_held_rows() {
+    let db = memory();
+    db.attach("a", AttachSource::memory(), false).unwrap();
+    for sql in [
+        "CREATE TABLE t (id i64 PRIMARY KEY, v i64)",
+        "CREATE TABLE u (id serial PRIMARY KEY, t_id i64 REFERENCES t)",
+        "CREATE TABLE e (id i64 PRIMARY KEY)",
+        "CREATE TABLE a.t (id i64 PRIMARY KEY)",
+        "INSERT INTO t VALUES (1, 1)",
+        "INSERT INTO u (t_id) VALUES (1)",
+        "INSERT INTO a.t VALUES (1)",
+    ] {
+        db.execute(sql, &[]).unwrap();
+    }
+    let base = db.data_version("main").unwrap();
+    let attached = db.data_version("a").unwrap();
+    let log = record(&db);
+    // An empty table is not a changed one, and emptying only empty tables is an unchanged commit.
+    db.execute("TRUNCATE e", &[]).unwrap();
+    // CASCADE's table is listed; no schema change.
+    db.execute("TRUNCATE t, e CASCADE", &[]).unwrap();
+    db.execute("TRUNCATE t CASCADE", &[]).unwrap();
+    // A sequence-only commit lists nothing.
+    db.execute("TRUNCATE u RESTART IDENTITY", &[]).unwrap();
+    db.execute("TRUNCATE a.t", &[]).unwrap();
+    assert_eq!(
+        take(&log),
+        vec![
+            format!("main {} t,u", base + 1),
+            format!("main {} -", base + 2),
+            format!("a {} t", attached + 1),
+        ]
+    );
+}
+
+#[test]
 fn sequence_ddl_changes_the_schema_and_its_counter_does_not() {
     let db = memory();
     let base = db.data_version("main").unwrap();

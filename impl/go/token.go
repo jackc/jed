@@ -72,7 +72,7 @@ const (
 	// (spec/design/grammar.md §17).
 	tokFatArrow
 	// TokConcat is the "||" array concatenation operator (a || b). Two "|" scanned greedily; a lone
-	// "|" is a 42601 syntax error (jed has no bitwise-or). spec/design/grammar.md §39.
+	// "|" is a TokOp, the bitwise-or. spec/design/grammar.md §39.
 	tokConcat
 	// TokArrow is the "->" jsonb accessor operator (doc -> 'key' / doc -> 0). "-" then ">", scanned
 	// greedily. See spec/design/json-sql-functions.md §1.
@@ -107,7 +107,7 @@ const (
 	// then "@". spec/design/grammar.md §40.
 	tokContainedBy
 	// TokOverlaps is the "&&" array overlap operator (a && b — do a and b share an element). Two "&"
-	// scanned greedily; a lone "&" is a 42601 syntax error (no bitwise-and). spec/design/grammar.md §40.
+	// scanned greedily; a lone "&" is the bitwise-and operator word. spec/design/grammar.md §40.
 	tokOverlaps
 	// TokStrictlyLeft is the "<<" range strictly-left operator (a << b). Two "<". range-functions.md §3 (RF3).
 	tokStrictlyLeft

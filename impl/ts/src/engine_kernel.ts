@@ -565,6 +565,12 @@ export const ENGINE_KERNEL_BINDERS: ReadonlyMap<string, KernelBinder> = (() => {
     m.set(`${cls}_mod`, arith("mod"));
     m.set(`${cls}_neg`, neg);
     m.set(`${cls}_abs`, sfKernel("abs", null));
+    m.set(`${cls}_and`, sfKernel("bitand", null));
+    m.set(`${cls}_or`, sfKernel("bitor", null));
+    m.set(`${cls}_xor`, sfKernel("bitxor", null));
+    m.set(`${cls}_not`, sfKernel("bitnot", null));
+    m.set(`${cls}_shl`, sfKernel("shl", null));
+    m.set(`${cls}_shr`, sfKernel("shr", null));
     for (const to of ["int16", "int32", "int64"]) {
       if (to === cls) continue;
       // An integer conversion: a cast node at the target class's carrier, whose kernel binding makes
@@ -1478,7 +1484,7 @@ export function resolveEngineKernel(
   if (k === null) {
     throw engineError(
       "undefined_function",
-      `host function ${name}: engine kernel ${JSON.stringify(kname)} does not exist`,
+      `host function ${name}: engine kernel "${kname}" does not exist`,
     );
   }
   if (!k.host && !seeding) throw kernelNotOffered(k, `host function ${name}`);

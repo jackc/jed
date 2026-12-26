@@ -117,6 +117,8 @@ func generatedExprChildren(e *exprNode) []*exprNode {
 		add(&e.IsNullOf.Operand)
 	case exprIsJson:
 		add(&e.IsJsonOf.Operand)
+	case exprIsBool:
+		add(&e.IsBoolOf.Operand)
 	case exprJsonCtor:
 		add(&e.JsonCtorOf.Operand)
 	case exprJsonExists:
@@ -530,19 +532,22 @@ func rawGeneratedTable(table *catTable) *catTable {
 
 // nullPropagating reports whether a generation expression is null-propagating
 // (generated-columns.md §5.3): NULL whenever every column it reads is NULL, by a conservative
-// syntactic rule.
-func nullPropagating(e *exprNode) bool {
+// syntactic rule. columns are its table's.
+func nullPropagating(e *exprNode, columns []catColumn) bool {
+	if _, ok := rowField(e, columns); ok {
+		return true
+	}
 	switch e.Kind {
 	case exprColumn, exprQualifiedColumn:
 		return true
 	case exprCast:
-		return nullPropagating(&e.Cast.Inner)
+		return nullPropagating(&e.Cast.Inner, columns)
 	case exprUnary:
-		return e.Unary.Op == opNeg && nullPropagating(&e.Unary.Operand)
+		return e.Unary.Op == opNeg && nullPropagating(&e.Unary.Operand, columns)
 	case exprBinary:
 		switch e.Binary.Op {
 		case opAdd, opSub, opMul, opDiv, opMod, opEq, opNe, opLt, opGt, opLe, opGe:
-			return nullPropagating(&e.Binary.Lhs) || nullPropagating(&e.Binary.Rhs)
+			return nullPropagating(&e.Binary.Lhs, columns) || nullPropagating(&e.Binary.Rhs, columns)
 		}
 	}
 	return false
@@ -567,30 +572,10 @@ func relAt(s *scope, idx int) *scopeRel {
 	panic("a resolved flat column index is always in range")
 }
 
-// groupKeyNames is the flat index a GROUP BY key's canonical AST names when it is a bare or
-// qualified column of this scope, else -1 — so `GROUP BY t.b` and a select-list `b` name one key
-// (generated-columns.md §5.4).
-func groupKeyNames(s *scope, e exprNode) int {
-	var r resolved
-	var err error
-	switch e.Kind {
-	case exprColumn:
-		r, err = s.resolveBare(e.Column)
-	case exprQualifiedColumn:
-		r, err = s.resolveQualified(e.Qualifier, e.Column)
-	default:
-		return -1
-	}
-	if err != nil || r.level != 0 || r.layered {
-		return -1
-	}
-	return r.index
-}
-
 // resolveVirtualColumn resolves a reference to the virtual generated column at flat idx of the
 // scope level hops out (generated-columns.md §5): its generation expression over the same relation
 // instance, coerced to the column's type and typmod (§5.2), guarded on a NULL-extendable relation
-// (§5.3), under the grouping rule (§5.4).
+// (§5.3), under the grouping rule (§5.4). It is NULL on a RETURNING version the statement never has.
 func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*rExpr, resolvedType, error) {
 	anc := s.ancestor(level)
 	rel := relAt(anc, idx)
@@ -602,15 +587,13 @@ func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*r
 	}
 	snap := s.catalog.readSnap()
 	colRT := resolvedTypeOfCol(col.Type, snap)
-	// The grouping rule (§5.4): a GROUP BY key naming the column reads its slot; otherwise the
-	// column is groupable only through its table's primary key.
+	if rel.absent {
+		return &rExpr{kind: reConstNull}, colRT, nil
+	}
+	// The grouping rule (§5.4): a column that is no GROUP BY key itself (resolveColumnRef) is
+	// groupable only through its table's primary key.
 	sub := &aggCtx{}
 	if level == 0 && ag != nil && ag.collecting {
-		for p, gk := range ag.groupKeyExprs {
-			if gk != nil && groupKeyNames(s, gk.canon) == idx {
-				return &rExpr{kind: reColumn, index: p}, gk.ty, nil
-			}
-		}
 		pkGrouped := len(table.PK) > 0 && rel.cte == nil
 		for _, o := range table.PK {
 			if !slices.Contains(ag.groupKeys, rel.offset+o) {
@@ -622,12 +605,11 @@ func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*r
 		}
 		sub = &aggCtx{collecting: true, groupKeys: ag.groupKeys, groupKeyExprs: ag.groupKeyExprs}
 	}
-	// The body: the relation alone, at its own offset, under its catalog names.
+	// The body: the relation alone, at its own offset, under its catalog names, so no name in the
+	// expression reaches the reading query (§5).
 	body := &scope{
 		catalog:       s.catalog,
 		allowSubquery: true,
-		parent:        anc.parent,
-		ctes:          anc.ctes,
 		grouped:       anc.grouped,
 		groupKeys:     anc.groupKeys,
 		rels:          []scopeRel{{label: table.Name, table: table, offset: rel.offset, db: rel.db}},
@@ -639,16 +621,9 @@ func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*r
 	}
 	tm := columnTypmod(col)
 	ct := resolveColType(col.Type, snap.types, snap.enums)
-	var guard *exprNode
-	if rel.nullable && !nullPropagating(&ge.Expr) {
-		for i := range table.Columns {
-			c := &table.Columns[i]
-			if c.NotNull && !isVirtual(c) {
-				guard = &exprNode{Kind: exprColumn, Column: c.Name}
-				break
-			}
-		}
-		if guard == nil {
+	guard := -1
+	if rel.nullable && !nullPropagating(&ge.Expr, table.Columns) {
+		if guard = presenceColumn(table); guard < 0 {
 			return nil, resolvedType{}, virtualNullExtensionError(col.Name)
 		}
 	}
@@ -666,8 +641,8 @@ func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*r
 		if err != nil {
 			return err
 		}
-		if guard != nil {
-			test, _, err = resolve(bs, *guard, nil, sub, &paramTypes{})
+		if guard >= 0 {
+			test, _, err = resolve(bs, exprNode{Kind: exprColumn, Column: table.Columns[guard].Name}, nil, sub, &paramTypes{})
 		}
 		return err
 	})
@@ -678,10 +653,21 @@ func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*r
 		node = &rExpr{kind: reAssignCoerce, operand: node, assignTy: &ct, assignTm: tm, assignCol: col.Name}
 	}
 	if test != nil {
-		isNull := &rExpr{kind: reIsNull, operand: test}
-		node = &rExpr{kind: reCase, caseArms: []rCaseArm{{cond: isNull, result: &rExpr{kind: reConstNull}}}, caseEls: node}
+		node = nullUnlessPresent(test, node)
 	}
 	return node, colRT, nil
+}
+
+// presenceColumn is the ordinal of table's first NOT NULL column that is not virtual, which only a
+// NULL-extended row leaves NULL (generated-columns.md §5.3), else -1.
+func presenceColumn(table *catTable) int {
+	return slices.IndexFunc(table.Columns, func(c catColumn) bool { return c.NotNull && !isVirtual(&c) })
+}
+
+// nullUnlessPresent is `CASE WHEN presence IS NULL THEN NULL ELSE node END`.
+func nullUnlessPresent(presence, node *rExpr) *rExpr {
+	isNull := &rExpr{kind: reIsNull, operand: presence}
+	return &rExpr{kind: reCase, caseArms: []rCaseArm{{cond: isNull, result: &rExpr{kind: reConstNull}}}, caseEls: node}
 }
 
 // atDepth runs f in top as seen from level scopes below it: each intermediate scope has no
@@ -691,13 +677,6 @@ func atDepth(top *scope, level int, f func(*scope) error) error {
 		return f(top)
 	}
 	return atDepth(&scope{parent: top, catalog: top.catalog, bindings: top.bindings, allowSubquery: true}, level-1, f)
-}
-
-// virtualColumnAST is a qualified reference to the column at flat idx (its relation's label and the
-// column's name), for a key a `*` ordinal names (generated-columns.md §5.4).
-func virtualColumnAST(s *scope, idx int) exprNode {
-	rel := relAt(s, idx)
-	return exprNode{Kind: exprQualifiedColumn, Qualifier: rel.label, Column: rel.table.Columns[idx-rel.offset].Name}
 }
 
 // virtualUDTDetail is PostgreSQL's detail for a virtual column's user-defined type
@@ -765,6 +744,9 @@ func (db *engine) typeNameIsUser(name string) bool {
 // (generated-columns.md §2.3 step 5): a reference to a column of one (or of a domain), or a cast or
 // typed literal to one.
 func (db *engine) exprUsesUserType(e *exprNode, columns []catColumn) bool {
+	if col, ok := rowField(e, columns); ok {
+		e = &col
+	}
 	hit := false
 	switch e.Kind {
 	case exprColumn, exprQualifiedColumn:

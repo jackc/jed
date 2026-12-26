@@ -7,6 +7,7 @@ import type {
   ArrayFuncName,
   EnumFunc,
   EvalEnv,
+  QueryPlan,
   RExpr,
   RSubscript,
   RangeFuncName,
@@ -1312,6 +1313,7 @@ export function exprLocation(e: Expr): number | undefined {
       return exprLocation(e.base);
     case "isNull":
     case "isJson":
+    case "isBool":
       return exprLocation(e.operand);
     case "binary":
     case "isDistinct":
@@ -1387,6 +1389,63 @@ export function outputColumnUnknownItem(q: QueryExpr, i: number): SelectItem | u
     });
   }
   return grouped ? undefined : item;
+}
+
+// STAR_COLUMN stands for one column a star expanded, which is no written item.
+const STAR_COLUMN: SelectItem = { expr: { kind: "qualifiedStar", qualifier: null }, alias: null };
+
+function isStarItem(item: SelectItem): boolean {
+  return item.expr.kind === "qualifiedStar" || item.expr.kind === "fieldStar";
+}
+
+// withOutputItems is q with one select item per output column — a star's several as STAR_COLUMN — so
+// the outputColumn* helpers above may index its list by output column. plan is q's plan. A query with
+// no star beside other items is returned as it is.
+export function withOutputItems(q: QueryExpr, plan: QueryPlan): QueryExpr {
+  if (q.kind === "withExpr" && plan.kind === "with") {
+    return { ...q, body: withOutputItems(q.body, plan.body) };
+  }
+  if (q.kind !== "select" || plan.kind !== "select" || q.items.kind !== "list") return q;
+  if (!q.items.items.some(isStarItem)) return q;
+  const { itemStarts, columnNames } = plan;
+  const items = q.items.items.flatMap((it, i) =>
+    isStarItem(it)
+      ? Array<SelectItem>((itemStarts[i + 1] ?? columnNames.length) - itemStarts[i]!).fill(
+          STAR_COLUMN,
+        )
+      : [it],
+  );
+  return { ...q, items: { kind: "list", items } };
+}
+
+// withOutputWidth is withOutputItems for a query not yet planned that must produce width columns: the
+// items before the first star and after the last one have a known position, and every column between
+// is STAR_COLUMN.
+export function withOutputWidth(q: QueryExpr, width: number): QueryExpr {
+  if (q.kind === "withExpr") return { ...q, body: withOutputWidth(q.body, width) };
+  if (q.kind !== "select" || q.items.kind !== "list") return q;
+  const written = q.items.items;
+  const first = written.findIndex(isStarItem);
+  if (first < 0) return q;
+  const tail = written.slice(written.findLastIndex(isStarItem) + 1);
+  const between = Math.max(0, width - first - tail.length);
+  const items = [
+    ...written.slice(0, first),
+    ...Array<SelectItem>(between).fill(STAR_COLUMN),
+    ...tail,
+  ];
+  return { ...q, items: { kind: "list", items } };
+}
+
+// hasParamBetweenStars reports whether a bare parameter of a plain SELECT's list stands between two
+// stars, where withOutputWidth cannot tell its output column.
+export function hasParamBetweenStars(q: QueryExpr): boolean {
+  if (q.kind === "withExpr") return hasParamBetweenStars(q.body);
+  if (q.kind !== "select" || q.items.kind !== "list") return false;
+  const written = q.items.items;
+  return written
+    .slice(written.findIndex(isStarItem) + 1, written.findLastIndex(isStarItem) + 1)
+    .some((it) => it.expr.kind === "param");
 }
 
 // orderKeyLocation is where an ORDER BY key was written (spec/design/error-fields.md §10.2): an

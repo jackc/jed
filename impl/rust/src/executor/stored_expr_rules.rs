@@ -45,6 +45,7 @@ pub(crate) fn reject_check_structure(e: &Expr, hosts: &ExtensionRegistry) -> Res
         Expr::Unary { operand, .. }
         | Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
+        | Expr::IsBoolean { operand, .. }
         | Expr::JsonCtor { operand, .. } => reject_check_structure(operand, hosts),
         Expr::JsonExists {
             ctx, path, passing, ..
@@ -87,12 +88,12 @@ pub(crate) fn reject_check_structure(e: &Expr, hosts: &ExtensionRegistry) -> Res
         Expr::Row(items, _) | Expr::Array(items, _) => items
             .iter()
             .try_for_each(|x| reject_check_structure(x, hosts)),
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => {
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => {
             reject_check_structure(base, hosts)
         }
         // `t.*` cannot syntactically reach a CHECK expression (it is a select-item-only shape —
         // `CHECK (t.*)` is a 42601 in the parser); accept it structurally for exhaustiveness.
-        Expr::QualifiedStar { .. } => Ok(()),
+        Expr::Star(_) | Expr::QualifiedStar { .. } => Ok(()),
         Expr::Subscript { base, subscripts } => {
             reject_check_structure(base, hosts)?;
             subscripts
@@ -180,6 +181,7 @@ pub(crate) fn reject_default_structure(e: &Expr, hosts: &ExtensionRegistry) -> R
         Expr::Unary { operand, .. }
         | Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
+        | Expr::IsBoolean { operand, .. }
         | Expr::JsonCtor { operand, .. } => reject_default_structure(operand, hosts),
         Expr::JsonExists {
             ctx, path, passing, ..
@@ -222,12 +224,12 @@ pub(crate) fn reject_default_structure(e: &Expr, hosts: &ExtensionRegistry) -> R
         Expr::Row(items, _) | Expr::Array(items, _) => items
             .iter()
             .try_for_each(|x| reject_default_structure(x, hosts)),
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => {
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => {
             reject_default_structure(base, hosts)
         }
         // `t.*` cannot syntactically reach a DEFAULT expression (select-item-only); accept
         // structurally for exhaustiveness.
-        Expr::QualifiedStar { .. } => Ok(()),
+        Expr::Star(_) | Expr::QualifiedStar { .. } => Ok(()),
         Expr::Subscript { base, subscripts } => {
             reject_default_structure(base, hosts)?;
             subscripts
@@ -273,6 +275,18 @@ pub(crate) fn reject_default_structure(e: &Expr, hosts: &ExtensionRegistry) -> R
     }
 }
 
+/// The column a stored expression's node `e` names, `columns` being those of its one relation: a bare or
+/// qualified name, or a field of the relation's whole row, which is the column (grammar.md §15).
+pub(crate) fn named_column<'e>(e: &'e Expr, columns: &[Column]) -> Option<&'e str> {
+    match e {
+        Expr::Column(name, _) | Expr::QualifiedColumn { name, .. } => Some(name),
+        Expr::FieldAccess { base, field } => base
+            .whole_row_label(|n| columns.iter().any(|c| c.name == n))
+            .map(|_| field.as_str()),
+        _ => None,
+    }
+}
+
 /// The distinct columns a CHECK expression references, as indices into `columns` — the input
 /// to PG's auto-naming rule (constraints.md §4.3: exactly one distinct column →
 /// `<table>_<col>_check`). Resolution already validated every reference, so an unknown name
@@ -286,15 +300,22 @@ pub(crate) fn check_referenced_columns(e: &Expr, columns: &[Column]) -> Vec<usiz
                 out.push(i);
             }
         };
+        if let Some(name) = named_column(e, columns) {
+            return note(name);
+        }
         match e {
-            Expr::Column(name, _) | Expr::QualifiedColumn { name, .. } => note(name),
-            Expr::Literal(_, _) | Expr::TypedLiteral { .. } | Expr::Param(_, _) => {}
+            Expr::Column(..)
+            | Expr::QualifiedColumn { .. }
+            | Expr::Literal(_, _)
+            | Expr::TypedLiteral { .. }
+            | Expr::Param(_, _) => {}
             Expr::Cast { inner, .. }
             | Expr::Collate { inner, .. }
             | Expr::Extract { source: inner, .. } => walk(inner, columns, out),
             Expr::Unary { operand, .. }
             | Expr::IsNull { operand, .. }
             | Expr::IsJson { operand, .. }
+            | Expr::IsBoolean { operand, .. }
             | Expr::JsonCtor { operand, .. } => walk(operand, columns, out),
             Expr::JsonExists {
                 ctx, path, passing, ..
@@ -376,9 +397,11 @@ pub(crate) fn check_referenced_columns(e: &Expr, columns: &[Column]) -> Vec<usiz
                     walk(it, columns, out);
                 }
             }
-            Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => walk(base, columns, out),
+            Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => {
+                walk(base, columns, out)
+            }
             // `t.*` cannot appear in a CHECK expression (select-item-only); no columns to note.
-            Expr::QualifiedStar { .. } => {}
+            Expr::Star(_) | Expr::QualifiedStar { .. } => {}
             Expr::Subscript { base, subscripts } => {
                 walk(base, columns, out);
                 for e in subscripts.iter().flat_map(subscript_spec_exprs) {
@@ -430,6 +453,7 @@ pub(crate) fn index_expr_first_param(e: &Expr) -> Option<u32> {
         | Expr::QualifiedColumn { .. }
         | Expr::Literal(_, _)
         | Expr::TypedLiteral { .. }
+        | Expr::Star(_)
         | Expr::QualifiedStar { .. } => None,
         Expr::ScalarSubquery(_, _)
         | Expr::ArraySubquery(_, _)
@@ -442,9 +466,10 @@ pub(crate) fn index_expr_first_param(e: &Expr) -> Option<u32> {
         | Expr::Unary { operand: inner, .. }
         | Expr::IsNull { operand: inner, .. }
         | Expr::IsJson { operand: inner, .. }
+        | Expr::IsBoolean { operand: inner, .. }
         | Expr::JsonCtor { operand: inner, .. }
         | Expr::FieldAccess { base: inner, .. }
-        | Expr::FieldStar { base: inner } => index_expr_first_param(inner),
+        | Expr::FieldStar { base: inner, .. } => index_expr_first_param(inner),
         Expr::JsonExists {
             ctx, path, passing, ..
         }
@@ -523,6 +548,7 @@ pub(crate) fn index_expr_has_subquery(e: &Expr) -> bool {
         | Expr::Literal(_, _)
         | Expr::TypedLiteral { .. }
         | Expr::Param(_, _)
+        | Expr::Star(_)
         | Expr::QualifiedStar { .. } => false,
         Expr::Cast { inner, .. }
         | Expr::Collate { inner, .. }
@@ -530,9 +556,10 @@ pub(crate) fn index_expr_has_subquery(e: &Expr) -> bool {
         | Expr::Unary { operand: inner, .. }
         | Expr::IsNull { operand: inner, .. }
         | Expr::IsJson { operand: inner, .. }
+        | Expr::IsBoolean { operand: inner, .. }
         | Expr::JsonCtor { operand: inner, .. }
         | Expr::FieldAccess { base: inner, .. }
-        | Expr::FieldStar { base: inner } => index_expr_has_subquery(inner),
+        | Expr::FieldStar { base: inner, .. } => index_expr_has_subquery(inner),
         Expr::JsonExists {
             ctx, path, passing, ..
         }

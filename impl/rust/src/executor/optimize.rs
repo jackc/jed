@@ -45,7 +45,7 @@ fn inventory_join_scan_candidates<'a>(
     candidates.retain(|c| {
         // A WHERE that admits a NULL-extended row cannot justify hiding a
         // real match. Keep partial-index proofs separate from ON (indexes.md §9.3).
-        if rel.nullable
+        if rel.presence.nullable()
             && plan.filter.get().is_some()
             && !c.identity.index_name.is_empty()
             && let Some(idx) = rel
@@ -1942,7 +1942,7 @@ fn hash_join_leaf(expr: &RExpr) -> bool {
     matches!(
         expr,
         RExpr::Column(_)
-            | RExpr::ConstInt(_)
+            | RExpr::ConstInt(..)
             | RExpr::ConstBool(_)
             | RExpr::ConstText(_)
             | RExpr::ConstBpchar(_)

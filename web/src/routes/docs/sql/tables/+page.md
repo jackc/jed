@@ -23,6 +23,10 @@ INSERT INTO issue_tags VALUES (ARRAY['red', 'blue']);`;
 
 	const narrowLabels = `ALTER TABLE issue_tags ALTER COLUMN tags TYPE varchar(3)[];`;
 
+	const joinedUpdate = `UPDATE project_budget AS b SET balance = b.balance - e.amount
+FROM expense e WHERE e.budget_id = b.id
+RETURNING b.id, old.balance AS before, new.balance AS after, e.amount;`;
+
 	const unicodeEscapeDemo = `SELECT U&'caf\\00e9' AS U&"n\\00e4me",
        U&'d!0061t!+000061' UESCAPE '!' AS decoded;`;
 </script>
@@ -223,6 +227,9 @@ A column with no declared default takes `NULL`, so the ordinary `NOT NULL` check
 Expression defaults are evaluated separately for each inserted or updated row; in an upsert, a
 `DEFAULT` assignment is evaluated only for rows the `DO UPDATE` actually updates, so a sequence-backed
 default advances only for those.
+
+An array or range column takes a default too: `tags text[] NOT NULL DEFAULT '{}'`,
+`steps int[] DEFAULT ARRAY[1, 2]`, `during daterange DEFAULT daterange('2024-01-01', NULL)`.
 
 ## Expressions in VALUES
 
@@ -593,6 +600,34 @@ UPDATE project_budget SET balance = balance + 25
 A conflict on a constraint *other* than the arbiter still raises `23505`, and a single statement whose
 proposed row conflicts with a row that same statement already inserted or updated raises `21000`.
 The whole statement is all-or-nothing.
+
+## Changing rows from another table
+
+`UPDATE … FROM` and `DELETE … USING` join the target to other tables, subqueries or CTEs. Put the join
+condition in `WHERE`. The target may take an alias, which then replaces its name.
+
+<LiveSql demo="joinedUpdate" {seed} query={joinedUpdate} rows={4} />
+
+A target row that matches several source rows is changed once, from the first match in source order.
+Aggregate the source first when every match should count:
+`FROM (SELECT budget_id, sum(amount) AS spent FROM expense GROUP BY budget_id) e`. `RETURNING *` lists
+the target's columns, then the source's.
+
+```sql
+DELETE FROM expense USING project_budget b
+WHERE b.id = expense.budget_id AND b.balance = 0;
+```
+
+## Emptying a table with `TRUNCATE`
+
+`TRUNCATE expense` removes every row and keeps the table, its indexes and its constraints. A table that
+another table references cannot be truncated alone (`0A000`): name both, or add `CASCADE` to empty the
+referencing tables too. `RESTART IDENTITY` also resets the tables' `serial` and identity counters. A
+rollback brings the rows back. It needs the `DELETE` privilege.
+
+```sql
+TRUNCATE project_budget, expense RESTART IDENTITY;
+```
 
 ## Synchronizing a table with `MERGE`
 

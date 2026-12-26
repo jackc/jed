@@ -52,12 +52,8 @@ func foldNode(db *engine, e *rExpr) {
 	if e.caseEls != nil {
 		foldNode(db, e.caseEls)
 	}
-	for i := range e.subs {
-		for _, b := range []*rExpr{e.subs[i].index, e.subs[i].lower, e.subs[i].upper} {
-			if b != nil {
-				foldNode(db, b)
-			}
-		}
+	for _, b := range subscriptBounds(e) {
+		foldNode(db, b)
 	}
 	if e.kind == reInList {
 		foldInList(db, e)
@@ -83,7 +79,11 @@ func foldSelf(db *engine, e *rExpr) {
 		charged := prep != nil && prep.charged
 		v, err := e.eval(nil, env, m)
 		if err == nil && !foldReservedScalar(m) && foldValueInDomain(v) && foldSizeOK(e, v) {
-			*e = *valueToRExpr(v)
+			c := valueToRExpr(v)
+			if c.kind == reConstInt {
+				c.result = foldedIntType(e)
+			}
+			*e = *c
 			return
 		}
 		if prep != nil {
@@ -92,6 +92,37 @@ func foldSelf(db *engine, e *rExpr) {
 	}
 	foldConnective(e)
 	pruneArms(e)
+}
+
+// foldedIntType is the type of the integer constant e folds to, where the node or its operands carry
+// it, else scalarNone. CASE, COALESCE and GREATEST / LEAST take the widest of their operands'.
+func foldedIntType(e *rExpr) scalarType {
+	switch e.kind {
+	case reCast, reNeg, reArith, reScalarFunc:
+		return e.result
+	case reCase:
+		operands := []*rExpr{e.caseEls}
+		for _, arm := range e.caseArms {
+			operands = append(operands, arm.result)
+		}
+		return widestIntType(operands)
+	case reCoalesce, reGreatestLeast:
+		return widestIntType(e.sargs)
+	}
+	return scalarNone
+}
+
+func widestIntType(operands []*rExpr) scalarType {
+	widest := scalarNone
+	for _, o := range operands {
+		if o == nil || o.kind != reConstInt || o.result == scalarNone {
+			continue
+		}
+		if widest == scalarNone || o.result.Rank() > widest.Rank() {
+			widest = o.result
+		}
+	}
+	return widest
 }
 
 // foldInList folds a reInList (its operands already folded) exactly as its left-deep OR chain folds

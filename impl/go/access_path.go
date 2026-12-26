@@ -2570,8 +2570,8 @@ func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 			return false
 		}
 	}
-	for _, s := range e.subs {
-		if !rexprAvailable(s.index, colOK, outer) || !rexprAvailable(s.lower, colOK, outer) || !rexprAvailable(s.upper, colOK, outer) {
+	for _, b := range subscriptBounds(e) {
+		if !rexprAvailable(b, colOK, outer) {
 			return false
 		}
 	}
@@ -4192,7 +4192,8 @@ func (m exprComparison) equal(a, b *rExpr) bool {
 	case reColumn:
 		return a.index == b.index+m.offset
 	case reConstInt:
-		return a.cInt == b.cInt
+		// The type too: `1` and `1::i64` are different constants.
+		return a.cInt == b.cInt && a.result == b.result
 	case reConstBool:
 		return a.cBool == b.cBool
 	case reConstText:
@@ -4202,7 +4203,7 @@ func (m exprComparison) equal(a, b *rExpr) bool {
 	// Each call representation identifies the operation. All of them
 	// compare their ordered arguments below, including nested calls.
 	case reScalarFunc:
-		if a.sfunc != b.sfunc || m.indexKey && a.result != b.result {
+		if a.sfunc != b.sfunc || a.result != b.result {
 			return false
 		}
 	case reHostFunc:
@@ -4232,7 +4233,8 @@ func (m exprComparison) equal(a, b *rExpr) bool {
 			return false
 		}
 	case reArith:
-		return a.op == b.op &&
+		// The result type too: an i32 sum raises where an i64 one does not.
+		return a.op == b.op && a.result == b.result &&
 			m.equal(a.lhs, b.lhs) &&
 			m.equal(a.rhs, b.rhs)
 	case reCast:
@@ -4257,6 +4259,8 @@ func (m exprComparison) equal(a, b *rExpr) bool {
 		return m.equal(a.lhs, b.lhs) && m.equal(a.rhs, b.rhs)
 	case reIsNull:
 		return a.negated == b.negated && m.equal(a.operand, b.operand)
+	case reIsBool:
+		return a.boolTest == b.boolTest && a.negated == b.negated && m.equal(a.operand, b.operand)
 	default:
 		return false
 	}
@@ -4941,8 +4945,10 @@ func (db *engine) windowTopNEligible(plan *selectPlan) bool {
 // the outer pkOrdered scan (so the window's "preceding" is the scan's preceding — the sort is a
 // no-op); and a backward plan/frame.
 //
-//   - row_number / rank / dense_rank / lag → backward (position, earlier-peer count, or a look-BACK
-//     offset); never depend on later rows or the total partition size.
+//   - row_number / rank / dense_rank → backward (position or earlier-peer count); never depend on
+//     later rows or the total partition size.
+//   - lag → backward when its offset is absent or a non-negative (or NULL) constant; an offset read
+//     from the row, or a negative one, may look forward.
 //   - an aggregate / first_value / last_value / nth_value window → backward iff its FRAME does not
 //     look forward (frameBackwardSafe): the frame END must be UNBOUNDED PRECEDING / PRECEDING /
 //     CURRENT ROW, and a RANGE/GROUPS CURRENT-ROW end (which spans the current PEER GROUP) is safe
@@ -4959,8 +4965,14 @@ func (db *engine) windowSpecPrefixSafe(spec *windowSpec, plan *selectPlan, table
 	}
 	unique := len(spec.order) >= len(table.PKIndices()) // order covers the full (unique) PK ⇒ singleton peer groups
 	switch spec.plan {
-	case planRowNumber, planRank, planDenseRank, planLag:
+	case planRowNumber, planRank, planDenseRank:
 		return true
+	case planLag:
+		if len(spec.args) < 2 {
+			return true
+		}
+		off := spec.args[1]
+		return off.kind == reConstNull || off.kind == reConstInt && off.cInt >= 0
 	case planAgg, planFirstValue, planLastValue, planNthValue:
 		return frameBackwardSafe(spec.frame, unique)
 	default:

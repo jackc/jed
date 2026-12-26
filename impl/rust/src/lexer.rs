@@ -460,8 +460,9 @@ fn lex_raw(sql: &str, starts: &mut Vec<usize>, tok_start: &mut usize) -> Result<
             }
             b'\'' => {
                 // Single-quoted string literal (the `text` type). `''` is an embedded
-                // single quote; backslash is an ordinary character (no C-style escapes —
-                // standard_conforming_strings, spec/design/types.md §11). The input is
+                // single quote; backslash is an ordinary character
+                // (standard_conforming_strings, spec/design/types.md §11 — only an `E'…'` token
+                // reads escapes). The input is
                 // valid UTF-8 and `'` is ASCII (never a UTF-8 continuation byte), so
                 // copying raw bytes between quotes preserves UTF-8 validity.
                 i += 1; // consume the opening quote
@@ -492,6 +493,13 @@ fn lex_raw(sql: &str, starts: &mut Vec<usize>, tok_start: &mut usize) -> Result<
                 let s = String::from_utf8(buf)
                     .map_err(|_| syntax("invalid UTF-8 in quoted identifier".to_string()))?;
                 tokens.push(Token::QuotedIdent(s));
+            }
+            b'e' | b'E' if bytes.get(i + 1) == Some(&b'\'') => {
+                // An escape string constant `E'…'` (grammar.md §3), decoded here: downstream it is a
+                // plain text literal, so stored text renders the decoded value.
+                i += 2; // consume `E` and the opening quote
+                let s = scan_escape_body(bytes, &mut i, tok_start)?;
+                tokens.push(Token::Str(s));
             }
             b'u' | b'U'
                 if bytes.get(i + 1) == Some(&b'&')
@@ -597,7 +605,9 @@ fn lex_raw(sql: &str, starts: &mut Vec<usize>, tok_start: &mut usize) -> Result<
                 tokens.push(Token::Word(sql[start..i].to_ascii_lowercase()));
             }
             _ => {
-                return Err(syntax(format!("unexpected character '{}'", c as char)));
+                // The whole character, not its first UTF-8 byte.
+                let ch = sql[i..].chars().next().expect("a character starts here");
+                return Err(syntax(format!("unexpected character '{ch}'")));
             }
         }
     }
@@ -630,6 +640,119 @@ fn scan_quoted_body(bytes: &[u8], i: &mut usize, quote: u8) -> Option<Vec<u8>> {
             buf.push(b);
             *i += 1;
         }
+    }
+}
+
+/// Scan and decode the body of an `E'…'` constant from `bytes[*i..]` (just past the opening quote)
+/// through its closing quote — PostgreSQL's `xe` / `xeu` scanner states (grammar.md §3). The byte
+/// escapes (`\ooo`, `\xhh`) write bytes, so the decoded body is checked as UTF-8 text (22021). An
+/// error in a `\u` / `\U` escape sets `*tok_start` to that escape, or to what follows a high
+/// surrogate that no low one completes.
+fn scan_escape_body(bytes: &[u8], i: &mut usize, tok_start: &mut usize) -> Result<String> {
+    let unterminated = || syntax("unterminated string literal".to_string());
+    let mut out: Vec<u8> = Vec::new();
+    // A high surrogate awaiting its low one, else 0.
+    let mut pair_first: u32 = 0;
+    loop {
+        let at = *i;
+        let next = bytes.get(at + 1).copied();
+        let unicode = bytes.get(at) == Some(&b'\\') && matches!(next, Some(b'u' | b'U'));
+        if pair_first != 0 && !unicode {
+            *tok_start = at;
+            return Err(syntax("invalid Unicode surrogate pair".to_string()));
+        }
+        let c = *bytes.get(at).ok_or_else(unterminated)?;
+        if c == b'\'' {
+            if next == Some(b'\'') {
+                out.push(b'\'');
+                *i += 2;
+                continue;
+            }
+            *i += 1; // consume the closing quote
+            return crate::executor::decode_utf8_text(&out);
+        }
+        if c != b'\\' {
+            out.push(c);
+            *i += 1;
+            continue;
+        }
+        let e = next.ok_or_else(unterminated)?;
+        *i += 2; // consume the backslash and the character after it
+        match e {
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0C),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'v' => out.push(0x0B),
+            b'0'..=b'7' => {
+                // Up to three octal digits, modulo 256.
+                *i = at + 1;
+                let mut v = 0u32;
+                while *i < at + 4
+                    && let Some(d @ b'0'..=b'7') = bytes.get(*i)
+                {
+                    v = v * 8 + u32::from(d - b'0');
+                    *i += 1;
+                }
+                out.push(v as u8);
+            }
+            b'x' if bytes.get(*i).is_some_and(u8::is_ascii_hexdigit) => {
+                let (v, len) = match hex_digits(bytes, *i, 2) {
+                    Some(v) => (v, 2),
+                    None => (hex_digits(bytes, *i, 1).expect("a hex digit"), 1),
+                };
+                out.push(v as u8);
+                *i += len;
+            }
+            b'u' | b'U' => {
+                let len = if e == b'u' { 4 } else { 8 };
+                let cp = escaped_code_point(bytes, *i, len, &mut pair_first).inspect_err(|_| {
+                    *tok_start = at;
+                })?;
+                if let Some(ch) = cp {
+                    out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
+                }
+                *i += len;
+            }
+            // Any other character stands for itself (the lead byte of a multi-byte one; the rest
+            // follow as ordinary bytes).
+            _ => out.push(e),
+        }
+    }
+}
+
+/// The character of a `\u` / `\U` escape whose `len` hex digits start at `bytes[at]`, or `None` for a
+/// high surrogate, left in `pair_first` for the escape after it to complete.
+fn escaped_code_point(
+    bytes: &[u8],
+    at: usize,
+    len: usize,
+    pair_first: &mut u32,
+) -> Result<Option<char>> {
+    let Some(mut cp) = hex_digits(bytes, at, len) else {
+        return Err(EngineError::new(
+            SqlState::InvalidEscapeSequence,
+            "invalid Unicode escape".to_string(),
+        )
+        .with_hint(Some(
+            "Unicode escapes must be \\uXXXX or \\UXXXXXXXX.".to_string(),
+        )));
+    };
+    let is_low = (0xDC00..=0xDFFF).contains(&cp);
+    if is_low != (*pair_first != 0) {
+        return Err(syntax("invalid Unicode surrogate pair".to_string()));
+    }
+    if is_low {
+        cp = (((*pair_first & 0x3FF) << 10) | (cp & 0x3FF)) + 0x10000;
+        *pair_first = 0;
+    } else if (0xD800..=0xDBFF).contains(&cp) {
+        *pair_first = cp;
+        return Ok(None);
+    }
+    match char::from_u32(cp) {
+        Some(ch) if cp != 0 => Ok(Some(ch)),
+        _ => Err(syntax("invalid Unicode escape value".to_string())),
     }
 }
 

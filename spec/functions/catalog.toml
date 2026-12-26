@@ -178,7 +178,7 @@ volatility     = "immutable"
 #                 window / a set operation's row match (planner.md §3.2). NAME-level.
 # commutator      OPTIONAL symbol (binary operators — PostgreSQL's COMMUTATOR): the operator `c` with
 #                 `a op b` ≡ `b c a`. A row with arg_families [L, R] names a row of symbol `c` with
-#                 arg_families [R, L] (verify.rb); overloads sharing a symbol agree. The planner
+#                 arg_families [R, L] (verify.rb); boolean overloads sharing a symbol agree. The planner
 #                 reads it wherever it turns `const op col` into `col c const` — a B-tree bound, the
 #                 estimator, statistics, the implication prover, a GIN or GiST bound
 #                 (builtin-registration.md §3.3 item 6). Absent ⇒ none. Codegen'd into
@@ -1704,6 +1704,150 @@ result         = "promoted"
 null           = "propagates"
 precedence     = 60
 errors         = ["22003"]
+
+# --- bitwise operators (integer) ---------------------------------------------
+# PostgreSQL's & (AND), | (OR), # (XOR), ~ (NOT), << and >> over the integers, on two's-complement
+# values (../design/functions.md §2.1). All sit at the "any other operator" rung. A mixed pair of
+# & | # computes at the wider width. A shift keeps its left operand's type and takes an i32 count
+# (an i64 count is 42883, as in PostgreSQL), of which only the low bits matter: count & 31 for i16
+# and i32, count & 63 for i64. >> is arithmetic (it copies the sign). Nothing overflows: bits
+# shifted out are dropped. Internal names differ from the bit_and / bit_or / bit_xor aggregates.
+
+[[operator]]
+volatility     = "immutable"
+name           = "bitand"
+symbol         = "&"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_resolution = "none"
+result         = "promoted"
+null           = "propagates"
+precedence     = 37
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "bitor"
+symbol         = "|"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_resolution = "none"
+result         = "promoted"
+null           = "propagates"
+precedence     = 37
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "bitxor"
+symbol         = "#"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_resolution = "none"
+result         = "promoted"
+null           = "propagates"
+precedence     = 37
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "bitnot"
+symbol         = "~"
+kind           = "arithmetic"
+arity          = 1
+arg_families   = ["integer"]
+arg_resolution = "none"
+result         = "promoted"
+null           = "propagates"
+precedence     = 37
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "shl"
+symbol         = "<<"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_types      = ["i16", "i32"]
+arg_resolution = "none"
+result         = "i16"
+null           = "propagates"
+precedence     = 37
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "shl"
+symbol         = "<<"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_types      = ["i32", "i32"]
+arg_resolution = "none"
+result         = "i32"
+null           = "propagates"
+precedence     = 37
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "shl"
+symbol         = "<<"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_types      = ["i64", "i32"]
+arg_resolution = "none"
+result         = "i64"
+null           = "propagates"
+precedence     = 37
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "shr"
+symbol         = ">>"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_types      = ["i16", "i32"]
+arg_resolution = "none"
+result         = "i16"
+null           = "propagates"
+precedence     = 37
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "shr"
+symbol         = ">>"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_types      = ["i32", "i32"]
+arg_resolution = "none"
+result         = "i32"
+null           = "propagates"
+precedence     = 37
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "shr"
+symbol         = ">>"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_types      = ["i64", "i32"]
+arg_resolution = "none"
+result         = "i64"
+null           = "propagates"
+precedence     = 37
+errors         = []
 
 # --- arithmetic operators (decimal) ------------------------------------------
 # The decimal-family OVERLOAD of the arithmetic operators. Computation is EXACT in limbs;
@@ -7552,6 +7696,51 @@ column         = "generate_series"
 column_source  = "function"
 null           = "empty_on_null"
 errors         = ["22023"]
+
+# generate_series over instants (functions.md §10): timestamp and timestamptz, always with an interval
+# step. Each element is the previous plus the step by the operator timestamp[tz] + interval, so a
+# timestamptz series steps by calendar in the session zone, or in the named zone of the 4-argument
+# form. A zero step or an infinite one is 22023.
+[[set_returning]]
+name           = "generate_series"
+kind           = "set_returning"
+surface        = "generate_series"
+arity          = 3
+arg_families   = ["timestamp", "timestamp", "interval"]
+arg_resolution = "none"
+result         = "timestamp"
+column         = "generate_series"
+column_source  = "function"
+null           = "empty_on_null"
+errors         = ["22008", "22023"]
+
+[[set_returning]]
+name           = "generate_series"
+kind           = "set_returning"
+surface        = "generate_series"
+arity          = 3
+arg_families   = ["timestamptz", "timestamptz", "interval"]
+arg_resolution = "none"
+result         = "timestamptz"
+column         = "generate_series"
+column_source  = "function"
+null           = "empty_on_null"
+volatility     = "stable"
+errors         = ["22008", "22023"]
+
+[[set_returning]]
+name           = "generate_series"
+kind           = "set_returning"
+surface        = "generate_series"
+arity          = 4
+arg_families   = ["timestamptz", "timestamptz", "interval", "text"]
+arg_resolution = "none"
+result         = "timestamptz"
+column         = "generate_series"
+column_source  = "function"
+null           = "empty_on_null"
+volatility     = "stable"
+errors         = ["22008", "22023"]
 
 # unnest(anyarray) → setof anyelement (AF3 — array-functions.md §9). The SRF analogue of the
 # polymorphic array functions: the `anyarray` arg binds ELEM := its element type and the produced

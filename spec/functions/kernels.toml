@@ -488,6 +488,298 @@ errors = ["22003"]
 cost = "operator_eval"
 builtin = [{ name = "abs", args = ["i64"] }]
 
+# Bitwise operators (../design/functions.md §2.1): total functions over two's-complement values. The
+# binary & | # kernels take the narrower classes' values as the arithmetic kernels do; a shift's
+# result has its left operand's class, its count is an int32 masked to the width.
+
+# int16_and: the bitwise AND.
+[[kernel]]
+name = "int16_and"
+args = [{ classes = ["int16"] }, { classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitand", args = ["i16", "i16"] },
+]
+
+# int16_or: the bitwise OR.
+[[kernel]]
+name = "int16_or"
+args = [{ classes = ["int16"] }, { classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitor", args = ["i16", "i16"] },
+]
+
+# int16_xor: the bitwise exclusive OR.
+[[kernel]]
+name = "int16_xor"
+args = [{ classes = ["int16"] }, { classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitxor", args = ["i16", "i16"] },
+]
+
+# int16_not: the bitwise complement.
+[[kernel]]
+name = "int16_not"
+args = [{ classes = ["int16"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitnot", args = ["i16"] },
+]
+
+# int16_shl: a shifted left by count & 31, the bits past the width dropped.
+[[kernel]]
+name = "int16_shl"
+args = [{ classes = ["int16"] }, { classes = ["int32"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "shl", args = ["i16", "i32"] },
+]
+
+# int16_shr: a shifted right by count & 31, the sign copied in.
+[[kernel]]
+name = "int16_shr"
+args = [{ classes = ["int16"] }, { classes = ["int32"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "shr", args = ["i16", "i32"] },
+]
+
+# int32_and: the bitwise AND.
+[[kernel]]
+name = "int32_and"
+args = [{ classes = ["int16", "int32"] }, { classes = ["int16", "int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitand", args = ["i16", "i32"] },
+  { name = "bitand", args = ["i32", "i16"] },
+  { name = "bitand", args = ["i32", "i32"] },
+]
+
+# int32_or: the bitwise OR.
+[[kernel]]
+name = "int32_or"
+args = [{ classes = ["int16", "int32"] }, { classes = ["int16", "int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitor", args = ["i16", "i32"] },
+  { name = "bitor", args = ["i32", "i16"] },
+  { name = "bitor", args = ["i32", "i32"] },
+]
+
+# int32_xor: the bitwise exclusive OR.
+[[kernel]]
+name = "int32_xor"
+args = [{ classes = ["int16", "int32"] }, { classes = ["int16", "int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitxor", args = ["i16", "i32"] },
+  { name = "bitxor", args = ["i32", "i16"] },
+  { name = "bitxor", args = ["i32", "i32"] },
+]
+
+# int32_not: the bitwise complement.
+[[kernel]]
+name = "int32_not"
+args = [{ classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitnot", args = ["i32"] },
+]
+
+# int32_shl: a shifted left by count & 31, the bits past the width dropped.
+[[kernel]]
+name = "int32_shl"
+args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "shl", args = ["i32", "i32"] },
+]
+
+# int32_shr: a shifted right by count & 31, the sign copied in.
+[[kernel]]
+name = "int32_shr"
+args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "shr", args = ["i32", "i32"] },
+]
+
+# int64_and: the bitwise AND.
+[[kernel]]
+name = "int64_and"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitand", args = ["i16", "i64"] },
+  { name = "bitand", args = ["i32", "i64"] },
+  { name = "bitand", args = ["i64", "i16"] },
+  { name = "bitand", args = ["i64", "i32"] },
+  { name = "bitand", args = ["i64", "i64"] },
+]
+
+# int64_or: the bitwise OR.
+[[kernel]]
+name = "int64_or"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitor", args = ["i16", "i64"] },
+  { name = "bitor", args = ["i32", "i64"] },
+  { name = "bitor", args = ["i64", "i16"] },
+  { name = "bitor", args = ["i64", "i32"] },
+  { name = "bitor", args = ["i64", "i64"] },
+]
+
+# int64_xor: the bitwise exclusive OR.
+[[kernel]]
+name = "int64_xor"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitxor", args = ["i16", "i64"] },
+  { name = "bitxor", args = ["i32", "i64"] },
+  { name = "bitxor", args = ["i64", "i16"] },
+  { name = "bitxor", args = ["i64", "i32"] },
+  { name = "bitxor", args = ["i64", "i64"] },
+]
+
+# int64_not: the bitwise complement.
+[[kernel]]
+name = "int64_not"
+args = [{ classes = ["int64"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "bitnot", args = ["i64"] },
+]
+
+# int64_shl: a shifted left by count & 63, the bits past the width dropped.
+[[kernel]]
+name = "int64_shl"
+args = [{ classes = ["int64"] }, { classes = ["int32"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "shl", args = ["i64", "i32"] },
+]
+
+# int64_shr: a shifted right by count & 63, the sign copied in.
+[[kernel]]
+name = "int64_shr"
+args = [{ classes = ["int64"] }, { classes = ["int32"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [
+  { name = "shr", args = ["i64", "i32"] },
+]
+
 # --- integer conversions ---------------------------------------------------
 # One kernel per ordered pair of integer classes: the arms of casts.toml's integer casts, which a
 # cast names directly (NewEngineKernelCast, builtin-registration.md §3.5 item 3) where the preloaded

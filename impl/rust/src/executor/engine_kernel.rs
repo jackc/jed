@@ -121,6 +121,78 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
     ("int16_mod", Binder::Arith(ArithOp::Mod)),
     ("int16_neg", Binder::Neg),
     ("int16_abs", Binder::Scalar(ScalarFunc::Abs, None)),
+    (
+        "int16_and",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::And), None),
+    ),
+    (
+        "int16_or",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Or), None),
+    ),
+    (
+        "int16_xor",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Xor), None),
+    ),
+    (
+        "int16_not",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Not), None),
+    ),
+    (
+        "int16_shl",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Shl), None),
+    ),
+    (
+        "int16_shr",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Shr), None),
+    ),
+    (
+        "int32_and",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::And), None),
+    ),
+    (
+        "int32_or",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Or), None),
+    ),
+    (
+        "int32_xor",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Xor), None),
+    ),
+    (
+        "int32_not",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Not), None),
+    ),
+    (
+        "int32_shl",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Shl), None),
+    ),
+    (
+        "int32_shr",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Shr), None),
+    ),
+    (
+        "int64_and",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::And), None),
+    ),
+    (
+        "int64_or",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Or), None),
+    ),
+    (
+        "int64_xor",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Xor), None),
+    ),
+    (
+        "int64_not",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Not), None),
+    ),
+    (
+        "int64_shl",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Shl), None),
+    ),
+    (
+        "int64_shr",
+        Binder::Scalar(ScalarFunc::Bitwise(BitwiseOp::Shr), None),
+    ),
     ("int16_to_int32", Binder::IntConvert),
     ("int16_to_int64", Binder::IntConvert),
     ("int32_add", Binder::Arith(ArithOp::Add)),
@@ -1022,6 +1094,14 @@ pub(crate) fn bind_unary_binder(
         Binder::IsNull(negated) => RExpr::IsNull {
             operand: Box::new(operand),
             negated,
+            kreg,
+        },
+        Binder::Scalar(func, fixed) => RExpr::ScalarFunc {
+            func,
+            args: vec![operand],
+            result: fixed.or(result).expect("a scalar operator's result type"),
+            immutable: kernel.volatility == "immutable",
+            volatile: kernel.volatility == "volatile",
             kreg,
         },
         _ => unreachable!("kernel {} is not a unary operator's", kernel.name),

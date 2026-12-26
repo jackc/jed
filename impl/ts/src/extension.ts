@@ -985,7 +985,7 @@ export function newHostFunction(
 export function newKernelCastFunction(name: string, src: HostSig, dst: HostSig): HostFuncEntry {
   const k = engineKernelNamed(name);
   if (k === null) {
-    throw engineError("undefined_function", `engine kernel ${JSON.stringify(name)} does not exist`);
+    throw engineError("undefined_function", `engine kernel "${name}" does not exist`);
   }
   if (!k.host) throw kernelNotOffered(k, `cast from type ${sigName(src)} to type ${sigName(dst)}`);
   const fail = (msg: string): EngineError =>
@@ -1268,7 +1268,7 @@ export class HostFunctions {
       const u = use ?? { classCode: e.classCode, width: e.width };
       reason = `the database was written with layout ${hostLayoutName(l)}, but layout ${hostLayoutName({ ...e.layout(), classCode: u.classCode, width: u.width })} is registered`;
     } else {
-      reason = `the database was written with component ${JSON.stringify(ref.componentId)} version ${ref.version}, but component ${JSON.stringify(e.componentId)} version ${e.version} is registered`;
+      reason = `the database was written with component "${ref.componentId}" version ${ref.version}, but component "${e.componentId}" version ${e.version} is registered`;
     }
     const p = placeholderEntry(ref.name, ref.componentId, ref.version, reason, l);
     this.placeholders.set(key, p);

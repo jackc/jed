@@ -16,6 +16,7 @@ import type {
   RExpr,
   Resolved,
   ResolvedType,
+  RowVersion,
   ScopeRel,
   SelectPlan,
 } from "./executor.ts";
@@ -28,6 +29,7 @@ import {
   exprHasAggregate,
   itemsHaveAggregate,
   outerOf,
+  rowVersionRel,
 } from "./executor.ts";
 import type {
   Column,
@@ -130,7 +132,12 @@ import type {
   WithQuery,
 } from "./ast.ts";
 import { cteBodyAsQuery, cteBodyIsDataModifying, forEachGroupExpr } from "./ast.ts";
-import { outputColumnLocation, rangeElemCoerce, requireSetopEquality } from "./eval_ops.ts";
+import {
+  outputColumnLocation,
+  rangeElemCoerce,
+  requireSetopEquality,
+  withOutputItems,
+} from "./eval_ops.ts";
 import { type SetopConvert, unifySetopArms } from "./host_unify.ts";
 import type { Value } from "./value.ts";
 import { checkArrayShape } from "./array_shape.ts";
@@ -143,7 +150,7 @@ import {
   readHostJsonParam,
   storeValue,
 } from "./store.ts";
-import { coerceStringToRange } from "./kernels.ts";
+import { BITWISE_SYMBOLS, coerceStringToRange, isBitwiseFunc } from "./kernels.ts";
 import { finalizeRange } from "./range.ts";
 import type { ColType } from "./catalog.ts";
 import { hostOutput, INTERVAL_RT } from "./host_type.ts";
@@ -229,12 +236,15 @@ export function scopeDepth(scope: Scope | null): number {
 
 // WholeRow is a whole-row reference resolved against the scope chain (Scope.resolveWholeRow): a
 // scalar function relation's row is its one column (scalar); any other relation's is a record of
-// `fields` (field name, column) in column order. When `presence` is set the relation may be
-// NULL-extended: the reference is NULL on a row where that NOT NULL column is NULL, as PostgreSQL's
-// whole-row value of a NULL-extended relation is.
+// `fields` (field name, column) in column order. When `nullable` the relation may be NULL-extended:
+// the reference is NULL on a row where the NOT NULL column `presence` is NULL, as PostgreSQL's
+// whole-row value of a NULL-extended relation is. A nullable one with no presence has no record.
 export type WholeRow =
   | { kind: "scalar"; r: Resolved }
-  | { kind: "record"; fields: { name: string; r: Resolved }[]; presence: Resolved | null };
+  | { kind: "record"; fields: WholeRowField[]; nullable: boolean; presence: Resolved | null };
+
+// WholeRowField is one field of a record whole-row reference: its name and the column it is.
+export type WholeRowField = { name: string; r: Resolved };
 
 // wholeRowOuter lifts a parent-scope resolution into the child's frame (outerOf).
 function wholeRowOuter(w: WholeRow): WholeRow {
@@ -242,13 +252,13 @@ function wholeRowOuter(w: WholeRow): WholeRow {
   return {
     kind: "record",
     fields: w.fields.map((f) => ({ name: f.name, r: outerOf(f.r) })),
+    nullable: w.nullable,
     presence: w.presence === null ? null : outerOf(w.presence),
   };
 }
 
 // wholeRowRecord is the record whole-row reference to table, whose columns sit at the flat slots.
 function wholeRowRecord(
-  label: string,
   table: Table,
   slots: number[],
   names: string[] | null,
@@ -265,15 +275,9 @@ function wholeRowRecord(
       const c = table.columns[k]!;
       return c.notNull && !(c.generated && c.generatedVirtual === true);
     });
-    if (j < 0) {
-      throw engineError(
-        "feature_not_supported",
-        `a whole-row reference to ${label}, which an outer join may NULL-extend, needs a NOT NULL column of ${label}`,
-      );
-    }
-    presence = { level: 0, index: slots[j]! };
+    if (j >= 0) presence = { level: 0, index: slots[j]! };
   }
-  return { kind: "record", fields, presence };
+  return { kind: "record", fields, nullable, presence };
 }
 
 export class Scope {
@@ -416,8 +420,11 @@ export class Scope {
 
   // writeTarget is the target scope of a write (UPDATE / DELETE): single, or, for a write through a
   // view, the base table relabeled with the view's name and exposing the view's columns
-  // (spec/design/views.md §15.2).
-  static writeTarget(catalog: Engine, t: Table, vw: ViewWrite | null): Scope {
+  // (spec/design/views.md §15.2). alias replaces the label (spec/design/grammar.md §64).
+  static writeTarget(catalog: Engine, t: Table, vw: ViewWrite | null, alias?: string): Scope {
+    if (alias !== undefined) {
+      return new Scope([Scope.targetRel(t, vw, alias)], catalog, null, true);
+    }
     const scope = Scope.single(catalog, t);
     if (vw !== null) {
       scope.rels[0]!.label = vw.view;
@@ -436,7 +443,7 @@ export class Scope {
     label: string,
     layer: WriteLayer,
   ): Scope {
-    return new Scope([{ label, table: t, offset, layer }], catalog, null, true);
+    return new Scope([{ label, table: t, offset, layer, layerBody: true }], catalog, null, true);
   }
 
   // index is the scope a PERSISTED index expression (an expression key or a partial-index predicate)
@@ -464,19 +471,21 @@ export class Scope {
   // caller appends. Explicit WITH (OLD AS o, NEW AS n) aliases are installed first and hide that
   // version's standard name; an unaliased default is suppressed when its label is already occupied
   // (including by the target table). Explicit aliases may not collide with the target or each other
-  // (42712). An INSERT's AS alias (upsert.md §5) replaces the target's label, so the table (or view)
+  // (42712). The target's alias (upsert.md §5, grammar.md §64) replaces its label, so the table (or view)
   // name is no longer a visible qualifier — referencing it is 42P01 with the table-alias hint
-  // (error-fields.md §11.2).
+  // (error-fields.md §11.2). other is whether the returned rows have the version the base row is not.
   static returning(
     catalog: Engine,
     t: Table,
     baseIsOld: boolean,
+    other: RowVersion,
     returning: ReturningClause,
     vw: ViewWrite | null = null,
     alias?: string,
   ): Scope {
     const n = t.columns.length;
-    const layer = vw === null ? {} : { layer: vw.top };
+    const versionRel = (label: string, offset: number): ScopeRel =>
+      rowVersionRel(t, vw, label, offset, offset === 0 ? "always" : other);
     const oldOffset = baseIsOld ? 0 : n;
     const newOffset = baseIsOld ? n : 0;
     const rels: ScopeRel[] = [Scope.targetRel(t, vw, alias)];
@@ -489,15 +498,7 @@ export class Scope {
         if (rels.some((r) => r.label === alias)) {
           throw engineError("duplicate_alias", `table name ${alias} specified more than once`);
         }
-        rels.push({
-          label: alias,
-          table: t,
-          offset: explicit.offset,
-          qualifierOnly: true,
-          // `old` of an INSERT / `new` of a DELETE is all NULL (generated-columns.md §5.3).
-          nullable: true,
-          ...layer,
-        });
+        rels.push(versionRel(alias, explicit.offset));
       }
     }
     for (const pseudo of [
@@ -505,23 +506,15 @@ export class Scope {
       { label: "new", offset: newOffset, aliased: returning.newAlias !== null },
     ]) {
       if (!pseudo.aliased && !rels.some((r) => r.label === pseudo.label)) {
-        rels.push({
-          label: pseudo.label,
-          table: t,
-          offset: pseudo.offset,
-          qualifierOnly: true,
-          // `old` of an INSERT / `new` of a DELETE is all NULL (generated-columns.md §5.3).
-          nullable: true,
-          ...layer,
-        });
+        rels.push(versionRel(pseudo.label, pseudo.offset));
       }
     }
     return new Scope(rels, catalog, null, true);
   }
 
   // targetRel is the target relation of an INSERT's RETURNING / DO UPDATE scope (or an
-  // UPDATE/DELETE's RETURNING) at offset 0: labeled by the INSERT's AS alias when given (upsert.md
-  // §5), else by the view's name for a write through a view (views.md §15.2), else by the table's
+  // UPDATE/DELETE's) at offset 0: labeled by the statement's target alias when given (upsert.md
+  // §5, grammar.md §64), else by the view's name for a write through a view (views.md §15.2), else by the table's
   // name. The catalog name is recorded (base / view) so a reference by the hidden table or view name
   // gets the table-alias hint (error-fields.md §11.2).
   static targetRel(t: Table, vw: ViewWrite | null, alias: string | undefined): ScopeRel {
@@ -682,9 +675,98 @@ export class Scope {
   // reads its NULL-extended rows off a NOT NULL column; one with no such column is 0A000. A
   // RETURNING pseudo-relation and a write-through-view target have no whole-row value here.
   resolveWholeRow(name: string): WholeRow | null {
+    const w = this.findWholeRow(name);
+    if (w !== null && w.kind === "record" && w.nullable && w.presence === null) {
+      throw engineError(
+        "feature_not_supported",
+        `a whole-row reference to ${name}, which an outer join may NULL-extend, needs a NOT NULL column of ${name}`,
+      );
+    }
+    return w;
+  }
+
+  // wholeRowFields is what `(e).*` expands to when e is a record whole-row reference — a bare name that
+  // is no column and labels a FROM relation at any level — or null for any other expression: `rel.*`,
+  // under the names the relation exposes (grammar.md §15). No record is built, so the relation needs no
+  // NOT NULL column.
+  wholeRowFields(e: Expr): WholeRowField[] | null {
+    if (e.kind !== "column") return null;
+    try {
+      this.resolveBareColumn(e.name);
+      return null;
+    } catch (err) {
+      if (!(err instanceof EngineError) || err.state !== "undefined_column") return null;
+    }
+    const w = this.findWholeRow(e.name, true);
+    if (w === null || w.kind !== "record") return null;
+    return w.fields.map((f) => ({ name: this.columnOf(f.r).name, r: f.r }));
+  }
+
+  // wholeRowField is the column `(rel).field` is — what `rel.field` resolves to, or raises — or null
+  // when e is no field selection from a record whole-row reference.
+  wholeRowField(e: Expr): Resolved | null {
+    if (e.kind !== "fieldAccess" || e.base.kind !== "column") return null;
+    if (this.wholeRowFields(e.base) === null) return null;
+    return this.resolveQualified(e.base.name, e.field);
+  }
+
+  // qualifiedStar is the columns `label.*` expands to, in order: those of the relation of that label
+  // in this scope, else outward (nearest wins), as a qualified column's qualifier resolves (grammar.md
+  // §15). An unknown label is 42P01.
+  qualifiedStar(label: string): Resolved[] {
+    // `v.*` (or `old.*` / `new.*`) over a write through a view (views.md §15.2).
+    const layered = this.rels.findIndex((r) => r.label === label && r.layer !== undefined);
+    if (layered >= 0) {
+      const columns = this.rels[layered]!.layer!.columns;
+      return columns.map((_c, col) => ({ level: 0, index: -1, layer: { rel: layered, col } }));
+    }
+    const rel = this.rels.find((r) => r.label === label);
+    // An inner label of an unaliased parenthesized join expands to its own columns (§15). A label
+    // naming both a relation and an inner join relation is ambiguous (42P09), as for a qualified
+    // column (resolveQualified).
+    const sub = this.subRels.find((sr) => sr.label === label);
+    if (rel !== undefined && sub !== undefined) {
+      throw engineError("ambiguous_alias", `table reference ${label} is ambiguous`);
+    }
+    if (rel !== undefined) {
+      this.hit(label);
+      const shown = rel.table.columns.length - starHiddenCount(rel, this.ctes);
+      const columns = rel.table.columns.slice(0, shown);
+      return columns.map((_c, i) => ({ level: 0, index: rel.offset + i }));
+    }
+    if (sub !== undefined) {
+      this.hit(label);
+      return sub.slots.map((index) => ({ level: 0, index }));
+    }
+    if (this.parent !== null) return this.parent.qualifiedStar(label).map(outerOf);
+    throw missingFromEntry(label);
+  }
+
+  // columnRef is the column e reads when e is a column reference — a bare or qualified name, or a
+  // field of a whole-row reference — and null for any other expression. A name that resolves to no
+  // column raises its reference's error.
+  columnRef(e: Expr): Resolved | null {
+    if (e.kind === "column") return this.resolveBareAt(e.name, e.loc);
+    if (e.kind === "qualifiedColumn") return this.resolveQualifiedAt(e.qualifier, e.name, e.loc);
+    return this.wholeRowField(e);
+  }
+
+  // findWholeRow is resolveWholeRow without its NULL-extension refusal. forField finds the relation of
+  // a field selection, which the FROM item of a view body has during a write through the view
+  // (layerBody) though it has no whole-row value there.
+  private findWholeRow(name: string, forField = false): WholeRow | null {
     if (name === "") return null;
-    for (const r of this.rels) {
-      if (r.qualifierOnly === true || r.layer !== undefined || r.label !== name) continue;
+    for (let ri = 0; ri < this.rels.length; ri++) {
+      const r = this.rels[ri]!;
+      if (r.qualifierOnly === true || r.label !== name) continue;
+      if (r.layer !== undefined) {
+        if (!forField || r.layerBody !== true) continue;
+        const fields = r.layer.columns.map((c, col) => ({
+          name: c.name,
+          r: { level: 0, index: -1, layer: { rel: ri, col } },
+        }));
+        return { kind: "record", fields, nullable: false, presence: null };
+      }
       this.hit(name);
       if (r.table.scalarFunc === true) return { kind: "scalar", r: { level: 0, index: r.offset } };
       // A persisted index expression's dependencies are the columns it names
@@ -699,7 +781,6 @@ export class Scope {
       const slots: number[] = [];
       for (let k = r.offset; k < r.offset + shown; k++) slots.push(k);
       return wholeRowRecord(
-        name,
         r.catalogTable ?? r.table,
         slots,
         r.rowNames ?? null,
@@ -714,10 +795,10 @@ export class Scope {
       if (sr.table.scalarFunc === true) {
         return { kind: "scalar", r: { level: 0, index: sr.slots[0]! } };
       }
-      return wholeRowRecord(name, sr.table, sr.slots, null, true);
+      return wholeRowRecord(sr.table, sr.slots, null, true);
     }
     if (this.parent === null) return null;
-    const w = this.parent.resolveWholeRow(name);
+    const w = this.parent.findWholeRow(name, forField);
     return w === null ? null : wholeRowOuter(w);
   }
 
@@ -1764,6 +1845,7 @@ function cteRefsExpr(e: Expr, visit: CteRefVisitor): number {
     case "unary":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return cteRefsExpr(e.operand, visit);
     case "jsonExists":
@@ -1882,14 +1964,16 @@ export function checkRecursiveColumnTypes(
     throw engineError("syntax_error", "each UNION query must have the same number of columns");
   }
   let convert: (SetopConvert | null)[] | null = null;
+  const anchorItems = withOutputItems(anchorAst, anchor);
+  const recursiveItems = withOutputItems(recursiveAst, recursive);
   for (let i = 0; i < a.length; i++) {
     // PostgreSQL reports a column the recursive term changes at the non-recursive term's column.
-    const atCol = outputColumnLocation(anchorAst, i);
+    const atCol = outputColumnLocation(anchorItems, i);
     const col = unifySetopArms(
       reg,
       "union",
-      anchorAst,
-      recursiveAst,
+      anchorItems,
+      recursiveItems,
       i,
       a[i]!,
       r[i]!,
@@ -2607,6 +2691,7 @@ export function stmtIsWrite(stmt: Statement): boolean {
     stmt.kind === "update" ||
     stmt.kind === "delete" ||
     stmt.kind === "merge" ||
+    stmt.kind === "truncate" ||
     // A WITH statement with any data-modifying part is a write (it stages INSERT/UPDATE/DELETE effects
     // — writable-cte.md): it must take the write gate, accumulate into working, and commit.
     (stmt.kind === "with" && withHasDml(stmt)) ||
@@ -2774,6 +2859,7 @@ export function exprCallsSeqMutator(e: Expr): boolean {
     case "unary":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return exprCallsSeqMutator(e.operand);
     case "jsonExists":
@@ -2930,6 +3016,11 @@ export function collectStmtPrivs(stmt: Statement, req: PrivReq): void {
       break;
     case "merge":
       collectMergePrivs(stmt, req, locals);
+      break;
+    // TRUNCATE removes the rows a DELETE would (session.md §5.3). The tables CASCADE adds are the
+    // executor's privilege check to add, which can read the catalog.
+    case "truncate":
+      for (const t of stmt.targets) req.tables.push({ name: t.table, priv: "delete" });
       break;
     case "explain":
       // EXPLAIN requires the inner statement's privileges (EXPLAIN INSERT needs INSERT, matching PG).
@@ -3197,6 +3288,7 @@ export function collectExprPrivs(e: Expr, req: PrivReq, locals: Set<string>): vo
     case "unary":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       collectExprPrivs(e.operand, req, locals);
       break;
@@ -3298,6 +3390,7 @@ export function exprReadsColumns(e: Expr): boolean {
     case "unary":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return exprReadsColumns(e.operand);
     case "jsonExists":
@@ -3403,7 +3496,9 @@ export function stmtKind(stmt: Statement): string {
     case "delete":
       return "DELETE";
     case "merge":
-      return "MERGE";
+      return stmt.origin === "merge" ? "MERGE" : stmt.origin === "update" ? "UPDATE" : "DELETE";
+    case "truncate":
+      return "TRUNCATE TABLE";
     case "explain":
       return "EXPLAIN";
     default:
@@ -3637,6 +3732,12 @@ function explainOp(op: BinaryOp): string {
   switch (op) {
     case "tilde":
       return "~";
+    case "bitAnd":
+      return "&";
+    case "bitOr":
+      return "|";
+    case "bitXor":
+      return "#";
     case "add":
       return "+";
     case "sub":
@@ -3851,6 +3952,8 @@ export function renderRExpr(e: RExpr): string {
       return binary(e.base, e.deleteKind === "path" ? "#-" : "-", e.arg);
     case "isNull":
       return `(${renderRExpr(e.operand)} is ${e.negated ? "not " : ""}null)`;
+    case "isBool":
+      return `(${renderRExpr(e.operand)} is ${e.negated ? "not " : ""}${e.test})`;
     case "isJson": {
       const predicate = e.jsonKind === "value" ? "" : ` ${e.jsonKind}`;
       return `(${renderRExpr(e.operand)} is ${e.negated ? "not " : ""}json${predicate}${e.uniqueKeys ? " with unique keys" : ""})`;
@@ -3889,6 +3992,12 @@ export function renderRExpr(e: RExpr): string {
       // bytea / text || renders as its operator, like the jsonb concat (it has no function-call name).
       if (e.func === "bytea_concat" || e.func === "text_concat")
         return binary(e.args[0]!, "||", e.args[1]!);
+      if (isBitwiseFunc(e.func)) {
+        const sym = BITWISE_SYMBOLS[e.func];
+        return e.args.length === 2
+          ? binary(e.args[0]!, sym, e.args[1]!)
+          : `(${sym}${renderRExpr(e.args[0]!)})`;
+      }
       return explainCall(e.func, e.args);
     case "hostFunc":
       // The host function name is carried on the node so EXPLAIN renders it without the registry

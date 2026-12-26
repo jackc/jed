@@ -36,7 +36,7 @@ func resolveCallNotation(f *HostFunction, entry *hostFuncEntry) error {
 			}
 			for _, m := range f.paramNames[:i] {
 				if m == n {
-					return invalid(fmt.Sprintf("parameter name %q used more than once", n))
+					return invalid(fmt.Sprintf("parameter name \"%s\" used more than once", n))
 				}
 			}
 		}

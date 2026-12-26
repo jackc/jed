@@ -1001,36 +1001,21 @@ func resolveGrouping(s *scope, fc *funcCallExpr, ag *aggCtx) (*rExpr, resolvedTy
 	}
 	positions := make([]int, 0, len(fc.Args))
 	for _, arg := range fc.Args {
-		var (
-			r   resolved
-			err error
-		)
-		switch arg.Kind {
-		case exprColumn:
-			r, err = s.resolveBareAt(arg.Column, arg.Pos)
-		case exprQualifiedColumn:
-			r, err = s.resolveQualifiedAt(arg.Qualifier, arg.Column, arg.Pos)
-		default:
-			// A non-column argument is never a grouping column (jed groups by columns only).
-			return nil, resolvedType{}, groupingArgErr()
-		}
+		r, ok, err := s.columnRefAt(arg)
 		if err != nil {
 			return nil, resolvedType{}, err
+		}
+		if !ok {
+			// A non-column argument is never a grouping column (jed groups by columns only).
+			return nil, resolvedType{}, groupingArgErr()
 		}
 		if r.level != 0 {
 			return nil, resolvedType{}, groupingArgErr()
 		}
-		// A virtual generated column's key is the expression key that names it
-		// (generated-columns.md §5.4).
+		// A virtual generated column's key is an expression key (generated-columns.md §5.4).
 		if !r.layered && isVirtualAt(s, r.index) {
-			pos := -1
-			for p, gk := range ag.groupKeyExprs {
-				if gk != nil && groupKeyNames(s, gk.canon) == r.index {
-					pos = p
-					break
-				}
-			}
-			if pos < 0 {
+			pos, _, ok := matchGroupColumn(ag, r)
+			if !ok {
 				return nil, resolvedType{}, groupingArgErr()
 			}
 			positions = append(positions, pos)
@@ -1250,7 +1235,7 @@ func resolveWindowRowCall(s *scope, fc *funcCallExpr, row *windowDesc, sub *aggC
 		if fc.Star || len(fc.Args) != 1 {
 			return fail(newError(UndefinedFunction, name+" takes exactly one argument").hinted(hintFunctionNoMatch))
 		}
-		anode, aty, err := resolve(s, *fc.Args[0], nil, sub, params)
+		anode, aty, err := resolveWindowInteger(s, *fc.Args[0], sub, params)
 		if err != nil {
 			return fail(err)
 		}
@@ -1276,7 +1261,7 @@ func resolveWindowRowCall(s *scope, fc *funcCallExpr, row *windowDesc, sub *aggC
 		}
 		wargs, value = append(wargs, vnode), vty
 		if want == 2 {
-			nnode, nty, err := resolve(s, *fc.Args[1], nil, sub, params)
+			nnode, nty, err := resolveWindowInteger(s, *fc.Args[1], sub, params)
 			if err != nil {
 				return fail(err)
 			}
@@ -1311,7 +1296,7 @@ func resolveWindowRowCall(s *scope, fc *funcCallExpr, row *windowDesc, sub *aggC
 		}
 		wargs, value = append(wargs, vnode), vty
 		if len(fc.Args) >= 2 {
-			onode, oty, err := resolve(s, *fc.Args[1], nil, sub, params)
+			onode, oty, err := resolveWindowInteger(s, *fc.Args[1], sub, params)
 			if err != nil {
 				return fail(err)
 			}
@@ -1321,7 +1306,16 @@ func resolveWindowRowCall(s *scope, fc *funcCallExpr, row *windowDesc, sub *aggC
 			wargs = append(wargs, onode)
 		}
 		if len(fc.Args) == 3 {
-			dnode, dty, err := resolve(s, *fc.Args[2], hint, sub, params)
+			var (
+				dnode *rExpr
+				dty   resolvedType
+				err   error
+			)
+			if fc.Args[2].Kind == exprParam && vty.kind != rtNull {
+				dnode, dty, err = resolveUnder(s, *fc.Args[2], vty, sub, params) // $N takes the value's type
+			} else {
+				dnode, dty, err = resolve(s, *fc.Args[2], hint, sub, params)
+			}
 			if err != nil {
 				return fail(err)
 			}
@@ -1333,6 +1327,17 @@ func resolveWindowRowCall(s *scope, fc *funcCallExpr, row *windowDesc, sub *aggC
 	}
 	plan, result := row.kernelAt(len(wargs)).bind(value)
 	return plan, result, wargs, nil
+}
+
+// resolveWindowInteger resolves an integer argument of a window function (window.md §4): ntile's bucket
+// count, nth_value's position, an offset. A bare $N is an i32, PostgreSQL's declared type; any other
+// operand has no context.
+func resolveWindowInteger(s *scope, e exprNode, sub *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if e.Kind == exprParam {
+		i32 := scalarInt32
+		return resolve(s, e, &i32, sub, params)
+	}
+	return resolve(s, e, nil, sub, params)
 }
 
 // movingSafe reports an expression that calls no volatile function (a built-in's catalog
@@ -1364,8 +1369,8 @@ func movingSafe(e *rExpr) bool {
 			return false
 		}
 	}
-	for _, sb := range e.subs {
-		if !movingSafe(sb.index) || !movingSafe(sb.lower) || !movingSafe(sb.upper) {
+	for _, b := range subscriptBounds(e) {
+		if !movingSafe(b) {
 			return false
 		}
 	}

@@ -1,0 +1,78 @@
+# An alias on the target of UPDATE and DELETE (spec/design/grammar.md §64). Oracle-checked against
+# PostgreSQL 18. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, types.i32, types.text, dml.update, dml.delete, dml.returning, dml.returning_old_new, query.join_inner, query.table_alias, query.qualified_column, dml.target_alias, query.subquery_scalar, query.subquery_exists, query.subquery_correlated
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i32, c text)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')
+
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, w i32)
+
+statement ok
+INSERT INTO u VALUES (1, 100), (3, 300), (4, 400)
+
+query III nosort
+UPDATE t AS x SET v = x.v + 1 WHERE x.id = 1 RETURNING x.id, v, old.v
+----
+1
+11
+10
+
+query IIT nosort
+UPDATE t x SET v = 0 WHERE id = 2 RETURNING x.*
+----
+2
+0
+b
+
+statement ok
+UPDATE t AS x SET v = (SELECT w FROM u WHERE u.id = x.id) WHERE EXISTS (SELECT 1 FROM u WHERE u.id = x.id)
+
+query IIT nosort
+SELECT * FROM t ORDER BY id
+----
+1
+100
+a
+2
+0
+b
+3
+300
+c
+
+query II rowsort
+DELETE FROM t AS x WHERE x.v = 0 RETURNING x.id, x.v
+----
+2
+0
+
+query I rowsort
+DELETE FROM t x WHERE x.id = 1 RETURNING id
+----
+1
+
+statement error 42P01
+UPDATE t AS x SET v = 1 WHERE t.id = 1
+
+statement error 42P01
+UPDATE t AS x SET v = 1 RETURNING t.v
+
+statement error 42P01
+DELETE FROM t AS x WHERE t.id = 1
+
+statement error 42703
+UPDATE t AS x SET x.v = 1
+
+statement error 42601
+UPDATE t AS SET v = 1
+
+query IIT nosort
+SELECT * FROM t ORDER BY id
+----
+3
+300
+c

@@ -40,7 +40,8 @@ pub(crate) struct ViewTrace {
     /// Every referenced column of a view, as `(view name, column ordinal)`. Not a persisted
     /// dependency (§6): re-validation after `CREATE OR REPLACE VIEW` reads it (§8).
     pub(crate) view_columns: BTreeSet<(String, usize)>,
-    /// Each written star's expansion, keyed by its token position.
+    /// Each written star's expansion, keyed by its token position: that of the `*` of a `(rel).*`, else
+    /// of the item's first token.
     pub(crate) stars: BTreeMap<usize, TraceStar>,
     /// The sequences the body names in a constant `nextval` / `currval` / `setval` argument (§6).
     pub(crate) sequences: BTreeSet<String>,
@@ -58,10 +59,21 @@ pub(crate) struct TraceItem {
     pub(crate) pos: TableRefPos,
 }
 
-/// One written `*` / `rel.*` and the columns it expanded to (views.md §5): each column with the
-/// label it renders under (`None` = a bare `"column"`).
+/// How a star is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StarForm {
+    /// `*`
+    Bare,
+    /// `rel.*`
+    Qualified,
+    /// `(rel).*`, the columns of a whole-row reference (grammar.md §15)
+    Row,
+}
+
+/// One written star and the columns it expanded to (views.md §5): each column with the label it
+/// renders under (`None` = a bare `"column"`).
 pub(crate) struct TraceStar {
-    pub(crate) qualified: bool,
+    pub(crate) form: StarForm,
     pub(crate) cols: Vec<(Option<String>, String)>,
 }
 
@@ -156,11 +168,11 @@ impl Engine {
     pub(crate) fn trace_star(
         &self,
         pos: usize,
-        qualified: bool,
+        form: StarForm,
         cols: Vec<(Option<String>, String)>,
     ) {
         if let Some(trace) = self.view_trace.borrow_mut().as_mut() {
-            trace.stars.insert(pos, TraceStar { qualified, cols });
+            trace.stars.insert(pos, TraceStar { form, cols });
         }
     }
 
@@ -831,7 +843,7 @@ impl Engine {
             };
             return Ok((cv.body.clone(), body, depth, trace));
         }
-        let frozen = freeze_stars(tokens, &trace)?;
+        let frozen = freeze_stars(tokens, &trace);
         let (refrozen, depth) = parse_view_definition(&frozen)
             .map_err(|_| view_not_supported("a view's * expansion cannot be written by name"))?;
         let (plan2, trace2) = self
@@ -1449,14 +1461,30 @@ pub(crate) fn quoted(name: &str) -> Token {
 
 /// Replace every traced written star in the definition's tokens by its expansion (views.md §5): a
 /// labeled column as `"label" . "column"`, an unlabeled one as `"column"`, comma-separated.
-fn freeze_stars(tokens: &[Token], trace: &ViewTrace) -> Result<String> {
+fn freeze_stars(tokens: &[Token], trace: &ViewTrace) -> String {
+    // Keyed by the star's first token, with the token after its last.
+    let mut stars: BTreeMap<usize, (&TraceStar, usize)> = BTreeMap::new();
+    for (&pos, star) in &trace.stars {
+        let (start, end) = match star.form {
+            StarForm::Bare => (pos, pos + 1),
+            StarForm::Qualified => (pos, pos + 3),
+            // `( rel ) . *`; the name may stand in several parentheses.
+            StarForm::Row => {
+                let dot = pos - 1;
+                let name = crate::parser::parenthesized_name_at(tokens, dot)
+                    .expect("a whole-row star follows its relation's label");
+                (name - (dot - 1 - name), pos + 1)
+            }
+        };
+        stars.insert(start, (star, end));
+    }
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
         if matches!(tokens[i], Token::Eof) {
             break;
         }
-        let Some(star) = trace.stars.get(&i) else {
+        let Some(&(star, end)) = stars.get(&i) else {
             out.push(tokens[i].clone());
             i += 1;
             continue;
@@ -1471,9 +1499,9 @@ fn freeze_stars(tokens: &[Token], trace: &ViewTrace) -> Result<String> {
             }
             out.push(quoted(column));
         }
-        i += if star.qualified { 3 } else { 1 };
+        i = end;
     }
-    Ok(render_tokens(&out))
+    render_tokens(&out)
 }
 
 impl Engine {

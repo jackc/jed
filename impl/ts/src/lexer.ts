@@ -8,6 +8,7 @@ import { Decimal, decimalFromParts, EXP_LIMIT } from "./decimal.ts";
 import { EngineError, engineError } from "./errors.ts";
 import { utf8Length } from "./memsize.ts";
 import type { Token } from "./token.ts";
+import { decodeUtf8Text } from "./utf8_text.ts";
 
 // The maximum integer-literal MAGNITUDE the lexer accepts: 2^63, so that the unary
 // minus of it folds to i64's minimum. A larger magnitude cannot be represented.
@@ -525,8 +526,8 @@ function lexRaw(sql: string, st: LexState): Token[] {
       }
     } else if (c === "'") {
       // Single-quoted string literal (the text type). `''` is an embedded single quote;
-      // backslash is an ordinary character (no C-style escapes — standard_conforming_strings,
-      // spec/design/types.md §11). Accumulating code units verbatim preserves the string
+      // backslash is an ordinary character (standard_conforming_strings, spec/design/types.md §11;
+      // only an E'…' string reads escapes, below). Accumulating code units verbatim preserves the string
       // (a surrogate pair's halves rejoin), so multibyte/astral text round-trips.
       i++; // consume the opening quote
       const [s, end] = scanQuotedBody(sql, i, "'");
@@ -582,6 +583,11 @@ function lexRaw(sql: string, st: LexState): Token[] {
       }
       unicodeEscapes.push(tokens.length);
       tokens.push(quote === "'" ? { kind: "str", str: s } : { kind: "quotedIdent", str: s });
+    } else if ((c === "e" || c === "E") && sql[i + 1] === "'") {
+      // An escape string `E'…'` (grammar.md §3): its token is the plain string its body decodes to.
+      const [s, end] = scanEscapeBody(sql, i + 2, st);
+      tokens.push({ kind: "str", str: s });
+      i = end;
     } else if (isDigit(c)) {
       // A numeric literal: an integer (decimal, or 0x/0o/0b radix), or a decimal (a "." and/or an
       // e-exponent), with "_" digit separators — PostgreSQL's scan.l number rules (grammar.md §4).
@@ -650,7 +656,9 @@ function lexRaw(sql: string, st: LexState): Token[] {
       // construction (spec/design/grammar.md §3).
       tokens.push({ kind: "word", word: sql.slice(start, i).toLowerCase() });
     } else {
-      throw engineError("syntax_error", `unexpected character '${c}'`);
+      // The whole code point: `c` is only half of one outside the BMP.
+      const ch = String.fromCodePoint(sql.codePointAt(i)!);
+      throw engineError("syntax_error", `unexpected character '${ch}'`);
     }
   }
 
@@ -682,6 +690,127 @@ function scanQuotedBody(sql: string, i: number, quote: string): [string | null, 
     i++;
   }
   return [null, i];
+}
+
+// scanEscapeBody scans and decodes the body of an escape string `E'…'` (grammar.md §3, PostgreSQL's
+// scan.l `xe` state) from sql[i..] (just past the opening quote), returning the decoded text and the
+// index past the closing quote. A malformed escape sets st.tokStart to the character PostgreSQL's
+// error cursor names: the escape, or what follows a high surrogate that no low one completes.
+function scanEscapeBody(sql: string, i: number, st: LexState): [string, number] {
+  const n = sql.length;
+  let s = "";
+  // Set at the first escape that writes a zero byte or one past ASCII: such bytes may form
+  // characters only together, so from there the body is decoded as bytes, s holding the characters
+  // since the last byte.
+  let bytes: Uint8Array[] | null = null;
+  let pairFirst = 0;
+  const fail = (at: number, e: EngineError): EngineError => {
+    st.tokStart = at;
+    return e;
+  };
+  const invalidPair = (at: number) =>
+    fail(at, engineError("syntax_error", "invalid Unicode surrogate pair"));
+  while (i < n) {
+    cancellationCheckpoint();
+    const c = sql[i]!;
+    const next = sql[i + 1];
+    if (c === "\\" && (next === "u" || next === "U")) {
+      const digits = next === "u" ? 4 : 8;
+      let cp = hexDigits(sql, i + 2, digits);
+      if (cp < 0) {
+        throw fail(
+          i,
+          engineError("invalid_escape_sequence", "invalid Unicode escape").withHint(
+            "Unicode escapes must be \\uXXXX or \\UXXXXXXXX.",
+          ),
+        );
+      }
+      const isLow = cp >= 0xdc00 && cp <= 0xdfff;
+      if (isLow !== (pairFirst !== 0)) throw invalidPair(i);
+      if (cp === 0 || cp > 0x10ffff) {
+        throw fail(i, engineError("syntax_error", "invalid Unicode escape value"));
+      }
+      if (isLow) {
+        cp = (pairFirst & 0x3ff) * 0x400 + (cp & 0x3ff) + 0x10000;
+        pairFirst = 0;
+      } else if (cp >= 0xd800 && cp <= 0xdbff) {
+        pairFirst = cp;
+      }
+      if (pairFirst === 0) s += String.fromCodePoint(cp);
+      i += 2 + digits;
+      continue;
+    }
+    if (pairFirst !== 0) throw invalidPair(i);
+    if (c === "'") {
+      if (next !== "'") {
+        if (bytes === null) return [s, i + 1];
+        bytes.push(utf8Encoder.encode(s));
+        return [decodeUtf8Text(joinBytes(bytes)), i + 1];
+      }
+      s += c;
+      i += 2;
+      continue;
+    }
+    if (c !== "\\" || next === undefined) {
+      s += c;
+      i++;
+      continue;
+    }
+    let code = -1;
+    let end = i + 2;
+    if (radixDigitValue(next, 8) >= 0) {
+      // One to three octal digits.
+      code = 0;
+      for (end = i + 1; end < i + 4 && radixDigitValue(sql[end], 8) >= 0; end++) {
+        code = code * 8 + radixDigitValue(sql[end], 8);
+      }
+    } else if (next === "x" && isHexDigit(sql[i + 2])) {
+      // One or two hex digits.
+      code = 0;
+      for (; end < i + 4 && isHexDigit(sql[end]); end++) {
+        code = code * 16 + radixDigitValue(sql[end], 16);
+      }
+    }
+    if (code >= 0) {
+      code &= 0xff;
+      if (code === 0 || code >= 0x80) {
+        bytes ??= [];
+        bytes.push(utf8Encoder.encode(s), Uint8Array.of(code));
+        s = "";
+      } else {
+        s += String.fromCharCode(code);
+      }
+    } else {
+      s += ESCAPE_CONTROLS.get(next) ?? next;
+    }
+    i = end;
+  }
+  if (pairFirst !== 0) throw invalidPair(n);
+  throw engineError("syntax_error", "unterminated string literal");
+}
+
+// ESCAPE_CONTROLS are the backslash escapes that name a control character (grammar.md §3); any other
+// character after the backslash stands for itself.
+const ESCAPE_CONTROLS: ReadonlyMap<string, string> = new Map([
+  ["b", "\b"],
+  ["f", "\f"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+  ["v", "\v"],
+]);
+
+const utf8Encoder = new TextEncoder();
+
+// joinBytes concatenates byte chunks.
+function joinBytes(chunks: readonly Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
 }
 
 // applyUnicodeEscapes decodes every `U&'…'` / `U&"…"` token (their indices in uesc, ascending) —

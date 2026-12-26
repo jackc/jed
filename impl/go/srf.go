@@ -452,29 +452,61 @@ func (db *engine) resolveJtColumns(cols []jtColumn, outColumns *[]catColumn, arg
 }
 
 // resolveGenerateSeries resolves generate_series(start, stop[, step]) (spec/design/functions.md
-// §10): 2 or 3 integer or decimal args (a wrong arity/type → 42883). The produced column is typed
-// at the PROMOTED integer type of the args (PG), or decimal when any arg is a decimal (the numeric
-// overload); a NULL-typed arg contributes no width. All-NULL defaults i64.
+// §10): 2 or 3 integer or decimal args, or the timestamp forms (resolveTimestampSeries); a wrong
+// arity/type is 42883. The produced column is typed at the PROMOTED integer type of the args (PG), or
+// decimal when any arg is a decimal (the numeric overload); a NULL-typed arg contributes no width.
+// All-NULL defaults i64.
 func (db *engine) resolveGenerateSeries(args []*exprNode, alias *string, argScope *scope, ptypes *paramTypes) (*catTable, *srfPlan, error) {
-	if len(args) != 2 && len(args) != 3 {
+	if len(args) < 2 || len(args) > 4 {
 		return nil, nil, noFuncOverload("generate_series")
 	}
 	int64Ctx := scalarInt64
 	forbidden := &aggCtx{}
-	rargs := make([]*rExpr, 0, len(args))
+	rargs := make([]*rExpr, len(args))
+	types := make([]resolvedType, len(args))
+	// With a step, a string literal or a parameter waits for the typed arguments, which select the
+	// integer or the timestamp form (rargs nil); a parameter an earlier occurrence typed counts as one.
+	if len(args) > 2 {
+		temporal := len(args) == 4
+		for i, a := range args {
+			switch {
+			case isStringLiteral(*a):
+				continue
+			case a.Kind == exprParam:
+				idx := int(a.Param) - 1
+				if idx >= len(ptypes.types) || ptypes.types[idx] == nil {
+					continue
+				}
+				types[i] = resolvedOfParamType(*ptypes.types[idx])
+			default:
+				var err error
+				if rargs[i], types[i], err = resolve(argScope, *a, nil, forbidden, ptypes); err != nil {
+					return nil, nil, err
+				}
+			}
+			t := types[i]
+			temporal = temporal || t.isTimestamp() || t.isTimestamptz() || t.isInterval()
+		}
+		if temporal {
+			return db.resolveTimestampSeries(args, rargs, types, alias, argScope, ptypes)
+		}
+	}
 	var result scalarType
 	haveResult, numeric := false, false
-	for _, a := range args {
-		// An integer literal keeps its own type (types.md §6: generate_series(1, 3) is i32, as in
-		// PostgreSQL); a parameter takes i64.
-		var ctx *scalarType
-		if a.Kind == exprParam {
-			ctx = &int64Ctx
+	for i, a := range args {
+		if rargs[i] == nil {
+			// An integer literal keeps its own type (types.md §6: generate_series(1, 3) is i32, as in
+			// PostgreSQL); a parameter takes i64.
+			var ctx *scalarType
+			if a.Kind == exprParam {
+				ctx = &int64Ctx
+			}
+			var err error
+			if rargs[i], types[i], err = resolve(argScope, *a, ctx, forbidden, ptypes); err != nil {
+				return nil, nil, err
+			}
 		}
-		r, t, err := resolve(argScope, *a, ctx, forbidden, ptypes)
-		if err != nil {
-			return nil, nil, err
-		}
+		t := types[i]
 		switch t.kind {
 		case rtInt:
 			if !haveResult || t.intTy.Rank() > result.Rank() {
@@ -489,7 +521,6 @@ func (db *engine) resolveGenerateSeries(args []*exprNode, alias *string, argScop
 		default:
 			return nil, nil, noFuncOverload("generate_series")
 		}
-		rargs = append(rargs, r)
 	}
 	if numeric {
 		result = scalarDecimal
@@ -497,6 +528,36 @@ func (db *engine) resolveGenerateSeries(args []*exprNode, alias *string, argScop
 		result = scalarInt64
 	}
 	return db.srfTable("generate_series", alias, scalarT(result)), &srfPlan{kind: srfGenerateSeries, args: rargs}, nil
+}
+
+// resolveTimestampSeries resolves the timestamp forms of generate_series (functions.md §10): start and
+// stop of one of timestamp / timestamptz, an interval step, and, for timestamptz only, a zone name.
+// rargs and types are the arguments already resolved; an entry left nil in rargs is a string literal or
+// $N, read here as its slot's type. With neither bound typed they are timestamptz, the preferred type of
+// PostgreSQL's date/time category, which is also the only choice beside a zone. Anything else, a date
+// bound included, is 42883.
+func (db *engine) resolveTimestampSeries(args []*exprNode, rargs []*rExpr, types []resolvedType, alias *string, argScope *scope, ptypes *paramTypes) (*catTable, *srfPlan, error) {
+	bound, col := timestamptzRT, timestamptzT()
+	if len(args) == 3 && (types[0].isTimestamp() || types[1].isTimestamp()) {
+		bound, col = timestampRT, timestampT()
+	}
+	slots := []resolvedType{bound, bound, intervalRT, {kind: rtText}}
+	for i, a := range args {
+		if rargs[i] == nil {
+			r, t, err := resolveArgAdopting(argScope, *a, slots[i], &aggCtx{}, ptypes)
+			if err != nil {
+				return nil, nil, err
+			}
+			rargs[i], types[i] = r, t
+		}
+		if i == 3 {
+			rargs[i], types[i] = textOperand(rargs[i], types[i])
+		}
+		if types[i].kind != rtNull && !resolvedTypeEqual(types[i], slots[i]) {
+			return nil, nil, noFuncOverload("generate_series")
+		}
+	}
+	return db.srfTable("generate_series", alias, col), &srfPlan{kind: srfGenerateSeries, args: rargs}, nil
 }
 
 // resolveUnnest resolves unnest(anyarray) (spec/design/array-functions.md §9, §13): the single
@@ -669,7 +730,7 @@ func checkColdefNames(defs []typeFieldDef) error {
 	for i, d := range defs {
 		for _, p := range defs[:i] {
 			if p.Name == d.Name {
-				return newError(DuplicateColumn, fmt.Sprintf("column name %q specified more than once", d.Name))
+				return newError(DuplicateColumn, fmt.Sprintf("column name \"%s\" specified more than once", d.Name))
 			}
 		}
 	}
@@ -1761,10 +1822,10 @@ func (db *engine) generateSeriesRows(sp *srfPlan, env *evalEnv, m *costMeter, ma
 			return nil, nil
 		case ValDecimal:
 			numeric = true
-		case ValInt:
-		default:
-			panic("the resolver restricts generate_series args to integers/decimals")
 		}
+	}
+	if vals[0].kind == ValTimestamp || vals[0].kind == ValTimestamptz {
+		return generateTimestampSeriesRows(vals, env, m, mask)
 	}
 	// A decimal argument means the numeric overload (the resolver typed the column decimal).
 	if numeric {
@@ -1804,6 +1865,58 @@ func (db *engine) generateSeriesRows(sp *srfPlan, env *evalEnv, m *costMeter, ma
 			break
 		}
 		cur = next
+	}
+	return out, nil
+}
+
+// generateTimestampSeriesRows is generate_series over timestamp or timestamptz (functions.md §10); the
+// values are non-NULL. Each element after the first is the previous plus the step by the operator
+// timestamp[tz] + interval — a timestamptz on the calendar of the session zone, or of the zone
+// argument — so its 22008 past the type's range ends the statement, and a timestamptz step charges the
+// operator's timezone units. A zero step is 22023; its sign, by interval comparison, is the direction.
+// Each element charges one generated_row.
+func generateTimestampSeriesRows(vals []Value, env *evalEnv, m *costMeter, mask []bool) ([]storedRow, error) {
+	zoned, zone := vals[0].kind == ValTimestamptz, env.exec.session.timeZone
+	if len(vals) == 4 {
+		var ok bool
+		if zone, ok = env.exec.session.env.resolveZone(vals[3].str()); !ok {
+			return nil, newError(InvalidParameterValue, fmt.Sprintf("time zone \"%s\" not recognized", vals[3].str()))
+		}
+	}
+	cur, stop, step := vals[0].num, vals[1].num, vals[2].interval()
+	sign := step.spanCmp(Interval{})
+	if sign == 0 {
+		return nil, newError(InvalidParameterValue, "step size cannot equal zero")
+	}
+	var out []storedRow
+	for (sign > 0 && cur <= stop) || (sign < 0 && cur >= stop) {
+		if err := m.Step(); err != nil {
+			return nil, err
+		}
+		m.Charge(costs.GeneratedRow)
+		row := storedRow{TimestampValue(cur)}
+		if zoned {
+			row[0] = TimestamptzValue(cur)
+		}
+		if err := m.admitRowMasked(row, mask); err != nil { // a materialized relation row (memory.md §5.1)
+			return nil, err
+		}
+		out = append(out, row)
+		var err error
+		if zoned {
+			if n := tsShiftZoneConsults(cur, step); n != 0 {
+				m.Charge(n * costs.Timezone)
+				if err := m.Guard(); err != nil {
+					return nil, err
+				}
+			}
+			cur, err = tsShiftZoned(cur, step, false, zone)
+		} else {
+			cur, err = tsShift(cur, step, false)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -2108,7 +2221,7 @@ func jsonRecordRow(node *JSONNode, verbatim string, cols []catColumn, base store
 		v := NullValue()
 		if member != nil && member.Kind != JNull {
 			var err error
-			v, err = coerceJSONMember(member, col.Type, columnTypmod(col), env, m)
+			v, err = coerceJSONMember(member, col.Type, columnTypmod(col), col.Name, env, m)
 			if err != nil {
 				return nil, err
 			}
@@ -2145,7 +2258,7 @@ func jsonRecordRowVerbatim(text string, cols []catColumn, base storedRow, env *e
 		}
 		v := NullValue()
 		if found {
-			v, err = coerceJSONMemberVerbatim(sub, col.Type, columnTypmod(col), env, m)
+			v, err = coerceJSONMemberVerbatim(sub, col.Type, columnTypmod(col), col.Name, env, m)
 			if err != nil {
 				return nil, err
 			}
@@ -2165,7 +2278,7 @@ func jsonRecordRowVerbatim(text string, cols []catColumn, base storedRow, env *e
 // a `jsonb` column parses the sub-text; a `json` column takes it verbatim, except that a string member
 // is re-quoted from its de-escaped content; every other scalar coerces the `->>`-style text (a string
 // de-escaped, anything else the sub-text) through the cast machinery.
-func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, env *evalEnv, m *costMeter) (Value, error) {
+func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, colName string, env *evalEnv, m *costMeter) (Value, error) {
 	text, ok, err := verbatimToText(sub)
 	if err != nil {
 		return Value{}, err
@@ -2177,7 +2290,6 @@ func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, env *evalEn
 		// A preloaded type (uuid) coerces by its scalar, as before it was a host type.
 		return Value{}, newError(FeatureNotSupported, "a composite/array record column is not supported yet")
 	}
-	st := colTy.ScalarTy()
 	switch {
 	case colTy.IsJsonb():
 		node, err := jsonbIn(sub)
@@ -2192,16 +2304,27 @@ func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, env *evalEn
 		}
 		return JSONValue(sub), nil
 	default:
-		if h := scalarlessEntry(colTy); h != nil {
-			// Read under the column's typmod (an interval's qualifier, interval.md §6.1).
-			return h.readUnderTypmod(text, tm, env.exec.inputZone())
-		}
-		rexpr, _, err := coerceStringLiteral(text, st, tm, env.exec.inputZone())
-		if err != nil {
-			return Value{}, err
-		}
-		return rexpr.eval(nil, env, m)
+		return readJSONMemberText(text, colTy, tm, colName, env, m)
 	}
+}
+
+// readJSONMemberText reads a member's text as a value of the record column colName's type, under the
+// column's typmod as a stored value takes it (json-table.md §2): a string too long for varchar(n) or
+// char(n) is 22001 unless the excess is spaces, never cut as an explicit cast cuts it.
+func readJSONMemberText(text string, colTy dataType, tm typmod, colName string, env *evalEnv, m *costMeter) (Value, error) {
+	if h := scalarlessEntry(colTy); h != nil {
+		// Read under the column's typmod (an interval's qualifier, interval.md §6.1).
+		return h.readUnderTypmod(text, tm, env.exec.inputZone())
+	}
+	st := colTy.ScalarTy()
+	if st.IsText() || st.IsBpchar() {
+		return storeValue(TextValue(text), st, tm, false, colName, env.exec.inputZone())
+	}
+	rexpr, _, err := coerceStringLiteral(text, st, tm, env.exec.inputZone())
+	if err != nil {
+		return Value{}, err
+	}
+	return rexpr.eval(nil, env, m)
 }
 
 // scalarlessEntry is the entry of a scalarless built-in type t (uuid), which reads a text by its
@@ -2217,14 +2340,13 @@ func scalarlessEntry(t dataType) *hostTypeEntry {
 // path): a `jsonb` column embeds the node, a `json` column its canonical text, every other scalar
 // coerces the node's `->>`-style text through the cast machinery (so `"42"` / `42` → an `int`
 // column, etc.). A composite/array column type is a deferred 0A000.
-func coerceJSONMember(node *JSONNode, colTy dataType, tm typmod, env *evalEnv, m *costMeter) (Value, error) {
+func coerceJSONMember(node *JSONNode, colTy dataType, tm typmod, colName string, env *evalEnv, m *costMeter) (Value, error) {
 	// A composite / array / range field type is a deferred 0A000 (only scalar / json / jsonb coerce
 	// this slice). R1's col-def list rejects these at resolve; R2's composite fields can carry one.
 	if _, ok := colTy.AsScalar(); !ok && !colTy.Host.preloaded() {
 		// A preloaded type (uuid) coerces by its scalar, as before it was a host type.
 		return Value{}, newError(FeatureNotSupported, "a composite/array record column is not supported yet")
 	}
-	st := colTy.ScalarTy()
 	switch {
 	case colTy.IsJsonb():
 		return JSONBValue(*node), nil
@@ -2235,15 +2357,7 @@ func coerceJSONMember(node *JSONNode, colTy dataType, tm typmod, env *evalEnv, m
 		if !ok {
 			return NullValue(), nil
 		}
-		if h := scalarlessEntry(colTy); h != nil {
-			// Read under the column's typmod (an interval's qualifier, interval.md §6.1).
-			return h.readUnderTypmod(text, tm, env.exec.inputZone())
-		}
-		rexpr, _, err := coerceStringLiteral(text, st, tm, env.exec.inputZone())
-		if err != nil {
-			return Value{}, err
-		}
-		return rexpr.eval(nil, env, m)
+		return readJSONMemberText(text, colTy, tm, colName, env, m)
 	}
 }
 
@@ -2293,7 +2407,7 @@ func applyJSONBehavior(behavior jsonOnBehavior, clause jsonClause, defaults json
 		if v.kind != ValJSONB || returning.IsJsonb() {
 			return v, nil
 		}
-		out, err := coerceJSONMember(v.jsonb(), returning, typmod{}, env, m)
+		out, err := coerceJSONMember(v.jsonb(), returning, typmod{}, "", env, m)
 		if err != nil {
 			var ee *EngineError
 			if !isSQLJSONError(err) || !errors.As(err, &ee) {
@@ -2322,7 +2436,7 @@ func applyJSONBehavior(behavior jsonOnBehavior, clause jsonClause, defaults json
 // jsonNodeAsReturning renders a json result node as the RETURNING type: `jsonb` embeds, `json` its
 // canonical text, any other scalar coerces the node's `->>`-style text through the cast machinery.
 func jsonNodeAsReturning(node JSONNode, returning dataType, env *evalEnv, m *costMeter) (Value, error) {
-	return coerceJSONMember(&node, returning, typmod{}, env, m)
+	return coerceJSONMember(&node, returning, typmod{}, "", env, m)
 }
 
 // evalJSONSqlResult applies the SQL/JSON query-function semantics (JSON_VALUE / JSON_QUERY) to an
@@ -2351,7 +2465,7 @@ func evalJSONSqlResult(kind jsonSqlKind, seq []JSONNode, returning dataType, wra
 		}
 		// Coerce the scalar to the RETURNING type (a JSON null → SQL NULL). A coercion failure is a
 		// SQL/JSON error honored by ON ERROR.
-		v, err := coerceJSONMember(&item, returning, typmod{}, env, m)
+		v, err := coerceJSONMember(&item, returning, typmod{}, "", env, m)
 		if err != nil {
 			if isSQLJSONError(err) {
 				return applyJSONBehavior(onError, jsonClauseError, defaults, err, returning, env, m)
@@ -2527,7 +2641,7 @@ func (db *engine) jtScalarColumn(name, typeName string, array bool) (catColumn, 
 	if db.compositeType(typeName) != nil || db.readSnap().enumType(typeName) != nil {
 		return catColumn{}, newError(FeatureNotSupported, "a composite or enum JSON_TABLE column is not supported yet")
 	}
-	return catColumn{}, newError(UndefinedObject, fmt.Sprintf("type %q does not exist", typeName))
+	return catColumn{}, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", typeName))
 }
 
 // jtCompilePath compiles a JSON_TABLE column path — the explicit `PATH p`, or the default

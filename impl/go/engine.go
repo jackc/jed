@@ -457,7 +457,7 @@ func newSessionWithOptions(opts SessionOptions, env *Environment) (sessionState,
 	}
 	zr, ok := env.resolveZone(tzName)
 	if !ok {
-		return sessionState{}, newError(InvalidParameterValue, fmt.Sprintf("time zone %q not recognized", tzName))
+		return sessionState{}, newError(InvalidParameterValue, fmt.Sprintf("time zone \"%s\" not recognized", tzName))
 	}
 	opts, err := opts.sessionLimits()
 	if err != nil {
@@ -514,7 +514,7 @@ func newSessionWithOptions(opts SessionOptions, env *Environment) (sessionState,
 func (s *sessionState) SetTimeZone(zone string) error {
 	zr, ok := s.env.resolveZone(zone)
 	if !ok {
-		return newError(InvalidParameterValue, fmt.Sprintf("time zone %q not recognized", zone))
+		return newError(InvalidParameterValue, fmt.Sprintf("time zone \"%s\" not recognized", zone))
 	}
 	s.timeZone = zr
 	return nil
@@ -681,7 +681,7 @@ func (db *engine) ensureCollationsWritable(columns []catColumn) error {
 		}
 		if fu, fc, lu, lc, skewed := snap.collationSkew(columns[i].Collation); skewed {
 			return newError(CollationVersionMismatch, fmt.Sprintf(
-				"collation %q version mismatch: this database's keys were built under %s/%s but the "+
+				"collation \"%s\" version mismatch: this database's keys were built under %s/%s but the "+
 					"loaded bundle is %s/%s; tables using it are read-only until the host operation "+
 					"upgrade_collations rebuilds them",
 				columns[i].Collation, fu, fc, lu, lc,
@@ -1156,29 +1156,6 @@ func (db *engine) isTempSequence(name string) bool {
 	return db.tempSnap().sequence(name) != nil
 }
 
-// anyTempSequence reports whether any name in a DROP SEQUENCE list is a session-local temp sequence —
-// the gate classifier for a temp DROP SEQUENCE (§5/§8).
-func (db *engine) anyTempSequence(names []string) bool {
-	for _, n := range names {
-		if db.isTempSequence(n) {
-			return true
-		}
-	}
-	return false
-}
-
-// anyTempTable reports whether any name in a multi-table DROP TABLE resolves to a session-local temp
-// table — the DDL capability gate's classification of a mixed list (temp-tables.md §5): if any target
-// is temp-scoped the whole statement is gated by the temp-DDL grant.
-func (db *engine) anyTempTable(names []string) bool {
-	for _, n := range names {
-		if db.isTempTable(n) {
-			return true
-		}
-	}
-	return false
-}
-
 // putSequenceRouted stages a sequence def into whichever scope currently owns its name (flagging the
 // matching dirty bit): session-local temp, else the main working set. A serial/IDENTITY temp column's
 // owned sequence advances (nextval flush) into its temp snapshot — like the table's rows, zero file
@@ -1585,7 +1562,7 @@ func (db *engine) SetDefaultCollation(name string) error {
 		return err
 	}
 	if name != "C" && base.resolveCollation(name) == nil {
-		return newError(UndefinedObject, fmt.Sprintf("collation %q does not exist", name))
+		return newError(UndefinedObject, fmt.Sprintf("collation \"%s\" does not exist", name))
 	}
 	value := name
 	if value == "C" {

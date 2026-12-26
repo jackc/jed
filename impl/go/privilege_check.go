@@ -30,7 +30,7 @@ func stmtIsWrite(stmt statement) bool {
 		stmt.DropAggregate != nil || stmt.CreateCast != nil || stmt.DropCast != nil ||
 		stmt.CreateSequence != nil || stmt.AlterSequence != nil || stmt.DropSequence != nil ||
 		stmt.CreateView != nil || stmt.DropView != nil || stmt.AlterView != nil || stmt.RefreshMatView != nil ||
-		stmt.Insert != nil || stmt.Update != nil || stmt.Delete != nil || stmt.Merge != nil {
+		stmt.Insert != nil || stmt.Update != nil || stmt.Delete != nil || stmt.Merge != nil || stmt.Truncate != nil {
 		return true
 	}
 	// A WITH statement with any data-modifying part is a write (it stages INSERT/UPDATE/DELETE effects
@@ -231,7 +231,7 @@ func exprCallsSeqMutator(e *exprNode) bool {
 		return false
 	case exprFieldAccess, exprFieldStar:
 		return exprCallsSeqMutator(e.Base)
-	case exprQualifiedStar:
+	case exprQualifiedStar, exprStar:
 		return false // `t.*` is a leaf relation reference — no sub-expression
 
 	case exprSubscript:
@@ -263,6 +263,8 @@ func exprCallsSeqMutator(e *exprNode) bool {
 		return exprCallsSeqMutator(&e.IsNullOf.Operand)
 	case exprIsJson:
 		return exprCallsSeqMutator(&e.IsJsonOf.Operand)
+	case exprIsBool:
+		return exprCallsSeqMutator(&e.IsBoolOf.Operand)
 	case exprJsonCtor:
 		return exprCallsSeqMutator(&e.JsonCtorOf.Operand)
 	case exprJsonExists:
@@ -486,6 +488,9 @@ func (db *engine) checkPrivileges(stmt statement) error {
 	}
 	var req privReq
 	collectStmtPrivs(stmt, &req)
+	if stmt.Truncate != nil {
+		db.collectTruncatePrivs(stmt.Truncate, &req)
+	}
 	// The functions a read view's body calls need the reader's EXECUTE (views.md §9).
 	db.collectViewFunctionPrivs(&req)
 	// The functions a read or written table's virtual generated columns call need the statement's
@@ -530,27 +535,9 @@ func (db *engine) checkPrivileges(stmt statement) error {
 	}
 	if req.isDDL {
 		// DDL is gated by the kind of relation it targets (temp-tables.md §5): a session-local temp
-		// table by allowTempDDL, everything else (persistent) by allowDDL. A CREATE TABLE is classified
-		// statically; the rest by resolving the name — a DROP TABLE / CREATE INDEX by its target table,
-		// a DROP INDEX by the index. An explicit database takes precedence.
-		var allowed bool
-		switch {
-		case req.isTempDDL ||
-			(stmt.DropTable != nil && db.anyTempTable(stmt.DropTable.Names)) ||
-			(stmt.CreateIndex != nil && db.isTempTableScoped(stmt.CreateIndex.DB, stmt.CreateIndex.Table)) ||
-			(stmt.DropIndex != nil && db.dropIndexTargetsTemp(stmt.DropIndex)) ||
-			(stmt.DropSequence != nil && db.anyTempSequence(stmt.DropSequence.Names)) ||
-			(stmt.AlterTable != nil && db.alterTableTargetsTemp(stmt.AlterTable)) ||
-			// A temporary view's DDL is temp DDL too (views.md §10): spelled TEMP or temp., or naming
-			// one of the session's temporary views.
-			(stmt.CreateView != nil && (stmt.CreateView.Temporary || (stmt.CreateView.DB != nil && *stmt.CreateView.DB == "temp"))) ||
-			(stmt.DropView != nil && db.dropViewTargetsTemp(stmt.DropView)) ||
-			(stmt.AlterView != nil && db.viewNameTargetsTemp(stmt.AlterView.DB, stmt.AlterView.Name)) ||
-			(stmt.AlterSequence != nil && db.isTempSequence(stmt.AlterSequence.Name)):
-			allowed = db.session.allowTempDDL
-		default:
-			allowed = db.session.allowDDL
-		}
+		// object by allowTempDDL, everything else (persistent) by allowDDL.
+		temp, persistent := db.ddlTargets(stmt, &req)
+		allowed := (!persistent || db.session.allowDDL) && (!temp || db.session.allowTempDDL)
 		if !allowed {
 			return newError(InsufficientPrivilege, "permission denied: DDL is not permitted in this session")
 		}
@@ -850,23 +837,52 @@ func (db *engine) viewNameTargetsTemp(q *string, name string) bool {
 	return db.isTempView(name)
 }
 
-// dropIndexTargetsTemp reports whether a DROP INDEX is temp DDL: qualified, iff the qualifier is
-// `temp`; unqualified, iff the index is one of the session's temporary indexes.
-func (db *engine) dropIndexTargetsTemp(di *dropIndex) bool {
-	if di.DB != nil {
-		return *di.DB == "temp"
+// ddlTargets reports whether a DDL statement creates, drops or alters a temporary object and whether a
+// persistent one (temp-tables.md §5). A CREATE TABLE is classified statically; the rest by resolving
+// the name — a CREATE INDEX by its target table, a DROP INDEX by the index. An explicit database takes
+// precedence, and a missing unqualified name is persistent. Only a DROP list may target both kinds.
+func (db *engine) ddlTargets(stmt statement, req *privReq) (temp, persistent bool) {
+	add := func(isTemp bool) {
+		temp = temp || isTemp
+		persistent = persistent || !isTemp
 	}
-	return db.isTempIndex(di.Name)
-}
-
-// dropViewTargetsTemp reports whether any name in a DROP VIEW list is temp DDL (viewNameTargetsTemp).
-func (db *engine) dropViewTargetsTemp(dv *dropView) bool {
-	for _, qn := range dv.Names {
-		if db.viewNameTargetsTemp(qn.DB, qn.Name) {
-			return true
+	switch {
+	case stmt.DropTable != nil:
+		for _, name := range stmt.DropTable.Names {
+			add(db.isTempTable(name))
 		}
+	case stmt.DropSequence != nil:
+		for _, name := range stmt.DropSequence.Names {
+			add(db.isTempSequence(name))
+		}
+	case stmt.DropView != nil:
+		for _, qn := range stmt.DropView.Names {
+			add(db.viewNameTargetsTemp(qn.DB, qn.Name))
+		}
+	case stmt.DropIndex != nil:
+		for _, qn := range stmt.DropIndex.Names {
+			if qn.DB != nil {
+				add(*qn.DB == "temp")
+			} else {
+				add(db.isTempIndex(qn.Name))
+			}
+		}
+	case stmt.CreateIndex != nil:
+		add(db.isTempTableScoped(stmt.CreateIndex.DB, stmt.CreateIndex.Table))
+	case stmt.AlterTable != nil:
+		add(db.alterTableTargetsTemp(stmt.AlterTable))
+	case stmt.CreateView != nil:
+		// A temporary view's DDL is temp DDL too (views.md §10): spelled TEMP or temp., or naming one
+		// of the session's temporary views.
+		add(stmt.CreateView.Temporary || (stmt.CreateView.DB != nil && *stmt.CreateView.DB == "temp"))
+	case stmt.AlterView != nil:
+		add(db.viewNameTargetsTemp(stmt.AlterView.DB, stmt.AlterView.Name))
+	case stmt.AlterSequence != nil:
+		add(db.isTempSequence(stmt.AlterSequence.Name))
+	default:
+		add(req.isTempDDL)
 	}
-	return false
+	return temp, persistent
 }
 
 // gateReadLanes runs the admission gates that the lazy read lanes (tryScanQuery / tryDeferredQuery)
@@ -1324,7 +1340,7 @@ func collectExprPrivs(e *exprNode, req *privReq, locals map[string]bool) {
 		}
 	case exprFieldAccess, exprFieldStar:
 		collectExprPrivs(e.Base, req, locals)
-	case exprQualifiedStar:
+	case exprQualifiedStar, exprStar:
 		// `t.*` names a relation already in FROM — its SELECT privilege is required by the FROM
 		// clause itself, so the star adds no new function/table privilege here.
 	case exprSubscript:
@@ -1451,7 +1467,7 @@ func exprReadsColumns(e *exprNode) bool {
 		return false
 	case exprFieldAccess, exprFieldStar:
 		return exprReadsColumns(e.Base)
-	case exprQualifiedStar:
+	case exprQualifiedStar, exprStar:
 		return true // `t.*` reads the relation's columns (e.g. `RETURNING t.*`)
 
 	case exprSubscript:
@@ -1483,6 +1499,8 @@ func exprReadsColumns(e *exprNode) bool {
 		return exprReadsColumns(&e.IsNullOf.Operand)
 	case exprIsJson:
 		return exprReadsColumns(&e.IsJsonOf.Operand)
+	case exprIsBool:
+		return exprReadsColumns(&e.IsBoolOf.Operand)
 	case exprJsonCtor:
 		return exprReadsColumns(&e.JsonCtorOf.Operand)
 	case exprJsonExists:

@@ -2657,3 +2657,18 @@ reason = "The key set build crosses the statement cost ceiling of 256 (cost.md �
 file = "subquery/indexed_existence.test"
 sql = "SELECT p.id FROM parents p WHERE p.id=4 AND EXISTS (SELECT 1 FROM edges e WHERE e.pid=p.k AND e.target<0) LIMIT 1"
 reason = "The first-match probe exhausts the 256-unit statement budget while rejecting candidates within a single prefix (cost.md §3). PostgreSQL has no matching ceiling."
+
+[[override]]
+file = "dml/update_from.test"
+sql = "UPDATE t SET v = 1 FROM LATERAL (SELECT * FROM u WHERE u.id = t.id) s"
+reason = "The FROM list never sees the target, so its name is an unknown relation, 42P01, in a LATERAL item too. PostgreSQL uses 42P10 for this one form and 42P01 for the plain derived table (grammar.md §64)."
+
+[[override]]
+file = "query/fetch_first.test"
+sql = "SELECT id FROM t ORDER BY id FETCH FIRST 1 ROW WITH TIES"
+reason = "WITH TIES is deferred, 0A000 (grammar.md §9)."
+
+[[override]]
+file = "query/generate_series_timestamp.test"
+sql = "SELECT * FROM generate_series(date '2024-01-01', date '2024-01-02', interval '1 day')"
+reason = "jed has no implicit cast from date to timestamptz (date.md), so no overload matches: 42883 (functions.md §10)."

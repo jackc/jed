@@ -468,6 +468,10 @@ const (
 	// definite boolean (NOT-negated when `negated`). `jpKind` selects the kind word; `jpUnique`
 	// selects WITH UNIQUE KEYS.
 	reIsJson
+	// reIsBool is `operand IS [NOT] {TRUE | FALSE | UNKNOWN}` (grammar.md §66): boolTest names the
+	// truth value, negated the NOT. Never NULL. No access path, estimate, implication proof or
+	// pushdown reads it.
+	reIsBool
 	// reJsonCtor is `JSON(text [(WITH|WITHOUT) UNIQUE [KEYS]])` (json-sql-functions.md §5): validate a
 	// string as a `json` value (verbatim). The operand reuses `operand`; `jpUnique` carries WITH UNIQUE
 	// KEYS. A NULL operand → NULL; a malformed string → 22P02; a duplicate key under jpUnique → 22030.
@@ -788,6 +792,14 @@ type scalarFunc int
 
 const (
 	sfAbs scalarFunc = iota
+	// The integer bitwise operators `&` `|` `#` `~` `<<` `>>` (spec/design/functions.md §2.1), at the
+	// width of `result`.
+	sfBitAnd
+	sfBitOr
+	sfBitXor
+	sfBitNot
+	sfShl
+	sfShr
 	sfRound
 	// Float scalar functions (spec/design/float.md §8). The exact / correctly-rounded set
 	// (in-contract): sfFloatAbs, sfCeil, sfFloor, sfTrunc, sfFloatRound (1- and 2-arg), sfSqrt.
@@ -1252,7 +1264,7 @@ type rExpr struct {
 	cIv      Interval        // reConstInterval
 	cFloat   float64         // reConstFloat32 / reConstFloat64 (a f32 const is held as the f64 of its value)
 	op       binaryOp        // reArith, reCompare
-	result   scalarType      // reCast target; reNeg / reArith result type
+	result   scalarType      // reCast target; reNeg / reArith result type; reConstInt type (scalarNone when unknown)
 	typmod   *decimalTypmod  // reCast: a decimal target's numeric(p,s) typmod; reArrayCast: the target's element typmod (array.md §13)
 	varchar  *uint32         // reCast: a varchar(n) text target's max length — truncate (types.md §15); reArrayCast: the element's
 	temporal *temporalTypmod // reCast: a timestamp(p) / timestamptz(p) / qualified-interval target's typmod (timestamp.md §8, interval.md §6.1); reArrayCast: the element's
@@ -1273,7 +1285,8 @@ type rExpr struct {
 	assignTy  *colType
 	assignTm  typmod
 	assignCol string
-	negated   bool // reIsNull, reDistinct
+	negated   bool     // reIsNull, reDistinct, reIsBool
+	boolTest  boolTest // reIsBool
 	// insensitive carries ILIKE (reLike) / ~* (reRegex); casingUpper selects upper vs lower
 	// (reCasing) — both collation.md §16.
 	insensitive bool
@@ -1889,7 +1902,8 @@ type planRel struct {
 type srfKind int
 
 const (
-	// srfGenerateSeries is generate_series(start, stop[, step]) — an integer series (functions.md §10).
+	// srfGenerateSeries is generate_series(start, stop[, step[, zone]]) — an integer, decimal or
+	// timestamp series (functions.md §10).
 	srfGenerateSeries srfKind = iota
 	// A scalar call in FROM produces one row even for NULL (functions.md §10).
 	srfScalar
@@ -2168,6 +2182,9 @@ type selectPlan struct {
 	columnDerivs []deriv
 	// columnDecls is each output column's declaration (create-table-as.md §2), carried the same way.
 	columnDecls []outputDecl
+	// outputItems maps each output column to its written select item, -1 for a column of a star; nil
+	// when the two lists are the same or the list is a sole `*` (withOutputItems).
+	outputItems []int
 	distinct    bool
 	// distinctOn is the number of leading order keys that form a DISTINCT ON dedup key (0 = none).
 	// The sorted rows keep the first of each run of equal keys, before LIMIT/OFFSET and projection

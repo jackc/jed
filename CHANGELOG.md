@@ -12,7 +12,7 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 68.** There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 92** (format.md lists every step). There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
@@ -22,7 +22,8 @@ All notable changes to jed are documented here. The format follows
   marks virtual generated columns. Format 63 adds materialized views. Format 64 makes GIN array
   indexes record rows holding an empty array, so `<@` and `= '{}'` can use them. Format 65 lets a
   GiST index be partial without backing an `EXCLUDE` constraint. Format 66 adds the `time` type.
-  Format 67 adds host types (type code 25). Format 68 records each host type's layout class.
+  Format 67 adds host types (type code 25). Format 68 records each host type's layout class. Format
+  92 lets an array or range column have a default.
 - **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
   column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
   statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.
@@ -35,6 +36,19 @@ All notable changes to jed are documented here. The format follows
 
 ### Added
 
+- **`UPDATE … FROM`, `DELETE … USING` and target aliases** ([grammar.md §64](spec/design/grammar.md)):
+  join the target of an `UPDATE` or `DELETE` to tables, subqueries, views or CTEs. A target row that
+  several source rows match is changed once, by the first match in source order.
+- **`TRUNCATE`** ([grammar.md §65](spec/design/grammar.md)) with table lists, `RESTART IDENTITY` and
+  `CASCADE`. It is transactional and needs the `DELETE` privilege.
+- **Defaults on array and range columns** ([constraints.md §2](spec/design/constraints.md)):
+  `tags text[] DEFAULT '{}'`. Only `DEFAULT NULL` was accepted before.
+- **`generate_series` over `timestamp` and `timestamptz`** with an `interval` step, and an optional time
+  zone ([functions.md §10](spec/design/functions.md)). A `date` argument needs a cast.
+- **More PostgreSQL syntax** ([grammar.md](spec/design/grammar.md)): `IS [NOT] TRUE / FALSE / UNKNOWN`;
+  `TRIM(BOTH … FROM …)`; `*` beside other select items (`SELECT *, a + 1`); `FETCH FIRST n ROWS ONLY`,
+  `OFFSET n ROWS` and `LIMIT ALL`; `E'…'` escape strings; the integer bitwise operators `&`, `|`, `#`,
+  `~`, `<<` and `>>`; and `DROP INDEX IF EXISTS` with a list of names.
 - **Host types, casts, operators and GiST operator classes**
   ([host-types.md](spec/design/host-types.md)): a host registers its own scalar types on the
   `Environment` (a text input and output; values compare and sort by their canonical bytes), casts
@@ -352,6 +366,21 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **`ORDER BY` a position counts the columns a qualified star produces.** `SELECT v.*, x … ORDER BY 2`
+  sorted by the wrong column or raised `42601` ([grammar.md §8](spec/design/grammar.md)).
+- **`lag`, `lead` and `nth_value` read their offset for each row.** An offset or `n` that is a column was
+  read once, from the partition's first row ([window.md §4](spec/design/window.md)).
+- **The JSON record functions no longer cut a long string to fit.** `jsonb_to_record(…) AS x(a varchar(3))`
+  and the `populate` forms raise `22001`, as a stored value does ([json-table.md](spec/design/json-table.md)).
+- **A `DROP` list needs permission for everything it names.** With only `allow_temp_ddl`, listing a
+  temporary object beside a persistent one dropped both ([temp-tables.md §5](spec/design/temp-tables.md)).
+- **`(t).name` over a table is the column `t.name`.** It uses indexes, groups and sorts as the column does,
+  and builds no record ([grammar.md §15](spec/design/grammar.md)).
+- **`ALTER COLUMN … TYPE` keeps defaults that load again**, and applies the length of a domain over
+  `varchar(n)` instead of cutting values to fit ([alter.md §3.3](spec/design/alter.md)). A default under a
+  quoted type name could stop working after the file was reopened.
+- **`RETURNING old.…` / `new.…` is NULL for a row version that does not exist**, a view's computed columns
+  and a `MERGE`'s virtual generated columns included ([generated-columns.md §5.3](spec/design/generated-columns.md)).
 - **An environment with host types no longer changes a built-in statement's plan or cost.** When
   a host type was registered, an aggregate under a cast to a built-in type (`sum(x)::text`) or
   under an operator symbol a host overloads (`sum(x) + 1` with `inet` loaded) was collected twice,

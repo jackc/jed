@@ -29,18 +29,28 @@ func rexprChildren(node *rExpr) []*rExpr {
 	add(node.operand)
 	add(node.lhs)
 	add(node.rhs)
-	add(node.caseEls)
 	for _, arm := range node.caseArms {
 		add(arm.cond)
 		add(arm.result)
 	}
+	add(node.caseEls)
 	for _, a := range node.sargs {
 		add(a)
 	}
+	return append(out, subscriptBounds(node)...)
+}
+
+// subscriptBounds returns the bound expressions of a reSubscript's specs, in order (an index, or a
+// slice's present lower and upper bounds); none for any other node. The walkers that list a node's
+// children themselves read these too.
+func subscriptBounds(node *rExpr) []*rExpr {
+	var out []*rExpr
 	for _, s := range node.subs {
-		add(s.index)
-		add(s.lower)
-		add(s.upper)
+		for _, b := range []*rExpr{s.index, s.lower, s.upper} {
+			if b != nil {
+				out = append(out, b)
+			}
+		}
 	}
 	return out
 }
@@ -332,7 +342,9 @@ func stmtKind(stmt statement) string {
 	case stmt.Delete != nil:
 		return "DELETE"
 	case stmt.Merge != nil:
-		return "MERGE"
+		return stmt.Merge.Origin.tag()
+	case stmt.Truncate != nil:
+		return "TRUNCATE TABLE"
 	case stmt.Explain != nil:
 		return "EXPLAIN"
 	default:
@@ -584,6 +596,11 @@ func (db *engine) dispatchStmtTarget(stmt statement, params []Value, ic *insertS
 		return db.executeDelete(stmt.Delete, params, cteCtx{})
 	case stmt.Merge != nil:
 		return db.executeMerge(stmt.Merge, params, cteCtx{})
+	case stmt.Truncate != nil:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeTruncate(stmt.Truncate)
 	case stmt.Explain != nil:
 		return db.executeExplain(stmt.Explain, params)
 	default:
@@ -683,7 +700,7 @@ func (db *engine) resolveExclusionDefinition(table *catTable, using string, elem
 		ty := table.Columns[ci].Type
 		// PostgreSQL resolves the opclass before the operator.
 		if el.Opclass != "" && !hasIndexOpclass(method, table.Columns, ci, el.Opclass) {
-			return 0, nil, nil, newError(UndefinedObject, fmt.Sprintf("operator class %q does not exist for access method %q", el.Opclass, indexMethodName(method)))
+			return 0, nil, nil, newError(UndefinedObject, fmt.Sprintf("operator class \"%s\" does not exist for access method \"%s\"", el.Opclass, indexMethodName(method)))
 		}
 		var op exclusionOp
 		if method == indexBtree {
@@ -735,7 +752,7 @@ func (def *indexDef) requireGistClasses(columns []catColumn) error {
 	if def.Kind == indexGist {
 		for _, k := range def.Keys {
 			if k.GistName != "" && !hasGistOpclass(k.gistType(columns), k.GistName) {
-				return newError(UndefinedObject, fmt.Sprintf("operator class %q for type %s does not exist for access method gist",
+				return newError(UndefinedObject, fmt.Sprintf("operator class \"%s\" for type %s does not exist for access method gist",
 					k.GistName, k.gistType(columns).CanonicalName()))
 			}
 		}
@@ -1439,12 +1456,14 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 				defaultExpr = de
 			}
 		} else if isArray || isRange {
-			// A DEFAULT on an array- or range-typed column is not supported this slice (array.md §12
-			// / ranges.md §8), except a bare DEFAULT NULL: it is the same as no default (PostgreSQL
-			// stores none for it), so it records nothing.
+			// An array or range column's DEFAULT is always an expression default too (constraints.md
+			// §2), and a bare DEFAULT NULL records nothing.
 			if def.Default != nil && !isBareNullDefault(def.Default) {
-				return outcome{}, newError(FeatureNotSupported,
-					"a DEFAULT on an array- or range-typed column is not supported yet")
+				de, err := db.buildContainerDefault(colType, def.Name, def.Default)
+				if err != nil {
+					return outcome{}, err
+				}
+				defaultExpr = de
 			}
 		} else if def.Default != nil {
 			ty := colType.Scalar
@@ -2257,7 +2276,7 @@ func (db *engine) resolveDefaultExprsFor(table *catTable, need []bool, ptypes *p
 		}
 		col := table.Columns[i]
 		if !col.Type.isScalar() {
-			// A composite column's default resolves by the container assignment rule it was
+			// A container column's default resolves by the container assignment rule it was
 			// validated with (a ROW(…) coerces field-by-field).
 			node, err := resolveContainerAssignTy(emptyScope(db), col.Type, col.Name, de.Expr, &aggCtx{collecting: false}, ptypes)
 			if err != nil {
@@ -3037,6 +3056,11 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 				if err != nil {
 					return outcome{}, err
 				}
+				if col.Name == table.Name {
+					if err := unwrapRowFields(&table); err != nil {
+						return outcome{}, err
+					}
+				}
 				table.Columns = append(table.Columns, col)
 				// generated-columns.md §2.2.
 				if col.PrimaryKey && isVirtual(&col) {
@@ -3568,19 +3592,33 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 					}
 					continue
 				}
-				// Without USING, convert to the unbounded base first, then check the length
-				// by assignment (alter.md §3.3). A retained default is checked at its store site.
-				assignLength := edit.Using == nil && target.Domain == nil && target.VarcharLen != nil
-				castMod := edit.TypeMod
+				erased, err := db.readSnap().eraseDecl(edit.TypeName, edit.TypeMod)
+				if err != nil {
+					return outcome{}, err
+				}
+				// Without USING, convert to the unbounded base first — a domain's erased one — then
+				// check the length by assignment, then the domain (alter.md §3.3). A retained default is
+				// converted the same way and checked at its store site, with USING too.
+				hasLength := target.VarcharLen != nil
+				assignLength := edit.Using == nil && hasLength
+				castType, castMod := edit.TypeName, edit.TypeMod
+				defaultType, defaultMod := edit.TypeName, edit.TypeMod
+				if hasLength {
+					if erased != nil {
+						defaultType = erased.TypeName
+					}
+					defaultMod = nil
+				}
 				if assignLength {
-					castMod = nil
+					castType, castMod = defaultType, defaultMod
 				}
 				source := exprNode{Kind: exprColumn, Column: table.Columns[ci].Name}
 				if edit.Using != nil {
 					source = *edit.Using
 				}
-				cast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: source, TypeName: edit.TypeName, TypeMod: castMod}}
-				value, rt, err := resolve(singleScope(db, &table), cast, nil, &aggCtx{collecting: false}, &paramTypes{})
+				cast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: source, TypeName: castType, TypeMod: castMod}}
+				params := &paramTypes{}
+				value, rt, err := resolve(singleScope(db, &table), cast, nil, &aggCtx{collecting: false}, params)
 				if err != nil {
 					return outcome{}, err
 				}
@@ -3590,6 +3628,11 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 				if assignLength {
 					ct := resolveColType(target.Type, snap.types, snap.enums)
 					value = &rExpr{kind: reAssignCoerce, operand: value, assignTy: &ct, assignTm: columnTypmod(&target), assignCol: target.Name}
+					if erased != nil {
+						if value, err = domainCoerce(db, value, erased.Domain, params); err != nil {
+							return outcome{}, err
+						}
+					}
 				}
 				// A stored generated column converts its stored values like any column and keeps its
 				// expression, which must coerce to the new type (generated-columns.md §6.4).
@@ -3605,15 +3648,11 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 					defaultSource := exprNode{Kind: exprColumn, Column: oldColumn.Name}
 					// A domain target converts the constant to its erased base: the domain's constraints
 					// apply when the default is applied, not now (domain.md §4).
-					defaultType, defaultMod := edit.TypeName, castMod
-					er, err := db.readSnap().eraseDecl(edit.TypeName, edit.TypeMod)
-					if err != nil {
-						return outcome{}, err
+					constType, constMod := defaultType, defaultMod
+					if erased != nil && !hasLength {
+						constType, constMod = erased.TypeName, erased.TypeMod
 					}
-					if er != nil {
-						defaultType, defaultMod = er.TypeName, er.TypeMod
-					}
-					defaultCast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: defaultSource, TypeName: defaultType, TypeMod: defaultMod}}
+					defaultCast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: defaultSource, TypeName: constType, TypeMod: constMod}}
 					node, _, err := resolve(singleScope(db, &defaultTable), defaultCast, nil, &aggCtx{collecting: false}, &paramTypes{})
 					if err != nil {
 						return outcome{}, err
@@ -3624,9 +3663,10 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 						return outcome{}, err
 					}
 					prepCost += m.Accrued
-					if target.Type.IsEnum() || target.Domain != nil || assignLength {
-						// Keep a literal expression when assignment must still check the length,
-						// as for an enum or domain (enum.md §4, domain.md §7).
+					if target.Type.IsEnum() || target.Type.IsComposite() || target.Type.IsArray() || target.Type.IsRange() || target.Domain != nil || hasLength {
+						// Keep a literal expression when assignment must still check the length, as for
+						// an enum, a container (whose default is always an expression, constraints.md §2)
+						// or a domain (enum.md §4, domain.md §7).
 						if v.kind != ValNull {
 							exprText := v.sqlLiteral()
 							expr, err := parseExpression(exprText)
@@ -3642,25 +3682,23 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 					if oldColumn.DefaultExpr.Unparsed {
 						return outcome{}, unparsableDefaultError(original.Name, oldColumn.Name)
 					}
-					defaultCast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: oldColumn.DefaultExpr.Expr, TypeName: edit.TypeName, TypeMod: castMod}}
-					if _, _, err := resolve(emptyScope(db), defaultCast, nil, &aggCtx{collecting: false}, &paramTypes{}); err != nil {
-						return outcome{}, err
-					}
-					typeSQL := edit.TypeName
-					if castMod != nil {
-						if r := castMod.render(); strings.HasPrefix(r, " ") {
-							typeSQL += r
-						} else {
-							typeSQL += " " + r
+					kept := oldColumn.DefaultExpr
+					// A string literal default of an array, range or composite column is read as the old
+					// type before it converts to another one.
+					oldType := oldColumn.Type
+					if (oldType.IsArray() || oldType.IsRange() || oldType.IsComposite()) && kept.Expr.Kind == exprLiteral &&
+						oldType.CanonicalName() != target.Type.CanonicalName() {
+						if kept, err = castDefault(kept, oldType.CanonicalName(), nil); err != nil {
+							return outcome{}, err
 						}
 					}
-					// The text is the canonical token rendering of the cast (format.md
-					// "Check-expression text"), as a DEFAULT written that way stores it.
-					castTokens, err := lex("CAST ( " + oldColumn.DefaultExpr.ExprText + " AS " + typeSQL + " )")
-					if err != nil {
+					if kept, err = castDefault(kept, defaultType, defaultMod); err != nil {
 						return outcome{}, err
 					}
-					target.DefaultExpr = &defaultExprDef{ExprText: renderTokens(castTokens[:len(castTokens)-1]), Expr: defaultCast}
+					if _, _, err := resolve(emptyScope(db), kept.Expr, nil, &aggCtx{collecting: false}, &paramTypes{}); err != nil {
+						return outcome{}, err
+					}
+					target.DefaultExpr = kept
 				}
 				if oldColumn.Identity != nil {
 					if err := db.retypeAlterIdentitySequence(&table, original, ci, oldColumn.Type, target.Type, columnSources, pendingSerials, snap); err != nil {
@@ -4258,21 +4296,14 @@ func retypeIdentitySequence(existing *sequenceDef, oldType, newType seqDataType)
 	return &def, nil
 }
 
-// buildContainerDefault validates a composite column's DEFAULT (composite.md §12) and keeps it as an
-// EXPRESSION default: the structural pre-walk (no column reference, subquery, …), then resolution
-// against an empty scope by the column assignment rule — a ROW(…) coerces field-by-field, a string
-// literal parses through record_in now (22P02 at CREATE, as in PostgreSQL), a bare NULL field adapts —
-// so a bad default fails at DDL time. Every application re-evaluates it per row.
 // buildDomainDefault is the DEFAULT of a domain-typed column, or of a domain itself (domain.md §1):
 // always an expression default over the erased base ty, validated as a column expression default
-// and applied (then checked) per row. A bare DEFAULT NULL is no default; a DEFAULT on an array or
-// range base is 0A000, as on an array or range column.
+// and applied (then checked) per row. A bare DEFAULT NULL is no default.
 func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) (*defaultExprDef, error) {
 	if isBareNullDefault(def) {
 		return nil, nil
 	}
-	switch {
-	case ty.IsComposite() || ty.IsEnum() || ty.IsHost():
+	if !ty.isScalar() {
 		// A bare literal over a built-in's entry converts now, as a constant default does (the
 		// scalar arm below): its conversion error is the DDL's; the text is still what persists.
 		// A literal naming the transaction clock (date's 'today') stays an expression (date.md §6).
@@ -4283,32 +4314,30 @@ func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) 
 			}
 		}
 		return db.buildContainerDefault(ty, name, def)
-	case ty.isScalar():
-		sty := ty.Scalar
-		// A bare literal converts now, as a constant default does — its conversion error is the
-		// DDL's; the text is still what persists.
-		if def.Expr.Kind == exprLiteral {
-			if _, err := storeValue(literalToValue(*def.Expr.Literal), sty, typmod{}, false, name, db.inputZone()); err != nil {
-				return nil, assignmentHint(err)
-			}
-		}
-		if err := rejectDefaultStructure(def.Expr, db.hostRegistry()); err != nil {
-			return nil, err
-		}
-		ds := emptyScope(db)
-		dn, rt, err := resolve(ds, def.Expr, &sty, &aggCtx{collecting: false}, &paramTypes{})
-		if err != nil {
-			return nil, err
-		}
-		// A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
-		_, rt, _ = hostAssignToScalar(ds, dn, rt, sty, nil)
-		if !assignableTo(rt, sty) {
-			return nil, assignmentError(fmt.Sprintf(
-				"column %s is of type %s but default expression is of type %s", name, sty.CanonicalName(), rtName(rt)))
-		}
-		return &defaultExprDef{ExprText: def.Text, Expr: def.Expr}, nil
 	}
-	return nil, newError(FeatureNotSupported, "a DEFAULT on an array- or range-typed column is not supported yet")
+	sty := ty.Scalar
+	// A bare literal converts now, as a constant default does — its conversion error is the DDL's; the
+	// text is still what persists.
+	if def.Expr.Kind == exprLiteral {
+		if _, err := storeValue(literalToValue(*def.Expr.Literal), sty, typmod{}, false, name, db.inputZone()); err != nil {
+			return nil, assignmentHint(err)
+		}
+	}
+	if err := rejectDefaultStructure(def.Expr, db.hostRegistry()); err != nil {
+		return nil, err
+	}
+	ds := emptyScope(db)
+	dn, rt, err := resolve(ds, def.Expr, &sty, &aggCtx{collecting: false}, &paramTypes{})
+	if err != nil {
+		return nil, err
+	}
+	// A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+	_, rt, _ = hostAssignToScalar(ds, dn, rt, sty, nil)
+	if !assignableTo(rt, sty) {
+		return nil, assignmentError(fmt.Sprintf(
+			"column %s is of type %s but default expression is of type %s", name, sty.CanonicalName(), rtName(rt)))
+	}
+	return &defaultExprDef{ExprText: def.Text, Expr: def.Expr}, nil
 }
 
 // hostConstDefault is a host column's constant default (layout-classes.md §13.1, host-types.md
@@ -4345,6 +4374,12 @@ func (db *engine) hostConstDefault(ty dataType, tm typmod, name string, def *def
 	return &v, true, nil
 }
 
+// buildContainerDefault validates a composite, array or range column's DEFAULT (composite.md §12,
+// constraints.md §2) and keeps it as an EXPRESSION default: the structural pre-walk (no column
+// reference, subquery, …), then resolution against an empty scope by the column assignment rule — a
+// ROW(…) coerces field-by-field, a string literal parses through record_in / array_in / range_in now
+// (22P02 at CREATE, as in PostgreSQL), a bare NULL field adapts — so a bad default fails at DDL time.
+// Every application re-evaluates it per row, an element's typmod included.
 func (db *engine) buildContainerDefault(ty dataType, colName string, def *defaultDef) (*defaultExprDef, error) {
 	if err := rejectDefaultStructure(def.Expr, db.hostRegistry()); err != nil {
 		return nil, err
@@ -4362,19 +4397,15 @@ func (db *engine) buildAlterDefault(col catColumn, def *defaultDef) (*Value, *de
 	}
 	if !col.Type.isScalar() {
 		// A bare DEFAULT NULL on a container column is the same as no default (PostgreSQL stores
-		// none for it); a composite column takes an expression default (composite.md §12); any other
-		// container DEFAULT is not supported yet.
+		// none for it); any other is an expression default (composite.md §12, constraints.md §2).
 		if dv, ok, err := db.hostConstDefault(col.Type, columnTypmod(&col), col.Name, def); ok || err != nil {
 			return dv, nil, err
 		}
 		if isBareNullDefault(def) {
 			return nil, nil, nil
 		}
-		if col.Type.IsComposite() || col.Type.IsEnum() || col.Type.IsHost() {
-			de, err := db.buildContainerDefault(col.Type, col.Name, def)
-			return nil, de, err
-		}
-		return nil, nil, newError(FeatureNotSupported, "a DEFAULT on this container type is not supported yet")
+		de, err := db.buildContainerDefault(col.Type, col.Name, def)
+		return nil, de, err
 	}
 	ty := col.Type.Scalar
 	if def.Expr.Kind == exprLiteral {
@@ -4574,11 +4605,6 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 			}
 			col.DefaultExpr = de
 		}
-	} else if ty.IsArray() || ty.IsRange() {
-		// A bare DEFAULT NULL is the same as no default (see createTable).
-		if def.Default != nil && !isBareNullDefault(def.Default) {
-			return catColumn{}, newError(FeatureNotSupported, "a DEFAULT on an array- or range-typed column is not supported yet")
-		}
 	} else if def.Default != nil {
 		dv, de, err := db.buildAlterDefault(col, def.Default)
 		if err != nil {
@@ -4590,16 +4616,32 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 }
 
 func rewriteAlterTableExpressions(table *catTable, old, next string, tableRename bool) error {
-	// A rename rewrites every stored expression's text, which needs its tokens to parse
-	// (spec/design/unparsable-definitions.md §3.2–§3.4).
+	return rewriteStoredExpressions(table, func(text string) (string, exprNode, error) {
+		if tableRename {
+			return rewriteTableQualifier(text, old, next, table.Columns)
+		}
+		return rewriteColumnIdentifier(text, table.Name, old, next, table.Columns)
+	})
+}
+
+// unwrapRowFields writes each `(t).c` of table t's stored expressions as `t.c`, for an ADD COLUMN of a
+// column named t, which `(t)` would read (grammar.md §15).
+func unwrapRowFields(table *catTable) error {
+	return rewriteStoredExpressions(table, func(text string) (string, exprNode, error) {
+		w, err := lexStored(text, table.Name, table.Columns)
+		if err != nil {
+			return "", exprNode{}, err
+		}
+		return w.render(true)
+	})
+}
+
+// rewriteStoredExpressions applies rewrite to the text of every stored expression of table.
+func rewriteStoredExpressions(table *catTable, rewrite func(text string) (string, exprNode, error)) error {
+	// The rewrite needs each expression's tokens to parse (spec/design/unparsable-definitions.md
+	// §3.2–§3.4).
 	if err := tableUnparsedError(table, true); err != nil {
 		return err
-	}
-	rewrite := func(text string) (string, exprNode, error) {
-		if tableRename {
-			return rewriteTableQualifier(text, old, next)
-		}
-		return rewriteColumnIdentifier(text, table.Name, old, next)
 	}
 	for i := range table.Checks {
 		text, expr, err := rewrite(table.Checks[i].ExprText)
@@ -5120,7 +5162,7 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 	for elemI, elem := range ci.Keys {
 		var key indexKey
 		unknownClass := func() error {
-			return newError(UndefinedObject, fmt.Sprintf("operator class %q does not exist for access method %q", elem.Opclass, indexMethodName(kind)))
+			return newError(UndefinedObject, fmt.Sprintf("operator class \"%s\" does not exist for access method \"%s\"", elem.Opclass, indexMethodName(kind)))
 		}
 		if elem.isExpr() {
 			if elem.Opclass != "" && kind != indexGist {
@@ -5747,68 +5789,97 @@ func (db *engine) buildIndexEntries(scope *string, table *catTable, def *indexDe
 	return entries, nil
 }
 
-// executeDropIndex runs a DROP INDEX (spec/design/indexes.md §2): a table's name is
-// 42809, a missing one 42704. A pure catalog edit — zero cost, like DROP TABLE. An unqualified index
-// is resolved along the resolution walk (session-local → persistent — temp-tables.md §8); a qualifier
-// names the database (`main`, `temp`, or a host attachment — attached-databases.md §3, an unknown one
-// 42P01, a read-only attachment 25006). The index is removed from the snapshot that owns it, so
-// dropping a temp table's index makes zero file writes.
+// dropIndexTarget is one resolved index of a DROP INDEX: the scope that owns it (`main`, `temp`, or a
+// host attachment), its table's key, and its name.
+type dropIndexTarget struct {
+	scope, tableKey, name string
+}
+
+// executeDropIndex runs a DROP INDEX (spec/design/indexes.md §2, grammar.md §30): every name is
+// resolved and checked before any index is dropped, and a name listed twice counts once. A table's name
+// is 42809, a missing one 42704, which IF EXISTS alone skips. A pure catalog edit — zero cost, like
+// DROP TABLE. An index is removed from the snapshot that owns it, so dropping a temp table's index makes
+// zero file writes.
 func (db *engine) executeDropIndex(di *dropIndex) (outcome, error) {
-	var scope string
-	switch {
-	case di.DB != nil:
-		if err := db.checkAttachmentWritable(di.DB); err != nil {
+	var targets []dropIndexTarget
+	for _, qn := range di.Names {
+		target, found, err := db.resolveDropIndex(qn, targets)
+		if err != nil {
 			return outcome{}, err
 		}
-		scope = *di.DB
-		if scope != "main" && scope != "temp" && db.attachReadSnap(scope) == nil {
-			return outcome{}, newError(UndefinedTable, `database "`+scope+`" is not attached`)
+		if !found {
+			if di.IfExists {
+				continue
+			}
+			return outcome{}, newError(UndefinedObject, "index does not exist: "+qn.Name)
 		}
-	case db.isTempIndex(di.Name):
+		if !slices.Contains(targets, target) {
+			targets = append(targets, target)
+		}
+	}
+	for _, t := range targets {
+		var snap *snapshot
+		switch t.scope {
+		case "temp":
+			snap = db.tempWorking()
+		case "main":
+			snap = db.working()
+		default:
+			snap = db.attachWriteSnap(t.scope)
+		}
+		snap.removeIndex(t.tableKey, t.name)
+	}
+	return outcome{Kind: outcomeStatement, Cost: 0}, nil
+}
+
+// resolveDropIndex resolves one name of a DROP INDEX list and checks that the index may be dropped,
+// dropping being the indexes the list already names. An unqualified index is resolved along the
+// resolution walk (session-local → persistent — temp-tables.md §8); a qualifier names the database
+// (`main`, `temp`, or a host attachment — attached-databases.md §3, an unknown one 42P01, a read-only
+// attachment 25006). found is false for a name no relation has.
+func (db *engine) resolveDropIndex(qn qualifiedName, dropping []dropIndexTarget) (target dropIndexTarget, found bool, err error) {
+	var scope string
+	switch {
+	case qn.DB != nil:
+		if err := db.checkAttachmentWritable(qn.DB); err != nil {
+			return dropIndexTarget{}, false, err
+		}
+		scope = *qn.DB
+		if scope != "main" && scope != "temp" && db.attachReadSnap(scope) == nil {
+			return dropIndexTarget{}, false, newError(UndefinedTable, `database "`+scope+`" is not attached`)
+		}
+	case db.isTempIndex(qn.Name):
 		scope = "temp"
 	default:
 		scope = "main"
 	}
-	// Unqualified, lkpTable covers both implicit scopes, so DROP INDEX naming a table is 42809
-	// regardless of kind; qualified, only the named database's relations count.
-	var notIndex bool
-	if di.DB == nil {
-		_, isTable := db.lkpTable(di.Name)
-		notIndex = isTable || db.isView(di.Name)
-	} else {
-		snap := db.snapForScope(scope)
-		_, isTable := snap.table(di.Name)
-		notIndex = isTable || snap.view(di.Name) != nil
+	// Unqualified, a table, view or sequence of either implicit scope is 42809; qualified, only the
+	// named database's relations count.
+	snaps := []*snapshot{db.snapForScope(scope)}
+	if qn.DB == nil {
+		snaps = []*snapshot{db.tempSnap(), db.readSnap()}
 	}
-	if notIndex {
-		return outcome{}, newError(WrongObjectType, di.Name+" is not an index")
+	for _, snap := range snaps {
+		if _, isTable := snap.table(qn.Name); isTable || snap.view(qn.Name) != nil || snap.sequence(qn.Name) != nil {
+			return dropIndexTarget{}, false, newError(WrongObjectType, qn.Name+" is not an index")
+		}
 	}
-	nameKey := di.Name
-	tableKey, def, ok := db.snapForScope(scope).findIndex(di.Name)
+	tableKey, def, ok := db.snapForScope(scope).findIndex(qn.Name)
 	if !ok {
-		return outcome{}, newError(UndefinedObject, "index does not exist: "+di.Name)
+		return dropIndexTarget{}, false, nil
 	}
-	if err := db.checkIndexOwner(scope, tableKey, &def); err != nil {
-		return outcome{}, err
+	if err := db.checkIndexOwner(scope, tableKey, &def, dropping); err != nil {
+		return dropIndexTarget{}, false, err
 	}
-	var snap *snapshot
-	switch scope {
-	case "temp":
-		snap = db.tempWorking()
-	case "main":
-		snap = db.working()
-	default:
-		snap = db.attachWriteSnap(scope)
-	}
-	snap.removeIndex(tableKey, nameKey)
-	return outcome{Kind: outcomeStatement, Cost: 0}, nil
+	return dropIndexTarget{scope: scope, tableKey: tableKey, name: qn.Name}, true, nil
 }
 
 // checkIndexOwner refuses a DROP INDEX of an index a constraint owns — a UNIQUE constraint's backing
 // index or an EXCLUDE constraint's (constraints.md §5.5, gist.md §7). 2BP01, matching PostgreSQL's
 // "cannot drop index … because constraint … requires it"; ALTER TABLE … DROP CONSTRAINT drops both.
-// scope is the index's own database (`main`, `temp`, or a host attachment).
-func (db *engine) checkIndexOwner(scope, tableKey string, def *indexDef) error {
+// scope is the index's own database (`main`, `temp`, or a host attachment); dropping is the indexes
+// the same statement already drops.
+func (db *engine) checkIndexOwner(scope, tableKey string, def *indexDef, dropping []dropIndexTarget) error {
 	snap := db.snapForScope(scope)
 	if snap == nil {
 		return nil
@@ -5827,7 +5898,7 @@ func (db *engine) checkIndexOwner(scope, tableKey string, def *indexDef) error {
 		}
 	}
 	if owner == "" {
-		return db.checkIndexFkDependents(scope, t, def)
+		return db.checkIndexFkDependents(scope, t, def, dropping)
 	}
 	return newError(DependentObjectsStillExist,
 		"cannot drop index "+def.Name+" because constraint "+owner+" on table "+t.Name+" requires it").
@@ -5843,7 +5914,7 @@ func (db *engine) checkIndexOwner(scope, tableKey string, def *indexDef) error {
 // index still covers the same set — a documented divergence from PostgreSQL, which binds the FK to
 // one index and refuses dropping that one even when a twin exists (§5.5). An FK never crosses
 // domains (temp-tables.md §8), so only the index's own domain is scanned.
-func (db *engine) checkIndexFkDependents(scope string, t *catTable, def *indexDef) error {
+func (db *engine) checkIndexFkDependents(scope string, t *catTable, def *indexDef, dropping []dropIndexTarget) error {
 	cols := def.columnOrdinals()
 	if !def.Unique || cols == nil {
 		return nil
@@ -5856,6 +5927,9 @@ func (db *engine) checkIndexFkDependents(scope string, t *catTable, def *indexDe
 		ix := &t.Indexes[i]
 		if ix.Name == def.Name || !ix.Unique {
 			continue
+		}
+		if slices.Contains(dropping, dropIndexTarget{scope: scope, tableKey: t.Name, name: ix.Name}) {
+			continue // the statement drops it too, so it covers nothing
 		}
 		if c := ix.columnOrdinals(); c != nil && slices.Equal(sortedUnique(c), set) {
 			return nil
@@ -6397,10 +6471,20 @@ func nextvalDefaultText(seqName string) string {
 	return "nextval ( '" + strings.ReplaceAll(quoteIdentifier(seqName), "'", "''") + "' )"
 }
 
-// isBareNullDefault reports whether a column DEFAULT is the bare NULL literal — the one DEFAULT a
-// composite-, array-, or range-typed column admits: it is the same as no default (PostgreSQL's
-// AddRelationNewConstraints stores no default for a NULL constant), so it records nothing
-// (composite.md §12).
+// castDefault is the default def cast to the type (typeName, tm): its text is the canonical token
+// rendering of the cast (format.md "Check-expression text"), as a DEFAULT written that way stores it.
+func castDefault(def *defaultExprDef, typeName string, tm *typeMod) (*defaultExprDef, error) {
+	tokens, err := lex("CAST ( " + def.ExprText + " AS " + typeNameSQL(typeName, tm) + " )")
+	if err != nil {
+		return nil, err
+	}
+	cast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: def.Expr, TypeName: typeName, TypeMod: tm}}
+	return &defaultExprDef{ExprText: renderTokens(tokens[:len(tokens)-1]), Expr: cast}, nil
+}
+
+// isBareNullDefault reports whether a column DEFAULT is the bare NULL literal: on a composite-, array-
+// or range-typed column it is the same as no default (PostgreSQL's AddRelationNewConstraints stores no
+// default for a NULL constant), so it records nothing (composite.md §12).
 func isBareNullDefault(def *defaultDef) bool {
 	return def.Expr.Kind == exprLiteral && def.Expr.Literal != nil && def.Expr.Literal.Kind == literalNull
 }

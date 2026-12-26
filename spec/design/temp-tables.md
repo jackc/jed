@@ -199,6 +199,10 @@ by the kind of relation the statement creates/drops, into two session capabiliti
   its name and default are unchanged, so existing callers are unaffected.
 - **`allow_temp_ddl`** *(new)* — `CREATE`/`DROP` of **session-local** temp tables.
 
+A `DROP` list needs the capability of every object it names: `DROP TABLE tt, pt` with a temporary `tt` and a
+persistent `pt` needs both. A name counts as temporary when it resolves there or is qualified `temp.`, and
+as persistent otherwise, a missing one included.
+
 **Back-compat by default-inheritance:** the new gate **defaults to `allow_ddl`'s value** when not set
 explicitly. So a session left as-is behaves exactly as today (one `allow_ddl` governs everything),
 while the untrusted-scratch pattern is `allow_ddl = off` (no persistent DDL) **+ explicit

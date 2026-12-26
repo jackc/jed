@@ -95,3 +95,44 @@ fn syntax_errors_are_reported() {
         "42601"
     );
 }
+
+// Two bare unique indexes cover one foreign key's referenced set: either may go alone, but one
+// DROP INDEX naming both would leave the key's probe without an index (constraints.md §5.5).
+#[test]
+fn drop_index_list_keeps_a_foreign_key_covered() {
+    let mut db = Database::create_memory(MemoryOptions::default())
+        .unwrap()
+        .session(SessionOptions::default());
+    run(&mut db, "CREATE TABLE p (id i32 PRIMARY KEY, k i32)").unwrap();
+    run(&mut db, "CREATE UNIQUE INDEX u1 ON p (k)").unwrap();
+    run(&mut db, "CREATE UNIQUE INDEX u2 ON p (k)").unwrap();
+    run(
+        &mut db,
+        "CREATE TABLE c (id i32 PRIMARY KEY, k i32 REFERENCES p (k))",
+    )
+    .unwrap();
+    let e = run(&mut db, "DROP INDEX u1, u2").unwrap_err();
+    assert_eq!(e.code(), "2BP01");
+    run(&mut db, "DROP INDEX u1").unwrap();
+    assert_eq!(run(&mut db, "DROP INDEX u2").unwrap_err().code(), "2BP01");
+}
+
+// A DROP INDEX list of a session that may only run temp DDL reaches no persistent index
+// (temp-tables.md §5).
+#[test]
+fn drop_index_list_needs_both_ddl_gates_when_mixed() {
+    let mut db = Database::create_memory(MemoryOptions::default())
+        .unwrap()
+        .session(SessionOptions::default());
+    run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, a i32)").unwrap();
+    run(&mut db, "CREATE INDEX ti ON t (a)").unwrap();
+    run(&mut db, "CREATE TEMP TABLE s (id i32 PRIMARY KEY, a i32)").unwrap();
+    run(&mut db, "CREATE INDEX si ON s (a)").unwrap();
+    db.set_allow_ddl(false);
+    db.set_allow_temp_ddl(true);
+    let e = run(&mut db, "DROP INDEX si, ti").unwrap_err();
+    assert_eq!(e.code(), "42501");
+    run(&mut db, "DROP INDEX si").unwrap();
+    db.set_allow_ddl(true);
+    run(&mut db, "DROP INDEX ti").unwrap();
+}

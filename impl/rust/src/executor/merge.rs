@@ -1,10 +1,12 @@
 //! `MERGE` (spec/design/merge.md): resolve the statement against its per-clause scopes (§2), run
 //! the matching pass over the buffered source and the target probe (§3), plan one action per joined
 //! pair (§4), validate the placed rows against the statement's end state (§5), project `RETURNING`
-//! (§7), and write (§6). Two-phase and all-or-nothing, like every jed write.
+//! (§7), and write (§6). Two-phase and all-or-nothing, like every jed write. A joined `UPDATE …
+//! FROM` / `DELETE … USING` (spec/design/grammar.md §64) is a MERGE of another [`MergeOrigin`] and runs
+//! here too.
 
 use super::*;
-use crate::ast::{Assignment, MergeAction, MergeMatch, MergeValue};
+use crate::ast::{Assignment, MergeAction, MergeClause, MergeMatch, MergeOrigin, MergeValue};
 
 /// A resolved `WHEN` clause. Its condition and expressions read the clause kind's evaluation row:
 /// `[target | source]` for MATCHED, `[source]` for NOT MATCHED [BY TARGET], `[target]` for NOT
@@ -70,6 +72,7 @@ pub(crate) struct MergePlan {
     target_filter: Option<RExpr>,
     /// The check-option checks of a MERGE into a view (views.md §15.6), over a placed row.
     view_checks: Vec<(String, RExpr)>,
+    /// `None` without a RETURNING clause.
     pub(crate) returning: Option<MergeReturning>,
 }
 
@@ -153,6 +156,7 @@ fn merge_scope<'a>(
         sub_rels: Vec::new(),
         star: None,
         storage_collation: false,
+        view_body: false,
         subquery_derivs: Default::default(),
         bindings: None,
         host_probes: Default::default(),
@@ -179,7 +183,7 @@ fn source_rel<'a>(table: &'a Table, label: &str, offset: usize) -> ScopeRel<'a> 
         cte: None,
         db: None,
         layer: None,
-        nullable: false,
+        presence: RowPresence::Always,
         row_names: None,
         join_hidden: None,
     }
@@ -192,6 +196,7 @@ fn version_rel<'a>(
     vw: Option<&'a ViewWrite>,
     label: &str,
     offset: usize,
+    presence: RowPresence,
 ) -> ScopeRel<'a> {
     ScopeRel {
         label: label.to_string(),
@@ -203,10 +208,28 @@ fn version_rel<'a>(
         cte: None,
         db: None,
         layer: vw.map(|vw| &vw.top),
-        nullable: false,
+        presence,
         row_names: None,
         join_hidden: None,
     }
+}
+
+/// Whether the `old` and the `new` version of a returned row exist (generated-columns.md §5.3): an
+/// `INSERT` action gives its row no old version, a `DELETE` action no new one.
+fn version_presence(clauses: &[MergeClause]) -> (RowPresence, RowPresence) {
+    let has = |f: fn(&MergeAction) -> bool| clauses.iter().any(|c| f(&c.action));
+    let insert = has(|a| matches!(a, MergeAction::Insert { .. }));
+    let update = has(|a| matches!(a, MergeAction::Update(_)));
+    let delete = has(|a| matches!(a, MergeAction::Delete));
+    let presence = |lacking: bool, having: bool| match (lacking, having) {
+        (false, _) => RowPresence::Always,
+        (true, true) => RowPresence::Sometimes,
+        (true, false) => RowPresence::Never,
+    };
+    (
+        presence(insert, update || delete),
+        presence(delete, insert || update),
+    )
 }
 
 /// Expose a joined source's inner labels and hide its USING/NATURAL copies (grammar.md §15) when the
@@ -273,13 +296,14 @@ impl Engine {
         Ok(mv)
     }
 
-    /// The plan-node label of a MERGE (explain.md §5): `Merge <table>`, naming the base table of a
-    /// view target as EXPLAIN renders it (views.md §15.5).
+    /// The plan-node label of a MERGE (explain.md §5): `Merge <table>`, or `Update <table>` / `Delete
+    /// <table>` for a joined write, naming the base table of a view target as EXPLAIN renders it
+    /// (views.md §15.5).
     pub(crate) fn merge_node(&self, m: &Merge) -> String {
         let mut m = m.clone();
         // A target the rewrite refuses names itself; its error surfaces when the MERGE runs.
         let _ = self.rewrite_merge_target(&mut m);
-        format!("Merge {}", m.table)
+        merge_root_node(&m)
     }
 
     /// The target table of a MERGE [`Self::merge_target`] validated.
@@ -422,11 +446,17 @@ impl Engine {
             .alias
             .as_deref()
             .unwrap_or_else(|| vw.map_or(table.name.as_str(), |vw| vw.view.as_str()));
-        if !label.is_empty() && label == target_label {
-            return Err(EngineError::new(
-                SqlState::DuplicateAlias,
-                format!("name \"{label}\" specified more than once"),
-            ));
+        // A joined write's FROM list shares the target's namespace, so every label in it counts
+        // (grammar.md §64); a MERGE checks only the source's own.
+        let duplicate = !label.is_empty() && label == target_label
+            || m.origin != MergeOrigin::Merge
+                && group.is_some_and(|g| g.sub_rels.iter().any(|sr| sr.label == target_label));
+        if duplicate {
+            let message = match m.origin {
+                MergeOrigin::Merge => format!("name \"{target_label}\" specified more than once"),
+                _ => format!("table name {target_label} specified more than once"),
+            };
+            return Err(EngineError::new(SqlState::DuplicateAlias, message));
         }
         let alias = m.alias.as_deref();
         let mut both = merge_scope(
@@ -610,7 +640,7 @@ impl Engine {
             None => None,
             Some(ret) => {
                 let mut scope =
-                    self.merge_returning_scope(table, vw, alias, &src_table, &label, ret)?;
+                    self.merge_returning_scope(m, table, vw, alias, &src_table, &label, ret)?;
                 with_source_group(&mut scope, group, 0);
                 scope.ctes = bindings;
                 let (mut nodes, names, types, derivs, typmods) =
@@ -754,7 +784,7 @@ impl Engine {
         let mut plans: Vec<AssignPlan> = Vec::with_capacity(assigns.len());
         let mut generated_defaults: Vec<usize> = Vec::new();
         for a in assigns {
-            let idx = col_idx(table, &a.column).map_err(|e| e.with_position(a.pos.0))?;
+            let idx = assigned_column(table, a)?;
             if table.columns[idx].identity == Some(IdentityKind::Always) && !a.is_default {
                 return Err(EngineError::generated_always_update(&a.column));
             }
@@ -812,9 +842,13 @@ impl Engine {
 
     /// The RETURNING scope (merge.md §7): the source at offset 0, the target at `m`, and the `old` /
     /// `new` qualifier-only versions at `m + n` / `m + 2n`, over the row `[source | target | old |
-    /// new | action]`; `merge_action()` reads the last slot. Aliases follow grammar.md §32.
+    /// new | action]`; `merge_action()` reads the last slot. Aliases follow grammar.md §32. `*` lists
+    /// the relations in scope order: the source first for a MERGE, the target first for a joined
+    /// write, which has no `merge_action()` (grammar.md §64).
+    #[allow(clippy::too_many_arguments)]
     fn merge_returning_scope<'a>(
         &'a self,
+        m: &Merge,
         table: &'a Table,
         vw: Option<&'a ViewWrite>,
         alias: Option<&str>,
@@ -828,9 +862,13 @@ impl Engine {
             source_rel(src_table, label, 0),
             target_rel_at(table, vw, alias, mw),
         ];
-        for (a, offset) in [
-            (ret.old_alias.as_deref(), mw + n),
-            (ret.new_alias.as_deref(), mw + 2 * n),
+        if m.origin != MergeOrigin::Merge {
+            rels.swap(0, 1);
+        }
+        let (old_row, new_row) = version_presence(&m.clauses);
+        for (a, offset, presence) in [
+            (ret.old_alias.as_deref(), mw + n, old_row),
+            (ret.new_alias.as_deref(), mw + 2 * n, new_row),
         ] {
             if let Some(a) = a {
                 if rels.iter().any(|r| r.label == a) {
@@ -839,19 +877,19 @@ impl Engine {
                         format!("table name {a} specified more than once"),
                     ));
                 }
-                rels.push(version_rel(table, vw, a, offset));
+                rels.push(version_rel(table, vw, a, offset, presence));
             }
         }
-        for (pseudo, offset, aliased) in [
-            ("old", mw + n, ret.old_alias.is_some()),
-            ("new", mw + 2 * n, ret.new_alias.is_some()),
+        for (pseudo, offset, aliased, presence) in [
+            ("old", mw + n, ret.old_alias.is_some(), old_row),
+            ("new", mw + 2 * n, ret.new_alias.is_some(), new_row),
         ] {
             if !aliased && !rels.iter().any(|r| r.label == pseudo) {
-                rels.push(version_rel(table, vw, pseudo, offset));
+                rels.push(version_rel(table, vw, pseudo, offset, presence));
             }
         }
         let mut scope = merge_scope(self, rels, &[]);
-        scope.merge_action = Some(mw + 3 * n);
+        scope.merge_action = (m.origin == MergeOrigin::Merge).then_some(mw + 3 * n);
         Ok(scope)
     }
 
@@ -1300,6 +1338,10 @@ impl Engine {
                     continue;
                 }
                 any = true;
+                // A joined write changes a target row once: a later pair stops here (grammar.md §64).
+                if m.origin != MergeOrigin::Merge && affected.contains(&key) {
+                    continue;
+                }
                 if has_by_source {
                     matched.insert(key.clone());
                 }
@@ -1820,6 +1862,17 @@ impl Engine {
             },
         })
     }
+}
+
+/// `Merge <table>`, `Update <table>` or `Delete <table>`: the root node of a rewritten MERGE
+/// (explain.md §5).
+pub(crate) fn merge_root_node(m: &Merge) -> String {
+    let kind = match m.origin {
+        MergeOrigin::Merge => "Merge",
+        MergeOrigin::Update => "Update",
+        MergeOrigin::Delete => "Delete",
+    };
+    format!("{kind} {}", m.table)
 }
 
 /// The touched set of a target row (merge.md §9): every target column the join condition, a MATCHED

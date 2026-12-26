@@ -181,17 +181,22 @@ fn not_updatable(kind: WriteKind, view: &str) -> EngineError {
     )
 }
 
-/// The position of the FROM item's column a select item names, when the item is a plain column
-/// reference (bare, or qualified by the FROM item's label) — an updatable view column (§15.1).
-fn column_ref_position(e: &Expr, label: &str, below: &[String]) -> Option<usize> {
-    let name = match e {
-        Expr::Column(name, _) => name,
-        Expr::QualifiedColumn {
-            qualifier, name, ..
-        } if qualifier == label => name,
-        _ => return None,
-    };
-    below.iter().position(|n| n == name)
+/// What each output column of the updatable body `sel` is over its one FROM item, labeled `label` and
+/// exposing `from`'s columns (§15.1): the column a plain reference names — bare, `label.c`, or
+/// `(label).c`, a column of `(label).*` included — else a read-only expression.
+fn layer_cols(catalog: &Engine, sel: &Select, label: &str, from: &Table) -> Result<Vec<LayerCol>> {
+    let mut scope = Scope::single(catalog, from);
+    scope.rels[0].label = label.to_string();
+    let outputs = OutputCols::new(&scope, &sel.items, &mut ParamTypes::default())?;
+    (0..outputs.len())
+        .map(|i| {
+            Ok(match outputs.target(i, &scope)? {
+                ColTarget::Slot(Resolved::Local(j)) => LayerCol::Ref(j),
+                ColTarget::Slot(_) => unreachable!("a view body has one FROM item and no parent"),
+                ColTarget::Expr(e) => LayerCol::Expr(e.clone()),
+            })
+        })
+        .collect()
 }
 
 /// Apply a column alias list over a relation's column names (a partial rename, grammar.md §15).
@@ -241,8 +246,8 @@ impl Engine {
 
     /// The single FROM item of an automatically updatable body (views.md §15.1), or `None`. For
     /// `INSERT` / `UPDATE` (`check_cols`) the body must also output at least one plain column
-    /// reference. A stored body has no `*`; at `CREATE VIEW` a `*` or `label.*` item counts as plain
-    /// column references, which it expands to (§1.1 step 4).
+    /// reference. A stored body has no `*` or `label.*`; at `CREATE VIEW` they count, like
+    /// `(label).*`, as the plain column references they expand to (§1.1 step 4).
     pub(crate) fn updatable_shape<'b>(
         &self,
         body: &'b QueryExpr,
@@ -296,11 +301,16 @@ impl Engine {
         }
         if check_cols {
             let label = tref.alias.as_deref().unwrap_or(&tref.name);
+            let names = self.from_item_columns(tref);
+            let is_column = |n: &str| names.iter().any(|c| c == n);
             let plain = matches!(sel.items, SelectItems::All(_))
                 || items.iter().any(|it| match &it.expr {
-                    Expr::Column(_, _) => true,
+                    Expr::Column(_, _) | Expr::Star(_) => true,
                     Expr::QualifiedColumn { qualifier, .. }
                     | Expr::QualifiedStar { qualifier, .. } => qualifier == label,
+                    Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => {
+                        base.whole_row_label(is_column) == Some(label)
+                    }
                     _ => false,
                 });
             if !plain {
@@ -308,6 +318,19 @@ impl Engine {
             }
         }
         Some((sel, tref))
+    }
+
+    /// The column names the FROM item of an updatable body exposes, its column alias list applied.
+    fn from_item_columns(&self, tref: &TableRef) -> Vec<String> {
+        let names = match self.table(&tref.name) {
+            Some(t) => t.columns.iter().map(|c| c.name.clone()).collect(),
+            None => self
+                .visible_view(&tref.name)
+                .expect("an updatable FROM item")
+                .columns
+                .clone(),
+        };
+        renamed(names, tref.column_aliases.as_deref())
     }
 
     /// Validate a write through `name` and build its layer chain (views.md §15.3 steps 2–6), or
@@ -400,27 +423,26 @@ impl Engine {
                 .updatable_shape(level_body, kind != WriteKind::Delete)
                 .ok_or_else(|| not_updatable(kind, &level_view.name))?;
             let label = tref.alias.clone().unwrap_or_else(|| tref.name.clone());
-            let below_names = match self.table(&tref.name) {
-                Some(t) => t.columns.iter().map(|c| c.name.clone()).collect(),
-                None => self
-                    .visible_view(&tref.name)
-                    .expect("an updatable FROM item")
-                    .columns
-                    .clone(),
+            let from = match self.table(&tref.name) {
+                Some(t) => match tref.column_aliases.as_deref() {
+                    Some(list) => renamed_base_table(t, tref, list)?,
+                    None => Box::new(t.clone()),
+                },
+                None => {
+                    let (_, types, derivs, typmods) =
+                        metas.get(&tref.name).expect("a planned chain view");
+                    let names = self.from_item_columns(tref);
+                    cte_synthetic_table_cols(
+                        &tref.name,
+                        &names,
+                        types,
+                        Some(derivs),
+                        Some(typmods),
+                        None,
+                    )?
+                }
             };
-            let below_names = renamed(below_names, tref.column_aliases.as_deref());
-            let SelectItems::Items(items) = &sel.items else {
-                unreachable!("an updatable body lists its items")
-            };
-            let cols: Vec<LayerCol> = items
-                .iter()
-                .map(
-                    |it| match column_ref_position(&it.expr, &label, &below_names) {
-                        Some(j) => LayerCol::Ref(j),
-                        None => LayerCol::Expr(it.expr.clone()),
-                    },
-                )
-                .collect();
+            let cols = layer_cols(self, sel, &label, &from)?;
             if kind != WriteKind::Delete {
                 let mut ordered = cur.clone();
                 ordered.extend_from_slice(&set_cur);
@@ -615,7 +637,14 @@ impl Engine {
                     .below
                     .as_deref()
                     .expect("a view layer reads a level below");
-                let lscope = Scope::layer_body(self, table, 0, &layer.below_label, below);
+                let lscope = Scope::layer_body(
+                    self,
+                    table,
+                    0,
+                    &layer.below_label,
+                    below,
+                    RowPresence::Always,
+                );
                 let node = resolve_ordered_filter(&lscope, filter, &mut ParamTypes::default())?;
                 out = Some(match out {
                     None => node,
@@ -677,7 +706,14 @@ impl Engine {
                         .below
                         .as_deref()
                         .expect("a view layer reads a level below");
-                    let lscope = Scope::layer_body(self, table, 0, &l.below_label, below);
+                    let lscope = Scope::layer_body(
+                        self,
+                        table,
+                        0,
+                        &l.below_label,
+                        below,
+                        RowPresence::Always,
+                    );
                     let node = resolve_boolean_filter(&lscope, filter, &mut ParamTypes::default())?;
                     out.push((view.clone(), node));
                 }
@@ -697,7 +733,8 @@ pub(crate) type ViewColumnsMeta = (Vec<String>, Vec<ResolvedType>, Vec<Deriv>, V
 /// Resolve a reference to column `col` of the layered relation `rel` found `level` scopes out
 /// (views.md §15.2): an updatable column is the base column itself; a read-only one is its select
 /// item, resolved in the owning view body's isolated scope placed `level` scopes out, so its
-/// column references read the same base row.
+/// column references read the same base row. Over a RETURNING version that may be absent the item
+/// follows the virtual generated column's rule (generated-columns.md §5.3).
 pub(crate) fn resolve_layer_ref(
     scope: &Scope,
     agg: &AggCtx,
@@ -727,9 +764,33 @@ pub(crate) fn resolve_layer_ref(
                 .below
                 .as_deref()
                 .expect("a view layer reads a level below");
-            let body =
-                Scope::layer_body(scope.catalog, r.table, r.offset, &owner.below_label, below);
-            resolve_at_depth(&body, level, e)
+            let guard = match r.presence {
+                RowPresence::Sometimes if !null_propagating(e, &below.columns) => Some(
+                    presence_column(r.table).ok_or_else(|| virtual_null_extension_error(name))?,
+                ),
+                _ => None,
+            };
+            let body = Scope::layer_body(
+                scope.catalog,
+                r.table,
+                r.offset,
+                &owner.below_label,
+                below,
+                r.presence,
+            );
+            let (node, ty) = resolve_at_depth(&body, level, e)?;
+            if r.presence == RowPresence::Never {
+                return Ok((RExpr::ConstNull, ty));
+            }
+            let Some(i) = guard else {
+                return Ok((node, ty));
+            };
+            let index = r.offset + i;
+            let test = match level {
+                0 => RExpr::Column(index),
+                _ => RExpr::OuterColumn { level, index },
+            };
+            Ok((null_unless_present(test, node), ty))
         }
     }
 }

@@ -19,7 +19,7 @@ import (
 //     token;
 //   - each base-table column a name in the body binds to (bare, qualified, correlated,
 //     USING/NATURAL on both sides, and `*` expansions);
-//   - each written `*` / `rel.*` select item with the columns it expanded to.
+//   - each written `*` / `rel.*` / `(rel).*` select item with the columns it expanded to.
 //
 // Positions are token indices into lex(definition), so every edit is a token edit on the stored text
 // followed by the canonical re-render (format.md *Check-expression text*). A nested view reference
@@ -81,11 +81,20 @@ type traceColumn struct {
 	ordinal int
 }
 
-// traceStar is one written `*` / `rel.*` and the columns it expanded to (views.md §5).
+// traceStar is one written star and the columns it expanded to (views.md §5).
 type traceStar struct {
-	qualified bool
-	cols      []starColumn
+	form starForm
+	cols []starColumn
 }
+
+// starForm is how a star is written.
+type starForm int
+
+const (
+	starBare      starForm = iota // `*`
+	starQualified                 // `rel.*`
+	starOfRow                     // `(rel).*`, the columns of a whole-row reference (grammar.md §15)
+)
 
 // starColumn is one column of a frozen star: the label it renders under (hasLabel false = a bare
 // "column") and the column name.
@@ -167,9 +176,9 @@ func (db *engine) traceCatalogItem(tref *tableRef) error {
 }
 
 // traceStar records a written star's expansion (views.md §5).
-func (db *engine) traceStar(pos tokPos, qualified bool, cols []starColumn) {
+func (db *engine) traceStar(pos tokPos, form starForm, cols []starColumn) {
 	if db.viewTrace != nil {
-		db.viewTrace.stars[pos] = traceStar{qualified: qualified, cols: cols}
+		db.viewTrace.stars[pos] = traceStar{form: form, cols: cols}
 	}
 }
 
@@ -1364,12 +1373,27 @@ func viewOutputNames(bodyNames, list []string) ([]string, error) {
 // (views.md §5): a labeled column as `"label" . "column"`, an unlabeled one as `"column"`,
 // comma-separated.
 func freezeStars(tokens []token, trace *viewTrace) string {
+	// Keyed by the star's first token.
+	stars := map[int]traceStar{}
+	ends := map[int]int{}
+	for pos, star := range trace.stars {
+		start, end := int(pos), int(pos)+1
+		switch star.form {
+		case starQualified:
+			end += 2
+		case starOfRow:
+			// The position is the `*` of `( rel ) . *`; the name may stand in several parentheses.
+			name := parenthesizedName(tokens, start-2)
+			start = name - (start - 2 - name)
+		}
+		stars[start], ends[start] = star, end
+	}
 	out := make([]token, 0, len(tokens))
 	for i := 0; i < len(tokens); {
 		if tokens[i].Kind == tokEof {
 			break
 		}
-		star, ok := trace.stars[tokPos(i)]
+		star, ok := stars[i]
 		if !ok {
 			out = append(out, tokens[i])
 			i++
@@ -1384,11 +1408,7 @@ func freezeStars(tokens []token, trace *viewTrace) string {
 			}
 			out = append(out, nameToken(c.column))
 		}
-		if star.qualified {
-			i += 3
-		} else {
-			i++
-		}
+		i = ends[i]
 	}
 	return renderTokens(out)
 }

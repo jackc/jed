@@ -770,7 +770,7 @@ PostgreSQL allows them: a commutator is `42P13` ("only binary operators can have
 PostgreSQL's `CREATE OPERATOR` says); a negator and a selectivity class need a `boolean` result
 (`42P13`), and the negator is another prefix operator of the same operand type, linked both ways.
 A prefix `-` over a type the built-in negation accepts is `42723`, the last row of the table below.
-Resolution mirrors the binary steps: the built-in prefix operator first (only `-` has one), then
+Resolution mirrors the binary steps: the built-in prefix operator first (only `-` and `~` have one), then
 the host prefix operators of the symbol by the host function rules, then `-` once more over a
 host-typed operand converted through its implicit cast. `EXPLAIN` renders the call `(~ #0)`, a
 built-in prefix operator's spelling. `CREATE OPERATOR` without `LEFTARG` follows the same rules

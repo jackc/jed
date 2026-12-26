@@ -1,6 +1,6 @@
 //! SQL syntax highlighting for the editor (spec/design/cli.md §6). A small line-spanning
 //! tokenizer mirroring the engine lexer's lexical rules (grammar.md §33): `'...'` strings
-//! with `''` escaping, `--` line comments, nested `/* */` block comments — block comments
+//! with `''` escaping, `E'...'` strings with backslash escapes too, `--` line comments, nested `/* */` block comments — block comments
 //! and strings carry across lines. Pure token classification — no ratatui types here; the
 //! class → style mapping lives in draw.rs, which renders the editor content from these
 //! spans (tui-textarea offers no per-token styling).
@@ -29,6 +29,8 @@ enum State {
     Normal,
     /// Inside a `'...'` string (the engine's strings may span lines).
     InString,
+    /// Inside an `E'...'` escape string, where a backslash takes the next character with it.
+    InEscapeString,
     /// Inside `/* */` block comments, `depth` levels deep (they nest — grammar.md §33).
     InBlockComment(usize),
 }
@@ -65,10 +67,14 @@ fn highlight_line(line: &str, mut state: State) -> (Vec<Span>, State) {
     let mut i = 0;
     while i < chars.len() {
         match state {
-            State::InString => {
+            State::InString | State::InEscapeString => {
                 // Consume to the closing quote; '' is an escaped quote, not a close.
                 let start = i;
                 while i < chars.len() {
+                    if chars[i] == '\\' && state == State::InEscapeString {
+                        i = (i + 2).min(chars.len());
+                        continue;
+                    }
                     if chars[i] == '\'' {
                         if chars.get(i + 1) == Some(&'\'') {
                             i += 2;
@@ -139,6 +145,12 @@ fn highlight_line(line: &str, mut state: State) -> (Vec<Span>, State) {
                         i += 1;
                     }
                     let word: String = chars[start..i].iter().collect();
+                    if word.eq_ignore_ascii_case("e") && chars.get(i) == Some(&'\'') {
+                        state = State::InEscapeString;
+                        push(Class::Str, format!("{word}'"), &mut spans);
+                        i += 1;
+                        continue;
+                    }
                     let class = if WORDS.iter().any(|w| w.eq_ignore_ascii_case(&word)) {
                         Class::Keyword
                     } else {
@@ -234,6 +246,19 @@ mod tests {
                 s(Class::Comment, "still */ inner */"),
                 s(Class::Plain, " "),
                 s(Class::Keyword, "SELECT"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_backslash_quote_does_not_close_an_escape_string() {
+        assert_eq!(
+            one("E'a\\'b' x 'c\\' y"),
+            vec![
+                s(Class::Str, "E'a\\'b'"),
+                s(Class::Plain, " x "),
+                s(Class::Str, "'c\\'"),
+                s(Class::Plain, " y"),
             ]
         );
     }

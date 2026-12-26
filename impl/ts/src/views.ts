@@ -11,7 +11,7 @@
 //     token (TableRefPos);
 //   - each base-table column a name in the body binds to (bare, qualified, correlated, USING /
 //     NATURAL on both sides, and `*` expansions);
-//   - each written `*` / `rel.*` select item with the columns it expanded to.
+//   - each written `*` / `rel.*` / `(rel).*` select item with the columns it expanded to.
 //
 // Positions are token indices into lex(definition), so every edit is a token edit on the stored text
 // followed by the canonical re-render (format.md *Check-expression text*). A nested view reference
@@ -25,7 +25,7 @@ import type { OutputDecl } from "./resolve.ts";
 import { rtName } from "./scope.ts";
 import { compareViewDeps } from "./format.ts";
 import { lex } from "./lexer.ts";
-import { renderTokens } from "./parser.ts";
+import { parenthesizedNameAt, renderTokens } from "./parser.ts";
 import type { Token } from "./token.ts";
 import { compareTextC } from "./value.ts";
 import { hostTypmodName } from "./host_typmod.ts";
@@ -34,9 +34,13 @@ import { rtIsInterval, rtIsTimestamp, rtIsTimestamptz } from "./host_type.ts";
 // TraceItem is one traced FROM item (views.md §7): what it binds and where it is written.
 export type TraceItem = { kind: ViewDepKind; name: string; pos: TableRefPos };
 
-// TraceStar is one written `*` / `rel.*` and the columns it expanded to (views.md §5): each column
-// with the label it renders under (null = a bare `"column"`).
-export type TraceStar = { qualified: boolean; cols: [string | null, string][] };
+// StarForm is how a star is written: `*`, `rel.*`, or `(rel).*` — the columns of a whole-row reference
+// (grammar.md §15).
+export type StarForm = "bare" | "qualified" | "row";
+
+// TraceStar is one written star and the columns it expanded to (views.md §5): each column with the
+// label it renders under (null = a bare `"column"`).
+export type TraceStar = { form: StarForm; cols: [string | null, string][] };
 
 // ViewTrace is what one traced planning pass of a view body binds (views.md §5/§6/§7).
 export class ViewTrace {
@@ -49,7 +53,8 @@ export class ViewTrace {
   catalogRels: Set<string> = new Set();
   // Every referenced base-table column: table name → column ordinals.
   columns: Map<string, Set<number>> = new Map();
-  // Each written star's expansion, keyed by its token position.
+  // Each written star's expansion, keyed by its token position: that of the `*` of a `(rel).*`, else of
+  // the item's first token.
   stars: Map<number, TraceStar> = new Map();
   // Every referenced column of a view: view name → column ordinals. Not a persisted dependency (§6):
   // re-validation after CREATE OR REPLACE VIEW reads it (§8).
@@ -159,11 +164,23 @@ const AS_TOKEN: Token = { kind: "word", word: "as" };
 // (views.md §5): a labeled column as `"label" . "column"`, an unlabeled one as `"column"`,
 // comma-separated.
 export function freezeStars(tokens: Token[], trace: ViewTrace): string {
+  // Keyed by the star's first token, with the token after its last.
+  const stars = new Map<number, { cols: TraceStar["cols"]; end: number }>();
+  for (const [pos, { form, cols }] of trace.stars) {
+    if (form === "row") {
+      // `( rel ) . *`; the name may stand in several parentheses.
+      const dot = pos - 1;
+      const name = parenthesizedNameAt(tokens, dot);
+      stars.set(name - (dot - 1 - name), { cols, end: pos + 1 });
+    } else {
+      stars.set(pos, { cols, end: pos + (form === "qualified" ? 3 : 1) });
+    }
+  }
   const out: Token[] = [];
   let i = 0;
   while (i < tokens.length) {
     if (tokens[i]!.kind === "eof") break;
-    const star = trace.stars.get(i);
+    const star = stars.get(i);
     if (star === undefined) {
       out.push(tokens[i]!);
       i++;
@@ -177,7 +194,7 @@ export function freezeStars(tokens: Token[], trace: ViewTrace): string {
       }
       out.push(quoted(column));
     });
-    i += star.qualified ? 3 : 1;
+    i = star.end;
   }
   return renderTokens(out);
 }

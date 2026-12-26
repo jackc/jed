@@ -627,8 +627,8 @@ so a chain of `d` such CTEs plans in `O(d)`.
 
 **Data-modifying parts.** A single reference from the source query of an `INSERT`, a `MERGE`
 `USING` query or a subquery of a write uses this same rule. This includes an `UPDATE` assignment
-and a `DELETE` predicate. A direct `UPDATE … FROM` or `DELETE … USING` remains outside the
-grammar ([grammar.md §15](grammar.md)). Static counts fix the modes before the writes execute.
+and a `DELETE` predicate. The source list of an `UPDATE … FROM` or `DELETE … USING` is planned as a
+`USING` query and follows it too ([grammar.md §64](grammar.md)). Static counts fix the modes before the writes execute.
 Once a mode is fixed to materialize, no subsequent write plan can expand that binding: any
 predicate moved into an expanded body would be lost when execution reads the shared buffer.
 Resolving the `RETURNING` schema and typing parameters must leave the expansion available for

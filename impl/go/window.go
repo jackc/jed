@@ -195,6 +195,52 @@ func (c *frameCtx) isExcluded(pos, k int, exclude frameExclusion) bool {
 	}
 }
 
+// excludedSpans is the rows of [lo, hi) that EXCLUDE drops for the row at pos: at most two spans of
+// sorted positions, in order, either of which may be empty.
+func (c *frameCtx) excludedSpans(pos, lo, hi int, exclude frameExclusion) [2]rowSpan {
+	var spans [2]rowSpan
+	switch exclude {
+	case frameExcludeCurrentRow:
+		spans[0] = rowSpan{pos, pos + 1}
+	case frameExcludeGroup:
+		spans[0] = rowSpan{c.peerStart[pos], c.peerEnd[pos]}
+	case frameExcludeTies:
+		spans = [2]rowSpan{{c.peerStart[pos], pos}, {pos + 1, c.peerEnd[pos]}}
+	}
+	for i, span := range spans {
+		start := max(span.start, lo)
+		spans[i] = rowSpan{start, max(start, min(span.end, hi))}
+	}
+	return spans
+}
+
+// rowSpan is a half-open span of sorted positions.
+type rowSpan struct{ start, end int }
+
+// keptRows is how many rows of [lo, hi) EXCLUDE keeps for the row at pos.
+func (c *frameCtx) keptRows(pos, lo, hi int, exclude frameExclusion) int {
+	kept := hi - lo
+	for _, span := range c.excludedSpans(pos, lo, hi, exclude) {
+		kept -= span.end - span.start
+	}
+	return kept
+}
+
+// nthRow is the sorted position of the nth (from 1) row of [lo, hi) that EXCLUDE keeps for the row at
+// pos, ok=false when there is none. It is found by position rather than by walking the frame.
+func (c *frameCtx) nthRow(pos, lo, hi int, nth int64, exclude frameExclusion) (int, bool) {
+	if nth < 1 || nth > int64(hi-lo) {
+		return 0, false
+	}
+	k := lo + int(nth) - 1
+	for _, span := range c.excludedSpans(pos, lo, hi, exclude) {
+		if k >= span.start {
+			k += span.end - span.start
+		}
+	}
+	return k, k < hi
+}
+
 // frameExclusion returns a resolved frame's exclusion, or NoOthers for the default (nil) frame.
 func newFrameExclusion(frame *resolvedFrame) frameExclusion {
 	if frame == nil {
@@ -679,8 +725,8 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 			case planLag, planLead:
 				// lag/lead (window.md §4): the value `offset` positions back (lag) / forward (lead)
 				// in the partition, else the default (or NULL). Frame-insensitive — offset is by
-				// sorted position. The value is evaluated for every row; offset once (NULL → all
-				// NULL); the default per out-of-range row.
+				// sorted position. The value is evaluated for every row; the offset for each current row
+				// over that row (NULL → NULL, not the default); the default only for a row that uses it.
 				np := len(ordered)
 				// The partition's operand cache is transient operator state (memory.md §6.8),
 				// released once the partition's results are computed.
@@ -700,23 +746,6 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 					}
 					vals[pos] = v
 				}
-				// offset: evaluated once from the first sorted row; NULL → NULL for every row;
-				// absent → 1. A negative offset reverses the direction (lag(v,-1) acts like lead).
-				var offset int64
-				offsetNull := false
-				if len(spec.args) >= 2 {
-					ov, err := spec.args[1].eval(rows[ordered[0]], env, meter)
-					if err != nil {
-						return err
-					}
-					if ov.IsNull() {
-						offsetNull = true
-					} else {
-						offset = ov.num
-					}
-				} else {
-					offset = 1
-				}
 				var dir int64 = -1
 				if spec.plan == planLead {
 					dir = 1
@@ -726,25 +755,33 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 						return err
 					}
 					meter.Charge(costs.WindowResult)
-					switch {
-					case offsetNull:
-						results[ri] = NullValue()
-					default:
-						target := int64(pos) + dir*offset
-						if target >= 0 && target < int64(np) {
-							// vals[target] is a Value; copy it (the slot is reassigned per row).
-							v := vals[target]
-							results[ri] = v
-						} else if len(spec.args) == 3 {
-							v, err := spec.args[2].eval(rows[ri], env, meter)
-							if err != nil {
-								opCache.releaseAll()
-								return err
-							}
-							results[ri] = v
-						} else {
-							results[ri] = NullValue()
+					// An absent offset is 1. A negative one reverses the direction (lag(v,-1) acts like lead).
+					var offset int64 = 1
+					if len(spec.args) >= 2 {
+						ov, err := spec.args[1].eval(rows[ri], env, meter)
+						if err != nil {
+							opCache.releaseAll()
+							return err
 						}
+						if ov.IsNull() {
+							results[ri] = NullValue()
+							continue
+						}
+						offset = ov.num
+					}
+					target := int64(pos) + dir*offset
+					if target >= 0 && target < int64(np) {
+						// vals[target] is a Value; copy it (the slot is reassigned per row).
+						results[ri] = vals[target]
+					} else if len(spec.args) == 3 {
+						v, err := spec.args[2].eval(rows[ri], env, meter)
+						if err != nil {
+							opCache.releaseAll()
+							return err
+						}
+						results[ri] = v
+					} else {
+						results[ri] = NullValue()
 					}
 				}
 				opCache.releaseAll()
@@ -1041,22 +1078,6 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 					}
 					vals[pos] = v
 				}
-				// nth_value's position — evaluated once; NULL → NULL for all; < 1 → 22016.
-				var nth int // the 1-based position (0 unused for first/last)
-				nthNull := false
-				if spec.plan == planNthValue {
-					nv, err := spec.args[1].eval(rows[ordered[0]], env, meter)
-					if err != nil {
-						return err
-					}
-					if nv.IsNull() {
-						nthNull = true
-					} else if nv.num >= 1 {
-						nth = int(nv.num)
-					} else {
-						return newError(InvalidArgumentForNthValue, "argument of nth_value must be greater than zero")
-					}
-				}
 				ctx := newFrameCtx(ordered, rows, spec.order, collKeys)
 				exclude := newFrameExclusion(spec.frame)
 				for pos := 0; pos < np; pos++ {
@@ -1068,36 +1089,32 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 					if err != nil {
 						return err
 					}
-					// first/last/nth pick over the frame's NON-excluded rows (window.md §6); the
-					// NoOthers fast path breaks on the first row, so it stays O(1).
+					// first/last/nth pick over the frame's NON-excluded rows (window.md §6).
 					out := NullValue()
 					switch spec.plan {
 					case planFirstValue:
-						for k := lo; k < hi; k++ {
-							if !ctx.isExcluded(pos, k, exclude) {
-								out = vals[k]
-								break
-							}
+						if k, ok := ctx.nthRow(pos, lo, hi, 1, exclude); ok {
+							out = vals[k]
 						}
 					case planLastValue:
-						for k := hi - 1; k >= lo; k-- {
-							if !ctx.isExcluded(pos, k, exclude) {
-								out = vals[k]
-								break
-							}
+						kept := ctx.keptRows(pos, lo, hi, exclude)
+						if k, ok := ctx.nthRow(pos, lo, hi, int64(kept), exclude); ok {
+							out = vals[k]
 						}
 					default: // planNthValue
-						if !nthNull {
-							count := 0
-							for k := lo; k < hi; k++ {
-								if ctx.isExcluded(pos, k, exclude) {
-									continue
-								}
-								count++
-								if count == nth {
-									out = vals[k]
-									break
-								}
+						// The 1-based position, evaluated for each current row over that row: NULL → NULL,
+						// < 1 → 22016.
+						nv, err := spec.args[1].eval(rows[ordered[pos]], env, meter)
+						if err != nil {
+							return err
+						}
+						if !nv.IsNull() {
+							nth := nv.num
+							if nth < 1 {
+								return newError(InvalidArgumentForNthValue, "argument of nth_value must be greater than zero")
+							}
+							if k, ok := ctx.nthRow(pos, lo, hi, nth, exclude); ok {
+								out = vals[k]
 							}
 						}
 					}

@@ -21,6 +21,7 @@ read_query = 4
 insert = 6
 update = 14
 delete = 6
+truncate = 1
 upsert = 2
 commit = 16
 rollback = 1

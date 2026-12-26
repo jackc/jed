@@ -393,7 +393,7 @@ fn comparison(e: &RExpr) -> bool {
             ..
         } => [lhs.as_ref(), rhs.as_ref()]
             .iter()
-            .all(|x| matches!(x, RExpr::Column(_) | RExpr::ConstInt(_))),
+            .all(|x| matches!(x, RExpr::Column(_) | RExpr::ConstInt(..))),
         _ => false,
     }
 }
@@ -421,7 +421,7 @@ impl Matches {
         };
         let get = |x: &RExpr| match x {
             RExpr::Column(c) => self.get(p, *c),
-            RExpr::ConstInt(n) => Some(*n),
+            RExpr::ConstInt(n, _) => Some(*n),
             _ => unreachable!(),
         };
         m.charge(operator_cost(op.op_name()));

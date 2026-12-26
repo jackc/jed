@@ -1,0 +1,267 @@
+# A DEFAULT on an array or range column (spec/design/constraints.md §2). Oracle-checked against
+# PostgreSQL 18. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, types.i32, types.text, ddl.column_default, ddl.column_default_expr, ddl.container_default, ddl.not_null, ddl.alter_table, dml.insert_column_list, dml.update, dml.update_default, dml.returning, types.array, types.range, types.decimal, types.varchar_length, types.domain, query.is_null, ddl.generated_column, ddl.view, ddl.view_default, dml.view_write, query.where_eq, types.enum, dml.delete, types.boolean, types.f64
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, tags text[] NOT NULL DEFAULT '{}', xs i32[] DEFAULT ARRAY[1, 1 + 1], r int4range DEFAULT int4range(1, 5), m i32[] DEFAULT '{{1,2},{3,4}}', e i32[] DEFAULT ARRAY[]::i32[], n text[] DEFAULT NULL)
+
+statement ok
+INSERT INTO t (id) VALUES (1)
+
+statement ok
+INSERT INTO t VALUES (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT)
+
+statement ok
+INSERT INTO t VALUES (3, '{a}', NULL, '[7,9]', '{9}', '{8}', '{z}')
+
+query ITTTTTT nosort
+SELECT * FROM t ORDER BY id
+----
+1
+{}
+{1,2}
+[1,5)
+{{1,2},{3,4}}
+{}
+NULL
+2
+{}
+{1,2}
+[1,5)
+{{1,2},{3,4}}
+{}
+NULL
+3
+{a}
+NULL
+[7,10)
+{9}
+{8}
+{z}
+
+query TT nosort
+UPDATE t SET tags = DEFAULT, r = DEFAULT WHERE id = 3 RETURNING tags, r
+----
+{}
+[1,5)
+
+statement ok
+ALTER TABLE t ADD COLUMN z text[] NOT NULL DEFAULT ARRAY['q']
+
+statement ok
+ALTER TABLE t ALTER COLUMN xs SET DEFAULT ARRAY[5]
+
+statement ok
+ALTER TABLE t ALTER COLUMN e DROP DEFAULT
+
+statement ok
+INSERT INTO t (id) VALUES (4)
+
+query ITTTTTTT nosort
+SELECT * FROM t ORDER BY id
+----
+1
+{}
+{1,2}
+[1,5)
+{{1,2},{3,4}}
+{}
+NULL
+{q}
+2
+{}
+{1,2}
+[1,5)
+{{1,2},{3,4}}
+{}
+NULL
+{q}
+3
+{}
+NULL
+[1,5)
+{9}
+{8}
+{z}
+{q}
+4
+{}
+{5}
+[1,5)
+{{1,2},{3,4}}
+NULL
+NULL
+{q}
+
+statement ok
+CREATE TABLE c (id i32 PRIMARY KEY, d numeric(5,1)[] DEFAULT '{1.25}', i i32[] DEFAULT ARRAY[2], b i64[] DEFAULT ARRAY[1], t text[] DEFAULT ARRAY['a'] || ARRAY['b'], dr daterange DEFAULT '[2024-01-01,2024-01-31]')
+
+statement ok
+INSERT INTO c (id) VALUES (1)
+
+query ITTTTT nosort
+SELECT * FROM c
+----
+1
+{1.3}
+{2}
+{1}
+{a,b}
+[2024-01-01,2024-02-01)
+
+statement ok
+CREATE TABLE v (id i32 PRIMARY KEY, a varchar(2)[] DEFAULT '{abc}')
+
+statement error 22001
+INSERT INTO v (id) VALUES (1)
+
+statement ok
+CREATE DOMAIN tagset AS text[] DEFAULT '{d}'
+
+statement ok
+CREATE TABLE dt (id i32 PRIMARY KEY, x tagset, y tagset DEFAULT '{own}')
+
+statement ok
+INSERT INTO dt (id) VALUES (1)
+
+query ITT nosort
+SELECT * FROM dt
+----
+1
+{d}
+{own}
+
+statement ok
+CREATE TABLE nn (id i32 PRIMARY KEY, a i32[] NOT NULL DEFAULT NULL)
+
+statement error 23502
+INSERT INTO nn (id) VALUES (1)
+
+statement error 22P02
+CREATE TABLE bad (a i32[] DEFAULT '{x}')
+
+statement error 22P02
+CREATE TABLE bad (a text[] DEFAULT 'x')
+
+statement error 42804
+CREATE TABLE bad (a i32[] DEFAULT 5)
+
+statement error 42804
+CREATE TABLE bad (a i32[] DEFAULT ARRAY['a'::text])
+
+statement error 22000
+CREATE TABLE bad (r int4range DEFAULT '[5,1)')
+
+statement error 42804
+CREATE TABLE bad (r int4range DEFAULT int8range(1, 2))
+
+statement error 0A000
+CREATE TABLE bad (a i32, b i32[] DEFAULT ARRAY[a])
+
+statement error 0A000
+CREATE TABLE bad (b i32[] DEFAULT (SELECT ARRAY[1]))
+
+statement error 22P02
+ALTER TABLE t ALTER COLUMN xs SET DEFAULT '{x}'
+
+statement error 22P02
+ALTER TABLE t ADD COLUMN w i32[] DEFAULT '{x}'
+
+# A view column's default follows the same rule (views.md §16).
+statement ok
+CREATE VIEW tv AS SELECT id, tags FROM t
+
+statement ok
+ALTER VIEW tv ALTER COLUMN tags SET DEFAULT ARRAY['view']
+
+statement ok
+INSERT INTO tv (id) VALUES (9)
+
+query IT nosort
+SELECT id, tags FROM t WHERE id = 9
+----
+9
+{view}
+
+# ALTER COLUMN … TYPE keeps the default, converted to the new type.
+statement ok
+CREATE TYPE "My Mood" AS ENUM ('a', 'b')
+
+statement ok
+CREATE TABLE alt (id i32 PRIMARY KEY, n numeric(4,1)[] DEFAULT '{1.25}', m text[] DEFAULT '{a}', s varchar(3)[] DEFAULT '{abc}')
+
+statement ok
+ALTER TABLE alt ALTER COLUMN n TYPE numeric(6,2)[]
+
+statement ok
+INSERT INTO alt (id) VALUES (1)
+
+statement ok
+ALTER TABLE alt ALTER COLUMN s TYPE varchar(2)[] USING '{a}'
+
+statement error 22001
+INSERT INTO alt (id) VALUES (2)
+
+query ITTT nosort
+INSERT INTO alt (id, s) VALUES (3, '{z}') RETURNING *
+----
+3
+{1.25}
+{a}
+{z}
+
+# A domain over varchar(n) takes its length by assignment, for the rows and the retained default.
+statement ok
+CREATE DOMAIN dv AS varchar(3)
+
+statement ok
+CREATE TABLE dl (id i32 PRIMARY KEY, d text DEFAULT 'abcd', n text[] DEFAULT '{abcd}')
+
+statement ok
+INSERT INTO dl VALUES (1, 'abcd', '{ab}')
+
+statement error 22001
+ALTER TABLE dl ALTER COLUMN d TYPE dv
+
+statement ok
+ALTER TABLE dl ALTER COLUMN n TYPE dv[]
+
+statement error 22001
+INSERT INTO dl (id, d) VALUES (2, 'x')
+
+statement ok
+DELETE FROM dl
+
+statement ok
+ALTER TABLE dl ALTER COLUMN d TYPE dv USING d::dv
+
+statement error 22001
+INSERT INTO dl (id, n) VALUES (2, '{x}')
+
+query ITT nosort
+INSERT INTO dl VALUES (3, 'abc', '{xyz}') RETURNING *
+----
+3
+abc
+{xyz}
+
+# A string literal default is read as the old type first.
+statement ok
+CREATE TABLE rt (id i32 PRIMARY KEY, b boolean[] DEFAULT '{yes,off}', f f64[] DEFAULT '{1.4,2.6}', x i32[] DEFAULT '{1, 2}')
+
+statement ok
+ALTER TABLE rt ALTER COLUMN b TYPE text[]
+
+statement ok
+ALTER TABLE rt ALTER COLUMN f TYPE i32[]
+
+statement ok
+ALTER TABLE rt ALTER COLUMN x TYPE text
+
+query ITTT nosort
+INSERT INTO rt (id) VALUES (1) RETURNING *
+----
+1
+{true,false}
+{1,3}
+{1,2}

@@ -4258,11 +4258,10 @@ pub(crate) fn prefix_symbol(symbol: &str) -> bool {
 }
 
 /// Whether a built-in prefix operator accepts an operand of type `t`: unary minus over the numeric
-/// families and interval, the only built-in prefix operator.
+/// families and interval, and `~` over the integers.
 pub(crate) fn builtin_prefix_accepts(symbol: &str, t: &crate::executor::ResolvedType) -> bool {
-    symbol == "-"
-        && !matches!(t, crate::executor::ResolvedType::Host(_))
-        && crate::executor::neg_accepts(t)
+    !matches!(t, crate::executor::ResolvedType::Host(_))
+        && crate::executor::prefix_accepts(symbol, t)
 }
 
 /// The registry-side state of the host types, casts and operators (the functions live beside them

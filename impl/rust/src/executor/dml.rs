@@ -196,6 +196,43 @@ impl Engine {
             .map_err(|e| self.stamp_database(db.as_deref(), e))
     }
 
+    /// Type each bare `$N` select item of an INSERT's source query that PostgreSQL leaves unknown by
+    /// its target column, as a VALUES slot is (spec/design/api.md §5). Noted before planning, so a
+    /// use elsewhere in the query unifies with it. A discarded planning of the source finds the
+    /// column of one standing between two stars; its error, if any, is the real planning's.
+    fn note_insert_source_params<'a>(
+        &'a self,
+        source: &QueryExpr,
+        columns: &[Column],
+        provided: &[Option<usize>],
+        arity: usize,
+        bindings: &'a [&'a CteBinding],
+        ptypes: &mut ParamTypes,
+    ) -> Result<()> {
+        let note = |items: WrittenItems, ptypes: &mut ParamTypes| -> Result<()> {
+            for (i, col) in columns.iter().enumerate() {
+                if let Some(n) = provided[i].and_then(|p| items.param(p)) {
+                    let ct = self.read_snap().resolve_col_type(&col.ty);
+                    ptypes.note_col((n as usize) - 1, Some(ct))?;
+                }
+            }
+            Ok(())
+        };
+        let known = items_by_width(source, arity);
+        let items = WrittenItems::unplanned(source, known.as_deref());
+        note(items, ptypes)?;
+        if items.has_param_between_stars() {
+            let mut agg = AggCtx::Forbidden;
+            let mark = mark_probe(&agg, ptypes);
+            let probe = self.plan_query(source, None, bindings, ptypes);
+            rewind_probe(&mut agg, ptypes, &mark);
+            if let Ok(plan) = &probe {
+                note(WrittenItems::planned(source, plan), ptypes)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn execute_insert_cached(
         &mut self,
         mut ins: Insert,
@@ -453,7 +490,7 @@ impl Engine {
                         db.as_deref(),
                         &table,
                         items,
-                        false,
+                        ReturningKind::insert(on_conflict.as_ref()),
                         ctx.bindings,
                         &mut ptypes,
                         vw.as_ref(),
@@ -665,18 +702,16 @@ impl Engine {
                 // A set-operation source is planned by the same set-op planner as a top-level query
                 // (grammar.md §24/§25); its unified column types are what the assignability gate
                 // below sees.
-                // A bare `$N` select item that PostgreSQL leaves unknown is typed by its target
-                // column, as a VALUES slot is (api.md §5). Noted before planning, so a use
-                // elsewhere in the query unifies with it.
-                for (i, col) in columns.iter().enumerate() {
-                    if let Some(nn) =
-                        provided[i].and_then(|p| super::plan_query::output_column_param(&source, p))
-                    {
-                        let ct = self.read_snap().resolve_col_type(&col.ty);
-                        ptypes.note_col((nn as usize) - 1, Some(ct))?;
-                    }
-                }
+                self.note_insert_source_params(
+                    &source,
+                    &columns,
+                    &provided,
+                    arity,
+                    ctx.bindings,
+                    &mut ptypes,
+                )?;
                 let mut plan = self.plan_query(&source, None, ctx.bindings, &mut ptypes)?;
+                let items = WrittenItems::planned(&source, &plan);
                 // A bare string literal that adapts to its string-native target column converts
                 // when the statement is analyzed, as PostgreSQL's does: a malformed one raises its
                 // input error at the literal before the source runs, even over a zero-row source
@@ -687,9 +722,8 @@ impl Engine {
                         // string-native column does (layout-classes.md §13.1).
                         if let Some(e) = h.entry.as_ref().filter(|e| e.unavailable.is_none())
                             && e.select_literal_adapts()
-                            && let Some((text, loc)) = provided[i].and_then(|p| {
-                                super::plan_query::output_column_string_literal(&source, p)
-                            })
+                            && let Some((text, loc)) =
+                                provided[i].and_then(|p| items.string_literal(p))
                         {
                             store_host(
                                 Value::Text(text.to_string()),
@@ -706,9 +740,7 @@ impl Engine {
                     if !super::string_literal_adapts_to(st) {
                         continue;
                     }
-                    if let Some((text, loc)) = provided[i]
-                        .and_then(|p| super::plan_query::output_column_string_literal(&source, p))
-                    {
+                    if let Some((text, loc)) = provided[i].and_then(|p| items.string_literal(p)) {
                         store_value(
                             Value::Text(text.to_string()),
                             st,
@@ -725,7 +757,7 @@ impl Engine {
                         db.as_deref(),
                         &table,
                         items,
-                        false,
+                        ReturningKind::insert(on_conflict.as_ref()),
                         ctx.bindings,
                         &mut ptypes,
                         vw.as_ref(),
@@ -784,6 +816,7 @@ impl Engine {
                 // column's TYPE must be assignable to its target column. Fires even at zero rows
                 // (this is the difference from per-row checking). The per-row `store_value` in
                 // `insert_rows` then still range-checks values (22003) and enforces NOT NULL.
+                let items = WrittenItems::planned(&source, &plan);
                 let mut store_casts = Vec::new();
                 for (i, col) in columns.iter().enumerate() {
                     if let Some(p) = provided[i] {
@@ -803,9 +836,7 @@ impl Engine {
                                 let literal_adapts =
                                     matches!(q.column_types[p], ResolvedType::Text)
                                         && super::string_literal_adapts_to(*s)
-                                        && super::plan_query::output_column_is_string_literal(
-                                            &source, p,
-                                        );
+                                        && items.is_string_literal(p);
                                 if !q.column_types[p].assignable_to(*s) && !literal_adapts {
                                     return Err(assignment_error(format!(
                                         "column {} is of type {} but expression is of type {}",
@@ -813,9 +844,7 @@ impl Engine {
                                         col.ty.canonical_name(),
                                         q.column_types[p].type_name(),
                                     ))
-                                    .with_position(
-                                        super::plan_query::output_column_location(&source, p).0,
-                                    ));
+                                    .with_position(items.location(p).0));
                                 }
                             }
                             // A container column takes a source column of exactly its own type, or an
@@ -844,9 +873,7 @@ impl Engine {
                                 let literal = matches!(src, ResolvedType::Text)
                                     && !matches!(&col.ty, Type::Host(h)
                                         if h.entry.as_ref().is_some_and(|e| !e.select_literal_adapts()))
-                                    && super::plan_query::output_column_is_string_literal(
-                                        &source, p,
-                                    );
+                                    && items.is_string_literal(p);
                                 let col_rt = resolved_type_of_col(&col.ty, self);
                                 if !matches!(src, ResolvedType::Null)
                                     && !literal
@@ -862,9 +889,7 @@ impl Engine {
                                     if col.ty.is_host() {
                                         // Located at the source column, as a built-in column's
                                         // mismatch is (layout-classes.md §13.1).
-                                        return Err(err.with_position(
-                                            super::plan_query::output_column_location(&source, p).0,
-                                        ));
+                                        return Err(err.with_position(items.location(p).0));
                                     }
                                     return Err(err);
                                 }
@@ -876,9 +901,7 @@ impl Engine {
                                 let src = &q.column_types[p];
                                 if matches!(src, ResolvedType::Composite(c) if c.name.is_none()) {
                                     return Err(record_cast_error(&col.ty.canonical_name(), "")
-                                        .with_position(
-                                            super::plan_query::output_column_location(&source, p).0,
-                                        ));
+                                        .with_position(items.location(p).0));
                                 }
                                 // A numeric array assigns element by element
                                 // (container_assignable).
@@ -1319,7 +1342,7 @@ impl Engine {
                 ins.db.as_deref(),
                 &ins.table,
                 items,
-                false,
+                ReturningKind::insert(ins.on_conflict.as_ref()),
                 ctx.bindings,
                 &mut ptypes,
                 None,
@@ -2086,7 +2109,7 @@ impl Engine {
                 let mut plans: Vec<AssignPlan> = Vec::with_capacity(assignments.len());
                 let mut generated_defaults: Vec<usize> = Vec::new();
                 for a in assignments {
-                    let idx = col_idx(tdef, &a.column).map_err(|e| e.with_position(a.pos.0))?;
+                    let idx = assigned_column(tdef, a)?;
                     // A GENERATED ALWAYS identity column can only be set to DEFAULT (sequences.md
                     // §13.4): an ordinary assignment is 428C9; the DEFAULT
                     // form advances the owned sequence through its expression default.
@@ -3548,8 +3571,7 @@ impl Engine {
 
     /// Resolve a RETURNING item list against the target table's RETURNING scope
     /// (grammar.md §32; `Scope::returning` — the table at offset 0 plus the `old`/`new`
-    /// qualifier-only pseudo-relations over the `[base | other]` projection row, with
-    /// `base_is_old` true for DELETE): aggregates are 42803 (`Forbidden`), subqueries
+    /// qualifier-only pseudo-relations over the `[base | other]` projection row): aggregates are 42803 (`Forbidden`), subqueries
     /// resolve (and may correlate against either row version), output names follow §8.
     /// Returns the projection nodes and names; the item types have no consumer. The INSERT
     /// path uses this (its target borrow ends early); UPDATE/DELETE resolve inline. `alias` is an
@@ -3562,7 +3584,7 @@ impl Engine {
         db: Option<&str>,
         table: &str,
         returning: &ReturningClause,
-        base_is_old: bool,
+        kind: ReturningKind,
         ctes: &[&CteBinding],
         ptypes: &mut ParamTypes,
         vw: Option<&ViewWrite>,
@@ -3571,7 +3593,7 @@ impl Engine {
         let tdef = self
             .table_scoped(db, table)
             .expect("INSERT target resolved above");
-        let mut scope = Scope::returning(self, tdef, base_is_old, returning, vw, alias)?;
+        let mut scope = Scope::returning(self, tdef, kind, returning, vw, alias)?;
         scope.ctes = ctes;
         let (mut nodes, names, types, _, _) =
             resolve_projections(&scope, &returning.items, &mut AggCtx::Forbidden, ptypes)?;
@@ -3729,6 +3751,7 @@ impl Engine {
                     table: child.name.clone(),
                     table_pos: SrcPos::NONE,
                     db,
+                    alias: None,
                     filter: None,
                     returning: None,
                     fk_target: Some(target),
@@ -3743,6 +3766,7 @@ impl Engine {
                     .map(|&column| crate::ast::Assignment {
                         column: child.columns[column].name.clone(),
                         pos: SrcPos::NONE,
+                        field: None,
                         is_default: fk.on_delete == FkAction::SetDefault,
                         value: Expr::Literal(Literal::Null, SrcPos::NONE),
                     })
@@ -3752,6 +3776,7 @@ impl Engine {
                         table: child.name.clone(),
                         table_pos: SrcPos::NONE,
                         db,
+                        alias: None,
                         assignments,
                         filter: None,
                         returning: None,
@@ -3793,6 +3818,7 @@ impl Engine {
                 .map(|&column| crate::ast::Assignment {
                     column: child.columns[column].name.clone(),
                     pos: SrcPos::NONE,
+                    field: None,
                     is_default: false,
                     value: Expr::Column(child.columns[column].name.clone(), SrcPos::NONE),
                 })
@@ -3803,6 +3829,7 @@ impl Engine {
                 .map(|&column| crate::ast::Assignment {
                     column: child.columns[column].name.clone(),
                     pos: SrcPos::NONE,
+                    field: None,
                     is_default: fk.on_update == FkAction::SetDefault,
                     value: Expr::Literal(Literal::Null, SrcPos::NONE),
                 })
@@ -3821,6 +3848,7 @@ impl Engine {
                 table: child.name.clone(),
                 table_pos: SrcPos::NONE,
                 db: Some(if temp { "temp" } else { "main" }.to_string()),
+                alias: None,
                 assignments,
                 filter: None,
                 returning: None,
@@ -4218,7 +4246,7 @@ impl Engine {
         // RETURNING projection resolves after it (PostgreSQL's analysis order), against the
         // same scope (grammar.md §32). The statement's CTE bindings (writable-cte.md) are visible
         // so a WHERE / RETURNING sublink may reference an earlier CTE.
-        let mut scope = Scope::write_target(self, table, vw.as_ref());
+        let mut scope = Scope::write_target(self, table, vw.as_ref(), del.alias.as_deref());
         scope.ctes = ctx.bindings;
         let mut ptypes = ParamTypes::default();
         let mut filter = self.resolve_write_filter(
@@ -4232,7 +4260,14 @@ impl Engine {
         // (bare = `old.` = the deleted values; `new.` is the all-NULL side — grammar.md §32).
         let mut ret = match &del.returning {
             Some(returning) => {
-                let mut rscope = Scope::returning(self, table, true, returning, vw.as_ref(), None)?;
+                let mut rscope = Scope::returning(
+                    self,
+                    table,
+                    ReturningKind::Delete,
+                    returning,
+                    vw.as_ref(),
+                    del.alias.as_deref(),
+                )?;
                 rscope.ctes = ctx.bindings;
                 let (mut nodes, names, types, _, _) = resolve_projections(
                     &rscope,
@@ -4512,7 +4547,7 @@ impl Engine {
         // shared resolver serves it too (a qualified `WHERE t.a` against the sole table is fine).
         // The statement's CTE bindings (writable-cte.md) are visible so a SET / WHERE / RETURNING
         // sublink may reference an earlier CTE.
-        let mut scope = Scope::write_target(self, table, vw.as_ref());
+        let mut scope = Scope::write_target(self, table, vw.as_ref(), upd.alias.as_deref());
         scope.ctes = ctx.bindings;
 
         // Resolve assignments up front (fail fast, deterministic). Assigning a key member is
@@ -4572,7 +4607,7 @@ impl Engine {
         // §3.2); its ordinals are kept only for the repeated-assignment check.
         let mut generated_defaults: Vec<usize> = Vec::new();
         for a in &upd.assignments {
-            let idx = col_idx(table, &a.column).map_err(|e| e.with_position(a.pos.0))?;
+            let idx = assigned_column(table, a)?;
             // A GENERATED ALWAYS identity column can only be set to DEFAULT (sequences.md §13.4).
             // An ordinary assignment is 428C9; the DEFAULT form below is allowed and advances the
             // owned sequence through its expression default.
@@ -4708,8 +4743,14 @@ impl Engine {
         // `old.` reads the pre-update half of [base | other] (grammar.md §32).
         let mut ret = match &upd.returning {
             Some(returning) => {
-                let mut rscope =
-                    Scope::returning(self, table, false, returning, vw.as_ref(), None)?;
+                let mut rscope = Scope::returning(
+                    self,
+                    table,
+                    ReturningKind::Update,
+                    returning,
+                    vw.as_ref(),
+                    upd.alias.as_deref(),
+                )?;
                 rscope.ctes = ctx.bindings;
                 let (mut nodes, names, types, _, _) = resolve_projections(
                     &rscope,

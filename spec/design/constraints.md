@@ -118,7 +118,11 @@ A **composite** column's default is always the second kind, even a bare string l
 value takes — a `ROW(…)` coerces field-by-field, a string parses through `record_in`, a bare `NULL`
 field adapts ([composite.md](composite.md) §12) — and evaluated per applied row (`format_version`
 44 persists it on the composite column entry). A bare `DEFAULT NULL` records nothing, as for every
-column. Array and range columns accept only `DEFAULT NULL` (`0A000` otherwise).
+column. An **array** or **range** column's default is the same second kind (`format_version` 92,
+capability `ddl.container_default`): an `ARRAY[…]` constructor, an `array_in` / `range_in` string or any
+expression assignable to the column, validated by the DDL statement (a malformed literal `22P02` /
+`22000`, another type `42804`) and evaluated per applied row. Its typmod and element-domain checks are
+made then, as a domain column's default is checked; PostgreSQL checks an element domain in the DDL.
 
 **Validated once, at CREATE TABLE.** Either way a bad default fails *at CREATE TABLE*, not at the
 first INSERT. For a literal the value is checked there (out of range **`22003`**, cross-family

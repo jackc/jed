@@ -1736,6 +1736,8 @@ func exprHasAggregate(e exprNode, hosts *hostRegistry) bool {
 		return exprHasAggregate(e.IsNullOf.Operand, hosts)
 	case exprIsJson:
 		return exprHasAggregate(e.IsJsonOf.Operand, hosts)
+	case exprIsBool:
+		return exprHasAggregate(e.IsBoolOf.Operand, hosts)
 	case exprJsonCtor:
 		return exprHasAggregate(e.JsonCtorOf.Operand, hosts)
 	case exprJsonExists:
@@ -1802,7 +1804,7 @@ func exprHasAggregate(e exprNode, hosts *hostRegistry) bool {
 		// Field selection `(expr).field` / `(expr).*` recurses into the composite base
 		// (spec/design/composite.md §S4) — an aggregate hidden in the base must surface.
 		return exprHasAggregate(*e.Base, hosts)
-	case exprQualifiedStar:
+	case exprQualifiedStar, exprStar:
 		return false // `t.*` is a leaf relation reference — no aggregate
 	case exprSubscript:
 		// `base[..]` — an aggregate hidden in the base array or any subscript bound must surface.
@@ -1887,6 +1889,8 @@ func exprHasWindow(e exprNode) bool {
 		return exprHasWindow(e.IsNullOf.Operand)
 	case exprIsJson:
 		return exprHasWindow(e.IsJsonOf.Operand)
+	case exprIsBool:
+		return exprHasWindow(e.IsBoolOf.Operand)
 	case exprJsonCtor:
 		return exprHasWindow(e.JsonCtorOf.Operand)
 	case exprJsonExists:
@@ -1951,7 +1955,7 @@ func exprHasWindow(e exprNode) bool {
 		return false
 	case exprFieldAccess, exprFieldStar:
 		return exprHasWindow(*e.Base)
-	case exprQualifiedStar:
+	case exprQualifiedStar, exprStar:
 		return false // `t.*` is a leaf relation reference — no window function
 
 	case exprSubscript:
@@ -1989,13 +1993,13 @@ func exprHasWindow(e exprNode) bool {
 // definition (Base == "").
 func extendWindow(base, ext windowDef, baseName string) (windowDef, error) {
 	if len(ext.Partition) > 0 {
-		return windowDef{}, newError(WindowingError, fmt.Sprintf("cannot override PARTITION BY clause of window %q", baseName))
+		return windowDef{}, newError(WindowingError, fmt.Sprintf("cannot override PARTITION BY clause of window \"%s\"", baseName))
 	}
 	if len(base.Order) > 0 && len(ext.Order) > 0 {
-		return windowDef{}, newError(WindowingError, fmt.Sprintf("cannot override ORDER BY clause of window %q", baseName))
+		return windowDef{}, newError(WindowingError, fmt.Sprintf("cannot override ORDER BY clause of window \"%s\"", baseName))
 	}
 	if base.Frame != nil {
-		return windowDef{}, newError(WindowingError, fmt.Sprintf("cannot copy window %q because it has a frame clause", baseName))
+		return windowDef{}, newError(WindowingError, fmt.Sprintf("cannot copy window \"%s\" because it has a frame clause", baseName))
 	}
 	order := ext.Order
 	if len(base.Order) > 0 {
@@ -2016,7 +2020,7 @@ func resolveWindowClause(windows []namedWindow) ([]namedWindow, error) {
 		// PostgreSQL's transformWindowDefinitions does.
 		for i := range resolved {
 			if resolved[i].Name == nw.Name {
-				return nil, newError(WindowingError, fmt.Sprintf("window %q is already defined", nw.Name))
+				return nil, newError(WindowingError, fmt.Sprintf("window \"%s\" is already defined", nw.Name))
 			}
 		}
 		r := nw.Def
@@ -2043,7 +2047,7 @@ func lookupWindow(windows []namedWindow, name string) (windowDef, error) {
 			return windows[i].Def, nil
 		}
 	}
-	return windowDef{}, newError(UndefinedObject, fmt.Sprintf("window %q does not exist", name))
+	return windowDef{}, newError(UndefinedObject, fmt.Sprintf("window \"%s\" does not exist", name))
 }
 
 // desugarItems desugars `OVER name` / `OVER (base …)` references in a select list to their
@@ -2071,8 +2075,8 @@ func desugarItems(items selectItems, windows []namedWindow) (selectItems, error)
 // desugarNamedWindows recursively rewrites every `OVER name` (OverName set) in e to its definition
 // from windows (copied into Over), erroring 42704 if the name is absent. Mirrors Rust's
 // desugar_named_windows: the FuncCall arm rewrites the reference and recurses into the arguments;
-// the other arms recurse into their sub-expressions; leaves, subscripts, and subqueries (independent)
-// carry no top-level window ref to rewrite. The walk returns a fresh Expr so the original AST stays
+// the other arms recurse into their sub-expressions; leaves and subqueries (independent) carry no
+// top-level window ref to rewrite. The walk returns a fresh Expr so the original AST stays
 // unmutated.
 func desugarNamedWindows(e exprNode, windows []namedWindow) (exprNode, error) {
 	switch e.Kind {
@@ -2162,6 +2166,16 @@ func desugarNamedWindows(e exprNode, windows []namedWindow) (exprNode, error) {
 		ni.Operand = op
 		ne := e
 		ne.IsNullOf = &ni
+		return ne, nil
+	case exprIsBool:
+		op, err := desugarNamedWindows(e.IsBoolOf.Operand, windows)
+		if err != nil {
+			return exprNode{}, err
+		}
+		ni := *e.IsBoolOf
+		ni.Operand = op
+		ne := e
+		ne.IsBoolOf = &ni
 		return ne, nil
 	case exprIsJson:
 		op, err := desugarNamedWindows(e.IsJsonOf.Operand, windows)
@@ -2369,7 +2383,7 @@ func desugarNamedWindows(e exprNode, windows []namedWindow) (exprNode, error) {
 		ne := e
 		ne.RowItems = items
 		return ne, nil
-	case exprQualifiedStar:
+	case exprQualifiedStar, exprStar:
 		return e, nil // a leaf relation reference — no named window to desugar
 	case exprFieldAccess, exprFieldStar:
 		base, err := desugarNamedWindows(*e.Base, windows)
@@ -2447,8 +2461,34 @@ func desugarNamedWindows(e exprNode, windows []namedWindow) (exprNode, error) {
 		ne := e
 		ne.NullIf = args
 		return ne, nil
+	case exprSubscript:
+		base, err := desugarNamedWindows(*e.Base, windows)
+		if err != nil {
+			return exprNode{}, err
+		}
+		subs := make([]subscriptSpec, len(e.Subscripts))
+		for i, sub := range e.Subscripts {
+			subs[i].IsSlice = sub.IsSlice
+			for _, b := range []struct {
+				from *exprNode
+				to   **exprNode
+			}{{sub.Index, &subs[i].Index}, {sub.Lower, &subs[i].Lower}, {sub.Upper, &subs[i].Upper}} {
+				if b.from == nil {
+					continue
+				}
+				bound, err := desugarNamedWindows(*b.from, windows)
+				if err != nil {
+					return exprNode{}, err
+				}
+				*b.to = &bound
+			}
+		}
+		ne := e
+		ne.Base = &base
+		ne.Subscripts = subs
+		return ne, nil
 	default:
-		// Leaves, subscripts, and subqueries (independent) carry no top-level window ref to rewrite.
+		// Leaves and subqueries (independent) carry no top-level window ref to rewrite.
 		return e, nil
 	}
 }

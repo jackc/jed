@@ -413,7 +413,7 @@ def main
     # mod(int2, int2) and mod(int4, int4) are two.
     name_sigs << [kind == "function", op["name"], op["arg_types"] || args]
     check_cores(op, "operator #{id}")
-    symbol_sigs << [op["symbol"], kind, op["arity"], args] if op.key?("symbol")
+    symbol_sigs << [op["symbol"], kind, op["arity"], op["arg_types"] || args] if op.key?("symbol")
   end
 
   # (16) same-named operators must agree on their cost base (it is looked up by name).
@@ -687,9 +687,11 @@ def check_operator_facts(operators)
     fail!("operator #{id}: selectivity is valid only on a boolean operator") unless op["result"] == "boolean" && op["kind"] != "function"
     agree[["selectivity", op["name"]]] << sel
   end
-  # Absent counts as a value of its own, so a symbol's overloads all carry the fact or none does.
+  # Absent counts as a value of its own, so a symbol's boolean overloads all carry the fact or none
+  # does. A non-boolean overload (the integer shift beside the range `<<`) is outside the rule: the
+  # planner reads these facts only for a predicate.
   agree.each_key do |field, key|
-    rows = field == "selectivity" ? operators.select { |o| o["name"] == key } : by_symbol[key].select { |o| o["arity"] == 2 }
+    rows = field == "selectivity" ? operators.select { |o| o["name"] == key } : by_symbol[key].select { |o| o["arity"] == 2 && o["result"] == "boolean" }
     vals = rows.map { |o| o[field] }.uniq
     fail!("operator #{key}: overloads disagree on #{field} (#{vals.inspect}); it is #{field == 'selectivity' ? 'name' : 'symbol'}-level") if vals.length > 1
   end

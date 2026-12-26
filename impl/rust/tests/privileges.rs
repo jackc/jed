@@ -161,3 +161,96 @@ fn missing_object_is_42p01_not_42501() {
     db.set_default_privileges(PrivilegeSet::EMPTY);
     assert_eq!(code(&mut db, "SELECT * FROM does_not_exist"), "42P01");
 }
+
+/// The number of rows in `table`.
+fn rows(db: &mut Session, table: &str) -> usize {
+    match ok(db, &format!("SELECT * FROM {table}")) {
+        Outcome::Query { rows, .. } => rows.len(),
+        Outcome::Statement { .. } => panic!("SELECT is a query"),
+    }
+}
+
+#[test]
+fn truncate_needs_delete_on_every_table_it_empties() {
+    // TRUNCATE takes the DELETE privilege, on a table CASCADE adds too, and is not DDL (§5.3).
+    let mut db = Database::create_memory(MemoryOptions::default())
+        .unwrap()
+        .session(SessionOptions::default());
+    ok(&mut db, "CREATE TABLE p (id i32 PRIMARY KEY)");
+    ok(
+        &mut db,
+        "CREATE TABLE c (id i32 PRIMARY KEY, p i32 REFERENCES p)",
+    );
+    ok(&mut db, "CREATE TABLE g (c i32 REFERENCES c)");
+    ok(&mut db, "INSERT INTO p VALUES (1)");
+    ok(&mut db, "INSERT INTO c VALUES (1, 1)");
+    ok(&mut db, "INSERT INTO g VALUES (1)");
+    db.set_allow_ddl(false);
+    db.set_default_privileges(PrivilegeSet::EMPTY.with(Privilege::Select));
+    assert_eq!(code(&mut db, "TRUNCATE g"), "42501");
+    assert_eq!(code(&mut db, "TRUNCATE missing"), "42P01");
+    db.grant(PrivilegeSet::EMPTY.with(Privilege::Delete), "p");
+    db.grant(PrivilegeSet::EMPTY.with(Privilege::Delete), "c");
+    let err = db.query_outcome("TRUNCATE p CASCADE", &[]).unwrap_err();
+    assert_eq!(
+        (err.code(), err.message.as_str()),
+        ("42501", "permission denied for table g")
+    );
+    assert_eq!(rows(&mut db, "g"), 1);
+    db.grant(PrivilegeSet::EMPTY.with(Privilege::Delete), "g");
+    ok(&mut db, "TRUNCATE p CASCADE");
+    for table in ["p", "c", "g"] {
+        assert_eq!(rows(&mut db, table), 0);
+    }
+}
+
+#[test]
+fn a_joined_write_needs_select_on_its_target_and_source() {
+    // Like MERGE (§5.3): SELECT on the target even when nothing but the write names it, and EXECUTE
+    // on the functions of the from list, the condition, the assignments and RETURNING.
+    let mut db = Database::create_memory(MemoryOptions::default())
+        .unwrap()
+        .session(SessionOptions::default());
+    ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
+    ok(&mut db, "CREATE TABLE u (id i32 PRIMARY KEY)");
+    ok(&mut db, "INSERT INTO t VALUES (1, 10)");
+    ok(&mut db, "INSERT INTO u VALUES (1)");
+    db.set_default_privileges(PrivilegeSet::EMPTY);
+    db.grant(
+        PrivilegeSet::EMPTY
+            .with(Privilege::Update)
+            .with(Privilege::Delete),
+        "t",
+    );
+    let denied = |db: &mut Session, sql: &str| -> String {
+        let err = db.query_outcome(sql, &[]).unwrap_err();
+        assert_eq!(err.code(), "42501", "{sql}");
+        err.message.clone()
+    };
+    ok(&mut db, "UPDATE t SET v = 1");
+    db.grant(PrivilegeSet::EMPTY.with(Privilege::Select), "u");
+    for sql in ["UPDATE t SET v = 2 FROM u", "DELETE FROM t USING u"] {
+        assert_eq!(denied(&mut db, sql), "permission denied for table t");
+    }
+    db.grant(PrivilegeSet::EMPTY.with(Privilege::Select), "t");
+    db.revoke(PrivilegeSet::EMPTY.with(Privilege::Select), "u");
+    assert_eq!(
+        denied(&mut db, "UPDATE t SET v = 2 FROM u"),
+        "permission denied for table u"
+    );
+    let mut db2 = Database::create_memory(MemoryOptions::default())
+        .unwrap()
+        .session(SessionOptions::default());
+    ok(&mut db2, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
+    ok(&mut db2, "INSERT INTO t VALUES (1, 10)");
+    db2.revoke(PrivilegeSet::EMPTY.with(Privilege::Execute), "abs");
+    for sql in [
+        "UPDATE t SET v = 1 FROM (SELECT abs(1)) s",
+        "UPDATE t SET v = 1 FROM (VALUES (1)) s(k) WHERE abs(k) = t.id",
+        "UPDATE t SET v = abs(k) FROM (VALUES (1)) s(k)",
+        "DELETE FROM t USING (VALUES (1)) s(k) RETURNING abs(k)",
+    ] {
+        assert_eq!(denied(&mut db2, sql), "permission denied for function abs");
+    }
+    ok(&mut db2, "UPDATE t SET v = k FROM (VALUES (1)) s(k)");
+}

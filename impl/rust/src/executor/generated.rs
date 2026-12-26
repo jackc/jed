@@ -72,6 +72,7 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
         Expr::Column(..)
         | Expr::QualifiedColumn { .. }
         | Expr::Literal(..)
+        | Expr::Star(_)
         | Expr::QualifiedStar { .. }
         | Expr::TypedLiteral { .. }
         | Expr::Param(..)
@@ -82,7 +83,7 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
             items.iter().collect()
         }
         Expr::GreatestLeast { args, .. } | Expr::NullIf { args, .. } => args.iter().collect(),
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => vec![base],
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => vec![base],
         Expr::Subscript { base, subscripts } => {
             let mut v: Vec<&Expr> = vec![base];
             v.extend(subscripts.iter().flat_map(subscript_spec_exprs));
@@ -93,6 +94,7 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
         Expr::Unary { operand, .. }
         | Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
+        | Expr::IsBoolean { operand, .. }
         | Expr::JsonCtor { operand, .. } => vec![operand],
         Expr::JsonExists {
             ctx, path, passing, ..
@@ -593,16 +595,16 @@ pub(crate) fn raw_generated_table(table: &Table) -> std::borrow::Cow<'_, Table> 
 }
 
 /// Whether a generation expression is **null-propagating** (generated-columns.md §5.3): NULL
-/// whenever every column it reads is NULL, by a conservative syntactic rule.
-pub(crate) fn null_propagating(e: &Expr) -> bool {
+/// whenever every column it reads is NULL, by a conservative syntactic rule. `columns` is those of the
+/// relation it is written over.
+pub(crate) fn null_propagating(e: &Expr, columns: &[Column]) -> bool {
     match e {
-        Expr::Column(..) | Expr::QualifiedColumn { .. } => true,
-        Expr::Cast { inner, .. } => null_propagating(inner),
+        Expr::Cast { inner, .. } => null_propagating(inner, columns),
         Expr::Unary {
             op: UnaryOp::Neg,
             operand,
             ..
-        } => null_propagating(operand),
+        } => null_propagating(operand, columns),
         Expr::Binary { op, lhs, rhs, .. } => {
             matches!(
                 op,
@@ -617,15 +619,15 @@ pub(crate) fn null_propagating(e: &Expr) -> bool {
                     | BinaryOp::Gt
                     | BinaryOp::Le
                     | BinaryOp::Ge
-            ) && (null_propagating(lhs) || null_propagating(rhs))
+            ) && (null_propagating(lhs, columns) || null_propagating(rhs, columns))
         }
-        _ => false,
+        _ => named_column(e, columns).is_some(),
     }
 }
 
 /// The `0A000` for a virtual column read on a NULL-extendable relation that the expansion cannot
 /// guard (generated-columns.md §5.3).
-fn virtual_null_extension_error(column: &str) -> EngineError {
+pub(crate) fn virtual_null_extension_error(column: &str) -> EngineError {
     EngineError::new(
         SqlState::FeatureNotSupported,
         format!(
@@ -635,6 +637,32 @@ fn virtual_null_extension_error(column: &str) -> EngineError {
     .hinted("Declare a NOT NULL column on the table, or read the column below the join.")
 }
 
+/// The column whose NULL marks a NULL-extended row of `table` (generated-columns.md §5.3): its first
+/// `NOT NULL` column that is not virtual.
+pub(crate) fn presence_column(table: &Table) -> Option<usize> {
+    table
+        .columns
+        .iter()
+        .position(|c| c.not_null && !is_virtual(c))
+}
+
+/// `CASE WHEN test IS NULL THEN NULL ELSE node END`: `node` over a row that exists, `test` being its
+/// [`presence_column`].
+pub(crate) fn null_unless_present(test: RExpr, node: RExpr) -> RExpr {
+    RExpr::Case {
+        arms: vec![(
+            RExpr::IsNull {
+                operand: Box::new(test),
+                negated: false,
+                kreg: None,
+            },
+            RExpr::ConstNull,
+        )],
+        els: Box::new(node),
+        coerce_decimal: false,
+    }
+}
+
 /// The relation of `scope` whose flat range holds `idx` (the first, as [`Scope::column_at`]).
 pub(crate) fn rel_at<'s, 'a>(scope: &'s Scope<'a>, idx: usize) -> &'s ScopeRel<'a> {
     scope
@@ -642,22 +670,6 @@ pub(crate) fn rel_at<'s, 'a>(scope: &'s Scope<'a>, idx: usize) -> &'s ScopeRel<'
         .iter()
         .find(|r| idx >= r.offset && idx < r.offset + r.table.columns.len())
         .expect("a resolved flat column index is always in range")
-}
-
-/// The flat index a `GROUP BY` key's canonical AST names when it is a bare or qualified column of
-/// this scope, else `None` — so `GROUP BY t.b` and a select-list `b` name one key (§5.4).
-pub(crate) fn group_key_names(scope: &Scope, e: &Expr) -> Option<usize> {
-    let r = match e {
-        Expr::Column(name, _) => scope.resolve_bare(name).ok()?,
-        Expr::QualifiedColumn {
-            qualifier, name, ..
-        } => scope.resolve_qualified(qualifier, name).ok()?,
-        _ => return None,
-    };
-    match r {
-        Resolved::Local(i) => Some(i),
-        _ => None,
-    }
 }
 
 /// Resolve a reference to the virtual generated column at flat `idx` of the scope `level` hops out
@@ -698,12 +710,8 @@ pub(crate) fn resolve_virtual_column(
             ..
         } = agg
     {
-        for (p, gk) in group_key_exprs.iter().enumerate() {
-            if let Some((e, ty, _)) = gk
-                && group_key_names(scope, e) == Some(idx)
-            {
-                return Ok((RExpr::Column(p), ty.clone()));
-            }
+        if let Some((slot, ty)) = match_group_column(agg, Resolved::Local(idx)) {
+            return Ok((RExpr::Column(slot), ty));
         }
         let pk_grouped = !table.pk.is_empty()
             && rel.cte.is_none()
@@ -721,14 +729,13 @@ pub(crate) fn resolve_virtual_column(
             grouping_specs: Vec::new(),
         };
     }
-    // The body: the relation alone, at its own offset, under its catalog names.
+    // The body: the relation alone, at its own offset, under its catalog names. It has no enclosing
+    // scope, so no name in the expression reaches the reading query (§5.2).
     // Virtual expressions only admit built-ins. An overload added later must
     // not become callable when the column is expanded, even in a subquery.
     let bindings = scope.catalog.host_registry().for_bindings(&ge.host_deps)?;
     let mut body = Scope::empty(scope.catalog).with_bindings(&bindings);
     body.allow_subquery = true;
-    body.parent = anc.parent;
-    body.ctes = anc.ctes;
     body.grouped_keys = std::cell::RefCell::new(anc.grouped_keys.borrow().clone());
     body.rels.push(ScopeRel {
         label: table.name.clone(),
@@ -740,7 +747,7 @@ pub(crate) fn resolve_virtual_column(
         cte: None,
         db: rel.db.clone(),
         layer: None,
-        nullable: false,
+        presence: RowPresence::Always,
         row_names: None,
         join_hidden: None,
     });
@@ -756,14 +763,19 @@ pub(crate) fn resolve_virtual_column(
             )),
         }
     };
-    let guard = if rel.nullable && !null_propagating(&ge.expr) {
-        match table.columns.iter().find(|c| c.not_null && !is_virtual(c)) {
-            Some(c) => Some(Expr::Column(c.name.clone(), SrcPos::NONE)),
-            None => return Err(virtual_null_extension_error(&col.name)),
-        }
-    } else {
-        None
-    };
+    // A RETURNING version the statement never has (§5.3).
+    if rel.presence == RowPresence::Never {
+        return Ok((RExpr::ConstNull, col_rt));
+    }
+    let guard =
+        if rel.presence == RowPresence::Sometimes && !null_propagating(&ge.expr, &table.columns) {
+            match presence_column(table) {
+                Some(i) => Some(Expr::Column(table.columns[i].name.clone(), SrcPos::NONE)),
+                None => return Err(virtual_null_extension_error(&col.name)),
+            }
+        } else {
+            None
+        };
     let (node, rty, test) = at_depth(&body, level, &mut |s: &Scope| {
         let (node, rty) = resolve_one(s, &ge.expr, &mut sub)?;
         let test = match &guard {
@@ -786,18 +798,7 @@ pub(crate) fn resolve_virtual_column(
         node
     };
     let node = match test {
-        Some(test) => RExpr::Case {
-            arms: vec![(
-                RExpr::IsNull {
-                    operand: Box::new(test),
-                    negated: false,
-                    kreg: None,
-                },
-                RExpr::ConstNull,
-            )],
-            els: Box::new(node),
-            coerce_decimal: false,
-        },
+        Some(test) => null_unless_present(test, node),
         None => node,
     };
     Ok((node, col_rt))
@@ -811,17 +812,6 @@ fn at_depth<T>(top: &Scope, level: usize, f: &mut dyn FnMut(&Scope) -> Result<T>
     }
     let blank = Scope::blank_child(top);
     at_depth(&blank, level - 1, f)
-}
-
-/// A qualified reference to the column at flat `idx` (its relation's label and the column's name),
-/// for a key a `*` ordinal names (generated-columns.md §5.4).
-pub(crate) fn virtual_column_ast(scope: &Scope, idx: usize) -> Expr {
-    let rel = rel_at(scope, idx);
-    Expr::QualifiedColumn {
-        qualifier: rel.label.clone(),
-        name: rel.table.columns[idx - rel.offset].name.clone(),
-        pos: SrcPos::NONE,
-    }
 }
 
 /// PostgreSQL's detail for a virtual column's user-defined type (generated-columns.md §2.1).
@@ -891,14 +881,12 @@ impl Engine {
     /// reference to a column of one (or of a domain), or a cast or typed literal to one.
     pub(crate) fn expr_uses_user_type(&self, e: &Expr, columns: &[Column]) -> bool {
         let hit = match e {
-            Expr::Column(name, _) | Expr::QualifiedColumn { name, .. } => columns
-                .iter()
-                .find(|c| &c.name == name)
-                .is_some_and(|c| c.domain.is_some() || type_has_user_type(&c.ty)),
             Expr::Cast { type_name, .. } | Expr::TypedLiteral { type_name, .. } => {
                 self.type_name_is_user(type_name)
             }
-            _ => false,
+            _ => named_column(e, columns)
+                .and_then(|name| columns.iter().find(|c| c.name == name))
+                .is_some_and(|c| c.domain.is_some() || type_has_user_type(&c.ty)),
         };
         hit || expr_children(e)
             .into_iter()

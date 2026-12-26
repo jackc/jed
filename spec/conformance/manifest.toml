@@ -373,6 +373,58 @@ id = "dml.merge"
 description = "MERGE INTO target [[AS] alias] USING source ON condition WHEN … [RETURNING …] (spec/design/merge.md, PostgreSQL 18 semantics). The source is one FROM item (table, view, CTE, derived table, VALUES, table function, or a join chain whose inner labels stay visible, like an unaliased parenthesized join) evaluated as SELECT * FROM it; per joined pair the first WHEN clause of the fitting kind whose AND condition is TRUE runs: WHEN MATCHED THEN UPDATE SET … / DELETE / DO NOTHING, WHEN NOT MATCHED [BY TARGET] THEN INSERT [(cols)] [OVERRIDING …] VALUES (… | DEFAULT) / DEFAULT VALUES / DO NOTHING, WHEN NOT MATCHED BY SOURCE THEN UPDATE / DELETE / DO NOTHING. Name visibility per clause kind (42P01), unreachable clauses after an unconditional one (42601), equal target/source labels (42712), a target row updated or deleted twice (21000), merge_action() only in RETURNING (42601). Conditions read the pre-statement row; two-phase with end-state PK / UNIQUE / EXCLUDE / FK validation like ON CONFLICT; RETURNING projects one row per action (source columns, then target columns; old/new; merge_action()). WITH may prefix MERGE and a MERGE may be a data-modifying CTE body. Divergences: end-state uniqueness, a non-boolean join condition is 42804, a twice-assigned column 42701 (merge.md §11). EXPLAIN [ANALYZE] MERGE renders a Merge root over the matching loop (explain.md §5, estimator.md §9.4); a join condition no access path narrows may take a cost-chosen hash form (merge.md §3). The target may be an automatically updatable view (views.md §15.8): its WHERE limits the target rows, its check option checks inserted and updated rows."
 
 [[capability]]
+id = "query.select_star_items"
+description = "A bare `*` beside other select items, any number of times and at any position (SELECT *, a + 1; id, *), in RETURNING too; positions and output names in ORDER BY / GROUP BY / DISTINCT ON count the expanded output columns of `*`, `t.*` and `(c).*` (grammar.md §8). Builds on query.select"
+
+[[capability]]
+id = "query.fetch_first"
+description = "FETCH {FIRST|NEXT} [n] {ROW|ROWS} ONLY, OFFSET n {ROW|ROWS}, LIMIT ALL, LIMIT NULL, OFFSET NULL (grammar.md §9): other spellings of LIMIT / OFFSET with the same plan, cost and errors; WITH TIES 0A000; LIMIT with FETCH 42601. Builds on query.limit"
+
+[[capability]]
+id = "expr.is_boolean"
+description = "IS [NOT] TRUE / FALSE / UNKNOWN (grammar.md §66): never NULL, a non-boolean operand 42804, one operator_eval"
+
+[[capability]]
+id = "expr.escape_string"
+description = "E'…' escape string constants (grammar.md §3): C-style, octal, hex and Unicode escapes; 22025 / 42601 / 22021 for malformed ones"
+
+[[capability]]
+id = "expr.bitwise"
+description = "The integer bitwise operators & | # << >> and prefix ~ (functions.md §2.1): masked shift counts, i32 count only, the left operand's type for a shift, the wider for & | #"
+
+[[capability]]
+id = "func.trim_syntax"
+description = "TRIM([BOTH|LEADING|TRAILING] [chars] FROM s) and its comma forms (grammar.md §67), sugar for btrim / ltrim / rtrim"
+
+[[capability]]
+id = "func.generate_series_timestamp"
+description = "generate_series over timestamp / timestamptz with an interval step, and the 4-argument form naming a time zone (functions.md §10). Builds on the integer generate_series"
+
+[[capability]]
+id = "dml.target_alias"
+description = "UPDATE t [AS] x / DELETE FROM t [AS] x (grammar.md §64): the alias replaces the table's name as the qualifier (42P01 for the hidden name)"
+
+[[capability]]
+id = "dml.update_from"
+description = "UPDATE … FROM from_list (grammar.md §64): MERGE's matching loop, a target row changed once by the first matched pair, RETURNING * target columns first, EXPLAIN root Update with detail joined"
+
+[[capability]]
+id = "dml.delete_using"
+description = "DELETE … USING from_list (grammar.md §64), as dml.update_from"
+
+[[capability]]
+id = "dml.truncate"
+description = "TRUNCATE [TABLE] name [, …] [RESTART|CONTINUE IDENTITY] [CASCADE|RESTRICT] (grammar.md §65): foreign keys from outside the list 0A000, the DELETE privilege, transactional, zero cost"
+
+[[capability]]
+id = "ddl.drop_index_if_exists"
+description = "DROP INDEX [IF EXISTS] name [, …] [CASCADE|RESTRICT] (grammar.md §30): all-or-nothing over the list. Builds on ddl.secondary_index"
+
+[[capability]]
+id = "ddl.container_default"
+description = "A DEFAULT on an array or range column (constraints.md §2, format_version 92): an expression default, as ddl.composite_default"
+
+[[capability]]
 id = "dml.insert_on_conflict"
 description = "INSERT ... ON CONFLICT [target] { DO NOTHING | DO UPDATE SET … [WHERE …] } — UPSERT (spec/design/upsert.md, grammar.md §46). A candidate row that would violate a UNIQUE/PRIMARY KEY constraint takes the conflict action instead of trapping 23505: DO NOTHING skips it; DO UPDATE updates the existing conflicting row, with the proposed row exposed as the qualifier-only `excluded` pseudo-relation (a bare/qualified column = the existing row). The arbiter target is a column SET matched order-independently against a unique index / the PK (no match 42P10), or ON CONSTRAINT name (a unique-index name or the synthesized <table>_pkey; miss 42704); DO UPDATE requires a target (42601 without one), DO NOTHING may omit it (any conflict skipped). A non-arbiter conflict still traps 23505; a proposal whose conflicting row this statement already inserted or updated is 21000 under DO UPDATE, skipped under DO NOTHING. Two-phase / all-or-nothing with sequential planning; RETURNING projects the affected (inserted + updated) rows. Reuses existing error codes (no registry change) and adds no on-disk format change. Divergence: end-state (not per-row transient) uniqueness (upsert.md §9)"
 

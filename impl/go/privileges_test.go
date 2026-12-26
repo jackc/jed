@@ -7,7 +7,10 @@ package jed
 // Privilege/PrivilegeSet surface, the per-session independence of an additional session, and the
 // introspection accessors (CLAUDE.md §10). Mirrors impl/rust/tests/privileges.rs.
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func privCode(t *testing.T, db dbHandle, sql string) string {
 	t.Helper()
@@ -85,6 +88,81 @@ func TestGrantAddsAndRevokeWins(t *testing.T) {
 	}
 	if db.Privileges().AllowsTable("t", PrivInsert) {
 		t.Fatal("revoke should win over grant")
+	}
+}
+
+// TestTruncateNeedsDeleteOnEveryTableItEmpties: DELETE on each table, one CASCADE adds included, and
+// no DDL permission (session.md §5.3).
+func TestTruncateNeedsDeleteOnEveryTableItEmpties(t *testing.T) {
+	t.Parallel()
+	db := mustSession(memDB(), SessionOptions{})
+	sessExec(t, db, "CREATE TABLE p (id i32 PRIMARY KEY)")
+	sessExec(t, db, "CREATE TABLE ch (id i32 PRIMARY KEY, p i32 REFERENCES p)")
+	sessExec(t, db, "CREATE TABLE g (id i32 PRIMARY KEY, c i32 REFERENCES ch)")
+	sessExec(t, db, "INSERT INTO p VALUES (1)")
+	sessExec(t, db, "INSERT INTO ch VALUES (1, 1)")
+	sessExec(t, db, "INSERT INTO g VALUES (1, 1)")
+	db.SetAllowDDL(false)
+	db.SetDefaultPrivileges(PrivSetEmpty.With(PrivSelect))
+	db.Grant(PrivSetEmpty.With(PrivDelete), "p")
+	db.Grant(PrivSetEmpty.With(PrivDelete), "ch")
+	for _, sql := range []string{"TRUNCATE g", "TRUNCATE p, ch, g", "TRUNCATE ch CASCADE", "TRUNCATE p CASCADE"} {
+		_, err := queryOutcome(db, sql, nil)
+		if got := sessCode(t, err); got != "42501" {
+			t.Fatalf("%s: want 42501, got %s", sql, got)
+		}
+		if !strings.Contains(err.Error(), "permission denied for table g") {
+			t.Fatalf("%s: denied for the wrong table: %v", sql, err)
+		}
+	}
+	// Without CASCADE the foreign key refuses the statement, not the envelope.
+	if got := privCode(t, db, "TRUNCATE ch"); got != "0A000" {
+		t.Fatalf("want 0A000, got %s", got)
+	}
+	db.Grant(PrivSetEmpty.With(PrivDelete), "g")
+	sessExec(t, db, "TRUNCATE p CASCADE")
+	if n := len(queryRows(t, db, "SELECT id FROM g")); n != 0 {
+		t.Fatalf("want an empty g, got %d rows", n)
+	}
+}
+
+// TestJoinedWriteNeedsSelectOnTarget: UPDATE … FROM / DELETE … USING need the write privilege and
+// SELECT on the target, whatever they read, and SELECT on the source (session.md §5.3).
+func TestJoinedWriteNeedsSelectOnTarget(t *testing.T) {
+	t.Parallel()
+	db := mustSession(memDB(), SessionOptions{})
+	sessExec(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)")
+	sessExec(t, db, "CREATE TABLE u (id i32 PRIMARY KEY, w i32)")
+	db.SetDefaultPrivileges(PrivSetEmpty.With(PrivUpdate).With(PrivDelete))
+	db.Grant(PrivSetEmpty.With(PrivSelect), "u")
+	joined := []string{"UPDATE t SET v = 1 FROM u", "DELETE FROM t USING u"}
+	sessExec(t, db, "UPDATE t SET v = 1")
+	for _, sql := range joined {
+		if got := privCode(t, db, sql); got != "42501" {
+			t.Fatalf("%s without SELECT on the target: want 42501, got %s", sql, got)
+		}
+	}
+	db.Grant(PrivSetEmpty.With(PrivSelect), "t")
+	for _, sql := range joined {
+		sessExec(t, db, sql)
+	}
+	// A function in an assignment, the source, or the condition needs EXECUTE.
+	db.Revoke(PrivSetEmpty.With(PrivExecute), "abs")
+	for _, sql := range []string{
+		"UPDATE t SET v = abs(w) FROM u",
+		"UPDATE t SET v = 1 FROM (SELECT abs(id) AS k FROM u) s",
+		"DELETE FROM t USING u WHERE abs(u.id) = t.id",
+		"DELETE FROM t USING u RETURNING abs(w)",
+	} {
+		if got := privCode(t, db, sql); got != "42501" {
+			t.Fatalf("%s without EXECUTE: want 42501, got %s", sql, got)
+		}
+	}
+	db.Revoke(PrivSetEmpty.With(PrivSelect), "u")
+	for _, sql := range joined {
+		if got := privCode(t, db, sql); got != "42501" {
+			t.Fatalf("%s without SELECT on the source: want 42501, got %s", sql, got)
+		}
 	}
 }
 
@@ -167,6 +245,69 @@ func TestAnAdditionalSessionCarriesItsOwnEnvelope(t *testing.T) {
 	if _, err := queryOutcome(restricted, "INSERT INTO t VALUES (2, 20)", nil); err != nil {
 		t.Fatalf("insert should be allowed after grant on the restricted session: %v", err)
 	}
+}
+
+// TestDropListNeedsBothPermissions: a DROP list needs allow_ddl if any name in it is persistent, a
+// missing one included, and allow_temp_ddl if any is temporary (temp-tables.md §5).
+func TestDropListNeedsBothPermissions(t *testing.T) {
+	t.Parallel()
+	db := memDB()
+	setup := mustSession(db, SessionOptions{})
+	for _, sql := range []string{
+		"CREATE TABLE p (id i32 PRIMARY KEY, a i32)",
+		"CREATE INDEX p_a ON p (a)",
+		"CREATE VIEW p_v AS SELECT id FROM p",
+		"CREATE MATERIALIZED VIEW p_m AS SELECT id FROM p",
+		"CREATE SEQUENCE p_s",
+	} {
+		sessExec(t, setup, sql)
+	}
+	open := func(allowDDL, allowTempDDL bool) dbHandle {
+		s := mustSession(db, SessionOptions{})
+		for _, sql := range []string{
+			"CREATE TEMP TABLE t (id i32 PRIMARY KEY, a i32)",
+			"CREATE INDEX t_a ON t (a)",
+			"CREATE TEMP VIEW t_v AS SELECT 1 AS x",
+			"CREATE TEMP TABLE q (id serial)",
+		} {
+			sessExec(t, s, sql)
+		}
+		s.SetAllowDDL(allowDDL)
+		s.SetAllowTempDDL(allowTempDDL)
+		return s
+	}
+	refused := func(s dbHandle, sql string) bool {
+		_, err := queryOutcome(s, sql, nil)
+		var ee *EngineError
+		return asEngineError(err, &ee) && ee.Code() == "42501"
+	}
+	for _, c := range []struct {
+		sql              string
+		persistent, temp bool
+	}{
+		{"DROP TABLE t, p", true, true},
+		{"DROP TABLE p, t", true, true},
+		{"DROP TABLE IF EXISTS t, missing", true, true},
+		{"DROP TABLE missing", true, false},
+		{"DROP TABLE t", false, true},
+		{"DROP VIEW t_v, p_v", true, true},
+		{"DROP VIEW IF EXISTS temp.missing", false, true},
+		{"DROP VIEW IF EXISTS temp.missing, missing", true, true},
+		{"DROP MATERIALIZED VIEW IF EXISTS p_m, temp.missing", true, true},
+		{"DROP SEQUENCE p_s, q_id_seq", true, true},
+		{"DROP SEQUENCE q_id_seq", false, true},
+		{"DROP INDEX t_a, p_a", true, true},
+		{"DROP INDEX IF EXISTS t_a, missing", true, true},
+		{"DROP INDEX temp.missing", false, true},
+	} {
+		if got := refused(open(true, false), c.sql); got != c.temp {
+			t.Errorf("%s with allow_ddl alone: refused %v, want %v", c.sql, got, c.temp)
+		}
+		if got := refused(open(false, true), c.sql); got != c.persistent {
+			t.Errorf("%s with allow_temp_ddl alone: refused %v, want %v", c.sql, got, c.persistent)
+		}
+	}
+	sessExec(t, open(true, true), "DROP TABLE t, p CASCADE")
 }
 
 func TestMissingObjectIs42P01NotAuthorization(t *testing.T) {

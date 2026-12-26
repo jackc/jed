@@ -1,9 +1,12 @@
 import { expect, test } from "@playwright/test";
 
+// opfs.spec.ts explains this budget: the demo outlasts expect's 5 s default on a busy machine.
+const DEMO_READY_MS = 30_000;
+
 test.beforeEach(async ({ page }) => {
   await page.goto("/");
   // The demo owns a worker during its initial OPFS write/read. Let it close before quota probes.
-  await expect(page.locator("#out")).toContainText("read back");
+  await expect(page.locator("#out")).toContainText("read back", { timeout: DEMO_READY_MS });
 });
 
 test("public custom workers await registration and isolate function state", async ({ page }) => {

@@ -54,7 +54,7 @@ func (b *EnvironmentBuilder) operandSlot(name string) (hostSlot, error) {
 		return hostSlot{}, err
 	}
 	if !sl.operatorType() && !(b.seeding && sl.polymorphic()) {
-		return hostSlot{}, newError(UndefinedObject, fmt.Sprintf("type %q does not exist", name))
+		return hostSlot{}, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", name))
 	}
 	return sl, nil
 }
@@ -136,10 +136,11 @@ func (t *reservedTier) operatorFunctionOf(o *hostOperatorEntry) *hostFuncEntry {
 	return &fns[o.fn]
 }
 
-// resolveArithmeticOperator chooses and binds an arithmetic operator (`+ - * / %`, a range set
-// operation) over resolved operands through the operator matcher: no operator is 42883, several
-// equally good 42725.
-func resolveArithmeticOperator(s *scope, op binaryOp, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType, params *paramTypes) (*rExpr, resolvedType, error) {
+// resolveArithmeticOperator chooses and binds an arithmetic operator (`+ - * / %`, a bitwise operator
+// or shift, a range set operation) over resolved operands through the operator matcher: no operator is
+// 42883, several equally good 42725, either naming the operand types named (lt and rt, but for the
+// bitwise operators the types as written).
+func resolveArithmeticOperator(s *scope, op binaryOp, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType, named [2]resolvedType, params *paramTypes) (*rExpr, resolvedType, error) {
 	sym := binaryOpSymbol(op)
 	ch, m := reservedOf(s).matchBinaryOperator(sym, lt, rt)
 	params.operatorCost = ch.cost
@@ -148,9 +149,9 @@ func resolveArithmeticOperator(s *scope, op binaryOp, rl *rExpr, lt resolvedType
 		if (op == opAdd || op == opSub || op == opMul) && (lt.kind == rtRange || rt.kind == rtRange) {
 			return nil, resolvedType{}, noSetOpOverload()
 		}
-		return nil, resolvedType{}, noOperator(sym, lt, rt)
+		return nil, resolvedType{}, noOperator(sym, named[0], named[1])
 	case operatorAmbiguous:
-		return nil, resolvedType{}, newError(AmbiguousFunction, fmt.Sprintf("operator is not unique: %s %s %s", rtName(lt), sym, rtName(rt)))
+		return nil, resolvedType{}, newError(AmbiguousFunction, fmt.Sprintf("operator is not unique: %s %s %s", rtName(named[0]), sym, rtName(named[1])))
 	}
 	// An integer or decimal operand of a float operator takes its implicit cast to the operator's
 	// float type (builtin-registration.md §8 item 19), the hand path's cast node.
@@ -163,6 +164,47 @@ func resolveArithmeticOperator(s *scope, op binaryOp, rl *rExpr, lt resolvedType
 		params.nonimmutable = true
 	}
 	return node, ty, nil
+}
+
+// resolveShift resolves an integer shift `<<` / `>>` (functions.md §2.1) over operands already
+// resolved with no hint (fl, fr), neither a range. The count is an i32, so an untyped count (a string
+// literal, NULL or $N) is read as one, as PostgreSQL's only candidates take it; an untyped left
+// operand assumes the count's own type, which an operator takes only when that is i32. An error names
+// the operand types as written, an untyped one unknown.
+func resolveShift(s *scope, op binaryOp, lhs, rhs exprNode, fl, fr firstPass, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	sym := binaryOpSymbol(op)
+	lUnknown := isUnknownLiteral(lhs) || lhs.Kind == exprParam
+	rUnknown := isUnknownLiteral(rhs) || rhs.Kind == exprParam
+	// Two untyped operands are 42725, as `+`'s are, a subquery's untyped column included.
+	if (lUnknown || fl.ty.kind == rtNull) && (rUnknown || fr.ty.kind == rtNull) {
+		return nil, resolvedType{}, ambiguousOperator(sym, true)
+	}
+	rl, lt, rr, rt := fl.node, fl.ty, fr.node, fr.ty
+	named := [2]resolvedType{lt, rt}
+	if lUnknown {
+		named[0] = resolvedType{kind: rtNull}
+	}
+	if rUnknown {
+		named[1] = resolvedType{kind: rtNull}
+	}
+	i32 := scalarInt32
+	var err error
+	switch {
+	case rUnknown && lt.kind == rtInt:
+		rr, rt, err = resolve(s, rhs, &i32, ag, params)
+	case lUnknown && rt.kind == rtInt && rt.intTy == scalarInt32:
+		rl, lt, err = resolve(s, lhs, &i32, ag, params)
+	case lUnknown && rt.kind == rtInt:
+		lt = resolvedType{kind: rtNull}
+	}
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	if lt.kind != rtInt && rt.kind != rtInt {
+		// The symbol's other operators take ranges, which neither operand is.
+		return nil, resolvedType{}, noOperator(sym, named[0], named[1])
+	}
+	return resolveArithmeticOperator(s, op, rl, lt, rr, rt, named, params)
 }
 
 // floatSlotOperand is operand node (of type t) as an operator slot of type at takes it: an integer

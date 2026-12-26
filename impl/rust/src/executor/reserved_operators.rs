@@ -486,9 +486,11 @@ mod tests {
                 "operator {i} for row {row:?}"
             );
             assert_eq!(regs.kernel(i).name, row.kernel, "operator {row:?}");
+            // A closed symbol's prefix form is open: a prefix `~` is not the regular-expression
+            // match.
             assert_eq!(
                 o.closed,
-                !crate::host_type::overloadable_symbol(row.symbol),
+                !o.prefix && !crate::host_type::overloadable_symbol(row.symbol),
                 "operator {row:?}"
             );
             closed += usize::from(o.closed);

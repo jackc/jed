@@ -8,7 +8,7 @@ rollback_to = ["rollback-to-savepoint"]
 # Each multi-letter grammar word must occur in an executable form's synopsis,
 # in one of these additional contexts, or in a reviewed exception below.
 # Some terms appear only in the lexical rules for bare aliases.
-alias_only = ["FETCH", "GRANT", "ISNULL", "NOTNULL", "OVERLAPS"]
+alias_only = ["GRANT", "ISNULL", "NOTNULL", "OVERLAPS"]
 rejected = ["PARTIAL", "TABLESPACE", "UNLOGGED"]
 
 [[context]]

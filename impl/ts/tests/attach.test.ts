@@ -206,6 +206,9 @@ test("read-only attachment rejects writes (25006)", () => {
     "INSERT INTO ro.t VALUES (1)",
     "UPDATE ro.t SET id = 2",
     "DELETE FROM ro.t",
+    "UPDATE ro.t AS x SET id = 2 FROM (VALUES (1)) AS s(k)",
+    "DELETE FROM ro.t AS x USING (VALUES (1)) AS s(k)",
+    "TRUNCATE ro.t",
   ]) {
     assert.equal(errCode(s, sql), "25006", sql);
   }

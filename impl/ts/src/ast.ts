@@ -66,7 +66,7 @@ export function renderTypeMod(tm: TypeMod): string {
 
 // UnaryOp: arithmetic negation `-x`, logical negation `NOT x`, or a prefix generic operator
 // (spec/design/grammar.md §4: any operator symbol PostgreSQL lexes as Op, written as a prefix; the
-// node's `symbol` holds its spelling — 42883, since no prefix operator is registrable yet).
+// node's `symbol` holds its spelling). `~` is the integer complement (functions.md §2.1).
 export type UnaryOp = "neg" | "not" | "generic";
 
 // JsonPredicateKind: the optional kind word of an `IS JSON` predicate
@@ -128,9 +128,10 @@ export type BinaryOp =
   | "contains"
   | "containedBy"
   | "overlaps"
-  // strictlyLeft/strictlyRight/notExtendRight/notExtendLeft/adjacent are the range-ONLY positional
+  // strictlyLeft/strictlyRight/notExtendRight/notExtendLeft/adjacent are the range positional
   // and adjacency operators `<<`/`>>`/`&<`/`&>`/`-|-` (spec/design/range-functions.md §3): each
-  // `range <op> range → boolean`, a definite boolean. A non-range pair is 42883 (no array overload).
+  // `range <op> range → boolean`, a definite boolean. `<<`/`>>` over integers shift
+  // (functions.md §2.1); any other non-range pair is 42883 (no array overload).
   | "strictlyLeft"
   | "strictlyRight"
   | "notExtendRight"
@@ -162,6 +163,11 @@ export type BinaryOp =
   | "jsonPathMatch"
   // The resolver ranks plain infix ~ against host predicates. Its syntax stays a regex node.
   | "tilde"
+  // The integer bitwise `&`, `|` and `#` (spec/design/functions.md §2.1), which lex as generic
+  // operators. The shifts are strictlyLeft/strictlyRight, `~` a prefix generic operator.
+  | "bitAnd"
+  | "bitOr"
+  | "bitXor"
   // generic is a generic operator (spec/design/grammar.md §4): a symbol the grammar does not rank, at
   // the "any other operator" rung; the node's `symbol` holds its spelling. It resolves against the
   // host operators of that symbol, and is 42883 when none matches.
@@ -224,6 +230,9 @@ export type Expr =
   | { kind: "unary"; op: UnaryOp; operand: Expr; loc?: SrcLoc; symbol?: string }
   | { kind: "binary"; op: BinaryOp; lhs: Expr; rhs: Expr; loc?: SrcLoc; symbol?: string }
   | { kind: "isNull"; operand: Expr; negated: boolean }
+  // `operand IS [NOT] TRUE | FALSE | UNKNOWN` — a boolean test (spec/design/grammar.md §66): never
+  // NULL, over a boolean operand (another type is 42804).
+  | { kind: "isBool"; operand: Expr; test: BoolTest; negated: boolean }
   // `operand IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT] [(WITH|WITHOUT) UNIQUE [KEYS]]` — the SQL/JSON
   // well-formedness predicate (spec/design/json-sql-functions.md §5): is `operand` (a character
   // string / json / jsonb) well-formed JSON of the optional `kind`, with optionally unique object
@@ -449,21 +458,24 @@ export type Expr =
   // cast / qualified-column base; a bare `a.b` stays qualifiedColumn and only falls back to field
   // access at resolve when `a` is no relation but a composite column (the ambiguity rule — table.column
   // first, then column.field). Field lookup is byte-exact on the folded name; an unknown field is 42703, a
-  // non-composite base 42809.
-  | { kind: "fieldAccess"; base: Expr; field: string }
+  // non-composite base 42809. `index` is the field's ordinal, set only for the expansion of a
+  // `(expr).*` over a record that repeats the name, where the name alone picks another field.
+  | { kind: "fieldAccess"; base: Expr; field: string; index?: number }
   // Whole-row expansion `(expr).*` (spec/design/composite.md §S4) — expands a composite `base` into
   // one output column per field, in declaration order. Valid only in a SELECT/RETURNING projection
   // list (where `*` expands); in any scalar expression position it is 0A000.
-  | { kind: "fieldStar"; base: Expr }
+  | { kind: "fieldStar"; base: Expr; pos?: number }
   // Whole-relation expansion `t.*` (spec/design/grammar.md §15) — expands the FROM relation labeled
-  // `qualifier` into one output column per column, in catalog order. Like bare `*` but for a single
-  // named relation, and (unlike bare `*`) MIXABLE with other select items (`SELECT t.*, u.x`). Valid
+  // `qualifier` into one output column per column, in catalog order — or, with a null qualifier, a
+  // bare `*` written beside other select items (§8), which expands every FROM relation's columns
+  // (a `*` that is the whole list is SelectItems "all"). Valid
   // only in a SELECT/RETURNING projection list; in a scalar position it is 42601. An unknown qualifier
   // is 42P01. Distinct from the composite `(expr).*` (fieldStar): `t.*` names a relation.
-  // `pos` is the qualifier token's position (views.md §5) — set by the parser for a written `rel.*`,
-  // used only when freezing a view body's `*`; ignored by structural AST equality (astDeepEqual).
-  // `loc` is the qualifier's source character position (spec/design/error-fields.md §10.2).
-  | { kind: "qualifiedStar"; qualifier: string; pos?: number; loc?: SrcLoc }
+  // `pos` is the star's (or its qualifier's) token position (views.md §5) — set by the parser for a
+  // written star, used only when freezing a view body's `*`; ignored by structural AST equality
+  // (astDeepEqual). `loc` is that token's source character position (spec/design/error-fields.md
+  // §10.2).
+  | { kind: "qualifiedStar"; qualifier: string | null; pos?: number; loc?: SrcLoc }
   // Array subscript `base[..][..]` (spec/design/array.md §6) — one or more bracketed specs applied
   // to an array `base`. Each spec is an index `[i]` or a slice `[m:n]` (with optionally-omitted
   // bounds). All-index access reads a single 1-based element (the element type); if any spec is a
@@ -479,13 +491,17 @@ export type SubscriptSpec =
   | { isSlice: false; index: Expr }
   | { isSlice: true; lower: Expr | null; upper: Expr | null };
 
+// BoolTest is what an `IS [NOT] …` boolean test asks for (spec/design/grammar.md §66).
+export type BoolTest = "true" | "false" | "unknown";
+
 // SelectItem is one select-list expression with its optional output-name alias
 // (expr AS name). The alias is an output label only — it never enters resolution
 // (spec/design/grammar.md §8). When alias is null the output name is derived by the
 // resolver: a bare column's canonical name, or the fixed "?column?" otherwise.
 export type SelectItem = { expr: Expr; alias: string | null };
 
-// SelectItems is either all columns (*) or a list of projected expressions. `pos` is the written
+// SelectItems is either all columns (a lone `*`) or a list of projected expressions, any of which may
+// be a star too. `pos` is the written
 // `*` token's position (views.md §5); absent for a star the parser synthesized (an unparenthesized
 // join group's `SELECT *`), which is never frozen. `loc` is the `*`'s source character position,
 // where an expanded column's collation derivation is located (spec/design/error-fields.md §10.2).
@@ -632,7 +648,16 @@ export type GeneratedDef = {
 // isDefault marks the `SET column = DEFAULT` form (standalone UPDATE and ON CONFLICT DO UPDATE).
 // `value` is a parser placeholder in that case and is never resolved.
 // `loc` is the target name's source character position (SrcLoc).
-export type Assignment = { column: string; loc?: SrcLoc; isDefault: boolean; value: Expr };
+// `field` is b of a dotted target (`SET a.b = …`), which is field b of column a: a relation name in
+// a's place is therefore an unknown column (42703), as in PostgreSQL. On a column that exists it is
+// 42804, or 0A000 when the column is composite.
+export type Assignment = {
+  column: string;
+  loc?: SrcLoc;
+  field?: string | undefined;
+  isDefault: boolean;
+  value: Expr;
+};
 
 // CreateTable is a CREATE TABLE statement. tablePks is the table-level
 // `PRIMARY KEY (a, b, ...)` constraints, each a list of member column names in key order
@@ -835,11 +860,17 @@ export type CreateIndex = {
 // FIRST) — indexKeyOrderEffective.
 export type IndexKeyOrderSpec = { desc?: boolean; nullsFirst?: boolean };
 
-// DropIndex is a DROP INDEX [db.]<name> statement — remove one secondary index
-// (spec/design/indexes.md §2). db names the database (`main`, `temp`, or a host attachment —
-// attached-databases.md §3); unqualified, the name resolves in the session's temporary domain, then
-// `main`. Missing → 42704; a table's name → 42809; an unknown database → 42P01.
-export type DropIndex = { kind: "dropIndex"; db?: string; name: string };
+// DropIndex is a DROP INDEX [IF EXISTS] [db.]<name>[, …] [CASCADE | RESTRICT] statement — remove
+// secondary indexes, all or nothing (spec/design/grammar.md §30, spec/design/indexes.md §2). A
+// name's db is the database (`main`, `temp`, or a host attachment — attached-databases.md §3);
+// unqualified, the name resolves in the session's temporary domain, then `main`. Missing → 42704
+// (skipped under ifExists); a table's name → 42809; an unknown database → 42P01. CASCADE and
+// RESTRICT mean the same, so neither is kept.
+export type DropIndex = {
+  kind: "dropIndex";
+  ifExists: boolean;
+  names: { db?: string; name: string }[];
+};
 
 // ReindexKind is the object kind a `REINDEX` names (spec/design/indexes.md §10). `SCHEMA` is refused
 // 0A000 by the parser (jed has no schemas), so it has no member.
@@ -1535,6 +1566,24 @@ export type GroupItem =
   | { kind: "cube"; groups: Expr[][] }
   | { kind: "groupingSets"; elems: GroupItem[] };
 
+// wholeRowLabel is the relation label of `(rel)` — the base of a `(rel).name` or `(rel).*` — when it is
+// a whole-row reference to rel, a bare name that is none of the columns in scope (names); otherwise
+// null. Such a selection is exactly `rel.name` / `rel.*` (spec/design/grammar.md §15).
+export function wholeRowLabel(base: Expr, names: readonly string[]): string | null {
+  return base.kind === "column" && !names.includes(base.name) ? base.name : null;
+}
+
+// wholeRowFieldRef is the qualified column reference a field selection from a whole-row reference is,
+// or null for any other expression.
+export function wholeRowFieldRef(
+  e: Expr,
+  names: readonly string[],
+): Extract<Expr, { kind: "qualifiedColumn" }> | null {
+  if (e.kind !== "fieldAccess") return null;
+  const qualifier = wholeRowLabel(e.base, names);
+  return qualifier === null ? null : { kind: "qualifiedColumn", qualifier, name: e.field };
+}
+
 // forEachGroupExpr visits every column Expr in a grouping term — used by the analysis walks that
 // scan a SELECT's expressions (privilege collection, sublink / sequence-mutator detection).
 export function forEachGroupExpr(item: GroupItem, f: (e: Expr) => void): void {
@@ -1611,7 +1660,8 @@ export type Select = {
   tail?: Expr[];
 };
 
-// Update is `UPDATE <table> SET ... [WHERE ...]`. Assigning a PRIMARY KEY column re-keys
+// Update is `UPDATE <table> [[AS] alias] SET ... [WHERE ...]`; one with a FROM list is a Merge
+// (spec/design/grammar.md §64). Assigning a PRIMARY KEY column re-keys
 // the row — the storage key is recomputed and the row moves (see the executor). The WHERE
 // expression must resolve to boolean.
 export type Update = {
@@ -1623,6 +1673,9 @@ export type Update = {
   // The optional database qualifier on the target (`UPDATE reports.t SET …`), like TableRef.db
   // (spec/design/attached-databases.md §3). undefined = implicit scope.
   db?: string;
+  // The optional target alias (spec/design/grammar.md §64); it replaces the table's name as the
+  // qualifier in every clause.
+  alias?: string;
   assignments: Assignment[];
   filter: Expr | null;
   // The optional terminal RETURNING clause (spec/design/grammar.md §32): project each matched
@@ -1634,7 +1687,8 @@ export type Update = {
   fkTarget?: FkKeyedTarget;
 };
 
-// Delete is `DELETE FROM <table> [WHERE ...]`. No WHERE deletes every row; the WHERE
+// Delete is `DELETE FROM <table> [[AS] alias] [WHERE ...]`; one with a USING list is a Merge
+// (spec/design/grammar.md §64). No WHERE deletes every row; the WHERE
 // expression must resolve to boolean.
 // `returning` is the optional terminal RETURNING clause (spec/design/grammar.md §32):
 // project each deleted row's OLD values. Null = no clause.
@@ -1647,6 +1701,8 @@ export type Delete = {
   // The optional database qualifier on the target (`DELETE FROM reports.t …`), like TableRef.db
   // (spec/design/attached-databases.md §3). undefined = implicit scope.
   db?: string;
+  // The optional target alias, like Update.alias.
+  alias?: string;
   filter: Expr | null;
   returning: ReturningClause | null;
   // Set only on a generated referential action (constraints.md §6.6), never by the parser: the
@@ -1657,8 +1713,13 @@ export type Delete = {
 // Merge is `MERGE INTO target [[AS] alias] USING source ON condition when_clause+ [RETURNING …]`
 // (spec/design/merge.md). The source is carried as the query `SELECT * FROM source_ref` it is
 // evaluated as (§3), so CTE references, privileges, and planning see an ordinary query.
+//
+// It is also a joined `UPDATE … FROM` / `DELETE … USING` (spec/design/grammar.md §64): the MERGE of
+// the from list ON its WHERE (TRUE without one) with one unconditional WHEN MATCHED clause. `origin`
+// tells them apart.
 export type Merge = {
   kind: "merge";
+  origin: MergeOrigin;
   table: string;
   // The target name's source character position (spec/design/error-fields.md §10.2).
   tableLoc?: SrcLoc;
@@ -1679,6 +1740,25 @@ export type Merge = {
   // The optional terminal RETURNING clause (merge.md §7).
   returning: ReturningClause | null;
 };
+
+// MergeOrigin is the statement a Merge was written as. For "update" and "delete" a target row matched
+// by several source rows is changed once, by the first matched pair; RETURNING `*` lists the target's
+// columns first; every label of the source list differs from the target's; and EXPLAIN's root is
+// `Update <table>` / `Delete <table>` (spec/design/grammar.md §64).
+export type MergeOrigin = "merge" | "update" | "delete";
+
+// Truncate is `TRUNCATE [TABLE] [ONLY] name [*] [, …] [RESTART | CONTINUE IDENTITY] [CASCADE |
+// RESTRICT]` (spec/design/grammar.md §65). ONLY and `*` mean nothing and are not kept.
+export type Truncate = {
+  kind: "truncate";
+  targets: TruncateTarget[];
+  restartIdentity: boolean;
+  cascade: boolean;
+};
+
+// TruncateTarget is one listed table: its optional database qualifier (undefined = implicit scope)
+// and its name's source character position (spec/design/error-fields.md §10.2).
+export type TruncateTarget = { db?: string; table: string; tableLoc?: SrcLoc };
 
 // MergeMatch is which joined rows a WHEN clause applies to (merge.md §4): "matched" — a target row
 // the join condition pairs with a source row; "notMatchedByTarget" — a source row no target row
@@ -1996,6 +2076,7 @@ export type Statement =
   | Update
   | Delete
   | Merge
+  | Truncate
   | Begin
   | Commit
   | Rollback

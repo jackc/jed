@@ -293,7 +293,8 @@ stored columns, and a virtual column's slot is never read. In particular:
   expansion like any expression: `WHERE a <> 0 AND b > 1` with `b` as `10 / a` divides only rows
   that pass `a <> 0`.
 - **No sharing.** Each reference evaluates independently: `SELECT b, b + 1` evaluates the
-  expression twice, as PostgreSQL does.
+  expression twice, as PostgreSQL does. The exception is an `ORDER BY` key equal to a select item, which
+  sorts on the item's value; any other key is evaluated once per sorted row.
 
 ### 5.2 The coercion
 
@@ -304,6 +305,9 @@ the same conversion a stored column's computed value takes (§3.1 step 2): `nume
 resolved type differs from the column's type or the column has a typmod; otherwise the expansion is
 the bare expression. So with `b i32 GENERATED ALWAYS AS (a * 2)` over `a i32`, `b` is exactly `a *
 2`.
+
+The expansion is resolved in a scope holding the table alone, so no name in it can reach a relation or
+column of the reading query, `(t).a` included.
 
 ### 5.3 NULL-extended rows
 
@@ -324,8 +328,12 @@ NULL-extended row as NULL columns, so for a relation an outer join of its FROM m
    NULL-extend` with hint `Declare a NOT NULL column on the table, or read the column below the
    join.` — a ledgered narrowing (§10).
 
-The `RETURNING` `old` and `new` pseudo-relations follow the same rule: `old` is all NULL for an
-`INSERT` and `new` for a `DELETE` (grammar.md §32), so they count as NULL-extendable.
+The `RETURNING` `old` and `new` pseudo-relations: a version the statement never has (`old` of a plain
+`INSERT`, `new` of a `DELETE`, joined or not) is NULL whatever the expression, and one it always has (both
+of an `UPDATE`) is an ordinary row. Only where it depends on the row (`ON CONFLICT DO UPDATE`'s `old`; a
+`MERGE`'s `old` when only some of its changing actions are `INSERT`, its `new` when only some are `DELETE`) does the version count as
+NULL-extendable under the rule above. A computed column of a view target ([views.md](views.md) §15.2)
+follows the same rule.
 
 ### 5.4 Grouping
 
@@ -339,6 +347,10 @@ it is expanded, as PostgreSQL's parse analysis does:
   with the primary key grouped, `b` may appear ungrouped, and its expansion reads the grouped
   columns.
 - `GROUPING(b)` names the `GROUP BY b` key.
+
+A virtual column is a grouping key by which column it is, never by its name or text: one reached through a
+star beside a column of the same name is its own key, and one of an **enclosing** query's relation grouped
+in a subquery is NULL on the super-aggregate rows that leave it out, as an ordinary outer column is.
 
 ### 5.5 Cost
 

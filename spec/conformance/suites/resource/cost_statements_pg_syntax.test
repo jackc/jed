@@ -1,0 +1,207 @@
+# Costs of the statements added together: UPDATE … FROM and DELETE … USING cost what the equivalent
+# single-clause MERGE does (spec/design/grammar.md §64), an alias costs nothing, TRUNCATE is free (§65), a
+# boolean test and a bitwise operator are one operator_eval each (§66, functions.md §2.1), TRIM is its function
+# (§67), a timestamptz series adds its step's timezone units (functions.md §10), and a window offset is
+# evaluated per row (window.md §5). CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.update, dml.delete, dml.merge, dml.target_alias, dml.update_from, dml.delete_using, dml.truncate, query.select, query.select_no_from, query.order_by, query.order_by_ordinal, query.limit, query.fetch_first, query.select_star_items, query.set_returning, query.qualified_column, query.window, query.window_offset, query.window_frame, query.where_eq, query.aggregates, query.derived_table, func.generate_series_timestamp, func.trim_syntax, expr.is_boolean, expr.bitwise, types.i32, types.boolean, types.composite, types.timestamp, types.timestamptz, types.interval, resource.cost_metering
+
+# cost: 0
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i32, b boolean)
+
+# cost: 0
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, tid i32, w i32)
+
+# cost: 420
+statement ok
+INSERT INTO t SELECT g, g * 10, g % 2 = 0 FROM generate_series(1, 20) g
+
+# cost: 240
+statement ok
+INSERT INTO u SELECT g, g % 5 + 1, g FROM generate_series(1, 12) g
+
+# cost: 253
+statement ok
+UPDATE t SET v = u.w FROM u WHERE u.id = t.id
+
+# cost: 253
+statement ok
+MERGE INTO t USING u ON u.id = t.id WHEN MATCHED THEN UPDATE SET v = u.w
+
+# cost: 141
+statement ok
+UPDATE t SET v = u.w FROM u WHERE u.tid = t.id
+
+# cost: 146
+statement ok
+UPDATE t SET v = u.w + 1 FROM u WHERE u.tid = t.id
+
+# cost: 19
+statement ok
+UPDATE t SET v = 0 WHERE id = 1
+
+# cost: 19
+statement ok
+UPDATE t AS x SET v = 0 WHERE x.id = 1
+
+# cost: 101
+statement ok
+DELETE FROM t USING u WHERE u.id = t.id AND u.w > 11
+
+# cost: 81
+statement ok
+MERGE INTO t USING u ON u.id = t.id AND u.w > 11 WHEN MATCHED THEN DELETE
+
+# cost: 721
+statement ok
+DELETE FROM t USING u WHERE u.tid = t.id + 15
+
+# cost: 10
+query IIIIII rowsort
+SELECT v & 6, v | 1, v # 2, ~v, v << 1, v >> 1 FROM t WHERE id = 3
+----
+2
+3
+1
+-4
+6
+1
+
+# cost: 4
+query I rowsort
+SELECT v FROM t WHERE id = 3
+----
+3
+
+# cost: 12
+query I nosort
+SELECT id FROM t WHERE b IS TRUE AND id < 4 ORDER BY id
+----
+2
+
+# cost: 9
+query I nosort
+SELECT id FROM t WHERE b AND id < 4 ORDER BY id
+----
+2
+
+# cost: 1
+query T rowsort
+SELECT trim(both 'x' from 'xax')
+----
+a
+
+# cost: 1
+query T rowsort
+SELECT btrim('xax', 'x')
+----
+a
+
+# cost: 21
+query I rowsort
+SELECT count(*) FROM generate_series(timestamp '2024-01-01', timestamp '2024-01-10', interval '1 day')
+----
+10
+
+# cost: 31
+query I rowsort
+SELECT count(*) FROM generate_series(timestamptz '2024-01-01 00:00Z', timestamptz '2024-01-10 00:00Z', interval '1 day')
+----
+10
+
+# cost: 21
+query I rowsort
+SELECT count(*) FROM generate_series(1, 10)
+----
+10
+
+# cost: 17
+query II rowsort
+SELECT id, lag(v, 1) OVER (ORDER BY id) FROM t WHERE id < 5
+----
+1
+NULL
+2
+0
+3
+2
+4
+3
+
+# cost: 21
+query II rowsort
+SELECT id, lag(v, id % 2) OVER (ORDER BY id) FROM t WHERE id < 5
+----
+1
+NULL
+2
+2
+3
+2
+4
+4
+
+# cost: 7
+query II nosort
+SELECT id, lag(v, 1) OVER (ORDER BY id) FROM t ORDER BY id LIMIT 2
+----
+1
+NULL
+2
+0
+
+# cost: 193
+query II nosort
+SELECT id, lag(v, -1) OVER (ORDER BY id) FROM t ORDER BY id LIMIT 2
+----
+1
+2
+2
+3
+
+# cost: 25
+query II rowsort
+SELECT id, nth_value(v, id % 2 + 1) OVER (ORDER BY id) FROM t WHERE id < 5
+----
+1
+NULL
+2
+0
+3
+2
+4
+0
+
+# cost: 59
+query IIT nosort
+SELECT * FROM t ORDER BY 2 FETCH FIRST ROW ONLY
+----
+1
+0
+false
+
+# cost: 59
+query IITI nosort
+SELECT *, v FROM t ORDER BY 4 LIMIT 1
+----
+1
+0
+false
+0
+
+# cost: 3
+query IIT nosort
+SELECT (t).* FROM t ORDER BY 1 LIMIT 1
+----
+1
+0
+false
+
+# cost: 0
+statement ok
+TRUNCATE u
+
+# cost: 0
+statement ok
+TRUNCATE t

@@ -433,6 +433,23 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "dml.insert_on_conflict",
   // MERGE INTO … USING … ON … WHEN … (spec/design/merge.md).
   "dml.merge",
+  // UPDATE t [AS] x / DELETE FROM t [AS] x, and the joined UPDATE … FROM / DELETE … USING
+  // (spec/design/grammar.md §64).
+  "dml.target_alias",
+  "dml.update_from",
+  "dml.delete_using",
+  // TRUNCATE [TABLE] name [, …] (spec/design/grammar.md §65).
+  "dml.truncate",
+  "query.select_star_items",
+  "query.fetch_first",
+  "expr.is_boolean",
+  "expr.escape_string",
+  // The integer bitwise operators (spec/design/functions.md §2.1).
+  "expr.bitwise",
+  // A DEFAULT on an array or range column (spec/design/constraints.md §2).
+  "ddl.container_default",
+  "func.trim_syntax",
+  "ddl.drop_index_if_exists",
   // INSERT INTO t AS alias — the alias replaces the target's reference name in DO UPDATE and
   // RETURNING (upsert.md §5).
   "dml.insert_alias",
@@ -614,6 +631,9 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "query.set_returning",
   // The numeric overload generate_series(numeric, numeric[, numeric]) (functions.md §10).
   "query.generate_series_numeric",
+  // generate_series over timestamp / timestamptz with an interval step, and its 4-argument form
+  // naming a zone (functions.md §10).
+  "func.generate_series_timestamp",
   // Phase 4 — multi-table FROM: INNER/CROSS/OUTER JOIN, table aliases, qualified columns
   // (grammar.md §15).
   "query.join_inner",

@@ -45,7 +45,8 @@ test("every reserved operator row registers through the public path, naming its 
     const f = fns[o.fn]!;
     assert.equal(f.name, row.kernel, `operator ${row.symbol}(${row.left}, ${row.right})`);
     assert.equal(f.ekernel?.name, row.kernel, `operator ${row.symbol}(${row.left}, ${row.right})`);
-    const wantClosed = CLOSED_OPERATORS.includes(row.symbol);
+    // A closed symbol's prefix form is open: a prefix `~` is not the regular-expression match.
+    const wantClosed = row.left !== "" && CLOSED_OPERATORS.includes(row.symbol);
     assert.equal(o.closed === true, wantClosed, `operator ${row.symbol}: closed`);
     if (wantClosed) closed++;
     assert.ok(operatorsSpelled(tier, row.symbol).includes(i), `symbol ${row.symbol} not indexed`);

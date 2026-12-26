@@ -12,7 +12,7 @@ export const statements: Record<string, Topic> = {
     summary: 'Read rows, compute expressions and combine query results.',
     syntax: `[ WITH [ RECURSIVE ] cte [, ...] ]
 SELECT [ DISTINCT [ ON ( key [, ...] ) ] ]
-       { * | item [, ...] }
+       item [, ...]
   [ INTO [ TEMP | TEMPORARY ] [ TABLE ] name ]
   [ FROM source [, ...] ]
   [ WHERE condition ]
@@ -23,10 +23,10 @@ SELECT [ DISTINCT [ ON ( key [, ...] ) ] ]
   [ ORDER BY sort_key [, ...] ]
   [ LIMIT count ] [ OFFSET count ]
 
-item = source.* | expression [ [ AS ] label ]`,
+item = * | source.* | expression [ [ AS ] label ]`,
     parameters: {
       expression:
-        'Use * alone for every input column. Mix qualified stars such as i.* with individual expressions. Use AS for a label that might be read as a clause. Without FROM the input is a single row with no columns.',
+        'Use * for every input column and i.* for the columns of one source. Both can appear alongside expressions. Use AS for a label that might be read as a clause. Without FROM the input is a single row with no columns.',
       source:
         'A table, view, common table expression, table function, subquery or join. Qualify ambiguous columns with their source label.',
       condition:
@@ -141,21 +141,23 @@ RETURNING issue_id, person_id;`,
     title: 'UPDATE',
     summary: 'Assign new values to the rows that match a condition.',
     syntax: `[ WITH [ RECURSIVE ] cte [, ...] ]
-UPDATE table_name SET column = { expression | DEFAULT } [, ...]
-  [ WHERE condition ] [ RETURNING output ]`,
+UPDATE table_name [ [ AS ] alias ] SET column = { expression | DEFAULT } [, ...]
+  [ FROM source [, ...] ] [ WHERE condition ] [ RETURNING output ]`,
     parameters: {
       column:
         'Name each target column once. Expressions can read the original row, including columns assigned in the same SET list.',
       DEFAULT: 'Restore the column default, or NULL if none is defined.',
-      condition:
-        'Omitting WHERE updates every row. Use a correlated subquery to look up a value in another table.'
+      alias: 'Replaces the table name as a qualifier throughout the statement.',
+      source:
+        'Join the target to tables, queries or joins. Put the join condition in WHERE. A target row that matches several source rows is updated once, from the first match in source order.',
+      condition: 'Omitting WHERE updates every row.'
     },
     result: changed,
     example: `UPDATE issues SET priority = priority + 1
 WHERE id = 1
 RETURNING id, old.priority AS previous, new.priority AS current_priority;`,
     difference:
-      'UPDATE has no target alias or FROM clause. Use MERGE for joined updates. A swap of two UNIQUE values can succeed because jed checks the resulting set.',
+      'PostgreSQL leaves open which of several matching source rows is used. A swap of two UNIQUE values can succeed because jed checks the resulting set.',
     see: ['where', 'returning', 'merge', 'with', 'subqueries', 'constraints'],
     guide: 'select'
   },
@@ -164,9 +166,12 @@ RETURNING id, old.priority AS previous, new.priority AS current_priority;`,
     title: 'DELETE',
     summary: 'Remove rows from a table or updatable view.',
     syntax: `[ WITH [ RECURSIVE ] cte [, ...] ]
-DELETE FROM table_name [ WHERE condition ] [ RETURNING output ]`,
+DELETE FROM table_name [ [ AS ] alias ]
+  [ USING source [, ...] ] [ WHERE condition ] [ RETURNING output ]`,
     parameters: {
       table_name: 'Deleting all rows leaves the table, its constraints and indexes in place.',
+      source:
+        'Join the target to tables, queries or joins and put the join condition in WHERE. RETURNING can read the source columns.',
       condition:
         'Only rows for which the condition is true are deleted. Omit WHERE to remove every row. Referencing foreign keys may block the deletion or trigger further changes.'
     },
@@ -174,9 +179,27 @@ DELETE FROM table_name [ WHERE condition ] [ RETURNING output ]`,
     example: `DELETE FROM assignments
 WHERE issue_id = 8 AND person_id = 18
 RETURNING issue_id, person_id;`,
-    difference:
-      'DELETE has no target alias or USING clause. TRUNCATE is unavailable. Use WHERE EXISTS for a condition involving another table.',
-    see: ['where', 'returning', 'merge', 'subqueries', 'foreign-key', 'drop-table']
+    see: ['where', 'returning', 'truncate', 'merge', 'subqueries', 'foreign-key', 'drop-table']
+  },
+  truncate: {
+    group: writes,
+    title: 'TRUNCATE',
+    summary: 'Remove every row of one or more tables without reading them.',
+    syntax: `TRUNCATE [ TABLE ] [ ONLY ] table_name [ * ] [, ...]
+  [ RESTART IDENTITY | CONTINUE IDENTITY ] [ CASCADE | RESTRICT ]`,
+    parameters: {
+      table_name:
+        'Name base or temporary tables. A view, materialized view, index or sequence raises 42809. ONLY and * have no effect because jed has no table inheritance.',
+      'RESTART IDENTITY':
+        'Reset the sequences owned by serial and identity columns to their start values. CONTINUE IDENTITY is the default.',
+      CASCADE:
+        'Also empty every table that references a listed one, directly or indirectly. Without it, a reference from an unlisted table raises 0A000, even if that table is empty.'
+    },
+    result:
+      'All listed tables are emptied or none is. A rollback restores the rows. ON DELETE actions do not run and no rows are returned.',
+    example: 'TRUNCATE assignments;\nSELECT count(*) FROM assignments;',
+    difference: 'The session needs the DELETE privilege. jed has no separate TRUNCATE privilege.',
+    see: ['delete', 'drop-table', 'foreign-key', 'generated']
   },
   merge: {
     group: writes,

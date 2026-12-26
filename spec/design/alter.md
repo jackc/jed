@@ -374,15 +374,20 @@ a NULL slot (re-encoded under the new type), and `USING` is `42611`
 `DROP EXPRESSION` are generated-columns.md §6.2–§6.3.
 
 The conversion uses jed's explicit cast matrix to select the conversion between base types.
-Without `USING`, a `varchar(n)` or `char(n)` target applies its **length by assignment** to the
+Without `USING`, a `varchar(n)` or `char(n)` target, or a domain over one, applies its **length by assignment** to the
 converted value, element by element for arrays ([array.md](array.md) §13). Any non-space beyond
 `n` code points aborts the entire statement with `22001`. The length check costs one
 `operator_eval` per row, in addition to any base conversion. A retained default takes the same
 length check when inserted, so narrowing an empty column can succeed even if its default is too
-long. With `USING`, the expression result is explicitly cast to the named target.
+long, with `USING` or not. With `USING`, the expression result is explicitly cast to the named target.
 Actions apply left-to-right,
 so a `USING` expression sees the row shape and types produced by earlier actions in the same
 statement. Existing defaults are converted and retained; an incompatible default aborts the ALTER.
+An array, range or composite default written as a string literal is read as the old type first: when the
+base type changes, `'{yes}'` on a `boolean[]` becomes `cast ( cast ( '{yes}' as boolean [ ] ) as type )`,
+the inner cast without the old type's length, precision or domain and under its canonical name (`text`,
+`decimal`, `i32`). A literal that reads as the old type but does not convert fails when the default is
+applied, as any expression default does.
 A default that does not take the new type as it is becomes `cast ( old as type )`, stored in the
 canonical token rendering every expression text uses ([format.md](../fileformat/format.md)
 "Check-expression text"), so it reads as the same `DEFAULT` written by hand would.

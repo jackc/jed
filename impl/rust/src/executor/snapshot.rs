@@ -1271,10 +1271,10 @@ impl Snapshot {
         Ok(())
     }
 
-    /// Empty a table's rows and every index's entries, keeping its definition (`ON COMMIT DELETE
-    /// ROWS`, temp-tables.md §5.1); its statistics stay, marked stale as after any write. A table that
-    /// is already empty is left untouched, so reports false.
-    fn truncate_table(&mut self, name: &str) -> bool {
+    /// Empty a table's rows and every index's entries, keeping its definition (`TRUNCATE`, grammar.md
+    /// §65; `ON COMMIT DELETE ROWS`, temp-tables.md §5.1); its statistics stay, marked stale as after
+    /// any write. A table that is already empty is left untouched, so reports false.
+    pub(crate) fn truncate_table(&mut self, name: &str) -> bool {
         let index_names: Vec<String> = self.tables[name]
             .indexes
             .iter()

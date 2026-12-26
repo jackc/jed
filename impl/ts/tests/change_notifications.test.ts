@@ -85,6 +85,30 @@ test("commits report their tables", () => {
   assert.equal(db.dataVersion("main"), base + 9n);
 });
 
+// §2.1 lists a truncated table only when it held rows, one CASCADE added included, and never as a
+// schema change.
+test("TRUNCATE reports the tables that held rows", () => {
+  const db = memDb();
+  db.execute("CREATE TABLE t (id i64 PRIMARY KEY, v i64 UNIQUE)");
+  db.execute("CREATE TABLE u (id serial PRIMARY KEY, t_id i64 REFERENCES t)");
+  db.execute("CREATE TABLE empty (id i64 PRIMARY KEY, t_id i64 REFERENCES t)");
+  db.execute("INSERT INTO t VALUES (1, 1), (2, 2)");
+  db.execute("INSERT INTO u (t_id) VALUES (1)");
+  const base = db.dataVersion("main");
+  const log = record(db);
+
+  db.execute("TRUNCATE t CASCADE");
+  // Truncating empty tables is an unchanged commit.
+  db.execute("TRUNCATE t, u, empty");
+  db.execute("INSERT INTO u (t_id) VALUES (NULL)");
+  db.execute("TRUNCATE u RESTART IDENTITY");
+  assert.deepEqual(take(log), [
+    `main ${base + 1n} t,u`,
+    `main ${base + 2n} u`,
+    `main ${base + 3n} u`,
+  ]);
+});
+
 test("sequence DDL changes the schema and its counter does not", () => {
   const db = memDb();
   const base = db.dataVersion("main");

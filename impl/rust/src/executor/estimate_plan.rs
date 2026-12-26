@@ -39,7 +39,7 @@ fn integer_comparison(expr: &RExpr) -> Option<(usize, CmpOp, i64)> {
         return None;
     };
     match (&**lhs, &**rhs) {
-        (RExpr::Column(slot), RExpr::ConstInt(n)) => Some((*slot, *op, *n)),
+        (RExpr::Column(slot), RExpr::ConstInt(n, _)) => Some((*slot, *op, *n)),
         _ => None,
     }
 }
@@ -413,7 +413,7 @@ impl Engine {
             cte: None,
             db: rel.db.clone(),
             layer: None,
-            nullable: false,
+            presence: RowPresence::Always,
             row_names: None,
             join_hidden: None,
         })
@@ -628,7 +628,9 @@ impl Engine {
             return None;
         };
         let position = |e: &RExpr| match estimator_value(e)?.as_ref() {
-            RExpr::ConstInt(n) if (0..=STATISTICS_MAX_VALUE_BYTES as i64).contains(n) => Some(*n),
+            RExpr::ConstInt(n, _) if (0..=STATISTICS_MAX_VALUE_BYTES as i64).contains(n) => {
+                Some(*n)
+            }
             _ => None,
         };
         let (Some(start), Some(length)) = (position(start), position(length)) else {
@@ -682,7 +684,7 @@ impl Engine {
                 result,
                 kreg: None,
             } if result.is_integer() => match (&**lhs, &**rhs) {
-                (RExpr::Column(c), RExpr::ConstInt(d)) if *d > 0 => (*c, *d),
+                (RExpr::Column(c), RExpr::ConstInt(d, _)) if *d > 0 => (*c, *d),
                 _ => return None,
             },
             _ => return None,
@@ -787,7 +789,7 @@ impl Engine {
                     ..
                 } = expr
                     && result.is_integer()
-                    && let Some(RExpr::ConstInt(d)) = estimator_value(rhs).as_deref()
+                    && let Some(RExpr::ConstInt(d, _)) = estimator_value(rhs).as_deref()
                     && (1..=DEFAULT_DISTINCT_VALUES / 2).contains(d)
                 {
                     Some(2 * d)
@@ -847,7 +849,7 @@ impl Engine {
                 ..
             } = &sp.group_exprs[j]
                 && args.len() == 3
-                && let Some(RExpr::ConstInt(n)) = estimator_value(&args[2]).as_deref()
+                && let Some(RExpr::ConstInt(n, _)) = estimator_value(&args[2]).as_deref()
                 && *n >= 0
             {
                 w = w.min(*n);
@@ -998,7 +1000,7 @@ impl Engine {
         // A bound parameter is a plan-time literal (estimator.md §6.1); an unbound one keeps the
         // default.
         let int = |arg: &RExpr| match estimator_value(arg).as_deref() {
-            Some(RExpr::ConstInt(n)) => Some(*n),
+            Some(RExpr::ConstInt(n, _)) => Some(*n),
             _ => None,
         };
         if srf.kind != SrfKind::GenerateSeries || !(2..=3).contains(&srf.args.len()) {
@@ -1037,7 +1039,7 @@ impl Engine {
     fn estimate_numeric_series_rows(srf: &SrfPlan) -> i64 {
         let dec = |arg: &RExpr| match estimator_value(arg).as_deref() {
             Some(RExpr::ConstDecimal(d)) => Some(d.clone()),
-            Some(RExpr::ConstInt(n)) => Some(Decimal::from_i64(*n)),
+            Some(RExpr::ConstInt(n, _)) => Some(Decimal::from_i64(*n)),
             _ => None,
         };
         let mut vals = Vec::with_capacity(3);
@@ -2399,7 +2401,7 @@ impl Engine {
             cte: None,
             db: db.map(str::to_owned),
             layer: None,
-            nullable: false,
+            presence: RowPresence::Always,
             row_names: None,
             join_hidden: None,
         };
@@ -2518,7 +2520,7 @@ impl Engine {
                 cte: None,
                 db: db.map(str::to_owned),
                 layer: None,
-                nullable: false,
+                presence: RowPresence::Always,
                 row_names: None,
                 join_hidden: None,
             };

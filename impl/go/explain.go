@@ -761,7 +761,7 @@ func (db *engine) explainDelete(r *explainRender, del *deleteStmt, depth int, bi
 // explainMerge renders a MERGE plan (spec/design/merge.md §12, explain.md §4): the Merge root, the
 // matching loop — a left Nested Loop (or Hash Join) over the source subtree and the per-source-row
 // target probe Scan — and, with a NOT MATCHED BY SOURCE clause, the full target Scan. It resolves the
-// statement but never writes.
+// statement but never writes. A joined UPDATE / DELETE renders the same tree under its own root.
 func (db *engine) explainMerge(r *explainRender, m *mergeStmt, depth int, bindings []*cteBinding) error {
 	// A MERGE into a view renders its base-table statement (views.md §15.5).
 	m, mv, err := db.mergeTarget(m)
@@ -773,7 +773,11 @@ func (db *engine) explainMerge(r *explainRender, m *mergeStmt, depth int, bindin
 	if err != nil {
 		return err
 	}
-	r.emit(depth, "Merge "+m.Table, fmt.Sprintf("when=%d", len(m.Clauses)))
+	detail := "joined"
+	if m.Origin == mergeOriginMerge {
+		detail = fmt.Sprintf("when=%d", len(m.Clauses))
+	}
+	r.emit(depth, mergeRootNode(m), detail)
 	on := fmt.Sprintf("on:conjuncts=%d", conjunctCount(plan.on))
 	if r.verbose {
 		on = "on=" + renderRExpr(plan.on)
@@ -845,7 +849,7 @@ func (db *engine) renderDmlScan(r *explainRender, table *catTable, name string, 
 // The target scan and touched columns share one parameter context in execution order.
 // A WHERE condition can supply the type that resolves an overloaded call in RETURNING.
 func (db *engine) explainDeleteTarget(table *catTable, del *deleteStmt, bindings []*cteBinding, vw *viewWrite) (*rExpr, []bool, error) {
-	s := writeTargetScope(db, table, vw)
+	s := writeTargetScope(db, table, vw, del.Alias)
 	s.ctes = bindings
 	ptypes := db.newParamTypes()
 	filter, err := db.explainDmlFilter(s, table, del.Filter, vw, ptypes)
@@ -857,7 +861,7 @@ func (db *engine) explainDeleteTarget(table *catTable, del *deleteStmt, bindings
 	if del.Returning == nil {
 		return filter, mask, nil
 	}
-	nodes, _, _, err := db.resolveReturning(table, *del.Returning, true, bindings, ptypes, vw, nil)
+	nodes, _, _, err := db.resolveReturning(table, *del.Returning, deleteVersions, bindings, ptypes, vw, del.Alias)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -874,14 +878,14 @@ func (db *engine) explainDeleteTarget(table *catTable, del *deleteStmt, bindings
 // UPDATE types SET before WHERE, then RETURNING, as executeUpdateTarget does.
 func (db *engine) explainUpdateTarget(table *catTable, upd *update, bindings []*cteBinding, vw *viewWrite) (*rExpr, []bool, error) {
 	mask := make([]bool, len(table.Columns))
-	s := writeTargetScope(db, table, vw)
+	s := writeTargetScope(db, table, vw, upd.Alias)
 	s.ctes = bindings
 	ptypes := db.newParamTypes()
 	assigned := make([]bool, len(mask))
 	for _, a := range upd.Assignments {
-		idx := table.ColumnIndex(a.Column)
-		if idx < 0 {
-			return nil, nil, newError(UndefinedColumn, "column does not exist: "+a.Column)
+		idx, err := assignedColumn(table, a)
+		if err != nil {
+			return nil, nil, err
 		}
 		assigned[idx] = true
 		if a.IsDefault {
@@ -889,7 +893,6 @@ func (db *engine) explainUpdateTarget(table *catTable, upd *update, bindings []*
 		}
 		col := table.Columns[idx]
 		var node *rExpr
-		var err error
 		if scalar, ok := col.Type.AsScalar(); ok {
 			node, _, err = resolve(s, a.Value, &scalar, &aggCtx{collecting: false}, ptypes)
 		} else {
@@ -906,7 +909,7 @@ func (db *engine) explainUpdateTarget(table *catTable, upd *update, bindings []*
 	}
 	collectTouched(filter, 0, mask)
 	if upd.Returning != nil {
-		nodes, _, _, err := db.resolveReturning(table, *upd.Returning, false, bindings, ptypes, vw, nil)
+		nodes, _, _, err := db.resolveReturning(table, *upd.Returning, updateVersions, bindings, ptypes, vw, upd.Alias)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1817,6 +1820,11 @@ func renderRExpr(e *rExpr) string {
 			return "(" + renderRExpr(e.operand) + " is not null)"
 		}
 		return "(" + renderRExpr(e.operand) + " is null)"
+	case reIsBool:
+		if e.negated {
+			return "(" + renderRExpr(e.operand) + " is not " + e.boolTest.name() + ")"
+		}
+		return "(" + renderRExpr(e.operand) + " is " + e.boolTest.name() + ")"
 	case reIsJson:
 		return fmt.Sprintf("(%s is %sjson%s%s)", renderRExpr(e.operand), map[bool]string{true: "not ", false: ""}[e.negated], explainJSONPredicate(e.jpKind), map[bool]string{true: " with unique keys", false: ""}[e.jpUnique])
 	case reJsonCtor:
@@ -1889,6 +1897,12 @@ func renderRExpr(e *rExpr) string {
 		if e.sfunc == sfByteaConcat || e.sfunc == sfTextConcat {
 			// bytea / text || renders as its binary operator form, like jsonb `||`.
 			return "(" + renderRExpr(e.sargs[0]) + " || " + renderRExpr(e.sargs[1]) + ")"
+		}
+		if e.sfunc == sfBitNot {
+			return "(~" + renderRExpr(e.sargs[0]) + ")"
+		}
+		if sym := bitwiseSymbol(e.sfunc); sym != "" {
+			return "(" + renderRExpr(e.sargs[0]) + " " + sym + " " + renderRExpr(e.sargs[1]) + ")"
 		}
 		return explainExprCall(explainScalarFunc(e.sfunc), e.sargs)
 	case reHostFunc:
@@ -1971,6 +1985,23 @@ func renderRExpr(e *rExpr) string {
 		return fmt.Sprintf("width_bucket(%s, %s)", renderRExpr(e.lhs), renderRExpr(e.rhs))
 	}
 	panic("unhandled resolved expression in EXPLAIN")
+}
+
+// bitwiseSymbol is the symbol of a binary bitwise operator (functions.md §2.1), or "".
+func bitwiseSymbol(f scalarFunc) string {
+	switch f {
+	case sfBitAnd:
+		return "&"
+	case sfBitOr:
+		return "|"
+	case sfBitXor:
+		return "#"
+	case sfShl:
+		return "<<"
+	case sfShr:
+		return ">>"
+	}
+	return ""
 }
 
 func explainScalarFunc(f scalarFunc) string {

@@ -716,6 +716,11 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	star = append(star, segStar...)
 
 	s := &scope{rels: rels, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, merges: merges, hidden: hidden, subRels: subRels, star: star}
+	if t := ptypes.insertTargets; t != nil && t.sel == sel {
+		if err := t.note(s, ptypes); err != nil {
+			return nil, err
+		}
+	}
 
 	// Resolve projections (paired with output names — §8), the optional WHERE (must be
 	// boolean), and the ORDER BY keys against the full scope. A bare key ambiguous across
@@ -741,16 +746,31 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	if err != nil {
 		return nil, err
 	}
+	// The select list's leading `*` and `t.*` are expanded before any key: one with nothing to expand is
+	// its own error, whatever the keys are.
+	if slices.ContainsFunc(expanded, func(set []*exprNode) bool { return len(set) > 0 }) {
+		for _, it := range sel.Items.itemList() {
+			if it.Expr.Kind == exprFieldStar {
+				break // expanded with the keys, by the type of its base
+			}
+			if it.Expr.isStarItem() {
+				if _, err := expandStar(s, &it.Expr); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	inputWidth := s.width()
 	groupKeys := make([]int, 0)
 	groupKeyExprs := make([]*groupKeyExpr, 0)
 	groupExprs := make([]*rExpr, 0)
 	groupExprTypes := make([]resolvedType, 0)
 	resolvedSets := make([][]int, 0, len(expanded))
+	groupOutputs := newOutputColumns(s, sel.Items, ptypes)
 	for _, set := range expanded {
 		idxs := make([]int, 0, len(set))
 		for _, key := range set {
-			gr, gerr := resolveGroupTerm(s, *key, sel.Items, ptypes)
+			gr, gerr := resolveGroupTerm(s, *key, groupOutputs, ptypes)
 			if gerr != nil {
 				return nil, gerr
 			}
@@ -778,7 +798,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				// Grouping is byte equality, but an indeterminate key is still 42P21
 				// (spec/design/collation.md §1 "A sort or grouping target").
 				if gr.ty.collatable() {
-					d, derr := deriveCollation(s, gr.canon)
+					d, derr := gr.derivation(s)
 					if derr != nil {
 						return nil, derr
 					}
@@ -791,23 +811,9 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 						withPosition(int32(exprLocation(*key)))
 				}
 				// Reuse an identical expression key already registered (`GROUP BY a+b, a+b`).
-				// A bare enclosing-query column key is matched by the column it names, whatever its
-				// spelling (query.group_by_correlated).
-				var outer *rExpr
-				if gr.node.kind == reOuterColumn {
-					outer = gr.node
-				}
-				pos := -1
-				for p, gk := range groupKeyExprs {
-					if gk != nil && exprEqual(gk.canon, gr.canon) {
-						pos = p
-						break
-					}
-					if gk != nil && outer != nil && gk.outer != nil && gk.outer.level == outer.level && gk.outer.index == outer.index {
-						pos = p
-						break
-					}
-				}
+				// A column key is matched by which column it is, whatever its spelling.
+				gke := &groupKeyExpr{canon: gr.canon, ty: gr.ty, col: gr.col}
+				pos := slices.IndexFunc(groupKeyExprs, func(gk *groupKeyExpr) bool { return gk != nil && gk.same(gke) })
 				if pos >= 0 {
 					idx = groupKeys[pos]
 				} else {
@@ -815,7 +821,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 					groupExprs = append(groupExprs, gr.node)
 					groupExprTypes = append(groupExprTypes, gr.ty)
 					groupKeys = append(groupKeys, synth)
-					groupKeyExprs = append(groupKeyExprs, &groupKeyExpr{canon: gr.canon, ty: gr.ty, outer: outer})
+					groupKeyExprs = append(groupKeyExprs, gke)
 					idx = synth
 				}
 			}
@@ -1079,16 +1085,18 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	// DISTINCT ON (grammar.md §11.1): match its keys against the ORDER BY, giving the effective sort
 	// (the ORDER BY plus any appended ON keys) and the dedup-key count. The appended keys resolve in
 	// the loop below like any other key.
+	outputs := newOutputColumns(s, items, ptypes)
+	orderBy, distinctOnKeys = splitFieldKeyCollations(orderBy, s), splitFieldKeyCollations(distinctOnKeys, s)
 	writtenOrderLen := len(orderBy)
 	distinctOn := 0
 	if len(distinctOnKeys) > 0 {
-		orderBy, distinctOn, err = distinctOnOrder(orderBy, distinctOnKeys, items, s)
+		orderBy, distinctOn, err = distinctOnOrder(orderBy, distinctOnKeys, outputs, s)
 		if err != nil {
 			return nil, err
 		}
 	}
 	// A key naming a whole-row reference sorts by that record's value (grammar.md §15).
-	if keys, rerr := wholeRowOrderKeys(orderBy, items, s); rerr != nil {
+	if keys, rerr := wholeRowOrderKeys(orderBy, outputs, s); rerr != nil {
 		return nil, rerr
 	} else if keys != nil {
 		orderBy = keys
@@ -1114,37 +1122,22 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		// general expression, or an ordinal pointing at a computed projection).
 		var slotRes resolved
 		var orderExpr *exprNode
+		var output *outputColumn // the output column the key names, nil for an input one
 		if key.Ordinal != nil {
-			ord := *key.Ordinal
-			var ncols int64
-			if items.All {
-				ncols = int64(s.width())
-			} else {
-				ncols = int64(len(items.Items))
-			}
-			if ord < 1 || ord > ncols {
-				return nil, newError(InvalidColumnReference,
-					fmt.Sprintf("ORDER BY position %d is not in select list", ord))
-			}
-			pos := int(ord - 1)
-			if items.All {
-				slotRes = resolved{level: 0, index: pos}
-			} else {
-				switch e := items.Items[pos].Expr; e.Kind {
-				case exprColumn:
-					if slotRes, err = s.resolveBare(e.Column); err != nil {
-						return nil, err
-					}
-				case exprQualifiedColumn:
-					if slotRes, err = s.resolveQualified(e.Qualifier, e.Column); err != nil {
-						return nil, err
-					}
-				default:
-					orderExpr = &items.Items[pos].Expr
-				}
+			if output, err = outputs.at(*key.Ordinal, "ORDER BY"); err != nil {
+				return nil, err
 			}
 		} else if key.Expr != nil {
-			orderExpr = key.Expr
+			// A field of a whole-row reference is a column (grammar.md §15).
+			ref, isColumn, cerr := s.fieldColumn(key.Expr)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if isColumn {
+				slotRes = ref
+			} else {
+				orderExpr = key.Expr
+			}
 		} else if key.Qualifier != "" {
 			// A qualified key (`t.a`) is always an input column — never an output alias (PG; §10).
 			if slotRes, err = s.resolveQualifiedAt(key.Qualifier, key.Column, key.Pos); err != nil {
@@ -1154,57 +1147,24 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			// A bare name resolves an OUTPUT column (an AS alias or item's derived name) BEFORE an input
 			// column — PostgreSQL's SQL92 rule (grammar.md §10). A match routes the item EXACTLY like the
 			// same ORDER BY ordinal; no match falls through to the FROM scope (the prior behavior).
-			matched, merr := orderAliasMatch(items, key.Column, s)
-			if merr != nil {
-				return nil, merr
+			if output, err = outputs.named(key.Column); err != nil {
+				return nil, err
 			}
-			switch {
-			case matched == nil:
+			if output == nil {
 				if slotRes, err = s.resolveBareAt(key.Column, key.Pos); err != nil {
 					return nil, err
 				}
-			case matched.Kind == exprColumn:
-				if slotRes, err = s.resolveBare(matched.Column); err != nil {
-					return nil, err
-				}
-			case matched.Kind == exprQualifiedColumn:
-				if slotRes, err = s.resolveQualified(matched.Qualifier, matched.Column); err != nil {
-					return nil, err
-				}
-			default:
-				orderExpr = matched
+			}
+		}
+		if output != nil {
+			if slotRes, orderExpr, err = output.target(s); err != nil {
+				return nil, err
 			}
 		}
 
 		if orderExpr == nil {
 			// A column / ordinal-to-column key resolves to a real row slot.
 			r := slotRes
-			if r.level != 0 {
-				// A correlated (outer) column ORDER BY key — the local sort row has no slot for an
-				// enclosing-query column, so materialize it as an OuterColumn expression evaluated per row
-				// against the outer-row environment (query.order_by_correlated), exactly like a general-
-				// expression key. PostgreSQL accepts it (a degenerate constant leading key).
-				rexpr, ty, rerr := resolveColumnRef(s, &aggCtx{}, r, key.Column)
-				if rerr != nil {
-					return nil, rerr
-				}
-				if !ty.equatable() {
-					return nil, orderJSONError(key, appendedOn, rtName(ty))
-				}
-				var coll *compiledCollation
-				if key.Collation != "" {
-					if !ty.collatable() && ty.kind != rtNull {
-						return nil, typeError(fmt.Sprintf("collations are not supported by type %s", rtName(ty)))
-					}
-					if coll, err = resolveCollationName(s.catalog, key.Collation); err != nil {
-						return nil, err
-					}
-				} else if coll, err = columnCollation(s, r); err != nil {
-					return nil, err
-				}
-				addOrderExpr(key, rexpr, ty, coll)
-				continue
-			}
 			// `json` has no ordering operator (PG ships no btree opclass — spec/design/json.md §5):
 			// ORDER BY a json column is 42883. jsonb IS orderable (its btree total order, §5).
 			if ct := s.columnOf(r).Type; !ct.equatable() {
@@ -1227,16 +1187,23 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			} else if coll, err = columnCollation(s, r); err != nil {
 				return nil, err
 			}
-			// A virtual generated column sorts by its expansion, a materialized key
-			// (generated-columns.md §5.1), under the grouping rule (§5.4).
-			if !r.layered && isVirtualAt(s, idx) {
+			// The sort row has no slot for an enclosing query's column (query.order_by_correlated,
+			// grammar.md §10) or for a virtual generated one's expansion (generated-columns.md §5.1), so
+			// either is a materialized key, under the grouping rule (§5.4).
+			if r.level != 0 || (!r.layered && isVirtualAt(s, idx)) {
 				octx := &aggCtx{}
 				if isAgg {
 					octx = &aggCtx{collecting: true, groupKeys: groupKeys, groupKeyExprs: groupKeyExprs}
 				}
-				node, ty, err := collectColumn(s, octx, idx, s.columnAt(idx).Name)
+				node, ty, err := resolveColumnRef(s, octx, r, s.columnOf(r).Name)
 				if err != nil {
 					return nil, err
+				}
+				// One execution sees one value of an enclosing query's column. A select item's
+				// expansion is charged there, not again for a key that cannot reorder the rows.
+				if r.level != 0 && !r.layered && isVirtualAt(s.ancestor(r.level), idx) &&
+					node.kind != reColumn && outputs.holds(r, key.Collation) {
+					node = &rExpr{kind: reConstNull}
 				}
 				addOrderExpr(key, node, ty, coll)
 				continue
@@ -1251,7 +1218,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 					}
 				}
 				if slot < 0 {
-					return nil, groupingErrorColumn(key.Column)
+					return nil, groupingErrorColumn(s.columnAt(idx).Name)
 				}
 			}
 			order = append(order, orderSlot{idx: slot, descending: key.Descending, nullsFirst: key.NullsFirst, collation: coll})
@@ -1394,21 +1361,11 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	// SELECT DISTINCT restriction (spec/design/grammar.md §11): once duplicates collapse, an ORDER BY
 	// key must have a per-row value in the projected output — a bare/qualified column that is projected,
 	// an ordinal (which names a select-list item by position), or a general expression that STRUCTURALLY
-	// matches a select-list item. Otherwise 42P10 (matching PostgreSQL). Aliases are invisible to ORDER
-	// BY (§8); a SELECT DISTINCT * projects every column, so the restriction never bites.
-	if sel.Distinct && len(sel.DistinctOn) == 0 && len(sel.OrderBy) > 0 && !items.All {
-		projected := make(map[int]bool)
-		for _, it := range items.Items {
-			switch it.Expr.Kind {
-			case exprColumn:
-				if r, e := s.resolveBare(it.Expr.Column); e == nil && r.level == 0 {
-					projected[r.index] = true
-				}
-			case exprQualifiedColumn:
-				if r, e := s.resolveQualified(it.Expr.Qualifier, it.Expr.Column); e == nil && r.level == 0 {
-					projected[r.index] = true
-				}
-			}
+	// matches a select-list item. Otherwise 42P10 (matching PostgreSQL).
+	if sel.Distinct && len(sel.DistinctOn) == 0 && len(sel.OrderBy) > 0 {
+		cols, err := outputs.columns()
+		if err != nil {
+			return nil, err
 		}
 		for i := range orderBy {
 			key := &orderBy[i]
@@ -1417,17 +1374,18 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			case key.Ordinal != nil:
 				inList = true
 			case key.Expr != nil:
-				for j := range items.Items {
-					if exprEqual(*key.Expr, items.Items[j].Expr) {
-						inList = true
-						break
-					}
+				inList = slices.ContainsFunc(cols, func(c outputColumn) bool {
+					e := c.expr()
+					return e != nil && exprEqual(*key.Expr, *e)
+				})
+				if ref, isColumn, err := s.columnRef(key.Expr); !inList && isColumn && err == nil {
+					inList = outputs.holds(ref, key.Collation)
 				}
 			default:
 				// A bare name that binds an output column (alias/derived name) names a select-list
 				// item, so it is projected (the alias form, §10). Ambiguity was already raised above.
 				if key.Qualifier == "" {
-					if m, _ := orderAliasMatch(items, key.Column, s); m != nil {
+					if m, _ := outputs.named(key.Column); m != nil {
 						inList = true
 						break
 					}
@@ -1439,7 +1397,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				} else {
 					r, e = s.resolveBare(key.Column)
 				}
-				inList = e == nil && r.level == 0 && projected[r.index]
+				inList = e == nil && outputs.holds(r, key.Collation)
 			}
 			if !inList {
 				return nil, newError(InvalidColumnReference,
@@ -1501,6 +1459,9 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		order: order, orderExprs: orderExprs, projections: projections,
 		columnNames: columnNames, columnTypes: columnTypes, columnDerivs: columnDerivs, columnDecls: columnDecls, distinct: sel.Distinct && distinctOn == 0, distinctOn: distinctOn,
 		limit: planLimit, offset: planOffset, group: group,
+	}
+	if plan.outputItems, err = outputs.outputItems(); err != nil {
+		return nil, err
 	}
 	if sel.ParenJoin {
 		plan.joinInner = parenJoinInner(tableRefs, rels, derivedPlans)
@@ -2219,15 +2180,7 @@ func derivedJoinGroup(plan *queryPlan) *joinGroupLayout {
 // §10.2): its select item's, or 0 when the list has a `*` / `t.*` / `(x).*` expansion that shifts the
 // columns.
 func distinctItemLocation(items selectItems, i int) srcPos {
-	if items.All {
-		return 0
-	}
-	for _, it := range items.Items {
-		if it.Expr.Kind == exprQualifiedStar || it.Expr.Kind == exprFieldStar {
-			return 0
-		}
-	}
-	if i >= len(items.Items) {
+	if items.hasStar() || i >= len(items.Items) {
 		return 0
 	}
 	return exprLocation(items.Items[i].Expr)
@@ -2255,57 +2208,43 @@ type sortKeyIdentity struct {
 }
 
 func (a sortKeyIdentity) equal(b sortKeyIdentity) bool {
-	if a.isExpr != b.isExpr || a.collation != b.collation {
+	if a.collation != b.collation {
 		return false
 	}
-	if a.isExpr {
-		return exprEqual(*a.expr, *b.expr)
+	if !a.isExpr && !b.isExpr {
+		return a.col == b.col
 	}
-	return a.col == b.col
+	return a.isExpr && b.isExpr && exprEqual(*a.expr, *b.expr)
 }
 
 // sortKeyIdentityOf classifies one key the way the ORDER BY resolution loop targets it, with clause
 // naming the clause in its ordinal and ambiguity errors (ORDER BY / DISTINCT ON, as PostgreSQL
 // words them).
-func sortKeyIdentityOf(key *orderKey, items selectItems, s *scope, clause string) (sortKeyIdentity, error) {
+func sortKeyIdentityOf(key *orderKey, outputs *outputColumns, s *scope, clause string) (sortKeyIdentity, error) {
 	coll := key.Collation
-	itemIdentity := func(e *exprNode) (sortKeyIdentity, error) {
-		switch e.Kind {
-		case exprColumn:
-			r, err := s.resolveBare(e.Column)
-			return sortKeyIdentity{col: r, collation: coll}, err
-		case exprQualifiedColumn:
-			r, err := s.resolveQualified(e.Qualifier, e.Column)
-			return sortKeyIdentity{col: r, collation: coll}, err
-		}
-		return sortKeyIdentity{isExpr: true, expr: e, collation: coll}, nil
+	itemIdentity := func(c *outputColumn) (sortKeyIdentity, error) {
+		ref, expr, err := c.target(s)
+		return sortKeyIdentity{isExpr: expr != nil, col: ref, expr: expr, collation: coll}, err
 	}
 	if key.Ordinal != nil {
-		ord := *key.Ordinal
-		var ncols int64
-		if items.All {
-			ncols = int64(s.width())
-		} else {
-			ncols = int64(len(items.Items))
+		c, err := outputs.at(*key.Ordinal, clause)
+		if err != nil {
+			return sortKeyIdentity{}, positionError(err, key.location())
 		}
-		if ord < 1 || ord > ncols {
-			return sortKeyIdentity{}, newError(InvalidColumnReference,
-				fmt.Sprintf("%s position %d is not in select list", clause, ord)).withPosition(int32(key.location()))
-		}
-		pos := int(ord - 1)
-		if items.All {
-			return sortKeyIdentity{col: resolved{level: 0, index: pos}, collation: coll}, nil
-		}
-		return itemIdentity(&items.Items[pos].Expr)
+		return itemIdentity(c)
 	}
 	if key.Expr != nil {
+		r, isColumn, err := s.fieldColumn(key.Expr)
+		if isColumn {
+			return sortKeyIdentity{col: r, collation: coll}, err
+		}
 		return sortKeyIdentity{isExpr: true, expr: key.Expr, collation: coll}, nil
 	}
 	if key.Qualifier != "" {
 		r, err := s.resolveQualifiedAt(key.Qualifier, key.Column, key.Pos)
 		return sortKeyIdentity{col: r, collation: coll}, err
 	}
-	matched, err := orderAliasMatch(items, key.Column, s)
+	matched, err := outputs.named(key.Column)
 	if err != nil {
 		var e *EngineError
 		if errors.As(err, &e) && e.State == AmbiguousColumn {
@@ -2326,14 +2265,14 @@ func sortKeyIdentityOf(key *orderKey, items selectItems, s *scope, clause string
 // keys forms the dedup key, and an ON key matched after a non-matching ORDER BY key, or matched by
 // none when one did not match, is 42P10. With every ORDER BY key matching, the unmatched ON keys
 // are appended (ascending, default NULL placement) once each, in ON-list order.
-func distinctOnOrder(orderBy, on []orderKey, items selectItems, s *scope) ([]orderKey, int, error) {
+func distinctOnOrder(orderBy, on []orderKey, outputs *outputColumns, s *scope) ([]orderKey, int, error) {
 	mismatch := func(key orderKey) error {
 		return newError(InvalidColumnReference,
 			"SELECT DISTINCT ON expressions must match initial ORDER BY expressions").withPosition(int32(key.location()))
 	}
 	onIDs := make([]sortKeyIdentity, len(on))
 	for j := range on {
-		id, err := sortKeyIdentityOf(&on[j], items, s, "DISTINCT ON")
+		id, err := sortKeyIdentityOf(&on[j], outputs, s, "DISTINCT ON")
 		if err != nil {
 			return nil, 0, err
 		}
@@ -2341,7 +2280,7 @@ func distinctOnOrder(orderBy, on []orderKey, items selectItems, s *scope) ([]ord
 	}
 	orderIDs := make([]sortKeyIdentity, len(orderBy))
 	for i := range orderBy {
-		id, err := sortKeyIdentityOf(&orderBy[i], items, s, "ORDER BY")
+		id, err := sortKeyIdentityOf(&orderBy[i], outputs, s, "ORDER BY")
 		if err != nil {
 			return nil, 0, err
 		}
@@ -2402,40 +2341,53 @@ func orderJSONError(key orderKey, appendedOn bool, typeName string) error {
 		hinted(hintNoOrderingOperator).withPosition(int32(key.location()))
 }
 
+// splitFieldKeyCollations is keys with the trailing COLLATE of each key over a whole-row reference's field
+// moved beside it, as the parser does for a column key: the field is the column (grammar.md §15).
+func splitFieldKeyCollations(keys []orderKey, s *scope) []orderKey {
+	cloned := false
+	for k, key := range keys {
+		if key.Expr == nil || key.Expr.Kind != exprCollate {
+			continue
+		}
+		if _, isColumn, _ := s.fieldColumn(&key.Expr.Collate.Inner); !isColumn {
+			continue
+		}
+		if !cloned {
+			keys, cloned = slices.Clone(keys), true
+		}
+		keys[k].Expr, keys[k].Collation = &key.Expr.Collate.Inner, key.Expr.Collate.Collation
+	}
+	return keys
+}
+
 // wholeRowOrderKeys is the ORDER BY keys with each whole-row reference key rewritten as an
 // expression key, or nil when there is none: a bare key that names no output column and no input
 // column but a relation (`ORDER BY t`), or an ordinal at a whole-row select item (`SELECT t … ORDER
 // BY 1`). Such a key sorts by the record value, as in PostgreSQL.
-func wholeRowOrderKeys(keys []orderKey, items selectItems, s *scope) ([]orderKey, error) {
+func wholeRowOrderKeys(keys []orderKey, outputs *outputColumns, s *scope) ([]orderKey, error) {
 	var out []orderKey
 	for k, key := range keys {
 		var name string
+		var c *outputColumn
+		var err error
 		switch {
 		case key.Ordinal != nil:
-			ord := *key.Ordinal
-			if items.All || ord < 1 || ord > int64(len(items.Items)) {
-				continue
-			}
-			e := items.Items[ord-1].Expr
-			if e.Kind != exprColumn {
-				continue
-			}
-			name = e.Column
-		case key.Expr == nil && key.Qualifier == "":
-			matched, err := orderAliasMatch(items, key.Column, s)
-			if err != nil {
+			if c, err = outputs.at(*key.Ordinal, "ORDER BY"); err != nil {
 				return nil, err
 			}
-			switch {
-			case matched == nil:
-				name = key.Column
-			case matched.Kind == exprColumn:
-				name = matched.Column
-			default:
-				continue
+		case key.Expr == nil && key.Qualifier == "":
+			if c, err = outputs.named(key.Column); err != nil {
+				return nil, err
 			}
+			name = key.Column
 		default:
 			continue
+		}
+		if c != nil {
+			if c.star || c.item.Expr.Kind != exprColumn {
+				continue
+			}
+			name = c.item.Expr.Column
 		}
 		if !s.isRecordWholeRow(name) {
 			continue

@@ -514,7 +514,7 @@ func bindFloatCodec(c *engineCodec, st scalarType, bits int) {
 func hostCodecError(typeName, codec string) error {
 	c := engineCodecNamed(codec)
 	if c == nil {
-		return newError(UndefinedFunction, fmt.Sprintf("host type %s: type codec %q does not exist", typeName, codec))
+		return newError(UndefinedFunction, fmt.Sprintf("host type %s: type codec \"%s\" does not exist", typeName, codec))
 	}
 	if !c.row.host {
 		return newError(FeatureNotSupported, fmt.Sprintf("host type %s: type codec %s is not offered to a host type", typeName, codec))

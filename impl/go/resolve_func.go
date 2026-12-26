@@ -1174,20 +1174,25 @@ func resolveSetOp(s *scope, op binaryOp, lhs, rhs exprNode, ag *aggCtx, params *
 		return nil, resolvedType{}, err
 	}
 	// A bare parameter facing an array or range takes its type (api.md §5): `tags @> $1` binds an
-	// array, `during && $1` a range. A range's element needs a cast (`during @> $1::i32`).
+	// array, `during && $1` a range. A range's element needs a cast (`during @> $1::i32`). No shift
+	// takes an array, so an untyped operand beside one stays as written (functions.md §2.1).
+	shift := op == opStrictlyLeft || op == opStrictlyRight
 	adoptedL, adoptedR := false, false
-	if fr, adoptedR, err = adoptArrayOrRangeParamFirst(s, rhs, fr, fl.ty, params); err != nil {
-		return nil, resolvedType{}, err
+	if !(shift && fl.ty.kind == rtArray) {
+		if fr, adoptedR, err = adoptArrayOrRangeParamFirst(s, rhs, fr, fl.ty, params); err != nil {
+			return nil, resolvedType{}, err
+		}
 	}
-	if !adoptedR {
+	if !adoptedR && !(shift && fr.ty.kind == rtArray) {
 		if fl, adoptedL, err = adoptArrayOrRangeParamFirst(s, lhs, fl, fr.ty, params); err != nil {
 			return nil, resolvedType{}, err
 		}
 	}
 	lt, rt := fl.ty, fr.ty
-	// RANGE axis if either operand is a range. (The five positional operators are range-only; on a
-	// non-range pair they fall through to the array branch below, which rejects them as 42883.)
+	// RANGE axis if either operand is a range. (A pair with none
+	// falls through to the array branch below, which rejects it as 42883 or takes `<<`/`>>` as shifts.)
 	if lt.kind == rtRange || rt.kind == rtRange {
+		params.operatorCost = 0 // taken as written, whatever a nested operator left
 		return resolveRangeOp(s, op, lhs, rhs, fl, fr, ag, params)
 	}
 
@@ -1200,6 +1205,10 @@ func resolveSetOp(s *scope, op binaryOp, lhs, rhs exprNode, ag *aggCtx, params *
 
 	// ARRAY axis: only @>/<@/&& have an array overload (array-functions.md §10).
 	if _, ok := setOpArrayFunc(op); !ok {
+		if shift {
+			// The integer shifts (functions.md §2.1).
+			return resolveShift(s, op, lhs, rhs, fl, fr, ag, params)
+		}
 		return nil, resolvedType{}, noSetOpOverload()
 	}
 	// The element hint comes from the FIRST operand that is an array (array-functions.md §5 #8).
@@ -2620,6 +2629,12 @@ func binaryOpSymbol(op binaryOp) string {
 	switch op {
 	case opTilde:
 		return "~"
+	case opBitAnd:
+		return "&"
+	case opBitOr:
+		return "|"
+	case opBitXor:
+		return "#"
 	case opEq:
 		return "="
 	case opNe:
@@ -3305,7 +3320,7 @@ func materializeLiteral(fc *funcCallExpr, rargs []*rExpr, i int) {
 		case literalText:
 			rargs[i] = &rExpr{kind: reConstText, cText: l.Str}
 		case literalInt:
-			rargs[i] = &rExpr{kind: reConstInt, cInt: l.Int}
+			rargs[i] = &rExpr{kind: reConstInt, cInt: l.Int, result: integerLiteralType(l.Int)}
 		}
 	}
 }

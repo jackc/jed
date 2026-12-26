@@ -301,6 +301,7 @@ import {
 import type { ZoneRef } from "./timezone.ts";
 import type { ExtractSrc } from "./datetime_fn.ts";
 import { uuidExtractTimestampMicros, uuidExtractVersion } from "./uuid.ts";
+import { evalBitwise, isBitwiseFunc } from "./kernels.ts";
 import { textVariadic } from "./text_build.ts";
 import type { BinaryOp } from "./ast.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod } from "./types.ts";
@@ -782,6 +783,8 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return evalIsNullNode(e, row, env, m);
     case "isJson":
       return evalIsJsonNode(e, row, env, m);
+    case "isBool":
+      return evalIsBoolNode(e, row, env, m);
     case "jsonCtor":
       return evalJsonCtorNode(e, row, env, m);
     case "distinct":
@@ -1809,6 +1812,19 @@ function evalIsNullNode(e: Of<"isNull">, row: Row, env: EvalEnv, m: Meter): Eval
 
 function applyIsNull(e: Of<"isNull">, operand: Value, _env: EvalEnv, _m: Meter): Value {
   return { kind: "bool", value: isNullTest(operand, e.negated) };
+}
+
+function evalIsBoolNode(e: Of<"isBool">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
+  m.charge(COSTS.operatorEval);
+  return evalUnaryOperand(e, e.operand, row, env, m, applyIsBool);
+}
+
+// applyIsBool is a boolean test (grammar.md §66): a NULL operand fails IS TRUE and IS FALSE and
+// passes IS UNKNOWN, so the result is never NULL.
+function applyIsBool(e: Of<"isBool">, operand: Value, _env: EvalEnv, _m: Meter): Value {
+  const holds =
+    operand.kind === "bool" ? e.test === (operand.value ? "true" : "false") : e.test === "unknown";
+  return { kind: "bool", value: holds !== e.negated };
 }
 
 function evalIsJsonNode(e: Of<"isJson">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
@@ -3196,6 +3212,12 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     // round(x, n): n is an int operand; the unary funcs ignore it.
     const places = vals.length > 1 ? Number((vals[1] as { int: bigint }).int) : 0;
     return evalFloatFunc(e.func, v0.value, places, e.result!);
+  }
+  if (isBitwiseFunc(e.func)) {
+    // A host operand or result is an integer engine kernel's, as for abs below.
+    const b = vals.length === 2 ? (vals[1] as { int: bigint }).int : 0n;
+    const n = evalBitwise(e.func, (v0 as { int: bigint }).int, b, e.result!);
+    return (e.kreg?.hostResult ?? null) !== null ? kernelHostInt(e.kreg!, n) : intValue(n);
   }
   if (e.func === "abs") {
     if (v0.kind === "int" || v0.kind === "host") {

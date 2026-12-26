@@ -118,7 +118,7 @@ func scanNumber(sql string, b []byte, start int) (token, int, error) {
 		return 0
 	}
 	junk := func(end int) error {
-		return newError(SyntaxError, fmt.Sprintf("trailing junk after numeric literal at or near %q", sql[start:end]))
+		return newError(SyntaxError, fmt.Sprintf("trailing junk after numeric literal at or near \"%s\"", sql[start:end]))
 	}
 	// A radix integer: 0x… / 0o… / 0b….
 	if at(start) == '0' {
@@ -152,7 +152,7 @@ func scanNumber(sql string, b []byte, start int) (token, int, error) {
 			if junkEnd > failEnd {
 				return token{}, 0, junk(junkEnd)
 			}
-			return token{}, 0, newError(SyntaxError, fmt.Sprintf("invalid %s integer at or near %q", name, sql[start:failEnd]))
+			return token{}, 0, newError(SyntaxError, fmt.Sprintf("invalid %s integer at or near \"%s\"", name, sql[start:failEnd]))
 		}
 	}
 	// A decimal integer part (empty for a leading-dot decimal .5).
@@ -341,7 +341,7 @@ func scanOperator(sql string, start int) (int, error) {
 		}
 	}
 	if end-start > maxOperatorLength {
-		return 0, newError(SyntaxError, fmt.Sprintf("operator too long at or near %q", sql[start:end]))
+		return 0, newError(SyntaxError, fmt.Sprintf("operator too long at or near \"%s\"", sql[start:end]))
 	}
 	return end, nil
 }
@@ -475,8 +475,8 @@ func lexRaw(sql string, starts *[]int, tokStart *int) ([]token, error) {
 			}
 		case c == '\'':
 			// Single-quoted string literal (the text type). `''` is an embedded single
-			// quote; backslash is an ordinary character (no C-style escapes —
-			// standard_conforming_strings, spec/design/types.md §11). The input is valid
+			// quote; backslash is an ordinary character (standard_conforming_strings,
+			// spec/design/types.md §11 — only an E'…' token reads escapes). The input is valid
 			// UTF-8 and `'` is ASCII (never a UTF-8 continuation byte), so copying raw bytes
 			// between quotes preserves UTF-8 validity.
 			i++ // consume the opening quote
@@ -505,6 +505,15 @@ func lexRaw(sql string, starts *[]int, tokStart *int) ([]token, error) {
 				return nil, nameTooLongError()
 			}
 			tokens = append(tokens, token{Kind: tokQuotedIdent, Word: string(sb)})
+		case (c == 'e' || c == 'E') && i+1 < len(b) && b[i+1] == '\'':
+			// An escape string constant `E'…'` (grammar.md §3), decoded here: downstream it is a plain
+			// text literal, so stored text renders the decoded value.
+			i += 2 // consume `E` and the opening quote
+			sb, err := scanEscapeBody(b, &i, tokStart)
+			if err != nil {
+				return nil, err
+			}
+			tokens = append(tokens, token{Kind: tokStr, Word: sb})
 		case (c == 'u' || c == 'U') && i+2 < len(b) && b[i+1] == '&' && (b[i+2] == '\'' || b[i+2] == '"'):
 			// A Unicode-escape string `U&'…'` or identifier `U&"…"` (grammar.md §3). The body is
 			// scanned exactly like its plain form (`''` / `""` doubled) and kept RAW here;
@@ -601,7 +610,8 @@ func lexRaw(sql string, starts *[]int, tokStart *int) ([]token, error) {
 			// (spec/design/grammar.md §3).
 			tokens = append(tokens, token{Kind: tokWord, Word: asciiLower(sql[start:i])})
 		default:
-			return nil, newError(SyntaxError, fmt.Sprintf("unexpected character '%c'", c))
+			r, _ := utf8.DecodeRuneInString(sql[i:])
+			return nil, newError(SyntaxError, fmt.Sprintf("unexpected character '%c'", r))
 		}
 	}
 
@@ -634,6 +644,117 @@ func scanQuotedBody(b []byte, i *int, quote byte) (body []byte, closed bool) {
 		*i++
 	}
 	return body, false
+}
+
+// scanEscapeBody scans and decodes the body of an `E'…'` constant from b[*i:] (just past the opening
+// quote) through its closing quote — PostgreSQL's scan.l `xe` / `xeu` states (grammar.md §3). A doubled
+// quote is a quote; a backslash starts an escape, `\'` among them. Byte escapes (`\ooo`, `\xhh`) write bytes, so
+// a body holding one is checked as UTF-8 text at the closing quote (22021). An error in a `\u` / `\U`
+// escape sets *tokStart to that escape, or to the character after a high surrogate that no low one
+// follows.
+func scanEscapeBody(b []byte, i *int, tokStart *int) (string, error) {
+	invalidPair := func(at int) error {
+		*tokStart = at
+		return newError(SyntaxError, "invalid Unicode surrogate pair")
+	}
+	var body []byte
+	var pairFirst uint32 // a high surrogate awaiting its low one, else 0
+	bytesWritten := false
+	for {
+		at := *i
+		if pairFirst != 0 && (at+1 >= len(b) || b[at] != '\\' || (b[at+1] != 'u' && b[at+1] != 'U')) {
+			return "", invalidPair(at)
+		}
+		if at >= len(b) || (b[at] == '\\' && at+1 >= len(b)) {
+			return "", newError(SyntaxError, "unterminated string literal")
+		}
+		if b[at] == '\'' {
+			*i++
+			if *i < len(b) && b[*i] == '\'' {
+				body = append(body, '\'')
+				*i++
+				continue
+			}
+			if bytesWritten {
+				return decodeUTF8Text(string(body))
+			}
+			return string(body), nil
+		}
+		if b[at] != '\\' {
+			body = append(body, b[at])
+			*i++
+			continue
+		}
+		c := b[at+1]
+		*i += 2
+		switch {
+		case c == 'b':
+			body = append(body, '\b')
+		case c == 'f':
+			body = append(body, '\f')
+		case c == 'n':
+			body = append(body, '\n')
+		case c == 'r':
+			body = append(body, '\r')
+		case c == 't':
+			body = append(body, '\t')
+		case c == 'v':
+			body = append(body, '\v')
+		case c >= '0' && c <= '7':
+			// Up to three octal digits, modulo 256.
+			v := int(c - '0')
+			for n := 1; n < 3 && *i < len(b) && b[*i] >= '0' && b[*i] <= '7'; n++ {
+				v = v*8 + int(b[*i]-'0')
+				*i++
+			}
+			body = append(body, byte(v))
+			bytesWritten = true
+		case c == 'x' && *i < len(b) && isHexDigit(b[*i]):
+			v := 0
+			for n := 0; n < 2 && *i < len(b) && isHexDigit(b[*i]); n++ {
+				v = v*16 + radixDigitValue(b[*i], 16)
+				*i++
+			}
+			body = append(body, byte(v))
+			bytesWritten = true
+		case c == 'u' || c == 'U':
+			digits := 4
+			if c == 'U' {
+				digits = 8
+			}
+			cp, ok := uint32(0), *i+digits <= len(b)
+			if ok {
+				cp, ok = hexDigits(string(b[*i:*i+digits]), 0, digits)
+			}
+			if !ok {
+				*tokStart = at
+				return "", newError(InvalidEscapeSequence, "invalid Unicode escape").
+					withHint(`Unicode escapes must be \uXXXX or \UXXXXXXXX.`)
+			}
+			*i += digits
+			isHigh := cp >= 0xD800 && cp <= 0xDBFF
+			isLow := cp >= 0xDC00 && cp <= 0xDFFF
+			switch {
+			case pairFirst != 0 && !isLow, pairFirst == 0 && isLow:
+				return "", invalidPair(at)
+			case pairFirst != 0:
+				cp = ((pairFirst&0x3FF)<<10 | cp&0x3FF) + 0x10000
+				pairFirst = 0
+			case isHigh:
+				pairFirst = cp
+				continue
+			}
+			if cp == 0 || cp > 0x10FFFF {
+				*tokStart = at
+				return "", newError(SyntaxError, "invalid Unicode escape value")
+			}
+			body = utf8.AppendRune(body, rune(cp))
+		default:
+			// Any other character stands for itself (the lead byte of a multi-byte one; the rest
+			// follow as ordinary bytes).
+			body = append(body, c)
+		}
+	}
 }
 
 // applyUnicodeEscapes decodes every `U&'…'` / `U&"…"` token (their indices in uesc, ascending) —

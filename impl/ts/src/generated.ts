@@ -4,7 +4,7 @@
 // needs (§6.6), and a virtual column's read-side expansion (§5). Admission and per-row computation
 // live on the executor (they need its scopes and evaluator).
 
-import type { Expr, GeneratedDef } from "./ast.ts";
+import { type Expr, type GeneratedDef, wholeRowFieldRef } from "./ast.ts";
 import type { Column, DefaultExpr, FkAction, Table } from "./catalog.ts";
 import { type EngineError, engineError, generatedAlwaysInsert } from "./errors.ts";
 import type { HostFunctions } from "./extension.ts";
@@ -12,7 +12,6 @@ import {
   type AggCtx,
   ParamTypes,
   type RExpr,
-  type Resolved,
   type ResolvedType,
   Scope,
   type ScopeRel,
@@ -20,6 +19,7 @@ import {
   checkReferencedColumns,
   groupingErrorColumn,
   isAggregateCall,
+  matchGroupColumn,
   resolvedTypeEqual,
   resolvedTypeOfCol,
 } from "./executor.ts";
@@ -118,6 +118,7 @@ function exprChildren(e: Expr): Expr[] {
     case "unary":
     case "isNull":
     case "isJson":
+    case "isBool":
     case "jsonCtor":
       return [e.operand];
     case "jsonExists":
@@ -279,16 +280,18 @@ export function rawGeneratedTable(table: Table): Table {
 }
 
 // nullPropagating reports whether a generation expression is NULL whenever every column it reads is
-// NULL, by a conservative syntactic rule (§5.3).
-export function nullPropagating(e: Expr): boolean {
+// NULL, by a conservative syntactic rule (§5.3). names is the table's column names.
+export function nullPropagating(e: Expr, names: readonly string[]): boolean {
   switch (e.kind) {
     case "column":
     case "qualifiedColumn":
       return true;
     case "cast":
-      return nullPropagating(e.inner);
+      return nullPropagating(e.inner, names);
+    case "fieldAccess":
+      return wholeRowFieldRef(e, names) !== null;
     case "unary":
-      return e.op === "neg" && nullPropagating(e.operand);
+      return e.op === "neg" && nullPropagating(e.operand, names);
     case "binary":
       switch (e.op) {
         case "add":
@@ -302,7 +305,7 @@ export function nullPropagating(e: Expr): boolean {
         case "gt":
         case "le":
         case "ge":
-          return nullPropagating(e.lhs) || nullPropagating(e.rhs);
+          return nullPropagating(e.lhs, names) || nullPropagating(e.rhs, names);
         default:
           return false;
       }
@@ -328,21 +331,6 @@ export function relAt(scope: Scope, idx: number): ScopeRel {
   throw new Error("a resolved flat column index is always in range");
 }
 
-// groupKeyNames is the flat index a GROUP BY key's canonical AST names when it is a bare or
-// qualified column of this scope, else -1 — so `GROUP BY t.b` and a select-list `b` name one key
-// (§5.4).
-export function groupKeyNames(scope: Scope, e: Expr): number {
-  try {
-    let r: Resolved;
-    if (e.kind === "column") r = scope.resolveBare(e.name);
-    else if (e.kind === "qualifiedColumn") r = scope.resolveQualified(e.qualifier, e.name);
-    else return -1;
-    return r.level === 0 && r.layer === undefined ? r.index : -1;
-  } catch {
-    return -1;
-  }
-}
-
 // resolveVirtualColumn resolves a reference to the virtual generated column at flat idx of the
 // scope `level` hops out (§5): its generation expression over the same relation instance, coerced to
 // the column's type and typmod (§5.2), guarded on a NULL-extendable relation (§5.3), under the
@@ -361,17 +349,13 @@ export function resolveVirtualColumn(
   const ge = col.generated!;
   if (ge.unparsed) throw unparsableGeneratedError(table.name, col.name);
   const colRT = resolvedTypeOfCol(col.type, scope.catalog);
-  // The grouping rule (§5.4): a GROUP BY key naming the column reads its slot; otherwise the column
+  if (rel.absent === true) return { node: { kind: "constNull" }, type: colRT };
+  // The grouping rule (§5.4): a GROUP BY key that is the column reads its slot; otherwise the column
   // is groupable only through its table's primary key.
   let sub: AggCtx = { collecting: false, groupKeys: [], specs: [] };
   if (level === 0 && ag.collecting) {
-    const gkes = ag.groupKeyExprs ?? [];
-    for (let p = 0; p < gkes.length; p++) {
-      const gk = gkes[p] ?? null;
-      if (gk !== null && groupKeyNames(scope, gk.canon) === idx) {
-        return { node: { kind: "column", index: p }, type: gk.ty };
-      }
-    }
+    const key = matchGroupColumn(ag, { level: 0, index: idx });
+    if (key !== null) return { node: { kind: "column", index: key.slot }, type: key.ty };
     const pkGrouped =
       table.pk.length > 0 &&
       rel.cte === undefined &&
@@ -380,12 +364,13 @@ export function resolveVirtualColumn(
     sub = {
       collecting: true,
       groupKeys: [...ag.groupKeys],
-      groupKeyExprs: [...gkes],
+      groupKeyExprs: [...(ag.groupKeyExprs ?? [])],
       specs: [],
       groupingSpecs: [],
     };
   }
-  // The body: the relation alone, at its own offset, under its catalog names.
+  // The body: the relation alone, at its own offset, under its catalog names. No name in it reaches
+  // the reading query's relations or columns (§5.2).
   const body = new Scope(
     [
       {
@@ -396,9 +381,8 @@ export function resolveVirtualColumn(
       },
     ],
     scope.catalog,
-    anc.parent,
+    null,
     true,
-    anc.ctes,
   );
   body.groupKeys = anc.groupKeys === null ? null : [...anc.groupKeys];
   const typmod = typmodOfColumn(col);
@@ -407,11 +391,10 @@ export function resolveVirtualColumn(
     if (col.type.kind === "scalar") return resolve(s, e, col.type.scalar, a, pt);
     return { node: resolveContainerAssignTy(s, col.type, col.name, e, a, pt), type: colRT };
   };
+  const names = table.columns.map((c) => c.name);
   let guard: Expr | null = null;
-  if (rel.nullable === true && !nullPropagating(ge.expr)) {
-    const c = table.columns.find((c) => c.notNull && !isVirtual(c));
-    if (c === undefined) throw virtualNullExtensionError(col.name);
-    guard = { kind: "column", name: c.name };
+  if (rel.nullable === true && !nullPropagating(ge.expr, names)) {
+    guard = { kind: "column", name: names[nullExtensionTest(table, col.name)]! };
   }
   let at = body;
   for (let i = 0; i < level; i++) at = new Scope([], scope.catalog, at, true);
@@ -430,27 +413,28 @@ export function resolveVirtualColumn(
       column: col.name,
     };
   }
-  if (test !== null) {
-    node = {
-      kind: "case",
-      arms: [
-        { cond: { kind: "isNull", operand: test, negated: false }, result: { kind: "constNull" } },
-      ],
-      els: node,
-      coerceDecimal: false,
-    };
-  }
-  return { node, type: colRT };
+  return { node: test === null ? node : nullUnlessPresent(test, node), type: colRT };
 }
 
-// virtualColumnAst is a qualified reference to the column at flat idx (its relation's label and the
-// column's name), for a key a `*` ordinal names (§5.4).
-export function virtualColumnAst(scope: Scope, idx: number): Expr {
-  const rel = relAt(scope, idx);
+// nullExtensionTest is the ordinal of table's first NOT NULL column that is not virtual, which only a
+// NULL-extended row leaves NULL. A table with none is the 0A000 for reading the expression column
+// `column` (§5.3).
+export function nullExtensionTest(table: Table, column: string): number {
+  const i = table.columns.findIndex((c) => c.notNull && !isVirtual(c));
+  if (i < 0) throw virtualNullExtensionError(column);
+  return i;
+}
+
+// nullUnlessPresent is node on a real row and NULL on a NULL-extended one, whose nullExtensionTest
+// column `test` is NULL (§5.3).
+export function nullUnlessPresent(test: RExpr, node: RExpr): RExpr {
   return {
-    kind: "qualifiedColumn",
-    qualifier: rel.label,
-    name: rel.table.columns[idx - rel.offset]!.name,
+    kind: "case",
+    arms: [
+      { cond: { kind: "isNull", operand: test, negated: false }, result: { kind: "constNull" } },
+    ],
+    els: node,
+    coerceDecimal: false,
   };
 }
 

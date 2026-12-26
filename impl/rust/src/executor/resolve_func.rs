@@ -3,7 +3,7 @@
 //! ParamTypes/PrivReq helpers that fall in this range.
 
 use super::*;
-use crate::ast::{FrameBound, SavepointOp, WindowFrame};
+use crate::ast::{FrameBound, MergeOrigin, SavepointOp, WindowFrame};
 
 /// The error of `f(*)` where f is not an aggregate. PostgreSQL reads `*` as no argument, so the
 /// call is f(): when no zero-argument form of the name resolves it is 42883 ("function f() does
@@ -1033,7 +1033,9 @@ pub(crate) fn materialize_literal(args: &[Expr], rargs: &mut [RExpr], i: usize) 
     }
     match args.get(i) {
         Some(Expr::Literal(Literal::Text(s), _)) => rargs[i] = RExpr::ConstText(s.clone()),
-        Some(Expr::Literal(Literal::Int(n), _)) => rargs[i] = RExpr::ConstInt(*n),
+        Some(Expr::Literal(Literal::Int(n), _)) => {
+            rargs[i] = RExpr::ConstInt(*n, Some(integer_literal_type(*n)))
+        }
         _ => {}
     }
 }
@@ -2087,216 +2089,53 @@ pub(crate) fn resolve_projections(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<Projections> {
-    match items {
+    Ok(resolve_select_list(scope, items, agg, params)?.0)
+}
+
+/// [`resolve_projections`] with the list's [`SelectPlan::written_items`].
+pub(crate) fn resolve_select_list(
+    scope: &Scope,
+    items: &SelectItems,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(Projections, Option<Vec<Option<usize>>>)> {
+    let mut out: Projections = Default::default();
+    let items = match items {
         SelectItems::All(star_pos) => {
-            // `*` with nothing to expand — a FROM-less SELECT — is PostgreSQL's exact error
-            // (grammar.md §34). Qualifier-only rels don't count: they are RETURNING's old/new
-            // pseudo-relations, and that scope always also carries the real relation.
-            if scope.rels.iter().all(|r| r.qualifier_only) {
-                return Err(EngineError::new(
-                    SqlState::SyntaxError,
-                    "SELECT * with no tables specified is not valid",
-                ));
-            }
-            let mut nodes = Vec::new();
-            let mut names = Vec::new();
-            let mut types = Vec::new();
-            let mut derivs = Vec::new();
-            let mut typmods = Vec::new();
-            // The FROM planner fixed the `*` order (USING/NATURAL merges per join — PostgreSQL,
-            // grammar.md §15); a merge's underlying copies are hidden and so absent from it.
-            if let Some(star) = &scope.star {
-                for &idx in star {
-                    let c = scope.column_at(idx);
-                    star_column_available(scope, &c.ty)?;
-                    // Each expanded column obeys the grouping rule exactly as a written reference
-                    // would (aggregates.md §4): in a grouped projection it must be a grouping column
-                    // (else 42803) and reads its group-row slot, never the flat input index.
-                    nodes.push(collect_column(scope, agg, idx, &c.name)?.0);
-                    names.push(c.name.clone());
-                    types.push(resolved_type_of_col(&c.ty, scope.catalog));
-                    derivs.push(cat_column_deriv(c));
-                    typmods.push(OutputDecl::of_column(c));
-                    scope.trace_flat(idx);
-                }
-                // A written `*` in a view body is frozen into its expansion (views.md §5).
-                if let Some(pos) = star_pos.0
-                    && scope.catalog.view_tracing()
-                {
-                    let cols = star
-                        .iter()
-                        .map(|&idx| (scope.star_label(idx), scope.column_at(idx).name.clone()))
-                        .collect();
-                    scope.catalog.trace_star(pos, false, cols);
-                }
-                return Ok((nodes, names, types, derivs, typmods));
-            }
-            // The RETURNING `old`/`new` pseudo-relations are qualifier-only: `*` expands the
-            // real relations' columns exactly as before (grammar.md §32).
-            for (ri, rel) in scope
-                .rels
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| !r.qualifier_only)
-            {
-                // A write through a view returns the view's columns (views.md §15.2).
-                if rel.layer.is_some() {
-                    push_layer_columns(
-                        scope,
-                        ri,
-                        agg,
-                        &mut nodes,
-                        &mut names,
-                        &mut types,
-                        &mut derivs,
-                        &mut typmods,
-                    )?;
-                    continue;
-                }
-                let shown = rel.table.columns.len() - star_hidden_count(rel, scope.ctes);
-                for (i, c) in rel.table.columns.iter().enumerate().take(shown) {
-                    let idx = rel.offset + i;
-                    if scope.hidden.contains(&idx) {
-                        continue;
-                    }
-                    star_column_available(scope, &c.ty)?;
-                    // The grouping rule applies per expanded column (aggregates.md §4).
-                    nodes.push(collect_column(scope, agg, idx, &c.name)?.0);
-                    names.push(c.name.clone());
-                    types.push(resolved_type_of_col(&c.ty, scope.catalog));
-                    derivs.push(cat_column_deriv(c));
-                    typmods.push(OutputDecl::of_column(c));
-                }
-            }
-            Ok((nodes, names, types, derivs, typmods))
+            project_star(scope, star_pos, agg, &mut out)?;
+            return Ok((out, None));
         }
-        SelectItems::Items(items) => {
-            let mut nodes = Vec::new();
-            let mut names = Vec::new();
-            let mut types = Vec::new();
-            let mut derivs = Vec::new();
-            let mut typmods = Vec::new();
-            for it in items {
-                // `t.*` expands the FROM relation labeled `qualifier` into one output column per
-                // column, in catalog order (grammar.md §15) — like bare `*` but for one named
-                // relation and mixable with other items. Resolved against the LOCAL scope only
-                // (like bare `*`); an unknown label is 42P01, exactly as a qualified column ref.
-                if let Expr::QualifiedStar { qualifier, pos } = &it.expr {
-                    let want = qualifier.to_string();
-                    // `v.*` (or `old.*` / `new.*`) over a write through a view (views.md §15.2).
-                    if let Some(ri) = scope
-                        .rels
-                        .iter()
-                        .position(|r| r.label == want && r.layer.is_some())
-                    {
-                        push_layer_columns(
-                            scope,
-                            ri,
-                            agg,
-                            &mut nodes,
-                            &mut names,
-                            &mut types,
-                            &mut derivs,
-                            &mut typmods,
-                        )?;
-                        continue;
-                    }
-                    // A label naming both a relation and an inner join relation is ambiguous
-                    // (42P09), as for a qualified column (resolve_qualified).
-                    if scope.rels.iter().any(|r| r.label == want)
-                        && scope.sub_rels.iter().any(|sr| sr.label == want)
-                    {
-                        return Err(EngineError::new(
-                            SqlState::AmbiguousAlias,
-                            format!("table reference {want} is ambiguous"),
-                        ));
-                    }
-                    let (table, slots): (&Table, Vec<usize>) =
-                        match scope.rels.iter().find(|r| r.label == want) {
-                            Some(rel) => (
-                                rel.table,
-                                (0..rel.table.columns.len() - star_hidden_count(rel, scope.ctes))
-                                    .map(|c| rel.offset + c)
-                                    .collect(),
-                            ),
-                            // An inner label of an unaliased parenthesized join expands to its own
-                            // columns (§15).
-                            None => {
-                                let sr = scope
-                                    .sub_rels
-                                    .iter()
-                                    .find(|sr| sr.label == want)
-                                    .ok_or_else(|| missing_from_entry(qualifier))?;
-                                (sr.table, sr.slots.clone())
-                            }
-                        };
-                    for (i, c) in table.columns.iter().enumerate().take(slots.len()) {
-                        star_column_available(scope, &c.ty)?;
-                        // The grouping rule applies per expanded column, as for bare `*`
-                        // (aggregates.md §4).
-                        nodes.push(collect_column(scope, agg, slots[i], &c.name)?.0);
-                        names.push(c.name.clone());
-                        types.push(resolved_type_of_col(&c.ty, scope.catalog));
-                        derivs.push(cat_column_deriv(c));
-                        typmods.push(OutputDecl::of_column(c));
-                        scope.trace_flat(slots[i]);
-                    }
-                    // A written `rel.*` in a view body is frozen into `"rel" . "col"` references
-                    // (views.md §5).
-                    if let Some(pos) = pos.0
-                        && scope.catalog.view_tracing()
-                    {
-                        let cols = table
-                            .columns
-                            .iter()
-                            .take(slots.len())
-                            .map(|c| (Some(want.clone()), c.name.clone()))
-                            .collect();
-                        scope.catalog.trace_star(pos, true, cols);
-                    }
-                    continue;
+        SelectItems::Items(items) => items,
+    };
+    let mut written: Option<Vec<Option<usize>>> = None;
+    for (at, it) in items.iter().enumerate() {
+        if is_star(it) {
+            // Before the first star, item `i` is output column `i`.
+            written.get_or_insert_with(|| (0..at).map(Some).collect());
+        } else if let Some(columns) = &mut written {
+            // The columns of the stars passed since have no written item.
+            columns.resize(out.0.len(), None);
+            columns.push(Some(at));
+        }
+        match &it.expr {
+            Expr::Star(star_pos) => project_star(scope, star_pos, agg, &mut out)?,
+            // `t.*` expands the relation labeled `qualifier` into one output column per column, in
+            // catalog order (grammar.md §15) — like bare `*` but for one named relation, which a
+            // subquery may read from an enclosing query.
+            Expr::QualifiedStar { qualifier, pos } => {
+                let columns = qualified_star(scope, qualifier)?;
+                let star = project_columns(scope, qualifier, columns, agg, &mut out)?;
+                // A written `rel.*` in a view body is frozen into `"rel" . "col"` references
+                // (views.md §5).
+                if let Some(pos) = pos.0 {
+                    scope.catalog.trace_star(pos, StarForm::Qualified, star);
                 }
-                // `(expr).*` expands a composite base into one output column per field, in
-                // declaration order (spec/design/composite.md §S4). The base AST is re-resolved
-                // per field (Expr is Clone, RExpr is not) — deterministic, since resolution is
-                // pure. An explicit alias on `(c).*` is rejected by PG; we ignore it here (the
-                // parser does not attach one to a star item in practice).
-                if let Expr::FieldStar { base } = &it.expr {
-                    let (_, base_ty) = resolve(scope, base, None, agg, params)?;
-                    // Each field keeps its declared typmod (PostgreSQL's FieldSelect).
-                    let field_typmods: Vec<OutputDecl> = composite_of_expr(scope, base)
-                        .map(|def| def.fields.iter().map(OutputDecl::of_field).collect())
-                        .unwrap_or_default();
-                    let fields = match base_ty {
-                        ResolvedType::Composite(c) => c.fields,
-                        other => {
-                            return Err(EngineError::new(
-                                SqlState::WrongObjectType,
-                                format!(
-                                    "column notation .* applied to type {}, which is not a composite type",
-                                    other.type_name()
-                                ),
-                            ));
-                        }
-                    };
-                    for (i, (fname, fty)) in fields.into_iter().enumerate() {
-                        let (bn, _) = resolve(scope, base, None, agg, params)?;
-                        nodes.push(RExpr::Field {
-                            base: Box::new(bn),
-                            index: i,
-                        });
-                        names.push(fname);
-                        types.push(fty);
-                        derivs.push(Deriv::None);
-                        typmods.push(field_typmods.get(i).cloned().unwrap_or_default());
-                    }
-                    continue;
-                }
+            }
+            Expr::FieldStar { base, pos } => {
+                project_field_star(scope, base, *pos, agg, params, &mut out)?
+            }
+            _ => {
                 let (node, ty) = resolve(scope, &it.expr, None, agg, params)?;
-                names.push(match &it.alias {
-                    Some(a) => a.clone(),
-                    None => output_name(scope, &it.expr),
-                });
                 // The output column's collation derivation (spec/design/collation.md §1 "Derived
                 // relations"), which a derived table / CTE over this body carries into its synthetic
                 // column.
@@ -2305,29 +2144,204 @@ pub(crate) fn resolve_projections(
                 } else {
                     Deriv::None
                 };
+                let (nodes, names, types, derivs, typmods) = &mut out;
+                nodes.push(node);
+                names.push(match &it.alias {
+                    Some(a) => a.clone(),
+                    None => output_name(scope, &it.expr),
+                });
+                types.push(ty);
                 derivs.push(d);
                 typmods.push(derive_output_decl(scope, &it.expr));
-                nodes.push(node);
-                types.push(ty);
             }
-            Ok((nodes, names, types, derivs, typmods))
         }
     }
+    if let Some(columns) = &mut written {
+        columns.resize(out.0.len(), None);
+    }
+    Ok((out, written))
+}
+
+/// Expand a bare `*`: every relation of the FROM scope in FROM order, each one's columns in catalog
+/// order (grammar.md §15).
+fn project_star(
+    scope: &Scope,
+    star_pos: &crate::ast::StarPos,
+    agg: &mut AggCtx,
+    out: &mut Projections,
+) -> Result<()> {
+    star_has_table(scope)?;
+    // The FROM planner fixed the `*` order (USING/NATURAL merges per join — PostgreSQL,
+    // grammar.md §15); a merge's underlying copies are hidden and so absent from it.
+    if let Some(star) = &scope.star {
+        for &idx in star {
+            project_star_column(scope, idx, scope.column_at(idx), agg, out)?;
+            scope.trace_flat(idx);
+        }
+        // A written `*` in a view body is frozen into its expansion (views.md §5).
+        if let Some(pos) = star_pos.0
+            && scope.catalog.view_tracing()
+        {
+            let cols = star
+                .iter()
+                .map(|&idx| (scope.star_label(idx), scope.column_at(idx).name.clone()))
+                .collect();
+            scope.catalog.trace_star(pos, StarForm::Bare, cols);
+        }
+        return Ok(());
+    }
+    // The RETURNING `old`/`new` pseudo-relations are qualifier-only: `*` expands the
+    // real relations' columns exactly as before (grammar.md §32).
+    for (ri, rel) in scope
+        .rels
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.qualifier_only)
+    {
+        // A write through a view returns the view's columns (views.md §15.2).
+        if rel.layer.is_some() {
+            push_layer_columns(scope, ri, agg, out)?;
+            continue;
+        }
+        let shown = rel.table.columns.len() - star_hidden_count(rel, scope.ctes);
+        for (i, c) in rel.table.columns.iter().enumerate().take(shown) {
+            let idx = rel.offset + i;
+            if !scope.hidden.contains(&idx) {
+                project_star_column(scope, idx, c, agg, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Project the column `c` at flat slot `idx` that a star expands to. It obeys the grouping rule
+/// exactly as a written reference would (aggregates.md §4): in a grouped projection it must be a
+/// grouping column (else 42803) and reads its group-row slot, never the flat input index.
+fn project_star_column(
+    scope: &Scope,
+    idx: usize,
+    c: &Column,
+    agg: &mut AggCtx,
+    out: &mut Projections,
+) -> Result<()> {
+    star_column_available(scope, &c.ty)?;
+    let (nodes, names, types, derivs, typmods) = out;
+    nodes.push(collect_column(scope, agg, idx, &c.name)?.0);
+    names.push(c.name.clone());
+    types.push(resolved_type_of_col(&c.ty, scope.catalog));
+    derivs.push(cat_column_deriv(c));
+    typmods.push(OutputDecl::of_column(c));
+    Ok(())
+}
+
+/// Project the columns of the relation labeled `label` that a star over it expands to, each obeying
+/// the grouping rule exactly as a written reference would. Returns the references a view body freezes
+/// them into (views.md §5).
+fn project_columns(
+    scope: &Scope,
+    label: &str,
+    columns: Vec<Resolved>,
+    agg: &mut AggCtx,
+    out: &mut Projections,
+) -> Result<Vec<(Option<String>, String)>> {
+    let (nodes, names, types, derivs, typmods) = out;
+    let mut star = Vec::with_capacity(columns.len());
+    for r in columns {
+        scope.trace_ref(r);
+        let c = scope.column_of(r);
+        let (node, ty) = resolve_column_ref(scope, agg, r, &c.name)?;
+        nodes.push(node);
+        names.push(c.name.clone());
+        types.push(ty);
+        derivs.push(cat_column_deriv(c));
+        typmods.push(OutputDecl::of_column(c));
+        star.push((Some(label.to_string()), c.name.clone()));
+    }
+    Ok(star)
+}
+
+/// Expand `(base).*`: one output column per field of the composite `base`, in declaration order
+/// (spec/design/composite.md §S4). The base is re-resolved per field (Expr is Clone, RExpr is not) —
+/// deterministic, since resolution is pure.
+fn project_field_star(
+    scope: &Scope,
+    base: &Expr,
+    pos: crate::ast::StarPos,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+    out: &mut Projections,
+) -> Result<()> {
+    // Over a whole-row reference the fields are the relation's columns (grammar.md §15).
+    if let Some((label, columns)) = scope.whole_row_columns(base) {
+        let star = project_columns(scope, label, columns?, agg, out)?;
+        if let Some(pos) = pos.0 {
+            scope.catalog.trace_star(pos, StarForm::Row, star);
+        }
+        return Ok(());
+    }
+    // Each field keeps its declared typmod (PostgreSQL's FieldSelect).
+    let def = composite_of_expr(scope, base);
+    let base_ty = match resolve(scope, base, None, agg, params) {
+        Ok((_, ty)) => ty,
+        // The base is no grouping key, but each field selection may be (`GROUP BY 1` at it).
+        Err(e) if e.state == SqlState::GroupingError && def.is_some() => {
+            for f in &def.expect("checked above").fields {
+                let sel = Expr::FieldAccess {
+                    base: Box::new(base.clone()),
+                    field: f.name.clone(),
+                };
+                let (node, ty) = resolve(scope, &sel, None, agg, params)?;
+                let (nodes, names, types, derivs, typmods) = &mut *out;
+                nodes.push(node);
+                names.push(f.name.clone());
+                types.push(ty);
+                derivs.push(Deriv::None);
+                typmods.push(OutputDecl::of_field(f));
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let fields = match base_ty {
+        ResolvedType::Composite(c) => c.fields,
+        other => {
+            return Err(EngineError::new(
+                SqlState::WrongObjectType,
+                format!(
+                    "column notation .* applied to type {}, which is not a composite type",
+                    other.type_name()
+                ),
+            ));
+        }
+    };
+    for (i, (fname, fty)) in fields.into_iter().enumerate() {
+        let (bn, _) = resolve(scope, base, None, agg, params)?;
+        let (nodes, names, types, derivs, typmods) = &mut *out;
+        nodes.push(RExpr::Field {
+            base: Box::new(bn),
+            index: i,
+        });
+        names.push(fname);
+        types.push(fty);
+        derivs.push(Deriv::None);
+        typmods.push(
+            def.and_then(|d| d.fields.get(i))
+                .map(OutputDecl::of_field)
+                .unwrap_or_default(),
+        );
+    }
+    Ok(())
 }
 
 /// Expand a layered relation's `*` (a write through a view, views.md §15.2): each of the view's
 /// columns, by name, resolved through the layer.
-#[allow(clippy::too_many_arguments)]
 fn push_layer_columns(
     scope: &Scope,
     rel: usize,
     agg: &mut AggCtx,
-    nodes: &mut Vec<RExpr>,
-    names: &mut Vec<String>,
-    types: &mut Vec<ResolvedType>,
-    derivs: &mut Vec<Deriv>,
-    typmods: &mut Vec<OutputDecl>,
+    out: &mut Projections,
 ) -> Result<()> {
+    let (nodes, names, types, derivs, typmods) = out;
     let layer = scope.rels[rel].layer.expect("a layered relation");
     for (col, c) in layer.columns.iter().enumerate() {
         let r = Resolved::Layer { level: 0, rel, col };
@@ -2384,47 +2398,6 @@ pub(crate) fn output_name(scope: &Scope, e: &Expr) -> String {
         Expr::Cast { inner, .. } => output_name(scope, inner),
         _ => "?column?".to_string(),
     }
-}
-
-/// Resolve a bare `ORDER BY` name against the SELECT output columns — PostgreSQL's SQL92 rule that
-/// an `ORDER BY` simple name binds an **output** column (an `AS` alias or an item's derived name —
-/// grammar.md §8/§10) BEFORE an input column, the opposite of `GROUP BY`'s precedence. Returns the
-/// matching select-list item's **expression** (the caller routes it exactly like the same ordinal:
-/// a plain column stays on the slot fast path, a computed item is materialized), or `None` when no
-/// output name matches (the caller falls back to the FROM scope, the prior behavior). Matching is
-/// byte-exact (§8). Only an explicit list is scanned — with `*` the output names are the scope
-/// columns, so the FROM-scope fallback already binds the same column. Two items of the same name
-/// with DIFFERENT expressions are ambiguous (`42702`); the same expression twice is not
-/// (`SELECT a, a … ORDER BY a`), matching PostgreSQL.
-pub(crate) fn order_alias_match<'a>(
-    items: &'a SelectItems,
-    name: &str,
-    scope: &Scope,
-) -> Result<Option<&'a Expr>> {
-    let SelectItems::Items(items) = items else {
-        return Ok(None);
-    };
-    let mut found: Option<&Expr> = None;
-    for it in items {
-        let oname = match &it.alias {
-            Some(a) => a.clone(),
-            None => output_name(scope, &it.expr),
-        };
-        if oname != name {
-            continue;
-        }
-        match found {
-            None => found = Some(&it.expr),
-            Some(prev) if *prev != it.expr => {
-                return Err(EngineError::new(
-                    SqlState::AmbiguousColumn,
-                    format!("ORDER BY \"{name}\" is ambiguous"),
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    Ok(found)
 }
 
 /// Resolve a WHERE / ON expression: it must resolve to boolean (or an untyped NULL, which
@@ -2768,7 +2741,7 @@ pub(crate) fn resolve_param_node(
 
 /// The resolved form of a parameter type (a scalar, an enum, or an array, range, or named
 /// composite).
-fn resolved_of_param_type(ct: &ColType) -> ResolvedType {
+pub(crate) fn resolved_of_param_type(ct: &ColType) -> ResolvedType {
     match ct {
         ColType::Scalar(s) => resolved_type_of(*s),
         ColType::FixedDecimal { .. } => ResolvedType::Decimal,
@@ -3403,6 +3376,17 @@ fn explain_arith_op(op: ArithOp) -> &'static str {
     }
 }
 
+fn explain_bitwise_op(op: BitwiseOp) -> &'static str {
+    match op {
+        BitwiseOp::And => "&",
+        BitwiseOp::Or => "|",
+        BitwiseOp::Xor => "#",
+        BitwiseOp::Not => "~",
+        BitwiseOp::Shl => "<<",
+        BitwiseOp::Shr => ">>",
+    }
+}
+
 fn explain_call(name: &str, args: &[RExpr]) -> String {
     format!(
         "{name}({})",
@@ -3415,6 +3399,14 @@ fn explain_call(name: &str, args: &[RExpr]) -> String {
 pub(crate) fn explain_scalar_func(func: ScalarFunc) -> &'static str {
     match func {
         ScalarFunc::Abs => "abs",
+        ScalarFunc::Bitwise(op) => match op {
+            BitwiseOp::And => "bitand",
+            BitwiseOp::Or => "bitor",
+            BitwiseOp::Xor => "bitxor",
+            BitwiseOp::Not => "bitnot",
+            BitwiseOp::Shl => "shl",
+            BitwiseOp::Shr => "shr",
+        },
         ScalarFunc::Round => "round",
         ScalarFunc::Ceil => "ceil",
         ScalarFunc::Floor => "floor",
@@ -3805,7 +3797,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::Column(i) => format!("#{i}"),
         RExpr::OuterColumn { level, index } => format!("outer({level},{index})"),
         RExpr::Param(i) => format!("${}", i + 1),
-        RExpr::ConstInt(n) => n.to_string(),
+        RExpr::ConstInt(n, _) => n.to_string(),
         RExpr::ConstBool(b) => b.to_string(),
         RExpr::ConstText(s) => quote_explain_text(s),
         RExpr::ConstBpchar(s) => format!("{}::bpchar", quote_explain_text(s)),
@@ -3984,6 +3976,20 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             render_rexpr(operand),
             if *negated { "not " } else { "" }
         ),
+        RExpr::IsBoolean {
+            operand,
+            test,
+            negated,
+        } => format!(
+            "({} is {}{})",
+            render_rexpr(operand),
+            if *negated { "not " } else { "" },
+            match test {
+                BooleanTest::True => "true",
+                BooleanTest::False => "false",
+                BooleanTest::Unknown => "unknown",
+            }
+        ),
         RExpr::IsJson {
             operand,
             negated,
@@ -4103,6 +4109,14 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             args,
             ..
         } => binary(&args[0], "||", &args[1]),
+        RExpr::ScalarFunc {
+            func: ScalarFunc::Bitwise(op),
+            args,
+            ..
+        } => match args.as_slice() {
+            [operand] => format!("({}{})", explain_bitwise_op(*op), render_rexpr(operand)),
+            _ => binary(&args[0], explain_bitwise_op(*op), &args[1]),
+        },
         RExpr::ScalarFunc { func, args, .. } => explain_call(explain_scalar_func(*func), args),
         // A host operator renders infix with its symbol, as a built-in operator does
         // (extensibility.md §4.2.2); a host function call by its name (§5.1).
@@ -4552,6 +4566,7 @@ pub(crate) fn stmt_is_write(stmt: &Statement) -> bool {
             | Statement::Update(_)
             | Statement::Delete(_)
             | Statement::Merge(_)
+            | Statement::Truncate(_)
     )
     // A WITH statement with any data-modifying part is a write (it stages INSERT/UPDATE/DELETE
     // effects — writable-cte.md): it must take the write gate, accumulate into `working`, and commit.
@@ -4704,8 +4719,10 @@ pub(crate) fn expr_calls_seq_mutator(e: &Expr) -> bool {
         | Expr::TypedLiteral { .. }
         | Expr::Param(_, _) => false,
         Expr::Row(es, _) | Expr::Array(es, _) => es.iter().any(expr_calls_seq_mutator),
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => expr_calls_seq_mutator(base),
-        Expr::QualifiedStar { .. } => false,
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => {
+            expr_calls_seq_mutator(base)
+        }
+        Expr::Star(_) | Expr::QualifiedStar { .. } => false,
         Expr::Subscript { base, subscripts } => {
             expr_calls_seq_mutator(base)
                 || subscripts.iter().any(|s| match s {
@@ -4722,6 +4739,7 @@ pub(crate) fn expr_calls_seq_mutator(e: &Expr) -> bool {
         | Expr::Unary { operand: inner, .. } => expr_calls_seq_mutator(inner),
         Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
+        | Expr::IsBoolean { operand, .. }
         | Expr::JsonCtor { operand, .. } => expr_calls_seq_mutator(operand),
         Expr::JsonExists {
             ctx, path, passing, ..
@@ -4891,6 +4909,13 @@ pub(crate) fn collect_stmt_privs(stmt: &Statement, req: &mut PrivReq) {
         Statement::Update(upd) => collect_update_privs(upd, req, &locals),
         Statement::Delete(del) => collect_delete_privs(del, req, &locals),
         Statement::Merge(m) => collect_merge_privs(m, req, &locals),
+        // DELETE on every table it empties; `check_privileges` adds the ones CASCADE does, which
+        // only the catalog names (session.md §5.3).
+        Statement::Truncate(t) => {
+            for target in &t.targets {
+                req.need_table(&target.table, Privilege::Delete);
+            }
+        }
         // EXPLAIN requires the inner statement's privileges (EXPLAIN INSERT needs INSERT, matching
         // PG). Plain EXPLAIN never executes, but authorization is checked on the inner regardless
         // (spec/design/explain.md §1).
@@ -5237,12 +5262,12 @@ pub(crate) fn collect_expr_privs(e: &Expr, req: &mut PrivReq, locals: &HashSet<S
                 collect_expr_privs(x, req, locals);
             }
         }
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => {
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => {
             collect_expr_privs(base, req, locals)
         }
         // `t.*` names a relation already in FROM — its SELECT privilege is required by the FROM
         // clause itself, so the star adds no new function/table privilege here.
-        Expr::QualifiedStar { .. } => {}
+        Expr::Star(_) | Expr::QualifiedStar { .. } => {}
         Expr::Subscript { base, subscripts } => {
             collect_expr_privs(base, req, locals);
             for s in subscripts {
@@ -5265,6 +5290,7 @@ pub(crate) fn collect_expr_privs(e: &Expr, req: &mut PrivReq, locals: &HashSet<S
         | Expr::Extract { source: inner, .. } => collect_expr_privs(inner, req, locals),
         Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
+        | Expr::IsBoolean { operand, .. }
         | Expr::JsonCtor { operand, .. } => collect_expr_privs(operand, req, locals),
         Expr::JsonExists {
             ctx, path, passing, ..
@@ -5356,9 +5382,9 @@ pub(crate) fn expr_reads_columns(e: &Expr) -> bool {
         Expr::ScalarSubquery(_, _) | Expr::ArraySubquery(_, _) | Expr::Exists(_, _) => true,
         Expr::Literal(_, _) | Expr::TypedLiteral { .. } | Expr::Param(_, _) => false,
         Expr::Row(es, _) | Expr::Array(es, _) => es.iter().any(expr_reads_columns),
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => expr_reads_columns(base),
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base, .. } => expr_reads_columns(base),
         // `t.*` reads the relation's columns (e.g. `RETURNING t.*`).
-        Expr::QualifiedStar { .. } => true,
+        Expr::Star(_) | Expr::QualifiedStar { .. } => true,
         Expr::Subscript { base, subscripts } => {
             expr_reads_columns(base)
                 || subscripts.iter().any(|s| match s {
@@ -5375,6 +5401,7 @@ pub(crate) fn expr_reads_columns(e: &Expr) -> bool {
         | Expr::Extract { source: inner, .. } => expr_reads_columns(inner),
         Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
+        | Expr::IsBoolean { operand, .. }
         | Expr::JsonCtor { operand, .. } => expr_reads_columns(operand),
         Expr::JsonExists {
             ctx, path, passing, ..
@@ -5463,7 +5490,12 @@ pub(crate) fn stmt_kind(stmt: &Statement) -> &'static str {
         Statement::Insert(_) => "INSERT",
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
-        Statement::Merge(_) => "MERGE",
+        Statement::Merge(m) => match m.origin {
+            MergeOrigin::Merge => "MERGE",
+            MergeOrigin::Update => "UPDATE",
+            MergeOrigin::Delete => "DELETE",
+        },
+        Statement::Truncate(_) => "TRUNCATE TABLE",
         Statement::Select(_) | Statement::SetOp(_) | Statement::With(_) => "SELECT",
         Statement::Explain { .. } => "EXPLAIN",
         Statement::Begin { .. } => "BEGIN",
@@ -5589,6 +5621,22 @@ pub(crate) fn resolve_whole_row_record(
     ))
 }
 
+/// Resolve `(t).field` over a whole-row reference as the column it names
+/// ([`Scope::whole_row_field`]); `None` when `base` is no whole-row reference.
+fn resolve_whole_row_field(
+    scope: &Scope,
+    agg: &AggCtx,
+    base: &Expr,
+    field: &str,
+) -> Option<Result<(RExpr, ResolvedType)>> {
+    let r = match scope.whole_row_field(base, field)? {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    let name = scope.column_of(r).name.clone();
+    Some(resolve_column_ref(scope, agg, r, &name))
+}
+
 /// Resolve one `Expr` into an `RExpr` plus its static type, against the FROM `scope`. `ctx`
 /// is the type an untyped integer literal should adapt to (spec/design/types.md §6); `None`
 /// defaults a bare literal to i64. A column reference resolves to a flat row index via the
@@ -5611,6 +5659,11 @@ pub(crate) fn resolve_column_ref(
     {
         return Err(e.unavailable_err());
     }
+    // An enclosing query's column that is a GROUP BY key of THIS query reads its group slot
+    // (query.group_by_correlated), so a ROLLUP grand-total row sees it NULL, as in PostgreSQL.
+    if let Some((slot, ty)) = match_group_column(agg, r) {
+        return Ok((RExpr::Column(slot), ty));
+    }
     match r {
         Resolved::Local(idx) => collect_column(scope, agg, idx, name),
         Resolved::Outer { level, index } => {
@@ -5626,9 +5679,7 @@ pub(crate) fn resolve_column_ref(
 /// subquery) hands the subquery its GROUP row, so the column must be one of its grouping keys (else
 /// 42803, PostgreSQL's "subquery uses ungrouped column") and the node reads that key's slot; an
 /// ungrouped ancestor hands its input row, read at the flat index. The index is thus always a slot
-/// of the row the evaluator finds `level` frames out. An enclosing-query column that is itself a
-/// GROUP BY key of THIS query reads this query's group slot instead (query.group_by_correlated) — so
-/// a ROLLUP grand-total row sees it NULL, as in PostgreSQL.
+/// of the row the evaluator finds `level` frames out.
 pub(crate) fn outer_column_ref(
     scope: &Scope,
     agg: &AggCtx,
@@ -5653,9 +5704,6 @@ pub(crate) fn outer_column_ref(
         },
         None => idx,
     };
-    if let Some((gslot, gty)) = match_group_outer(agg, level, slot) {
-        return Ok((RExpr::Column(gslot), gty));
-    }
     Ok((RExpr::OuterColumn { level, index: slot }, ty))
 }
 
@@ -5926,17 +5974,14 @@ fn cast_is_noop(
 /// The domain `e` is typed by syntactically: a column declared with a domain, or a cast to one
 /// (spec/design/error-fields.md §10.2 — a domain is its own type for the no-op test).
 fn operand_domain(scope: &Scope, e: &Expr) -> Option<String> {
+    if let Some(r) = scope.column_ref(e) {
+        return scope
+            .column_of(r.ok()?)
+            .domain
+            .as_ref()
+            .map(|d| d.type_text());
+    }
     match e {
-        Expr::Column(..) | Expr::QualifiedColumn { .. } => {
-            let r = match e {
-                Expr::Column(name, _) => scope.resolve_bare(name).ok()?,
-                Expr::QualifiedColumn {
-                    qualifier, name, ..
-                } => scope.resolve_qualified(qualifier, name).ok()?,
-                _ => return None,
-            };
-            scope.column_of(r).domain.as_ref().map(|d| d.type_text())
-        }
         Expr::Cast { type_name, .. } if is_domain_cast_target(scope, type_name) => {
             Some(type_name.clone())
         }
@@ -6068,9 +6113,9 @@ fn resolve_first_node(
             if is_unknown_literal(operand) {
                 return Err(ambiguous_operator("-", false));
             }
-            let m = has_prefix_minus(scope).then(|| mark_probe(agg, params));
+            let m = has_host_prefix(scope, "-").then(|| mark_probe(agg, params));
             let first = resolve_first(scope, operand, agg, params)?;
-            if let Some(m) = m.filter(|_| !neg_accepts(&first.ty)) {
+            if let Some(m) = m.filter(|_| !prefix_accepts("-", &first.ty)) {
                 // A host prefix operator of `-` may serve the operand: resolved whole, as a
                 // converted host operand is.
                 rewind_probe(agg, params, &m);
@@ -6081,10 +6126,10 @@ fn resolve_first_node(
                     shape: Shape::Opaque,
                 });
             }
-            // A host operand converted through its implicit cast (neg_host_node) is resolved whole
+            // A host operand converted through its implicit cast (prefix_host_node) is resolved whole
             // again by a second pass, not re-wrapped.
             let host = super::host_unify::is_host_registered(&first.ty);
-            let (node, ty) = neg_host_node(scope, params, (first.node, first.ty.clone()))?;
+            let (node, ty) = prefix_host_node(scope, "-", params, (first.node, first.ty.clone()))?;
             let shape = if host {
                 Shape::Opaque
             } else {
@@ -6230,7 +6275,7 @@ fn re_resolve_node(
                 shape: *shape,
             };
             let operand = re_resolve(scope, operand, ctx, first, agg, params)?;
-            neg_node(operand)
+            prefix_node("-", operand)
         }
         // A literal, a parameter, or a node resolved whole the first time: resolve it afresh.
         _ => resolve_node(scope, e, ctx, agg, params),
@@ -6354,7 +6399,7 @@ fn array_ctor_node(
                 *node = cast_to_float(n, t, *st);
                 *t = common.clone();
             }
-            (ResolvedType::Decimal, ResolvedType::Int(_), RExpr::ConstInt(n)) => {
+            (ResolvedType::Decimal, ResolvedType::Int(_), RExpr::ConstInt(n, _)) => {
                 *node = RExpr::ConstDecimal(Decimal::from_i64(*n));
                 *t = common.clone();
             }
@@ -6824,22 +6869,53 @@ fn resolve_composite_cast_target(
     };
 }
 
-/// Whether a host or database prefix operator of `-` is registered.
-fn has_prefix_minus(scope: &Scope) -> bool {
+/// Whether a host or database prefix operator of `sym` is registered.
+fn has_host_prefix(scope: &Scope, sym: &str) -> bool {
     host_registry(scope)
         .hosts
-        .prefix_operators_for("-")
+        .prefix_operators_for(sym)
         .next()
         .is_some()
 }
 
-/// Resolve unary minus over `operand` when a prefix operator of `-` is registered: the built-in one;
-/// when it does not take the operand, the host prefix operators of `-` (builtin-registration.md §3.4
-/// item 2), after the built-in one, as a binary operator's are (extensibility.md §4.2.2 step 2);
-/// then a host operand's implicit cast ([`neg_host_node`]).
+/// Resolve prefix operator `sym`, which has built-in rows (`-`, `~`), over `operand`, resolved under
+/// the hint `ctx`: an untyped literal's 42725, else the built-in operator, with the registered ones
+/// beside it when there are any ([`prefix_beside_host`]).
 #[inline(never)]
-fn neg_or_prefix_node(
+fn resolve_builtin_prefix(
     scope: &Scope,
+    sym: &str,
+    operand: &Expr,
+    ctx: Option<ScalarType>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if is_unknown_literal(operand) {
+        // Every built-in one takes an unknown operand and none is best; one of a host's `~` may.
+        if sym != "-" && has_host_prefix(scope, sym) {
+            let m = mark_probe(agg, params);
+            if let Some(r) = resolve_host_prefix_operator(scope, sym, operand, agg, params)? {
+                return Ok(r);
+            }
+            rewind_probe(agg, params, &m);
+        }
+        return Err(ambiguous_operator(sym, false));
+    }
+    if has_host_prefix(scope, sym) {
+        return prefix_beside_host(scope, sym, operand, ctx, agg, params);
+    }
+    let operand = resolve(scope, operand, ctx, agg, params)?;
+    prefix_host_node(scope, sym, params, operand)
+}
+
+/// Resolve built-in prefix operator `sym` over `operand` when a prefix operator of `sym` is
+/// registered: the built-in one; when it does not take the operand, the host prefix operators of
+/// `sym` (builtin-registration.md §3.4 item 2), after the built-in one, as a binary operator's are
+/// (extensibility.md §4.2.2 step 2); then a host operand's implicit cast ([`prefix_host_node`]).
+#[inline(never)]
+fn prefix_beside_host(
+    scope: &Scope,
+    sym: &str,
     operand: &Expr,
     ctx: Option<ScalarType>,
     agg: &mut AggCtx,
@@ -6847,65 +6923,67 @@ fn neg_or_prefix_node(
 ) -> Result<(RExpr, ResolvedType)> {
     let m = mark_probe(agg, params);
     let (rop, ty) = resolve(scope, operand, ctx, agg, params)?;
-    if neg_accepts(&ty) {
-        return neg_host_node(scope, params, (rop, ty));
+    if prefix_accepts(sym, &ty) {
+        return prefix_host_node(scope, sym, params, (rop, ty));
     }
     rewind_probe(agg, params, &m);
-    if let Some(r) = resolve_host_prefix_operator(scope, "-", operand, agg, params)? {
+    if let Some(r) = resolve_host_prefix_operator(scope, sym, operand, agg, params)? {
         return Ok(r);
     }
     rewind_probe(agg, params, &m);
     let resolved = resolve(scope, operand, ctx, agg, params)?;
-    neg_host_node(scope, params, resolved)
+    prefix_host_node(scope, sym, params, resolved)
 }
 
-/// Unary minus over its resolved operand, as [`neg_node`], except that an operand of a
-/// host-registered type converts through its implicit cast into unary minus's family
+/// Built-in prefix operator `sym` over its resolved operand, as [`prefix_node`], except that an
+/// operand of a host-registered type converts through its implicit cast into the operator's family
 /// (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands otherwise.
 #[inline(never)]
-fn neg_host_node(
+fn prefix_host_node(
     scope: &Scope,
+    sym: &str,
     params: &mut ParamTypes,
     (rop, ty): (RExpr, ResolvedType),
 ) -> Result<(RExpr, ResolvedType)> {
     if !super::host_unify::is_host_registered(&ty) {
-        return neg_node((rop, ty));
+        return prefix_node(sym, (rop, ty));
     }
     let registry = host_registry(scope);
     let (fams, known) = operator_families(
-        registry.reserved_tier().symbol_rows("-"),
+        registry.reserved_tier().symbol_rows(sym),
         &|o| o.kind == "arithmetic" && o.arity == 1,
         0,
     );
     if let Some(c) = host_families_cast(registry, &ty, &fams, known) {
         let target = c.target_type(registry);
-        if neg_accepts(&target) {
+        if prefix_accepts(sym, &target) {
             note_host_call(params, registry, c.func);
-            return neg_node((host_cast_node(registry, c, rop), target));
+            return prefix_node(sym, (host_cast_node(registry, c, rop), target));
         }
     }
-    neg_node((rop, ty))
+    prefix_node(sym, (rop, ty))
 }
 
-/// Whether the built-in unary minus takes an operand of type `t`: a reserved prefix `-` operator
-/// takes it exactly (a host prefix operator of `-` over such a type would never be reached, so
-/// registering one is 42723).
-pub(crate) fn neg_accepts(t: &ResolvedType) -> bool {
-    builtin_tier().prefix_operator_for("-", t).is_some()
+/// Whether a built-in prefix operator of `sym` takes an operand of type `t`: a reserved one takes it
+/// exactly (a host prefix operator of `sym` over such a type would never be reached, so registering
+/// one is 42723).
+pub(crate) fn prefix_accepts(sym: &str, t: &ResolvedType) -> bool {
+    builtin_tier().prefix_operator_for(sym, t).is_some()
 }
 
-/// Unary minus over its resolved operand: the reserved prefix `-` operator taking the operand's type
-/// (integer, decimal and float keeping the width, interval; interval.md §5), bound through its kernel
+/// Built-in prefix operator `sym` over its resolved operand: the reserved prefix operator taking the
+/// operand's type (`-` over an integer, decimal or float keeping the width, or an interval —
+/// interval.md §5; `~` over an integer — functions.md §2.1), bound through its kernel
 /// (builtin-registration.md §7 step 6c item 3), from the process-wide reserved tier every registry
 /// shares. An unknown-typed operand (an untyped `$N`, a bare NULL) matches every one of them and none
 /// is best: PostgreSQL's 42725; any other type has no operator (42883).
-fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
+fn prefix_node(sym: &str, (rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
     let tier = builtin_tier();
-    let Some(ch) = tier.prefix_operator_for("-", &ty) else {
+    let Some(ch) = tier.prefix_operator_for(sym, &ty) else {
         if matches!(ty, ResolvedType::Null) {
-            return Err(ambiguous_operator("-", false));
+            return Err(ambiguous_operator(sym, false));
         }
-        return Err(no_prefix_operator("-", &ty));
+        return Err(no_prefix_operator(sym, &ty));
     };
     Ok(tier.operator_registrations().bind(&ch, rop, None))
 }
@@ -7012,9 +7090,16 @@ fn locate_node_error(err: EngineError, e: &Expr) -> EngineError {
         _ => SrcPos::NONE,
     };
     // The operator's own type error — not one an operand decided, nor one positioned inside a
-    // subquery — is PostgreSQL's "operator does not exist" (§11.7).
+    // subquery — is PostgreSQL's "operator does not exist" (§11.7), or its "operator is not unique".
     let err = match operator_hint {
-        Some(hint) if !err.located && err.position.is_none() => err.default_hint(hint),
+        Some(hint) if !err.located && err.position.is_none() => {
+            let ambiguous = err.state == SqlState::AmbiguousFunction;
+            err.default_hint(if ambiguous {
+                error_hint::OPERATOR_AMBIGUOUS
+            } else {
+                hint
+            })
+        }
         _ => err,
     };
     err.locate(pos.0)
@@ -7338,6 +7423,10 @@ fn resolve_node(
         }),
         // `(expr).field` — composite field selection (spec/design/composite.md §S4).
         Expr::FieldAccess { base, field } => {
+            // A field of a whole-row reference is the relation's column (grammar.md §15).
+            if let Some(r) = outline(|| resolve_whole_row_field(scope, agg, base, field)) {
+                return r;
+            }
             let (node, ty) = resolve(scope, base, None, agg, params)?;
             resolve_field_of(node, ty, field)
         }
@@ -7401,6 +7490,10 @@ fn resolve_node(
         Expr::FieldStar { .. } => Err(EngineError::new(
             SqlState::FeatureNotSupported,
             "row expansion (.*) is not supported in this context",
+        )),
+        Expr::Star(_) => Err(EngineError::new(
+            SqlState::SyntaxError,
+            "* is only allowed in a select list",
         )),
         // `t.*` is likewise projection-list only — resolve_projections expands it before ever
         // calling resolve(); reaching here means it appeared in a scalar position (`WHERE t.*`,
@@ -7490,7 +7583,7 @@ fn resolve_node(
             if !ty.in_range(*n) {
                 return Err(overflow(ty));
             }
-            Ok((RExpr::ConstInt(*n), ResolvedType::Int(ty)))
+            Ok((RExpr::ConstInt(*n, Some(ty)), ResolvedType::Int(ty)))
         }),
         Expr::Literal(Literal::Text(s), _) => outline(|| {
             // A string literal is text by default (collation `C`). It adapts to a TIMESTAMPTZ
@@ -7822,6 +7915,16 @@ fn resolve_node(
             noop,
             ..
         } => {
+            // `ARRAY[]::T[]` is the empty array (array.md §1): the cast supplies the element type the
+            // constructor has none to infer, as for `'{}'::T[]`.
+            let empty_array: Box<Expr>;
+            let inner = match inner.as_ref() {
+                Expr::Array(items, at) if items.is_empty() && type_name.ends_with("[]") => {
+                    empty_array = Box::new(Expr::Literal(Literal::Text("{}".to_string()), *at));
+                    &empty_array
+                }
+                _ => inner,
+            };
             // A `CAST(x AS t)` of a non-literal is located by whether it is a no-op, decided from
             // `x`'s resolved type (spec/design/error-fields.md §10.2).
             let decide = pos.0 != 0
@@ -8134,16 +8237,7 @@ fn resolve_node(
             op: UnaryOp::Neg,
             operand,
             ..
-        } => outline(|| {
-            if is_unknown_literal(operand) {
-                return Err(ambiguous_operator("-", false));
-            }
-            if has_prefix_minus(scope) {
-                return neg_or_prefix_node(scope, operand, ctx, agg, params);
-            }
-            let operand = resolve(scope, operand, ctx, agg, params)?;
-            neg_host_node(scope, params, operand)
-        }),
+        } => resolve_builtin_prefix(scope, "-", operand, ctx, agg, params),
         Expr::Unary {
             op: UnaryOp::Not,
             operand,
@@ -8158,6 +8252,34 @@ fn resolve_node(
             // IS [NOT] NULL accepts any operand type and always yields a definite boolean.
             let (rop, _ty) = resolve(scope, operand, None, agg, params)?;
             Ok((is_null_node(scope, rop, *negated), ResolvedType::Bool))
+        }),
+        Expr::IsBoolean {
+            operand,
+            test,
+            negated,
+        } => outline(|| {
+            let (rop, ty) = resolve(scope, operand, Some(ScalarType::Bool), agg, params)?;
+            if !matches!(ty, ResolvedType::Bool | ResolvedType::Null) {
+                return Err(type_error(format!(
+                    "argument of IS {}{} must be type boolean, not type {}",
+                    if *negated { "NOT " } else { "" },
+                    match test {
+                        BooleanTest::True => "TRUE",
+                        BooleanTest::False => "FALSE",
+                        BooleanTest::Unknown => "UNKNOWN",
+                    },
+                    ty.type_name()
+                ))
+                .with_position(operand.location().0));
+            }
+            Ok((
+                RExpr::IsBoolean {
+                    operand: Box::new(rop),
+                    test: *test,
+                    negated: *negated,
+                },
+                ResolvedType::Bool,
+            ))
         }),
         Expr::IsJson {
             operand,
@@ -8317,6 +8439,12 @@ fn resolve_node(
             ))
         }),
         Expr::Binary { op, lhs, rhs, .. } => resolve_binary(scope, *op, lhs, rhs, agg, params),
+        Expr::Operator {
+            symbol,
+            lhs: None,
+            rhs,
+            ..
+        } if symbol == "~" => resolve_builtin_prefix(scope, "~", rhs, None, agg, params),
         Expr::Operator {
             symbol, lhs, rhs, ..
         } => resolve_generic_operator(scope, symbol, lhs.as_deref(), rhs, agg, params),
@@ -8970,6 +9098,9 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
             name,
             pos,
         } => column_deriv(scope, scope.resolve_qualified(qualifier, name).ok(), *pos),
+        Expr::FieldAccess { base, field } if let Some(r) = scope.whole_row_field(base, field) => {
+            column_deriv(scope, r.ok(), SrcPos::NONE)
+        }
         Expr::Binary { op, lhs, rhs, .. }
             if *op == BinaryOp::Concat
                 || !scope.storage_collation
@@ -9193,17 +9324,12 @@ impl OutputDecl {
 }
 
 pub(crate) fn derive_output_decl(scope: &Scope, e: &Expr) -> OutputDecl {
+    if let Some(r) = scope.column_ref(e) {
+        return r
+            .map(|r| OutputDecl::of_column(scope.column_of(r)))
+            .unwrap_or_default();
+    }
     match e {
-        Expr::Column(name, _) => scope
-            .resolve_bare(name)
-            .map(|r| OutputDecl::of_column(scope.column_of(r)))
-            .unwrap_or_default(),
-        Expr::QualifiedColumn {
-            qualifier, name, ..
-        } => scope
-            .resolve_qualified(qualifier, name)
-            .map(|r| OutputDecl::of_column(scope.column_of(r)))
-            .unwrap_or_default(),
         Expr::FieldAccess { base, field } => composite_of_expr(scope, base)
             .and_then(|def| def.fields.iter().find(|f| f.name == *field))
             .map(OutputDecl::of_field)
@@ -9274,17 +9400,10 @@ pub(crate) fn common_typmod(inputs: impl IntoIterator<Item = Typmod>) -> Typmod 
 /// selection keeps the field's. Every other expression — an operator, a function, an aggregate, a
 /// literal, a parameter, a cast without a typmod — has none.
 pub(crate) fn derive_typmod(scope: &Scope, e: &Expr) -> Typmod {
+    if let Some(r) = scope.column_ref(e) {
+        return r.map_or(Typmod::NONE, |r| Typmod::of_column(scope.column_of(r)));
+    }
     match e {
-        Expr::Column(name, _) => scope
-            .resolve_bare(name)
-            .ok()
-            .map_or(Typmod::NONE, |r| Typmod::of_column(scope.column_of(r))),
-        Expr::QualifiedColumn {
-            qualifier, name, ..
-        } => scope
-            .resolve_qualified(qualifier, name)
-            .ok()
-            .map_or(Typmod::NONE, |r| Typmod::of_column(scope.column_of(r))),
         Expr::Collate { inner, .. } => derive_typmod(scope, inner),
         // A cast to `T(m)` or `T(m)[]` has `m` (for an array, its element typmod — array.md §13).
         Expr::Cast {
@@ -9367,15 +9486,10 @@ pub(crate) fn composite_of_expr<'s>(
         Type::Composite(r) => scope.catalog.composite_type(&r.name),
         _ => None,
     };
+    if let Some(r) = scope.column_ref(e) {
+        return named(&scope.column_of(r.ok()?).ty);
+    }
     match e {
-        Expr::Column(name, _) => named(&scope.column_of(scope.resolve_bare(name).ok()?).ty),
-        Expr::QualifiedColumn {
-            qualifier, name, ..
-        } => named(
-            &scope
-                .column_of(scope.resolve_qualified(qualifier, name).ok()?)
-                .ty,
-        ),
         Expr::FieldAccess { base, field } => {
             let def = composite_of_expr(scope, base)?;
             named(&def.fields.iter().find(|f| f.name == *field)?.ty)
@@ -9447,7 +9561,7 @@ fn query_first_column_location(q: &QueryExpr) -> SrcPos {
         QueryExpr::Select(sel) => match &sel.items {
             SelectItems::All(star) => star.1,
             SelectItems::Items(items) => match items.first().map(|i| &i.expr) {
-                Some(Expr::QualifiedStar { pos, .. }) => pos.1,
+                Some(Expr::Star(pos) | Expr::QualifiedStar { pos, .. }) => pos.1,
                 Some(e) => e.location(),
                 None => SrcPos::NONE,
             },

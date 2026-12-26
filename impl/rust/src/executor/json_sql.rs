@@ -46,9 +46,7 @@ pub(crate) fn json_record_row(
                     Some(b) => b[ci].clone(),
                     None => Value::Null,
                 },
-                Some(s) => {
-                    coerce_json_member_verbatim(s, &col.ty, Typmod::of_column(col), env, meter)?
-                }
+                Some(s) => coerce_json_member_verbatim(s, col, env, meter)?,
             };
             if col.domain.is_some() && (sub.is_some() || base.is_none()) {
                 env.exec.enforce_column_domain(col, &val, env.rng, meter)?;
@@ -70,7 +68,10 @@ pub(crate) fn json_record_row(
                 None => Value::Null,
             },
             Some(JsonNode::Null) => Value::Null, // a JSON null overrides a base field
-            Some(v) => coerce_json_member(v, &col.ty, Typmod::of_column(col), env, meter)?,
+            Some(v) => match (stored_text_type(&col.ty), json::node_to_text(v)) {
+                (Some(st), Some(text)) => store_member_text(text, st, col, env)?,
+                _ => coerce_json_member(v, &col.ty, Typmod::of_column(col), env, meter)?,
+            },
         };
         if col.domain.is_some() && (member.is_some() || base.is_none()) {
             env.exec.enforce_column_domain(col, &val, env.rng, meter)?;
@@ -700,6 +701,29 @@ pub(crate) fn eval_json_sql_result(
     }
 }
 
+/// The scalar of a character-string column type (`text`, `varchar(n)`, `char(n)`).
+fn stored_text_type(ty: &Type) -> Option<ScalarType> {
+    match ty {
+        Type::Scalar(st @ (ScalarType::Text | ScalarType::Bpchar)) => Some(*st),
+        _ => None,
+    }
+}
+
+/// Read a member's text as a value of the character-string record column `col`, which takes its type
+/// modifier as a stored value does (json-table.md §2): too long is 22001 unless the excess is
+/// spaces, never cut as an explicit cast cuts it.
+fn store_member_text(text: String, st: ScalarType, col: &Column, env: &EvalEnv) -> Result<Value> {
+    let zone = env.exec.input_zone();
+    store_value(
+        Value::Text(text),
+        st,
+        Typmod::of_column(col),
+        false,
+        &col.name,
+        &zone,
+    )
+}
+
 /// Coerce a `json` document's member to a record column's type from its source sub-text
 /// (json-table.md §2, PostgreSQL's `populate_scalar` over json): a JSON `null` → SQL NULL; a `jsonb`
 /// column parses the sub-text; a `json` column takes it verbatim, except that a string member is
@@ -707,8 +731,7 @@ pub(crate) fn eval_json_sql_result(
 /// de-escaped, anything else the sub-text) through the cast machinery.
 fn coerce_json_member_verbatim(
     sub: &str,
-    col_ty: &Type,
-    tm: Typmod,
+    col: &Column,
     env: &EvalEnv,
     meter: &mut Meter,
 ) -> Result<Value> {
@@ -716,7 +739,11 @@ fn coerce_json_member_verbatim(
         None => return Ok(Value::Null),
         Some(t) => t,
     };
-    match col_ty {
+    let tm = Typmod::of_column(col);
+    if let Some(st) = stored_text_type(&col.ty) {
+        return store_member_text(text, st, col, env);
+    }
+    match &col.ty {
         t if t.is_jsonb() => Ok(Value::Jsonb(json::jsonb_in(sub)?)),
         t if t.is_json() => {
             if sub.starts_with('"') {

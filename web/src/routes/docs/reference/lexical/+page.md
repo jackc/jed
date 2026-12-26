@@ -68,7 +68,11 @@ Use Unicode characters directly or put `U&` immediately before a quoted string o
 Double the escape character to include it literally. A custom escape character must occupy
 one byte and cannot be whitespace, a hex digit, a quote or `+`. Valid UTF-16 surrogate pairs
 combine into one character. An unpaired surrogate, zero code point or code point above
-U+10FFFF raises `42601`. PostgreSQL's dollar-quoted and `E'…'` strings are unavailable.
+U+10FFFF raises `42601`.
+
+An escape string `E'…'` reads backslash escapes: `E'it\'s\ta\ttab'` holds two tab characters. It
+accepts `\b`, `\f`, `\n`, `\r`, `\t`, octal `\101`, hexadecimal `\x41` and Unicode `\u0041` or
+`\U0001F695`. PostgreSQL's dollar-quoted strings are unavailable.
 
 <span id="literals"></span>
 

@@ -2423,6 +2423,7 @@ impl Engine {
             }
             RExpr::IsNull { operand, .. }
             | RExpr::IsJson { operand, .. }
+            | RExpr::IsBoolean { operand, .. }
             | RExpr::JsonCtor { operand, .. } => {
                 self.fold_uncorrelated_in_rexpr(operand, bound, ctes, cost)
             }
@@ -2520,7 +2521,7 @@ impl Engine {
             | RExpr::Column(_)
             | RExpr::OuterColumn { .. }
             | RExpr::Param(_)
-            | RExpr::ConstInt(_)
+            | RExpr::ConstInt(..)
             | RExpr::ConstBool(_)
             | RExpr::ConstText(_)
             | RExpr::ConstBpchar(_)

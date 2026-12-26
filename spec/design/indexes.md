@@ -317,7 +317,8 @@ key operand on either side, `BETWEEN` desugared):
 - **Matching a key element to a conjunct operand.** For a **column** key, the operand must
   be a reference to that column (as today). For an **expression** key, the operand must be
   **structurally equal** to the index's resolved key expression — the same operator/function
-  tree over the same table columns and constants (so `WHERE lower(email) = $1` matches an
+  tree, node by node of the same result type, over the same table columns and typed constants (`1 << n`
+  and `1::i64 << n` differ), a boolean test included (so `WHERE lower(email) = $1` matches an
   index on `lower(email)`, but `WHERE upper(email) = …` or a re-associated `b + a` against
   `a + b` does not — this is PostgreSQL's syntactic index-expression matching, not a
   semantic prover). The comparison is on the **resolved** expression tree, so bind-param /

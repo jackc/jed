@@ -1,0 +1,607 @@
+# A `*` beside other select items, and positions / output names over expanded stars (spec/design/grammar.md
+# §8, §10). Oracle-checked against PostgreSQL 18. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, types.i32, types.text, query.select_star_items, query.order_by_ordinal, query.order_by_alias, query.join_inner, query.table_alias, query.qualified_column, query.group_by, query.aggregates, dml.returning, dml.update, query.derived_table, query.distinct, query.distinct_on, types.composite, query.cte, query.union, types.date, query.join_left, ddl.check, ddl.view, dml.view_write, dml.view_check_option, ddl.alter_table, ddl.generated_column, ddl.generated_column_virtual, query.lateral, types.array, query.grouping_sets, query.window, query.window_named, query.window_aggregate, func.array_agg, expr.coalesce, func.string_agg
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a i32, b text)
+
+statement ok
+INSERT INTO t VALUES (1, 30, 'x'), (2, 10, 'z'), (3, 20, 'y')
+
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, w i32)
+
+statement ok
+INSERT INTO u VALUES (1, 7), (3, 5)
+
+query IITI nosort
+SELECT *, a + 1 AS s FROM t ORDER BY id
+----
+1
+30
+x
+31
+2
+10
+z
+11
+3
+20
+y
+21
+
+query IIITIIT nosort
+SELECT id, *, * FROM t ORDER BY a
+----
+2
+2
+10
+z
+2
+10
+z
+3
+3
+20
+y
+3
+20
+y
+1
+1
+30
+x
+1
+30
+x
+
+query IIITIIII nosort
+SELECT a * 2 AS d, *, u.* FROM t JOIN u ON u.id = t.id ORDER BY d
+----
+40
+3
+20
+y
+3
+5
+3
+5
+60
+1
+30
+x
+1
+7
+1
+7
+
+# A position counts the expanded columns, whichever star made them.
+query IIT nosort
+SELECT t.* FROM t ORDER BY 2
+----
+2
+10
+z
+3
+20
+y
+1
+30
+x
+
+query IITI nosort
+SELECT t.*, -a AS n FROM t ORDER BY 4
+----
+1
+30
+x
+-30
+3
+20
+y
+-20
+2
+10
+z
+-10
+
+query IITI nosort
+SELECT *, -a AS n FROM t ORDER BY 4
+----
+1
+30
+x
+-30
+3
+20
+y
+-20
+2
+10
+z
+-10
+
+query IIIT nosort
+SELECT -a AS n, t.* FROM t ORDER BY 4 DESC
+----
+-10
+2
+10
+z
+-20
+3
+20
+y
+-30
+1
+30
+x
+
+query IITII nosort
+SELECT t.*, u.* FROM t JOIN u ON u.id = t.id ORDER BY 5
+----
+3
+20
+y
+3
+5
+1
+30
+x
+1
+7
+
+query IIT nosort
+SELECT * FROM t ORDER BY 3
+----
+1
+30
+x
+3
+20
+y
+2
+10
+z
+
+statement error 42P10
+SELECT t.* FROM t ORDER BY 4
+
+statement error 42P10
+SELECT *, a FROM t ORDER BY 5
+
+statement error 42P10
+SELECT t.* FROM t ORDER BY 0
+
+query IIT nosort
+SELECT x.* FROM (SELECT * FROM t) x ORDER BY 2 DESC
+----
+1
+30
+x
+3
+20
+y
+2
+10
+z
+
+# An output name matches a starred column.
+query IITT nosort
+SELECT *, b AS c FROM t ORDER BY c
+----
+1
+30
+x
+x
+3
+20
+y
+y
+2
+10
+z
+z
+
+statement error 42702
+SELECT *, b AS a FROM t ORDER BY a
+
+query IITI nosort
+SELECT t.*, id AS id FROM t ORDER BY id DESC
+----
+3
+20
+y
+3
+2
+10
+z
+2
+1
+30
+x
+1
+
+query IITI nosort
+SELECT t.*, count(*) FROM t GROUP BY 1, 2, 3 ORDER BY 1
+----
+1
+30
+x
+1
+2
+10
+z
+1
+3
+20
+y
+1
+
+query IITI nosort
+SELECT *, count(*) FROM t GROUP BY id ORDER BY 2
+----
+2
+10
+z
+1
+3
+20
+y
+1
+1
+30
+x
+1
+
+query IIT nosort
+SELECT DISTINCT t.* FROM t ORDER BY 2
+----
+2
+10
+z
+3
+20
+y
+1
+30
+x
+
+query IIT nosort
+SELECT DISTINCT ON (2) t.* FROM t ORDER BY 2
+----
+2
+10
+z
+3
+20
+y
+1
+30
+x
+
+query IITI nosort
+WITH c AS (SELECT *, id + 1 AS n FROM t) SELECT * FROM c ORDER BY 4 DESC
+----
+3
+20
+y
+4
+2
+10
+z
+3
+1
+30
+x
+2
+
+query II nosort
+SELECT u.* FROM u UNION SELECT id, a FROM t ORDER BY 2
+----
+3
+5
+1
+7
+2
+10
+3
+20
+1
+30
+
+query IITI nosort
+UPDATE t SET a = a WHERE id = 1 RETURNING *, a + 1 AS s
+----
+1
+30
+x
+31
+
+query IIIT nosort
+UPDATE t SET a = a WHERE id = 1 RETURNING a, *
+----
+30
+1
+30
+x
+
+statement ok
+CREATE TYPE pr AS (x i32, y i32)
+
+statement ok
+CREATE TABLE cc (id i32 PRIMARY KEY, p pr)
+
+statement ok
+INSERT INTO cc VALUES (1, ROW(9, 1)), (2, ROW(8, 2))
+
+query II nosort
+SELECT (p).* FROM cc ORDER BY 1
+----
+8
+2
+9
+1
+
+query IIII nosort
+SELECT (p).*, id, -id AS n FROM cc ORDER BY 4
+----
+8
+2
+2
+-2
+9
+1
+1
+-1
+
+statement error 42601
+SELECT *
+
+statement error 42601
+SELECT * AS x FROM t
+
+# An untyped literal between two stars takes its output column's type.
+statement ok
+CREATE TABLE dst (a i32, b date, c i32, d text)
+
+query ITIT nosort
+INSERT INTO dst SELECT x.*, '2020-01-01', y.* FROM (SELECT 60) x, (SELECT 5, 'k'::text) y RETURNING *
+----
+60
+2020-01-01
+5
+k
+
+query ITIT nosort
+INSERT INTO dst SELECT x.*, NULL, y.* FROM (SELECT 61) x, (SELECT 5, 'k'::text) y RETURNING *
+----
+61
+NULL
+5
+k
+
+query ITI rowsort
+SELECT x.*, '2020-01-01', y.* FROM (SELECT 60) x, (SELECT 5) y UNION ALL SELECT 1, date '2020-01-02', 3
+----
+1
+2020-01-02
+3
+60
+2020-01-01
+5
+
+statement error 42P10
+SELECT DISTINCT * FROM dst ORDER BY a + 1
+
+# A whole-row star and a plain one name the same columns.
+query IIII nosort
+SELECT (q).*, q.* FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 0, 5) q ORDER BY a
+----
+0
+5
+0
+5
+1
+2
+1
+2
+
+query II nosort
+SELECT DISTINCT (q).* FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 0, 5) q ORDER BY (q).a
+----
+0
+5
+1
+2
+
+query III nosort
+SELECT (q).a, (q).* FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 0, 5) q ORDER BY a
+----
+0
+0
+5
+1
+1
+2
+
+# A field of a whole-row reference is the column itself.
+query II nosort
+SELECT DISTINCT q.* FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 0, 5) q ORDER BY (q).a
+----
+0
+5
+1
+2
+
+query II nosort
+SELECT (q).a, count(*) FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 0, 5) q GROUP BY q.a ORDER BY 1
+----
+0
+1
+1
+1
+
+query II nosort
+SELECT (r).a, (r).b FROM (SELECT 1 AS a) l LEFT JOIN (SELECT 2 AS a, 3 AS b) r ON r.a = l.a
+----
+NULL
+NULL
+
+# The exposed names, a column alias list's included.
+statement ok
+CREATE TABLE wr (id i32 PRIMARY KEY, a i32, CHECK ((wr).a > 0))
+
+statement ok
+INSERT INTO wr VALUES (1, 10), (2, 20)
+
+query II nosort
+SELECT (z).a, z.a FROM wr AS z(a, id) ORDER BY 1
+----
+1
+1
+2
+2
+
+query I nosort
+SELECT a FROM (SELECT (z).* FROM wr AS z(a, id)) q ORDER BY 1
+----
+1
+2
+
+statement error 42703
+SELECT (z).id FROM wr AS z(k, l)
+
+# Stored text that names a column this way follows ALTER TABLE.
+statement ok
+CREATE VIEW wrv AS SELECT (wr).id, (wr).a FROM wr WHERE (wr).id > 0 WITH CHECK OPTION
+
+statement ok
+UPDATE wrv SET a = 11 WHERE id = 1
+
+statement error 44000
+INSERT INTO wrv VALUES (-1, 5)
+
+statement ok
+ALTER TABLE wr RENAME COLUMN a TO aa
+
+statement error 23514
+INSERT INTO wr VALUES (3, 0)
+
+statement ok
+INSERT INTO wr VALUES (3, 30)
+
+statement ok
+ALTER TABLE wr ADD COLUMN extra i32
+
+statement ok
+ALTER TABLE wr RENAME TO wr2
+
+query II nosort
+INSERT INTO wrv VALUES (4, 40) RETURNING *
+----
+4
+40
+
+statement ok
+DROP VIEW wrv
+
+statement ok
+ALTER TABLE wr2 DROP COLUMN aa
+
+statement ok
+INSERT INTO wr2 (id) VALUES (5)
+
+# A virtual column's field names its own table, whatever the reading query calls its columns.
+statement ok
+CREATE TABLE vp (id i32 PRIMARY KEY, c i32 NOT NULL, k i32 GENERATED ALWAYS AS ((vp).c) VIRTUAL)
+
+statement ok
+CREATE TABLE vq (id i32 PRIMARY KEY, vp text)
+
+statement ok
+INSERT INTO vp (id, c) VALUES (1, 2)
+
+statement ok
+INSERT INTO vq VALUES (1, 'a')
+
+query I nosort
+SELECT (SELECT vp.k FROM vp WHERE vp.id = vq.id) FROM vq
+----
+2
+
+query II nosort
+SELECT x.id, y.v FROM vq AS x LEFT JOIN LATERAL (SELECT (ARRAY[10, 20])[x.id] AS v FROM vp) AS y ON true
+----
+1
+10
+
+# A virtual column is a grouping key by its identity: beside a column of the same name, and of an enclosing
+# query.
+statement ok
+CREATE TABLE gv (id i32 PRIMARY KEY, a i32, b i32 GENERATED ALWAYS AS (a * 2) VIRTUAL, c i32 GENERATED ALWAYS AS (a + 100) VIRTUAL)
+
+statement ok
+INSERT INTO gv (id, a) VALUES (1, 5), (2, 6)
+
+query IIII nosort
+SELECT z.* FROM gv AS z(x, y, c) GROUP BY 1, 2, 3, 4 ORDER BY 1
+----
+1
+5
+10
+105
+2
+6
+12
+106
+
+query IIII nosort
+SELECT (z).* FROM gv AS z(b) GROUP BY 1, 2, 3, 4 ORDER BY 1
+----
+1
+5
+10
+105
+2
+6
+12
+106
+
+query T nosort
+SELECT (SELECT string_agg(coalesce(b::text, 'N') || ',' || coalesce(c::text, 'N'), ' ' ORDER BY b) FROM (SELECT z.* GROUP BY GROUPING SETS ((3), (4))) q) FROM gv z ORDER BY z.id
+----
+10,N N,105
+12,N N,106
+
+query T nosort
+SELECT (SELECT string_agg(coalesce(b::text, 'N') || ',' || coalesce(c::text, 'N'), ' ' ORDER BY b) FROM (SELECT z.b, z.c GROUP BY GROUPING SETS ((z.b), (z.c))) q) FROM gv z ORDER BY z.id
+----
+10,N N,105
+12,N N,106
+
+query I nosort
+SELECT (SELECT DISTINCT z.a FROM gv ORDER BY (z).a) FROM gv z ORDER BY z.id
+----
+5
+6
+
+query I nosort
+SELECT (SELECT DISTINCT z.a FROM gv ORDER BY z.a) FROM gv z ORDER BY z.id
+----
+5
+6
+
+query II nosort
+SELECT id, (array_agg(a) OVER w)[1] FROM gv WINDOW w AS (ORDER BY id) ORDER BY id
+----
+1
+5
+2
+5
+
+statement error 42601
+SELECT * GROUP BY 1
+
+statement error 42601
+SELECT *, count(*) GROUP BY 1

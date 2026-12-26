@@ -893,18 +893,18 @@ func decodeNumericZone(name string) (int32, numericZoneStatus) {
 func resolveMakeTimestamptzZone(env *Environment, name string) (zoneRef, error) {
 	if len(name) > 0 && name[0] >= '0' && name[0] <= '9' {
 		return zoneRef{}, newError(InvalidParameterValue,
-			fmt.Sprintf("invalid input syntax for type numeric time zone: %q", name))
+			fmt.Sprintf("invalid input syntax for type numeric time zone: \"%s\"", name))
 	}
 	switch off, status := decodeNumericZone(name); status {
 	case numericZoneOK:
 		return zoneRef{Fixed: true, Off: off}, nil
 	case numericZoneOverflow:
 		return zoneRef{}, newError(InvalidParameterValue,
-			fmt.Sprintf("numeric time zone %q out of range", name))
+			fmt.Sprintf("numeric time zone \"%s\" out of range", name))
 	}
 	zr, ok := env.resolveZone(name)
 	if !ok {
-		return zoneRef{}, newError(InvalidParameterValue, fmt.Sprintf("time zone %q not recognized", name))
+		return zoneRef{}, newError(InvalidParameterValue, fmt.Sprintf("time zone \"%s\" not recognized", name))
 	}
 	return zr, nil
 }

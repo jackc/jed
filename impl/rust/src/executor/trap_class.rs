@@ -227,7 +227,7 @@ fn integer_divisor_proven(d: &RExpr) -> bool {
         return true;
     }
     estimator_value(d)
-        .is_some_and(|v| matches!(v.as_ref(), RExpr::ConstInt(n) if *n != 0 && *n != -1))
+        .is_some_and(|v| matches!(v.as_ref(), RExpr::ConstInt(n, _) if *n != 0 && *n != -1))
 }
 
 /// Both the text and bytea windows trap only on a negative length.
@@ -235,7 +235,7 @@ fn substring_length_proven(args: &[RExpr]) -> bool {
     args.len() == 2
         || estimator_value(&args[2]).is_some_and(|v| match v.as_ref() {
             RExpr::ConstNull => true,
-            RExpr::ConstInt(n) => *n >= 0,
+            RExpr::ConstInt(n, _) => *n >= 0,
             _ => false,
         })
 }

@@ -416,12 +416,12 @@ impl Engine {
                 },
             ));
         }
-        let (table_name, table_pos, alias, returning, base_is_old, stmt): (
+        let (table_name, table_pos, alias, returning, kind, stmt): (
             &str,
             SrcPos,
             Option<&str>,
             &Option<ReturningClause>,
-            bool,
+            ReturningKind,
             DmStmt,
         ) = match body {
             CteBody::Insert(ins) => (
@@ -429,23 +429,23 @@ impl Engine {
                 ins.table_pos,
                 ins.alias.as_deref(),
                 &ins.returning,
-                false,
+                ReturningKind::insert(ins.on_conflict.as_ref()),
                 DmStmt::Insert(ins.clone()),
             ),
             CteBody::Update(upd) => (
                 &upd.table,
                 upd.table_pos,
-                None,
+                upd.alias.as_deref(),
                 &upd.returning,
-                false,
+                ReturningKind::Update,
                 DmStmt::Update(upd.clone()),
             ),
             CteBody::Delete(del) => (
                 &del.table,
                 del.table_pos,
-                None,
+                del.alias.as_deref(),
                 &del.returning,
-                true,
+                ReturningKind::Delete,
                 DmStmt::Delete(del.clone()),
             ),
             CteBody::Merge(_) => unreachable!("a MERGE body returned above"),
@@ -495,8 +495,7 @@ impl Engine {
                 ))
             }
             Some(returning) => {
-                let mut scope =
-                    Scope::returning(self, tdef, base_is_old, returning, vw.as_ref(), alias)?;
+                let mut scope = Scope::returning(self, tdef, kind, returning, vw.as_ref(), alias)?;
                 scope.ctes = bindings;
                 let (_, names, types, derivs, typmods) =
                     resolve_projections(&scope, &returning.items, &mut AggCtx::Forbidden, ptypes)?;
@@ -1372,6 +1371,8 @@ impl Engine {
         // the LEFT operand's (PostgreSQL).
         // A mismatch is located at the right operand's column (PostgreSQL's select_common_type).
         let width = lhs.column_types().len();
+        let lhs_items = WrittenItems::planned(&so.lhs, &lhs);
+        let rhs_items = WrittenItems::planned(&so.rhs, &rhs);
         let mut convert: Option<SetopConverts> = None;
         let mut column_types: Vec<ResolvedType> = Vec::with_capacity(width);
         for (i, (l, r)) in lhs
@@ -1381,7 +1382,7 @@ impl Engine {
             .enumerate()
         {
             let (t, lc, rc) =
-                self.unify_setop_arms(so.op, &so.lhs, &so.rhs, i, l, r, parent, ptypes)?;
+                self.unify_setop_arms(so.op, [lhs_items, rhs_items], i, l, r, parent, ptypes)?;
             if !matches!(lc, SetopConvert::None) || !matches!(rc, SetopConvert::None) {
                 let c = convert.get_or_insert_with(|| SetopConverts {
                     lhs: (0..width).map(|_| SetopConvert::None).collect(),
@@ -1397,8 +1398,7 @@ impl Engine {
         if !(so.op == SetOpKind::Union && so.all) {
             // PostgreSQL reports a missing equality operator at the left operand's column.
             for (i, t) in column_types.iter().enumerate() {
-                require_setop_equality(t)
-                    .map_err(|e| e.with_position(output_column_location(&so.lhs, i).0))?;
+                require_setop_equality(t).map_err(|e| e.with_position(lhs_items.location(i).0))?;
             }
         }
         let column_names = lhs.column_names().to_vec();
@@ -1474,8 +1474,8 @@ impl Engine {
         })
     }
 
-    /// Unify output column `i` of a set operation's arms — `lhs` and `rhs`, planned to the column
-    /// types `l` and `r` — into the column's type, with each arm's conversion to it: host-types.md
+    /// Unify output column `i` of a set operation's two `arms`, planned to the column types `l` and
+    /// `r`, into the column's type, with each arm's conversion to it: host-types.md
     /// §5.3 when a host-registered type or a bare string literal column takes part
     /// ([`Self::unify_host_setop_column`]), else the built-in rule (grammar.md §25), a mismatch
     /// located at the right arm's column (PostgreSQL's select_common_type). A recursive CTE unifies
@@ -1484,8 +1484,7 @@ impl Engine {
     pub(crate) fn unify_setop_arms<'a>(
         &'a self,
         op: SetOpKind,
-        lhs: &QueryExpr,
-        rhs: &QueryExpr,
+        arms: [WrittenItems; 2],
         i: usize,
         l: &ResolvedType,
         r: &ResolvedType,
@@ -1494,19 +1493,15 @@ impl Engine {
     ) -> Result<(ResolvedType, SetopConvert, SetopConvert)> {
         // A host-registered type among the two columns unifies by select_common_type, each arm's
         // values converted to it at execution (host-types.md §5.3).
-        if let Some(u) = self.unify_host_setop_column(op, lhs, rhs, i, l, r, parent, ptypes)? {
+        if let Some(u) = self.unify_host_setop_column(op, arms, i, l, r, parent, ptypes)? {
             return Ok(u);
         }
         // A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is
         // skipped by select_common_type — bpchar.md §5).
-        if *l == ResolvedType::Text
-            && *r == ResolvedType::Bpchar
-            && output_column_is_string_literal(lhs, i)
-        {
+        if *l == ResolvedType::Text && *r == ResolvedType::Bpchar && arms[0].is_string_literal(i) {
             return Ok((r.clone(), SetopConvert::None, SetopConvert::None));
         }
-        let t = unify_setop_column(l, r, op)
-            .map_err(|e| e.with_position(output_column_location(rhs, i).0))?;
+        let t = unify_setop_column(l, r, op).map_err(|e| e.with_position(arms[1].location(i).0))?;
         Ok((t, SetopConvert::None, SetopConvert::None))
     }
 
@@ -1519,8 +1514,7 @@ impl Engine {
     fn unify_host_setop_column<'a>(
         &'a self,
         op: SetOpKind,
-        lhs: &QueryExpr,
-        rhs: &QueryExpr,
+        arms: [WrittenItems; 2],
         i: usize,
         l: &ResolvedType,
         r: &ResolvedType,
@@ -1529,10 +1523,9 @@ impl Engine {
     ) -> Result<Option<(ResolvedType, SetopConvert, SetopConvert)>> {
         let types = [l.clone(), r.clone()];
         let literal = [
-            *l == ResolvedType::Text && output_column_is_string_literal(lhs, i),
-            *r == ResolvedType::Text && output_column_is_string_literal(rhs, i),
+            *l == ResolvedType::Text && arms[0].is_string_literal(i),
+            *r == ResolvedType::Text && arms[1].is_string_literal(i),
         ];
-        let arms = [lhs, rhs];
         if !select_common_applies(&types, Some(&literal)) {
             // With no host-registered type, a literal column beside a string-native, enum, array
             // or range column is read as that type (types.md §5): resolved here, its error located
@@ -1548,7 +1541,8 @@ impl Engine {
                 let mut scope = Scope::empty(self);
                 scope.parent = parent;
                 scope.allow_subquery = true;
-                let item = output_column_unknown_item(arms[k], i)
+                let item = arms[k]
+                    .unknown_item(i)
                     .expect("a literal column is a select item");
                 let mut agg = AggCtx::Forbidden;
                 let (node, _) =
@@ -1579,7 +1573,7 @@ impl Engine {
                 )
             };
             f.err(setop_name(op), &mismatch)
-                .with_position(output_column_location(arms[f.at], i).0)
+                .with_position(arms[f.at].location(i).0)
         })?;
         let mut conv = [SetopConvert::None, SetopConvert::None];
         for (k, t) in types.iter().enumerate() {
@@ -1592,7 +1586,8 @@ impl Engine {
                         let mut scope = Scope::empty(self);
                         scope.parent = parent;
                         scope.allow_subquery = true;
-                        let item = output_column_unknown_item(arms[k], i)
+                        let item = arms[k]
+                            .unknown_item(i)
                             .expect("a literal column is a select item");
                         let mut agg = AggCtx::Forbidden;
                         adapt_literal_to_common(&scope, &item.expr, &common, &mut agg, ptypes)
@@ -1603,7 +1598,7 @@ impl Engine {
                 } else if let ResolvedType::Host(h) = &common {
                     // The literal is read at execution; a malformed one is reported here, at the
                     // literal.
-                    if let Some(item) = output_column_unknown_item(arms[k], i) {
+                    if let Some(item) = arms[k].unknown_item(i) {
                         host_literal_const(&Scope::empty(self), h, &item.expr, Some(ptypes))?;
                     }
                     conv[k] = SetopConvert::Input(h.clone());
@@ -1665,6 +1660,7 @@ impl Engine {
             sub_rels: Vec::new(),
             star: None,
             storage_collation: false,
+            view_body: false,
             subquery_derivs: Default::default(),
             bindings: None,
             host_probes: Default::default(),
@@ -2036,82 +2032,6 @@ fn apply_setop_converts(
         }
     }
     Ok(())
-}
-
-/// Whether output column `i` of an `INSERT ... SELECT` source is a bare string literal that
-/// PostgreSQL leaves `unknown` for the target column to type (see [`output_column_unknown_item`];
-/// spec/design/grammar.md §24).
-pub(crate) fn output_column_is_string_literal(q: &QueryExpr, i: usize) -> bool {
-    output_column_unknown_item(q, i)
-        .is_some_and(|item| matches!(item.expr, Expr::Literal(Literal::Text(_), _)))
-}
-
-/// The text and location of output column `i` of an `INSERT ... SELECT` source when it is a bare
-/// string literal that the target column types (spec/design/grammar.md §24).
-pub(crate) fn output_column_string_literal(q: &QueryExpr, i: usize) -> Option<(&str, u32)> {
-    match &output_column_unknown_item(q, i)?.expr {
-        Expr::Literal(Literal::Text(s), loc) => Some((s.as_str(), loc.0)),
-        _ => None,
-    }
-}
-
-/// The bare parameter (its 1-based number) of output column `i` of an `INSERT ... SELECT` source
-/// that the target column types (spec/design/api.md §5) — the same positions where a string literal
-/// adapts ([`output_column_unknown_item`]).
-pub(crate) fn output_column_param(q: &QueryExpr, i: usize) -> Option<u32> {
-    match output_column_unknown_item(q, i)?.expr {
-        Expr::Param(n, _) => Some(n),
-        _ => None,
-    }
-}
-
-/// The select item of output column `i` of an `INSERT ... SELECT` source where PostgreSQL leaves an
-/// untyped item (a string literal or a bare parameter) `unknown` for the target column to type: an
-/// item of a plain SELECT's list (also under a nested WITH) that no ORDER BY or GROUP BY key names by
-/// ordinal or alias. A set operation, a `VALUES` query, `SELECT DISTINCT`, or a sort/grouping key on
-/// the item resolves it to text first (spec/design/grammar.md §24).
-fn output_column_unknown_item(q: &QueryExpr, i: usize) -> Option<&crate::ast::SelectItem> {
-    match q {
-        QueryExpr::Select(s) if !s.distinct => {
-            let SelectItems::Items(items) = &s.items else {
-                return None;
-            };
-            let item = items.get(i)?;
-            let ordinal = i as i64 + 1;
-            let names_item = |e: &Expr| match e {
-                Expr::Literal(Literal::Int(n), _) => *n == ordinal,
-                Expr::Column(c, _) => item.alias.as_deref() == Some(c.as_str()),
-                _ => false,
-            };
-            let sorted = s.order_by.iter().any(|k| {
-                k.ordinal == Some(ordinal)
-                    || (k.ordinal.is_none()
-                        && k.expr.is_none()
-                        && k.qualifier.is_none()
-                        && item.alias.as_deref() == Some(k.column.as_str()))
-            });
-            let mut grouped = false;
-            for g in &s.group_by {
-                g.for_each_expr(&mut |e| grouped |= names_item(e));
-            }
-            (!sorted && !grouped).then_some(item)
-        }
-        QueryExpr::With(w) => output_column_unknown_item(&w.body, i),
-        QueryExpr::Select(_) | QueryExpr::SetOp(_) => None,
-    }
-}
-
-/// The location of a query's output column `i` — a set-operation operand, an `INSERT … SELECT`
-/// source (spec/design/error-fields.md §10.2):
-/// the select-list expression of a plain `SELECT`; unknown for a `*` list or any other operand.
-pub(crate) fn output_column_location(q: &QueryExpr, i: usize) -> SrcPos {
-    match q {
-        QueryExpr::Select(s) => match &s.items {
-            SelectItems::Items(items) => items.get(i).map_or(SrcPos::NONE, |it| it.expr.location()),
-            SelectItems::All(_) => SrcPos::NONE,
-        },
-        QueryExpr::SetOp(_) | QueryExpr::With(_) => SrcPos::NONE,
-    }
 }
 
 /// Whether a recursive UNION keeps `row` — no row of `result` equals it — indexing the position it

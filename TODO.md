@@ -32,6 +32,17 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 - [x] **Scalar string functions.** → [string-functions.md](spec/design/string-functions.md)
   - [ ] _follow-on:_ full-Unicode `initcap` word classification and non-ASCII titlecasing.
+- [x] **PostgreSQL syntax gaps: joined `UPDATE` / `DELETE`, `TRUNCATE`, `FETCH FIRST`, bitwise
+  operators.** → [grammar.md](spec/design/grammar.md)
+  - [ ] _follow-on (S):_ `FETCH FIRST … WITH TIES` (`0A000` today; grammar.md §9).
+  - [ ] _follow-on (S):_ a general expression as the `LIMIT` / `OFFSET` count (grammar.md §9).
+  - [ ] _follow-on (S):_ domain defaults PostgreSQL applies and jed does not: `DEFAULT NULL` on a domain column
+    should override the domain's default, and a write through a view should use the view column's.
+  - [ ] _follow-on (S):_ a virtual generated column's expansion still matches the reading query's `GROUP BY`
+    expressions by text, a wrong result under a column alias list: `SELECT v FROM w AS z(id, p, v, a) GROUP BY
+    id, a * 2` over `b = a * 2` reads the alias's `a` (generated-columns.md §5.2). All cores together.
+  - [ ] _follow-on (S):_ `RENAME COLUMN` fails (`42601`) when the column is named like a keyword its table's
+    stored expressions use (`"end"` beside a `CASE`), and a quoted type name ending in `[]` reads as an array.
 - [ ] **Literal and cast follow-ons after PG-typed integer literals** (builtin-registration.md §8
   items 16–17). Each differs from PostgreSQL and was outside those decisions:
   - integer widths stay interchangeable in an `unnest(record[])` column-definition list

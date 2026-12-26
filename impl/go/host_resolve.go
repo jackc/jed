@@ -568,17 +568,16 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 // symbols it chooses among by cost; 0 for one an operand type alone selects (`||`, containment).
 func builtinOperatorCost(op binaryOp, params *paramTypes) int {
 	switch op {
-	case opAdd, opSub, opMul, opDiv, opMod:
+	case opAdd, opSub, opMul, opDiv, opMod, opBitAnd, opBitOr, opBitXor, opStrictlyLeft, opStrictlyRight:
 		return params.operatorCost
 	}
 	return 0
 }
 
 // resolveGenericOperator resolves a generic operator (grammar.md §4): `lhs SYMBOL rhs`, or the prefix
-// form `SYMBOL rhs` when lhs is nil. No built-in operator uses a generic symbol, so an infix one
-// resolves against the host operators registered for it (extensibility.md §4.2.2) and is otherwise
-// PostgreSQL's 42883 naming the operand types; no registration names a prefix operator, so a prefix
-// one is always 42883.
+// form `SYMBOL rhs` when lhs is nil. No built-in operator uses the symbol (`~` as a prefix is
+// resolveBuiltinPrefix's), so it resolves against the host operators registered for it
+// (extensibility.md §4.2.2) and is otherwise PostgreSQL's 42883 naming the operand types.
 func resolveGenericOperator(s *scope, sym string, lhs *exprNode, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	if lhs == nil {
 		if reg := hostRegistryOf(s); reg != nil && len(reg.prefixOperatorsFor(sym)) > 0 {

@@ -4,6 +4,14 @@
 
 use super::*;
 
+/// An index a `DROP INDEX` resolved: the database that owns it (`main`, `temp` or an attachment),
+/// its table's key and its definition.
+struct DropIndexTarget {
+    scope: String,
+    table_key: String,
+    def: IndexDef,
+}
+
 /// ALTER may change an expression's result type. Apply the CREATE INDEX gate on re-resolution too.
 fn index_expr_key_type(rt: &ResolvedType, gist: bool) -> Result<Type> {
     // A host opclass can encode its own bound without a B-tree key.
@@ -1621,6 +1629,10 @@ impl Engine {
             Statement::Update(upd) => self.execute_update(upd, params, CteCtx::empty()),
             Statement::Delete(del) => self.execute_delete(del, params, CteCtx::empty()),
             Statement::Merge(m) => self.execute_merge(m, params, CteCtx::empty()),
+            Statement::Truncate(t) => {
+                reject_params_for_ddl(params)?;
+                self.execute_truncate(t)
+            }
             // EXPLAIN renders the inner statement's plan (spec/design/explain.md): plain EXPLAIN is
             // plan-only, EXPLAIN ANALYZE runs the inner and reports its actual cost + row count.
             Statement::Explain {
@@ -2086,13 +2098,13 @@ impl Engine {
                     Some(d) => (None, self.build_domain_default(&ty, &def.name, d)?, None),
                     None => (None, None, None),
                 }
-            } else if ty.is_composite() || ty.is_enum() || ty.is_host() {
-                // An enum column's DEFAULT is likewise always an expression default (enum.md §4).
-                // A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) —
-                // a `ROW(…)`, a record_in string, a same-typed expression — validated against the
-                // column's type now and evaluated per applied row. A bare `DEFAULT NULL` is the same
-                // as no default (PostgreSQL stores none for it), so it records nothing. A host
-                // column's bare literal DEFAULT is a constant default (host_const_default).
+            } else if !matches!(ty, Type::Scalar(_)) {
+                // The DEFAULT of a composite, array, range (constraints.md §2) or enum (enum.md §4)
+                // column is always an EXPRESSION default — a constructor, an input-syntax string, a
+                // same-typed expression — validated against the column's type now and evaluated per
+                // applied row. A bare `DEFAULT NULL` is the same as no default (PostgreSQL stores
+                // none for it), so it records nothing. A host column's bare literal DEFAULT is a
+                // constant default (host_const_default).
                 let host_const = match &def.default {
                     Some(d) => self.host_const_default(&ty, temporal, &def.name, d)?,
                     None => None,
@@ -2106,22 +2118,6 @@ impl Engine {
                     ),
                     _ => (None, None, None),
                 }
-            } else if ty.is_array() || ty.is_range() {
-                // A DEFAULT on an array- or range-typed column is not supported this slice
-                // (array.md §12 / ranges.md §8), except a bare `DEFAULT NULL`: it is the same as no
-                // default (PostgreSQL stores none for it), so it records nothing.
-                if def
-                    .default
-                    .as_ref()
-                    .is_some_and(|d| !is_bare_null_default(d))
-                {
-                    return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        "a DEFAULT on a composite-, array-, or range-typed column is not supported yet"
-                            .to_string(),
-                    ));
-                }
-                (None, None, None)
             } else {
                 let sty = ty.scalar();
                 match &def.default {
@@ -3263,7 +3259,10 @@ impl Engine {
                         format!("relation already exists: {new_name}"),
                     ));
                 }
-                self.rewrite_table_expressions(&mut table, None, Some(&new_name))?;
+                let old_name = table.name.clone();
+                rewrite_stored_expressions(&mut table, |text, columns| {
+                    crate::parser::rewrite_table_qualifier(text, columns, &old_name, &new_name)
+                })?;
                 view_change = Some(ViewAlterChange::RenameRelation(new_name.clone()));
                 table.name = new_name;
                 rename_table = true;
@@ -3281,7 +3280,10 @@ impl Engine {
                         format!("column already exists: {new}"),
                     ));
                 }
-                self.rewrite_table_expressions(&mut table, Some((&old, &new)), None)?;
+                let table_name = table.name.clone();
+                rewrite_stored_expressions(&mut table, |text, columns| {
+                    crate::parser::rewrite_column_identifier(text, &table_name, columns, &old, &new)
+                })?;
                 view_change = Some(ViewAlterChange::RenameColumn {
                     ordinal: ci,
                     new: new.clone(),
@@ -3389,6 +3391,13 @@ impl Engine {
                             temp_scope,
                             attachment_scope,
                         )?;
+                        // A column that takes the table's name captures `(t)` in a stored expression.
+                        if col.name == table.name {
+                            let table_name = table.name.clone();
+                            rewrite_stored_expressions(&mut table, |text, columns| {
+                                crate::parser::qualify_whole_row_fields(text, &table_name, columns)
+                            })?;
+                        }
                         table.columns.push(col.clone());
                         let added_primary_key = col.primary_key;
                         // generated-columns.md §2.2.
@@ -4851,18 +4860,27 @@ impl Engine {
                             }
                             // Without USING, convert to the unbounded base first. The assignment
                             // node checks the length before any character can be lost (alter.md
-                            // §3.3). A retained default is checked at its normal store site.
-                            let assign_length = using.is_none()
-                                && target.domain.is_none()
-                                && target.varchar_len.is_some();
-                            let type_mod = if assign_length { None } else { type_mod };
+                            // §3.3), a domain's own checks following it (domain.md §3). A retained
+                            // default is checked at its normal store site, with USING too.
+                            let erased = self.read_snap().erase_decl(&type_name, &type_mod)?;
+                            let has_length = target.varchar_len.is_some();
+                            let unbounded = match &erased {
+                                Some(er) => er.type_name.clone(),
+                                None => type_name.clone(),
+                            };
+                            let assign_length = has_length && using.is_none();
+                            let (cast_type, cast_mod) = if assign_length {
+                                (unbounded.clone(), None)
+                            } else {
+                                (type_name.clone(), type_mod.clone())
+                            };
                             let source = using.unwrap_or_else(|| {
                                 Expr::Column(table.columns[ci].name.clone(), SrcPos::NONE)
                             });
                             let cast = Expr::Cast {
                                 inner: Box::new(source),
-                                type_name: type_name.clone(),
-                                type_mod: type_mod.clone(),
+                                type_name: cast_type,
+                                type_mod: cast_mod,
                                 pos: SrcPos::NONE,
                                 cast_pos: SrcPos::NONE,
                                 type_pos: SrcPos::NONE,
@@ -4882,11 +4900,20 @@ impl Engine {
                                 )));
                             }
                             let value = if assign_length {
-                                RExpr::AssignCoerce {
+                                let value = RExpr::AssignCoerce {
                                     inner: Box::new(value),
                                     col_type: Box::new(snap.resolve_col_type(&target.ty)),
                                     typmod: Typmod::of_column(&target),
                                     column: target.name.clone(),
+                                };
+                                match (&erased, self.column_domain_plan(&target)?) {
+                                    (Some(er), Some(plan)) => RExpr::DomainCoerce {
+                                        inner: Box::new(value),
+                                        plan,
+                                        label: Some(er.domain.type_text()),
+                                        base: None,
+                                    },
+                                    _ => value,
                                 }
                             } else {
                                 value
@@ -4916,17 +4943,17 @@ impl Engine {
                                 // A domain target converts the constant to its erased base: the
                                 // domain's constraints apply when the default is applied, not now
                                 // (domain.md §4).
-                                let (default_type, default_mod) =
-                                    match self.read_snap().erase_decl(&type_name, &type_mod)? {
-                                        Some(er) => (er.type_name, er.type_mod),
-                                        None => (type_name.clone(), type_mod),
-                                    };
+                                let default_mod = match &erased {
+                                    _ if has_length => None,
+                                    Some(er) => er.type_mod.clone(),
+                                    None => type_mod.clone(),
+                                };
                                 let default_cast = Expr::Cast {
                                     inner: Box::new(Expr::Column(
                                         old_column.name.clone(),
                                         SrcPos::NONE,
                                     )),
-                                    type_name: default_type,
+                                    type_name: unbounded.clone(),
                                     type_mod: default_mod,
                                     pos: SrcPos::NONE,
                                     cast_pos: SrcPos::NONE,
@@ -4952,9 +4979,18 @@ impl Engine {
                                 let mut default_meter = self.session.new_meter();
                                 let converted = node.eval(&[default], &env, &mut default_meter)?;
                                 prep_cost += default_meter.accrued;
-                                if target.ty.is_enum() || target.domain.is_some() || assign_length {
+                                if target.ty.is_enum()
+                                    || matches!(
+                                        target.ty,
+                                        Type::Composite(_) | Type::Array(_) | Type::Range(_)
+                                    )
+                                    || target.domain.is_some()
+                                    || has_length
+                                {
                                     // Keep a literal expression when assignment must still check
-                                    // the length, as for an enum or domain (enum.md §4, domain.md §7).
+                                    // the length, as for an enum, a container (whose default is
+                                    // always an expression, constraints.md §2) or a domain
+                                    // (enum.md §4, domain.md §7).
                                     if !matches!(converted, Value::Null) {
                                         let expr_text = converted.sql_literal();
                                         let expr = crate::parser::parse_expression(&expr_text)?;
@@ -4975,48 +5011,34 @@ impl Engine {
                                         &old_column.name,
                                     ));
                                 }
-                                let default_cast = Expr::Cast {
-                                    inner: Box::new(default.expr),
-                                    type_name: type_name.clone(),
-                                    type_mod: type_mod.clone(),
-                                    pos: SrcPos::NONE,
-                                    cast_pos: SrcPos::NONE,
-                                    type_pos: SrcPos::NONE,
-                                    noop: Default::default(),
+                                let (default_type, default_mod) = if has_length {
+                                    (&unbounded, None)
+                                } else {
+                                    (&type_name, type_mod.clone())
                                 };
+                                // An array, range or composite written as a string literal is read
+                                // as the old type first, bare, when the base type changes.
+                                let string_literal =
+                                    matches!(default.expr, Expr::Literal(Literal::Text(_), _));
+                                let container = matches!(
+                                    old_column.ty,
+                                    Type::Array(_) | Type::Range(_) | Type::Composite(_)
+                                );
+                                let default =
+                                    if string_literal && container && old_column.ty != target.ty {
+                                        default_as(default, &old_column.ty.canonical_name(), None)?
+                                    } else {
+                                        default
+                                    };
+                                let default = default_as(default, default_type, default_mod)?;
                                 resolve(
                                     &Scope::empty(self),
-                                    &default_cast,
+                                    &default.expr,
                                     None,
                                     &mut AggCtx::Forbidden,
                                     &mut ParamTypes::default(),
                                 )?;
-                                let type_sql = match type_mod {
-                                    Some(m) => {
-                                        let r = m.render();
-                                        if r.starts_with(' ') {
-                                            format!("{type_name}{r}")
-                                        } else {
-                                            format!("{type_name} {r}")
-                                        }
-                                    }
-                                    None => type_name.clone(),
-                                };
-                                // The text is the canonical token rendering of the
-                                // cast (format.md "Check-expression text"), as a DEFAULT
-                                // written that way stores it: `cast ( … as numeric )`.
-                                let cast_text =
-                                    format!("CAST ( {} AS {} )", default.expr_text, type_sql);
-                                let cast_tokens = crate::lexer::lex(&cast_text)?;
-                                target.default_expr = Some(DefaultExpr {
-                                    // Every token but the closing `Eof`.
-                                    expr_text: crate::parser::render_tokens(
-                                        &cast_tokens[..cast_tokens.len() - 1],
-                                    ),
-                                    expr: default_cast,
-                                    unparsed: false,
-                                    host_deps: Vec::new(),
-                                });
+                                target.default_expr = Some(default);
                             }
                             if old_column.identity.is_some() {
                                 let old_dtype = SeqDataType::for_scalar(old_column.ty.scalar())
@@ -5826,61 +5848,12 @@ impl Engine {
         })
     }
 
-    fn rewrite_table_expressions(
-        &self,
-        table: &mut Table,
-        column: Option<(&str, &str)>,
-        rename: Option<&str>,
-    ) -> Result<()> {
-        // A rename rewrites every stored expression's text, which needs its tokens to parse
-        // (spec/design/unparsable-definitions.md §3.2–§3.4).
-        table.unparsed_error(true)?;
-        let table_name = table.name.clone();
-        let rewrite = |text: &str| match column {
-            Some((old, new)) => {
-                crate::parser::rewrite_column_identifier(text, &table_name, old, new)
-            }
-            None => crate::parser::rewrite_table_qualifier(text, &table_name, rename.unwrap()),
-        };
-        for c in &mut table.checks {
-            let (text, expr) = rewrite(&c.expr_text)?;
-            c.expr_text = text;
-            c.expr = expr;
-        }
-        for c in &mut table.columns {
-            if let Some(d) = &mut c.default_expr {
-                let (text, expr) = rewrite(&d.expr_text)?;
-                d.expr_text = text;
-                d.expr = expr;
-            }
-            if let Some(g) = &mut c.generated {
-                let (text, expr) = rewrite(&g.expr_text)?;
-                g.expr_text = text;
-                g.expr = expr;
-            }
-        }
-        for i in &mut table.indexes {
-            for k in &mut i.keys {
-                if let IndexKey::Expr(e) = k {
-                    let (text, expr) = rewrite(&e.expr_text)?;
-                    e.expr_text = text;
-                    e.expr = expr;
-                }
-            }
-            if let Some(p) = &mut i.predicate {
-                let (text, expr) = rewrite(&p.expr_text)?;
-                p.expr_text = text;
-                p.expr = expr;
-            }
-        }
-        Ok(())
-    }
-
-    /// Validate a composite column's DEFAULT (composite.md §12) and keep it as an EXPRESSION default:
-    /// the structural pre-walk (no column reference, subquery, …), then resolution against an empty
-    /// scope by the column assignment rule — a `ROW(…)` coerces field-by-field, a string literal
-    /// parses through record_in now (22P02 at CREATE, as in PostgreSQL), a bare NULL field adapts —
-    /// so a bad default fails at DDL time. Every application re-evaluates it per row.
+    /// Validate a composite, array, range, enum or host column's DEFAULT (constraints.md §2) and keep
+    /// it as an EXPRESSION default: the structural pre-walk (no column reference, subquery, …), then
+    /// resolution against an empty scope by the column assignment rule — a `ROW(…)` coerces
+    /// field-by-field, a string literal parses through the type's input now (22P02 / 22000 at CREATE,
+    /// as in PostgreSQL), a bare NULL field adapts — so a bad default fails at DDL time. Every
+    /// application re-evaluates it per row.
     fn build_container_default(
         &self,
         ty: &Type,
@@ -5907,8 +5880,7 @@ impl Engine {
 
     /// The DEFAULT of a domain-typed column, or of a domain itself (spec/design/domain.md §1): always
     /// an expression default over the erased base `ty`, validated as a column expression default and
-    /// applied (then checked) per row. A bare `DEFAULT NULL` is no default; a DEFAULT on an array or
-    /// range base is `0A000`, as on an array or range column.
+    /// applied (then checked) per row. A bare `DEFAULT NULL` is no default.
     pub(crate) fn build_domain_default(
         &self,
         ty: &Type,
@@ -5919,7 +5891,11 @@ impl Engine {
             return Ok(None);
         }
         match ty {
-            Type::Composite(_) | Type::Enum(_) | Type::Host(_) => {
+            Type::Composite(_)
+            | Type::Enum(_)
+            | Type::Host(_)
+            | Type::Array(_)
+            | Type::Range(_) => {
                 // A bare literal over a built-in's entry converts now, as a constant default does
                 // (the scalar arm below): its conversion error is the DDL's; the text is still
                 // what persists. A literal naming the transaction clock (date's 'today') stays an
@@ -5981,10 +5957,9 @@ impl Engine {
                     host_deps: Vec::new(),
                 }))
             }
-            _ => Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "a DEFAULT on an array- or range-typed column is not supported yet",
-            )),
+            Type::Record(_) => {
+                unreachable!("an anonymous record is never a column type (composite.md §1)")
+            }
         }
     }
 
@@ -6055,23 +6030,17 @@ impl Engine {
         }
         let Type::Scalar(sty) = &col.ty else {
             // A bare `DEFAULT NULL` on a container column is the same as no default (PostgreSQL
-            // stores none for it); a composite column takes an expression default (composite.md
-            // §12); any other container DEFAULT is not supported yet.
+            // stores none for it); any other container DEFAULT is an expression default
+            // (constraints.md §2).
             if let Some(v) = self.host_const_default(&col.ty, col.temporal, &col.name, def)? {
                 return Ok((Some(v), None));
             }
             if is_bare_null_default(def) {
                 return Ok((None, None));
             }
-            if col.ty.is_composite() || col.ty.is_enum() || col.ty.is_host() {
-                return Ok((
-                    None,
-                    Some(self.build_container_default(&col.ty, &col.name, def)?),
-                ));
-            }
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "a DEFAULT on this container type is not supported yet".to_string(),
+            return Ok((
+                None,
+                Some(self.build_container_default(&col.ty, &col.name, def)?),
             ));
         };
         let sty = *sty;
@@ -6396,18 +6365,6 @@ impl Engine {
         } else if col.domain.is_some() {
             if let Some(default) = &def.default {
                 col.default_expr = self.build_domain_default(&col.ty, &col.name, default)?;
-            }
-        } else if col.ty.is_array() || col.ty.is_range() {
-            // A bare `DEFAULT NULL` is the same as no default (see `create_table`).
-            if def
-                .default
-                .as_ref()
-                .is_some_and(|d| !is_bare_null_default(d))
-            {
-                return Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    "a DEFAULT on an array- or range-typed column is not supported yet",
-                ));
             }
         } else if let Some(default) = &def.default {
             let (value, expr) = self.build_alter_default(&col, default)?;
@@ -8018,14 +7975,49 @@ impl Engine {
         Ok(entries)
     }
 
-    /// Run a DROP INDEX (spec/design/indexes.md §2): a table's name is 42809, a missing one
-    /// 42704. A pure catalog edit — zero cost, like DROP TABLE. An unqualified index is resolved along
-    /// the resolution walk (session-local → persistent — temp-tables.md §8); a qualifier names the
-    /// database (`main`, `temp`, or a host attachment — attached-databases.md §3, an unknown one
-    /// 42P01, a read-only attachment 25006). The index is removed from the snapshot that owns it, so
+    /// Run a DROP INDEX (spec/design/indexes.md §2, grammar.md §30): every name is resolved, then
+    /// every index checked for a constraint that needs it, before any is dropped. A pure catalog
+    /// edit — zero cost, like DROP TABLE. Each index is removed from the snapshot that owns it, so
     /// dropping a temp table's index makes zero file writes.
     pub(crate) fn execute_drop_index(&mut self, di: DropIndex) -> Result<Outcome> {
-        let scope = match di.db.as_deref() {
+        let mut targets: Vec<DropIndexTarget> = Vec::new();
+        for (db, name) in &di.names {
+            let Some(t) = self.resolve_drop_index(db.as_deref(), name, di.if_exists)? else {
+                continue;
+            };
+            let listed = |o: &DropIndexTarget| o.scope == t.scope && o.def.name == t.def.name;
+            if !targets.iter().any(listed) {
+                targets.push(t);
+            }
+        }
+        for t in &targets {
+            self.check_index_owner(t, &targets)?;
+        }
+        for t in &targets {
+            let snap = match t.scope.as_str() {
+                "temp" => self.temp_working_mut(),
+                "main" => self.working_mut(),
+                other => self.attach_write_snap(other),
+            };
+            snap.remove_index(&t.table_key, &t.def.name);
+        }
+        Ok(Outcome::Statement {
+            cost: 0,
+            rows_affected: None,
+        })
+    }
+
+    /// Resolve one `DROP INDEX` name: a table's, view's or sequence's name is 42809, a missing one 42704 (`None`
+    /// under `IF EXISTS`). An unqualified index is resolved along the resolution walk (session-local
+    /// → persistent — temp-tables.md §8); a qualifier names the database (`main`, `temp`, or a host
+    /// attachment — attached-databases.md §3, an unknown one 42P01, a read-only attachment 25006).
+    fn resolve_drop_index(
+        &self,
+        db: Option<&str>,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<Option<DropIndexTarget>> {
+        let scope = match db {
             Some(q) => {
                 self.check_attachment_writable(Some(q))?;
                 if q != "main" && q != "temp" && self.attach_read_snap(q).is_none() {
@@ -8036,58 +8028,54 @@ impl Engine {
                 }
                 q.to_string()
             }
-            None if self.is_temp_index(&di.name) => "temp".to_string(),
+            None if self.is_temp_index(name) => "temp".to_string(),
             None => "main".to_string(),
         };
+        let snap = self.snap_for_scope(&scope).expect("scope validated above");
         // Unqualified, `table` covers both implicit scopes, so DROP INDEX naming a table is 42809
         // regardless of kind; qualified, only the named database's relations count.
-        let not_index = match di.db.as_deref() {
-            None => self.table(&di.name).is_some() || self.is_view(&di.name),
+        let not_index = match db {
+            None => {
+                self.table(name).is_some() || self.is_view(name) || self.sequence(name).is_some()
+            }
             Some(_) => {
-                let snap = self.snap_for_scope(&scope).expect("scope validated above");
-                snap.table(&di.name).is_some() || snap.view(&di.name).is_some()
+                snap.table(name).is_some()
+                    || snap.view(name).is_some()
+                    || snap.sequence(name).is_some()
             }
         };
         if not_index {
             return Err(EngineError::new(
                 SqlState::WrongObjectType,
-                format!("{} is not an index", di.name),
+                format!("{name} is not an index"),
             ));
         }
-        let name_key = di.name.to_string();
-        let found = self
-            .snap_for_scope(&scope)
-            .expect("scope validated above")
-            .find_index(&di.name)
-            .map(|(table_key, def)| (table_key.to_string(), def.clone()));
-        let Some((table_key, def)) = found else {
-            return Err(EngineError::new(
+        match snap.find_index(name) {
+            Some((table_key, def)) => Ok(Some(DropIndexTarget {
+                table_key: table_key.to_string(),
+                def: def.clone(),
+                scope,
+            })),
+            None if if_exists => Ok(None),
+            None => Err(EngineError::new(
                 SqlState::UndefinedObject,
-                format!("index does not exist: {}", di.name),
-            ));
-        };
-        self.check_index_owner(&scope, &table_key, &def)?;
-        let snap = match scope.as_str() {
-            "temp" => self.temp_working_mut(),
-            "main" => self.working_mut(),
-            other => {
-                let other = other.to_string();
-                self.attach_write_snap(&other)
-            }
-        };
-        snap.remove_index(&table_key, &name_key);
-        Ok(Outcome::Statement {
-            cost: 0,
-            rows_affected: None,
-        })
+                format!("index does not exist: {name}"),
+            )),
+        }
     }
 
     /// Refuse a `DROP INDEX` of an index a constraint owns — a UNIQUE constraint's backing index or
     /// an EXCLUDE constraint's (spec/design/constraints.md §5.5, gist.md §7). 2BP01, matching
     /// PostgreSQL's "cannot drop index … because constraint … requires it"; `ALTER TABLE … DROP
     /// CONSTRAINT` drops both.
-    fn check_index_owner(&self, scope: &str, table_key: &str, def: &IndexDef) -> Result<()> {
-        let Some(t) = self.snap_for_scope(scope).and_then(|s| s.table(table_key)) else {
+    fn check_index_owner(
+        &self,
+        target: &DropIndexTarget,
+        targets: &[DropIndexTarget],
+    ) -> Result<()> {
+        let def = &target.def;
+        let snap = self.snap_for_scope(&target.scope);
+        let Some(t) = snap.and_then(|s| s.table(&target.table_key)) else {
             return Ok(());
         };
         let mut owner: Option<&str> = def.is_unique_constraint().then_some(&*def.name);
@@ -8097,7 +8085,7 @@ impl Engine {
             }
         }
         let Some(owner) = owner else {
-            return self.check_index_fk_dependents(scope, t, def);
+            return self.check_index_fk_dependents(target, t, targets);
         };
         Err(EngineError::new(
             SqlState::DependentObjectsStillExist,
@@ -8118,8 +8106,14 @@ impl Engine {
     /// another unique index still covers the same set — a documented divergence from PostgreSQL,
     /// which binds the FK to one index and refuses dropping that one even when a twin exists
     /// (§5.5). An FK never crosses domains (temp-tables.md §8), so only the index's own domain is
-    /// scanned.
-    fn check_index_fk_dependents(&self, scope: &str, t: &Table, def: &IndexDef) -> Result<()> {
+    /// scanned. An index the same statement drops (`targets`) covers nothing.
+    fn check_index_fk_dependents(
+        &self,
+        target: &DropIndexTarget,
+        t: &Table,
+        targets: &[DropIndexTarget],
+    ) -> Result<()> {
+        let def = &target.def;
         let Some(cols) = def.column_ordinals() else {
             return Ok(());
         };
@@ -8131,7 +8125,10 @@ impl Engine {
             return Ok(());
         }
         for ix in &t.indexes {
-            if ix.name == def.name || !ix.unique {
+            let dropped = targets
+                .iter()
+                .any(|o| o.scope == target.scope && o.def.name == ix.name);
+            if dropped || !ix.unique {
                 continue;
             }
             if ix
@@ -8142,7 +8139,7 @@ impl Engine {
             }
         }
         let snap = self
-            .snap_for_scope(scope)
+            .snap_for_scope(&target.scope)
             .expect("the index's own database resolved");
         let mut tkeys: Vec<&String> = snap.tables.keys().collect();
         tkeys.sort();
@@ -9136,9 +9133,39 @@ pub(crate) fn nextval_default_text(seqname: &str) -> String {
     )
 }
 
-/// Whether a column DEFAULT is the bare `NULL` literal — the one DEFAULT a composite-, array-, or
-/// range-typed column admits: it is the same as no default (PostgreSQL's `AddRelationNewConstraints`
-/// stores no default for a NULL constant), so it records nothing (composite.md §12).
+/// The DEFAULT `cast ( default as type )` (alter.md §3.3): the text is the canonical token rendering
+/// of the cast (format.md "Check-expression text"), as a DEFAULT written that way stores it.
+fn default_as(
+    default: DefaultExpr,
+    type_name: &str,
+    type_mod: Option<TypeMod>,
+) -> Result<DefaultExpr> {
+    let cast_text = format!(
+        "CAST ( {} AS {} )",
+        default.expr_text,
+        crate::parser::type_name_sql(type_name, type_mod.as_ref()),
+    );
+    let cast_tokens = crate::lexer::lex(&cast_text)?;
+    Ok(DefaultExpr {
+        // Every token but the closing `Eof`.
+        expr_text: crate::parser::render_tokens(&cast_tokens[..cast_tokens.len() - 1]),
+        expr: Expr::Cast {
+            inner: Box::new(default.expr),
+            type_name: type_name.to_string(),
+            type_mod,
+            pos: SrcPos::NONE,
+            cast_pos: SrcPos::NONE,
+            type_pos: SrcPos::NONE,
+            noop: Default::default(),
+        },
+        unparsed: false,
+        host_deps: Vec::new(),
+    })
+}
+
+/// Whether a column DEFAULT is the bare `NULL` literal: on a column whose default is always an
+/// expression default it is the same as no default (PostgreSQL's `AddRelationNewConstraints` stores
+/// no default for a NULL constant), so it records nothing (constraints.md §2).
 fn is_bare_null_default(def: &DefaultDef) -> bool {
     matches!(def.expr, Expr::Literal(Literal::Null, _))
 }
@@ -9152,6 +9179,51 @@ fn check_enum_label(label: &str) -> Result<()> {
             format!("invalid enum label \"{label}\""),
         )
         .with_detail(Some("Labels must be 63 bytes or less.".to_string())));
+    }
+    Ok(())
+}
+
+/// Apply `rewrite` to the text of every stored expression of `table`, passing it the table's column
+/// names.
+fn rewrite_stored_expressions(
+    table: &mut Table,
+    rewrite: impl Fn(&str, &[String]) -> Result<(String, Expr)>,
+) -> Result<()> {
+    // A rewrite needs every expression's tokens to parse
+    // (spec/design/unparsable-definitions.md §3.2–§3.4).
+    table.unparsed_error(true)?;
+    let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+    let rewrite_text = |text: &str| rewrite(text, &columns);
+    for c in &mut table.checks {
+        let (text, expr) = rewrite_text(&c.expr_text)?;
+        c.expr_text = text;
+        c.expr = expr;
+    }
+    for c in &mut table.columns {
+        if let Some(d) = &mut c.default_expr {
+            let (text, expr) = rewrite_text(&d.expr_text)?;
+            d.expr_text = text;
+            d.expr = expr;
+        }
+        if let Some(g) = &mut c.generated {
+            let (text, expr) = rewrite_text(&g.expr_text)?;
+            g.expr_text = text;
+            g.expr = expr;
+        }
+    }
+    for i in &mut table.indexes {
+        for k in &mut i.keys {
+            if let IndexKey::Expr(e) = k {
+                let (text, expr) = rewrite_text(&e.expr_text)?;
+                e.expr_text = text;
+                e.expr = expr;
+            }
+        }
+        if let Some(p) = &mut i.predicate {
+            let (text, expr) = rewrite_text(&p.expr_text)?;
+            p.expr_text = text;
+            p.expr = expr;
+        }
     }
     Ok(())
 }

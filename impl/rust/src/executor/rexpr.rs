@@ -425,12 +425,25 @@ impl CmpOp {
     }
 }
 
+/// An integer bitwise operator (spec/design/functions.md §2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BitwiseOp {
+    And,
+    Or,
+    Xor,
+    Not,
+    Shl,
+    Shr,
+}
+
 /// The scalar functions (kind = "function", spec/design/functions.md §9), parsed from a call
 /// name (exact name). Evaluated per row; the overload (integer vs decimal) is recovered
 /// at eval from the argument's runtime value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarFunc {
     Abs,
+    /// `& | # ~ << >>` over integers, at the call's result type.
+    Bitwise(BitwiseOp),
     Round,
     // Float functions (spec/design/float.md §8). EXACT / correctly-rounded (in-contract):
     Ceil,
@@ -1065,7 +1078,8 @@ impl FloatConv {
 
 pub(crate) enum RExpr {
     Column(usize),
-    ConstInt(i64),
+    /// An integer constant and its type, `None` where the node was built from a bare value.
+    ConstInt(i64, Option<ScalarType>),
     ConstBool(bool),
     ConstText(String),
     /// A `bpchar` constant — the value with its padding (spec/design/bpchar.md §2): a string literal
@@ -1409,6 +1423,13 @@ pub(crate) enum RExpr {
         /// A host registration naming the operator's engine kernel (engine_kernel.rs): the
         /// registration's binding; `None` for the operator itself.
         kreg: Option<Box<super::engine_kernel::KernelBinding>>,
+    },
+    /// `operand IS [NOT] TRUE | FALSE | UNKNOWN` (spec/design/grammar.md §66) over a boolean operand:
+    /// always a definite boolean. No access path, estimate or index proof reads it.
+    IsBoolean {
+        operand: Box<RExpr>,
+        test: BooleanTest,
+        negated: bool,
     },
     /// `operand IS [NOT] JSON …` (json-sql-functions.md §5): well-formedness + optional kind /
     /// unique-keys test over a string / json / jsonb operand. A NULL operand → NULL; else a definite

@@ -142,7 +142,7 @@ impl RExpr {
                 m.charge(COSTS.operator_eval);
                 eval_subscript(base, subscripts, *is_slice, row, env, m)
             }
-            RExpr::ConstInt(n) => Ok(Value::Int(*n)),
+            RExpr::ConstInt(n, _) => Ok(Value::Int(*n)),
             RExpr::ConstBool(b) => Ok(Value::Bool(*b)),
             RExpr::ConstText(s) => Ok(Value::Text(s.clone())),
             RExpr::ConstBpchar(s) => Ok(Value::Bpchar(s.clone())),
@@ -1458,6 +1458,23 @@ impl RExpr {
                 let v = operand.eval(row, env, m)?;
                 Ok(Value::Bool(v.is_null_test(*negated)))
             }),
+            RExpr::IsBoolean {
+                operand,
+                test,
+                negated,
+            } => outline(|| {
+                m.charge(COSTS.operator_eval);
+                let held = match operand.eval(row, env, m)? {
+                    Value::Bool(b) => match test {
+                        BooleanTest::True => b,
+                        BooleanTest::False => !b,
+                        BooleanTest::Unknown => false,
+                    },
+                    Value::Null => *test == BooleanTest::Unknown,
+                    _ => unreachable!("resolver restricts a boolean test to a boolean operand"),
+                };
+                Ok(Value::Bool(held != *negated))
+            }),
             RExpr::IsJson {
                 operand,
                 negated,
@@ -2316,6 +2333,15 @@ impl RExpr {
                     return r;
                 }
                 match func {
+                    ScalarFunc::Bitwise(op) => {
+                        let b = vals.get(1).map_or(0, int_value);
+                        Ok(Value::Int(eval_bitwise(
+                            *op,
+                            int_value(&vals[0]),
+                            b,
+                            *result,
+                        )))
+                    }
                     ScalarFunc::Abs => match &vals[0] {
                         // abs over an integer: |x| then range-check at the result type's
                         // boundary (abs(i16 -32768) → 22003), exactly like Neg.
@@ -4267,11 +4293,12 @@ fn call_host_one(
 /// cast — the identity cast to a typmod'd target (`decimal[]` → `decimal(5,2)[]`, array.md §13),
 /// whose elements need only the typmod. Only the typmod-bearing element types qualify.
 fn array_has_scalar_elems(a: &ArrayVal, to_elem: &Option<ColType>) -> bool {
-    // A `time(p)[]`, `timestamp(p)[]` or `timestamptz(p)[]` target: the type has no scalar member,
-    // so its entry names it (builtin-registration.md §3.6 item 5).
+    // A `time(p)[]`, `interval(p)[]`, `timestamp(p)[]` or `timestamptz(p)[]` target: the type has no
+    // scalar member, so its entry names it (builtin-registration.md §3.6 item 5).
     if let Some(ColType::Host(h)) = to_elem
         && let Some(
             k @ (crate::host_type::InlineKind::Time
+            | crate::host_type::InlineKind::Interval
             | crate::host_type::InlineKind::Timestamp
             | crate::host_type::InlineKind::Timestamptz),
         ) = h.entry.inline_scalarless()

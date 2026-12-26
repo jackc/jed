@@ -1111,6 +1111,20 @@ function defaultExprTableDB(): Engine {
   return db;
 }
 
+// containerDefaultTableDB rebuilds container_default_table.jed: expression defaults on array and range
+// columns (v92, spec/design/constraints.md §2).
+function containerDefaultTableDB(): Engine {
+  const db = goldenDb();
+  run(
+    db,
+    "CREATE TABLE t (id i32 PRIMARY KEY, tags text[] NOT NULL DEFAULT '{}', " +
+      "xs i32[] DEFAULT ARRAY[1, 2], r i32range DEFAULT int4range(1, 5))",
+  );
+  run(db, "INSERT INTO t (id) VALUES (1)");
+  run(db, "INSERT INTO t VALUES (2, '{a}', NULL, 'empty')");
+  return db;
+}
+
 // generatedTableDB exercises stored generated columns (format v55,
 // spec/design/generated-columns.md §6): column flags bit7 is_generated with bit3, the generation
 // text in the expr-text slot — scalar, NOT NULL text, array and range entries. EMPTY table — the
@@ -1885,6 +1899,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "uuid_table.jed", build: uuidTableDB },
     { name: "default_table.jed", build: defaultTableDB },
     { name: "default_expr_table.jed", build: defaultExprTableDB },
+    { name: "container_default_table.jed", build: containerDefaultTableDB },
     { name: "generated_table.jed", build: generatedTableDB },
     { name: "generated_virtual_table.jed", build: generatedVirtualTableDB },
     { name: "timestamp_table.jed", build: timestampTableDB },
@@ -1997,6 +2012,7 @@ test("read goldens reproduces rows", () => {
     { name: "uuid_table.jed", build: uuidTableDB, table: "t" },
     { name: "default_table.jed", build: defaultTableDB, table: "t" },
     { name: "default_expr_table.jed", build: defaultExprTableDB, table: "t" },
+    { name: "container_default_table.jed", build: containerDefaultTableDB, table: "t" },
     { name: "generated_table.jed", build: generatedTableDB, table: "t" },
     { name: "generated_virtual_table.jed", build: generatedVirtualTableDB, table: "t" },
     { name: "timestamp_table.jed", build: timestampTableDB, table: "t" },

@@ -619,10 +619,10 @@ pub(crate) fn resolve_host_prefix_operator(
     Ok(Some((r, t)))
 }
 
-/// Resolve a generic operator (spec/design/grammar.md §4): no built-in operator has its symbol, so
-/// an infix one is matched against the host operators registered for the symbol as extensibility.md
-/// §4.2.2 step 2 matches them, and is otherwise `42883`, as is every prefix one (no registration
-/// names a prefix operator). The operands resolve first, so an operand's own error stands. Its own
+/// Resolve a generic operator (spec/design/grammar.md §4): no built-in operator uses its symbol (a
+/// built-in prefix one is `resolve_builtin_prefix`'s), so it is matched against the host operators
+/// registered for the symbol as extensibility.md §4.2.2 step 2 matches them, and is otherwise
+/// `42883`. The operands resolve first, so an operand's own error stands. Its own
 /// never-inlined frame: it is on the recursive path of an operator chain (spec/design/cost.md §7.1).
 #[inline(never)]
 pub(crate) fn resolve_generic_operator(
@@ -864,9 +864,16 @@ fn resolve_binary_with_host_operators(
 /// among by cost; 0 for one an operand type alone selects (`||`, containment) or a comparison (D8).
 fn builtin_operator_cost(op: BinaryOp, params: &ParamTypes) -> i64 {
     match op {
-        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-            params.operator_cost
-        }
+        BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Mul
+        | BinaryOp::Div
+        | BinaryOp::Mod
+        | BinaryOp::BitAnd
+        | BinaryOp::BitOr
+        | BinaryOp::BitXor
+        | BinaryOp::StrictlyLeft
+        | BinaryOp::StrictlyRight => params.operator_cost,
         _ => 0,
     }
 }
@@ -1341,6 +1348,9 @@ const BINARY_OPS: &[BinaryOp] = &[
     BinaryOp::JsonPathExists,
     BinaryOp::JsonPathMatch,
     BinaryOp::Tilde,
+    BinaryOp::BitAnd,
+    BinaryOp::BitOr,
+    BinaryOp::BitXor,
 ];
 
 /// Whether the built-in resolution of the binary operator spelled `symbol` accepts operands of

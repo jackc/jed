@@ -15,18 +15,18 @@ func domainDone(cost int64) (outcome, error) {
 }
 
 func duplicateDomainConstraint(c, d string) error {
-	return newError(DuplicateObject, fmt.Sprintf("constraint %q for domain %q already exists", c, d))
+	return newError(DuplicateObject, fmt.Sprintf("constraint \"%s\" for domain \"%s\" already exists", c, d))
 }
 
 func missingDomainConstraint(c, d string) error {
-	return newError(UndefinedObject, fmt.Sprintf("constraint %q of domain %q does not exist", c, d))
+	return newError(UndefinedObject, fmt.Sprintf("constraint \"%s\" of domain \"%s\" does not exist", c, d))
 }
 
 // resolvePlainType resolves a declared (non-domain) type name and modifier as a column definition
 // does. An unknown name is 42704.
 func (db *engine) resolvePlainType(name string, tm *typeMod, pos srcPos) (dataType, typmod, error) {
 	missing := func() error {
-		return newError(UndefinedObject, fmt.Sprintf("type %q does not exist", name)).withPosition(int32(pos))
+		return newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", name)).withPosition(int32(pos))
 	}
 	if base, ok := strings.CutSuffix(name, "[]"); ok {
 		var elem dataType
@@ -65,7 +65,7 @@ func (db *engine) resolvePlainType(name string, tm *typeMod, pos srcPos) (dataTy
 		return ht, typmod{}, err
 	}
 	if tm != nil {
-		return dataType{}, typmod{}, newError(SyntaxError, fmt.Sprintf("type modifier is not allowed for type %q", name))
+		return dataType{}, typmod{}, newError(SyntaxError, fmt.Sprintf("type modifier is not allowed for type \"%s\"", name))
 	}
 	return ut, typmod{}, nil
 }
@@ -103,7 +103,7 @@ func (db *engine) executeCreateDomain(cd *createDomain) (outcome, error) {
 	}
 	snap := db.readSnap()
 	if snap.typeNameTaken(cd.Name) {
-		return outcome{}, newError(DuplicateObject, fmt.Sprintf("type %q already exists", cd.Name))
+		return outcome{}, newError(DuplicateObject, fmt.Sprintf("type \"%s\" already exists", cd.Name))
 	}
 	erased, err := snap.eraseDecl(cd.TypeName, cd.TypeMod)
 	if err != nil {
@@ -196,7 +196,7 @@ func (db *engine) domainForAlter(name string) (*domainType, error) {
 	if snap.typeNameTaken(name) {
 		return nil, newError(WrongObjectType, name+" is not a domain")
 	}
-	return nil, newError(UndefinedObject, fmt.Sprintf("type %q does not exist", name))
+	return nil, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", name))
 }
 
 type domainScanTable struct {
@@ -227,7 +227,7 @@ func (db *engine) refuseDomainContainers(name string) error {
 			c := &st.table.Columns[i]
 			if snap.declContainsDomain(c.Type, c.Domain, name, 0) {
 				return newError(FeatureNotSupported, fmt.Sprintf(
-					"cannot alter type %q because column \"%s.%s\" uses it", name, st.table.Name, c.Name))
+					"cannot alter type \"%s\" because column \"%s.%s\" uses it", name, st.table.Name, c.Name))
 			}
 		}
 	}
@@ -309,7 +309,7 @@ func (db *engine) validateDomainCheckRows(d *domainType, c *domainCheck, meter *
 		return r.kind == ValBool && !r.boolVal(), nil
 	}, func(t, col string) error {
 		return newError(CheckViolation, fmt.Sprintf(
-			"column %q of table %q contains values that violate the new constraint", col, t)).withTable(t).withColumn(col)
+			"column \"%s\" of table \"%s\" contains values that violate the new constraint", col, t)).withTable(t).withColumn(col)
 	})
 }
 
@@ -355,7 +355,7 @@ func (db *engine) executeAlterDomain(ad *alterDomain) (outcome, error) {
 		if err := db.scanDomainValues(d.Name, meter, func(v Value, _ *costMeter) (bool, error) {
 			return v.IsNull(), nil
 		}, func(t, col string) error {
-			return newError(NotNullViolation, fmt.Sprintf("column %q of table %q contains null values", col, t)).
+			return newError(NotNullViolation, fmt.Sprintf("column \"%s\" of table \"%s\" contains null values", col, t)).
 				withTable(t).withColumn(col)
 		}); err != nil {
 			return outcome{}, err
@@ -402,7 +402,7 @@ func (db *engine) executeAlterDomain(ad *alterDomain) (outcome, error) {
 		if i < 0 {
 			if d.NotNull && d.NotNullName == ad.ConName {
 				return outcome{}, newError(WrongObjectType, fmt.Sprintf(
-					"constraint %q of domain %q is not a check constraint", ad.ConName, d.Name))
+					"constraint \"%s\" of domain \"%s\" is not a check constraint", ad.ConName, d.Name))
 			}
 			return outcome{}, missingDomainConstraint(ad.ConName, d.Name)
 		}
@@ -451,7 +451,7 @@ func (db *engine) renameDomain(d *domainType, newName string) (outcome, error) {
 		return outcome{}, err
 	}
 	if db.readSnap().typeNameTaken(newName) {
-		return outcome{}, newError(DuplicateObject, fmt.Sprintf("type %q already exists", newName))
+		return outcome{}, newError(DuplicateObject, fmt.Sprintf("type \"%s\" already exists", newName))
 	}
 	old := d.Name
 	if len(db.viewsDependingOnSet([]viewObject{{kind: viewDepType, name: old}})) > 0 {
@@ -641,12 +641,12 @@ func (db *engine) executeDropDomain(dd *dropDomain) (outcome, error) {
 		snap := db.readSnap()
 		if snap.domains[n] == nil {
 			if snap.typeNameTaken(n) {
-				return outcome{}, newError(WrongObjectType, fmt.Sprintf("%q is not a domain", n))
+				return outcome{}, newError(WrongObjectType, fmt.Sprintf("\"%s\" is not a domain", n))
 			}
 			if dd.IfExists {
 				continue
 			}
-			return outcome{}, newError(UndefinedObject, fmt.Sprintf("type %q does not exist", n))
+			return outcome{}, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", n))
 		}
 		if !slices.Contains(names, n) {
 			names = append(names, n)

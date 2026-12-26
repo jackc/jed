@@ -2400,6 +2400,20 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		// Composite IS NULL / IS NOT NULL is PG's all-fields rule, NON-recursive (composite.md §5);
 		// a scalar follows the ordinary rule. IsNullTest folds both.
 		return BoolValue(v.isNullTest(e.negated)), nil
+	case reIsBool:
+		m.Charge(costs.OperatorEval)
+		v, err := e.operand.eval(row, env, m)
+		if err != nil {
+			return Value{}, err
+		}
+		var holds bool
+		switch e.boolTest {
+		case boolTestUnknown:
+			holds = v.kind == ValNull
+		default:
+			holds = v.kind == ValBool && v.boolVal() == (e.boolTest == boolTestTrue)
+		}
+		return BoolValue(holds != e.negated), nil
 	case reIsJson:
 		m.Charge(costs.OperatorEval)
 		v, err := e.operand.eval(row, env, m)
@@ -2639,7 +2653,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		// `start` beats a bad pattern). 22023 names the offending parameter.
 		badParam := func(p string, v int64) error {
 			return newError(InvalidParameterValue,
-				fmt.Sprintf("invalid value for parameter %q: %d", p, v))
+				fmt.Sprintf("invalid value for parameter \"%s\": %d", p, v))
 		}
 		switch e.rxFunc {
 		case rxCount:
@@ -2676,7 +2690,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		for _, c := range flags {
 			if c != 'i' && c != 'g' {
 				return Value{}, newError(InvalidRegularExpression,
-					fmt.Sprintf("invalid regular expression: invalid option %q", string(c)))
+					fmt.Sprintf("invalid regular expression: invalid option \"%s\"", string(c)))
 			}
 		}
 		insensitive := strings.ContainsRune(flags, 'i')
@@ -2852,7 +2866,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		zr, ok := env.exec.session.env.resolveZone(zv.str())
 		if !ok {
 			return Value{}, newError(InvalidParameterValue,
-				fmt.Sprintf("time zone %q not recognized", zv.str()))
+				fmt.Sprintf("time zone \"%s\" not recognized", zv.str()))
 		}
 		// A finite reading shifted past the timestamp range traps 22008.
 		if e.atTzToTimestamptz {
@@ -2915,7 +2929,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 				z, ok := env.exec.session.env.resolveZone(zv.str())
 				if !ok {
 					return Value{}, newError(InvalidParameterValue,
-						fmt.Sprintf("time zone %q not recognized", zv.str()))
+						fmt.Sprintf("time zone \"%s\" not recognized", zv.str()))
 				}
 				zr = z
 			} else {
@@ -3195,6 +3209,16 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 				return IntValue(n), nil
 			}
 			return DecimalValue(vals[0].decimal().abs()), nil
+		case sfBitAnd, sfBitOr, sfBitXor, sfBitNot, sfShl, sfShr:
+			var b int64
+			if len(vals) > 1 {
+				b = vals[1].num
+			}
+			v := IntValue(evalBitwise(e.sfunc, vals[0].num, b, e.result))
+			if e.kreg != nil && e.kreg.hostResult != nil {
+				return e.kreg.intResult(v, nil)
+			}
+			return v, nil
 		case sfRound:
 			var d Decimal
 			if vals[0].kind == ValInt {
@@ -5501,6 +5525,36 @@ var opCostOverrides = func() map[string]int64 {
 	}
 	return m
 }()
+
+// evalBitwise is an integer bitwise operator over two's-complement values at result's width
+// (spec/design/functions.md §2.1). A shift masks its count (& 31, & 63 for i64), runs at 32 bits for
+// a narrower type and drops the bits past the result's width. Never fails.
+func evalBitwise(op scalarFunc, a, b int64, result scalarType) int64 {
+	switch op {
+	case sfBitAnd:
+		return a & b
+	case sfBitOr:
+		return a | b
+	case sfBitXor:
+		return a ^ b
+	case sfBitNot:
+		return ^a
+	}
+	if result == scalarInt64 {
+		if op == sfShl {
+			return a << uint(b&63)
+		}
+		return a >> uint(b&63)
+	}
+	v := int32(a) >> uint(b&31)
+	if op == sfShl {
+		v = int32(a) << uint(b&31)
+	}
+	if result == scalarInt16 {
+		return int64(int16(v))
+	}
+	return int64(v)
+}
 
 // operatorCost is the cost an operator's evaluation charges: its catalog Cost base if authored, else
 // the uniform OperatorEval (cost.md §3). The len==0 fast path keeps the common all-default case a

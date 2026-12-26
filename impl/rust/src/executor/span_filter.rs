@@ -429,7 +429,7 @@ fn constant_operand(e: &RExpr, env: &EvalEnv) -> Option<(Value, i64)> {
             RExpr::ConstText(_)
                 | RExpr::ConstBpchar(_)
                 | RExpr::ConstHost(_)
-                | RExpr::ConstInt(_)
+                | RExpr::ConstInt(..)
                 | RExpr::ConstNull
                 | RExpr::ConstArray(_)
                 | RExpr::Param(_)

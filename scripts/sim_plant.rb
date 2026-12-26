@@ -49,14 +49,14 @@ module SimPlant
       protection: "the committed free list excludes the commit's own manifest pages (validated-cow.md §2)",
       profile: "big-commits",
       edits: [["impl/go/validated_commit.go",
-               "meta: meta, free: free, pageCount: pc",
-               "meta: meta, free: plantFree(free, ids), pageCount: pc"]]
+               "meta: meta, chain: chain, free: free, pageCount: pc",
+               "meta: meta, chain: chain, free: plantFree(free, ids), pageCount: pc"]]
     ),
     Plant.new(
       name: "skip-digest-check",
       protection: "recovery accepts a generation only if every dirty page matches its manifest digest (validated-cow.md §1)",
       profile: "all",
-      edits: [["impl/go/validated_commit.go", " || commitCRC64(0, block) != binary.BigEndian.Uint64(e[4:])", ""]]
+      edits: [["impl/go/validated_commit.go", " || pageDigest(block, pcap.encrypted()) != entryDigest(e)", ""]]
     ),
     # The reclaim and reuse gates are redundant defenses — disabling only one is masked by the other
     # (the free list a commit cannot reuse just grows) — so the plant removes both.

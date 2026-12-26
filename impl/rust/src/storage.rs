@@ -389,8 +389,8 @@ impl TableStore {
         self.shape = shape;
     }
 
-    /// An empty store with this store's shape and paging — the commit-time emptying of an `ON COMMIT
-    /// DELETE ROWS` temp table (spec/design/temp-tables.md §5.1). The synthetic rowid counter carries
+    /// An empty store with this store's shape and paging — `TRUNCATE` (spec/design/grammar.md §65) and
+    /// the commit-time emptying of an `ON COMMIT DELETE ROWS` temp table (temp-tables.md §5.1). The synthetic rowid counter carries
     /// over (it is monotonic, never reused); nothing is staged, since nothing is written.
     pub(crate) fn truncated(&self) -> TableStore {
         TableStore {

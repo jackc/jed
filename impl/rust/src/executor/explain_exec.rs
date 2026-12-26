@@ -629,8 +629,9 @@ impl Engine {
 
     /// Render a MERGE plan (spec/design/merge.md §12, explain.md §4): the Merge root, the matching
     /// loop — a left `Nested Loop` over the source subtree and the per-source-row target probe `Scan`
-    /// — and, with a NOT MATCHED BY SOURCE clause, the full target `Scan`. Resolves the statement but
-    /// never writes.
+    /// — and, with a NOT MATCHED BY SOURCE clause, the full target `Scan`. A joined UPDATE / DELETE
+    /// (grammar.md §64) renders the same tree under its own root. Resolves the statement but never
+    /// writes.
     pub(crate) fn explain_merge(
         &self,
         r: &mut ExplainRender,
@@ -645,11 +646,12 @@ impl Engine {
         let table = self.merge_table(m);
         let plan =
             self.plan_merge_detached(m, table, mv.as_ref(), bindings, &mut ParamTypes::default())?;
-        r.emit(
-            depth,
-            format!("Merge {}", m.table),
-            format!("when={}", m.clauses.len()),
-        );
+        let detail = if m.origin == crate::ast::MergeOrigin::Merge {
+            format!("when={}", m.clauses.len())
+        } else {
+            "joined".to_string()
+        };
+        r.emit(depth, super::merge::merge_root_node(m), detail);
         let on = if r.verbose {
             format!("on={}", render_rexpr(plan.on()))
         } else {
@@ -727,9 +729,10 @@ impl Engine {
         where_: Option<&Expr>,
         bindings: &[&CteBinding],
         vw: Option<&ViewWrite>,
+        alias: Option<&str>,
         ptypes: &mut ParamTypes,
     ) -> Result<Option<RExpr>> {
-        let mut scope = Scope::write_target(self, table, vw);
+        let mut scope = Scope::write_target(self, table, vw, alias);
         scope.ctes = bindings;
         let mut filter = self.resolve_write_filter(&scope, table, vw, where_, ptypes)?;
         if let Some(f) = filter.as_mut() {
@@ -793,8 +796,14 @@ impl Engine {
         vw: Option<&ViewWrite>,
     ) -> Result<(Option<RExpr>, Vec<bool>)> {
         let mut ptypes = ParamTypes::default();
-        let filter =
-            self.explain_dml_filter(table, del.filter.as_ref(), bindings, vw, &mut ptypes)?;
+        let filter = self.explain_dml_filter(
+            table,
+            del.filter.as_ref(),
+            bindings,
+            vw,
+            del.alias.as_deref(),
+            &mut ptypes,
+        )?;
         let mut mask = vec![false; table.columns.len()];
         if let Some(filter) = &filter {
             collect_touched(filter, 0, &mut mask);
@@ -804,11 +813,11 @@ impl Engine {
                 del.db.as_deref(),
                 &del.table,
                 items,
-                true,
+                ReturningKind::Delete,
                 bindings,
                 &mut ptypes,
                 vw,
-                None,
+                del.alias.as_deref(),
             )?;
             let mut ret_mask = vec![false; 2 * mask.len()];
             for node in &nodes {
@@ -831,17 +840,12 @@ impl Engine {
         vw: Option<&ViewWrite>,
     ) -> Result<(Option<RExpr>, Vec<bool>)> {
         let mut mask = vec![false; table.columns.len()];
-        let mut scope = Scope::write_target(self, table, vw);
+        let mut scope = Scope::write_target(self, table, vw, upd.alias.as_deref());
         scope.ctes = bindings;
         let mut ptypes = ParamTypes::default();
         let mut assigned = vec![false; mask.len()];
         for assignment in &upd.assignments {
-            let idx = table.column_index(&assignment.column).ok_or_else(|| {
-                EngineError::new(
-                    SqlState::UndefinedColumn,
-                    format!("column does not exist: {}", assignment.column),
-                )
-            })?;
+            let idx = assigned_column(table, assignment)?;
             assigned[idx] = true;
             if assignment.is_default {
                 continue;
@@ -873,8 +877,14 @@ impl Engine {
             };
             collect_touched(&source, 0, &mut mask);
         }
-        let filter =
-            self.explain_dml_filter(table, upd.filter.as_ref(), bindings, vw, &mut ptypes)?;
+        let filter = self.explain_dml_filter(
+            table,
+            upd.filter.as_ref(),
+            bindings,
+            vw,
+            upd.alias.as_deref(),
+            &mut ptypes,
+        )?;
         if let Some(filter) = &filter {
             collect_touched(filter, 0, &mut mask);
         }
@@ -883,11 +893,11 @@ impl Engine {
                 upd.db.as_deref(),
                 &upd.table,
                 items,
-                false,
+                ReturningKind::Update,
                 bindings,
                 &mut ptypes,
                 vw,
-                None,
+                upd.alias.as_deref(),
             )?;
             let n = mask.len();
             let mut ret_mask = vec![false; 2 * n];

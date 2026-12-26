@@ -14,6 +14,7 @@
 // WHERE clauses become the statement's check-option checks (resolveViewChecks, §15.6).
 
 import type { CheckOption, ConflictColumn, Expr } from "./ast.ts";
+import { wholeRowFieldRef } from "./ast.ts";
 import type { Column, DefaultExpr } from "./catalog.ts";
 import type { EngineError } from "./errors.ts";
 import { engineError } from "./errors.ts";
@@ -125,9 +126,10 @@ export function conflictNotVisible(view: string): EngineError {
 }
 
 // columnRefPosition is the position of the FROM item's column a select item names, when the item is
-// a plain column reference (bare, or qualified by the FROM item's label) — an updatable view column
-// (§15.1) — else -1.
-export function columnRefPosition(e: Expr, label: string, below: string[]): number {
+// a plain column reference (bare, qualified by the FROM item's label, or a field of its whole-row
+// reference) — an updatable view column (§15.1) — else -1.
+export function columnRefPosition(item: Expr, label: string, below: string[]): number {
+  const e = wholeRowFieldRef(item, below) ?? item;
   if (e.kind === "column") return below.indexOf(e.name);
   if (e.kind === "qualifiedColumn" && e.qualifier === label) return below.indexOf(e.name);
   return -1;

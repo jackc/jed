@@ -692,6 +692,10 @@ crash, whose barrier stabilizes the recovered generation.
 Weights live in profiles (`spec/conformance/sim/profiles/*.toml`, merged over the generator's
 defaults, which `mixed.toml` restates):
 
+The `truncate` weight (`large-values`, `reuse-under-pins`, `ddl-churn`, `crash-storm`, `service`) runs
+`TRUNCATE` (grammar.md §65), which frees every page of a table and its indexes at once, under pinned
+readers, crashes and commit faults.
+
 | Profile | Emphasis |
 |---|---|
 | `mixed` | The baseline: every action, value shape, and fault kind |

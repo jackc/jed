@@ -511,6 +511,7 @@ a column reference `0A000`) and evaluated per applied row — an omitted column,
 `UPDATE SET col = DEFAULT`, and the existing rows an `ADD COLUMN` fills. The catalog persists its
 token text on the composite column entry (flags bit3 + the text after the type name,
 [../fileformat/format.md](../fileformat/format.md)); `jed_columns.column_default` shows that text.
+Array and range columns follow the same rule ([constraints.md](constraints.md) §2).
 
 Composite **value** comparison (`WHERE c = ROW(…)`), ORDER BY, DISTINCT, and GROUP BY all landed in
 S5.

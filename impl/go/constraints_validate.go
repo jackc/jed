@@ -46,6 +46,8 @@ func rejectCheckStructure(e exprNode, hosts *hostRegistry) error {
 		return rejectCheckStructure(e.IsNullOf.Operand, hosts)
 	case exprIsJson:
 		return rejectCheckStructure(e.IsJsonOf.Operand, hosts)
+	case exprIsBool:
+		return rejectCheckStructure(e.IsBoolOf.Operand, hosts)
 	case exprJsonCtor:
 		return rejectCheckStructure(e.JsonCtorOf.Operand, hosts)
 	case exprJsonExists:
@@ -168,7 +170,7 @@ func rejectCheckStructure(e exprNode, hosts *hostRegistry) error {
 		// Recurse into the composite base (spec/design/composite.md §S4) so a forbidden
 		// subquery/aggregate/parameter hidden there is still rejected.
 		return rejectCheckStructure(*e.Base, hosts)
-	case exprQualifiedStar:
+	case exprQualifiedStar, exprStar:
 		return nil // cannot syntactically reach a CHECK (select-item-only); accept structurally
 	case exprSubscript:
 		// Recurse into the array base and every subscript bound.
@@ -230,6 +232,8 @@ func rejectDefaultStructure(e exprNode, hosts *hostRegistry) error {
 		return rejectDefaultStructure(e.IsNullOf.Operand, hosts)
 	case exprIsJson:
 		return rejectDefaultStructure(e.IsJsonOf.Operand, hosts)
+	case exprIsBool:
+		return rejectDefaultStructure(e.IsBoolOf.Operand, hosts)
 	case exprJsonCtor:
 		return rejectDefaultStructure(e.JsonCtorOf.Operand, hosts)
 	case exprJsonExists:
@@ -360,7 +364,7 @@ func rejectDefaultStructure(e exprNode, hosts *hostRegistry) error {
 	case exprFieldAccess, exprFieldStar:
 		// Recurse into the composite base (spec/design/composite.md §S4).
 		return rejectDefaultStructure(*e.Base, hosts)
-	case exprQualifiedStar:
+	case exprQualifiedStar, exprStar:
 		return nil // cannot syntactically reach a DEFAULT (select-item-only); accept structurally
 	case exprSubscript:
 		// Recurse into the array base and every subscript bound.
@@ -385,11 +389,27 @@ func rejectDefaultStructure(e exprNode, hosts *hostRegistry) error {
 	}
 }
 
+// rowField is the column reference `t.name` a field selection `(t).name` over the whole row of table t
+// stands for (spec/design/grammar.md §15), in a stored expression of t, whose columns are columns: the
+// only relation in scope is t, so a base that names no column is t's label. ok is false for any other
+// expression.
+func rowField(e *exprNode, columns []catColumn) (exprNode, bool) {
+	if e.Kind != exprFieldAccess || e.Base.Kind != exprColumn || hasColumn(columns, e.Base.Column) {
+		return exprNode{}, false
+	}
+	return exprNode{Kind: exprQualifiedColumn, Qualifier: e.Base.Column, Column: e.Field, Pos: e.Base.Pos}, true
+}
+
+// hasColumn reports whether a column of the exact name is among columns.
+func hasColumn(columns []catColumn, name string) bool {
+	return slices.ContainsFunc(columns, func(c catColumn) bool { return c.Name == name })
+}
+
 // checkReferencedColumns returns the distinct columns a CHECK expression references, as
 // indices into columns — the input to PG's auto-naming rule (constraints.md §4.3: exactly
 // one distinct column → <table>_<col>_check). Resolution already validated every
 // reference, so an unknown name is simply skipped; a qualified reference counts its column
-// like a bare one (oracle-probed).
+// like a bare one (oracle-probed), and so does `(t).c` (rowField).
 func checkReferencedColumns(e exprNode, columns []catColumn) []int {
 	var out []int
 	var walk func(e exprNode)
@@ -404,6 +424,9 @@ func checkReferencedColumns(e exprNode, columns []catColumn) []int {
 		}
 	}
 	walk = func(e exprNode) {
+		if col, ok := rowField(&e, columns); ok {
+			e = col
+		}
 		switch e.Kind {
 		case exprColumn, exprQualifiedColumn:
 			note(e.Column)
@@ -419,6 +442,8 @@ func checkReferencedColumns(e exprNode, columns []catColumn) []int {
 			walk(e.IsNullOf.Operand)
 		case exprIsJson:
 			walk(e.IsJsonOf.Operand)
+		case exprIsBool:
+			walk(e.IsBoolOf.Operand)
 		case exprJsonCtor:
 			walk(e.JsonCtorOf.Operand)
 		case exprJsonExists:
@@ -490,7 +515,7 @@ func checkReferencedColumns(e exprNode, columns []catColumn) []int {
 		case exprFieldAccess, exprFieldStar:
 			// Field selection recurses into the composite base (spec/design/composite.md §S4).
 			walk(*e.Base)
-		case exprQualifiedStar:
+		case exprQualifiedStar, exprStar:
 			// `t.*` cannot appear in a CHECK expression (select-item-only); no columns to note.
 		case exprSubscript:
 			// `base[..]` recurses into the array base and every subscript bound.
@@ -532,6 +557,8 @@ func indexExprHasSubquery(e exprNode) bool {
 			return walk(e.IsNullOf.Operand)
 		case exprIsJson:
 			return walk(e.IsJsonOf.Operand)
+		case exprIsBool:
+			return walk(e.IsBoolOf.Operand)
 		case exprJsonCtor:
 			return walk(e.JsonCtorOf.Operand)
 		case exprJsonExists:
@@ -670,6 +697,8 @@ func indexExprFirstParam(e exprNode) (uint64, bool) {
 			return walk(e.IsNullOf.Operand)
 		case exprIsJson:
 			return walk(e.IsJsonOf.Operand)
+		case exprIsBool:
+			return walk(e.IsBoolOf.Operand)
 		case exprJsonCtor:
 			return walk(e.JsonCtorOf.Operand)
 		case exprJsonExists:

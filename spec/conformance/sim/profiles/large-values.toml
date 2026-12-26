@@ -13,6 +13,7 @@ batch = [1, 12]
 [weights]
 update = 14
 update_narrow = 10
+truncate = 1
 insert = 10
 
 [values]

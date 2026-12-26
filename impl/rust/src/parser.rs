@@ -19,10 +19,11 @@ use crate::ast::{
     SubscriptSpec, TableRef, TableRefPos, TypeFieldDef, TypeMod, TypeModArg, UnaryOp, UniqueDef,
     Update, WindowDef, WithExpr, WithQuery,
 };
+use crate::ast::{BooleanTest, GeneratedDef, GeneratedKind};
 use crate::ast::{CheckOption, FrameBound, FrameExclusion, FrameMode, WindowFrame, WindowOrderKey};
 use crate::ast::{CycleClause, RefreshMatView, RowCount, SearchClause, ViewEdit, ViewOption};
-use crate::ast::{GeneratedDef, GeneratedKind};
-use crate::ast::{Merge, MergeAction, MergeClause, MergeMatch, MergeValue};
+use crate::ast::{Merge, MergeAction, MergeClause, MergeMatch, MergeOrigin, MergeValue};
+use crate::ast::{Truncate, TruncateTarget};
 use crate::decimal::Decimal;
 use crate::error::{EngineError, Result, SqlState};
 use crate::lexer::{lex, lex_with_positions};
@@ -108,6 +109,10 @@ pub struct Parser {
     into_nest: usize,
     /// The `INTO` target the leftmost SELECT named, taken by the statement-level caller.
     select_into: Option<SelectInto>,
+    /// The token indices of the keywords of an expression's own syntax that a column may share its
+    /// spelling with (`IS UNKNOWN`, `TRIM(LEADING … FROM …)`): a RENAME COLUMN of stored text leaves
+    /// them alone (`rewrite_column_identifier`).
+    syntax_words: Vec<usize>,
 }
 
 /// The target of a `SELECT … INTO [TEMP | TEMPORARY] [TABLE] [db.]name` (create-table-as.md §6).
@@ -140,6 +145,7 @@ impl Parser {
             into_view: false,
             into_nest: 0,
             select_into: None,
+            syntax_words: Vec::new(),
         };
         p.paren_query = p.compute_paren_query();
         p
@@ -391,9 +397,10 @@ impl Parser {
             // `WITH …` at statement start can only begin a query with common table expressions
             // (spec/design/cte.md). `with` is non-reserved but unambiguous here.
             Some("with") => self.parse_into_query(Self::parse_with_statement),
-            Some("update") => Ok(Statement::Update(self.parse_update()?)),
-            Some("delete") => Ok(Statement::Delete(self.parse_delete()?)),
+            Some("update") => Ok(dml_statement(self.parse_update()?)),
+            Some("delete") => Ok(dml_statement(self.parse_delete()?)),
             Some("merge") => Ok(Statement::Merge(self.parse_merge()?)),
+            Some("truncate") => Ok(Statement::Truncate(self.parse_truncate()?)),
             Some("explain") => self.parse_explain(),
             Some("begin") | Some("start") => self.parse_begin(),
             Some("commit") | Some("end") => self.parse_commit(),
@@ -1289,8 +1296,8 @@ impl Parser {
             Some("select") | Some("values") => self.parse_into_query(Self::parse_query_expr),
             Some("with") => self.parse_into_query(Self::parse_with_statement),
             Some("insert") => Ok(Statement::Insert(self.parse_insert()?)),
-            Some("update") => Ok(Statement::Update(self.parse_update()?)),
-            Some("delete") => Ok(Statement::Delete(self.parse_delete()?)),
+            Some("update") => Ok(dml_statement(self.parse_update()?)),
+            Some("delete") => Ok(dml_statement(self.parse_delete()?)),
             Some("merge") => Ok(Statement::Merge(self.parse_merge()?)),
             // `EXPLAIN CREATE TABLE … AS` (create-table-as.md §7); the column-definition form has no
             // plan to render.
@@ -2550,13 +2557,28 @@ impl Parser {
         IndexKeyElem::Expr { text, expr }
     }
 
-    /// `DROP INDEX [db.]<name>` (spec/design/grammar.md §30). A missing index (42704), a table's
-    /// name (42809), or an unknown database (42P01) is rejected at execution time, not here.
+    /// `DROP INDEX [IF EXISTS] [db.]<name> [, …] [CASCADE | RESTRICT]` (spec/design/grammar.md §30).
+    /// `IF EXISTS` is recognized as for `DROP TABLE`. A missing index (42704), a table's name
+    /// (42809), or an unknown database (42P01) is rejected at execution time, not here.
     fn parse_drop_index(&mut self) -> Result<DropIndex> {
         self.expect_keyword("drop")?;
         self.expect_keyword("index")?;
-        let (db, name) = self.parse_qualified_table_name()?;
-        Ok(DropIndex { db, name })
+        let if_exists =
+            self.peek_keyword() == Some("if") && self.peek_keyword_at(1) == Some("exists");
+        if if_exists {
+            self.bump(); // IF
+            self.bump(); // EXISTS
+        }
+        let mut names = vec![self.parse_qualified_table_name()?];
+        while matches!(self.peek(), Token::Comma) {
+            self.bump();
+            names.push(self.parse_qualified_table_name()?);
+        }
+        // Only a constraint depends on an index, and it blocks the drop under either keyword.
+        if matches!(self.peek_keyword(), Some("cascade" | "restrict")) {
+            self.bump();
+        }
+        Ok(DropIndex { names, if_exists })
     }
 
     /// `CREATE TYPE <name> AS ( <field> <type> [NOT NULL] [, …] )` — a composite (row) type
@@ -4237,24 +4259,7 @@ impl Parser {
             Some("update") => {
                 self.bump();
                 self.expect_keyword("set")?;
-                let mut assignments = Vec::new();
-                loop {
-                    let pos = self.here();
-                    let column = self.expect_identifier()?;
-                    self.expect(&Token::Eq)?;
-                    let (is_default, value) = self.parse_assignment_rhs()?;
-                    assignments.push(Assignment {
-                        column,
-                        pos,
-                        is_default,
-                        value,
-                    });
-                    if matches!(self.peek(), Token::Comma) {
-                        self.bump();
-                        continue;
-                    }
-                    break;
-                }
+                let assignments = self.parse_assignments()?;
                 let filter = self.parse_optional_where()?;
                 ConflictAction::DoUpdate {
                     assignments,
@@ -4512,9 +4517,9 @@ impl Parser {
             }
             let body = match kw.as_deref() {
                 Some("insert") => CteBody::Insert(Box::new(self.parse_insert()?)),
-                Some("update") => CteBody::Update(Box::new(self.parse_update()?)),
+                Some("update") => self.parse_update()?,
                 Some("merge") => CteBody::Merge(Box::new(self.parse_merge()?)),
-                _ => CteBody::Delete(Box::new(self.parse_delete()?)),
+                _ => self.parse_delete()?,
             };
             if parenthesized {
                 self.undeepen();
@@ -4749,7 +4754,7 @@ impl Parser {
             Some(Token::RParen) => true,
             Some(Token::Word(w)) => matches!(
                 w.to_ascii_lowercase().as_str(),
-                "union" | "intersect" | "except" | "order" | "limit" | "offset"
+                "union" | "intersect" | "except" | "order" | "limit" | "offset" | "fetch"
             ),
             _ => false,
         }
@@ -5289,13 +5294,21 @@ impl Parser {
     fn parse_named_table_ref(&mut self, lateral: bool) -> Result<TableRef> {
         let mut name_pos = self.pos;
         let src = self.here();
-        let mut name = self.expect_identifier()?;
+        // `trim(…)` stands for a `btrim` / `ltrim` / `rtrim` call (grammar.md §67).
+        let is_trim =
+            self.peek_keyword() == Some("trim") && matches!(self.peek_at(1), Token::LParen);
+        let (mut name, trim_args) = if is_trim {
+            let (function, args) = self.parse_trim_call()?;
+            (function.to_string(), Some(args))
+        } else {
+            (self.expect_identifier()?, None)
+        };
         // An optional DATABASE qualifier `db "." table` (attached-databases.md §3): a `.` after the
         // first identifier makes it the database qualifier and the next identifier the table name. A
         // qualified name is a BASE TABLE only — never a set-returning function (no cross-database SRF)
         // — so the function `(` branch below is guarded off when a qualifier is present. Mirrors
         // `parse_column_ref`'s one-`.`-lookahead, the only dotted-name precedent.
-        let db = if matches!(self.peek(), Token::Dot) {
+        let db = if trim_args.is_none() && matches!(self.peek(), Token::Dot) {
             self.bump(); // .
             name_pos = self.pos;
             let table = self.expect_identifier()?;
@@ -5311,7 +5324,9 @@ impl Parser {
         // every argument is positional.
         let mut arg_names = None;
         let mut star = false;
-        let args = if matches!(self.peek(), Token::LParen) {
+        let args = if trim_args.is_some() {
+            trim_args
+        } else if matches!(self.peek(), Token::LParen) {
             if db.is_some() {
                 return Err(syntax(
                     "a database-qualified name cannot be a function call",
@@ -6066,43 +6081,101 @@ impl Parser {
         Ok(keys)
     }
 
-    /// Parse an optional trailing `LIMIT <count>` and/or `OFFSET <count>` in either
-    /// order, each at most once (a repeat is a syntax error, 42601). Returns the
+    /// Parse an optional trailing `LIMIT <count>` (or its `FETCH FIRST` spelling) and/or
+    /// `OFFSET <count>` in either order, each at most once (a repeat is a syntax error, 42601).
+    /// Returns the
     /// resolved non-negative counts (spec/grammar/grammar.ebnf `limit_offset`).
     #[inline(never)]
     fn parse_limit_offset(&mut self) -> Result<(Option<RowCount>, Option<RowCount>)> {
-        let mut limit = None;
-        let mut offset = None;
+        // `Some(None)` is a written clause with no count (`LIMIT ALL`, `LIMIT NULL`, `OFFSET NULL`).
+        let mut limit: Option<Option<RowCount>> = None;
+        let mut offset: Option<Option<RowCount>> = None;
         loop {
-            match self.peek_keyword().as_deref() {
-                Some("limit") if limit.is_none() => {
-                    self.bump();
-                    limit = Some(self.parse_count(true)?);
+            match self.peek_keyword() {
+                Some("limit" | "fetch") if limit.is_some() => {
+                    return Err(syntax("duplicate LIMIT clause"));
                 }
-                Some("offset") if offset.is_none() => {
+                Some("offset") if offset.is_some() => {
+                    return Err(syntax("duplicate OFFSET clause"));
+                }
+                Some("limit") => {
+                    self.bump();
+                    limit = Some(if self.peek_keyword() == Some("all") {
+                        self.bump();
+                        None
+                    } else {
+                        self.parse_count(true)?
+                    });
+                }
+                Some("fetch") => limit = Some(self.parse_fetch()?),
+                Some("offset") => {
                     self.bump();
                     offset = Some(self.parse_count(false)?);
+                    if matches!(self.peek_keyword(), Some("row" | "rows")) {
+                        self.bump();
+                    }
                 }
-                Some("limit") => return Err(syntax("duplicate LIMIT clause")),
-                Some("offset") => return Err(syntax("duplicate OFFSET clause")),
                 _ => break,
             }
         }
-        Ok((limit, offset))
+        Ok((limit.flatten(), offset.flatten()))
     }
 
-    /// A LIMIT/OFFSET count: a non-negative integer literal or a bind parameter `$n`. A
+    /// `FETCH {FIRST | NEXT} [count] {ROW | ROWS} ONLY` (grammar.md §9), the cursor on FETCH: the
+    /// standard spelling of `LIMIT count`, the count defaulting to 1. `WITH TIES` is 0A000.
+    fn parse_fetch(&mut self) -> Result<Option<RowCount>> {
+        self.bump(); // FETCH
+        self.expect_one_of(
+            &["first", "next"],
+            "FETCH must be followed by FIRST or NEXT",
+        )?;
+        let count = if matches!(self.peek_keyword(), Some("row" | "rows")) {
+            Some(RowCount::Value(1))
+        } else {
+            self.parse_count(true)?
+        };
+        self.expect_one_of(&["row", "rows"], "expected ROW or ROWS")?;
+        if self.peek_keyword() == Some("with") {
+            self.bump();
+            self.expect_keyword("ties")?;
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "WITH TIES is not supported",
+            ));
+        }
+        self.expect_keyword("only")?;
+        Ok(count)
+    }
+
+    /// Consume one of the keywords `kws`, or fail with the syntax error `message`.
+    fn expect_one_of(&mut self, kws: &[&str], message: &str) -> Result<()> {
+        match self.peek_keyword() {
+            Some(k) if kws.contains(&k) => {
+                self.bump();
+                Ok(())
+            }
+            _ => Err(syntax(message)),
+        }
+    }
+
+    /// A LIMIT/OFFSET count: a non-negative integer literal, a bind parameter `$n`, or `NULL`
+    /// (`None`, no limit / offset). A
     /// literal's sign is folded as in `parse_literal`; a negative value is rejected at parse
     /// time with 2201W (LIMIT) / 2201X (OFFSET), and a positive magnitude over i64::MAX traps
     /// 22003 (the value -0 folds to 0 and is accepted). `is_limit` selects which structured
     /// error to raise. A parameter's value is checked when the statement is planned.
-    fn parse_count(&mut self, is_limit: bool) -> Result<RowCount> {
+    fn parse_count(&mut self, is_limit: bool) -> Result<Option<RowCount>> {
         if let Token::Param(n) = self.peek() {
             let n = *n;
             self.bump();
-            return Ok(RowCount::Param(n));
+            return Ok(Some(RowCount::Param(n)));
         }
-        self.parse_count_literal(is_limit).map(RowCount::Value)
+        if self.peek_keyword() == Some("null") {
+            self.bump();
+            return Ok(None);
+        }
+        let n = self.parse_count_literal(is_limit)?;
+        Ok(Some(RowCount::Value(n)))
     }
 
     fn parse_count_literal(&mut self, is_limit: bool) -> Result<i64> {
@@ -6139,6 +6212,36 @@ impl Parser {
         }
     }
 
+    /// The `column = {expr | DEFAULT} [, …]` list after SET — UPDATE, a MERGE's UPDATE action, and ON
+    /// CONFLICT DO UPDATE. A dotted target (`SET x.f = …`) names field `f` of column `x`, as in
+    /// PostgreSQL; resolution refuses it.
+    fn parse_assignments(&mut self) -> Result<Vec<Assignment>> {
+        let mut assignments = Vec::new();
+        loop {
+            let pos = self.here();
+            let column = self.expect_identifier()?;
+            let mut field = None;
+            while matches!(self.peek(), Token::Dot) {
+                self.bump();
+                let name = self.expect_identifier()?;
+                field.get_or_insert(name);
+            }
+            self.expect(&Token::Eq)?;
+            let (is_default, value) = self.parse_assignment_rhs()?;
+            assignments.push(Assignment {
+                column,
+                pos,
+                field,
+                is_default,
+                value,
+            });
+            if !matches!(self.peek(), Token::Comma) {
+                return Ok(assignments);
+            }
+            self.bump();
+        }
+    }
+
     /// The RHS of one `SET col = …` assignment — shared by standalone UPDATE and ON CONFLICT DO
     /// UPDATE. Returns `(true, placeholder)` for the `DEFAULT` form, which is special only when it is
     /// the complete RHS: keywords are legal identifiers, so `SET x = default + 1` parses `default`
@@ -6148,7 +6251,7 @@ impl Parser {
             matches!(self.peek_at(1), Token::Comma | Token::RParen | Token::Eof)
                 || matches!(
                     self.peek_keyword_at(1).as_deref(),
-                    Some("where" | "returning" | "when")
+                    Some("from" | "where" | "returning" | "when")
                 );
         if self.peek_keyword().as_deref() == Some("default") && next_is_terminator {
             self.bump();
@@ -6157,45 +6260,144 @@ impl Parser {
         Ok((false, self.parse_expr()?))
     }
 
-    /// `UPDATE <table> SET <col> = <operand> [, <col> = <operand>]* [WHERE <pred>]`.
-    fn parse_update(&mut self) -> Result<Update> {
+    /// The optional `[AS] alias` after a write's target (grammar.md §64, merge.md §1). A bare alias is
+    /// any word a `FROM` item's could be but those of `stop`, which start the next clause.
+    fn parse_target_alias(&mut self, stop: &[&str]) -> Result<Option<String>> {
+        if self.peek_keyword().as_deref() == Some("as") {
+            self.bump();
+            return Ok(Some(self.expect_identifier()?));
+        }
+        let bare = match self.peek() {
+            Token::QuotedIdent(_) => true,
+            Token::Word(w) => !is_table_ref_stop_keyword(w) && !stop.contains(&w.as_str()),
+            _ => false,
+        };
+        if bare {
+            return Ok(Some(self.expect_identifier()?));
+        }
+        Ok(None)
+    }
+
+    /// `UPDATE <table> [[AS] alias] SET <col> = <operand> [, <col> = <operand>]* [FROM <list>]
+    /// [WHERE <pred>] [RETURNING …]`. With a FROM list it is a [`CteBody::Merge`] (grammar.md §64).
+    fn parse_update(&mut self) -> Result<CteBody> {
         self.expect_keyword("update")?;
         let table_pos = self.here();
         let (db, table) = self.parse_qualified_table_name()?;
+        let alias = self.parse_target_alias(&["set"])?;
         self.expect_keyword("set")?;
 
-        let mut assignments = Vec::new();
-        loop {
-            let pos = self.here();
-            let column = self.expect_identifier()?;
-            self.expect(&Token::Eq)?;
-            let (is_default, value) = self.parse_assignment_rhs()?;
-            assignments.push(Assignment {
-                column,
-                pos,
-                is_default,
-                value,
-            });
-            if matches!(self.peek(), Token::Comma) {
-                self.bump();
-                continue;
-            }
-            break;
+        let assignments = self.parse_assignments()?;
+        if self.peek_keyword().as_deref() == Some("from") {
+            let action = MergeAction::Update(assignments);
+            return self.parse_joined_write(
+                MergeOrigin::Update,
+                table,
+                table_pos,
+                db,
+                alias,
+                action,
+            );
         }
-        if assignments.is_empty() {
-            return Err(syntax("UPDATE must set at least one column"));
-        }
-
         let filter = self.parse_optional_where()?;
         let returning = self.parse_returning()?;
-        Ok(Update {
+        Ok(CteBody::Update(Box::new(Update {
             table,
             table_pos,
             db,
+            alias,
             assignments,
             filter,
             returning,
             fk_target: None,
+        })))
+    }
+
+    /// The rest of a joined `UPDATE … FROM` / `DELETE … USING` from its FROM / USING keyword
+    /// (grammar.md §64): the MERGE of the list ON the WHERE condition, TRUE without one.
+    fn parse_joined_write(
+        &mut self,
+        origin: MergeOrigin,
+        table: String,
+        table_pos: SrcPos,
+        db: Option<String>,
+        alias: Option<String>,
+        action: MergeAction,
+    ) -> Result<CteBody> {
+        self.bump(); // FROM / USING
+        let (from, joins) = self.parse_from_clause()?;
+        let (source, source_label) = merge_source(from, joins);
+        let on = self
+            .parse_optional_where()?
+            .unwrap_or(Expr::Literal(Literal::Bool(true), SrcPos::NONE));
+        let returning = self.parse_returning()?;
+        Ok(CteBody::Merge(Box::new(Merge {
+            origin,
+            table,
+            table_pos,
+            db,
+            alias,
+            source,
+            source_label,
+            on,
+            clauses: vec![MergeClause {
+                kind: MergeMatch::Matched,
+                condition: None,
+                action,
+            }],
+            returning,
+        })))
+    }
+
+    /// `TRUNCATE [TABLE] [ONLY] name [*] [, …] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE |
+    /// RESTRICT]` (grammar.md §65). None of its words is reserved: TABLE and ONLY are keywords only
+    /// when a name follows.
+    fn parse_truncate(&mut self) -> Result<Truncate> {
+        self.expect_keyword("truncate")?;
+        if self.peek_keyword().as_deref() == Some("table") && is_ident(self.peek_at(1)) {
+            self.bump();
+        }
+        let mut targets = Vec::new();
+        loop {
+            if self.peek_keyword().as_deref() == Some("only") && is_ident(self.peek_at(1)) {
+                self.bump();
+            }
+            let table_pos = self.here();
+            let (db, table) = self.parse_qualified_table_name()?;
+            targets.push(TruncateTarget {
+                table,
+                table_pos,
+                db,
+            });
+            if matches!(self.peek(), Token::Star) {
+                self.bump();
+            }
+            if !matches!(self.peek(), Token::Comma) {
+                break;
+            }
+            self.bump();
+        }
+        let restart_identity = match self.peek_keyword().as_deref() {
+            Some(word @ ("restart" | "continue")) => {
+                let restart = word == "restart";
+                self.bump();
+                self.expect_keyword("identity")?;
+                restart
+            }
+            _ => false,
+        };
+        let cascade = match self.peek_keyword().as_deref() {
+            Some(word @ ("cascade" | "restrict")) => {
+                let cascade = word == "cascade";
+                self.bump();
+                cascade
+            }
+            _ => false,
+        };
+        Ok(Truncate {
+            targets,
+            restart_identity,
+            cascade,
         })
     }
 
@@ -6209,25 +6411,7 @@ impl Parser {
         self.expect_keyword("into")?;
         let table_pos = self.here();
         let (db, table) = self.parse_qualified_table_name()?;
-        // The target alias; `AS` is optional (PostgreSQL), so any word but USING is an alias.
-        let alias = if self.peek_keyword().as_deref() == Some("as") {
-            self.bump();
-            Some(self.expect_identifier()?)
-        } else {
-            match self.peek() {
-                Token::QuotedIdent(w) => {
-                    let w = w.clone();
-                    self.bump();
-                    Some(w)
-                }
-                Token::Word(w) if !w.eq_ignore_ascii_case("using") => {
-                    let w = w.clone();
-                    self.bump();
-                    Some(w)
-                }
-                _ => None,
-            }
-        };
+        let alias = self.parse_target_alias(&[])?;
         self.expect_keyword("using")?;
         // The source is one FROM item: a table_ref, possibly followed by joins (`USING a JOIN b ON
         // p ON cond`). A joined source — written so, or as an unaliased parenthesized join — is the
@@ -6238,42 +6422,7 @@ impl Parser {
         while let Some(j) = self.parse_join_clause()? {
             joins.push(j);
         }
-        let (source, source_label) = if joins.is_empty() {
-            let label = match &from.alias {
-                Some(a) => Some(a.clone()),
-                None if from.subquery.is_none()
-                    && from.values.is_none()
-                    && !from.name.is_empty() =>
-                {
-                    Some(from.name.clone())
-                }
-                None => None,
-            };
-            let source = QueryExpr::Select(Box::new(Select {
-                distinct: false,
-                distinct_on: Vec::new(),
-                items: SelectItems::All(StarPos(None, SrcPos::NONE)),
-                from: Some(from),
-                joins: Vec::new(),
-                filter: None,
-                group_by: Vec::new(),
-                having: None,
-                order_by: Vec::new(),
-                limit: None,
-                offset: None,
-                windows: Vec::new(),
-                join_group: false,
-                paren_join: false,
-                tail: Vec::new(),
-            }));
-            (source, label)
-        } else {
-            let mut body = join_group_body(from, joins);
-            if let QueryExpr::Select(sel) = &mut body {
-                sel.join_group = true;
-            }
-            (body, None)
-        };
+        let (source, source_label) = merge_source(from, joins);
         self.expect_keyword("on")?;
         let on = self.parse_expr()?;
         let mut clauses: Vec<MergeClause> = Vec::new();
@@ -6300,6 +6449,7 @@ impl Parser {
         }
         let returning = self.parse_returning()?;
         Ok(Merge {
+            origin: MergeOrigin::Merge,
             table,
             table_pos,
             db,
@@ -6356,24 +6506,7 @@ impl Parser {
             Some("update") if kind != MergeMatch::NotMatchedByTarget => {
                 self.bump();
                 self.expect_keyword("set")?;
-                let mut assignments = Vec::new();
-                loop {
-                    let pos = self.here();
-                    let column = self.expect_identifier()?;
-                    self.expect(&Token::Eq)?;
-                    let (is_default, value) = self.parse_assignment_rhs()?;
-                    assignments.push(Assignment {
-                        column,
-                        pos,
-                        is_default,
-                        value,
-                    });
-                    if matches!(self.peek(), Token::Comma) {
-                        self.bump();
-                        continue;
-                    }
-                    break;
-                }
+                let assignments = self.parse_assignments()?;
                 MergeAction::Update(assignments)
             }
             Some("delete") if kind != MergeMatch::NotMatchedByTarget => {
@@ -6473,22 +6606,35 @@ impl Parser {
         })
     }
 
-    /// `DELETE FROM <table> [WHERE <pred>]`. No WHERE deletes every row.
-    fn parse_delete(&mut self) -> Result<Delete> {
+    /// `DELETE FROM <table> [[AS] alias] [USING <list>] [WHERE <pred>] [RETURNING …]`. No WHERE
+    /// deletes every row. With a USING list it is a [`CteBody::Merge`] (grammar.md §64).
+    fn parse_delete(&mut self) -> Result<CteBody> {
         self.expect_keyword("delete")?;
         self.expect_keyword("from")?;
         let table_pos = self.here();
         let (db, table) = self.parse_qualified_table_name()?;
+        let alias = self.parse_target_alias(&[])?;
+        if self.peek_keyword().as_deref() == Some("using") {
+            return self.parse_joined_write(
+                MergeOrigin::Delete,
+                table,
+                table_pos,
+                db,
+                alias,
+                MergeAction::Delete,
+            );
+        }
         let filter = self.parse_optional_where()?;
         let returning = self.parse_returning()?;
-        Ok(Delete {
+        Ok(CteBody::Delete(Box::new(Delete {
             table,
             table_pos,
             db,
+            alias,
             filter,
             returning,
             fk_target: None,
-        })
+        })))
     }
 
     /// Parse an optional terminal `RETURNING <select_items>` clause (shared by
@@ -6576,18 +6722,34 @@ impl Parser {
 
     #[inline(never)]
     fn parse_select_items(&mut self) -> Result<SelectItems> {
-        if matches!(self.peek(), Token::Star) {
-            let pos = self.pos;
-            self.bump();
-            return Ok(SelectItems::All(StarPos(Some(pos), self.src_pos(pos))));
-        }
         let mut items = Vec::new();
         loop {
+            // A bare `*` (grammar.md §8) stands at any position and takes no label.
+            if matches!(self.peek(), Token::Star) {
+                let pos = self.pos;
+                self.bump();
+                let star = StarPos(Some(pos), self.src_pos(pos));
+                if matches!(self.peek(), Token::Comma) {
+                    self.bump();
+                } else if items.is_empty() {
+                    return Ok(SelectItems::All(star));
+                } else {
+                    items.push(SelectItem {
+                        expr: Expr::Star(star),
+                        alias: None,
+                    });
+                    break;
+                }
+                items.push(SelectItem {
+                    expr: Expr::Star(star),
+                    alias: None,
+                });
+                continue;
+            }
             // `t.*` — a qualified star (all columns of the relation labeled `t`), a select-list /
             // RETURNING item MIXABLE with other items (grammar.md §15). Recognized by the
             // three-token shape `identifier "." "*"` before the general expr parser, so `t.col`
-            // (Dot then a word) and `a * b` (no Dot) are untouched, and a bare `*` was already
-            // handled above. It takes no `AS` alias (PG rejects one).
+            // (Dot then a word) and `a * b` (no Dot) are untouched. It takes no `AS` alias (PG rejects one).
             if is_ident(self.peek())
                 && matches!(self.peek_at(1), Token::Dot)
                 && matches!(self.peek_at(2), Token::Star)
@@ -6737,9 +6899,50 @@ impl Parser {
         let start = self.pos;
         let lhs = self.parse_concat();
         if lhs.is_ok() && self.at_comparison() {
-            return self.parse_comparison_tail(lhs, start);
+            let is_distinct = self.at_is_distinct();
+            let lhs = self.parse_comparison_tail(lhs, start);
+            if !is_distinct && lhs.is_ok() && self.at_boolean_test() {
+                return self.parse_boolean_test_chain(lhs, start);
+            }
+            return lhs;
         }
         lhs
+    }
+
+    /// Whether `IS [NOT] DISTINCT` is next: PostgreSQL's non-associative `IS` level ends its right
+    /// operand, so no boolean test may follow it.
+    fn at_is_distinct(&self) -> bool {
+        self.peek_is_word() == Some("distinct")
+    }
+
+    /// Whether `IS [NOT] TRUE | FALSE | UNKNOWN` is next.
+    fn at_boolean_test(&self) -> bool {
+        matches!(self.peek_is_word(), Some("true" | "false" | "unknown"))
+    }
+
+    /// The word after the next tokens `IS [NOT]`.
+    fn peek_is_word(&self) -> Option<&str> {
+        if self.peek_keyword() != Some("is") {
+            return None;
+        }
+        match self.peek_keyword_at(1) {
+            Some("not") => self.peek_keyword_at(2),
+            w => w,
+        }
+    }
+
+    /// The boolean tests after a comparison, each over the one before: `n > 1 IS UNKNOWN` tests the
+    /// comparison (grammar.md §66). Each wraps its operand in one more AST level.
+    #[inline(never)]
+    fn parse_boolean_test_chain(&mut self, lhs: Result<Expr>, start: usize) -> Result<Expr> {
+        let mut lhs = lhs?;
+        let base = self.depth;
+        while self.at_boolean_test() {
+            self.deepen()?;
+            lhs = self.parse_comparison_tail(Ok(lhs), start)?;
+        }
+        self.depth = base;
+        Ok(lhs)
     }
 
     /// Whether a comparison-level operator follows an operand: `IS`, `[NOT] IN | BETWEEN | LIKE |
@@ -6841,6 +7044,21 @@ impl Parser {
                         negated,
                         kind,
                         unique_keys,
+                    });
+                }
+                // IS [NOT] TRUE | FALSE | UNKNOWN (grammar.md §66).
+                let test = match self.peek_keyword() {
+                    Some("true") => Some(BooleanTest::True),
+                    Some("false") => Some(BooleanTest::False),
+                    Some("unknown") => Some(BooleanTest::Unknown),
+                    _ => None,
+                };
+                if let Some(test) = test {
+                    self.bump_syntax_word();
+                    return Ok(Expr::IsBoolean {
+                        operand: Box::new(lhs),
+                        test,
+                        negated,
                     });
                 }
                 self.expect_keyword("null")?;
@@ -7132,6 +7350,13 @@ impl Parser {
             Token::QuestionPipe => BinaryOp::JsonHasAnyKey,
             Token::QuestionAmp => BinaryOp::JsonHasAllKeys,
             Token::HashMinus => BinaryOp::JsonDeletePath,
+            // The integer bitwise operators (functions.md §2.1) lex as generic operator tokens.
+            Token::Op(s) => match s.as_str() {
+                "&" => BinaryOp::BitAnd,
+                "|" => BinaryOp::BitOr,
+                "#" => BinaryOp::BitXor,
+                _ => return None,
+            },
             _ => return None,
         })
     }
@@ -7525,9 +7750,11 @@ impl Parser {
                 Token::Dot if field_accessible => {
                     self.bump();
                     if matches!(self.peek(), Token::Star) {
+                        let pos = StarPos(Some(self.pos), self.src_pos(self.pos));
                         self.bump();
                         expr = Expr::FieldStar {
                             base: Box::new(expr),
+                            pos,
                         };
                         field_accessible = false; // `.*` is terminal
                     } else {
@@ -8227,6 +8454,10 @@ impl Parser {
         if matches!(self.peek(), Token::Word(w) if w == "position") {
             return self.parse_position_form();
         }
+        // An UNQUOTED `trim` is only the SQL special form.
+        if matches!(self.peek(), Token::Word(w) if w == "trim") {
+            return self.parse_trim_form();
+        }
         // An UNQUOTED `substring` / `overlay` admits its SQL special form after the first argument
         // (below).
         let substring_form = matches!(self.peek(), Token::Word(w) if w == "substring");
@@ -8528,6 +8759,72 @@ impl Parser {
             agg_order: None,
             pos,
         })
+    }
+
+    /// Consume a keyword of an expression's own syntax, recorded in `syntax_words`.
+    fn bump_syntax_word(&mut self) {
+        self.syntax_words.push(self.pos);
+        self.bump();
+    }
+
+    /// The SQL special form `TRIM([BOTH | LEADING | TRAILING] [chars] FROM s)` and its comma forms
+    /// (grammar.ebnf `trim_expr`, grammar.md §67), the cursor on the unquoted `trim`. Desugars to
+    /// `btrim` / `ltrim` / `rtrim(s[, chars])`, the expression before FROM appended last, as in
+    /// PostgreSQL. No FILTER / OVER may follow (the form is not a function application).
+    fn parse_trim_form(&mut self) -> Result<Expr> {
+        let pos = self.here();
+        let (name, args) = self.parse_trim_call()?;
+        Ok(Expr::FuncCall {
+            name: name.to_string(),
+            args,
+            arg_names: None,
+            star: false,
+            distinct: false,
+            filter: None,
+            variadic: false,
+            over: None,
+            over_name: None,
+            within_group: None,
+            agg_order: None,
+            pos,
+        })
+    }
+
+    /// The function a `TRIM(…)` form names and the arguments of its call.
+    fn parse_trim_call(&mut self) -> Result<(&'static str, Vec<Expr>)> {
+        self.bump(); // TRIM
+        self.expect(&Token::LParen)?;
+        let side = match self.peek_keyword() {
+            Some("both") => Some("btrim"),
+            Some("leading") => Some("ltrim"),
+            Some("trailing") => Some("rtrim"),
+            _ => None,
+        };
+        if side.is_some() {
+            self.bump_syntax_word();
+        }
+        let mut args = Vec::new();
+        let mut chars = None;
+        if self.peek_keyword() == Some("from") {
+            self.bump_syntax_word();
+            args.push(self.parse_expr()?);
+        } else {
+            let first = self.parse_expr()?;
+            if self.peek_keyword() == Some("from") {
+                self.bump_syntax_word();
+                chars = Some(first);
+                args.push(self.parse_expr()?);
+            } else {
+                args.push(first);
+            }
+        }
+        while matches!(self.peek(), Token::Comma) {
+            self.bump();
+            args.push(self.parse_expr()?);
+        }
+        args.extend(chars);
+        self.expect(&Token::RParen)?;
+        Ok((side.unwrap_or("btrim"), args))
     }
 
     /// The tail of the SQL special form `OVERLAY(s PLACING r FROM start [FOR count])` (grammar.ebnf
@@ -8968,20 +9265,78 @@ fn modifier_list(tokens: &[Token]) -> Option<(usize, bool)> {
     matches!(tokens.get(i), Some(Token::RParen)).then_some((i, identifier))
 }
 
+/// The token index of `rel` in the `( rel ) .` whose dot is at `dot` (any number of parentheses);
+/// `None` when the dot follows no parenthesized bare name.
+pub(crate) fn parenthesized_name_at(tokens: &[Token], dot: usize) -> Option<usize> {
+    let parens = tokens[..dot]
+        .iter()
+        .rev()
+        .take_while(|t| matches!(t, Token::RParen))
+        .count();
+    let name = dot.checked_sub(parens + 1)?;
+    let opens = name.checked_sub(parens)?;
+    (parens > 0
+        && is_ident(&tokens[name])
+        && tokens[opens..name]
+            .iter()
+            .all(|t| matches!(t, Token::LParen)))
+    .then_some(name)
+}
+
+/// Each `( table ) . name` of a stored expression over `table`, as the token indices of the table name
+/// and the dot. It is `table . name` (grammar.md §15), so a rewrite follows it; with a column of the
+/// table's own name, `( table )` is that column instead and there is none.
+fn whole_row_fields(tokens: &[Token], table: &str, columns: &[String]) -> Vec<(usize, usize)> {
+    if columns.iter().any(|c| c == table) {
+        return Vec::new();
+    }
+    (0..tokens.len())
+        .filter(|&i| matches!(tokens[i], Token::Dot))
+        .filter_map(|dot| Some((parenthesized_name_at(tokens, dot)?, dot)))
+        .filter(|&(name, _)| token_names(&tokens[name], table))
+        .collect()
+}
+
+/// The rewritten tokens as stored text, and its parse. `unwrap` lists each `( table ) . name` to write
+/// as `table . name`: once a column takes the table's name, only the qualified form reads the relation.
+fn rewritten_expression(tokens: &[Token], unwrap: &[(usize, usize)]) -> Result<(String, Expr)> {
+    let in_parens = |i: usize| {
+        unwrap.iter().any(|&(name, dot)| {
+            let parens = dot - name - 1;
+            i != name && (name - parens..dot).contains(&i)
+        })
+    };
+    let kept: Vec<Token> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| !matches!(t, Token::Eof) && !in_parens(*i))
+        .map(|(_, t)| t.clone())
+        .collect();
+    let text = render_tokens(&kept);
+    let expr = parse_expression(&text)?;
+    Ok((text, expr))
+}
+
 /// Rewrite references to one table column in persisted expression text, then reparse the result.
 /// Stored expressions have no source positions, so this walks the canonical token stream: bare
-/// identifiers and `table.column` names are columns; function/type/named-argument identifiers and
-/// composite-field names are not (alter.md §2.2).
+/// identifiers and `table.column` / `(table).column` names are columns; function/type/named-argument
+/// identifiers and composite-field names are not (alter.md §2.2). `columns` is the table's column
+/// names before the rename.
 pub(crate) fn rewrite_column_identifier(
     text: &str,
     table: &str,
+    columns: &[String],
     old: &str,
     new: &str,
 ) -> Result<(String, Expr)> {
     let mut tokens = lex(text)?;
+    let row_fields = whole_row_fields(&tokens, table, columns);
+    let mut p = Parser::new(tokens.clone());
+    p.parse_expr()?;
+    let syntax_words = p.syntax_words;
     let mut skip_until = 0;
     for i in 0..tokens.len() {
-        if i < skip_until {
+        if i < skip_until || syntax_words.contains(&i) {
             continue;
         }
         // A name in a cast's type modifier or a typed literal is data. An ordinary
@@ -9005,34 +9360,48 @@ pub(crate) fn rewrite_column_identifier(
         let skip = matches!(next, Some(Token::LParen | Token::FatArrow | Token::Str(_)))
             || matches!(prev, Some(Token::DoubleColon))
             || matches!(prev, Some(Token::Word(w)) if w == "as")
-            || (matches!(prev, Some(Token::Dot)) && !prev2.is_some_and(|t| token_names(t, table)))
+            || (matches!(prev, Some(Token::Dot))
+                && !prev2.is_some_and(|t| token_names(t, table))
+                && !row_fields.iter().any(|&(_, dot)| dot + 1 == i))
             || (matches!(next, Some(Token::Dot)) && old == table);
         if !skip {
             tokens[i] = name_token(new);
         }
     }
-    if matches!(tokens.last(), Some(Token::Eof)) {
-        tokens.pop();
-    }
-    let rewritten = render_tokens(&tokens);
-    let expr = parse_expression(&rewritten)?;
-    Ok((rewritten, expr))
+    rewritten_expression(&tokens, if new == table { &row_fields } else { &[] })
 }
 
-/// Rewrite a persisted qualified reference's table label during `RENAME TO`.
-pub(crate) fn rewrite_table_qualifier(text: &str, old: &str, new: &str) -> Result<(String, Expr)> {
+/// Write each `(table).column` of a stored expression as `table.column`, for a column about to take the
+/// table's name. `columns` is the table's column names before it.
+pub(crate) fn qualify_whole_row_fields(
+    text: &str,
+    table: &str,
+    columns: &[String],
+) -> Result<(String, Expr)> {
+    let tokens = lex(text)?;
+    rewritten_expression(&tokens, &whole_row_fields(&tokens, table, columns))
+}
+
+/// Rewrite a persisted qualified reference's table label during `RENAME TO`. `columns` is the table's
+/// column names.
+pub(crate) fn rewrite_table_qualifier(
+    text: &str,
+    columns: &[String],
+    old: &str,
+    new: &str,
+) -> Result<(String, Expr)> {
     let mut tokens = lex(text)?;
+    let row_fields = whole_row_fields(&tokens, old, columns);
+    for &(name, _) in &row_fields {
+        tokens[name] = name_token(new);
+    }
     for i in 0..tokens.len().saturating_sub(1) {
         if token_names(&tokens[i], old) && matches!(tokens.get(i + 1), Some(Token::Dot)) {
             tokens[i] = name_token(new);
         }
     }
-    if matches!(tokens.last(), Some(Token::Eof)) {
-        tokens.pop();
-    }
-    let rewritten = render_tokens(&tokens);
-    let expr = parse_expression(&rewritten)?;
-    Ok((rewritten, expr))
+    let taken = columns.iter().any(|c| c == new);
+    rewritten_expression(&tokens, if taken { &row_fields } else { &[] })
 }
 
 /// Parse a name-valued TEXT argument as exactly one identifier — the sequence functions'
@@ -9110,6 +9479,33 @@ pub fn quote_identifier(name: &str) -> String {
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
+}
+
+/// A parsed type name ([`Parser::expect_type_name`], `[]` appended for an array) and its modifier as
+/// SQL text that parses back to them: the modifier stands before an array's brackets, and a name the
+/// parser would read as another is quoted.
+pub(crate) fn type_name_sql(name: &str, type_mod: Option<&TypeMod>) -> String {
+    let (base, brackets) = match name.strip_suffix("[]") {
+        Some(base) => (base, "[]"),
+        None => (name, ""),
+    };
+    let mut sql = match base {
+        // Written as bare words.
+        "character varying"
+        | "double precision"
+        | "timestamp with time zone"
+        | "timestamp without time zone"
+        | "time without time zone" => base.to_string(),
+        // The bare word is the character type, which is parsed as bpchar.
+        "char" | "character" | "nchar" => format!("\"{base}\""),
+        _ => quote_identifier(base),
+    };
+    if let Some(m) = type_mod {
+        sql.push(' ');
+        sql.push_str(&m.render());
+    }
+    sql.push_str(brackets);
+    sql
 }
 
 fn render_token(t: &Token) -> String {
@@ -9248,6 +9644,40 @@ fn splice_leading_group(item: TableRef, joins: Vec<JoinClause>) -> (TableRef, Ve
     let mut out = group.joins;
     out.extend(joins);
     (group.from.expect("a join group has a FROM item"), out)
+}
+
+/// The source of a MERGE, or of a joined UPDATE / DELETE (grammar.md §64), as the query `SELECT * FROM
+/// source` it is evaluated as, and its label: a lone item's alias, else its name (`None` for an
+/// unaliased derived table). More than one item is the unaliased join group `SELECT * FROM a JOIN b …`,
+/// whose inner labels stay visible (merge.md §2).
+fn merge_source(from: TableRef, joins: Vec<JoinClause>) -> (QueryExpr, Option<String>) {
+    let joined = !joins.is_empty();
+    let label = match &from.alias {
+        _ if joined => None,
+        Some(a) => Some(a.clone()),
+        None if from.subquery.is_none() && from.values.is_none() && !from.name.is_empty() => {
+            Some(from.name.clone())
+        }
+        None => None,
+    };
+    let mut body = join_group_body(from, joins);
+    if let QueryExpr::Select(sel) = &mut body {
+        sel.join_group = joined;
+        sel.paren_join = joined;
+    }
+    (body, label)
+}
+
+/// The top-level statement of a parsed UPDATE or DELETE.
+fn dml_statement(body: CteBody) -> Statement {
+    match body {
+        CteBody::Update(upd) => Statement::Update(*upd),
+        CteBody::Delete(del) => Statement::Delete(*del),
+        CteBody::Merge(m) => Statement::Merge(*m),
+        CteBody::Insert(_) | CteBody::Query(_) => {
+            unreachable!("an UPDATE or DELETE parses to its own body or a joined one")
+        }
+    }
 }
 
 /// The body of a parenthesized join (grammar.md §15): a `SELECT *` over its chain. Unaliased, the
@@ -9535,6 +9965,7 @@ fn is_table_ref_stop_keyword(kw: &str) -> bool {
             | "order"
             | "limit"
             | "offset"
+            | "fetch"
             | "join"
             | "inner"
             | "cross"

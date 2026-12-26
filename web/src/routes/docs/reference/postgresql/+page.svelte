@@ -29,7 +29,7 @@
       [
         'String literals',
         'Partial',
-        'Use ordinary single quotes or Unicode escapes. Dollar quoting and E strings are unavailable.',
+        "Use ordinary single quotes, E'…' escape strings or Unicode escapes. Dollar quoting is unavailable.",
         '/docs/reference/lexical/#strings'
       ],
       [
@@ -91,13 +91,13 @@
       [
         'LIMIT, OFFSET',
         'Partial',
-        'Use nonnegative integer literals or bind parameters. LIMIT ALL and arbitrary expressions are unavailable.',
+        'Use nonnegative integer literals or bind parameters. LIMIT ALL and OFFSET … ROWS are accepted. Arbitrary count expressions are unavailable.',
         clause('limit')
       ],
       [
         'FETCH FIRST, WITH TIES',
-        'Unsupported',
-        'Use LIMIT for a strict row count. To include ties, filter on rank() in an outer query.',
+        'Partial',
+        'FETCH FIRST n ROWS ONLY is another spelling of LIMIT. WITH TIES raises 0A000. To include ties, filter on rank() in an outer query.',
         clause('limit')
       ],
       [
@@ -116,14 +116,14 @@
       ],
       [
         'UPDATE FROM',
-        'Unsupported',
-        'Use MERGE with a unique source match per target or a correlated subquery. UPDATE also omits target aliases.',
+        'Supported',
+        'If several source rows match one target row, the first match in source order is used. PostgreSQL leaves the choice undefined.',
         statement('update')
       ],
       [
         'DELETE USING',
-        'Unsupported',
-        'Use WHERE EXISTS with a correlated subquery. DELETE also omits target aliases.',
+        'Supported',
+        'Join the target to other tables in USING. Each matched target row is deleted once.',
         statement('delete')
       ],
       [
@@ -140,9 +140,9 @@
       ],
       [
         'TRUNCATE',
-        'Unsupported',
-        'DELETE FROM table_name removes rows subject to normal deletion rules. Restart sequences separately if needed.',
-        statement('delete')
+        'Supported',
+        'Empty one or more tables, with RESTART IDENTITY and CASCADE. It requires the DELETE privilege, since jed has no TRUNCATE privilege.',
+        statement('truncate')
       ],
       [
         'UPDATE of UNIQUE keys',

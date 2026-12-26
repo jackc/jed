@@ -1444,7 +1444,7 @@ pub(crate) fn coerce_record_text(
 pub(crate) fn rexpr_const_to_value(node: &RExpr) -> Result<Value> {
     Ok(match node {
         RExpr::ConstNull => Value::Null,
-        RExpr::ConstInt(n) => Value::Int(*n),
+        RExpr::ConstInt(n, _) => Value::Int(*n),
         RExpr::ConstBool(b) => Value::Bool(*b),
         RExpr::ConstText(s) => Value::Text(s.clone()),
         RExpr::ConstBpchar(s) => Value::Bpchar(s.clone()),

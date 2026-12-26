@@ -67,6 +67,75 @@ test("grant adds and revoke wins", () => {
   assert.equal(db.privileges.allowsTable("t", "insert"), false);
 });
 
+// DELETE on each table a TRUNCATE empties, one CASCADE adds included, and no DDL permission
+// (session.md §5.3).
+test("TRUNCATE needs DELETE on every table it empties", () => {
+  const db = memDb().session();
+  db.execute("CREATE TABLE p (id i32 PRIMARY KEY)");
+  db.execute("CREATE TABLE ch (id i32 PRIMARY KEY, p i32 REFERENCES p)");
+  db.execute("CREATE TABLE g (id i32 PRIMARY KEY, c i32 REFERENCES ch)");
+  db.execute("INSERT INTO p VALUES (1)");
+  db.execute("INSERT INTO ch VALUES (1, 1)");
+  db.execute("INSERT INTO g VALUES (1, 1)");
+  db.setAllowDdl(false);
+  db.setDefaultPrivileges(PrivilegeSet.empty().with("select"));
+  db.grant(PrivilegeSet.empty().with("delete"), "p");
+  db.grant(PrivilegeSet.empty().with("delete"), "ch");
+  for (const sql of [
+    "TRUNCATE g",
+    "TRUNCATE p, ch, g",
+    "TRUNCATE ch CASCADE",
+    "TRUNCATE p CASCADE",
+  ]) {
+    assert.throws(
+      () => db.execute(sql),
+      (e: unknown) =>
+        e instanceof EngineError &&
+        e.code() === "42501" &&
+        e.message.includes("permission denied for table g"),
+      sql,
+    );
+  }
+  // Without CASCADE the foreign key refuses the statement, not the envelope.
+  assert.equal(
+    code(() => db.execute("TRUNCATE ch")),
+    "0A000",
+  );
+  db.grant(PrivilegeSet.empty().with("delete"), "g");
+  db.execute("TRUNCATE p CASCADE");
+  assert.equal(db.all("SELECT id FROM g").length, 0);
+});
+
+// UPDATE … FROM / DELETE … USING need the write privilege and SELECT on the target, whatever they
+// read, and SELECT on the source (session.md §5.3).
+test("a joined write needs SELECT on its target", () => {
+  const db = memDb().session();
+  db.execute("CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
+  db.execute("CREATE TABLE u (id i32 PRIMARY KEY, w i32)");
+  db.setDefaultPrivileges(PrivilegeSet.empty().with("update").with("delete"));
+  db.grant(PrivilegeSet.empty().with("select"), "u");
+  const joined = ["UPDATE t SET v = 1 FROM u", "DELETE FROM t USING u"];
+  const denied = (sql: string): void => {
+    assert.equal(
+      code(() => db.execute(sql)),
+      "42501",
+      sql,
+    );
+  };
+  db.execute("UPDATE t SET v = 1");
+  for (const sql of joined) denied(sql);
+  db.grant(PrivilegeSet.empty().with("select"), "t");
+  for (const sql of joined) db.execute(sql);
+  // A function in an assignment, the source, the condition or RETURNING needs EXECUTE.
+  db.revoke(PrivilegeSet.empty().with("execute"), "abs");
+  denied("UPDATE t SET v = abs(w) FROM u");
+  denied("UPDATE t SET v = 1 FROM (SELECT abs(id) AS k FROM u) s");
+  denied("DELETE FROM t USING u WHERE abs(u.id) = t.id");
+  denied("DELETE FROM t USING u RETURNING abs(w)");
+  db.revoke(PrivilegeSet.empty().with("select"), "u");
+  for (const sql of joined) denied(sql);
+});
+
 test("allow_ddl gate is independent of table privileges", () => {
   const db = memDb().session();
   db.execute("CREATE TABLE t (id i32 PRIMARY KEY, v i32)");

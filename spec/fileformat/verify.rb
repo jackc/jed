@@ -28,7 +28,8 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 91 # Each persisted function dependency records its origin and the roles it filled.
+VERSION = 92 # An array or range column may carry an expression default.
+# v91: each persisted function dependency records its origin and the roles it filled.
 # v90: GiST expression keys use the v26 marker and text. After index_kind, each
 # expression contributes its result type, in key order. Host opclasses still use the v86 list.
 # v89: a fixed-width slot for a decimal-class host column — a type directory entry's flags
@@ -2965,6 +2966,21 @@ RANGE_TABLE = {
          [5, nil, { lower: 1, upper: 2, lower_inc: true, upper_inc: false }]]
 }.freeze
 
+# Expression defaults on array and range columns (v92, spec/design/constraints.md §2): flags bit3 and the
+# expression's text after the element descriptor, before a text[] column's collation. The cores build
+# this via
+#   CREATE TABLE t (id i32 PRIMARY KEY, tags text[] NOT NULL DEFAULT '{}',
+#                   xs i32[] DEFAULT ARRAY[1, 2], r i32range DEFAULT int4range(1, 5))
+#   INSERT INTO t (id) VALUES (1); INSERT INTO t VALUES (2, '{a}', NULL, 'empty')
+CONTAINER_DEFAULT_TABLE = {
+  name: "t",
+  columns: [col("id", "i32", pk: true), col("tags", "text[]", not_null: true, default_expr: "'{}'"),
+            col("xs", "i32[]", default_expr: "array [ 1 , 2 ]"),
+            col("r", "i32range", default_expr: "int4range ( 1 , 5 )")],
+  rows: [[1, [], [1, 2], { lower: 1, upper: 5, lower_inc: true, upper_inc: false }],
+         [2, %w[a], nil, :empty]]
+}.freeze
+
 # A table with an i32range PRIMARY KEY (the range-PK slice — range is the first CONTAINER key,
 # encoding.md §2.11). Pins the recursive range-bounds key in the key slot: the empty range (key
 # 0x00), an unbounded-lower range, a fully-unbounded range, and finite-bound ranges — listed in
@@ -4040,6 +4056,7 @@ FIXTURES = ([
   { file: "uuid_table.jed",      page_size: 256, tables: [UUID_TABLE] },
   { file: "default_table.jed",   page_size: 256, tables: [DEFAULT_TABLE] },
   { file: "default_expr_table.jed", page_size: 256, tables: [DEFAULT_EXPR_TABLE] },
+  { file: "container_default_table.jed", page_size: 256, tables: [CONTAINER_DEFAULT_TABLE] },
   { file: "generated_table.jed", page_size: 256, tables: [GENERATED_TABLE] },
   { file: "generated_virtual_table.jed", page_size: 256, tables: [GENERATED_VIRTUAL_TABLE] },
   { file: "timestamp_table.jed",   page_size: 256, tables: [TIMESTAMP_TABLE] },
@@ -4774,8 +4791,8 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       next
     end
     # An array column (v10): type_code 15, flags, then the element-type descriptor
-    # (spec/design/array.md §3). Array columns carry no default this slice (bits 2/3 = 0). A text[]
-    # column with a non-C collation sets bit6 has_collation (v36) and appends the name after the
+    # (spec/design/array.md §3). A DEFAULT is always an expression default (v92, bit3): its text
+    # follows the element descriptor, in the slot a generation expression takes. A text[] column with a non-C collation sets bit6 has_collation (v36) and appends the name after the
     # element descriptor.
     if (elem = array_elem(c[:type]))
       out << [15].pack("C")
@@ -4784,26 +4801,30 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor. bit0
       # generated_virtual (v62).
       aflags |= 0b1000_1000 if c[:generated]
+      aflags |= 0b1000 if c[:default_expr]
       aflags |= 0b1 if c[:virtual]
       out << [aflags].pack("C")
       push_array_element_type(out, elem, c)
-      out << u16(c[:generated].bytesize) << c[:generated].b if c[:generated]
+      atext = c[:default_expr] || c[:generated]
+      out << u16(atext.bytesize) << atext.b if atext
       out << generated_flags_bytes(c)
       out << u16(c[:collation].bytesize) << c[:collation].b if c[:collation]
       next
     end
     # A range column (v15): type_code 17, flags, then the element-type descriptor — one scalar
-    # code (spec/design/ranges.md §3). Range columns carry no default this slice (bits 2/3 = 0).
+    # code (spec/design/ranges.md §3), then an expression default's text (v92, bit3).
     if (relem = range_elem(c[:type]))
       out << [17].pack("C")
       rflags = c[:not_null] ? 0b10 : 0
       # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor. bit0
       # generated_virtual (v62).
       rflags |= 0b1000_1000 if c[:generated]
+      rflags |= 0b1000 if c[:default_expr]
       rflags |= 0b1 if c[:virtual]
       out << [rflags].pack("C")
       out << scalar_ref(relem) # the element's reference, no typmod (v74)
-      out << u16(c[:generated].bytesize) << c[:generated].b if c[:generated]
+      rtext = c[:default_expr] || c[:generated]
+      out << u16(rtext.bytesize) << rtext.b if rtext
       out << generated_flags_bytes(c)
       next
     end
@@ -8274,15 +8295,14 @@ def domain_column_bytes(c)
   flags |= 0b100_0000 if c[:collation]
   flags |= 0b1000_1000 if c[:generated]
   dn = c[:domain].delete_suffix("[]")
+  flags |= 0b1000 if c[:default_expr]
   if c[:domain].end_with?("[]")
     out << [15, flags, 22].pack("CCC") << u16(dn.bytesize) << dn.b
-    out << u16(c[:generated].bytesize) << c[:generated].b if c[:generated]
   else
-    flags |= 0b1000 if c[:default_expr]
     out << [22, flags].pack("CC") << u16(dn.bytesize) << dn.b
-    text = c[:default_expr] || c[:generated]
-    out << u16(text.bytesize) << text.b if text
   end
+  text = c[:default_expr] || c[:generated]
+  out << u16(text.bytesize) << text.b if text
   out << generated_flags_bytes(c)
   out << u16(c[:collation].bytesize) << c[:collation].b if c[:collation]
   out
@@ -8525,7 +8545,8 @@ def decode_table_entry(buf, pos, state: true)
       next
     end
     # An array column (v10, type_code 15): flags, then the element-type descriptor
-    # (spec/design/array.md §3). The column type is the element type's string + "[]". No default.
+    # (spec/design/array.md §3). The column type is the element type's string + "[]". Bit3 without
+    # bit7 is an expression default (v92).
     if tc.getbyte(0) == 15
       aflags, pos = take(buf, pos, 1)
       af = aflags.getbyte(0)
@@ -8533,8 +8554,6 @@ def decode_table_entry(buf, pos, state: true)
       raise "generated_virtual set without is_generated" if (af & 0b1000_0001) == 0b1
 
       check_container_generated_flags(af)
-      raise "default_is_expr set on an array column" if (af & 0b1000) != 0 && (af & 0b1000_0000).zero?
-
       elem_domain = buf.getbyte(pos) == 22
       pos += 1 if elem_domain
       etm = {}
@@ -8544,7 +8563,9 @@ def decode_table_entry(buf, pos, state: true)
         elem_type, etm, pos = read_array_element_type(buf, pos)
       end
       agenerated = nil
-      agenerated, pos = take_str(buf, pos) if (af & 0b1000_0000) != 0
+      agenerated, pos = take_str(buf, pos) if (af & 0b1000) != 0
+      adefault_expr = nil
+      agenerated, adefault_expr = nil, agenerated if (af & 0b1000_0000).zero?
       adeps = []
       adeps, pos = read_generated_flags(buf, pos, (af & 0b1) != 0) if agenerated
       # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
@@ -8558,7 +8579,7 @@ def decode_table_entry(buf, pos, state: true)
       end
       columns << { name: cname, type: "#{elem_type}[]", pk: false, not_null: (af & 0b10) != 0,
                    precision: etm[:precision], scale: etm[:scale], varchar_len: etm[:varchar_len],
-                   default: :none, default_expr: nil, identity: nil, collation: collation,
+                   default: :none, default_expr: adefault_expr, identity: nil, collation: collation,
                    temporal: etm[:temporal] }
                  .merge(agenerated ? { generated: agenerated } : {})
                  .merge(adeps.empty? ? {} : { generated_host_deps: adeps })
@@ -8567,7 +8588,8 @@ def decode_table_entry(buf, pos, state: true)
       next
     end
     # A range column (v15, type_code 17): flags, then the element-type descriptor — one scalar code
-    # (spec/design/ranges.md §3). The column type is the element's range name. No default this slice.
+    # (spec/design/ranges.md §3). The column type is the element's range name. Bit3
+    # without bit7 is an expression default (v92).
     if tc.getbyte(0) == 17
       rflags, pos = take(buf, pos, 1)
       rf = rflags.getbyte(0)
@@ -8575,17 +8597,18 @@ def decode_table_entry(buf, pos, state: true)
       raise "generated_virtual set without is_generated" if (rf & 0b1000_0001) == 0b1
 
       check_container_generated_flags(rf)
-      raise "invalid range column flags" if (rf & 0b100_0000) != 0 ||
-                                            ((rf & 0b1000) != 0 && (rf & 0b1000_0000).zero?)
+      raise "invalid range column flags" if (rf & 0b100_0000) != 0
 
       rname, pos = read_range_elem(buf, pos)
       rgenerated = nil
-      rgenerated, pos = take_str(buf, pos) if (rf & 0b1000_0000) != 0
+      rgenerated, pos = take_str(buf, pos) if (rf & 0b1000) != 0
+      rdefault_expr = nil
+      rgenerated, rdefault_expr = nil, rgenerated if (rf & 0b1000_0000).zero?
       rdeps = []
       rdeps, pos = read_generated_flags(buf, pos, (rf & 0b1) != 0) if rgenerated
       columns << { name: cname, type: rname, pk: false, not_null: (rf & 0b10) != 0,
                    precision: nil, scale: nil, varchar_len: nil, default: :none,
-                   default_expr: nil, identity: nil, collation: nil, temporal: nil }
+                   default_expr: rdefault_expr, identity: nil, collation: nil, temporal: nil }
                  .merge(rgenerated ? { generated: rgenerated } : {})
                  .merge(rdeps.empty? ? {} : { generated_host_deps: rdeps })
                  .merge((rf & 0b1) != 0 ? { virtual: true } : {})

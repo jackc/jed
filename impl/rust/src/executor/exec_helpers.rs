@@ -1253,7 +1253,7 @@ pub(crate) fn subquery_row_value(mut row: Vec<Value>, row_valued: bool) -> Value
 pub(crate) fn value_to_rexpr(v: &Value) -> RExpr {
     match v {
         Value::Null => RExpr::ConstNull,
-        Value::Int(n) => RExpr::ConstInt(*n),
+        Value::Int(n) => RExpr::ConstInt(*n, None),
         Value::Bool(b) => RExpr::ConstBool(*b),
         Value::Text(s) => RExpr::ConstText(s.clone()),
         Value::Bpchar(s) => RExpr::ConstBpchar(s.clone()),
@@ -1457,6 +1457,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         RExpr::InList(operands) => operands.iter().any(|o| rexpr_references_outer(o, depth)),
         RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }
+        | RExpr::IsBoolean { operand, .. }
         | RExpr::JsonCtor { operand, .. } => rexpr_references_outer(operand, depth),
         RExpr::Case { arms, els, .. } => {
             arms.iter()
@@ -1512,7 +1513,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         }
         RExpr::Column(_)
         | RExpr::Param(_)
-        | RExpr::ConstInt(_)
+        | RExpr::ConstInt(..)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
         | RExpr::ConstBpchar(_)
@@ -1661,6 +1662,7 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
         }
         RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }
+        | RExpr::IsBoolean { operand, .. }
         | RExpr::JsonCtor { operand, .. } => collect_touched_mode(operand, depth, touched, direct),
         RExpr::Case { arms, els, .. } => {
             for (c, r) in arms {
@@ -1724,7 +1726,7 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
             }
         }
         RExpr::Param(_)
-        | RExpr::ConstInt(_)
+        | RExpr::ConstInt(..)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
         | RExpr::ConstBpchar(_)
@@ -1830,10 +1832,16 @@ pub(crate) fn expand_group_by(items: &[GroupItem]) -> Result<Vec<Vec<&Expr>>> {
 }
 
 /// The resolution of one `GROUP BY` grouping term (aggregates.md §15): either an input COLUMN at a
-/// flat row index, or a general EXPRESSION to materialize (its resolved node + type + canonical AST).
+/// flat row index, or a key to materialize: its resolved node, type, identity and collation derivation
+/// (`None` for a non-collatable type).
 pub(crate) enum GroupKeyResolved {
     Column(usize),
-    Expr(RExpr, ResolvedType, Expr),
+    Expr {
+        node: RExpr,
+        ty: ResolvedType,
+        key: GroupKey,
+        deriv: Deriv,
+    },
 }
 
 /// Output row `j` of a columnar emission (packed-leaf.md §11 Tracks A2–A4), gathered from the dense

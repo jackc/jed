@@ -4,7 +4,7 @@
 //! callable before any database is opened. It yields one statement's source text at a time, lazily,
 //! buffering nothing across statements (an O(n) scan, no parse tree).
 //!
-//! It scans at the lexer level so a `;` inside a **string literal**, a **quoted identifier**, a
+//! It scans at the lexer level so a `;` inside a **string literal** (an `E'…'` one included), a **quoted identifier**, a
 //! **dollar-quoted string**, or a **line/block comment** is never a statement boundary. It does *not* validate tokens (a lone `!`
 //! is just a byte to the splitter — the error surfaces when the host feeds the span to `parse`), so
 //! it never fails: the boundary scan is total. Empty spans — a leading/standalone `;`, or
@@ -106,6 +106,20 @@ impl Iterator for SplitStatements<'_> {
                         }
                     }
                 }
+                b'e' | b'E'
+                    if bytes.get(i + 1) == Some(&b'\'')
+                        && (i == 0
+                            || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) =>
+                {
+                    // An escape string `E'…'` (grammar.md §3): a backslash takes the next byte with
+                    // it, so `\'` does not end the literal. An `e` ending a longer word
+                    // (`date'…'`) opens no escape string.
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                    i = skip_escape_body(bytes, i + 2);
+                    last_end = i;
+                }
                 b'\'' | b'"' => {
                     // Single-quoted string literal (`''` an embedded quote) or double-quoted
                     // identifier (`""` an embedded quote — grammar.md §3); a `U&` prefix is ordinary
@@ -181,6 +195,20 @@ impl Iterator for SplitStatements<'_> {
     }
 }
 
+/// The index just past the closing quote of an `E'…'` body starting at `bytes[i]`, or the end of the
+/// input when it is unterminated.
+fn skip_escape_body(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
+            b'\'' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
 /// If `bytes[i..]` (where `bytes[i] == b'$'`) opens a dollar-quote delimiter `$tag$`, return its
 /// total length (including both `$`); otherwise `None`. A tag is empty (`$$`) or
 /// `[A-Za-z_][A-Za-z0-9_]*` (PG); a `$` followed by a digit (`$1`) or with no terminating `$` is not
@@ -225,6 +253,21 @@ mod tests {
         split_statements(sql)
             .map(|s| s.text().to_string())
             .collect()
+    }
+
+    #[test]
+    fn escape_strings() {
+        assert_eq!(
+            texts(r"SELECT E'it\'s; one', e'a\\'; SELECT 2"),
+            [r"SELECT E'it\'s; one', e'a\\'", "SELECT 2"]
+        );
+        assert_eq!(texts(r"SELECT E'a'';\';b';x"), [r"SELECT E'a'';\';b'", "x"]);
+        // A backslash is ordinary in a plain string, one after a longer word included.
+        assert_eq!(texts(r"SELECT 'a\'; x"), [r"SELECT 'a\'", "x"]);
+        assert_eq!(texts(r"SELECT date'a\'; x"), [r"SELECT date'a\'", "x"]);
+        // Unterminated: the rest of the input.
+        assert_eq!(texts(r"SELECT E'a\'; x"), [r"SELECT E'a\'; x"]);
+        assert_eq!(texts(r"SELECT E'a\"), [r"SELECT E'a\"]);
     }
 
     #[test]

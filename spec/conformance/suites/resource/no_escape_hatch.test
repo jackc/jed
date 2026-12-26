@@ -136,9 +136,6 @@ statement error 42601
 GRANT SELECT ON t TO public
 
 statement error 42601
-TRUNCATE t
-
-statement error 42601
 VACUUM
 
 statement error 42601

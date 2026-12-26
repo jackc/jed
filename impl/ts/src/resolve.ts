@@ -9,6 +9,9 @@ import { codePointCount } from "./memsize.ts";
 import {
   aggMark,
   aggRewind,
+  WINDOW_RESULT_BASE,
+  exprHasAggregate,
+  exprHasWindow,
   decimalArgument,
   type Engine,
   ParamTypes,
@@ -20,8 +23,8 @@ import {
   isAggregateCall,
   isHypotheticalSetName,
   isOrderedSetAggregateName,
+  matchGroupColumn,
   matchGroupExpr,
-  matchGroupOuter,
   coerceCompatibleArg,
   matchPoly,
   noAggOverload,
@@ -42,6 +45,7 @@ import {
   containsTimestamptz,
   rejectDefaultStructure,
   rejectNamed,
+  sameColumn,
   resolvedTypeEqual,
   resolvedTypeOf,
   resolvedTypeOfCol,
@@ -52,7 +56,13 @@ import {
   undefinedColumn,
   valueToRExpr,
 } from "./executor.ts";
-import { isVirtualAt, resolveVirtualColumn } from "./generated.ts";
+import {
+  isVirtualAt,
+  nullExtensionTest,
+  nullPropagating,
+  nullUnlessPresent,
+  resolveVirtualColumn,
+} from "./generated.ts";
 import type {
   BinaryOp,
   Expr,
@@ -208,6 +218,7 @@ import {
   adoptContainerParam,
   arrayParamElem,
   resolveOperandPair,
+  resolveBitwiseOperands,
   resolveOperatorOperands,
   resolveOperatorOperandsWithLhs,
   operatorOperandHint,
@@ -260,7 +271,7 @@ import {
 } from "./jsonpath.ts";
 import type { ExtractSrc } from "./datetime_fn.ts";
 import { extractField } from "./datetime_fn.ts";
-import type { ColType, Column, CompositeType, Table, TimeZoneDeps } from "./catalog.ts";
+import type { ColType, Column, CompositeType, TimeZoneDeps } from "./catalog.ts";
 import { type FrameMark, markFrame, rewindFrame } from "./plan_params.ts";
 import type { RegexProgram } from "./regex.ts";
 import { type PropertyTable, sortKey as collationSortKey } from "./collation.ts";
@@ -294,6 +305,8 @@ export type Projections = {
   types: ResolvedType[];
   derivs: Deriv[];
   typmods: OutputDecl[];
+  // itemStarts is the first output column of each written select item; a star makes several.
+  itemStarts: number[];
 };
 
 // starColumnDeriv is the derivation of a column a `*` or `t.*` expanded, located at the `*` or the
@@ -312,144 +325,212 @@ function locateDerivs(derivs: Deriv[], from: number, loc: SrcLoc | undefined): v
   }
 }
 
+// requireStarTables is PostgreSQL's exact error for a `*` with nothing to expand — a FROM-less SELECT
+// (grammar.md §34). Qualifier-only rels don't count: they are RETURNING's old/new pseudo-relations,
+// and that scope always also carries the real relation.
+export function requireStarTables(scope: Scope): void {
+  if (scope.rels.every((r) => r.qualifierOnly)) {
+    throw engineError("syntax_error", "SELECT * with no tables specified is not valid");
+  }
+}
+
+// expandStar appends a `*`'s output columns to out; pos and loc are the star's token position and
+// source character position.
+function expandStar(
+  scope: Scope,
+  ag: AggCtx,
+  pos: number | undefined,
+  loc: SrcLoc | undefined,
+  out: Projections,
+): void {
+  const { nodes, names, types, derivs, typmods } = out;
+  requireStarTables(scope);
+  // The FROM planner fixed the `*` order (USING/NATURAL merges per join — PostgreSQL,
+  // grammar.md §15); a merge's underlying copies are hidden and so absent from it.
+  if (scope.star !== null) {
+    for (const idx of scope.star) {
+      const c = scope.columnAt(idx);
+      // Each expanded column obeys the grouping rule exactly as a written reference would
+      // (aggregates.md §4): in a grouped projection it must be a grouping column (else 42803) and
+      // reads its group-row slot, never the flat input index.
+      starColumnAvailable(scope, c.type);
+      nodes.push(collectColumn(scope, ag, idx, c.name).node);
+      names.push(c.name);
+      types.push(resolvedTypeOfCol(c.type, scope.catalog));
+      derivs.push(starColumnDeriv(c, loc));
+      typmods.push(outputDeclOfColumn(c));
+      scope.traceFlat(idx);
+    }
+    // A written `*` in a view body is frozen into its expansion (views.md §5).
+    if (pos !== undefined && scope.catalog.viewTrace !== null) {
+      scope.catalog.traceStar(
+        pos,
+        "bare",
+        scope.star.map((idx): [string | null, string] => [
+          scope.starLabel(idx),
+          scope.columnAt(idx).name,
+        ]),
+      );
+    }
+    return;
+  }
+  // The RETURNING old/new pseudo-relations are qualifier-only: `*` expands the real
+  // relations' columns exactly as before (grammar.md §32).
+  for (let ri = 0; ri < scope.rels.length; ri++) {
+    const r = scope.rels[ri]!;
+    if (r.qualifierOnly) continue;
+    // A write through a view returns the view's columns (views.md §15.2).
+    if (r.layer !== undefined) {
+      const from = derivs.length;
+      expandLayerColumns(scope, ri, ag, out);
+      locateDerivs(derivs, from, loc);
+      continue;
+    }
+    const shown = r.table.columns.length - starHiddenCount(r, scope.ctes);
+    r.table.columns.forEach((c, i) => {
+      const idx = r.offset + i;
+      if (i >= shown || scope.hidden.includes(idx)) return;
+      // The grouping rule applies per expanded column (aggregates.md §4).
+      starColumnAvailable(scope, c.type);
+      nodes.push(collectColumn(scope, ag, idx, c.name).node);
+      names.push(c.name);
+      types.push(resolvedTypeOfCol(c.type, scope.catalog));
+      derivs.push(starColumnDeriv(c, loc));
+      typmods.push(outputDeclOfColumn(c));
+    });
+  }
+}
+
+// OutputItem is one output column of a SELECT list with every star expanded (grammar.md §8) — what a
+// position in ORDER BY, GROUP BY and DISTINCT ON counts and an output name matches. A column a `*`,
+// `t.*` or whole-row `(t).*` expanded is a "slot": the column it is, which a name may not single out.
+// Any other is an "expr": a written item, or the field selection a `(c).*` over a composite value
+// expanded.
+export type OutputItem =
+  | { kind: "slot"; r: Resolved; name: string }
+  | { kind: "expr"; expr: Expr; alias: string | null };
+
+// outputItems expands a SELECT list into its output columns.
+export function outputItems(scope: Scope, items: SelectItems, params: ParamTypes): OutputItem[] {
+  const out: OutputItem[] = [];
+  const slot = (r: Resolved): void => {
+    out.push({ kind: "slot", r, name: scope.columnOf(r).name });
+  };
+  const star = (): void => {
+    requireStarTables(scope);
+    for (const index of scope.star ?? []) slot({ level: 0, index });
+  };
+  if (items.kind === "all") {
+    star();
+    return out;
+  }
+  for (const { expr, alias } of items.items) {
+    if (expr.kind === "qualifiedStar") {
+      if (expr.qualifier === null) star();
+      else scope.qualifiedStar(expr.qualifier).forEach(slot);
+    } else if (expr.kind === "fieldStar") {
+      const row = scope.wholeRowFields(expr.base);
+      if (row !== null) {
+        for (const f of row) slot(f.r);
+        continue;
+      }
+      // The base is resolved here only for its type, so any column, aggregate or window call may
+      // stand in it; resolveProjections applies the rules.
+      const scratch: AggCtx = {
+        collecting: true,
+        groupKeys: Array.from({ length: scope.width() }, (_c, i) => i),
+        specs: [],
+        groupingSpecs: [],
+        window: { base: WINDOW_RESULT_BASE, windowSpecs: [], windowKeys: [] },
+      };
+      fieldStarType(scope, expr.base, scratch, params).fields.forEach((_f, i, fields) => {
+        out.push({ kind: "expr", expr: fieldStarItem(expr.base, fields, i), alias: null });
+      });
+    } else {
+      out.push({ kind: "expr", expr, alias });
+    }
+  }
+  return out;
+}
+
+// fieldStarType is the composite type of a `(base).*`'s base; another type is 42809. A base with no
+// aggregate or window call is typed outside the grouping rule, which each expanded field obeys on its
+// own: `SELECT (c).* … GROUP BY 1, 2` groups by c's fields, not by c.
+function fieldStarType(
+  scope: Scope,
+  base: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): Extract<ResolvedType, { kind: "composite" }> {
+  const calls = exprHasAggregate(base, hostRegistryOf(scope)) || exprHasWindow(base);
+  const ctx = calls ? ag : { collecting: false, groupKeys: [], specs: [] };
+  const { type } = resolve(scope, base, null, ctx, params);
+  if (type.kind !== "composite") {
+    throw engineError(
+      "wrong_object_type",
+      "column notation .* applied to type " + rtName(type) + ", which is not a composite type",
+    );
+  }
+  return type;
+}
+
+// fieldStarItem is the field selection the i-th output column of `(base).*` is.
+function fieldStarItem(base: Expr, fields: readonly { name: string }[], i: number): Expr {
+  const field = fields[i]!.name;
+  return fields.findIndex((f) => f.name === field) === i
+    ? { kind: "fieldAccess", base, field }
+    : { kind: "fieldAccess", base, field, index: i };
+}
+
 export function resolveProjections(
   scope: Scope,
   items: SelectItems,
   ag: AggCtx,
   params: ParamTypes,
 ): Projections {
-  if (items.kind === "all") {
-    // `*` with nothing to expand — a FROM-less SELECT — is PostgreSQL's exact error
-    // (grammar.md §34). Qualifier-only rels don't count: they are RETURNING's old/new
-    // pseudo-relations, and that scope always also carries the real relation.
-    if (scope.rels.every((r) => r.qualifierOnly)) {
-      throw engineError("syntax_error", "SELECT * with no tables specified is not valid");
-    }
-    const nodes: RExpr[] = [];
-    const names: string[] = [];
-    const types: ResolvedType[] = [];
-    const derivs: Deriv[] = [];
-    const typmods: OutputDecl[] = [];
-    // The FROM planner fixed the `*` order (USING/NATURAL merges per join — PostgreSQL,
-    // grammar.md §15); a merge's underlying copies are hidden and so absent from it.
-    if (scope.star !== null) {
-      for (const idx of scope.star) {
-        const c = scope.columnAt(idx);
-        // Each expanded column obeys the grouping rule exactly as a written reference would
-        // (aggregates.md §4): in a grouped projection it must be a grouping column (else 42803) and
-        // reads its group-row slot, never the flat input index.
-        starColumnAvailable(scope, c.type);
-        nodes.push(collectColumn(scope, ag, idx, c.name).node);
-        names.push(c.name);
-        types.push(resolvedTypeOfCol(c.type, scope.catalog));
-        derivs.push(starColumnDeriv(c, items.loc));
-        typmods.push(outputDeclOfColumn(c));
-        scope.traceFlat(idx);
-      }
-      // A written `*` in a view body is frozen into its expansion (views.md §5).
-      if (items.pos !== undefined && scope.catalog.viewTrace !== null) {
-        scope.catalog.traceStar(
-          items.pos,
-          false,
-          scope.star.map((idx): [string | null, string] => [
-            scope.starLabel(idx),
-            scope.columnAt(idx).name,
-          ]),
-        );
-      }
-      return { nodes, names, types, derivs, typmods };
-    }
-    // The RETURNING old/new pseudo-relations are qualifier-only: `*` expands the real
-    // relations' columns exactly as before (grammar.md §32).
-    for (let ri = 0; ri < scope.rels.length; ri++) {
-      const r = scope.rels[ri]!;
-      if (r.qualifierOnly) continue;
-      // A write through a view returns the view's columns (views.md §15.2).
-      if (r.layer !== undefined) {
-        const from = derivs.length;
-        expandLayerColumns(scope, ri, ag, { nodes, names, types, derivs, typmods });
-        locateDerivs(derivs, from, items.loc);
-        continue;
-      }
-      const shown = r.table.columns.length - starHiddenCount(r, scope.ctes);
-      r.table.columns.forEach((c, i) => {
-        const idx = r.offset + i;
-        if (i >= shown || scope.hidden.includes(idx)) return;
-        // The grouping rule applies per expanded column (aggregates.md §4).
-        starColumnAvailable(scope, c.type);
-        nodes.push(collectColumn(scope, ag, idx, c.name).node);
-        names.push(c.name);
-        types.push(resolvedTypeOfCol(c.type, scope.catalog));
-        derivs.push(starColumnDeriv(c, items.loc));
-        typmods.push(outputDeclOfColumn(c));
-      });
-    }
-    return { nodes, names, types, derivs, typmods };
-  }
   const nodes: RExpr[] = [];
   const names: string[] = [];
   const types: ResolvedType[] = [];
   const derivs: Deriv[] = [];
   const typmods: OutputDecl[] = [];
+  const itemStarts: number[] = [];
+  const out: Projections = { nodes, names, types, derivs, typmods, itemStarts };
+  if (items.kind === "all") {
+    itemStarts.push(0);
+    expandStar(scope, ag, items.pos, items.loc, out);
+    return out;
+  }
   for (const it of items.items) {
+    itemStarts.push(nodes.length);
+    if (it.expr.kind === "qualifiedStar" && it.expr.qualifier === null) {
+      expandStar(scope, ag, it.expr.pos, it.expr.loc, out);
+      continue;
+    }
     // `t.*` expands the FROM relation labeled `qualifier` into one output column per column, in
     // catalog order (grammar.md §15) — like bare `*` but for one named relation and mixable with
-    // other items. Resolved against the LOCAL scope only (like bare `*`); an unknown label is 42P01,
-    // exactly as a qualified column ref.
+    // other items. The label resolves outward as a qualified column ref's does (Scope.qualifiedStar);
+    // an unknown one is 42P01.
     if (it.expr.kind === "qualifiedStar") {
-      const want = it.expr.qualifier;
+      const want = it.expr.qualifier!;
       const starLoc = it.expr.loc;
-      // `v.*` (or `old.*` / `new.*`) over a write through a view (views.md §15.2).
-      const layered = scope.rels.findIndex((r) => r.label === want && r.layer !== undefined);
-      if (layered >= 0) {
-        const from = derivs.length;
-        expandLayerColumns(scope, layered, ag, { nodes, names, types, derivs, typmods });
-        locateDerivs(derivs, from, starLoc);
-        continue;
-      }
-      let table: Table | undefined;
-      let slots: number[] = [];
-      const rel = scope.rels.find((r) => r.label === want);
-      if (rel !== undefined) {
-        table = rel.table;
-        const shown = rel.table.columns.length - starHiddenCount(rel, scope.ctes);
-        slots = rel.table.columns.slice(0, shown).map((_c, i) => rel.offset + i);
-      }
-      // An inner label of an unaliased parenthesized join expands to its own columns (§15). A label
-      // naming both a relation and an inner join relation is ambiguous (42P09), as for a qualified
-      // column (resolveQualified).
-      const sub = scope.subRels.find((sr) => sr.label === want);
-      if (rel !== undefined && sub !== undefined) {
-        throw engineError("ambiguous_alias", `table reference ${want} is ambiguous`);
-      }
-      if (rel === undefined) {
-        if (sub !== undefined) {
-          table = sub.table;
-          slots = sub.slots;
-        }
-      }
-      if (table === undefined) {
-        throw engineError(
-          "undefined_table",
-          "missing FROM-clause entry for table " + it.expr.qualifier,
-        );
-      }
-      table.columns.slice(0, slots.length).forEach((c, i) => {
+      const columns = scope.qualifiedStar(want);
+      for (const r of columns) {
         // The grouping rule applies per expanded column, as for bare `*` (aggregates.md §4).
-        starColumnAvailable(scope, c.type);
-        nodes.push(collectColumn(scope, ag, slots[i]!, c.name).node);
+        const c = scope.columnOf(r);
+        const { node, type } = resolveColumnRef(scope, ag, r, c.name);
+        nodes.push(node);
         names.push(c.name);
-        types.push(resolvedTypeOfCol(c.type, scope.catalog));
+        types.push(type);
         derivs.push(starColumnDeriv(c, starLoc));
         typmods.push(outputDeclOfColumn(c));
-        scope.traceFlat(slots[i]!);
-      });
+        if (r.layer === undefined) scope.ancestor(r.level).traceFlat(r.index);
+      }
       // A written `rel.*` in a view body is frozen into `"rel" . "col"` references (views.md §5).
       if (it.expr.pos !== undefined && scope.catalog.viewTrace !== null) {
         scope.catalog.traceStar(
           it.expr.pos,
-          true,
-          table.columns.slice(0, slots.length).map((c): [string | null, string] => [want, c.name]),
+          "qualified",
+          columns.map((r): [string | null, string] => [want, scope.columnOf(r).name]),
         );
       }
       continue;
@@ -459,20 +540,38 @@ export function resolveProjections(
     // resolution is pure) — deterministic. A non-composite base is 42809.
     if (it.expr.kind === "fieldStar") {
       const base = it.expr.base;
-      const { type: baseType } = resolve(scope, base, null, ag, params);
+      // `(t).*` over a whole-row reference is `t.*` (grammar.md §15).
+      const row = scope.wholeRowFields(base);
+      if (row !== null) {
+        for (const f of row) {
+          const c = scope.columnOf(f.r);
+          const { node, type } = resolveColumnRef(scope, ag, f.r, c.name);
+          nodes.push(node);
+          names.push(f.name);
+          types.push(type);
+          derivs.push(catColumnDeriv(c));
+          typmods.push(outputDeclOfColumn(c));
+          scope.ancestor(f.r.level).traceFlat(f.r.index);
+        }
+        if (
+          it.expr.pos !== undefined &&
+          base.kind === "column" &&
+          scope.catalog.viewTrace !== null
+        ) {
+          scope.catalog.traceStar(
+            it.expr.pos,
+            "row",
+            row.map((f): [string | null, string] => [base.name, f.name]),
+          );
+        }
+        continue;
+      }
+      const baseType = fieldStarType(scope, base, ag, params);
       // Each field keeps its declared typmod (PostgreSQL's FieldSelect).
       const fieldTypmods = (compositeOfExpr(scope, base)?.fields ?? []).map(outputDeclOfColumn);
-      if (baseType.kind !== "composite") {
-        throw engineError(
-          "wrong_object_type",
-          "column notation .* applied to type " +
-            rtName(baseType) +
-            ", which is not a composite type",
-        );
-      }
       baseType.fields.forEach((f, i) => {
-        const { node: bn } = resolve(scope, base, null, ag, params);
-        nodes.push({ kind: "field", base: bn, index: i });
+        const item = fieldStarItem(base, baseType.fields, i);
+        nodes.push(resolve(scope, item, null, ag, params).node);
         names.push(f.name);
         types.push(f.type);
         derivs.push({ kind: "none" });
@@ -489,7 +588,7 @@ export function resolveProjections(
     typmods.push(deriveOutputDecl(scope, it.expr));
     names.push(it.alias ?? outputName(scope, it.expr));
   }
-  return { nodes, names, types, derivs, typmods };
+  return out;
 }
 
 // outputName is the output column name of an un-aliased select item (grammar.md §8/§15): a
@@ -538,24 +637,65 @@ export function outputName(scope: Scope, e: Expr): string {
 // orderAliasMatch resolves a bare ORDER BY name against the SELECT output columns — PostgreSQL's
 // SQL92 rule that an ORDER BY simple name binds an OUTPUT column (an AS alias or an item's derived
 // name — grammar.md §8/§10) BEFORE an input column, the opposite of GROUP BY's precedence. Returns
-// the matching select-list item's expression (the caller routes it exactly like the same ordinal: a
-// plain column stays on the slot fast path, a computed item is materialized), or null when no output
-// name matches (the caller falls back to the FROM scope, the prior behavior). Matching is
-// byte-exact (§8). Only an explicit list is scanned — with * the output names are the scope
-// columns, so the FROM-scope fallback already binds the same column. Two items of the same name with
-// DIFFERENT expressions are ambiguous (42702); the same expression twice is not, matching PG.
-export function orderAliasMatch(items: SelectItems, name: string, scope: Scope): Expr | null {
-  if (items.kind !== "list") return null;
-  const lower = name;
-  let found: Expr | null = null;
-  for (const it of items.items) {
-    const oname = it.alias ?? outputName(scope, it.expr);
-    if (oname !== lower) continue;
-    if (found === null) found = it.expr;
-    else if (!exprEqual(found, it.expr))
+// the matching output column (the caller routes it exactly like the same ordinal: a plain column
+// stays on the slot fast path, a computed item is materialized), or null when no output name matches
+// (the caller falls back to the FROM scope). Matching is byte-exact (§8). Two columns of the same
+// name with DIFFERENT values are ambiguous (42702); the same expression twice, or one column reached
+// by a star and by its name, is not, matching PG.
+export function orderAliasMatch(
+  items: OutputItem[],
+  name: string,
+  scope: Scope,
+): OutputItem | null {
+  let found: OutputItem | null = null;
+  for (const it of items) {
+    const oname = it.kind === "slot" ? it.name : (it.alias ?? outputName(scope, it.expr));
+    if (oname !== name) continue;
+    if (found === null) found = it;
+    else if (!sameOutput(scope, found, it))
       throw engineError("ambiguous_column", `ORDER BY "${name}" is ambiguous`);
   }
   return found;
+}
+
+// sameOutput reports whether two output columns are the same expression: structurally equal, or
+// references to one column.
+function sameOutput(scope: Scope, a: OutputItem, b: OutputItem): boolean {
+  if (a.kind === "expr" && b.kind === "expr" && exprEqual(a.expr, b.expr)) return true;
+  const ca = outputItemColumn(scope, a);
+  const cb = outputItemColumn(scope, b);
+  return ca !== null && cb !== null && sameColumn(ca, cb);
+}
+
+// outputItemColumn is the column a plain-column output item reads, or null for a computed one (a
+// whole-row reference included).
+function outputItemColumn(scope: Scope, it: OutputItem): Resolved | null {
+  if (it.kind === "slot") return it.r;
+  try {
+    return scope.columnRef(it.expr);
+  } catch {
+    return null; // no such column: a whole-row reference
+  }
+}
+
+// outputsHaveColumn reports whether a sort key over column r, under its COLLATE if it has one, is an
+// output column: that column, however either is written, or that column under the same COLLATE. A
+// whole-row reference item is no single column.
+export function outputsHaveColumn(
+  items: OutputItem[],
+  scope: Scope,
+  r: Resolved,
+  collation: string | null,
+): boolean {
+  return items.some((it) => {
+    let item = it;
+    if (it.kind === "expr" && it.expr.kind === "collate") {
+      if (it.expr.collation !== collation) return false;
+      item = { kind: "expr", expr: it.expr.inner, alias: null };
+    }
+    const col = outputItemColumn(scope, item);
+    return col !== null && sameColumn(col, r);
+  });
 }
 
 // resolveBooleanFilter resolves a WHERE / ON expression; it must resolve to boolean (or an
@@ -609,17 +749,7 @@ export function resolveWholeRowRecord(
   if (presence === null) return { node: row, type };
   const column = scope.columnOf(presence).name;
   const test = resolveColumnRef(scope, ag, presence, column).node;
-  return {
-    node: {
-      kind: "case",
-      arms: [
-        { cond: { kind: "isNull", operand: test, negated: false }, result: { kind: "constNull" } },
-      ],
-      els: row,
-      coerceDecimal: false,
-    },
-    type,
-  };
+  return { node: nullUnlessPresent(test, row), type };
 }
 
 // resolveColumnRef turns a chain resolution into a resolved node + type (§26). A Local column
@@ -637,6 +767,10 @@ export function resolveColumnRef(
     const e = unavailableHost(scope.columnOf(r).type, scope.catalog);
     if (e !== null) throw e.unavailableErr();
   }
+  // A column that is itself an expression GROUP BY key — an enclosing query's, a virtual generated one
+  // — reads its group slot, so a ROLLUP grand-total row sees it NULL, as in PostgreSQL.
+  const key = matchGroupColumn(ag, r);
+  if (key !== null) return { node: { kind: "column", index: key.slot }, type: key.ty };
   if (r.layer !== undefined) return resolveLayerRef(scope, ag, r, name);
   if (r.level === 0) return collectColumn(scope, ag, r.index, name);
   return outerColumnRef(
@@ -655,8 +789,7 @@ export function resolveColumnRef(
 // (else 42803, PostgreSQL's "subquery uses ungrouped column") and the node reads that key's slot; an
 // ungrouped ancestor hands its input row, read at the flat index. The index is thus always a slot of
 // the row the evaluator finds `level` frames out. An enclosing-query column that is itself a GROUP
-// BY key of THIS query reads this query's group slot instead (query.group_by_correlated) — so a
-// ROLLUP grand-total row sees it NULL, as in PostgreSQL.
+// BY key of THIS query reads this query's group slot instead (resolveColumnRef).
 export function outerColumnRef(
   scope: Scope,
   ag: AggCtx,
@@ -679,10 +812,6 @@ export function outerColumnRef(
         "subquery uses ungrouped column " + name + " from outer query",
       );
     }
-  }
-  if (ag.collecting) {
-    const m = matchGroupOuter(ag, level, slot);
-    if (m !== null) return { node: { kind: "column", index: m.slot }, type: m.ty };
   }
   return { node: { kind: "outerColumn", level, index: slot }, type };
 }
@@ -710,16 +839,28 @@ export function resolveLayerRef(
       type: resolvedTypeOfCol(anc.columnAt(idx).type, scope.catalog),
     };
   }
-  let at = Scope.layerBody(
-    scope.catalog,
-    rel.table,
-    rel.offset,
-    f.owner.belowLabel,
-    f.owner.below!,
-  );
+  // On a RETURNING old / new version no row has, the item is NULL; on one some rows lack, it follows
+  // the rule of a virtual generated column (generated-columns.md §5.3), as the columns it reads do.
+  if (rel.absent === true) {
+    const type = resolvedTypeOfCol(rel.layer!.columns[r.layer!.col]!.type, scope.catalog);
+    return { node: { kind: "constNull" }, type };
+  }
+  const below = f.owner.below!;
+  let at = Scope.layerBody(scope.catalog, rel.table, rel.offset, f.owner.belowLabel, below);
+  let test: RExpr | null = null;
+  if (rel.nullable === true) {
+    at.rels[0]!.nullable = true;
+    const names = below.columns.map((c) => c.name);
+    if (!nullPropagating(f.expr, names)) {
+      const index = rel.offset + nullExtensionTest(rel.table, name);
+      test =
+        r.level === 0 ? { kind: "column", index } : { kind: "outerColumn", level: r.level, index };
+    }
+  }
   for (let i = 0; i < r.level; i++) at = new Scope([], scope.catalog, at, true);
   const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-  return resolve(at, f.expr, null, forbidden, new ParamTypes());
+  const { node, type } = resolve(at, f.expr, null, forbidden, new ParamTypes());
+  return { node: test === null ? node : nullUnlessPresent(test, node), type };
 }
 
 // expandLayerColumns expands a layered relation's `*` (a write through a view, views.md §15.2): each
@@ -1041,6 +1182,8 @@ function operandDomain(scope: Scope, e: Expr): string {
       return ofColumn(() => scope.resolveBare(e.name));
     case "qualifiedColumn":
       return ofColumn(() => scope.resolveQualified(e.qualifier, e.name));
+    case "fieldAccess":
+      return scope.wholeRowFields(e.base) === null ? "" : ofColumn(() => scope.wholeRowField(e)!);
     case "cast":
       return isDomainCastTarget(scope.catalog.typeCatalogSnap(), e.typeName) ? e.typeName : "";
     default:
@@ -1136,7 +1279,7 @@ function resolveFirstNode(scope: Scope, e: Expr, ag: AggCtx, params: ParamTypes)
       // hintSensitive admits only a unary minus here.
       if (isUnknownLiteral(e.operand)) throw ambiguousOperator("-", false);
       const inner = resolveFirst(scope, e.operand, ag, params);
-      const r = negNode(inner);
+      const r = prefixNode("-", inner);
       return { node: r.node, type: r.type, shape: { kind: "wrap", inner } };
     }
     default:
@@ -1217,7 +1360,7 @@ function reResolveNode(
   }
   if (e.kind === "unary" && e.op === "neg" && shape.kind === "wrap") {
     const inner = reResolve(scope, e.operand, ctx, shape.inner, ag, params);
-    return negNode(inner);
+    return prefixNode("-", inner);
   }
   // A literal, a parameter, or a node resolved whole the first time: resolve it afresh.
   return resolveNode(scope, e, ctx, ag, params);
@@ -1313,17 +1456,20 @@ function collateNode(
   return { node: r.node, type: r.type };
 }
 
-// negNode is unary minus over its resolved operand: the reserved prefix `-` operator taking the
-// operand's type (integer, decimal and float keeping the width — a float's sign bit flips, float.md
-// §5 — and interval, interval.md §5), bound through its kernel (builtin-registration.md §7 step 6c
+// prefixNode is a reserved prefix operator over its resolved operand: the one taking the operand's
+// type — unary minus (integer, decimal and float keeping the width, a float's sign bit flipping,
+// float.md §5; interval, interval.md §5) or the integer complement `~` (functions.md §2.1) — bound through its kernel (builtin-registration.md §7 step 6c
 // item 3), from the process-wide reserved tier every registry shares. An unknown-typed operand (an
 // untyped $N) matches every one of them and none is best: PostgreSQL's 42725; any other type has no
 // operator (42883).
-function negNode(r: { node: RExpr; type: ResolvedType }): { node: RExpr; type: ResolvedType } {
-  const ch = prefixOperatorFor(builtinTier(), "-", r.type);
+function prefixNode(
+  sym: "-" | "~",
+  r: { node: RExpr; type: ResolvedType },
+): { node: RExpr; type: ResolvedType } {
+  const ch = prefixOperatorFor(builtinTier(), sym, r.type);
   if (ch === null) {
-    if (r.type.kind === "null") throw ambiguousOperator("-", false);
-    throw noPrefixOperator("-", r.type);
+    if (r.type.kind === "null") throw ambiguousOperator(sym, false);
+    throw noPrefixOperator(sym, r.type);
   }
   return bindReservedOperator(ch, r.node, null);
 }
@@ -1397,9 +1543,9 @@ function locateNodeError(err: EngineError, e: Expr): EngineError {
       break;
   }
   // The operator's own type error — not one an operand decided, nor one positioned inside a
-  // subquery — is PostgreSQL's "operator does not exist" (§11.7).
+  // subquery — is PostgreSQL's "operator does not exist", or "operator is not unique" (§11.7).
   if (operatorHint !== undefined && err.located !== true && err.position === undefined) {
-    err.defaultHint(operatorHint);
+    err.defaultHint(err.state === "ambiguous_function" ? OPERATOR_AMBIGUOUS : operatorHint);
   }
   return err.locate(pos);
 }
@@ -1416,6 +1562,26 @@ function isUnknownLiteral(e: Expr): boolean {
 // its own, so resolveNode's frame — on every level of an expression's recursion — stays small
 // (spec/design/cost.md §7.1).
 type Of<K extends Expr["kind"]> = Extract<Expr, { kind: K }>;
+
+// resolveFieldAccessExpr resolves `(expr).field` — composite field selection
+// (spec/design/composite.md §S4). A whole-row reference's field is the column itself (grammar.md §15).
+function resolveFieldAccessExpr(
+  scope: Scope,
+  e: Of<"fieldAccess">,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const r = scope.wholeRowField(e);
+  if (r !== null) return resolveColumnRef(scope, ag, r, scope.columnOf(r).name);
+  const { node, type } = resolve(scope, e.base, null, ag, params);
+  if (e.index !== undefined && type.kind === "composite") {
+    return {
+      node: { kind: "field", base: node, index: e.index },
+      type: type.fields[e.index]!.type,
+    };
+  }
+  return resolveFieldOf(node, type, e.field);
+}
 
 function resolveNode(
   scope: Scope,
@@ -1457,11 +1623,8 @@ function resolveNode(
     }
     case "qualifiedColumn":
       return resolveQualifiedColumnExpr(scope, e, ag);
-    case "fieldAccess": {
-      // `(expr).field` — composite field selection (spec/design/composite.md §S4).
-      const { node, type } = resolve(scope, e.base, null, ag, params);
-      return resolveFieldOf(node, type, e.field);
-    }
+    case "fieldAccess":
+      return resolveFieldAccessExpr(scope, e, ag, params);
     case "fieldStar":
       // `(expr).*` — whole-row expansion is a projection-list construct only; in a scalar
       // expression position it is unsupported (PG rejects row expansion here — 0A000).
@@ -1568,6 +1731,8 @@ function resolveNode(
     }
     case "isJson":
       return resolveIsJsonExpr(scope, e, ag, params);
+    case "isBool":
+      return resolveIsBoolExpr(scope, e, ag, params);
     case "jsonCtor":
       return resolveJsonCtorExpr(scope, e, ag, params);
     case "jsonExists":
@@ -2200,7 +2365,7 @@ function resolveLiteralExpr(
       if (ctx !== null && isInteger(ctx) && rank(ctx) > rank(ty)) ty = ctx;
       if (!inRange(ty, e.literal.int)) throw overflow(ty);
       return {
-        node: { kind: "constInt", value: e.literal.int },
+        node: { kind: "constInt", value: e.literal.int, ty },
         type: { kind: "int", ty },
       };
     }
@@ -2620,6 +2785,16 @@ function resolveCastExpr(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
+  // `ARRAY[]::T[]` is the empty array (spec/design/array.md §1): the cast gives the constructor the
+  // element type it cannot infer, as it does the literal `'{}'`.
+  if (e.typeName.endsWith("[]") && e.inner.kind === "array" && e.inner.elements.length === 0) {
+    const inner: Expr = {
+      kind: "literal",
+      literal: { kind: "text", text: "{}" },
+      loc: exprLocation(e.inner),
+    };
+    e = { ...e, inner };
+  }
   const host = resolveHostCast(scope, e, ag, params);
   if (host !== null) return host;
   // An array cast target `…::T[]` (spec/design/array.md §7). v1 supports only the string-literal
@@ -3167,35 +3342,47 @@ function resolveUnaryExpr(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
-  // A prefix generic operator (grammar.md §4): no registration names a prefix operator.
-  if (e.op === "generic") {
+  // A prefix generic operator (grammar.md §4): only a host's, but for the integer complement `~`
+  // (functions.md §2.1), which resolves as unary minus does. Its operand takes no context.
+  const complement = e.op === "generic" && e.symbol === "~";
+  if (e.op === "generic" && !complement) {
     return resolveGenericOperator(scope, e.symbol!, null, e.operand, ag, params);
   }
-  if (e.op === "neg") {
-    if (isUnknownLiteral(e.operand)) throw ambiguousOperator("-", false);
+  if (e.op === "neg" || complement) {
+    const sym = complement ? "~" : "-";
+    if (complement) ctx = null;
     const m = markProbe(ag, params);
+    if (isUnknownLiteral(e.operand)) {
+      // Every reserved row takes an unknown operand and none is best; one of a host's `~` may.
+      if (complement && (hostRegistryOf(scope)?.prefixOperatorsFor(sym).length ?? 0) > 0) {
+        const h = resolveHostPrefixOperator(scope, sym, e.operand, ag, params);
+        if (h !== null) return h;
+        rewindProbe(ag, params, m);
+      }
+      throw ambiguousOperator(sym, false);
+    }
     let r = resolve(scope, e.operand, ctx, ag, params);
     try {
-      return negNode(r);
+      return prefixNode(sym, r);
     } catch (err) {
       const reg = hostRegistryOf(scope);
-      // The host prefix operators of `-` (builtin-registration.md §3.4 item 2), after the built-in
+      // The host prefix operators of the symbol (builtin-registration.md §3.4 item 2), after the built-in
       // one, as a binary operator's are (extensibility.md §4.2.2 step 2).
-      if (reg !== null && reg.prefixOperatorsFor("-").length > 0) {
+      if (reg !== null && reg.prefixOperatorsFor(sym).length > 0) {
         rewindProbe(ag, params, m);
-        const h = resolveHostPrefixOperator(scope, "-", e.operand, ag, params);
+        const h = resolveHostPrefixOperator(scope, sym, e.operand, ag, params);
         if (h !== null) return h;
         rewindProbe(ag, params, m);
         r = resolve(scope, e.operand, ctx, ag, params);
         try {
-          return negNode(r);
+          return prefixNode(sym, r);
         } catch {
           // the first error stands
         }
       }
-      // A host operand converts through its implicit cast into unary minus's family
+      // A host operand converts through its implicit cast into the operator's family
       // (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands otherwise.
-      const converted = hostNegNode(scope, r, params);
+      const converted = hostPrefixNode(scope, sym, r, params);
       if (converted !== null) return converted;
       throw err;
     }
@@ -3207,25 +3394,49 @@ function resolveUnaryExpr(
   }
 }
 
-// hostNegNode is unary minus over a host operand r converted through the registered implicit cast
-// into unary minus's family (host-types.md §5.2), or null when no one cast reaches it or the
-// converted operand still fails.
-function hostNegNode(
+// resolveIsBoolExpr resolves a boolean test `operand IS [NOT] TRUE | FALSE | UNKNOWN` (grammar.md
+// §66): a bare `$N` operand is typed boolean, and one of another type is 42804, naming the test.
+function resolveIsBoolExpr(
   scope: Scope,
+  e: Of<"isBool">,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const hint = e.operand.kind === "param" ? "boolean" : null;
+  const { node, type } = resolveArg(scope, e.operand, hint, ag, params);
+  if (type.kind !== "bool" && type.kind !== "null") {
+    const test = `IS ${e.negated ? "NOT " : ""}${e.test.toUpperCase()}`;
+    throw positionedAt(
+      typeError(`argument of ${test} must be type boolean, not type ${rtName(type)}`),
+      exprLocation(e.operand),
+    );
+  }
+  return {
+    node: { kind: "isBool", operand: node, test: e.test, negated: e.negated },
+    type: { kind: "bool" },
+  };
+}
+
+// hostPrefixNode is prefixNode over a host operand r converted through the registered implicit cast
+// into the operator's family (host-types.md §5.2), or null when no one cast reaches it or the
+// converted operand still fails.
+function hostPrefixNode(
+  scope: Scope,
+  sym: "-" | "~",
   r: { node: RExpr; type: ResolvedType },
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } | null {
   const reg = hostRegistryOf(scope);
   if (reg === null) return null;
   const { fams, known } = operatorFamilies(
-    reg.reservedTier().symbolRows("-"),
+    reg.reservedTier().symbolRows(sym),
     (o) => o.kind === "arithmetic" && o.arity === 1,
     0,
   );
   const c = hostFamiliesCast(reg, r.type, fams, known);
   if (c === null) return null;
   try {
-    const n = negNode({ node: hostCastNode(reg, c, r.node), type: sigResolved(c.target) });
+    const n = prefixNode(sym, { node: hostCastNode(reg, c, r.node), type: sigResolved(c.target) });
     noteHostCall(params, reg, c.fn);
     return n;
   } catch (err) {
@@ -3943,6 +4154,10 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
   if (e.kind === "qualifiedColumn") {
     return columnDeriv(scope, () => scope.resolveQualified(e.qualifier, e.name), e.loc);
   }
+  if (e.kind === "fieldAccess") {
+    const c = wholeRowFieldColumn(scope, e);
+    if (c !== null) return columnDeriv(scope, () => scope.wholeRowField(e)!, undefined);
+  }
   if (
     e.kind === "binary" &&
     (e.op === "concat" ||
@@ -4105,6 +4320,8 @@ export function deriveOutputDecl(scope: Scope, e: Expr): OutputDecl {
         return TYPMOD_NONE;
       }
     case "fieldAccess": {
+      const c = wholeRowFieldColumn(scope, e);
+      if (c !== null) return outputDeclOfColumn(c);
       const field = compositeOfExpr(scope, e.base)?.fields.find((f) => f.name === e.field);
       return field === undefined ? TYPMOD_NONE : outputDeclOfColumn(field);
     }
@@ -4223,11 +4440,24 @@ export function deriveTypmod(scope: Scope, e: Expr): Typmod {
       // A scalar subquery: its output column's typmod, recorded when resolve planned it.
       return scope.subqueryDerivs.get(e.query)?.typmod ?? TYPMOD_NONE;
     case "fieldAccess": {
+      const c = wholeRowFieldColumn(scope, e);
+      if (c !== null) return typmodOfColumn(c);
       const field = compositeOfExpr(scope, e.base)?.fields.find((f) => f.name === e.field);
       return field === undefined ? TYPMOD_NONE : typmodOfColumn(field);
     }
     default:
       return TYPMOD_NONE;
+  }
+}
+
+// wholeRowFieldColumn is the column a field of a whole-row reference is (Scope.wholeRowField), or null
+// when e is none or does not resolve.
+function wholeRowFieldColumn(scope: Scope, e: Expr): Column | null {
+  try {
+    const r = scope.wholeRowField(e);
+    return r === null ? null : scope.columnOf(r);
+  } catch {
+    return null;
   }
 }
 
@@ -4261,6 +4491,8 @@ export function compositeOfExpr(scope: Scope, e: Expr): CompositeType | undefine
     case "qualifiedColumn":
       return ofColumn(() => scope.resolveQualified(e.qualifier, e.name));
     case "fieldAccess": {
+      const c = wholeRowFieldColumn(scope, e);
+      if (c !== null) return named(c.type);
       const field = compositeOfExpr(scope, e.base)?.fields.find((f) => f.name === e.field);
       return field === undefined ? undefined : named(field.type);
     }
@@ -4653,6 +4885,16 @@ export function resolveBuiltinBinary(
       // range set operations (`+` union, `-` difference, `*` intersection).
       return resolveArithmeticOperator(scope, op, p.rl, p.lt, p.rr, p.rt, params);
     }
+    case "bitAnd":
+    case "bitOr":
+    case "bitXor": {
+      // The integer bitwise operators (functions.md §2.1), operands typed as an arithmetic pair's.
+      if (isUnknownLiteral(lhs) && isUnknownLiteral(rhs)) {
+        throw ambiguousOperator(binaryOpSymbol(op), true);
+      }
+      const p = resolveBitwiseOperands(scope, lhs, rhs, ag, params);
+      return resolveArithmeticOperator(scope, op, p.rl, p.lt, p.rr, p.rt, params);
+    }
     case "eq":
     case "ne":
     case "lt":
@@ -4923,15 +5165,17 @@ export function resolveSetOp(
   let fl = resolveFirst(scope, lhs, ag, params);
   let fr = resolveFirst(scope, rhs, ag, params);
   // A bare parameter facing an array or range takes its type (api.md §5): `tags @> $1` binds an
-  // array, `during && $1` a range. A range's element needs a cast (`during @> $1::i32`).
-  const arrayOrRange = (t: ResolvedType) => t.kind === "array" || t.kind === "range";
+  // array, `during && $1` a range. A range's element needs a cast (`during @> $1::i32`). No shift
+  // takes an array, so beside one an untyped operand stays unknown (functions.md §2.1).
+  const shift = op === "strictlyLeft" || op === "strictlyRight";
+  const adopts = (t: ResolvedType) => t.kind === "range" || (t.kind === "array" && !shift);
   let adoptedL = false;
   let adoptedR = false;
-  if (arrayOrRange(fl.type)) {
+  if (adopts(fl.type)) {
     const adopted = adoptContainerParam(scope, rhs, fl.type, params);
     if (adopted !== null) [fr, adoptedR] = [opaqueFirstPass(adopted), true];
   }
-  if (!adoptedR && arrayOrRange(fr.type)) {
+  if (!adoptedR && adopts(fr.type)) {
     const adopted = adoptContainerParam(scope, lhs, fr.type, params);
     if (adopted !== null) [fl, adoptedL] = [opaqueFirstPass(adopted), true];
   }
@@ -4940,7 +5184,11 @@ export function resolveSetOp(
   // RANGE axis if either operand is a range. (The five positional operators are range-only; on a
   // non-range pair they fall through to the array branch below, which rejects them as 42883.)
   if (lt0.kind === "range" || rt0.kind === "range") {
+    params.operatorCost = 0; // chosen by the operand type alone, as a containment
     return resolveRangeOp(scope, op, lhs, rhs, fl, fr, ag, params);
+  }
+  if (shift) {
+    return resolveShift(scope, op, lhs, rhs, fl, fr, ag, params);
   }
 
   // JSONB axis: only @>/<@ have a jsonb overload (json-sql-functions.md §1, J5). A jsonb operand
@@ -4995,6 +5243,44 @@ export function resolveSetOp(
     rr.type,
   );
   return { node: bindReservedOperator(ch, rl.node, rr.node).node, type: { kind: "bool" } };
+}
+
+// resolveShift resolves an integer shift `<<` / `>>` (functions.md §2.1) whose operands' first
+// resolutions are fl and fr, neither a range. The count is an i32, so an untyped count (a NULL, a
+// parameter) is read as one, as PostgreSQL's only candidates take it; an untyped left operand assumes
+// the count's own type, which an operator accepts only when that is i32. A string literal is never
+// read as an integer. An untyped operand no operator takes is `unknown` in the error.
+function resolveShift(
+  scope: Scope,
+  op: BinaryOp,
+  lhs: Expr,
+  rhs: Expr,
+  fl: FirstPass,
+  fr: FirstPass,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const sym = binaryOpSymbol(op);
+  const lUnknown = isUnknownLiteral(lhs) || lhs.kind === "param";
+  const rUnknown = isUnknownLiteral(rhs) || rhs.kind === "param";
+  // Two untyped operands are 42725, as `+`'s are, a subquery's untyped column included.
+  if ((lUnknown || fl.type.kind === "null") && (rUnknown || fr.type.kind === "null")) {
+    throw ambiguousOperator(sym, true);
+  }
+  let l: { node: RExpr; type: ResolvedType } = fl;
+  let r: { node: RExpr; type: ResolvedType } = fr;
+  if (rUnknown) {
+    r = { node: fr.node, type: { kind: "null" } };
+    if (isStringLiteral(rhs)) throw noOperator(sym, l.type, r.type);
+    if (l.type.kind === "int") r = resolve(scope, rhs, "i32", ag, params);
+  } else if (lUnknown) {
+    l = { node: fl.node, type: { kind: "null" } };
+    if (r.type.kind === "int" && r.type.ty === "i32") {
+      if (isStringLiteral(lhs)) throw noOperator(sym, l.type, r.type);
+      l = resolve(scope, lhs, "i32", ag, params);
+    }
+  }
+  return resolveArithmeticOperator(scope, op, l.node, l.type, r.node, r.type, params);
 }
 
 // resolveJsonAccess resolves a json/jsonb accessor operator (`-> ->> #> #>>`,
@@ -6205,6 +6491,12 @@ export function binaryOpSymbol(op: BinaryOp): string {
   switch (op) {
     case "tilde":
       return "~";
+    case "bitAnd":
+      return "&";
+    case "bitOr":
+      return "|";
+    case "bitXor":
+      return "#";
     case "eq":
       return "=";
     case "ne":

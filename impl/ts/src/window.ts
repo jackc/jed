@@ -192,6 +192,44 @@ export class FrameCtx {
     }
   }
 
+  // excludedSpans is the rows isExcluded drops for the current row pos, as ascending disjoint spans.
+  private excludedSpans(pos: number, exclude: FrameExclusion): Array<[number, number]> {
+    switch (exclude) {
+      case "currentRow":
+        return [[pos, pos + 1]];
+      case "group":
+        return [[this.peerStart[pos]!, this.peerEnd[pos]!]];
+      case "ties":
+        return [
+          [this.peerStart[pos]!, pos],
+          [pos + 1, this.peerEnd[pos]!],
+        ];
+      default: // "noOthers"
+        return [];
+    }
+  }
+
+  // keptRows is the frame [lo, hi) of the row pos without the rows EXCLUDE drops: their count, and
+  // the sorted position of the nth (1-based, at most count). It walks no frame.
+  keptRows(
+    pos: number,
+    lo: number,
+    hi: number,
+    exclude: FrameExclusion,
+  ): { count: number; at: (n: number) => number } {
+    const spans = this.excludedSpans(pos, exclude)
+      .map(([a, b]): [number, number] => [Math.max(a, lo), Math.min(b, hi)])
+      .filter(([a, b]) => a < b);
+    let count = hi - lo;
+    for (const [a, b] of spans) count -= b - a;
+    const at = (n: number): number => {
+      let k = lo + n - 1;
+      for (const [a, b] of spans) if (k >= a) k += b - a;
+      return k;
+    };
+    return { count, at };
+  }
+
   // ROWS: physical row offsets in the partition sequence; bounds clamp to [0, np].
   private rowsBounds(pos: number, f: ResolvedFrame): [number, number] {
     const np = this.np;
@@ -667,8 +705,8 @@ export function* applyWindowStageSteps(
         }
         // lag/lead (window.md §4): the value `offset` positions back (lag) / forward (lead) in the
         // partition, else the default (or NULL). Frame-insensitive — offset is by sorted position.
-        // The value is evaluated for every row; offset once (NULL → all NULL); the default per
-        // out-of-range row.
+        // The value is evaluated for every row; the offset for each current row over that row (NULL →
+        // NULL, not the default); the default for each row that uses it.
         case "lag":
         case "lead": {
           const np = ordered.length;
@@ -681,21 +719,17 @@ export function* applyWindowStageSteps(
             if (operands.active()) operands.reserve(meter, valueBytes(v));
             vals[i] = v;
           }
-          // offset: evaluated once from the first sorted row. NULL → NULL for every row (PG);
-          // absent → 1. A small offset, but compared in number space (a huge offset just lands
-          // out of range → default/NULL).
-          let offset: number | null;
-          if (spec.args.length >= 2) {
-            const ov = yield* evalExprSteps(spec.args[1]!, rows[ordered[0]!]!, env, meter);
-            offset = ov.kind === "null" ? null : Number((ov as { int: bigint }).int);
-          } else {
-            offset = 1;
-          }
           const dir = spec.plan === "lead" ? 1 : -1;
           for (let pos = 0; pos < np; pos++) {
             const ri = ordered[pos]!;
             meter.guard();
             meter.charge(COSTS.windowResult);
+            // Compared in number space: a huge offset just lands out of range → default/NULL.
+            let offset: number | null = 1;
+            if (spec.args.length >= 2) {
+              const ov = yield* evalExprSteps(spec.args[1]!, rows[ri]!, env, meter);
+              offset = ov.kind === "null" ? null : Number((ov as { int: bigint }).int);
+            }
             if (offset === null) {
               results[ri] = nullValue();
             } else {
@@ -905,58 +939,33 @@ export function* applyWindowStageSteps(
             if (operands.active()) operands.reserve(meter, valueBytes(v));
             vals[i] = v;
           }
-          // nth_value's position — evaluated once; NULL → NULL for all; < 1 → 22016.
-          let nth: number | null = 0; // unused for first/last
-          if (spec.plan === "nthValue") {
-            const nv = yield* evalExprSteps(spec.args[1]!, rows[ordered[0]!]!, env, meter);
-            if (nv.kind === "null") {
-              nth = null;
-            } else if (nv.kind === "int") {
-              if (nv.int >= 1n) {
-                nth = Number(nv.int);
-              } else {
-                throw engineError(
-                  "invalid_argument_for_nth_value",
-                  "argument of nth_value must be greater than zero",
-                );
-              }
-            }
-          }
           const ctx = new FrameCtx(ordered, rows, spec.order, collKeys);
           const exclude = spec.frame?.exclude ?? "noOthers";
           for (let pos = 0; pos < np; pos++) {
             meter.guard();
             meter.charge(COSTS.windowResult);
-            const [lo, hi] = ctx.bounds(pos, spec.frame);
-            // first/last/nth pick over the frame's NON-excluded rows (window.md §6); the noOthers
-            // fast path breaks on the first row, so it stays O(1).
-            let out: Value = nullValue();
-            if (spec.plan === "firstValue") {
-              for (let k = lo; k < hi; k++) {
-                if (!ctx.isExcluded(pos, k, exclude)) {
-                  out = vals[k]!;
-                  break;
+            // nth_value's position, evaluated over the current row: NULL → NULL; < 1 → 22016.
+            let nth: number | null = null;
+            if (spec.plan === "nthValue") {
+              const nv = yield* evalExprSteps(spec.args[1]!, rows[ordered[pos]!]!, env, meter);
+              if (nv.kind === "int") {
+                if (nv.int < 1n) {
+                  throw engineError(
+                    "invalid_argument_for_nth_value",
+                    "argument of nth_value must be greater than zero",
+                  );
                 }
-              }
-            } else if (spec.plan === "lastValue") {
-              for (let k = hi - 1; k >= lo; k--) {
-                if (!ctx.isExcluded(pos, k, exclude)) {
-                  out = vals[k]!;
-                  break;
-                }
-              }
-            } else if (nth !== null) {
-              // nth_value: the nth survivor; NULL if fewer than n survive (or NULL n).
-              let count = 0;
-              for (let k = lo; k < hi; k++) {
-                if (ctx.isExcluded(pos, k, exclude)) continue;
-                count++;
-                if (count === nth) {
-                  out = vals[k]!;
-                  break;
-                }
+                nth = Number(nv.int);
               }
             }
+            const [lo, hi] = ctx.bounds(pos, spec.frame);
+            // first/last/nth pick over the frame's NON-excluded rows (window.md §6), found by
+            // position: NULL if fewer than n survive (or NULL n).
+            const kept = ctx.keptRows(pos, lo, hi, exclude);
+            let out: Value = nullValue();
+            if (spec.plan === "firstValue") nth = 1;
+            else if (spec.plan === "lastValue") nth = kept.count;
+            if (nth !== null && nth >= 1 && nth <= kept.count) out = vals[kept.at(nth)]!;
             results[ordered[pos]!] = out;
           }
           operands.releaseAll();

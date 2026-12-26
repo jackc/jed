@@ -5,6 +5,7 @@
 description = "Repeated process and power crashes, including during recovery stabilization"
 
 [weights]
+truncate = 1
 crash_power = 5
 crash_process = 6
 commit = 12

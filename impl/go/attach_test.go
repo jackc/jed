@@ -174,6 +174,9 @@ func TestAttachReadOnlyRejectsWrites(t *testing.T) {
 		"INSERT INTO ro.t VALUES (1)",
 		"UPDATE ro.t SET id = 2",
 		"DELETE FROM ro.t",
+		"UPDATE ro.t AS x SET id = 2 FROM (VALUES (1)) AS s(k)",
+		"DELETE FROM ro.t AS x USING (VALUES (1)) AS s(k)",
+		"TRUNCATE ro.t",
 	} {
 		if code := attachErrCode(t, s, sql); code != "25006" {
 			t.Fatalf("%q: want 25006, got %s", sql, code)

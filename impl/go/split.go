@@ -71,6 +71,16 @@ func SplitStatements(sql string) iter.Seq[StatementSpan] {
 						i++
 					}
 				}
+			case (c == 'e' || c == 'E') && i+1 < n && b[i+1] == '\'' &&
+				(i == 0 || !(isTagAlpha(b[i-1]) || isTagDigit(b[i-1]) || b[i-1] == '_')):
+				// An escape string `E'…'` (grammar.md §3): a backslash takes the next byte with it, so
+				// `\'` does not end the literal. An `e` ending a longer word (`date'…'`) opens no
+				// escape string.
+				if start < 0 {
+					start = i
+				}
+				i = min(skipEscapeString(b, i+2), n)
+				lastEnd = i
 			case c == '\'' || c == '"':
 				// Single-quoted string literal (`''` an embedded quote) or double-quoted identifier
 				// (`""` an embedded quote — grammar.md §3); a `U&` prefix is ordinary bytes before
@@ -133,6 +143,24 @@ func SplitStatements(sql string) iter.Seq[StatementSpan] {
 			yield(StatementSpan{Text: sql[start:lastEnd], Offset: start})
 		}
 	}
+}
+
+// skipEscapeString returns the index just past the closing quote of an `E'…'` body starting at b[i]
+// (past the end of b when it is unterminated).
+func skipEscapeString(b []byte, i int) int {
+	for i < len(b) {
+		switch {
+		case b[i] == '\\':
+			i += 2
+		case b[i] == '\'' && i+1 < len(b) && b[i+1] == '\'':
+			i += 2
+		case b[i] == '\'':
+			return i + 1
+		default:
+			i++
+		}
+	}
+	return i
 }
 
 // dollarTagLen returns the total length of a dollar-quote opening delimiter `$tag$` at b[i] (where

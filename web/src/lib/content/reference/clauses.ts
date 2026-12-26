@@ -304,20 +304,21 @@ bound = CURRENT ROW | { UNBOUNDED | offset } { PRECEDING | FOLLOWING }`,
   },
   limit: {
     title: 'LIMIT',
-    aliases: ['OFFSET'],
+    aliases: ['OFFSET', 'FETCH FIRST'],
     group: rows,
     summary: 'Skip rows or cap the size of a query result.',
-    syntax: '[ LIMIT count ] [ OFFSET count ]',
+    syntax: `[ LIMIT { count | ALL } | FETCH { FIRST | NEXT } [ count ] { ROW | ROWS } ONLY ]
+[ OFFSET count [ ROW | ROWS ] ]`,
     parameters: {
       count:
         'Use a nonnegative integer literal or a bound parameter. Negative limits raise 2201W and negative offsets raise 2201X.',
       OFFSET:
-        'Skip this many rows before applying LIMIT. Either clause can appear first, at most once.'
+        'Skip this many rows before applying LIMIT. Either clause can appear first, at most once.',
+      FETCH: 'The standard spelling of LIMIT. The count defaults to 1. Use one or the other.'
     },
     result:
       'LIMIT 0 gives an empty result. To get repeatable pages, sort on a unique combination of columns.',
-    difference:
-      'LIMIT ALL, arbitrary count expressions, OFFSET … ROWS and FETCH FIRST are unavailable.',
+    difference: 'Arbitrary count expressions are unavailable. FETCH … WITH TIES raises 0A000.',
     example: 'SELECT id, title FROM issues ORDER BY updated DESC, id DESC\nLIMIT 5 OFFSET 5;',
     see: ['order-by', 'select'],
     guide: 'select'
@@ -385,13 +386,13 @@ RETURNING id, display_name;`,
     group: writes,
     summary: 'Read values from rows changed by a write.',
     syntax: `RETURNING [ WITH ( { OLD | NEW } AS alias [, ...] ) ]
-  { * | item [, ...] }
-item = source.* | expression [ [ AS ] label ]`,
+  item [, ...]
+item = * | source.* | expression [ [ AS ] label ]`,
     parameters: {
       OLD: 'The row before the change. For an ordinary insert its fields are NULL.',
       NEW: 'The row after the change. For a deletion its fields are NULL.',
       alias:
-        'Rename a transition row when a table uses the same name. Use the alias in the rest of RETURNING. Write a bare * alone. A qualified star can appear alongside expressions.'
+        'Rename a transition row when a table uses the same name. Use the alias in the rest of RETURNING. A bare * or a qualified star can appear alongside expressions.'
     },
     result:
       'One projected row per action. A plain INSERT or UPDATE returns new values by default. DELETE returns old values. In MERGE, * includes the source and target.',

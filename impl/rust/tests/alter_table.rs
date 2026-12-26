@@ -127,3 +127,26 @@ fn rename_rewrite_quotes_the_substituted_name() {
         .session(SessionOptions::default());
     assert_eq!(texts(&loaded), want);
 }
+
+// The keywords of `IS UNKNOWN` and `TRIM(LEADING … FROM …)` in stored text are not columns, though a
+// column may share their spelling (alter.md §2.2).
+#[test]
+fn rename_column_leaves_expression_keywords() {
+    let mut db = Database::create_memory(MemoryOptions::default())
+        .unwrap()
+        .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE TABLE t (id i32 PRIMARY KEY, \"unknown\" boolean, \"leading\" text, \"from\" text, \
+         CONSTRAINT c CHECK (\"unknown\" IS NOT UNKNOWN \
+         AND trim(leading \"leading\" from \"from\") = E'it\\'s'))",
+    );
+    run(&mut db, "ALTER TABLE t RENAME COLUMN \"unknown\" TO u");
+    run(&mut db, "ALTER TABLE t RENAME COLUMN \"leading\" TO l");
+    run(&mut db, "ALTER TABLE t RENAME COLUMN \"from\" TO f");
+    assert_eq!(
+        &*db.table("t").unwrap().checks[0].expr_text,
+        "\"u\" is not unknown and trim ( leading \"l\" from \"f\" ) = 'it''s'"
+    );
+    run(&mut db, "INSERT INTO t VALUES (1, true, 'x', 'xxit''s')");
+}
