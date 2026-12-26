@@ -2998,6 +2998,13 @@ def gen_composite_key_set(seed)
   pair.call("a clipped point set", "{T} = #{t1} AND {I} IN (#{ids.join(', ')}) AND {I} > #{ids.min}",
             where.call { |t, id| t == t1 && ids.include?(id) && id > ids.min })
   pair.call("an empty array", "{T} IN (#{ts.join(', ')}) AND {I} = ANY('{}'::i32[])", [])
+  i1 = picks[0]
+  pair.call("a leading equality beside an OR holding a range",
+            "{T} = #{t1} AND ({T} = #{ts[1]} OR {T} > #{a - 6}) AND {I} IN (#{ids.join(', ')})",
+            where.call { |t, id| t == t1 && t > a - 6 && ids.include?(id) })
+  pair.call("a trailing equality beside an OR holding a range",
+            "{T} = #{t1} AND {I} = #{i1} AND ({I} < #{a} OR {I} >= #{lo})",
+            where.call { |t, id| t == t1 && id == i1 && (id < a || id >= lo) })
 
   stmt(out, "CREATE TABLE c_scan (t i32, id i32, w i32, PRIMARY KEY (t, id))")
   stmt(out, "INSERT INTO c_scan VALUES #{values}")
@@ -3077,6 +3084,15 @@ def gen_index_key_set(seed)
   pair.call("a leading text range union", "({S} < 'b' OR {S} > 'b') AND {K} = #{k1}",
             where.call { |_t, k, s| s != 'b' && k == k1 })
   pair.call("an empty array", "{T} IN (#{ts.join(', ')}) AND {K} = ANY('{}'::i32[])", [])
+  k2 = picks[0]
+  pair.call("a leading equality beside an OR holding a range",
+            "{T} = #{t1} AND ({T} = #{ts[1]} OR {T} > #{a - 8}) AND {K} >= #{lo}",
+            where.call { |t, k, _s| t == t1 && t > a - 8 && k >= lo })
+  pair.call("a trailing equality beside an OR holding a range",
+            "{T} = #{t1} AND {K} = #{k2} AND ({K} < #{a} OR {K} >= #{lo})",
+            where.call { |t, k, _s| t == t1 && k == k2 && (k < a || k >= lo) })
+  pair.call("a text equality beside an OR holding a range", "{S} = '#{s1}' AND ({S} = 'a' OR {S} > 'a') AND {K} = #{k1}",
+            where.call { |_t, k, s| s == s1 && k == k1 })
 
   stmt(out, "CREATE TABLE x_scan (id i32 PRIMARY KEY, t i32, k i32, s text, w i32)")
   stmt(out, "INSERT INTO x_scan VALUES #{values}")

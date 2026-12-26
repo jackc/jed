@@ -1184,8 +1184,10 @@ func flattenConjuncts(filter *rExpr) []*rExpr {
 
 // walkTupleMembers walks key columns cols in key order as tuple-set members (cost.md §3 "Composite
 // primary keys"), each with its own set (the first reducing OR/IN/ANY conjunct) and clip (every
-// direct comparison). A point member continues the walk; the first other member with a set or clip
-// is the final member and ends it. hasSet reports that some consumed member has a set.
+// direct comparison). A direct equality is the member's exact point, so a set that is not all points
+// is dropped beside one and stays residual. A point member continues the walk; the first other member
+// with a set or clip is the final member and ends it. hasSet reports that some consumed member has a
+// set.
 func (db *engine) walkTupleMembers(conjuncts []*rExpr, rel scopeRel, cols []int, siblings columnRanges) (members []tupleMember, hasSet bool) {
 	for _, ci := range cols {
 		ty, ok := rel.table.Columns[ci].Type.keyScalar()
@@ -1223,8 +1225,12 @@ func (db *engine) walkTupleMembers(conjuncts []*rExpr, rel scopeRel, cols []int,
 				hasEq = hasEq || t.op == opEq
 			}
 		}
+		points := specs != nil && pointSpecs(specs)
+		if hasEq && !points {
+			specs = nil
+		}
 		m := tupleMember{name: rel.table.Columns[ci].Name, column: ci, colType: ty, coll: coll, host: rel.table.Columns[ci].Type.hostKeyUse(), specs: specs, clip: clip}
-		if hasEq || (specs != nil && pointSpecs(specs)) {
+		if hasEq || points {
 			m.point = true
 			members = append(members, m)
 			hasSet = hasSet || specs != nil

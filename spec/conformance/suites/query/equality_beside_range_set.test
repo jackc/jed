@@ -1,0 +1,248 @@
+# A direct equality on a key member ANDed with an OR on the same member that holds a range
+# (spec/design/cost.md §3 "Composite primary keys", "Multi-column secondary indexes"). The equality
+# is the member's exact point; the OR is not all points, so it is no set of the member and only
+# filters. Reading each disjunct's lower bound as a point instead lost rows: `k = 5 AND (k = 1 OR
+# k > 0)` probed 1 and 0, never 5. Every form that walks key members is here: a secondary index, a
+# composite primary key, an index-nested-loop inner, UPDATE and DELETE. Rows verified against the
+# live PostgreSQL 18 oracle; the costs are jed-owned, so the `# cost:` lines are the cross-core pin.
+# The norec sweep's composite_key_set and index_key_set scenarios carry the metamorphic relation.
+# Format + `requires`: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.point_lookup, query.composite_pk_pushdown, query.index_range, query.index_mutation, query.or_in_point_lookup, query.interval_set, query.composite_key_set, query.any_array_point_lookup, query.join_inner, query.index_nested_loop, query.aggregates, query.set_returning, expr.between, expr.case, func.array_quantified, func.array, types.array, types.i32, types.text, resource.cost_metering, harness.params, maintenance.analyze
+
+# --- a single-column secondary index ---------------------------------------------------------------
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, k i32, m i32)
+
+statement ok
+INSERT INTO t SELECT i, i % 40, i % 3 FROM generate_series(1, 1500) AS x(i)
+
+statement ok
+CREATE INDEX t_k ON t (k)
+
+# An equality disjunct beside a range.
+# cost: 1523
+query I nosort
+SELECT count(*) FROM t WHERE k = 5 AND (k = 1 OR k > 0)
+----
+38
+
+# Two ranges: the second disjunct has a lower bound and the first has none.
+# cost: 1523
+query I nosort
+SELECT count(*) FROM t WHERE k = 5 AND (k < 3 OR k > 4)
+----
+38
+
+# cost: 1485
+query I nosort
+SELECT count(*) FROM t WHERE k = 5 AND (k <= 5 OR k = 9)
+----
+38
+
+# The conjuncts in the other order, BETWEEN, and a bound equality.
+# params: 5
+# cost: 1561
+query I nosort
+SELECT count(*) FROM t WHERE (k BETWEEN 4 AND 6 OR k = 9) AND k = $1
+----
+38
+
+# The OR still filters: no value satisfies both conjuncts.
+# cost: 1485
+query I nosort
+SELECT count(*) FROM t WHERE k = 5 AND (k < 3 OR k > 6)
+----
+0
+
+# A disjunct that is an equality clipped by a range is not a pure equality either.
+# cost: 1561
+query I nosort
+SELECT count(*) FROM t WHERE k = 5 AND ((k = 5 AND k > 2) OR k = 7)
+----
+38
+
+# A second OR that is all points: the first one is the member's set, and it is dropped.
+# cost: 1637
+query I nosort
+SELECT count(*) FROM t WHERE k = 5 AND (k = 1 OR k > 0) AND k IN (5, 6)
+----
+38
+
+# A set that is all points stays a set, clipped by the equality.
+# cost: 1523
+query I nosort
+SELECT count(*) FROM t WHERE k = 5 AND (k = 1 OR k = 5)
+----
+38
+
+# With an array disjunct.
+# cost: 1599
+query I nosort
+SELECT count(*) FROM t WHERE k = 5 AND (k = ANY(ARRAY[1, 2]) OR k > 0)
+----
+38
+
+# --- a composite primary key -----------------------------------------------------------------------
+
+statement ok
+CREATE TABLE p (a i32, b i32, v i32, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO p SELECT x, y, x * 1000 + y FROM generate_series(1, 10) AS g(x), generate_series(1, 150) AS h(y)
+
+# The leading member.
+# cost: 1053
+query I nosort
+SELECT count(*) FROM p WHERE a = 5 AND (a = 1 OR a > 0)
+----
+150
+
+# cost: 1053
+query I nosort
+SELECT count(*) FROM p WHERE a = 5 AND (a < 3 OR a > 4)
+----
+150
+
+# The walk continues past the equality, so a later member's set still narrows the scan. Analyzed, so
+# the `a = 5` prefix estimates its 150 rows and the point descents beat it.
+statement ok
+ANALYZE p
+
+# cost: 89
+query I rowsort
+SELECT v FROM p WHERE a = 5 AND (a = 1 OR a > 0) AND b IN (3, 7)
+----
+5003
+5007
+
+# cost: 32
+query I rowsort
+SELECT v FROM p WHERE a = 5 AND (a <= 5 OR a = 9) AND (b < 3 OR b > 149)
+----
+5001
+5002
+5150
+
+# The trailing member.
+# cost: 43
+query I rowsort
+SELECT v FROM p WHERE a = 5 AND b = 4 AND (b = 1 OR b > 2)
+----
+5004
+
+# cost: 89
+query I rowsort
+SELECT v FROM p WHERE a IN (2, 5) AND b = 4 AND (b < 3 OR b >= 4)
+----
+2004
+5004
+
+# --- a multi-column secondary index ----------------------------------------------------------------
+
+statement ok
+CREATE TABLE m (id i32 PRIMARY KEY, a i32, s text, v i32)
+
+statement ok
+INSERT INTO m SELECT i, i % 20, CASE i % 3 WHEN 0 THEN 'x' WHEN 1 THEN 'y' ELSE 'z' END, i FROM generate_series(1, 1500) AS g(i)
+
+statement ok
+CREATE INDEX m_as ON m (a, s)
+
+# cost: 1078
+query I nosort
+SELECT count(*) FROM m WHERE a = 5 AND s = 'y' AND (s = 'x' OR s > 'xa')
+----
+25
+
+# cost: 2230
+query I nosort
+SELECT count(*) FROM m WHERE a = 5 AND (a < 2 OR a > 3) AND s IN ('x', 'z')
+----
+50
+
+# --- an index-nested-loop join key -----------------------------------------------------------------
+
+statement ok
+CREATE TABLE o (id i32 PRIMARY KEY, k i32)
+
+statement ok
+INSERT INTO o VALUES (1, 5), (2, 7), (3, 100)
+
+# The equality comes from the outer row, through a secondary index.
+# cost: 3000
+query II rowsort
+SELECT o.id, count(*) FROM o JOIN t ON t.k = o.k AND (t.k = 1 OR t.k > 0) GROUP BY o.id
+----
+1
+38
+2
+38
+
+# cost: 2873
+query II rowsort
+SELECT o.id, count(*) FROM o JOIN t ON t.k = o.k AND (t.k < 6 OR t.k > 90) GROUP BY o.id
+----
+1
+38
+
+# And through a composite primary key.
+# cost: 122
+query II rowsort
+SELECT o.id, p.v FROM o JOIN p ON p.a = o.k AND (p.a = 1 OR p.a > 0) AND p.b = 2
+----
+1
+5002
+2
+7002
+
+# cost: 1836
+query II rowsort
+SELECT o.id, count(*) FROM o JOIN p ON p.a = o.k AND (p.a < 2 OR p.a > 4) GROUP BY o.id
+----
+1
+150
+2
+150
+
+# --- UPDATE and DELETE -----------------------------------------------------------------------------
+
+# cost: 2092
+statement ok
+UPDATE t SET m = 100 WHERE k = 5 AND (k = 1 OR k > 0)
+
+# cost: 3040
+query I nosort
+SELECT count(*) FROM t WHERE m = 100
+----
+38
+
+# cost: 2092
+statement ok
+DELETE FROM t WHERE k = 5 AND (k < 3 OR k > 4)
+
+# cost: 2926
+query I nosort
+SELECT count(*) FROM t
+----
+1462
+
+# cost: 3302
+statement ok
+UPDATE p SET v = 0 WHERE a = 5 AND (a = 1 OR a > 0)
+
+# cost: 3154
+query I nosort
+SELECT count(*) FROM p WHERE v = 0
+----
+150
+
+# cost: 3152
+statement ok
+DELETE FROM p WHERE a = 5 AND (a <= 5 OR a = 9)
+
+# cost: 2704
+query I nosort
+SELECT count(*) FROM p
+----
+1350

@@ -276,3 +276,19 @@ Scan vw
 Index interval set: using vw_all; intervals=2; touched=4
 4
 142
+
+# A direct equality beside an OR holding a range on the same column: the OR is no set of the member
+# (cost.md §3), so with no other set the bound is the ordinary index one.
+query ITTII nosort
+EXPLAIN SELECT v FROM ix WHERE a = 1 AND b = 5 AND (b = 1 OR b > 2)
+----
+0
+Filter
+conjuncts=3
+1
+45
+1
+Scan ix
+Index bound: using ix_ab; touched=3
+1
+37

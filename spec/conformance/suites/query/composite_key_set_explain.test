@@ -223,3 +223,33 @@ PK interval set: tenant, id; intervals=2; touched=2
 2
 68
 
+# A direct equality beside an OR holding a range on the same member: the OR is no set of the member
+# (cost.md §3), so with no other set the bound is the ordinary PK one, and a later member's set still
+# makes a tuple set.
+query ITTII nosort
+EXPLAIN SELECT v FROM cp WHERE tenant = 2 AND (tenant = 1 OR tenant > 0)
+----
+0
+Filter
+conjuncts=2
+400
+2802
+1
+Scan cp
+PK bound: tenant = 2; touched=2
+400
+402
+
+query ITTII nosort
+EXPLAIN SELECT v FROM cp WHERE tenant = 2 AND (tenant = 1 OR tenant > 0) AND id IN (1, 3)
+----
+0
+Filter
+conjuncts=3
+2
+88
+1
+Scan cp
+PK interval set: tenant, id; intervals=2; touched=3
+2
+68

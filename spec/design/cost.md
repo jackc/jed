@@ -722,6 +722,10 @@ point-set/range intersection).
     element; with no set, the single point its equalities agree on), dropped when outside the clip,
     then sorted and de-duplicated by encoded bytes. Points are **never merged** into ranges, even
     when byte-adjacent. The walk continues past a point member.
+  - A direct equality beside a set that is **not** all points (`a = 5 AND (a = 1 OR a > 0)`) discards
+    the set: the equality already gives the exact point, a range disjunct has no points to
+    contribute, and the OR stays in the residual filter. The member then has no set, for the
+    candidate's existence below as for its points.
   - The first member that is not a point member but has a set or a clip is the **final member**. It
     contributes the canonical interval set of a single key above (its set clipped by its clip, or just
     the interval its clip describes), and the walk stops after it.

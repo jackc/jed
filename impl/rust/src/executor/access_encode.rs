@@ -4072,8 +4072,10 @@ fn flatten_conjuncts(filter: &RExpr) -> Vec<&RExpr> {
 
 /// Walk key columns `cols` in key order as tuple-set members (cost.md §3 "Composite primary keys"),
 /// each with its own set (the first reducing OR/IN/ANY conjunct) and clip (every direct
-/// comparison). A point member continues the walk; the first other member with a set or clip is
-/// the final member and ends it. The flag reports that some consumed member has a set.
+/// comparison). A direct equality is the member's exact point, so a set that is not all points is
+/// dropped beside one and stays residual. A point member continues the walk; the first other member
+/// with a set or clip is the final member and ends it. The flag reports that some consumed member
+/// has a set.
 fn walk_tuple_members(
     conjuncts: &[&RExpr],
     rel: &ScopeRel,
@@ -4111,7 +4113,7 @@ fn walk_tuple_members(
             }
         }
         let found_idx = found.as_ref().map(|(i, _)| *i);
-        let specs = found.map(|(_, specs)| specs);
+        let mut specs = found.map(|(_, specs)| specs);
         let mut clip = Vec::new();
         for (i, e) in conjuncts.iter().enumerate() {
             if Some(i) != found_idx {
@@ -4126,7 +4128,11 @@ fn walk_tuple_members(
             }
         }
         let has_eq = clip.iter().any(|t| t.op == CmpOp::Eq);
-        let point = has_eq || specs.as_deref().is_some_and(point_specs);
+        let points = specs.as_deref().is_some_and(point_specs);
+        if has_eq && !points {
+            specs = None;
+        }
+        let point = has_eq || points;
         if !point && specs.is_none() && clip.is_empty() {
             break;
         }
