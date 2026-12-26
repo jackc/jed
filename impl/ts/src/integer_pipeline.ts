@@ -142,11 +142,13 @@ function integerAtom(expr: RExpr, types: ColType[]) {
   return t?.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar) ? expr : null;
 }
 
+type Sources = Pick<IntegerInputs, "types" | "column">;
+
 // Match numSlot's convention. NaN declines a batch before any state changes.
 // A decoded column can still be read without constructing a row.
 export function integerReader(
   expr: RExpr,
-  inputs: IntegerInputs,
+  inputs: Sources,
   slots?: (Float64Array | undefined)[],
 ): IntegerReader | null {
   if (slots && expr.kind === "column") {
@@ -191,7 +193,7 @@ export function integerComparison(expr: RExpr) {
   return { lhs: expr.lhs, cost: operatorCost(op), test, op, k };
 }
 
-export function integerOp(expr: RExpr) {
+export function integerOp(expr: RExpr, conditional = false) {
   if (expr.kind !== "arith") return { lhs: expr, rhs: null, cost: 0n, apply: null };
   const { op, lhs, rhs, result } = expr;
   if (
@@ -200,7 +202,8 @@ export function integerOp(expr: RExpr) {
     (op !== "mul" &&
       op !== "add" &&
       op !== "sub" &&
-      !((op === "mod" || op === "div") && rhs.kind === "constInt" && rhs.value !== 0n))
+      !((op === "mod" || op === "div") && rhs.kind === "constInt" && rhs.value !== 0n) &&
+      !(conditional && op === "div" && rhs.kind === "column"))
   )
     return null;
   const min = Number(minOf(result));
@@ -210,6 +213,8 @@ export function integerOp(expr: RExpr) {
     // error of x/y is < 1/abs(y), too small to cross an integer boundary.
     // The width check still catches a minimum signed value divided by -1.
     const apply = (x: number, y: number) => {
+      if (conditional && y === NULL_INTEGER) return Number.isNaN(x) ? x : NULL_INTEGER;
+      // Division by zero produces a non-finite value outside the SQL bounds.
       const v = op === "div" ? Math.trunc(x / y) : x % y;
       return v >= min && v <= max ? v : Number.NaN;
     };
@@ -225,10 +230,11 @@ export function integerOp(expr: RExpr) {
 
 export function integerProjection(
   expr: RExpr,
-  inputs: IntegerInputs,
+  inputs: Sources,
   slots?: (Float64Array | undefined)[],
+  conditional = false,
 ) {
-  const projection = integerOp(expr);
+  const projection = integerOp(expr, conditional);
   if (!projection) return null;
   const { lhs, rhs, apply, cost } = projection;
   const left = integerReader(lhs, inputs, slots);
@@ -241,6 +247,23 @@ export function integerProjection(
     return x === NULL_INTEGER ? NULL_INTEGER : apply(x, right(node, i));
   };
   return { read, cost };
+}
+
+// Both typed rows and packed batches select the arm before reading its
+// value. The packed loop counts arm visits instead of charging per row.
+export function integerCase(expr: RExpr, inputs: Sources, slots?: (Float64Array | undefined)[]) {
+  if (expr.kind !== "case" || expr.coerceDecimal || expr.arms.length !== 1) return null;
+  const arm = expr.arms[0]!;
+  const test = integerPredicate(arm.cond);
+  if (!test) return null;
+  const read = integerReader(test.lhs, inputs, slots);
+  function result(e: RExpr) {
+    if (e.kind === "constNull") return { cost: 0n, read: () => NULL_INTEGER };
+    return integerProjection(e, inputs, slots, true);
+  }
+  const yes = result(arm.result),
+    no = result(expr.els);
+  return read && yes && no ? { test, read, yes, no } : null;
 }
 
 type BindInput = (node: PNode) => (i: number) => number;

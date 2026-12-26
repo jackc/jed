@@ -766,6 +766,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     across packed slot widths, decimal work accounting and grouped AVG.
   - [x] [Direct integer buckets and shared inputs](spec/design/go-typed-execution.md#direct-integer-buckets-and-shared-inputs)
     across all three cores, with path checks for single and paired keys.
+  - [x] [Conditional integer grouping keys](spec/design/go-typed-execution.md#conditional-integer-grouping-keys)
+    with short-circuit division and charges for the arms actually taken.
   - [x] [Compact TypeScript group state](spec/design/go-typed-execution.md#compact-group-state-in-typescript)
     and transfer integer and text columns directly into group output.
   - [x] [Read elided integer primary keys directly in TypeScript](spec/design/packed-leaf.md)

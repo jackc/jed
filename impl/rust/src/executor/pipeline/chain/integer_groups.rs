@@ -70,6 +70,12 @@ struct Exact {
 enum Bucket {
     Quotient(NonZeroI64),
     Remainder(NonZeroI64),
+    Conditional(usize),
+}
+
+struct Conditional {
+    branch: usize,
+    values: [Option<i64>; INTEGER_BATCH],
 }
 
 #[derive(Clone, Copy)]
@@ -80,7 +86,19 @@ struct Key {
 }
 
 impl Key {
-    fn bind(projection: &IntegerProjection) -> Option<Self> {
+    fn bind(stage: &Project, slot: usize, cases: &mut Vec<Conditional>) -> Option<Self> {
+        let Some(projection) = stage.exprs.get(slot)? else {
+            let branch = stage.branches.iter().position(|(i, _)| *i == slot)?;
+            let Branch::Case(IntegerInput::Column(col, ty), ..) = stage.branches[branch].1 else {
+                return None;
+            };
+            let bucket = Some(Bucket::Conditional(cases.len()));
+            cases.push(Conditional {
+                branch,
+                values: [None; INTEGER_BATCH],
+            });
+            return Some(Self { col, ty, bucket });
+        };
         let IntegerInput::Column(col, ty) = projection.left else {
             return None;
         };
@@ -104,11 +122,12 @@ impl Key {
     }
 
     #[inline]
-    fn project(self, value: Option<i64>) -> Option<i64> {
+    fn project(self, value: Option<i64>, cases: &[Conditional], j: usize) -> Option<i64> {
         match self.bucket {
             None => value,
             Some(Bucket::Quotient(n)) => Some(value? / n.get()),
             Some(Bucket::Remainder(n)) => Some(value? % n.get()),
+            Some(Bucket::Conditional(i)) => cases[i].values[j],
         }
     }
 }
@@ -121,6 +140,7 @@ pub(super) struct IntegerGroups<'a> {
     transitions: Vec<(usize, bool)>,
     second: Option<Key>,
     key: Key,
+    cases: Vec<Conditional>,
     // Positive entries identify a small key exactly. Negative entries
     // cache other keys and require a full comparison.
     recent: Box<Recent>,
@@ -146,8 +166,9 @@ impl<'a> IntegerGroups<'a> {
         };
         // The direct aggregate projection puts keys in leading slots.
         // A plan key itself may be a synthetic ordinal beyond the schema.
-        let exprs = &fold.stages[0].exprs;
-        let key = Key::bind(exprs.first()?.as_ref()?)?;
+        let stage = &fold.stages[0];
+        let mut cases = Vec::new();
+        let key = Key::bind(stage, 0, &mut cases)?;
         let second = match &fold.groups {
             Groups::Integer(..) => None,
             Groups::Tuple(index)
@@ -156,7 +177,7 @@ impl<'a> IntegerGroups<'a> {
                     [tuple::Key::Integer(0, _), tuple::Key::Integer(1, _)]
                 ) =>
             {
-                Some(Key::bind(exprs[1].as_ref()?)?)
+                Some(Key::bind(stage, 1, &mut cases)?)
             }
             _ => return None,
         };
@@ -220,6 +241,7 @@ impl<'a> IntegerGroups<'a> {
             transitions,
             key,
             second,
+            cases,
             recent: Box::new([0; NULL_SLOT + 1]),
             filter: plan
                 .filter
@@ -316,10 +338,12 @@ impl<'a> IntegerGroups<'a> {
         cache: bool,
     ) -> std::result::Result<i64, ()> {
         let bind = |col| node.packed.as_ref()?.integer_run(col, span.clone());
-        // Decode contiguous windows in bulk. For sparse selections it is
-        // cheaper to gather just the survivors.
+        // Decode contiguous windows in bulk. For sparse selections gather
+        // just the survivors, unless a CASE can also borrow the same inputs
+        // for the condition, selected arm and aggregate.
         let mut scratch = [0i64; INTEGER_BATCH];
-        let dense = count * 2 >= span.len();
+        let conditional = BUCKET && !self.cases.is_empty();
+        let dense = count * 2 >= span.len() || (conditional && count != 0);
         let filter = self.filter.as_ref().filter(|_| cache);
         let decode = |col, out: &mut [i64; INTEGER_BATCH]| {
             dense
@@ -335,6 +359,7 @@ impl<'a> IntegerGroups<'a> {
         // With a single source for the key and reductions, update the
         // group directly. COUNT(*) includes a NULL bucket, SUM(v) does not.
         if !EXACT
+            && !conditional
             && let Some(xs) = keys
             && self.inputs.iter().all(|input| input.col == self.key.col)
             && let Groups::Integer(_, index) = &mut fold.groups
@@ -343,7 +368,11 @@ impl<'a> IntegerGroups<'a> {
                 let j = if SELECTED { rows[i] as usize } else { i };
                 let x = decoded(xs[j], node, span.start + j, self.key.col, wide_key);
                 let id = ordinal(
-                    if BUCKET { self.key.project(x) } else { x },
+                    if BUCKET {
+                        self.key.project(x, &[], j)
+                    } else {
+                        x
+                    },
                     &mut self.recent,
                     &mut self.stars,
                     index,
@@ -394,6 +423,19 @@ impl<'a> IntegerGroups<'a> {
             }
         }
         let mut extra = 0;
+        if BUCKET {
+            for case in &mut self.cases {
+                extra += case.prepare(
+                    &fold.stages[0],
+                    node,
+                    &span,
+                    SELECTED.then_some(&rows[..count]),
+                    saved_values,
+                    &mut scratch,
+                    self.log,
+                )?;
+            }
+        }
         let mut ids = [0usize; INTEGER_BATCH];
         // A positive cache entry identifies a compact key exactly. For
         // stored narrow keys MAX unambiguously means NULL. Consume just
@@ -434,7 +476,7 @@ impl<'a> IntegerGroups<'a> {
                 node.integer_at(span.start + j, self.key.col, self.key.ty)
             };
             let key = if BUCKET {
-                self.key.project(source)
+                self.key.project(source, &self.cases, j)
             } else {
                 source
             };
@@ -463,7 +505,14 @@ impl<'a> IntegerGroups<'a> {
                         node.integer_at(span.start + j, k.col, k.ty)
                     };
                     let id = pair_ordinal(
-                        [key, if BUCKET { k.project(b) } else { b }],
+                        [
+                            key,
+                            if BUCKET {
+                                k.project(b, &self.cases, j)
+                            } else {
+                                b
+                            },
+                        ],
                         &mut self.recent,
                         index,
                         &fold.fixed,
@@ -619,6 +668,96 @@ fn ordinal(
         stars.push(0);
     }
     Ok(id)
+}
+
+impl Conditional {
+    // Partition survivor positions once. A NULL condition joins the ELSE
+    // positions. As with exact operands, a checked arithmetic failure
+    // returns to ordered evaluation before the window is admitted.
+    fn prepare<'a>(
+        &mut self,
+        stage: &Project,
+        node: &Node,
+        span: &Range<usize>,
+        selected: Option<&[u8]>,
+        saved: impl Fn(usize) -> Option<&'a [i64]>,
+        scratch: &mut [i64; INTEGER_BATCH],
+        log: Option<&paths::PathLog>,
+    ) -> std::result::Result<i64, ()> {
+        let Branch::Case(IntegerInput::Column(col, ty), test, yes, no) =
+            &stage.branches[self.branch].1
+        else {
+            unreachable!()
+        };
+        let n = selected.map_or(span.len(), <[u8]>::len);
+        let mut positions = [0u8; INTEGER_BATCH];
+        let mut matched = 0;
+        let mut other = n;
+        let guard = saved(*col);
+        let wide = ty.class_body_width() == 8;
+        for i in 0..n {
+            let j = selected.map_or(i, |rows| rows[i] as usize);
+            let x = match guard {
+                Some(xs) => decoded(xs[j], node, span.start + j, *col, wide),
+                None => node.integer_at(span.start + j, *col, *ty),
+            };
+            if test.passes(x) {
+                positions[matched] = j as u8;
+                matched += 1;
+            } else {
+                other -= 1;
+                positions[other] = j as u8;
+            }
+        }
+        let mut work = n as i64 * (COSTS.operator_eval + test.cost());
+        let (taken, other) = positions[..n].split_at(matched);
+        for (rows, arm) in [(taken, yes), (other, no)] {
+            if rows.is_empty() {
+                continue;
+            }
+            let Some(p) = arm else {
+                for &r in rows {
+                    self.values[r as usize] = None;
+                }
+                continue;
+            };
+            work += p.cost() * rows.len() as i64;
+            // The common forms k/d and d/k have one nonliteral input.
+            // Borrow its original slots when the predicate already read it.
+            let input = match p.left {
+                IntegerInput::Column(..) => Some(p.left),
+                _ => p.arithmetic.map(|(_, right, _)| right),
+            };
+            let column = match input {
+                Some(IntegerInput::Column(c, _)) => saved(c)
+                    .or_else(|| {
+                        selection::decode(
+                            node.packed.as_ref()?,
+                            c,
+                            span.clone(),
+                            &mut scratch[..span.len()],
+                            log,
+                        )
+                        .then_some(scratch.as_slice())
+                    })
+                    .map(|xs| (c, xs)),
+                _ => None,
+            };
+            for &r in rows {
+                let j = r as usize;
+                self.values[j] = p.eval(|x| {
+                    if let IntegerInput::Column(c, ty) = x
+                        && let Some((k, xs)) = column
+                        && c == k
+                    {
+                        return decoded(xs[j], node, span.start + j, c, ty.class_body_width() == 8);
+                    }
+                    x.read(node, span.start + j)
+                })?;
+            }
+        }
+        Ok(work)
+    }
 }
 
 impl Exact {

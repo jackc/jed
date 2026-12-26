@@ -1,0 +1,152 @@
+# Conditional integer keys share their original inputs with aggregate arguments.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_alias, query.order_by_keys, query.having, query.limit, expr.case, expr.arithmetic, types.i16, types.i32, types.i64, null.three_valued, resource.cost_limit, resource.cost_metering, resource.query_memory, error.division_by_zero, error.overflow_trap
+
+statement ok
+CREATE TABLE branch (id integer PRIMARY KEY, k smallint, v integer, wide bigint)
+
+statement ok
+INSERT INTO branch VALUES (1,0,0,NULL),(2,1,5,9223372036854775807),(3,-2,-7,9007199254740993),(4,3,NULL,-9007199254740993),(5,NULL,4,0),(6,0,2,9007199254740992),(7,1,NULL,1),(8,3,9,2),(9,NULL,NULL,9223372036854775807),(10,-2,-2147483647-1,NULL),(11,0,NULL,3)
+
+# Only the ELSE divides. UNKNOWN reaches it with a NULL divisor.
+# max_cost: 1000
+# max_query_memory_bytes: 65536
+# cost: 191
+query IIIII nosort
+SELECT CASE WHEN k=0 THEN 0 ELSE 12/k END AS bucket,count(*),sum(v),min(v),max(v) FROM branch GROUP BY CASE WHEN k=0 THEN 0 ELSE 12/k END ORDER BY bucket NULLS LAST
+----
+-6
+2
+-2147483655
+-2147483648
+-7
+0
+3
+2
+0
+2
+4
+2
+9
+9
+9
+12
+2
+5
+5
+5
+NULL
+2
+4
+4
+4
+
+# Independent predicate and value columns. Count every row in the NULL bucket.
+# max_cost: 1000
+query IIII nosort
+SELECT CASE WHEN v>0 THEN k/2 ELSE NULL END AS bucket,count(*),count(v),sum(v) FROM branch GROUP BY CASE WHEN v>0 THEN k/2 ELSE NULL END HAVING count(*)>0 ORDER BY bucket NULLS LAST LIMIT 5
+----
+0
+2
+2
+7
+1
+1
+1
+9
+NULL
+8
+4
+-2147483651
+
+# The second grouping key reads the same column as SUM. WHERE excludes zero.
+# max_cost: 1000
+query IIII nosort
+SELECT k,CASE WHEN v<>0 THEN 120/v END AS bucket,count(*),sum(v) FROM branch WHERE id>1 GROUP BY k,CASE WHEN v<>0 THEN 120/v END ORDER BY k,bucket NULLS LAST
+----
+-2
+-17
+1
+-7
+-2
+0
+1
+-2147483648
+0
+60
+1
+2
+0
+NULL
+1
+NULL
+1
+24
+1
+5
+1
+NULL
+1
+NULL
+3
+13
+1
+9
+3
+NULL
+1
+NULL
+NULL
+30
+1
+4
+NULL
+NULL
+1
+NULL
+
+# One overflow is masked. Selecting the failing arm must still raise the error.
+# max_cost: 1000
+query II nosort
+SELECT CASE WHEN v<0 THEN v ELSE v/(-1) END AS bucket,count(*) FROM branch GROUP BY CASE WHEN v<0 THEN v ELSE v/(-1) END ORDER BY bucket NULLS LAST
+----
+-2147483648
+1
+-9
+1
+-7
+1
+-5
+1
+-4
+1
+-2
+1
+0
+1
+NULL
+4
+
+# max_cost: 1000
+statement error 22003
+SELECT CASE WHEN v>0 THEN v ELSE v/(-1) END,count(*) FROM branch GROUP BY CASE WHEN v>0 THEN v ELSE v/(-1) END
+
+# A NULL condition falls through even if the ELSE will fail.
+# max_cost: 1000
+statement error 22012
+SELECT CASE WHEN v>=0 THEN 0 ELSE 12/k END,count(*) FROM branch GROUP BY CASE WHEN v>=0 THEN 0 ELSE 12/k END
+
+# Distinguish NULL, the maximum stored integer, and non-exact JS numbers.
+# max_cost: 1000
+query II nosort
+SELECT CASE WHEN k=0 THEN NULL ELSE wide/3 END AS bucket,count(*) FROM branch GROUP BY CASE WHEN k=0 THEN NULL ELSE wide/3 END ORDER BY bucket NULLS LAST
+----
+-3002399751580331
+1
+0
+3
+3002399751580331
+1
+3074457345618258602
+2
+NULL
+4

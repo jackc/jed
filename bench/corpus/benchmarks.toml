@@ -4372,6 +4372,23 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_egroup_case_pair"
+description = "Filtered conditional grouping shares a nullable divisor with SUM"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT tag, CASE WHEN k<>0 THEN 120/k ELSE NULL END AS bucket, count(*), sum(k) FROM readings WHERE v>0 GROUP BY tag, CASE WHEN k<>0 THEN 120/k ELSE NULL END ORDER BY tag, bucket NULLS LAST"
+warmup = 3
+iterations = 80
+seed = 6836
+expect_rows_per_iter = 33
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag integer, k integer, v integer)",
+  "INSERT INTO readings SELECT g, g%3, CASE WHEN g%19=0 THEN NULL ELSE g%11-5 END, g%7-3 FROM generate_series(1,100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_egroup_float"
 description = "Float key expression and mixed measures"
 dataset = "scratch"

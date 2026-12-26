@@ -4816,3 +4816,11 @@ large fixture uses four bytes per value in these integer columns. Decode
 `amount` once for the quotient and sum, plus `customer_id` once for the
 two-key query. The separate `full_scan_egroup_shared` benchmark exercises
 a selective scan with signed division, NULL buckets and a nullable sum.
+
+The conditional grouping controls require direct packed or typed grouping
+over 100,000 input rows with no materialized input rows or group fallback.
+`full_scan_egroup_case` guards a variable divisor. `control_pkeys_case`
+tests the condition on a different column and sorts groups after HAVING.
+`full_scan_egroup_case_pair` filters first and uses the second key's
+nullable divisor as a summand. Check the logical costs and cardinalities
+independently of physical decoder counts.

@@ -93,6 +93,9 @@ test("path capture preserves packed execution, plans, charges and results", () =
       "SELECT v/4,count(*),sum(v) FROM t GROUP BY v/4 HAVING count(*)>300 ORDER BY v/4",
       "SELECT v/4,v%3,sum(v) FROM t GROUP BY v/4,v%3 ORDER BY v/4,v%3",
       "SELECT v/4,flag%7,sum(v) FROM t WHERE flag>0 AND v>=0 GROUP BY v/4,flag%7 ORDER BY v/4,flag%7",
+      "SELECT CASE WHEN v=0 THEN 0 ELSE 12/v END,count(*),sum(v) FROM t GROUP BY 1 ORDER BY 1",
+      "SELECT CASE WHEN flag>0 THEN v/2 END,count(*),sum(flag) FROM t GROUP BY 1 HAVING sum(flag)>0 ORDER BY sum(flag),1",
+      "SELECT flag,CASE WHEN v<>0 THEN 120/v ELSE NULL END,count(*),sum(v) FROM t WHERE flag>=0 GROUP BY 1,2 ORDER BY 1,2",
       "SELECT v FROM t WHERE v>=0 LIMIT 5",
       "WITH c AS MATERIALIZED (SELECT id, v FROM t) SELECT sum(id) FROM c",
       "SELECT t.id, s.v FROM t JOIN t s ON t.id=s.id ORDER BY t.id LIMIT 4",
@@ -127,13 +130,13 @@ test("path capture preserves packed execution, plans, charges and results", () =
         assert.equal(packed?.materializedRows, 0n);
         assert.ok(captured.paths.some((p) => p.path === "decode/integer" && p.decodedBytes > 0n));
       }
-      if (sql.startsWith("SELECT v/4")) {
+      if (sql.startsWith("SELECT v/4") || sql.includes("CASE WHEN")) {
         const packed = captured.paths.find((p) => p.path === "group/packed");
         assert.equal(packed?.rows, 1000n);
         assert.equal(packed?.materializedRows, 0n);
         assert.ok(!captured.paths.some((p) => p.path.startsWith("fallback/")));
         const decoded = captured.paths.find((p) => p.path === "decode/integer");
-        assert.equal(decoded?.rows, sql.includes("flag%7") ? 2000n : 1000n, sql);
+        assert.equal(decoded?.rows, sql.includes("flag") ? 2000n : 1000n, sql);
         assert.ok(decoded.decodedBytes > 0n, sql);
       }
     }

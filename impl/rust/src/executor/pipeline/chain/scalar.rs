@@ -47,8 +47,8 @@ pub(super) enum Branch {
     Case(
         IntegerInput,
         IntegerPredicate,
-        IntegerProjection,
-        IntegerProjection,
+        Option<IntegerProjection>,
+        Option<IntegerProjection>,
     ),
 }
 impl Branch {
@@ -84,13 +84,33 @@ impl Branch {
                 Some(Self::Case(
                     operand,
                     test,
-                    IntegerProjection::bind(yes, types)?,
-                    IntegerProjection::bind(els, types)?,
+                    Self::arm(yes, types)?,
+                    Self::arm(els, types)?,
                 ))
             }
             _ => None,
         }
     }
+
+    // A NULL arm has no projection or cost. Bind division with a variable
+    // denominator here because only the selected arm is evaluated.
+    fn arm(expr: &RExpr, types: &[ColType]) -> Option<Option<IntegerProjection>> {
+        match expr {
+            RExpr::ConstNull => Some(None),
+            RExpr::Arith {
+                op: ArithOp::Div,
+                lhs,
+                rhs,
+                result,
+                kreg: None,
+            } if result.is_integer() => Some(Some(IntegerProjection {
+                left: IntegerInput::bind(lhs, types)?,
+                arithmetic: Some((ArithOp::Div, IntegerInput::bind(rhs, types)?, *result)),
+            })),
+            _ => IntegerProjection::bind(expr, types).map(Some),
+        }
+    }
+
     pub fn eval(&self, row: Source, pending: &mut i64) -> std::result::Result<Option<i64>, ()> {
         *pending += COSTS.operator_eval;
         match self {
@@ -114,7 +134,9 @@ impl Branch {
             }
             Self::Case(col, test, yes, no) => {
                 *pending += test.cost();
-                let p = if test.passes(row.read(*col)) { yes } else { no };
+                let Some(p) = (if test.passes(row.read(*col)) { yes } else { no }) else {
+                    return Ok(None);
+                };
                 *pending += p.cost();
                 p.eval(|input| row.read(input))
             }

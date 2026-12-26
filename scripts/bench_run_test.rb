@@ -142,6 +142,14 @@ Dir.mktmpdir do |dir|
   rejected("lost direct grouping") do
     BenchPaths.check_control("group_by_agg", [single, ["group/column", 1, 1_000_000, 1_000_000, -1]], "x")
   end
+  direct = ["group/packed", 1, 100_000, 0, -1]
+  BenchPaths.check_control("full_scan_egroup_case", [direct], "x")
+  rejected("lost direct grouping") do
+    BenchPaths.check_control("full_scan_egroup_case_pair", [direct, ["fallback/group", 1, -1, -1, -1]], "x")
+  end
+  rejected("lost direct grouping") do
+    BenchPaths.check_control("control_pkeys_case", [["group/typed", 1, 100_000, 1, -1]], "x")
+  end
   [paths * 2, [["bogus", 1, 1, 1, -1]], [["scan/point", 0, 1, 1, -1]],
    [["scan/point", 1, 1, 1, -2]]].each do |bad|
     rejected("invalid execution paths") { BenchPaths.check_paths(bad, "x") }

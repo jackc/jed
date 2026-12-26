@@ -8898,6 +8898,42 @@ def gen_leaf_expr_group(seed)
           "GROUP BY #{keys} ORDER BY #{keys}"
     q(out, "IIII", sql, expected)
   end
+  # Test the opposite branch orientation with a nullable condition. The
+  # original divisor still contributes to SUM even in the NULL bucket.
+  # Independently exercise an arm that reads a different column.
+  [
+    ["CASE WHEN n<>0 THEN 120/n END", ->(n, _) { 120.quo(n).truncate if n && !n.zero? }],
+    ["CASE WHEN n>=0 THEN v/7 ELSE n END", ->(n, v) { n && n >= 0 ? v.quo(7).truncate : n }]
+  ].each do |key, evaluate|
+    grouped = rows.select { |r| r.last > -17 }.group_by { |r| evaluate.call(r[2], r.last) }
+    expected = grouped.sort_by { |k, _| k || Float::INFINITY }.flat_map do |k, members|
+      ns = members.filter_map { |r| r[2] }
+      [k, members.size, ns.size, ns.empty? ? nil : ns.sum, members.sum(&:last)].map(&str)
+    end
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      out << "# max_cost: 1000000"
+      out << "# max_query_memory_bytes: 1048576"
+      sql = "SELECT #{key},count(*)#{filter},count(n),sum(n),sum(v) FROM t " \
+            "WHERE v>-17 GROUP BY #{key} ORDER BY #{key} NULLS LAST"
+      q(out, "IIIII", sql, expected)
+    end
+  end
+  # Two conditions share n, but must retain independent results and masks.
+  keys = "CASE WHEN n=0 THEN 0 ELSE 120/n END, CASE WHEN n>0 THEN v/15 ELSE 0 END"
+  pairs = rows.group_by do |_, _, n, _, v|
+    [n && (n.zero? ? 0 : 120.quo(n).truncate), n && n > 0 ? v.quo(15).truncate : 0]
+  end
+  expected = pairs.sort_by { |(a, b), _| [a || Float::INFINITY, b] }.flat_map do |(a, b), members|
+    [a, b, members.size, members.sum(&:last)].map(&str)
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 1000000"
+    q(out, "IIII", "SELECT #{keys},count(*)#{filter},sum(v) FROM t GROUP BY #{keys} ORDER BY #{keys}", expected)
+  end
+  out << "# max_cost: 500"
+  out << "statement error 54P01"
+  out << "SELECT CASE WHEN n=0 THEN 0 ELSE 120/n END,count(*) FROM t GROUP BY CASE WHEN n=0 THEN 0 ELSE 120/n END"
+  out << ""
   # A lexical aggregate key orders differently from its numeric input.
   # Compare the same window with the ordinary aggregate filter path.
   ranked = rows.group_by { |r| r[2] }.map do |n, rs|

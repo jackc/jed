@@ -17,8 +17,7 @@ import type { CteBuffer, MixedLane } from "./integer_cte.ts";
 import {
   IntegerInputs,
   integerComparison,
-  integerPredicate,
-  integerReader,
+  integerCase,
   integerProjection,
   INTEGER_BATCH,
   NULL_INTEGER,
@@ -211,13 +210,10 @@ function branch(expr: RExpr, inputs: IntegerInputs, slots: Slots | undefined, wo
       },
     };
   }
-  if (expr.kind === "case" && !expr.coerceDecimal && expr.arms.length === 1) {
-    const arm = expr.arms[0]!,
-      test = integerPredicate(arm.cond);
-    const read = test && integerReader(test.lhs, inputs, slots);
-    const yes = integerProjection(arm.result, inputs, slots),
-      no = integerProjection(expr.els, inputs, slots);
-    if (!test || !read || !yes || !no) return null;
+  if (expr.kind === "case") {
+    const conditional = integerCase(expr, inputs, slots);
+    if (!conditional) return null;
+    const { test, read, yes, no } = conditional;
     return {
       cost: COSTS.operatorEval + test.cost,
       read: (node: PNode | null, i: number) => {
@@ -899,7 +895,7 @@ export function* typedChainSteps(
       const scan = BigInt(end - first) * COSTS.storageRowRead;
       const filter = integers.filterCost ?? dynamic.units + BigInt(end - first) * stage.testCost;
       kept += n;
-      const output = BigInt(n) * stage.emitCost;
+      const output = BigInt(n) * stage.emitCost + (integers.cases?.cost ?? 0n);
       meter.charge(
         scan +
           filter +

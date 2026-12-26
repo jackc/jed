@@ -5242,6 +5242,25 @@ under both ceilings. Neither a computed key nor a shared decode removes
 logical expression or aggregate charges. Report the actual group kernel
 and measured decode work through [execution paths](api.md#native-execution-paths).
 
+#### Conditional integer grouping keys
+
+A searched `CASE` can feed the same grouped scan directly. Bind integer
+comparisons against constants and integer results including literals,
+NULL, stored values and division in either operand order. Keep the
+original inputs available for other keys, filters and reductions.
+Apply the scan selection first. Within a bounded window, a TRUE condition
+selects its result and a FALSE or UNKNOWN condition falls through. An
+omitted ELSE yields NULL. Compute arithmetic only for rows that reach
+that arm, including checks for zero divisors and signed overflow. Use
+checked execution for unsupported types, operations or widths.
+
+Charge the CASE, each reached condition and each reached result according
+to [the expression rules](cost.md), including when the arithmetic itself
+propagates NULL. Count selected rows per arm to batch this work. Keep
+both ceilings, group memory admission, spill, error handling and path
+capture active. Retain ordinary execution for shapes outside the bound
+program. Plan capture must preserve the selected physical path.
+
 ### Direct resident group output in Rust and TypeScript
 
 Use the same group window for resident columnar folds over a base table,

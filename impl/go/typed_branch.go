@@ -1,6 +1,9 @@
 package jed
 
-import "math/bits"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // Branches charge their children only on reached positions. The parent
 // still includes the operator itself in its fixed expression cost.
@@ -10,6 +13,7 @@ type typedBranch struct {
 	take      [4]uint64        // branch-local scratch, reused across windows
 	predicate *leafPredicate   // a predicate used as a value
 	tests     []*leafPredicate // CASE conditions
+	integer   *wordTest        // one signed comparison with direct integer results
 	args      []*typedExpr
 }
 
@@ -80,6 +84,17 @@ func (p *typedExpressions) bindBranch(e *rExpr, types []colType, env *evalEnv) *
 		if !add(e.caseEls) {
 			return nil
 		}
+		if len(d.tests) == 1 && e.result.IsInteger() && d.tests[0].computed != nil {
+			arm := e.caseArms[0]
+			c := arm.cond
+			if c.kind == reCompare && c.lhs.kind == reColumn && c.rhs.kind == reConstInt &&
+				layoutClasses[p.batch.columns[d.tests[0].computed.left.slot].class].integer &&
+				directIntegerArm(arm.result) && directIntegerArm(e.caseEls) {
+				if test, ok := integerPredicate(c.op, c.rhs.cInt, 8); ok {
+					d.integer = &test
+				}
+			}
+		}
 	case reNullIf, reCoalesce:
 		for _, arg := range e.sargs {
 			if !add(arg) {
@@ -107,6 +122,9 @@ func (b *typedBatch) reached(x *typedExpr, active *[4]uint64) *batchColumn {
 }
 
 func (d *typedBranch) eval(b *typedBatch, active *[4]uint64, out *batchColumn) *batchColumn {
+	if d.integer != nil && b.perRow == nil {
+		return d.integerCase(b, active, out)
+	}
 	if d.predicate != nil {
 		pb := predicateBatch{native: b, rows: b.rows, perRow: b.perRow}
 		result := d.predicate.eval(&pb, active, selectedCount(active))
@@ -178,6 +196,99 @@ func (d *typedBranch) eval(b *typedBatch, active *[4]uint64, out *batchColumn) *
 		}
 	}
 	return out
+}
+
+// These arms have no nested branches. Their complete cost is known per
+// reached row, including when a NULL input suppresses the arithmetic.
+func directIntegerArm(x *rExpr) bool {
+	switch x.kind {
+	case reConstInt, reConstNull, reColumn:
+		return true
+	case reArith:
+		return x.op == opDiv && (x.lhs.kind == reColumn || x.lhs.kind == reConstInt) &&
+			(x.rhs.kind == reColumn || x.rhs.kind == reConstInt)
+	}
+	return false
+}
+
+func (d *typedBranch) integerCase(b *typedBatch, active *[4]uint64, out *batchColumn) *batchColumn {
+	test := d.tests[0]
+	input := &b.columns[test.computed.left.slot]
+	var take [4]uint64
+	for j, w := range active {
+		present := w &^ binary.BigEndian.Uint64(input.nulls[8*j:])
+		for ; present != 0; present &= present - 1 {
+			i := 64*j + 63 - bits.TrailingZeros64(present)
+			if integerWord(input.integer(i), 8)-d.integer.start <= d.integer.span {
+				take[j] |= present & -present
+			}
+		}
+	}
+	b.extra += int64(selectedCount(active)) * test.charge
+	clear(out.nulls[:])
+	for k, x := range d.args {
+		if k == 1 {
+			// UNKNOWN falls through to ELSE along with FALSE.
+			for j, w := range active {
+				take[j] = w &^ take[j]
+			}
+		}
+		n := selectedCount(&take)
+		if n == 0 {
+			continue
+		}
+		b.extra += int64(n) * x.cost
+		// Write into the shared result only on the selected positions.
+		// No intermediate arithmetic vector or copy of inactive slots.
+		var ok bool
+		switch out.class {
+		case layoutInt16:
+			ok = writeIntegerArm(b, x, &take, out.i16, &out.nulls)
+		case layoutInt32:
+			ok = writeIntegerArm(b, x, &take, out.i32, &out.nulls)
+		case layoutInt64:
+			ok = writeIntegerArm(b, x, &take, out.i64, &out.nulls)
+		}
+		if !ok {
+			return nil
+		}
+	}
+	return out
+}
+
+func writeIntegerArm[T int16 | int32 | int64](b *typedBatch, x *typedExpr, take *[4]uint64, dst []T, nulls *[typedBatchRows / 8]byte) bool {
+	a := &b.columns[x.slot]
+	var rhs *batchColumn
+	var minimum int64
+	if x.left != nil {
+		a, rhs = &b.columns[x.left.slot], &b.columns[x.right.slot]
+		minimum = x.result.Min()
+	}
+	for j, w := range take {
+		missing := binary.BigEndian.Uint64(a.nulls[8*j:])
+		if rhs != nil {
+			missing |= binary.BigEndian.Uint64(rhs.nulls[8*j:])
+		}
+		if missing&w != 0 {
+			at := nulls[8*j:]
+			binary.BigEndian.PutUint64(at, binary.BigEndian.Uint64(at)|(missing&w))
+		}
+		for live := w &^ missing; live != 0; live &= live - 1 {
+			i := 64*j + 63 - bits.TrailingZeros64(live)
+			v := a.integer(i)
+			if rhs != nil {
+				divisor := rhs.integer(i)
+				// Both inputs fit the resolved division width. Only
+				// MIN / -1 can exceed it, even if CASE widens the result.
+				if divisor == 0 || divisor == -1 && v == minimum {
+					return false
+				}
+				v /= divisor
+			}
+			dst[i] = T(v)
+		}
+	}
+	return true
 }
 
 func (out *batchColumn) castNumber(i int, src *batchColumn, target scalarType) bool {

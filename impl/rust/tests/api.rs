@@ -890,6 +890,8 @@ fn execution_paths_dense_integer() {
         "SELECT v/1000,count(*),sum(v) FROM t GROUP BY v/1000",
         "SELECT v/1000,count(*),sum(v) FROM t WHERE v>=0 GROUP BY v/1000",
         "SELECT v%3,v/1000,count(*),sum(v) FROM t GROUP BY v%3,v/1000",
+        "SELECT CASE WHEN v=0 THEN 0 ELSE 12/v END,count(*),sum(v) FROM t GROUP BY 1",
+        "SELECT v%3,CASE WHEN v<>0 THEN 12/v END,count(*),sum(v) FROM t GROUP BY 1,2",
     ] {
         let mut rows = s.query(sql, &[]).unwrap();
         for row in &mut rows {

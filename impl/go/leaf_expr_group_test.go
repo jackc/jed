@@ -75,6 +75,9 @@ func TestLeafGroupExprBudgets(t *testing.T) {
 		"UPDATE r SET s=repeat('Z',20000) WHERE id=1650 OR id=1651",
 	})
 	for _, q := range []string{
+		"SELECT CASE WHEN k=0 THEN 0 ELSE 12/k END,count(*),sum(v) FROM r GROUP BY 1 ORDER BY 1",
+		"SELECT k,CASE WHEN n<>0 THEN 120/n END,count(*),sum(n) FROM r WHERE v>0 GROUP BY 1,2 ORDER BY 1,2",
+		"SELECT CASE WHEN v>0 THEN n/3 ELSE k END,count(*),sum(v) FROM r GROUP BY 1 ORDER BY 1",
 		"SELECT upper('tag'||(n/5)::text),count(*),sum(v) FROM r WHERE id>10 GROUP BY 1 ORDER BY 1",
 		"SELECT x::text,(v>0)::text,k,count(*),sum(v) FROM r GROUP BY 1,2,3 ORDER BY 1,2,3",
 		"SELECT n/5,count(*),sum(v),min(v),max(v) FROM r GROUP BY n/5 ORDER BY 1",
@@ -96,6 +99,7 @@ func TestLeafGroupExprBudgets(t *testing.T) {
 	}
 	// The ordinary path finishes WHERE before evaluating any group key.
 	for _, q := range []string{
+		"SELECT count(*) FROM r GROUP BY CASE WHEN k=0 THEN 0 ELSE 120/n END",
 		"SELECT count(*) FROM r WHERE 10/(id-1700)>-1 GROUP BY lower(s),1/n",
 		"SELECT count(*) FROM r WHERE 10/(id-1700)>-1 GROUP BY 'a'||(1/n)::text",
 		"SELECT count(*) FROM r GROUP BY 2147483647+n,k",

@@ -5,7 +5,13 @@ import { bindSelection, decodeWindow } from "./integer_selection.ts";
 import type { Meter } from "./cost.ts";
 import type { SelectPlan, RExpr } from "./executor.ts";
 import { narrowSlot } from "./format.ts";
-import { INTEGER_BATCH, NULL_INTEGER, type IntegerInputs, integerOp } from "./integer_pipeline.ts";
+import {
+  INTEGER_BATCH,
+  NULL_INTEGER,
+  type IntegerInputs,
+  integerCase,
+  integerOp,
+} from "./integer_pipeline.ts";
 import type { GroupKey } from "./group_output.ts";
 import type { PNode, PackedLeaf } from "./pmap.ts";
 import type { GroupFold } from "./typed_chain.ts";
@@ -30,6 +36,48 @@ type KeyPart = {
   values: Float64Array;
   bucket?: (source: Float64Array, rows: Uint8Array, kept: number) => Float64Array | null;
 };
+// At most two keys, each with a condition and two simple results. Each
+// distinct column gets one window, also available to the aggregate fold.
+class CaseInputs {
+  readonly types: ColType[];
+  readonly sources = new Map<number, { col: number; values: Float64Array }>();
+  cost = 0n;
+
+  constructor(types: ColType[]) {
+    this.types = types;
+  }
+
+  column(col: number) {
+    let source = this.sources.get(col);
+    if (!source) {
+      source = { col, values: new Float64Array(INTEGER_BATCH) };
+      this.sources.set(col, source);
+    }
+    return (_node: PNode | null, r: number) => source.values[r]!;
+  }
+
+  bind(expr: RExpr) {
+    const branch = integerCase(expr, this);
+    if (!branch) return null;
+    const { test, yes, no } = branch;
+    const projected = new Float64Array(INTEGER_BATCH);
+    const bucket: KeyPart["bucket"] = (source, rows, kept) => {
+      let matches = 0;
+      for (let j = 0; j < kept; j++) {
+        const r = rows[j]!;
+        const hit = test.test(source[r]!);
+        if (hit) matches++;
+        const v = (hit ? yes : no).read(null, r);
+        if (Number.isNaN(v)) return null;
+        projected[r] = v;
+      }
+      // CASE and its comparison are already in the stage's fixed cost.
+      this.cost += BigInt(matches) * yes.cost + BigInt(kept - matches) * no.cost;
+      return projected;
+    };
+    return { col: test.lhs.index, bucket };
+  }
+}
 const MAX_EXACT_WINDOWS = 64;
 type Exact = {
   fold: Extract<GroupFold, { kind: "numeric" }>;
@@ -111,7 +159,7 @@ function load(
 // Keep the source window intact for another key or aggregate over the
 // same column. A sparse selection only needs values at surviving positions.
 function keyWindow(
-  key: KeyPart,
+  key: { col: number; values: Float64Array },
   packed: PackedLeaf,
   first: number,
   end: number,
@@ -142,6 +190,7 @@ class IntegerGroups {
   readonly inputs: Input[] = [];
   readonly stars: Fold[] = [];
   pair?: KeyPart;
+  cases?: CaseInputs;
   readonly exact: Exact[] = [];
   decimalWork = 0;
   private readonly scratch = new Float64Array(INTEGER_BATCH);
@@ -163,7 +212,7 @@ class IntegerGroups {
   private keyValues(c: number) {
     if (c === this.key.col) return this.key.values;
     if (c === this.pair?.col) return this.pair.values;
-    return undefined;
+    return this.cases?.sources.get(c)?.values;
   }
 
   batch(
@@ -194,6 +243,7 @@ class IntegerGroups {
       }
     }
     this.decimalWork = 0;
+    if (this.cases) this.cases.cost = 0n;
     if (!kept) return 0;
     const dense = kept * 2 >= end - first;
     const left =
@@ -205,6 +255,14 @@ class IntegerGroups {
         ? left
         : (cached?.inputs.get(pair.col) ?? keyWindow(pair, packed, first, end, rows, kept, meter)));
     if (pair && !right) return -1;
+    if (this.cases) {
+      for (const src of this.cases.sources.values()) {
+        const saved =
+          src.col === key.col ? left : src.col === pair?.col ? right : cached?.inputs.get(src.col);
+        if (saved) src.values = saved;
+        else if (!keyWindow(src, packed, first, end, rows, kept, meter)) return -1;
+      }
+    }
     // Dispatch and check expressions once per window. Stored keys can go
     // straight to the same group lookup with no per-row arithmetic tests.
     const xs = key.bucket ? key.bucket(left, rows, kept) : left;
@@ -328,6 +386,7 @@ export function bindIntegerGroups(
     return t?.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar);
   };
   const columns = groups.columns();
+  let cases: CaseInputs | undefined;
   function bindKey(part: number): KeyPart | null {
     const keys = columns[part],
       slot = slots[part];
@@ -336,6 +395,12 @@ export function bindIntegerGroups(
     let bucket: KeyPart["bucket"];
     if (col >= types.length) {
       const expr = plan.groupExprs[col - types.length];
+      if (expr?.kind === "case") {
+        cases ??= new CaseInputs(types);
+        const part = cases.bind(expr);
+        if (!part) return null;
+        return { ...part, keys, slot, values: new Float64Array(INTEGER_BATCH) };
+      }
       if (
         expr?.kind !== "arith" ||
         (expr.op !== "div" && expr.op !== "mod") ||
@@ -396,12 +461,14 @@ export function bindIntegerGroups(
     }
     const operand = plan.aggSpecs[i]!.operand;
     if (operand?.kind !== "column" || !integer(operand.index)) return null;
-    let input = result.inputs.find((t) => t.col === operand.index);
+    // HAVING and ORDER BY can request repeated aggregates. Each needs
+    // its own state and charge while borrowing the same decoded input.
+    const op = f.op;
+    let input = result.inputs.find((t) => t.col === operand.index && !t[op]);
     if (!input) {
       input = { col: operand.index };
       result.inputs.push(input);
     }
-    if (input[f.op]) return null;
     input[f.op] = f;
   }
   for (const input of result.inputs) {
@@ -409,6 +476,7 @@ export function bindIntegerGroups(
       ({ input: s }) => !s.steps.length && "col" in s.first && s.first.col === input.col,
     )?.values;
   }
+  result.cases = cases;
   result.filter = bindSelection(plan.filter, types, []);
   return result;
 }
