@@ -232,6 +232,7 @@
 #              by-construction rows (and never raise 22012).
 #   leaf_minmax — bare integer extrema agree with expression operands over the same packed leaves.
 #   text_range — UTF-8 ranges feeding exact sums vs concatenation over the same rows.
+#   integer_beyond — range endpoints outside an i16/i32 key's range vs the same test over an i64 sum.
 #   leaf_range — filtered counts, sums and extrema agree with a comparison over an arithmetic expression.
 #   leaf_sum — unfiltered counts and sums agree with expression aggregates across mixed leaves.
 #   leaf_offset — packed integer aggregates agree across constant and narrow runs with outliers.
@@ -11023,6 +11024,7 @@ require_relative "norec_range_gather"
 require_relative "norec_derived"
 require_relative "norec_group_batch"
 require_relative "norec_text_range"
+require_relative "norec_integer_beyond"
 SCENARIOS = {
   "group_batch" => method(:gen_group_batch),
   "range_gather" => method(:gen_range_gather),
@@ -11124,6 +11126,7 @@ SCENARIOS = {
   "where_pushdown" => method(:gen_where_pushdown),
   "leaf_minmax" => method(:gen_leaf_minmax),
   "text_range" => method(:gen_text_range),
+  "integer_beyond" => method(:gen_integer_beyond),
   "leaf_range" => method(:gen_leaf_range),
   "leaf_sum" => method(:gen_leaf_sum),
   "leaf_offset" => method(:gen_leaf_offset),

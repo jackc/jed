@@ -9049,7 +9049,8 @@ pub(crate) fn build_index_bound(
         );
         let key = match key {
             BoundKey::Null => return None,
-            BoundKey::OutOfRange => continue, // drop this half-bound (a wider, still-sound scan)
+            // An endpoint with no key: drop this half-bound (a wider, still-sound scan).
+            BoundKey::OutOfRange => continue,
             BoundKey::Key(k) => k,
         };
         match t.op {
@@ -9147,6 +9148,43 @@ pub(crate) fn encode_probe_key(
     }
 }
 
+/// Resolve a range term whose source [`encode_bound_key`] could not key (indexes.md §5.1): an
+/// integer outside the key type's range admits no key (`Null`) or every one, and the latter reads as
+/// the type's own extreme, inclusive. Any other source drops the half-bound (`OutOfRange`).
+fn integer_range_beyond(
+    key_ty: ScalarType,
+    op: CmpOp,
+    inc: bool,
+    src: &BoundSrc,
+    params: &[Value],
+    outer: &[&[Value]],
+    left: &[Value],
+) -> (BoundKey, bool) {
+    let n = match src {
+        BoundSrc::Int(n) => Some(*n),
+        BoundSrc::Param(i) => int_value(&params[*i]),
+        BoundSrc::Outer { level, index } => int_value(&outer[outer.len() - level][*index]),
+        BoundSrc::Sibling(index) => left.get(*index).and_then(int_value),
+        _ => None,
+    };
+    let Some(n) = n.filter(|&n| !key_ty.in_range(n)) else {
+        return (BoundKey::OutOfRange, inc);
+    };
+    let lower = matches!(op, CmpOp::Gt | CmpOp::Ge);
+    if lower == (n > 0) {
+        return (BoundKey::Null, inc);
+    }
+    let extreme = if lower { key_ty.min() } else { key_ty.max() };
+    (BoundKey::Key(encode_int(key_ty, extreme)), true)
+}
+
+fn int_value(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
 /// Encode a bound term `key op src` as [`encode_bound_key`] does, with the term's inclusivity in
 /// the key space (`op`'s own: inclusive for `=`, `>=` and `<=`). For a column whose host key use is
 /// `host` it keys the source's value by [`HostKeyUse::probe`], which may move the bound (another
@@ -9165,10 +9203,11 @@ pub(crate) fn term_probe_key(
 ) -> (BoundKey, bool) {
     let inc = matches!(op, CmpOp::Eq | CmpOp::Ge | CmpOp::Le);
     let Some(hu) = host else {
-        return (
-            encode_bound_key(key_ty, src, params, outer, coll, left),
-            inc,
-        );
+        let key = encode_bound_key(key_ty, src, params, outer, coll, left);
+        if matches!(key, BoundKey::OutOfRange) && op != CmpOp::Eq && key_ty.is_integer() {
+            return integer_range_beyond(key_ty, op, inc, src, params, outer, left);
+        }
+        return (key, inc);
     };
     let v = match src {
         BoundSrc::Null => return (BoundKey::Null, inc),
@@ -9213,7 +9252,8 @@ pub(crate) fn encode_text_bound(s: &str, coll: Option<&Collation>) -> BoundKey {
 
 /// Encode a runtime `Value` (a bound param or a resolved outer column) into the PK's storage key.
 /// A NULL value makes the comparison 3VL-unknown (an empty range); a value of a kind no key can
-/// hold (or an integer outside the PK width) drops its half-bound, widening — still sound. `coll`
+/// hold drops its half-bound, widening — still sound; an integer outside the PK width equals no key
+/// and is resolved for a range by [`term_probe_key`]. `coll`
 /// selects a `text` value's key form (collated sort key vs raw bytes — `encode_text_bound`).
 pub(crate) fn encode_value_key(pk_ty: ScalarType, v: &Value, coll: Option<&Collation>) -> BoundKey {
     match v {

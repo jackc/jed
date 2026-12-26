@@ -154,10 +154,12 @@ type currentColumnStatistics struct {
 }
 
 // statisticsProbe is a plan-time comparison operand converted to the column's type: its statistics
-// key and the typed value §6.2's within-bucket interpolation measures.
+// key and the typed value §6.2's within-bucket interpolation measures. beyond is +1 for an integer
+// above the column type's range, -1 for one below it, and 0 otherwise (§6).
 type statisticsProbe struct {
-	key   []byte
-	value Value
+	key    []byte
+	value  Value
+	beyond int
 }
 
 // statisticsInterpolates reports whether a column type has the numeric distance statistics.md §6.2
@@ -621,16 +623,20 @@ func statisticsComparison(expr *rExpr, rel scopeRel) (int, binaryOp, *rExpr, boo
 	return 0, 0, nil, false
 }
 
-func (db *engine) statisticsValueKey(value Value, rel scopeRel, column int) ([]byte, bool) {
-	probe, ok := db.statisticsValueProbe(value, rel, column)
-	return probe.key, ok
-}
-
 func (db *engine) statisticsValueProbe(value Value, rel scopeRel, column int) (statisticsProbe, bool) {
 	declared := rel.table.Columns[column]
 	value, ok := statisticsKeyValue(value, declared.Type)
 	if !ok {
 		return statisticsProbe{}, false
+	}
+	if value.kind == ValInt && declared.Type.IsInteger() && !declared.Type.Scalar.InRange(value.num) {
+		// The key encoder keeps only the type's low bytes. These keys sort before and after every
+		// stored one instead.
+		if value.num < 0 {
+			return statisticsProbe{key: []byte{}, value: value, beyond: -1}, true
+		}
+		key := bytes.Repeat([]byte{0xff}, declared.Type.Scalar.WidthBytes()+1)
+		return statisticsProbe{key: key, value: value, beyond: 1}, true
 	}
 	var coll *compiledCollation
 	if declared.Collation != "" {
@@ -638,11 +644,6 @@ func (db *engine) statisticsValueProbe(value Value, rel scopeRel, column int) (s
 	}
 	key, err := encodeTypedKey(declared.Type, value, coll)
 	return statisticsProbe{key: key, value: value}, err == nil
-}
-
-func (db *engine) statisticsLiteralKey(literal *rExpr, rel scopeRel, column int) ([]byte, bool) {
-	probe, ok := db.statisticsLiteralProbe(literal, rel, column)
-	return probe.key, ok
 }
 
 func (db *engine) statisticsLiteralProbe(literal *rExpr, rel scopeRel, column int) (statisticsProbe, bool) {
@@ -705,10 +706,11 @@ func (db *engine) statisticsParamRows(current *currentColumnStatistics, op binar
 }
 
 // statisticsValueBlindRows is an equality (or <>) estimate no non-NULL value can change
-// (estimator.md §6.1): the facts hold no MCV and do not prove absence, so every value falls in the
-// residual population and takes the NDV average — exactly the literal estimate, read without the
-// value. This keeps a key lookup on an analyzed table parameter-insensitive. A collated text column
-// is excluded because its sort key can fail for a value, which the literal path turns into the
+// (estimator.md §6.1): the facts hold no MCV and do not prove absence, so every value in the
+// column type's range falls in the residual population and takes the NDV average — exactly the
+// literal estimate, read without the value. A parameter of a wider integer type is assumed to fit.
+// This keeps a key lookup on an analyzed table parameter-insensitive. A collated text column is
+// excluded because its sort key can fail for a value, which the literal path turns into the
 // structural fallback.
 func statisticsValueBlindRows(current *currentColumnStatistics, op binaryOp, rel scopeRel, column int) (int64, bool) {
 	if op != opEq && op != opNe || len(current.mcv) != 0 || current.completeMCV ||
@@ -761,9 +763,12 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 	return value, ok
 }
 
-func statisticsEqualityRows(current *currentColumnStatistics, key []byte) int64 {
+func statisticsEqualityRows(current *currentColumnStatistics, probe statisticsProbe) int64 {
+	if probe.beyond != 0 {
+		return 0
+	}
 	for _, entry := range current.mcv {
-		if bytes.Equal(entry.key, key) {
+		if bytes.Equal(entry.key, probe.key) {
 			return entry.rows
 		}
 	}
@@ -803,6 +808,12 @@ func statisticsKeySatisfies(order int, op binaryOp) bool {
 }
 
 func statisticsLessRows(current *currentColumnStatistics, probe statisticsProbe, inclusive bool) int64 {
+	if probe.beyond > 0 {
+		return current.nonnullRows
+	}
+	if probe.beyond < 0 {
+		return 0
+	}
 	key := probe.key
 	op := opLt
 	if inclusive {
@@ -835,9 +846,9 @@ func statisticsLessRows(current *currentColumnStatistics, probe statisticsProbe,
 func statisticsComparisonRows(current *currentColumnStatistics, op binaryOp, probe statisticsProbe) int64 {
 	switch op {
 	case opEq:
-		return statisticsEqualityRows(current, probe.key)
+		return statisticsEqualityRows(current, probe)
 	case opNe:
-		return current.nonnullRows - statisticsEqualityRows(current, probe.key)
+		return current.nonnullRows - statisticsEqualityRows(current, probe)
 	case opLt:
 		return statisticsLessRows(current, probe, false)
 	case opLe:
@@ -848,6 +859,35 @@ func statisticsComparisonRows(current *currentColumnStatistics, op binaryOp, pro
 		return current.nonnullRows - statisticsLessRows(current, probe, false)
 	}
 	return 0
+}
+
+// statisticsPairedRows is the rows between two bounds on one column (statistics.md §6). A bound
+// beyond the column type's range admits every non-NULL row or none, so the other one decides.
+func statisticsPairedRows(current *currentColumnStatistics, lower statisticsProbe, lowerOp binaryOp, upper statisticsProbe, upperOp binaryOp) int64 {
+	if lower.beyond != 0 || upper.beyond != 0 {
+		return min64(statisticsComparisonRows(current, lowerOp, lower), statisticsComparisonRows(current, upperOp, upper))
+	}
+	mcvRows, allMCVRows := int64(0), int64(0)
+	for _, entry := range current.mcv {
+		allMCVRows = satEstimateAdd(allMCVRows, entry.rows)
+		if statisticsKeySatisfies(bytes.Compare(entry.key, lower.key), lowerOp) &&
+			statisticsKeySatisfies(bytes.Compare(entry.key, upper.key), upperOp) {
+			mcvRows = satEstimateAdd(mcvRows, entry.rows)
+		}
+	}
+	if allMCVRows > current.nonnullRows {
+		allMCVRows = current.nonnullRows
+	}
+	residual := current.nonnullRows - allMCVRows
+	histogramRows := int64(0)
+	if len(current.histogram) >= 2 {
+		span := statisticsHistogramCDF(current, upper, upperOp == opLe) -
+			statisticsHistogramCDF(current, lower, lowerOp == opGt)
+		histogramRows = statisticsHistogramRows(current, residual, span)
+	} else {
+		histogramRows = statisticsScale(residual, selectivityPairedRange.numerator, selectivityPairedRange.denominator)
+	}
+	return min64(satEstimateAdd(mcvRows, histogramRows), current.nonnullRows)
 }
 
 // statisticsKeySourceProbe is statisticsLiteralProbe for a key's scan-bound source: its plan-time
@@ -932,34 +972,10 @@ func (db *engine) statisticsBoundTermsSelectivity(rel scopeRel, column int, term
 	current := db.currentColumnStatistics(rel, column)
 	lowerProbe, lowerOK, _ := db.statisticsKeySourceProbe(lower.src, rel, column)
 	upperProbe, upperOK, _ := db.statisticsKeySourceProbe(upper.src, rel, column)
-	lowerKey, upperKey := lowerProbe.key, upperProbe.key
 	if current == nil || !lowerOK || !upperOK {
 		return selectivityExpr{}, false
 	}
-	mcvRows, allMCVRows := int64(0), int64(0)
-	for _, entry := range current.mcv {
-		allMCVRows = satEstimateAdd(allMCVRows, entry.rows)
-		if statisticsKeySatisfies(bytes.Compare(entry.key, lowerKey), lower.op) &&
-			statisticsKeySatisfies(bytes.Compare(entry.key, upperKey), upper.op) {
-			mcvRows = satEstimateAdd(mcvRows, entry.rows)
-		}
-	}
-	if allMCVRows > current.nonnullRows {
-		allMCVRows = current.nonnullRows
-	}
-	residual := current.nonnullRows - allMCVRows
-	histogramRows := int64(0)
-	if len(current.histogram) >= 2 {
-		span := statisticsHistogramCDF(current, upperProbe, upper.op == opLe) -
-			statisticsHistogramCDF(current, lowerProbe, lower.op == opGt)
-		histogramRows = statisticsHistogramRows(current, residual, span)
-	} else {
-		histogramRows = statisticsScale(residual, selectivityPairedRange.numerator, selectivityPairedRange.denominator)
-	}
-	rows := satEstimateAdd(mcvRows, histogramRows)
-	if rows > current.nonnullRows {
-		rows = current.nonnullRows
-	}
+	rows := statisticsPairedRows(current, lowerProbe, lower.op, upperProbe, upper.op)
 	return statisticsSelectivity(rows, current.rows), true
 }
 
@@ -1004,11 +1020,11 @@ func (db *engine) statisticsLeafSelectivity(expr *rExpr, rel scopeRel) (selectiv
 			return selectivityExpr{}, false
 		}
 		current := db.currentColumnStatistics(rel, column)
-		key, keyOK := db.statisticsValueKey(BoolValue(true), rel, column)
-		if current == nil || !keyOK {
+		probe, probeOK := db.statisticsValueProbe(BoolValue(true), rel, column)
+		if current == nil || !probeOK {
 			return selectivityExpr{}, false
 		}
-		return statisticsSelectivity(statisticsEqualityRows(current, key), current.rows), true
+		return statisticsSelectivity(statisticsEqualityRows(current, probe), current.rows), true
 	}
 	// An uncorrelated IN subquery that already ran (a key-bound source, grammar.md §26) reads as the
 	// folded list it stands for.
@@ -1032,9 +1048,9 @@ func (db *engine) statisticsLeafSelectivity(expr *rExpr, rel scopeRel) (selectiv
 				hasNull = true
 				continue
 			}
-			if key, ok := db.statisticsValueKey(value, rel, column); ok && !seen[string(key)] {
-				seen[string(key)] = true
-				rows = satEstimateAdd(rows, statisticsEqualityRows(current, key))
+			if probe, ok := db.statisticsValueProbe(value, rel, column); ok && !seen[string(probe.key)] {
+				seen[string(probe.key)] = true
+				rows = satEstimateAdd(rows, statisticsEqualityRows(current, probe))
 				if rows > current.nonnullRows {
 					rows = current.nonnullRows
 				}
@@ -1114,17 +1130,19 @@ func (db *engine) statisticsArrayEqualityRows(expr *rExpr, rel scopeRel) (curren
 	seen := make(map[string]bool)
 	keyType := rel.table.Columns[column].Type.Scalar
 	for _, elem := range estimatorArrayElements(expr.rhs) {
-		if expr.elemPromoted {
-			elem = estimatorPointElement(keyType, elem)
-		}
 		if estimatorIsNull(elem) {
 			hasNull = true
 			continue
 		}
-		if key, ok := db.statisticsLiteralKey(elem, rel, column); ok {
-			if !seen[string(key)] {
-				seen[string(key)] = true
-				rows = satEstimateAdd(rows, statisticsEqualityRows(current, key))
+		if expr.elemPromoted {
+			if elem = estimatorPointElement(keyType, elem); estimatorIsNull(elem) {
+				continue // a value no column value can equal
+			}
+		}
+		if probe, ok := db.statisticsLiteralProbe(elem, rel, column); ok {
+			if !seen[string(probe.key)] {
+				seen[string(probe.key)] = true
+				rows = satEstimateAdd(rows, statisticsEqualityRows(current, probe))
 			}
 		} else {
 			if current.ndv == nil {
@@ -1183,10 +1201,10 @@ func (db *engine) statisticsEqualityDisjunctionSelectivityOver(exprs []*rExpr, r
 		if estimatorIsNull(literal) {
 			continue
 		}
-		if key, ok := db.statisticsLiteralKey(literal, rel, column); ok {
-			if !seen[string(key)] {
-				seen[string(key)] = true
-				matched = satEstimateAdd(matched, statisticsEqualityRows(current, key))
+		if probe, ok := db.statisticsLiteralProbe(literal, rel, column); ok {
+			if !seen[string(probe.key)] {
+				seen[string(probe.key)] = true
+				matched = satEstimateAdd(matched, statisticsEqualityRows(current, probe))
 			}
 		} else if literal.kind == reParam {
 			if current.ndv == nil {
@@ -1252,10 +1270,10 @@ func (db *engine) statisticsNegatedLeafSelectivity(expr *rExpr, rel scopeRel) (s
 		for _, literal := range literals {
 			if estimatorIsNull(literal) {
 				hasNull = true
-			} else if key, ok := db.statisticsLiteralKey(literal, rel, column); ok {
-				if !seen[string(key)] {
-					seen[string(key)] = true
-					matched = satEstimateAdd(matched, statisticsEqualityRows(current, key))
+			} else if probe, ok := db.statisticsLiteralProbe(literal, rel, column); ok {
+				if !seen[string(probe.key)] {
+					seen[string(probe.key)] = true
+					matched = satEstimateAdd(matched, statisticsEqualityRows(current, probe))
 				}
 			} else if literal.kind == reParam {
 				if current.ndv == nil {
@@ -1298,11 +1316,11 @@ func (db *engine) statisticsNegatedLeafSelectivity(expr *rExpr, rel scopeRel) (s
 			return selectivityExpr{}, false
 		}
 		current := db.currentColumnStatistics(rel, column)
-		key, keyOK := db.statisticsValueKey(BoolValue(true), rel, column)
-		if current == nil || !keyOK {
+		probe, probeOK := db.statisticsValueProbe(BoolValue(true), rel, column)
+		if current == nil || !probeOK {
 			return selectivityExpr{}, false
 		}
-		return statisticsSelectivity(current.nonnullRows-statisticsEqualityRows(current, key), current.rows), true
+		return statisticsSelectivity(current.nonnullRows-statisticsEqualityRows(current, probe), current.rows), true
 	}
 	return selectivityExpr{}, false
 }
@@ -1322,35 +1340,11 @@ func (db *engine) statisticsPairedRangeSelectivity(lhs, rhs *rExpr, rel scopeRel
 	}
 	lowerProbe, lowerOK := db.statisticsLiteralProbe(lowerLiteral, rel, aColumn)
 	upperProbe, upperOK := db.statisticsLiteralProbe(upperLiteral, rel, aColumn)
-	lower, upper := lowerProbe.key, upperProbe.key
 	current := db.currentColumnStatistics(rel, aColumn)
 	if !lowerOK || !upperOK || current == nil {
 		return selectivityExpr{}, false
 	}
-	mcvRows, allMCVRows := int64(0), int64(0)
-	for _, entry := range current.mcv {
-		allMCVRows = satEstimateAdd(allMCVRows, entry.rows)
-		if statisticsKeySatisfies(bytes.Compare(entry.key, lower), lowerOp) &&
-			statisticsKeySatisfies(bytes.Compare(entry.key, upper), upperOp) {
-			mcvRows = satEstimateAdd(mcvRows, entry.rows)
-		}
-	}
-	if allMCVRows > current.nonnullRows {
-		allMCVRows = current.nonnullRows
-	}
-	residual := current.nonnullRows - allMCVRows
-	histogramRows := int64(0)
-	if len(current.histogram) >= 2 {
-		span := statisticsHistogramCDF(current, upperProbe, upperOp == opLe) -
-			statisticsHistogramCDF(current, lowerProbe, lowerOp == opGt)
-		histogramRows = statisticsHistogramRows(current, residual, span)
-	} else {
-		histogramRows = statisticsScale(residual, selectivityPairedRange.numerator, selectivityPairedRange.denominator)
-	}
-	rows := satEstimateAdd(mcvRows, histogramRows)
-	if rows > current.nonnullRows {
-		rows = current.nonnullRows
-	}
+	rows := statisticsPairedRows(current, lowerProbe, lowerOp, upperProbe, upperOp)
 	return statisticsSelectivity(rows, current.rows), true
 }
 

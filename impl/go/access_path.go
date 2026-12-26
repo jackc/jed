@@ -2666,7 +2666,7 @@ func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []st
 			return keyBound{}, 0, true
 		}
 		if !ok {
-			continue // out-of-range endpoint: drop this half-bound (a wider, still-sound scan)
+			continue // an endpoint with no key: drop this half-bound (a wider, still-sound scan)
 		}
 		switch t.op {
 		case opGe, opGt:
@@ -4607,6 +4607,37 @@ func encodeProbeKey(pkType scalarType, hu *hostKeyUse, src *rExpr, params []Valu
 	return key, isNull, ok
 }
 
+// integerRangeBeyond resolves a range term whose source encodeBoundKey could not key (indexes.md §5.1):
+// an integer outside the key type's range admits no key (isNull) or every one, and the latter reads as
+// the type's own extreme, inclusive. Any other source drops the half-bound (ok=false).
+func integerRangeBeyond(pkType scalarType, op binaryOp, inc bool, src *rExpr, params []Value, outer []storedRow, left storedRow) ([]byte, bool, bool, bool) {
+	var v Value
+	switch src.kind {
+	case reConstInt:
+		v = IntValue(src.cInt)
+	case reParam:
+		v = params[src.index]
+	case reOuterColumn:
+		v = outer[len(outer)-src.level][src.index]
+	case reColumn:
+		if src.index < len(left) {
+			v = left[src.index]
+		}
+	}
+	if v.kind != ValInt || pkType.InRange(v.num) {
+		return nil, inc, false, false
+	}
+	lower := op == opGt || op == opGe
+	if lower == (v.num > 0) {
+		return nil, inc, true, false
+	}
+	extreme := pkType.Max()
+	if lower {
+		extreme = pkType.Min()
+	}
+	return encodeInt(pkType, extreme), true, false, true
+}
+
 // termProbeKey encodes a bound term `key op src` as encodeBoundKey does, with the term's inclusivity
 // in the key space (op's own: inclusive for =, >= and <=). For a column whose host key use is hu it
 // keys src's value by hu.probe, which may move the bound (another inclusivity), report it empty
@@ -4616,6 +4647,9 @@ func termProbeKey(pkType scalarType, hu *hostKeyUse, op binaryOp, src *rExpr, pa
 	inc = op == opEq || op == opGe || op == opLe
 	if hu == nil {
 		key, isNull, ok = encodeBoundKey(pkType, src, params, outer, coll, left)
+		if !ok && !isNull && op != opEq && pkType.IsInteger() {
+			return integerRangeBeyond(pkType, op, inc, src, params, outer, left)
+		}
 		return key, inc, isNull, ok
 	}
 	var v Value
@@ -4672,7 +4706,8 @@ func encodeTextBound(s string, coll *compiledCollation) (key []byte, isNull bool
 
 // encodeValueKey encodes a runtime Value (a bound param or a resolved outer column) into the PK's
 // storage key. isNull ⇒ the value is NULL (a 3VL-empty range); ok=false (not null) ⇒ an integer
-// outside the PK width, so the caller drops this half-bound (a wider, still sound, scan). coll
+// outside the PK width, which equals no key and which termProbeKey resolves for a range, or another
+// value with no key, whose half-bound the caller drops (a wider, still sound, scan). coll
 // selects a text value's key form (collated sort key vs raw bytes — encodeTextBound).
 func encodeValueKey(pkType scalarType, v Value, coll *compiledCollation) (key []byte, isNull bool, ok bool) {
 	if v.IsNull() {

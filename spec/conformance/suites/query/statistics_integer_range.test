@@ -1,0 +1,1561 @@
+# Integer comparisons with a value outside the column type's range, on an analyzed table
+# (spec/design/statistics.md §6): the value sorts above or below every stored one, so each operator
+# admits all or none of the non-NULL rows, in the WHERE estimate and in the access estimate, and the
+# index or key bound reads all or none of the entries (indexes.md §5.1). The value never wraps to the
+# type's low bytes (4294967301 is not 5 in an i32 column). The plans and estimates are jed-owned:
+# cross-core checked, not oracle-checked.
+# Format + `requires`: ../../../design/conformance.md.
+# requires: harness.params, maintenance.analyze, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.delete, query.select, query.set_returning, query.where_eq, query.comparison_order, query.logical_connectives, expr.in_list, query.aggregates, query.interval_set, query.or_in_point_lookup, query.explain, query.join_inner, query.table_alias, query.qualified_column, query.subquery_scalar, query.subquery_correlated, query.order_by, query.group_by, expr.case, expr.arithmetic, expr.between, cast.explicit, cast.array, func.array, func.array_quantified, types.i16, types.i32, types.i64, resource.cost_metering
+
+# k: 40 distinct values and 60 NULLs (a complete MCV list). s: the same in i16, with no NULL.
+# u: 600 distinct values (a histogram). big: an i64 column that types a shared parameter as i64.
+statement ok
+CREATE TABLE ir (id i32 PRIMARY KEY, k i32, s i16, u i32, big i64)
+
+statement ok
+INSERT INTO ir
+SELECT i, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 40 END, CAST(i % 40 AS i16), i * 3, 0
+FROM generate_series(1, 600) AS x(i)
+
+statement ok
+CREATE INDEX ir_k ON ir (k)
+
+statement ok
+CREATE INDEX ir_s ON ir (s)
+
+statement ok
+CREATE INDEX ir_u ON ir (u)
+
+statement ok
+ANALYZE ir
+
+# --- i32, complete MCV list: above the range --------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k < 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+36
+1
+Filter
+conjuncts=1
+540
+18
+2
+Scan ir
+Index bound: using ir_k; touched=1
+540
+18
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k <= 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+36
+1
+Filter
+conjuncts=1
+540
+18
+2
+Scan ir
+Index bound: using ir_k; touched=1
+540
+18
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k > 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k >= 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k = 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k <> 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1742
+1
+Filter
+conjuncts=1
+540
+1201
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+# --- i32: below the range, and the column on the right ----------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k < -3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k >= -3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+36
+1
+Filter
+conjuncts=1
+540
+18
+2
+Scan ir
+Index bound: using ir_k; touched=1
+540
+18
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k <> -3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1742
+1
+Filter
+conjuncts=1
+540
+1201
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE 3000000000 > k
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+36
+1
+Filter
+conjuncts=1
+540
+18
+2
+Scan ir
+Index bound: using ir_k; touched=1
+540
+18
+
+# --- a value whose low bytes are a stored key -------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k = 4294967301
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k <= 4294967301
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+36
+1
+Filter
+conjuncts=1
+540
+18
+2
+Scan ir
+Index bound: using ir_k; touched=1
+540
+18
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k > -4294967291
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+36
+1
+Filter
+conjuncts=1
+540
+18
+2
+Scan ir
+Index bound: using ir_k; touched=1
+540
+18
+
+# --- i16 --------------------------------------------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE s < 40000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+40
+1
+Filter
+conjuncts=1
+600
+20
+2
+Scan ir
+Index bound: using ir_s; touched=1
+600
+20
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE s >= 40000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_s; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE s > -40000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+40
+1
+Filter
+conjuncts=1
+600
+20
+2
+Scan ir
+Index bound: using ir_s; touched=1
+600
+20
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE s <= -40000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_s; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE s = 65541
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_s; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE s <> 65541
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1802
+1
+Filter
+conjuncts=1
+600
+1201
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+# --- a histogram instead of an MCV list -------------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE u < 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+40
+1
+Filter
+conjuncts=1
+600
+20
+2
+Scan ir
+Index bound: using ir_u; touched=1
+600
+20
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE u > 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_u; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE u > -3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+40
+1
+Filter
+conjuncts=1
+600
+20
+2
+Scan ir
+Index bound: using ir_u; touched=1
+600
+20
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE u = 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_u; touched=1
+0
+0
+
+# --- the type's own extremes are ordinary values ----------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k <= 2147483647
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+36
+1
+Filter
+conjuncts=1
+540
+18
+2
+Scan ir
+Index bound: using ir_k; touched=1
+540
+18
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE s < 32767
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+40
+1
+Filter
+conjuncts=1
+600
+20
+2
+Scan ir
+Index bound: using ir_s; touched=1
+600
+20
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE s >= -32768
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+40
+1
+Filter
+conjuncts=1
+600
+20
+2
+Scan ir
+Index bound: using ir_s; touched=1
+600
+20
+
+# --- paired ranges: a bound that admits everything leaves the other one -----------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k BETWEEN 30 AND 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+12
+1
+Filter
+conjuncts=2
+135
+6
+2
+Scan ir
+Index bound: using ir_k; touched=1
+135
+6
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k >= 30
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+12
+1
+Filter
+conjuncts=1
+135
+6
+2
+Scan ir
+Index bound: using ir_k; touched=1
+135
+6
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k BETWEEN -3000000000 AND 4
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+6
+1
+Filter
+conjuncts=2
+60
+3
+2
+Scan ir
+Index bound: using ir_k; touched=1
+60
+3
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k BETWEEN 3000000000 AND 4000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k BETWEEN -3000000000 AND 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+36
+1
+Filter
+conjuncts=2
+540
+18
+2
+Scan ir
+Index bound: using ir_k; touched=1
+540
+18
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k BETWEEN 3000000000 AND 4
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2; contradiction
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE u BETWEEN 1500 AND 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+10
+1
+Filter
+conjuncts=2
+100
+5
+2
+Scan ir
+Index bound: using ir_u; touched=1
+100
+5
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE u > -3000000000 AND u < 300
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+10
+1
+Filter
+conjuncts=2
+100
+5
+2
+Scan ir
+Index bound: using ir_u; touched=1
+100
+5
+
+# --- negated forms count the non-NULL rows ----------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE NOT (k < 3000000000)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1802
+1
+Filter
+conjuncts=1
+0
+1801
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE NOT (k > 3000000000)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+2342
+1
+Filter
+conjuncts=1
+540
+1801
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE NOT (k = 4294967301)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+2342
+1
+Filter
+conjuncts=1
+540
+1801
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k NOT BETWEEN 30 AND 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+3407
+1
+Filter
+conjuncts=1
+405
+3001
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+# --- IN, NOT IN and arrays: the element adds nothing and is not a NULL ------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k IN (5, 4294967301)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+572
+1
+Filter
+conjuncts=1
+15
+556
+2
+Scan ir
+Index interval set: using ir_k; intervals=2; touched=1
+15
+511
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k IN (3000000000, 4294967301)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index interval set: using ir_k; intervals=2; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k NOT IN (5, 4294967301)
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+3527
+1
+Filter
+conjuncts=1
+525
+3001
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k = ANY(ARRAY[5, 4294967301]::i64[])
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+572
+1
+Filter
+conjuncts=1
+15
+556
+2
+Scan ir
+Index interval set: using ir_k; intervals=1; arrays=1; touched=1
+15
+511
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k <> ALL(ARRAY[5, 4294967301]::i64[])
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+2927
+1
+Filter
+conjuncts=1
+525
+2401
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k <> ALL('{5,NULL}'::i64[])
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+2402
+1
+Filter
+conjuncts=1
+0
+2401
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+# --- an interval set, and the primary key -----------------------------------------------------------
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k < 3 OR k > 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1142
+1
+Filter
+conjuncts=1
+30
+1111
+2
+Scan ir
+Index interval set: using ir_k; intervals=2; touched=1
+30
+1021
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k < 3 OR k < 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+2972
+1
+Filter
+conjuncts=1
+570
+2401
+2
+Scan ir
+Full scan; touched=1
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE id < 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1802
+1
+Filter
+conjuncts=1
+600
+1201
+2
+Scan ir
+PK bound: id < 3000000000; touched=1
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE id > 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+PK bound: id > 3000000000; touched=1
+0
+0
+
+# --- a bound i64 parameter reads as the literal does ------------------------------------------------
+
+# params: 3000000000
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k < $1 AND big < $1
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+2942
+1
+Filter
+conjuncts=2
+540
+2401
+2
+Scan ir
+Full scan; touched=2
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k < 3000000000 AND big < 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+2942
+1
+Filter
+conjuncts=2
+540
+2401
+2
+Scan ir
+Full scan; touched=2
+600
+601
+
+# params: -3000000000
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k < $1 AND big < $1
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=2
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k < -3000000000 AND big < -3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=2
+0
+0
+
+# params: 3000000000
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k > $1 OR big > $1
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+2402
+1
+Filter
+conjuncts=1
+0
+2401
+2
+Scan ir
+Full scan; touched=2
+600
+601
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k > 3000000000 OR big > 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+2402
+1
+Filter
+conjuncts=1
+0
+2401
+2
+Scan ir
+Full scan; touched=2
+600
+601
+
+# params: 4294967301
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k = $1 AND big <> $1
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=2
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k = 4294967301 AND big <> 4294967301
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=2
+0
+0
+
+# params: 4294967301
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k IN ($1, 5) AND big <> $1
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+602
+1
+Filter
+conjuncts=2
+15
+586
+2
+Scan ir
+Index interval set: using ir_k; intervals=2; touched=2
+15
+511
+
+# params: 3000000000
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k BETWEEN 30 AND $1 AND big < $1
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+3737
+1
+Filter
+conjuncts=3
+135
+3601
+2
+Scan ir
+Full scan; touched=2
+600
+601
+
+# --- stale facts: the rule does not depend on them --------------------------------------------------
+
+statement ok
+INSERT INTO ir SELECT i, 50, 50, i * 3, 0 FROM generate_series(601, 700) AS x(i)
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k < 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+42
+1
+Filter
+conjuncts=1
+630
+21
+2
+Scan ir
+Index bound: using ir_k; touched=1
+630
+21
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k > 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE k = 4294967301
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_k; touched=1
+0
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ir WHERE u >= 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=1
+0
+0
+2
+Scan ir
+Index bound: using ir_u; touched=1
+0
+0
+
+# --- results, and the chosen paths' actual costs ----------------------------------------------------
+
+# cost: 42
+query I nosort
+SELECT count(*) FROM ir WHERE k < 3000000000
+----
+640
+
+# cost: 1
+query I nosort
+SELECT count(*) FROM ir WHERE k > 3000000000
+----
+0
+
+# cost: 1
+query I nosort
+SELECT count(*) FROM ir WHERE k = 4294967301
+----
+0
+
+# cost: 2042
+query I nosort
+SELECT count(*) FROM ir WHERE k <> 4294967301
+----
+640
+
+# cost: 18
+query I nosort
+SELECT count(*) FROM ir WHERE k BETWEEN 30 AND 3000000000
+----
+235
+
+# cost: 4112
+query I nosort
+SELECT count(*) FROM ir WHERE k NOT IN (5, 4294967301)
+----
+625
+
+# cost: 3412
+query I nosort
+SELECT count(*) FROM ir WHERE k <> ALL(ARRAY[5, 4294967301]::i64[])
+----
+625
+
+# cost: 46
+query I nosort
+SELECT count(*) FROM ir WHERE s > -40000
+----
+700
+
+# cost: 46
+query I nosort
+SELECT count(*) FROM ir WHERE u < 3000000000
+----
+700
+
+# params: 3000000000
+# cost: 3382
+query I nosort
+SELECT count(*) FROM ir WHERE k < $1 AND big < $1
+----
+640
+
+# --- reads that fetch the row, and a mutation -------------------------------------------------------
+
+# cost: 0
+query II nosort
+SELECT id, big FROM ir WHERE k > 3000000000
+----
+
+# cost: 11
+query II nosort
+SELECT id, big FROM ir WHERE k < 3000000000 AND id <= 2
+----
+1
+0
+2
+0
+
+# cost: 2102
+query I nosort
+SELECT count(big) FROM ir WHERE u >= -3000000000
+----
+700
+
+# cost: 1
+query I nosort
+SELECT count(big) FROM ir WHERE id > 3000000000
+----
+0
+
+# cost: 17
+query I nosort
+SELECT count(big) FROM ir WHERE id >= -3000000000 AND id < 4
+----
+3
+
+# cost: 0
+statement ok
+DELETE FROM ir WHERE k > 3000000000
+
+# --- a DESC key, and a range after an equality prefix -----------------------------------------------
+
+statement ok
+CREATE TABLE ird (a i16, b i16, c i32, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO ird SELECT CAST(a AS i16), CAST(b AS i16), b
+FROM generate_series(1, 3) AS x(a), generate_series(1, 100) AS y(b)
+
+statement ok
+CREATE INDEX ird_d ON ird (a, c DESC)
+
+statement ok
+ANALYZE ird
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ird WHERE a = 2 AND b < 40000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+502
+1
+Filter
+conjuncts=2
+100
+401
+2
+Scan ird
+PK bound: a = 2 and b < 40000; touched=2
+100
+101
+
+# cost: 502
+query I nosort
+SELECT count(*) FROM ird WHERE a = 2 AND b < 40000
+----
+100
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ird WHERE a = 2 AND b > 40000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2
+0
+0
+2
+Scan ird
+PK bound: a = 2 and b > 40000; touched=2
+0
+0
+
+# cost: 1
+query I nosort
+SELECT count(*) FROM ird WHERE a = 2 AND b > 40000
+----
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ird WHERE a = 2 AND b > -40000 AND b < 3
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+16
+1
+Filter
+conjuncts=3
+2
+13
+2
+Scan ird
+PK bound: a = 2 and b > -40000 and b < 3; touched=2
+2
+3
+
+# cost: 16
+query I nosort
+SELECT count(*) FROM ird WHERE a = 2 AND b > -40000 AND b < 3
+----
+2
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ird WHERE a = 2 AND c < 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+10
+1
+Filter
+conjuncts=2
+100
+5
+2
+Scan ird
+Index bound: using ird_d; touched=2
+100
+5
+
+# cost: 10
+query I nosort
+SELECT count(*) FROM ird WHERE a = 2 AND c < 3000000000
+----
+100
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ird WHERE a = 2 AND c > 3000000000
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1
+1
+Filter
+conjuncts=2
+0
+0
+2
+Scan ird
+Index bound: using ird_d; touched=2
+0
+0
+
+# cost: 1
+query I nosort
+SELECT count(*) FROM ird WHERE a = 2 AND c > 3000000000
+----
+0
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM ird WHERE a = 2 AND c >= -3000000000 AND c < 5
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+4
+1
+Filter
+conjuncts=3
+4
+2
+2
+Scan ird
+Index bound: using ird_d; touched=2
+4
+2
+
+# cost: 4
+query I nosort
+SELECT count(*) FROM ird WHERE a = 2 AND c >= -3000000000 AND c < 5
+----
+4
+
+# --- a join or outer column as the endpoint ---------------------------------------------------------
+
+statement ok
+CREATE TABLE irw (w i64)
+
+statement ok
+INSERT INTO irw VALUES (3000000000), (-3000000000), (4294967301), (590)
+
+# cost: 2479
+query II nosort
+SELECT irw.w, count(*) FROM irw JOIN ir ON ir.id > irw.w GROUP BY irw.w ORDER BY irw.w
+----
+-3000000000
+700
+590
+110
+
+# cost: 10765
+query II nosort
+SELECT irw.w, count(*) FROM irw JOIN ir ON ir.u <= irw.w GROUP BY irw.w ORDER BY irw.w
+----
+590
+196
+3000000000
+700
+4294967301
+700
+
+# cost: 172
+query II nosort
+SELECT w, (SELECT count(*) FROM ir WHERE ir.k < irw.w) FROM irw ORDER BY w
+----
+-3000000000
+0
+590
+640
+3000000000
+640
+4294967301
+640
+
+# cost: 2484
+query II nosort
+SELECT w, (SELECT count(*) FROM ir WHERE ir.id >= irw.w) FROM irw ORDER BY w
+----
+-3000000000
+700
+590
+111
+3000000000
+0
+4294967301
+0

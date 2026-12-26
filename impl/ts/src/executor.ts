@@ -41986,8 +41986,9 @@ function estimateJointBuckets(input: bigint, groups: bigint, splits: GroupSplit[
 }
 
 // A plan-time comparison operand converted to the column's type: its statistics key and the typed
-// value §6.2's within-bucket interpolation measures.
-type StatisticsProbe = { key: Uint8Array; value: Value };
+// value §6.2's within-bucket interpolation measures. beyond is 1 for an integer above the column
+// type's range, -1 for one below it, and 0 otherwise (§6).
+type StatisticsProbe = { key: Uint8Array; value: Value; beyond: -1 | 0 | 1 };
 
 // Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
 // A numeric layout class: the integer classes and decimal (layout-classes.md §3).
@@ -42235,15 +42236,6 @@ function statisticsComparison(
   return null;
 }
 
-function statisticsValueKey(
-  value: Value,
-  rel: ScopeRel,
-  column: number,
-  engine: Engine,
-): Uint8Array | null {
-  return statisticsValueProbe(value, rel, column, engine)?.key ?? null;
-}
-
 function statisticsValueProbe(
   value: Value,
   rel: ScopeRel,
@@ -42253,25 +42245,32 @@ function statisticsValueProbe(
   const declared = rel.table.columns[column]!;
   const keyValue = statisticsKeyValue(value, declared.type);
   if (keyValue === null) return null;
+  if (
+    keyValue.kind === "int" &&
+    declared.type.kind === "scalar" &&
+    isInteger(declared.type.scalar) &&
+    !inRange(declared.type.scalar, keyValue.int)
+  ) {
+    // The key encoder keeps only the type's low bytes. These keys sort before and after every stored
+    // one instead.
+    return keyValue.int < 0n
+      ? { key: new Uint8Array(0), value: keyValue, beyond: -1 }
+      : {
+          key: new Uint8Array(widthBytes(declared.type.scalar) + 1).fill(0xff),
+          value: keyValue,
+          beyond: 1,
+        };
+  }
   try {
     const key = encodeTypedKey(
       declared.type,
       keyValue,
       engine.estimatorCollation(rel.db, rel.table.name, declared),
     );
-    return { key, value: keyValue };
+    return { key, value: keyValue, beyond: 0 };
   } catch {
     return null;
   }
-}
-
-function statisticsLiteralKey(
-  literal: RExpr,
-  rel: ScopeRel,
-  column: number,
-  engine: Engine,
-): Uint8Array | null {
-  return statisticsLiteralProbe(literal, rel, column, engine)?.key ?? null;
 }
 
 function statisticsLiteralProbe(
@@ -42329,11 +42328,12 @@ function statisticsParamRows(
 }
 
 // statisticsValueBlindRows is an equality (or <>) estimate no non-NULL value can change
-// (estimator.md §6.1): the facts hold no MCV and do not prove absence, so every value falls in the
-// residual population and takes the NDV average — exactly the literal estimate, read without the
-// value. This keeps a key lookup on an analyzed table parameter-insensitive. A collated text column
-// is excluded because its sort key can fail for a value, which the literal path turns into the
-// structural fallback.
+// (estimator.md §6.1): the facts hold no MCV and do not prove absence, so every value in the column
+// type's range falls in the residual population and takes the NDV average — exactly the literal
+// estimate, read without the value. A parameter of a wider integer type is assumed to fit. This
+// keeps a key lookup on an analyzed table parameter-insensitive. A collated text column is excluded
+// because its sort key can fail for a value, which the literal path turns into the structural
+// fallback.
 function statisticsValueBlindRows(
   current: CurrentColumnStatistics,
   op: BinaryOp,
@@ -42384,8 +42384,9 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
   return compatible ? value : null;
 }
 
-function statisticsEqualityRows(current: CurrentColumnStatistics, key: Uint8Array): bigint {
-  const mcv = current.mcv.find((entry) => compareBytes(entry.key, key) === 0);
+function statisticsEqualityRows(current: CurrentColumnStatistics, probe: StatisticsProbe): bigint {
+  if (probe.beyond !== 0) return 0n;
+  const mcv = current.mcv.find((entry) => compareBytes(entry.key, probe.key) === 0);
   if (mcv !== undefined) return mcv.rows;
   if (current.completeMcv) return 0n;
   let mcvRows = current.mcv.reduce((sum, entry) => saturatingEstimateAdd(sum, entry.rows), 0n);
@@ -42421,6 +42422,7 @@ function statisticsLessRows(
   probe: StatisticsProbe,
   inclusive: boolean,
 ): bigint {
+  if (probe.beyond !== 0) return probe.beyond > 0 ? current.nonnullRows : 0n;
   const key = probe.key;
   const op: BinaryOp = inclusive ? "le" : "lt";
   let mcvRows = 0n;
@@ -42457,9 +42459,9 @@ function statisticsComparisonRows(
 ): bigint {
   switch (op) {
     case "eq":
-      return statisticsEqualityRows(current, probe.key);
+      return statisticsEqualityRows(current, probe);
     case "ne":
-      return current.nonnullRows - statisticsEqualityRows(current, probe.key);
+      return current.nonnullRows - statisticsEqualityRows(current, probe);
     case "lt":
       return statisticsLessRows(current, probe, false);
     case "le":
@@ -42471,6 +42473,49 @@ function statisticsComparisonRows(
     default:
       return 0n;
   }
+}
+
+// statisticsPairedRows is the rows between two bounds on one column (statistics.md §6). A bound
+// beyond the column type's range admits every non-NULL row or none, so the other one decides.
+function statisticsPairedRows(
+  current: CurrentColumnStatistics,
+  lower: StatisticsProbe,
+  lowerOp: BinaryOp,
+  upper: StatisticsProbe,
+  upperOp: BinaryOp,
+): bigint {
+  if (lower.beyond !== 0 || upper.beyond !== 0) {
+    const above = statisticsComparisonRows(current, lowerOp, lower);
+    const below = statisticsComparisonRows(current, upperOp, upper);
+    return above < below ? above : below;
+  }
+  let mcvRows = 0n;
+  let allMcvRows = 0n;
+  for (const entry of current.mcv) {
+    allMcvRows = saturatingEstimateAdd(allMcvRows, entry.rows);
+    if (
+      statisticsKeySatisfies(compareBytes(entry.key, lower.key), lowerOp) &&
+      statisticsKeySatisfies(compareBytes(entry.key, upper.key), upperOp)
+    )
+      mcvRows = saturatingEstimateAdd(mcvRows, entry.rows);
+  }
+  if (allMcvRows > current.nonnullRows) allMcvRows = current.nonnullRows;
+  const residual = current.nonnullRows - allMcvRows;
+  let histogramRows: bigint;
+  if (current.histogram.length >= 2) {
+    const span =
+      statisticsHistogramCdf(current, upper, upperOp === "le") -
+      statisticsHistogramCdf(current, lower, lowerOp === "gt");
+    histogramRows = statisticsHistogramRows(current, residual, span);
+  } else {
+    histogramRows = statisticsScale(
+      residual,
+      SELECTIVITY_PAIRED_RANGE.numerator,
+      SELECTIVITY_PAIRED_RANGE.denominator,
+    );
+  }
+  const rows = saturatingEstimateAdd(mcvRows, histogramRows);
+  return rows > current.nonnullRows ? current.nonnullRows : rows;
 }
 
 function statisticsBoundSourceSelectivity(
@@ -42529,38 +42574,8 @@ function statisticsBoundTermsSelectivity(
   const lowerProbe = statisticsLiteralProbe(lower.src, rel, column, engine);
   const upperProbe = statisticsLiteralProbe(upper.src, rel, column, engine);
   if (current === null || lowerProbe === null || upperProbe === null) return null;
-  const lowerKey = lowerProbe.key;
-  const upperKey = upperProbe.key;
-  let mcvRows = 0n;
-  let allMcvRows = 0n;
-  for (const entry of current.mcv) {
-    allMcvRows = saturatingEstimateAdd(allMcvRows, entry.rows);
-    if (
-      statisticsKeySatisfies(compareBytes(entry.key, lowerKey), lower.op) &&
-      statisticsKeySatisfies(compareBytes(entry.key, upperKey), upper.op)
-    )
-      mcvRows = saturatingEstimateAdd(mcvRows, entry.rows);
-  }
-  if (allMcvRows > current.nonnullRows) allMcvRows = current.nonnullRows;
-  const residual = current.nonnullRows - allMcvRows;
-  let histogramRows: bigint;
-  if (current.histogram.length >= 2) {
-    const span =
-      statisticsHistogramCdf(current, upperProbe, upper.op === "le") -
-      statisticsHistogramCdf(current, lowerProbe, lower.op === "gt");
-    histogramRows = statisticsHistogramRows(current, residual, span);
-  } else {
-    histogramRows = statisticsScale(
-      residual,
-      SELECTIVITY_PAIRED_RANGE.numerator,
-      SELECTIVITY_PAIRED_RANGE.denominator,
-    );
-  }
-  const rows = saturatingEstimateAdd(mcvRows, histogramRows);
-  return statisticsSelectivity(
-    rows > current.nonnullRows ? current.nonnullRows : rows,
-    current.rows,
-  );
+  const rows = statisticsPairedRows(current, lowerProbe, lower.op, upperProbe, upper.op);
+  return statisticsSelectivity(rows, current.rows);
 }
 
 // GinTermEstimate is a GIN-served predicate's estimate from term statistics (statistics.md §6.1):
@@ -42982,9 +42997,9 @@ function statisticsLeafSelectivity(expr: RExpr, rel: ScopeRel, engine: Engine): 
     )
       return null;
     const current = currentColumnStatistics(engine, rel, column);
-    const key = statisticsValueKey(boolValue(true), rel, column, engine);
-    if (current === null || key === null) return null;
-    return statisticsSelectivity(statisticsEqualityRows(current, key), current.rows);
+    const probe = statisticsValueProbe(boolValue(true), rel, column, engine);
+    if (current === null || probe === null) return null;
+    return statisticsSelectivity(statisticsEqualityRows(current, probe), current.rows);
   }
   // An uncorrelated IN subquery that already ran (a key-bound source, grammar.md §26) reads as the
   // folded list it stands for.
@@ -43007,11 +43022,11 @@ function statisticsLeafSelectivity(expr: RExpr, rel: ScopeRel, engine: Engine): 
         hasNull = true;
         continue;
       }
-      const key = statisticsValueKey(value, rel, column, engine);
-      const id = key === null ? null : encodeBytea(key, "hex");
-      if (key !== null && id !== null && !seen.has(id)) {
+      const probe = statisticsValueProbe(value, rel, column, engine);
+      const id = probe === null ? null : encodeBytea(probe.key, "hex");
+      if (probe !== null && id !== null && !seen.has(id)) {
         seen.add(id);
-        rows = saturatingEstimateAdd(rows, statisticsEqualityRows(current, key));
+        rows = saturatingEstimateAdd(rows, statisticsEqualityRows(current, probe));
         if (rows > current.nonnullRows) rows = current.nonnullRows;
       }
     }
@@ -43071,19 +43086,20 @@ function statisticsArrayEqualityRows(
   let hasNull = false;
   const keyType = rel.table.columns[column]!.type;
   for (let elem of estimatorArrayElements(expr.array)) {
-    if (expr.elemPromoted === true && keyType.kind === "scalar") {
-      elem = estimatorPointElement(keyType.scalar, elem);
-    }
     if (estimatorIsNull(elem)) {
       hasNull = true;
       continue;
     }
-    const key = statisticsLiteralKey(elem, rel, column, engine);
-    if (key !== null) {
-      const id = encodeBytea(key, "hex");
+    if (expr.elemPromoted === true && keyType.kind === "scalar") {
+      elem = estimatorPointElement(keyType.scalar, elem);
+      if (estimatorIsNull(elem)) continue; // a value no column value can equal
+    }
+    const probe = statisticsLiteralProbe(elem, rel, column, engine);
+    if (probe !== null) {
+      const id = encodeBytea(probe.key, "hex");
       if (!seen.has(id)) {
         seen.add(id);
-        rows = saturatingEstimateAdd(rows, statisticsEqualityRows(current, key));
+        rows = saturatingEstimateAdd(rows, statisticsEqualityRows(current, probe));
       }
     } else {
       if (current.ndv === null) return null;
@@ -43141,12 +43157,12 @@ function statisticsEqualityDisjunctionSelectivity(
   let matched = 0n;
   for (const literal of disjunction.literals) {
     if (estimatorIsNull(literal)) continue;
-    const key = statisticsLiteralKey(literal, rel, disjunction.column, engine);
-    if (key !== null) {
-      const id = encodeBytea(key, "hex");
+    const probe = statisticsLiteralProbe(literal, rel, disjunction.column, engine);
+    if (probe !== null) {
+      const id = encodeBytea(probe.key, "hex");
       if (!seen.has(id)) {
         seen.add(id);
-        matched = saturatingEstimateAdd(matched, statisticsEqualityRows(current, key));
+        matched = saturatingEstimateAdd(matched, statisticsEqualityRows(current, probe));
       }
     } else if (literal.kind === "param") {
       if (current.ndv === null) return null;
@@ -43219,12 +43235,12 @@ function statisticsNegatedLeafSelectivity(
         hasNull = true;
         continue;
       }
-      const key = statisticsLiteralKey(literal, rel, disjunction.column, engine);
-      if (key !== null) {
-        const id = encodeBytea(key, "hex");
+      const probe = statisticsLiteralProbe(literal, rel, disjunction.column, engine);
+      if (probe !== null) {
+        const id = encodeBytea(probe.key, "hex");
         if (!seen.has(id)) {
           seen.add(id);
-          matched = saturatingEstimateAdd(matched, statisticsEqualityRows(current, key));
+          matched = saturatingEstimateAdd(matched, statisticsEqualityRows(current, probe));
         }
       } else if (literal.kind === "param") {
         if (current.ndv === null) return null;
@@ -43266,10 +43282,10 @@ function statisticsNegatedLeafSelectivity(
     )
       return null;
     const current = currentColumnStatistics(engine, rel, column);
-    const key = statisticsValueKey(boolValue(true), rel, column, engine);
-    if (current === null || key === null) return null;
+    const probe = statisticsValueProbe(boolValue(true), rel, column, engine);
+    if (current === null || probe === null) return null;
     return statisticsSelectivity(
-      current.nonnullRows - statisticsEqualityRows(current, key),
+      current.nonnullRows - statisticsEqualityRows(current, probe),
       current.rows,
     );
   }
@@ -43293,38 +43309,8 @@ function statisticsPairedRangeSelectivity(
   const upperProbe = statisticsLiteralProbe(upper.literal, rel, a.column, engine);
   const current = currentColumnStatistics(engine, rel, a.column);
   if (lowerProbe === null || upperProbe === null || current === null) return null;
-  const lowerKey = lowerProbe.key;
-  const upperKey = upperProbe.key;
-  let mcvRows = 0n;
-  let allMcvRows = 0n;
-  for (const entry of current.mcv) {
-    allMcvRows = saturatingEstimateAdd(allMcvRows, entry.rows);
-    if (
-      statisticsKeySatisfies(compareBytes(entry.key, lowerKey), lower.op) &&
-      statisticsKeySatisfies(compareBytes(entry.key, upperKey), upper.op)
-    )
-      mcvRows = saturatingEstimateAdd(mcvRows, entry.rows);
-  }
-  if (allMcvRows > current.nonnullRows) allMcvRows = current.nonnullRows;
-  const residual = current.nonnullRows - allMcvRows;
-  let histogramRows: bigint;
-  if (current.histogram.length >= 2) {
-    const span =
-      statisticsHistogramCdf(current, upperProbe, upper.op === "le") -
-      statisticsHistogramCdf(current, lowerProbe, lower.op === "gt");
-    histogramRows = statisticsHistogramRows(current, residual, span);
-  } else {
-    histogramRows = statisticsScale(
-      residual,
-      SELECTIVITY_PAIRED_RANGE.numerator,
-      SELECTIVITY_PAIRED_RANGE.denominator,
-    );
-  }
-  const rows = saturatingEstimateAdd(mcvRows, histogramRows);
-  return statisticsSelectivity(
-    rows > current.nonnullRows ? current.nonnullRows : rows,
-    current.rows,
-  );
+  const rows = statisticsPairedRows(current, lowerProbe, lower.op, upperProbe, upper.op);
+  return statisticsSelectivity(rows, current.rows);
 }
 
 function estimatorPredicateSelectivity(expr: RExpr | null): Selectivity {
@@ -49925,9 +49911,10 @@ export function renderPkBound(bound: PkBound): string {
 }
 
 // BoundKey is the outcome of encoding a const-source into the PK key space: a usable key, a NULL const
-// (the comparison is 3VL-unknown ⇒ empty range), or an out-of-range integer (drop this half-bound).
+// (the comparison is 3VL-unknown ⇒ empty range), or a value with no key (drop this half-bound).
 // A key's `inc`, when set, is the bound term's inclusivity in the key space, which a host key use's
-// probe may move (layout-classes.md §13.7 7i item 6, probeBoundKey); unset, it is the term's op's own
+// probe or an out-of-range integer may move (layout-classes.md §13.7 7i item 6, probeBoundKey); unset,
+// it is the term's op's own
 // (inclusive for =, >= and <=).
 export type BoundKey =
   | { kind: "key"; key: Uint8Array; inc?: boolean }
@@ -50491,7 +50478,7 @@ export function buildIndexBound(
     // A collated range column's probe is the collation's sort key (the stored key form).
     const bk = probeBoundKey(r.colType, r.host, t.op, t.src, params, outer, r.coll, left);
     if (bk.kind === "null") return null;
-    if (bk.kind === "outOfRange") continue; // drop this half-bound (a wider, still-sound scan)
+    if (bk.kind === "outOfRange") continue; // no key: drop this half-bound (a wider, sound scan)
     const inc = bk.inc ?? (t.op === "ge" || t.op === "le");
     switch (t.op) {
       case "ge":
@@ -50510,6 +50497,33 @@ export function buildIndexBound(
   return boundEmpty(b) ? null : { bound: b, prefixLen: p.length };
 }
 
+// integerRangeBeyond resolves a range term whose source encodeBoundKey could not key (indexes.md §5.1):
+// an integer outside the key type's range admits no key ("null") or every one, and the latter reads as
+// the type's own extreme, inclusive. Any other source drops the half-bound ("outOfRange").
+function integerRangeBeyond(
+  pkType: ScalarType,
+  op: BinaryOp,
+  src: RExpr,
+  params: Value[],
+  outer: Row[],
+  left: Row,
+): BoundKey {
+  const v =
+    src.kind === "constInt"
+      ? intValue(src.value)
+      : src.kind === "param"
+        ? params[src.index]
+        : src.kind === "outerColumn"
+          ? outer[outer.length - src.level]![src.index]
+          : src.kind === "column"
+            ? left[src.index]
+            : undefined;
+  if (v?.kind !== "int" || inRange(pkType, v.int)) return { kind: "outOfRange" };
+  const lower = op === "gt" || op === "ge";
+  if (lower === v.int > 0n) return { kind: "null" };
+  return { kind: "key", key: encodeInt(pkType, lower ? minOf(pkType) : maxOf(pkType)), inc: true };
+}
+
 // probeBoundKey encodes a bound term `key op src` as encodeBoundKey does (unchanged for every column but
 // one whose host key use is hu). For such a column it keys src's value by hostProbe, which may move
 // the bound (the key's inc), report it empty ("null": no row satisfies the term) or drop it
@@ -50524,7 +50538,12 @@ export function probeBoundKey(
   coll: Collation | null,
   left: Row,
 ): BoundKey {
-  if (hu === null) return encodeBoundKey(pkType, src, params, outer, coll, left);
+  if (hu === null) {
+    const bk = encodeBoundKey(pkType, src, params, outer, coll, left);
+    return bk.kind === "outOfRange" && op !== "eq" && isInteger(pkType)
+      ? integerRangeBeyond(pkType, op, src, params, outer, left)
+      : bk;
+  }
   let v: Value;
   switch (src.kind) {
     case "constNull":
@@ -50644,7 +50663,8 @@ export function encodeTextBound(s: string, coll: Collation | null): BoundKey {
 
 // encodeValueKey encodes a runtime Value (a bound param or a resolved outer column) into the PK's storage
 // key. A NULL value makes the comparison 3VL-unknown (an empty range); a value of a kind no key can hold
-// (or an integer outside the PK width) drops its half-bound, widening — still sound. coll selects a text
+// drops its half-bound, widening — still sound; an integer outside the PK width equals no key and is
+// resolved for a range by probeBoundKey. coll selects a text
 // value's key form (collated sort key vs raw bytes — encodeTextBound).
 export function encodeValueKey(pkType: ScalarType, v: Value, coll: Collation | null): BoundKey {
   if (v.kind === "null") return { kind: "null" };

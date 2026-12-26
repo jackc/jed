@@ -705,6 +705,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   the same predicates over concatenation with empty text. Both must produce the same
   count and exact bigint sum over inline, compressed and out-of-line inputs in
   memory and on disk under a cost ceiling.
+  **integer_beyond** compares an `i16` or `i32` key with values around and beyond its type's
+  range ([indexes.md §5.1](indexes.md)), as a literal or a join's other side, against the same test
+  over an `i64` sum that no index serves.
   **grouped_fold** — the bounded-spill aggregate folding its resident group state map in place
   ([memory.md §6.6.2](memory.md)): multi-key `GROUP BY` queries with count/sum/min/max, a growing
   decimal sum, `DISTINCT`, `FILTER`, `HAVING`, and a `WHERE`, against correlated scalar subqueries over

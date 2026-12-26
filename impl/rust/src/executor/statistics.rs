@@ -367,10 +367,12 @@ impl CurrentColumnStatistics<'_> {
 }
 
 /// A plan-time comparison operand converted to the column's type: its statistics key and the
-/// typed value §6.2's within-bucket interpolation measures.
+/// typed value §6.2's within-bucket interpolation measures. `beyond` is `Greater` for an integer
+/// above the column type's range, `Less` for one below it, and `Equal` otherwise (§6).
 pub(crate) struct StatisticsProbe {
     key: Vec<u8>,
     value: Value,
+    beyond: Ordering,
 }
 
 /// Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
@@ -956,20 +958,7 @@ fn statistics_literal_key(
     catalog: &Engine,
 ) -> Option<StatisticsProbe> {
     let literal = estimator_value(literal)?;
-    let value = statistics_key_value(
-        rexpr_const_to_value(&literal).ok()?,
-        &rel.table.columns[column].ty,
-    )?;
-    if matches!(value, Value::Null) {
-        return None;
-    }
-    let snap = catalog.relation_snap(rel.db.as_deref(), &rel.table.name);
-    let collation = rel.table.columns[column]
-        .collation
-        .as_deref()
-        .and_then(|name| snap.resolve_collation(name));
-    let key = encode_typed_key(&rel.table.columns[column].ty, &value, collation.as_deref()).ok()?;
-    Some(StatisticsProbe { key, value })
+    statistics_value_key(&rexpr_const_to_value(&literal).ok()?, rel, column, catalog)
 }
 
 fn statistics_value_key(
@@ -979,13 +968,30 @@ fn statistics_value_key(
     catalog: &Engine,
 ) -> Option<StatisticsProbe> {
     let value = statistics_key_value(value.clone(), &rel.table.columns[column].ty)?;
+    if let (Type::Scalar(ty), Value::Int(n)) = (&rel.table.columns[column].ty, &value)
+        && ty.is_integer()
+        && !ty.in_range(*n)
+    {
+        // The key encoder keeps only the type's low bytes. These keys sort before and after every
+        // stored one instead.
+        let (key, beyond) = if *n < 0 {
+            (Vec::new(), Ordering::Less)
+        } else {
+            (vec![0xff; ty.width_bytes() + 1], Ordering::Greater)
+        };
+        return Some(StatisticsProbe { key, value, beyond });
+    }
     let snap = catalog.relation_snap(rel.db.as_deref(), &rel.table.name);
     let collation = rel.table.columns[column]
         .collation
         .as_deref()
         .and_then(|name| snap.resolve_collation(name));
     let key = encode_typed_key(&rel.table.columns[column].ty, &value, collation.as_deref()).ok()?;
-    Some(StatisticsProbe { key, value })
+    Some(StatisticsProbe {
+        key,
+        value,
+        beyond: Ordering::Equal,
+    })
 }
 
 /// Adapt a comparison literal to the column's stored-key family. Resolved numeric comparisons
@@ -1039,7 +1045,11 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
     }
 }
 
-fn statistics_equality_rows(current: &CurrentColumnStatistics, key: &[u8]) -> i64 {
+fn statistics_equality_rows(current: &CurrentColumnStatistics, probe: &StatisticsProbe) -> i64 {
+    if probe.beyond != Ordering::Equal {
+        return 0;
+    }
+    let key = probe.key.as_slice();
     if let Some((_, rows)) = current.mcv.iter().find(|(candidate, _)| *candidate == key) {
         return *rows;
     }
@@ -1077,6 +1087,11 @@ fn statistics_less_rows(
     probe: &StatisticsProbe,
     inclusive: bool,
 ) -> i64 {
+    match probe.beyond {
+        Ordering::Less => return 0,
+        Ordering::Greater => return current.nonnull_rows,
+        Ordering::Equal => {}
+    }
     let op = if inclusive { CmpOp::Le } else { CmpOp::Lt };
     let key = probe.key.as_slice();
     let mcv_rows = current.mcv.iter().fold(0i64, |sum, (candidate, rows)| {
@@ -1116,10 +1131,10 @@ fn statistics_comparison_rows(
     probe: &StatisticsProbe,
 ) -> i64 {
     match op {
-        CmpOp::Eq => statistics_equality_rows(current, &probe.key),
+        CmpOp::Eq => statistics_equality_rows(current, probe),
         CmpOp::Ne => current
             .nonnull_rows
-            .saturating_sub(statistics_equality_rows(current, &probe.key)),
+            .saturating_sub(statistics_equality_rows(current, probe)),
         CmpOp::Lt => statistics_less_rows(current, probe, false),
         CmpOp::Le => statistics_less_rows(current, probe, true),
         CmpOp::Gt => current
@@ -1129,6 +1144,50 @@ fn statistics_comparison_rows(
             .nonnull_rows
             .saturating_sub(statistics_less_rows(current, probe, false)),
     }
+}
+
+/// The rows between two bounds on one column (statistics.md §6). A bound beyond the column type's
+/// range admits every non-NULL row or none, so the other one decides.
+fn statistics_paired_rows(
+    current: &CurrentColumnStatistics,
+    lower: &StatisticsProbe,
+    lower_op: CmpOp,
+    upper: &StatisticsProbe,
+    upper_op: CmpOp,
+) -> i64 {
+    if lower.beyond != Ordering::Equal || upper.beyond != Ordering::Equal {
+        return statistics_comparison_rows(current, lower_op, lower)
+            .min(statistics_comparison_rows(current, upper_op, upper));
+    }
+    let mcv_rows = current.mcv.iter().fold(0i64, |sum, (key, rows)| {
+        if statistics_key_satisfies((*key).cmp(lower.key.as_slice()), lower_op)
+            && statistics_key_satisfies((*key).cmp(upper.key.as_slice()), upper_op)
+        {
+            sum.saturating_add(*rows)
+        } else {
+            sum
+        }
+    });
+    let all_mcv_rows = current
+        .mcv
+        .iter()
+        .fold(0i64, |sum, (_, rows)| sum.saturating_add(*rows))
+        .min(current.nonnull_rows);
+    let residual = current.nonnull_rows - all_mcv_rows;
+    let histogram_rows = if current.fact.histogram.len() >= 2 {
+        let span = statistics_histogram_cdf(current, upper, upper_op == CmpOp::Le)
+            - statistics_histogram_cdf(current, lower, lower_op == CmpOp::Gt);
+        statistics_histogram_rows(current, residual, span)
+    } else {
+        statistics_scale(
+            residual,
+            SELECTIVITY_PAIRED_RANGE.numerator,
+            SELECTIVITY_PAIRED_RANGE.denominator,
+        )
+    };
+    mcv_rows
+        .saturating_add(histogram_rows)
+        .min(current.nonnull_rows)
 }
 
 /// The value a constant bound source probes a column of type `col` with: a timestamp-family
@@ -1219,38 +1278,8 @@ pub(crate) fn statistics_bound_terms_selectivity(
             statistics_bound_value(&*estimator_bound_value(&upper.src, key_type)?, col_ty)?;
         let lower_probe = statistics_value_key(&lower_value, rel, column, catalog)?;
         let upper_probe = statistics_value_key(&upper_value, rel, column, catalog)?;
-        let mcv_rows = current.mcv.iter().fold(0i64, |sum, (key, rows)| {
-            if statistics_key_satisfies((*key).cmp(lower_probe.key.as_slice()), lower.op)
-                && statistics_key_satisfies((*key).cmp(upper_probe.key.as_slice()), upper.op)
-            {
-                sum.saturating_add(*rows)
-            } else {
-                sum
-            }
-        });
-        let all_mcv_rows = current
-            .mcv
-            .iter()
-            .fold(0i64, |sum, (_, rows)| sum.saturating_add(*rows))
-            .min(current.nonnull_rows);
-        let residual = current.nonnull_rows - all_mcv_rows;
-        let histogram_rows = if current.fact.histogram.len() >= 2 {
-            let span = statistics_histogram_cdf(&current, &upper_probe, upper.op == CmpOp::Le)
-                - statistics_histogram_cdf(&current, &lower_probe, lower.op == CmpOp::Gt);
-            statistics_histogram_rows(&current, residual, span)
-        } else {
-            statistics_scale(
-                residual,
-                SELECTIVITY_PAIRED_RANGE.numerator,
-                SELECTIVITY_PAIRED_RANGE.denominator,
-            )
-        };
-        return Some(statistics_fraction(
-            mcv_rows
-                .saturating_add(histogram_rows)
-                .min(current.nonnull_rows),
-            current.rows,
-        ));
+        let rows = statistics_paired_rows(&current, &lower_probe, lower.op, &upper_probe, upper.op);
+        return Some(statistics_fraction(rows, current.rows));
     }
     let term = lower.or(upper)?;
     statistics_bound_source_selectivity(rel, column, term.op, &term.src, catalog)
@@ -1307,7 +1336,7 @@ pub(crate) fn statistics_leaf_selectivity(
         let current = current_column_statistics(rel, column, catalog)?;
         let probe = statistics_value_key(&Value::Bool(true), rel, column, catalog)?;
         return Some(statistics_fraction(
-            statistics_equality_rows(&current, &probe.key),
+            statistics_equality_rows(&current, &probe),
             current.rows,
         ));
     }
@@ -1345,7 +1374,7 @@ pub(crate) fn statistics_leaf_selectivity(
                 && seen.insert(probe.key.clone())
             {
                 rows = rows
-                    .saturating_add(statistics_equality_rows(&current, &probe.key))
+                    .saturating_add(statistics_equality_rows(&current, &probe))
                     .min(current.nonnull_rows);
             }
         }
@@ -1415,17 +1444,20 @@ fn statistics_array_equality_rows<'a>(
     let mut has_null = false;
     let key_type = rel.table.columns[column].ty.builtin_scalar();
     for elem in estimator_array_elements(array) {
-        let elem = match key_type {
-            Some(key_type) if promoted => estimator_point_element(key_type, elem),
-            _ => elem,
-        };
         if estimator_is_null(&elem) {
             has_null = true;
             continue;
         }
+        let elem = match key_type {
+            Some(key_type) if promoted => estimator_point_element(key_type, elem),
+            _ => elem,
+        };
+        if promoted && estimator_is_null(&elem) {
+            continue; // a value no column value can equal
+        }
         if let Some(probe) = statistics_literal_key(&elem, rel, column, catalog) {
             if !seen.contains(&probe.key) {
-                rows = sat_add(rows, statistics_equality_rows(&current, &probe.key));
+                rows = sat_add(rows, statistics_equality_rows(&current, &probe));
                 seen.insert(probe.key);
             }
         } else {
@@ -1493,8 +1525,9 @@ fn statistics_param_rows(
 }
 
 /// An equality (or `<>`) estimate that no non-NULL value can change (estimator.md §6.1): the facts
-/// hold no MCV and do not prove absence, so every value falls in the residual population and takes
-/// the NDV average — exactly the literal estimate, read without the value. This keeps a key lookup
+/// hold no MCV and do not prove absence, so every value in the column type's range falls in the
+/// residual population and takes the NDV average — exactly the literal estimate, read without the
+/// value. A parameter of a wider integer type is assumed to fit. This keeps a key lookup
 /// on an analyzed table parameter-insensitive. A collated text column is excluded because its sort
 /// key can fail for a value, which the literal path turns into the structural fallback.
 fn statistics_value_blind_rows(
@@ -1582,7 +1615,7 @@ pub(crate) fn statistics_equality_disjunction_selectivity_over(
         } else if let Some(probe) = statistics_literal_key(literal, rel, column, catalog) {
             if seen.insert(probe.key.clone()) {
                 matched = matched
-                    .saturating_add(statistics_equality_rows(&current, &probe.key))
+                    .saturating_add(statistics_equality_rows(&current, &probe))
                     .min(current.nonnull_rows);
             }
         } else if matches!(literal, RExpr::Param(_)) {
@@ -1705,7 +1738,7 @@ pub(crate) fn statistics_negated_leaf_selectivity(
         return Some(statistics_fraction(
             current
                 .nonnull_rows
-                .saturating_sub(statistics_equality_rows(&current, &probe.key)),
+                .saturating_sub(statistics_equality_rows(&current, &probe)),
             current.rows,
         ));
     }
@@ -1736,38 +1769,8 @@ pub(crate) fn statistics_paired_range_selectivity(
     let lower = statistics_literal_key(lower_literal, rel, a_column, catalog)?;
     let upper = statistics_literal_key(upper_literal, rel, a_column, catalog)?;
     let current = current_column_statistics(rel, a_column, catalog)?;
-    let mcv_rows = current.mcv.iter().fold(0i64, |sum, (key, rows)| {
-        if statistics_key_satisfies((*key).cmp(lower.key.as_slice()), lower_op)
-            && statistics_key_satisfies((*key).cmp(upper.key.as_slice()), upper_op)
-        {
-            sum.saturating_add(*rows)
-        } else {
-            sum
-        }
-    });
-    let all_mcv_rows = current
-        .mcv
-        .iter()
-        .fold(0i64, |sum, (_, rows)| sum.saturating_add(*rows))
-        .min(current.nonnull_rows);
-    let residual = current.nonnull_rows - all_mcv_rows;
-    let histogram_rows = if current.fact.histogram.len() >= 2 {
-        let span = statistics_histogram_cdf(&current, &upper, upper_op == CmpOp::Le)
-            - statistics_histogram_cdf(&current, &lower, lower_op == CmpOp::Gt);
-        statistics_histogram_rows(&current, residual, span)
-    } else {
-        statistics_scale(
-            residual,
-            SELECTIVITY_PAIRED_RANGE.numerator,
-            SELECTIVITY_PAIRED_RANGE.denominator,
-        )
-    };
-    Some(statistics_fraction(
-        mcv_rows
-            .saturating_add(histogram_rows)
-            .min(current.nonnull_rows),
-        current.rows,
-    ))
+    let rows = statistics_paired_rows(&current, &lower, lower_op, &upper, upper_op);
+    Some(statistics_fraction(rows, current.rows))
 }
 
 impl Engine {

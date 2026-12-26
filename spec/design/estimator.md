@@ -265,7 +265,7 @@ when its probe read a value. The reads are:
 - a column statistics estimate for a comparison, `IN` (equality disjunction), or paired range /
   `BETWEEN` with a parameter operand ([statistics.md §6](statistics.md)) — except an equality or
   `<>` over facts that hold no MCV list and no complete-MCV absence proof, on a column without a
-  collation, whose NDV average is the literal estimate for every value;
+  collation, whose NDV average is the literal estimate for every value in the column type's range;
 - a GIN-served operand on a column with GIN term facts ([statistics.md §6.1](statistics.md)),
   including an `ARRAY[...]` of parameters and eligible scalar casts such as
   `ARRAY[$1::bigint]`. Probe the binding even when its fit can only be checked after binding;
@@ -287,8 +287,10 @@ literal can be proven absent. Neither is a single comparison without statistics 
 fraction ignores the value), `LIMIT`/`OFFSET` (literal-only in the grammar), nor an ordered-index
 bound's page estimate (§8.1's skeleton overlap count is permitted for a literal but not implemented;
 implementing it would make it a read). Structural `IN`/`OR` de-duplication (§7) compares parameters
-by position, never by value, and an integer parameter is not range-checked against a narrower key —
-a custom plan, like the probe, assumes the bound value fits. Sensitivity is a function of the
+by position, never by value, and neither they nor the value-blind equality above range-check an
+integer parameter against a narrower key — a custom plan, like the probe, assumes the bound value
+fits. A statistics estimate that does read the value applies the out-of-range rule of
+[statistics.md §6](statistics.md). Sensitivity is a function of the
 resolved statement and the snapshot's catalog, statistics, and structure facts, so a prepared
 statement re-derives it exactly when its cache signature changes.
 

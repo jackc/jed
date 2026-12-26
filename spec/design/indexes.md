@@ -363,8 +363,14 @@ index tree is **range-scanned**:
   `c_p ≥ v` → lower `P ‖ S` inclusive; `c_p > v` → lower `byte-successor(P ‖ S)`
   inclusive (skip the whole `c_p = v` subtree); `c_p < v` → upper `P ‖ S` exclusive;
   `c_p ≤ v` → upper `byte-successor(P ‖ S)` exclusive. A NULL range endpoint makes the
-  bound empty; an out-of-range integer endpoint drops only its own half-bound (a wider,
-  still-sound scan); a contradictory pair (`c_p > 5 AND c_p < 5`) is empty.
+  bound empty; a contradictory pair (`c_p > 5 AND c_p < 5`) is empty. An **integer endpoint
+  outside the column type's range** (a literal, a bound parameter, or an outer or sibling column)
+  admits every present value or none. `c_p > v` or `c_p ≥ v` above the range, and `c_p < v` or
+  `c_p ≤ v` below it, make the bound empty. In the other direction the endpoint is the type's own
+  largest or smallest value, inclusive, which is exact, so the covered paths below still apply. A
+  primary-key range and an interval set's terms follow the same rule, and the estimator prices it
+  ([statistics.md §6](statistics.md)). An endpoint with no key for any other reason (a fractional
+  decimal, an arithmetic overflow) drops only its own half-bound: a wider, still-sound scan.
 
 In each admitted entry the row's storage key is recovered by skipping the **equality
 prefix by its known byte length** `len(P)` and then every remaining key component — the range

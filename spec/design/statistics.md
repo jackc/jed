@@ -346,7 +346,7 @@ fallback remains authoritative.
   ([estimator.md §7](estimator.md)) — each distinct known element by statistics key adds its
   equality rows, a NULL element adds none, an element of unknown value adds the unbound-parameter
   equality rows, capped at `current_nonnull`. A promoted element is converted to the column's type
-  first; one no column value can equal adds none.
+  first; one no column value can equal adds none, and does not count as a NULL element.
 - `col <> ALL(array)` over the same arrays: `current_nonnull` minus the `= ANY` rows, or zero when
   the array is NULL or holds a known NULL element (`<> ALL` is then never TRUE).
 - Inequality: add scaled MCV rows satisfying the operator. The histogram's share of the residual
@@ -356,6 +356,17 @@ fallback remains authoritative.
 - A paired range/BETWEEN computes `max(0, cdf(upper, upper_op) - cdf(lower, lower_complement))` once
   over the same denominator, plus MCVs inside the interval; it does not multiply two independent
   inequalities. The lower bound's complement is `<=` for `>` and `<` for `>=`.
+- **An integer outside the column type's range** (an `i16` or `i32` column compared with a wider
+  value, literal or bound) is greater than every stored value when above the range and less than
+  every one when below it. No MCV, histogram or shared default is read, and staleness does not
+  matter, because the column cannot hold the value: `=` admits zero rows and `<>` `current_nonnull`;
+  `<`/`<=` admit `current_nonnull` above the range and zero below it, and `>`/`>=` the opposite. An
+  `IN` or `= ANY` element adds none and is not a NULL element, so `NOT IN` and `<> ALL` ignore it.
+  In a paired range the estimate is the smaller of the two one-sided estimates, so a bound that
+  admits everything leaves the other one's estimate and a bound that admits nothing gives zero. The
+  rule is the same for WHERE and access estimates. The value never enters the key encoder, which
+  keeps only the type's low bytes. One case does not see it: the value-blind parameter equality of
+  [estimator.md §6.1](estimator.md) assumes the bound value fits.
 - Bare boolean uses its TRUE MCV when present, otherwise NDV average.
 - For a positive case-sensitive LIKE on a bare column and a literal with
   one final percent and no other wildcards or escapes, use the non-NULL

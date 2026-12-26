@@ -62,7 +62,7 @@ func (db *engine) exactAggregateBound(p *selectPlan, rel scopeRel, name string) 
 	return nil
 }
 
-// A range endpoint outside the key domain can be dropped by buildIndexBound.
+// A range endpoint with no key in the domain can be dropped by buildIndexBound.
 // Such a superset needs the ordinary residual. Equality misses are exact.
 func exactEndpoints(b *indexBoundPlan, env *evalEnv) bool {
 	for _, t := range b.rangeTerms {

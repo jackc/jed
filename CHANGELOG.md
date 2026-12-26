@@ -362,7 +362,12 @@ All notable changes to jed are documented here. The format follows
     to PostgreSQL's LIMIT costing; a primary-key point set is no longer beaten by an ordered scan
     that reads hundreds of rows; an `IN (SELECT …)` not yet run estimates as a list of
     `default_array_elements` values in the WHERE too, matching its point lookups;
-  - when two access paths tie on estimated cost, one that provably reads nothing wins.
+  - when two access paths tie on estimated cost, one that provably reads nothing wins;
+  - a comparison of an `i16` or `i32` column with an integer outside its range is no longer
+    estimated from a wrapped value, and an index or primary-key range reads nothing when the value
+    excludes every row: `count(*)` over `k < 3000000000` on a 600-row indexed `i32` column costs 40
+    instead of 21602 ([statistics.md §6](spec/design/statistics.md),
+    [indexes.md §5.1](spec/design/indexes.md)).
 
 ### Fixed
 
