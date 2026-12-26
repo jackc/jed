@@ -212,7 +212,7 @@ import {
   uuidHostValue,
 } from "./host_type.ts";
 import { evalHostTypmod, evalHostTypmodInput } from "./host_typmod.ts";
-import { kernelHostInt, kernelRangeError } from "./engine_kernel.ts";
+import { kernelHostInt, kernelRangeError, kregOf } from "./engine_kernel.ts";
 import {
   NO_VARS,
   type PassingVar,
@@ -391,6 +391,45 @@ export function evalFilterMaybeSteps(
   env: EvalEnv,
   m: Meter,
 ): EvalResult<boolean> {
+  // Pushed filters and join keys commonly compare an integer slot with a
+  // literal, binding or sibling slot. Both operands are already resolved,
+  // have zero read cost and need no decimal or variable-length work.
+  if (
+    e.kind === "compare" &&
+    e.lhs.kind === "column" &&
+    e.collation === null &&
+    kregOf(e) === undefined
+  ) {
+    const left = row[e.lhs.index];
+    if (left?.kind === "int") {
+      const r = e.rhs;
+      const right =
+        r.kind === "column" ? row[r.index] : r.kind === "param" ? env.params[r.index] : undefined;
+      const y = r.kind === "constInt" ? r.value : right?.kind === "int" ? right.int : undefined;
+      if (y !== undefined) {
+        m.guard();
+        m.charge(operatorCost(e.op));
+        m.guard();
+        const x = left.int;
+        switch (e.op) {
+          case "eq":
+            return x === y;
+          case "ne":
+            return x !== y;
+          case "lt":
+            return x < y;
+          case "le":
+            return x <= y;
+          case "gt":
+            return x > y;
+          case "ge":
+            return x >= y;
+          default:
+            throw new Error("unexpected comparison");
+        }
+      }
+    }
+  }
   if (e.kind !== "and") {
     const value = evalExprMaybeSteps(e, row, env, m);
     return isPendingEval(value) ? resumeFilterValue(value) : isTrue(value);

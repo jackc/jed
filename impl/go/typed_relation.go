@@ -97,6 +97,10 @@ func (r *typedRelation) measure(mask []bool, selected [][4]uint64) int64 {
 			if c.class != layoutVarbytes && c.class != layoutDecimal && c.binary == nil || j < len(mask) && !mask[j] {
 				continue
 			}
+			if c.spans != nil && selected == nil {
+				total += c.spans.payload
+				continue
+			}
 			for i := range b.rows {
 				if selected == nil || selected[k][i/64]&(uint64(1)<<(63-i%64)) != 0 {
 					total += c.payloadBytes(i)

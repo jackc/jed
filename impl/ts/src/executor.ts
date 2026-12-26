@@ -34838,6 +34838,7 @@ export class Engine {
     const locate = store.indexSlots();
     const spillable = store.anySpillableTouched(touched);
     const width = store.leafKeyLen();
+    const minimum = built.prefixLen + ib.suffix.length + width;
     const result: Row[] = [];
     const direct = plan.rels.length > 1 && buffer === null;
     let scratch: Row | undefined;
@@ -34846,7 +34847,6 @@ export class Engine {
       for (let i = first; i <= last; i++) {
         if (shouldCooperate()) yield COOPERATE;
         meter.guard();
-        const key = readKey(leaf, i);
         let cost = fixedCost;
         if ((cover || direct) && !scratch) {
           scratch = new Array<Value>(touched.length).fill(nullValue());
@@ -34854,9 +34854,11 @@ export class Engine {
         let row: Row;
         if (cover) {
           row = scratch!;
-          decodeCoveredRow(key, cover, touched, row);
+          decodeCoveredRow(readKey(leaf, i), cover, touched, row);
         } else {
-          const rowKey = gatherKey(key, built.prefixLen, ib.suffix, width);
+          const rowKey =
+            leaf.packed?.indexSuffix?.(i, width, minimum) ??
+            gatherKey(readKey(leaf, i), built.prefixLen, ib.suffix, width);
           if (!rowKey) throw engineError("data_corrupted", "invalid index entry");
           const hit = yield* locate(rowKey);
           if (spillable) {
@@ -34970,7 +34972,10 @@ export class Engine {
     // An index-nested-loop bound (per-outer-row seek) takes precedence over the once-materialized bound
     // and resolves its sibling source from the current left row (cost.md §3 "JOIN"); else the
     // once-materialized relBounds.
-    const inl = plan.phys.relINLBounds[ri] !== null;
+    // Only GIN and GiST need to recover a sibling expression. A B-tree
+    // probe already has its sources and needs no ON list or sibling ranges.
+    const inl =
+      plan.phys.relINLBounds[ri] !== null && (relBound?.kind === "gin" || relBound?.kind === "gist");
     let inlFilters: RExpr[] = [];
     let siblingRange: ColumnRange = null;
     if (
@@ -35090,15 +35095,22 @@ export class Engine {
       if (b === null) {
         rows = [];
         nodeCount = 0;
+      } else if (isPointBound(b)) {
+        // An exact seek reads at most one slot. Keep the range feed's
+        // page and value charges, including descent on a missing key.
+        const point = yield* store.getWithUnitsSteps(b.lo!, mask);
+        rows = point.row === undefined ? [] : [point.row];
+        nodeCount = point.pages;
+        slabs = point.slabs;
+        fetches = store.descentFetches();
       } else {
         // Read-only SELECT feed: reconstruct only the touched columns (Track A1) — a Packed leaf skips
         // decoding the untouched ones. Cost- and result-identical for a consumer that reads only the
         // touched set (packed-leaf.md §11).
-        const u = yield* store.rangeScanWithUnitsSteps(b, plan.relMasks[ri]!);
+        const u = yield* store.rangeScanWithUnitsSteps(b, mask);
         rows = u.entries.map((e) => e.row);
         nodeCount = u.pages;
         slabs = u.slabs;
-        fetches = store.pointFetches(b); // a whole-key point is a PK point descent (cost.md §3)
       }
     } else if (relBound !== null && relBound.kind === "pkSet") {
       // Merged PK point-set (cost.md §3 "OR / IN-list"): a union of point probes over the distinct

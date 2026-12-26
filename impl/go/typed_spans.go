@@ -12,9 +12,10 @@ func (r textSpan) size() int  { return int(r.tag & 0xfff) }
 func (r textSpan) chunk() int { return int(r.tag >> 12) }
 
 type textSpans struct {
-	chunks [16][]byte
-	n      int
-	refs   [typedBatchRows]textSpan
+	chunks  [16][]byte
+	n       int
+	payload int64 // sum of all appended lengths, including repeated spans
+	refs    [typedBatchRows]textSpan
 }
 
 func (s *textSpans) at(i int) []byte {
@@ -76,6 +77,7 @@ func (c *batchColumn) addSpan(at int, chunk []byte, start, n int) {
 		s.n++
 	}
 	s.refs[at] = textSpan{uint16(start), uint16((s.n-1)<<12 | (n + 1))}
+	s.payload += int64(n)
 }
 
 // A relation shares the unused suffix across columns and blocks.
@@ -103,6 +105,8 @@ func (t *retainedText) store(c *batchColumn, at int, src []byte) {
 			// At this width a full column can exhaust sixteen 4 KiB
 			// buffers. Larger chunks keep dense wide columns compact.
 			size = 32 << 10
+		} else if cap(t.chunk) >= 4096 {
+			size = min(2*cap(t.chunk), 32<<10)
 		}
 		t.chunk = make([]byte, 0, size)
 	}

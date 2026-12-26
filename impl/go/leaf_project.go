@@ -64,6 +64,10 @@ func (g *projectionLanes) keyBytes() int64 {
 			continue
 		}
 		for _, b := range o.dest.blocks {
+			if s := b.columns[j].spans; s != nil {
+				total += s.payload
+				continue
+			}
 			for i := range b.rows {
 				total += b.columns[j].payloadBytes(i)
 			}

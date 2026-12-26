@@ -5205,6 +5205,25 @@ finalized groups to ordinary HAVING and sorting. This preserves spill and
 error precedence without rescanning inputs or repeating finalization.
 Cancellation propagates immediately. Projection remains lazy.
 
+### Retained text accounting
+
+A completed block of owned text spans may retain the exact payload total
+for each column. Use that total only when measuring every row of the
+column. For a partial selection measure the selected spans. Contiguous
+values may share an owned backing buffer, with the same NULL bits,
+logical byte lengths and admission charges as separate copies. Avoid
+holding borrowed pages or mutable scratch across producer windows.
+
+### Division in computed group keys
+
+For integer division by a known nonzero constant, a batch can select
+the arithmetic operation and result width once. Produce the same
+truncation toward zero as the scalar operation. Prove the result fits
+or retain the checked path, especially for the minimum integer divided
+by negative one. Keep the active mask, NULLs and expression charges.
+A reduction over the source may reuse its decoded values while the
+window is borrowed.
+
 ### Direct resident group output in Rust and TypeScript
 
 Use the same group window for resident columnar folds over a base table,

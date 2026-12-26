@@ -694,7 +694,8 @@ JOIN_INL_TOPN_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.
                        dml.insert_multi_row query.select query.join_inner query.qualified_column
                        query.table_alias query.where_eq query.order_by query.order_by_keys query.limit
                        query.offset query.index_nested_loop query.order_by_join_scan
-                       query.order_by_join_inl query.logical_connectives query.where_pushdown query.cte expr.arithmetic types.i32 null.three_valued].freeze
+                       query.order_by_join_inl query.logical_connectives query.where_pushdown query.cte
+                       query.comparison_order expr.arithmetic types.i32 null.three_valued].freeze
 GIN_INL_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index dml.insert dml.insert_multi_row
                   query.select query.join_inner query.qualified_column query.order_by
                   query.index_nested_loop query.gin_scan query.gin_index_nested_loop types.i32
@@ -3601,6 +3602,16 @@ def gen_join_inl_topn(seed)
   out << "# secondary-index fanout INL + outer-PK top-N versus blocking full scan"
   q(out, "II", "SELECT p.id, c.id FROM p JOIN c ON c.pref = p.id ORDER BY p.id LIMIT #{fk}", flat.call(expected))
   q(out, "II", "SELECT p.id, c.id FROM p JOIN c ON (c.pref + 0) + 0 = p.id ORDER BY p.id + 0, c.id LIMIT #{fk}", flat.call(expected))
+
+  # The inner filter needs a payload column even when the result only
+  # contains the key. Zero, one or many outer rows can survive each key.
+  wanted = orows.filter_map do |oid, key|
+    hit = irows.find { |iid, v| key == iid && v >= 0 }
+    [oid, hit.first] if hit
+  end
+  ["i.id", "(i.id + 0) + 0"].each do |probe|
+    q(out, "II", "SELECT o.id, i.id FROM o JOIN i ON #{probe} = o.k WHERE i.v >= 0 ORDER BY o.id", flat.call(wanted))
+  end
 
   out.join("\n") + "\n"
 end
@@ -7409,7 +7420,8 @@ end
 def gen_leaf_offset(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
-           query.aggregates types.i32 expr.arithmetic query.comparison_order]
+           query.aggregates types.i32 expr.arithmetic query.comparison_order query.where_eq
+           resource.cost_limit null.three_valued]
   out = header(seed, req, "base plus offsets with exceptions")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)")
   values = [0, 125, 30_000].flat_map do |radius|
@@ -7425,6 +7437,18 @@ def gen_leaf_offset(seed)
     q(out, "II", "SELECT min(#{arg}), max(#{arg}) FROM t", values.minmax.map(&:to_s))
     q(out, "II", "SELECT count(#{arg}), sum(#{arg}) FROM t", [values.length.to_s, values.sum.to_s])
     q(out, "II", "SELECT count(*), sum(v) FROM t WHERE #{arg} >= #{k}", [matches.length.to_s, matches.sum.to_s])
+  end
+  # Compare the offset predicate with an arithmetic operand. Exercise
+  # both ends, constants outside the domain, and an empty reduction.
+  ["<", "<=", "=", "<>", ">=", ">"].each_with_index do |op, i|
+    bound = [-2_000_000_001, -30_000, k, 0, 30_000, 2_000_000_001][(seed + i) % 6]
+    cmp = {"=" => :==, "<>" => :!=}.fetch(op, op.to_sym)
+    selected = values.select { |v| v.public_send(cmp, bound) }
+    answer = [selected.size.to_s, selected.empty? ? "NULL" : selected.sum.to_s]
+    ["v", "(v + 0)"].each do |arg|
+      out << "# max_cost: 500000"
+      q(out, "II", "SELECT count(*), sum(v) FROM t WHERE #{arg} #{op} #{bound}", answer)
+    end
   end
   out.join("\n") + "\n"
 end
@@ -8344,8 +8368,19 @@ def gen_leaf_relation(seed)
           "SELECT count(*),count(w),sum(w) FROM b"
     q(out, "III", sql, expected)
   end
-  # Two readers, different selection bitmaps and repeated text output.
   # Compare stored spans with results copied from expression scratch.
+  wide = "d" * 320
+  chosen = rows.filter_map { |i, _, s, _| i if s && s >= (i.even? ? wide : "b") }
+  expected = [chosen.length, chosen.sum].map(&str)
+  body = "SELECT id,s AS a,CASE WHEN id % 2 = 0 THEN '#{wide}' ELSE 'b' END AS b FROM t"
+  ["WITH c AS MATERIALIZED (#{body}) ", ""].each do |prefix|
+    source = prefix.empty? ? "(#{body}) c" : "c"
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 1000000"
+    q(out, "II", "#{prefix}SELECT count(*), sum(id) FROM #{source} WHERE a >= b", expected)
+  end
+
+  # Two readers, different selection bitmaps and repeated text output.
   tags = rows.filter_map { |id, _, tag, _| tag if id >= 37 }
   expected = [tags.count("東京"), tags.count { |tag| tag < "東" }, tags.size].map(&str)
   ["s", "s||''"].each do |expr|
@@ -8766,6 +8801,18 @@ def gen_leaf_expr_group(seed)
   end
   divisor = seed.even? ? 23 : 3
   kept = rows.select { |_, _, n, _, v| v > 0 || (n && n < 0) }
+  # Division truncates toward zero for both signs. Share the original
+  # source column with SUM, including the group of NULL operands.
+  bucket_divisor = [3, -7, 1000, -1][seed % 4]
+  divided = rows.group_by { |_, _, n, _, _| n && n.quo(bucket_divisor).truncate }
+  expected = divided.sort_by { |k, _| k || Float::INFINITY }.flat_map do |key, group|
+    [str.call(key), group.size.to_s, key.nil? ? "NULL" : group.sum { |r| r[2] }.to_s]
+  end
+  ["n", "(n + 0)"].each do |operand|
+    key = "#{operand} / (#{bucket_divisor})"
+    out << "# max_cost: 1000000"
+    q(out, "III", "SELECT #{key}, count(*), sum(n) FROM t GROUP BY #{key} ORDER BY #{key} NULLS LAST", expected)
+  end
   groups = kept.group_by { |_, s, n, x, _| [s&.downcase, n&.remainder(divisor), x && x * 0.5] }
   expected = groups.sort_by { |key, _| key.map { |a| [a.nil? ? 1 : 0, a] } }.flat_map do |key, rs|
     vs = rs.map(&:last)

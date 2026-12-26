@@ -29,6 +29,7 @@ type typedExpr struct {
 	branch      *typedBranch
 	slot        int
 	cost        int64 // per reached row, including both children
+	divisor     int64 // nonzero for same-width integer division proven safe at bind
 	result      scalarType
 	op          binaryOp
 	left, right *typedExpr
@@ -196,6 +197,15 @@ func (p *typedExpressions) arithmetic(x *typedExpr, e *rExpr, types []colType, e
 			return nil
 		}
 		x.cost = operatorCost(e.op.catalogName()) + x.right.cost
+		// With a same-width numerator, only zero and -1 can trap.
+		// Literal and parameter slots are immutable for this execution.
+		if e.op == opDiv && layoutClasses[class].integer && e.result.isClass(class) &&
+			p.batch.columns[x.left.slot].class == class && (e.rhs.kind == reConstInt || e.rhs.kind == reParam) {
+			d := p.batch.columns[x.right.slot].integer(0)
+			if d != -1 && e.result.InRange(d) {
+				x.divisor = d
+			}
+		}
 	}
 	if x.left == nil || !p.compatible(x.left, class) {
 		return nil
@@ -401,6 +411,18 @@ func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn)
 	if a == nil {
 		return nil
 	}
+	if x.divisor != 0 {
+		out.nulls = a.nulls
+		switch out.class {
+		case layoutInt16:
+			divideColumn(out.i16, a.i16, int16(x.divisor), active, &a.nulls)
+		case layoutInt32:
+			divideColumn(out.i32, a.i32, int32(x.divisor), active, &a.nulls)
+		case layoutInt64:
+			divideColumn(out.i64, a.i64, x.divisor, active, &a.nulls)
+		}
+		return out
+	}
 	var rhs *batchColumn
 	if x.right != nil {
 		rhs = x.right.eval(b, active)
@@ -472,6 +494,25 @@ func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn)
 		}
 	}
 	return out
+}
+
+// Keep the division in the input width. Costs are charged with the
+// expression as usual, independently of this choice of arithmetic.
+func divideColumn[T int16 | int32 | int64](out, in []T, d T, active *[4]uint64, nulls *[typedBatchRows / 8]byte) {
+	for j, word := range active {
+		live := word &^ binary.BigEndian.Uint64(nulls[8*j:])
+		if live == math.MaxUint64 {
+			x, y := in[64*j:64*j+64], out[64*j:64*j+64]
+			for i, n := range x {
+				y[i] = n / d
+			}
+			continue
+		}
+		for ; live != 0; live &= live - 1 {
+			i := 64*j + 63 - bits.TrailingZeros64(live)
+			out[i] = in[i] / d
+		}
+	}
 }
 
 type typedComparison struct {

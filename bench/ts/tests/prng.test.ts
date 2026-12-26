@@ -47,7 +47,10 @@ test("checksum pinned vector", () => {
 });
 
 test("unordered checksum counts each row including duplicates", () => {
-  for (const rows of [[1n, 2n, 1n], [2n, 1n, 1n]]) {
+  for (const rows of [
+    [1n, 2n, 1n],
+    [2n, 1n, 1n],
+  ]) {
     const c = new Checksum({ unorderedRows: true });
     assert.equal(c.hex(), "0000000000000000");
     for (const value of rows) {

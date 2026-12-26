@@ -537,6 +537,12 @@ expanded row vectors.
      the same signed integer windows through 64 bits. A dense four-byte
      reduction can add the unsigned words and apply their shared bias once
      when the bounded window guarantees that every partial sum fits.
+     For a comparison against a constant on an unpatched offset window,
+     translate the predicate once into the unsigned offset domain. Handle
+     literals beyond either end without narrowing or wrapping the literal.
+     A reduction may combine the selected count and offset total with the
+     shared base once, subject to the same range proof. Preserve the
+     distinction between no matches and a total of zero.
      Keep validity separate for full-width comparisons. A NULL test can
      use the column bitmap alone.
      Carry the selection into each consumer in source order. A numeric

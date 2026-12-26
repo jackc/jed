@@ -181,8 +181,16 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 			j = len(d.columns)
 			byColumn[index] = j
 			t := &p.types[index]
+			native := p.operands.column(index)
+			// A computed group key already unpacked each of its inputs
+			// for this window. Share that signed lane with the reduction.
+			if native == nil && p.nativeKeys != nil && t.Scalar.IsInteger() {
+				if x := p.nativeKeys.boundInput(index); x != nil {
+					native = &p.nativeKeys.batch.columns[x.slot]
+				}
+			}
 			d.columns = append(d.columns, denseColumn{
-				index: index, native: p.operands.column(index), width: t.Scalar.classBodyWidth(),
+				index: index, native: native, width: t.Scalar.classBodyWidth(),
 				floating: leafFloatType(t), slots: fixedDecimalColumn(t), scale: t.DecScale,
 			})
 		}

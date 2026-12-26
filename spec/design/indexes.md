@@ -448,6 +448,12 @@ ordinary scan. The residual ON and WHERE checks, unmatched outer rows
 and order among equal keys are unchanged. In particular an empty
 interval or an all-rejected probe gives no inner rows.
 
+Probe-invariant decoding information can be shared within an execution.
+The left-row values, snapshot and access bounds must still apply to each
+probe. For an exact primary-key probe a single matched slot suffices.
+Keep the scan's touched-column accounting, predicate evaluation and
+admission checks even when no intermediate array of rows is built.
+
 Stream survivors into the receiving relation buffer or the join's
 spillable spool. No vector of index entries, storage keys or unfiltered
 rows is needed. Key-set scans, endpoint scans and mutation targets keep

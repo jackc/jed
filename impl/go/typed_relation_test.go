@@ -553,6 +553,9 @@ func TestLeafTypedSpanDirectory(t *testing.T) {
 		if (dst.spans != nil) != (i < 16) || &dst.textAt(i + 2)[0] != &src.textAt(0)[0] {
 			t.Fatalf("borrowed buffer %d", i)
 		}
+		if dst.spans != nil && dst.spans.payload != int64(i+1) {
+			t.Fatalf("borrowed payload %d after %d non-empty spans", dst.spans.payload, i+1)
+		}
 	}
 	if dst.textAt(0) != nil || !dst.missing(0) || dst.textAt(1) == nil || dst.payloadBytes(1) != 0 {
 		t.Fatal("lost empty or NULL prefix")
@@ -570,6 +573,9 @@ func TestLeafTypedSpanDirectory(t *testing.T) {
 	}
 	if wide.spans == nil {
 		t.Fatal("wide inline text exhausted the directory")
+	}
+	if wide.spans.payload != typedBatchRows*maxBufferedText {
+		t.Fatalf("owned payload %d", wide.spans.payload)
 	}
 	for i := range typedBatchRows {
 		got := wide.textAt(i)

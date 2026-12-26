@@ -42,6 +42,64 @@ impl Column {
         self.hi = i64::MIN;
     }
 
+    // Keep each width's reduction separate from the larger scan state
+    // machine so the inner loop can keep all partials in registers.
+    #[inline(never)]
+    fn reduce_dense(
+        &mut self,
+        base: i64,
+        words: impl ExactSizeIterator<Item = u32>,
+        test: Option<&pipeline::IntegerPredicate>,
+    ) {
+        // At most 256 unsigned words of at most 32 bits each. Both the
+        // offset total and the final base adjustment fit in i64.
+        let (mut lo, mut hi, mut sum) = (u32::MAX, 0, 0i64);
+        if let Some(test) = test {
+            let Some((start, span)) = test.word_range() else {
+                return;
+            };
+            // Translate the sign-flipped i32 interval into this run's
+            // offset domain. Wrapping also covers the two sides of <>.
+            let start = start.wrapping_sub((base as u32) ^ (1 << 31));
+            let mut count = 0u32;
+            if self.need_extrema {
+                for x in words {
+                    let keep = x.wrapping_sub(start) <= span;
+                    count += u32::from(keep);
+                    lo = lo.min(if keep { x } else { u32::MAX });
+                    let selected = if keep { x } else { 0 };
+                    hi = hi.max(selected);
+                    sum += i64::from(selected);
+                }
+            } else {
+                for x in words {
+                    let keep = x.wrapping_sub(start) <= span;
+                    count += u32::from(keep);
+                    sum += if keep { i64::from(x) } else { 0 };
+                }
+            }
+            self.count = i64::from(count);
+        } else {
+            self.count = words.len() as i64;
+            if self.need_extrema {
+                for x in words {
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                    if self.need_sum {
+                        sum += i64::from(x);
+                    }
+                }
+            } else {
+                for x in words {
+                    sum += i64::from(x);
+                }
+            }
+        }
+        self.lo = base + i64::from(lo);
+        self.hi = base + i64::from(hi);
+        self.sum = sum + base * self.count;
+    }
+
     fn reduce(
         &mut self,
         node: &Node,
@@ -63,60 +121,32 @@ impl Column {
                 .integer_run(self.col, range.clone())
                 .and_then(|run| run.dense())
         {
-            let mut add = |x: i64| {
-                if test.is_none_or(|t| t.passes(Some(x))) {
-                    self.add(x);
-                }
-            };
             match width {
                 0 => {
-                    add(base);
-                    self.count *= range.len() as i64;
-                    self.sum *= range.len() as i64;
-                }
-                1 => {
-                    for &x in bytes {
-                        add(base + i64::from(x));
+                    if test.is_none_or(|t| t.passes(Some(base))) {
+                        self.count = range.len() as i64;
+                        self.sum = base * self.count;
+                        self.lo = base;
+                        self.hi = base;
                     }
                 }
+                1 => self.reduce_dense(base, bytes.iter().copied().map(u32::from), test),
                 2 => {
-                    for b in bytes.chunks_exact(2) {
-                        add(base + i64::from(u16::from_be_bytes([b[0], b[1]])));
-                    }
-                }
-                4 if test.is_none() => {
-                    // The run has no NULLs or filter. Reduce the unsigned
-                    // words directly and apply the common bias just once.
-                    // Keep the dense loop over fixed-size words. A generic
-                    // iterator fold can be outlined when the caller grows.
-                    let (words, tail) = bytes.as_chunks::<4>();
-                    debug_assert!(tail.is_empty());
-                    self.count = range.len() as i64;
-                    if self.need_extrema {
-                        let (mut lo, mut hi, mut sum) = (u32::MAX, 0, 0i64);
-                        for &word in words {
-                            let x = u32::from_be_bytes(word);
-                            lo = lo.min(x);
-                            hi = hi.max(x);
-                            if self.need_sum {
-                                sum += i64::from(x);
-                            }
-                        }
-                        self.lo = base + i64::from(lo);
-                        self.hi = base + i64::from(hi);
-                        self.sum = sum + base * self.count;
-                    } else {
-                        let mut sum = 0i64;
-                        for &word in words {
-                            sum += i64::from(u32::from_be_bytes(word));
-                        }
-                        self.sum = sum + base * self.count;
-                    }
+                    let words = bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| u32::from(u16::from_be_bytes(b)));
+                    self.reduce_dense(base, words, test);
                 }
                 4 => {
-                    for b in bytes.chunks_exact(4) {
-                        add(base + i64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])));
-                    }
+                    let words = bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_be_bytes);
+                    self.reduce_dense(base, words, test);
                 }
                 _ => unreachable!("bound narrow integer width"),
             }
