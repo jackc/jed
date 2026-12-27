@@ -936,6 +936,11 @@ or GiST index entry is a record of its own. Both terms are fixed by the file
 format's byte contract, so for a given page size the measure is cross-core
 identical and independent of leaf state and of in-memory versus file backing.
 
+For GIN the staged record is the encoded posting run. Batched edits
+([gin.md §5.1](gin.md)) stage the runs they write. Intermediate
+candidates never written to the tree consume no pending-write bytes.
+A later window replacing a staged run releases its bytes as usual.
+
 The balance is **net**: it counts only the versions the transaction's working state still holds.
 Under a finite budget, each store remembers, per key, the stored bytes of the version written since
 the store was last published (by a commit). A write that replaces such a version returns its bytes

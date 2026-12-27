@@ -1451,10 +1451,11 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 				if err != nil {
 					return outcome{}, err
 				}
-				for _, ek := range bytesDiff(oldEks, newEks) {
+				removed, added := indexChanges(oldEks, newEks)
+				for _, ek := range removed {
 					removes[k] = append(removes[k], indexEntry{ek, len(a.key)})
 				}
-				perIndex[k] = bytesDiff(newEks, oldEks)
+				perIndex[k] = added
 			case mergeInsert:
 				prefixes, err := db.indexEntries(table.Columns, colTypes, colls, rindex, nil, a.newRow)
 				if err != nil {

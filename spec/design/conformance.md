@@ -730,16 +730,24 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   or reversed opclass operators full-scans, and both must reach the same end state;
   **gin_inl** — a GIN `@>` query from an earlier sibling is compared with the equivalent reversed
   `<@` spelling that defeats the sibling bound, including NULL/empty query arrays;
-  **gin_skip** — compare posting intersections with a full scan, then take descending
+  **gin_skip** — compare posting intersections with a full scan, including
+  dense lists crossing leaf boundaries and a third probe. Then take descending
   key windows through containment, overlap and membership. Adding `AND cardinality(tags) > 0`
   forces a table recheck without changing any of these nonempty matches.
   **gin_runs** — after deletes, updates and reinserts on variable-width text keys,
   compare GIN lookups against full scans over `COALESCE(tags, tags)` in memory and
   on disk. Project a payload and array cardinality in ascending and descending
   key windows to check that rechecks discard false positives before OFFSET and LIMIT.
-  On a narrow bigint table, remove the packed array's sole high outlier and then
-  a scattered set of rows. Check the survivors, including NULL and empty arrays,
-  and compare the shared tag's posting list with a full scan.
+  Append to a narrow bigint table through multiple posting batches, then
+  remove the packed array's sole high outlier and a scattered set of rows.
+  Check the survivors, including NULL and empty arrays. Retag the rows
+  with a shared term and delete most of them. Compare covering lookups of
+  retained, removed and added terms with full scans and the generated row
+  model. The companion `query/gin_batch_delete.test` checks appends and
+  out-of-order inserts on two indexes over variable-width keys, plus
+  rollback. `query/gin_batch_update.test` also runs on disk. It covers a
+  single row spanning a batch boundary, an addition-only UPDATE and
+  primary-key changes.
   **gin_stats** — compare a bound array with the same predicate over a wrapped
   column before and after ANALYZE. A common tag makes the full posting gather
   expensive for a short prefix and worthwhile for a deep offset. Check both

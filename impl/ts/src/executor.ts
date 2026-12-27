@@ -962,6 +962,9 @@ import type { HostInputColl } from "./host_context.ts";
 import { callInfoOf, type HostCallInfo } from "./host_typeinfo.ts";
 import { ginJsonbIndexTerms, ginJsonbKeyTerm } from "./gin_jsonb.ts";
 import {
+  GIN_BATCH_MAX,
+  GIN_BATCH_MIN,
+  ginBatchSteps,
   ginDecodeRun,
   ginRunAtOrAfterSteps,
   type IndexEntry,
@@ -20657,6 +20660,11 @@ export class Engine {
 
       const def = table.indexes[k]!;
       const istore = this.writeIndexStoreScoped(dbScope, table.name, def.name);
+      if (def.kind === "gin" && indexInserts[k]!.length >= GIN_BATCH_MIN) {
+        if (!(yield* ginBatchSteps(istore, indexInserts[k]!, "insert", meter)))
+          throw uniqueViolation(table.name, def.name);
+        continue;
+      }
       for (const ek of indexInserts[k]!) {
         if (shouldCooperate()) yield COOPERATE;
 
@@ -22224,8 +22232,7 @@ export class Engine {
           u.newKey,
           u.newRow,
         );
-        const removals = bytesDiff(oldEks, newEks);
-        const insertions = bytesDiff(newEks, oldEks);
+        const { removals, insertions } = indexEntryChanges(oldEks, newEks);
         if (removals.length > 0 || insertions.length > 0)
           indexMoves[k]!.push({
             removals,
@@ -23088,6 +23095,10 @@ export class Engine {
         yield* istore.removeKeysSteps(toRemove[kx]!, meter);
         continue;
       }
+      if (def.kind === "gin" && toRemove[kx]!.length >= GIN_BATCH_MIN) {
+        yield* ginBatchSteps(istore, toRemove[kx]!, "remove", meter);
+        continue;
+      }
       for (const ek of toRemove[kx]!) {
         if (shouldCooperate()) yield COOPERATE;
         yield* indexEntryRemoveSteps(istore, def.kind, ek.key, ek.skeyLen, meter);
@@ -23794,8 +23805,7 @@ export class Engine {
           u.newKey,
           u.row,
         );
-        const removals = bytesDiff(oldEks, newEks);
-        const insertions = bytesDiff(newEks, oldEks);
+        const { removals, insertions } = indexEntryChanges(oldEks, newEks);
         if (removals.length > 0 || insertions.length > 0) {
           indexMoves[k]!.push({
             removals,
@@ -23830,57 +23840,47 @@ export class Engine {
           throw uniqueViolation(table.name, pkeyName(table.name));
         }
       }
-      for (let k = 0; k < table.indexes.length; k++) {
-        if (shouldCooperate()) yield COOPERATE;
-
-        const kind = table.indexes[k]!.kind;
-        const istore = this.writeIndexStoreScoped(upd.db, upd.table, table.indexes[k]!.name);
-        for (const mv of indexMoves[k]!) {
-          if (shouldCooperate()) yield COOPERATE;
-          for (const oldEk of mv.removals) {
-            if (shouldCooperate()) yield COOPERATE;
-            yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen, meter);
-          }
-        }
-        for (const mv of indexMoves[k]!) {
-          if (shouldCooperate()) yield COOPERATE;
-          for (const newEk of mv.insertions) {
-            if (shouldCooperate()) yield COOPERATE;
-
-            if (!(yield* indexEntryInsertSteps(istore, kind, newEk, mv.newLen, meter))) {
-              // A cross-sub-statement collision under the read pin (as above).
-              throw uniqueViolation(table.name, table.indexes[k]!.name);
-            }
-          }
-        }
-      }
     } else {
       for (const u of updates) {
         if (shouldCooperate()) yield COOPERATE;
         yield* writeStore.replaceSteps(u.key, u.row);
       }
-      for (let k = 0; k < table.indexes.length; k++) {
-        if (shouldCooperate()) yield COOPERATE;
+    }
+    for (let k = 0; k < table.indexes.length; k++) {
+      if (shouldCooperate()) yield COOPERATE;
 
-        const kind = table.indexes[k]!.kind;
-        const istore = this.writeIndexStoreScoped(upd.db, upd.table, table.indexes[k]!.name);
+      const { kind, name } = table.indexes[k]!;
+      const istore = this.writeIndexStoreScoped(upd.db, upd.table, name);
+      // A re-key can collide across sub-statements under the writable-CTE pin.
+      const collision = () =>
+        pkChanged
+          ? uniqueViolation(table.name, name)
+          : engineError("data_corrupted", "index entry keys are unique (storage-key suffix)");
+      if (kind === "gin" && ginBatchUpdate(indexMoves[k]!)) {
+        yield* ginMoveSteps(istore, indexMoves[k]!, "remove", meter);
+        if (!(yield* ginMoveSteps(istore, indexMoves[k]!, "insert", meter))) throw collision();
+        continue;
+      }
+      if (pkChanged) {
         for (const mv of indexMoves[k]!) {
           if (shouldCooperate()) yield COOPERATE;
-
           for (const oldEk of mv.removals) {
             if (shouldCooperate()) yield COOPERATE;
             yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen, meter);
           }
-          for (const newEk of mv.insertions) {
+        }
+      }
+      for (const mv of indexMoves[k]!) {
+        if (shouldCooperate()) yield COOPERATE;
+        if (!pkChanged) {
+          for (const oldEk of mv.removals) {
             if (shouldCooperate()) yield COOPERATE;
-
-            if (!(yield* indexEntryInsertSteps(istore, kind, newEk, mv.newLen, meter))) {
-              throw engineError(
-                "data_corrupted",
-                "index entry keys are unique (storage-key suffix)",
-              );
-            }
+            yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen, meter);
           }
+        }
+        for (const newEk of mv.insertions) {
+          if (shouldCooperate()) yield COOPERATE;
+          if (!(yield* indexEntryInsertSteps(istore, kind, newEk, mv.newLen, meter))) throw collision();
         }
       }
     }
@@ -24980,10 +24980,11 @@ export class Engine {
               a.newKey,
               a.newRow,
             );
-            for (const ek of bytesDiff(oldEks, newEks)) {
+            const { removals, insertions } = indexEntryChanges(oldEks, newEks);
+            for (const ek of removals) {
               removes[k]!.push({ key: ek, skeyLen: a.oldKey.length });
             }
-            perIndex.push(bytesDiff(newEks, oldEks));
+            perIndex.push(insertions);
           } else {
             perIndex.push([]);
           }
@@ -48592,6 +48593,40 @@ type IndexMove = {
   newLen: number;
 };
 
+function ginBatchUpdate(moves: IndexMove[]): boolean {
+  let removed = 0;
+  let added = 0;
+  for (const mv of moves) {
+    removed += mv.removals.length;
+    added += mv.insertions.length;
+    if (removed >= GIN_BATCH_MIN || added >= GIN_BATCH_MIN) return true;
+  }
+  return false;
+}
+
+// UPDATE keeps row-wise differences through validation. Stream each side
+// independently so a wide row can span windows without copying key bytes.
+function* ginMoveSteps(
+  store: TableStore,
+  moves: IndexMove[],
+  edit: "insert" | "remove",
+  meter: Meter,
+): Steps<boolean> {
+  const window: IndexEntry[] = [];
+  for (const mv of moves) {
+    if (shouldCooperate()) yield COOPERATE;
+    const skeyLen = edit === "remove" ? mv.oldLen : mv.newLen;
+    for (const key of edit === "remove" ? mv.removals : mv.insertions) {
+      window.push({ key, skeyLen });
+      if (window.length === GIN_BATCH_MAX) {
+        if (!(yield* ginBatchSteps(store, window, edit, meter))) return false;
+        window.length = 0;
+      }
+    }
+  }
+  return yield* ginBatchSteps(store, window, edit, meter);
+}
+
 // GIN_MAX_KEY_COLUMNS is the most key columns a GIN index takes (gin.md §4.4) — PostgreSQL's
 // INDEX_MAX_KEYS; each entry's column tag is one byte.
 export const GIN_MAX_KEY_COLUMNS = 32;
@@ -48801,6 +48836,16 @@ class GinGather {
     return keys;
   }
 
+  private *peekPostingSteps(
+    bound: KeyBound,
+  ): Steps<{ runs: number; bytes: number; peeked: Uint8Array[] }> {
+    const scan = yield* this.istore.rangeScanWithUnitsSteps(bound, []);
+    this.pages += scan.pages;
+    const peeked = scan.entries.map((e) => e.key);
+    const bytes = peeked.reduce((acc, k) => acc + k.length, 0);
+    return { runs: peeked.length, bytes, peeked };
+  }
+
   // intersect is the ALL-mode intersection (gin.md §6.2). The terms are ordered by their posting
   // range's skeleton overlap count; a term whose range lies in one leaf is peeked — its run records
   // read, charging the path — and ordered by its run count and bytes, ties by term bytes. The first
@@ -48828,11 +48873,7 @@ class GinGather {
         ordered.push({ span, runs: Infinity, bytes: Infinity, t, peeked: null });
         continue;
       }
-      const scan = yield* istore.rangeScanWithUnitsSteps(bound, []);
-      this.pages += scan.pages;
-      const keys = scan.entries.map((e) => e.key);
-      const bytes = keys.reduce((acc, k) => acc + k.length, 0);
-      ordered.push({ span, runs: keys.length, bytes, t, peeked: keys });
+      ordered.push({ span, t, ...(yield* this.peekPostingSteps(bound)) });
     }
     ordered.sort(
       (a, b) =>
@@ -48841,6 +48882,18 @@ class GinGather {
         (a.bytes === b.bytes ? 0 : a.bytes < b.bytes ? -1 : 1) ||
         cmpBytes(a.t, b.t),
     );
+    // If both leaders cross just one leaf boundary, peek only that pair
+    // in term order. Keep all later probes in their original positions.
+    if (ordered[0]!.span === height + 1 && ordered[1]!.span === height + 1) {
+      const a = ordered[0]!;
+      const b = ordered[1]!;
+      Object.assign(a, yield* this.peekPostingSteps(GinGather.postingBound(a.t)));
+      Object.assign(b, yield* this.peekPostingSteps(GinGather.postingBound(b.t)));
+      if (b.runs < a.runs || (b.runs === a.runs && b.bytes < a.bytes)) {
+        ordered[0] = b;
+        ordered[1] = a;
+      }
+    }
     const driver = ordered[0]!;
     let candidates =
       driver.peeked !== null
@@ -49022,10 +49075,28 @@ export function unionPostings(postings: Uint8Array[][]): Uint8Array[] {
   return out;
 }
 
-// bytesDiff returns the entries in a that are not in b (set difference over byte strings),
-// preserving a's order — the UPDATE symmetric-difference for GIN / B-tree maintenance (gin.md §5).
-export function bytesDiff(a: Uint8Array[], b: Uint8Array[]): Uint8Array[] {
-  return a.filter((x) => !b.some((y) => bytesEq(x, y)));
+// GIN extraction emits distinct entries in prefix order. Other indexes
+// contribute at most one entry. A merge preserves both edit orders.
+function indexEntryChanges(
+  oldKeys: Uint8Array[],
+  newKeys: Uint8Array[],
+): { removals: Uint8Array[]; insertions: Uint8Array[] } {
+  const removals: Uint8Array[] = [];
+  const insertions: Uint8Array[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < oldKeys.length && j < newKeys.length) {
+    const cmp = compareBytes(oldKeys[i]!, newKeys[j]!);
+    if (cmp < 0) removals.push(oldKeys[i++]!);
+    else if (cmp > 0) insertions.push(newKeys[j++]!);
+    else {
+      i++;
+      j++;
+    }
+  }
+  while (i < oldKeys.length) removals.push(oldKeys[i++]!);
+  while (j < newKeys.length) insertions.push(newKeys[j++]!);
+  return { removals, insertions };
 }
 
 // encodePkKey is a row's PRIMARY-KEY STORAGE KEY (spec/design/encoding.md §2.3): the

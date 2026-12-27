@@ -1,0 +1,107 @@
+# skip: disk — the explicit transaction spans records and requires the same session.
+# Batched posting edits (gin.md §5.1). The five-digit prefix orders the
+# variable-width keys by n. Each row has three distinct tags and one flag.
+# requires: ddl.create_table, ddl.primary_key, ddl.gin_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, txn.explicit, query.select, query.aggregates, query.set_returning, query.gin_scan, query.gin_mutation, query.where_eq, query.order_by, query.order_by_pk_scan, types.i64, types.text, types.array, expr.text_concat, expr.arithmetic, expr.case, expr.coalesce, cast.operator, func.array, func.array_containment, resource.cost_limit
+
+statement ok
+CREATE TABLE docs (id text PRIMARY KEY, n bigint, tags bigint[], flags bigint[])
+
+statement ok
+CREATE INDEX docs_tags ON docs USING gin (tags)
+
+statement ok
+CREATE INDEX docs_flags ON docs USING gin (flags)
+
+# Seed the common tails, append through multiple windows, then fill holes
+# inside runs. The repeated 9 contributes just one posting per row.
+statement ok
+INSERT INTO docs VALUES ('100011',1,'{9,9,7,11}','{1}'), ('100022',2,'{9,9,8,12}','{1}')
+
+# max_cost: 1000000
+statement ok
+INSERT INTO docs
+SELECT (10000 + g)::text || (g % 17)::text, g,
+       ARRAY[9::bigint,9::bigint,(CASE WHEN g % 2 = 1 THEN 7 ELSE 8 END)::bigint,(10 + g % 17)::bigint],
+       '{1}'::bigint[]
+FROM generate_series(3,2049) g WHERE g % 10 <> 0
+
+# max_cost: 1000000
+statement ok
+INSERT INTO docs
+SELECT (10000 + g)::text || (g % 17)::text, g,
+       ARRAY[9::bigint,9::bigint,8::bigint,(10 + g % 17)::bigint], '{1}'::bigint[]
+FROM generate_series(10,2040,10) g
+
+query II nosort
+SELECT count(*), sum(n)::bigint FROM docs WHERE tags @> '{9}'::bigint[]
+----
+2049
+2100225
+
+statement ok
+BEGIN
+
+# Removing 1,025 odd keys empties the runs of tag 7 and punches holes in
+# the shared runs. The last window holds three tags and one flag.
+# max_cost: 1000000
+statement ok
+DELETE FROM docs WHERE tags @> '{7}'::bigint[]
+
+query I nosort
+SELECT count(*) FROM docs WHERE tags @> '{7}'::bigint[]
+----
+0
+
+query II nosort
+SELECT count(*), sum(n)::bigint FROM docs WHERE tags @> '{9}'::bigint[]
+----
+1024
+1049600
+
+query II nosort
+SELECT count(*), sum(n)::bigint FROM docs WHERE COALESCE(tags,tags) @> '{9}'::bigint[]
+----
+1024
+1049600
+
+query II nosort
+SELECT count(*), sum(n)::bigint FROM docs WHERE flags @> '{1}'::bigint[]
+----
+1024
+1049600
+
+# Exactly two removal windows and one addition window. Keep tag 9.
+# max_cost: 1000000
+statement ok
+UPDATE docs SET tags = '{9,50,50}'::bigint[] WHERE tags @> '{8}'::bigint[]
+
+query I nosort
+SELECT count(*) FROM docs WHERE tags @> '{8}'::bigint[]
+----
+0
+
+query II nosort
+SELECT count(*), sum(n)::bigint FROM docs WHERE tags @> '{9,50}'::bigint[]
+----
+1024
+1049600
+
+statement ok
+ROLLBACK
+
+query II nosort
+SELECT count(*), sum(n)::bigint FROM docs WHERE tags @> '{7}'::bigint[]
+----
+1025
+1050625
+
+query II nosort
+SELECT count(*), sum(n)::bigint FROM docs WHERE flags @> '{1}'::bigint[]
+----
+2049
+2100225
+
+query I nosort
+SELECT count(*) FROM docs WHERE tags @> '{50}'::bigint[]
+----
+0

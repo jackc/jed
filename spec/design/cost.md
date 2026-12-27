@@ -33,7 +33,9 @@ of kernel, capture, residency or spill. Use the weights in schedule.toml.
 - Charge `row_write` for each logical row mutation before applying a batch.
   Count inserted, updated and deleted rows once, including MERGE actions.
   A skipped conflict incurs no write charge. Ordinary index maintenance
-  is included in the base price. Incremental GiST work is separate.
+  is included in the base price. Batched GIN edits check the meter at
+  window boundaries ([gin.md §5.1](gin.md)). The number of intermediate
+  encodings or tree rewrites adds no units. Incremental GiST work is separate.
   Commit and durability remain outside this deterministic charge.
 - For length(text) and length(bpchar) charge one value_block per eight
   complete UTF-8 bytes before trimming. For non-null array containment or
@@ -915,7 +917,10 @@ A GIN-bounded scan accrues, in place of the full-scan block:
   the ordered index. A union (`&&`, `<@` — whose last term is the empty item, gin.md §4 — `?|`) or
   a single-term gather reads each term's prefix range
   whole. An intersection of two or more terms (`@>`, array `=`, `?&`) first peeks every term whose
-  posting range lies in one leaf (charging that path), reads only the shortest list whole, then probes
+  posting range lies in one leaf. If the two shortest spans both equal
+  height + 1, peek just those first two terms instead ([gin.md §6.2](gin.md)).
+  Charge the overlapping nodes on every peek and reuse the driver's
+  range without charging its pages again. Decode the driver, then probe
   each other term at the surviving candidates, charging the nodes each leaf group's run range overlaps
   (its root-to-leaf path when the group's runs share a leaf), and stops once none survive (the
   skip-scan, gin.md §6.2). A posting is a storage key inside a run record (gin.md §4.5), so one leaf

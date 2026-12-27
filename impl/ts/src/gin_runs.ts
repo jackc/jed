@@ -18,6 +18,10 @@ import type { TableStore } from "./storage.ts";
 // (gin.md §4.5). A run of one storage key may be longer.
 export const GIN_RUN_MAX_BYTES = 64;
 
+// Posting order and window boundaries are part of the tree shape (gin.md §5.1).
+export const GIN_BATCH_MIN = 64;
+export const GIN_BATCH_MAX = 1024;
+
 function corrupt(): Error {
   return engineError("data_corrupted", "a GIN posting run is malformed");
 }
@@ -65,22 +69,27 @@ export function ginEncodeRun(term: Uint8Array, keys: Uint8Array[]): Uint8Array {
   return out;
 }
 
-// Append the ascending storage keys of one run. A malformed run is XX001.
-// A posting scan can append successive runs to a single list, while each
-// run still uses its own last key as the first prefix source.
+// The body follows the uncompressed maximum. A malformed run is XX001.
+function runBodyStart(termLen: number, run: Uint8Array): number {
+  const n = run.length;
+  if (n < termLen + 3) throw corrupt();
+  const bodyLen = (run[n - 2]! << 8) | run[n - 1]!;
+  const lastEnd = n - 2 - bodyLen;
+  if (lastEnd <= termLen) throw corrupt();
+  return lastEnd;
+}
+
+// Append the ascending storage keys of one run. A posting scan can append
+// successive runs to a single list, while each run still uses its own last
+// key as the first prefix source.
 export function ginDecodeRun(
   termLen: number,
   run: Uint8Array,
   keys: Uint8Array[] = [],
 ): Uint8Array[] {
-  const n = run.length;
-  if (n < termLen + 3) throw corrupt();
-  const bodyLen = (run[n - 2]! << 8) | run[n - 1]!;
-  const bodyEnd = n - 2;
-  const lastEnd = bodyEnd - bodyLen;
-  if (lastEnd <= termLen) throw corrupt();
+  const lastEnd = runBodyStart(termLen, run);
   const last = run.subarray(termLen, lastEnd);
-  const body = run.subarray(lastEnd, bodyEnd);
+  const body = run.subarray(lastEnd, run.length - 2);
   const first = keys.length;
   const cur = { at: 0 };
   let prev = last;
@@ -142,6 +151,20 @@ export function ginRunPostings(run: Uint8Array): number {
   return count;
 }
 
+// In a multi-posting run that fits 64 bytes, no reconstructed key can
+// exceed 64 bytes, and each shared/suffix length fits a single byte.
+function fitsRun(termLen: number, keys: Uint8Array[], start: number, end: number): boolean {
+  let prev = keys[end - 1]!;
+  let size = termLen + prev.length + 2;
+  for (let i = start; i < end - 1; i++) {
+    const key = keys[i]!;
+    if (size > GIN_RUN_MAX_BYTES || key.length > GIN_RUN_MAX_BYTES) return false;
+    size += 2 + key.length - sharedPrefix(prev, key);
+    prev = key;
+  }
+  return size <= GIN_RUN_MAX_BYTES;
+}
+
 // ginPackRuns is the runs of term over ascending, distinct keys, packed greedily: a run takes each
 // next key while its key stays within GIN_RUN_MAX_BYTES (a from-scratch build, gin.md §4.5).
 export function ginPackRuns(term: Uint8Array, keys: Uint8Array[]): Uint8Array[] {
@@ -149,11 +172,7 @@ export function ginPackRuns(term: Uint8Array, keys: Uint8Array[]): Uint8Array[] 
   let start = 0;
   while (start < keys.length) {
     let end = start + 1;
-    while (
-      end < keys.length &&
-      ginEncodeRun(term, keys.slice(start, end + 1)).length <= GIN_RUN_MAX_BYTES
-    )
-      end++;
+    while (end < keys.length && fitsRun(term.length, keys, start, end + 1)) end++;
     runs.push(ginEncodeRun(term, keys.slice(start, end)));
     start = end;
   }
@@ -225,8 +244,14 @@ function runBeforeSteps(
   return store.firstKeySteps(b, true);
 }
 
-function* replaceRunSteps(store: TableStore, old: Uint8Array, runs: Uint8Array[]): Steps<void> {
-  yield* store.removeSteps(old);
+function* replaceRunSteps(
+  store: TableStore,
+  old: Uint8Array,
+  runs: Uint8Array[],
+  unstage = true,
+): Steps<void> {
+  if (unstage) yield* store.removeSteps(old);
+  else yield* store.deleteUnstagedSteps(old);
   // The replacement maxima are strictly between the neighbouring runs.
   for (const r of runs) yield* store.putSteps(r, []);
 }
@@ -256,16 +281,7 @@ export function* ginInsertSteps(
   key: Uint8Array,
 ): Steps<boolean> {
   const run = yield* ginRunAtOrAfterSteps(store, term, key);
-  if (run !== null) {
-    const keys = ginDecodeRun(term.length, run);
-    const { at, found } = searchKeys(keys, key);
-    if (found) return false;
-    keys.splice(at, 0, key.slice());
-    const runs: Uint8Array[] = [];
-    splitRuns(term, keys, runs);
-    yield* replaceRunSteps(store, run, runs);
-    return true;
-  }
+  if (run !== null) return yield* insertIntoRunSteps(store, term, key, run);
   const prev = yield* runBeforeSteps(store, term, key);
   if (prev !== null) {
     const keys = ginDecodeRun(term.length, prev);
@@ -277,6 +293,22 @@ export function* ginInsertSteps(
     }
   }
   return yield* store.insertSteps(ginEncodeRun(term, [key.slice()]), []);
+}
+
+function* insertIntoRunSteps(
+  store: TableStore,
+  term: Uint8Array,
+  key: Uint8Array,
+  run: Uint8Array,
+): Steps<boolean> {
+  const keys = ginDecodeRun(term.length, run);
+  const { at, found } = searchKeys(keys, key);
+  if (found) return false;
+  keys.splice(at, 0, key);
+  const runs: Uint8Array[] = [];
+  splitRuns(term, keys, runs);
+  yield* replaceRunSteps(store, run, runs);
+  return true;
 }
 
 // Common case: a short run of equal-width keys. Decode into one bounded
@@ -356,10 +388,20 @@ export function* ginRemoveSteps(
 ): Steps<boolean> {
   const run = yield* ginRunAtOrAfterSteps(store, term, key);
   if (run === null) return false;
+  return yield* removeFromRunSteps(store, term, key, run, true);
+}
+
+function* removeFromRunSteps(
+  store: TableStore,
+  term: Uint8Array,
+  key: Uint8Array,
+  run: Uint8Array,
+  unstage: boolean,
+): Steps<boolean> {
   const edited = removeFixedRun(term, run, key);
   if (edited === null) return false;
   if (edited !== undefined) {
-    yield* replaceRunSteps(store, run, [edited]);
+    yield* replaceRunSteps(store, run, [edited], unstage);
     return true;
   }
   const keys = ginDecodeRun(term.length, run);
@@ -368,7 +410,7 @@ export function* ginRemoveSteps(
   keys.splice(at, 1);
   const runs: Uint8Array[] = [];
   if (keys.length > 0) splitRuns(term, keys, runs);
-  yield* replaceRunSteps(store, run, runs);
+  yield* replaceRunSteps(store, run, runs, unstage);
   return true;
 }
 
@@ -430,6 +472,144 @@ export function indexEntryRemoveSteps(
 // sortIndexEntries sorts entries by key (then storage-key length), the build order.
 export function sortIndexEntries(entries: IndexEntry[]): void {
   entries.sort((a, b) => compareBytes(a.key, b.key) || a.skeyLen - b.skeyLen);
+}
+
+// Phase-two GIN maintenance owns the prepared keys. Sort only a bounded
+// window of references. The last short window keeps the scalar edit order.
+export function* ginBatchSteps(
+  store: TableStore,
+  entries: IndexEntry[],
+  edit: "insert" | "remove",
+  meter: Meter,
+): Steps<boolean> {
+  for (let start = 0; start < entries.length; start += GIN_BATCH_MAX) {
+    meter.guard();
+    const window =
+      entries.length <= GIN_BATCH_MAX ? entries : entries.slice(start, start + GIN_BATCH_MAX);
+    if (window.length < GIN_BATCH_MIN) {
+      for (const e of window) {
+        if (shouldCooperate()) yield COOPERATE;
+        if (edit === "remove") yield* indexEntryRemoveSteps(store, "gin", e.key, e.skeyLen, meter);
+        else if (!(yield* indexEntryInsertSteps(store, "gin", e.key, e.skeyLen, meter)))
+          return false;
+      }
+      continue;
+    }
+    sortIndexEntries(window);
+    // A sorted removal window never sees a replacement it made. If there
+    // were no pending writes, none of the old runs can return staged bytes.
+    const unstage = store.hasStaging();
+    for (let i = 0; i < window.length; ) {
+      const first = window[i]!;
+      const term = first.key.subarray(0, first.key.length - first.skeyLen);
+      let end = i + 1;
+      while (end < window.length) {
+        const next = window[end]!;
+        if (
+          next.key.length - next.skeyLen !== term.length ||
+          sharedPrefix(term, next.key) !== term.length
+        )
+          break;
+        end++;
+      }
+      const bound = ginTermBound(term);
+      while (i < end) {
+        if (shouldCooperate()) yield COOPERATE;
+        meter.guard();
+        const entry = window[i]!.key;
+        bound.lo = entry;
+        const run = yield* store.firstKeySteps(bound, false);
+        if (run === null) {
+          if (edit === "insert" && !(yield* appendTailSteps(store, term, window, i, end, meter)))
+            return false;
+          i = end;
+        } else if (edit === "insert") {
+          // Interior splits affect the next insertion, so do each in order.
+          if (!(yield* insertIntoRunSteps(store, term, entry.subarray(term.length), run)))
+            return false;
+          i++;
+        } else {
+          // A malformed maximum could be a prefix of the request and
+          // satisfy the seek only because the body bytes follow it.
+          const maximum = run.subarray(0, runBodyStart(term.length, run));
+          const from = i;
+          while (i < end && compareBytes(window[i]!.key, maximum) <= 0) i++;
+          if (from === i) throw corrupt();
+          if (i === from + 1)
+            yield* removeFromRunSteps(store, term, entry.subarray(term.length), run, unstage);
+          else yield* subtractRunSteps(store, term, run, window, from, i, unstage);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// Validate the entire run, then merge the sorted requests against its
+// postings. Keep survivors in the same buffer, including across missing keys.
+function* subtractRunSteps(
+  store: TableStore,
+  term: Uint8Array,
+  run: Uint8Array,
+  entries: IndexEntry[],
+  i: number,
+  end: number,
+  unstage: boolean,
+): Steps<void> {
+  const keys = ginDecodeRun(term.length, run);
+  let kept = 0;
+  let request = entries[i]!.key.subarray(term.length);
+  for (const key of keys) {
+    while (i < end && compareBytes(request, key) < 0) {
+      if (++i < end) request = entries[i]!.key.subarray(term.length);
+    }
+    if (i === end || compareBytes(request, key) !== 0) keys[kept++] = key;
+  }
+  if (kept === keys.length) return;
+  keys.length = kept;
+  const runs: Uint8Array[] = [];
+  if (kept) splitRuns(term, keys, runs);
+  yield* replaceRunSteps(store, run, runs, unstage);
+}
+
+// Every remaining key of this term exceeds its old maximum. Grow the
+// existing tail if it fits, then publish each new run only when complete.
+function* appendTailSteps(
+  store: TableStore,
+  term: Uint8Array,
+  entries: IndexEntry[],
+  start: number,
+  end: number,
+  meter: Meter,
+): Steps<boolean> {
+  let tail = yield* store.firstKeySteps(
+    { lo: term, loInc: true, hi: entries[start]!.key, hiInc: false },
+    true,
+  );
+  const keys = tail === null ? [] : ginDecodeRun(term.length, tail);
+  let i = start;
+  while (i < end) {
+    if (shouldCooperate()) yield COOPERATE;
+    meter.guard();
+    const oldCount = keys.length;
+    while (i < end) {
+      const key = entries[i]!.key.subarray(term.length);
+      if (keys.length && compareBytes(keys[keys.length - 1]!, key) === 0) return false;
+      keys.push(key);
+      if (keys.length > 1 && !fitsRun(term.length, keys, 0, keys.length)) {
+        keys.pop();
+        break;
+      }
+      i++;
+    }
+    if (keys.length > oldCount) {
+      if (tail !== null) yield* store.removeSteps(tail);
+      if (!(yield* store.insertSteps(ginEncodeRun(term, keys), []))) return false;
+    }
+    tail = null;
+    keys.length = 0;
+  }
+  return true;
 }
 
 // indexBuildInsert fills an empty index store from its complete entry list, sorted by entry key

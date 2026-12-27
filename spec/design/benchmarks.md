@@ -2692,9 +2692,17 @@ exercises lossy rechecks, where only a fraction of candidates survive.
 (`gin_delete`) with one primary-key deletion (`gin_delete_pk`) and all
 matches of one tag (`gin_delete_tag`). The latter revisits leaves and
 edits thousands of postings. `gin_update_pk` exercises removal and
-reinsertion on a single row. Each case uses the same 200,000-row table,
+reinsertion on a single row. `gin_update_tag` uses the one-tag deletion's
+bindings and replaces each matching array with two new tags.
+`gin_insert_batch` adds 1,024 rows to an existing index, both extending
+posting lists and creating new ones. Compare these larger writes with
+the primary-key cases to distinguish batched maintenance from per-row
+overhead. Each case uses the same 200,000-row table,
 one statement per transaction and rollback. These measure statement
 execution with rollback and exclude commit and subsequent cleanup.
+`gin_skip_after_insert` times a dense intersection after loading an
+already indexed 3,000-row table. It detects read regressions from
+changes to posting order and leaf boundaries (gin_skip_scan.test).
 
 **Covering GIN plan selection.** `gin_covering_common`,
 `gin_covering_common_recheck`, `gin_covering_rare` and `gin_empty_contains` use the same

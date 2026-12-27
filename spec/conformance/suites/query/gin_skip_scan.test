@@ -3,7 +3,8 @@
 # bytes) and probes each other term at the surviving candidates in leaf-sized bounded scans, stopping
 # once none survive. The rows are the plain intersection (oracle-clean); the `# cost:` assertions pin
 # the term order, the leaf grouping, and the early stop cross-core (CLAUDE.md §8), and are far below
-# reading every list whole when one term is common.
+# reading every list whole when one term is common. The batch INSERT below fixes the leaf
+# boundaries through the posting windows in gin.md §5.1.
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_scan, query.gin_jsonb_ops, dml.insert, dml.insert_select, query.select, query.aggregates, query.set_returning, types.i64, types.array, cast.operator, types.jsonb, func.array_containment, func.jsonb_contains, func.json_builders, expr.arithmetic, resource.cost_metering
 
@@ -28,21 +29,22 @@ SELECT count(*) FROM s WHERE tags @> '{0,1050}'::i64[]
 30
 
 # two selective terms: the rarer drives, the other is probed
-# cost: 382
+# cost: 383
 query I nosort
 SELECT count(*) FROM s WHERE tags @> '{3,1050}'::i64[]
 ----
 5
 
-# dense candidates: term 3 drives (~1/7 of the rows) and term 0 is probed leaf by leaf
-# cost: 27893
+# Both lists now straddle a leaf boundary. Peeking breaks the span tie.
+# Term 3 drives (429 rows) and term 0 is probed leaf by leaf.
+# cost: 27897
 query I nosort
 SELECT count(*) FROM s WHERE tags @> '{0,3}'::i64[]
 ----
 429
 
 # an absent term has the smallest span and an empty list: nothing else is read
-# cost: 5
+# cost: 3
 query I nosort
 SELECT count(*) FROM s WHERE tags @> '{0,3,99999}'::i64[]
 ----
@@ -55,7 +57,7 @@ SELECT count(*) FROM s WHERE doc @> '{"n": 7, "all": true}'
 ----
 60
 
-# cost: 117009
+# cost: 117012
 query I nosort
 SELECT count(*) FROM s WHERE doc ?& '{n,all}'
 ----

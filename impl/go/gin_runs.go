@@ -3,6 +3,7 @@ package jed
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"sort"
 )
 
@@ -225,16 +226,7 @@ func ginInsert(store *tableStore, term, key []byte) (bool, error) {
 		return false, err
 	}
 	if run != nil {
-		keys, err := ginDecodeRun(len(term), run)
-		if err != nil {
-			return false, err
-		}
-		at, found := ginSearchKeys(keys, key)
-		if found {
-			return false, nil
-		}
-		keys = append(keys[:at], append([][]byte{append([]byte{}, key...)}, keys[at:]...)...)
-		return true, ginReplaceRun(store, run, ginSplitRuns(term, keys, nil))
+		return ginInsertInRun(store, term, key, run)
 	}
 	prev, err := ginRunBefore(store, term, key)
 	if err != nil {
@@ -251,6 +243,19 @@ func ginInsert(store *tableStore, term, key []byte) (bool, error) {
 		}
 	}
 	return store.Insert(ginEncodeRun(term, [][]byte{key}), nil)
+}
+
+func ginInsertInRun(store *tableStore, term, key, run []byte) (bool, error) {
+	keys, err := ginDecodeRun(len(term), run)
+	if err != nil {
+		return false, err
+	}
+	at, found := ginSearchKeys(keys, key)
+	if found {
+		return false, nil
+	}
+	keys = slices.Insert(keys, at, key)
+	return true, ginReplaceRun(store, run, ginSplitRuns(term, keys, nil))
 }
 
 // ginRemove removes the posting (term, key) (gin.md §4.5): its run loses the key, and an emptied run
@@ -274,12 +279,16 @@ func ginRemove(store *tableStore, term, key []byte) (bool, error) {
 		return false, nil
 	}
 	keys = append(keys[:at], keys[at+1:]...)
+	return true, ginReplaceSurvivors(store, run, term, keys)
+}
+
+func ginReplaceSurvivors(store *tableStore, run, term []byte, keys [][]byte) error {
 	var replacement [1][]byte
 	runs := replacement[:0]
 	if len(keys) > 0 {
 		runs = ginSplitRuns(term, keys, runs)
 	}
-	return true, ginReplaceRun(store, run, runs)
+	return ginReplaceRun(store, run, runs)
 }
 
 // indexEntry is one logical index entry with the length of its storage-key suffix.

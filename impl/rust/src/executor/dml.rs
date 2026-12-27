@@ -3,6 +3,10 @@
 //! execute_update (two-phase, PK re-keying), and RETURNING projection — as Engine methods.
 
 use super::*;
+use crate::gin_runs::{
+    MIN_BATCH as GIN_MIN_BATCH, gin_insert_batch, gin_remove_batch, gin_should_batch_update,
+    gin_update_batch,
+};
 
 #[inline]
 fn single_values_insert_eligible(candidate_count: usize, has_conflict: bool) -> bool {
@@ -1847,6 +1851,12 @@ impl Engine {
         }
         for (k, def) in indexes.iter().enumerate() {
             let istore = self.index_store_mut_scoped(db_scope, table, &def.name);
+            if def.kind == IndexKind::Gin && index_inserts[k].len() >= GIN_MIN_BATCH {
+                if !gin_insert_batch(istore, &mut index_inserts[k], meter)? {
+                    return Err(EngineError::unique_violation(&relation, &def.name));
+                }
+                continue;
+            }
             for (ek, skey_len) in index_inserts[k].drain(..) {
                 if !index_entry_insert(istore, def.kind, ek, skey_len, meter)? {
                     // A cross-sub-statement unique-index collision under the read pin (as above).
@@ -4462,6 +4472,10 @@ impl Engine {
                 istore.remove_keys(&to_remove[kx], &mut meter)?;
                 continue;
             }
+            if def.kind == IndexKind::Gin && to_remove[kx].len() >= GIN_MIN_BATCH {
+                gin_remove_batch(istore, &mut to_remove[kx], &meter)?;
+                continue;
+            }
             for (ek, skey_len) in &to_remove[kx] {
                 index_entry_remove(istore, def.kind, ek, *skey_len, &mut meter)?;
             }
@@ -5269,16 +5283,28 @@ impl Engine {
                     self.index_entries(&tcolumns, &col_types, &colls, rindex, old_key, old_row)?;
                 let new_eks =
                     self.index_entries(&tcolumns, &col_types, &colls, rindex, new_key, new_row)?;
-                let removals: Vec<(Vec<u8>, usize)> = old_eks
-                    .iter()
-                    .filter(|e| !new_eks.contains(*e))
-                    .map(|e| (e.clone(), old_key.len()))
-                    .collect();
-                let insertions: Vec<(Vec<u8>, usize)> = new_eks
-                    .iter()
-                    .filter(|e| !old_eks.contains(*e))
-                    .map(|e| (e.clone(), new_key.len()))
-                    .collect();
+                // Both entry sets are sorted. Walk them together so a
+                // large array change needs no quadratic membership scans.
+                let mut old = old_eks.into_iter().peekable();
+                let mut new = new_eks.into_iter().peekable();
+                let mut removals = Vec::new();
+                let mut insertions = Vec::new();
+                while let (Some(a), Some(b)) = (old.peek(), new.peek()) {
+                    match a.cmp(b) {
+                        std::cmp::Ordering::Less => {
+                            removals.push((old.next().unwrap(), old_key.len()));
+                        }
+                        std::cmp::Ordering::Greater => {
+                            insertions.push((new.next().unwrap(), new_key.len()));
+                        }
+                        std::cmp::Ordering::Equal => {
+                            old.next();
+                            new.next();
+                        }
+                    }
+                }
+                removals.extend(old.map(|e| (e, old_key.len())));
+                insertions.extend(new.map(|e| (e, new_key.len())));
                 if !removals.is_empty() || !insertions.is_empty() {
                     index_moves[k].push((removals, insertions));
                 }
@@ -5323,8 +5349,23 @@ impl Engine {
                     ));
                 }
             }
-            for (k, def) in indexes.iter().enumerate() {
-                let istore = self.index_store_mut_scoped(upd.db.as_deref(), &upd.table, &def.name);
+        } else {
+            for (key, _, row, _) in &mut updates {
+                store.replace(key, take_row(row))?;
+            }
+        }
+        for (k, def) in indexes.iter().enumerate() {
+            let istore = self.index_store_mut_scoped(upd.db.as_deref(), &upd.table, &def.name);
+            if def.kind == IndexKind::Gin && gin_should_batch_update(&index_moves[k]) {
+                if !gin_update_batch(istore, &mut index_moves[k], &meter)? {
+                    if pk_changed {
+                        return Err(EngineError::unique_violation(&relation, &def.name));
+                    }
+                    return Err(EngineError::data_corrupted(
+                        "index entry keys are unique (storage-key suffix)",
+                    ));
+                }
+            } else if pk_changed {
                 for (removals, _) in &index_moves[k] {
                     for (old_ek, skey_len) in removals {
                         index_entry_remove(istore, def.kind, old_ek, *skey_len, &mut meter)?;
@@ -5344,13 +5385,7 @@ impl Engine {
                         }
                     }
                 }
-            }
-        } else {
-            for (key, _, row, _) in &mut updates {
-                store.replace(key, take_row(row))?;
-            }
-            for (k, def) in indexes.iter().enumerate() {
-                let istore = self.index_store_mut_scoped(upd.db.as_deref(), &upd.table, &def.name);
+            } else {
                 for (removals, insertions) in index_moves[k].drain(..) {
                     for (old_ek, skey_len) in removals {
                         index_entry_remove(istore, def.kind, &old_ek, skey_len, &mut meter)?;

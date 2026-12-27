@@ -345,6 +345,7 @@
 #              batches; `@>` / `&&` / `= ANY` through the maintained runs vs `<@` full scans, against
 #              by-construction counts and sums. Check non-covering windows after rechecks, too.
 #              Delete a packed array's sole outlier and a scattered tag from a narrow bigint table.
+#              Batch a retagging and a selective delete, then probe surviving and removed terms.
 #   gin_text — GIN over text[] (gin.md §4.2): `tags @> Q` / `k = ANY(tags)` gather through each element's
 #              C text key cut at 128 bytes (long elements sharing a prefix share a term); the
 #              equivalent `Q <@ COALESCE(tags, tags)` / `ARRAY[k] <@ COALESCE(tags, tags)` are NOT GIN-accelerated (full scan). Both
@@ -4717,7 +4718,11 @@ def gen_gin_skip(seed)
     [rng.rand(0...a), rng.rand(0...c) + 100],
     [0, rng.rand(0...a), rng.rand(0...c) + 100, rng.rand(0...b) + 1000],
     [rng.rand(0...a), rng.rand(0...b) + 1000],
-    [0, rng.rand(0...a), 99_999] # an absent term
+    [0, rng.rand(0...a), 99_999], # an absent term
+    # The frequent list can cross a leaf boundary and tie the common
+    # list on span. Exercise a nonempty pair and a subsequent probe.
+    [1, 0],
+    [1, 0, 100 + k % c]
   ]
   queries.each do |q|
     hits = (1..n).select { |g| (q - tags.call(g)).empty? }
@@ -4751,7 +4756,7 @@ end
 
 # --- scenario: GIN posting runs under churn (maintained runs vs <@ full scan) --------------------
 # A GIN entry tree stores each term's postings as front-coded runs (spec/design/gin.md §4.5) that
-# maintenance edits one run at a time: inserts split a full run, deletes shrink or empty one, and an
+# maintenance edits or removes: inserts split a full run, deletes shrink or empty one, and an
 # UPDATE moves a row's postings between terms. The table is loaded in a scattered key order (so most
 # inserts land inside existing runs, not at a term's end), then churned by DELETE / UPDATE / INSERT
 # batches; afterwards the GIN-bounded `@>` / `&&` / `= ANY` and the equivalent `<@`-spelled full scans
@@ -4821,15 +4826,16 @@ def gen_gin_runs(seed)
     end
   end
 
-  # Packed leaves hold more than 256 rows. Removing the sole outlier
-  # narrows the offsets. Scattered removals then edit the shared runs.
+  # Append through multiple posting windows. Packed leaves hold more than
+  # 256 rows. Removing the sole outlier narrows the offsets.
   outlier = rng.rand(1..8)
   drop = rng.rand(0...16)
   stmt(out, "CREATE TABLE packed (id bigint PRIMARY KEY, tags bigint[])")
+  stmt(out, "CREATE INDEX packed_gin ON packed USING gin (tags)")
+  out << "# max_cost: 1000000"
   stmt(out, "INSERT INTO packed SELECT g, CASE WHEN g = #{outlier} THEN '{16,4095}'::bigint[] " \
             "WHEN g % 17 = 0 THEN NULL WHEN g % 31 = 0 THEN '{}'::bigint[] " \
             "ELSE ARRAY[16::bigint, (g % 16)::bigint] END FROM generate_series(1,2048) AS g")
-  stmt(out, "CREATE INDEX packed_gin ON packed USING gin (tags)")
   [4095, drop].each do |term|
     out << "# max_cost: 1000000"
     stmt(out, "DELETE FROM packed WHERE tags @> '{#{term}}'::bigint[]")
@@ -4841,6 +4847,27 @@ def gen_gin_runs(seed)
   ["tags", "COALESCE(tags, tags)"].each do |col|
     q(out, "II", "SELECT count(*), sum(id) FROM packed WHERE #{col} @> '{16}'::bigint[]",
       [present.size.to_s, present.sum.to_s])
+  end
+
+  # One shared tag survives UPDATE. Replace the second tag and add another
+  # shared tag, then remove most postings with holes left by the residual.
+  stride = rng.rand(4..9)
+  keep = rng.rand(0...stride)
+  out << "# max_cost: 1000000"
+  stmt(out, "UPDATE packed SET tags = ARRAY[16::bigint,17::bigint,20 + id % 16] WHERE tags @> '{16}'::bigint[]")
+  out << "# max_cost: 1000000"
+  stmt(out, "DELETE FROM packed WHERE tags @> '{17}'::bigint[] AND id % #{stride} <> #{keep}")
+  present.select! { |id| id % stride == keep }
+  residue = present.sample(random: rng) % 16
+  # A covering projection exposes stale postings that a base-row recheck
+  # would discard. Compare the keys with the full scan and our model.
+  probes = { 16 => present, 17 => present, residue => [],
+             20 + residue => present.select { |id| id % 16 == residue } }
+  probes.each do |tag, hits|
+    ["tags", "COALESCE(tags, tags)"].each do |col|
+      out << "# max_cost: 1000000"
+      q(out, "I", "SELECT id FROM packed WHERE #{col} @> '{#{tag}}'::bigint[] ORDER BY id", hits.map(&:to_s))
+    end
   end
   out.join("\n") + "\n"
 end

@@ -557,8 +557,8 @@ collation realign) packs each term's sorted storage keys **greedily**: a run tak
 its key stays within 64 bytes. Runs are inserted in key order, so the from-scratch tree is a function
 of the posting set, and that is the image the golden fixtures pin.
 
-**Maintenance.** Each posting insert or removal edits one run, in the statement's existing entry
-order (§5):
+**Maintenance.** An individual insert or removal edits one run. Section 5
+specifies how bulk statements combine these edits.
 
 - **Insert `(term, k)`.** The run at or after `term ‖ k` takes `k` (its `last` is larger, so `k` lands
   inside it); if the run now exceeds 64 bytes it is split into its first `⌈n/2⌉` keys and the rest,
@@ -577,7 +577,7 @@ of the removed key uses its new predecessor. The output must be the
 canonical encoding of the survivors. Keep the ordinary split and empty-run
 rules. A replacement for a valid run has a unique key by construction,
 so an insertion may omit a separate existence probe. Keep the same
-remove-then-insert tree edits, staging, page accounting and limit checks.
+remove-then-insert tree edits for each replacement, staging, page accounting and limit checks.
 
 Each edit costs one run (at most 64 bytes plus one key) regardless of the posting list's length, so
 maintenance stays bounded per posting. The layout depends on the statement history, as a B-tree's
@@ -653,11 +653,49 @@ generalized from **one** entry per row to **a set**:
   `(term ‖ storage_key)` entry set is part of the byte contract: it fixes the built GIN
   tree's shape, and therefore the committed pages, across cores (CLAUDE.md §8).
 
-Maintenance work is **unmetered**, like ordered-index maintenance ([cost.md §3](cost.md)
-"What is NOT metered"); the *build scan* of `CREATE INDEX` is metered. Indexed array values
-may be large/compressed/external (unlike the fixed-width ordered keys), so maintenance can
-fault a value's overflow chain to read its elements — the read is part of the (unmetered)
-write phase, deterministic, and cannot fail.
+### 5.1 Bounded posting edits
+
+The phase-two order below is a compatibility pin. It improves locality
+and avoids repeatedly rewriting and staging the same run. Reordering can
+change the tree shape and subsequent scan costs. It does not change the
+record format. Apply it identically in memory and on disk, with or without
+resource limits and instrumentation.
+
+- Use the prepared entry list of each GIN index separately for DELETE and
+  ordinary batch INSERT. For UPDATE with **at least 64 removals or at
+  least 64 additions** on an index, apply all its removals before its
+  additions, even when the primary key is unchanged. Use the batched
+  order for both lists. Keep the existing edit order for smaller updates,
+  for INSERT and DELETE lists below 64 entries, and for
+  mixed actions (MERGE and conflict handling), index builds and rewrites.
+- Form consecutive windows of 1,024 entries in the existing input order
+  (statement row order, then that row's ordered entry set or difference).
+  Process a window of fewer than 64 entries as individual edits in source
+  order. Otherwise sort the window by unsigned bytes of the complete entry
+  key, including the column tag if present. The posting prefix and storage
+  key are self-delimiting. Never reorder the base rows, other indexes,
+  validation or RETURNING. No sorting or grouping crosses a window.
+- For removals, seek the first run at or after the next entry. Combine all
+  adjacent requests of that term through the run maximum. Validate the
+  entire run, subtract the requested keys and replace it once using §4.5,
+  including promotion of a new maximum, splitting if necessary and deletion
+  if empty. Ignore absent postings, leaving a wholly unchanged run alone.
+- For additions, preserve §4.5 insertion and split order within the sorted
+  window. When the remaining keys of a term append beyond its last posting,
+  fill the existing tail greedily and pack the rest greedily, writing each
+  finished run once. Leave an unchanged tail in place. An earlier run is
+  never reopened. Keep duplicate detection and error handling.
+- Reuse the existing prepared keys. Scratch references and sort work are
+  bounded by one window plus one run. Check cancellation and the meter
+  at the start of each window (including a short final window) and during
+  long edit loops. Stage only runs actually written, using the normal
+  pending-write accounting ([memory.md §7](memory.md)).
+  A statement error discards the entire working change.
+
+Ordinary GIN maintenance is included in the logical `row_write` charge
+([cost.md §3](cost.md)). This includes reading the elements of large,
+compressed or external arrays, which may require following an overflow
+chain. Physical run rewrites carry no separate cost.
 
 ## 6. The planner: GIN-bounded scans (SELECT, UPDATE, DELETE)
 
@@ -810,7 +848,15 @@ gather is, for distinct query terms `t₁ … t_k` (`k ≥ 2`):
    minimum span, so a term whose range lies in **one leaf** (span = height) is **peeked**: its range is
    read, charging that path as `page_read` (no `gin_entry`), and its run-record count and total run
    bytes become its finer measure. Terms are ordered by ascending span, then run count, then run bytes
-   (a term that is not peeked sorts after every peeked term of its span), then term bytes.
+   and then term bytes.
+
+   When the first two terms both have span **height + 1**, peek just
+   those two ranges, in term byte order. A range can straddle a leaf
+   boundary even with few postings. Choosing by term bytes alone can then
+   materialize a far larger list after a bulk write. Swap the first two
+   if the second has fewer runs, breaking equal counts by fewer run bytes.
+   Keep the rest in place. Each extra peek covers at most two leaves.
+   Charge both paths as above and reuse the winning runs for the driver.
 2. **Read the driver.** The first term's posting list is read whole, as a prefix range scan, charging
    its overlap nodes as `page_read` and each decoded posting as `gin_entry`; a peeked driver's runs are
    already read and charge only their postings. Its storage keys, ascending, are the candidates `C`.
@@ -966,8 +1012,7 @@ falls back to. A **GIN-bounded `UPDATE`/`DELETE`** accrues this **same scan bloc
 + per-candidate point lookup + residual `operator_eval`), in place of its full-scan block — so
 a `DELETE … WHERE col @> Q` costs the same scan as a matching non-covering `SELECT … WHERE col @> Q`,
 minus the `row_produced` a bare mutation does not emit (a `RETURNING` clause restores it, plus
-its projection's units); the phase-2 rewrite/remove and index maintenance are **unmetered**
-writes (as for any mutation — [cost.md §3](cost.md)). `CREATE INDEX … USING gin` charges its
+its projection's units); phase two charges row_write per affected row including ordinary index maintenance ([cost.md §3](cost.md)). `CREATE INDEX … USING gin` charges its
 build scan — `page_read` × the
 table's full node count + `storage_row_read` per row (the build's touched set is the array
 column, which **can** be large, so its overflow-chain `page_read` and `value_decompress`

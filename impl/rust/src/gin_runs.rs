@@ -9,6 +9,7 @@
 //! one run at a time by the rules below, so the same statements produce the same records in every
 //! core.
 
+use crate::cost::Meter;
 use crate::error::{EngineError, Result};
 use crate::pmap::KeyBound;
 use crate::storage::TableStore;
@@ -256,16 +257,7 @@ fn replace_run(store: &mut TableStore, old: &[u8], runs: Vec<Vec<u8>>) -> Result
 /// `false` when the posting is already present.
 pub(crate) fn gin_insert(store: &mut TableStore, term: &[u8], key: &[u8]) -> Result<bool> {
     if let Some(run) = run_at_or_after(store, term, key)? {
-        let mut keys = decode_run(term.len(), &run)?;
-        let at = match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
-            Ok(_) => return Ok(false),
-            Err(at) => at,
-        };
-        keys.insert(at, key.to_vec());
-        let mut runs = Vec::new();
-        split_runs(term, &keys, &mut runs);
-        replace_run(store, &run, runs)?;
-        return Ok(true);
+        return insert_into_run(store, term, key, &run);
     }
     if let Some(run) = run_before(store, term, key)? {
         let mut keys = decode_run(term.len(), &run)?;
@@ -279,12 +271,43 @@ pub(crate) fn gin_insert(store: &mut TableStore, term: &[u8], key: &[u8]) -> Res
     store.insert(encode_run(term, &[key]), Vec::new())
 }
 
+fn insert_into_run(store: &mut TableStore, term: &[u8], key: &[u8], run: &[u8]) -> Result<bool> {
+    let mut keys = decode_run(term.len(), run)?;
+    let at = match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
+        Ok(_) => return Ok(false),
+        Err(at) => at,
+    };
+    keys.insert(at, key.to_vec());
+    let mut runs = Vec::new();
+    split_runs(term, &keys, &mut runs);
+    replace_run(store, run, runs)?;
+    Ok(true)
+}
+
 /// Remove the posting `(term, key)` (gin.md §4.5): its run loses the key, and an emptied run is
 /// removed. `false` when the posting is absent.
 pub(crate) fn gin_remove(store: &mut TableStore, term: &[u8], key: &[u8]) -> Result<bool> {
     let Some(run) = run_at_or_after(store, term, key)? else {
         return Ok(false);
     };
+    filter_run(
+        store,
+        term,
+        &run,
+        &mut Vec::with_capacity(GIN_RUN_MAX_BYTES),
+        |k| k == key,
+    )
+}
+
+/// Visit every key in order, including the maximum, before replacing a
+/// run. The batch path advances its sorted removal list during this walk.
+fn filter_run(
+    store: &mut TableStore,
+    term: &[u8],
+    run: &[u8],
+    scratch: &mut Vec<u8>,
+    mut remove: impl FnMut(&[u8]) -> bool,
+) -> Result<bool> {
     let mut runs = Vec::new();
     if run.len() <= GIN_RUN_MAX_BYTES {
         // Each front-coded posting has two varints and a nonempty
@@ -295,21 +318,16 @@ pub(crate) fn gin_remove(store: &mut TableStore, term: &[u8], key: &[u8]) -> Res
         let mut keys = [&[][..]; SLOTS];
         let mut n = 0;
         let mut found = false;
-        visit_run(
-            term.len(),
-            &run,
-            &mut Vec::with_capacity(GIN_RUN_MAX_BYTES),
-            &mut |k| {
-                if k == key {
-                    found = true;
-                } else {
-                    let dst = free.split_off_mut(..k.len()).expect("bounded run");
-                    dst.copy_from_slice(k);
-                    keys[n] = dst;
-                    n += 1;
-                }
-            },
-        )?;
+        visit_run(term.len(), run, scratch, &mut |k| {
+            if remove(k) {
+                found = true;
+            } else {
+                let dst = free.split_off_mut(..k.len()).expect("bounded run");
+                dst.copy_from_slice(k);
+                keys[n] = dst;
+                n += 1;
+            }
+        })?;
         if !found {
             return Ok(false);
         }
@@ -318,15 +336,222 @@ pub(crate) fn gin_remove(store: &mut TableStore, term: &[u8], key: &[u8]) -> Res
         }
     } else {
         // A long term or key may have a run of its own.
-        let mut keys = decode_run(term.len(), &run)?;
-        let Ok(at) = keys.binary_search_by(|k| k.as_slice().cmp(key)) else {
+        let mut keys = decode_run(term.len(), run)?;
+        let before = keys.len();
+        keys.retain(|key| !remove(key));
+        if keys.len() == before {
             return Ok(false);
-        };
-        keys.remove(at);
+        }
         if !keys.is_empty() {
             split_runs(term, &keys, &mut runs);
         }
     }
-    replace_run(store, &run, runs)?;
+    replace_run(store, run, runs)?;
+    Ok(true)
+}
+
+/// One index's prepared statement entries, in row then posting order
+/// (gin.md §5.1). The second field is the storage-key suffix length.
+type Entry = (Vec<u8>, usize);
+
+pub(crate) const MIN_BATCH: usize = 64;
+const WINDOW: usize = 1024;
+
+fn term_of((entry, len): &Entry) -> &[u8] {
+    &entry[..entry.len() - len]
+}
+
+fn key_of((entry, len): &Entry) -> &[u8] {
+    &entry[entry.len() - len..]
+}
+
+/// The row-write charge includes these edits. Keep the original entry
+/// order below the threshold, including a short final window.
+pub(crate) fn gin_remove_batch(
+    store: &mut TableStore,
+    entries: &mut [Entry],
+    meter: &Meter,
+) -> Result<()> {
+    let mut scratch = Vec::new();
+    for window in entries.chunks_mut(WINDOW) {
+        meter.checkpoint()?;
+        if window.len() < MIN_BATCH {
+            for entry in window {
+                gin_remove(store, term_of(entry), key_of(entry))?;
+            }
+            continue;
+        }
+        window.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for mut group in window.chunk_by(|a, b| term_of(a) == term_of(b)) {
+            let term = term_of(&group[0]);
+            while let Some((probe, _)) = group.first() {
+                meter.checkpoint()?;
+                let Some(run) = store.first_key_at_or_after(probe, term)? else {
+                    break;
+                };
+                // Consume all requests through this run's maximum. A
+                // missing posting contributes no change to the run.
+                let before = group.len();
+                filter_run(store, term, &run, &mut scratch, |key| {
+                    let mut hit = false;
+                    while let Some(entry) = group.first() {
+                        let request = key_of(entry);
+                        if request > key {
+                            break;
+                        }
+                        hit |= request == key;
+                        group = &group[1..];
+                    }
+                    hit
+                })?;
+                // A valid last key cannot be a proper prefix of the
+                // requested key (where the body could fool the seek).
+                if group.len() == before {
+                    return Err(corrupt());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Interior inserts retain their normal split order. Once we reach
+/// the tail, the rest of this term can only append.
+pub(crate) fn gin_insert_batch(
+    store: &mut TableStore,
+    entries: &mut [Entry],
+    meter: &Meter,
+) -> Result<bool> {
+    for window in entries.chunks_mut(WINDOW) {
+        meter.checkpoint()?;
+        if window.len() < MIN_BATCH {
+            for entry in window {
+                if !gin_insert(store, term_of(entry), key_of(entry))? {
+                    return Ok(false);
+                }
+            }
+            continue;
+        }
+        window.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for mut group in window.chunk_by(|a, b| term_of(a) == term_of(b)) {
+            let term = term_of(&group[0]);
+            while let Some(entry) = group.first() {
+                meter.checkpoint()?;
+                let Some(run) = store.first_key_at_or_after(&entry.0, term)? else {
+                    if !append_postings(store, term, group, meter)? {
+                        return Ok(false);
+                    }
+                    break;
+                };
+                if !insert_into_run(store, term, key_of(entry), &run)? {
+                    return Ok(false);
+                }
+                group = &group[1..];
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A multi-posting run can fit only if every reconstructed key fits.
+/// For keys up to 64 bytes both front-code lengths take one byte, so
+/// we can test fit without encoding each intermediate candidate.
+fn fits_run(term_len: usize, keys: &[&[u8]]) -> bool {
+    let (&last, rest) = keys.split_last().expect("nonempty run");
+    let mut size = term_len + last.len() + 2;
+    let mut prev = last;
+    for &key in rest {
+        if size > GIN_RUN_MAX_BYTES || key.len() > GIN_RUN_MAX_BYTES {
+            return false;
+        }
+        size += 2 + key.len() - shared_prefix(prev, key);
+        prev = key;
+    }
+    size <= GIN_RUN_MAX_BYTES
+}
+
+/// Greedily fill the current tail, then emit complete runs directly.
+/// Only the old tail and at most a run's worth of borrowed keys are live.
+fn append_postings(
+    store: &mut TableStore,
+    term: &[u8],
+    mut entries: &[Entry],
+    meter: &Meter,
+) -> Result<bool> {
+    let tail = run_before(store, term, key_of(&entries[0]))?;
+    let mut old = tail.as_deref();
+    let existing = match old {
+        Some(run) => decode_run(term.len(), run)?,
+        None => Vec::new(),
+    };
+    let mut keys: Vec<&[u8]> = existing.iter().map(Vec::as_slice).collect();
+    while !entries.is_empty() {
+        meter.checkpoint()?;
+        let start = keys.len();
+        for entry in entries {
+            let key = key_of(entry);
+            if keys.last() == Some(&key) {
+                return Ok(false);
+            }
+            keys.push(key);
+            if keys.len() > 1 && !fits_run(term.len(), &keys) {
+                keys.pop();
+                break;
+            }
+        }
+        if keys.len() > start {
+            if let Some(run) = old {
+                store.remove(run)?;
+            }
+            if !store.insert(encode_run(term, &keys), Vec::new())? {
+                return Ok(false);
+            }
+            entries = &entries[keys.len() - start..];
+        }
+        old = None;
+        keys.clear();
+    }
+    Ok(true)
+}
+
+pub(crate) fn gin_should_batch_update(moves: &[(Vec<Entry>, Vec<Entry>)]) -> bool {
+    let (mut removed, mut added) = (0, 0);
+    for (old, new) in moves {
+        removed += old.len();
+        added += new.len();
+        if removed >= MIN_BATCH || added >= MIN_BATCH {
+            return true;
+        }
+    }
+    false
+}
+
+/// UPDATE stores differences per row. Drain them into a reusable
+/// window, taking all the removals before the additions (gin.md §5.1).
+pub(crate) fn gin_update_batch(
+    store: &mut TableStore,
+    moves: &mut [(Vec<Entry>, Vec<Entry>)],
+    meter: &Meter,
+) -> Result<bool> {
+    let mut window = Vec::with_capacity(WINDOW);
+    for adding in [false, true] {
+        let mut entries = moves
+            .iter_mut()
+            .flat_map(|(old, new)| std::mem::take(if adding { new } else { old }));
+        loop {
+            window.extend(entries.by_ref().take(WINDOW));
+            if window.is_empty() {
+                break;
+            }
+            if adding {
+                if !gin_insert_batch(store, &mut window, meter)? {
+                    return Ok(false);
+                }
+            } else {
+                gin_remove_batch(store, &mut window, meter)?;
+            }
+            window.clear();
+        }
+    }
     Ok(true)
 }

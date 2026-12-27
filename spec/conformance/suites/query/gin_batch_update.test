@@ -1,0 +1,64 @@
+# Batched GIN maintenance on disk as well as in memory (gin.md §5.1).
+# requires: ddl.create_table, ddl.primary_key, ddl.gin_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.aggregates, query.aggregate_order_by, query.set_returning, query.gin_scan, query.gin_mutation, query.where_eq, query.point_lookup, query.order_by, query.order_by_pk_scan, types.i64, types.array, expr.arithmetic, cast.operator, func.array, func.array_agg, func.array_containment, resource.cost_limit
+
+# A single row crosses the window boundary. Probe through a covering read
+# so fetching the table row cannot mask a stale posting.
+statement ok
+CREATE TABLE wide (id bigint PRIMARY KEY, tags bigint[])
+
+statement ok
+CREATE INDEX wide_tags ON wide USING gin (tags)
+
+statement ok
+INSERT INTO wide SELECT g,NULL FROM generate_series(1,100) g
+
+# max_cost: 1000000
+statement ok
+INSERT INTO wide SELECT 101, array_agg(g::bigint ORDER BY g) FROM generate_series(1,1025) g
+
+query I nosort
+SELECT id FROM wide WHERE tags @> '{1,1024,1025}'::bigint[] ORDER BY id
+----
+101
+
+# max_cost: 1000000
+statement ok
+DELETE FROM wide WHERE id = 101
+
+query I nosort
+SELECT id FROM wide WHERE tags && '{1,1024,1025}'::bigint[] ORDER BY id
+----
+
+# Add postings only. A NULL array contributed no postings.
+# max_cost: 1000000
+statement ok
+UPDATE wide SET tags = '{5,9}'::bigint[]
+
+query II nosort
+SELECT count(*), sum(id)::bigint FROM wide WHERE tags @> '{5,9}'::bigint[]
+----
+100
+5050
+
+# Re-key the same rows, moving even the unchanged tag to new keys.
+# max_cost: 1000000
+statement ok
+UPDATE wide SET id = id + 100, tags = '{5,10}'::bigint[]
+
+query I nosort
+SELECT id FROM wide WHERE tags @> '{9}'::bigint[] ORDER BY id
+----
+
+query II nosort
+SELECT count(*), sum(id)::bigint FROM wide WHERE tags @> '{5,10}'::bigint[]
+----
+100
+15050
+
+# max_cost: 1000000
+statement ok
+DELETE FROM wide WHERE tags @> '{10}'::bigint[]
+
+query I nosort
+SELECT id FROM wide WHERE tags @> '{5}'::bigint[] ORDER BY id
+----

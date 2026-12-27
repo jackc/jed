@@ -5367,7 +5367,8 @@ func (g *ginGatherer) appendRun(decoder *ginRunDecoder, keys [][]byte, prefix in
 // intersect is the ALL-mode skip-scan intersection (gin.md §6.2). The terms are ordered by their
 // posting range's skeleton overlap count; a term whose range lies in one leaf is peeked — its run
 // records read, charging the path — and ordered by its run count and bytes, ties by term bytes. The
-// first list is read whole, and each following term is probed at the surviving candidates in leaf
+// first two terms also get this comparison if both just span two leaves. The first list is read
+// whole, and each following term is probed at the surviving candidates in leaf
 // groups — runs of consecutive candidates whose probe keys fall in one leaf — each reading the runs
 // from its first probe key through the run past its last, charging the nodes that range overlaps and
 // one gin_entry per step of the cheaper leaf-local match. Stops once no candidate survives.
@@ -5385,25 +5386,32 @@ func (g *ginGatherer) intersect(terms [][]byte) ([][]byte, error) {
 		peeked            []entry
 		wasPeeked         bool
 	}
+	peek := func(o *spanned) error {
+		es, p, _, err := g.istore.RangeScanWithUnits(ginPostingBound(o.term), nil)
+		if err != nil {
+			return err
+		}
+		g.pages += p
+		o.runs, o.peeked, o.wasPeeked = len(es), es, true
+		o.bytes = 0
+		for _, e := range es {
+			o.bytes += len(e.Key)
+		}
+		return nil
+	}
 	ordered := make([]spanned, len(terms))
 	for i, t := range terms {
 		o := spanned{span: g.istore.OverlapNodeCount(ginPostingBound(t)), term: t}
 		if o.span <= height {
-			es, p, _, err := g.istore.RangeScanWithUnits(ginPostingBound(t), nil)
-			if err != nil {
+			if err := peek(&o); err != nil {
 				return nil, err
-			}
-			g.pages += p
-			o.runs, o.peeked, o.wasPeeked = len(es), es, true
-			for _, e := range es {
-				o.bytes += len(e.Key)
 			}
 		} else {
 			o.runs, o.bytes = math.MaxInt, math.MaxInt
 		}
 		ordered[i] = o
 	}
-	slices.SortFunc(ordered, func(a, b spanned) int {
+	compare := func(a, b spanned) int {
 		switch {
 		case a.span != b.span:
 			return cmp.Compare(a.span, b.span)
@@ -5413,7 +5421,20 @@ func (g *ginGatherer) intersect(terms [][]byte) ([][]byte, error) {
 			return cmp.Compare(a.bytes, b.bytes)
 		}
 		return bytes.Compare(a.term, b.term)
-	})
+	}
+	slices.SortFunc(ordered, compare)
+	// A short list may straddle a leaf boundary and tie with a much
+	// longer list. Inspect only the leading pair, reusing the winner.
+	if ordered[0].span == height+1 && ordered[1].span == height+1 {
+		for i := range 2 {
+			if err := peek(&ordered[i]); err != nil {
+				return nil, err
+			}
+		}
+		if compare(ordered[1], ordered[0]) < 0 {
+			ordered[0], ordered[1] = ordered[1], ordered[0]
+		}
+	}
 	var cand [][]byte
 	var err error
 	if ordered[0].wasPeeked {

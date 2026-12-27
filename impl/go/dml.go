@@ -823,23 +823,29 @@ func ginEntriesFromTerms(terms [][]byte, storageKey []byte) [][]byte {
 	return entries
 }
 
-// bytesDiff returns the entries in a that are not in b (set difference over byte slices),
-// preserving a's order — the UPDATE symmetric-difference for GIN / B-tree maintenance (gin.md §5).
-func bytesDiff(a, b [][]byte) [][]byte {
-	var out [][]byte
-	for _, x := range a {
-		found := false
-		for _, y := range b {
-			if bytes.Equal(x, y) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			out = append(out, x)
+type indexMove struct {
+	removals, insertions [][]byte
+	oldLen, newLen       int
+}
+
+// GIN terms are byte-sorted and distinct. Other indexes produce at
+// most one entry per row. Compact both owned slices in a single pass.
+func indexChanges(old, newKeys [][]byte) ([][]byte, [][]byte) {
+	removed, added := old[:0], newKeys[:0]
+	for len(old) > 0 && len(newKeys) > 0 {
+		switch bytes.Compare(old[0], newKeys[0]) {
+		case -1:
+			removed = append(removed, old[0])
+			old = old[1:]
+		case 1:
+			added = append(added, newKeys[0])
+			newKeys = newKeys[1:]
+		default:
+			old = old[1:]
+			newKeys = newKeys[1:]
 		}
 	}
-	return out
+	return append(removed, old...), append(added, newKeys...)
 }
 
 // indexPrefixKey builds a row's UNIQUENESS PROBE KEY for one unique index
@@ -2838,6 +2844,16 @@ func (db *engine) insertRows(table *catTable, store *tableStore, dbScope *string
 	}
 	for k, def := range table.Indexes {
 		istore := db.writeIndexStoreScoped(dbScope, table.Name, def.Name)
+		if def.Kind == indexGin && len(indexInserts[k]) >= ginBatchMin {
+			ok, err := ginEditEntries(istore, indexInserts[k], true, meter)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, newUniqueViolation(table.Name, def.Name)
+			}
+			continue
+		}
 		for _, ek := range indexInserts[k] {
 			inserted, err := indexEntryInsert(istore, def.Kind, ek.key, ek.skeyLen, meter)
 			if err != nil {
@@ -4156,10 +4172,6 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 		}
 		insertPrefixes[i] = rp
 	}
-	type indexMove struct {
-		removals, insertions [][]byte
-		oldLen, newLen       int
-	}
 	indexMoves := make([][]indexMove, len(table.Indexes))
 	for _, u := range updates {
 		for k := range rindexes {
@@ -4173,8 +4185,7 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 			if err != nil {
 				return 0, nil, err
 			}
-			removals := bytesDiff(oldEks, newEks)
-			insertions := bytesDiff(newEks, oldEks)
+			removals, insertions := indexChanges(oldEks, newEks)
 			if len(removals) > 0 || len(insertions) > 0 {
 				indexMoves[k] = append(indexMoves[k], indexMove{removals: removals, insertions: insertions, oldLen: len(u.key), newLen: len(u.newKey)})
 			}
@@ -5051,6 +5062,12 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 			}
 			continue
 		}
+		if def.Kind == indexGin && len(toRemove[k]) >= ginBatchMin {
+			if _, err := ginEditEntries(istore, toRemove[k], false, meter); err != nil {
+				return outcome{}, err
+			}
+			continue
+		}
 		for _, ek := range toRemove[k] {
 			if _, err := indexEntryRemove(istore, def.Kind, ek.key, ek.skeyLen, meter); err != nil {
 				return outcome{}, err
@@ -5802,10 +5819,6 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 	// cores). An entry key is `indexed-cols || storage-key`, so a re-keyed row moves EVERY
 	// one of its entries (the suffix changed); a non-PK UPDATE keeps the suffix and moves
 	// only entries whose indexed columns changed.
-	type indexMove struct {
-		removals, insertions [][]byte
-		oldLen, newLen       int
-	}
 	indexMoves := make([][]indexMove, len(table.Indexes))
 	for _, u := range updates {
 		for k := range table.Indexes {
@@ -5821,8 +5834,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			if err != nil {
 				return outcome{}, err
 			}
-			removals := bytesDiff(oldEks, newEks)
-			insertions := bytesDiff(newEks, oldEks)
+			removals, insertions := indexChanges(oldEks, newEks)
 			if len(removals) > 0 || len(insertions) > 0 {
 				indexMoves[k] = append(indexMoves[k], indexMove{removals: removals, insertions: insertions, oldLen: len(u.key), newLen: len(u.newKey)})
 			}
@@ -5854,50 +5866,60 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 				return outcome{}, newUniqueViolation(table.Name, pkeyName(table.Name))
 			}
 		}
-		for k, def := range table.Indexes {
-			istore := db.writeIndexStoreScoped(upd.DB, table.Name, def.Name)
-			for _, mv := range indexMoves[k] {
-				for _, oldEk := range mv.removals {
-					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen, meter); err != nil {
-						return outcome{}, err
-					}
-				}
-			}
-			for _, mv := range indexMoves[k] {
-				for _, newEk := range mv.insertions {
-					inserted, err := indexEntryInsert(istore, def.Kind, newEk, mv.newLen, meter)
-					if err != nil {
-						return outcome{}, err
-					}
-					if !inserted {
-						// A cross-sub-statement collision under the read pin (as above).
-						return outcome{}, newUniqueViolation(table.Name, def.Name)
-					}
-				}
-			}
-		}
 	} else {
 		for _, u := range updates {
 			if err := writeStore.Replace(u.key, u.row); err != nil {
 				return outcome{}, err
 			}
 		}
-		for k, def := range table.Indexes {
-			istore := db.writeIndexStoreScoped(upd.DB, table.Name, def.Name)
-			for _, mv := range indexMoves[k] {
-				for _, oldEk := range mv.removals {
-					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen, meter); err != nil {
-						return outcome{}, err
-					}
+	}
+	for k, def := range table.Indexes {
+		istore := db.writeIndexStoreScoped(upd.DB, table.Name, def.Name)
+		moves := indexMoves[k]
+		collision := func() error {
+			if pkChanged {
+				return newUniqueViolation(table.Name, def.Name)
+			}
+			return newError(DataCorrupted, "index entry keys are unique (storage-key suffix)")
+		}
+		if def.Kind == indexGin && ginBatchUpdate(moves) {
+			ok, err := ginEditMoves(istore, moves, meter)
+			if err != nil {
+				return outcome{}, err
+			}
+			if !ok {
+				return outcome{}, collision()
+			}
+			continue
+		}
+		remove := func(mv indexMove) error {
+			for _, oldEk := range mv.removals {
+				if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen, meter); err != nil {
+					return err
 				}
-				for _, newEk := range mv.insertions {
-					inserted, err := indexEntryInsert(istore, def.Kind, newEk, mv.newLen, meter)
-					if err != nil {
-						return outcome{}, err
-					}
-					if !inserted {
-						return outcome{}, newError(DataCorrupted, "index entry keys are unique (storage-key suffix)")
-					}
+			}
+			return nil
+		}
+		if pkChanged {
+			for _, mv := range moves {
+				if err := remove(mv); err != nil {
+					return outcome{}, err
+				}
+			}
+		}
+		for _, mv := range moves {
+			if !pkChanged {
+				if err := remove(mv); err != nil {
+					return outcome{}, err
+				}
+			}
+			for _, newEk := range mv.insertions {
+				inserted, err := indexEntryInsert(istore, def.Kind, newEk, mv.newLen, meter)
+				if err != nil {
+					return outcome{}, err
+				}
+				if !inserted {
+					return outcome{}, collision()
 				}
 			}
 		}

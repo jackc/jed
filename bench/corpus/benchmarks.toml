@@ -7820,6 +7820,55 @@ gen = "int_uniform"
 min = 1
 max = 500
 
+[[bench]]
+name = "gin_update_tag"
+description = "Replace arrays matching one tag with two common new tags, then roll back"
+dataset = "gin"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "UPDATE docs SET tags = ARRAY[501::bigint, 502::bigint] WHERE tags @> ARRAY[$1::bigint]"
+warmup = 1
+iterations = 8
+seed = 4213
+batch = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 500
+
+[[bench]]
+name = "gin_insert_batch"
+description = "Insert 1,024 rows into an indexed table, extending existing posting lists and creating new ones, then roll back"
+dataset = "gin"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "INSERT INTO docs (id, tags) SELECT g + 200000, ARRAY[501::bigint, 502::bigint, (g % 17)::bigint] FROM generate_series(1, 1024) AS g"
+warmup = 1
+iterations = 8
+seed = 4213
+batch = 1
+
+# The maintained tree has different leaf boundaries from a sorted build.
+# Keep the dense skip-scan from query/gin_skip_scan.test as a read control.
+[[bench]]
+name = "gin_skip_after_insert"
+description = "Intersect a common and a dense tag after loading 3,000 rows into existing GIN indexes"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT count(*) FROM s WHERE tags @> '{0,3}'::bigint[]"
+warmup = 10
+iterations = 200
+seed = 4213
+setup_sql = [
+  "DROP TABLE IF EXISTS s",
+  "CREATE TABLE s (id bigint PRIMARY KEY, tags bigint[], doc jsonb)",
+  "CREATE INDEX s_tags_gin ON s USING gin (tags)",
+  "CREATE INDEX s_doc_gin ON s USING gin (doc)",
+  "INSERT INTO s SELECT g, ARRAY[0, g % 7, g % 100 + 1000], jsonb_build_object('n', g % 50, 'all', true) FROM generate_series(1, 3000) AS g"
+]
+
 # GIN follow-ons (spec/design/gin.md §2, §4.4, §6, §6.3). A 100k-row scratch table with two bigint[]
 # columns behind ONE multi-column GIN index: a = {g % 101, g % 997}, b = {g % 89, g % 1009}, so a
 # term of g % 101 or g % 89 holds ~1000 rows and one of g % 997 or g % 1009 ~100. `gin_pair_and`

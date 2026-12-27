@@ -886,22 +886,35 @@ impl<'a> GinGather<'a> {
         // Order the terms by span; a term whose posting range lies in one leaf is peeked — its
         // leaf's run records read (charging the path) — and ordered by its run count and bytes, so
         // a short list in a shared leaf still drives (gin.md §6.2).
+        let mut peek = |bound: &KeyBound| -> Result<_> {
+            let (es, p, _) = istore.range_scan_with_units(bound, &[])?;
+            self.pages += p;
+            let bytes: usize = es.iter().map(|(k, _)| k.len()).sum();
+            let runs: Vec<Vec<u8>> = es.into_iter().map(|(k, _)| k).collect();
+            Ok((runs.len(), bytes, Some(runs)))
+        };
         let mut ordered = Vec::with_capacity(terms.len());
         for term in terms {
             let bound = Self::posting_bound(&term);
             let span = istore.overlap_node_count(&bound);
             let (runs, bytes, peeked) = if span <= height {
-                let (es, p, _) = istore.range_scan_with_units(&bound, &[])?;
-                self.pages += p;
-                let bytes: usize = es.iter().map(|(k, _)| k.len()).sum();
-                let runs: Vec<Vec<u8>> = es.into_iter().map(|(k, _)| k).collect();
-                (runs.len(), bytes, Some(runs))
+                peek(&bound)?
             } else {
                 (usize::MAX, usize::MAX, None)
             };
             ordered.push((span, runs, bytes, term, peeked));
         }
         ordered.sort_by(|a, b| (a.0, a.1, a.2, &a.3).cmp(&(b.0, b.1, b.2, &b.3)));
+        // A short list can straddle two leaves. Break a leading two-leaf
+        // tie by peeking just the first pair, already in term byte order.
+        if ordered[0].0 == height + 1 && ordered[1].0 == height + 1 {
+            for (_, runs, bytes, term, peeked) in &mut ordered[..2] {
+                (*runs, *bytes, *peeked) = peek(&Self::posting_bound(term))?;
+            }
+            if (ordered[1].1, ordered[1].2) < (ordered[0].1, ordered[0].2) {
+                ordered.swap(0, 1);
+            }
+        }
         let mut ordered = ordered.into_iter();
         let (_, _, _, driver, peeked) = ordered.next().expect("two or more terms");
         let mut candidates = match peeked {
