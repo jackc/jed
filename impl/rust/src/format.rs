@@ -7750,6 +7750,49 @@ impl PackedLeaf {
         Some((((word << shift) as i64) ^ i64::MIN) >> shift)
     }
 
+    /// Validated kind-4 count bytes (255 is NULL). Decline when decoding
+    /// must also check an element range, e.g. a stored time.
+    pub(crate) fn integer_array_counts(&self, c: usize) -> Option<&[u8]> {
+        let RegionDir::Arr { counts, .. } = self.dirs.regions[c] else {
+            return None;
+        };
+        let ColType::Array(elem) = &self.shape.col_types[c] else {
+            return None;
+        };
+        if let ColType::Host(h) = elem.as_ref()
+            && (h.entry.stored_valid.is_some() || h.entry.stored_range.is_some())
+        {
+            return None;
+        }
+        Some(&self.payload()[counts..counts + self.n])
+    }
+
+    /// Probe one encoded element without rebuilding a kind-4 body. NULL
+    /// stays on the normal nullness path, which has no traversal charge.
+    pub(crate) fn integer_array_probe(&self, c: usize, i: usize, key: &[u8]) -> Option<(u8, bool)> {
+        let n = self.integer_array_counts(c)?[i];
+        let RegionDir::Arr {
+            width,
+            base,
+            bits,
+            data,
+            ..
+        } = self.dirs.regions[c]
+        else {
+            return None;
+        };
+        if n == u8::MAX || key.len() != width {
+            return None;
+        }
+        // arr_span writes only the low 'width' bytes of base + offset.
+        let offset = be_uint(key).wrapping_sub(base) & (u64::MAX >> (64 - 8 * width));
+        let payload = self.payload();
+        let first = self.dirs.arr_first_bit(payload, c, i);
+        let found =
+            (0..n as usize).any(|j| get_bits(&payload[data..], first + j * bits, bits) == offset);
+        Some((n, found))
+    }
+
     /// Count only bits in the requested span. The first and last byte
     /// may include another batch, another key range, or padding.
     pub(crate) fn fixed_null_count(&self, c: usize, r: std::ops::Range<usize>) -> usize {

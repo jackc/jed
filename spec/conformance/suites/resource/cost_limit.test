@@ -9,7 +9,7 @@
 # normally. A checkpoint that finds no remaining budget aborts. A completed
 # scan needs no artificial checkpoint. An aborted DELETE /
 # UPDATE rolls back its (autocommit) transaction and leaves the table untouched.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.comparison_order, expr.arithmetic, types.i32, query.point_lookup, resource.cost_metering, resource.cost_limit, ddl.secondary_index, dml.insert_select, query.set_returning, query.aggregates, types.i64, types.text, types.decimal, query.logical_connectives
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.comparison_order, expr.arithmetic, types.i32, query.point_lookup, resource.cost_metering, resource.cost_limit, ddl.secondary_index, dml.insert_select, query.set_returning, query.aggregates, types.i64, types.text, types.decimal, query.logical_connectives, types.array, func.array, func.array_containment
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32)
@@ -196,3 +196,25 @@ SELECT count(*), sum(v) FROM text_bounds WHERE label >= '東' AND label < '🦊'
 ----
 5000
 12502500
+
+# Cardinality can reduce validated count bytes. Both the direct fold and
+# a filtered scan must still stop before an unbounded scan completes.
+statement ok
+CREATE TABLE lengths (id integer PRIMARY KEY, items integer[])
+
+statement ok
+INSERT INTO lengths SELECT g, ARRAY[g,g+1] FROM generate_series(1,1024) AS g
+
+# max_cost: 100
+statement error 54P01
+SELECT sum(cardinality(items)) FROM lengths
+
+# max_cost: 100
+statement error 54P01
+SELECT sum(cardinality(items)) FROM lengths WHERE items @> ARRAY[4]
+
+# max_cost: 100000
+query I nosort
+SELECT sum(cardinality(items)) FROM lengths
+----
+2048

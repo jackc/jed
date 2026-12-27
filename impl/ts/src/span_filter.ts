@@ -28,7 +28,15 @@ import {
 } from "./eval.ts";
 import { collectTouched, type EvalEnv, hasCorrelatedSubquery, type RExpr } from "./executor.ts";
 import { encodeValue, fixedValueWidth, resolveUnfetchedSelfSteps } from "./format.ts";
-import { colAt, colAtNow, type PNode, type Span, storedIndex, storedLeaf } from "./pmap.ts";
+import {
+  colAt,
+  colAtNow,
+  type PackedLeaf,
+  type PNode,
+  type Span,
+  storedIndex,
+  storedLeaf,
+} from "./pmap.ts";
 import type { Row } from "./storage.ts";
 import { classBodyWidth, classInteger, isClass, usesClassEquality } from "./layout.ts";
 import { inRange, isVarbytesCarrier, isInteger, isText } from "./types.ts";
@@ -230,7 +238,19 @@ type ArrayOpKind = "colContainsK" | "kContainsCol" | "overlaps";
 // An array element body's delimiting — the element types whose value equality is byte equality of
 // their stored bodies (strict element equality over text/bytea is byte order; an integer layout class
 // is a fixed-width bijective int-be-signflip codec). width === 0 is a u16-length-prefixed body.
-type ElemCodec = { width: number; text: boolean };
+export type ElemCodec = { width: number; text: boolean };
+
+// These layouts admit both direct cardinality and byte-identity comparison.
+// Leave constrained values (e.g. time of day) to the validating decoder.
+export function arrayElementCodec(t: ColType): ElemCodec | null {
+  if (t.kind !== "array" || t.elem.kind !== "scalar") return null;
+  const { scalar, host } = t.elem;
+  if (host && (host.storedValid !== null || host.customKey)) return null;
+  if (classInteger(scalar)) return { width: classBodyWidth(scalar), text: false };
+  if (isClass(scalar, "varbytes") && usesClassEquality(scalar) && !host?.stringInput)
+    return { width: 0, text: isText(scalar) };
+  return null;
+}
 
 // SpanAtom is a predicate leaf evaluated on its column's stored bytes. expr is the original leaf,
 // evaluated by the ordinary evaluator when the bytes are not available in place. base is the operator
@@ -270,6 +290,20 @@ type SpanAtom = { expr: RExpr; col: number } & (
 
 // The reusable span scratch (single-threaded).
 const SPAN: Span = { buf: new Uint8Array(0), start: 0, end: 0 };
+
+// -1 for a SQL NULL array, null to request full decoding. Packed integer
+// arrays instead supply a validated count byte directly from the region.
+export function inlineArrayLength(
+  p: PackedLeaf,
+  i: number,
+  c: number,
+  elem: ElemCodec,
+): number | null {
+  if (!p.span(i, c, SPAN)) return -1;
+  const { buf, start, end } = SPAN;
+  if (start >= end || buf[start] !== 0) return null;
+  return arrayElementSpans(buf, start + 1, end, elem);
+}
 
 // compileSpanPred compiles filter for a lane over a single base relation whose column types are
 // colTypes and whose touched set is mask. Never fails: a leaf the span evaluator does not recognize
@@ -423,7 +457,26 @@ function evalSpan(a: SpanAtom, n: PNode, i: number, m: Meter): boolean | null {
     return isNull !== a.negated;
   }
   if (p === undefined) return null;
-  if (!p.span(storedIndex(n, i), a.col, SPAN)) {
+  const at = storedIndex(n, i);
+  if (
+    a.kind === "arrayOp" &&
+    a.elem.width &&
+    a.op !== "kContainsCol" &&
+    !a.kHasNull &&
+    a.kElems.length === 1
+  ) {
+    const counts = p.arrayCounts(a.col);
+    if (counts !== undefined) {
+      const count = p.payload[counts + at]!;
+      if (count !== 255) {
+        m.guard();
+        m.charge(a.base + arrayTraversal(BigInt(count), a.kCount));
+        m.guard();
+        return p.arrayContains(at, a.col, a.kElems[0]!);
+      }
+    }
+  }
+  if (!p.span(at, a.col, SPAN)) {
     // A NULL operand: the operator is NULL (not TRUE) and charges no length work.
     m.guard();
     m.charge(a.base);
@@ -451,16 +504,10 @@ function evalSpan(a: SpanAtom, n: PNode, i: number, m: Meter): boolean | null {
   }
   // An inline-plain array body follows a 0x00 presence tag.
   if (buf[SPAN.start] !== 0x00) return null;
-  const colHasNull = arrayElementSpans(buf, start, end, a.elem, a.spans);
-  if (colHasNull === null) return null;
+  const cardinality = arrayElementSpans(buf, start, end, a.elem, a.spans);
+  if (cardinality === null) return null;
+  const colHasNull = cardinality !== a.spans.length / 2;
   m.guard();
-  // Validated array dimensions include NULLs omitted from the spans.
-  let cardinality = a.spans.length / 2;
-  if (colHasNull) {
-    cardinality = 1;
-    const view = new DataView(buf.buffer, buf.byteOffset + start, end - start);
-    for (let d = 0; d < buf[start]!; d++) cardinality *= view.getUint32(2 + 8 * d);
-  }
   m.charge(a.base + arrayTraversal(BigInt(cardinality), a.kCount));
   m.guard();
   const spans = a.spans;
@@ -534,9 +581,9 @@ export function utf8CodePoints(buf: Uint8Array, start: number, end: number): num
   return n;
 }
 
-// arrayElementSpans walks an inline array body buf[start, end) (spec/design/array.md §4) and collects
-// its non-NULL element bodies as flattened [start, end) offset pairs into buf; it returns whether any
-// element is NULL. null unless the body is exactly well-formed — the header the decoder accepts, every
+// Return the flattened cardinality, including NULLs (spec/design/array.md §4). A predicate also
+// collects the non-NULL element bodies as [start, end) offset pairs into buf.
+// Return null unless the body is exactly well-formed — the header the decoder accepts, every
 // element in bounds, text elements valid UTF-8, and no trailing bytes — so a malformed body falls back
 // to the decoder, which reports it.
 export function arrayElementSpans(
@@ -544,25 +591,28 @@ export function arrayElementSpans(
   start: number,
   end: number,
   elem: ElemCodec,
-  spans: number[],
-): boolean | null {
-  spans.length = 0;
+  spans?: number[],
+): number | null {
+  if (spans) spans.length = 0;
   if (end - start < 2) return null;
   const ndim = buf[start]!;
   const flags = buf[start + 1]!;
   if ((flags & ~0x01) !== 0) return null;
   let pos = start + 2;
-  if (ndim === 0) return pos === end ? false : null;
+  if (ndim === 0) return pos === end ? 0 : null;
   if (ndim > 6) return null;
   let n = 1;
   for (let d = 0; d < ndim; d++) {
     if (pos + 8 > end) return null;
     const dim =
       ((buf[pos]! << 24) | (buf[pos + 1]! << 16) | (buf[pos + 2]! << 8) | buf[pos + 3]!) >>> 0;
+    const lb = (buf[pos + 4]! << 24) | (buf[pos + 5]! << 16) | (buf[pos + 6]! << 8) | buf[pos + 7]!;
+    const ub = lb + dim - 1;
+    if (ub < -0x80000000 || ub > 0x7fffffff) return null;
     n *= dim;
     // More elements than the body has bits (each NULL takes a bitmap bit, each present element at
     // least a byte) is malformed; the bound also keeps n an exact integer.
-    if (n > (end - start) * 8) return null;
+    if (n > 0x7fffffff || n > (end - start) * 8) return null;
     pos += 8; // length + lower bound
   }
   const hasNulls = (flags & 0x01) !== 0;
@@ -573,12 +623,9 @@ export function arrayElementSpans(
     bitmap = pos;
     pos += nb;
   }
-  let anyNull = false;
+  if (!spans && !hasNulls && elem.width !== 0) return pos + n * elem.width === end ? n : null;
   for (let e = 0; e < n; e++) {
-    if (hasNulls && (buf[bitmap + (e >> 3)]! & (0x80 >> (e % 8))) !== 0) {
-      anyNull = true;
-      continue;
-    }
+    if (hasNulls && (buf[bitmap + (e >> 3)]! & (0x80 >> (e % 8))) !== 0) continue;
     let elemEnd: number;
     if (elem.width === 0) {
       if (pos + 2 > end) return null;
@@ -588,16 +635,16 @@ export function arrayElementSpans(
     }
     if (elemEnd > end) return null;
     if (elem.text && utf8CodePoints(buf, pos + 2, elemEnd) < 0) return null;
-    spans.push(pos, elemEnd);
+    spans?.push(pos, elemEnd);
     pos = elemEnd;
   }
-  return pos === end ? anyNull : null;
+  return pos === end ? n : null;
 }
 
 // constantOperand evaluates a row-independent constant operand once: its value and the charge the
 // evaluator accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea /
-// host / integer / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of those —
-// whose evaluation charges at most the constructor's operator_eval and reserves nothing.
+// host / integer / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of
+// those and built-in integer casts of integer parameters. Replay cast and growth costs as well.
 function constantOperand(e: RExpr, env: EvalEnv): { value: Value; charge: bigint } | null {
   const literal = (x: RExpr): boolean =>
     x.kind === "constText" ||
@@ -608,7 +655,15 @@ function constantOperand(e: RExpr, env: EvalEnv): { value: Value; charge: bigint
     x.kind === "constArray" ||
     x.kind === "param";
   if (e.kind === "array") {
-    if (e.nested || !e.elements.every(literal)) return null;
+    const element = (x: RExpr): boolean =>
+      literal(x) ||
+      (x.kind === "cast" &&
+        x.kreg === undefined &&
+        x.to === undefined &&
+        isInteger(x.target) &&
+        x.operand.kind === "param" &&
+        env.params[x.operand.index]?.kind === "int");
+    if (e.nested || !e.elements.every(element)) return null;
   } else if (!literal(e)) {
     return null;
   }
@@ -782,13 +837,8 @@ function compileSpanAtom(
       const t = colTypes[col]!;
       if (t.kind !== "array" || t.elem.kind !== "scalar") return null;
       const es = t.elem.scalar;
-      let elem: ElemCodec;
-      // text and bytea elements (layout-classes.md §3): equal bodies ⇔ equal elements.
-      if (isClass(es, "varbytes") && usesClassEquality(es)) elem = { width: 0, text: isText(es) };
-      // An integer class (the integers, date, time, the two timestamps): equal int-be-signflip
-      // bodies ⇔ equal elements (layout-classes.md §3).
-      else if (classInteger(es)) elem = { width: classBodyWidth(es), text: false };
-      else return null;
+      const elem = arrayElementCodec(t);
+      if (!elem) return null;
       const k = constantOperand(colFirst ? e.args[1]! : e.args[0]!, env);
       if (k === null || k.value.kind !== "array") return null;
       const kElems: Uint8Array[] = [];

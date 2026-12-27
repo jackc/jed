@@ -1626,10 +1626,12 @@ breaks ties in input = PK-ascending order**:
   ties remain. (An order running past the full `DESC` key is still fine — the extra keys are
   redundant.)
 
-- **Cost — no `LIMIT`.** The scan reads every row either way, so eliding the sort removes only its
-  per-row key charge (§ "`sort_key` / `hash_key`"): nothing for fixed-width keys, `sort_key` × the key's
-  payload per row for variable-width ones. The observable contract is the **row order** (the scan
-  already delivers it). `query/order_by_pk_scan.test` pins the composite-key order.
+- **Cost — no `LIMIT`.** The scan reads every row either way. Eliding the sort removes its per-row
+  work and any key payload charge (§ "`sort_key` / `hash_key`"). `query/order_by_pk_scan.test` pins
+  the composite-key order.
+- **Full window stage.** A window can retain this order through plain `DISTINCT`, including when it
+  must read the whole input ([window.md §5.2](window.md)). Only the final sort charges disappear.
+  The short-circuit below requires the additional conditions in [window.md §5.2a](window.md).
 - **Cost — with `LIMIT`.** The deliberate change: the scan short-circuits once the window is filled,
   so `storage_row_read` (and the filter `operator_eval`s) drop to the rows actually read — a top-N
   early-out, the same drop as the no-`ORDER BY` `LIMIT` short-circuit. A **reverse** scan
@@ -1764,19 +1766,20 @@ A consequence worth stating because it is observable and is a cross-core abort-p
 un-`DISTINCT` `SELECT 1/a FROM t LIMIT 1` windows first and does not. The trapping row is
 deterministic (primary-key scan order), so all three cores trap identically.
 
-**Exception — `DISTINCT` satisfied by primary-key scan order streams.** When the `ORDER BY` is
-satisfied by the table's primary-key scan order (the `query.order_by_pk_scan` cases above), a
-`DISTINCT` query dedups **streaming** in scan order — keeping the first (scan-order) occurrence — and
-the sort is **elided**, because the scan already delivers the rows in `ORDER BY` order and dedup
-preserves that order. With a `LIMIT` it therefore **short-circuits a top-N**, exactly like the
+**Exception — streaming DISTINCT without windows.** When the primary-key scan serves the
+`ORDER BY` (the `query.order_by_pk_scan` cases above), a `DISTINCT` query without window functions
+keeps the first occurrence of each key in scan order. Deduplication preserves that order,
+so the sort is **elided**. With a `LIMIT` it therefore **short-circuits a top-N**, exactly like the
 non-`DISTINCT` case: projection and `storage_row_read` drop to the rows actually scanned (the trap
 consequence above then narrows to *scanned* rows, not *all* filtered rows — `SELECT DISTINCT 1/a … 
 ORDER BY pk LIMIT 1` over a `pk`-ordered scan stops after the first distinct row). Without a `LIMIT`
 every filtered row is still scanned, projected, and checked for duplicates, so eliding the sort removes
-only its per-row key charge. The rows are byte-identical to the eager `DISTINCT`-then-sort (the deduped set in `ORDER BY`
+only the sort charges. The rows are byte-identical to the eager `DISTINCT`-then-sort (the deduped set in `ORDER BY`
 order). `query/distinct.test`'s composite-PK section pins the streaming top-N (and the reverse-scan
 `DESC` variant). A `DISTINCT` whose `ORDER BY` the scan does *not* satisfy — or a no-`ORDER-BY`
-`DISTINCT` — keeps the eager project-all-then-dedup path.
+`DISTINCT` — keeps the eager project-all-then-dedup path. With a full window,
+PK order elides the sort but the query still projects and deduplicates
+all filtered rows before slicing ([window.md §5.2](window.md)).
 
 ### `SELECT DISTINCT ON` — dedup over the sorted rows, no asymmetry
 
@@ -2745,6 +2748,12 @@ and identical in every core. An expression is safe to discard exactly when it is
 - `NOT`, `AND`, `OR`; unary minus and binary arithmetic; a comparison; `IS [NOT] NULL`;
   `IS [NOT] DISTINCT FROM`; `[NOT] LIKE` / `ILIKE`;
 - a scalar cast (the plain scalar-to-scalar cast node — not an array or composite cast);
+- a folded array constant, a flat `ARRAY[...]` constructor, `cardinality`,
+  or the built-in array operators `@>`, `<@` and `&&`. Every argument,
+  including each constructor element, must itself pass this test.
+  Retain all operator, constructor, growth and traversal charges. A
+  constant operand prepared once for a scan still pays its logical
+  charges on every evaluation, including evaluations on NULL rows.
 - `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`;
 - a call to a built-in scalar function whose resolved overload the function catalog does not mark
   `volatile` (`spec/functions/catalog.toml`'s `volatility`; the volatile ones are `uuidv4` /
@@ -2765,7 +2774,7 @@ and identical in every core. An expression is safe to discard exactly when it is
   `IN` list resolves to comparisons and is covered by them.
 
 Outside it: a regex match or regex function (its compile is charged once per node, so a second
-run would charge differently), a volatile host function, the array, range, JSON and jsonpath constants,
+run would charge differently), a volatile host function, the remaining array, range, JSON and jsonpath constants,
 operators and function families that have their own nodes, a correlated reference, and any
 subquery still present at execution. An uncorrelated scalar or
 `EXISTS` subquery that the planner folds to a constant before execution qualifies, since the lane

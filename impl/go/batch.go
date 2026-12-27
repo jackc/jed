@@ -557,11 +557,17 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	opCol := make([]int, len(plan.aggSpecs))
 	operandCols := make([][]int, len(plan.aggSpecs))
 	exprOps := laneEvaluatesExpressions(plan)
+	var lengths []*arrayLength
+	if !grouped && exprOps {
+		lengths = cardinalityReaders(plan.aggSpecs, store.colTypes, mask)
+	}
 	for s := range plan.aggSpecs {
 		op := plan.aggSpecs[s].operand
 		switch {
 		case op == nil:
 			opRead[s] = operandNone
+		case lengths != nil && lengths[s] != nil:
+			opRead[s], opCol[s] = operandCardinality, lengths[s].col
 		case op.kind != reColumn:
 			// Evaluated over the scratch row: the columns it reads, resolved once per record (shared
 			// with a filter that read them).
@@ -622,6 +628,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				return n.colAtResolved(i, opCol[s])
 			case operandReuse:
 				return scratch.read(n, i, opCol[s])
+			case operandCardinality:
+				return lengths[s].read(n, i, scratch, meter)
 			case operandExpr:
 				for _, c := range operandCols[s] {
 					if e := scratch.ensure(n, i, c); e != nil {
@@ -740,6 +748,37 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					}
 					visited += end - i
 					nsurv += end - i
+					i = end
+				}
+				return last - first, nil
+			}
+		} else if col, calls := packedCardinality(lengths, plan.aggSpecs); calls > 0 && plan.filter == nil {
+			leaf = func(n *pnode, first, last int) (int, error) {
+				if n.packed == nil {
+					return 0, nil
+				}
+				r := n.packed.dirs.regions[col].lazy
+				if r == nil || r.kind != regionArr {
+					return 0, nil
+				}
+				for i := first; i < last; {
+					if visited&255 == 0 {
+						if err := checkpoint(); err != nil {
+							return i - first, err
+						}
+					}
+					end := min(last, i+256-(visited&255))
+					units := costs.OperatorEval * int64(calls) * int64(end-i)
+					if meter.pendingTrips(units) {
+						return i - first, nil
+					}
+					if err := foldArrayLengths(r.raw[i:end], accs, meter); err != nil {
+						return i - first, err
+					}
+					meter.Charge(units)
+					foldLive += units
+					nsurv += end - i
+					visited += end - i
 					i = end
 				}
 				return last - first, nil
@@ -1168,11 +1207,12 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 type operandRead uint8
 
 const (
-	operandNone     operandRead = iota // COUNT(*): no operand
-	operandNullness                    // COUNT(col): only the column's nullness
-	operandLeaf                        // read straight from the leaf (a deferred value resolved)
-	operandReuse                       // a variable-width column beside a filter: reuse its resolved value
-	operandExpr                        // an expression, evaluated over the scratch row
+	operandNone        operandRead = iota // COUNT(*): no operand
+	operandNullness                       // COUNT(col): only the column's nullness
+	operandLeaf                           // read straight from the leaf (a deferred value resolved)
+	operandReuse                          // a variable-width column beside a filter: reuse its resolved value
+	operandCardinality                    // cardinality of a stored array
+	operandExpr                           // an expression, evaluated over the scratch row
 )
 
 // vectorizedProjectEligible reports whether plan is a shape projectColumnar specializes: a bare-column
@@ -1809,7 +1849,7 @@ func discardSafe(e *rExpr) bool {
 	switch e.kind {
 	case reColumn, reParam, reConstInt, reConstBool, reConstText, reConstDecimal, reConstFloat32,
 		reConstFloat64, reConstTimestamp, reConstTimestamptz, reConstDate,
-		reConstTime, reConstInterval, reConstNull, reConstEnum, reConstHost, reConstBpchar:
+		reConstTime, reConstInterval, reConstNull, reConstEnum, reConstHost, reConstBpchar, reConstArray:
 		return true
 	case reNot, reCast, reNeg, reIsNull:
 		return discardSafe(e.operand)
@@ -1822,7 +1862,13 @@ func discardSafe(e *rExpr) bool {
 			}
 		}
 		return discardSafe(e.caseEls)
-	case reInList, reCoalesce, reGreatestLeast, reNullIf, reDateTrunc:
+	case reInList, reCoalesce, reGreatestLeast, reNullIf, reDateTrunc, reArray, reArrayFunc:
+		if e.kind == reArray && e.nested {
+			return false
+		}
+		if e.kind == reArrayFunc && e.afunc != afCardinality && e.afunc != afContains && e.afunc != afContainedBy && e.afunc != afOverlaps {
+			return false
+		}
 		for _, a := range e.sargs {
 			if !discardSafe(a) {
 				return false

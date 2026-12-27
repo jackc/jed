@@ -507,8 +507,8 @@ func (db *engine) statisticsGinTotalEntries(rel scopeRel, column int) (int64, bo
 	return statisticsScale(current.rows, fact.Terms.Occurrences, fact.AnalyzedRows), true
 }
 
-// A cast can expose a binding only when the value fits without conversion.
-func ginParameterCast(expr *rExpr) bool {
+// A plain built-in cast on a binding. Callers must check the bound value.
+func plainParameterCast(expr *rExpr) bool {
 	return expr.kind == reCast && expr.operand.kind == reParam && expr.typmod == nil &&
 		expr.varchar == nil && expr.temporal == nil && expr.kreg == nil && expr.castElem == nil
 }
@@ -516,7 +516,7 @@ func ginParameterCast(expr *rExpr) bool {
 // statisticsGinConstant reads a term without running a cast. Reading the parameter
 // through its frame also marks the probe sensitive before we can test the fit.
 func statisticsGinConstant(expr *rExpr) (Value, bool) {
-	if ginParameterCast(expr) {
+	if plainParameterCast(expr) {
 		param := expr.operand
 		v, ok := param.plan.boundValue(param.index)
 		return v, ok && ginValueFits(colType{Scalar: expr.result}, v)
@@ -543,7 +543,7 @@ func statisticsGinOperandValue(operand *rExpr, col dataType, strategy ginStrateg
 	if len(operand.sargs) == 1 && (strategy == ginContains || strategy == ginOverlaps) && col.Array != nil && col.Array.IsInteger() {
 		elem := operand.sargs[0]
 		typ := col.Array.Scalar
-		if ginParameterCast(elem) && elem.result == typ {
+		if plainParameterCast(elem) && elem.result == typ {
 			elem = elem.operand
 		}
 		if v, ok := frequencyParam(elem, typ, len(facts.Entries), func(i int) ([]byte, int64) {

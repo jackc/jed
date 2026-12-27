@@ -14,6 +14,7 @@ package jed
 import (
 	"bytes"
 	"errors"
+	"slices"
 )
 
 func (db *engine) boundedBlockingEligible(p *selectPlan) bool {
@@ -587,7 +588,7 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 	}
 	distinctOrder := p.projectedDistinctOrder()
 	earlySort := int64(-1)
-	if len(p.order) > 0 && distinctOrder == nil {
+	if len(p.order) > 0 && distinctOrder == nil && !(p.hasWindow && p.phys.pkOrdered) {
 		before := m.Accrued
 		if rows, err = db.blockingOrder(p, rows, env, m, own); err != nil {
 			return emitter{}, err
@@ -849,6 +850,9 @@ func (db *engine) blockingWindow(p *selectPlan, rows *rowSpool, env *evalEnv, m 
 	}
 	if err := applyWindowStage(rs, p.windowSpecs, p.windowKeys, env, m); err != nil {
 		return nil, err
+	}
+	if p.phys.pkReverse {
+		slices.Reverse(rs)
 	}
 	releaseRowsMasked(m, rs, mask)
 	out := own.spool()

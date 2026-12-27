@@ -88,9 +88,9 @@ SELECT id, sum(x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT
 150
 
 # FALLBACK — cume_dist() needs the total partition size N, so the optimization does NOT apply: the
-# whole table is scanned (higher cost than the backward windows above). The rows are unchanged.
+# whole table is scanned. The window preserves PK order, so no final sort is charged.
 # names: id, cd
-# cost: 84
+# cost: 20
 query IR nosort
 SELECT id, cume_dist() OVER (ORDER BY id) AS cd FROM tw ORDER BY id LIMIT 3
 ----

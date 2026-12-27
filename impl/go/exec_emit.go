@@ -3,6 +3,7 @@ package jed
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"unicode/utf8"
 )
@@ -1178,13 +1179,16 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// WINDOW stage (spec/design/window.md §5.2): a blocking operator over the post-WHERE rows,
 	// running BEFORE the query ORDER BY / DISTINCT / LIMIT. Each window function's per-row result is
 	// APPENDED to its row (so the projection reads result i at flat slot input_width+i); the rows
-	// keep their scan order, and the query ORDER BY below re-sorts the extended rows. A window query
-	// never enters the streaming fast-paths above. A GROUPED window query (§2) runs the window stage
+	// keep forward scan order for window ties. Reverse only the completed rows for a descending
+	// full-PK ORDER BY. A GROUPED window query (§2) runs the window stage
 	// over the GROUPED rows instead, inside the aggregate branch below — so it is gated to plain
 	// (non-aggregate) windows here.
 	if plan.hasWindow && !plan.isAgg {
 		if err := applyWindowStage(rows, plan.windowSpecs, plan.windowKeys, env, meter); err != nil {
 			return emitter{}, err
+		}
+		if plan.phys.pkReverse {
+			slices.Reverse(rows)
 		}
 		if selectActualRootNode(plan) != "Window" {
 			db.explainActual.recordMeter("Window", meter.Accrued)
@@ -1198,7 +1202,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// gated to plain queries.
 	distinctOrder := plan.projectedDistinctOrder()
 	earlySort := int64(-1)
-	if !plan.isAgg && len(plan.order) > 0 && distinctOrder == nil {
+	if !plan.isAgg && len(plan.order) > 0 && distinctOrder == nil && !(plan.hasWindow && plan.phys.pkOrdered) {
 		before := meter.Accrued
 		// Materialize each general-expression ORDER BY key (grammar.md §10): evaluate it against the
 		// post-WHERE (post-window) row and append the value, so its sort slot final_width+k reads the

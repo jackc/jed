@@ -837,6 +837,64 @@ fn execution_paths() {
 }
 
 #[test]
+fn execution_paths_array_reductions() {
+    let path = tmp("paths-arrays.jed");
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Database::create(&path, CreateOptions::default()).unwrap();
+        let mut s = db.session(SessionOptions::default());
+        s.execute("CREATE TABLE t(id i32 PRIMARY KEY, tags bigint[])", &[])
+            .unwrap();
+        s.execute("INSERT INTO t VALUES (1,NULL),(2,'{}')", &[])
+            .unwrap();
+        s.execute(
+            "INSERT INTO t SELECT g, ARRAY[0::bigint, g::bigint] FROM generate_series(3, 1024) g",
+            &[],
+        )
+        .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let mut s = db.session(SessionOptions {
+        capture_paths: true,
+        capture_plan: true,
+        max_cost: 100_000,
+        lifetime_max_cost: 1_000_000,
+        ..Default::default()
+    });
+    for (sql, args, path) in [
+        (
+            "SELECT count(*), count(cardinality(tags)), sum(cardinality(tags)), \
+             min(cardinality(tags)), max(cardinality(tags)) FROM t",
+            vec![],
+            "aggregate/packed",
+        ),
+        (
+            "SELECT count(*) FROM t WHERE tags @> ARRAY[$1::bigint]",
+            vec![Value::Int(0)],
+            "aggregate/column",
+        ),
+        (
+            "SELECT sum(cardinality(tags)) FROM t WHERE tags && ARRAY[$1::bigint]",
+            vec![Value::Int(3)],
+            "aggregate/column",
+        ),
+    ] {
+        let mut rows = s.query(sql, &args).unwrap();
+        let actual = rows.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        let stats = rows.stats();
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+        let fold = stats.paths.iter().find(|p| p.path == path).unwrap();
+        assert_eq!(fold.rows, 1024);
+        jed::tooling::LANE_CEILING_OFF.set(true);
+        let mut ordinary = s.query(sql, &args).unwrap();
+        let want = ordinary.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        jed::tooling::LANE_CEILING_OFF.set(false);
+        assert_eq!(actual, want, "{sql}");
+        assert_eq!(rows.cost(), ordinary.cost(), "{sql}");
+    }
+}
+
+#[test]
 fn execution_paths_dense_integer() {
     let path = tmp("paths-packed.jed");
     let _ = std::fs::remove_file(&path);

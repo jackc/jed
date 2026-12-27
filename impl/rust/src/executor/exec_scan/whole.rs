@@ -211,6 +211,7 @@ pub(super) struct WholeFold {
     has_sum: bool,
     selection: Option<pipeline::selection::Selection>,
     test_cost: i64,
+    cardinality_cost: i64,
     pub(super) fold_cost: i64,
 }
 
@@ -247,17 +248,48 @@ impl WholeFold {
         } else {
             None
         };
-        // The caller can skip per-record spill accounting only when
-        // every variable-width input is proven inline by the selection.
+        // A length-only fold can skip spill accounting if every accessed
+        // column has a packed array region. Other scans use the per-record
+        // reader, including filtered folds that only need survivor lengths.
+        let mut cardinality_cost = 0;
+        if plan.filter.get().is_none() {
+            for spec in &plan.agg_specs {
+                if let Some(col) = cardinality_col(spec) {
+                    cardinality_cost += COSTS.operator_eval;
+                    if !columns.iter().any(|c| c.col == col) {
+                        columns.push(Column {
+                            col,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
         let reads_text = |c| selection.as_ref().is_some_and(|s| s.reads_text(c));
         for (c, (ty, &used)) in types.iter().zip(&plan.rel_masks[0]).enumerate() {
-            if used && crate::format::is_spillable(ty) && !reads_text(c) {
+            if used
+                && crate::format::is_spillable(ty)
+                && !reads_text(c)
+                && !(cardinality_cost != 0 && columns.iter().any(|a| a.col == c))
+            {
                 return None;
             }
         }
         for (i, spec) in plan.agg_specs.iter().enumerate() {
             if spec.plan == AggPlan::CountStar {
                 slots.push(None);
+                continue;
+            }
+            if cardinality_cost != 0 {
+                let col = cardinality_col(spec).or_else(|| {
+                    // COUNT(array) and COUNT(cardinality(array)) see the same NULLs.
+                    operand_col(spec).filter(|_| spec.plan == AggPlan::Count)
+                })?;
+                let idx = columns.iter().position(|a| a.col == col)?;
+                columns[idx].need_sum |= spec.plan == AggPlan::SumInt;
+                columns[idx].need_extrema |= matches!(spec.plan, AggPlan::Min | AggPlan::Max);
+                has_sum |= columns[idx].need_sum;
+                slots.push(Some(idx));
                 continue;
             }
             let col = operand_col(spec)?;
@@ -309,6 +341,7 @@ impl WholeFold {
             slots,
             selection,
             test_cost: test.as_ref().map_or(0, |t| t.cost()),
+            cardinality_cost,
             test,
             has_sum,
             fold_cost: 0,
@@ -326,9 +359,9 @@ impl WholeFold {
         log: Option<&paths::PathLog>,
     ) -> Option<usize> {
         let n = range.len() as i64;
-        self.fold_cost = 0;
+        self.fold_cost = self.cardinality_cost * n;
         let mut cost = self.test_cost * n;
-        if cost > 0 && meter.pending_trips(cost) {
+        if cost + self.fold_cost > 0 && meter.pending_trips(cost + self.fold_cost) {
             return None;
         }
         if self.has_sum
@@ -342,7 +375,19 @@ impl WholeFold {
         {
             return None;
         }
-        let kept = if let Some(filter) = &mut self.selection {
+        let kept = if self.cardinality_cost != 0 {
+            let packed = node.packed.as_ref()?;
+            for col in &mut self.columns {
+                let counts = packed.integer_array_counts(col.col)?;
+                col.reset();
+                for &len in &counts[range.clone()] {
+                    if len != u8::MAX {
+                        col.add(i64::from(len));
+                    }
+                }
+            }
+            n
+        } else if let Some(filter) = &mut self.selection {
             let (kept, units) = filter.select(node, range.clone(), meter, log)?;
             cost = units;
             for col in &mut self.columns {

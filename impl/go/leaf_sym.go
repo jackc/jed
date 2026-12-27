@@ -940,6 +940,26 @@ func (r *lazyRegion) arrElems(i int) (w int, base uint64, bw int, data []byte, b
 	return w, base, bw, data, start * bw
 }
 
+// arrContainsWord probes packed offsets without rebuilding a tagged array.
+// An out-of-range offset cannot equal any field in the stream.
+func (r *lazyRegion) arrContainsWord(i int, count byte, word uint64) bool {
+	if count == 0 {
+		return false
+	}
+	w, base, bw, data, bit := r.arrElems(i)
+	offset := (word - base) & (^uint64(0) >> (64 - 8*w))
+	if offset>>bw != 0 {
+		return false
+	}
+	for range count {
+		if getBits(data, bit, bw) == offset {
+			return true
+		}
+		bit += bw
+	}
+	return false
+}
+
 // arrValue is row i's present value of a typed-array region, constructed straight from its packed
 // elements (the value arrSpan's bytes decode to). The row must not be NULL. A time element outside
 // 0..=24:00:00 is corrupt, as in the value codec (time.md §5).

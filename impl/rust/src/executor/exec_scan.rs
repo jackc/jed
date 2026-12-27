@@ -4094,11 +4094,19 @@ impl Engine {
         // How each aggregate reads its operand, decided once: COUNT(col) reads only nullness (Track A4);
         // a variable-width operand reuses the value the filter resolved, if any; any other operand
         // reads straight from the leaf (a fixed-width slot never defers).
+        let mut lengths = Vec::<span_filter::ArrayLength>::new();
         let operands: Vec<OperandRead> = plan
             .agg_specs
             .iter()
             .enumerate()
             .map(|(si, spec)| match operand_col(spec) {
+                None if let Some(c) = cardinality_col(spec).filter(|&c| need(c)) => {
+                    let slot = lengths.iter().position(|a| a.col == c).unwrap_or_else(|| {
+                        lengths.push(span_filter::ArrayLength::new(c, &col_types[c]));
+                        lengths.len() - 1
+                    });
+                    OperandRead::Cardinality(slot)
+                }
                 None if spec.operand.is_some() => OperandRead::Expr(si),
                 None => OperandRead::None,
                 Some(c) if matches!(spec.plan, AggPlan::Count) => OperandRead::Nullness(c),
@@ -4196,11 +4204,14 @@ impl Engine {
                 nsurv += 1;
                 let fold_start = meter.accrued;
                 // Aggregate `si`'s operand for this record.
-                let operand = |read: OperandRead,
-                               scratch: &mut ScratchRow,
-                               meter: &mut Meter|
+                let mut operand = |read: OperandRead,
+                                   scratch: &mut ScratchRow,
+                                   meter: &mut Meter|
                  -> Result<Value> {
                     Ok(match read {
+                        OperandRead::Cardinality(slot) => {
+                            lengths[slot].read(node, i, scratch, meter)?
+                        }
                         OperandRead::Expr(si) => {
                             for &c in &operand_cols[si] {
                                 scratch.ensure(node, i, c)?;
@@ -4497,12 +4508,31 @@ pub(crate) enum LaneGroups {
     Spool(crate::spill_buffer::RowSpool),
 }
 
+/// A direct array length, with no intervening cast or other expression.
+fn cardinality_col(spec: &AggSpec) -> Option<usize> {
+    if matches!(
+        spec.plan,
+        AggPlan::Count | AggPlan::SumInt | AggPlan::Min | AggPlan::Max
+    ) && let Some(RExpr::ArrayFunc {
+        func: ArrayFunc::Cardinality,
+        args,
+        ..
+    }) = &spec.operand
+        && let [RExpr::Column(c)] = args.as_slice()
+    {
+        return Some(*c);
+    }
+    None
+}
+
 /// How the columnar aggregate lane reads one aggregate's operand per record (packed-leaf.md §11
 /// Track A4), decided once per statement.
 #[derive(Clone, Copy)]
 enum OperandRead {
     /// `COUNT(*)`: no operand.
     None,
+    /// `cardinality(col)`: one length shared across aggregate consumers.
+    Cardinality(usize),
     /// An expression: aggregate `si`'s operand, evaluated over the scratch row.
     Expr(usize),
     /// `COUNT(col)`: only the column's nullness.

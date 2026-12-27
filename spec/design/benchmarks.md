@@ -2676,7 +2676,14 @@ shutdown. Keep the temporary directory alive until these handles have closed.
 
 **Aggregate controls.** Use `int_array_unnest_scan` and `int_array_unnest_mixed`
 to exercise a lateral array source with a simple fold and then with multiple
-accumulators including exact SUM. `join_conditional_totals` varies the selector
+accumulators including exact SUM. Compare `int_array_cardinality_scan` with
+`int_array_cardinality_mixed` to check that adding count and extrema still
+reads the same packed lengths. `varscan_array_contains`, `gin_stats_common_tag`
+and `custom_plan_gin_common_tag` cover stored-element comparisons on text
+and bound integer terms. Inspect the rare bindings separately for indexed
+access. For `control_win_spool`, verify that the distinct and limit nodes
+receive only their own work when the window preserves primary-key order.
+`join_conditional_totals` varies the selector
 within each dimension key and combines repeated labels across dimensions.
 Compare with the tracker and taxi reads using their original SQL.
 
@@ -4777,7 +4784,7 @@ includes cache construction and other first-use costs and can be noisy.
 
 ### Native cursor instrumentation overhead
 
-Use `mise run bench:instrumentation` on the standard large dataset. Compare the
+Use `mise run bench:instrumentation` with the standard large and GIN datasets. Compare the
 ordinary drain, reading cursor statistics once, capturing execution paths alone,
 capturing the selected plan with inclusive costs and actual cardinalities, and
 capturing both diagnostics. Measure `EXPLAIN (ANALYZE, VERBOSE)`
@@ -4809,6 +4816,11 @@ and physical path. A two-byte integer control requires a packed reduction on
 100,000 values, 200,000 encoded payload bytes and zero materialized input
 rows. Also require 1,000 hash probes and an ordered index join stopping after
 ten outer rows in the corresponding controls.
+
+The mixed cardinality control must reduce all 200,000 packed array
+lengths with zero materialized input rows. Include `control_win_spool`
+in the cross-core comparison so a misplaced final sort charge cannot
+hide behind identical statement totals.
 
 For `group_by_agg` and `group_by_agg_multi_key`, require one million
 inputs to direct packed or typed grouping without scratch rows. The

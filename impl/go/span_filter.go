@@ -15,6 +15,7 @@ package jed
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"unicode/utf8"
 )
 
@@ -183,16 +184,18 @@ type spanAtom struct {
 	// the constant's non-NULL element bodies (encoded exactly as
 	// stored), kHasNull whether it has a NULL element. base is the operator charge plus the constant
 	// operand's replayed charge.
-	text     bool
-	k        []byte
-	kWidth   int
-	kCount   int64
-	op       arrayOpKind
-	elem     elemCodec
-	kElems   [][]byte
-	kHasNull bool
-	base     int64
-	spans    [][2]int
+	text      bool
+	k         []byte
+	kWidth    int
+	kCount    int64
+	op        arrayOpKind
+	elem      elemCodec
+	kElems    [][]byte
+	kHasNull  bool
+	singleton bool   // one fixed-width term for packed membership
+	word      uint64 // encoded element, before subtracting the page base
+	base      int64
+	spans     [][2]int
 }
 
 // compileSpanPred compiles filter for a lane over a single base relation whose column types are
@@ -331,6 +334,25 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 		m.Charge(costs.OperatorEval)
 		return n.colIsNull(i, a.col) != a.negated, true, nil
 	}
+	if a.singleton {
+		if pk, at := n.stored(i); pk != nil {
+			if r := pk.dirs.regions[a.col].lazy; r != nil && r.kind == regionArr {
+				if err := m.Guard(); err != nil {
+					return false, false, err
+				}
+				count := r.raw[at]
+				if count == 255 {
+					m.Charge(a.base)
+					return false, true, nil
+				}
+				m.Charge(a.base + arrayTraversal(int64(count), 1))
+				if err := m.Guard(); err != nil {
+					return false, false, err
+				}
+				return r.arrContainsWord(at, count, a.word), true, nil
+			}
+		}
+	}
 	var slot [16]byte
 	span, present, packed := n.colSpan(i, a.col, &slot)
 	if !packed {
@@ -365,22 +387,14 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 	if !inline {
 		return false, false, nil
 	}
-	colHasNull, ok := arrayElementSpans(body, a.elem, &a.spans)
+	cardinality, colHasNull, ok := arrayElementSpans(body, a.elem, &a.spans)
 	if !ok {
 		return false, false, nil
 	}
 	if err := m.Guard(); err != nil {
 		return false, false, err
 	}
-	// Spans omit NULLs. The validated dimensions give the complete cardinality.
-	cardinality := int64(len(a.spans))
-	if colHasNull {
-		cardinality = 1
-		for d := 0; d < int(body[0]); d++ {
-			cardinality *= int64(binary.BigEndian.Uint32(body[2+8*d:]))
-		}
-	}
-	m.Charge(a.base + arrayTraversal(cardinality, a.kCount))
+	m.Charge(a.base + arrayTraversal(int64(cardinality), a.kCount))
 	if err := m.Guard(); err != nil {
 		return false, false, err
 	}
@@ -442,45 +456,67 @@ func len16Payload(body []byte) ([]byte, bool) {
 	return body[2:], true
 }
 
-// arrayElementSpans walks an inline array body (spec/design/array.md §4) and collects its non-NULL
-// element bodies as [start, end) offsets into body; it reports whether any element is NULL. ok=false
+// A stored element can bypass the decoder only if the body carries all
+// validation and equality information needed by the operation.
+func arraySpanCodec(t *colType) (elemCodec, bool) {
+	if t == nil || t.Composite || t.Elem != nil || t.RangeElem != nil || t.Enum != nil || (t.Host != nil && t.Host.storedValid != nil) {
+		return elemCodec{}, false
+	}
+	es := t.Scalar
+	switch {
+	case es.isClass(layoutVarbytes) && es.usesClassEquality():
+		return elemCodec{text: es.IsText()}, true
+	case es.classInteger() && es.usesClassEquality():
+		return elemCodec{width: es.classBodyWidth()}, true
+	}
+	return elemCodec{}, false
+}
+
+// arrayElementSpans walks an inline array body (spec/design/array.md §4) and returns its cardinality.
+// When spans is supplied, collect non-NULL body offsets and report whether any element is NULL. ok=false
 // unless the body is exactly well-formed — the header the decoder accepts, every element in bounds,
 // text elements valid UTF-8, and no trailing bytes — so a malformed body falls back to the decoder,
 // which reports it.
-func arrayElementSpans(body []byte, elem elemCodec, spans *[][2]int) (anyNull, ok bool) {
-	*spans = (*spans)[:0]
+func arrayElementSpans(body []byte, elem elemCodec, spans *[][2]int) (count int, anyNull, ok bool) {
+	if spans != nil {
+		*spans = (*spans)[:0]
+	}
 	if len(body) < 2 {
-		return false, false
+		return 0, false, false
 	}
 	ndim, flags := int(body[0]), body[1]
 	if flags&^0x01 != 0 {
-		return false, false
+		return 0, false, false
 	}
 	pos := 2
 	if ndim == 0 {
-		return false, pos == len(body)
+		return 0, false, pos == len(body)
 	}
 	if ndim > 6 {
-		return false, false
+		return 0, false, false
 	}
 	n := 1
 	for d := 0; d < ndim; d++ {
 		if pos+8 > len(body) {
-			return false, false
+			return 0, false, false
 		}
-		dim := int(binary.BigEndian.Uint32(body[pos:]))
-		if dim != 0 && n > int(^uint(0)>>1)/dim {
-			return false, false
+		dim := int64(binary.BigEndian.Uint32(body[pos:]))
+		upper := int64(int32(binary.BigEndian.Uint32(body[pos+4:]))) + dim - 1
+		if upper < math.MinInt32 || upper > math.MaxInt32 || int64(n)*dim > 1<<31 {
+			return 0, false, false
 		}
-		n *= dim
+		n *= int(dim)
 		pos += 8 // length + lower bound
 	}
 	hasNulls := flags&0x01 != 0
+	if !hasNulls && spans == nil && elem.width > 0 {
+		return n, false, int64(n)*int64(elem.width) == int64(len(body)-pos)
+	}
 	var bitmap []byte
 	if hasNulls {
 		nb := (n + 7) / 8
 		if nb > len(body)-pos {
-			return false, false
+			return 0, false, false
 		}
 		bitmap = body[pos : pos+nb]
 		pos += nb
@@ -493,26 +529,28 @@ func arrayElementSpans(body []byte, elem elemCodec, spans *[][2]int) (anyNull, o
 		end := pos + elem.width
 		if elem.width == 0 {
 			if pos+2 > len(body) {
-				return false, false
+				return 0, false, false
 			}
 			end = pos + 2 + int(binary.BigEndian.Uint16(body[pos:]))
 		}
 		if end > len(body) {
-			return false, false
+			return 0, false, false
 		}
 		if elem.text && !utf8.Valid(body[pos+2:end]) {
-			return false, false
+			return 0, false, false
 		}
-		*spans = append(*spans, [2]int{pos, end})
+		if spans != nil {
+			*spans = append(*spans, [2]int{pos, end})
+		}
 		pos = end
 	}
-	return anyNull, pos == len(body)
+	return n, anyNull, pos == len(body)
 }
 
 // constantOperand evaluates a row-independent constant operand once: its value and the charge the
 // evaluator accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea /
 // host / numeric / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of those —
-// whose evaluation charges at most the constructor's operator_eval and reserves nothing.
+// including a built-in integer cast on an integer binding. Failed casts stay on the row path.
 func constantOperand(e *rExpr, env *evalEnv) (Value, int64, bool) {
 	literal := func(e *rExpr) bool {
 		switch e.kind {
@@ -526,6 +564,9 @@ func constantOperand(e *rExpr, env *evalEnv) (Value, int64, bool) {
 			return Value{}, 0, false
 		}
 		for _, el := range e.sargs {
+			if plainParameterCast(el) && el.result.IsInteger() && env != nil && el.operand.index < len(env.params) && env.params[el.operand.index].kind == ValInt {
+				continue
+			}
 			if !literal(el) {
 				return Value{}, 0, false
 			}
@@ -676,22 +717,11 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 			return nil
 		}
 		t := colTypes[col]
-		if t.Elem == nil || !isScalar(*t.Elem) {
+		elem, ok := arraySpanCodec(t.Elem)
+		if !ok {
 			return nil
 		}
 		es := t.Elem.Scalar
-		var elem elemCodec
-		switch {
-		case es.isClass(layoutVarbytes) && es.usesClassEquality():
-			// text and bytea elements (layout-classes.md §3): equal bodies ⇔ equal elements.
-			elem = elemCodec{text: es.IsText()}
-		case es.classInteger():
-			// An integer class (the integers, date, time, the two timestamps): equal int-be-signflip
-			// bodies ⇔ equal elements (layout-classes.md §3).
-			elem = elemCodec{width: es.classBodyWidth()}
-		default:
-			return nil
-		}
 		k, charge, ok := constantOperand(other, env)
 		if !ok || k.kind != ValArray {
 			return nil
@@ -719,6 +749,10 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 				return nil
 			}
 			a.kElems = append(a.kElems, encodeValue(*t.Elem, v)[1:])
+		}
+		if elem.width != 0 && op != arrayKContainsCol && len(a.kElems) == 1 && !a.kHasNull {
+			a.singleton = true
+			a.word = beUint(a.kElems[0])
 		}
 		return a
 	}

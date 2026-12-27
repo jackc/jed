@@ -723,7 +723,7 @@ WINDOW_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
 WINDOW_SHARE_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                       query.order_by query.window query.window_ranking query.window_offset
                       query.window_aggregate query.window_named query.window_base_extend
-                      query.cte query.limit query.offset query.order_by_keys query.distinct types.i32 resource.query_memory resource.cost_limit].freeze
+                      query.cte query.limit query.offset query.order_by_keys query.distinct expr.arithmetic types.i32 resource.query_memory resource.cost_limit].freeze
 GIN_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan dml.insert
              dml.insert_multi_row query.select query.order_by types.i32 types.array
              func.array_containment].freeze
@@ -5801,7 +5801,8 @@ def gen_unnest_fold(seed)
   expected = [xs.size, live.size, live.min, live.max, live.sum].map(&:to_s)
   requires = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                 query.aggregates query.cross_join query.table_alias query.set_returning types.array
-                types.i32 types.i64 func.unnest expr.arithmetic null.three_valued]
+                types.i32 types.i64 func.unnest expr.arithmetic null.three_valued
+                func.array func.array_containment query.where_eq expr.case resource.cost_limit]
   out = header(seed, requires, "lateral array batches vs expression aggregate")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, xs i32[])")
   values = xs.map { |x| x || "NULL" }.join(",")
@@ -5809,6 +5810,34 @@ def gen_unnest_fold(seed)
   ["x", "x+0"].each do |expr|
     q(out, "IIIII", "SELECT count(*),count(x),min(x),max(#{expr}),sum(x) FROM t CROSS JOIN unnest(xs) AS u(x)", expected)
   end
+  # The neutral expression requires a value, the direct call can use
+  # a stored count. The CASE moves the predicate out of the scan.
+  ["cardinality(xs)", "cardinality(xs)+0"].each do |arg|
+    out << "# max_cost: 1000000"
+    q(out, "IIII", "SELECT count(#{arg}),min(#{arg}),max(#{arg}),sum(#{arg}) FROM t", ["2", "0", xs.size.to_s, xs.size.to_s])
+  end
+  [live.first, 51].each do |needle|
+    predicate = "xs @> ARRAY[#{needle}]"
+    count = [live.include?(needle) ? "1" : "0"]
+    out << "# max_cost: 1000000"
+    q(out, "I", "SELECT count(*) FROM t WHERE #{predicate}", count)
+    q(out, "I", "SELECT sum(CASE WHEN #{predicate} THEN 1 ELSE 0 END) FROM t", count)
+  end
+  # A run of one-dimensional arrays is eligible for integer packing.
+  # Vary the page base and exercise offsets at either end of a batch.
+  base = rng.rand(-1000..1000)
+  data = Array.new(513) { |i| [base + i, base + i + 1] }
+  data.each_slice(180).with_index do |part, j|
+    values = part.map.with_index { |pair, i| "(#{4 + j * 180 + i},'{#{pair.join(',')}}')" }
+    stmt(out, "INSERT INTO t VALUES #{values.join(',')}")
+  end
+  needle = base + rng.rand(0..514)
+  matches = [xs, *data].select { |a| a.include?(needle) }
+  total = matches.empty? ? "NULL" : matches.sum(&:size).to_s
+  predicate = "xs && ARRAY[#{needle}]"
+  out << "# max_cost: 1000000"
+  q(out, "I", "SELECT sum(cardinality(xs)) FROM t WHERE #{predicate}", [total])
+  q(out, "I", "SELECT sum(CASE WHEN #{predicate} THEN cardinality(xs) END) FROM t", [total])
   out.join("\n") + "\n"
 end
 
@@ -6965,6 +6994,15 @@ def gen_window_share(seed)
   # this result through the blocking spools on file-backed databases.
   ordered = rows.sort_by { |id, _g, v| [v, id] }.map(&:first)
   numbers = ordered.each_with_index.to_h { |id, i| [id, i + 1] }
+  # A distinct window in PK order can skip a sort. Force sorting
+  # with a neutral expression and check both directions after the window.
+  [["ASC", ids], ["DESC", ids.reverse]].each do |dir, order|
+    expected = order.drop(2).first(5).flat_map { |id| [id.to_s, numbers[id].to_s] }
+    ["id", "id+0"].each do |key|
+      out << "# max_cost: 1000000"
+      q(out, "II", "SELECT DISTINCT #{key},row_number() OVER (ORDER BY v,id) FROM t ORDER BY #{key} #{dir} LIMIT 5 OFFSET 2", expected)
+    end
+  end
   cte = "WITH c AS MATERIALIZED (SELECT id,g,v FROM t)"
   [[:same, ordered, "v,id"], [:other, ids, "id"]].each do |kind, order, keys|
     expected = order.drop(2).first(5).flat_map { |id| [id.to_s, numbers[id].to_s] }

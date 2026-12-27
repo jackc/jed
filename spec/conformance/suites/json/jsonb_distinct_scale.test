@@ -69,7 +69,7 @@ SELECT b FROM t WHERE id IN (1, 5, 9) INTERSECT SELECT b FROM t WHERE id IN (2, 
 {"a": 1}
 
 # A window PARTITION BY partitions by value.
-# cost: 218
+# cost: 146
 query II nosort
 SELECT id, count(*) OVER (PARTITION BY b)::i32 FROM t ORDER BY id
 ----

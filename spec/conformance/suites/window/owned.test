@@ -57,7 +57,10 @@ SELECT id,row_number() OVER (PARTITION BY k ORDER BY id DESC) FROM c ORDER BY id
 6
 1
 
-# Pass the extended row through ORDER BY and DISTINCT, including under forced spill.
+# Pass the extended row through DISTINCT, including under forced spill.
+# The PK order survives the window. Scan 7, window 10, distinct 72, output 3.
+# max_cost: 93
+# cost: 92
 query II nosort
 SELECT DISTINCT id,row_number() OVER (ORDER BY k NULLS FIRST,id) FROM t ORDER BY id LIMIT 3 OFFSET 1
 ----
@@ -67,3 +70,17 @@ SELECT DISTINCT id,row_number() OVER (ORDER BY k NULLS FIRST,id) FROM t ORDER BY
 4
 4
 3
+
+# Reverse the completed rows before DISTINCT and slicing. The window's
+# internal order and result positions agree with the forward query.
+# max_cost: 93
+# cost: 92
+query II nosort
+SELECT DISTINCT id,row_number() OVER (ORDER BY k NULLS FIRST,id) FROM t ORDER BY id DESC LIMIT 3 OFFSET 1
+----
+5
+5
+4
+3
+3
+4

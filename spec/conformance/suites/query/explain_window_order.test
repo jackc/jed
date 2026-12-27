@@ -1,0 +1,84 @@
+# The full Window preserves primary-key order even when its own partition
+# order differs. Distinct charges only membership work and Limit only output.
+# requires: ddl.create_table, ddl.primary_key, dml.insert_multi_row, query.select, query.distinct, query.order_by, query.order_by_keys, query.limit, query.explain, query.explain_analyze, query.window, types.i32, resource.cost_metering
+
+statement ok
+CREATE TABLE w (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO w VALUES (3,2),(1,2),(4,1),(2,1)
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT DISTINCT id,row_number() OVER (ORDER BY v,id) FROM w ORDER BY id LIMIT 2
+----
+0
+Analyze
+cost=59 rows=2
+2
+59
+59
+1
+Limit
+limit=2
+2
+59
+59
+2
+Distinct
+-
+4
+57
+57
+3
+Window
+funcs=1
+4
+9
+9
+4
+Scan w
+Full scan; touched=2; ordered: pk ordered
+4
+5
+5
+
+# A different final order requires a real sort, charged only to Sort.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT DISTINCT id,v,row_number() OVER (ORDER BY id) FROM w ORDER BY v,id LIMIT 2
+----
+0
+Analyze
+cost=91 rows=2
+2
+91
+91
+1
+Limit
+limit=2
+2
+91
+91
+2
+Sort
+keys=2
+4
+89
+89
+3
+Distinct
+-
+4
+57
+57
+4
+Window
+funcs=1
+4
+9
+9
+5
+Scan w
+Full scan; touched=2
+4
+5
+5

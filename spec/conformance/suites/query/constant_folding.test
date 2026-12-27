@@ -186,7 +186,7 @@ NULL
 1
 
 # A window PARTITION BY / ORDER BY key folds the same way.
-# cost: 40
+# cost: 16
 query II nosort
 SELECT id, row_number() OVER (PARTITION BY x * (1 - 1) ORDER BY id + (2 - 2)) FROM t ORDER BY id
 ----

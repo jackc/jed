@@ -788,8 +788,8 @@ pub(crate) fn statistics_gin_total_entries(
     ))
 }
 
-// Casts can expose a binding only if the value fits without conversion.
-fn gin_parameter_cast(expr: &RExpr) -> Option<(usize, ScalarType)> {
+// A plain built-in cast of a parameter. Callers must check the bound value.
+pub(super) fn plain_parameter_cast(expr: &RExpr) -> Option<(usize, ScalarType)> {
     if let RExpr::Cast {
         inner,
         target,
@@ -812,7 +812,7 @@ fn gin_parameter_cast(expr: &RExpr) -> Option<(usize, ScalarType)> {
 /// Read a term without executing a cast. The probe records the parameter read
 /// before the custom plan tests whether its value already fits the target.
 fn statistics_gin_constant(expr: &RExpr) -> Option<Value> {
-    if let Some((i, target)) = gin_parameter_cast(expr) {
+    if let Some((i, target)) = plain_parameter_cast(expr) {
         let value = plan_params::param_bound_value(i)?;
         return access_path::gin_value_fits(&ColType::Scalar(target), &value).then_some(value);
     }
@@ -854,7 +854,7 @@ fn gin_frequency_operand(
     let i = match elem {
         RExpr::Param(i) => *i,
         _ => {
-            let (i, target) = gin_parameter_cast(elem)?;
+            let (i, target) = plain_parameter_cast(elem)?;
             if target != *ty {
                 return None;
             }

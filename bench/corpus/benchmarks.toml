@@ -6943,6 +6943,9 @@ iterations = 10
 seed = 4241
 expect_rows_per_iter = 1
 
+# The packed folds finish in a fraction of a millisecond. Allow enough
+# samples for a stable result while keeping each run below the standard
+# lifetime budget, including warmup (600,159 and 2,000,159 units per call).
 [[bench]]
 name = "int_array_cardinality_scan"
 description = "Full scan summing cardinality(tags) over the 200k-row bigint[] column: every array value read, no index"
@@ -6951,7 +6954,19 @@ kind = "query"
 engines = ["jed", "postgres"]
 sql = "SELECT sum(cardinality(tags)) FROM docs"
 warmup = 3
-iterations = 30
+iterations = 1200
+seed = 4242
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "int_array_cardinality_mixed"
+description = "Reduce one stored array length into count, sum and extrema over 200k rows"
+dataset = "gin"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT count(*),count(cardinality(tags)),sum(cardinality(tags)),min(cardinality(tags)),max(cardinality(tags)) FROM docs"
+warmup = 3
+iterations = 400
 seed = 4242
 expect_rows_per_iter = 1
 

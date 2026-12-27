@@ -3,13 +3,15 @@
 import type { ColType } from "./catalog.ts";
 import { bindSelection, wordRange, decodeWindow } from "./integer_selection.ts";
 import type { Meter } from "./cost.ts";
+import { COSTS } from "./costs.ts";
 import { type Acc, foldSmallCoefficient, type SelectPlan, type SmallSum } from "./executor.ts";
 import { fixedValueWidth, narrowSlot } from "./format.ts";
 import { INTEGER_BATCH, integerPredicate, NULL_INTEGER } from "./integer_pipeline.ts";
 import { classBodyWidth } from "./layout.ts";
-import { colIsNull, type PackedLeaf, type PNode } from "./pmap.ts";
+import { colIsNull, type PackedLeaf, type PNode, storedIndex, storedLeaf } from "./pmap.ts";
+import { arrayElementCodec, type ElemCodec, inlineArrayLength } from "./span_filter.ts";
 import { isInteger, maxOf, minOf } from "./types.ts";
-import { intValue, type Value } from "./value.ts";
+import { intValue, nullValue, type Value } from "./value.ts";
 
 type Test = NonNullable<ReturnType<typeof integerPredicate>>;
 
@@ -34,6 +36,57 @@ function presentRows(
     }
   }
   return count;
+}
+
+// One binding per column. If a filter or another operand prevents a batch,
+// the record reader can still reuse the length across surviving consumers.
+class Cardinality {
+  readonly index: number;
+  readonly elem: ElemCodec;
+  private row = -1;
+  private value?: Value;
+
+  constructor(index: number, elem: ElemCodec) {
+    this.index = index;
+    this.elem = elem;
+  }
+
+  read(n: PNode, i: number, row: number, meter: Meter): Value | undefined {
+    if (this.row !== row) {
+      const p = storedLeaf(n, i);
+      if (!p) return undefined;
+      const at = storedIndex(n, i);
+      const counts = p.arrayCounts(this.index);
+      if (counts !== undefined) {
+        const length = p.payload[counts + at]!;
+        this.value = length === 255 ? nullValue() : intValue(BigInt(length));
+      } else {
+        const length = inlineArrayLength(p, at, this.index, this.elem);
+        if (length === null) return undefined;
+        this.value = length < 0 ? nullValue() : intValue(BigInt(length));
+      }
+      this.row = row;
+    }
+    meter.guard();
+    meter.charge(COSTS.operatorEval);
+    meter.guard();
+    return this.value;
+  }
+}
+
+export function bindCardinalities(plan: SelectPlan, types: ColType[]) {
+  const bindings: (Cardinality | undefined)[] = [];
+  for (const [s, spec] of plan.aggSpecs.entries()) {
+    const e = spec.operand;
+    if (e?.kind !== "arrayFunc" || e.func !== "cardinality" || e.args[0]?.kind !== "column")
+      continue;
+    if (!["count", "sumInt", "min", "max"].includes(spec.plan)) continue;
+    const c = e.args[0].index;
+    if (!plan.relMasks[0]![c]) continue;
+    const elem = arrayElementCodec(types[c]!);
+    if (elem) bindings[s] = bindings.find((b) => b?.index === c) ?? new Cardinality(c, elem);
+  }
+  return bindings;
 }
 
 class Column {
@@ -205,7 +258,8 @@ class WholeFold {
   readonly slots: (Column | null)[] = [];
   readonly test: Test | null;
   readonly decoded = new Float64Array(INTEGER_BATCH);
-  readonly cost: bigint;
+  cost: bigint;
+  lengths?: Column;
   filterCost = 0n;
   decimalWork = 0;
   readonly exact: { indices: number[]; col: number; count: number; next?: SmallSum }[] = [];
@@ -247,7 +301,28 @@ class WholeFold {
     // The predicate column comes first. Other columns gather only the
     // selected offsets, preserving each operand's independent NULLs.
     let kept = size;
-    if (this.selection) {
+    if (this.lengths) {
+      const col = this.lengths;
+      const p = n.packed;
+      const counts = p?.arrayCounts(col.index);
+      if (!p || counts === undefined) return -1;
+      let count = 0,
+        sum = 0,
+        lo = 255,
+        hi = 0;
+      for (let i = first; i < end; i++) {
+        const length = p.payload[counts + i]!;
+        if (length === 255) continue;
+        count++;
+        sum += length;
+        lo = Math.min(lo, length);
+        hi = Math.max(hi, length);
+      }
+      col.count = count;
+      col.sum = sum;
+      col.lo = lo;
+      col.hi = hi;
+    } else if (this.selection) {
       if (!n.packed) return -1;
       kept = this.selection.select(n.packed, first, end, meter);
       if (kept < 0) return -1;
@@ -325,7 +400,7 @@ class WholeFold {
         item.next = next;
       }
     }
-    this.filterCost = cost;
+    this.filterCost = this.lengths ? 0n : cost;
     if (cost) meter.charge(cost);
     for (let i = 0; i < accs.length; i++) {
       const a = accs[i]!;
@@ -369,6 +444,7 @@ export function bindWholeFold(
   plan: SelectPlan,
   types: ColType[],
   params: Value[],
+  cardinalities: (Cardinality | undefined)[],
 ): WholeFold | null {
   const integer = (c: number, wide = false) => {
     const t = types[c];
@@ -381,6 +457,25 @@ export function bindWholeFold(
     );
   };
   let filter = plan.filter;
+  if (cardinalities.length) {
+    // Only an unfiltered scan of a single packed array can skip per-row
+    // spill accounting. The record reader handles all other lengths.
+    if (filter) return null;
+    const fold = new WholeFold(null);
+    for (const [s, spec] of plan.aggSpecs.entries()) {
+      if (spec.plan === "countStar") {
+        fold.slots.push(null);
+        continue;
+      }
+      const input = cardinalities[s];
+      if (!input || (fold.lengths && input.index !== fold.lengths.index)) return null;
+      fold.lengths ??= fold.column(input.index);
+      fold.slots.push(fold.lengths);
+      fold.cost += COSTS.operatorEval;
+      if (spec.plan === "sumInt") fold.hasSum = true;
+    }
+    return fold;
+  }
   let test: Test | null = null;
   if (
     filter?.kind === "compare" &&

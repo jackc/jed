@@ -225,6 +225,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] Stream [integer-array batches](spec/design/array-functions.md) into lateral
   aggregates. Prune unused dependent keys, filter eligible pairs earlier and
   recognize literal substring LIKE patterns.
+- [x] Use [stored array lengths and element comparisons](spec/design/packed-leaf.md)
+  for reductions and filters under cost limits. Preserve primary-key order
+  across [full windows](spec/design/window.md) and plain DISTINCT.
 - [x] Batch [integer index aggregates](spec/design/indexes.md), cover eligible
   extrema and reuse private page metadata for non-retaining Go scans.
 - [x] Cost grouping by key and selector before dimension joins for

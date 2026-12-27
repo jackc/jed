@@ -10010,6 +10010,37 @@ export function narrowSlot(reg: FixedRegion, payload: Uint8Array, i: number): nu
 // bytes(255) slot).
 const FIXED_SPAN_SCRATCH = new Uint8Array(255);
 
+// Bit address of the first packed element of row i.
+function paxArrBit(payload: Uint8Array, r: ArrRegion, i: number): number {
+  const k = Math.floor(i / ARR_INDEX_ROWS);
+  let start = r.starts[k]!;
+  for (let j = k * ARR_INDEX_ROWS; j < i; j++) {
+    const cj = payload[r.counts + j]!;
+    if (cj !== 255) start += cj;
+  }
+  return r.data * 8 + start * r.bits;
+}
+
+// Subtract the region base at the stored width. Two unsigned halves
+// keep even a 64-bit offset exact without allocating a bigint.
+function paxArrContains(payload: Uint8Array, r: ArrRegion, i: number, elem: Uint8Array): boolean {
+  const count = payload[r.counts + i]!;
+  if (count === 0 || count === 255 || elem.length !== r.w) return false;
+  const base = r.counts + paxArrN(r);
+  const hw = Math.max(0, r.w - 4);
+  const diff = beUintN(elem, hw, r.w - hw) - beUintN(payload, base + hw, r.w - hw);
+  const lo = r.w === 2 ? diff & 0xffff : diff >>> 0;
+  const hi = hw ? (beUintN(elem, 0, hw) - beUintN(payload, base, hw) - Number(diff < 0)) >>> 0 : 0;
+  const highBits = Math.max(0, r.bits - 32);
+  if (highBits === 0 && hi !== 0) return false;
+  let bit = paxArrBit(payload, r, i);
+  for (let e = 0; e < count; e++, bit += r.bits) {
+    if (getBitsN(payload, bit + highBits, r.bits - highBits) !== lo) continue;
+    if (highBits === 0 || getBitsN(payload, bit, highBits) === hi) return true;
+  }
+  return false;
+}
+
 // paxArrSpan is packed-array value i in its plain tagged form (NULL = empty), decoded alone into a
 // fresh buffer the caller owns: the region is never rebuilt.
 function paxArrSpan(payload: Uint8Array, r: ArrRegion, i: number): Uint8Array {
@@ -10021,13 +10052,7 @@ function paxArrSpan(payload: Uint8Array, r: ArrRegion, i: number): Uint8Array {
   body[1] = 1; // tag 0x00, ndim 1, flags 0
   body[6] = cnt; // the u32 element count (at most 254)
   body[10] = 1; // the u32 lower bound 1
-  const k = Math.floor(i / ARR_INDEX_ROWS);
-  let start = r.starts[k]!;
-  for (let j = k * ARR_INDEX_ROWS; j < i; j++) {
-    const cj = payload[r.counts + j]!;
-    if (cj !== 255) start += cj;
-  }
-  let bit = r.data * 8 + start * r.bits;
+  let bit = paxArrBit(payload, r, i);
   let o = 11;
   if (w <= 4) {
     const nbase = beUintN(payload, r.counts + paxArrN(r), w);
@@ -10072,13 +10097,7 @@ function paxArrValue(payload: Uint8Array, r: ArrRegion, i: number, ty: ColType):
   const cnt = payload[r.counts + i]!;
   if (cnt === 0) return emptyArray();
   const w = r.w;
-  const k = Math.floor(i / ARR_INDEX_ROWS);
-  let start = r.starts[k]!;
-  for (let j = k * ARR_INDEX_ROWS; j < i; j++) {
-    const cj = payload[r.counts + j]!;
-    if (cj !== 255) start += cj;
-  }
-  let bit = r.data * 8 + start * r.bits;
+  let bit = paxArrBit(payload, r, i);
   const at = r.counts + paxArrN(r);
   const elements = new Array<Value>(cnt);
   if (w <= 4) {
@@ -10488,6 +10507,14 @@ export function decodeLeafNode(
       const r = regions[c]!;
       if (!numCol[c] || r.kind !== "fixed" || r.width > 4 || r.bitmap < 0) return undefined;
       return r.lazy === 0 || (r.lazy === 2 && r.pf === null) ? r : undefined;
+    },
+    arrayCounts(c) {
+      const r = regions[c]!;
+      return r.kind === "arr" ? r.counts : undefined;
+    },
+    arrayContains(i, c, element) {
+      const r = regions[c]!;
+      return r.kind === "arr" && paxArrContains(payload, r, i, element);
     },
     fixedNullCount(c, first, end) {
       const reg = regions[c]!;

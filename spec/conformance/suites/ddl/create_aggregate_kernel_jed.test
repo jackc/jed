@@ -154,7 +154,7 @@ SELECT count(DISTINCT x), count(*) FILTER (WHERE g = 2), sum(x) FILTER (WHERE id
 
 # ---- window: the same kernels as window aggregates ------------------------------------------------
 
-# cost: 91
+# cost: 51
 query ITIIT nosort
 SELECT id, tsum(x) OVER (ORDER BY id), tcount(*) OVER (PARTITION BY g), tmin(x) OVER (PARTITION BY g), tgather(s) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id
 ----
@@ -184,7 +184,7 @@ SELECT id, tsum(x) OVER (ORDER BY id), tcount(*) OVER (PARTITION BY g), tmin(x) 
 -3
 {NULL,c,a}
 
-# cost: 91
+# cost: 51
 query ITIIT nosort
 SELECT id, sum(x) OVER (ORDER BY id), count(*) OVER (PARTITION BY g), min(x) OVER (PARTITION BY g), array_agg(s) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id
 ----

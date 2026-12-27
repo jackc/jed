@@ -193,6 +193,9 @@ that return `NULL` for an out-of-shape request (PG; oracle-pinned):
 - `array_ndims(a)` — the dimension count; **`NULL` for the empty array `{}`** (`ndim 0`).
 - `cardinality(a)` — the **total** element count (product of `dims`); **`0` for `{}`** (not
   `NULL` — the one introspector that distinguishes empty from absent).
+  A reduction over a stored array may use its validated length without
+  materializing the elements ([packed-leaf.md §11](packed-leaf.md)).
+  NULL elements count toward the length. A NULL array remains NULL.
 - `array_length(a, d)` — the length of dimension `d`; `NULL` if `a` is empty or `d ∉ [1, ndim]`
   (so `array_length('{1,2,3}', 2)` and `array_length('{1,2,3}', 0)` are `NULL`).
 - `array_lower(a, d)` / `array_upper(a, d)` — dimension `d`'s lower / upper bound; `NULL` if `a`

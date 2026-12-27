@@ -9681,7 +9681,7 @@ pub(crate) fn end_attempt_inits(accepted: bool) {
 /// or host function, operator or cast whose registration is not volatile (builtin-registration.md
 /// §3.3 item 4) — nothing that reads entropy, the per-call clock or a sequence, runs a subquery or
 /// keeps per-node state. Anything else — a volatile call, a regex (its compile is charged once per
-/// node), JSON/array/range operators — is not safe, and such a statement keeps the row path
+/// node), other array operations, JSON/range operators — is not safe, and such a statement keeps the row path
 /// wherever the lane would be an attempt.
 pub(crate) fn discard_safe(e: &RExpr) -> bool {
     match e {
@@ -9701,7 +9701,18 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         | RExpr::ConstTime(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstInterval(_)
+        | RExpr::ConstArray(_)
         | RExpr::ConstNull => true,
+        RExpr::Array { elems, nested, .. } => !*nested && elems.iter().all(discard_safe),
+        RExpr::ArrayFunc {
+            func:
+                ArrayFunc::Cardinality
+                | ArrayFunc::Contains
+                | ArrayFunc::ContainedBy
+                | ArrayFunc::Overlaps,
+            args,
+            ..
+        } => args.iter().all(discard_safe),
         RExpr::Not(inner, _) => discard_safe(inner),
         RExpr::Cast { inner, .. } => discard_safe(inner),
         RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => discard_safe(operand),

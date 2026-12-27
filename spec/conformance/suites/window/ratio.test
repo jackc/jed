@@ -17,7 +17,7 @@ INSERT INTO t VALUES (1, 10), (2, 10), (3, 30), (4, 40)
 # ORDER BY v — peer groups {10:id1,id2}[0,2), {30:id3}[2,3), {40:id4}[3,4); N=4.
 # percent_rank: 0/3, 0/3, 2/3, 3/3 ; cume_dist: 2/4, 2/4, 3/4, 4/4.
 # names: id, pr, cd
-# cost: 49
+# cost: 17
 query IRR nosort
 SELECT id, percent_rank() OVER (ORDER BY v) AS pr, cume_dist() OVER (ORDER BY v) AS cd FROM t ORDER BY id
 ----

@@ -437,7 +437,10 @@ impl Engine {
         }
         let distinct_order = plan.distinct_order();
         let mut prior_sort = None;
-        if !plan.order.is_empty() && distinct_order.is_none() {
+        if !plan.order.is_empty()
+            && distinct_order.is_none()
+            && !(plan.has_window && plan.phys.pk_ordered)
+        {
             let before = meter.accrued;
             rows = self.blocking_order(plan, rows, env, meter)?;
             if plan.distinct {
@@ -774,6 +777,9 @@ impl Engine {
             env,
             meter,
         )?;
+        if plan.phys.pk_reverse {
+            materialized.reverse();
+        }
         meter.release_rows_masked(&materialized, &mask);
         let mut out = self.blocking_spool();
         for row in materialized {

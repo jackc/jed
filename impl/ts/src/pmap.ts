@@ -86,6 +86,10 @@ export interface PackedLeaf {
   numSlot(i: number, c: number): number;
   // Borrow a narrow numeric region with plain or exception-free offset slots.
   narrowRegion(c: number): FixedRegion | undefined;
+  // Offset of the validated packed-array count bytes in payload (255 is NULL).
+  arrayCounts(c: number): number | undefined;
+  // Probe one present packed array for an encoded element of its own width.
+  arrayContains(i: number, c: number, element: Uint8Array): boolean;
   // NULL bits in [first, end) of a bound fixed-width column.
   fixedNullCount(c: number, first: number, end: number): number;
   // Same contract for one borrowed range. Use numSlot if this layout has no bound reader.

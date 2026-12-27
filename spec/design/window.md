@@ -380,6 +380,17 @@ sorted position vector. Match slots, direction, NULL placement, collation and
 tie order. Charge the keys at both logical stages and compute all window results
 before slicing the final output. This reuse has no effect on prefix eligibility.
 
+When the planner proves primary-key order for the final `ORDER BY`
+([planner.md §4](planner.md)), the full window stage needs no final sort.
+Partition ordering assigns results to the original input positions. Keep
+the forward storage order for an ascending PK prefix. For a descending
+order covering the full unique PK, reverse the completed rows **after**
+evaluating all windows so input order still breaks window ties. Plain
+`DISTINCT` keeps the first occurrence in this order before `OFFSET` and
+`LIMIT`. This applies equally to resident and spooled rows. Charge the
+window keys as usual and omit all final sort work. Only §5.2a permits
+reading a prefix, which already arrives in the requested direction.
+
 ### 5.2a The windowed top-N (a `LIMIT` short-circuit)
 
 The stage above materializes the whole partition. When the query has a `LIMIT` and the window is

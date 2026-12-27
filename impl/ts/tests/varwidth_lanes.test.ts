@@ -20,7 +20,7 @@ import type { ColType } from "../src/catalog.ts";
 import { encodeValue } from "../src/format.ts";
 import { arrayElementSpans, utf8CodePoints } from "../src/span_filter.ts";
 import { createDatabase, laneCeiling, openDatabase, type Session } from "../src/tooling.ts";
-import { render, textValue, type Value } from "../src/value.ts";
+import { intValue, render, textValue, type Value } from "../src/value.ts";
 import { queryOutcome } from "./util.ts";
 
 const SEED = [
@@ -73,6 +73,9 @@ const QUERIES = [
   "SELECT count(*) FROM vt WHERE nums @> '{3}'::i32[]",
   "SELECT count(*) FROM vt WHERE nums && '{1,-1}'::i32[]",
   "SELECT count(*) FROM vt WHERE nums <@ '{1,2,3}'::i32[]",
+  // Inline, compressed and external arrays, with both cardinality and a predicate.
+  "SELECT sum(cardinality(tags)), count(cardinality(nums)) FROM vt",
+  "SELECT min(cardinality(nums)), max(cardinality(nums)) FROM vt WHERE tags && '{a,b}'::text[]",
   // Mixed: atoms beside generic predicates, OR / NOT (generic), short-circuit order.
   "SELECT count(*) FROM vt WHERE s = 'a' AND n > 1",
   "SELECT count(*) FROM vt WHERE n > 1 AND s = 'a' AND tags @> '{a}'::text[]",
@@ -127,6 +130,7 @@ function checkAll(s: Session): void {
   // A bind parameter is a row-independent constant too.
   check(s, "SELECT count(*) FROM vt WHERE s = $1", [textValue("v4")]);
   check(s, "SELECT id FROM vt WHERE s <> $1 AND n = 3", [textValue("v3")]);
+  check(s, "SELECT count(*) FROM vt WHERE nums @> ARRAY[$1::i32]", [intValue(2n)]);
 }
 
 test("variable-width lanes match the row path", () => {
@@ -136,6 +140,11 @@ test("variable-width lanes match the row path", () => {
     const filedb = createDatabase(path, { skipFsync: true });
     const seed = filedb.session();
     for (const sql of SEED) seed.execute(sql);
+    seed.execute("CREATE TABLE packed_arrays (id i32 PRIMARY KEY, nums bigint[])");
+    seed.execute(
+      "INSERT INTO packed_arrays SELECT g, CASE WHEN g%7=0 THEN NULL WHEN g%7=1 THEN " +
+        "'{}'::bigint[] ELSE ARRAY[g::bigint, (g%3)::bigint] END FROM generate_series(1,400) g",
+    );
     // Incompressible text and a large text array, stored out of line (large-values.md §12).
     let x = 0x9e3779b97f4a7c15n;
     const mask = (1n << 64n) - 1n;
@@ -158,6 +167,38 @@ test("variable-width lanes match the row path", () => {
 
     const paged = openDatabase(path, { skipFsync: true });
     try {
+      const profiled = paged.session({
+        capturePlan: true,
+        capturePaths: true,
+        maxCost: 1000000n,
+        lifetimeMaxCost: 10000000n,
+      });
+      for (const [sql, params] of [
+        [
+          "SELECT count(cardinality(nums)), sum(cardinality(nums)), min(cardinality(nums)), " +
+            "max(cardinality(nums)) FROM packed_arrays",
+          [],
+        ],
+        ["SELECT sum(cardinality(nums)) FROM vt WHERE nums @> ARRAY[$1::i32]", [intValue(2n)]],
+      ] as const) {
+        const stmt = profiled.prepareStatement(sql);
+        const observe = () => {
+          const r = profiled.queryPrepared(stmt, [...params]);
+          const rows = [...r];
+          r.close();
+          return { rows, cost: r.cost, plan: r.stats.plan, paths: r.stats.paths };
+        };
+        const fast = observe();
+        const path = params.length ? "aggregate/column" : "aggregate/packed";
+        assert.equal(fast.paths.find((p) => p.path === path)?.rows, 400n, sql);
+        laneCeiling.off = true;
+        try {
+          assert.deepEqual({ ...fast, paths: [] }, { ...observe(), paths: [] }, sql);
+        } finally {
+          laneCeiling.off = false;
+        }
+      }
+      profiled.close();
       const s = paged.session();
       // Clean (Packed) leaves faulted from the file.
       checkAll(s);
@@ -265,7 +306,8 @@ test("arrayElementSpans walks well-formed bodies and rejects malformed ones", ()
   const spans: number[] = [];
   const text = { width: 0, text: true };
   const body = textArrayBody(["a", null, "é", ""]);
-  assert.equal(arrayElementSpans(body, 0, body.length, text, spans), true);
+  assert.equal(arrayElementSpans(body, 0, body.length, text, spans), 4);
+  assert.equal(arrayElementSpans(body, 0, body.length, text), 4);
   const elems = [];
   for (let s = 0; s < spans.length; s += 2)
     elems.push([...body.subarray(spans[s]!, spans[s + 1]!)]);
@@ -275,10 +317,14 @@ test("arrayElementSpans walks well-formed bodies and rejects malformed ones", ()
     [0, 0],
   ]);
   const empty = textArrayBody([]);
-  assert.equal(arrayElementSpans(empty, 0, empty.length, text, spans), false);
+  assert.equal(arrayElementSpans(empty, 0, empty.length, text, spans), 0);
   assert.equal(spans.length, 0);
   // Truncated, trailing bytes, a reserved flag bit, ndim over the maximum.
   const ab = textArrayBody(["ab", "c"]);
+  const bounds = ab.slice();
+  new DataView(bounds.buffer).setInt32(6, 0x7fffffff);
+  assert.equal(arrayElementSpans(bounds, 0, bounds.length, text, spans), null);
+  assert.equal(arrayElementSpans(bounds, 0, bounds.length, text), null);
   assert.equal(arrayElementSpans(ab, 0, ab.length - 1, text, spans), null);
   const trailing = Uint8Array.from([...ab, 0]);
   assert.equal(arrayElementSpans(trailing, 0, trailing.length, text, spans), null);
@@ -292,5 +338,5 @@ test("arrayElementSpans walks well-formed bodies and rejects malformed ones", ()
   const inv = Uint8Array.from(textArrayBody(["ab"]));
   inv[inv.length - 1] = 0xff;
   assert.equal(arrayElementSpans(inv, 0, inv.length, text, spans), null);
-  assert.equal(arrayElementSpans(inv, 0, inv.length, { width: 0, text: false }, spans), false);
+  assert.equal(arrayElementSpans(inv, 0, inv.length, { width: 0, text: false }, spans), 1);
 });

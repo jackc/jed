@@ -241,6 +241,9 @@ The FROM tree is the selected left-deep physical join order. A sort
 served by scan/join order is omitted and its `ordered:` note is placed on the FROM root: `pk ordered`
 (`pk ordered (reverse)` for a reverse PK scan), `index order: <index>` (`index order: <index>
 (reverse)` for a backward index walk, [indexes.md §11.1](indexes.md)), or `join pk ordered`.
+For a full Window, `pk ordered (reverse)` describes traversal of the completed
+rows ([window.md §5.2](window.md)). Neither direction incurs a final sort
+charge, including with a Distinct parent.
 
 `LANE TRUE` repeats one statement-level tag on every row:
 

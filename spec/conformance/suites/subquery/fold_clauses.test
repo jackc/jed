@@ -159,7 +159,7 @@ SELECT DISTINCT ON ((SELECT 1)) id FROM t ORDER BY (SELECT 1), id
 
 # Window ORDER BY key: literal twin, then the folded form (+1).
 # names: row_number
-# cost: 61
+# cost: 21
 query I nosort
 SELECT row_number() OVER (ORDER BY id + 1) FROM t ORDER BY id
 ----
@@ -170,7 +170,7 @@ SELECT row_number() OVER (ORDER BY id + 1) FROM t ORDER BY id
 5
 
 # names: row_number
-# cost: 62
+# cost: 22
 query I nosort
 SELECT row_number() OVER (ORDER BY id + (SELECT 1)) FROM t ORDER BY id
 ----
@@ -182,7 +182,7 @@ SELECT row_number() OVER (ORDER BY id + (SELECT 1)) FROM t ORDER BY id
 
 # Window function argument: literal twin, then the folded form (+1).
 # names: sum
-# cost: 66
+# cost: 26
 query I nosort
 SELECT sum(a + 1) OVER (ORDER BY id) FROM t ORDER BY id
 ----
@@ -193,7 +193,7 @@ SELECT sum(a + 1) OVER (ORDER BY id) FROM t ORDER BY id
 14
 
 # names: sum
-# cost: 67
+# cost: 27
 query I nosort
 SELECT sum(a + (SELECT 1)) OVER (ORDER BY id) FROM t ORDER BY id
 ----
@@ -220,14 +220,14 @@ SELECT count(*) FILTER (WHERE a > (SELECT 1)) FROM t
 
 # Window aggregate FILTER: literal twin, then the folded form (+1).
 # names: count
-# cost: 62
+# cost: 22
 query I nosort
 SELECT count(*) FILTER (WHERE a > 1) OVER () FROM t ORDER BY id LIMIT 1
 ----
 3
 
 # names: count
-# cost: 63
+# cost: 23
 query I nosort
 SELECT count(*) FILTER (WHERE a > (SELECT 1)) OVER () FROM t ORDER BY id LIMIT 1
 ----

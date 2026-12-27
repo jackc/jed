@@ -51,26 +51,35 @@ func TestLeafTypedWindow(t *testing.T) {
 }
 
 // A resident input can outgrow work_mem when the result column or
-// the sort key is added. Exercise the exact hand-off while the sorter
-// reuses the already consumed prefix of the input headers.
+// the sort key is added. Sorting by k exercises that hand-off. A
+// descending full PK uses the completed rows without a sort run.
 func TestLeafTypedWindowSpill(t *testing.T) {
 	s := laneSession(t, "window_spill.jed", []string{
 		"CREATE TABLE t(id i32 PRIMARY KEY,k i32)",
 		"INSERT INTO t SELECT g,g%31 FROM generate_series(1,600) g",
 	})
-	const sql = "SELECT DISTINCT id,row_number() OVER (ORDER BY k,id) FROM t ORDER BY id DESC"
-	want, wcost := laneMeteredOutcome(s, sql)
-	if !strings.HasPrefix(want, "cost ") {
-		t.Fatal(want)
-	}
-	for _, work := range []int{96001, 96000, 95999, 76801, 76800, 76799, 57601, 57600, 57599, 4096} {
-		files := &joinTestSpill{}
-		s.engine.spill = files
-		s.setWorkMemRaw(work)
-		got, cost := laneMeteredOutcome(s, sql)
-		sortSpill := slices.Contains(files.kinds, "sort")
-		if got != want || cost != wcost || sortSpill != (work < 96000) {
-			t.Errorf("work_mem %d: %.100s (%d), want %.100s (%d), files %v", work, got, cost, want, wcost, files.kinds)
+	s.setMaxCostRaw(20_000)
+	for _, tc := range []struct {
+		sql   string
+		sorts bool
+	}{
+		{"SELECT DISTINCT id,row_number() OVER (ORDER BY k,id) FROM t ORDER BY id DESC", false},
+		{"SELECT DISTINCT k,row_number() OVER (ORDER BY k,id) FROM t ORDER BY k DESC", true},
+	} {
+		s.setWorkMemRaw(0)
+		want, wcost := laneMeteredOutcome(s, tc.sql)
+		if !strings.HasPrefix(want, "cost ") {
+			t.Fatal(want)
+		}
+		for _, work := range []int{96001, 96000, 95999, 76801, 76800, 76799, 57601, 57600, 57599, 4096} {
+			files := &joinTestSpill{}
+			s.engine.spill = files
+			s.setWorkMemRaw(work)
+			got, cost := laneMeteredOutcome(s, tc.sql)
+			sortSpill := slices.Contains(files.kinds, "sort")
+			if got != want || cost != wcost || sortSpill != (tc.sorts && work < 96000) {
+				t.Errorf("%s work_mem %d: %.100s (%d), want %.100s (%d), files %v", tc.sql, work, got, cost, want, wcost, files.kinds)
+			}
 		}
 	}
 }

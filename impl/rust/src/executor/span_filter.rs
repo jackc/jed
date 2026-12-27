@@ -187,6 +187,98 @@ enum ElemCodec {
     Fixed(usize),
 }
 
+impl ElemCodec {
+    // Only layouts whose entire value domain can be checked from the body.
+    // In particular a constrained integer-class element must reach its
+    // stored-range validator during decoding.
+    fn bind(elem: &ColType) -> Option<(Self, ScalarType)> {
+        match elem {
+            ColType::Scalar(s) if s.is_class(LayoutClass::Varbytes) && s.uses_class_equality() => {
+                Some((if s.is_text() { Self::Text } else { Self::Bytea }, *s))
+            }
+            ColType::Host(h) if h.entry.is_bytea() => {
+                Some((Self::Bytea, ScalarType::CarrierVarbytes))
+            }
+            ColType::Scalar(s) if s.class_integer() => {
+                Some((Self::Fixed(s.class_body_width()), *s))
+            }
+            ColType::Host(h)
+                if h.is_int()
+                    && h.entry.stored_valid.is_none()
+                    && h.entry.stored_range.is_none() =>
+            {
+                let s = h.carrier();
+                Some((Self::Fixed(s.class_body_width()), s))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// One length per source column and record, shared by aggregate operands.
+/// The occurrence still owns both its operator charge and the column guard.
+pub(super) struct ArrayLength {
+    pub(super) col: usize,
+    elem: Option<ElemCodec>,
+    generation: u64,
+    count: Option<usize>,
+}
+
+impl ArrayLength {
+    pub(super) fn new(col: usize, ty: &ColType) -> Self {
+        let elem = match ty {
+            ColType::Array(t) => ElemCodec::bind(t).map(|(codec, _)| codec),
+            _ => None,
+        };
+        Self {
+            col,
+            elem,
+            generation: 0,
+            count: None,
+        }
+    }
+
+    fn stored_count(&self, node: &Node, i: usize) -> Option<Option<usize>> {
+        if let Some(n) = node.array_length(i, self.col) {
+            return Some(n);
+        }
+        let elem = self.elem?;
+        let Some(span) = node.col_span(i, self.col)? else {
+            return Some(None);
+        };
+        let body = crate::format::inline_plain_body(&span)?;
+        array_element_spans(body, elem, None).map(Some)
+    }
+
+    pub(super) fn read(
+        &mut self,
+        node: &Node,
+        i: usize,
+        scratch: &mut ScratchRow,
+        meter: &mut Meter,
+    ) -> Result<Value> {
+        if self.generation != scratch.generation {
+            self.count = if scratch.stamp[self.col] != scratch.generation
+                && let Some(count) = self.stored_count(node, i)
+            {
+                count
+            } else {
+                scratch.ensure(node, i, self.col)?;
+                match &scratch.vals[self.col] {
+                    Value::Array(a) => Some(a.elements.len()),
+                    Value::Null => None,
+                    _ => unreachable!("cardinality requires an array"),
+                }
+            };
+            self.generation = scratch.generation;
+        }
+        meter.guard()?;
+        meter.charge(COSTS.operator_eval);
+        meter.guard()?;
+        Ok(self.count.map_or(Value::Null, |n| Value::Int(n as i64)))
+    }
+}
+
 impl<'a> SpanPred<'a> {
     /// Compile `filter` for a lane over a single base relation whose column types are `col_types`
     /// and whose touched set is `mask`. Never fails: a leaf the span evaluator does not recognize
@@ -311,6 +403,17 @@ impl SpanAtom<'_> {
                 base,
                 spans,
             } => {
+                if matches!(op, ArrayOpKind::ColContainsK | ArrayOpKind::Overlaps)
+                    && matches!(elem, ElemCodec::Fixed(_))
+                    && !*k_has_null
+                    && let [key] = k.as_slice()
+                    && let Some((n, found)) = node.integer_array_probe(i, self.col, key)
+                {
+                    m.guard()?;
+                    m.charge(*base + super::array_traversal(i64::from(n), 1));
+                    m.guard()?;
+                    return Ok(Some(found));
+                }
                 let Some(span) = node.col_span(i, self.col) else {
                     return Ok(None);
                 };
@@ -324,21 +427,12 @@ impl SpanAtom<'_> {
                     return Ok(None);
                 };
                 let mut spans = spans.borrow_mut();
-                let Some(col_has_null) = array_element_spans(body, *elem, &mut spans) else {
+                let Some(n) = array_element_spans(body, *elem, Some(&mut spans)) else {
                     return Ok(None);
                 };
                 m.guard()?;
-                // NULLs have no span, but still contribute to the validated dimensions.
-                let n = if col_has_null {
-                    body[2..]
-                        .chunks_exact(8)
-                        .take(body[0] as usize)
-                        .map(|d| u32::from_be_bytes(d[..4].try_into().unwrap()) as i64)
-                        .product()
-                } else {
-                    spans.len() as i64
-                };
-                m.charge(*base + super::array_traversal(n, *k_count));
+                let col_has_null = spans.len() != n;
+                m.charge(*base + super::array_traversal(n as i64, *k_count));
                 m.guard()?;
                 let elem_at = |s: &(usize, usize)| &body[s.0..s.1];
                 let in_col = |kb: &[u8]| spans.iter().any(|s| elem_at(s) == kb);
@@ -356,16 +450,18 @@ impl SpanAtom<'_> {
     }
 }
 
-/// Walk an inline array body (spec/design/array.md §4) and collect its non-NULL element bodies as
-/// `(start, end)` offsets into `body`; returns whether any element is NULL. `None` unless the body is
+/// Validate an inline array body (spec/design/array.md §4) and optionally collect non-NULL
+/// element spans. Return the count including NULLs. `None` unless the body is
 /// exactly well-formed — the header the decoder accepts, every element in bounds, text elements valid
 /// UTF-8, and no trailing bytes — so a malformed body falls back to the decoder, which reports it.
 fn array_element_spans(
     body: &[u8],
     elem: ElemCodec,
-    spans: &mut Vec<(usize, usize)>,
-) -> Option<bool> {
-    spans.clear();
+    mut spans: Option<&mut Vec<(usize, usize)>>,
+) -> Option<usize> {
+    if let Some(out) = &mut spans {
+        out.clear();
+    }
     let (&ndim, rest) = body.split_first()?;
     let (&flags, _) = rest.split_first()?;
     if flags & !0x01 != 0 {
@@ -373,21 +469,27 @@ fn array_element_spans(
     }
     let mut pos = 2usize;
     if ndim == 0 {
-        return (pos == body.len()).then_some(false);
+        return (pos == body.len()).then_some(0);
     }
     if ndim > 6 {
         return None;
     }
     let mut n = 1usize;
     for _ in 0..ndim {
-        let len = body.get(pos..pos + 4)?;
-        n = n.checked_mul(u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize)?;
+        let dim = body.get(pos..pos + 8)?;
+        let len = u32::from_be_bytes(dim[..4].try_into().unwrap());
+        let lower = i32::from_be_bytes(dim[4..].try_into().unwrap());
+        i32::try_from(i64::from(lower) + i64::from(len) - 1).ok()?;
+        n = n.checked_mul(len as usize)?;
         pos += 8; // length + lower bound
     }
-    if pos > body.len() {
-        return None;
-    }
     let has_nulls = flags & 0x01 != 0;
+    if spans.is_none()
+        && !has_nulls
+        && let ElemCodec::Fixed(w) = elem
+    {
+        return (n.checked_mul(w)? == body.len() - pos).then_some(n);
+    }
     let bitmap = if has_nulls {
         let b = body.get(pos..pos + n.div_ceil(8))?;
         pos += b.len();
@@ -395,10 +497,8 @@ fn array_element_spans(
     } else {
         &[]
     };
-    let mut any_null = false;
     for e in 0..n {
         if has_nulls && bitmap[e / 8] & (0x80 >> (e % 8)) != 0 {
-            any_null = true;
             continue;
         }
         let end = match elem {
@@ -412,16 +512,19 @@ fn array_element_spans(
         if matches!(elem, ElemCodec::Text) && std::str::from_utf8(&bytes[2..]).is_err() {
             return None;
         }
-        spans.push((pos, end));
+        if let Some(out) = &mut spans {
+            out.push((pos, end));
+        }
         pos = end;
     }
-    (pos == body.len()).then_some(any_null)
+    (pos == body.len()).then_some(n)
 }
 
 /// A row-independent constant operand, evaluated once: its value and the charge the evaluator
 /// accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea / host /
-/// integer / NULL literal, a folded array constant, a bind parameter, or a flat `ARRAY[...]` of those — whose
-/// evaluation charges at most the constructor's `operator_eval` and reserves nothing.
+/// integer / NULL literal, a folded array constant, a bind parameter, or a flat `ARRAY[...]` of those
+/// and built-in integer casts of integer parameters. A failed cast stays on the ordinary path,
+/// where it only raises if evaluation reaches it.
 fn constant_operand(e: &RExpr, env: &EvalEnv) -> Option<(Value, i64)> {
     fn literal(e: &RExpr) -> bool {
         matches!(
@@ -436,7 +539,16 @@ fn constant_operand(e: &RExpr, env: &EvalEnv) -> Option<(Value, i64)> {
         )
     }
     let ok = match e {
-        RExpr::Array { elems, nested, .. } => !*nested && elems.iter().all(literal),
+        RExpr::Array { elems, nested, .. } => {
+            !*nested
+                && elems.iter().all(|e| {
+                    literal(e)
+                        || plain_parameter_cast(e).is_some_and(|(i, ty)| {
+                            ty.is_integer()
+                                && matches!(env.params.get(i), Some(Value::Int(_) | Value::Null))
+                        })
+                })
+        }
         e => literal(e),
     };
     if !ok {
@@ -557,32 +669,7 @@ fn compile_atom<'a>(
             let ColType::Array(elem_ty) = &col_types[col] else {
                 return None;
             };
-            let (elem, scalar) = match elem_ty.as_ref() {
-                // text and bytea elements, a varbytes type using its class's equality
-                // (layout-classes.md §3): equal bodies ⇔ equal elements.
-                ColType::Scalar(s)
-                    if s.is_class(LayoutClass::Varbytes) && s.uses_class_equality() =>
-                {
-                    let codec = if s.is_text() {
-                        ElemCodec::Text
-                    } else {
-                        ElemCodec::Bytea
-                    };
-                    (codec, *s)
-                }
-                // An integer class (the integers, date, time, the two timestamps): equal
-                // int-be-signflip bodies ⇔ equal elements (layout-classes.md §3).
-                ColType::Scalar(s) if s.class_integer() => {
-                    (ElemCodec::Fixed(s.class_body_width()), *s)
-                }
-                // An integer-class host element is stored as the integer of its class
-                // (host-types.md §8), and its equality is the integer's.
-                ColType::Host(h) if h.is_int() => {
-                    let s = h.carrier();
-                    (ElemCodec::Fixed(s.class_body_width()), s)
-                }
-                _ => return None,
-            };
+            let (elem, scalar) = ElemCodec::bind(elem_ty)?;
             let (k, charge) = constant_operand(other, env)?;
             let Value::Array(arr) = k else {
                 return None;
@@ -658,9 +745,10 @@ mod tests {
         let mut spans = Vec::new();
         let body = text_array(&[Some("a"), None, Some("é"), Some("")]);
         assert_eq!(
-            array_element_spans(&body, ElemCodec::Text, &mut spans),
-            Some(true)
+            array_element_spans(&body, ElemCodec::Text, Some(&mut spans)),
+            Some(4)
         );
+        assert_eq!(array_element_spans(&body, ElemCodec::Text, None), Some(4));
         let elems: Vec<&[u8]> = spans.iter().map(|s| &body[s.0..s.1]).collect();
         assert_eq!(
             elems,
@@ -668,8 +756,8 @@ mod tests {
         );
         let empty = text_array(&[]);
         assert_eq!(
-            array_element_spans(&empty, ElemCodec::Text, &mut spans),
-            Some(false)
+            array_element_spans(&empty, ElemCodec::Text, Some(&mut spans)),
+            Some(0)
         );
         assert!(spans.is_empty());
     }
@@ -680,37 +768,43 @@ mod tests {
         let body = text_array(&[Some("ab"), Some("c")]);
         // Truncated, trailing bytes, a reserved flag bit, ndim over the maximum.
         assert_eq!(
-            array_element_spans(&body[..body.len() - 1], ElemCodec::Text, &mut spans),
+            array_element_spans(&body[..body.len() - 1], ElemCodec::Text, Some(&mut spans)),
             None
         );
         let mut trailing = body.clone();
         trailing.push(0);
         assert_eq!(
-            array_element_spans(&trailing, ElemCodec::Text, &mut spans),
+            array_element_spans(&trailing, ElemCodec::Text, Some(&mut spans)),
             None
         );
         let mut flags = body.clone();
         flags[1] = 0x02;
         assert_eq!(
-            array_element_spans(&flags, ElemCodec::Text, &mut spans),
+            array_element_spans(&flags, ElemCodec::Text, Some(&mut spans)),
             None
         );
         let mut ndim = body.clone();
         ndim[0] = 7;
         assert_eq!(
-            array_element_spans(&ndim, ElemCodec::Text, &mut spans),
+            array_element_spans(&ndim, ElemCodec::Text, Some(&mut spans)),
             None
         );
+        let mut bounds = body.clone();
+        bounds[6..10].copy_from_slice(&i32::MAX.to_be_bytes());
+        assert_eq!(array_element_spans(&bounds, ElemCodec::Text, None), None);
         // An element that is not valid UTF-8 leaves the decoder to report it.
         let bad = text_array(&[Some("ab")]);
         let mut bad = bad.clone();
         let last = bad.len() - 1;
         bad[last] = 0xFF;
-        assert_eq!(array_element_spans(&bad, ElemCodec::Text, &mut spans), None);
+        assert_eq!(
+            array_element_spans(&bad, ElemCodec::Text, Some(&mut spans)),
+            None
+        );
         // The same bytes are a well-formed bytea element.
         assert_eq!(
-            array_element_spans(&bad, ElemCodec::Bytea, &mut spans),
-            Some(false)
+            array_element_spans(&bad, ElemCodec::Bytea, Some(&mut spans)),
+            Some(1)
         );
     }
 }

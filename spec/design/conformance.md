@@ -654,7 +654,7 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   interrupt a grouped scan under a small cost limit. A matching sign test
   on SUM in HAVING must agree with summing the same values plus zero,
   including a mixed NULL bucket that can either pass or fail the test.
-- **Streaming and grouped aggregates.** `unnest_fold` compares lateral integer arrays across a batch boundary with expression inputs. `late_join` compares pre-join exact totals to a computed-key join and checks PK-dependent grouping and substring predicates against equivalent expressions. Both run in memory and on disk.
+- **Streaming and grouped aggregates.** `unnest_fold` compares lateral integer arrays across a batch boundary with expression inputs, direct cardinality with a neutral arithmetic expression, and containment in WHERE with a CASE count. `window_share` checks a distinct window in either PK direction against an explicit sort on the equivalent computed key. `late_join` compares pre-join exact totals to a computed-key join and checks PK-dependent grouping and substring predicates against equivalent expressions. Both run in memory and on disk.
 - **Covered today** (one scenario each): **pushdown** — point-lookup (`pk = K`) and range
   (`pk BETWEEN a AND b`) on an integer primary key; **limit** — `LIMIT` short-circuit, where the
   windows of an `ORDER BY`-on-pk query (`LIMIT a`, `OFFSET a`, boundaries) must reconstruct the

@@ -984,6 +984,26 @@ impl Node {
         }
     }
 
+    /// A known length (including NULL) without cloning a decoded value or
+    /// expanding a packed integer array. Other spans need a checked read.
+    pub(crate) fn array_length(&self, i: usize, c: usize) -> Option<Option<usize>> {
+        if let Some((p, at)) = self.stored(i) {
+            let n = p.integer_array_counts(c)?[at];
+            return Some((n != u8::MAX).then_some(n as usize));
+        }
+        match &self.vals[i][c] {
+            Value::Array(a) => Some(Some(a.elements.len())),
+            Value::Null => Some(None),
+            _ => None,
+        }
+    }
+
+    /// Full cardinality and first-match result for a packed array.
+    pub(crate) fn integer_array_probe(&self, i: usize, c: usize, key: &[u8]) -> Option<(u8, bool)> {
+        let (p, at) = self.stored(i)?;
+        p.integer_array_probe(c, at, key)
+    }
+
     /// The stored bytes of column `c` of row `i`, borrowed from a Packed leaf's page (Track A4):
     /// `Some(None)` for NULL, `Some(Some(span))` for the tagged codec bytes. `None` on a Decoded leaf,
     /// which holds values rather than stored bytes.

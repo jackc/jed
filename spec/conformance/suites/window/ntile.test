@@ -14,7 +14,7 @@ INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 1, 30), (4, 2, 40), (5, 2, 50)
 
 # ntile(2) over 5 rows: base=2, rem=1 → bucket 1 has 3 rows, bucket 2 has 2. v order = id order.
 # names: id, nt
-# cost: 56
+# cost: 16
 query II nosort
 SELECT id, ntile(2) OVER (ORDER BY v) AS nt FROM t ORDER BY id
 ----

@@ -10,6 +10,8 @@ func TestExecutionPaths(t *testing.T) {
 	s := laneSession(t, "paths.jed", []string{
 		"CREATE TABLE t(id i32 PRIMARY KEY, amount i32)",
 		"INSERT INTO t SELECT g,g FROM generate_series(1,1024) g",
+		"CREATE TABLE arr(id i32 PRIMARY KEY, tags bigint[])",
+		"INSERT INTO arr SELECT g,ARRAY[g::bigint,g::bigint+1] FROM generate_series(1,1024) g",
 	})
 	if err := s.SetMaxCost(1000000); err != nil {
 		t.Fatal(err)
@@ -18,13 +20,18 @@ func TestExecutionPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	for _, tc := range []struct{ sql, path string }{
-		{"SELECT amount FROM t WHERE id=4", "scan/point"},
-		{"SELECT amount FROM t ORDER BY id LIMIT 3", "scan/stream"},
-		{"SELECT count(*),sum(amount) FROM t WHERE amount>10", "aggregate/packed"},
-		{"SELECT amount/10,count(*),sum(amount) FROM t GROUP BY amount/10", "group/typed"},
-		{"SELECT amount%3,amount/50,count(*),sum(amount) FROM t GROUP BY amount%3,amount/50", "group/typed"},
-		{"SELECT amount FROM (SELECT amount FROM t) AS d WHERE amount+0=4", "filter/row"},
+	for _, tc := range []struct {
+		sql, path string
+		dense     bool
+	}{
+		{"SELECT amount FROM t WHERE id=4", "scan/point", false},
+		{"SELECT count(*),count(cardinality(tags)),sum(cardinality(tags)),min(cardinality(tags)),max(cardinality(tags)) FROM arr", "aggregate/packed", false},
+		{"SELECT sum(cardinality(tags)) FROM arr WHERE tags @> ARRAY[1::bigint]", "aggregate/column", false},
+		{"SELECT amount FROM t ORDER BY id LIMIT 3", "scan/stream", false},
+		{"SELECT count(*),sum(amount) FROM t WHERE amount>10", "aggregate/packed", true},
+		{"SELECT amount/10,count(*),sum(amount) FROM t GROUP BY amount/10", "group/typed", true},
+		{"SELECT amount%3,amount/50,count(*),sum(amount) FROM t GROUP BY amount%3,amount/50", "group/typed", true},
+		{"SELECT amount FROM (SELECT amount FROM t) AS d WHERE amount+0=4", "filter/row", false},
 	} {
 		stmt := mustPrepare(t, s, tc.sql)
 		run := func(plan, paths bool) ExecutionStats {
@@ -71,7 +78,7 @@ func TestExecutionPaths(t *testing.T) {
 			t.Fatal("expected exactly three scratch rows", both.Paths)
 		}
 		// Both grouping expressions and SUM share one physical input.
-		if (tc.path == "aggregate/packed" || tc.path == "group/typed") && !slices.ContainsFunc(both.Paths, func(p ExecutionPath) bool {
+		if tc.dense && !slices.ContainsFunc(both.Paths, func(p ExecutionPath) bool {
 			return p.Path == "decode/integer" && p.Rows == 1024 && p.DecodedBytes > 0 && p.MaterializedRows == 0
 		}) {
 			t.Fatal("missing dense decode", both.Paths)

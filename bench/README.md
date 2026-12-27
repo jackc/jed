@@ -90,15 +90,19 @@ skip unfinished runs.
 ## Cursor instrumentation
 
 After `mise run bench:setup`, run `mise run bench:instrumentation` to compare an
-ordinary drain, reading the cursor stats once, capturing the selected read
-plan with actual costs and row counts, and executing SQL
+ordinary drain, reading the cursor stats once, capturing execution paths,
+capturing the selected read plan with actual costs and row counts, capturing
+both diagnostics, and executing SQL
 `EXPLAIN (ANALYZE, VERBOSE)`. The SQL mode
 returns plan rows and has a separate cross-core checksum. The task keeps
-statement and lifetime limits on, rotates mode order over four passes and
+statement and lifetime limits on, rotates mode order over six passes and
 reports median ns/op. The default target is 100 ms per case per pass, subject
 to iteration caps. Set `--time-ms` to change the target. A separate untimed
 pass checks native operator profiles across all three cores for the same
-verification bindings. The raw results, limits and profiles are saved under
+verification bindings. Run `mise run bench:instrumentation --verify-only`
+to check those profiles without timing. The controls include the cost of
+the window feeding DISTINCT and a packed array reduction over 200,000 rows.
+The raw results, limits and profiles are saved under
 `bench/results/instrumentation-*`.
 
 ## Diagnostic plan comparisons

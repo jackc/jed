@@ -29,6 +29,8 @@ cases = {
   "derived_pushdown_pk" => [500, 41_000],
   "full_scan_offset_u16_filter" => [5, 2_200],
   "full_scan_foperand_shared" => [3, 180],
+  "int_array_cardinality_mixed" => [3, 400],
+  "control_win_spool" => [3, 17],
   "control_textpred_mixed" => [3, 100],
   "derived_pushdown_pk_residual" => [2, 32]
 }
@@ -39,7 +41,9 @@ limits = BenchRun.limits(true, "512").to_h { |key, value| ["JED_BENCH_#{key.upca
 samples = Hash.new { |h, k| h[k] = [] }
 checks = {}
 BenchRun.lock do
-  abort "Run mise run bench:setup to prepare the large dataset" unless File.file?("bench/data/large.jed")
+  %w[large gin].each do |dataset|
+    abort "Run mise run bench:setup to prepare the #{dataset} dataset" unless File.file?("bench/data/#{dataset}.jed")
+  end
   source = TomlRB.load_file("bench/corpus/benchmarks.toml").fetch("bench").to_h { |b| [b.fetch("name"), b] }
   probes = cases.map do |name, (warmup, cap)|
     b = source.fetch(name)

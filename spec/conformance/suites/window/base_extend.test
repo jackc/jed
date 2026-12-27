@@ -19,7 +19,7 @@ INSERT INTO wb VALUES (1, 10, 5), (2, 10, 3), (3, 20, 7), (4, 20, 1), (5, 20, 4)
 # Extend a PARTITION-only base with an ORDER BY: a running per-group sum. The new window inherits
 # `PARTITION BY g` from w and adds its own `ORDER BY id`.
 # names: id, g, rs
-# cost: 73
+# cost: 25
 query III nosort
 SELECT id, g, sum(x) OVER (w ORDER BY id) AS rs FROM wb WINDOW w AS (PARTITION BY g) ORDER BY id
 ----
@@ -144,7 +144,7 @@ SELECT id, g, sum(x) OVER (w) AS gs FROM wb WINDOW w AS (PARTITION BY g) ORDER B
 # Two functions extend the same PARTITION-only base differently — rank adds `ORDER BY x`, the sum
 # adds `ORDER BY id` — proving the base is a reusable template, not a shared resolved window.
 # names: id, g, rk, rs
-# cost: 79
+# cost: 31
 query IIII nosort
 SELECT id, g, rank() OVER (w ORDER BY x) AS rk, sum(x) OVER (w ORDER BY id) AS rs FROM wb WINDOW w AS (PARTITION BY g) ORDER BY id
 ----

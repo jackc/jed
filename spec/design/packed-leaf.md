@@ -504,8 +504,11 @@ expanded row vectors.
        bodies ⇔ `strict_elem_eq` for these element types; a NULL element matches nothing, any
        dimensionality.
      The constant operand `k` must be a literal shape — a text / bytea / host / integer / NULL literal, a
-     folded array constant, a bind parameter, or a flat `ARRAY[...]` of those — whose evaluation
-     charges at most the constructor's `operator_eval` and reserves nothing; any other operand keeps
+     folded array constant, a bind parameter, or a flat `ARRAY[...]` of those.
+     A built-in integer cast of an integer parameter may also supply an
+     array element. If pre-evaluation would fail, leave it to normal
+     evaluation on the first row that reaches it. Include the cast and
+     any constructor growth in the per-row charge. Any other operand keeps
      the leaf generic. It is evaluated **once** at compile time with a private meter; its value is
      encoded and its charge is replayed per evaluated row, so a per-row atom charges exactly what the
      evaluator charges for the same subtree: the node's operator charge, the constant's replayed
@@ -520,6 +523,22 @@ expanded row vectors.
      value, or a body that is not exactly well-formed (length overruns, trailing bytes, invalid UTF-8,
      a malformed array header). So a malformed inline body still surfaces `XX001` through the decoder,
      and results, charges, and errors are those of the evaluator by construction.
+     For a single non-NULL constant element, containment by the stored
+     array and overlap can probe the packed integer offsets directly.
+     Match the encoded value at the column's width, with no reconstructed
+     array body. Stop at the first match but charge traversal for the full
+     cardinalities as usual. A NULL column has no traversal charge.
+     **Array cardinality.** For a direct `cardinality(column)` operand
+     of COUNT, integer SUM, MIN or MAX, a whole-table reduction can read
+     the validated integer-array region's count bytes (255 means NULL,
+     zero means empty). For an inline body use the flattened dimension
+     product, including NULL elements, only when the full encoding
+     is valid for that element layout. Otherwise use normal decoding.
+     Do not bypass a value constraint or a corruption check. Share the
+     length across consumers, charge one operator evaluation per occurrence
+     including NULL inputs, and keep the ordinary aggregate charges and
+     global 256-row checkpoints. The same rules apply with either ceiling
+     and with native profiles. Report the path actually taken.
      **Integer batches.** A scan can decode a bounded window of fixed integer
      slots once per input and reuse the values for comparisons, group folds,
      or aggregate operands. Keep NULL distinct from every representable value.

@@ -238,8 +238,8 @@ func TestArrayElementSpans(t *testing.T) {
 	str := func(s string) *string { return &s }
 	var spans [][2]int
 	body := varwidthTextArray([]*string{str("a"), nil, str("é"), str("")})
-	anyNull, ok := arrayElementSpans(body, elemCodec{text: true}, &spans)
-	if !ok || !anyNull || len(spans) != 3 {
+	count, anyNull, ok := arrayElementSpans(body, elemCodec{text: true}, &spans)
+	if !ok || !anyNull || count != 4 || len(spans) != 3 {
 		t.Fatalf("well-formed body: anyNull=%v ok=%v spans=%v", anyNull, ok, spans)
 	}
 	want := []string{"\x00\x01a", "\x00\x02é", "\x00\x00"}
@@ -248,7 +248,7 @@ func TestArrayElementSpans(t *testing.T) {
 			t.Fatalf("element %d = %q want %q", i, body[s[0]:s[1]], want[i])
 		}
 	}
-	if anyNull, ok := arrayElementSpans(varwidthTextArray(nil), elemCodec{text: true}, &spans); !ok || anyNull || len(spans) != 0 {
+	if count, anyNull, ok := arrayElementSpans(varwidthTextArray(nil), elemCodec{text: true}, &spans); !ok || anyNull || count != 0 || len(spans) != 0 {
 		t.Fatalf("empty array: anyNull=%v ok=%v spans=%v", anyNull, ok, spans)
 	}
 	// Truncated, trailing bytes, a reserved flag bit, ndim over the maximum.
@@ -258,19 +258,21 @@ func TestArrayElementSpans(t *testing.T) {
 	flags[1] = 0x02
 	ndim := append([]byte{}, ab...)
 	ndim[0] = 7
-	bad = append(bad, flags, ndim)
+	bounds := append([]byte{}, ab...)
+	copy(bounds[6:10], []byte{0x7f, 0xff, 0xff, 0xff})
+	bad = append(bad, flags, ndim, bounds)
 	for i, b := range bad {
-		if _, ok := arrayElementSpans(b, elemCodec{text: true}, &spans); ok {
+		if _, _, ok := arrayElementSpans(b, elemCodec{text: true}, &spans); ok {
 			t.Fatalf("malformed body %d accepted", i)
 		}
 	}
 	// An element that is not valid UTF-8 leaves the decoder to report it; as bytea it is well-formed.
 	inv := varwidthTextArray([]*string{str("ab")})
 	inv[len(inv)-1] = 0xFF
-	if _, ok := arrayElementSpans(inv, elemCodec{text: true}, &spans); ok {
+	if _, _, ok := arrayElementSpans(inv, elemCodec{text: true}, &spans); ok {
 		t.Fatal("invalid UTF-8 text element accepted")
 	}
-	if _, ok := arrayElementSpans(inv, elemCodec{}, &spans); !ok {
+	if _, _, ok := arrayElementSpans(inv, elemCodec{}, &spans); !ok {
 		t.Fatal("bytea element rejected")
 	}
 }

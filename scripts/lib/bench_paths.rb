@@ -36,6 +36,8 @@ module BenchPaths
     when "full_scan_offset_u16_filter"
       abort "lost packed filter in #{context}" unless by_label["aggregate/packed"]&.take(2) == [100_000, 0] &&
         by_label["decode/integer"] == [100_000, 0, 200_000]
+    when "int_array_cardinality_mixed"
+      abort "lost packed array lengths in #{context}" unless by_label["aggregate/packed"]&.take(2) == [200_000, 0]
     when "join_inl_topn"
       abort "lost early join exit in #{context}" unless by_label["join/index"]&.first == 10
     when "hash_join_equijoin"

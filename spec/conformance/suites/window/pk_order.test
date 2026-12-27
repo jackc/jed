@@ -1,0 +1,67 @@
+# Full windows over a composite PK, including the writer's pending rows.
+# requires: txn.explicit, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, dml.insert, dml.insert_multi_row, dml.delete, query.select, query.where_eq, query.order_by, query.order_by_keys, query.order_by_pk_scan, query.distinct, query.window, query.window_aggregate, types.i32, resource.cost_limit, resource.cost_metering
+
+statement ok
+CREATE TABLE w (g i32, id i32, PRIMARY KEY (g,id))
+
+statement ok
+INSERT INTO w VALUES (3,9),(2,2),(1,2),(2,1),(4,4)
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM w WHERE g = 4
+
+statement ok
+INSERT INTO w VALUES (1,1)
+
+# Compute the ascending rank in each partition before reversing the full PK.
+# max_cost: 17
+# cost: 16
+query III nosort
+SELECT g,id,row_number() OVER (PARTITION BY g ORDER BY id) FROM w ORDER BY g DESC,id DESC
+----
+3
+9
+1
+2
+2
+2
+2
+1
+1
+1
+2
+2
+1
+1
+1
+
+statement ok
+COMMIT
+
+# A strict prefix preserves forward order through deduplication.
+# max_cost: 56
+# cost: 55
+query II nosort
+SELECT DISTINCT g,count(*) OVER (PARTITION BY g) FROM w ORDER BY g
+----
+1
+2
+2
+2
+3
+1
+
+# A descending prefix still needs a sort to preserve the order within ties.
+# cost: 95
+query II nosort
+SELECT DISTINCT g,count(*) OVER (PARTITION BY g) FROM w ORDER BY g DESC
+----
+3
+1
+2
+2
+1
+2

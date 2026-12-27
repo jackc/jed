@@ -70,7 +70,7 @@ xxxxxxxxxx
 
 # A window aggregate folds the same way, once per input as its running frame grows (charged
 # 9 + 1 + 1; the NULL row compares with nothing).
-# cost: 72
+# cost: 32
 query IT nosort
 SELECT id, max(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY id
 ----

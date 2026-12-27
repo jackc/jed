@@ -322,7 +322,7 @@ import {
   type RowCounts, type Observation, type Checkpoint,
 } from "./actual_rows.ts";
 import { bindSelection } from "./integer_selection.ts";
-import { bindWholeFold } from "./whole_fold.ts";
+import { bindCardinalities, bindWholeFold } from "./whole_fold.ts";
 import { bindIntegerFold, INTEGER_BATCH, integerPredicate } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -36402,7 +36402,8 @@ export class Engine {
           if (settle) foldLive += owed;
         };
         let inFilter = false;
-        const batch = !grouped ? bindWholeFold(plan, colTypes, params) : null;
+        const cardinalities = !grouped && exprOps ? bindCardinalities(plan, colTypes) : [];
+        const batch = !grouped ? bindWholeFold(plan, colTypes, params, cardinalities) : null;
         let packedRows = 0;
         let visited = 0;
         // One loop per leaf (packed-leaf.md §11 Track A5): a record whose filter and operands need
@@ -36487,6 +36488,11 @@ export class Engine {
                 }
                 let v: Value;
                 if (k === 4) {
+                  const length = cardinalities[s]?.read(n, i, visited, meter);
+                  if (length !== undefined) {
+                    foldAcc(whole[s]!, length, meter);
+                    continue;
+                  }
                   const pair = pairs?.[s];
                   if (pair) {
                     const work = foldDecimalPair(whole[s]!, pair, n, i);
@@ -38167,6 +38173,7 @@ export class Engine {
           materialized.push(row);
         }
         yield* applyWindowStageSteps(materialized, plan.windowSpecs, plan.windowKeys, env, meter);
+        if (plan.phys.pkReverse) materialized.reverse();
         meter.releaseRowsMasked(materialized, mask);
         const out = spool();
         for (const row of materialized) {
@@ -38373,7 +38380,12 @@ export class Engine {
       }
       const distinctOrder = projectedDistinctOrder(plan);
       let priorSort: bigint | null = null;
-      if (!plan.phys.joinPkOrdered && plan.order.length > 0 && distinctOrder === null) {
+      if (
+        !plan.phys.joinPkOrdered &&
+        plan.order.length > 0 &&
+        distinctOrder === null &&
+        !(plan.hasWindow && plan.phys.pkOrdered)
+      ) {
         const start = meter.accrued;
         rows = yield* this.blockingOrderSteps(plan, rows, env, meter, spool, resources);
         if (plan.distinct && this.explainActualProfile) priorSort = meter.accrued - start;
@@ -39482,12 +39494,13 @@ export class Engine {
     // WINDOW stage (spec/design/window.md §5.2): a blocking operator over the post-WHERE rows,
     // running BEFORE the query ORDER BY / DISTINCT / LIMIT. Each window function's per-row result is
     // APPENDED to its row (so the projection reads result i at flat slot inputWidth + i), the rows
-    // keep their scan order, and the query ORDER BY below re-sorts the extended rows. A window query
-    // never enters the streaming fast-paths above. A GROUPED window query (§2) runs the window stage
+    // keep forward scan order for window ties. Reverse only the completed rows for a descending
+    // full-PK ORDER BY. A GROUPED window query (§2) runs the window stage
     // over the GROUPED rows instead, inside the aggregate branch below — so it is gated to plain
     // (non-aggregate) windows here.
     if (plan.hasWindow && !plan.isAgg) {
       yield* applyWindowStageSteps(rows, plan.windowSpecs, plan.windowKeys, env, meter);
+      if (plan.phys.pkReverse) rows.reverse();
       if (selectActualRootNode(plan) !== "Window")
         this.recordExplainMeter("Window", meter.accrued, rows.length);
     }
@@ -39499,7 +39512,12 @@ export class Engine {
     // this is gated to plain queries.
     const distinctOrder = projectedDistinctOrder(plan);
     let priorSort: bigint | null = null;
-    if (!plan.isAgg && plan.order.length > 0 && distinctOrder === null) {
+    if (
+      !plan.isAgg &&
+      plan.order.length > 0 &&
+      distinctOrder === null &&
+      !(plan.hasWindow && plan.phys.pkOrdered)
+    ) {
       // Materialize each general-expression ORDER BY key (grammar.md §10): evaluate it against the
       // post-WHERE (post-window) row and append the value, so its sort slot finalWidth+k reads the
       // appended column and the slot-based sort below is unchanged — the window-key precedent. The
@@ -64258,6 +64276,7 @@ export function initInList(slot: InitPlanSlot): Value[] | null {
 // ceiling.
 export function discardSafe(e: RExpr): boolean {
   switch (e.kind) {
+    case "constArray":
     case "column":
     case "param":
     case "constInt":
@@ -64275,6 +64294,16 @@ export function discardSafe(e: RExpr): boolean {
     case "constInterval":
     case "constNull":
       return true;
+    case "array":
+      return !e.nested && e.elements.every(discardSafe);
+    case "arrayFunc":
+      return (
+        (e.func === "cardinality" ||
+          e.func === "contains" ||
+          e.func === "contained_by" ||
+          e.func === "overlaps") &&
+        e.args.every(discardSafe)
+      );
     case "not":
     case "cast":
     case "neg":

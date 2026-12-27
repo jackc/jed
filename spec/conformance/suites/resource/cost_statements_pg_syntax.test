@@ -151,7 +151,7 @@ NULL
 2
 0
 
-# cost: 193
+# cost: 41
 query II nosort
 SELECT id, lag(v, -1) OVER (ORDER BY id) FROM t ORDER BY id LIMIT 2
 ----

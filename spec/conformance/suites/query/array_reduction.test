@@ -1,0 +1,122 @@
+# Direct cardinality and stored-element predicates. The row path also
+# exercises these records on the in-memory walks.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.aggregates, query.set_returning, types.array, types.array_multidim, types.i32, types.i64, types.text, func.array, func.array_containment, expr.arithmetic, expr.case, resource.cost_limit, cast.explicit
+
+statement ok
+CREATE TABLE a (id integer PRIMARY KEY, v integer[], t text[])
+
+statement ok
+INSERT INTO a VALUES (1,NULL,NULL),(2,'{}','{}'),(3,'{1,NULL,3}','{x,NULL,é}'),(4,'[0:1][-1:0]={{1,2},{3,4}}','{x,x}'),(5,'{2,2}','{y}')
+
+# max_cost: 10000
+query IIIIII nosort
+SELECT count(*),count(cardinality(v)),min(cardinality(v)),max(cardinality(v)),sum(cardinality(v)),sum(cardinality(t)) FROM a
+----
+5
+4
+0
+4
+9
+6
+
+# max_cost: 10000
+query II nosort
+SELECT count(*),sum(cardinality(v)) FROM a WHERE t @> ARRAY['x','x']
+----
+2
+7
+
+# max_cost: 10000
+query II nosort
+SELECT count(*),sum(cardinality(t)) FROM a WHERE ARRAY[2,3] && v
+----
+3
+6
+
+# max_cost: 10000
+query II nosort
+SELECT count(*),sum(cardinality(v)) FROM a WHERE v <@ ARRAY[1,2,3,4]
+----
+3
+6
+
+query I nosort
+SELECT count(*) FROM a WHERE v @> ARRAY[1,NULL]
+----
+0
+
+# Repeated count bytes, empty and NULL arrays across several checkpoints.
+statement ok
+CREATE TABLE packed (id integer PRIMARY KEY, v integer[])
+
+statement ok
+INSERT INTO packed SELECT g, CASE WHEN g%4=0 THEN NULL WHEN g%4=1 THEN '{}' ELSE ARRAY[g,g+1,g+2] END FROM generate_series(1,1024) AS g
+
+# max_cost: 1000000
+query IIIII nosort
+SELECT count(*),count(cardinality(v)),sum(cardinality(v)),min(cardinality(v)),max(cardinality(v)) FROM packed
+----
+1024
+768
+1536
+0
+3
+
+# Single-term lookup, both directions. The selected value occurs in
+# three adjacent arrays except where a count byte marks an empty/NULL row.
+# max_cost: 100000
+query II nosort
+SELECT count(*),sum(cardinality(v)) FROM packed WHERE v @> ARRAY[7]
+----
+2
+6
+
+# max_cost: 100000
+query I nosort
+SELECT count(*) FROM packed WHERE ARRAY[7] && v
+----
+2
+
+# A zero-width bit stream and an extreme integer that cannot match it.
+statement ok
+CREATE TABLE repeated (id integer PRIMARY KEY, v bigint[])
+
+statement ok
+INSERT INTO repeated SELECT g, ARRAY[3::bigint,3::bigint] FROM generate_series(1,1024) AS g
+
+# max_cost: 100000
+query I nosort
+SELECT count(*) FROM repeated WHERE ARRAY[3::bigint] <@ v
+----
+1024
+
+# max_cost: 100000
+query I nosort
+SELECT count(*) FROM repeated WHERE v @> ARRAY['-9223372036854775808'::bigint]
+----
+0
+
+# Crossing the low-word boundary requires a borrow from the high word.
+statement ok
+CREATE TABLE wide (id integer PRIMARY KEY, v bigint[])
+
+statement ok
+INSERT INTO wide SELECT g, ARRAY[-1::bigint,4294967296::bigint+g] FROM generate_series(1,1024) AS g
+
+# max_cost: 100000
+query I nosort
+SELECT count(*) FROM wide WHERE v @> '{4294967552}'::bigint[]
+----
+1
+
+# max_cost: 100000
+query I nosort
+SELECT count(*) FROM wide WHERE '{-1}'::bigint[] && v
+----
+1024
+
+# max_cost: 100000
+query I nosort
+SELECT count(*) FROM wide WHERE v && '{256}'::bigint[]
+----
+0

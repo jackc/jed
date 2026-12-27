@@ -23,7 +23,7 @@ INSERT INTO ts VALUES (1,1,10),(2,1,20),(3,1,30),(4,2,40),(5,2,50),(6,2,60)
 # as the right edge advances — O(n), not the O(n²) re-fold. 6 rows ⇒ 6 window_frame_step. Result
 # is the running total, byte-identical to the naive fold.
 # names: id, s
-# cost: 73
+# cost: 25
 query II nosort
 SELECT id, sum(x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM ts ORDER BY id
 ----
@@ -43,7 +43,7 @@ SELECT id, sum(x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT
 # An expanding MAX is lowered the same way (min/max benefit from the expanding case even though they
 # are not invertible — the left edge never advances, so the accumulator only ever folds new rows).
 # names: id, mx
-# cost: 73
+# cost: 25
 query II nosort
 SELECT id, max(x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS mx FROM ts ORDER BY id
 ----
@@ -65,7 +65,7 @@ SELECT id, max(x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT
 # exit as the 3-row window slides — O(n). 6 rows: the interior windows are full (3), the two edge
 # windows clamp to 2.
 # names: id, c
-# cost: 77
+# cost: 29
 query II nosort
 SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS c FROM ts ORDER BY id
 ----
@@ -87,7 +87,7 @@ SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) 
 # byte-identical rows. (It is still partially lowered where the left edge stalls at the clamped
 # partition start, never raised.)
 # names: id, ms
-# cost: 81
+# cost: 33
 query II nosort
 SELECT id, sum(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS ms FROM ts ORDER BY id
 ----
@@ -111,7 +111,7 @@ SELECT id, sum(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS
 # passes — cost-neutral — while the rows are unchanged). row_number and
 # rank restart per partition; the running sum is per partition.
 # names: id, rn, rk, rs
-# cost: 85
+# cost: 37
 query IIII nosort
 SELECT id,
        row_number() OVER (PARTITION BY g ORDER BY id) AS rn,

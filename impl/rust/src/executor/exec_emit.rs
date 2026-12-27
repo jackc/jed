@@ -1331,8 +1331,8 @@ impl Engine {
             // WINDOW stage (spec/design/window.md §5.2): a blocking operator over the post-WHERE rows,
             // running BEFORE the query ORDER BY / DISTINCT / LIMIT. Each window function's per-row
             // result is APPENDED to its row (so the projection reads result `i` at flat slot
-            // `input_width + i`); the rows keep their scan order, and the query ORDER BY below re-sorts
-            // the extended rows. A window query never enters the streaming fast-paths above. A GROUPED
+            // `input_width + i`). Keep forward scan order for window ties. Reverse only the
+            // completed rows for a descending full-PK ORDER BY. A GROUPED
             // window query (§2) runs the window stage over the GROUPED rows instead, inside the aggregate
             // branch below (after GROUP BY/HAVING) — so it is gated to plain (non-aggregate) windows here.
             if plan.has_window && !plan.is_agg {
@@ -1343,6 +1343,9 @@ impl Engine {
                     &env,
                     meter,
                 )?;
+                if plan.phys.pk_reverse {
+                    rows.reverse();
+                }
                 self.record_actual_parent(plan, "Window", meter.accrued, rows.len());
             }
 
@@ -1354,7 +1357,11 @@ impl Engine {
             // pre-aggregation rows — so the sort here is gated to plain queries.)
             let distinct_order = plan.distinct_order();
             let mut prior_sort = None;
-            if !plan.is_agg && !plan.order.is_empty() && distinct_order.is_none() {
+            if !plan.is_agg
+                && !plan.order.is_empty()
+                && distinct_order.is_none()
+                && !(plan.has_window && plan.phys.pk_ordered)
+            {
                 let before = meter.accrued;
                 // Materialize each general-expression ORDER BY key (grammar.md §10): evaluate it against the
                 // post-WHERE (post-window) row and append the value, so its sort slot `final_width + k` reads
