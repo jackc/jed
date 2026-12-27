@@ -61,6 +61,9 @@ fn prefix_successor(p: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
+    if let (Ok(a), Ok(b)) = (a.try_into(), b.try_into()) {
+        return (u64::from_be_bytes(a) ^ u64::from_be_bytes(b)).leading_zeros() as usize / 8;
+    }
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
@@ -190,7 +193,10 @@ pub(crate) fn pack_runs(term: &[u8], keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut start = 0;
     while start < keys.len() {
         let mut end = start + 1;
-        while end < keys.len() && encode_run(term, &keys[start..=end]).len() <= GIN_RUN_MAX_BYTES {
+        let mut deltas = 0;
+        while end < keys.len()
+            && fits_append(term.len(), &keys[start..end], &keys[end], &mut deltas)
+        {
             end += 1;
         }
         runs.push(encode_run(term, &keys[start..end]));
@@ -243,8 +249,18 @@ fn run_before(store: &TableStore, term: &[u8], key: &[u8]) -> Result<Option<Vec<
     Ok(found)
 }
 
-fn replace_run(store: &mut TableStore, old: &[u8], runs: Vec<Vec<u8>>) -> Result<()> {
-    store.remove(old)?;
+fn replace_run(store: &mut TableStore, old: Vec<u8>, mut runs: Vec<Vec<u8>>) -> Result<()> {
+    if runs.len() == 1 && old.len() <= GIN_RUN_MAX_BYTES && runs[0].len() <= GIN_RUN_MAX_BYTES {
+        // A single edit within the caller's checkpoint. The leaf checks
+        // its extrema and room for growth before changing the slot.
+        let edit = IndexEdit {
+            old,
+            new: runs.pop(),
+            slot: usize::MAX,
+        };
+        return store.edit_index_keys(&mut [edit], None);
+    }
+    store.remove(&old)?;
     for run in runs {
         store.insert(run, Vec::new())?;
     }
@@ -257,29 +273,41 @@ fn replace_run(store: &mut TableStore, old: &[u8], runs: Vec<Vec<u8>>) -> Result
 /// `false` when the posting is already present.
 pub(crate) fn gin_insert(store: &mut TableStore, term: &[u8], key: &[u8]) -> Result<bool> {
     if let Some(run) = run_at_or_after(store, term, key)? {
-        return insert_into_run(store, term, key, &run);
+        return insert_into_run(store, term, key, run);
     }
     if let Some(run) = run_before(store, term, key)? {
         let mut keys = decode_run(term.len(), &run)?;
         keys.push(key.to_vec());
         let grown = encode_run(term, &keys);
         if grown.len() <= GIN_RUN_MAX_BYTES {
-            replace_run(store, &run, vec![grown])?;
+            replace_run(store, run, vec![grown])?;
             return Ok(true);
         }
     }
     store.insert(encode_run(term, &[key]), Vec::new())
 }
 
-fn insert_into_run(store: &mut TableStore, term: &[u8], key: &[u8], run: &[u8]) -> Result<bool> {
-    let mut keys = decode_run(term.len(), run)?;
-    let at = match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
-        Ok(_) => return Ok(false),
-        Err(at) => at,
-    };
-    keys.insert(at, key.to_vec());
+fn insert_into_run(store: &mut TableStore, term: &[u8], key: &[u8], run: Vec<u8>) -> Result<bool> {
     let mut runs = Vec::new();
-    split_runs(term, &keys, &mut runs);
+    let mut words = [[0; 8]; SLOTS];
+    if let Ok(word) = <[u8; 8]>::try_from(key)
+        && let Some(n) = decode_word_run(term.len(), &run, &mut words)
+    {
+        let Err(at) = words[..n].binary_search(&word) else {
+            return Ok(false);
+        };
+        // An eight-byte maximum leaves room for an extra scratch slot.
+        words.copy_within(at..n, at + 1);
+        words[at] = word;
+        split_runs(term, &words[..=n], &mut runs);
+    } else {
+        let mut keys = decode_run(term.len(), &run)?;
+        let Err(at) = keys.binary_search_by(|k| k.as_slice().cmp(key)) else {
+            return Ok(false);
+        };
+        keys.insert(at, key.to_vec());
+        split_runs(term, &keys, &mut runs);
+    }
     replace_run(store, run, runs)?;
     Ok(true)
 }
@@ -291,17 +319,56 @@ pub(crate) fn gin_remove(store: &mut TableStore, term: &[u8], key: &[u8]) -> Res
         return Ok(false);
     };
     let mut runs = Vec::new();
-    if !filter_run(
-        term,
-        &run,
-        &mut Vec::with_capacity(GIN_RUN_MAX_BYTES),
-        &mut runs,
-        |k| k == key,
-    )? {
+    if !filter_run(term, &run, &mut Vec::new(), &mut runs, |k| k == key)? {
         return Ok(false);
     }
-    replace_run(store, &run, runs)?;
+    replace_run(store, run, runs)?;
     Ok(true)
+}
+
+// Each front-coded posting has two varints and a nonempty suffix.
+const SLOTS: usize = GIN_RUN_MAX_BYTES / 3 + 1;
+
+/// Decode a compact run of eight-byte keys (of any type). Check all
+/// framing and ordering before consuming a removal. Mixed widths and
+/// unusual encodings go through the full validating decoder.
+fn decode_word_run(term_len: usize, run: &[u8], keys: &mut [[u8; 8]; SLOTS]) -> Option<usize> {
+    if run.len() > GIN_RUN_MAX_BYTES {
+        return None;
+    }
+    let (data, trailer) = run.split_last_chunk::<2>()?;
+    let (last, body) = data.get(term_len..)?.split_first_chunk::<8>()?;
+    if usize::from(u16::from_be_bytes(*trailer)) != body.len() {
+        return None;
+    }
+    let maximum = u64::from_be_bytes(*last);
+    let mut prev = maximum;
+    let mut at = term_len + 8;
+    let mut n = 0;
+    while at < data.len() {
+        let shared = usize::from(data[at]);
+        let suffix = usize::from(*data.get(at + 1)?);
+        if shared + suffix != 8 || suffix == 0 {
+            return None;
+        }
+        at += 2 + suffix;
+        // Read a word ending at the suffix. The full maximum ahead of
+        // the body guarantees room for that read even at the first key.
+        let word = u64::from_be_bytes(data.get(at - 8..at)?.try_into().ok()?);
+        let mask = u64::MAX >> (8 * shared);
+        let next = (prev & !mask) | (word & mask);
+        if n > 0 && next <= prev {
+            return None;
+        }
+        keys[n] = next.to_be_bytes();
+        n += 1;
+        prev = next;
+    }
+    if n > 0 && prev >= maximum {
+        return None;
+    }
+    keys[n] = *last;
+    Some(n + 1)
 }
 
 /// Visit every key in order, including the maximum, before replacing a
@@ -315,9 +382,25 @@ fn filter_run(
 ) -> Result<bool> {
     debug_assert!(runs.is_empty());
     if run.len() <= GIN_RUN_MAX_BYTES {
-        // Each front-coded posting has two varints and a nonempty
-        // suffix. No reconstructed key can exceed the entire run.
-        const SLOTS: usize = GIN_RUN_MAX_BYTES / 3 + 1;
+        let mut words = [[0; 8]; SLOTS];
+        if let Some(n) = decode_word_run(term.len(), run, &mut words) {
+            let mut kept = 0;
+            for i in 0..n {
+                let key = words[i];
+                if !remove(&key) {
+                    words[kept] = key;
+                    kept += 1;
+                }
+            }
+            if kept == n {
+                return Ok(false);
+            }
+            if kept > 0 {
+                split_runs(term, &words[..kept], runs);
+            }
+            return Ok(true);
+        }
+        // No reconstructed key can exceed the entire run.
         let mut buf = [0; SLOTS * GIN_RUN_MAX_BYTES];
         let mut free = &mut buf[..];
         let mut keys = [&[][..]; SLOTS];
@@ -403,10 +486,15 @@ pub(crate) fn gin_remove_batch(
                     let mut hit = false;
                     while let Some(entry) = group.first() {
                         let request = key_of(entry);
-                        if request > key {
-                            break;
+                        let order = match (request.try_into(), key.try_into()) {
+                            (Ok(a), Ok(b)) => u64::from_be_bytes(a).cmp(&u64::from_be_bytes(b)),
+                            _ => request.cmp(key),
+                        };
+                        match order {
+                            std::cmp::Ordering::Greater => break,
+                            std::cmp::Ordering::Equal => hit = true,
+                            std::cmp::Ordering::Less => (),
                         }
-                        hit |= request == key;
                         group = &group[1..];
                     }
                     hit
@@ -432,15 +520,15 @@ pub(crate) fn gin_remove_batch(
                     });
                 } else {
                     cursor = IndexCursor::default();
-                    store.edit_index_keys(&mut edits, meter)?;
+                    store.edit_index_keys(&mut edits, Some(meter))?;
                     edits.clear();
                     meter.checkpoint()?;
-                    replace_run(store, &run, std::mem::take(&mut runs))?;
+                    replace_run(store, run, std::mem::take(&mut runs))?;
                 }
             }
         }
         drop(cursor);
-        store.edit_index_keys(&mut edits, meter)?;
+        store.edit_index_keys(&mut edits, Some(meter))?;
         edits.clear();
     }
     Ok(())
@@ -474,7 +562,7 @@ pub(crate) fn gin_insert_batch(
                     }
                     break;
                 };
-                if !insert_into_run(store, term, key_of(entry), &run)? {
+                if !insert_into_run(store, term, key_of(entry), run)? {
                     return Ok(false);
                 }
                 group = &group[1..];
@@ -484,21 +572,23 @@ pub(crate) fn gin_insert_batch(
     Ok(true)
 }
 
-/// A multi-posting run can fit only if every reconstructed key fits.
-/// For keys up to 64 bytes both front-code lengths take one byte, so
-/// we can test fit without encoding each intermediate candidate.
-fn fits_run(term_len: usize, keys: &[&[u8]]) -> bool {
-    let (&last, rest) = keys.split_last().expect("nonempty run");
-    let mut size = term_len + last.len() + 2;
-    let mut prev = last;
-    for &key in rest {
-        if size > GIN_RUN_MAX_BYTES || key.len() > GIN_RUN_MAX_BYTES {
-            return false;
-        }
-        size += 2 + key.len() - shared_prefix(prev, key);
-        prev = key;
+/// A multi-posting run fits only with single-byte front-code lengths.
+fn delta_size(prev: &[u8], key: &[u8]) -> usize {
+    2 + key.len() - shared_prefix(prev, key)
+}
+
+/// The candidate is stored in full, then the first key relative to
+/// it and all adjacent deltas already in the run. Extend the running
+/// sum only on success (gin.md §5.1).
+fn fits_append(term_len: usize, keys: &[impl AsRef<[u8]>], key: &[u8], deltas: &mut usize) -> bool {
+    let first = keys[0].as_ref();
+    if first.len() > GIN_RUN_MAX_BYTES
+        || term_len + key.len() + 2 + *deltas + delta_size(key, first) > GIN_RUN_MAX_BYTES
+    {
+        return false;
     }
-    size <= GIN_RUN_MAX_BYTES
+    *deltas += delta_size(keys[keys.len() - 1].as_ref(), key);
+    true
 }
 
 /// Greedily fill the current tail, then emit complete runs directly.
@@ -509,13 +599,13 @@ fn append_postings(
     mut entries: &[Entry],
     meter: &Meter,
 ) -> Result<bool> {
-    let tail = run_before(store, term, key_of(&entries[0]))?;
-    let mut old = tail.as_deref();
-    let existing = match old {
+    let mut old = run_before(store, term, key_of(&entries[0]))?;
+    let existing = match &old {
         Some(run) => decode_run(term.len(), run)?,
         None => Vec::new(),
     };
     let mut keys: Vec<&[u8]> = existing.iter().map(Vec::as_slice).collect();
+    let mut deltas = keys.windows(2).map(|p| delta_size(p[0], p[1])).sum();
     while !entries.is_empty() {
         meter.checkpoint()?;
         let start = keys.len();
@@ -524,23 +614,23 @@ fn append_postings(
             if keys.last() == Some(&key) {
                 return Ok(false);
             }
-            keys.push(key);
-            if keys.len() > 1 && !fits_run(term.len(), &keys) {
-                keys.pop();
+            if !keys.is_empty() && !fits_append(term.len(), &keys, key, &mut deltas) {
                 break;
             }
+            keys.push(key);
         }
         if keys.len() > start {
-            if let Some(run) = old {
-                store.remove(run)?;
-            }
-            if !store.insert(encode_run(term, &keys), Vec::new())? {
+            let run = encode_run(term, &keys);
+            if let Some(tail) = old.take() {
+                replace_run(store, tail, vec![run])?;
+            } else if !store.insert(run, Vec::new())? {
                 return Ok(false);
             }
             entries = &entries[keys.len() - start..];
         }
         old = None;
         keys.clear();
+        deltas = 0;
     }
     Ok(true)
 }
@@ -585,4 +675,50 @@ pub(crate) fn gin_update_batch(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_edits_validate_the_tail_and_fall_back_before_consuming_requests() {
+        let term = b"t";
+        let keys = [0, 1, 256, u64::MAX - 1, u64::MAX].map(u64::to_be_bytes);
+        let run = encode_run(term, &keys);
+        let mut words = [[0; 8]; SLOTS];
+        assert_eq!(
+            decode_word_run(term.len(), &run, &mut words),
+            Some(keys.len())
+        );
+        assert_eq!(&words[..keys.len()], &keys);
+        let mut out = Vec::new();
+        filter_run(term, &run, &mut Vec::new(), &mut out, |key| {
+            key == keys[1] || key == keys[4]
+        })
+        .unwrap();
+        assert_eq!(out, [encode_run(term, &[keys[0], keys[2], keys[3]])]);
+
+        // A shorter key after a word requires a fresh general decode.
+        let mixed: &[&[u8]] = &[b"aaaaaaaa", b"bb", b"cccccccc"];
+        let mut seen = 0;
+        let run = encode_run(term, mixed);
+        out.clear();
+        filter_run(term, &run, &mut Vec::new(), &mut out, |key| {
+            assert_eq!(key, mixed[seen]);
+            seen += 1;
+            seen == 1
+        })
+        .unwrap();
+        assert_eq!(seen, 3);
+        assert_eq!(out, [encode_run(term, &mixed[1..])]);
+
+        // A duplicate maximum follows a valid match. No edit may escape.
+        let mut bad = encode_run(term, &[1, 2, 3].map(u64::to_be_bytes));
+        let last_suffix = bad.len() - 3;
+        bad[last_suffix] = 3;
+        out.clear();
+        assert!(filter_run(term, &bad, &mut Vec::new(), &mut out, |k| k == keys[1]).is_err());
+        assert!(out.is_empty());
+    }
 }

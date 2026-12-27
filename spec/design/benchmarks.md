@@ -2694,6 +2694,9 @@ matches of one tag (`gin_delete_tag`). The latter revisits leaves and
 edits thousands of postings. `gin_update_pk` exercises removal and
 reinsertion on a single row. `gin_update_tag` uses the one-tag deletion's
 bindings and replaces each matching array with two new tags.
+`gin_update_existing` uses the same bindings and assigns two existing
+tags. This interleaves additions with existing postings and exercises
+individual replacements and splits inside a run.
 `gin_update_same` repeats the selection but assigns each array to itself.
 It still writes the table row and computes both term sets. No posting
 should move.

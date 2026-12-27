@@ -481,18 +481,18 @@ export class TableStore {
   // Key-only index edits (gin.md §5.2). Each descent processes a group
   // in one current leaf and rebalances before the next seek. Sorted edits
   // never revisit a staged replacement in this batch.
-  *editIndexKeysSteps(edits: readonly IndexKeyEdit[], meter: Meter): Steps<void> {
+  *editIndexKeysSteps(edits: readonly IndexKeyEdit[], meter?: Meter): Steps<void> {
     const shape = this.writeShape();
     const src = this.leafSrc();
     const unstage = !this.stagedKeys.isEmpty();
     const run: IndexEditRun = { edits, start: 0, count: 0, deleted: 0, slots: [] };
     while (run.start < edits.length) {
       if (shouldCooperate(run.count || 1)) yield COOPERATE;
-      meter.guard();
+      meter?.guard();
       const first = edits[run.start]!;
       if (!(yield* this.rows.deleteSteps(first.key, this.cap, shape, src, run))) {
-        // The replacement would leave the old leaf's key range. Its
-        // destination and the tree shape are determined by normal writes.
+        // The replacement would leave the old leaf's key range or might
+        // overflow the leaf. Use ordinary removal and insertion.
         if (!(yield* this.removeSteps(first.key)))
           throw engineError("data_corrupted", "index record disappeared during maintenance");
         if (first.replacement !== null) yield* this.putSteps(first.replacement, []);

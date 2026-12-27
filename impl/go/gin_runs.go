@@ -3,6 +3,7 @@ package jed
 import (
 	"bytes"
 	"encoding/binary"
+	"math/bits"
 	"slices"
 	"sort"
 )
@@ -51,6 +52,9 @@ func ginReadVarint(b []byte, at *int) (int, error) {
 }
 
 func ginSharedPrefix(a, b []byte) int {
+	if len(a) == 8 && len(b) == 8 {
+		return bits.LeadingZeros64(binary.BigEndian.Uint64(a)^binary.BigEndian.Uint64(b)) / 8
+	}
 	n := 0
 	for n < len(a) && n < len(b) && a[n] == b[n] {
 		n++
@@ -147,13 +151,89 @@ func (d *ginRunDecoder) copyKey(prefix, suffix []byte) []byte {
 	return d.buf[start:len(d.buf):len(d.buf)]
 }
 
+// In a compact run of eight-byte keys both lengths fit in one byte.
+// Decode into caller scratch, comparing unsigned words in byte order.
+// Any other framing goes through the general validating decoder.
+type ginRunScratch struct {
+	buf   [4 * ginRunMaxBytes]byte
+	slots [ginRunMaxBytes/3 + 1][]byte
+}
+
+func (s *ginRunScratch) decode(termLen int, run []byte) ([][]byte, error) {
+	end := len(run) - 2
+	if len(run) <= ginRunMaxBytes && termLen+8 <= end &&
+		int(binary.BigEndian.Uint16(run[end:])) == end-termLen-8 {
+		if keys := s.words(run[termLen:end]); keys != nil {
+			return keys, nil
+		}
+	}
+	d := ginRunDecoder{buf: s.buf[:0]}
+	return d.appendRun(s.slots[:0], termLen, run)
+}
+
+func (s *ginRunScratch) words(data []byte) [][]byte {
+	maximum := binary.BigEndian.Uint64(data)
+	prev := maximum
+	keys := s.slots[:0]
+	for at := 8; at < len(data); {
+		if at+2 > len(data) {
+			return nil
+		}
+		shared, suffix := int(data[at]), int(data[at+1])
+		at += 2 + suffix
+		if shared+suffix != 8 || suffix == 0 || at > len(data) {
+			return nil
+		}
+		// A full maximum precedes the body, so the word ending at
+		// the suffix always lies within data. Keep just its low bytes.
+		mask := ^uint64(0) >> (8 * shared)
+		word := prev&^mask | binary.BigEndian.Uint64(data[at-8:at])&mask
+		if word >= maximum || (len(keys) > 0 && word <= prev) {
+			return nil
+		}
+		pos := 8 * len(keys)
+		key := s.buf[pos : pos+8 : pos+8]
+		binary.BigEndian.PutUint64(key, word)
+		keys = append(keys, key)
+		prev = word
+	}
+	return append(keys, data[:8:8])
+}
+
+// The body for [a,b,...,z] starts with a relative to z, followed by
+// adjacent deltas up to (but excluding) z. Maintain just that adjacent
+// part when appending. A multi-key run can only fit with one-byte lengths.
+type ginRunSizer struct {
+	adjacent int
+}
+
+func (s *ginRunSizer) addDelta(a, b []byte) {
+	s.adjacent += 2 + len(b) - ginSharedPrefix(a, b)
+}
+
+func (s *ginRunSizer) tryAppend(termLen int, keys [][]byte, next []byte) bool {
+	if len(keys) == 0 {
+		return true // even an oversized singleton
+	}
+	if termLen+len(next)+2 > ginRunMaxBytes || len(keys[0]) > ginRunMaxBytes {
+		return false
+	}
+	first := 2 + len(keys[0]) - ginSharedPrefix(next, keys[0])
+	if termLen+len(next)+first+s.adjacent+2 > ginRunMaxBytes {
+		return false
+	}
+	s.addDelta(keys[len(keys)-1], next)
+	return true
+}
+
 // ginPackRuns is the runs of term over ascending, distinct keys, packed greedily: a run takes each
 // next key while its key stays within ginRunMaxBytes (a from-scratch build, gin.md §4.5).
 func ginPackRuns(term []byte, keys [][]byte) [][]byte {
 	var runs [][]byte
 	for start := 0; start < len(keys); {
 		end := start + 1
-		for end < len(keys) && len(ginEncodeRun(term, keys[start:end+1])) <= ginRunMaxBytes {
+		var size ginRunSizer
+		for end < len(keys) && size.tryAppend(len(term), keys[start:end], keys[end]) {
 			end++
 		}
 		runs = append(runs, ginEncodeRun(term, keys[start:end]))
@@ -200,6 +280,11 @@ func ginRunBefore(store *tableStore, term, key []byte) ([]byte, error) {
 }
 
 func ginReplaceRun(store *tableStore, old []byte, runs [][]byte) error {
+	if len(runs) == 1 && len(old) <= ginRunMaxBytes && len(runs[0]) <= ginRunMaxBytes {
+		// One bounded operation within the caller's checkpoint. The
+		// leaf tests the fences and the original payload before growing.
+		return store.editIndexKeys([]indexEdit{{old: old, next: runs[0], slot: -1}}, nil)
+	}
 	if _, err := store.Remove(old); err != nil {
 		return err
 	}
@@ -246,7 +331,8 @@ func ginInsert(store *tableStore, term, key []byte) (bool, error) {
 }
 
 func ginInsertInRun(store *tableStore, term, key, run []byte) (bool, error) {
-	keys, err := ginDecodeRun(len(term), run)
+	var scratch ginRunScratch
+	keys, err := scratch.decode(len(term), run)
 	if err != nil {
 		return false, err
 	}
@@ -265,12 +351,8 @@ func ginRemove(store *tableStore, term, key []byte) (bool, error) {
 	if err != nil || run == nil {
 		return false, err
 	}
-	// Ordinary runs fit in a small scratch buffer. Validate every key
-	// before editing. The decoder grows both slices for longer keys.
-	var buf [4 * ginRunMaxBytes]byte
-	var slots [ginRunMaxBytes/3 + 1][]byte
-	d := ginRunDecoder{buf: buf[:0]}
-	keys, err := d.appendRun(slots[:0], len(term), run)
+	var scratch ginRunScratch
+	keys, err := scratch.decode(len(term), run)
 	if err != nil {
 		return false, err
 	}

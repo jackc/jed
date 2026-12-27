@@ -594,22 +594,26 @@ func ginEntries(columns []catColumn, colTypes []colType, cols []int, storageKey 
 			if v.kind != ValNull {
 				terms = ginHostTerms(opclass.host.extractValue([]byte(hostGistBody(columns[ci].Type, v))))
 			}
-			for i, t := range terms {
-				terms[i] = ginPostingPrefix(tag, tagged, opclass, t)
-			}
 		} else if !opclass.jsonb && v.kind == ValArray && len(v.arrayVal().Elements) == 0 {
 			// An array with no element at all carries the empty item (gin.md §4, format v64); an
 			// array of only NULL elements and a NULL value carry nothing.
-			terms = [][]byte{ginEmptyItemPrefix(tag, tagged)}
+			out = append(out, append(ginEmptyItemPrefix(tag, tagged), storageKey...))
+			continue
 		} else {
 			if terms, err = ginValueTerms(opclass, colTypes[ci], v); err != nil {
 				return nil, err
 			}
-			for i, t := range terms {
-				terms[i] = ginPostingPrefix(tag, tagged, opclass, t)
-			}
 		}
-		out = append(out, ginEntriesFromTerms(terms, storageKey)...)
+		// Terms are already sorted and distinct. Reuse their slots and
+		// frame directly into the final allocation, copying the key once.
+		for i, t := range terms {
+			terms[i] = ginPostingKey(tag, tagged, opclass, t, storageKey)
+		}
+		if len(out) == 0 {
+			out = terms
+		} else {
+			out = append(out, terms...)
+		}
 	}
 	return out, nil
 }
@@ -640,14 +644,19 @@ const ginCatEmptyItem byte = 0x02
 // a multi-column index's column tag (when tagged), then — for array_ops — the element category
 // byte, then the term. A jsonb_ops term is its own prefix.
 func ginPostingPrefix(tag byte, tagged bool, opclass ginOpclass, term []byte) []byte {
-	out := make([]byte, 0, len(term)+2)
+	return ginPostingKey(tag, tagged, opclass, term, nil)
+}
+
+func ginPostingKey(tag byte, tagged bool, opclass ginOpclass, term, storageKey []byte) []byte {
+	out := make([]byte, 0, len(term)+2+len(storageKey))
 	if tagged {
 		out = append(out, tag)
 	}
 	if !opclass.jsonb && opclass.host == nil {
 		out = append(out, ginCatNormKey)
 	}
-	return append(out, term...)
+	out = append(out, term...)
+	return append(out, storageKey...)
 }
 
 // ginEmptyItemPrefix is the empty item's posting prefix under a multi-column index's column tag
@@ -717,9 +726,16 @@ func ginValueTerms(opclass ginOpclass, col colType, v Value) ([][]byte, error) {
 	// Dedup by the encoded term (the key is canonical under SQL =: a float -0/+0 or two NaNs, or
 	// span-equal intervals like 1 mon/30 days, share one key — so byte-dedup == =-dedup, and
 	// byte-sort == value-sort) generically over every admitted element type.
-	seen := make(map[string]bool)
-	var terms [][]byte
-	for _, el := range v.arrayVal().Elements {
+	// Compact short arrays after sorting. Keep the streaming dedup for
+	// large arrays so repeated elements cannot grow the term list.
+	elems := v.arrayVal().Elements
+	const small = 16
+	var seen map[string]bool
+	if len(elems) > small {
+		seen = make(map[string]bool)
+	}
+	terms := make([][]byte, 0, min(len(elems), small))
+	for _, el := range elems {
 		if el.kind == ValNull {
 			continue // a NULL element carries no term; a non-admitted element is impossible under the gate
 		}
@@ -727,12 +743,18 @@ func ginValueTerms(opclass ginOpclass, col colType, v Value) ([][]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !seen[string(t)] {
+		if seen != nil {
+			if seen[string(t)] {
+				continue
+			}
 			seen[string(t)] = true
-			terms = append(terms, t)
 		}
+		terms = append(terms, t)
 	}
 	slices.SortFunc(terms, bytes.Compare)
+	if seen == nil {
+		terms = slices.CompactFunc(terms, bytes.Equal)
+	}
 	return terms, nil
 }
 
@@ -810,17 +832,6 @@ func ginElementTerm(elem colType, v Value) ([]byte, error) {
 	// A decimal, enum, composite, or jsonb key keeps its first ginMaxTermBytes bytes (gin.md
 	// §4.3/§4.6); every other key is fixed-width and shorter.
 	return cut(key), nil
-}
-
-// ginEntriesFromTerms appends the row's storage key to each term of a deduplicated, byte-sorted term
-// set — the GIN entry keys term ‖ storage_key (gin.md §4), in ascending entry order.
-func ginEntriesFromTerms(terms [][]byte, storageKey []byte) [][]byte {
-	entries := make([][]byte, 0, len(terms))
-	for _, t := range terms {
-		entry := append(append([]byte{}, t...), storageKey...)
-		entries = append(entries, entry)
-	}
-	return entries
 }
 
 type indexMove struct {

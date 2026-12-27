@@ -139,6 +139,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     the old rows needed for index and table edits.
   - [x] Keep sparse replacements on table and GIN leaves and bound
     packed-array growth without decoding every unchanged element.
+  - [x] Replace individual posting runs on their current leaf when they
+    fit, reuse short-run decode scratch and pack ascending keys in linear time.
   - [ ] _decide (maintainer):_ add `jsonb_path_ops` for `@>`, `@?` and `@@`. Key elements already
     accept named host opclasses ([host-types.md §7.3–7.4](spec/design/host-types.md)). Built-in
     GIN still infers the class from the type. Persist the choice for `jsonb` keys, specify

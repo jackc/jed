@@ -755,6 +755,13 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   primary-key changes. `query/gin_leaf_edits.test` interleaves removals,
   rewrites and untouched runs on the same leaf, repopulates the holes and
   checks batches interrupted by oversized text keys.
+  **gin_run_edits** — pack signed bigint keys into exact 64-byte runs.
+  Grow a partial run by one key and remove it, checking the list after
+  each commit. Append across zero and a four-byte carry. Retag endpoints and
+  interior keys using arrays with duplicates and NULL elements. Empty
+  the old posting list and check the surviving shared term. Covering
+  probes and wrapped full scans must return the generated key lists
+  in memory and on disk ([gin.md §§5.1–5.2](gin.md)).
   **gin_mutation_scan** — run sequential UPDATE and DELETE on twins in
   memory and on disk. A GIN-indexed table uses bare integer columns and
   an unindexed twin wraps the same inputs in `COALESCE`. Exercise signed

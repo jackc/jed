@@ -2509,6 +2509,7 @@ function editIndexLeaf(
   n: PNode,
   index: number,
   generation: MutationGeneration,
+  cap: Cap,
   shape: LeafShape,
   run: IndexEditRun,
 ): PNode | null {
@@ -2537,6 +2538,12 @@ function editIndexLeaf(
       (index === last && compareKeyAt(n, last, replacement) < 0)
     )
       break;
+    // Growth is a standalone replacement. The fences guarantee that
+    // the shared prefix cannot shrink. Take no credit for a longer one.
+    if (replacement !== null && replacement.length > key.length) {
+      const growth = replacement.length - key.length;
+      if (run.edits.length !== 1 || !payloadAtMost(n, cap.c - growth, cap, shape)) break;
+    }
     run.slots[run.count++] = index;
   }
   if (run.count === 0) return null;
@@ -2643,7 +2650,7 @@ function* nodeRemoveSteps(
       index = result.index;
     }
     if (run && "edits" in run) {
-      const edited = editIndexLeaf(n, index, generation, shape, run);
+      const edited = editIndexLeaf(n, index, generation, cap, shape, run);
       return { ok: edited !== null, node: edited ?? n, removed: undefined };
     }
     if (run && nodeLen(n) >= 16) {

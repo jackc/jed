@@ -9,6 +9,7 @@
 // every core.
 
 import type { Meter } from "./cost.ts";
+import { prefixSuccessor } from "./encoding.ts";
 import { engineError } from "./errors.ts";
 import { COOPERATE, shouldCooperate, runSync, type Steps } from "./execution.ts";
 import { compareBytes, type IndexKeyEdit, type KeyBound, type PNode } from "./pmap.ts";
@@ -151,18 +152,20 @@ export function ginRunPostings(run: Uint8Array): number {
   return count;
 }
 
-// In a multi-posting run that fits 64 bytes, no reconstructed key can
-// exceed 64 bytes, and each shared/suffix length fits a single byte.
-function fitsRun(termLen: number, keys: Uint8Array[], start: number, end: number): boolean {
-  let prev = keys[end - 1]!;
-  let size = termLen + prev.length + 2;
-  for (let i = start; i < end - 1; i++) {
-    const key = keys[i]!;
-    if (size > GIN_RUN_MAX_BYTES || key.length > GIN_RUN_MAX_BYTES) return false;
-    size += 2 + key.length - sharedPrefix(prev, key);
-    prev = key;
-  }
-  return size <= GIN_RUN_MAX_BYTES;
+// In a multi-posting run that fits 64 bytes each length fits one byte.
+function deltaSize(prev: Uint8Array, key: Uint8Array): number {
+  return 2 + key.length - sharedPrefix(prev, key);
+}
+
+// The new maximum is stored in full. The body is the first key relative
+// to it, then all adjacent deltas among the previous keys (gin.md §5.1).
+function fitsAppend(termLen: number, first: Uint8Array, deltas: number, key: Uint8Array): boolean {
+  const base = termLen + key.length + 2 + deltas;
+  return (
+    base < GIN_RUN_MAX_BYTES &&
+    first.length <= GIN_RUN_MAX_BYTES &&
+    base + deltaSize(key, first) <= GIN_RUN_MAX_BYTES
+  );
 }
 
 // ginPackRuns is the runs of term over ascending, distinct keys, packed greedily: a run takes each
@@ -172,7 +175,11 @@ export function ginPackRuns(term: Uint8Array, keys: Uint8Array[]): Uint8Array[] 
   let start = 0;
   while (start < keys.length) {
     let end = start + 1;
-    while (end < keys.length && fitsRun(term.length, keys, start, end + 1)) end++;
+    let deltas = 0;
+    while (end < keys.length && fitsAppend(term.length, keys[start]!, deltas, keys[end]!)) {
+      deltas += deltaSize(keys[end - 1]!, keys[end]!);
+      end++;
+    }
     runs.push(ginEncodeRun(term, keys.slice(start, end)));
     start = end;
   }
@@ -192,18 +199,6 @@ function splitRuns(term: Uint8Array, keys: Uint8Array[], out: Uint8Array[]): voi
   splitRuns(term, keys.slice(mid), out);
 }
 
-function successor(p: Uint8Array): Uint8Array | null {
-  const s = Array.from(p);
-  while (s.length > 0) {
-    const last = s.pop()!;
-    if (last !== 0xff) {
-      s.push(last + 1);
-      return Uint8Array.from(s);
-    }
-  }
-  return null;
-}
-
 function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
   const out = new Uint8Array(a.length + b.length);
   out.set(a, 0);
@@ -213,7 +208,7 @@ function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
 
 // ginTermBound is the posting range of term: every run key that starts with it.
 export function ginTermBound(term: Uint8Array): KeyBound {
-  return { lo: term, loInc: true, hi: successor(term), hiInc: false };
+  return { lo: term, loInc: true, hi: prefixSuccessor(term), hiInc: false };
 }
 
 // ginRunAtOrAfter is the first run key of term at or after term ‖ key — the run holding key if any
@@ -245,6 +240,16 @@ function runBeforeSteps(
 }
 
 function* replaceRunSteps(store: TableStore, old: Uint8Array, runs: Uint8Array[]): Steps<void> {
+  if (
+    runs.length === 1 &&
+    old.length <= GIN_RUN_MAX_BYTES &&
+    runs[0]!.length <= GIN_RUN_MAX_BYTES
+  ) {
+    // A single bounded edit within the caller's checkpoint. The leaf
+    // checks its original extrema and available space before growing.
+    yield* store.editIndexKeysSteps([{ key: old, replacement: runs[0]!, slot: -1 }]);
+    return;
+  }
   yield* store.removeSteps(old);
   // The replacement maxima are strictly between the neighbouring runs.
   for (const r of runs) yield* store.putSteps(r, []);
@@ -305,16 +310,23 @@ function* insertIntoRunSteps(
   return true;
 }
 
-// Common case: a short run of equal-width keys. Decode into one bounded
-// buffer, retaining the maximum in slot zero. Validate the entire run even
-// after finding the target. Unusual shapes use the general decoder below.
+// A fixed-width key and its shared length use w+1 scratch bytes. Each
+// body key takes at least three encoded bytes, so at most
+// (w+1) * (1 + (62-w)/3) <= 363 bytes suffice. Reserve a further
+// 64 bytes for the replacement, copying out only the final record.
+const FIXED_SCRATCH = GIN_RUN_MAX_BYTES * 7;
+
+// Validate the entire run even after finding the target. Unusual shapes
+// use the general decoder below.
 // null means absent, undefined requests the general path.
 function removeFixedRun(
   term: Uint8Array,
   run: Uint8Array,
   key: Uint8Array,
+  offset: number,
+  scratch?: Uint8Array,
 ): Uint8Array | null | undefined {
-  const w = key.length;
+  const w = key.length - offset;
   const end = run.length - 2;
   const start = term.length + w;
   if (
@@ -325,48 +337,61 @@ function removeFixedRun(
     run[end + 1] !== end - start
   )
     return undefined;
-  // A distinct fixed-width key needs at least two varints and one suffix byte.
-  const keys = new Uint8Array(w * (1 + Math.floor((end - start) / 3)));
-  keys.set(run.subarray(term.length, start));
-  let removed = compareBytes(key, keys.subarray(0, w)) === 0 ? 0 : -1;
-  let last = 0;
+  const stride = w + 1;
+  const base = GIN_RUN_MAX_BYTES;
+  const keys = scratch ?? new Uint8Array(base + stride * (1 + Math.floor((end - start) / 3)));
+  for (let i = 0; i < w; i++) keys[base + i] = run[term.length + i]!;
+  let matched = 0;
+  while (matched < w && keys[base + matched] === key[offset + matched]) matched++;
+  let removed = matched === w ? base : -1;
+  let last = base;
   for (let p = start; p < end; ) {
     const shared = run[p++]!;
     const suffix = run[p++]!;
     if (!suffix || shared + suffix !== w || p + suffix > end) return undefined;
     // In canonical front coding the first suffix byte determines the
     // order. The first body key compares against the maximum.
-    if (last === 0 ? run[p]! >= keys[shared]! : run[p]! <= keys[last + shared]!) return undefined;
-    const at = last + w;
+    const prev = keys[last + shared]!;
+    if (last === base ? run[p]! >= prev : run[p]! <= prev) return undefined;
+    const at = last + stride;
     for (let i = 0; i < shared; i++) keys[at + i] = keys[last + i]!;
     for (let i = shared; i < w; i++) keys[at + i] = run[p++]!;
-    let i = 0;
-    while (i < w && keys[at + i] === key[i]) i++;
-    if (i === w) removed = at;
+    keys[at + w] = shared;
+    // Only the changed suffix can alter the known target prefix.
+    if (removed < 0 && shared <= matched) {
+      matched = shared;
+      while (matched < w && keys[at + matched] === key[offset + matched]) matched++;
+      if (matched === w) removed = at;
+    }
     last = at;
   }
-  if (compareBytes(keys.subarray(last, last + w), keys.subarray(0, w)) >= 0) throw corrupt();
+  let i = 0;
+  while (i < w && keys[last + i] === keys[base + i]) i++;
+  if (i === w || keys[last + i]! > keys[base + i]!) throw corrupt();
   if (removed < 0) return null;
 
-  // Recode against the surviving maximum, including when the old maximum
-  // was itself removed. For equal widths the run can only shrink.
-  const max = removed === 0 ? last : 0;
+  // Only a posting with a changed predecessor needs a fresh prefix.
+  // The first posting's predecessor is the surviving maximum.
+  const max = removed === base ? last : base;
   let prev = max;
   let pos = start;
-  const out = new Uint8Array(run.length);
-  out.set(term);
-  out.set(keys.subarray(max, max + w), term.length);
-  for (let at = w; at <= last; at += w) {
+  keys.set(term);
+  keys.copyWithin(term.length, max, max + w);
+  for (let at = base + stride; at <= last; at += stride) {
     if (at === removed || at === max) continue;
-    let shared = 0;
-    while (shared < w && keys[prev + shared] === keys[at + shared]) shared++;
-    out[pos++] = shared;
-    out[pos++] = w - shared;
-    for (let i = shared; i < w; i++) out[pos++] = keys[at + i]!;
+    let shared = keys[at + w]!;
+    if (prev + stride !== at) {
+      shared = 0;
+      while (shared < w && keys[prev + shared] === keys[at + shared]) shared++;
+    }
+    keys[pos++] = shared;
+    keys[pos++] = w - shared;
+    for (let i = shared; i < w; i++) keys[pos++] = keys[at + i]!;
     prev = at;
   }
-  out[pos + 1] = pos - start;
-  return out.subarray(0, pos + 2);
+  keys[pos] = 0;
+  keys[pos + 1] = pos - start;
+  return keys.slice(0, pos + 2);
 }
 
 // ginRemove removes the posting (term, key) (gin.md §4.5): its run loses the key, and an emptied run is
@@ -389,12 +414,18 @@ export function* ginRemoveSteps(
 }
 
 // null means unchanged, an empty array means the record disappears.
-function removeFromRun(term: Uint8Array, key: Uint8Array, run: Uint8Array): Uint8Array[] | null {
-  const edited = removeFixedRun(term, run, key);
+function removeFromRun(
+  term: Uint8Array,
+  key: Uint8Array,
+  run: Uint8Array,
+  offset = 0,
+  scratch?: Uint8Array,
+): Uint8Array[] | null {
+  const edited = removeFixedRun(term, run, key, offset, scratch);
   if (edited === null) return null;
   if (edited !== undefined) return [edited];
   const keys = ginDecodeRun(term.length, run);
-  const { at, found } = searchKeys(keys, key);
+  const { at, found } = searchKeys(keys, offset ? key.subarray(offset) : key);
   if (!found) return null;
   keys.splice(at, 1);
   const runs: Uint8Array[] = [];
@@ -462,6 +493,16 @@ export function sortIndexEntries(entries: IndexEntry[]): void {
   entries.sort((a, b) => compareBytes(a.key, b.key) || a.skeyLen - b.skeyLen);
 }
 
+// The seek and request group already established the same term.
+// Compare only the storage keys, excluding the run's encoded body.
+function throughMaximum(entry: Uint8Array, run: Uint8Array, start: number, end: number): boolean {
+  const n = Math.min(entry.length, end);
+  for (let i = start; i < n; i++) {
+    if (entry[i] !== run[i]) return entry[i]! < run[i]!;
+  }
+  return entry.length <= end;
+}
+
 // Phase-two GIN maintenance owns the prepared keys. Sort only a bounded
 // window of references. The last short window keeps the scalar edit order.
 export function* ginBatchSteps(
@@ -487,6 +528,7 @@ export function* ginBatchSteps(
     // Across terms, sorted removals only move forward. Buffered old runs
     // cannot satisfy any later seek in the same window (gin.md §5.2).
     const pending: IndexKeyEdit[] = [];
+    const scratch = edit === "remove" ? new Uint8Array(FIXED_SCRATCH) : undefined;
     const cursor: { leaf: PNode | null; slot: number } = { leaf: null, slot: 0 };
     for (let i = 0; i < window.length; ) {
       const first = window[i]!;
@@ -523,13 +565,13 @@ export function* ginBatchSteps(
         } else {
           // A malformed maximum could be a prefix of the request and
           // satisfy the seek only because the body bytes follow it.
-          const maximum = run.subarray(0, runBodyStart(term.length, run));
+          const lastEnd = runBodyStart(term.length, run);
           const from = i;
-          while (i < end && compareBytes(window[i]!.key, maximum) <= 0) i++;
+          while (i < end && throughMaximum(window[i]!.key, run, term.length, lastEnd)) i++;
           if (from === i) throw corrupt();
           const runs =
             i === from + 1
-              ? removeFromRun(term, entry.subarray(term.length), run)
+              ? removeFromRun(term, entry, run, term.length, scratch)
               : subtractRun(term, run, window, from, i);
           if (runs === null) continue;
           if (
@@ -600,19 +642,23 @@ function* appendTailSteps(
     if (shouldCooperate()) yield COOPERATE;
     meter.guard();
     const oldCount = keys.length;
+    let deltas = 0;
+    for (let j = 1; j < oldCount; j++) deltas += deltaSize(keys[j - 1]!, keys[j]!);
     while (i < end) {
       const key = entries[i]!.key.subarray(term.length);
-      if (keys.length && compareBytes(keys[keys.length - 1]!, key) === 0) return false;
-      keys.push(key);
-      if (keys.length > 1 && !fitsRun(term.length, keys, 0, keys.length)) {
-        keys.pop();
-        break;
+      if (keys.length) {
+        const last = keys[keys.length - 1]!;
+        if (compareBytes(last, key) === 0) return false;
+        if (!fitsAppend(term.length, keys[0]!, deltas, key)) break;
+        deltas += deltaSize(last, key);
       }
+      keys.push(key);
       i++;
     }
     if (keys.length > oldCount) {
-      if (tail !== null) yield* store.removeSteps(tail);
-      if (!(yield* store.insertSteps(ginEncodeRun(term, keys), []))) return false;
+      const run = ginEncodeRun(term, keys);
+      if (tail !== null) yield* replaceRunSteps(store, tail, [run]);
+      else if (!(yield* store.insertSteps(run, []))) return false;
     }
     tail = null;
     keys.length = 0;

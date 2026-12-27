@@ -346,6 +346,8 @@
 #              by-construction counts and sums. Check non-covering windows after rechecks, too.
 #              Delete a packed array's sole outlier and a scattered tag from a narrow bigint table.
 #              Mix inserted and rewritten slots with a selective delete, then compare neighboring lists.
+#   gin_run_edits — append across signed bigint key boundaries, retag run endpoints and interiors,
+#              then empty a list. Compare covering GIN probes with scans and the generated keys.
 #   gin_mutation_scan — compare sequential mutations using integer predicates with wrapped predicates
 #              on an unindexed twin. Check surviving rows and postings across gaps and rebalances.
 #   gin_packed_update — compare covering GIN probes with scans after replacing packed arrays,
@@ -466,6 +468,7 @@ CORES = {
 # mode. Grouped folds also run with a tiny work_mem to force every spill-capable structure to spill.
 DISK_SCENARIOS = {
   "gin_runs" => [{}],
+  "gin_run_edits" => [{}],
   "gin_mutation_scan" => [{}],
   "gin_packed_update" => [{}],
   "unnest_fold" => [{}],
@@ -761,6 +764,11 @@ GIN_RUNS_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan 
                   query.gin_array_eq query.gin_contained query.order_by query.order_by_pk_scan
                   query.limit query.offset query.bounded_limit_streaming query.where_eq
                   func.array expr.coalesce resource.cost_limit resource.query_memory].freeze
+GIN_RUN_EDITS_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_mutation
+                       dml.insert dml.insert_select dml.update dml.delete query.select query.where_eq query.point_lookup
+                       query.logical_connectives query.order_by query.order_by_pk_scan query.set_returning
+                       types.i64 types.array expr.arithmetic expr.coalesce cast.operator func.array
+                       func.array_containment resource.cost_limit resource.query_memory].freeze
 GIN_EQ_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_array_eq dml.insert
                 dml.insert_multi_row query.select query.order_by query.where_eq types.i32
                 types.array].freeze
@@ -4904,6 +4912,55 @@ def gen_gin_runs(seed)
       q(out, "I", "SELECT id FROM packed WHERE #{col} @> '{#{tag}}'::bigint[] ORDER BY id", hits.map(&:to_s))
     end
   end
+  out.join("\n") + "\n"
+end
+
+# The first 16 keys fill a 64-byte run exactly. Retag its endpoints and
+# some interior keys. Later batches extend a partial tail and cross zero
+# and a four-byte carry, changing the prefix shared with the maximum.
+def gen_gin_run_edits(seed)
+  rng = Random.new(seed)
+  stride = rng.rand(3..5)
+  offset = rng.rand(0...stride)
+  out = header(seed, GIN_RUN_EDITS_REQ, "GIN posting edits across bigint prefix boundaries")
+  write = lambda do |sql|
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 4194304"
+    stmt(out, sql)
+  end
+  probe = lambda do |term, keys|
+    ["tags", "COALESCE(tags, tags)"].each do |col|
+      out << "# max_cost: 1000000"
+      q(out, "I", "SELECT id FROM docs WHERE #{col} @> '{#{term}}'::bigint[] ORDER BY id", keys.map(&:to_s))
+    end
+  end
+  stmt(out, "CREATE TABLE docs (id bigint PRIMARY KEY, n bigint, tags bigint[])")
+  write.call("CREATE INDEX docs_tags ON docs USING gin (tags)")
+  moved, kept = [], []
+  [-(1 << 56), -rng.rand(3..7), (1 << 32) - rng.rand(3..7)].each_with_index do |base, batch|
+    write.call("INSERT INTO docs SELECT (#{base})::bigint + g, g, '{10,11,NULL,10}'::bigint[] " \
+               "FROM generate_series(0,90) AS g")
+    (0..90).each do |n|
+      change = n % 16 == 0 || n % 16 == 15 || n % stride == offset
+      (change ? moved : kept) << base + n
+    end
+    next unless batch.zero?
+
+    # Term 10 ends in an 11-key run between earlier runs and term 11.
+    # Commit each scalar edit separately so disk probes read the new key.
+    extra = base + 91
+    write.call("INSERT INTO docs VALUES (#{extra},91,'{10}')")
+    probe.call(10, base..extra)
+    write.call("DELETE FROM docs WHERE id = #{extra}")
+    probe.call(10, base...extra)
+  end
+  write.call("UPDATE docs SET tags = '{12,11,12,NULL}'::bigint[] " \
+             "WHERE n % 16 = 0 OR n % 16 = 15 OR n % #{stride} = #{offset}")
+  probe.call(10, kept)
+  probe.call(12, moved)
+  write.call("DELETE FROM docs WHERE tags @> '{10}'::bigint[]")
+  probe.call(10, [])
+  probe.call(11, moved)
   out.join("\n") + "\n"
 end
 
@@ -11388,6 +11445,7 @@ SCENARIOS = {
   "gin_jsonpath" => method(:gen_gin_jsonpath),
   "gin_skip" => method(:gen_gin_skip),
   "gin_runs" => method(:gen_gin_runs),
+  "gin_run_edits" => method(:gen_gin_run_edits),
   "gin_text" => method(:gen_gin_text),
   "gin_stats" => method(:gen_gin_stats),
   "gin_dec" => method(:gen_gin_decimal),

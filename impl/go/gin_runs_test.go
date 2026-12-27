@@ -6,10 +6,50 @@ package jed
 // byte-level contract no corpus entry can observe (CLAUDE.md §8/§10).
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"slices"
 	"testing"
 )
+
+// Exercise every suffix width, mixed widths, an oversized singleton and
+// the exact 64-byte cut. Check the incremental size against the bytes
+// the encoder would actually have produced for each candidate prefix.
+func TestGinRunScratchAndSizing(t *testing.T) {
+	var keys [][]byte
+	for _, k := range []uint64{0, 1, 2, 255, 256, 1 << 16, 1 << 24, 1 << 32, 1 << 40, 1 << 48, 1 << 56, 1 << 63} {
+		keys = append(keys, binary.BigEndian.AppendUint64(nil, k))
+	}
+	keys = append(keys, []byte{0x90}, bytes.Repeat([]byte{0x91}, 129), []byte{0x92, 1})
+	var scratch ginRunScratch
+	for width := 0; width <= ginRunMaxBytes; width++ {
+		term := make([]byte, width)
+		for start := range keys {
+			var size ginRunSizer
+			for end := start; end < len(keys); end++ {
+				want := keys[start : end+1]
+				run := ginEncodeRun(term, want)
+				fits := size.tryAppend(width, keys[start:end], keys[end])
+				if fits != (end == start || len(run) <= ginRunMaxBytes) {
+					t.Fatalf("term %d, keys %x, run length %d, fits %v", width, want, len(run), fits)
+				}
+				if !fits {
+					break
+				}
+				got, err := scratch.decode(width, run)
+				if err != nil || !slices.EqualFunc(got, want, bytes.Equal) {
+					t.Fatalf("run %x decoded as %x, %v", run, got, err)
+				}
+			}
+		}
+	}
+	// The target is present, but a later posting is out of order.
+	run := ginEncodeRun(nil, [][]byte{keys[0], keys[2], keys[1], keys[3]})
+	if _, err := scratch.decode(0, run); err == nil {
+		t.Fatal("accepted a malformed tail")
+	}
+}
 
 func ginRunHexes(t *testing.T, hs []string) [][]byte {
 	t.Helper()
@@ -118,12 +158,33 @@ func TestGinRemovalSlotHints(t *testing.T) {
 		{old: leaf.keys[3], slot: 9},
 	}}
 	first, ok := leaf.locateIndexEdit(&run.edits[0])
-	if !ok || !leaf.planIndexEdits(first, &run) || run.used != 3 || run.count != 3 {
+	if !ok || !leaf.planIndexEdits(first, &run, store.cap, store.writeShape()) || run.used != 3 || run.count != 3 {
 		t.Fatal("stale hints changed the group")
 	}
 	for i, slot := range []int{0, 2, 3} {
 		if run.edits[i].slot != slot {
 			t.Fatalf("edit %d used slot %d", i, run.edits[i].slot)
+		}
+	}
+}
+
+func TestGinIndividualRunGrowth(t *testing.T) {
+	// Three 11-byte records with leaf overhead total 42 bytes. Adding
+	// one posting to the middle run needs exactly three more bytes.
+	for _, tc := range []struct{ capacity, height int }{{44, 2}, {45, 1}} {
+		capacity, height := tc.capacity, tc.height
+		store := newTableStore(pageCap{c: capacity}, nil)
+		store.setNetStaging(true)
+		for _, tag := range []byte{1, 2, 3} {
+			if ok, err := ginInsert(store, []byte{tag}, make([]byte, 8)); !ok || err != nil {
+				t.Fatalf("insert %d: %v", tag, err)
+			}
+		}
+		if ok, err := ginInsert(store, []byte{2}, binary.BigEndian.AppendUint64(nil, 1)); !ok || err != nil {
+			t.Fatalf("growth: %v", err)
+		}
+		if store.Height() != height || store.stagedBytes() != 36 {
+			t.Fatalf("capacity %d: height %d, staged bytes %d", capacity, store.Height(), store.stagedBytes())
 		}
 	}
 }

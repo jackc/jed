@@ -476,6 +476,7 @@ import {
   keyOrderPresentTag,
   keyOrderPushPresent,
   keyOrderPushSlot,
+  prefixSuccessor,
 } from "./encoding.ts";
 import {
   checkViolation,
@@ -48576,11 +48577,7 @@ export function* ginEntriesSteps(
       if (value.kind === "null") continue;
       if (value.kind !== "host") throw new Error("a host column holds a host value");
       for (const term of ginHostTerms(g.extractValue(hostGistBody(colType, value)))) {
-        const prefix = ginPostingPrefix(tag, g, term);
-        const entry = new Uint8Array(prefix.length + storageKey.length);
-        entry.set(prefix, 0);
-        entry.set(storageKey, prefix.length);
-        out.push(entry);
+        out.push(ginPostingKey(tag, null, term, storageKey));
       }
       continue;
     }
@@ -48592,19 +48589,15 @@ export function* ginEntriesSteps(
     const value = yield* residentValueSteps(row[ci]!);
     // An array with no element at all carries the empty item (gin.md §4, format v64); an array of
     // only NULL elements and a NULL value carry nothing.
-    const prefixes =
-      value.kind === "array" && value.elements.length === 0
-        ? [ginEmptyItemPrefix(tag)]
-        : ginValueTerms(colTypes[ci]!, value).map((term) =>
-            ginPostingPrefix(tag, typeIsJsonb(colType) ? "jsonb" : "array", term),
-          );
-    for (const prefix of prefixes) {
+    if (value.kind === "array" && value.elements.length === 0) {
       if (shouldCooperate()) yield COOPERATE;
-
-      const entry = new Uint8Array(prefix.length + storageKey.length);
-      entry.set(prefix, 0);
-      entry.set(storageKey, prefix.length);
-      out.push(entry);
+      out.push(ginPostingKey(tag, GIN_CAT_EMPTY_ITEM, EMPTY_STORAGE_KEY, storageKey));
+      continue;
+    }
+    const category = colType.kind === "array" ? GIN_CAT_NORM_KEY : null;
+    for (const term of ginValueTerms(colTypes[ci]!, value)) {
+      if (shouldCooperate()) yield COOPERATE;
+      out.push(ginPostingKey(tag, category, term, storageKey));
     }
   }
   return out;
@@ -48678,14 +48671,37 @@ export function ginPostingPrefix(
   opclass: GinOpclass,
   term: Uint8Array,
 ): Uint8Array {
-  const head = (tag === null ? 0 : 1) + (opclass === "array" ? 1 : 0);
-  if (head === 0) return term;
-  const out = new Uint8Array(head + term.length);
+  return ginPostingKey(tag, opclass === "array" ? GIN_CAT_NORM_KEY : null, term);
+}
+
+// Reads need only the prefix. For writes, append the storage key directly
+// to each distinct term without allocating a separate prefix (gin.md §5.1).
+function ginPostingKey(
+  tag: number | null,
+  category: number | null,
+  term: Uint8Array,
+  storageKey?: Uint8Array,
+): Uint8Array {
+  const head = (tag === null ? 0 : 1) + (category === null ? 0 : 1);
+  if (head === 0 && !storageKey) return term;
+  const out = new Uint8Array(head + term.length + (storageKey?.length ?? 0));
   let i = 0;
   if (tag !== null) out[i++] = tag;
-  if (opclass === "array") out[i++] = GIN_CAT_NORM_KEY;
+  if (category !== null) out[i++] = category;
   out.set(term, i);
+  if (storageKey) out.set(storageKey, i + term.length);
   return out;
+}
+
+function sortDistinctTerms(terms: Uint8Array[]): Uint8Array[] {
+  if (terms.length < 2) return terms;
+  terms.sort(cmpBytes);
+  let kept = 1;
+  for (let i = 1; i < terms.length; i++) {
+    if (cmpBytes(terms[kept - 1]!, terms[i]!) !== 0) terms[kept++] = terms[i]!;
+  }
+  terms.length = kept;
+  return terms;
 }
 
 // ginHostTerms frames a host GIN opclass's terms (builtin-registration.md §7 step 7e): each its first
@@ -48696,8 +48712,7 @@ export function ginHostTerms(raw: readonly Uint8Array[]): Uint8Array[] {
   const terms = raw.map((t) =>
     encodeTerminated(t.length > GIN_MAX_TERM_BYTES ? t.subarray(0, GIN_MAX_TERM_BYTES) : t),
   );
-  terms.sort(compareBytes);
-  return terms.filter((t, i) => i === 0 || compareBytes(terms[i - 1]!, t) !== 0);
+  return sortDistinctTerms(terms);
 }
 
 // missingGinErr is the XX002 of maintaining a GIN index over a host type whose GIN opclass this
@@ -48730,18 +48745,22 @@ export function ginValueTerms(colType: ColType, value: Value): Uint8Array[] {
   const elemTy = colType.elem;
   // Dedup by the encoded term (the key is canonical under SQL =, so byte-dedup == =-dedup, and
   // byte-sort == value-sort) generically over every admitted element type.
-  const seen = new Set<string>();
+  // Small arrays can compact the sorted terms in place. Keep the set
+  // for larger arrays so repeated elements cannot fill the sort buffer.
+  const seen = value.elements.length > 16 ? new Set<string>() : null;
   const terms: Uint8Array[] = [];
   for (const el of value.elements) {
     if (el.kind === "null") continue; // a NULL element carries no term; a non-admitted element is impossible
     // the shared element term — a text element is its C key (gin.md §4.2), so it never collates.
     const term = ginElementTerm(elemTy, el);
-    const k = byteKey(term);
-    if (!seen.has(k)) {
+    if (seen) {
+      const k = byteKey(term);
+      if (seen.has(k)) continue;
       seen.add(k);
-      terms.push(term);
     }
+    terms.push(term);
   }
+  if (!seen) return sortDistinctTerms(terms);
   terms.sort(cmpBytes);
   return terms;
 }
@@ -50287,18 +50306,6 @@ export function fkTypesEqual(a: Type, b: Type): boolean {
 // fkAction maps a parsed referential action to its persisted form.
 export function fkAction(a: RefAction, _clause: string): FkAction {
   return a;
-}
-
-// prefixSuccessor is the byte-successor of a prefix: the smallest byte string greater
-// than every string that extends p. Increment the last non-0xFF byte and truncate after
-// it; an all-0xFF prefix has no successor (null ⇒ unbounded high end).
-export function prefixSuccessor(p: Uint8Array): Uint8Array | null {
-  let end = p.length;
-  while (end > 0 && p[end - 1] === 0xff) end--;
-  if (end === 0) return null;
-  const s = p.slice(0, end);
-  s[end - 1]!++;
-  return s;
 }
 
 // BoundTerm is one `pk <op> const-source` from a WHERE AND-chain, normalized so the PK is the LEFT side

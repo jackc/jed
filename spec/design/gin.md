@@ -576,8 +576,9 @@ The first key uses the surviving maximum as its base, and the successor
 of the removed key uses its new predecessor. The output must be the
 canonical encoding of the survivors. Keep the ordinary split and empty-run
 rules. A replacement for a valid run has a unique key by construction,
-so an insertion may omit a separate existence probe. Keep the same
-remove-then-insert tree edits for each replacement, staging, page accounting and limit checks.
+so an insertion may omit a separate existence probe. Use §5.2 for
+one-for-one replacements. A split still removes the old run before
+inserting the new runs in order.
 
 Each edit costs one run (at most 64 bytes plus one key) regardless of the posting list's length, so
 maintenance stays bounded per posting. The layout depends on the statement history, as a B-tree's
@@ -697,13 +698,35 @@ Ordinary GIN maintenance is included in the logical `row_write` charge
 compressed or external arrays, which may require following an overflow
 chain. Physical run rewrites carry no separate cost.
 
+Implementations can build the final entry directly from its column
+tag, category, distinct term and storage key. Deduplicate before copying
+potentially long storage keys. Small arrays can sort and compact their
+encoded terms in bounded scratch. Preserve the same term order, NULL
+and empty-item rules, and error order.
+
+For short runs with uniformly eight-byte storage keys, unsigned
+big-endian comparisons and leading equal bytes give exactly the byte
+order and shared prefixes of §4.5. A specialized subtraction must
+validate the whole run, including the final maximum, and emit the
+canonical survivor encoding. Use the general codec wherever the
+width, framing or size assumptions fail. Width refers to encoded
+bytes, independent of the declared type.
+
+Greedy packing can maintain the sum of the encoded deltas between
+adjacent keys. A candidate append changes that sum by one delta.
+Count the candidate maximum in full and the first key relative to that
+maximum, excluding the delta into the maximum from the sum. Include
+the term and two-byte trailer. Preserve the oversized singleton rule.
+These shortcuts change neither the 64-byte boundary nor the work
+charged under either ceiling.
+
 ### 5.2 Apply removals by index leaf
 
 Within each **sorted removal window** in §5.1, prepare edits in old
 run-key order, across terms. An edit may join the batch if its old
 run is at most 64 bytes and it either disappears or has one replacement
 no longer than the old run. Flush before any other changed run, then
-apply that run with the ordinary remove and insert operations. Flush
+apply that run individually as described below. Flush
 at the window end. Never buffer a whole statement. At most one old and
 one new bounded run per request can be pending. Sorted subtraction
 cannot revisit a replacement because its maximum cannot increase.
@@ -753,6 +776,23 @@ current keys for comparisons, prefix sizing, subsequent edits and
 serialization. Never copy the original key section at commit. Each
 replacement still updates its weight and pending bytes. A later insert,
 delete or rebalance must carry all earlier replacements forward.
+
+**Individual replacements.** Removing a run and immediately reinserting
+its successor copies and shifts slots twice and can rebalance a leaf
+based on a transient deletion. For one old run and one replacement, both
+at most 64 bytes, use the same single-group edit above, including the
+extrema test and rebalance on the final contents. This applies to scalar
+edits, interior insertions and growth of the existing tail during batch
+append. It also applies after flushing a removal window for a growing
+replacement. Never mix a growth with another edit in the group.
+
+For growth require the original leaf payload plus the increase in key
+length to fit the leaf capacity. Take no credit for any possible gain in
+the common prefix. The extrema test ensures the prefix cannot shrink.
+On a failed fit or extrema test, or for oversized records, do the
+ordinary removal then insertion. Keep existing pending-write accounting
+and cancellation checkpoints. This is a tree-shape pin, independent of
+whether a leaf has already been unpacked.
 
 ## 6. The planner: GIN-bounded scans (SELECT, UPDATE, DELETE)
 

@@ -731,19 +731,23 @@ impl TableStore {
         Ok(())
     }
 
-    /// Apply one sorted set of shrinking GIN edits (gin.md §5.2). No
+    /// Apply sorted shrinking GIN edits or one replacement (gin.md §5.2).
+    /// Scalar edits run within the caller's existing checkpoint. No
     /// replacement in this set is visited by any later edit. Record the
     /// pending versions in order before handing the keys to the tree.
     /// Both the ledger and tree belong to the statement's private state.
     pub(crate) fn edit_index_keys(
         &mut self,
         mut edits: &mut [IndexEdit],
-        meter: &Meter,
+        meter: Option<&Meter>,
     ) -> Result<()> {
         debug_assert_eq!(self.shape.k(), 0);
+        debug_assert!(meter.is_some() || edits.len() == 1);
         let unstage = self.has_staged_keys();
         for part in edits.chunks(256) {
-            meter.checkpoint()?;
+            if let Some(meter) = meter {
+                meter.checkpoint()?;
+            }
             for edit in part {
                 if unstage {
                     self.unstage(&edit.old);
@@ -757,19 +761,21 @@ impl TableStore {
         let src = make_src(&self.paging, &self.shape);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         while !edits.is_empty() {
-            meter.checkpoint()?;
+            if let Some(meter) = meter {
+                meter.checkpoint()?;
+            }
             let consumed = self
                 .rows
                 .edit_index_leaf(edits, self.cap, &self.shape, src_ref)?;
             if consumed == 0 {
-                // This replacement crosses an original leaf extremum.
+                // The replacement grows too far or crosses a leaf extremum.
                 // Do both ordinary tree operations with staging already
                 // accounted for, then descend from the new root.
                 let edit = &mut edits[0];
                 let key = edit
                     .new
                     .take()
-                    .expect("only a replacement can cross a fence");
+                    .expect("only a replacement can fail the leaf checks");
                 self.rows
                     .delete(&edit.old, self.cap, &self.shape, src_ref)?;
                 let weight = key.len() as u32;

@@ -5363,12 +5363,18 @@ pub(crate) const GIN_CAT_EMPTY_ITEM: u8 = 0x02;
 /// `tag`, then — for `array_ops` — the element category byte, then the term. A `jsonb_ops` term is
 /// its own prefix.
 pub(crate) fn gin_posting_prefix(tag: Option<u8>, opclass: &GinOpclass, term: &[u8]) -> Vec<u8> {
-    let mut prefix = Vec::with_capacity(term.len() + 2);
+    let mut prefix = gin_entry_start(tag, opclass, term.len());
+    prefix.extend_from_slice(term);
+    prefix
+}
+
+/// Reserve room for the entire entry, including the storage key on writes.
+fn gin_entry_start(tag: Option<u8>, opclass: &GinOpclass, body_len: usize) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(body_len + 2);
     prefix.extend(tag);
     if let GinOpclass::Array = opclass {
         prefix.push(GIN_CAT_NORM_KEY);
     }
-    prefix.extend_from_slice(term);
     prefix
 }
 
@@ -6776,6 +6782,22 @@ pub(crate) fn gin_entries(
         let value = resident(&row[ci])?;
         // An array with no element at all carries the empty item (gin.md §4, format v64); an array
         // of only NULL elements and a NULL value carry nothing.
+        if let (GinOpclass::Array, Value::Array(arr), ColType::Array(elem)) =
+            (&opclass, &*value, &col_types[ci])
+        {
+            if arr.elements.is_empty() {
+                let mut entry = gin_empty_item_prefix(tag);
+                entry.extend_from_slice(storage_key);
+                entries.push(entry);
+                continue;
+            }
+            if let ColType::Scalar(ty) = elem.as_ref()
+                && ty.is_integer()
+                && small_integer_entries(&mut entries, tag, *ty, &arr.elements, storage_key)
+            {
+                continue;
+            }
+        }
         let terms = if let GinOpclass::Host(g) = &opclass {
             // A host GIN opclass (builtin-registration.md §7 step 7e): extract_value's terms,
             // framed, with no category byte.
@@ -6786,23 +6808,58 @@ pub(crate) fn gin_entries(
                     &columns[ci].ty,
                     &value,
                 )))
-                .iter()
-                .map(|term| gin_posting_prefix(tag, &opclass, term))
-                .collect()
             }
-        } else if matches!(&*value, Value::Array(arr) if arr.elements.is_empty()) {
-            vec![gin_empty_item_prefix(tag)]
         } else {
             gin_value_terms(&opclass, &col_types[ci], &value)?
-                .iter()
-                .map(|term| gin_posting_prefix(tag, &opclass, term))
-                .collect()
         };
-        entries.extend(gin_entry_keys(terms, storage_key));
+        entries.extend(terms.iter().map(|term| {
+            let mut entry = gin_entry_start(tag, &opclass, term.len() + storage_key.len());
+            entry.extend_from_slice(term);
+            entry.extend_from_slice(storage_key);
+            entry
+        }));
     }
     // A multi-column index's entries ascend by tag, then term; a duplicate key column yields the
     // same terms under two tags, so the per-row set stays distinct.
     Ok(entries)
+}
+
+/// Integer order is the encoded term order. Sort in bounded scratch
+/// and emit only distinct terms, each directly into its final entry.
+fn small_integer_entries(
+    entries: &mut Vec<Vec<u8>>,
+    tag: Option<u8>,
+    ty: ScalarType,
+    elements: &[Value],
+    storage_key: &[u8],
+) -> bool {
+    let mut buf = [0i64; 32];
+    if elements.len() > buf.len() {
+        return false;
+    }
+    let mut n = 0;
+    for element in elements {
+        match element {
+            Value::Null => continue,
+            Value::Int(v) => buf[n] = *v,
+            _ => return false,
+        }
+        n += 1;
+    }
+    let values = &mut buf[..n];
+    values.sort_unstable();
+    entries.reserve(n);
+    for group in values.chunk_by(|a, b| a == b) {
+        let mut entry = gin_entry_start(
+            tag,
+            &GinOpclass::Array,
+            ty.width_bytes() + storage_key.len(),
+        );
+        crate::encoding::append_int(&mut entry, ty, group[0]);
+        entry.extend_from_slice(storage_key);
+        entries.push(entry);
+    }
+    true
 }
 
 /// One value's GIN term set (gin.md §4): its distinct terms in ascending byte order — an array's
@@ -6999,17 +7056,6 @@ pub(crate) fn index_entry_remove(
     } else {
         istore.remove_index_entry(entry, meter)
     }
-}
-
-/// `term ‖ storage_key` for each (sorted, distinct) term — a GIN index's entry keys for one row.
-fn gin_entry_keys(terms: Vec<Vec<u8>>, storage_key: &[u8]) -> Vec<Vec<u8>> {
-    terms
-        .into_iter()
-        .map(|mut entry| {
-            entry.extend_from_slice(storage_key);
-            entry
-        })
-        .collect()
 }
 
 /// A row's PRIMARY-KEY STORAGE KEY (spec/design/encoding.md §2.3): the concatenation of the

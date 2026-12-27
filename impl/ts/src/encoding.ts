@@ -11,6 +11,18 @@
 
 import { type ScalarType, widthBytes } from "./types.ts";
 
+// The smallest byte string greater than every extension of a prefix.
+// An all-0xff prefix has no successor (an unbounded high end).
+export function prefixSuccessor(p: Uint8Array): Uint8Array | null {
+  let end = p.length;
+  while (end > 0 && p[end - 1] === 0xff) end--;
+  if (end === 0) return null;
+  const s = new Uint8Array(end);
+  s.set(end === p.length ? p : p.subarray(0, end));
+  s[end - 1]!++;
+  return s;
+}
+
 // encodeInt encodes a non-null integer value of the given type to its order-preserving
 // key bytes — value + 2^(bits-1), emitted as `width` unsigned big-endian bytes. value is
 // assumed in range for t (callers range-check). Width-specialized: the 8-byte path writes

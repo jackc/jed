@@ -70,9 +70,10 @@ func ginEditEntries(store *tableStore, entries []indexEntry, insert bool, meter 
 // A sorted window can prepare edits across terms. Once a run has
 // been visited no later request can touch its surviving postings.
 type ginLeafEdits struct {
-	edits []indexEdit
-	leaf  *pnode
-	at    int // lower bound for the next request on leaf
+	edits   []indexEdit
+	leaf    *pnode
+	at      int // lower bound for the next request on leaf
+	scratch ginRunScratch
 }
 
 func (p *ginLeafEdits) flush(store *tableStore, meter *costMeter) error {
@@ -122,8 +123,6 @@ func (p *ginLeafEdits) seek(store *tableStore, term, key []byte) ([]byte, error)
 }
 
 func (p *ginLeafEdits) subtract(store *tableStore, term []byte, entries []indexEntry, meter *costMeter) error {
-	var buf [4 * ginRunMaxBytes]byte
-	var slots [ginRunMaxBytes/3 + 1][]byte
 	for len(entries) > 0 && store.rows.root != nil {
 		if err := meter.Checkpoint(); err != nil {
 			return err
@@ -132,8 +131,7 @@ func (p *ginLeafEdits) subtract(store *tableStore, term []byte, entries []indexE
 		if err != nil || run == nil {
 			return err
 		}
-		d := ginRunDecoder{buf: buf[:0]}
-		keys, err := d.appendRun(slots[:0], len(term), run)
+		keys, err := p.scratch.decode(len(term), run)
 		if err != nil {
 			return err
 		}
@@ -229,24 +227,29 @@ func ginAddPostings(store *tableStore, term []byte, entries []indexEntry, meter 
 			return false, err
 		}
 		start := len(keys)
+		var size ginRunSizer
+		// Only the initial, pre-existing tail can have a nonempty prefix.
+		for i := 1; i < len(keys); i++ {
+			size.addDelta(keys[i-1], keys[i])
+		}
 		for _, e := range entries {
 			k := e.posting()
 			if len(keys) > 0 && bytes.Equal(keys[len(keys)-1], k) {
 				return false, nil
 			}
-			grown := append(keys, k)
-			if len(keys) > 0 && !ginRunFits(len(term), grown) {
+			if !size.tryAppend(len(term), keys, k) {
 				break
 			}
-			keys = grown
+			keys = append(keys, k)
 		}
 		if len(keys) > start {
+			run := ginEncodeRun(term, keys)
 			if old != nil {
-				if _, err := store.Remove(old); err != nil {
-					return false, err
-				}
+				err = ginReplaceRun(store, old, [][]byte{run})
+			} else {
+				err = store.insertAbsent(run, nil, store.leafSrc())
 			}
-			if err := store.insertAbsent(ginEncodeRun(term, keys), nil, store.leafSrc()); err != nil {
+			if err != nil {
 				return false, err
 			}
 			entries = entries[len(keys)-start:]
@@ -255,22 +258,6 @@ func ginAddPostings(store *tableStore, term []byte, entries []indexEntry, meter 
 		keys = keys[:0]
 	}
 	return true, nil
-}
-
-// Any key that fits in a multi-key run is at most 64 bytes, so the
-// shared and suffix lengths both occupy one byte. Avoid allocating
-// candidate encodings for each prefix of a run.
-func ginRunFits(termLen int, keys [][]byte) bool {
-	prev := keys[len(keys)-1]
-	size := termLen + len(prev) + 2
-	for _, k := range keys[:len(keys)-1] {
-		if size > ginRunMaxBytes || len(k) > ginRunMaxBytes {
-			return false
-		}
-		size += 2 + len(k) - ginSharedPrefix(prev, k)
-		prev = k
-	}
-	return size <= ginRunMaxBytes
 }
 
 func ginBatchUpdate(moves []indexMove) bool {

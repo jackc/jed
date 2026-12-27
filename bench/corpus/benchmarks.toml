@@ -7838,6 +7838,23 @@ min = 1
 max = 500
 
 [[bench]]
+name = "gin_update_existing"
+description = "Replace arrays matching one tag with two existing tags, growing and splitting posting runs, then roll back"
+dataset = "gin"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "UPDATE docs SET tags = ARRAY[1::bigint, 2::bigint] WHERE tags @> ARRAY[$1::bigint]"
+warmup = 1
+iterations = 8
+seed = 4213
+batch = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 500
+
+[[bench]]
 name = "gin_update_same"
 description = "Assign each matching array to itself using the one-tag update bindings, then roll back"
 dataset = "gin"

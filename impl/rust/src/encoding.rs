@@ -10,12 +10,19 @@ use crate::types::ScalarType;
 /// Encode a non-null integer value of the given type to its order-preserving key
 /// bytes. `value` is assumed in range for `ty` (callers range-check first).
 pub fn encode_int(ty: ScalarType, value: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ty.width_bytes());
+    append_int(&mut out, ty, value);
+    out
+}
+
+/// Write an integer into a compound key without a temporary allocation.
+pub(crate) fn append_int(out: &mut Vec<u8>, ty: ScalarType, value: i64) {
     let width = ty.width_bytes();
     let bias = 1u128 << (width * 8 - 1);
     // value + bias lands in [0, 2^bits); take the low `width` big-endian bytes.
     let u = (value as i128 + bias as i128) as u128;
     let be = u.to_be_bytes(); // 16 bytes
-    be[(be.len() - width)..].to_vec()
+    out.extend_from_slice(&be[(be.len() - width)..]);
 }
 
 /// Decode order-preserving key bytes back to the logical integer (inverse of

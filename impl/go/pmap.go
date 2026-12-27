@@ -2540,8 +2540,8 @@ func nodeRemove(n *pnode, key []byte, want bool, run *deleteRun, generation *mut
 			return n, nil, false, nil
 		}
 		if run != nil && len(run.edits) > 0 {
-			if !n.planIndexEdits(i, run) {
-				// A change outside the original extrema needs a separate insertion.
+			if !n.planIndexEdits(i, run, cap, shape) {
+				// The replacement exceeds the available space or crosses a fence.
 				return n, nil, false, nil
 			}
 			if run.count == n.keyLen() {

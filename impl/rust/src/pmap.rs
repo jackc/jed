@@ -2074,8 +2074,8 @@ pub(crate) struct IndexCursor {
     slot: usize,
 }
 
-/// A sorted, key-only index edit (gin.md §5.2). The replacement, if
-/// present, fits its old weight and stays between neighboring records.
+/// A sorted, key-only index edit (gin.md §5.2). A replacement stays
+/// between neighboring records. Only a standalone edit may grow.
 pub(crate) struct IndexEdit {
     pub(crate) old: Vec<u8>,
     pub(crate) new: Option<Vec<u8>>,
@@ -3424,8 +3424,8 @@ fn underfull(node: &Node, cap: Cap, shape: &LeafShape) -> bool {
     node.payload(cap, shape) < cap.c / 2
 }
 
-/// Both operations shrink a leaf (or leave its size unchanged), so they
-/// share the entire copy-on-write descent and delete rebalance.
+/// Deletions and bounded index edits share the copy-on-write descent
+/// and rebalance. A growing replacement must prove it fits the leaf.
 enum LeafRemoval<'a, 'b> {
     Rows {
         key: &'a [u8],
@@ -3442,8 +3442,14 @@ fn missing_index_key() -> EngineError {
 /// The bounds must be those of the original leaf, even if the first
 /// edit removes an extremum. They keep every new key inside the leaf's
 /// routing fences without reducing its shared prefix (gin.md §5.2).
-fn edit_index_leaf(node: &mut Arc<Node>, edits: &mut [IndexEdit]) -> Result<usize> {
+fn edit_index_leaf(
+    node: &mut Arc<Node>,
+    edits: &mut [IndexEdit],
+    cap: Cap,
+    shape: &LeafShape,
+) -> Result<usize> {
     let last = node.len().checked_sub(1).ok_or_else(missing_index_key)?;
+    let single = edits.len() == 1;
     let mut count = 0;
     let mut first = 0;
     let mut replacements = 0;
@@ -3462,10 +3468,16 @@ fn edit_index_leaf(node: &mut Arc<Node>, edits: &mut [IndexEdit]) -> Result<usiz
             }
         }
         if let Some(new) = &edit.new {
-            debug_assert!(new.len() <= edit.old.len());
             // Disjoint posting ranges keep interior replacements ordered.
             if (slot == 0 && node.cmp_key_at(0, new).is_gt())
                 || (slot == last && node.cmp_key_at(last, new).is_lt())
+            {
+                break;
+            }
+            // A growing run must fit with the original prefix savings,
+            // even if the final contents could compress further.
+            if new.len() > edit.old.len()
+                && (!single || node.payload(cap, shape) + (new.len() - edit.old.len()) > cap.c)
             {
                 break;
             }
@@ -3577,7 +3589,7 @@ fn node_remove(
     if node.is_leaf() {
         let (key, mut out, more) = match edit {
             LeafRemoval::Rows { key, out, more } => (key, out, more),
-            LeafRemoval::Index(edits) => return edit_index_leaf(node, edits),
+            LeafRemoval::Index(edits) => return edit_index_leaf(node, edits, cap, shape),
         };
         let Ok(i) = node.search(key) else {
             return Ok(0);
@@ -4193,6 +4205,32 @@ mod tests {
             tree.iter(None).unwrap(),
             [(b"a1".to_vec(), vec![]), (b"c1".to_vec(), vec![])]
         );
+    }
+
+    #[test]
+    fn index_replacement_checks_original_payload_and_fences() {
+        let shape = crate::format::index_shape();
+        let mut tree = PMap::new();
+        for key in [b"shared-a", b"shared-b", b"shared-c"] {
+            tree.insert_absent(key.to_vec(), vec![], 8, CAP, shape, None)
+                .unwrap();
+        }
+        let saved = tree.clone();
+        let size = tree.root.as_ref().unwrap().payload(CAP, shape);
+        let mut replace = |slot, old: &[u8], new: &[u8], c| {
+            let edit = IndexEdit {
+                old: old.to_vec(),
+                new: Some(new.to_vec()),
+                slot,
+            };
+            tree.edit_index_leaf(&mut [edit], Cap { c, tag: 0 }, shape, None)
+                .unwrap()
+        };
+        assert_eq!(replace(2, b"shared-c", b"shared-cde", CAP.c), 0);
+        assert_eq!(replace(1, b"shared-b", b"shared-bcd", size + 1), 0);
+        assert_eq!(replace(1, b"shared-b", b"shared-bcd", size + 2), 1);
+        assert_eq!(tree.iter(None).unwrap()[1].0, b"shared-bcd");
+        assert_eq!(saved.iter(None).unwrap()[1].0, b"shared-b");
     }
 
     /// A realistic per-entry weight: 8-byte key + an 8-byte i64 slot = 16 bytes, so a 240-byte

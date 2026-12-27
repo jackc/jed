@@ -1,8 +1,8 @@
 package jed
 
-// indexEdit changes a key-only record. The replacement is no longer
-// than the old key and stays ordered between its neighbours. An empty
-// replacement deletes the record. See gin.md §5.2.
+// indexEdit changes a key-only record. A replacement stays ordered
+// between its neighbours. Growth requires a standalone edit and a fit
+// check. An empty replacement deletes the record. See gin.md §5.2.
 type indexEdit struct {
 	old, next []byte
 	slot      int // a hint from subtraction until verified on the current leaf
@@ -19,7 +19,7 @@ func (n *pnode) locateIndexEdit(e *indexEdit) (int, bool) {
 // The caller found the first old key. Locate the remaining slots before
 // changing any of them. The original extrema bound both the routing
 // interval and the compressed prefix. Re-seek after any rebalance.
-func (n *pnode) planIndexEdits(slot int, run *deleteRun) bool {
+func (n *pnode) planIndexEdits(slot int, run *deleteRun, cap pageCap, shape leafShape) bool {
 	last := n.keyLen() - 1
 	for i := range run.edits {
 		e := &run.edits[i]
@@ -38,6 +38,12 @@ func (n *pnode) planIndexEdits(slot int, run *deleteRun) bool {
 		} else if slot == 0 && n.compareKeyAt(0, e.next) > 0 || slot == last && n.compareKeyAt(last, e.next) < 0 {
 			// Disjoint posting ranges keep interior edits between both fences.
 			break
+		} else if growth := len(e.next) - len(e.old); growth > 0 {
+			// Only a standalone replacement may grow. Use the original
+			// payload even if the new keys would share a longer prefix.
+			if len(run.edits) != 1 || !n.payloadAtMost(cap.c-growth, cap, shape) {
+				break
+			}
 		}
 		e.slot = slot
 		run.used++
@@ -126,8 +132,10 @@ func (s *tableStore) editIndexKeys(edits []indexEdit, meter *costMeter) error {
 	unstage := !s.stagedKeys.isEmpty()
 	src, shape := s.leafSrc(), s.writeShape()
 	for len(edits) > 0 {
-		if err := meter.Checkpoint(); err != nil {
-			return err
+		if meter != nil {
+			if err := meter.Checkpoint(); err != nil {
+				return err
+			}
 		}
 		run := deleteRun{edits: edits}
 		_, ok, err := s.rows.remove(edits[0].old, false, &run, s.cap, shape, src)
@@ -135,7 +143,7 @@ func (s *tableStore) editIndexKeys(edits []indexEdit, meter *costMeter) error {
 			return err
 		}
 		if !ok {
-			// Only an out-of-range replacement may require the two paths.
+			// Growth or a change outside the leaf's extrema needs both paths.
 			e := edits[0]
 			found, err := s.Remove(e.old)
 			if err != nil {
