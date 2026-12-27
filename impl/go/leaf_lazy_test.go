@@ -197,6 +197,15 @@ func lazyWorkload(t *testing.T, lazy bool) (string, []byte) {
 	reopen()
 	exec("DELETE FROM a WHERE id BETWEEN 1071 AND 1903")
 	reopen()
+	// Mix original and private slots. A NULL element in the reused
+	// slot rules out typed packing for the final leaf.
+	exec("BEGIN")
+	exec("UPDATE a SET tags = ARRAY[1::bigint,2::bigint] WHERE id = 1")
+	exec("DELETE FROM a WHERE id IN (2, 4, 7, 8, 11)")
+	exec("INSERT INTO a VALUES (2, ARRAY[1::bigint,NULL::bigint])")
+	exec("DELETE FROM a WHERE id BETWEEN 12 AND 28")
+	exec("COMMIT")
+	reopen()
 	query("SELECT count(*),sum(cardinality(tags)) FROM a WHERE tags && ARRAY[1::bigint,5::bigint]")
 	sess.Close()
 	if err := db.Close(); err != nil {

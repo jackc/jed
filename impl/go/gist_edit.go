@@ -31,12 +31,9 @@ func (s *tableStore) editGist(key []byte, insert bool, meter *costMeter) (bool, 
 	// A faulted page and the copied ancestors are never staged index records.
 	if insert {
 		_, stored := s.weight(key, nil)
-		err = s.stage(key, stored)
+		s.stage(key, stored)
 	} else {
-		err = s.unstage(key)
-	}
-	if err != nil {
-		return false, err
+		s.unstage(key)
 	}
 	s.gist = &next
 	return true, nil

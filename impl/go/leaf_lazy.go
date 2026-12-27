@@ -615,6 +615,17 @@ func (n *pnode) lazyThreshold(plain, limit int, shape leafShape) (fits, known bo
 	if plain <= limit || len(shape.itemCols) == 0 {
 		return false, plain > limit
 	}
+	// With only one varying span, the running record weight bounds
+	// its element count. Most deletions need no survivor-wide scan.
+	if shape.keyLen > 0 && shape.variable == 1 && shape.itemArr[0] != 0 && !shape.itemDict[0] && !shape.itemSym[0] {
+		r := base.dirs.regions[shape.itemCols[0]].lazy
+		if r != nil && r.kind == regionArr {
+			spans := n.totalWeight() - count*(shape.keyLen+shape.fixedBytes)
+			if plain-n.arraySavingLimit(r, shape.itemArr[0], count, spans) > limit {
+				return false, true
+			}
+		}
+	}
 	for _, at := range n.lazy {
 		if at < 0 {
 			return false, false
@@ -636,6 +647,22 @@ func (n *pnode) lazyThreshold(plain, limit int, shape leafShape) (fits, known bo
 		plain -= base.regionSaving(c) + (base.n - count)
 	}
 	return false, plain > limit
+}
+
+// In a typed region each plain array contributes at most 11 bytes
+// beyond its elements. A sample of original survivors witnesses a lower
+// bound on their packed width. If the typed encoding is ineligible the
+// plain region saves nothing (leaf-write-cost.md §10).
+func (n *pnode) arraySavingLimit(r *lazyRegion, w, count, spans int) int {
+	var sample arrAcc
+	for i := 0; i < min(count, 16) && sample.arrays < 8; i++ {
+		if at := n.lazy[n.pi(i)]; at >= 0 {
+			sample.addPacked(r, int(at))
+		}
+	}
+	elems := max(0, spans-11*count+w-1) / w
+	typed := count + w + 1 + (elems*arrBits(sample.r)+7)/8
+	return max(0, 2*count+spans-typed)
 }
 
 // arraySavingBound is an upper bound on the saving after deletion of

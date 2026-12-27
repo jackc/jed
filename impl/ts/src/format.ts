@@ -2092,13 +2092,15 @@ function arrAccPacked(
   return true;
 }
 
-// Count all surviving arrays, but only sample offsets from up to eight
-// nonempty ones. Their range is a lower bound on the new bit width, so
-// arrSaving gives an upper bound on the saving (leaf-write-cost.md §10).
+// The range witnessed by up to eight surviving original arrays bounds
+// the new offset width from below (leaf-write-cost.md §10). If the
+// plain span bytes are known, inspect only the first 16 slots. Otherwise
+// count every survivor and require every slot to be original.
 function packedArraySavingBound(
   payload: Uint8Array,
   r: ArrRegion,
   lazy: number[],
+  spanBytes?: number,
 ): number | undefined {
   if (r.bits > 24) return undefined;
   let empties = 0;
@@ -2106,8 +2108,14 @@ function packedArraySavingBound(
   let elems = 0;
   let lo = Infinity;
   let hi = 0;
-  for (const at of lazy) {
-    if (at < 0) return undefined;
+  const n = lazy.length;
+  const slots = spanBytes === undefined ? n : Math.min(16, n);
+  for (let i = 0; i < slots; i++) {
+    const at = lazy[i]!;
+    if (at < 0) {
+      if (spanBytes === undefined) return undefined;
+      continue;
+    }
     const count = payload[r.counts + at]!;
     if (count === 255) continue;
     if (!count) {
@@ -2124,8 +2132,15 @@ function packedArraySavingBound(
         hi = Math.max(hi, offset);
       }
     }
+    if (spanBytes !== undefined && arrays === 8) break;
   }
-  return arrSaving(lazy.length, r.w, empties, arrays, elems, hi > lo ? bitLenN(hi - lo) : 0);
+  const bits = hi > lo ? bitLenN(hi - lo) : 0;
+  if (spanBytes === undefined) return arrSaving(n, r.w, empties, arrays, elems, bits);
+  // In an encodable region each span has at most 11 non-element
+  // bytes. If the region is ineligible the plain layout saves nothing.
+  const minElems = Math.max(0, Math.ceil((spanBytes - 11 * n) / r.w));
+  const packed = n + r.w + 1 + Math.ceil((minElems * bits) / 8);
+  return Math.max(0, 2 * n + spanBytes - packed);
 }
 
 // forRangeBw is the offset width of a base-plus-offsets column of width w over this range.
@@ -2148,13 +2163,20 @@ class TableLeafSizer implements LeafSizer {
   private readonly colTypes: ColType[];
   private readonly forCols: ForCol[];
   private readonly itemCols: ItemCol[];
+  private readonly arrayFixedBytes: number;
   private readonly scratch: LeafItem[];
   private readonly scratch2: LeafItem[];
 
-  constructor(colTypes: ColType[], forCols: ForCol[], itemCols: ItemCol[]) {
+  constructor(
+    colTypes: ColType[],
+    forCols: ForCol[],
+    itemCols: ItemCol[],
+    arrayFixedBytes: number,
+  ) {
     this.colTypes = colTypes;
     this.forCols = forCols;
     this.itemCols = itemCols;
+    this.arrayFixedBytes = arrayFixedBytes;
     this.scratch = itemCols.map(newLeafItem);
     this.scratch2 = itemCols.map(newLeafItem);
   }
@@ -2689,6 +2711,11 @@ class TableLeafSizer implements LeafSizer {
       if (ic.arrW !== 0) {
         const reg = (base.dirs as PaxDirs).regions[ic.col]!;
         if (reg.kind !== "arr" || reg.w !== ic.arrW) return undefined;
+        if (this.arrayFixedBytes && n.wsum !== undefined) {
+          const spans = n.wsum - count * this.arrayFixedBytes;
+          const quick = packedArraySavingBound(base.payload, reg, n.lazy!, spans);
+          if (quick !== undefined && bytes - quick > limit) return false;
+        }
         const bound = packedArraySavingBound(base.payload, reg, n.lazy!);
         if (bound === undefined) return undefined;
         bytes -= bound;
@@ -3169,6 +3196,7 @@ class TableLeafSizer implements LeafSizer {
 // per TableStore.
 export function leafShape(colTypes: ColType[], keyLen = 0): LeafShape {
   let fixed = 0;
+  let fixedBytes = keyLen;
   let elided = 0;
   let bits = 0;
   const forCols: ForCol[] = [];
@@ -3182,6 +3210,7 @@ export function leafShape(colTypes: ColType[], keyLen = 0): LeafShape {
     const w = fixedValueWidth(ty);
     if (w !== null) {
       fixed++;
+      fixedBytes += w;
       if (forEligible(ty)) forCols.push({ col: c, w });
       if (bitEligible(ty)) bits++;
       continue;
@@ -3189,16 +3218,19 @@ export function leafShape(colTypes: ColType[], keyLen = 0): LeafShape {
     const arrW = arrElemWidth(ty);
     if (stringPayload(ty) || arrW !== 0) itemCols.push({ col: c, arrW });
   }
+  const variable = colTypes.length - fixed - elided;
+  // Only a single variable column can be isolated from the leaf total.
+  const arrayFixedBytes = keyLen && variable === 1 && itemCols[0]?.arrW ? fixedBytes : 0;
   return {
     fixed,
-    var: colTypes.length - fixed - elided,
+    var: variable,
     elided,
     bits,
     keyLen,
     sizer:
       forCols.length === 0 && itemCols.length === 0
         ? null
-        : new TableLeafSizer(colTypes, forCols, itemCols),
+        : new TableLeafSizer(colTypes, forCols, itemCols, arrayFixedBytes),
     edits: newLeafEdits(colTypes),
   };
 }

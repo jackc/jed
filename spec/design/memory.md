@@ -958,8 +958,23 @@ The record is kept only for writes made while the session has a finite budget: t
 it on each store it hands a write, from the writing session's setting. A write made with no budget
 still adds its bytes, so a budget set later in the transaction sees them, but it is not
 remembered, so a later rewrite or delete of that row returns nothing — the conservative,
-cumulative measure. This keeps the unlimited default free (§2): the record costs a second tree
-write per staged version, measurably slowing bulk `INSERT`s.
+cumulative measure. The unlimited path needs no per-key allocation or lookup on insertion.
+
+**Lookup and snapshots.** This is an unordered byte-key to byte-count
+map. It needs exact point updates, removal, emptiness and copy-on-write
+snapshots. It has no record layout, page capacities or order. A separate
+index of stored rows for this bookkeeping made limited writes expensive,
+particularly when a statement changed thousands of GIN runs.
+
+Use a transient hash directory with bounded-depth branching and small
+copy-on-write buckets. Full encoded key equality decides a match even
+when hashes collide. Hashes, bucket organization and traversal order are
+private to each core. They never determine charges, replay, error order,
+plan selection or stored bytes. Account for the displaced entry at the
+time of each logical change, including entries of size zero. Share the
+directory on snapshot, copy only changed paths and buckets, and release
+empty branches. A statement must never have to copy all previously
+staged keys to change one record. No key may keep a whole data page alive.
 
 Dirty-page amplification — a small update decodes a whole leaf — stays outside the account; it is
 bounded by the page reads the write performed, which `max_cost` meters.

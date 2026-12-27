@@ -2707,6 +2707,15 @@ trims 1,024 neighboring posting lists of length 16, another 1,024 of
 length four, and removes 1,024 singleton lists. The index is built before
 timing. Each iteration rolls back to the same tree.
 
+`array_delete_sparse` and `gin_delete_sparse` delete the same 1,024
+rows, one in every 32, from a scratch table of packed integer arrays.
+Only the latter builds a GIN index. The first measures the scan and
+base-table edits, including space checks on the surviving leaf records.
+The second adds the work of maintaining the posting lists.
+`staged_insert` inserts 4,096 rows into an empty integer primary tree
+with no secondary indexes. Run it with memory limits enabled to include
+per-key pending-write accounting. All three roll back each iteration.
+
 `gin_skip_after_insert` times a dense intersection after loading an
 already indexed 3,000-row table. It detects read regressions from
 changes to posting order and leaf boundaries (gin_skip_scan.test).

@@ -215,6 +215,15 @@ function lazyWorkload(dir: string, lazy: boolean): { rows: string; file: Uint8Ar
   exec("DELETE FROM tags WHERE id % 103 = 0");
   exec("DELETE FROM tags WHERE id BETWEEN 200 AND 875");
   reopen();
+  // Sample only surviving page slots after replacing and reinserting
+  // rows. A NULL element prevents the new leaf from using typed packing.
+  exec("BEGIN");
+  exec("UPDATE tags SET a = ARRAY[3::bigint,4::bigint] WHERE id = 1");
+  exec("DELETE FROM tags WHERE id IN (2, 4, 7, 8)");
+  exec("INSERT INTO tags VALUES (2, ARRAY[1::bigint,NULL::bigint])");
+  exec("DELETE FROM tags WHERE id BETWEEN 12 AND 28");
+  exec("COMMIT");
+  reopen();
   show("SELECT count(*), sum(id), sum(cardinality(a)) FROM tags");
   show("SELECT * FROM w ORDER BY id");
   sess.close();

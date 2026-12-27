@@ -132,6 +132,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     removals per run and pack appends in bounded windows.
   - [x] Apply sorted GIN removals and shrinking run replacements on
     the same index leaf with one rebalance per group.
+  - [x] Track pending bytes by encoded key without a second ordered tree
+    and bound packed array sizes from leaf weights after sparse deletes.
   - [ ] _decide (maintainer):_ add `jsonb_path_ops` for `@>`, `@?` and `@@`. Key elements already
     accept named host opclasses ([host-types.md §7.3–7.4](spec/design/host-types.md)). Built-in
     GIN still infers the class from the type. Persist the choice for `jsonb` keys, specify

@@ -345,7 +345,7 @@
 #              batches; `@>` / `&&` / `= ANY` through the maintained runs vs `<@` full scans, against
 #              by-construction counts and sums. Check non-covering windows after rechecks, too.
 #              Delete a packed array's sole outlier and a scattered tag from a narrow bigint table.
-#              Batch a retagging and a selective delete, then compare neighboring posting lists.
+#              Mix inserted and rewritten slots with a selective delete, then compare neighboring lists.
 #   gin_text — GIN over text[] (gin.md §4.2): `tags @> Q` / `k = ANY(tags)` gather through each element's
 #              C text key cut at 128 bytes (long elements sharing a prefix share a term); the
 #              equivalent `Q <@ COALESCE(tags, tags)` / `ARRAY[k] <@ COALESCE(tags, tags)` are NOT GIN-accelerated (full scan). Both
@@ -749,12 +749,12 @@ GIN_JSONPATH_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_s
                       expr.jsonpath_match cast.operator].freeze
 GIN_RUNS_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_any_eq
                   query.gin_mutation dml.insert dml.insert_multi_row dml.update dml.delete query.select
-                  dml.insert_select query.set_returning types.i64 expr.case
+                  dml.insert_select dml.with_clause query.cte query.cte_data_modifying query.set_returning types.i64 expr.case
                   query.aggregates query.logical_connectives types.i32 types.text types.array
                   func.array_containment func.array_quantified expr.arithmetic cast.operator
                   query.gin_array_eq query.gin_contained query.order_by query.order_by_pk_scan
                   query.limit query.offset query.bounded_limit_streaming query.where_eq
-                  func.array expr.coalesce resource.cost_limit].freeze
+                  func.array expr.coalesce resource.cost_limit resource.query_memory].freeze
 GIN_EQ_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_array_eq dml.insert
                 dml.insert_multi_row query.select query.order_by query.where_eq types.i32
                 types.array].freeze
@@ -4829,15 +4829,18 @@ def gen_gin_runs(seed)
   # Append through multiple posting windows. Packed leaves hold more than
   # 256 rows. Removing the sole outlier narrows the offsets.
   outlier = rng.rand(1..8)
+  high = [255, 4095, 65535].sample(random: rng)
   drop = rng.rand(0...16)
   stmt(out, "CREATE TABLE packed (id bigint PRIMARY KEY, tags bigint[])")
   stmt(out, "CREATE INDEX packed_gin ON packed USING gin (tags)")
   out << "# max_cost: 1000000"
-  stmt(out, "INSERT INTO packed SELECT g, CASE WHEN g = #{outlier} THEN '{16,4095}'::bigint[] " \
+  out << "# max_query_memory_bytes: 4194304"
+  stmt(out, "INSERT INTO packed SELECT g, CASE WHEN g = #{outlier} THEN '{16,#{high}}'::bigint[] " \
             "WHEN g % 17 = 0 THEN NULL WHEN g % 31 = 0 THEN '{}'::bigint[] " \
             "ELSE ARRAY[16::bigint, (g % 16)::bigint] END FROM generate_series(1,2048) AS g")
-  [4095, drop].each do |term|
+  [high, drop].each do |term|
     out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 4194304"
     stmt(out, "DELETE FROM packed WHERE tags @> '{#{term}}'::bigint[]")
   end
   present, other = (1..2048).partition { |id| id % 17 != 0 && id % 31 != 0 }
@@ -4856,14 +4859,24 @@ def gen_gin_runs(seed)
   keep = rng.rand(0...stride)
   buckets = [16, 62, 70, 74].sample(random: rng)
   out << "# max_cost: 1000000"
+  out << "# max_query_memory_bytes: 4194304"
   stmt(out, "UPDATE packed SET tags = ARRAY[16::bigint,17::bigint,20 + id % #{buckets}] WHERE tags @> '{16}'::bigint[]")
-  out << "# max_cost: 1000000"
-  stmt(out, "DELETE FROM packed WHERE tags @> '{17}'::bigint[] AND id % #{stride} <> #{keep}")
+
+  # Write a new minimum into an early survivor and reuse the deleted key.
+  # Disjoint writes in one statement keep replaced, inserted and original
+  # slots together during the deletion even on disk (leaf-write-cost.md §10).
   present.select! { |id| id % stride == keep }
+  low = [-128, -1024, -32768].sample(random: rng)
+  survivor = present.first
+  out << "# max_cost: 1000000"
+  out << "# max_query_memory_bytes: 4194304"
+  stmt(out, "WITH widened AS (UPDATE packed SET tags = '{16,17,#{20 + survivor % buckets},#{low}}' WHERE id = #{survivor}), " \
+            "added AS (INSERT INTO packed VALUES (#{outlier}, '{#{low}}')) " \
+            "DELETE FROM packed WHERE tags @> '{17}'::bigint[] AND id % #{stride} <> #{keep}")
   sample = present.sample(random: rng)
   # A covering projection exposes stale postings that a base-row recheck
   # would discard. Compare the keys with the full scan and our model.
-  probes = { 16 => present, 17 => present, sample % 16 => [] }
+  probes = { 16 => present, 17 => present, sample % 16 => [], high => [], low => [outlier, survivor].sort }
   (-1..2).each do |delta|
     residue = (sample + delta) % buckets
     probes[20 + residue] = present.select { |id| id % buckets == residue }

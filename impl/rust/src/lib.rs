@@ -103,6 +103,7 @@ mod spillhost;
 mod split;
 mod sqlstate;
 mod stack;
+mod staged_keys;
 mod storage;
 mod time;
 mod timestamp;

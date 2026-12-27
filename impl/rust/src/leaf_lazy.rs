@@ -20,7 +20,8 @@
 use std::borrow::Cow;
 
 use super::leaf_compact::{
-    ArrAcc, ColAcc, ForCol, ForFacts, arr_saving, for_eligible, for_slot, row_items,
+    ArrAcc, ColAcc, ForCol, ForFacts, ForRange, arr_bits, arr_saving, for_eligible, for_slot,
+    row_items,
 };
 use super::{
     Cap, ChainSource, CompressMemo, Disp, Item, LeafShape, LeafSizes, PackedLeaf, PaxDirs,
@@ -457,6 +458,40 @@ fn for_facts_of(
 }
 
 impl PackedLeaf {
+    /// The only variable-width column is this array, so the weights
+    /// give its total span. A packable value spends at most 11 bytes
+    /// outside its elements. Surviving page slots witness a lower
+    /// bound on the offset width, even after private replacements.
+    pub(crate) fn sampled_array_saving_bound(
+        &self,
+        c: usize,
+        w: usize,
+        slots: &[i32],
+        spans: usize,
+    ) -> Option<usize> {
+        let counts = self.integer_array_counts(c)?;
+        let mut range = ForRange::default();
+        let mut sampled = 0;
+        for &slot in slots.iter().take(16) {
+            if slot < 0 || matches!(counts[slot as usize], 0 | u8::MAX) {
+                continue;
+            }
+            for value in self.integer_array(c, slot as usize)? {
+                range.add(value);
+            }
+            sampled += 1;
+            if sampled == 8 {
+                break;
+            }
+        }
+        let n = slots.len();
+        let elems = spans.saturating_sub(11 * n).div_ceil(w);
+        let packed = n + w + 1 + elems.checked_mul(arr_bits(range))?.div_ceil(8);
+        // The plain region also has one two-byte end offset per row.
+        // If a private row prevents packing the saving is zero.
+        Some((2 * n + spans).saturating_sub(packed))
+    }
+
     /// An upper bound on array savings after deletions (leaf-write-cost.md §10).
     /// Counts are exact, but the range witnessed by the first few surviving
     /// arrays can only understate the width of the survivors' packed offsets.

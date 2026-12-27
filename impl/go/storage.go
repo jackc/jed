@@ -51,9 +51,9 @@ type tableStore struct {
 	// spillable column, never copied by clone, and dropped when the snapshot is published.
 	memo *compressMemo
 	// stagedKeys is the stored bytes of each version written since publication that the store still
-	// holds, by key (a one-value [Int] row): what a replace or remove of that key returns (memory.md
+	// holds, by key: what a replace or remove of that key returns (memory.md
 	// §7.1). A persistent map, so a snapshot clone stays O(1). Kept only while net is set.
-	stagedKeys pMap
+	stagedKeys stagedKeys
 	// net is whether writes record their key in stagedKeys — set by the executor before each write
 	// from the session's budget (memory.md §7.1). A version written without it is counted but not
 	// recorded, so a later rewrite of it is counted again.
@@ -65,11 +65,6 @@ type tableStore struct {
 	symChain    pageRef
 	symChainLen uint32
 }
-
-// stagedKeysCap is the node capacity of a store's staged-key map. Small nodes keep the copy-on-write
-// path a write copies after each statement's snapshot clone short; the map never serializes, so any
-// capacity is correct.
-const stagedKeysCap = 512
 
 // NewTableStore builds an empty store for a table whose columns have the given resolved types,
 // serializing at the page capacities cap (snapshot.capFor). In-memory (no paging) until attachPaging.
@@ -88,11 +83,7 @@ func newTableStore(cap pageCap, colTypes []colType) *tableStore {
 // dirty suffix (transactions.md §3). The shared paging context is shared, not copied (one pool per
 // database).
 func (s *tableStore) clone() *tableStore {
-	var stagedKeys pMap
-	if !s.stagedKeys.IsEmpty() {
-		stagedKeys = s.stagedKeys.clone()
-	}
-	return &tableStore{rows: s.rows.clone(), gist: s.gist, nextRowid: s.nextRowid, cap: s.cap, colTypes: s.colTypes, shape: s.shape, paging: s.paging, staged: s.staged, stagedKeys: stagedKeys, net: s.net, symTrained: s.symTrained, symChain: s.symChain, symChainLen: s.symChainLen}
+	return &tableStore{rows: s.rows.clone(), gist: s.gist, nextRowid: s.nextRowid, cap: s.cap, colTypes: s.colTypes, shape: s.shape, paging: s.paging, staged: s.staged, stagedKeys: s.stagedKeys.clone(), net: s.net, symTrained: s.symTrained, symChain: s.symChain, symChainLen: s.symChainLen}
 }
 
 func (s *tableStore) freezeMutationGeneration() { s.rows.freezeMutationGeneration() }
@@ -325,55 +316,32 @@ func (s *tableStore) setNetStaging(net bool) {
 }
 
 // hasStaging reports whether the store changed since publication (it holds staging state to clear).
-func (s *tableStore) hasStaging() bool { return s.staged != 0 || !s.stagedKeys.IsEmpty() }
+func (s *tableStore) hasStaging() bool { return s.staged != 0 || !s.stagedKeys.isEmpty() }
 
 // clearStaged forgets the staged bytes — the store is being published by a commit (memory.md §7).
 func (s *tableStore) clearStaged() {
 	s.staged = 0
-	s.stagedKeys = pMap{}
+	s.stagedKeys = stagedKeys{}
 }
 
 // forgetStagedKeys forgets which staged version each key holds, keeping the balance (memory.md
 // §7.2): a savepoint frame now shares those versions, so a later rewrite or delete cannot release
 // them.
-func (s *tableStore) forgetStagedKeys() { s.stagedKeys = pMap{} }
+func (s *tableStore) forgetStagedKeys() { s.stagedKeys = stagedKeys{} }
 
 // stage records key's new version as staged with stored bytes, displacing the staged version it
 // replaces, if any (memory.md §7.1): the pending bytes are net.
-func (s *tableStore) stage(key []byte, stored int64) error {
-	if !s.net {
-		// Not recorded: the version is counted, but a later write cannot return it.
-		s.staged = saturatingCostAdd(s.staged, stored)
-		return nil
+func (s *tableStore) stage(key []byte, stored int64) {
+	var old int64
+	if s.net {
+		old = s.stagedKeys.update(key, stored, false)
 	}
-	w := uint32(len(key)) + 8 // any weight: this in-memory map never serializes
-	old, _, err := s.stagedKeys.Insert(append([]byte(nil), key...), storedRow{IntValue(stored)}, w, pageCap{c: stagedKeysCap}, leafShapeFor(nil), nil)
-	if err != nil {
-		return err
-	}
-	s.staged = saturatingCostAdd(s.staged, stored) - stagedOf(old)
-	return nil
+	s.staged = saturatingCostAdd(s.staged, stored) - old
 }
 
-// unstage returns the bytes of key's staged version, if it has one (memory.md §7.1).
-func (s *tableStore) unstage(key []byte) error {
-	if s.stagedKeys.IsEmpty() {
-		return nil
-	}
-	old, _, err := s.stagedKeys.Remove(key, pageCap{c: stagedKeysCap}, leafShapeFor(nil), nil)
-	if err != nil {
-		return err
-	}
-	s.staged -= stagedOf(old)
-	return nil
-}
-
-// stagedOf is the stored bytes a staged-key entry records (zero for none).
-func stagedOf(entry storedRow) int64 {
-	if len(entry) == 1 && entry[0].kind == ValInt {
-		return entry[0].num
-	}
-	return 0
+// unstage returns the bytes of a version remembered under an active budget.
+func (s *tableStore) unstage(key []byte) {
+	s.staged -= s.stagedKeys.update(key, 0, true)
 }
 
 // Insert adds a row under its encoded key. Returns (false, nil) if the key already exists
@@ -394,9 +362,7 @@ func (s *tableStore) Insert(key []byte, row storedRow) (bool, error) {
 // key unique, including the disjoint runs replacing a GIN posting run.
 func (s *tableStore) insertAbsent(key []byte, row storedRow, src leafSource) error {
 	weight, stored := s.weight(key, row)
-	if err := s.stage(key, stored); err != nil {
-		return err
-	}
+	s.stage(key, stored)
 	replaced, err := s.rows.Put(key, row, weight, s.cap, s.writeShape(), src)
 	if err != nil {
 		return err
@@ -427,9 +393,7 @@ func (s *tableStore) BumpRowidTo(n int64) {
 // unchanged, so key order and the rowid counter are untouched. May fault the target leaf.
 func (s *tableStore) Replace(key []byte, row storedRow) error {
 	weight, stored := s.weight(key, row)
-	if err := s.stage(key, stored); err != nil {
-		return err
-	}
+	s.stage(key, stored)
 	if _, err := s.rows.Put(key, row, weight, s.cap, s.writeShape(), s.leafSrc()); err != nil {
 		return err
 	}
@@ -443,9 +407,7 @@ func (s *tableStore) Remove(key []byte) (bool, error) {
 	if err != nil || !ok {
 		return ok, err
 	}
-	if err := s.unstage(key); err != nil {
-		return false, err
-	}
+	s.unstage(key)
 	return true, nil
 }
 
@@ -472,11 +434,9 @@ func (s *tableStore) removeKeys(count int, key func(int) []byte, meter *costMete
 		if err != nil {
 			return err
 		}
-		if ok && !s.stagedKeys.IsEmpty() {
+		if ok && !s.stagedKeys.isEmpty() {
 			for j := run.start; j < run.start+run.count; j++ {
-				if err := s.unstage(key(j)); err != nil {
-					return err
-				}
+				s.unstage(key(j))
 			}
 		}
 		run.start += run.count

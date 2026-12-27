@@ -846,6 +846,19 @@ impl Node {
         }
         for ic in &shape.item_cols {
             let upper = if ic.arr_w != 0 {
+                // Fixed keys and one variable region let us bound the
+                // element count without walking the surviving slots.
+                if shape.key_len != 0
+                    && shape.var == 1
+                    && let Some(spans) = self
+                        .wsum
+                        .checked_sub(n * (shape.key_len + shape.fixed_bytes))
+                    && let Some(saving) =
+                        base.sampled_array_saving_bound(ic.col, ic.arr_w, &lz.at, spans)
+                    && bytes.saturating_sub(saving) > limit
+                {
+                    return Some(false);
+                }
                 base.array_saving_bound(ic.col, ic.arr_w, &lz.at)?
             } else {
                 // A deletion increases dictionary savings by at most one byte.

@@ -7869,6 +7869,59 @@ setup_sql = [
   "CREATE INDEX gin_leaf_tags ON gin_leaf_docs USING gin (tags)"
 ]
 
+# Identical packed array rows and predicate. Only the index differs.
+[[bench]]
+name = "array_delete_sparse"
+description = "Delete 1,024 scattered packed array rows without a secondary index, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "DELETE FROM sparse_docs WHERE id % 32 = 3"
+warmup = 2
+iterations = 12
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS sparse_docs",
+  "CREATE TABLE sparse_docs (id bigint PRIMARY KEY, tags bigint[])",
+  "INSERT INTO sparse_docs SELECT g, ARRAY[g % 503, g % 479, g % 461] FROM generate_series(1, 32768) AS g"
+]
+
+[[bench]]
+name = "gin_delete_sparse"
+description = "Delete 1,024 scattered packed array rows with GIN, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "DELETE FROM sparse_docs WHERE id % 32 = 3"
+warmup = 2
+iterations = 12
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS sparse_docs",
+  "CREATE TABLE sparse_docs (id bigint PRIMARY KEY, tags bigint[])",
+  "INSERT INTO sparse_docs SELECT g, ARRAY[g % 503, g % 479, g % 461] FROM generate_series(1, 32768) AS g",
+  "CREATE INDEX sparse_tags ON sparse_docs USING gin (tags)"
+]
+
+# Write one new pending version per key without secondary entries.
+[[bench]]
+name = "staged_insert"
+description = "Insert 4,096 integer rows into an empty primary tree, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "INSERT INTO staged_plain SELECT g, g % 257 FROM generate_series(1, 4096) AS g"
+warmup = 2
+iterations = 20
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS staged_plain",
+  "CREATE TABLE staged_plain (id bigint PRIMARY KEY, v bigint)"
+]
+
 # The maintained tree has different leaf boundaries from a sorted build.
 # Keep the dense skip-scan from query/gin_skip_scan.test as a read control.
 [[bench]]

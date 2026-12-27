@@ -741,7 +741,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   Append to a narrow bigint table through multiple posting batches, then
   remove the packed array's sole high outlier and a scattered set of rows.
   Check the survivors, including NULL and empty arrays. Retag the rows
-  with a shared term and delete most of them. Vary the number of short
+  with a shared term and delete most of them. In the same statement,
+  rewrite a survivor and reuse the outlier's key with a new minimum.
+  This mixes original, inserted and replaced slots while a packed leaf
+  shrinks ([leaf-write-cost.md §10](leaf-write-cost.md)). Vary the number of short
   posting lists so the same deletion can remove some runs and shorten
   others on one leaf. Compare covering lookups of neighboring terms with
   full scans and the generated row model. The companion

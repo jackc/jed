@@ -239,6 +239,15 @@ fn lazy_workload(lazy: bool) -> (String, Vec<u8>) {
     reopen!();
     exec!("DELETE FROM a WHERE id BETWEEN 1071 AND 1903");
     reopen!();
+    // The count shortcut must ignore private slots when witnessing
+    // the width, including values that make typed packing impossible.
+    exec!("BEGIN");
+    exec!("UPDATE a SET tags = ARRAY[1::bigint,2::bigint] WHERE id = 1");
+    exec!("DELETE FROM a WHERE id IN (2, 4, 7, 8, 11)");
+    exec!("INSERT INTO a VALUES (2, ARRAY[1::bigint,NULL::bigint])");
+    exec!("DELETE FROM a WHERE id BETWEEN 12 AND 28");
+    exec!("COMMIT");
+    reopen!();
     query!(
         "SELECT count(*),sum(cardinality(tags)) FROM a WHERE tags && ARRAY[1::bigint,5::bigint]"
     );

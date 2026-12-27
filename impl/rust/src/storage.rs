@@ -24,6 +24,7 @@ use crate::cost::Meter;
 use crate::error::Result;
 use crate::paging::SharedPaging;
 use crate::pmap::{IndexEdit, KeyBound, LeafSource, Node, PMap};
+use crate::staged_keys::StagedKeys;
 use crate::value::{Unfetched, Value};
 
 /// A stored row: one value per column, in column order.
@@ -357,10 +358,9 @@ pub struct TableStore {
     /// returns that version's bytes. It travels with the store, so discarding a working snapshot
     /// discards it too; a commit clears it before publishing.
     staged: i64,
-    /// The stored bytes of each version written since publication that the store still holds, by
-    /// key (a one-value `[Int]` row): what a replace or remove of that key returns (memory.md §7.1).
-    /// A persistent map, so a snapshot clone stays O(1). Kept only while `net` is set.
-    staged_keys: PMap,
+    /// The stored bytes an overwrite or removal returns, by key (memory.md §7.1).
+    /// A snapshot shares the directory until the first write.
+    staged_keys: StagedKeys,
     /// Whether writes record their key in `staged_keys` — set by the executor before each write
     /// from the session's budget (memory.md §7.1). A version written without it is counted but not
     /// recorded, so a later rewrite of it is counted again.
@@ -409,7 +409,7 @@ impl TableStore {
             shape,
             paging: None,
             staged: 0,
-            staged_keys: PMap::new(),
+            staged_keys: StagedKeys::default(),
             net: false,
             memo: Weak::new(),
         }
@@ -439,7 +439,7 @@ impl TableStore {
             shape: self.shape.clone(),
             paging: self.paging.clone(),
             staged: 0,
-            staged_keys: PMap::new(),
+            staged_keys: StagedKeys::default(),
             net: self.net,
             memo: self.memo.clone(),
         }
@@ -546,7 +546,7 @@ impl TableStore {
         let (_, stored) = self.weight(&key, &Vec::new());
         let inserted = self.edit_gist(&key, true, meter)?;
         if inserted {
-            self.stage(&key, stored)?;
+            self.stage(&key, stored);
         }
         Ok(inserted)
     }
@@ -557,7 +557,7 @@ impl TableStore {
         }
         let removed = self.edit_gist(key, false, meter)?;
         if removed {
-            self.unstage(key)?;
+            self.unstage(key);
         }
         Ok(removed)
     }
@@ -569,7 +569,7 @@ impl TableStore {
         debug_assert!(self.disk_gist.is_none() && self.resident_gist.is_none());
         let (w, stored) = self.weight(&key, &row);
         // The tree takes the key; staging names it only while staged keys are recorded.
-        let staged_key = if self.net { key.clone() } else { Vec::new() };
+        let staged_key = self.net.then(|| Arc::from(key.as_slice()));
         let src = make_src(&self.paging, &self.shape);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         let _memo = self.lend_memo();
@@ -581,7 +581,7 @@ impl TableStore {
             return Ok(false);
         }
         drop(src);
-        self.stage(&staged_key, stored)?;
+        self.stage_owned(staged_key, stored);
         Ok(true)
     }
 
@@ -615,13 +615,13 @@ impl TableStore {
     /// Forget the staged bytes — the store is being published by a commit (memory.md §7).
     pub(crate) fn clear_staged(&mut self) {
         self.staged = 0;
-        self.staged_keys = PMap::new();
+        self.staged_keys.clear();
     }
 
     /// Forget which staged version each key holds, keeping the balance (memory.md §7.2): a savepoint
     /// frame now shares those versions, so a later rewrite or delete cannot release them.
     pub(crate) fn forget_staged_keys(&mut self) {
-        self.staged_keys = PMap::new();
+        self.staged_keys.clear();
     }
 
     /// Whether the store records any staged key.
@@ -631,44 +631,19 @@ impl TableStore {
 
     /// Record `key`'s new version as staged with `stored` bytes, returning the bytes of the staged
     /// version it displaces, if any (memory.md §7.1): the pending bytes are net.
-    fn stage(&mut self, key: &[u8], stored: i64) -> Result<()> {
-        if !self.net {
-            // Not recorded: the version is counted, but a later write cannot return it.
-            self.staged = self.staged.saturating_add(stored);
-            return Ok(());
-        }
-        let w = key.len() as u32 + 8; // any weight: this in-memory map never serializes
-        let old = self.staged_keys.insert(
-            key.to_vec(),
-            vec![Value::Int(stored)],
-            w,
-            crate::format::Cap {
-                c: STAGED_KEYS_CAP,
-                tag: 0,
-            },
-            crate::format::index_shape(),
-            None,
-        )?;
-        self.staged = self.staged.saturating_add(stored) - staged_of(old);
-        Ok(())
+    fn stage(&mut self, key: &[u8], stored: i64) {
+        self.stage_owned(self.net.then(|| Arc::from(key)), stored);
+    }
+
+    /// An unlimited write counts its bytes without remembering the key.
+    fn stage_owned(&mut self, key: Option<Arc<[u8]>>, stored: i64) {
+        let old = key.and_then(|k| self.staged_keys.insert(k, stored));
+        self.staged = self.staged.saturating_add(stored) - old.unwrap_or(0);
     }
 
     /// Return the bytes of `key`'s staged version, if it has one (memory.md §7.1).
-    fn unstage(&mut self, key: &[u8]) -> Result<()> {
-        if self.staged_keys.is_empty() {
-            return Ok(());
-        }
-        let old = self.staged_keys.remove(
-            key,
-            crate::format::Cap {
-                c: STAGED_KEYS_CAP,
-                tag: 0,
-            },
-            crate::format::index_shape(),
-            None,
-        )?;
-        self.staged -= staged_of(old);
-        Ok(())
+    fn unstage(&mut self, key: &[u8]) {
+        self.staged -= self.staged_keys.remove(key).unwrap_or(0);
     }
 
     /// Allocate the next monotonic rowid (for a table with no primary key) and
@@ -697,7 +672,7 @@ impl TableStore {
     pub fn replace(&mut self, key: &[u8], row: Row) -> Result<()> {
         self.resident_gist = None;
         let (w, stored) = self.weight(key, &row);
-        self.stage(key, stored)?;
+        self.stage(key, stored);
         let src = make_src(&self.paging, &self.shape);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         let _memo = self.lend_memo();
@@ -716,7 +691,7 @@ impl TableStore {
         let _memo = self.lend_memo();
         let removed = self.rows.delete(key, self.cap, &self.shape, src_ref)?;
         if removed {
-            self.unstage(key)?;
+            self.unstage(key);
         }
         Ok(removed)
     }
@@ -745,7 +720,7 @@ impl TableStore {
                     .remove_mode(key, None, &mut more, self.cap, &self.shape, src_ref)?;
             if !self.staged_keys.is_empty() {
                 for (k, _) in &keys[..count] {
-                    self.unstage(k)?;
+                    self.unstage(k);
                 }
             }
             keys = &keys[count.max(1)..];
@@ -771,11 +746,11 @@ impl TableStore {
             meter.checkpoint()?;
             for edit in part {
                 if unstage {
-                    self.unstage(&edit.old)?;
+                    self.unstage(&edit.old);
                 }
                 if let Some(new) = &edit.new {
                     // A key-only index has no value or overflow chain.
-                    self.stage(new, new.len() as i64)?;
+                    self.stage(new, new.len() as i64);
                 }
             }
         }
@@ -1566,19 +1541,6 @@ impl TableStore {
                 .resident_gist
                 .as_ref()
                 .map_or_else(|| self.rows.is_empty(), |tree| tree.is_empty())
-    }
-}
-
-/// The node capacity of a store's staged-key map. Small nodes keep the copy-on-write path a write
-/// copies after each statement's snapshot clone short; the map never serializes, so any capacity
-/// is correct.
-const STAGED_KEYS_CAP: usize = 512;
-
-/// The stored bytes a staged-key entry records (zero for none).
-fn staged_of(entry: Option<Row>) -> i64 {
-    match entry.as_deref() {
-        Some([Value::Int(n)]) => *n,
-        _ => 0,
     }
 }
 

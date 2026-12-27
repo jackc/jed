@@ -339,6 +339,90 @@ SELECT 1
 statement ok
 ROLLBACK
 
+# Stage thousands of both table and secondary keys. Every index key in a
+# group shares its text prefix. The primary-key suffix distinguishes them.
+statement ok
+BEGIN
+
+# max_cost: 1000000
+# max_query_memory_bytes: 4194304
+statement ok
+INSERT INTO u SELECT g, 'aaaaaaaaaa' FROM generate_series(1,2048) g
+
+# max_cost: 1000000
+# max_query_memory_bytes: 4194304
+statement ok
+UPDATE u SET v = 'bbbbbbbbbbbbbbbbbbbb' WHERE id % 2 = 0
+
+# max_cost: 1000000
+# max_query_memory_bytes: 4194304
+statement ok
+DELETE FROM u WHERE id % 4 = 1
+
+# The frame holds 512 short versions (15 + 17) and 1,024 long ones
+# (25 + 27). SELECT 1 adds 32 bytes to the 69,632 pending bytes.
+statement ok
+SAVEPOINT many
+
+# max_query_memory_bytes: 69664
+query I nosort
+SELECT 1
+----
+1
+
+# Rewrite the long versions and delete half the new keys. Only those
+# post-savepoint versions can be credited, leaving 512 * 32 more bytes.
+# max_cost: 1000000
+# max_query_memory_bytes: 4194304
+statement ok
+UPDATE u SET v = 'cccccccccc' WHERE id % 2 = 0
+
+# max_cost: 1000000
+# max_query_memory_bytes: 4194304
+statement ok
+DELETE FROM u WHERE id % 4 = 0
+
+# max_query_memory_bytes: 86048
+query I nosort
+SELECT 1
+----
+1
+
+# A new 32-byte pair would exceed this budget by one byte.
+# max_cost: 1000000
+# max_query_memory_bytes: 86047
+statement error 54P05
+INSERT INTO u VALUES (3000, 'dddddddddd')
+
+statement ok
+ROLLBACK TO many
+
+query II nosort
+SELECT count(*), sum(id) FROM u WHERE v = 'bbbbbbbbbbbbbbbbbbbb'
+----
+1024
+1049600
+
+# The restored table has only versions still held by the frame. Clearing
+# it must neither credit those keys nor retain the discarded versions.
+# max_cost: 1000000
+# max_query_memory_bytes: 4194304
+statement ok
+DELETE FROM u
+
+# max_query_memory_bytes: 69664
+query I nosort
+SELECT 1
+----
+1
+
+# max_query_memory_bytes: 69663
+statement error 54P05
+SELECT 1
+
+statement ok
+ROLLBACK
+
 # Writes to an attached database are pending too, beside the main database's.
 statement ok
 CREATE TABLE aux.t (id i32 PRIMARY KEY, v text)

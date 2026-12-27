@@ -997,8 +997,24 @@ prefix saving computed from the current endpoints.
   above 256 rows because it does not use the dictionary bound. Never use
   deleted offsets or the old width as evidence for the surviving range.
 
-Use the exact measurement for uncertain comparisons, including deletions
-with new or replaced rows, unsupported array regions or a dictionary outside the bound.
+- A leaf with fixed-length keys, fixed-width columns and a single
+  variable column stored as a typed array can prove the same result
+  without scanning the surviving count bytes. Let A be the current sum
+  of plain record weights less N times the fixed key and fixed value
+  widths. For an eligible typed encoding this is the sum of array spans.
+  Each span has at most 11 bytes besides its elements, so E is at least
+  `max(0, ceil((A - 11*N) / W))`. Use that lower bound and the width
+  witnessed by a bounded sample of surviving original slots in the
+  formula above. The cores sample up to eight nonempty original arrays
+  among the first 16 slots, skipping replaced or inserted slots. The
+  bound is safe even if a new value prevents typed encoding, since the
+  plain alternative is included. This shortcut requires that the array
+  has no other saving encoding. Keep the ordinary exact or count-based
+  proof if the bound is inconclusive. This changes no split, underflow,
+  page or accounting decision.
+
+Use the exact measurement whenever the bounds are inconclusive, including
+when unsupported array regions or a dictionary outside the bound remain.
 The bounds only answer threshold questions. Exact sizing, split and merge
 positions, serialized bytes, page costs and memory admission stay unchanged.
 

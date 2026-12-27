@@ -15,6 +15,7 @@ import { type Cap, NO_TAG } from "./cap.ts";
 import type { ColType } from "./catalog.ts";
 import type { Meter } from "./cost.ts";
 import { engineError } from "./errors.ts";
+import { StagedKeys } from "./staged_keys.ts";
 import {
   buildGistFromLeafKeys,
   type DiskGist,
@@ -73,20 +74,6 @@ import { isBool, isDecimal, isFloat, isText } from "./types.ts";
 
 // The reusable span scratch for laneScanUnits (single-threaded).
 const LANE_SPAN: Span = { buf: new Uint8Array(0), start: 0, end: 0 };
-
-// STAGED_SHAPE is the leaf shape of a store's staged-key map: no value columns (memory.md §7.1).
-const STAGED_SHAPE: LeafShape = leafShape([]);
-
-// STAGED_KEYS_CAP is the node capacity of a store's staged-key map. Small nodes keep the copy-on-write
-// path a write copies after each statement's snapshot clone short; the map never serializes, so any
-// capacity is correct.
-const STAGED_KEYS_CAP: Cap = { c: 512, tag: 0 };
-
-// stagedOf is the stored bytes a staged-key entry records (zero for none).
-function stagedOf(entry: Row | undefined): number {
-  const v = entry?.[0];
-  return v !== undefined && v.kind === "int" ? Number(v.int) : 0;
-}
 
 // Row is a stored row: one value per column, in column order.
 export type Row = Value[];
@@ -168,10 +155,9 @@ export class TableStore {
   // travels with the store, so discarding a working snapshot discards it too; a commit clears it
   // before publishing.
   private staged = 0;
-  // stagedKeys is the stored bytes of each version written since publication that the store still
-  // holds, by key (a one-value [int] row): what a replace or remove of that key returns (memory.md
-  // §7.1). A persistent map, so a snapshot clone stays O(1). Kept only while net is set.
-  private stagedKeys = new PMap();
+  // A copy-on-write directory records the bytes that replacing or
+  // deleting a staged key can return (memory.md §7.1).
+  private stagedKeys = new StagedKeys();
   // net is whether writes record their key in stagedKeys — set by the executor before each write from
   // the session's budget (memory.md §7.1). A version written without it is counted but not recorded,
   // so a later rewrite of it is counted again.
@@ -279,14 +265,14 @@ export class TableStore {
   // clearStaged forgets the staged bytes — the store is being published by a commit (memory.md §7).
   clearStaged(): void {
     this.staged = 0;
-    this.stagedKeys = new PMap();
+    this.stagedKeys = new StagedKeys();
   }
 
   // forgetStagedKeys forgets which staged version each key holds, keeping the balance (memory.md
   // §7.2): a savepoint frame now shares those versions, so a later rewrite or delete cannot release
   // them.
   forgetStagedKeys(): void {
-    if (!this.stagedKeys.isEmpty()) this.stagedKeys = new PMap();
+    if (!this.stagedKeys.isEmpty()) this.stagedKeys = new StagedKeys();
   }
 
   // stage records key's new version as staged with stored bytes, returning the bytes of the staged
@@ -297,23 +283,13 @@ export class TableStore {
       this.staged += stored;
       return;
     }
-    const w = key.length + 8; // any weight: this in-memory map never serializes
-    const old = this.stagedKeys.insert(
-      key,
-      [{ kind: "int", int: BigInt(stored) }],
-      w,
-      STAGED_KEYS_CAP,
-      STAGED_SHAPE,
-      null,
-    );
-    this.staged = this.staged + stored - stagedOf(old);
+    this.staged += stored - this.stagedKeys.change(key, stored);
   }
 
   // unstage returns the bytes of key's staged version, if it has one (memory.md §7.1).
   private unstage(key: Uint8Array): void {
     if (this.stagedKeys.isEmpty()) return;
-    const old = this.stagedKeys.remove(key, STAGED_KEYS_CAP, STAGED_SHAPE, null);
-    this.staged -= stagedOf(old);
+    this.staged -= this.stagedKeys.change(key);
   }
 
   freezeMutationGeneration(): void {

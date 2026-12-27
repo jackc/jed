@@ -106,7 +106,7 @@ func (n *pnode) applyIndexEdits(edits []indexEdit, removed int) {
 func (s *tableStore) editIndexKeys(edits []indexEdit, meter *costMeter) error {
 	// A later old key cannot be an earlier replacement in this sorted
 	// batch. An initially empty map has no prior versions to release.
-	unstage := !s.stagedKeys.IsEmpty()
+	unstage := !s.stagedKeys.isEmpty()
 	src, shape := s.leafSrc(), s.writeShape()
 	for len(edits) > 0 {
 		if err := meter.Checkpoint(); err != nil {
@@ -135,14 +135,10 @@ func (s *tableStore) editIndexKeys(edits []indexEdit, meter *costMeter) error {
 		}
 		for _, e := range edits[:run.used] {
 			if unstage {
-				if err := s.unstage(e.old); err != nil {
-					return err
-				}
+				s.unstage(e.old)
 			}
 			if len(e.next) > 0 {
-				if err := s.stage(e.next, int64(len(e.next))); err != nil {
-					return err
-				}
+				s.stage(e.next, int64(len(e.next)))
 			}
 		}
 		edits = edits[run.used:]
