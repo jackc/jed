@@ -58,18 +58,47 @@ func init() {
 	}
 }
 
-// stored returns the packed leaf holding row i's stored bytes and the row's index there: the node's
-// own page, or a lazy node's base page for a row it has not replaced. nil when vals[i] holds the row.
+// stored locates a logical row on a packed page or, with a nil page, in keys and vals.
 func (n *pnode) stored(i int) (*packedLeaf, int) {
 	if n.packed != nil {
 		return n.packed, i
 	}
+	i = n.pi(i)
 	if n.lazyBase != nil {
-		if at := n.lazy[n.pi(i)]; at >= 0 {
+		if at := n.lazy[i]; at >= 0 {
 			return n.lazyBase, int(at)
 		}
 	}
-	return nil, 0
+	return nil, n.privateSlot(i)
+}
+
+// privateSlot maps a physical slot known to hold a private record.
+func (n *pnode) privateSlot(i int) int {
+	if n.compactSlots {
+		return int(^n.lazy[i])
+	}
+	return i
+}
+
+// putPrivate keeps one private record per changed slot. A second write
+// to the same slot, including in a cloned generation, reuses its position.
+func (n *pnode) putPrivate(i int, key []byte, val storedRow) {
+	if n.compactSlots && n.lazy[i] >= 0 {
+		n.lazy[i] = ^int32(len(n.keys))
+		n.keys = append(n.keys, key)
+		n.vals = append(n.vals, val)
+		return
+	}
+	if n.keys == nil {
+		// A deletion-only leaf still has just its slot map and weights.
+		n.keys = make([][]byte, len(n.lazy))
+		n.vals = make([]storedRow, len(n.lazy))
+	}
+	slot := n.privateSlot(i)
+	n.keys[slot], n.vals[slot] = key, val
+	if !n.compactSlots {
+		n.lazy[i] = -1
+	}
 }
 
 // arrSpanLen is the length of the plain span a typed-array region's count byte stands for
@@ -185,6 +214,7 @@ func lazyCopy(n *pnode, generation *mutationGeneration) *pnode {
 		out.weights, out.wsum = p.recordWeights()
 		out.wsumOK = true
 		out.sameRows = true
+		out.compactSlots = true
 		out.patchOK = p.inlineOnly()
 		out.colDirty = make([]bool, len(p.colTypes))
 		if !out.patchOK {
@@ -203,6 +233,8 @@ func lazyCopy(n *pnode, generation *mutationGeneration) *pnode {
 	out.lazy = slices.Clone(n.lazy)
 	out.wsum, out.wsumOK = n.totalWeight(), true
 	out.sameRows, out.patchOK = n.sameRows, n.patchOK
+	out.compactSlots = n.compactSlots
+	out.arrayElems = n.arrayElems
 	out.colDirty = slices.Clone(n.colDirty)
 	out.sizes = n.sizes.clone()
 	return out
@@ -223,6 +255,20 @@ func (n *pnode) trackWeight() {
 // rowSetChanged records that a row was inserted into or removed from a lazy leaf: its rows are no
 // longer its page's, so no region can be copied and frozen facts no longer hold.
 func (n *pnode) rowSetChanged() {
+	if n.compactSlots && len(n.keys) != 0 {
+		// Structural edits shift parallel vectors. Expand only on the first
+		// such edit after a replacement, leaving packed slots borrowed.
+		keys := make([][]byte, len(n.lazy))
+		vals := make([]storedRow, len(n.lazy))
+		for i, at := range n.lazy {
+			if at < 0 {
+				keys[i], vals[i] = n.keys[^at], n.vals[^at]
+				n.lazy[i] = -1
+			}
+		}
+		n.keys, n.vals = keys, vals
+	}
+	n.compactSlots = false
 	n.sameRows, n.colDirty = false, nil
 	if n.sizes != nil && n.sizes.frozen > 0 {
 		n.sizes = nil
@@ -240,6 +286,7 @@ func (n *pnode) materialize() error {
 	n.vals = rows
 	n.keys = ownKeys(n.keyViews())
 	n.lazyBase, n.lazy = nil, nil
+	n.compactSlots = false
 	n.sameRows, n.patchOK, n.colDirty = false, false, nil
 	n.sizes = nil // buildLeaf measures the rows
 	return nil
@@ -263,6 +310,9 @@ func storedSame(ty colType, v Value, p *packedLeaf, c, i int) bool {
 	null := l.isNull(c, i)
 	if v.IsNull() || null {
 		return v.IsNull() && null
+	}
+	if r.lazy != nil && r.lazy.kind == regionArr && v.kind == ValArray && len(v.arrayVal().Elements) != int(r.lazy.raw[i]) {
+		return false
 	}
 	if r.width > 0 {
 		if v.kind == valUnfetched {
@@ -375,7 +425,7 @@ func (n *pnode) replaceRow(i int, key []byte, val storedRow, weight uint32, shap
 	redo := false
 	if sz := n.sizes; sz != nil {
 		switch {
-		case sz.n != len(n.vals):
+		case sz.n != len(n.lazy):
 			n.sizes = nil
 		case n.sameRows:
 			if redo = sz.replaceCols(n, i, key, val, shape, pcap, changed, wasLazy); !redo {
@@ -389,13 +439,71 @@ func (n *pnode) replaceRow(i int, key []byte, val storedRow, weight uint32, shap
 			}
 		}
 	}
-	n.keys[i], n.vals[i] = key, val
-	n.lazy[i] = -1
+	if n.sameRows && n.patchOK && n.arrayElems >= 0 {
+		n.trackArrayReplacement(i, shape, val)
+	}
+	n.putPrivate(i, key, val)
 	n.wsum += int(weight) - int(n.weights[i])
 	n.weights[i] = weight
 	if redo {
 		n.sizes.remeasure(n, shape, pcap)
 	}
+}
+
+// trackArrayReplacement keeps the count exactly while the page's offset
+// width still suffices. Losing an extreme can only improve the fit. Once
+// the proof fails, use the normal size facts for the rest of this leaf.
+func (n *pnode) trackArrayReplacement(i int, shape leafShape, val storedRow) {
+	if shape.keyLen == 0 || shape.variable != 1 || len(shape.itemArr) != 1 || shape.itemArr[0] == 0 {
+		n.arrayElems = -1
+		return
+	}
+	c, w := shape.itemCols[0], shape.itemArr[0]
+	r := n.lazyBase.dirs.regions[c].lazy
+	if r == nil || r.kind != regionArr || (val[c].kind == valUnfetched && val[c].unfetched().Form != 0x00) {
+		n.arrayElems = -1
+		return
+	}
+	bits := r.raw[r.n+w]
+	base := beUint(r.raw[r.n : r.n+w])
+	hi := base + (uint64(1)<<bits - 1)
+	if int(bits) < w*8 && (hi < base || hi>>(w*8) != 0) {
+		n.arrayElems = -1
+		return
+	}
+	if len(n.keys) == 0 {
+		// The final block of the row directory has at most 16 counts.
+		last := len(r.arrStart) - 1
+		n.arrayElems = int(r.arrStart[last])
+		for _, count := range r.raw[last*arrIndexRows : r.n] {
+			if count != 255 {
+				n.arrayElems += int(count)
+			}
+		}
+	}
+	// A private slot may already have been replaced. Its current weight
+	// includes just one variable span, with 11 header bytes if nonempty.
+	span := int(n.weights[i]) - shape.keyLen - shape.fixedBytes
+	if span > 11 {
+		n.arrayElems -= (span - 11) / w
+	}
+	if val[c].IsNull() {
+		return
+	}
+	elems, ok := arrElems(planningPayload(shape.colTypes[c], val[c]), w)
+	if !ok {
+		n.arrayElems = -1
+		return
+	}
+	if int(bits) < w*8 {
+		for pos := 0; pos < len(elems); pos += w {
+			if v := beUint(elems[pos : pos+w]); v < base || v > hi {
+				n.arrayElems = -1
+				return
+			}
+		}
+	}
+	n.arrayElems += len(elems) / w
 }
 
 // --- size facts from the page ---
@@ -449,7 +557,7 @@ func (n *pnode) forRangeOf(fc forCol, deep bool) (r forRange, count int) {
 			continue
 		}
 		if at < 0 {
-			if v := n.vals[i][fc.col]; !v.IsNull() {
+			if v := n.vals[n.privateSlot(i)][fc.col]; !v.IsNull() {
 				r.add(forSlot(fc, v))
 				count++
 			} else {
@@ -512,7 +620,8 @@ func (n *pnode) itemAccOf(shape leafShape, pcap pageCap, j int, scratch []dictIt
 		switch {
 		case at == gapPoison:
 		case at < 0:
-			rowItems(shape, pcap, n.keys[i], n.vals[i], scratch)
+			slot := n.privateSlot(i)
+			rowItems(shape, pcap, n.keys[slot], n.vals[slot], scratch)
 			acc.add(shape, j, scratch[j], nil)
 		case packedArray:
 			acc.f.arr.addPacked(r.lazy, int(at))
@@ -603,6 +712,13 @@ func (n *pnode) lazyThreshold(plain, limit int, shape leafShape) (fits, known bo
 			if !n.colDirty[fc.col] {
 				plain -= base.regionSaving(fc.col)
 			}
+		}
+		if plain > limit && n.patchOK && len(n.keys) != 0 && n.arrayElems >= 0 {
+			w := shape.itemArr[0]
+			r := base.dirs.regions[shape.itemCols[0]].lazy
+			spans := n.totalWeight() - count*(shape.keyLen+shape.fixedBytes)
+			typed := count + w + 1 + (n.arrayElems*int(r.raw[r.n+w])+7)/8
+			plain -= max(0, base.dirs.dw*count+spans-typed)
 		}
 		return true, plain <= limit
 	}
@@ -1013,7 +1129,8 @@ func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chain
 				if at >= 0 {
 					continue
 				}
-				if v := n.vals[i][c]; v.IsNull() || !bytes.Equal(keyColumnSlot(ty, n.keys[i]), encodeValue(ty, v)[1:]) {
+				slot := n.privateSlot(i)
+				if v := n.vals[slot][c]; v.IsNull() || !bytes.Equal(keyColumnSlot(ty, n.keys[slot]), encodeValue(ty, v)[1:]) {
 					return nil, false // the full encoder reports it
 				}
 			}
@@ -1052,7 +1169,7 @@ func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chain
 				}
 				continue
 			}
-			v := n.vals[i][c]
+			v := n.vals[n.privateSlot(i)][c]
 			switch {
 			case v.IsNull():
 				nulls[i] = true

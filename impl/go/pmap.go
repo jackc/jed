@@ -94,8 +94,9 @@ type pnode struct {
 	// is written with them while it does not fit without them.
 	symTabs []*symTable
 	// A lazy leaf initially owns just weights and a map to its packed page.
-	// keys and vals stay nil until the first put. A negative slot outside
-	// the edit gap means keys[i] and vals[i] hold a private record.
+	// A negative slot denotes a private record. With only replacements,
+	// its complement indexes compact key and row vectors. After a change
+	// to the row set those vectors are parallel to lazy and weights.
 	lazyBase *packedLeaf
 	lazy     []int32
 	// wsum is Σ weights while wsumOK, kept by the in-place edits.
@@ -104,9 +105,11 @@ type pnode struct {
 	// sameRows says the leaf's keys are exactly lazyBase's, in order: rows were only replaced. Then
 	// colDirty[c] says some replaced row's stored value in column c differs from the page's.
 	// patchOK says every record of the page and every row written since is stored all-inline.
-	sameRows bool
-	patchOK  bool
-	colDirty []bool
+	sameRows     bool
+	compactSlots bool // stable slot order, even when a GIN run changes its key
+	patchOK      bool
+	colDirty     []bool
+	arrayElems   int // packed element count while the original offset width suffices, -1 if unknown
 	// PROTOTYPE (leaf_edit.go): edit is the dirty leaf's array-edit state (nil: none).
 	edit *leafEdit
 }
@@ -126,29 +129,32 @@ func (n *pnode) setRef(r pageRef) {
 // reconstructs it from the retained PAX directories on demand. Errors on a corrupt touched inline
 // body (XX001); the Decoded path never errors.
 func (n *pnode) rowAt(i int) (storedRow, error) {
-	if pk, at := n.stored(i); pk != nil {
+	pk, at := n.stored(i)
+	if pk != nil {
 		return pk.row(at)
 	}
-	return n.vals[n.pi(i)], nil
+	return n.vals[at], nil
 }
 
 // colAt reconstructs ONLY column c of row i — the touched-column path (packed-leaf.md §4/§6, the
 // OP_Column model PAX's column regions make O(1)).
 func (n *pnode) colAt(i, c int) (Value, error) {
-	if pk, at := n.stored(i); pk != nil {
+	pk, at := n.stored(i)
+	if pk != nil {
 		return pk.value(c, at)
 	}
-	return n.vals[n.pi(i)][c], nil
+	return n.vals[at][c], nil
 }
 
 // colAtResolved is colAt with a deferred value resolved — for a reader that uses the value now. A
 // Packed leaf decodes an inline body straight from its page (packedLeaf.valueResolved); a Decoded
 // leaf resolves a held deferred value.
 func (n *pnode) colAtResolved(i, c int) (Value, error) {
-	if pk, at := n.stored(i); pk != nil {
+	pk, at := n.stored(i)
+	if pk != nil {
 		return pk.valueResolved(c, at)
 	}
-	v := n.vals[n.pi(i)][c]
+	v := n.vals[at][c]
 	if v.kind == valUnfetched {
 		return resolveUnfetchedSelf(v.unfetched())
 	}
@@ -200,10 +206,11 @@ func (n *pnode) foldDecimalAt(i, c int, a *acc, m *costMeter) (bool, error) {
 // (packed-leaf.md §11 Track A4): the PAX null bitmap / zero-length span on a Packed leaf. A deferred
 // large value is never NULL.
 func (n *pnode) colIsNull(i, c int) bool {
-	if pk, at := n.stored(i); pk != nil {
+	pk, at := n.stored(i)
+	if pk != nil {
 		return pk.dirs.isNull(c, at)
 	}
-	return n.vals[n.pi(i)][c].IsNull()
+	return n.vals[at][c].IsNull()
 }
 
 // colSpan returns the stored bytes of column c of row i, borrowed from a Packed leaf's page (Track
@@ -225,7 +232,7 @@ func (n *pnode) colSpan(i, c int, buf *[16]byte) (span []byte, present, ok bool)
 func (n *pnode) recordScanUnits(i int, colTypes []colType, capacity pageCap, mask []bool) (pages, decompress int) {
 	pk, at := n.stored(i)
 	if pk == nil {
-		return recordScanUnits(colTypes, n.keyAt(i), n.vals[n.pi(i)], capacity, mask)
+		return recordScanUnits(colTypes, n.keyAt(i), n.vals[at], capacity, mask)
 	}
 	for c, ty := range colTypes {
 		if !mask[c] {
@@ -261,7 +268,7 @@ func spillUnitCols(colTypes []colType, mask []bool) []int {
 func (n *pnode) recordScanUnitsCols(i int, cols []int, colTypes []colType, capacity pageCap, mask []bool) (pages, decompress int) {
 	pk, at := n.stored(i)
 	if pk == nil {
-		return recordScanUnits(colTypes, n.keyAt(i), n.vals[n.pi(i)], capacity, mask)
+		return recordScanUnits(colTypes, n.keyAt(i), n.vals[at], capacity, mask)
 	}
 	for _, c := range cols {
 		// chainSpan reads no value of a packed region, whose values are all inline.
@@ -313,21 +320,23 @@ func (n *pnode) keyLen() int {
 // or is a fresh copy when the page stores a shared key prefix (paxLeaf.key). A reader that only
 // compares uses compareKeyAt; one that emits many keys uses keysRange or a keyChunk.
 func (n *pnode) keyAt(i int) []byte {
-	if p, at := n.stored(i); p != nil {
+	p, at := n.stored(i)
+	if p != nil {
 		return p.key(at)
 	}
-	return n.keys[n.pi(i)]
+	return n.keys[at]
 }
 
 // compareKeyAt is bytes.Compare(keyAt(i), probe) without building a prefixed leaf's key.
 func (n *pnode) compareKeyAt(i int, probe []byte) int {
-	if p, at := n.stored(i); p != nil {
+	p, at := n.stored(i)
+	if p != nil {
 		if p.dirs.keyPrefix != nil {
 			return p.dirs.compareKey(at, probe)
 		}
 		return bytes.Compare(p.key(at), probe)
 	}
-	return bytes.Compare(n.keys[n.pi(i)], probe)
+	return bytes.Compare(n.keys[at], probe)
 }
 
 // keysRange appends keys [lo, hi) to out: borrowed spans, or for a prefixed Packed leaf, keys built
@@ -693,8 +702,11 @@ func (n *pnode) payloadAtMost(limit int, pcap pageCap, shape leafShape) bool {
 	}
 	if n.lazyBase != nil && n.sizes == nil && n.keyLen() >= 2 && len(shape.forCols)+len(shape.itemCols) > 0 {
 		if fits, known := n.lazyThreshold(plain, limit, shape); known {
-			if leafSizesCheck.Load() && fits != (plain-n.contentSaving(pcap, shape) <= limit) {
-				panic("BUG: lazy leaf threshold disagrees with exact payload")
+			if leafSizesCheck.Load() {
+				if fits != (plain-n.contentSaving(pcap, shape) <= limit) {
+					panic("BUG: lazy leaf threshold disagrees with exact payload")
+				}
+				n.sizes = nil // Measurement must not hide the next edit's threshold test.
 			}
 			return fits
 		}
@@ -1620,7 +1632,7 @@ func (c *rangeCursor) nextInto(dst *storedRow) (key []byte, row storedRow, ok bo
 	} else {
 		// Decoded leaves belong to the immutable snapshot. Never resolve or
 		// overwrite their shared row in place.
-		row = append((*dst)[:0], fr.node.vals[fr.node.pi(p)]...)
+		row = append((*dst)[:0], fr.node.vals[at]...)
 	}
 	if err != nil {
 		return nil, nil, false, err
@@ -2319,10 +2331,6 @@ func nodeInsert(n *pnode, key []byte, val storedRow, weight uint32, old *storedR
 		// token before exposing an alias; a clean or old-generation node takes the path-copy fallback.
 		if n.page == 0 && n.owner == generation && generation.active.Load() {
 			n.trackWeight()
-			if n.lazyBase != nil && n.keys == nil {
-				n.keys = make([][]byte, len(n.lazy))
-				n.vals = make([]storedRow, len(n.lazy))
-			}
 			if found {
 				*replaced = true
 				if n.lazyBase != nil {
@@ -2357,10 +2365,16 @@ func nodeInsert(n *pnode, key []byte, val storedRow, weight uint32, old *storedR
 				if sz := n.sizes; sz != nil && sz.distinct {
 					n.sizes = nil // see the replacement above
 				}
+				if n.lazyBase != nil {
+					n.rowSetChanged()
+					if n.keys == nil {
+						n.keys = make([][]byte, len(n.lazy))
+						n.vals = make([]storedRow, len(n.lazy))
+					}
+				}
 				n.editInsert(i, key, val, weight, generation)
 				n.wsum += int(weight)
 				if n.lazyBase != nil {
-					n.rowSetChanged()
 					if n.patchOK && !rowAllInline(shape, cap, key, val) {
 						n.patchOK = false
 					}

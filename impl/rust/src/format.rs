@@ -350,7 +350,7 @@ pub(crate) use leaf_compact::{
 };
 #[cfg(test)]
 pub(crate) use leaf_lazy::leaf_patch_check;
-pub(crate) use leaf_lazy::{LazyView, replaced_columns, row_all_inline};
+pub(crate) use leaf_lazy::{ArrayFit, LazyView, replaced_columns, row_all_inline};
 #[cfg(test)]
 pub(crate) use leaf_pfor::pfor_test;
 use leaf_pfor::{PFOR_MAX_K, REGION_PFOR, encode_pfor};
@@ -7057,6 +7057,7 @@ enum RegionDir {
         bits: usize,
         data: usize,
         starts: Box<[u32]>,
+        elements: u32,
     },
 }
 
@@ -8394,6 +8395,7 @@ fn parse_pax_leaf(payload: &[u8], n: usize, shape: &LeafShape) -> Result<PaxDirs
                     bits,
                     data,
                     starts: starts.into_boxed_slice(),
+                    elements: seen,
                 });
             }
             // Kinds 3 and 5 are reserved; any other kind, or a kind on a column it does not apply

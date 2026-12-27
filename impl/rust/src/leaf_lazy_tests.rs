@@ -239,6 +239,25 @@ fn lazy_workload(lazy: bool) -> (String, Vec<u8>) {
     reopen!();
     exec!("DELETE FROM a WHERE id BETWEEN 1071 AND 1903");
     reopen!();
+    // Write out of order, then revisit private slots through a savepoint.
+    // The packed width first stays small, then grows. A NULL element
+    // finally rules out packing. Compare both reads and bytes to eager edits.
+    exec!("BEGIN");
+    exec!("UPDATE a SET tags = ARRAY[1::bigint] WHERE id BETWEEN 990 AND 1001");
+    exec!("UPDATE a SET tags = NULL WHERE id = 994");
+    exec!("UPDATE a SET tags = '{{}}'::bigint[] WHERE id = 986");
+    exec!("SAVEPOINT sparse");
+    exec!(
+        "UPDATE a SET tags = ARRAY[7::bigint, 8::bigint, 9::bigint] WHERE id BETWEEN 980 AND 999"
+    );
+    query!("SELECT id, tags FROM a WHERE id BETWEEN 980 AND 1002 ORDER BY id");
+    exec!("ROLLBACK TO SAVEPOINT sparse");
+    exec!("UPDATE a SET tags = ARRAY[3::bigint, 5::bigint] WHERE id BETWEEN 984 AND 997");
+    exec!("UPDATE a SET tags = ARRAY[-2147483649::bigint] WHERE id = 987");
+    exec!("UPDATE a SET tags = ARRAY[5::bigint, NULL::bigint] WHERE id = 2200");
+    exec!("COMMIT");
+    reopen!();
+    query!("SELECT id, tags FROM a WHERE id BETWEEN 980 AND 1002 ORDER BY id");
     // The count shortcut must ignore private slots when witnessing
     // the width, including values that make typed packing impossible.
     exec!("BEGIN");
@@ -251,6 +270,28 @@ fn lazy_workload(lazy: bool) -> (String, Vec<u8>) {
     query!(
         "SELECT count(*),sum(cardinality(tags)) FROM a WHERE tags && ARRAY[1::bigint,5::bigint]"
     );
+    // Shrink the same short GIN runs twice. The index keeps its slot
+    // numbers but must find and serialize the replacement keys. Follow
+    // with structural edits to the same lists in one transaction.
+    exec!("CREATE TABLE runs (id bigint PRIMARY KEY, tags bigint[])");
+    exec!("INSERT INTO runs SELECT g, ARRAY[g % 128] FROM generate_series(1, 1024) g");
+    exec!("CREATE INDEX runs_tags ON runs USING gin (tags)");
+    reopen!();
+    exec!("BEGIN");
+    exec!("UPDATE runs SET tags = NULL WHERE id <= 128");
+    query!("SELECT id FROM runs WHERE tags @> ARRAY[37::bigint] ORDER BY id");
+    exec!("UPDATE runs SET tags = NULL WHERE id BETWEEN 129 AND 256");
+    query!("SELECT id FROM runs WHERE tags @> ARRAY[37::bigint] ORDER BY id");
+    exec!("COMMIT");
+    reopen!();
+    query!("SELECT id FROM runs WHERE tags @> ARRAY[37::bigint] ORDER BY id");
+    exec!("BEGIN");
+    exec!("UPDATE runs SET tags = NULL WHERE id BETWEEN 257 AND 384");
+    exec!("INSERT INTO runs VALUES (1100, ARRAY[37::bigint])");
+    exec!("DELETE FROM runs WHERE id BETWEEN 385 AND 512");
+    exec!("COMMIT");
+    reopen!();
+    query!("SELECT id FROM runs WHERE tags @> ARRAY[37::bigint] ORDER BY id");
     drop(sess);
     db.close().unwrap();
     let file = std::fs::read(&path).unwrap();
@@ -260,6 +301,7 @@ fn lazy_workload(lazy: bool) -> (String, Vec<u8>) {
     let engine = Engine::open_with_options(&path, open_options()).unwrap();
     let leaves = engine.committed().store("w").check_packed_leaves();
     assert!(leaves > 0, "no packed leaf was checked");
+    assert!(engine.committed().store("a").check_packed_leaves() > 0);
     drop(engine);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));

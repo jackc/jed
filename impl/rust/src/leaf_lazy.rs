@@ -20,8 +20,8 @@
 use std::borrow::Cow;
 
 use super::leaf_compact::{
-    ArrAcc, ColAcc, ForCol, ForFacts, ForRange, arr_bits, arr_saving, for_eligible, for_slot,
-    row_items,
+    ArrAcc, ColAcc, ForCol, ForFacts, ForRange, arr_bits, arr_elems, arr_saving, be_uint,
+    for_eligible, for_slot, row_items,
 };
 use super::{
     Cap, ChainSource, CompressMemo, Disp, Item, LeafShape, LeafSizes, PackedLeaf, PaxDirs,
@@ -30,7 +30,7 @@ use super::{
     encode_value, fixed_value_width, payload_bytes, put16, record_max, same_leaf_codecs, span_item,
     string_payload, value_facts,
 };
-use crate::pmap::Node;
+use crate::pmap::{LazyLeaf, Node};
 
 /// Test switch: the commit encodes a lazy leaf both ways and panics unless the bytes are equal.
 #[cfg(test)]
@@ -51,15 +51,14 @@ pub(crate) mod leaf_patch_check {
 }
 
 /// A lazy leaf's rows, for the functions that read them without decoding: row `i` is record
-/// `at[i]` of `base` when `at[i] ≥ 0`, else `keys[i]` / `vals[i]`.
+/// `at[i]` of `base` when `at[i] ≥ 0`, else a private slot of the lazy leaf.
 pub(crate) struct LazyView<'a> {
     pub(crate) base: &'a PackedLeaf,
     pub(crate) at: &'a [i32],
     pub(crate) keys: &'a [Vec<u8>],
     pub(crate) vals: &'a [Row],
-    /// While the leaf's rows are its page's: per column, whether a replaced row stores it
-    /// differently from the page. `None` once a row was inserted or removed.
-    pub(crate) col_dirty: Option<&'a [bool]>,
+    /// Absent only when checking a packed page directly in tests.
+    pub(crate) lazy: Option<&'a LazyLeaf>,
 }
 
 impl<'a> LazyView<'a> {
@@ -67,10 +66,16 @@ impl<'a> LazyView<'a> {
         self.at.len()
     }
 
+    fn private_slot(&self, i: usize) -> usize {
+        self.lazy
+            .expect("a private slot in a lazy leaf")
+            .private_slot(i)
+    }
+
     fn key(&self, i: usize) -> Cow<'a, [u8]> {
         match self.at[i] {
             at if at >= 0 => self.base.key(at as usize),
-            _ => Cow::Borrowed(&self.keys[i]),
+            _ => Cow::Borrowed(&self.keys[self.private_slot(i)]),
         }
     }
 
@@ -78,8 +83,97 @@ impl<'a> LazyView<'a> {
     pub(crate) fn row(&self, i: usize) -> Result<Cow<'a, [Value]>> {
         match self.at[i] {
             at if at >= 0 => Ok(Cow::Owned(self.base.row(at as usize)?)),
-            _ => Ok(Cow::Borrowed(&self.vals[i])),
+            _ => Ok(Cow::Borrowed(&self.vals[self.private_slot(i)])),
         }
+    }
+}
+
+/// Overflow proof for an inline packed array on a replacement-only leaf
+/// (leaf-write-cost.md §10). The count stays exact. The unsigned range
+/// may be wider than necessary when an old extreme has been overwritten.
+#[derive(Clone, Copy)]
+pub(crate) struct ArrayFit {
+    col: usize,
+    width: usize,
+    elements: usize,
+    range: ForRange,
+}
+
+impl ArrayFit {
+    pub(crate) fn new(p: &PackedLeaf) -> Option<Self> {
+        let shape = p.shape();
+        if shape.key_len == 0 || shape.var != 1 {
+            return None;
+        }
+        let col = shape.item_cols.first()?.col;
+        let RegionDir::Arr {
+            width,
+            base,
+            bits,
+            elements,
+            ..
+        } = p.dirs.regions[col]
+        else {
+            return None;
+        };
+        let mut range = ForRange::default();
+        if elements > 0 {
+            let max_offset = if bits == 0 {
+                0
+            } else {
+                u64::MAX >> (64 - bits)
+            };
+            let high = base.checked_add(max_offset)?;
+            if high > u64::MAX >> (64 - 8 * width) {
+                return None;
+            }
+            range.add(base);
+            range.add(high);
+        }
+        Some(Self {
+            col,
+            width,
+            elements: elements as usize,
+            range,
+        })
+    }
+
+    pub(crate) fn replace(
+        mut self,
+        p: &PackedLeaf,
+        i: usize,
+        prior: Option<&Row>,
+        row: &Row,
+    ) -> Option<Self> {
+        let c = self.col;
+        let previous = match prior.map(|old| &old[c]) {
+            None => match p.integer_array_counts(c)?[i] {
+                u8::MAX => 0,
+                n => n as usize,
+            },
+            Some(Value::Null) => 0,
+            Some(Value::Array(a)) => a.elements.len(),
+            _ => return None,
+        };
+        self.elements = self.elements.checked_sub(previous)?;
+        match &row[c] {
+            Value::Null => {}
+            v @ Value::Array(_) => {
+                let bytes = encode_value(&p.shape().col_types[c], v);
+                let elems = arr_elems(&bytes[1..], self.width)?;
+                for elem in elems.chunks_exact(self.width) {
+                    self.range.add(be_uint(elem));
+                }
+                self.elements += elems.len() / self.width;
+            }
+            _ => return None,
+        }
+        Some(self)
+    }
+
+    pub(crate) fn saving_floor(&self, n: usize, spans: usize) -> usize {
+        let bytes = (self.elements * arr_bits(self.range)).div_ceil(8);
+        (2 * n + spans).saturating_sub(n + self.width + 1 + bytes)
     }
 }
 
@@ -440,7 +534,7 @@ fn for_facts_of(
     let mut count = 0;
     for (i, &at) in view.at.iter().enumerate() {
         if at < 0 {
-            let v = &view.vals[i][fc.col];
+            let v = &view.vals[view.private_slot(i)][fc.col];
             if !matches!(v, Value::Null) {
                 r.add(for_slot(ty, w, v));
                 count += 1;
@@ -537,7 +631,13 @@ fn item_acc_of(view: &LazyView<'_>, shape: &LeafShape, cap: Cap, j: usize) -> Co
     for (i, &at) in view.at.iter().enumerate() {
         if at < 0 {
             items.clear();
-            row_items(shape, cap, &view.key(i), &view.vals[i], &mut items);
+            row_items(
+                shape,
+                cap,
+                &view.key(i),
+                &view.vals[view.private_slot(i)],
+                &mut items,
+            );
             acc.add(ic, &items[j], |p| Cow::Owned(p.to_vec()));
         } else if let Some((_, _, codes)) = dict {
             counts[payload[codes + at as usize] as usize] += 1;
@@ -605,7 +705,7 @@ impl LeafSizes {
     pub(crate) fn measure_lazy(shape: &LeafShape, cap: Cap, view: &LazyView<'_>) -> LeafSizes {
         let mut sz = LeafSizes::empty(shape);
         sz.n = view.len();
-        let frozen = |c: usize| view.col_dirty.is_some_and(|dirty| !dirty[c]);
+        let frozen = |c: usize| view.lazy.is_some_and(|lz| lz.same_rows && !lz.col_dirty[c]);
         for (j, fc) in shape.for_cols.iter().enumerate() {
             if frozen(fc.col) {
                 sz.for_frozen[j] = true;
@@ -640,7 +740,7 @@ impl LeafSizes {
                 at: &at,
                 keys: &[],
                 vals: &[],
-                col_dirty: None,
+                lazy: None,
             },
         )
     }
@@ -878,9 +978,10 @@ fn patch_leaf(
             // Not stored. A row written since must still hold the value its key gives.
             let w = fixed.expect("an elided column is fixed-width");
             for i in (0..n).filter(|&i| lz.at[i] < 0) {
-                let v = &node.vals[i][c];
+                let slot = lz.private_slot(i);
+                let v = &node.vals[slot][c];
                 if matches!(v, Value::Null)
-                    || node.keys[i].get(key_at..key_at + w) != Some(&encode_value(ty, v)[1..])
+                    || node.keys[slot].get(key_at..key_at + w) != Some(&encode_value(ty, v)[1..])
                 {
                     return None; // the full encoder reports it
                 }
@@ -909,7 +1010,8 @@ fn patch_leaf(
                 }
                 is_null
             } else {
-                let v = &node.vals[i][c];
+                let slot = lz.private_slot(i);
+                let v = &node.vals[slot][c];
                 let is_null = matches!(v, Value::Null);
                 match fixed {
                     Some(w) if is_null => body.resize(body.len() + w, 0),

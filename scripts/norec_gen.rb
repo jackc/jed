@@ -348,6 +348,8 @@
 #              Mix inserted and rewritten slots with a selective delete, then compare neighboring lists.
 #   gin_mutation_scan — compare sequential mutations using integer predicates with wrapped predicates
 #              on an unindexed twin. Check surviving rows and postings across gaps and rebalances.
+#   gin_packed_update — compare covering GIN probes with scans after replacing packed arrays,
+#              changing the row set and widening one slot. Check stored values against the model.
 #   gin_text — GIN over text[] (gin.md §4.2): `tags @> Q` / `k = ANY(tags)` gather through each element's
 #              C text key cut at 128 bytes (long elements sharing a prefix share a term); the
 #              equivalent `Q <@ COALESCE(tags, tags)` / `ARRAY[k] <@ COALESCE(tags, tags)` are NOT GIN-accelerated (full scan). Both
@@ -465,6 +467,7 @@ CORES = {
 DISK_SCENARIOS = {
   "gin_runs" => [{}],
   "gin_mutation_scan" => [{}],
+  "gin_packed_update" => [{}],
   "unnest_fold" => [{}],
   "late_join" => [{}],
   "group_batch" => [{}],
@@ -810,6 +813,12 @@ GIN_MUTATION_SCAN_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.
                            query.order_by query.order_by_pk_scan query.comparison_order query.set_returning
                            types.i64 types.text types.array expr.case expr.arithmetic expr.coalesce cast.operator
                            func.array func.array_containment resource.cost_limit resource.query_memory].freeze
+GIN_PACKED_UPDATE_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_mutation
+                           dml.insert dml.insert_select dml.update dml.delete dml.with_clause query.cte
+                           query.cte_data_modifying query.select query.where_eq query.point_lookup
+                           query.order_by query.order_by_pk_scan query.set_returning types.i64 types.array
+                           expr.case expr.arithmetic expr.coalesce cast.operator func.array
+                           func.array_containment resource.cost_limit resource.query_memory].freeze
 GIN_JSONB_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_jsonb_ops
                    dml.insert dml.insert_multi_row query.select query.order_by types.i32 types.text
                    types.jsonb types.json_casts func.jsonb_contains cast.operator].freeze
@@ -6736,6 +6745,58 @@ def gen_gin_mutation_scan(seed)
   out.join("\n") + "\n"
 end
 
+# Keep the variable region a single typed array (leaf-write-cost.md §10).
+# Covering reads expose stale postings even if a row recheck would hide them.
+def gen_gin_packed_update(seed)
+  rng = Random.new(seed)
+  term = rng.rand(0...23)
+  wide = [-1, -1024, 65536].sample(random: rng)
+  rows = (1..2048).to_h { |id| [id, [id % 23, 24 + id % 7, 32 + id % 19]] }
+  rows[37] = nil
+  rows[41] = []
+  touched = rows.filter_map { |id, tags| id if tags&.include?(term) }
+  neighbor = touched.first + 1
+  out = header(seed, GIN_PACKED_UPDATE_REQ, "Packed array replacements and GIN postings")
+  write = lambda do |sql|
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 4194304"
+    stmt(out, sql)
+  end
+  probe = lambda do |tag|
+    ids = rows.filter_map { |id, tags| id.to_s if tags&.include?(tag) }
+    ["tags", "COALESCE(tags, tags)"].each do |col|
+      out << "# max_cost: 1000000"
+      q(out, "I", "SELECT id FROM docs WHERE #{col} @> '{#{tag}}'::bigint[] ORDER BY id", ids)
+    end
+  end
+  stmt(out, "CREATE TABLE docs (id bigint PRIMARY KEY, tags bigint[])")
+  write.call("INSERT INTO docs SELECT g, CASE WHEN g = 37 THEN NULL WHEN g = 41 THEN '{}'::bigint[] " \
+             "ELSE ARRAY[g % 23,24 + g % 7,32 + g % 19] END FROM generate_series(1,2048) AS g")
+  write.call("CREATE INDEX docs_tags ON docs USING gin (tags)")
+
+  # The first two updates stay within the original six-bit range.
+  write.call("UPDATE docs SET tags = ARRAY[24 + id % 7,54::bigint,54::bigint] WHERE tags @> '{#{term}}'::bigint[]")
+  touched.each { |id| rows[id] = [24 + id % 7, 54, 54] }
+  write.call("UPDATE docs SET tags = tags WHERE tags @> '{54}'::bigint[]")
+  probe.call(term)
+  probe.call(54)
+  q(out, "IT", "SELECT id, tags FROM docs WHERE tags @> '{54}'::bigint[] ORDER BY id",
+    touched.flat_map { |id| [id.to_s, "{#{rows.fetch(id).join(',')}}"] })
+
+  # A disjoint DELETE must retain the private replacements on the same leaf.
+  write.call("WITH changed AS (UPDATE docs SET tags = '{54,55}'::bigint[] WHERE tags @> '{54}'::bigint[]) " \
+             "DELETE FROM docs WHERE id = #{neighbor}")
+  touched.each { |id| rows[id] = [54, 55] }
+  rows.delete(neighbor)
+  id = touched.sample(random: rng)
+  write.call("UPDATE docs SET tags = '{55,#{wide}}'::bigint[] WHERE id = #{id}")
+  rows[id] = [55, wide]
+  [24 + neighbor % 7, 54, 55, wide].each { |tag| probe.call(tag) }
+  expected = rows.flat_map { |key, tags| [key.to_s, tags ? "{#{tags.join(',')}}" : "NULL"] }
+  q(out, "IT", "SELECT id, tags FROM docs ORDER BY id", expected)
+  out.join("\n") + "\n"
+end
+
 # --- scenario: GIN-bounded UPDATE/DELETE (index-bound mutation vs <@ full-scan mutation) ---------
 # A GIN-bounded UPDATE/DELETE bounds its TARGET-ROW scan through the index (spec/design/gin.md §6;
 # query.gin_mutation): `UPDATE … WHERE tags @> Q` takes the @> bound, `DELETE … WHERE c = ANY(tags)`
@@ -11322,6 +11383,7 @@ SCENARIOS = {
   "gin_interval" => method(:gen_gin_interval),
   "gin_mut" => method(:gen_gin_mutation),
   "gin_mutation_scan" => method(:gen_gin_mutation_scan),
+  "gin_packed_update" => method(:gen_gin_packed_update),
   "gin_jsonb" => method(:gen_gin_jsonb),
   "gin_jsonpath" => method(:gen_gin_jsonpath),
   "gin_skip" => method(:gen_gin_skip),

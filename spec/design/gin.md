@@ -745,6 +745,15 @@ at an interior slot stays inside the fences. At an endpoint, retain
 the original extrema test wherever the replacement could cross it.
 No cursor or hint changes the group boundaries or the validation of a run.
 
+When a group only replaces runs, the index leaf can keep its original
+record numbers and store the changed keys in private slots
+([leaf-write-cost.md §10](leaf-write-cost.md#10-proving-a-lazy-leaf-fits-or-stays-above-half-full)).
+The record count is unchanged but the keys **have changed**. Use the
+current keys for comparisons, prefix sizing, subsequent edits and
+serialization. Never copy the original key section at commit. Each
+replacement still updates its weight and pending bytes. A later insert,
+delete or rebalance must carry all earlier replacements forward.
+
 ## 6. The planner: GIN-bounded scans (SELECT, UPDATE, DELETE)
 
 The per-relation pushdown seam ([indexes.md §5](indexes.md), [cost.md §3](cost.md)) gains a

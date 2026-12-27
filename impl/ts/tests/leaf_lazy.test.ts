@@ -215,6 +215,24 @@ function lazyWorkload(dir: string, lazy: boolean): { rows: string; file: Uint8Ar
   exec("DELETE FROM tags WHERE id % 103 = 0");
   exec("DELETE FROM tags WHERE id BETWEEN 200 AND 875");
   reopen();
+  // Count replacements against the current slot, including copies made
+  // after a savepoint. The last edits widen the offsets and disable packing.
+  exec("BEGIN");
+  exec("UPDATE tags SET a = a WHERE id = 994");
+  exec("UPDATE tags SET a = ARRAY[1::bigint] WHERE id BETWEEN 995 AND 1010");
+  // Restore the page's original two elements over a private one-element row.
+  exec("UPDATE tags SET a = ARRAY[4::bigint, 5::bigint] WHERE id = 996");
+  exec("UPDATE tags SET a = NULL WHERE id = 1001");
+  exec("UPDATE tags SET a = '{}'::bigint[] WHERE id = 1002");
+  exec("SAVEPOINT packed");
+  exec("UPDATE tags SET a = ARRAY[3::bigint, 4::bigint, 7::bigint] WHERE id BETWEEN 999 AND 1006");
+  exec("ROLLBACK TO SAVEPOINT packed");
+  exec("UPDATE tags SET a = ARRAY[3::bigint, 0::bigint] WHERE id BETWEEN 999 AND 1006");
+  exec("UPDATE tags SET a = ARRAY[-2147483649::bigint] WHERE id = 1003");
+  exec("UPDATE tags SET a = ARRAY[1::bigint, NULL::bigint] WHERE id = 1902");
+  exec("COMMIT");
+  reopen();
+  show("SELECT id,a FROM tags WHERE id BETWEEN 995 AND 1010 ORDER BY id");
   // Sample only surviving page slots after replacing and reinserting
   // rows. A NULL element prevents the new leaf from using typed packing.
   exec("BEGIN");
@@ -225,6 +243,20 @@ function lazyWorkload(dir: string, lazy: boolean): { rows: string; file: Uint8Ar
   exec("COMMIT");
   reopen();
   show("SELECT count(*), sum(id), sum(cardinality(a)) FROM tags");
+  // GIN windows replace neighboring runs, remove singleton runs and
+  // leave gaps backed by the original page. A later edit shifts slots.
+  exec("CREATE TABLE postings (id bigint PRIMARY KEY, a bigint[])");
+  exec(`INSERT INTO postings SELECT x, ARRAY[x % 64, 128 + x % 512, 1024 + x]
+    FROM generate_series(1, 2048) AS g(x)`);
+  exec("CREATE INDEX postings_idx ON postings USING gin (a)");
+  reopen();
+  exec("BEGIN");
+  exec("UPDATE postings SET a = ARRAY[11::bigint, 12::bigint] WHERE id <= 256");
+  exec("DELETE FROM postings WHERE id BETWEEN 300 AND 414");
+  exec("UPDATE postings SET a = ARRAY[10::bigint] WHERE id BETWEEN 64 AND 134");
+  exec("COMMIT");
+  reopen();
+  show("SELECT count(*), sum(id) FROM postings WHERE a @> ARRAY[11::bigint]");
   show("SELECT * FROM w ORDER BY id");
   sess.close();
   db.close();

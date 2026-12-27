@@ -7838,6 +7838,23 @@ min = 1
 max = 500
 
 [[bench]]
+name = "gin_update_same"
+description = "Assign each matching array to itself using the one-tag update bindings, then roll back"
+dataset = "gin"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "UPDATE docs SET tags = tags WHERE tags @> ARRAY[$1::bigint]"
+warmup = 1
+iterations = 8
+seed = 4213
+batch = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 500
+
+[[bench]]
 name = "gin_insert_batch"
 description = "Insert 1,024 rows into an indexed table, extending existing posting lists and creating new ones, then roll back"
 dataset = "gin"
@@ -7894,6 +7911,42 @@ dataset = "scratch"
 kind = "write_rollback"
 engines = ["jed", "postgres"]
 sql = "DELETE FROM sparse_docs WHERE id % 32 = 3"
+warmup = 2
+iterations = 12
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS sparse_docs",
+  "CREATE TABLE sparse_docs (id bigint PRIMARY KEY, tags bigint[])",
+  "INSERT INTO sparse_docs SELECT g, ARRAY[g % 503, g % 479, g % 461] FROM generate_series(1, 32768) AS g",
+  "CREATE INDEX sparse_tags ON sparse_docs USING gin (tags)"
+]
+
+# Retain one posting and add one new term within the original bit width.
+[[bench]]
+name = "array_replace_sparse"
+description = "Replace 1,024 scattered packed arrays without a secondary index, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "UPDATE sparse_docs SET tags = ARRAY[id % 503, 504::bigint] WHERE id % 32 = 3"
+warmup = 2
+iterations = 12
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS sparse_docs",
+  "CREATE TABLE sparse_docs (id bigint PRIMARY KEY, tags bigint[])",
+  "INSERT INTO sparse_docs SELECT g, ARRAY[g % 503, g % 479, g % 461] FROM generate_series(1, 32768) AS g"
+]
+
+[[bench]]
+name = "gin_update_sparse"
+description = "Replace 1,024 scattered packed arrays with GIN, retaining one tag and adding a new one, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "UPDATE sparse_docs SET tags = ARRAY[id % 503, 504::bigint] WHERE id % 32 = 3"
 warmup = 2
 iterations = 12
 seed = 4213

@@ -2692,6 +2692,43 @@ class TableLeafSizer implements LeafSizer {
     return acc;
   }
 
+  // Keep an exact element count while each replacement would still fit
+  // the page's original offset width (leaf-write-cost.md §10). The old
+  // interval may contain values no longer present, so it only proves fit.
+  arrayCountAfter(n: PNode, i: number, row: Row, changed: boolean[]): number | null {
+    if (!this.arrayFixedBytes) return null;
+    const c = this.itemCols[0]!.col;
+    const base = n.lazyBase!;
+    const r = (base.dirs as PaxDirs).regions[c]!;
+    if (r.kind !== "arr") return null;
+    // changed[] compares with the original page. On a private slot,
+    // restoring the original value can still change the element count.
+    if (!changed[c] && n.lazy![i]! >= 0) return n.arrayElements ?? r.total;
+    const lo = beUint(base.payload, r.counts + base.n, r.w);
+    const end = lo + (1n << BigInt(r.bits));
+    if (end > 1n << BigInt(8 * r.w)) return null;
+    const v = row[c]!;
+    let count = 0;
+    if (v.kind !== "null") {
+      if (v.kind === "unfetched" && v.ref.form !== 0x00) return null;
+      const body = planningPayload(this.colTypes[c]!, v);
+      const at = arrElems(body, 0, body.length, r.w);
+      if (at < 0) return null;
+      if (at > 0) {
+        for (let p = at; p < body.length; p += r.w) {
+          const elem = beUint(body, p, r.w);
+          if (elem < lo || elem >= end) return null;
+        }
+        count = (body.length - at) / r.w;
+      }
+    }
+    // For a previously replaced slot the private record weight names
+    // the current span. A nonempty eligible span has an 11-byte header.
+    const span = n.weights[i]! - this.arrayFixedBytes;
+    const old = span <= 3 ? 0 : (span - 11) / r.w;
+    return (n.arrayElements ?? r.total) - old + count;
+  }
+
   // Bound the saving without rebuilding the column facts (leaf-write-cost.md §10).
   lazyThreshold(n: PNode, bytes: number, limit: number): boolean | undefined {
     const base = n.lazyBase!;
@@ -2699,6 +2736,12 @@ class TableLeafSizer implements LeafSizer {
     if (n.sameRows) {
       for (const fc of this.forCols) {
         if (!n.colDirty![fc.col]) bytes -= regionSaving(base, fc.col);
+      }
+      if (bytes > limit && n.arrayElements != null && n.wsum !== undefined) {
+        const r = (base.dirs as PaxDirs).regions[this.itemCols[0]!.col] as ArrRegion;
+        const plain = 2 * count + n.wsum - count * this.arrayFixedBytes;
+        const packed = count + r.w + 1 + Math.ceil((n.arrayElements * r.bits) / 8);
+        bytes -= Math.max(0, plain - packed);
       }
       return bytes <= limit ? true : undefined;
     }
@@ -3290,6 +3333,8 @@ function storedSame(ty: ColType, v: Value, p: PackedLeaf, c: number, i: number, 
   if (r.kind === "fixed" && r.lazy === 1) return true; // rebuilt from the key, which is the same
   const isNull = paxIsNull(payload, d, c, i);
   if (v.kind === "null" || isNull) return v.kind === "null" && isNull;
+  if (r.kind === "arr" && v.kind === "array" && v.elements.length !== payload[r.counts + i])
+    return false;
   if (r.kind === "fixed") {
     if (v.kind === "unfetched") return false;
     const w = r.width;
@@ -9402,6 +9447,7 @@ type ArrRegion = {
   kind: "arr";
   w: number; // element width
   counts: number; // payload offset of the N count bytes
+  total: number; // sum of non-NULL counts
   bits: number;
   data: number; // payload offset of the packed elements
   // starts[k] is the element index at which row ARR_INDEX_ROWS·k's elements start, built at the
@@ -9748,7 +9794,7 @@ function parsePaxLeaf(
       const data = p + n + w + 1;
       if (bits > 8 * w || data + Math.ceil((total * bits) / 8) !== end)
         throw engineError("data_corrupted", "PAX leaf packed-array region extent mismatch");
-      regions[c] = { kind: "arr", w, counts: p, bits, data, starts };
+      regions[c] = { kind: "arr", w, counts: p, total, bits, data, starts };
     } else if (rkind === 0) {
       const vc = { pos: p };
       const vprev = paxDirectory(payload, vc, end, n, "PAX leaf value directory not ascending");

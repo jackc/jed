@@ -154,7 +154,8 @@ func (t *tableStore) integerIndexSlots(width int) func([]byte) (*pnode, int, err
 // A bare integer SUM needs only the null bit and the sign-unbiased slot.
 // The fallback includes a writer's private rows in a partially edited leaf.
 func (n *pnode) indexInteger(i, c int) (int64, bool) {
-	if p, at := n.stored(i); p != nil {
+	p, at := n.stored(i)
+	if p != nil {
 		d := p.dirs
 		if d.isNull(c, at) {
 			return 0, false
@@ -163,7 +164,7 @@ func (n *pnode) indexInteger(i, c int) (int64, bool) {
 		shift := uint(64 - 8*r.width)
 		return (int64(d.fixedU64(r, at)<<shift) ^ (-1 << 63)) >> shift, true
 	}
-	v := n.vals[n.pi(i)][c]
+	v := n.vals[at][c]
 	return v.num, !v.IsNull()
 }
 

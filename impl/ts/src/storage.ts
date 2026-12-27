@@ -1348,7 +1348,7 @@ const FORM_EXTERNAL_COMP = 0x04;
 // whose base rows do not decode counts as holding one, so it is re-faulted from the page just written.
 function rootReferencesChains(root: PNode): boolean {
   const base = root.lazyBase;
-  if (base === undefined || !base.hasChains()) return rowsReferenceChains(root.vals);
+  if (base === undefined || !base.hasChains()) return rowsReferenceChains(root.vals, root.lazy);
   let rows: Row[];
   try {
     rows = decodedRows(root);
@@ -1359,9 +1359,11 @@ function rootReferencesChains(root: PNode): boolean {
 }
 
 // rowsReferenceChains reports whether any value is an unfetched reference to an overflow chain.
-function rowsReferenceChains(rows: Row[]): boolean {
-  for (const row of rows) {
-    for (const v of row) {
+function rowsReferenceChains(rows: Row[], lazy?: number[]): boolean {
+  for (let i = 0; i < rows.length; i++) {
+    // Untouched slots live on the page the caller already checked.
+    if (lazy && lazy[i]! >= 0) continue;
+    for (const v of rows[i]!) {
       if (
         v.kind === "unfetched" &&
         (v.ref.form === FORM_EXTERNAL || v.ref.form === FORM_EXTERNAL_COMP)

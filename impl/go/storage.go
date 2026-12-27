@@ -282,12 +282,13 @@ func (s *pointStoreScan) next() (storedRow, bool, error) {
 	if err != nil || i < 0 {
 		return nil, false, err
 	}
-	if pk, at := n.stored(i); pk != nil {
+	pk, at := n.stored(i)
+	if pk != nil {
 		s.materialized = true
 		row, err := pk.row(at)
 		return row, err == nil, err
 	}
-	return n.vals[n.pi(i)], true, nil
+	return n.vals[at], true, nil
 }
 
 func (s *pointStoreScan) resolveColumns(row storedRow, mask []bool) (storedRow, error) {

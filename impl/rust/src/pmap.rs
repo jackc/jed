@@ -41,8 +41,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::catalog::ColType;
 use crate::error::{EngineError, Result};
 use crate::format::{
-    Cap, DistinctGroup, LazyView, LeafScan, LeafShape, LeafSizes, PackedLeaf, PageRef, SplitFacts,
-    leaf_base, leaf_prefix_saving,
+    ArrayFit, Cap, DistinctGroup, LazyView, LeafScan, LeafShape, LeafSizes, PackedLeaf, PageRef,
+    SplitFacts, leaf_base, leaf_prefix_saving,
 };
 use crate::leaf_vec::LeafVec;
 use crate::storage::Row;
@@ -100,10 +100,14 @@ pub(crate) mod leaf_lazy {
 pub(crate) struct LazyLeaf {
     /// The packed leaf the rows come from. It pins the page block, which is never written again.
     pub(crate) base: Arc<Node>,
-    /// `at[i] ≥ 0` borrows record `at[i]` of `base`. Parallel key and value vectors
-    /// stay empty until a put, then hold the private records with `at[i] == -1`.
+    /// A nonnegative entry borrows that record of `base`. For replacements
+    /// only, a negative entry encodes the private slot as `!at[i]`. After
+    /// a structural edit private records occupy their logical slot `i`.
     pub(crate) at: LeafVec<i32>,
-    /// The leaf's keys are exactly `base`'s, in order: rows were only replaced, so row `i` is
+    /// Private records are packed together until a row is inserted or
+    /// deleted. A GIN run can change its key without moving any slot.
+    compact: bool,
+    /// The leaf's keys are exactly `base`'s, in order: row `i` is
     /// record `i` of the page or replaces it.
     pub(crate) same_rows: bool,
     /// Every record of the page and every row written since is stored all-inline.
@@ -111,9 +115,44 @@ pub(crate) struct LazyLeaf {
     /// While `same_rows`: per column, whether some replaced row stores a value that differs from
     /// the page's. Empty once a row was inserted or removed.
     pub(crate) col_dirty: Vec<bool>,
+    /// Optional fit proof, valid only for inline replacements.
+    array_fit: Option<ArrayFit>,
 }
 
 impl LazyLeaf {
+    #[inline]
+    pub(crate) fn private_slot(&self, i: usize) -> usize {
+        debug_assert!(self.at[i] < 0);
+        if self.compact {
+            !self.at[i] as usize
+        } else {
+            i
+        }
+    }
+
+    /// Store a replacement once, updating its existing slot on a later write.
+    fn replace(
+        &mut self,
+        i: usize,
+        keys: &mut NodeKeys,
+        vals: &mut LeafVec<Row>,
+        key: Vec<u8>,
+        val: Row,
+    ) {
+        if self.compact && self.at[i] >= 0 {
+            self.at[i] = !(vals.len() as i32);
+            keys.push(key);
+            vals.push(val);
+        } else {
+            if !self.compact {
+                self.at[i] = -1;
+            }
+            let slot = self.private_slot(i);
+            keys[slot] = key;
+            vals[slot] = val;
+        }
+    }
+
     fn packed(&self) -> &PackedLeaf {
         self.base
             .packed
@@ -293,8 +332,8 @@ impl std::ops::DerefMut for NodeKeys {
 /// unique dirty suffix in place, and shares every untouched subtree.
 pub(crate) struct Node {
     pub(crate) keys: NodeKeys,
-    /// The decoded value rows, one per key (a lazy leaf holds an empty placeholder, here and in
-    /// `keys`, for each row it still reads from its page — [`LazyLeaf`]) — populated for a
+    /// The decoded value rows, one per private key (compact or parallel
+    /// according to [`LazyLeaf`]) — populated for a
     /// **Decoded leaf** (a writer's
     /// transient materialize-mutate-repack buffer; the post-commit residency flip demotes it once
     /// persisted, so Decoded survives a commit only in a root leaf, a GiST leaf-key store, or a
@@ -574,8 +613,8 @@ impl Node {
     }
 
     /// The packed leaf holding row `i`'s stored bytes and the row's index there: the node's own
-    /// page, or a lazy leaf's base page for a row it has not replaced. `None` when `vals[i]` holds
-    /// the row.
+    /// page, or a lazy leaf's base page for a row it has not replaced.
+    /// `None` when a private slot holds the row.
     #[inline]
     fn stored(&self, i: usize) -> Option<(&PackedLeaf, usize)> {
         if let Some(p) = &self.packed {
@@ -585,6 +624,11 @@ impl Node {
             Some(lz) if lz.at[i] >= 0 => Some((lz.packed(), lz.at[i] as usize)),
             _ => None,
         }
+    }
+
+    #[inline]
+    fn private_slot(&self, i: usize) -> usize {
+        self.lazy.as_ref().map_or(i, |lz| lz.private_slot(i))
     }
 
     /// Borrow an inline UTF-8 slot for this leaf only. A deferred, invalid
@@ -599,7 +643,7 @@ impl Node {
                 }
                 Some(Cow::Owned(_)) => Err(()),
             },
-            None => match &self.vals[i][c] {
+            None => match &self.vals[self.private_slot(i)][c] {
                 Value::Text(s) => Ok(Some(s)),
                 Value::Null => Ok(None),
                 _ => Err(()),
@@ -618,7 +662,7 @@ impl Node {
             Some((p, at)) => Ok(p
                 .value_span(c, at)
                 .map(|b| crate::format::fixed_decimal_unscaled(&b))),
-            None => match &self.vals[i][c] {
+            None => match &self.vals[self.private_slot(i)][c] {
                 Value::Decimal(d) => d.unscaled_i128(i32::from(scale)).map(Some).ok_or(()),
                 Value::Null => Ok(None),
                 _ => Err(()),
@@ -635,7 +679,7 @@ impl Node {
     ) -> Option<i64> {
         match self.stored(i) {
             Some((p, at)) => p.integer_slot(c, at, ty),
-            None => match self.vals[i][c] {
+            None => match self.vals[self.private_slot(i)][c] {
                 Value::Int(x) => Some(x),
                 Value::Null => None,
                 _ => unreachable!("integer column"),
@@ -649,7 +693,7 @@ impl Node {
     /// turn uses [`key_into`](Self::key_into).
     pub(crate) fn key_at(&self, i: usize) -> Cow<'_, [u8]> {
         match self.stored(i) {
-            None => Cow::Borrowed(&self.keys[i]),
+            None => Cow::Borrowed(&self.keys[self.private_slot(i)]),
             Some((p, at)) => p.key(at),
         }
     }
@@ -657,7 +701,7 @@ impl Node {
     /// Key `i` as a span: borrowed, or — under a shared prefix — built into `buf`.
     pub(crate) fn key_into<'a>(&'a self, i: usize, buf: &'a mut Vec<u8>) -> &'a [u8] {
         match self.stored(i) {
-            None => &self.keys[i],
+            None => &self.keys[self.private_slot(i)],
             Some((p, at)) => p.key_into(at, buf),
         }
     }
@@ -665,7 +709,7 @@ impl Node {
     /// `key_at(i).cmp(probe)` without building a prefixed leaf's key.
     pub(crate) fn cmp_key_at(&self, i: usize, probe: &[u8]) -> std::cmp::Ordering {
         match self.stored(i) {
-            None => self.keys[i].as_slice().cmp(probe),
+            None => self.keys[self.private_slot(i)].as_slice().cmp(probe),
             Some((p, at)) => p.cmp_key(at, probe),
         }
     }
@@ -702,7 +746,7 @@ impl Node {
             at: &lz.at,
             keys: &self.keys,
             vals: &self.vals,
-            col_dirty: lz.same_rows.then_some(lz.col_dirty.as_slice()),
+            lazy: Some(lz),
         }
     }
 
@@ -830,6 +874,14 @@ impl Node {
                     bytes -= base.region_saving(fc.col);
                 }
             }
+            if bytes > limit
+                && let Some(estimate) = &lz.array_fit
+            {
+                let spans = self
+                    .wsum
+                    .checked_sub(n * (shape.key_len + shape.fixed_bytes))?;
+                bytes = bytes.saturating_sub(estimate.saving_floor(n, spans));
+            }
             return (bytes <= limit).then_some(true);
         }
         if n >= base.len() {
@@ -941,7 +993,7 @@ impl Node {
     /// errors.
     pub(crate) fn row_at(&self, i: usize) -> Result<Row> {
         match self.stored(i) {
-            None => Ok(self.vals[i].clone()),
+            None => Ok(self.vals[self.private_slot(i)].clone()),
             Some((p, at)) => p.row(at),
         }
     }
@@ -950,7 +1002,7 @@ impl Node {
     /// NULL ([`PackedLeaf::row_masked`]). A Decoded leaf clones its row.
     pub(crate) fn row_at_masked(&self, i: usize, mask: &[bool]) -> Result<Row> {
         match self.stored(i) {
-            None => Ok(self.vals[i].clone()),
+            None => Ok(self.vals[self.private_slot(i)].clone()),
             Some((p, at)) => p.row_masked(at, mask),
         }
     }
@@ -961,7 +1013,7 @@ impl Node {
     pub(crate) fn row_at_into(&self, i: usize, out: &mut Row) -> Result<()> {
         match self.stored(i) {
             None => {
-                out.clone_from(&self.vals[i]);
+                out.clone_from(&self.vals[self.private_slot(i)]);
                 Ok(())
             }
             Some((p, at)) => p.row_into(at, out),
@@ -973,7 +1025,7 @@ impl Node {
     /// clones `vals[i][c]`; a **Packed** leaf decodes the single column span and reads no other column.
     pub(crate) fn col_at(&self, i: usize, c: usize) -> Result<Value> {
         match self.stored(i) {
-            None => Ok(self.vals[i][c].clone()),
+            None => Ok(self.vals[self.private_slot(i)][c].clone()),
             Some((p, at)) => p.value(c, at),
         }
     }
@@ -984,7 +1036,7 @@ impl Node {
     /// resolves a held deferred value without cloning its handle.
     pub(crate) fn col_at_resolved(&self, i: usize, c: usize) -> Result<Value> {
         match self.stored(i) {
-            None => match &self.vals[i][c] {
+            None => match &self.vals[self.private_slot(i)][c] {
                 Value::Unfetched(u) => crate::format::resolve_unfetched_self(u),
                 v => Ok(v.clone()),
             },
@@ -997,7 +1049,7 @@ impl Node {
     /// never NULL.
     pub(crate) fn col_is_null(&self, i: usize, c: usize) -> bool {
         match self.stored(i) {
-            None => matches!(self.vals[i][c], Value::Null),
+            None => matches!(self.vals[self.private_slot(i)][c], Value::Null),
             Some((p, at)) => p.is_null(c, at),
         }
     }
@@ -1009,7 +1061,7 @@ impl Node {
             let n = p.integer_array_counts(c)?[at];
             return Some((n != u8::MAX).then_some(n as usize));
         }
-        match &self.vals[i][c] {
+        match &self.vals[self.private_slot(i)][c] {
             Value::Array(a) => Some(Some(a.elements.len())),
             Value::Null => Some(None),
             _ => None,
@@ -1046,9 +1098,13 @@ impl Node {
     ) -> crate::format::ScanUnits {
         let col_types: &[ColType] = &shape.col_types;
         match self.stored(i) {
-            None => {
-                crate::format::record_scan_units(shape, &self.key_at(i), &self.vals[i], cap, mask)
-            }
+            None => crate::format::record_scan_units(
+                shape,
+                &self.key_at(i),
+                &self.vals[self.private_slot(i)],
+                cap,
+                mask,
+            ),
             Some((p, i)) => {
                 let mut units = crate::format::ScanUnits {
                     pages: 0,
@@ -1077,7 +1133,7 @@ impl Node {
     /// demand-fault backstop).
     fn with_row<R>(&self, i: usize, f: impl FnOnce(&Row) -> Result<R>) -> Result<R> {
         match self.stored(i) {
-            None => f(&self.vals[i]),
+            None => f(&self.vals[self.private_slot(i)]),
             Some((p, at)) => f(&p.row(at)?),
         }
     }
@@ -1112,7 +1168,7 @@ impl Node {
             // rebuilding the leaf's keys as one buffer first.
             keys.push(match self.stored(i) {
                 Some((p, at)) => p.key_owned(at),
-                None => self.keys[i].clone(),
+                None => self.keys[self.private_slot(i)].clone(),
             });
             vals.push(self.row_at(i)?);
             weights.push(self.weight_at(i));
@@ -1174,11 +1230,13 @@ impl Node {
             out.lazy = Some(Box::new(LazyLeaf {
                 base: Arc::clone(node),
                 at: (0..n as i32).collect(),
+                compact: true,
                 same_rows: true,
                 patch_ok,
                 // A record of the page with a large-value form has a plan that can change with
                 // any column, so every column then counts as changed from the first replacement.
                 col_dirty: vec![!patch_ok; p.shape().k()],
+                array_fit: if patch_ok { ArrayFit::new(p) } else { None },
             }));
             return out;
         }
@@ -1191,15 +1249,32 @@ impl Node {
         out
     }
 
-    /// Deletes operate on the slot map and weights alone. Allocate the two
-    /// wider vectors only once a private record needs them.
-    fn prepare_lazy_slots(&mut self) {
-        if self.keys.is_empty()
-            && let Some(lz) = &self.lazy
-        {
+    /// Expand compact replacements before moving any logical slots.
+    /// If no private records exist, a deletion still needs no vectors.
+    fn prepare_lazy_slots(&mut self, needs_private: bool) {
+        let Some(lz) = self.lazy.as_deref_mut() else {
+            return;
+        };
+        if lz.compact && !self.keys.is_empty() {
+            let mut keys = vec![Vec::new(); lz.at.len()];
+            let mut vals = vec![Vec::new(); lz.at.len()];
+            for (i, &at) in lz.at.iter().enumerate() {
+                if at < 0 {
+                    let slot = lz.private_slot(i);
+                    keys[i] = std::mem::take(&mut self.keys[slot]);
+                    vals[i] = std::mem::take(&mut self.vals[slot]);
+                }
+            }
+            self.keys = NodeKeys::Leaf(keys.into());
+            self.vals = vals.into();
+        } else if needs_private && self.keys.is_empty() {
             self.keys = NodeKeys::Leaf(vec![Vec::new(); lz.at.len()].into());
             self.vals = vec![Vec::new(); lz.at.len()].into();
         }
+        lz.compact = false;
+        lz.same_rows = false;
+        lz.col_dirty.clear();
+        lz.array_fit = None;
     }
 
     /// Decode every row a lazy leaf still reads from its page and copy its keys, making it an
@@ -1215,7 +1290,7 @@ impl Node {
                 decoded.push((i, base.key_owned(at as usize), base.row(at as usize)?));
             }
         }
-        self.prepare_lazy_slots();
+        self.prepare_lazy_slots(true);
         for (i, key, row) in decoded {
             self.keys[i] = key;
             self.vals[i] = row;
@@ -1239,7 +1314,9 @@ impl Node {
         shape: &LeafShape,
     ) -> Result<Ins> {
         debug_assert!(self.packed.is_none(), "a dirty leaf is not packed");
-        self.prepare_lazy_slots();
+        if found.is_err() || self.lazy.as_ref().is_some_and(|lz| !lz.compact) {
+            self.prepare_lazy_slots(true);
+        }
         let i = match found {
             Ok(i) => {
                 if self.lazy.is_some() {
@@ -1277,7 +1354,6 @@ impl Node {
             Err(i) => {
                 if let Some(lz) = self.lazy.as_deref_mut() {
                     lz.at.insert(i, -1);
-                    lz.row_set_changed();
                     if lz.patch_ok && !crate::format::row_all_inline(shape, cap, &key, &val) {
                         lz.patch_ok = false;
                     }
@@ -1373,6 +1449,11 @@ impl Node {
             // column is known unchanged and the leaf is not built from its page.
             if !inline {
                 lz.patch_ok = false;
+                lz.array_fit = None;
+            }
+            if let Some(bound) = lz.array_fit {
+                let prior = (!was_lazy).then(|| &vals[lz.private_slot(i)]);
+                lz.array_fit = bound.replace(base, i, prior, &val);
             }
             for (c, changed) in changed.iter_mut().enumerate() {
                 *changed |= !lz.patch_ok;
@@ -1389,9 +1470,9 @@ impl Node {
                 at: &lz.at,
                 keys: &keys[..],
                 vals: &vals[..],
-                col_dirty: None,
+                lazy: Some(lz),
             };
-            let kept = if sz.len() != vals.len() {
+            let kept = if sz.len() != lz.at.len() {
                 false
             } else if lz.same_rows {
                 redo = sz.replace_cols(shape, cap, &view, i, &key, &val, &changed, was_lazy);
@@ -1411,18 +1492,16 @@ impl Node {
                 *sizes = None;
             }
         }
-        keys[i] = key;
-        vals[i] = val;
-        lz.at[i] = -1;
+        lz.replace(i, keys, vals, key, val);
         *wsum = *wsum + weight as usize - weights[i] as usize;
         weights[i] = weight;
         if let (Some(redo), Some(sz)) = (redo, sizes.as_deref_mut()) {
             let view = LazyView {
-                base,
+                base: lz.packed(),
                 at: &lz.at,
                 keys: &keys[..],
                 vals: &vals[..],
-                col_dirty: None,
+                lazy: Some(lz),
             };
             sz.remeasure(shape, cap, &view, redo);
         }
@@ -1432,9 +1511,9 @@ impl Node {
     fn remove_span(&mut self, i: usize, count: usize) {
         *self.sizes_mut() = None;
         let end = i + count;
+        self.prepare_lazy_slots(false);
         if let Some(lz) = self.lazy.as_deref_mut() {
             lz.at.drain(i..end);
-            lz.row_set_changed();
         }
         if !self.keys.is_empty() {
             self.keys.drain(i..end);
@@ -1475,9 +1554,9 @@ impl Node {
             {
                 *sizes = None;
             }
+            self.prepare_lazy_slots(false);
             let lz = self.lazy.as_deref_mut().expect("a lazy leaf");
             lz.at.remove(i);
-            lz.row_set_changed();
             self.wsum -= self.weights[i] as usize;
             if !self.keys.is_empty() {
                 self.keys.remove(i);
@@ -1503,15 +1582,6 @@ impl Node {
             *out = Some(removed);
         }
         Ok(())
-    }
-}
-
-impl LazyLeaf {
-    /// A row was inserted into or removed from the leaf: its rows are no longer its page's, so no
-    /// region can be copied and no column's facts taken from the page.
-    fn row_set_changed(&mut self) {
-        self.same_rows = false;
-        self.col_dirty.clear();
     }
 }
 
@@ -3376,7 +3446,7 @@ fn edit_index_leaf(node: &mut Arc<Node>, edits: &mut [IndexEdit]) -> Result<usiz
     let last = node.len().checked_sub(1).ok_or_else(missing_index_key)?;
     let mut count = 0;
     let mut first = 0;
-    let mut replacing = false;
+    let mut replacements = 0;
     for edit in edits.iter_mut() {
         // A previous group can shift slots or move keys between leaves.
         // Check the full key before trusting the hint in the current leaf.
@@ -3399,7 +3469,7 @@ fn edit_index_leaf(node: &mut Arc<Node>, edits: &mut [IndexEdit]) -> Result<usiz
             {
                 break;
             }
-            replacing = true;
+            replacements += 1;
         }
         edit.slot = slot;
         first = slot + 1;
@@ -3408,7 +3478,7 @@ fn edit_index_leaf(node: &mut Arc<Node>, edits: &mut [IndexEdit]) -> Result<usiz
     if count == 0 {
         return Ok(0);
     }
-    if !replacing && count == node.len() {
+    if replacements == 0 && count == node.len() {
         *node = Node::new_leaf(Vec::new(), Vec::new(), Vec::new());
         return Ok(count);
     }
@@ -3423,11 +3493,15 @@ fn edit_index_leaf(node: &mut Arc<Node>, edits: &mut [IndexEdit]) -> Result<usiz
     }
     let leaf = Arc::get_mut(node).expect("exclusive dirty index leaf");
     *leaf.sizes_mut() = None;
-    if replacing {
-        leaf.prepare_lazy_slots();
-    }
-    if let Some(lz) = &mut leaf.lazy {
-        lz.row_set_changed();
+    if replacements == count
+        && let Some(lz) = &mut leaf.lazy
+        && lz.compact
+    {
+        // The slots stay in place, but comparisons and commit must use
+        // the new run keys instead of the packed key section.
+        lz.same_rows = false;
+    } else {
+        leaf.prepare_lazy_slots(replacements != 0);
     }
     let mut start = 0;
     let mut gap = 0;
@@ -3441,9 +3515,11 @@ fn edit_index_leaf(node: &mut Arc<Node>, edits: &mut [IndexEdit]) -> Result<usiz
             let dst = edit.slot - gap;
             leaf.wsum += new.len();
             leaf.weights[dst] = new.len() as u32;
-            leaf.keys[dst] = std::mem::take(new);
+            let key = std::mem::take(new);
             if let Some(lz) = &mut leaf.lazy {
-                lz.at[dst] = -1;
+                lz.replace(dst, &mut leaf.keys, &mut leaf.vals, key, Vec::new());
+            } else {
+                leaf.keys[dst] = key;
             }
         } else {
             gap += 1;

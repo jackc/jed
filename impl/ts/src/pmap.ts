@@ -182,6 +182,9 @@ export type PNode = {
   sameRows?: boolean;
   patchOK?: boolean;
   colDirty?: boolean[];
+  // Packed-array fit proof for replacement-only leaves. Undefined starts
+  // from the page's count, null disables the proof for this generation.
+  arrayElements?: number | null;
   // Deferral (spec/design/deferred-interior.md §9.4): origin is the persisted page a dirty interior
   // replaces one for one in its parent's slot (absent: none -- a split or merge product, or a leaf,
   // whose origin no decision reads), and sameKeys says its separators are still that page's, so only
@@ -233,7 +236,7 @@ export function copyWithChildren(from: PNode, children: Child[]): PNode {
   return copyInterior(from, from.keys, children, true);
 }
 
-// NO_ROW stands in vals for a row a lazy leaf still reads from its page.
+// NO_ROW is the empty value row of a key-only index entry.
 const NO_ROW: Row = Object.freeze([]) as unknown as Row;
 
 // leafLazy turns the lazy dirty-leaf paths on: a leaf edited in place of a Packed leaf keeps its
@@ -583,6 +586,7 @@ export interface LeafSizer {
   // answer and wasLazy says the replaced row is still the page's; remeasure then runs once the row
   // is in place. cloneFacts copies facts for a new generation's copy of the leaf.
   lazyThreshold(n: PNode, bytes: number, limit: number): boolean | undefined;
+  arrayCountAfter(n: PNode, i: number, row: Row, changed: boolean[]): number | null;
   measureLazy(n: PNode, cap: Cap, memo?: CompressMemo | null): unknown;
   refreshLazy(facts: unknown, n: PNode): void;
   frozen(facts: unknown): number;
@@ -806,6 +810,7 @@ function lazyCopy(n: PNode, generation: MutationGeneration, sizer: LeafSizer | n
     sameRows: n.sameRows,
     patchOK: n.patchOK,
     colDirty: n.colDirty?.slice(),
+    arrayElements: n.arrayElements,
     sizes:
       n.sizes !== undefined && sizer !== null
         ? { n: n.sizes.n, facts: sizer.cloneFacts(n.sizes.facts) }
@@ -827,6 +832,7 @@ function trackWeight(n: PNode): void {
 function rowSetChanged(n: PNode, sizer: LeafSizer | null): void {
   n.sameRows = false;
   n.colDirty = undefined;
+  n.arrayElements = undefined;
   const sz = n.sizes;
   if (sz !== undefined && (sizer === null || sizer.frozen(sz.facts) > 0)) n.sizes = undefined;
 }
@@ -841,6 +847,7 @@ function materialize(n: PNode): void {
   n.sameRows = undefined;
   n.patchOK = undefined;
   n.colDirty = undefined;
+  n.arrayElements = undefined;
   n.sizes = undefined; // buildLeaf measures the rows
 }
 
@@ -876,6 +883,9 @@ function replaceRow(
     for (let c = 0; c < changed.length; c++) {
       if (!n.patchOK) changed[c] = true;
       if (changed[c]) dirty[c] = true;
+    }
+    if (sizer !== null && n.arrayElements !== null) {
+      n.arrayElements = n.patchOK && !n.sizes ? sizer.arrayCountAfter(n, i, val, changed) : null;
     }
   } else if (n.patchOK && !edits.rowAllInline(key, val, cap)) {
     n.patchOK = false;
@@ -915,8 +925,12 @@ function payloadAtMost(n: PNode, limit: number, cap: Cap, shape: LeafShape): boo
     const prefix = leafPrefixSaving(count, keyAt(n, 0), keyAt(n, count - 1));
     const fits = sizer.lazyThreshold(n, plain - prefix, limit);
     if (fits !== undefined) {
-      if (leafSizesCheck && fits !== plain - contentSaving(n, cap, shape) <= limit)
-        throw new Error("BUG: lazy leaf threshold disagrees with exact payload");
+      if (leafSizesCheck) {
+        if (fits !== plain - contentSaving(n, cap, shape) <= limit)
+          throw new Error("BUG: lazy leaf threshold disagrees with exact payload");
+        // The check must leave the next edit on the same threshold path.
+        n.sizes = undefined;
+      }
       return fits;
     }
   }
@@ -2310,8 +2324,9 @@ function* nodeInsertSteps(
     if (n.page === 0 && n[mutationOwner] === generation && generation.active) {
       trackWeight(n);
       if (n.lazy && n.keys.length === 0) {
+        // Only slots with a negative lazy index have private keys and rows.
         n.keys = new Array<Uint8Array>(n.lazy.length);
-        n.vals = new Array<Row>(n.lazy.length).fill(NO_ROW);
+        n.vals = new Array<Row>(n.lazy.length);
       }
       if (found) {
         ctx.replaced = true;
@@ -2536,10 +2551,12 @@ function editIndexLeaf(
   trackWeight(n);
   n.sizes = undefined;
   if (n.lazy !== undefined) {
+    // Even a replacements-only group changes the keys. Rebuild the
+    // key section at commit and borrow only untouched slots.
     rowSetChanged(n, shape.sizer);
     if (!n.keys.length && run.deleted < run.count) {
       n.keys = new Array<Uint8Array>(n.lazy.length);
-      n.vals = new Array<Row>(n.lazy.length).fill(NO_ROW);
+      n.vals = new Array<Row>(n.lazy.length);
     }
   }
   // Shift each untouched stretch at most once. An index record has no

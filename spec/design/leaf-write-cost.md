@@ -975,6 +975,25 @@ prefix saving computed from the current endpoints.
   of untouched integer regions. Changed regions can always use their plain
   encoding. Ignoring their savings and all other column savings gives an
   upper bound. If this fits, skip the full overflow measurement.
+- On a leaf with fixed-length keys and one variable column stored as
+  a typed array, the replacement test can also use the packed region.
+  Keep the original row order and require inline records. The count
+  directory gives the original total number of elements. Subtract the
+  previous count and add the new count for each replacement, treating
+  NULL and empty arrays as zero. A replacement must still qualify for
+  typed encoding. Use the original base and bit width to bound the
+  unsigned element range and include the new elements in that bound.
+  If an interval could wrap at the element width, allow the full range
+  or decline the proof. Removing an extreme can only narrow the range.
+  For N rows, W-byte elements, E current elements and an upper bound B
+  on the required bits, the typed region costs at most
+  `N + W + 1 + ceil(E * B / 8)` bytes excluding the tag. Equivalently,
+  if the original width still suffices, add at most
+  `ceil((E - original_E) * B / 8)` to the old packed size.
+  Compare this with the plain region size from the current record
+  weights and directories. Use the smaller upper bound. Discard this
+  proof on any change to the set of rows, an unsupported replacement
+  or a missing prior count. Never use it as the exact encoded size.
 - For a deletion leaving only unmodified records from the packed page,
   allow each offset-encoded column to save its entire slot array. For a
   dictionary column on an original page of at most 256 records, allow the
@@ -1027,7 +1046,13 @@ need private keys for inserted and replaced records only. Recover the full
 logical keys for serialization, splits, merges and detaching from the page.
 For a leaf with only deletions, the surviving record numbers and weights
 suffice. Use the length of that map for cardinality, including at commit.
-Allocate parallel key and row vectors on the first insert or replacement.
+While only replacing rows, a writer can keep compact private slots
+for those replacements and use the existing record map to find them.
+Repeated writes to a slot replace its private value. Snapshots retain
+their own mapping and values. Readers, sizing and commit must all see
+the same logical row order. Restore ordinary parallel slots before an
+edit that changes the row set, or decode the logical rows directly for
+a split or merge. A core can also use sparse arrays indexed by row.
 A page reference lasts as long as any borrowed record, including in an
 earlier writer generation. Nothing in this representation changes page
 contents, size decisions or the logical storage charges.

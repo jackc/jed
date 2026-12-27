@@ -2694,6 +2694,9 @@ matches of one tag (`gin_delete_tag`). The latter revisits leaves and
 edits thousands of postings. `gin_update_pk` exercises removal and
 reinsertion on a single row. `gin_update_tag` uses the one-tag deletion's
 bindings and replaces each matching array with two new tags.
+`gin_update_same` repeats the selection but assigns each array to itself.
+It still writes the table row and computes both term sets. No posting
+should move.
 `gin_insert_batch` adds 1,024 rows to an existing index, both extending
 posting lists and creating new ones. Compare these larger writes with
 the primary-key cases to distinguish batched maintenance from per-row
@@ -2712,6 +2715,11 @@ rows, one in every 32, from a scratch table of packed integer arrays.
 Only the latter builds a GIN index. The first measures the scan and
 base-table edits, including space checks on the surviving leaf records.
 The second adds the work of maintaining the posting lists.
+`array_replace_sparse` and `gin_update_sparse` use the same two tables
+to replace three-element arrays with two-element arrays. Both retain
+the first term and add a term absent from the original data, still
+within the original nine-bit offset range. Compare them to separate
+the work of changing packed table rows from GIN maintenance.
 `array_update_sparse` adds an integer score and increments it on
 the same subset, preserving the array payload. `array_delete_miss`
 tests every score on that table and matches none. It isolates the

@@ -52,6 +52,17 @@ func (n *pnode) applyIndexEdits(edits []indexEdit, removed int) {
 	n.closeGap()
 	n.trackWeight()
 	n.sizes = nil
+	if removed == 0 && n.compactSlots {
+		// Slot numbers survive but keys change. At commit the original
+		// key section must be rebuilt from the current run keys.
+		n.sameRows = false
+		for _, e := range edits {
+			n.wsum += len(e.next) - int(n.weights[e.slot])
+			n.weights[e.slot] = uint32(len(e.next))
+			n.putPrivate(e.slot, e.next, nil)
+		}
+		return
+	}
 	if n.lazyBase != nil {
 		n.rowSetChanged()
 		if n.keys == nil && removed < len(edits) {

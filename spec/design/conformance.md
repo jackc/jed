@@ -763,6 +763,13 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   with the generated model, including payloads outside the predicate.
   Probe shared and singleton terms on both tables to detect stale or
   missing postings after gaps and rebalances ([gin.md §5.2](gin.md)).
+  **gin_packed_update** — replace scattered arrays selected by a GIN
+  term, retaining a shared term and adding a duplicate. Assign each
+  changed array to itself. Then shorten the arrays and delete a neighboring
+  original row in the same statement. Finally widen one array. Compare
+  covering postings with wrapped full scans and check the stored rows
+  against the generated model in memory and after reopening on disk
+  ([leaf-write-cost.md §10](leaf-write-cost.md)).
   **gin_stats** — compare a bound array with the same predicate over a wrapped
   column before and after ANALYZE. A common tag makes the full posting gather
   expensive for a short prefix and worthwhile for a deep offset. Check both
