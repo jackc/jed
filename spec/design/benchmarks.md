@@ -2674,6 +2674,13 @@ Scratch database cleanup must follow session and database shutdown. In particula
 the page service may need its listening socket to wake the accept loop during
 shutdown. Keep the temporary directory alive until these handles have closed.
 
+**GIN controls.** Compare `gin_contains` (two-term intersection),
+`gin_overlaps` (ordered union), and `gin_member` (one posting list) with
+`gin_overlaps_recheck`. The last query projects the stored array length
+alongside the id, requiring a table lookup. The other three can answer
+directly from posting keys. Keep the seeds, driver, cost limits and
+verification prefixes fixed when comparing versions.
+
 **Aggregate controls.** Use `int_array_unnest_scan` and `int_array_unnest_mixed`
 to exercise a lateral array source with a simple fold and then with multiple
 accumulators including exact SUM. Compare `int_array_cardinality_scan` with
@@ -4817,7 +4824,8 @@ and physical path. A two-byte integer control requires a packed reduction on
 rows. Also require 1,000 hash probes and an ordered index join stopping after
 ten outer rows in the corresponding controls.
 
-The mixed cardinality control must reduce all 200,000 packed array
+The indexed overlap control must use a covering scan with zero
+materialized input rows. The mixed cardinality control must reduce all 200,000 packed array
 lengths with zero materialized input rows. Include `control_win_spool`
 in the cross-core comparison so a misplaced final sort charge cannot
 hide behind identical statement totals.

@@ -52,7 +52,7 @@ GIN bound: using p6b_g_tags; touched=2
 1
 36
 
-# cost: 93
+# cost: 7
 query I nosort
 SELECT id FROM p6b_g WHERE tags && ARRAY[1] ORDER BY id
 ----

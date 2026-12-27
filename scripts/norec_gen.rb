@@ -340,6 +340,7 @@
 #              mixing a term in every row, frequent, rare, and absent terms reads only the shortest
 #              posting list whole and probes the rest leaf by leaf; the equivalent `Q <@ COALESCE(tags, tags)` is NOT
 #              GIN-accelerated (full scan). Both must return the by-construction count and id sum.
+#              Compare covered key windows for @>, && and = ANY with a forced table recheck.
 #   gin_runs — GIN posting runs under churn (gin.md §4.5): a scattered load then DELETE/UPDATE/INSERT
 #              batches; `@>` / `&&` / `= ANY` through the maintained runs vs `<@` full scans, against
 #              by-construction counts and sums.
@@ -798,7 +799,9 @@ GIN_JSONB_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan
                    types.jsonb types.json_casts func.jsonb_contains cast.operator].freeze
 GIN_SKIP_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan dml.insert
                   dml.insert_select query.select query.aggregates query.set_returning types.i64
-                  types.array func.array_containment expr.arithmetic cast.operator].freeze
+                  types.array func.array_containment expr.arithmetic cast.operator query.gin_any_eq
+                  func.array_quantified func.array query.logical_connectives query.comparison_order
+                  query.order_by query.limit query.offset resource.cost_limit].freeze
 GIN_TEXT_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_any_eq
                   query.gin_element_types query.gin_text_elements dml.insert dml.insert_multi_row
                   query.select query.order_by types.i32 types.text types.array func.array
@@ -4703,6 +4706,23 @@ def gen_gin_skip(seed)
     q(out, "II", "SELECT count(*), sum(id) FROM t WHERE tags @> #{arr}", exp)
     out << "# full scan (Q <@ COALESCE(col, col) is the same predicate; the wrapped column defeats the GIN bound) — MUST match"
     q(out, "II", "SELECT count(*), sum(id) FROM t WHERE #{arr} <@ COALESCE(tags, tags)", exp)
+  end
+  # The extra conjunct is true for every match, but needs the table row.
+  # Check the signed key order after taking a window from the postings.
+  x = rng.rand(1...a)
+  y = rng.rand(0...b) + 1000
+  [
+    ["'{0,#{x}}'::i64[] <@ tags", ->(t) { t.include?(x) }],
+    ["tags && '{#{x},#{y}}'::i64[]", ->(t) { t.include?(x) || t.include?(y) }],
+    ["#{y} = ANY(tags)", ->(t) { t.include?(y) }]
+  ].each do |predicate, matches|
+    hits = (1..n).select { |g| matches.call(tags.call(g)) }
+    offset = rng.rand(0..5)
+    expected = hits.reverse.drop(offset).first(13).map(&:to_s)
+    ["", " AND cardinality(tags) > 0"].each do |extra|
+      out << "# max_cost: 1000000"
+      q(out, "I", "SELECT id FROM t WHERE #{predicate}#{extra} ORDER BY id DESC LIMIT 13 OFFSET #{offset}", expected)
+    end
   end
   out.join("\n") + "\n"
 end

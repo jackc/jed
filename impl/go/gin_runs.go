@@ -82,6 +82,17 @@ func ginEncodeRun(term []byte, keys [][]byte) []byte {
 // ginDecodeRun is the ascending storage keys of a run key whose term is termLen bytes long. A
 // malformed run is XX001.
 func ginDecodeRun(termLen int, run []byte) ([][]byte, error) {
+	var d ginRunDecoder
+	return d.appendRun(nil, termLen, run)
+}
+
+// Postings read together share backing bytes. The decoder can reset its
+// scratch between probes once no decoded key is retained.
+type ginRunDecoder struct {
+	buf []byte
+}
+
+func (d *ginRunDecoder) appendRun(keys [][]byte, termLen int, run []byte) ([][]byte, error) {
 	n := len(run)
 	if n < termLen+3 {
 		return nil, ginRunCorrupt()
@@ -94,7 +105,7 @@ func ginDecodeRun(termLen int, run []byte) ([][]byte, error) {
 	}
 	last := run[termLen:lastEnd]
 	body := run[lastEnd:bodyEnd]
-	var keys [][]byte
+	start := len(keys)
 	at := 0
 	for at < len(body) {
 		shared, err := ginReadVarint(body, &at)
@@ -106,23 +117,30 @@ func ginDecodeRun(termLen int, run []byte) ([][]byte, error) {
 			return nil, err
 		}
 		prev := last
-		if len(keys) > 0 {
+		if len(keys) > start {
 			prev = keys[len(keys)-1]
 		}
 		if shared > len(prev) || at+suffix > len(body) || shared+suffix == 0 {
 			return nil, ginRunCorrupt()
 		}
-		key := append(append([]byte{}, prev[:shared]...), body[at:at+suffix]...)
+		key := d.copyKey(prev[:shared], body[at:at+suffix])
 		at += suffix
-		if len(keys) > 0 && bytes.Compare(keys[len(keys)-1], key) >= 0 {
+		if len(keys) > start && bytes.Compare(keys[len(keys)-1], key) >= 0 {
 			return nil, ginRunCorrupt()
 		}
 		keys = append(keys, key)
 	}
-	if len(keys) > 0 && bytes.Compare(keys[len(keys)-1], last) >= 0 {
+	if len(keys) > start && bytes.Compare(keys[len(keys)-1], last) >= 0 {
 		return nil, ginRunCorrupt()
 	}
-	return append(keys, append([]byte{}, last...)), nil
+	return append(keys, d.copyKey(nil, last)), nil
+}
+
+func (d *ginRunDecoder) copyKey(prefix, suffix []byte) []byte {
+	start := len(d.buf)
+	d.buf = append(d.buf, prefix...)
+	d.buf = append(d.buf, suffix...)
+	return d.buf[start:len(d.buf):len(d.buf)]
 }
 
 // ginPackRuns is the runs of term over ascending, distinct keys, packed greedily: a run takes each

@@ -38,6 +38,57 @@ struct StreamingActual {
     output: i64,
 }
 
+/// A GIN bound proves the entire filter only for these lossless integer
+/// array strategies with no other expression work (gin.md §6). A single
+/// projected integer primary key is then the posting suffix itself.
+fn gin_integer_cover(
+    plan: &SelectPlan,
+    table: &Table,
+    gb: &GinBound,
+    operand: &RExpr,
+    params: &[Value],
+) -> Option<ScalarType> {
+    let pk = table.primary_key_index()?;
+    let Type::Scalar(ty) = table.columns[pk].ty else {
+        return None;
+    };
+    if plan.distinct
+        || plan.distinct_on != 0
+        || !matches!(plan.projections.as_slice(), [RExpr::Column(c)] if *c == pk)
+        || !ty.is_integer()
+        || !gb.or_arms.is_empty()
+        || !gb.and_cols.is_empty()
+        || gb.opclass != GinOpclass::Array
+        || !table.columns[gb.col_global]
+            .ty
+            .array_element()
+            .is_some_and(Type::is_integer)
+    {
+        return None;
+    }
+    let integer = |expr: &RExpr| {
+        let index = match expr {
+            RExpr::ConstInt(..) | RExpr::ConstNull => return true,
+            RExpr::Param(i) => *i,
+            _ => match plain_parameter_cast(expr) {
+                Some((i, target)) if target.is_integer() => i,
+                _ => return false,
+            },
+        };
+        matches!(params.get(index), Some(Value::Int(_) | Value::Null))
+    };
+    let exact = match (gb.strategy, plan.filter.get()?) {
+        (GinStrategy::Member, RExpr::Quantified { .. }) => integer(operand),
+        (GinStrategy::Contains | GinStrategy::Overlaps, RExpr::ArrayFunc { .. }) => match operand {
+            RExpr::ConstArray(_) | RExpr::Param(_) => true,
+            RExpr::Array { elems, nested, .. } => !*nested && elems.iter().all(integer),
+            _ => false,
+        },
+        _ => false,
+    };
+    exact.then_some(ty)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_streaming_row(
     store: &TableStore,
@@ -246,6 +297,7 @@ impl Engine {
         let can_pull = plan.limit != Some(0);
         let profile_start = meter.accrued;
         let mut actual = StreamingActual::default();
+        let mut gin_covering = false;
         let mut ahead =
             ReadAhead::for_site(plan.filter.get(), &plan.projections, self.host_registry());
 
@@ -447,50 +499,87 @@ impl Engine {
                     .filter
                     .get()
                     .and_then(|filter| gin_bound_query(filter, gb));
-                let (mut candidates, (pages, slabs, _)) = snap.gin_bound_rows(
-                    &plan.rels[0].table_name,
-                    gb,
-                    query,
-                    &[],
-                    env,
-                    meter,
-                    &plan.rel_masks[0],
-                    true,
-                )?;
-                meter.charge_block(pages, slabs);
-                if can_pull {
-                    if plan.phys.pk_reverse {
-                        candidates.reverse();
+                let name = &plan.rels[0].table_name;
+                let postings = snap.gin_postings(name, gb, query, &[], env, meter)?;
+                let mut visit = |row: &Row, meter: &mut Meter, guarded| {
+                    process_streaming_row(
+                        store,
+                        row,
+                        plan,
+                        env,
+                        meter,
+                        offset,
+                        &mut passed,
+                        &mut seen,
+                        &mut out,
+                        &mut actual,
+                        guarded,
+                        None,
+                    )
+                };
+                if let Some((mut keys, pages)) = postings {
+                    meter.charge_block(pages, 0);
+                    let cover = query.and_then(|operand| {
+                        gin_integer_cover(plan, snap.table(name)?, gb, operand, params)
+                    });
+                    gin_covering = cover.is_some() && !keys.is_empty();
+                    if can_pull && plan.phys.pk_reverse {
+                        keys.reverse();
                     }
-                    for (key, candidate) in candidates {
-                        meter.checkpoint()?;
-                        let row = if candidate.is_empty() {
+                    if can_pull && let Some(ty) = cover {
+                        for key in keys {
+                            meter.checkpoint()?;
+                            if key.len() != ty.width_bytes() {
+                                return Err(EngineError::data_corrupted(
+                                    "a GIN posting run is malformed",
+                                ));
+                            }
+                            meter.charge(COSTS.storage_row_read);
+                            actual.visited += 1;
+                            actual.kept += 1;
+                            passed += 1;
+                            if passed <= offset {
+                                continue;
+                            }
+                            meter.charge(COSTS.row_produced);
+                            actual.output += COSTS.row_produced;
+                            meter.guard()?; // bare column evaluation
+                            let projected = vec![Value::Int(crate::encoding::decode_int(ty, &key))];
+                            meter.admit_row(&projected)?;
+                            out.push(projected);
+                            if plan.limit.is_some_and(|n| out.len() as i64 >= n) {
+                                break;
+                            }
+                        }
+                    } else if can_pull {
+                        for key in keys {
+                            meter.checkpoint()?;
                             let (row, pages, slabs) =
                                 store.get_with_units_touched(&key, &plan.rel_masks[0])?;
                             meter.charge_fetch_block(pages, slabs, 1);
-                            row.ok_or_else(|| {
+                            let row = row.ok_or_else(|| {
                                 crate::error::EngineError::data_corrupted(
                                     "a GIN entry references a stored row",
                                 )
-                            })?
-                        } else {
-                            candidate
-                        };
-                        if !process_streaming_row(
-                            store,
-                            &row,
-                            plan,
-                            env,
-                            meter,
-                            offset,
-                            &mut passed,
-                            &mut seen,
-                            &mut out,
-                            &mut actual,
-                            true,
-                            None,
-                        )? {
-                            break;
+                            })?;
+                            if !visit(&row, meter, true)? {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    // Empty containment and similar full-scan fallbacks
+                    // must still evaluate the original predicate.
+                    let (mut rows, pages, slabs) = store.scan_with_units(&plan.rel_masks[0])?;
+                    meter.charge_block(pages, slabs);
+                    if can_pull {
+                        if plan.phys.pk_reverse {
+                            rows.reverse();
+                        }
+                        for (_, row) in rows {
+                            if !visit(&row, meter, false)? {
+                                break;
+                            }
                         }
                     }
                 }
@@ -554,9 +643,15 @@ impl Engine {
             let label = match &plan.phys.rel_bounds[0] {
                 None => "scan/stream",
                 Some(ScanBound::Pk(_) | ScanBound::PkSet(_)) => "scan/range",
+                Some(ScanBound::Gin(_)) if gin_covering => "scan/covering",
                 Some(_) => "scan/index",
             };
-            log.record(label, actual.visited as i64, actual.visited as i64, -1);
+            let materialized = if gin_covering {
+                0
+            } else {
+                actual.visited as i64
+            };
+            log.record(label, actual.visited as i64, materialized, -1);
         }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let total = meter.accrued - profile_start;
@@ -3031,7 +3126,6 @@ impl Engine {
                         &env,
                         meter,
                         &plan.rel_masks[ri],
-                        false,
                     )?;
                     // SELECT discards the storage keys (UPDATE/DELETE keep them — gin.md §6).
                     (pairs.into_iter().map(|(_, v)| v).collect(), units)

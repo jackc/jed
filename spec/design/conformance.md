@@ -730,6 +730,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   or reversed opclass operators full-scans, and both must reach the same end state;
   **gin_inl** — a GIN `@>` query from an earlier sibling is compared with the equivalent reversed
   `<@` spelling that defeats the sibling bound, including NULL/empty query arrays;
+  **gin_skip** — compare posting intersections with a full scan, then take descending
+  key windows through containment, overlap and membership. Adding `AND cardinality(tags) > 0`
+  forces a table recheck without changing any of these nonempty matches.
   **gin_or** — a GIN disjunction (`tags IN (Q1, Q2)`, an `OR` of `@>`/`&&`/`= ANY` arms) is compared
   with the same predicate with one arm spelled `NOT (tags <> Q)` / `Q <@ tags`, which no GIN
   strategy matches, so the `OR` full scans (gin.md §6.3);

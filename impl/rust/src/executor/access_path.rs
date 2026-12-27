@@ -225,7 +225,7 @@ impl Engine {
             }
             Some(ScanBound::Gin(gb)) => {
                 let query = filter.and_then(|f| gin_bound_query(f, gb));
-                snap.gin_bound_rows(table_name, gb, query, &[], env, meter, mask, false)?
+                snap.gin_bound_rows(table_name, gb, query, &[], env, meter, mask)?
             }
             Some(ScanBound::Gist(gb)) => {
                 let queries = match filter {
@@ -277,26 +277,10 @@ impl Snapshot {
         &store.col_types()[cols[tag.map_or(0, usize::from)]]
     }
 
-    /// Execute a GIN-bounded scan (spec/design/gin.md §6, cost.md §3). Evaluates the
-    /// query operand, extracts its terms + mode via the `array_ops` opclass (an array for `@>`/`&&`;
-    /// a single scalar term for `= ANY` — `Member`; the array's distinct non-NULL terms for `=` —
-    /// `Equal`), gathers each term's posting list (a prefix range scan of the GIN entry tree),
-    /// combines them by mode (`@>`, `= ANY`, and `=` → intersection, `&&` → union) into the
-    /// candidate storage-key set, and point-looks-up each candidate in storage-key order. The
-    /// original predicate stays the residual WHERE filter (re-applied downstream), so the result is
-    /// always correct — the bound only narrows which rows are fetched. Returns the candidate rows +
-    /// the scan's up-front units `(pages, slabs, fetches)` (entry-tree overlap nodes per term + each
-    /// candidate's table point-lookup); `gin_entry` (per posting entry visited) is charged on
-    /// `meter` directly. Degenerate constant queries (gin.md §6): a NULL `Q`, an `@>` whose `Q`
-    /// holds a NULL element, an `&&` with no non-NULL term, and a NULL `= ANY` scalar are provably
-    /// empty (read nothing); `@> '{}'` and array `=` with no non-NULL term fall back to the full scan.
-    ///
-    /// Gathers the scan's scan's candidate rows as `(storage_key, row)` pairs (the candidate
-    /// set *is* the storage keys), with the up-front `(page_read nodes, value_decompress slabs)`
-    /// block. SELECT drops the keys; UPDATE/DELETE keep them to rewrite/remove the rows
-    /// (gin.md §6). `gin_entry` is charged inside (during the gather); the caller charges the
-    /// returned block.
-    pub(crate) fn gin_bound_rows(
+    /// Extract and gather GIN postings (gin.md §6). A missing list requests
+    /// a full scan, distinct from an empty list. Streaming SELECT can consume
+    /// the storage keys directly, while mutations and joins need the rows.
+    pub(super) fn gin_postings(
         &self,
         table_name: &str,
         gb: &GinBound,
@@ -304,15 +288,13 @@ impl Snapshot {
         query_row: &[Value],
         env: &EvalEnv,
         meter: &mut Meter,
-        mask: &[bool],
-        keys_only: bool,
-    ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
+    ) -> Result<Option<(Vec<PostingKey>, usize)>> {
         let store = self.store(table_name);
         // Extract the query's distinct terms. This (the opclass `extract_query_terms`) is a pure
         // planning step, NOT metered (cost.md §3) — evaluate `Q` on a scratch meter.
         // `query_row` is empty for a constant bound and the combined left row for a sibling INL.
         let Some(query) = query else {
-            return Ok((Vec::new(), (0, 0, 0)));
+            return Ok(Some((Vec::new(), 0)));
         };
         // A disjunctive bound's query is its `OR` node (gin.md §6.3): every arm's operand is
         // extracted, in source order, before any posting list is read.
@@ -327,7 +309,7 @@ impl Snapshot {
                 let ct = self.gin_key_col_type(store, table_name, &col.name_key, col.tag);
                 match gin_query_terms(&col.opclass, ct, strategy, &qv)? {
                     // One provably-empty column empties the whole conjunction.
-                    GinQuery::Empty => return Ok((Vec::new(), (0, 0, 0))),
+                    GinQuery::Empty => return Ok(Some((Vec::new(), 0))),
                     // Rows the index cannot enumerate: this column bounds nothing (the residual
                     // filter applies it).
                     GinQuery::FullScan => {}
@@ -349,14 +331,12 @@ impl Snapshot {
                 }
             }
             if trees.is_empty() {
-                let (entries, pages, slabs) = store.scan_with_units(mask)?;
-                return Ok((entries, (pages, slabs, 0)));
+                return Ok(None);
             }
             let tree = GinTree::and_of(trees);
-            let mut gather = GinGather::default();
+            let mut gather = GinGather::new(meter);
             let candidates = gather.eval(self.index_store(&gb.name_key), &tree)?;
-            meter.charge(COSTS.gin_entry * gather.entries as i64);
-            return self.gin_fetch_candidates(store, candidates, gather.pages, mask, keys_only);
+            return Ok(Some((candidates, gather.finish())));
         }
         // Each arm gathers through its own (index, column) — several for a multi-arm bound.
         let single;
@@ -396,8 +376,7 @@ impl Snapshot {
                 // let the residual filter keep the right ones (gin.md §6 / §2.1). One such arm makes
                 // the whole disjunction fall back.
                 GinQuery::FullScan => {
-                    let (entries, pages, slabs) = store.scan_with_units(mask)?;
-                    return Ok((entries, (pages, slabs, 0)));
+                    return Ok(None);
                 }
                 GinQuery::Terms(terms) => queries.push((
                     arm.name_key.as_str(),
@@ -426,10 +405,10 @@ impl Snapshot {
         // `array_ops` element key is fixed-width or terminated (text, §4.2), a `jsonb_ops` term is a
         // flag byte plus a fixed or terminated body (§4.1) — so the range holds exactly this term's entries
         // and the storage key is the suffix after the term's own length.
-        let mut gather = GinGather::default();
+        let mut gather = GinGather::new(meter);
         // The candidate storage keys, in ascending byte (= storage-key) order, so the point lookups
         // and the emitted rows follow storage order exactly as a full scan would (gin.md §6/§8).
-        let candidates: Vec<Vec<u8>> = if queries.len() == 1 {
+        let candidates = if queries.len() == 1 {
             gather.eval(self.index_store(queries[0].0), &queries[0].1)?
         } else {
             // A disjunction: each arm's candidates in source order, unioned (gin.md §6.3).
@@ -439,34 +418,38 @@ impl Snapshot {
             }
             union.into_iter().collect()
         };
-        meter.charge(COSTS.gin_entry * gather.entries as i64);
-        self.gin_fetch_candidates(store, candidates, gather.pages, mask, keys_only)
+        Ok(Some((candidates, gather.finish())))
     }
 
     /// Point-look-up a GIN gather's candidates in storage-key order (gin.md §6 step 4), adding each
     /// lookup's nodes to the gather's `pages`.
-    fn gin_fetch_candidates(
+    pub(crate) fn gin_bound_rows(
         &self,
-        store: &TableStore,
-        candidates: Vec<Vec<u8>>,
-        mut pages: usize,
+        table_name: &str,
+        gb: &GinBound,
+        query: Option<&RExpr>,
+        query_row: &[Value],
+        env: &EvalEnv,
+        meter: &mut Meter,
         mask: &[bool],
-        keys_only: bool,
     ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
+        let store = self.store(table_name);
+        let Some((candidates, mut pages)) =
+            self.gin_postings(table_name, gb, query, query_row, env, meter)?
+        else {
+            let (rows, pages, slabs) = store.scan_with_units(mask)?;
+            return Ok((rows, (pages, slabs, 0)));
+        };
         let mut slabs = 0usize;
         let mut fetches = 0usize;
         let mut rows = Vec::with_capacity(candidates.len());
         for key in candidates {
-            if keys_only {
-                rows.push((key, Vec::new()));
-                continue;
-            }
             let (row, n, s) = store.get_with_units(&key, mask)?;
             pages += n;
             slabs += s;
             fetches += 1;
             rows.push((
-                key,
+                key.into_bytes(),
                 row.ok_or_else(|| {
                     crate::error::EngineError::data_corrupted("a GIN entry references a stored row")
                 })?,
@@ -690,14 +673,119 @@ pub(crate) fn index_store_bound_entries(
     Ok((rows, (pages, slabs, fetches)))
 }
 
-/// The posting reads of one GIN gather and their units: `page_read` nodes and `gin_entry` entries.
-#[derive(Default)]
-struct GinGather {
-    pages: usize,
-    entries: usize,
+/// The encoded PK in a posting. Integer PKs and synthetic row IDs fit
+/// inline, keeping merges and the common covering path allocation-free
+/// per key. All comparisons are over the original storage bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum PostingKey {
+    Inline([u8; 8], u8),
+    Long(Box<[u8]>),
 }
 
-impl GinGather {
+impl PostingKey {
+    fn new(key: &[u8]) -> Self {
+        if key.len() > 8 {
+            return Self::Long(key.into());
+        }
+        let mut bytes = [0; 8];
+        bytes[..key.len()].copy_from_slice(key);
+        Self::Inline(bytes, key.len() as u8)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Inline(bytes, len) => bytes[..usize::from(len)].to_vec(),
+            Self::Long(bytes) => bytes.into_vec(),
+        }
+    }
+}
+
+impl std::ops::Deref for PostingKey {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes, len) => &bytes[..usize::from(*len)],
+            Self::Long(bytes) => bytes,
+        }
+    }
+}
+
+impl Ord for PostingKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self[..].cmp(&other[..])
+    }
+}
+
+impl PartialOrd for PostingKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Merge two ordered posting lists, emitting keys shared by both once.
+fn merge_postings(left: Vec<PostingKey>, right: Vec<PostingKey>) -> Vec<PostingKey> {
+    let mut union = Vec::with_capacity(left.len() + right.len());
+    let mut left = left.into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        match a.cmp(b) {
+            std::cmp::Ordering::Less => union.push(left.next().unwrap()),
+            std::cmp::Ordering::Greater => union.push(right.next().unwrap()),
+            std::cmp::Ordering::Equal => {
+                union.push(left.next().unwrap());
+                right.next();
+            }
+        }
+    }
+    union.extend(left);
+    union.extend(right);
+    union
+}
+
+struct GinGather<'a> {
+    pages: usize,
+    pending: i64,
+    meter: &'a mut Meter,
+    scratch: Vec<u8>,
+}
+
+impl<'a> GinGather<'a> {
+    fn new(meter: &'a mut Meter) -> Self {
+        Self {
+            pages: 0,
+            pending: 0,
+            meter,
+            scratch: Vec::new(),
+        }
+    }
+
+    // Check the cumulative debit after each run and before each group of
+    // probes, even when the gather ultimately emits no candidates.
+    fn account(&mut self, n: usize) -> Result<()> {
+        self.pending = self
+            .pending
+            .saturating_add(COSTS.gin_entry.saturating_mul(n as i64));
+        if self.meter.pending_trips(self.pending) {
+            self.meter.charge(self.pending);
+            self.meter.guard()?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> usize {
+        self.meter.charge(self.pending);
+        self.pages
+    }
+
+    fn append_run(&mut self, term_len: usize, run: &[u8], out: &mut Vec<PostingKey>) -> Result<()> {
+        let start = out.len();
+        crate::gin_runs::visit_run(term_len, run, &mut self.scratch, &mut |key| {
+            out.push(PostingKey::new(key))
+        })?;
+        self.account(out.len() - start)
+    }
+
     /// The posting range of `term`: every entry `term ‖ storage_key` (gin.md §4).
     fn posting_bound(term: &[u8]) -> KeyBound {
         KeyBound {
@@ -710,14 +798,18 @@ impl GinGather {
 
     /// Read `bound` of the entry tree, charging its overlap nodes and entries, and return the
     /// storage keys of its entries (the suffix after the term) in ascending order.
-    fn read(&mut self, istore: &TableStore, bound: &KeyBound, term: &[u8]) -> Result<Vec<Vec<u8>>> {
-        let (es, p, _) = istore.range_scan_with_units(bound, &[])?;
-        self.pages += p;
+    fn read(
+        &mut self,
+        istore: &TableStore,
+        bound: &KeyBound,
+        term: &[u8],
+    ) -> Result<Vec<PostingKey>> {
+        self.pages += istore.overlap_node_count(bound);
         let mut keys = Vec::new();
-        for (run, _) in es {
-            keys.extend(crate::gin_runs::decode_run(term.len(), &run)?);
-        }
-        self.entries += keys.len();
+        istore.scan_range(bound, &mut |run, _| {
+            self.append_run(term.len(), run, &mut keys)?;
+            Ok(true)
+        })?;
         Ok(keys)
     }
 
@@ -728,10 +820,18 @@ impl GinGather {
     /// survives. Mode ALL is an `And` of terms and mode ANY an `Or`, so `= ANY` and `?` (one term) read
     /// that lone list, array `=` gathers the same superset as `@>` (the residual `=` makes it exact),
     /// and the `jsonb_ops` gathers are supersets the residual rechecks (§2.1).
-    fn eval(&mut self, istore: &TableStore, tree: &GinTree) -> Result<Vec<Vec<u8>>> {
+    fn eval(&mut self, istore: &TableStore, tree: &GinTree) -> Result<Vec<PostingKey>> {
         match tree {
             GinTree::Term(term) => self.posting_list(istore, term),
             GinTree::Or(leaves, rest) => {
+                if rest.is_empty()
+                    && let [a, b] = leaves.as_slice()
+                {
+                    return Ok(merge_postings(
+                        self.posting_list(istore, a)?,
+                        self.posting_list(istore, b)?,
+                    ));
+                }
                 let mut union = BTreeSet::new();
                 for term in leaves {
                     union.extend(self.posting_list(istore, term)?);
@@ -755,7 +855,8 @@ impl GinGather {
                     if candidates.is_empty() {
                         break;
                     }
-                    let found: BTreeSet<Vec<u8>> = self.eval(istore, child)?.into_iter().collect();
+                    let found: BTreeSet<PostingKey> =
+                        self.eval(istore, child)?.into_iter().collect();
                     candidates.retain(|key| found.contains(key));
                 }
                 Ok(candidates)
@@ -764,7 +865,7 @@ impl GinGather {
     }
 
     /// A term's whole posting list (a prefix range scan).
-    fn posting_list(&mut self, istore: &TableStore, term: &[u8]) -> Result<Vec<Vec<u8>>> {
+    fn posting_list(&mut self, istore: &TableStore, term: &[u8]) -> Result<Vec<PostingKey>> {
         self.read(istore, &Self::posting_bound(term), term)
     }
 
@@ -774,7 +875,7 @@ impl GinGather {
     /// probe keys fall in one leaf — each charging its root-to-leaf path once and one `gin_entry` per
     /// step of the cheaper leaf-local match (gin.md §6.2). Stops once no candidate survives. The spans and the grouping read only the
     /// resident skeleton and are unmetered.
-    fn intersect(&mut self, istore: &TableStore, terms: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
+    fn intersect(&mut self, istore: &TableStore, terms: Vec<Vec<u8>>) -> Result<Vec<PostingKey>> {
         let height = istore.height();
         if terms.len() < 2 {
             return match terms.first() {
@@ -807,9 +908,8 @@ impl GinGather {
             Some(runs) => {
                 let mut keys = Vec::new();
                 for run in &runs {
-                    keys.extend(crate::gin_runs::decode_run(driver.len(), run)?);
+                    self.append_run(driver.len(), run, &mut keys)?;
                 }
-                self.entries += keys.len();
                 keys
             }
             None => self.posting_list(istore, &driver)?,
@@ -830,13 +930,26 @@ impl GinGather {
             let mut i = 0;
             while i < candidates.len() {
                 let first = probe(&term, &candidates[i]);
-                let mut j = i;
-                while j + 1 < candidates.len()
-                    && istore
-                        .overlap_node_count(&span(first.clone(), probe(&term, &candidates[j + 1])))
+                // The same-leaf predicate is monotone in the upper key.
+                // Exponential search keeps isolated probes cheap too.
+                let shares = |j: usize| {
+                    istore.overlap_node_count(&span(first.clone(), probe(&term, &candidates[j])))
                         == height
-                {
-                    j += 1;
+                };
+                let mut j = i;
+                let mut stop = i + 1;
+                while stop < candidates.len() && shares(stop) {
+                    j = stop;
+                    stop = i + (stop - i) * 2;
+                }
+                stop = stop.min(candidates.len());
+                while j + 1 < stop {
+                    let mid = j + (stop - j) / 2;
+                    if shares(mid) {
+                        j = mid;
+                    } else {
+                        stop = mid;
+                    }
                 }
                 // One leaf: the runs from `term ‖ c_i` through the run holding (or following) `c_j`
                 // — the first run past `term ‖ c_j` (gin.md §4.5/§6.2). The group charges the nodes
@@ -845,6 +958,7 @@ impl GinGather {
                 // storage keys — one `gin_entry` per step.
                 let last = probe(&term, &candidates[j]);
                 let group = &candidates[i..=j];
+                self.account(group.len())?;
                 // The run past `term ‖ c_j` ends the charged range; membership is found by a lookup
                 // per candidate when the group is small, else by one scan of the group's runs — the
                 // same answer and charges either way.
@@ -854,7 +968,6 @@ impl GinGather {
                     probe_group_scan(istore, &term, group, &first, &last)?
                 };
                 self.pages += istore.overlap_node_count(&span(first, end.unwrap_or(last)));
-                self.entries += group.len();
                 survivors.extend(found);
                 i = j + 1;
             }
@@ -874,8 +987,8 @@ const GIN_GROUP_LOOKUPS: usize = 4;
 fn probe_group_lookups(
     istore: &TableStore,
     term: &[u8],
-    group: &[Vec<u8>],
-) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
+    group: &[PostingKey],
+) -> Result<(Option<Vec<u8>>, Vec<PostingKey>)> {
     let mut found = Vec::new();
     let mut decoded: Option<(Vec<u8>, Vec<Vec<u8>>)> = None;
     let mut end = None;
@@ -888,7 +1001,7 @@ fn probe_group_lookups(
             decoded = Some((run.clone(), keys));
         }
         let (_, keys) = decoded.as_ref().expect("decoded above");
-        if keys.binary_search(c).is_ok() {
+        if keys.binary_search_by(|k| k.as_slice().cmp(c)).is_ok() {
             found.push(c.clone());
         }
         // A candidate with no run at or after it ends the loop, so after the last candidate this is
@@ -903,36 +1016,36 @@ fn probe_group_lookups(
 fn probe_group_scan(
     istore: &TableStore,
     term: &[u8],
-    group: &[Vec<u8>],
+    group: &[PostingKey],
     first: &[u8],
     last: &[u8],
-) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
-    let mut runs: Vec<Vec<u8>> = Vec::new();
-    let mut past = false;
+) -> Result<(Option<Vec<u8>>, Vec<PostingKey>)> {
     let mut bound = GinGather::posting_bound(term);
     bound.lo = Some(first.to_vec());
-    istore.scan_range(&bound, &mut |key, _| {
-        runs.push(key.to_vec());
-        past = key > last;
-        Ok(!past)
-    })?;
     let mut found = Vec::new();
-    let mut decoded: Option<(usize, Vec<Vec<u8>>)> = None;
-    for c in group {
-        let key = [term, c].concat();
-        let at = runs.partition_point(|r| r.as_slice() < key.as_slice());
-        if at == runs.len() {
-            break;
+    let mut end = None;
+    let mut at = 0;
+    let mut scratch = Vec::new();
+    istore.scan_range(&bound, &mut |run, _| {
+        // The old lookup would skip runs before the next probe. Match
+        // exactly those runs using one forward cursor in each sequence.
+        if at < group.len() && run[term.len()..] >= group[at][..] {
+            crate::gin_runs::visit_run(term.len(), run, &mut scratch, &mut |key| {
+                while at < group.len() && &group[at][..] < key {
+                    at += 1;
+                }
+                if at < group.len() && &group[at][..] == key {
+                    found.push(group[at].clone());
+                    at += 1;
+                }
+            })?;
         }
-        if decoded.as_ref().is_none_or(|(d, _)| *d != at) {
-            decoded = Some((at, crate::gin_runs::decode_run(term.len(), &runs[at])?));
+        if run > last {
+            end = Some(run.to_vec());
+            return Ok(false);
         }
-        let (_, keys) = decoded.as_ref().expect("decoded above");
-        if keys.binary_search(c).is_ok() {
-            found.push(c.clone());
-        }
-    }
-    let end = if past { runs.pop() } else { None };
+        Ok(true)
+    })?;
     Ok((end, found))
 }
 

@@ -38,6 +38,9 @@ module BenchPaths
         by_label["decode/integer"] == [100_000, 0, 200_000]
     when "int_array_cardinality_mixed"
       abort "lost packed array lengths in #{context}" unless by_label["aggregate/packed"]&.take(2) == [200_000, 0]
+    when "gin_overlaps"
+      covering = by_label["scan/covering"]
+      abort "lost covering GIN scan in #{context}" unless covering && covering[0].positive? && covering[1].zero?
     when "join_inl_topn"
       abort "lost early join exit in #{context}" unless by_label["join/index"]&.first == 10
     when "hash_join_equijoin"

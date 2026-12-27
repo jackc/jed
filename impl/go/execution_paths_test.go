@@ -12,6 +12,9 @@ func TestExecutionPaths(t *testing.T) {
 		"INSERT INTO t SELECT g,g FROM generate_series(1,1024) g",
 		"CREATE TABLE arr(id i32 PRIMARY KEY, tags bigint[])",
 		"INSERT INTO arr SELECT g,ARRAY[g::bigint,g::bigint+1] FROM generate_series(1,1024) g",
+		"CREATE TABLE docs(id bigint PRIMARY KEY,tags integer[])",
+		"INSERT INTO docs SELECT g,ARRAY[g,g+1] FROM generate_series(1,1024) g",
+		"CREATE INDEX docs_gin ON docs USING gin(tags)",
 	})
 	if err := s.SetMaxCost(1000000); err != nil {
 		t.Fatal(err)
@@ -25,6 +28,8 @@ func TestExecutionPaths(t *testing.T) {
 		dense     bool
 	}{
 		{"SELECT amount FROM t WHERE id=4", "scan/point", false},
+		{"SELECT id FROM docs WHERE tags @> ARRAY[7] ORDER BY id", "scan/covering", false},
+		{"SELECT id FROM docs WHERE tags && ARRAY[4,7] ORDER BY id DESC LIMIT 2 OFFSET 1", "scan/covering", false},
 		{"SELECT count(*),count(cardinality(tags)),sum(cardinality(tags)),min(cardinality(tags)),max(cardinality(tags)) FROM arr", "aggregate/packed", false},
 		{"SELECT sum(cardinality(tags)) FROM arr WHERE tags @> ARRAY[1::bigint]", "aggregate/column", false},
 		{"SELECT amount FROM t ORDER BY id LIMIT 3", "scan/stream", false},

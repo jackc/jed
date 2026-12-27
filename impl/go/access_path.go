@@ -3160,7 +3160,7 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 	}
 	if b.gin != nil {
 		query := ginBoundQuery(plan.filter, b.gin)
-		entries, pages, slabs, fetches, err := db.ginBoundRows(plan.scope, tableName, b.gin, query, nil, env, meter, mask, false)
+		entries, pages, slabs, fetches, err := db.ginBoundRows(plan.scope, tableName, b.gin, query, nil, env, meter, mask)
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.gist != nil {
@@ -3195,22 +3195,6 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 	return mutationScanBatch{entries: entries, pages: pages, slabs: slabs}, err
 }
 
-// ginBoundRows executes a GIN-bounded scan (spec/design/gin.md §6, cost.md §3). Evaluates the
-// query operand, extracts its terms + mode via the array_ops opclass (an array for @>/&&/=;
-// a single scalar term for = ANY — ginMember; the array's distinct non-NULL terms for = — ginEqual),
-// gathers each term's posting list (a prefix range scan of the GIN entry tree), combines them by mode
-// (@>, = ANY, and = → intersection, && → union) into the candidate storage-key set, and
-// point-looks-up each candidate in storage-key order. The original predicate stays the residual WHERE
-// filter (re-applied downstream), so the result is always correct. Returns the candidate rows + the
-// scan's up-front (pages, slabs, fetches) — one index_fetch per point-looked-up candidate, none for
-// a keys-only gather or the full-scan fallback; gin_entry (per posting entry visited) is charged on meter directly.
-// Degenerate queries (gin.md §6): a NULL Q, an @> whose Q holds a NULL element, an && with
-// no non-NULL term, and a NULL = ANY scalar are provably empty; @> '{}' and array = with no non-NULL
-// term fall back to the full scan.
-// ginBoundRows gathers a GIN-bounded scan's candidate rows as (storage key, row) Entry pairs
-// (the candidate set IS the storage keys), with the up-front (page_read nodes, value_decompress
-// slabs) block. SELECT drops the keys; UPDATE/DELETE keep them to rewrite/remove the rows
-// (gin.md §6). GinEntry is charged inside (during the gather); the caller charges the block.
 // ginKeyColType is the resolved type of the key column a GIN arm reads — its index's key column at
 // the arm's column tag (gin.md §4.4; untagged = the one key column) — whose element type keys the
 // query terms (gin.md §4.6).
@@ -3233,11 +3217,42 @@ func (snap *snapshot) ginKeyColType(store *tableStore, tableName, index string, 
 	panic("a GIN bound names an index of its table")
 }
 
-func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
+// ginBoundRows materializes the candidates for mutation and nested-loop scans.
+// Streaming SELECT can consume the storage keys directly instead.
+func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool) (out []entry, pages, slabs, fetches int, err error) {
 	snap := db.relationSnap(scope, tableName)
 	store := snap.store(tableName)
+	cand, pages, fullScan, err := snap.ginPostings(tableName, gb, query, queryRow, env, meter)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	if fullScan {
+		entries, p, sl, e := store.ScanWithUnits(mask)
+		return entries, p, sl, 0, e
+	}
+	out = make([]entry, 0, len(cand))
+	for _, key := range cand {
+		row, ok, n, sl, e := store.GetWithUnits(key, mask)
+		if e != nil {
+			return nil, 0, 0, 0, e
+		}
+		pages += n
+		slabs += sl
+		fetches++
+		if !ok {
+			return nil, 0, 0, 0, newError(DataCorrupted, "a GIN entry references a stored row")
+		}
+		out = append(out, entry{Key: key, Row: row})
+	}
+	return out, pages, slabs, fetches, nil
+}
+
+// ginPostings extracts terms and gathers storage keys in ascending order.
+// A degenerate operand such as @> '{}' requires a full table scan instead.
+func (snap *snapshot) ginPostings(tableName string, gb *ginBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter) (keys [][]byte, pages int, fullScan bool, err error) {
+	store := snap.store(tableName)
 	if query == nil {
-		return nil, 0, 0, 0, nil
+		return nil, 0, false, nil
 	}
 	// Extract the query's terms (extract_query_terms) — a pure planning step, NOT metered (cost.md
 	// §3): evaluate Q on a scratch meter. queryRow is nil for an ordinary constant bound and the
@@ -3252,21 +3267,21 @@ func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan
 			strategy, operand, _ := ginMatch(query, col.colGlobal, col.opclass)
 			qv, err := operand.evalUnmetered(queryRow, env, meter)
 			if err != nil {
-				return nil, 0, 0, 0, err
+				return nil, 0, false, err
 			}
 			if col.opclass.jsonb {
 				if qv, err = residentValue(qv); err != nil {
-					return nil, 0, 0, 0, err
+					return nil, 0, false, err
 				}
 			}
 			q, err := ginQueryTerms(col.opclass, snap.ginKeyColType(store, tableName, col.nameKey, col.tag, col.tagged), strategy, qv)
 			if err != nil {
-				return nil, 0, 0, 0, err
+				return nil, 0, false, err
 			}
 			switch q.kind {
 			case ginQueryEmpty:
 				// One provably-empty column empties the whole conjunction.
-				return nil, 0, 0, 0, nil
+				return nil, 0, false, nil
 			case ginQueryFullScan:
 				// Rows the index cannot enumerate: this column bounds nothing (the residual filter
 				// applies it).
@@ -3287,10 +3302,9 @@ func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan
 			trees = append(trees, tree.mapTerms(func(t []byte) []byte { return ginPostingPrefix(col.tag, col.tagged, col.opclass, t) }))
 		}
 		if len(trees) == 0 {
-			entries, p, sl, e := store.ScanWithUnits(mask)
-			return entries, p, sl, 0, e
+			return nil, 0, true, nil
 		}
-		return snap.ginGather(store, []ginArmTree{{gb.nameKey, ginTreeNormalize(true, trees)}}, meter, mask, keysOnly)
+		return snap.ginGather([]ginArmTree{{gb.nameKey, ginTreeNormalize(true, trees)}}, meter)
 	}
 	// Each arm gathers through its own (index, column) — several for a multi-arm bound.
 	type armQuery struct {
@@ -3311,16 +3325,16 @@ func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan
 		arm := aq.arm
 		qv, err := aq.operand.evalUnmetered(queryRow, env, meter)
 		if err != nil {
-			return nil, 0, 0, 0, err
+			return nil, 0, false, err
 		}
 		if arm.opclass.jsonb {
 			if qv, err = residentValue(qv); err != nil {
-				return nil, 0, 0, 0, err
+				return nil, 0, false, err
 			}
 		}
 		q, err := ginQueryTerms(arm.opclass, snap.ginKeyColType(store, tableName, arm.nameKey, arm.tag, arm.tagged), arm.strategy, qv)
 		if err != nil {
-			return nil, 0, 0, 0, err
+			return nil, 0, false, err
 		}
 		switch q.kind {
 		case ginQueryEmpty:
@@ -3329,8 +3343,7 @@ func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan
 			// Rows the index cannot enumerate (they carry no terms) may match: scan them all and let
 			// the residual filter keep the right ones (gin.md §6 / §2.1). One such arm makes the
 			// whole disjunction fall back.
-			entries, p, sl, e := store.ScanWithUnits(mask)
-			return entries, p, sl, 0, e
+			return nil, 0, true, nil
 		case ginQueryWithEmpty:
 			// <@ / = '{}': the element terms (if any) and then the empty item, one union (gin.md
 			// §2/§6). The empty item's prefix sorts after every element's.
@@ -3349,7 +3362,7 @@ func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan
 		tree = tree.mapTerms(func(t []byte) []byte { return ginPostingPrefix(arm.tag, arm.tagged, arm.opclass, t) })
 		queries = append(queries, ginArmTree{arm.nameKey, tree})
 	}
-	return snap.ginGather(store, queries, meter, mask, keysOnly)
+	return snap.ginGather(queries, meter)
 }
 
 // ginArmTree is one arm's query tree and the index store it gathers from (gin.md §6.3).
@@ -3405,39 +3418,42 @@ func ginProbeGroupLookups(istore *tableStore, term []byte, group [][]byte) (end,
 // ginProbeGroupScan is one leaf group's surviving candidates by one scan of its runs, from
 // term ‖ c_first through the first run past last (= term ‖ c_last), and that run's key.
 func ginProbeGroupScan(istore *tableStore, term []byte, group [][]byte, first, last []byte) (end, found [][]byte, err error) {
-	var runs [][]byte
-	past := false
+	var decoder ginRunDecoder
+	var keys [][]byte
 	b := ginPostingBound(term)
 	b.lo = first
-	if err := istore.ScanRange(b, func(k []byte, _ storedRow) (bool, error) {
-		runs = append(runs, append([]byte{}, k...))
-		past = bytes.Compare(k, last) > 0
-		return !past, nil
-	}); err != nil {
-		return nil, nil, err
-	}
-	decodedAt := -1
-	var keys [][]byte
-	for _, c := range group {
-		key := append(append([]byte{}, term...), c...)
-		at := sort.Search(len(runs), func(k int) bool { return bytes.Compare(runs[k], key) >= 0 })
-		if at == len(runs) {
-			break
+	err = istore.ScanRange(b, func(k []byte, _ storedRow) (bool, error) {
+		// Storage keys are prefix-free. The suffix begins with the
+		// largest key of this run, followed by its front-coded body.
+		if bytes.Compare(k, last) > 0 {
+			end = [][]byte{bytes.Clone(k)}
 		}
-		if at != decodedAt {
-			if keys, err = ginDecodeRun(len(term), runs[at]); err != nil {
-				return nil, nil, err
+		if len(group) > 0 && bytes.Compare(k[len(term):], group[0]) >= 0 {
+			decoder.buf = decoder.buf[:0]
+			var e error
+			keys, e = decoder.appendRun(keys[:0], len(term), k)
+			if e != nil {
+				return false, e
 			}
-			decodedAt = at
+			// Both inputs increase. Consume each candidate at most once
+			// and retain only keys from the driver, never probe scratch.
+			at := 0
+			for len(group) > 0 && at < len(keys) {
+				switch bytes.Compare(keys[at], group[0]) {
+				case -1:
+					at++
+				case 0:
+					found = append(found, group[0])
+					group = group[1:]
+					at++
+				case 1:
+					group = group[1:]
+				}
+			}
 		}
-		if _, ok := ginSearchKeys(keys, c); ok {
-			found = append(found, c)
-		}
-	}
-	if past {
-		end = [][]byte{runs[len(runs)-1]}
-	}
-	return end, found, nil
+		return end == nil, nil
+	})
+	return end, found, err
 }
 
 // ginQueryKind is the outcome of a GIN opclass's extract_query_terms (gin.md §2/§6): distinct query
@@ -3676,21 +3692,14 @@ func ginValueFits(ct colType, v Value) bool {
 	return false
 }
 
-// ginGather is the shared inverted gather (gin.md §6 steps 2–4) over a non-empty, deduplicated,
-// byte-sorted query term set: each term's posting list is the entry range [term, successor(term)) of
-// the GIN tree — a term self-delimits (array_ops keys are fixed-width or terminated — text, §4.2;
-// jsonb_ops terms end in a terminator or are a fixed 1–2 bytes, §4.1), so the storage key is the entry's suffix after
-// the term's own length. The posting sets combine by mode (any → union, else intersection) into the
-// candidate storage keys, ascending byte (= storage-key) order, each point-looked-up so lookups and
-// emitted rows follow storage order exactly as a full scan (gin.md §6/§8). gin_entry (per posting
-// entry visited) is charged on meter; the (pages, slabs) block is returned for the caller.
-func (snap *snapshot) ginGather(store *tableStore, arms []ginArmTree, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
-	var g ginGatherer
-	var cand [][]byte
+// ginGather combines posting lists in storage-key order. The caller
+// charges the page reads. The gather accounts for entries it visits.
+func (snap *snapshot) ginGather(arms []ginArmTree, meter *costMeter) (cand [][]byte, pages int, fullScan bool, err error) {
+	g := ginGatherer{meter: meter}
 	if len(arms) == 1 {
 		g.istore = snap.indexStore(arms[0].nameKey)
 		if cand, err = g.eval(arms[0].tree); err != nil {
-			return nil, 0, 0, 0, err
+			return nil, 0, false, err
 		}
 	} else {
 		// A disjunction: each arm's candidates in source order, unioned (gin.md §6.3), each through
@@ -3700,33 +3709,14 @@ func (snap *snapshot) ginGather(store *tableStore, arms []ginArmTree, meter *cos
 			g.istore = snap.indexStore(arm.nameKey)
 			keys, e := g.eval(arm.tree)
 			if e != nil {
-				return nil, 0, 0, 0, e
+				return nil, 0, false, e
 			}
 			postings = append(postings, keys)
 		}
 		cand = unionPostings(postings)
 	}
 	meter.Charge(costs.GinEntry * int64(g.entries))
-	pages = g.pages
-
-	for _, key := range cand {
-		if keysOnly {
-			out = append(out, entry{Key: key})
-			continue
-		}
-		row, ok, n, sl, e := store.GetWithUnits(key, mask)
-		if e != nil {
-			return nil, 0, 0, 0, e
-		}
-		pages += n
-		slabs += sl
-		fetches++
-		if !ok {
-			return nil, 0, 0, 0, newError(DataCorrupted, "a GIN entry references a stored row")
-		}
-		out = append(out, entry{Key: key, Row: row})
-	}
-	return out, pages, slabs, fetches, nil
+	return cand, g.pages, false, nil
 }
 
 // jsonbQueryTerms is the jsonb_ops query terms (gin.md §2.1) of a resident query operand qv, with the
@@ -3997,6 +3987,31 @@ func (db *engine) gistBoundRows(scope *string, tableName string, gb *gistBoundPl
 // unionPostings returns the storage keys present in ANY posting list (the && mode-ANY combine),
 // deduplicated and sorted ascending.
 func unionPostings(postings [][][]byte) [][]byte {
+	// Lists from one term or a child tree are already unique and ordered.
+	switch len(postings) {
+	case 0:
+		return nil
+	case 1:
+		return postings[0]
+	case 2:
+		a, b := postings[0], postings[1]
+		merged := make([][]byte, 0, len(a)+len(b))
+		for len(a) > 0 && len(b) > 0 {
+			cmp := bytes.Compare(a[0], b[0])
+			if cmp <= 0 {
+				merged = append(merged, a[0])
+				a = a[1:]
+			} else {
+				merged = append(merged, b[0])
+			}
+			if cmp >= 0 {
+				b = b[1:]
+			}
+		}
+		merged = append(merged, a...)
+		return append(merged, b...)
+	}
+
 	seen := make(map[string]bool)
 	var out [][]byte
 	for _, list := range postings {
@@ -5231,9 +5246,22 @@ func (db *engine) orderSatisfiedByIndex(table *catTable, offset int, order []ord
 // ginGatherer accumulates the posting reads of one GIN gather and their units: page_read nodes and
 // gin_entry entries (gin.md §6 Cost).
 type ginGatherer struct {
+	meter   *costMeter
 	istore  *tableStore
 	pages   int
 	entries int
+}
+
+// Account for posting work even if a large gather produces no rows.
+// A successful gather settles the debit once in ginGather.
+func (g *ginGatherer) addEntries(n int) error {
+	g.entries += n
+	units := costs.GinEntry * int64(g.entries)
+	if g.meter.pendingTrips(units) {
+		g.meter.Charge(units)
+		return g.meter.Guard()
+	}
+	return nil
 }
 
 // ginPostingBound is the posting range of term: every entry term ‖ storage_key (gin.md §4).
@@ -5308,26 +5336,26 @@ func (g *ginGatherer) eval(t *ginTree) ([][]byte, error) {
 // postingList reads term's whole posting list (a prefix range scan), charging its overlap nodes and
 // entries, and returns the storage keys (the suffix after the term) in ascending order.
 func (g *ginGatherer) postingList(term []byte) ([][]byte, error) {
-	es, p, _, err := g.istore.RangeScanWithUnits(ginPostingBound(term), nil)
+	bound := ginPostingBound(term)
+	g.pages += g.istore.OverlapNodeCount(bound)
+	var decoder ginRunDecoder
+	var keys [][]byte
+	err := g.istore.ScanRange(bound, func(run []byte, _ storedRow) (bool, error) {
+		var err error
+		keys, err = g.appendRun(&decoder, keys, len(term), run)
+		return err == nil, err
+	})
+	return keys, err
+}
+
+// Check the pending debit at run boundaries, including on the peeked driver.
+func (g *ginGatherer) appendRun(decoder *ginRunDecoder, keys [][]byte, prefix int, run []byte) ([][]byte, error) {
+	before := len(keys)
+	keys, err := decoder.appendRun(keys, prefix, run)
 	if err != nil {
 		return nil, err
 	}
-	g.pages += p
-	return g.decodeRuns(term, es)
-}
-
-// decodeRuns is the storage keys of a term's run records (gin.md §4.5), charging one gin_entry each.
-func (g *ginGatherer) decodeRuns(term []byte, es []entry) ([][]byte, error) {
-	var keys [][]byte
-	for _, e := range es {
-		ks, err := ginDecodeRun(len(term), e.Key)
-		if err != nil {
-			return nil, err
-		}
-		keys = append(keys, ks...)
-	}
-	g.entries += len(keys)
-	return keys, nil
+	return keys, g.addEntries(len(keys) - before)
 }
 
 // intersect is the ALL-mode skip-scan intersection (gin.md §6.2). The terms are ordered by their
@@ -5383,7 +5411,13 @@ func (g *ginGatherer) intersect(terms [][]byte) ([][]byte, error) {
 	var cand [][]byte
 	var err error
 	if ordered[0].wasPeeked {
-		cand, err = g.decodeRuns(ordered[0].term, ordered[0].peeked)
+		var decoder ginRunDecoder
+		for _, e := range ordered[0].peeked {
+			cand, err = g.appendRun(&decoder, cand, len(ordered[0].term), e.Key)
+			if err != nil {
+				return nil, err
+			}
+		}
 	} else {
 		cand, err = g.postingList(ordered[0].term)
 	}
@@ -5402,9 +5436,26 @@ func (g *ginGatherer) intersect(terms [][]byte) ([][]byte, error) {
 		var survivors [][]byte
 		for i := 0; i < len(cand); {
 			first := probe(term, cand[i])
-			j := i
-			for j+1 < len(cand) && g.istore.OverlapNodeCount(span(first, probe(term, cand[j+1]))) == height {
-				j++
+			// Grow exponentially within a leaf, then bisect the first
+			// straddling interval. Reuse the probe buffer for all bounds.
+			buf := probe(term, cand[i])
+			sameLeaf := func(j int) bool {
+				buf = append(buf[:len(term)], cand[j]...)
+				return g.istore.OverlapNodeCount(span(first, buf)) == height
+			}
+			j, hi := i, i+1
+			for hi < len(cand) && sameLeaf(hi) {
+				j = hi
+				hi += hi - i
+			}
+			hi = min(hi, len(cand))
+			for hi-j > 1 {
+				mid := j + (hi-j)/2
+				if sameLeaf(mid) {
+					j = mid
+				} else {
+					hi = mid
+				}
 			}
 			// One leaf: the runs from term ‖ c_i through the run holding (or following) c_j — the first
 			// run past term ‖ c_j (gin.md §4.5/§6.2). The group charges the nodes that range overlaps
@@ -5412,6 +5463,9 @@ func (g *ginGatherer) intersect(terms [][]byte) ([][]byte, error) {
 			// — a probe per candidate, or a merge with the runs' storage keys — one gin_entry per step.
 			last := probe(term, cand[j])
 			group := cand[i : j+1]
+			if err := g.addEntries(len(group)); err != nil {
+				return nil, err
+			}
 			// The run past term ‖ c_j ends the charged range; membership is found by a lookup per
 			// candidate when the group is small, else by one scan of the group's runs — the same
 			// answer and charges either way.
@@ -5430,7 +5484,6 @@ func (g *ginGatherer) intersect(terms [][]byte) ([][]byte, error) {
 				stop = end[0]
 			}
 			g.pages += g.istore.OverlapNodeCount(span(first, stop))
-			g.entries += len(group)
 			survivors = append(survivors, found...)
 			i = j + 1
 		}

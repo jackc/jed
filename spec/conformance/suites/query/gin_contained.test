@@ -145,7 +145,7 @@ SELECT id FROM t WHERE tags = '{NULL}' ORDER BY id
 
 # ---- Q <@ col is col @> Q ---------------------------------------------------------------------------
 
-# cost: 259
+# cost: 19
 query I nosort
 SELECT id FROM t WHERE '{2,1}' <@ tags ORDER BY id
 ----

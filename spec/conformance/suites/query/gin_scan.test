@@ -1,15 +1,15 @@
 # GIN-bounded scans — a GIN index narrows a SELECT over an array column by the @> / && operators
 # (spec/design/gin.md §6). With a GIN index present, `col @> const` gathers the INTERSECTION of
 # the query terms' posting lists (rows containing ALL terms) and `col && const` the UNION (rows
-# sharing ANY term); the original predicate stays the residual WHERE filter, so the RESULT is
+# sharing ANY term). Exact integer postings supply the projected key. The result is
 # identical to the full-scan answer — this file pins that the index is transparent (correct rows
 # with the index, including across INSERT/UPDATE/DELETE maintenance). The PostgreSQL oracle agrees
 # (the rows do not depend on whether an index is used); the operator semantics themselves are
 # pinned in expr/array_containment.test.
 #
 # The `# cost:` assertions PIN that the GIN bound (not a full scan) is taken: page_read per query
-# term's posting-list range + gin_entry per posting entry visited + per-candidate point lookup
-# (page_read + storage_row_read) + the residual `operator_eval` + row_produced (gin.md §6 /
+# term's posting-list range + gin_entry per posting visited or probed + storage_row_read
+# per covered candidate + row_produced (gin.md §6 /
 # cost.md §3). A provably-empty bound (`&& '{}'`, `@> '{NULL}'`) charges 0; the `@> '{}'` fallback
 # charges the full scan. The costs are cross-core identical (CLAUDE.md §8). Format:
 # ../../../design/conformance.md.
@@ -38,7 +38,7 @@ INSERT INTO t SELECT g, NULL FROM generate_series(1001, 1050) g
 
 # --- @> contains: rows whose tags contain ALL query terms (posting-list intersection) -----
 # both 10 and 20 → rows 1 and 4
-# cost: 131
+# cost: 11
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[10,20] ORDER BY id
 ----
@@ -46,7 +46,7 @@ SELECT id FROM t WHERE tags @> ARRAY[10,20] ORDER BY id
 4
 
 # a single term → every row containing 20 (the bare ARRAY[…] adapts to tags's i32 element)
-# cost: 164
+# cost: 10
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[20] ORDER BY id
 ----
@@ -55,7 +55,7 @@ SELECT id FROM t WHERE tags @> ARRAY[20] ORDER BY id
 4
 
 # duplicate query terms are a SET — @> ARRAY[10,10] is @> ARRAY[10]
-# cost: 127
+# cost: 7
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[10,10] ORDER BY id
 ----
@@ -70,7 +70,7 @@ SELECT id FROM t WHERE tags @> ARRAY[99] ORDER BY id
 
 # --- && overlap: rows whose tags share ANY query term (posting-list union) -----------------
 # 30 or 40 → row 1 (30), row 2 (40), row 3 (40)
-# cost: 179
+# cost: 11
 query I nosort
 SELECT id FROM t WHERE tags && ARRAY[30,40] ORDER BY id
 ----
@@ -110,7 +110,7 @@ statement ok
 DELETE FROM t WHERE id = 1
 
 # row 1's entries are gone from every posting — rows containing 20 are now just 2 and 4
-# cost: 108
+# cost: 7
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[20] ORDER BY id
 ----

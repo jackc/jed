@@ -1,0 +1,102 @@
+# A covering GIN scan decodes signed keys and keeps the complete posting
+# gather even when OFFSET and LIMIT demand only a prefix (gin.md §6).
+# requires: ddl.create_table, ddl.primary_key, ddl.gin_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.order_by, query.order_by_pk_scan, query.where_eq, query.logical_connectives, query.limit, query.offset, query.bounded_limit_streaming, query.set_returning, query.gin_scan, query.gin_any_eq, query.gin_array_eq, query.gin_disjunction, types.i16, types.i32, types.i64, types.array, func.array_containment, func.array_quantified, cast.operator, resource.cost_limit, resource.cost_metering
+
+statement ok
+CREATE TABLE docs (id bigint PRIMARY KEY, tags integer[], keep integer)
+
+statement ok
+CREATE INDEX docs_tags ON docs USING gin (tags)
+
+statement ok
+INSERT INTO docs VALUES
+  (-9223372036854775808,'{2,1,1}',1),(-1,'{2,NULL}',0),(0,'{1}',1),
+  (1,'{1,2}',0),(2,'{}',1),(3,'{NULL}',1),(4,NULL,1),
+  (9223372036854775807,'{2,1}',1)
+
+# NULL filler makes posting access selective without changing the lists.
+statement ok
+INSERT INTO docs SELECT g,NULL,0 FROM generate_series(100,200) g
+
+# One posting page, four postings and four keys read and returned.
+# max_cost: 14
+# cost: 13
+query I nosort
+SELECT id FROM docs WHERE 2 = ANY(tags) ORDER BY id
+----
+-9223372036854775808
+-1
+1
+9223372036854775807
+
+# The commuted intersection ignores duplicates on both sides.
+# max_cost: 18
+# cost: 17
+query I nosort
+SELECT id FROM docs WHERE ARRAY[1,2,2] <@ tags ORDER BY id
+----
+-9223372036854775808
+1
+9223372036854775807
+
+# Two posting pages, eight postings, three keys pulled, two returned.
+# max_cost: 16
+# cost: 15
+query I nosort
+SELECT id FROM docs WHERE ARRAY[1,2,NULL,2] && tags ORDER BY id DESC LIMIT 2 OFFSET 1
+----
+1
+0
+
+# Nonempty containment with a NULL term can never match.
+# cost: 0
+query I nosort
+SELECT id FROM docs WHERE tags @> '{1,NULL}'::integer[] ORDER BY id
+----
+
+# Empty containment needs the base rows, including the all-NULL array.
+query I nosort
+SELECT id FROM docs WHERE tags @> '{}'::integer[] ORDER BY id
+----
+-9223372036854775808
+-1
+0
+1
+2
+3
+9223372036854775807
+
+# The exact arm cannot bypass a residual or the equality recheck.
+query I nosort
+SELECT id FROM docs WHERE (tags @> ARRAY[2] AND keep = 1) OR tags = ARRAY[1] ORDER BY id
+----
+-9223372036854775808
+0
+9223372036854775807
+
+query I nosort
+SELECT id FROM docs WHERE tags && ARRAY[1,2] AND keep = 0 ORDER BY id
+----
+-1
+1
+
+# The width of the key need not match the element width.
+statement ok
+CREATE TABLE narrow (id smallint PRIMARY KEY, tags bigint[])
+
+statement ok
+INSERT INTO narrow VALUES (-32768,'{42}'),(32767,'{42}')
+
+statement ok
+INSERT INTO narrow SELECT g,NULL FROM generate_series(100,200) g
+
+statement ok
+CREATE INDEX narrow_tags ON narrow USING gin (tags)
+
+# max_cost: 8
+# cost: 7
+query I nosort
+SELECT id FROM narrow WHERE tags && '{42}'::bigint[] ORDER BY id
+----
+-32768
+32767

@@ -120,6 +120,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     B-tree bounds for equality, ranges and key sets. A composite or enum key still scans and
     filters ([indexes.md §5.1](spec/design/indexes.md), [enum.md §5](spec/design/enum.md)).
 - [x] **GIN indexes.** → [gin.md](spec/design/gin.md)
+  - [x] Merge sorted posting pairs, search skip-scan group boundaries and
+    return exact integer-array matches from their primary-key postings.
+  - [ ] Price covering GIN reads during access-path selection. Compare
+    posting work and table fetches separately on skewed terms.
   - [ ] _decide (maintainer):_ add `jsonb_path_ops` for `@>`, `@?` and `@@`. Key elements already
     accept named host opclasses ([host-types.md §7.3–7.4](spec/design/host-types.md)). Built-in
     GIN still infers the class from the type. Persist the choice for `jsonb` keys, specify

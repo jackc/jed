@@ -474,3 +474,49 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 	db.explainActual.rejected(ri, rejected)
 	return err
 }
+
+// ginIntegerCover recognizes the entire predicate, not just one matched
+// conjunct. An integer array's lossless posting set proves these three
+// strategies, and a bare integer PK is the posting suffix (gin.md §6).
+func ginIntegerCover(plan *selectPlan, t *catTable, gb *ginBoundPlan, q *rExpr, params []Value) bool {
+	if q == nil || plan.distinct || plan.distinctOn != 0 || len(plan.projections) != 1 || len(t.PK) != 1 ||
+		gb.jsonb || gb.host != nil || len(gb.orArms) != 0 || len(gb.andCols) != 0 || plan.filter.kind == reAnd {
+		return false
+	}
+	pk := t.PK[0]
+	elem := t.Columns[gb.colGlobal].Type.Array
+	if !t.Columns[pk].Type.IsInteger() || !isColumn(plan.projections[0], pk) || elem == nil || !elem.IsInteger() {
+		return false
+	}
+	// No other expression work may disappear along with the recheck.
+	simple := func(e *rExpr) bool {
+		if e.kind == reConstInt || e.kind == reConstNull {
+			return true
+		}
+		if plainParameterCast(e) && e.result.IsInteger() {
+			e = e.operand
+		}
+		return e.kind == reParam && (params[e.index].kind == ValInt || params[e.index].IsNull())
+	}
+	switch gb.strategy {
+	case ginMember:
+		return plan.filter.kind == reQuantified && simple(q)
+	case ginContains, ginOverlaps:
+		if plan.filter.kind != reArrayFunc {
+			return false
+		}
+		if q.kind == reConstArray || q.kind == reParam {
+			return true
+		}
+		if q.kind != reArray || q.nested {
+			return false
+		}
+		for _, el := range q.sargs {
+			if !simple(el) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}

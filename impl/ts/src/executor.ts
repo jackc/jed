@@ -18794,8 +18794,8 @@ export class Engine {
   // a single scalar term for = ANY — "member"; the array's distinct non-NULL terms for = — "equal"),
   // gathers each term's posting list (a prefix range scan of the GIN entry tree), combines them by
   // mode (@>, = ANY, and = → intersection, && → union) into the candidate storage-key set, and
-  // point-looks-up each candidate in storage-key order. The original predicate stays the residual
-  // WHERE filter (re-applied downstream), so the result is always correct. Returns the candidate rows
+  // normally point-looks-up each candidate in storage-key order for a residual check. A streaming
+  // scan can consume the keys directly, including for an exact covering read. Returns the candidate rows
   // + the scan's up-front (pages, slabs); gin_entry (per posting entry visited) is charged on meter
   // directly. Degenerate constant queries (gin.md §6): a NULL Q, an @> whose Q holds a NULL element,
   // an && with no non-NULL term, and a NULL = ANY scalar are provably empty; @> '{}' and array = with
@@ -18810,7 +18810,7 @@ export class Engine {
     meter: Meter,
     mask: boolean[],
     keysOnly = false,
-  ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
+  ): GinScan {
     return runSync(
       this.ginBoundRowsSteps(snap, tableName, gb, query, queryRow, env, meter, mask, keysOnly),
     );
@@ -18826,7 +18826,7 @@ export class Engine {
     meter: Meter,
     mask: boolean[],
     keysOnly = false,
-  ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
+  ): Steps<GinScan> {
     const store = snap.store(tableName);
     if (query === null) return { entries: [], pages: 0, slabs: 0, fetches: 0 };
     // Extract the query's terms (extract_query_terms) — a pure planning step, NOT metered (cost.md
@@ -18867,7 +18867,7 @@ export class Engine {
         const u = yield* store.scanWithUnitsSteps(mask);
         return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
       }
-      const gather = new GinGather(snap.indexStore(gb.nameKey));
+      const gather = new GinGather(snap.indexStore(gb.nameKey), meter);
       const cand = yield* gather.evalSteps(ginTreeAndOf(trees));
       meter.charge(COSTS.ginEntry * BigInt(gather.entries));
       return yield* this.ginFetchCandidatesSteps(store, cand, gather.pages, mask, keysOnly);
@@ -18928,7 +18928,7 @@ export class Engine {
     let pages = 0;
     let cand: Uint8Array[];
     if (queries.length === 1) {
-      const gather = new GinGather(snap.indexStore(queries[0]!.nameKey));
+      const gather = new GinGather(snap.indexStore(queries[0]!.nameKey), meter);
       cand = yield* gather.evalSteps(queries[0]!.tree);
       ginEntries = gather.entries;
       pages = gather.pages;
@@ -18936,9 +18936,9 @@ export class Engine {
       const postings: Uint8Array[][] = [];
       for (const q of queries) {
         if (shouldCooperate()) yield COOPERATE;
-        const gather = new GinGather(snap.indexStore(q.nameKey));
+        const gather = new GinGather(snap.indexStore(q.nameKey), meter, ginEntries);
         postings.push(yield* gather.evalSteps(q.tree));
-        ginEntries += gather.entries;
+        ginEntries = gather.entries;
         pages += gather.pages;
       }
       cand = unionPostings(postings);
@@ -18955,17 +18955,14 @@ export class Engine {
     gatherPages: number,
     mask: boolean[],
     keysOnly: boolean,
-  ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
+  ): Steps<GinScan> {
+    if (keysOnly) return { keys: cand, entries: [], pages: gatherPages, slabs: 0, fetches: 0 };
     let pages = gatherPages;
     let slabs = 0;
     let fetches = 0;
     const entries: Entry[] = [];
     for (const key of cand) {
       if (shouldCooperate()) yield COOPERATE;
-      if (keysOnly) {
-        entries.push({ key, row: [] });
-        continue;
-      }
       const u = yield* store.getWithUnitsSteps(key, mask);
       pages += u.pages;
       slabs += u.slabs;
@@ -33855,6 +33852,7 @@ export class Engine {
       // A backward secondary-index walk (indexes.md §11.1) over a compatible index bound.
       const reverseIndex = plan.phys.indexOrder?.reverse === true;
 
+      let covering = false;
       const sb = plan.phys.relBounds[0]!;
       if (sb === null) {
         yield* scanTable(unboundedBound(), plan.phys.pkReverse);
@@ -33886,13 +33884,14 @@ export class Engine {
           }
         }
       } else if (sb.kind === "gin" || sb.kind === "gist") {
-        const gathered =
+        const query = sb.kind === "gin" && plan.filter ? ginQueryOperand(plan.filter, sb.gin) : null;
+        const gathered: GinScan =
           sb.kind === "gin"
             ? yield* this.ginBoundRowsSteps(
                 snap,
                 plan.rels[0]!.tableName,
                 sb.gin,
-                plan.filter === null ? null : ginQueryOperand(plan.filter, sb.gin),
+                query,
                 [],
                 env,
                 meter,
@@ -33913,14 +33912,45 @@ export class Engine {
         meter.charge(
           COSTS.pageRead * BigInt(gathered.pages) + COSTS.valueDecompress * BigInt(gathered.slabs),
         );
-        const entries = plan.phys.pkReverse ? gathered.entries.reverse() : gathered.entries;
-        if (canPull) {
-          for (const candidate of entries) {
+        // Only an actual posting gather supplies keys. In particular @> '{}'
+        // returns full-scan entries and must still check the filter.
+        const { keys, entries } = gathered;
+        const keyType =
+          keys && sb.kind === "gin" && query
+            ? ginCoverKey(plan, snap.table(plan.rels[0]!.tableName), sb.gin, query, params)
+            : null;
+        if (canPull && plan.phys.pkReverse) (keys ?? entries).reverse();
+        if (keys && keyType !== null) {
+          covering = keys.length > 0;
+          const width = widthBytes(keyType);
+          if (canPull) {
+            for (const key of keys) {
+              if (shouldCooperate()) yield COOPERATE;
+              meter.guard();
+              if (key.length !== width)
+                throw engineError("data_corrupted", "a GIN posting run is malformed");
+              meter.charge(COSTS.storageRowRead);
+              examined++;
+              kept++;
+              passed += 1n;
+              if (passed <= offset) continue;
+              meter.charge(COSTS.rowProduced);
+              outputWork += COSTS.rowProduced;
+              meter.guard(); // the projected column
+              const tuple = [intValue(decodeIntAt(keyType, key, 0))];
+              meter.admitRow(tuple);
+              out.push(tuple);
+              if (limit !== null && BigInt(out.length) >= limit) break;
+            }
+          }
+        } else if (canPull) {
+          const count = keys?.length ?? entries.length;
+          for (let i = 0; i < count; i++) {
             if (shouldCooperate()) yield COOPERATE;
             meter.guard();
-            let row = candidate.row;
-            if (row.length === 0) {
-              const u = yield* store.getWithUnitsSteps(candidate.key, plan.relMasks[0]!);
+            let row = entries[i]?.row;
+            if (!row || row.length === 0) {
+              const u = yield* store.getWithUnitsSteps(keys?.[i] ?? entries[i]!.key, plan.relMasks[0]!);
               if (u.row === undefined)
                 throw engineError("data_corrupted", "an opclass entry references a stored row");
               meter.charge(
@@ -33935,7 +33965,8 @@ export class Engine {
         }
       }
       seen.release(); // the scan ended (memory.md §6.2)
-      meter.paths?.record(sb === null ? "scan/stream" :
+      if (covering) meter.paths?.record("scan/covering", examined, 0);
+      else meter.paths?.record(sb === null ? "scan/stream" :
         sb.kind === "pk" || sb.kind === "pkSet" ? "scan/range" : "scan/index", examined);
       const totalWork = meter.accrued - profileStart;
       const scanWork = totalWork - filterWork - distinctWork - outputWork;
@@ -41031,6 +41062,53 @@ export type GinBound = {
   // `hostN`; absent for array_ops and jsonb_ops.
   host?: HostGinEntry;
 };
+
+// Streaming GIN scans keep the ordered posting keys instead of allocating a
+// placeholder entry for each. Full-scan fallbacks always return actual rows.
+type GinScan = {
+  keys?: Uint8Array[];
+  entries: Entry[];
+  pages: number;
+  slabs: number;
+  fetches: number;
+};
+
+// gin.md §6. The chosen array_ops bound must prove the entire predicate.
+// Only a bare, single integer PK can be recovered from one posting here.
+function ginCoverKey(
+  plan: SelectPlan,
+  table: Table | undefined,
+  gb: GinBound,
+  query: RExpr,
+  params: Value[],
+): ScalarType | null {
+  if (
+    !table || table.pk.length !== 1 || plan.distinct || plan.distinctOn !== 0 ||
+    plan.projections.length !== 1 || !isColumnRef(plan.projections[0]!, table.pk[0]!) ||
+    ginArmOpclass(gb) !== "array" || gb.orArms.length || gb.andCols.length
+  ) return null;
+  const pk = typeAsScalar(table.columns[table.pk[0]!]!.type);
+  const array = table.columns[gb.colGlobal]?.type;
+  if (
+    pk === undefined || !isInteger(pk) || array?.kind !== "array" ||
+    array.elem.kind !== "scalar" || !isInteger(array.elem.scalar)
+  ) return null;
+
+  const integer = (e: RExpr) => {
+    if (e.kind === "constInt" || e.kind === "constNull") return true;
+    if (ginParameterCast(e) && isInteger(e.target)) e = e.operand;
+    if (e.kind !== "param") return false;
+    const v = params[e.index];
+    return v?.kind === "int" || v?.kind === "null";
+  };
+  if (gb.strategy === "member" && plan.filter?.kind === "quantified")
+    return integer(query) ? pk : null;
+  if (plan.filter?.kind !== "arrayFunc" || (gb.strategy !== "contains" && gb.strategy !== "overlaps"))
+    return null;
+  // Resolution has already checked the array element type against the column.
+  return query.kind === "constArray" || query.kind === "param" ||
+    (query.kind === "array" && !query.nested && query.elements.every(integer)) ? pk : null;
+}
 
 // GinArm is one arm of a disjunctive GIN bound (gin.md §6.3): its strategy (which implies the
 // opclass) and the (index, key column) that serves it.
@@ -48469,11 +48547,25 @@ export function byteKey(a: Uint8Array): string {
 // entries (gin.md §6, cost.md "GIN-bounded scan").
 class GinGather {
   pages = 0;
-  entries = 0;
+  entries: number;
   private readonly istore: TableStore;
+  private readonly meter: Meter;
 
-  constructor(istore: TableStore) {
+  constructor(istore: TableStore, meter: Meter, priorEntries = 0) {
     this.istore = istore;
+    this.meter = meter;
+    this.entries = priorEntries;
+  }
+
+  // The gather settles once across all arms. Check pending work at each
+  // decoded posting run and before matching each skip-scan group.
+  private account(n: number): void {
+    this.entries += n;
+    const pending = COSTS.ginEntry * BigInt(this.entries);
+    if (this.meter.pendingTrips(pending)) {
+      this.meter.charge(pending);
+      this.meter.guard();
+    }
   }
 
   // postingBound is the posting range of term: every entry term ‖ storage_key (gin.md §4).
@@ -48481,22 +48573,16 @@ class GinGather {
     return { lo: term, loInc: true, hi: prefixSuccessor(term), hiInc: false };
   }
 
-  // read scans b of the entry tree, charging its overlap nodes and one gin_entry per posting, and
-  // returns the storage keys of its posting runs (gin.md §4.5) in ascending order.
-  private *readSteps(b: KeyBound, term: Uint8Array): Steps<Uint8Array[]> {
-    const scan = yield* this.istore.rangeScanWithUnitsSteps(b, []);
-    this.pages += scan.pages;
-    return this.decodeRuns(
-      term,
-      scan.entries.map((e) => e.key),
-    );
+  private appendRun(term: Uint8Array, run: Uint8Array, keys: Uint8Array[]): void {
+    const start = keys.length;
+    ginDecodeRun(term.length, run, keys);
+    this.account(keys.length - start);
   }
 
   // decodeRuns is the storage keys of a term's run records, charging one gin_entry each.
   private decodeRuns(term: Uint8Array, runs: Uint8Array[]): Uint8Array[] {
     const keys: Uint8Array[] = [];
-    for (const run of runs) keys.push(...ginDecodeRun(term.length, run));
-    this.entries += keys.length;
+    for (const run of runs) this.appendRun(term, run, keys);
     return keys;
   }
 
@@ -48539,7 +48625,17 @@ class GinGather {
 
   // postingList is a term's whole posting list (a prefix range scan).
   *postingListSteps(term: Uint8Array): Steps<Uint8Array[]> {
-    return yield* this.readSteps(GinGather.postingBound(term), term);
+    // Decode during the walk so a low ceiling can stop before the list
+    // has been read in full. The overlap count uses the resident skeleton.
+    const b = GinGather.postingBound(term);
+    const keys: Uint8Array[] = [];
+    this.pages += this.istore.overlapNodeCount(b);
+    // biome-ignore lint/correctness/useYield: the visitor only consumes the current run.
+    yield* this.istore.scanRangeSteps(b, function* (this: GinGather, run: Uint8Array) {
+      this.appendRun(term, run, keys);
+      return true;
+    }.bind(this));
+    return keys;
   }
 
   // intersect is the ALL-mode intersection (gin.md §6.2). The terms are ordered by their posting
@@ -48607,19 +48703,28 @@ class GinGather {
       while (i < candidates.length) {
         if (shouldCooperate()) yield COOPERATE;
         const first = probe(term, candidates[i]!);
+        // The inclusive span grows monotonically. Bracket the first miss
+        // without walking the entire suffix when a leaf group is small.
+        const sameLeaf = (at: number) =>
+          istore.overlapNodeCount(span(first, probe(term, candidates[at]!))) === height;
         let j = i;
-        while (
-          j + 1 < candidates.length &&
-          istore.overlapNodeCount(span(first, probe(term, candidates[j + 1]!))) === height
-        ) {
-          if (shouldCooperate()) yield COOPERATE;
-          j++;
+        let step = 1;
+        while (i + step < candidates.length && sameLeaf(i + step)) {
+          j = i + step;
+          step *= 2;
+        }
+        let hi = Math.min(i + step, candidates.length);
+        while (hi - j > 1) {
+          const mid = Math.floor((j + hi) / 2);
+          if (sameLeaf(mid)) j = mid;
+          else hi = mid;
         }
         // One leaf: the runs from term ‖ c_i through the run holding (or following) c_j — the first
         // run past term ‖ c_j (gin.md §4.5/§6.2). The group charges the nodes that range overlaps (its
         // root-to-leaf path when the run is in the same leaf), then the cheaper leaf-local match — a
         // probe per candidate, or a merge with the runs' storage keys — one gin_entry per step.
         const last = probe(term, candidates[j]!);
+        this.account(j - i + 1);
         const group = candidates.slice(i, j + 1);
         // The run past term ‖ c_j ends the charged range; membership is found by a lookup per
         // candidate when the group is small, else by one scan of the group's runs — the same answer
@@ -48629,8 +48734,7 @@ class GinGather {
             ? yield* ginProbeGroupLookupsSteps(istore, term, group)
             : yield* ginProbeGroupScanSteps(istore, term, group, first, last);
         this.pages += istore.overlapNodeCount(span(first, probed.end ?? last));
-        this.entries += group.length;
-        survivors.push(...probed.found);
+        for (const key of probed.found) survivors.push(key);
         i = j + 1;
       }
       candidates = survivors;
@@ -48690,41 +48794,56 @@ function* ginProbeGroupScanSteps(
   first: Uint8Array,
   last: Uint8Array,
 ): Steps<{ end: Uint8Array | null; found: Uint8Array[] }> {
-  const runs: Uint8Array[] = [];
-  let past = false;
-  // biome-ignore lint/correctness/useYield: the step visitor interface also admits resident-only callbacks.
-  yield* istore.scanRangeSteps({ ...GinGather.postingBound(term), lo: first }, function* (k) {
-    runs.push(k.slice());
-    past = cmpBytes(k, last) > 0;
-    return !past;
-  });
   const found: Uint8Array[] = [];
-  let decodedAt = -1;
-  let keys: Uint8Array[] = [];
-  for (const c of group) {
-    if (shouldCooperate()) yield COOPERATE;
-    const key = concatBytes([term, c]);
-    let lo = 0;
-    let hi = runs.length;
-    while (lo < hi) {
+  let end: Uint8Array | null = null;
+  let at = 0;
+  yield* istore.scanRangeSteps({ ...GinGather.postingBound(term), lo: first }, function* (run) {
+    // Each run sorts by its last storage key. Storage keys are
+    // self-delimiting, so the run body sorts after that key. Merge only
+    // the probes whose first possible run is the one we just reached.
+    const suffix = run.subarray(term.length);
+    const start = at;
+    while (at < group.length && cmpBytes(group[at]!, suffix) <= 0) {
       if (shouldCooperate()) yield COOPERATE;
-      const mid = (lo + hi) >>> 1;
-      if (cmpBytes(runs[mid]!, key) < 0) lo = mid + 1;
-      else hi = mid;
+      at++;
     }
-    if (lo === runs.length) break;
-    if (lo !== decodedAt) {
-      keys = ginDecodeRun(term.length, runs[lo]!);
-      decodedAt = lo;
+    if (start < at) {
+      const keys = ginDecodeRun(term.length, run);
+      let j = 0;
+      for (let i = start; i < at && j < keys.length; i++) {
+        const c = group[i]!;
+        while (j < keys.length && cmpBytes(keys[j]!, c) < 0) j++;
+        if (j < keys.length && cmpBytes(keys[j]!, c) === 0) found.push(c);
+      }
     }
-    if (ginContainsKey(keys, c)) found.push(c);
-  }
-  return { end: past ? runs[runs.length - 1]! : null, found };
+    if (cmpBytes(run, last) <= 0) return true;
+    end = run.slice();
+    return false;
+  });
+  return { end, found };
 }
 
 // unionPostings returns the storage keys present in ANY posting list (the && mode-ANY combine),
 // deduplicated and sorted ascending.
 export function unionPostings(postings: Uint8Array[][]): Uint8Array[] {
+  // A pair of posting lists is already sorted and unique within each
+  // list. Advance both on a tie, emitting just one copy of the key.
+  if (postings.length === 2) {
+    const a = postings[0]!;
+    const b = postings[1]!;
+    const merged: Uint8Array[] = [];
+    let i = 0;
+    let j = 0;
+    while (i < a.length && j < b.length) {
+      const cmp = cmpBytes(a[i]!, b[j]!);
+      if (cmp <= 0) merged.push(a[i++]!);
+      else merged.push(b[j]!);
+      if (cmp >= 0) j++;
+    }
+    while (i < a.length) merged.push(a[i++]!);
+    while (j < b.length) merged.push(b[j++]!);
+    return merged;
+  }
   const seen = new Set<string>();
   const out: Uint8Array[] = [];
   for (const list of postings) {

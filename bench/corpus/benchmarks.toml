@@ -7008,6 +7008,27 @@ gen = "int_uniform"
 min = 1
 max = 500
 
+[[bench]]
+name = "gin_overlaps_recheck"
+description = "Two-term GIN overlap with a stored array length projection that requires base rows"
+dataset = "gin"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT id,cardinality(tags) FROM docs WHERE tags && ARRAY[$1::bigint, $2::bigint] ORDER BY id"
+warmup = 24
+iterations = 240
+seed = 4210
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 500
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 500
+
 # GIN-bounded `= ANY` membership: `c = ANY(tags)` is the array spelling of membership, which jed
 # accelerates as a single-term `@>` gather (spec/design/gin.md §6; query.gin_any_eq). One posting
 # list (not the two-term intersection/union above), so a tighter, single-term GIN sweet spot. The

@@ -931,6 +931,14 @@ A GIN-bounded scan accrues, in place of the full-scan block:
 - **The residual filter** — the original `@>` / `<@` / `&&` / `= ANY` / `=` predicate stays the residual
   WHERE filter, so one `operator_eval` per candidate — and **`row_produced`**, unchanged.
 
+For an exact covering read ([gin.md §6](gin.md)), retain the posting
+page and entry charges and one `storage_row_read` per candidate pulled
+(including OFFSET). The key provides the output and the gather proves
+the filter. Omit the table read, decompression, `index_fetch` and
+residual work. Charge output as usual. Keep the filter in the logical
+profile with zero exclusive predicate work. The ordinary full-scan
+fallback and non-covering paths retain all of their charges.
+
 A **provably-empty** bound charges nothing — a NULL `Q` (or array-`=` against NULL), an `@>` whose
 `Q` holds a NULL element (never TRUE under strict equality), an `&&` whose `Q` has no non-NULL
 element, a NULL `<@` query, or a NULL `= ANY` scalar. Three **full-scan fallbacks** charge the full
@@ -949,7 +957,7 @@ slice** (gin.md §6): ordinary bounds require a constant (possibly correlated) q
 additionally admits an earlier-sibling column or expression; the array operators are `@>`/`<@`/`&&`/`= ANY`/`=`. A **GIN-bounded
 `UPDATE`/`DELETE`** accrues this same scan block in place of its full-scan block when the costed
 mutation selector ([estimator.md §9.3](estimator.md)) chooses it; so a
-`DELETE … WHERE col @> Q` costs the matching `SELECT`'s scan minus the `row_produced` a bare mutation
+`DELETE … WHERE col @> Q` costs the matching non-covering `SELECT`'s scan minus the `row_produced` a bare mutation
 omits (a `RETURNING` clause restores it plus its projection units), plus any GiST edit traversal. Other
 index maintenance is included in the base row_write rate ("What is NOT metered" below).
 **DDL cost:** `CREATE INDEX … USING gin` charges its

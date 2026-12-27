@@ -95,6 +95,21 @@ pub(crate) fn encode_run(term: &[u8], keys: &[Vec<u8>]) -> Vec<u8> {
 /// The ascending storage keys of a run key whose term is `term_len` bytes long. A malformed run is
 /// `XX001`.
 pub(crate) fn decode_run(term_len: usize, run: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut keys = Vec::new();
+    visit_run(term_len, run, &mut Vec::new(), &mut |key| {
+        keys.push(key.to_vec())
+    })?;
+    Ok(keys)
+}
+
+/// Decode front-coded keys into one reusable buffer. A probe can compare
+/// the borrowed bytes immediately, retaining only matching postings.
+pub(crate) fn visit_run(
+    term_len: usize,
+    run: &[u8],
+    key: &mut Vec<u8>,
+    visit: &mut dyn FnMut(&[u8]),
+) -> Result<()> {
     let n = run.len();
     if n < term_len + 3 {
         return Err(corrupt());
@@ -107,28 +122,33 @@ pub(crate) fn decode_run(term_len: usize, run: &[u8]) -> Result<Vec<Vec<u8>>> {
     }
     let last = &run[term_len..last_end];
     let body = &run[last_end..body_end];
-    let mut keys: Vec<Vec<u8>> = Vec::new();
+    key.clear();
     let mut at = 0;
     while at < body.len() {
         let shared = read_varint(body, &mut at)?;
         let suffix = read_varint(body, &mut at)?;
-        let prev: &[u8] = keys.last().map_or(last, Vec::as_slice);
-        if shared > prev.len() || at + suffix > body.len() || shared + suffix == 0 {
+        if at + suffix > body.len() || shared + suffix == 0 {
             return Err(corrupt());
         }
-        let mut key = prev[..shared].to_vec();
-        key.extend_from_slice(&body[at..at + suffix]);
+        let tail = &body[at..at + suffix];
+        if key.is_empty() {
+            key.extend_from_slice(last.get(..shared).ok_or_else(corrupt)?);
+        } else {
+            // The prefix is identical, so compare suffixes before overwriting.
+            if key.get(shared..).ok_or_else(corrupt)? >= tail {
+                return Err(corrupt());
+            }
+            key.truncate(shared);
+        }
+        key.extend_from_slice(tail);
         at += suffix;
-        if keys.last().is_some_and(|p| p.as_slice() >= key.as_slice()) {
-            return Err(corrupt());
-        }
-        keys.push(key);
+        visit(key);
     }
-    if keys.last().is_some_and(|p| p.as_slice() >= last) {
+    if key.as_slice() >= last {
         return Err(corrupt());
     }
-    keys.push(last.to_vec());
-    Ok(keys)
+    visit(last);
+    Ok(())
 }
 
 /// A run key's posting count, read from its tail without the term's length (integrity-check.md

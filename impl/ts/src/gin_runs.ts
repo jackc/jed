@@ -65,9 +65,14 @@ export function ginEncodeRun(term: Uint8Array, keys: Uint8Array[]): Uint8Array {
   return out;
 }
 
-// ginDecodeRun is the ascending storage keys of a run key whose term is termLen bytes long. A
-// malformed run is XX001.
-export function ginDecodeRun(termLen: number, run: Uint8Array): Uint8Array[] {
+// Append the ascending storage keys of one run. A malformed run is XX001.
+// A posting scan can append successive runs to a single list, while each
+// run still uses its own last key as the first prefix source.
+export function ginDecodeRun(
+  termLen: number,
+  run: Uint8Array,
+  keys: Uint8Array[] = [],
+): Uint8Array[] {
   const n = run.length;
   if (n < termLen + 3) throw corrupt();
   const bodyLen = (run[n - 2]! << 8) | run[n - 1]!;
@@ -76,22 +81,29 @@ export function ginDecodeRun(termLen: number, run: Uint8Array): Uint8Array[] {
   if (lastEnd <= termLen) throw corrupt();
   const last = run.subarray(termLen, lastEnd);
   const body = run.subarray(lastEnd, bodyEnd);
-  const keys: Uint8Array[] = [];
+  const first = keys.length;
   const cur = { at: 0 };
+  let prev = last;
   while (cur.at < body.length) {
     const shared = readRunVarint(body, cur);
     const suffix = readRunVarint(body, cur);
     const at = cur.at;
-    const prev = keys.length > 0 ? keys[keys.length - 1]! : last;
     if (shared > prev.length || at + suffix > body.length || shared + suffix === 0) throw corrupt();
     const key = new Uint8Array(shared + suffix);
-    key.set(prev.subarray(0, shared), 0);
-    key.set(body.subarray(at, at + suffix), shared);
+    // Integer keys have short prefixes and suffixes. Copy them without
+    // constructing temporary typed-array views for every posting.
+    if (shared <= 16) {
+      for (let i = 0; i < shared; i++) key[i] = prev[i]!;
+    } else key.set(prev.subarray(0, shared));
+    if (suffix <= 16) {
+      for (let i = 0; i < suffix; i++) key[shared + i] = body[at + i]!;
+    } else key.set(body.subarray(at, at + suffix), shared);
     cur.at = at + suffix;
-    if (keys.length > 0 && compareBytes(keys[keys.length - 1]!, key) >= 0) throw corrupt();
+    if (keys.length > first && compareBytes(prev, key) >= 0) throw corrupt();
     keys.push(key);
+    prev = key;
   }
-  if (keys.length > 0 && compareBytes(keys[keys.length - 1]!, last) >= 0) throw corrupt();
+  if (keys.length > first && compareBytes(prev, last) >= 0) throw corrupt();
   keys.push(last.slice());
   return keys;
 }

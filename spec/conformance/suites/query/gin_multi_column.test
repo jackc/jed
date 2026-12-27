@@ -3,8 +3,8 @@
 # takes the first key column, in key order, with an accelerable conjunct (then the first with an
 # accelerable OR, §6.3) and prefixes its query terms with that column's tag. The same term in two
 # columns never mixes (a jsonb key "1" and an array element 1 differ anyway; a repeated column's two
-# tags hold the same terms). The whole WHERE stays the residual filter, so the rows are the full
-# scan's, across INSERT/UPDATE/DELETE maintenance — the oracle agrees. The `# cost:` assertions pin
+# tags hold the same terms). A single exact integer predicate may cover a key read.
+# Maintenance preserves the same rows as a full scan. The `# cost:` assertions pin
 # that the bound is taken, cross-core identical; query/gin_multi_column_explain.test pins the plans.
 # Format: ../../../design/conformance.md.
 # requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, ddl.gin_multi_column, query.gin_scan, query.gin_any_eq, query.gin_mutation, query.gin_jsonb_ops, query.gin_disjunction, query.gin_bitmap_or, query.gin_multi_column_and, query.logical_connectives, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.order_by, types.i32, types.text, types.array, types.jsonb, func.array_containment, func.array_quantified, func.jsonb_contains, resource.cost_metering
@@ -31,7 +31,7 @@ INSERT INTO t SELECT g, NULL, NULL, NULL FROM generate_series(1001, 1060) g
 
 # ---- the first key column ---------------------------------------------------------------------
 
-# cost: 149
+# cost: 10
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[3] ORDER BY id
 ----
@@ -39,7 +39,7 @@ SELECT id FROM t WHERE tags @> ARRAY[3] ORDER BY id
 5
 6
 
-# cost: 77
+# cost: 7
 query I nosort
 SELECT id FROM t WHERE 1 = ANY(tags) ORDER BY id
 ----

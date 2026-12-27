@@ -157,7 +157,7 @@ SELECT id, m FROM t WHERE id < 1000 ORDER BY id
 # the GIN index itself reflects the deletions — a GIN-bounded SELECT now finds only the surviving
 # rows that still carry the term: ids 1 and 7 hold 10; id 4 (which also held 10) was removed by the
 # DELETE above, so its GIN entries are gone. (Pins that a GIN-bounded mutation maintains the index.)
-# cost: 77
+# cost: 7
 query I nosort
 SELECT id FROM t WHERE 10 = ANY(tags) ORDER BY id
 ----

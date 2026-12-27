@@ -837,6 +837,74 @@ fn execution_paths() {
 }
 
 #[test]
+fn execution_paths_gin_integer_cover() {
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    let mut s = db.session(SessionOptions {
+        capture_paths: true,
+        capture_plan: true,
+        max_cost: 1_000_000,
+        lifetime_max_cost: 10_000_000,
+        ..Default::default()
+    });
+    s.execute(
+        "CREATE TABLE docs(id bigint PRIMARY KEY, tags integer[])",
+        &[],
+    )
+    .unwrap();
+    s.execute(
+        "INSERT INTO docs SELECT g, ARRAY[g, g+1] FROM generate_series(1,256) g",
+        &[],
+    )
+    .unwrap();
+    s.execute("CREATE INDEX docs_gin ON docs USING gin(tags)", &[])
+        .unwrap();
+    for (sql, args, visited) in [
+        (
+            "SELECT id FROM docs WHERE tags @> ARRAY[$1::integer, $2::integer] ORDER BY id",
+            vec![Value::Int(7), Value::Int(8)],
+            1,
+        ),
+        (
+            "SELECT id FROM docs WHERE tags && ARRAY[4,7] ORDER BY id DESC LIMIT 2 OFFSET 1",
+            vec![],
+            3,
+        ),
+        (
+            "SELECT id FROM docs WHERE 7 = ANY(tags) ORDER BY id",
+            vec![],
+            2,
+        ),
+    ] {
+        let mut rows = s.query(sql, &args).unwrap();
+        for row in rows.by_ref() {
+            row.unwrap();
+        }
+        let stats = rows.stats();
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+        let path = stats
+            .paths
+            .iter()
+            .find(|p| p.path == "scan/covering")
+            .expect(sql);
+        assert_eq!((path.rows, path.materialized_rows), (visited, 0));
+    }
+    for sql in [
+        "SELECT id FROM docs WHERE tags @> ARRAY[7] AND id <> 7",
+        "SELECT id FROM docs WHERE tags @> '{}'::integer[]",
+        "SELECT id FROM docs WHERE tags = ARRAY[7,8]",
+    ] {
+        let mut rows = s.query(sql, &[]).unwrap();
+        for row in rows.by_ref() {
+            row.unwrap();
+        }
+        assert!(
+            rows.stats().paths.iter().all(|p| p.path != "scan/covering"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn execution_paths_array_reductions() {
     let path = tmp("paths-arrays.jed");
     let _ = std::fs::remove_file(&path);

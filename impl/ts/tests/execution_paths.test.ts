@@ -72,6 +72,35 @@ test("cursor paths stay private until exhaustion and independent across prepared
   db.close();
 });
 
+test("GIN integer postings cover the PK through OFFSET with both profiles enabled", () => {
+  const db = memDb();
+  const s = db.session({ ...limits, capturePlan: true, capturePaths: true });
+  s.execute("CREATE TABLE d (id i32 PRIMARY KEY, tags i32[])");
+  s.execute("INSERT INTO d SELECT g, ARRAY[g%7,g%11] FROM generate_series(1,100) g");
+  s.execute("INSERT INTO d SELECT g, NULL FROM generate_series(101,1000) g");
+  s.execute("CREATE INDEX d_tags ON d USING gin(tags)");
+  const stmt = s.prepareStatement(
+    "SELECT id FROM d WHERE tags && ARRAY[$1::i32,$2::i32] ORDER BY id DESC LIMIT 3 OFFSET 2",
+  );
+  const args = [intValue(1n), intValue(2n)];
+  const plain = db.session(limits);
+  const baseline = plain.queryPrepared(stmt, args);
+  const values = [...baseline];
+  baseline.close();
+  const before = s.lifetimeCost();
+  const r = s.queryPrepared(stmt, args);
+  assert.deepEqual([...r], values);
+  r.close();
+  assert.equal(r.cost, baseline.cost);
+  assert.equal(r.cost, s.lifetimeCost() - before);
+  const scan = r.stats.paths.find((p) => p.path === "scan/covering");
+  assert.equal(scan?.rows, 5n);
+  assert.equal(scan?.materializedRows, 0n);
+  s.close();
+  plain.close();
+  db.close();
+});
+
 test("path capture preserves packed execution, plans, charges and results", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-paths-"));
   try {

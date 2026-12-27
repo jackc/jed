@@ -1454,6 +1454,9 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		fe.hostBatch, pe.hostBatch = ra.filter, ra.project
 		filterEnv, projectEnv = &fe, &pe
 	}
+	// The covering GIN path supplies a single scratch row containing only
+	// the proven result key. Projection and result admission stay shared.
+	var ginKey storedRow
 	// visitRow runs one scanned row through the pipeline; at is its read-ahead window index, or -1.
 	visitRow := func(row storedRow, guarded bool, at int) (bool, error) {
 		if !guarded {
@@ -1465,11 +1468,14 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		meter.Charge(costs.StorageRowRead)
 		// Materialize the touched columns if the lazy load left them unfetched
 		// (large-values.md §14) — a fresh copy only when needed (resolveColumns).
-		row, err := store.resolveColumns(row, plan.relMasks[0])
-		if err != nil {
-			return false, err
+		if ginKey == nil {
+			var err error
+			row, err = store.resolveColumns(row, plan.relMasks[0])
+			if err != nil {
+				return false, err
+			}
 		}
-		if plan.filter != nil {
+		if ginKey == nil && plan.filter != nil {
 			if at >= 0 {
 				ra.setRow(ra.filter, at, env, meter)
 			}
@@ -1788,14 +1794,27 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		}
 	case sb.gin != nil || sb.gist != nil:
 		var entries []entry
+		var keys [][]byte
 		var pages, slabs int
 		var err error
+		var pk int
+		var pkType scalarType
 		if sb.gin != nil {
 			var query *rExpr
 			if plan.filter != nil {
 				query = ginBoundQuery(plan.filter, sb.gin)
 			}
-			entries, pages, slabs, _, err = db.ginBoundRows(plan.rels[0].db, plan.rels[0].tableName, sb.gin, query, nil, env, meter, plan.relMasks[0], true)
+			var fullScan bool
+			keys, pages, fullScan, err = snap.ginPostings(plan.rels[0].tableName, sb.gin, query, nil, env, meter)
+			if fullScan {
+				entries, pages, slabs, err = store.ScanWithUnits(plan.relMasks[0])
+			} else if len(keys) > 0 {
+				if t, ok := snap.table(plan.rels[0].tableName); ok && ginIntegerCover(plan, t, sb.gin, query, params) {
+					pk = t.PK[0]
+					pkType = t.Columns[pk].Type.Scalar
+					ginKey = make(storedRow, len(t.Columns))
+				}
+			}
 		} else {
 			queries := gistQueryOperands(plan.filter, sb.gist)
 			entries, pages, slabs, _, err = db.gistBoundRows(plan.rels[0].db, plan.rels[0].tableName, sb.gist, queries, nil, env, meter, plan.relMasks[0], true)
@@ -1803,21 +1822,32 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		if err != nil {
 			return selectResult{}, err
 		}
-		// The opclass gather is complete and charged up front. Ordinary entries carry only storage
-		// keys; a degenerate full-scan fallback carries the already-fetched rows and its full block.
+		// GIN returns its key slice directly. GiST and full scans use entries.
 		meter.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs))
 		if canPull {
-			for step := 0; step < len(entries); step++ {
+			count := len(keys) + len(entries)
+			for step := 0; step < count; step++ {
 				if err := meter.Step(); err != nil {
 					return selectResult{}, err
 				}
 				i := step
 				if plan.phys.pkReverse {
-					i = len(entries) - 1 - step
+					i = count - 1 - step
 				}
-				e := entries[i]
+				var e entry
+				if keys != nil {
+					e.Key = keys[i]
+				} else {
+					e = entries[i]
+				}
 				row := e.Row
-				if row == nil {
+				if ginKey != nil {
+					if len(e.Key) != pkType.WidthBytes() {
+						return selectResult{}, ginRunCorrupt()
+					}
+					ginKey[pk] = IntValue(decodeInt(pkType, e.Key))
+					row = ginKey
+				} else if row == nil {
 					var ok bool
 					var n, sl int
 					row, ok, n, sl, err = store.GetWithUnits(e.Key, plan.relMasks[0])
@@ -1840,7 +1870,9 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		}
 	}
 	if db.paths != nil {
-		if sb != nil && (sb.index != nil || sb.indexSet != nil) {
+		if ginKey != nil {
+			db.paths.add("scan/covering", scanned, 0, -1)
+		} else if sb != nil && (sb.index != nil || sb.indexSet != nil) {
 			db.paths.add("scan/index", scanned, scanned, -1)
 		} else {
 			db.paths.add("scan/stream", scanned, -1, -1)
@@ -2958,7 +2990,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		} else if access := plan.accessPredicate(); access != nil {
 			query = ginBoundQuery(access, sb.gin)
 		}
-		entries, pages, sl, f, err := db.ginBoundRows(rel.db, rel.tableName, sb.gin, query, left, env, meter, plan.relMasks[ri], false)
+		entries, pages, sl, f, err := db.ginBoundRows(rel.db, rel.tableName, sb.gin, query, left, env, meter, plan.relMasks[ri])
 		if err != nil {
 			return nil, err
 		}

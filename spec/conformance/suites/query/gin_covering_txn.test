@@ -1,0 +1,54 @@
+# skip: disk — the explicit transaction spans records and requires the same session.
+# Covering reads must see changes to posting keys and restore them after rollback.
+# requires: ddl.create_table, ddl.primary_key, ddl.gin_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, txn.explicit, query.select, query.order_by, query.order_by_pk_scan, query.where_eq, query.set_returning, query.gin_scan, types.i32, types.i64, types.array, func.array_containment, resource.cost_limit, resource.cost_metering
+
+statement ok
+CREATE TABLE docs (id bigint PRIMARY KEY, tags integer[], keep integer)
+
+statement ok
+CREATE INDEX docs_tags ON docs USING gin (tags)
+
+statement ok
+INSERT INTO docs VALUES
+  (-9223372036854775808,'{2,1,1}',1),(-1,'{2,NULL}',0),(0,'{1}',1),
+  (1,'{1,2}',0),(2,'{}',1),(3,'{NULL}',1),(4,NULL,1),
+  (9223372036854775807,'{2,1}',1)
+
+# NULL filler makes posting access selective without changing the lists.
+statement ok
+INSERT INTO docs SELECT g,NULL,0 FROM generate_series(100,200) g
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE docs SET id = -2 WHERE id = -1
+
+statement ok
+DELETE FROM docs WHERE id = 1
+
+statement ok
+INSERT INTO docs VALUES (5,'{2}',1)
+
+# max_cost: 14
+# cost: 13
+query I nosort
+SELECT id FROM docs WHERE tags @> ARRAY[2] ORDER BY id DESC
+----
+9223372036854775807
+5
+-2
+-9223372036854775808
+
+statement ok
+ROLLBACK
+
+# max_cost: 14
+# cost: 13
+query I nosort
+SELECT id FROM docs WHERE tags @> ARRAY[2] ORDER BY id
+----
+-9223372036854775808
+-1
+1
+9223372036854775807

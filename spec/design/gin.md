@@ -166,13 +166,9 @@ contract are shared. Only term extraction and the accelerated operator shapes di
   element types do not resolve (`42883` / `42804`), and an integer or decimal meeting a float is
   the float comparison of [float.md §6](float.md) (the integer or decimal cast to `f64`), not this
   conversion.
-- `consistent` is **the residual operator itself** — see §6: this slice always re-applies
-  the original `@>`/`&&` predicate to each candidate row as the residual `WHERE` filter
-  (the standard bounded-scan contract — [indexes.md §5](indexes.md)), rather than trusting
-  the gather to be exact. For `array_ops` the gather *is* exact, so the residual filter
-  only ever confirms; keeping it (a) costs one `operator_eval` per candidate, already in
-  the cost model, and (b) seats the **lossy** opclasses — the `jsonb_ops` gather (§2.1) is a
-  superset and *must* recheck. "Recheck always" is the v1 posture (§9).
+- The original predicate rechecks candidate rows. The covering read in
+  §6 can prove a complete integer-array predicate from the postings alone.
+  Lossy opclasses and superset strategies still require a recheck.
 
 ### 2.1 `jsonb_ops` (a `jsonb` column)
 
@@ -682,9 +678,9 @@ parameterized Bitmap Index Scan in a SubPlan (`… WHERE d.tags @> o.q`, `… WH
 residual filter evaluates it per row: the two would disagree, and the result and the sequence or
 entropy draws would depend on whether an index exists. With a volatile operand the predicate is a
 filter over the full scan, evaluated per row as PostgreSQL does (`query/index_volatile_operand.test`).
-B-tree bounds already take no such operand. A bare `$N` cannot be a whole array
-operand (`col @> $1`, `col ?| $1`): a bind parameter of array type is the container-parameter
-narrowing ([array.md](array.md) §4, [api.md](api.md) §5), so such a query fails before planning. **`UPDATE`/`DELETE` apply the identical bound to their target-row scan** (the gather +
+B-tree bounds already take no such operand. A bound array parameter can supply the entire operand
+(`col @> $1`, `col ?| $1`) under the container parameter rules in [api.md](api.md) §5.
+**`UPDATE`/`DELETE` apply the identical bound to their target-row scan** (the gather +
 residual filter that finds the rows to rewrite/remove), so the same conjunct that bounds a
 `SELECT` bounds the mutation, chosen against the other candidates by the same estimate and
 canonical tie order ([estimator.md §9.3](estimator.md)). The bound is over the
@@ -733,11 +729,39 @@ PK/ordered/full choice stands.
    the **skip-scan intersection** (§6.2), which reads only the shortest list whole and probes the
    others at the surviving candidates.
 3. The result is the **candidate** storage-key set, in ascending storage-key order.
-4. Each candidate row is fetched from the table tree by **point lookup**, in storage-key
-   order (so downstream order-determinism is unchanged), and the original `@>`/`&&` predicate
-   stays the **residual `WHERE` filter**, re-applied to every fetched row — the standard
-   bounded-scan contract. The bound only narrows which rows are fetched; the result is always
-   correct.
+4. Normally fetch each candidate by point lookup and apply the original
+   WHERE, preserving storage-key order. A posting key can also answer
+   the following exact read without fetching a table row.
+
+**Covering integer-array reads.** In the single-table streaming SELECT,
+require a single built-in integer primary key and exactly one projection,
+that bare key. No DISTINCT. The whole filter must be one built-in
+`array_ops` match on a built-in integer array, using contains
+(`col @> Q`, including its commutator), overlaps (either direction), or
+integer membership (`c = ANY(col)`). Accept a folded integer or array
+constant, a parameter, a plain integer cast of an integer binding or a
+flat ARRAY of integer literals, NULLs, integer bindings and such casts.
+Use only a single bound without disjunction or combined columns.
+Keep the ordinary path for all other expressions, including additional
+conjuncts and comparisons that require a residual check.
+
+Apply §6 step 1 first. In particular `@> '{}'` is a full scan and still
+requires its filter. For actual postings the integer term encoding is
+injective. The intersection, union or membership exactly identifies
+true rows, including in the presence of duplicate or NULL elements.
+Decode the untagged signed integer storage key, rejecting a malformed
+width with XX001. Retain the requested direction, OFFSET, LIMIT, result
+memory admission and row accounting. Record `scan/covering` with zero
+materialized input rows. This is a physical shortcut within the chosen
+GIN scan, with no change to plan selection or logical node identities.
+
+**Ordered posting operations.** A pair of ordered posting lists can be
+unioned by advancing the smaller key and advancing both on a tie. For
+ALL, the same-leaf test is monotone in the last candidate. Search for
+its endpoint in larger steps, then narrow to the first miss. Merge the
+ordered probes with the run keys within each group. Preserve the same
+group boundaries, run past the final probe, charges, and run validation
+as §6.2, including variable-width storage keys.
 
 ### 6.2 The ALL-mode skip-scan intersection
 
@@ -894,10 +918,20 @@ A GIN-bounded scan accrues, in place of the full-scan block:
 - **The residual filter** (`operator_eval` for the `@>`/`&&` recheck per candidate) and
   **`row_produced`**, unchanged.
 
+Check pending `gin_entry` work after decoding each posting run and
+before probing each leaf group. If the new total would exhaust a
+ceiling, debit that total and stop without constructing the rest of
+the candidate set. Otherwise settle once at the end of the gather.
+This bounds additional decoding even when there are no survivors.
+
+The exact covering read in §6 instead pays the posting gather, one
+`storage_row_read` per candidate pulled and output work. No table fetch
+or residual evaluation occurs ([cost.md §3](cost.md)).
+
 A provably-empty bound charges nothing; the `@> '{}'` fallback charges the full scan it
 falls back to. A **GIN-bounded `UPDATE`/`DELETE`** accrues this **same scan block** (the gather
 + per-candidate point lookup + residual `operator_eval`), in place of its full-scan block — so
-a `DELETE … WHERE col @> Q` costs the same scan as the matching `SELECT … WHERE col @> Q`,
+a `DELETE … WHERE col @> Q` costs the same scan as a matching non-covering `SELECT … WHERE col @> Q`,
 minus the `row_produced` a bare mutation does not emit (a `RETURNING` clause restores it, plus
 its projection's units); the phase-2 rewrite/remove and index maintenance are **unmetered**
 writes (as for any mutation — [cost.md §3](cost.md)). `CREATE INDEX … USING gin` charges its
@@ -1020,7 +1054,7 @@ rows, `gin_entry` reads, and index pages, and the predicate's logical selectivit
   the `=` strategy (`GinEqualStrategy`, strategy 4), so this **matches** PG (both can use the
   index; same rows either way). PG's `ginarrayconsistent` *also* marks the `=` strategy
   **lossy → recheck** (its comment: `array_eq` and `array_contain_compare` handle NULLs
-  differently), so jed's always-recheck posture (§2) aligns with PG here exactly — unlike
+  differently), so jed's recheck for this strategy (§2) aligns with PG here exactly — unlike
   `@>`/`&&`, which PG marks non-lossy.
 - **`const = ANY(col)` membership IS accelerated** (§1/§6) — a single-term `@>` gather; PostgreSQL
   full-scans it (oracle-verified: a sequential scan even with `enable_seqscan = off`). A jed
@@ -1032,17 +1066,16 @@ rows, `gin_entry` reads, and index pages, and the predicate's logical selectivit
   wrong, and jed's bound is not:** the two differ under NULL (`42 = ANY('{1,NULL}')` is NULL,
   `'{1,NULL}' @> '{42}'` is false), so swapping one for the other changes `NOT (…)` or a
   select-list value. jed rewrites nothing. It applies the bound only to a `WHERE` conjunct, where
-  NULL and FALSE both drop the row, and keeps `c = ANY(col)` as the residual recheck (§6). The gather
+  NULL and FALSE both drop the row, and keeps `c = ANY(col)` as the residual recheck unless the exact
+  covering proof in §6 applies. The gather
   is a superset because a TRUE row has an element equal to `c` and so is in `c`'s posting list.
   Exactness rests on two jed facts: `c` is converted to the element type before its term is taken
   (§2 *Float terms*), and every collation is deterministic, so text `=` is byte identity (§4.2).
   PostgreSQL's non-deterministic ICU collations would break a byte-term gather, and jed would have
   to revisit this when it adds one.
-- **Recheck always** — jed re-applies the residual predicate to every candidate even though
-  the `array_ops` gather is exact (§2); an overriding-reason simplification that also seats
-  the future lossy opclasses. (PG marks `array_ops` `@>`/`&&` as non-lossy and can skip the
-  recheck.) Unobservable in results; it only adds the (already-metered) residual
-  `operator_eval`.
+- **Rechecks.** Even for non-lossy terms, keep a uniform residual
+  evaluation outside the covering shape in §6. This keeps expression
+  evaluation and error handling shared with lossy strategies.
 - **Error code on a non-indexable column** matches PG's code (42704 for a type with no GIN
   operator class, 0A000 for the deferred element types), house-style messages.
 - **`jsonb_ops` over-long terms** — PostgreSQL hashes a key/string longer than 125 bytes into its
@@ -1101,5 +1134,5 @@ vertical slice with a NoREC obligation ([conformance.md §8](conformance.md)):
   [indexes.md §5.1](indexes.md).)
 - **Posting runs** have landed (§4.5). Runs are never merged after deletes, and a posting list
   stays inside the one entry tree (no separate posting tree, PostgreSQL's layout for a very long list).
-- **Recheck elision** — proving the `array_ops` gather exact and dropping the residual
-  `operator_eval` for non-lossy opclasses.
+- **Further covering reads** — extend the proof in §6 to additional
+  lossless element types and primary-key layouts.
