@@ -2688,6 +2688,14 @@ Check for `scan/index` with zero materialized rows on these packed data,
 and exactly 150 candidates on the window. `gin_pair_contained` also
 exercises lossy rechecks, where only a fraction of candidates survive.
 
+**GIN maintenance.** Compare the existing two-tag intersection delete
+(`gin_delete`) with one primary-key deletion (`gin_delete_pk`) and all
+matches of one tag (`gin_delete_tag`). The latter revisits leaves and
+edits thousands of postings. `gin_update_pk` exercises removal and
+reinsertion on a single row. Each case uses the same 200,000-row table,
+one statement per transaction and rollback. These measure statement
+execution with rollback and exclude commit and subsequent cleanup.
+
 **Covering GIN plan selection.** `gin_covering_common`,
 `gin_covering_common_recheck`, `gin_covering_rare` and `gin_empty_contains` use the same
 16,384-row table after ANALYZE. Each array has two distinct tags.

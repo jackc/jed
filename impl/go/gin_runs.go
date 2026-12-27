@@ -63,7 +63,10 @@ func ginSharedPrefix(a, b []byte) int {
 // against the last).
 func ginEncodeRun(term []byte, keys [][]byte) []byte {
 	last := keys[len(keys)-1]
-	var body []byte
+	// Use stack space for the usual bounded body. Only the exact
+	// run bytes are retained by the tree, even for singleton terms.
+	var buf [ginRunMaxBytes]byte
+	body := buf[:0]
 	prev := last
 	for _, k := range keys[:len(keys)-1] {
 		shared := ginSharedPrefix(prev, k)
@@ -179,24 +182,20 @@ func ginTermBound(term []byte) keyBound {
 func ginRunAtOrAfter(store *tableStore, term, key []byte) ([]byte, error) {
 	b := ginTermBound(term)
 	b.lo = append(append([]byte{}, term...), key...)
-	var found []byte
-	err := store.ScanRange(b, func(k []byte, _ storedRow) (bool, error) {
-		found = append([]byte{}, k...)
-		return false, nil
-	})
-	return found, err
+	if store.rows.root == nil {
+		return nil, nil
+	}
+	return store.rows.root.endpointKey(b, store.leafSrc(), false)
 }
 
 // ginRunBefore is the last run key of term before term ‖ key.
 func ginRunBefore(store *tableStore, term, key []byte) ([]byte, error) {
 	b := ginTermBound(term)
 	b.hi = append(append([]byte{}, term...), key...)
-	var found []byte
-	err := store.ScanRangeRev(b, func(k []byte, _ storedRow) (bool, error) {
-		found = append([]byte{}, k...)
-		return false, nil
-	})
-	return found, err
+	if store.rows.root == nil {
+		return nil, nil
+	}
+	return store.rows.root.endpointKey(b, store.leafSrc(), true)
 }
 
 func ginReplaceRun(store *tableStore, old []byte, runs [][]byte) error {
@@ -204,7 +203,7 @@ func ginReplaceRun(store *tableStore, old []byte, runs [][]byte) error {
 		return err
 	}
 	for _, r := range runs {
-		if _, err := store.Insert(r, nil); err != nil {
+		if err := store.insertAbsent(r, nil, store.leafSrc()); err != nil {
 			return err
 		}
 	}
@@ -261,7 +260,12 @@ func ginRemove(store *tableStore, term, key []byte) (bool, error) {
 	if err != nil || run == nil {
 		return false, err
 	}
-	keys, err := ginDecodeRun(len(term), run)
+	// Ordinary runs fit in a small scratch buffer. Validate every key
+	// before editing. The decoder grows both slices for longer keys.
+	var buf [4 * ginRunMaxBytes]byte
+	var slots [ginRunMaxBytes/3 + 1][]byte
+	d := ginRunDecoder{buf: buf[:0]}
+	keys, err := d.appendRun(slots[:0], len(term), run)
 	if err != nil {
 		return false, err
 	}
@@ -270,9 +274,10 @@ func ginRemove(store *tableStore, term, key []byte) (bool, error) {
 		return false, nil
 	}
 	keys = append(keys[:at], keys[at+1:]...)
-	var runs [][]byte
+	var replacement [1][]byte
+	runs := replacement[:0]
 	if len(keys) > 0 {
-		runs = ginSplitRuns(term, keys, nil)
+		runs = ginSplitRuns(term, keys, runs)
 	}
 	return true, ginReplaceRun(store, run, runs)
 }

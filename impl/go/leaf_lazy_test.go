@@ -186,6 +186,18 @@ func lazyWorkload(t *testing.T, lazy bool) (string, []byte) {
 
 	reopen()
 	query("SELECT * FROM w ORDER BY id")
+
+	// Packed array pages with more than 256 rows. Removing the only
+	// extreme shrinks the width. The old width is unsafe for underflow.
+	exec("CREATE TABLE a (id bigint PRIMARY KEY, tags bigint[])")
+	exec("INSERT INTO a SELECT g, CASE WHEN g=313 THEN ARRAY[32767::bigint] WHEN g %% 11=0 THEN NULL WHEN g %% 7=0 THEN '{}'::bigint[] ELSE ARRAY[g %% 16,g %% 8] END FROM generate_series(1,4096) g")
+	exec("CREATE INDEX a_tags ON a USING gin (tags)")
+	reopen()
+	exec("DELETE FROM a WHERE tags @> ARRAY[32767::bigint]")
+	reopen()
+	exec("DELETE FROM a WHERE id BETWEEN 1071 AND 1903")
+	reopen()
+	query("SELECT count(*),sum(cardinality(tags)) FROM a WHERE tags && ARRAY[1::bigint,5::bigint]")
 	sess.Close()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

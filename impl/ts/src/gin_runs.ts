@@ -207,29 +207,28 @@ export function ginRunAtOrAfter(
   return runSync(ginRunAtOrAfterSteps(store, term, key));
 }
 
-export function* ginRunAtOrAfterSteps(
+export function ginRunAtOrAfterSteps(
   store: TableStore,
   term: Uint8Array,
   key: Uint8Array,
 ): Steps<Uint8Array | null> {
   const b = { ...ginTermBound(term), lo: concat(term, key) };
-  const first = yield* store.scanStepsIter(b, false).nextSteps();
-  return first.done ? null : first.value[0].slice();
+  return store.firstKeySteps(b, false);
 }
 
-function* runBeforeSteps(
+function runBeforeSteps(
   store: TableStore,
   term: Uint8Array,
   key: Uint8Array,
 ): Steps<Uint8Array | null> {
   const b = { ...ginTermBound(term), hi: concat(term, key) };
-  const first = yield* store.scanStepsIter(b, true).nextSteps();
-  return first.done ? null : first.value[0].slice();
+  return store.firstKeySteps(b, true);
 }
 
 function* replaceRunSteps(store: TableStore, old: Uint8Array, runs: Uint8Array[]): Steps<void> {
   yield* store.removeSteps(old);
-  for (const r of runs) yield* store.insertSteps(r, []);
+  // The replacement maxima are strictly between the neighbouring runs.
+  for (const r of runs) yield* store.putSteps(r, []);
 }
 
 function searchKeys(keys: Uint8Array[], key: Uint8Array): { at: number; found: boolean } {
@@ -280,6 +279,70 @@ export function* ginInsertSteps(
   return yield* store.insertSteps(ginEncodeRun(term, [key.slice()]), []);
 }
 
+// Common case: a short run of equal-width keys. Decode into one bounded
+// buffer, retaining the maximum in slot zero. Validate the entire run even
+// after finding the target. Unusual shapes use the general decoder below.
+// null means absent, undefined requests the general path.
+function removeFixedRun(
+  term: Uint8Array,
+  run: Uint8Array,
+  key: Uint8Array,
+): Uint8Array | null | undefined {
+  const w = key.length;
+  const end = run.length - 2;
+  const start = term.length + w;
+  if (
+    run.length > GIN_RUN_MAX_BYTES ||
+    !w ||
+    start >= end ||
+    run[end] !== 0 ||
+    run[end + 1] !== end - start
+  )
+    return undefined;
+  // A distinct fixed-width key needs at least two varints and one suffix byte.
+  const keys = new Uint8Array(w * (1 + Math.floor((end - start) / 3)));
+  keys.set(run.subarray(term.length, start));
+  let removed = compareBytes(key, keys.subarray(0, w)) === 0 ? 0 : -1;
+  let last = 0;
+  for (let p = start; p < end; ) {
+    const shared = run[p++]!;
+    const suffix = run[p++]!;
+    if (!suffix || shared + suffix !== w || p + suffix > end) return undefined;
+    // In canonical front coding the first suffix byte determines the
+    // order. The first body key compares against the maximum.
+    if (last === 0 ? run[p]! >= keys[shared]! : run[p]! <= keys[last + shared]!) return undefined;
+    const at = last + w;
+    for (let i = 0; i < shared; i++) keys[at + i] = keys[last + i]!;
+    for (let i = shared; i < w; i++) keys[at + i] = run[p++]!;
+    let i = 0;
+    while (i < w && keys[at + i] === key[i]) i++;
+    if (i === w) removed = at;
+    last = at;
+  }
+  if (compareBytes(keys.subarray(last, last + w), keys.subarray(0, w)) >= 0) throw corrupt();
+  if (removed < 0) return null;
+
+  // Recode against the surviving maximum, including when the old maximum
+  // was itself removed. For equal widths the run can only shrink.
+  const max = removed === 0 ? last : 0;
+  let prev = max;
+  let pos = start;
+  const out = new Uint8Array(run.length);
+  out.set(term);
+  out.set(keys.subarray(max, max + w), term.length);
+  for (let at = w; at <= last; at += w) {
+    if (at === removed || at === max) continue;
+    let shared = 0;
+    while (shared < w && keys[prev + shared] === keys[at + shared]) shared++;
+    out[pos++] = shared;
+    out[pos++] = w - shared;
+    for (let i = shared; i < w; i++) out[pos++] = keys[at + i]!;
+    prev = at;
+  }
+  out[pos + 1] = pos - start;
+  return out.subarray(0, pos + 2);
+}
+
 // ginRemove removes the posting (term, key) (gin.md §4.5): its run loses the key, and an emptied run is
 // removed. false when the posting is absent.
 export function ginRemove(store: TableStore, term: Uint8Array, key: Uint8Array): boolean {
@@ -293,6 +356,12 @@ export function* ginRemoveSteps(
 ): Steps<boolean> {
   const run = yield* ginRunAtOrAfterSteps(store, term, key);
   if (run === null) return false;
+  const edited = removeFixedRun(term, run, key);
+  if (edited === null) return false;
+  if (edited !== undefined) {
+    yield* replaceRunSteps(store, run, [edited]);
+    return true;
+  }
   const keys = ginDecodeRun(term.length, run);
   const { at, found } = searchKeys(keys, key);
   if (!found) return false;

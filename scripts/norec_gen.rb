@@ -344,6 +344,7 @@
 #   gin_runs — GIN posting runs under churn (gin.md §4.5): a scattered load then DELETE/UPDATE/INSERT
 #              batches; `@>` / `&&` / `= ANY` through the maintained runs vs `<@` full scans, against
 #              by-construction counts and sums. Check non-covering windows after rechecks, too.
+#              Delete a packed array's sole outlier and a scattered tag from a narrow bigint table.
 #   gin_text — GIN over text[] (gin.md §4.2): `tags @> Q` / `k = ANY(tags)` gather through each element's
 #              C text key cut at 128 bytes (long elements sharing a prefix share a term); the
 #              equivalent `Q <@ COALESCE(tags, tags)` / `ARRAY[k] <@ COALESCE(tags, tags)` are NOT GIN-accelerated (full scan). Both
@@ -747,6 +748,7 @@ GIN_JSONPATH_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_s
                       expr.jsonpath_match cast.operator].freeze
 GIN_RUNS_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_any_eq
                   query.gin_mutation dml.insert dml.insert_multi_row dml.update dml.delete query.select
+                  dml.insert_select query.set_returning types.i64 expr.case
                   query.aggregates query.logical_connectives types.i32 types.text types.array
                   func.array_containment func.array_quantified expr.arithmetic cast.operator
                   query.gin_array_eq query.gin_contained query.order_by query.order_by_pk_scan
@@ -4817,6 +4819,28 @@ def gen_gin_runs(seed)
       out << "# max_cost: 1000000"
       q(out, "II", "SELECT n, cardinality(tags) FROM t WHERE #{col} #{op} '{#{terms.join(',')}}'::i32[] ORDER BY id #{direction} LIMIT 11 OFFSET #{offset}", expected)
     end
+  end
+
+  # Packed leaves hold more than 256 rows. Removing the sole outlier
+  # narrows the offsets. Scattered removals then edit the shared runs.
+  outlier = rng.rand(1..8)
+  drop = rng.rand(0...16)
+  stmt(out, "CREATE TABLE packed (id bigint PRIMARY KEY, tags bigint[])")
+  stmt(out, "INSERT INTO packed SELECT g, CASE WHEN g = #{outlier} THEN '{16,4095}'::bigint[] " \
+            "WHEN g % 17 = 0 THEN NULL WHEN g % 31 = 0 THEN '{}'::bigint[] " \
+            "ELSE ARRAY[16::bigint, (g % 16)::bigint] END FROM generate_series(1,2048) AS g")
+  stmt(out, "CREATE INDEX packed_gin ON packed USING gin (tags)")
+  [4095, drop].each do |term|
+    out << "# max_cost: 1000000"
+    stmt(out, "DELETE FROM packed WHERE tags @> '{#{term}}'::bigint[]")
+  end
+  present, other = (1..2048).partition { |id| id % 17 != 0 && id % 31 != 0 }
+  present.reject! { |id| id == outlier || id % 16 == drop }
+  q(out, "II", "SELECT count(*), sum(id) FROM packed",
+    [(present.size + other.size).to_s, (present.sum + other.sum).to_s])
+  ["tags", "COALESCE(tags, tags)"].each do |col|
+    q(out, "II", "SELECT count(*), sum(id) FROM packed WHERE #{col} @> '{16}'::bigint[]",
+      [present.size.to_s, present.sum.to_s])
   end
   out.join("\n") + "\n"
 end

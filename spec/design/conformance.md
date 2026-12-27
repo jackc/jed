@@ -737,6 +737,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   compare GIN lookups against full scans over `COALESCE(tags, tags)` in memory and
   on disk. Project a payload and array cardinality in ascending and descending
   key windows to check that rechecks discard false positives before OFFSET and LIMIT.
+  On a narrow bigint table, remove the packed array's sole high outlier and then
+  a scattered set of rows. Check the survivors, including NULL and empty arrays,
+  and compare the shared tag's posting list with a full scan.
   **gin_stats** — compare a bound array with the same predicate over a wrapped
   column before and after ANALYZE. A common tag makes the full posting gather
   expensive for a short prefix and worthwhile for a deep offset. Check both

@@ -200,11 +200,27 @@ function lazyWorkload(dir: string, lazy: boolean): { rows: string; file: Uint8Ar
   show("SELECT count(*), sum(a), sum(k), count(DISTINCT d) FROM w");
   exec("COMMIT");
 
+  // More than 256 records fit per leaf, with NULLs, empty arrays and
+  // one high outlier. Deleting it must narrow the surviving offsets.
+  exec("CREATE TABLE tags (id bigint PRIMARY KEY, a bigint[])");
+  exec(`INSERT INTO tags SELECT x,
+    CASE WHEN x = 11 THEN ARRAY[65535::bigint]
+         WHEN x % 17 = 0 THEN NULL
+         WHEN x % 13 = 0 THEN '{}'::bigint[]
+         ELSE ARRAY[x % 8, (x + 1) % 8] END
+    FROM generate_series(1, 3200) AS g(x)`);
+  exec("CREATE INDEX tags_idx ON tags USING gin (a)");
   reopen();
+  exec("DELETE FROM tags WHERE a @> ARRAY[65535::bigint]");
+  exec("DELETE FROM tags WHERE id % 103 = 0");
+  exec("DELETE FROM tags WHERE id BETWEEN 200 AND 875");
+  reopen();
+  show("SELECT count(*), sum(id), sum(cardinality(a)) FROM tags");
   show("SELECT * FROM w ORDER BY id");
   sess.close();
   db.close();
   checkPackedSizes(path, "w");
+  checkPackedSizes(path, "tags");
   return { rows: out.join("\n"), file: readFileSync(path) };
 }
 

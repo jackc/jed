@@ -67,25 +67,26 @@ fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
 /// `term ‖ last ‖ body ‖ u16 BE len(body)`, where the body front-codes every key but the last, in
 /// ascending order, each as `varint(shared) ‖ varint(suffix length) ‖ suffix` against the previous
 /// key (the first against the last).
-pub(crate) fn encode_run(term: &[u8], keys: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn encode_run(term: &[u8], keys: &[impl AsRef<[u8]>]) -> Vec<u8> {
     let (last, rest) = keys
         .split_last()
         .expect("a posting run holds a storage key");
-    let mut body = Vec::new();
-    let mut prev: &[u8] = last;
-    for key in rest {
-        let shared = shared_prefix(prev, key);
-        push_varint(&mut body, shared);
-        push_varint(&mut body, key.len() - shared);
-        body.extend_from_slice(&key[shared..]);
-        prev = key;
-    }
-    let mut out = Vec::with_capacity(term.len() + last.len() + body.len() + 2);
+    let last = last.as_ref();
+    let mut out = Vec::with_capacity(GIN_RUN_MAX_BYTES.max(term.len() + last.len() + 2));
     out.extend_from_slice(term);
     out.extend_from_slice(last);
-    out.extend_from_slice(&body);
+    let start = out.len();
+    let mut prev = last;
+    for key in rest {
+        let key = key.as_ref();
+        let shared = shared_prefix(prev, key);
+        push_varint(&mut out, shared);
+        push_varint(&mut out, key.len() - shared);
+        out.extend_from_slice(&key[shared..]);
+        prev = key;
+    }
     out.extend_from_slice(
-        &u16::try_from(body.len())
+        &u16::try_from(out.len() - start)
             .expect("a run body fits u16 (runs grow only to GIN_RUN_MAX_BYTES)")
             .to_be_bytes(),
     );
@@ -199,7 +200,7 @@ pub(crate) fn pack_runs(term: &[u8], keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
 
 /// The runs of a run's key list after an edit (gin.md §4.5): one run when it fits, else the first
 /// `ceil(n/2)` keys and the rest, each split again the same way until it fits or holds one key.
-fn split_runs(term: &[u8], keys: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
+fn split_runs(term: &[u8], keys: &[impl AsRef<[u8]>], out: &mut Vec<Vec<u8>>) {
     let run = encode_run(term, keys);
     if run.len() <= GIN_RUN_MAX_BYTES || keys.len() == 1 {
         out.push(run);
@@ -226,14 +227,7 @@ pub(crate) fn run_at_or_after(
     term: &[u8],
     key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    let mut bound = term_bound(term);
-    bound.lo = Some([term, key].concat());
-    let mut found = None;
-    store.scan_range(&bound, &mut |k, _| {
-        found = Some(k.to_vec());
-        Ok(false)
-    })?;
-    Ok(found)
+    store.first_key_at_or_after(&[term, key].concat(), term)
 }
 
 /// The last run key of `term` before `term ‖ key`.
@@ -282,7 +276,7 @@ pub(crate) fn gin_insert(store: &mut TableStore, term: &[u8], key: &[u8]) -> Res
             return Ok(true);
         }
     }
-    store.insert(encode_run(term, &[key.to_vec()]), Vec::new())
+    store.insert(encode_run(term, &[key]), Vec::new())
 }
 
 /// Remove the posting `(term, key)` (gin.md §4.5): its run loses the key, and an emptied run is
@@ -291,14 +285,47 @@ pub(crate) fn gin_remove(store: &mut TableStore, term: &[u8], key: &[u8]) -> Res
     let Some(run) = run_at_or_after(store, term, key)? else {
         return Ok(false);
     };
-    let mut keys = decode_run(term.len(), &run)?;
-    let Ok(at) = keys.binary_search_by(|k| k.as_slice().cmp(key)) else {
-        return Ok(false);
-    };
-    keys.remove(at);
     let mut runs = Vec::new();
-    if !keys.is_empty() {
-        split_runs(term, &keys, &mut runs);
+    if run.len() <= GIN_RUN_MAX_BYTES {
+        // Each front-coded posting has two varints and a nonempty
+        // suffix. No reconstructed key can exceed the entire run.
+        const SLOTS: usize = GIN_RUN_MAX_BYTES / 3 + 1;
+        let mut buf = [0; SLOTS * GIN_RUN_MAX_BYTES];
+        let mut free = &mut buf[..];
+        let mut keys = [&[][..]; SLOTS];
+        let mut n = 0;
+        let mut found = false;
+        visit_run(
+            term.len(),
+            &run,
+            &mut Vec::with_capacity(GIN_RUN_MAX_BYTES),
+            &mut |k| {
+                if k == key {
+                    found = true;
+                } else {
+                    let dst = free.split_off_mut(..k.len()).expect("bounded run");
+                    dst.copy_from_slice(k);
+                    keys[n] = dst;
+                    n += 1;
+                }
+            },
+        )?;
+        if !found {
+            return Ok(false);
+        }
+        if n > 0 {
+            split_runs(term, &keys[..n], &mut runs);
+        }
+    } else {
+        // A long term or key may have a run of its own.
+        let mut keys = decode_run(term.len(), &run)?;
+        let Ok(at) = keys.binary_search_by(|k| k.as_slice().cmp(key)) else {
+            return Ok(false);
+        };
+        keys.remove(at);
+        if !keys.is_empty() {
+            split_runs(term, &keys, &mut runs);
+        }
     }
     replace_run(store, &run, runs)?;
     Ok(true)

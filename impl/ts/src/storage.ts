@@ -28,6 +28,7 @@ import {
   compareKeyAt,
   decodedLeafCopy,
   decodedRows,
+  keyAt,
   nodeLen,
   search,
   isPointBound,
@@ -35,6 +36,7 @@ import {
   pmapFromSkeleton,
   storedIndex,
   storedLeaf,
+  TreeStepIterator,
   unboundedBound,
 } from "./pmap.ts";
 import type { DeleteRun, KeyBound, LeafShape, LeafSource, PNode, Span } from "./pmap.ts";
@@ -446,7 +448,12 @@ export class TableStore {
     runSync(this.replaceSteps(key, row));
   }
 
-  *replaceSteps(key: Uint8Array, row: Row): Steps<void> {
+  replaceSteps(key: Uint8Array, row: Row): Steps<void> {
+    return this.putSteps(key, row);
+  }
+
+  // An overwrite or an insertion whose caller has already proved uniqueness.
+  *putSteps(key: Uint8Array, row: Row): Steps<void> {
     const [weight, stored] = this.weight(key, row);
     yield* this.rows.putSteps(key, row, weight, this.cap, this.writeShape(), this.leafSrc());
     this.stage(key, stored);
@@ -1119,6 +1126,14 @@ export class TableStore {
 
   scanStepsIter(b: KeyBound, reverse: boolean): StepIterator<[Uint8Array, Row]> {
     return this.rows.scanRangeStepsIter(b, this.leafSrc(), reverse);
+  }
+
+  // A one-key probe returns an independent byte string. No cursor or page
+  // reference escapes, so a writer can keep editing its own generation.
+  *firstKeySteps(b: KeyBound, reverse: boolean): Steps<Uint8Array | null> {
+    const probe = new TreeStepIterator(this.rows.rootNode(), b, this.leafSrc(), reverse, keyAt);
+    const first = yield* probe.nextSteps();
+    return first.done ? null : first.value.slice();
   }
 
   scanRowsIter(b: KeyBound, reverse: boolean): Generator<Row> {

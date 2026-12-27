@@ -1315,6 +1315,17 @@ impl TableStore {
         Ok(())
     }
 
+    /// Single-key seek within one posting list.
+    pub(crate) fn first_key_at_or_after(
+        &self,
+        probe: &[u8],
+        prefix: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let src = make_src(&self.paging, &self.shape);
+        self.rows
+            .first_key_at_or_after(probe, prefix, src.as_ref().map(|s| s as &dyn LeafSource))
+    }
+
     /// Stream the rows whose primary key lies within `b` to `visit`, in key order, stopping (without
     /// faulting further leaves) the moment `visit` returns `Ok(false)` — the genuine LIMIT
     /// short-circuit (spec/design/cost.md §3 "LIMIT short-circuit").

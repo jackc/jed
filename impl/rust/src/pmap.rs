@@ -832,21 +832,26 @@ impl Node {
             }
             return (bytes <= limit).then_some(true);
         }
-        if n >= base.len() || (!shape.item_cols.is_empty() && base.len() > 256) {
+        if n >= base.len() {
             return None;
         }
         for fc in &shape.for_cols {
             bytes = bytes.saturating_sub(n * fc.w);
         }
-        if bytes <= limit || (!shape.item_cols.is_empty() && lz.at.iter().any(|&at| at < 0)) {
+        if bytes <= limit
+            || (shape.item_cols.iter().any(|ic| ic.arr_w == 0)
+                && (base.len() > 256 || lz.at.iter().any(|&at| at < 0)))
+        {
             return None;
         }
         for ic in &shape.item_cols {
-            if ic.arr_w != 0 {
-                return None;
-            }
-            // A deletion increases dictionary savings by at most one byte.
-            bytes = bytes.saturating_sub(base.region_saving(ic.col) + (base.len() - n));
+            let upper = if ic.arr_w != 0 {
+                base.array_saving_bound(ic.col, ic.arr_w, &lz.at)?
+            } else {
+                // A deletion increases dictionary savings by at most one byte.
+                base.region_saving(ic.col) + (base.len() - n)
+            };
+            bytes = bytes.saturating_sub(upper);
         }
         (bytes > limit).then_some(false)
     }
@@ -2178,6 +2183,45 @@ impl PMap {
             nodes += 1;
         }
         Ok((cur.search(key).ok().map(|i| (cur, i)), nodes))
+    }
+
+    /// Seek a single successor in an index without materializing its row,
+    /// building both range endpoints or reading ahead over its siblings.
+    pub(crate) fn first_key_at_or_after(
+        &self,
+        probe: &[u8],
+        prefix: &[u8],
+        src: Option<&dyn LeafSource>,
+    ) -> Result<Option<Vec<u8>>> {
+        fn seek(
+            node: &Node,
+            probe: &[u8],
+            prefix: &[u8],
+            src: Option<&dyn LeafSource>,
+        ) -> Result<Option<Vec<u8>>> {
+            if node.is_leaf() {
+                let (Ok(i) | Err(i)) = node.search(probe);
+                return Ok((i < node.len()).then(|| node.key_at(i).into_owned()));
+            }
+            let first = node.child_slot(probe);
+            for i in first..node.children.len() {
+                // A stale separator may route us just before a leaf
+                // boundary. Only cross it while still inside the prefix.
+                if i > first && !node.keys[i - 1].starts_with(prefix) {
+                    break;
+                }
+                let next = child(node, i, src)?;
+                if let Some(key) = seek(&next, probe, prefix, src)? {
+                    return Ok(Some(key));
+                }
+            }
+            Ok(None)
+        }
+        debug_assert!(probe.starts_with(prefix));
+        let Some(root) = self.root.as_deref() else {
+            return Ok(None);
+        };
+        Ok(seek(root, probe, prefix, src)?.filter(|key| key.starts_with(prefix)))
     }
 
     /// Insert or overwrite `key` with `val` (whose on-disk record size is `weight`); `cap` is the

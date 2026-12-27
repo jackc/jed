@@ -19,7 +19,9 @@
 
 use std::borrow::Cow;
 
-use super::leaf_compact::{ColAcc, ForCol, ForFacts, for_eligible, for_slot, row_items};
+use super::leaf_compact::{
+    ArrAcc, ColAcc, ForCol, ForFacts, arr_saving, for_eligible, for_slot, row_items,
+};
 use super::{
     Cap, ChainSource, CompressMemo, Disp, Item, LeafShape, LeafSizes, PackedLeaf, PaxDirs,
     RegionDir, Result, Row, Sealer, Unfetched, Value, VarSpan, all_inline_size,
@@ -452,6 +454,33 @@ fn for_facts_of(
         count += 1;
     }
     (r, count)
+}
+
+impl PackedLeaf {
+    /// An upper bound on array savings after deletions (leaf-write-cost.md §10).
+    /// Counts are exact, but the range witnessed by the first few surviving
+    /// arrays can only understate the width of the survivors' packed offsets.
+    pub(crate) fn array_saving_bound(&self, c: usize, w: usize, slots: &[i32]) -> Option<usize> {
+        let counts = self.integer_array_counts(c)?;
+        let mut arr = ArrAcc::default();
+        for &slot in slots {
+            let i = usize::try_from(slot).ok()?;
+            match counts[i] {
+                u8::MAX => {}
+                0 => arr.empties += 1,
+                n => {
+                    arr.arrays += 1;
+                    arr.elems += usize::from(n);
+                    if arr.arrays <= 8 {
+                        for value in self.integer_array(c, i)? {
+                            arr.r.add(value);
+                        }
+                    }
+                }
+            }
+        }
+        Some(arr_saving(slots.len(), w, &arr))
+    }
 }
 
 /// Measure item column `j` over a lazy leaf's rows. A row still on the page is classified from its

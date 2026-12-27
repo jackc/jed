@@ -2092,6 +2092,42 @@ function arrAccPacked(
   return true;
 }
 
+// Count all surviving arrays, but only sample offsets from up to eight
+// nonempty ones. Their range is a lower bound on the new bit width, so
+// arrSaving gives an upper bound on the saving (leaf-write-cost.md §10).
+function packedArraySavingBound(
+  payload: Uint8Array,
+  r: ArrRegion,
+  lazy: number[],
+): number | undefined {
+  if (r.bits > 24) return undefined;
+  let empties = 0;
+  let arrays = 0;
+  let elems = 0;
+  let lo = Infinity;
+  let hi = 0;
+  for (const at of lazy) {
+    if (at < 0) return undefined;
+    const count = payload[r.counts + at]!;
+    if (count === 255) continue;
+    if (!count) {
+      empties++;
+      continue;
+    }
+    arrays++;
+    elems += count;
+    if (arrays <= 8 && r.bits > 0) {
+      let bit = paxArrBit(payload, r, at);
+      for (let j = 0; j < count; j++, bit += r.bits) {
+        const offset = getBitsN(payload, bit, r.bits);
+        lo = Math.min(lo, offset);
+        hi = Math.max(hi, offset);
+      }
+    }
+  }
+  return arrSaving(lazy.length, r.w, empties, arrays, elems, hi > lo ? bitLenN(hi - lo) : 0);
+}
+
 // forRangeBw is the offset width of a base-plus-offsets column of width w over this range.
 function forRangeBw(r: ForRange, w: number): number {
   if (!r.any) return forWidthN(w, 0);
@@ -2644,14 +2680,27 @@ class TableLeafSizer implements LeafSizer {
       }
       return bytes <= limit ? true : undefined;
     }
-    if (count >= base.n || (this.itemCols.length > 0 && base.n > 256)) return undefined;
+    if (count >= base.n) return undefined;
     for (const fc of this.forCols) bytes -= count * fc.w;
     if (bytes <= limit) return undefined;
     if (this.itemCols.length === 0) return false;
-    for (const at of n.lazy!) if (at < 0) return undefined;
+    let original = false;
     for (const ic of this.itemCols) {
-      if (ic.arrW !== 0) return undefined;
+      if (ic.arrW !== 0) {
+        const reg = (base.dirs as PaxDirs).regions[ic.col]!;
+        if (reg.kind !== "arr" || reg.w !== ic.arrW) return undefined;
+        const bound = packedArraySavingBound(base.payload, reg, n.lazy!);
+        if (bound === undefined) return undefined;
+        bytes -= bound;
+        original = true;
+        continue;
+      }
       // A deletion increases dictionary savings by at most one byte.
+      if (base.n > 256) return undefined;
+      if (!original) {
+        for (const at of n.lazy!) if (at < 0) return undefined;
+        original = true;
+      }
       bytes -= regionSaving(base, ic.col) + (base.n - count);
     }
     return bytes > limit ? false : undefined;

@@ -606,7 +606,7 @@ func (n *pnode) lazyThreshold(plain, limit int, shape leafShape) (fits, known bo
 		}
 		return true, plain <= limit
 	}
-	if count >= base.n || len(shape.itemCols) > 0 && base.n > 256 {
+	if count >= base.n {
 		return false, false
 	}
 	for _, fc := range shape.forCols {
@@ -621,13 +621,44 @@ func (n *pnode) lazyThreshold(plain, limit int, shape leafShape) (fits, known bo
 		}
 	}
 	for j, c := range shape.itemCols {
-		if shape.itemArr[j] != 0 {
+		if w := shape.itemArr[j]; w != 0 {
+			r := base.dirs.regions[c].lazy
+			if r == nil || r.kind != regionArr {
+				return false, false
+			}
+			plain -= n.arraySavingBound(r, w)
+			continue
+		}
+		if base.n > 256 {
 			return false, false
 		}
 		// A deletion increases dictionary savings by at most one byte.
 		plain -= base.regionSaving(c) + (base.n - count)
 	}
 	return false, plain > limit
+}
+
+// arraySavingBound is an upper bound on the saving after deletion of
+// original slots only (leaf-write-cost.md §10). Counts give the exact
+// plain size. A sample of surviving values can only underestimate the
+// width needed for offsets, even when the deletion removed an extreme.
+func (n *pnode) arraySavingBound(r *lazyRegion, w int) int {
+	var a arrAcc
+	for _, at := range n.lazy {
+		switch count := r.raw[at]; count {
+		case 255: // NULL
+		case 0:
+			a.empties++
+		default:
+			if a.arrays < 8 {
+				a.addPacked(r, int(at))
+			} else {
+				a.arrays++
+				a.elems += int(count)
+			}
+		}
+	}
+	return arrSaving(len(n.lazy), w, 2, a)
 }
 
 // lazySaving is contentSaving's item and base-plus-offsets part for a lazy leaf.

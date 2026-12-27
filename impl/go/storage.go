@@ -386,17 +386,25 @@ func (s *tableStore) Insert(key []byte, row storedRow) (bool, error) {
 	} else if ok {
 		return false, nil
 	}
+	err := s.insertAbsent(key, row, src)
+	return err == nil, err
+}
+
+// insertAbsent stages a new row when the caller already proved its
+// key unique, including the disjoint runs replacing a GIN posting run.
+func (s *tableStore) insertAbsent(key []byte, row storedRow, src leafSource) error {
 	weight, stored := s.weight(key, row)
 	if err := s.stage(key, stored); err != nil {
-		return false, err
+		return err
 	}
-	if _, err := s.rows.Put(key, row, weight, s.cap, s.writeShape(), src); err != nil {
-		return false, err
+	replaced, err := s.rows.Put(key, row, weight, s.cap, s.writeShape(), src)
+	if err != nil {
+		return err
 	}
-	if err := s.maybeTrainColumns(); err != nil {
-		return false, err
+	if replaced {
+		return newError(DataCorrupted, "a new record would replace an existing key")
 	}
-	return true, nil
+	return s.maybeTrainColumns()
 }
 
 // AllocRowid returns the next monotonic rowid (for a table with no primary key) and

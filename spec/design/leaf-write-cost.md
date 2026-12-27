@@ -986,8 +986,19 @@ prefix saving computed from the current endpoints.
   becomes encodable. If the resulting lower bound is at least half a page,
   the leaf needs no rebalancing.
 
+- For a packed array region with only surviving original records, sum the
+  count bytes to obtain the exact plain size, including NULLs and empty
+  arrays. A subset of the surviving elements gives a lower bound on the
+  range and therefore the offset width. For example, inspect up to eight
+  nonempty arrays. With N survivors of element width W, E elements and B
+  witnessed bits, the region costs at least the lesser of its plain size
+  and `N + W + 1 + ceil(E * B / 8)` bytes, excluding the common tag.
+  Subtract at most the difference from plain size. This proof also applies
+  above 256 rows because it does not use the dictionary bound. Never use
+  deleted offsets or the old width as evidence for the surviving range.
+
 Use the exact measurement for uncertain comparisons, including deletions
-with new or replaced rows, packed arrays or a dictionary outside the bound.
+with new or replaced rows, unsupported array regions or a dictionary outside the bound.
 The bounds only answer threshold questions. Exact sizing, split and merge
 positions, serialized bytes, page costs and memory admission stay unchanged.
 

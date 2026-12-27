@@ -570,6 +570,15 @@ order (§5):
   run whose recoding grew past the limit (a removed middle key can lengthen the next key's suffix) is
   split as above. Runs are never merged.
 
+A removal may reuse bounded scratch while decoding and recoding one run.
+Validate the entire run before mutating, including the tail after a match.
+The first key uses the surviving maximum as its base, and the successor
+of the removed key uses its new predecessor. The output must be the
+canonical encoding of the survivors. Keep the ordinary split and empty-run
+rules. A replacement for a valid run has a unique key by construction,
+so an insertion may omit a separate existence probe. Keep the same
+remove-then-insert tree edits, staging, page accounting and limit checks.
+
 Each edit costs one run (at most 64 bytes plus one key) regardless of the posting list's length, so
 maintenance stays bounded per posting. The layout depends on the statement history, as a B-tree's
 shape does; the same history produces the same records in every core.

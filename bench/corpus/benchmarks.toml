@@ -7756,6 +7756,70 @@ gen = "int_uniform"
 min = 1
 max = 500
 
+# Same table and rollback policy, varying the target selection and number
+# of postings edited. A point mutation exercises GIN maintenance even when
+# the planner uses only the primary key to find the target.
+[[bench]]
+name = "gin_delete_pk"
+description = "Delete one primary-key row from the GIN-indexed array table and roll back"
+dataset = "gin"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "DELETE FROM docs WHERE id = $1"
+warmup = 100
+iterations = 5000
+seed = 4213
+batch = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 200000
+
+[[bench]]
+name = "gin_delete_tag"
+description = "Delete all rows carrying one tag, editing many runs and revisiting table leaves, then roll back"
+dataset = "gin"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "DELETE FROM docs WHERE tags @> ARRAY[$1::bigint]"
+warmup = 1
+iterations = 8
+seed = 4213
+batch = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 500
+
+[[bench]]
+name = "gin_update_pk"
+description = "Replace one array by primary key, removing old postings and inserting new ones, then roll back"
+dataset = "gin"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "UPDATE docs SET tags = ARRAY[$2::bigint, $3::bigint] WHERE id = $1"
+warmup = 100
+iterations = 5000
+seed = 4213
+batch = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 200000
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 500
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 500
+
 # GIN follow-ons (spec/design/gin.md §2, §4.4, §6, §6.3). A 100k-row scratch table with two bigint[]
 # columns behind ONE multi-column GIN index: a = {g % 101, g % 997}, b = {g % 89, g % 1009}, so a
 # term of g % 101 or g % 89 holds ~1000 rows and one of g % 997 or g % 1009 ~100. `gin_pair_and`
