@@ -22,8 +22,8 @@ use std::sync::Arc;
 /// over-reserves more than ~1 MiB of slack. Real, durably-allocated zero blocks let a steady-state
 /// commit write its body into **already-allocated** space, so the per-commit `fdatasync`
 /// ([`Pager::sync`]) carries **no** ext4 metadata-journaling for a file-size change — the
-/// durable-commit win (spec/design/pager.md §7, TODO.md). Each allocating `fsync` (in
-/// [`Pager::reserve`]) amortizes across the pages it reserves.
+/// durable-commit win (spec/design/pager.md §7, TODO.md). A synchronous file commit covers
+/// the allocation in its final barrier.
 const PREALLOC_CHUNK_BYTES: u32 = 1024 * 1024;
 
 /// The **minimum** file-growth step — 16 KiB worth of pages. Floors the geometric growth so a fresh
@@ -491,9 +491,8 @@ impl Pager {
         self.store.batches_reads()
     }
 
-    /// Write one page (`bytes`) at block `index`. Overwrites in place — `persist` always
-    /// [`reserve`](Pager::reserve)s the high-water first, so the target is already-allocated space
-    /// (a reused free page, or a preallocated slot past the old high-water). `bytes` is one page wide.
+    /// Write one page at block `index`. A synchronous commit on a local file can extend
+    /// the file through these writes. Other callers reserve the high-water first.
     pub(crate) fn write_block(&mut self, index: u32, bytes: &[u8]) -> Result<()> {
         if self.poisoned {
             return Err(EngineError::new(SqlState::IoError, "storage is poisoned"));
@@ -547,34 +546,71 @@ impl Pager {
         Err(injected_crash())
     }
 
-    /// Ensure the file has at least `min_pages` physically-allocated pages, growing it *geometrically*
-    /// when short: each step adds the current size (≈doubling), floored at [`prealloc_floor_pages`] and
-    /// capped at [`prealloc_chunk_pages`] (1 MiB). So a small database's file stays proportional to its
-    /// data (no fixed 1 MiB minimum) while a large one still grows in 1 MiB chunks — the physical size
-    /// stays bounded by ≈2× the committed high-water. The preallocation *policy* is host-independent and
-    /// stays here; the durable grow itself — real zero blocks + a full `fsync` — is the host's
-    /// [`set_size`](BlockStore::set_size), the metadata barrier (hosts.md §2.1/§3). Called by `persist`
-    /// before each commit's body write with the new committed high-water, so that write — and almost
-    /// every commit's — lands entirely in already-allocated space and its data-only [`sync`](Pager::sync)
-    /// pays no metadata journaling (spec/design/pager.md §7). Crash-safe: the preallocated pages are
-    /// unreferenced zeros past the committed `page_count`, so a crash before the next commit publishes
-    /// simply ignores them.
+    /// Both eager and staged growth use the same geometric steps, saturating at the u32 ceiling.
+    fn growth_target(&self, min_pages: u32) -> u32 {
+        let mut target = self.allocated_pages;
+        while target < min_pages {
+            target = target.saturating_add(growth_step(target, self.page_size));
+        }
+        target
+    }
+
+    /// Eagerly allocate and sync real zero blocks before writing (hosts.md §2.1).
     pub(crate) fn reserve(&mut self, min_pages: u32) -> Result<()> {
         if min_pages <= self.allocated_pages {
             return Ok(());
         }
-        let floor = prealloc_floor_pages(self.page_size);
-        let cap = prealloc_chunk_pages(self.page_size);
-        let mut target = self.allocated_pages;
-        while target < min_pages {
-            // ≈double, clamped to [floor, cap]; saturate rather than wrap at the u32 page ceiling.
-            target = target.saturating_add(target.clamp(floor, cap));
-        }
+        let target = self.growth_target(min_pages);
         if let Err(e) = self.store.set_size(target as u64 * self.page_size as u64) {
             self.poisoned = true;
             return Err(e);
         }
         self.allocated_pages = target;
+        Ok(())
+    }
+
+    /// Write the body or auxiliary pages of a validated commit. Local synchronous writers
+    /// can supply the bytes of a new extent directly, before the single publication barrier.
+    pub(crate) fn write_commit_pages(
+        &mut self,
+        page_count: u32,
+        pages: &[(u32, Vec<u8>)],
+        relaxed: bool,
+    ) -> Result<()> {
+        if relaxed || !self.store.can_stage_growth() {
+            self.reserve(page_count)?;
+        }
+        for (index, bytes) in pages {
+            self.write_block(*index, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// After the body, free list and manifest have supplied the extension, fill only the
+    /// unused part of the last growth step (at most 1 MiB). A growing commit needs a full
+    /// barrier even when the final page exactly fills the step (validated-cow.md §1).
+    pub(crate) fn write_commit_meta(
+        &mut self,
+        slot: u32,
+        meta: &[u8],
+        high_water: u32,
+        relaxed: bool,
+    ) -> Result<()> {
+        let grew = high_water > self.allocated_pages;
+        let target = self.growth_target(high_water);
+        if grew && target > high_water {
+            let offset = u64::from(high_water) * u64::from(self.page_size);
+            let slack = (target - high_water) * self.page_size;
+            if let Err(e) = self.store.stage_slack(offset, slack as usize) {
+                self.poisoned = true;
+                return Err(e);
+            }
+        }
+        self.write_block(slot, meta)?;
+        if !relaxed {
+            self.sync_commit(grew)?;
+            self.allocated_pages = target;
+        }
         Ok(())
     }
 
@@ -633,7 +669,17 @@ impl Pager {
     /// body, manifest, and meta; an adopted generation needs one additional stabilization call.
     /// Preallocated storage avoids a separate file-growth metadata flush in steady state.
     pub(crate) fn sync(&mut self) -> Result<()> {
-        let result = self.fault_on_sync().and_then(|()| self.store.sync());
+        self.sync_commit(false)
+    }
+
+    fn sync_commit(&mut self, grew: bool) -> Result<()> {
+        let result = self.fault_on_sync().and_then(|()| {
+            if grew {
+                self.store.sync_growth()
+            } else {
+                self.store.sync()
+            }
+        });
         if result.is_err() {
             self.poisoned = true;
         }

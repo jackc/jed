@@ -4,6 +4,7 @@
 description = "Transactions dirtying many pages: manifest overflow and planning retries"
 
 page_sizes = [256]
+growth_rows = [640, 1280]
 max_rows = 600
 batch = [40, 160]
 

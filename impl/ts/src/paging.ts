@@ -269,8 +269,14 @@ export class SharedPaging {
   reserveSteps(minPages: number): Steps<void> {
     return this.pager.reserveSteps(minPages);
   }
-  syncSteps(): Steps<void> {
-    return this.pager.syncSteps();
+  canStageGrowth(): boolean {
+    return this.pager.canStageGrowth();
+  }
+  stageGrowth(minPages: number): number | null {
+    return this.pager.stageGrowth(minPages);
+  }
+  syncSteps(growthTarget: number | null = null): Steps<void> {
+    return this.pager.syncSteps(growthTarget);
   }
   flushPendingSteps(): Steps<void> {
     return this.pager.flushPendingSteps();

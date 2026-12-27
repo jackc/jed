@@ -2759,6 +2759,14 @@ creation, copying, preparation, warmup, closing and verification are
 untimed. Retain raw samples under `bench/results/`. The regular suite's
 rollback and autocommit timings keep their existing meaning.
 
+Use `--preallocate` as a control for file growth. Append one seed
+length of zeros to each closed seed before copying it. The trial
+still syncs the copy, warms the writer and uses synchronous commit.
+Record physical seed and final file sizes alongside the raw samples.
+Their difference includes the untimed marker write. Check whether
+growth actually occurred before interpreting a timing difference.
+Compare file hashes within the same allocation mode.
+
 `gin_skip_after_insert` times a dense intersection after loading an
 already indexed 3,000-row table. It detects read regressions from
 changes to posting order and leaf boundaries (gin_skip_scan.test).

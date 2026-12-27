@@ -284,6 +284,25 @@ func (d *simDisk) readAt(off int64, length int) ([]byte, error) {
 }
 
 func (d *simDisk) writeAt(off int64, p []byte) error {
+	return d.writePending(off, p, false)
+}
+
+// Use page-sized versions so a subsequent write after process death
+// cannot overlap a pending zero fill keyed at another offset.
+func (d *simDisk) stageSlack(off int64, n int) error {
+	zero := make([]byte, d.fs.pageSize)
+	for n > 0 {
+		chunk := min(n, len(zero))
+		if err := d.writePending(off, zero[:chunk], true); err != nil {
+			return err
+		}
+		off += int64(chunk)
+		n -= chunk
+	}
+	return nil
+}
+
+func (d *simDisk) writePending(off int64, p []byte, slack bool) error {
 	fs := d.fs
 	fs.fold('w', d.key, off, p)
 	if fs.dead {
@@ -292,6 +311,11 @@ func (d *simDisk) writeAt(off int64, p []byte) error {
 	version := uint64(len(d.pending[off]))
 	if f := fs.fault; f != nil {
 		switch f.kind {
+		case simENOSPC:
+			if fs.fired == "" && off+int64(len(p)) > int64(len(d.cache)) {
+				fs.fired = "enospc"
+				return simInjected("no space left on device")
+			}
 		case simProcessCrash:
 			// The live process sees all its own writes; only at its death does a write that was never
 			// issued to the kernel disappear (processDeath).
@@ -305,10 +329,12 @@ func (d *simDisk) writeAt(off int64, p []byte) error {
 			}
 		}
 	}
-	fs.writes++
-	d.writes++
-	for pg := off / fs.pageSize; pg*fs.pageSize < off+int64(len(p)); pg++ {
-		d.pages[pg] = true
+	if !slack {
+		fs.writes++
+		d.writes++
+		for pg := off / fs.pageSize; pg*fs.pageSize < off+int64(len(p)); pg++ {
+			d.pages[pg] = true
+		}
 	}
 	end := off + int64(len(p))
 	if end > int64(len(d.cache)) {
@@ -367,6 +393,9 @@ func (d *simDisk) flush() {
 	}
 	d.unissued = nil // reaching a barrier means every earlier write was issued
 }
+
+// Extending writes enter the same pending set and reach the same barrier.
+func (d *simDisk) syncGrowth() error { return d.sync() }
 
 func (d *simDisk) sync() error {
 	fs := d.fs

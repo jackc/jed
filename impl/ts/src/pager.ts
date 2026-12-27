@@ -480,9 +480,8 @@ export class Pager {
     );
   }
 
-  // writeBlock writes one page (bytes) at block index. Overwrites in place — persistImpl always
-  // reserves the high-water first, so the target is already-allocated space (a reused free page, or a
-  // preallocated slot past the old high-water). bytes is one page wide.
+  // writeBlock writes a single page at its final block index. During a synchronous commit the
+  // write itself can extend a file whose store provides a full growth barrier.
   writeBlock(index: number, bytes: Uint8Array): void {
     const stored = this.encodeSync(index, bytes);
     this.faultOnWrite(index, stored);
@@ -533,23 +532,20 @@ export class Pager {
     );
   }
 
-  // reserve ensures the file has at least minPages physically-allocated pages, growing it GEOMETRICALLY
-  // when short: each step adds the current size (≈doubling), floored at preallocFloorPages and capped at
-  // preallocChunkPages (1 MiB). So a small database's file stays proportional to its data (no fixed
-  // 1 MiB minimum) while a large one still grows in 1 MiB chunks — the physical size stays bounded by
-  // ≈2× the committed high-water. persistImpl calls it before each commit's body write with the new
-  // committed high-water, so that write — and almost every commit's — lands entirely in
-  // already-allocated space and its data-only sync (Pager.sync) pays no metadata journaling
-  // (spec/design/pager.md §7). The preallocation policy is host-independent and stays here; the durable
-  // grow itself — real zero blocks + a full fsync — is the host's setSize, the metadata barrier
-  // (hosts.md §2.1/§3). Crash-safe: the preallocated pages are unreferenced zeros past the committed
-  // pageCount, so a crash before the next commit publishes simply ignores them.
+  // Reserve before writing on devices requiring explicit allocation and for relaxed commits.
   reserve(minPages: number): void {
     runSync(this.reserveSteps(minPages));
   }
 
   *reserveSteps(minPages: number): Steps<void> {
     if (minPages <= this.allocatedPages) return;
+    const target = this.growthTarget(minPages);
+    yield* this.setSizeSteps(target * this.pageSize);
+    this.allocatedPages = target;
+  }
+
+  // Both growth paths use the same geometric steps, capped at 1 MiB (pager.md §7).
+  private growthTarget(minPages: number): number {
     const floor = preallocFloorPages(this.pageSize);
     const chunk = preallocChunkPages(this.pageSize);
     let target = this.allocatedPages;
@@ -560,8 +556,25 @@ export class Pager {
         break;
       }
     }
-    yield* this.setSizeSteps(target * this.pageSize);
-    this.allocatedPages = target;
+    return target;
+  }
+
+  canStageGrowth(): boolean {
+    return !this.trustMeta && this.store.syncGrowth !== undefined && !deviceWritesAsync(this.store);
+  }
+
+  // The body and manifest already cover the extension through minPages. Fill only the
+  // unreferenced tail (less than one growth step) and advance allocatedPages at the barrier.
+  stageGrowth(minPages: number): number | null {
+    if (minPages <= this.allocatedPages) return null;
+    const target = this.growthTarget(minPages);
+    if (target > minPages) {
+      const offset = minPages * this.pageSize;
+      const zeros = new Uint8Array((target - minPages) * this.pageSize);
+      if (this.store.stageSlack !== undefined) this.store.stageSlack(offset, zeros);
+      else this.store.writeAt(offset, zeros);
+    }
+    return target;
   }
 
   private *setSizeSteps(bytes: number): Steps<void> {
@@ -611,7 +624,7 @@ export class Pager {
     runSync(this.syncSteps());
   }
 
-  *syncSteps(): Steps<void> {
+  *syncSteps(growthTarget: number | null = null): Steps<void> {
     if (this.fault !== null && this.fault.point === "sync") {
       this.syncs++;
       if (this.syncs === this.fault.n) {
@@ -620,6 +633,11 @@ export class Pager {
       }
     }
     const store = this.store;
+    if (growthTarget !== null) {
+      store.syncGrowth!();
+      this.allocatedPages = growthTarget;
+      return;
+    }
     yield* deviceSteps(
       () => store.sync(),
       this.writeAsync && store.syncAsync !== undefined ? () => store.syncAsync!() : undefined,

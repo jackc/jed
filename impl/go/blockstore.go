@@ -52,6 +52,13 @@ type batchReader interface {
 	readPages(indices []uint32) ([][]byte, error)
 }
 
+// A commitGrowthStore accepts extending positioned writes. Its full barrier
+// covers file length, allocation and data together (validated-cow.md §1).
+type commitGrowthStore interface {
+	stageSlack(off int64, n int) error
+	syncGrowth() error
+}
+
 // fileBlockStore is the file storage host (spec/design/hosts.md §4): an *os.File with positioned
 // ReadAt/WriteAt (pread/pwrite — no shared cursor), a data-only fdatasync barrier (datasync, pure Go,
 // no cgo — CLAUDE.md §2), and a durable-grow zero-write + full Sync.
@@ -108,6 +115,19 @@ func (s *fileBlockStore) size() (int64, error) {
 	return info.Size(), nil
 }
 
+func (s *fileBlockStore) stageSlack(off int64, n int) error {
+	return s.writeAt(off, make([]byte, n))
+}
+
+func (s *fileBlockStore) syncGrowth() error {
+	if !s.noSync {
+		if err := s.f.Sync(); err != nil {
+			return ioError(err)
+		}
+	}
+	return nil
+}
+
 func (s *fileBlockStore) setSize(n int64) error {
 	info, err := s.f.Stat()
 	if err != nil {
@@ -122,11 +142,7 @@ func (s *fileBlockStore) setSize(n int64) error {
 		if _, err := s.f.WriteAt(zeros, cur); err != nil {
 			return ioError(err)
 		}
-		if !s.noSync { // fsync=off skips the durable-grow barrier too (dev/testing — no OS-crash durability).
-			if err := s.f.Sync(); err != nil {
-				return ioError(err)
-			}
-		}
+		return s.syncGrowth()
 	} else if n < cur {
 		if err := s.f.Truncate(n); err != nil { // truncate; no barrier needed
 			return ioError(err)

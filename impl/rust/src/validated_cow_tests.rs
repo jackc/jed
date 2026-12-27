@@ -20,6 +20,9 @@ struct Device {
     durable: Vec<u8>,
     writes: Vec<(usize, Vec<u8>)>,
     syncs: usize,
+    growth_syncs: usize,
+    resizes: usize,
+    fail_slack: bool,
     fail_sync: Option<usize>,
     fail_read: Option<u32>,
 }
@@ -41,6 +44,12 @@ impl BlockStore for Store {
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         let mut d = self.0.lock().unwrap();
         let offset = offset as usize;
+        if d.fail_slack && bytes.len() > PS {
+            return Err(io_failure());
+        }
+        if d.cache.len() < offset + bytes.len() {
+            d.cache.resize(offset + bytes.len(), 0);
+        }
         d.cache[offset..offset + bytes.len()].copy_from_slice(bytes);
         d.writes.push((offset, bytes.to_vec()));
         Ok(())
@@ -54,11 +63,19 @@ impl BlockStore for Store {
         d.durable = d.cache.clone();
         Ok(())
     }
+    fn can_stage_growth(&self) -> bool {
+        true
+    }
+    fn sync_growth(&mut self) -> Result<()> {
+        self.0.lock().unwrap().growth_syncs += 1;
+        self.sync()
+    }
     fn size(&mut self) -> Result<u64> {
         Ok(self.0.lock().unwrap().cache.len() as u64)
     }
     fn set_size(&mut self, size: u64) -> Result<()> {
         let mut d = self.0.lock().unwrap();
+        d.resizes += 1;
         d.cache.resize(size as usize, 0);
         d.durable = d.cache.clone();
         Ok(())
@@ -75,7 +92,7 @@ fn open(device: &Arc<Mutex<Device>>) -> Engine {
     db.path = Some("fault-device".into());
     db
 }
-fn seeded(rows: usize) -> (Arc<Mutex<Device>>, Engine) {
+fn seed_image(rows: usize) -> Vec<u8> {
     let mut seed = Engine::new();
     seed.page_size = PS as u32;
     execute(&mut seed, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)").unwrap();
@@ -84,7 +101,10 @@ fn seeded(rows: usize) -> (Arc<Mutex<Device>>, Engine) {
         .collect::<Vec<_>>()
         .join(",");
     execute(&mut seed, &format!("INSERT INTO t VALUES {tuples}")).unwrap();
-    let mut initial = seed.to_image(PS as u32, 1).unwrap();
+    seed.to_image(PS as u32, 1).unwrap()
+}
+fn seeded(rows: usize) -> (Arc<Mutex<Device>>, Engine) {
+    let mut initial = seed_image(rows);
     initial.resize(1024 * PS, 0); // no allocation barriers during the measured commit
     let device = Arc::new(Mutex::new(Device {
         cache: initial.clone(),
@@ -93,6 +113,65 @@ fn seeded(rows: usize) -> (Arc<Mutex<Device>>, Engine) {
     }));
     let db = open(&device);
     (device, db)
+}
+
+#[test]
+fn staged_growth_covers_only_slack_and_keeps_the_previous_generation() {
+    let initial = seed_image(2);
+    let device = Arc::new(Mutex::new(Device {
+        cache: initial.clone(),
+        durable: initial.clone(),
+        ..Default::default()
+    }));
+    let mut db = open(&device);
+    execute(&mut db, "UPDATE t SET v=1").unwrap();
+    let d = device.lock().unwrap();
+    assert_eq!((d.syncs, d.growth_syncs, d.resizes), (1, 1, 0));
+    assert_eq!(d.durable.len(), initial.len() + 16 * 1024);
+    let (slot, meta) = d.writes.last().unwrap();
+    assert!(*slot < 2 * PS);
+    let end = u32::from_be_bytes(meta[24..28].try_into().unwrap()) as usize * PS;
+    let (tail, zeros) = &d.writes[d.writes.len() - 2];
+    assert_eq!(*tail, end);
+    assert_eq!(zeros.len(), d.durable.len() - end);
+    assert!(zeros.iter().all(|&b| b == 0));
+    assert_eq!(
+        values(&Engine::from_image(&d.durable[..end]).unwrap()),
+        [1, 1]
+    );
+    // New meta present but the last page of the extension was lost.
+    assert_eq!(
+        values(&Engine::from_image(&d.durable[..end - PS]).unwrap()),
+        [0, 0]
+    );
+}
+
+#[test]
+fn failed_slack_write_or_growth_barrier_requires_reopen() {
+    for fail_slack in [true, false] {
+        let initial = seed_image(2);
+        let device = Arc::new(Mutex::new(Device {
+            cache: initial.clone(),
+            durable: initial.clone(),
+            fail_slack,
+            fail_sync: Some(1),
+            ..Default::default()
+        }));
+        let mut db = open(&device);
+        for _ in 0..2 {
+            assert_eq!(
+                execute(&mut db, "UPDATE t SET v=1").unwrap_err().code(),
+                "58030"
+            );
+        }
+        let d = device.lock().unwrap();
+        assert_eq!(d.durable, initial);
+        assert_eq!(d.growth_syncs, usize::from(!fail_slack));
+        assert_eq!(
+            d.writes.iter().any(|(offset, _)| *offset < 2 * PS),
+            !fail_slack
+        );
+    }
 }
 
 #[test]

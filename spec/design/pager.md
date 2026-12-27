@@ -363,41 +363,37 @@ budget — a *query-operator* memory bound, distinct from this *storage* page ca
 
 ## 7. Durable-commit preallocation (the metadata-free body sync)
 
-V33 [validated COW](validated-cow.md) uses one final durable barrier after body, manifest,
-and meta writes. The preallocation policy below remains useful and unchanged. The measurements
-in this section describe the preceding two-barrier protocol: body pages, then alternate meta. Measured on ext4 (the dev/CI host, 2026-06-13), each of those was
-**~4.3 ms** when the commit **grew the file**: appending pages past the high-water drags ext4's
-**metadata journaling** (the inode size + extent/block-allocation change) into the flush. With the
-free-list draining only on reopen (P6.2), a long write session appends fresh pages on essentially
-every commit — so a single-row durable commit cost **~9 ms** (two growing-file syncs), well behind
-PostgreSQL's ~1.5 ms (one metadata-free `fdatasync` into its preallocated WAL segment).
+[Validated COW](validated-cow.md) lets a synchronous file owner supply
+the contents of a new extent with the commit itself. Writing zeros over
+the whole extension first can nearly double the bytes written by a large
+commit and requires a second flush.
 
-The fix has **two** load-bearing halves — a microbenchmark on the same host showed preallocation
-*alone* barely helped (`fsync` still journals the inode timestamp), and `fdatasync` *alone* on a
-growing file still pays the size-metadata journal; only **both together** win:
+**Target length.** Track the physical allocation in pages separately
+from the committed logical `page_count`. Starting at `allocated_pages`,
+add the current length on each step, clamped to a floor of
+`max(1, 16 KiB / page_size)` and a cap of `max(1, 1 MiB / page_size)`
+pages. Saturate at the maximum page count. Stop at the first step that
+covers the required high-water. Small files grow roughly geometrically.
+Large files retain at most one extra step on growth.
 
-- **Preallocate file growth geometrically.** The pager tracks an `allocated_pages` high-water (the
-  physical file length in pages) distinct from the committed logical `page_count`. Before a
-  commit's body write, `reserve(new_page_count)` grows the file — when short — **geometrically**:
-  each step adds the current size (≈doubling), **floored** at `max(1, 16 KiB / page_size)` pages and
-  **capped** at `max(1, 1 MiB / page_size)` pages, of **real, durably-allocated zero blocks** (a write
-  of zeros, not a sparse `ftruncate` — a hole would re-allocate on first write and re-journal). So a
-  **small** database's file stays proportional to its data (bounded by ≈2× the committed high-water —
-  *not* a fixed 1 MiB minimum, which for an embedded engine's many small databases would be gross
-  over-allocation), while a **large** one still grows in 1 MiB chunks once past that size. Both bounds
-  are denominated in **bytes** (converted to pages), so they scale with `page_size`: at a 64 KiB page
-  size the floor bottoms out at a single page; the amortization economics are per-byte, not per-page.
-  Each growth is made durable with **one full `fsync`**, *amortized* across the pages it reserves — the
-  doubling keeps the number of allocating fsyncs logarithmic while the file is small and identical to
-  the old fixed-chunk behavior once it exceeds 1 MiB. Almost every commit then writes its body entirely
-  into **already-allocated** space.
-- **`fdatasync`, not `fsync`, for the per-commit barrier.** An overwrite into the preallocated
-  region changes no file metadata (size fixed, blocks already allocated), and `fdatasync` skips
-  the inode-timestamp flush `fsync` forces — so the body and meta syncs become **metadata-free**.
+**Synchronous native files.** Use the extending-write capability in
+[hosts §2.1](hosts.md#21-contracts). Write body pages before the
+reclamation walk so it can read them. Then write the free list and
+manifest pages. The allocator extends the logical high-water with
+consecutive page IDs even if the writes arrive out of order. Take the
+larger of the body and final high-waters. Applying the growth rule once
+to this maximum gives the same target as two successive reservations.
 
-Before v33, steady state was **two metadata-free `fdatasync`s ≈ 2.8 ms** per commit. **Measured
-result (all three cores):** the `insert_commit_durable` benchmark fell from **~9.0 ms → ~2.5–3.1 ms**
-p50 (~2.7–2.9×), at PostgreSQL's order of magnitude (jed pays two syncs to PG's one).
+- If the file grew, write zeros only from that high-water to the target,
+  at most 1 MiB. Write the alternate meta and perform one full file sync,
+  even on an exact fit with no slack. Advance the allocation counter after
+  success. Never expose a failed writer to another commit without recovery.
+- If the file already has room, keep the usual data-only barrier. Overwrites
+  avoid the allocation journal on filesystems that support it.
+- Relaxed batches and stores without this capability, including page
+  clients, keep eager reservation before each phase. A growing
+  `set_size` allocates and syncs the entire extension before returning.
+  These paths retain their existing publication and flush rules.
 
 **Shrinking ([../fileformat/format.md](../fileformat/format.md) *Trailing truncation*).** A file
 commit that lowers the high-water to `P` shortens the file after its final barrier, but keeps one
@@ -420,12 +416,10 @@ and shortens the file right after that barrier, to one step past the newest high
   are never mistaken for free pages.
 - **Cost (§5 / CLAUDE.md §13).** `page_read` is a **logical** count; the physical file size and the
   preallocation are invisible to it.
-- **Crash safety (storage.md §4).** The preallocated zeros are referenced by no committed meta, and
-  each allocating `fsync` lands *before* any commit relies on the region — so a crash at any
-  point falls back to a valid prior snapshot exactly as before.
-- **The commit-visibility boundary (transactions.md §9).** Only fsync *timing/flavor* changed, never
-  *when* a commit becomes visible. The future `synchronous=off` batching is an orthogonal,
-  still-deferred step on top of this.
+- **Crash safety and visibility.** The existing fallback needs no bytes in
+  the extension. Publication still follows the final barrier. See
+  [validated COW §1](validated-cow.md#1-commit-and-recovery) for recovery
+  from a partial extension and §4 for relaxed batches.
 
 **Per-core realization (not a byte contract — like the pool, §3).** `fdatasync` is the metadata-free
 barrier on Linux in each core, chosen idiomatically: Rust `File::sync_data()`, TS Node `fs.fdatasyncSync`, Go

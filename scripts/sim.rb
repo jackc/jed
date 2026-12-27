@@ -151,6 +151,45 @@ module Sim
     end
   end
 
+  # A dropped extension can leave the logical image unchanged even if the pager
+  # durably allocated the entire file before the fault. Check physical bytes too.
+  def staged_growth_failures(path, transcripts, out, images)
+    return [] unless File.foreach(path).any? { |line| line.strip == "# staged_growth: 1" }
+
+    name = File.basename(path, ".sim")
+    transcripts.filter_map do |core, text|
+      label = "#{name} [#{core}]"
+      events = text.each_line.map { |line| JSON.parse(line) }
+      crashes = events.select { |r| r["op"] == "crash" }
+      fired = crashes.map { |r| r["fired"] }
+      next "#{label}: missed a growth fault (#{fired.join(', ')})" unless fired == %w[none barrier enospc none sync]
+
+      old, lost, full, retry_image = crashes
+      version = old.fetch("recovered")
+      unless lost["recovered"] == version && full["recovered"] == version && retry_image["recovered"] == version + 1
+        next "#{label}: failed growth changed the generation or the durable retry was lost"
+      end
+      errors = events.select { |r| r["op"] == "commit" }.map { |r| r["error"] }
+      next "#{label}: wrong growth commit errors #{errors.inspect}" unless errors == [nil, "58030", "58030", nil, "58030"]
+      next unless images
+
+      before, dropped, grown = [old, lost, retry_image].map { |r| File.join(out, "#{name}.#{core}.step#{r['i']}.img") }
+      next "#{label}: missing growth images" unless [before, dropped, grown].all? { |f| File.file?(f) }
+      next "#{label}: the dropped extension reached disk" unless FileUtils.compare_file(before, dropped)
+
+      size = File.binread(before, 4, 8).unpack1("N")
+      target = File.size(before) / size
+      pages = retry_image.fetch("pages")
+      next "#{label}: retry did not grow the file" unless pages > target
+
+      target += target.clamp([1, 16_384 / size].max, 1_048_576 / size) while target < pages
+      next "#{label}: wrong physical length after growth" unless File.size(grown) == target * size
+      next "#{label}: nonzero growth slack" unless File.binread(grown, nil, pages * size) == "\0" * ((target - pages) * size)
+
+      nil
+    end
+  end
+
   # Run `paths` on `cores` and report. Returns the list of failure strings. With `images`, every
   # recovery's image is also decoded by the independent checker (check_images).
   def run_and_compare(paths, cores, out, jobs:, images: false)
@@ -169,6 +208,7 @@ module Sim
       transcripts = cores.to_h { |core| [core, transcript(out, name, core)] }.compact
       transcripts.each { |core, text| (f = rejected(path, core, text)) && failures << f }
       failures.concat(gist_count_failures(path, transcripts))
+      failures.concat(staged_growth_failures(path, transcripts, out, images))
       next if transcripts.values.uniq.size <= 1
       next if per_core?(path)
 

@@ -162,15 +162,12 @@ in [validated-cow.md](validated-cow.md) and [../fileformat/format.md](../filefor
 > whole-file swap, which only worked because the whole file was rewritten). Atomicity comes
 > from meta-slot alternation, manifest validation, and the final durable barrier. `commit` is **explicit** and `close` does not auto-flush (api.md §2).
 >
-> **Durable-commit preallocation ([pager.md](pager.md) §7).** That per-commit `fsync` was made
-> ~3× cheaper without changing the model: the block seam **preallocates file growth geometrically**
-> (≈doubling, floored at 16 KiB and capped at a 1 MiB chunk — real, durably-allocated zero blocks
-> ahead of the committed `page_count`, SSD-target page-aligned writes, CLAUDE.md §9) and the body+meta
-> barrier uses the host's durable data-sync primitive (**`fdatasync`** on Linux), so a steady-state commit overwrites already-allocated space and pays no
-> ext4 file-growth metadata journaling. A small database's file stays proportional to its data (no
-> fixed 1 MiB minimum); a large one still grows in 1 MiB chunks. Byte- and cost-neutral (the slack is
-> unreferenced trailing zeros the loader ignores; `create`'s from-scratch image is **not**
-> preallocated, so the goldens stay byte-exact).
+> **Durable-commit preallocation ([pager.md](pager.md) §7).** Native
+> synchronous file commits extend the file with dirty pages, zero the
+> unused part of the final growth step and sync the file once after
+> the alternate meta write. Overwrites use the ordinary data barrier.
+> The logical high-water, manifest validation and cost schedule are
+> independent of the physical slack.
 
 **The root swap, in two backings (transactions.md).** The §3 staging buffer + atomic publish
 this section describes is realized in [transactions.md](transactions.md): the writer's

@@ -268,6 +268,7 @@ module SimGen
       header << "# encrypted: 1" if @encrypted
       header << "# processes: service" if @service
       header << "# clock: 1700000000000000"
+      staged_growth if @p["growth_rows"]
       bootstrap
       step_once while @lines.length < @steps
       finish
@@ -353,6 +354,22 @@ module SimGen
     BOOL_TYPES = %w[boolean flag].freeze
 
     def bool_types(db) = @p["bool"].positive? ? (db == "main" ? BOOL_TYPES : %w[boolean]) : []
+
+    # A bulk write against the fresh file must extend it. Vary the number of
+    # body and manifest pages and the slack left at the final barrier. The
+    # throwaway table may or may not have survived when the next writer opens.
+    def staged_growth
+      rows = @rng.range(*@p.fetch("growth_rows"))
+      open_write
+      on("CREATE TABLE grow_probe (id i64 PRIMARY KEY, payload text)")
+      on("INSERT INTO grow_probe SELECT g, md5(g::text) FROM generate_series(1, #{rows}) g")
+      emit(fault_line)
+      emit("commit #{@writer}")
+      kill_sessions
+      open_write
+      on("DROP TABLE IF EXISTS grow_probe")
+      commit(fault: false)
+    end
 
     # The first transaction creates one table so most draws have something to act on. Under the `enum`
     # knob it first creates the enum type, so every later table may use it.

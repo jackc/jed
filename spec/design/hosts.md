@@ -91,42 +91,27 @@ which it already does.
   guarantees durability. The commit recipe (storage.md §4) relies on this exactly: write all
   dirty body pages and their manifest, write the alternate meta slot, then `sync()`. Recovery
   validates the dirty-page identities instead of requiring an earlier ordering barrier (v33).
-- **There are two durability barriers, and the *caller* picks — it is not a host flavor.** The
-  engine deliberately separates a **data-only** barrier from a **metadata** barrier, because on
-  ext4 a write+barrier into a *growing* file drags the inode-size/extent journal into the flush
-  (~4.3 ms) while the same write into already-allocated space is metadata-free (~1.4 ms; pager.md
-  §7). So which barrier is needed depends on whether the file grew — a pager decision, not
-  something the host chooses blindly:
-  - **`sync()` is the data-only barrier (`fdatasync`).** It makes every prior `write_at` into
-    already-allocated space durable, *without* flushing a file-size/inode-timestamp metadata
-    journal. This is the per-commit chokepoint — called once after body, manifest, and meta
-    writes (v33, storage.md §4). Recovery/foreign-generation stabilization adds a barrier before
-    new writes when required; steady-state commits overwrite preallocated space.
-  - **`set_size` is the metadata barrier (full `fsync`)** — see the next bullet; growth is the
-    only metadata change the engine makes, so the full barrier is bundled there.
-  The *realization* is per-core (not a cross-core byte contract, like the buffer pool and the
-  fault seam): Rust `sync_data`/`sync_all`, Go `syscall.Fdatasync` (behind a `linux` build tag,
-  pure Go — no cgo, CLAUDE.md §2) / `File.Sync`, Node `fdatasyncSync`/`fsyncSync`, OPFS
-  `flush()`. A host lacking a data-only barrier may implement `sync()` as a **full** `fsync` —
-  **correct, just slower** (it loses the metadata-free win, not durability). The contract is
-  "after `sync()` returns, every prior in-region `write_at` is durable"; full vs. data-only is
-  which syscall delivers it.
-- **`set_size` durably grows the file — it is the metadata barrier.** It extends the file with
-  **real, durably-allocated zero blocks** *and* makes that allocation durable (a full `fsync`)
-  before returning. The preallocation step (pager.md §7) is exactly a `set_size` to the next
-  1 MiB chunk ahead of the committed high-water; bundling the `fsync` here is load-bearing, not
-  cosmetic — the allocation **must** be durable *before* a later `sync()` overwrites the region,
-  so that per-commit barrier stays data-only/metadata-free (pager.md §7) and the crash-ordering
-  holds (the allocation lands before the commit that relies on it — storage.md §4/§7). The
-  contract: after `set_size` returns, bytes in `[old_size, new_size)` read back as zero **and**
-  the allocation is durable. A host that can only resize logically (a sparse truncate, no
-  allocating write/`fsync`) stays **correct** but pays the file-growth metadata journal on the
-  *next* `sync()` (the ~4.3 ms growing-file cost) — it forfeits the optimization, not
-  correctness. (Truncation/shrink needs no barrier. Whole-file compaction reaches the seam as a
-  fresh, smaller file written and renamed into place; the in-place trailing-free truncation is the
-  one path that calls `set_size` *down*, after a commit's final barrier (under `synchronous = off`,
-  the batch's flush), and treats a failed shrink
-  as harmless — storage.md §6, format.md *Trailing truncation*.)
+- **The pager selects the barrier.** For ordinary overwrites, `sync()`
+  makes prior data and metadata required to retrieve it durable. The native
+  implementations use Rust `sync_data`, Go `syscall.Fdatasync` on Linux
+  (pure Go), and Node `fdatasyncSync`. A full file sync or OPFS `flush()`
+  also satisfies this contract. Recovery and foreign-generation
+  stabilization retain their own required barriers.
+- **Optional synchronous file growth.** A store can opt in if positioned
+  writes can extend its length, subsequent reads see those writes, and
+  it can perform a full file sync covering contents, length and allocation.
+  The pager stages body and auxiliary pages and fills the unused tail
+  before writing the meta. A growing commit uses the full barrier at
+  publication (Rust `sync_all`, Go `File.Sync`, Node `fsyncSync`).
+  A short write or sync failure is an I/O error. The dev-only `fsync=off`
+  setting still skips barriers. See [pager §7](pager.md#7-durable-commit-preallocation-the-metadata-free-body-sync).
+- **Explicit `set_size` growth remains durable.** Allocate zero blocks and
+  perform a full sync before returning. This remains the fallback for
+  stores without staged growth and for relaxed commits. Shrinking requires
+  no barrier and takes place only after the lowering generation is durable
+  ([validated COW §2](validated-cow.md#2-reuse-proof-and-deterministic-allocation)).
+  Failure to trim leaves harmless slack.
+
 - **The physical file length is `≥` the logical `page_count`.** The pager tracks
   `allocated_pages` (= `size() / page_size`, the physical high-water that preallocation runs
   ahead) distinct from the committed logical `page_count` the meta records (storage.md §9). The
@@ -151,17 +136,12 @@ The block-level operations storage.md §2 names stay exactly where they are — 
 |---|---|
 | `read_block(index)` | `store.read_at(index × page_size, page_size)` (through the buffer pool — pager.md §4) |
 | `write_block(index, bytes)` | `store.write_at(index × page_size, bytes)` |
-| `allocate_block()` | bump the logical high-water; `set_size` only when it crosses `allocated_pages` (preallocation, pager.md §7) |
-| `sync()` | `store.sync()` |
+| `allocate_block()` | bump the logical high-water, preallocate according to pager §7 |
+| `sync()` | ordinary sync or full growth sync, as selected by the pager |
 | `block_count()` | logical `page_count` (meta), distinct from `store.size() / page_size` |
 
-The extraction was mechanical (✅ landed, §7): the pager's former direct `File` calls became
-`BlockStore` calls, and the file-specific bits moved into `FileBlockStore` — `open`, the data-only
-`fdatasync` (`sync()`), and the durable-grow zero-write+`fsync` (`set_size`). The *policy* of
-*when* to grow (the 1 MiB preallocation chunk, in the pager's `reserve`) and *when* to barrier
-(body, then meta) stayed in the pager — host-independent, identical across cores — so the host
-never decides between the two barriers; it only implements each faithfully. The buffer pool, the
-preallocation policy, the page math, and the fault-injection seam (storage.md §7) **did not move**.
+The host implements positioned I/O and barriers. The pager owns page math,
+preallocation, commit ordering and fault injection (storage.md §7).
 The fault seam keeps testing the *commit recipe*; it does not need a per-host variant. (A short-read
 header check that once relied on a partial `read_exact` now precedes the read as a `size() < 12`
 guard, since `read_at` surfaces a short read as `58030` — same `XX001` outcome.)

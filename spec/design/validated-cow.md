@@ -35,10 +35,23 @@ An ordinary incremental commit performs:
 5. Execute the host's existing durable `sync`. Only after success publish the in-process
    snapshot and acknowledge the commit.
 
-The host barrier retains its existing durable-completion semantics. This change does not
-replace a macOS full device-cache flush with ordinary `fsync` or `fdatasync`. Preallocation
-can still require an extra amortized flush when the file grows. Stabilizing a recovered or
-foreign generation (§3) can also add a flush; **one flush describes steady-state commits**.
+**File growth during a synchronous commit.** A local store that supports extending
+positioned writes and a full growth barrier may combine preallocation and publication
+([pager §7](pager.md#7-durable-commit-preallocation-the-metadata-free-body-sync)).
+Write the body in the usual order, before planning reclamation, then write the
+free-list and manifest pages. These pages supply the actual contents of the extension.
+Before the meta write, fill only the remaining geometric slack with zeros. Use the
+full host barrier at step 5 when growing, covering the length, allocation and contents.
+Keep the existing stabilization (§3), directory sync, publication lock, failure
+handling and post-barrier shrink. Relaxed commits, page clients and stores without
+this capability still reserve space before writing and can pay an extra growth flush.
+
+No prior candidate depends on the extension. A crash can leave a short file,
+unwritten gaps or only part of its tail. The existing length and manifest checks
+reject an incomplete candidate and the fallback remains usable. A surviving complete
+candidate can be chosen even if the unreferenced slack did not reach disk. As with
+other writes, an I/O error requires recovery before another commit. Growth changes
+no page IDs, manifest entries, charges or logical file bytes.
 
 Opening validates the two meta candidates in descending transaction-id order (slot 0
 wins a tie). A candidate is usable only when its entire meta checksum, descriptor shape,

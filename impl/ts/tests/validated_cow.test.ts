@@ -90,6 +90,66 @@ function apply(image: Uint8Array, writes: { offset: number; bytes: Uint8Array }[
   return copy;
 }
 
+class GrowingStore extends RecordingStore {
+  override setSize(size: number): void {
+    assert.ok(size <= this.size(), "direct commit should not preallocate");
+    super.setSize(size);
+  }
+  syncGrowth(): void {
+    this.events.push("growth");
+    this.durable = this.image();
+  }
+}
+
+test("direct growth fills only unused slack and publishes identical bytes with one barrier", () => {
+  const initial = setup();
+  const prior = initial.store.image().slice(0, initial.db.pageCount * 256);
+  const reserved = new RecordingStore(prior);
+  const store = new GrowingStore(prior);
+  const db = openStore(store);
+  const rows = Array.from({ length: 400 }, (_, i) => `(${i + 2}, '${"x".repeat(25)}${i}')`);
+  const sql = `INSERT INTO t VALUES ${rows.join(", ")}`;
+  execute(openStore(reserved), sql);
+  execute(db, sql);
+  assert.deepEqual(store.durable, reserved.durable);
+  assert.deepEqual(
+    store.events.filter((e) => e !== "write"),
+    ["sync", "growth"],
+  );
+  assert.equal(store.events.at(-1), "growth");
+  const high = db.pageCount * 256;
+  const tail = store.writes.at(-2)!;
+  assert.ok(high > prior.length && high < store.size());
+  assert.equal(tail.offset, high);
+  assert.deepEqual(tail.bytes, new Uint8Array(store.size() - high));
+  assert.deepEqual(
+    store.writes.filter((w) => w !== tail),
+    reserved.writes,
+  );
+  // A complete committed image survives loss of slack. A missing required page selects the prior root.
+  assert.equal(count(store.durable.slice(0, high)), 401n);
+  assert.equal(count(store.durable.slice(0, high - 256)), 1n);
+
+  store.reset();
+  execute(db, "INSERT INTO t VALUES (402, 'steady')");
+  assert.deepEqual(
+    store.events.filter((e) => e !== "write"),
+    ["sync"],
+  );
+});
+
+test("a failed growth sync leaves the commit guard armed", () => {
+  const store = new GrowingStore(toImage(new Snapshot(new Environment(), 1n), 256, 1n));
+  const db = openStore(store);
+  store.syncGrowth = () => {
+    throw new Error("injected growth failure");
+  };
+  const create = () => execute(db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+  assert.throws(create, /injected growth failure/);
+  assert.throws(create, /incomplete durable commit/);
+  assert.equal(loadEngine(store.durable).committed.txid, 1n);
+});
+
 test("incomplete equal-txid sibling cannot become the durability floor", () => {
   for (const txid of [1n, 2n]) {
     const pageSize = 256;

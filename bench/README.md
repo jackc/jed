@@ -185,6 +185,9 @@ counts and tag or ID lookups. The default is three warmups and 11 measured
 trials per case. Use `--samples 21` for a longer run or `--smoke` for
 one verification pass. Read `medians.tsv` and the raw `samples.tsv` in
 `bench/results/mutations-*/`. Total time uses the sum within each trial.
+Repeat with `--preallocate` to give each file one extra seed length
+of space before timing. Compare `seed_bytes` and `final_bytes` in the
+raw samples to check for file growth, including the warmup marker.
 
 ## Cost calibration
 

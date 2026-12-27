@@ -1345,18 +1345,15 @@ impl Storage {
     ) -> Result<bool> {
         self.sync_directory_once();
         let ps = self.page_size as usize;
+        let relaxed = self.relaxed_file();
         // Write the dirty tree + catalog first (unsynced) so the reachability walk can read the new
         // catalog back (the pager writes through — read-your-writes). The guard is released before the
         // walk, which re-locks the pager itself.
         {
             let mut pager = self.paging.pager();
             pager.begin_commit()?;
-            pager.reserve(write.page_count)?;
-            for (index, bytes) in &write.pages {
-                pager.write_block(*index, bytes)?;
-            }
+            pager.write_commit_pages(write.page_count, &write.pages, relaxed)?;
         }
-        let relaxed = self.relaxed_file();
         let pending = self.batch_entries();
         // An incremental commit lists its orphans (incremental-reclaim.md §3.2), holding those a
         // pending batch wrote (§3.4), and rebuilds only on the leak trigger (§3.5).
@@ -1415,18 +1412,12 @@ impl Storage {
         let written = (|| -> Result<(bool, Vec<u8>)> {
             crate::format::verify_live_count(snap, &self.paging, &write, live)?;
             let mut pager = self.paging.pager();
-            pager.reserve(plan.page_count)?;
-            for (index, bytes) in &plan.auxiliary {
-                pager.write_block(*index, bytes)?;
-            }
+            pager.write_commit_pages(plan.page_count, &plan.auxiliary, relaxed)?;
             // The slot not holding the floor (format.md, *Slot alternation*); a relaxed commit
             // defers its barrier to a flush (validated-cow.md §4).
             let slot = pager.commit_slot();
             let meta = crate::format::seal_meta(&self.paging, slot, &plan.meta, &plan.manifest)?;
-            pager.write_block(slot, &meta)?;
-            if !relaxed {
-                pager.sync()?;
-            }
+            pager.write_commit_meta(slot, &meta, write.page_count.max(plan.page_count), relaxed)?;
             pager.finish_commit(&meta, slot, !relaxed, &plan.dirty);
             // Trailing truncation lowered the high-water: shorten the file once the new meta is
             // durable — now under synchronous = on, at the batch's flush under synchronous = off —

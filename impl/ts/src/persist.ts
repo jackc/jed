@@ -706,11 +706,11 @@ function* commitFileSteps(
   syncDirectoryOnce(db);
   const paging = db.paging!;
   yield* paging.beginDurableCommitSteps();
-  // Preallocate ahead of the high-water so the body sync carries no file-growth journaling (pager.md §7).
-  yield* paging.reserveSteps(write.pageCount);
+  const relaxed = relaxedFile(db);
+  const direct = !relaxed && paging.canStageGrowth();
+  if (!direct) yield* paging.reserveSteps(write.pageCount);
   yield* paging.writePagesSteps(write.pages);
   // A relaxed batch's pending set joins the manifest and stays off the free list (validated-cow.md §4).
-  const relaxed = relaxedFile(db);
   const pending = batchEntries(db);
   // An incremental commit lists what it orphans (incr_reclaim.ts); the leak trigger decides a rebuild.
   let incr: IncrPlan | null = null;
@@ -746,7 +746,7 @@ function* commitFileSteps(
     );
     if (clientCommitPlannedHook !== null && paging.trustsMeta()) clientCommitPlannedHook();
     yield* verifyLiveCountSteps(snap, paging, write, live);
-    yield* paging.reserveSteps(plan.newPageCount);
+    if (!direct) yield* paging.reserveSteps(plan.newPageCount);
     yield* paging.writePagesSteps(plan.pages);
     // The commit's own entries (its body and free-list pages) join the pending set of a relaxed commit.
     const codec = paging.codec();
@@ -759,6 +759,9 @@ function* commitFileSteps(
       codec !== null,
     );
     yield* paging.writePagesSteps(manifest.pages);
+    const growthTarget = direct
+      ? paging.stageGrowth(Math.max(write.pageCount, plan.newPageCount))
+      : null;
     const meta = metaPage(
       db.pageSize,
       snap.txid,
@@ -785,7 +788,7 @@ function* commitFileSteps(
     if (codec !== null) yield* codec.sealMetaSteps(slot, meta, manifest.pages);
     yield* paging.writePagesSteps([{ index: slot, bytes: meta }]);
     // One durability barrier covers body + descriptor + meta; a relaxed commit defers it to a flush.
-    if (!relaxed) yield* paging.syncSteps();
+    if (!relaxed) yield* paging.syncSteps(growthTarget);
     paging.finishDurableCommit(snap.txid, metaChecksum(meta));
     paging.recordCommit(snap.txid, metaChecksum(meta), slot, !relaxed, dirty);
     // Trailing truncation lowered the high-water: shorten the file once the new meta is durable — now

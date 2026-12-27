@@ -353,6 +353,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 ## Storage (§9)
 
+- [x] **Combine native synchronous file growth and commit.** Fill only
+  unused tail space and sync once at publication. → [pager §7](spec/design/pager.md#7-durable-commit-preallocation-the-metadata-free-body-sync)
 - [x] **Multi-process access (the page service).** → [page-service.md](spec/design/page-service.md), [locking.md](spec/design/locking.md)
   - [ ] **Node prebuilt matrix** for `impl/ts/native-lock` — no-install-script Node-API-8 artifacts
     for Linux glibc/musl x64+arm64, macOS x64+arm64 and Windows x64, with checksums, provenance and

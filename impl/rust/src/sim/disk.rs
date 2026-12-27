@@ -472,7 +472,7 @@ impl SimFs {
         }
     }
 
-    fn write_at(&mut self, id: usize, off: u64, p: &[u8]) -> Result<()> {
+    fn write_at(&mut self, id: usize, off: u64, p: &[u8], slack: bool) -> Result<()> {
         let key = self.arena[id].key;
         self.fold(b'w', key, off, p);
         if self.dead {
@@ -481,6 +481,13 @@ impl SimFs {
         let version = self.arena[id].pending.get(&off).map_or(0, |vs| vs.len()) as u64;
         if let Some(f) = self.fault {
             match f.kind {
+                FaultKind::Enospc
+                    if self.fired.is_empty()
+                        && off + p.len() as u64 > self.arena[id].cache.len() as u64 =>
+                {
+                    self.fired = "enospc";
+                    return Err(injected("no space left on device"));
+                }
                 FaultKind::ProcessCrash => {
                     // The live process sees all its own writes; only at its death does a write that
                     // was never issued to the kernel disappear (process_death).
@@ -503,11 +510,14 @@ impl SimFs {
         }
         let ps = self.page_size;
         let file = &mut self.arena[id];
-        file.writes += 1;
-        let mut pg = off / ps;
-        while pg * ps < off + p.len() as u64 {
-            file.pages.insert(pg);
-            pg += 1;
+        // The truncation oracle counts the commit's logical writes, excluding its slack.
+        if !slack {
+            file.writes += 1;
+            let mut pg = off / ps;
+            while pg * ps < off + p.len() as u64 {
+                file.pages.insert(pg);
+                pg += 1;
+            }
         }
         let start = off as usize;
         let end = start + p.len();
@@ -1011,7 +1021,21 @@ impl BlockStore for SimStore {
         lock(&self.fs).read_at(self.file, offset, len)
     }
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
-        lock(&self.fs).write_at(self.file, offset, bytes)
+        lock(&self.fs).write_at(self.file, offset, bytes, false)
+    }
+    fn can_stage_growth(&self) -> bool {
+        true
+    }
+    fn stage_slack(&mut self, offset: u64, len: usize) -> Result<()> {
+        // Pending versions are keyed by page offset. A future commit can reuse each of these
+        // pages independently after a process crash, so split the tail into page writes.
+        let mut fs = lock(&self.fs);
+        let ps = fs.page_size as usize;
+        let zero = vec![0; ps];
+        for i in (0..len).step_by(ps) {
+            fs.write_at(self.file, offset + i as u64, &zero[..ps.min(len - i)], true)?;
+        }
+        Ok(())
     }
     fn sync(&mut self) -> Result<()> {
         lock(&self.fs).sync(self.file)
@@ -1052,7 +1076,7 @@ impl FileHost for SimHost {
         let id = lock(&self.0).create(&name_of(path))?;
         // The lock is not held across `fill`: it reads the source pages through the database's own
         // store, which locks the filesystem per call.
-        fill(&mut |offset, bytes| lock(&self.0).write_at(id, offset, bytes))?;
+        fill(&mut |offset, bytes| lock(&self.0).write_at(id, offset, bytes, false))?;
         if !no_sync {
             return lock(&self.0).sync(id);
         }

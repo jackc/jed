@@ -864,12 +864,19 @@ var clientCommitPlannedHook func()
 // checked writer admission before assigning dirty-node page ids.
 func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveCount, canReclaim, canReuse bool, allowed map[uint32]bool) (bool, error) {
 	st.syncDirectoryOnce()
+	relaxed := st.relaxedFile()
+	var growth commitGrowthStore
 	if err := st.paging.withPager(func(p *pager) error {
 		if err := p.beginValidatedCommit(); err != nil {
 			return err
 		}
-		if err := p.reserve(write.pageCount); err != nil {
-			return err
+		if !relaxed && !st.serviceClient {
+			growth, _ = p.store.(commitGrowthStore)
+		}
+		if growth == nil {
+			if err := p.reserve(write.pageCount); err != nil {
+				return err
+			}
 		}
 		for _, pg := range write.pages {
 			if err := p.writeBlock(pg.index, pg.bytes); err != nil {
@@ -881,7 +888,6 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 	}); err != nil {
 		return false, err
 	}
-	relaxed := st.relaxedFile()
 	pending := st.batchEntries()
 	// Only the file's owner lowers the high-water, and only against a durable floor: a page client's
 	// delta never shrinks it, and a commit inside a relaxed batch may not cut pages the floor's batch
@@ -921,14 +927,28 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 	capReached := false
 	var sealed []byte
 	if err := st.paging.withPager(func(p *pager) error {
-		if err := p.reserve(plan.pageCount); err != nil {
-			return err
+		if growth == nil {
+			if err := p.reserve(plan.pageCount); err != nil {
+				return err
+			}
 		}
 		for _, pg := range plan.pages {
 			if err := p.writeBlock(pg.index, pg.bytes); err != nil {
 				return err
 			}
 			st.paging.pool.invalidate(pg.index)
+		}
+		// Both allocation passes have now written their pages. Use the
+		// ordinary data barrier if neither pass extended the file.
+		high := max(write.pageCount, plan.pageCount)
+		target := p.allocatedPages
+		if growth == nil || high <= target {
+			growth = nil
+		} else {
+			target = p.growthTarget(high)
+			if err := p.stageSlack(growth, high, target); err != nil {
+				return err
+			}
 		}
 		slot := p.commitSlot()
 		var err error
@@ -939,9 +959,10 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 			return err
 		}
 		if !relaxed {
-			if err := p.sync(); err != nil {
+			if err := p.syncWithGrowth(growth); err != nil {
 				return err
 			}
+			p.allocatedPages = target
 		}
 		p.finishValidatedCommit(sealed, slot, !relaxed, plan.dirty)
 		// Trailing truncation lowered the high-water: shorten the file once the new meta is durable —

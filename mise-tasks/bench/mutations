@@ -4,6 +4,7 @@
 #MISE depends=["ts:lock_build"]
 #USAGE flag "--samples <n>" help="Measured trials per case and core (default 11)"
 #USAGE flag "--smoke" help="One verified trial per case and core, without warmup trials"
+#USAGE flag "--preallocate" help="Add one seed length of zero-filled slack to isolate commit cost without file growth"
 
 require "digest"
 require "open3"
@@ -52,6 +53,7 @@ def median(values)
 end
 
 smoke = ENV["usage_smoke"] == "true"
+preallocate = ENV["usage_preallocate"] == "true"
 samples = smoke ? 1 : Integer(ENV.fetch("usage_samples", "11"))
 abort "expected a positive sample count" unless samples.positive?
 warmup = smoke ? 0 : 3
@@ -79,17 +81,29 @@ BenchRun.lock do
     [name, [arg, sql].join("\t")]
   end
   BenchRun.write("#{dir}/run.json", JSON.pretty_generate(BenchRun.source.merge(
-    limits: limits, warmup: warmup, samples: samples, fingerprint: fingerprint, programs: programs)))
+    limits: limits, warmup: warmup, samples: samples, preallocate: preallocate, fingerprint: fingerprint, programs: programs)))
   summaries = [%w[case core begin_ms statement_ms commit_ms total_ms rows statement_cost].join("\t")]
   answers = {}
   # Stay on the results filesystem. Copy, sync and hash outside the measured
   # transaction. A worker replies only after closing its private file.
   Dir.mktmpdir("trials-", dir) do |tmp|
-    programs.each_key { |name| seed(env, go, "#{tmp}/#{name}.jed", specs.fetch(name)) }
+    sizes = programs.keys.to_h do |name|
+      source = "#{tmp}/#{name}.jed"
+      seed(env, go, source, specs.fetch(name))
+      if preallocate
+        File.open(source, "ab") do |f|
+          block = "\0" * 65_536
+          blocks, tail = f.size.divmod(block.bytesize)
+          blocks.times { f.write(block) }
+          f.write(block.byteslice(0, tail))
+        end
+      end
+      [name, File.size(source)]
+    end
     path = "#{tmp}/trial.jed"
     File.open("#{dir}/samples.tsv", "w") do |raw|
       raw.sync = true
-      raw.puts %w[case core trial begin_ns statement_ns commit_ns total_ns rows statement_cost sha256].join("\t")
+      raw.puts %w[case core trial begin_ns statement_ns commit_ns total_ns rows statement_cost sha256 seed_bytes final_bytes].join("\t")
       drivers.each do |lang, cmd|
         times = Hash.new { |h, k| h[k] = [] }
         IO.popen(env, [*cmd, path], "r+") do |worker|
@@ -111,7 +125,7 @@ BenchRun.lock do
 
               phases = [begin_ns, stmt_ns, commit_ns, begin_ns + stmt_ns + commit_ns]
               times[name] << phases
-              raw.puts [name, lang, trial, *phases, *answer].join("\t")
+              raw.puts [name, lang, trial, *phases, *answer, sizes.fetch(name), File.size(path)].join("\t")
             end
           end
         end

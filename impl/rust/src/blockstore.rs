@@ -54,6 +54,20 @@ pub(crate) trait BlockStore: Send {
     /// per-commit chokepoint (hosts.md §2.1, spec/design/pager.md §7). A host lacking a data-only
     /// barrier may implement this as a full `fsync` (correct, just slower).
     fn sync(&mut self) -> Result<()>;
+    /// A validated synchronous commit may extend this store with its page writes and cover
+    /// allocation, file length and contents together at the final barrier (pager.md §7).
+    fn can_stage_growth(&self) -> bool {
+        false
+    }
+    /// Fill the unused tail of the last growth step with one bounded write.
+    fn stage_slack(&mut self, offset: u64, len: usize) -> Result<()> {
+        self.write_at(offset, &vec![0; len])
+    }
+    /// Full barrier for a commit that extended the file. A store whose usual barrier covers
+    /// growth already (the simulator) can use the default.
+    fn sync_growth(&mut self) -> Result<()> {
+        self.sync()
+    }
     /// The current file length in bytes.
     fn size(&mut self) -> Result<u64>;
     /// Durably grow (allocate **real** zero blocks + a full `fsync`) or truncate the file to `bytes` —
@@ -141,6 +155,17 @@ impl BlockStore for FileBlockStore {
         self.file.sync_data().map_err(io_error)
     }
 
+    fn can_stage_growth(&self) -> bool {
+        true
+    }
+
+    fn sync_growth(&mut self) -> Result<()> {
+        if !self.no_sync {
+            self.file.sync_all().map_err(io_error)?;
+        }
+        Ok(())
+    }
+
     fn size(&mut self) -> Result<u64> {
         Ok(self.file.metadata().map_err(io_error)?.len())
     }
@@ -154,10 +179,7 @@ impl BlockStore for FileBlockStore {
             let zeros = vec![0u8; (bytes - cur) as usize];
             self.file.seek(SeekFrom::Start(cur)).map_err(io_error)?;
             self.file.write_all(&zeros).map_err(io_error)?;
-            if !self.no_sync {
-                // fsync=off skips the durable-grow barrier too (dev/testing — no OS-crash durability).
-                self.file.sync_all().map_err(io_error)?;
-            }
+            self.sync_growth()?;
         } else if bytes < cur {
             self.file.set_len(bytes).map_err(io_error)?; // truncate; no barrier needed
         }

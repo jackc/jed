@@ -1,0 +1,34 @@
+# Check the physical file on both sides of the growth barrier. Every
+# post-crash writer stabilizes the recovered generation at its first sync.
+# format: simulation
+# profile: big-commits
+# staged_growth: 1
+# seed: 17
+# page_size: 256
+# cache_bytes: 2048
+# clock: 1700000000000000
+open w1 write
+on w1 CREATE TABLE grow_probe (id i64 PRIMARY KEY, payload text)
+commit w1
+crash power survive=0 tear=0
+# Neither the dirty pages nor the new slack survive this interrupted commit.
+open w2 write
+on w2 INSERT INTO grow_probe SELECT g, md5(g::text) FROM generate_series(1, 800) g
+fault power_loss survive=0 tear=0 nth=2
+commit w2
+# The first extending write must still be able to report ENOSPC.
+open w3 write
+on w3 INSERT INTO grow_probe SELECT g, md5(g::text) FROM generate_series(1, 800) g
+fault enospc
+commit w3
+# Retry the same commit and immediately lose all unsynced bytes.
+open w4 write
+on w4 INSERT INTO grow_probe SELECT g, md5(g::text) FROM generate_series(1, 800) g
+commit w4
+crash power survive=0 tear=0
+# Grow again, losing some pending writes at the final barrier.
+open w5 write
+on w5 INSERT INTO grow_probe SELECT g, md5(g::text) FROM generate_series(801, 3200) g
+fault io_error op=sync nth=2
+commit w5
+check

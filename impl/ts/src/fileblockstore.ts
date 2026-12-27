@@ -69,6 +69,10 @@ export class FileBlockStore implements BlockStore {
     fdatasyncSync(this.fd);
   }
 
+  syncGrowth(): void {
+    if (!this.noSync) fsyncSync(this.fd);
+  }
+
   size(): number {
     return fstatSync(this.fd).size;
   }
@@ -81,7 +85,7 @@ export class FileBlockStore implements BlockStore {
       // flush that metadata, defeating the durable-commit win — spec/design/pager.md §7).
       const zeros = new Uint8Array(bytes - cur);
       this.writeAt(cur, zeros);
-      if (!this.noSync) fsyncSync(this.fd); // fsync=off skips the durable-grow barrier too (dev/testing).
+      this.syncGrowth();
     } else if (bytes < cur) {
       ftruncateSync(this.fd, bytes); // truncate; no barrier needed
     }

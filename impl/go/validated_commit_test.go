@@ -1,12 +1,93 @@
 package jed
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 )
+
+type growthRecorder struct {
+	*recordingStore
+	full int
+}
+
+func (r *growthRecorder) stageSlack(off int64, n int) error {
+	return r.writeAt(off, make([]byte, n))
+}
+
+func (r *growthRecorder) syncGrowth() error {
+	r.full++
+	return r.sync()
+}
+
+func TestCommitGrowthWritesOnlySlack(t *testing.T) {
+	const ps = 256
+	image, err := newSnapshot(NewEnvironment()).ToImage(ps, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, rec, base := recordedCommitEngine(t, image)
+	r := &growthRecorder{recordingStore: rec}
+	if err := db.paging.withPager(func(p *pager) error {
+		p.store = r
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Compare the entire file, including preallocated bytes, to a host
+	// that reserves space separately. Exercise both manifest forms.
+	ref, _, expected := recordedCommitEngine(t, image)
+	for i, sql := range []string{
+		"CREATE TABLE t (id bigint PRIMARY KEY, v text)",
+		"INSERT INTO t VALUES (0, 'a')",
+		"INSERT INTO t SELECT g, 'abcdefghijklmnopqrstuv' || g::text FROM generate_series(1,3000) g",
+	} {
+		prior := base.image()
+		rec.ops, r.full = nil, 0
+		mustExec(t, ref, sql)
+		mustExec(t, db, sql)
+		got := base.image()
+		if !bytes.Equal(got, expected.image()) {
+			t.Fatalf("step %d: staged growth changed bytes", i)
+		}
+		meta, err := selectMeta(got, ps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		high := int64(meta.pageCount) * ps
+		syncs, slack := 0, 0
+		for _, op := range rec.ops {
+			switch op.kind {
+			case opSetSize:
+				t.Fatal("redundant reserve during file commit")
+			case opSync:
+				syncs++
+			case opWrite:
+				if op.off >= high {
+					slack += len(op.data)
+					if op.off != high || !bytes.Equal(op.data, make([]byte, len(op.data))) {
+						t.Fatal("incorrect tail fill")
+					}
+				} else if len(op.data) != ps {
+					t.Fatal("extra write in page range")
+				}
+			}
+		}
+		wantFull, wantSlack := 0, 0
+		if len(got) > len(prior) {
+			wantFull, wantSlack = 1, len(got)-int(high)
+		}
+		if syncs != 1 || r.full != wantFull || slack != wantSlack || rec.ops[len(rec.ops)-1].kind != opSync {
+			t.Fatalf("step %d: syncs %d, full %d/%d, slack %d/%d", i, syncs, r.full, wantFull, slack, wantSlack)
+		}
+		if i == 2 && (meta.manifestPages == 0 || wantFull == 0) {
+			t.Fatal("expected growing file with overflow manifest")
+		}
+	}
+}
 
 func TestCompleteManifestWithSelfFreeingDependenciesIsCorrupt(t *testing.T) {
 	image, err := os.ReadFile("../../spec/fileformat/fixtures/cow_invalid_free_list.jed")

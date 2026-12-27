@@ -548,13 +548,26 @@ export class SimFile implements BlockStore {
     return this.cache.slice(offset, offset + len);
   }
 
-  writeAt(offset: number, bytes: Uint8Array): void {
+  // Slack can tear like any other write. Keep its versions page-sized so a later
+  // overwrite uses the same pending offset, and omit it from logical page counts.
+  stageSlack(offset: number, zeros: Uint8Array): void {
+    const ps = this.fs.pageSize;
+    for (let i = 0; i < zeros.length; i += ps) {
+      this.writeAt(offset + i, zeros.subarray(i, i + ps), true);
+    }
+  }
+
+  writeAt(offset: number, bytes: Uint8Array, slack = false): void {
     const fs = this.fs;
     fs.fold("w", this.key, offset, bytes);
     if (fs.dead) throw injected("write after process death");
     const version = this.pending.get(offset)?.length ?? 0;
     const f = fs.fault;
     if (f !== null) {
+      if (f.kind === "enospc" && offset + bytes.length > this.cache.length && fs.fired === "") {
+        fs.fired = "enospc";
+        throw injected("no space left on device");
+      }
       if (f.kind === "process_crash") {
         // The live process sees all its own writes; only at its death does a write that was never
         // issued to the kernel disappear (processDeath).
@@ -570,14 +583,16 @@ export class SimFile implements BlockStore {
         }
       }
     }
-    fs.writes++;
-    this.writes++;
-    for (
-      let pg = Math.floor(offset / fs.pageSize);
-      pg * fs.pageSize < offset + bytes.length;
-      pg++
-    ) {
-      this.pages.add(pg);
+    if (!slack) {
+      fs.writes++;
+      this.writes++;
+      for (
+        let pg = Math.floor(offset / fs.pageSize);
+        pg * fs.pageSize < offset + bytes.length;
+        pg++
+      ) {
+        this.pages.add(pg);
+      }
     }
     this.cache = grow(this.cache, offset + bytes.length);
     this.cache.set(bytes, offset);
@@ -623,6 +638,11 @@ export class SimFile implements BlockStore {
     // holds durable (the floor, §8.2); a compaction's temp file syncing proves nothing about it.
     if (this.fs.dirOps.length === 0) this.barrierOK = true;
     this.unissued = []; // reaching a barrier means every earlier write was issued
+  }
+
+  // The simulated barrier already covers the length and all pending writes.
+  syncGrowth(): void {
+    this.sync();
   }
 
   sync(): void {

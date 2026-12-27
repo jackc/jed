@@ -599,8 +599,7 @@ impl Engine {
         // v25: write the dirty tree + catalog first (unsynced), so the in-commit reachability walk can
         // read the new catalog back through the pager (read-your-writes) — the free-list persisted this
         // commit thus reclaims this commit's fresh orphans (`plan_free_list`); a short open→commit→close
-        // session no longer leaks them (open no longer reconstructs the free-list). Preallocate ahead of
-        // the high-water so the body `fdatasync` carries no file-growth journaling (pager.md §7).
+        // session no longer leaks them (open no longer reconstructs the free-list).
         // A crashed compaction or create may have left the file's directory entry unsynced: the first
         // durable commit after open syncs the directory once (validated-cow.md §3).
         if !self.dir_synced {
@@ -618,10 +617,7 @@ impl Engine {
         {
             let mut pager = paging.pager();
             pager.begin_commit()?;
-            pager.reserve(write.page_count)?;
-            for (index, bytes) in &write.pages {
-                pager.write_block(*index, bytes)?;
-            }
+            pager.write_commit_pages(write.page_count, &write.pages, false)?;
         }
         // Watermark-gated by this handle's live streaming cursors; periodic (~2×-live) inside
         // `plan_free_list`. A file is never reopened concurrently by this bare-`Engine` handle.
@@ -662,16 +658,12 @@ impl Engine {
         crate::format::verify_live_count(snap, &paging, &write, live)?;
         {
             let mut pager = paging.pager();
-            pager.reserve(plan.page_count)?;
-            for (index, bytes) in &plan.auxiliary {
-                pager.write_block(*index, bytes)?;
-            }
+            pager.write_commit_pages(plan.page_count, &plan.auxiliary, false)?;
             // The bare single-handle engine is always synchronous = on: the slot not holding the
             // floor is txid & 1 (format.md, *Slot alternation*).
             let slot = pager.commit_slot();
             let meta = crate::format::seal_meta(&paging, slot, &plan.meta, &plan.manifest)?;
-            pager.write_block(slot, &meta)?;
-            pager.sync()?;
+            pager.write_commit_meta(slot, &meta, write.page_count.max(plan.page_count), false)?;
             pager.finish_commit(&meta, slot, true, &[]);
             // Trailing truncation (format.md): shorten the file after the barrier.
             pager.settle_truncation(plan.page_count, plan.page_count < self.page_count, true);

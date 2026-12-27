@@ -31,6 +31,11 @@ export interface BlockStore {
   // durable WITHOUT a file-size/inode metadata journal (hosts.md §2.1, spec/design/pager.md §7). A
   // host lacking a data-only barrier may implement it as a full fsync (correct, just slower).
   sync(): void;
+  // A synchronous device can opt into direct commit growth (validated-cow.md §1). Its writeAt
+  // can extend the file, and this barrier also covers the new length and allocation.
+  syncGrowth?(): void;
+  // The simulator splits unused slack into separately faultable pages. A file uses one writeAt.
+  stageSlack?(offset: number, zeros: Uint8Array): void;
   // size is the current file length in bytes.
   size(): number;
   // setSize durably grows (real zero blocks + a full fsync) or truncates to bytes — the metadata

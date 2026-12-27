@@ -211,9 +211,8 @@ func (p *pager) refreshAllocatedPages() error {
 	return nil
 }
 
-// writeBlock writes one page (bytes) at block index. Overwrites in place — persist always reserves
-// the high-water first, so the target is already-allocated space (a reused free page, or a
-// preallocated slot past the old high-water). bytes is one page wide.
+// writeBlock writes a single page at index. Native file commits can
+// extend the file with these writes. Other stores reserve space first.
 func (p *pager) writeBlock(index uint32, bytes []byte) (err error) {
 	if p.poisoned {
 		return newError(IOError, "database writer requires reopen after failed commit")
@@ -263,19 +262,35 @@ func (p *pager) faultOnWrite(index uint32, bytes []byte) error {
 	return injectedCrash()
 }
 
-// reserve ensures the file has at least minPages physically-allocated pages, growing it GEOMETRICALLY
-// when short: each step adds the current size (≈doubling), floored at preallocFloorPages and capped at
-// preallocChunkPages (1 MiB), of real, durably-allocated zero blocks. So a small database's file stays
-// proportional to its data (no fixed 1 MiB minimum) while a large one still grows in 1 MiB chunks — the
-// physical size stays bounded by ≈2× the committed high-water. persist calls it before each commit's
-// body write with the new committed high-water, so that write — and almost every commit's — lands
-// entirely in already-allocated space and its fdatasync (pager.sync) pays no metadata journaling
-// (spec/design/pager.md §7). The growth itself is a full fsync (f.Sync): the block allocation + the new
-// file size must be durable before commits rely on writing into the region (else the body fdatasync
-// would have to flush that metadata, defeating the point). Crash-safe: the preallocated pages are
-// unreferenced zeros past the committed pageCount, so a crash before the next commit publishes simply
-// ignores them. The preallocation policy is host-independent and stays here; the durable grow itself —
-// real zero blocks + a full fsync — is the host's setSize, the metadata barrier (hosts.md §2.1/§3).
+// growthTarget doubles the allocation, adding at least 16 KiB and at
+// most 1 MiB per step, saturating at the page ceiling (pager.md §7).
+func (p *pager) growthTarget(minPages uint32) uint32 {
+	target := p.allocatedPages
+	for target < minPages {
+		step := growthStep(target, p.pageSize)
+		if target > ^uint32(0)-step {
+			return ^uint32(0)
+		}
+		target += step
+	}
+	return target
+}
+
+// stageSlack runs after all extending body and auxiliary writes. Only the
+// unused tail needs zeros. The commit's final full sync covers both.
+func (p *pager) stageSlack(growth commitGrowthStore, high, target uint32) error {
+	if target == high {
+		return nil
+	}
+	if err := growth.stageSlack(int64(high)*int64(p.pageSize), int((target-high)*p.pageSize)); err != nil {
+		p.poisoned = true
+		return err
+	}
+	return nil
+}
+
+// reserve durably allocates the full extension before writing on paths
+// that cannot combine growth with the final commit barrier.
 func (p *pager) reserve(minPages uint32) (err error) {
 	if p.poisoned {
 		return newError(IOError, "database writer requires reopen after failed commit")
@@ -288,22 +303,7 @@ func (p *pager) reserve(minPages uint32) (err error) {
 	if minPages <= p.allocatedPages {
 		return nil
 	}
-	floor := preallocFloorPages(p.pageSize)
-	chunk := preallocChunkPages(p.pageSize)
-	target := p.allocatedPages
-	for target < minPages {
-		step := target
-		if step < floor {
-			step = floor
-		} else if step > chunk {
-			step = chunk
-		}
-		if target > ^uint32(0)-step { // saturate rather than wrap at the u32 page ceiling
-			target = ^uint32(0)
-			break
-		}
-		target += step
-	}
+	target := p.growthTarget(minPages)
 	if err := p.store.setSize(int64(target) * int64(p.pageSize)); err != nil {
 		return err
 	}
@@ -370,7 +370,9 @@ func growthStep(pages, pageSize uint32) uint32 {
 // sync requests durable completion of all prior writes. A validated-COW commit
 // uses one final barrier; an adopted descriptor gets one additional barrier
 // before the first new writer, since readable OS-cache bytes may not be durable.
-func (p *pager) sync() (err error) {
+func (p *pager) sync() error { return p.syncWithGrowth(nil) }
+
+func (p *pager) syncWithGrowth(growth commitGrowthStore) (err error) {
 	if p.poisoned {
 		return newError(IOError, "database writer requires reopen after failed commit")
 	}
@@ -385,6 +387,9 @@ func (p *pager) sync() (err error) {
 			p.fault = nil // one-shot
 			return injectedCrash()
 		}
+	}
+	if growth != nil {
+		return growth.syncGrowth()
 	}
 	return p.store.sync()
 }
