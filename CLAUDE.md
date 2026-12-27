@@ -132,6 +132,9 @@ Design: [storage.md](spec/design/storage.md) and the docs it links; bytes:
   hand-off. **Never use bare `git stash` / `stash pop`.** `master` lives in the main checkout:
   fast-forward there (`git -C <main> merge --ff-only <sha>`) after checking it is clean. Verify
   another session's claims against git, not its prose.
+- **A new worktree needs the main checkout's `mise.local.toml`**, if it has one: host settings such as
+  the `JED_JOBS` test limit. It is gitignored, so git does not bring it. Before running any task in a
+  worktree, check it is there and copy it if not ([DEVELOPMENT.md §2](DEVELOPMENT.md)).
 - **`origin` is the public GitHub repo** — pushing publishes. **Push only when the user asks.**
   Merge to `master` only when green. **`master` is strictly linear**: rebase then fast-forward,
   squash, or cherry-pick; never a merge commit; never `git pull` without `--ff-only`/`--rebase`.

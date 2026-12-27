@@ -57,9 +57,21 @@ A git worktree is the native equivalent of a second devcontainer instance. Each 
 
 ```sh
 git worktree add ../jed-feature-x feature-x
+[ ! -f mise.local.toml ] || cp mise.local.toml ../jed-feature-x/   # this host's settings, if it has any
 cd ../jed-feature-x
 mise run dev:init && mise run dev
 ```
+
+**Always copy `mise.local.toml`.** It holds this host's settings, such as `JED_JOBS` (§4). It is
+gitignored, so `git worktree add` leaves it behind, and without it the gate runs with no limit. In a
+worktree that something else created, copy it from the main checkout before running any task:
+
+```sh
+main="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
+[ -f mise.local.toml ] || [ ! -f "$main/mise.local.toml" ] || cp "$main/mise.local.toml" .
+```
+
+`.worktreeinclude` lists the file so that Claude Code copies it into the worktrees it creates.
 
 Both checkouts can run simultaneously: different ports, independent database state, independent
 process-compose instances. `mise run dev:ports` prints the allocation.
@@ -140,15 +152,15 @@ themselves. That is sized for a large development machine; on a smaller one it c
   `unit:ts`, `e2e:*`) uses at most N workers. Single cargo and go commands keep their own defaults.
 
 Unset, nothing is limited. It belongs to the host, not the project, so never set it in `mise.toml`.
-To cover every checkout and worktree on a machine, put it in mise's global config:
+Put it in the main checkout's `mise.local.toml` (gitignored), which every new worktree gets a copy of (§2):
 
-```sh
-mise set --global JED_JOBS=8
+```toml
+[env]
+JED_JOBS = "8"
 ```
 
-`mise.local.toml` (gitignored) sets it for one checkout, and `JED_JOBS=4 mise run ci` for one run when
-no config file sets it. `JED_CONFORMANCE_JOBS` and `JED_PROCESS_JOBS` still override their own tasks. The
-logic is in `scripts/lib/jobs.rb`.
+The file wins over a value given on the command line. `JED_CONFORMANCE_JOBS` and `JED_PROCESS_JOBS`
+still override their own tasks. The logic is in `scripts/lib/jobs.rb`.
 
 `mise tasks` lists every task, including the ones not in this table (`bench:*`, `corpus:*`,
 `rqg:*`, `stress`, `fuzz`, `mutation`, `references:*`), and `mise run <task> --help` shows a task's

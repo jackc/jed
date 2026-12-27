@@ -1,0 +1,2 @@
+# Gitignored files Claude Code copies into each worktree it creates (DEVELOPMENT.md §2).
+mise.local.toml
