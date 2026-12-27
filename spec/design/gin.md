@@ -728,6 +728,23 @@ ordinary operations. The logical write charges, rollback and run codec
 are unchanged. This grouping is a compatibility pin for the tree shape,
 independent of residency and resource limits.
 
+Sorted requests can share a cursor while preparing a window. Advance
+from the previous lower bound, including across terms. Advance past a
+run only after consuming all requests through its maximum. A lower
+bound that returned a different term may still match the next request.
+At a gap or leaf end retain the ordinary successor search. Discard
+the cursor before mutating the tree.
+
+An edit can carry the slot where its old key was found. A slot is a
+hint in the **current** routed leaf. Validate the complete old key
+before using it, or prove that the original leaf and position have
+not changed. Search normally on a miss. A preceding edit can move
+records between leaves, so a slot miss alone never ends a group. The
+ordered and disjoint posting ranges prove that a shrinking replacement
+at an interior slot stays inside the fences. At an endpoint, retain
+the original extrema test wherever the replacement could cross it.
+No cursor or hint changes the group boundaries or the validation of a run.
+
 ## 6. The planner: GIN-bounded scans (SELECT, UPDATE, DELETE)
 
 The per-relation pushdown seam ([indexes.md §5](indexes.md), [cost.md §3](cost.md)) gains a

@@ -2478,7 +2478,7 @@ export interface DeleteRun {
 
 // Sorted edits of key-only records (gin.md §5.2). The consumed prefix
 // includes replacements. Only deletions reduce the tree's record count.
-export type IndexKeyEdit = { key: Uint8Array; replacement: Uint8Array | null };
+export type IndexKeyEdit = { key: Uint8Array; replacement: Uint8Array | null; slot: number };
 export interface IndexEditRun {
   edits: readonly IndexKeyEdit[];
   start: number;
@@ -2501,18 +2501,27 @@ function editIndexLeaf(
   run.count = 0;
   run.deleted = 0;
   for (let i = run.start; i < run.edits.length; i++) {
-    const { key, replacement } = run.edits[i]!;
+    const { key, replacement, slot } = run.edits[i]!;
     if (i > run.start) {
       index++;
-      if (index > last || compareKeyAt(n, last, key) < 0) break;
-      if (compareKeyAt(n, index, key) !== 0) {
+      if (index > last) break;
+      // Rebalancing a preceding group can move this record. Trust the
+      // hinted slot only after comparing the complete old key.
+      if (slot >= index && slot <= last && compareKeyAt(n, slot, key) === 0) index = slot;
+      else {
         const next = search(n, key);
         if (!next.found) break;
         index = next.index;
       }
     }
     if (replacement === null) run.deleted++;
-    else if (compareKeyAt(n, 0, replacement) > 0 || compareKeyAt(n, last, replacement) < 0) break;
+    // Disjoint posting ranges keep an interior replacement inside both
+    // fences. An endpoint can still leave its original key range.
+    else if (
+      (index === 0 && compareKeyAt(n, 0, replacement) > 0) ||
+      (index === last && compareKeyAt(n, last, replacement) < 0)
+    )
+      break;
     run.slots[run.count++] = index;
   }
   if (run.count === 0) return null;
@@ -2609,8 +2618,13 @@ function* nodeRemoveSteps(
 ): Steps<RemOut> {
   let n = node;
   if (isLeaf(n)) {
-    const { index, found } = search(n, key);
-    if (!found) return { ok: false, node: n, removed: undefined };
+    const hint = run && "edits" in run ? run.edits[run.start]!.slot : -1;
+    let index = hint;
+    if (hint < 0 || hint >= nodeLen(n) || compareKeyAt(n, hint, key) !== 0) {
+      const result = search(n, key);
+      if (!result.found) return { ok: false, node: n, removed: undefined };
+      index = result.index;
+    }
     if (run && "edits" in run) {
       const edited = editIndexLeaf(n, index, generation, shape, run);
       return { ok: edited !== null, node: edited ?? n, removed: undefined };

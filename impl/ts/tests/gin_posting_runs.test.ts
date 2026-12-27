@@ -5,6 +5,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Meter } from "../src/cost.ts";
+import { runSync } from "../src/execution.ts";
 import { ginDecodeRun, ginEncodeRun, ginInsert, ginPackRuns, ginRemove } from "../src/gin_runs.ts";
 import { TableStore } from "../src/storage.ts";
 import { readTomlTables, specPath } from "./tomlmini.ts";
@@ -20,6 +22,24 @@ function unhex(s: string): Uint8Array {
 }
 
 const file = specPath("encoding/gin_posting_runs.toml");
+
+test("stale GIN slot hints still edit the intended keys in the current leaf", () => {
+  const store = new TableStore({ c: 4080, tag: 0 }, []);
+  for (let i = 0; i < 8; i++) ginInsert(store, Uint8Array.of(i), Uint8Array.of(1));
+  const before = store.entriesInKeyOrder().map((e) => e.key);
+  // A prior rebalance can leave an in-range hint pointing elsewhere or
+  // beyond the leaf. Neither kind of miss is proof of an absent record.
+  const edits = [
+    { key: before[1]!, replacement: null, slot: 3 },
+    { key: before[3]!, replacement: null, slot: 5 },
+    { key: before[7]!, replacement: null, slot: 9 },
+  ];
+  runSync(store.editIndexKeysSteps(edits, new Meter(1000n)));
+  assert.deepEqual(
+    store.entriesInKeyOrder().map((e) => e.key),
+    before.filter((_, i) => i !== 1 && i !== 3 && i !== 7),
+  );
+});
 
 test("gin posting runs encode and decode as the shared vectors", () => {
   const rows = readTomlTables(file, "run");

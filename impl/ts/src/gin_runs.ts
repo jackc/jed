@@ -11,7 +11,7 @@
 import type { Meter } from "./cost.ts";
 import { engineError } from "./errors.ts";
 import { COOPERATE, shouldCooperate, runSync, type Steps } from "./execution.ts";
-import { compareBytes, type IndexKeyEdit, type KeyBound } from "./pmap.ts";
+import { compareBytes, type IndexKeyEdit, type KeyBound, type PNode } from "./pmap.ts";
 import type { TableStore } from "./storage.ts";
 
 // GIN_RUN_MAX_BYTES is the longest run key maintenance builds by adding a storage key to a run
@@ -487,6 +487,7 @@ export function* ginBatchSteps(
     // Across terms, sorted removals only move forward. Buffered old runs
     // cannot satisfy any later seek in the same window (gin.md §5.2).
     const pending: IndexKeyEdit[] = [];
+    const cursor: { leaf: PNode | null; slot: number } = { leaf: null, slot: 0 };
     for (let i = 0; i < window.length; ) {
       const first = window[i]!;
       const term = first.key.subarray(0, first.key.length - first.skeyLen);
@@ -506,7 +507,10 @@ export function* ginBatchSteps(
         meter.guard();
         const entry = window[i]!.key;
         bound.lo = entry;
-        const run = yield* store.firstKeySteps(bound, false);
+        const run =
+          edit === "remove"
+            ? yield* store.seekRunSteps(bound, cursor)
+            : yield* store.firstKeySteps(bound, false);
         if (run === null) {
           if (edit === "insert" && !(yield* appendTailSteps(store, term, window, i, end, meter)))
             return false;
@@ -532,8 +536,9 @@ export function* ginBatchSteps(
             run.length <= GIN_RUN_MAX_BYTES &&
             (runs.length === 0 || (runs.length === 1 && runs[0]!.length <= run.length))
           ) {
-            pending.push({ key: run, replacement: runs[0] ?? null });
+            pending.push({ key: run, replacement: runs[0] ?? null, slot: cursor.slot });
           } else {
+            cursor.leaf = null;
             if (pending.length) {
               yield* store.editIndexKeysSteps(pending, meter);
               pending.length = 0;
@@ -544,6 +549,7 @@ export function* ginBatchSteps(
         }
       }
     }
+    cursor.leaf = null;
     if (pending.length) yield* store.editIndexKeysSteps(pending, meter);
   }
   return true;

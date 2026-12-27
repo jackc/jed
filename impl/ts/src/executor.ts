@@ -324,6 +324,7 @@ import {
 import { bindSelection } from "./integer_selection.ts";
 import { bindCardinalities, bindCardinality, bindWholeFold } from "./whole_fold.ts";
 import { bindIntegerFold, INTEGER_BATCH, integerPredicate } from "./integer_pipeline.ts";
+import { mutationFilter } from "./mutation_scan.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
   COSTS,
@@ -18740,6 +18741,7 @@ export class Engine {
     env: EvalEnv,
     meter: Meter,
     mask: boolean[],
+    filterAtLeaf = false,
   ): Steps<MutationScanBatch> {
     // A WHERE contradiction (planner.md §3.1) reads no page and no row, and so charges nothing.
     if (plan.contradiction) return { entries: [], pages: 0, slabs: 0, fetches: 0, empty: true };
@@ -18747,6 +18749,9 @@ export class Engine {
     const store = snap.store(tableName);
     const b = plan.bound;
     if (b === null) {
+      const cursor = filterAtLeaf && filter ? mutationFilter(store, filter, mask) : null;
+      if (cursor)
+        return { cursor, entries: [], pages: cursor.pages, slabs: 0, fetches: 0, empty: false };
       const r = yield* store.scanWithUnitsSteps(mask);
       return { entries: r.entries, pages: r.pages, slabs: r.slabs, fetches: 0, empty: false };
     }
@@ -23000,6 +23005,7 @@ export class Engine {
             env,
             meter,
             mask,
+            true,
           );
     let scanActual = meter.accrued - scanBefore;
     if (scan.empty) {
@@ -23014,20 +23020,25 @@ export class Engine {
     meter.charge(blockCost);
     scanActual += blockCost;
     let filterActual = scanActual;
-    for (const e of scan.entries) {
+    const cursor = scan.cursor;
+    for (let i = 0; ; i++) {
+      const e = cursor ? yield* cursor.nextSteps(meter) : scan.entries[i];
+      if (!e) break;
       if (shouldCooperate()) yield COOPERATE;
 
-      meter.guard(); // enforce the cost ceiling per scanned row (CLAUDE.md §13)
-      // A WHERE arithmetic can throw (22003/22012); the throw propagates naturally.
-      meter.charge(COSTS.storageRowRead);
-      scanActual += COSTS.storageRowRead;
-      filterActual += COSTS.storageRowRead;
-      // Materialize the filter's columns if the lazy load left them unfetched — exactly the
-      // touched set the block above charged (large-values.md §14).
-      const row = yield* store.resolveColumnsSteps(e.row, mask);
-      const beforeFilter = meter.accrued;
-      let keep = filter === null || (yield* evalFilterSteps(filter, row, env, meter));
-      filterActual += meter.accrued - beforeFilter;
+      let row = e.row;
+      let keep = true;
+      if (!cursor) {
+        meter.guard();
+        meter.charge(COSTS.storageRowRead);
+        scanActual += COSTS.storageRowRead;
+        filterActual += COSTS.storageRowRead;
+        // Resolve exactly the touched set the block above charged (large-values.md §14).
+        row = yield* store.resolveColumnsSteps(row, mask);
+        const beforeFilter = meter.accrued;
+        keep = filter === null || (yield* evalFilterSteps(filter, row, env, meter));
+        filterActual += meter.accrued - beforeFilter;
+      }
       if (del.fkTarget !== undefined) keep = (yield* fkKeyedMatchSteps(del.fkTarget, row)) !== null;
       if (keep) {
         // The FK parent-side probe + index-entry removal below read this row's key/index columns
@@ -23036,7 +23047,11 @@ export class Engine {
         matched.push({ key: e.key, row: store.resolveInlineColumns(row) });
       }
     }
-    this.recordExplainActual("Scan " + del.table, scanActual, scan.entries.length);
+    if (cursor) {
+      scanActual += COSTS.storageRowRead * BigInt(cursor.visited);
+      filterActual += cursor.perRow * BigInt(cursor.visited);
+    }
+    this.recordExplainActual("Scan " + del.table, scanActual, cursor?.visited ?? scan.entries.length);
     if (filter !== null) this.recordExplainActual("Filter", filterActual, matched.length);
 
     // Parent-side validation and generated referential actions run after phase 2 against the
@@ -23465,6 +23480,10 @@ export class Engine {
     // A host-attached target full-scans this slice (attached-databases.md §8) — a bounded scan would
     // resolve its index store through the unscoped funnel. The whole WHERE stays the residual filter.
     // A generated action gathers its keyed target instead (constraints.md §6.6).
+    const setBatch = HostBatch.forExprs(
+      plans.map((p) => p.source),
+      this.session.environment.hostFunctions(),
+    );
     const scanBefore = meter.accrued;
     const scan =
       upd.fkTarget !== undefined
@@ -23477,6 +23496,7 @@ export class Engine {
             env,
             meter,
             mask,
+            setBatch === null,
           );
     let scanActual = meter.accrued - scanBefore;
     if (scan.empty) {
@@ -23496,28 +23516,28 @@ export class Engine {
     // (extensibility.md §4.2.1 "in-hand mutation sites"): a chunk is gathered at the first row that
     // reaches the assignments, from the stored rows — a column the lazy load left unfetched is not
     // read, and its row is answered alone at replay.
-    const setBatch = HostBatch.forExprs(
-      plans.map((p) => p.source),
-      this.session.environment.hostFunctions(),
-    );
     const scanned = setBatch === null ? [] : scan.entries.map((e) => e.row);
     const setEnv: EvalEnv = setBatch === null ? env : { ...env, hostBatch: setBatch };
-    for (let ei = 0; ei < scan.entries.length; ei++) {
-      const e = scan.entries[ei]!;
+    const cursor = scan.cursor;
+    for (let ei = 0; ; ei++) {
+      const e = cursor ? yield* cursor.nextSteps(meter) : scan.entries[ei];
+      if (!e) break;
       if (shouldCooperate()) yield COOPERATE;
 
-      meter.guard(); // enforce the cost ceiling per scanned row (CLAUDE.md §13)
-      meter.charge(COSTS.storageRowRead);
-      scanActual += COSTS.storageRowRead;
-      filterActual += COSTS.storageRowRead;
-      // Materialize the filter's + assignment sources' columns if the lazy load left them
-      // unfetched — exactly the touched set the block above charged (large-values.md §14).
-      const filtered = yield* store.resolveColumnsSteps(e.row, mask);
-      if (filter !== null) {
-        const beforeFilter = meter.accrued;
-        const keep = yield* evalFilterSteps(filter, filtered, env, meter);
-        filterActual += meter.accrued - beforeFilter;
-        if (!keep) continue;
+      let filtered = e.row;
+      if (!cursor) {
+        meter.guard();
+        meter.charge(COSTS.storageRowRead);
+        scanActual += COSTS.storageRowRead;
+        filterActual += COSTS.storageRowRead;
+        // Resolve exactly the touched set the block above charged (large-values.md §14).
+        filtered = yield* store.resolveColumnsSteps(filtered, mask);
+        if (filter !== null) {
+          const beforeFilter = meter.accrued;
+          const keep = yield* evalFilterSteps(filter, filtered, env, meter);
+          filterActual += meter.accrued - beforeFilter;
+          if (!keep) continue;
+        }
       }
       // A generated action's keyed target: the row must reference a batch tuple, and an ON UPDATE
       // CASCADE substitutes that tuple's new values for its placeholder assignments (§6.6).
@@ -23605,7 +23625,11 @@ export class Engine {
         oldRow: retainedOldRow(row, e.row, oldReturned),
       });
     }
-    this.recordExplainActual("Scan " + upd.table, scanActual, scan.entries.length);
+    if (cursor) {
+      scanActual += COSTS.storageRowRead * BigInt(cursor.visited);
+      filterActual += cursor.perRow * BigInt(cursor.visited);
+    }
+    this.recordExplainActual("Scan " + upd.table, scanActual, cursor?.visited ?? scan.entries.length);
     if (filter !== null) this.recordExplainActual("Filter", filterActual, updates.length);
 
     // PRIMARY KEY end-state validation for a re-keying UPDATE (the storage key changed): like
@@ -40924,6 +40948,8 @@ function indexOrderCandidate(
 export type MutationScanPlan = { bound: ScanBound | null; db?: string; contradiction: boolean };
 export type MutationScanBatch = {
   entries: Entry[];
+  // An eligible sequential mutation pulls matches instead of filling entries.
+  cursor?: NonNullable<ReturnType<typeof mutationFilter>>;
   pages: number;
   slabs: number;
   // Table rows point-fetched after a secondary-index hit (cost.md §3 "index_fetch").

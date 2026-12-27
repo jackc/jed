@@ -23,7 +23,7 @@ use crate::compress_memo::CompressMemo;
 use crate::cost::Meter;
 use crate::error::Result;
 use crate::paging::SharedPaging;
-use crate::pmap::{IndexEdit, KeyBound, LeafSource, Node, PMap};
+use crate::pmap::{IndexCursor, IndexEdit, KeyBound, LeafSource, Node, PMap};
 use crate::staged_keys::StagedKeys;
 use crate::value::{Unfetched, Value};
 
@@ -1348,9 +1348,24 @@ impl TableStore {
         probe: &[u8],
         prefix: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .seek_index_key(probe, prefix, &mut IndexCursor::default())?
+            .map(|(key, _)| key))
+    }
+
+    pub(crate) fn seek_index_key(
+        &self,
+        probe: &[u8],
+        prefix: &[u8],
+        cursor: &mut IndexCursor,
+    ) -> Result<Option<(Vec<u8>, usize)>> {
         let src = make_src(&self.paging, &self.shape);
-        self.rows
-            .first_key_at_or_after(probe, prefix, src.as_ref().map(|s| s as &dyn LeafSource))
+        self.rows.first_key_at_or_after(
+            probe,
+            prefix,
+            cursor,
+            src.as_ref().map(|s| s as &dyn LeafSource),
+        )
     }
 
     /// Stream the rows whose primary key lies within `b` to `visit`, in key order, stopping (without

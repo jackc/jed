@@ -7905,6 +7905,41 @@ setup_sql = [
   "CREATE INDEX sparse_tags ON sparse_docs USING gin (tags)"
 ]
 
+# Sequential mutation filters with an untouched packed array payload.
+[[bench]]
+name = "array_update_sparse"
+description = "Update 1,024 scattered integer values alongside packed arrays, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "UPDATE mutation_docs SET score = score + 1 WHERE id % 32 = 3"
+warmup = 2
+iterations = 12
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS mutation_docs",
+  "CREATE TABLE mutation_docs (id bigint PRIMARY KEY, score bigint, tags bigint[])",
+  "INSERT INTO mutation_docs SELECT g, g % 503, ARRAY[g % 503, g % 479, g % 461] FROM generate_series(1, 32768) AS g"
+]
+
+[[bench]]
+name = "array_delete_miss"
+description = "Filter 32,768 packed rows without a matching delete, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "DELETE FROM mutation_docs WHERE score = 509"
+warmup = 2
+iterations = 12
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS mutation_docs",
+  "CREATE TABLE mutation_docs (id bigint PRIMARY KEY, score bigint, tags bigint[])",
+  "INSERT INTO mutation_docs SELECT g, g % 503, ARRAY[g % 503, g % 479, g % 461] FROM generate_series(1, 32768) AS g"
+]
+
 # Write one new pending version per key without secondary entries.
 [[bench]]
 name = "staged_insert"

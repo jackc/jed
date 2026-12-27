@@ -2712,9 +2712,13 @@ rows, one in every 32, from a scratch table of packed integer arrays.
 Only the latter builds a GIN index. The first measures the scan and
 base-table edits, including space checks on the surviving leaf records.
 The second adds the work of maintaining the posting lists.
+`array_update_sparse` adds an integer score and increments it on
+the same subset, preserving the array payload. `array_delete_miss`
+tests every score on that table and matches none. It isolates the
+sequential scan from row construction, staging and tree edits.
 `staged_insert` inserts 4,096 rows into an empty integer primary tree
 with no secondary indexes. Run it with memory limits enabled to include
-per-key pending-write accounting. All three roll back each iteration.
+per-key pending-write accounting. All five roll back each iteration.
 
 `gin_skip_after_insert` times a dense intersection after loading an
 already indexed 3,000-row table. It detects read regressions from

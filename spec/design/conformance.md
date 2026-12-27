@@ -755,6 +755,14 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   primary-key changes. `query/gin_leaf_edits.test` interleaves removals,
   rewrites and untouched runs on the same leaf, repopulates the holes and
   checks batches interrupted by oversized text keys.
+  **gin_mutation_scan** — run sequential UPDATE and DELETE on twins in
+  memory and on disk. A GIN-indexed table uses bare integer columns and
+  an unindexed twin wraps the same inputs in `COALESCE`. Exercise signed
+  remainders, nullable inputs, a predicate with no matches and removal of
+  a dense range followed by scattered edits. Compare all surviving rows
+  with the generated model, including payloads outside the predicate.
+  Probe shared and singleton terms on both tables to detect stale or
+  missing postings after gaps and rebalances ([gin.md §5.2](gin.md)).
   **gin_stats** — compare a bound array with the same predicate over a wrapped
   column before and after ANALYZE. A common tag makes the full posting gather
   expensive for a short prefix and worthwhile for a deep offset. Check both

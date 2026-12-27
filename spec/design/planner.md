@@ -1364,6 +1364,25 @@ the complete batch, and the affected rows and successful end state do not depend
 NoREC `cost_plan_dml` relation compares cost-selected mutations against forms that defeat every
 bound.
 
+**Filter before constructing mutation rows.** A sequential UPDATE or DELETE
+can read just the predicate column to select rows, constructing complete
+keyed old rows only for matches. This is a physical implementation of the
+same scan. It preserves the original storage order, read snapshot and
+two-phase write protocol. Use this for non-throwing, fixed-cost integer
+comparisons, including comparisons of a signed remainder by a known safe
+nonzero integer. Preserve SQL NULL handling and signed remainder semantics.
+Leave unsupported expressions, spillable touched columns and assignments
+requiring host batch prefetch on the ordinary path. Untouched variable
+columns may still be needed for a matched row's indexes or stored version.
+
+Count every visited row in the scan and only matches in the filter
+output. Charge the full page block, row reads and reached expression
+nodes as before ([cost.md §3](cost.md)). Input ordinals or counts of
+rejected rows let the executor charge gaps before each match and at
+scan end, even when no row matches. Keep the meter and cancellation
+checks bounded and retain the order of assignment work between matches.
+The physical shortcut is independent of profiling and resource settings.
+
 ## 6. Neutrality and determinism
 
 - **Same plan everywhere.** For a given resolved query and visible estimator inputs every core

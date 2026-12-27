@@ -5,7 +5,15 @@ package jed
 // replacement deletes the record. See gin.md §5.2.
 type indexEdit struct {
 	old, next []byte
-	slot      int
+	slot      int // a hint from subtraction until verified on the current leaf
+}
+
+// An earlier edit may have rebalanced this leaf or shifted its slots.
+func (n *pnode) locateIndexEdit(e *indexEdit) (int, bool) {
+	if e.slot >= 0 && e.slot < n.keyLen() && n.compareKeyAt(e.slot, e.old) == 0 {
+		return e.slot, true
+	}
+	return n.search(e.old)
 }
 
 // The caller found the first old key. Locate the remaining slots before
@@ -16,21 +24,19 @@ func (n *pnode) planIndexEdits(slot int, run *deleteRun) bool {
 	for i := range run.edits {
 		e := &run.edits[i]
 		if i > 0 {
-			slot++
-			if slot > last || n.compareKeyAt(last, e.old) < 0 {
+			if slot == last {
 				break
 			}
-			if n.compareKeyAt(slot, e.old) != 0 {
-				var found bool
-				slot, found = n.search(e.old)
-				if !found {
-					break
-				}
+			var found bool
+			slot, found = n.locateIndexEdit(e)
+			if !found {
+				break
 			}
 		}
 		if len(e.next) == 0 {
 			run.count++
-		} else if n.compareKeyAt(0, e.next) > 0 || n.compareKeyAt(last, e.next) < 0 {
+		} else if slot == 0 && n.compareKeyAt(0, e.next) > 0 || slot == last && n.compareKeyAt(last, e.next) < 0 {
+			// Disjoint posting ranges keep interior edits between both fences.
 			break
 		}
 		e.slot = slot

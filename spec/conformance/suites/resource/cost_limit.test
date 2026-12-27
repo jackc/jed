@@ -128,6 +128,22 @@ SELECT v FROM t
 40
 50
 
+# A sequential integer predicate can discard every row before constructing
+# an old row. Still charge the page, five reads and two operators per row.
+# max_cost: 100
+# cost: 16
+statement ok
+DELETE FROM t WHERE v % 10 = 1
+
+# max_cost: 8
+statement error 54P01
+DELETE FROM t WHERE v % 10 = 1
+
+# The first match reaches its assignment before the rest of the scan.
+# max_cost: 12
+statement error 22012
+UPDATE t SET v = v / (id - 1) WHERE v % 10 = 0
+
 # An UPDATE likewise aborts under a low ceiling — and rolls back, so no row's `v` is incremented.
 # max_cost: 5
 statement error 54P01

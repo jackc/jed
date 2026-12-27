@@ -11,7 +11,7 @@
 
 use crate::cost::Meter;
 use crate::error::{EngineError, Result};
-use crate::pmap::{IndexEdit, KeyBound};
+use crate::pmap::{IndexCursor, IndexEdit, KeyBound};
 use crate::storage::TableStore;
 
 /// The longest run key maintenance builds by adding a storage key to a run (gin.md §4.5). A run of
@@ -388,11 +388,12 @@ pub(crate) fn gin_remove_batch(
             continue;
         }
         window.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut cursor = IndexCursor::default();
         for mut group in window.chunk_by(|a, b| term_of(a) == term_of(b)) {
             let term = term_of(&group[0]);
             while let Some((probe, _)) = group.first() {
                 meter.checkpoint()?;
-                let Some(run) = store.first_key_at_or_after(probe, term)? else {
+                let Some((run, slot)) = store.seek_index_key(probe, term, &mut cursor)? else {
                     break;
                 };
                 // Consume all requests through this run's maximum. A
@@ -424,8 +425,13 @@ pub(crate) fn gin_remove_batch(
                     && runs.len() <= 1
                     && runs.first().is_none_or(|new| new.len() <= run.len())
                 {
-                    edits.push(IndexEdit::new(run, runs.pop()));
+                    edits.push(IndexEdit {
+                        old: run,
+                        new: runs.pop(),
+                        slot,
+                    });
                 } else {
+                    cursor = IndexCursor::default();
                     store.edit_index_keys(&mut edits, meter)?;
                     edits.clear();
                     meter.checkpoint()?;
@@ -433,6 +439,7 @@ pub(crate) fn gin_remove_batch(
                 }
             }
         }
+        drop(cursor);
         store.edit_index_keys(&mut edits, meter)?;
         edits.clear();
     }

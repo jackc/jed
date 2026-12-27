@@ -2515,7 +2515,13 @@ func (n *pnode) removeSpan(i, end int) {
 // rebalances it) and the removed row. The touched child is rebalanced via rebalanceChild.
 func nodeRemove(n *pnode, key []byte, want bool, run *deleteRun, generation *mutationGeneration, src leafSource, cap pageCap, shape leafShape) (*pnode, storedRow, bool, error) {
 	if n.isLeaf() {
-		i, found := n.search(key)
+		var i int
+		var found bool
+		if run != nil && len(run.edits) > 0 {
+			i, found = n.locateIndexEdit(&run.edits[0])
+		} else {
+			i, found = n.search(key)
+		}
 		if !found {
 			return n, nil, false, nil
 		}

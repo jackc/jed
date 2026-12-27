@@ -72,6 +72,7 @@ func ginEditEntries(store *tableStore, entries []indexEntry, insert bool, meter 
 type ginLeafEdits struct {
 	edits []indexEdit
 	leaf  *pnode
+	at    int // lower bound for the next request on leaf
 }
 
 func (p *ginLeafEdits) flush(store *tableStore, meter *costMeter) error {
@@ -88,7 +89,12 @@ func (p *ginLeafEdits) flush(store *tableStore, meter *costMeter) error {
 // before the next leaf. Use the bounded successor search there.
 func (p *ginLeafEdits) seek(store *tableStore, term, key []byte) ([]byte, error) {
 	n := p.leaf
-	if n == nil || n.keyLen() == 0 || n.compareKeyAt(n.keyLen()-1, key) < 0 {
+	// Dense edits usually need the very next slot. On a larger jump
+	// reuse the leaf's prefix-aware search before descending again.
+	if n != nil && p.at < n.keyLen() && n.compareKeyAt(p.at, key) < 0 {
+		p.at, _ = n.search(key)
+	}
+	if n == nil || p.at == n.keyLen() {
 		n = store.rows.root
 		src := store.leafSrc()
 		for !n.isLeaf() {
@@ -99,17 +105,19 @@ func (p *ginLeafEdits) seek(store *tableStore, term, key []byte) ([]byte, error)
 			n = child
 		}
 		p.leaf = n
+		p.at, _ = n.search(key)
 	}
-	at, _ := n.search(key)
-	if at == n.keyLen() {
+	if p.at == n.keyLen() {
 		b := ginTermBound(term)
 		b.lo = key
+		p.leaf = nil // successor may be on another page, no slot hint
 		return store.rows.root.endpointKey(b, store.leafSrc(), false)
 	}
-	run := n.keyAt(at)
+	run := n.keyAt(p.at)
 	if !bytes.HasPrefix(run, term) {
-		return nil, nil
+		return nil, nil // this slot may be the first run of the next term
 	}
+	p.at++
 	return run, nil
 }
 
@@ -159,7 +167,11 @@ func (p *ginLeafEdits) subtract(store *tableStore, term []byte, entries []indexE
 				nextKey = runs[0]
 			}
 			if len(nextKey) <= len(run) {
-				p.edits = append(p.edits, indexEdit{old: run, next: nextKey})
+				slot := -1
+				if p.leaf != nil {
+					slot = p.at - 1
+				}
+				p.edits = append(p.edits, indexEdit{old: run, next: nextKey, slot: slot})
 				continue
 			}
 		}

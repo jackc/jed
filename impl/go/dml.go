@@ -4944,53 +4944,23 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 			mask[column] = true
 		}
 	}
-	// Plan and execute the target scan through the shared mutation access-path seam. The plan is
-	// selected after uncorrelated folding, matching the old inline detector timing; the batch keeps
-	// storage keys for phase 2 and reports the same up-front units as before. A generated action
-	// gathers its keyed target instead (constraints.md §6.6).
-	scanBefore := meter.Accrued
-	var batch mutationScanBatch
-	if del.fkTarget != nil {
-		batch, err = db.fkKeyedScan(del.fkTarget, del.Table, mask)
-	} else {
-		batch, err = db.executeMutationScan(db.planMutationScan(del.DB, table, filter, contradiction), del.Table, bound, env, meter, mask)
-	}
+	input, empty, err := db.openMutationInput(del.DB, table, store, filter, contradiction, del.fkTarget, false, bound, env, meter, mask)
 	if err != nil {
 		return outcome{}, err
 	}
-	scanActual := meter.Accrued - scanBefore
-	if batch.empty {
-		db.explainActual.mutationScan(del.Table, filter, scanActual, scanActual, 0, 0)
+	if empty {
+		db.explainActual.mutationScan(del.Table, filter, input.scanCost, input.filterCost, 0, 0)
 		return dmlOutcome(retNames, retTypes, nil, 0, meter.Accrued), nil
 	}
-	entries, overlap, slabs := batch.entries, batch.pages, batch.slabs
-	blockCost := costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(batch.fetches)
-	meter.Charge(blockCost)
-	scanActual += blockCost
-	filterActual := scanActual
-	for _, e := range entries {
-		if err := meter.Step(); err != nil { // enforce the cost ceiling per scanned row (CLAUDE.md §13)
-			return outcome{}, err
-		}
-		meter.Charge(costs.StorageRowRead)
-		scanActual += costs.StorageRowRead
-		filterActual += costs.StorageRowRead
-		// Materialize the filter's columns if the lazy load left them unfetched — exactly the
-		// touched set the block above charged (large-values.md §14).
-		row, err := store.resolveColumns(e.Row, mask)
+	for {
+		e, row, ok, err := input.next(env, meter)
 		if err != nil {
 			return outcome{}, err
 		}
-		keep := true
-		if filter != nil {
-			beforeFilter := meter.Accrued
-			k, err := filter.evalFilter(row, env, meter)
-			if err != nil {
-				return outcome{}, err
-			}
-			filterActual += meter.Accrued - beforeFilter
-			keep = k
+		if !ok {
+			break
 		}
+		keep := true
 		if del.fkTarget != nil {
 			if _, keep, err = del.fkTarget.match(row); err != nil {
 				return outcome{}, err
@@ -5007,7 +4977,7 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 			matched = append(matched, matchedRow{key: e.Key, row: row})
 		}
 	}
-	db.explainActual.mutationScan(del.Table, filter, scanActual, filterActual, len(entries), len(matched))
+	db.explainActual.mutationScan(del.Table, filter, input.scanCost, input.filterCost, input.read, len(matched))
 
 	// Parent-side validation and generated referential actions run after phase 2 against the
 	// action-closure state. `table` is the catalog snapshot defining the deleted values.
@@ -5425,72 +5395,37 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 		}
 		oldReturned = retMask[ncols:]
 	}
-	// Plan and execute the target scan through the shared mutation access-path seam. The keyed batch
-	// is over the pre-update state and feeds the unchanged two-phase rewrite below.
-	scanBefore := meter.Accrued
-	var batch mutationScanBatch
-	if upd.fkTarget != nil {
-		batch, err = db.fkKeyedScan(upd.fkTarget, upd.Table, mask)
-	} else {
-		batch, err = db.executeMutationScan(db.planMutationScan(upd.DB, table, filter, contradiction), upd.Table, bound, env, meter, mask)
+	sources := make([]*rExpr, len(plans))
+	for i := range plans {
+		sources[i] = plans[i].source
 	}
+	setBatch := newHostBatch(sources, db.session.env.hosts)
+	input, empty, err := db.openMutationInput(upd.DB, table, store, filter, contradiction, upd.fkTarget, setBatch != nil, bound, env, meter, mask)
 	if err != nil {
 		return outcome{}, err
 	}
-	scanActual := meter.Accrued - scanBefore
-	if batch.empty {
-		db.explainActual.mutationScan(upd.Table, filter, scanActual, scanActual, 0, 0)
+	if empty {
+		db.explainActual.mutationScan(upd.Table, filter, input.scanCost, input.filterCost, 0, 0)
 		return dmlOutcome(retNames, retTypes, nil, 0, meter.Accrued), nil
 	}
-	entries, overlap, slabs := batch.entries, batch.pages, batch.slabs
-	blockCost := costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(batch.fetches)
-	meter.Charge(blockCost)
-	scanActual += blockCost
-	filterActual := scanActual
 	assignedCol := make([]bool, len(store.colTypes))
 	copy(assignedCol, written)
-	// The SET expressions' host calls prefetch over the scanned rows, which are in hand
-	// (extensibility.md §4.2.1 "in-hand mutation sites"): a chunk is gathered at the first row that
-	// reaches the assignments, from the stored rows — a column the lazy load left unfetched is not
-	// read, and its row is answered alone at replay.
-	var setBatch *hostBatch
+	// Host prefetch uses all scanned rows, including rejected ones
+	// (extensibility.md §4.2.1).
 	var scanned []storedRow
-	{
-		sources := make([]*rExpr, len(plans))
-		for i := range plans {
-			sources[i] = plans[i].source
-		}
-		if setBatch = newHostBatch(sources, db.session.env.hosts); setBatch != nil {
-			scanned = make([]storedRow, len(entries))
-			for i := range entries {
-				scanned[i] = entries[i].Row
-			}
+	if setBatch != nil {
+		scanned = make([]storedRow, len(input.entries))
+		for i, e := range input.entries {
+			scanned[i] = e.Row
 		}
 	}
-	for ei, e := range entries {
-		if err := meter.Step(); err != nil { // enforce the cost ceiling per scanned row (CLAUDE.md §13)
-			return outcome{}, err
-		}
-		meter.Charge(costs.StorageRowRead)
-		scanActual += costs.StorageRowRead
-		filterActual += costs.StorageRowRead
-		// Materialize the filter's + assignment sources' columns if the lazy load left them
-		// unfetched — exactly the touched set the block above charged (large-values.md §14).
-		row, err := store.resolveColumns(e.Row, mask)
+	for {
+		e, row, ok, err := input.next(env, meter)
 		if err != nil {
 			return outcome{}, err
 		}
-		if filter != nil {
-			beforeFilter := meter.Accrued
-			matched, err := filter.evalFilter(row, env, meter)
-			if err != nil {
-				return outcome{}, err
-			}
-			if !matched {
-				filterActual += meter.Accrued - beforeFilter
-				continue
-			}
-			filterActual += meter.Accrued - beforeFilter
+		if !ok {
+			break
 		}
 		// A generated action's keyed target: the row must reference a batch tuple, and an ON UPDATE
 		// CASCADE substitutes that tuple's new values for its placeholder assignments (§6.6).
@@ -5517,7 +5452,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 		copy(newRow, row)
 		nullCol := -1
 		if setBatch != nil {
-			setBatch.setRow(ei, scanned, len(scanned), env, meter)
+			setBatch.setRow(input.read-1, scanned, len(scanned), env, meter)
 			env.hostBatch = setBatch
 		}
 		for _, p := range plans {
@@ -5604,7 +5539,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 		// unless RETURNING reads them from the old side.
 		updates = append(updates, pending{key: e.Key, newKey: newKey, row: newRow, oldRow: retainedOldRow(row, e.Row, oldReturned)})
 	}
-	db.explainActual.mutationScan(upd.Table, filter, scanActual, filterActual, len(entries), len(updates))
+	db.explainActual.mutationScan(upd.Table, filter, input.scanCost, input.filterCost, input.read, len(updates))
 
 	// PRIMARY KEY end-state validation for a re-keying UPDATE (the storage key changed): like
 	// UNIQUE (indexes.md §8) this is an END-STATE check — the new keys must be distinct from each

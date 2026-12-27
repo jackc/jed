@@ -107,6 +107,14 @@ const statements: { label: string; sql: string; params?: Value[] }[] = [
     sql: "DELETE FROM tags WHERE tags @> ARRAY[7]::i32[] RETURNING id",
   },
   {
+    label: "packed filter and batched GIN removal across suspended reads",
+    sql: "DELETE FROM tags WHERE id % 3 <> 1 RETURNING id",
+  },
+  {
+    label: "packed filter with interleaved update assignments",
+    sql: "UPDATE tags SET id = id + 100 WHERE id % 2 = 0 RETURNING id",
+  },
+  {
     label: "GiST implicit rebuild",
     sql: "INSERT INTO reservations VALUES (201, '[2010,2015)') RETURNING id",
   },

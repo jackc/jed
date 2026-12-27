@@ -1996,18 +1996,20 @@ fn build_interior(
     })
 }
 
+/// Lower bound for sorted probes of an unmodified GIN index. A search
+/// that lands on a different term must leave that slot available.
+#[derive(Default)]
+pub(crate) struct IndexCursor {
+    leaf: Option<Arc<Node>>,
+    slot: usize,
+}
+
 /// A sorted, key-only index edit (gin.md §5.2). The replacement, if
 /// present, fits its old weight and stays between neighboring records.
 pub(crate) struct IndexEdit {
     pub(crate) old: Vec<u8>,
     pub(crate) new: Option<Vec<u8>>,
-    slot: usize,
-}
-
-impl IndexEdit {
-    pub(crate) fn new(old: Vec<u8>, new: Option<Vec<u8>>) -> Self {
-        Self { old, new, slot: 0 }
-    }
+    pub(crate) slot: usize,
 }
 
 /// A persistent ordered map from encoded key to [`Row`]. `Clone` is O(1) (an `Arc` bump on the root
@@ -2212,23 +2214,24 @@ impl PMap {
         Ok((cur.search(key).ok().map(|i| (cur, i)), nodes))
     }
 
-    /// Seek a single successor in an index without materializing its row,
-    /// building both range endpoints or reading ahead over its siblings.
+    /// Seek successive runs without constructing rows. After consuming
+    /// one run, the next probe can only match a later slot (gin.md §5.2).
     pub(crate) fn first_key_at_or_after(
         &self,
         probe: &[u8],
         prefix: &[u8],
+        cursor: &mut IndexCursor,
         src: Option<&dyn LeafSource>,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<(Vec<u8>, usize)>> {
         fn seek(
-            node: &Node,
+            node: &Arc<Node>,
             probe: &[u8],
             prefix: &[u8],
             src: Option<&dyn LeafSource>,
-        ) -> Result<Option<Vec<u8>>> {
+        ) -> Result<Option<(Arc<Node>, usize)>> {
             if node.is_leaf() {
                 let (Ok(i) | Err(i)) = node.search(probe);
-                return Ok((i < node.len()).then(|| node.key_at(i).into_owned()));
+                return Ok((i < node.len()).then(|| (node.clone(), i)));
             }
             let first = node.child_slot(probe);
             for i in first..node.children.len() {
@@ -2245,10 +2248,32 @@ impl PMap {
             Ok(None)
         }
         debug_assert!(probe.starts_with(prefix));
-        let Some(root) = self.root.as_deref() else {
+        if let Some(leaf) = &cursor.leaf {
+            if cursor.slot < leaf.len() && leaf.cmp_key_at(cursor.slot, probe).is_lt() {
+                let (Ok(i) | Err(i)) = leaf.search(probe);
+                cursor.slot = i;
+            }
+            if cursor.slot == leaf.len() {
+                cursor.leaf = None;
+            }
+        }
+        if cursor.leaf.is_none() {
+            let Some(root) = self.root.as_ref() else {
+                return Ok(None);
+            };
+            let Some((leaf, slot)) = seek(root, probe, prefix, src)? else {
+                return Ok(None);
+            };
+            cursor.leaf = Some(leaf);
+            cursor.slot = slot;
+        }
+        let slot = cursor.slot;
+        let key = cursor.leaf.as_ref().unwrap().key_at(slot);
+        if !key.starts_with(prefix) {
             return Ok(None);
-        };
-        Ok(seek(root, probe, prefix, src)?.filter(|key| key.starts_with(prefix)))
+        }
+        cursor.slot += 1;
+        Ok(Some((key.into_owned(), slot)))
     }
 
     /// Insert or overwrite `key` with `val` (whose on-disk record size is `weight`); `cap` is the
@@ -3348,34 +3373,36 @@ fn missing_index_key() -> EngineError {
 /// edit removes an extremum. They keep every new key inside the leaf's
 /// routing fences without reducing its shared prefix (gin.md §5.2).
 fn edit_index_leaf(node: &mut Arc<Node>, edits: &mut [IndexEdit]) -> Result<usize> {
-    let mut slot = node
-        .search(&edits[0].old)
-        .map_err(|_| missing_index_key())?;
-    let last = node.len() - 1;
+    let last = node.len().checked_sub(1).ok_or_else(missing_index_key)?;
     let mut count = 0;
+    let mut first = 0;
     let mut replacing = false;
     for edit in edits.iter_mut() {
-        if count > 0 {
-            if slot == last || node.cmp_key_at(last, &edit.old).is_lt() {
-                break;
-            }
-            slot += 1;
-            if !node.cmp_key_at(slot, &edit.old).is_eq() {
-                let next = node.search(&edit.old).map_err(|_| missing_index_key())?;
-                if next < slot {
-                    return Err(missing_index_key());
-                }
-                slot = next;
+        // A previous group can shift slots or move keys between leaves.
+        // Check the full key before trusting the hint in the current leaf.
+        if first > last {
+            break;
+        }
+        let mut slot = edit.slot;
+        if slot < first || slot > last || !node.cmp_key_at(slot, &edit.old).is_eq() {
+            match node.search(&edit.old) {
+                Ok(i) if i >= first => slot = i,
+                Err(i) if count > 0 && i > last => break,
+                _ => return Err(missing_index_key()),
             }
         }
         if let Some(new) = &edit.new {
             debug_assert!(new.len() <= edit.old.len());
-            if node.cmp_key_at(0, new).is_gt() || node.cmp_key_at(last, new).is_lt() {
+            // Disjoint posting ranges keep interior replacements ordered.
+            if (slot == 0 && node.cmp_key_at(0, new).is_gt())
+                || (slot == last && node.cmp_key_at(last, new).is_lt())
+            {
                 break;
             }
             replacing = true;
         }
         edit.slot = slot;
+        first = slot + 1;
         count += 1;
     }
     if count == 0 {
@@ -4048,6 +4075,48 @@ mod tests {
 
     fn key(n: u64) -> Vec<u8> {
         n.to_be_bytes().to_vec()
+    }
+
+    #[test]
+    fn index_cursor_retains_next_term_and_edits_recheck_stale_slots() {
+        let shape = crate::format::index_shape();
+        let mut tree = PMap::new();
+        for key in [b"a1", b"a2", b"c1", b"d1"] {
+            tree.insert_absent(key.to_vec(), vec![], 2, CAP, shape, None)
+                .unwrap();
+        }
+        let mut cursor = IndexCursor::default();
+        let mut seek = |probe: &[u8]| {
+            tree.first_key_at_or_after(probe, &probe[..1], &mut cursor, None)
+                .unwrap()
+        };
+        assert_eq!(seek(b"a2"), Some((b"a2".to_vec(), 1)));
+        assert_eq!(seek(b"b1"), None);
+        assert_eq!(seek(b"c1"), Some((b"c1".to_vec(), 2)));
+        drop(cursor);
+
+        // Simulate a prior rebalance moving records both within this
+        // leaf and across its boundary. Neither miss may end the group.
+        let mut edits = [
+            IndexEdit {
+                old: b"a2".to_vec(),
+                new: None,
+                slot: 0,
+            },
+            IndexEdit {
+                old: b"d1".to_vec(),
+                new: None,
+                slot: 10,
+            },
+        ];
+        assert_eq!(
+            tree.edit_index_leaf(&mut edits, CAP, shape, None).unwrap(),
+            2
+        );
+        assert_eq!(
+            tree.iter(None).unwrap(),
+            [(b"a1".to_vec(), vec![]), (b"c1".to_vec(), vec![])]
+        );
     }
 
     /// A realistic per-entry weight: 8-byte key + an 8-byte i64 slot = 16 bytes, so a 240-byte

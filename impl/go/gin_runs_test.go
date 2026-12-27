@@ -83,3 +83,47 @@ func TestGinPostingRunVectors(t *testing.T) {
 		t.Fatalf("only %d vectors", checked)
 	}
 }
+
+// A missing term leaves its successor available. A later rebalance can
+// shift those same positions, so the application pass must verify them.
+func TestGinRemovalSlotHints(t *testing.T) {
+	leaf := &pnode{keys: [][]byte{{1, 2}, {3, 4}, {3, 8}, {4, 1}}}
+	var store tableStore
+	store.rows.root = leaf
+	var p ginLeafEdits
+	for _, tc := range []struct {
+		key  []byte
+		slot int
+	}{
+		{[]byte{1, 1}, 0},
+		{[]byte{2, 1}, -1},
+		{[]byte{3, 2}, 1},
+		{[]byte{3, 7}, 2},
+	} {
+		key, err := p.seek(&store, tc.key[:1], tc.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.slot < 0 {
+			if key != nil {
+				t.Fatal("absent term returned a run")
+			}
+		} else if p.at-1 != tc.slot || !slices.Equal(key, leaf.keys[tc.slot]) {
+			t.Fatalf("request %x found %x at slot %d", tc.key, key, p.at-1)
+		}
+	}
+	run := deleteRun{edits: []indexEdit{
+		{old: leaf.keys[0], slot: 3},
+		{old: leaf.keys[2], slot: 1},
+		{old: leaf.keys[3], slot: 9},
+	}}
+	first, ok := leaf.locateIndexEdit(&run.edits[0])
+	if !ok || !leaf.planIndexEdits(first, &run) || run.used != 3 || run.count != 3 {
+		t.Fatal("stale hints changed the group")
+	}
+	for i, slot := range []int{0, 2, 3} {
+		if run.edits[i].slot != slot {
+			t.Fatalf("edit %d used slot %d", i, run.edits[i].slot)
+		}
+	}
+}

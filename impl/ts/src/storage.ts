@@ -1152,6 +1152,37 @@ export class TableStore {
     return first.done ? null : first.value.slice();
   }
 
+  // Sorted GIN removals seek [request, successor(term)) without changing
+  // the tree until a flush. A bound past this term can still be the first
+  // candidate for the next one, so leave the cursor at the lower bound.
+  *seekRunSteps(
+    b: KeyBound,
+    cursor: { leaf: PNode | null; slot: number },
+  ): Steps<Uint8Array | null> {
+    const n = cursor.leaf;
+    const key = b.lo!;
+    if (n !== null) {
+      let slot = cursor.slot;
+      if (compareKeyAt(n, slot, key) < 0) slot++;
+      if (slot < nodeLen(n)) {
+        if (compareKeyAt(n, slot, key) < 0) slot = search(n, key).index;
+        if (slot < nodeLen(n)) {
+          cursor.slot = slot;
+          if (b.hi !== null && compareKeyAt(n, slot, b.hi) >= 0) return null;
+          return keyAt(n, slot).slice();
+        }
+      }
+    }
+    // The routed leaf may end in a separator gap. The ordinary bounded
+    // walk also checks its successor when the term can extend that far.
+    const probe = new TreeStepIterator(this.rows.rootNode(), b, this.leafSrc(), false, keyAt);
+    const hit = yield* probe.nextLeafSteps();
+    cursor.leaf = hit?.node ?? null;
+    if (!hit) return null;
+    cursor.slot = hit.first;
+    return keyAt(hit.node, hit.first).slice();
+  }
+
   scanRowsIter(b: KeyBound, reverse: boolean): Generator<Row> {
     return this.rows.scanRowsIter(b, this.leafSrc(true), reverse);
   }

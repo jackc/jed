@@ -101,7 +101,206 @@ pub(crate) enum FkDeferredCheck {
     },
 }
 
+/// A total, fixed-cost predicate over one integer slot (planner.md §5.5).
+/// Pull only as far as the next match, keeping assignment evaluation and
+/// its cost guards between successive matches.
+struct IntegerTarget {
+    scan: crate::storage::StoreScan,
+    column: usize,
+    ty: ScalarType,
+    divisor: Option<i64>,
+    test: pipeline::IntegerPredicate,
+    unit: i64,
+}
+
+impl IntegerTarget {
+    fn bind(store: &TableStore, expr: &RExpr, params: &[Value]) -> Option<Self> {
+        use pipeline::IntegerPredicate;
+        let (column, divisor, test) =
+            if let Some((c, test)) = IntegerPredicate::bound_column(expr, params) {
+                (c, None, test)
+            } else {
+                let (
+                    RExpr::Arith {
+                        op: ArithOp::Mod,
+                        lhs,
+                        rhs,
+                        result,
+                        kreg: None,
+                    },
+                    test,
+                ) = IntegerPredicate::comparison(expr)?
+                else {
+                    return None;
+                };
+                let (RExpr::Column(c), RExpr::ConstInt(d, _)) = (&**lhs, &**rhs) else {
+                    return None;
+                };
+                if !result.is_integer() || matches!(*d, 0 | -1) {
+                    return None;
+                }
+                (*c, Some(*d), test)
+            };
+        let ColType::Scalar(ty) = store.col_types().get(column)? else {
+            return None;
+        };
+        if !ty.is_integer() {
+            return None;
+        }
+        let unit = COSTS.storage_row_read
+            + test.cost()
+            + divisor.map_or(0, |_| operator_cost(ArithOp::Mod.op_name()));
+        Some(Self {
+            scan: store.store_scan(KeyBound::unbounded(), false),
+            column,
+            ty: *ty,
+            divisor,
+            test,
+            unit,
+        })
+    }
+}
+
+/// Phase one of DELETE and UPDATE. A host assignment batch needs all its
+/// in-hand rows, so it keeps the materialized input even on a full scan.
+struct TargetRows {
+    entries: Vec<(Vec<u8>, Row)>,
+    integer: Option<Box<IntegerTarget>>,
+    candidates: usize,
+    scan_actual: i64,
+    filter_actual: i64,
+}
+
+impl TargetRows {
+    fn next(&mut self, meter: &mut Meter) -> Result<Option<(Vec<u8>, Row)>> {
+        if let Some(t) = self.integer.as_deref_mut() {
+            let mut found = None;
+            while t.scan.try_slot(|node, i| {
+                meter.checkpoint()?;
+                meter.charge(t.unit);
+                meter.guard()?;
+                self.candidates += 1;
+                self.scan_actual += COSTS.storage_row_read;
+                self.filter_actual += t.unit;
+                let x = node.integer_at(i, t.column, t.ty);
+                let lhs = match t.divisor {
+                    Some(d) => x.map(|v| v % d),
+                    None => x,
+                };
+                if t.test.passes(lhs) {
+                    found = Some((node.key_at(i).into_owned(), node.row_at(i)?));
+                }
+                Ok(true)
+            })? {
+                if found.is_some() {
+                    break;
+                }
+            }
+            return Ok(found);
+        }
+        let Some(entry) = self.entries.get_mut(self.candidates) else {
+            return Ok(None);
+        };
+        meter.checkpoint()?;
+        meter.charge(COSTS.storage_row_read);
+        self.scan_actual += COSTS.storage_row_read;
+        self.filter_actual += COSTS.storage_row_read;
+        self.candidates += 1;
+        Ok(Some(std::mem::take(entry)))
+    }
+
+    fn matches(
+        &mut self,
+        filter: Option<&RExpr>,
+        row: &Row,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<bool> {
+        if self.integer.is_none()
+            && let Some(f) = filter
+        {
+            let before = meter.accrued;
+            let matched = f.eval_filter(row, env, meter)?;
+            self.filter_actual += meter.accrued - before;
+            return Ok(matched);
+        }
+        Ok(true)
+    }
+
+    // Consume the scan and release its read snapshot before phase two.
+    fn finish(self, engine: &Engine, table: &str, filtered: bool, matched: usize) {
+        if let Some(profile) = engine.explain_actual.borrow_mut().as_mut() {
+            profile
+                .record(format!("Scan {table}"), self.scan_actual)
+                .scan(self.candidates);
+            if filtered {
+                profile
+                    .record("Filter".to_string(), self.filter_actual)
+                    .rows(self.candidates, matched);
+            }
+        }
+    }
+}
+
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
+    fn target_rows(
+        &self,
+        db: Option<&str>,
+        table: &Table,
+        fk: Option<&FkTarget>,
+        filter: Option<&RExpr>,
+        contradiction: bool,
+        prefetch: bool,
+        env: &EvalEnv,
+        meter: &mut Meter,
+        mask: &[bool],
+    ) -> Result<TargetRows> {
+        let before = meter.accrued;
+        let mut integer = None;
+        let batch = if let Some(target) = fk {
+            self.fk_keyed_scan(&target.0, &table.name, mask)?
+        } else {
+            let plan = self.plan_mutation_scan(db, table, filter, contradiction);
+            let store = self.relation_snap(db, &table.name).store(&table.name);
+            if !prefetch
+                && !plan.contradiction
+                && plan.bound.is_none()
+                && let Some(f) = filter
+                && !store.any_spillable_touched(mask)
+                && let Some(scan) = IntegerTarget::bind(store, f, env.params)
+            {
+                integer = Some(Box::new(scan));
+                MutationScanBatch {
+                    entries: Vec::new(),
+                    pages: store.node_count(),
+                    slabs: 0,
+                    fetches: 0,
+                }
+            } else {
+                self.execute_mutation_scan(
+                    &plan,
+                    &table.name,
+                    filter,
+                    env.params,
+                    env,
+                    meter,
+                    mask,
+                )?
+            }
+        };
+        let block = crate::cost::fetch_block_cost(batch.pages, batch.slabs, batch.fetches);
+        let scan_actual = meter.accrued - before + block;
+        meter.charge(block);
+        Ok(TargetRows {
+            entries: batch.entries,
+            integer,
+            candidates: 0,
+            scan_actual,
+            filter_actual: scan_actual,
+        })
+    }
+
     fn insert_target_signature(
         &self,
         db_scope: Option<&str>,
@@ -4364,51 +4563,23 @@ impl Engine {
         // Select and execute the target scan through the shared mutation access-path seam. Planning
         // happens after uncorrelated folding, matching the old inline detector timing. A generated
         // action gathers its keyed target instead (constraints.md §6.6).
-        let scan_before = meter.accrued;
-        let batch = match &del.fk_target {
-            Some(target) => self.fk_keyed_scan(&target.0, &del.table, &mask)?,
-            None => {
-                let scan_plan = self.plan_mutation_scan(
-                    del.db.as_deref(),
-                    table,
-                    filter.as_ref(),
-                    contradiction,
-                );
-                self.execute_mutation_scan(
-                    &scan_plan,
-                    &del.table,
-                    filter.as_ref(),
-                    &bound,
-                    &env,
-                    &mut meter,
-                    &mask,
-                )?
-            }
-        };
-        let mut scan_actual = meter.accrued - scan_before;
-        let block_cost = crate::cost::fetch_block_cost(batch.pages, batch.slabs, batch.fetches);
-        meter.charge(block_cost);
-        scan_actual += block_cost;
-        let mut filter_actual = scan_actual;
+        let mut rows = self.target_rows(
+            del.db.as_deref(),
+            table,
+            del.fk_target.as_ref(),
+            filter.as_ref(),
+            contradiction,
+            false,
+            &env,
+            &mut meter,
+            &mask,
+        )?;
         let store = self.store_scoped(del.db.as_deref(), &del.table);
-        let candidates = batch.entries.len();
-        for (k, mut row) in batch.entries {
-            meter.checkpoint()?; // enforce the cost ceiling per scanned row (CLAUDE.md §13)
-            meter.charge(COSTS.storage_row_read);
-            scan_actual += COSTS.storage_row_read;
-            filter_actual += COSTS.storage_row_read;
+        while let Some((k, mut row)) = rows.next(&mut meter)? {
             // Materialize the filter's columns if the lazy load left them unfetched — exactly
             // the touched set the block above charged (large-values.md §14).
             store.resolve_columns(&mut row, &mask)?;
-            let mut keep = match &filter {
-                None => true,
-                Some(f) => {
-                    let before = meter.accrued;
-                    let keep = f.eval_filter(&row, &env, &mut meter)?;
-                    filter_actual += meter.accrued - before;
-                    keep
-                }
-            };
+            let mut keep = rows.matches(filter.as_ref(), &row, &env, &mut meter)?;
             if let Some(target) = &del.fk_target {
                 keep = target.0.match_row(&row)?.is_some();
             }
@@ -4420,16 +4591,7 @@ impl Engine {
                 matched.push((k, row));
             }
         }
-        if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-            profile
-                .record(format!("Scan {}", del.table), scan_actual)
-                .scan(candidates);
-            if filter.is_some() {
-                profile
-                    .record("Filter".to_string(), filter_actual)
-                    .rows(candidates, matched.len());
-            }
-        }
+        rows.finish(self, &del.table, filter.is_some(), matched.len());
 
         // Parent-side FK checks/actions run after phase 2 against the statement's action-closure
         // end state (§6.6). Keep the pre-mutation catalog + referenced values for that pass.
@@ -4880,32 +5042,6 @@ impl Engine {
         // Select and execute the target scan through the shared mutation access-path seam. The
         // keyed batch is over the pre-update state and feeds the unchanged two-phase rewrite. A
         // generated action gathers its keyed target instead (constraints.md §6.6).
-        let scan_before = meter.accrued;
-        let batch = match &upd.fk_target {
-            Some(target) => self.fk_keyed_scan(&target.0, &upd.table, &mask)?,
-            None => {
-                let scan_plan = self.plan_mutation_scan(
-                    upd.db.as_deref(),
-                    table,
-                    filter.as_ref(),
-                    contradiction,
-                );
-                self.execute_mutation_scan(
-                    &scan_plan,
-                    &upd.table,
-                    filter.as_ref(),
-                    &bound,
-                    &env,
-                    &mut meter,
-                    &mask,
-                )?
-            }
-        };
-        let mut scan_actual = meter.accrued - scan_before;
-        let block_cost = crate::cost::fetch_block_cost(batch.pages, batch.slabs, batch.fetches);
-        meter.charge(block_cost);
-        scan_actual += block_cost;
-        let mut filter_actual = scan_actual;
         let store = self.store_scoped(upd.db.as_deref(), &upd.table);
         let assigned: Vec<bool> = written.clone();
         // The SET expressions' host calls prefetch over the scanned rows, which are in hand
@@ -4914,18 +5050,22 @@ impl Engine {
         // is not read, and its row is answered alone at replay.
         let set_batch =
             HostBatch::for_expr_iter(plans.iter().map(|p| &p.source), self.host_registry());
+        let mut rows = self.target_rows(
+            upd.db.as_deref(),
+            table,
+            upd.fk_target.as_ref(),
+            filter.as_ref(),
+            contradiction,
+            set_batch.is_some(),
+            &env,
+            &mut meter,
+            &mask,
+        )?;
         let set_env = EvalEnv {
             host_batch: set_batch.as_ref(),
             ..env
         };
-        let mut entries = batch.entries;
-        let candidates = entries.len();
-        for ei in 0..entries.len() {
-            let (key, mut row) = std::mem::take(&mut entries[ei]);
-            meter.checkpoint()?; // enforce the cost ceiling per scanned row (CLAUDE.md §13)
-            meter.charge(COSTS.storage_row_read);
-            scan_actual += COSTS.storage_row_read;
-            filter_actual += COSTS.storage_row_read;
+        while let Some((key, mut row)) = rows.next(&mut meter)? {
             // The stored large values the new row may carry over (large-values.md §15), captured
             // before the touched set resolves them: an unassigned column keeps its stored form and
             // its chain even when the statement reads it.
@@ -4936,16 +5076,7 @@ impl Engine {
             // Materialize the filter's + assignment sources' columns if the lazy load left them
             // unfetched — exactly the touched set the block above charged (large-values.md §14).
             store.resolve_columns(&mut row, &mask)?;
-            let matched = match &filter {
-                None => true,
-                Some(f) => {
-                    let before = meter.accrued;
-                    let matched = f.eval_filter(&row, &env, &mut meter)?;
-                    filter_actual += meter.accrued - before;
-                    matched
-                }
-            };
-            if !matched {
+            if !rows.matches(filter.as_ref(), &row, &env, &mut meter)? {
                 continue;
             }
             // A generated action's keyed target: the row must reference a batch tuple, and an ON
@@ -4980,10 +5111,11 @@ impl Engine {
                 .collect();
             let mut null_col: Option<usize> = None;
             if let Some(b) = &set_batch {
+                let ei = rows.candidates - 1;
                 b.set_row_with(
                     ei,
-                    entries.len(),
-                    &|k| if k == ei { &row } else { &entries[k].1 },
+                    rows.entries.len(),
+                    &|k| if k == ei { &row } else { &rows.entries[k].1 },
                     &set_env,
                     &meter,
                 );
@@ -5088,16 +5220,7 @@ impl Engine {
             );
             updates.push((key, new_key, new_row, old_row));
         }
-        if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
-            profile
-                .record(format!("Scan {}", upd.table), scan_actual)
-                .scan(candidates);
-            if filter.is_some() {
-                profile
-                    .record("Filter".to_string(), filter_actual)
-                    .rows(candidates, updates.len());
-            }
-        }
+        rows.finish(self, &upd.table, filter.is_some(), updates.len());
 
         // PRIMARY KEY end-state validation for a re-keying UPDATE (the storage key changed):
         // like UNIQUE (indexes.md §8) this is an END-STATE check — the new keys must be

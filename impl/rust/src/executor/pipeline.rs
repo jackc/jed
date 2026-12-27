@@ -581,7 +581,7 @@ impl IntegerPredicate {
         Some((*c, test))
     }
 
-    fn comparison(expr: &RExpr) -> Option<(&RExpr, Self)> {
+    pub(super) fn comparison(expr: &RExpr) -> Option<(&RExpr, Self)> {
         let RExpr::Compare {
             op,
             lhs,
