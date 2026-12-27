@@ -7849,6 +7849,26 @@ iterations = 8
 seed = 4213
 batch = 1
 
+# Change many runs on each affected leaf. The first 1,024 rows remove
+# one posting each from lists of 16 and 4, and empty 1,024 singleton lists.
+[[bench]]
+name = "gin_leaf_delete"
+description = "Delete 1,024 rows with neighboring GIN run replacements and removals, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "DELETE FROM gin_leaf_docs WHERE id <= 1024"
+warmup = 2
+iterations = 20
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS gin_leaf_docs",
+  "CREATE TABLE gin_leaf_docs (id bigint PRIMARY KEY, tags bigint[])",
+  "INSERT INTO gin_leaf_docs SELECT g, ARRAY[g % 1024, 1024 + g % 4096, 5120 + g] FROM generate_series(1, 16384) AS g",
+  "CREATE INDEX gin_leaf_tags ON gin_leaf_docs USING gin (tags)"
+]
+
 # The maintained tree has different leaf boundaries from a sorted build.
 # Keep the dense skip-scan from query/gin_skip_scan.test as a read control.
 [[bench]]

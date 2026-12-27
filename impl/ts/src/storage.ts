@@ -39,7 +39,16 @@ import {
   TreeStepIterator,
   unboundedBound,
 } from "./pmap.ts";
-import type { DeleteRun, KeyBound, LeafShape, LeafSource, PNode, Span } from "./pmap.ts";
+import type {
+  DeleteRun,
+  IndexEditRun,
+  IndexKeyEdit,
+  KeyBound,
+  LeafShape,
+  LeafSource,
+  PNode,
+  Span,
+} from "./pmap.ts";
 import type { LeafScan, SharedPaging } from "./paging.ts";
 import { COOPERATE, shouldCooperate, runSync, type StepIterator, type Steps } from "./execution.ts";
 import {
@@ -490,6 +499,37 @@ export class TableStore {
         for (let j = run.start; j < run.start + run.count; j++) this.unstage(keys[j]!.key);
       }
       run.start += run.count;
+    }
+  }
+
+  // Key-only index edits (gin.md §5.2). Each descent processes a group
+  // in one current leaf and rebalances before the next seek. Sorted edits
+  // never revisit a staged replacement in this batch.
+  *editIndexKeysSteps(edits: readonly IndexKeyEdit[], meter: Meter): Steps<void> {
+    const shape = this.writeShape();
+    const src = this.leafSrc();
+    const unstage = !this.stagedKeys.isEmpty();
+    const run: IndexEditRun = { edits, start: 0, count: 0, deleted: 0, slots: [] };
+    while (run.start < edits.length) {
+      if (shouldCooperate(run.count || 1)) yield COOPERATE;
+      meter.guard();
+      const first = edits[run.start]!;
+      if (!(yield* this.rows.deleteSteps(first.key, this.cap, shape, src, run))) {
+        // The replacement would leave the old leaf's key range. Its
+        // destination and the tree shape are determined by normal writes.
+        if (!(yield* this.removeSteps(first.key)))
+          throw engineError("data_corrupted", "index record disappeared during maintenance");
+        if (first.replacement !== null) yield* this.putSteps(first.replacement, []);
+        run.start++;
+        continue;
+      }
+      const end = run.start + run.count;
+      for (; run.start < end; run.start++) {
+        const { key, replacement } = edits[run.start]!;
+        if (unstage) this.unstage(key);
+        // A key-only record has neither value bytes nor overflow chains.
+        if (replacement !== null) this.stage(replacement, replacement.length);
+      }
     }
   }
 

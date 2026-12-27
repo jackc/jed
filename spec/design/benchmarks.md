@@ -2700,6 +2700,13 @@ the primary-key cases to distinguish batched maintenance from per-row
 overhead. Each case uses the same 200,000-row table,
 one statement per transaction and rollback. These measure statement
 execution with rollback and exclude commit and subsequent cleanup.
+
+`gin_leaf_delete` separates the effect of index locality from the
+scattered tag workloads. A range delete on a 16,384-row scratch table
+trims 1,024 neighboring posting lists of length 16, another 1,024 of
+length four, and removes 1,024 singleton lists. The index is built before
+timing. Each iteration rolls back to the same tree.
+
 `gin_skip_after_insert` times a dense intersection after loading an
 already indexed 3,000-row table. It detects read regressions from
 changes to posting order and leaf boundaries (gin_skip_scan.test).

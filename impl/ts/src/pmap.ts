@@ -1302,7 +1302,7 @@ export class PMap {
     cap: Cap,
     shape: LeafShape,
     src: LeafSource | null,
-    run?: DeleteRun,
+    run?: DeleteRun | IndexEditRun,
   ): Steps<boolean> {
     return (yield* this.removeWantSteps(key, false, cap, shape, src, run)).ok;
   }
@@ -1313,7 +1313,7 @@ export class PMap {
     cap: Cap,
     shape: LeafShape,
     src: LeafSource | null,
-    run?: DeleteRun,
+    run?: DeleteRun | IndexEditRun,
   ): Steps<{ ok: boolean; removed: Row | undefined }> {
     if (this.root === null) return { ok: false, removed: undefined };
     const res = yield* nodeRemoveSteps(
@@ -1337,7 +1337,8 @@ export class PMap {
       newRoot = isLeaf(newRoot) ? null : yield* resolveChildSteps(newRoot.children[0], src);
     }
     this.root = newRoot;
-    if (this.rowCount !== null) this.rowCount -= run ? BigInt(run.count) : 1n;
+    if (this.rowCount !== null)
+      this.rowCount -= run ? BigInt("edits" in run ? run.deleted : run.count) : 1n;
     return { ok: true, removed: res.removed };
   }
 
@@ -2475,6 +2476,104 @@ export interface DeleteRun {
   count: number;
 }
 
+// Sorted edits of key-only records (gin.md §5.2). The consumed prefix
+// includes replacements. Only deletions reduce the tree's record count.
+export type IndexKeyEdit = { key: Uint8Array; replacement: Uint8Array | null };
+export interface IndexEditRun {
+  edits: readonly IndexKeyEdit[];
+  start: number;
+  count: number;
+  deleted: number;
+  slots: number[];
+}
+
+// All old keys were just read from this tree. Select the group against the
+// original extrema before changing either of them. A replacement outside
+// these fences needs the ordinary remove/insert path.
+function editIndexLeaf(
+  n: PNode,
+  index: number,
+  generation: MutationGeneration,
+  shape: LeafShape,
+  run: IndexEditRun,
+): PNode | null {
+  const last = nodeLen(n) - 1;
+  run.count = 0;
+  run.deleted = 0;
+  for (let i = run.start; i < run.edits.length; i++) {
+    const { key, replacement } = run.edits[i]!;
+    if (i > run.start) {
+      index++;
+      if (index > last || compareKeyAt(n, last, key) < 0) break;
+      if (compareKeyAt(n, index, key) !== 0) {
+        const next = search(n, key);
+        if (!next.found) break;
+        index = next.index;
+      }
+    }
+    if (replacement === null) run.deleted++;
+    else if (compareKeyAt(n, 0, replacement) > 0 || compareKeyAt(n, last, replacement) < 0) break;
+    run.slots[run.count++] = index;
+  }
+  if (run.count === 0) return null;
+  if (run.deleted === last + 1) return newLeaf([], [], [], generation);
+
+  // A lazy copy keeps the untouched records backed by the original page.
+  if (lazyCopies(n, generation, shape)) n = lazyCopy(n, generation, shape.sizer);
+  else if (!ownedBy(n, generation)) {
+    const { keys, vals, weights } = decodedParts(n);
+    n = newLeaf(keys, vals, weights, generation);
+  }
+  trackWeight(n);
+  n.sizes = undefined;
+  if (n.lazy !== undefined) {
+    rowSetChanged(n, shape.sizer);
+    if (!n.keys.length && run.deleted < run.count) {
+      n.keys = new Array<Uint8Array>(n.lazy.length);
+      n.vals = new Array<Row>(n.lazy.length).fill(NO_ROW);
+    }
+  }
+  // Shift each untouched stretch at most once. An index record has no
+  // value columns, so its replacement weighs exactly its key length.
+  const { keys, vals, weights, lazy } = n;
+  let gap = 0;
+  let from = 0;
+  const shift = (end: number) => {
+    if (!gap || from === end) return;
+    weights.copyWithin(from - gap, from, end);
+    lazy?.copyWithin(from - gap, from, end);
+    if (keys.length) {
+      keys.copyWithin(from - gap, from, end);
+      vals.copyWithin(from - gap, from, end);
+    }
+  };
+  for (let i = 0; i < run.count; i++) {
+    const slot = run.slots[i]!;
+    const replacement = run.edits[run.start + i]!.replacement;
+    shift(slot);
+    from = slot + 1;
+    if (n.wsum !== undefined) n.wsum += (replacement?.length ?? 0) - weights[slot]!;
+    if (replacement === null) gap++;
+    else {
+      const dst = slot - gap;
+      keys[dst] = replacement;
+      vals[dst] = NO_ROW;
+      weights[dst] = replacement.length;
+      if (lazy) lazy[dst] = -1;
+    }
+  }
+  if (gap) {
+    shift(last + 1);
+    weights.length -= gap;
+    if (lazy) lazy.length -= gap;
+    if (keys.length) {
+      keys.length -= gap;
+      vals.length -= gap;
+    }
+  }
+  return n;
+}
+
 function removeSpan(n: PNode, index: number, count: number, shape: LeafShape): void {
   trackWeight(n);
   n.sizes = undefined;
@@ -2506,12 +2605,16 @@ function* nodeRemoveSteps(
   src: LeafSource | null,
   cap: Cap,
   shape: LeafShape,
-  run?: DeleteRun,
+  run?: DeleteRun | IndexEditRun,
 ): Steps<RemOut> {
   let n = node;
   if (isLeaf(n)) {
     const { index, found } = search(n, key);
     if (!found) return { ok: false, node: n, removed: undefined };
+    if (run && "edits" in run) {
+      const edited = editIndexLeaf(n, index, generation, shape, run);
+      return { ok: edited !== null, node: edited ?? n, removed: undefined };
+    }
     if (run && nodeLen(n) >= 16) {
       const limit = Math.min(512, run.keys.length - run.start, nodeLen(n) - index);
       while (

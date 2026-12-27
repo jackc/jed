@@ -10,7 +10,7 @@
 # skip: disk — a transaction and the attached in-memory database cannot span the disk-mode
 # per-record reopen
 # attach: aux
-# requires: harness.attach, attach.in_memory, query.qualified_table, txn.explicit, txn.savepoint, txn.failed_state, query.select, ddl.create_table, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.aggregates, query.set_returning, types.text, types.json, func.json_agg, resource.query_memory
+# requires: harness.attach, attach.in_memory, query.qualified_table, txn.explicit, txn.savepoint, txn.failed_state, query.select, ddl.create_table, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.aggregates, query.set_returning, types.text, types.json, func.json_agg, resource.query_memory, ddl.primary_key, ddl.gin_index, query.gin_mutation, query.where_eq, types.i64, types.array, expr.arithmetic, func.array, resource.cost_limit
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v text)
@@ -452,6 +452,65 @@ SELECT 1
 # max_query_memory_bytes: 46
 statement error 54P05
 SELECT 1
+
+statement ok
+ROLLBACK
+
+# Each term in this committed GIN index has two postings. Removing the
+# larger storage keys leaves 64 singleton runs. The table deletions stage
+# nothing. Each new run holds one category byte, an eight-byte term, an
+# eight-byte storage key and two length bytes (gin.md §5.2).
+statement ok
+CREATE TABLE pending_gin (id bigint PRIMARY KEY, tags bigint[])
+
+statement ok
+INSERT INTO pending_gin SELECT g, ARRAY[g % 64] FROM generate_series(1,128) AS g
+
+statement ok
+CREATE INDEX pending_tags ON pending_gin USING gin (tags)
+
+statement ok
+BEGIN
+
+# max_cost: 1000000
+# max_query_memory_bytes: 1099511627776
+statement ok
+DELETE FROM pending_gin WHERE id > 64
+
+# 64 * 19 pending bytes plus 32 for SELECT.
+# max_query_memory_bytes: 1248
+query I nosort
+SELECT 1
+----
+1
+
+# max_query_memory_bytes: 1247
+statement error 54P05
+SELECT 1
+
+statement ok
+ROLLBACK
+
+# Remove both halves in separate statements. The second window releases
+# every version written by the first, leaving zero pending bytes.
+statement ok
+BEGIN
+
+# max_cost: 1000000
+# max_query_memory_bytes: 1099511627776
+statement ok
+DELETE FROM pending_gin WHERE id > 64
+
+# max_cost: 1000000
+# max_query_memory_bytes: 1099511627776
+statement ok
+DELETE FROM pending_gin
+
+# max_query_memory_bytes: 32
+query I nosort
+SELECT 1
+----
+1
 
 statement ok
 ROLLBACK

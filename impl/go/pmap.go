@@ -958,11 +958,14 @@ func (m *pMap) Delete(key []byte, cap pageCap, shape leafShape, src leafSource) 
 	return ok, err
 }
 
-// deleteRun borrows phase one's keys. It advances only across consecutive
-// hits in a single leaf, never across a residual predicate's holes.
+// A deleteRun either borrows consecutive selected keys, or carries
+// sorted edits of a key-only index. count always counts actual deletions.
+// A replacement consumes an edit without reducing the tree's length.
 type deleteRun struct {
 	key               func(int) []byte
 	start, end, count int
+	edits             []indexEdit
+	used              int
 }
 
 func (m *pMap) remove(key []byte, want bool, run *deleteRun, cap pageCap, shape leafShape, src leafSource) (storedRow, bool, error) {
@@ -2516,7 +2519,15 @@ func nodeRemove(n *pnode, key []byte, want bool, run *deleteRun, generation *mut
 		if !found {
 			return n, nil, false, nil
 		}
-		if run != nil && n.keyLen() >= 16 {
+		if run != nil && len(run.edits) > 0 {
+			if !n.planIndexEdits(i, run) {
+				// A change outside the original extrema needs a separate insertion.
+				return n, nil, false, nil
+			}
+			if run.count == n.keyLen() {
+				return &pnode{owner: generation}, nil, true, nil
+			}
+		} else if run != nil && n.keyLen() >= 16 {
 			limit := min(512, run.end-run.start, n.keyLen()-i)
 			for run.count < limit && n.compareKeyAt(i+run.count, run.key(run.start+run.count)) == 0 {
 				run.count++
@@ -2531,7 +2542,7 @@ func nodeRemove(n *pnode, key []byte, want bool, run *deleteRun, generation *mut
 		if leafLazy.Load() && !ownedBy(n, generation) && (n.packed != nil || n.lazyBase != nil) {
 			n = lazyCopy(n, generation) // see nodeInsert
 		}
-		if run != nil && run.count > 1 {
+		if run != nil && (run.count > 1 || run.used > 0) {
 			if !ownedBy(n, generation) {
 				keys, rows, weights, err := n.decodedParts()
 				if err != nil {
@@ -2544,7 +2555,11 @@ func nodeRemove(n *pnode, key []byte, want bool, run *deleteRun, generation *mut
 				}
 				n = copy
 			}
-			n.removeSpan(i, i+run.count)
+			if run.used > 0 {
+				n.applyIndexEdits(run.edits[:run.used], run.count)
+			} else {
+				n.removeSpan(i, i+run.count)
+			}
 			return n, nil, true, nil
 		}
 		if ownedBy(n, generation) {

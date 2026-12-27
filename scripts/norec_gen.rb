@@ -345,7 +345,7 @@
 #              batches; `@>` / `&&` / `= ANY` through the maintained runs vs `<@` full scans, against
 #              by-construction counts and sums. Check non-covering windows after rechecks, too.
 #              Delete a packed array's sole outlier and a scattered tag from a narrow bigint table.
-#              Batch a retagging and a selective delete, then probe surviving and removed terms.
+#              Batch a retagging and a selective delete, then compare neighboring posting lists.
 #   gin_text — GIN over text[] (gin.md §4.2): `tags @> Q` / `k = ANY(tags)` gather through each element's
 #              C text key cut at 128 bytes (long elements sharing a prefix share a term); the
 #              equivalent `Q <@ COALESCE(tags, tags)` / `ARRAY[k] <@ COALESCE(tags, tags)` are NOT GIN-accelerated (full scan). Both
@@ -4850,19 +4850,24 @@ def gen_gin_runs(seed)
   end
 
   # One shared tag survives UPDATE. Replace the second tag and add another
-  # shared tag, then remove most postings with holes left by the residual.
+  # shared tag. When stride and buckets share a factor, DELETE empties
+  # whole lists next to surviving ones in the same leaf (gin.md §5.2).
   stride = rng.rand(4..9)
   keep = rng.rand(0...stride)
+  buckets = [16, 62, 70, 74].sample(random: rng)
   out << "# max_cost: 1000000"
-  stmt(out, "UPDATE packed SET tags = ARRAY[16::bigint,17::bigint,20 + id % 16] WHERE tags @> '{16}'::bigint[]")
+  stmt(out, "UPDATE packed SET tags = ARRAY[16::bigint,17::bigint,20 + id % #{buckets}] WHERE tags @> '{16}'::bigint[]")
   out << "# max_cost: 1000000"
   stmt(out, "DELETE FROM packed WHERE tags @> '{17}'::bigint[] AND id % #{stride} <> #{keep}")
   present.select! { |id| id % stride == keep }
-  residue = present.sample(random: rng) % 16
+  sample = present.sample(random: rng)
   # A covering projection exposes stale postings that a base-row recheck
   # would discard. Compare the keys with the full scan and our model.
-  probes = { 16 => present, 17 => present, residue => [],
-             20 + residue => present.select { |id| id % 16 == residue } }
+  probes = { 16 => present, 17 => present, sample % 16 => [] }
+  (-1..2).each do |delta|
+    residue = (sample + delta) % buckets
+    probes[20 + residue] = present.select { |id| id % buckets == residue }
+  end
   probes.each do |tag, hits|
     ["tags", "COALESCE(tags, tags)"].each do |col|
       out << "# max_cost: 1000000"

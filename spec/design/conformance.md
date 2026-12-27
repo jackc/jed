@@ -741,13 +741,17 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   Append to a narrow bigint table through multiple posting batches, then
   remove the packed array's sole high outlier and a scattered set of rows.
   Check the survivors, including NULL and empty arrays. Retag the rows
-  with a shared term and delete most of them. Compare covering lookups of
-  retained, removed and added terms with full scans and the generated row
-  model. The companion `query/gin_batch_delete.test` checks appends and
-  out-of-order inserts on two indexes over variable-width keys, plus
+  with a shared term and delete most of them. Vary the number of short
+  posting lists so the same deletion can remove some runs and shorten
+  others on one leaf. Compare covering lookups of neighboring terms with
+  full scans and the generated row model. The companion
+  `query/gin_batch_delete.test` checks appends and out-of-order
+  inserts on two indexes over variable-width keys, plus
   rollback. `query/gin_batch_update.test` also runs on disk. It covers a
   single row spanning a batch boundary, an addition-only UPDATE and
-  primary-key changes.
+  primary-key changes. `query/gin_leaf_edits.test` interleaves removals,
+  rewrites and untouched runs on the same leaf, repopulates the holes and
+  checks batches interrupted by oversized text keys.
   **gin_stats** — compare a bound array with the same predicate over a wrapped
   column before and after ANALYZE. A common tag makes the full posting gather
   expensive for a short prefix and worthwhile for a deep offset. Check both

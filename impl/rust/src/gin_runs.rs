@@ -11,7 +11,7 @@
 
 use crate::cost::Meter;
 use crate::error::{EngineError, Result};
-use crate::pmap::KeyBound;
+use crate::pmap::{IndexEdit, KeyBound};
 use crate::storage::TableStore;
 
 /// The longest run key maintenance builds by adding a storage key to a run (gin.md §4.5). A run of
@@ -290,25 +290,30 @@ pub(crate) fn gin_remove(store: &mut TableStore, term: &[u8], key: &[u8]) -> Res
     let Some(run) = run_at_or_after(store, term, key)? else {
         return Ok(false);
     };
-    filter_run(
-        store,
+    let mut runs = Vec::new();
+    if !filter_run(
         term,
         &run,
         &mut Vec::with_capacity(GIN_RUN_MAX_BYTES),
+        &mut runs,
         |k| k == key,
-    )
+    )? {
+        return Ok(false);
+    }
+    replace_run(store, &run, runs)?;
+    Ok(true)
 }
 
 /// Visit every key in order, including the maximum, before replacing a
 /// run. The batch path advances its sorted removal list during this walk.
 fn filter_run(
-    store: &mut TableStore,
     term: &[u8],
     run: &[u8],
     scratch: &mut Vec<u8>,
+    runs: &mut Vec<Vec<u8>>,
     mut remove: impl FnMut(&[u8]) -> bool,
 ) -> Result<bool> {
-    let mut runs = Vec::new();
+    debug_assert!(runs.is_empty());
     if run.len() <= GIN_RUN_MAX_BYTES {
         // Each front-coded posting has two varints and a nonempty
         // suffix. No reconstructed key can exceed the entire run.
@@ -332,7 +337,7 @@ fn filter_run(
             return Ok(false);
         }
         if n > 0 {
-            split_runs(term, &keys[..n], &mut runs);
+            split_runs(term, &keys[..n], runs);
         }
     } else {
         // A long term or key may have a run of its own.
@@ -343,10 +348,9 @@ fn filter_run(
             return Ok(false);
         }
         if !keys.is_empty() {
-            split_runs(term, &keys, &mut runs);
+            split_runs(term, &keys, runs);
         }
     }
-    replace_run(store, run, runs)?;
     Ok(true)
 }
 
@@ -373,6 +377,8 @@ pub(crate) fn gin_remove_batch(
     meter: &Meter,
 ) -> Result<()> {
     let mut scratch = Vec::new();
+    let mut runs = Vec::new();
+    let mut edits = Vec::with_capacity(entries.len().min(WINDOW));
     for window in entries.chunks_mut(WINDOW) {
         meter.checkpoint()?;
         if window.len() < MIN_BATCH {
@@ -392,7 +398,7 @@ pub(crate) fn gin_remove_batch(
                 // Consume all requests through this run's maximum. A
                 // missing posting contributes no change to the run.
                 let before = group.len();
-                filter_run(store, term, &run, &mut scratch, |key| {
+                let changed = filter_run(term, &run, &mut scratch, &mut runs, |key| {
                     let mut hit = false;
                     while let Some(entry) = group.first() {
                         let request = key_of(entry);
@@ -409,8 +415,26 @@ pub(crate) fn gin_remove_batch(
                 if group.len() == before {
                     return Err(corrupt());
                 }
+                if !changed {
+                    continue;
+                }
+                // Every following probe exceeds this run's old maximum,
+                // so we can defer shrinking edits across terms (gin.md §5.2).
+                if run.len() <= GIN_RUN_MAX_BYTES
+                    && runs.len() <= 1
+                    && runs.first().is_none_or(|new| new.len() <= run.len())
+                {
+                    edits.push(IndexEdit::new(run, runs.pop()));
+                } else {
+                    store.edit_index_keys(&mut edits, meter)?;
+                    edits.clear();
+                    meter.checkpoint()?;
+                    replace_run(store, &run, std::mem::take(&mut runs))?;
+                }
             }
         }
+        store.edit_index_keys(&mut edits, meter)?;
+        edits.clear();
     }
     Ok(())
 }

@@ -2938,9 +2938,13 @@ rebalancing by **merge-then-maybe-split** (no borrow rotation — merge subsumes
   leaf. Stop before any mismatch or leaf boundary. Remove that span in one edit,
   rebalance once on the way up and collapse the root before seeking the next key.
   A miss consumes only the probe. This grouping is independent of residency, row
-  encoding and whether limits are set. Other single-record operations, including
-  re-keying an UPDATE and editing posting lists, keep their single-record schedule.
-  The page layout and reader are unchanged.
+  encoding and whether limits are set.
+- **GIN removal windows.** Use [gin.md §5.2](../design/gin.md) to group
+  disappearing or shrinking runs inside one leaf. The group can contain
+  gaps. Apply the group before testing underflow, even when every edit
+  replaces a run. Unlink an emptied leaf on a multi-record removal as
+  above and collapse the root before the next group. Other operations
+  retain their existing schedule. The page layout and reader are unchanged.
 - A non-root child is **underfull** when its `payload < C/2`.
 - **Empty unary subtree.** If deleting a leaf's last record leaves it below one
   or more zero-key interiors, it has no sibling at its immediate parent. Carry

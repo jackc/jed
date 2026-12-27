@@ -1,0 +1,151 @@
+package jed
+
+// indexEdit changes a key-only record. The replacement is no longer
+// than the old key and stays ordered between its neighbours. An empty
+// replacement deletes the record. See gin.md §5.2.
+type indexEdit struct {
+	old, next []byte
+	slot      int
+}
+
+// The caller found the first old key. Locate the remaining slots before
+// changing any of them. The original extrema bound both the routing
+// interval and the compressed prefix. Re-seek after any rebalance.
+func (n *pnode) planIndexEdits(slot int, run *deleteRun) bool {
+	last := n.keyLen() - 1
+	for i := range run.edits {
+		e := &run.edits[i]
+		if i > 0 {
+			slot++
+			if slot > last || n.compareKeyAt(last, e.old) < 0 {
+				break
+			}
+			if n.compareKeyAt(slot, e.old) != 0 {
+				var found bool
+				slot, found = n.search(e.old)
+				if !found {
+					break
+				}
+			}
+		}
+		if len(e.next) == 0 {
+			run.count++
+		} else if n.compareKeyAt(0, e.next) > 0 || n.compareKeyAt(last, e.next) < 0 {
+			break
+		}
+		e.slot = slot
+		run.used++
+	}
+	return run.used != 0
+}
+
+// Edit the owned leaf in place. Replacements need no shifting. If records
+// disappear, move each stretch of unaffected slots at most once, keeping
+// lazy references for records still backed by the packed page.
+func (n *pnode) applyIndexEdits(edits []indexEdit, removed int) {
+	n.closeGap()
+	n.trackWeight()
+	n.sizes = nil
+	if n.lazyBase != nil {
+		n.rowSetChanged()
+		if n.keys == nil && removed < len(edits) {
+			n.keys = make([][]byte, len(n.lazy))
+			n.vals = make([]storedRow, len(n.lazy))
+		}
+	}
+	shift := func(from, end, gap int) {
+		if gap == 0 || from == end {
+			return
+		}
+		copy(n.weights[from-gap:], n.weights[from:end])
+		if n.lazyBase != nil {
+			copy(n.lazy[from-gap:], n.lazy[from:end])
+		}
+		if n.keys != nil {
+			copy(n.keys[from-gap:], n.keys[from:end])
+			copy(n.vals[from-gap:], n.vals[from:end])
+		}
+	}
+	from, gap := 0, 0
+	for _, e := range edits {
+		shift(from, e.slot, gap)
+		from = e.slot + 1
+		n.wsum += len(e.next) - int(n.weights[e.slot])
+		if len(e.next) == 0 {
+			gap++
+			continue
+		}
+		dst := e.slot - gap
+		n.keys[dst] = e.next
+		n.vals[dst] = nil
+		n.weights[dst] = uint32(len(e.next))
+		if n.lazyBase != nil {
+			n.lazy[dst] = -1
+		}
+	}
+	if gap == 0 {
+		return
+	}
+	end := len(n.weights)
+	shift(from, end, gap)
+	n.weights = n.weights[:end-gap]
+	if n.lazyBase != nil {
+		n.lazy = n.lazy[:end-gap]
+	}
+	if n.keys != nil {
+		clear(n.keys[end-gap:])
+		clear(n.vals[end-gap:])
+		n.keys = n.keys[:end-gap]
+		n.vals = n.vals[:end-gap]
+	}
+}
+
+// All keys here belong to a zero-column index. Their record weight and
+// pending bytes are exactly their key length. The tree and staged map
+// have separate lifetimes, especially across savepoints.
+func (s *tableStore) editIndexKeys(edits []indexEdit, meter *costMeter) error {
+	// A later old key cannot be an earlier replacement in this sorted
+	// batch. An initially empty map has no prior versions to release.
+	unstage := !s.stagedKeys.IsEmpty()
+	src, shape := s.leafSrc(), s.writeShape()
+	for len(edits) > 0 {
+		if err := meter.Checkpoint(); err != nil {
+			return err
+		}
+		run := deleteRun{edits: edits}
+		_, ok, err := s.rows.remove(edits[0].old, false, &run, s.cap, shape, src)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			// Only an out-of-range replacement may require the two paths.
+			e := edits[0]
+			found, err := s.Remove(e.old)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return newError(DataCorrupted, "index record disappeared during maintenance")
+			}
+			if err := s.insertAbsent(e.next, nil, src); err != nil {
+				return err
+			}
+			edits = edits[1:]
+			continue
+		}
+		for _, e := range edits[:run.used] {
+			if unstage {
+				if err := s.unstage(e.old); err != nil {
+					return err
+				}
+			}
+			if len(e.next) > 0 {
+				if err := s.stage(e.next, int64(len(e.next))); err != nil {
+					return err
+				}
+			}
+		}
+		edits = edits[run.used:]
+	}
+	return nil
+}

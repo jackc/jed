@@ -19,6 +19,7 @@ func (e indexEntry) posting() []byte { return e.key[len(e.key)-e.skeyLen:] }
 // ginEditEntries returns false only for an insertion collision or an
 // error. Absent removals are harmless under a writable CTE's read pin.
 func ginEditEntries(store *tableStore, entries []indexEntry, insert bool, meter *costMeter) (bool, error) {
+	var pending ginLeafEdits
 	for len(entries) > 0 {
 		if err := meter.Checkpoint(); err != nil {
 			return false, err
@@ -39,6 +40,9 @@ func ginEditEntries(store *tableStore, entries []indexEntry, insert bool, meter 
 			continue
 		}
 		slices.SortFunc(window, func(a, b indexEntry) int { return bytes.Compare(a.key, b.key) })
+		if !insert && cap(pending.edits) == 0 {
+			pending.edits = make([]indexEdit, 0, n)
+		}
 		for len(window) > 0 {
 			term := window[0].term()
 			end := 1
@@ -49,27 +53,74 @@ func ginEditEntries(store *tableStore, entries []indexEntry, insert bool, meter 
 				if ok, err := ginAddPostings(store, term, window[:end], meter); !ok || err != nil {
 					return ok, err
 				}
-			} else if err := ginRemovePostings(store, term, window[:end], meter); err != nil {
+			} else if err := pending.subtract(store, term, window[:end], meter); err != nil {
 				return false, err
 			}
 			window = window[end:]
+		}
+		if !insert {
+			if err := pending.flush(store, meter); err != nil {
+				return false, err
+			}
 		}
 	}
 	return true, nil
 }
 
-// Subtract all requests through the current maximum in one pass. The
-// endpoint lookup borrows the run, so finish reading it before editing.
-func ginRemovePostings(store *tableStore, term []byte, entries []indexEntry, meter *costMeter) error {
-	b := ginTermBound(term)
+// A sorted window can prepare edits across terms. Once a run has
+// been visited no later request can touch its surviving postings.
+type ginLeafEdits struct {
+	edits []indexEdit
+	leaf  *pnode
+}
+
+func (p *ginLeafEdits) flush(store *tableStore, meter *costMeter) error {
+	p.leaf = nil
+	if err := store.editIndexKeys(p.edits, meter); err != nil {
+		return err
+	}
+	p.edits = p.edits[:0]
+	return nil
+}
+
+// Probe requests in ascending order. Reuse the current leaf until
+// the next key passes it. A stale separator can route to the gap
+// before the next leaf. Use the bounded successor search there.
+func (p *ginLeafEdits) seek(store *tableStore, term, key []byte) ([]byte, error) {
+	n := p.leaf
+	if n == nil || n.keyLen() == 0 || n.compareKeyAt(n.keyLen()-1, key) < 0 {
+		n = store.rows.root
+		src := store.leafSrc()
+		for !n.isLeaf() {
+			child, err := resolveChild(n.children[n.childSlot(key)], src)
+			if err != nil {
+				return nil, err
+			}
+			n = child
+		}
+		p.leaf = n
+	}
+	at, _ := n.search(key)
+	if at == n.keyLen() {
+		b := ginTermBound(term)
+		b.lo = key
+		return store.rows.root.endpointKey(b, store.leafSrc(), false)
+	}
+	run := n.keyAt(at)
+	if !bytes.HasPrefix(run, term) {
+		return nil, nil
+	}
+	return run, nil
+}
+
+func (p *ginLeafEdits) subtract(store *tableStore, term []byte, entries []indexEntry, meter *costMeter) error {
 	var buf [4 * ginRunMaxBytes]byte
 	var slots [ginRunMaxBytes/3 + 1][]byte
 	for len(entries) > 0 && store.rows.root != nil {
 		if err := meter.Checkpoint(); err != nil {
 			return err
 		}
-		b.lo = entries[0].key
-		run, err := store.rows.root.endpointKey(b, store.leafSrc(), false)
+		run, err := p.seek(store, term, entries[0].key)
 		if err != nil || run == nil {
 			return err
 		}
@@ -94,10 +145,29 @@ func ginRemovePostings(store *tableStore, term []byte, entries []indexEntry, met
 			return ginRunCorrupt()
 		}
 		entries = entries[next:]
-		if len(kept) < len(keys) {
-			if err := ginReplaceSurvivors(store, run, term, kept); err != nil {
-				return err
+		if len(kept) == len(keys) {
+			continue
+		}
+		var replacement [1][]byte
+		runs := replacement[:0]
+		if len(kept) > 0 {
+			runs = ginSplitRuns(term, kept, runs)
+		}
+		if len(run) <= ginRunMaxBytes && len(runs) <= 1 {
+			var nextKey []byte
+			if len(runs) != 0 {
+				nextKey = runs[0]
 			}
+			if len(nextKey) <= len(run) {
+				p.edits = append(p.edits, indexEdit{old: run, next: nextKey})
+				continue
+			}
+		}
+		if err := p.flush(store, meter); err != nil {
+			return err
+		}
+		if err := ginReplaceRun(store, run, runs); err != nil {
+			return err
 		}
 	}
 	return nil

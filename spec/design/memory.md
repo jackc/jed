@@ -940,6 +940,9 @@ For GIN the staged record is the encoded posting run. Batched edits
 ([gin.md §5.1](gin.md)) stage the runs they write. Intermediate
 candidates never written to the tree consume no pending-write bytes.
 A later window replacing a staged run releases its bytes as usual.
+For a group of edits on one leaf ([gin.md §5.2](gin.md)), apply these
+debits and credits per changed record. Untouched records between edits
+do not become new staged versions when a leaf is compacted.
 
 The balance is **net**: it counts only the versions the transaction's working state still holds.
 Under a finite budget, each store remembers, per key, the stored bytes of the version written since

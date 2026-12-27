@@ -1,0 +1,113 @@
+# Several adjacent runs on each leaf change in a single window (gin.md §5.2).
+# Covering reads expose stale postings even for rows the table no longer has.
+# requires: ddl.create_table, ddl.primary_key, ddl.gin_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.aggregates, query.set_returning, query.gin_scan, query.gin_mutation, query.where_eq, query.order_by, query.order_by_pk_scan, query.logical_connectives, types.i64, types.text, types.array, expr.text_concat, expr.arithmetic, expr.case, cast.operator, func.array, func.array_containment, resource.cost_limit
+
+statement ok
+CREATE TABLE docs (id bigint PRIMARY KEY, tags bigint[])
+
+# Terms 0..95 have eight keys each. The next two families span many runs.
+# max_cost: 1000000
+statement ok
+INSERT INTO docs
+SELECT g, ARRAY[(g % 96)::bigint,(100 + g % 8)::bigint,(200 + g % 3)::bigint]
+FROM generate_series(1,768) g
+
+statement ok
+CREATE INDEX docs_tags ON docs USING gin (tags)
+
+# Within each block of four short lists, trim the first, remove the
+# second and leave the next two untouched. List 88 loses its maximum.
+# max_cost: 1000000
+statement ok
+DELETE FROM docs WHERE id % 4 = 1 OR id % 20 = 0
+
+query I nosort
+SELECT id FROM docs WHERE tags @> '{88}'::bigint[] ORDER BY id
+----
+88
+184
+376
+472
+568
+664
+
+query I nosort
+SELECT id FROM docs WHERE tags && '{1,49,93,101,105}'::bigint[] ORDER BY id
+----
+
+# Move each third list to the empty second slot. Move just some of the
+# fourth to the third. The long lists for terms 102 and 106 disappear.
+# max_cost: 1000000
+statement ok
+UPDATE docs SET tags = ARRAY[id % 96 - 1,300 + id % 8,200 + id % 3]
+WHERE id % 4 = 2 OR id % 20 = 3
+
+query I nosort
+SELECT id FROM docs WHERE tags @> '{1}'::bigint[] ORDER BY id
+----
+2
+98
+194
+290
+386
+482
+578
+674
+
+query I nosort
+SELECT id FROM docs WHERE tags @> '{2}'::bigint[] ORDER BY id
+----
+3
+483
+
+query I nosort
+SELECT id FROM docs WHERE tags @> '{3}'::bigint[] ORDER BY id
+----
+99
+195
+291
+387
+579
+675
+
+query I nosort
+SELECT id FROM docs WHERE tags && '{102,106}'::bigint[] ORDER BY id
+----
+
+query II nosort
+SELECT count(*), sum(id)::bigint FROM docs WHERE tags && '{200,201,202}'::bigint[]
+----
+538
+206940
+
+# The occasional long storage key forces an ordinary removal between
+# groups of small edits. Row 183 keeps its oversized singleton run.
+statement ok
+CREATE TABLE mixed (id text PRIMARY KEY, n bigint, tags bigint[])
+
+# max_cost: 1000000
+statement ok
+INSERT INTO mixed
+SELECT (10000 + g)::text || CASE WHEN g % 61 = 0 THEN repeat('x',70) ELSE (g % 17)::text END,
+       g, ARRAY[(g % 32)::bigint,32::bigint]
+FROM generate_series(1,288) g
+
+statement ok
+CREATE INDEX mixed_tags ON mixed USING gin (tags)
+
+# max_cost: 1000000
+statement ok
+DELETE FROM mixed WHERE n % 3 <> 0
+
+query I nosort
+SELECT n FROM mixed WHERE tags @> '{23,32}'::bigint[] ORDER BY id
+----
+87
+183
+279
+
+query II nosort
+SELECT count(*), sum(n)::bigint FROM mixed WHERE tags @> '{32}'::bigint[]
+----
+96
+13968

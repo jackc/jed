@@ -23,7 +23,7 @@ use crate::compress_memo::CompressMemo;
 use crate::cost::Meter;
 use crate::error::Result;
 use crate::paging::SharedPaging;
-use crate::pmap::{KeyBound, LeafSource, Node, PMap};
+use crate::pmap::{IndexEdit, KeyBound, LeafSource, Node, PMap};
 use crate::value::{Unfetched, Value};
 
 /// A stored row: one value per column, in column order.
@@ -751,6 +751,58 @@ impl TableStore {
             keys = &keys[count.max(1)..];
             if !keys.is_empty() {
                 meter.checkpoint()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply one sorted set of shrinking GIN edits (gin.md §5.2). No
+    /// replacement in this set is visited by any later edit. Record the
+    /// pending versions in order before handing the keys to the tree.
+    /// Both the ledger and tree belong to the statement's private state.
+    pub(crate) fn edit_index_keys(
+        &mut self,
+        mut edits: &mut [IndexEdit],
+        meter: &Meter,
+    ) -> Result<()> {
+        debug_assert_eq!(self.shape.k(), 0);
+        let unstage = self.has_staged_keys();
+        for part in edits.chunks(256) {
+            meter.checkpoint()?;
+            for edit in part {
+                if unstage {
+                    self.unstage(&edit.old)?;
+                }
+                if let Some(new) = &edit.new {
+                    // A key-only index has no value or overflow chain.
+                    self.stage(new, new.len() as i64)?;
+                }
+            }
+        }
+        let src = make_src(&self.paging, &self.shape);
+        let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
+        while !edits.is_empty() {
+            meter.checkpoint()?;
+            let consumed = self
+                .rows
+                .edit_index_leaf(edits, self.cap, &self.shape, src_ref)?;
+            if consumed == 0 {
+                // This replacement crosses an original leaf extremum.
+                // Do both ordinary tree operations with staging already
+                // accounted for, then descend from the new root.
+                let edit = &mut edits[0];
+                let key = edit
+                    .new
+                    .take()
+                    .expect("only a replacement can cross a fence");
+                self.rows
+                    .delete(&edit.old, self.cap, &self.shape, src_ref)?;
+                let weight = key.len() as u32;
+                self.rows
+                    .insert_absent(key, Vec::new(), weight, self.cap, &self.shape, src_ref)?;
+                edits = &mut edits[1..];
+            } else {
+                edits = &mut edits[consumed..];
             }
         }
         Ok(())

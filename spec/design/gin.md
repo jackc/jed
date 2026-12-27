@@ -697,6 +697,37 @@ Ordinary GIN maintenance is included in the logical `row_write` charge
 compressed or external arrays, which may require following an overflow
 chain. Physical run rewrites carry no separate cost.
 
+### 5.2 Apply removals by index leaf
+
+Within each **sorted removal window** in §5.1, prepare edits in old
+run-key order, across terms. An edit may join the batch if its old
+run is at most 64 bytes and it either disappears or has one replacement
+no longer than the old run. Flush before any other changed run, then
+apply that run with the ordinary remove and insert operations. Flush
+at the window end. Never buffer a whole statement. At most one old and
+one new bounded run per request can be pending. Sorted subtraction
+cannot revisit a replacement because its maximum cannot increase.
+
+Starting at the first pending old key, consume the longest prefix in
+the same **current** leaf for which each replacement lies between the
+leaf's original first and last keys, inclusive. Deletions need only the
+old key. Unchanged records can separate edits. If the first replacement
+fails this test, apply that one edit with the ordinary remove and insert
+operations and seek again. Otherwise apply the group in place in key
+order, then rebalance once as for a deletion. Unlink an empty leaf as
+for a bulk delete when the group removed more than one record.
+Collapse the root before seeking again. The original extrema keep the
+new keys inside the routing fences and preserve at least the old shared
+prefix. Disjoint runs stay ordered, so a group cannot overflow a leaf.
+
+A group changes the index record count only for actual deletions.
+Release each old staged version and stage its replacement in edit order
+under the ordinary pending-write rules. Preserve saved versions and
+copy-on-write isolation. Check the meter between groups, including the
+ordinary operations. The logical write charges, rollback and run codec
+are unchanged. This grouping is a compatibility pin for the tree shape,
+independent of residency and resource limits.
+
 ## 6. The planner: GIN-bounded scans (SELECT, UPDATE, DELETE)
 
 The per-relation pushdown seam ([indexes.md §5](indexes.md), [cost.md §3](cost.md)) gains a

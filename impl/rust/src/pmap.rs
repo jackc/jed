@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::catalog::ColType;
-use crate::error::Result;
+use crate::error::{EngineError, Result};
 use crate::format::{
     Cap, DistinctGroup, LazyView, LeafScan, LeafShape, LeafSizes, PackedLeaf, PageRef, SplitFacts,
     leaf_base, leaf_prefix_saving,
@@ -1983,6 +1983,20 @@ fn build_interior(
     })
 }
 
+/// A sorted, key-only index edit (gin.md §5.2). The replacement, if
+/// present, fits its old weight and stays between neighboring records.
+pub(crate) struct IndexEdit {
+    pub(crate) old: Vec<u8>,
+    pub(crate) new: Option<Vec<u8>>,
+    slot: usize,
+}
+
+impl IndexEdit {
+    pub(crate) fn new(old: Vec<u8>, new: Option<Vec<u8>>) -> Self {
+        Self { old, new, slot: 0 }
+    }
+}
+
 /// A persistent ordered map from encoded key to [`Row`]. `Clone` is O(1) (an `Arc` bump on the root
 /// plus a length copy) and yields an independent snapshot: mutating the clone leaves this map
 /// untouched.
@@ -2395,25 +2409,52 @@ impl PMap {
         };
         // `node_remove` leaves `root` untouched when the key is absent, else points it at the
         // post-delete subtree (edited in place when uniquely owned and dirty, else path-copied).
-        let removed = node_remove(root, key, out, more, src, cap, shape)?;
+        let edit = LeafRemoval::Rows { key, out, more };
+        let removed = node_remove(root, edit, src, cap, shape)?;
         if removed != 0 {
-            // The root may have drained: an empty leaf becomes the empty map; a 0-key interior
-            // root hands the root down a level (height shrinks). The root is exempt from the
-            // underfull rule, so no rebalance here. A root reached by a removal is decoded (a
-            // dirty leaf or an interior), so `keys` is its true key list.
-            while let Some(root) = self.root.as_ref().filter(|n| n.len() == 0) {
-                self.root = if root.is_leaf() {
-                    None
-                } else {
-                    Some(child(root, 0, src)?)
-                };
-            }
-            self.count = self.count.map(|n| {
-                n.checked_sub(removed as i64)
-                    .expect("a removed row implies a positive row count")
-            });
+            self.finish_removal(removed, src)?;
         }
         Ok(removed)
+    }
+
+    /// Apply the longest admissible prefix in the current leaf. Zero
+    /// means the first replacement must use the ordinary delete/insert.
+    pub(crate) fn edit_index_leaf(
+        &mut self,
+        edits: &mut [IndexEdit],
+        cap: Cap,
+        shape: &LeafShape,
+        src: Option<&dyn LeafSource>,
+    ) -> Result<usize> {
+        debug_assert_eq!(shape.k(), 0);
+        let Some(root) = self.root.as_mut() else {
+            return Err(missing_index_key());
+        };
+        let n = node_remove(root, LeafRemoval::Index(edits), src, cap, shape)?;
+        if n != 0 {
+            let deleted = edits[..n].iter().filter(|e| e.new.is_none()).count();
+            self.finish_removal(deleted, src)?;
+        }
+        Ok(n)
+    }
+
+    fn finish_removal(&mut self, removed: usize, src: Option<&dyn LeafSource>) -> Result<()> {
+        // The root may have drained: an empty leaf becomes the empty map; a 0-key interior
+        // root hands the root down a level (height shrinks). The root is exempt from the
+        // underfull rule, so no rebalance here. A root reached by a removal is decoded (a
+        // dirty leaf or an interior), so `keys` is its true key list.
+        while let Some(root) = self.root.as_ref().filter(|n| n.len() == 0) {
+            self.root = if root.is_leaf() {
+                None
+            } else {
+                Some(child(root, 0, src)?)
+            };
+        }
+        self.count = self.count.map(|n| {
+            n.checked_sub(removed as i64)
+                .expect("a removed row implies a positive row count")
+        });
+        Ok(())
     }
 
     /// Demote every **clean, persisted** resident leaf to its `Child::OnDisk(page)` reference —
@@ -3275,6 +3316,129 @@ fn underfull(node: &Node, cap: Cap, shape: &LeafShape) -> bool {
     node.payload(cap, shape) < cap.c / 2
 }
 
+/// Both operations shrink a leaf (or leave its size unchanged), so they
+/// share the entire copy-on-write descent and delete rebalance.
+enum LeafRemoval<'a, 'b> {
+    Rows {
+        key: &'a [u8],
+        out: Option<&'a mut Option<Row>>,
+        more: &'a mut dyn Iterator<Item = &'b [u8]>,
+    },
+    Index(&'a mut [IndexEdit]),
+}
+
+fn missing_index_key() -> EngineError {
+    EngineError::data_corrupted("index record disappeared during maintenance")
+}
+
+/// The bounds must be those of the original leaf, even if the first
+/// edit removes an extremum. They keep every new key inside the leaf's
+/// routing fences without reducing its shared prefix (gin.md §5.2).
+fn edit_index_leaf(node: &mut Arc<Node>, edits: &mut [IndexEdit]) -> Result<usize> {
+    let mut slot = node
+        .search(&edits[0].old)
+        .map_err(|_| missing_index_key())?;
+    let last = node.len() - 1;
+    let mut count = 0;
+    let mut replacing = false;
+    for edit in edits.iter_mut() {
+        if count > 0 {
+            if slot == last || node.cmp_key_at(last, &edit.old).is_lt() {
+                break;
+            }
+            slot += 1;
+            if !node.cmp_key_at(slot, &edit.old).is_eq() {
+                let next = node.search(&edit.old).map_err(|_| missing_index_key())?;
+                if next < slot {
+                    return Err(missing_index_key());
+                }
+                slot = next;
+            }
+        }
+        if let Some(new) = &edit.new {
+            debug_assert!(new.len() <= edit.old.len());
+            if node.cmp_key_at(0, new).is_gt() || node.cmp_key_at(last, new).is_lt() {
+                break;
+            }
+            replacing = true;
+        }
+        edit.slot = slot;
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    if !replacing && count == node.len() {
+        *node = Node::new_leaf(Vec::new(), Vec::new(), Vec::new());
+        return Ok(count);
+    }
+    let dirty = node.page.load(Ordering::Relaxed) == 0;
+    if !dirty || Arc::get_mut(node).is_none() {
+        if leaf_lazy::on() && (node.packed.is_some() || (dirty && node.lazy.is_some())) {
+            *node = Arc::new(Node::lazy_copy(node));
+        } else {
+            let (keys, vals, weights) = node.decoded_parts()?;
+            *node = Node::new_leaf(keys, vals, weights);
+        }
+    }
+    let leaf = Arc::get_mut(node).expect("exclusive dirty index leaf");
+    *leaf.sizes_mut() = None;
+    if replacing {
+        leaf.prepare_lazy_slots();
+    }
+    if let Some(lz) = &mut leaf.lazy {
+        lz.row_set_changed();
+    }
+    let mut start = 0;
+    let mut gap = 0;
+    for edit in &mut edits[..count] {
+        shift_index_slots(leaf, start, edit.slot, gap);
+        start = edit.slot + 1;
+        leaf.wsum -= leaf.weights[edit.slot] as usize;
+        if let Some(new) = &mut edit.new {
+            // Index rows contain only a key. No value needs decoding
+            // and its weight is exactly the encoded key length.
+            let dst = edit.slot - gap;
+            leaf.wsum += new.len();
+            leaf.weights[dst] = new.len() as u32;
+            leaf.keys[dst] = std::mem::take(new);
+            if let Some(lz) = &mut leaf.lazy {
+                lz.at[dst] = -1;
+            }
+        } else {
+            gap += 1;
+        }
+    }
+    if gap > 0 {
+        shift_index_slots(leaf, start, last + 1, gap);
+        let n = last + 1 - gap;
+        leaf.weights.truncate(n);
+        leaf.keys.truncate(n);
+        leaf.vals.truncate(n);
+        if let Some(lz) = &mut leaf.lazy {
+            lz.at.truncate(n);
+        }
+    }
+    Ok(count)
+}
+
+/// Move untouched slots at most once regardless of how many deletions
+/// precede them. Every value row is empty on a key-only index.
+fn shift_index_slots(leaf: &mut Node, start: usize, end: usize, gap: usize) {
+    if gap == 0 || start == end {
+        return;
+    }
+    leaf.weights.copy_within(start..end, start - gap);
+    if let Some(lz) = &mut leaf.lazy {
+        lz.at.copy_within(start..end, start - gap);
+    }
+    if !leaf.keys.is_empty() {
+        for i in start..end {
+            leaf.keys[i - gap] = std::mem::take(&mut leaf.keys[i]);
+        }
+    }
+}
+
 /// Recursive delete. Descends to the holding **leaf** (a separator equal to the key routes right and
 /// is never itself deleted — separators may go stale, format.md "Delete"). When the key is absent,
 /// `node` is left untouched and `false` is returned. Otherwise `node` ends up pointing at the
@@ -3287,16 +3451,18 @@ fn underfull(node: &Node, cap: Cap, shape: &LeafShape) -> bool {
 /// the same removal, merge, and split decisions on the same entry lists, so the resulting tree —
 /// its node boundaries, separators, and therefore its serialized bytes — is identical; only the
 /// number of node copies differs.
-fn node_remove<'a>(
+fn node_remove(
     node: &mut Arc<Node>,
-    key: &[u8],
-    mut out: Option<&mut Option<Row>>,
-    more: &mut dyn Iterator<Item = &'a [u8]>,
+    edit: LeafRemoval<'_, '_>,
     src: Option<&dyn LeafSource>,
     cap: Cap,
     shape: &LeafShape,
 ) -> Result<usize> {
     if node.is_leaf() {
+        let (key, mut out, more) = match edit {
+            LeafRemoval::Rows { key, out, more } => (key, out, more),
+            LeafRemoval::Index(edits) => return edit_index_leaf(node, edits),
+        };
         let Ok(i) = node.search(key) else {
             return Ok(0);
         };
@@ -3338,12 +3504,15 @@ fn node_remove<'a>(
         }
         return Ok(count);
     }
-    let i = node.child_slot(key);
+    let i = node.child_slot(match &edit {
+        LeafRemoval::Rows { key, .. } => key,
+        LeafRemoval::Index(edits) => &edits[0].old,
+    });
     if node.page.load(Ordering::Relaxed) == 0
         && let Some(parent) = Arc::get_mut(node)
     {
         let removed = match &mut parent.children[i] {
-            Child::Resident(c) => node_remove(c, key, out, more, src, cap, shape)?,
+            Child::Resident(c) => node_remove(c, edit, src, cap, shape)?,
             Child::OnDisk(page) => {
                 // Fault the untouched leaf; it becomes a resident (rebuilt, dirty) child only when
                 // the key was actually there.
@@ -3356,7 +3525,7 @@ fn node_remove<'a>(
                         )
                     }
                 };
-                let removed = node_remove(&mut c, key, out, more, src, cap, shape)?;
+                let removed = node_remove(&mut c, edit, src, cap, shape)?;
                 if removed != 0 {
                     parent.children[i] = Child::Resident(c);
                 }
@@ -3371,7 +3540,7 @@ fn node_remove<'a>(
     // Shared or published: path-copy. The local `Arc` clone keeps a resident child from looking
     // unique, so the whole remaining path below a shared node is copied too.
     let mut c = child(node, i, src)?;
-    let removed = node_remove(&mut c, key, out, more, src, cap, shape)?;
+    let removed = node_remove(&mut c, edit, src, cap, shape)?;
     if removed == 0 {
         return Ok(0);
     }
