@@ -3160,7 +3160,7 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 	}
 	if b.gin != nil {
 		query := ginBoundQuery(plan.filter, b.gin)
-		entries, pages, slabs, fetches, err := db.ginBoundRows(plan.scope, tableName, b.gin, query, nil, env, meter, mask)
+		entries, pages, slabs, fetches, err := db.ginBoundRows(plan.scope, tableName, b.gin, query, nil, env, meter, mask, false)
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.gist != nil {
@@ -3219,7 +3219,7 @@ func (snap *snapshot) ginKeyColType(store *tableStore, tableName, index string, 
 
 // ginBoundRows materializes the candidates for mutation and nested-loop scans.
 // Streaming SELECT can consume the storage keys directly instead.
-func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool) (out []entry, pages, slabs, fetches int, err error) {
+func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, touchedOnly bool) (out []entry, pages, slabs, fetches int, err error) {
 	snap := db.relationSnap(scope, tableName)
 	store := snap.store(tableName)
 	cand, pages, fullScan, err := snap.ginPostings(tableName, gb, query, queryRow, env, meter)
@@ -3231,17 +3231,23 @@ func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan
 		return entries, p, sl, 0, e
 	}
 	out = make([]entry, 0, len(cand))
+	slots := store.ginSlots(mask, false)
+	var read []bool
+	if touchedOnly {
+		read = mask
+	} // Mutations preserve every stored column.
 	for _, key := range cand {
-		row, ok, n, sl, e := store.GetWithUnits(key, mask)
+		leaf, slot, n, sl, e := slots.locate(key)
+		if e != nil {
+			return nil, 0, 0, 0, e
+		}
+		row, e := leaf.maskedRowAt(slot, read)
 		if e != nil {
 			return nil, 0, 0, 0, e
 		}
 		pages += n
 		slabs += sl
 		fetches++
-		if !ok {
-			return nil, 0, 0, 0, newError(DataCorrupted, "a GIN entry references a stored row")
-		}
 		out = append(out, entry{Key: key, Row: row})
 	}
 	return out, pages, slabs, fetches, nil

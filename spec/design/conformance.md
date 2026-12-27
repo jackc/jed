@@ -733,6 +733,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   **gin_skip** — compare posting intersections with a full scan, then take descending
   key windows through containment, overlap and membership. Adding `AND cardinality(tags) > 0`
   forces a table recheck without changing any of these nonempty matches.
+  **gin_runs** — after deletes, updates and reinserts on variable-width text keys,
+  compare GIN lookups against full scans over `COALESCE(tags, tags)` in memory and
+  on disk. Project a payload and array cardinality in ascending and descending
+  key windows to check that rechecks discard false positives before OFFSET and LIMIT.
   **gin_stats** — compare a bound array with the same predicate over a wrapped
   column before and after ANALYZE. A common tag makes the full posting gather
   expensive for a short prefix and worthwhile for a deep offset. Check both

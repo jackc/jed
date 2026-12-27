@@ -218,7 +218,16 @@ import {
   rowAt,
 } from "./pmap.ts";
 import { rangeElemCmp } from "./range.ts";
-import type { Child, LeafEdits, LeafShape, LeafSizer, PackedLeaf, PNode, Span } from "./pmap.ts";
+import type {
+  ArrayOpKind,
+  Child,
+  LeafEdits,
+  LeafShape,
+  LeafSizer,
+  PackedLeaf,
+  PNode,
+  Span,
+} from "./pmap.ts";
 import {
   arrElems,
   arrSaving,
@@ -10023,22 +10032,58 @@ function paxArrBit(payload: Uint8Array, r: ArrRegion, i: number): number {
 
 // Subtract the region base at the stored width. Two unsigned halves
 // keep even a 64-bit offset exact without allocating a bigint.
-function paxArrContains(payload: Uint8Array, r: ArrRegion, i: number, elem: Uint8Array): boolean {
+function paxArrMatches(
+  payload: Uint8Array,
+  r: ArrRegion,
+  i: number,
+  op: ArrayOpKind,
+  terms: Uint8Array[],
+  offsets: number[],
+): boolean {
   const count = payload[r.counts + i]!;
-  if (count === 0 || count === 255 || elem.length !== r.w) return false;
   const base = r.counts + paxArrN(r);
   const hw = Math.max(0, r.w - 4);
-  const diff = beUintN(elem, hw, r.w - hw) - beUintN(payload, base + hw, r.w - hw);
-  const lo = r.w === 2 ? diff & 0xffff : diff >>> 0;
-  const hi = hw ? (beUintN(elem, 0, hw) - beUintN(payload, base, hw) - Number(diff < 0)) >>> 0 : 0;
+  const baseLo = beUintN(payload, base + hw, r.w - hw);
+  const baseHi = hw ? beUintN(payload, base, hw) : 0;
   const highBits = Math.max(0, r.bits - 32);
-  if (highBits === 0 && hi !== 0) return false;
-  let bit = paxArrBit(payload, r, i);
-  for (let e = 0; e < count; e++, bit += r.bits) {
-    if (getBitsN(payload, bit + highBits, r.bits - highBits) !== lo) continue;
-    if (highBits === 0 || getBitsN(payload, bit, highBits) === hi) return true;
+  const lowBits = r.bits - highBits;
+  const start = paxArrBit(payload, r, i);
+  const probe = op === "colContainsK" || (op === "overlaps" && terms.length === 1);
+  for (let j = 0; j < terms.length; j++) {
+    const elem = terms[j]!;
+    const diff = beUintN(elem, hw, r.w - hw) - baseLo;
+    const lo = r.w === 2 ? diff & 0xffff : diff >>> 0;
+    const hi = hw ? (beUintN(elem, 0, hw) - baseHi - Number(diff < 0)) >>> 0 : 0;
+    if (!probe) {
+      offsets[2 * j] = lo;
+      offsets[2 * j + 1] = hi;
+      continue;
+    }
+    // Every term must occur for @> or a single-term &&. A duplicate
+    // term may use the same position as its first occurrence.
+    let found = false;
+    let bit = start;
+    for (let e = 0; e < count; e++, bit += r.bits) {
+      if (getBitsN(payload, bit + highBits, lowBits) !== lo) continue;
+      if ((highBits ? getBitsN(payload, bit, highBits) : 0) !== hi) continue;
+      found = true;
+      break;
+    }
+    if (!found) return false;
   }
-  return false;
+  if (probe) return true;
+  // Walk the packed elements just once. For <@ every stored element
+  // must be among the query offsets. For && one match is enough.
+  let bit = start;
+  for (let e = 0; e < count; e++, bit += r.bits) {
+    const lo = getBitsN(payload, bit + highBits, lowBits);
+    const hi = highBits ? getBitsN(payload, bit, highBits) : 0;
+    let j = 0;
+    while (j < terms.length && (offsets[2 * j] !== lo || offsets[2 * j + 1] !== hi)) j++;
+    if (op === "overlaps" && j < terms.length) return true;
+    if (op === "kContainsCol" && j === terms.length) return false;
+  }
+  return op === "kContainsCol";
 }
 
 // paxArrSpan is packed-array value i in its plain tagged form (NULL = empty), decoded alone into a
@@ -10512,9 +10557,9 @@ export function decodeLeafNode(
       const r = regions[c]!;
       return r.kind === "arr" ? r.counts : undefined;
     },
-    arrayContains(i, c, element) {
+    arrayMatches(i, c, op, terms, offsets) {
       const r = regions[c]!;
-      return r.kind === "arr" && paxArrContains(payload, r, i, element);
+      return r.kind === "arr" && paxArrMatches(payload, r, i, op, terms, offsets);
     },
     fixedNullCount(c, first, end) {
       const reg = regions[c]!;

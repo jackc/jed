@@ -32,10 +32,116 @@ pub(crate) fn rebase_rows_masked(meter: &mut Meter, rows: &[Row], mask: &[bool])
 #[derive(Default)]
 struct StreamingActual {
     visited: usize,
+    unmaterialized: usize,
     kept: usize,
     filter: i64,
     distinct: i64,
     output: i64,
+}
+
+/// Recheck each posting on its table leaf. Delay reading projection
+/// columns until a row survives, sharing any value the filter decoded.
+/// DISTINCT keeps the ordinary streaming evaluator and its deduplication.
+#[allow(clippy::too_many_arguments)]
+fn stream_gin_rows(
+    store: &TableStore,
+    keys: Vec<access_path::PostingKey>,
+    plan: &SelectPlan,
+    env: &EvalEnv,
+    meter: &mut Meter,
+    offset: i64,
+    passed: &mut i64,
+    seen: &mut StreamDedup,
+    out: &mut Vec<Row>,
+    actual: &mut StreamingActual,
+) -> Result<()> {
+    let mask = &plan.rel_masks[0];
+    let types = store.col_types();
+    let mut slots = store.gin_slots(mask, plan.phys.pk_reverse);
+    enum Read<'a> {
+        Column(usize),
+        Length(span_filter::ArrayLength),
+        Expr(&'a RExpr),
+    }
+    let filter = plan
+        .filter
+        .get()
+        .filter(|_| !plan.distinct && plan.distinct_on == 0)
+        .map(|expr| LaneFilter::compile(expr, types, mask, env));
+    let mut projection = Vec::with_capacity(plan.projections.len());
+    let mut expr_cols = Vec::new();
+    if filter.is_some() {
+        let mut reads = vec![false; mask.len()];
+        for expr in &plan.projections {
+            projection.push(match expr {
+                RExpr::Column(c) if *c < types.len() => Read::Column(*c),
+                RExpr::ArrayFunc {
+                    func: ArrayFunc::Cardinality,
+                    args,
+                    ..
+                } if let [RExpr::Column(c)] = args.as_slice()
+                    && *c < types.len() =>
+                {
+                    Read::Length(span_filter::ArrayLength::new(*c, &types[*c]))
+                }
+                _ => {
+                    collect_touched(expr, 0, &mut reads);
+                    Read::Expr(expr)
+                }
+            });
+        }
+        expr_cols.extend((0..reads.len()).filter(|&c| reads[c] && mask[c]));
+    }
+    let mut scratch = ScratchRow::new(mask.len());
+    for key in keys {
+        meter.checkpoint()?;
+        let (leaf, i, pages, slabs) = slots.locate(&key)?;
+        meter.charge_fetch_block(pages, slabs, 1);
+        let Some(filter) = &filter else {
+            let row = leaf.row_at_masked(i, mask)?;
+            if !process_streaming_row(
+                store, &row, plan, env, meter, offset, passed, seen, out, actual, true, None,
+            )? {
+                break;
+            }
+            continue;
+        };
+        actual.visited += 1;
+        meter.charge(COSTS.storage_row_read);
+        let before = meter.accrued;
+        let keep = filter.keep(leaf, i, &mut scratch, env, meter)?;
+        actual.filter += meter.accrued - before;
+        if keep {
+            actual.kept += 1;
+            *passed += 1;
+            if *passed > offset {
+                let before = meter.accrued;
+                meter.charge(COSTS.row_produced);
+                for &c in &expr_cols {
+                    scratch.ensure(leaf, i, c)?;
+                }
+                let mut row = Vec::with_capacity(projection.len());
+                for read in &mut projection {
+                    row.push(match read {
+                        Read::Column(c) => {
+                            meter.guard()?;
+                            scratch.read(leaf, i, *c)?
+                        }
+                        Read::Length(len) => len.read(leaf, i, &mut scratch, meter)?,
+                        Read::Expr(expr) => expr.eval(&scratch.vals, env, meter)?,
+                    });
+                }
+                actual.output += meter.accrued - before;
+                meter.admit_row(&row)?;
+                out.push(row);
+            }
+        }
+        actual.unmaterialized += usize::from(!scratch.materialized());
+        if plan.limit.is_some_and(|n| out.len() as i64 >= n) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// A GIN bound proves the entire filter only for these lossless integer
@@ -67,17 +173,7 @@ pub(super) fn gin_integer_cover(
     {
         return None;
     }
-    let integer = |expr: &RExpr| {
-        let index = match expr {
-            RExpr::ConstInt(..) | RExpr::ConstNull => return true,
-            RExpr::Param(i) => *i,
-            _ => match plain_parameter_cast(expr) {
-                Some((i, target)) if target.is_integer() => i,
-                _ => return false,
-            },
-        };
-        params.is_none_or(|p| matches!(p.get(index), Some(Value::Int(_) | Value::Null)))
-    };
+    let integer = |expr: &RExpr| span_filter::integer_operand(expr, params);
     let exact = match (gb.strategy, plan.filter.get()?) {
         (GinStrategy::Member, RExpr::Quantified { .. }) => integer(operand),
         (GinStrategy::Contains | GinStrategy::Overlaps, RExpr::ArrayFunc { .. }) => match operand {
@@ -552,21 +648,19 @@ impl Engine {
                                 break;
                             }
                         }
-                    } else if can_pull {
-                        for key in keys {
-                            meter.checkpoint()?;
-                            let (row, pages, slabs) =
-                                store.get_with_units_touched(&key, &plan.rel_masks[0])?;
-                            meter.charge_fetch_block(pages, slabs, 1);
-                            let row = row.ok_or_else(|| {
-                                crate::error::EngineError::data_corrupted(
-                                    "a GIN entry references a stored row",
-                                )
-                            })?;
-                            if !visit(&row, meter, true)? {
-                                break;
-                            }
-                        }
+                    } else if can_pull && !keys.is_empty() {
+                        stream_gin_rows(
+                            store,
+                            keys,
+                            plan,
+                            env,
+                            meter,
+                            offset,
+                            &mut passed,
+                            &mut seen,
+                            &mut out,
+                            &mut actual,
+                        )?;
                     }
                 } else {
                     // Empty containment and similar full-scan fallbacks
@@ -650,7 +744,7 @@ impl Engine {
             let materialized = if gin_covering {
                 0
             } else {
-                actual.visited as i64
+                (actual.visited - actual.unmaterialized) as i64
             };
             log.record(label, actual.visited as i64, materialized, -1);
         }
@@ -3127,6 +3221,7 @@ impl Engine {
                         &env,
                         meter,
                         &plan.rel_masks[ri],
+                        false,
                     )?;
                     // SELECT discards the storage keys (UPDATE/DELETE keep them — gin.md §6).
                     (pairs.into_iter().map(|(_, v)| v).collect(), units)

@@ -1457,6 +1457,8 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	// The covering GIN path supplies a single scratch row containing only
 	// the proven result key. Projection and result admission stay shared.
 	var ginKey storedRow
+	var gin *ginReader
+	var ginMaterialized int64
 	// visitRow runs one scanned row through the pipeline; at is its read-ahead window index, or -1.
 	visitRow := func(row storedRow, guarded bool, at int) (bool, error) {
 		if !guarded {
@@ -1468,7 +1470,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		meter.Charge(costs.StorageRowRead)
 		// Materialize the touched columns if the lazy load left them unfetched
 		// (large-values.md §14) — a fresh copy only when needed (resolveColumns).
-		if ginKey == nil {
+		if ginKey == nil && gin == nil {
 			var err error
 			row, err = store.resolveColumns(row, plan.relMasks[0])
 			if err != nil {
@@ -1480,7 +1482,13 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 				ra.setRow(ra.filter, at, env, meter)
 			}
 			before := meter.Accrued
-			v, err := plan.filter.evalFilter(row, filterEnv, meter)
+			var v bool
+			var err error
+			if gin != nil {
+				v, err = gin.filter.keep(gin.n, gin.slot, gin.scratch, filterEnv, meter)
+			} else {
+				v, err = plan.filter.evalFilter(row, filterEnv, meter)
+			}
 			filterWork += meter.Accrued - before
 			if err != nil {
 				return false, err
@@ -1549,12 +1557,18 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 				ra.setRow(ra.project, at, env, meter)
 			}
 			projected := make([]Value, len(plan.projections))
-			for i, p := range plan.projections {
-				v, err := p.eval(row, projectEnv, meter)
-				if err != nil {
+			if gin != nil {
+				if err := gin.project(plan.projections, projected, projectEnv, meter); err != nil {
 					return false, err
 				}
-				projected[i] = v
+			} else {
+				for i, p := range plan.projections {
+					v, err := p.eval(row, projectEnv, meter)
+					if err != nil {
+						return false, err
+					}
+					projected[i] = v
+				}
 			}
 			outputWork += meter.Accrued - before
 			if err := meter.admitRow(projected); err != nil { // the buffered result collector (memory.md §5.1)
@@ -1799,6 +1813,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		var err error
 		var pk int
 		var pkType scalarType
+		var slots *ginSlots
 		if sb.gin != nil {
 			var query *rExpr
 			if plan.filter != nil {
@@ -1813,6 +1828,11 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 					pk = t.PK[0]
 					pkType = t.Columns[pk].Type.Scalar
 					ginKey = make(storedRow, len(t.Columns))
+				} else {
+					slots = store.ginSlots(plan.relMasks[0], plan.phys.pkReverse)
+					if !plan.distinct && plan.distinctOn == 0 && plan.filter != nil {
+						gin = newGinReader(plan, store.colTypes, filterEnv)
+					}
 				}
 			}
 		} else {
@@ -1847,6 +1867,20 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 					}
 					ginKey[pk] = IntValue(decodeInt(pkType, e.Key))
 					row = ginKey
+				} else if slots != nil {
+					leaf, slot, n, sl, err := slots.locate(e.Key)
+					if err != nil {
+						return selectResult{}, err
+					}
+					if gin != nil {
+						gin.n, gin.slot = leaf, slot
+					} else {
+						row, err = leaf.rowAt(slot)
+						if err != nil {
+							return selectResult{}, err
+						}
+					}
+					meter.Charge(costs.PageRead*int64(n) + costs.ValueDecompress*int64(sl) + costs.IndexFetch)
 				} else if row == nil {
 					var ok bool
 					var n, sl int
@@ -1860,6 +1894,9 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 					meter.Charge(costs.PageRead*int64(n) + costs.ValueDecompress*int64(sl) + costs.IndexFetch)
 				}
 				more, err := visitRow(row, true, -1)
+				if db.paths != nil && gin != nil && gin.materialized() {
+					ginMaterialized++
+				}
 				if err != nil {
 					return selectResult{}, err
 				}
@@ -1872,7 +1909,9 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	if db.paths != nil {
 		if ginKey != nil {
 			db.paths.add("scan/covering", scanned, 0, -1)
-		} else if sb != nil && (sb.index != nil || sb.indexSet != nil) {
+		} else if gin != nil {
+			db.paths.add("scan/index", scanned, ginMaterialized, -1)
+		} else if sb != nil && (sb.index != nil || sb.indexSet != nil || sb.gin != nil) {
 			db.paths.add("scan/index", scanned, scanned, -1)
 		} else {
 			db.paths.add("scan/stream", scanned, -1, -1)
@@ -2990,7 +3029,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		} else if access := plan.accessPredicate(); access != nil {
 			query = ginBoundQuery(access, sb.gin)
 		}
-		entries, pages, sl, f, err := db.ginBoundRows(rel.db, rel.tableName, sb.gin, query, left, env, meter, plan.relMasks[ri])
+		entries, pages, sl, f, err := db.ginBoundRows(rel.db, rel.tableName, sb.gin, query, left, env, meter, plan.relMasks[ri], true)
 		if err != nil {
 			return nil, err
 		}

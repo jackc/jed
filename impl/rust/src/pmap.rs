@@ -998,10 +998,14 @@ impl Node {
         }
     }
 
-    /// Full cardinality and first-match result for a packed array.
-    pub(crate) fn integer_array_probe(&self, i: usize, c: usize, key: &[u8]) -> Option<(u8, bool)> {
+    /// Encoded elements of a present packed array.
+    pub(crate) fn integer_array(
+        &self,
+        i: usize,
+        c: usize,
+    ) -> Option<impl ExactSizeIterator<Item = u64> + Clone + '_> {
         let (p, at) = self.stored(i)?;
-        p.integer_array_probe(c, at, key)
+        p.integer_array(c, at)
     }
 
     /// The stored bytes of column `c` of row `i`, borrowed from a Packed leaf's page (Track A4):

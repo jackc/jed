@@ -638,6 +638,26 @@ func (a *arrAcc) add(it dictItem, w int) {
 	}
 }
 
+// addPacked computes exactly the same facts for a surviving slot
+// without rebuilding its tagged array during leaf size measurement.
+func (a *arrAcc) addPacked(r *lazyRegion, at int) {
+	switch count := r.raw[at]; count {
+	case 255:
+		a.nulls++
+	case 0:
+		a.empties++
+	default:
+		a.arrays++
+		a.elems += int(count)
+		w, base, bw, data, bit := r.arrElems(at)
+		mask := ^uint64(0) >> (64 - 8*w)
+		for range count {
+			a.r.add((base + getBits(data, bit, bw)) & mask)
+			bit += bw
+		}
+	}
+}
+
 // remove takes out one value add was given; false when the facts cannot be kept exact (the value
 // made the region untypable, or held an end of the element range).
 func (a *arrAcc) remove(it dictItem, w int) bool {

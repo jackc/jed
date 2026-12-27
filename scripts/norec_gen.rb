@@ -343,7 +343,7 @@
 #              Compare covered key windows for @>, && and = ANY with a forced table recheck.
 #   gin_runs — GIN posting runs under churn (gin.md §4.5): a scattered load then DELETE/UPDATE/INSERT
 #              batches; `@>` / `&&` / `= ANY` through the maintained runs vs `<@` full scans, against
-#              by-construction counts and sums.
+#              by-construction counts and sums. Check non-covering windows after rechecks, too.
 #   gin_text — GIN over text[] (gin.md §4.2): `tags @> Q` / `k = ANY(tags)` gather through each element's
 #              C text key cut at 128 bytes (long elements sharing a prefix share a term); the
 #              equivalent `Q <@ COALESCE(tags, tags)` / `ARRAY[k] <@ COALESCE(tags, tags)` are NOT GIN-accelerated (full scan). Both
@@ -459,6 +459,7 @@ CORES = {
 # Scenarios whose optimization runs only on a file-backed database. Their files also run in the disk
 # mode. Grouped folds also run with a tiny work_mem to force every spill-capable structure to spill.
 DISK_SCENARIOS = {
+  "gin_runs" => [{}],
   "unnest_fold" => [{}],
   "late_join" => [{}],
   "group_batch" => [{}],
@@ -747,7 +748,10 @@ GIN_JSONPATH_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_s
 GIN_RUNS_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_any_eq
                   query.gin_mutation dml.insert dml.insert_multi_row dml.update dml.delete query.select
                   query.aggregates query.logical_connectives types.i32 types.text types.array
-                  func.array_containment func.array_quantified expr.arithmetic cast.operator].freeze
+                  func.array_containment func.array_quantified expr.arithmetic cast.operator
+                  query.gin_array_eq query.gin_contained query.order_by query.order_by_pk_scan
+                  query.limit query.offset query.bounded_limit_streaming query.where_eq
+                  func.array expr.coalesce resource.cost_limit].freeze
 GIN_EQ_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_array_eq dml.insert
                 dml.insert_multi_row query.select query.order_by query.where_eq types.i32
                 types.array].freeze
@@ -4795,6 +4799,25 @@ def gen_gin_runs(seed)
   pair.call("&& {#{t2},#{t3}}", "tags && '{#{t2},#{t3}}'::i32[]", "'{#{t2}}'::i32[] <@ COALESCE(tags, tags) OR '{#{t3}}'::i32[] <@ COALESCE(tags, tags)",
             agg.call(->(t) { t.include?(t2) || t.include?(t3) }))
   pair.call("#{t3} = ANY", "#{t3} = ANY(tags)", "'{#{t3}}'::i32[] <@ COALESCE(tags, tags)", agg.call(->(t) { t.include?(t3) }))
+
+  # Project non-key data from the fetched slot. Equality must reject longer
+  # arrays, and contained-by must reject candidates sharing just one term.
+  single = tags.fetch(back.first)
+  common = tags.values.select { |t| t.size == 2 }.tally.max_by(&:last).first
+  [
+    ["&&", common, "ASC", ->(t) { !(t & common).empty? }],
+    ["<@", common, "DESC", ->(t) { (t - common).empty? }],
+    ["=", single, "ASC", ->(t) { t == single }]
+  ].each do |op, terms, direction, matches|
+    hits = tags.keys.select { |i| matches.call(tags.fetch(i)) }.sort_by(&key)
+    hits.reverse! if direction == "DESC"
+    offset = rng.rand(0..hits.size / 2)
+    expected = hits.drop(offset).first(11).flat_map { |i| [i.to_s, tags.fetch(i).size.to_s] }
+    ["tags", "COALESCE(tags, tags)"].each do |col|
+      out << "# max_cost: 1000000"
+      q(out, "II", "SELECT n, cardinality(tags) FROM t WHERE #{col} #{op} '{#{terms.join(',')}}'::i32[] ORDER BY id #{direction} LIMIT 11 OFFSET #{offset}", expected)
+    end
+  end
   out.join("\n") + "\n"
 end
 

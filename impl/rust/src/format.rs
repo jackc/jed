@@ -341,11 +341,11 @@ use leaf_compact::leaf_saving;
 use leaf_compact::{
     ArrAcc, DictAcc, ForFacts, Item, LEAF_FLAG_FIXED_KEY, LEAF_FLAG_PREFIX, REGION_ARR,
     REGION_BITS, REGION_DICT, REGION_FOR, TAG_INLINE_BARE, arr_bits, arr_elem_width, arr_elems,
-    arr_saving, be_uint, bit_eligible, bits_saving, dict_saving, for_kind1_saving, for_width,
-    get_bits, leaf_prefix_len, put_be_uint, put_bits, span_item,
+    arr_saving, bit_eligible, bits_saving, dict_saving, for_kind1_saving, for_width, get_bits,
+    leaf_prefix_len, put_be_uint, put_bits, span_item,
 };
 pub(crate) use leaf_compact::{
-    DistinctGroup, LeafScan, LeafShape, LeafSizes, SplitFacts, index_shape, leaf_base,
+    DistinctGroup, LeafScan, LeafShape, LeafSizes, SplitFacts, be_uint, index_shape, leaf_base,
     leaf_prefix_saving, string_payload,
 };
 #[cfg(test)]
@@ -7767,9 +7767,13 @@ impl PackedLeaf {
         Some(&self.payload()[counts..counts + self.n])
     }
 
-    /// Probe one encoded element without rebuilding a kind-4 body. NULL
-    /// stays on the normal nullness path, which has no traversal charge.
-    pub(crate) fn integer_array_probe(&self, c: usize, i: usize, key: &[u8]) -> Option<(u8, bool)> {
+    /// Encoded elements without rebuilding a kind-4 body. NULL stays on
+    /// the normal nullness path, which has no traversal charge.
+    pub(crate) fn integer_array(
+        &self,
+        c: usize,
+        i: usize,
+    ) -> Option<impl ExactSizeIterator<Item = u64> + Clone + '_> {
         let n = self.integer_array_counts(c)?[i];
         let RegionDir::Arr {
             width,
@@ -7781,16 +7785,18 @@ impl PackedLeaf {
         else {
             return None;
         };
-        if n == u8::MAX || key.len() != width {
+        if n == u8::MAX {
             return None;
         }
         // arr_span writes only the low 'width' bytes of base + offset.
-        let offset = be_uint(key).wrapping_sub(base) & (u64::MAX >> (64 - 8 * width));
+        let mask = u64::MAX >> (64 - 8 * width);
         let payload = self.payload();
         let first = self.dirs.arr_first_bit(payload, c, i);
-        let found =
-            (0..n as usize).any(|j| get_bits(&payload[data..], first + j * bits, bits) == offset);
-        Some((n, found))
+        let offsets = &payload[data..];
+        Some(
+            (0..n as usize)
+                .map(move |j| base.wrapping_add(get_bits(offsets, first + j * bits, bits)) & mask),
+        )
     }
 
     /// Count only bits in the requested span. The first and last byte

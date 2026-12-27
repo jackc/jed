@@ -184,18 +184,17 @@ type spanAtom struct {
 	// the constant's non-NULL element bodies (encoded exactly as
 	// stored), kHasNull whether it has a NULL element. base is the operator charge plus the constant
 	// operand's replayed charge.
-	text      bool
-	k         []byte
-	kWidth    int
-	kCount    int64
-	op        arrayOpKind
-	elem      elemCodec
-	kElems    [][]byte
-	kHasNull  bool
-	singleton bool   // one fixed-width term for packed membership
-	word      uint64 // encoded element, before subtracting the page base
-	base      int64
-	spans     [][2]int
+	text     bool
+	k        []byte
+	kWidth   int
+	kCount   int64
+	op       arrayOpKind
+	elem     elemCodec
+	kElems   [][]byte
+	kHasNull bool
+	words    []uint64 // non-NULL packed query elements before subtracting the page base
+	base     int64
+	spans    [][2]int
 }
 
 // compileSpanPred compiles filter for a lane over a single base relation whose column types are
@@ -334,7 +333,7 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 		m.Charge(costs.OperatorEval)
 		return n.colIsNull(i, a.col) != a.negated, true, nil
 	}
-	if a.singleton {
+	if a.words != nil {
 		if pk, at := n.stored(i); pk != nil {
 			if r := pk.dirs.regions[a.col].lazy; r != nil && r.kind == regionArr {
 				if err := m.Guard(); err != nil {
@@ -345,11 +344,11 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 					m.Charge(a.base)
 					return false, true, nil
 				}
-				m.Charge(a.base + arrayTraversal(int64(count), 1))
+				m.Charge(a.base + arrayTraversal(int64(count), a.kCount))
 				if err := m.Guard(); err != nil {
 					return false, false, err
 				}
-				return r.arrContainsWord(at, count, a.word), true, nil
+				return a.matchesPacked(r, at, count), true, nil
 			}
 		}
 	}
@@ -547,10 +546,63 @@ func arrayElementSpans(body []byte, elem elemCodec, spans *[][2]int) (count int,
 	return n, anyNull, pos == len(body)
 }
 
+// A packed region has no NULL elements. For contained-by and overlap,
+// walk its elements just once. For contains, test each required term.
+func (a *spanAtom) matchesPacked(r *lazyRegion, at int, count byte) bool {
+	if a.op == arrayColContainsK {
+		if a.kHasNull {
+			return false
+		}
+		for _, word := range a.words {
+			if !r.arrContainsWord(at, count, word) {
+				return false
+			}
+		}
+		return true
+	}
+	if a.op == arrayOverlaps && len(a.words) == 1 {
+		return r.arrContainsWord(at, count, a.words[0])
+	}
+	w, base, bw, data, bit := r.arrElems(at)
+	mask := ^uint64(0) >> (64 - 8*w)
+	for range count {
+		word := (base + getBits(data, bit, bw)) & mask
+		found := false
+		for _, k := range a.words {
+			if word == k {
+				found = true
+				break
+			}
+		}
+		if found && a.op == arrayOverlaps {
+			return true
+		}
+		if !found && a.op == arrayKContainsCol {
+			return false
+		}
+		bit += bw
+	}
+	return a.op == arrayKContainsCol
+}
+
+// An optional parameter frame allows the planner to check just the
+// shape, without specializing a plan to the current bindings.
+func simpleIntegerOperand(e *rExpr, params []Value) bool {
+	if e.kind == reConstInt || e.kind == reConstNull {
+		return true
+	}
+	if plainParameterCast(e) && e.result.IsInteger() {
+		e = e.operand
+	}
+	return e.kind == reParam && (params == nil || e.index < len(params) &&
+		(params[e.index].kind == ValInt || params[e.index].IsNull()))
+}
+
 // constantOperand evaluates a row-independent constant operand once: its value and the charge the
 // evaluator accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea /
 // host / numeric / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of those —
-// including a built-in integer cast on an integer binding. Failed casts stay on the row path.
+// including an integer binding with a built-in cast and one integer addition or subtraction.
+// Failed conversions or arithmetic stay on the row path.
 func constantOperand(e *rExpr, env *evalEnv) (Value, int64, bool) {
 	literal := func(e *rExpr) bool {
 		switch e.kind {
@@ -564,12 +616,15 @@ func constantOperand(e *rExpr, env *evalEnv) (Value, int64, bool) {
 			return Value{}, 0, false
 		}
 		for _, el := range e.sargs {
-			if plainParameterCast(el) && el.result.IsInteger() && env != nil && el.operand.index < len(env.params) && env.params[el.operand.index].kind == ValInt {
+			if literal(el) || env != nil && simpleIntegerOperand(el, env.params) {
 				continue
 			}
-			if !literal(el) {
-				return Value{}, 0, false
+			if env != nil && el.kind == reArith && el.kreg == nil &&
+				el.result.IsInteger() && (el.op == opAdd || el.op == opSub) &&
+				simpleIntegerOperand(el.lhs, env.params) && simpleIntegerOperand(el.rhs, env.params) {
+				continue
 			}
+			return Value{}, 0, false
 		}
 	} else if !literal(e) {
 		return Value{}, 0, false
@@ -750,9 +805,11 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 			}
 			a.kElems = append(a.kElems, encodeValue(*t.Elem, v)[1:])
 		}
-		if elem.width != 0 && op != arrayKContainsCol && len(a.kElems) == 1 && !a.kHasNull {
-			a.singleton = true
-			a.word = beUint(a.kElems[0])
+		if arrElemWidthOf(t) != 0 {
+			a.words = make([]uint64, len(a.kElems))
+			for i, k := range a.kElems {
+				a.words[i] = beUint(k)
+			}
 		}
 		return a
 	}

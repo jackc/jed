@@ -32,6 +32,8 @@ cases = {
   "int_array_cardinality_mixed" => [3, 400],
   "control_win_spool" => [3, 17],
   "gin_overlaps" => [5, 240],
+  "gin_overlaps_recheck" => [5, 240],
+  "gin_overlaps_window" => [5, 240],
   "control_textpred_mixed" => [3, 100],
   "derived_pushdown_pk_residual" => [2, 32]
 }

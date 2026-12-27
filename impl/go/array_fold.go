@@ -9,6 +9,22 @@ type arrayLength struct {
 	value      Value
 }
 
+func cardinalityReader(op *rExpr, cols []colType, mask []bool) *arrayLength {
+	if op == nil || op.kind != reArrayFunc || op.afunc != afCardinality || len(op.sargs) != 1 || op.sargs[0].kind != reColumn {
+		return nil
+	}
+	arg := op.sargs[0]
+	col := arg.index
+	if arg.level != 0 || col < 0 || col >= len(cols) || !mask[col] {
+		return nil
+	}
+	elem, ok := arraySpanCodec(cols[col].Elem)
+	if !ok {
+		return nil
+	}
+	return &arrayLength{col: col, elem: elem}
+}
+
 func cardinalityReaders(specs []aggSpec, cols []colType, mask []bool) []*arrayLength {
 	var readers []*arrayLength
 	for s, spec := range specs {
@@ -17,30 +33,21 @@ func cardinalityReaders(specs []aggSpec, cols []colType, mask []bool) []*arrayLe
 		default:
 			continue
 		}
-		op := spec.operand
-		if op == nil || op.kind != reArrayFunc || op.afunc != afCardinality || len(op.sargs) != 1 || op.sargs[0].kind != reColumn {
-			continue
-		}
-		arg := op.sargs[0]
-		col := arg.index
-		if arg.level != 0 || col < 0 || col >= len(cols) || !mask[col] {
-			continue
-		}
-		elem, ok := arraySpanCodec(cols[col].Elem)
-		if !ok {
+		reader := cardinalityReader(spec.operand, cols, mask)
+		if reader == nil {
 			continue
 		}
 		if readers == nil {
 			readers = make([]*arrayLength, len(specs))
 		}
 		for _, r := range readers[:s] {
-			if r != nil && r.col == col {
+			if r != nil && r.col == reader.col {
 				readers[s] = r
 				break
 			}
 		}
 		if readers[s] == nil {
-			readers[s] = &arrayLength{col: col, elem: elem}
+			readers[s] = reader
 		}
 	}
 	return readers

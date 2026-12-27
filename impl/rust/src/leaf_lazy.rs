@@ -466,6 +466,7 @@ fn item_acc_of(view: &LazyView<'_>, shape: &LeafShape, cap: Cap, j: usize) -> Co
         RegionDir::Dict { ends, body, codes } if ic.arr_w == 0 => Some((*ends, *body, *codes)),
         _ => None,
     };
+    let packed = base.integer_array_counts(ic.col);
     let mut acc = ColAcc::default();
     let mut counts = [0usize; 256];
     let mut items = Vec::new();
@@ -476,6 +477,24 @@ fn item_acc_of(view: &LazyView<'_>, shape: &LeafShape, cap: Cap, j: usize) -> Co
             acc.add(ic, &items[j], |p| Cow::Owned(p.to_vec()));
         } else if let Some((_, _, codes)) = dict {
             counts[payload[codes + at as usize] as usize] += 1;
+        } else if let Some(counts) = packed {
+            // A deletion may remove either end of the element range.
+            // Measure the surviving offsets without reconstructing spans.
+            let arr = &mut acc.f.arr;
+            match counts[at as usize] {
+                u8::MAX => {}
+                0 => arr.empties += 1,
+                n => {
+                    arr.arrays += 1;
+                    arr.elems += n as usize;
+                    for value in base
+                        .integer_array(ic.col, at as usize)
+                        .expect("present array")
+                    {
+                        arr.r.add(value);
+                    }
+                }
+            }
         } else {
             let span = base.stored_span(ic.col, at as usize);
             let it = span_item(ty, &span);

@@ -1,0 +1,115 @@
+# A non-covering GIN scan (gin.md §6) must fetch the right table slot for
+# both the recheck and the projection. The five-digit prefix orders keys by
+# n, while the suffix varies their width. Dense posting runs have scattered
+# false positives and the sparse term 99 skips whole table leaves.
+# requires: ddl.create_table, ddl.primary_key, ddl.gin_index, dml.insert, dml.insert_select, dml.insert_multi_row, dml.delete, query.select, query.set_returning, query.gin_scan, query.gin_any_eq, query.gin_array_eq, query.gin_contained, query.gin_mutation, query.where_eq, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.bounded_limit_streaming, types.i64, types.text, types.array, expr.text_concat, expr.arithmetic, expr.case, cast.operator, func.array, func.array_containment, func.array_quantified, harness.params, resource.cost_limit
+
+statement ok
+CREATE TABLE docs (id text PRIMARY KEY, n bigint, tags bigint[])
+
+statement ok
+INSERT INTO docs
+SELECT (10000 + g)::text || (g % 17)::text, g,
+       ARRAY[(CASE WHEN g % 257 = 0 THEN 99 ELSE -7 + g % 2 END)::bigint, (3 + g % 3)::bigint]
+FROM generate_series(1, 2048) g
+
+statement ok
+INSERT INTO docs VALUES
+  ('z0', 2049, '{-7,NULL}'), ('z1', 2050, '{3,-7}'), ('z2', 2051, '{-7,-7}'),
+  ('z3', 2052, '{}'), ('z4', 2053, NULL), ('z5', 2054, '{NULL}')
+
+statement ok
+CREATE INDEX docs_tags ON docs USING gin (tags)
+
+# Contained-by accepts the empty array, either order and repeated elements.
+# A NULL element in the stored array can never be contained.
+# params: -7, 2, NULL
+# max_cost: 500000
+query II nosort
+SELECT n, cardinality(tags) FROM docs
+WHERE tags <@ ARRAY[$1::bigint, $2::bigint + 1, $1::bigint, $3::bigint]
+ORDER BY id DESC LIMIT 4
+----
+2052
+0
+2051
+2
+2050
+2
+2046
+2
+
+# Only multiples of six qualify in the generated range, except 1542
+# where the rare term replaced -7. OFFSET counts rechecked rows.
+# params: -7, 2
+# max_cost: 500000
+query II nosort
+SELECT n, cardinality(tags) FROM docs
+WHERE tags <@ ARRAY[$1::bigint, $2::bigint + 1]
+ORDER BY id LIMIT 3 OFFSET 255
+----
+1536
+2
+1548
+2
+1554
+2
+
+# The reversed pair at z1 has both postings and fails equality.
+# max_cost: 500000
+query II nosort
+SELECT n, cardinality(tags) FROM docs
+WHERE tags = ARRAY[-7::bigint, 3::bigint] ORDER BY id DESC LIMIT 3
+----
+2046
+2
+2040
+2
+2034
+2
+
+# max_cost: 500000
+query II nosort
+SELECT n, cardinality(tags) FROM docs
+WHERE 99::bigint = ANY(tags) ORDER BY id LIMIT 3 OFFSET 2
+----
+771
+2
+1028
+2
+1285
+2
+
+# Skip the first hit, then evaluate expressions over both the predicate
+# column and a separate payload column. Both use the current slot.
+# max_cost: 500000
+query II nosort
+SELECT n + 1, n + cardinality(tags) FROM docs
+WHERE tags && ARRAY[99::bigint, 99::bigint] ORDER BY id LIMIT 2 OFFSET 1
+----
+515
+516
+772
+773
+
+# Delete the element maxima, then the exact pairs. The reversed pair
+# must survive both passes and remain reachable through its postings.
+# max_cost: 500000
+statement ok
+DELETE FROM docs WHERE tags @> ARRAY[99::bigint]
+
+# max_cost: 500000
+statement ok
+DELETE FROM docs WHERE tags = ARRAY[-7::bigint, 3::bigint]
+
+# max_cost: 500000
+query II nosort
+SELECT n, cardinality(tags) FROM docs
+WHERE tags <@ ARRAY[-7::bigint, 3::bigint] ORDER BY id
+----
+2050
+2
+2051
+2
+2052
+0

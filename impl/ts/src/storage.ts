@@ -548,15 +548,23 @@ export class TableStore {
 
   // A single leaf hint per index walk. Only an exact hit can avoid
   // another descent in this snapshot. Logical point costs stay unchanged.
-  indexSlots() {
+  indexSlots(order?: "asc" | "desc", missing = "an index entry references a stored row") {
     const src = this.leafSrc();
     const rows = this.rows;
     let prev: PNode | null = null;
     let misses = 0;
     return function* (key: Uint8Array): Steps<{ leaf: PNode; index: number }> {
       // On scattered keys, skip redundant searches after two misses
-      // and probe again in the next 32-entry window.
-      if (misses < 2 && prev) {
+      // and probe again in the next 32-entry window. On a monotonic
+      // posting walk a key past the far edge cannot be on this leaf.
+      if (
+        prev &&
+        (order === "asc"
+          ? compareKeyAt(prev, nodeLen(prev) - 1, key) >= 0
+          : order === "desc"
+            ? compareKeyAt(prev, 0, key) <= 0
+            : misses < 2)
+      ) {
         const hit = search(prev, key);
         if (hit.found) {
           misses = 0;
@@ -565,7 +573,7 @@ export class TableStore {
       }
       misses = (misses + 1) % 32;
       const { leaf, index } = yield* rows.pointSlotSteps(key, src);
-      if (!leaf) throw engineError("data_corrupted", "an index entry references a stored row");
+      if (!leaf) throw engineError("data_corrupted", missing);
       prev = leaf;
       return { leaf, index };
     };
@@ -785,6 +793,9 @@ export class TableStore {
     }
     const at = storedIndex(n, i);
     for (const c of cols) {
+      // A packed array is always inline. Asking for its span would
+      // reconstruct every element just to read the inline tag.
+      if (p.arrayCounts(c) !== undefined) continue;
       if (p.span(at, c, span)) spanScanUnits(span.buf, span.start, span.end, this.cap, units);
     }
   }

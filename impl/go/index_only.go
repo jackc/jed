@@ -491,18 +491,9 @@ func ginIntegerCover(plan *selectPlan, t *catTable, gb *ginBoundPlan, q *rExpr, 
 		return false
 	}
 	// No other expression work may disappear along with the recheck.
-	simple := func(e *rExpr) bool {
-		if e.kind == reConstInt || e.kind == reConstNull {
-			return true
-		}
-		if plainParameterCast(e) && e.result.IsInteger() {
-			e = e.operand
-		}
-		return e.kind == reParam && (params == nil || params[e.index].kind == ValInt || params[e.index].IsNull())
-	}
 	switch gb.strategy {
 	case ginMember:
-		return plan.filter.kind == reQuantified && simple(q)
+		return plan.filter.kind == reQuantified && simpleIntegerOperand(q, params)
 	case ginContains, ginOverlaps:
 		if plan.filter.kind != reArrayFunc {
 			return false
@@ -514,7 +505,7 @@ func ginIntegerCover(plan *selectPlan, t *catTable, gb *ginBoundPlan, q *rExpr, 
 			return false
 		}
 		for _, el := range q.sargs {
-			if !simple(el) {
+			if !simpleIntegerOperand(el, params) {
 				return false
 			}
 		}

@@ -26,9 +26,16 @@ import {
   operatorCost,
   synchronousEvalEnv,
 } from "./eval.ts";
-import { collectTouched, type EvalEnv, hasCorrelatedSubquery, type RExpr } from "./executor.ts";
+import {
+  collectTouched,
+  type EvalEnv,
+  hasCorrelatedSubquery,
+  type RExpr,
+  simpleIntegerOperand,
+} from "./executor.ts";
 import { encodeValue, fixedValueWidth, resolveUnfetchedSelfSteps } from "./format.ts";
 import {
+  type ArrayOpKind,
   colAt,
   colAtNow,
   type PackedLeaf,
@@ -54,6 +61,9 @@ export class ScratchRow {
   readonly vals: Row;
   private readonly stamp: number[];
   private generation = 1;
+  // A read straight from storage needs no scratch tuple. Execution
+  // diagnostics count only records that actually fill a scratch slot.
+  filled = false;
 
   constructor(width: number) {
     this.vals = new Array(width).fill(nullValue());
@@ -63,12 +73,14 @@ export class ScratchRow {
   // nextRecord starts a new record: every column's fill becomes stale.
   nextRecord(): void {
     this.generation++;
+    this.filled = false;
   }
 
   // fill reads every column in cols into the scratch row for the current record. An inline value is
   // decoded straight from its page (packed-leaf.md §11 Track A5); an out-of-line or compressed one
   // stays deferred — the evaluator resolves it on touch.
   fill(n: PNode, i: number, cols: number[]): void {
+    if (cols.length) this.filled = true;
     for (const c of cols) {
       this.vals[c] = colAtNow(n, i, c) ?? colAt(n, i, c);
       this.stamp[c] = this.generation;
@@ -84,6 +96,7 @@ export class ScratchRow {
   *ensureSteps(n: PNode, i: number, c: number): Steps<void> {
     if (this.stamp[c] === this.generation) return;
     this.vals[c] = colAtNow(n, i, c) ?? (yield* readLeafColumnSteps(n, i, c));
+    this.filled = true;
     this.stamp[c] = this.generation;
   }
 
@@ -94,6 +107,7 @@ export class ScratchRow {
     const v = colAtNow(n, i, c);
     if (v === undefined) return false;
     this.vals[c] = v;
+    this.filled = true;
     this.stamp[c] = this.generation;
     return true;
   }
@@ -231,9 +245,6 @@ export type SpanPred =
   | { kind: "and"; lhs: SpanPred; rhs: SpanPred }
   | { kind: "atom"; atom: SpanAtom }
   | { kind: "generic"; expr: RExpr; cols: number[] };
-
-// The array operators an atom evaluates: col @> k (or k <@ col), col <@ k (or k @> col), col && k.
-type ArrayOpKind = "colContainsK" | "kContainsCol" | "overlaps";
 
 // An array element body's delimiting — the element types whose value equality is byte equality of
 // their stored bodies (strict element equality over text/bytea is byte order; an integer layout class
@@ -458,13 +469,7 @@ function evalSpan(a: SpanAtom, n: PNode, i: number, m: Meter): boolean | null {
   }
   if (p === undefined) return null;
   const at = storedIndex(n, i);
-  if (
-    a.kind === "arrayOp" &&
-    a.elem.width &&
-    a.op !== "kContainsCol" &&
-    !a.kHasNull &&
-    a.kElems.length === 1
-  ) {
+  if (a.kind === "arrayOp" && a.elem.width) {
     const counts = p.arrayCounts(a.col);
     if (counts !== undefined) {
       const count = p.payload[counts + at]!;
@@ -472,7 +477,10 @@ function evalSpan(a: SpanAtom, n: PNode, i: number, m: Meter): boolean | null {
         m.guard();
         m.charge(a.base + arrayTraversal(BigInt(count), a.kCount));
         m.guard();
-        return p.arrayContains(at, a.col, a.kElems[0]!);
+        // Packed arrays have no NULL elements. Query NULLs never
+        // match, so only @> must reject them explicitly.
+        if (a.op === "colContainsK" && a.kHasNull) return false;
+        return p.arrayMatches(at, a.col, a.op, a.kElems, a.spans);
       }
     }
   }
@@ -644,7 +652,8 @@ export function arrayElementSpans(
 // constantOperand evaluates a row-independent constant operand once: its value and the charge the
 // evaluator accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea /
 // host / integer / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of
-// those and built-in integer casts of integer parameters. Replay cast and growth costs as well.
+// those and simple integer arithmetic. Replay the operand's full charge,
+// including casts and growth. Never pre-evaluate a host or volatile call.
 function constantOperand(e: RExpr, env: EvalEnv): { value: Value; charge: bigint } | null {
   const literal = (x: RExpr): boolean =>
     x.kind === "constText" ||
@@ -657,12 +666,13 @@ function constantOperand(e: RExpr, env: EvalEnv): { value: Value; charge: bigint
   if (e.kind === "array") {
     const element = (x: RExpr): boolean =>
       literal(x) ||
-      (x.kind === "cast" &&
+      simpleIntegerOperand(x, env.params) ||
+      (x.kind === "arith" &&
         x.kreg === undefined &&
-        x.to === undefined &&
-        isInteger(x.target) &&
-        x.operand.kind === "param" &&
-        env.params[x.operand.index]?.kind === "int");
+        isInteger(x.result) &&
+        (x.op === "add" || x.op === "sub") &&
+        simpleIntegerOperand(x.lhs, env.params) &&
+        simpleIntegerOperand(x.rhs, env.params));
     if (e.nested || !e.elements.every(element)) return null;
   } else if (!literal(e)) {
     return null;

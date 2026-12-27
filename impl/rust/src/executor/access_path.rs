@@ -225,7 +225,7 @@ impl Engine {
             }
             Some(ScanBound::Gin(gb)) => {
                 let query = filter.and_then(|f| gin_bound_query(f, gb));
-                snap.gin_bound_rows(table_name, gb, query, &[], env, meter, mask)?
+                snap.gin_bound_rows(table_name, gb, query, &[], env, meter, mask, true)?
             }
             Some(ScanBound::Gist(gb)) => {
                 let queries = match filter {
@@ -422,7 +422,7 @@ impl Snapshot {
     }
 
     /// Point-look-up a GIN gather's candidates in storage-key order (gin.md §6 step 4), adding each
-    /// lookup's nodes to the gather's `pages`.
+    /// lookup's nodes to the gather's `pages`. Only mutations keep keys and need the complete row.
     pub(crate) fn gin_bound_rows(
         &self,
         table_name: &str,
@@ -432,6 +432,7 @@ impl Snapshot {
         env: &EvalEnv,
         meter: &mut Meter,
         mask: &[bool],
+        mutation: bool,
     ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
         let store = self.store(table_name);
         let Some((candidates, mut pages)) =
@@ -441,19 +442,18 @@ impl Snapshot {
             return Ok((rows, (pages, slabs, 0)));
         };
         let mut slabs = 0usize;
-        let mut fetches = 0usize;
+        let fetches = candidates.len();
+        let mut slots = store.gin_slots(mask, false);
         let mut rows = Vec::with_capacity(candidates.len());
         for key in candidates {
-            let (row, n, s) = store.get_with_units(&key, mask)?;
+            let (leaf, i, n, s) = slots.locate(&key)?;
             pages += n;
             slabs += s;
-            fetches += 1;
-            rows.push((
-                key.into_bytes(),
-                row.ok_or_else(|| {
-                    crate::error::EngineError::data_corrupted("a GIN entry references a stored row")
-                })?,
-            ));
+            rows.push(if mutation {
+                (key.into_bytes(), leaf.row_at(i)?)
+            } else {
+                (Vec::new(), leaf.row_at_masked(i, mask)?)
+            });
         }
         Ok((rows, (pages, slabs, fetches)))
     }

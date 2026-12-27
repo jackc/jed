@@ -22,6 +22,7 @@ pub(crate) struct ScratchRow {
     pub(crate) vals: Vec<Value>,
     stamp: Vec<u64>,
     generation: u64,
+    filled: u64,
 }
 
 impl ScratchRow {
@@ -30,6 +31,7 @@ impl ScratchRow {
             vals: vec![Value::Null; width],
             stamp: vec![0; width],
             generation: 1,
+            filled: 0,
         }
     }
 
@@ -46,8 +48,13 @@ impl ScratchRow {
         if self.stamp[c] != self.generation {
             self.vals[c] = node.col_at_resolved(i, c)?;
             self.stamp[c] = self.generation;
+            self.filled = self.generation;
         }
         Ok(())
+    }
+
+    pub(super) fn materialized(&self) -> bool {
+        self.filled == self.generation
     }
 
     /// Record `i`'s resolved column `c`: the value a predicate already resolved for this record, else
@@ -403,16 +410,26 @@ impl SpanAtom<'_> {
                 base,
                 spans,
             } => {
-                if matches!(op, ArrayOpKind::ColContainsK | ArrayOpKind::Overlaps)
-                    && matches!(elem, ElemCodec::Fixed(_))
-                    && !*k_has_null
-                    && let [key] = k.as_slice()
-                    && let Some((n, found)) = node.integer_array_probe(i, self.col, key)
+                if matches!(elem, ElemCodec::Fixed(_))
+                    && let Some(mut values) = node.integer_array(i, self.col)
                 {
                     m.guard()?;
-                    m.charge(*base + super::array_traversal(i64::from(n), 1));
+                    m.charge(*base + super::array_traversal(values.len() as i64, *k_count));
                     m.guard()?;
-                    return Ok(Some(found));
+                    // Kind 4 has no NULL elements. A NULL in k never matches,
+                    // so it only rules out the column containing all of k.
+                    let in_k = |v| k.iter().any(|b| crate::format::be_uint(b) == v);
+                    return Ok(Some(match op {
+                        ArrayOpKind::ColContainsK => {
+                            !*k_has_null
+                                && k.iter().all(|b| {
+                                    let word = crate::format::be_uint(b);
+                                    values.clone().any(|v| v == word)
+                                })
+                        }
+                        ArrayOpKind::KContainsCol => values.all(in_k),
+                        ArrayOpKind::Overlaps => values.any(in_k),
+                    }));
                 }
                 let Some(span) = node.col_span(i, self.col) else {
                     return Ok(None);
@@ -520,10 +537,24 @@ fn array_element_spans(
     (pos == body.len()).then_some(n)
 }
 
+/// No expression other than a literal, binding or built-in cast of a binding.
+/// Planning can check the shape before parameter values are available.
+pub(super) fn integer_operand(e: &RExpr, params: Option<&[Value]>) -> bool {
+    let i = match e {
+        RExpr::ConstInt(..) | RExpr::ConstNull => return true,
+        RExpr::Param(i) => *i,
+        _ => match plain_parameter_cast(e) {
+            Some((i, target)) if target.is_integer() => i,
+            _ => return false,
+        },
+    };
+    params.is_none_or(|p| matches!(p.get(i), Some(Value::Int(_) | Value::Null)))
+}
+
 /// A row-independent constant operand, evaluated once: its value and the charge the evaluator
 /// accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea / host /
 /// integer / NULL literal, a folded array constant, a bind parameter, or a flat `ARRAY[...]` of those
-/// and built-in integer casts of integer parameters. A failed cast stays on the ordinary path,
+/// and simple integer expressions. A failed cast or arithmetic operation stays on the ordinary path,
 /// where it only raises if evaluation reaches it.
 fn constant_operand(e: &RExpr, env: &EvalEnv) -> Option<(Value, i64)> {
     fn literal(e: &RExpr) -> bool {
@@ -538,15 +569,17 @@ fn constant_operand(e: &RExpr, env: &EvalEnv) -> Option<(Value, i64)> {
                 | RExpr::Param(_)
         )
     }
+    let integer = |e: &RExpr| integer_operand(e, Some(env.params));
     let ok = match e {
         RExpr::Array { elems, nested, .. } => {
             !*nested
                 && elems.iter().all(|e| {
                     literal(e)
-                        || plain_parameter_cast(e).is_some_and(|(i, ty)| {
-                            ty.is_integer()
-                                && matches!(env.params.get(i), Some(Value::Int(_) | Value::Null))
-                        })
+                        || integer(e)
+                        || matches!(e, RExpr::Arith {
+                            op: ArithOp::Add | ArithOp::Sub,
+                            lhs, rhs, result, kreg: None,
+                        } if result.is_integer() && integer(lhs) && integer(rhs))
                 })
         }
         e => literal(e),

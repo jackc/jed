@@ -502,6 +502,7 @@ func (n *pnode) itemAccOf(shape leafShape, pcap pageCap, j int, scratch []dictIt
 	l := n.lazyBase.dirs
 	r := &l.regions[c]
 	var acc colAcc
+	packedArray := shape.itemArr[j] != 0 && r.lazy != nil && r.lazy.kind == regionArr
 	byCode := r.codes != nil && shape.itemDict[j] && shape.itemArr[j] == 0
 	if shape.itemDict[j] && !byCode {
 		acc.dict.seen = make(map[string]int, n.rowCount())
@@ -513,6 +514,8 @@ func (n *pnode) itemAccOf(shape leafShape, pcap pageCap, j int, scratch []dictIt
 		case at < 0:
 			rowItems(shape, pcap, n.keys[i], n.vals[i], scratch)
 			acc.add(shape, j, scratch[j], nil)
+		case packedArray:
+			acc.f.arr.addPacked(r.lazy, int(at))
 		case byCode:
 			counts[r.codes[at]]++
 		default:

@@ -47,6 +47,8 @@ function newMutationGeneration(): MutationGeneration {
   return { active: true };
 }
 
+export type ArrayOpKind = "colContainsK" | "kContainsCol" | "overlaps";
+
 // PackedLeaf is the block-backed resident form of a demand-paged clean leaf (packed-leaf.md §5): the
 // page block + the parsed PAX directories, reconstructing rows on demand instead of storing a decoded
 // row vector. Its methods close over the format-layer value codec (readValueLazy over a
@@ -88,8 +90,15 @@ export interface PackedLeaf {
   narrowRegion(c: number): FixedRegion | undefined;
   // Offset of the validated packed-array count bytes in payload (255 is NULL).
   arrayCounts(c: number): number | undefined;
-  // Probe one present packed array for an encoded element of its own width.
-  arrayContains(i: number, c: number, element: Uint8Array): boolean;
+  // Compare a present packed array to encoded non-NULL query elements of
+  // its own width, using the caller's reusable offset scratch.
+  arrayMatches(
+    i: number,
+    c: number,
+    op: ArrayOpKind,
+    terms: Uint8Array[],
+    offsets: number[],
+  ): boolean;
   // NULL bits in [first, end) of a bound fixed-width column.
   fixedNullCount(c: number, first: number, end: number): number;
   // Same contract for one borrowed range. Use numSlot if this layout has no bound reader.

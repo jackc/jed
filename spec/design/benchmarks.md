@@ -2681,6 +2681,13 @@ alongside the id, requiring a table lookup. The other three can answer
 directly from posting keys. Keep the seeds, driver, cost limits and
 verification prefixes fixed when comparing versions.
 
+`gin_overlaps_window` uses the same postings and projection in reverse
+order with LIMIT 100 OFFSET 50. The two non-covering controls should
+recheck directly on the table leaf without assembling input rows.
+Check for `scan/index` with zero materialized rows on these packed data,
+and exactly 150 candidates on the window. `gin_pair_contained` also
+exercises lossy rechecks, where only a fraction of candidates survive.
+
 **Covering GIN plan selection.** `gin_covering_common`,
 `gin_covering_common_recheck`, `gin_covering_rare` and `gin_empty_contains` use the same
 16,384-row table after ANALYZE. Each array has two distinct tags.

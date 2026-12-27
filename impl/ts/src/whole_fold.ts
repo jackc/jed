@@ -4,7 +4,13 @@ import type { ColType } from "./catalog.ts";
 import { bindSelection, wordRange, decodeWindow } from "./integer_selection.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
-import { type Acc, foldSmallCoefficient, type SelectPlan, type SmallSum } from "./executor.ts";
+import {
+  type Acc,
+  foldSmallCoefficient,
+  type RExpr,
+  type SelectPlan,
+  type SmallSum,
+} from "./executor.ts";
 import { fixedValueWidth, narrowSlot } from "./format.ts";
 import { INTEGER_BATCH, integerPredicate, NULL_INTEGER } from "./integer_pipeline.ts";
 import { classBodyWidth } from "./layout.ts";
@@ -74,17 +80,23 @@ class Cardinality {
   }
 }
 
+// Both whole-table aggregates and indexed projections can use this
+// reader. An absent binding or an unsupported slot uses ordinary SQL.
+export function bindCardinality(e: RExpr, types: ColType[], mask: boolean[]) {
+  if (e.kind !== "arrayFunc" || e.func !== "cardinality" || e.args[0]?.kind !== "column")
+    return undefined;
+  const c = e.args[0].index;
+  if (!mask[c]) return undefined;
+  const elem = arrayElementCodec(types[c]!);
+  return elem ? new Cardinality(c, elem) : undefined;
+}
+
 export function bindCardinalities(plan: SelectPlan, types: ColType[]) {
   const bindings: (Cardinality | undefined)[] = [];
   for (const [s, spec] of plan.aggSpecs.entries()) {
-    const e = spec.operand;
-    if (e?.kind !== "arrayFunc" || e.func !== "cardinality" || e.args[0]?.kind !== "column")
-      continue;
-    if (!["count", "sumInt", "min", "max"].includes(spec.plan)) continue;
-    const c = e.args[0].index;
-    if (!plan.relMasks[0]![c]) continue;
-    const elem = arrayElementCodec(types[c]!);
-    if (elem) bindings[s] = bindings.find((b) => b?.index === c) ?? new Cardinality(c, elem);
+    if (!spec.operand || !["count", "sumInt", "min", "max"].includes(spec.plan)) continue;
+    const reader = bindCardinality(spec.operand, types, plan.relMasks[0]!);
+    if (reader) bindings[s] = bindings.find((b) => b?.index === reader.index) ?? reader;
   }
   return bindings;
 }

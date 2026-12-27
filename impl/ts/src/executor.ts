@@ -322,7 +322,7 @@ import {
   type RowCounts, type Observation, type Checkpoint,
 } from "./actual_rows.ts";
 import { bindSelection } from "./integer_selection.ts";
-import { bindCardinalities, bindWholeFold } from "./whole_fold.ts";
+import { bindCardinalities, bindCardinality, bindWholeFold } from "./whole_fold.ts";
 import { bindIntegerFold, INTEGER_BATCH, integerPredicate } from "./integer_pipeline.ts";
 import { BatchDeadline } from "./idle_flush.ts";
 import {
@@ -18849,7 +18849,7 @@ export class Engine {
     keysOnly = false,
   ): GinScan {
     return runSync(
-      this.ginBoundRowsSteps(snap, tableName, gb, query, queryRow, env, meter, mask, keysOnly),
+      this.ginBoundRowsSteps(snap, tableName, gb, query, queryRow, env, meter, mask, keysOnly ? "keys" : "full"),
     );
   }
 
@@ -18862,7 +18862,7 @@ export class Engine {
     env: EvalEnv,
     meter: Meter,
     mask: boolean[],
-    keysOnly = false,
+    fetch: "full" | "touched" | "keys" = "full",
   ): Steps<GinScan> {
     const store = snap.store(tableName);
     if (query === null) return { entries: [], pages: 0, slabs: 0, fetches: 0 };
@@ -18907,7 +18907,7 @@ export class Engine {
       const gather = new GinGather(snap.indexStore(gb.nameKey), meter);
       const cand = yield* gather.evalSteps(ginTreeAndOf(trees));
       meter.charge(COSTS.ginEntry * BigInt(gather.entries));
-      return yield* this.ginFetchCandidatesSteps(store, cand, gather.pages, mask, keysOnly);
+      return yield* this.ginFetchCandidatesSteps(store, cand, gather.pages, mask, fetch);
     }
     // Each arm gathers through its own (index, column) — several for a multi-arm bound.
     const arms: { arm: GinArm; query: RExpr }[] =
@@ -18981,7 +18981,7 @@ export class Engine {
       cand = unionPostings(postings);
     }
     meter.charge(COSTS.ginEntry * BigInt(ginEntries));
-    return yield* this.ginFetchCandidatesSteps(store, cand, pages, mask, keysOnly);
+    return yield* this.ginFetchCandidatesSteps(store, cand, pages, mask, fetch);
   }
 
   // ginFetchCandidatesSteps point-looks-up a GIN gather's candidates in storage-key order (gin.md §6
@@ -18991,24 +18991,22 @@ export class Engine {
     cand: Uint8Array[],
     gatherPages: number,
     mask: boolean[],
-    keysOnly: boolean,
+    fetch: "full" | "touched" | "keys",
   ): Steps<GinScan> {
-    if (keysOnly) return { keys: cand, entries: [], pages: gatherPages, slabs: 0, fetches: 0 };
-    let pages = gatherPages;
-    let slabs = 0;
-    let fetches = 0;
+    if (fetch === "keys") return { keys: cand, entries: [], pages: gatherPages, slabs: 0, fetches: 0 };
+    const locate = store.indexSlots("asc", "a GIN entry references a stored row");
+    const spillable = store.anySpillableTouched(mask);
+    const units = { pages: gatherPages + cand.length * store.height(), decompress: 0 };
+    // A mutation must preserve unreferenced columns when rewriting the row.
+    const read = fetch === "touched" ? mask : undefined;
     const entries: Entry[] = [];
     for (const key of cand) {
       if (shouldCooperate()) yield COOPERATE;
-      const u = yield* store.getWithUnitsSteps(key, mask);
-      pages += u.pages;
-      slabs += u.slabs;
-      fetches++;
-      if (u.row === undefined)
-        throw engineError("data_corrupted", "a GIN entry references a stored row");
-      entries.push({ key, row: u.row });
+      const { leaf, index } = yield* locate(key);
+      if (spillable) store.laneScanUnits(leaf, index, mask, units);
+      entries.push({ key, row: indexedRowAt(leaf, index, read) });
     }
-    return { entries, pages, slabs, fetches };
+    return { entries, pages: units.pages, slabs: units.decompress, fetches: cand.length };
   }
 
   // gistBoundRows gathers a GiST-bounded scan's candidate rows (spec/design/gist.md §5). Evaluates the
@@ -33890,6 +33888,7 @@ export class Engine {
       const reverseIndex = plan.phys.indexOrder?.reverse === true;
 
       let covering = false;
+      let materialized = -1;
       const sb = plan.phys.relBounds[0]!;
       if (sb === null) {
         yield* scanTable(unboundedBound(), plan.phys.pkReverse);
@@ -33933,7 +33932,7 @@ export class Engine {
                 env,
                 meter,
                 plan.relMasks[0]!,
-                true,
+                "keys",
               )
             : yield* this.gistBoundRowsSteps(
                 snap,
@@ -33980,14 +33979,90 @@ export class Engine {
               if (limit !== null && BigInt(out.length) >= limit) break;
             }
           }
-        } else if (canPull) {
-          const count = keys?.length ?? entries.length;
-          for (let i = 0; i < count; i++) {
+        } else if (keys && canPull) {
+          // The gather is in storage-key order. Retain only the last
+          // table leaf, and never pull another slot past the LIMIT.
+          const locate = store.indexSlots(plan.phys.pkReverse ? "desc" : "asc",
+            "an opclass entry references a stored row");
+          const mask = plan.relMasks[0]!;
+          const spillable = store.anySpillableTouched(mask);
+          const units = { pages: 0, decompress: 0 };
+          const point = COSTS.pageRead * BigInt(store.height()) + COSTS.indexFetch;
+          const lane = ra === null ? ginSlotLane(plan, store.columnTypes(), env) : null;
+          materialized = 0;
+          for (const key of keys) {
             if (shouldCooperate()) yield COOPERATE;
             meter.guard();
-            let row = entries[i]?.row;
-            if (!row || row.length === 0) {
-              const u = yield* store.getWithUnitsSteps(keys?.[i] ?? entries[i]!.key, plan.relMasks[0]!);
+            const { leaf, index } = yield* locate(key);
+            let cost = point;
+            if (spillable) {
+              units.pages = units.decompress = 0;
+              store.laneScanUnits(leaf, index, mask, units);
+              if (units.pages || units.decompress) cost +=
+                COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.decompress);
+            }
+            if (!lane) {
+              meter.charge(cost);
+              materialized++;
+              if (!(yield* processRow(indexedRowAt(leaf, index, mask), true, -1))) break;
+              continue;
+            }
+            meter.charge(cost + COSTS.storageRowRead);
+            examined++;
+            const { filter, scratch, readers, cols } = lane;
+            const before = meter.accrued;
+            const keep = laneKeepMaybe(filter, leaf, index, scratch, env, meter);
+            const accepted = isPendingEval(keep) ? yield* keep : keep;
+            filterWork += meter.accrued - before;
+            if (scratch.filled) materialized++;
+            if (!accepted) continue;
+            kept++;
+            passed += 1n;
+            if (passed <= offset) continue;
+            const projecting = meter.accrued;
+            meter.charge(COSTS.rowProduced);
+            // Expressions can read the same columns as the recheck.
+            // Resolve each only once, including correlated outer inputs.
+            if (cols.length && !scratch.filled) materialized++;
+            for (const c of cols) {
+              if (!scratch.ensureNow(leaf, index, c)) yield* scratch.ensureSteps(leaf, index, c);
+              if (scratch.vals[c]!.kind === "unfetched")
+                scratch.vals[c] = yield* scratch.readSteps(leaf, index, c);
+            }
+            const tuple = new Array<Value>(readers.length);
+            for (let j = 0; j < readers.length; j++) {
+              const reader = readers[j];
+              if (typeof reader === "number") {
+                meter.guard();
+                tuple[j] = scratch.readNow(leaf, index, reader) ??
+                  (yield* scratch.readSteps(leaf, index, reader));
+              } else {
+                const v = reader?.read(leaf, index, examined, meter);
+                if (v !== undefined) tuple[j] = v;
+                else {
+                  if (reader) {
+                    // A decoded, compressed or spilled array also uses
+                    // the ordinary expression evaluator.
+                    if (!scratch.filled) materialized++;
+                    yield* scratch.ensureSteps(leaf, index, reader.index);
+                  }
+                  const value = evalExprMaybeSteps(plan.projections[j]!, scratch.vals, env, meter);
+                  tuple[j] = isPendingEval(value) ? yield* value : value;
+                }
+              }
+            }
+            outputWork += meter.accrued - projecting;
+            meter.admitRow(tuple);
+            out.push(tuple);
+            if (limit !== null && BigInt(out.length) >= limit) break;
+          }
+        } else if (canPull) {
+          for (const entry of entries) {
+            if (shouldCooperate()) yield COOPERATE;
+            meter.guard();
+            let row = entry.row;
+            if (row.length === 0) {
+              const u = yield* store.getWithUnitsSteps(entry.key, plan.relMasks[0]!);
               if (u.row === undefined)
                 throw engineError("data_corrupted", "an opclass entry references a stored row");
               meter.charge(
@@ -34004,7 +34079,7 @@ export class Engine {
       seen.release(); // the scan ended (memory.md §6.2)
       if (covering) meter.paths?.record("scan/covering", examined, 0);
       else meter.paths?.record(sb === null ? "scan/stream" :
-        sb.kind === "pk" || sb.kind === "pkSet" ? "scan/range" : "scan/index", examined);
+        sb.kind === "pk" || sb.kind === "pkSet" ? "scan/range" : "scan/index", examined, materialized);
       const totalWork = meter.accrued - profileStart;
       const scanWork = totalWork - filterWork - distinctWork - outputWork;
       const scanNode = "Scan " + plan.rels[0]!.tableName;
@@ -35582,6 +35657,7 @@ export class Engine {
         env,
         meter,
         plan.relMasks[ri]!,
+        "touched",
       );
       // SELECT discards the storage keys (UPDATE/DELETE keep them — gin.md §6).
       rows = r.entries.map((e) => e.row);
@@ -41110,6 +41186,28 @@ type GinScan = {
   fetches: number;
 };
 
+// Filter on the verified slot. Read columns and cardinalities directly
+// where possible, and gather other projection inputs only for survivors.
+function ginSlotLane(plan: SelectPlan, types: ColType[], env: EvalEnv) {
+  if (plan.distinct || plan.distinctOn || !plan.filter) return null;
+  const mask = plan.relMasks[0]!;
+  const touched = new Array<boolean>(mask.length).fill(false);
+  const readers = plan.projections.map((e) => {
+    if (e.kind === "column" && mask[e.index]) return e.index;
+    const reader = bindCardinality(e, types, mask);
+    if (!reader) collectTouched(e, 0, touched);
+    return reader;
+  });
+  const cols: number[] = [];
+  for (let c = 0; c < mask.length; c++) if (touched[c] && mask[c]) cols.push(c);
+  return {
+    readers,
+    cols,
+    filter: compileLaneFilter(plan.filter, types, mask, env),
+    scratch: new ScratchRow(mask.length),
+  };
+}
+
 // gin.md §6. The chosen array_ops bound must prove the entire predicate.
 // Only a bare, single integer PK can be recovered from one posting here.
 function ginCoverKey(
@@ -41131,16 +41229,7 @@ function ginCoverKey(
     array.elem.kind !== "scalar" || !isInteger(array.elem.scalar)
   ) return null;
 
-  const integer = (e: RExpr) => {
-    if (e.kind === "constInt" || e.kind === "constNull") return true;
-    if (ginParameterCast(e) && isInteger(e.target)) e = e.operand;
-    if (e.kind !== "param") return false;
-    // Pricing assumes a scalar binding fits its integer context. Reading
-    // it here would spuriously make a value-blind statement sensitive.
-    if (params === null) return true;
-    const v = params[e.index];
-    return v?.kind === "int" || v?.kind === "null";
-  };
+  const integer = (e: RExpr) => simpleIntegerOperand(e, params);
   if (gb.strategy === "member" && plan.filter?.kind === "quantified")
     return integer(query) ? pk : null;
   if (plan.filter?.kind !== "arrayFunc" || (gb.strategy !== "contains" && gb.strategy !== "overlaps"))
@@ -41148,6 +41237,17 @@ function ginCoverKey(
   // Resolution has already checked the array element type against the column.
   return query.kind === "constArray" || query.kind === "param" ||
     (query.kind === "array" && !query.nested && query.elements.every(integer)) ? pk : null;
+}
+
+export function simpleIntegerOperand(e: RExpr, params: Value[] | null): boolean {
+  if (e.kind === "constInt" || e.kind === "constNull") return true;
+  if (ginParameterCast(e) && isInteger(e.target)) e = e.operand;
+  if (e.kind !== "param") return false;
+  // Pricing assumes a scalar binding fits its integer context. Reading
+  // it here would spuriously make a value-blind statement sensitive.
+  if (params === null) return true;
+  const v = params[e.index];
+  return v?.kind === "int" || v?.kind === "null";
 }
 
 // Unlike an empty array, SQL NULL never triggers a full-scan fallback.

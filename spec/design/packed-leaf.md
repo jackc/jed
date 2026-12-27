@@ -319,6 +319,15 @@ expanded row vectors.
 
 ## 11. Slicing (Rust-first; each mergeable, cost/byte/corpus-neutral)
 
+Ordered index fetches can use the same touched-column readers as a
+contiguous window, one verified leaf slot at a time ([gin.md §6](gin.md)).
+Packed array counts and offsets can also supply exact leaf size facts
+after deletion. Recompute the surviving element count and extrema from
+the retained slots, accounting for NULL and empty arrays separately.
+Use the ordinary measurement for an unsupported region or edit.
+The underflow decision, rebalance order and emitted bytes must match
+measuring all the surviving rows.
+
 - **S0 — spec (this doc).** + the lazy-record.md §12 / CLAUDE.md §9 / pager.md §3 / TODO.md updates.
   *No code.*
 - **S1 — the `row_at` / `col_at` accessor seam (no observable change).** ✅ **landed (Rust).** Introduce

@@ -41,6 +41,10 @@ module BenchPaths
     when "gin_overlaps"
       covering = by_label["scan/covering"]
       abort "lost covering GIN scan in #{context}" unless covering && covering[0].positive? && covering[1].zero?
+    when "gin_overlaps_recheck", "gin_overlaps_window"
+      index = by_label["scan/index"]
+      abort "lost packed GIN recheck in #{context}" unless index && index[0].positive? && index[1].zero?
+      abort "lost GIN early exit in #{context}" if name == "gin_overlaps_window" && index[0] != 150
     when "join_inl_topn"
       abort "lost early join exit in #{context}" unless by_label["join/index"]&.first == 10
     when "hash_join_equijoin"

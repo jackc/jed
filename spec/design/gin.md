@@ -766,6 +766,27 @@ ordered probes with the run keys within each group. Preserve the same
 group boundaries, run past the final probe, charges, and run validation
 as §6.2, including variable-width storage keys.
 
+**Fetching non-covering candidates.** Storage-key order lets a reader
+hold one table leaf between pulls. Reuse a slot only after checking the
+complete storage key on the same snapshot. On a miss use the ordinary
+tree lookup. This also works in reverse and with variable-width keys.
+Do not read ahead of a streaming LIMIT. Preserve the logical point cost
+on every fetch, including a leaf hit, and compute overflow and compressed
+units from the original touched columns. A mutation needs the full row.
+
+For a streaming read, recheck on the located slot using the same
+stored-column predicates as a table scan ([packed-leaf.md §11](packed-leaf.md)).
+Read projection columns only for survivors, including the ability to
+read cardinality from a stored count. A packed integer array can compare
+its offsets directly with several query elements, including for contained-by.
+Retain ordinary SQL handling for duplicates, NULLs and empty arrays.
+Retain the recheck and its charges even when the operator class is exact.
+Only the covering proof above removes that work. Fall back to the row
+evaluator for unsupported expressions or encodings. An invariant operand
+may be prepared once if it is pure and its original expression charges
+and guards are preserved. Never pre-evaluate a volatile or host call.
+Count a non-covering posting read under `scan/index` with profiling on.
+
 ### 6.2 The ALL-mode skip-scan intersection
 
 An intersection needs only the rows every term carries, so it never needs the whole of a long

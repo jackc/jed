@@ -225,12 +225,48 @@ impl IndexSlots<'_> {
             return Ok((self.leaf.as_deref().unwrap(), i));
         }
         self.misses = (self.misses + 1) % 32;
+        self.descend(key, "an index entry references a stored row")
+    }
+
+    fn descend(&mut self, key: &[u8], missing: &'static str) -> Result<(&Node, usize)> {
         let src = self.src.as_ref().map(|s| s as &dyn LeafSource);
         let (slot, _) = self.rows.point_slot(key, src)?;
-        let (leaf, i) = slot.ok_or_else(|| {
-            crate::error::EngineError::data_corrupted("an index entry references a stored row")
-        })?;
+        let (leaf, i) = slot.ok_or_else(|| crate::error::EngineError::data_corrupted(missing))?;
         Ok((self.leaf.insert(leaf), i))
+    }
+}
+
+/// GIN postings arrive in storage order. Test the far edge of the pinned
+/// leaf before searching it. A hit still pays for a logical point descent.
+pub(crate) struct GinSlots<'a> {
+    slots: IndexSlots<'a>,
+    store: &'a TableStore,
+    height: usize,
+    spillable: Option<&'a [bool]>,
+    reverse: bool,
+}
+
+impl GinSlots<'_> {
+    pub(crate) fn locate(&mut self, key: &[u8]) -> Result<(&Node, usize, usize, usize)> {
+        let hit = self.slots.leaf.as_ref().and_then(|leaf| {
+            let past = if self.reverse {
+                leaf.cmp_key_at(0, key).is_gt()
+            } else {
+                leaf.cmp_key_at(leaf.len() - 1, key).is_lt()
+            };
+            if past { None } else { leaf.search(key).ok() }
+        });
+        let (leaf, i) = match hit {
+            Some(i) => (self.slots.leaf.as_deref().unwrap(), i),
+            None => self
+                .slots
+                .descend(key, "a GIN entry references a stored row")?,
+        };
+        if let Some(mask) = self.spillable {
+            let u = leaf.record_scan_units(i, &self.store.shape, self.store.cap, mask);
+            return Ok((leaf, i, self.height + u.pages, u.decompress));
+        }
+        Ok((leaf, i, self.height, 0))
     }
 }
 
@@ -986,6 +1022,16 @@ impl TableStore {
             src: make_src(&self.paging, &self.shape),
             leaf: None,
             misses: 0,
+        }
+    }
+
+    pub(crate) fn gin_slots<'a>(&'a self, mask: &'a [bool], reverse: bool) -> GinSlots<'a> {
+        GinSlots {
+            slots: self.index_slots(),
+            store: self,
+            height: self.height(),
+            spillable: self.any_spillable_touched(mask).then_some(mask),
+            reverse,
         }
     }
 
