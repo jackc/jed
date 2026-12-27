@@ -1539,6 +1539,7 @@ pub(crate) fn resolve_scalar_array_operands(
 /// be comparable (else `42883`, PG's operator-not-found). The result is always `boolean`; the 3VL
 /// fold over the flattened elements reuses the `eq3`/`lt3`/`gt3` kernels at eval (the `IN`-list
 /// membership machinery, generalized to all five operators and both quantifiers).
+#[inline(never)] // Keep the operand tuples off the recursive resolve_node frame (cost.md §7.1).
 pub(crate) fn resolve_quantified(
     scope: &Scope,
     op: BinaryOp,
@@ -1811,6 +1812,24 @@ pub(crate) fn resolve_concat(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
+    // Resolve both children in a small frame. A long || chain would
+    // otherwise reserve the overload resolver's scratch at every level
+    // of recursion (cost.md §7.1).
+    let fl = resolve_first(scope, lhs, agg, params)?;
+    let fr = resolve_first(scope, rhs, agg, params)?;
+    bind_concat(scope, lhs, rhs, fl, fr, agg, params)
+}
+
+#[inline(never)]
+fn bind_concat(
+    scope: &Scope,
+    lhs: &Expr,
+    rhs: &Expr,
+    mut fl: FirstPass,
+    mut fr: FirstPass,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
     let no_overload = || {
         EngineError::new(
             SqlState::UndefinedFunction,
@@ -1818,9 +1837,6 @@ pub(crate) fn resolve_concat(
         )
     };
 
-    // Pass 1: resolve both operands with no hint.
-    let mut fl = resolve_first(scope, lhs, agg, params)?;
-    let mut fr = resolve_first(scope, rhs, agg, params)?;
     // A bare parameter beside an array takes the array's type (array || array, api.md §5); an
     // element needs a cast, as in PostgreSQL.
     let (mut adopted_l, mut adopted_r) = (false, false);

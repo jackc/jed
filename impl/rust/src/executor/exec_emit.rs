@@ -575,53 +575,22 @@ impl Engine {
         Ok(distinct_rows)
     }
 
-    /// Run a [`SelectPlan`]'s **blocking part** and return an [`Emitter`] describing how to emit its
-    /// output rows (spec/design/streaming.md §4, S4): the scan / join / `WHERE` / window / `ORDER BY`
-    /// / `GROUP BY` / `DISTINCT` all run here (charging their cost into `meter`), producing either an
-    /// intermediate `Buffer` (windowed, projected lazily on emission) or, for the special
-    /// input-streaming paths, a fully-formed `Final` result. The caller drives the emission — eagerly
-    /// ([`exec_select_plan`], the materialized `execute()` path) or lazily (`BufferedScan`, the
-    /// `query()` path) — so the output `Vec` is built once, by whichever drive is in use. The shared
-    /// `stmt_rng` threads the per-statement entropy through both the blocking part and the (possibly
-    /// deferred) projection, so a projection-list `uuidv7()`/`now()` draws the identical sequence
-    /// whichever drive runs it (streaming.md §6).
-    pub(crate) fn exec_select_emit(
+    // Specialized paths run before recursive materialization. Keep their
+    // scratch and tentative emitters off every nested WITH frame (cost.md §7.1).
+    #[inline(never)]
+    fn try_select_emitter(
         &self,
         plan: &SelectPlan,
-        outer: &[&[Value]],
-        params: &[Value],
-        ctes: CteCtx,
-        stmt_rng: &crate::seam::StmtRng,
+        env: &EvalEnv,
         meter: &mut Meter,
-    ) -> Result<Emitter> {
-        // A deferred body's key-bound uncorrelated subqueries run as its block is set up, before any
-        // scan opens (cost.md §3 "Subqueries").
-        self.run_block_bound_inits(plan, params, ctes, meter)?;
-        // A FROM-less SELECT starts with one logical zero-column row.
-        // A bare Result is the root, so its cursor already supplies this count.
-        if plan.rels.is_empty()
-            && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
-            && select_actual_root_node(plan) != "Result"
-        {
-            profile.record("Result".into(), 0).emitted(1);
-        }
-        let env = EvalEnv {
-            exec: self,
-            params,
-            outer,
-            rng: stmt_rng,
-            ctes,
-            host_batch: None,
-        };
-        // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below
-        // runs over an empty FROM (materialize_rel reads nothing), so aggregates still see their
-        // empty input.
-        let fast = !plan.where_contradiction();
+        fast: bool,
+    ) -> Result<Option<Emitter>> {
+        let (params, outer, stmt_rng) = (env.params, env.outer, env.rng);
         if fast
             && plan.is_agg
             && let Some(col) = self.unnest_aggregate_column(plan)
         {
-            return outline(|| self.aggregate_unnest(plan, col, &env, meter));
+            return outline(|| self.aggregate_unnest(plan, col, env, meter)).map(Some);
         }
         if fast
             && let [Some(ScanBound::Index(ib))] = plan.phys.rel_bounds.as_slice()
@@ -752,35 +721,36 @@ impl Engine {
                     };
                 }
                 meter.admit_row(&row)?;
-                self.order_aggregate_rows(plan, vec![row], &env, meter)
-            });
+                self.order_aggregate_rows(plan, vec![row], env, meter)
+            })
+            .map(Some);
         }
         if fast
             && plan.has_window
-            && let Some(em) = outline(|| pipeline::window_positions(plan, &env, meter))?
+            && let Some(em) = outline(|| pipeline::window_positions(plan, env, meter))?
         {
-            return Ok(em);
+            return Ok(Some(em));
         }
         if fast
             && plan.is_agg
-            && let Some(em) = outline(|| self.integer_cte_aggregate(plan, &env, meter))?
+            && let Some(em) = outline(|| self.integer_cte_aggregate(plan, env, meter))?
         {
-            return Ok(em);
+            return Ok(Some(em));
         }
-        if let Some(mut pipe) = pipeline::Pipeline::open(plan, &env, meter)? {
+        if let Some(mut pipe) = pipeline::Pipeline::open(plan, env, meter)? {
             if plan.is_agg {
-                return pipe.aggregate(plan, &env, meter);
+                return pipe.aggregate(plan, env, meter).map(Some);
             }
-            return Ok(Emitter::Pipeline(pipe));
+            return Ok(Some(Emitter::Pipeline(pipe)));
         }
         if fast && let Some(nearest) = &plan.phys.nearest {
             // Keep GiST search scratch off the recursive SELECT stack (nested WITH).
-            return outline(|| self.exec_gist_nearest(plan, nearest, &env, meter));
+            return outline(|| self.exec_gist_nearest(plan, nearest, env, meter)).map(Some);
         }
         // A set-returning host call alone in FROM streams (host_srf.rs): its kernel is pulled only as
         // far as the WHERE, OFFSET and LIMIT need.
         if fast && host_set_stream_eligible(plan) {
-            return self.exec_host_set_stream(plan, &env, meter);
+            return self.exec_host_set_stream(plan, env, meter).map(Some);
         }
 
         // Vectorized single-table aggregate (batch, the PAX/vectorization program's executor track): a
@@ -800,7 +770,7 @@ impl Engine {
         // interleaves filter and expression evaluation where the row path filters every row first.
         let expr_ops = lane && lane_evaluates_expressions(plan);
         if lane && !expr_ops && meter.can_batch_costs() {
-            return self.exec_vectorized_agg(plan, &env, meter);
+            return self.exec_vectorized_agg(plan, env, meter).map(Some);
         }
         // Only a semantic fallback may rewind the meter (cost.md §6.1).
         if lane
@@ -813,7 +783,7 @@ impl Engine {
             let mark = meter.mark();
             let profile = self.explain_actual.borrow().clone();
             begin_attempt_inits();
-            let attempt = self.exec_vectorized_agg(plan, &env, meter);
+            let attempt = self.exec_vectorized_agg(plan, env, meter);
             let accepted = match attempt {
                 Ok(em) => Some(em),
                 Err(e) if e.execution_stopped() => {
@@ -832,7 +802,7 @@ impl Engine {
             let (attempts, fallbacks) = LANE_CEILING_ATTEMPTS.get();
             LANE_CEILING_ATTEMPTS.set((attempts + 1, fallbacks + accepted.is_none() as u64));
             if let Some(em) = accepted {
-                return Ok(em);
+                return Ok(Some(em));
             }
             self.observe_path(
                 if plan.group_keys.is_empty() {
@@ -854,9 +824,9 @@ impl Engine {
         // gather remains complete). Generalized bounds reach this dispatch from BufferedScan's first
         // pull; the older full/contiguous-PK shape also has a direct pull cursor.
         if fast && streaming_scan_eligible(plan) {
-            return Ok(Emitter::Final {
-                rows: self.exec_streaming_scan(plan, &env, meter, params)?.rows,
-            });
+            return Ok(Some(Emitter::Final {
+                rows: self.exec_streaming_scan(plan, env, meter, params)?.rows,
+            }));
         }
 
         // Streaming secondary-index-order scan (cost.md §3 "secondary-index order"): compatible
@@ -865,9 +835,9 @@ impl Engine {
         if let Some(io) = &plan.phys.index_order
             && fast
         {
-            return Ok(Emitter::Final {
-                rows: self.exec_index_order_scan(plan, io, &env, meter)?.rows,
-            });
+            return Ok(Some(Emitter::Final {
+                rows: self.exec_index_order_scan(plan, io, env, meter)?.rows,
+            }));
         }
 
         // Streaming external sort (spec/design/spill.md §5): a single-table, no-join,
@@ -905,7 +875,7 @@ impl Engine {
             // The streaming sort yields its output LAZILY (streaming.md §4/§7) — `exec_streaming_sort`
             // runs the scan + sort + OFFSET skip and returns an `Emitter::Sorted` over the `SortedRows`
             // pull iterator; the window's row_produced + projection is charged by the emitter drive.
-            return self.exec_streaming_sort(plan, &env, meter, params);
+            return self.exec_streaming_sort(plan, env, meter, params).map(Some);
         }
 
         // Streaming two-table join (cost.md §3 "JOIN"): the planner set `join_pk_ordered` only for a
@@ -914,17 +884,17 @@ impl Engine {
         // sort is elided and the loop short-circuits a top-N.
         if fast && plan.phys.join_pk_ordered {
             if self.blocking_spill_eligible(plan) {
-                return self.exec_blocking_spill(plan, &env, meter);
+                return self.exec_blocking_spill(plan, env, meter).map(Some);
             }
-            return Ok(Emitter::Final {
+            return Ok(Some(Emitter::Final {
                 rows: if plan.phys.join_steps.len() + 1 == plan.rels.len() && plan.rels.len() >= 3 {
-                    self.exec_streaming_nway_join(plan, &env, meter, params, outer, stmt_rng)?
+                    self.exec_streaming_nway_join(plan, env, meter, params, outer, stmt_rng)?
                         .rows
                 } else {
-                    self.exec_streaming_join(plan, &env, meter, params, outer, stmt_rng)?
+                    self.exec_streaming_join(plan, env, meter, params, outer, stmt_rng)?
                         .rows
                 },
-            });
+            }));
         }
 
         // Windowed top-N (spec/design/window.md §5.2, cost.md §3): a plain window query whose LIMIT is
@@ -932,7 +902,7 @@ impl Engine {
         // scan) scans only that prefix instead of the whole table — the window analog of the streaming
         // LIMIT short-circuit. Ineligible window queries fall through to the eager materialize below.
         if fast && self.window_top_n_eligible(plan) {
-            return self.exec_window_top_n(plan, &env, meter, params);
+            return self.exec_window_top_n(plan, env, meter, params).map(Some);
         }
 
         // Columnar projection fast path (batch, packed-leaf.md §11 Tracks A2–A4): a bare-column projection
@@ -946,9 +916,9 @@ impl Engine {
         if fast
             && meter.can_batch_costs()
             && vectorized_project_eligible(plan)
-            && let Some(em) = self.project_columnar(plan, &env, params, outer, meter)?
+            && let Some(em) = self.project_columnar(plan, env, params, outer, meter)?
         {
-            return Ok(em);
+            return Ok(Some(em));
         }
         // Under a cost ceiling the gather is an attempt, exactly as the aggregate lane's is (cost.md
         // §6.1): the row path here is the eager materialize below, which also scans and filters
@@ -963,7 +933,7 @@ impl Engine {
             let mark = meter.mark();
             let profile = self.explain_actual.borrow().clone();
             begin_attempt_inits();
-            let attempt = self.project_columnar(plan, &env, params, outer, meter);
+            let attempt = self.project_columnar(plan, env, params, outer, meter);
             let declined = matches!(attempt, Ok(None));
             let accepted = match attempt {
                 Ok(Some(em)) => Some(em),
@@ -984,7 +954,7 @@ impl Engine {
                 LANE_CEILING_ATTEMPTS.set((attempts + 1, fallbacks + accepted.is_none() as u64));
             }
             if let Some(em) = accepted {
-                return Ok(em);
+                return Ok(Some(em));
             }
             self.observe_path("fallback/project", -1, -1, -1);
             meter.rewind(mark);
@@ -992,7 +962,56 @@ impl Engine {
         }
 
         if fast && self.blocking_spill_eligible(plan) {
-            return self.exec_blocking_spill(plan, &env, meter);
+            return self.exec_blocking_spill(plan, env, meter).map(Some);
+        }
+
+        Ok(None)
+    }
+
+    /// Run a [`SelectPlan`]'s **blocking part** and return an [`Emitter`] describing how to emit its
+    /// output rows (spec/design/streaming.md §4, S4): the scan / join / `WHERE` / window / `ORDER BY`
+    /// / `GROUP BY` / `DISTINCT` all run here (charging their cost into `meter`), producing either an
+    /// intermediate `Buffer` (windowed, projected lazily on emission) or, for the special
+    /// input-streaming paths, a fully-formed `Final` result. The caller drives the emission — eagerly
+    /// ([`exec_select_plan`], the materialized `execute()` path) or lazily (`BufferedScan`, the
+    /// `query()` path) — so the output `Vec` is built once, by whichever drive is in use. The shared
+    /// `stmt_rng` threads the per-statement entropy through both the blocking part and the (possibly
+    /// deferred) projection, so a projection-list `uuidv7()`/`now()` draws the identical sequence
+    /// whichever drive runs it (streaming.md §6).
+    pub(crate) fn exec_select_emit(
+        &self,
+        plan: &SelectPlan,
+        outer: &[&[Value]],
+        params: &[Value],
+        ctes: CteCtx,
+        stmt_rng: &crate::seam::StmtRng,
+        meter: &mut Meter,
+    ) -> Result<Emitter> {
+        // A deferred body's key-bound uncorrelated subqueries run as its block is set up, before any
+        // scan opens (cost.md §3 "Subqueries").
+        self.run_block_bound_inits(plan, params, ctes, meter)?;
+        // A FROM-less SELECT starts with one logical zero-column row.
+        // A bare Result is the root, so its cursor already supplies this count.
+        if plan.rels.is_empty()
+            && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
+            && select_actual_root_node(plan) != "Result"
+        {
+            profile.record("Result".into(), 0).emitted(1);
+        }
+        let env = EvalEnv {
+            exec: self,
+            params,
+            outer,
+            rng: stmt_rng,
+            ctes,
+            host_batch: None,
+        };
+        // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below
+        // runs over an empty FROM (materialize_rel reads nothing), so aggregates still see their
+        // empty input.
+        let fast = !plan.where_contradiction();
+        if let Some(emitter) = self.try_select_emitter(plan, &env, meter, fast)? {
+            return Ok(emitter);
         }
 
         // Materialize each relation once, in primary-key order (base tables drain a ScanSource — the

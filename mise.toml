@@ -461,7 +461,11 @@ run = [{ task = "unit:rust" }, { task = "unit:go" }, { task = "unit:ts" }]
 
 [tasks."unit:rust"]
 description = "Run the Rust core's unit + integration tests (release)"
-run = "cargo test --release --manifest-path impl/rust/Cargo.toml"
+# A cached larger stack can mask violations of the 1 MiB budget (cost.md §7.1).
+run = '''
+export GLIBC_TUNABLES="${GLIBC_TUNABLES:+${GLIBC_TUNABLES}:}glibc.pthread.stack_cache_size=0"
+cargo test --release --manifest-path impl/rust/Cargo.toml
+'''
 
 [tasks."unit:go"]
 description = "Run the Go core's unit tests"

@@ -7351,6 +7351,9 @@ fn resolve_node(
     {
         return Ok((RExpr::Column(slot), ty));
     }
+    // Keep each arm's scratch out of this recursive dispatcher. Even a
+    // temporary Expr for a cast would enlarge every nested function call
+    // (cost.md §7.1).
     match e {
         // A `ROW(...)` constructor (spec/design/composite.md §1): resolve each field with no type
         // context (its natural type), producing an ANONYMOUS composite (`name = None`, fields named
@@ -7426,14 +7429,14 @@ fn resolve_node(
             resolve_column_ref(scope, agg, r, name)
         }),
         // `(expr).field` — composite field selection (spec/design/composite.md §S4).
-        Expr::FieldAccess { base, field } => {
+        Expr::FieldAccess { base, field } => outline(|| {
             // A field of a whole-row reference is the relation's column (grammar.md §15).
-            if let Some(r) = outline(|| resolve_whole_row_field(scope, agg, base, field)) {
+            if let Some(r) = resolve_whole_row_field(scope, agg, base, field) {
                 return r;
             }
             let (node, ty) = resolve(scope, base, None, agg, params)?;
             resolve_field_of(node, ty, field)
-        }
+        }),
         // `base[..][..]` — array subscript (spec/design/array.md §6). The base must be an array
         // (else 42804). Each subscript bound is an integer (PG int4) — a literal adapts; a
         // non-integer is 42804. If any spec is a slice the result is the array type (a sub-array);
@@ -7644,16 +7647,18 @@ fn resolve_node(
                 .composite_type(type_name)
                 .is_some_and(|ct| ct.fields.iter().any(|f| f.domain.is_some())) =>
         {
-            let cast = Expr::Cast {
-                inner: Box::new(Expr::Literal(Literal::Text(text.clone()), *pos)),
-                type_name: type_name.clone(),
-                type_mod: None,
-                pos: *pos,
-                cast_pos: *pos,
-                type_pos: *type_pos,
-                noop: Default::default(),
-            };
-            outline(|| resolve(scope, &cast, ctx, agg, params))
+            outline(|| {
+                let cast = Expr::Cast {
+                    inner: Box::new(Expr::Literal(Literal::Text(text.clone()), *pos)),
+                    type_name: type_name.clone(),
+                    type_mod: None,
+                    pos: *pos,
+                    cast_pos: *pos,
+                    type_pos: *type_pos,
+                    noop: Default::default(),
+                };
+                resolve(scope, &cast, ctx, agg, params)
+            })
         }
         Expr::TypedLiteral {
             type_name,
@@ -7903,13 +7908,14 @@ fn resolve_node(
             noop,
             ..
         } if is_domain_cast_target(scope, type_name) => {
-            let r =
-                outline(|| resolve_domain_cast(scope, e, type_name, type_mod, ctx, agg, params));
-            // A cast to a domain is a no-op only for an operand of that domain (§10.2).
-            if r.is_ok() {
-                noop.set(operand_domain(scope, inner).as_deref() == Some(type_name.as_str()));
-            }
-            r
+            outline(|| {
+                let r = resolve_domain_cast(scope, e, type_name, type_mod, ctx, agg, params);
+                // A cast to a domain is a no-op only for an operand of that domain (§10.2).
+                if r.is_ok() {
+                    noop.set(operand_domain(scope, inner).as_deref() == Some(type_name.as_str()));
+                }
+                r
+            })
         }
         Expr::Cast {
             inner,
@@ -7918,7 +7924,7 @@ fn resolve_node(
             pos,
             noop,
             ..
-        } => {
+        } => outline(|| {
             // `ARRAY[]::T[]` is the empty array (array.md §1): the cast supplies the element type the
             // constructor has none to infer, as for `'{}'::T[]`.
             let empty_array: Box<Expr>;
@@ -8236,7 +8242,7 @@ fn resolve_node(
                 }
             }
             r
-        }
+        }),
         Expr::Unary {
             op: UnaryOp::Neg,
             operand,

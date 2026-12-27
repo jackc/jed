@@ -3058,7 +3058,14 @@ The budget is kept by keeping frames on recursive paths small, not by counting s
 - Large values travel boxed: `EngineError` and `QueryPlan::Select` are boxed, and a regex program
   inside an `RExpr` is boxed. A `Result<T>` is then the size of `T`, not of the error.
 
-A change that grows a frame on one of these paths shows up as that test aborting.
+Keep temporary state for overload selection and specialized SELECT execution
+outside recursive operand resolution and input materialization. Even a path
+that a nested query never uses can enlarge every recursive frame if inlined.
+
+On glibc, a thread requesting 1 MiB can reuse a larger cached stack from
+an earlier test. This can mask a failure seen when the depth tests run
+alone. The Rust unit task disables the glibc thread stack cache for that
+process so the depth tests exercise the requested budget in the full suite.
 
 **Go: unbounded in practice.** Goroutine stacks grow on demand up to the runtime maximum (1 GB by
 default), so the depth limit is the only bound needed.
