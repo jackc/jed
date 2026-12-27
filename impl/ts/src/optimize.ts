@@ -30,6 +30,7 @@ import {
   detectINLBound,
   estimateScanCandidates,
   fkTypesEqual,
+  ginEmptyContainment,
   gistProbeKeys,
   inventoryScanCandidates,
   inventorySingleRelationCandidates,
@@ -470,6 +471,9 @@ function ruleCostedSingleRelationPipeline(
   let winner: SingleRelationPipelineCandidate | null = null;
   let winnerCost = 0n;
   const requested = plan.planRequest?.[0];
+  const allowFull =
+    !requested ||
+    matchesDecision(requested, 0, pkDir?.reverse ? "reverse" : "scan", scanIdentityForBound(null));
   for (const candidate of pipelines) {
     if (
       requested &&
@@ -479,6 +483,14 @@ function ruleCostedSingleRelationPipeline(
         candidate.pkReverse || candidate.indexOrder?.reverse ? "reverse" : "scan",
         candidate.identity,
       )
+    )
+      continue;
+    // Containing the empty array falls back to reading every table row.
+    // Retain the fallback for an explicit replay of the GIN access.
+    if (
+      allowFull &&
+      candidate.bound?.kind === "gin" &&
+      ginEmptyContainment(plan.filter, candidate.bound.gin)
     )
       continue;
     const trial: SelectPlan = {

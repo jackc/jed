@@ -733,6 +733,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   **gin_skip** — compare posting intersections with a full scan, then take descending
   key windows through containment, overlap and membership. Adding `AND cardinality(tags) > 0`
   forces a table recheck without changing any of these nonempty matches.
+  **gin_stats** — compare a bound array with the same predicate over a wrapped
+  column before and after ANALYZE. A common tag makes the full posting gather
+  expensive for a short prefix and worthwhile for a deep offset. Check both
+  windows across common, rare and empty array bindings in the same statement.
   **gin_or** — a GIN disjunction (`tags IN (Q1, Q2)`, an `OR` of `@>`/`&&`/`= ANY` arms) is compared
   with the same predicate with one arm spelled `NOT (tags <> Q)` / `Q <@ tags`, which no GIN
   strategy matches, so the `OR` full scans (gin.md §6.3);

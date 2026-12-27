@@ -376,7 +376,8 @@
 #   gin_stats — GIN term statistics (statistics.md §4.5/§6.1): the same `tags @> Q AND n = k` and
 #              `c = ANY(tags)` queries before and after ANALYZE, which flips their plans between the GIN
 #              index, the ordered index on n, and a full scan, plus the `<@` full-scan spellings. All
-#              must return the by-construction rows.
+#              must return the by-construction rows. Check short and deep prefixes on the same
+#              key-only containment query as both the array and the offset change.
 #   gin_mut  — a GIN-bounded UPDATE/DELETE: `UPDATE … WHERE tags @> Q` / `DELETE … WHERE c = ANY(tags)`
 #              bound their scan through the index (gin.md §6); the SAME predicates spelled `Q <@ COALESCE(tags, tags)`
 #              / `'{c}' <@ COALESCE(tags, tags)` are NOT GIN-accelerated (full scan). Applied to two identically-seeded
@@ -817,6 +818,8 @@ GIN_BYTEA_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan
 GIN_STATS_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index ddl.gin_index query.gin_scan
                    query.gin_any_eq maintenance.analyze maintenance.analyze_gin_terms dml.insert
                    dml.insert_select query.select query.set_returning query.order_by query.where_eq
+                   query.order_by_pk_scan query.limit query.offset query.limit_param query.bounded_limit_streaming
+                   expr.coalesce resource.cost_limit
                    types.i32 types.i64 types.array func.array func.array_containment
                    func.array_quantified expr.arithmetic cast.operator harness.params].freeze
 GIST_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_index_expr ddl.index_expr expr.arithmetic query.gist_scan dml.insert
@@ -4651,6 +4654,19 @@ def gen_gin_stats(seed)
       out << "# params: #{tag}"
       q(out, "I", "SELECT id FROM t WHERE tags @> ARRAY[$1::i32] ORDER BY id", hits)
       q(out, "I", "SELECT id FROM t WHERE '{#{tag}}'::i32[] <@ COALESCE(tags, tags) ORDER BY id", hits)
+    end
+    # A common tag always requires a complete posting gather for a GIN scan.
+    # Compare its first two and last two keys, including a switch back from
+    # the empty-array fallback, against a forced table scan.
+    [0, n - 2].each do |offset|
+      [[0], [rare], [], [0]].each do |terms|
+        hits = ids.call(->(g) { (terms - tags.call(g)).empty? }).reverse.drop(offset).first(2)
+        ["tags", "COALESCE(tags, tags)"].each do |column|
+          out << "# params: ARRAY[#{terms.join(', ')}], #{offset}"
+          out << "# max_cost: 1000000"
+          q(out, "I", "SELECT id FROM t WHERE #{column} @> $1 ORDER BY id DESC LIMIT 2 OFFSET $2", hits)
+        end
+      end
     end
     # Equal-frequency keys can share a custom plan. Wrapping the indexed
     # column disables the bound and tests that each lookup uses its own value.

@@ -2681,6 +2681,17 @@ alongside the id, requiring a table lookup. The other three can answer
 directly from posting keys. Keep the seeds, driver, cost limits and
 verification prefixes fixed when comparing versions.
 
+**Covering GIN plan selection.** `gin_covering_common`,
+`gin_covering_common_recheck`, `gin_covering_rare` and `gin_empty_contains` use the same
+16,384-row table after ANALYZE. Each array has two distinct tags.
+Tag 0 occurs in 12,288 rows. Each tag from 2 through 65 occurs in 256
+rows. All 66 terms fit in the term statistics. Compare the selected
+scan and the estimated and actual cost for the same bindings. The
+key-only queries should use GIN at both frequencies. Projecting the
+array length as well requires table rows, so the common-tag control
+should retain its table scan. Empty containment should go straight to
+the table, where every row qualifies. All four return keys in ascending order.
+
 **Aggregate controls.** Use `int_array_unnest_scan` and `int_array_unnest_mixed`
 to exercise a lateral array source with a simple fold and then with multiple
 accumulators including exact SUM. Compare `int_array_cardinality_scan` with

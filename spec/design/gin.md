@@ -746,14 +746,17 @@ Keep the ordinary path for all other expressions, including additional
 conjuncts and comparisons that require a residual check.
 
 Apply §6 step 1 first. In particular `@> '{}'` is a full scan and still
-requires its filter. For actual postings the integer term encoding is
+requires its filter. When it is the only predicate on a single table
+and the empty operand is known, prefer the direct table scan to the
+GIN fallback ([estimator.md §9.1](estimator.md)). For actual postings the integer term encoding is
 injective. The intersection, union or membership exactly identifies
 true rows, including in the presence of duplicate or NULL elements.
 Decode the untagged signed integer storage key, rejecting a malformed
 width with XX001. Retain the requested direction, OFFSET, LIMIT, result
 memory admission and row accounting. Record `scan/covering` with zero
-materialized input rows. This is a physical shortcut within the chosen
-GIN scan, with no change to plan selection or logical node identities.
+materialized input rows. Price this work during access selection and in
+EXPLAIN ([estimator.md §8.1](estimator.md)). It preserves the logical
+Scan and Filter nodes and can change which access path wins.
 
 **Ordered posting operations.** A pair of ordered posting lists can be
 unioned by advancing the smaller key and advancing both on a tie. For

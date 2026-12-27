@@ -1761,12 +1761,32 @@ impl Engine {
         }
         pipelines.sort_by(|a, b| a.identity.cmp(&b.identity));
 
+        let allowed = |candidate: &PipelineCandidate| {
+            request.is_none_or(|step| {
+                let method = PlanMethod::scan(candidate.pk_reverse, candidate.index_order.as_ref());
+                step.accepts(0, method, &candidate.identity)
+            })
+        };
+        let full_allowed = request.is_none()
+            || pipelines.iter().any(|candidate| {
+                candidate.identity.kind == ScanCandidateKind::Full && allowed(candidate)
+            });
         let mut winner: Option<(i64, PipelineCandidate)> = None;
         for mut candidate in pipelines {
-            if request.is_some_and(|step| {
-                let method = PlanMethod::scan(candidate.pk_reverse, candidate.index_order.as_ref());
-                !step.accepts(0, method, &candidate.identity)
-            }) {
+            if !allowed(&candidate) {
+                continue;
+            }
+            // A lone @> '{}' has no posting to read and falls back to the
+            // full table. Keep the fallback available for explicit replay.
+            if full_allowed
+                && let Some(ScanBound::Gin(gb)) = &candidate.bound
+                && gb.opclass == GinOpclass::Array
+                && gb.strategy == GinStrategy::Contains
+                && gb.and_cols.is_empty()
+                && gb.or_arms.is_empty()
+                && let Some(filter @ RExpr::ArrayFunc { .. }) = plan.filter.get()
+                && gin_bound_query(filter, gb).is_some_and(estimator_empty_array)
+            {
                 continue;
             }
             plan.phys.rel_bounds[0] = candidate.bound.take();

@@ -585,12 +585,17 @@ func (db *engine) statisticsGinLeafSelectivity(expr *rExpr, rel scopeRel) (selec
 		if strategy == ginEqual {
 			return selectivityExpr{}, false
 		}
-		estimate := db.statisticsGinEstimate(rel, column, opclass, strategy, operand)
-		if estimate == nil {
+		current, fact := db.currentColumnPopulation(rel, column)
+		if fact == nil || fact.Terms == nil {
 			return selectivityExpr{}, false
 		}
-		current := db.currentColumnStatistics(rel, column)
-		if current == nil {
+		// Containing an empty array tests only whether the column is
+		// non-NULL. This is a logical estimate, not a posting count.
+		if strategy == ginContains && !opclass.jsonb && opclass.host == nil && ginEmptyArrayOperand(operand) {
+			return statisticsSelectivity(current.nonnullRows, current.rows), true
+		}
+		estimate := db.statisticsGinEstimate(rel, column, opclass, strategy, operand)
+		if estimate == nil {
 			return selectivityExpr{}, false
 		}
 		return statisticsSelectivity(estimate.rows, current.rows), true

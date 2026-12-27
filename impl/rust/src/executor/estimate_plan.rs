@@ -1893,12 +1893,58 @@ impl Engine {
         }
     }
 
+    /// An exact GIN stream reads the complete posting lists, then pulls
+    /// storage keys only through the LIMIT window (estimator.md §8.1).
+    /// Price it here, where the complete ordering and projection are known.
+    fn estimate_covering_gin(&self, sp: &SelectPlan) -> Option<PlanEstimate> {
+        let [Some(bound @ ScanBound::Gin(gb))] = sp.phys.rel_bounds.as_slice() else {
+            return None;
+        };
+        if !streaming_scan_eligible(sp) || sp.where_contradiction() {
+            return None;
+        }
+        let rel = self.estimate_plan_rel_scope(&sp.rels[0])?;
+        let filter = sp.filter.get()?;
+        let operand = gin_bound_query(filter, gb)?;
+        exec_scan::gin_integer_cover(sp, rel.table, gb, operand, None)?;
+        // An empty containment operand requires an ordinary table scan.
+        if gb.strategy == GinStrategy::Contains && estimator_known_array_len(operand)? == 0 {
+            return None;
+        }
+        let (rows, entries, pages) =
+            gin_candidate_term_estimate(Some(bound), Some(filter), &rel, self).unwrap_or_else(
+                || {
+                    let store = self.store_scoped(rel.db.as_deref(), &rel.table.name);
+                    let selectivity = gb.structural_selectivity();
+                    let rows = estimate_rows(&selectivity, store.count().unwrap_or(0));
+                    let pages = gin_structural_pages(gb, &selectivity, &rel, self);
+                    (rows, rows, pages)
+                },
+            );
+        let mut scan = PlanEstimate::empty(rows);
+        if let Some(limit) = sp.limit {
+            scan.rows = if limit == 0 {
+                0
+            } else {
+                rows.min(sat_add(limit, sp.offset.unwrap_or(0)))
+            };
+        }
+        scan.add_unit(UNIT_GIN_ENTRY, entries);
+        scan.add_unit(UNIT_PAGE_READ, pages);
+        scan.add_unit(UNIT_STORAGE_ROW_READ, scan.rows);
+        Some(scan)
+    }
+
     pub(super) fn estimate_select_plan(
         &self,
         sp: &SelectPlan,
         ctx: Option<&EstimateCteCtx>,
     ) -> EstimatedPlan {
-        let mut plan = if sp.rels.is_empty() {
+        let covering = self.estimate_covering_gin(sp);
+        let gin_cover = covering.is_some();
+        let mut plan = if let Some(scan) = covering {
+            EstimatedPlan::leaf(scan)
+        } else if sp.rels.is_empty() {
             // One virtual row, unless a WHERE contradiction removes it (planner.md §3.1).
             EstimatedPlan::leaf(PlanEstimate::empty(if sp.where_contradiction() {
                 0
@@ -1912,7 +1958,8 @@ impl Engine {
         let ordered = self.estimate_ordered_existence(sp, &plan.root);
         if let Some(prefix) = &ordered {
             self.cap_streaming_scan_estimate(&mut plan, sp, prefix.input_rows);
-        } else if let Some(limit) = sp.limit
+        } else if !gin_cover
+            && let Some(limit) = sp.limit
             && !sp.distinct
             && (streaming_scan_eligible(sp)
                 || sp.phys.index_order.is_some()
@@ -1980,6 +2027,11 @@ impl Engine {
                 prefix.filter.logical_rows,
                 prefix.filter.units,
             );
+        } else if gin_cover {
+            // Keep the logical Filter node. Every posting key qualifies.
+            let rows = plan.root.rows;
+            let logical_rows = plan.root.logical_rows;
+            plan = EstimatedPlan::wrap(plan, rows, logical_rows, [0; ESTIMATOR_UNIT_COUNT]);
         } else if let Some(filter) = sp.post_join_filter() {
             let input_rows = plan.root.rows;
             let logical_rows = estimate_rows(

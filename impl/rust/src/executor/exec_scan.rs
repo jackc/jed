@@ -40,13 +40,14 @@ struct StreamingActual {
 
 /// A GIN bound proves the entire filter only for these lossless integer
 /// array strategies with no other expression work (gin.md §6). A single
-/// projected integer primary key is then the posting suffix itself.
-fn gin_integer_cover(
+/// projected integer primary key is then the posting suffix itself. Planning
+/// assumes scalar bindings fit their integer context, execution checks them.
+pub(super) fn gin_integer_cover(
     plan: &SelectPlan,
     table: &Table,
     gb: &GinBound,
     operand: &RExpr,
-    params: &[Value],
+    params: Option<&[Value]>,
 ) -> Option<ScalarType> {
     let pk = table.primary_key_index()?;
     let Type::Scalar(ty) = table.columns[pk].ty else {
@@ -75,7 +76,7 @@ fn gin_integer_cover(
                 _ => return false,
             },
         };
-        matches!(params.get(index), Some(Value::Int(_) | Value::Null))
+        params.is_none_or(|p| matches!(p.get(index), Some(Value::Int(_) | Value::Null)))
     };
     let exact = match (gb.strategy, plan.filter.get()?) {
         (GinStrategy::Member, RExpr::Quantified { .. }) => integer(operand),
@@ -520,7 +521,7 @@ impl Engine {
                 if let Some((mut keys, pages)) = postings {
                     meter.charge_block(pages, 0);
                     let cover = query.and_then(|operand| {
-                        gin_integer_cover(plan, snap.table(name)?, gb, operand, params)
+                        gin_integer_cover(plan, snap.table(name)?, gb, operand, Some(params))
                     });
                     gin_covering = cover.is_some() && !keys.is_empty();
                     if can_pull && plan.phys.pk_reverse {

@@ -269,6 +269,10 @@ when its probe read a value. The reads are:
 - a GIN-served operand on a column with GIN term facts ([statistics.md §6.1](statistics.md)),
   including an `ARRAY[...]` of parameters and eligible scalar casts such as
   `ARRAY[$1::bigint]`. Probe the binding even when its fit can only be checked after binding;
+- the whole-array operand in a standalone GIN containment candidate (`col @> $1`
+  or its commutator, §9.1), even without term facts. An empty array requires
+  a table scan. Scalar parameters and elements of a flat array need no new
+  binding read to price coverage;
 - the array operand of an `x = ANY(array)` (§7), and so of a `key = ANY(array)` interval set: its
   element count shapes every such estimate, so a bound list always plans per execution;
 - a contradiction proof that compares two literals: two comparisons on one operand, a comparison
@@ -665,7 +669,22 @@ weight; the owning base unit still counts the operation. Runtime metering remain
 - GIN `gin_entry` defaults to the estimated candidate/posting rows (term facts refine it to the
   skip-scan's expected entry reads, [statistics.md §6.1](statistics.md)); GiST `gist_descent` uses the
   admitted resident structural descent count where available, otherwise the estimated non-leaf
-  pages of its bound. Both retain their ordinary table-fetch and residual costs.
+  pages of its bound. Both retain ordinary table-fetch and residual costs
+  outside the exact covering case below.
+- **Covering GIN.** When pricing a complete single-table streaming SELECT
+  candidate (§9.1) or reporting its selected plan, use the same structural
+  proof as [gin.md §6](gin.md). Assume scalar bindings in those positions
+  fit their integer context, including plain parameter casts. Execution
+  still checks the actual values. For containment require a known
+  positive operand length (§8.2). An empty array, SQL NULL or an
+  unavailable whole-array parameter gets no discount. Leave term statistics and
+  structural cardinality rules unchanged.
+  Retain the entire estimated posting page and `gin_entry` counts. Charge
+  one `storage_row_read` per key pulled and ordinary output work. Estimate
+  zero table pages, `index_fetch`, and residual expression work, including
+  traversal. Keep the Filter node with the Scan's row count. The proof
+  requires the complete physical pipeline, so it cannot discount general
+  base access, a mutation, or a join input.
 - Interval sets sum disjoint interval page estimates in canonical interval order with saturation.
   A `key = ANY(A)` disjunct contributes one equality disjunct per estimator element of `A` (§7),
   each conjoined with the comparisons of the AND leaf the array sits in, so
@@ -877,7 +896,10 @@ departs from PostgreSQL's LIMIT fraction `T / S` of a path's cost and from §8.2
 it, which keeps a PK-ordered `LIMIT 1` scan ahead of an index whose survivors the default
 selectivity undercounts (`query/index_scan.test`). An unbounded secondary-index
 order prices the expected index prefix plus table point fetches. Bound index/GiST/GIN paths retain
-their conservative structural descent and reduce admitted table fetches. A join-PK-ordered
+their conservative structural descent and reduce admitted table fetches.
+For a covering GIN scan every key qualifies. Cap the pulled keys directly
+at `OFFSET + LIMIT` (zero when LIMIT is zero) while retaining the entire
+posting gather, even for a zero-row prefix. A join-PK-ordered
 stream applies §8.2's deterministic final-step prefix model while retaining its complete left
 subtree, base materialization, and hash-build work. Consequently estimates are computed over a
 complete candidate pipeline rather than by blindly adding immutable logical-node estimates.
@@ -1057,6 +1079,16 @@ partial-index scan, [indexes.md](indexes.md) §9.2 — a B-tree candidate under 
 partial index with no ordinary bound), every GiST bound, every GIN bound, PK interval set, every
 ordered-index interval set, and full scan. A multi-relation inventory never holds a full
 partial-index scan.
+
+For a single-table SELECT, discard a redundant GIN alternative when the
+entire filter is a built-in array containment predicate `col @> Q`
+(including the commutator) and Q is a known empty array. A lone GIN
+bound would load the full table through its fallback. Prefer the direct
+table scan whenever that alternative is allowed, including wildcard plan
+requests. An explicit GIN request can still exercise the fallback. Check a
+folded array, flat constructor or whole-array binding, distinguishing
+SQL NULL from a zero-length array. Other conjuncts, host classes, combined
+bounds, joins and mutations retain their ordinary candidate sets.
 
 The selector compares **complete single-relation physical pipelines**, not isolated base scans.
 Each access candidate is composed with the ordering property it naturally provides:

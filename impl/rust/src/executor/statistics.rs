@@ -915,9 +915,19 @@ fn statistics_gin_leaf_selectivity(
         if strategy == GinStrategy::Equal {
             return None;
         }
-        let estimate = statistics_gin_estimate(rel, column, &opclass, strategy, operand, catalog)?;
-        let current = current_column_statistics(rel, column, catalog)?;
-        return Some(statistics_fraction(estimate.rows, current.rows));
+        let current = current_column_population(rel, column, catalog)?;
+        current.fact.terms.as_ref()?;
+        // Empty containment qualifies every non-NULL array, including
+        // arrays absent from the postings. This is only a logical estimate.
+        let rows = if opclass == GinOpclass::Array
+            && strategy == GinStrategy::Contains
+            && estimator_empty_array(operand)
+        {
+            current.nonnull_rows
+        } else {
+            statistics_gin_estimate(rel, column, &opclass, strategy, operand, catalog)?.rows
+        };
+        return Some(statistics_fraction(rows, current.rows));
     }
     None
 }

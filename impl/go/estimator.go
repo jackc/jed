@@ -3693,9 +3693,86 @@ func (db *engine) estimateDistinctOnRows(sp *selectPlan, input int64) int64 {
 	return rows
 }
 
+func (gb *ginBoundPlan) emptyContainment(filter *rExpr) bool {
+	return gb.strategy == ginContains && gb.host == nil && !gb.jsonb &&
+		len(gb.orArms) == 0 && len(gb.andCols) == 0 && filter != nil && filter.kind == reArrayFunc &&
+		ginEmptyArrayOperand(ginBoundQuery(filter, gb))
+}
+
+// A known empty array makes containment true on every non-NULL array.
+// A NULL parameter has no matches and must retain its cheap empty bound.
+func ginEmptyArrayOperand(q *rExpr) bool {
+	if q == nil {
+		return false
+	}
+	switch q.kind {
+	case reConstArray:
+		return len(q.cArray.Elements) == 0
+	case reArray:
+		return !q.nested && len(q.sargs) == 0
+	case reParam:
+		v, ok := q.plan.boundValue(q.index)
+		return ok && v.kind == ValArray && len(v.arrayVal().Elements) == 0
+	}
+	return false
+}
+
+// estimateCoveringGin prices only complete streaming candidates. A key
+// satisfies the entire filter, so the scan pays the full posting gather
+// and the keys actually pulled, with no table lookups (estimator.md §8.1).
+func (db *engine) estimateCoveringGin(sp *selectPlan) (planEstimate, bool) {
+	if len(sp.phys.relBounds) != 1 || sp.phys.relBounds[0] == nil || sp.filter == nil {
+		return planEstimate{}, false
+	}
+	bound := sp.phys.relBounds[0]
+	gb := bound.gin
+	if gb == nil || !streamingScanEligible(sp) || sp.whereContradiction() {
+		return planEstimate{}, false
+	}
+	rel, ok := db.planRelScope(sp.rels[0])
+	q := ginBoundQuery(sp.filter, gb)
+	if !ok || !ginIntegerCover(sp, rel.table, gb, q, nil) {
+		return planEstimate{}, false
+	}
+	if gb.strategy == ginContains {
+		// Empty containment falls back to a table scan. Read a whole
+		// array binding here, never the values of constructor elements.
+		if n, known := estimatorKnownArrayLen(q); !known || n == 0 {
+			return planEstimate{}, false
+		}
+	}
+	work, ok := db.ginCandidateTermEstimate(bound, sp.filter, rel)
+	if !ok {
+		store := db.lkpStoreScoped(rel.db, rel.table.Name)
+		if store == nil {
+			return planEstimate{}, false
+		}
+		rows, _ := store.Count()
+		sel := gb.structuralSelectivity()
+		work.rows = estimateSelectivity(sel, rows)
+		work.entries = work.rows
+		work.pages = db.ginStructuralPages(gb, sel, rel, int64(store.NodeCount()), int64(store.Height()))
+	}
+	scan := planEstimate{rows: work.rows, logicalRows: work.rows}
+	if sp.limit != nil {
+		target := *sp.limit
+		if target > 0 && sp.offset != nil {
+			target = satEstimateAdd(target, *sp.offset)
+		}
+		scan.rows = min64(scan.rows, target)
+	}
+	scan.units[estimatorUnitPageRead] = work.pages
+	scan.units[estimatorUnitGinEntry] = work.entries
+	scan.units[estimatorUnitStorageRowRead] = scan.rows
+	return scan, true
+}
+
 func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estimatedPlan {
 	var plan estimatedPlan
-	if len(sp.rels) == 0 {
+	ginScan, covered := db.estimateCoveringGin(sp)
+	if covered {
+		plan = leafEstimatedPlan(ginScan)
+	} else if len(sp.rels) == 0 {
 		// One virtual row, unless a WHERE contradiction removes it (planner.md §3.1).
 		rows := int64(1)
 		if sp.whereContradiction() {
@@ -3707,7 +3784,7 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 	}
 	streamedGroups := int64(-1)
 	var existence *orderedExistenceEstimate
-	if sp.limit != nil && !sp.distinct && (streamingScanEligible(sp) || sp.phys.indexOrder != nil || sp.phys.nearest != nil || db.windowTopNEligible(sp)) {
+	if !covered && sp.limit != nil && !sp.distinct && (streamingScanEligible(sp) || sp.phys.indexOrder != nil || sp.phys.nearest != nil || db.windowTopNEligible(sp)) {
 		target := *sp.limit
 		if sp.offset != nil {
 			target = satEstimateAdd(target, *sp.offset)
@@ -3770,7 +3847,9 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 	if len(sp.phys.relBounds) == 1 && sp.phys.relBounds[0] != nil {
 		exact = sp.phys.relBounds[0].index
 	}
-	if filter := sp.postJoinFilter(); filter != nil {
+	if covered {
+		plan = wrapEstimatedPlan(plan, ginScan.rows, ginScan.logicalRows, [estimatorUnitCount]int64{})
+	} else if filter := sp.postJoinFilter(); filter != nil {
 		inputRows := plan.root.rows
 		if existence != nil {
 			f := existence.filter

@@ -7195,6 +7195,100 @@ setup_sql = [
   "ANALYZE tstats"
 ]
 
+# Covering GIN plan selection (estimator.md §8.1). Tag 0 matches three quarters of
+# the table. Adding the array length requires a table lookup for each candidate.
+# The rare tags have equal frequencies so a new binding changes only the keys.
+[[bench]]
+name = "gin_covering_common"
+description = "Common tag after ANALYZE, returning 12,288 primary keys directly from GIN postings"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT id FROM gin_freq WHERE tags @> ARRAY[$1::bigint] ORDER BY id"
+warmup = 10
+iterations = 300
+seed = 4393
+expect_rows_per_iter = 12288
+setup_sql = [
+  "DROP TABLE IF EXISTS gin_freq",
+  "CREATE TABLE gin_freq (id bigint PRIMARY KEY, tags bigint[])",
+  "INSERT INTO gin_freq SELECT g, ARRAY[CASE WHEN g % 4 = 0 THEN 1 ELSE 0 END, 2 + g % 64] FROM generate_series(1, 16384) AS g",
+  "CREATE INDEX gin_freq_tags ON gin_freq USING gin (tags)",
+  "ANALYZE gin_freq"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 0
+
+[[bench]]
+name = "gin_covering_common_recheck"
+description = "Same common tag and 12,288 keys, also returning array lengths to require table rows"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT id, cardinality(tags) FROM gin_freq WHERE tags @> ARRAY[$1::bigint] ORDER BY id"
+warmup = 10
+iterations = 300
+seed = 4393
+expect_rows_per_iter = 12288
+setup_sql = [
+  "DROP TABLE IF EXISTS gin_freq",
+  "CREATE TABLE gin_freq (id bigint PRIMARY KEY, tags bigint[])",
+  "INSERT INTO gin_freq SELECT g, ARRAY[CASE WHEN g % 4 = 0 THEN 1 ELSE 0 END, 2 + g % 64] FROM generate_series(1, 16384) AS g",
+  "CREATE INDEX gin_freq_tags ON gin_freq USING gin (tags)",
+  "ANALYZE gin_freq"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 0
+
+[[bench]]
+name = "gin_covering_rare"
+description = "Changing rare tags after ANALYZE, each returning 256 primary keys from GIN postings"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT id FROM gin_freq WHERE tags @> ARRAY[$1::bigint] ORDER BY id"
+warmup = 100
+iterations = 12000
+seed = 4393
+expect_rows_per_iter = 256
+setup_sql = [
+  "DROP TABLE IF EXISTS gin_freq",
+  "CREATE TABLE gin_freq (id bigint PRIMARY KEY, tags bigint[])",
+  "INSERT INTO gin_freq SELECT g, ARRAY[CASE WHEN g % 4 = 0 THEN 1 ELSE 0 END, 2 + g % 64] FROM generate_series(1, 16384) AS g",
+  "CREATE INDEX gin_freq_tags ON gin_freq USING gin (tags)",
+  "ANALYZE gin_freq"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 2
+max = 65
+
+[[bench]]
+name = "gin_empty_contains"
+description = "Empty containment matches every non-NULL array and needs a direct table scan"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT id FROM gin_freq WHERE tags @> '{}'::bigint[] ORDER BY id"
+warmup = 10
+iterations = 300
+seed = 4393
+expect_rows_per_iter = 16384
+setup_sql = [
+  "DROP TABLE IF EXISTS gin_freq",
+  "CREATE TABLE gin_freq (id bigint PRIMARY KEY, tags bigint[])",
+  "INSERT INTO gin_freq SELECT g, ARRAY[CASE WHEN g % 4 = 0 THEN 1 ELSE 0 END, 2 + g % 64] FROM generate_series(1, 16384) AS g",
+  "CREATE INDEX gin_freq_tags ON gin_freq USING gin (tags)",
+  "ANALYZE gin_freq"
+]
+
 # Variable-width full scans (spec/design/packed-leaf.md §11 Track A4). A 100k-row scratch table with
 # a nullable text column (100 values, every fifth row NULL), a text[] column, and a bytea column, with
 # no secondary index, so every query scans the table. Before A4 any scan touching a variable-width

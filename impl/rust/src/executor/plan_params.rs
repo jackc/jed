@@ -48,37 +48,36 @@ pub(super) fn defer_replay_probe() -> bool {
     })
 }
 
-/// The plan-time constant of bound parameter `i`, or `None` when the value is unavailable (a probe
-/// frame — which records the statement as parameter-sensitive — no frame, or a value with no
-/// literal form).
-pub(crate) fn param_value(i: usize) -> Option<RExpr> {
-    FRAMES.with(|frames| match frames.borrow_mut().last_mut() {
-        Some(Frame::Probe { sensitive, .. }) => {
+/// An exact read marks the probe sensitive and restricts custom reuse to
+/// the same binding. Inspect the value in place, including for array lengths.
+fn read_param<T>(i: usize, read: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
+    FRAMES.with(|frames| match frames.borrow_mut().last_mut()? {
+        Frame::Probe { sensitive, .. } => {
             *sensitive = true;
             None
         }
-        Some(Frame::Custom { values, reuse, .. }) => {
+        Frame::Custom { values, reuse, .. } => {
             *reuse = Observation::Exact;
-            values.get(i).and_then(value_const)
+            read(values.get(i)?)
         }
-        None => None,
     })
 }
 
-/// The bound value of parameter `i` itself, for a plan-time read that needs the value rather than
-/// its literal constant (a `LIMIT $n` / `OFFSET $n` count). `None` when it is unavailable — a probe
-/// frame, which records the statement as parameter-sensitive so the custom plan reads it, or no frame.
+/// The plan-time constant of a bound parameter, when it has a literal form.
+pub(crate) fn param_value(i: usize) -> Option<RExpr> {
+    read_param(i, value_const)
+}
+
+/// The binding itself for a read such as a LIMIT or OFFSET count.
 pub(crate) fn param_bound_value(i: usize) -> Option<Value> {
-    FRAMES.with(|frames| match frames.borrow_mut().last_mut() {
-        Some(Frame::Probe { sensitive, .. }) => {
-            *sensitive = true;
-            None
-        }
-        Some(Frame::Custom { values, reuse, .. }) => {
-            *reuse = Observation::Exact;
-            values.get(i).cloned()
-        }
-        None => None,
+    read_param(i, |value| Some(value.clone()))
+}
+
+pub(super) fn param_array_len(i: usize) -> Option<i64> {
+    read_param(i, |value| match value {
+        Value::Array(a) => Some(a.elements.len() as i64),
+        Value::Null => Some(0),
+        _ => None,
     })
 }
 

@@ -2236,6 +2236,9 @@ pub(crate) fn estimator_null_array(array: &RExpr) -> bool {
 /// (estimator.md §8.2): an `ARRAY[...]` constructor's elements, or a plan-time-readable array's
 /// flattened elements (a NULL array has none). `None` for any other operand.
 pub(super) fn estimator_known_array_len(array: &RExpr) -> Option<i64> {
+    if let RExpr::Param(i) = array {
+        return plan_params::param_array_len(*i);
+    }
     if let RExpr::Array {
         elems,
         nested: false,
@@ -2249,6 +2252,12 @@ pub(super) fn estimator_known_array_len(array: &RExpr) -> Option<i64> {
         RExpr::ConstArray(a) => Some(a.elements.len() as i64),
         _ => None,
     }
+}
+
+/// Only a real empty array triggers the containment fallback. SQL NULL
+/// also has zero estimated elements, but cannot match any input.
+pub(super) fn estimator_empty_array(array: &RExpr) -> bool {
+    estimator_known_array_len(array) == Some(0) && !estimator_is_null(array)
 }
 
 /// Whether an array operand is constant for the whole relation: a parameter, an array constant, a
@@ -3248,7 +3257,7 @@ pub(crate) fn estimator_clamp_pages(rows: i64, nodes: i64, height: i64) -> i64 {
 
 /// A GIN candidate's `(scan rows, gin_entry, index pages)` from its column's term statistics
 /// (statistics.md §6.1), or `None` when the access-method default applies.
-fn gin_candidate_term_estimate(
+pub(super) fn gin_candidate_term_estimate(
     bound: Option<&ScanBound>,
     residual: Option<&RExpr>,
     rel: &ScopeRel<'_>,

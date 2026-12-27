@@ -429,8 +429,11 @@ element-type conversion of `c`. Array `=` keeps the structural equality estimate
 only its GIN candidate uses the terms (below). Then:
 
 - **Provably empty** (a NULL operand, an unmatchable element, `?|` with no non-NULL key): zero rows.
-- **Full-scan fallback** (`@> '{}'`, `?&` with no non-NULL key): no term estimate; §7 of
-  [estimator.md](estimator.md) applies.
+- **Full-scan fallback** (`@> '{}'`, `?&` with no non-NULL key): no posting estimate.
+  For built-in array containment with a known empty array, every non-NULL array
+  qualifies, so use the current non-NULL population for logical selectivity
+  when term facts are present. This does not apply to SQL NULL or JSON.
+  Otherwise §7 of [estimator.md](estimator.md) applies.
 - **The empty item** (`col <@ Q`, and array `=`'s candidate for `col = '{}'`): no term estimate,
   since the facts count no empty arrays (an empty array has no term); §7 of
   [estimator.md](estimator.md) applies. (`Q <@ col` is `col @> Q` and takes the ALL rule.)

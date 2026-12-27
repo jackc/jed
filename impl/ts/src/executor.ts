@@ -413,6 +413,7 @@ import {
   DEFAULT_STORED_ELEMENTS, DEFAULT_PAYLOAD_BYTES, WIDE_COLUMN_BYTES, ADDITIONAL_KEY_BUCKETS,
   UNIT_CTE_SCAN_ROW,
   UNIT_GENERATED_ROW,
+  UNIT_GIN_ENTRY,
   UNIT_HASH_BUILD,
   UNIT_HASH_PROBE,
   UNIT_INDEX_FETCH,
@@ -7823,16 +7824,49 @@ export class Engine {
     return input > maxRows ? maxRows : input;
   }
 
+  // Only a complete streaming pipeline can avoid both the fetch and the
+  // residual. General base access estimates also serve joins and mutations.
+  private estimateCoveringGin(sp: SelectPlan): PlanEstimate | null {
+    const bound = sp.phys.relBounds[0];
+    if (bound?.kind !== "gin" || !sp.filter || !streamingScanEligible(sp) || whereContradiction(sp))
+      return null;
+    const rel = this.estimatePlanRelScope(sp.rels[0]!);
+    const query = ginQueryOperand(sp.filter, bound.gin);
+    if (!rel || !query || ginCoverKey(sp, rel.table, bound.gin, query, null) === null) return null;
+    // A whole-array containment binding must be known to have elements.
+    if (bound.gin.strategy === "contains" && !(estimatorKnownArrayLen(query) ?? 0n)) return null;
+
+    let work = ginCandidateTermEstimate(bound, sp.filter, rel, this);
+    if (work === null) {
+      const selectivity = ginStructuralSelectivity(bound.gin);
+      const rows = estimateSelectivity(selectivity, this.estimatorStore(rel.db, rel.table.name).count() ?? 0n);
+      const pages = ginStructuralPages(bound.gin, selectivity, rel, this);
+      work = { rows, entries: rows, pages };
+    }
+    const scan = emptyPlanEstimate(work.rows);
+    // LIMIT shortens only the key walk. Even LIMIT 0 gathers all postings.
+    if (sp.limit !== null) {
+      const cap = sp.limit === 0n ? 0n : saturatingEstimateAdd(sp.limit, sp.offset ?? 0n);
+      if (cap < scan.rows) scan.rows = cap;
+    }
+    scan.units[UNIT_GIN_ENTRY] = work.entries;
+    scan.units[UNIT_PAGE_READ] = work.pages;
+    scan.units[UNIT_STORAGE_ROW_READ] = scan.rows;
+    return scan;
+  }
+
   private estimateSelectPlan(sp: SelectPlan, ctx: EstimateCteContext | null): EstimatedPlan {
+    const coveringGin = this.estimateCoveringGin(sp);
     // A FROM-less SELECT reads one virtual row, unless a WHERE contradiction removes it
     // (planner.md §3.1).
-    let plan =
+    let plan = coveringGin ? leafEstimatedPlan(coveringGin) :
       sp.rels.length === 0
         ? leafEstimatedPlan(emptyPlanEstimate(whereContradiction(sp) ? 0n : 1n))
         : this.estimateJoinTree(sp, sp.rels.length, ctx);
     let streamedGroups: bigint | null = null;
     let ordered: OrderedExistenceEstimate | null = null;
     if (
+      !coveringGin &&
       sp.limit !== null &&
       !sp.distinct &&
       (streamingScanEligible(sp) ||
@@ -7894,6 +7928,9 @@ export class Engine {
     if (ordered) {
       const { rows, logicalRows, units } = ordered.filter;
       plan = wrapEstimatedPlan(plan, rows, logicalRows, units);
+    } else if (coveringGin) {
+      // Keep the logical Filter with the Scan's cardinality and no local work.
+      plan = wrapEstimatedPlan(plan, plan.root.rows, plan.root.logicalRows, []);
     } else if (filter !== null) {
       const inputRows = plan.root.rows;
       const logicalRows = estimateSelectivity(
@@ -41080,7 +41117,7 @@ function ginCoverKey(
   table: Table | undefined,
   gb: GinBound,
   query: RExpr,
-  params: Value[],
+  params: Value[] | null,
 ): ScalarType | null {
   if (
     !table || table.pk.length !== 1 || plan.distinct || plan.distinctOn !== 0 ||
@@ -41098,6 +41135,9 @@ function ginCoverKey(
     if (e.kind === "constInt" || e.kind === "constNull") return true;
     if (ginParameterCast(e) && isInteger(e.target)) e = e.operand;
     if (e.kind !== "param") return false;
+    // Pricing assumes a scalar binding fits its integer context. Reading
+    // it here would spuriously make a value-blind statement sensitive.
+    if (params === null) return true;
     const v = params[e.index];
     return v?.kind === "int" || v?.kind === "null";
   };
@@ -41108,6 +41148,23 @@ function ginCoverKey(
   // Resolution has already checked the array element type against the column.
   return query.kind === "constArray" || query.kind === "param" ||
     (query.kind === "array" && !query.nested && query.elements.every(integer)) ? pk : null;
+}
+
+// Unlike an empty array, SQL NULL never triggers a full-scan fallback.
+function knownEmptyGinArray(query: RExpr): boolean {
+  if (query.kind === "array") return !query.nested && query.elements.length === 0;
+  const value = query.kind === "param" ? paramValue(query.index) :
+    query.kind === "constArray" ? query.value : null;
+  return value?.kind === "array" && value.elements.length === 0;
+}
+
+export function ginEmptyContainment(filter: RExpr | null, gb: GinBound): boolean {
+  if (
+    filter?.kind !== "arrayFunc" || gb.strategy !== "contains" ||
+    gb.andCols.length || gb.orArms.length || ginArmOpclass(gb) !== "array"
+  ) return false;
+  const query = ginQueryOperand(filter, gb);
+  return query !== null && knownEmptyGinArray(query);
 }
 
 // GinArm is one arm of a disjunctive GIN bound (gin.md §6.3): its strategy (which implies the
@@ -42913,10 +42970,16 @@ function statisticsGinLeafSelectivity(
     if (m === null) continue;
     if (m.strategy === "equal") return null;
     const estimate = statisticsGinEstimate(rel, column, m.strategy, m.query, engine);
-    if (estimate === null) return null;
+    // Empty containment admits every non-NULL array. This is a logical
+    // row estimate only: the fallback has no postings to price.
+    if (estimate === null) {
+      if (opclass !== "array" || m.strategy !== "contains") return null;
+      const fact = engine.estimatorColumnStatistics(rel.db, rel.table.name, column);
+      if (!fact?.terms || !knownEmptyGinArray(m.query)) return null;
+    }
     const current = currentColumnStatistics(engine, rel, column);
     if (current === null) return null;
-    return statisticsSelectivity(estimate.rows, current.rows);
+    return statisticsSelectivity(estimate?.rows ?? current.nonnullRows, current.rows);
   }
   return null;
 }

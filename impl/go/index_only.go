@@ -478,6 +478,8 @@ func (db *engine) gatherIndexRows(plan *selectPlan, ri int, ib *indexBoundPlan, 
 // ginIntegerCover recognizes the entire predicate, not just one matched
 // conjunct. An integer array's lossless posting set proves these three
 // strategies, and a bare integer PK is the posting suffix (gin.md §6).
+// Planning passes nil to price scalar parameters by their integer context
+// without making the plan depend on the binding. Execution checks the value.
 func ginIntegerCover(plan *selectPlan, t *catTable, gb *ginBoundPlan, q *rExpr, params []Value) bool {
 	if q == nil || plan.distinct || plan.distinctOn != 0 || len(plan.projections) != 1 || len(t.PK) != 1 ||
 		gb.jsonb || gb.host != nil || len(gb.orArms) != 0 || len(gb.andCols) != 0 || plan.filter.kind == reAnd {
@@ -496,7 +498,7 @@ func ginIntegerCover(plan *selectPlan, t *catTable, gb *ginBoundPlan, q *rExpr, 
 		if plainParameterCast(e) && e.result.IsInteger() {
 			e = e.operand
 		}
-		return e.kind == reParam && (params[e.index].kind == ValInt || params[e.index].IsNull())
+		return e.kind == reParam && (params == nil || params[e.index].kind == ValInt || params[e.index].IsNull())
 	}
 	switch gb.strategy {
 	case ginMember:

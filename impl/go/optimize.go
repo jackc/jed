@@ -417,9 +417,17 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 		return bytes.Compare([]byte(a.indexName), []byte(b.indexName)) < 0
 	})
 
+	fullAllowed := replay == nil || len(replay.request) == 0 ||
+		replay.request[0].matches(planDecision{0, planScanMethod(pkReverse, nil), "full"})
 	winner, winnerCost := -1, int64(0)
 	for i, pipe := range pipelines {
 		if replay != nil && !replay.accept(0, 0, planScanMethod(pipe.pkReverse, pipe.indexOrder), pipe.identity) {
+			continue
+		}
+		// Empty containment cannot enumerate its matches from postings.
+		// Prefer the direct scan over gathering the entire table as a
+		// fallback, unless a replay request specifically needs the bound.
+		if fullAllowed && pipe.bound != nil && pipe.bound.gin != nil && pipe.bound.gin.emptyContainment(plan.filter) {
 			continue
 		}
 		trial := *plan
