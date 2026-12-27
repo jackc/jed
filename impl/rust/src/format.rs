@@ -342,7 +342,7 @@ use leaf_compact::{
     ArrAcc, DictAcc, ForFacts, Item, LEAF_FLAG_FIXED_KEY, LEAF_FLAG_PREFIX, REGION_ARR,
     REGION_BITS, REGION_DICT, REGION_FOR, TAG_INLINE_BARE, arr_bits, arr_elem_width, arr_elems,
     arr_saving, bit_eligible, bits_saving, dict_saving, for_kind1_saving, for_width, get_bits,
-    leaf_prefix_len, put_be_uint, put_bits, span_item,
+    leaf_prefix_len, put_be_uint, span_item,
 };
 pub(crate) use leaf_compact::{
     DistinctGroup, LeafScan, LeafShape, LeafSizes, SplitFacts, be_uint, index_shape, leaf_base,
@@ -5260,7 +5260,8 @@ fn encode_leaf_keys_len<K: AsRef<[u8]>>(
 /// A fixed-width column gives `body` as `n` dense slots (zeros for NULL) and no `ends`; a
 /// variable-width column gives its tagged spans laid end to end in `body` (nothing for NULL) and
 /// each value's end offset in `ends`. The region is a function of these bytes and `nulls` alone,
-/// so the full encoder and the patch encoder (leaf_lazy.rs) both write it through here.
+/// so the patch encoder (leaf_lazy.rs) can also write it through here or
+/// compact a packed array directly when all slots come from the page.
 fn encode_region(
     shape: &LeafShape,
     c: usize,
@@ -5438,18 +5439,15 @@ fn encode_region(
                 });
             }
             let bits = arr_bits(acc.r);
-            let at = out.len();
-            out.resize(at + w + 1 + (acc.elems * bits).div_ceil(8), 0);
-            put_be_uint(&mut out[at..at + w], acc.r.lo);
-            out[at + w] = bits as u8;
-            let data = &mut out[at + w + 1..];
-            let mut bit = 0usize;
-            for i in 0..n {
-                for e in elems_of(i).unwrap_or(&[]).chunks_exact(w) {
-                    put_bits(data, bit, bits, be_uint(e) - acc.r.lo);
-                    bit += bits;
+            let mut writer = acc.offset_writer(out, w);
+            if bits != 0 {
+                for i in 0..n {
+                    for e in elems_of(i).unwrap_or(&[]).chunks_exact(w) {
+                        writer.push(bits, be_uint(e) - acc.r.lo);
+                    }
                 }
             }
+            writer.finish();
             debug_assert_eq!(
                 out.len() - start,
                 plain - saving,
@@ -13641,6 +13639,35 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, b"eedoav");
+        // Delete holes (unaligned copy), the minimum (rebase), both
+        // extremes (narrow), all elements and finally enough empty arrays
+        // that the plain encoding wins. Compare directly to a fresh region.
+        for slots in [
+            (0..40).filter(|i| i % 7 != 2).collect::<Vec<i32>>(),
+            (0..38).collect(),
+            (0..16).collect(),
+            vec![0, 1, 10, 11, 20, 21, 30, 31],
+            vec![0, 1],
+        ] {
+            let (mut body, mut ends, mut nulls) = (Vec::new(), Vec::new(), Vec::new());
+            for &slot in &slots {
+                let span = packed.dirs.arr_span(&payload, 4, slot as usize);
+                nulls.push(span.is_empty());
+                body.extend_from_slice(&span);
+                ends.push(body.len() as u32);
+            }
+            let mut expected = Vec::new();
+            encode_region(&shape, 4, slots.len(), &body, &ends, &nulls, &mut expected);
+            let mut compact = Vec::new();
+            let used = packed.compact_arrays(4, &slots, &mut compact);
+            assert_eq!(used, expected[0] == REGION_ARR);
+            if used {
+                assert_eq!(compact, expected);
+            } else {
+                assert!(compact.is_empty());
+            }
+        }
+        assert!(!packed.compact_arrays(4, &[2, -1, 4], &mut Vec::new()));
         // A search compares the shared prefix once, then suffixes; nothing is rebuilt for it.
         for i in 0..rows.len() {
             assert_eq!(packed.search(&keys[i]), Ok(i));

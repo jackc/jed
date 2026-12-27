@@ -1037,6 +1037,31 @@ when unsupported array regions or a dictionary outside the bound remain.
 The bounds only answer threshold questions. Exact sizing, split and merge
 positions, serialized bytes, page costs and memory admission stay unchanged.
 
+### Writing packed integer arrays after edits
+
+For kind 4 the [file format](../fileformat/format.md) fixes the bytes. A
+writer can emit whole words or bytes from a bit buffer for all widths
+0 through 64. Keep unsigned arithmetic exact, offsets MSB first, and unused
+tail bits zero. This applies to mixed edits and initial writes too.
+
+When the surviving slots of a lazy column are original slots in source
+order, compact the count bytes and element stream directly. Preserve NULL
+and empty arrays separately. Determine the **exact** new base, width and
+savings from the survivors. The occupancy bounds in §10 do not suffice for
+encoding. For example, a surviving zero offset and a surviving offset with
+the top bit set prove the original base and nonzero width still apply,
+given valid offsets. Handle a constant stream and no elements separately.
+If the base and width survive, copy contiguous bit spans even when deletion
+changes their byte alignment. Otherwise the writer can subtract the new
+minimum offset and repack at the new width. Read only within the source
+region and retain the usual validation, including overflow checks.
+
+Use the general encoder whenever the proof is unavailable, the slots
+include replacements, or the packed form no longer saves space. Scratch
+stays page bounded. Both paths produce identical bytes, including for
+host layouts. This changes neither logical work charges nor plans and
+applies with either or both cost ceilings enabled.
+
 ### Borrowing original keys during edits
 
 Keep an untouched record's encoded key with its values on the packed page.

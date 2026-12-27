@@ -229,6 +229,7 @@ import type {
   Span,
 } from "./pmap.ts";
 import {
+  ArrayBitWriter,
   arrElems,
   arrSaving,
   beUint,
@@ -246,8 +247,6 @@ import {
   leafPrefixLen,
   putBEUint,
   putBEUintN,
-  putBits,
-  putBitsN,
   REGION_ARR,
   REGION_DICT,
   REGION_FOR,
@@ -2020,31 +2019,43 @@ function forRangeAddElems(r: ForRange, body: Uint8Array, at: number, end: number
   if (hiH !== loH || hiL !== loL) forRangeAdd(r, (BigInt(hiH) << 32n) | BigInt(hiL));
 }
 
-// arrAccPacked adds to a the values of a packed-array region r that lazy still names (its entries
-// at or above 0), read from the packed elements with no value rebuilt. False, with a untouched, when
-// it does not apply: elements wider than 24 bits, or rows out of page order.
+// arrAccPacked reads the still-original slots directly from the offset stream.
+// Sizing needs the exact extremes to combine with replacements. For encoding
+// require only original slots and stop looking at elements once the base and
+// width are proven. In that mode the upper extreme is just a witness.
 function arrAccPacked(
   a: ItemAcc,
   payload: Uint8Array,
   r: ArrRegion,
   n: number,
   lazy: number[],
+  encoding = false,
 ): boolean {
   const bits = r.bits;
-  if (bits > 24) return false;
-  const mask = 2 ** bits - 1;
+  const mask = (1n << BigInt(bits)) - 1n;
+  const w = r.w;
+  const base = beUint(payload, r.counts + n, w);
+  const limit = 1n << BigInt(w * 8);
+  const canStop = encoding && base + mask < limit;
+  const top = 2 ** (bits - 1);
+  let proven = bits === 0;
   let empties = 0;
   let arrays = 0;
   let elems = 0;
-  let lo = mask;
+  let lo = bits === 0 ? 0 : 0xffff_ffff;
   let hi = 0;
+  let wideLo = mask;
+  let wideHi = 0n;
   let next = 0; // the page row the cursor is at
   let bit = r.data * 8; // and where its elements start
   for (let i = 0; i < lazy.length; i++) {
     const at = lazy[i]!;
-    if (at < 0) continue;
-    if (at < next) return false;
-    for (; next < at; next++) {
+    if (at < 0) {
+      if (encoding) return false;
+      continue;
+    }
+    if (at < next || at >= n) return false;
+    for (; !proven && next < at; next++) {
       const skip = payload[r.counts + next]!;
       if (skip !== 255) bit += skip * bits;
     }
@@ -2057,37 +2068,36 @@ function arrAccPacked(
     }
     arrays++;
     elems += cnt;
-    if (bits === 0) {
-      lo = 0;
-      continue;
-    }
-    for (let e = 0; e < cnt; e++) {
-      const p = bit >> 3;
-      const word =
-        ((payload[p]! << 24) |
-          (payload[p + 1]! << 16) |
-          (payload[p + 2]! << 8) |
-          payload[p + 3]!) >>>
-        0;
-      const v = (word >>> (32 - bits - (bit & 7))) & mask;
-      if (v < lo) lo = v;
-      if (v > hi) hi = v;
-      bit += bits;
+    if (proven) continue;
+    if (bits <= 32) {
+      for (let e = 0; e < cnt; e++, bit += bits) {
+        const v = getBitsN(payload, bit, bits);
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      proven = canStop && lo === 0 && hi >= top;
+    } else {
+      for (let e = 0; e < cnt; e++, bit += bits) {
+        const v = getBits(payload, bit, bits);
+        if (v < wideLo) wideLo = v;
+        if (v > wideHi) wideHi = v;
+      }
+      proven = canStop && wideLo === 0n && wideHi > mask >> 1n;
     }
   }
+  const min = base + (bits <= 32 ? BigInt(lo) : wideLo);
+  const max = base + (bits <= 32 ? BigInt(hi) : wideHi);
+  if (max >= limit) return false;
   a.empties += empties;
   a.arrays += arrays;
   a.elems += elems;
   if (arrays === 0) return true;
-  const w = r.w;
   if (w <= 4) {
-    const base = beUintN(payload, r.counts + n, w);
-    forRangeAddN(a.r, base + lo);
-    forRangeAddN(a.r, base + hi);
+    forRangeAddN(a.r, Number(min));
+    forRangeAddN(a.r, Number(max));
   } else {
-    const base = beUint(payload, r.counts + n, w);
-    forRangeAdd(a.r, base + BigInt(lo));
-    forRangeAdd(a.r, base + BigInt(hi));
+    forRangeAdd(a.r, min);
+    forRangeAdd(a.r, max);
   }
   return true;
 }
@@ -4604,16 +4614,25 @@ function varRegion(ty: ColType, n: number, vb: Uint8Array[]): Uint8Array {
         else putBEUint(out, o, aw, r.lo);
         o += aw;
         out[o++] = bits;
-        let bit = o * 8;
-        for (let i = 0; i < n; i++) {
-          const span = vb[i]!;
-          for (let p = 11; p < span.length; p += aw) {
-            if (aw <= 4) putBitsN(out, bit, bits, beUintN(span, p, aw) - r.nlo);
-            else putBits(out, bit, bits, beUint(span, p, aw) - r.lo);
-            bit += bits;
+        if (bits > 0) {
+          // Subtract as two unsigned halves. A narrow offset needs only
+          // the low half, even across a carry in an eight-byte body.
+          const high = Math.max(0, aw - 4);
+          const lowBits = Math.min(bits, 32);
+          const baseLo = beUintN(out, n + 1 + high, aw - high);
+          const baseHi = bits > 32 ? beUintN(out, n + 1, high) : 0;
+          const writer = new ArrayBitWriter(out, o);
+          for (let i = 0; i < n; i++) {
+            const span = vb[i]!;
+            for (let p = 11; p < span.length; p += aw) {
+              const low = beUintN(span, p + high, aw - high) - baseLo;
+              if (bits > 32)
+                writer.put(beUintN(span, p, high) - baseHi - Number(low < 0), bits - 32);
+              writer.put(low >>> 0, lowBits);
+            }
           }
+          o = writer.finish();
         }
-        o += Math.ceil((elems * bits) / 8);
         if (o !== out.length)
           throw new Error("BUG: a packed-array region's size disagrees with its saving");
         return out;
@@ -4632,6 +4651,65 @@ function varRegion(ty: ColType, n: number, vb: Uint8Array[]): Uint8Array {
     out.set(vb[i]!, o);
     o += vb[i]!.length;
   }
+  return out;
+}
+
+// Rebuild a kind-4 region after deletions, without expanding each survivor
+// into a separate array. Mixed edits, wrapped offsets and a tie with the plain
+// layout go through varRegion. Also used by the byte-equivalence test.
+export function compactPackedArrays(
+  payload: Uint8Array,
+  r: ArrRegion,
+  lazy: number[],
+): Uint8Array | null {
+  const a = newItemAcc(true);
+  const original = paxArrN(r);
+  if (!arrAccPacked(a, payload, r, original, lazy, true)) return null;
+  const n = lazy.length;
+  const w = r.w;
+  const bits = forRangeBits(a.r, w);
+  if (!arrSaving(n, w, a.empties, a.arrays, a.elems, bits)) return null;
+  const start = 1 + n + w + 1;
+  const out = new Uint8Array(start + Math.ceil((a.elems * bits) / 8));
+  out[0] = REGION_ARR;
+  const base = w <= 4 ? BigInt(a.r.nlo) : a.r.lo;
+  putBEUint(out, 1 + n, w, base);
+  out[start - 1] = bits;
+  const delta = base - beUint(payload, r.counts + original, w);
+  const copy = delta === 0n && bits === r.bits;
+  const narrowDelta = r.bits <= 32 ? Number(delta) : 0;
+  const writer = new ArrayBitWriter(out, start);
+  let bit = r.data * 8;
+  let next = 0;
+  for (let i = 0; i < n; ) {
+    while (next < lazy[i]!) {
+      const skip = payload[r.counts + next++]!;
+      if (skip !== 255) bit += skip * r.bits;
+    }
+    let elems = 0;
+    do {
+      const count = payload[r.counts + next++]!;
+      out[1 + i++] = count;
+      if (count !== 255) elems += count;
+    } while (i < n && lazy[i] === next);
+    if (bits === 0) continue;
+    if (copy) {
+      writer.copy(payload, bit, elems * bits);
+      bit += elems * bits;
+    } else if (r.bits <= 32) {
+      for (let j = 0; j < elems; j++, bit += r.bits) {
+        writer.put(getBitsN(payload, bit, r.bits) - narrowDelta, bits);
+      }
+    } else {
+      for (let j = 0; j < elems; j++, bit += r.bits) {
+        const v = getBits(payload, bit, r.bits) - delta;
+        if (bits > 32) writer.put(Number(v >> 32n), bits - 32);
+        writer.put(Number(v & 0xffff_ffffn), Math.min(bits, 32));
+      }
+    }
+  }
+  if (writer.finish() !== out.length)
+    throw new Error("BUG: compacted array region has the wrong size");
   return out;
 }
 
@@ -4700,11 +4778,11 @@ function patchTake(): number {
 //
 // This is the full encoder's output because that encoder, given a page's own rows, writes the page
 // again: an inline value read from a page is written from its stored bytes, and a region's form
-// depends only on its values (fixedRegion, varRegion — the same functions here). A copied region
-// rests on the assumption stated at TableLeafSizer's lazy facts: a jed writer stores a region
-// compactly exactly when the size rule says that is smaller, so the page's region is the one the
-// rule gives its values. A page that breaks it (only a hand-corrupted, re-sealed page) is copied as
-// it is.
+// depends only on its values (fixedRegion, varRegion or the equivalent packed-array compaction).
+// A copied region rests on the assumption stated at TableLeafSizer's lazy facts: a jed writer
+// stores a region compactly exactly when the size rule says that is smaller, so the page's region
+// is the one the rule gives its values. A page that breaks it (only a hand-corrupted, re-sealed
+// page) is copied as it is.
 function patchLeaf(
   n: PNode,
   colTypes: ColType[],
@@ -4793,6 +4871,13 @@ function patchLeaf(
       }
       regions[c] = fixedRegion(ty, w, rows, plain);
       continue;
+    }
+    if (r.kind === "arr" && !same) {
+      const packed = compactPackedArrays(payload, r, lazy);
+      if (packed !== null) {
+        regions[c] = packed;
+        continue;
+      }
     }
     const vb = new Array<Uint8Array>(rows);
     for (let i = 0; i < rows; i++) {

@@ -168,6 +168,23 @@ time over three passes. The 16-entry and 4 KiB bounds cover entries and
 their SQL keys. Parsed statements and plans can take additional memory.
 See the [diagnostic protocol](../spec/design/benchmarks.md#join-and-reuse-diagnostics).
 
+## Durable mutations
+
+After `mise run bench:setup`, run `mise run bench:mutations` to time
+prepared DELETEs and UPDATEs through synchronous commit on the three
+native Jed cores. The seven cases cover clustered and scattered deletes,
+tag searches, and sparse replacements with and without GIN. Both cost
+ceilings and a 512 MiB query memory limit apply.
+
+Each trial starts from a synced private copy. The worker commits a small
+marker write and warms the prepared mutation with a rollback before
+timing BEGIN, the mutation and COMMIT. The task checks affected rows,
+statement cost and file bytes, then reopens the final images to check
+counts and tag lookups. The default is three warmups and 11 measured
+trials per case. Use `--samples 21` for a longer run or `--smoke` for
+one verification pass. Read `medians.tsv` and the raw `samples.tsv` in
+`bench/results/mutations-*/`. Total time uses the sum within each trial.
+
 ## Cost calibration
 
 Run the native Jed drivers against prepared data. The optional application

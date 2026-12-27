@@ -638,10 +638,9 @@ func (a *arrAcc) add(it dictItem, w int) {
 	}
 }
 
-// addPacked computes exactly the same facts for a surviving slot
-// without rebuilding its tagged array during leaf size measurement.
-func (a *arrAcc) addPacked(r *lazyRegion, at int) {
-	switch count := r.raw[at]; count {
+// addCount records the size facts and reports whether the slot has elements.
+func (a *arrAcc) addCount(count byte) bool {
+	switch count {
 	case 255:
 		a.nulls++
 	case 0:
@@ -649,12 +648,23 @@ func (a *arrAcc) addPacked(r *lazyRegion, at int) {
 	default:
 		a.arrays++
 		a.elems += int(count)
-		w, base, bw, data, bit := r.arrElems(at)
-		mask := ^uint64(0) >> (64 - 8*w)
-		for range count {
-			a.r.add((base + getBits(data, bit, bw)) & mask)
-			bit += bw
-		}
+		return true
+	}
+	return false
+}
+
+// addPacked computes exactly the same facts for a surviving slot
+// without rebuilding its tagged array during leaf size measurement.
+func (a *arrAcc) addPacked(r *lazyRegion, at int) {
+	count := r.raw[at]
+	if !a.addCount(count) {
+		return
+	}
+	w, base, bw, data, bit := r.arrElems(at)
+	mask := ^uint64(0) >> (64 - 8*w)
+	for range count {
+		a.r.add((base + getBits(data, bit, bw)) & mask)
+		bit += bw
 	}
 }
 
@@ -1262,21 +1272,43 @@ func getBits(b []byte, at, bw int) uint64 {
 		}
 		return (x << (at % 8)) >> (64 - bw)
 	}
-	var v uint64
-	for i := 0; i < bw; i++ {
-		p := at + i
-		v = v<<1 | uint64(b[p/8]>>(7-p%8)&1)
+	// A 57..64-bit field spans at least eight bytes and at most nine.
+	p, shift := at/8, at%8
+	x := binary.BigEndian.Uint64(b[p:]) << shift
+	if shift+bw > 64 {
+		x |= uint64(b[p+8]) >> (8 - shift)
 	}
-	return v
+	return x >> (64 - bw)
 }
 
-// putBits writes the low bw bits of v at bit offset at, MSB-first, into zeroed bytes.
-func putBits(b []byte, at, bw int, v uint64) {
-	for i := 0; i < bw; i++ {
-		if v>>(bw-1-i)&1 != 0 {
-			p := at + i
-			b[p/8] |= 0x80 >> (p % 8)
-		}
+// arrBitWriter emits a packed array's offsets MSB first. Only the low
+// pending bits of word are live. The rest fall off on the next flush.
+type arrBitWriter struct {
+	dst     []byte
+	word    uint64
+	pending int
+}
+
+// put appends a value known to fit in width bits (0..64).
+func (b *arrBitWriter) put(v uint64, width int) {
+	free := 64 - b.pending
+	if width < free {
+		b.word = b.word<<width | v
+		b.pending += width
+		return
+	}
+	b.pending = width - free
+	binary.BigEndian.PutUint64(b.dst, b.word<<free|v>>b.pending)
+	b.dst = b.dst[8:]
+	b.word = v
+}
+
+// finish emits the last partial word with zero padding.
+func (b *arrBitWriter) finish() {
+	word := b.word << (64 - b.pending)
+	for i := range b.dst {
+		b.dst[i] = byte(word >> 56)
+		word <<= 8
 	}
 }
 

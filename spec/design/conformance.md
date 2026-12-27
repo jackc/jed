@@ -762,6 +762,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   the old posting list and check the surviving shared term. Covering
   probes and wrapped full scans must return the generated key lists
   in memory and on disk ([gin.md §§5.1–5.2](gin.md)).
+  **packed_array_delete** — compare surviving arrays after scattered
+  deletes with a freshly built table of the same rows. Vary alignment,
+  drop the extrema, cross the signed boundary, and preserve empty and
+  NULL arrays. Check the results after each commit.
   **gin_mutation_scan** — run sequential UPDATE and DELETE on twins in
   memory and on disk. A GIN-indexed table uses bare integer columns and
   an unindexed twin wraps the same inputs in `COALESCE`. Exercise signed

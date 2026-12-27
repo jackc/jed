@@ -9,8 +9,8 @@
 //!     replacement changed is frozen: its saving is the one the page shows. Any other column is
 //!     measured from stored spans and dense slots, without decoding values.
 //!  3. At commit the leaf is encoded from its page: a leaf whose rows were only replaced copies the
-//!     key section and every unchanged column region, and any other region is rebuilt from the
-//!     page's stored spans plus the new rows' bytes.
+//!     key section and every unchanged column region. A deletion can compact a packed array
+//!     directly. Other regions are rebuilt from the page's stored spans plus the new rows' bytes.
 //!
 //! One assumption carries the frozen savings and the copied regions: a jed writer stores a region
 //! in a compact form exactly when the size rule says that form is smaller, in the one layout the
@@ -20,8 +20,8 @@
 use std::borrow::Cow;
 
 use super::leaf_compact::{
-    ArrAcc, ColAcc, ForCol, ForFacts, ForRange, arr_bits, arr_elems, arr_saving, be_uint,
-    for_eligible, for_slot, row_items,
+    ArrAcc, ColAcc, ForCol, ForFacts, ForRange, REGION_ARR, arr_bits, arr_elems, arr_saving,
+    be_uint, for_eligible, for_slot, get_bits, row_items,
 };
 use super::{
     Cap, ChainSource, CompressMemo, Disp, Item, LeafShape, LeafSizes, PackedLeaf, PaxDirs,
@@ -610,6 +610,99 @@ impl PackedLeaf {
         }
         Some(arr_saving(slots.len(), w, &arr))
     }
+
+    /// Write kind 4 after a deletion without ever forming the survivors'
+    /// plain array bodies. Leave `out` untouched on fallback.
+    pub(super) fn compact_arrays(&self, c: usize, slots: &[i32], out: &mut Vec<u8>) -> bool {
+        let RegionDir::Arr {
+            counts,
+            width,
+            base,
+            bits,
+            data,
+            elements,
+            ..
+        } = self.dirs.regions[c]
+        else {
+            return false;
+        };
+        // Like arr_span, move stored bytes only. Element validation stays
+        // on semantic reads, including for host types with a stored range.
+        let counts = &self.payload()[counts..counts + self.n];
+        let mut acc = ArrAcc::default();
+        let mut next = 0;
+        for &slot in slots {
+            if slot < next {
+                return false; // private or out of order
+            }
+            next = slot + 1;
+            match counts[slot as usize] {
+                u8::MAX => {}
+                0 => acc.empties += 1,
+                n => {
+                    acc.arrays += 1;
+                    acc.elems += n as usize;
+                }
+            }
+        }
+
+        // Locate just the ends of each contiguous run via the sparse row
+        // index, even when hundreds of arrays survive between two holes.
+        let payload = self.payload();
+        let offsets = &payload[data..self.extent(c).1];
+        let runs = || {
+            slots.chunk_by(|a, b| *b == *a + 1).map(|run| {
+                let i = run[0] as usize;
+                let end = if i + run.len() == self.n {
+                    elements as usize * bits
+                } else {
+                    self.dirs.arr_first_bit(payload, c, i + run.len())
+                };
+                self.dirs.arr_first_bit(payload, c, i)..end
+            })
+        };
+        // Match arr_span's unsigned arithmetic even on a noncanonical page.
+        // Without wraparound, observing both the original base and an
+        // offset with its top bit set proves the exact encoding already.
+        let mask = u64::MAX >> (64 - 8 * width);
+        let value = |at| base.wrapping_add(get_bits(offsets, at, bits)) & mask;
+        if bits == 0 {
+            if acc.elems != 0 {
+                acc.r.add(base);
+            }
+        } else {
+            let no_wrap = base <= mask - (u64::MAX >> (64 - bits));
+            'scan: for run in runs() {
+                for at in run.step_by(bits) {
+                    acc.r.add(value(at));
+                    if no_wrap && acc.r.lo == base && arr_bits(acc.r) == bits {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        // A wrapped source value could expand the stream beyond its original page.
+        if (acc.r.any && acc.r.lo < base) || arr_saving(slots.len(), width, &acc) == 0 {
+            return false;
+        }
+        out.push(REGION_ARR);
+        out.extend(slots.iter().map(|&i| counts[i as usize]));
+        let new_bits = arr_bits(acc.r);
+        let mut writer = acc.offset_writer(out, width);
+        if new_bits != 0 {
+            for run in runs() {
+                if acc.r.lo == base && new_bits == bits {
+                    writer.copy(offsets, run.start, run.len());
+                } else {
+                    for at in run.step_by(bits) {
+                        writer.push(new_bits, value(at) - acc.r.lo);
+                    }
+                }
+            }
+        }
+        writer.finish();
+        true
+    }
 }
 
 /// Measure item column `j` over a lazy leaf's rows. A row still on the page is classified from its
@@ -936,7 +1029,8 @@ fn same_shape(a: &LeafShape, b: &LeafShape) -> bool {
 ///
 /// This is the full encoder's output because that encoder, given a page's own rows, writes the
 /// page again: an inline value read from a page is written from its stored bytes, and a region is
-/// a function of its values' bytes alone (`encode_region`, which both encoders call).
+/// a function of its values' bytes alone (`encode_region` or the equivalent
+/// direct compaction for packed arrays).
 fn patch_leaf(
     node: &Node,
     shape: &LeafShape,
@@ -992,6 +1086,9 @@ fn patch_leaf(
             // No row stores this column differently: the page's region.
             let (lo, hi) = base.extent(c);
             out.extend_from_slice(&payload[lo..hi]);
+            continue;
+        }
+        if !lz.same_rows && base.compact_arrays(c, &lz.at, &mut out) {
             continue;
         }
         body.clear();

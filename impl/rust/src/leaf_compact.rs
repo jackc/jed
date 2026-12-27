@@ -619,6 +619,16 @@ pub(crate) struct ArrAcc {
 }
 
 impl ArrAcc {
+    /// After the count bytes, emit the canonical base and width, then
+    /// stream the offsets into the same region without a scratch copy.
+    pub(super) fn offset_writer<'a>(&self, out: &'a mut Vec<u8>, w: usize) -> BitWriter<'a> {
+        let bits = arr_bits(self.r);
+        out.reserve(w + 1 + (self.elems * bits).div_ceil(8));
+        out.extend_from_slice(&self.r.lo.to_be_bytes()[8 - w..]);
+        out.push(bits as u8);
+        BitWriter::new(out)
+    }
+
     pub(crate) fn add(&mut self, it: &Item<'_>, w: usize) {
         match it {
             Item::Null => {}
@@ -700,32 +710,135 @@ pub(crate) fn arr_saving(n: usize, w: usize, a: &ArrAcc) -> usize {
 }
 
 /// Read `bw` bits at bit offset `at`, MSB-first.
+#[inline]
 pub(crate) fn get_bits(b: &[u8], at: usize, bw: usize) -> u64 {
     if bw == 0 {
         return 0;
     }
-    if bw <= 56 {
-        // One big-endian load of the (up to) eight bytes that hold the field.
-        let p = at / 8;
-        let mut w = [0u8; 8];
-        let end = (p + 8).min(b.len());
-        w[..end - p].copy_from_slice(&b[p..end]);
-        return (u64::from_be_bytes(w) << (at % 8)) >> (64 - bw);
+    let bytes = &b[at / 8..];
+    let word = match bytes.first_chunk::<8>() {
+        Some(w) => u64::from_be_bytes(*w),
+        None => {
+            let mut w = [0u8; 8];
+            w[..bytes.len()].copy_from_slice(bytes);
+            u64::from_be_bytes(w)
+        }
+    };
+    let shift = at % 8;
+    let v = (word << shift) >> (64 - bw);
+    if shift + bw > 64 {
+        // An unaligned wide field can reach into a ninth byte.
+        v | u64::from(bytes[8] >> (72 - shift - bw))
+    } else {
+        v
     }
-    let mut v = 0u64;
-    for p in at..at + bw {
-        v = v << 1 | (b[p / 8] >> (7 - p % 8) & 1) as u64;
-    }
-    v
 }
 
-/// Write the low `bw` bits of `v` at bit offset `at`, MSB-first, into zeroed bytes.
-pub(crate) fn put_bits(b: &mut [u8], at: usize, bw: usize, v: u64) {
-    for i in 0..bw {
-        if v >> (bw - 1 - i) & 1 != 0 {
-            let p = at + i;
-            b[p / 8] |= 0x80 >> (p % 8);
+/// MSB-first kind-4 stream. The high `used` bits of `word` are pending,
+/// the rest are zero, including the final byte's padding.
+pub(super) struct BitWriter<'a> {
+    out: &'a mut Vec<u8>,
+    word: u64,
+    used: usize,
+}
+
+impl<'a> BitWriter<'a> {
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        Self {
+            out,
+            word: 0,
+            used: 0,
         }
+    }
+
+    /// Append a value known to fit in `bits`.
+    #[inline]
+    pub(super) fn push(&mut self, bits: usize, value: u64) {
+        if bits == 0 {
+            return;
+        }
+        let room = 64 - self.used;
+        if bits < room {
+            self.word |= value << (room - bits);
+            self.used += bits;
+        } else {
+            let spill = bits - room;
+            self.word |= value >> spill;
+            self.out.extend_from_slice(&self.word.to_be_bytes());
+            self.word = if spill == 0 { 0 } else { value << (64 - spill) };
+            self.used = spill;
+        }
+    }
+
+    /// Concatenate one run of surviving offsets, independent of the
+    /// source and destination bit alignment.
+    pub(super) fn copy(&mut self, src: &[u8], mut at: usize, mut len: usize) {
+        if self.used == 0 && at.is_multiple_of(8) {
+            self.out.extend_from_slice(&src[at / 8..(at + len) / 8]);
+            at += len / 8 * 8;
+            len %= 8;
+        } else {
+            while len >= 64 {
+                self.push(64, get_bits(src, at, 64));
+                at += 64;
+                len -= 64;
+            }
+        }
+        self.push(len, get_bits(src, at, len));
+    }
+
+    pub(super) fn finish(self) {
+        if self.used != 0 {
+            self.out
+                .extend_from_slice(&self.word.to_be_bytes()[..self.used.div_ceil(8)]);
+        }
+    }
+}
+
+/// Compare with the format's bit definition independently of both the
+/// reader and writer, including the padding after a non-byte-aligned copy.
+#[test]
+fn packed_array_bits_match_format() {
+    for bits in 0usize..=64 {
+        let mask = if bits == 0 {
+            0
+        } else {
+            u64::MAX >> (64 - bits)
+        };
+        let values: Vec<_> = (0..83)
+            .map(|i| 0xe3b1_7a5d_082f_469cu64.rotate_left(i) & mask)
+            .collect();
+        let expected = |values: &[u64]| {
+            let mut bytes = vec![0u8; (bits * values.len()).div_ceil(8)];
+            for (i, &v) in values.iter().enumerate() {
+                for j in 0..bits {
+                    let at = i * bits + j;
+                    if v & (1u64 << (bits - 1 - j)) != 0 {
+                        bytes[at / 8] |= 0x80 >> (at % 8);
+                    }
+                }
+            }
+            bytes
+        };
+        let mut bytes = Vec::new();
+        let mut writer = BitWriter::new(&mut bytes);
+        for &v in &values {
+            writer.push(bits, v);
+        }
+        writer.finish();
+        assert_eq!(bytes, expected(&values), "width {bits}");
+        for (i, &v) in values.iter().enumerate() {
+            assert_eq!(get_bits(&bytes, i * bits, bits), v, "width {bits} at {i}");
+        }
+        let mut copy = Vec::new();
+        let mut writer = BitWriter::new(&mut copy);
+        let mut kept = Vec::new();
+        for run in [0..3, 4..31, 47..48, 51..83] {
+            writer.copy(&bytes, run.start * bits, run.len() * bits);
+            kept.extend_from_slice(&values[run]);
+        }
+        writer.finish();
+        assert_eq!(copy, expected(&kept), "copy width {bits}");
     }
 }
 

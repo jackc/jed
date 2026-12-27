@@ -2731,6 +2731,22 @@ sequential scan from row construction, staging and tree edits.
 with no secondary indexes. Run it with memory limits enabled to include
 per-key pending-write accounting. All five roll back each iteration.
 
+**Durable mutation phases.** `mise run bench:mutations` is an opt-in
+companion to the rollback cases. It reuses the leaf, sparse and tag
+DELETEs and the sparse and tag UPDATEs above, including the two sparse
+controls without GIN. Use the original SQL and bind the first generated
+tag (270) for every tag trial. Each core gets a fresh, synced private
+copy of the same closed seed per sample. An initial small marker commit
+and a prepared run with rollback warm the writer outside the timers.
+Measure BEGIN, prepared statement execution and synchronous COMMIT
+separately. Report the median of each phase and of each sample's sum.
+Keep both cost ceilings and the query memory limit on. Record affected
+rows and statement cost, check committed file bytes across runs and
+cores, and reopen the result to check row counts and tag probes. Fixture
+creation, copying, preparation, warmup, closing and verification are
+untimed. Retain raw samples under `bench/results/`. The regular suite's
+rollback and autocommit timings keep their existing meaning.
+
 `gin_skip_after_insert` times a dense intersection after loading an
 already indexed 3,000-row table. It detects read regressions from
 changes to posting order and leaf boundaries (gin_skip_scan.test).

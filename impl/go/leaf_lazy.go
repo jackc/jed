@@ -1139,6 +1139,11 @@ func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chain
 		if n.sameRows && !n.colDirty[c] {
 			continue
 		}
+		if r := l.regions[c].lazy; !n.sameRows && r != nil && r.kind == regionArr {
+			if regions[c] = r.compactArrays(n.lazy); regions[c] != nil {
+				continue
+			}
+		}
 		w, fixed := fixedValueWidth(ty)
 		vb := make([][]byte, rows)
 		nulls := make([]bool, rows)
@@ -1227,10 +1232,83 @@ func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chain
 	return out, true
 }
 
+// startPackedArrays allocates a kind 4 region with its base and width.
+// The caller supplies the count bytes and writes exactly a.elems offsets.
+func startPackedArrays(n, w, bw int, a arrAcc) ([]byte, arrBitWriter) {
+	at := 1 + n
+	out := make([]byte, at+w+1+(a.elems*bw+7)/8)
+	out[0] = regionArr
+	putBEUint(out[at:at+w], a.r.lo)
+	out[at+w] = byte(bw)
+	return out, arrBitWriter{dst: out[at+w+1:]}
+}
+
+// compactArrays writes surviving original slots directly from a kind 4
+// region. Fall back to encodeRegion on a private slot or a plain winner.
+func (r *lazyRegion) compactArrays(slots []int32) []byte {
+	w, base, bw, data, _ := r.arrElems(0)
+	mask := ^uint64(0) >> (64 - 8*w)
+	// A zero offset and an offset requiring bw bits prove both encoding
+	// parameters survive, provided no offset can wrap the element body.
+	noWrap := ^uint64(0)>>(64-bw) <= mask-base
+	proven := false
+	var a arrAcc
+	for i, at := range slots {
+		if at < 0 || (i > 0 && at <= slots[i-1]) {
+			return nil
+		}
+		if proven {
+			a.addCount(r.raw[at])
+			continue
+		}
+		a.addPacked(r, int(at))
+		proven = noWrap && a.r.any && a.r.lo == base && arrBits(a.r) == bw
+	}
+	// A wrapped source value could expand the stream beyond its original page.
+	if (a.r.any && a.r.lo < base) || arrSaving(len(slots), w, r.dw, a) == 0 {
+		return nil
+	}
+	width := arrBits(a.r)
+	out, writer := startPackedArrays(len(slots), w, width, a)
+	for i := 0; i < len(slots); {
+		// Keep adjacent rows together even when a deletion moved the
+		// start of their bit stream away from a byte boundary.
+		first := i
+		elems := 0
+		for i < len(slots) && (i == first || slots[i] == slots[i-1]+1) {
+			count := r.raw[slots[i]]
+			out[1+i] = count
+			if count != 255 {
+				elems += int(count)
+			}
+			i++
+		}
+		if width == 0 || elems == 0 {
+			continue
+		}
+		_, _, _, _, bit := r.arrElems(int(slots[first]))
+		if base == a.r.lo && bw == width {
+			for left := elems * bw; left > 0; {
+				chunk := min(64, left)
+				writer.put(getBits(data, bit, chunk), chunk)
+				bit += chunk
+				left -= chunk
+			}
+		} else {
+			for range elems {
+				v := (base + getBits(data, bit, bw)) & mask
+				writer.put(v-a.r.lo, width)
+				bit += bw
+			}
+		}
+	}
+	writer.finish()
+	return out
+}
+
 // encodeRegion is one column region of n values: vb[i] is value i's slot (fixed-width; zeros for
-// NULL) or tagged span (variable-width; empty for NULL). It is the one place a region's form and
-// bytes are decided — plain, bits, base plus offsets, dictionary or packed array — for the full encoder
-// (encodeLeafPAXMemo, which alone may then prefer a symbol-table region) and the patch encoder alike.
+// NULL) or tagged span (variable-width; empty for NULL). The full encoder and the patch encoder
+// share it, except for compactArrays and the full encoder's optional symbol-table regions.
 func encodeRegion(ty colType, n int, vb [][]byte, nulls []bool) []byte {
 	const dw = 2
 	appendDir := func(b []byte, v int) []byte { return append(b, byte(v>>8), byte(v)) }
@@ -1347,38 +1425,28 @@ func encodeRegion(ty colType, n int, vb [][]byte, nulls []bool) []byte {
 	}
 	if w := arrElemWidth(ty); w != 0 {
 		var acc arrAcc
-		items := make([]dictItem, n)
-		for i := 0; i < n; i++ {
-			items[i] = spanItem(ty, vb[i])
-			acc.add(items[i], w)
+		for _, span := range vb {
+			acc.add(spanItem(ty, span), w)
 		}
 		if arrSaving(n, w, dw, acc) > 0 {
-			out := make([]byte, 1, 1+n+w+1)
-			out[0] = regionArr
-			for _, it := range items {
-				if it.kind == dictNull {
-					out = append(out, 255)
-					continue
-				}
-				elems, _ := arrElems(it.payload, w)
-				out = append(out, byte(len(elems)/w))
-			}
-			at := len(out)
 			bw := arrBits(acc.r)
-			out = append(out, make([]byte, w+1+(acc.elems*bw+7)/8)...)
-			putBEUint(out[at:at+w], acc.r.lo)
-			out[at+w] = byte(bw)
-			data, bit := out[at+w+1:], 0
-			for _, it := range items {
-				if it.kind != dictShared {
+			out, writer := startPackedArrays(n, w, bw, acc)
+			for i, span := range vb {
+				if len(span) == 0 {
+					out[1+i] = 255
 					continue
 				}
-				elems, _ := arrElems(it.payload, w)
+				// A positive saving proved every present span inline.
+				elems, _ := arrElems(span[1:], w)
+				out[1+i] = byte(len(elems) / w)
+				if bw == 0 {
+					continue
+				}
 				for e := 0; e < len(elems); e += w {
-					putBits(data, bit, bw, beUint(elems[e:e+w])-acc.r.lo)
-					bit += bw
+					writer.put(beUint(elems[e:e+w])-acc.r.lo, bw)
 				}
 			}
+			writer.finish()
 			return out
 		}
 	}

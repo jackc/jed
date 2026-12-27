@@ -160,33 +160,9 @@ export function putBEUint(b: Uint8Array, at: number, w: number, v: bigint): void
 
 // getBits reads bw bits (at most 64) at bit offset at, MSB-first.
 export function getBits(b: Uint8Array, at: number, bw: number): bigint {
-  if (bw <= 32) {
-    let v = 0;
-    for (let i = 0; i < bw; i++) {
-      const p = at + i;
-      v = v * 2 + ((b[p >> 3]! >> (7 - (p & 7))) & 1);
-    }
-    return BigInt(v);
-  }
+  if (bw <= 32) return BigInt(getBitsN(b, at, bw));
   const hiBits = bw - 32;
-  return (getBits(b, at, hiBits) << 32n) | getBits(b, at + hiBits, 32);
-}
-
-// putBits writes the low bw bits of v at bit offset at, MSB-first, into zeroed bytes.
-export function putBits(b: Uint8Array, at: number, bw: number, v: bigint): void {
-  if (bw > 32) {
-    putBits(b, at, bw - 32, v >> 32n);
-    putBits(b, at + bw - 32, 32, v & 0xffff_ffffn);
-    return;
-  }
-  const x = Number(v);
-  for (let i = 0; i < bw; i++) {
-    // Bit bw-1-i of x, without a 32-bit shift overflow.
-    if (Math.floor(x / 2 ** (bw - 1 - i)) % 2 === 1) {
-      const p = at + i;
-      b[p >> 3] |= 0x80 >> (p & 7);
-    }
-  }
+  return (BigInt(getBitsN(b, at, hiBits)) << 32n) | BigInt(getBitsN(b, at + hiBits, 32));
 }
 
 // beUintN reads the w-byte (w at most 4) big-endian unsigned integer at b[at] as a number.
@@ -212,28 +188,71 @@ export function getBitsN(b: Uint8Array, at: number, bw: number): number {
   if (bw === 0) return 0;
   const p = at >> 3;
   const sh = at & 7;
-  if (bw + sh <= 32) {
-    // One 32-bit window holds the field (bytes past the end read as zero).
-    const x =
-      (((b[p] ?? 0) << 24) | ((b[p + 1] ?? 0) << 16) | ((b[p + 2] ?? 0) << 8) | (b[p + 3] ?? 0)) >>>
-      0;
-    return ((x << sh) >>> 0) >>> (32 - bw);
-  }
-  let v = 0;
-  for (let i = 0; i < bw; i++) {
-    const p = at + i;
-    v = v * 2 + ((b[p >> 3]! >> (7 - (p & 7))) & 1);
-  }
-  return v;
+  const end = sh + bw;
+  let word = b[p]! << 24;
+  if (end > 8) word |= b[p + 1]! << 16;
+  if (end > 16) word |= b[p + 2]! << 8;
+  if (end > 24) word |= b[p + 3]!;
+  word <<= sh;
+  if (end > 32) word |= b[p + 4]! >>> (8 - sh);
+  return word >>> (32 - bw);
 }
 
-// putBitsN is putBits for at most 32 bits of a number below 2^32.
-export function putBitsN(b: Uint8Array, at: number, bw: number, x: number): void {
-  for (let i = bw - 1; i >= 0; i--) {
-    if ((x & 1) === 1) {
-      const p = at + i;
-      b[p >> 3] |= 0x80 >> (p & 7);
+// Kind 4's MSB-first stream. Only the low pending bits of word survive a
+// flush (at most seven). Feeding at most 24 more always fits in 32 bits.
+export class ArrayBitWriter {
+  private readonly out: Uint8Array;
+  private pos: number;
+  private word = 0;
+  private pending = 0;
+
+  constructor(out: Uint8Array, pos: number) {
+    this.out = out;
+    this.pos = pos;
+  }
+
+  private append(x: number, bits: number): void {
+    const word = (this.word << bits) | x;
+    let pending = this.pending + bits;
+    while (pending >= 8) {
+      pending -= 8;
+      this.out[this.pos++] = word >>> pending;
     }
-    x = Math.floor(x / 2);
+    this.word = word;
+    this.pending = pending;
+  }
+
+  // x is an unsigned value fitting bits (at most 32). Wider fields
+  // arrive in two pieces, the high half first.
+  put(x: number, bits: number): void {
+    if (bits > 24) {
+      this.append(x >>> 24, bits - 24);
+      x &= 0xff_ffff;
+      bits = 24;
+    }
+    this.append(x, bits);
+  }
+
+  // Copy one run of surviving fields, even across different bit alignments.
+  copy(src: Uint8Array, bit: number, bits: number): void {
+    if (this.pending === 0 && (bit & 7) === 0 && bits >= 64) {
+      const bytes = bits >>> 3;
+      const start = bit >>> 3;
+      this.out.set(src.subarray(start, start + bytes), this.pos);
+      this.pos += bytes;
+      bit += 8 * bytes;
+      bits &= 7;
+    }
+    while (bits >= 24) {
+      this.append(getBitsN(src, bit, 24), 24);
+      bit += 24;
+      bits -= 24;
+    }
+    if (bits > 0) this.append(getBitsN(src, bit, bits), bits);
+  }
+
+  finish(): number {
+    if (this.pending > 0) this.out[this.pos++] = this.word << (8 - this.pending);
+    return this.pos;
   }
 }

@@ -348,6 +348,7 @@
 #              Mix inserted and rewritten slots with a selective delete, then compare neighboring lists.
 #   gin_run_edits — append across signed bigint key boundaries, retag run endpoints and interiors,
 #              then empty a list. Compare covering GIN probes with scans and the generated keys.
+#   packed_array_delete — compare scattered deletes and range changes with fresh packed arrays.
 #   gin_mutation_scan — compare sequential mutations using integer predicates with wrapped predicates
 #              on an unindexed twin. Check surviving rows and postings across gaps and rebalances.
 #   gin_packed_update — compare covering GIN probes with scans after replacing packed arrays,
@@ -469,6 +470,7 @@ CORES = {
 DISK_SCENARIOS = {
   "gin_runs" => [{}],
   "gin_run_edits" => [{}],
+  "packed_array_delete" => [{}],
   "gin_mutation_scan" => [{}],
   "gin_packed_update" => [{}],
   "unnest_fold" => [{}],
@@ -769,6 +771,10 @@ GIN_RUN_EDITS_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_
                        query.logical_connectives query.order_by query.order_by_pk_scan query.set_returning
                        types.i64 types.array expr.arithmetic expr.coalesce cast.operator func.array
                        func.array_containment resource.cost_limit resource.query_memory].freeze
+PACKED_ARRAY_DELETE_REQ = %w[ddl.create_table ddl.primary_key dml.insert_select dml.delete query.select
+                             query.where_eq query.logical_connectives query.order_by query.order_by_pk_scan
+                             query.set_returning types.i64 types.array expr.arithmetic expr.case cast.operator
+                             func.array resource.cost_limit resource.query_memory].freeze
 GIN_EQ_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_array_eq dml.insert
                 dml.insert_multi_row query.select query.order_by query.where_eq types.i32
                 types.array].freeze
@@ -4910,6 +4916,50 @@ def gen_gin_runs(seed)
     ["tags", "COALESCE(tags, tags)"].each do |col|
       out << "# max_cost: 1000000"
       q(out, "I", "SELECT id FROM packed WHERE #{col} @> '{#{tag}}'::bigint[] ORDER BY id", hits.map(&:to_s))
+    end
+  end
+  out.join("\n") + "\n"
+end
+
+# Delete holes first, then the high unsigned offsets, then the minimum.
+# Compare every surviving value with both a fresh insert and a Ruby model.
+def gen_packed_array_delete(seed)
+  rng = Random.new(seed)
+  stride = rng.rand(7..17)
+  offset = rng.rand(0...stride)
+  out = header(seed, PACKED_ARRAY_DELETE_REQ, "Compacting packed array survivors")
+  write = lambda do |sql|
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 4194304"
+    stmt(out, sql)
+  end
+  ddl = "(id bigint PRIMARY KEY, tags bigint[])"
+  source = "SELECT g, CASE g % 97 WHEN 0 THEN NULL WHEN 1 THEN '{}'::bigint[] " \
+           "WHEN 2 THEN '{-1}'::bigint[] WHEN 3 THEN '{0,65536}'::bigint[] " \
+           "ELSE ARRAY[10 + g % 19, 10 + g % 23, 10 + g % 17] END FROM generate_series(1,1200) AS g"
+  rows = (1..1200).to_h do |id|
+    tags = case id % 97
+           when 0 then "NULL"
+           when 1 then "{}"
+           when 2 then "{-1}"
+           when 3 then "{0,65536}"
+           else "{#{10 + id % 19},#{10 + id % 23},#{10 + id % 17}}"
+           end
+    [id, tags]
+  end
+  stmt(out, "CREATE TABLE docs #{ddl}")
+  write.call("INSERT INTO docs #{source}")
+  filters = []
+  [[stride, offset], [97, 2], [97, 3]].each_with_index do |(mod, rem), i|
+    write.call("DELETE FROM docs WHERE id % #{mod} = #{rem}")
+    rows.delete_if { |id, _| id % mod == rem }
+    filters << "g % #{mod} <> #{rem}"
+    stmt(out, "CREATE TABLE fresh#{i} #{ddl}")
+    write.call("INSERT INTO fresh#{i} #{source} WHERE #{filters.join(' AND ')}")
+    expected = rows.flat_map { |id, tags| [id.to_s, tags] }
+    ["docs", "fresh#{i}"].each do |table|
+      out << "# max_cost: 1000000"
+      q(out, "IT", "SELECT id, tags FROM #{table} ORDER BY id", expected)
     end
   end
   out.join("\n") + "\n"
@@ -11446,6 +11496,7 @@ SCENARIOS = {
   "gin_skip" => method(:gen_gin_skip),
   "gin_runs" => method(:gen_gin_runs),
   "gin_run_edits" => method(:gen_gin_run_edits),
+  "packed_array_delete" => method(:gen_packed_array_delete),
   "gin_text" => method(:gen_gin_text),
   "gin_stats" => method(:gen_gin_stats),
   "gin_dec" => method(:gen_gin_decimal),
