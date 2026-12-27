@@ -1135,6 +1135,32 @@ function containerDefaultTableDB(): Engine {
   return db;
 }
 
+// varbytesLengthTableDB rebuilds varbytes_length_table.jed: varbytes bodies whose length prefix takes
+// one, two and three bytes (v94) — array elements, a composite field and constant defaults, each with a
+// value past 65535 bytes.
+function varbytesLengthTableDB(): Engine {
+  const db = goldenDb();
+  const long = (s: string): string => s.repeat(70000);
+  run(db, "CREATE TYPE c AS (n i32, s text)");
+  run(db, "CREATE TABLE t (id i32 PRIMARY KEY, tags text[], c c)");
+  run(
+    db,
+    `INSERT INTO t VALUES (1, ARRAY['', '${"a".repeat(127)}', NULL, '${"b".repeat(128)}', ` +
+      `'${long("x")}'], ROW(1, '${long("y")}')), (2, ARRAY['z'], ROW(2, 'short'))`,
+  );
+  run(
+    db,
+    `CREATE TABLE u (id i32 PRIMARY KEY, bins bytea[], d text DEFAULT '${long("d")}', ` +
+      `j json DEFAULT '"${long("j")}"')`,
+  );
+  run(
+    db,
+    "INSERT INTO u (id, bins) VALUES " +
+      `(1, ARRAY['\\x00'::bytea, '\\x${"01".repeat(300)}'::bytea, '\\x${long("02")}'::bytea])`,
+  );
+  return db;
+}
+
 // generatedTableDB exercises stored generated columns (format v55,
 // spec/design/generated-columns.md §6): column flags bit7 is_generated with bit3, the generation
 // text in the expr-text slot — scalar, NOT NULL text, array and range entries. EMPTY table — the
@@ -1910,6 +1936,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "default_table.jed", build: defaultTableDB },
     { name: "default_expr_table.jed", build: defaultExprTableDB },
     { name: "container_default_table.jed", build: containerDefaultTableDB },
+    { name: "varbytes_length_table.jed", build: varbytesLengthTableDB },
     { name: "generated_table.jed", build: generatedTableDB },
     { name: "generated_virtual_table.jed", build: generatedVirtualTableDB },
     { name: "timestamp_table.jed", build: timestampTableDB },
@@ -2024,6 +2051,8 @@ test("read goldens reproduces rows", () => {
     { name: "default_table.jed", build: defaultTableDB, table: "t" },
     { name: "default_expr_table.jed", build: defaultExprTableDB, table: "t" },
     { name: "container_default_table.jed", build: containerDefaultTableDB, table: "t" },
+    { name: "varbytes_length_table.jed", build: varbytesLengthTableDB, table: "t" },
+    { name: "varbytes_length_table.jed", build: varbytesLengthTableDB, table: "u" },
     { name: "generated_table.jed", build: generatedTableDB, table: "t" },
     { name: "generated_virtual_table.jed", build: generatedVirtualTableDB, table: "t" },
     { name: "timestamp_table.jed", build: timestampTableDB, table: "t" },

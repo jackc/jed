@@ -34,12 +34,12 @@ EXPLAIN SELECT id FROM items WHERE cat = $1
 Filter
 conjuncts=1
 900
-2905
+2904
 1
 Scan items
 Full scan; touched=2
 1000
-1005
+1004
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE cat = 1
@@ -48,12 +48,12 @@ EXPLAIN SELECT id FROM items WHERE cat = 1
 Filter
 conjuncts=1
 900
-2905
+2904
 1
 Scan items
 Full scan; touched=2
 1000
-1005
+1004
 
 # params: 70
 query ITTII nosort
@@ -180,12 +180,12 @@ EXPLAIN SELECT id FROM items WHERE tags @> ARRAY[$1]
 Filter
 conjuncts=1
 1000
-18005
+18004
 1
 Scan items
 Full scan; touched=2
 1000
-1005
+1004
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE tags @> ARRAY['a']
@@ -194,12 +194,12 @@ EXPLAIN SELECT id FROM items WHERE tags @> ARRAY['a']
 Filter
 conjuncts=1
 1000
-17005
+17004
 1
 Scan items
 Full scan; touched=2
 1000
-1005
+1004
 
 # params: 'r7'
 query ITTII nosort
@@ -238,12 +238,12 @@ EXPLAIN SELECT id FROM items WHERE $1 = ANY(tags)
 Filter
 conjuncts=1
 1000
-3005
+3004
 1
 Scan items
 Full scan; touched=2
 1000
-1005
+1004
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE 'a' = ANY(tags)
@@ -252,12 +252,12 @@ EXPLAIN SELECT id FROM items WHERE 'a' = ANY(tags)
 Filter
 conjuncts=1
 1000
-3005
+3004
 1
 Scan items
 Full scan; touched=2
 1000
-1005
+1004
 
 # params: 'r7'
 query ITTII nosort
@@ -311,12 +311,12 @@ EXPLAIN SELECT id FROM items WHERE tags @> $1
 Filter
 conjuncts=1
 1000
-17005
+17004
 1
 Scan items
 Full scan; touched=2
 1000
-1005
+1004
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE tags @> '{a}'::text[]
@@ -325,12 +325,12 @@ EXPLAIN SELECT id FROM items WHERE tags @> '{a}'::text[]
 Filter
 conjuncts=1
 1000
-17005
+17004
 1
 Scan items
 Full scan; touched=2
 1000
-1005
+1004
 
 # params: ARRAY['r7']
 query ITTII nosort
@@ -433,12 +433,12 @@ EXPLAIN SELECT id FROM items WHERE cat = ANY($1)
 Filter
 conjuncts=1
 900
-3905
+3904
 1
 Scan items
 Full scan; touched=2
 1000
-1005
+1004
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE cat = ANY('{1}'::i32[])
@@ -447,12 +447,12 @@ EXPLAIN SELECT id FROM items WHERE cat = ANY('{1}'::i32[])
 Filter
 conjuncts=1
 900
-3905
+3904
 1
 Scan items
 Full scan; touched=2
 1000
-1005
+1004
 
 # params: ARRAY[10, 20]
 query ITTII nosort
@@ -617,17 +617,17 @@ EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = $1)
 Delete items
 -
 10
-525
+524
 1
 Filter
 conjuncts=1
 10
-365
+364
 2
 Scan items
 PK interval set: id; intervals=1; arrays=1; touched=1
 10
-335
+334
 
 query ITTII nosort
 EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = 70)
@@ -636,17 +636,17 @@ EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = 70)
 Delete items
 -
 10
-525
+524
 1
 Filter
 conjuncts=1
 10
-365
+364
 2
 Scan items
 PK interval set: id; intervals=1; arrays=1; touched=1
 10
-335
+334
 
 # EXPLAIN ANALYZE executes, so each run is followed by restoring row 70.
 # params: 70
@@ -783,14 +783,14 @@ statement ok
 DELETE FROM picked
 
 # params: 1
-# cost: 2922
+# cost: 2921
 statement ok
 INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = $1))
 
 statement ok
 DELETE FROM picked
 
-# cost: 2922
+# cost: 2921
 statement ok
 INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = 1))
 
@@ -802,14 +802,14 @@ statement ok
 DELETE FROM picked
 
 # params: 1
-# cost: 2922
+# cost: 2921
 statement ok
 INSERT INTO picked_v VALUES ((SELECT min(id) FROM items WHERE cat = $1))
 
 statement ok
 DELETE FROM picked
 
-# cost: 2922
+# cost: 2921
 statement ok
 INSERT INTO picked_v VALUES ((SELECT min(id) FROM items WHERE cat = 1))
 
@@ -817,7 +817,7 @@ statement ok
 DELETE FROM picked
 
 # params: 1
-# cost: 2927
+# cost: 2926
 query I nosort
 WITH w AS (INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = $1)) RETURNING id) SELECT id FROM w
 ----
@@ -826,7 +826,7 @@ WITH w AS (INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = $1)
 statement ok
 DELETE FROM picked
 
-# cost: 2927
+# cost: 2926
 query I nosort
 WITH w AS (INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = 1)) RETURNING id) SELECT id FROM w
 ----
@@ -836,14 +836,14 @@ statement ok
 DELETE FROM picked
 
 # params: 1
-# cost: 2938
+# cost: 2937
 statement ok
 INSERT INTO picked VALUES (5000), ((SELECT max(id) FROM items WHERE cat = $1))
 
 statement ok
 DELETE FROM picked
 
-# cost: 2938
+# cost: 2937
 statement ok
 INSERT INTO picked VALUES (5000), ((SELECT max(id) FROM items WHERE cat = 1))
 
@@ -887,7 +887,7 @@ EXPLAIN SELECT id FROM items ORDER BY id LIMIT $1
 Scan items
 Full scan; touched=1; ordered: pk ordered
 1000
-2005
+2004
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items ORDER BY id
@@ -896,4 +896,4 @@ EXPLAIN SELECT id FROM items ORDER BY id
 Scan items
 Full scan; touched=1; ordered: pk ordered
 1000
-2005
+2004

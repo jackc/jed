@@ -1,0 +1,81 @@
+# A long text, bytea or json value inside an array or a composite (format v94, format.md "Value
+# codec"): lengths around the one-, two- and three-byte prefixes, and past the 65535 bytes a two-byte
+# length could carry, which used to read back short. Oracle-checked against PostgreSQL. The disk pass
+# reopens the file before every record, so each value here is read back from its stored form.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.update, query.select, query.where_eq, query.order_by, types.i32, types.text, types.bytea, types.boolean, types.array, types.array_composite, types.composite, expr.array_subscript, func.array, func.array_containment
+
+statement ok
+CREATE TYPE pair AS (n i32, s text)
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, tags text[], bins bytea[], p pair, ps pair[])
+
+statement ok
+INSERT INTO t VALUES (1, ARRAY['', repeat('a', 127), repeat('b', 128), NULL, repeat('c', 16383), repeat('d', 16384), repeat('e', 65535), repeat('f', 65536), repeat('g', 70000), 'end'], ARRAY[decode(repeat('01', 127), 'hex'), decode(repeat('02', 70000), 'hex'), decode('03', 'hex')], ROW(1, repeat('h', 70000)), ARRAY[ROW(2, repeat('i', 70000))::pair, ROW(3, 'end')::pair])
+
+statement ok
+INSERT INTO t VALUES (2, ARRAY['end'], NULL, ROW(4, 'short'), NULL)
+
+query IIIIIIIIIT nosort
+SELECT length(tags[1]), length(tags[2]), length(tags[3]), length(tags[5]), length(tags[6]), length(tags[7]), length(tags[8]), length(tags[9]), cardinality(tags), tags[10] FROM t WHERE id = 1
+----
+0
+127
+128
+16383
+16384
+65535
+65536
+70000
+10
+end
+
+query BB nosort
+SELECT tags[8] = repeat('f', 65536), tags[9] = repeat('g', 70000) FROM t WHERE id = 1
+----
+true
+true
+
+query IIB nosort
+SELECT length(bins[1]), length(bins[2]), bins[3] = decode('03', 'hex') FROM t WHERE id = 1
+----
+127
+70000
+true
+
+query IIBIIT nosort
+SELECT (p).n, length((p).s), (p).s = repeat('h', 70000), length((ps[1]).s), (ps[2]).n, (ps[2]).s FROM t WHERE id = 1
+----
+1
+70000
+true
+70000
+3
+end
+
+# A filter over stored elements, with a constant past the old limit.
+query I nosort
+SELECT id FROM t WHERE tags @> ARRAY[repeat('g', 70000)] ORDER BY id
+----
+1
+
+query I nosort
+SELECT id FROM t WHERE tags @> ARRAY[repeat('g', 70001)] ORDER BY id
+----
+
+query I nosort
+SELECT id FROM t WHERE tags && ARRAY['end'] ORDER BY id
+----
+1
+2
+
+# A rewrite of the row keeps the values whole.
+statement ok
+UPDATE t SET tags = tags || repeat('z', 65537) WHERE id = 1
+
+query II nosort
+SELECT length(tags[9]), length(tags[11]) FROM t WHERE id = 1
+----
+70000
+65537

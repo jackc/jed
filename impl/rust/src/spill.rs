@@ -705,9 +705,8 @@ fn write_value<W: Write>(w: &mut W, v: &Value) -> io::Result<()> {
             let body = &block[*off as usize..*off as usize + *len as usize];
             if *bare {
                 // The run file holds the single-value codec's body: the length, then the content.
-                let mut out = Vec::with_capacity(2 + body.len());
-                out.extend_from_slice(&(body.len() as u16).to_be_bytes());
-                out.extend_from_slice(body);
+                let mut out = Vec::new();
+                crate::format::push_varbytes(&mut out, body);
                 write_bytes(w, &out)
             } else {
                 write_bytes(w, body)

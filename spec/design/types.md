@@ -864,10 +864,9 @@ must emit the identical lowercase spelling, or the corpus diverges (a CLAUDE.md 
 the boolean `true`/`false` spelling).
 
 **On-disk.** The `bytea` type directory entry (format.md; type code `7` through v73). The stored
-value uses the same compact value codec as text — a presence tag, then a `u16` big-endian byte-length followed by that many **raw**
+value uses the same compact value codec as text — a presence tag, then a varint byte-length (format.md *Value codec*) followed by that many **raw**
 bytes (no UTF-8 validation, the one difference from text's branch) — because a stored value never
-needs to sort. The empty value is the tag plus a zero length. A value longer than `0xFFFF` bytes,
-like an oversized text value, trips the whole-image oversized-item `0A000` narrowing.
+needs to sort. The empty value is the tag plus a zero length.
 
 **bytea in a key / `PRIMARY KEY`** — ✅ **supported**, exactly like text (§11): a valid
 `PRIMARY KEY` / ordered index / `UNIQUE` key via the order-preserving `bytea-terminated-escape`

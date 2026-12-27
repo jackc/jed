@@ -461,9 +461,9 @@ enum ArrayOpKind {
 /// fixed-width bijective codec).
 #[derive(Clone, Copy)]
 enum ElemCodec {
-    /// `u16` length + UTF-8 bytes.
+    /// Varint length + UTF-8 bytes.
     Text,
-    /// `u16` length + bytes.
+    /// Varint length + bytes.
     Bytea,
     /// A fixed-width int-be-signflip body (an integer layout class).
     Fixed(usize),
@@ -861,15 +861,13 @@ fn array_element_spans(
         if has_nulls && bitmap[e / 8] & (0x80 >> (e % 8)) != 0 {
             continue;
         }
-        let end = match elem {
-            ElemCodec::Text | ElemCodec::Bytea => {
-                let len = body.get(pos..pos + 2)?;
-                pos + 2 + u16::from_be_bytes([len[0], len[1]]) as usize
-            }
-            ElemCodec::Fixed(w) => pos + w,
+        let payload = match elem {
+            ElemCodec::Text | ElemCodec::Bytea => crate::format::varbytes_span(body, pos)?,
+            ElemCodec::Fixed(w) => pos..pos + w,
         };
-        let bytes = body.get(pos..end)?;
-        if matches!(elem, ElemCodec::Text) && std::str::from_utf8(&bytes[2..]).is_err() {
+        let end = payload.end;
+        let bytes = body.get(payload)?;
+        if matches!(elem, ElemCodec::Text) && std::str::from_utf8(bytes).is_err() {
             return None;
         }
         if let Some(out) = &mut spans {
@@ -1065,8 +1063,7 @@ fn compile_atom<'a>(
                         k_has_null = true;
                         continue;
                     }
-                    (ElemCodec::Text, Value::Text(t)) => t.len() <= u16::MAX as usize,
-                    (ElemCodec::Bytea, Value::Bytea(b)) => b.len() <= u16::MAX as usize,
+                    (ElemCodec::Text, Value::Text(_)) | (ElemCodec::Bytea, Value::Bytea(_)) => true,
                     (ElemCodec::Fixed(_), Value::Int(n)) if scalar.is_integer() => {
                         scalar.in_range(*n)
                     }
@@ -1133,10 +1130,7 @@ mod tests {
         );
         assert_eq!(array_element_spans(&body, ElemCodec::Text, None), Some(4));
         let elems: Vec<&[u8]> = spans.iter().map(|s| &body[s.0..s.1]).collect();
-        assert_eq!(
-            elems,
-            vec![&[0, 1, b'a'][..], &[0, 2, 0xC3, 0xA9][..], &[0, 0][..]]
-        );
+        assert_eq!(elems, vec![&[1, b'a'][..], &[2, 0xC3, 0xA9][..], &[0][..]]);
         let empty = text_array(&[]);
         assert_eq!(
             array_element_spans(&empty, ElemCodec::Text, Some(&mut spans)),

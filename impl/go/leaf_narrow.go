@@ -31,18 +31,9 @@ const leafElideKey = true
 // length depends on whether a key column is NULL.
 const leafFixedKey = true
 
-// leafBareString makes this process write an inline text / bytea / json value in a leaf without its
-// u16 length (JED_LEAF_BARE_STRING=on): the value directory's span already gives the length. Such a
-// value carries the presence tag tagInlineBare instead of 0x00, so each value names its own form and
-// both read. Its record_size contribution is 1 + len instead of 3 + len.
-const leafBareString = true
-
-// tagInlineBare is the presence tag of an inline-plain string body stored without its length: the
-// rest of the value's span is the content payload.
+// tagInlineBare is the presence tag of an inline-plain text / bytea / json body, which a leaf stores
+// without its length: the rest of the value's span is the content payload.
 const tagInlineBare byte = 0x05
-
-// bareString reports whether a column's inline values are written bare.
-func bareString(ty colType) bool { return leafBareString && stringPayload(ty) }
 
 // inlinePayload is the content payload of an inline-deferred string value, whichever form it was
 // read from.
@@ -50,7 +41,8 @@ func (u *unfetchedValue) inlinePayload() []byte {
 	if u.bare {
 		return u.body()
 	}
-	return u.Comp[min(2, len(u.Comp)):]
+	payload, _ := varbytesPayload(u.Comp)
+	return payload
 }
 
 // The leaf flags byte leads every leaf payload (format.md "Leaf node"). Other bits are reserved.
@@ -563,10 +555,8 @@ func spanDictItem(span []byte) dictItem {
 	if len(span) == 0 {
 		return dictItem{kind: dictNull}
 	}
-	if span[0] == 0x00 || span[0] == tagInlineBare {
-		if p, ok := inlineStringPayload(span); ok {
-			return dictItem{kind: dictShared, payload: p}
-		}
+	if p, ok := inlineStringPayload(span); ok {
+		return dictItem{kind: dictShared, payload: p}
 	}
 	return dictItem{kind: dictOwn}
 }
@@ -765,7 +755,7 @@ func leafSizesOf(shape leafShape, rows []storedRow, items [][]dictItem, tabs []*
 		if tb == nil {
 			continue
 		}
-		header := inlineHeaderLen(shape.colTypes[c])
+		header := inlineHeaderLen
 		bound := 0
 		for i := range items {
 			if it := items[i][j]; it.kind == dictShared {
@@ -903,7 +893,7 @@ func leafSizesScanned(shape leafShape, rows []storedRow, items [][]dictItem, sca
 					d.d++
 				}
 			} else {
-				header := inlineHeaderLen(shape.colTypes[c])
+				header := inlineHeaderLen
 				d.seen = make(map[string]int, hi-lo)
 				for i := lo; i < hi; i++ {
 					d.add(items[i][j], header)

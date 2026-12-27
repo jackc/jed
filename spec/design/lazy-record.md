@@ -186,7 +186,7 @@ vector on the fault path.
 To defer a value, the fault must find its body's byte **extent** without **constructing** the
 value — otherwise it has done the very work it means to skip. The body extents are not
 self-delimiting at the record level (values are concatenated; [format.md](../fileformat/format.md)
-*Record*), so the structure must be walked: a `text`/`bytea`/`json` body is `u16 len + bytes`, a
+*Record*), so the structure must be walked: a `text`/`bytea`/`json` body is `varint len + bytes`, a
 `decimal` is a small header + groups, a `jsonb` is a self-delimiting tagged tree, a
 composite/array/range recurses over its element bodies.
 

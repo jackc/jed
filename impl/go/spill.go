@@ -662,7 +662,7 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 			if u := v.unfetched(); u.bare {
 				// The run file holds the 0x00 form's body: the length, then the payload.
 				body := u.body()
-				spillWriteBytes(w, append(appendU16(nil, uint16(len(body))), body...))
+				spillWriteBytes(w, appendVarbytes(nil, string(body)))
 			} else {
 				spillWriteBytes(w, u.body())
 			}

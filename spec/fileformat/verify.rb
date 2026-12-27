@@ -28,7 +28,8 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 93 # GIN posting gaps and term/maximum separators.
+VERSION = 94 # A varbytes body in the single-value codec has a varint length.
+# v93: GIN posting gaps and term/maximum separators.
 # v92: An array or range column may carry an expression default.
 # v91: each persisted function dependency records its origin and the roles it filled.
 # v90: GiST expression keys use the v26 marker and text. After index_kind, each
@@ -1924,7 +1925,7 @@ TALL_TREE = {
   rows: (1..18).map { |i| [i, format("row-%02d-%s", i, "x" * 48)] }
 }.freeze
 
-# A table with a text column: exercises the value codec's text branch (u16 byte-length +
+# A table with a text column: exercises the value codec's text branch (varint byte-length +
 # UTF-8 bytes), the empty string (a distinct non-NULL value), an embedded quote, a 2-byte
 # UTF-8 char (U+00E9), a NULL text value, and a 4-byte astral char (U+1F600). The PK is an
 # i32 (text is not allowed in a key this slice). \u escapes keep this source ASCII-only.
@@ -2001,7 +2002,7 @@ DECIMAL_FIXED_TABLE = {
         (7..18).map { |i| [i, format("%d.25", i), (i * 1000).to_s, format("%d.000%03d", i * 7, i), format("%d.00", i)] }
 }.freeze
 
-# A table with a bytea column: exercises the value codec's bytea branch (u16 byte-length +
+# A table with a bytea column: exercises the value codec's bytea branch (varint byte-length +
 # RAW bytes, no UTF-8 validation). Covers a multi-byte value with a-f hex (\xdeadbeef), the
 # empty byte string (a distinct non-NULL value), embedded 0x00 bytes, a high byte (0xFF), a
 # NULL bytea, and a lone 0x00 byte. The PK is an i32 (bytea is not allowed in a key this
@@ -2587,6 +2588,13 @@ MALFORMED_HOST_TIME_TABLE = {
   rows: [[1, 0], [2, 45_296_000_000], [3, 86_400_000_000]]
 }.freeze
 
+# Three text[] rows, each one element; rows 2 and 3 get a bad length (malformed :value_length, v94).
+MALFORMED_VALUE_LENGTH_TABLE = {
+  name: "t",
+  columns: [col("id", "i32", pk: true), col("tags", "text[]")],
+  rows: [[1, ["ok"]], [2, ["abc"]], [3, ["xyz"]]]
+}.freeze
+
 MALFORMED_TIME_TABLE = {
   name: "t",
   columns: [col("id", "i32", pk: true), col("v", "time")],
@@ -2980,6 +2988,28 @@ CONTAINER_DEFAULT_TABLE = {
             col("r", "i32range", default_expr: "int4range ( 1 , 5 )")],
   rows: [[1, [], [1, 2], { lower: 1, upper: 5, lower_inc: true, upper_inc: false }],
          [2, %w[a], nil, :empty]]
+}.freeze
+
+# Varbytes bodies whose length prefix takes one, two and three bytes (v94): text and bytea array
+# elements, a composite's text field, and constant text and json defaults, each with a value past the
+# 65535 bytes a u16 length could carry. The long values are runs, so the file stays small. The cores
+# build this via
+#   CREATE TYPE c AS (n i32, s text)
+#   CREATE TABLE t (id i32 PRIMARY KEY, tags text[], c c)
+#   INSERT INTO t VALUES (1, ARRAY['', '<127 a>', NULL, '<128 b>', '<70000 x>'], ROW(1, '<70000 y>')),
+#                        (2, ARRAY['z'], ROW(2, 'short'))
+#   CREATE TABLE u (id i32 PRIMARY KEY, bins bytea[], d text DEFAULT '<70000 d>', j json DEFAULT '"<70000 j>"')
+#   INSERT INTO u (id, bins) VALUES (1, ARRAY['\x00', '\x<300 01>', '\x<70000 02>'])
+VARBYTES_LENGTH_TABLES = {
+  types: [ctype("c", [field("n", "i32"), field("s", "text")])],
+  tables: [{ name: "t",
+             columns: [col("id", "i32", pk: true), col("tags", "text[]"), col("c", "c")],
+             rows: [[1, ["", "a" * 127, nil, "b" * 128, "x" * 70_000], [1, "y" * 70_000]],
+                    [2, ["z"], [2, "short"]]] },
+           { name: "u",
+             columns: [col("id", "i32", pk: true), col("bins", "bytea[]"), col("d", "text", default: "d" * 70_000),
+                       col("j", "json", default: "\"#{'j' * 70_000}\"")],
+             rows: [[1, ["\x00".b, "\x01".b * 300, "\x02".b * 70_000], "d" * 70_000, "\"#{'j' * 70_000}\""]] }]
 }.freeze
 
 # A table with an i32range PRIMARY KEY (the range-PK slice — range is the first CONTAINER key,
@@ -3924,6 +3954,8 @@ MALFORMED_FIXTURES = [
   ]),
   { file: "malformed_decimal_group.jed", page_size: 256, tables: [DECIMAL_TABLE],
     malformed: :decimal_group, reject: true },
+  { file: "malformed_value_length.jed", page_size: 256, tables: [MALFORMED_VALUE_LENGTH_TABLE],
+    malformed: :value_length, reject: true },
   { file: "malformed_time_value.jed", page_size: 256, tables: [MALFORMED_TIME_TABLE],
     malformed: :time_value, reject: true },
   { file: "malformed_host_time_value.jed", page_size: 256, tables: [MALFORMED_HOST_TIME_TABLE],
@@ -4066,6 +4098,7 @@ FIXTURES = ([
   { file: "default_table.jed",   page_size: 256, tables: [DEFAULT_TABLE] },
   { file: "default_expr_table.jed", page_size: 256, tables: [DEFAULT_EXPR_TABLE] },
   { file: "container_default_table.jed", page_size: 256, tables: [CONTAINER_DEFAULT_TABLE] },
+  { file: "varbytes_length_table.jed", page_size: 256, **VARBYTES_LENGTH_TABLES },
   { file: "generated_table.jed", page_size: 256, tables: [GENERATED_TABLE] },
   { file: "generated_virtual_table.jed", page_size: 256, tables: [GENERATED_VIRTUAL_TABLE] },
   { file: "timestamp_table.jed",   page_size: 256, tables: [TIMESTAMP_TABLE] },
@@ -4471,7 +4504,7 @@ def encode_value(type, v)
     # json stores the verbatim text body, length-prefixed exactly like text (spec/design/json.md §4);
     # jsonpath (v75) its canonical text exactly as json's (../design/jsonpath.md §1).
     bytes = v.b
-    "\x00".b + u16(bytes.bytesize) + bytes
+    "\x00".b + write_uvarint(bytes.bytesize) + bytes
   when "jsonb"
     # jsonb stores the present tag then the self-delimiting tagged-node tree (§2). The fixture value
     # is a pre-canonicalized node (tagged Ruby form — see encode_jsonb_body).
@@ -6370,7 +6403,15 @@ end
 # --- out-of-line large values (large-values.md §12) -------------------------
 
 # A fixed-width `numeric(p,s)` column (v51) is not spillable: its value is a slot, not a codec body.
-def spillable?(col) = %w[text bpchar bytea json jsonpath].include?(col[:type]) || (col[:type] == "decimal" && !fixed_decimal_width(col))
+def spillable?(col)
+  type = col[:type]
+  return !fixed_decimal_width(col) if type == "decimal"
+
+  %w[text bpchar bytea json jsonpath jsonb].include?(type) || container_type?(type)
+end
+
+# Whether a type's value body is a container's: an array, a range or a composite.
+def container_type?(type) = !!(array_elem(type) || range_elem(type) || composite_fields(type))
 # RECORD_MAX(K) = (C − max(12, 12+16K))/2 (format.md "Why the record cap"): the value is KEPT from
 # v23 (bplus-reshape.md §4.2), re-derived leaf-only — the v52 worst-case two-record leaf overhead
 # (all-variable with a key directory, 7+7K) stays under the reserve, and savings only lower a payload.
@@ -6855,7 +6896,11 @@ def value_payload(type, v)
   case type
   when "text", "bpchar", "bytea", "json", "jsonpath" then v.b
   when "decimal" then encode_decimal(v) # the body (no presence tag)
-  else raise "only spillable values are externalized"
+  when "jsonb" then encode_jsonb_body(v)
+  else
+    raise "only spillable values are externalized" unless container_type?(type)
+
+    encode_value(type, v).byteslice(1..) # the body (no presence tag)
   end
 end
 
@@ -7914,6 +7959,18 @@ def malformed_fixture_image(fx)
       image.setbyte(at, image.getbyte(at) | (0x80 >> (bit % 8)))
       refresh_body_crc(image, ps, leaf)
     end
+  when :value_length
+    # Row 2's element 'abc' (03 61 62 63) is now 82 00 62 63 — a two-byte varint for 2, then 'bc',
+    # whose shortest length is one byte. Row 3's 'xyz' claims 127 bytes, past the end of its value.
+    leaf = roots["t"]
+    [["\x03abc", "\x82\x00bc"], ["\x03xyz", "\x7Fxyz"]].each do |from, to|
+      payload = image.byteslice(leaf * ps, ps)
+      at = payload.index(from.b)
+      raise "element pattern not unique" unless at && payload.index(from.b, at + 1).nil?
+
+      image[leaf * ps + at, 4] = to.b
+    end
+    refresh_body_crc(image, ps, leaf)
   when :time_value
     # Row 2's v (12:34:56) is now 24:00:00.000001, a valid int body but no time (v66).
     leaf = roots["t"]
@@ -9348,8 +9405,7 @@ def decode_value(type, buf, pos, fetch = nil)
 
   case type
   when "text", "bpchar"
-    len, pos = take(buf, pos, 2)
-    sb, pos = take(buf, pos, len.unpack1("n"))
+    sb, pos = take_varbytes(buf, pos)
     [sb.dup.force_encoding("UTF-8"), pos]
   when "boolean"
     bb, pos = take(buf, pos, 1)
@@ -9357,8 +9413,7 @@ def decode_value(type, buf, pos, fetch = nil)
   when "decimal"
     decode_decimal_body(buf, pos)
   when "bytea"
-    len, pos = take(buf, pos, 2)
-    bb, pos = take(buf, pos, len.unpack1("n"))
+    bb, pos = take_varbytes(buf, pos)
     [bb.dup.force_encoding("ASCII-8BIT"), pos] # raw bytes, no UTF-8 assertion
   when "uuid"
     ub, pos = take(buf, pos, 16) # fixed 16 bytes, no length prefix
@@ -9369,8 +9424,7 @@ def decode_value(type, buf, pos, fetch = nil)
   when "json", "jsonpath"
     # verbatim text, length-prefixed like text (spec/design/json.md §4); a jsonpath's canonical text
     # in the same form (v75, ../design/jsonpath.md §1)
-    len, pos = take(buf, pos, 2)
-    sb, pos = take(buf, pos, len.unpack1("n"))
+    sb, pos = take_varbytes(buf, pos)
     [sb.dup.force_encoding("UTF-8"), pos]
   when "jsonb"
     decode_jsonb_body(buf, pos) # the self-delimiting tagged-node tree (§2)
@@ -9408,6 +9462,16 @@ def read_uvarint(buf, pos)
     shift += 7
     raise "jsonb varint overflows u64" if shift >= 64
   end
+end
+
+# Read a varbytes body (v94): a varint byte length of at most five bytes, the shortest encoding of a
+# u32, then that many bytes -> [bytes, pos].
+def take_varbytes(buf, pos)
+  start = pos
+  len, pos = read_uvarint(buf, pos)
+  raise "a value length is not a shortest-form u32 varint" if len > 0xFFFF_FFFF || write_uvarint(len).bytesize != pos - start
+
+  take(buf, pos, len)
 end
 
 # Decode a jsonb node body (inverse of encode_jsonb_body, spec/design/json.md §2.1) into the tagged
@@ -9793,7 +9857,7 @@ def parse_pax_leaf(payload, n, cols)
           end
           raise "the tag 0x01 inside a leaf region" if tag == 0x01
 
-          body << (tag == TAG_INLINE_BARE ? "\x00".b + u16(s.bytesize - 1) + s.byteslice(1..) : s)
+          body << (tag == TAG_INLINE_BARE ? "\x00".b + write_uvarint(s.bytesize - 1) + s.byteslice(1..) : s)
         end
         body.bytesize
       end

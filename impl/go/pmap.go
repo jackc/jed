@@ -1795,8 +1795,8 @@ func splitPointRunning(keys [][]byte, vals []storedRow, items [][]dictItem, scan
 	facts := make([]colFacts, len(shape.itemCols))
 	nulls := make([]bool, len(shape.itemCols))
 	headers := make([]int, len(shape.itemCols))
-	for j, c := range shape.itemCols {
-		headers[j] = inlineHeaderLen(shape.colTypes[c])
+	for j := range headers {
+		headers[j] = inlineHeaderLen
 	}
 	reset := func() {
 		clear(fors)

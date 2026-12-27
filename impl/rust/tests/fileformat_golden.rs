@@ -644,6 +644,55 @@ fn container_default_table_db() -> Session {
     db
 }
 
+/// Varbytes bodies whose length prefix takes one, two and three bytes (v94): array elements, a
+/// composite field and constant defaults, each with a value past 65535 bytes. Must match
+/// VARBYTES_LENGTH_TABLE (spec/fileformat/verify.rb).
+fn varbytes_length_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    let long = |s: &str| s.repeat(70_000);
+    run(&mut db, "CREATE TYPE c AS (n i32, s text)");
+    run(
+        &mut db,
+        "CREATE TABLE t (id i32 PRIMARY KEY, tags text[], c c)",
+    );
+    run(
+        &mut db,
+        &format!(
+            "INSERT INTO t VALUES (1, ARRAY['', '{}', NULL, '{}', '{}'], ROW(1, '{}')), \
+             (2, ARRAY['z'], ROW(2, 'short'))",
+            "a".repeat(127),
+            "b".repeat(128),
+            long("x"),
+            long("y")
+        ),
+    );
+    run(
+        &mut db,
+        &format!(
+            "CREATE TABLE u (id i32 PRIMARY KEY, bins bytea[], d text DEFAULT '{}', \
+             j json DEFAULT '\"{}\"')",
+            long("d"),
+            long("j")
+        ),
+    );
+    run(
+        &mut db,
+        &format!(
+            "INSERT INTO u (id, bins) VALUES \
+             (1, ARRAY['\\x00'::bytea, '\\x{}'::bytea, '\\x{}'::bytea])",
+            "01".repeat(300),
+            long("02")
+        ),
+    );
+    db
+}
+
 /// A table with a GIN inverted index (v13 — the per-index index_kind byte, spec/design/gin.md):
 /// `i_nums_gin` over an i32[] column (kind 1) beside an ordinary ordered index `i_n` over a
 /// scalar column (kind 0 — a btree index cannot sit on the array column). Rows exercise term DEDUP
@@ -3440,6 +3489,7 @@ fn write_matches_goldens() {
         ("view_options_table.jed", view_options_table_db),
         ("array_table.jed", array_table_db),
         ("container_default_table.jed", container_default_table_db),
+        ("varbytes_length_table.jed", varbytes_length_table_db),
         ("range_table.jed", range_table_db),
         ("range_pk_table.jed", range_pk_table_db),
         ("array_pk_table.jed", array_pk_table_db),
@@ -3574,6 +3624,8 @@ fn read_goldens_reproduces_rows() {
             container_default_table_db,
             "t",
         ),
+        ("varbytes_length_table.jed", varbytes_length_table_db, "t"),
+        ("varbytes_length_table.jed", varbytes_length_table_db, "u"),
         ("range_table.jed", range_table_db, "t"),
         ("range_pk_table.jed", range_pk_table_db, "t"),
         ("array_pk_table.jed", array_pk_table_db, "k"),

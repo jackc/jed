@@ -579,14 +579,11 @@ func symSaving(n, gain int, tb *symTable) int {
 	return 0
 }
 
-// inlineHeader appends the inline-plain header of a payload of length n in a column of type ty, as
-// this process writes it.
-func inlineHeader(out []byte, ty colType, n int) []byte {
+// inlineHeader appends the inline-plain header of a payload in a column of type ty, as a leaf stores
+// it.
+func inlineHeader(out []byte, ty colType) []byte {
 	if stringPayload(ty) {
-		if leafBareString {
-			return append(out, tagInlineBare)
-		}
-		return append(out, 0x00, byte(n>>8), byte(n))
+		return append(out, tagInlineBare)
 	}
 	return append(out, 0x00)
 }
@@ -764,8 +761,7 @@ func symCanBeat(n, bound, other int, tb *symTable, colTab bool) bool {
 }
 
 func (a *colAcc) add(shape leafShape, j int, it dictItem, tb *symTable) {
-	c := shape.itemCols[j]
-	header := inlineHeaderLen(shape.colTypes[c])
+	header := inlineHeaderLen
 	if shape.itemDict[j] {
 		a.dict.add(it, header)
 		a.f.d, a.f.dup = a.dict.d, a.dict.dup
@@ -782,7 +778,7 @@ func (a *colAcc) add(shape leafShape, j int, it dictItem, tb *symTable) {
 // kept exact.
 func (a *colAcc) remove(shape leafShape, j int, it dictItem) bool {
 	if shape.itemDict[j] {
-		a.dict.remove(it, inlineHeaderLen(shape.colTypes[shape.itemCols[j]]))
+		a.dict.remove(it, inlineHeaderLen)
 		a.f.d, a.f.dup = a.dict.d, a.dict.dup
 	}
 	if w := shape.itemArr[j]; w != 0 {
@@ -858,7 +854,7 @@ func trainTabs(shape leafShape, items [][]dictItem, prior []*symTable) (tabs []*
 				continue
 			}
 		}
-		header, col, colGain := inlineHeaderLen(shape.colTypes[c]), shape.itemTab[j], 0
+		header, col, colGain := inlineHeaderLen, shape.itemTab[j], 0
 		if leafSymHybrid && col != nil {
 			for _, p := range payloads {
 				colGain += header + len(p) - col.encLen(p)
@@ -1140,19 +1136,15 @@ func (r *lazyRegion) decodeSym() (ends, body []byte, err error) {
 			ends = appendU32(ends, uint32(len(body)))
 			continue
 		}
-		// Room for the widest header and for every code as a whole 8-byte store.
+		// Room for the header and for every code as a whole 8-byte store.
 		start := len(body)
-		if need := start + 3 + 8*len(v) + 8; cap(body) < need {
+		if need := start + inlineHeaderLen + 8*len(v) + 8; cap(body) < need {
 			grown := make([]byte, start, need+need/2)
 			copy(grown, body)
 			body = grown
 		}
-		hdr := 1
-		if stringPayload(r.ty) && !leafBareString {
-			hdr = 3
-		}
 		out := body[:cap(body)]
-		o := start + hdr
+		o := start + inlineHeaderLen
 		for p := 0; p < len(v); p++ {
 			c := v[p]
 			if l := tb.dlen[c]; l != 0 {
@@ -1170,11 +1162,7 @@ func (r *lazyRegion) decodeSym() (ends, body []byte, err error) {
 				o++
 			}
 		}
-		plen := o - start - hdr
-		if hdr == 3 && plen > 0xffff {
-			return nil, nil, bad
-		}
-		inlineHeader(out[:start], r.ty, plen)
+		inlineHeader(out[:start], r.ty)
 		body = out[:o]
 		ends = appendU32(ends, uint32(len(body)))
 	}
@@ -1334,7 +1322,7 @@ func packedItemSaving(shape leafShape, l *paxLeaf, n int) int {
 			continue
 		}
 		var acc dictAcc
-		header := inlineHeaderLen(shape.colTypes[c])
+		header := inlineHeaderLen
 		for i := 0; i < n; i++ {
 			span, err := l.value(c, i, nil)
 			if err != nil {
@@ -1427,14 +1415,10 @@ func (u *unfetchedValue) bodyErr() ([]byte, error) {
 		lo = paxDirEnd(m.ends, u.lazyIdx-1, 4)
 	}
 	hi := paxDirEnd(m.ends, u.lazyIdx, 4)
-	hdr := uint32(1)
-	if stringPayload(u.lazy.ty) && !leafBareString {
-		hdr = 3
-	}
-	if lo+hdr > hi || int(hi) > len(m.body) {
+	if lo+inlineHeaderLen > hi || int(hi) > len(m.body) {
 		return nil, newError(DataCorrupted, "PAX leaf value offset out of range")
 	}
-	return m.body[lo+hdr : hi], nil
+	return m.body[lo+inlineHeaderLen : hi], nil
 }
 
 // body is bodyErr for the callers that only measure or copy the bytes: a malformed region yields no

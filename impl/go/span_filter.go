@@ -454,15 +454,6 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 	}
 }
 
-// len16Payload returns the payload of a u16-length-prefixed body (text / bytea), only when the body
-// is exactly the prefix plus that many bytes.
-func len16Payload(body []byte) ([]byte, bool) {
-	if len(body) < 2 || len(body)-2 != int(binary.BigEndian.Uint16(body)) {
-		return nil, false
-	}
-	return body[2:], true
-}
-
 // A stored element can bypass the decoder only if the body carries all
 // validation and equality information needed by the operation.
 func arraySpanCodec(t *colType) (elemCodec, bool) {
@@ -533,17 +524,17 @@ func arrayElementSpans(body []byte, elem elemCodec, spans *[][2]int) (count int,
 			anyNull = true
 			continue
 		}
-		end := pos + elem.width
+		payload, end := pos, pos+elem.width
 		if elem.width == 0 {
-			if pos+2 > len(body) {
+			var ok bool
+			if payload, end, ok = varbytesSpan(body, pos); !ok {
 				return 0, false, false
 			}
-			end = pos + 2 + int(binary.BigEndian.Uint16(body[pos:]))
 		}
 		if end > len(body) {
 			return 0, false, false
 		}
-		if elem.text && !utf8.Valid(body[pos+2:end]) {
+		if elem.text && !utf8.Valid(body[payload:end]) {
 			return 0, false, false
 		}
 		if spans != nil {
@@ -797,7 +788,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 				a.kHasNull = true
 				continue
 			case es.IsText() && v.kind == ValText, es.isVarbytesCarrier() && v.isBytea():
-				fits = len(v.str()) <= 0xFFFF
+				fits = true
 			case es.IsInteger() && v.kind == ValInt:
 				fits = es.InRange(v.num)
 			case t.Elem.Host != nil && t.Elem.Host.valueKind != 0 && v.kind == t.Elem.Host.valueKind:

@@ -17,12 +17,25 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 93)
+## Version scope (`format_version` 94)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **94** — **varint value lengths**
+([../design/array.md §4](../design/array.md), [../design/composite.md §4](../design/composite.md)). In the
+single-value codec, the length ahead of a `text`, `char(n)`, `bytea`, `json` or `jsonpath` body, or a
+`varbytes` host value's, is a **`varint`** (*Value codec* below) where it was a `u16`. This reaches an
+array element, a composite field and a constant `DEFAULT`, at any nesting depth. A `u16` could not
+carry a value over 65535 bytes, which a container or a catalog entry stored out of line can hold: the
+cores wrote its low 16 bits, so the value read back short, or the catalog could not be read at all. A
+top-level inline string is unchanged, since a leaf stores no length for it (v52). Most lengths now
+take one byte, so a record holding such a container is smaller, and page boundaries can move. The
+`varbytes_length_table` golden pins lengths of one, two and three bytes in every position, and
+`malformed_value_length` a length that is not the shortest form or runs past its value. Readers accept
+only the current format.
 
 `format_version` **93** — **GIN posting gaps and routing keys**
 ([gin.md §4.5](../design/gin.md#45-posting-runs-format_version-47-revised-in-93)).
@@ -32,7 +45,7 @@ trailer signals reverse unsigned LEB128 gaps from the maximum. The remaining
 remains 64 bytes with the singleton exception. GIN leaf separators now copy
 only the term and maximum, omitting both the body and trailer for both codecs.
 This reduces page writes and prevents splits caused solely by a changed body
-sorting below the old separator. Readers accept only the current version.
+sorting below the old separator.
 
 `format_version` **92** — **array and range column defaults**
 ([../design/constraints.md §2](../design/constraints.md), [../design/ranges.md §8](../design/ranges.md)). An
@@ -1298,7 +1311,7 @@ Two slots for torn-write-safe publication, with dirty-page validation since v33
 | offset | size | field |
 |---|---|---|
 | 0  | 4 | `magic` = `4A 45 44 42` (ASCII `JEDB`, for the engine `jed`) |
-| 4  | 2 | `format_version` (u16) — current = **`60`** |
+| 4  | 2 | `format_version` (u16) — current = **`94`** |
 | 6  | 2 | reserved (0) |
 | 8  | 4 | `page_size` (u32) |
 | 12 | 8 | `txid` (u64) — commit counter; the highest valid slot wins on open |
@@ -2643,7 +2656,7 @@ larger saving, kind `1` on a tie.
   is never empty, so span-emptiness is exact. A present value's leaf bytes are its *Value codec* /
   *Large values* form (**presence tag `0x00`/`0x02`/`0x03`/`0x04` + body**), with one exception: an
   **inline-plain `text`, `bytea` or `json`** value is the tag **`0x05`** followed by its content
-  bytes, the rest of the span — the directory gives the length, so the codec's `u16` length is not
+  bytes, the rest of the span — the directory gives the length, so the codec's length is not
   stored. In a `text`, `bytea` or `json` column the tag `0x00` is `XX001`; `0x05` is `XX001`
   anywhere else. The tag `0x01` never appears inside a leaf region.
 - **Kind 1, base plus offsets** — a fixed-width column whose value body is the sign-flipped
@@ -3039,7 +3052,7 @@ from v1**. **Inside a leaf** the tags are partly elided (*Leaf node* above): a f
 column's region stores bare bodies in dense slots (presence from the region bitmap — no tag at
 all), and a variable-width column's region stores the tagged forms for present values but encodes
 NULL as a zero-length span — so `0x01` never appears in a leaf — and writes an inline-plain `text`
-/ `bytea` / `json` value as the leaf-only tag `0x05` and its content, without the `u16` length
+/ `bytea` / `json` value as the leaf-only tag `0x05` and its content, without the length
 (v52). This full tagged codec — including
 `0x01` — remains normative for every **single-value context**: a catalog constant `DEFAULT`,
 overflow-chain content reconstruction, and the recursive composite/array element bodies below.
@@ -3048,9 +3061,13 @@ The present-**inline-plain** body depends on the type:
 - **Integers** (`i16`/`i32`/`i64`) — the **same order-preserving bytes as keys**
   ([encoding.md §2.1](../design/encoding.md)): fixed-width big-endian, sign-bit flipped.
 
-- **`text`** — a **`u16` byte-length** (big-endian) then exactly that many **UTF-8 bytes** (the
-  `C` collation's bytes, verbatim — no escaping, no terminator). The empty string is
-  `00`(tag)`00 00`(len). A value whose UTF-8 length exceeds `0xFFFF` is a write-side `0A000`.
+- **`text`** — a **`varint` byte-length** then exactly that many **UTF-8 bytes** (the `C`
+  collation's bytes, verbatim — no escaping, no terminator). The empty string is
+  `00`(tag)`00`(len). The **`varint`** (**v94**; a `u16` before) is an unsigned LEB128 integer, seven
+  bits a byte, least significant first, the high bit set on every byte but the last. It holds a `u32`,
+  so it takes at most five bytes, and it must be the **shortest** encoding: equal values then have
+  equal bodies, which filters over stored bytes rely on. A longer encoding, a value over a `u32`, or a
+  length past the end of the data is `data_corrupted`.
 
 - **`boolean`** — a single **`bool-byte`** body: `00` false, `01` true (any other byte is
   `data_corrupted`).
@@ -3081,8 +3098,8 @@ The present-**inline-plain** body depends on the type:
   `p ≥ 39` all use the self-describing codec above, and keys use `decimal-order-preserving`
   ([encoding.md §2.5](../design/encoding.md)).
 
-- **`bytea`** — a **`u16` byte-length** then that many **raw bytes** (no UTF-8 validation; any
-  byte allowed). The empty value is `00`(tag)`00 00`(len).
+- **`bytea`** — a **`varint` byte-length** (as `text`'s) then that many **raw bytes** (no UTF-8
+  validation; any byte allowed). The empty value is `00`(tag)`00`(len).
 
 - **`uuid`** — a **fixed 16-byte** body (the raw `uuid-raw16` bytes — encoding.md §2.7), with
   **no length prefix**.
@@ -3177,7 +3194,7 @@ the cap (the design rationale and decisions are in
   `0x02` then **`u32 first_page`** + **`u32 payload_len`** — a fixed **9-byte** in-record footprint
   regardless of the value's size. `payload_len` is the length of the value's **content payload**:
   the raw UTF-8 bytes (`text`), the raw bytes (`bytea`), or the decimal body
-  (`flags|scale|ndigits|groups`, `decimal`). The `u32` length supersedes the inline `u16` cap.
+  (`flags|scale|ndigits|groups`, `decimal`). No inline length is stored with it.
 
 - **Inline-compressed (`0x03`).** The tag, then **`u32 raw_len`** (the content payload's
   decompressed length) + **`u16 comp_len`** + that many bytes of the [lz4.md](lz4.md) block —
@@ -3568,6 +3585,8 @@ the interior-node format and the split contract.
 | `hostfunc_generated_table.jed` | **host functions in stored generated columns and domain checks** (v84) — `g i64 GENERATED ALWAYS AS (geo_hash(a)) STORED` with `generated_flags` 1 + the dependency list (`geo_hash(i64) -> i64`, component `com.example/geo_hash`, semantic version 1), `h` (`a + 1`) with `generated_flags` 0, and a column of the domain `small`, whose check `small_check` (`geo_hash(VALUE) < 100`) carries `check_flags` bit1 + the list; one row |
 | `hostfunc_generic_index_table.jed` | **generic host functions in an index** (v85) — `t_gen_idx` on `(gen_hash(a), gen_first(xs))` lists `gen_first` (code 27 `anyarray` → code 27 `anyelement`) then `gen_hash` (code 27 `family:integer` → code 27 `same_as_input`); `t_mix_idx` on `gen_mix(a, id)` lists `gen_mix` (code 27 `family:integer`, code 26 `i64` → code 26 `i64`); each component `com.example/gen`, semantic version 1; `a` is `i32`, `xs` `i64[]` (empty table) |
 | `hostfunc_check_table.jed` | **host-function check dependencies** (v35) — `t_a_check` with `check_flags` 0 beside `t_a_check1`, which calls the host function `geo_hash(i64) -> i64` (component `com.example/geo_hash`, semantic version 1) and so carries flags 1 + the dependency list (empty table) |
+| `varbytes_length_table.jed` | **lengths in the value codec** (v94) — array elements of 0, 127, 128 and 70,000 bytes, a 70,000-byte composite field, and 70,000-byte `text` and `json` constant defaults: one-, two- and three-byte varint lengths |
+| `malformed_value_length.jed` | the same codec, corrupt: row 2's element length is a varint that is not the shortest, and row 3's runs past the value; both are `XX001` |
 | `tall_tree.jed` | 18 rows with a distinct 54-byte text each: an **interior root over six leaves** (three rows a leaf) — interior child pointers, copy-up separators, and post-order page allocation |
 | `torn_meta_slot0.jed` | slot 0 checksum corrupted → loader falls back to slot 1 |
 | `torn_meta_slot1.jed` | slot 1 checksum corrupted → loader falls back to slot 0 |

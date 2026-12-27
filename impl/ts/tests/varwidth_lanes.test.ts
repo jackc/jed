@@ -345,11 +345,7 @@ test("arrayElementSpans walks well-formed bodies and rejects malformed ones", ()
   const elems = [];
   for (let s = 0; s < spans.length; s += 2)
     elems.push([...body.subarray(spans[s]!, spans[s + 1]!)]);
-  assert.deepEqual(elems, [
-    [0, 1, 0x61],
-    [0, 2, 0xc3, 0xa9],
-    [0, 0],
-  ]);
+  assert.deepEqual(elems, [[1, 0x61], [2, 0xc3, 0xa9], [0]]);
   const empty = textArrayBody([]);
   assert.equal(arrayElementSpans(empty, 0, empty.length, text, spans), 0);
   assert.equal(spans.length, 0);

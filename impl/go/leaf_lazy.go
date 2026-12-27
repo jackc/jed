@@ -630,7 +630,7 @@ func (n *pnode) itemAccOf(shape leafShape, pcap pageCap, j int, scratch []dictIt
 		}
 	}
 	if byCode {
-		header := inlineHeaderLen(ty)
+		header := inlineHeaderLen
 		lo := uint32(0)
 		for e := 0; e < len(r.packed)/l.dw; e++ {
 			hi := paxDirEnd(r.packed, e, l.dw)
@@ -1555,7 +1555,7 @@ func encodeRegion(ty colType, n int, vb [][]byte, nulls []bool) []byte {
 		codes := make([]byte, n)
 		index := map[string]int{}
 		nullAt := -1
-		header := inlineHeaderLen(ty)
+		header := inlineHeaderLen
 		for i := 0; i < n && len(entries) <= 256; i++ {
 			span := vb[i]
 			it := spanDictItem(span)

@@ -886,7 +886,7 @@ func multiwaySplitDB(t *testing.T) *Session {
 	return db
 }
 
-// byteaTableDB exercises the value codec's bytea branch (u16 length + raw bytes): a multi-
+// byteaTableDB exercises the value codec's bytea branch (raw bytes): a multi-
 // byte value (a-f hex), the empty byte string, embedded 0x00 bytes, a high byte (0xFF), a
 // NULL, and a lone 0x00. The PK stays i32 (no bytea key this slice). Literals are the `\x`
 // hex input form, adapting to the bytea column (spec/design/types.md §6).
@@ -1015,6 +1015,23 @@ func containerDefaultTableDB(t *testing.T) *Session {
 		"xs i32[] DEFAULT ARRAY[1, 2], r i32range DEFAULT int4range(1, 5))")
 	run(t, db, "INSERT INTO t (id) VALUES (1)")
 	run(t, db, "INSERT INTO t VALUES (2, '{a}', NULL, 'empty')")
+	return db
+}
+
+// varbytesLengthTableDB covers varbytes bodies whose length prefix takes one, two and three bytes
+// (format v94): array elements, a composite field and constant defaults, each with a value past 65535
+// bytes. Must match spec/fileformat/verify.rb's VARBYTES_LENGTH_TABLE.
+func varbytesLengthTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	long := func(s string) string { return strings.Repeat(s, 70000) }
+	run(t, db, "CREATE TYPE c AS (n i32, s text)")
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, tags text[], c c)")
+	run(t, db, "INSERT INTO t VALUES (1, ARRAY['', '"+strings.Repeat("a", 127)+"', NULL, '"+
+		strings.Repeat("b", 128)+"', '"+long("x")+"'], ROW(1, '"+long("y")+"')), (2, ARRAY['z'], ROW(2, 'short'))")
+	run(t, db, "CREATE TABLE u (id i32 PRIMARY KEY, bins bytea[], d text DEFAULT '"+long("d")+
+		"', j json DEFAULT '\""+long("j")+"\"')")
+	run(t, db, "INSERT INTO u (id, bins) VALUES (1, ARRAY['\\x00'::bytea, '\\x"+strings.Repeat("01", 300)+
+		"'::bytea, '\\x"+long("02")+"'::bytea])")
 	return db
 }
 
@@ -1592,6 +1609,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"default_table.jed", defaultTableDB},
 		{"default_expr_table.jed", defaultExprTableDB},
 		{"container_default_table.jed", containerDefaultTableDB},
+		{"varbytes_length_table.jed", varbytesLengthTableDB},
 		{"generated_table.jed", generatedTableDB},
 		{"generated_virtual_table.jed", generatedVirtualTableDB},
 		{"timestamp_table.jed", timestampTableDB},
@@ -1714,6 +1732,8 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"default_table.jed", defaultTableDB, "t"},
 		{"default_expr_table.jed", defaultExprTableDB, "t"},
 		{"container_default_table.jed", containerDefaultTableDB, "t"},
+		{"varbytes_length_table.jed", varbytesLengthTableDB, "t"},
+		{"varbytes_length_table.jed", varbytesLengthTableDB, "u"},
 		{"timestamp_table.jed", timestampTableDB, "t"},
 		{"timestamptz_table.jed", timestamptzTableDB, "t"},
 		{"interval_table.jed", intervalTableDB, "t"},

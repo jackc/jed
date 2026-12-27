@@ -12,7 +12,7 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 92** (format.md lists every step). There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 94** (format.md lists every step). There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
@@ -23,7 +23,9 @@ All notable changes to jed are documented here. The format follows
   indexes record rows holding an empty array, so `<@` and `= '{}'` can use them. Format 65 lets a
   GiST index be partial without backing an `EXCLUDE` constraint. Format 66 adds the `time` type.
   Format 67 adds host types (type code 25). Format 68 records each host type's layout class. Format
-  92 lets an array or range column have a default.
+  92 lets an array or range column have a default. Format 94 stores the length of a text, `bytea` or
+  `json` value inside an array, a composite or a constant default as a varint, which fixes the data
+  loss described under Fixed.
 - **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
   column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
   statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.
@@ -371,6 +373,10 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **A text, `bytea` or `json` value over 65535 bytes inside an array or a composite was stored with
+  the wrong length**, and read back short with no error (a 70,000-byte element came back as 4,464
+  bytes). A constant column default that long made the file unopenable. Format 94 stores these lengths
+  as varints.
 - **Go: a virtual column of an unmatched `LEFT JOIN` row keeps its type.** On a database file its values
   could be cut to 16 bits, or the query could panic ([generated-columns.md §5.3](spec/design/generated-columns.md)).
 - **`ORDER BY` a position counts the columns a qualified star produces.** `SELECT v.*, x … ORDER BY 2`

@@ -205,23 +205,27 @@ func TestVarwidthLanesMatchRowPath(t *testing.T) {
 	mustExec(t, s, "ROLLBACK")
 }
 
-func TestLen16PayloadRequiresAnExactBody(t *testing.T) {
+func TestVarbytesPayloadRequiresAnExactBody(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		body []byte
 		want []byte
 		ok   bool
 	}{
-		{[]byte{0, 0}, []byte{}, true},
-		{[]byte{0, 2, 0, 'a'}, []byte{0, 'a'}, true},
-		{[]byte{0, 2, 0}, nil, false},        // short
-		{[]byte{0, 1, 'a', 'b'}, nil, false}, // trailing byte
-		{[]byte{0}, nil, false},
+		{[]byte{0}, []byte{}, true},
+		{[]byte{2, 0, 'a'}, []byte{0, 'a'}, true},
+		{[]byte{2, 0}, nil, false},                         // short
+		{[]byte{1, 'a', 'b'}, nil, false},                  // trailing byte
+		{[]byte{}, nil, false},                             // no length
+		{[]byte{0x81}, nil, false},                         // truncated length
+		{[]byte{0x81, 0, 'a'}, nil, false},                 // not the shortest length
+		{[]byte{0x80, 0x80, 0x80, 0x80, 0x10}, nil, false}, // over a u32
+		{[]byte{0x80, 0x80, 0x80, 0x80, 0x80, 1}, nil, false},
 	}
 	for _, c := range cases {
-		got, ok := len16Payload(c.body)
+		got, ok := varbytesPayload(c.body)
 		if ok != c.ok || (ok && string(got) != string(c.want)) {
-			t.Fatalf("len16Payload(%v) = %v, %v", c.body, got, ok)
+			t.Fatalf("varbytesPayload(%v) = %v, %v", c.body, got, ok)
 		}
 	}
 }
@@ -248,7 +252,7 @@ func TestArrayElementSpans(t *testing.T) {
 	if !ok || !anyNull || count != 4 || len(spans) != 3 {
 		t.Fatalf("well-formed body: anyNull=%v ok=%v spans=%v", anyNull, ok, spans)
 	}
-	want := []string{"\x00\x01a", "\x00\x02é", "\x00\x00"}
+	want := []string{"\x01a", "\x02é", "\x00"}
 	for i, s := range spans {
 		if string(body[s[0]:s[1]]) != want[i] {
 			t.Fatalf("element %d = %q want %q", i, body[s[0]:s[1]], want[i])

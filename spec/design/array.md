@@ -217,7 +217,7 @@ element bodies     each PRESENT element's value-codec BODY, no presence tag, row
   the same `tag-byte + body` split composite uses, recursing on the body half. A **fixed-width**
   element (`int*`/`uuid`/`timestamp*`/`float*`/`bool`) is its raw fixed-width body — **no prefix**.
   A **variable-width** element (`text`/`bytea`/`decimal`) carries only its *own* intrinsic length
-  framing (text/bytea's `u16` length, decimal's internal structure) — the element type's framing,
+  framing (text/bytea's varint length, decimal's internal structure) — the element type's framing,
   not array overhead. A composite element body is its recursive composite body ([composite.md
   §4](composite.md)).
 - An **empty array** (`{}`) is `ndim = 0`, `flags = 0` → the two bytes `00 00`, no dims, no bitmap,

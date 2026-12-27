@@ -336,7 +336,8 @@ import {
   STATISTICS_TERM_ENTRIES,
 } from "./estimator_constants.ts";
 
-export const FORMAT_VERSION = 93; // 93 = GIN storage-key gaps and leaf routing prefixes.
+export const FORMAT_VERSION = 94; // 94 = a text / bytea / json / jsonpath body in the single-value codec is prefixed by a varint length, not a u16.
+// 93 = GIN storage-key gaps and leaf routing prefixes.
 // 92 = array and range column defaults: flags bit3 without bit7 on an array, array-of-domain or range column entry marks an expression default, its text after the element descriptor and before a collation name (spec/fileformat/format.md). 91 = pinned function origins and call roles. 90 = GiST expression result descriptors. 89 = a fixed-width slot for a decimal-class host column: a type directory entry's flags bit 7 marks a decimal-class host type naming decimal_io, whose typmod is numeric(p,s)'s packing, and a table column declared with one stores in numeric(p,s)'s 2/4/8/16-byte slot (spec/fileformat/format.md; builtin-registration.md §7 step 7f); 88 = host GIN opclasses: a GIN index may key a column of a host type that is not an array through the type's own GIN opclass, recorded as a v86 opclass dependency (index_flags bit6, now legal on GIN); its posting prefix is the column tag (multi-column only) ‖ the terminated escape of one term's first 128 bytes, with no category byte (spec/fileformat/format.md; builtin-registration.md §7 step 7e); 87 = EXCLUDE with a host operator: an exclusion element's excl_op takes 2, an operator of the column's host GiST opclass, followed by u16 symbol ‖ the right operand's type reference; the backing index records the operator's function in its v31 host-function list, which a GiST index without a predicate carries only when it backs such an exclusion (spec/fileformat/format.md; builtin-registration.md §7 step 7d); 86 = host GiST opclass dependencies: the per-index index_flags byte gains bit6 has_opclass_deps (GiST only), written last in the index entry: u16 count, then per host-opclass key column a type reference (typmod −1) ‖ u16 opclass name ‖ u16 component ‖ u32 version; the type directory's own_gist bit (flags bit 6) is valid on the integer and bool classes (spec/fileformat/format.md; builtin-registration.md §7 step 7c); 85 = generic host functions in persisted expressions: an argument or result of the v31 host-function dependency list may be code 27 ‖ u16 len ‖ spelling, a generic signature's family, polymorphic or container slot or result rule (family:integer, anyelement, i64[], same_as_input), sorted with the type names by spelling (spec/fileformat/format.md; builtin-registration.md §7 step 7b); 84 = host functions in stored generated columns and domain checks: a generated column (flags bit7), in every column layout, gains a u8 generated_flags after its expression text — bit0 has_host_deps followed by the v31 dependency list, bits 1–7 reserved, bit0 on a virtual column XX001 — and a domain check's check_flags gains bit1 has_host_deps, the list after the check text (spec/fileformat/format.md v84; builtin-registration.md §7 step 7a); 83 = host types of every layout class: a type directory entry (group 10) of a host type (a non-empty component id) may name class float32 (5), float64 (6), interval (8), decimal (9) or jsonb (10), whose values take every byte rule of the built-in type of that class (f32, f64, interval, decimal — the variable-width codec, never a fixed slot — jsonb); flags bit 6 (own GiST opclass) is invalid on any class but varbytes and bytes(n); no other byte changes (spec/fileformat/format.md *Type directory entry*; builtin-registration.md §7 step 6c item 6d); 82 = kernel aggregate definitions: an aggregate entry's (group 13) flags byte gains bit7 kernel (CREATE AGGREGATE … (KERNEL = 'k')): sfunc, stype and finalfunc empty, no other bit, and a u16 kernel name after the flags; no other byte changes (spec/fileformat/format.md *Aggregate entry*; builtin-registration.md §8 item 12 (a)); 81 = ordered-set aggregate definitions: an aggregate entry's (group 13) flags byte gains bit4 ordered_set (a u16 direct_count follows, after every other part), bit5 hypothetical (needs bit4) and bit6 finalfunc_extra; no other byte changes (spec/fileformat/format.md *Aggregate entry*; builtin-registration.md §3.4 item 4); 80 = window function definitions: a function entry's returns byte takes 3, RETURNS type WINDOW (CREATE FUNCTION … WINDOW, bound to a window kernel; the result field names the type); no other byte changes (spec/fileformat/format.md *Function entry*; builtin-registration.md §3.4 item 5); 79 = set-returning function definitions: a function entry (group 11) gains a u8 returns byte after its result field — 0 RETURNS type, 1 RETURNS SETOF type (the result field may be record), 2 RETURNS TABLE (the result field empty, then u16 column_count ‖ per column u16 name ‖ u16 type) — before its kernel; no other byte changes (spec/fileformat/format.md *Function entry*; builtin-registration.md §3.4 item 1); 78 = an aggregate entry may have no arguments (name(*)) and its flags byte gains bit1 has_moving (msfunc, minvfunc, mstype, mfinalfunc strings after the initial condition), bit2 has_minitcond (u32 text, needs bit1) and bit3 has_combinefunc (a string, last); 77 = operator, aggregate and cast definitions: catalog group 12 holds one entry per CREATE OPERATOR, keyed symbol(left,right) (left empty for a prefix operator), its body u16 symbol ‖ u16 left ‖ u16 right ‖ u16 function ‖ u16 commutator ‖ u16 negator ‖ u8 restrict (0 opaque, 1 match, 2 matching); group 13 one per CREATE AGGREGATE, keyed name(identity), its body u16 name ‖ u16 arg_count ‖ per argument u16 type ‖ u16 sfunc ‖ u16 stype ‖ u16 finalfunc (empty: none) ‖ u8 flags (bit0 has_initcond) ‖ [u32 initcond]; group 14 one per CREATE CAST, keyed source,target, its body u16 source ‖ u16 target ‖ u16 function ‖ u8 context (0 explicit, 1 assignment, 2 implicit); no other byte changes (spec/fileformat/format.md *Operator entry*, *Aggregate entry*, *Cast entry*; builtin-registration.md D12 item 7); 76 = function definitions: catalog group 11 holds one entry per CREATE FUNCTION … LANGUAGE internal definition, keyed by name(identity), its body u16 name ‖ u16 param_count ‖ per parameter u8 flags (bit0 variadic, bit1 named, bit2 has_default) ‖ [u16 name] ‖ u16 type ‖ [u16 default text] ‖ u16 result ‖ u16 kernel ‖ u32 kernel_version; no other byte changes (spec/fileformat/format.md *Function entry*; builtin-registration.md D12); 75 = storable jsonpath: a jsonpath column, a jsonpath[] column, a composite field and a domain base hold values, each the path's canonical text stored by class varbytes exactly as a json value (0x00 ‖ u16 len ‖ UTF-8, leaf tag 0x05 inline, overflow + LZ4); a non-UTF-8 text is XX001; no other byte changes (spec/fileformat/format.md v75; jsonpath.md §1); 74 = a per-file type directory: catalog group 10 holds one entry per scalar type the catalog names (preloaded or host), keyed by type name, its body u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖ [u8 n] ‖ u8 flags ‖ [the class-by-typmod pairs]; every scalar type reference — a column, composite field, array element, range element, domain base and host-dependency argument or result — is code 26 ‖ u16 directory index ‖ i32 typmod (−1 = none); the scalar codes 1–13, 16, 18–20, 23 and the host descriptor code 25 are retired; values, leaves, keys and pages are unchanged (spec/fileformat/format.md *Type directory entry*, *Type reference*; layout-classes.md §13.8); 73 = a host type's class follows its typmod: a host type descriptor at a use with a typmod (flags bit 5) records the class its type's class rule names for that typmod — an integer class for an integer type, varbytes or bytes(n) for a bytes type — which may differ from the class of a use without one, and every byte rule of that use follows the recorded class; no byte layout change (spec/design/host-types.md §2.5, §8; layout-classes.md §13.7 7i); 72 = one bit per bool value — a stored column of class bool (boolean, a bool-class host type, a domain over either) of two or more records is region kind 7: the null bitmap, then a value bitmap of ceil(N/8) bytes, MSB-first, set = true, a NULL's bit and the padding bits zero — saving N − ceil(N/8) bytes (spec/fileformat/format.md "Leaf node"; layout-classes.md §13.7 7e); 71 = the bool class for host types — a host type descriptor may name class 1 (bool), whose values take every byte rule of boolean: the one-byte body, the fixed leaf slot, the body as an unframed key (a primary-key member elided), the scalar = GiST opclass; descriptor flags bit 6 on it is invalid (spec/design/host-types.md §2.1, §8; layout-classes.md §13.7 7d); 70 = host type modifiers — a host type descriptor's flags take bit 5 when that use of the type (a column, composite field, array element or domain base) carries a typmod, and the typmod follows the flags byte as a big-endian i32, never negative (spec/design/host-types.md §2.5, §8); 69 = custom keys and non-comparable host types — a host type descriptor's flags take bits 0–4, 0x07 (custom equality, order and key) or 0x18 (not equatable, not orderable), on class varbytes only; a custom-key column's key image is the host's key bytes under bytea-terminated-escape (spec/design/host-types.md §2.3, §8); 68 = host layout classes — a host type descriptor gains u8 class (layout_classes.toml code) ‖ u8 n (bytes only) ‖ u8 flags (bit 6: the type registers its own GiST opclass), and every other byte rule of a host value is the built-in type of its class (spec/design/host-types.md §8); 67 = host types — type code 25 + the type's descriptor (u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version) wherever a type is persisted — a column (an enum column's layout), a composite field, an array element, a domain's base, and a host-function dependency's argument or result type; a host value is a bytea for every byte rule, and a host GiST bound is u16 len ‖ bytes (spec/design/host-types.md §8); 66 = time — type code 24 with a timestamp's body, typmod slot, leaf slot and key; a decoded time outside 0..=24:00:00 is corrupt (spec/design/time.md §5); 65 = GiST follow-ons — the v27 has_predicate bit is legal on any GiST index, not only one that backs a partial exclusion (a partial GiST index serves reads, spec/design/gist.md §5.1); 64 = GIN follow-ons — an array_ops GIN posting prefix leads with a category byte: 0x00 ‖ the element key, or 0x02 alone, the empty item an element-less array carries (spec/design/gin.md §4); 63 = materialized views — the view entry's view_flags byte gains bit2 materialized and bit3 populated (only with bit2); a materialized view entry pairs with a same-named table definition and table state, its table half (spec/design/materialized-views.md §5); 62 = virtual generated columns — column flags bit0 generated_virtual, only with bit7, on a scalar, array or range column entry (spec/design/generated-columns.md §9); 61 = wide and signed-scale numeric(p,s) — a decimal typmod scale is an i16 (-1000..1000, independent of the precision) wherever one is persisted, a numeric(p,s) column with 19 <= p <= 38 is a 16-byte fixed-width slot (always a plain kind 0 region), and a slot reads at display scale max(s, 0) (spec/design/decimal.md §2, §6a); 60 = bpchar — type code 23 wherever a type is persisted, with text's u32 typmod slot and every text byte rule (spec/design/bpchar.md §8); 59 = array element typmods — a scalar array element descriptor (an array column, an array-typed composite field, a domain's array base) is followed by that scalar's typmod slot (spec/design/array.md §13); 58 = domains — catalog group 9 (the domain entry) and type code 22 + the domain's name wherever a type is persisted (a column, a composite field, an array element, a domain's base); a domain adds no value bytes (spec/design/domain.md §7); 57 = enum types — catalog group 8 (the enum-type entry), type code 21 wherever a type is persisted, and the enum value body sort_key_len u8 ‖ sort key (spec/design/enum.md §4); 56 = the catalog is a copy-on-write B+tree of entries rooted at the meta's root_page (spec/fileformat/format.md *Catalog*; spec/design/catalog-tree.md): page_type 1 and the continued page flag are retired, a table's roots and row count move to a table state entry, and a set page_flags bit is corruption on every page type; 55 = stored generated columns — column flags bit7 is_generated, always with bit3, and the expression-text slot holds the generation expression (spec/design/generated-columns.md §6); 54 = a base-plus-offsets column region may store up to 16 values whole as exceptions (region kind 6: null bitmap, base, offset width, exception count E, E exception rows u16 ascending, E exception bodies, N offsets with the exceptions' zero), taking the layout of least size when it saves more than kind 1 (spec/fileformat/format.md "Leaf node"; spec/design/leaf-write-cost.md §8–§9); 53 = narrow commit manifests, the page stamp and deferred interior pages (spec/design/manifest-crc32.md, spec/design/deferred-interior.md §9): a manifest entry is page_index u32 ‖ crc32 u32 (a plaintext page's own header checksum, an encrypted page's CRC-32 of its ciphertext) and the chain digest at meta offset 48 is a CRC-32; page header offset 2 is the low 16 bits of the writing commit's txid, checked against the commit window during manifest validation; meta offset 60 counts a (parent, slot) remap list in the manifest area's last third, which lets a commit keep an interior whose only change is a child's page, and its catalog chain; 52 = the compact leaf (spec/design/leaf-structural.md; format.md "Leaf node" / "Fan-out"): a B+tree leaf payload leads with a leaf flags byte (bit0 fixed_key, bit1 key_prefix) and every leaf directory entry is a u16; a fixed-key table tree stores a u16 key length and no key directory; a leaf stores its keys' shared prefix once when that saves bytes; the leading run of key-derivable primary-key columns has no region and no weight (rebuilt from the keys); an inline text / bytea / json value in a leaf is tag 0x05 + its bytes, with no u16 length; and a column region may be base plus offsets (kind 1: integer-like fixed-width columns), a dictionary (kind 2: text / bytea / json) or bit-packed (kind 4: i16[] / i32[] / i64[]), each exactly when that is smaller — so a leaf's payload is Σ record_size + leafOverhead − savings, which the split and merge rules measure; interior, catalog, overflow, free-list, manifest and GiST pages, every key encoding and the single-value codec are unchanged; 51 = a numeric(p,s) table column with p <= 18 is a fixed-width leaf column — a null bitmap and 2/4/8-byte slots holding the value's unscaled integer — instead of the variable-width decimal codec (ColType.fixedDec; spec/design/decimal.md §6a); the catalog is unchanged. 50 = the per-index index_flags byte gains bit5 is_constraint: set on the unique index that backs a UNIQUE constraint, clear on a bare CREATE UNIQUE INDEX (legal only with bit0 unique; spec/design/constraints.md §5.5); 49 = batched durability (spec/design/validated-cow.md §4): a commit writes the meta slot that does not hold the newest durable meta (txid & 1 under synchronous = on, one slot for a whole relaxed batch), and a pending commit's manifest also lists every body page written since that floor; no byte layout change; 48 = view follow-ons (spec/design/views.md §6/§16, format.md *Catalog*): each view output column gains a flags byte (bit0 has_default) followed, when set, by the default's canonical text (u32 len + UTF-8); dep_kind gains 2 = sequence and 3 = type, the dependency list sorted by (name bytes, kind code); a trailing view flags byte (bit0 security_barrier, bit1 security_invoker); a catalog entry longer than a page starts a fresh catalog page and spans consecutive chain pages (the first item_count 1, the rest 0, header byte 1 bit0 continued on every page of the run but the last); 47 = multi-column GIN indexes: a GIN index may list several key columns, and every entry of a multi-column GIN index is column_tag (u8, the 0-based key position) ‖ term ‖ storage key (spec/design/gin.md §4.4); a single-column GIN's entries are unchanged and the catalog bytes do not change; 46 = ordered index keys: the per-index index_flags byte gains bit4 has_key_options, and — only when set — one option byte per key element (bit0 desc, bit1 nulls_first) after the optional timezone dependencies; a DESC / NULLS FIRST key's entry slots use the encoding.md §2.16 ordered slot; an index with only default (ASC NULLS LAST) keys is byte-identical to v45 (spec/design/indexes.md §11); 45 = exclusion-constraint follow-ons (spec/design/gist.md §7.1/§7.2) — no byte layout change; the v27 has_predicate bit (and the v31/v32 dependency lists after it) is now legal on a GiST index that backs an exclusion constraint (the partial EXCLUDE … WHERE (predicate)), and an exclusion constraint may name an ordered (btree, index_kind 0, non-unique) backing index whose every element operator is = (EXCLUDE USING btree); a version-44 reader rejected both shapes as corrupt, hence the version break; 44 = a composite column may carry an expression DEFAULT — column flags bit3 (default_is_expr), with the expr-text (u16 length + UTF-8) after the type name (spec/design/composite.md §12); any other composite column flag but not_null is corrupt; no other byte layout change; 43 = timestamp(p) / interval qualifier typmods: a timestamp / timestamptz column or composite field appends u8 precision (0xFF = none, else 0..6), an interval one u8 interval_fields ‖ u8 precision (fields 0 = no qualifier, else the datetime_units.toml qualifier code) in the typmod slot (spec/design/timestamp.md §8, interval.md §6.1); no other byte layout change; 42 = GIN term statistics: a statistics summary's flags byte gains bit2 term_eligible (set exactly for a jsonb column or an array of a GIN element type), followed — only when set — after histogram_count by term_occurrences i64 ‖ untracked_term_rows i64 ‖ term_count u16, and stats_kind 3 term items (ordinal u16 ‖ rows i64 ‖ term_len u16 ‖ term bytes) follow the histogram items (spec/design/statistics.md §4.5/§7); no other byte layout change; 41 = a composite-type entry admits a range-typed field — field_type_code 17 + the one-byte range element descriptor, before the field flags byte (spec/design/composite.md §3); no other byte layout change; 40 = a foreign key's actions byte gains bit 6 match_full (MATCH FULL; 0 = MATCH SIMPLE — spec/design/constraints.md §6.3/§6.9); bit 7 stays reserved 0; no other byte layout change; 39 = every view entry gains a trailing u8 check_option (0 none, 1 LOCAL, 2 CASCADED — spec/design/views.md §15.6); no other byte layout change; 38 = views: entry_kind 5 view catalog entries emitted last in view-name byte order (spec/design/views.md §3); no other byte layout change; 37 = exact (folded) identifier names: no byte layout change; catalog names are byte-exact and name-ordered groups sort by exact-name bytes; persisted expression text renders bare words folded and quoted identifiers as "…" (spec/design/grammar.md §3); 36 = an array column entry's flags byte gains bit6 has_collation (legal only for a text element), the collation name (u16 len + UTF-8) following the element descriptor; a collated text[] key encodes each present element as its UCA sort key (spec/design/collation.md §1, encoding.md §2.14); 35 = every CHECK catalog entry gains a trailing check_flags byte (bit0 has_host_deps; bits 1-7 reserved 0) followed, when bit0 is set, by the v31 host-function dependency list (spec/design/extensibility.md §7.1.3); 34 = meta offset 56 carries the exact live page count (spec/design/memory.md §8.7); 33 = validated COW commit descriptors; 32 = timezone index dependencies (index-dependencies.md); 31 = host-function index dependencies (spec/design/extensibility.md §8.1, delivery step 4): the per-index index_flags byte gains bit2 has_host_deps, and — only when set — after the v27 predicate a u16 dep_count + per dependency name (u16 len + UTF-8) ‖ arg_count u16 ‖ arg type codes (u8 each) ‖ result type code (u8) ‖ component_id (u16 len + UTF-8) ‖ semantic_version u32, in ascending (name, arg-type codes) order. An index with no host-function key is byte-identical to v30, so a file with no such index moves to v31 only by its version byte + meta CRC. 30 = three-bit FOREIGN KEY action codes for CASCADE / SET NULL / SET DEFAULT; 29 = deterministic per-column statistics (kind 4; spec/design/statistics.md); 28 = exact table row count: each table catalog entry appends a nonnegative i64 row_count after root_data_page, with (root_data_page == 0) == (row_count == 0); on-disk format version (27 = partial-index predicates — spec/design/indexes.md §9: the per-index index_flags byte gains bit1 has_predicate, and (only when set) a u16 length + the canonical predicate text (the *Check-expression text* form) follows index_root_page; on load a partial predicate re-parses that text (XX001 on failure, like a stored CHECK) and a non-btree index with bit1 set is data_corrupted. B-tree only. A non-partial index is byte-identical to v26, so a file with no partial index moves to v27 only by its version byte + meta CRC. 26 = expression index keys — spec/design/indexes.md §1/§6: a per-index key element is a u16 column ordinal OR the 0xFFFF sentinel (never a valid ordinal, col_count ≤ 65535) + a u16 length + the expression's canonical UTF-8 text (the *Check-expression text* form, re-parsed on load — XX001 on failure, like a stored CHECK; a GIN/GiST index with a non-column key is data_corrupted). Only the index-list changes; a plain column index is byte-identical to v6, so a file with no expression index moves to v26 only by its version byte + meta CRC. 25 = on-disk free-list persistence — spec/fileformat/format.md; storage.md §6: meta offset 28 becomes free_list_head (0 = empty), and a page_type 7 free-list page persists the unconsumed free-list so open reads it directly instead of reconstructing it by walking every leaf; paired with continuous within-session reclamation. A from-scratch image (create/goldens) has an EMPTY free-list, so free_list_head = 0 and no page_type 7 page: every golden's only v25 change is its version byte + meta CRC. 24 = the B+tree reshape — spec/design/bplus-reshape.md, spec/fileformat/format.md "The per-table data B+tree": records live ONLY in leaves; an INTERIOR page (page_type 3) is a record-free routing skeleton — N+1 child pointers (u32 BE) ‖ an N-entry END-OFFSET separator directory (u32 BE) ‖ the separator key blob. A separator is a COPY of a boundary key (a leaf split copies the right half's first key up; an interior split pushes its median separator up; leaf merges remove the parent separator, interior merges pull it down — the regenerated "Fan-out" byte contract). The LEAF column regions gain a leading flags byte (reserved 0 — the dictionary door) and split by column CLASS: a FIXED-WIDTH column region is a null bitmap (ceil(N/8), MSB-first, set = NULL) + N×width dense UNTAGGED slots (a NULL slot zero-filled); a VARIABLE-WIDTH region is an N-entry end-offset value directory + the v23 tagged codec bytes with NULL a ZERO-LENGTH SPAN — the presence tag 0x01 never appears inside a v24 leaf (the single-value codec elsewhere — catalog defaults, overflow content, composite/array element bodies — is byte-unchanged). Directories throughout drop the redundant leading zero (N end offsets, not N+1 prefix sums). record_size is restated as key_len + Σ value_size (fixed → width, NULL variable → 0; the v23 phantom 2+ is dropped); RECORD_MAX keeps its value (C − max(12, 12+16K))/2, re-derived leaf-only. 23 = PAX leaf layout — a B-tree LEAF page stored its records COLUMN-MAJOR (key directory ‖ key blob ‖ column directory ‖ per column a value directory + tagged bodies, NULL = a 0x01 byte); interior pages stayed row-major and carried full records. 22 = varchar(n) length limits — spec/design/types.md §15: a text column entry appends a u32 varchar_max_len in the typmod slot (type_code 4) — 0 = unbounded, 1…10485760 = the varchar(n)/string(n) limit; a composite text field carries the same u32. The value codec is unchanged (a value is checked/truncated before encoding). A file whose every text column is unbounded still moves to v22 by its version byte + a 0 on each text column/field. 21 = EXCLUDE constraints — spec/design/gist.md §7/§8, GX3: a per-table exclusion list after the foreign-key list, each entry the constraint name + its backing GiST index name + a (column ordinal u16, operator strategy u8) element vector (&& = 0, = 1). The backing GiST index is stored like any GiST index — the index list now admits MULTI-COLUMN GiST indexes whose leaf/interior bound is the per-column component bounds concatenated (single-column GX1/GX2 bytes unchanged). A table with no exclusion still moves to v21 by its version byte + the zero count. 20 = GiST indexes — spec/design/gist.md GX1: a per-index index_kind = 2 selects the GiST access method, and the index's on-disk form is a persisted R-tree of bounding-predicate nodes — two new page types 5 (GiST leaf) / 6 (GiST interior). A leaf entry is bound_len(u16) ‖ encodeRangeBody(bound) ‖ skey_len(u16) ‖ skey; an interior entry is bound_len(u16) ‖ encodeRangeBody(union) ‖ child_page(u32). The catalog index entry is unchanged (index_root_page points at the R-tree root, 0 for empty); a file with no GiST index moves to v20 only by its version byte. 19 = storable json/jsonb columns — spec/design/json.md, slice J1/J1b: a column type can be json (type_code 18) or jsonb (type_code 19), plain scalar catalog entries with no extra descriptor (the has_jsonb_dict door §3.2 stays clear, zero bytes). A json value's body is the verbatim text, length-prefixed like text (§4); a jsonb value's body is the self-delimiting tagged-node tree (§2 — node tags + unsigned LEB128 varint counts, numbers as the decimal body), riding the large-value overflow + LZ4 path. No catalog-shape change, so a file with no json/jsonb column moves to v19 only by its version byte. 18 = reference-only collations: the catalog entry_kind 3 collation entry is metadata ONLY — a flags byte bit0 is_default, then name + unicodeVersion + cldrVersion + description (each u16-len + UTF-8) — emitted after sequences and before tables; the compiled table is NOT in the file, it is vendored into the binary and resolved by name on open, spec/design/collation.md §2/§5/§9. This supersedes v17's baked snapshot (the LZ4-compressed .coll artifact is gone). The per-column collation is unchanged (column flags byte bit6 has_collation + a trailing name). 17 = baked collations (superseded). 16 = range columns: a column type can be a range — type_code 17 + an inline element-type descriptor, one scalar code, spec/design/ranges.md §3 — and a range value is a flags byte (EMPTY/LB_INF/UB_INF/LB_INC/UB_INC) followed by the present bound bodies, §4). 15 = IDENTITY columns: the column-entry flags byte gains bit4 is_identity + bit5 identity_always; an identity column desugars like serial plus those two bits, spec/design/sequences.md §13. 14 = the serial owned-sequence link: the sequence-entry flags byte gains a has_owner bit + a trailing owner table-name/column-ordinal, spec/design/sequences.md §12. 13 = GIN inverted indexes: each catalog index entry gains a one-byte index_kind (0 = ordered B-tree, 1 = GIN) between index_flags and index_root_page, spec/design/gin.md. 12 = sequences: a kind-2 catalog entry — name + six big-endian i64 fields + a flags byte — emitted after composite-type (kind 1) entries and before table (kind 0) entries, spec/design/sequences.md §3, plus the date scalar. 11 = FOREIGN KEY constraints: a per-table catalog foreign-key list after the index list, spec/design/constraints.md §6. 10 = array (T[]) columns: type_code 15 + an element-type descriptor in the catalog, spec/design/array.md §3, and the compact array value body, §4; 9 = composite (row) types; 8 = per-column expression-default flag; 7 = per-page crc32. Each bump is atomic across Rust/Go/TS + the Ruby golden reference (every .jed golden's version byte + CRC changed together).
 export const PAGE_HEADER = 16; // bytes of the catalog/B-tree/overflow page header (v7: 12-byte v6 header + a 4-byte per-page crc32 at offset 12)
 const RECORD_MAX_RESERVE = 12; // bytes reserved inside RECORD_MAX beyond the per-column term — independent of PAGE_HEADER (format.md "Why the record cap"). Historically the two-key interior node's 3 child pointers (4·3); since v24 the value is kept as the K=0 floor of the leaf-only re-derivation (a two-record index leaf is exactly 2·(C−12)/2 + 4·2 + 4 = C).
@@ -665,6 +666,48 @@ function writeUvarint(out: number[], v: number): void {
     }
     out.push(byte | 0x80);
   }
+}
+
+// encodeVarbytes is the present encoding of a varbytes value — text, bpchar, bytea, json, jsonpath, or
+// a varbytes host value: the tag, its byte length as a varint, then the bytes (format.md "Value
+// codec", v94).
+function encodeVarbytes(body: Uint8Array): Uint8Array {
+  const head = [0x00]; // present
+  writeUvarint(head, body.length);
+  const out = new Uint8Array(head.length + body.length);
+  out.set(head);
+  out.set(body, head.length);
+  return out;
+}
+
+// varbytesStart is the offset of the payload of the varbytes body at buf[pos, limit): -1 for a
+// truncated body, or a length that is over a u32 or not the shortest encoding: equal values have equal
+// bodies, which the encoded-span filters rely on. It leaves the payload's end in varbytesEnd rather
+// than allocating a pair, as it runs per array element.
+export let varbytesEnd = 0;
+export function varbytesStart(buf: Uint8Array, pos: number, limit: number): number {
+  let n = 0;
+  let mul = 1; // 128^i: a shift would overflow 32 bits on the fifth byte
+  for (let i = 0; i < 5 && pos + i < limit; i++) {
+    const b = buf[pos + i]!;
+    n += (b & 0x7f) * mul;
+    mul *= 0x80;
+    if ((b & 0x80) !== 0) continue;
+    const start = pos + i + 1;
+    if ((b === 0 && i > 0) || n > limit - start || n > 0xffff_ffff) return -1;
+    varbytesEnd = start + n;
+    return start;
+  }
+  return -1;
+}
+
+// takeVarbytes reads the varbytes body at the cursor: a view of its payload. XX001 when it is
+// malformed.
+function takeVarbytes(buf: Uint8Array, cur: Cursor): Uint8Array {
+  const start = varbytesStart(buf, cur.pos, buf.length);
+  if (start < 0) throw engineError("data_corrupted", "malformed or truncated value length");
+  cur.pos = varbytesEnd;
+  return buf.subarray(start, varbytesEnd);
 }
 
 // readUvarint reads an unsigned LEB128 varint (inverse of writeUvarint). XX001 on a truncated or
@@ -1026,10 +1069,8 @@ function readFixedDecimal(fd: FixedDec, buf: Uint8Array, cur: Cursor, mode: Deco
 // encodeScalar is the scalar value codec (the body of encodeValue for a scalar ColType). A 1-byte
 // presence tag (0x01 = NULL), then the type's present-value body. Integers reuse the order-preserving
 // key encoding; text is where the seam diverges — a stored text value needs no ordering, so it is a
-// compact u16 byte-length + UTF-8 bytes (collation C, verbatim). A text value whose UTF-8 length
-// exceeds 0xFFFF is unsupported; in practice it also exceeds a page and is caught by the
-// oversized-item rule in packing (0A000), so the u16 write is sound for every supported page size
-// (spec/fileformat/format.md). boolean is a single bool-byte body — 0x00 false, 0x01 true (types.md §9).
+// varint byte-length + UTF-8 bytes (collation C, verbatim; encodeVarbytes). boolean is a single
+// bool-byte body — 0x00 false, 0x01 true (types.md §9).
 function encodeScalar(ty: ScalarType, v: Value): Uint8Array {
   if (v.kind === "null") return encodeNullable(ty, null);
   // A host value is encoded as the value of its class (host-types.md §8); ty is the column's
@@ -1045,12 +1086,7 @@ function encodeScalar(ty: ScalarType, v: Value): Uint8Array {
         out.set(body, 1);
         return out;
       }
-      const out = new Uint8Array(3 + body.length);
-      out[0] = 0x00; // present
-      out[1] = (body.length >>> 8) & 0xff;
-      out[2] = body.length & 0xff;
-      out.set(body, 3);
-      return out;
+      return encodeVarbytes(body);
     }
     v = hostCarrier(v);
   }
@@ -1060,13 +1096,7 @@ function encodeScalar(ty: ScalarType, v: Value): Uint8Array {
     throw new Error("BUG: encoding an unfetched large value");
   }
   if (v.kind === "text" || v.kind === "bpchar") {
-    const bytes = UTF8.encode(v.text);
-    const out = new Uint8Array(3 + bytes.length);
-    out[0] = 0x00; // present
-    out[1] = (bytes.length >>> 8) & 0xff;
-    out[2] = bytes.length & 0xff;
-    out.set(bytes, 3);
-    return out;
+    return encodeVarbytes(UTF8.encode(v.text));
   }
   if (v.kind === "bool") {
     return new Uint8Array([0x00, v.value ? 0x01 : 0x00]); // present tag + bool-byte
@@ -1141,13 +1171,7 @@ function encodeScalar(ty: ScalarType, v: Value): Uint8Array {
   if (v.kind === "json" || v.kind === "jsonpath") {
     // json: the verbatim text body, length-prefixed exactly like text (spec/design/json.md §4);
     // jsonpath: its canonical text, stored exactly as json's (jsonpath.md §1, format v75).
-    const bytes = UTF8.encode(v.text);
-    const out = new Uint8Array(3 + bytes.length);
-    out[0] = 0x00; // present
-    out[1] = (bytes.length >>> 8) & 0xff;
-    out[2] = bytes.length & 0xff;
-    out.set(bytes, 3);
-    return out;
+    return encodeVarbytes(UTF8.encode(v.text));
   }
   if (v.kind === "jsonb") {
     // jsonb: present tag, then the self-delimiting tagged-node tree (spec/design/json.md §2).
@@ -10964,7 +10988,9 @@ export function decodeLeafNode(
       if (tag !== 0x00 || stringPayload(ty)) return undefined;
       cur.pos++;
     }
-    return readInlineBody(ty, sp.buf, cur, "construct");
+    const v = readInlineBody(ty, sp.buf, cur, "construct");
+    if (widths[c] === null) checkValueEnd(cur, sp.end);
+    return v;
   };
   // A fixed-width numeric(p,s) or integer column's value as a number, read in place (PackedLeaf
   // numSlot): no Value, Decimal, bigint or limb array is built.
@@ -12050,6 +12076,12 @@ function decodeTableEntry(buf: Uint8Array, cur: Cursor, ld: TypeDirLoad): Table 
   return { name, columns, pk, checks, indexes, fks, exclusions };
 }
 
+// checkValueEnd refuses a value whose body was read past its own end. The walk over a body reads from
+// the whole page, so a corrupt length in it could otherwise take bytes of the next value.
+function checkValueEnd(cur: Cursor, end: number): void {
+  if (cur.pos > end) throw engineError("data_corrupted", "a value runs past its end");
+}
+
 // readValueLazy reads one value lazily (spec/design/large-values.md §14): inline-plain and NULL
 // decode as today, but an external/compressed form becomes an unfetched reference holding exactly
 // the record's pointer fields — no chain read, no decompression. The scan layer resolves the
@@ -12108,6 +12140,7 @@ function readValueLazy(
       );
     if (isSpillable(ty)) {
       const body = inlineBodySpan(ty, buf, cur);
+      checkValueEnd(cur, end);
       return {
         kind: "unfetched",
         ref: {
@@ -12121,7 +12154,9 @@ function readValueLazy(
         },
       };
     }
-    return readInlineBody(ty, buf, cur, "construct");
+    const v = readInlineBody(ty, buf, cur, "construct");
+    checkValueEnd(cur, end);
+    return v;
   }
   if (tag === 0x01) return nullValue();
   if (tag === TAG_EXTERNAL) {
@@ -12524,8 +12559,7 @@ function readHostInline(
   }
   // A string-valued inline type's body (json's): its inline value, UTF-8 checked, read in place.
   if (e.stringInput !== null) {
-    const n = readU16(buf, cur);
-    const bytes = take(buf, cur, n);
+    const bytes = takeVarbytes(buf, cur);
     if (mode === "skip") return nullValue(); // skip: no decode, no UTF-8 validation
     return storedHostValue(e, bytes);
   }
@@ -12534,11 +12568,10 @@ function readHostInline(
   return v.kind === "host" ? hostValueOf(e, v.body!) : v;
 }
 
-// readByteaBody decodes a present bytea body (u16 length, then the bytes) as a value of the
+// readByteaBody decodes a present bytea body (varint length, then the bytes) as a value of the
 // preloaded bytea type; NULL when mode only skips.
 function readByteaBody(buf: Uint8Array, cur: Cursor, mode: DecodeMode): Value {
-  const n = readU16(buf, cur);
-  const bytes = take(buf, cur, n);
+  const bytes = takeVarbytes(buf, cur);
   if (mode === "skip") return nullValue(); // skip: no copy
   // .slice() copies out of the page buffer so the value owns its bytes (no UTF-8 check).
   return byteaValue(bytes.slice());
@@ -12675,12 +12708,11 @@ function readCompositeBody(ty: ColType, buf: Uint8Array, cur: Cursor, mode: Deco
 }
 
 // readInlineScalar reads the present-value body of a SCALAR (after a 0x00 tag): a fixed-width
-// integer, a u16 length + UTF-8 bytes for text, a single bool-byte, the decimal body, etc.
+// integer, a varint length + UTF-8 bytes for text, a single bool-byte, the decimal body, etc.
 // (format.md *Value codec*).
 function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: DecodeMode): Value {
   if (isTextLike(ty)) {
-    const n = readU16(buf, cur);
-    const bytes = take(buf, cur, n);
+    const bytes = takeVarbytes(buf, cur);
     if (mode === "skip") return nullValue(); // skip: no decode, no UTF-8 validation (lazy-record.md §6)
     let str: string;
     try {

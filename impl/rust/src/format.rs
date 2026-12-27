@@ -313,7 +313,9 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // domain takes the same form. Bit2 stays XX001 (spec/fileformat/format.md v92).
 // v93: reverse gaps for eight-byte GIN postings, and term ‖ maximum
 // separators for all GIN leaves (spec/design/gin.md §4.5).
-pub(crate) const FORMAT_VERSION: u16 = 93;
+// v94: a text / bytea / json / jsonpath body in the single-value codec (an array element, a composite
+// field, a constant DEFAULT) is prefixed by a varint length, not a u16.
+pub(crate) const FORMAT_VERSION: u16 = 94;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -994,21 +996,66 @@ pub(crate) fn page_crc(page: &[u8]) -> u32 {
 /// The value codec (spec/fileformat/format.md): a 1-byte presence tag (`0x01` = NULL),
 /// then the type's present-value body. Integers reuse the order-preserving key encoding;
 /// `text` is where the seam diverges — a stored text value needs no ordering, so it is a
-/// compact `u16` byte-length + UTF-8 bytes (collation `C`, verbatim). A text value whose
-/// UTF-8 length exceeds `u16::MAX` is unsupported; in practice it also exceeds a page and
-/// is caught by the oversized-item rule in `pack` (0A000), so the cast here is sound for
-/// every supported page size (spec/fileformat/format.md). `boolean` is a single
-/// `bool-byte` body — `0x00` false, `0x01` true (types.md §9).
+/// varint byte-length + UTF-8 bytes (collation `C`, verbatim; [`encode_varbytes`]). `boolean`
+/// is a single `bool-byte` body — `0x00` false, `0x01` true (types.md §9).
 /// A **composite** value (spec/design/composite.md §4) is the shared presence tag then a body of
 /// `null-bitmap ‖ each present field's value-codec body` (no per-field tag — the bitmap carries
 /// presence): see [`encode_composite_body`]. Recurses for nested composites.
-/// A `bytea` value's present encoding: the tag, a `u16` length and the raw bytes (format.md).
-fn encode_bytea_body(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3 + b.len());
+/// The present encoding of a varbytes value — text, bpchar, bytea, json, jsonpath, or a varbytes host
+/// value: the tag, then its varbytes body.
+fn encode_varbytes(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + MAX_VARBYTES_LEN + b.len());
     out.push(0x00); // present
-    out.extend_from_slice(&(b.len() as u16).to_be_bytes());
-    out.extend_from_slice(b);
+    push_varbytes(&mut out, b);
     out
+}
+
+/// Append a varbytes body: its byte length as a varint, then the bytes (format.md *Value codec*, v94).
+pub(crate) fn push_varbytes(out: &mut Vec<u8>, b: &[u8]) {
+    write_uvarint(out, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+/// The longest length prefix of a varbytes body: a `u32` in LEB128.
+const MAX_VARBYTES_LEN: usize = 5;
+
+/// The payload range of the varbytes body at `buf[pos..]`. `None` for a truncated body, or a length
+/// that is over a `u32` or not the shortest encoding: equal values have equal bodies, which the
+/// encoded-span filters rely on.
+pub(crate) fn varbytes_span(buf: &[u8], pos: usize) -> Option<std::ops::Range<usize>> {
+    let rest = buf.get(pos..)?;
+    let mut n = 0u64;
+    for (i, &b) in rest.iter().take(MAX_VARBYTES_LEN).enumerate() {
+        n |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 != 0 {
+            continue;
+        }
+        let start = pos + i + 1;
+        if (b == 0 && i > 0) || n > (buf.len() - start) as u64 || n > u64::from(u32::MAX) {
+            return None;
+        }
+        return Some(start..start + n as usize);
+    }
+    None
+}
+
+/// Read the varbytes body at `pos`: its payload, or `XX001` when it is malformed.
+fn take_varbytes<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    let span =
+        varbytes_span(buf, *pos).ok_or_else(|| corrupt("malformed or truncated value length"))?;
+    *pos = span.end;
+    Ok(&buf[span])
+}
+
+/// The content payload of an inline-deferred value's body: a string's without its length, which only
+/// one read back from a spill file carries (`bare` is false), and any other body whole.
+pub(crate) fn inline_payload<'a>(ty: &ColType, body: &'a [u8], bare: bool) -> &'a [u8] {
+    if bare || !string_payload(ty) {
+        return body;
+    }
+    varbytes_span(body, 0)
+        .filter(|s| s.end == body.len())
+        .map_or(&[], |s| &body[s])
 }
 
 /// A buffer for a fixed-width slot of width `w` ([`PaxDirs::slot`]): the caller's 16 bytes, or `wide`
@@ -1552,18 +1599,11 @@ fn encode_scalar(ty: ScalarType, v: &Value) -> Vec<u8> {
         Value::Date(d) => encode_nullable(ty, Some(*d as i64)),
         // A time stores its i64 µs since midnight as a timestamp does (spec/design/time.md §5).
         Value::Time(t) => encode_nullable(ty, Some(*t)),
-        Value::Text(s) | Value::Bpchar(s) => {
-            let bytes = s.as_bytes();
-            let mut out = Vec::with_capacity(3 + bytes.len());
-            out.push(0x00); // present
-            out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-            out.extend_from_slice(bytes);
-            out
-        }
+        Value::Text(s) | Value::Bpchar(s) => encode_varbytes(s.as_bytes()),
         // Bytea: same compact length-prefixed body as text, but the raw bytes verbatim
         // (no UTF-8) — spec/fileformat/format.md.
-        Value::Bytea(b) => encode_bytea_body(b),
-        Value::Host(h) => encode_bytea_body(h.body()),
+        Value::Bytea(b) => encode_varbytes(b),
+        Value::Host(h) => encode_varbytes(h.body()),
         // Uuid: a fixed 16-byte body, NO length prefix (the first fixed-width non-integer
         // value) — spec/fileformat/format.md.
         Value::Uuid(u) => {
@@ -1640,14 +1680,7 @@ fn encode_scalar(ty: ScalarType, v: &Value) -> Vec<u8> {
         Value::Enum(_) => panic!("BUG: an enum value reached the scalar codec"),
         // json: the verbatim text body, length-prefixed exactly like `text` (spec/design/json.md §4);
         // jsonpath: its canonical text, stored exactly as json's (jsonpath.md §1, format v75).
-        Value::Json(s) | Value::JsonPath(s) => {
-            let bytes = s.as_bytes();
-            let mut out = Vec::with_capacity(3 + bytes.len());
-            out.push(0x00); // present
-            out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-            out.extend_from_slice(bytes);
-            out
-        }
+        Value::Json(s) | Value::JsonPath(s) => encode_varbytes(s.as_bytes()),
         // jsonb: present tag, then the self-delimiting tagged-node tree (spec/design/json.md §2).
         Value::Jsonb(n) => {
             let mut out = vec![0x00]; // present
@@ -1802,9 +1835,15 @@ fn value_facts(ty: &ColType, v: &Value) -> (usize, usize) {
         Value::Null => (0, 0),
         Value::Unfetched(u) => {
             let payload = match u {
-                // A string's body is its payload, after the `u16` length unless it was read bare.
-                Unfetched::Inline { len, bare, .. } => {
-                    *len as usize - if string_payload(ty) && !*bare { 2 } else { 0 }
+                Unfetched::Inline {
+                    block,
+                    off,
+                    len,
+                    bare,
+                    ..
+                } => {
+                    let body = &block[*off as usize..*off as usize + *len as usize];
+                    inline_payload(ty, body, *bare).len()
                 }
                 Unfetched::External { len, .. } => *len as usize,
                 Unfetched::InlineComp { raw_len, .. } | Unfetched::ExternalComp { raw_len, .. } => {
@@ -2066,8 +2105,7 @@ fn planning_payload<'v>(ty: &ColType, v: &'v Value) -> Cow<'v, [u8]> {
             ..
         }) => {
             let body = &block[*off as usize..*off as usize + *len as usize];
-            let skip = if string_payload(ty) && !*bare { 2 } else { 0 };
-            Cow::Borrowed(&body[skip.min(body.len())..])
+            Cow::Borrowed(inline_payload(ty, body, *bare))
         }
         Value::Unfetched(_) => unreachable!("a stored large form's compression outcome is known"),
         v => payload_bytes(ty, v),
@@ -10901,8 +10939,7 @@ fn read_host_inline(
         // A string-valued inline type's body (json's: verbatim text, length-prefixed exactly like
         // text, spec/design/json.md §4): its inline value, UTF-8 checked (builtin-registration.md
         // §3.6 item 5).
-        let len = read_u16(buf, pos)? as usize;
-        let bytes = take(buf, pos, len)?;
+        let bytes = take_varbytes(buf, pos)?;
         if !mode.constructs() {
             return Ok(Value::Null); // skip: no alloc, no UTF-8 validation
         }
@@ -11140,7 +11177,7 @@ fn read_composite_body(
     Ok(Value::Composite(vals))
 }
 
-/// The present-value body of a **scalar** (after a `0x00` tag): a fixed-width integer, a `u16`
+/// The present-value body of a **scalar** (after a `0x00` tag): a fixed-width integer, a varint
 /// length + UTF-8 bytes for `text`, a single `bool-byte`, the decimal body, etc.
 /// (spec/fileformat/format.md *Value codec*).
 fn read_inline_scalar(
@@ -11151,8 +11188,7 @@ fn read_inline_scalar(
 ) -> Result<Value> {
     match ty {
         ScalarType::Text | ScalarType::Bpchar => {
-            let len = read_u16(buf, pos)? as usize;
-            let bytes = take(buf, pos, len)?;
+            let bytes = take_varbytes(buf, pos)?;
             if !mode.constructs() {
                 return Ok(Value::Null); // skip: no alloc, no UTF-8 validation (lazy-record.md §6)
             }
@@ -11175,8 +11211,7 @@ fn read_inline_scalar(
         }
         ScalarType::Decimal => decode_decimal_body(buf, pos, mode),
         ScalarType::CarrierVarbytes => {
-            let len = read_u16(buf, pos)? as usize;
-            let bytes = take(buf, pos, len)?;
+            let bytes = take_varbytes(buf, pos)?;
             if !mode.constructs() {
                 return Ok(Value::Null); // skip: no alloc
             }

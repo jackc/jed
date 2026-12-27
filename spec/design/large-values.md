@@ -44,7 +44,8 @@ node page. Two independent ceilings cap how large a value may be, and **both tri
    breaks.
 2. **The value codec's `u16` length field** — a `text`/`bytea` body is a `u16` byte-length
    then the bytes ([format.md](../fileformat/format.md) *Value codec*), so a single value over
-   **65535 bytes** is a separate `0A000`, independent of `RECORD_MAX`.
+   **65535 bytes** is a separate `0A000`, independent of `RECORD_MAX`. (Since v94 that length is a
+   varint and carries no such limit.)
 
 The key observation that shapes this whole subsystem: in jed the *purpose* of moving a value
 out-of-line is **not merely "the value won't fit a page."** It is **"shrink the record's inline
@@ -376,9 +377,10 @@ compression is Slice B). They were chosen with the maintainer; the byte details 
 - **External pointer = `tag(0x02) ++ u32 first_page ++ u32 payload_len`** (9 bytes). `payload_len`
   is the length of the value's **content payload `P(v)`** held in the chain: the raw UTF-8 bytes
   for `text`, the raw bytes for `bytea`, the decimal body (`flags ++ scale ++ ndigits ++ groups`)
-  for `decimal`. The `u32` length supersedes the inline `u16` (lifting the 64 KiB ceiling); the
-  inline `u16` is never the binding limit because `RECORD_MAX ≤ 32762 < 65535`, so a value spills
-  long before it would overflow `u16`. Only variable-length types (`text`/`bytea`/`decimal` — not a fixed-width `numeric(p,s)` column, [decimal.md](decimal.md) §6a) ever
+  for `decimal`. The `u32` length replaces the inline one. The payload of an array or a composite is
+  its whole body, whose elements and fields keep their own lengths: those were a `u16` through v92,
+  which a large element overflowed, and are a varint since v94 ([format.md](../fileformat/format.md)
+  *Value codec*). Only variable-length types (`text`/`bytea`/`decimal` — not a fixed-width `numeric(p,s)` column, [decimal.md](decimal.md) §6a) ever
   spill; fixed-width types are always inline.
 
 - **Overflow page = `page_type 4`.** `P(v)` is split into `C`-byte slabs (`C = page_size − 16`),

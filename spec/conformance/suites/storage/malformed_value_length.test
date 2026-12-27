@@ -1,0 +1,27 @@
+# Malformed page: a CRC-valid leaf whose text[] elements carry a bad length (format v94, format.md
+# "Value codec"). Ruby-forged (verify.rb MALFORMED_FIXTURES), the page checksum resealed: row 2's
+# element is 'bc' behind a two-byte varint for 2, which is not the shortest encoding, and row 3's
+# claims 127 bytes where its value ends after three. Touching either is XX001 — not a crash, not a
+# short or misread element. A filter that compares stored element bytes must report it too.
+# requires: harness.fixture_open, query.select, query.where_eq, query.aggregates, types.i32, types.array
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_value_length.jed
+
+query I nosort
+SELECT count(*) FROM t
+----
+3
+
+query T nosort
+SELECT tags FROM t WHERE id = 1
+----
+{ok}
+
+statement error XX001
+SELECT tags FROM t WHERE id = 2
+
+statement error XX001
+SELECT tags FROM t WHERE id = 3
+
+statement error XX001
+SELECT count(*) FROM t WHERE tags @> ARRAY['bc']

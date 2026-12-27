@@ -38,7 +38,13 @@ import {
   type RExpr,
   simpleIntegerOperand,
 } from "./executor.ts";
-import { encodeValue, fixedValueWidth, resolveUnfetchedSelfSteps } from "./format.ts";
+import {
+  encodeValue,
+  fixedValueWidth,
+  resolveUnfetchedSelfSteps,
+  varbytesEnd,
+  varbytesStart,
+} from "./format.ts";
 import {
   type ArrayOpKind,
   colAt,
@@ -399,7 +405,7 @@ export type SpanPred =
 
 // An array element body's delimiting — the element types whose value equality is byte equality of
 // their stored bodies (strict element equality over text/bytea is byte order; an integer layout class
-// is a fixed-width bijective int-be-signflip codec). width === 0 is a u16-length-prefixed body.
+// is a fixed-width bijective int-be-signflip codec). width === 0 is a varbytes body.
 export type ElemCodec = { width: number; text: boolean };
 
 // These layouts admit both direct cardinality and byte-identity comparison.
@@ -756,15 +762,15 @@ export function arrayElementSpans(
   if (!spans && !hasNulls && elem.width !== 0) return pos + n * elem.width === end ? n : null;
   for (let e = 0; e < n; e++) {
     if (hasNulls && (buf[bitmap + (e >> 3)]! & (0x80 >> (e % 8))) !== 0) continue;
-    let elemEnd: number;
+    let payload = pos;
+    let elemEnd = pos + elem.width;
     if (elem.width === 0) {
-      if (pos + 2 > end) return null;
-      elemEnd = pos + 2 + ((buf[pos]! << 8) | buf[pos + 1]!);
-    } else {
-      elemEnd = pos + elem.width;
+      payload = varbytesStart(buf, pos, end);
+      if (payload < 0) return null;
+      elemEnd = varbytesEnd;
     }
     if (elemEnd > end) return null;
-    if (elem.text && utf8CodePoints(buf, pos + 2, elemEnd) < 0) return null;
+    if (elem.text && utf8CodePoints(buf, payload, elemEnd) < 0) return null;
     spans?.push(pos, elemEnd);
     pos = elemEnd;
   }
@@ -1021,8 +1027,8 @@ function compileSpanAtom(
           continue;
         }
         let fits: boolean;
-        if (isText(es) && v.kind === "text") fits = UTF8.encode(v.text).length <= 0xffff;
-        else if (isVarbytesCarrier(es) && isByteaValue(v)) fits = v.body.length <= 0xffff;
+        if ((isText(es) && v.kind === "text") || (isVarbytesCarrier(es) && isByteaValue(v)))
+          fits = true;
         else if (isInteger(es) && v.kind === "int") fits = inRange(es, v.int);
         // A built-in's inline element of the column's own type (a date's, a timestamptz's,
         // builtin-registration.md §3.6 item 5): every value of it has a body.

@@ -99,9 +99,9 @@ func TestLeafTextBinding(t *testing.T) {
 	r := &l.regions[0]
 	// Same codes, different dictionaries on successive pages.
 	r.codes = []byte{0, 1, 0, 1}
-	r.packed = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 5), 5)
+	r.packed = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 3), 3)
 	for i, s := range []string{"hi", "ho"} {
-		r.body = append([]byte{0, 0, 2}, s...)
+		r.body = append([]byte{tagInlineBare}, s...)
 		if !fold.bindFilter(l) {
 			t.Fatal("ordinary dictionary declined")
 		}
@@ -114,8 +114,7 @@ func TestLeafTextBinding(t *testing.T) {
 	for _, span := range [][]byte{
 		{0},
 		{0, 0},
-		{0, 0, 3, 'h', 'i'},
-		{0, 0, 1, 'h', 'i'},
+		{0, 2, 'h', 'i'},
 		{tagInlineBare, 0xff},
 		{1},
 		{2},

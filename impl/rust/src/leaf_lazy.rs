@@ -462,11 +462,7 @@ impl PackedLeaf {
                 ..
             }) => {
                 let body = &block[*off as usize..*off as usize + *len as usize];
-                let body = if string && !*bare {
-                    &body[2.min(body.len())..]
-                } else {
-                    body
-                };
+                let body = super::inline_payload(ty, body, *bare);
                 body.len() == old.len()
                     && (std::ptr::eq(body.as_ptr(), old.as_ptr()) || body == old)
             }

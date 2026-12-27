@@ -506,7 +506,7 @@ measuring all the surviving rows.
        body is stored as a `bytea`'s and its equality is byte identity, host-types.md §1/§8; not
        `bpchar`, whose equality is custom, nor `json`/`jsonpath`, which have none), `k` a
        constant: equality is byte identity under every collation (collation.md §7), so the atom
-       compares the body's bytes (after the `u16` length) with `k`'s bytes (a host constant's body).
+       compares the body's bytes (after its length, where one is stored) with `k`'s bytes (a host constant's body).
      - Compare inline text with a constant under `C` ordering (`<`, `<=`, `>`, `>=`,
        either operand order). Compare the validated UTF-8 bytes lexicographically. A comparison
        requiring collation keys stays with the ordinary evaluator.
@@ -535,8 +535,7 @@ measuring all the surviving rows.
      (`W` = code points of text, bytes of bytea or of a host body; nothing extra for a NULL operand) — the code points
      counted from the UTF-8 bytes. LIKE charges only the operator and its operands.
      A constant whose value does not fit the column (a NULL `k`, an
-     integer outside the element type, an element too long for a `u16` length) keeps the leaf
-     generic.
+     integer outside the element type) keeps the leaf generic.
      **Length predicates.** For a direct length comparison the required span is the record
      header, including the complete pointer or compressed span framing when present.
      A decoder can read the length and logical scan units together. For COUNT(*) and

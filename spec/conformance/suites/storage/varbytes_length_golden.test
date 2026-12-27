@@ -1,0 +1,46 @@
+# The committed file with values past 65535 bytes in every position whose length was a u16 (format v94,
+# format.md "Value codec"): array elements, a composite field, and constant text and json defaults in the
+# catalog. A constant default that long used to make the file unopenable. Built by verify.rb
+# (VARBYTES_LENGTH_TABLES).
+# requires: harness.fixture_open, query.select, query.where_eq, query.order_by, dml.insert, types.i32, types.text, types.bytea, types.json, types.array, types.composite, expr.array_subscript, ddl.column_default
+# skip: disk prebuilt image must remain the initial state
+# fixture: fileformat/fixtures/varbytes_length_table.jed
+
+query IIIIIT nosort
+SELECT length(tags[1]), length(tags[2]), length(tags[4]), length(tags[5]), length((c).s), (c).n::text FROM t WHERE id = 1
+----
+0
+127
+128
+70000
+70000
+1
+
+query TT nosort
+SELECT tags::text, c::text FROM t WHERE id = 2
+----
+{z}
+(2,short)
+
+query IIIII nosort
+SELECT length(bins[1]), length(bins[2]), length(bins[3]), length(d), length(j::text) FROM u WHERE id = 1
+----
+1
+300
+70000
+70000
+70002
+
+# The defaults read from the catalog are whole.
+statement ok
+INSERT INTO u (id) VALUES (2)
+
+query IIB nosort
+SELECT id, length(j::text), d = repeat('d', 70000) FROM u ORDER BY id
+----
+1
+70002
+true
+2
+70002
+true
