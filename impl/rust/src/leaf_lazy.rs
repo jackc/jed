@@ -10,8 +10,8 @@
 //!     measured from stored spans and dense slots, without decoding values.
 //!  3. At commit the leaf is encoded from its page: a leaf whose rows were only replaced copies the
 //!     key section and every unchanged column region. Other edits stream stored key suffixes and
-//!     private keys. A deletion can compact a packed array directly. Other regions are rebuilt
-//!     from the page's stored spans plus the new rows' bytes.
+//!     private keys. Packed arrays can interleave their original runs and private values.
+//!     Other regions are rebuilt from the page's stored spans plus the new rows' bytes.
 //!
 //! One assumption carries the frozen savings and the copied regions: a jed writer stores a region
 //! in a compact form exactly when the size rule says that form is smaller, in the one layout the
@@ -612,91 +612,171 @@ impl PackedLeaf {
         Some(arr_saving(slots.len(), w, &arr))
     }
 
-    /// Write kind 4 after a deletion without ever forming the survivors'
-    /// plain array bodies. Leave `out` untouched on fallback.
-    pub(super) fn compact_arrays(&self, c: usize, slots: &[i32], out: &mut Vec<u8>) -> bool {
+    /// Write kind 4 without expanding the surviving arrays. Private rows
+    /// are already known to fit inline. Leave the output alone on fallback.
+    pub(super) fn compact_arrays<'a>(
+        &self,
+        c: usize,
+        slots: &[i32],
+        private: impl Fn(usize) -> &'a Value,
+        out: &mut Vec<u8>,
+    ) -> bool {
         let RegionDir::Arr {
             counts,
             width,
             base,
             bits,
             data,
-            elements,
             ..
         } = self.dirs.regions[c]
         else {
             return false;
         };
-        // Like arr_span, move stored bytes only. Element validation stays
-        // on semantic reads, including for host types with a stored range.
-        let counts = &self.payload()[counts..counts + self.n];
+        let super::ColType::Array(elem) = &self.shape.col_types[c] else {
+            return false;
+        };
+        let payload = self.payload();
+        let counts = &payload[counts..counts + self.n];
+        let offsets = &payload[data..self.extent(c).1];
+
+        // Resolve each run once. The only scratch is one descriptor per
+        // run or private row, borrowing the page and private elements.
+        enum Span<'a> {
+            Stored(&'a [u8], std::ops::Range<usize>),
+            Private(u8, &'a [Value]),
+            Inline(&'a [u8]),
+        }
+        let mut spans = Vec::new();
         let mut acc = ArrAcc::default();
         let mut next = 0;
-        for &slot in slots {
-            if slot < next {
-                return false; // private or out of order
-            }
-            next = slot + 1;
-            match counts[slot as usize] {
-                u8::MAX => {}
-                0 => acc.empties += 1,
-                n => {
-                    acc.arrays += 1;
-                    acc.elems += n as usize;
+        let mut i = 0;
+        for run in slots.chunk_by(|a, b| *a >= 0 && *b == *a + 1) {
+            if run[0] >= 0 {
+                let start = run[0] as usize;
+                let end = start + run.len();
+                if start < next || end > self.n {
+                    return false;
+                }
+                next = end;
+                let lo = self.dirs.arr_first_element(payload, c, start);
+                let hi = self.dirs.arr_first_element(payload, c, end);
+                acc.elems += hi - lo;
+                if bits == 0 && lo != hi {
+                    acc.r.add(base);
+                }
+                spans.push(Span::Stored(&counts[start..end], lo..hi));
+            } else {
+                // Same eligibility as arr_elems for a resident array.
+                match private(i) {
+                    Value::Null => spans.push(Span::Private(u8::MAX, &[])),
+                    Value::Array(a) if a.elements.is_empty() => {
+                        spans.push(Span::Private(0, &[]));
+                    }
+                    Value::Array(a)
+                        if a.elements.len() <= 254
+                            && a.dims == [a.elements.len()]
+                            && a.lbounds == [1] =>
+                    {
+                        for v in &a.elements {
+                            if matches!(v, Value::Null) {
+                                return false;
+                            }
+                            acc.r.add(for_slot(elem, width, v));
+                        }
+                        acc.elems += a.elements.len();
+                        spans.push(Span::Private(a.elements.len() as u8, &a.elements));
+                    }
+                    Value::Unfetched(Unfetched::Inline {
+                        block, off, len, ..
+                    }) => {
+                        let body = &block[*off as usize..*off as usize + *len as usize];
+                        let Some(values) = arr_elems(body, width) else {
+                            return false;
+                        };
+                        for v in values.chunks_exact(width) {
+                            acc.r.add(be_uint(v));
+                        }
+                        acc.elems += values.len() / width;
+                        spans.push(Span::Inline(values));
+                    }
+                    _ => return false,
                 }
             }
+            i += run.len();
         }
 
-        // Locate just the ends of each contiguous run via the sparse row
-        // index, even when hundreds of arrays survive between two holes.
-        let payload = self.payload();
-        let offsets = &payload[data..self.extent(c).1];
-        let runs = || {
-            slots.chunk_by(|a, b| *b == *a + 1).map(|run| {
-                let i = run[0] as usize;
-                let end = if i + run.len() == self.n {
-                    elements as usize * bits
-                } else {
-                    self.dirs.arr_first_bit(payload, c, i + run.len())
+        // A private minimum below the original base can widen the stream.
+        // Stop only when the minimum is proven and even the greatest
+        // representable source value fits. Otherwise check every offset,
+        // falling back to the normal stored-span path on wraparound.
+        if bits != 0 {
+            let room = (u64::MAX >> (64 - 8 * width)) - base;
+            let max_offset = u64::MAX >> (64 - bits);
+            let floor = if acc.r.any { base.min(acc.r.lo) } else { base };
+            let no_wrap = max_offset <= room;
+            let needed = 64 - max_offset.saturating_add(base - floor).leading_zeros() as usize;
+            'scan: for span in &spans {
+                let Span::Stored(_, range) = span else {
+                    continue;
                 };
-                self.dirs.arr_first_bit(payload, c, i)..end
-            })
-        };
-        // Match arr_span's unsigned arithmetic even on a noncanonical page.
-        // Without wraparound, observing both the original base and an
-        // offset with its top bit set proves the exact encoding already.
-        let mask = u64::MAX >> (64 - 8 * width);
-        let value = |at| base.wrapping_add(get_bits(offsets, at, bits)) & mask;
-        if bits == 0 {
-            if acc.elems != 0 {
-                acc.r.add(base);
-            }
-        } else {
-            let no_wrap = base <= mask - (u64::MAX >> (64 - bits));
-            'scan: for run in runs() {
-                for at in run.step_by(bits) {
-                    acc.r.add(value(at));
-                    if no_wrap && acc.r.lo == base && arr_bits(acc.r) == bits {
+                for index in range.clone() {
+                    let offset = get_bits(offsets, index * bits, bits);
+                    if offset > room {
+                        return false;
+                    }
+                    acc.r.add(base + offset);
+                    if no_wrap && acc.r.lo == floor && arr_bits(acc.r) >= needed {
                         break 'scan;
                     }
                 }
             }
         }
-        // A wrapped source value could expand the stream beyond its original page.
-        if (acc.r.any && acc.r.lo < base) || arr_saving(slots.len(), width, &acc) == 0 {
-            return false;
+        // A single nonempty array saves more header bytes than the
+        // base and bit width cost, even at full element width.
+        if acc.elems == 0 {
+            for span in &spans {
+                acc.empties += match span {
+                    Span::Stored(counts, _) => counts.iter().filter(|&&m| m == 0).count(),
+                    Span::Private(0, _) | Span::Inline(_) => 1,
+                    Span::Private(_, _) => 0,
+                };
+            }
+            if arr_saving(slots.len(), width, &acc) == 0 {
+                return false;
+            }
         }
+
         out.push(REGION_ARR);
-        out.extend(slots.iter().map(|&i| counts[i as usize]));
+        for span in &spans {
+            match span {
+                Span::Stored(counts, _) => out.extend_from_slice(counts),
+                Span::Private(count, _) => out.push(*count),
+                Span::Inline(values) => out.push((values.len() / width) as u8),
+            }
+        }
         let new_bits = arr_bits(acc.r);
         let mut writer = acc.offset_writer(out, width);
         if new_bits != 0 {
-            for run in runs() {
-                if acc.r.lo == base && new_bits == bits {
-                    writer.copy(offsets, run.start, run.len());
-                } else {
-                    for at in run.step_by(bits) {
-                        writer.push(new_bits, value(at) - acc.r.lo);
+            for span in spans {
+                match span {
+                    Span::Stored(_, range) if acc.r.lo == base && new_bits == bits => {
+                        writer.copy(offsets, range.start * bits, range.len() * bits);
+                    }
+                    Span::Stored(_, range) => {
+                        for index in range {
+                            let value = base + get_bits(offsets, index * bits, bits);
+                            writer.push(new_bits, value - acc.r.lo);
+                        }
+                    }
+                    Span::Private(_, values) => {
+                        for v in values {
+                            writer.push(new_bits, for_slot(elem, width, v) - acc.r.lo);
+                        }
+                    }
+                    Span::Inline(values) => {
+                        for v in values.chunks_exact(width) {
+                            writer.push(new_bits, be_uint(v) - acc.r.lo);
+                        }
                     }
                 }
             }
@@ -1222,7 +1302,7 @@ fn patch_leaf(
             out.extend_from_slice(&payload[lo..hi]);
             continue;
         }
-        if !lz.same_rows && base.compact_arrays(c, &lz.at, &mut out) {
+        if base.compact_arrays(c, &lz.at, |i| &node.vals[lz.private_slot(i)][c], &mut out) {
             continue;
         }
         body.clear();

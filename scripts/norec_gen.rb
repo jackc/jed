@@ -350,6 +350,7 @@
 #              then empty a list. Compare covering GIN probes with scans and the generated keys.
 #   leaf_key_patch — compare edited primary keys with keys computed from an unindexed series.
 #   packed_array_delete — compare scattered deletes and range changes with fresh packed arrays.
+#   packed_array_edits — compare a new lower minimum plus mixed private arrays with a fresh insert.
 #   gin_mutation_scan — compare sequential mutations using integer predicates with wrapped predicates
 #              on an unindexed twin. Check surviving rows and postings across gaps and rebalances.
 #   gin_packed_update — compare covering GIN probes with scans after replacing packed arrays,
@@ -473,6 +474,7 @@ DISK_SCENARIOS = {
   "gin_run_edits" => [{}],
   "leaf_key_patch" => [{}],
   "packed_array_delete" => [{}],
+  "packed_array_edits" => [{}],
   "gin_mutation_scan" => [{}],
   "gin_packed_update" => [{}],
   "unnest_fold" => [{}],
@@ -5010,6 +5012,49 @@ def gen_packed_array_delete(seed)
     ["docs", "fresh#{i}"].each do |table|
       out << "# max_cost: 1000000"
       q(out, "IT", "SELECT id, tags FROM #{table} ORDER BY id", expected)
+    end
+  end
+  out.join("\n") + "\n"
+end
+
+# A private zero shifts the old nine-bit range [8,519] past 511. The
+# early [8,300] values alone would suggest the original width suffices.
+def gen_packed_array_edits(seed)
+  rng = Random.new(seed)
+  low = rng.rand(4..11)
+  high = rng.rand(49..61)
+  req = PACKED_ARRAY_DELETE_REQ + %w[dml.update]
+  out = header(seed, req, "Patching packed arrays with a new minimum")
+  write = lambda do |sql|
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 4194304"
+    stmt(out, sql)
+  end
+  shape = "(id bigint PRIMARY KEY, tags bigint[])"
+  stmt(out, "CREATE TABLE docs #{shape}")
+  original = "CASE WHEN g % 64 = #{high} THEN '{519}'::bigint[] ELSE '{8,300}'::bigint[] END"
+  write.call("INSERT INTO docs SELECT g, #{original} FROM generate_series(1,1024) AS g")
+  # Include a changed-length row, an empty array and a NULL on either
+  # side of the new minimum. Commit again after removing the maximum.
+  replacement = "CASE id % 64 WHEN #{low - 1} THEN NULL WHEN #{low + 1} THEN '{}'::bigint[] " \
+                "ELSE '{0,13,0}'::bigint[] END"
+  write.call("UPDATE docs SET tags = #{replacement} WHERE id % 64 >= #{low - 1} AND id % 64 <= #{low + 1}")
+  tags = {low - 1 => "NULL", low => "{0,13,0}", low + 1 => "{}", high => "{519}"}
+  rows = (1..1024).to_h { |id| [id, tags.fetch(id % 64, "{8,300}")] }
+  [true, false].each do |wide|
+    unless wide
+      write.call("DELETE FROM docs WHERE id % 64 = #{high}")
+      rows.delete_if { |id, _| id % 64 == high }
+    end
+    table = wide ? "wide_docs" : "narrow_docs"
+    stmt(out, "CREATE TABLE #{table} #{shape}")
+    source = "CASE g % 64 WHEN #{low - 1} THEN NULL WHEN #{low} THEN '{0,13,0}'::bigint[] " \
+             "WHEN #{low + 1} THEN '{}'::bigint[] ELSE #{original} END"
+    where = wide ? "" : " WHERE g % 64 <> #{high}"
+    write.call("INSERT INTO #{table} SELECT g, #{source} FROM generate_series(1,1024) AS g#{where}")
+    ["docs", table].each do |t|
+      out << "# max_cost: 1000000"
+      q(out, "IT", "SELECT id, tags FROM #{t} ORDER BY id", rows.flat_map { |id, tag| [id.to_s, tag] })
     end
   end
   out.join("\n") + "\n"
@@ -11548,6 +11593,7 @@ SCENARIOS = {
   "gin_run_edits" => method(:gen_gin_run_edits),
   "leaf_key_patch" => method(:gen_leaf_key_patch),
   "packed_array_delete" => method(:gen_packed_array_delete),
+  "packed_array_edits" => method(:gen_packed_array_edits),
   "gin_text" => method(:gen_gin_text),
   "gin_stats" => method(:gen_gin_stats),
   "gin_dec" => method(:gen_gin_decimal),

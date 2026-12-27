@@ -3,7 +3,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ColType } from "../src/catalog.ts";
-import { compactPackedArrays, encodeLeafPax, parseLeafView, Sealer } from "../src/format.ts";
+import {
+  compactPackedArrays,
+  encodeLeafPax,
+  encodeValue,
+  parseLeafView,
+  Sealer,
+} from "../src/format.ts";
 import { getBits } from "../src/leaf_compact.ts";
 import { arrayValue, intValue, nullValue } from "../src/value.ts";
 
@@ -38,7 +44,7 @@ function expected(rows: Bodies, w: number): Uint8Array | null {
   return out;
 }
 
-test("packed array encoding and deletion preserve canonical bytes at every width", () => {
+test("packed array encoding and edits preserve canonical bytes at every width", () => {
   for (const [scalar, w] of [
     ["i16", 2],
     ["i32", 4],
@@ -52,7 +58,8 @@ test("packed array encoding and deletion preserve canonical bytes at every width
       const mask = (1n << BigInt(bits)) - 1n;
       const mid = base + mask / 2n;
       const rows: Bodies = [
-        [base],
+        // This proves the original width before we encounter the actual maximum.
+        [base, base + (mask + 1n) / 2n],
         [mid, mid, mid],
         null,
         [],
@@ -81,7 +88,7 @@ test("packed array encoding and deletion preserve canonical bytes at every width
         }
       }
       const nulls = Array.from({ length: 10 }, (_, i) => 7 + i);
-      for (const slots of [
+      const cases: (number | bigint[] | null)[][] = [
         [0, 2, 3, 4, 5, 6], // copy shifted runs
         [1, 4, 5], // remove the base
         [0, 1, 2, 3, 5], // remove the maximum
@@ -90,18 +97,53 @@ test("packed array encoding and deletion preserve canonical bytes at every width
         [3, ...nulls], // empty and NULL
         nulls, // no surviving element
         nulls.slice(0, w + 1), // plain wins a tie
-      ]) {
+        [0, [mid], 2, [], 4, null, 6], // interleaved private and original slots
+        [0, [mid, mid], 2, 3, 4, 5, 6, ...nulls], // replace one row
+        [0, 1, 4, [base > 0n ? base - 1n : 0n]], // lower minimum can force another bit
+        [0, [0n, 2n * bias - 1n], 2, 4, 6], // widen to the full element width
+        [1, [mid], null, 3, 5], // remove both original extremes
+        [[], null, ...nulls], // all original and private elements gone
+        [[base], null, [], [mid]], // no original rows
+        [null, ...nulls.slice(0, w)], // tie with a private NULL
+      ];
+      for (const edits of cases) {
+        const slots = edits.map((slot) => (typeof slot === "number" ? slot : -1));
+        const inline = (i: number) => {
+          const row = edits[i]!;
+          assert.ok(typeof row !== "number");
+          return row
+            ? encodeValue(cols[0]!, arrayValue(row.map((v) => intValue(v - bias))))
+            : new Uint8Array();
+        };
         assert.deepEqual(
-          compactPackedArrays(payload, r, slots),
+          compactPackedArrays(payload, r, slots, inline),
           expected(
-            slots.map((i) => rows[i]!),
+            edits.map((slot) => (typeof slot === "number" ? rows[slot]! : slot)),
             w,
           ),
           `${scalar} width ${bits}, slots ${slots}`,
         );
       }
       assert.equal(compactPackedArrays(payload, r, [0, -1, 4]), null);
+      for (const invalid of [
+        Uint8Array.of(1, 0, 0),
+        encodeValue(cols[0]!, arrayValue([nullValue()])),
+        encodeValue(cols[0]!, arrayValue(Array(255).fill(intValue(0n)))),
+      ]) {
+        assert.equal(
+          compactPackedArrays(payload, r, [0, -1, 4], () => invalid),
+          null,
+        );
+      }
       assert.equal(compactPackedArrays(payload, r, [4, 0]), null);
+      if (bits > 0) {
+        const wrapped = payload.slice();
+        wrapped.fill(0xff, r.counts + rows.length, r.data - 1);
+        assert.equal(
+          compactPackedArrays(wrapped, r, [0, -1, 4], () => new Uint8Array()),
+          null,
+        );
+      }
     }
   }
 });

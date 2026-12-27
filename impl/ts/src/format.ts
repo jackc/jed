@@ -2019,24 +2019,31 @@ function forRangeAddElems(r: ForRange, body: Uint8Array, at: number, end: number
   if (hiH !== loH || hiL !== loL) forRangeAdd(r, (BigInt(hiH) << 32n) | BigInt(hiL));
 }
 
-// arrAccPacked reads the still-original slots directly from the offset stream.
-// Sizing needs the exact extremes to combine with replacements. For encoding
-// require only original slots and stop looking at elements once the base and
-// width are proven. In that mode the upper extreme is just a witness.
+// A contiguous run of original rows ends at logical slot end (exclusive).
+type ArrayRun = { end: number; bit: number; elems: number };
+
+// Sizing needs both exact extremes. During encoding the private range is
+// already in a, so we can stop reading offsets once we know the base and
+// width. Save run boundaries to copy counts and offsets without rescanning.
 function arrAccPacked(
   a: ItemAcc,
   payload: Uint8Array,
   r: ArrRegion,
   n: number,
   lazy: number[],
-  encoding = false,
+  runs?: ArrayRun[],
 ): boolean {
   const bits = r.bits;
   const mask = (1n << BigInt(bits)) - 1n;
   const w = r.w;
   const base = beUint(payload, r.counts + n, w);
   const limit = 1n << BigInt(w * 8);
-  const canStop = encoding && base + mask < limit;
+  // With a lower private minimum even an offset below the old maximum
+  // can change the new width. In that case scan the entire original range.
+  const canStop =
+    runs !== undefined &&
+    base + mask < limit &&
+    (!a.r.any || (w <= 4 ? BigInt(a.r.nlo) : a.r.lo) >= base);
   const top = 2 ** (bits - 1);
   let proven = bits === 0;
   let empties = 0;
@@ -2048,42 +2055,45 @@ function arrAccPacked(
   let wideHi = 0n;
   let next = 0; // the page row the cursor is at
   let bit = r.data * 8; // and where its elements start
-  for (let i = 0; i < lazy.length; i++) {
+  for (let i = 0; i < lazy.length; ) {
     const at = lazy[i]!;
     if (at < 0) {
-      if (encoding) return false;
+      i++;
       continue;
     }
     if (at < next || at >= n) return false;
-    for (; !proven && next < at; next++) {
+    for (; next < at; next++) {
       const skip = payload[r.counts + next]!;
       if (skip !== 255) bit += skip * bits;
     }
-    const cnt = payload[r.counts + at]!;
-    next = at + 1;
-    if (cnt === 255) continue;
-    if (cnt === 0) {
-      empties++;
-      continue;
-    }
-    arrays++;
-    elems += cnt;
-    if (proven) continue;
+    const first = elems;
+    do {
+      const count = payload[r.counts + next++]!;
+      if (count === 0) empties++;
+      else if (count !== 255) {
+        arrays++;
+        elems += count;
+      }
+      i++;
+    } while (i < lazy.length && lazy[i] === next && next < n);
+    runs?.push({ end: i, bit, elems: elems - first });
+    const end = bit + (elems - first) * bits;
     if (bits <= 32) {
-      for (let e = 0; e < cnt; e++, bit += bits) {
+      for (; !proven && bit < end; bit += bits) {
         const v = getBitsN(payload, bit, bits);
         if (v < lo) lo = v;
         if (v > hi) hi = v;
+        proven = canStop && lo === 0 && hi >= top;
       }
-      proven = canStop && lo === 0 && hi >= top;
     } else {
-      for (let e = 0; e < cnt; e++, bit += bits) {
+      for (; !proven && bit < end; bit += bits) {
         const v = getBits(payload, bit, bits);
         if (v < wideLo) wideLo = v;
         if (v > wideHi) wideHi = v;
+        proven = canStop && wideLo === 0n && wideHi > mask >> 1n;
       }
-      proven = canStop && wideLo === 0n && wideHi > mask >> 1n;
     }
+    bit = end;
   }
   const min = base + (bits <= 32 ? BigInt(lo) : wideLo);
   const max = base + (bits <= 32 ? BigInt(hi) : wideHi);
@@ -4609,6 +4619,39 @@ function pforRegion(w: number, n: number, plain: Uint8Array, p: PforPlan): Uint8
   return out;
 }
 
+// Validate a private or newly encoded array by the same rules in both writers.
+function addArraySpan(a: ItemAcc, span: Uint8Array, w: number): boolean {
+  if (span.length === 0) return true;
+  if (span[0] !== 0x00) return false;
+  const at = arrElems(span, 1, span.length, w);
+  if (at < 0) return false;
+  if (at === 0) a.empties++;
+  else {
+    a.arrays++;
+    a.elems += (span.length - at) / w;
+    forRangeAddElems(a.r, span, at, span.length, w);
+  }
+  return true;
+}
+
+// Emit an inline span at the region's base and bit width. Subtract as
+// unsigned halves, including a carry across an eight-byte body's low word.
+function putArraySpan(
+  writer: ArrayBitWriter,
+  span: Uint8Array,
+  w: number,
+  bits: number,
+  baseHi: number,
+  baseLo: number,
+): void {
+  const high = Math.max(0, w - 4);
+  for (let p = 11; p < span.length; p += w) {
+    const low = beUintN(span, p + high, w - high) - baseLo;
+    if (bits > 32) writer.put(beUintN(span, p, high) - baseHi - Number(low < 0), bits - 32);
+    writer.put(low >>> 0, Math.min(bits, 32));
+  }
+}
+
 // varRegion is a variable-width column's region of n values: vb[i] is value i's tagged span (empty
 // for NULL). A text / bytea / json column is written as a dictionary (kind 2) and an integer-array
 // column as packed arrays (kind 4), each exactly when that is smaller; otherwise the region is plain
@@ -4673,29 +4716,10 @@ function varRegion(ty: ColType, n: number, vb: Uint8Array[]): Uint8Array {
     if (aw !== 0) {
       // Packed integer arrays: every value NULL, the empty array, or a one-dimensional inline-plain
       // array with lower bound 1, no NULL element and at most 254 elements.
-      const r = newForRange();
-      let empties = 0;
-      let arrays = 0;
-      let elems = 0;
-      let bad = false;
-      for (let i = 0; i < n && !bad; i++) {
-        const span = vb[i]!;
-        if (span.length === 0) continue;
-        if (span[0] !== 0x00) {
-          bad = true;
-          break;
-        }
-        const at = arrElems(span, 1, span.length, aw);
-        if (at < 0) bad = true;
-        else if (at === 0) empties++;
-        else {
-          arrays++;
-          elems += (span.length - at) / aw;
-          forRangeAddElems(r, span, at, span.length, aw);
-        }
-      }
-      const bits = bad ? 0 : forRangeBits(r, aw);
-      const saved = bad ? 0 : arrSaving(n, aw, empties, arrays, elems, bits);
+      const a = newItemAcc(true);
+      for (let i = 0; i < n && !a.bad; i++) a.bad = !addArraySpan(a, vb[i]!, aw);
+      const bits = forRangeBits(a.r, aw);
+      const saved = a.bad ? 0 : arrSaving(n, aw, a.empties, a.arrays, a.elems, bits);
       if (saved > 0) {
         const out = new Uint8Array(plainLen - saved);
         let o = 0;
@@ -4706,26 +4730,17 @@ function varRegion(ty: ColType, n: number, vb: Uint8Array[]): Uint8Array {
           out[o++] = span.length === 0 ? 255 : span.length === 3 ? 0 : (span.length - 11) / aw;
         }
         // The base is the smallest element body, which is already the unsigned image.
-        if (aw <= 4) putBEUintN(out, o, aw, r.nlo);
-        else putBEUint(out, o, aw, r.lo);
+        if (aw <= 4) putBEUintN(out, o, aw, a.r.nlo);
+        else putBEUint(out, o, aw, a.r.lo);
         o += aw;
         out[o++] = bits;
         if (bits > 0) {
-          // Subtract as two unsigned halves. A narrow offset needs only
-          // the low half, even across a carry in an eight-byte body.
           const high = Math.max(0, aw - 4);
-          const lowBits = Math.min(bits, 32);
           const baseLo = beUintN(out, n + 1 + high, aw - high);
           const baseHi = bits > 32 ? beUintN(out, n + 1, high) : 0;
           const writer = new ArrayBitWriter(out, o);
           for (let i = 0; i < n; i++) {
-            const span = vb[i]!;
-            for (let p = 11; p < span.length; p += aw) {
-              const low = beUintN(span, p + high, aw - high) - baseLo;
-              if (bits > 32)
-                writer.put(beUintN(span, p, high) - baseHi - Number(low < 0), bits - 32);
-              writer.put(low >>> 0, lowBits);
-            }
+            putArraySpan(writer, vb[i]!, aw, bits, baseHi, baseLo);
           }
           o = writer.finish();
         }
@@ -4750,19 +4765,32 @@ function varRegion(ty: ColType, n: number, vb: Uint8Array[]): Uint8Array {
   return out;
 }
 
-// Rebuild a kind-4 region after deletions, without expanding each survivor
-// into a separate array. Mixed edits, wrapped offsets and a tie with the plain
-// layout go through varRegion. Also used by the byte-equivalence test.
+// Patch kind 4 directly from surviving runs and the private inline spans.
+// Also used by the byte-equivalence test.
 export function compactPackedArrays(
   payload: Uint8Array,
   r: ArrRegion,
   lazy: number[],
+  privateSpan?: (i: number) => Uint8Array,
 ): Uint8Array | null {
   const a = newItemAcc(true);
   const original = paxArrN(r);
-  if (!arrAccPacked(a, payload, r, original, lazy, true)) return null;
   const n = lazy.length;
   const w = r.w;
+  // Determine all private extrema before using any witness for the
+  // original slots. Cache at most one page of expanded private spans.
+  const edits: Uint8Array[] = [];
+  let bytes = 0;
+  for (let i = 0; i < n; i++) {
+    if (lazy[i]! >= 0) continue;
+    if (!privateSpan) return null;
+    const span = privateSpan(i);
+    bytes += span.length;
+    if (bytes > MAX_PAGE_SIZE || !addArraySpan(a, span, w)) return null;
+    edits.push(span);
+  }
+  const runs: ArrayRun[] = [];
+  if (!arrAccPacked(a, payload, r, original, lazy, runs)) return null;
   const bits = forRangeBits(a.r, w);
   if (!arrSaving(n, w, a.empties, a.arrays, a.elems, bits)) return null;
   const start = 1 + n + w + 1;
@@ -4773,26 +4801,31 @@ export function compactPackedArrays(
   out[start - 1] = bits;
   const delta = base - beUint(payload, r.counts + original, w);
   const copy = delta === 0n && bits === r.bits;
-  const narrowDelta = r.bits <= 32 ? Number(delta) : 0;
+  const narrow = r.bits <= 32 && bits <= 32;
+  const narrowDelta = narrow ? Number(delta) : 0;
+  const high = Math.max(0, w - 4);
+  const baseLo = beUintN(out, n + 1 + high, w - high);
+  const baseHi = bits > 32 ? beUintN(out, n + 1, high) : 0;
   const writer = new ArrayBitWriter(out, start);
-  let bit = r.data * 8;
-  let next = 0;
+  let run = 0;
+  let edit = 0;
   for (let i = 0; i < n; ) {
-    while (next < lazy[i]!) {
-      const skip = payload[r.counts + next++]!;
-      if (skip !== 255) bit += skip * r.bits;
+    const at = lazy[i]!;
+    if (at < 0) {
+      const span = edits[edit++]!;
+      out[1 + i++] = span.length === 0 ? 255 : span.length === 3 ? 0 : (span.length - 11) / w;
+      if (bits > 0) putArraySpan(writer, span, w, bits, baseHi, baseLo);
+      continue;
     }
-    let elems = 0;
-    do {
-      const count = payload[r.counts + next++]!;
-      out[1 + i++] = count;
-      if (count !== 255) elems += count;
-    } while (i < n && lazy[i] === next);
+    const { end, elems, bit: first } = runs[run++]!;
+    const lo = r.counts + at;
+    out.set(payload.subarray(lo, lo + end - i), 1 + i);
+    i = end;
     if (bits === 0) continue;
+    let bit = first;
     if (copy) {
       writer.copy(payload, bit, elems * bits);
-      bit += elems * bits;
-    } else if (r.bits <= 32) {
+    } else if (narrow) {
       for (let j = 0; j < elems; j++, bit += r.bits) {
         writer.put(getBitsN(payload, bit, r.bits) - narrowDelta, bits);
       }
@@ -4968,8 +5001,14 @@ function patchLeaf(
       regions[c] = fixedRegion(ty, w, rows, plain);
       continue;
     }
-    if (r.kind === "arr" && !same) {
-      const packed = compactPackedArrays(payload, r, lazy);
+    const privateSpan = (i: number): Uint8Array => {
+      const v = n.vals[i]![c]!;
+      return v.kind === "null"
+        ? EMPTY_BYTES
+        : encodeDisposedValue(ty, v, plan, c, seal, patchTake, NO_OVERFLOW, src);
+    };
+    if (r.kind === "arr") {
+      const packed = compactPackedArrays(payload, r, lazy, privateSpan);
       if (packed !== null) {
         regions[c] = packed;
         continue;
@@ -4989,11 +5028,7 @@ function patchLeaf(
         }
         continue;
       }
-      const v = n.vals[i]![c]!;
-      vb[i] =
-        v.kind === "null"
-          ? EMPTY_BYTES
-          : encodeDisposedValue(ty, v, plan, c, seal, patchTake, NO_OVERFLOW, src);
+      vb[i] = privateSpan(i);
     }
     regions[c] = varRegion(ty, rows, vb);
   }

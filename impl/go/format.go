@@ -6445,10 +6445,9 @@ func parsePaxLeafBlock(payload []byte, n int, colTypes []colType, backing leafBa
 			lz := &lazyRegion{kind: flags, ty: ty, raw: payload[p:end], n: n, dw: dw}
 			if flags == regionArr {
 				// Validated at the parse, though rebuilt on first use (format.md "Leaf node").
-				if err := checkArrRegion(lz.raw, n, arrElemWidth(ty)); err != nil {
+				if err := lz.buildArrIndex(); err != nil {
 					return nil, err
 				}
-				lz.buildArrIndex()
 			}
 			if flags == regionSymCol {
 				// Coded with the column's table, which the table's catalog entry holds.

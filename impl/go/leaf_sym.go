@@ -938,8 +938,12 @@ type lazyRegion struct {
 // arrIndexRows is how many rows one arrStart entry covers.
 const arrIndexRows = 16
 
-// buildArrIndex fills arrStart from the counts (checkArrRegion has validated the region).
-func (r *lazyRegion) buildArrIndex() {
+// buildArrIndex validates the region extent while indexing its counts.
+func (r *lazyRegion) buildArrIndex() error {
+	w := arrElemWidth(r.ty)
+	if w == 0 || len(r.raw) < r.n+w+1 {
+		return newError(DataCorrupted, "PAX leaf typed-array region is malformed")
+	}
 	r.arrStart = make([]uint32, (r.n+arrIndexRows-1)/arrIndexRows)
 	total := uint32(0)
 	for i, c := range r.raw[:r.n] {
@@ -950,24 +954,33 @@ func (r *lazyRegion) buildArrIndex() {
 			total += uint32(c)
 		}
 	}
+	if bw := int(r.raw[r.n+w]); bw > 8*w || len(r.raw)-(r.n+w+1) != (int(total)*bw+7)/8 {
+		return newError(DataCorrupted, "PAX leaf typed-array region is malformed")
+	}
+	return nil
+}
+
+// arrOffset returns the element index at a row boundary, including the
+// boundary just past the last row. Inspect at most one block of counts.
+func (r *lazyRegion) arrOffset(i int) int {
+	k := min(i/arrIndexRows, len(r.arrStart)-1)
+	start := int(r.arrStart[k])
+	for _, count := range r.raw[k*arrIndexRows : i] {
+		if count != 255 {
+			start += int(count)
+		}
+	}
+	return start
 }
 
 // arrElems locates row i's elements: the element width, base, bit width, packed data and the bit at
 // which the row's first element starts.
 func (r *lazyRegion) arrElems(i int) (w int, base uint64, bw int, data []byte, bit int) {
-	counts := r.raw[:r.n]
 	w = arrElemWidthOf(r.ty)
 	base = beUint(r.raw[r.n : r.n+w])
 	bw = int(r.raw[r.n+w])
 	data = r.raw[r.n+w+1:]
-	k := i / arrIndexRows
-	start := int(r.arrStart[k])
-	for _, cj := range counts[k*arrIndexRows : i] {
-		if cj != 255 {
-			start += int(cj)
-		}
-	}
-	return w, base, bw, data, start * bw
+	return w, base, bw, data, r.arrOffset(i) * bw
 }
 
 // arrContainsWord probes packed offsets without rebuilding a tagged array.
@@ -1169,25 +1182,6 @@ func (r *lazyRegion) decodeSym() (ends, body []byte, err error) {
 		return nil, nil, bad
 	}
 	return ends, body, nil
-}
-
-// checkArrRegion validates a packed integer-array region's extent: n count bytes, the base at
-// width w, a bit width of at most 8·w, and exactly the bits its elements need.
-func checkArrRegion(raw []byte, n, w int) error {
-	bad := newError(DataCorrupted, "PAX leaf typed-array region is malformed")
-	if w == 0 || len(raw) < n+w+1 {
-		return bad
-	}
-	total := 0
-	for _, c := range raw[:n] {
-		if c != 255 {
-			total += int(c)
-		}
-	}
-	if bw := int(raw[n+w]); bw > 8*w || len(raw)-(n+w+1) != (total*bw+7)/8 {
-		return bad
-	}
-	return nil
 }
 
 func (r *lazyRegion) decodeArr() (ends, body []byte, err error) {

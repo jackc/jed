@@ -172,10 +172,10 @@ See the [diagnostic protocol](../spec/design/benchmarks.md#join-and-reuse-diagno
 
 After `mise run bench:setup`, run `mise run bench:mutations` to time
 prepared DELETEs and UPDATEs through synchronous commit on the three
-native Jed cores. The nine cases cover clustered and scattered deletes,
-tag searches, fixed and variable primary keys, and sparse replacements
-with and without GIN. Both cost ceilings and a 512 MiB query memory
-limit apply.
+native Jed cores. The ten cases cover clustered and scattered deletes,
+tag searches, fixed and variable primary keys, sparse replacements
+with and without GIN, and rebasing the offsets of surviving packed
+arrays. Both cost ceilings and a 512 MiB query memory limit apply.
 
 Each trial starts from a synced private copy. The worker commits a small
 marker write and warms the prepared mutation with a rollback before

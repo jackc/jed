@@ -2723,13 +2723,17 @@ to replace three-element arrays with two-element arrays. Both retain
 the first term and add a term absent from the original data, still
 within the original nine-bit offset range. Compare them to separate
 the work of changing packed table rows from GIN maintenance.
+`array_rebase_sparse` changes the same rows without GIN. The seed adds
+eight to each original tag. Each replacement keeps its first tag and
+introduces zero. Every affected packed leaf with surviving elements must
+now rebase their offsets even though nine bits still suffice.
 `array_update_sparse` adds an integer score and increments it on
 the same subset, preserving the array payload. `array_delete_miss`
 tests every score on that table and matches none. It isolates the
 sequential scan from row construction, staging and tree edits.
 `staged_insert` inserts 4,096 rows into an empty integer primary tree
 with no secondary indexes. Run it with memory limits enabled to include
-per-key pending-write accounting. All five roll back each iteration.
+per-key pending-write accounting. These cases roll back each iteration.
 
 **Leaf key patches.** `fixed_key_delete_sparse` and `text_key_delete_sparse`
 remove the same 1,024 of 32,768 IDs, one every 32 rows. The first table
@@ -2740,11 +2744,11 @@ the statement path. Use the durable runs to measure serialization.
 
 **Durable mutation phases.** `mise run bench:mutations` is an opt-in
 companion to the rollback cases. It reuses the leaf, sparse and tag
-DELETEs and the sparse and tag UPDATEs above, including the two sparse
+DELETEs and the sparse and tag UPDATEs above, including the three sparse
 array controls without GIN and both leaf key patches. Use the original
 SQL and bind the first generated tag (270) for every tag trial. Each
-core gets a fresh, synced private
-copy of the same closed seed per sample. An initial small marker commit
+core gets a fresh, synced private copy of the same closed seed per
+sample. An initial small marker commit
 and a prepared run with rollback warm the writer outside the timers.
 Measure BEGIN, prepared statement execution and synchronous COMMIT
 separately. Report the median of each phase and of each sample's sum.

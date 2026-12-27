@@ -1044,20 +1044,36 @@ writer can emit whole words or bytes from a bit buffer for all widths
 0 through 64. Keep unsigned arithmetic exact, offsets MSB first, and unused
 tail bits zero. This applies to mixed edits and initial writes too.
 
-When the surviving slots of a lazy column are original slots in source
-order, compact the count bytes and element stream directly. Preserve NULL
-and empty arrays separately. Determine the **exact** new base, width and
-savings from the survivors. The occupancy bounds in §10 do not suffice for
+When original slots of a lazy column remain in source order, compact
+their count bytes and element stream directly, interleaving any private
+slots for inserts or replacements. This also applies to a changed column
+when the key set is unchanged. Use the same inline eligibility and body
+checks for private arrays as the full writer. Preserve NULL and empty
+arrays separately. Walk the counts in order or use the existing element
+index to locate runs, without reconstructing each original body.
+
+Determine the **exact** new base and width and prove positive savings for
+the complete output column. The occupancy bounds in §10 do not suffice for
 encoding. For example, a surviving zero offset and a surviving offset with
 the top bit set prove the original base and nonzero width still apply,
-given valid offsets. Handle a constant stream and no elements separately.
-If the base and width survive, copy contiguous bit spans even when deletion
-changes their byte alignment. Otherwise the writer can subtract the new
-minimum offset and repack at the new width. Read only within the source
-region and retain the usual validation, including overflow checks.
+given valid offsets and no private values outside that range. Include
+private extrema before stopping the scan of original offsets. In
+particular, a lower private minimum can make the original high-bit
+witness insufficient. An early stop requires proof of the final minimum
+and that the largest possible surviving value still fits the proven
+width, accounting for overflow. Handle a constant stream and no elements
+separately. In the savings formula, the element term cannot be negative
+and a single nonempty array saves more header bytes than the base and
+width cost. Without elements, use the exact NULL and empty counts.
 
-Use the general encoder whenever the proof is unavailable, the slots
-include replacements, or the packed form no longer saves space. Scratch
+If the base and width survive, copy contiguous bit spans even when
+edits change their byte alignment. Otherwise repack relative to the new
+minimum at the new width. Encode private elements with the same base
+and width. Read only within the source region and retain the usual
+validation, including overflow checks.
+
+Use the general encoder whenever the proof is unavailable, any private
+slot is ineligible, or the packed form no longer saves space. Scratch
 stays page bounded. Both paths produce identical bytes, including for
 host layouts. This changes neither logical work charges nor plans and
 applies with either or both cost ceilings enabled.

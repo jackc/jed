@@ -146,6 +146,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `mise run bench:mutations`.
   - [x] Patch leaf key sections from original suffixes and private slots,
     preserving the canonical prefix without expanding every key.
+  - [x] Stream surviving packed array runs and interleave eligible private
+    arrays during leaf patching, including updates with unchanged keys.
   - [ ] _decide (maintainer):_ add `jsonb_path_ops` for `@>`, `@?` and `@@`. Key elements already
     accept named host opclasses ([host-types.md §7.3–7.4](spec/design/host-types.md)). Built-in
     GIN still infers the class from the type. Persist the choice for `jsonb` keys, specify

@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
+	"math/bits"
 	"os"
 	"slices"
 	"sync/atomic"
@@ -472,14 +473,7 @@ func (n *pnode) trackArrayReplacement(i int, shape leafShape, val storedRow) {
 		return
 	}
 	if len(n.keys) == 0 {
-		// The final block of the row directory has at most 16 counts.
-		last := len(r.arrStart) - 1
-		n.arrayElems = int(r.arrStart[last])
-		for _, count := range r.raw[last*arrIndexRows : r.n] {
-			if count != 255 {
-				n.arrayElems += int(count)
-			}
-		}
+		n.arrayElems = r.arrOffset(r.n)
 	}
 	// A private slot may already have been replaced. Its current weight
 	// includes just one variable span, with 11 header bytes if nonempty.
@@ -1139,8 +1133,15 @@ func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chain
 		if n.sameRows && !n.colDirty[c] {
 			continue
 		}
-		if r := l.regions[c].lazy; !n.sameRows && r != nil && r.kind == regionArr {
-			if regions[c] = r.compactArrays(n.lazy); regions[c] != nil {
+		if r := l.regions[c].lazy; r != nil && r.kind == regionArr {
+			private := func(i int) ([]byte, error) {
+				v := n.vals[n.privateSlot(i)][c]
+				if v.IsNull() {
+					return nil, nil
+				}
+				return encodeDisposedValue(ty, v, &plan, c, seal, nil, nil, src)
+			}
+			if regions[c] = r.compactArrays(n.lazy, private); regions[c] != nil {
 				continue
 			}
 		}
@@ -1314,72 +1315,160 @@ func (n *pnode) patchLeafKeys(keyLen int) ([]byte, bool) {
 	return out, true
 }
 
-// startPackedArrays allocates a kind 4 region with its base and width.
-// The caller supplies the count bytes and writes exactly a.elems offsets.
-func startPackedArrays(n, w, bw int, a arrAcc) ([]byte, arrBitWriter) {
+// startPackedArrays initializes a kind 4 region with its base and width.
+// The caller supplies the count bytes (possibly in out already) and writes
+// exactly elems offsets.
+func startPackedArrays(out []byte, n, w, bw, elems int, base uint64) ([]byte, arrBitWriter) {
 	at := 1 + n
-	out := make([]byte, at+w+1+(a.elems*bw+7)/8)
+	size := at + w + 1 + (elems*bw+7)/8
+	out = append(out, make([]byte, size-len(out))...)
 	out[0] = regionArr
-	putBEUint(out[at:at+w], a.r.lo)
+	putBEUint(out[at:at+w], base)
 	out[at+w] = byte(bw)
 	return out, arrBitWriter{dst: out[at+w+1:]}
 }
 
-// compactArrays writes surviving original slots directly from a kind 4
-// region. Fall back to encodeRegion on a private slot or a plain winner.
-func (r *lazyRegion) compactArrays(slots []int32) []byte {
-	w, base, bw, data, _ := r.arrElems(0)
-	mask := ^uint64(0) >> (64 - 8*w)
-	// A zero offset and an offset requiring bw bits prove both encoding
-	// parameters survive, provided no offset can wrap the element body.
-	noWrap := ^uint64(0)>>(64-bw) <= mask-base
-	proven := false
-	var a arrAcc
-	for i, at := range slots {
-		if at < 0 || (i > 0 && at <= slots[i-1]) {
+// compactArrays interleaves original kind 4 runs with private inline
+// arrays. A nil result asks the general encoder to handle this column.
+func (r *lazyRegion) compactArrays(slots []int32, private func(int) ([]byte, error)) []byte {
+	w := arrElemWidthOf(r.ty)
+	base := beUint(r.raw[r.n : r.n+w])
+	bw := int(r.raw[r.n+w])
+	data := r.raw[r.n+w+1:]
+	// Locate only run boundaries in the sparse count index. Keep private
+	// elements for the second pass up to one page, never expanded originals.
+	type run struct {
+		bit   int // original bit offset, or ^i for a private slot
+		elems int
+		body  []byte
+	}
+	var local [16]run
+	runs := local[:0]
+	n := len(slots)
+	out := make([]byte, n+1, 1+max(n, len(r.raw)))
+	total, next, retained := 0, 0, 0
+	lo, hi := ^uint64(0), uint64(0)
+	for i := 0; i < len(slots); {
+		at := int(slots[i])
+		if at >= 0 {
+			first := i
+			i++
+			for i < n && slots[i] == slots[i-1]+1 {
+				i++
+			}
+			end := at + (i - first)
+			if at < next || end > r.n {
+				return nil
+			}
+			next = end
+			copy(out[1+first:1+i], r.raw[at:end])
+			start := r.arrOffset(at)
+			if count := r.arrOffset(end) - start; count != 0 {
+				runs = append(runs, run{bit: start * bw, elems: count})
+				total += count
+			}
+			continue
+		}
+		if private == nil {
 			return nil
 		}
-		if proven {
-			a.addCount(r.raw[at])
+		span, err := private(i)
+		if err != nil {
+			return nil
+		}
+		if len(span) == 0 {
+			out[1+i] = 255
+			i++
 			continue
 		}
-		a.addPacked(r, int(at))
-		proven = noWrap && a.r.any && a.r.lo == base && arrBits(a.r) == bw
+		body, ok := arrElems(span[1:], w)
+		if span[0] != 0 || !ok {
+			return nil
+		}
+		count := len(body) / w
+		out[1+i] = byte(count)
+		if count != 0 {
+			for pos := 0; pos < len(body); pos += w {
+				v := beUint(body[pos : pos+w])
+				lo, hi = min(lo, v), max(hi, v)
+			}
+			part := run{bit: ^i, elems: count}
+			if retained+cap(span) <= maxPageSize {
+				part.body = body
+				retained += cap(span)
+			}
+			runs = append(runs, part)
+			total += count
+		}
+		i++
 	}
-	// A wrapped source value could expand the stream beyond its original page.
-	if (a.r.any && a.r.lo < base) || arrSaving(len(slots), w, r.dw, a) == 0 {
+	// Even one nonempty array saves the base and width in header bytes.
+	if total == 0 {
+		empty := bytes.Count(out[1:], []byte{0})
+		if arrSaving(n, w, r.dw, arrAcc{empties: empty}) == 0 {
+			return nil
+		}
+		lo = 0
+	}
+	// With all private extrema known, stop once no remaining original
+	// can lower the minimum or require a wider offset from that minimum.
+	mask := ^uint64(0) >> (64 - 8*w)
+	maxOffset := ^uint64(0) >> (64 - bw)
+	noWrap := maxOffset <= mask-base
+originals:
+	for _, part := range runs {
+		if part.bit < 0 {
+			continue
+		}
+		if bw == 0 {
+			lo, hi = min(lo, base), max(hi, base)
+			break
+		}
+		bit := part.bit
+		for range part.elems {
+			v := (base + getBits(data, bit, bw)) & mask
+			if v < base {
+				return nil // wrapped source value
+			}
+			lo, hi = min(lo, v), max(hi, v)
+			if noWrap && lo <= base && (base+maxOffset-lo)>>bits.Len64(hi-lo) == 0 {
+				break originals
+			}
+			bit += bw
+		}
+	}
+	width := bits.Len64(hi - lo)
+	if n+w+2+(total*width+7)/8 > maxPageSize {
 		return nil
 	}
-	width := arrBits(a.r)
-	out, writer := startPackedArrays(len(slots), w, width, a)
-	for i := 0; i < len(slots); {
-		// Keep adjacent rows together even when a deletion moved the
-		// start of their bit stream away from a byte boundary.
-		first := i
-		elems := 0
-		for i < len(slots) && (i == first || slots[i] == slots[i-1]+1) {
-			count := r.raw[slots[i]]
-			out[1+i] = count
-			if count != 255 {
-				elems += int(count)
+	out, writer := startPackedArrays(out, n, w, width, total, lo)
+	if width == 0 {
+		return out
+	}
+	for _, part := range runs {
+		bit := part.bit
+		if bit < 0 {
+			body := part.body
+			if body == nil {
+				span, err := private(^bit)
+				if err != nil || len(span) != 11+part.elems*w {
+					return nil
+				}
+				body = span[11:]
 			}
-			i++
-		}
-		if width == 0 || elems == 0 {
-			continue
-		}
-		_, _, _, _, bit := r.arrElems(int(slots[first]))
-		if base == a.r.lo && bw == width {
-			for left := elems * bw; left > 0; {
+			for pos := 0; pos < len(body); pos += w {
+				writer.put(beUint(body[pos:pos+w])-lo, width)
+			}
+		} else if base == lo && bw == width {
+			for left := part.elems * bw; left > 0; {
 				chunk := min(64, left)
 				writer.put(getBits(data, bit, chunk), chunk)
 				bit += chunk
 				left -= chunk
 			}
 		} else {
-			for range elems {
-				v := (base + getBits(data, bit, bw)) & mask
-				writer.put(v-a.r.lo, width)
+			for range part.elems {
+				writer.put(base+getBits(data, bit, bw)-lo, width)
 				bit += bw
 			}
 		}
@@ -1512,7 +1601,7 @@ func encodeRegion(ty colType, n int, vb [][]byte, nulls []bool) []byte {
 		}
 		if arrSaving(n, w, dw, acc) > 0 {
 			bw := arrBits(acc.r)
-			out, writer := startPackedArrays(n, w, bw, acc)
+			out, writer := startPackedArrays(nil, n, w, bw, acc.elems, acc.r.lo)
 			for i, span := range vb {
 				if len(span) == 0 {
 					out[1+i] = 255

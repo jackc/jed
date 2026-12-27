@@ -5263,7 +5263,7 @@ fn encode_leaf_keys_len<K: AsRef<[u8]>>(
 /// variable-width column gives its tagged spans laid end to end in `body` (nothing for NULL) and
 /// each value's end offset in `ends`. The region is a function of these bytes and `nulls` alone,
 /// so the patch encoder (leaf_lazy.rs) can also write it through here or
-/// compact a packed array directly when all slots come from the page.
+/// compact a packed array directly from stored runs and private slots.
 fn encode_region(
     shape: &LeafShape,
     c: usize,
@@ -7366,25 +7366,27 @@ impl PaxDirs {
         }
     }
 
-    /// Where row `i`'s elements start in a packed-array region: the bit offset of its first one.
-    fn arr_first_bit(&self, payload: &[u8], c: usize, i: usize) -> usize {
+    /// Element indices also locate runs when the source bit width is zero.
+    fn arr_first_element(&self, payload: &[u8], c: usize, i: usize) -> usize {
         let RegionDir::Arr {
             counts,
-            bits,
             starts,
+            elements,
             ..
         } = &self.regions[c]
         else {
             unreachable!("not a packed-array region")
         };
+        if i == self.n {
+            return *elements as usize;
+        }
         let k = i / ARR_INDEX_ROWS;
-        let start = starts[k] as usize
+        starts[k] as usize
             + payload[counts + k * ARR_INDEX_ROWS..counts + i]
                 .iter()
                 .filter(|&&m| m != 255)
                 .map(|&m| m as usize)
-                .sum::<usize>();
-        start * bits
+                .sum::<usize>()
     }
 
     /// Present value `(record i, column c)` of a packed-array region, decoded alone straight from
@@ -7410,7 +7412,7 @@ impl PaxDirs {
         }
         let (w, bits) = (*width, *bits);
         let data = &payload[*data..];
-        let mut bit = self.arr_first_bit(payload, c, i);
+        let mut bit = self.arr_first_element(payload, c, i) * bits;
         let half = 1u64 << (8 * w - 1);
         let ColType::Array(elem) = ty else {
             unreachable!("a packed-array region's column is an array")
@@ -7455,7 +7457,7 @@ impl PaxDirs {
                 body.extend_from_slice(&(m as u32).to_be_bytes());
                 body.extend_from_slice(&1u32.to_be_bytes());
                 let data = &payload[*data..];
-                let mut bit = self.arr_first_bit(payload, c, i);
+                let mut bit = self.arr_first_element(payload, c, i) * bits;
                 for _ in 0..m {
                     let at = body.len();
                     body.resize(at + w, 0);
@@ -7792,7 +7794,7 @@ impl PackedLeaf {
         // arr_span writes only the low 'width' bytes of base + offset.
         let mask = u64::MAX >> (64 - 8 * width);
         let payload = self.payload();
-        let first = self.dirs.arr_first_bit(payload, c, i);
+        let first = self.dirs.arr_first_element(payload, c, i) * bits;
         let offsets = &payload[data..];
         Some(
             (0..n as usize)
@@ -13641,19 +13643,19 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, b"eedoav");
-        // Delete holes (unaligned copy), the minimum (rebase), both
-        // extremes (narrow), all elements and finally enough empty arrays
-        // that the plain encoding wins. Compare directly to a fresh region.
-        for slots in [
-            (0..40).filter(|i| i % 7 != 2).collect::<Vec<i32>>(),
-            (0..38).collect(),
-            (0..16).collect(),
-            vec![0, 1, 10, 11, 20, 21, 30, 31],
-            vec![0, 1],
-        ] {
+        // Compare direct compaction with a fresh region. Negative slots
+        // identify private values in arbitrary replacement order.
+        let check_arrays = |source: &PackedLeaf, slots: &[i32], private: &[Value]| {
             let (mut body, mut ends, mut nulls) = (Vec::new(), Vec::new(), Vec::new());
-            for &slot in &slots {
-                let span = packed.dirs.arr_span(&payload, 4, slot as usize);
+            let replacement = |i: usize| &private[!slots[i] as usize];
+            for (i, &slot) in slots.iter().enumerate() {
+                let span = if slot >= 0 {
+                    source.dirs.arr_span(source.payload(), 4, slot as usize)
+                } else if matches!(replacement(i), Value::Null) {
+                    Vec::new()
+                } else {
+                    encode_value(&col_types[4], replacement(i))
+                };
                 nulls.push(span.is_empty());
                 body.extend_from_slice(&span);
                 ends.push(body.len() as u32);
@@ -13661,15 +13663,60 @@ mod tests {
             let mut expected = Vec::new();
             encode_region(&shape, 4, slots.len(), &body, &ends, &nulls, &mut expected);
             let mut compact = Vec::new();
-            let used = packed.compact_arrays(4, &slots, &mut compact);
+            let used = source.compact_arrays(4, slots, replacement, &mut compact);
             assert_eq!(used, expected[0] == REGION_ARR);
             if used {
                 assert_eq!(compact, expected);
             } else {
                 assert!(compact.is_empty());
             }
+        };
+        // Delete holes (unaligned copy), the minimum (rebase), both
+        // extremes (narrow), all elements and enough empties to go plain.
+        for slots in [
+            (0..40).filter(|i| i % 7 != 2).collect::<Vec<i32>>(),
+            (0..38).collect(),
+            (0..16).collect(),
+            vec![0, 1, 10, 11, 20, 21, 30, 31],
+            vec![0, 1],
+        ] {
+            check_arrays(packed, &slots, &[]);
         }
-        assert!(!packed.compact_arrays(4, &[2, -1, 4], &mut Vec::new()));
+        let array = |v| Value::Array(ArrayVal::one_dim(vec![Value::Int(v)]));
+        let empty = Value::Array(ArrayVal::empty());
+        check_arrays(
+            packed,
+            &[2, 3, -3, 6, -1, 17, 18, -2, 39],
+            &[array(3), Value::Null, empty.clone()],
+        );
+        check_arrays(packed, &[0, -2, 10, 11, -1, 31], &[empty, Value::Null]);
+        // The first original gives a seven-bit offset (2 - -125).
+        // Only the next original proves that the new encoding needs eight.
+        check_arrays(packed, &[2, 3, -1, 38], &[array(-125)]);
+        check_arrays(packed, &[2, -1, 4, -2], &[array(i64::MIN), array(i64::MAX)]);
+        check_arrays(packed, &[0, -1, 1, -2], &[array(5), array(5)]);
+        check_arrays(
+            packed,
+            &[2, -1, 4],
+            &[Value::Array(ArrayVal::one_dim(vec![Value::Null]))],
+        );
+        assert!(!packed.compact_arrays(4, &[4, 2], |_| unreachable!(), &mut Vec::new()));
+        // A re-sealed page can have a base so high that some actual
+        // offsets wrap. Even a private range spanning all 64 bits must
+        // not let the witness shortcut skip the offending stored value.
+        let RegionDir::Arr { counts, .. } = packed.dirs.regions[4] else {
+            unreachable!()
+        };
+        let mut high = payload.clone();
+        let at = counts + rows.len();
+        high[at..at + 8].copy_from_slice(&(u64::MAX - 45).to_be_bytes());
+        let high = decode(&high).unwrap();
+        let high = high.packed.as_ref().unwrap();
+        check_arrays(high, &[2, -1, 3], &[array(i64::MIN)]);
+        let extremes = [array(i64::MIN), array(i64::MAX)];
+        let mut sentinel = vec![23];
+        assert!(!high.compact_arrays(4, &[-1, -2, 2, 39], |i| &extremes[i], &mut sentinel));
+        assert_eq!(sentinel, [23]);
         // A search compares the shared prefix once, then suffixes; nothing is rebuilt for it.
         for i in 0..rows.len() {
             assert_eq!(packed.search(&keys[i]), Ok(i));

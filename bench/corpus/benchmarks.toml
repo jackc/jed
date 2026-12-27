@@ -7992,6 +7992,24 @@ setup_sql = [
   "INSERT INTO sparse_docs SELECT g, ARRAY[g % 503, g % 479, g % 461] FROM generate_series(1, 32768) AS g"
 ]
 
+# The new minimum shifts all surviving offsets on an affected packed leaf.
+[[bench]]
+name = "array_rebase_sparse"
+description = "Lower the packed array minimum on scattered replacements and rebase the survivors, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "UPDATE sparse_docs SET tags = ARRAY[8 + id % 503, 0::bigint] WHERE id % 32 = 3"
+warmup = 2
+iterations = 12
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS sparse_docs",
+  "CREATE TABLE sparse_docs (id bigint PRIMARY KEY, tags bigint[])",
+  "INSERT INTO sparse_docs SELECT g, ARRAY[8 + g % 503, 8 + g % 479, 8 + g % 461] FROM generate_series(1, 32768) AS g"
+]
+
 [[bench]]
 name = "gin_update_sparse"
 description = "Replace 1,024 scattered packed arrays with GIN, retaining one tag and adding a new one, then roll back"

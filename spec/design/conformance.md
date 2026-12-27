@@ -778,6 +778,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   with the generated model, including payloads outside the predicate.
   Probe shared and singleton terms on both tables to detect stale or
   missing postings after gaps and rebalances ([gin.md §5.2](gin.md)).
+  **packed_array_edits** — compare patched integer arrays with a fresh
+  insert and a generated model. Lowering the base can force a wider
+  stream even when earlier surviving offsets fit the old width. Include
+  empty and NULL replacements and a late maximum on the same leaf.
   **gin_packed_update** — replace scattered arrays selected by a GIN
   term, retaining a shared term and adding a duplicate. Assign each
   changed array to itself. Then shorten the arrays and delete a neighboring

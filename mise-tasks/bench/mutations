@@ -22,6 +22,7 @@ CASES = {
   "array_delete_sparse"     => [1024, "sparse_docs", 31_744, "tags @> ARRAY[3::bigint]", 198],
   "gin_delete_sparse"       => [1024, "sparse_docs", 31_744, "tags @> ARRAY[3::bigint]", 198],
   "array_replace_sparse"    => [1024, "sparse_docs", 32_768, "tags @> ARRAY[504::bigint]", 1024],
+  "array_rebase_sparse"     => [1024, "sparse_docs", 32_768, "tags @> ARRAY[0::bigint]", 1024],
   "gin_update_sparse"       => [1024, "sparse_docs", 32_768, "tags @> ARRAY[504::bigint]", 1024],
   "gin_delete_tag"          => [1231, "docs", 198_769, "tags @> ARRAY[270::bigint]", 0],
   "gin_update_tag"          => [1231, "docs", 200_000, "tags @> ARRAY[501::bigint]", 1231]
