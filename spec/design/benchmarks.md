@@ -2731,18 +2731,26 @@ sequential scan from row construction, staging and tree edits.
 with no secondary indexes. Run it with memory limits enabled to include
 per-key pending-write accounting. All five roll back each iteration.
 
+**Leaf key patches.** `fixed_key_delete_sparse` and `text_key_delete_sparse`
+remove the same 1,024 of 32,768 IDs, one every 32 rows. The first table
+stores just a bigint primary key. The second stores the ID and a text
+primary key with a shared path prefix, exercising the variable-key
+directory. Neither tree has a secondary index. The rollback runs measure
+the statement path. Use the durable runs to measure serialization.
+
 **Durable mutation phases.** `mise run bench:mutations` is an opt-in
 companion to the rollback cases. It reuses the leaf, sparse and tag
 DELETEs and the sparse and tag UPDATEs above, including the two sparse
-controls without GIN. Use the original SQL and bind the first generated
-tag (270) for every tag trial. Each core gets a fresh, synced private
+array controls without GIN and both leaf key patches. Use the original
+SQL and bind the first generated tag (270) for every tag trial. Each
+core gets a fresh, synced private
 copy of the same closed seed per sample. An initial small marker commit
 and a prepared run with rollback warm the writer outside the timers.
 Measure BEGIN, prepared statement execution and synchronous COMMIT
 separately. Report the median of each phase and of each sample's sum.
 Keep both cost ceilings and the query memory limit on. Record affected
 rows and statement cost, check committed file bytes across runs and
-cores, and reopen the result to check row counts and tag probes. Fixture
+cores, and reopen the result to check row counts and tag or ID probes. Fixture
 creation, copying, preparation, warmup, closing and verification are
 untimed. Retain raw samples under `bench/results/`. The regular suite's
 rollback and autocommit timings keep their existing meaning.

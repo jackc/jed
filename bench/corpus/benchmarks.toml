@@ -7903,6 +7903,41 @@ setup_sql = [
   "CREATE INDEX gin_leaf_tags ON gin_leaf_docs USING gin (tags)"
 ]
 
+# Leaf key patch controls. The fixed key is elided from the column regions.
+[[bench]]
+name = "fixed_key_delete_sparse"
+description = "Delete 1,024 scattered bigint primary keys from a key-only table, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "DELETE FROM fixed_keys WHERE id % 32 = 3"
+warmup = 2
+iterations = 12
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS fixed_keys",
+  "CREATE TABLE fixed_keys (id bigint PRIMARY KEY)",
+  "INSERT INTO fixed_keys SELECT g FROM generate_series(1, 32768) AS g"
+]
+
+[[bench]]
+name = "text_key_delete_sparse"
+description = "Delete 1,024 scattered rows with prefixed variable-length text primary keys, then roll back"
+dataset = "scratch"
+kind = "write_rollback"
+engines = ["jed", "postgres"]
+sql = "DELETE FROM text_keys WHERE id % 32 = 3"
+warmup = 2
+iterations = 12
+seed = 4213
+batch = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS text_keys",
+  "CREATE TABLE text_keys (id bigint, path text PRIMARY KEY)",
+  "INSERT INTO text_keys SELECT g, 'tenant/docs/' || g::text FROM generate_series(1, 32768) AS g"
+]
+
 # Identical packed array rows and predicate. Only the index differs.
 [[bench]]
 name = "array_delete_sparse"

@@ -5203,51 +5203,53 @@ fn encode_leaf_keys<K: AsRef<[u8]>>(
     encode_leaf_keys_len(shape.key_len, keys, out)
 }
 
+/// The full encoder and lazy patcher use the same header before the key directory or blob.
+fn encode_leaf_key_header(key_len: usize, prefix: &[u8], out: &mut Vec<u8>) {
+    let mut flags = if key_len != 0 { LEAF_FLAG_FIXED_KEY } else { 0 };
+    if !prefix.is_empty() {
+        flags |= LEAF_FLAG_PREFIX;
+    }
+    out.push(flags);
+    if key_len != 0 {
+        out.extend_from_slice(&(key_len as u16).to_be_bytes());
+    }
+    if !prefix.is_empty() {
+        out.extend_from_slice(&(prefix.len() as u16).to_be_bytes());
+        out.extend_from_slice(prefix);
+    }
+}
+
 /// [`encode_leaf_keys`] for a fixed key length `key_len` (0: the page has a key directory).
 fn encode_leaf_keys_len<K: AsRef<[u8]>>(
     key_len: usize,
     keys: &[K],
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let push16 = |out: &mut Vec<u8>, v: usize| out.extend_from_slice(&(v as u16).to_be_bytes());
     let n = keys.len();
-    // The leaf flags, the fixed key length, and the shared prefix.
     let fixed_key = key_len > 0;
-    let kp = if n >= 2 {
-        leaf_prefix_len(n, keys[0].as_ref(), keys[n - 1].as_ref())
+    let prefix = if n >= 2 {
+        let first = keys[0].as_ref();
+        &first[..leaf_prefix_len(n, first, keys[n - 1].as_ref())]
     } else {
-        0
+        &[]
     };
-    out.push(
-        if fixed_key { LEAF_FLAG_FIXED_KEY } else { 0 } | if kp > 0 { LEAF_FLAG_PREFIX } else { 0 },
-    );
-    if fixed_key {
-        push16(out, key_len);
-        if keys.iter().any(|key| key.as_ref().len() != key_len) {
-            return Err(corrupt("a key's length is not its tree's fixed key length"));
-        }
+    if fixed_key && keys.iter().any(|key| key.as_ref().len() != key_len) {
+        return Err(corrupt("a key's length is not its tree's fixed key length"));
     }
-    if kp > 0 {
-        let prefix = &keys[0].as_ref()[..kp];
-        push16(out, kp);
-        out.extend_from_slice(prefix);
-        if keys
-            .iter()
-            .any(|key| key.as_ref().get(..kp) != Some(prefix))
-        {
-            return Err(corrupt("a leaf key does not share its leaf's key prefix"));
-        }
+    if !prefix.is_empty() && keys.iter().any(|key| !key.as_ref().starts_with(prefix)) {
+        return Err(corrupt("a leaf key does not share its leaf's key prefix"));
     }
+    encode_leaf_key_header(key_len, prefix, out);
     // key directory (N end offsets) + key blob; with a shared prefix both hold suffixes.
     if !fixed_key {
         let mut off = 0usize;
         for key in keys {
-            off += key.as_ref().len() - kp;
-            push16(out, off);
+            off += key.as_ref().len() - prefix.len();
+            out.extend_from_slice(&(off as u16).to_be_bytes());
         }
     }
     for key in keys {
-        out.extend_from_slice(&key.as_ref()[kp..]);
+        out.extend_from_slice(&key.as_ref()[prefix.len()..]);
     }
     Ok(())
 }

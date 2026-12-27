@@ -9,8 +9,9 @@
 //!     replacement changed is frozen: its saving is the one the page shows. Any other column is
 //!     measured from stored spans and dense slots, without decoding values.
 //!  3. At commit the leaf is encoded from its page: a leaf whose rows were only replaced copies the
-//!     key section and every unchanged column region. A deletion can compact a packed array
-//!     directly. Other regions are rebuilt from the page's stored spans plus the new rows' bytes.
+//!     key section and every unchanged column region. Other edits stream stored key suffixes and
+//!     private keys. A deletion can compact a packed array directly. Other regions are rebuilt
+//!     from the page's stored spans plus the new rows' bytes.
 //!
 //! One assumption carries the frozen savings and the copied regions: a jed writer stores a region
 //! in a compact form exactly when the size rule says that form is smaller, in the one layout the
@@ -21,14 +22,14 @@ use std::borrow::Cow;
 
 use super::leaf_compact::{
     ArrAcc, ColAcc, ForCol, ForFacts, ForRange, REGION_ARR, arr_bits, arr_elems, arr_saving,
-    be_uint, for_eligible, for_slot, get_bits, row_items,
+    be_uint, for_eligible, for_slot, get_bits, leaf_prefix_len, row_items,
 };
 use super::{
     Cap, ChainSource, CompressMemo, Disp, Item, LeafShape, LeafSizes, PackedLeaf, PaxDirs,
     RegionDir, Result, Row, Sealer, Unfetched, Value, VarSpan, all_inline_size,
-    encode_disposed_value, encode_leaf_keys, encode_leaf_keys_len, encode_leaf_pax, encode_region,
-    encode_value, fixed_value_width, payload_bytes, put16, record_max, same_leaf_codecs, span_item,
-    string_payload, value_facts,
+    encode_disposed_value, encode_leaf_key_header, encode_leaf_keys_len, encode_leaf_pax,
+    encode_region, encode_value, fixed_value_width, payload_bytes, put16, record_max,
+    same_leaf_codecs, span_item, string_payload, value_facts,
 };
 use crate::pmap::{LazyLeaf, Node};
 
@@ -1018,6 +1019,133 @@ fn same_shape(a: &LeafShape, b: &LeafShape) -> bool {
             && same_leaf_codecs(&a.col_types, &b.col_types))
 }
 
+impl PaxDirs {
+    /// Append a changed key section. Only the two endpoints may need
+    /// reconstruction. The caller discards the patch on a failed check.
+    fn patch_keys<'a>(
+        &self,
+        payload: &'a [u8],
+        slots: &[i32],
+        private: impl Fn(usize) -> &'a [u8],
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        let n = slots.len();
+        let key = |i: usize| match slots[i] {
+            at if at >= 0 => self.key(payload, at as usize),
+            _ => Cow::Borrowed(private(i)),
+        };
+        let first = key(0);
+        let prefix = &first[..leaf_prefix_len(n, &first, &key(n - 1))];
+        encode_leaf_key_header(self.key_len, prefix, out);
+        let dir = out.len();
+        let variable = self.key_len == 0;
+        if variable {
+            out.resize(dir + n * 2, 0);
+        }
+        let blob = out.len();
+        let old = self.prefix(payload);
+        let common = old.len().min(prefix.len());
+        let compatible = old[..common] == prefix[..common];
+        let copy = compatible && old.len() == prefix.len();
+        let mut i = 0;
+        while i < n {
+            let at = slots[i];
+            if at < 0 {
+                let bytes = private(i);
+                if !variable && bytes.len() != self.key_len {
+                    return None;
+                }
+                out.extend_from_slice(bytes.strip_prefix(prefix)?);
+            } else if copy {
+                // The page already proves the prefix and fixed width for
+                // every key in this run. Rebase any directory offsets.
+                let start = i;
+                while i + 1 < n && slots[i + 1] == slots[i] + 1 {
+                    i += 1;
+                }
+                let lo = self.suffix_span(payload, at as usize).0;
+                let hi = self.suffix_span(payload, slots[i] as usize).1;
+                if variable {
+                    let size = out.len() - blob;
+                    for j in start..i {
+                        let end = Self::end_offset(payload, self.key_dir, slots[j] as usize);
+                        put16(out, dir + 2 * j, size + (end - lo));
+                    }
+                }
+                out.extend_from_slice(&payload[self.key_blob + lo..self.key_blob + hi]);
+            } else {
+                // A shorter prefix restores bytes before each suffix. A
+                // longer one absorbs matching bytes from each suffix.
+                if !compatible {
+                    return None;
+                }
+                let suffix = self.suffix(payload, at as usize);
+                out.extend_from_slice(&old[common..]);
+                out.extend_from_slice(suffix.strip_prefix(&prefix[common..])?);
+            }
+            if variable {
+                let end = out.len() - blob;
+                put16(out, dir + 2 * i, end);
+            }
+            i += 1;
+        }
+        Some(())
+    }
+}
+
+#[test]
+fn patched_keys_match_full_encoder() {
+    // A negative slot selects a private key. Include a private endpoint,
+    // run boundaries, a prefix that grows, disappears or becomes a tie,
+    // and variable keys whose entire body is absorbed by the prefix.
+    let check = |width: usize, keys: &[&[u8]], slots: &[i32], private: &[&[u8]]| {
+        let mut page = Vec::new();
+        encode_leaf_keys_len(width, keys, &mut page).unwrap();
+        page.extend_from_slice(&((page.len() + 2) as u16).to_be_bytes());
+        let dirs = super::parse_pax_leaf(&page, keys.len(), &LeafShape::plain(vec![])).unwrap();
+        let private_at = |i: usize| private[!slots[i] as usize];
+        let logical: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, &slot)| {
+                if slot < 0 {
+                    private_at(i)
+                } else {
+                    keys[slot as usize]
+                }
+            })
+            .collect();
+        let mut expected = Vec::new();
+        let valid = encode_leaf_keys_len(width, &logical, &mut expected).is_ok();
+        let mut patched = Vec::new();
+        assert_eq!(
+            dirs.patch_keys(&page, slots, private_at, &mut patched)
+                .is_some(),
+            valid
+        );
+        if valid {
+            assert_eq!(patched, expected);
+        }
+    };
+    let keys: &[&[u8]] = &[b"ab00", b"ab01", b"ab02", b"ab03", b"ab10", b"ab11"];
+    for width in [0, 4] {
+        check(width, keys, &[0, 1, 4, 5], &[]);
+        check(width, keys, &[0, 2, 3], &[]);
+        check(width, keys, &[0, 5], &[]);
+        check(width, keys, &[2], &[]);
+        check(width, keys, &[-1, 0, 1, 2, -2, 4], &[b"aa00", b"ab09"]);
+        check(width, keys, &[0, 1, -1, 4, 5], &[b"ab07"]);
+        check(width, keys, &[0, 1, -1, 4, 5], &[b"bad!"]);
+        check(width, keys, &[0, 1, -1, 4, 5], &[b"ab007"]);
+        check(width, keys, &[-1, 4, -2], &[b"ab00", b"ab09"]);
+        check(width, keys, &[-1, 4, -2], &[b"xy00", b"xy09"]);
+        check(width, keys, &[-1, -2], &[b"xy00", b"xy09"]);
+    }
+    let variable: &[&[u8]] = &[b"abc", b"abca", b"abcb", b"abccde", b"abcxy"];
+    check(0, variable, &[0, 1, 3, 4], &[]);
+    check(0, variable, &[0, 2, -1, 3, 4], &[b"abcbx"]);
+}
+
 /// Encode a lazy leaf from its page, or `None` when the full encoder must run.
 ///
 /// It applies when every record of the page and every row written since is stored all-inline (so
@@ -1054,9 +1182,15 @@ fn patch_leaf(
     if lz.same_rows {
         out.extend_from_slice(&payload[..dirs.col_dir]);
     } else {
-        let owned: Vec<Cow<'_, [u8]>> = (0..n).map(|i| node.key_at(i)).collect();
-        let keys: Vec<&[u8]> = owned.iter().map(|k| &**k).collect();
-        encode_leaf_keys(shape, &keys, &mut out).ok()?; // the full encoder reports it
+        if n == 0 || dirs.key_len != shape.key_len {
+            return None;
+        }
+        dirs.patch_keys(
+            payload,
+            &lz.at,
+            |i| node.keys[lz.private_slot(i)].as_slice(),
+            &mut out,
+        )?;
     }
     let dir = out.len();
     out.resize(dir + 2 * (k + 1), 0);

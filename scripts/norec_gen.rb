@@ -348,6 +348,7 @@
 #              Mix inserted and rewritten slots with a selective delete, then compare neighboring lists.
 #   gin_run_edits — append across signed bigint key boundaries, retag run endpoints and interiors,
 #              then empty a list. Compare covering GIN probes with scans and the generated keys.
+#   leaf_key_patch — compare edited primary keys with keys computed from an unindexed series.
 #   packed_array_delete — compare scattered deletes and range changes with fresh packed arrays.
 #   gin_mutation_scan — compare sequential mutations using integer predicates with wrapped predicates
 #              on an unindexed twin. Check surviving rows and postings across gaps and rebalances.
@@ -470,6 +471,7 @@ CORES = {
 DISK_SCENARIOS = {
   "gin_runs" => [{}],
   "gin_run_edits" => [{}],
+  "leaf_key_patch" => [{}],
   "packed_array_delete" => [{}],
   "gin_mutation_scan" => [{}],
   "gin_packed_update" => [{}],
@@ -771,6 +773,10 @@ GIN_RUN_EDITS_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_
                        query.logical_connectives query.order_by query.order_by_pk_scan query.set_returning
                        types.i64 types.array expr.arithmetic expr.coalesce cast.operator func.array
                        func.array_containment resource.cost_limit resource.query_memory].freeze
+LEAF_KEY_PATCH_REQ = %w[ddl.create_table ddl.primary_key dml.insert_select dml.delete query.select
+                        query.where_eq query.logical_connectives query.order_by query.order_by_pk_scan
+                        query.set_returning types.i64 types.text expr.arithmetic expr.case expr.text_concat
+                        cast.operator resource.cost_limit resource.query_memory].freeze
 PACKED_ARRAY_DELETE_REQ = %w[ddl.create_table ddl.primary_key dml.insert_select dml.delete query.select
                              query.where_eq query.logical_connectives query.order_by query.order_by_pk_scan
                              query.set_returning types.i64 types.array expr.arithmetic expr.case cast.operator
@@ -4917,6 +4923,50 @@ def gen_gin_runs(seed)
       out << "# max_cost: 1000000"
       q(out, "I", "SELECT id FROM packed WHERE #{col} @> '{#{tag}}'::bigint[] ORDER BY id", hits.map(&:to_s))
     end
+  end
+  out.join("\n") + "\n"
+end
+
+# Removing the two outliers lengthens a prefix. Insert some holes and an
+# outlier back, then shrink to one record where a prefix cannot save space.
+def gen_leaf_key_patch(seed)
+  rng = Random.new(seed)
+  stride = rng.rand(3..7)
+  base = rng.rand(1..10) * 256
+  stem = "tenant#{seed}/docs/"
+  out = header(seed, LEAF_KEY_PATCH_REQ, "Editing fixed and variable leaf keys")
+  write = lambda do |sql|
+    out << "# max_cost: 1000000"
+    out << "# max_query_memory_bytes: 4194304"
+    stmt(out, sql)
+  end
+  %w[bigint text].each do |type|
+    table = "keys_#{type}"
+    fixed = type == "bigint"
+    first, last = fixed ? [-1, 65536] : ["!", "z"]
+    key = fixed ? "#{base} + g" : "'#{stem}' || g::text"
+    expr = "CASE g WHEN 0 THEN '#{first}'::#{type} WHEN 81 THEN '#{last}'::#{type} ELSE #{key} END"
+    source = "SELECT #{expr} AS k, g FROM generate_series(0,81) AS g"
+    stmt(out, "CREATE TABLE #{table} (k #{type} PRIMARY KEY, id bigint)")
+    write.call("INSERT INTO #{table} #{source}")
+    keep = "g <> 0 AND g <> 81 AND g % #{stride} <> 0"
+    restore = "g = 81 OR g % #{stride * 2} = #{stride}"
+    check = lambda do |predicate, ids|
+      expected = ids.map do |id|
+        value = fixed ? base + id : "#{stem}#{id}"
+        [id == 81 ? last : value, id]
+      end.sort.flatten.map(&:to_s)
+      ["SELECT k, id FROM #{table} ORDER BY k", "#{source} WHERE #{predicate} ORDER BY k"].each do |sql|
+        out << "# max_cost: 1000000"
+        q(out, fixed ? "II" : "TI", sql, expected)
+      end
+    end
+    write.call("DELETE FROM #{table} WHERE id = 0 OR id = 81 OR id % #{stride} = 0")
+    check.call(keep, (1..80).reject { |i| i % stride == 0 })
+    write.call("INSERT INTO #{table} #{source} WHERE #{restore}")
+    check.call("(#{keep}) OR (#{restore})", (1..80).reject { |i| i % (2 * stride) == 0 } + [81])
+    write.call("DELETE FROM #{table} WHERE id <> 1")
+    check.call("g = 1", [1])
   end
   out.join("\n") + "\n"
 end
@@ -11496,6 +11546,7 @@ SCENARIOS = {
   "gin_skip" => method(:gen_gin_skip),
   "gin_runs" => method(:gen_gin_runs),
   "gin_run_edits" => method(:gen_gin_run_edits),
+  "leaf_key_patch" => method(:gen_leaf_key_patch),
   "packed_array_delete" => method(:gen_packed_array_delete),
   "gin_text" => method(:gen_gin_text),
   "gin_stats" => method(:gen_gin_stats),

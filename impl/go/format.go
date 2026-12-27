@@ -4059,49 +4059,52 @@ func encodeLeafPAXMemo(colTypes []colType, keyLen int, keys [][]byte, rows []sto
 	return out, nil
 }
 
+// appendLeafKeyHeader starts the key section for both full and patched leaves.
+func appendLeafKeyHeader(out []byte, keyLen int, prefix []byte) []byte {
+	flags := leafFlagsFor(keyLen)
+	if len(prefix) != 0 {
+		flags |= leafFlagPrefix
+	}
+	out = append(out, flags)
+	if keyLen > 0 {
+		out = appendU16(out, uint16(keyLen))
+	}
+	if len(prefix) != 0 {
+		out = appendU16(out, uint16(len(prefix)))
+		out = append(out, prefix...)
+	}
+	return out
+}
+
 // encodeLeafKeys is the head of a leaf payload (format.md "Leaf node"): the flags byte, the fixed key
 // length and the shared key prefix when the leaf has them, the key directory, and the key blob.
 func encodeLeafKeys(keyLen int, keys [][]byte) ([]byte, error) {
-	const dw = 2
 	n := len(keys)
-	flags := leafFlagsFor(keyLen)
-	out := []byte{flags}
-	appendDir := func(b []byte, v int) []byte {
-		if dw == 2 {
-			return append(b, byte(v>>8), byte(v))
-		}
-		return appendU32(b, uint32(v))
-	}
-	// key directory (N end offsets) + key blob. With a shared prefix, both hold suffixes.
-	kp := 0
-	if n >= 2 {
-		kp = leafPrefixLen(n, keys[0], keys[n-1])
-	}
-	if kp > 0 {
-		out[0] |= leafFlagPrefix
-	}
-	if flags&leafFlagFixedKey != 0 {
-		out = append(out, byte(keyLen>>8), byte(keyLen))
+	if keyLen > 0 {
 		for i := 0; i < n; i++ {
 			if len(keys[i]) != keyLen {
 				return nil, newError(DataCorrupted, "a key's length is not its tree's fixed key length")
 			}
 		}
 	}
+	var prefix []byte
+	if n >= 2 {
+		prefix = keys[0][:leafPrefixLen(n, keys[0], keys[n-1])]
+	}
+	kp := len(prefix)
 	if kp > 0 {
-		out = append(out, byte(kp>>8), byte(kp))
-		out = append(out, keys[0][:kp]...)
 		for i := 0; i < n; i++ {
-			if len(keys[i]) < kp || !bytes.Equal(keys[i][:kp], keys[0][:kp]) {
+			if !bytes.HasPrefix(keys[i], prefix) {
 				return nil, newError(DataCorrupted, "a leaf key does not share its leaf's key prefix")
 			}
 		}
 	}
-	if flags&leafFlagFixedKey == 0 {
+	out := appendLeafKeyHeader(nil, keyLen, prefix)
+	if keyLen == 0 {
 		off := 0
 		for i := 0; i < n; i++ {
 			off += len(keys[i]) - kp
-			out = appendDir(out, off)
+			out = appendU16(out, uint16(off))
 		}
 	}
 	for i := 0; i < n; i++ {

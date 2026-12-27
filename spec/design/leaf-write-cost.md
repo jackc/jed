@@ -1068,7 +1068,7 @@ Keep an untouched record's encoded key with its values on the packed page.
 The existing map from logical slots to original record numbers locates both.
 Search compares the stored prefix and suffix in place. The mutable vectors
 need private keys for inserted and replaced records only. Recover the full
-logical keys for serialization, splits, merges and detaching from the page.
+logical keys as needed for splits, merges and detaching from the page.
 For a leaf with only deletions, the surviving record numbers and weights
 suffice. Use the length of that map for cardinality, including at commit.
 While only replacing rows, a writer can keep compact private slots
@@ -1081,6 +1081,29 @@ a split or merge. A core can also use sparse arrays indexed by row.
 A page reference lasts as long as any borrowed record, including in an
 earlier writer generation. Nothing in this representation changes page
 contents, size decisions or the logical storage charges.
+
+### Patching the key section
+
+When the key set is unchanged, copy the original key section. Otherwise
+the writer can serialize the logical keys directly from the record map.
+Only the first and last logical keys and the new row count are needed
+to choose the canonical prefix ([Leaf node](../fileformat/format.md#leaf-node-page_type--2)).
+Write the usual flags, fixed width if applicable, prefix, optional end
+offsets and suffixes. A variable key can have an empty suffix. Its end
+offset is relative to the start of the **new** key blob.
+
+For each original record the logical key is the old prefix followed by
+its stored suffix. If the prefix survives, concatenate adjacent runs of
+stored suffixes directly. If it grows, check and skip the bytes absorbed
+from each suffix. If it shrinks or disappears, restore the missing prefix
+bytes before each suffix. Read private keys from their own slots. Keep
+the full encoder's width and prefix checks, including when an endpoint
+is private, and its checks on elided key columns. Fall back to the full
+encoder if the patch cannot prove its preconditions. Never overwrite a
+borrowed page or require a vector of expanded keys to serialize it.
+Scratch for this work is bounded by the page. The result must match the
+full encoder byte for byte with the same plan and logical charges under
+both cost ceilings.
 
 The bound of one whole slot array per offset column holds for any row
 values. Only the dictionary bound depends on proving that all surviving

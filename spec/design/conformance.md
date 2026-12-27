@@ -762,6 +762,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   the old posting list and check the surviving shared term. Covering
   probes and wrapped full scans must return the generated key lists
   in memory and on disk ([gin.md §§5.1–5.2](gin.md)).
+  **leaf_key_patch** — compare fixed and variable primary-key scans
+  with freshly generated rows after scattered deletes, changes to the
+  first and last keys, and interleaved inserts. Check the full ordered
+  key list after each commit, both in memory and on disk.
   **packed_array_delete** — compare surviving arrays after scattered
   deletes with a freshly built table of the same rows. Vary alignment,
   drop the extrema, cross the signed boundary, and preserve empty and

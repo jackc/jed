@@ -9,6 +9,67 @@ import (
 	"testing"
 )
 
+// Compare the patched key section with the full encoder on every deletion
+// subset. The variable page starts with an empty suffix. Mixed edits can
+// also shorten a prefix or remove it completely.
+func TestPatchLeafKeys(t *testing.T) {
+	for _, tc := range []struct {
+		width int
+		keys  []string
+	}{
+		{6, []string{"aa1000", "aa1001", "aa1003", "aa1004", "aa2000", "aa2001"}},
+		{0, []string{"aa", "aa1001", "aa1003", "aa100400", "aa2000", "aaz"}},
+	} {
+		keys := make([][]byte, len(tc.keys))
+		for i, key := range tc.keys {
+			keys[i] = []byte(key)
+		}
+		head, err := encodeLeafKeys(tc.width, keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page := appendU16(head, uint16(len(head)+2)) // zero-column directory
+		dirs, err := parsePaxLeaf(page, len(keys), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := &packedLeaf{n: len(keys), dirs: dirs}
+		check := func(slots []int32, private string) {
+			t.Helper()
+			node := &pnode{lazyBase: base, lazy: slots, keys: make([][]byte, len(slots))}
+			all := make([][]byte, len(slots))
+			for i, at := range slots {
+				if at < 0 {
+					node.keys[i] = []byte(private)
+					all[i] = node.keys[i]
+				} else {
+					all[i] = keys[at]
+				}
+			}
+			want, err := encodeLeafKeys(tc.width, all)
+			got, ok := node.patchLeafKeys(tc.width)
+			if ok != (err == nil) || !bytes.Equal(got, want) {
+				t.Fatalf("width %d slots %v private %q: got %x (%t), want %x (%v)", tc.width, slots, private, got, ok, want, err)
+			}
+		}
+		for mask := 1; mask < 1<<len(keys); mask++ {
+			var slots []int32
+			for i := range keys {
+				if mask&(1<<i) != 0 {
+					slots = append(slots, int32(i))
+				}
+			}
+			check(slots, "")
+		}
+		check([]int32{0, 1, -1, 2, 4, 5}, "aa1002")
+		check([]int32{-1, 2, 3}, "aa1002")
+		check([]int32{0, 1, 4, -1}, "ab1002")
+		check([]int32{-1, 1, 2, 3}, "001002")
+		check([]int32{1, -1, 2}, "bb1002")  // invalid private prefix
+		check([]int32{1, -1, 2}, "aa1002x") // wrong fixed width
+	}
+}
+
 // lazyWorkload runs a write workload against a file-backed database, committing between statements
 // so the leaves it touches are clean packed pages, and returns a transcript of every query result
 // and the file's bytes after a final reopen.

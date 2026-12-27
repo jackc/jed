@@ -4321,6 +4321,35 @@ function encodeLeafKeys(keyLen: number, keys: Uint8Array[]): Uint8Array {
   }
   let storedKeyBytes = 0;
   for (let i = 0; i < n; i++) storedKeyBytes += keys[i]!.length - kp;
+  const out = leafKeyBuffer(keyLen, n, kp, keys[0], storedKeyBytes);
+  let o = out.length - storedKeyBytes;
+  if (!fixedKey) {
+    let dir = o - 2 * n;
+    let off = 0;
+    for (let i = 0; i < n; i++) {
+      off += keys[i]!.length - kp;
+      out[dir++] = off >>> 8;
+      out[dir++] = off;
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    // A byte loop: a stored key is often a byte or two, where a subarray and set cost far more.
+    const key = keys[i]!;
+    for (let b = kp; b < key.length; b++) out[o++] = key[b]!;
+  }
+  return out;
+}
+
+// The full and patch encoders share the flags, width and prefix. Each
+// fills its own suffix blob and, for variable keys, the directory before it.
+function leafKeyBuffer(
+  keyLen: number,
+  n: number,
+  kp: number,
+  first: Uint8Array | undefined,
+  storedKeyBytes: number,
+): Uint8Array {
+  const fixedKey = keyLen > 0;
   const out = new Uint8Array(1 + (fixedKey ? 2 : 2 * n) + (kp > 0 ? 2 + kp : 0) + storedKeyBytes);
   let o = 0;
   const u16 = (x: number): void => {
@@ -4332,20 +4361,87 @@ function encodeLeafKeys(keyLen: number, keys: Uint8Array[]): Uint8Array {
   if (fixedKey) u16(keyLen);
   if (kp > 0) {
     u16(kp);
-    out.set(keys[0]!.subarray(0, kp), o);
-    o += kp;
+    out.set(first!.subarray(0, kp), o);
   }
-  if (!fixedKey) {
-    let off = 0;
-    for (let i = 0; i < n; i++) {
-      off += keys[i]!.length - kp;
-      u16(off);
+  return out;
+}
+
+// Only the two endpoints need full keys to determine the canonical prefix.
+// Original slots can then contribute their stored suffixes directly. Exported
+// for byte comparisons with the full encoder (leaf_keys.test.ts).
+export function patchLeafKeys(
+  payload: Uint8Array,
+  d: PaxDirs,
+  slots: number[],
+  keys: Uint8Array[],
+): Uint8Array | null {
+  const n = slots.length;
+  const keyLen = d.keyLen;
+  const endpoint = (i: number) => (slots[i]! < 0 ? keys[i]! : paxKey(payload, d, slots[i]!));
+  const first = n >= 2 ? endpoint(0) : EMPTY_BYTES;
+  const kp = n >= 2 ? leafPrefixLen(n, first, endpoint(n - 1)) : 0;
+  const prefix = d.prefix ?? EMPTY_BYTES;
+  const old = prefix.length;
+  // A private first key may supply the new prefix. All originals share
+  // these bytes so they need checking only once.
+  for (let b = 0; b < Math.min(kp, old); b++) {
+    if (first[b] !== prefix[b]) {
+      if (slots.some((slot) => slot >= 0)) return null;
+      break;
     }
   }
-  for (let i = 0; i < n; i++) {
-    // A byte loop: a stored key is often a byte or two, where a subarray and set cost far more.
-    const key = keys[i]!;
-    for (let b = kp; b < key.length; b++) out[o++] = key[b]!;
+  let size = 0;
+  if (keyLen === 0) {
+    for (let i = 0; i < n; i++) {
+      const at = slots[i]!;
+      const width = at < 0 ? keys[i]!.length : paxKeyLen(payload, d, at);
+      if (width < kp) return null;
+      size += width - kp;
+    }
+  } else {
+    if (kp >= keyLen) return null;
+    size = n * (keyLen - kp);
+  }
+  if (size > 0xffff) return null;
+  const out = leafKeyBuffer(keyLen, n, kp, first, size);
+  const blob = out.length - size;
+  let o = blob;
+  let dir = blob - 2 * n;
+  const end = (off: number): void => {
+    out[dir++] = off >>> 8;
+    out[dir++] = off;
+  };
+  for (let i = 0; i < n; ) {
+    const at = slots[i]!;
+    if (at < 0) {
+      const key = keys[i]!;
+      if (keyLen > 0 && key.length !== keyLen) return null;
+      for (let b = 0; b < kp; b++) if (key[b] !== first[b]) return null;
+      for (let b = kp; b < key.length; b++) out[o++] = key[b]!;
+    } else if (kp === old) {
+      // One copy per surviving run, even when holes shift the suffixes.
+      const lo = paxSuffixLo(payload, d, at);
+      let j = i + 1;
+      while (j < n && slots[j] === at + (j - i)) j++;
+      const hi = paxSuffixHi(payload, d, slots[j - 1]!);
+      if (keyLen === 0) {
+        for (let k = i; k < j; k++) end(o - blob + paxSuffixHi(payload, d, slots[k]!) - lo);
+      }
+      out.set(payload.subarray(lo, hi), o);
+      o += hi - lo;
+      i = j;
+      continue;
+    } else {
+      // Restore bytes dropped by a shorter prefix, or check and skip
+      // bytes newly covered by a longer one.
+      let lo = paxSuffixLo(payload, d, at);
+      const hi = paxSuffixHi(payload, d, at);
+      for (let b = kp; b < old; b++) out[o++] = prefix[b]!;
+      for (let b = old; b < kp; b++) if (lo >= hi || payload[lo++] !== first[b]) return null;
+      while (lo < hi) out[o++] = payload[lo++]!;
+    }
+    if (keyLen === 0) end(o - blob);
+    i++;
   }
   return out;
 }
@@ -4901,13 +4997,13 @@ function patchLeaf(
     }
     regions[c] = varRegion(ty, rows, vb);
   }
-  // The key section: the page's while the keys are, else built from the keys.
-  let head: Uint8Array;
+  let head: Uint8Array | null;
   if (same) {
     head = payload.subarray(0, d.colDir);
   } else {
     try {
-      head = encodeLeafKeys(keyLen, keyViews(n));
+      head = patchLeafKeys(payload, d, lazy, n.keys);
+      if (head === null) return null;
     } catch {
       return null; // the full encoder reports it
     }

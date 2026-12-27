@@ -1194,14 +1194,9 @@ func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chain
 		regions[c] = encodeRegion(ty, rows, vb, nulls)
 	}
 	// The key section, a new column directory, then each region.
-	var out []byte
-	if n.sameRows {
-		out = append(make([]byte, 0, len(l.payload)), l.payload[:l.keyStored]...)
-	} else {
-		var err error
-		if out, err = encodeLeafKeys(keyLen, n.keyViews()); err != nil {
-			return nil, false // the full encoder reports it
-		}
+	out, ok := n.patchLeafKeys(keyLen)
+	if !ok {
+		return nil, false // the full encoder reports it
 	}
 	// A column with no new region keeps the page's: unchanged, or not stored at all.
 	extent := func(c int) (int, int) {
@@ -1228,6 +1223,93 @@ func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chain
 			lo, hi := extent(c)
 			out = append(out, l.payload[lo:hi]...)
 		}
+	}
+	return out, true
+}
+
+// patchLeafKeys writes directly from the closed slot map. Only the two
+// endpoints need their full keys to choose the new prefix.
+func (n *pnode) patchLeafKeys(keyLen int) ([]byte, bool) {
+	l := n.lazyBase.dirs
+	if l.keyLen != keyLen {
+		return nil, false
+	}
+	out := make([]byte, 0, len(l.payload))
+	if n.sameRows {
+		return append(out, l.payload[:l.keyStored]...), true
+	}
+	slots := n.lazy
+	var prefix []byte
+	if len(slots) >= 2 {
+		first := n.keyAt(0)
+		prefix = first[:leafPrefixLen(len(slots), first, n.keyAt(len(slots)-1))]
+	}
+	out = appendLeafKeyHeader(out, keyLen, prefix)
+	dir := len(out)
+	if keyLen == 0 {
+		out = append(out, make([]byte, 2*len(slots))...)
+	}
+	blob := len(out)
+	setEnd := func(i, end int) {
+		at := dir + 2*i
+		out[at], out[at+1] = byte(end>>8), byte(end)
+	}
+
+	// Original keys all start with the page prefix. A shorter new prefix
+	// restores bytes to each suffix, a longer one absorbs and checks them.
+	old := l.keyPrefix
+	common := min(len(old), len(prefix))
+	compatible := bytes.Equal(old[:common], prefix[:common])
+	restore, trim := old[common:], prefix[common:]
+	for i := 0; i < len(slots); {
+		at := int(slots[i])
+		switch {
+		case at < 0:
+			key := n.keys[n.privateSlot(i)]
+			if (keyLen > 0 && len(key) != keyLen) || !bytes.HasPrefix(key, prefix) {
+				return nil, false
+			}
+			out = append(out, key[len(prefix):]...)
+		case !compatible:
+			return nil, false
+		case len(old) != len(prefix):
+			suffix := l.suffix(at)
+			if !bytes.HasPrefix(suffix, trim) {
+				return nil, false
+			}
+			out = append(out, restore...)
+			out = append(out, suffix[len(trim):]...)
+		default:
+			// Unchanged prefix. Copy one span per contiguous run, shifting
+			// variable ends by the difference between the two blob positions.
+			first := i
+			i++
+			for i < len(slots) && slots[i] == slots[i-1]+1 {
+				i++
+			}
+			if keyLen > 0 {
+				width := keyLen - len(prefix)
+				end := int(slots[i-1]) + 1
+				out = append(out, l.keyBlob[at*width:end*width]...)
+			} else {
+				start := 0
+				if at > 0 {
+					start = int(paxDirEnd(l.keyEnd, at-1, 2))
+				}
+				delta := len(out) - blob - start
+				end := start
+				for j := first; j < i; j++ {
+					end = int(paxDirEnd(l.keyEnd, int(slots[j]), 2))
+					setEnd(j, end+delta)
+				}
+				out = append(out, l.keyBlob[start:end]...)
+			}
+			continue
+		}
+		if keyLen == 0 {
+			setEnd(i, len(out)-blob)
+		}
+		i++
 	}
 	return out, true
 }

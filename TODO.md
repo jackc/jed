@@ -144,6 +144,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Buffer packed array writes and compact surviving bit ranges during
     deletes. Track statement and durable commit times separately with
     `mise run bench:mutations`.
+  - [x] Patch leaf key sections from original suffixes and private slots,
+    preserving the canonical prefix without expanding every key.
   - [ ] _decide (maintainer):_ add `jsonb_path_ops` for `@>`, `@?` and `@@`. Key elements already
     accept named host opclasses ([host-types.md §7.3–7.4](spec/design/host-types.md)). Built-in
     GIN still infers the class from the type. Persist the choice for `jsonb` keys, specify
