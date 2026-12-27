@@ -62,16 +62,16 @@ cd ../jed-feature-x
 mise run dev:init && mise run dev
 ```
 
-**Always copy `mise.local.toml`.** It holds this host's settings, such as `JED_JOBS` (§4). It is
-gitignored, so `git worktree add` leaves it behind, and without it the gate runs with no limit. In a
-worktree that something else created, copy it from the main checkout before running any task:
+**If the main checkout has `mise.local.toml`, each worktree needs a copy.** It holds this host's
+settings, such as `JED_JOBS` (§4). Git ignores it, so `git worktree add` leaves it behind.
+Claude Code and [Codex desktop](https://developers.openai.com/codex/app/worktrees/#copy-ignored-local-files-into-managed-worktrees)
+use `.worktreeinclude` to copy it automatically. Codex does this only for local managed worktrees
+and skips symlinks. Before running any task in a worktree, copy the file if it's missing:
 
 ```sh
 main="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
 [ -f mise.local.toml ] || [ ! -f "$main/mise.local.toml" ] || cp "$main/mise.local.toml" .
 ```
-
-`.worktreeinclude` lists the file so that Claude Code copies it into the worktrees it creates.
 
 Both checkouts can run simultaneously: different ports, independent database state, independent
 process-compose instances. `mise run dev:ports` prints the allocation.
