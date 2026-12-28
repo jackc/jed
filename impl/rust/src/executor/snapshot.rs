@@ -99,11 +99,8 @@ impl Snapshot {
         &self,
         table: &str,
         column: usize,
-    ) -> Option<&ColumnStatistics> {
-        self.statistics
-            .get(table)
-            .and_then(|columns| columns.get(&column))
-            .map(|statistics| &**statistics)
+    ) -> Option<&std::sync::Arc<ColumnStatistics>> {
+        self.statistics.get(table)?.get(&column)
     }
 
     pub(crate) fn column_statistics_mut(

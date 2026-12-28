@@ -21,12 +21,14 @@ enum Frame {
     Probe {
         sensitive: bool,
         null_read: bool,
+        statistics: StatisticsScratch,
         /// Every type a `$N` was given during this frame (the EXPLAIN typing pass reads it).
         types: Vec<Option<ColType>>,
     },
     Custom {
         values: Vec<Value>,
         reuse: Observation,
+        statistics: StatisticsScratch,
         /// A restarted statement adopts this frame at its own `begin` instead of probing again.
         adopt: bool,
     },
@@ -34,6 +36,32 @@ enum Frame {
 
 thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Only scale immutable facts here. Parameter reads and catalog lookups
+/// happen outside the frame borrow. A nested plan owns its own scratch.
+pub(super) fn with_statistics<T>(f: impl FnOnce(Option<&mut StatisticsScratch>) -> T) -> T {
+    FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        f(frames.last_mut().map(|frame| match frame {
+            Frame::Probe { statistics, .. } | Frame::Custom { statistics, .. } => statistics,
+        }))
+    })
+}
+
+/// Check this before logical rewrites. A value read during resolution
+/// (e.g. a LIMIT parameter) requires resolving again for each custom miss.
+pub(super) fn probe_value_blind() -> bool {
+    FRAMES.with(|frames| {
+        matches!(
+            frames.borrow().last(),
+            Some(Frame::Probe {
+                sensitive: false,
+                null_read: false,
+                ..
+            })
+        )
+    })
 }
 
 /// A parameterized plan request needs a bound inventory. Keep the probe
@@ -141,6 +169,7 @@ pub(crate) fn frame_mark() -> Option<FrameMark> {
             sensitive,
             null_read,
             types,
+            ..
         }) => Some(FrameMark {
             sensitive: *sensitive,
             null_read: *null_read,
@@ -157,6 +186,7 @@ pub(crate) fn frame_rewind(m: &FrameMark) {
             sensitive,
             null_read,
             types,
+            ..
         }) = frames.borrow_mut().last_mut()
         {
             *sensitive = m.sensitive;
@@ -198,6 +228,7 @@ fn custom_frame(bound: &[Value], adopt: bool) -> Frame {
     Frame::Custom {
         values: bound.to_vec(),
         reuse: Observation::Exact,
+        statistics: StatisticsScratch::default(),
         adopt,
     }
 }
@@ -221,6 +252,7 @@ pub(crate) fn begin() -> Planning {
             sensitive: false,
             null_read: false,
             types: Vec::new(),
+            statistics: StatisticsScratch::default(),
         });
         Planning {
             depth: frames.len(),

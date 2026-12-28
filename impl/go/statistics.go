@@ -145,7 +145,8 @@ type columnPopulation struct {
 
 type currentColumnStatistics struct {
 	columnPopulation
-	mcv []currentStatisticsMCV
+	mcv      []currentStatisticsMCV
+	residual int64 // Non-NULL rows left after scaling and capping all MCVs.
 	// histogram shares the snapshot's immutable fact, like the MCV keys.
 	histogram []statisticsValue
 	// interpolates reports whether the column type interpolates within a bucket (statistics.md §6.2).
@@ -289,21 +290,36 @@ func statisticsScale(n, numerator, denominator int64) int64 {
 	if n <= 0 || numerator <= 0 || denominator <= 0 {
 		return 0
 	}
+	if n == denominator {
+		return numerator
+	}
 	return scaleEstimateCeil(n, estimatorFraction{numerator: numerator, denominator: denominator})
 }
 
-func (db *engine) currentColumnPopulation(rel scopeRel, column int) (columnPopulation, *columnStatistics) {
+func (db *engine) columnFacts(rel scopeRel, column int) (*columnStatistics, int64) {
 	fact := db.columnStatisticsScoped(rel.db, rel.table.Name, column)
 	if fact == nil {
-		return columnPopulation{}, nil
+		return nil, 0
 	}
 	rows, known := db.lkpStoreScoped(rel.db, rel.table.Name).Count()
 	if !known {
 		rows = 0
 	}
 	if fact.AnalyzedRows == 0 && rows != 0 {
+		return nil, 0
+	}
+	return fact, rows
+}
+
+func (db *engine) currentColumnPopulation(rel scopeRel, column int) (columnPopulation, *columnStatistics) {
+	fact, rows := db.columnFacts(rel, column)
+	if fact == nil {
 		return columnPopulation{}, nil
 	}
+	return scaleColumnPopulation(fact, rows), fact
+}
+
+func scaleColumnPopulation(fact *columnStatistics, rows int64) columnPopulation {
 	nullRows := int64(0)
 	if fact.AnalyzedRows != 0 {
 		nullRows = statisticsScale(rows, fact.NullCount, fact.AnalyzedRows)
@@ -339,14 +355,31 @@ func (db *engine) currentColumnPopulation(rel scopeRel, column int) (columnPopul
 		}
 		averageWidth = &width
 	}
-	return columnPopulation{rows: rows, nullRows: nullRows, nonnullRows: nonnullRows, ndv: ndv, averageWidth: averageWidth}, fact
+	return columnPopulation{rows: rows, nullRows: nullRows, nonnullRows: nonnullRows, ndv: ndv, averageWidth: averageWidth}
+}
+
+// Reuse scaled facts, never a comparison result. A column's immutable
+// ANALYZE record and current population identify the scale calculation.
+type scaledColumn struct {
+	fact    *columnStatistics
+	current *currentColumnStatistics
 }
 
 func (db *engine) currentColumnStatistics(rel scopeRel, column int) *currentColumnStatistics {
-	population, fact := db.currentColumnPopulation(rel, column)
+	fact, rows := db.columnFacts(rel, column)
 	if fact == nil {
 		return nil
 	}
+	interpolates := statisticsInterpolates(rel.table.Columns[column].Type)
+	frame := db.currentPlanFrame()
+	if frame != nil {
+		for _, cached := range frame.statistics {
+			if cached.fact == fact && cached.current.rows == rows && cached.current.interpolates == interpolates {
+				return cached.current
+			}
+		}
+	}
+	population := scaleColumnPopulation(fact, rows)
 	remaining := population.nonnullRows
 	mcv := make([]currentStatisticsMCV, 0, len(fact.MCV))
 	var sampledMCVRows uint64
@@ -361,13 +394,17 @@ func (db *engine) currentColumnStatistics(rel scopeRel, column int) *currentColu
 		mcv = append(mcv, currentStatisticsMCV{key: entry.Value.Key, rows: scaled})
 		sampledMCVRows += uint64(entry.Frequency)
 	}
-	return &currentColumnStatistics{
+	current := &currentColumnStatistics{
 		columnPopulation: population,
-		mcv:              mcv, histogram: fact.Histogram,
-		interpolates: statisticsInterpolates(rel.table.Columns[column].Type),
+		residual:         remaining, mcv: mcv, histogram: fact.Histogram,
+		interpolates: interpolates,
 		completeMCV: !fact.Stale && int64(fact.SampleRows) == fact.AnalyzedRows &&
 			sampledMCVRows == uint64(fact.SampleNonNullRows),
 	}
+	if frame != nil && len(frame.statistics) < 16 {
+		frame.statistics = append(frame.statistics, scaledColumn{fact, current})
+	}
+	return current
 }
 
 // ginTermEstimate is a GIN-served predicate's estimate from term statistics (statistics.md §6.1):
@@ -780,18 +817,11 @@ func statisticsEqualityRows(current *currentColumnStatistics, probe statisticsPr
 	if current.completeMCV {
 		return 0
 	}
-	mcvRows := int64(0)
-	for _, entry := range current.mcv {
-		mcvRows = satEstimateAdd(mcvRows, entry.rows)
-	}
-	if mcvRows > current.nonnullRows {
-		mcvRows = current.nonnullRows
-	}
 	remainingNDV := int64(1)
 	if current.ndv != nil && *current.ndv-int64(len(current.mcv)) > remainingNDV {
 		remainingNDV = *current.ndv - int64(len(current.mcv))
 	}
-	return statisticsScale(current.nonnullRows-mcvRows, 1, remainingNDV)
+	return statisticsScale(current.residual, 1, remainingNDV)
 }
 
 func statisticsKeySatisfies(order int, op binaryOp) bool {
@@ -824,17 +854,13 @@ func statisticsLessRows(current *currentColumnStatistics, probe statisticsProbe,
 	if inclusive {
 		op = opLe
 	}
-	mcvRows, allMCVRows := int64(0), int64(0)
+	mcvRows := int64(0)
 	for _, entry := range current.mcv {
-		allMCVRows = satEstimateAdd(allMCVRows, entry.rows)
 		if statisticsKeySatisfies(bytes.Compare(entry.key, key), op) {
 			mcvRows = satEstimateAdd(mcvRows, entry.rows)
 		}
 	}
-	if allMCVRows > current.nonnullRows {
-		allMCVRows = current.nonnullRows
-	}
-	residual := current.nonnullRows - allMCVRows
+	residual := current.residual
 	histogramRows := int64(0)
 	if len(current.histogram) >= 2 {
 		histogramRows = statisticsHistogramRows(current, residual, statisticsHistogramCDF(current, probe, inclusive))
@@ -872,18 +898,14 @@ func statisticsPairedRows(current *currentColumnStatistics, lower statisticsProb
 	if lower.beyond != 0 || upper.beyond != 0 {
 		return min64(statisticsComparisonRows(current, lowerOp, lower), statisticsComparisonRows(current, upperOp, upper))
 	}
-	mcvRows, allMCVRows := int64(0), int64(0)
+	mcvRows := int64(0)
 	for _, entry := range current.mcv {
-		allMCVRows = satEstimateAdd(allMCVRows, entry.rows)
 		if statisticsKeySatisfies(bytes.Compare(entry.key, lower.key), lowerOp) &&
 			statisticsKeySatisfies(bytes.Compare(entry.key, upper.key), upperOp) {
 			mcvRows = satEstimateAdd(mcvRows, entry.rows)
 		}
 	}
-	if allMCVRows > current.nonnullRows {
-		allMCVRows = current.nonnullRows
-	}
-	residual := current.nonnullRows - allMCVRows
+	residual := current.residual
 	histogramRows := int64(0)
 	if len(current.histogram) >= 2 {
 		span := statisticsHistogramCDF(current, upper, upperOp == opLe) -

@@ -2193,6 +2193,8 @@ export class ParamTypes {
   // Only a parameterless prepared scan can defer the subquery exclusion.
   // Each resolved body must later match a reusable correlated WHERE probe.
   scanSubqueries?: QueryPlan[];
+  // A prepared probe can capture its root at the resolution/rewrite boundary.
+  onScanResolved?: (sel: Select, plan: SelectPlan) => void;
   // Dependencies accumulate recursively at operation resolution (index-dependencies.md).
   // Session timezone, clock, entropy, sequences, host session bindings, and runtime text-to-date
   // inputs make a persisted expression nonimmutable (42P17). This is separate from plan

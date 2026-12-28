@@ -244,6 +244,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   with equivalent literals and preserve cast errors.
 - [x] Reuse prepared custom plans across integer bindings with proven equivalent
   [frequency observations](spec/design/estimator.md#61-parameter-sensitive-plans).
+- [x] Reuse immutable resolution on [custom-plan misses](spec/design/estimator.md#61-parameter-sensitive-plans)
+  and share scaled statistics and candidate inventories within a planning pass.
 - [x] Compare [grouping before dimension joins](spec/design/planner.md#costed-grouping-before-primary-key-joins)
   for grouped counts and use covering or batched index reads inside joins.
 - [x] Batch multiple exact sums, reduce page copies, skip proven integer PK

@@ -49,12 +49,12 @@ func (db *engine) optimizeSelect(plan *selectPlan, rels []scopeRel, replay *plan
 }
 
 func (db *engine) optimizeSelectRules(plan *selectPlan, rels []scopeRel, replay *planReplay) {
-	db.ruleScanBounds(plan, rels)
+	access := db.ruleScanBounds(plan, rels)
 	db.ruleIndexNestedLoop(plan, rels)
 	db.ruleHashJoin(plan, rels)
 	db.ruleOrderByPkScan(plan, rels)
 	db.ruleOrderByIndexScan(plan, rels)
-	db.ruleCostedSingleRelationPipeline(plan, rels, replay)
+	db.ruleCostedSingleRelationPipeline(plan, rels, replay, access)
 	db.ruleCostedTwoRelationJoin(plan, rels, replay)
 	db.ruleCostedNWayJoin(plan, rels, replay)
 	db.ruleJoinPkOrdered(plan, rels)
@@ -300,7 +300,9 @@ func inventoryJoinScanCandidates(plan *selectPlan, rel scopeRel, db *engine) []s
 // a non-NULL conjunct in WHERE eliminates that relation's NULL-extended rows, so bounding it
 // cannot drop a surviving row. relBounds is allocated even with no WHERE (the executor indexes
 // it per relation); a CTE relation needs no skip here — detectScanBound returns nil for it.
-func (db *engine) ruleScanBounds(plan *selectPlan, rels []scopeRel) {
+// A single-relation pipeline ranks the same legal paths with ordering
+// and LIMIT. Pass the inventory along within this binding only.
+func (db *engine) ruleScanBounds(plan *selectPlan, rels []scopeRel) []scanCandidate {
 	plan.phys.relBounds = make([]*scanBound, len(rels))
 	plan.phys.relEstimates = make([][]candidateEstimate, len(rels))
 	for i, rel := range rels {
@@ -319,10 +321,11 @@ func (db *engine) ruleScanBounds(plan *selectPlan, rels []scopeRel) {
 		legacy := selectLegacyScanCandidate(candidates)
 		if len(rels) == 1 {
 			plan.phys.relBounds[i] = selectCostedScanCandidate(candidates, plan.phys.relEstimates[i], legacy)
-		} else {
-			plan.phys.relBounds[i] = legacy
+			return candidates
 		}
+		plan.phys.relBounds[i] = legacy
 	}
+	return nil
 }
 
 // singleRelationPipelineCandidate is P6b's complete physical choice for one base relation. Its
@@ -341,7 +344,7 @@ type singleRelationPipelineCandidate struct {
 // adds missing order-only B-tree top-N walks, and selects the minimum cumulative scheduled estimate
 // through LIMIT/OFFSET. Sort bookkeeping remains unmetered: an incompatible order simply leaves the
 // ordinary blocking Sort in the trial plan. Exact ties retain canonical access-kind/name order.
-func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scopeRel, replay *planReplay) {
+func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scopeRel, replay *planReplay, access []scanCandidate) {
 	if len(rels) != 1 || len(plan.rels) != 1 || plan.rels[0].srf != nil || plan.rels[0].cte != nil ||
 		plan.rels[0].derived != nil {
 		return
@@ -353,7 +356,6 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 			return
 		}
 	}
-	access := inventorySingleRelationCandidates(plan.accessPredicate(), rel, db)
 	if len(access) == 0 {
 		return
 	}

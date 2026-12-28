@@ -1468,6 +1468,10 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	}
 	pruneDependentGroupKeys(plan, explicitKeys)
 	plan.relMasks = computeRelMasks(plan)
+	if ptypes.templateSource == sel && parent == nil && len(ctes) == 0 && len(pushed) == 0 &&
+		!shaping && !ptypes.uncacheable && sel.request == nil && db.viewTrace == nil {
+		ptypes.logical = resolvedScanInput(plan, db.currentPlanFrame())
+	}
 	// ——— Stage 2: logical rewrite rules (spec/design/planner.md §3) ———
 	// The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
 	// foldUncorrelatedInPlan is NOT a planner rewrite — it executes subqueries and needs bound
@@ -1514,11 +1518,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		}
 		replay = &planReplay{request: sel.request}
 	}
-	db.optimizeSelect(plan, s.rels, replay)
-	placePairFilter(plan)
-	if exactPKMembership(plan) {
-		plan.filter = nil
-	}
+	db.selectAccessPaths(plan, s.rels, replay)
 	if plan.isAgg && parent == nil && len(ctes) == 0 && len(ptypes.types) == 0 &&
 		len(pushed) == 0 && replay == nil && db.viewTrace == nil {
 		plan = db.groupBeforeJoin(sel, plan, s.rels, tableRefs)
@@ -1529,6 +1529,14 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		}
 	}
 	return plan, nil
+}
+
+func (db *engine) selectAccessPaths(plan *selectPlan, rels []scopeRel, replay *planReplay) {
+	db.optimizeSelect(plan, rels, replay)
+	placePairFilter(plan)
+	if exactPKMembership(plan) {
+		plan.filter = nil
+	}
 }
 
 // planBodyFirst runs f, the first planning of a derived body: as its shape when shape (planner.md

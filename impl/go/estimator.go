@@ -2750,10 +2750,7 @@ type bucketPartition struct {
 
 func splitBuckets(parts []bucketPartition, buckets int64, st *currentColumnStatistics) []bucketPartition {
 	if st != nil && len(parts) < cap(parts) && len(st.mcv) > 0 && int64(len(st.mcv)) < buckets {
-		var common int64
-		for _, m := range st.mcv {
-			common += m.rows
-		}
+		common := st.nonnullRows - st.residual
 		if common > 0 && common < st.rows {
 			n := int64(len(st.mcv))
 			for i, p := range parts {

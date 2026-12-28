@@ -379,3 +379,77 @@ func TestCustomPlanFrequencyReuse(t *testing.T) {
 		}
 	}
 }
+
+// Compare the complete captured plan on misses, including a first observation
+// of a plan cached by a session with instrumentation off.
+func TestCustomPlanResolvedScan(t *testing.T) {
+	t.Parallel()
+	db := memDB()
+	s := mustSession(db, SessionOptions{MaxCost: 250000000, LifetimeMaxCost: 1000000000, CapturePlan: true, CapturePaths: true})
+	seedItems(t, s)
+	mustExec(t, s, "CREATE INDEX items_high ON items (cat, id) WHERE cat >= 50")
+	stmt, err := s.Prepare("SELECT a.id FROM items AS a WHERE a.cat = $1 AND a.id < $2 AND a.id > 5 ORDER BY a.id DESC LIMIT 20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := mustSession(db, SessionOptions{MaxCost: 250000000, LifetimeMaxCost: 1000000000})
+	drainValues(t, plain, stmt, &stmt.sc, IntValue(1), IntValue(700))
+	entry := stmt.sc.p.Load()
+	if entry == nil || entry.logical == nil || entry.logical.pushdown != nil || entry.logical.phys.relBounds != nil {
+		t.Fatal("expected the pre-rewrite input")
+	}
+	run := func(sc *stmtCache, args []Value) ([][]Value, ExecutionStats) {
+		t.Helper()
+		rows, err := s.queryStmt(stmt.ast, args, sc, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out [][]Value
+		for rows.Next() {
+			out = append(out, append([]Value(nil), rows.Row()...))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out, rows.Stats()
+	}
+	for i, args := range [][]Value{
+		{IntValue(1), IntValue(700)},
+		{IntValue(70), IntValue(80)},
+		{NullValue(), IntValue(500)},
+		{IntValue(1), IntValue(2)},
+		{IntValue(1), NullValue()},
+		{IntValue(1), IntValue(600)},
+		{IntValue(90), IntValue(700)},
+		{IntValue(1), IntValue(75)},
+	} {
+		if i == 6 {
+			mustExec(t, s, "ANALYZE items")
+		}
+		want, stats := run(nil, args)
+		got, observed := run(&stmt.sc, args)
+		if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(stats, observed) {
+			t.Fatalf("binding %d differs from fresh planning: got %v %+v, want %v %+v", i, got, observed, want, stats)
+		}
+		if (stmt.sc.p.Load() == entry) != (i < 6) {
+			t.Fatalf("unexpected cache invalidation at binding %d", i)
+		}
+	}
+}
+
+func TestCustomPlanResolutionDependsOnRowCount(t *testing.T) {
+	t.Parallel()
+	s := mustSession(memDB(), SessionOptions{MaxCost: 250000000, LifetimeMaxCost: 1000000000})
+	seedItems(t, s)
+	stmt, err := s.Prepare("SELECT id FROM items WHERE cat = $1 ORDER BY id LIMIT $2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int64{1, 9, 0} {
+		rows, _ := drainValues(t, s, stmt, &stmt.sc, IntValue(1), IntValue(limit))
+		if int64(len(rows)) != limit || stmt.sc.p.Load().logical != nil {
+			t.Fatalf("LIMIT %d returned %d rows", limit, len(rows))
+		}
+	}
+}

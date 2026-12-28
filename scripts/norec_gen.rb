@@ -38,6 +38,8 @@
 #   cost_plan — competing usable B-tree predicates give the lower-name range candidate a higher
 #              estimate than the higher-name equality candidate; wrapping both columns in `+ 0`
 #              defeats both bounds. P6a's cost-selected result and the full scan must agree.
+#   parameter_ranges — vary the equality key and both range endpoints over competing indexes.
+#              Each bound top-N must match a literal query with the access and order keys wrapped.
 #   cost_plan_p6b — mixed GIN/GiST/B-tree predicates, PK/index interval sets, and an order-only
 #              top-N compare P6b's whole-pipeline winner with a deliberately non-accelerated form.
 #   cost_plan_p7 — reverse-orientation INL, hash-vs-nested algorithm selection, and selected-outer
@@ -1818,6 +1820,36 @@ def gen_cost_plan(seed)
   out << "# +0 defeats both access predicates and full-scans — MUST match"
   q(out, "I", "SELECT id FROM t WHERE a + 0 > #{lo} AND b + 0 = #{target} ORDER BY id", expected)
 
+  out.join("\n") + "\n"
+end
+
+# --- scenario: custom plans for competing equality and range predicates -----------------------
+def gen_parameter_ranges(seed)
+  rng = Random.new(seed)
+  req = COST_PLAN_REQ + %w[maintenance.analyze harness.params query.order_by_expr query.limit
+                           query.order_by_index_scan query.order_by_index_backward query.order_by_topk
+                           null.three_valued]
+  out = header(seed, req, "parameterized equality and range bounds")
+  # Most rows share key 0. Every eighth range value has a unique key.
+  rows = (1..256).to_a.shuffle(random: rng).each_with_index.map do |a, i|
+    [i + 1, a, a % 8 == 0 ? a : 0]
+  end
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, a, b| "(#{id}, #{a}, #{b})" }.join(', ')}")
+  stmt(out, "CREATE INDEX by_range ON t (a)")
+  stmt(out, "CREATE INDEX by_key ON t (b)")
+  stmt(out, "ANALYZE t")
+
+  k = 8 * rng.rand(2..30)
+  [[0, 1, 257], [k, k, 257], [k + 8, k, 257], [k, 1, k], [0, k - 2, k + 2],
+   [0, k + 1, k], [0, nil, k], [0, 1, k]].each do |key, lo, hi|
+    hits = rows.select { |_id, a, b| b == key && lo && a >= lo && a < hi }
+               .sort_by { |_id, a, _b| -a }.first(4).map { |id, _a, _b| id.to_s }
+    out << "# params: #{key}, #{lo || 'NULL'}, #{hi}"
+    q(out, "I", "SELECT id FROM t WHERE b = $1 AND a >= $2 AND a < $3 ORDER BY a DESC LIMIT 4", hits)
+    q(out, "I", "SELECT id FROM t WHERE b + 1 = #{key + 1} AND a + 1 >= #{lo ? lo + 1 : 'NULL'} " \
+                "AND a + 1 < #{hi + 1} ORDER BY a + 1 DESC LIMIT 4", hits)
+  end
   out.join("\n") + "\n"
 end
 
@@ -11650,6 +11682,7 @@ SCENARIOS = {
   "index_nested_loop" => method(:gen_index_nested_loop),
   "index" => method(:gen_index),
   "cost_plan" => method(:gen_cost_plan),
+  "parameter_ranges" => method(:gen_parameter_ranges),
   "cost_plan_p6b" => method(:gen_cost_plan_p6b),
   "cost_plan_p7" => method(:gen_cost_plan_p7),
   "cost_plan_p8" => method(:gen_cost_plan_p8),

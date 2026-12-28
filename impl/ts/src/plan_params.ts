@@ -18,12 +18,22 @@
 
 import type { ColType } from "./catalog.ts";
 import { decodeInt } from "./encoding.ts";
-import { type ScalarType, isInteger, inRange, widthBytes } from "./types.ts";
+import type { CurrentColumnStatistics } from "./executor.ts";
+import type { ColumnStatistics } from "./statistics.ts";
+import { type ScalarType, type Type, isInteger, inRange, widthBytes } from "./types.ts";
 import { runSync, type Steps } from "./execution.ts";
 import type { Value } from "./value.ts";
 import { render } from "./value.ts";
 
+type ScaledColumns = Map<
+  ColumnStatistics,
+  { column: number; type: Type; stats: CurrentColumnStatistics }
+>;
+
 interface Frame {
+  // Scaled statistics belong to this planning frame only. They contain no
+  // bindings, selectivities or observations used by a plan reuse proof.
+  scaledColumns?: ScaledColumns;
   // null while collecting, undefined for exact binding only.
   reuse?: PlanReuse | null | undefined;
   custom: boolean;
@@ -55,6 +65,13 @@ export function withPlanningScope<T>(active: PlanningFrames, operation: () => T)
 
 function top(): Frame | undefined {
   return frames[frames.length - 1];
+}
+
+export function planningColumns(): ScaledColumns | undefined {
+  const frame = top();
+  if (!frame) return undefined;
+  frame.scaledColumns ??= new Map();
+  return frame.scaledColumns;
 }
 
 // A requested access may depend on a bound value. Keep only the

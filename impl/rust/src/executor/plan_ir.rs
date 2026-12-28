@@ -522,6 +522,8 @@ pub(crate) struct GroupSetPlan {
 }
 
 pub(crate) struct SelectPlan {
+    /// The probe finished stage 1 without consulting any parameter values.
+    pub(crate) value_blind_resolution: bool,
     pub(crate) rels: Vec<PlanRel>,
     pub(crate) joins: Vec<PlanJoin>,
     /// The complete WHERE (`filter.get()`), owned together with the stage-3 access predicate built

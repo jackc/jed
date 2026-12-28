@@ -233,7 +233,7 @@ impl Engine {
         scope: Option<&str>,
         table: &str,
         column: usize,
-    ) -> Option<&ColumnStatistics> {
+    ) -> Option<&std::sync::Arc<ColumnStatistics>> {
         let snap = self.relation_snap(scope, table);
         let definition = snap.table(table)?.columns.get(column)?;
         if definition

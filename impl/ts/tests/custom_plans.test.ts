@@ -9,14 +9,12 @@ import { test } from "node:test";
 import { Engine, execute, intValue, prepare, query, queryPrepared } from "../src/tooling.ts";
 import type { Value } from "../src/value.ts";
 import { boolValue, nullValue, render, textValue } from "../src/value.ts";
+import { memDb } from "./mem_db.ts";
 
 type PreparedLike = ReturnType<typeof prepare>;
 
-type CacheEntry = { sp: unknown; sensitive: boolean; memo: unknown[] };
-
-// The private scan-plan cache slot (white-box: TS `private` is compile-time only).
-function cacheOf(stmt: PreparedLike): CacheEntry | null {
-  return (stmt as unknown as { scHolder: { cache: CacheEntry | null } }).scHolder.cache;
+function cacheOf(stmt: PreparedLike) {
+  return stmt.scHolder.cache;
 }
 
 function run(db: Engine, sql: string, params: Value[] = []): { rows: Value[][]; cost: bigint } {
@@ -82,6 +80,12 @@ test("custom plans: a sensitive statement re-plans and memoizes", () => {
   const rare = drain(db, stmt, [intValue(70n)]);
   assert.deepEqual(rare.rows, [[intValue(70n)]]);
   assert.equal(entry.memo.length, 2);
+  assert.ok(entry.resolved);
+  assert.equal(entry.memo[1]!.sp.filter, entry.resolved.filter);
+  assert.notEqual(
+    entry.memo[1]!.sp.phys.relBounds[0]?.kind,
+    entry.memo[0]!.sp.phys.relBounds[0]?.kind,
+  );
   assert.equal(common.cost, run(db, "SELECT id FROM items WHERE cat = 1").cost);
   assert.equal(rare.cost, run(db, "SELECT id FROM items WHERE cat = 70").cost);
   // A memo hit equals fresh planning.
@@ -159,6 +163,7 @@ test("custom plans: the partial-index prover reads parameters", () => {
   const implied = drain(db, stmt, [intValue(30n)]);
   assert.ok(cacheOf(stmt)!.sensitive, "the prover read $1: sensitive");
   const notImplied = drain(db, stmt, [intValue(-5n)]);
+  assert.ok(cacheOf(stmt)!.resolved);
   assert.deepEqual(implied, run(db, "SELECT id FROM pp WHERE amt > 30 AND n = 7"));
   assert.deepEqual(notImplied, run(db, "SELECT id FROM pp WHERE amt > -5 AND n = 7"));
   assert.ok(implied.cost < notImplied.cost, "only the implied value uses the index");
@@ -177,6 +182,7 @@ test("custom plans: a LIMIT / OFFSET parameter is sensitive", () => {
     assert.deepEqual(ids([nullValue(), intValue(998n)]), ["999", "1000"]);
   }
   assert.equal(cacheOf(stmt)?.sensitive, true);
+  assert.equal(cacheOf(stmt)?.resolved, undefined);
   assert.throws(
     () => drain(db, stmt, [intValue(-1n), intValue(0n)]),
     (e: unknown) => (e as { state?: string }).state === "invalid_row_count_in_limit_clause",
@@ -213,6 +219,69 @@ test("custom plans: an INSERT ... VALUES slot subquery plans per value", () => {
       execute(db, "DELETE FROM picked");
     }
   }
+});
+
+test("custom misses reuse resolution and independently choose and profile each scan", () => {
+  const db = memDb();
+  const s = db.session({
+    capturePlan: true,
+    capturePaths: true,
+    maxCost: 1000000n,
+    lifetimeMaxCost: 100000000n,
+  });
+  s.execute("CREATE TABLE events (id bigint PRIMARY KEY, tenant text, score bigint)");
+  s.execute(
+    "INSERT INTO events SELECT g, CASE WHEN g % 5 = 0 THEN 'a' ELSE 'b' END, g FROM generate_series(1,1000) AS g",
+  );
+  s.execute("CREATE INDEX by_score ON events (tenant, score)");
+  s.execute("ANALYZE events");
+  const sql =
+    "SELECT id, score FROM events WHERE tenant=$1 AND score>$2 AND score<$3 ORDER BY score DESC LIMIT 10";
+  const stmt = s.prepareStatement(sql);
+  const check = (params: Value[]) => {
+    const fresh = s.query(sql, params);
+    const rows = [...fresh];
+    fresh.close();
+    const cursor = s.queryPrepared(stmt, params);
+    assert.deepEqual([...cursor], rows);
+    cursor.close();
+    assert.ok(cursor.stats.plan.length > 0);
+    assert.deepEqual(cursor.stats, fresh.stats);
+  };
+  const a = textValue("a");
+  const b = textValue("b");
+  const lo = intValue(1n);
+  const hi = intValue(900n);
+  check([a, lo, hi]);
+  const entry = cacheOf(stmt)!;
+  assert.ok(entry.resolved);
+  // Another session can keep an unprofiled cursor open while the statement
+  // chooses different plans and evicts the cursor's binding from its memo.
+  const other = db.session({ maxCost: 1000000n, lifetimeMaxCost: 10000000n });
+  const pending = other.queryPrepared(stmt, [b, lo, hi]);
+  check([b, hi, lo]); // contradiction
+  check([nullValue(), lo, hi]);
+  check([a, lo, nullValue()]);
+  for (let n = 50n; n < 65n; n++) check([b, lo, intValue(n)]);
+  check([a, lo, hi]); // evicted
+  check([a, lo, hi]); // exact memo hit
+  assert.equal(cacheOf(stmt), entry);
+  assert.equal(entry.memo.length, 8);
+  for (const { sp } of entry.memo) assert.equal(sp.filter, entry.resolved.filter);
+  const fresh = s.query(sql, [b, lo, hi]);
+  assert.deepEqual([...pending], [...fresh]);
+  pending.close();
+  fresh.close();
+  assert.equal(pending.cost, fresh.cost);
+  other.close();
+  for (const change of ["ANALYZE events", "DROP INDEX by_score"]) {
+    const prior = cacheOf(stmt)!;
+    s.execute(change);
+    check([b, lo, hi]);
+    check([a, lo, hi]);
+    assert.notEqual(cacheOf(stmt)?.resolved, prior.resolved);
+  }
+  s.close();
 });
 
 test("custom plans reuse a frequency class and execute with the new binding", () => {

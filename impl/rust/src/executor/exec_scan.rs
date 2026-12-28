@@ -1167,11 +1167,23 @@ impl Engine {
                         } else {
                             None
                         };
-                        Some((plan, bound, cp.metadata.clone(), cp.sensitive, captured))
+                        let resolved = if plan.is_none() && request.is_empty() {
+                            cp.plan.resolved_scan()
+                        } else {
+                            None
+                        };
+                        Some((
+                            plan,
+                            bound,
+                            cp.metadata.clone(),
+                            cp.sensitive,
+                            captured,
+                            resolved,
+                        ))
                     }
                 }
             };
-            if let Some((plan, bound_params, metadata, sensitive, mut captured)) = hit {
+            if let Some((plan, bound_params, metadata, sensitive, mut captured, resolved)) = hit {
                 let (plan, subquery_cost) = match plan {
                     Some(plan) => {
                         if self.session.capture_plan && captured.is_none() {
@@ -1183,8 +1195,11 @@ impl Engine {
                     }
                     None => {
                         let mut ptypes = ParamTypes::default();
-                        let (planned, reuse) =
-                            plan_params::plan_for_memo(&bound_params, || plan_root(&mut ptypes));
+                        let (planned, reuse) = plan_params::plan_for_memo(&bound_params, || {
+                            resolved
+                                .and_then(|input| self.replan_resolved_scan(input))
+                                .unwrap_or_else(|| plan_root(&mut ptypes))
+                        });
                         let mut sp = planned?;
                         if self.session.capture_plan {
                             captured = plan_params::with_values(&bound_params, || {

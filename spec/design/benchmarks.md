@@ -1965,6 +1965,14 @@ equal row counts. Compare with `custom_plan_mcv_rare` (unlisted values),
 controls. Check native estimates and charges as well as checksums against
 fresh planning under the [reuse rule](estimator.md#61-parameter-sensitive-plans).
 
+**Custom planning on a miss.** `custom_plan_moving_range` changes both
+parameters of an ordered top-N on an analyzed table. The common equality
+key is outside a partial index. The two rare keys can use it. A moving
+primary-key upper bound keeps the working set larger than the memo.
+Compare with `custom_plan_mcv_peers` for reuse and with the issue
+tracker's `issues_recent` for a two-parameter composite index. Verify the
+selected paths, estimates and charged work separately from elapsed time.
+
 **GIN binding changes.** `custom_plan_gin_mixed_tags` reuses the common-tag
 statement with bindings drawn from 0 (all 100,000 rows) and 1 (100 rows).
 After ANALYZE the plan should switch between the full scan and GIN as bindings

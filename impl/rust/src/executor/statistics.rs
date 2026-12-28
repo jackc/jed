@@ -9,6 +9,8 @@ use crate::estimator_constants::{
 };
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(crate) struct StatisticsValue {
@@ -312,28 +314,34 @@ fn finish_distribution(
     (sample_nonnull, mcv, histogram)
 }
 
-/// One analyzed column scaled to the table's exact current row count. The owned key vectors keep
-/// planner consumers independent of snapshot borrow lifetimes and make every fold use persisted
-/// order, not map order.
-pub(crate) struct CurrentColumnStatistics<'a> {
+/// One analyzed column scaled to the table's exact current row count. Keep
+/// the scaled frequencies in persisted order, sharing the immutable keys.
+pub(crate) struct CurrentColumnStatistics {
     pub(crate) rows: i64,
     pub(crate) null_rows: i64,
     pub(crate) nonnull_rows: i64,
     pub(crate) ndv: Option<i64>,
     pub(crate) average_width: Option<i64>,
-    // The keys borrow the snapshot's immutable fact: planning reads them on every estimate, so a
-    // copy per call dominated the planning of a statement over analyzed columns.
-    mcv: Vec<(&'a [u8], i64)>,
-    fact: &'a ColumnStatistics,
+    mcv: Vec<i64>,
+    residual: i64,
+    fact: Arc<ColumnStatistics>,
     // Whether the column type interpolates within a bucket (statistics.md §6.2).
     interpolates: bool,
     complete_mcv: bool,
 }
 
-impl CurrentColumnStatistics<'_> {
+impl CurrentColumnStatistics {
+    fn entries(&self) -> impl Iterator<Item = (&[u8], i64)> {
+        self.fact
+            .mcv
+            .iter()
+            .map(|e| e.value.key.as_slice())
+            .zip(self.mcv.iter().copied())
+    }
+
     /// MCV frequencies are already scaled and capped at the current non-NULL population.
     pub(super) fn mcv_population(&self) -> (i64, i64) {
-        (self.mcv.len() as i64, self.mcv.iter().map(|(_, n)| n).sum())
+        (self.mcv.len() as i64, self.nonnull_rows - self.residual)
     }
 
     /// Project only retained text samples (estimator.md §7.3). A repeated
@@ -499,6 +507,8 @@ fn statistics_fraction(rows: i64, population: i64) -> crate::estimator::Selectiv
 pub(crate) fn statistics_scale(n: i64, numerator: i64, denominator: i64) -> i64 {
     if n <= 0 || numerator <= 0 || denominator <= 0 {
         0
+    } else if n == denominator {
+        numerator
     } else {
         crate::estimator::scale_ceil(
             n,
@@ -560,11 +570,11 @@ impl ColumnPopulation<'_> {
     }
 }
 
-pub(super) fn current_column_population<'a>(
+fn column_facts<'a>(
     rel: &ScopeRel<'_>,
     column: usize,
     catalog: &'a Engine,
-) -> Option<ColumnPopulation<'a>> {
+) -> Option<(&'a Arc<ColumnStatistics>, i64)> {
     let fact = catalog.column_statistics_scoped(rel.db.as_deref(), &rel.table.name, column)?;
     let rows = catalog
         .store_scoped(rel.db.as_deref(), &rel.table.name)
@@ -573,6 +583,19 @@ pub(super) fn current_column_population<'a>(
     if fact.analyzed_rows == 0 && rows != 0 {
         return None;
     }
+    Some((fact, rows))
+}
+
+pub(super) fn current_column_population<'a>(
+    rel: &ScopeRel<'_>,
+    column: usize,
+    catalog: &'a Engine,
+) -> Option<ColumnPopulation<'a>> {
+    let (fact, rows) = column_facts(rel, column, catalog)?;
+    Some(scale_population(fact, rows))
+}
+
+fn scale_population(fact: &ColumnStatistics, rows: i64) -> ColumnPopulation<'_> {
     let null_rows = if fact.analyzed_rows == 0 {
         0
     } else {
@@ -594,27 +617,58 @@ pub(super) fn current_column_population<'a>(
     let average_width = (analyzed_nonnull > 0).then(|| {
         fact.width_sum / analyzed_nonnull + i64::from(fact.width_sum % analyzed_nonnull != 0)
     });
-    Some(ColumnPopulation {
+    ColumnPopulation {
         rows,
         nonnull_rows,
         ndv,
         average_width,
         fact,
-    })
+    }
 }
 
-pub(crate) fn current_column_statistics<'a>(
+/// A handful of scaled distributions per planning frame. A strong reference
+/// keeps the identity unique: an updated snapshot uses copy-on-write. Exact
+/// row count and interpolation mode are the only other inputs to scaling.
+#[derive(Default)]
+pub(super) struct StatisticsScratch(Vec<Rc<CurrentColumnStatistics>>);
+
+pub(crate) fn current_column_statistics(
     rel: &ScopeRel<'_>,
     column: usize,
-    catalog: &'a Engine,
-) -> Option<CurrentColumnStatistics<'a>> {
+    catalog: &Engine,
+) -> Option<Rc<CurrentColumnStatistics>> {
+    let (fact, rows) = column_facts(rel, column, catalog)?;
+    let interpolates = statistics_interpolates(&rel.table.columns[column].ty);
+    Some(plan_params::with_statistics(|scratch| {
+        if let Some(entry) = scratch.as_ref().and_then(|s| {
+            s.0.iter().find(|st| {
+                Arc::ptr_eq(&st.fact, fact) && st.rows == rows && st.interpolates == interpolates
+            })
+        }) {
+            return Rc::clone(entry);
+        }
+        let entry = Rc::new(scale_statistics(fact, rows, interpolates));
+        if let Some(s) = scratch
+            && s.0.len() < 8
+        {
+            s.0.push(Rc::clone(&entry));
+        }
+        entry
+    }))
+}
+
+fn scale_statistics(
+    fact: &Arc<ColumnStatistics>,
+    rows: i64,
+    interpolates: bool,
+) -> CurrentColumnStatistics {
     let ColumnPopulation {
         rows,
         nonnull_rows,
         ndv,
         average_width,
-        fact,
-    } = current_column_population(rel, column, catalog)?;
+        ..
+    } = scale_population(fact, rows);
     let null_rows = rows - nonnull_rows;
     let mut remaining = nonnull_rows;
     let mut mcv = Vec::with_capacity(fact.mcv.len());
@@ -626,19 +680,20 @@ pub(crate) fn current_column_statistics<'a>(
         )
         .min(remaining);
         remaining -= scaled;
-        mcv.push((entry.value.key.as_slice(), scaled));
+        mcv.push(scaled);
     }
-    Some(CurrentColumnStatistics {
+    CurrentColumnStatistics {
         rows,
         null_rows,
         nonnull_rows,
         ndv,
         average_width,
         mcv,
-        fact,
-        interpolates: statistics_interpolates(&rel.table.columns[column].ty),
+        residual: remaining,
+        fact: Arc::clone(fact),
+        interpolates,
         complete_mcv: fact.complete_mcv(),
-    })
+    }
 }
 
 /// A GIN-served predicate's estimate from term statistics (statistics.md §6.1): the rows it admits,
@@ -1060,24 +1115,18 @@ fn statistics_equality_rows(current: &CurrentColumnStatistics, probe: &Statistic
         return 0;
     }
     let key = probe.key.as_slice();
-    if let Some((_, rows)) = current.mcv.iter().find(|(candidate, _)| *candidate == key) {
-        return *rows;
+    if let Some((_, rows)) = current.entries().find(|(candidate, _)| *candidate == key) {
+        return rows;
     }
     if current.complete_mcv {
         return 0;
     }
-    let mcv_rows = current
-        .mcv
-        .iter()
-        .fold(0i64, |sum, (_, rows)| sum.saturating_add(*rows))
-        .min(current.nonnull_rows);
-    let residual = current.nonnull_rows - mcv_rows;
     let remaining_ndv = current
         .ndv
         .unwrap_or(0)
         .saturating_sub(current.mcv.len() as i64)
         .max(1);
-    statistics_scale(residual, 1, remaining_ndv)
+    statistics_scale(current.residual, 1, remaining_ndv)
 }
 
 fn statistics_key_satisfies(order: std::cmp::Ordering, op: CmpOp) -> bool {
@@ -1104,19 +1153,14 @@ fn statistics_less_rows(
     }
     let op = if inclusive { CmpOp::Le } else { CmpOp::Lt };
     let key = probe.key.as_slice();
-    let mcv_rows = current.mcv.iter().fold(0i64, |sum, (candidate, rows)| {
-        if statistics_key_satisfies((*candidate).cmp(key), op) {
-            sum.saturating_add(*rows)
+    let mcv_rows = current.entries().fold(0i64, |sum, (candidate, rows)| {
+        if statistics_key_satisfies(candidate.cmp(key), op) {
+            sum.saturating_add(rows)
         } else {
             sum
         }
     });
-    let all_mcv_rows = current
-        .mcv
-        .iter()
-        .fold(0i64, |sum, (_, rows)| sum.saturating_add(*rows))
-        .min(current.nonnull_rows);
-    let residual = current.nonnull_rows - all_mcv_rows;
+    let residual = current.residual;
     let histogram_rows = if current.fact.histogram.len() >= 2 {
         statistics_histogram_rows(
             current,
@@ -1169,21 +1213,16 @@ fn statistics_paired_rows(
         return statistics_comparison_rows(current, lower_op, lower)
             .min(statistics_comparison_rows(current, upper_op, upper));
     }
-    let mcv_rows = current.mcv.iter().fold(0i64, |sum, (key, rows)| {
-        if statistics_key_satisfies((*key).cmp(lower.key.as_slice()), lower_op)
-            && statistics_key_satisfies((*key).cmp(upper.key.as_slice()), upper_op)
+    let mcv_rows = current.entries().fold(0i64, |sum, (key, rows)| {
+        if statistics_key_satisfies(key.cmp(lower.key.as_slice()), lower_op)
+            && statistics_key_satisfies(key.cmp(upper.key.as_slice()), upper_op)
         {
-            sum.saturating_add(*rows)
+            sum.saturating_add(rows)
         } else {
             sum
         }
     });
-    let all_mcv_rows = current
-        .mcv
-        .iter()
-        .fold(0i64, |sum, (_, rows)| sum.saturating_add(*rows))
-        .min(current.nonnull_rows);
-    let residual = current.nonnull_rows - all_mcv_rows;
+    let residual = current.residual;
     let histogram_rows = if current.fact.histogram.len() >= 2 {
         let span = statistics_histogram_cdf(current, upper, upper_op == CmpOp::Le)
             - statistics_histogram_cdf(current, lower, lower_op == CmpOp::Gt);
@@ -1499,13 +1538,13 @@ pub(crate) fn statistics_leaf_selectivity(
 /// NULL element adds none, and an element of unknown value adds the NDV average. A promoted element
 /// type converts each known element to the column's type first, so an element no value can equal
 /// adds none.
-fn statistics_array_equality_rows<'a>(
+fn statistics_array_equality_rows(
     lhs: &RExpr,
     array: &RExpr,
     promoted: bool,
     rel: &ScopeRel<'_>,
-    catalog: &'a Engine,
-) -> Option<(CurrentColumnStatistics<'a>, i64, bool)> {
+    catalog: &Engine,
+) -> Option<(Rc<CurrentColumnStatistics>, i64, bool)> {
     use crate::estimator::sat_add;
     let column = statistics_column(lhs, rel)?;
     let current = current_column_statistics(rel, column, catalog)?;
@@ -1589,7 +1628,7 @@ fn statistics_param_rows(
     let Type::Scalar(ty) = col.ty else {
         return None;
     };
-    let v = plan_params::frequency_param(i, ty, current.mcv.iter().copied())?;
+    let v = plan_params::frequency_param(i, ty, current.entries())?;
     let key = statistics_value_key(&v, rel, column, catalog)?;
     Some(statistics_comparison_rows(current, op, &key))
 }

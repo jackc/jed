@@ -99,12 +99,12 @@ function optimizeSelectRules(
   snap: Snapshot,
   eng: Engine,
 ): void {
-  ruleScanBounds(plan, rels, snap, eng);
+  const access = ruleScanBounds(plan, rels, snap, eng);
   ruleIndexNestedLoop(plan, rels, snap, eng);
   ruleHashJoin(plan, rels);
   ruleOrderByPkScan(plan, rels, snap);
   ruleOrderByIndexScan(plan, rels, snap, eng);
-  ruleCostedSingleRelationPipeline(plan, rels, snap, eng);
+  if (access) ruleCostedSingleRelationPipeline(plan, rels[0]!, snap, eng, access);
   ruleCostedTwoRelationJoin(plan, rels, snap, eng);
   ruleCostedNWayJoin(plan, rels, snap, eng);
   ruleJoinPkOrdered(plan, rels, snap);
@@ -334,7 +334,15 @@ function inventoryJoinScanCandidates(
 // A set-returning relation is a computed row source with no PK/index — it never bounds
 // (functions.md §10), so skip detection for it. A CTE reference is likewise a computed/buffered
 // source with no store PK (cte.md §5), so skip it too.
-function ruleScanBounds(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, eng: Engine): void {
+// For a single base relation the pipeline rule consumes this same inventory.
+// Intervening rules select physical properties and leave the predicate intact.
+function ruleScanBounds(
+  plan: SelectPlan,
+  rels: ScopeRel[],
+  snap: Snapshot,
+  eng: Engine,
+): ScanCandidate[] | null {
+  let access: ScanCandidate[] | null = null;
   plan.phys.relEstimates = rels.map(() => []);
   plan.phys.relBounds = rels.map((rel, i) => {
     if (
@@ -348,6 +356,7 @@ function ruleScanBounds(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, eng:
       rels.length === 1
         ? inventorySingleRelationCandidates(accessPredicate(plan), rel, snap, eng)
         : inventoryJoinScanCandidates(plan, rel, snap, eng);
+    if (rels.length === 1 && plan.rels.length === 1) access = candidates;
     const estimates = estimateScanCandidates(
       candidates,
       rel,
@@ -364,6 +373,7 @@ function ruleScanBounds(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, eng:
       ? selectCostedScanCandidate(candidates, estimates)
       : selectLegacyScanCandidate(candidates);
   });
+  return access;
 }
 
 type SingleRelationPipelineCandidate = {
@@ -380,26 +390,16 @@ type SingleRelationPipelineCandidate = {
 // blocking sort adds no private weight. Canonical identity order breaks exact cost ties.
 function ruleCostedSingleRelationPipeline(
   plan: SelectPlan,
-  rels: ScopeRel[],
+  rel: ScopeRel,
   snap: Snapshot,
   eng: Engine,
+  access: ScanCandidate[],
 ): void {
-  if (
-    rels.length !== 1 ||
-    plan.rels.length !== 1 ||
-    plan.rels[0]!.srf !== undefined ||
-    plan.rels[0]!.cte !== undefined ||
-    plan.rels[0]!.derived !== undefined
-  ) {
-    return;
-  }
-  const rel = rels[0]!;
   const endpoint = isAttachmentScope(rel.db) ? null : extremumBound(plan, rel, snap, eng);
   if (endpoint) {
     plan.phys.relBounds[0] = { kind: "index", index: endpoint };
     return;
   }
-  const access = inventorySingleRelationCandidates(accessPredicate(plan), rel, snap, eng);
   if (access.length === 0) return;
 
   const pkDir =

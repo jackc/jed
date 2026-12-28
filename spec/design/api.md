@@ -466,6 +466,12 @@ a host that wants to retry closes a clone.)
   planning, and the memo is discarded with its entry. Unlike PostgreSQL, a sensitive statement never
   switches to a generic plan after some number of executions, and there is no `plan_cache_mode`.
 
+  On a custom-plan miss the statement may reuse immutable, resolved
+  columns, types and predicates under the same signature. It still
+  rewrites the predicate and chooses among all legal access paths with
+  the new values. Reusing resolution never fixes an index choice or
+  carries a bound or estimate over from the last execution.
+
   Because a statement may be filled on one session and run on another, a hit also **re-checks the
   plan's relations against the executing session's temp domain** (`plan_touches_temp`): a plan cached
   where a bare name was persistent is never served on a session whose session-local temp table shadows

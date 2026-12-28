@@ -80,6 +80,73 @@ fn cached(stmt: &jed::PreparedStatement) -> (bool, usize, *const ()) {
     )
 }
 
+fn can_reuse_resolution(stmt: &jed::PreparedStatement) -> bool {
+    let cache = stmt.cache().scan.borrow();
+    cache.as_ref().unwrap().plan.resolved_scan().is_some()
+}
+
+/// A miss may reuse name and type resolution, never the previous bounds,
+/// contradiction proof, order or winner. Compare the entire native profile
+/// with a separately planned one-shot query, including after invalidation.
+#[test]
+fn resolved_scan_matches_fresh_planning() {
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    seed(&mut db.session(SessionOptions::default()));
+    let mut s = db.session(SessionOptions {
+        max_cost: 1_000_000,
+        lifetime_max_cost: 100_000_000,
+        capture_plan: true,
+        capture_paths: true,
+        ..Default::default()
+    });
+    let check = |s: &mut Session, sql: &str, stmt: &jed::PreparedStatement, params: &[Value]| {
+        let mut actual = s.query_prepared(stmt, params).unwrap();
+        let mut fresh = s.query(sql, params).unwrap();
+        let rows = actual.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            rows,
+            fresh.by_ref().collect::<jed::Result<Vec<_>>>().unwrap()
+        );
+        assert!(actual.stats().complete && !actual.stats().plan.is_empty());
+        assert_eq!(actual.stats(), fresh.stats());
+        actual.stats().plan_choices.to_vec()
+    };
+    use Value::{Int, Null};
+    let sql = "SELECT id, tags FROM items WHERE cat = $1 AND id >= $2";
+    let stmt = s.prepare(sql).unwrap();
+    let common = check(&mut s, sql, &stmt, &[Int(1), Int(1)]);
+    assert!(can_reuse_resolution(&stmt));
+    let rare = check(&mut s, sql, &stmt, &[Int(70), Int(1)]);
+    assert_ne!(common, rare);
+    check(&mut s, sql, &stmt, &[Null, Int(1)]);
+    check(&mut s, sql, &stmt, &[Int(1), Int(1)]);
+    assert_eq!(cached(&stmt).1, 3);
+    for change in ["DROP INDEX items_cat", "ANALYZE items"] {
+        exec(&mut s, change);
+        check(&mut s, sql, &stmt, &[Int(70), Int(1)]);
+        assert_eq!(cached(&stmt).1, 1);
+        check(&mut s, sql, &stmt, &[Int(1), Int(1)]);
+    }
+
+    let sql = "SELECT i.id FROM items i WHERE i.id > $1 AND i.id < $2 ORDER BY i.id DESC LIMIT 7";
+    let stmt = s.prepare(sql).unwrap();
+    for params in [
+        [Int(70), Int(2)],
+        [Int(2), Int(70)],
+        [Int(8), Null],
+        [Int(5), Int(4)],
+    ] {
+        check(&mut s, sql, &stmt, &params);
+        assert!(can_reuse_resolution(&stmt));
+    }
+    let sql = "SELECT id FROM items WHERE cat = $1 ORDER BY id LIMIT $2";
+    let stmt = s.prepare(sql).unwrap();
+    for params in [[Int(1), Int(2)], [Int(1), Int(5)]] {
+        check(&mut s, sql, &stmt, &params);
+        assert!(!can_reuse_resolution(&stmt));
+    }
+}
+
 #[test]
 fn key_lookup_is_planned_once() {
     let mut s = mem();

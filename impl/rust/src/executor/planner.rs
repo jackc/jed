@@ -6,7 +6,133 @@
 
 use super::*;
 
+/// An immutable, resolved predicate on local slots. Fail closed for anything
+/// with a nested plan, mutable expression state or binding-dependent resolution.
+/// Preserve the original operator registrations, including on boolean nodes.
+fn resolved_scan_filter(expr: &RExpr, depth: usize) -> Option<RExpr> {
+    if depth > 64 {
+        return None;
+    }
+    let leaf = |e: &RExpr| matches!(e, RExpr::Column(_)) || estimator_literal(e);
+    match expr {
+        RExpr::And(l, r, kreg) => Some(RExpr::And(
+            Box::new(resolved_scan_filter(l, depth + 1)?),
+            Box::new(resolved_scan_filter(r, depth + 1)?),
+            kreg.clone(),
+        )),
+        RExpr::Or(l, r, kreg) => Some(RExpr::Or(
+            Box::new(resolved_scan_filter(l, depth + 1)?),
+            Box::new(resolved_scan_filter(r, depth + 1)?),
+            kreg.clone(),
+        )),
+        RExpr::Compare { lhs, rhs, .. } | RExpr::Distinct { lhs, rhs, .. }
+            if leaf(lhs) && leaf(rhs) =>
+        {
+            Some(clone_pushdown_safe(expr))
+        }
+        RExpr::IsNull { operand, .. } if leaf(operand) => Some(clone_pushdown_safe(expr)),
+        _ => None,
+    }
+}
+
+impl SelectPlan {
+    /// Reuse only stage 1 of a signature-validated probe (estimator.md §6.1).
+    /// For this shape the complete WHERE, slots and touched sets survive stages
+    /// 2 and 3 intact. Never copy the previous rewrite, bounds or chosen plan.
+    pub(crate) fn resolved_scan(&self) -> Option<Box<SelectPlan>> {
+        let [rel] = self.rels.as_slice() else {
+            return None;
+        };
+        if !self.value_blind_resolution
+            || rel.srf.is_some()
+            || rel.derived.is_some()
+            || rel.cte.is_some()
+            || rel.lateral
+            || self.is_agg
+            || self.has_window
+            || self.having.is_some()
+            || self.distinct
+            || self.distinct_on != 0
+            || !self.order_exprs.is_empty()
+            || self.group.is_some()
+            || self.join_hidden.is_some()
+            || !self
+                .projections
+                .iter()
+                .all(|e| matches!(e, RExpr::Column(_)))
+        {
+            return None;
+        }
+        let filter = resolved_scan_filter(self.filter.get()?, 0)?;
+        Some(Box::write(
+            Box::new_uninit(),
+            SelectPlan {
+                value_blind_resolution: true,
+                rels: vec![PlanRel {
+                    table_name: rel.table_name.clone(),
+                    db: rel.db.clone(),
+                    offset: rel.offset,
+                    col_count: rel.col_count,
+                    srf: None,
+                    cte: None,
+                    cte_rows: 0,
+                    derived: None,
+                    lateral: false,
+                }],
+                joins: Vec::new(),
+                filter: PlanFilter::new(Some(filter)),
+                is_agg: false,
+                group_keys: Vec::new(),
+                group_exprs: Vec::new(),
+                group_expr_types: Vec::new(),
+                group_sets: Vec::new(),
+                grouping_specs: Vec::new(),
+                agg_specs: Vec::new(),
+                has_window: false,
+                window_specs: Vec::new(),
+                window_keys: Vec::new(),
+                having: None,
+                order: self.order.clone(),
+                order_exprs: Vec::new(),
+                projections: self.projections.iter().map(clone_pushdown_safe).collect(),
+                column_names: self.column_names.clone(),
+                column_types: self.column_types.clone(),
+                column_derivs: self.column_derivs.clone(),
+                column_decls: self.column_decls.clone(),
+                written_items: self.written_items.clone(),
+                distinct: false,
+                distinct_on: 0,
+                limit: self.limit,
+                offset: self.offset,
+                rel_masks: self.rel_masks.clone(),
+                pushdown: None,
+                group: None,
+                join_hidden: None,
+                phys: PhysicalPlan::default(),
+                deferred_bound_inits: false,
+            },
+        ))
+    }
+}
+
 impl Engine {
+    /// Called inside the new custom frame. The current scope supplies catalog
+    /// columns and statistics, even when a different session owns this cursor.
+    pub(super) fn replan_resolved_scan(
+        &self,
+        mut plan: Box<SelectPlan>,
+    ) -> Option<Result<Box<SelectPlan>>> {
+        let mut scope = Scope::empty(self);
+        scope
+            .rels
+            .push(self.estimate_plan_rel_scope(&plan.rels[0])?);
+        rewrite_where(&mut plan, &scope);
+        Some(
+            self.select_access_paths(&mut plan, &scope, &[])
+                .map(|()| plan),
+        )
+    }
+
     /// Analyze and run a SELECT: resolve projected columns and the WHERE/ORDER BY
     /// columns against the catalog, scan the table in primary-key order, filter by
     /// the predicate (three-valued — only TRUE keeps a row), optionally re-sort by
@@ -2134,6 +2260,8 @@ impl Engine {
                         distinct_on,
                         limit: resolve_row_count(self, sel.limit, true, ptypes)?,
                         offset: resolve_row_count(self, sel.offset, false, ptypes)?,
+                        value_blind_resolution: !ptypes.types.is_empty()
+                            && plan_params::probe_value_blind(),
                         rel_masks: Vec::new(),
                         pushdown: None,
                         group,
@@ -2194,19 +2322,7 @@ impl Engine {
                         return Ok(plan);
                     }
                 }
-                self.optimize_select(&mut plan, &scope, request)?;
-                place_pair_filter(&mut plan);
-                // The selected interval set proves the same key for every literal.
-                if let [Some(ScanBound::PkSet(set))] = plan.phys.rel_bounds.as_slice()
-                    && let Some(RExpr::InList(terms)) = plan.filter.get()
-                    && set.pk_type.is_integer()
-                    && set.specs.len() == terms.len()
-                    && terms.iter().all(|e| matches!(e, RExpr::Compare {
-                        op: CmpOp::Eq, lhs, rhs, kreg: None, ..
-                    } if matches!(lhs.as_ref(), RExpr::Column(_)) && matches!(rhs.as_ref(), RExpr::ConstInt(_, _))))
-                {
-                    plan.filter = PlanFilter::new(None);
-                }
+                self.select_access_paths(&mut plan, &scope, request)?;
                 if plan.is_agg
                     && parent.is_none()
                     && ctes.is_empty()
@@ -2225,6 +2341,28 @@ impl Engine {
                 Ok(plan)
             })
         })
+    }
+
+    fn select_access_paths(
+        &self,
+        plan: &mut SelectPlan,
+        scope: &Scope<'_>,
+        request: &[PlanStep],
+    ) -> Result<()> {
+        self.optimize_select(plan, scope, request)?;
+        place_pair_filter(plan);
+        // The selected interval set proves the same key for every literal.
+        if let [Some(ScanBound::PkSet(set))] = plan.phys.rel_bounds.as_slice()
+            && let Some(RExpr::InList(terms)) = plan.filter.get()
+            && set.pk_type.is_integer()
+            && set.specs.len() == terms.len()
+            && terms.iter().all(|e| matches!(e, RExpr::Compare {
+                op: CmpOp::Eq, lhs, rhs, kreg: None, ..
+            } if matches!(lhs.as_ref(), RExpr::Column(_)) && matches!(rhs.as_ref(), RExpr::ConstInt(_, _))))
+        {
+            plan.filter = PlanFilter::new(None);
+        }
+        Ok(())
     }
 
     /// Run `f`, the first planning of a derived body: as its shape when `shape` (planner.md §3.2),

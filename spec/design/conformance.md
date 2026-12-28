@@ -851,7 +851,11 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   `pk + 0 IN (…)`, checked with a NULL list element / an absent key / across a PK-IN-list
   UPDATE/DELETE (the point-set DML path); **cost_plan** — P6a's competing ordered-B-tree choice,
   where a higher-named equality index beats a lower-named inequality index by estimate and wrapping
-  both operands in `+ 0` supplies the equivalent full-scan reference; **interval_set** and
+  both operands in `+ 0` supplies the equivalent full-scan reference; **parameter_ranges** varies
+  bound keys and range endpoints on a skewed table with competing indexes.
+  Each ordered top-N, including NULL and contradictory endpoints, must
+  match the literal full-scan form with arithmetic on its keys.
+  **interval_set** and
   **bounded_limit** — canonical disjoint
   key intervals and their bounded LIMIT windows match `+ 0` full-scan spellings across PK, ordered
   secondary-index, and GIN cases; **window** —

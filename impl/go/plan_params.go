@@ -33,6 +33,10 @@ type planFrame struct {
 	custom bool
 	ended  bool
 	values []Value
+	// Only live for this planning call. A resolved parameter can outlive
+	// the call through the prepared plan, so finish drops all scratch.
+	literals   []*rExpr
+	statistics []scaledColumn
 	// probe observations
 	sensitive bool
 	nullRead  bool
@@ -57,11 +61,27 @@ func (f *planFrame) value(i int) *rExpr {
 		return nil
 	}
 	f.reuse = nil
+	// Record the read even on a hit. A cached literal cannot turn a
+	// value-dependent choice into a frequency-only proof.
+	if i < len(f.literals) && f.literals[i] != nil {
+		return f.literals[i]
+	}
 	c := valueToRExpr(f.values[i])
 	if !estimatorLiteral(c) {
 		return nil
 	}
+	if f.literals == nil {
+		f.literals = make([]*rExpr, min(16, len(f.values)))
+	}
+	if i < len(f.literals) {
+		f.literals[i] = c
+	}
 	return c
+}
+
+func (f *planFrame) finish() {
+	f.ended = true
+	f.literals, f.statistics, f.values = nil, nil, nil
 }
 
 // boundValue is the bound value of parameter i itself, for a plan-time read that needs the value
@@ -155,7 +175,7 @@ func (p *planning) end() {
 		return
 	}
 	p.pushed = false
-	p.frame.ended = true
+	p.frame.finish()
 	p.db.planFrames = p.db.planFrames[:len(p.db.planFrames)-1]
 }
 
@@ -207,7 +227,7 @@ func (db *engine) restartPlanning(bound []Value, f func() error) error {
 	frame := &planFrame{custom: true, values: bound, adopt: true}
 	db.planFrames = append(db.planFrames, frame)
 	defer func() {
-		frame.ended = true
+		frame.finish()
 		db.planFrames = db.planFrames[:len(db.planFrames)-1]
 	}()
 	return f()
@@ -219,7 +239,7 @@ func (db *engine) withPlanValues(bound []Value, f func() error) error {
 	frame := &planFrame{custom: true, values: bound}
 	db.planFrames = append(db.planFrames, frame)
 	defer func() {
-		frame.ended = true
+		frame.finish()
 		db.planFrames = db.planFrames[:len(db.planFrames)-1]
 	}()
 	return f()
@@ -452,4 +472,75 @@ func (db *engine) bindPartParams(params []Value, ptypes *paramTypes) ([]Value, e
 		return nil, err
 	}
 	return bindParams(params, ptys, db.inputZone())
+}
+
+// resolvedScanInput saves stage one only when resolution made no assumptions
+// about a binding (including LIMIT/OFFSET). The only expression tree needing
+// a new frame is the filter. All remaining slices are read-only from here on.
+func resolvedScanInput(p *selectPlan, f *planFrame) *selectPlan {
+	if f == nil || f.custom || f.sensitive || f.nullRead || p.filter == nil ||
+		len(p.rels) != 1 || p.rels[0].srf != nil || p.rels[0].cte != nil || p.rels[0].derived != nil ||
+		p.isAgg || p.hasWindow || p.having != nil || len(p.orderExprs) != 0 {
+		return nil
+	}
+	for _, e := range p.projections {
+		if e.kind != reColumn {
+			return nil
+		}
+	}
+	filter := rebindScanFilter(p.filter, nil, 0)
+	if filter == nil {
+		return nil
+	}
+	input := *p
+	input.filter = filter
+	return &input
+}
+
+// Detach on publication, then copy only paths to parameters on each miss.
+// Decline unfamiliar nodes and deep predicates rather than retaining mutable
+// or frame-dependent state in a shared statement.
+func rebindScanFilter(e *rExpr, f *planFrame, depth int) *rExpr {
+	if depth > 64 {
+		return nil
+	}
+	switch e.kind {
+	case reParam:
+		out := *e
+		out.plan = f
+		return &out
+	case reAnd, reOr, reCompare:
+		left := rebindScanFilter(e.lhs, f, depth+1)
+		right := rebindScanFilter(e.rhs, f, depth+1)
+		if left == nil || right == nil {
+			return nil
+		}
+		if left == e.lhs && right == e.rhs {
+			return e
+		}
+		out := *e
+		out.lhs, out.rhs = left, right
+		return &out
+	default:
+		if e.kind == reColumn || estimatorLiteral(e) {
+			return e
+		}
+		return nil
+	}
+}
+
+// planCustomScan runs after the normal scan-cache signature and binding
+// checks. Reopen the catalog relation and search all legal paths afresh.
+func (db *engine) planCustomScan(sel *selectStmt, input *selectPlan, types *paramTypes) (queryPlan, error) {
+	if input != nil {
+		if rel, ok := db.planRelScope(input.rels[0]); ok {
+			p := *input
+			p.filter = rebindScanFilter(input.filter, db.currentPlanFrame(), 0)
+			rels := []scopeRel{rel}
+			rewriteWhere(&p, rels)
+			db.selectAccessPaths(&p, rels, nil)
+			return queryPlan{sel: &p}, nil
+		}
+	}
+	return db.planQuery(queryExpr{Select: sel}, nil, nil, types)
 }

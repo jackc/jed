@@ -137,6 +137,7 @@ import {
   paramValue,
   PLAN_MEMO_CAPACITY,
   Planning,
+  planningColumns,
   planMemoKey,
   restartPlanningSteps,
   withPlanValues,
@@ -6978,7 +6979,7 @@ export class Engine {
       if (offset === undefined || offset !== source) sameRelation = false;
       if (sameRelation && splits.length < 2 && st?.mcv.length) {
         const common = BigInt(st.mcv.length);
-        const commonRows = st.mcv.reduce((sum, entry) => sum + entry.rows, 0n);
+        const commonRows = st.nonnullRows - st.residual;
         if (common < buckets && commonRows > 0n && commonRows < st.rows) {
           splits.push({ buckets, common, commonRows, rows: st.rows });
           continue;
@@ -29958,24 +29959,12 @@ export class Engine {
         sel.parenJoin === true && sel.joinGroup !== true ? aliasedJoinInner(scope) : undefined,
       relMasks: [],
       pushdown: null,
-      phys: {
-        hashJoin: null,
-        joinSteps: [],
-        relationOrder: [],
-        pkOrdered: false,
-        pkReverse: false,
-        indexOrder: null,
-        joinPkOrdered: false,
-        topK: null,
-        nearest: null,
-        relBounds: [],
-        relEstimates: [],
-        relINLBounds: [],
-      },
+      phys: emptyPhysicalPlan(),
     };
     finishSelectSlots(plan, sel, scope, outputs);
     pruneDependentGroupKeys(plan, explicitKeys);
     plan.relMasks = computeRelMasks(plan);
+    ptypes.onScanResolved?.(sel, plan);
     // ——— Stage 2: logical rewrite rules (spec/design/planner.md §3) ———
     // The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
     // foldUncorrelatedInPlan is NOT a planner rewrite — it executes subqueries and needs bound
@@ -30002,17 +29991,7 @@ export class Engine {
       if (ptypes.types.length > 0 && deferReplayProbe()) return plan;
       plan.planRequest = sel.planRequest;
     }
-    optimizeSelect(plan, scope.rels, this.readSnap(), this);
-    placePairFilter(plan);
-    // The selected interval set proves the same key for every literal.
-    const access = plan.phys.relBounds[0];
-    if (
-      plan.rels.length === 1 && access?.kind === "pkSet" && isInteger(access.pkSet.pkType) &&
-      plan.filter?.kind === "inList" && plan.filter.operands.length === access.pkSet.specs.length &&
-      plan.filter.operands.every((e) => e.kind === "compare" && e.op === "eq" &&
-        kregOf(e) === undefined && e.lhs.kind === "column" && e.rhs.kind === "constInt")
-    ) plan.filter = null;
-    this.chooseExistenceJoins(plan);
+    this.selectAccessPaths(plan, scope.rels);
     if (sel.planRequest) checkPlanRequest(plan, sel.planRequest);
     if (
       plan.isAgg &&
@@ -30025,6 +30004,31 @@ export class Engine {
     ) {
       return groupBeforeJoin(this, sel, plan, scope.rels);
     }
+    return plan;
+  }
+
+  private selectAccessPaths(plan: SelectPlan, rels: ScopeRel[]): void {
+    optimizeSelect(plan, rels, this.readSnap(), this);
+    placePairFilter(plan);
+    // The selected interval set proves the same key for every literal.
+    const access = plan.phys.relBounds[0];
+    if (
+      plan.rels.length === 1 && access?.kind === "pkSet" && isInteger(access.pkSet.pkType) &&
+      plan.filter?.kind === "inList" && plan.filter.operands.length === access.pkSet.specs.length &&
+      plan.filter.operands.every((e) => e.kind === "compare" && e.op === "eq" &&
+        kregOf(e) === undefined && e.lhs.kind === "column" && e.rhs.kind === "constInt")
+    ) plan.filter = null;
+    this.chooseExistenceJoins(plan);
+  }
+
+  // The retained input has only a base relation and immutable expressions. Each
+  // binding owns its rewrite and physical decisions, even with an open cursor.
+  private replanScan(input: ResolvedScan, rel: ScopeRel): SelectPlan {
+    cancellationCheckpoint();
+    const plan: SelectPlan = { ...input, pushdown: null, phys: emptyPhysicalPlan() };
+    const rels = [rel];
+    rewriteWhere(plan, rels);
+    this.selectAccessPaths(plan, rels);
     return plan;
   }
 
@@ -32792,19 +32796,22 @@ export class Engine {
         if (hit !== undefined)
           return yield* this.buildScanRowsSteps(hit.sp, bound, 0n, c.resultTypes);
       }
-      const ptypes = new ParamTypes();
-      const [plan, reuse] = planForMemo(bound, () => this.planQuery(stmt, null, [], ptypes));
+      const input = c.resolved;
+      const rel = input && this.estimatePlanRelScope(input.rels[0]!);
+      const ptypes = rel ? null : new ParamTypes();
+      const [plan, reuse] = planForMemo(bound, () =>
+        rel ? this.replanScan(input!, rel) : this.planQuery(stmt, null, [], ptypes!),
+      );
       if (plan.kind !== "select") return null;
       const captured = this.session.capturePlan
         ? withPlanValues(bound, () => this.captureQuery(plan))
         : undefined;
       const subqueryCost = { value: 0n };
-      yield* this.foldUncorrelatedInSelectSteps(plan, bound, EMPTY_CTE_CTX, subqueryCost);
+      if (ptypes) yield* this.foldUncorrelatedInSelectSteps(plan, bound, EMPTY_CTE_CTX, subqueryCost);
       if (
         c.sensitive &&
         snap === this.committed &&
-        !ptypes.uncacheable &&
-        this.planCacheable(plan)
+        (!ptypes || (!ptypes.uncacheable && this.planCacheable(plan)))
       ) {
         if (c.memo.length === PLAN_MEMO_CAPACITY) c.memo.shift();
         c.memo.push({ key, sp: plan, reuse });
@@ -32828,9 +32835,18 @@ export class Engine {
     let bound: Value[];
     let facts: { sensitive: boolean; nullRead: boolean };
     let customReusable = false;
+    let resolved: ResolvedScan | undefined;
     try {
       ptypes = new ParamTypes();
       if (holder && params.length === 0 && snap === this.committed) ptypes.scanSubqueries = [];
+      if (holder && params.length && snap === this.committed && !stmt.planRequest) {
+        ptypes.onScanResolved = (sel, plan) => {
+          if (sel !== stmt || !planning.probing()) return;
+          // Early reads (e.g. LIMIT $1) would have to be redone on each binding.
+          const early = planning.probeFacts();
+          if (!early.sensitive && !early.nullRead) resolved = resolvedScanInput(plan);
+        };
+      }
       const plan = this.planQuery(stmt, null, [], ptypes);
       if (plan.kind !== "select") return null; // set-op / VALUES / WITH — a scan lane does not cover it
       probe = plan;
@@ -32889,6 +32905,7 @@ export class Engine {
         plabels,
         resultTypes,
         sensitive: facts.sensitive,
+        resolved: facts.sensitive ? resolved : undefined,
         nullRead: facts.nullRead,
         memo: customReusable ? [{ key: planMemoKey(bound), sp }] : [],
       };
@@ -42239,7 +42256,8 @@ type CurrentColumnCounts = {
   averageWidth: bigint | null;
 };
 
-type CurrentColumnStatistics = CurrentColumnCounts & {
+export type CurrentColumnStatistics = CurrentColumnCounts & {
+  residual: bigint; // Non-NULL rows left after scaling and capping the MCVs.
   mcv: { key: Uint8Array; rows: bigint }[];
   // The bounds share the snapshot's immutable fact, like the MCV keys.
   histogram: StatisticsValue[];
@@ -42411,6 +42429,7 @@ function statisticsSelectivity(rows: bigint, population: bigint): Selectivity {
 
 function statisticsScale(n: bigint, numerator: bigint, denominator: bigint): bigint {
   if (n <= 0n || numerator <= 0n || denominator <= 0n) return 0n;
+  if (n === denominator) return numerator;
   return scaleEstimateCeil(n, { numerator, denominator });
 }
 
@@ -42421,9 +42440,10 @@ function currentColumnCounts(
   rel: ScopeRel,
   column: number,
   fact = engine.estimatorColumnStatistics(rel.db, rel.table.name, column),
+  population?: bigint,
 ): CurrentColumnCounts | null {
   if (fact === undefined) return null;
-  const rows = engine.estimatorStore(rel.db, rel.table.name).count() ?? 0n;
+  const rows = population ?? engine.estimatorStore(rel.db, rel.table.name).count() ?? 0n;
   if (fact.analyzedRows === 0n && rows !== 0n) return null;
   const nullRows =
     fact.analyzedRows === 0n
@@ -42458,7 +42478,14 @@ function currentColumnStatistics(
 ): CurrentColumnStatistics | null {
   const fact = engine.estimatorColumnStatistics(rel.db, rel.table.name, column);
   if (fact === undefined) return null;
-  const counts = currentColumnCounts(engine, rel, column, fact);
+  // A scan may need the same MCVs to price several complete pipelines. Scale
+  // them once for this population. Each use still observes its own bindings.
+  const rows = engine.estimatorStore(rel.db, rel.table.name).count() ?? 0n;
+  const type = rel.table.columns[column]!.type;
+  const scratch = planningColumns();
+  const hit = scratch?.get(fact);
+  if (hit && hit.column === column && hit.type === type && hit.stats.rows === rows) return hit.stats;
+  const counts = currentColumnCounts(engine, rel, column, fact, rows);
   if (counts === null) return null;
   let remaining = counts.nonnullRows;
   let sampledMcvRows = 0;
@@ -42471,16 +42498,19 @@ function currentColumnStatistics(
     // copy per call dominated the planning of a statement over analyzed columns.
     return { key: entry.value.key, rows: scaled };
   });
-  return {
+  const stats = {
     ...counts,
+    residual: remaining,
     mcv,
     histogram: fact.histogram,
-    interpolates: statisticsInterpolates(rel.table.columns[column]!.type),
+    interpolates: statisticsInterpolates(type),
     completeMcv:
       !fact.stale &&
       BigInt(fact.sampleRows) === fact.analyzedRows &&
       sampledMcvRows === fact.sampleNonNullRows,
   };
+  if (scratch && scratch.size < 16) scratch.set(fact, { column, type, stats });
+  return stats;
 }
 
 function statisticsColumn(expr: RExpr, rel: ScopeRel): number | null {
@@ -42711,13 +42741,11 @@ function statisticsEqualityRows(current: CurrentColumnStatistics, probe: Statist
   const mcv = current.mcv.find((entry) => compareBytes(entry.key, probe.key) === 0);
   if (mcv !== undefined) return mcv.rows;
   if (current.completeMcv) return 0n;
-  let mcvRows = current.mcv.reduce((sum, entry) => saturatingEstimateAdd(sum, entry.rows), 0n);
-  if (mcvRows > current.nonnullRows) mcvRows = current.nonnullRows;
   const remainingNdv =
     current.ndv === null || current.ndv - BigInt(current.mcv.length) < 1n
       ? 1n
       : current.ndv - BigInt(current.mcv.length);
-  return statisticsScale(current.nonnullRows - mcvRows, 1n, remainingNdv);
+  return statisticsScale(current.residual, 1n, remainingNdv);
 }
 
 function statisticsKeySatisfies(order: number, op: BinaryOp): boolean {
@@ -42748,14 +42776,11 @@ function statisticsLessRows(
   const key = probe.key;
   const op: BinaryOp = inclusive ? "le" : "lt";
   let mcvRows = 0n;
-  let allMcvRows = 0n;
   for (const entry of current.mcv) {
-    allMcvRows = saturatingEstimateAdd(allMcvRows, entry.rows);
     if (statisticsKeySatisfies(compareBytes(entry.key, key), op))
       mcvRows = saturatingEstimateAdd(mcvRows, entry.rows);
   }
-  if (allMcvRows > current.nonnullRows) allMcvRows = current.nonnullRows;
-  const residual = current.nonnullRows - allMcvRows;
+  const residual = current.residual;
   let histogramRows: bigint;
   if (current.histogram.length >= 2) {
     histogramRows = statisticsHistogramRows(
@@ -42812,17 +42837,14 @@ function statisticsPairedRows(
     return above < below ? above : below;
   }
   let mcvRows = 0n;
-  let allMcvRows = 0n;
   for (const entry of current.mcv) {
-    allMcvRows = saturatingEstimateAdd(allMcvRows, entry.rows);
     if (
       statisticsKeySatisfies(compareBytes(entry.key, lower.key), lowerOp) &&
       statisticsKeySatisfies(compareBytes(entry.key, upper.key), upperOp)
     )
       mcvRows = saturatingEstimateAdd(mcvRows, entry.rows);
   }
-  if (allMcvRows > current.nonnullRows) allMcvRows = current.nonnullRows;
-  const residual = current.nonnullRows - allMcvRows;
+  const residual = current.residual;
   let histogramRows: bigint;
   if (current.histogram.length >= 2) {
     const span =
@@ -56652,6 +56674,23 @@ export type PhysicalPlan = {
   relINLBounds: (ScanBound | null)[];
 };
 
+function emptyPhysicalPlan(): PhysicalPlan {
+  return {
+    hashJoin: null,
+    joinSteps: [],
+    relationOrder: [],
+    pkOrdered: false,
+    pkReverse: false,
+    indexOrder: null,
+    joinPkOrdered: false,
+    topK: null,
+    nearest: null,
+    relBounds: [],
+    relEstimates: [],
+    relINLBounds: [],
+  };
+}
+
 export function physicalRelOrdinal(plan: SelectPlan, position: number): number {
   return plan.phys.relationOrder.length === plan.rels.length
     ? plan.phys.relationOrder[position]!
@@ -56830,6 +56869,44 @@ export type BuiltRows = {
   finishPlan?: (count: bigint) => readonly PlanNode[];
 };
 
+// Only share the value-independent output of stage 1 (estimator.md §6.1).
+// Limit the tree to immutable expressions. A subplan, a runtime cache on an
+// expression, or a new kind of node needs its own review before sharing.
+type ResolvedScan = Readonly<Omit<SelectPlan, "phys" | "pushdown">>;
+
+function reusableScanPredicate(expr: RExpr, depth = 0): boolean {
+  if (depth > 64) return false;
+  switch (expr.kind) {
+    case "and":
+    case "or":
+    case "compare":
+      return reusableScanPredicate(expr.lhs, depth + 1) && reusableScanPredicate(expr.rhs, depth + 1);
+    case "not":
+    case "isNull":
+      return reusableScanPredicate(expr.operand, depth + 1);
+    default:
+      return expr.kind === "column" || estimatorLiteral(expr);
+  }
+}
+
+function resolvedScanInput(plan: SelectPlan): ResolvedScan | undefined {
+  if (
+    plan.rels.length !== 1 ||
+    plan.rels[0]!.derived !== undefined ||
+    plan.rels[0]!.srf !== undefined ||
+    plan.rels[0]!.cte !== undefined ||
+    plan.isAgg ||
+    plan.having !== null ||
+    plan.hasWindow ||
+    plan.orderExprs.length !== 0 ||
+    !plan.projections.every((e) => e.kind === "column") ||
+    !plan.filter ||
+    !reusableScanPredicate(plan.filter)
+  ) return undefined;
+  const { phys: _phys, pushdown: _pushdown, ...input } = plan;
+  return input;
+}
+
 // ScanCache is a prepared statement's memoized scan plan (spec/design/api.md §2.4): the resolved
 // SelectPlan (shared by reference, so a cache hit rebuilds the cursor around the SAME plan object and
 // re-plans nothing) plus the finalized $N param types, stamped with the database identity (core) and
@@ -56849,6 +56926,7 @@ export type ScanCache = {
   // sensitive: the probe plan read a parameter's value (estimator.md §6.1), so sp is not reused —
   // each execution takes its custom plan, from memo on an exact or proven equivalent binding.
   sensitive: boolean;
+  resolved?: ResolvedScan;
   // nullRead: the probe plan assumed a parameter non-NULL; a binding with a NULL takes its custom
   // plan.
   nullRead: boolean;

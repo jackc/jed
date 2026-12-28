@@ -278,7 +278,8 @@ when its probe read a value. The reads are:
 - a contradiction proof that compares two literals: two comparisons on one operand, a comparison
   between two literals, or two scan-bound sources of one key (§7, [planner.md](planner.md) §3.1);
   and a bare boolean parameter conjunct;
-- the bounds of `generate_series` (§7.2);
+- the bounds of `generate_series` (§7.2) and parameterized `LIMIT` or
+  `OFFSET` counts, including their NULL and negative-count rules;
 - a premise of the partial-index implication prover ([indexes.md §9.1](indexes.md)): a comparison
   atom's parameter, an `x = ANY($N)` array, or a `$N` element of `ARRAY[…]`, read only when the
   predicate being proven mentions the premise's operand — so a parameter on a column no partial
@@ -288,7 +289,7 @@ Full primary-key or unique-key equality is not a read: it estimates `min(N, 1)` 
 so `SELECT … WHERE id = $1` stays value-blind — also on an analyzed table, by the MCV-free equality
 exception, unless the whole table fits a complete MCV list (at most 100 distinct values), where a
 literal can be proven absent. Neither is a single comparison without statistics (its structural
-fraction ignores the value), `LIMIT`/`OFFSET` (literal-only in the grammar), nor an ordered-index
+fraction ignores the value), literal `LIMIT`/`OFFSET`, nor an ordered-index
 bound's page estimate (§8.1's skeleton overlap count is permitted for a literal but not implemented;
 implementing it would make it a read). Structural `IN`/`OR` de-duplication (§7) compares parameters
 by position, never by value, and neither they nor the value-blind equality above range-check an
@@ -306,6 +307,33 @@ signature. A miss plans once with the values (no probe). Keep up to 8 custom pla
 evicted first. Exact bindings may reuse the corresponding plan. The memo is discarded with its
 entry. The one-shot `query(sql, params)` has no entry and plans probe-then-custom.
 Planning stays unmetered ([cost.md](cost.md)).
+
+**Reusing resolution on a custom miss.** Separate the reusable output of name
+and type resolution from the binding-dependent rewrite and physical search.
+A prepared SELECT may retain one immutable logical input under the same
+relation signatures and cache exclusions as the probe. Start with one
+persistent base relation, plain column outputs and parameters confined to
+supported WHERE expressions. Reject value-dependent resolution (including
+parameterized row counts), nested plans, mutable expression state and plan
+requests. An implementation may always decline and resolve afresh.
+
+For each new binding, use a private planning frame and the current catalog.
+Repeat the ordinary logical rewrites, including contradiction detection,
+then run the same physical selection and finalization as fresh planning.
+Eligibility of partial indexes, competing scan and order alternatives,
+selectivity, and any estimate shown to the caller must reflect the new
+values. Never use the previous winner as a restriction on the search.
+Neither a bound constant nor a mutable planning frame belongs in the
+shared logical input. An open cursor keeps its own chosen plan.
+
+Within a planning pass, repeated estimates may share the same scaled
+column statistics for the same facts, column and population. Keep this
+scratch bounded and discard it when planning ends. The same access
+inventory may serve multiple rules when built from identical inputs.
+These shortcuts change no estimator arithmetic, tie rules, or observations
+needed to prove a custom-plan hit. Test misses against independent fresh
+plans across selectivity changes, NULLs, schema and statistics changes,
+and different binding orders, with and without profile capture.
 
 **Reuse across bindings.** A hit must reproduce fresh planning, including all estimates, the
 physical plan, error behavior and charges. For a single non-NULL integer binding, a core may

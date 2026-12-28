@@ -89,6 +89,7 @@ type scanCache struct {
 	core        *sharedCore
 	inputs      []estimatorInputSignature
 	sp          *selectPlan
+	logical     *selectPlan // Optional immutable stage-one input for custom misses.
 	ptys        []colType
 	plabels     []string
 	resultTypes []string
@@ -432,7 +433,7 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 				if c.sensitive && len(bound) == 1 && bound[0].kind == ValInt {
 					frame.reuse = &planReuse{}
 				}
-				plan, err = db.planQuery(queryExpr{Select: stmt.Select}, nil, nil, ptypes)
+				plan, err = db.planCustomScan(stmt.Select, c.logical, ptypes)
 				// Only planning reads determine the physical reuse proof.
 				if frame.reuse != nil && frame.reuse.entries != nil {
 					reuse = frame.reuse
@@ -471,6 +472,8 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 	ptypes := &paramTypes{}
 	if sc != nil && len(params) == 0 {
 		ptypes.probeBodies = []*selectPlan{}
+	} else if sc != nil && rsnap == db.committed {
+		ptypes.templateSource = stmt.Select
 	}
 	plan, err := db.planQuery(queryExpr{Select: stmt.Select}, nil, nil, ptypes)
 	if err != nil {
@@ -538,6 +541,9 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 			core: db.core, inputs: inputs, sp: probe, ptys: ptys, plabels: plabels,
 			resultTypes: resultTypes, sensitive: sensitive, nullRead: nullRead, memo: memo,
 		}
+		if sensitive {
+			entry.logical = ptypes.logical
+		}
 		entry.capture.publish(reusable, "")
 		sc.p.Store(entry)
 	}
@@ -603,7 +609,7 @@ func (db *engine) cachedScanRows(sel *selectStmt, c *scanCache, sp *selectPlan, 
 			} else if !c.sensitive {
 				f.reuse = &planReuse{}
 			}
-			q, err := db.planQuery(queryExpr{Select: sel}, nil, nil, &paramTypes{})
+			q, err := db.planCustomScan(sel, c.logical, &paramTypes{})
 			if err != nil {
 				return err
 			}
