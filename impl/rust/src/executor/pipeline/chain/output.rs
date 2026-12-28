@@ -232,13 +232,25 @@ pub(super) fn finalize(
     let mut cols = Vec::with_capacity(width + folds.len());
     match groups {
         Groups::Whole => {}
-        Groups::Tuple(index) => cols.extend(index.columns.into_iter().map(|key| match key {
-            tuple::Key::Word(_, t, v) => Column::words(t, v),
-            tuple::Key::Integer(_, v) => Column::Integer(v),
-            tuple::Key::Decimal(slot, v) => Column::Fixed(slot, v),
-            tuple::Key::Text(_, v) => Column::Text(v),
-            tuple::Key::Bytes(_, v) => Column::Bytes(v),
-        })),
+        Groups::Tuple(index) => {
+            for key in index.columns {
+                cols.push(match key {
+                    tuple::Key::Word(_, t, v) => Column::words(t, v),
+                    tuple::Key::Integer(_, v) => Column::Integer(v),
+                    tuple::Key::IntegerText(_, format, v) => {
+                        let mut rendered = Vec::with_capacity(n);
+                        for batch in v.chunks(INTEGER_BATCH) {
+                            meter.poll()?;
+                            rendered.extend(batch.iter().map(|x| x.map(|n| format.render(n))));
+                        }
+                        Column::Text(rendered)
+                    }
+                    tuple::Key::WordText(_, _, _, v) | tuple::Key::Text(_, v) => Column::Text(v),
+                    tuple::Key::Decimal(slot, v) => Column::Fixed(slot, v),
+                    tuple::Key::Bytes(_, v) => Column::Bytes(v),
+                });
+            }
+        }
         Groups::Integer(_, index) => cols.push(Column::Integer(index.keys)),
         Groups::Decimal(slot, index) => cols.push(Column::Fixed(slot, index.keys)),
     }

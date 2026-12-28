@@ -1,13 +1,26 @@
 // Text aliases point to one mutable view per source column. Only owned
 // winners and decoded output strings may outlive the current leaf.
+import { foldCase, type PropertyTable } from "./collation.ts";
 import { COSTS } from "./costs.ts";
 import { operatorCost } from "./eval.ts";
-import type { RExpr } from "./executor.ts";
+import { rexprIsConstant, type RExpr } from "./executor.ts";
+import { bindIntegerSeries } from "./integer_groups.ts";
+import { type IntegerInputs, NULL_INTEGER } from "./integer_pipeline.ts";
 import { TAG_INLINE_BARE } from "./leaf_compact.ts";
-import { type PackedLeaf, type PNode, storedLeaf, storedIndex, type Span } from "./pmap.ts";
-import type { BatchWork } from "./typed_chain.ts";
+import { utf8Length } from "./memsize.ts";
+import { floatProjection } from "./pipeline_float.ts";
+import {
+  colAtNow,
+  type PackedLeaf,
+  type PNode,
+  storedLeaf,
+  storedIndex,
+  type Span,
+} from "./pmap.ts";
+import type { BatchWork, Word } from "./typed_chain.ts";
 import { utf8CodePoints } from "./span_filter.ts";
-import type { Value } from "./value.ts";
+import { isBool, isText } from "./types.ts";
+import { renderFloatPg, type Value } from "./value.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -78,6 +91,106 @@ export class TextSlot implements Span {
     } else bytes.set(this.buf.subarray(this.start, this.end));
     return bytes;
   }
+}
+
+// Keep the immutable string for the grouping map. Its UTF-8 width, not
+// its JS length, determines growth, hash work and payload reservations.
+export type RenderedText = { value: string | null; bytes: number };
+const textScratchLimit = 64 << 10;
+
+// Bind one varying operand with any combination of fixed affixes and
+// case conversions. This keeps operator charges constant even on NULL:
+// the only argument strict evaluation can skip is a literal.
+export function bindRenderedKey(
+  expr: RExpr,
+  inputs: IntegerInputs,
+  slots: (Float64Array | undefined)[] | undefined,
+  words: (Word | undefined)[],
+  text: (TextSlot | undefined)[],
+  work: BatchWork,
+  property: PropertyTable | undefined,
+) {
+  type Read = (node: PNode | null, i: number) => boolean;
+  const slot: RenderedText = { value: null, bytes: 0 };
+  let cost = 0n;
+  function put(value: string | null, bytes = value?.length ?? 0) {
+    work.textBytes += bytes;
+    slot.value = value;
+    slot.bytes = bytes;
+    return work.textBytes <= textScratchLimit;
+  }
+  function bind(e: RExpr, depth: number): Read | null {
+    if (!depth) return null;
+    if (e.kind === "column") {
+      const t = text[e.index];
+      if (!t) return null;
+      return () => {
+        if (t.missing) return put(null);
+        const n = t.end - t.start;
+        return n <= textScratchLimit - work.textBytes && put(t.decode(), n);
+      };
+    }
+    cost += COSTS.operatorEval;
+    if (e.kind === "casing" && !e.kreg) {
+      const input = bind(e.arg, depth - 1);
+      if (!input) return null;
+      return (node, i) => {
+        if (!input(node, i)) return false;
+        if (slot.value === null) return true;
+        const result = foldCase(slot.value, e.upper, property);
+        return put(result, utf8Length(result));
+      };
+    }
+    if (e.kind === "scalarFunc" && e.func === "text_concat" && !e.kreg) {
+      const [a, b] = e.args;
+      const prefix = a!.kind === "constText";
+      const literal = prefix ? a! : b!;
+      if (literal.kind !== "constText" || literal.value.length > textScratchLimit) return null;
+      const input = bind(prefix ? b! : a!, depth - 1);
+      if (!input) return null;
+      const bytes = utf8Length(literal.value);
+      const growth = !e.args.every(rexprIsConstant);
+      return (node, i) => {
+        if (!input(node, i)) return false;
+        if (slot.value === null) return true;
+        const n = bytes + slot.bytes;
+        if (n > textScratchLimit - work.textBytes) return false;
+        if (growth) work.units += BigInt(n) * COSTS.scalarByte;
+        return put(prefix ? literal.value + slot.value : slot.value + literal.value, n);
+      };
+    }
+    if (e.kind !== "cast" || !isText(e.target) || e.varcharLen !== null || e.to || e.kreg)
+      return null;
+    const source = e.operand;
+    const integer = bindIntegerSeries(source, inputs, slots);
+    if (integer) {
+      cost += integer.cost;
+      return (node, i) => {
+        const x = integer.read(node, i);
+        return !Number.isNaN(x) && put(x === NULL_INTEGER ? null : String(x));
+      };
+    }
+    const float = floatProjection(source, inputs, slots ? words : undefined);
+    if (float) {
+      cost += float.cost;
+      return (node, i) => {
+        const x = float.read(node, i);
+        return x !== undefined && put(x === null ? null : renderFloatPg(x, float.width === "f32"));
+      };
+    }
+    if (!slots && source.kind === "column") {
+      const t = inputs.types[source.index];
+      if (t?.kind === "scalar" && !t.host && isBool(t.scalar)) {
+        return (node, i) => {
+          const v = colAtNow(node!, i, source.index);
+          return v?.kind === "null" ? put(null) : v?.kind === "bool" && put(String(v.value));
+        };
+      }
+    }
+    return null;
+  }
+  const read = bind(expr, 8);
+  return read && { read, slot, cost };
 }
 
 // Bind a positional substring once. Both limits are zero-based code

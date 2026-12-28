@@ -1066,6 +1066,11 @@ fn execution_paths_buffered_integer_groups() {
         "WITH c AS MATERIALIZED (SELECT id,p,q FROM t) \
          SELECT (k%17)*4096,count(v),sum(v) FROM (SELECT id AS k,p*q AS v FROM c) d \
          GROUP BY 1 ORDER BY 1",
+        "WITH c AS MATERIALIZED (SELECT p,q FROM t) \
+         SELECT p::text,count(*),count(q),sum(q),min(q),max(q) FROM c GROUP BY 1 ORDER BY 1 LIMIT 10",
+        "WITH c AS MATERIALIZED (SELECT id,p,q FROM t ORDER BY id DESC LIMIT 600 OFFSET 20) \
+         SELECT lower('TAG'||(p/3%19)::text||'東京'),q,count(*),sum(id) FROM c WHERE q>1 \
+         GROUP BY 1,2 ORDER BY 1,2 LIMIT 10",
     ] {
         s.set_work_mem(1 << 20);
         let mut typed = s.query(sql, &[]).unwrap();
@@ -1088,6 +1093,27 @@ fn execution_paths_buffered_integer_groups() {
         assert!(spilled.stats().paths.iter().any(|p| p.path == "group/row"));
         assert_eq!(actual, expected, "{sql}");
         assert_eq!(stats.plan, spilled.stats().plan, "{sql}");
+    }
+
+    // The eleven distinct keys fit in both budgets. The decorated
+    // reader, however, must reserve the text of all 700 inputs.
+    let sql = "WITH c AS MATERIALIZED (SELECT q FROM t) \
+               SELECT q::text,count(*) FROM c GROUP BY 1 ORDER BY 1";
+    let width = crate::costs::MEMORY_ROW + 2 * crate::costs::MEMORY_VALUE;
+    let fixed = 700 * width as usize;
+    for (extra, expected) in [(100, "group/row"), (1400, "group/typed")] {
+        s.set_work_mem(fixed + extra);
+        let mut q = s.query(sql, &[]).unwrap();
+        assert_eq!(
+            q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap().len(),
+            11
+        );
+        let stats = q.stats();
+        assert!(
+            stats.paths.iter().any(|p| p.path == expected),
+            "{extra}: {:?}",
+            stats.paths
+        );
     }
 }
 
@@ -1186,6 +1212,13 @@ fn execution_paths_buffered_float_groups() {
          FROM t WHERE y>=0.0 GROUP BY k ORDER BY k",
     ];
     let typed = [
+        "SELECT (k/3%7)::text,k,count(*),count(v),sum(v),min(v),max(v) \
+         FROM t GROUP BY 1,2 ORDER BY 1,2 LIMIT 10",
+        "SELECT lower('TAG'||k::text),count(*),sum(v) FROM t GROUP BY 1 ORDER BY 1",
+        "SELECT '東京'||k::text,sum(z) FROM (SELECT k,v+1 AS z FROM t) d GROUP BY 1 ORDER BY 1",
+        "SELECT y::text,count(*),sum(v) FROM t GROUP BY 1 ORDER BY 1 LIMIT 10",
+        "WITH c AS MATERIALIZED (SELECT x,y FROM t) \
+         SELECT x::text,count(*),sum(y) FROM c GROUP BY 1 ORDER BY 1 LIMIT 10",
         "WITH c AS MATERIALIZED (SELECT k,y FROM t) \
          SELECT k,count(y),sum(y),avg(y),min(y),max(y) FROM c GROUP BY k ORDER BY k LIMIT 10",
         "WITH c AS MATERIALIZED (SELECT k,v,x,y FROM t) \

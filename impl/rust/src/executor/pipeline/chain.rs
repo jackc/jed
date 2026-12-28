@@ -4,12 +4,14 @@ mod integer_groups;
 mod mixed;
 mod output;
 pub(super) use mixed::{Mixed, mixed_cte};
+mod render;
 mod scalar;
 mod tuple;
 use super::predicate::{Test, compare_charge};
 use super::*;
 use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
 pub(crate) use output::GroupOutput;
+use render::Render;
 use scalar::{Branch, Word, WordProjection};
 use std::collections::{HashMap, hash_map::Entry};
 use tuple::TupleIndex;
@@ -155,6 +157,12 @@ struct SubstringKey {
     window: SubstringWindow,
 }
 
+#[derive(Default)]
+struct TextKeys {
+    substrings: Vec<SubstringKey>,
+    rendered: Vec<(usize, Render)>,
+}
+
 impl SubstringKey {
     fn bind<'a>(expr: &'a RExpr, text: &[Option<usize>]) -> Option<(Self, &'a RExpr)> {
         let RExpr::ScalarFunc {
@@ -197,11 +205,13 @@ impl Project {
         fixed: &mut fixed::Program,
         leaf: bool,
         text_inputs: usize,
-        substrings: &mut Vec<SubstringKey>,
+        text_keys: &mut TextKeys,
+        db: &Engine,
     ) -> Option<(Self, Vec<Option<usize>>)> {
         let mut fields = Vec::new();
         let mut columns = HashMap::new();
         let mut sliced = Vec::new();
+        let mut render_cost = 0;
         let bare: Vec<_> = plan.group_keys.iter().copied().map(RExpr::Column).collect();
         for (&c, column) in plan.group_keys.iter().zip(&bare) {
             let key = if c < types.len() {
@@ -213,8 +223,14 @@ impl Project {
             // its own slot, even if another field needs the original.
             if let Some((slice, input)) = SubstringKey::bind(key, text) {
                 sliced.push(fields.len());
-                substrings.push(slice);
+                text_keys.substrings.push(slice);
                 fields.push((input, false));
+                continue;
+            }
+            if let Some((render, inner, unit)) = Render::bind(key, types, db) {
+                text_keys.rendered.push((fields.len(), render));
+                fields.push((inner, false));
+                render_cost += unit;
                 continue;
             }
             let exact = decimal_operand(key, types);
@@ -245,6 +261,7 @@ impl Project {
             operands.push(Some(index));
         }
         let mut stage = Self::bind(plan, types, text, fixed, leaf, Some(&fields))?;
+        stage.unit += render_cost;
         // Bind each occurrence for its charge before sharing the
         // projection. The ordered program includes widths and literal
         // bits. Never merge or renumber a grouping key.
@@ -759,6 +776,7 @@ struct Budget {
     original: i64,
     input_width: i64,
     decoration_width: i64,
+    decoration_payload: i64,
     state: i64,
     variable: i64,
     key_payload: i64,
@@ -819,9 +837,9 @@ impl Budget {
             None => self.original,
         };
         let filtered = kept * self.input_width;
-        let decorated = filtered + kept * self.decoration_width;
-        let output = n * self.output;
-        let state = n * self.state;
+        let decorated = filtered + kept * self.decoration_width + self.decoration_payload;
+        let output = n * self.output + self.key_payload;
+        let state = n * self.state + self.key_payload;
         if let Some(w) = self.work {
             // The ordinary key pass keeps the filtered spool until
             // the last decorated row is admitted. Only the decorated
@@ -831,7 +849,10 @@ impl Budget {
                 && output <= w
                 && self.admit(meter, input + filtered)
                 && (self.decoration_width == 0 || self.admit(meter, filtered + decorated))
-                && self.admit(meter, decorated + state + n * self.key_row + output)
+                && self.admit(
+                    meter,
+                    decorated + state + n * self.key_row + self.key_payload + output,
+                )
         } else {
             // The eager fold replaces one fixed-size entry at a time.
             self.admit(meter, decorated + state.max(output))
@@ -1012,9 +1033,9 @@ impl Chain {
                         Some(RExpr::Arith { .. } | RExpr::ConstDecimal(_))
                     )
                 }));
-        // The sealed integer reader can account for computed keys
-        // using one additional fixed-width slot per expression. Mixed
-        // payloads need the general decoration and spool measurements.
+        // A fixed-width reader separately measures payload added by
+        // computed text keys. Variable source columns need the general
+        // decoration and spool measurements.
         if computed
             && let Some(d) = data
             && (d.mixed.as_ref().is_some_and(Mixed::variable)
@@ -1022,11 +1043,11 @@ impl Chain {
                 || !plan
                     .group_expr_types
                     .iter()
-                    .all(|t| matches!(t, ResolvedType::Int(_))))
+                    .all(|t| matches!(t, ResolvedType::Int(_) | ResolvedType::Text)))
         {
             return None;
         }
-        let mut substrings = Vec::new();
+        let mut text_keys = TextKeys::default();
         let (test, operands) = if direct || computed {
             let (stage, operands) = Project::aggregate(
                 plan,
@@ -1035,7 +1056,8 @@ impl Chain {
                 &mut fixed,
                 direct,
                 text_cols.len(),
-                &mut substrings,
+                &mut text_keys,
+                db,
             )?;
             stages.push(stage);
             (None, operands)
@@ -1102,7 +1124,11 @@ impl Chain {
         };
         let groups = match width {
             0 => Groups::Whole,
-            1 if bytes.is_empty() && word(key(0)).is_none() && text[key(0)].is_none() => {
+            1 if bytes.is_empty()
+                && text_keys.rendered.is_empty()
+                && word(key(0)).is_none()
+                && text[key(0)].is_none() =>
+            {
                 match fixed.columns.get(key(0)).copied().flatten() {
                     Some(slot) => Groups::Decimal(slot, GroupIndex::default()),
                     None => Groups::Integer(key(0), GroupIndex::default()),
@@ -1114,6 +1140,7 @@ impl Chain {
                 bytes,
                 &fixed,
                 word,
+                text_keys.rendered,
             )),
         };
         let work =
@@ -1135,6 +1162,7 @@ impl Chain {
             original: data.map_or(0, |d| d.row_bytes * d.len as i64),
             input_width: MEMORY_ROW + schema.len() as i64 * MEMORY_VALUE,
             decoration_width: plan.group_exprs.len() as i64 * MEMORY_VALUE,
+            decoration_payload: 0,
             output: MEMORY_ROW + (width + folds.len()) as i64 * MEMORY_VALUE,
         };
         Some(Self {
@@ -1143,7 +1171,7 @@ impl Chain {
             filter_cost: 0,
             fixed,
             text_cols,
-            substrings,
+            substrings: text_keys.substrings,
             stages,
             test,
             groups,

@@ -213,6 +213,45 @@ func TestLeafGroupTextKeyPrefix(t *testing.T) {
 	}
 }
 
+// Both windows pay the growth and hash charges for every non-NULL
+// occurrence even though only the first renders any text.
+func TestLeafGroupTextIntegerIndex(t *testing.T) {
+	cast := &rExpr{kind: reCast, operand: &rExpr{kind: reColumn}, result: scalarText}
+	key := &rExpr{kind: reScalarFunc, sfunc: sfTextConcat, sargs: []*rExpr{cast, {kind: reConstText, cText: "円"}}}
+	plan := &selectPlan{groupExprs: []*rExpr{key}, groupKeys: []int{1}}
+	k := bindPackedGroupKeys(plan, []colType{{Scalar: scalarInt64}}, nil)
+	if k == nil {
+		t.Fatal("text key did not bind")
+	}
+	p := &groupFold{}
+	p.initBatchIndex(&k.keys, &k.batch, plan.groupKeys)
+	d := p.initDense()
+	b := &k.batch
+	src := &b.columns[k.inputs[0].expr.slot]
+	for i, v := range []Value{IntValue(-1 << 63), IntValue(42), NullValue(), IntValue(0), IntValue(-1 << 63), NullValue()} {
+		src.put(i, v)
+	}
+	b.rows = 6
+	for window := range 2 {
+		b.text.reset(nil, 0)
+		b.extra = 0
+		if !p.evaluateBatchKeys(&k.keys, b, [4]uint64{0xbc << 56}) {
+			t.Fatal("declined integer text window")
+		}
+		if k.keys.integerText == nil || p.added != 3*(1-window) || p.keyBytes != int64(27*(1-window)) ||
+			d.ids[0] != 0 || d.ids[2] != 1 || d.ids[3] != 2 || d.ids[4] != 0 || d.ids[5] != 1 {
+			t.Fatalf("wrong group admission %d %d %v", p.added, p.keyBytes, d.ids[:6])
+		}
+		if k.keys.payload != 50 || b.extra != 50*costs.ScalarByte || p.hashCharge != (2*hashWork(23)+hashWork(4))*costs.HashKey {
+			t.Fatalf("payload %d growth %d hash %d", k.keys.payload, b.extra, p.hashCharge)
+		}
+		p.commitGroups()
+		if string(p.text.at(0)) != "-9223372036854775808円" || p.text.at(1) != nil || string(p.text.at(2)) != "0円" {
+			t.Fatal("lost a text representative")
+		}
+	}
+}
+
 // The filtered CTE's decorated row includes the final text only. The
 // intermediate cast and the second occurrence in ORDER BY are not part
 // of the input spool. Duplicated keys still count on every selected row.

@@ -1,0 +1,136 @@
+# Text keys on a retained projection keep their lexical ordering and NULL group.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_keys, query.order_by_alias, query.order_by_pk_scan, query.limit, query.offset, query.derived_table, query.cte, query.table_alias, query.aggregates, query.group_by, query.group_by_expr, query.union, expr.arithmetic, expr.text_concat, func.casing, cast.operator, cast.string_literal, types.text, types.i32, types.i64, types.f64, resource.cost_limit, resource.query_memory, error.division_by_zero, error.overflow_trap
+
+statement ok
+CREATE TABLE src (id integer PRIMARY KEY, k integer, v integer)
+
+statement ok
+INSERT INTO src VALUES (1,0,1),(2,2,3),(3,-2,4),(4,10,7),(5,-10,NULL),(6,NULL,11),(7,2,5),(8,-2,NULL),(9,NULL,13),(10,-10,6)
+
+# A group may first appear with a NULL measure. The integer remains available
+# to the aggregate even when the key is its text representation.
+# max_cost: 2000
+# max_query_memory_bytes: 32768
+query TIIII nosort
+WITH c AS MATERIALIZED (SELECT v AS x,k AS y FROM src ORDER BY id LIMIT 8 OFFSET 1)
+SELECT y::text AS label,count(*),count(x),sum(x),min(y) FROM c GROUP BY y::text ORDER BY label
+----
+-10
+1
+0
+NULL
+-10
+-2
+2
+1
+4
+-2
+10
+1
+1
+7
+10
+2
+2
+2
+8
+2
+NULL
+2
+2
+24
+NULL
+
+# Both consumers start at the first block with independent selection and scratch.
+# max_cost: 3000
+# max_query_memory_bytes: 32768
+query ITI nosort
+WITH c AS MATERIALIZED (SELECT id,k,v FROM src)
+SELECT 1 AS part,lower('東京ID'||(k/2)::text) AS label,count(*) FROM c WHERE id<5 GROUP BY lower('東京ID'||(k/2)::text)
+UNION ALL SELECT 2,k::text||'!',sum(v) FROM c WHERE id>5 GROUP BY k::text||'!' ORDER BY part,label
+----
+1
+東京id-1
+1
+1
+東京id0
+1
+1
+東京id1
+1
+1
+東京id5
+1
+2
+-10!
+6
+2
+-2!
+NULL
+2
+2!
+5
+2
+NULL
+24
+
+# Apply the predicate before the division. Check hidden keys and all
+# intermediate integer widths even if the result is consumed only as text.
+query TI nosort
+WITH c AS MATERIALIZED (SELECT id,v FROM src)
+SELECT (12/(id-3))::text AS label,count(*) FROM c WHERE id<3 GROUP BY (12/(id-3))::text ORDER BY label
+----
+-12
+1
+-6
+1
+
+statement error 22012
+WITH c AS MATERIALIZED (SELECT id,v FROM src) SELECT sum(v) FROM c GROUP BY (12/(id-3))::text
+
+statement error 22003
+WITH c AS MATERIALIZED (SELECT id,v FROM src) SELECT sum(v) FROM c GROUP BY ((id*1000000000)*0)::text
+
+statement ok
+CREATE TABLE wide (id integer PRIMARY KEY, k bigint)
+
+statement ok
+INSERT INTO wide VALUES (1,9007199254740992),(2,9007199254740993),(3,9007199254740992),(4,'-9223372036854775808'::bigint),(5,NULL)
+
+# Distinct full-width integer keys must survive both casts and probes.
+# max_cost: 1000
+# max_query_memory_bytes: 16384
+query TI nosort
+WITH c AS MATERIALIZED (SELECT k FROM wide)
+SELECT k::text AS label,count(*) FROM c GROUP BY k::text ORDER BY label
+----
+-9223372036854775808
+1
+9007199254740992
+2
+9007199254740993
+1
+NULL
+1
+
+# The numeric equality of the two zeros must not merge their rendered keys.
+statement ok
+CREATE TABLE signs (id integer PRIMARY KEY, x double precision)
+
+statement ok
+INSERT INTO signs VALUES (1,'-0'::double precision),(2,0.0),(3,NULL),(4,'-0'::double precision),(5,1.5)
+
+# max_cost: 1000
+# max_query_memory_bytes: 16384
+query TI nosort
+WITH c AS MATERIALIZED (SELECT x FROM signs)
+SELECT x::text AS label,count(*) FROM c GROUP BY x::text ORDER BY label
+----
+-0
+2
+0
+1
+1.5
+1
+NULL
+1

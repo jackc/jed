@@ -187,6 +187,7 @@ test("path capture preserves packed execution, plans, charges and results", () =
       "WITH c AS MATERIALIZED (SELECT id,v,flag FROM t) SELECT (k%257)*4096 AS bucket,count(*),sum(x) FROM (SELECT id AS k,v*flag AS x FROM c) s GROUP BY 1 ORDER BY 1",
       "WITH c AS (SELECT id,v*flag AS v FROM t ORDER BY id LIMIT 800 OFFSET 120) SELECT (id%257)*4096 AS k,count(*),sum(v+id) FROM c WHERE v>=0 GROUP BY 1 ORDER BY 1",
       "WITH c AS MATERIALIZED (SELECT id,v,v*flag AS p FROM t WHERE v>=0 ORDER BY id DESC LIMIT 800 OFFSET 120) SELECT (k%59)*4096 AS bucket,count(*),sum(x) FROM (SELECT id AS k,p*2+v AS x FROM c) s GROUP BY 1 ORDER BY 1",
+      "WITH c AS MATERIALIZED (SELECT v,flag FROM t) SELECT '東京'||v::text,count(*),count(flag),sum(flag),min(flag),max(flag) FROM c GROUP BY 1 ORDER BY 1 LIMIT 10",
     ];
     for (const sql of [
       ...groupedReaders,
@@ -238,11 +239,13 @@ test("path capture preserves packed execution, plans, charges and results", () =
         assert.equal(typed?.materializedRows, 0n, sql);
         assert.ok(!captured.paths.some((p) => p.path.startsWith("fallback/")), sql);
       }
-      if (sql === groupedReaders[1]) {
+      if (sql === groupedReaders[1] || sql === groupedReaders[5]) {
         // The original and filtered spools each fit (800 × 96 bytes).
         // Appending the computed key requires 800 × 128 bytes and spills.
+        // For text, 1000 × 128 bytes fit. The repeated UTF-8 payloads
+        // must still force a spill even though only eleven groups survive.
         const small = db.session({ ...limits, capturePlan: true, capturePaths: true });
-        small.setWorkMem(90000);
+        small.setWorkMem(sql === groupedReaders[1] ? 90000 : 133000);
         const spilled = observe(small);
         assert.ok(
           spilled.paths.some((p) => p.path === "group/row"),
@@ -362,6 +365,12 @@ test("typed floating groups agree with the ordinary spill path under both ceilin
     for (const sql of [
       ...packed,
       ...whole,
+      "SELECT (k/2%3)::text,k,count(*),count(v),sum(v),min(v),max(v) FROM r GROUP BY 1,2 ORDER BY 1,2",
+      "SELECT lower('TAG'||k::text)||'東京',sum(v) FROM r GROUP BY 1 ORDER BY 1",
+      "SELECT y::text,count(*),sum(v) FROM r GROUP BY 1 ORDER BY 1",
+      "SELECT k::text,count(*),sum(z) FROM (SELECT k,v+1 AS z FROM r) d GROUP BY 1 ORDER BY 1",
+      "WITH c AS MATERIALIZED (SELECT k,v FROM r) SELECT v::text,count(*),sum(k) FROM c GROUP BY 1 ORDER BY 1",
+      "WITH c AS MATERIALIZED (SELECT k,v FROM r ORDER BY id LIMIT 900 OFFSET 10) SELECT (k/2)::text,count(*),sum(v) FROM c WHERE v>=3 GROUP BY 1 ORDER BY 1",
       "WITH c AS MATERIALIZED (SELECT k,y FROM r) SELECT k,count(y),sum(y),avg(y),min(y),max(y) FROM c GROUP BY k ORDER BY k",
       "WITH c AS MATERIALIZED (SELECT k,v,x,y FROM r) SELECT k,count(*),sum(x),avg(y),min(x),max(y),sum(v) FROM c GROUP BY k ORDER BY k LIMIT 10",
       "WITH c AS MATERIALIZED (SELECT k,v,x,x AS a FROM r ORDER BY id DESC LIMIT 900 OFFSET 20) SELECT k,count(a),avg(x),sum(a),sum(v) FROM c GROUP BY k ORDER BY k",

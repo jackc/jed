@@ -1,6 +1,7 @@
 // One typed fold for packed leaves and independent owned CTE readers.
 import { cancellationCheckpoint } from "./cancel.ts";
 import { byteGroupColumn } from "./catalog.ts";
+import type { PropertyTable } from "./collation.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import { EngineError } from "./errors.ts";
@@ -33,12 +34,19 @@ import type { Row, TableStore } from "./storage.ts";
 import { Decimal } from "./decimal.ts";
 import { floatTotalCmp, decimalValue, intValue, nullValue, textValue } from "./value.ts";
 import { isDecimal, isText, isBool, isFloat, isInteger, minOf, maxOf } from "./types.ts";
-import { bindPredicate, bindSubstringKey, chargeText, TextSlot } from "./pipeline_text.ts";
+import {
+  bindPredicate,
+  bindRenderedKey,
+  bindSubstringKey,
+  chargeText,
+  type RenderedText,
+  TextSlot,
+} from "./pipeline_text.ts";
 import { bindIntegerGroups, bindIntegerSeries, bindNumericSlots } from "./integer_groups.ts";
 import { ByteGroupSlot, GroupIndex } from "./typed_group_keys.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
 
-export type BatchWork = { units: bigint; decimal: number };
+export type BatchWork = { units: bigint; decimal: number; textBytes: number };
 type Owned = Exclude<CteBuffer, Row[]>;
 export type ChainSource = { store: TableStore; bound?: KeyBound } | { data: Owned };
 type Slots = (Float64Array | undefined)[];
@@ -154,7 +162,7 @@ function integerTest(filter: RExpr, inputs: IntegerInputs, slots: Slots | undefi
 
 // Group keys occupy the leading slots. A final operand projection can read
 // either a leaf or the slots produced by the last inline stage.
-type Field = { expr: RExpr; exact: boolean; body?: ByteGroupSlot };
+type Field = { expr: RExpr; exact: boolean; body?: ByteGroupSlot; rendered?: RenderedText };
 
 function decimalOperand(expr: RExpr, store: TableStore | null, prior: DecimalSlots) {
   if (expr.kind === "column") {
@@ -271,6 +279,7 @@ function bindProject(
   prior: DecimalSlots,
   priorWords: (Word | undefined)[],
   direct?: Field[],
+  property?: PropertyTable,
 ): Stage | null {
   // A downstream WHERE may already have moved into an earlier producer.
   const test = bindTest(
@@ -333,13 +342,34 @@ function bindProject(
       cols.push(null);
       continue;
     }
-    if (direct && c < plan.groupKeys.length && expr.kind === "scalarFunc") {
+    if (
+      direct &&
+      c < plan.groupKeys.length &&
+      expr.kind === "scalarFunc" &&
+      expr.func === "substr"
+    ) {
       const slice = bindSubstringKey(expr, text);
       if (!slice) return null;
       ops.push(slice.read);
       aliases.push(slice.slot);
       cols.push(null);
       emitCost += COSTS.operatorEval;
+      continue;
+    }
+    if (
+      direct &&
+      c < plan.groupKeys.length &&
+      (expr.kind === "casing" ||
+        expr.kind === "scalarFunc" ||
+        (expr.kind === "cast" && isText(expr.target)))
+    ) {
+      const key = bindRenderedKey(expr, inputs, slots, priorWords, text, work, property);
+      if (!key) return null;
+      direct[c]!.rendered = key.slot;
+      ops.push(key.read);
+      emitCost += key.cost;
+      aliases.push(undefined);
+      cols.push(null);
       continue;
     }
     const slot = expr.kind === "column" ? text[expr.index] : undefined;
@@ -496,7 +526,7 @@ export function bindTerminal(
   const trial = costs && chainCosts(plans.length);
   const body = plans[0]!;
   const inputs = new IntegerInputs(store.columnTypes(), body.filter, body.projections);
-  const work: BatchWork = { units: 0n, decimal: 0 };
+  const work: BatchWork = { units: 0n, decimal: 0, textBytes: 0 };
   const stages: Stage[] = [];
   let slots: Slots | undefined;
   const { reads, text: sourceText } = textInputs(store, body.relMasks[0]!);
@@ -717,6 +747,7 @@ export function* typedChainSteps(
   work: number,
   meter: Meter,
   costs?: ChainCosts,
+  property?: PropertyTable,
 ): Steps<GroupOutput | null> {
   const leaf = producers[0] ?? plan;
   const base = "store" in source && source.bound ? source : null;
@@ -725,7 +756,7 @@ export function* typedChainSteps(
   const eager = base && !base.store.isFileBacked() && meter.queryMemoryActive();
   const mask = leaf.relMasks[0]!;
   const variable = base?.store.anySpillableTouched(mask);
-  const dynamic: BatchWork = { units: 0n, decimal: 0 };
+  const dynamic: BatchWork = { units: 0n, decimal: 0, textBytes: 0 };
   const { reads: textReads, text: sourceText } = textInputs(
     "store" in source ? source.store : null,
     mask,
@@ -828,6 +859,7 @@ export function* typedChainSteps(
       decimal,
       words,
       aggregate?.fields,
+      property,
     );
     if (!stage) return null;
     stages.push(stage);
@@ -850,7 +882,7 @@ export function* typedChainSteps(
   if (!residual) return null;
   const { pass, testCost } = residual;
   const keys = aggregate ? plan.groupKeys.map((_, i) => i) : plan.groupKeys;
-  const groups = new GroupIndex(keys, values, decimal, text, words, direct?.fields);
+  const groups = new GroupIndex(keys, values, decimal, text, words, aggregate?.fields);
   const totals = new Map<DecimalSlot, DecimalTotals>();
   const floatTotals = new Map<Word, FloatTotals>();
   const folds: GroupFold[] = [];
@@ -954,6 +986,7 @@ export function* typedChainSteps(
   // then retains only survivors through grouping and finalization.
   let eagerInput = 0;
   let survivors = 0;
+  let decoratedPayload = 0;
   let kept = 0;
   let done = false;
   let declined = false;
@@ -973,19 +1006,21 @@ export function* typedChainSteps(
     const bytes = stage ? stage.emitted * width : original;
     if (stage && !admit(stage.matches * reader.rowBytes + bytes)) return false;
     const filtered = width * kept;
-    const extended = filtered + kept * plan.groupExprs.length * MEMORY_VALUE;
-    const state = groups.size * entry;
-    const rows = groups.size * output;
+    const extended = filtered + kept * plan.groupExprs.length * MEMORY_VALUE + decoratedPayload;
+    const state = groups.size * entry + groups.retained;
+    const rows = groups.size * output + groups.retained;
+    const keyBytes = groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + groups.retained;
     if (!work) return admit(extended + Math.max(state, rows));
     // The ordinary blocking path copies survivors, then appends key
     // expressions into a separate spool. Only the latter reaches grouping.
     return (
       bytes <= work &&
       extended <= work &&
+      keyBytes <= work &&
       rows <= work &&
       admit(bytes + filtered) &&
       (!plan.groupExprs.length || admit(filtered + extended)) &&
-      admit(extended + state + groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + rows)
+      admit(extended + state + keyBytes + rows)
     );
   }
 
@@ -1010,6 +1045,7 @@ export function* typedChainSteps(
     }
     dynamic.units = 0n;
     dynamic.decimal = 0;
+    dynamic.textBytes = 0;
     if (integers && node?.packed && first < end) {
       const stage = stages[0]!;
       const n = integers.batch(node, node.packed, first, end, stage.pass, meter, replaceExact);
@@ -1104,6 +1140,9 @@ export function* typedChainSteps(
       }
       const at = groups.probe(j) ?? create();
       hashBytes += groups.hashUnits;
+      // On a fixed-width owned reader the only variable payloads are
+      // computed keys. Decoration holds every survivor, including duplicates.
+      if (data && !mixed) decoratedPayload += groups.payload;
       if (at < 0) return false;
       folded++;
       survivors += size;

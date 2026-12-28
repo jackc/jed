@@ -8,7 +8,7 @@ import { type PNode, type Span, storedIndex, storedLeaf } from "./pmap.ts";
 import type { Word } from "./typed_chain.ts";
 import type { GroupKey } from "./group_output.ts";
 import { decimalPayload, type DecimalSlot } from "./pipeline_decimal.ts";
-import type { TextSlot } from "./pipeline_text.ts";
+import type { RenderedText, TextSlot } from "./pipeline_text.ts";
 
 type Scalar = number | bigint | string | null;
 type Level = Map<Scalar, Level | number>;
@@ -90,7 +90,7 @@ type Part = {
   source: number;
   word?: Word;
   decimal?: DecimalSlot;
-  text?: TextSlot;
+  text?: TextSlot | RenderedText;
   body?: ByteGroupSlot;
   output: GroupKey;
   value: Scalar;
@@ -115,7 +115,7 @@ export class GroupIndex {
     decimals: (DecimalSlot | undefined)[],
     text: (TextSlot | undefined)[],
     words: (Word | undefined)[],
-    fields?: { body?: ByteGroupSlot }[],
+    fields?: { body?: ByteGroupSlot; rendered?: RenderedText }[],
   ) {
     this.integers = integers;
     this.parts = keys.map((source): Part => {
@@ -125,7 +125,7 @@ export class GroupIndex {
         return { source, body, output, value: null, bytes: 0 };
       }
       const slot = decimals[source];
-      const lane = text[source];
+      const lane = fields?.[source]?.rendered ?? text[source];
       const word = words[source];
       const output: GroupKey = word
         ? word.kind === "bool"
@@ -176,8 +176,10 @@ export class GroupIndex {
     for (const part of this.parts) {
       if (part.text) {
         const t = part.text;
-        if (t.missing || t.end - t.start > 16) return -1;
-        const s = this.textKey(t);
+        const n = "value" in t ? t.bytes : t.end - t.start;
+        if (n > 16) return -1;
+        const s = "value" in t ? t.value : t.missing ? null : this.textKey(t);
+        if (s === null) return -1;
         let code = this.symbols.get(s);
         if (code === undefined) {
           if (this.symbols.size >= 256) return -1;
@@ -185,7 +187,7 @@ export class GroupIndex {
           this.symbols.set(s, code);
         }
         part.value = s;
-        part.bytes = t.end - t.start;
+        part.bytes = n;
         this.payload = part.bytes;
         this.hashUnits = hashWork(part.bytes);
         key = key * 65536 + code;
@@ -216,8 +218,13 @@ export class GroupIndex {
         part.bytes = decimalPayload(part.value ?? undefined);
       } else if (part.text) {
         const t = part.text;
-        part.value = t.missing ? null : this.textKey(t);
-        part.bytes = t.missing ? 0 : t.end - t.start;
+        if ("value" in t) {
+          part.value = t.value;
+          part.bytes = t.bytes;
+        } else {
+          part.value = t.missing ? null : this.textKey(t);
+          part.bytes = t.missing ? 0 : t.end - t.start;
+        }
       } else if (part.body) {
         const t = part.body;
         part.value = t.probe();

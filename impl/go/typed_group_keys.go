@@ -1,6 +1,9 @@
 package jed
 
-import "math/bits"
+import (
+	"math/bits"
+	"strconv"
+)
 
 // A packed scan owns its key inputs. Pipeline keys share the reader's
 // input slots with the aggregate operands.
@@ -20,9 +23,10 @@ func bindPackedGroupKeys(plan *selectPlan, types []colType, env *evalEnv) *packe
 }
 
 type typedGroupKeys struct {
-	payload int64
-	roots   []*typedExpr
-	cost    int64
+	payload     int64
+	roots       []*typedExpr
+	cost        int64
+	integerText *integerTextIndex
 }
 
 // Bind in master key order. A synthetic input index addresses the
@@ -164,9 +168,113 @@ func (p *groupFold) initBatchIndex(k *typedGroupKeys, b *typedBatch, cols []int)
 		p.tuple = t
 	} else if class == layoutVarbytes {
 		p.text = newTextGroups()
+		k.integerText = bindIntegerTextIndex(k.roots[0], b)
 	} else {
 		p.wordClass, p.wordKey = class, true
 	}
+}
+
+// The ordinary decimal rendering is injective, even with a fixed prefix
+// or suffix. Use the integer in place of the text hash table, retaining
+// the final text for ordering, spill and output. A parameter is fixed for
+// the lifetime of the typed program.
+type integerTextIndex struct {
+	input          *typedExpr
+	prefix, suffix []byte
+}
+
+func bindIntegerTextIndex(x *typedExpr, b *typedBatch) *integerTextIndex {
+	var t integerTextIndex
+	if x.text != nil && x.text.expr.kind == reScalarFunc && x.text.expr.sfunc == sfTextConcat && x.text.growth {
+		e := x.text.expr
+		switch {
+		case e.sargs[0].kind == reConstText || e.sargs[0].kind == reParam:
+			t.prefix = b.columns[x.left.slot].textAt(0)
+			x = x.right
+		case e.sargs[1].kind == reConstText || e.sargs[1].kind == reParam:
+			t.suffix = b.columns[x.right.slot].textAt(0)
+			x = x.left
+		default:
+			return nil
+		}
+	}
+	// bindText already excludes custom and constrained casts.
+	if x.text == nil || x.text.expr.kind != reCast || !layoutClasses[b.columns[x.left.slot].class].integer {
+		return nil
+	}
+	t.input = x.left
+	return &t
+}
+
+func (x *integerTextIndex) render(buf *textBuffer, v int64) []byte {
+	if x.prefix == nil && x.suffix == nil {
+		return buf.integer(v)
+	}
+	buf.reserve(len(x.prefix) + 20 + len(x.suffix))
+	span := append(buf.free[:0], x.prefix...)
+	span = strconv.AppendInt(span, v, 10)
+	span = append(span, x.suffix...)
+	return buf.take(len(span))
+}
+
+func (p *groupFold) probeIntegerText(k *typedGroupKeys, b *typedBatch) bool {
+	x, d, t := k.integerText, p.dense, p.text
+	src := x.input.eval(b, &d.selected)
+	if src == nil {
+		return false
+	}
+	k.payload = 0
+	left := b.text.left
+	concat := x.prefix != nil || x.suffix != nil
+	for j, word := range d.selected {
+		for live := bits.Reverse64(word); live != 0; live &= live - 1 {
+			i := 64*j + bits.TrailingZeros64(live)
+			if src.missing(i) {
+				d.ids[i] = p.internText(nil, d.n).id - 1
+				continue
+			}
+			v := src.integer(i)
+			next := d.n + p.added
+			id := t.integerOrdinal(uint64(v), next)
+			if id == next {
+				span := x.render(&t.buffer, v)
+				t.appendKey(id, span)
+				p.keyBytes += int64(len(span))
+				p.added++
+			}
+			d.ids[i] = id
+			// Reuse rendering only. Each selected occurrence still pays for
+			// its final bytes and consumes the same expression window.
+			n := len(t.at(id))
+			k.payload += int64(n)
+			p.hashCharge += hashWork(int64(n)) * costs.HashKey
+			left -= n
+			if concat {
+				left -= n - len(x.prefix) - len(x.suffix)
+				if b.perRow != nil {
+					b.perRow[i] += costs.ScalarByte * int64(n)
+				}
+			}
+			if left < 0 {
+				return false
+			}
+		}
+	}
+	b.text.left = left
+	if concat {
+		b.extra += costs.ScalarByte * k.payload
+	}
+	return true
+}
+
+func (p *groupFold) evaluateBatchKeys(k *typedGroupKeys, b *typedBatch, active [4]uint64) bool {
+	p.dense.selected = active
+	p.added, p.keyBytes, p.hashCharge = 0, 0, 0
+	// An imported row prefix has already seeded the ordinary byte index.
+	if k.integerText != nil && p.dense.prefix == 0 {
+		return p.probeIntegerText(k, b)
+	}
+	return k.evaluate(b, &active) && p.probeBatchKeys(k, b)
 }
 
 func (k *typedGroupKeys) evaluate(b *typedBatch, active *[4]uint64) bool {

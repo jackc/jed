@@ -271,7 +271,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 }
 
 func (g *pipelineGroups) evaluateKeys(r *typedReader, active *[4]uint64) bool {
-	return g.keyExprs.evaluate(&r.batch, active)
+	return g.fold.evaluateBatchKeys(&g.keyExprs, &r.batch, *active)
 }
 
 // Probe before committing the scan. On a decline, discard the provisional
@@ -279,9 +279,7 @@ func (g *pipelineGroups) evaluateKeys(r *typedReader, active *[4]uint64) bool {
 func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int, left int64) bool {
 	f := g.fold
 	d := f.dense
-	d.selected = active
-	f.added, f.keyBytes, f.hashCharge = 0, 0, 0
-	if !f.probeBatchKeys(&g.keyExprs, &r.batch) || f.hashCharge >= left {
+	if f.hashCharge >= left {
 		return false
 	}
 	bytes := int64(f.added)*g.base + f.keyBytes

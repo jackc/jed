@@ -2567,6 +2567,37 @@ Exceeding its budget rewinds the speculative fold and runs the usual
 decoration and grouping passes over the retained input. Packed and
 inline inputs keep their existing per-group spill decisions.
 
+#### Computed text on retained columns
+
+The same key expression can consume a stored column, an inline projection
+or a materialized reader. Bind it against the immediate input schema.
+Apply the reader's predicate before evaluating a key. Preserve the
+producer's windows and materialization boundary. A consumer can use
+private slots for the rendered values without changing a shared block
+or advancing a different reader.
+
+For an ordinary integer cast, the canonical decimal rendering is
+one-to-one. A probe may use the exact integer result, with a separate
+NULL state, when equality of the resulting text is proved equivalent.
+This proof also holds with fixed prefixes and suffixes. Preserve checked
+arithmetic at each intermediate width. Do not apply the proof to custom
+casts or use numeric order for the resulting text. Other expressions
+can use the rendered bytes directly. In particular, case conversion
+must use the resolved SQL operation and floating-point formatting must
+preserve the sign of zero. Keep the first representative and compare
+the final text with the requested collation when sorting.
+
+Every survivor pays the expression charges and hash work for the final
+key, including a repeated key whose rendering was reused. For a
+materialized reader count the additional value slot and its actual
+payload on every decorated input. Count the first representative's
+payload in each applicable group, key spool and output reservation
+according to [the grouping schedule](memory.md#54-lanes). Retain
+ordinary accounting for ORDER BY, including a top-k prefix. Keep
+temporary storage bounded and preserve spill, SQL errors and cost
+checkpoints. Native profiling observes the chosen path under both
+ceilings. A reader never rebuilds the materialized producer.
+
 #### Measurements for computed text keys
 
 [Prepared-query measurements](../../bench/go-row-materialization/results/2026-12-20/computed-text-keys.tsv)

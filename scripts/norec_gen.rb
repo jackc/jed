@@ -269,6 +269,7 @@
 #   leaf_multi_group — mixed key tuples vs equivalent expressions.
 #   leaf_text_group — stored text keys vs keys computed by appending empty text.
 #   leaf_byte_group — stored fixed and variable bytes vs an ordinary aggregate FILTER.
+#   leaf_cast_group — integer text keys over inline and materialized projections.
 #   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
 #   leaf_sort — blocking sorts agree with expression keys across heap and spill windows.
 #   leaf_text — text and integer selections vs concatenation before comparison.
@@ -510,6 +511,7 @@ DISK_SCENARIOS = {
   "leaf_multi_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_text_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_byte_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
+  "leaf_cast_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_project" => [{}],
   "leaf_whole" => [{}],
   "leaf_stream" => [{}],
@@ -10043,6 +10045,35 @@ def gen_leaf_multi_group(seed)
   out.join("\n") + "\n"
 end
 
+# Compare a typed key, a general fold and independently rendered groups.
+# In particular negative division truncates towards zero before the cast.
+def gen_leaf_cast_group(seed)
+  extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_alias
+             query.aggregates query.aggregate_filter query.group_by query.group_by_expr
+             cast.operator expr.text_concat func.casing resource.cost_limit resource.query_memory]
+  out, rows, str = seed_leaf_projections(seed, "text grouping on projected integers", extra)
+  floor = seed % 71 - 60
+  kept = rows.select { |_, _, _, v| !v || v > floor }
+  producer = "SELECT v AS x,k AS y FROM t"
+  [["y::text", ->(k) { k&.to_s }],
+   ["lower('ID'||(y/3)::text)", ->(k) { k && "id#{k.quo(3).truncate}" }]].each do |key, render|
+    groups = kept.group_by { |_, k,| render.call(k) }
+    expected = groups.sort_by { |label, _| [label.nil? ? 1 : 0, label] }.flat_map do |label, rs|
+      vs = rs.filter_map(&:last)
+      [label, rs.size, vs.size, vs.empty? ? nil : vs.sum, *vs.minmax].map(&str)
+    end
+    [["WITH c AS MATERIALIZED (#{producer}) ", "c"], ["", "(#{producer}) c"]].each do |prefix, source|
+      ["", " FILTER (WHERE TRUE)"].each do |filter|
+        sql = "#{prefix}SELECT #{key} AS label,count(*)#{filter},count(x),sum(x),min(x),max(x) " \
+              "FROM #{source} WHERE x IS NULL OR x>#{floor} GROUP BY #{key} ORDER BY label"
+        out << "# max_cost: 1000000" << "# max_query_memory_bytes: 1048576"
+        q(out, "TIIIII", sql, expected)
+      end
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 # Hex order is byte order, so the expected groups do not need a database
 # comparison function. A true aggregate FILTER forces the general fold.
 def gen_leaf_byte_group(seed)
@@ -11968,6 +11999,7 @@ SCENARIOS = {
   "leaf_multi_group" => method(:gen_leaf_multi_group),
   "leaf_text_group" => method(:gen_leaf_text_group),
   "leaf_byte_group" => method(:gen_leaf_byte_group),
+  "leaf_cast_group" => method(:gen_leaf_cast_group),
   "leaf_project" => method(:gen_leaf_project),
   "leaf_whole" => method(:gen_leaf_whole),
   "leaf_stream" => method(:gen_leaf_stream),

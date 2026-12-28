@@ -861,6 +861,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     across scans, inline projections and owned integer blocks.
   - [x] [Group on stored byte bodies](spec/design/memory.md#54-lanes)
     with bytewise class equality, including nullable tuples and bounded spill.
+  - [x] [Group on computed text over retained columns](spec/design/go-typed-execution.md#computed-text-on-retained-columns)
+    with typed integer casts and accounting for every decorated input.
   - [x] [Extend resident operators in Rust and TypeScript](spec/design/go-typed-execution.md#resident-operators-in-rust-and-typescript)
     through owned text and decimal blocks, joins, ordered projections, scalar
     lanes, distinct and membership, windows and set concatenation.

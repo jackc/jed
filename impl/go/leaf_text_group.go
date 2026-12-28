@@ -131,10 +131,11 @@ func groupSpanAt(r *paxRegion, i, dw int) []byte {
 	return payload
 }
 
-// Placement is private. Only exact equality can reuse a scan ordinal.
-// Retain the hash so growing the table never rereads large payloads.
+// A fold uses one representation throughout. For ordinary text retain
+// its hash so growth never rereads large payloads. For an injective
+// integer cast retain the exact input instead, hashing only for placement.
 type textBucket struct {
-	hash uint64
+	word uint64
 	id   int // ordinal + 1, zero means vacant
 }
 
@@ -142,14 +143,18 @@ func (t *textGroups) at(i int) []byte {
 	return t.blocks[i/typedBatchRows][i%typedBatchRows]
 }
 
-func (t *textGroups) grow() {
+func (t *textGroups) grow(integer bool) {
 	index := make([]textBucket, max(16, 2*len(t.index)))
 	for _, b := range t.index {
 		if b.id == 0 {
 			continue
 		}
 		mask := uint64(len(index) - 1)
-		i := b.hash & mask
+		hash := b.word
+		if integer {
+			hash = maphash.Comparable(t.seed, b.word)
+		}
+		i := hash & mask
 		for index[i].id != 0 {
 			i = (i + 1) & mask
 		}
@@ -162,22 +167,40 @@ func (t *textGroups) grow() {
 // when several equal keys occur in the same speculative window.
 func (t *textGroups) intern(payload []byte, hash uint64, next int) int {
 	if next >= len(t.index)*3/4 {
-		t.grow()
+		t.grow(false)
 	}
 	mask := uint64(len(t.index) - 1)
 	i := hash & mask
 	for t.index[i].id != 0 {
 		b := t.index[i]
-		if b.hash == hash && bytes.Equal(t.at(b.id-1), payload) {
+		if b.word == hash && bytes.Equal(t.at(b.id-1), payload) {
 			return b.id - 1
 		}
 		i = (i + 1) & mask
 	}
-	t.index[i] = textBucket{hash: hash, id: next + 1}
+	t.index[i] = textBucket{word: hash, id: next + 1}
 	t.buffer.reserve(len(payload))
 	key := t.buffer.take(len(payload))
 	copy(key, payload)
 	t.appendKey(next, key)
+	return next
+}
+
+// Compare the exact word before formatting. The caller appends the
+// rendered key only when this returns the next unused ordinal.
+func (t *textGroups) integerOrdinal(word uint64, next int) int {
+	if next >= len(t.index)*3/4 {
+		t.grow(true)
+	}
+	mask := uint64(len(t.index) - 1)
+	i := maphash.Comparable(t.seed, word) & mask
+	for t.index[i].id != 0 {
+		if t.index[i].word == word {
+			return t.index[i].id - 1
+		}
+		i = (i + 1) & mask
+	}
+	t.index[i] = textBucket{word: word, id: next + 1}
 	return next
 }
 

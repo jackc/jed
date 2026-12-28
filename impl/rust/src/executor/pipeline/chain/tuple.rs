@@ -24,6 +24,8 @@ impl ByteColumn {
 
 pub(super) enum Key {
     Integer(usize, Vec<Option<i64>>),
+    IntegerText(usize, Box<render::IntegerFormat>, Vec<Option<i64>>),
+    WordText(usize, Word, Option<String>, Vec<Option<String>>),
     Word(usize, Word, Vec<Option<i64>>),
     Decimal(fixed::Slot, Vec<Option<i128>>),
     Text(usize, Vec<Option<String>>),
@@ -44,10 +46,17 @@ impl TupleIndex {
         bytes: &[ByteInput],
         fixed: &fixed::Program,
         word: impl Fn(usize) -> Option<Word>,
+        rendered: Vec<(usize, Render)>,
     ) -> Self {
+        let mut rendered = rendered.into_iter().peekable();
         let columns = keys
             .map(|i| {
-                if let Some(t) = word(i) {
+                if let Some((_, render)) = rendered.next_if(|(c, _)| *c == i) {
+                    match render {
+                        Render::Integer(format) => Key::IntegerText(i, format, Vec::new()),
+                        Render::Word(t) => Key::WordText(i, t, None, Vec::new()),
+                    }
+                } else if let Some(t) = word(i) {
                     Key::Word(i, t, Vec::new())
                 } else if let Some(slot) = text[i] {
                     Key::Text(slot, Vec::new())
@@ -88,9 +97,23 @@ impl TupleIndex {
         integer: &impl Fn(usize) -> Option<i64>,
         text: &[Option<&str>],
         bytes: &[Option<&[u8]>],
+        pending: &mut i64,
     ) -> Option<(u128, i64)> {
-        use Key::{Integer, Text};
+        use Key::{Integer, IntegerText, Text};
         let (a, b, s) = match self.columns.as_slice() {
+            [IntegerText(c, format, _)] => {
+                let x = integer(*c)?;
+                return Some((x as u128, format.measure(x, pending)));
+            }
+            [IntegerText(c, format, _), Integer(d, _)]
+            | [Integer(d, _), IntegerText(c, format, _)] => {
+                let x = integer(*c)?;
+                let y = integer(*d)?;
+                return Some((
+                    (x as u64 as u128) << 64 | y as u64 as u128,
+                    format.measure(x, pending),
+                ));
+            }
             [Key::Bytes(c, column)] => {
                 let body = bytes[*c]?;
                 // Only a fixed-width column can use all 16 bytes.
@@ -141,7 +164,8 @@ impl TupleIndex {
         budget: &mut Budget,
         meter: &Meter,
     ) -> std::result::Result<usize, ()> {
-        if let Some((key, payload)) = self.compact_key(&integer, text, bytes) {
+        if let Some((key, payload)) = self.compact_key(&integer, text, bytes, pending) {
+            budget.decoration_payload += payload;
             *pending += key_meter::hash_work(payload) * COSTS.hash_key;
             let at = self.len;
             match self.compact.entry(key) {
@@ -161,11 +185,21 @@ impl TupleIndex {
         let mut hash = self.positions.hasher();
         let mut payload = 0;
         let mut work = 0;
-        for key in &self.columns {
+        for key in &mut self.columns {
             let before = payload;
             match key {
                 Key::Word(c, t, _) => integer(*c).map(|v| t.canonical(v)).hash(&mut hash),
                 Key::Integer(c, _) => integer(*c).hash(&mut hash),
+                Key::IntegerText(c, format, _) => {
+                    let x = integer(*c);
+                    x.hash(&mut hash);
+                    payload += x.map_or(0, |n| format.measure(n, pending));
+                }
+                Key::WordText(c, t, current, _) => {
+                    *current = integer(*c).map(|n| t.value(n).render());
+                    current.hash(&mut hash);
+                    payload += current.as_ref().map_or(0, String::len) as i64;
+                }
                 Key::Decimal(slot, _) => {
                     let x = fixed.values[slot.index];
                     x.hash(&mut hash);
@@ -182,6 +216,9 @@ impl TupleIndex {
             }
             work += crate::executor::key_meter::hash_work(payload - before);
         }
+        // Only computed text adds payload to the fixed-width reader.
+        // The mixed reader measures its own source and output columns.
+        budget.decoration_payload += payload;
         *pending += work * COSTS.hash_key;
         let hash = hash.finish();
         if let Some(at) = self.positions.find(hash, |at| {
@@ -189,7 +226,10 @@ impl TupleIndex {
                 Key::Word(c, t, vs) => {
                     vs[at].map(|v| t.canonical(v)) == integer(*c).map(|v| t.canonical(v))
                 }
-                Key::Integer(c, values) => values[at] == integer(*c),
+                Key::Integer(c, values) | Key::IntegerText(c, _, values) => {
+                    values[at] == integer(*c)
+                }
+                Key::WordText(_, _, current, values) => &values[at] == current,
                 Key::Decimal(slot, values) => values[at] == fixed.values[slot.index],
                 Key::Text(c, values) => values[at].as_deref() == text[*c],
                 Key::Bytes(c, column) => column.values[at].as_deref() == bytes[*c],
@@ -215,7 +255,10 @@ impl TupleIndex {
     ) {
         for key in &mut self.columns {
             match key {
-                Key::Integer(c, values) | Key::Word(c, _, values) => values.push(integer(*c)),
+                Key::Integer(c, values)
+                | Key::IntegerText(c, _, values)
+                | Key::Word(c, _, values) => values.push(integer(*c)),
+                Key::WordText(_, _, current, values) => values.push(current.take()),
                 Key::Decimal(slot, values) => values.push(fixed.values[slot.index]),
                 Key::Text(c, values) => values.push(text[*c].map(str::to_owned)),
                 Key::Bytes(c, column) => column.values.push(bytes[*c].map(Box::from)),

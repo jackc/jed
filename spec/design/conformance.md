@@ -715,6 +715,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   bodies, singly and in tuples, against an aggregate with a true FILTER
   and independently grouped results. Include arbitrary bytes, keys across
   leaf boundaries, and hand-over under small work memory.
+  **leaf_cast_group** checks text keys on nullable integers after inline
+  and materialized projections against an aggregate with a true FILTER
+  and independently rendered groups. Exercise lexical order, signed
+  division, case conversion, reader predicates and forced spill.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

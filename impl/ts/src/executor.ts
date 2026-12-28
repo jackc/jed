@@ -38950,7 +38950,8 @@ export class Engine {
           !grouped || !set || plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
           set.keyCols.length !== plan.groupKeys.length || set.slotSrc.length !== plan.groupKeys.length ||
           plan.groupKeys.some((c, i) => set.keyCols[i] !== c || set.slotSrc[i] !== i) ||
-          plan.groupExprs.some((e, i) => plan.groupExprTypes[i]!.kind !== "int" ||
+          plan.groupExprs.some((e, i) => (plan.groupExprTypes[i]!.kind !== "int" &&
+            plan.groupExprTypes[i]!.kind !== "text") ||
             !discardSafe(e) || callsHostKernel(e)) ||
           !plan.aggSpecs.length || !plan.aggSpecs.every(vectorizedSpecEligible)) return null;
       producers = stage ? [stage] : [];
@@ -38973,7 +38974,9 @@ export class Engine {
     if (work) entry += packedStateBytes(plan.aggSpecs.map(s => newAccFromSpec(s, this.session.timeZone)));
     const mark = meter.mark();
     const costs = this.explainActualProfile ? chainCosts(producers.length + 1) : undefined;
-    const groups = yield* typedChainSteps(plan, producers, source, entry, work, meter, costs);
+    const groups = yield* typedChainSteps(
+      plan, producers, source, entry, work, meter, costs, this.session.environment.property(),
+    );
     if (!groups) {
       meter.paths?.record(plan.groupKeys.length ? "fallback/group" : "fallback/aggregate");
       meter.rewind(mark);

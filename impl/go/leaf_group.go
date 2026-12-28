@@ -182,17 +182,13 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 				p.dense.selected = survivors
 				return true
 			}
-			if !k.keys.evaluate(&k.batch, &survivors) {
-				return false
-			}
-			p.charge += k.batch.extra
 			if p.dense == nil {
 				p.startDense(groups, l.regions)
 			}
-			p.dense.selected = survivors
-			if !p.probeBatchKeys(&k.keys, &k.batch) {
+			if !p.evaluateBatchKeys(&k.keys, &k.batch, survivors) {
 				return false
 			}
+			p.charge += k.batch.extra
 		} else if p.tuple != nil {
 			if !p.prepareTuple(l, first, end, groups, survivors, m) {
 				return false

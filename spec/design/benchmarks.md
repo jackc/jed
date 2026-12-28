@@ -213,6 +213,14 @@ consumer. Check the logical plan and charges with native capture, then
 measure ordinary execution under both cost ceilings. The typed grouping
 path should retain the producer's columns without reconstructing input rows.
 
+For computed text keys, compare `control_gkeys_text`, `control_tgroups_inline`
+and `control_tgroups_cte`. The latter materializes the input to the cast.
+Pair `control_tgroups_cte_repeated` (64 groups including NULL) with
+`control_tgroups_cte_unique` (32,768 groups) to check repeated formatting
+and first-admission costs on equal numbers of input rows. Keep the same SQL
+and verify lexical ordering. The arithmetic, mixed, prefix, case and float
+controls exercise neighboring expression shapes.
+
 **Floating-point readers.** Pair `control_live_real`, `control_live_double`
 and `control_live_mixed` with `control_live_real_cte`, `control_live_cte`
 and `control_live_mixed_cte` respectively. The materialized inputs expose
