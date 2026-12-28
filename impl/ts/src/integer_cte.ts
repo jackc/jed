@@ -1,4 +1,4 @@
-// Immutable integer CTE blocks. Selection and aggregate state belong to each reader.
+// Immutable CTE blocks. Selection and aggregate state belong to each reader.
 import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import type { Meter, QueryAccount } from "./cost.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
@@ -7,7 +7,15 @@ import type { KeyBound } from "./pmap.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { inRange } from "./types.ts";
 import { Decimal } from "./decimal.ts";
-import { decimalValue, textValue, intValue, nullValue } from "./value.ts";
+import {
+  decimalValue,
+  textValue,
+  intValue,
+  nullValue,
+  float32Value,
+  float64Value,
+} from "./value.ts";
+import { floatProjection } from "./pipeline_float.ts";
 import {
   IntegerInputs,
   type IntegerReader,
@@ -18,7 +26,15 @@ import {
   integerReader,
 } from "./integer_pipeline.ts";
 
+// Float64Array preserves both IEEE widths without widening their declared type.
+// Store a separate validity map only for blocks that contain a NULL.
+export type FloatLane = {
+  kind: "float";
+  width: "f32" | "f64";
+  missing: (Uint8Array | undefined)[];
+};
 export type MixedLane =
+  | FloatLane
   | { kind: "text"; bytes: (Uint8Array | null)[]; points: number[] }
   | { kind: "decimal"; scale: number; values: (bigint | null)[] };
 export type IntegerBlocks = {
@@ -55,13 +71,17 @@ export function* integerRowsSteps(
 ): Steps<Row[]> {
   const rows: Row[] = [];
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-  for (const block of data.blocks) {
+  for (const [b, block] of data.blocks.entries()) {
     if (shouldCooperate(block[0]!.length)) yield COOPERATE;
     for (let i = 0; i < block[0]!.length; i++) {
       if (data.mixed) {
         const j = rows.length;
         const row = block.map((col, c) => {
           const lane = data.mixed!.lanes[c];
+          if (lane?.kind === "float") {
+            if (lane.missing[b]?.[i]) return nullValue();
+            return lane.width === "f32" ? float32Value(col[i]!) : float64Value(col[i]!);
+          }
           if (lane?.kind === "text") {
             const b = lane.bytes[j];
             return b ? textValue(decoder.decode(b)) : nullValue();
@@ -102,15 +122,25 @@ export function* integerBlocksSteps(
   const source = plan.filter && integerPredicate(plan.filter);
   const read = source && integerReader(source.lhs, inputs);
   if (plan.filter && !read) return null;
-  const cols: IntegerReader[] = [];
+  const cols: (IntegerReader | null)[] = [];
+  const floats: ReturnType<typeof floatProjection>[] = [];
+  const lanes: FloatLane[] = [];
   const touched = new Set<number>();
   let project = COSTS.rowProduced;
   for (const expr of plan.projections) {
-    const p = integerProjection(expr, inputs);
-    if (!p) return null;
     if (gather && expr.kind === "column") touched.add(expr.index);
-    project += p.cost;
-    cols.push(p.read);
+    const p = integerProjection(expr, inputs);
+    if (p) {
+      project += p.cost;
+      cols.push(p.read);
+      continue;
+    }
+    const f = !sink && floatProjection(expr, types);
+    if (!f) return null;
+    lanes[cols.length] = { kind: "float", width: f.width, missing: [] };
+    floats[cols.length] = f;
+    project += f.cost;
+    cols.push(null);
   }
   const slots = sink ? cols.map(() => new Float64Array(width)) : undefined;
   const test = sink?.filter && integerPredicate(sink.filter);
@@ -142,6 +172,7 @@ export function* integerBlocksSteps(
   const rowBytes = MEMORY_ROW + MEMORY_VALUE * writers.length;
   const unit = COSTS.storageRowRead + (source?.cost ?? 0n);
   const data: IntegerBlocks = { blocks: [], length: 0, rowBytes };
+  if (lanes.length) data.mixed = { lanes, payload: 0 };
   const mark = meter.mark();
   const units = yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
   meter.charge(
@@ -150,15 +181,18 @@ export function* integerBlocksSteps(
       COSTS.indexFetch * BigInt(store.pointFetches(bound)),
   );
   if (costs) costs.scan = meter.accrued;
-  // Without a filter or an inline stage, the writer reads one contiguous
-  // source range. OFFSET and LIMIT only move its endpoints.
-  const keep = source || slots ? new Uint32Array(width) : null;
-  const cursor = store.scanRowsStepsIter(bound, false);
+  // A plain forward scan reads a contiguous source range. For reverse
+  // scans the selection vector records positions in consumption order.
+  const reverse = plan.phys.pkReverse;
+  const step = reverse ? -1 : 1;
+  const keep = source || slots || reverse ? new Uint32Array(width) : null;
+  const cursor = store.scanRowsStepsIter(bound, reverse);
   let declined = false;
   try {
     yield* cursor.foldPrefixSteps(width, (node, first, end) => {
       meter.guard();
-      inputs.reset(first);
+      // Repeated column scratch is indexed by physical position.
+      inputs.reset(reverse ? end + 1 : first);
       declined = true;
       let count = 0;
       let projected = 0;
@@ -174,7 +208,7 @@ export function* integerBlocksSteps(
         left -= count;
         i = start + count;
       } else {
-        for (; i < end && left > 0 && outerLeft > 0; i++) {
+        for (; i !== end && left > 0 && outerLeft > 0; i += step) {
           if (source && read) {
             const x = read(node, i);
             if (Number.isNaN(x)) return false;
@@ -205,7 +239,7 @@ export function* integerBlocksSteps(
           count++;
         }
       }
-      const scanned = i - first;
+      const scanned = Math.abs(i - first);
       const total =
         unit * BigInt(scanned) +
         (project + (test?.cost ?? 0n)) * BigInt(projected) +
@@ -217,8 +251,24 @@ export function* integerBlocksSteps(
       held = peak;
       if (count > 0) {
         const block: Float64Array[] = [];
-        for (const get of writers) {
+        for (let c = 0; c < writers.length; c++) {
           const values = new Float64Array(count);
+          const get = writers[c];
+          if (!get) {
+            const read = floats[c]!.read;
+            let missing: Uint8Array | undefined;
+            for (let j = 0; j < count; j++) {
+              const x = read(node, keep ? keep[j]! : start + j);
+              if (x === undefined) return false;
+              if (x === null) {
+                missing ??= new Uint8Array(count);
+                missing[j] = 1;
+              } else values[j] = x;
+            }
+            lanes[c]!.missing.push(missing);
+            block.push(values);
+            continue;
+          }
           for (let i = 0; i < count; i++) {
             const x = get(node, keep ? keep[i]! : start + i);
             if (Number.isNaN(x)) return false;

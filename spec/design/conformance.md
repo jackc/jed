@@ -709,6 +709,14 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   **integer_beyond** compares an `i16` or `i32` key with values around and beyond its type's
   range ([indexes.md §5.1](indexes.md)), as a literal or a join's other side, against the same test
   over an `i64` sum that no index serves.
+  **leaf_pipeline_group** checks nested arithmetic on nullable keys
+  after a bounded primary-key window. Compare a direct CTE reader, a
+  derived projection over that reader and a conditional filter against
+  the same independently grouped values, including under forced spill.
+  **leaf_float_operand** checks a real and double precision group with
+  independent NULL masks against an ordinary aggregate FILTER, including
+  a permuted reader and a neighboring integer total. Compare inline and
+  materialized mixed-width arithmetic with the same generated groups.
   **grouped_fold** — the bounded-spill aggregate folding its resident group state map in place
   ([memory.md §6.6.2](memory.md)): multi-key `GROUP BY` queries with count/sum/min/max, a growing
   decimal sum, `DISTINCT`, `FILTER`, `HAVING`, and a `WHERE`, against correlated scalar subqueries over

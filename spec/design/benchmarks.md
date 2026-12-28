@@ -171,6 +171,23 @@ to an operator.
   and a reduction. `full_scan_group_pair_expression` groups a checked
   expression total by two integer keys, including NULLs.
 
+**Grouping across intermediate relations.** Compare `control_gkeys_rank`
+and `control_gkeys_cte` on the same input and ranking calculation. Check
+`full_scan_grouppipe_cte` and `full_scan_grouppipe_materialized` for a
+computed sparse key above a primary-key window. `full_scan_grouppipe_reader`
+adds a derived projection between a materialized CTE and the grouped
+consumer. Check the logical plan and charges with native capture, then
+measure ordinary execution under both cost ceilings. The typed grouping
+path should retain the producer's columns without reconstructing input rows.
+
+**Floating-point readers.** Pair `control_live_real`, `control_live_double`
+and `control_live_mixed` with `control_live_real_cte`, `control_live_cte`
+and `control_live_mixed_cte` respectively. The materialized inputs expose
+the cost of passing a nullable real or double precision column to grouping,
+alone or alongside another width and an integer sum. Use `control_live_inline`
+and `full_scan_grouppipe_float` for computed operands. Keep both cost limits
+enabled and check the logical profiles as well as the physical paths.
+
 **Packed text ranges.** `full_scan_text_range_sum` shares one text column
 between two ordered comparisons over distinct strings with a common prefix.
 `full_scan_text_range_dict` reverses the operands and uses repeated values,
@@ -4908,7 +4925,9 @@ Rotate order, use identical prepared SQL and seeds, check the results and compar
 median time per execution within each core. Include a point lookup to expose fixed
 overhead, a bounded index join to check early exit, a repeated LATERAL body
 to check invocation accounting and a filtered aggregate to catch accidental
-loss of vectorization. Outside the timed passes, retain the native operator
+loss of vectorization. The two computed-key CTE controls and the three
+floating-point CTE controls must keep all 100,000 inputs on the typed
+grouping path. Outside the timed passes, retain the native operator
 profiles for the verification bindings. Compare plans, estimates, costs and
 actual counts across the three cores. A checksum of the returned query
 rows alone cannot detect a missing or misattributed operator.

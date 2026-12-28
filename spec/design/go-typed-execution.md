@@ -231,7 +231,11 @@ cursors keep their existing emission path.
 
 The gather still reserves each distinct source column once after scanning.
 Emission admits every output position, including aliases, in row order.
-A rejected attempt drops its provisional blocks before replay. Tests
+For a completed bare gather, Go can admit up to 256 results at once
+when the entire block fits the cost and memory budgets and precedes the
+next cancellation poll. Charge every repeated projection's payload even
+if aliases share storage. At a boundary, admit that block in order from
+the start, without rerunning the gather. Tests
 compare exact memory peaks, costs and errors against the ordinary emitter
 and overwrite a source page to check dictionary text ownership.
 
@@ -5051,8 +5055,10 @@ for bigint SUM and integer AVG may also consume these windows.
 
 ## Owned integer CTEs in Rust and TypeScript
 
-A materialized SELECT over one ascending base scan can write its integer
-outputs into statement-owned, nullable column blocks. Bind the same
+A materialized SELECT over one base scan can write its integer
+outputs into statement-owned, nullable column blocks. A scan supplying
+primary-key order can do so in either direction. Choose positions in
+scan order before applying the producer's window. Bind the same
 integer comparisons and checked projections as the inline path. Finish
 the entire body before publishing its buffer. Compact selected positions
 in source order, copy the integers, and retain no page or producer
@@ -5101,6 +5107,16 @@ the first exhausted inline window even inside a leaf. A materialized
 reference still scans its full buffer. A projection over that reference
 keeps its eager filter and result lifetimes.
 
+An integer consumer can project computed keys and operands after its
+residual filter, including above a derived projection on a materialized
+CTE. Bind the expressions to the immediate input. For a sequence of
+arithmetic operations, retain the resolved width and check the result of
+every intermediate operation. Count the expression work once at its
+ordinary evaluation site. Preserve the input row's logical width through
+the filter and charge one additional value for each computed group key
+in the decorated row. The private arithmetic slots do not introduce an
+extra intermediate SELECT or another CTE scan.
+
 For one integer key (including NULL), locate the group once per surviving
 row and update COUNT, SUM of narrow integers, MIN and MAX together in
 input order. Keep creation order separately from lookup. Whole-table
@@ -5116,6 +5132,37 @@ accumulation. Keep speculation to pure fixed-cost expressions, check
 headroom in bounded batches and restore the attempted fold before ordinary
 execution on a trap, representation miss or spill. Stop on a cost error. Never rebuild
 the materialized producer. EXPLAIN ANALYZE keeps its existing attribution.
+
+### Floating-point operands across intermediate results
+
+A grouped reader can combine integer and floating-point columns from
+an inline projection or a materialized CTE. Keep the resolved floating
+width through each projection and in the group state. A reader of owned
+columns borrows immutable blocks. Distinguish NULL from every IEEE value,
+including NaN and negative zero. A projection can expose the same column
+more than once without sharing mutable aggregate state.
+
+Use the existing [floating-point rules](float.md) for each operand.
+Evaluate in producer order, including any window on the producer. Keep
+the width-specific running sum, non-NULL count and special-value flags.
+Round a real addition to binary32 at each step. Resolve finite overflow
+and special values at the ordinary finalization point. MIN and MAX use
+SQL total order and preserve the first equal representative. Use the
+same group for neighboring integer aggregates. Only produce SQL values
+for the output groups when the reader can complete on typed columns.
+
+Bind filters on projected values to the current stage. A comparison
+with a floating-point constant uses SQL total order, including equality
+of signed zeros and the position of NaN. Preserve the input width until
+the comparison promotes it, and charge the comparison even for NULL.
+When every aggregate uses integer state, the reader can bind the integer
+update loop once per query. Mixed groups update in aggregate order.
+
+Retain the logical costs, cardinalities, spool lifetimes and group
+reservations of the plan. Keep bounded checkpoints under both ceilings.
+Use the existing ordered path for unsupported operands, SQL traps or
+spills, retaining an already materialized producer. Native capture reports
+the route that completes the fold.
 
 ### Text in Rust and TypeScript inline chains
 

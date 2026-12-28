@@ -115,7 +115,15 @@ test("path capture preserves packed execution, plans, charges and results", () =
     const plan = db.session({ ...limits, capturePlan: true });
     const paths = db.session({ ...limits, capturePaths: true });
     const both = db.session({ ...limits, capturePaths: true, capturePlan: true });
+    const groupedReaders = [
+      "WITH c AS MATERIALIZED (SELECT v,flag FROM t) SELECT v/4 AS k,count(*),sum(flag) FROM c GROUP BY v/4 HAVING sum(flag)>0 ORDER BY k",
+      "WITH c AS MATERIALIZED (SELECT id,v*flag AS v FROM t ORDER BY id LIMIT 800 OFFSET 120) SELECT (id%257)*4096 AS k,count(*),sum(v+id) FROM c WHERE v>=0 GROUP BY 1 ORDER BY 1",
+      "WITH c AS MATERIALIZED (SELECT id,v,flag FROM t) SELECT (k%257)*4096 AS bucket,count(*),sum(x) FROM (SELECT id AS k,v*flag AS x FROM c) s GROUP BY 1 ORDER BY 1",
+      "WITH c AS (SELECT id,v*flag AS v FROM t ORDER BY id LIMIT 800 OFFSET 120) SELECT (id%257)*4096 AS k,count(*),sum(v+id) FROM c WHERE v>=0 GROUP BY 1 ORDER BY 1",
+      "WITH c AS MATERIALIZED (SELECT id,v,v*flag AS p FROM t WHERE v>=0 ORDER BY id DESC LIMIT 800 OFFSET 120) SELECT (k%59)*4096 AS bucket,count(*),sum(x) FROM (SELECT id AS k,p*2+v AS x FROM c) s GROUP BY 1 ORDER BY 1",
+    ];
     for (const sql of [
+      ...groupedReaders,
       "SELECT count(*), sum(v) FROM t WHERE v>=0",
       "SELECT v,count(*) FROM t GROUP BY v ORDER BY v",
       "SELECT v/4,count(*),sum(v) FROM t GROUP BY v/4 ORDER BY v/4",
@@ -159,6 +167,34 @@ test("path capture preserves packed execution, plans, charges and results", () =
         assert.equal(packed?.materializedRows, 0n);
         assert.ok(captured.paths.some((p) => p.path === "decode/integer" && p.decodedBytes > 0n));
       }
+      if (groupedReaders.includes(sql)) {
+        const typed = captured.paths.find((p) => p.path === "group/typed");
+        assert.equal(typed?.materializedRows, 0n, sql);
+        assert.ok(!captured.paths.some((p) => p.path.startsWith("fallback/")), sql);
+      }
+      if (sql === groupedReaders[1]) {
+        // The original and filtered spools each fit (800 × 96 bytes).
+        // Appending the computed key requires 800 × 128 bytes and spills.
+        const small = db.session({ ...limits, capturePlan: true, capturePaths: true });
+        small.setWorkMem(90000);
+        const spilled = observe(small);
+        assert.ok(
+          spilled.paths.some((p) => p.path === "group/row"),
+          sql,
+        );
+        assert.deepEqual({ ...spilled, paths: [] }, base, sql);
+        small.close();
+      }
+      if (sql === groupedReaders[4]) {
+        // Reverse batches cross leaf boundaries. The equivalent forward
+        // window must select the same positions for both uses of v.
+        const forward = plan.query(
+          sql.replace("DESC LIMIT 800 OFFSET 120", "LIMIT 800 OFFSET 80"),
+          [],
+        );
+        assert.deepEqual(captured.values, [...forward], sql);
+        forward.close();
+      }
       if (sql.startsWith("SELECT v/4") || sql.includes("CASE WHEN")) {
         const packed = captured.paths.find((p) => p.path === "group/packed");
         assert.equal(packed?.rows, 1000n);
@@ -172,6 +208,55 @@ test("path capture preserves packed execution, plans, charges and results", () =
     plan.close();
     both.close();
     paths.close();
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("typed floating groups agree with the ordinary spill path under both ceilings", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jed-paths-floats-"));
+  try {
+    const file = join(dir, "t.jed");
+    const seed = createDatabase(file, { skipFsync: true });
+    const initial = seed.session();
+    initial.execute(
+      "CREATE TABLE r(id integer PRIMARY KEY,k integer,v integer,x real,y double precision)",
+    );
+    initial.execute(
+      "INSERT INTO r SELECT g,g%13,g%17,CASE WHEN g%11=0 THEN NULL ELSE (g%17-9)::real END,CASE WHEN g%7=0 THEN NULL ELSE (g%11-6)::double precision END FROM generate_series(1,1000) g",
+    );
+    initial.execute(
+      "INSERT INTO r VALUES (1001,0,1,'Infinity','NaN'),(1002,0,2,'-Infinity','-0'),(1003,1,NULL,'NaN','Infinity'),(1004,2,9,NULL,'-Infinity'),(1005,13,NULL,NULL,NULL)",
+    );
+    initial.close();
+    seed.close();
+    const db = openDatabase(file, { skipFsync: true });
+    const typed = db.session({ ...limits, capturePlan: true, capturePaths: true });
+    const spilled = db.session({ ...limits, capturePlan: true, capturePaths: true });
+    spilled.setWorkMem(1024);
+    for (const sql of [
+      "WITH c AS MATERIALIZED (SELECT k,y FROM r) SELECT k,count(y),sum(y),avg(y),min(y),max(y) FROM c GROUP BY k ORDER BY k",
+      "WITH c AS MATERIALIZED (SELECT k,v,x,y FROM r) SELECT k,count(*),sum(x),avg(y),min(x),max(y),sum(v) FROM c GROUP BY k ORDER BY k LIMIT 10",
+      "WITH c AS MATERIALIZED (SELECT k,v,x,x AS a FROM r ORDER BY id DESC LIMIT 900 OFFSET 20) SELECT k,count(a),avg(x),sum(a),sum(v) FROM c GROUP BY k ORDER BY k",
+      "WITH c AS MATERIALIZED (SELECT k,y FROM r) SELECT k,count(z),sum(z),avg(z),min(z),max(z) FROM (SELECT k,y+y AS z FROM c) d GROUP BY k ORDER BY k",
+      "SELECT k,count(z),sum(z),avg(z),min(z),max(z) FROM (SELECT k,y+y AS z FROM r) d GROUP BY k ORDER BY k",
+      "SELECT k,j,count(*),sum(v),min(v),max(v) FROM (SELECT id%13 AS k,id%7 AS j,x*x+y AS v FROM r) d GROUP BY k,j ORDER BY k,j",
+    ]) {
+      const observe = (s: typeof typed) => {
+        const rows = s.query(sql, []);
+        const values = [...rows];
+        rows.close();
+        return { values, ...rows.stats };
+      };
+      const a = observe(typed);
+      const b = observe(spilled);
+      assert.equal(a.paths.find((p) => p.path === "group/typed")?.materializedRows, 0n, sql);
+      assert.ok(!a.paths.some((p) => p.path === "fallback/group"), sql);
+      assert.deepEqual({ ...a, paths: [] }, { ...b, paths: [] }, sql);
+    }
+    typed.close();
+    spilled.close();
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

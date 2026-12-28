@@ -1,11 +1,12 @@
 //! WHERE over typed slots and borrowed text. SQL UNKNOWN
 //! rejects an AND conjunct and continues an OR chain, just like FALSE.
 //! An AND inside OR would require three-valued intermediate results.
-use super::chain::Source;
+use super::chain::{FloatTest, Source};
 use super::*;
 
 pub(super) enum Test {
     Integer(IntegerProjection, IntegerPredicate, i64),
+    Float(Box<FloatTest>),
     Decimal(Box<fixed::Comparison>),
     Null(usize, bool),
     Prefix(usize, String, bool),
@@ -107,6 +108,9 @@ impl Test {
                     let unit = p.cost() + cmp.cost();
                     return Some(Self::Integer(p, cmp, unit));
                 }
+                if let Some(test) = FloatTest::bind(*op, lhs, rhs, types) {
+                    return Some(Self::Float(Box::new(test)));
+                }
                 fixed
                     .comparison(*op, lhs, rhs, types)
                     .map(|c| Self::Decimal(Box::new(c)))
@@ -127,6 +131,7 @@ impl Test {
                 *pending += unit;
                 cmp.passes(p.eval(|x| row.read(x))?)
             }
+            Self::Float(test) => test.passes(row, pending)?,
             Self::Decimal(c) => fixed.passes(c, row, pending)?,
             Self::And(l, r) => {
                 *pending += operator_cost("and");

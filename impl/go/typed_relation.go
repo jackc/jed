@@ -86,25 +86,34 @@ func (r *typedRelation) sizeAt(pos int, mask []bool) int64 {
 func (r *typedRelation) measure(mask []bool, selected [][4]uint64) int64 {
 	var total int64
 	for k := range r.blocks {
-		b := &r.blocks[k]
-		n := b.rows
+		var active *[4]uint64
 		if selected != nil {
-			n = selectedCount(&selected[k])
+			active = &selected[k]
 		}
-		total += int64(n) * r.rowBytes()
-		for j := range b.columns {
-			c := &b.columns[j]
-			if c.class != layoutVarbytes && c.class != layoutDecimal && c.binary == nil || j < len(mask) && !mask[j] {
-				continue
-			}
-			if c.spans != nil && selected == nil {
-				total += c.spans.payload
-				continue
-			}
-			for i := range b.rows {
-				if selected == nil || selected[k][i/64]&(uint64(1)<<(63-i%64)) != 0 {
-					total += c.payloadBytes(i)
-				}
+		total += r.measureBlock(k, mask, active)
+	}
+	return total
+}
+
+func (r *typedRelation) measureBlock(k int, mask []bool, active *[4]uint64) int64 {
+	b := &r.blocks[k]
+	n := b.rows
+	if active != nil {
+		n = selectedCount(active)
+	}
+	total := int64(n) * r.rowBytes()
+	for j := range b.columns {
+		c := &b.columns[j]
+		if c.class != layoutVarbytes && c.class != layoutDecimal && c.binary == nil || j < len(mask) && !mask[j] {
+			continue
+		}
+		if c.spans != nil && active == nil {
+			total += c.spans.payload
+			continue
+		}
+		for i := range b.rows {
+			if active == nil || active[i/64]&(uint64(1)<<(63-i%64)) != 0 {
+				total += c.payloadBytes(i)
 			}
 		}
 	}
@@ -357,20 +366,7 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 	case emitColumnar:
 		// The gather filled arm directly. Hold its distinct-column charge
 		// until the output rows have been admitted in order.
-		for i := em.start; i < em.end; i++ {
-			if err = m.Step(); err != nil {
-				break
-			}
-			m.Charge(costs.RowProduced)
-			if err = m.Guard(); err != nil {
-				break
-			}
-			if m.queryMemoryActive() {
-				if err = m.reserveQuery(arm.sizeAt(int(i), nil)); err != nil {
-					break
-				}
-			}
-		}
+		err = arm.admitProjection(m)
 		em.colCharge.releaseAll()
 	default:
 		// Streaming scans have already filled arm. A producer without a
@@ -392,6 +388,35 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 	}
 	db.explainActual.recordParent(selectActualRootNode(p), m.Accrued)
 	return m.Accrued, nil
+}
+
+// A bare gather has no LIMIT or OFFSET. Its entire output is already
+// sealed, so a block that fits both budgets can enter the result at once.
+// Keep the ordinary order in a block containing a poll or a failed reserve.
+func (r *typedRelation) admitProjection(m *costMeter) error {
+	for k := range r.blocks {
+		n := r.blocks[k].rows
+		if m.stepsBeforeCheckpoint(n, costs.RowProduced) == n &&
+			(!m.queryMemoryActive() || m.query.tryReserve(r.measureBlock(k, nil, nil))) {
+			m.chargeStepsBeforeCheckpoint(n, int64(n)*costs.RowProduced)
+			continue
+		}
+		for i := range n {
+			if err := m.Step(); err != nil {
+				return err
+			}
+			m.Charge(costs.RowProduced)
+			if err := m.Guard(); err != nil {
+				return err
+			}
+			if m.queryMemoryActive() {
+				if err := m.reserveQuery(r.sizeAt(k*typedBatchRows+i, nil)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // typedReader owns a separate bitmap per block. Expressions borrow

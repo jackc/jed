@@ -90,8 +90,8 @@ fn aligned_work(a: Slot, b: Slot, x: i128, y: i128) -> u32 {
     work((digits(x) + scale - a.scale).max(digits(y) + scale - b.scale))
 }
 
-// Left-associated integer arithmetic in an exact aggregate. The slots
-// and the packed batch share the same checked operation at every step.
+// Left-associated integer arithmetic in a projection or exact aggregate.
+// Slots and packed batches check the resolved width at every step.
 pub(super) struct IntegerSeries {
     pub first: IntegerInput,
     pub steps: Vec<(ArithOp, IntegerInput, ScalarType)>,
@@ -108,7 +108,8 @@ pub(super) fn checked_integer(
         ArithOp::Add => x.checked_add(y),
         ArithOp::Sub => x.checked_sub(y),
         ArithOp::Mul => x.checked_mul(y),
-        _ => unreachable!(),
+        ArithOp::Div => x.checked_div(y),
+        ArithOp::Mod => x.checked_rem(y),
     };
     value.filter(|&v| ty.in_range(v)).ok_or(())
 }

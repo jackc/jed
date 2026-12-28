@@ -25,6 +25,10 @@ module BenchPaths
   def check_control(name, paths, context)
     by_label = paths.to_h { |label, _, *counts| [label, counts] }
     case name
+    when "control_gkeys_cte", "full_scan_grouppipe_reader",
+         "control_live_cte", "control_live_real_cte", "control_live_mixed_cte"
+      abort "lost typed CTE grouping in #{context}" unless by_label["group/typed"]&.take(2) == [100_000, 0] &&
+        !by_label.key?("group/row") && !by_label.key?("fallback/group")
     when "group_by_agg", "group_by_agg_multi_key", "full_scan_egroup_case", "control_pkeys_case", "full_scan_egroup_case_pair"
       rows = name.start_with?("group_by_agg") ? 1_000_000 : 100_000
       grouped = by_label["group/packed"] || by_label["group/typed"]

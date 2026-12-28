@@ -2,7 +2,7 @@
 // equality canonicalizes NaNs and zeros only at lookup time.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Word {
     Boolean,
     Single,
@@ -28,6 +28,20 @@ impl Word {
             Self::Double => crate::value::canon_f64_bits(f64::from_bits(x as u64)) as i64,
         }
     }
+    pub fn value(self, x: i64) -> Value {
+        match self {
+            Self::Boolean => Value::Bool(x != 0),
+            Self::Single => Value::Float32(f32::from_bits(x as u32)),
+            Self::Double => Value::Float64(f64::from_bits(x as u64)),
+        }
+    }
+    pub fn float(self, x: i64) -> f64 {
+        match self {
+            Self::Single => f32::from_bits(x as u32) as f64,
+            Self::Double => f64::from_bits(x as u64),
+            Self::Boolean => unreachable!("float operand"),
+        }
+    }
     pub fn compare(self, x: i64, y: i64) -> std::cmp::Ordering {
         match self {
             Self::Boolean => x.cmp(&y),
@@ -41,7 +55,117 @@ impl Word {
     }
 }
 
+// All fixed-width slots keep NULL separate from raw bits. A later stage
+// can forward a value without boxing it or normalizing a signed zero.
+#[derive(Clone, Copy, PartialEq)]
+enum WordInput {
+    Column(usize),
+    Literal(i64),
+}
+impl WordInput {
+    fn bind(expr: &RExpr, types: &[ColType]) -> Option<(Self, Word)> {
+        match expr {
+            RExpr::Column(c) => Some((Self::Column(*c), Word::bind(types.get(*c)?)?)),
+            RExpr::ConstFloat32(x) => Some((Self::Literal(x.to_bits() as i64), Word::Single)),
+            RExpr::ConstFloat64(x) => Some((Self::Literal(x.to_bits() as i64), Word::Double)),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn read(self, row: Source) -> std::result::Result<Option<i64>, ()> {
+        let c = match self {
+            Self::Literal(n) => return Ok(Some(n)),
+            Self::Column(c) => c,
+        };
+        match row {
+            Source::Slots(slots) => Ok(slots[c]),
+            Source::Block(cols, i) => Ok(cols[c][i]),
+            Source::Leaf(node, i) => match node.col_at(i, c).map_err(|_| ())? {
+                Value::Bool(x) => Ok(Some(i64::from(x))),
+                Value::Float32(x) => Ok(Some(x.to_bits() as i64)),
+                Value::Float64(x) => Ok(Some(x.to_bits() as i64)),
+                Value::Null => Ok(None),
+                _ => Err(()),
+            },
+        }
+    }
+}
+
+pub(super) struct WordProjection {
+    first: WordInput,
+    start: Word,
+    steps: Vec<(ArithOp, WordInput, Word, Word)>,
+    pub ty: Word,
+}
+impl WordProjection {
+    pub fn bind(mut expr: &RExpr, types: &[ColType]) -> Option<Self> {
+        let mut steps = Vec::new();
+        while let RExpr::Arith {
+            lhs,
+            op,
+            rhs,
+            result,
+            kreg: None,
+        } = expr
+        {
+            if !result.is_float() {
+                return None;
+            }
+            let (right, width) = WordInput::bind(rhs, types)?;
+            steps.push((*op, right, width, Word::bind(&ColType::Scalar(*result))?));
+            expr = lhs;
+        }
+        let (first, start) = WordInput::bind(expr, types)?;
+        let ty = steps.first().map_or(start, |s| s.3);
+        steps.reverse();
+        Some(Self {
+            first,
+            start,
+            steps,
+            ty,
+        })
+    }
+    pub fn cost(&self) -> i64 {
+        self.steps
+            .iter()
+            .map(|s| operator_cost(s.0.op_name()))
+            .sum()
+    }
+    pub fn eval(&self, row: Source) -> std::result::Result<Option<i64>, ()> {
+        let Some(first) = self.first.read(row)? else {
+            return Ok(None);
+        };
+        let mut bits = first;
+        let mut width = self.start;
+        for &(op, right, ty, result) in &self.steps {
+            let rhs = if right == self.first {
+                first
+            } else if let Some(v) = right.read(row)? {
+                v
+            } else {
+                return Ok(None);
+            };
+            bits = match result {
+                Word::Single => checked_float32_arith(
+                    op,
+                    f32::from_bits(bits as u32),
+                    f32::from_bits(rhs as u32),
+                )
+                .map_err(|_| ())?
+                .to_bits() as i64,
+                Word::Double => checked_float64_arith(op, width.float(bits), ty.float(rhs))
+                    .map_err(|_| ())?
+                    .to_bits() as i64,
+                Word::Boolean => unreachable!("float arithmetic"),
+            };
+            width = result;
+        }
+        Ok(Some(bits))
+    }
+}
+
 pub(super) enum Branch {
+    Arithmetic(fixed::IntegerSeries, i64),
     Cast(IntegerProjection, ScalarType),
     Coalesce(Vec<IntegerProjection>),
     Case(
@@ -54,6 +178,25 @@ pub(super) enum Branch {
 impl Branch {
     pub fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
         match expr {
+            // The ordinary projection covers one operation. Keep a
+            // longer chain in operand order, including intermediate
+            // width checks such as the remainder in (id % m) * k.
+            RExpr::Arith { .. } => {
+                let mut first = expr;
+                let mut steps = Vec::new();
+                let mut cost = 0;
+                while let Some((lhs, op, rhs, ty)) = IntegerProjection::operation(first) {
+                    steps.push((op, IntegerInput::bind(rhs, types)?, ty));
+                    cost += operator_cost(op.op_name());
+                    first = lhs;
+                }
+                let first = IntegerInput::bind(first, types)?;
+                steps.reverse();
+                Some(Self::Arithmetic(
+                    fixed::IntegerSeries { first, steps },
+                    cost,
+                ))
+            }
             RExpr::Cast {
                 inner,
                 target,
@@ -112,10 +255,20 @@ impl Branch {
     }
 
     pub fn eval(&self, row: Source, pending: &mut i64) -> std::result::Result<Option<i64>, ()> {
-        *pending += COSTS.operator_eval;
         match self {
+            Self::Arithmetic(series, cost) => {
+                *pending += cost;
+                let mut value = row.read(series.first);
+                for &(op, rhs, ty) in &series.steps {
+                    let (Some(x), Some(y)) = (value, row.read(rhs)) else {
+                        return Ok(None);
+                    };
+                    value = Some(fixed::checked_integer(op, ty, x, y)?);
+                }
+                Ok(value)
+            }
             Self::Cast(p, target) => {
-                *pending += p.cost();
+                *pending += COSTS.operator_eval + p.cost();
                 let x = p.eval(|input| row.read(input))?;
                 if x.is_some_and(|v| !target.in_range(v)) {
                     return Err(());
@@ -123,6 +276,7 @@ impl Branch {
                 Ok(x)
             }
             Self::Coalesce(args) => {
+                *pending += COSTS.operator_eval;
                 for p in args {
                     *pending += p.cost();
                     let x = p.eval(|input| row.read(input))?;
@@ -133,7 +287,7 @@ impl Branch {
                 Ok(None)
             }
             Self::Case(col, test, yes, no) => {
-                *pending += test.cost();
+                *pending += COSTS.operator_eval + test.cost();
                 let Some(p) = (if test.passes(row.read(*col)) { yes } else { no }) else {
                     return Ok(None);
                 };

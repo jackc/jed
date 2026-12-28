@@ -58,7 +58,7 @@ export type GroupKey = Extract<
 type NumericColumn = Extract<Column, { kind: "numeric" }>;
 export type GroupOutput = { columns: Column[]; length: number };
 
-// Transfer owned columns directly. Only exact totals need a per-group
+// Transfer owned columns directly. Running totals need a per-group
 // finalization pass, in original group and aggregate order.
 export function* finalizeGroups(
   length: number,
@@ -66,7 +66,14 @@ export function* finalizeGroups(
   folds: GroupFold[],
 ): Steps<GroupOutput> {
   const columns: Column[] = keys;
-  const pending: { fold: Extract<GroupFold, { kind: "numeric" }>; col: NumericColumn }[] = [];
+  const pending: (
+    | { kind: "numeric"; fold: Extract<GroupFold, { kind: "numeric" }>; col: NumericColumn }
+    | {
+        kind: "float";
+        fold: Extract<GroupFold, { kind: "float" }>;
+        col: Extract<Column, { kind: "f32" | "f64" }>;
+      }
+  )[] = [];
   for (const fold of folds) {
     if (fold.kind === "word") {
       if (fold.word.kind === "bool")
@@ -83,10 +90,14 @@ export function* finalizeGroups(
       });
     else if (fold.kind === "text")
       columns.push({ kind: "text", values: fold.bytes, payload: fold.payload });
-    else {
+    else if (fold.kind === "float") {
+      const col: Column = { kind: fold.totals.width, values: new Array(length), payload: 0 };
+      columns.push(col);
+      pending.push({ kind: "float", fold, col });
+    } else {
       const col: NumericColumn = { kind: "numeric", values: new Array(length), payload: 0 };
       columns.push(col);
-      pending.push({ fold, col });
+      pending.push({ kind: "numeric", fold, col });
     }
   }
   if (pending.length) {
@@ -94,7 +105,13 @@ export function* finalizeGroups(
       if (shouldCooperate()) yield COOPERATE;
       if ((i & 255) === 0) cancellationCheckpoint();
       for (let j = 0; j < pending.length; j++) {
-        const { fold, col } = pending[j]!;
+        const f = pending[j]!;
+        if (f.kind === "float") {
+          const v = f.fold.totals.finish(i, f.fold.avg);
+          if (v !== undefined) f.col.values[i] = v;
+          continue;
+        }
+        const { fold, col } = f;
         const d = fold.totals.finish(i, fold.avg);
         col.values[i] = d;
         col.payload += (d?.limbs.length ?? 0) * MEMORY_DECIMAL_GROUP;

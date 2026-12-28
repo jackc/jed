@@ -24,7 +24,8 @@ func (p *inlinePipeline) aggregate() (emitter, error) {
 		return emitter{}, err
 	}
 	// Resume at the first uncommitted record. This is also the complete
-	// path for unsupported inputs, boundary folds.
+	// path for unsupported inputs and boundary folds.
+	batched := p.consumerPassed
 	for !p.child.done {
 		ok, err := p.nextInput()
 		if err != nil {
@@ -40,6 +41,7 @@ func (p *inlinePipeline) aggregate() (emitter, error) {
 			return emitter{}, err
 		}
 	}
+	p.recordRowFold(batched)
 	p.record(db.explainActual)
 	row, err := finalizeGroup(nil, accs)
 	if err != nil {
@@ -50,6 +52,20 @@ func (p *inlinePipeline) aggregate() (emitter, error) {
 		return emitter{}, err
 	}
 	return orderAggSyntheticRows(p.plan, []storedRow{row}, p.env, m)
+}
+
+// The producer may still fetch batches while the consumer folds rows.
+// Use the consumer's own post-filter count to attribute only the suffix.
+func (p *inlinePipeline) recordRowFold(batched int64) {
+	paths := p.child.eng.paths
+	if paths == nil || p.consumerPassed == batched {
+		return
+	}
+	grouped := len(p.plan.groupKeys) != 0
+	if batched > 0 {
+		paths.fallback(grouped)
+	}
+	paths.rowAggregate(grouped, p.consumerPassed-batched)
 }
 
 func foldPipelineRow(plan *selectPlan, accs []*acc, row storedRow, env *evalEnv, m *costMeter) error {

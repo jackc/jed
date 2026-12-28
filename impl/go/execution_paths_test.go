@@ -36,6 +36,7 @@ func TestExecutionPaths(t *testing.T) {
 		{"SELECT count(*),sum(amount) FROM t WHERE amount>10", "aggregate/packed", true},
 		{"SELECT amount/10,count(*),sum(amount) FROM t GROUP BY amount/10", "group/typed", true},
 		{"SELECT amount%3,amount/50,count(*),sum(amount) FROM t GROUP BY amount%3,amount/50", "group/typed", true},
+		{"WITH c AS MATERIALIZED (SELECT amount FROM t) SELECT amount/3,count(*),sum(amount) FROM c GROUP BY amount/3 HAVING sum(amount)>0 ORDER BY sum(amount)+count(*) DESC,1 LIMIT 10", "group/typed", false},
 		{"SELECT amount FROM (SELECT amount FROM t) AS d WHERE amount+0=4", "filter/row", false},
 	} {
 		stmt := mustPrepare(t, s, tc.sql)
@@ -88,6 +89,73 @@ func TestExecutionPaths(t *testing.T) {
 		}) {
 			t.Fatal("missing dense decode", both.Paths)
 		}
+	}
+}
+
+// An inline projection and a sealed CTE can feed the same ordered floating
+// fold. Compare their native profiles with a forced spill of each query.
+func TestLeafTypedFloatGroupPaths(t *testing.T) {
+	s := laneSession(t, "float-readers.jed", []string{
+		"CREATE TABLE r (id integer PRIMARY KEY,k integer,v integer,x real,y double precision)",
+		// The inline fold can consume at least one batch before its
+		// group map exceeds the small work_mem setting.
+		"INSERT INTO r SELECT g,CASE WHEN g<=512 THEN 1 ELSE g%257 END,g%23,CASE WHEN g%17=0 THEN NULL ELSE (g%37-18)::real END,CASE WHEN g%13=0 THEN NULL ELSE (g%31-15)::double precision END FROM generate_series(1,1024) g",
+		"UPDATE r SET x='NaN', y='Infinity' WHERE id=256",
+		"UPDATE r SET x='-Infinity', y='-Infinity' WHERE id=513",
+	})
+	s.setMaxCostRaw(1_000_000)
+	s.setLifetimeMaxCostRaw(10_000_000)
+	s.setMaxQueryMemoryBytesRaw(1 << 24)
+	s.engine.session.capturePlan = true
+	s.engine.session.capturePaths = true
+	run := func(sql string, work int) (string, ExecutionStats) {
+		t.Helper()
+		s.setWorkMemRaw(work)
+		rows, err := s.Query(context.Background(), sql)
+		if err != nil {
+			t.Fatal(sql, err)
+		}
+		out, err := drainOutcome(rows)
+		if err != nil {
+			t.Fatal(sql, err)
+		}
+		return laneRows(out, sql), rows.Stats()
+	}
+	const inline = "SELECT k,count(z),sum(z),avg(z),min(z),max(z) FROM (SELECT k,y+y AS z FROM r) d GROUP BY k ORDER BY k"
+	for _, sql := range []string{
+		"WITH c AS MATERIALIZED (SELECT k,y FROM r) SELECT k,count(y),sum(y),avg(y),min(y),max(y) FROM c GROUP BY k ORDER BY k",
+		"WITH c AS MATERIALIZED (SELECT k,v,x,y FROM r) SELECT k,count(*),sum(x),avg(y),min(x),max(y),sum(v) FROM c GROUP BY k ORDER BY k",
+		inline,
+		"WITH c AS MATERIALIZED (SELECT k,x,y FROM r) SELECT k,avg(x),sum(z) FROM (SELECT k,x,y+y AS z FROM c) d GROUP BY k ORDER BY k",
+	} {
+		got, resident := run(sql, defaultWorkMem)
+		if !slices.ContainsFunc(resident.Paths, func(p ExecutionPath) bool {
+			return p.Path == "group/typed" && p.Rows == 1024 && p.MaterializedRows == 0
+		}) {
+			t.Fatal(sql, resident.Paths)
+		}
+		want, spilled := run(sql, 4096)
+		var typed, rows int64
+		for _, path := range spilled.Paths {
+			switch path.Path {
+			case "group/row":
+				rows = path.Rows
+			case "group/typed":
+				typed = path.Rows
+			}
+		}
+		if rows == 0 || rows+typed != 1024 || sql == inline && typed == 0 ||
+			got != want || !slices.Equal(resident.Plan, spilled.Plan) || resident.ActualCost != spilled.ActualCost {
+			t.Fatal(sql, resident, spilled)
+		}
+	}
+
+	// A scalar fold in row mode counts only inputs passing the consumer
+	// predicate. There are 512 even ids and the producer skips the first.
+	s.engine.session.lane.relationsOff = true
+	_, stats := run("SELECT sum(z) FROM (SELECT id,y+y AS z FROM r ORDER BY id OFFSET 2) d WHERE id%2=0", defaultWorkMem)
+	if !slices.ContainsFunc(stats.Paths, func(p ExecutionPath) bool { return p.Path == "aggregate/row" && p.Rows == 511 }) {
+		t.Fatal(stats.Paths)
 	}
 }
 

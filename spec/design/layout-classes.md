@@ -594,7 +594,7 @@ lazy delivery. Reuse the checked conversion rules for narrowing, integer
 range, float rounding and NaN. A failed probe leaves the original ordered
 evaluation to decide the first observable error.
 
-**Go typed results between operators.** At an existing materialization
+**Typed results between operators.** At an existing materialization
 boundary a derived table, expression subquery or CTE may deliver owned
 batches in result order. Compact the surviving positions into these
 batches, copying NULL bits and native values before the producer reuses
@@ -644,19 +644,33 @@ existing prefetch path.
 
 Consumers include single-input filters, projections and reductions. For a spillable
 aggregate, keep the batches only while the logical spool fits both
-budgets. If it does not fit, replay its rows through normal admission
-and spill in order. With an active query-memory limit the filtered
-spool admits rows individually to preserve its exact peak. A statement
-or lifetime cost ceiling keeps the ordinary parent evaluation. Point
-lookups and windows of at most one row skip batch allocation.
+budgets. When the representation cannot accommodate the next input,
+use ordinary admission and spill in order. Preserve the logical peak of
+each filtered spool even when a reader borrows an immutable block.
+Both cost ceilings allow typed readers. Use the bounded checkpoints of
+[cost.md §6](cost.md#61-the-columnar-lanes-under-a-ceiling) and propagate exhaustion and cancellation.
+Point lookups and windows of at most one row can skip batch allocation.
 
 A resident grouped reader can reuse the inline group index and
 accumulators for a single ordinary grouping set. Complete WHERE first.
-If a probe would spill or a speculative calculation fails, discard the
-private group table, restore the meter and traverse the sealed input
-through the ordinary grouped fold. A query-memory ceiling keeps grouped
-admission on the original path. The aggregate and sort output can be
-retained in owned blocks for the next reader.
+Bind computed keys and aggregate operands to the reader's resolved input
+slots, including aliases projected by a derived table. A reader can append
+a private projection for those expressions after its filter. Keep only
+selected positions, preserve NULLs, checked arithmetic and operand order,
+and keep the first representative of each distinct key. Do not change
+the shared CTE schema or another reader's position. A producer with an
+order provided by its scan must still apply its own OFFSET and LIMIT in
+that order before exposing the result. An explicit materialization remains
+a barrier, including when all the consumers can read typed blocks.
+
+Use ordinary logical row, group and spool reservations under a query-memory
+ceiling, including variable payloads. On a representation or SQL trap
+that needs the ordinary fold, restore private state before reading the
+sealed input in order. Never rerun a materialized producer for a reader
+or replay work to reconstruct a cost crossing. The aggregate and sort
+output can be retained in owned blocks for the next reader. Physical path
+capture reports the grouping route that completed the work. Native plan
+capture and EXPLAIN ANALYZE preserve eligibility and logical charges.
 
 **Go resident hash joins.** For eligible two-table inner and left hash
 joins in the bounded executor, load the touched base columns into owned

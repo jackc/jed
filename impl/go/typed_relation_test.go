@@ -435,6 +435,58 @@ func TestLeafTypedBareProjection(t *testing.T) {
 	}
 }
 
+// The gather has already copied its values. Compare the output reservation
+// and both meters at the edges of a full block and the final partial block.
+func TestLeafTypedProjectionAdmission(t *testing.T) {
+	text := colType{Scalar: scalarText}
+	r := &typedRelation{types: []colType{text, text}}
+	for i := range 2*typedBatchRows + 1 {
+		v := TextValue("東京")
+		if i%7 == 0 {
+			v = NullValue()
+		}
+		r.appendRow([]Value{v, v})
+	}
+	var prefix int64
+	for i := range r.n {
+		prefix += r.sizeAt(i, nil)
+		if i < typedBatchRows-2 || i > typedBatchRows && i < r.n-2 {
+			continue
+		}
+		charge := int64(i+1) * costs.RowProduced
+		for _, limits := range [][3]int64{
+			{0, 0, prefix},
+			{charge, charge, prefix},
+			{charge + 1, charge, prefix},
+			{charge + 1, charge + 1, prefix - 1},
+			{charge, charge + 1, prefix - 1},
+		} {
+			meter := func() *costMeter {
+				return &costMeter{
+					Limit: limits[0], lifetimeLimit: limits[1], lifetimeTotal: new(int64),
+					query: queryAccount{limit: limits[2], used: new(int64)},
+				}
+			}
+			got, want := meter(), meter()
+			var expected error
+			for j := range r.n {
+				want.Charge(costs.RowProduced)
+				if expected = want.Guard(); expected != nil {
+					break
+				}
+				if expected = want.reserveQuery(r.sizeAt(j, nil)); expected != nil {
+					break
+				}
+			}
+			err := r.admitProjection(got)
+			if !reflect.DeepEqual(err, expected) || got.Accrued != want.Accrued ||
+				*got.lifetimeTotal != *want.lifetimeTotal || *got.query.used != *want.query.used {
+				t.Fatalf("limits %v: cost %d/%d bytes %d/%d error %v/%v", limits, got.Accrued, want.Accrued, *got.query.used, *want.query.used, err, expected)
+			}
+		}
+	}
+}
+
 // A materialized pipeline must finish before its first reader. Compare
 // ordered pulls with batch writes, including competing admission and arithmetic errors.
 func TestLeafTypedPipelineMaterialize(t *testing.T) {
@@ -858,6 +910,7 @@ func TestLeafTypedDerivedCTE(t *testing.T) {
 			grouped bool
 		}{
 			{cte + " SELECT k,count(*),sum(z) FROM " + layer + " GROUP BY k HAVING count(*)>1 ORDER BY sum(z)+1,k LIMIT 7", 2, true},
+			{cte + " SELECT k/2,count(*),sum(z+id) FROM " + layer + " GROUP BY k/2 HAVING count(*)>1 ORDER BY sum(z+id)+1,k/2 LIMIT 7", 2, true},
 			{cte + " SELECT k,min(tag),sum(w),avg(q) FROM (SELECT k,tag,z+1 AS w,d*2 AS q FROM " + layer + " WHERE k>3 OFFSET 3) b GROUP BY k ORDER BY avg(q),k LIMIT 9", 3, true},
 			{cte + ", a AS NOT MATERIALIZED (SELECT k,v+id AS w FROM c LIMIT 1000) SELECT count(*),sum(z) FROM (SELECT k,w+1 AS z FROM a WHERE k<>0) b", 3, false},
 			{cte + " SELECT DISTINCT tag,k FROM " + layer + " ORDER BY tag,k LIMIT 7", 2, false},

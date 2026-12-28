@@ -9,7 +9,7 @@ use super::predicate::{Test, compare_charge};
 use super::*;
 use crate::costs::{MEMORY_ENTRY, MEMORY_ROW, MEMORY_VALUE};
 pub(crate) use output::GroupOutput;
-use scalar::{Branch, Word};
+use scalar::{Branch, Word, WordProjection};
 use std::collections::{HashMap, hash_map::Entry};
 use tuple::TupleIndex;
 
@@ -34,6 +34,47 @@ impl Source<'_> {
     }
 }
 
+// Bind against the current stage so a projected ordinal can never
+// address the underlying scan. Widen real exactly for mixed comparisons.
+pub(super) struct FloatTest {
+    lhs: WordProjection,
+    rhs: f64,
+    op: CmpOp,
+    unit: i64,
+}
+
+impl FloatTest {
+    pub(super) fn bind(op: CmpOp, lhs: &RExpr, rhs: &RExpr, types: &[ColType]) -> Option<Self> {
+        let rhs = match rhs {
+            RExpr::ConstFloat32(x) => f64::from(*x),
+            RExpr::ConstFloat64(x) => *x,
+            _ => return None,
+        };
+        let lhs = WordProjection::bind(lhs, types)?;
+        if lhs.ty == Word::Boolean {
+            return None;
+        }
+        let unit = operator_cost(op.op_name()) + lhs.cost();
+        Some(Self { lhs, rhs, op, unit })
+    }
+
+    pub(super) fn passes(&self, row: Source, pending: &mut i64) -> std::result::Result<bool, ()> {
+        *pending += self.unit;
+        let Some(bits) = self.lhs.eval(row)? else {
+            return Ok(false);
+        };
+        let ord = crate::value::total_cmp_f64(self.lhs.ty.float(bits), self.rhs);
+        Ok(match self.op {
+            CmpOp::Eq => ord.is_eq(),
+            CmpOp::Ne => !ord.is_eq(),
+            CmpOp::Lt => ord.is_lt(),
+            CmpOp::Le => ord.is_le(),
+            CmpOp::Gt => ord.is_gt(),
+            CmpOp::Ge => ord.is_ge(),
+        })
+    }
+}
+
 // Only touched text columns need a borrowed slot. Every alias of a
 // column keeps this index, even across multiple projection stages.
 fn text_inputs(types: &[ColType], base: Option<&SelectPlan>) -> (Vec<usize>, Vec<Option<usize>>) {
@@ -54,7 +95,7 @@ fn projected_types(plan: &SelectPlan) -> Option<Vec<ColType>> {
     plan.column_types
         .iter()
         .map(|t| match t {
-            ResolvedType::Int(t) => Some(ColType::Scalar(*t)),
+            ResolvedType::Int(t) | ResolvedType::Float(t) => Some(ColType::Scalar(*t)),
             ResolvedType::Decimal => Some(ColType::Scalar(ScalarType::Decimal)),
             ResolvedType::Text => Some(ColType::Scalar(ScalarType::Text)),
             _ => None,
@@ -72,7 +113,7 @@ struct Project {
     count: i64,
     unit: i64,
     decimal_ops: std::ops::Range<usize>,
-    words: Vec<(usize, usize, Word)>,
+    words: Vec<(usize, WordProjection)>,
     branches: Vec<(usize, Branch)>,
     exprs: Vec<Option<IntegerProjection>>,
     slots: Vec<Option<i64>>,
@@ -135,6 +176,9 @@ impl SubstringKey {
 }
 
 impl Project {
+    fn word(&self, i: usize) -> Option<Word> {
+        self.words.iter().find(|(c, _)| *c == i).map(|(_, p)| p.ty)
+    }
     // Grouping keys occupy the leading slots in grouping order. The
     // operands follow, reusing bare keys and bound decimal operations.
     fn aggregate(
@@ -238,15 +282,11 @@ impl Project {
                 aliases[c] = Some(slot);
                 exprs.push(None);
             } else {
-                if direct.is_some()
-                    && leaf
-                    && let RExpr::Column(i) = expr
-                    && let Some(word) = Word::bind(&types[*i])
-                {
-                    words.push((c, *i, word));
-                    exprs.push(None);
-                } else if let Some(p) = IntegerProjection::bind(expr, types) {
+                if let Some(p) = IntegerProjection::bind(expr, types) {
                     exprs.push(Some(p))
+                } else if let Some(p) = WordProjection::bind(expr, types) {
+                    words.push((c, p));
+                    exprs.push(None);
                 } else {
                     branches.push((c, Branch::bind(expr, types)?));
                     exprs.push(None)
@@ -275,6 +315,7 @@ impl Project {
             count: 0,
             unit: emit
                 + bindings.base
+                + words.iter().map(|(_, p)| p.cost()).sum::<i64>()
                 + exprs
                     .iter()
                     .flatten()
@@ -301,17 +342,8 @@ impl Project {
                 *slot = p.eval(|x| row.read(x))?;
             }
         }
-        for &(dest, c, _) in &self.words {
-            let Source::Leaf(node, i) = row else {
-                return Err(());
-            };
-            self.slots[dest] = match node.col_at(i, c).map_err(|_| ())? {
-                Value::Bool(x) => Some(i64::from(x)),
-                Value::Float32(x) => Some(x.to_bits() as i64),
-                Value::Float64(x) => Some(x.to_bits() as i64),
-                Value::Null => None,
-                _ => return Err(()),
-            };
+        for (dest, p) in &self.words {
+            self.slots[*dest] = p.eval(row)?;
         }
         for (dest, branch) in &self.branches {
             self.slots[*dest] = branch.eval(row, pending)?
@@ -399,9 +431,8 @@ impl Window {
     }
 
     fn output(&self, text: &[Option<&str>]) -> Row {
-        self.stages
-            .last()
-            .unwrap()
+        let stage = self.stages.last().unwrap();
+        stage
             .slots
             .iter()
             .enumerate()
@@ -410,6 +441,8 @@ impl Window {
                     text[c].map_or(Value::Null, |s| Value::Text(s.to_owned()))
                 } else if let Some(slot) = self.fixed.columns[i] {
                     self.fixed.output(slot)
+                } else if let Some(ty) = stage.word(i) {
+                    value.map_or(Value::Null, |v| ty.value(v))
                 } else {
                     value.map_or(Value::Null, Value::Int)
                 }
@@ -536,6 +569,12 @@ enum IntegerFold {
 // and AVG reference a shared total column by index.
 enum Fold {
     Integer(IntegerFold, Vec<Option<i64>>),
+    Float {
+        column: usize,
+        width: ScalarType,
+        avg: bool,
+        values: Vec<FloatTotal>,
+    },
     Text(usize, bool, Vec<Option<Winner>>),
     Extremum {
         slot: fixed::Slot,
@@ -603,6 +642,14 @@ impl Fold {
             });
         }
         match (&spec.plan, operand) {
+            (AggPlan::SumFloat(width) | AggPlan::AvgFloat(width), Some(column)) => {
+                Some(Self::Float {
+                    column,
+                    width: *width,
+                    avg: matches!(spec.plan, AggPlan::AvgFloat(_)),
+                    values: Vec::new(),
+                })
+            }
             (AggPlan::CountStar, None) => integer(IntegerFold::Star),
             (AggPlan::Count, Some(c)) => integer(IntegerFold::Count(c)),
             (AggPlan::SumInt, Some(c)) => integer(IntegerFold::Sum(c)),
@@ -652,6 +699,7 @@ struct Budget {
     eager: bool,
     original: i64,
     input_width: i64,
+    decoration_width: i64,
     state: i64,
     variable: i64,
     key_payload: i64,
@@ -712,16 +760,22 @@ impl Budget {
             None => self.original,
         };
         let filtered = kept * self.input_width;
+        let decorated = filtered + kept * self.decoration_width;
         let output = n * self.output;
         let state = n * self.state;
         if let Some(w) = self.work {
+            // The ordinary key pass keeps the filtered spool until
+            // the last decorated row is admitted. Only the decorated
+            // input remains while the map and output are built.
             input <= w
+                && decorated <= w
                 && output <= w
                 && self.admit(meter, input + filtered)
-                && self.admit(meter, filtered + state + n * self.key_row + output)
+                && (self.decoration_width == 0 || self.admit(meter, filtered + decorated))
+                && self.admit(meter, decorated + state + n * self.key_row + output)
         } else {
             // The eager fold replaces one fixed-size entry at a time.
-            self.admit(meter, filtered + state.max(output))
+            self.admit(meter, decorated + state.max(output))
         }
     }
 }
@@ -834,7 +888,7 @@ impl Chain {
         data: Option<&owned::IntegerBlocks>,
     ) -> Option<Self> {
         let direct = producers.is_empty() && data.is_none();
-        if (data.is_some() && !plan.group_exprs.is_empty()) || plan.agg_specs.is_empty() {
+        if plan.agg_specs.is_empty() {
             return None;
         }
         let base = producers.first().copied().unwrap_or(plan);
@@ -860,8 +914,7 @@ impl Chain {
         let schema = projected.as_deref().unwrap_or(types);
         // Bare inline operands already have slots. An expression needs
         // one final projection after the consumer's residual WHERE.
-        let computed = data.is_none()
-            && !direct
+        let computed = !direct
             && (!plan.group_exprs.is_empty()
                 || plan.agg_specs.iter().any(|s| {
                     matches!(
@@ -869,6 +922,20 @@ impl Chain {
                         Some(RExpr::Arith { .. } | RExpr::ConstDecimal(_))
                     )
                 }));
+        // The sealed integer reader can account for computed keys
+        // using one additional fixed-width slot per expression. Mixed
+        // payloads need the general decoration and spool measurements.
+        if computed
+            && let Some(d) = data
+            && (d.mixed.as_ref().is_some_and(Mixed::variable)
+                || !plan.group_exprs.iter().all(discard_safe)
+                || !plan
+                    .group_expr_types
+                    .iter()
+                    .all(|t| matches!(t, ResolvedType::Int(_))))
+        {
+            return None;
+        }
         let mut substrings = Vec::new();
         let (test, operands) = if direct || computed {
             let (stage, operands) = Project::aggregate(
@@ -896,13 +963,9 @@ impl Chain {
                 operands,
             )
         };
-        let word = |i: usize| {
-            stages
-                .last()?
-                .words
-                .iter()
-                .find(|&&(c, _, _)| i == c)
-                .map(|&(_, _, ty)| ty)
+        let word = |i: usize| match stages.last() {
+            Some(s) => s.word(i),
+            None => Word::bind(&types[i]),
         };
         let mut totals = Vec::new();
         let folds = plan
@@ -923,6 +986,14 @@ impl Chain {
                 Some(fold)
             })
             .collect::<Option<Vec<_>>>()?;
+        if computed
+            && data.is_some()
+            && !folds
+                .iter()
+                .all(|f| matches!(f, Fold::Integer(..) | Fold::Float { .. }))
+        {
+            return None;
+        }
         let width = plan.group_keys.len();
         let key = |i: usize| {
             if direct || computed {
@@ -959,6 +1030,7 @@ impl Chain {
             reference: data.map_or(0, |d| d.row_bytes),
             original: data.map_or(0, |d| d.row_bytes * d.len as i64),
             input_width: MEMORY_ROW + schema.len() as i64 * MEMORY_VALUE,
+            decoration_width: plan.group_exprs.len() as i64 * MEMORY_VALUE,
             output: MEMORY_ROW + (width + folds.len()) as i64 * MEMORY_VALUE,
         };
         Some(Self {
@@ -993,6 +1065,7 @@ impl Chain {
                     _ => None,
                 }),
                 Fold::Extremum { values, .. } => values.push(None),
+                Fold::Float { values, .. } => values.push(FloatTotal::default()),
                 Fold::Text(_, _, winners) => winners.push(None),
                 Fold::Decimal { .. } => {}
             }
@@ -1070,6 +1143,21 @@ impl Chain {
         *pending += self.folds.len() as i64 * COSTS.aggregate_accumulate;
         for op in &mut self.folds {
             match *op {
+                Fold::Float {
+                    column,
+                    width,
+                    ref mut values,
+                    ..
+                } => {
+                    if let Some(x) = get(column) {
+                        let f = if width.is_float32() {
+                            f32::from_bits(x as u32) as f64
+                        } else {
+                            f64::from_bits(x as u64)
+                        };
+                        values[at].add(width, f);
+                    }
+                }
                 Fold::Text(c, min, ref mut winners) => {
                     let winner = &mut winners[at];
                     if let Some(v) = text[c] {
@@ -1170,12 +1258,12 @@ impl Chain {
         Ok(())
     }
 
-    fn finish(self, plan: &SelectPlan, env: &EvalEnv, meter: &mut Meter) -> Result<Emitter> {
-        meter.release_query(self.budget.held);
-        output::finalize(self.groups, self.folds, self.totals, plan, meter)?.emit(
-            self.budget.work,
+    fn finalize(&mut self, plan: &SelectPlan, meter: &mut Meter) -> Result<Option<GroupOutput>> {
+        output::finalize(
+            std::mem::replace(&mut self.groups, Groups::Whole),
+            std::mem::take(&mut self.folds),
+            std::mem::take(&mut self.totals),
             plan,
-            env,
             meter,
         )
     }
@@ -1207,7 +1295,7 @@ pub(super) fn inline(
             .iter()
             .zip(&base.rel_masks[0])
             .any(|(ty, &used)| {
-                used && (matches!(ty,ColType::Scalar(t) if t.is_text())
+                used && (matches!(ty,ColType::Scalar(t) if t.is_text() || t.is_float())
                     || matches!(ty, ColType::FixedDecimal { .. }))
             })
     {
@@ -1234,6 +1322,11 @@ pub(super) fn inline(
         meter.rewind(mark);
         return Ok(None);
     }
+    meter.release_query(fold.budget.held);
+    let Some(output) = fold.finalize(plan, meter)? else {
+        meter.rewind(mark);
+        return Ok(None);
+    };
     env.exec.observe_path(
         if plan.group_keys.is_empty() {
             "aggregate/typed"
@@ -1245,7 +1338,7 @@ pub(super) fn inline(
         -1,
     );
     fold.record(env, plan, &plans, initial);
-    fold.finish(plan, env, meter).map(Some)
+    output.emit(fold.budget.work, plan, env, meter).map(Some)
 }
 
 // Return the eager survivor reservation, or decline without committing
@@ -1431,14 +1524,17 @@ pub(crate) fn direct(
     } else {
         "group/typed"
     };
-    env.exec.observe_path(path, fold.scanned as i64, 0, -1);
     let scan = initial + fold.scan_cost;
-    let output = output::finalize(fold.groups, fold.folds, fold.totals, plan, meter)?;
+    let Some(output) = fold.finalize(plan, meter)? else {
+        meter.rewind(mark);
+        return Ok(None);
+    };
     meter.release_query(fold.budget.held);
     if eager && !output.try_overlap(survivors, meter) {
         meter.rewind(mark);
         return Ok(None);
     }
+    env.exec.observe_path(path, fold.scanned as i64, 0, -1);
     if let Some(p) = env.exec.explain_actual.borrow_mut().as_mut() {
         p.record(select_actual_rel_node(&plan.rels[0]), scan)
             .scan(fold.scanned);
@@ -1496,7 +1592,10 @@ pub(super) fn materialized(
     {
         return Ok(None);
     }
-    if data.mixed.is_some()
+    // Fixed-width words need no extra payload reservation. Reuse the
+    // integer reader's filtered and decorated spool accounting.
+    let mixed = data.mixed.as_ref().filter(|m| m.variable());
+    if mixed.is_some()
         && (plan.filter.get().is_some()
             || !plan.rel_masks[0].iter().all(|v| *v)
             || stage.is_some_and(|p| {
@@ -1525,7 +1624,7 @@ pub(super) fn materialized(
         return Ok(None);
     }
     meter.charge(scan);
-    if let Some(m) = &data.mixed {
+    if let Some(m) = mixed {
         return mixed::consume(m, data, fold, plan, env, meter).map(|result| {
             if result.is_none() {
                 meter.rewind(mark)
@@ -1547,7 +1646,9 @@ pub(super) fn materialized(
         }
         if !fold.budget.reader(
             meter,
-            fold.stages.first(),
+            // Only a derived relation emits an intermediate result.
+            // The final computed-key projection is private scratch.
+            stage.and_then(|_| fold.stages.first()),
             fold.kept,
             fold.groups.len() as i64,
         ) {
@@ -1556,7 +1657,12 @@ pub(super) fn materialized(
         }
         meter.charge(pending);
     }
+    meter.release_query(fold.budget.held);
+    let Some(output) = fold.finalize(plan, meter)? else {
+        meter.rewind(mark);
+        return Ok(None);
+    };
     env.exec.observe_path("group/typed", data.len as i64, 0, -1);
     fold.record(env, plan, stage.as_slice(), scan);
-    fold.finish(plan, env, meter).map(Some)
+    output.emit(fold.budget.work, plan, env, meter).map(Some)
 }

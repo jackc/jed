@@ -48,9 +48,11 @@ func (p *inlinePipeline) grouped() (emitter, error) {
 		return emitter{}, err
 	}
 	if !p.child.done {
+		batched := p.consumerPassed
 		if err := g.resumeRows(); err != nil {
 			return emitter{}, err
 		}
+		p.recordRowFold(batched)
 	}
 	p.record(db.explainActual)
 	if g.spill != nil {

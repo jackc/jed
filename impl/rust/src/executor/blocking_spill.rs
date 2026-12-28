@@ -1834,19 +1834,12 @@ fn pack_acc(acc: Acc) -> Row {
         Acc::SumInt { sum, seen } => vec![Value::Int(sum), Value::Bool(seen)],
         Acc::SumDecimal { sum, seen } => vec![Value::Decimal(sum), Value::Bool(seen)],
         Acc::Avg { sum, count } => vec![Value::Decimal(sum), Value::Int(count)],
-        Acc::FloatFold {
-            total,
-            count,
-            any_nan,
-            pos_inf,
-            neg_inf,
-            ..
-        } => vec![
-            Value::Float64(total),
-            Value::Int(count),
-            Value::Bool(any_nan),
-            Value::Bool(pos_inf),
-            Value::Bool(neg_inf),
+        Acc::FloatFold { state, .. } => vec![
+            Value::Float64(state.total),
+            Value::Int(state.count),
+            Value::Bool(state.any_nan),
+            Value::Bool(state.pos_inf),
+            Value::Bool(state.neg_inf),
         ],
         Acc::MinMax { cur, .. } => vec![cur.unwrap_or(Value::Null)],
         Acc::Bool { cur, .. } => vec![cur.map_or(Value::Null, Value::Bool)],
@@ -1993,22 +1986,15 @@ fn unpack_acc(spec: &AggSpec, state: &[Value], zone: &crate::timezone::ZoneRef) 
             *sum = dec(0);
             *count = int(1);
         }
-        Acc::FloatFold {
-            total,
-            count,
-            any_nan,
-            pos_inf,
-            neg_inf,
-            ..
-        } => {
-            *total = match state[0] {
+        Acc::FloatFold { state: running, .. } => {
+            running.total = match state[0] {
                 Value::Float64(v) => v,
                 _ => unreachable!(),
             };
-            *count = int(1);
-            *any_nan = flag(2);
-            *pos_inf = flag(3);
-            *neg_inf = flag(4);
+            running.count = int(1);
+            running.any_nan = flag(2);
+            running.pos_inf = flag(3);
+            running.neg_inf = flag(4);
         }
         Acc::MinMax { cur, .. } => {
             *cur = if matches!(state[0], Value::Null) {

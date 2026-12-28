@@ -25662,18 +25662,18 @@ export class Engine {
 
   private *integerCteSteps(plan: SelectPlan, outer: Row[], params: Value[], ctx: CteCtx) {
     if (plan.isAgg || !pipelineBlock(plan) || plan.projections.length === 0 ||
-        plan.order.length || plan.limit === 0n) return null;
+        (plan.order.length && !plan.phys.pkOrdered) || plan.limit === 0n) return null;
     let scan = plan;
     const input = plan.rels[0]!;
     if (input.derived) {
-      if (plan.limit === null) return null;
+      if (plan.limit === null || plan.order.length) return null;
       const child = pipelineChild(plan, ctx);
       if (!child || child.limit === 0n || (child.order.length && !child.phys.pkOrdered)) return null;
       scan = child;
       if (input.cte !== undefined) outer = ctx.outers[input.cte]!;
     }
     const rel = scan.rels[0]!;
-    if (rel.cte !== undefined || rel.derived || rel.srf || rel.lateral || scan.phys.pkReverse) return null;
+    if (rel.cte !== undefined || rel.derived || rel.srf || rel.lateral) return null;
     const sb = scan.phys.relBounds[0]!;
     if (sb && sb.kind !== "pk") return null;
     const bound = sb ? buildKeyBound(sb.pk, params, outer, []) : unboundedBound();
@@ -25686,6 +25686,7 @@ export class Engine {
     const costs = this.explainActualProfile ? chainCosts(sink ? 2 : 1) : undefined;
     const record = () => { if (costs) this.recordChain(plan, sink ? [scan] : [], costs, meter.accrued); };
     if (!sink && plan.columnTypes.some(t => t.kind === "decimal" || t.kind === "text")) {
+      if (scan.phys.pkReverse) return null;
       const writer = bindTerminal([plan], store, meter, costs);
       if (!writer) return null;
       const data = yield* writer.materialize(bound, gather);
@@ -38754,8 +38755,6 @@ export class Engine {
   private *typedChainAggregateSteps(
     plan: SelectPlan, chain: PipelineChain | null, env: EvalEnv, meter: Meter,
   ): Steps<Emitter | null> {
-    if ((!chain && plan.groupExprs.length))
-      return null;
     const grouped = plan.groupKeys.length > 0;
     let source: ChainSource;
     let producers: SelectPlan[];
@@ -38783,6 +38782,8 @@ export class Engine {
           !grouped || !set || plan.groupSets.length !== 1 || plan.groupingSpecs.length ||
           set.keyCols.length !== plan.groupKeys.length || set.slotSrc.length !== plan.groupKeys.length ||
           plan.groupKeys.some((c, i) => set.keyCols[i] !== c || set.slotSrc[i] !== i) ||
+          plan.groupExprs.some((e, i) => plan.groupExprTypes[i]!.kind !== "int" ||
+            !discardSafe(e) || callsHostKernel(e)) ||
           !plan.aggSpecs.length || !plan.aggSpecs.every(vectorizedSpecEligible)) return null;
       producers = stage ? [stage] : [];
       source = { data };
@@ -57051,11 +57052,8 @@ export type AggPlan =
   | "sumInt" // SUM(i16|i32) — accumulate i64, result i64 (trap at i64)
   | "sumDecimal" // SUM(i64|decimal) — accumulate decimal, result decimal
   | "avg" // AVG — decimal sum + count; result sum/count (NULL if count 0)
-  // SUM/AVG over float: the ORDER-INDEPENDENT CANONICAL-ORDER FOLD (float.md §7). Inputs are
-  // COLLECTED (not streamed), then at finalize: resolve NaN/±Inf, -0-canonicalize + sort the finite
-  // values by the total order, fold left at the width (fround per add for f32), trapping 22003
-  // on overflow. Result keeps the input width (same_as_input). avgFloat divides the sum by the
-  // count, rounded once. The width rides on the Acc.
+  // SUM/AVG over float fold finite inputs in scan order, rounding each addition at
+  // the resolved width. Resolve special values and finite overflow at finalize (float.md §7).
   | "sumFloat"
   | "avgFloat"
   | "min"
@@ -58925,7 +58923,9 @@ export function percentileInputF64(v: Value): number {
 //      it reached ±Inf from finite inputs it is a finite-overflow 22003 (a final isFinite test is
 //      equivalent to a per-add one — finite + ±Inf cannot recover to finite; PG yields ±Inf, a
 //      documented divergence).
-export function resolveFloatFold(a: Acc): number {
+export function resolveFloatFold(
+  a: Pick<Acc, "floatWidth" | "floatNaN" | "floatPosInf" | "floatNegInf" | "floatTotal">,
+): number {
   if (a.floatNaN) return NaN;
   if (a.floatPosInf && a.floatNegInf) return NaN;
   if (a.floatPosInf) return Infinity;

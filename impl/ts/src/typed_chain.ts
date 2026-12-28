@@ -2,6 +2,7 @@
 import { cancellationCheckpoint } from "./cancel.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
+import { EngineError } from "./errors.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import type { RExpr, SelectPlan } from "./executor.ts";
 import {
@@ -13,7 +14,8 @@ import {
   type DecimalSlot,
   type DecimalOp,
 } from "./pipeline_decimal.ts";
-import type { CteBuffer, MixedLane } from "./integer_cte.ts";
+import type { CteBuffer, MixedLane, FloatLane } from "./integer_cte.ts";
+import { floatProjection, FloatTotals, floatTest } from "./pipeline_float.ts";
 import {
   IntegerInputs,
   integerComparison,
@@ -29,9 +31,9 @@ import { postJoinFilter } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { Decimal } from "./decimal.ts";
 import { floatTotalCmp, decimalValue, intValue, nullValue, textValue } from "./value.ts";
-import { isDecimal, isText, isBool, isFloat, isInteger, minOf, maxOf } from "./types.ts";
+import { isDecimal, isText, isBool, isInteger, minOf, maxOf } from "./types.ts";
 import { bindPredicate, bindSubstringKey, chargeText, TextSlot } from "./pipeline_text.ts";
-import { bindIntegerGroups, bindIntegerSeries } from "./integer_groups.ts";
+import { bindIntegerGroups, bindIntegerSeries, bindIntegerSlots } from "./integer_groups.ts";
 import { GroupIndex } from "./typed_group_keys.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
 
@@ -70,11 +72,12 @@ export type GroupFold =
       values: (bigint | undefined)[];
       payload: number;
     }
+  | { kind: "float"; word: Word; totals: FloatTotals; first: boolean; avg: boolean }
   | { kind: "numeric"; slot: DecimalSlot; totals: DecimalTotals; first: boolean; avg: boolean };
 
 function grow(folds: GroupFold[], capacity: number) {
   for (const fold of folds) {
-    if (fold.kind === "numeric") {
+    if (fold.kind === "numeric" || fold.kind === "float") {
       if (fold.first) fold.totals.grow(capacity);
     } else if (fold.kind === "extremum" || fold.kind === "word") {
       fold.values.length = capacity;
@@ -118,9 +121,12 @@ function bindTest(
   text: TextSlots,
   work: BatchWork,
   decimal: DecimalSlots,
+  words: (Word | undefined)[],
 ) {
   if (!filter) return { pass: null, testCost: 0n };
-  const fixed = integerTest(filter, inputs, slots);
+  const fixed =
+    integerTest(filter, inputs, slots) ??
+    floatTest(filter, inputs.types, slots ? words : undefined);
   if (fixed) return fixed;
   const pass = bindPredicate(filter, text, work, (expr) => {
     const t = integerTest(expr, inputs, slots);
@@ -251,6 +257,7 @@ function bindProject(
   text: TextSlots,
   work: BatchWork,
   prior: DecimalSlots,
+  priorWords: (Word | undefined)[],
   direct?: Field[],
 ): Stage | null {
   // A downstream WHERE may already have moved into an earlier producer.
@@ -261,6 +268,7 @@ function bindProject(
     text,
     work,
     prior,
+    priorWords,
   );
   if (!test) return null;
   const cols: (IntegerReader | null)[] = [];
@@ -327,19 +335,20 @@ function bindProject(
       cols.push(null);
       continue;
     }
+    if (expr.kind === "column" && slots && priorWords[expr.index]) {
+      words[c] = priorWords[expr.index];
+      cols.push(null);
+      continue;
+    }
     if (direct && !slots && expr.kind === "column") {
       const t = inputs.types[expr.index];
-      if (t?.kind === "scalar" && !t.host && (isBool(t.scalar) || isFloat(t.scalar))) {
-        const word: Word = {
-          kind: isBool(t.scalar) ? "bool" : t.scalar === "f32" ? "f32" : "f64",
-          value: null,
-        };
+      if (t?.kind === "scalar" && !t.host && isBool(t.scalar)) {
+        const word: Word = { kind: "bool", value: null };
         words[c] = word;
         ops.push((node, j) => {
           const v = colAtNow(node, j, expr.index);
           if (v?.kind === "null") word.value = null;
           else if (v?.kind === "bool") word.value = Number(v.value);
-          else if (v?.kind === "f32" || v?.kind === "f64") word.value = v.value;
           else return false;
           return true;
         });
@@ -347,7 +356,24 @@ function bindProject(
         continue;
       }
     }
-    const p = integerProjection(expr, inputs, slots) ?? branch(expr, inputs, slots, work);
+    const f = floatProjection(expr, inputs.types, slots ? priorWords : undefined);
+    if (f) {
+      const word: Word = { kind: f.width, value: null };
+      words[c] = word;
+      emitCost += f.cost;
+      ops.push((node, j) => {
+        const x = f.read(node, j);
+        if (x === undefined) return false;
+        word.value = x;
+        return true;
+      });
+      cols.push(null);
+      continue;
+    }
+    const p =
+      slots && expr.kind === "arith" && expr.lhs.kind === "arith"
+        ? bindIntegerSeries(expr, inputs, slots)
+        : (integerProjection(expr, inputs, slots) ?? branch(expr, inputs, slots, work));
     if (!p) return null;
     cols.push(p.read);
     emitCost += p.cost;
@@ -457,7 +483,7 @@ export function bindTerminal(
   for (const plan of plans) {
     if (plan.columnTypes.some((t) => t.kind !== "int" && t.kind !== "text" && t.kind !== "decimal"))
       return null;
-    const s = bindProject(plan, { store }, inputs, slots, text, work, decimal);
+    const s = bindProject(plan, { store }, inputs, slots, text, work, decimal, []);
     if (!s) return null;
     stages.push(s);
     slots = s.output;
@@ -630,7 +656,7 @@ export function bindTerminal(
             const col = block[c];
             const lane = lanes[c];
             if (lane?.kind === "decimal") lane.values.push(decimal[c]!.value);
-            else if (lane) {
+            else if (lane?.kind === "text") {
               const s = text[c]!;
               lane.bytes.push(s.missing ? null : s.copy(undefined));
               lane.points.push(s.points);
@@ -691,7 +717,27 @@ export function* typedChainSteps(
     : undefined;
   let slots = input;
   let decimal: DecimalSlots = [];
-  const mixed = data?.mixed;
+  // Owned float lanes keep the fixed-width spool rules. Each reader has
+  // its own slots and validity views over the immutable block.
+  const ownedWords: (Word | undefined)[] = [];
+  const floats: {
+    c: number;
+    word: Word;
+    lane: FloatLane;
+    values: Float64Array;
+    missing?: Uint8Array;
+  }[] = [];
+  for (const [c, lane] of data?.mixed?.lanes.entries() ?? []) {
+    if (lane?.kind !== "float") continue;
+    const word: Word = { kind: lane.width, value: null };
+    ownedWords[c] = word;
+    floats.push({ c, word, lane, values: input![c]! });
+    input![c] = undefined;
+  }
+  let words = ownedWords;
+  const mixed = data?.mixed?.lanes.some((lane) => lane && lane.kind !== "float")
+    ? data.mixed
+    : undefined;
   let position = 0;
   if (mixed) {
     if (plan.filter || !mask.every(Boolean) || !plan.relMasks[0]!.every(Boolean)) return null;
@@ -712,7 +758,8 @@ export function* typedChainSteps(
     }
     for (const [c, lane] of mixed.lanes.entries()) {
       if (lane?.kind === "text") text[c] = new TextSlot(c);
-      else if (lane) decimal[c] = { scale: lane.scale, value: null, mulGroups: 0 };
+      else if (lane?.kind === "decimal")
+        decimal[c] = { scale: lane.scale, value: null, mulGroups: 0 };
     }
   }
   const ownedDecimal = decimal;
@@ -723,25 +770,35 @@ export function* typedChainSteps(
     data ? [] : direct ? direct.fields.map((f) => f.expr) : leaf.projections,
   );
   let aggregate = direct;
-  // Computed keys and operands need another stage above an inline chain.
+  // The consumer projects computed keys and operands after its own filter.
+  // These private slots leave the producer's schema and window unchanged.
   const project =
     base ||
-    (!data &&
-      (plan.groupExprs.length > 0 ||
-        plan.aggSpecs.some(
-          (s) => s.operand?.kind === "arith" || s.operand?.kind === "constDecimal",
-        )));
+    plan.groupExprs.length > 0 ||
+    plan.aggSpecs.some((s) => s.operand?.kind === "arith" || s.operand?.kind === "constDecimal");
+  if (mixed && project) return null;
   for (const p of project ? [...producers, plan] : producers) {
     if (p === plan) {
       aggregate ??= aggregateFields(plan, null, decimal);
       if (!aggregate) return null;
     } else if (p.deferredBoundInits || p.limit === 0n) return null;
-    const stage = bindProject(p, source, inputs, slots, text, dynamic, decimal, aggregate?.fields);
+    const stage = bindProject(
+      p,
+      source,
+      inputs,
+      slots,
+      text,
+      dynamic,
+      decimal,
+      words,
+      aggregate?.fields,
+    );
     if (!stage) return null;
     stages.push(stage);
     slots = stage.output;
     text = stage.aliases;
     decimal = stage.decimal;
+    words = stage.words;
   }
   if (!slots) return null;
   const values = slots;
@@ -752,13 +809,14 @@ export function* typedChainSteps(
     text,
     dynamic,
     decimal,
+    words,
   );
   if (!residual) return null;
   const { pass, testCost } = residual;
   const keys = aggregate ? plan.groupKeys.map((_, i) => i) : plan.groupKeys;
-  const words = stages.at(-1)?.words ?? [];
   const groups = new GroupIndex(keys, values, decimal, text, words);
   const totals = new Map<DecimalSlot, DecimalTotals>();
+  const floatTotals = new Map<Word, FloatTotals>();
   const folds: GroupFold[] = [];
   for (const [i, spec] of plan.aggSpecs.entries()) {
     const op = spec.plan;
@@ -775,7 +833,12 @@ export function* typedChainSteps(
     const slot = decimal[c];
     const lane = text[c];
     const word = words[c];
-    if (word && (op === "min" || op === "max")) {
+    if (word && word.kind !== "bool" && (op === "sumFloat" || op === "avgFloat")) {
+      const prior = floatTotals.get(word);
+      const state = prior ?? new FloatTotals(word.kind);
+      if (!prior) floatTotals.set(word, state);
+      folds.push({ kind: "float", word, totals: state, first: !prior, avg: op === "avgFloat" });
+    } else if (word && (op === "min" || op === "max")) {
       folds.push({ kind: "word", word, min: op === "min", values: [] });
     } else if (
       op === "count" ||
@@ -800,10 +863,13 @@ export function* typedChainSteps(
       });
     } else return null;
   }
+  const integerSlots = bindIntegerSlots(folds, values);
   const unit = COSTS.aggregateAccumulate * BigInt(folds.length);
   let capacity = 0;
   const original = data ? data.rowBytes * data.length + (mixed?.payload ?? 0) : 0;
-  const width = MEMORY_ROW + values.length * MEMORY_VALUE;
+  // The logical input row still owns all its slots, even if several
+  // aggregates use the same projected operand or omit a source column.
+  const width = MEMORY_ROW + plan.rels[0]!.colCount * MEMORY_VALUE;
   const output = MEMORY_ROW + (plan.groupKeys.length + folds.length) * MEMORY_VALUE;
   let held = 0;
   function admit(bytes: number) {
@@ -852,18 +918,24 @@ export function* typedChainSteps(
   }
   function resident(reader: Owned) {
     if (mixed) return mixedOverlap(0);
-    const stage = stages[0];
+    const stage = producers.length ? stages[0] : undefined;
     const bytes = stage ? stage.emitted * width : original;
     if (stage && !admit(stage.matches * reader.rowBytes + bytes)) return false;
     const filtered = width * kept;
+    const extended = filtered + kept * plan.groupExprs.length * MEMORY_VALUE;
     const state = groups.size * entry;
     const rows = groups.size * output;
-    return work
-      ? bytes <= work &&
-          rows <= work &&
-          admit(bytes + filtered) &&
-          admit(filtered + state + groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + rows)
-      : admit(filtered + Math.max(state, rows));
+    if (!work) return admit(extended + Math.max(state, rows));
+    // The ordinary blocking path copies survivors, then appends key
+    // expressions into a separate spool. Only the latter reaches grouping.
+    return (
+      bytes <= work &&
+      extended <= work &&
+      rows <= work &&
+      admit(bytes + filtered) &&
+      (!plan.groupExprs.length || admit(filtered + extended)) &&
+      admit(extended + state + groups.size * (MEMORY_ROW + keys.length * MEMORY_VALUE) + rows)
+    );
   }
 
   const integers =
@@ -927,7 +999,7 @@ export function* typedChainSteps(
         for (let c = 0; c < mixed.lanes.length; c++) {
           const lane = mixed.lanes[c];
           if (lane?.kind === "decimal") ownedDecimal[c]!.value = lane.values[position]!;
-          else if (lane) {
+          else if (lane?.kind === "text") {
             const s = sourceText[c]!,
               b = lane.bytes[position];
             s.missing = !b;
@@ -940,6 +1012,10 @@ export function* typedChainSteps(
           }
         }
         position++;
+      }
+      for (let c = 0; c < floats.length; c++) {
+        const f = floats[c]!;
+        f.word.value = f.missing?.[i] ? null : f.values[i]!;
       }
       let j = i;
       let index = 0;
@@ -980,81 +1056,91 @@ export function* typedChainSteps(
       if (at < 0) return false;
       folded++;
       survivors += size;
-      for (let a = 0; a < folds.length; a++) {
-        const fold = folds[a]!;
-        if (fold.kind === "numeric") {
-          const x = fold.slot.value;
-          if (x === null) continue;
-          const t = fold.totals;
-          if (fold.first && !t.add(at, x)) return false;
-          dynamic.decimal += t.work;
-          if (work && !replace(t.change)) return false;
-          continue;
-        }
-        if (fold.kind === "extremum") {
-          const x = fold.slot.value;
-          if (x === null) continue;
-          const winner = fold.values[at];
-          if (winner !== undefined && (fold.min ? x >= winner : x <= winner)) continue;
-          const change = decimalPayload(x) - decimalPayload(winner);
-          if (work && !replace(change)) return false;
-          fold.payload += change;
-          fold.values[at] = x;
-          continue;
-        }
-        if (fold.kind === "text") {
-          const lane = fold.lane;
-          if (lane.missing) continue;
-          const winner = fold.bytes[at];
-          if (winner) {
-            chargeText(dynamic, lane.points, fold.points[at]!);
-            const d = lane.compare(winner);
-            if (fold.min ? d >= 0 : d <= 0) continue;
+      if (integerSlots) {
+        if (!integerSlots(j, at)) return false;
+      } else {
+        for (let a = 0; a < folds.length; a++) {
+          const fold = folds[a]!;
+          if (fold.kind === "float") {
+            const x = fold.word.value;
+            if (fold.first && x !== null) fold.totals.add(at, x);
+            continue;
           }
-          const change = lane.end - lane.start - (winner?.length ?? 0);
-          if (work && !replace(change)) return false;
-          fold.payload += change;
-          fold.bytes[at] = lane.copy(winner);
-          fold.points[at] = lane.points;
-          continue;
-        }
-        if (fold.kind === "word") {
-          const x = fold.word.value;
-          if (x !== null) {
-            const old = fold.values[at];
-            if (
-              old === undefined ||
-              (fold.min ? floatTotalCmp(x, old) < 0 : floatTotalCmp(x, old) > 0)
-            )
-              fold.values[at] = x;
+          if (fold.kind === "numeric") {
+            const x = fold.slot.value;
+            if (x === null) continue;
+            const t = fold.totals;
+            if (fold.first && !t.add(at, x)) return false;
+            dynamic.decimal += t.work;
+            if (work && !replace(t.change)) return false;
+            continue;
           }
-          continue;
+          if (fold.kind === "extremum") {
+            const x = fold.slot.value;
+            if (x === null) continue;
+            const winner = fold.values[at];
+            if (winner !== undefined && (fold.min ? x >= winner : x <= winner)) continue;
+            const change = decimalPayload(x) - decimalPayload(winner);
+            if (work && !replace(change)) return false;
+            fold.payload += change;
+            fold.values[at] = x;
+            continue;
+          }
+          if (fold.kind === "text") {
+            const lane = fold.lane;
+            if (lane.missing) continue;
+            const winner = fold.bytes[at];
+            if (winner) {
+              chargeText(dynamic, lane.points, fold.points[at]!);
+              const d = lane.compare(winner);
+              if (fold.min ? d >= 0 : d <= 0) continue;
+            }
+            const change = lane.end - lane.start - (winner?.length ?? 0);
+            if (work && !replace(change)) return false;
+            fold.payload += change;
+            fold.bytes[at] = lane.copy(winner);
+            fold.points[at] = lane.points;
+            continue;
+          }
+          if (fold.kind === "word") {
+            const x = fold.word.value;
+            if (x !== null) {
+              const old = fold.values[at];
+              if (
+                old === undefined ||
+                (fold.min ? floatTotalCmp(x, old) < 0 : floatTotalCmp(x, old) > 0)
+              )
+                fold.values[at] = x;
+            }
+            continue;
+          }
+          const op = fold.op;
+          const old = fold.values[at]!;
+          if (op === "countStar") {
+            fold.values[at] = old + 1;
+            continue;
+          }
+          if (op === "count") {
+            if (fold.word) {
+              if (fold.word.value === null) continue;
+            } else if (fold.slot) {
+              if (fold.slot.value === null) continue;
+            } else if (fold.lane) {
+              if (fold.lane.missing) continue;
+            } else if (values[fold.c]![j] === NULL_INTEGER) continue;
+            fold.values[at] = old + 1;
+            continue;
+          }
+          const x = values[fold.c]![j]!;
+          if (x === NULL_INTEGER) continue;
+          if (op === "sumInt") {
+            // Leave wider prefixes to the exact bigint fold, even if later terms cancel.
+            const sum = old === NULL_INTEGER ? x : old + x;
+            if (!Number.isSafeInteger(sum)) return false;
+            fold.values[at] = sum;
+          } else if (old === NULL_INTEGER || (op === "min" ? x < old : x > old))
+            fold.values[at] = x;
         }
-        const op = fold.op;
-        const old = fold.values[at]!;
-        if (op === "countStar") {
-          fold.values[at] = old + 1;
-          continue;
-        }
-        if (op === "count") {
-          if (fold.word) {
-            if (fold.word.value === null) continue;
-          } else if (fold.slot) {
-            if (fold.slot.value === null) continue;
-          } else if (fold.lane) {
-            if (fold.lane.missing) continue;
-          } else if (values[fold.c]![j] === NULL_INTEGER) continue;
-          fold.values[at] = old + 1;
-          continue;
-        }
-        const x = values[fold.c]![j]!;
-        if (x === NULL_INTEGER) continue;
-        if (op === "sumInt") {
-          // Leave wider prefixes to the exact bigint fold, even if later terms cancel.
-          const sum = old === NULL_INTEGER ? x : old + x;
-          if (!Number.isSafeInteger(sum)) return false;
-          fold.values[at] = sum;
-        } else if (old === NULL_INTEGER || (op === "min" ? x < old : x > old)) fold.values[at] = x;
       }
       if (mixed && !mixedOverlap(0)) return false;
       if (work && !data && held > work) return false;
@@ -1123,16 +1209,29 @@ export function* typedChainSteps(
     if (!admit(mixed && (work || producers.length) ? 2 * original : original)) return null;
     meter.charge(scan);
     if (costs) costs.scan = scan;
-    for (const block of data.blocks) {
+    for (const [b, block] of data.blocks.entries()) {
       const n = block[0]!.length;
       if (shouldCooperate(n)) yield COOPERATE;
-      for (let c = 0; c < block.length; c++) input[c] = block[c]!;
+      for (let c = 0; c < block.length; c++) if (input[c]) input[c] = block[c]!;
+      for (const f of floats) {
+        f.values = block[f.c]!;
+        f.missing = f.lane.missing[b];
+      }
       if (!batch(null, 0, n)) return null;
     }
   }
   cancellationCheckpoint();
   if (plan.groupKeys.length) meter.charge(BigInt(groups.size) * COSTS.stateEntry);
-  const result = yield* finalizeGroups(groups.size, groups.columns(), folds);
+  let result: GroupOutput;
+  try {
+    result = yield* finalizeGroups(groups.size, groups.columns(), folds);
+  } catch (e) {
+    // Resident admission includes the complete output. On a numeric trap,
+    // let the ordered reader admit just the prefix before the failing group.
+    // The caller restores only this fold, keeping the CTE's sealed blocks.
+    if (e instanceof EngineError && e.state === "numeric_value_out_of_range") return null;
+    throw e;
+  }
   if (mixed && !mixedOverlap(groupBytes(result))) return null;
   meter.releaseQuery(held);
   if (eager) {

@@ -27,6 +27,68 @@ type Input = {
   max?: Fold;
   saved?: Float64Array;
 };
+// A single input can feed several reductions. Repeated aggregates in
+// HAVING and ORDER BY still own separate state and retain their charges.
+function addInput(inputs: Input[], col: number, fold: Fold, op: Exclude<Fold["op"], "countStar">) {
+  let input = inputs.find((t) => t.col === col && !t[op]);
+  if (!input) {
+    input = { col };
+    inputs.push(input);
+  }
+  input[op] = fold;
+}
+
+function accumulate(
+  x: number,
+  id: number,
+  count?: Float64Array,
+  sum?: Float64Array,
+  lo?: Float64Array,
+  hi?: Float64Array,
+) {
+  if (x === NULL_INTEGER) return true;
+  if (count) count[id]!++;
+  if (sum) {
+    const prev = sum[id]!;
+    const next = prev === NULL_INTEGER ? x : prev + x;
+    if (!Number.isSafeInteger(next)) return false;
+    sum[id] = next;
+  }
+  if (lo && x < lo[id]!) lo[id] = x;
+  if (hi && (hi[id] === NULL_INTEGER || x > hi[id]!)) hi[id] = x;
+  return true;
+}
+
+// Bind an integer-only reader once. Slot arrays change as CTE blocks
+// advance and output arrays grow, so only retain the slot and fold indices.
+export function bindIntegerSlots(folds: GroupFold[], slots: (Float64Array | undefined)[]) {
+  const inputs: Input[] = [];
+  const stars: Fold[] = [];
+  for (const f of folds) {
+    if (f.kind !== "integer" || f.word || f.lane || f.slot) return null;
+    if (f.op === "countStar") stars.push(f);
+    else addInput(inputs, f.c, f, f.op);
+  }
+  return (row: number, id: number) => {
+    for (let i = 0; i < stars.length; i++) stars[i]!.values[id]!++;
+    for (let i = 0; i < inputs.length; i++) {
+      const c = inputs[i]!;
+      if (
+        !accumulate(
+          slots[c.col]![row]!,
+          id,
+          c.count?.values,
+          c.sumInt?.values,
+          c.min?.values,
+          c.max?.values,
+        )
+      )
+        return false;
+    }
+    return true;
+  };
+}
+
 type Predicate = (node: PNode, i: number) => boolean | null;
 
 type KeyPart = {
@@ -92,13 +154,18 @@ type IntegerSeries = {
   cost: bigint;
 };
 
-function series(expr: RExpr, types: ColType[]): IntegerSeries | null {
+function series(
+  expr: RExpr,
+  types: ColType[],
+  slots?: (Float64Array | undefined)[],
+): IntegerSeries | null {
   function atom(e: RExpr): Atom | null {
     if (e.kind === "constInt") {
       const literal = Number(e.value);
       return Number.isSafeInteger(literal) ? { literal } : null;
     }
     if (e.kind !== "column") return null;
+    if (slots) return slots[e.index] ? { col: e.index } : null;
     const t = types[e.index];
     return t?.kind === "scalar" && !t.host && !t.fixedDec && isInteger(t.scalar)
       ? { col: e.index }
@@ -122,17 +189,24 @@ function series(expr: RExpr, types: ColType[]): IntegerSeries | null {
   return first && { first, steps: steps.reverse(), cost };
 }
 
-// Leaves with mutable row slots and packed leaves share the checked
-// arithmetic program. Overflow declines to the ordered SQL evaluator.
-export function bindIntegerSeries(expr: RExpr, inputs: IntegerInputs) {
-  const program = series(expr, inputs.types);
+// Leaf inputs and projected integer slots share the checked arithmetic
+// program. The reader of a CTE switches its slot to each block in turn.
+export function bindIntegerSeries(
+  expr: RExpr,
+  inputs: IntegerInputs,
+  slots?: (Float64Array | undefined)[],
+) {
+  const program = series(expr, inputs.types, slots);
   if (!program) return null;
-  const read = (atom: Atom) => ("col" in atom ? inputs.column(atom.col) : () => atom.literal);
+  const read = (atom: Atom) => {
+    if ("literal" in atom) return () => atom.literal;
+    return slots ? (_: PNode | null, i: number) => slots[atom.col]![i]! : inputs.column(atom.col);
+  };
   const start = read(program.first);
   const steps = program.steps.map((s) => ({ apply: s.apply, read: read(s.right) }));
   return {
     cost: program.cost,
-    read: (node: PNode, i: number) => {
+    read: (node: PNode | null, i: number) => {
       let x = start(node, i);
       for (const step of steps) {
         if (x === NULL_INTEGER || Number.isNaN(x)) break;
@@ -356,16 +430,7 @@ class IntegerGroups {
             ? narrowSlot(run, packed.payload, i)
             : packed.numSlot(i, c);
         if (Number.isNaN(x)) return -1;
-        if (x === NULL_INTEGER) continue;
-        if (count) count[id]!++;
-        if (sum) {
-          const prev = sum[id]!;
-          const next = prev === NULL_INTEGER ? x : prev + x;
-          if (!Number.isSafeInteger(next)) return -1;
-          sum[id] = next;
-        }
-        if (lo && x < lo[id]!) lo[id] = x;
-        if (hi && (hi[id] === NULL_INTEGER || x > hi[id]!)) hi[id] = x;
+        if (!accumulate(x, id, count, sum, lo, hi)) return -1;
       }
     }
     return kept;
@@ -461,15 +526,7 @@ export function bindIntegerGroups(
     }
     const operand = plan.aggSpecs[i]!.operand;
     if (operand?.kind !== "column" || !integer(operand.index)) return null;
-    // HAVING and ORDER BY can request repeated aggregates. Each needs
-    // its own state and charge while borrowing the same decoded input.
-    const op = f.op;
-    let input = result.inputs.find((t) => t.col === operand.index && !t[op]);
-    if (!input) {
-      input = { col: operand.index };
-      result.inputs.push(input);
-    }
-    input[f.op] = f;
+    addInput(result.inputs, operand.index, f, f.op);
   }
   for (const input of result.inputs) {
     input.saved = result.exact.find(

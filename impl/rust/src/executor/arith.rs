@@ -50,6 +50,10 @@ pub(crate) fn eval_arith(op: ArithOp, x: i64, y: i64, result: ScalarType) -> Res
 /// (or `x % 0`) traps 22012 for EVERY numerator except NaN (`Inf/0` and `0/0` trap; only `NaN/0`
 /// propagates to NaN — matching PG). An operand already Inf/NaN otherwise PROPAGATES (no trap).
 pub(crate) fn eval_float64_arith(op: ArithOp, x: f64, y: f64) -> Result<Value> {
+    checked_float64_arith(op, x, y).map(Value::Float64)
+}
+
+pub(crate) fn checked_float64_arith(op: ArithOp, x: f64, y: f64) -> Result<f64> {
     // Division/modulus by a zero divisor traps 22012 for every numerator EXCEPT NaN, which
     // propagates (NaN/0 = NaN, matching PG). `Inf/0` and `0/0` are genuine division by zero.
     if matches!(op, ArithOp::Div | ArithOp::Mod) && y == 0.0 && !x.is_nan() {
@@ -75,7 +79,7 @@ pub(crate) fn eval_float64_arith(op: ArithOp, x: f64, y: f64) -> Result<Value> {
     if r == 0.0 && float_underflowed(op, x, y) {
         return Err(float_underflow());
     }
-    Ok(Value::Float64(r))
+    Ok(r)
 }
 
 /// Is a zero result of `op` PG's underflow: `x * y` with both operands non-zero, or `x / y` with a
@@ -188,6 +192,10 @@ fn float_pow(x: f64, y: f64) -> Result<f64> {
 /// As [`eval_float64_arith`], at binary32 (`f32`). Each op rounds to binary32 (native `f32`
 /// arithmetic), so a finite overflow to ±Inf at the f32 range traps 22003.
 pub(crate) fn eval_float32_arith(op: ArithOp, x: f32, y: f32) -> Result<Value> {
+    checked_float32_arith(op, x, y).map(Value::Float32)
+}
+
+pub(crate) fn checked_float32_arith(op: ArithOp, x: f32, y: f32) -> Result<f32> {
     // Same zero-divisor rule as f64: traps for every numerator except NaN (Inf/0 traps).
     if matches!(op, ArithOp::Div | ArithOp::Mod) && y == 0.0 && !x.is_nan() {
         return Err(EngineError::new(
@@ -208,7 +216,7 @@ pub(crate) fn eval_float32_arith(op: ArithOp, x: f32, y: f32) -> Result<Value> {
     if r == 0.0 && float_underflowed(op, x as f64, y as f64) {
         return Err(float_underflow()); // the binary32 underflow (PG float4_mul / float4_div)
     }
-    Ok(Value::Float32(r))
+    Ok(r)
 }
 
 /// Cast an integer to a float of `target` width (spec/design/float.md §6): nearest, round-ties-to-
@@ -322,6 +330,41 @@ pub(crate) fn cast_from_float(
     }
 }
 
+/// Running SUM/AVG state shared by the scalar and typed folds (float.md §7).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FloatTotal {
+    pub(super) total: f64,
+    pub(super) count: i64,
+    pub(super) any_nan: bool,
+    pub(super) pos_inf: bool,
+    pub(super) neg_inf: bool,
+}
+
+impl FloatTotal {
+    #[inline]
+    pub(super) fn add(&mut self, width: ScalarType, f: f64) {
+        self.count += 1;
+        if f.is_nan() {
+            self.any_nan = true;
+        } else if f.is_infinite() {
+            if f > 0.0 {
+                self.pos_inf = true;
+            } else {
+                self.neg_inf = true;
+            }
+        } else {
+            // Canonicalize negative zero. Round to binary32 after every
+            // addition for real, even if the next operand is double.
+            let x = if f == 0.0 { 0.0 } else { f };
+            if width.is_float32() {
+                self.total = (self.total as f32 + x as f32) as f64;
+            } else {
+                self.total += x;
+            }
+        }
+    }
+}
+
 /// Finalize a float SUM/AVG from the STREAMING scan-order running total (spec/design/float.md §7).
 /// The fold order is ledgered non-deterministic (`float-sum-order`); the steps here are all
 /// order-independent given the accumulated `total`:
@@ -332,16 +375,18 @@ pub(crate) fn cast_from_float(
 ///    equivalent to a per-add one — finite + ±Inf cannot recover to finite).
 ///
 /// AVG = SUM / count, ONE final rounding at the input width.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_float_fold(
     width: ScalarType,
     is_avg: bool,
-    total: f64,
-    count: i64,
-    any_nan: bool,
-    pos_inf: bool,
-    neg_inf: bool,
+    state: FloatTotal,
 ) -> Result<Value> {
+    let FloatTotal {
+        total,
+        count,
+        any_nan,
+        pos_inf,
+        neg_inf,
+    } = state;
     let is_f32 = width.is_float32();
     let wrap = |f: f64| -> Value {
         if is_f32 {

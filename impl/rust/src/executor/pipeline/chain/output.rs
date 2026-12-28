@@ -208,7 +208,7 @@ pub(super) fn finalize(
     totals: Vec<Vec<fixed::Total>>,
     plan: &SelectPlan,
     meter: &mut Meter,
-) -> Result<GroupOutput> {
+) -> Result<Option<GroupOutput>> {
     let n = groups.len();
     let width = plan.group_keys.len();
     if width != 0 {
@@ -229,6 +229,10 @@ pub(super) fn finalize(
     for op in &mut folds {
         cols.push(match op {
             Fold::Text(..) => Column::Text(Vec::with_capacity(n)),
+            Fold::Float { width, .. } if width.is_float32() => {
+                Column::Single(Vec::with_capacity(n))
+            }
+            Fold::Float { .. } => Column::Double(Vec::with_capacity(n)),
             Fold::Decimal { .. } => Column::Numeric(Vec::with_capacity(n)),
             Fold::Extremum { slot, values, .. } => Column::Fixed(*slot, std::mem::take(values)),
             Fold::Integer(IntegerFold::Word(_, ty, _), values) => {
@@ -241,6 +245,22 @@ pub(super) fn finalize(
         meter.poll()?;
         for (col, op) in cols[width..].iter_mut().zip(&mut folds) {
             match (col, op) {
+                (
+                    out,
+                    Fold::Float {
+                        width, avg, values, ..
+                    },
+                ) => {
+                    // The resident attempt reserved output for every group.
+                    // A finite overflow stops before admitting this result.
+                    // Let the ordered emitter handle that SQL error, never
+                    // a cancellation or an exhausted budget.
+                    let Ok(value) = finalize_float_fold(*width, *avg, values[at]) else {
+                        meter.guard()?;
+                        return Ok(None);
+                    };
+                    out.push(at, value);
+                }
                 (
                     Column::Integer(_)
                     | Column::Fixed(..)
@@ -262,7 +282,7 @@ pub(super) fn finalize(
             }
         }
     }
-    Ok(GroupOutput { cols, n })
+    Ok(Some(GroupOutput { cols, n }))
 }
 
 pub(crate) struct GroupOutput {

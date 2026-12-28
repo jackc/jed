@@ -1,0 +1,254 @@
+# Floating-point group inputs can be shared without sharing mutable state.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.logical_connectives, query.comparison_order, query.order_by, query.order_by_keys, query.order_by_pk_scan, query.limit, query.offset, query.derived_table, query.cte, query.table_alias, query.aggregates, query.group_by, query.union, expr.arithmetic, types.i32, types.f32, types.f64, types.text, cast.explicit, cast.operator, cast.string_literal, null.three_valued, resource.cost_limit, resource.query_memory, error.overflow_trap
+
+statement ok
+CREATE TABLE fgroup (id integer PRIMARY KEY, k integer, v integer, x real, y double precision)
+
+statement ok
+INSERT INTO fgroup VALUES (1,1,3,16777216,2),(2,1,NULL,1,NULL),(3,1,5,-16777216,-1),(4,2,2,NULL,NULL),(5,2,-1,NULL,NULL),(6,3,1,'NaN',3),(7,3,2,4,'NaN'),(8,4,7,'Infinity','-Infinity'),(9,4,NULL,'-Infinity','Infinity'),(10,NULL,6,'-0',0),(11,NULL,9,0,'-0')
+
+# Each real addition rounds to binary32. All-NULL and NaN groups differ.
+# max_cost: 2000
+# max_query_memory_bytes: 32768
+query IIIIRRRRRR nosort
+WITH c AS MATERIALIZED (SELECT k,v,x,y FROM fgroup) SELECT k,count(x),count(y),sum(v),sum(x),sum(y),avg(y),min(x),max(x),max(y) FROM c GROUP BY k ORDER BY k
+----
+1
+3
+2
+8
+0
+1
+0.5
+-1.6777216e+07
+1.6777216e+07
+2
+2
+0
+0
+1
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+3
+2
+2
+3
+NaN
+NaN
+NaN
+4
+NaN
+NaN
+4
+2
+2
+7
+NaN
+NaN
+NaN
+-Infinity
+Infinity
+Infinity
+NULL
+2
+2
+15
+0
+0
+0
+0
+0
+-0
+
+# Reverse input, independent NULLs, duplicated input slots and a partial window.
+# max_cost: 2000
+# max_query_memory_bytes: 32768
+query IIRRRR nosort
+WITH c AS MATERIALIZED (SELECT k,x,y FROM fgroup ORDER BY id DESC LIMIT 8 OFFSET 1) SELECT g,count(a),sum(a),sum(b),min(z),max(z) FROM (SELECT x AS a,y AS z,k AS g,x AS b FROM c) d GROUP BY g ORDER BY g
+----
+1
+1
+-1.6777216e+07
+-1.6777216e+07
+-1
+-1
+2
+0
+NULL
+NULL
+NULL
+NULL
+3
+2
+NaN
+NaN
+3
+NaN
+4
+2
+NaN
+NaN
+-Infinity
+Infinity
+NULL
+1
+-0
+-0
+0
+0
+
+# A pair of consumers must agree on their common group.
+# max_cost: 2000
+# max_query_memory_bytes: 32768
+query IIIRR nosort
+WITH c AS MATERIALIZED (SELECT k,x,y FROM fgroup) SELECT 1 AS part,k,count(y),sum(x),max(y) FROM c WHERE k<=3 GROUP BY k UNION ALL SELECT 2,k,count(y),sum(x),max(y) FROM c WHERE k>2 GROUP BY k ORDER BY part,k
+----
+1
+1
+2
+0
+2
+1
+2
+0
+NULL
+NULL
+1
+3
+2
+NaN
+NaN
+2
+3
+2
+NaN
+NaN
+2
+4
+2
+NaN
+Infinity
+
+# Inline and materialized projections evaluate arithmetic at the same width.
+# max_cost: 2000
+query IIRRR nosort
+SELECT k,count(w),sum(w),min(z),max(z) FROM (SELECT k,y+y AS w,x*x+y AS z FROM fgroup) d GROUP BY k ORDER BY k
+----
+1
+2
+2
+281474976710655
+281474976710658
+2
+0
+NULL
+NULL
+NULL
+3
+2
+NaN
+NaN
+NaN
+4
+2
+NaN
+Infinity
+NaN
+NULL
+2
+0
+0
+0
+
+# max_cost: 2000
+query IIRRR nosort
+WITH c AS MATERIALIZED (SELECT k,y+y AS w,x*x+y AS z FROM fgroup) SELECT k,count(w),sum(w),min(z),max(z) FROM c GROUP BY k ORDER BY k
+----
+1
+2
+2
+281474976710655
+281474976710658
+2
+0
+NULL
+NULL
+NULL
+3
+2
+NaN
+NaN
+NaN
+4
+2
+NaN
+Infinity
+NaN
+NULL
+2
+0
+0
+0
+
+# NaN compares above finite values. Neither zero nor NULL is positive.
+# max_cost: 2000
+# max_query_memory_bytes: 32768
+query IIR nosort
+WITH c AS MATERIALIZED (SELECT k,x,y FROM fgroup) SELECT k,count(*),sum(y) FROM c WHERE x>0 GROUP BY k ORDER BY k
+----
+1
+2
+2
+3
+2
+NaN
+4
+1
+-Infinity
+
+statement ok
+INSERT INTO fgroup VALUES (12,5,1,3e38,1e308),(13,5,2,3e38,1e308)
+
+statement error 22003
+WITH c AS MATERIALIZED (SELECT k,x FROM fgroup) SELECT k,sum(x) FROM c GROUP BY k
+
+statement error 22003
+WITH c AS MATERIALIZED (SELECT k,y FROM fgroup) SELECT k,avg(y) FROM c GROUP BY k
+
+# The general reader retains every signed zero, infinity and NaN.
+query ITT nosort
+WITH c AS MATERIALIZED (SELECT id,x,y FROM fgroup) SELECT id,x::text,y::text FROM c WHERE id>=6 AND id<12 ORDER BY id
+----
+6
+NaN
+3
+7
+4
+NaN
+8
+Infinity
+-Infinity
+9
+-Infinity
+Infinity
+10
+-0
+0
+11
+0
+-0
+
+# A special value takes precedence over an overflowing finite subtotal.
+statement ok
+INSERT INTO fgroup VALUES (14,6,1,'-Infinity','Infinity'),(15,6,2,3e38,1e308),(16,6,3,3e38,1e308)
+
+query IRR nosort
+WITH c AS MATERIALIZED (SELECT k,x,y FROM fgroup WHERE k=6) SELECT k,sum(x),sum(y) FROM c GROUP BY k
+----
+6
+-Infinity
+Infinity

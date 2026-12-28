@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 enum Lane {
     Integer,
+    Word(Word),
     Text(Vec<Option<String>>),
     Decimal(Vec<Option<i128>>),
 }
@@ -17,6 +18,12 @@ pub(in crate::executor::pipeline) struct Mixed {
 }
 
 impl Mixed {
+    pub(super) fn variable(&self) -> bool {
+        self.lanes
+            .iter()
+            .any(|c| matches!(c, Lane::Text(_) | Lane::Decimal(_)))
+    }
+
     pub(in crate::executor::pipeline) fn value(
         &self,
         c: usize,
@@ -27,6 +34,7 @@ impl Mixed {
         let j = self.starts[b] + i;
         match &self.lanes[c] {
             Lane::Integer => col[i].map_or(Value::Null, Value::Int),
+            Lane::Word(ty) => col[i].map_or(Value::Null, |v| ty.value(v)),
             Lane::Text(v) => v[j].clone().map_or(Value::Null, Value::Text),
             Lane::Decimal(v) => self.slots[c].unwrap().value(v[j]),
         }
@@ -72,6 +80,8 @@ pub(in crate::executor::pipeline) fn mixed_cte(
             Lane::Text(vec![])
         } else if fixed.columns[c].is_some() {
             Lane::Decimal(vec![])
+        } else if let Some(ty) = p.word(c) {
+            Lane::Word(ty)
         } else {
             Lane::Integer
         });
@@ -105,15 +115,20 @@ pub(in crate::executor::pipeline) fn mixed_cte(
     let (mut scanned, mut kept) = (0, 0);
     let mut filter = 0;
     let mut declined = false;
-    store
-        .store_scan(bound, false)
-        .fold_prefix(INTEGER_BATCH, &mut |node, span| {
+    store.store_scan(bound, plan.phys.pk_reverse).fold_prefix(
+        INTEGER_BATCH,
+        &mut |node, span| {
             meter.checkpoint()?;
             let mut text = vec![None; cols.len()];
             let mut block = vec![vec![]; data.types.len()];
             let mut pending = 0;
             let start = data.len;
-            for i in span {
+            for k in 0..span.len() {
+                let i = if plan.phys.pk_reverse {
+                    span.end - 1 - k
+                } else {
+                    span.start + k
+                };
                 pending += COSTS.storage_row_read;
                 scan += COSTS.storage_row_read;
                 scanned += 1;
@@ -152,7 +167,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                     .iter()
                     .enumerate()
                     .map(|(c, lane)| match lane {
-                        Lane::Integer => 0,
+                        Lane::Integer | Lane::Word(_) => 0,
                         Lane::Text(_) => text[aliases[c].unwrap()].map_or(0, str::len),
                         Lane::Decimal(_) => {
                             fixed.values[m.slots[c].unwrap().index].map_or(0, fixed::payload)
@@ -168,7 +183,7 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                 }
                 for (c, lane) in m.lanes.iter_mut().enumerate() {
                     match lane {
-                        Lane::Integer => {}
+                        Lane::Integer | Lane::Word(_) => {}
                         Lane::Decimal(v) => v.push(fixed.values[m.slots[c].unwrap().index]),
                         Lane::Text(v) => v.push(text[aliases[c].unwrap()].map(str::to_owned)),
                     }
@@ -187,7 +202,8 @@ pub(in crate::executor::pipeline) fn mixed_cte(
                 data.blocks.push(block)
             }
             Ok(p.left > 0)
-        })?;
+        },
+    )?;
     engine.observe_path("project/typed", scanned as i64, 0, -1);
     if declined {
         engine.observe_path("fallback/project", -1, -1, -1);
@@ -267,13 +283,9 @@ pub(super) fn consume(
         meter.charge(pending);
     }
     let n = fold.groups.len() as i64;
-    let result = output::finalize(
-        std::mem::replace(&mut fold.groups, Groups::Whole),
-        std::mem::take(&mut fold.folds),
-        std::mem::take(&mut fold.totals),
-        plan,
-        meter,
-    )?;
+    let Some(result) = fold.finalize(plan, meter)? else {
+        return Ok(None);
+    };
     let a = &mut fold.budget;
     let overlap = if work.is_some() {
         n * (a.state + a.key_row) + 2 * a.key_payload + a.variable

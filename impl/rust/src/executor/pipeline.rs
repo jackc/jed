@@ -638,7 +638,7 @@ struct IntegerProjection {
 }
 
 impl IntegerProjection {
-    fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
+    fn operation(expr: &RExpr) -> Option<(&RExpr, ArithOp, &RExpr, ScalarType)> {
         match expr {
             RExpr::Arith {
                 op,
@@ -650,16 +650,23 @@ impl IntegerProjection {
                 && (matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
                     || matches!((op, &**rhs), (ArithOp::Div | ArithOp::Mod, RExpr::ConstInt(n, _)) if *n != 0 && *n != -1)) =>
             {
-                Some(Self {
-                    left: IntegerInput::bind(lhs, types)?,
-                    arithmetic: Some((*op, IntegerInput::bind(rhs, types)?, *result)),
-                })
+                Some((lhs, *op, rhs, *result))
             }
-            _ => Some(Self {
-                left: IntegerInput::bind(expr, types)?,
-                arithmetic: None,
-            }),
+            _ => None,
         }
+    }
+
+    fn bind(expr: &RExpr, types: &[ColType]) -> Option<Self> {
+        let (left, arithmetic) = match Self::operation(expr) {
+            Some((lhs, op, rhs, result)) => {
+                (lhs, Some((op, IntegerInput::bind(rhs, types)?, result)))
+            }
+            None => (expr, None),
+        };
+        Some(Self {
+            left: IntegerInput::bind(left, types)?,
+            arithmetic,
+        })
     }
 
     fn cost(&self) -> i64 {
@@ -685,14 +692,7 @@ impl IntegerProjection {
         let Some(y) = read(right) else {
             return Ok(None);
         };
-        let z = match op {
-            ArithOp::Add => x.checked_add(y),
-            ArithOp::Sub => x.checked_sub(y),
-            ArithOp::Mul => x.checked_mul(y),
-            ArithOp::Div => x.checked_div(y),
-            ArithOp::Mod => x.checked_rem(y),
-        };
-        z.filter(|&n| ty.in_range(n)).map(Some).ok_or(())
+        fixed::checked_integer(op, ty, x, y).map(Some)
     }
 }
 

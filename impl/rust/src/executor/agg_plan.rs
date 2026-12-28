@@ -557,11 +557,7 @@ pub(crate) enum Acc {
     FloatFold {
         width: ScalarType,
         is_avg: bool,
-        total: f64,
-        count: i64,
-        any_nan: bool,
-        pos_inf: bool,
-        neg_inf: bool,
+        state: FloatTotal,
     },
     /// bool_and / bool_or: the running conjunction (`is_and`) or disjunction of the non-NULL inputs,
     /// `None` until one is folded (aggregates.md §23).

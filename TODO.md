@@ -795,6 +795,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] [Integer chains and grouping](spec/design/go-typed-execution.md#integer-chains-and-grouping-in-rust-and-typescript)
     in Rust and TypeScript. Fuse COUNT, SUM, MIN and MAX over inline
     projections and owned CTE inputs with cost and memory limits.
+  - [x] [Computed grouping keys on typed inputs](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
+    through buffered CTEs and derived projections with independent readers,
+    cost limits and bounded-spill fallback.
+  - [x] [Floating-point operands across intermediate results](spec/design/go-typed-execution.md#floating-point-operands-across-intermediate-results)
+    with nullable real, double precision and integer aggregates sharing a group.
   - [x] [Text in Rust and TypeScript inline chains](spec/design/go-typed-execution.md#text-in-rust-and-typescript-inline-chains)
     with reverse batches, predicate short-circuiting, projected aliases
     and grouped text extrema alongside integer aggregates.

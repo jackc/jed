@@ -963,6 +963,162 @@ fn execution_paths_array_reductions() {
 }
 
 #[test]
+fn execution_paths_buffered_integer_groups() {
+    let path = tmp("paths-buffered-groups.jed");
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Database::create(&path, CreateOptions::default()).unwrap();
+        let mut s = db.session(SessionOptions::default());
+        s.execute("CREATE TABLE t(id i32 PRIMARY KEY, p i32, q i32)", &[])
+            .unwrap();
+        s.execute(
+            "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g-300 END,g%11 \
+             FROM generate_series(1, 700) AS g",
+            &[],
+        )
+        .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let mut s = db.session(SessionOptions {
+        capture_paths: true,
+        capture_plan: true,
+        max_cost: 100_000,
+        lifetime_max_cost: 1_000_000,
+        max_query_memory_bytes: 1 << 20,
+        ..Default::default()
+    });
+    for sql in [
+        "WITH c AS MATERIALIZED (SELECT p,q FROM t) \
+         SELECT p/7,count(*),count(q),sum(q),min(q),max(q) FROM c GROUP BY p/7 \
+         HAVING sum(q)>0 ORDER BY sum(q)+count(*) DESC,1 LIMIT 10",
+        "WITH c AS MATERIALIZED (SELECT id,p*q AS v FROM t ORDER BY id DESC LIMIT 600 OFFSET 37) \
+         SELECT (id%17)*4096,count(*),sum(v+id),min(v),max(v) FROM c WHERE v>0 GROUP BY 1 ORDER BY 1",
+        "WITH c AS MATERIALIZED (SELECT id,p,q FROM t) \
+         SELECT (k%17)*4096,count(v),sum(v) FROM (SELECT id AS k,p*q AS v FROM c) d \
+         GROUP BY 1 ORDER BY 1",
+    ] {
+        s.set_work_mem(1 << 20);
+        let mut typed = s.query(sql, &[]).unwrap();
+        let actual = typed.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        let stats = typed.stats();
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+        assert!(
+            stats
+                .paths
+                .iter()
+                .any(|p| p.path == "group/typed" && p.materialized_rows == 0),
+            "{sql}: {:?}",
+            stats.paths
+        );
+        // Force the ordinary blocking-spill implementation of the same
+        // logical plan, including its complete per-node profile.
+        s.set_work_mem(1024);
+        let mut spilled = s.query(sql, &[]).unwrap();
+        let expected = spilled.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        assert!(spilled.stats().paths.iter().any(|p| p.path == "group/row"));
+        assert_eq!(actual, expected, "{sql}");
+        assert_eq!(stats.plan, spilled.stats().plan, "{sql}");
+    }
+}
+
+#[test]
+fn execution_paths_buffered_float_groups() {
+    let path = tmp("paths-float-groups.jed");
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Database::create(&path, CreateOptions::default()).unwrap();
+        let mut s = db.session(SessionOptions::default());
+        s.execute(
+            "CREATE TABLE t(id i32 PRIMARY KEY, k i32, v i32, x real, y double precision)",
+            &[],
+        )
+        .unwrap();
+        s.execute(
+            "INSERT INTO t SELECT g,g%37,g%113-56, \
+             CASE WHEN g%19=0 THEN NULL ELSE (g-300)::real END, \
+             CASE WHEN g%11=0 THEN NULL ELSE (g%101-50)::double precision END \
+             FROM generate_series(1,700) AS g",
+            &[],
+        )
+        .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let mut s = db.session(SessionOptions {
+        capture_paths: true,
+        capture_plan: true,
+        max_cost: 100_000,
+        lifetime_max_cost: 1_000_000,
+        max_query_memory_bytes: 1 << 20,
+        ..Default::default()
+    });
+    for sql in [
+        "WITH c AS MATERIALIZED (SELECT k,y FROM t) \
+         SELECT k,count(y),sum(y),avg(y),min(y),max(y) FROM c GROUP BY k ORDER BY k LIMIT 10",
+        "WITH c AS MATERIALIZED (SELECT k,v,x,y FROM t) \
+         SELECT k,count(*),sum(x),avg(y),min(x),max(y),sum(v) FROM c GROUP BY k ORDER BY k",
+        "WITH c AS MATERIALIZED (SELECT k,x,y FROM t) \
+         SELECT k,count(*),sum(y) FROM c WHERE x>0 GROUP BY k ORDER BY k",
+        "WITH c AS MATERIALIZED (SELECT id,k,x,y FROM t ORDER BY id DESC LIMIT 600 OFFSET 20) \
+         SELECT k,count(*),sum(z),avg(z),min(z),max(z) \
+         FROM (SELECT id,k,x*x+y AS z FROM c) d WHERE id>50 GROUP BY k ORDER BY k",
+        "SELECT k,count(z),sum(z),avg(z),min(z),max(z) FROM (SELECT k,y+y AS z FROM t) d \
+         GROUP BY k ORDER BY k",
+        "SELECT k,j,count(*),sum(v),min(v),max(v) FROM \
+         (SELECT id%13 AS k,id%7 AS j,x*x+y AS v FROM t) d GROUP BY k,j ORDER BY k,j",
+    ] {
+        s.set_work_mem(1 << 20);
+        let mut q = s.query(sql, &[]).unwrap();
+        let actual = q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        let stats = q.stats();
+        assert!(
+            stats
+                .paths
+                .iter()
+                .any(|p| p.path == "group/typed" && p.materialized_rows == 0),
+            "{sql}: {:?}",
+            stats.paths
+        );
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+        s.set_work_mem(1024);
+        let mut spilled = s.query(sql, &[]).unwrap();
+        let expected = spilled.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        assert_eq!(actual, expected, "{sql}");
+        assert_eq!(stats.plan, spilled.stats().plan, "{sql}");
+    }
+    s.set_work_mem(1 << 20);
+    // The intermediate v, w and z slots occupy different positions from
+    // their source columns. Descending order visits NaN, NULL and -0.
+    s.execute(
+        "INSERT INTO t VALUES (701,0,0,3,0),(702,0,0,'-0','-0'), \
+         (703,0,0,NULL,0),(704,0,0,'NaN',0),(705,0,0,1,0)",
+        &[],
+    )
+    .unwrap();
+    let mut q = s
+        .query(
+            "SELECT count(*),min(z) FROM \
+             (SELECT w+w AS z FROM \
+               (SELECT v+y AS w FROM \
+                 (SELECT y,x*x+y AS v FROM t ORDER BY id DESC LIMIT 5) a \
+                WHERE v>0 LIMIT 5) b WHERE w>0 OFFSET 1) c WHERE z>5",
+            &[],
+        )
+        .unwrap();
+    let values = q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+    assert_eq!(values, vec![vec![Value::Int(2), Value::Float64(18.0)]]);
+    let stats = q.stats();
+    assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+    assert!(
+        stats
+            .paths
+            .iter()
+            .any(|p| p.path == "aggregate/typed" && p.materialized_rows == 0),
+        "{:?}",
+        stats.paths
+    );
+}
+
+#[test]
 fn execution_paths_dense_integer() {
     let path = tmp("paths-packed.jed");
     let _ = std::fs::remove_file(&path);

@@ -122,23 +122,10 @@ impl Acc {
                 sum: Decimal::from_i64(0),
                 count: 0,
             },
-            AggPlan::SumFloat(w) => Acc::FloatFold {
-                width: w,
-                is_avg: false,
-                total: 0.0,
-                count: 0,
-                any_nan: false,
-                pos_inf: false,
-                neg_inf: false,
-            },
-            AggPlan::AvgFloat(w) => Acc::FloatFold {
-                width: w,
-                is_avg: true,
-                total: 0.0,
-                count: 0,
-                any_nan: false,
-                pos_inf: false,
-                neg_inf: false,
+            AggPlan::SumFloat(width) | AggPlan::AvgFloat(width) => Acc::FloatFold {
+                width,
+                is_avg: matches!(plan, AggPlan::AvgFloat(_)),
+                state: FloatTotal::default(),
             },
             AggPlan::Min => Acc::MinMax {
                 cur: None,
@@ -270,44 +257,14 @@ impl Acc {
                     *count += 1;
                 }
             }
-            Acc::FloatFold {
-                width,
-                total,
-                count,
-                any_nan,
-                pos_inf,
-                neg_inf,
-                ..
-            } => {
-                // Classify each non-NULL input order-independently (the §7 special-value pass); fold
-                // each finite input into the running total in scan order (ledgered order-dependent).
-                // Convert a f32 to its exact f64 first.
+            Acc::FloatFold { width, state, .. } => {
                 let f = match value {
                     Value::Null => return Ok(()),
                     Value::Float32(f) => f as f64,
                     Value::Float64(f) => f,
                     _ => unreachable!("resolver restricts float SUM/AVG to a float operand"),
                 };
-                *count += 1;
-                if f.is_nan() {
-                    *any_nan = true;
-                } else if f.is_infinite() {
-                    if f > 0.0 {
-                        *pos_inf = true;
-                    } else {
-                        *neg_inf = true;
-                    }
-                } else {
-                    // Canonicalize -0 → +0, then add in scan order. When f32, re-round the running
-                    // total to binary32 each add (the §7 width-correct fold): `*total as f32`
-                    // recovers the f32-valued total exactly.
-                    let x = if f == 0.0 { 0.0 } else { f };
-                    if width.is_float32() {
-                        *total = (*total as f32 + x as f32) as f64;
-                    } else {
-                        *total += x;
-                    }
-                }
+                state.add(*width, f);
             }
             Acc::MinMax {
                 cur,
@@ -725,12 +682,8 @@ impl Acc {
             Acc::FloatFold {
                 width,
                 is_avg,
-                total,
-                count,
-                any_nan,
-                pos_inf,
-                neg_inf,
-            } => finalize_float_fold(width, is_avg, total, count, any_nan, pos_inf, neg_inf)?,
+                state,
+            } => finalize_float_fold(width, is_avg, state)?,
             Acc::MinMax { cur, .. } => cur.unwrap_or(Value::Null),
             Acc::Bool { cur, .. } => cur.map_or(Value::Null, Value::Bool),
             Acc::Bit { cur, .. } => cur.map_or(Value::Null, Value::Int),

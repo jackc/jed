@@ -4332,6 +4332,11 @@ export function evalArith(op: BinaryOp, x: bigint, y: bigint, result: ScalarType
 // `%` is IEEE remainder via JS `%` (which is fmod — truncated, dividend's sign), exact, never
 // overflows.
 export function evalFloatArith(op: BinaryOp, x: number, y: number, result: ScalarType): Value {
+  const r = checkedFloatArith(op, x, y, result);
+  return result === "f32" ? float32Value(r) : float64Value(r);
+}
+
+export function checkedFloatArith(op: BinaryOp, x: number, y: number, result: ScalarType): number {
   const f32 = result === "f32";
   const finiteInputs = Number.isFinite(x) && Number.isFinite(y);
   let r: number;
@@ -4363,7 +4368,7 @@ export function evalFloatArith(op: BinaryOp, x: number, y: number, result: Scala
   // quotient of a non-zero dividend by a finite divisor, that rounds to exactly zero (at the result
   // width — after the fround) traps 22003 rather than yielding 0. +, - and % never underflow.
   if (r === 0 && floatUnderflowed(op, x, y)) throw floatUnderflow();
-  return f32 ? float32Value(r) : float64Value(r);
+  return r;
 }
 
 // floatUnderflowed reports whether a zero result of op is PG's underflow: x * y with both operands

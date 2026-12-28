@@ -252,7 +252,8 @@
 #   leaf_small — int16 key and value columns use the same relations as int64.
 #   leaf_float — stored floats vs computed values in comparisons, groups and top-k.
 #   leaf_float_group — bare float grouping keys vs keys computed by adding zero.
-#   leaf_float_operand — native and promoted float arithmetic vs ordinary aggregation.
+#   leaf_float_operand — native and promoted float arithmetic, including grouped CTE readers,
+#     vs ordinary aggregation.
 #   leaf_operand — shared arithmetic operands vs an ordinary aggregate filter.
 #   leaf_expr_group — computed keys vs a no-op aggregate filter, including shared
 #                     integer quotients, remainders and their original summands.
@@ -8572,6 +8573,26 @@ def gen_leaf_pipeline_group(seed)
     q(out, types, "WITH d AS (#{body}) #{fold} FROM d WHERE #{test} #{tail}", expected)
     q(out, types, "WITH d AS MATERIALIZED (#{body}) #{fold} FROM d WHERE CASE WHEN #{test} THEN TRUE ELSE FALSE END #{tail}", expected)
   end
+  # Vary where we compute the operand and filter the CTE. Keep the
+  # nullable key's signed remainder inside a second arithmetic operation.
+  input = rows.drop(29).take(987).select { |id,| id > 95 }
+  groups = input.group_by { |_, k,| k && (k.remainder(37) * 4096) }
+  expected = groups.sort_by { |key,| key || 200_000 }.flat_map do |key, group|
+    values = group.filter_map { |id, _, _, v| v && v + id }
+    [key, group.size, values.size, values.empty? ? nil : values.sum, *values.minmax].map(&str)
+  end
+  src = "FROM t ORDER BY id LIMIT 987 OFFSET 29"
+  key = "(k%37)*4096"
+  [
+    ["SELECT id,k,v+id AS z #{src}", "a", "id>95"],
+    ["SELECT id,k,v #{src}", "(SELECT id,k,v+id AS z FROM a) d", "id>95"],
+    ["SELECT id,k,v+id AS z #{src}", "a", "CASE WHEN id>95 THEN TRUE ELSE FALSE END"]
+  ].each do |producer, reader, pred|
+    out << "# max_cost: 100000"
+    out << "# max_query_memory_bytes: 4000000"
+    sql = "WITH a AS MATERIALIZED (#{producer}) SELECT #{key},count(*),count(z),sum(z),min(z),max(z)"
+    q(out, "IIIIII", "#{sql} FROM #{reader} WHERE #{pred} GROUP BY #{key} ORDER BY 1", expected)
+  end
   # Preserve a nullable key and operand across two windows. The CASE
   # predicate forces the ordered evaluator, including after a spill.
   a = "SELECT id,k,v*5 AS w FROM t ORDER BY id LIMIT 1030 OFFSET 11"
@@ -9229,6 +9250,7 @@ def gen_leaf_float_operand(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.aggregate_filter query.group_by query.order_by
            query.logical_connectives query.comparison_order expr.arithmetic
+           query.cte query.derived_table query.table_alias resource.cost_limit resource.query_memory
            types.i32 types.f32 types.f64 null.three_valued]
   out = header(seed, req, "float operand batches versus ordinary aggregation")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, a f32, b f32, x f64, y f64)")
@@ -9276,6 +9298,47 @@ def gen_leaf_float_operand(seed)
       sql += " GROUP BY k ORDER BY k" if grouped
       q(out, grouped ? "IIIIRIRR" : "IIIRIRR", sql, mixed)
     end
+  end
+  # Independent NULL masks, exact partial sums and a mixed-width projection.
+  # Revisit the same groups across blocks. FILTER forces the ordinary reader.
+  groups = rows.group_by { |r| r[1] }.sort
+  expected = groups.flat_map do |k, group|
+    real = group.filter_map { |r| r[2] }
+    wide = group.filter_map { |r| r[4] }
+    [k, group.size, real.size, real.empty? ? nil : real.sum, real.min,
+     wide.empty? ? nil : wide.sum.fdiv(wide.size), wide.max, group.sum(&:first)]
+      .map { |v| v.nil? ? "NULL" : v.to_s }
+  end
+  body = "WITH c AS MATERIALIZED (SELECT k,id,a,x FROM t)"
+  [["c", ""], ["(SELECT x,id,k,a FROM c) d", ""], ["c", " FILTER (WHERE TRUE)"]].each do |reader, filter|
+    out << "# max_cost: 100000"
+    out << "# max_query_memory_bytes: 4000000"
+    sql = "#{body} SELECT k,count(*)#{filter},count(a),sum(a),min(a),avg(x),max(x),sum(id)"
+    q(out, "IIIRRRRI", "#{sql} FROM #{reader} GROUP BY k ORDER BY k", expected)
+  end
+  # A comparison on a nullable real slot selects inputs to a double sum.
+  selected = groups.flat_map do |k, group|
+    hits = group.select { |r| r[2]&.positive? }
+    next [] if hits.empty?
+
+    wide = hits.filter_map { |r| r[4] }
+    [k.to_s, hits.size.to_s, wide.empty? ? "NULL" : wide.sum.to_s]
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 100000"
+    out << "# max_query_memory_bytes: 4000000"
+    q(out, "IIR", "#{body} SELECT k,count(*)#{filter},sum(x) FROM c WHERE a>0 GROUP BY k ORDER BY k", selected)
+  end
+  projected = groups.flat_map do |k, group|
+    values = group.filter_map { |_, _, a, _, x, _| a * a + x if a && x }
+    [k, values.size, values.empty? ? nil : values.sum, *values.minmax]
+      .map { |v| v.nil? ? "NULL" : v.to_s }
+  end
+  ["", "MATERIALIZED "].each do |fence|
+    out << "# max_cost: 100000"
+    out << "# max_query_memory_bytes: 4000000"
+    body = "WITH c AS #{fence}(SELECT k,a*a+x AS z FROM t)"
+    q(out, "IIRRR", "#{body} SELECT k,count(z),sum(z),min(z),max(z) FROM c GROUP BY k ORDER BY k", projected)
   end
   out.join("\n") + "\n"
 end

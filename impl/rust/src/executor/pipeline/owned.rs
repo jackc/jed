@@ -130,7 +130,7 @@ impl Engine {
         if plan.is_agg
             || !simple(plan)
             || plan.projections.is_empty()
-            || !plan.order.is_empty()
+            || (!plan.order.is_empty() && !scan_base(plan))
             || plan.limit == Some(0)
         {
             return Ok(None);
@@ -151,21 +151,18 @@ impl Engine {
             (plan.as_ref(), None, outer)
         };
         let rel = &plan.rels[0];
-        if plan.phys.pk_reverse
-            || rel.cte.is_some()
-            || rel.derived.is_some()
-            || rel.srf.is_some()
-            || rel.lateral
-        {
+        if rel.cte.is_some() || rel.derived.is_some() || rel.srf.is_some() || rel.lateral {
             return Ok(None);
         }
         let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
         let types = store.col_types();
         if sink.is_none()
-            && plan
-                .column_types
-                .iter()
-                .any(|t| matches!(t, ResolvedType::Decimal | ResolvedType::Text))
+            && plan.column_types.iter().any(|t| {
+                matches!(
+                    t,
+                    ResolvedType::Decimal | ResolvedType::Text | ResolvedType::Float(_)
+                )
+            })
         {
             let bound = match &plan.phys.rel_bounds[0] {
                 None => KeyBound::unbounded(),
@@ -294,7 +291,8 @@ impl Engine {
         let mut filter_cost = 0;
         let mut sink_filter = 0;
         let (mut visited, mut kept, mut emitted, mut sink_kept) = (0usize, 0usize, 0usize, 0usize);
-        let mut scan = store.store_scan(bound, false);
+        let reverse = plan.phys.pk_reverse;
+        let mut scan = store.store_scan(bound, reverse);
         let mut declined = false;
         let mut held = 0;
         let mut input_bytes = 0;
@@ -305,7 +303,14 @@ impl Engine {
             let mut scanned = 0;
             let mut projected = 0;
             let mut n = 0;
-            for i in span {
+            // fold_prefix presents a physical range even when the PK
+            // scan runs backwards. Apply OFFSET and LIMIT in scan order.
+            for j in 0..span.len() {
+                let i = if reverse {
+                    span.end - 1 - j
+                } else {
+                    span.start + j
+                };
                 if left == 0 || outer_left == 0 {
                     break;
                 }
