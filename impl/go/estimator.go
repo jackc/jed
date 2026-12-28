@@ -1537,8 +1537,8 @@ func (db *engine) intervalSelectivityWithStatistics(
 	return disjunction
 }
 
-func (db *engine) candidateAccessSelectivityWithStatistics(candidate scanCandidate, rel scopeRel) selectivityExpr {
-	access := db.accessSelectivityWithStatistics(candidate, rel)
+func (db *engine) candidateAccessSelectivityWithStatistics(candidate scanCandidate, rel scopeRel, structural selectivityExpr) selectivityExpr {
+	access := db.accessSelectivityWithStatistics(candidate, rel, structural)
 	return db.partialIndexScanSelectivity(access, candidate, rel)
 }
 
@@ -1620,8 +1620,7 @@ func (db *engine) partialIndexScanSelectivity(access selectivityExpr, candidate 
 	return result
 }
 
-func (db *engine) accessSelectivityWithStatistics(candidate scanCandidate, rel scopeRel) selectivityExpr {
-	structural := candidateAccessSelectivity(candidate, rel)
+func (db *engine) accessSelectivityWithStatistics(candidate scanCandidate, rel scopeRel, structural selectivityExpr) selectivityExpr {
 	if structural.kind == selectivityZero || structural.kind == selectivityUnique {
 		return structural
 	}
@@ -1796,7 +1795,7 @@ func clampEstimatedPages(rows, nodes, height int64) int64 {
 // statistic (estimator.md §9.1): its structural selectivity is zero (a contradiction, a NULL or
 // out-of-range equality), or it is a PK interval set whose readable sources build no interval. Such a
 // candidate reads nothing at run time.
-func candidateProvablyEmpty(candidate scanCandidate, rel scopeRel) bool {
+func candidateProvablyEmpty(candidate scanCandidate, structural selectivityExpr) bool {
 	if candidate.identity.kind == scanCandidateFull {
 		return false
 	}
@@ -1805,41 +1804,53 @@ func candidateProvablyEmpty(candidate scanCandidate, rel scopeRel) bool {
 			return true
 		}
 	}
-	return candidateAccessSelectivity(candidate, rel).kind == selectivityZero
+	return structural.kind == selectivityZero
+}
+
+// The inventory lives for one search. A trial may reuse access work and
+// the unmodified WHERE selectivity. Each has a different population.
+type scanInventory struct {
+	candidates  []scanCandidate
+	estimates   []candidateEstimate
+	population  int64
+	filter      *rExpr
+	selectivity selectivityExpr
+	filterNodes int64
 }
 
 func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRel, producesRows bool) []candidateEstimate {
+	return db.estimateScanInventory(candidates, rel, producesRows).estimates
+}
+
+func (db *engine) estimateScanInventory(candidates []scanCandidate, rel scopeRel, producesRows bool) scanInventory {
 	snap := db.relationSnap(rel.db, rel.table.Name)
 	store := snap.store(rel.table.Name)
-	if store == nil {
-		return nil
+	if store == nil || len(candidates) == 0 {
+		return scanInventory{candidates: candidates}
 	}
 	rowCount, known := store.Count()
 	if !known {
 		rowCount = 0
 	}
+	out := make([]candidateEstimate, len(candidates))
 	selectivities := make([]selectivityExpr, len(candidates))
 	accessProvesEmpty := false
 	for i, candidate := range candidates {
-		selectivities[i] = db.candidateAccessSelectivityWithStatistics(candidate, rel)
+		structural := candidateAccessSelectivity(candidate, rel)
+		selectivities[i] = db.candidateAccessSelectivityWithStatistics(candidate, rel, structural)
+		out[i].empty = candidateProvablyEmpty(candidate, structural)
 		accessProvesEmpty = accessProvesEmpty || selectivities[i].kind == selectivityZero
 	}
-	outputSelectivity := db.predicateSelectivityWithStatistics(func() *rExpr {
-		if len(candidates) == 0 {
-			return nil
-		}
-		return candidates[0].residual
-	}(), rel)
-	if accessProvesEmpty {
-		outputSelectivity = selectivityExpr{kind: selectivityZero}
+	filter := candidates[0].residual
+	selectivity := db.predicateSelectivityWithStatistics(filter, rel)
+	// An empty access overrides the inventory's output only. The logical
+	// Filter in a competing pipeline still estimates the complete predicate.
+	outputRows := int64(0)
+	if !accessProvesEmpty {
+		outputRows = estimateSelectivity(selectivity, rowCount)
 	}
-	outputRows := estimateSelectivity(outputSelectivity, rowCount)
 	tableHeight := int64(store.Height())
-	filterNodes := int64(0)
-	if len(candidates) > 0 {
-		filterNodes = estimatorOperatorNodes(candidates[0].residual)
-	}
-	out := make([]candidateEstimate, 0, len(candidates))
+	filterNodes := estimatorOperatorNodes(filter)
 	for i, candidate := range candidates {
 		kind := estimatorAccessPathOrder[int(candidate.identity.kind)]
 		selectivity := selectivities[i]
@@ -1879,10 +1890,13 @@ func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRe
 			estimate.units[estimatorUnitPageRead] = accessPages
 			estimate.units[estimatorUnitIndexFetch] = 0
 		}
-		estimate.empty = candidateProvablyEmpty(candidate, rel)
-		out = append(out, estimate)
+		estimate.empty = out[i].empty
+		out[i] = estimate
 	}
-	return out
+	return scanInventory{
+		candidates: candidates, estimates: out, population: rowCount,
+		filter: filter, selectivity: selectivity, filterNodes: filterNodes,
+	}
 }
 
 // structuralSelectivity is a GIN bound's structural access selectivity (estimator.md §7): its
@@ -2346,27 +2360,25 @@ func scanCandidateForBound(bound *scanBound, residual *rExpr) scanCandidate {
 
 func (db *engine) estimateSelectedScan(rel scopeRel, bound *scanBound, residual *rExpr) planEstimate {
 	candidate := scanCandidateForBound(bound, residual)
-	estimates := db.estimateScanCandidates([]scanCandidate{candidate}, rel, false)
-	if len(estimates) == 0 {
+	inventory := db.estimateScanInventory([]scanCandidate{candidate}, rel, false)
+	if len(inventory.estimates) == 0 {
 		return planEstimate{}
 	}
-	candidateEstimate := estimates[0]
-	// P4's candidate estimate includes the residual and optional final row production. A Scan node
-	// owns only access work; Filter/projection nodes add their work at the real pipeline stage.
-	candidateEstimate.units[estimatorUnitOperatorEval] = 0
-	candidateEstimate.units[estimatorUnitRowProduced] = 0
-	store := db.lkpStoreScoped(rel.db, rel.table.Name)
-	var logicalRows int64
-	if store != nil {
-		logicalRows, _ = store.Count()
-	}
-	rows := candidateEstimate.units[estimatorUnitStorageRowRead]
+	return inventory.estimates[0].scanEstimate(bound, inventory.population)
+}
+
+// Copy only the access work. Filter and projection are priced at their
+// actual stages in the pipeline, after any streaming prefix adjustment.
+func (e candidateEstimate) scanEstimate(bound *scanBound, logicalRows int64) planEstimate {
+	e.units[estimatorUnitOperatorEval] = 0
+	e.units[estimatorUnitRowProduced] = 0
+	rows := e.units[estimatorUnitStorageRowRead]
 	if bound != nil && bound.index != nil && bound.index.countOnly {
-		candidateEstimate.units[estimatorUnitStorageRowRead] = satEstimateAdd(rows, 31) / 32
+		e.units[estimatorUnitStorageRowRead] = satEstimateAdd(rows, 31) / 32
 	}
 	return planEstimate{
 		rows: rows, logicalRows: logicalRows,
-		units: candidateEstimate.units,
+		units: e.units,
 	}
 }
 
@@ -3141,6 +3153,19 @@ func (db *engine) estimateRelationRead(sp *selectPlan, index int, ctx *estimateC
 	return plan
 }
 
+// An unbounded ordered walk starts from the full scan's population but
+// walks the secondary index and point-fetches the table.
+func (db *engine) priceIndexOrder(estimate *planEstimate, rel planRel, order *indexOrderPlan) {
+	if store := db.lkpStoreScoped(rel.db, rel.tableName); store != nil {
+		if indexStore := db.relationSnap(rel.db, rel.tableName).indexStore(order.nameKey); indexStore != nil {
+			estimate.units[estimatorUnitPageRead] = satEstimateAdd(
+				int64(indexStore.NodeCount()), satEstimateMul(estimate.rows, int64(store.Height())),
+			)
+			estimate.units[estimatorUnitIndexFetch] = estimate.rows
+		}
+	}
+}
+
 func (db *engine) estimateRelationProduced(sp *selectPlan, index int, ctx *estimateCTECtx) estimatedPlan {
 	rel := sp.rels[index]
 	switch {
@@ -3195,18 +3220,8 @@ func (db *engine) estimateRelationProduced(sp *selectPlan, index int, ctx *estim
 			bound = sp.phys.relINLBounds[index]
 		}
 		estimate := db.estimateSelectedScan(scopeRel, bound, sp.accessPredicate())
-		// An unbounded secondary-index ORDER BY walks the index and point-fetches the table; it is
-		// physically different from the full-table candidate that supplied the legacy access bound.
 		if index == 0 && bound == nil && sp.phys.indexOrder != nil {
-			if store := db.lkpStoreScoped(rel.db, rel.tableName); store != nil {
-				if indexStore := db.relationSnap(rel.db, rel.tableName).indexStore(sp.phys.indexOrder.nameKey); indexStore != nil {
-					estimate.units[estimatorUnitPageRead] = satEstimateAdd(
-						int64(indexStore.NodeCount()),
-						satEstimateMul(estimate.rows, int64(store.Height())),
-					)
-					estimate.units[estimatorUnitIndexFetch] = estimate.rows
-				}
-			}
+			db.priceIndexOrder(&estimate, rel, sp.phys.indexOrder)
 		}
 		// A pushed WHERE filter (planner.md §3.2) runs on every row the access path delivers. Its
 		// logical selectivity applies once to the relation's logical population; the delivered rows
@@ -3765,10 +3780,23 @@ func (db *engine) estimateCoveringGin(sp *selectPlan) (planEstimate, bool) {
 }
 
 func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estimatedPlan {
+	return db.estimateSelectPipeline(sp, ctx, nil, nil)
+}
+
+// Only a trial within this single-relation search can supply its inventory.
+// Ordinary estimates (including nested plans and profiles) start fresh.
+func (db *engine) estimateSelectPipeline(sp *selectPlan, ctx *estimateCTECtx, inventory *scanInventory, access *candidateEstimate) estimatedPlan {
 	var plan estimatedPlan
 	ginScan, covered := db.estimateCoveringGin(sp)
 	if covered {
 		plan = leafEstimatedPlan(ginScan)
+	} else if access != nil && sp.pushdown == nil {
+		bound := sp.phys.relBounds[0]
+		scan := access.scanEstimate(bound, inventory.population)
+		if bound == nil && sp.phys.indexOrder != nil {
+			db.priceIndexOrder(&scan, sp.rels[0], sp.phys.indexOrder)
+		}
+		plan = leafEstimatedPlan(scan)
 	} else if len(sp.rels) == 0 {
 		// One virtual row, unless a WHERE contradiction removes it (planner.md §3.1).
 		rows := int64(1)
@@ -3792,7 +3820,11 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 			existence = db.estimateOrderedExistence(sp, plan.root.rows, target)
 		}
 		if sp.filter != nil && existence == nil {
-			selectivity = db.estimatePredicateSelectivityWithStatistics(sp, sp.filter)
+			if inventory != nil && inventory.filter == sp.filter {
+				selectivity = inventory.selectivity
+			} else {
+				selectivity = db.estimatePredicateSelectivityWithStatistics(sp, sp.filter)
+			}
 		}
 		if sp.distinctOn > 0 {
 			// One survivor starts the last run. Earlier runs consume their average length.
@@ -3852,10 +3884,18 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 			f := existence.filter
 			plan = wrapEstimatedPlan(plan, f.rows, f.logicalRows, f.units)
 		} else {
-			logicalRows := estimateSelectivity(db.estimatePredicateSelectivityWithStatistics(sp, filter), plan.root.logicalRows)
+			var selectivity selectivityExpr
+			var nodes int64
+			if inventory != nil && inventory.filter == filter {
+				selectivity, nodes = inventory.selectivity, inventory.filterNodes
+			} else {
+				selectivity = db.estimatePredicateSelectivityWithStatistics(sp, filter)
+				nodes = estimatorOperatorNodes(filter)
+			}
+			logicalRows := estimateSelectivity(selectivity, plan.root.logicalRows)
 			var local [estimatorUnitCount]int64
 			if exact == nil || (!exact.countOnly && exact.sumColumn == nil) {
-				local[estimatorUnitOperatorEval] = satEstimateMul(estimatorOperatorNodes(filter), inputRows)
+				local[estimatorUnitOperatorEval] = satEstimateMul(nodes, inputRows)
 				local[estimatorUnitValueBlock] = db.estimateTraversal(sp, filter, inputRows)
 			}
 			plan = wrapEstimatedPlan(plan, min(logicalRows, inputRows), logicalRows, local)

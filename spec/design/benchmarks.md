@@ -1973,6 +1973,14 @@ Compare with `custom_plan_mcv_peers` for reuse and with the issue
 tracker's `issues_recent` for a two-parameter composite index. Verify the
 selected paths, estimates and charged work separately from elapsed time.
 
+**Competing scan estimates.** `custom_plan_competing_indexes` gives four
+bound parameters to a skewed equality, a two-sided range and a primary-key
+upper bound. Price the PK, two bounded secondary indexes, an order-only
+index and the table scan through the same ordered LIMIT/OFFSET. Compare
+with `custom_plan_moving_range` and `issues_recent` to measure whether
+adding candidates repeats estimation of the complete WHERE. Preserve
+every trial cost, including losing candidates ([estimator.md §9.1](estimator.md#91-single-relation-selector)).
+
 **GIN binding changes.** `custom_plan_gin_mixed_tags` reuses the common-tag
 statement with bindings drawn from 0 (all 100,000 rows) and 1 (100 rows).
 After ANALYZE the plan should switch between the full scan and GIN as bindings

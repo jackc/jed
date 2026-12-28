@@ -302,7 +302,7 @@ func inventoryJoinScanCandidates(plan *selectPlan, rel scopeRel, db *engine) []s
 // it per relation); a CTE relation needs no skip here — detectScanBound returns nil for it.
 // A single-relation pipeline ranks the same legal paths with ordering
 // and LIMIT. Pass the inventory along within this binding only.
-func (db *engine) ruleScanBounds(plan *selectPlan, rels []scopeRel) []scanCandidate {
+func (db *engine) ruleScanBounds(plan *selectPlan, rels []scopeRel) scanInventory {
 	plan.phys.relBounds = make([]*scanBound, len(rels))
 	plan.phys.relEstimates = make([][]candidateEstimate, len(rels))
 	for i, rel := range rels {
@@ -317,21 +317,28 @@ func (db *engine) ruleScanBounds(plan *selectPlan, rels []scopeRel) []scanCandid
 			candidates = inventoryJoinScanCandidates(plan, rel, db)
 		}
 		producesRows := len(rels) == 1 && !plan.isAgg && !plan.distinct && plan.limit == nil && plan.offset == nil && !plan.hasWindow
-		plan.phys.relEstimates[i] = db.estimateScanCandidates(candidates, rel, producesRows)
+		inventory := db.estimateScanInventory(candidates, rel, producesRows)
+		plan.phys.relEstimates[i] = inventory.estimates
 		legacy := selectLegacyScanCandidate(candidates)
 		if len(rels) == 1 {
-			plan.phys.relBounds[i] = selectCostedScanCandidate(candidates, plan.phys.relEstimates[i], legacy)
-			return candidates
+			plan.phys.relBounds[i] = selectCostedScanCandidate(candidates, inventory.estimates, legacy)
+			// Only a predicate owned by this base relation uses the same
+			// statistics rule in the inventory and the complete pipeline.
+			if _, state := estimateExpressionOwner(plan, inventory.filter); state != 1 {
+				inventory.filter = nil
+			}
+			return inventory
 		}
 		plan.phys.relBounds[i] = legacy
 	}
-	return nil
+	return scanInventory{}
 }
 
 // singleRelationPipelineCandidate is P6b's complete physical choice for one base relation. Its
 // identity is the canonical access-kind/name tie key. An order-only B-tree has a nil bound but a
 // B-tree identity plus indexOrder; every ordinary access candidate retains its executor ScanBound.
 type singleRelationPipelineCandidate struct {
+	access     *candidateEstimate // Original inventory entry, even after sorting pipelines.
 	identity   scanCandidateIdentity
 	bound      *scanBound
 	empty      bool // the access predicate structurally selects no row (candidateProvablyEmpty)
@@ -344,7 +351,8 @@ type singleRelationPipelineCandidate struct {
 // adds missing order-only B-tree top-N walks, and selects the minimum cumulative scheduled estimate
 // through LIMIT/OFFSET. Sort bookkeeping remains unmetered: an incompatible order simply leaves the
 // ordinary blocking Sort in the trial plan. Exact ties retain canonical access-kind/name order.
-func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scopeRel, replay *planReplay, access []scanCandidate) {
+func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scopeRel, replay *planReplay, inventory scanInventory) {
+	access := inventory.candidates
 	if len(rels) != 1 || len(plan.rels) != 1 || plan.rels[0].srf != nil || plan.rels[0].cte != nil ||
 		plan.rels[0].derived != nil {
 		return
@@ -372,13 +380,22 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 
 	pipelines := make([]singleRelationPipelineCandidate, 0, len(access)+len(indexOrders))
 	seen := make(map[string]struct{}, len(access)+len(indexOrders))
-	for _, candidate := range access {
-		pipeline := singleRelationPipelineCandidate{
-			identity: candidate.identity, bound: candidate.bound, empty: candidateProvablyEmpty(candidate, rel),
+	var full *candidateEstimate
+	for i, candidate := range access {
+		pipeline := singleRelationPipelineCandidate{identity: candidate.identity, bound: candidate.bound}
+		if i < len(inventory.estimates) {
+			pipeline.access = &inventory.estimates[i]
+			pipeline.empty = pipeline.access.empty
+			if candidate.bound == nil {
+				full = pipeline.access
+			}
+		} else {
+			pipeline.empty = candidateProvablyEmpty(candidate, candidateAccessSelectivity(candidate, rel))
 		}
 		if candidate.bound != nil && candidate.bound.index != nil && !rel.isAttachment() {
 			if b := db.exactAggregateBound(plan, rel, candidate.bound.index.nameKey); b != nil {
 				pipeline.bound = &scanBound{index: b}
+				pipeline.access = nil // Different access work for an exact aggregate.
 			}
 		}
 		switch candidate.scanOrder.kind {
@@ -408,7 +425,7 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 		}
 		io := indexOrders[i]
 		pipelines = append(pipelines, singleRelationPipelineCandidate{
-			identity: identity, indexOrder: &io,
+			identity: identity, indexOrder: &io, access: full,
 		})
 	}
 	sort.SliceStable(pipelines, func(i, j int) bool {
@@ -441,7 +458,7 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 		trial.phys.indexOrder = pipelines[i].indexOrder
 		trial.phys.joinPkOrdered = false
 		trial.phys.topK = nil
-		cost := db.estimateSelectPlan(&trial, nil).root.cost()
+		cost := db.estimateSelectPipeline(&trial, nil, &inventory, pipe.access).root.cost()
 		// An exact tie goes to a provably empty access path, which reads nothing (estimator.md §9.1).
 		if winner == -1 || cost < winnerCost || (cost == winnerCost && pipelines[i].empty && !pipelines[winner].empty) {
 			winner, winnerCost = i, cost

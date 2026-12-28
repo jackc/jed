@@ -19,16 +19,16 @@ import type {
   ScanBound,
   ScanCandidate,
   ScanCandidateIdentity,
+  ScanInventory,
   ScopeRel,
   SelectPlan,
 } from "./executor.ts";
 import {
   SCAN_CANDIDATE_KINDS,
-  candidateProvablyEmpty,
   compareName,
   collectTouched,
   detectINLBound,
-  estimateScanCandidates,
+  estimateScanInventory,
   fkTypesEqual,
   ginEmptyContainment,
   gistProbeKeys,
@@ -51,7 +51,12 @@ import {
   selectCostedScanCandidate,
   selectLegacyScanCandidate,
 } from "./executor.ts";
-import { emptyPlanEstimate, type EstimatedPlan, type PlanEstimate } from "./estimator.ts";
+import {
+  emptyPlanEstimate,
+  type CandidateEstimate,
+  type EstimatedPlan,
+  type PlanEstimate,
+} from "./estimator.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
 import { BYTEA_HOST, layoutGistScalar, layoutInClass, sigName } from "./host_type.ts";
 import { hasEquality } from "./layout.ts";
@@ -341,8 +346,8 @@ function ruleScanBounds(
   rels: ScopeRel[],
   snap: Snapshot,
   eng: Engine,
-): ScanCandidate[] | null {
-  let access: ScanCandidate[] | null = null;
+): ScanInventory | null {
+  let access: ScanInventory | null = null;
   plan.phys.relEstimates = rels.map(() => []);
   plan.phys.relBounds = rels.map((rel, i) => {
     if (
@@ -356,8 +361,7 @@ function ruleScanBounds(
       rels.length === 1
         ? inventorySingleRelationCandidates(accessPredicate(plan), rel, snap, eng)
         : inventoryJoinScanCandidates(plan, rel, snap, eng);
-    if (rels.length === 1 && plan.rels.length === 1) access = candidates;
-    const estimates = estimateScanCandidates(
+    const inventory = estimateScanInventory(
       candidates,
       rel,
       eng,
@@ -368,6 +372,8 @@ function ruleScanBounds(
         plan.offset === null &&
         !plan.hasWindow,
     );
+    if (rels.length === 1 && plan.rels.length === 1) access = inventory;
+    const { estimates } = inventory;
     plan.phys.relEstimates[i] = estimates;
     return rels.length === 1
       ? selectCostedScanCandidate(candidates, estimates)
@@ -379,6 +385,7 @@ function ruleScanBounds(
 type SingleRelationPipelineCandidate = {
   identity: ScanCandidateIdentity;
   bound: ScanBound | null;
+  priced: CandidateEstimate | undefined;
   empty: boolean; // the access predicate structurally selects no row (candidateProvablyEmpty)
   pkOrdered: boolean;
   pkReverse: boolean;
@@ -393,13 +400,14 @@ function ruleCostedSingleRelationPipeline(
   rel: ScopeRel,
   snap: Snapshot,
   eng: Engine,
-  access: ScanCandidate[],
+  inventory: ScanInventory,
 ): void {
   const endpoint = isAttachmentScope(rel.db) ? null : extremumBound(plan, rel, snap, eng);
   if (endpoint) {
     plan.phys.relBounds[0] = { kind: "index", index: endpoint };
     return;
   }
+  const { candidates: access, estimates } = inventory;
   if (access.length === 0) return;
 
   const pkDir =
@@ -426,7 +434,11 @@ function ruleCostedSingleRelationPipeline(
       : [];
 
   const orderByName = new Map(indexOrders.map((order) => [order.nameKey, order]));
-  const pipelines: SingleRelationPipelineCandidate[] = access.map((candidate) => {
+  // Attach the original estimate before sorting. Price a changed aggregate
+  // bound separately. If the inventory skipped the residual, preserve the
+  // individual parameter reads.
+  const shared = eng.singleRelationEstimates(plan, inventory);
+  const pipelines: SingleRelationPipelineCandidate[] = access.map((candidate, i) => {
     const storageOrder = candidate.scanOrder.kind === "storageKey";
     const indexOrder =
       candidate.scanOrder.kind === "indexKey"
@@ -439,7 +451,8 @@ function ruleCostedSingleRelationPipeline(
     return {
       identity: candidate.identity,
       bound: exact ? { kind: "index", index: exact } : candidate.bound,
-      empty: candidateProvablyEmpty(candidate, rel),
+      priced: exact ? undefined : shared?.estimates[i],
+      empty: estimates[i]!.empty,
       pkOrdered: storageOrder && pkDir !== null,
       pkReverse: storageOrder && (pkDir?.reverse ?? false),
       indexOrder,
@@ -448,6 +461,9 @@ function ruleCostedSingleRelationPipeline(
   const identityKey = (identity: ScanCandidateIdentity): string =>
     `${identity.kind}\u0000${identity.indexName}`;
   const seen = new Set(pipelines.map((candidate) => identityKey(candidate.identity)));
+  // An order-only walk starts with the same unbounded population. Its own
+  // index and point-fetch work is applied in priceIndexOrder.
+  const full = indexOrders.length ? pipelines.find((p) => p.bound === null)?.priced : undefined;
   for (const indexOrder of indexOrders) {
     if (plan.limit === null) break; // the established order-only eligibility gate requires LIMIT
     const identity: ScanCandidateIdentity = { kind: "btree", indexName: indexOrder.nameKey };
@@ -455,6 +471,7 @@ function ruleCostedSingleRelationPipeline(
     pipelines.push({
       identity,
       bound: null,
+      priced: full,
       empty: false,
       pkOrdered: false,
       pkReverse: false,
@@ -505,7 +522,7 @@ function ruleCostedSingleRelationPipeline(
         topK: null,
       },
     };
-    const cost = eng.estimateSelectPlanCost(trial);
+    const cost = eng.estimateSelectPlanCost(trial, candidate.priced, shared);
     // An exact tie goes to a provably empty access path, which reads nothing (estimator.md §9.1).
     if (
       winner === null ||

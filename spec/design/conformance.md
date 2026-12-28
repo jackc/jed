@@ -855,6 +855,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   bound keys and range endpoints on a skewed table with competing indexes.
   Each ordered top-N, including NULL and contradictory endpoints, must
   match the literal full-scan form with arithmetic on its keys.
+  **candidate_selectivity** adds an order-only index that sorts before
+  two bounded secondary indexes. Compare ordered LIMIT/OFFSET results
+  against a full scan across common, rare, absent and NULL bindings.
   **interval_set** and
   **bounded_limit** — canonical disjoint
   key intervals and their bounded LIMIT windows match `+ 0` full-scan spellings across PK, ordered

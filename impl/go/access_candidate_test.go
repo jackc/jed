@@ -161,3 +161,73 @@ func plannedInventoryFilter(t *testing.T, db *engine, sql string) *rExpr {
 	}
 	return plan.filter
 }
+
+// EXPLAIN exposes only the winner. Compare every trial, down to the
+// individual units of the losing plans, with an independent estimate.
+func TestPipelineInventoryMatchesIndependentPricing(t *testing.T) {
+	t.Parallel()
+	db := newEngine()
+	db.SetMaxCost(1000000)
+	db.SetLifetimeMaxCost(10000000)
+	for _, sql := range []string{
+		"CREATE TABLE choices (id bigint PRIMARY KEY, k bigint, score bigint, seq bigint)",
+		"INSERT INTO choices SELECT g,g%8,g*2,g*3 FROM generate_series(1,256) AS g",
+		"CREATE INDEX m_score ON choices (score)",
+		"CREATE INDEX z_key_score ON choices (k,score)",
+		"CREATE INDEX a_order ON choices (seq)",
+		"ANALYZE choices",
+	} {
+		if _, err := execute(db, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT id FROM choices WHERE k=1 AND score>=17 AND score<280 AND id<=190 ORDER BY seq LIMIT 3 OFFSET 1",
+		"SELECT id FROM choices WHERE k=9 AND score<70",
+		"SELECT id FROM choices WHERE k=1 AND score<70",
+		"SELECT id FROM choices WHERE k=1 AND k=2",
+		"SELECT id FROM choices WHERE k=NULL AND score<70",
+	} {
+		stmt, err := db.parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp, err := db.planSelect(stmt.Select, nil, nil, &paramTypes{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel, ok := db.planRelScope(sp.rels[0])
+		if !ok {
+			t.Fatal("missing base relation")
+		}
+		sp.phys = physicalPlan{}
+		inventory := db.ruleScanBounds(sp, []scopeRel{rel})
+		if inventory.filter == nil || len(inventory.estimates) < 2 {
+			t.Fatalf("missing competing scans or filter: %s", sql)
+		}
+		before := slices.Clone(inventory.estimates)
+		check := func(i int, order *indexOrderPlan) {
+			t.Helper()
+			sp.phys.relBounds[0] = inventory.candidates[i].bound
+			sp.phys.indexOrder = order
+			got := db.estimateSelectPipeline(sp, nil, &inventory, &inventory.estimates[i])
+			want := db.estimateSelectPlan(sp, nil)
+			if got.root != want.root || !slices.Equal(got.nodes, want.nodes) {
+				t.Fatalf("%s, %s order %v: got %+v, want %+v", sql, inventory.candidates[i].identity.String(), order, got, want)
+			}
+		}
+		for i, candidate := range inventory.candidates {
+			check(i, nil)
+			if candidate.bound == nil && len(sp.order) > 0 {
+				orders := db.orderSatisfiedByIndexes(rel.table, 0, sp.order, sp.filter, &rel)
+				if len(orders) != 1 || orders[0].nameKey != "a_order" {
+					t.Fatalf("unexpected order-only paths: %v", orders)
+				}
+				check(i, &orders[0])
+			}
+		}
+		if !slices.Equal(before, inventory.estimates) {
+			t.Fatalf("trial modified inventory: %s", sql)
+		}
+	}
+}

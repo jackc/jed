@@ -6378,20 +6378,39 @@ export class Engine {
     bound: ScanBound | null,
     residual: RExpr | null,
   ): PlanEstimate {
-    const estimate = estimateScanCandidates(
+    const inventory = estimateScanInventory(
       [this.estimateScanCandidate(bound, residual)],
       rel,
       this,
       false,
-    )[0];
-    if (estimate === undefined) return emptyPlanEstimate();
+    );
+    return this.scanEstimate(inventory.estimates[0]!, bound, inventory.population);
+  }
+
+  private scanEstimate(
+    estimate: CandidateEstimate,
+    bound: ScanBound | null,
+    logicalRows: bigint,
+  ): PlanEstimate {
+    // A trial owns its units. Its starting population is the complete table,
+    // and its fetched rows come from the access, before the logical Filter.
     const units = [...estimate.units];
     units[UNIT_OPERATOR_EVAL] = 0n;
     units[UNIT_ROW_PRODUCED] = 0n;
-    const logicalRows = this.estimatorStore(rel.db, rel.table.name).count() ?? 0n;
     const rows = units[UNIT_STORAGE_ROW_READ]!;
     if (bound?.kind === "index" && bound.index.countOnly) units[UNIT_STORAGE_ROW_READ] = (rows + 31n) / 32n;
     return { rows, logicalRows, units };
+  }
+
+  // An unbounded secondary-index ORDER BY walks the index and point-fetches the table.
+  private priceIndexOrder(estimate: PlanEstimate, rel: PlanRel, order: IndexOrder): void {
+    const tableStore = this.estimatorStore(rel.db, rel.tableName);
+    const indexStore = this.estimatorIndexStore(rel.db, rel.tableName, order.nameKey);
+    estimate.units[UNIT_PAGE_READ] = saturatingEstimateAdd(
+      BigInt(indexStore.nodeCount()),
+      saturatingEstimateMultiply(estimate.rows, BigInt(tableStore.height())),
+    );
+    estimate.units[UNIT_INDEX_FETCH] = estimate.rows;
   }
 
   private estimatePlanRelScope(rel: PlanRel): ScopeRel | null {
@@ -7295,20 +7314,8 @@ export class Engine {
     const inl = sp.phys.relINLBounds[index] ?? null;
     const bound = inl ?? sp.phys.relBounds[index]!;
     const estimate = this.estimateSelectedScan(scopeRel, bound, accessPredicate(sp));
-    // An unbounded secondary-index ORDER BY walks the index and point-fetches the table; it is
-    // physically different from the full-table candidate that supplied the legacy access bound.
     if (index === 0 && bound === null && sp.phys.indexOrder !== null) {
-      const tableStore = this.estimatorStore(rel.db, rel.tableName);
-      const indexStore = this.estimatorIndexStore(
-        rel.db,
-        rel.tableName,
-        sp.phys.indexOrder.nameKey,
-      );
-      estimate.units[UNIT_PAGE_READ] = saturatingEstimateAdd(
-        BigInt(indexStore.nodeCount()),
-        saturatingEstimateMultiply(estimate.rows, BigInt(tableStore.height())),
-      );
-      estimate.units[UNIT_INDEX_FETCH] = estimate.rows;
+      this.priceIndexOrder(estimate, rel, sp.phys.indexOrder);
     }
     // A pushed WHERE filter (planner.md §3.2) runs on every row the access path delivers. Its
     // logical selectivity applies once to the relation's logical population; the delivered rows
@@ -7863,14 +7870,30 @@ export class Engine {
     return scan;
   }
 
-  private estimateSelectPlan(sp: SelectPlan, ctx: EstimateCteContext | null): EstimatedPlan {
+  private estimateSelectPlan(
+    sp: SelectPlan,
+    ctx: EstimateCteContext | null,
+    priced?: CandidateEstimate,
+    shared?: ScanInventory,
+  ): EstimatedPlan {
     const coveringGin = this.estimateCoveringGin(sp);
-    // A FROM-less SELECT reads one virtual row, unless a WHERE contradiction removes it
-    // (planner.md §3.1).
-    let plan = coveringGin ? leafEstimatedPlan(coveringGin) :
-      sp.rels.length === 0
-        ? leafEstimatedPlan(emptyPlanEstimate(whereContradiction(sp) ? 0n : 1n))
-        : this.estimateJoinTree(sp, sp.rels.length, ctx);
+    let plan: EstimatedPlan;
+    if (coveringGin) {
+      plan = leafEstimatedPlan(coveringGin);
+    } else if (priced && shared && sp.pushdown === null) {
+      const bound = sp.phys.relBounds[0]!;
+      const scan = this.scanEstimate(priced, bound, shared.population);
+      if (bound === null && sp.phys.indexOrder !== null) {
+        this.priceIndexOrder(scan, sp.rels[0]!, sp.phys.indexOrder);
+      }
+      plan = leafEstimatedPlan(scan);
+    } else if (sp.rels.length === 0) {
+      // A FROM-less SELECT reads one virtual row unless WHERE contradicts.
+      plan = leafEstimatedPlan(emptyPlanEstimate(whereContradiction(sp) ? 0n : 1n));
+    } else {
+      plan = this.estimateJoinTree(sp, sp.rels.length, ctx);
+    }
+    let whereSelectivity = shared?.selectivity;
     let streamedGroups: bigint | null = null;
     let ordered: OrderedExistenceEstimate | null = null;
     if (
@@ -7884,8 +7907,11 @@ export class Engine {
     ) {
       let target = saturatingEstimateAdd(sp.limit, sp.offset ?? 0n);
       if (sp.phys.existenceJoins) ordered = this.estimateOrderedExistence(sp, plan.root, target);
-      const selectivity =
-        ordered || sp.filter === null ? null : this.estimatePredicateSelectivityWithStatistics(sp, sp.filter);
+      let selectivity: Selectivity | null = null;
+      if (!ordered && sp.filter !== null) {
+        whereSelectivity ??= this.estimatePredicateSelectivityWithStatistics(sp, sp.filter);
+        selectivity = whereSelectivity;
+      }
       if (sp.distinctOn > 0) {
         // One survivor starts the last run. Earlier runs consume their average length.
         if (sp.limit === 0n) target = 0n;
@@ -7941,16 +7967,21 @@ export class Engine {
       plan = wrapEstimatedPlan(plan, plan.root.rows, plan.root.logicalRows, []);
     } else if (filter !== null) {
       const inputRows = plan.root.rows;
+      const selectivity = filter === sp.filter ? whereSelectivity : undefined;
       const logicalRows = estimateSelectivity(
-        this.estimatePredicateSelectivityWithStatistics(sp, filter),
+        selectivity ?? this.estimatePredicateSelectivityWithStatistics(sp, filter),
         plan.root.logicalRows,
       );
       const rows = logicalRows > plan.root.rows ? plan.root.rows : logicalRows;
       const local = Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n);
       const access = sp.phys.relBounds.length === 1 ? sp.phys.relBounds[0] : null;
       const exact = access?.kind === "index" && (access.index.countOnly || access.index.sumColumn !== undefined);
-      if (!exact) local[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(estimatorOperatorNodes(filter), inputRows);
-      if (!exact) local[UNIT_VALUE_BLOCK] = this.estimateTraversal(sp, filter, inputRows);
+      if (!exact) {
+        const nodes =
+          shared && filter === sp.filter ? shared.filterNodes : estimatorOperatorNodes(filter);
+        local[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(nodes, inputRows);
+        local[UNIT_VALUE_BLOCK] = this.estimateTraversal(sp, filter, inputRows);
+      }
       plan = wrapEstimatedPlan(plan, rows, logicalRows, local);
       this.addExpressionSubqueries(plan.root, filter, inputRows, ctx);
       plan.nodes[0] = plan.root;
@@ -8141,8 +8172,25 @@ export class Engine {
     return plan;
   }
 
-  estimateSelectPlanCost(sp: SelectPlan): bigint {
-    return planEstimateCost(this.estimateSelectPlan(sp, null).root);
+  // The plan-level rule delegates to the relation-aware rule only for a
+  // predicate with one owner. Column-free expressions can take a different
+  // structural path. Keep this local to the inventory's planning frame.
+  singleRelationEstimates(sp: SelectPlan, inventory: ScanInventory): ScanInventory | undefined {
+    if (
+      inventory.selectivity !== undefined &&
+      sp.filter === inventory.candidates[0]?.residual &&
+      (sp.filter === null || this.estimateExpressionOwner(sp, sp.filter).kind === "one")
+    )
+      return inventory;
+    return undefined;
+  }
+
+  estimateSelectPlanCost(
+    sp: SelectPlan,
+    priced?: CandidateEstimate,
+    shared?: ScanInventory,
+  ): bigint {
+    return planEstimateCost(this.estimateSelectPlan(sp, null, priced, shared).root);
   }
 
   private estimateQueryPlan(plan: QueryPlan, ctx: EstimateCteContext | null): EstimatedPlan {
@@ -44779,8 +44827,9 @@ function estimatorCandidateSelectivityWithStatistics(
   candidate: ScanCandidate,
   rel: ScopeRel,
   engine: Engine,
+  structural: Selectivity,
 ): Selectivity {
-  const access = estimatorAccessSelectivityWithStatistics(candidate, rel, engine);
+  const access = estimatorAccessSelectivityWithStatistics(candidate, rel, engine, structural);
   return partialIndexScanSelectivity(access, candidate, rel, engine);
 }
 
@@ -44846,8 +44895,8 @@ function estimatorAccessSelectivityWithStatistics(
   candidate: ScanCandidate,
   rel: ScopeRel,
   engine: Engine,
+  structural: Selectivity,
 ): Selectivity {
-  const structural = estimatorCandidateSelectivity(candidate, rel);
   if (structural.kind === "zero" || structural.kind === "unique") return structural;
   const bound = candidate.bound;
   if (bound === null) return structural;
@@ -45320,7 +45369,7 @@ function estimatorClampPages(rows: bigint, nodes: bigint, height: bigint): bigin
 // statistic (estimator.md §9.1): its structural selectivity is zero (a contradiction, a NULL or
 // out-of-range equality), or it is a PK interval set whose readable sources build no interval. Such a
 // candidate reads nothing at run time.
-export function candidateProvablyEmpty(candidate: ScanCandidate, rel: ScopeRel): boolean {
+function candidateProvablyEmpty(candidate: ScanCandidate, structural: Selectivity): boolean {
   if (candidate.identity.kind === "full") return false;
   if (
     candidate.identity.kind === "pk_interval" &&
@@ -45330,7 +45379,7 @@ export function candidateProvablyEmpty(candidate: ScanCandidate, rel: ScopeRel):
     const intervals = readableKeySetIntervals(candidate.bound.pkSet);
     if (intervals !== null && intervals.length === 0) return true;
   }
-  return estimatorCandidateSelectivity(candidate, rel).kind === "zero";
+  return structural.kind === "zero";
 }
 
 export function estimateScanCandidates(
@@ -45339,19 +45388,47 @@ export function estimateScanCandidates(
   engine: Engine,
   producesRows: boolean,
 ): CandidateEstimate[] {
+  return estimateScanInventory(candidates, rel, engine, producesRows).estimates;
+}
+
+export type ScanInventory = {
+  candidates: ScanCandidate[];
+  estimates: CandidateEstimate[];
+  population: bigint;
+  filterNodes: bigint;
+  selectivity: Selectivity | undefined;
+};
+
+export function estimateScanInventory(
+  candidates: ScanCandidate[],
+  rel: ScopeRel,
+  engine: Engine,
+  producesRows: boolean,
+): ScanInventory {
   const store = engine.estimatorStore(rel.db, rel.table.name);
   const rowCount = store.count() ?? 0n;
   const residual = candidates[0]?.residual ?? null;
-  const selectivities = candidates.map((candidate) =>
-    estimatorCandidateSelectivityWithStatistics(candidate, rel, engine),
-  );
+  const empty: boolean[] = [];
+  const selectivities = candidates.map((candidate) => {
+    const structural = estimatorCandidateSelectivity(candidate, rel);
+    const selectivity = estimatorCandidateSelectivityWithStatistics(
+      candidate,
+      rel,
+      engine,
+      structural,
+    );
+    empty.push(candidateProvablyEmpty(candidate, structural));
+    return selectivity;
+  });
+  // The zero override applies only to this inventory. It supplies no
+  // reusable information about the predicate itself (estimator.md §9.1).
   const outputSelectivity = selectivities.some((selectivity) => selectivity.kind === "zero")
-    ? ({ kind: "zero" } as const)
+    ? undefined
     : estimatorPredicateSelectivityWithStatistics(residual, rel, engine);
-  const outputRows = estimateSelectivity(outputSelectivity, rowCount);
+  const outputRows = outputSelectivity ? estimateSelectivity(outputSelectivity, rowCount) : 0n;
   const tableHeight = BigInt(store.height());
   const filterNodes = estimatorOperatorNodes(residual);
-  return candidates.map((candidate, i) => {
+  const estimates = candidates.map((candidate, i) => {
     const selectivity = selectivities[i]!;
     let scanRows = estimateSelectivity(selectivity, rowCount);
     let accessNodes = BigInt(store.nodeCount());
@@ -45407,9 +45484,10 @@ export function estimateScanCandidates(
       estimate.units[UNIT_PAGE_READ] = accessPages;
       estimate.units[UNIT_INDEX_FETCH] = 0n;
     }
-    estimate.empty = candidateProvablyEmpty(candidate, rel);
+    estimate.empty = empty[i]!;
     return estimate;
   });
+  return { candidates, estimates, population: rowCount, filterNodes, selectivity: outputSelectivity };
 }
 
 function firstScanCandidate(

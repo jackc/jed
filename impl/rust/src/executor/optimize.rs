@@ -237,6 +237,13 @@ struct OwnedPipelineAccess {
     scan_order: ScanOrderCapability,
 }
 
+/// The same predicate and population apply to every trial of this base relation.
+struct SingleInventory {
+    access: Vec<OwnedPipelineAccess>,
+    population: i64,
+    filter: Option<crate::estimator::Selectivity>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum JoinSearchAlgorithm {
     Inl,
@@ -1576,7 +1583,7 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-    ) -> Option<Vec<OwnedPipelineAccess>> {
+    ) -> Option<SingleInventory> {
         let mut single_inventory = None;
         plan.phys.rel_bounds = Vec::with_capacity(scope.rels.len());
         plan.phys.rel_estimates = Vec::with_capacity(scope.rels.len());
@@ -1594,7 +1601,7 @@ impl Engine {
             } else {
                 inventory_join_scan_candidates(plan, rel, scope.catalog)
             };
-            let estimates = estimate_scan_candidates(
+            let estimates = estimate_scan_inventory(
                 &candidates,
                 rel,
                 scope.catalog,
@@ -1607,8 +1614,8 @@ impl Engine {
             );
             let bound = if plan.rels.len() == 1 {
                 if scope.rels.len() == 1 {
-                    single_inventory = Some(
-                        candidates
+                    single_inventory = Some(SingleInventory {
+                        access: candidates
                             .iter()
                             .map(|candidate| OwnedPipelineAccess {
                                 identity: candidate.identity.clone(),
@@ -1616,13 +1623,15 @@ impl Engine {
                                 scan_order: candidate.scan_order.clone(),
                             })
                             .collect(),
-                    );
+                        population: estimates.population,
+                        filter: estimates.filter,
+                    });
                 }
-                select_costed_scan_candidate(candidates, &estimates)
+                select_costed_scan_candidate(candidates, &estimates.paths)
             } else {
                 select_legacy_scan_candidate(candidates)
             };
-            plan.phys.rel_estimates.push(estimates);
+            plan.phys.rel_estimates.push(estimates.paths);
             plan.phys.rel_bounds.push(bound);
         }
         single_inventory
@@ -1636,17 +1645,18 @@ impl Engine {
         &self,
         plan: &mut SelectPlan,
         scope: &Scope<'_>,
-        inventory: Option<Vec<OwnedPipelineAccess>>,
+        inventory: Option<SingleInventory>,
         request: Option<&PlanStep>,
     ) {
-        if scope.rels.len() != 1
-            || plan.rels.len() != 1
-            || plan.rels[0].srf.is_some()
-            || plan.rels[0].cte.is_some()
-            || plan.rels[0].derived.is_some()
-        {
+        // rule_scan_bounds supplies this only for a single base relation.
+        let Some(SingleInventory {
+            access,
+            population,
+            filter,
+        }) = inventory
+        else {
             return;
-        }
+        };
         let rel = &scope.rels[0];
         if !rel.is_attachment()
             && let Some(bound) = extremum_bound(plan, rel, self)
@@ -1654,20 +1664,19 @@ impl Engine {
             plan.phys.rel_bounds[0] = Some(ScanBound::Index(bound));
             return;
         }
-        // `rule_scan_bounds` inventoried this relation already; nothing since changed the filter.
-        let access = inventory.unwrap_or_else(|| {
-            inventory_single_relation_candidates(plan.filter.access(), rel, scope.catalog)
-                .into_iter()
-                .map(|candidate| OwnedPipelineAccess {
-                    identity: candidate.identity,
-                    bound: candidate.bound,
-                    scan_order: candidate.scan_order,
-                })
-                .collect()
-        });
         if access.is_empty() {
             return;
         }
+
+        // A split WHERE or an inventory-wide empty shortcut needs ordinary
+        // estimation, including the parameter observations made there.
+        let reuse_scan = plan.pushdown.is_none() && filter.is_some();
+        let filter = filter.as_ref().filter(|_| {
+            plan.pushdown.is_none()
+                && plan.filter.get().is_some_and(|expr| {
+                    estimate_plan::estimate_expression_owner(plan, expr) == Ok(Some(0))
+                })
+        });
 
         let pk_dir = if !plan.is_agg && !plan.order.is_empty() && plan.order_exprs.is_empty() {
             order_satisfied_by_pk(rel.table, plan.rels[0].offset, &plan.order, self)
@@ -1697,6 +1706,8 @@ impl Engine {
         struct PipelineCandidate {
             identity: ScanCandidateIdentity,
             bound: Option<ScanBound>,
+            /// Original inventory position, independent of pipeline sorting.
+            scan: Option<usize>,
             /// The access predicate structurally selects no row (`candidate_provably_empty`).
             empty: bool,
             pk_ordered: bool,
@@ -1705,12 +1716,25 @@ impl Engine {
         }
 
         let mut pipelines = Vec::with_capacity(access.len() + index_orders.len());
-        for mut candidate in access {
+        let mut full_scan = None;
+        for (i, mut candidate) in access.into_iter().enumerate() {
+            // Interval sets retain the selected scan's structural fallback
+            // when the statistics estimate is All.
+            let mut scan = (reuse_scan
+                && !matches!(
+                    candidate.bound,
+                    Some(ScanBound::PkSet(_) | ScanBound::IndexSet(_))
+                ))
+            .then_some(i);
+            if candidate.identity.kind == ScanCandidateKind::Full {
+                full_scan = scan;
+            }
             if !rel.is_attachment()
                 && let Some(ScanBound::Index(b)) = &mut candidate.bound
                 && let Some(exact) = exact_aggregate_bound(plan, rel, &b.name_key, self)
             {
                 *b = exact;
+                scan = None;
             }
             let (pk_ordered, pk_reverse, index_order) = match &candidate.scan_order {
                 ScanOrderCapability::StorageKey { .. } => {
@@ -1725,11 +1749,15 @@ impl Engine {
                         .cloned(),
                 ),
             };
-            let empty =
-                candidate_provably_empty(candidate.bound.as_ref(), &candidate.identity, rel);
+            let empty = if scan.is_some() {
+                plan.phys.rel_estimates[0][i].empty
+            } else {
+                candidate_provably_empty(candidate.bound.as_ref(), &candidate.identity, rel)
+            };
             pipelines.push(PipelineCandidate {
                 identity: candidate.identity,
                 bound: candidate.bound,
+                scan,
                 empty,
                 pk_ordered,
                 pk_reverse,
@@ -1753,6 +1781,7 @@ impl Engine {
             pipelines.push(PipelineCandidate {
                 identity,
                 bound: None,
+                scan: full_scan,
                 empty: false,
                 pk_ordered: false,
                 pk_reverse: false,
@@ -1795,7 +1824,13 @@ impl Engine {
             plan.phys.index_order = candidate.index_order.take();
             plan.phys.join_pk_ordered = false;
             plan.phys.top_k = None;
-            let cost = self.estimate_select_plan_cost(plan);
+            let scan = candidate
+                .scan
+                .map(|i| (&plan.phys.rel_estimates[0][i], population));
+            let cost = self
+                .estimate_select_plan_with_scan(plan, None, scan, filter)
+                .root
+                .cost();
             candidate.bound = plan.phys.rel_bounds[0].take();
             candidate.index_order = plan.phys.index_order.take();
             // An exact tie goes to a provably empty access path, which reads nothing (estimator.md

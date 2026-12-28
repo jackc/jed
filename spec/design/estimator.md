@@ -1144,6 +1144,27 @@ scheduled page, row, access-method, or expression work. Price a blocking SELECT 
 after those effects, followed by §9's access-kind/name tie order. A natural-order form is canonical for its
 access identity, so an otherwise-identical blocking-sort duplicate is not inventoried.
 
+**Sharing estimates within a search.** For a single base relation, the
+inventory and the pipeline trials can share the access work of the same
+unchanged bound and the selectivity of the same complete WHERE under the
+same resolution, statistics and binding. Keep these facts local to this
+invocation. A probe, a custom binding, a subquery, and a later profile
+each make their own observations (§6.1). Reuse must preserve the proof
+of which parameters affected the plan.
+
+- Associate access work by the original candidate, even after sorting.
+  Start each trial with its own copy of the scan units and the base
+  population. Remove residual evaluation and output charges from that
+  copy. Price changed bounds separately and retain the ordinary
+  adjustments for order-only scans, covering paths and contradictions.
+- Share the unmodified predicate selectivity only where the same
+  relation-aware rule applies. The inventory can force its output to
+  zero when any access proves emptiness. That override belongs to the
+  inventory alone. Neither that output nor one candidate's delivered
+  rows can stand in for the predicate. Apply the selectivity afresh to
+  the appropriate population at each stage, with the existing rounding,
+  streaming prefix and logical versus delivered row rules.
+
 The resulting rule is deterministic:
 
 1. build and estimate the complete access-path inventory;

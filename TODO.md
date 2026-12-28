@@ -246,6 +246,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   [frequency observations](spec/design/estimator.md#61-parameter-sensitive-plans).
 - [x] Reuse immutable resolution on [custom-plan misses](spec/design/estimator.md#61-parameter-sensitive-plans)
   and share scaled statistics and candidate inventories within a planning pass.
+- [x] Share scan work and complete predicate estimates across
+  [competing single-relation pipelines](spec/design/estimator.md#91-single-relation-selector).
 - [x] Compare [grouping before dimension joins](spec/design/planner.md#costed-grouping-before-primary-key-joins)
   for grouped counts and use covering or batched index reads inside joins.
 - [x] Batch multiple exact sums, reduce page copies, skip proven integer PK

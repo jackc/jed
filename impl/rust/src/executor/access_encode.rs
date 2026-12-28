@@ -2683,8 +2683,10 @@ fn estimator_candidate_selectivity_with_statistics(
     identity: &ScanCandidateIdentity,
     rel: &ScopeRel<'_>,
     catalog: &Engine,
+    structural: crate::estimator::Selectivity,
 ) -> crate::estimator::Selectivity {
-    let access = estimator_access_selectivity_with_statistics(bound, identity, rel, catalog);
+    let access =
+        estimator_access_selectivity_with_statistics(bound, identity, rel, catalog, structural);
     partial_index_scan_selectivity(access, bound, identity, rel, catalog)
 }
 
@@ -2764,10 +2766,10 @@ fn estimator_access_selectivity_with_statistics(
     identity: &ScanCandidateIdentity,
     rel: &ScopeRel<'_>,
     catalog: &Engine,
+    structural: crate::estimator::Selectivity,
 ) -> crate::estimator::Selectivity {
     use crate::estimator::Selectivity;
     use crate::estimator_constants::SELECTIVITY_EQUALITY;
-    let structural = estimator_candidate_selectivity(bound, identity, rel);
     if matches!(structural, Selectivity::Zero | Selectivity::Unique) {
         return structural;
     }
@@ -3456,19 +3458,17 @@ pub(crate) fn candidate_provably_empty(
     identity: &ScanCandidateIdentity,
     rel: &ScopeRel<'_>,
 ) -> bool {
-    if identity.kind == ScanCandidateKind::Full {
-        return false;
-    }
-    if identity.kind == ScanCandidateKind::PkInterval
-        && let Some(ScanBound::PkSet(ks)) = bound
+    let structural = estimator_candidate_selectivity(bound, identity, rel);
+    access_empty(bound, &structural)
+}
+
+fn access_empty(bound: Option<&ScanBound>, structural: &crate::estimator::Selectivity) -> bool {
+    if let Some(ScanBound::PkSet(ks)) = bound
         && readable_key_set_intervals(ks).is_some_and(|intervals| intervals.is_empty())
     {
         return true;
     }
-    matches!(
-        estimator_candidate_selectivity(bound, identity, rel),
-        crate::estimator::Selectivity::Zero
-    )
+    matches!(structural, crate::estimator::Selectivity::Zero)
 }
 
 pub(crate) fn estimate_scan_candidates(
@@ -3477,39 +3477,64 @@ pub(crate) fn estimate_scan_candidates(
     catalog: &Engine,
     produces_rows: bool,
 ) -> Vec<crate::estimator::CandidateEstimate> {
+    estimate_scan_inventory(candidates, rel, catalog, produces_rows).paths
+}
+
+/// Facts for the current search. Only the per-path estimates survive it.
+pub(super) struct ScanInventoryEstimates {
+    pub paths: Vec<crate::estimator::CandidateEstimate>,
+    pub population: i64,
+    pub filter: Option<crate::estimator::Selectivity>,
+}
+
+pub(super) fn estimate_scan_inventory(
+    candidates: &[ScanCandidate<'_>],
+    rel: &ScopeRel<'_>,
+    catalog: &Engine,
+    produces_rows: bool,
+) -> ScanInventoryEstimates {
     use crate::estimator::{CandidateInputs, estimate_candidate, estimate_rows};
     let store = catalog.store_scoped(rel.db.as_deref(), &rel.table.name);
     let row_count = store.count().unwrap_or(0);
     let selectivities: Vec<_> = candidates
         .iter()
         .map(|candidate| {
-            estimator_candidate_selectivity_with_statistics(
-                candidate.bound.as_ref(),
+            let bound = candidate.bound.as_ref();
+            let structural = estimator_candidate_selectivity(bound, &candidate.identity, rel);
+            let empty = access_empty(bound, &structural);
+            let selectivity = estimator_candidate_selectivity_with_statistics(
+                bound,
                 &candidate.identity,
                 rel,
                 catalog,
-            )
+                structural,
+            );
+            (selectivity, empty)
         })
         .collect();
-    let output_selectivity = if selectivities
+    // A zero inferred from one access is an inventory shortcut. No estimate
+    // of the complete WHERE was made in that case (estimator.md §9.1).
+    let filter = if selectivities
         .iter()
-        .any(|selectivity| matches!(selectivity, crate::estimator::Selectivity::Zero))
+        .any(|(selectivity, _)| matches!(selectivity, crate::estimator::Selectivity::Zero))
     {
-        crate::estimator::Selectivity::Zero
+        None
     } else {
-        estimator_predicate_selectivity_with_statistics(
+        Some(estimator_predicate_selectivity_with_statistics(
             candidates.first().and_then(|c| c.residual),
             rel,
             catalog,
-        )
+        ))
     };
-    let output_rows = estimate_rows(&output_selectivity, row_count);
+    let output_rows = filter
+        .as_ref()
+        .map_or(0, |sel| estimate_rows(sel, row_count));
     let table_height = store.height() as i64;
     let filter_nodes = estimator_operator_nodes(candidates.first().and_then(|c| c.residual));
-    candidates
+    let paths = candidates
         .iter()
         .zip(selectivities)
-        .map(|(candidate, selectivity)| {
+        .map(|(candidate, (selectivity, empty))| {
             let kind = candidate.identity.kind;
             let scan_rows = estimate_rows(&selectivity, row_count);
             let (access_nodes, access_height) = match candidate.identity.kind {
@@ -3555,11 +3580,15 @@ pub(crate) fn estimate_scan_candidates(
                 point_probes: pk_point_probes(candidate.bound.as_ref(), table_height),
                 produces_rows,
             });
-            estimate.empty =
-                candidate_provably_empty(candidate.bound.as_ref(), &candidate.identity, rel);
+            estimate.empty = empty;
             estimate
         })
-        .collect()
+        .collect();
+    ScanInventoryEstimates {
+        paths,
+        population: row_count,
+        filter,
+    }
 }
 
 /// Estimate the access work owned by one already-selected scan. This keeps P5 observational: it
@@ -3585,75 +3614,20 @@ pub(crate) fn estimate_selected_scan(
     };
     let store = catalog.store_scoped(rel.db.as_deref(), &rel.table.name);
     let row_count = store.count().unwrap_or(0);
-    let structural_access_selectivity =
-        match bound {
-            Some(ScanBound::Pk(bound)) => {
-                if bound.eq_cols.iter().any(|column| {
-                    estimator_equality_sources_impossible(&column.srcs, column.col_type)
-                }) {
-                    crate::estimator::Selectivity::Zero
-                } else if bound.eq_cols.len() == bound.member_count && bound.range.is_none() {
-                    crate::estimator::Selectivity::Unique
-                } else {
-                    let mut result = estimator_equality_prefix(bound.eq_cols.len());
-                    if let Some(range) = &bound.range {
-                        result = result.and(estimator_range_terms(&range.terms, range.col_type));
-                    }
-                    result
-                }
-            }
-            Some(ScanBound::Index(bound)) => {
-                if bound.eq_cols.iter().any(|column| {
-                    estimator_equality_sources_impossible(&column.srcs, column.col_type)
-                }) {
-                    crate::estimator::Selectivity::Zero
-                } else {
-                    let unique = rel.table.indexes.iter().any(|index| {
-                        index.name == bound.name_key
-                            && index.unique
-                            && bound.eq_cols.len() == index.keys.len()
-                            && bound.range.is_none()
-                    });
-                    if unique {
-                        crate::estimator::Selectivity::Unique
-                    } else {
-                        let mut result = estimator_equality_prefix(bound.eq_cols.len());
-                        if let Some(range) = &bound.range {
-                            result =
-                                result.and(estimator_range_terms(&range.terms, range.col_type));
-                        }
-                        result
-                    }
-                }
-            }
-            Some(ScanBound::Gist(bound)) => bound.structural_selectivity(),
-            Some(ScanBound::Gin(bound)) => bound.structural_selectivity(),
-            Some(ScanBound::PkSet(bound)) => pk_set_structural_selectivity(bound),
-            Some(ScanBound::IndexSet(bound)) => {
-                let unique = rel
-                    .table
-                    .indexes
-                    .iter()
-                    .any(|index| index.name == bound.name_key && index.unique);
-                index_set_structural_selectivity(bound, unique)
-            }
-            None => crate::estimator::Selectivity::All,
-        };
     let identity = ScanCandidateIdentity {
         kind,
         index_name: index_name.to_string(),
     };
+    let structural = estimator_candidate_selectivity(bound, &identity, rel);
     let access_selectivity =
-        estimator_candidate_selectivity_with_statistics(bound, &identity, rel, catalog);
-    let access_selectivity = if matches!(access_selectivity, crate::estimator::Selectivity::All)
-        && !matches!(
-            structural_access_selectivity,
-            crate::estimator::Selectivity::All
-        ) {
-        structural_access_selectivity
-    } else {
-        access_selectivity
-    };
+        estimator_candidate_selectivity_with_statistics(bound, &identity, rel, catalog, structural);
+    // The selected scan falls back to structural work for an unconstrained estimate.
+    let access_selectivity =
+        if bound.is_some() && matches!(access_selectivity, crate::estimator::Selectivity::All) {
+            estimator_candidate_selectivity(bound, &identity, rel)
+        } else {
+            access_selectivity
+        };
     let scan_rows = estimate_rows(&access_selectivity, row_count);
     let output_rows = if matches!(access_selectivity, crate::estimator::Selectivity::Zero) {
         0
@@ -9945,6 +9919,56 @@ mod discard_safe_tests {
 mod candidate_inventory_tests {
     use super::*;
     use crate::ast::Statement;
+
+    // EXPLAIN exposes only the winner. Compare every trial with independent
+    // estimation, including scan units, logical rows and streaming caps.
+    #[test]
+    fn pipeline_estimates_match_fresh_scans() {
+        let mut db = Engine::new();
+        for sql in [
+            "CREATE TABLE t (id bigint PRIMARY KEY, k bigint, v bigint)",
+            "INSERT INTO t SELECT g, g % 4, g % 20 FROM generate_series(1, 500) AS g",
+            "CREATE INDEX by_k ON t (k, id)",
+            "CREATE INDEX by_v ON t (v) WHERE k > 0",
+            "ANALYZE t",
+        ] {
+            crate::execute(&mut db, sql).unwrap();
+        }
+        for tail in ["", "ORDER BY id DESC LIMIT 3 OFFSET 2"] {
+            let sql = format!("SELECT id FROM t WHERE k=1 AND v>2 AND id>=20 AND id<430 {tail}");
+            let Statement::Select(select) = db.parse(&sql).unwrap() else {
+                unreachable!()
+            };
+            let mut plan = db
+                .plan_select(&select, None, &[], &mut ParamTypes::default())
+                .unwrap();
+            let rel = db.estimate_plan_rel_scope(&plan.rels[0]).unwrap();
+            let paths = inventory_single_relation_candidates(plan.filter.access(), &rel, &db);
+            let inventory = estimate_scan_inventory(&paths, &rel, &db, tail.is_empty());
+            assert_eq!(paths.len(), 4);
+            assert!(inventory.filter.is_some());
+            for (candidate, scan) in paths.iter().zip(&inventory.paths) {
+                let reverse = !tail.is_empty()
+                    && matches!(candidate.scan_order, ScanOrderCapability::StorageKey { .. });
+                plan.phys.rel_bounds[0] = candidate.bound.clone();
+                plan.phys.pk_ordered = reverse;
+                plan.phys.pk_reverse = reverse;
+                plan.phys.index_order = None;
+                plan.phys.top_k = None;
+                assert_eq!(
+                    db.estimate_select_plan_with_scan(
+                        &plan,
+                        None,
+                        Some((scan, inventory.population)),
+                        inventory.filter.as_ref(),
+                    ),
+                    db.estimate_select_plan(&plan, None),
+                    "{sql} {}",
+                    candidate.identity,
+                );
+            }
+        }
+    }
 
     /// Inventory is an internal planner invariant the SQL corpus cannot render: EXPLAIN shows only
     /// the selected path. Mirrors the Go/TS white-box case with two eligible indexes of every kind.

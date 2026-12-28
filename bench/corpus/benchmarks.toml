@@ -7646,6 +7646,48 @@ gen = "int_uniform"
 min = 1
 max = 4096
 
+# The same filter applies to a PK range, two secondary bounds, an
+# order-only index and a full scan. Vary both key frequency and width.
+[[bench]]
+name = "custom_plan_competing_indexes"
+description = "Price a shared filter across five scan and order choices under a small LIMIT"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT id FROM choices WHERE k = $1 AND score >= $2 AND score < $3 AND id <= $4 ORDER BY seq LIMIT 3 OFFSET 1"
+warmup = 100
+iterations = 10000
+seed = 4384
+setup_sql = [
+  "DROP TABLE IF EXISTS choices",
+  "CREATE TABLE choices (id bigint PRIMARY KEY, k bigint, score bigint, seq bigint)",
+  "INSERT INTO choices SELECT g, CASE WHEN g % 8 = 0 THEN (g / 8) % 64 + 1 ELSE 0 END, (g * 349) % 4096, (g * 757) % 4096 FROM generate_series(1, 4096) AS g",
+  "CREATE INDEX m_score ON choices (score)",
+  "CREATE INDEX z_key_score ON choices (k, score)",
+  "CREATE INDEX a_order ON choices (seq)",
+  "ANALYZE choices"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 4
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 2047
+
+[[bench.param]]
+gen = "int_uniform"
+min = 2048
+max = 4096
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 4096
+
 # Every listed key has 32 rows. The binding stream exceeds the eight-plan memo.
 # Unlike custom_plan_mcv_rare this exercises equal-frequency MCV hits.
 [[bench]]

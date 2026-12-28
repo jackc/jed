@@ -40,6 +40,8 @@
 #              defeats both bounds. P6a's cost-selected result and the full scan must agree.
 #   parameter_ranges — vary the equality key and both range endpoints over competing indexes.
 #              Each bound top-N must match a literal query with the access and order keys wrapped.
+#   candidate_selectivity — a skewed filter admits PK, range, composite and order-only scans.
+#              Compare each LIMIT window with a full scan and a blocking expression sort.
 #   cost_plan_p6b — mixed GIN/GiST/B-tree predicates, PK/index interval sets, and an order-only
 #              top-N compare P6b's whole-pipeline winner with a deliberately non-accelerated form.
 #   cost_plan_p7 — reverse-orientation INL, hash-vs-nested algorithm selection, and selected-outer
@@ -1849,6 +1851,45 @@ def gen_parameter_ranges(seed)
     q(out, "I", "SELECT id FROM t WHERE b = $1 AND a >= $2 AND a < $3 ORDER BY a DESC LIMIT 4", hits)
     q(out, "I", "SELECT id FROM t WHERE b + 1 = #{key + 1} AND a + 1 >= #{lo ? lo + 1 : 'NULL'} " \
                 "AND a + 1 < #{hi + 1} ORDER BY a + 1 DESC LIMIT 4", hits)
+  end
+  out.join("\n") + "\n"
+end
+
+# --- scenario: one residual across competing physical pipelines -------------------------------
+def gen_candidate_selectivity(seed)
+  rng = Random.new(seed)
+  req = COST_PLAN_REQ + %w[maintenance.analyze harness.params query.index_prefix query.limit
+                           query.offset query.order_by_index_scan query.order_by_expr
+                           query.order_by_topk query.where_contradiction null.three_valued]
+  out = header(seed, req, "selectivity across competing scans and an order-only index")
+  # The score and output order are independent permutations. Key 0 has 224
+  # rows, each of 1..8 has four, and 9 is absent from a complete MCV list.
+  scores = (1..256).to_a.shuffle(random: rng)
+  rows = (1..256).to_a.shuffle(random: rng).each_with_index.map do |seq, i|
+    [i + 1, i % 8 == 0 ? 1 + (i / 8) % 8 : 0, scores[i], seq]
+  end
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, score i32, seq i32)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |row| "(#{row.join(',')})" }.join(', ')}")
+  stmt(out, "CREATE INDEX m_score ON t (score)")
+  stmt(out, "CREATE INDEX z_key_score ON t (k, score)")
+  # This candidate enters only at the ordering step and sorts ahead of
+  # both bounded secondary indexes, shifting their inventory positions.
+  stmt(out, "CREATE INDEX a_order ON t (seq)")
+  stmt(out, "ANALYZE t")
+
+  rare = rng.rand(1..8)
+  cut = rng.rand(20..220)
+  [[0, 1, 257, 256], [rare, 1, 257, 256], [0, cut, cut + 12, 160],
+   [9, 1, 257, 256], [0, 1, 257, 0], [0, cut + 1, cut, 256],
+   [nil, 1, 257, 256], [0, cut, 257, 256]].each do |key, lo, hi, last|
+    hits = rows.select { |id, k, score, _| id <= last && k == key && score >= lo && score < hi }
+               .sort_by(&:last).drop(1).first(3).map { |row| row.first.to_s }
+    out << "# params: #{key || 'NULL'}, #{lo}, #{hi}, #{last}"
+    q(out, "I", "SELECT id FROM t WHERE k = $1 AND score >= $2 AND score < $3 AND id <= $4 " \
+                "ORDER BY seq LIMIT 3 OFFSET 1", hits)
+    q(out, "I", "SELECT id FROM t WHERE k + 1 = #{key ? key + 1 : 'NULL'} " \
+                "AND score + 1 >= #{lo + 1} AND score + 1 < #{hi + 1} AND id + 1 <= #{last + 1} " \
+                "ORDER BY seq + 1 LIMIT 3 OFFSET 1", hits)
   end
   out.join("\n") + "\n"
 end
@@ -11683,6 +11724,7 @@ SCENARIOS = {
   "index" => method(:gen_index),
   "cost_plan" => method(:gen_cost_plan),
   "parameter_ranges" => method(:gen_parameter_ranges),
+  "candidate_selectivity" => method(:gen_candidate_selectivity),
   "cost_plan_p6b" => method(:gen_cost_plan_p6b),
   "cost_plan_p7" => method(:gen_cost_plan_p7),
   "cost_plan_p8" => method(:gen_cost_plan_p8),

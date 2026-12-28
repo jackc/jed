@@ -157,3 +157,52 @@ function plannedInventoryFilter(db: Engine, sql: string): RExpr {
   assert(plan.filter !== null);
   return plan.filter;
 }
+
+// EXPLAIN reports only the winner. Check the price of every candidate,
+// including an order-only pipeline inserted before existing candidates.
+test("single-relation trials agree with independent estimates and keep inventory units intact", () => {
+  const db = new Engine();
+  db.setMaxCost(1_000_000n);
+  db.setLifetimeMaxCost(10_000_000n);
+  for (const sql of [
+    "CREATE TABLE t (id bigint PRIMARY KEY, a bigint, b bigint, c bigint)",
+    "INSERT INTO t SELECT g, g % 8, g * 2, g * 3 FROM generate_series(1, 256) AS g",
+    "CREATE INDEX x_order ON t (c)",
+    "CREATE INDEX y_a ON t (a)",
+    "CREATE INDEX z_b ON t (b)",
+    "ANALYZE t",
+  ])
+    execute(db, sql);
+
+  const price = db.estimateSelectPlanCost.bind(db);
+  const reused = new Set<string>();
+  let orderOnly = false;
+  let exactCount = false;
+  db.estimateSelectPlanCost = (trial, priced, shared) => {
+    const before = priced?.units.slice();
+    const cost = price(trial, priced, shared);
+    assert.equal(cost, price(trial));
+    assert.deepEqual(priced?.units, before);
+    if (priced && shared) reused.add(priced.tieKey);
+    const bound = trial.phys.relBounds[0];
+    if (bound === null && trial.phys.indexOrder?.nameKey === "x_order") {
+      assert.ok(priced && shared);
+      orderOnly = true;
+    }
+    if (bound?.kind === "index" && bound.index.countOnly) {
+      assert.equal(priced, undefined);
+      exactCount = true;
+    }
+    return cost;
+  };
+  execute(
+    db,
+    "SELECT id FROM t WHERE id > 5 AND a = 1 AND b >= 7 AND b < 200 ORDER BY c LIMIT 8 OFFSET 1",
+  );
+  assert.equal(reused.size, 4); // PK, both bounded indexes, full scan
+  assert.ok(orderOnly);
+  execute(db, "SELECT count(*) FROM t WHERE a = 1");
+  assert.ok(exactCount);
+  execute(db, "SELECT id FROM t WHERE a = NULL AND b < 20 ORDER BY id LIMIT 5");
+  execute(db, "SELECT id FROM t WHERE a = 1 AND a = 2");
+});

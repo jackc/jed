@@ -173,7 +173,7 @@ fn merge_expression_owner(
 }
 
 /// The one relation a predicate's bare columns belong to (`Ok(None)`: none; `Err`: several).
-fn estimate_expression_owner(
+pub(super) fn estimate_expression_owner(
     sp: &SelectPlan,
     expr: &RExpr,
 ) -> std::result::Result<Option<usize>, ()> {
@@ -1197,6 +1197,18 @@ impl Engine {
         plan
     }
 
+    fn price_index_order(&self, estimate: &mut PlanEstimate, rel: &PlanRel, order: &IndexOrder) {
+        let table_store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
+        let index_store = self
+            .relation_snap(rel.db.as_deref(), &rel.table_name)
+            .index_store(&order.name_key);
+        estimate.units[UNIT_PAGE_READ] = sat_add(
+            index_store.node_count() as i64,
+            sat_mul(estimate.rows, table_store.height() as i64),
+        );
+        estimate.units[UNIT_INDEX_FETCH] = estimate.rows;
+    }
+
     fn estimate_relation_produced(
         &self,
         sp: &SelectPlan,
@@ -1268,15 +1280,7 @@ impl Engine {
             && bound.is_none()
             && let Some(order) = &sp.phys.index_order
         {
-            let table_store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
-            let index_store = self
-                .relation_snap(rel.db.as_deref(), &rel.table_name)
-                .index_store(&order.name_key);
-            estimate.units[UNIT_PAGE_READ] = sat_add(
-                index_store.node_count() as i64,
-                sat_mul(estimate.rows, table_store.height() as i64),
-            );
-            estimate.units[UNIT_INDEX_FETCH] = estimate.rows;
+            self.price_index_order(&mut estimate, rel, order);
         }
         // A pushed WHERE filter (planner.md §3.2) runs on every row the access path delivers. Its
         // logical selectivity applies once to the relation's logical population; the delivered rows
@@ -1940,10 +1944,39 @@ impl Engine {
         sp: &SelectPlan,
         ctx: Option<&EstimateCteCtx>,
     ) -> EstimatedPlan {
+        self.estimate_select_plan_with_scan(sp, ctx, None, None)
+    }
+
+    /// Only trials in the original single-relation search can supply a scan
+    /// and WHERE estimate. Stages after the scan still price the actual path.
+    pub(super) fn estimate_select_plan_with_scan(
+        &self,
+        sp: &SelectPlan,
+        ctx: Option<&EstimateCteCtx>,
+        scan: Option<(&crate::estimator::CandidateEstimate, i64)>,
+        predicate: Option<&crate::estimator::Selectivity>,
+    ) -> EstimatedPlan {
         let covering = self.estimate_covering_gin(sp);
         let gin_cover = covering.is_some();
         let mut plan = if let Some(scan) = covering {
             EstimatedPlan::leaf(scan)
+        } else if let Some((access, population)) = scan {
+            // The inventory prices a complete scan plus residual. Keep only
+            // access units, before this trial applies its streaming prefix.
+            let mut units = access.units;
+            units[UNIT_OPERATOR_EVAL] = 0;
+            units[UNIT_ROW_PRODUCED] = 0;
+            let mut estimate = PlanEstimate {
+                rows: units[UNIT_STORAGE_ROW_READ],
+                logical_rows: population,
+                units,
+            };
+            if sp.phys.rel_bounds[0].is_none()
+                && let Some(order) = &sp.phys.index_order
+            {
+                self.price_index_order(&mut estimate, &sp.rels[0], order);
+            }
+            EstimatedPlan::leaf(estimate)
         } else if sp.rels.is_empty() {
             // One virtual row, unless a WHERE contradiction removes it (planner.md §3.1).
             EstimatedPlan::leaf(PlanEstimate::empty(if sp.where_contradiction() {
@@ -1967,16 +2000,22 @@ impl Engine {
                 || self.window_top_n_eligible(sp))
         {
             let mut target = sat_add(limit, sp.offset.unwrap_or(0));
-            let selectivity = sp
-                .filter
-                .get()
-                .map(|filter| self.estimate_predicate_selectivity(sp, filter, None));
+            let computed;
+            let selectivity = if predicate.is_some() {
+                predicate
+            } else {
+                computed = sp
+                    .filter
+                    .get()
+                    .map(|filter| self.estimate_predicate_selectivity(sp, filter, None));
+                computed.as_ref()
+            };
             if sp.distinct_on > 0 {
                 // One survivor starts the last run. Earlier runs consume their average length.
                 if limit == 0 {
                     target = 0;
                 }
-                let survivors = selectivity.as_ref().map_or(plan.root.rows, |sel| {
+                let survivors = selectivity.map_or(plan.root.rows, |sel| {
                     estimate_rows(sel, plan.root.logical_rows).min(plan.root.rows)
                 });
                 let groups = self.estimate_distinct_on_rows(sp, survivors);
@@ -1989,7 +2028,7 @@ impl Engine {
                     sat_add(1, ceil_estimate_mul_div(target - 1, survivors, groups))
                 };
             }
-            let cap = selectivity.as_ref().map_or(target, |sel| {
+            let cap = selectivity.map_or(target, |sel| {
                 required_estimate_input(sel, target, plan.root.rows, plan.root.logical_rows)
             });
             self.cap_streaming_scan_estimate(&mut plan, sp, cap);
@@ -2034,10 +2073,14 @@ impl Engine {
             plan = EstimatedPlan::wrap(plan, rows, logical_rows, [0; ESTIMATOR_UNIT_COUNT]);
         } else if let Some(filter) = sp.post_join_filter() {
             let input_rows = plan.root.rows;
-            let logical_rows = estimate_rows(
-                &self.estimate_chain_selectivity(sp, &filter, None),
-                plan.root.logical_rows,
-            );
+            let computed;
+            let selectivity = if let Some(sel) = predicate {
+                sel
+            } else {
+                computed = self.estimate_chain_selectivity(sp, &filter, None);
+                &computed
+            };
+            let logical_rows = estimate_rows(selectivity, plan.root.logical_rows);
             let rows = logical_rows.min(plan.root.rows);
             let mut local = [0; ESTIMATOR_UNIT_COUNT];
             if !matches!(sp.phys.rel_bounds.as_slice(),[Some(ScanBound::Index(b))] if b.count_only || b.sum_column.is_some())
