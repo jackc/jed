@@ -270,7 +270,7 @@
 #   leaf_text_group — stored text keys vs keys computed by appending empty text.
 #   leaf_byte_group — stored fixed and variable bytes vs an ordinary aggregate FILTER.
 #   leaf_cast_group — integer text keys over inline and materialized projections.
-#   long_text_group — whole stored keys vs computed text with the same bytes.
+#   long_text_group — stored vs computed keys for grouping and DISTINCT.
 #   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
 #   leaf_sort — blocking sorts agree with expression keys across heap and spill windows.
 #   leaf_text — text and integer selections vs concatenation before comparison.
@@ -10082,9 +10082,11 @@ def gen_long_text_group(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_expr
+           query.distinct query.aggregate_distinct query.order_by_alias query.limit query.offset
+           query.derived_table query.table_alias
            query.where_eq query.comparison_order expr.text_concat expr.like types.i32 types.text
            resource.cost_limit resource.query_memory]
-  out = header(seed, req, "long text groups, duplicates and equal ends")
+  out = header(seed, req, "long text groups and DISTINCT, duplicates and equal ends")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, v i32)")
   keys = [nil, "", "é", "e\u0301", "abcd" * 380, rng.bytes(6000).unpack1("H*")]
   24.times { |i| keys << "東" * 600 + (100 + i).to_s + "abc" * 600 }
@@ -10101,10 +10103,20 @@ def gen_long_text_group(seed)
       vs = rs.filter_map(&:last)
       [rs.first.first, rs.last.first, rs.size, rs.first[1] ? rs.size : 0, vs.empty? ? "NULL" : vs.sum].map(&:to_s)
     end
+    # Skip the empty string, which would be a blank line in the corpus.
+    offset = rng.rand(1..6)
+    survivors = groups.keys.sort_by { |s| [s.nil? ? 1 : 0, s] }.drop(offset).take(25)
     ["k", "k || ''"].each do |expr|
       sql = "SELECT min(id),max(id),count(*),count(k),sum(v) FROM t WHERE id>=#{start} GROUP BY #{expr} ORDER BY min(id)"
       out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
       q(out, "IIIII", sql, expected)
+      distinct = "SELECT DISTINCT #{expr} AS x FROM t WHERE id>=#{start}"
+      out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+      q(out, "II", "SELECT count(*),count(x) FROM (#{distinct}) d", [groups.size.to_s, groups.keys.compact.size.to_s])
+      out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+      q(out, "I", "SELECT count(DISTINCT #{expr}) FROM t WHERE id>=#{start}", [groups.keys.compact.size.to_s])
+      out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
+      q(out, "T", "#{distinct} ORDER BY x LIMIT 25 OFFSET #{offset}", survivors.map { |s| s || "NULL" })
     end
   end
   # An escaped literal reaches the general code-point matcher. Compare

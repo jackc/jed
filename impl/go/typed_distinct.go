@@ -2,6 +2,7 @@ package jed
 
 import (
 	"errors"
+	"hash/maphash"
 	"math"
 	"math/bits"
 	"slices"
@@ -226,6 +227,8 @@ func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 	words := make(map[uint64]struct{})
 	decimals := make(map[u128]struct{})
 	spans := make(map[string]struct{})
+	var long *textGroups
+	var longCount int
 	var tuple tupleKey
 	if len(keys) > 1 {
 		tuple.parts = make([]tuplePart, len(keys))
@@ -285,7 +288,22 @@ func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 					if err := m.chargeKey(hashWork(payload) * costs.HashKey); err != nil {
 						return err
 					}
-					inserted = insertDistinctBytes(spans, key)
+					// Small maps can compare a repeated string without hashing.
+					// Borrow only bodies above the typed column's buffer cutoff.
+					if len(key) <= maxBufferedText {
+						inserted = insertDistinctBytes(spans, key)
+					} else {
+						// The source blocks outlive this set. Keep their immutable
+						// spans and cache the full hash across table growth.
+						if long == nil {
+							long = newTextGroups()
+						}
+						inserted = long.probe(key, maphash.Bytes(long.seed, key), longCount) == longCount
+						if inserted {
+							long.appendKey(longCount, key)
+							longCount++
+						}
+					}
 				case first.class == layoutDecimal:
 					payload = first.decimalBytes(i)
 					if err := m.chargeKey(hashWork(payload) * costs.HashKey); err != nil {

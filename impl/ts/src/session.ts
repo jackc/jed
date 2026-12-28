@@ -18,6 +18,7 @@ import {
   discardSafe,
   rexprCallsHost,
   distinctRowKey,
+  rowKey,
   exprCallsHostFunction,
   finalizeAcc,
   foldAcc,
@@ -862,10 +863,10 @@ function* streamRowsSequence(
         if (at >= 0) ra!.setRow(ra!.project, at, env, meter);
         const projected = evalExpressionsMaybeSteps(sp.projections, row, projectEnv, meter);
         const tuple = isPendingEval(projected) ? yield* projected : projected;
-        chargeHashKeys(meter, tuple); // the dedup set receives the row (cost.md §3)
-        const key = distinctRowKey(tuple);
+        const size = chargeHashKeys(meter, tuple);
+        const key = rowKey(tuple);
         // A new value reserves its dedup entry until the scan ends (memory.md §6.2).
-        if (!meter.costFirst(() => seen.insert(key, tuple))) continue;
+        if (!meter.costFirst(() => seen.insert(key, tuple, size))) continue;
         passed += 1n;
         if (actual) actual.distinct++;
         if (passed <= offset) continue;

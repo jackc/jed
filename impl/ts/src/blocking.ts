@@ -11,7 +11,7 @@
 // discarded. A rejected reservation throws 54P05 for the lane's Meter.costFirst (§6.7).
 import { StateCharge } from "./cost.ts";
 import { MEMORY_ENTRY } from "./costs.ts";
-import { KeyMap, KeySet, keyHash } from "./keyset.ts";
+import { KeyMap, KeySet, keyHash, type RowKey } from "./keyset.ts";
 import { hashRowBytes, keyBytes, rowBytes } from "./memsize.ts";
 import { decodeSpillRow, encodeSpillRow, type SpillScratch, type SpillSink } from "./spill.ts";
 import type { Row } from "./storage.ts";
@@ -160,7 +160,7 @@ export class RowSpool implements Iterable<Row> {
     this.sink = budget > 0 && sink?.createScratch ? sink : null;
     this.charge = charge;
   }
-  push(row: Row): void {
+  push(row: Row, measuredBytes?: number): void {
     if (this.file !== null) {
       this.length++;
       this.file.append(record(row));
@@ -168,7 +168,7 @@ export class RowSpool implements Iterable<Row> {
     }
     // The spool spills when its residency exceeds work_mem or when the account rejects the row — the
     // rejected row is never charged and goes to scratch with the resident rows (memory.md §6.6).
-    const bytes = rowBytes(row);
+    const bytes = measuredBytes ?? rowBytes(row);
     const rejected = reserveBuffer(this.charge, bytes, this.sink);
     this.length++;
     this.rows.push(row);
@@ -288,11 +288,20 @@ export function setLoadAndPutForTest(on: boolean): void {
 
 const EMPTY_ROW: Row = [];
 
+// Keep long projected values by reference until scratch needs the
+// canonical encoding. The on-disk hash always sees the complete flat key.
+function scratchKey(key: RowKey): string {
+  return typeof key === "string" ? key : key.flat();
+}
+
 export class SpillMap {
   // Each resident entry keeps its measured key and value bytes, so a replacement charges the growth.
   // An entry folded in place (memory.md §6.6.2) holds its live payload instead of an encoded row;
   // encodeLive turns it into the row a lookup or a spill sees.
-  private memory = new KeyMap<{ value: Row; keyLen: number; valueLen: number; live?: unknown }>();
+  private memory = new KeyMap<
+    { value: Row; keyLen: number; valueLen: number; live?: unknown },
+    RowKey
+  >();
   private encodeLive: ((live: unknown) => Row) | null = null;
   // The entry liveGet last found, so the setLive that follows for the same key looks it up once.
   private lastLive: {
@@ -384,13 +393,13 @@ export class SpillMap {
     this.located = loc;
     return loc;
   }
-  get(key: string): Row | undefined {
+  get(key: RowKey): Row | undefined {
     if (this.file === null) {
       const entry = this.memory.get(key);
       if (entry?.live !== undefined) return this.encodeLive!(entry.live);
       return entry?.value;
     }
-    const loc = this.locate(key);
+    const loc = this.locate(scratchKey(key));
     if (loc.node === 0) return undefined;
     if (loc.value === null) {
       const block = this.file.read(loc.valueAt, 4 + loc.capacity);
@@ -429,10 +438,18 @@ export class SpillMap {
     this.encodeLive = encode as (live: unknown) => Row;
     this.store(key, EMPTY_ROW, live, keyLen, valueLen);
   }
-  private store(key: string, value: Row, live: unknown, keyLen: number, valueLen: number): void {
+  private store(
+    key: RowKey,
+    value: Row,
+    live: unknown,
+    keyLen: number,
+    valueLen: number,
+    insertOnly = false,
+  ): boolean {
     const last = this.lastLive;
     this.lastLive = null;
     const old = last !== null && last.key === key ? last.entry : this.memory.get(key);
+    if (insertOnly && old !== undefined) return false;
     const delta = old === undefined ? MEMORY_ENTRY + keyLen + valueLen : valueLen - old.valueLen;
     // A growth the account rejects spills the map, the new entry with it, uncharged (memory.md §6.6).
     let rejected = false;
@@ -445,20 +462,23 @@ export class SpillMap {
       old.live = live;
     }
     this.bytes += delta;
-    if (!this.sink || (!rejected && this.bytes <= this.budget)) return;
+    if (!this.sink || (!rejected && this.bytes <= this.budget)) return true;
     this.file = new BufferedScratch(this.sink.createScratch!());
     this.segments.push(this.file.reserve(INITIAL_BUCKETS * 8));
     // The entries left memory: the map's whole resident charge goes with them.
     this.charge.releaseAll();
     for (const [k, v] of this.memory)
-      this.write(k, v.live !== undefined ? this.encodeLive!(v.live) : v.value);
+      this.write(scratchKey(k), v.live !== undefined ? this.encodeLive!(v.live) : v.value);
     this.memory.clear();
     this.bytes = 0;
+    return true;
   }
   // insert adds `key` with an empty value unless present; reports whether it was new.
-  insert(key: string, keyLen: number): boolean {
-    if (this.get(key) !== undefined) return false;
-    this.set(key, [], keyLen, 0);
+  insert(key: RowKey, keyLen: number): boolean {
+    if (this.file === null) return this.store(key, EMPTY_ROW, undefined, keyLen, 0, true);
+    const flat = scratchKey(key);
+    if (this.locate(flat).node !== 0) return false;
+    this.write(flat, EMPTY_ROW);
     return true;
   }
   private write(key: string, value: Row): void {
@@ -915,14 +935,14 @@ export class SortedSpool implements Iterable<Row> {
 // spill-capable SpillMap. Either way each first occurrence reserves its entry, ENTRY + key_bytes(row),
 // while resident (memory.md §6.2/§6.6).
 export class SpillSet {
-  private resident: KeySet | null;
+  private resident: KeySet<RowKey> | null;
   private disk: SpillMap | null;
   private charge: StateCharge;
   constructor(budget: number, sink: SpillSink | null, charge: StateCharge = new StateCharge()) {
     this.charge = charge;
     this.disk =
       budget > 0 && sink?.createScratch !== undefined ? new SpillMap(budget, sink, charge) : null;
-    this.resident = this.disk === null ? new KeySet() : null;
+    this.resident = this.disk === null ? new KeySet<RowKey>() : null;
   }
   // An existence join probes the completed set without changing membership.
   has(key: string): boolean {
@@ -930,11 +950,11 @@ export class SpillSet {
   }
   // insert adds `row` under its canonical `key` and reports whether it was new; a rejected reservation
   // throws 54P05 for the caller's Meter.costFirst.
-  insert(key: string, row: Row): boolean {
-    if (this.disk !== null) return this.disk.insert(key, keyBytes(row));
+  insert(key: RowKey, row: Row, measured?: number): boolean {
+    if (this.disk !== null) return this.disk.insert(key, measured ?? keyBytes(row));
     if (this.resident!.has(key)) return false;
     this.resident!.add(key);
-    if (this.charge.active()) this.charge.reserveDirect(MEMORY_ENTRY + keyBytes(row));
+    if (this.charge.active()) this.charge.reserveDirect(MEMORY_ENTRY + (measured ?? keyBytes(row)));
     return true;
   }
   // release returns the set's charge — the DISTINCT pass completed (memory.md §6.2).

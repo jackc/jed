@@ -165,7 +165,7 @@ func (t *textGroups) grow(integer bool) {
 
 // The caller owns the next ordinal. A hit leaves it available, including
 // when several equal keys occur in the same speculative window.
-func (t *textGroups) intern(payload []byte, hash uint64, next int) int {
+func (t *textGroups) probe(payload []byte, hash uint64, next int) int {
 	if next >= len(t.index)*3/4 {
 		t.grow(false)
 	}
@@ -179,6 +179,13 @@ func (t *textGroups) intern(payload []byte, hash uint64, next int) int {
 		i = (i + 1) & mask
 	}
 	t.index[i] = textBucket{word: hash, id: next + 1}
+	return next
+}
+
+func (t *textGroups) intern(payload []byte, hash uint64, next int) int {
+	if id := t.probe(payload, hash, next); id != next {
+		return id
+	}
 	t.buffer.reserve(len(payload))
 	key := t.buffer.take(len(payload))
 	copy(key, payload)

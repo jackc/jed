@@ -71,6 +71,8 @@ test("rowKey encodes as distinctRowKey and dedups by value", async () => {
     const k = rowKey(row);
     const flat = typeof k === "string" ? k : k.flat();
     assert.equal(flat, distinctRowKey(row));
+    const grouped = rowKey(row, "3:i172:");
+    assert.equal(typeof grouped === "string" ? grouped : grouped.flat(), "3:i172:" + flat);
   }
   assert.ok(rowKey(rows[0]!) instanceof SegKey);
   assert.equal(typeof rowKey(rows[5]!), "string");

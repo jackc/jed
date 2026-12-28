@@ -33,6 +33,85 @@ func (s *rowSpool) admitTyped(size int64) (bool, error) {
 	return true, nil
 }
 
+// A single touched text column can fill a typed spool straight from the
+// overflow or compression decoder. Every other slot is logically NULL.
+func (r *typedRelation) soleTextColumn(mask []bool) int {
+	slot := -1
+	for j := range r.types {
+		if j < len(mask) && !mask[j] {
+			continue
+		}
+		if slot >= 0 || !leafTextKey(&r.types[j]) {
+			return -1
+		}
+		slot = j
+	}
+	return slot
+}
+
+// Leave inline values to readMasked. Read a packed span through the
+// ordinary directory decoder so symbol tables receive the same checks.
+func (n *pnode) largeTextAt(i, c int) (*unfetchedValue, error) {
+	p, at := n.stored(i)
+	if p == nil {
+		v := n.vals[at][c]
+		if v.kind == valUnfetched && v.unfetched().Form != 0 {
+			return v.unfetched(), nil
+		}
+		return nil, nil
+	}
+	if p.dirs.regions[c].width != 0 {
+		return nil, nil
+	}
+	span, ok := p.valueSpan(c, at, nil)
+	if !ok || len(span) == 0 {
+		return nil, nil
+	}
+	switch span[0] {
+	case tagExternal, tagInlineComp, tagExternalComp:
+		pos := 0
+		v, err := readValueLazy(p.colTypes, c, span, &pos, p.cap, p.paging)
+		if err != nil {
+			return nil, err
+		}
+		return v.unfetched(), nil
+	}
+	return nil, nil
+}
+
+func (s *rowSpool) pushLargeText(slot int, u *unfetchedValue, m *costMeter) error {
+	body, err := u.ownedLargeText()
+	if err != nil {
+		return err
+	}
+	r := s.native.source
+	size := r.rowBytes() + int64(len(body))
+	if (s.spill == nil || s.budget == 0) && m.queryMemoryActive() {
+		if err := s.charge.reserve(m, size); err != nil {
+			return err
+		}
+	}
+	ok, err := s.admitTyped(size)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		// The prefix moved to scratch. Supply the triggering row once.
+		row := make(storedRow, len(r.types))
+		row[slot] = TextValue(string(body))
+		return s.push(row)
+	}
+	cols, at := r.appendSlot()
+	for j := range cols {
+		if j == slot {
+			cols[j].plainText(at)[at] = body
+		} else {
+			cols[j].put(at, NullValue())
+		}
+	}
+	return nil
+}
+
 func (db *engine) typedJoinEligible(p *selectPlan, m *costMeter) bool {
 	return len(p.rels) == 2 && p.phys.hashJoin != nil && !p.phys.joinPkOrdered &&
 		!db.laneTools().relationsOff && (m.canBatchCosts() || !db.laneTools().ceilingOff)

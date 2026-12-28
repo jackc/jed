@@ -502,11 +502,7 @@ impl Engine {
             let mut scan = rows.into_reader()?;
             while let Some(row) = scan.next()? {
                 meter.poll()?;
-                let out = plan
-                    .projections
-                    .iter()
-                    .map(|p| p.eval(&row, env, meter))
-                    .collect::<Result<Row>>()?;
+                let out = plan.distinct_projection(row, env, meter)?;
                 charge_hash_keys(meter, &out)?;
                 if seen.insert(&out.iter().collect::<Vec<_>>())? {
                     meter.charge(COSTS.state_entry);

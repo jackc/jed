@@ -33926,19 +33926,20 @@ export class Engine {
           const tuple = yield* evalExpressionsSteps(plan.projections, row, projectEnv, meter);
           // The dedup set receives the row: its values are charged (cost.md §3 "sort_key /
           // hash_key"), attributed to the Distinct node with the projection.
+          let size: number;
           try {
-            chargeHashKeys(meter, tuple);
+            size = chargeHashKeys(meter, tuple);
           } finally {
             distinctWork += meter.accrued - before;
           }
-          const key = distinctRowKey(tuple);
+          const key = rowKey(tuple);
           // A duplicate of an already-emitted/seen value; a new one reserves its entry (memory.md §6.2).
-          if (!meter.costFirst(() => seen.insert(key, tuple))) return true;
+          if (!meter.costFirst(() => seen.insert(key, tuple, size))) return true;
           passed += 1n;
           if (passed <= offset) return true;
           meter.charge(COSTS.rowProduced);
           outputWork += COSTS.rowProduced;
-          meter.admitRow(tuple); // the buffered result collector (memory.md §5.1)
+          if (meter.queryMemoryActive()) meter.reserveQuery(MEMORY_ROW + size);
           out.push(tuple);
         } else {
           passed += 1n;
@@ -38633,10 +38634,9 @@ export class Engine {
                   : null;
               if (spec.distinct) {
                 if (value.kind === "null" && !specDistinctKeepsNull(spec)) continue;
-                chargeHashKey(meter, value); // the value set receives it (cost.md §3)
                 // The entry is (group ordinal, aggregate ordinal, value).
-                const dk = `${key.length}:${key}${si}:${distinctRowKey([value])}`;
-                if (!seen.insert(dk, 2 * MEMORY_VALUE + valueBytes(value))) continue;
+                const size = 3 * MEMORY_VALUE + chargeHashKey(meter, value);
+                if (!seen.insert(rowKey([value], collectionKey), size)) continue;
                 meter.charge(COSTS.stateEntry);
               }
               // An ordered aggregate spools its [keys…, argument] tuple; finalize sorts and folds them.
@@ -38771,10 +38771,10 @@ export class Engine {
         for (const row of rows) {
           if (shouldCooperate()) yield COOPERATE;
           const projected = yield* evalExpressionsSteps(plan.projections, row, env, meter);
-          chargeHashKeys(meter, projected); // the dedup table receives the row (cost.md §3)
-          if (seen.insert(distinctRowKey(projected), keyBytes(projected))) {
+          const size = chargeHashKeys(meter, projected);
+          if (seen.insert(rowKey(projected), size)) {
             meter.charge(COSTS.stateEntry);
-            unique.push(projected);
+            unique.push(projected, MEMORY_ROW + size);
           }
         }
         rows.close();
@@ -40057,12 +40057,12 @@ export class Engine {
             const dedup = seen[i];
             if (dedup) {
               if (v.kind === "null" && !specDistinctKeepsNull(spec)) continue;
-              chargeHashKey(meter, v); // the value set receives it (cost.md §3)
+              const size = MEMORY_VALUE + chargeHashKey(meter, v);
               const dk = rowKey([v]);
               if (dedup.has(dk)) continue;
               dedup.add(dk);
               if (meter.queryMemoryActive()) {
-                const bytes = entryBytes([v]);
+                const bytes = MEMORY_ENTRY + size;
                 meter.reserveQuery(bytes);
                 group.charge += bytes;
               }
@@ -40204,32 +40204,7 @@ export class Engine {
         }
       }
       if (plan.distinct) {
-        // SELECT DISTINCT: project EVERY grouped row (charging its projection operatorEvals, the §3
-        // asymmetry — like the non-aggregate DISTINCT path below), dedup by equality keeping the
-        // first occurrence in the (already ORDER-BY-sorted) order, then LIMIT/OFFSET. `seen` is
-        // membership-only; output order comes from the deterministic group iteration / sort, never
-        // Set iteration (no order leak — CLAUDE.md §8/§10).
-        const seen = new KeySet();
-        const distinctRows: Value[][] = [];
-        let seenCharge = 0; // the dedup set's entries (memory.md §6.2)
-        for (const srow of groupRows) {
-          if (shouldCooperate()) yield COOPERATE;
-          const tuple = yield* evalExpressionsSteps(plan.projections, srow, env, meter);
-          chargeHashKeys(meter, tuple); // the dedup table receives the row (cost.md §3)
-          const key = distinctRowKey(tuple);
-          if (!seen.has(key)) {
-            seen.add(key);
-            if (meter.queryMemoryActive()) {
-              const bytes = entryBytes(tuple);
-              meter.reserveQuery(bytes);
-              seenCharge += bytes;
-            }
-            meter.admitRow(tuple);
-            meter.charge(COSTS.stateEntry);
-          distinctRows.push(tuple);
-          }
-        }
-        meter.releaseQuery(seenCharge);
+        const distinctRows = yield* projectDistinctRowsSteps(plan, groupRows, env, meter);
         meter.releaseRows(groupRows);
         this.recordPlainDistinct(plan, meter.accrued, distinctRows.length, priorSort);
         // The dedup already projected every grouped row (the §3 asymmetry, charged above), so emission
@@ -40243,30 +40218,7 @@ export class Engine {
       return { rows: groupRows, start, end, mode: "project" };
     }
     if (plan.distinct) {
-      // Project every filtered row (charging projection cost per row, the §3 asymmetry),
-      // keeping first occurrences. `seen` is membership-only: output order comes from the
-      // deterministic source iteration, never from Set iteration (no order leak — §8/§10).
-      const seen = new KeySet<RowKey>();
-      const distinctRows: Value[][] = [];
-      let seenCharge = 0; // the dedup set's entries (memory.md §6.2)
-      for (const row of rows) {
-        if (shouldCooperate()) yield COOPERATE;
-        const tuple = yield* evalExpressionsSteps(plan.projections, row, env, meter);
-        chargeHashKeys(meter, tuple); // the dedup table receives the row (cost.md §3)
-        const key = rowKey(tuple);
-        if (!seen.has(key)) {
-          seen.add(key);
-          if (meter.queryMemoryActive()) {
-            const bytes = entryBytes(tuple);
-            meter.reserveQuery(bytes);
-            seenCharge += bytes;
-          }
-          meter.admitRow(tuple);
-          meter.charge(COSTS.stateEntry);
-          distinctRows.push(tuple);
-        }
-      }
-      meter.releaseQuery(seenCharge);
+      const distinctRows = yield* projectDistinctRowsSteps(plan, rows, env, meter);
       meter.releaseRowsMasked(rows, memMask);
       this.recordPlainDistinct(plan, meter.accrued, distinctRows.length, priorSort);
       if (distinctOrder !== null) {
@@ -53643,6 +53595,37 @@ export function valueToRExpr(v: Value): RExpr {
   }
 }
 
+// Eager DISTINCT projects and charges every input, including duplicates.
+// Retain first occurrences in input order and reserve both the entry and
+// the output row with the same measured payload (memory.md §5.1 and §6.2).
+function* projectDistinctRowsSteps(
+  plan: SelectPlan,
+  rows: Row[],
+  env: EvalEnv,
+  meter: Meter,
+): Steps<Row[]> {
+  const seen = new KeySet<RowKey>();
+  const survivors: Row[] = [];
+  let seenCharge = 0;
+  for (const row of rows) {
+    if (shouldCooperate()) yield COOPERATE;
+    const tuple = yield* evalExpressionsSteps(plan.projections, row, env, meter);
+    const size = chargeHashKeys(meter, tuple);
+    const key = rowKey(tuple);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (meter.queryMemoryActive()) {
+      meter.reserveQuery(MEMORY_ENTRY + size);
+      seenCharge += MEMORY_ENTRY + size;
+      meter.reserveQuery(MEMORY_ROW + size);
+    }
+    meter.charge(COSTS.stateEntry);
+    survivors.push(tuple);
+  }
+  meter.releaseQuery(seenCharge);
+  return survivors;
+}
+
 // distinctRowKey encodes a projected row into a collision-free string key for DISTINCT
 // dedup. Each field carries a type tag (n/i/b) and a payload, joined by a separator no
 // field can contain, so e.g. (1,23) and (12,3) do not collide (spec/design/grammar.md §11).
@@ -53659,10 +53642,11 @@ const ROW_KEY_SEGMENT_MIN = 1024;
 // no top-level text or json value of ROW_KEY_SEGMENT_MIN units or more is the flat string itself; any
 // other row is a SegKey whose segments concatenate to that string, each such body a segment of its own
 // that shares the value's string. A hashed key would otherwise be flattened into one copy of every long
-// value it holds, kept for as long as the set keeps the key.
-export function rowKey(row: Value[]): RowKey {
+// value it holds, kept for as long as the set keeps the key. A shared
+// aggregate set prefixes each argument with its framed group and ordinal.
+export function rowKey(row: Value[], prefix = ""): RowKey {
   let segs: string[] | null = null;
-  let pending = "";
+  let pending = prefix;
   for (let i = 0; i < row.length; i++) {
     const v = row[i]!;
     const sep = i > 0 ? "|" : "";

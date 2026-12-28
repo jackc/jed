@@ -6,7 +6,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { RowSpool, SpillMap, SpillMultiMap, SpoolSorter, sortSpool } from "../src/blocking.ts";
 import { QueryAccount, StateCharge } from "../src/cost.ts";
-import { rowBytes } from "../src/memsize.ts";
+import { entryBytes, keyBytes, rowBytes } from "../src/memsize.ts";
+import { distinctRowKey, rowKey } from "../src/executor.ts";
+import { SegKey } from "../src/keyset.ts";
 import { EngineError, createDatabase, queryOutcome, render, type Engine } from "../src/tooling.ts";
 import { FileSpillSink } from "../src/spillfile.ts";
 import {
@@ -225,6 +227,43 @@ test("spool and skewed bucket replay stay streaming with bounded descriptors", (
     buckets.close();
     sorted?.close();
     assert.equal(sink.live, 0);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DISTINCT flattens long tuple keys only at spill and releases their reservations", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jed-blocking-distinct-"));
+  const sink = new CountedSink(dir);
+  const big = "東京".repeat(4096);
+  const row = (middle: string) => [textValue(big + middle + big), textValue("a|b")];
+  const first = row("x");
+  const account = new QueryAccount(entryBytes(first));
+  const map = new SpillMap(1 << 30, sink, new StateCharge(account));
+  try {
+    let flattened = 0;
+    const key = rowKey(first);
+    assert.ok(key instanceof SegKey);
+    const flat = key.flat.bind(key);
+    key.flat = () => {
+      flattened++;
+      return flat();
+    };
+    const size = keyBytes(first);
+    assert.equal(map.insert(key, size), true);
+    assert.equal(map.insert(rowKey(row("x")), size), false);
+    assert.equal(flattened, 0);
+    assert.equal(account.used, entryBytes(first));
+    assert.equal(map.insert(rowKey(row("y")), size), true);
+    assert.equal(flattened, 1);
+    assert.equal(account.used, 0);
+    assert.equal(map.insert(rowKey(row("x")), size), false);
+    assert.equal(map.insert(rowKey(row("y")), size), false);
+    assert.equal(map.insert(rowKey(row("z")), size), true);
+    for (const middle of ["x", "y", "z"]) {
+      assert.deepEqual(map.get(distinctRowKey(row(middle))), []);
+    }
+  } finally {
+    map.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -43,11 +43,26 @@ impl RowIndex {
     pub(crate) fn probe_text(
         &self,
         s: &str,
+        equal: impl FnMut(usize) -> bool,
+    ) -> Result<usize, u64> {
+        self.probe_text_suffix(&[], s, equal)
+    }
+
+    /// Include every preceding value in both probes, e.g. the group and
+    /// aggregate ordinals of an aggregate DISTINCT set.
+    pub(crate) fn probe_text_suffix(
+        &self,
+        prefix: &[&Value],
+        s: &str,
         mut equal: impl FnMut(usize) -> bool,
     ) -> Result<usize, u64> {
+        let mut full = self.hasher();
+        if !prefix.is_empty() {
+            prefix.hash(&mut full);
+        }
         let bytes = s.as_bytes();
         if bytes.len() >= 256 {
-            let mut h = self.hasher();
+            let mut h = full.clone();
             h.write_usize(bytes.len());
             h.write(&bytes[..32]);
             h.write(&bytes[bytes.len() - 32..]);
@@ -59,7 +74,23 @@ impl RowIndex {
                 return Ok(at);
             }
         }
-        let hash = self.hasher.hash_one(s);
+        s.hash(&mut full);
+        let hash = full.finish();
+        self.find(hash, equal).ok_or(hash)
+    }
+
+    /// DISTINCT indexes the first complete representative. A single
+    /// text key can use the same bounded probe as GROUP BY. Other rows
+    /// keep Value's canonical hash, including NULLs and tuple boundaries.
+    pub(crate) fn probe_distinct(
+        &self,
+        key: &[Value],
+        equal: impl FnMut(usize) -> bool,
+    ) -> Result<usize, u64> {
+        if let [Value::Text(s)] = key {
+            return self.probe_text(s, equal);
+        }
+        let hash = self.hash(key.iter());
         self.find(hash, equal).ok_or(hash)
     }
 
@@ -98,10 +129,12 @@ pub(crate) struct ValueSet {
 impl ValueSet {
     /// Whether `v` is new; a new value is copied into the set.
     pub(crate) fn insert(&mut self, v: &Value) -> bool {
-        let hash = self.index.hash(std::iter::once(v));
-        if self.index.find(hash, |at| self.values[at] == *v).is_some() {
+        let Err(hash) = self
+            .index
+            .probe_distinct(std::slice::from_ref(v), |at| self.values[at] == *v)
+        else {
             return false;
-        }
+        };
         self.index.insert(hash, self.values.len());
         self.values.push(v.clone());
         true

@@ -6806,6 +6806,73 @@ seed = 4818
 expect_rows_per_iter = 1
 
 [[bench]]
+name = "text_count_distinct"
+description = "COUNT(DISTINCT) on 5k long-text bodies"
+dataset = "text"
+kind = "query"
+sql = "SELECT count(DISTINCT body) FROM docs"
+warmup = 1
+iterations = 6
+seed = 4832
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "text_distinct_filtered"
+description = "Deduplicate the long text read by a prefix predicate"
+dataset = "text"
+kind = "query"
+sql = "SELECT count(*) FROM (SELECT DISTINCT body FROM docs WHERE body LIKE 'a%') s"
+warmup = 1
+iterations = 6
+seed = 4833
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "text_distinct_ordered"
+description = "Order distinct long bodies and return ten survivors after an offset"
+dataset = "text"
+kind = "query"
+sql = "SELECT DISTINCT body FROM docs ORDER BY body LIMIT 10 OFFSET 20"
+warmup = 1
+iterations = 6
+seed = 4834
+expect_rows_per_iter = 10
+
+[[bench]]
+name = "text_distinct_repeated"
+description = "Deduplicate 4096 rows with 31 repeated compressed bodies and NULL"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM (SELECT DISTINCT body FROM long_keys) s"
+warmup = 1
+iterations = 20
+seed = 4835
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS long_keys",
+  "CREATE TABLE long_keys (id integer PRIMARY KEY, body text)",
+  "INSERT INTO long_keys SELECT g, CASE WHEN g%32=0 THEN NULL ELSE (g%32)::text || repeat('abc東京',1024) END FROM generate_series(1,4096) g"
+]
+
+[[bench]]
+name = "text_distinct_shared_ends"
+description = "Deduplicate long keys differing only in four middle bytes"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM (SELECT DISTINCT body FROM long_keys) s"
+warmup = 1
+iterations = 10
+seed = 4836
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS long_keys",
+  "CREATE TABLE long_keys (id integer PRIMARY KEY, body text)",
+  "INSERT INTO long_keys SELECT g, repeat('abc',1536) || (g%1024+1000)::text || repeat('東京',768) FROM generate_series(1,4096) g"
+]
+
+[[bench]]
 name = "text_group_by"
 description = "GROUP BY a long-text body over 5k rows (each body a grouping key)"
 dataset = "text"

@@ -725,6 +725,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   values, mixed storage forms, repeated keys after filtering and spill.
   Compare literal LIKE patterns to escaped equivalents on the same
   grouping key and check prefix, suffix and exact matches independently.
+  Compare direct and computed DISTINCT keys to an independently sorted
+  slice of the surviving strings and check both SELECT DISTINCT and
+  COUNT(DISTINCT) cardinalities with their different NULL rules.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

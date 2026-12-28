@@ -865,6 +865,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     with typed integer casts and accounting for every decorated input.
   - [x] [Reduce decoding and copying for large text groups](spec/design/large-values.md#17-grouping-on-stored-text)
     while preserving exact key equality, logical charges and spill.
+  - [x] [Reuse long text in DISTINCT sets](spec/design/large-values.md#18-distinct-on-long-text)
+    with full equality checks, bounded collision handling and unchanged spill accounting.
   - [x] [Extend resident operators in Rust and TypeScript](spec/design/go-typed-execution.md#resident-operators-in-rust-and-typescript)
     through owned text and decimal blocks, joins, ordered projections, scalar
     lanes, distinct and membership, windows and set concatenation.

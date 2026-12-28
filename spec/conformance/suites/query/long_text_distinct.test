@@ -1,0 +1,90 @@
+# Compare the whole projected text, regardless of how the value was stored.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.table_alias, query.derived_table, query.distinct, query.aggregates, query.aggregate_distinct, query.group_by, query.order_by, query.where_eq, query.comparison_order, query.logical_connectives, query.limit, query.offset, expr.arithmetic, expr.like, expr.text_concat, cast.operator, types.i32, types.text, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE bodies (id integer PRIMARY KEY, body text, pad text)
+
+statement ok
+INSERT INTO bodies VALUES
+(1,repeat('abc',500),NULL),
+(2,NULL,NULL),
+(3,'',NULL),
+(4,repeat('abc',500),repeat('x',1400)),
+(5,repeat('abc',499)||'abd',NULL),
+(6,NULL,repeat('x',13000)),
+(7,'',NULL),
+(8,'é',NULL),
+(9,'é',NULL)
+
+# NULL survives SELECT DISTINCT once. Empty text and both spellings of é survive too.
+# max_cost: 50000
+# max_query_memory_bytes: 131072
+query III nosort
+SELECT count(*),count(body),sum(length(body)) FROM (SELECT DISTINCT body FROM bodies) s
+----
+6
+5
+3003
+
+# max_cost: 50000
+# max_query_memory_bytes: 131072
+query I nosort
+SELECT count(DISTINCT body) FROM bodies
+----
+5
+
+# Each key reappears after a full pass through all keys of the same
+# length and identical ends. Only the middle of the UTF-8 body changes.
+statement ok
+CREATE TABLE labels (id integer PRIMARY KEY, body text, tag integer)
+
+statement ok
+INSERT INTO labels SELECT g,repeat('abc',512)||(100+g%32)::text||repeat('東京',512),g%3 FROM generate_series(1,128) g
+
+# max_cost: 500000
+# max_query_memory_bytes: 1048576
+query I nosort
+SELECT count(*) FROM (SELECT DISTINCT body FROM labels) s
+----
+32
+
+# max_cost: 500000
+# max_query_memory_bytes: 1048576
+query I nosort
+SELECT count(DISTINCT body) FROM labels WHERE id>32 AND body LIKE 'abc%'
+----
+32
+
+# The tuple set and its survivors retain 96 long bodies apiece.
+# max_cost: 500000
+# max_query_memory_bytes: 2097152
+query I nosort
+SELECT count(*) FROM (SELECT DISTINCT body,tag FROM labels) s
+----
+96
+
+# Each aggregate has its own membership set in every group.
+# max_cost: 2000000
+# max_query_memory_bytes: 2097152
+query III nosort
+SELECT tag,count(DISTINCT body),count(DISTINCT body||'') FROM labels GROUP BY tag ORDER BY tag
+----
+0
+32
+32
+1
+32
+32
+2
+32
+32
+
+# Check the actual representatives after sorting, skipping and limiting.
+# max_cost: 500000
+# max_query_memory_bytes: 1048576
+query I nosort
+SELECT count(*) FROM
+(SELECT DISTINCT body FROM labels WHERE body LIKE 'abc%' ORDER BY body LIMIT 2 OFFSET 12) s
+WHERE body=repeat('abc',512)||'112'||repeat('東京',512) OR body=repeat('abc',512)||'113'||repeat('東京',512)
+----
+2

@@ -248,6 +248,10 @@ func (db *engine) scanBlockingBase(p *selectPlan, i int, env *evalEnv, m *costMe
 	// columnar lanes' walk, packed-leaf.md §11 Track A5): an untouched column is not a SQL input to
 	// this plan, so it is never reconstructed and enters the spool as NULL. The scan block was charged
 	// above from the same bound and mask.
+	textColumn := -1
+	if out.native != nil && pushed == nil {
+		textColumn = out.native.source.soleTextColumn(mask)
+	}
 	var scratch storedRow
 	coverage := db.paths.newLeafCoverage()
 	leaf = coverage.measure(leaf, "scan/column")
@@ -256,6 +260,15 @@ func (db *engine) scanBlockingBase(p *selectPlan, i int, env *evalEnv, m *costMe
 			return err
 		}
 		m.Charge(costs.StorageRowRead)
+		if textColumn >= 0 && out.native != nil {
+			u, err := n.largeTextAt(ri, textColumn)
+			if err != nil {
+				return err
+			}
+			if u != nil {
+				return out.pushLargeText(textColumn, u, m)
+			}
+		}
 		row, err := store.readMasked(n, ri, mask, scratch)
 		if err != nil {
 			return err

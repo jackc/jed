@@ -5,6 +5,34 @@
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 
+impl SelectPlan {
+    /// A consumed DISTINCT input can give up a single projected column
+    /// without cloning its body. Keep the column checkpoint and let eval
+    /// resolve deferred values at the ordinary point of use.
+    pub(super) fn distinct_projection(
+        &self,
+        mut row: Row,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Row> {
+        if let [RExpr::Column(c)] = self.projections.as_slice()
+            && !matches!(row[*c], Value::Unfetched(_))
+        {
+            meter.guard()?;
+            return Ok(if row.len() == 1 {
+                row
+            } else {
+                vec![row.swap_remove(*c)]
+            });
+        }
+        let mut out = Vec::with_capacity(self.projections.len());
+        for p in &self.projections {
+            out.push(p.eval(&row, env, meter)?);
+        }
+        Ok(out)
+    }
+}
+
 /// The exact secondary interval supplies a single nullable integer stream.
 /// Share transitions across outputs and charge each decimal SUM separately.
 #[derive(Default)]
@@ -621,14 +649,9 @@ impl Engine {
                     None => crate::memsize::row_bytes(&row),
                 };
             }
-            let mut out = Vec::with_capacity(plan.projections.len());
-            for p in &plan.projections {
-                out.push(p.eval(&row, env, meter)?);
-            }
-            drop(row);
+            let out = plan.distinct_projection(row, env, meter)?;
             charge_hash_keys(meter, &out)?;
-            let hash = seen.hash(out.iter());
-            if seen.find(hash, |at| distinct_rows[at] == out).is_none() {
+            if let Err(hash) = seen.probe_distinct(&out, |at| distinct_rows[at] == out) {
                 if meter.query_memory_active() {
                     let bytes = crate::memsize::entry_bytes(&out);
                     meter.reserve_query(bytes)?;

@@ -8061,24 +8061,13 @@ func resolveUnfetched(ty colType, u *unfetchedValue, fetch func(pageRef) ([]byte
 		// neither temporary buffer has to escape the read. Keep larger
 		// values and decoders that may share their input out of the pool.
 		var buf *compressedScratch
-		var raw, chain []byte
+		var raw []byte
 		if stringPayload(ty) && u.RawLen <= decodePreallocCap && u.StoredLen <= decodePreallocCap {
 			buf = compressedScratchPool.Get().(*compressedScratch)
 			defer compressedScratchPool.Put(buf)
-			raw, chain, sink = buf.raw, buf.chain, buf.visited[:0]
+			raw = buf.raw
 		}
-		comp := u.Comp
-		if u.Form == tagExternalComp {
-			var err error
-			comp, err = readOverflowChainInto(chain, u.first(), int(u.StoredLen), fetch, pcap, &sink)
-			if err != nil {
-				return Value{}, err
-			}
-			if buf != nil {
-				buf.chain = comp
-			}
-		}
-		payload, err := lz4DecompressInto(raw, comp, int(u.RawLen))
+		payload, err := u.decompressInto(raw, fetch, pcap, buf)
 		if err != nil {
 			return Value{}, err
 		}
@@ -8099,6 +8088,61 @@ type compressedScratch struct {
 }
 
 var compressedScratchPool = sync.Pool{New: func() any { return new(compressedScratch) }}
+
+// Only the compressed input uses buf. A retained column can own the
+// decompressed output by supplying a nil destination.
+func (u *unfetchedValue) decompressInto(dst []byte, fetch func(pageRef) ([]byte, error), pcap pageCap, buf *compressedScratch) ([]byte, error) {
+	comp := u.Comp
+	if u.Form == tagExternalComp {
+		var chain []byte
+		var visited []uint32
+		if buf != nil {
+			chain, visited = buf.chain, buf.visited[:0]
+		}
+		var err error
+		comp, err = readOverflowChainInto(chain, u.first(), int(u.StoredLen), fetch, pcap, &visited)
+		if err != nil {
+			return nil, err
+		}
+		if buf != nil {
+			buf.chain = comp
+		}
+	}
+	return lz4DecompressInto(dst, comp, int(u.RawLen))
+}
+
+// A typed text spool accepts the same large payloads as valueFromPayload.
+// No reference into a page or the compressed-input scratch escapes.
+func (u *unfetchedValue) ownedLargeText() ([]byte, error) {
+	var payload []byte
+	var err error
+	switch u.Form {
+	case tagExternal:
+		var visited []uint32
+		payload, err = readOverflowChain(u.first(), int(u.StoredLen), u.paging.readBody, u.paging.cap(), &visited)
+	case tagInlineComp:
+		payload, err = lz4Decompress(u.Comp, int(u.RawLen))
+	case tagExternalComp:
+		var buf *compressedScratch
+		if u.StoredLen <= decodePreallocCap {
+			buf = compressedScratchPool.Get().(*compressedScratch)
+			defer compressedScratchPool.Put(buf)
+		}
+		payload, err = u.decompressInto(nil, u.paging.readBody, u.paging.cap(), buf)
+	default:
+		return nil, newError(DataCorrupted, "invalid unfetched value form")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(payload) {
+		return nil, newError(DataCorrupted, "non-UTF-8 text value")
+	}
+	if payload == nil {
+		return []byte{}, nil // present empty text
+	}
+	return payload, nil
+}
 
 // resolveUnfetchedSelf resolves a deferred value FROM ITS OWN CARRIED HANDLES — the B4
 // demand-fault backstop (bplus-reshape.md §5/§6): the evaluator's column access calls this when

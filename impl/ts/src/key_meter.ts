@@ -6,7 +6,7 @@
 import type { SelectPlan } from "./executor.ts";
 import type { Collation } from "./collation.ts";
 import { type Meter, smallMultiples } from "./cost.ts";
-import { COSTS, MEMORY_DECIMAL_GROUP } from "./costs.ts";
+import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_VALUE } from "./costs.ts";
 import { safeDigitCount } from "./decimal.ts";
 import { codePointCount, payloadBytes } from "./memsize.ts";
 import { type Value, bpcharTrim } from "./value.ts";
@@ -76,9 +76,12 @@ export function chargeHashKey(m: Meter, v: Value): number {
   return bytes;
 }
 
-// chargeHashKeys charges a row's key values, in key order.
-export function chargeHashKeys(m: Meter, keys: readonly Value[]): void {
-  for (const v of keys) chargeHashKey(m, v);
+// Return key_bytes for membership and survivor reservations. Each value
+// still pays its own hash_work charge in key order, even for duplicates.
+export function chargeHashKeys(m: Meter, keys: readonly Value[]): number {
+  let bytes = MEMORY_VALUE * keys.length;
+  for (const v of keys) bytes += chargeHashKey(m, v);
+  return bytes;
 }
 
 // hashKeyUnits is the hash_key units of a row's values, uncharged (the recursive CTE's dedicated

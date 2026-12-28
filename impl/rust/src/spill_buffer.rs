@@ -271,10 +271,9 @@ impl SeenRows {
     pub(crate) fn insert(&mut self, row: &Row) -> Result<bool> {
         match self {
             Self::Memory(index, rows, charge) => {
-                let hash = index.hash(row.iter());
-                if index.find(hash, |at| rows[at] == *row).is_some() {
+                let Err(hash) = index.probe_distinct(row, |at| rows[at] == *row) else {
                     return Ok(false);
-                }
+                };
                 index.insert(hash, rows.len());
                 rows.push(row.clone());
                 if charge.active() {
@@ -315,14 +314,18 @@ impl StateMap {
         key.iter().map(|v| (*v).clone()).collect()
     }
 
-    /// `key`'s hash in the resident index and the position of its resident entry, if any.
-    fn resident(&self, key: &[&Value]) -> (u64, Option<usize>) {
-        let hash = self.index.hash(key.iter().copied());
-        let at = self.index.find(hash, |at| {
+    /// Resident position on a hit, insertion hash on a miss. All access
+    /// paths use the same probe until spill rebuilds the full disk keys.
+    fn resident(&self, key: &[&Value]) -> std::result::Result<usize, u64> {
+        let equal = |at: usize| {
             let stored = &self.memory[at].0;
             stored.len() == key.len() && stored.iter().zip(key).all(|(a, b)| a == *b)
-        });
-        (hash, at)
+        };
+        if let Some((Value::Text(s), prefix)) = key.split_last() {
+            return self.index.probe_text_suffix(prefix, s, equal);
+        }
+        let hash = self.index.hash(key.iter().copied());
+        self.index.find(hash, equal).ok_or(hash)
     }
 
     fn hash(key: &Row) -> u64 {
@@ -351,7 +354,7 @@ impl StateMap {
     }
     pub(crate) fn get(&mut self, key: &[&Value]) -> Result<Option<Row>> {
         let Some(disk) = &mut self.disk else {
-            return Ok(self.resident(key).1.map(|at| self.memory[at].1.clone()));
+            return Ok(self.resident(key).ok().map(|at| self.memory[at].1.clone()));
         };
         let key = Self::owned(key);
         let (_, _, loc) = Self::locate(disk, &key)?;
@@ -371,11 +374,11 @@ impl StateMap {
             // entry `ENTRY + key + value`, a replaced value its growth (or shrinkage).
             let value_len = key_bytes(&value);
             let delta = match self.resident(key) {
-                (_, Some(at)) => {
+                Ok(at) => {
                     let old = std::mem::replace(&mut self.memory[at].1, value);
                     value_len - key_bytes(&old)
                 }
-                (hash, None) => {
+                Err(hash) => {
                     let key = Self::owned(key);
                     let key_len = key_bytes(&key);
                     self.index.insert(hash, self.memory.len());
@@ -432,10 +435,7 @@ impl StateMap {
         if self.disk.is_some() {
             return None;
         }
-        Some(match self.resident(key) {
-            (_, Some(at)) => Ok(at),
-            (hash, None) => Err(hash),
-        })
+        Some(self.resident(key))
     }
     /// Stores a new resident entry under `hash`, uncharged until [`StateMap::commit`], and returns
     /// where it is.
@@ -473,6 +473,14 @@ impl StateMap {
     }
     /// Whether `key` is new; a new key is stored with an empty state.
     pub(crate) fn insert(&mut self, key: &[&Value]) -> Result<bool> {
+        if let Some(slot) = self.resident_slot(key) {
+            let Err(hash) = slot else {
+                return Ok(false);
+            };
+            let at = self.insert_resident(hash, Self::owned(key), Vec::new());
+            self.commit(at, true, 0)?;
+            return Ok(true);
+        }
         if self.get(key)?.is_some() {
             return Ok(false);
         }

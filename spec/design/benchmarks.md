@@ -44,6 +44,16 @@ with native profiles. Run `text_scan`, `text_point_read`, `text_distinct`
 and `text_union` alongside them to separate improvements in
 [shared decoding](../fileformat/lz4.md#3-the-decoder) from grouping.
 
+For [long text DISTINCT](large-values.md#18-distinct-on-long-text), compare
+`text_distinct` with `text_count_distinct` (aggregate membership),
+`text_distinct_filtered` (the predicate also reads the key) and
+`text_distinct_ordered` (return a slice of the surviving bodies). Use
+`text_distinct_repeated` and `text_distinct_shared_ends` on the same
+generated keys as grouping to distinguish duplicate checks from false
+matches on a partial key. Check short keys and mixed tuples with
+`control_distinct_text`, `control_count_distinct_text` and
+`control_distinct_tuple`.
+
 ### Join and reuse diagnostics
 
 Pair `hash_join_where` with `hash_join_equijoin` to measure the same

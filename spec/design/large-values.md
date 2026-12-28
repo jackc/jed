@@ -767,3 +767,24 @@ surviving key. Preserve [group and output reservations](memory.md#54-lanes),
 spill and cancellation checkpoints even when the physical evaluation
 shares a body between the representative, index and output. Bound temporary
 storage independently of the number of input rows.
+
+## 18. DISTINCT on long text
+
+Apply the same ownership and collision rules (§17) to text in a
+[DISTINCT key](grammar.md#11-distinct). Index the resolved projected
+values. A resident set can refer to immutable spans in a retained column,
+move an owned value into the first representative or keep a key in parts
+until scratch needs its serialized form. A digest may be reused while its
+input stays immutable. Preserve tuple boundaries, type equality and NULL
+markers. Length, hash and sample matches always require full equality.
+Many keys with identical ends must not force a linear scan of the set per
+input. Keep the first representative independent of hash table order.
+
+Charge [hash_key](cost.md) on the complete logical payload of every
+checked tuple, including duplicates, even when a probe touches only part
+of it. Preserve the [membership and survivor reservations](memory.md#62-hash-group-and-dedup-tables),
+spill thresholds, scratch keys and release points independently of any
+sharing. Keep the usual filter, evaluation, sorting, slicing and emission
+checkpoints. In particular, a set must still be able to migrate to scratch
+without retaining the input as a whole. For a DISTINCT aggregate keep its
+own admission rules, including the exclusion of NULL for COUNT.
