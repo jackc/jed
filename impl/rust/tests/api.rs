@@ -1092,6 +1092,62 @@ fn execution_paths_buffered_integer_groups() {
 }
 
 #[test]
+fn execution_paths_byte_groups() {
+    let path = tmp("paths-byte-groups.jed");
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Database::create(&path, CreateOptions::default()).unwrap();
+        let mut s = db.session(SessionOptions::default());
+        s.execute(
+            "CREATE TABLE t(id i32 PRIMARY KEY, a uuid, b bytea, n i32)",
+            &[],
+        )
+        .unwrap();
+        s.execute(
+            "INSERT INTO t SELECT g, CASE WHEN g%11=0 THEN NULL ELSE md5((g%37)::text)::uuid END, \
+             CASE WHEN g%13=0 THEN NULL WHEN g%2=0 THEN (g%37)::text::bytea ELSE \
+             decode(md5((g%37)::text),'hex') END, g%5 FROM generate_series(1,700) AS g",
+            &[],
+        )
+        .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let mut s = db.session(SessionOptions {
+        capture_paths: true,
+        capture_plan: true,
+        max_cost: 100_000,
+        lifetime_max_cost: 1_000_000,
+        max_query_memory_bytes: 1 << 20,
+        ..Default::default()
+    });
+    for sql in [
+        "SELECT a,count(*),count(a) FROM t GROUP BY a ORDER BY a",
+        "SELECT b,count(b),sum(n) FROM t WHERE id>10 GROUP BY b HAVING count(*)>1 ORDER BY b",
+        "SELECT b,n,a,count(*) FROM t GROUP BY b,n,a ORDER BY b,n,a",
+    ] {
+        s.set_work_mem(1 << 20);
+        let mut q = s.query(sql, &[]).unwrap();
+        let actual = q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        let stats = q.stats();
+        assert!(
+            stats
+                .paths
+                .iter()
+                .any(|p| p.path == "group/typed" && p.materialized_rows == 0),
+            "{sql}: {:?}",
+            stats.paths
+        );
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+
+        s.set_work_mem(1024);
+        let mut spilled = s.query(sql, &[]).unwrap();
+        let expected = spilled.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        assert_eq!(actual, expected, "{sql}");
+        assert_eq!(stats.plan, spilled.stats().plan, "{sql}");
+    }
+}
+
+#[test]
 fn execution_paths_buffered_float_groups() {
     let path = tmp("paths-float-groups.jed");
     let _ = std::fs::remove_file(&path);

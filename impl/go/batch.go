@@ -148,7 +148,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 				continue
 			}
 			ct := store.colTypes[ord]
-			if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafTextKey(&ct) || leafBool(&ct) || fixedDecimalColumn(&ct) || variableDecimal(&ct)) {
+			if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafSpanKey(&ct) || leafBool(&ct) || fixedDecimalColumn(&ct) || variableDecimal(&ct)) {
 				return false
 			}
 		}
@@ -693,7 +693,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				decimalKey = true
 				continue
 			}
-			if col < len(store.colTypes) && !leafGroupKey(&store.colTypes[col]) {
+			if col < len(store.colTypes) && !leafGroupKey(&store.colTypes[col]) && !leafBinaryKey(&store.colTypes[col]) {
 				packed = false
 				break
 			}
@@ -810,8 +810,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				} else if len(keys) > 1 || expr != nil {
 					groupedFold.tuple = newTupleGroups(gset.keyCols, store.colTypes)
 					groupedFold.tuple.expr = expr
-				} else if leafTextKey(&store.colTypes[keyIdx]) {
+				} else if t := &store.colTypes[keyIdx]; leafSpanKey(t) {
 					groupedFold.text = newTextGroups()
+					if t.Host != nil {
+						groupedFold.text.binary = t
+					}
 				}
 				entry := groupBase
 				if !bounded {
@@ -1551,6 +1554,13 @@ func newLaneGroupIndex() laneGroupIndex {
 	return laneGroupIndex{words: make(map[int64]int), null: -1}
 }
 
+// A byte-backed host value carries its type id in num, unlike inline
+// host integers. The column's type is fixed for this entire index.
+func laneSpanValue(v Value) bool {
+	_, span := v.ref.(string)
+	return v.kind == ValText || v.kind == ValHost && span
+}
+
 func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
 	if len(keys) > 1 || keys[0].kind == ValDecimal {
 		if idx.tuples == nil {
@@ -1559,10 +1569,10 @@ func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
 		return idx.tuples.get(makeRowKey(keys))
 	}
 	k := keys[0]
-	switch k.kind {
-	case ValNull:
+	switch {
+	case k.IsNull():
 		return idx.null, idx.null >= 0
-	case ValText:
+	case laneSpanValue(k):
 		i, ok := idx.text[k.str()]
 		return i, ok
 	default:
@@ -1580,10 +1590,10 @@ func (idx *laneGroupIndex) insert(keys []Value, id int) {
 		return
 	}
 	k := keys[0]
-	switch k.kind {
-	case ValNull:
+	switch {
+	case k.IsNull():
 		idx.null = id
-	case ValText:
+	case laneSpanValue(k):
 		if idx.text == nil {
 			idx.text = make(map[string]int)
 		}

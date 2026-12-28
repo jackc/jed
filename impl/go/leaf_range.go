@@ -82,6 +82,11 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 				return leafPlan{}, false
 			}
 			t := &types[s.operand.index]
+			// A nullable byte key's group ordinal supplies COUNT(key)
+			// even though the arithmetic lanes don't bind this carrier.
+			if s.plan == planCount && leafBinaryKey(t) && operands.column(s.operand.index) == nil && slices.Contains(plan.groupKeys, s.operand.index) {
+				continue
+			}
 			if !batchReduction(s, t) {
 				return leafPlan{}, false
 			}
@@ -146,10 +151,10 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 			return leafPlan{}, false
 		}
 	}
-	// Text keys and expression inputs validate their own spans before the first batch.
-	isTextKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafTextKey(&types[c]) }
+	// Group keys and expression inputs validate their own spans before the first batch.
+	isSpanKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafSpanKey(&types[c]) }
 	for _, c := range unitCols {
-		if !filter.coversBytes(c) && !isTextKey(c) && (pending == nil || pending.source.boundInput(c) == nil) &&
+		if !filter.coversBytes(c) && !isSpanKey(c) && (pending == nil || pending.source.boundInput(c) == nil) &&
 			!slices.Contains(keyCols, c) &&
 			(operands == nil || !slices.Contains(operands.cols, c) && operands.formulas.boundInput(c) == nil) {
 			return leafPlan{}, false

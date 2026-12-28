@@ -4,7 +4,8 @@ package jed
 // statistics columns. Any earlier row accumulators stay in the row prefix.
 type denseBlock struct {
 	key    batchColumn
-	values []Value // single key without a native column representation
+	spans  *textGroups // opaque bytes stay in their index until finalization or spill
+	values []Value     // single key without a native column representation
 	tuples [][]Value
 }
 
@@ -14,6 +15,8 @@ func (p *groupFold) appendDense(g laneGroup) {
 	if at == 0 {
 		b := &denseBlock{}
 		switch {
+		case p.text != nil && p.text.binary != nil:
+			b.spans = p.text
 		case p.text != nil:
 			b.key = batchColumn{class: layoutVarbytes, text: p.text.blocks[d.n/typedBatchRows]}
 		case p.wordKey:
@@ -29,7 +32,7 @@ func (p *groupFold) appendDense(g laneGroup) {
 	switch {
 	case p.text != nil:
 		// Interning already placed this span, including any NULL.
-		if b.key.text[at] == nil {
+		if b.spans == nil && b.key.text[at] == nil {
 			b.key.put(at, NullValue())
 		}
 	case p.wordKey:
@@ -54,6 +57,13 @@ func (p *groupFold) commitGroups() {
 // bits until constructing the equality word, including the sign of zero.
 func (d *denseGroups) keyAt(i int) Value {
 	b, at := d.blocks[i/typedBatchRows], i%typedBatchRows
+	if b.spans != nil {
+		body := b.spans.at(i)
+		if body == nil {
+			return NullValue()
+		}
+		return hostValueOf(b.spans.binary.Host, string(body))
+	}
 	if b.values != nil {
 		return b.values[at]
 	}

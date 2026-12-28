@@ -15,6 +15,7 @@ enum Column {
     Other(Vec<Value>),
     Integer(Vec<Option<i64>>),
     Text(Vec<Option<String>>),
+    Bytes(tuple::ByteColumn),
     Numeric(Vec<Option<Decimal>>),
     Fixed(fixed::Slot, Vec<Option<i128>>),
 }
@@ -82,6 +83,9 @@ impl Column {
             Self::Integer(v) => v[i].map_or(Value::Null, Value::Int),
             Self::Fixed(slot, v) => slot.value(v[i]),
             Self::Text(v) => v[i].take().map_or(Value::Null, Value::Text),
+            Self::Bytes(v) => v.values[i].take().map_or(Value::Null, |body| {
+                crate::host_type::host_value_of(&v.entry, body.into_vec())
+            }),
             Self::Numeric(v) => v[i].take().map_or(Value::Null, Value::Decimal),
         }
     }
@@ -96,6 +100,9 @@ impl Column {
             Self::Integer(v) => v[i].map_or(Value::Null, Value::Int),
             Self::Fixed(slot, v) => slot.value(v[i]),
             Self::Text(v) => v[i].clone().map_or(Value::Null, Value::Text),
+            Self::Bytes(v) => v.values[i].as_ref().map_or(Value::Null, |body| {
+                crate::host_type::host_value_of(&v.entry, body.to_vec())
+            }),
             Self::Numeric(v) => v[i].clone().map_or(Value::Null, Value::Decimal),
         }
     }
@@ -109,6 +116,7 @@ impl Column {
             | Self::Integer(_) => 0,
             Self::Other(v) => crate::memsize::payload_bytes(&v[i]),
             Self::Text(v) => v[i].as_ref().map_or(0, |s| s.len() as i64),
+            Self::Bytes(v) => v.payload(v.values[i].as_deref()),
             Self::Fixed(_, v) => v[i].map_or(0, fixed::payload) as i64,
             Self::Numeric(v) => v[i]
                 .as_ref()
@@ -131,6 +139,7 @@ impl Column {
             Self::Other(v) => move_kept(v, kept),
             Self::Integer(v) => move_kept(v, kept),
             Self::Text(v) => move_kept(v, kept),
+            Self::Bytes(v) => move_kept(&mut v.values, kept),
             Self::Numeric(v) => move_kept(v, kept),
             Self::Fixed(_, v) => move_kept(v, kept),
         }
@@ -145,6 +154,10 @@ impl Column {
             | Self::Integer(_) => 0,
             Self::Other(v) => v.iter().map(crate::memsize::payload_bytes).sum(),
             Self::Text(v) => v.iter().flatten().map(|s| s.len() as i64).sum(),
+            Self::Bytes(v) if v.variable_payload => {
+                v.values.iter().flatten().map(|b| b.len() as i64).sum()
+            }
+            Self::Bytes(_) => 0,
             Self::Fixed(_, v) => v.iter().flatten().map(|&x| fixed::payload(x) as i64).sum(),
             Self::Numeric(v) => v
                 .iter()
@@ -167,6 +180,7 @@ impl Column {
             Self::Other(_) => unreachable!("ordinary emission"),
             Self::Integer(v) => compare(&v[a], &v[b], key, i64::cmp),
             Self::Text(v) => compare(&v[a], &v[b], key, String::cmp),
+            Self::Bytes(v) => compare(&v.values[a], &v.values[b], key, Ord::cmp),
             Self::Fixed(_, v) => compare(&v[a], &v[b], key, i128::cmp),
             Self::Numeric(v) => compare(&v[a], &v[b], key, Decimal::cmp_value),
         }
@@ -223,6 +237,7 @@ pub(super) fn finalize(
             tuple::Key::Integer(_, v) => Column::Integer(v),
             tuple::Key::Decimal(slot, v) => Column::Fixed(slot, v),
             tuple::Key::Text(_, v) => Column::Text(v),
+            tuple::Key::Bytes(_, v) => Column::Bytes(v),
         })),
         Groups::Integer(_, index) => cols.push(Column::Integer(index.keys)),
         Groups::Decimal(slot, index) => cols.push(Column::Fixed(slot, index.keys)),

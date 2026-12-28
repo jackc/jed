@@ -217,7 +217,7 @@ func (out *groupOutput) orderBytes(size int64, bounded bool) int64 {
 // repeated reductions empty until their source columns are complete.
 func (dst *typedRelation) initGroupBlocks(d *denseGroups, n, keys int, reuse aggregateReuse) bool {
 	installed := false
-	if d != nil && n != 0 && d.blocks[0].values == nil && d.blocks[0].tuples == nil {
+	if d != nil && n != 0 && d.blocks[0].values == nil && d.blocks[0].tuples == nil && d.blocks[0].spans == nil {
 		class, ok := typedLayout(&dst.types[0])
 		installed = ok && class == d.blocks[0].key.class
 	}

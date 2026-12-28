@@ -27,7 +27,8 @@ type tupleGroups struct {
 
 type tuplePart struct {
 	column         *batchColumn // typed input, bound for one block
-	text, floating bool
+	binary         *colType     // a byte span with its own SQL carrier
+	span, floating bool
 	words          [256]uint64
 }
 
@@ -48,7 +49,10 @@ func newTupleGroups(cols []int, types []colType) *tupleGroups {
 				fixed = false
 			}
 		}
-		t.parts[j].text = leafTextKey(&types[c])
+		t.parts[j].span = leafSpanKey(&types[c])
+		if t.parts[j].span && types[c].Host != nil {
+			t.parts[j].binary = &types[c]
+		}
 		t.parts[j].floating = leafFloatType(&types[c])
 	}
 	if fixed {
@@ -64,8 +68,8 @@ func (t *tupleGroups) slot(col int) int { return slices.Index(t.cols, col) }
 
 func (part *tuplePart) bind(l *paxLeaf, c int) bool {
 	r := &l.regions[c]
-	if part.text {
-		return inlineTextRegion(r, l.dw)
+	if part.span {
+		return l.groupSpans(c, part.binary)
 	}
 	return r.canFoldInteger() || r.boolRegion()
 }
@@ -96,14 +100,14 @@ func (t *tupleKey) text(b []byte) int64 {
 // Computed positions have no physical width. Compare their full lane
 // words, normalizing both zero signs and every NaN just as for stored floats.
 func (t *tupleGroups) appendValue(k Value, width int) int64 {
-	switch k.kind {
-	case ValNull:
+	switch {
+	case k.IsNull():
 		t.scratch = append(t.scratch, 0)
-	case ValText:
+	case laneSpanValue(k):
 		s := k.str()
 		t.scratch = binary.AppendUvarint(t.scratch, uint64(len(s))+1)
 		t.scratch = append(t.scratch, s...)
-		return int64(len(s))
+		return memPayloadBytes(k)
 	default:
 		if width == 0 {
 			t.word(uint64(laneGroupKey(k)))
@@ -149,7 +153,7 @@ func (t *tupleGroups) seed(keys []Value, id int, regions []paxRegion, typed bool
 
 func (part *tuplePart) unpack(r *paxRegion, first, end int) {
 	switch {
-	case part.text:
+	case part.span:
 		return
 	case part.floating:
 		r.floatWords(first, end-first, &part.words)
@@ -176,7 +180,7 @@ func tupleText(r *paxRegion, row, dw int) []byte {
 	if r.codes != nil {
 		row = int(r.codes[row])
 	}
-	return groupTextAt(r, row, dw)
+	return groupSpanAt(r, row, dw)
 }
 
 func (t *tupleGroups) encode(l *paxLeaf, first, i int) int64 {
@@ -191,8 +195,10 @@ func (t *tupleGroups) encode(l *paxLeaf, first, i int) int64 {
 			continue
 		}
 		part := &t.parts[j]
-		if part.text {
-			n := t.text(tupleText(&l.regions[c], first+i, l.dw))
+		if part.span {
+			body := tupleText(&l.regions[c], first+i, l.dw)
+			t.text(body)
+			n := int64(groupSpanSize(len(body), part.binary))
 			size += n
 			t.hashUnits += hashWork(n)
 		} else if l.isNull(c, first+i) {
@@ -209,7 +215,9 @@ func (part *tuplePart) value(l *paxLeaf, c, first, i int, types []colType) (Valu
 	switch {
 	case l.isNull(c, first+i):
 		return NullValue(), true
-	case part.text:
+	case part.binary != nil:
+		return hostValueOf(part.binary.Host, string(tupleText(r, first+i, l.dw))), true
+	case part.span:
 		return TextValue(string(tupleText(r, first+i, l.dw))), true
 	case part.floating:
 		return r.floatKey(first + i), true

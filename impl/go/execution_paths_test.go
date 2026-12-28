@@ -110,6 +110,8 @@ func TestExecutionPaths(t *testing.T) {
 		"CREATE TABLE docs(id bigint PRIMARY KEY,tags integer[])",
 		"INSERT INTO docs SELECT g,ARRAY[g,g+1] FROM generate_series(1,1024) g",
 		"CREATE INDEX docs_gin ON docs USING gin(tags)",
+		"CREATE TABLE opaque(id i32 PRIMARY KEY, a uuid, b bytea)",
+		"INSERT INTO opaque SELECT g,md5((g%17)::text)::uuid,decode('00ff'||md5((g%7)::text),'hex') FROM generate_series(1,1024) g",
 	})
 	if err := s.SetMaxCost(1000000); err != nil {
 		t.Fatal(err)
@@ -131,6 +133,9 @@ func TestExecutionPaths(t *testing.T) {
 		{"SELECT count(*),sum(amount) FROM t WHERE amount>10", "aggregate/packed", true},
 		{"SELECT amount/10,count(*),sum(amount) FROM t GROUP BY amount/10", "group/typed", true},
 		{"SELECT amount%3,amount/50,count(*),sum(amount) FROM t GROUP BY amount%3,amount/50", "group/typed", true},
+		{"SELECT a,count(*) FROM opaque GROUP BY a", "group/packed", false},
+		{"SELECT b,count(b) FROM opaque GROUP BY b", "group/packed", false},
+		{"SELECT a,b,count(a),count(b) FROM opaque GROUP BY a,b", "group/packed", false},
 		{"WITH c AS MATERIALIZED (SELECT amount FROM t) SELECT amount/3,count(*),sum(amount) FROM c GROUP BY amount/3 HAVING sum(amount)>0 ORDER BY sum(amount)+count(*) DESC,1 LIMIT 10", "group/typed", false},
 		{"SELECT amount FROM (SELECT amount FROM t) AS d WHERE amount+0=4", "filter/row", false},
 	} {

@@ -12,7 +12,7 @@
 
 import type { Unfetched, Value } from "./value.ts";
 import { type Cap, NO_TAG } from "./cap.ts";
-import type { ColType, IndexDef } from "./catalog.ts";
+import { byteGroupColumn, type ColType, type IndexDef } from "./catalog.ts";
 import { ginRunSeparator } from "./gin_runs.ts";
 import type { Meter } from "./cost.ts";
 import { engineError } from "./errors.ts";
@@ -890,6 +890,7 @@ export class TableStore {
       ct !== undefined &&
       ct.kind === "scalar" &&
       (classInteger(ct.scalar) ||
+        byteGroupColumn(ct) ||
         (ct.host === undefined &&
           (isBool(ct.scalar) || isDecimal(ct.scalar) || isFloat(ct.scalar) || isText(ct.scalar))))
     );

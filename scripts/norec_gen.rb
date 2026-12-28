@@ -268,6 +268,7 @@
 #                     integer quotients, remainders and their original summands.
 #   leaf_multi_group — mixed key tuples vs equivalent expressions.
 #   leaf_text_group — stored text keys vs keys computed by appending empty text.
+#   leaf_byte_group — stored fixed and variable bytes vs an ordinary aggregate FILTER.
 #   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
 #   leaf_sort — blocking sorts agree with expression keys across heap and spill windows.
 #   leaf_text — text and integer selections vs concatenation before comparison.
@@ -508,6 +509,7 @@ DISK_SCENARIOS = {
   "leaf_expr_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_multi_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_text_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
+  "leaf_byte_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_project" => [{}],
   "leaf_whole" => [{}],
   "leaf_stream" => [{}],
@@ -10041,6 +10043,46 @@ def gen_leaf_multi_group(seed)
   out.join("\n") + "\n"
 end
 
+# Hex order is byte order, so the expected groups do not need a database
+# comparison function. A true aggregate FILTER forces the general fold.
+def gen_leaf_byte_group(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.aggregate_filter query.group_by query.order_by query.order_by_keys
+           query.where_eq query.comparison_order types.i32 types.bytea types.uuid
+           resource.cost_limit resource.query_memory]
+  out = header(seed, req, "grouping stored byte bodies and mixed tuples")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, b bytea, u uuid, v i32)")
+  keys = [nil, "", "00", "00ff", "ff", "ff00", "800080"]
+  uuids = [nil] + Array.new(8) { |i| format("80000000-0000-0000-0000-%012x", i) }
+  rows = Array.new(640) do |i|
+    b = keys.sample(random: rng)
+    b = rng.bytes(17).unpack1("H*") if seed.even? && i >= 320 && i.odd?
+    [i, b && "\\x#{b}", uuids.sample(random: rng), rng.rand(-20..40)]
+  end
+  rows.each_slice(128) do |chunk|
+    values = chunk.map { |i, b, u, v| "(#{i},#{b ? "'#{b}'" : 'NULL'},#{u ? "'#{u}'" : 'NULL'},#{v})" }
+    stmt(out, "INSERT INTO t VALUES #{values.join(',')}")
+  end
+  kept = rows.select { |row| row.last >= 0 }
+  [[1], [2], [1, 2]].each do |slots|
+    columns = %w[id b u v].values_at(*slots)
+    keys_sql = columns.join(", ")
+    groups = kept.group_by { |row| row.values_at(*slots) }
+    ordered = groups.sort_by { |tuple, _| tuple.map { |x| [x.nil? ? 1 : 0, x] } }
+    expected = ordered.flat_map do |tuple, members|
+      [*tuple, members.size, tuple.first ? members.size : 0, members.sum(&:last)].map { |x| x.nil? ? "NULL" : x.to_s }
+    end
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      out << "# max_cost: 1000000" << "# max_query_memory_bytes: 1048576"
+      sql = "SELECT #{keys_sql}, count(*)#{filter}, count(#{columns.first}), sum(v) " \
+            "FROM t WHERE v >= 0 GROUP BY #{keys_sql} ORDER BY #{keys_sql}"
+      q(out, "T" * slots.size + "III", sql, expected)
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 # First use repeated names, then change the dictionary and interleave
 # mostly unique values. Concatenation preserves exact bytes and NULLs.
 def gen_leaf_text_group(seed)
@@ -11925,6 +11967,7 @@ SCENARIOS = {
   "leaf_expr_group" => method(:gen_leaf_expr_group),
   "leaf_multi_group" => method(:gen_leaf_multi_group),
   "leaf_text_group" => method(:gen_leaf_text_group),
+  "leaf_byte_group" => method(:gen_leaf_byte_group),
   "leaf_project" => method(:gen_leaf_project),
   "leaf_whole" => method(:gen_leaf_whole),
   "leaf_stream" => method(:gen_leaf_stream),

@@ -13,17 +13,49 @@ func leafTextKey(t *colType) bool {
 		t.Host == nil && t.Scalar.IsText() && t.Scalar.isClass(layoutVarbytes) && t.Scalar.usesClassEquality()
 }
 
-// The text index, like the numeric direct index, may contain provisional
+// A registered byte carrier can use the same span index as text when
+// equality compares complete bodies. Its bytes need no UTF-8 validation.
+func leafBinaryKey(t *colType) bool {
+	return !t.Composite && t.Elem == nil && t.RangeElem == nil && t.Enum == nil &&
+		retainedBinary(t) && t.Host.kind == hostKindClass && t.Host.stringInput == nil
+}
+
+func leafSpanKey(t *colType) bool { return leafTextKey(t) || leafBinaryKey(t) }
+
+// A type modifier can change the stored width. Use that width to read
+// the leaf, but use the registered class for logical sizing, as memValueBytes does.
+func (l *paxLeaf) groupSpans(c int, binary *colType) bool {
+	r := &l.regions[c]
+	if binary == nil {
+		return inlineTextRegion(r, l.dw)
+	}
+	if width, fixed := binary.hostBytesWidth(); fixed {
+		// The slot reader borrows directly from body. Elided keys and
+		// encoded words need the ordinary decoder to reconstruct it.
+		return width > 0 && r.width == width && !r.elided && !r.isFOR && !r.isBits &&
+			r.lazy == nil && r.codes == nil && len(r.bitmap) == (l.n+7)/8 && len(r.body) == l.n*width
+	}
+	return r.lazy == nil && r.width == 0 && checkInlineStrings(r, l.dw, false)
+}
+
+func groupSpanSize(n int, binary *colType) int {
+	if binary != nil && binary.Host.class() == layoutBytes {
+		return 0
+	}
+	return n
+}
+
+// The span index, like the numeric direct index, may contain provisional
 // groups during preflight. A decline discards it and materializes only the
 // committed prefix. Codes belong to one leaf and cannot identify groups
 // across leaves.
 type textGroups struct {
+	binary *colType // nil for UTF-8 text
 	seed   maphash.Seed
 	index  []textBucket
 	blocks []*[typedBatchRows][]byte
 	buffer textBuffer
 	dict   []textOrdinal
-	dw     int
 }
 
 type textOrdinal struct {
@@ -31,13 +63,13 @@ type textOrdinal struct {
 	size int
 }
 
-func (t *textGroups) bind(r *paxRegion, dw int) bool {
-	if !inlineTextRegion(r, dw) {
+func (t *textGroups) bind(l *paxLeaf, c int) bool {
+	if !l.groupSpans(c, t.binary) {
 		return false
 	}
-	t.dw = dw
+	r := &l.regions[c]
 	if r.codes != nil {
-		n := len(r.packed) / dw
+		n := len(r.packed) / l.dw
 		if cap(t.dict) < n {
 			t.dict = make([]textOrdinal, n)
 		}
@@ -66,11 +98,11 @@ func (p *groupFold) prepareText(l *paxLeaf, first, end int, groups []laneGroup, 
 				code := r.codes[row]
 				group = t.dict[code]
 				if group.id == 0 {
-					group = p.internText(groupTextAt(r, int(code), t.dw), d.n)
+					group = p.internText(groupSpanAt(r, int(code), l.dw), d.n)
 					t.dict[code] = group
 				}
 			} else {
-				group = p.internText(groupTextAt(r, row, t.dw), d.n)
+				group = p.internText(groupSpanAt(r, row, l.dw), d.n)
 			}
 			d.ids[i] = group.id - 1
 			p.hashCharge += hashWork(int64(group.size)) * costs.HashKey
@@ -78,9 +110,15 @@ func (p *groupFold) prepareText(l *paxLeaf, first, end int, groups []laneGroup, 
 	}
 }
 
-// The region was checked at bind. A zero-length span is NULL.
-// Empty text has an inline tag and a non-nil, zero-length payload.
-func groupTextAt(r *paxRegion, i, dw int) []byte {
+// Only a nil span is NULL. Empty bodies have a tag and yield a non-nil
+// zero-length payload. The region was checked at bind.
+func groupSpanAt(r *paxRegion, i, dw int) []byte {
+	if w := r.width; w != 0 {
+		if r.bitmap[i/8]&(0x80>>(i%8)) != 0 {
+			return nil
+		}
+		return r.body[i*w : (i+1)*w]
+	}
 	lo := uint32(0)
 	if i > 0 {
 		lo = paxDirEnd(r.packed, i-1, dw)
@@ -162,11 +200,12 @@ func (p *groupFold) internText(payload []byte, base int) textOrdinal {
 		return textOrdinal{id: d.null + 1}
 	}
 	id := t.intern(payload, maphash.Bytes(t.seed, payload), next)
+	size := groupSpanSize(len(payload), t.binary)
 	if id == next {
 		p.added++
-		p.keyBytes += int64(len(payload))
+		p.keyBytes += int64(size)
 	}
-	return textOrdinal{id: id + 1, size: len(payload)}
+	return textOrdinal{id: id + 1, size: size}
 }
 
 func newTextGroups() *textGroups {
@@ -180,7 +219,7 @@ func (t *textGroups) seedKey(i int, s string) {
 
 func (p *groupFold) entryPayload(id int, g *laneGroup) int64 {
 	if p.text != nil {
-		return int64(len(p.text.at(id)))
+		return int64(groupSpanSize(len(p.text.at(id)), p.text.binary))
 	}
 	return g.payload()
 }

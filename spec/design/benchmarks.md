@@ -23,6 +23,15 @@ is the permanent blocking-sort top-k lane: one million fixed
 rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memory payoff. This document is the
 canonical record for the `bench/` subsystem.
 
+### Grouping on byte bodies
+
+For the [direct grouping lane](memory.md#54-lanes), run
+`mise run bench:run uuid_group_by,bytea_group_by,byte_key_group_mixed --limited --memory-mib 512 --time-ms 100`.
+The first two controls reduce 100,000 rows to 1,000 groups each.
+The third uses nullable fixed and variable keys together, a filter, COUNT
+of a key and an integer SUM. Check first occurrences and NULL groups
+separately in the corpus. Record native profiles outside timed calls.
+
 ### Join and reuse diagnostics
 
 Pair `hash_join_where` with `hash_join_equijoin` to measure the same

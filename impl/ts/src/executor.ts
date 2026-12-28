@@ -212,6 +212,7 @@ import {
   seqDataTypePgName,
   seqDataTypeRange,
   primaryKeyIndex,
+  byteGroupColumn,
   colTypeKeyable,
   colTypeScalar,
   hostBytesWidth,
@@ -36634,7 +36635,8 @@ export class Engine {
     const keyType = grouped ? store.columnTypes()[keyCol] : undefined;
     const readKeyValue =
       keyType?.kind === "scalar" &&
-      (isBool(keyType.scalar) || isFloat(keyType.scalar) || isText(keyType.scalar) || isDecimal(keyType.scalar));
+      (isBool(keyType.scalar) || isFloat(keyType.scalar) || isText(keyType.scalar) ||
+        isDecimal(keyType.scalar) || byteGroupColumn(keyType));
     const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
     const keyValue = (x: bigint): Value =>
       keyHost === undefined ? intValue(x) : intEntryValue(keyHost, x);
@@ -36894,7 +36896,7 @@ export class Engine {
             } else if (readKeyValue) {
               // Text can be deferred. The integer slot reader reserves NaN and infinity.
               kv = colAtNow(n, i, keyCol) ?? (yield* readLeafColumnSteps(n, i, keyCol));
-              if (kv.kind === "text" || kv.kind === "decimal") chargeHashKey(meter, kv);
+              if (kv.kind === "text" || kv.kind === "decimal" || kv.kind === "host") chargeHashKey(meter, kv);
             } else {
               kn = colNumSlot(n, i, keyCol);
               if (Number.isNaN(kn)) kv = colAt(n, i, keyCol);
@@ -65937,7 +65939,7 @@ export function laneGroupKey(v: Value): bigint | number | string | null {
     case "int":
       return v.int;
     case "host":
-      return v.int ?? null;
+      return v.body !== undefined ? distinctValueKey(v) : v.int ?? null;
     case "date":
       return v.days;
     case "time":

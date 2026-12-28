@@ -78,6 +78,22 @@ pub(crate) fn fold_agg_whole(
     out
 }
 
+/// Only a stored body with class equality is a byte key. An expression
+/// or a custom comparison may require a different equivalence relation.
+pub(crate) fn stored_byte_key(ty: &ColType) -> Option<&crate::host_type::HostUse> {
+    use crate::layout_gen::LayoutClass;
+    match ty {
+        ColType::Host(t)
+            if matches!(t.class(), LayoutClass::Bytes | LayoutClass::Varbytes)
+                && t.entry.comparable()
+                && !t.entry.custom_key() =>
+        {
+            Some(t)
+        }
+        _ => None,
+    }
+}
+
 /// One key type per grouping lane. Canonical bits fold signed zeros and NaNs
 /// for lookup. The group itself holds the first surviving value (memory.md §5.4).
 #[inline]
@@ -104,10 +120,12 @@ pub(crate) struct LaneGroupIndex {
 }
 
 impl LaneGroupIndex {
-    // Decimal equality ignores scale. Reuse the canonical row index.
+    // Decimal and binary keys use the canonical row index. Only the
+    // word and text representations have dedicated single-key maps.
     fn single(keys: &[Value]) -> Option<&Value> {
         match keys {
-            [key] if !matches!(key, Value::Decimal(_)) => Some(key),
+            [key @ (Value::Null | Value::Text(_))] => Some(key),
+            [key] if group_lane_key(key).is_some() => Some(key),
             _ => None,
         }
     }

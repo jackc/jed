@@ -104,6 +104,12 @@ fn projected_types(plan: &SelectPlan) -> Option<Vec<ColType>> {
         .collect()
 }
 
+struct ByteInput {
+    slot: usize,
+    column: usize,
+    ty: crate::host_type::HostUse,
+}
+
 struct Project {
     filtered: i64,
     projected: i64,
@@ -115,6 +121,7 @@ struct Project {
     unit: i64,
     decimal_ops: std::ops::Range<usize>,
     words: Vec<(usize, WordProjection)>,
+    bytes: Vec<ByteInput>,
     branches: Vec<(usize, Branch)>,
     exprs: Vec<Option<IntegerProjection>>,
     slots: Vec<Option<i64>>,
@@ -279,6 +286,7 @@ impl Project {
         let test = Test::bind(plan, types, text, leaf, fixed)?;
         let width = direct.map_or(plan.projections.len(), <[_]>::len);
         let mut words = vec![];
+        let mut bytes = Vec::new();
         let mut branches = vec![];
         let mut exprs = Vec::with_capacity(width);
         // Renaming or duplicating a text column just forwards its leaf slot.
@@ -305,6 +313,18 @@ impl Project {
                 && let Some(slot) = text[*i]
             {
                 aliases[c] = Some(slot);
+                exprs.push(None);
+            } else if leaf
+                && direct.is_some()
+                && c < plan.group_keys.len()
+                && let RExpr::Column(i) = expr
+                && let Some(ty) = stored_byte_key(&types[*i])
+            {
+                bytes.push(ByteInput {
+                    slot: c,
+                    column: *i,
+                    ty: ty.clone(),
+                });
                 exprs.push(None);
             } else {
                 if let Some(p) = IntegerProjection::bind(expr, types) {
@@ -348,6 +368,7 @@ impl Project {
                     .sum::<i64>(),
             slots: vec![None; width],
             words,
+            bytes,
             branches,
             decimal_ops: start..fixed.values.len(),
             exprs,
@@ -586,6 +607,7 @@ enum IntegerFold {
     Min(usize),
     Max(usize),
     CountText(usize),
+    CountBytes(usize),
     CountDecimal(usize),
     Word(usize, Word, bool),
 }
@@ -1037,11 +1059,20 @@ impl Chain {
         };
         let mut totals = Vec::new();
         let mut floats = Vec::new();
+        let bytes = stages
+            .last()
+            .map_or(&[][..], |stage| stage.bytes.as_slice());
         let folds = plan
             .agg_specs
             .iter()
             .zip(operands)
             .map(|(spec, operand)| {
+                if let Some(c) = operand
+                    && let Some(slot) = bytes.iter().position(|input| input.slot == c)
+                {
+                    return matches!(spec.plan, AggPlan::Count)
+                        .then(|| Fold::Integer(IntegerFold::CountBytes(slot), Vec::new()));
+                }
                 Fold::bind(
                     spec,
                     operand,
@@ -1071,13 +1102,19 @@ impl Chain {
         };
         let groups = match width {
             0 => Groups::Whole,
-            1 if word(key(0)).is_none() && text[key(0)].is_none() => {
+            1 if bytes.is_empty() && word(key(0)).is_none() && text[key(0)].is_none() => {
                 match fixed.columns.get(key(0)).copied().flatten() {
                     Some(slot) => Groups::Decimal(slot, GroupIndex::default()),
                     None => Groups::Integer(key(0), GroupIndex::default()),
                 }
             }
-            _ => Groups::Tuple(TupleIndex::bind((0..width).map(key), &text, &fixed, word)),
+            _ => Groups::Tuple(TupleIndex::bind(
+                (0..width).map(key),
+                &text,
+                bytes,
+                &fixed,
+                word,
+            )),
         };
         let work =
             (width != 0 && db.blocking_spill_eligible(plan)).then_some(db.session.work_mem as i64);
@@ -1133,6 +1170,7 @@ impl Chain {
                     IntegerFold::Star
                     | IntegerFold::Count(_)
                     | IntegerFold::CountText(_)
+                    | IntegerFold::CountBytes(_)
                     | IntegerFold::CountDecimal(_) => Some(0),
                     _ => None,
                 }),
@@ -1148,6 +1186,7 @@ impl Chain {
         &'a mut self,
         mut row: Source<'a>,
         text: &mut [Option<&str>],
+        bytes: &[Option<&[u8]>],
         pending: &mut i64,
         meter: &Meter,
     ) -> std::result::Result<(), ()> {
@@ -1197,9 +1236,15 @@ impl Chain {
         }
         let at = match &mut self.groups {
             Groups::Whole => 0,
-            Groups::Tuple(index) => {
-                index.probe(get, text, &self.fixed, pending, &mut self.budget, meter)?
-            }
+            Groups::Tuple(index) => index.probe(
+                get,
+                text,
+                bytes,
+                &self.fixed,
+                pending,
+                &mut self.budget,
+                meter,
+            )?,
             Groups::Integer(c, index) => {
                 let key = get(*c);
                 // Short readers and consecutive keys need no lookup table.
@@ -1282,6 +1327,9 @@ impl Chain {
                         }
                         IntegerFold::CountText(c) => {
                             *state = Some(state.unwrap() + i64::from(text[c].is_some()))
+                        }
+                        IntegerFold::CountBytes(c) => {
+                            *state = Some(state.unwrap() + i64::from(bytes[c].is_some()))
                         }
                         IntegerFold::Star => *state = Some(state.unwrap() + 1),
                         IntegerFold::Count(c) => {
@@ -1432,12 +1480,15 @@ fn scan_leaves(
         }
         Chain::create(&mut fold.folds, &mut fold.totals, &mut fold.floats);
     }
-    // text_at below reads every touched text span, including filtered
-    // rows, and declines unless each is bare or NULL. Such packed
-    // inputs cannot contribute chain or decompression units.
+    // The leaf readers check every borrowed span, including filtered
+    // rows. Plain packed spans cannot add chain or decompression units.
+    let byte_inputs = std::mem::take(&mut fold.stages[0].bytes);
     let check_units = variable.is_some_and(|mask| {
         store.col_types().iter().enumerate().any(|(c, ty)| {
-            mask[c] && crate::format::is_spillable(ty) && !fold.text_cols.contains(&c)
+            mask[c]
+                && crate::format::is_spillable(ty)
+                && !fold.text_cols.contains(&c)
+                && !byte_inputs.iter().any(|input| input.column == c)
         })
     });
     let mut scan = store.store_scan(bound, reverse);
@@ -1465,6 +1516,7 @@ fn scan_leaves(
             decompress: 0,
         };
         let mut text = vec![None; fold.text_cols.len() + fold.substrings.len()];
+        let mut bytes = vec![None; byte_inputs.len()];
         for j in 0..span.len() {
             let i = if reverse {
                 span.end - 1 - j
@@ -1487,8 +1539,22 @@ fn scan_leaves(
                 };
                 *v = s;
             }
+            for (v, input) in bytes.iter_mut().zip(&byte_inputs) {
+                let Ok(body) = node.bytes_at(i, input.column, input.ty.bytes_width().is_some())
+                else {
+                    declined = true;
+                    return Ok(false);
+                };
+                *v = body;
+            }
             if fold
-                .push(Source::Leaf(node, i), &mut text, &mut pending, meter)
+                .push(
+                    Source::Leaf(node, i),
+                    &mut text,
+                    &bytes,
+                    &mut pending,
+                    meter,
+                )
                 .is_err()
             {
                 declined = true;
@@ -1726,7 +1792,7 @@ pub(super) fn materialized(
         let mut pending = 0;
         for i in 0..block[0].len() {
             if fold
-                .push(Source::Block(block, i), &mut [], &mut pending, meter)
+                .push(Source::Block(block, i), &mut [], &[], &mut pending, meter)
                 .is_err()
             {
                 meter.rewind(mark);

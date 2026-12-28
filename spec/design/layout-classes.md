@@ -882,6 +882,25 @@ of a text component, which contributes only when that component is
 present. The complete tuple follows the same reservation and hand-over
 rules as a single key ([memory.md](memory.md) §5.4).
 
+**Grouping on byte bodies.**
+
+For the [direct grouping lane](memory.md#54-lanes) the proof is byte
+identity of the ordinary stored body under class equality. Group using
+the resolved type and its layout, independently of its SQL name. Keep
+NULL distinct from every byte sequence, including the empty one. Include
+all bytes, even embedded zeros and invalid UTF-8. Compare complete bodies
+on hash collisions and keep tuple boundaries. Retain the first typed
+representative of each group in scan order.
+
+Implementations can probe from a borrowed span while its leaf is pinned,
+copying only on admission. A dictionary ordinal has meaning only within
+its own region. An owned representative must survive leaf eviction,
+finalization and spill. Use the regular decoder for unsupported encodings,
+including overflow, and preserve page and decompression charges. Bound
+temporary storage and collision work. Use the existing group reservations,
+spill transition and cost checkpoints with both ceilings active. Report
+the physical grouping path that executed, including during plan capture.
+
 **Go text grouping.** Validate the whole key region for inline text before
 skipping the record callback, including positions rejected by WHERE.
 Walk the selection in scan order. Look up exact UTF-8 bytes in one

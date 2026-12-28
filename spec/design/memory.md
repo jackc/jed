@@ -391,7 +391,8 @@ contract, because it decides what a statement reserves:
   expression. Both qualify with an integer layout class (an integer,
   `date`, `time`, `timestamp` or `timestamptz`,
   [layout-classes.md](layout-classes.md) §3), a float32 or float64 layout
-  with the scalar float carrier, or a scalar text, Boolean or decimal carrier. Each expression
+  with the scalar float carrier, or a scalar text, Boolean or decimal carrier.
+  A bare stored column also qualifies with the byte carrier described below. Each expression
   must also be on the safe-to-discard allowlist ([cost.md](cost.md) §6.1).
   The choice is made after the uncorrelated pass (cost.md "Subqueries"), so an uncorrelated subquery key such as
   `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of
@@ -435,7 +436,20 @@ contract, because it decides what a statement reserves:
   length once per group, including when a page dictionary represents
   repeated keys. Charge [hash work](cost.md) per surviving row, even for
   repeats and after hand-over. NULL and empty text are distinct keys with
-  zero payload. Other variable-width carriers keep their existing paths.
+  zero payload.
+- *Stored byte key.* For a direct base-table grouping key, admit an ordinary
+  `bytes(n)` or `varbytes` body with class equality, including a component of
+  a tuple. This includes registered types with the same representation and
+  equality. Leave custom keys, other carriers, computed byte keys and inline
+  producers on their existing paths. Apply the same aggregate eligibility
+  rules, including COUNT of a nullable key. Use the [logical sizes](#3-the-logical-size-schedule)
+  at every admission and hand-over. A fixed body adds zero payload and a
+  variable body adds its byte length once per group. If a type modifier
+  changes storage layout, decode by the column's layout and measure by the
+  registered value class as in the ordinary grouping path. Charge hash work on
+  every surviving occurrence. A dictionary code, compressed length or
+  implementation's hash table capacity cannot change those amounts.
+  See [byte grouping](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs).
 - *Expression keys.* For each surviving record, evaluate the resolved
   key expressions once in grouping order after `WHERE` and before
   the aggregate operands. Place each result in its own key position,

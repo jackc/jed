@@ -1,13 +1,33 @@
 //! Index typed columns by ordinal. Hash the current slots in place and
-//! compare on a hit, copying a text span only when its tuple is admitted.
+//! compare on a hit, copying borrowed spans only when a tuple is admitted.
 use super::*;
 use std::hash::{Hash, Hasher};
+
+// A typmod can change the stored width. Only the registered class
+// determines logical key size, both here and in the output window.
+pub(super) struct ByteColumn {
+    pub entry: crate::host_type::HostEntry,
+    fixed: bool,
+    pub variable_payload: bool,
+    pub values: Vec<Option<Box<[u8]>>>,
+}
+
+impl ByteColumn {
+    pub fn payload(&self, value: Option<&[u8]>) -> i64 {
+        if self.variable_payload {
+            value.map_or(0, |v| v.len() as i64)
+        } else {
+            0
+        }
+    }
+}
 
 pub(super) enum Key {
     Integer(usize, Vec<Option<i64>>),
     Word(usize, Word, Vec<Option<i64>>),
     Decimal(fixed::Slot, Vec<Option<i128>>),
     Text(usize, Vec<Option<String>>),
+    Bytes(usize, ByteColumn),
 }
 
 pub(super) struct TupleIndex {
@@ -21,6 +41,7 @@ impl TupleIndex {
     pub fn bind(
         keys: impl Iterator<Item = usize>,
         text: &[Option<usize>],
+        bytes: &[ByteInput],
         fixed: &fixed::Program,
         word: impl Fn(usize) -> Option<Word>,
     ) -> Self {
@@ -30,6 +51,19 @@ impl TupleIndex {
                     Key::Word(i, t, Vec::new())
                 } else if let Some(slot) = text[i] {
                     Key::Text(slot, Vec::new())
+                } else if let Some((slot, input)) =
+                    bytes.iter().enumerate().find(|(_, b)| b.slot == i)
+                {
+                    Key::Bytes(
+                        slot,
+                        ByteColumn {
+                            entry: input.ty.entry.clone(),
+                            fixed: input.ty.bytes_width().is_some(),
+                            variable_payload: input.ty.entry.class()
+                                == crate::layout_gen::LayoutClass::Varbytes,
+                            values: Vec::new(),
+                        },
+                    )
                 } else if let Some(&Some(slot)) = fixed.columns.get(i) {
                     Key::Decimal(slot, Vec::new())
                 } else {
@@ -53,9 +87,25 @@ impl TupleIndex {
         &self,
         integer: &impl Fn(usize) -> Option<i64>,
         text: &[Option<&str>],
+        bytes: &[Option<&[u8]>],
     ) -> Option<(u128, i64)> {
         use Key::{Integer, Text};
         let (a, b, s) = match self.columns.as_slice() {
+            [Key::Bytes(c, column)] => {
+                let body = bytes[*c]?;
+                // Only a fixed-width column can use all 16 bytes.
+                // Variable-width keys carry an explicit length.
+                let mut buf = [0u8; 16];
+                if column.fixed && body.len() == 16 {
+                    buf.copy_from_slice(body);
+                } else if body.len() < 16 {
+                    buf[..body.len()].copy_from_slice(body);
+                    buf[15] = body.len() as u8;
+                } else {
+                    return None;
+                }
+                return Some((u128::from_le_bytes(buf), column.payload(Some(body))));
+            }
             [Integer(a, _), Integer(b, _)] => {
                 return Some((
                     (integer(*a)? as u64 as u128) << 64 | integer(*b)? as u64 as u128,
@@ -85,12 +135,13 @@ impl TupleIndex {
         &mut self,
         integer: impl Fn(usize) -> Option<i64>,
         text: &[Option<&str>],
+        bytes: &[Option<&[u8]>],
         fixed: &fixed::Program,
         pending: &mut i64,
         budget: &mut Budget,
         meter: &Meter,
     ) -> std::result::Result<usize, ()> {
-        if let Some((key, payload)) = self.compact_key(&integer, text) {
+        if let Some((key, payload)) = self.compact_key(&integer, text, bytes) {
             *pending += key_meter::hash_work(payload) * COSTS.hash_key;
             let at = self.len;
             match self.compact.entry(key) {
@@ -102,7 +153,7 @@ impl TupleIndex {
                     v.insert(at);
                 }
             }
-            self.retain(integer, text, fixed);
+            self.retain(integer, text, bytes, fixed);
             return Ok(at);
         }
         // The layout and scale of each component are fixed at binding.
@@ -124,6 +175,10 @@ impl TupleIndex {
                     text[*c].hash(&mut hash);
                     payload += text[*c].map_or(0, str::len) as i64;
                 }
+                Key::Bytes(c, column) => {
+                    bytes[*c].hash(&mut hash);
+                    payload += column.payload(bytes[*c]);
+                }
             }
             work += crate::executor::key_meter::hash_work(payload - before);
         }
@@ -137,6 +192,7 @@ impl TupleIndex {
                 Key::Integer(c, values) => values[at] == integer(*c),
                 Key::Decimal(slot, values) => values[at] == fixed.values[slot.index],
                 Key::Text(c, values) => values[at].as_deref() == text[*c],
+                Key::Bytes(c, column) => column.values[at].as_deref() == bytes[*c],
             })
         }) {
             return Ok(at);
@@ -146,7 +202,7 @@ impl TupleIndex {
             return Err(());
         }
         self.positions.insert(hash, at);
-        self.retain(integer, text, fixed);
+        self.retain(integer, text, bytes, fixed);
         Ok(at)
     }
 
@@ -154,6 +210,7 @@ impl TupleIndex {
         &mut self,
         integer: impl Fn(usize) -> Option<i64>,
         text: &[Option<&str>],
+        bytes: &[Option<&[u8]>],
         fixed: &fixed::Program,
     ) {
         for key in &mut self.columns {
@@ -161,6 +218,7 @@ impl TupleIndex {
                 Key::Integer(c, values) | Key::Word(c, _, values) => values.push(integer(*c)),
                 Key::Decimal(slot, values) => values.push(fixed.values[slot.index]),
                 Key::Text(c, values) => values.push(text[*c].map(str::to_owned)),
+                Key::Bytes(c, column) => column.values.push(bytes[*c].map(Box::from)),
             }
         }
         self.len += 1;

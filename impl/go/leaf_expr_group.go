@@ -50,7 +50,7 @@ func bindLeafExpressions(exprs []*rExpr, cols []int, types []colType, env *evalE
 		if !leafGroupKey(ty) {
 			return nil
 		}
-		x.inputs[j].text = leafTextKey(ty)
+		x.inputs[j].span = leafTextKey(ty)
 		x.inputs[j].floating = leafFloatType(ty)
 	}
 	return x
@@ -65,7 +65,7 @@ func (x *leafExpressions) bind(l *paxLeaf) bool {
 			return false
 		}
 	}
-	if len(x.cols) == 1 && x.inputs[0].text && len(x.exprs) == 1 {
+	if len(x.cols) == 1 && x.inputs[0].span && len(x.exprs) == 1 {
 		r := &l.regions[x.cols[0]]
 		x.dict = x.dict[:0]
 		if r.codes != nil {

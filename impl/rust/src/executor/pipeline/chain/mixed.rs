@@ -338,7 +338,7 @@ pub(super) fn consume(
                 }
             }
             if fold
-                .push(Source::Block(block, i), &mut text, &mut pending, meter)
+                .push(Source::Block(block, i), &mut text, &[], &mut pending, meter)
                 .is_err()
             {
                 return Ok(None);

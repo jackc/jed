@@ -1,6 +1,10 @@
 // Each map level represents one position in the key. Values remain
-// numbers, exact coefficients or text, with no concatenation or tags.
+// numbers, exact coefficients, byte symbols or text, with no concatenation.
+import { renderByteaHex } from "./bytea.ts";
+import type { HostTypeEntry } from "./host_type.ts";
 import { hashWork } from "./key_meter.ts";
+import { TAG_INLINE_BARE } from "./leaf_compact.ts";
+import { type PNode, type Span, storedIndex, storedLeaf } from "./pmap.ts";
 import type { Word } from "./typed_chain.ts";
 import type { GroupKey } from "./group_output.ts";
 import { decimalPayload, type DecimalSlot } from "./pipeline_decimal.ts";
@@ -8,11 +12,86 @@ import type { TextSlot } from "./pipeline_text.ts";
 
 type Scalar = number | bigint | string | null;
 type Level = Map<Scalar, Level | number>;
+const empty = new Uint8Array(0);
+
+// Borrow the current body before filtering. NULL has its own map key.
+// A packed dictionary code is resolved by span on the current leaf.
+export class ByteGroupSlot implements Span {
+  buf: Uint8Array = empty;
+  start = 0;
+  end = 0;
+  missing = true;
+  readonly col: number;
+  readonly host: HostTypeEntry;
+  private readonly width: number;
+  private readonly symbols = new Map<number, Uint8Array>();
+
+  constructor(col: number, host: HostTypeEntry, width: number) {
+    this.col = col;
+    this.host = host;
+    this.width = width;
+  }
+
+  read(node: PNode, i: number): boolean {
+    const p = storedLeaf(node, i);
+    if (p) {
+      this.missing = !p.span(storedIndex(node, i), this.col, this);
+      if (this.missing) return true;
+      if (this.width) return this.end - this.start === this.width;
+      if (this.start >= this.end || this.buf[this.start] !== TAG_INLINE_BARE) return false;
+      this.start++;
+      return true;
+    }
+    const v = node.vals[i]![this.col]!;
+    this.missing = v.kind === "null";
+    if (this.missing) return true;
+    if (v.kind !== "host" || !v.body) return false;
+    this.buf = v.body;
+    this.start = 0;
+    this.end = v.body.length;
+    return true;
+  }
+
+  release() {
+    this.buf = empty;
+  }
+
+  // Use a numeric symbol only for the first body with that hash. A
+  // collision takes an exact string key, avoiding unbounded hash chains.
+  probe(): Scalar {
+    if (this.missing) return null;
+    const { buf, start, end } = this;
+    let hash = 0x811c9dc5;
+    for (let i = start; i < end; i++) hash = Math.imul(hash ^ buf[i]!, 0x01000193);
+    const prior = this.symbols.get(hash);
+    if (!prior) return hash;
+    if (prior.length === end - start) {
+      let i = 0;
+      while (i < prior.length && buf[start + i] === prior[i]) i++;
+      if (i === prior.length) return hash;
+    }
+    return renderByteaHex(buf.subarray(start, end));
+  }
+
+  // Only an admitted group can keep the body. Multiple tuples may share
+  // an owned representative but each still owes its full logical payload.
+  retain(symbol: Scalar): Uint8Array {
+    if (typeof symbol === "number") {
+      const prior = this.symbols.get(symbol);
+      if (prior) return prior;
+    }
+    const body = new Uint8Array(this.buf.subarray(this.start, this.end));
+    if (typeof symbol === "number") this.symbols.set(symbol, body);
+    return body;
+  }
+}
+
 type Part = {
   source: number;
   word?: Word;
   decimal?: DecimalSlot;
   text?: TextSlot;
+  body?: ByteGroupSlot;
   output: GroupKey;
   value: Scalar;
   bytes: number;
@@ -36,9 +115,15 @@ export class GroupIndex {
     decimals: (DecimalSlot | undefined)[],
     text: (TextSlot | undefined)[],
     words: (Word | undefined)[],
+    fields?: { body?: ByteGroupSlot }[],
   ) {
     this.integers = integers;
     this.parts = keys.map((source): Part => {
+      const body = fields?.[source]?.body;
+      if (body) {
+        const output: GroupKey = { kind: "bytes", host: body.host, values: [], payload: 0 };
+        return { source, body, output, value: null, bytes: 0 };
+      }
       const slot = decimals[source];
       const lane = text[source];
       const word = words[source];
@@ -133,6 +218,10 @@ export class GroupIndex {
         const t = part.text;
         part.value = t.missing ? null : this.textKey(t);
         part.bytes = t.missing ? 0 : t.end - t.start;
+      } else if (part.body) {
+        const t = part.body;
+        part.value = t.probe();
+        part.bytes = t.missing || t.host.cls === "bytes" ? 0 : t.end - t.start;
       } else {
         part.value = this.integers[part.source]![row]!;
       }
@@ -173,6 +262,7 @@ export class GroupIndex {
         output.values.push((value as bigint | null) ?? undefined);
       } else if (value !== null) {
         if (output.kind === "string") output.values[at] = value as string;
+        else if (output.kind === "bytes") output.values[at] = this.parts[i]!.body!.retain(value);
         else if (output.kind === "bool") output.values[at] = !!value;
         else output.values[at] = value as number;
       }

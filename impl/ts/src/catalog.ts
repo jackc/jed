@@ -717,6 +717,21 @@ export type ColType =
   // `ALTER TYPE … ADD VALUE` changes it.
   | { kind: "enum"; t: EnumType };
 
+// Class equality must compare the unwrapped body. A typmod may change
+// the physical width without changing the registered value's payload.
+export function byteGroupColumn(
+  ct: ColType | undefined,
+): ct is ColType & { kind: "scalar"; host: HostTypeEntry; scalar: "bytes" | "varbytes" } {
+  return (
+    ct?.kind === "scalar" &&
+    (ct.scalar === "bytes" || ct.scalar === "varbytes") &&
+    !!ct.host &&
+    !ct.host.inline &&
+    ct.host.comparable &&
+    !ct.host.customKey
+  );
+}
+
 // hostColType is a host type's storage type: its class's carrier scalar for every byte rule
 // (host-types.md §8) — i16/i32/i64, the bytes carrier for bytes(n) (its width read from the entry
 // wherever a width is taken, hostBytesWidth), the varbytes carrier for varbytes — with the entry the

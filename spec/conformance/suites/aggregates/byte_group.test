@@ -1,0 +1,91 @@
+# Native byte bodies, including non-UTF8 data and adjacent tuple components.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.aggregates, query.group_by, query.order_by, query.order_by_keys, query.where_eq, query.comparison_order, query.having, types.i32, types.bytea, types.uuid, cast.operator, expr.text_concat, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE pairs (id integer PRIMARY KEY, a bytea, b bytea, u uuid)
+
+statement ok
+INSERT INTO pairs VALUES
+  (1,'\x00','\xff','80000000-0000-0000-0000-000000000001'),
+  (2,'\x00ff','\x','80000000-0000-0000-0000-000000000002'),
+  (3,'\x','\x00ff',NULL),
+  (4,NULL,'\x00ff',NULL),
+  (5,'\x00','\xff','80000000-0000-0000-0000-000000000001'),
+  (6,'\x00ff',NULL,'80000000-0000-0000-0000-000000000002'),
+  (7,'\x00ff','\x',NULL),
+  (8,'\x00ff',NULL,'80000000-0000-0000-0000-000000000002')
+
+# Every non-NULL concatenation is the same byte string.
+# max_cost: 10000
+# max_query_memory_bytes: 65536
+query TTIII nosort
+SELECT a,b,count(*),count(b),sum(id) FROM pairs GROUP BY a,b ORDER BY a,b
+----
+\x
+\x00ff
+1
+1
+3
+\x00
+\xff
+2
+2
+6
+\x00ff
+\x
+2
+2
+9
+\x00ff
+NULL
+2
+0
+14
+NULL
+\x00ff
+1
+1
+4
+
+# max_cost: 10000
+query TTII nosort
+SELECT u,a,count(u),sum(id) FROM pairs WHERE id >= 2 GROUP BY u,a HAVING count(*) > 1 ORDER BY u,a
+----
+80000000-0000-0000-0000-000000000002
+\x00ff
+3
+16
+
+# An elided fixed-width primary key has no separate stored value slot.
+statement ok
+CREATE TABLE by_id (k uuid PRIMARY KEY)
+
+statement ok
+INSERT INTO by_id VALUES ('ffffffff-ffff-ffff-ffff-ffffffffffff'),('00000000-0000-0000-0000-000000000000')
+
+# max_cost: 1000
+query TI nosort
+SELECT k,count(k) FROM by_id GROUP BY k ORDER BY k
+----
+00000000-0000-0000-0000-000000000000
+1
+ffffffff-ffff-ffff-ffff-ffffffffffff
+1
+
+# Long values have identical prefixes and differ in their final byte.
+statement ok
+CREATE TABLE bodies (id integer PRIMARY KEY, k bytea)
+
+statement ok
+INSERT INTO bodies VALUES (1,'\x00'),(2,repeat('a',10000)::bytea),(3,(repeat('a',9999)||'b')::bytea),(4,repeat('a',10000)::bytea),(5,'\x00')
+
+# max_cost: 500000
+query II nosort
+SELECT min(id),count(k) FROM bodies GROUP BY k ORDER BY min(id)
+----
+1
+2
+2
+2
+3
+1

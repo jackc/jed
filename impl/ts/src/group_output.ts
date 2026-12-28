@@ -4,6 +4,7 @@ import { chargeOrderInput } from "./key_meter.ts";
 import { cancellationCheckpoint } from "./cancel.ts";
 import { executionStopped, type Meter, type StateCharge } from "./cost.ts";
 import { COSTS, MEMORY_DECIMAL_GROUP, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
+import { hostValueOf, type HostTypeEntry } from "./host_type.ts";
 import { Decimal } from "./decimal.ts";
 import { decimalPayload } from "./pipeline_decimal.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
@@ -48,12 +49,13 @@ type Column = {
   | { kind: "f32" | "f64"; values: number[] }
   | { kind: "other"; values: Value[] }
   | { kind: "string"; values: string[]; encoded: Uint8Array[] }
+  | { kind: "bytes"; values: Uint8Array[]; host: HostTypeEntry }
   | { kind: "text"; values: (Uint8Array | undefined)[] }
   | { kind: "numeric"; values: (Decimal | null)[] }
 );
 export type GroupKey = Extract<
   Column,
-  { kind: "integer" | "fixed" | "string" | "bool" | "f32" | "f64" }
+  { kind: "integer" | "fixed" | "string" | "bytes" | "bool" | "f32" | "f64" }
 >;
 type NumericColumn = Extract<Column, { kind: "numeric" }>;
 export type GroupOutput = { columns: Column[]; length: number };
@@ -147,6 +149,8 @@ function read(col: Column, i: number): Value {
       return intValue(col.values[i]!);
     case "string":
       return textValue(col.values[i]!);
+    case "bytes":
+      return hostValueOf(col.host, col.values[i]!);
     case "bool":
       return boolValue(col.values[i]!);
     case "f32":
@@ -175,6 +179,7 @@ function compare(col: Column, key: OrderSlot, i: number, j: number) {
       d = col.values[i]! - col.values[j]!;
       break;
     case "text":
+    case "bytes":
       d = compareBytes(col.values[i]!, col.values[j]!);
       break;
     case "string":
@@ -253,6 +258,7 @@ function inputs(exprs: RExpr[]): number[] | null {
 
 function payloadAt(col: Column, i: number) {
   if (col.kind === "string") return utf8Length(col.values[i] ?? "");
+  if (col.kind === "bytes") return col.host.cls === "bytes" ? 0 : (col.values[i]?.length ?? 0);
   if (col.kind === "text") return col.values[i]?.length ?? 0;
   if (col.kind === "fixed") return decimalPayload(col.values[i]);
   if (col.kind === "numeric") return (col.values[i]?.limbs.length ?? 0) * MEMORY_DECIMAL_GROUP;

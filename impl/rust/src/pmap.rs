@@ -651,6 +651,33 @@ impl Node {
         }
     }
 
+    /// Borrow the body of a class-equality byte column while the leaf
+    /// is pinned. Reconstructed and deferred slots use the checked reader.
+    #[inline]
+    pub(crate) fn bytes_at(
+        &self,
+        i: usize,
+        c: usize,
+        fixed: bool,
+    ) -> std::result::Result<Option<&[u8]>, ()> {
+        match self.stored(i) {
+            Some((p, at)) => match p.value_span(c, at) {
+                None => Ok(None),
+                Some(Cow::Borrowed(span)) if fixed => Ok(Some(span)),
+                Some(Cow::Borrowed(span)) => {
+                    Ok(Some(crate::format::inline_string_payload(span).ok_or(())?))
+                }
+                Some(Cow::Owned(_)) => Err(()),
+            },
+            None => match &self.vals[self.private_slot(i)][c] {
+                Value::Null => Ok(None),
+                Value::Uuid(b) => Ok(Some(b)),
+                Value::Bytea(b) => Ok(Some(b)),
+                v => v.host_body().map(Some).ok_or(()),
+            },
+        }
+    }
+
     /// Read the signed coefficient at the bound fixed decimal's storage scale.
     pub(crate) fn decimal_at(
         &self,

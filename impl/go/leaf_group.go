@@ -88,7 +88,7 @@ func (p *groupFold) eligible(l *paxLeaf) bool {
 			return false
 		}
 	} else if p.text != nil {
-		if !p.text.bind(&regions[p.key], l.dw) {
+		if !p.text.bind(l, p.key) {
 			return false
 		}
 	} else if !regions[p.key].canFoldInteger() && !regions[p.key].boolRegion() {
@@ -112,7 +112,7 @@ func (p *groupFold) eligible(l *paxLeaf) bool {
 			if !l.acceptsTyped(op.index, layoutDecimal) {
 				return false
 			}
-		} else if !regions[op.index].canFoldInteger() && !regions[op.index].boolRegion() && !leafTextKey(t) {
+		} else if !regions[op.index].canFoldInteger() && !regions[op.index].boolRegion() && !leafSpanKey(t) {
 			return false
 		}
 	}

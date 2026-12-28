@@ -27,7 +27,7 @@ func inlineTextRegion(r *paxRegion, dw int) bool {
 	case textNeedsRecords:
 		return false
 	}
-	ok := checkInlineText(r, dw)
+	ok := checkInlineStrings(r, dw, true)
 	if state == textUnchecked {
 		// Concurrent first readers of the same page find the same answer.
 		result := textNeedsRecords
@@ -39,14 +39,14 @@ func inlineTextRegion(r *paxRegion, dw int) bool {
 	return ok
 }
 
-func checkInlineText(r *paxRegion, dw int) bool {
+func checkInlineStrings(r *paxRegion, dw int, text bool) bool {
 	n := len(r.packed) / dw
 	lo := uint32(0)
 	for i := range n {
 		hi := paxDirEnd(r.packed, i, dw)
 		if lo != hi {
 			payload, ok := inlineStringPayload(r.body[lo:hi])
-			if !ok || !utf8.Valid(payload) {
+			if !ok || text && !utf8.Valid(payload) {
 				return false
 			}
 		}

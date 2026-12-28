@@ -852,7 +852,7 @@ fn pair_ordinal(
         return Ok(hit - 1);
     }
     let mut work = 0;
-    let id = index.probe(|i| pair[i], &[], fixed, &mut work, budget, meter)?;
+    let id = index.probe(|i| pair[i], &[], &[], fixed, &mut work, budget, meter)?;
     debug_assert_eq!(work, 0);
     recent[bucket] = i32::try_from(id + 1).unwrap_or(0);
     Ok(id)

@@ -280,6 +280,54 @@ test("path capture preserves packed execution, plans, charges and results", () =
   }
 });
 
+test("byte hash collisions and mixed typed keys agree with spill under both ceilings", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jed-paths-bytes-"));
+  try {
+    const file = join(dir, "t.jed");
+    const seed = createDatabase(file, { skipFsync: true });
+    const initial = seed.session();
+    initial.execute("CREATE TABLE r(id integer PRIMARY KEY,u uuid,b bytea)");
+    // Both ASCII keys hash to 0x5e4daa9d in the byte slot. The empty
+    // body and NULL also have equal logical payload but distinct keys.
+    initial.execute(`INSERT INTO r SELECT g,md5((g%17)::text)::uuid,
+      CASE g%5 WHEN 1 THEN 'costarring'::bytea WHEN 2 THEN 'liquid'::bytea
+      WHEN 3 THEN ''::bytea WHEN 4 THEN decode('00ff00','hex') END
+      FROM generate_series(1,1000) g`);
+    initial.close();
+    seed.close();
+    const db = openDatabase(file, { skipFsync: true });
+    const typed = db.session({ ...limits, capturePlan: true, capturePaths: true });
+    const spilled = db.session({ ...limits, capturePlan: true, capturePaths: true });
+    spilled.setWorkMem(1024);
+    for (const sql of [
+      "SELECT b,count(*),count(b),sum(id) FROM r GROUP BY b ORDER BY b",
+      "SELECT u,count(*) FROM r GROUP BY u ORDER BY u",
+      "SELECT b,u,id%3,count(b),sum(id) FROM r WHERE id>2 GROUP BY b,u,id%3 HAVING count(*)>1 ORDER BY b,u,id%3",
+    ]) {
+      const observe = (s: typeof typed) => {
+        const rows = s.query(sql, []);
+        const values = [...rows];
+        rows.close();
+        return { values, ...rows.stats };
+      };
+      const a = observe(typed);
+      const b = observe(spilled);
+      assert.equal(a.paths.find((p) => p.path === "group/typed")?.materializedRows, 0n, sql);
+      assert.ok(!a.paths.some((p) => p.path.startsWith("fallback/")), sql);
+      assert.ok(
+        b.paths.some((p) => p.path === "fallback/group"),
+        sql,
+      );
+      assert.deepEqual({ ...a, paths: [] }, { ...b, paths: [] }, sql);
+    }
+    typed.close();
+    spilled.close();
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("typed floating groups agree with the ordinary spill path under both ceilings", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-paths-floats-"));
   try {

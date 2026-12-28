@@ -10127,6 +10127,24 @@ setup_sql = [
   "CREATE TABLE bytea_keys (k bytea PRIMARY KEY, v bigint, b bytea, grp bytea)",
   "INSERT INTO bytea_keys SELECT decode(md5(g::text), 'hex'), g * 3, decode(md5((g * 7919 % 100000)::text || 'b'), 'hex'), ('grp' || (g % 1000)::text)::bytea FROM generate_series(0, 99999) AS g"
 ]
+
+[[bench]]
+name = "byte_key_group_mixed"
+description = "Group nullable fixed and variable byte keys with a filtered input and an integer measure"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(n), max(s) FROM (SELECT u, b, count(b) AS n, sum(v) AS s FROM byte_groups WHERE v >= 0 GROUP BY u, b) AS grouped"
+warmup = 4
+iterations = 100
+seed = 4537
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS byte_groups",
+  "CREATE TABLE byte_groups (id bigint PRIMARY KEY, u uuid, b bytea, v integer)",
+  "INSERT INTO byte_groups SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE md5((g % 61)::text)::uuid END, CASE WHEN g % 13 = 0 THEN NULL ELSE decode(md5((g % 7)::text), 'hex') END, (g % 17 - 4)::integer FROM generate_series(0, 32767) AS g"
+]
+
 [[bench]]
 name = "bytea_hash_join"
 description = "100k rows equijoined to a 1000-row table on a bytea"

@@ -711,6 +711,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   **integer_beyond** compares an `i16` or `i32` key with values around and beyond its type's
   range ([indexes.md §5.1](indexes.md)), as a literal or a join's other side, against the same test
   over an `i64` sum that no index serves.
+  **leaf_byte_group** checks grouping on nullable fixed and variable byte
+  bodies, singly and in tuples, against an aggregate with a true FILTER
+  and independently grouped results. Include arbitrary bytes, keys across
+  leaf boundaries, and hand-over under small work memory.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

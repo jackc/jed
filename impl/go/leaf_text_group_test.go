@@ -105,6 +105,66 @@ func TestLeafTextGroupBudgets(t *testing.T) {
 	laneSweepLifetime(t, s, "SELECT k,count(k),sum(n) FROM r WHERE n > 0 GROUP BY k", 13907)
 }
 
+// A class rule can give a variable-size type fixed storage and vice
+// versa. A fixed slot must be backed by the full body and null bitmap.
+func TestLeafBinaryGroupLayout(t *testing.T) {
+	fixed := hostUseColType(byteaHostType, layoutClasses[layoutBytes].code, 3)
+	variable := hostUseColType(uuidHostType, layoutClasses[layoutVarbytes].code, 0)
+	if groupSpanSize(3, &fixed) != 3 || groupSpanSize(16, &variable) != 0 {
+		t.Fatal("physical width changed logical group payload")
+	}
+	l := paxLeaf{n: 2, regions: []paxRegion{{width: 3, bitmap: []byte{0x40}, body: []byte{0, 0xff, 1, 0, 0xff, 1}}}}
+	r := &l.regions[0]
+	if !l.groupSpans(0, &fixed) || string(groupSpanAt(r, 0, 0)) != "\x00\xff\x01" || groupSpanAt(r, 1, 0) != nil {
+		t.Fatal("invalid fixed byte spans")
+	}
+	r.codes = []byte{0, 1}
+	if l.groupSpans(0, &fixed) {
+		t.Fatal("dictionary accepted as fixed slots")
+	}
+	r.codes, r.body = nil, r.body[:5]
+	if l.groupSpans(0, &fixed) {
+		t.Fatal("truncated fixed body accepted")
+	}
+}
+
+// Exercise the packed prefix, a record-only overflow page, and a spill
+// during admission of a new key. The record index must see the same byte
+// bodies, including NULL, empty and non-UTF-8 keys, as the packed index.
+func TestLeafBinaryGroupBudgets(t *testing.T) {
+	t.Parallel()
+	s := laneSession(t, "byte-group.jed", []string{
+		"CREATE TABLE r (id i32 PRIMARY KEY, a uuid, b bytea, n i32)",
+		"INSERT INTO r SELECT g, CASE WHEN g%7=0 THEN NULL ELSE md5((g%3)::text)::uuid END, CASE WHEN g%5=0 THEN NULL WHEN g%3=0 THEN ''::bytea ELSE decode('00ff','hex') END, g%7 FROM generate_series(1,1100) g",
+		"UPDATE r SET b=repeat('X',20000)::bytea WHERE id=700",
+	})
+	// Only the variable body adds payload at the handover boundary.
+	entry := int(laneGroupBaseBytes([]aggSpec{{plan: planCountStar}}, zoneRef{}))
+	for _, tc := range []struct {
+		sql   string
+		limit int
+	}{
+		{"SELECT a,count(*) FROM r GROUP BY a ORDER BY a", 4 * entry},
+		{"SELECT b,count(*) FROM r WHERE id<400 GROUP BY b ORDER BY b", 3*entry + 2},
+	} {
+		for _, budget := range []int{tc.limit - 1, tc.limit} {
+			s.setWorkMemRaw(budget)
+			before := s.engine.session.lane.handovers
+			laneCheck(t, s, tc.sql)
+			if spilled := s.engine.session.lane.handovers > before; spilled != (budget < tc.limit) {
+				t.Fatalf("%s work_mem=%d spill=%v", tc.sql, budget, spilled)
+			}
+		}
+	}
+	s.setWorkMemRaw(defaultWorkMem)
+	for _, q := range []string{
+		"SELECT b,count(b),sum(n) FROM r GROUP BY b ORDER BY b",
+		"SELECT a,b,n,count(*),count(a),count(b) FROM r GROUP BY a,b,n ORDER BY a,b,n",
+	} {
+		laneCheckUnderBudgets(t, s, q)
+	}
+}
+
 // Simulate equal hashes, including a cluster that wraps at every growth.
 // Scratch mutation must not alter either the index or the final key vector.
 func TestLeafTextGroupCollisions(t *testing.T) {

@@ -157,7 +157,7 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 		if p.reuse.skipFold(i) || p.extrema != nil && p.extrema.handles(i) {
 			continue
 		}
-		if spec.plan == planCountStar || spec.plan == planCount && leafTextKey(&p.types[spec.operand.index]) {
+		if spec.plan == planCountStar || spec.plan == planCount && leafSpanKey(&p.types[spec.operand.index]) {
 			slot := -1
 			if spec.plan == planCount {
 				slot = 0

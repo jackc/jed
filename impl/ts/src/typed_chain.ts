@@ -1,5 +1,6 @@
 // One typed fold for packed leaves and independent owned CTE readers.
 import { cancellationCheckpoint } from "./cancel.ts";
+import { byteGroupColumn } from "./catalog.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS, MEMORY_ROW, MEMORY_VALUE } from "./costs.ts";
 import { EngineError } from "./errors.ts";
@@ -34,7 +35,7 @@ import { floatTotalCmp, decimalValue, intValue, nullValue, textValue } from "./v
 import { isDecimal, isText, isBool, isFloat, isInteger, minOf, maxOf } from "./types.ts";
 import { bindPredicate, bindSubstringKey, chargeText, TextSlot } from "./pipeline_text.ts";
 import { bindIntegerGroups, bindIntegerSeries, bindNumericSlots } from "./integer_groups.ts";
-import { GroupIndex } from "./typed_group_keys.ts";
+import { ByteGroupSlot, GroupIndex } from "./typed_group_keys.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
 
 export type BatchWork = { units: bigint; decimal: number };
@@ -52,7 +53,7 @@ export type GroupFold =
       kind: "integer";
       op: "countStar" | "count" | "sumInt" | "min" | "max";
       c: number;
-      lane?: TextSlot;
+      lane?: TextSlot | ByteGroupSlot;
       slot?: DecimalSlot;
       word?: Word;
       values: Float64Array;
@@ -153,7 +154,7 @@ function integerTest(filter: RExpr, inputs: IntegerInputs, slots: Slots | undefi
 
 // Group keys occupy the leading slots. A final operand projection can read
 // either a leaf or the slots produced by the last inline stage.
-type Field = { expr: RExpr; exact: boolean };
+type Field = { expr: RExpr; exact: boolean; body?: ByteGroupSlot };
 
 function decimalOperand(expr: RExpr, store: TableStore | null, prior: DecimalSlots) {
   if (expr.kind === "column") {
@@ -190,7 +191,9 @@ function aggregateFields(plan: SelectPlan, store: TableStore | null, prior: Deci
       key >= width ? plan.groupExprs[key - width] : { kind: "column", index: key };
     if (!keyExpr) return null;
     const exact = decimalOperand(keyExpr, store, prior);
-    fields.push({ expr: keyExpr, exact });
+    const t = store?.columnTypes()[key];
+    const body = byteGroupColumn(t) ? new ByteGroupSlot(key, t.host, t.hostWidth ?? 0) : undefined;
+    fields.push({ expr: keyExpr, exact, body });
     if (keyExpr.kind === "column")
       (exact ? decimals : columns).set(keyExpr.index, fields.length - 1);
   }
@@ -341,7 +344,7 @@ function bindProject(
     }
     const slot = expr.kind === "column" ? text[expr.index] : undefined;
     aliases.push(slot);
-    if (slot) {
+    if (slot || direct?.[c]?.body) {
       cols.push(null);
       continue;
     }
@@ -723,12 +726,23 @@ export function* typedChainSteps(
   const mask = leaf.relMasks[0]!;
   const variable = base?.store.anySpillableTouched(mask);
   const dynamic: BatchWork = { units: 0n, decimal: 0 };
-  const { reads, text: sourceText } = textInputs("store" in source ? source.store : null, mask);
-  // TextSlot.read validates all touched text before the filter and
-  // declines non-bare spans. Only other variable inputs can add units
+  const { reads: textReads, text: sourceText } = textInputs(
+    "store" in source ? source.store : null,
+    mask,
+  );
+  const reads: (TextSlot | ByteGroupSlot)[] = textReads;
+  if (direct) {
+    for (const { body } of direct.fields) if (body) reads.push(body);
+  }
+  // Span readers validate touched columns before the filter and
+  // decline non-bare spans. Only other variable inputs can add units
   // on a packed leaf. Decoded rows still use the full mask.
-  const checkUnits =
-    variable && base!.store.anySpillableTouched(mask.map((used, i) => used && !sourceText[i]));
+  let checkUnits = false;
+  if (variable) {
+    const other = mask.slice();
+    for (const r of reads) other[r.col] = false;
+    checkUnits = base!.store.anySpillableTouched(other);
+  }
   let text = sourceText;
   const data = "data" in source ? source.data : null;
   const input: Slots | undefined = data
@@ -836,7 +850,7 @@ export function* typedChainSteps(
   if (!residual) return null;
   const { pass, testCost } = residual;
   const keys = aggregate ? plan.groupKeys.map((_, i) => i) : plan.groupKeys;
-  const groups = new GroupIndex(keys, values, decimal, text, words);
+  const groups = new GroupIndex(keys, values, decimal, text, words, direct?.fields);
   const totals = new Map<DecimalSlot, DecimalTotals>();
   const floatTotals = new Map<Word, FloatTotals>();
   const folds: GroupFold[] = [];
@@ -854,6 +868,8 @@ export function* typedChainSteps(
     if (c === undefined) return null;
     const slot = decimal[c];
     const lane = text[c];
+    const body = direct?.fields[c]?.body;
+    if (body && op !== "count") return null;
     const word = words[c];
     if (
       word &&
@@ -871,7 +887,15 @@ export function* typedChainSteps(
       op === "count" ||
       (!word && !lane && !slot && (op === "sumInt" || op === "min" || op === "max"))
     ) {
-      folds.push({ kind: "integer", op, c, lane, slot, word, values: new Float64Array(0) });
+      folds.push({
+        kind: "integer",
+        op,
+        c,
+        lane: lane ?? body,
+        slot,
+        word,
+        values: new Float64Array(0),
+      });
     } else if (slot && !spec.collation && (op === "min" || op === "max")) {
       folds.push({ kind: "extremum", slot, min: op === "min", values: [], payload: 0 });
     } else if (slot && (op === "sumDecimal" || op === "avg")) {
