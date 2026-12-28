@@ -8921,7 +8921,12 @@ fn build_pk_equality_prefix(
                 return PkEqualityPrefix::Empty;
             }
         }
-        p.extend_from_slice(&agreed.expect("PK equality member has a source"));
+        let key = agreed.expect("PK equality member has a source");
+        if p.is_empty() {
+            p = key;
+        } else {
+            p.extend_from_slice(&key);
+        }
     }
     PkEqualityPrefix::Exact(p)
 }
@@ -9057,10 +9062,9 @@ pub(crate) fn build_index_bound(
             }
         }
         // The column's §2.16 present slot (a DESC key inverts its body).
-        ec.order.push_present(
-            &mut p,
-            &agreed.expect("an equality column has at least one source"),
-        );
+        let key = agreed.expect("an equality column has at least one source");
+        p.reserve(1 + key.len());
+        ec.order.push_present(&mut p, &key);
     }
     if ib.endpoint.is_some() {
         return Some((
@@ -9073,17 +9077,14 @@ pub(crate) fn build_index_bound(
     }
     let Some(rng) = &ib.range else {
         // Pure equality prefix: [P, byte-successor(P)).
+        let len = p.len();
         let b = KeyBound {
-            lo: Some(p.clone()),
-            lo_inc: true,
             hi: prefix_successor(&p),
             hi_inc: false,
+            lo: Some(p),
+            lo_inc: true,
         };
-        return if bound_empty(&b) {
-            None
-        } else {
-            Some((b, p.len()))
-        };
+        return Some((b, len));
     };
     // Equality prefix P + a range on the next column: the present region of that column's slot
     // `[P‖tag, P‖tag+1)` (the order's NULL byte sits outside it — a range is never true for NULL),

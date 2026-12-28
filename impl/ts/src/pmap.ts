@@ -989,7 +989,13 @@ export function unboundedBound(): KeyBound {
 // equal. A point descent charges one index_fetch (cost.md §3 "index_fetch"); a range — merged
 // adjacent points or a composite prefix [p, succ(p)) included — charges none.
 export function isPointBound(b: KeyBound): boolean {
-  return b.loInc && b.hiInc && b.lo !== null && b.hi !== null && compareBytes(b.lo, b.hi) === 0;
+  return (
+    b.loInc &&
+    b.hiInc &&
+    b.lo !== null &&
+    b.hi !== null &&
+    (b.lo === b.hi || compareBytes(b.lo, b.hi) === 0)
+  );
 }
 
 // lowerBoundGT / lowerBoundGE: the first index whose key is > / ≥ `key` — the binary-search
@@ -1027,6 +1033,13 @@ function lowerBoundGE(keys: Uint8Array[], key: Uint8Array): number {
 // from resident separators WITHOUT faulting an OnDisk leaf.
 function childWindow(b: KeyBound, n: PNode): [number, number] {
   const first = b.lo === null ? 0 : lowerBoundGT(n.keys, b.lo);
+  // Most equality probes stay in this child. An inclusive endpoint
+  // equal to its upper separator must also visit the next child.
+  if (first === n.keys.length) return [first, first];
+  if (b.lo && b.hi) {
+    const cmp = compareBytes(n.keys[first]!, b.hi);
+    if (cmp > 0 || (cmp === 0 && !b.hiInc)) return [first, first];
+  }
   const last =
     b.hi === null
       ? n.keys.length
@@ -1040,21 +1053,25 @@ function childWindow(b: KeyBound, n: PNode): [number, number] {
 // lie within the bound — the binary-searched equivalent of testing containment per key, honoring
 // the endpoint inclusivity flags. Applies only at leaves (interior nodes carry no records, v24).
 function entryWindow(b: KeyBound, n: PNode): [number, number] {
-  const lowerBound = (key: Uint8Array, greater: boolean): number => {
-    let lo = 0;
-    let hi = nodeLen(n);
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      const c = compareKeyAt(n, mid, key);
-      if (c < 0 || (greater && c === 0)) lo = mid + 1;
-      else hi = mid;
+  let first = 0;
+  if (b.lo) {
+    const hit = search(n, b.lo);
+    first = hit.index + (hit.found && !b.loInc ? 1 : 0);
+  }
+  const end = nodeLen(n);
+  if (b.hi) {
+    // Empty and single-entry ranges need no second search. For longer
+    // runs search compares a packed leaf's shared prefix only once.
+    for (let i = first; i < end && i < first + 2; i++) {
+      const cmp = compareKeyAt(n, i, b.hi);
+      if (cmp > 0 || (cmp === 0 && !b.hiInc)) return [first, i];
     }
-    return lo;
-  };
-  const first = b.lo === null ? 0 : lowerBound(b.lo, !b.loInc);
-  let last = b.hi === null ? nodeLen(n) : lowerBound(b.hi, b.hiInc);
-  if (last < first) last = first;
-  return [first, last];
+    if (end - first > 2) {
+      const hit = search(n, b.hi);
+      return [first, hit.index + (hit.found && b.hiInc ? 1 : 0)];
+    }
+  }
+  return [first, end];
 }
 
 // search binary-searches a LEAF's keys: found ⇒ keys[index] === key, else index is the insertion slot.

@@ -1,6 +1,6 @@
 # A secondary B-tree supplies matches in storage-key order. A candidate
 # with a missing, NULL or rejected target must not end the search.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.offset, query.qualified_column, query.table_alias, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.set_returning, query.join_inner, query.index_nested_loop, expr.arithmetic, types.i64, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.offset, query.qualified_column, query.table_alias, query.subquery_exists, query.subquery_scalar, query.aggregates, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.set_returning, query.join_inner, query.index_nested_loop, expr.arithmetic, types.i64, types.text, null.three_valued, resource.cost_metering, resource.cost_limit, resource.query_memory
 
 statement ok
 CREATE TABLE parents (id bigint PRIMARY KEY, k bigint, tag text)
@@ -111,3 +111,63 @@ SELECT p.id FROM parents p WHERE p.id>=8 AND NOT EXISTS (SELECT 1 FROM edges e W
 ----
 8
 9
+
+# Parents 1 and 3 share a count and a qualifying joined target. Only
+# parent 1 has a veto. The second query defeats all three prefix seeks.
+query I nosort
+SELECT p.id FROM parents p WHERE (SELECT count(*) FROM edges c WHERE c.pid=p.k)>1
+AND EXISTS (SELECT 1 FROM edges e JOIN targets t ON t.id=e.target WHERE e.pid=p.k AND t.flag<>0)
+AND NOT EXISTS (SELECT 1 FROM edges a WHERE a.pid=p.id AND a.target=1)
+ORDER BY p.id LIMIT 9
+----
+3
+4
+
+query I nosort
+SELECT p.id FROM parents p WHERE (SELECT count(*) FROM edges c WHERE c.pid+1=p.k+1)>1
+AND EXISTS (SELECT 1 FROM edges e JOIN targets t ON t.id=e.target WHERE e.pid+1=p.k+1 AND t.flag<>0)
+AND NOT EXISTS (SELECT 1 FROM edges a WHERE a.pid+1=p.id+1 AND a.target=1)
+ORDER BY p.id LIMIT 9
+----
+3
+4
+
+# A count must include the entire multi-leaf run and stop before key 4.
+statement ok
+INSERT INTO edges SELECT 3,3,'é' FROM generate_series(1,1024) g
+
+query I nosort
+SELECT p.id FROM parents p WHERE (SELECT count(*) FROM edges e WHERE e.pid=p.k)=1537 ORDER BY p.id
+----
+4
+
+query I nosort
+SELECT p.id FROM parents p WHERE (SELECT count(*) FROM edges e WHERE e.pid+1=p.k+1)=1537 ORDER BY p.id
+----
+4
+
+# Revisit target 1 after reading NULL from target 2. Missing and NULL
+# keys must not repeat a prior hit.
+query II nosort
+SELECT p.id,t.flag FROM parents p JOIN targets t ON t.id=p.k ORDER BY p.id
+----
+1
+0
+2
+NULL
+3
+0
+4
+1
+
+query II nosort
+SELECT p.id,t.flag FROM parents p JOIN targets t ON t.id+1=p.k+1 ORDER BY p.id
+----
+1
+0
+2
+NULL
+3
+0
+4
+1

@@ -1123,12 +1123,15 @@ type paramTypes struct {
 	// composite (spec/design/api.md §5) — as the resolved column type the binder coerces into.
 	types []*colType
 	// uncacheable is set during resolution when a node is created that makes the resolved plan
-	// un-reusable across executions: an reSubquery (the uncorrelated-subquery fold rewrites it to a
-	// constant baking in THIS execution's bound params) or a precompiled-regex node (whose one-shot
+	// un-reusable across executions: an uncorrelated subquery (the fold rewrites it to a
+	// per-execution slot) or a precompiled-regex node (whose one-shot
 	// rxCompileCharged cost flag mutates during eval, so a reused plan would under-charge the 2nd+
 	// execute). A prepared statement's plan cache fills only when this stayed false — flagging at the
 	// node's birth is complete regardless of where in the plan tree it lands (spec/design/api.md §2.4).
 	uncacheable bool
+	// Non-nil only during a parameterless prepared SELECT probe. Keep the
+	// identity of every subquery for the post-optimization cache checks.
+	probeBodies []*selectPlan
 	// Dependencies accumulate recursively at operation resolution (index-dependencies.md).
 	// Session timezone, clock, entropy, sequences, session bindings, and runtime text-to-date
 	// inputs make a persisted expression nonimmutable (42P17). This is separate from plan
@@ -1206,6 +1209,7 @@ type paramMark struct {
 	types        []*colType
 	castOperands []castOperandSlot
 	uncacheable  bool
+	probeBodies  []*selectPlan
 	nonimmutable bool
 	attempt      bool
 	lastAttempt  bool
@@ -1227,6 +1231,7 @@ func markProbe(ag *aggCtx, params *paramTypes) probeMark {
 		types:        slices.Clone(params.types),
 		castOperands: slices.Clone(params.castOperands),
 		uncacheable:  params.uncacheable,
+		probeBodies:  params.probeBodies,
 		nonimmutable: params.nonimmutable,
 		attempt:      params.attemptUnsafe,
 		lastAttempt:  params.lastSubqueryAttemptSafe,
@@ -1251,6 +1256,7 @@ func rewindProbe(ag *aggCtx, params *paramTypes, m probeMark) {
 	params.types = slices.Clone(p.types)
 	params.castOperands = slices.Clone(p.castOperands)
 	params.uncacheable = p.uncacheable
+	params.probeBodies = p.probeBodies
 	params.nonimmutable = p.nonimmutable
 	params.attemptUnsafe = p.attempt
 	params.lastSubqueryAttemptSafe = p.lastAttempt
@@ -2095,11 +2101,9 @@ func planSubquery(s *scope, inner queryExpr, ag *aggCtx, params *paramTypes) (qu
 	if !s.allowSubquery {
 		return queryPlan{}, newError(FeatureNotSupported, "subqueries are only supported in a SELECT statement")
 	}
-	// Any subquery makes the enclosing plan un-cacheable: the fold pass rewrites an uncorrelated one
-	// (or an uncorrelated one nested inside a correlated one) into a constant using THIS execution's
-	// bound params (foldUncorrelatedInSelect), so a reused plan would carry another execution's
-	// folded constants. Every subquery form (scalar/EXISTS/IN/quantified) funnels through here.
-	params.uncacheable = true
+	// Every form funnels through here, even in a projection or a nested
+	// expression. Only the prepared SELECT path vets correlated probes.
+	beforeBodies := len(params.probeBodies)
 	// The inner query sees whether THIS level evaluates its row grouped (scope.grouped): a
 	// collecting context plans the subquery over the group row, any other over the input row.
 	savedGrouped, savedKeys := s.grouped, s.groupKeys
@@ -2126,6 +2130,11 @@ func planSubquery(s *scope, inner queryExpr, ag *aggCtx, params *paramTypes) (qu
 	before := nestedRefs()
 	plan, err := s.catalog.planQuery(inner, s, s.ctes, params)
 	plan.readsNestedCTE = nestedRefs() != before
+	if params.probeBodies == nil || plan.sel == nil || len(params.probeBodies) != beforeBodies || plan.readsNestedCTE {
+		params.uncacheable = true
+	} else {
+		params.probeBodies = append(params.probeBodies, plan.sel)
+	}
 	params.lastSubqueryAttemptSafe = !params.attemptUnsafe
 	params.attemptUnsafe = params.attemptUnsafe || outerUnsafe
 	return plan, err

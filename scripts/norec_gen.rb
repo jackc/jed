@@ -1377,6 +1377,7 @@ def gen_correlated(seed)
   end
 
   out = header(seed, CORRELATED_REQ + %w[query.logical_connectives resource.cost_limit ddl.secondary_index
+                                       query.aggregates types.i64
                                        query.join_inner query.index_nested_loop query.limit query.offset maintenance.analyze],
                "correlated-subquery pk pushdown and existence joins")
   stmt(out, "CREATE TABLE o (id i32 PRIMARY KEY, k i32)")
@@ -1440,6 +1441,17 @@ def gen_correlated(seed)
   stmt(out, "CREATE INDEX child_k ON child (k)")
   any_keys = children.filter_map { |_, k, _| k }
   joined = children.filter_map { |id, k, _| k if inr_by_id[id]&.positive? }
+  # Repeated keys give the same count but the anti-probe uses the outer
+  # ID independently. NULL and absent keys must each produce a zero count.
+  counts = any_keys.tally
+  empty = (o + parents).filter_map { |id, k| id.to_s unless counts.key?(k) }
+  busy = (o + parents).filter_map { |id, k| id.to_s if counts.fetch(k, 0) > 2 && !counts.key?(id) }
+  ["", " + 1"].each do |wrap|
+    total = "(SELECT count(*) FROM child WHERE child.k#{wrap} = o.k#{wrap})"
+    veto = "NOT EXISTS (SELECT 1 FROM child WHERE child.k#{wrap} = o.id#{wrap})"
+    q(out, "I", "SELECT o.id FROM o WHERE #{total} = 0 ORDER BY o.id", empty)
+    q(out, "I", "SELECT o.id FROM o WHERE #{total} > 2 AND #{veto} ORDER BY o.id LIMIT 48", busy)
+  end
   [["child", "", any_keys], ["child JOIN inr ON child.id = inr.id", " AND inr.v > 0", joined]].each do |src, test, hits|
     ["EXISTS", "NOT EXISTS"].each do |predicate|
       expected = (o + parents).filter_map { |id, k| id.to_s if hits.include?(k) == (predicate == "EXISTS") }

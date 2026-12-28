@@ -2158,7 +2158,7 @@ impl KeyBound {
     /// separator lies right), so child `i` is pruned iff `sep[i] ≤ lo` (entirely at/below lo) or
     /// `sep[i−1]` is at/above hi — `> hi` for an inclusive hi (a child whose low separator equals
     /// `hi` can still hold `hi` itself), `≥ hi` for an exclusive one. The separators are sorted, so
-    /// the surviving children are contiguous and both edges binary-search. `range_entries`
+    /// the surviving children are contiguous. `range_entries`
     /// (descends) and `overlap_node_count` (counts) window identically, so they visit the SAME node
     /// set — the §8 determinism the `page_read` cost depends on — decided from resident separators
     /// WITHOUT faulting an OnDisk leaf.
@@ -2167,45 +2167,45 @@ impl KeyBound {
             None => 0,
             Some(lo) => node.keys.partition_point(|k| k.as_slice() <= lo.as_slice()),
         };
-        let last = match &self.hi {
-            None => node.keys.len(),
-            Some(hi) if self.hi_inc => node.keys.partition_point(|k| k.as_slice() <= hi.as_slice()),
-            Some(hi) => node.keys.partition_point(|k| k.as_slice() < hi.as_slice()),
+        let Some(hi) = &self.hi else {
+            return (first, node.keys.len());
         };
-        (first, last.max(first))
+        // Most probes stay in one child. Only search beyond it if the
+        // separator to its right can itself be in range.
+        let inside = |k: &Vec<u8>| k < hi || (self.hi_inc && k == hi);
+        let tail = &node.keys[first..];
+        if tail.first().is_none_or(|k| !inside(k)) {
+            return (first, first);
+        }
+        (first, first + 1 + tail[1..].partition_point(inside))
     }
 
     /// The contiguous half-open window `[first .. last)` of a **leaf**'s record indices whose keys
     /// lie within the bound — the binary-searched equivalent of testing `contains` per key,
     /// honoring the endpoint inclusivity flags.
     fn entry_window(&self, node: &Node) -> (usize, usize) {
-        let lower_bound = |key: &[u8], inclusive: bool| {
-            let mut lo = 0usize;
-            let mut hi = node.len();
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                let before = if inclusive {
-                    node.cmp_key_at(mid, key).is_lt()
-                } else {
-                    node.cmp_key_at(mid, key).is_le()
-                };
-                if before {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
+        // Packed leaves compare their shared prefix once per search.
+        let edge = |key: &[u8], after: bool| match node.search(key) {
+            Ok(i) => i + usize::from(after),
+            Err(i) => i,
+        };
+        let first = self.lo.as_ref().map_or(0, |lo| edge(lo, !self.lo_inc));
+        let Some(hi) = &self.hi else {
+            return (first, node.len());
+        };
+        // A miss or single hit needs no second binary search.
+        for i in first..node.len().min(first + 2) {
+            let cmp = node.cmp_key_at(i, hi);
+            if !cmp.is_lt() {
+                return (first, i + usize::from(cmp.is_eq() && self.hi_inc));
             }
-            lo
+        }
+        let last = if first + 2 >= node.len() {
+            node.len()
+        } else {
+            edge(hi, self.hi_inc)
         };
-        let first = match &self.lo {
-            None => 0,
-            Some(lo) => lower_bound(lo, self.lo_inc),
-        };
-        let last = match &self.hi {
-            None => node.len(),
-            Some(hi) => lower_bound(hi, !self.hi_inc),
-        };
-        (first, last.max(first))
+        (first, last)
     }
 }
 

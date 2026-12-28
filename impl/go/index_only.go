@@ -82,6 +82,19 @@ func (ib *indexBoundPlan) gatherKey(entry []byte, prefix, width int) []byte {
 	return indexEntryRowKey(entry, prefix, ib.suffix)
 }
 
+// When the complete fixed-width storage key falls in the unshared
+// tail, borrow it without rebuilding the leading indexed value.
+func (ib *indexBoundPlan) packedRowKey(leaf *pnode, i, prefix, width int) []byte {
+	if width > 0 && leaf.packed != nil {
+		d := leaf.packed.dirs
+		tail := d.suffix(i)
+		if len(tail) >= width && len(tail)+len(d.keyPrefix) >= prefix+len(ib.suffix)+width {
+			return tail[len(tail)-width:]
+		}
+	}
+	return nil
+}
+
 // Reuse a previous leaf only after an exact key match, within a single
 // index walk on one snapshot. Every entry pays the logical descent.
 func (m *pMap) indexSlots(src leafSource) func([]byte) (*pnode, int, error) {
@@ -209,16 +222,7 @@ func (db *engine) execIndexAggregate(p *selectPlan, ib *indexBoundPlan, env *eva
 				stop := min(start+32, last)
 				var work int64
 				for i := start; i < stop; i++ {
-					// The complete storage key often lies in the unshared
-					// tail. Avoid rebuilding the leading indexed value.
-					var key []byte
-					if width > 0 && leaf.packed != nil {
-						d := leaf.packed.dirs
-						tail := d.suffix(i)
-						if len(tail) >= width && len(tail)+len(d.keyPrefix) >= prefix+len(ib.suffix)+width {
-							key = tail[len(tail)-width:]
-						}
-					}
+					key := ib.packedRowKey(leaf, i, prefix, width)
 					if key == nil {
 						key = ib.gatherKey(keys.at(leaf, i, first, last, false), prefix, width)
 					}

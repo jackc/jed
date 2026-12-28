@@ -858,6 +858,7 @@ import {
   colIsNull,
   compareBytes,
   isPointBound,
+  keyAt,
   keyChunker,
   unboundedBound,
 } from "./pmap.ts";
@@ -18431,7 +18432,7 @@ export class Engine {
   // equal values), and return them with the scan's up-front units (pages, slabs) — the
   // index-tree nodes overlapping the prefix range plus, per admitted entry, the
   // table-tree nodes of that row's point lookup and its touched-column decompress slabs.
-  // The caller feeds the rows through the same scanSource as any bounded scan (page_read
+  // The caller charges the rows like any bounded scan (page_read
   // block + per-row storage_row_read). A provably empty bound (NULL / contradictory
   // equalities / out-of-range) returns nothing and charges nothing.
   indexBoundRows(
@@ -25608,7 +25609,6 @@ export class Engine {
           fill.holder.withPlan = {
             core: fill.core,
             inputs,
-            producer,
             plan: {
               kind: "with",
               bindings,
@@ -32767,7 +32767,7 @@ export class Engine {
     // relation has the same exact identity/generation/name/revision tuple. Resolving those tuples also
     // rejects a temp shadow or a missing/replaced attachment. Reuse the finalized param types — no
     // param-type walk — and, for a value-blind statement, the resolved plan: no planQuery, no fold. A
-    // cached plan carries no subquery to fold (planCacheable rejected any), so the shared plan is
+    // cached plan carries no subquery to fold (only immutable correlated probes), so the shared plan is
     // never mutated; params are still bound per execute. A parameter-sensitive statement
     // (estimator.md §6.1) takes its custom plan: from the memo for a binding planned before, else
     // planned once with the values.
@@ -32775,7 +32775,7 @@ export class Engine {
       holder !== null &&
       holder.cache !== null &&
       holder.cache.core === ident &&
-      this.estimatorInputsMatch(holder.cache.sp, holder.cache.inputs)
+      this.estimatorInputsMatch(holder.cache.inputs)
     ) {
       const c = holder.cache;
       const bound = bindParams(params, c.ptys, this.inputZone(), c.plabels);
@@ -32830,6 +32830,7 @@ export class Engine {
     let customReusable = false;
     try {
       ptypes = new ParamTypes();
+      if (holder && params.length === 0 && snap === this.committed) ptypes.scanSubqueries = [];
       const plan = this.planQuery(stmt, null, [], ptypes);
       if (plan.kind !== "select") return null; // set-op / VALUES / WITH — a scan lane does not cover it
       probe = plan;
@@ -32865,24 +32866,20 @@ export class Engine {
       }
       captured = reusable ?? withPlanValues(bound, () => this.captureQuery(sp));
     }
-    // Fold globally-uncorrelated subqueries to constants (at top level every surviving subquery is
-    // uncorrelated) so the per-row eval re-enters nothing — keeping the cursor self-contained. The
+    // Fold globally uncorrelated subqueries into execution-local slots. The
     // fold's own cost was already charged to the shared lifetime gauge by its sub-executions; it is
-    // added to the cursor's reported cost below. A cacheable plan has no subquery, so this is a no-op
+    // added to the cursor's reported cost below. A cacheable plan has no such fold, so this is a no-op
     // (and is skipped on a hit) — cost stays identical.
     const subqueryCost = { value: 0n };
     yield* this.foldUncorrelatedInSelectSteps(sp, bound, EMPTY_CTE_CTX, subqueryCost);
     // Fill only from committed state, so a working transaction can consume an entry whose exact
     // signature matches but can never publish its working revision into the committed cache slot.
     // Also require a reusable plan.
-    const inputs = holder !== null && snap === this.committed && !ptypes.uncacheable ? this.estimatorInputs(probe) : null;
-    if (
-      holder !== null &&
-      snap === this.committed &&
-      !ptypes.uncacheable &&
-      this.planCacheable(probe) &&
-      inputs !== null
-    ) {
+    const inputs =
+      holder && snap === this.committed && !ptypes.uncacheable && this.planCacheable(probe)
+        ? this.estimatorInputs(probe, ptypes.scanSubqueries)
+        : null;
+    if (holder && inputs !== null) {
       holder.cache = {
         captured: reusable,
         core: ident,
@@ -33091,8 +33088,8 @@ export class Engine {
   }
 
   // planCacheable reports whether a resolved scan plan may be memoized on a prepared statement. The
-  // subquery / precompiled-regex exclusion is tracked separately (ParamTypes.uncacheable, set at the
-  // node's birth). Here the relations are vetted: a set-returning / CTE / derived relation carries a
+  // expression exclusions are tracked separately at resolution. Here the relations are vetted:
+  // a set-returning / CTE / derived relation carries a
   // nested plan or generator we do not vet for reuse, and a temp table has no persistent database
   // identity/revision tuple — so a plan referencing any of those is never cached (a point
   // lookup / plain join over persistent base tables has none).
@@ -33135,6 +33132,7 @@ export class Engine {
     const def = snap.tableByKey(table);
     if (!def || def.indexes.some((ix) => ix.timezoneDeps?.dynamic)) return null;
     return {
+      db: rel.db,
       database: snap.estimatorIdentity,
       catGen: snap.catGen,
       table,
@@ -33142,31 +33140,52 @@ export class Engine {
     };
   }
 
-  private estimatorInputs(sp: SelectPlan): EstimatorInputSignature[] | null {
+  private estimatorInputs(sp: SelectPlan, subqueries?: QueryPlan[]): EstimatorInputSignature[] | null {
     const inputs: EstimatorInputSignature[] = [];
     for (const rel of sp.rels) {
       const input = this.estimatorInput(rel);
       if (input === null) return null;
       inputs.push(input);
     }
+    if (!subqueries?.length) return inputs;
+    // Match by identity after folding. A nested body, projection subquery,
+    // init-plan slot or unrecognized predicate will remain unaccounted for.
+    const pending = new Set(subqueries);
+    for (const term of flattenConjuncts(sp.filter)) {
+      const e = term.kind === "not" ? term.operand : term;
+      if (e.kind === "subquery" && e.existence?.kind === "index" && e.attemptSafe) {
+        pending.delete(e.plan);
+      } else if (e.kind === "compare") {
+        for (const arg of [e.lhs, e.rhs]) {
+          if (arg.kind !== "subquery" || arg.subKind !== "scalar" || !arg.attemptSafe) continue;
+          const body = arg.plan;
+          if (body.kind !== "select" || body.rels.length !== 1) continue;
+          const bound = body.phys.relBounds[0];
+          if (bound?.kind === "index" && bound.index.countOnly && queryPlanReferencesOuter(body, 0))
+            pending.delete(body);
+        }
+      }
+    }
+    if (pending.size > 0) return null;
+    for (const body of subqueries) {
+      if (body.kind !== "select" || !this.planCacheable(body)) return null;
+      const inner = this.estimatorInputs(body);
+      if (!inner) return null;
+      inputs.push(...inner);
+    }
     return inputs;
   }
 
-  private estimatorInputsMatch(sp: SelectPlan, want: EstimatorInputSignature[]): boolean {
-    if (sp.rels.length !== want.length) return false;
-    for (let i = 0; i < sp.rels.length; i++) {
-      const rel = sp.rels[i]!;
-      const expected = want[i]!;
+  private estimatorInputsMatch(want: EstimatorInputSignature[]): boolean {
+    for (const expected of want) {
       let snap: Snapshot | null;
-      if (rel.db === undefined) {
+      if (expected.db === undefined) {
         if (this.tempSnap().tableByKey(expected.table) !== undefined) return false;
         snap = this.readSnap();
-      } else if (rel.db === "temp") {
-        return false;
-      } else if (rel.db === "main") {
+      } else if (expected.db === "main") {
         snap = this.readSnap();
       } else {
-        snap = this.attachReadSnap(rel.db) ?? null;
+        snap = this.attachReadSnap(expected.db) ?? null;
       }
       if (
         snap === null ||
@@ -33210,7 +33229,7 @@ export class Engine {
     const eligible = stmt.kind === "with" && params.length === 0 ? holder : null;
     const entry = eligible?.withPlan;
     const hit =
-      entry?.core === core && this.estimatorInputsMatch(entry.producer, entry.inputs)
+      entry?.core === core && this.estimatorInputsMatch(entry.inputs)
         ? entry.plan
         : null;
     const fill =
@@ -35596,10 +35615,9 @@ export class Engine {
     buffer: boolean[] | null = null,
   ): Steps<Row[]> {
     const rel = plan.rels[ri]!;
-    const env: EvalEnv = { ...baseEnv, outer };
+    const env = outer === baseEnv.outer ? baseEnv : { ...baseEnv, outer };
     const mask = plan.relMasks[ri]!;
-    // A base table: scan in primary-key order via a scanSource (the page_read block + per-row
-    // storage_row_read accrue inside the generator — cost.md §3). A PK/index bound seeks/ranges
+    // A base table scans in primary-key order. A PK/index bound seeks/ranges
     // instead of a full walk; an empty bound reads nothing.
     const relBound = plan.phys.relINLBounds[ri] ?? plan.phys.relBounds[ri]!;
     if (relBound?.kind === "index" && relBound.index.endpoint === undefined) {
@@ -35741,10 +35759,15 @@ export class Engine {
       } else if (isPointBound(b)) {
         // An exact seek reads at most one slot. Keep the range feed's
         // page and value charges, including descent on a missing key.
-        const point = yield* store.getWithUnitsSteps(b.lo!, mask);
-        rows = point.row === undefined ? [] : [point.row];
-        nodeCount = point.pages;
-        slabs = point.slabs;
+        const { leaf, index, nodes } = yield* store.pointSlotSteps(b.lo!);
+        nodeCount = nodes;
+        rows = leaf ? [indexedRowAt(leaf, index, mask)] : [];
+        if (leaf && store.anySpillableTouched(mask)) {
+          const units = { pages: 0, decompress: 0 };
+          store.laneScanUnits(leaf, index, mask, units);
+          nodeCount += units.pages;
+          slabs = units.decompress;
+        }
         fetches = store.descentFetches();
         meter.paths?.record("scan/point", rows.length);
       } else {
@@ -35806,15 +35829,24 @@ export class Engine {
     // The relation's pushed WHERE conjuncts (planner.md §3.2) run on each admitted row, after its
     // storage_row_read and before it is admitted to the join: a failing row never enters it.
     const pushed = pushedFilter(plan, ri).local;
-    const tableRows: Row[] = [];
-    for (const row of scanSource(rows, nodeCount, meter)) {
+    // Compact the owned relation buffer in place. A repeated point
+    // lookup needs neither a second result array nor a scan generator.
+    meter.charge(COSTS.pageRead * BigInt(nodeCount));
+    let kept = 0;
+    for (const row of rows) {
+      meter.guard();
+      meter.charge(COSTS.storageRowRead);
       if (shouldCooperate()) yield COOPERATE;
-      if (pushed !== null && !(yield* evalFilterSteps(pushed, row, env, meter))) continue;
+      if (pushed !== null) {
+        const keep = evalFilterMaybeSteps(pushed, row, env, meter);
+        if (!(isPendingEval(keep) ? yield* keep : keep)) continue;
+      }
       meter.admitRowMasked(row, mask); // a materialized relation row (memory.md §5.1)
-      tableRows.push(row);
+      rows[kept++] = row;
     }
-    if (this.explainActualProfile) this.observeScan(rel, tableRows.length, rows.length);
-    return tableRows;
+    if (this.explainActualProfile) this.observeScan(rel, kept, rows.length);
+    rows.length = kept;
+    return rows;
   }
 
   private execSelectPlan(
@@ -36168,7 +36200,7 @@ export class Engine {
         throw error;
       }
     }
-    // Charge the scan cost block identically to materializeRel + scanSource: page_read × (nodes + chain
+    // Charge the scan cost block identically to materializeRel: page_read × (nodes + chain
     // pages), value_decompress × slabs, storage_row_read × rowCount. On the unmetered lane (the caller
     // gates) this bulk charge reproduces the per-row accrual (guard is a no-op); the filter's
     // operator_eval was charged per scanned record inside the walk.
@@ -38938,7 +38970,7 @@ export class Engine {
         const snap = this.relationSnap(rel.db, rel.tableName);
         const store = snap.indexStore(ib.nameKey);
         const table = snap.store(rel.tableName);
-        const locate = table.indexSlots();
+        const locate = ib.countOnly ? null : table.indexSlots();
         const width = table.leafKeyLen();
         const fetch = BigInt(table.height()) * COSTS.pageRead + COSTS.indexFetch;
         const readKey = keyChunker(false);
@@ -38972,7 +39004,7 @@ export class Engine {
                   if (!pk) throw engineError("data_corrupted", "invalid index entry");
                   let hit = hints?.lookup(pk);
                   if (!hit) {
-                    hit = yield* locate(pk);
+                    hit = yield* locate!(pk);
                     hints?.remember(pk, hit.leaf, hit.index);
                   }
                   // Maintain an exact number until the first wide input or
@@ -39082,8 +39114,8 @@ export class Engine {
     const streamed = yield* this.execSelectFastSteps(plan, env, meter, params, fast);
     if (streamed !== null) return streamed;
 
-    // Materialize each relation once, in primary-key order (base tables drain a scanSource — the
-    // page_read block + per-row storage_row_read accrue inside the generator, cost.md §3). The nested
+    // Materialize each relation once in primary-key order. Charge base tables
+    // the page_read block and per-row storage_row_read (cost.md §3). The nested
     // loop re-reads from these in-memory buffers, which are not stores and charge nothing. A
     // CORRELATED LATERAL relation (§44) depends on the left-hand row, so it cannot be materialized up
     // front — an empty placeholder holds its slot and the join loop re-materializes it per left row.
@@ -40132,15 +40164,26 @@ export class Engine {
       const localEnv: EvalEnv = { ...env, outer: [], hostBatch: undefined, existenceSets: undefined };
       const units = yield* store.overlapScanUnitsSteps(bound, mask);
       m.charge(COSTS.pageRead * BigInt(units.pages) + COSTS.valueDecompress * BigInt(units.slabs));
-      yield* store.scanRangeSteps(bound, function* (_key, raw) {
-        if (shouldCooperate()) yield COOPERATE;
-        m.guard();
-        m.charge(COSTS.storageRowRead);
-        const input = yield* store.resolveColumnsSteps(raw, mask);
-        if (join.filter && !(yield* evalFilterSteps(join.filter, input, localEnv, m))) return true;
-        const tuple = yield* existenceTuple(join, input, true, m);
-        if (tuple) m.costFirst(() => seen.insert(distinctRowKey(tuple), tuple));
-        return true;
+      // The set retains the key tuple, never its source row. Reuse one
+      // row for this build and decode only its key and predicate slots.
+      const input = new Array<Value>(mask.length).fill(nullValue());
+      const columns: number[] = [];
+      for (let c = 0; c < mask.length; c++) if (mask[c]) columns.push(c);
+      yield* store.foldLeavesMaskedSteps(bound, function* (leaf, first, last) {
+        for (let i = first; i <= last; i++) {
+          if (shouldCooperate()) yield COOPERATE;
+          m.guard();
+          m.charge(COSTS.storageRowRead);
+          for (const c of columns) {
+            input[c] = colAtNow(leaf, i, c) ?? (yield* readLeafColumnSteps(leaf, i, c));
+          }
+          if (join.filter) {
+            const keep = evalFilterMaybeSteps(join.filter, input, localEnv, m);
+            if (!(isPendingEval(keep) ? yield* keep : keep)) continue;
+          }
+          const tuple = yield* existenceTuple(join, input, true, m);
+          if (tuple) m.costFirst(() => seen.insert(distinctRowKey(tuple), tuple));
+        }
       });
     }
     const probe = yield* existenceTuple(join, row, false, m);
@@ -40168,32 +40211,49 @@ export class Engine {
     const tree = snap.indexStore(index.nameKey);
     const store = join.only ? null : snap.store(driver.tableName);
     const lookup = target ? this.relationSnap(second.db, second.tableName).store(second.tableName) : null;
-    const local: EvalEnv = { ...env, outer: [], hostBatch: undefined, existenceSets: undefined };
     m.charge(COSTS.pageRead * BigInt(tree.height()));
-    let found = false;
-    yield* tree.scanRangeSteps(built.bound, function* (entry) {
-      if (shouldCooperate()) yield COOPERATE;
-      m.guard();
-      m.charge(COSTS.storageRowRead);
-      if (store) {
-        const key = indexEntryRowKey(entry, built.prefixLen, index.suffix);
-        if (!key) throw engineError("data_corrupted", "invalid index entry");
-        let input = yield* existencePoint(store, key, inner.relMasks[0]!, false, m);
-        if (!input) throw engineError("data_corrupted", "an index entry references a stored row");
-        if (target && lookup) {
-          const point = buildCompletePkPoint(target.pk, env.params, [], input);
-          if (point.kind !== "key") return true;
-          const hit = yield* existencePoint(lookup, point.key, inner.relMasks[1]!, true, m);
-          if (!hit) return true;
-          input = input.concat(hit);
-          if (!(yield* evalFilterSteps(target.on, input, local, m))) return true;
+    // Walk leaf slots directly. An index-only hit never needs the entry
+    // bytes, and fixed-width gathers can borrow the packed key suffix.
+    const cursor = tree.scanRowsStepsIter(built.bound, false);
+    const width = store?.leafKeyLen() ?? 0;
+    const minimum = built.prefixLen + index.suffix.length + width;
+    let local: EvalEnv | undefined;
+    try {
+      for (;;) {
+        const span = yield* cursor.nextLeafSteps();
+        if (!span) return false;
+        const { node, first, last } = span;
+        for (let i = first; i <= last; i++) {
+          if (shouldCooperate()) yield COOPERATE;
+          m.guard();
+          m.charge(COSTS.storageRowRead);
+          if (!store) return true;
+          const key =
+            node.packed?.indexSuffix?.(i, width, minimum) ??
+            gatherKey(keyAt(node, i), built.prefixLen, index.suffix, width);
+          if (!key) throw engineError("data_corrupted", "invalid index entry");
+          let input = yield* existencePoint(store, key, inner.relMasks[0]!, false, m);
+          if (!input) throw engineError("data_corrupted", "an index entry references a stored row");
+          local ??= { ...env, outer: [], hostBatch: undefined, existenceSets: undefined };
+          if (target && lookup) {
+            const point = buildCompletePkPoint(target.pk, env.params, [], input);
+            if (point.kind !== "key") continue;
+            const hit = yield* existencePoint(lookup, point.key, inner.relMasks[1]!, true, m);
+            if (!hit) continue;
+            input = input.concat(hit);
+            const keep = evalFilterMaybeSteps(target.on, input, local, m);
+            if (!(isPendingEval(keep) ? yield* keep : keep)) continue;
+          }
+          if (filter) {
+            const keep = evalFilterMaybeSteps(filter, input, local, m);
+            if (!(isPendingEval(keep) ? yield* keep : keep)) continue;
+          }
+          return true;
         }
-        if (filter && !(yield* evalFilterSteps(filter, input, local, m))) return true;
       }
-      found = true;
-      return false;
-    });
-    return found;
+    } finally {
+      yield* cursor.returnSteps();
+    }
   }
 
   // forceInitPlanSteps runs an uncorrelated subquery on its first use and keeps its result
@@ -40823,27 +40883,6 @@ function stepRowSource(iterator: StepIterator<Row>, meter: Meter): RowSource {
       if (iterator.returnSteps !== undefined) runSync(iterator.returnSteps());
     },
   };
-}
-
-// scanSource streams a base table's already-materialized rows as a pull-based generator — the
-// Volcano seam the streaming + point-lookup work (TODO Phase 6) builds on. The caller decides full
-// scan vs primary-key bound (passing the matching rows + the visited-node count); this generator just
-// charges the pageRead block (one per visited B-tree node — spec/design/cost.md §3 "page_read") once,
-// before the first row, then storageRowRead per row yielded: the same units in the same order as the
-// inline scan loop it replaced. The block fires before any row even for an empty scan (nodeCount 0 ⇒ a
-// no-op charge, driven by the consuming for-of's first next()), so the accrued total never moves. The
-// consumer drains it fully in this slice (no short-circuit), keeping the laziness unobservable and the
-// cost identical to Go/Rust.
-function* scanSource(rows: Row[], nodeCount: number, meter: Meter): Generator<Row> {
-  meter.charge(COSTS.pageRead * BigInt(nodeCount));
-  for (const row of rows) {
-    // Enforce the cost ceiling before pulling the next row (CLAUDE.md §13): a runaway scan (or a
-    // JOIN/correlated re-scan built on this source) stops deterministically once accrued cost
-    // reaches the limit. No-op when unlimited (spec/design/cost.md §6).
-    meter.guard();
-    meter.charge(COSTS.storageRowRead);
-    yield row;
-  }
 }
 
 // ---- Primary-key predicate pushdown (spec/design/cost.md §3 "bounded scan / point lookup") ----
@@ -50806,7 +50845,7 @@ function buildPkEqualityPrefix(
     }
     parts.push(agreed!);
   }
-  return { kind: "exact", key: concatBytes(parts) };
+  return { kind: "exact", key: parts.length === 1 ? parts[0]! : concatBytes(parts) };
 }
 
 // buildKeyBound encodes a PK tuple bound. A complete equality tuple is [P,P], a proper prefix is
@@ -50826,7 +50865,7 @@ export function buildKeyBound(
   if (prefix.kind === "widened") return prefix.bound;
   const p = prefix.key;
   if (bp.eqCols.length === bp.memberCount) {
-    return { lo: p, loInc: true, hi: p.slice(), hiInc: true };
+    return { lo: p, loInc: true, hi: p, hiInc: true };
   }
   const b: KeyBound = {
     lo: p.length === 0 ? null : p.slice(),
@@ -50895,7 +50934,10 @@ export function buildIndexBound(
   outer: Row[],
   left: Row,
 ): { bound: KeyBound; prefixLen: number } | null {
-  const parts: Uint8Array[] = [];
+  // Single-column probes need only one present slot. Avoid splitting it
+  // into a tag and body just to concatenate them again on every call.
+  const parts: Uint8Array[] | null = ib.eqCols.length === 1 ? null : [];
+  let single: Uint8Array | undefined;
   for (const ec of ib.eqCols) {
     // Every equality const-source on this column must encode to ONE agreed value: a NULL is
     // 3VL-never-true, a disagreement (`a = 1 AND a = 2`) is a contradiction, and an out-of-range
@@ -50908,9 +50950,10 @@ export function buildIndexBound(
       else if (!bytesEq(agreed, bk.key)) return null;
     }
     // The column's §2.16 present slot (a DESC key inverts its body).
-    keyOrderPushPresent(parts, ec.order, agreed!);
+    if (parts) keyOrderPushPresent(parts, ec.order, agreed!);
+    else single = keyOrderPresentSlot(ec.order, agreed!);
   }
-  const p = concatBytes(parts);
+  const p = single ?? concatBytes(parts!);
   if (ib.endpoint !== undefined) {
     const present = indexLogicalInterval(unboundedBound(), ib.suffix[0]!.order ?? KEY_ORDER_ASC);
     return { bound: prefixedInterval(p, present), prefixLen: p.length };
@@ -56813,6 +56856,7 @@ export type ScanCache = {
   memo: { key: string; sp: SelectPlan; reuse?: PlanReuse | null }[];
 };
 export type EstimatorInputSignature = {
+  db: string | undefined;
   database: object;
   catGen: bigint;
   table: string;
@@ -56824,7 +56868,6 @@ export type EstimatorInputSignature = {
 type WithCache = {
   core: AttachmentCore | Engine;
   inputs: EstimatorInputSignature[];
-  producer: SelectPlan;
   plan: WithPlan;
 };
 type WithFill = { holder: ScanCacheHolder; core: AttachmentCore | Engine };

@@ -662,7 +662,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   relation's scan (INNER, plus a preserved-side LEFT predicate whose NULL-extension must survive
   the pushdown), defeated by `pk + 0 = K`; **correlated** — a correlated subquery whose inner pk
   equals an outer column (`inr.id = o.k`) bounds the inner re-scan to a per-outer-row seek
-  (through EXISTS / scalar / IN, including a NULL outer key), defeated by `inr.id + 0 = o.k`;
+  (through EXISTS / scalar / IN, including a NULL outer key), defeated by `inr.id + 0 = o.k`.
+  Compare repeated secondary counts and independent anti-probes with both sides
+  shifted by one, including keys with no children.
   **body_fold** — inside a nested `WITH`, an independent scalar subquery alongside a reference to
   a changing local CTE must agree with the independent result supplied as a literal and the
   changing value read directly. **any_array** — mixed-width float `IN` and `= ANY` subqueries

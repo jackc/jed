@@ -73,6 +73,12 @@ at the first qualifying joined row and the first covering index key from
 scanning both prefixes to completion. The COUNT DISTINCT and left-join
 controls retain their ordinary plans.
 
+`indexed_correlated_count` visits 128 parents, repeating 64 keys twice.
+Even keys have 32 children and odd keys have none. Unlike a first-match
+probe, each correlated count consumes the complete secondary prefix.
+Compare the original `issues_busy` workload alongside it. Check both
+fresh and reused executions under the same statement and lifetime ceilings.
+
 `mise run bench:first_match` compares the unchanged joined fixture,
 two pagination variants and four single-table existence predicates
 before and after ANALYZE. The first 20 even IDs require 40 outer

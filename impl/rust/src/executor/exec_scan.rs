@@ -1125,8 +1125,8 @@ impl Engine {
         // relation has the same exact identity/generation/name/revision tuple. Resolving those tuples
         // also rejects a temp shadow or a missing/replaced attachment. Reuse the finalized param
         // types — no param-type walk — and, for a value-blind statement, the resolved plan: no
-        // `plan_query`, no fold. A cached plan carries no subquery to fold (`plan_cacheable`
-        // rejected any), so the shared `Rc` plan is never mutated; params are still bound per
+        // `plan_query`, no fold. A cached plan carries no subquery to fold, so the shared
+        // `Rc` plan is never mutated; params are still bound per
         // execute. A parameter-sensitive statement (estimator.md §6.1) takes its custom plan: from
         // the memo for an exact or proven equivalent binding, else planned with the values.
         if let (Some(cell), Some(core)) = (cache, &self.core) {
@@ -1136,7 +1136,7 @@ impl Engine {
                     // The cached Weak keeps the allocation identity alive.
                     // Comparing addresses needs no strong or weak count update.
                     std::ptr::eq(cp.core.as_ptr(), std::sync::Arc::as_ptr(core))
-                        && self.estimator_inputs_match(&cp.plan, &cp.inputs)
+                        && self.estimator_inputs_match(&cp.inputs)
                 }) {
                     None => None,
                     Some(cp) => {
@@ -1229,8 +1229,12 @@ impl Engine {
         // MISS: plan in a probe frame, bind, and plan again with the values when the probe read one
         // (estimator.md §6.1).
         let mut planning = plan_params::begin();
-        let mut ptypes = ParamTypes::default();
+        let mut ptypes = ParamTypes {
+            probe_subqueries: (cache.is_some() && params.is_empty()).then_some(0),
+            ..ParamTypes::default()
+        };
         let probe = plan_root(&mut ptypes)?;
+        let subqueries = ptypes.probe_subqueries.unwrap_or_default();
         let uncacheable = ptypes.uncacheable;
         let ptys = ptypes.finalize()?;
         let labels = param_labels(ptys.len());
@@ -1275,15 +1279,13 @@ impl Engine {
             && !uncacheable
             && self.plan_cacheable(&probe)
         {
-            self.estimator_inputs(&probe)
+            self.prepared_scan_inputs(&probe, subqueries)
         } else {
             None
         };
-        // Fold globally-uncorrelated subqueries (in the executed plan) to constants (at top level
-        // every surviving subquery is uncorrelated) so the per-row eval re-enters nothing — keeping
-        // the cursor self-contained. The fold's own cost was already charged to the shared lifetime
-        // gauge by its sub-executions; it is added to the cursor's reported cost below. A cacheable
-        // plan has no subquery, so this is a no-op (and is skipped on a hit) — cost stays identical.
+        // The fold's own cost was already charged to the shared lifetime gauge by its
+        // sub-executions and is added to the cursor's reported cost below. On a cacheable
+        // plan this is a no-op: any subqueries are correlated, with no nested folds.
         let mut subquery_cost: i64 = 0;
         let (probe, plan, memo) = match custom {
             None => {
@@ -1553,8 +1555,8 @@ impl Engine {
     }
 
     /// Whether a resolved scan plan may be memoized on a prepared statement (spec/design/api.md §2.4).
-    /// The subquery / precompiled-regex exclusion is tracked separately ([`ParamTypes::uncacheable`],
-    /// set at the node's birth). Here the relations are vetted: a set-returning / CTE / derived
+    /// Subqueries and precompiled regexes are tracked separately during resolution.
+    /// Here the relations are vetted: a set-returning / CTE / derived
     /// relation carries a nested plan or generator we do not vet for reuse, and a temp table has no
     /// persistent database identity/revision tuple — so a plan referencing any of those
     /// is never cached (a point lookup / plain join over persistent base tables has none).
@@ -1599,6 +1601,7 @@ impl Engine {
             return None;
         }
         Some(EstimatorInputSignature {
+            scope: rel.db.clone(),
             database: snap.estimator_identity.clone(),
             cat_gen: snap.cat_gen,
             table: table.clone(),
@@ -1613,16 +1616,64 @@ impl Engine {
             .collect()
     }
 
-    pub(crate) fn estimator_inputs_match(
+    /// Reuse only stateless index probes in direct WHERE conjuncts (api.md §2.4).
+    /// A nested subquery, one in the select list, or a probe we cannot prove safe
+    /// leaves a resolution-time count unmatched and prevents the entire fill.
+    fn prepared_scan_inputs(
         &self,
         sp: &SelectPlan,
-        want: &[EstimatorInputSignature],
-    ) -> bool {
-        if sp.rels.len() != want.len() {
-            return false;
+        mut remaining: usize,
+    ) -> Option<Vec<EstimatorInputSignature>> {
+        let mut inputs = self.estimator_inputs(sp)?;
+        if remaining == 0 {
+            return Some(inputs);
         }
-        sp.rels.iter().zip(want).all(|(rel, want)| {
-            let snap = match rel.db.as_deref() {
+        let mut terms = vec![sp.filter.get()?];
+        while let Some(term) = terms.pop() {
+            let term = match term {
+                RExpr::And(l, r, _) => {
+                    terms.push(r);
+                    terms.push(l);
+                    continue;
+                }
+                RExpr::Not(inner, _) => inner.as_ref(),
+                _ => term,
+            };
+            let operands = match term {
+                RExpr::Compare { lhs, rhs, .. } => [Some(lhs.as_ref()), Some(rhs.as_ref())],
+                _ => [Some(term), None],
+            };
+            for expr in operands.into_iter().flatten() {
+                let RExpr::Subquery { plan, kind, .. } = expr else {
+                    continue;
+                };
+                let QueryPlan::Select(inner) = plan.as_ref() else {
+                    return None;
+                };
+                let indexed = match kind {
+                    SubqueryKind::Exists => inner.phys.existence.as_ref()?.is_indexed(),
+                    SubqueryKind::Scalar => matches!(
+                        inner.phys.rel_bounds.as_slice(),
+                        [Some(ScanBound::Index(ib))] if ib.count_only
+                    ),
+                    _ => false,
+                };
+                if !indexed || !query_plan_references_outer(plan, 0) || !self.plan_cacheable(inner)
+                {
+                    return None;
+                }
+                for rel in &inner.rels {
+                    inputs.push(self.estimator_input(rel)?);
+                }
+                remaining = remaining.checked_sub(1)?;
+            }
+        }
+        (remaining == 0).then_some(inputs)
+    }
+
+    fn estimator_inputs_match(&self, want: &[EstimatorInputSignature]) -> bool {
+        want.iter().all(|want| {
+            let snap = match want.scope.as_deref() {
                 None => {
                     if self.temp_read_snap().table_by_key(&want.table).is_some() {
                         return false;
@@ -1676,8 +1727,7 @@ impl Engine {
                 if let (Some(slot), Some(core), true) = (cache, &self.core, params.is_empty()) {
                     let hit = slot.with.borrow().clone().filter(|c| {
                         std::ptr::eq(c.core.as_ptr(), std::sync::Arc::as_ptr(core))
-                            && expanded_input(&c.plan.body)
-                                .is_some_and(|sp| self.estimator_inputs_match(sp, &c.inputs))
+                            && self.estimator_inputs_match(&c.inputs)
                     });
                     if let Some(hit) = hit {
                         DeferredQuery::CachedWith(hit)
@@ -3139,6 +3189,8 @@ impl Engine {
             }
             let snap = self.relation_snap(rel.db.as_deref(), &rel.table_name);
             let store = snap.store(&rel.table_name);
+            // Only GIN and GiST resolve sibling expressions from the ON list here.
+            let inl = inl && matches!(bound, Some(ScanBound::Gin(_) | ScanBound::Gist(_)));
             let (inl_filters, sibling_columns): (Vec<&RExpr>, Vec<(usize, usize)>) = if inl
                 && plan.phys.join_steps.len() + 1 == plan.rels.len()
                 && plan.phys.relation_order.len() == plan.rels.len()
@@ -3179,18 +3231,28 @@ impl Engine {
             };
             let mut point = false;
             let (mut rows, (node_count, slabs, fetches)) = match bound {
-                Some(ScanBound::Pk(bp)) => match build_key_bound(bp, params, outer, left) {
-                    Some(b) => {
-                        point = self.paths.is_some() && b.is_point();
-                        // Read-only SELECT feed: reconstruct only the touched columns (Track A1) — a Packed
-                        // leaf skips decoding the untouched ones. Cost- and result-identical to the whole-row
-                        // scan for a consumer that reads only the touched set (packed-leaf.md §11).
-                        let (entries, pages, slabs) =
-                            store.range_scan_with_units(&b, &plan.rel_masks[ri])?;
-                        let rows = entries.into_iter().map(|(_, v)| v).collect();
-                        (rows, (pages, slabs, store.point_fetches(&b)))
+                Some(ScanBound::Pk(bp)) => match build_complete_pk_point(bp, params, outer, left) {
+                    CompletePkPoint::Key(key) => {
+                        // A point needs a single descent and only the touched columns.
+                        // Keep the normal resolution, metering and admission below.
+                        point = true;
+                        let (row, pages, slabs) = store.get_with_units_touched(&key, mask)?;
+                        (
+                            row.into_iter().collect(),
+                            (pages, slabs, store.descent_fetches()),
+                        )
                     }
-                    None => (Vec::new(), (0, 0, 0)),
+                    CompletePkPoint::Empty => (Vec::new(), (0, 0, 0)),
+                    CompletePkPoint::NotPoint => {
+                        if let Some(b) = build_key_bound(bp, params, outer, left) {
+                            point = self.paths.is_some() && b.is_point();
+                            let (entries, pages, slabs) = store.range_scan_with_units(&b, mask)?;
+                            let rows = entries.into_iter().map(|(_, v)| v).collect();
+                            (rows, (pages, slabs, store.point_fetches(&b)))
+                        } else {
+                            (Vec::new(), (0, 0, 0))
+                        }
+                    }
                 },
                 Some(ScanBound::Index(ib)) => snap.index_bound_rows(
                     &rel.table_name,

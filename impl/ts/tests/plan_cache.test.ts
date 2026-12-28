@@ -3,7 +3,7 @@
 // invisible to the conformance corpus (which drives the materialized execute path and never reuses a
 // plan), so these per-core tests pin it directly: the cache engages (white-box, via the private
 // holder) and reuse is result/cost-identical (the regex-cost-drift guard); a DDL between executes
-// re-plans (no stale plan served); and a non-cacheable plan (subquery / precompiled regex / temp) is
+// re-plans (no stale plan served); and a non-cacheable plan (folded subquery / precompiled regex / temp) is
 // never cached.
 
 import assert from "node:assert/strict";
@@ -711,6 +711,66 @@ test("plan cache: transaction runs prepared statements", () => {
   assert.deepEqual([...after], [[intValue(200n)]], "the block committed");
   after.close();
   s.close();
+});
+
+test("prepared correlated probes guard every inner table and share only the plan", () => {
+  const db = memDb();
+  const shadow = db.session({});
+  shadow.execute("CREATE TEMP TABLE edges (pid bigint, blocker bigint)");
+  const s = db.session({
+    capturePlan: true,
+    capturePaths: true,
+    maxCost: 1000000n,
+    lifetimeMaxCost: 10000000n,
+  });
+  s.execute("CREATE TABLE tasks (id bigint PRIMARY KEY)");
+  s.execute("CREATE TABLE edges (pid bigint, blocker bigint)");
+  s.execute("CREATE TABLE blocks (id bigint PRIMARY KEY, active bigint)");
+  s.execute("INSERT INTO tasks SELECT g FROM generate_series(1,16) AS g");
+  s.execute("INSERT INTO edges SELECT g%32+1,g FROM generate_series(1,4096) AS g");
+  s.execute("INSERT INTO blocks SELECT g,1 FROM generate_series(1,4096) AS g");
+  s.execute("CREATE INDEX edges_pid ON edges (pid)");
+  const exists =
+    "EXISTS (SELECT 1 FROM edges e JOIN blocks b ON b.id=e.blocker WHERE e.pid=t.id AND b.active=1)";
+  const count = "(SELECT count(*) FROM edges e WHERE e.pid=t.id)";
+  const run = (stmt: PreparedLike) => {
+    const cursor = s.queryPrepared(stmt, []);
+    const rows = [...cursor];
+    cursor.close();
+    return { rows, stats: cursor.stats };
+  };
+  for (const [predicate, tables, change] of [
+    [exists, 3, "UPDATE blocks SET active=0 WHERE id%32=0"],
+    [`${count}>0`, 2, "DELETE FROM edges WHERE pid=1"],
+  ] as const) {
+    const sql = `SELECT t.id FROM tasks t WHERE ${predicate} ORDER BY t.id LIMIT 2`;
+    const stmt = s.prepareStatement(sql);
+    const first = run(stmt);
+    const entry = cacheOf(stmt);
+    assert.equal(entry?.inputs.length, tables, predicate);
+    assert.deepEqual(run(stmt), first);
+    assert.equal(cacheOf(stmt), entry);
+    const other = shadow.queryPrepared(stmt, []);
+    assert.deepEqual([...other], []);
+    other.close();
+    assert.equal(cacheOf(stmt), entry);
+    s.execute(change);
+    const updated = run(stmt);
+    assert.notEqual(cacheOf(stmt), entry);
+    assert.notDeepEqual(updated.rows, first.rows);
+    assert.deepEqual(updated, run(s.prepareStatement(sql)));
+  }
+  for (const sql of [
+    `SELECT (SELECT 1) FROM tasks t WHERE ${exists} LIMIT 2`,
+    `SELECT t.id FROM tasks t WHERE ${exists} AND ${count}>(SELECT 0) LIMIT 2`,
+    `SELECT t.id FROM tasks t WHERE ${count}>0 AND 'a' ~ 'a' LIMIT 2`,
+  ]) {
+    const stmt = s.prepareStatement(sql);
+    run(stmt);
+    assert.equal(cacheOf(stmt), null, sql);
+  }
+  s.close();
+  shadow.close();
 });
 
 test("prepared inline WITH reuses and then invalidates its plan", () => {

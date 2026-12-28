@@ -2219,7 +2219,7 @@ impl Engine {
                 {
                     plan = candidate;
                 }
-                if ptypes.uncacheable {
+                if ptypes.uncacheable || ptypes.probe_subqueries.is_some_and(|n| n > 0) {
                     self.plan_existence_joins(&mut plan);
                 }
                 Ok(plan)

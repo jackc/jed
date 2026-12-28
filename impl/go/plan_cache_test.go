@@ -5,7 +5,7 @@ package jed
 // inputs remain unchanged. The behavior is invisible to the conformance corpus (which never reuses a plan
 // across statements), and the interesting properties are internal — that a hit
 // reuses the exact plan (not re-plans), that reuse is cost-identical, that DDL invalidates, that a
-// subquery / precompiled-regex / temp plan is never cached, and that a plan first executed inside a
+// foldable subquery / precompiled-regex / temp plan is never cached, and that a plan first executed inside a
 // transaction is not cached from the uncommitted working set — so they live here, not in the corpus
 // (CLAUDE.md §10).
 
@@ -1140,5 +1140,101 @@ func TestWithCache(t *testing.T) {
 	got, _ = drainQ(t, shadow, stmt)
 	if got[0][0] != 50 {
 		t.Fatalf("ignored temp shadow %v", got)
+	}
+}
+
+// The corpus checks results, but cannot observe statement reuse or share
+// one prepared statement across sessions with distinct name resolution.
+func TestPlanCacheCorrelatedIndexProbes(t *testing.T) {
+	base := memDB()
+	defer base.Close()
+	opts := SessionOptions{MaxCost: 250000, LifetimeMaxCost: 10000000, CapturePlan: true, CapturePaths: true}
+	shadow := mustSession(base, opts)
+	defer shadow.Close()
+	mustExec(t, shadow, "CREATE TEMP TABLE b (id bigint PRIMARY KEY, flag bigint)")
+	s := mustSession(base, opts)
+	defer s.Close()
+	for _, sql := range []string{
+		"CREATE TABLE p (id bigint PRIMARY KEY)",
+		"CREATE TABLE d (pid bigint, target bigint)",
+		"CREATE TABLE b (id bigint PRIMARY KEY, flag bigint)",
+		"INSERT INTO p VALUES (1),(2),(3)",
+		"INSERT INTO d VALUES (1,1),(1,2),(2,3)",
+		"INSERT INTO d SELECT g+100,g FROM generate_series(1,1024) g",
+		"INSERT INTO b SELECT g,g%2 FROM generate_series(1,1024) g",
+		"CREATE INDEX d_pid ON d (pid)",
+	} {
+		mustExec(t, s, sql)
+	}
+	const joined = "EXISTS (SELECT 1 FROM d JOIN b ON b.id=d.target WHERE d.pid=p.id AND b.flag=1)"
+	const count = "(SELECT count(*) FROM d WHERE d.pid=p.id)"
+	const query = "SELECT p.id FROM p WHERE " + joined + " AND " + count + ">1 ORDER BY p.id LIMIT 10"
+	prepare := func(sql string) *PreparedStatement {
+		t.Helper()
+		stmt, err := base.Prepare(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stmt
+	}
+	stmt := prepare(query)
+	check := func(sess *Session, want [][]int64) {
+		t.Helper()
+		rows, cost := drainQ(t, sess, stmt)
+		fresh, freshCost := drainQ(t, sess, prepare(query))
+		if !planCacheRowsEq(rows, want) || !planCacheRowsEq(rows, fresh) || cost != freshCost {
+			t.Fatalf("cached %v cost %d, fresh %v cost %d, want %v", rows, cost, fresh, freshCost, want)
+		}
+	}
+	check(s, [][]int64{{1}})
+	entry := stmt.sc.p.Load()
+	if entry == nil || len(entry.inputs) != 4 {
+		t.Fatal("expected parent, driver, target and count input")
+	}
+	check(s, [][]int64{{1}})
+	if stmt.sc.p.Load() != entry {
+		t.Fatal("indexed probes replanned")
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reader := mustSession(base, opts)
+			defer reader.Close()
+			for range 8 {
+				got, _ := drainQ(t, reader, stmt)
+				if !planCacheRowsEq(got, [][]int64{{1}}) {
+					t.Errorf("shared probe rows %v", got)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	check(shadow, nil)
+	if stmt.sc.p.Load() != entry {
+		t.Fatal("temp shadow replaced committed plan")
+	}
+	mustExec(t, s, "UPDATE b SET flag=0 WHERE id=1")
+	check(s, nil)
+	if stmt.sc.p.Load() == entry {
+		t.Fatal("target update did not invalidate probe")
+	}
+	entry = stmt.sc.p.Load()
+	mustExec(t, s, "INSERT INTO d VALUES (2,1)")
+	check(s, [][]int64{{2}})
+	if stmt.sc.p.Load() == entry {
+		t.Fatal("driver update did not invalidate probe")
+	}
+	for _, sql := range []string{
+		"SELECT (SELECT 1) FROM p WHERE " + joined + " LIMIT 10",
+		"SELECT p.id FROM p WHERE " + joined + " AND (SELECT count(*) FROM d WHERE pid=1)>0 LIMIT 10",
+		"SELECT p.id FROM p WHERE (SELECT count(*) FROM d WHERE pid=p.id AND target=(SELECT 1))>0 LIMIT 10",
+	} {
+		other := prepare(sql)
+		drainQ(t, s, other)
+		if other.sc.p.Load() != nil {
+			t.Fatalf("cached mutable body in %s", sql)
+		}
 	}
 }

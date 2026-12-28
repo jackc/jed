@@ -15,8 +15,8 @@ type existenceJoin struct {
 	index        *indexBoundPlan
 	target       *pkBoundPlan
 
-	// As with initPlan, planSubquery excludes these plans from reuse. A new
-	// execution of the enclosing SELECT, even nested, starts with no set.
+	// Hash builds alone own execution state. Indexed joins may be shared
+	// by concurrent cursors on one prepared statement.
 	keys    *stateMap
 	scratch []Value
 }
@@ -172,6 +172,9 @@ func (j *existenceJoin) estimate(calls int64) planEstimate {
 
 func (p *selectPlan) closeExistenceJoins() {
 	for _, j := range p.phys.existence {
+		if j.index != nil {
+			continue
+		}
 		j.keys.close()
 		j.keys, j.scratch = nil, nil
 	}
@@ -207,33 +210,35 @@ func (j *existenceJoin) scan(body *selectPlan, env *evalEnv, m *costMeter) error
 		return err
 	}
 	m.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs))
-	scan := store.storeScan(b, false)
 	local := *env
 	local.outer, local.hostBatch = nil, nil
-	for {
-		row, err := nextProbeDriver(scan, mask, m)
-		if err != nil || row == nil {
+	// A membership insertion retains its own key. Reuse a single touched
+	// row for the build and leave the storage keys in the leaf.
+	row := make(storedRow, len(store.colTypes))
+	_, _, err = store.rows.foldScan(b, store.leafSrc(), func(leaf *pnode, slot int) error {
+		if err := m.Step(); err != nil {
+			return err
+		}
+		m.Charge(costs.StorageRowRead)
+		if _, err := store.readMasked(leaf, slot, mask, row); err != nil {
 			return err
 		}
 		if j.local != nil {
 			keep, err := j.local.evalFilter(row, &local, m)
-			if err != nil {
+			if err != nil || !keep {
 				return err
-			}
-			if !keep {
-				continue
 			}
 		}
 		present, err := j.key(row, j.inner, costs.HashBuild, m)
-		if err != nil {
+		if err != nil || !present {
 			return err
 		}
-		if present {
-			if _, err := j.keys.insert(j.scratch); err != nil {
-				return m.costFirst(err)
-			}
+		if _, err := j.keys.insert(j.scratch); err != nil {
+			return m.costFirst(err)
 		}
-	}
+		return nil
+	})
+	return err
 }
 
 // The set stores values, so charge hashJoinRowKey's component widths

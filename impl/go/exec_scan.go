@@ -167,10 +167,11 @@ func hasNullValue(values []Value) bool {
 // pointer-equality tokens owned by the pinned snapshot, never hashes. Catalog generation and table
 // name remain explicit fields of the ratified tuple (spec/design/estimator.md §6).
 type estimatorInputSignature struct {
-	database *estimatorDatabaseIdentity
-	catGen   uint64
-	table    string
-	revision *estimatorRevision
+	qualifier *string // resolve the same bare, main or attached name on every hit
+	database  *estimatorDatabaseIdentity
+	catGen    uint64
+	table     string
+	revision  *estimatorRevision
 }
 
 // stmtCache memoizes a prepared statement's resolved scan plan + finalized param types so a repeated
@@ -199,7 +200,7 @@ type insertStmtCache struct {
 }
 
 // planCacheable reports whether a resolved scan plan may be memoized on a prepared statement. The
-// subquery / precompiled-regex exclusion is tracked separately (paramTypes.uncacheable, set at the
+// fold / precompiled-regex exclusion is tracked separately (paramTypes.uncacheable, set at the
 // node's birth — a folded uncorrelated subquery bakes in one execution's params, and a precompiled
 // regex carries a per-execution cost flag). Here the relations are vetted: a set-returning / CTE /
 // derived relation carries a nested plan or generator we do not vet for reuse, and a temp table has
@@ -271,10 +272,11 @@ func (db *engine) estimatorInputFor(r *planRel) (estimatorInputSignature, bool) 
 		}
 	}
 	return estimatorInputSignature{
-		database: snap.estimatorIdentity,
-		catGen:   snap.catGen,
-		table:    table,
-		revision: snap.estimatorRevisionFor(table),
+		qualifier: r.db,
+		database:  snap.estimatorIdentity,
+		catGen:    snap.catGen,
+		table:     table,
+		revision:  snap.estimatorRevisionFor(table),
 	}, true
 }
 
@@ -290,24 +292,80 @@ func (db *engine) estimatorInputs(sp *selectPlan) ([]estimatorInputSignature, bo
 	return inputs, true
 }
 
-func (db *engine) estimatorInputsMatch(sp *selectPlan, want []estimatorInputSignature) bool {
-	if len(sp.rels) != len(want) {
+func reusableIndexCount(arg *rExpr) bool {
+	if arg.kind != reSubquery || arg.subKind != sqScalar || !arg.attemptSafe {
 		return false
 	}
-	for i := range sp.rels {
-		rel, expected := &sp.rels[i], want[i]
+	body := arg.subPlan.sel
+	if body == nil || len(body.rels) != 1 || len(body.phys.relBounds) != 1 {
+		return false
+	}
+	b := body.phys.relBounds[0]
+	return b != nil && b.index != nil && b.index.countOnly && queryPlanReferencesOuter(arg.subPlan, 0)
+}
+
+// Account for every resolved body by identity so a subquery elsewhere
+// cannot slip through the WHERE check. A hash build owns mutable state.
+func (db *engine) scanInputs(sp *selectPlan, bodies []*selectPlan) ([]estimatorInputSignature, bool) {
+	if len(bodies) == 0 {
+		return db.estimatorInputs(sp)
+	}
+	for _, join := range sp.phys.existence {
+		if join.index == nil {
+			return nil, false
+		}
+	}
+	allowed := make(map[*selectPlan]bool, len(bodies))
+	for _, term := range flattenConjuncts(sp.postJoinFilter()) {
+		if term.kind == reNot {
+			term = term.operand
+		}
+		switch term.kind {
+		case reSubquery:
+			if term.attemptSafe && term.existence != nil && term.existence.index != nil {
+				allowed[term.subPlan.sel] = true
+			}
+		case reCompare:
+			for _, arg := range []*rExpr{term.lhs, term.rhs} {
+				if reusableIndexCount(arg) {
+					allowed[arg.subPlan.sel] = true
+				}
+			}
+		}
+	}
+	inputs, ok := db.estimatorInputs(sp)
+	if !ok {
+		return nil, false
+	}
+	for _, body := range bodies {
+		if !allowed[body] || !db.planCacheable(body) {
+			return nil, false
+		}
+		for i := range body.rels {
+			input, ok := db.estimatorInputFor(&body.rels[i])
+			if !ok {
+				return nil, false
+			}
+			inputs = append(inputs, input)
+		}
+	}
+	return inputs, true
+}
+
+func (db *engine) estimatorInputsMatch(want []estimatorInputSignature) bool {
+	for _, expected := range want {
 		var snap *snapshot
-		if rel.db == nil {
+		if expected.qualifier == nil {
 			if _, ok := db.tempSnap().tableByKey(expected.table); ok {
 				return false
 			}
 			snap = db.readSnap()
-		} else if *rel.db == "temp" {
+		} else if *expected.qualifier == "temp" {
 			return false
-		} else if *rel.db == "main" {
+		} else if *expected.qualifier == "main" {
 			snap = db.readSnap()
 		} else {
-			snap = db.attachReadSnap(*rel.db)
+			snap = db.attachReadSnap(*expected.qualifier)
 		}
 		if snap == nil {
 			return false
@@ -344,13 +402,13 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 	// relation has the same exact identity/generation/name/revision tuple. Resolving those tuples also
 	// rejects a session-local temp shadow or a missing/replaced attachment. Reuse the finalized param
 	// types — no param-type walk — and, for a value-blind statement, the resolved plan: no planQuery,
-	// no fold. A cached plan carries no subquery to fold (planCacheable rejected any), so the shared
+	// no fold. A cached plan carries no subquery to fold, so the shared
 	// plan is never mutated; params are still bound per execute. A parameter-sensitive statement
 	// (estimator.md §6.1) takes its custom plan: from the memo for a binding planned before, else
 	// planned once with the values.
 	rsnap := db.readSnap()
 	if sc != nil {
-		if c := sc.p.Load(); c != nil && c.core == db.core && db.estimatorInputsMatch(c.sp, c.inputs) {
+		if c := sc.p.Load(); c != nil && c.core == db.core && db.estimatorInputsMatch(c.inputs) {
 			bound, err := bindParamsWithLabels(params, c.ptys, c.plabels, db.inputZone())
 			if err != nil {
 				return nil, false, err
@@ -411,6 +469,9 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 	planning := db.beginPlanning()
 	defer planning.end()
 	ptypes := &paramTypes{}
+	if sc != nil && len(params) == 0 {
+		ptypes.probeBodies = []*selectPlan{}
+	}
 	plan, err := db.planQuery(queryExpr{Select: stmt.Select}, nil, nil, ptypes)
 	if err != nil {
 		return nil, false, err
@@ -465,7 +526,7 @@ func (db *engine) tryScanQuery(stmt statement, params []Value, sc *stmtCache) (*
 	}
 	planning.end()
 	if sc != nil && db.core != nil && rsnap == db.committed && !ptypes.uncacheable && db.planCacheable(probe) {
-		inputs, ok := db.estimatorInputs(probe)
+		inputs, ok := db.scanInputs(probe, ptypes.probeBodies)
 		if !ok {
 			return db.buildScanRows(sp, resultTypes, bound, true, captured)
 		}
@@ -589,7 +650,7 @@ func (db *engine) capturePlan(sp queryPlan) []PlanNode {
 }
 
 // buildScanRows takes the bound params, optionally folds uncorrelated subqueries to constants (doFold — done on
-// a freshly-planned plan, skipped for a cached one which has no subquery), classifies the plan as
+// a freshly-planned plan, skipped for a cached one with no foldable subquery), classifies the plan as
 // direct-pull or buffered via pullStreamingScanEligible, and returns the matching lazy cursor. When
 // doFold is false, sp is a shared cached plan and stays strictly read-only. The direct branch handles
 // full/contiguous-PK scans; generalized bounded streams run through the buffered cursor on first pull.
@@ -603,11 +664,10 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 			return nil
 		})
 	}
-	// Fold globally-uncorrelated subqueries to constants (at top level every surviving subquery is
-	// uncorrelated) so the per-row eval re-enters nothing — keeping the cursor self-contained. The
+	// Fold globally uncorrelated subqueries into execution-local slots. The
 	// fold's own cost was already charged to the shared lifetime gauge by its sub-executions; it is
 	// added to the cursor's reported cost below (mirroring runQueryExpr's r.cost += …). A cached plan
-	// has no subquery, so the fold is skipped (it would be a no-op anyway) — cost stays identical.
+	// has no foldable subquery, so skipping the fold leaves cost identical.
 	var profile *actualCostProfile
 	if doFold && len(captured) > 0 {
 		profile = newActualCostProfile()
@@ -1276,7 +1336,7 @@ func (db *engine) tryDeferredQuery(stmt statement, params []Value, sc *stmtCache
 	c := &deferredCursor{query: q, params: params}
 	var names, types []string
 	if q.with != nil && sc != nil && len(params) == 0 && db.core != nil {
-		if hit := sc.with.Load(); hit != nil && hit.core == db.core && db.estimatorInputsMatch(hit.producer, hit.inputs) {
+		if hit := sc.with.Load(); hit != nil && hit.core == db.core && db.estimatorInputsMatch(hit.inputs) {
 			c.cached = hit
 			names, types = hit.body.columnNames(), typeNames(hit.body.columnTypes())
 		} else if db.readSnap() == db.committed {
@@ -2983,29 +3043,30 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 	}
 	var inlFilters []*rExpr
 	var siblingColumns columnRanges
-	if inl && len(plan.phys.joinSteps)+1 == len(plan.rels) && len(plan.phys.relationOrder) == len(plan.rels) {
-		position := 0
-		for i, ordinal := range plan.phys.relationOrder {
-			if ordinal == ri {
-				position = i
-				break
+	// Only GIN and GiST need to rediscover their sibling operands.
+	if inl && (sb.gin != nil || sb.gist != nil) {
+		if len(plan.phys.joinSteps)+1 == len(plan.rels) && len(plan.phys.relationOrder) == len(plan.rels) {
+			position := 0
+			for i, ordinal := range plan.phys.relationOrder {
+				if ordinal == ri {
+					position = i
+					break
+				}
 			}
+			for _, onIndex := range plan.phys.joinSteps[position-1].onIndices {
+				inlFilters = append(inlFilters, plan.joins[onIndex].on)
+			}
+			for _, ordinal := range plan.phys.relationOrder[:position] {
+				r := plan.rels[ordinal]
+				siblingColumns = append(siblingColumns, columnRange{start: r.offset, end: r.offset + r.colCount})
+			}
+		} else if len(plan.phys.relationOrder) == 2 {
+			inlFilters = append(inlFilters, plan.joins[0].on)
+			siblingColumns = relationColumnRange(plan, physicalRelOrdinal(plan, 0))
+		} else {
+			inlFilters = append(inlFilters, plan.joins[ri-1].on)
+			siblingColumns = columnRanges{{start: 0, end: rel.offset}}
 		}
-		for _, onIndex := range plan.phys.joinSteps[position-1].onIndices {
-			inlFilters = append(inlFilters, plan.joins[onIndex].on)
-		}
-		for _, ordinal := range plan.phys.relationOrder[:position] {
-			r := plan.rels[ordinal]
-			siblingColumns = append(siblingColumns, columnRange{start: r.offset, end: r.offset + r.colCount})
-		}
-	} else if inl && len(plan.phys.relationOrder) == 2 {
-		inlFilters = append(inlFilters, plan.joins[0].on)
-		siblingColumns = relationColumnRange(plan, physicalRelOrdinal(plan, 0))
-	} else if inl {
-		inlFilters = append(inlFilters, plan.joins[ri-1].on)
-		siblingColumns = columnRanges{{start: 0, end: rel.offset}}
-	}
-	if inl {
 		inlFilters = append(inlFilters, plan.filter)
 	}
 	var rows []storedRow
@@ -3082,7 +3143,28 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		nodeCount, slabs, fetches = pages, sl, f
 	} else if sb != nil && sb.pk != nil {
 		b, empty := db.buildKeyBound(sb.pk, params, outer, left)
-		if !empty {
+		if !empty && b.isPoint() {
+			// Fetch only touched slots, without constructing a key/row range
+			// and then copying its rows into the materialization buffer.
+			node, slot, pages, err := store.rows.pointSlot(b.lo, store.leafSrc())
+			if err != nil {
+				return nil, err
+			}
+			nodeCount, fetches = pages, store.descentFetches()
+			if slot >= 0 {
+				touched := plan.relMasks[ri]
+				if store.anySpillableTouched(touched) {
+					external, compressed := node.recordScanUnits(slot, store.colTypes, store.cap, touched)
+					nodeCount += external
+					slabs = compressed
+				}
+				row, err := node.maskedRowAt(slot, touched)
+				if err != nil {
+					return nil, err
+				}
+				rows = []storedRow{row}
+			}
+		} else if !empty {
 			entries, pages, sl, err := store.RangeScanWithUnits(b, plan.relMasks[ri])
 			if err != nil {
 				return nil, err
@@ -3091,7 +3173,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 			for i := range entries {
 				rows[i] = entries[i].Row
 			}
-			nodeCount, slabs, fetches = pages, sl, store.pointFetches(b)
+			nodeCount, slabs = pages, sl
 		}
 	} else if sb != nil && sb.pkSet != nil {
 		// Merged PK point-set (cost.md §3 "OR / IN-list"): a union of point probes over the

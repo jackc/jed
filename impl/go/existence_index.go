@@ -149,47 +149,51 @@ func (j *existenceJoin) probeIndex(body *selectPlan, row storedRow, env *evalEnv
 	}
 	local := *env
 	local.outer, local.hostBatch = nil, nil
-	matched := false
-	err := index.ScanRange(b, func(key []byte, _ storedRow) (bool, error) {
+	_, _, err := index.rows.foldScan(b, index.leafSrc(), func(leaf *pnode, i int) error {
 		if err := m.Step(); err != nil {
-			return false, err
+			return err
 		}
 		m.Charge(costs.StorageRowRead)
 		if driver == nil {
-			matched = true
-			return false, nil
+			return errStopWalk
 		}
-		rowKey := j.index.gatherKey(key, prefix, driver.shape.keyLen)
+		width := driver.shape.keyLen
+		rowKey := j.index.packedRowKey(leaf, i, prefix, width)
+		if rowKey == nil {
+			rowKey = j.index.gatherKey(leaf.keyAt(i), prefix, width)
+		}
 		candidate, err := driver.existenceRow(rowKey, body.relMasks[0], 1, m)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if candidate == nil {
-			return false, newError(DataCorrupted, "an index entry references a stored row")
+			return newError(DataCorrupted, "an index entry references a stored row")
 		}
 		if target != nil {
 			point, empty := db.buildKeyBound(j.target, env.params, nil, candidate)
 			if empty {
-				return true, nil
+				return nil
 			}
 			other, err := target.existenceRow(point.lo, body.relMasks[1], target.descentFetches(), m)
 			if err != nil || other == nil {
-				return true, err
+				return err
 			}
 			candidate = combinePhysicalRelationRows(body, 0, candidate, 1, other)
 			if keep, err := body.joins[0].on.evalFilter(candidate, &local, m); err != nil || !keep {
-				return true, err
+				return err
 			}
 		}
 		if j.local != nil {
 			if keep, err := j.local.evalFilter(candidate, &local, m); err != nil || !keep {
-				return true, err
+				return err
 			}
 		}
-		matched = true
-		return false, nil
+		return errStopWalk
 	})
-	return BoolValue(matched), err
+	if err == errStopWalk {
+		return BoolValue(true), nil
+	}
+	return BoolValue(false), err
 }
 
 // A single point descent, reconstructing only touched columns. The caller

@@ -480,6 +480,18 @@ a host that wants to retry closes a clone.)
   next session's zone would be ignored — [timezones.md](timezones.md) §9.3), or a temp / SRF /
   arbitrary derived relation is **never** cached and re-plans each execute.
 
+  **Correlated index probes.** A prepared SELECT over persistent base tables can
+  reuse its resolved plan when every subquery is an immutable correlated probe
+  in the outer WHERE. Start with parameterless queries using [indexed existence
+  joins](planner.md#333-indexed-existence-joins) or a scalar exact index count.
+  Account for every subquery, including ones in other expressions. Exclude
+  nested subqueries, hash builds and any other execution-local state. All the
+  usual exclusions above still apply. Validate the signature and name resolution
+  of each inner relation too, including the optional target of an indexed join.
+  Only the plan is shared. Resolve stores against the executing snapshot, bind
+  each outer row anew and retain no keys, results, cursors or meter state between
+  executions. A cache hit must produce the same profile as fresh planning.
+
   **Single-use WITH.** A prepared, parameterless, read-only statement can also reuse its
   fully resolved plan when a single nonrecursive CTE expands as the only input of a
   SELECT and its expanded SELECT passes the base-relation cache checks above.

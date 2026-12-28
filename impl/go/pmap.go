@@ -1210,8 +1210,15 @@ func (b keyBound) childWindow(n *pnode) (int, int) {
 	first := 0
 	if b.lo != nil {
 		first = n.childSlot(b.lo)
-		if b.isPoint() {
+		if first == len(n.keys) || b.isPoint() {
 			return first, first
+		}
+		// Most equality prefixes fit in the child we just located.
+		// A separator equal to an inclusive upper bound belongs on the right.
+		if b.hi != nil {
+			if c := bytes.Compare(n.keys[first], b.hi); c > 0 || c == 0 && !b.hiInc {
+				return first, first
+			}
 		}
 	}
 	last := len(n.keys)
@@ -1244,26 +1251,28 @@ func (b keyBound) entryWindow(n *pnode) (int, int) {
 	}
 	first := 0
 	if b.lo != nil {
-		first = sort.Search(n.keyLen(), func(i int) bool {
-			c := n.compareKeyAt(i, b.lo)
-			if b.loInc {
-				return c >= 0
-			}
-			return c > 0
-		})
+		var equal bool
+		first, equal = n.search(b.lo)
+		if equal && !b.loInc {
+			first++
+		}
 	}
 	last := n.keyLen()
 	if b.hi != nil {
-		last = sort.Search(n.keyLen(), func(i int) bool {
+		// Empty and single-hit probes need no second binary search.
+		for i := first; i < min(first+2, last); i++ {
 			c := n.compareKeyAt(i, b.hi)
-			if b.hiInc {
-				return c > 0
+			if c > 0 || c == 0 && !b.hiInc {
+				return first, i
 			}
-			return c >= 0
-		})
-	}
-	if last < first {
-		last = first
+		}
+		if last-first > 2 {
+			var equal bool
+			last, equal = n.search(b.hi)
+			if equal && b.hiInc {
+				last++
+			}
+		}
 	}
 	return first, last
 }

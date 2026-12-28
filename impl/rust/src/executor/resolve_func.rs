@@ -2551,12 +2551,15 @@ pub(crate) struct ParamTypes {
     /// composite (spec/design/api.md §5) — as the resolved column type the binder coerces into.
     pub(crate) types: Vec<Option<ColType>>,
     /// Set during resolution when a node is created that makes the resolved plan un-reusable across
-    /// executions: an `RExpr::Subquery` (the uncorrelated-subquery fold rewrites it to a constant
+    /// executions: an unvetted `RExpr::Subquery` (the uncorrelated-subquery fold rewrites it to a constant
     /// baking in THIS execution's bound params) or a precompiled-regex node (whose one-shot
     /// `compile_charged` cost flag mutates during eval). A prepared statement's plan cache fills only
     /// when this stayed false — flagging at the node's birth is complete regardless of where in the
     /// plan tree it lands (spec/design/api.md §2.4).
     pub(crate) uncacheable: bool,
+    /// Only an unparameterized prepared SELECT opts in. Count every subquery at birth,
+    /// so a later check on the resolved WHERE must account for *all* of them (api.md §2.4).
+    pub(crate) probe_subqueries: Option<usize>,
     /// Dependencies accumulate recursively at operation resolution (index-dependencies.md).
     /// Session timezone, clock, entropy, sequences, and runtime text-to-date
     /// inputs make a persisted expression nonimmutable (42P17). This is separate from plan
@@ -2608,6 +2611,7 @@ pub(crate) struct ProbeMark {
     types: Vec<Option<ColType>>,
     cast_operands: Vec<(usize, Option<ResolvedType>)>,
     uncacheable: bool,
+    probe_subqueries: Option<usize>,
     nonimmutable: bool,
     attempt_unsafe: bool,
     last_subquery_attempt_safe: bool,
@@ -2623,6 +2627,7 @@ pub(crate) fn mark_probe(agg: &AggCtx, params: &ParamTypes) -> ProbeMark {
         types: params.types.clone(),
         cast_operands: params.cast_operands.clone(),
         uncacheable: params.uncacheable,
+        probe_subqueries: params.probe_subqueries,
         nonimmutable: params.nonimmutable,
         attempt_unsafe: params.attempt_unsafe,
         last_subquery_attempt_safe: params.last_subquery_attempt_safe,
@@ -2641,6 +2646,7 @@ pub(crate) fn rewind_probe(agg: &mut AggCtx, params: &mut ParamTypes, m: &ProbeM
     params.types.clone_from(&m.types);
     params.cast_operands.clone_from(&m.cast_operands);
     params.uncacheable = m.uncacheable;
+    params.probe_subqueries = m.probe_subqueries;
     params.nonimmutable = m.nonimmutable;
     params.attempt_unsafe = m.attempt_unsafe;
     params.last_subquery_attempt_safe = m.last_subquery_attempt_safe;
@@ -5851,11 +5857,13 @@ pub(crate) fn plan_subquery(
             "subqueries are only supported in a SELECT statement",
         ));
     }
-    // Any subquery makes the enclosing plan un-cacheable: the fold pass rewrites an uncorrelated one
-    // (or an uncorrelated one nested inside a correlated one) into a constant using THIS execution's
-    // bound params, so a reused plan would carry another execution's folded constants. Every subquery
-    // form (scalar / EXISTS / IN / quantified) funnels through here.
-    params.uncacheable = true;
+    // Every form (scalar / EXISTS / IN / quantified) funnels through here, even nested
+    // ones. Unless the caller vets each probe, a fold could capture an execution's state.
+    if let Some(n) = &mut params.probe_subqueries {
+        *n += 1;
+    } else {
+        params.uncacheable = true;
+    }
     // The inner query sees whether THIS level evaluates its row grouped (`Scope::grouped_keys`): a
     // collecting context plans the subquery over the group row, any other over the input row.
     let saved = scope.grouped_keys.replace(grouped_keys_of(agg));

@@ -3,8 +3,7 @@
 // behavior is invisible to the conformance corpus (which drives the materialized execute path and
 // never reuses a plan), so these per-core tests pin the OBSERVABLE contract through the public API:
 // reuse is result/cost-identical (the regex-cost-drift guard), a DDL between executes re-plans (no
-// stale plan served), and a non-cacheable plan (subquery / precompiled regex) stays correct. That the
-// cache actually engages (skips planning) is proved by the point_lookup_pk benchmark, not here.
+// stale plan served), and a non-cacheable plan (uncorrelated subquery / precompiled regex) stays correct.
 
 use jed::value::Value;
 use jed::{
@@ -74,6 +73,102 @@ fn cached_explain(s: &Session, stmt: &jed::PreparedStatement) -> Vec<Vec<Value>>
 fn insert_plan_ptr(stmt: &jed::PreparedStatement) -> *const () {
     let cached = stmt.insert_cache().borrow();
     std::rc::Rc::as_ptr(&cached.as_ref().expect("expected INSERT cache").plan).cast()
+}
+
+#[test]
+fn correlated_probe_cache_validates_every_input() {
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    let mut shadow = db.session(SessionOptions::default());
+    exec(
+        &mut shadow,
+        "CREATE TEMP TABLE target (id bigint PRIMARY KEY, flag bigint)",
+    );
+    let mut s = db.session(SessionOptions {
+        max_cost: 100_000,
+        lifetime_max_cost: 1_000_000,
+        capture_plan: true,
+        capture_paths: true,
+        ..Default::default()
+    });
+    for sql in [
+        "CREATE TABLE parents (id bigint PRIMARY KEY)",
+        "CREATE TABLE edges (pid bigint, dest bigint)",
+        "CREATE TABLE target (id bigint PRIMARY KEY, flag bigint)",
+        "INSERT INTO parents VALUES (1),(2),(3)",
+        "INSERT INTO edges SELECT g,g FROM generate_series(1,512) g",
+        "INSERT INTO target SELECT g,1 FROM generate_series(1,512) g",
+        "CREATE INDEX edges_pid ON edges (pid)",
+    ] {
+        exec(&mut s, sql);
+    }
+    let sql = "SELECT p.id FROM parents p WHERE EXISTS (
+        SELECT 1 FROM edges e JOIN target t ON t.id=e.dest WHERE e.pid=p.id AND t.flag=1)
+        AND (SELECT COUNT(*) FROM edges e WHERE e.pid=p.id)>0 ORDER BY p.id LIMIT 5";
+    let stmt = s.prepare(sql).unwrap();
+    let run = |s: &mut Session, stmt: &jed::PreparedStatement| {
+        let mut result = s.query_prepared(stmt, &[]).unwrap();
+        let rows = result.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        let stats = result.stats();
+        (
+            rows,
+            stats.actual_cost,
+            stats.plan.to_vec(),
+            stats.paths.to_vec(),
+        )
+    };
+    let expected = run(&mut s, &stmt);
+    assert_eq!(expected.0.len(), 3);
+    assert!(
+        expected
+            .2
+            .iter()
+            .any(|op| op.detail.contains("Index Semi Join"))
+    );
+    let cached = || {
+        let entry = stmt.cache().scan.borrow();
+        let entry = entry.as_ref().unwrap();
+        assert_eq!(entry.inputs.len(), 4);
+        entry.plan.clone()
+    };
+    let first = cached();
+    assert_eq!(expected, run(&mut s, &stmt));
+    assert!(drain(&mut shadow, &stmt, &[]).0.is_empty());
+    assert_eq!(expected, run(&mut s, &stmt));
+    assert!(std::rc::Rc::ptr_eq(&first, &cached()));
+    exec(&mut s, "UPDATE target SET flag=0 WHERE id=1");
+    let changed = run(&mut s, &stmt);
+    assert_eq!(changed.0.len(), 2);
+    assert!(!std::rc::Rc::ptr_eq(&first, &cached()));
+    let fresh = s.prepare(sql).unwrap();
+    assert_eq!(changed, run(&mut s, &fresh));
+
+    // A fold in another conjunct, in a projection, or nested in the count
+    // is execution-local. A stateless sibling cannot make it reusable.
+    for extra in [
+        sql.replace("SELECT p.id", "SELECT p.id, (SELECT 1)"),
+        sql.replace("COUNT(*)", "COUNT(*) + (SELECT 1)"),
+        sql.replace("e.pid=p.id)>0", "e.pid=1)>0"),
+    ] {
+        let other = s.prepare(&extra).unwrap();
+        let _ = drain(&mut s, &other, &[]);
+        assert!(other.cache().scan.borrow().is_none());
+    }
+    // No index on dest. A hash build must stay owned by one execution.
+    exec(
+        &mut s,
+        "INSERT INTO parents SELECT g FROM generate_series(4,515) g",
+    );
+    let hash = s
+        .prepare("SELECT id FROM parents p WHERE EXISTS (SELECT 1 FROM edges e WHERE e.dest=p.id)")
+        .unwrap();
+    let hashed = run(&mut s, &hash);
+    assert!(
+        hashed
+            .2
+            .iter()
+            .any(|op| op.detail.contains("Hash Semi Join"))
+    );
+    assert!(hash.cache().scan.borrow().is_none());
 }
 
 fn seed_orders(s: &mut Session, n: i64) {

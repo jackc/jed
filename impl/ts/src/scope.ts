@@ -2184,12 +2184,15 @@ export class ParamTypes {
   // composite (spec/design/api.md §5) — as the resolved column type the binder coerces into.
   types: (ColType | null)[] = [];
   // uncacheable is set during resolution when a node is created that makes the resolved plan
-  // un-reusable across executions: a subquery (the uncorrelated-subquery fold rewrites it to a
+  // un-reusable across executions: a folded subquery (the uncorrelated-subquery fold rewrites it to a
   // constant baking in THIS execution's bound params) or a precompiled-regex node (whose one-shot
   // compileCharged cost flag mutates during eval, so a reused plan would under-charge the 2nd+
   // execute). A prepared statement's plan cache fills only when this stayed false — flagging at the
   // node's birth is complete regardless of where in the plan tree it lands (spec/design/api.md §2.4).
   uncacheable = false;
+  // Only a parameterless prepared scan can defer the subquery exclusion.
+  // Each resolved body must later match a reusable correlated WHERE probe.
+  scanSubqueries?: QueryPlan[];
   // Dependencies accumulate recursively at operation resolution (index-dependencies.md).
   // Session timezone, clock, entropy, sequences, host session bindings, and runtime text-to-date
   // inputs make a persisted expression nonimmutable (42P17). This is separate from plan

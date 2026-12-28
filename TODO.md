@@ -288,6 +288,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   for eligible correlated existence predicates, with spillable execution and filter profiles.
 - [x] Stop [indexed existence probes](spec/design/planner.md#333-indexed-existence-joins)
   at the first qualifying key or joined row, including both predicates in `issues_blocked`.
+- [x] Reuse [prepared correlated index probes](spec/design/api.md) across executions,
+  validate inner dependencies and narrow repeated secondary and primary key searches.
 - [x] Estimate [first-match work](spec/design/estimator.md#existence-join-estimates)
   from inner selectivity and compare repeated probes with a hash build.
 - [x] Estimate [ordered existence filters](spec/design/estimator.md#ordered-existence-filters)

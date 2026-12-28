@@ -1141,6 +1141,38 @@ sqlite = [
   "CREATE INDEX owners_pid ON owners (pid)"
 ]
 
+# Probe the same 64 keys twice. Half have 32 children and half have none.
+[[bench]]
+name = "indexed_correlated_count"
+description = "Repeated covering counts over secondary prefixes with alternating hits and misses"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT p.id FROM probe_parents p WHERE (SELECT count(*) FROM probe_children c WHERE c.pid=p.k)>20 ORDER BY p.id"
+warmup = 3
+iterations = 1000
+seed = 4784
+expect_rows_per_iter = 64
+engines = ["jed", "postgres", "sqlite"]
+setup_sql = [
+  "DROP TABLE IF EXISTS probe_parents",
+  "DROP TABLE IF EXISTS probe_children",
+  "CREATE TABLE probe_parents (id bigint PRIMARY KEY, k bigint)",
+  "CREATE TABLE probe_children (pid bigint)",
+  "INSERT INTO probe_parents SELECT g,g%64 FROM generate_series(1,128) AS g",
+  "INSERT INTO probe_children SELECT (g%32)*2 FROM generate_series(1,1024) AS g",
+  "CREATE INDEX probe_children_pid ON probe_children (pid)"
+]
+[bench.setup_sql_override]
+sqlite = [
+  "DROP TABLE IF EXISTS probe_parents",
+  "DROP TABLE IF EXISTS probe_children",
+  "CREATE TABLE probe_parents (id INTEGER PRIMARY KEY, k INTEGER)",
+  "CREATE TABLE probe_children (pid INTEGER)",
+  "INSERT INTO probe_parents WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM s WHERE g<128) SELECT g,g%64 FROM s",
+  "INSERT INTO probe_children SELECT (a.id%32)*2 FROM probe_parents a CROSS JOIN probe_parents b WHERE b.id<=8",
+  "CREATE INDEX probe_children_pid ON probe_children (pid)"
+]
+
 # Each scan admits 2% when both WHERE predicates can move. The +0
 # in ON is now removable in both queries. WHERE arithmetic is separate.
 [[bench]]

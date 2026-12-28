@@ -930,11 +930,10 @@ export function planSubquery(
       "subqueries are only supported in a SELECT statement",
     );
   }
-  // Any subquery makes the enclosing plan un-cacheable: the fold pass rewrites an uncorrelated one
-  // (or an uncorrelated one nested inside a correlated one) into a constant using THIS execution's
-  // bound params, so a reused plan would carry another execution's folded constants. Every subquery
-  // form (scalar / EXISTS / IN / quantified) funnels through here.
-  params.uncacheable = true;
+  // Every form and nesting level comes through here. Unless the caller vets
+  // every body after planning, exclude subqueries from the cache because
+  // folding can introduce a slot holding this execution's result.
+  if (!params.scanSubqueries) params.uncacheable = true;
   // The inner query sees whether THIS level evaluates its row grouped (scope.groupKeys): a
   // collecting context plans the subquery over the group row, any other over the input row.
   const savedKeys = scope.groupKeys;
@@ -951,6 +950,7 @@ export function planSubquery(
     const nestedRefs = () => scope.ctes.reduce((n, b) => (b.nested ? n + b.refs : n), 0);
     const before = nestedRefs();
     const plan = scope.catalog.planQuery(inner, scope, scope.ctes, params);
+    params.scanSubqueries?.push(plan);
     if (nestedRefs() !== before) plan.readsNestedCTE = true;
     params.lastSubqueryAttemptSafe = !params.attemptUnsafe;
     return plan;
@@ -1079,6 +1079,7 @@ export type ProbeMark = {
   viewCalls: number;
   types: (ColType | null)[];
   uncacheable: boolean;
+  scanSubqueries: number;
   nonimmutable: boolean;
   attemptUnsafe: boolean;
   lastSubqueryAttemptSafe: boolean;
@@ -1095,6 +1096,7 @@ export function markProbe(ag: AggCtx, params: ParamTypes): ProbeMark {
     viewCalls: params.viewCalls?.length ?? 0,
     types: [...params.types],
     uncacheable: params.uncacheable,
+    scanSubqueries: params.scanSubqueries?.length ?? 0,
     nonimmutable: params.nonimmutable,
     attemptUnsafe: params.attemptUnsafe,
     lastSubqueryAttemptSafe: params.lastSubqueryAttemptSafe,
@@ -1114,6 +1116,7 @@ export function rewindProbe(ag: AggCtx, params: ParamTypes, m: ProbeMark): void 
   if (params.viewCalls !== null) params.viewCalls.length = m.viewCalls;
   params.types = [...m.types];
   params.uncacheable = m.uncacheable;
+  if (params.scanSubqueries) params.scanSubqueries.length = m.scanSubqueries;
   params.nonimmutable = m.nonimmutable;
   params.attemptUnsafe = m.attemptUnsafe;
   params.lastSubqueryAttemptSafe = m.lastSubqueryAttemptSafe;

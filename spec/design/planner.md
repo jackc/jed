@@ -531,7 +531,9 @@ correlated path outside the following proof.
 
 On the first evaluation, stream the inner table once at the statement
 snapshot. Retain the distinct non-NULL key tuples passing the local
-filter in a spillable key set. Probe once per reached outer row. A NULL
+filter in a spillable key set. The build can read just the touched columns
+into a reusable row, provided the set owns each retained key. Probe once
+per reached outer row. A NULL
 component on either side cannot match. Return a two-valued boolean,
 negating it for the anti-join. Preserve outer duplicates. This rule
 does not change IN or NOT IN, which have different NULL semantics.
@@ -570,6 +572,14 @@ Test the residual on the resulting row. Stop immediately at the first
 qualifying row. A NULL outer key or exhaustion means no match. Apply
 the original NOT, if present. Do not change outer ordering, bounds,
 duplicate handling or early termination.
+
+Repeated probes may use the lower-bound descent to narrow the upper-bound
+search. If the next separator excludes the high endpoint, only the first
+child can contribute. Preserve inclusive and exclusive endpoints, including
+at separator equality. Leaf searches may compare packed keys directly and
+stop on the first excluded key. The resulting child and entry windows, page
+charges, and first-match stop must be unchanged. [Prepared probe reuse](api.md)
+never shares a search position between executions.
 
 ### 3.4 Inlined CTE bodies (`query.derived_pushdown`)
 

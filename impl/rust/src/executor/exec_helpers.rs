@@ -308,6 +308,8 @@ impl ResultMetadata {
 /// One exact relation-scoped estimator-input signature entry (estimator.md §6). The database and
 /// revision fields are opaque `Arc` equality tokens, not hashes, so validation is collision-free.
 pub(crate) struct EstimatorInputSignature {
+    /// Retain the original lookup domain for inner probes and outer tables alike.
+    pub(crate) scope: Option<String>,
     pub(crate) database: std::sync::Arc<EstimatorDatabaseIdentity>,
     pub(crate) cat_gen: u64,
     pub(crate) table: String,

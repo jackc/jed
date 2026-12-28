@@ -425,6 +425,10 @@ fn hash_estimate(build: &PlanEstimate, invocations: i64, probe_work: i64) -> Pla
 }
 
 impl ExistenceJoin {
+    pub(super) fn is_indexed(&self) -> bool {
+        matches!(self.method, Method::Index { .. })
+    }
+
     pub(super) fn explain(&self) -> &'static str {
         match (&self.method, self.anti) {
             (Method::Hash { .. }, false) => "; Hash Semi Join",
@@ -506,25 +510,25 @@ impl ExistenceJoin {
             outer: &[],
             ..*env
         };
-        store.scan_range(&bound, &mut |_key, row| {
+        // The set copies each distinct key. Reuse one row for the residual and
+        // key slots, without reconstructing storage keys or untouched columns.
+        let touched: Vec<_> = (0..mask.len()).filter(|&c| mask[c]).collect();
+        let mut row = vec![Value::Null; mask.len()];
+        let (_, _, scanned) = store.fold_scan_masked(&bound, &mut |leaf, slot| {
             m.checkpoint()?;
             m.charge(COSTS.storage_row_read);
-            let mut resolved;
-            let row = if TableStore::needs_resolution(row, mask) {
-                resolved = row.clone();
-                store.resolve_columns(&mut resolved, mask)?;
-                &resolved
-            } else {
-                row
-            };
-            if let Some(filter) = &self.residual
-                && !filter.eval_filter(row, &local, m)?
-            {
-                return Ok(true);
+            for &c in &touched {
+                row[c] = leaf.col_at_resolved(slot, c)?;
             }
-            self.access(&mut set, row, true, m)?;
-            Ok(true)
-        })?;
+            if let Some(filter) = &self.residual
+                && !filter.eval_filter(&row, &local, m)?
+            {
+                return Ok(());
+            }
+            self.access(&mut set, &row, true, m)?;
+            Ok(())
+        });
+        scanned?;
         Ok(set)
     }
 
