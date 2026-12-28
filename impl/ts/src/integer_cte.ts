@@ -135,7 +135,7 @@ export function* integerBlocksSteps(
       cols.push(p.read);
       continue;
     }
-    const f = !sink && floatProjection(expr, types);
+    const f = !sink && floatProjection(expr, inputs);
     if (!f) return null;
     lanes[cols.length] = { kind: "float", width: f.width, missing: [] };
     floats[cols.length] = f;
@@ -279,6 +279,7 @@ export function* integerBlocksSteps(
         data.blocks.push(block);
         data.length += count;
       }
+      inputs.release();
       meter.charge(total);
       if (costs) {
         costs.scan += COSTS.storageRowRead * BigInt(scanned);

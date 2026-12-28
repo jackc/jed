@@ -41,6 +41,41 @@ impl Mixed {
     }
 }
 
+// A bare, fixed-width projection can fill each owned column from a
+// bounded leaf window. No row scratch or per-cell memory admission.
+fn numeric_block(
+    columns: &[(usize, ScalarType)],
+    node: &crate::pmap::Node,
+    span: std::ops::Range<usize>,
+    reverse: bool,
+    log: Option<&paths::PathLog>,
+) -> Option<Vec<Vec<Option<i64>>>> {
+    let page = node.packed.as_ref()?;
+    let mut scratch = [0; INTEGER_BATCH];
+    let mut block = Vec::with_capacity(columns.len());
+    for &(c, ty) in columns {
+        let mut col: Vec<Option<i64>> = if ty.is_float() {
+            let input = page.float_column(c)?;
+            span.clone().map(|i| input.bits(i)).collect()
+        } else if selection::decode(page, c, span.clone(), &mut scratch[..span.len()], log) {
+            span.clone()
+                .enumerate()
+                .map(|(j, i)| {
+                    let x = scratch[j];
+                    (x != i64::MAX || !node.col_is_null(i, c)).then_some(x)
+                })
+                .collect()
+        } else {
+            span.clone().map(|i| node.integer_at(i, c, ty)).collect()
+        };
+        if reverse {
+            col.reverse();
+        }
+        block.push(col);
+    }
+    Some(block)
+}
+
 pub(in crate::executor::pipeline) fn mixed_cte(
     plan: &SelectPlan,
     store: &TableStore,
@@ -100,6 +135,20 @@ pub(in crate::executor::pipeline) fn mixed_cte(
         width: fixed.values.len(),
         payload: 0,
     };
+    let numeric = if p.test.is_none() && p.skip == 0 && plan.limit.is_none() {
+        plan.projections
+            .iter()
+            .map(|expr| {
+                let RExpr::Column(c) = expr else { return None };
+                let ColType::Scalar(ty) = source[*c] else {
+                    return None;
+                };
+                (ty.is_float() || ty.is_integer()).then_some((*c, ty))
+            })
+            .collect::<Option<Vec<_>>>()
+    } else {
+        None
+    };
     let row_bytes = MEMORY_ROW + MEMORY_VALUE * types.len() as i64;
     let mut data = owned::IntegerBlocks {
         types,
@@ -119,6 +168,33 @@ pub(in crate::executor::pipeline) fn mixed_cte(
         INTEGER_BATCH,
         &mut |node, span| {
             meter.checkpoint()?;
+            if let Some(cols) = &numeric
+                && node.packed.is_some()
+            {
+                let n = span.len();
+                if !meter.query.try_reserve((row_bytes + extra) * n as i64) {
+                    declined = true;
+                    return Ok(false);
+                }
+                let Some(block) = numeric_block(
+                    cols,
+                    node,
+                    span,
+                    plan.phys.pk_reverse,
+                    engine.paths.as_deref(),
+                ) else {
+                    declined = true;
+                    return Ok(false);
+                };
+                m.starts.push(data.len);
+                data.blocks.push(block);
+                data.len += n;
+                scanned += n;
+                kept += n;
+                scan += COSTS.storage_row_read * n as i64;
+                meter.charge((COSTS.storage_row_read + p.unit) * n as i64);
+                return Ok(true);
+            }
             let mut text = vec![None; cols.len()];
             let mut block = vec![vec![]; data.types.len()];
             let mut pending = 0;

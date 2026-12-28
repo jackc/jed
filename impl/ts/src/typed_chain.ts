@@ -15,7 +15,7 @@ import {
   type DecimalOp,
 } from "./pipeline_decimal.ts";
 import type { CteBuffer, MixedLane, FloatLane } from "./integer_cte.ts";
-import { floatProjection, FloatTotals, floatTest } from "./pipeline_float.ts";
+import { floatProjection, FloatTotals, floatTest, type FloatOp } from "./pipeline_float.ts";
 import {
   IntegerInputs,
   integerComparison,
@@ -31,9 +31,9 @@ import { postJoinFilter } from "./rewrite.ts";
 import type { Row, TableStore } from "./storage.ts";
 import { Decimal } from "./decimal.ts";
 import { floatTotalCmp, decimalValue, intValue, nullValue, textValue } from "./value.ts";
-import { isDecimal, isText, isBool, isInteger, minOf, maxOf } from "./types.ts";
+import { isDecimal, isText, isBool, isFloat, isInteger, minOf, maxOf } from "./types.ts";
 import { bindPredicate, bindSubstringKey, chargeText, TextSlot } from "./pipeline_text.ts";
-import { bindIntegerGroups, bindIntegerSeries, bindIntegerSlots } from "./integer_groups.ts";
+import { bindIntegerGroups, bindIntegerSeries, bindNumericSlots } from "./integer_groups.ts";
 import { GroupIndex } from "./typed_group_keys.ts";
 import { finalizeGroups, groupBytes, type GroupOutput } from "./group_output.ts";
 
@@ -45,7 +45,7 @@ type DecimalSlots = (DecimalSlot | undefined)[];
 export type Word = { kind: "bool" | "f32" | "f64"; value: number | null };
 type TextSlots = (TextSlot | undefined)[];
 // Aggregate columns are indexed by group creation order. Only the
-// first use of a shared decimal slot owns its growth and transitions.
+// first use of a shared decimal or float slot owns its growth and transitions.
 export type GroupFold =
   | { kind: "word"; word: Word; min: boolean; values: number[] }
   | {
@@ -72,7 +72,7 @@ export type GroupFold =
       values: (bigint | undefined)[];
       payload: number;
     }
-  | { kind: "float"; word: Word; totals: FloatTotals; first: boolean; avg: boolean }
+  | { kind: "float"; word: Word; totals: FloatTotals; first: boolean; op: FloatOp }
   | { kind: "numeric"; slot: DecimalSlot; totals: DecimalTotals; first: boolean; avg: boolean };
 
 function grow(folds: GroupFold[], capacity: number) {
@@ -124,12 +124,12 @@ function bindTest(
   words: (Word | undefined)[],
 ) {
   if (!filter) return { pass: null, testCost: 0n };
-  const fixed =
-    integerTest(filter, inputs, slots) ??
-    floatTest(filter, inputs.types, slots ? words : undefined);
+  const comparison = (expr: RExpr) =>
+    integerTest(expr, inputs, slots) ?? floatTest(expr, inputs, slots ? words : undefined);
+  const fixed = comparison(filter);
   if (fixed) return fixed;
   const pass = bindPredicate(filter, text, work, (expr) => {
-    const t = integerTest(expr, inputs, slots);
+    const t = comparison(expr);
     if (!t) return decimalComparison(expr, inputs, slots, decimal, work);
     return (node, i) => {
       work.units += t.testCost;
@@ -164,11 +164,20 @@ function decimalOperand(expr: RExpr, store: TableStore | null, prior: DecimalSlo
   return expr.kind === "constDecimal" || (expr.kind === "arith" && isDecimal(expr.result));
 }
 
-export function hasDecimalExtrema(plan: SelectPlan, store: TableStore) {
-  return plan.aggSpecs.some(
-    (s) =>
-      (s.plan === "min" || s.plan === "max") && s.operand && decimalOperand(s.operand, store, []),
-  );
+// Whole-table integer and bitmap-only counts already have packed kernels.
+// Prefer the typed chain for floating reductions and exact decimal extrema.
+export function hasTypedReduction(plan: SelectPlan, store: TableStore) {
+  return plan.aggSpecs.some(({ plan: op, operand }) => {
+    if (op === "sumFloat" || op === "avgFloat") return true;
+    if (!operand) return false;
+    if (op === "count" && operand.kind === "arith") return isFloat(operand.result);
+    if (op !== "min" && op !== "max") return false;
+    if (decimalOperand(operand, store, [])) return true;
+    if (operand.kind === "arith") return isFloat(operand.result);
+    if (operand.kind !== "column") return false;
+    const t = store.columnTypes()[operand.index];
+    return t?.kind === "scalar" && !t.host && isFloat(t.scalar);
+  });
 }
 
 function aggregateFields(plan: SelectPlan, store: TableStore | null, prior: DecimalSlots) {
@@ -277,6 +286,7 @@ function bindProject(
   const decimal: DecimalSlots = [];
   const ops: DecimalOp[] = [];
   let bindings: DecimalBindings | undefined;
+  let projections: Map<string, Word> | undefined;
   let emitCost = direct ? 0n : COSTS.rowProduced;
   const width = direct?.length ?? plan.projections.length;
   for (let c = 0; c < width; c++) {
@@ -356,18 +366,27 @@ function bindProject(
         continue;
       }
     }
-    const f = floatProjection(expr, inputs.types, slots ? priorWords : undefined);
+    const f = floatProjection(expr, inputs, slots ? priorWords : undefined);
     if (f) {
+      // Identical pure projections share the checked result in this stage.
+      // Every occurrence still pays for its operations, including on NULL.
+      emitCost += f.cost;
+      cols.push(null);
+      projections ??= new Map();
+      const prev = projections.get(f.key);
+      if (prev) {
+        words[c] = prev;
+        continue;
+      }
       const word: Word = { kind: f.width, value: null };
       words[c] = word;
-      emitCost += f.cost;
+      projections.set(f.key, word);
       ops.push((node, j) => {
         const x = f.read(node, j);
         if (x === undefined) return false;
         word.value = x;
         return true;
       });
-      cols.push(null);
       continue;
     }
     const p =
@@ -581,10 +600,12 @@ export function bindTerminal(
           }
         }
         meter.paths?.record("project/typed", Math.abs(i - leaf.first));
+        inputs.release();
         for (const lane of reads) lane.release();
       }
       return null;
     } finally {
+      inputs.release();
       for (const lane of reads) lane.release();
       if (!retry) yield* cursor.returnSteps();
     }
@@ -669,6 +690,7 @@ export function bindTerminal(
           data.blocks.push(block.map((col) => (n === col.length ? col : col.slice(0, n))));
           data.length += n;
         }
+        inputs.release();
         for (const lane of reads) lane.release();
         return !done;
       });
@@ -833,11 +855,16 @@ export function* typedChainSteps(
     const slot = decimal[c];
     const lane = text[c];
     const word = words[c];
-    if (word && word.kind !== "bool" && (op === "sumFloat" || op === "avgFloat")) {
+    if (
+      word &&
+      word.kind !== "bool" &&
+      (op === "sumFloat" || op === "avgFloat" || op === "count" || op === "min" || op === "max")
+    ) {
       const prior = floatTotals.get(word);
       const state = prior ?? new FloatTotals(word.kind);
       if (!prior) floatTotals.set(word, state);
-      folds.push({ kind: "float", word, totals: state, first: !prior, avg: op === "avgFloat" });
+      state.include(op);
+      folds.push({ kind: "float", word, totals: state, first: !prior, op });
     } else if (word && (op === "min" || op === "max")) {
       folds.push({ kind: "word", word, min: op === "min", values: [] });
     } else if (
@@ -863,7 +890,7 @@ export function* typedChainSteps(
       });
     } else return null;
   }
-  const integerSlots = bindIntegerSlots(folds, values);
+  const numericSlots = bindNumericSlots(folds, values);
   const unit = COSTS.aggregateAccumulate * BigInt(folds.length);
   let capacity = 0;
   const original = data ? data.rowBytes * data.length + (mixed?.payload ?? 0) : 0;
@@ -1056,8 +1083,8 @@ export function* typedChainSteps(
       if (at < 0) return false;
       folded++;
       survivors += size;
-      if (integerSlots) {
-        if (!integerSlots(j, at)) return false;
+      if (numericSlots) {
+        if (!numericSlots(j, at)) return false;
       } else {
         for (let a = 0; a < folds.length; a++) {
           const fold = folds[a]!;
@@ -1197,9 +1224,19 @@ export function* typedChainSteps(
     // Derived key slots can borrow the same page as their inputs.
     // Drop every view before advancing the cursor.
     const borrowed = Array.from(new Set([...reads, ...text]));
-    const cursor = store.scanRowsStepsIter(bound, direct ? false : leaf.phys.pkReverse);
+    const reverse = direct ? false : leaf.phys.pkReverse;
+    const cursor = store.scanRowsStepsIter(bound, reverse);
+    let prefix = 0;
     yield* cursor.foldPrefixSteps(INTEGER_BATCH, (node, first, end) => {
-      declined = !batch(node, first, end);
+      // A leaf window can cross a scan-wide checkpoint. Settle its prefix
+      // before evaluating any expression on the next row (cost.md §6.1).
+      const size = Math.abs(end - first);
+      const room = INTEGER_BATCH - prefix;
+      prefix = (prefix + size) % INTEGER_BATCH;
+      const mid = size <= room ? end : first + (reverse ? -room : room);
+      declined = !batch(node, first, mid);
+      if (!declined && !done && mid !== end) declined = !batch(node, mid, end);
+      inputs.release();
       for (const lane of borrowed) lane?.release();
       return !declined && !done;
     });

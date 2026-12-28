@@ -670,6 +670,21 @@ impl Node {
         }
     }
 
+    /// A bound floating operand may be on a clean or partially edited
+    /// page. Keep its stored width and sign bits until typed evaluation.
+    #[inline]
+    pub(crate) fn float_bits_at(&self, i: usize, c: usize) -> std::result::Result<Option<i64>, ()> {
+        match self.stored(i) {
+            Some((p, at)) => Ok(p.float_column(c).ok_or(())?.bits(at)),
+            None => match self.vals[self.private_slot(i)][c] {
+                Value::Float32(x) => Ok(Some(i64::from(x.to_bits()))),
+                Value::Float64(x) => Ok(Some(x.to_bits() as i64)),
+                Value::Null => Ok(None),
+                _ => Err(()),
+            },
+        }
+    }
+
     /// Read a bound integer column without constructing a Value.
     pub(crate) fn integer_at(
         &self,

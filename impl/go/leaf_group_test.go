@@ -242,6 +242,57 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 	}
 }
 
+// Fill the direct table partway through a batch and continue the run
+// after promotion. A gap freezes the run even when the missing key
+// arrives immediately afterwards. Rebuilds must preserve both sets.
+func TestLeafGroupHashConsecutiveKeys(t *testing.T) {
+	const n, gap = 3 * denseKeySlots, denseKeySlots + 71
+	m := newMeter()
+	r := paxRegion{width: 4, bitmap: make([]byte, 32), body: make([]byte, 1024)}
+	l := &paxLeaf{regions: []paxRegion{r}}
+	p := groupFold{types: []colType{{Scalar: scalarInt32}}, specs: []aggSpec{{plan: planCountStar}}}
+	for pass := range 2 {
+		for start := 0; start < n; start += 251 {
+			rows := min(251, n-start)
+			clear(r.bitmap)
+			for j := range rows {
+				i := start + j
+				if pass == 1 {
+					i = n - 1 - i
+				}
+				word := uint32(123 + i)
+				switch i {
+				case gap:
+					word++
+				case gap + 1:
+					word--
+				case gap + 2:
+					r.bitmap[j/8] |= 0x80 >> (j % 8)
+				case n - 1:
+					word = 122 // just below the run
+				}
+				binary.BigEndian.PutUint32(r.body[4*j:], word)
+			}
+			if !p.prepare(l, 0, rows, nil, nil, -1, m) || p.added != rows*(1-pass) {
+				t.Fatalf("pass %d start %d added %d", pass, start, p.added)
+			}
+			for j, id := range p.dense.ids[:rows] {
+				want := start + j
+				if pass == 1 {
+					want = n - 1 - want
+				}
+				if id != want {
+					t.Fatalf("pass %d ordinal %d want %d", pass, id, want)
+				}
+			}
+			p.commitGroups()
+		}
+		if p.dense.hash.prefix != gap {
+			t.Fatalf("prefix %d want %d", p.dense.hash.prefix, gap)
+		}
+	}
+}
+
 // Use more groups than the SIMD index has lanes. The first word is
 // MinInt32 (encoded zero), the last is MaxInt32, and the second pass
 // must find every key, including the overflow map and a late NULL.

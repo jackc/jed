@@ -581,12 +581,36 @@ measuring all the surviving rows.
      ordinary offsets and replace only the exception positions in this
      window with their full-width values before probing groups or folding
      operands. A short direct lookup table can map an exact interval of
-     integer keys to group ordinals. Misses still use ordinary first-seen
+     integer keys to group ordinals. A consecutive prefix in first-seen
+     order also permits lookup by subtraction. Check full key equality
+     or prove the mapping for the entire interval. A gap or NULL must
+     never alias a prior key. Misses still use ordinary first-seen
      admission and must respect the [group budget](cost.md).
+     Typed readers of intermediate results can use the same bounded
+     lookup when a projection or filter breaks the consecutive run.
   3. **Aggregates.** `COUNT(col)` folds the column's nullness only — no value is decoded; every other
      eligible aggregate operand resolves its value. Go can also feed byte comparisons, LIKE prefixes and NULL
      atoms into the [shared batch selection](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
      for packed integer aggregates.
+
+     For a plain floating-point region, a reader can bind the validated
+     binary32 or binary64 slots and validity map for a leaf window and feed
+     selected positions directly into typed projections and aggregate
+     state. Keep the borrow within the leaf and the working window bounded.
+     Use the ordinary reader for other encodings. Every IEEE bit pattern
+     can be data, including negative zero and NaN. Widen a binary32 input
+     only after reading it at its stored width.
+
+     Share decoding and a running total with its non-NULL count across
+     compatible grouped or whole-table reductions of the same operand,
+     width, selection and input order. A repeated pure expression can be
+     evaluated once within a stage when the operation tree, operand order,
+     widths, casts and literal bits agree. Preserve per-step
+     [rounding and special-value flags](float.md), the first equal
+     representative for extrema and independent output finalization. Keep
+     logical charges and memory reservations for each aggregate. Use the
+     same bounded checkpoints with both cost limits enabled and report the
+     physical path actually taken under native instrumentation.
   4. **Projection lane — survivors only.** During the tree walk the projection lane evaluates the
      filter and gathers the projected columns of surviving records only. Go can reuse the
      [shared bitmap](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -601,8 +625,8 @@ measuring all the surviving rows.
   is not decoded and does not raise — corruption below the page checksum is an engine bug, never user
   data. Verified by each core's `varwidth_lanes` battery — a variable-width table (NULLs, empty
   values, embedded `0x00` bytes, multibyte text, `NULL` array elements, compressed and out-of-line
-  values, a writer's dirty leaves) where every query runs on the lane (unmetered) and on the row path
-  (the same session under a `max_cost` it never reaches, which disables the lanes) and must agree on
+  values, a writer's dirty leaves) where every query runs on the lane and on the row path
+  (with the ceiling attempt disabled by the test harness) and must agree on
   rows **and** cost — plus the `varwidth_span` NoREC relation pairing each atom shape with a spelling
   the span compiler does not recognize (conformance.md §8).
   Go also uses the bitmap to skip rows on forward and reverse

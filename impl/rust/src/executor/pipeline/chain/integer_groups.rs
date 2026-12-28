@@ -56,7 +56,11 @@ const MAX_EXACT_WINDOWS: usize = 64;
 // Keep NULL out of the integer hash domain, including i64::MAX. A
 // repeated NULL then takes the same direct lookup as a small integer.
 const NULL_SLOT: usize = 4096;
-type Recent = [i32; NULL_SLOT + 1];
+pub(super) type Recent = [i32; NULL_SLOT + 1];
+
+pub(super) fn recent() -> Box<Recent> {
+    Box::new([0; NULL_SLOT + 1])
+}
 
 struct Exact {
     operand: fixed::IntegerSeries,
@@ -143,10 +147,10 @@ pub(super) struct IntegerGroups<'a> {
     cases: Vec<Conditional>,
     // Positive entries identify a small key exactly. Negative entries
     // cache other keys and require a full comparison.
-    recent: Box<Recent>,
     filter: Option<selection::Selection>,
     stars: Vec<i64>,
     inputs: Vec<Input>,
+    float_cols: Vec<usize>,
     slots: Vec<Option<usize>>,
 }
 
@@ -184,6 +188,11 @@ impl<'a> IntegerGroups<'a> {
         let mut exact = Vec::new();
         let mut transitions = Vec::new();
         let mut inputs = Vec::<Input>::new();
+        let float_cols = fold
+            .floats
+            .iter()
+            .map(|f| stage.words.iter().position(|(c, _)| *c == f.column))
+            .collect::<Option<Vec<_>>>()?;
         let mut slots = Vec::new();
         for (spec, op) in plan.agg_specs.iter().zip(&fold.folds) {
             if spec.plan == AggPlan::CountStar {
@@ -208,6 +217,10 @@ impl<'a> IntegerGroups<'a> {
                     });
                 }
                 transitions.push((*index, *first));
+                slots.push(None);
+                continue;
+            }
+            if matches!(op, Fold::Float { .. }) {
                 slots.push(None);
                 continue;
             }
@@ -242,13 +255,13 @@ impl<'a> IntegerGroups<'a> {
             key,
             second,
             cases,
-            recent: Box::new([0; NULL_SLOT + 1]),
             filter: plan
                 .filter
                 .get()
                 .and_then(|e| selection::Selection::bind(e, types, &[])),
             stars: vec![],
             inputs,
+            float_cols,
             slots,
         })
     }
@@ -356,10 +369,12 @@ impl<'a> IntegerGroups<'a> {
             .and_then(|f| f.values(self.key.col))
             .or_else(|| decode(self.key.col, &mut first).then_some(first.as_slice()));
         let wide_key = self.key.ty.class_body_width() == 8;
+        let recent = fold.recent.get_or_insert_with(recent);
         // With a single source for the key and reductions, update the
         // group directly. COUNT(*) includes a NULL bucket, SUM(v) does not.
         if !EXACT
             && !conditional
+            && self.float_cols.is_empty()
             && let Some(xs) = keys
             && self.inputs.iter().all(|input| input.col == self.key.col)
             && let Groups::Integer(_, index) = &mut fold.groups
@@ -373,12 +388,14 @@ impl<'a> IntegerGroups<'a> {
                     } else {
                         x
                     },
-                    &mut self.recent,
-                    &mut self.stars,
+                    recent,
                     index,
                     &mut fold.budget,
                     meter,
                 )?;
+                if id == self.stars.len() {
+                    self.stars.push(0);
+                }
                 self.stars[id] += 1;
                 if let Some(input) = self.inputs.first_mut() {
                     if id == input.values.len() {
@@ -456,7 +473,7 @@ impl<'a> IntegerGroups<'a> {
                 } else {
                     break;
                 };
-                let hit = self.recent[slot];
+                let hit = recent[slot];
                 if hit <= 0 {
                     break;
                 }
@@ -481,14 +498,7 @@ impl<'a> IntegerGroups<'a> {
                 source
             };
             let id = match &mut fold.groups {
-                Groups::Integer(_, index) => ordinal(
-                    key,
-                    &mut self.recent,
-                    &mut self.stars,
-                    index,
-                    &mut fold.budget,
-                    meter,
-                )?,
+                Groups::Integer(_, index) => ordinal(key, recent, index, &mut fold.budget, meter)?,
                 Groups::Tuple(index) => {
                     let k = self.second.unwrap();
                     let b = if BUCKET && k.col == self.key.col {
@@ -504,7 +514,7 @@ impl<'a> IntegerGroups<'a> {
                     } else {
                         node.integer_at(span.start + j, k.col, k.ty)
                     };
-                    let id = pair_ordinal(
+                    pair_ordinal(
                         [
                             key,
                             if BUCKET {
@@ -513,19 +523,18 @@ impl<'a> IntegerGroups<'a> {
                                 b
                             },
                         ],
-                        &mut self.recent,
+                        recent,
                         index,
                         &fold.fixed,
                         &mut fold.budget,
                         meter,
-                    )?;
-                    if id == self.stars.len() {
-                        self.stars.push(0);
-                    }
-                    id
+                    )?
                 }
                 _ => unreachable!(),
             };
+            if id == self.stars.len() {
+                self.stars.push(0);
+            }
             self.stars[id] += 1;
             if EXACT {
                 for &(index, first) in &self.transitions {
@@ -548,11 +557,21 @@ impl<'a> IntegerGroups<'a> {
                     }
                 }
             }
-            if !EXACT || !self.inputs.is_empty() {
+            if !EXACT || !self.inputs.is_empty() || !self.float_cols.is_empty() {
                 ids[i] = id;
             }
         }
         let n = count;
+        for (input, &col) in fold.floats.iter_mut().zip(&self.float_cols) {
+            input.resize(self.stars.len());
+            input.scatter(
+                node,
+                &fold.stages[0].words[col].1,
+                span.start,
+                &ids[..n],
+                SELECTED.then_some(rows),
+            )?;
+        }
         for input in &mut self.inputs {
             input.values.resize_with(self.stars.len(), Stats::default);
             let saved = self.exact.iter().find(|t| {
@@ -609,7 +628,7 @@ impl<'a> IntegerGroups<'a> {
 
     pub(super) fn finish(self, folds: &mut [Fold]) {
         for (op, slot) in folds.iter_mut().zip(self.slots) {
-            if matches!(op, Fold::Decimal { .. }) {
+            if matches!(op, Fold::Decimal { .. } | Fold::Float { .. }) {
                 continue; // Already accumulated in the chain's shared totals.
             }
             let Fold::Integer(kind, out) = op else {
@@ -639,10 +658,9 @@ fn decoded(x: i64, node: &Node, i: usize, col: usize, wide: bool) -> Option<i64>
 }
 
 #[inline]
-fn ordinal(
+pub(super) fn ordinal(
     key: Option<i64>,
     recent: &mut Recent,
-    stars: &mut Vec<i64>,
     index: &mut GroupIndex<i64>,
     budget: &mut Budget,
     meter: &Meter,
@@ -661,12 +679,9 @@ fn ordinal(
     if hit < 0 && index.keys[(-hit) as usize - 1] == key {
         return Ok((-hit) as usize - 1);
     }
-    let id = index.probe(key, 0, budget, meter)?;
+    let id = index.integer(key, budget, meter)?;
     let entry = i32::try_from(id + 1).unwrap_or(0);
     recent[bucket] = if high == 0 { entry } else { -entry };
-    if id == stars.len() {
-        stars.push(0);
-    }
     Ok(id)
 }
 

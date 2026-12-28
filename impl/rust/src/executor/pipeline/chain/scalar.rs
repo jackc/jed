@@ -2,7 +2,7 @@
 // equality canonicalizes NaNs and zeros only at lookup time.
 use super::*;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Word {
     Boolean,
     Single,
@@ -57,7 +57,7 @@ impl Word {
 
 // All fixed-width slots keep NULL separate from raw bits. A later stage
 // can forward a value without boxing it or normalizing a signed zero.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum WordInput {
     Column(usize),
     Literal(i64),
@@ -72,7 +72,7 @@ impl WordInput {
         }
     }
     #[inline]
-    fn read(self, row: Source) -> std::result::Result<Option<i64>, ()> {
+    fn read(self, row: Source, ty: Word) -> std::result::Result<Option<i64>, ()> {
         let c = match self {
             Self::Literal(n) => return Ok(Some(n)),
             Self::Column(c) => c,
@@ -80,10 +80,9 @@ impl WordInput {
         match row {
             Source::Slots(slots) => Ok(slots[c]),
             Source::Block(cols, i) => Ok(cols[c][i]),
+            Source::Leaf(node, i) if ty != Word::Boolean => node.float_bits_at(i, c),
             Source::Leaf(node, i) => match node.col_at(i, c).map_err(|_| ())? {
                 Value::Bool(x) => Ok(Some(i64::from(x))),
-                Value::Float32(x) => Ok(Some(x.to_bits() as i64)),
-                Value::Float64(x) => Ok(Some(x.to_bits() as i64)),
                 Value::Null => Ok(None),
                 _ => Err(()),
             },
@@ -91,6 +90,7 @@ impl WordInput {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
 pub(super) struct WordProjection {
     first: WordInput,
     start: Word,
@@ -98,6 +98,13 @@ pub(super) struct WordProjection {
     pub ty: Word,
 }
 impl WordProjection {
+    pub fn column(&self) -> Option<usize> {
+        match self.first {
+            WordInput::Column(c) if self.steps.is_empty() => Some(c),
+            _ => None,
+        }
+    }
+
     pub fn bind(mut expr: &RExpr, types: &[ColType]) -> Option<Self> {
         let mut steps = Vec::new();
         while let RExpr::Arith {
@@ -132,7 +139,7 @@ impl WordProjection {
             .sum()
     }
     pub fn eval(&self, row: Source) -> std::result::Result<Option<i64>, ()> {
-        let Some(first) = self.first.read(row)? else {
+        let Some(first) = self.first.read(row, self.start)? else {
             return Ok(None);
         };
         let mut bits = first;
@@ -140,7 +147,7 @@ impl WordProjection {
         for &(op, right, ty, result) in &self.steps {
             let rhs = if right == self.first {
                 first
-            } else if let Some(v) = right.read(row)? {
+            } else if let Some(v) = right.read(row, ty)? {
                 v
             } else {
                 return Ok(None);

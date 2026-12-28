@@ -268,7 +268,7 @@ func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width i
 	next := d.n
 	// Grow only from committed entries. Overfull buckets can use the
 	// overflow map until the next batch boundary.
-	if h := d.hash; h != nil && len(h.ids) < maxGroupHashSlots && d.n > len(h.ids)*3/4 {
+	if h := d.hash; h != nil && len(h.ids) < maxGroupHashSlots && d.n-h.prefix > len(h.ids)*3/4 {
 		d.hash = newGroupHash(d, nil, width)
 	}
 	for j := 0; j < len(keys); j += 64 {

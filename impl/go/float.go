@@ -760,21 +760,23 @@ func (a *floatSumAcc) add(v Value) { a.addNumber(v.asF64()) }
 
 func (a *floatSumAcc) addNumber(f float64) {
 	a.count++
-	switch {
-	case math.IsNaN(f):
-		a.sawNaN = true
-	case math.IsInf(f, 1):
-		a.sawPosInf = true
-	case math.IsInf(f, -1):
-		a.sawNegInf = true
-	default:
-		x := canonicalizeFloat64(f)
-		if a.is32 {
-			// Width-correct f32 fold: recover the f32-valued running total, add at binary32, re-widen.
-			a.total = float64(float32(a.total) + float32(x))
+	// One exponent test covers infinities and every NaN payload.
+	if math.Float64bits(f)&math.MaxInt64 >= 0x7ff0000000000000 {
+		if math.IsNaN(f) {
+			a.sawNaN = true
+		} else if f > 0 {
+			a.sawPosInf = true
 		} else {
-			a.total += x
+			a.sawNegInf = true
 		}
+		return
+	}
+	x := canonicalizeFloat64(f)
+	if a.is32 {
+		// Width-correct f32 fold: recover the f32-valued running total, add at binary32, re-widen.
+		a.total = float64(float32(a.total) + float32(x))
+	} else {
+		a.total += x
 	}
 }
 

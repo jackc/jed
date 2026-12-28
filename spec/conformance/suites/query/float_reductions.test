@@ -1,0 +1,113 @@
+# Revisit groups across packed pages. Each operand has its own validity
+# bits, including a group where every real input is NULL.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.order_by, query.order_by_keys, query.aggregate_filter, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, expr.arithmetic, expr.case, types.i32, types.f32, types.f64, cast.operator, cast.string_literal, null.three_valued, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE samples (id integer PRIMARY KEY, k integer, a real, b double precision)
+
+statement ok
+INSERT INTO samples
+SELECT g, CASE WHEN g%4=3 THEN NULL ELSE g%4 END,
+       CASE WHEN g%4=0 OR g%11=0 THEN NULL WHEN g=1 THEN 'NaN'::real
+            WHEN g%4=2 THEN '-0'::real ELSE 1.25::real END,
+       CASE WHEN g%13=0 THEN NULL WHEN g=4 THEN 'Infinity'::double precision
+            WHEN g=1152 THEN '-Infinity'::double precision ELSE (g%17-8)::double precision END
+FROM generate_series(1,1152) AS g
+
+# Reverse the order of SUM and AVG between the two widths.
+# max_cost: 100000
+# max_query_memory_bytes: 262144
+query IRIRRRIRRRR nosort
+SELECT k,avg(a),count(a),min(a),sum(a),max(a),count(b),sum(b),avg(b),max(b),min(b)
+FROM samples GROUP BY k ORDER BY k
+----
+0
+NULL
+0
+NULL
+NULL
+NULL
+266
+NaN
+NaN
+Infinity
+-Infinity
+1
+NaN
+262
+1.25
+NaN
+NaN
+266
+-24
+-0.09022556390977443
+8
+-8
+2
+0
+262
+-0
+-0
+-0
+266
+-22
+-0.08270676691729323
+8
+-8
+NULL
+1.25
+262
+1.25
+327.5
+1.25
+266
+-3
+-0.011278195488721804
+8
+-8
+
+# Select a subset before folding. The non-finite inputs are excluded.
+# max_cost: 100000
+# max_query_memory_bytes: 262144
+query IRRIRR nosort
+SELECT count(a),sum(a),avg(a),count(b),sum(b),avg(b)
+FROM samples WHERE b>=0 AND b<100 AND a>0 AND a<2
+----
+253
+316.25
+1.25
+253
+1007
+3.9802371541501977
+
+# Different selections must not share a running total or non-NULL count.
+# max_cost: 100000
+# max_query_memory_bytes: 262144
+query IRRIRR nosort
+SELECT k,sum(b) FILTER (WHERE a IS NULL),avg(b) FILTER (WHERE a IS NOT NULL),
+       count(b),sum(b),avg(b) FROM samples GROUP BY k ORDER BY k
+----
+0
+NaN
+NULL
+266
+NaN
+NaN
+1
+4
+-0.11570247933884298
+266
+-24
+-0.09022556390977443
+2
+-13
+-0.0371900826446281
+266
+-22
+-0.08270676691729323
+NULL
+4
+-0.028925619834710745
+266
+-3
+-0.011278195488721804

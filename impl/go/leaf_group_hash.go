@@ -13,6 +13,8 @@ const maxGroupHashSlots = 1 << 16
 // group ordinals. Occupied lanes are a prefix, so even the zero word
 // (the minimum integer) can be distinguished from an unused lane.
 type groupHash struct {
+	base     uint64
+	prefix   int // consecutive keys whose ordinal is word - base
 	words16  []uint16
 	words32  []uint32
 	words64  []uint64
@@ -26,6 +28,22 @@ type groupHash struct {
 // committed groups and provisional keys in the same ordinal order, so
 // earlier rows in that batch keep their IDs. NULL has its own ordinal.
 func newGroupHash(d *denseGroups, pending []Value, width int) *groupHash {
+	h := &groupHash{}
+	if d.hash != nil {
+		h.base, h.prefix = d.hash.base, d.hash.prefix
+	} else if d.n+len(pending) == denseKeySlots && d.null < 0 {
+		// A full direct index may be a run of adjacent keys. Validate
+		// both the complete word and the first-seen ordinal in every slot.
+		h.base = packedGroupWord(d.keyAt(0), width)
+		for h.prefix < denseKeySlots {
+			word := h.base + uint64(h.prefix)
+			slot := d.slots[word&(denseKeySlots-1)]
+			if slot.word != word || int(slot.id) != h.prefix+1 {
+				break
+			}
+			h.prefix++
+		}
+	}
 	lanes, wordBits := (simd.Uint64s{}).Len(), 64
 	if width == 2 {
 		lanes, wordBits = (simd.Uint16s{}).Len(), 32 // high bits of the same product as int32
@@ -33,14 +51,12 @@ func newGroupHash(d *denseGroups, pending []Value, width int) *groupHash {
 		lanes, wordBits = (simd.Uint32s{}).Len(), 32
 	}
 	buckets := 64
-	for buckets*lanes < maxGroupHashSlots && buckets*lanes*3/4 < d.n+256 {
+	for buckets*lanes < maxGroupHashSlots && buckets*lanes*3/4 < d.n-h.prefix+typedBatchRows {
 		buckets *= 2
 	}
-	h := &groupHash{
-		ids:   make([]int, buckets*lanes),
-		used:  make([]int, buckets),
-		shift: uint(wordBits - bits.TrailingZeros(uint(buckets))),
-	}
+	h.ids = make([]int, buckets*lanes)
+	h.used = make([]int, buckets)
+	h.shift = uint(wordBits - bits.TrailingZeros(uint(buckets)))
 	if width == 2 {
 		h.words16 = make([]uint16, len(h.ids))
 	} else if width == 4 {
@@ -48,7 +64,7 @@ func newGroupHash(d *denseGroups, pending []Value, width int) *groupHash {
 	} else {
 		h.words64 = make([]uint64, len(h.ids))
 	}
-	for i := range d.n {
+	for i := h.prefix; i < d.n; i++ {
 		key := d.keyAt(i)
 		if !key.IsNull() {
 			h.intern(packedGroupWord(key, width), i)
@@ -66,6 +82,17 @@ func newGroupHash(d *denseGroups, pending []Value, width int) *groupHash {
 // bits still spread across buckets. Bound each lookup to one vector probe
 // and, for a full bucket, one ordinary Go map lookup.
 func (h *groupHash) intern(word uint64, next int) int {
+	if h.prefix != 0 {
+		delta := word - h.base
+		if delta < uint64(h.prefix) {
+			return int(delta)
+		}
+		// A gap, an out-of-order key or a NULL freezes the prefix.
+		if next == h.prefix && delta == uint64(next) {
+			h.prefix++
+			return next
+		}
+	}
 	var bucket, at, lane, lanes int
 	switch {
 	case h.words32 != nil:

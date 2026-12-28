@@ -5140,7 +5140,9 @@ an inline projection or a materialized CTE. Keep the resolved floating
 width through each projection and in the group state. A reader of owned
 columns borrows immutable blocks. Distinguish NULL from every IEEE value,
 including NaN and negative zero. A projection can expose the same column
-more than once without sharing mutable aggregate state.
+more than once. Outputs with identical inputs, filters, order and width
+can share a typed fold as on [packed leaves](packed-leaf.md) while
+retaining independent result types and finalization.
 
 Use the existing [floating-point rules](float.md) for each operand.
 Evaluate in producer order, including any window on the producer. Keep
@@ -5156,7 +5158,8 @@ with a floating-point constant uses SQL total order, including equality
 of signed zeros and the position of NaN. Preserve the input width until
 the comparison promotes it, and charge the comparison even for NULL.
 When every aggregate uses integer state, the reader can bind the integer
-update loop once per query. Mixed groups update in aggregate order.
+update loop once per query. Independent, non-throwing updates may run by
+column. Keep per-group input order and observable error order.
 
 Retain the logical costs, cardinalities, spool lifetimes and group
 reservations of the plan. Keep bounded checkpoints under both ceilings.

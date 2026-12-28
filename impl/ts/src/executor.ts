@@ -316,7 +316,7 @@ import { residentSteps } from "./resident.ts";
 import { ownedWindow, unionPositions } from "./typed_positions.ts";
 import { type CteBuffer, cteBytes, foldIntegerBlocksSteps, integerBlocksSteps, integerListSteps, integerRowsSteps } from "./integer_cte.ts";
 import { groupWindow, groupRow, type GroupOutput, finalizeLaneGroups, groupBytes } from "./group_output.ts";
-import { chainCosts, type ChainCosts, bindTerminal, hasDecimalExtrema, typedChainSteps, type ChainSource } from "./typed_chain.ts";
+import { chainCosts, type ChainCosts, bindTerminal, hasTypedReduction, typedChainSteps, type ChainSource } from "./typed_chain.ts";
 import {
   completeRows, unknownRows, scanRows, orderedJoinRows, sortOutputRows,
   type RowCounts, type Observation, type Checkpoint,
@@ -36455,7 +36455,7 @@ export class Engine {
     const fetchCost = doScan ? COSTS.indexFetch * BigInt(store.pointFetches(b)) : 0n;
 
     const grouped = gset.keyCols.length !== 0;
-    if (doScan && (grouped || hasDecimalExtrema(plan, store)) &&
+    if (doScan && (grouped || hasTypedReduction(plan, store)) &&
         (!plan.filter || !callsHostKernel(plan.filter))) {
       const work = grouped && this.boundedBlockingEligible(plan) ? this.session.workMem : 0;
       const groups = yield* this.tryTypedGroupsSteps(plan, [], { store, bound: b }, work, meter);

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PathProfile } from "../src/execution_paths.ts";
-import { createDatabase, EngineError, openDatabase } from "../src/tooling.ts";
+import { createDatabase, EngineError, laneCeiling, openDatabase } from "../src/tooling.ts";
 import { intValue } from "../src/value.ts";
 import { memDb } from "./mem_db.ts";
 
@@ -235,7 +235,19 @@ test("typed floating groups agree with the ordinary spill path under both ceilin
     const typed = db.session({ ...limits, capturePlan: true, capturePaths: true });
     const spilled = db.session({ ...limits, capturePlan: true, capturePaths: true });
     spilled.setWorkMem(1024);
+    const packed = [
+      "SELECT k,count(x),sum(x),avg(x),min(x),max(x),count(y),sum(y),avg(y),min(y),max(y) FROM r GROUP BY k ORDER BY k",
+      "SELECT k,count(*),sum(x),avg(y),min(x),max(y),sum(v) FROM r WHERE v<3 GROUP BY k ORDER BY k",
+      "SELECT k,max(y),count(x),min(y),avg(x),count(y),sum(x) FROM r WHERE id>=13 AND x>=-4.5::real GROUP BY k ORDER BY k",
+    ];
+    const whole = [
+      "SELECT count(x*x),sum(x*x),avg(x*x),min(x*x),max(x*x) FROM r",
+      "SELECT count(*),sum(y),avg(y),min(y),max(y) FROM r WHERE y>=0.0",
+      "SELECT min(x),max(x) FROM r WHERE x>=0.1",
+    ];
     for (const sql of [
+      ...packed,
+      ...whole,
       "WITH c AS MATERIALIZED (SELECT k,y FROM r) SELECT k,count(y),sum(y),avg(y),min(y),max(y) FROM c GROUP BY k ORDER BY k",
       "WITH c AS MATERIALIZED (SELECT k,v,x,y FROM r) SELECT k,count(*),sum(x),avg(y),min(x),max(y),sum(v) FROM c GROUP BY k ORDER BY k LIMIT 10",
       "WITH c AS MATERIALIZED (SELECT k,v,x,x AS a FROM r ORDER BY id DESC LIMIT 900 OFFSET 20) SELECT k,count(a),avg(x),sum(a),sum(v) FROM c GROUP BY k ORDER BY k",
@@ -250,9 +262,22 @@ test("typed floating groups agree with the ordinary spill path under both ceilin
         return { values, ...rows.stats };
       };
       const a = observe(typed);
-      const b = observe(spilled);
-      assert.equal(a.paths.find((p) => p.path === "group/typed")?.materializedRows, 0n, sql);
-      assert.ok(!a.paths.some((p) => p.path === "fallback/group"), sql);
+      // An ungrouped reduction cannot spill. Force its ordinary row
+      // implementation for comparison, keeping both ceilings active.
+      laneCeiling.off = whole.includes(sql);
+      let b: typeof a;
+      try {
+        b = observe(spilled);
+      } finally {
+        laneCeiling.off = false;
+      }
+      const path = packed.includes(sql)
+        ? "group/packed"
+        : whole.includes(sql)
+          ? "aggregate/typed"
+          : "group/typed";
+      assert.equal(a.paths.find((p) => p.path === path)?.materializedRows, 0n, sql);
+      assert.ok(!a.paths.some((p) => p.path.startsWith("fallback/")), sql);
       assert.deepEqual({ ...a, paths: [] }, { ...b, paths: [] }, sql);
     }
     typed.close();

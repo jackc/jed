@@ -1,4 +1,4 @@
-// A direct integer GROUP BY resolves keys once per batch. GroupIndex owns
+// A direct integer-key GROUP BY resolves keys once per batch. GroupIndex owns
 // the SQL keys and ordinals. The cache below is only a hint for repeat keys.
 import type { ColType } from "./catalog.ts";
 import { bindSelection, decodeWindow } from "./integer_selection.ts";
@@ -19,6 +19,7 @@ import type { GroupIndex } from "./typed_group_keys.ts";
 import { isInteger, maxOf, minOf } from "./types.ts";
 
 type Fold = Extract<GroupFold, { kind: "integer" }>;
+type FloatFold = Extract<GroupFold, { kind: "float" }>;
 type Input = {
   col: number;
   count?: Fold;
@@ -59,18 +60,28 @@ function accumulate(
   return true;
 }
 
-// Bind an integer-only reader once. Slot arrays change as CTE blocks
+// Bind numeric readers once. Slot arrays change as CTE blocks
 // advance and output arrays grow, so only retain the slot and fold indices.
-export function bindIntegerSlots(folds: GroupFold[], slots: (Float64Array | undefined)[]) {
+export function bindNumericSlots(folds: GroupFold[], slots: (Float64Array | undefined)[]) {
   const inputs: Input[] = [];
   const stars: Fold[] = [];
+  const floats: FloatFold[] = [];
   for (const f of folds) {
+    if (f.kind === "float") {
+      if (f.first) floats.push(f);
+      continue;
+    }
     if (f.kind !== "integer" || f.word || f.lane || f.slot) return null;
     if (f.op === "countStar") stars.push(f);
     else addInput(inputs, f.c, f, f.op);
   }
   return (row: number, id: number) => {
     for (let i = 0; i < stars.length; i++) stars[i]!.values[id]!++;
+    for (let i = 0; i < floats.length; i++) {
+      const f = floats[i]!;
+      const x = f.word.value;
+      if (x !== null) f.totals.add(id, x);
+    }
     for (let i = 0; i < inputs.length; i++) {
       const c = inputs[i]!;
       if (
@@ -262,6 +273,7 @@ class IntegerGroups {
   readonly rows = new Uint8Array(INTEGER_BATCH);
   readonly ids = new Uint32Array(INTEGER_BATCH);
   readonly inputs: Input[] = [];
+  readonly floats: { col: number; totals: FloatFold["totals"] }[] = [];
   readonly stars: Fold[] = [];
   pair?: KeyPart;
   cases?: CaseInputs;
@@ -411,6 +423,16 @@ class IntegerGroups {
       const values = star.values;
       for (let j = 0; j < kept; j++) values[ids[j]!]!++;
     }
+    // Reuse the selected positions and group ordinals for every float
+    // column. Keep the original scan order even when a key repeats.
+    for (const { col, totals } of this.floats) {
+      const read = packed.bindFloatSlot(col, totals.width);
+      if (!read) return -1;
+      for (let j = 0; j < kept; j++) {
+        const x = read(first + rows[j]!);
+        if (x !== null) totals.add(ids[j]!, x);
+      }
+    }
     for (const input of this.inputs) {
       const c = input.col;
       let saved = cached?.inputs.get(c) ?? this.keyValues(c) ?? input.saved;
@@ -504,6 +526,12 @@ export function bindIntegerGroups(
   let windows = 0;
   for (let i = 0; i < folds.length; i++) {
     const f = folds[i]!;
+    if (f.kind === "float") {
+      const operand = plan.aggSpecs[i]!.operand;
+      if (operand?.kind !== "column") return null;
+      if (f.first) result.floats.push({ col: operand.index, totals: f.totals });
+      continue;
+    }
     if (f.kind === "numeric") {
       const operand = plan.aggSpecs[i]!.operand;
       if (!operand) return null;

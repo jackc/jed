@@ -69,6 +69,43 @@ func (s *denseFloat) extremum(plan aggPlan, width int) Value {
 	return Float64Value(v)
 }
 
+// Publish directly into a typed block. SUM and AVG still finish at
+// their own positions in the aggregate list, including overflow checks.
+func (s *denseFloat) write(dst *batchColumn, at int, plan aggPlan) error {
+	if plan == planCount {
+		dst.i64[at] = s.total.count
+		return nil
+	}
+	if s.total.count == 0 {
+		dst.nulls[at/8] |= 0x80 >> (at % 8)
+		return nil
+	}
+	var err error
+	switch plan {
+	case planMin, planMax:
+		v := s.lo
+		if plan == planMax {
+			v = s.hi
+		}
+		if dst.class == layoutFloat32 {
+			dst.f32[at] = float32(v)
+		} else {
+			dst.f64[at] = v
+		}
+	case planSumFloat32:
+		dst.f32[at], _, err = s.total.sumF32()
+	case planAvgFloat32:
+		dst.f32[at], _, err = s.total.avgF32()
+	case planSumFloat64:
+		dst.f64[at], _, err = s.total.sumF64()
+	case planAvgFloat64:
+		dst.f64[at], _, err = s.total.avgF64()
+	default:
+		panic("unexpected floating aggregate")
+	}
+	return err
+}
+
 func (s *denseFloat) restore(a *acc, width int) {
 	switch a.plan {
 	case planCount:

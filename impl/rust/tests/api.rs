@@ -1034,7 +1034,7 @@ fn execution_paths_buffered_float_groups() {
         )
         .unwrap();
         s.execute(
-            "INSERT INTO t SELECT g,g%37,g%113-56, \
+            "INSERT INTO t SELECT g,CASE WHEN g%41=0 THEN NULL ELSE g%37 END,g%113-56, \
              CASE WHEN g%19=0 THEN NULL ELSE (g-300)::real END, \
              CASE WHEN g%11=0 THEN NULL ELSE (g%101-50)::double precision END \
              FROM generate_series(1,700) AS g",
@@ -1051,7 +1051,15 @@ fn execution_paths_buffered_float_groups() {
         max_query_memory_bytes: 1 << 20,
         ..Default::default()
     });
-    for sql in [
+    let direct = [
+        "SELECT k,count(x),sum(x),avg(x),min(x),max(x),count(y),sum(y),avg(y),min(y),max(y) \
+         FROM t GROUP BY k ORDER BY k",
+        "SELECT k,count(*),sum(v),avg(y),min(y),max(x),count(x),avg(x),sum(x) \
+         FROM t WHERE v>20 GROUP BY k ORDER BY k",
+        "SELECT k,count(x*x),sum(x*x),avg(x*x),min(x*x),max(x*x),min(y),max(y) \
+         FROM t WHERE y>=0.0 GROUP BY k ORDER BY k",
+    ];
+    let typed = [
         "WITH c AS MATERIALIZED (SELECT k,y FROM t) \
          SELECT k,count(y),sum(y),avg(y),min(y),max(y) FROM c GROUP BY k ORDER BY k LIMIT 10",
         "WITH c AS MATERIALIZED (SELECT k,v,x,y FROM t) \
@@ -1065,7 +1073,12 @@ fn execution_paths_buffered_float_groups() {
          GROUP BY k ORDER BY k",
         "SELECT k,j,count(*),sum(v),min(v),max(v) FROM \
          (SELECT id%13 AS k,id%7 AS j,x*x+y AS v FROM t) d GROUP BY k,j ORDER BY k,j",
-    ] {
+    ];
+    for (sql, path) in direct
+        .into_iter()
+        .map(|q| (q, "group/packed"))
+        .chain(typed.into_iter().map(|q| (q, "group/typed")))
+    {
         s.set_work_mem(1 << 20);
         let mut q = s.query(sql, &[]).unwrap();
         let actual = q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
@@ -1074,7 +1087,7 @@ fn execution_paths_buffered_float_groups() {
             stats
                 .paths
                 .iter()
-                .any(|p| p.path == "group/typed" && p.materialized_rows == 0),
+                .any(|p| p.path == path && p.materialized_rows == 0),
             "{sql}: {:?}",
             stats.paths
         );
@@ -1086,6 +1099,24 @@ fn execution_paths_buffered_float_groups() {
         assert_eq!(stats.plan, spilled.stats().plan, "{sql}");
     }
     s.set_work_mem(1 << 20);
+    for sql in [
+        "SELECT count(*),sum(y),avg(y),min(y),max(y) FROM t WHERE y>=0.0",
+        "SELECT count(x*x),sum(x*x),avg(x*x),min(x*x),max(x*x) FROM t",
+    ] {
+        let mut q = s.query(sql, &[]).unwrap();
+        let rows = q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows.len(), 1);
+        let stats = q.stats();
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+        assert!(
+            stats
+                .paths
+                .iter()
+                .any(|p| p.path == "aggregate/typed" && p.rows == 700 && p.materialized_rows == 0),
+            "{sql}: {:?}",
+            stats.paths
+        );
+    }
     // The intermediate v, w and z slots occupy different positions from
     // their source columns. Descending order visits NaN, NULL and -0.
     s.execute(

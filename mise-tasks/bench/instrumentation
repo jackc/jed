@@ -25,6 +25,7 @@ cases = {
   "control_live_cte" => [3, 11],
   "control_live_real_cte" => [3, 11],
   "control_live_mixed_cte" => [3, 11],
+  "control_live_repeated" => [3, 11],
   "full_scan_egroup_case_pair" => [3, 250],
   "hash_join_equijoin" => [18, 1800],
   "join_inl_topn" => [22, 5000],

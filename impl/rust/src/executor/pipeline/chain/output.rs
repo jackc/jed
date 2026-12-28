@@ -206,6 +206,7 @@ pub(super) fn finalize(
     groups: Groups,
     mut folds: Vec<Fold>,
     totals: Vec<Vec<fixed::Total>>,
+    floats: Vec<floats::Input>,
     plan: &SelectPlan,
     meter: &mut Meter,
 ) -> Result<Option<GroupOutput>> {
@@ -229,7 +230,11 @@ pub(super) fn finalize(
     for op in &mut folds {
         cols.push(match op {
             Fold::Text(..) => Column::Text(Vec::with_capacity(n)),
-            Fold::Float { width, .. } if width.is_float32() => {
+            Fold::Float {
+                output: floats::Output::Count,
+                ..
+            } => Column::Integer(Vec::with_capacity(n)),
+            Fold::Float { index, .. } if floats[*index].ty == Word::Single => {
                 Column::Single(Vec::with_capacity(n))
             }
             Fold::Float { .. } => Column::Double(Vec::with_capacity(n)),
@@ -245,17 +250,43 @@ pub(super) fn finalize(
         meter.poll()?;
         for (col, op) in cols[width..].iter_mut().zip(&mut folds) {
             match (col, op) {
-                (
-                    out,
-                    Fold::Float {
-                        width, avg, values, ..
-                    },
-                ) => {
+                (out, Fold::Float { index, output }) => {
+                    use floats::Output;
+                    let input = &floats[*index];
+                    let total = input.totals[at];
+                    match output {
+                        Output::Count => {
+                            let Column::Integer(v) = out else {
+                                unreachable!()
+                            };
+                            v.push(Some(total.count));
+                            continue;
+                        }
+                        Output::Min | Output::Max => {
+                            let bits = if matches!(output, Output::Min) {
+                                &input.min
+                            } else {
+                                &input.max
+                            };
+                            let x = (total.count != 0).then(|| bits.as_ref().unwrap()[at]);
+                            match out {
+                                Column::Single(v) => v.push(x.map(|n| f32::from_bits(n as u32))),
+                                Column::Double(v) => v.push(x.map(|n| f64::from_bits(n as u64))),
+                                _ => unreachable!(),
+                            }
+                            continue;
+                        }
+                        Output::Sum | Output::Average => {}
+                    }
                     // The resident attempt reserved output for every group.
                     // A finite overflow stops before admitting this result.
                     // Let the ordered emitter handle that SQL error, never
                     // a cancellation or an exhausted budget.
-                    let Ok(value) = finalize_float_fold(*width, *avg, values[at]) else {
+                    let Ok(value) = finalize_float_fold(
+                        input.sum.unwrap(),
+                        matches!(output, Output::Average),
+                        total,
+                    ) else {
                         meter.guard()?;
                         return Ok(None);
                     };

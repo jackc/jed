@@ -25,6 +25,12 @@ module BenchPaths
   def check_control(name, paths, context)
     by_label = paths.to_h { |label, _, *counts| [label, counts] }
     case name
+    when "control_live_repeated"
+      abort "lost packed float grouping in #{context}" unless by_label["group/packed"]&.take(2) == [100_000, 0] &&
+        !by_label.key?("group/row") && !by_label.key?("fallback/group")
+    when "full_scan_foperand_shared"
+      aggregate = by_label["aggregate/typed"] || by_label["aggregate/packed"]
+      abort "lost typed float reductions in #{context}" unless aggregate&.take(2) == [100_000, 0]
     when "control_gkeys_cte", "full_scan_grouppipe_reader",
          "control_live_cte", "control_live_real_cte", "control_live_mixed_cte"
       abort "lost typed CTE grouping in #{context}" unless by_label["group/typed"]&.take(2) == [100_000, 0] &&

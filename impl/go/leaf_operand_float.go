@@ -14,7 +14,7 @@ type floatInputKey struct {
 
 type floatOperandInput struct {
 	col    int
-	narrow *[256]uint32 // IEEE bits at binary32 width
+	narrow []float32
 	wide   []float64
 	nulls  [4]uint64
 }
@@ -51,7 +51,7 @@ func (b *operandBatch) bindFloatPair(e *rExpr, out *batchColumn, inputs map[floa
 		src[i] = newFloatOperandInput(-1, width)
 		if width == 4 {
 			for j := range src[i].narrow {
-				src[i].narrow[j] = uint32(v.num)
+				src[i].narrow[j] = math.Float32frombits(uint32(v.num))
 			}
 		} else {
 			for j := range src[i].wide {
@@ -97,23 +97,48 @@ func floatOperandConstant(e *rExpr, env *evalEnv) (Value, int64, bool) {
 func newFloatOperandInput(col, width int) *floatOperandInput {
 	in := &floatOperandInput{col: col}
 	if width == 4 {
-		in.narrow = new([256]uint32)
+		in.narrow = make([]float32, typedBatchRows)
 	} else {
-		in.wide = make([]float64, 256)
+		in.wide = make([]float64, typedBatchRows)
 	}
 	return in
 }
 
 func (in *floatOperandInput) load(r *paxRegion, first, end int) {
 	if in.narrow != nil {
-		// A plain 4-byte region unpacks without a sign adjustment.
-		r.unpack32(first, end, in.narrow)
+		r.unpackReal(first, in.narrow[:end-first])
 	} else {
 		r.unpackFloats(first, in.wide[:end-first])
 	}
 	for i := 0; i < end-first; i += 64 {
 		in.nulls[i/64] = leafBitmapWord(r.bitmap, first+i)
 	}
+}
+
+// A projected pair uses the same checked SIMD operations as a packed
+// pair. Borrow the slots directly unless SQL promotes real to double.
+func (x *typedExpr) evalFloatPair(out, a, b *batchColumn, rows int, selected [4]uint64) *batchColumn {
+	left := floatOperandInput{narrow: a.f32, wide: a.f64}
+	right := floatOperandInput{narrow: b.f32, wide: b.f64}
+	for i := 0; i < rows; i += 64 {
+		left.nulls[i/64] = binary.BigEndian.Uint64(a.nulls[i/8:])
+		right.nulls[i/64] = binary.BigEndian.Uint64(b.nulls[i/8:])
+	}
+	if out.class == layoutFloat64 {
+		if a.class == layoutFloat32 {
+			var tmp [typedBatchRows]float64
+			left.wide = a.floats(tmp[:rows])
+		}
+		if b.class == layoutFloat32 {
+			var tmp [typedBatchRows]float64
+			right.wide = b.floats(tmp[:rows])
+		}
+	}
+	p := floatOperandPair{op: x.op, left: &left, right: &right, out: out}
+	if !p.compute(rows, selected) {
+		return nil
+	}
+	return out
 }
 
 func (p *floatOperandPair) compute(rows int, selected [4]uint64) bool {
@@ -137,8 +162,8 @@ func (p *floatOperandPair) compute32(rows int, selected *[4]uint64) bool {
 	inf := simd.BroadcastUint32s(0x7f800000)
 	i, n := 0, zero.Len()
 	for ; i+n <= rows; i += n {
-		x := simd.LoadUint32s(p.left.narrow[i:]).BitsToFloat32()
-		y := simd.LoadUint32s(p.right.narrow[i:]).BitsToFloat32()
+		x := simd.LoadFloat32s(p.left.narrow[i:])
+		y := simd.LoadFloat32s(p.right.narrow[i:])
 		var z simd.Float32s
 		switch p.op {
 		case opAdd:
@@ -211,8 +236,7 @@ func (p *floatOperandPair) checked(first, end int, selected *[4]uint64) bool {
 			continue
 		}
 		if p.out.class == layoutFloat32 {
-			x := math.Float32frombits(p.left.narrow[i])
-			y := math.Float32frombits(p.right.narrow[i])
+			x, y := p.left.narrow[i], p.right.narrow[i]
 			z, err := float32Op(p.op, x, y)
 			if err != nil {
 				return false

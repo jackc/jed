@@ -794,6 +794,14 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				path = "group/packed"
 				groupedFold = &groupFold{decimalGrowth: fold.decimalGrowth, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands, extrema: fold.extrema}
 				groupedFold.reuse = sharedAggregates(fold.specs, nil, meter, true)
+				// An independent mask per group would widen the same float
+				// slots and build their order words once for every key.
+				for _, s := range fold.specs {
+					if s.plan != planCountStar && s.plan != planCount && leafFloatType(&fold.types[s.operand.index]) {
+						groupedFold.floatValues = true
+						break
+					}
+				}
 				if native != nil {
 					path = "group/typed"
 					native.coverage = coverage

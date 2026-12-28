@@ -800,6 +800,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     cost limits and bounded-spill fallback.
   - [x] [Floating-point operands across intermediate results](spec/design/go-typed-execution.md#floating-point-operands-across-intermediate-results)
     with nullable real, double precision and integer aggregates sharing a group.
+  - [x] [Direct packed floating-point aggregation](spec/design/packed-leaf.md)
+    with typed reads and shared reductions under both cost limits.
   - [x] [Text in Rust and TypeScript inline chains](spec/design/go-typed-execution.md#text-in-rust-and-typescript-inline-chains)
     with reverse batches, predicate short-circuiting, projected aliases
     and grouped text extrema alongside integer aggregates.

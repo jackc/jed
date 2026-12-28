@@ -1,10 +1,10 @@
 // Typed floating-point projections and running group totals (float.md §§5,7).
-import type { ColType } from "./catalog.ts";
+import type { IntegerInputs } from "./integer_pipeline.ts";
 import { COSTS } from "./costs.ts";
 import { EngineError } from "./errors.ts";
 import { checkedFloatArith, operatorCost } from "./eval.ts";
 import { resolveFloatFold, type RExpr } from "./executor.ts";
-import { colAtNow, type PNode } from "./pmap.ts";
+import { colAtNow, type PackedLeaf, type PNode, storedIndex, storedLeaf } from "./pmap.ts";
 import type { Word } from "./typed_chain.ts";
 import { isFloat } from "./types.ts";
 import { canonFloat, floatTotalCmp } from "./value.ts";
@@ -14,13 +14,18 @@ type Width = "f32" | "f64";
 // including both infinities and NaN, are ordinary input data.
 type Projection = {
   width: Width;
+  // A stage-local identity of the checked arithmetic tree, including
+  // operand order, casts, individual rounding widths and signed zero.
+  key: string;
   read: (node: PNode | null, i: number) => number | null | undefined;
   cost: bigint;
 };
 
+export type FloatColumn = Projection & { release: () => void };
+
 export function floatProjection(
   expr: RExpr,
-  types: ColType[],
+  inputs: IntegerInputs,
   slots?: (Word | undefined)[],
   depth = 8,
 ): Projection | null {
@@ -30,36 +35,76 @@ export function floatProjection(
     if (slots) {
       const s = slots[c];
       if (!s || s.kind === "bool") return null;
-      return { width: s.kind, cost: 0n, read: () => s.value };
+      return { width: s.kind, key: `c${c}`, cost: 0n, read: () => s.value };
     }
-    const t = types[c];
+    const t = inputs.types[c];
     if (t?.kind !== "scalar" || t.host || !isFloat(t.scalar)) return null;
+    inputs.floats ??= new Map();
+    const columns = inputs.floats;
+    const prior = columns.get(c);
+    if (prior) return prior;
     const width = t.scalar === "f32" ? "f32" : "f64";
-    return {
+    let page: PackedLeaf | undefined;
+    let get: ReturnType<PackedLeaf["bindFloatSlot"]>;
+    // WHERE can read the same slot as a projection. A position marks
+    // the cache entry so NULL and every IEEE value remain usable.
+    let at = -1;
+    let last: number | null = null;
+    const column: FloatColumn = {
       width,
+      key: `c${c}`,
       cost: 0n,
+      release() {
+        page = undefined;
+        get = undefined;
+      },
       read(node, i) {
+        const p = storedLeaf(node!, i);
+        if (p) {
+          if (page !== p) {
+            get = p.bindFloatSlot(c, width);
+            page = p;
+            at = -1;
+          }
+          if (get) {
+            const index = storedIndex(node!, i);
+            if (at !== index) {
+              last = get(index);
+              at = index;
+            }
+            return last;
+          }
+        }
         const x = colAtNow(node!, i, c);
         return x?.kind === width ? x.value : x?.kind === "null" ? null : undefined;
       },
     };
+    columns.set(c, column);
+    return column;
   }
   if (expr.kind === "constFloat")
-    return { width: expr.ty === "f32" ? "f32" : "f64", cost: 0n, read: () => expr.value };
+    return {
+      width: expr.ty === "f32" ? "f32" : "f64",
+      key: `${expr.ty}:${Object.is(expr.value, -0) ? "-0" : expr.value}`,
+      cost: 0n,
+      read: () => expr.value,
+    };
   if (expr.kind === "cast" && expr.target === "f64" && !expr.to && !expr.kreg) {
-    const p = floatProjection(expr.operand, types, slots, depth - 1);
-    return p && { width: "f64", cost: p.cost + COSTS.operatorEval, read: p.read };
+    const p = floatProjection(expr.operand, inputs, slots, depth - 1);
+    return (
+      p && { width: "f64", key: `f64(${p.key})`, cost: p.cost + COSTS.operatorEval, read: p.read }
+    );
   }
   if (expr.kind !== "arith" || expr.kreg || !isFloat(expr.result)) return null;
-  const left = floatProjection(expr.lhs, types, slots, depth - 1);
-  const right = floatProjection(expr.rhs, types, slots, depth - 1);
+  const left = floatProjection(expr.lhs, inputs, slots, depth - 1);
+  const right = floatProjection(expr.rhs, inputs, slots, depth - 1);
   if (!left || !right) return null;
   const { op, result } = expr;
-  const same =
-    expr.lhs.kind === "column" && expr.rhs.kind === "column" && expr.lhs.index === expr.rhs.index;
+  const same = left.key === right.key;
   return {
     // A mixed-width expression promotes its operands after each child has rounded.
     width: result === "f32" ? "f32" : "f64",
+    key: `${op}:${result}(${left.key},${right.key})`,
     cost: operatorCost(op) + left.cost + right.cost,
     read(node, i) {
       const x = left.read(node, i);
@@ -77,9 +122,9 @@ export function floatProjection(
   };
 }
 
-export function floatTest(expr: RExpr, types: ColType[], slots?: (Word | undefined)[]) {
+export function floatTest(expr: RExpr, inputs: IntegerInputs, slots?: (Word | undefined)[]) {
   if (expr.kind !== "compare" || expr.collation || expr.rhs.kind !== "constFloat") return null;
-  const lhs = floatProjection(expr.lhs, types, slots);
+  const lhs = floatProjection(expr.lhs, inputs, slots);
   if (!lhs) return null;
   const op = expr.op;
   const k = expr.rhs.value;
@@ -110,34 +155,58 @@ export function floatTest(expr: RExpr, types: ColType[], slots?: (Word | undefin
   };
 }
 
-// SUM and AVG on a shared input slot can use the same running state.
-// Each logical fold still owns its full reservation and operation charge.
+export type FloatOp = "count" | "min" | "max" | "sumFloat" | "avgFloat";
+
+// A slot supplies one non-NULL count, one running total and the requested
+// extrema. Every logical fold still owns its reservation and operation charge.
 export class FloatTotals {
   readonly width: Width;
-  private totals = new Float64Array(0);
-  private counts = new Float64Array(0);
-  private flags = new Uint8Array(0);
+  counts?: Float64Array;
+  min?: number[];
+  max?: number[];
+  private totals?: Float64Array;
+  private flags?: Uint8Array;
 
   constructor(width: Width) {
     this.width = width;
   }
 
+  include(op: FloatOp) {
+    if (op === "min") this.min ??= [];
+    else if (op === "max") this.max ??= [];
+    else {
+      this.counts ??= new Float64Array(0);
+      if (op !== "count") {
+        this.totals ??= new Float64Array(0);
+        this.flags ??= new Uint8Array(0);
+      }
+    }
+  }
+
   grow(capacity: number) {
-    const totals = new Float64Array(capacity);
+    if (this.min) this.min.length = capacity;
+    if (this.max) this.max.length = capacity;
+    if (!this.counts) return;
     const counts = new Float64Array(capacity);
+    counts.set(this.counts);
+    this.counts = counts;
+    if (!this.totals) return;
+    const totals = new Float64Array(capacity);
     const flags = new Uint8Array(capacity);
     totals.set(this.totals);
-    counts.set(this.counts);
-    flags.set(this.flags);
+    flags.set(this.flags!);
     this.totals = totals;
-    this.counts = counts;
     this.flags = flags;
   }
 
   add(i: number, x: number) {
-    this.counts[i]++;
+    const { min, max } = this;
+    if (min && (min[i] === undefined || floatTotalCmp(x, min[i]) < 0)) min[i] = x;
+    if (max && (max[i] === undefined || floatTotalCmp(x, max[i]) > 0)) max[i] = x;
+    if (this.counts) this.counts[i]++;
+    if (!this.totals) return;
     if (!Number.isFinite(x)) {
-      this.flags[i] |= Number.isNaN(x) ? 1 : x > 0 ? 2 : 4;
+      this.flags![i] |= Number.isNaN(x) ? 1 : x > 0 ? 2 : 4;
       return;
     }
     const total = this.totals[i] + canonFloat(x);
@@ -145,17 +214,18 @@ export class FloatTotals {
   }
 
   finish(i: number, avg: boolean) {
-    if (!this.counts[i]) return undefined;
-    const flags = this.flags[i];
+    const count = this.counts![i];
+    if (!count) return undefined;
+    const flags = this.flags![i];
     const sum = resolveFloatFold({
       floatWidth: this.width,
-      floatTotal: this.totals[i],
+      floatTotal: this.totals![i],
       floatNaN: !!(flags & 1),
       floatPosInf: !!(flags & 2),
       floatNegInf: !!(flags & 4),
     });
     if (!avg) return sum;
-    const value = sum / this.counts[i];
+    const value = sum / count;
     return this.width === "f32" ? Math.fround(value) : value;
   }
 }

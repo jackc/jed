@@ -1,4 +1,5 @@
 //! Fold a packed scan or owned integer blocks through transient SELECT slots.
+mod floats;
 mod integer_groups;
 mod mixed;
 mod output;
@@ -131,13 +132,14 @@ fn decimal_operand(expr: &RExpr, types: &[ColType]) -> bool {
     }
 }
 
-fn decimal_extrema(plan: &SelectPlan, types: &[ColType]) -> bool {
-    plan.agg_specs.iter().any(|spec| {
-        matches!(spec.plan, AggPlan::Min | AggPlan::Max)
-            && spec
-                .operand
-                .as_ref()
-                .is_some_and(|e| decimal_operand(e, types))
+fn typed_whole(plan: &SelectPlan, types: &[ColType]) -> bool {
+    plan.agg_specs.iter().any(|spec| match spec.plan {
+        AggPlan::SumFloat(_) | AggPlan::AvgFloat(_) => true,
+        AggPlan::Min | AggPlan::Max => spec.operand.as_ref().is_some_and(|e| {
+            decimal_operand(e, types)
+                || WordProjection::bind(e, types).is_some_and(|p| p.ty != Word::Boolean)
+        }),
+        _ => false,
     })
 }
 
@@ -236,6 +238,29 @@ impl Project {
             operands.push(Some(index));
         }
         let mut stage = Self::bind(plan, types, text, fixed, leaf, Some(&fields))?;
+        // Bind each occurrence for its charge before sharing the
+        // projection. The ordered program includes widths and literal
+        // bits. Never merge or renumber a grouping key.
+        if stage.words.len() > 1 {
+            let mut by_expr = HashMap::new();
+            let mut aliases = HashMap::new();
+            for (dest, expr) in &stage.words {
+                if *dest >= plan.group_keys.len() && expr.column().is_none() {
+                    let first = *by_expr.entry(expr).or_insert(*dest);
+                    if first != *dest {
+                        aliases.insert(*dest, first);
+                    }
+                }
+            }
+            if !aliases.is_empty() {
+                for slot in operands.iter_mut().flatten() {
+                    if let Some(&first) = aliases.get(slot) {
+                        *slot = first;
+                    }
+                }
+                stage.words.retain(|(slot, _)| !aliases.contains_key(slot));
+            }
+        }
         for (i, c) in sliced.into_iter().enumerate() {
             text[c] = Some(text_inputs + i);
             stage.unit += COSTS.operator_eval;
@@ -570,10 +595,8 @@ enum IntegerFold {
 enum Fold {
     Integer(IntegerFold, Vec<Option<i64>>),
     Float {
-        column: usize,
-        width: ScalarType,
-        avg: bool,
-        values: Vec<FloatTotal>,
+        index: usize,
+        output: floats::Output,
     },
     Text(usize, bool, Vec<Option<Winner>>),
     Extremum {
@@ -595,10 +618,32 @@ impl Fold {
         text: &[Option<usize>],
         fixed: &fixed::Program,
         totals: &mut Vec<usize>,
+        floats: &mut Vec<floats::Input>,
+        word: Option<Word>,
     ) -> Option<Self> {
         let integer = |op| Some(Self::Integer(op, Vec::new()));
         if !vectorized_spec_eligible(spec) {
             return None;
+        }
+        if let Some(c) = operand
+            && let Some(ty) = word
+        {
+            if ty != Word::Boolean {
+                let index = floats
+                    .iter()
+                    .position(|f| f.column == c)
+                    .unwrap_or_else(|| {
+                        floats.push(floats::Input::new(c, ty));
+                        floats.len() - 1
+                    });
+                return Some(Self::Float {
+                    index,
+                    output: floats[index].output(&spec.plan)?,
+                });
+            }
+            if matches!(spec.plan, AggPlan::Min | AggPlan::Max) {
+                return integer(IntegerFold::Word(c, ty, matches!(spec.plan, AggPlan::Min)));
+            }
         }
         if let Some(c) = operand
             && let Some(slot) = text[c]
@@ -642,14 +687,6 @@ impl Fold {
             });
         }
         match (&spec.plan, operand) {
-            (AggPlan::SumFloat(width) | AggPlan::AvgFloat(width), Some(column)) => {
-                Some(Self::Float {
-                    column,
-                    width: *width,
-                    avg: matches!(spec.plan, AggPlan::AvgFloat(_)),
-                    values: Vec::new(),
-                })
-            }
             (AggPlan::CountStar, None) => integer(IntegerFold::Star),
             (AggPlan::Count, Some(c)) => integer(IntegerFold::Count(c)),
             (AggPlan::SumInt, Some(c)) => integer(IntegerFold::Sum(c)),
@@ -788,6 +825,35 @@ struct GroupIndex<K> {
     keys: Vec<Option<K>>,
 }
 
+impl GroupIndex<i64> {
+    // A consecutive run in creation order already indexes itself. The
+    // exact check keeps the prefix usable even after a gap, NULL or
+    // arbitrary later keys have started the ordinary map.
+    #[inline]
+    fn integer(
+        &mut self,
+        key: Option<i64>,
+        budget: &mut Budget,
+        meter: &Meter,
+    ) -> std::result::Result<usize, ()> {
+        if let Some(x) = key {
+            let base = self.keys.first().copied().flatten().unwrap_or(x);
+            let i = x.wrapping_sub(base) as u64;
+            if i < self.keys.len() as u64 && self.keys[i as usize] == key {
+                return Ok(i as usize);
+            }
+            if i == self.keys.len() as u64 && self.positions.is_empty() {
+                if !budget.groups(meter, i as i64 + 1, 0) {
+                    return Err(());
+                }
+                self.keys.push(key);
+                return Ok(i as usize);
+            }
+        }
+        self.probe(key, 0, budget, meter)
+    }
+}
+
 impl<K: Copy + Eq + std::hash::Hash> GroupIndex<K> {
     fn probe(
         &mut self,
@@ -838,8 +904,10 @@ struct Chain {
     stages: Vec<Project>,
     test: Option<Test>,
     groups: Groups,
+    recent: Option<Box<integer_groups::Recent>>,
     folds: Vec<Fold>,
     totals: Vec<Vec<fixed::Total>>,
+    floats: Vec<floats::Input>,
     budget: Budget,
     kept: i64,
     done: bool,
@@ -968,22 +1036,21 @@ impl Chain {
             None => Word::bind(&types[i]),
         };
         let mut totals = Vec::new();
+        let mut floats = Vec::new();
         let folds = plan
             .agg_specs
             .iter()
             .zip(operands)
             .map(|(spec, operand)| {
-                let fold = Fold::bind(spec, operand, &text, &fixed, &mut totals)?;
-                if let Some(c) = operand
-                    && let Some(ty) = word(c)
-                    && matches!(spec.plan, AggPlan::Min | AggPlan::Max)
-                {
-                    return Some(Fold::Integer(
-                        IntegerFold::Word(c, ty, matches!(spec.plan, AggPlan::Min)),
-                        vec![],
-                    ));
-                }
-                Some(fold)
+                Fold::bind(
+                    spec,
+                    operand,
+                    &text,
+                    &fixed,
+                    &mut totals,
+                    &mut floats,
+                    operand.and_then(word),
+                )
             })
             .collect::<Option<Vec<_>>>()?;
         if computed
@@ -1043,15 +1110,20 @@ impl Chain {
             stages,
             test,
             groups,
+            recent: None,
             folds,
             totals: totals.into_iter().map(|_| Vec::new()).collect(),
+            floats,
             budget,
             kept: 0,
             done: false,
         })
     }
 
-    fn create(folds: &mut [Fold], totals: &mut [Vec<fixed::Total>]) {
+    fn create(folds: &mut [Fold], totals: &mut [Vec<fixed::Total>], floats: &mut [floats::Input]) {
+        for input in floats {
+            input.resize(input.totals.len() + 1);
+        }
         for column in totals {
             column.push(fixed::Total::default());
         }
@@ -1065,9 +1137,8 @@ impl Chain {
                     _ => None,
                 }),
                 Fold::Extremum { values, .. } => values.push(None),
-                Fold::Float { values, .. } => values.push(FloatTotal::default()),
                 Fold::Text(_, _, winners) => winners.push(None),
-                Fold::Decimal { .. } => {}
+                Fold::Decimal { .. } | Fold::Float { .. } => {}
             }
         }
     }
@@ -1129,7 +1200,16 @@ impl Chain {
             Groups::Tuple(index) => {
                 index.probe(get, text, &self.fixed, pending, &mut self.budget, meter)?
             }
-            Groups::Integer(c, index) => index.probe(get(*c), 0, &mut self.budget, meter)?,
+            Groups::Integer(c, index) => {
+                let key = get(*c);
+                // Short readers and consecutive keys need no lookup table.
+                if self.kept <= INTEGER_BATCH as i64 || index.positions.is_empty() {
+                    index.integer(key, &mut self.budget, meter)?
+                } else {
+                    let recent = self.recent.get_or_insert_with(integer_groups::recent);
+                    integer_groups::ordinal(key, recent, index, &mut self.budget, meter)?
+                }
+            }
             Groups::Decimal(slot, index) => {
                 let key = self.fixed.values[slot.index];
                 let payload = key.map_or(0, fixed::payload) as i64;
@@ -1138,26 +1218,17 @@ impl Chain {
             }
         };
         if at == n {
-            Self::create(&mut self.folds, &mut self.totals);
+            Self::create(&mut self.folds, &mut self.totals, &mut self.floats);
         }
         *pending += self.folds.len() as i64 * COSTS.aggregate_accumulate;
+        for input in &mut self.floats {
+            if let Some(bits) = get(input.column) {
+                input.add(at, bits);
+            }
+        }
         for op in &mut self.folds {
             match *op {
-                Fold::Float {
-                    column,
-                    width,
-                    ref mut values,
-                    ..
-                } => {
-                    if let Some(x) = get(column) {
-                        let f = if width.is_float32() {
-                            f32::from_bits(x as u32) as f64
-                        } else {
-                            f64::from_bits(x as u64)
-                        };
-                        values[at].add(width, f);
-                    }
-                }
+                Fold::Float { .. } => {}
                 Fold::Text(c, min, ref mut winners) => {
                     let winner = &mut winners[at];
                     if let Some(v) = text[c] {
@@ -1263,6 +1334,7 @@ impl Chain {
             std::mem::replace(&mut self.groups, Groups::Whole),
             std::mem::take(&mut self.folds),
             std::mem::take(&mut self.totals),
+            std::mem::take(&mut self.floats),
             plan,
             meter,
         )
@@ -1358,7 +1430,7 @@ fn scan_leaves(
         if !fold.budget.groups(meter, 1, 0) {
             return Ok(None);
         }
-        Chain::create(&mut fold.folds, &mut fold.totals);
+        Chain::create(&mut fold.folds, &mut fold.totals, &mut fold.floats);
     }
     // text_at below reads every touched text span, including filtered
     // rows, and declines unless each is bare or NULL. Such packed
@@ -1372,7 +1444,7 @@ fn scan_leaves(
     let mut eager_input = 0;
     let mut survivors = 0;
     let mut declined = false;
-    scan.fold_prefix(INTEGER_BATCH, &mut |node, span| {
+    let mut visit = |node: &crate::pmap::Node, span: std::ops::Range<usize>| {
         meter.checkpoint()?;
         if let Some(groups) = &mut integers {
             let n = span.len();
@@ -1453,6 +1525,23 @@ fn scan_leaves(
         fold.scanned += scanned as usize;
         meter.charge(pending + scan);
         Ok(!fold.done)
+    };
+    // A partial leaf can straddle a global cost checkpoint. Split the
+    // span before evaluating the first expression of the next batch.
+    let mut prefix = 0;
+    scan.fold_prefix(INTEGER_BATCH, &mut |node, span| {
+        let room = INTEGER_BATCH - prefix;
+        prefix = (prefix + span.len()) % INTEGER_BATCH;
+        if span.len() <= room {
+            return visit(node, span);
+        }
+        if reverse {
+            let mid = span.end - room;
+            Ok(visit(node, mid..span.end)? && visit(node, span.start..mid)?)
+        } else {
+            let mid = span.start + room;
+            Ok(visit(node, span.start..mid)? && visit(node, mid..span.end)?)
+        }
     })?;
     if !declined && let Some(groups) = integers {
         groups.finish(&mut fold.folds);
@@ -1475,7 +1564,7 @@ pub(crate) fn direct(
         return Ok(None);
     }
     // Preserve the existing whole-table kernels for other operands.
-    if plan.group_keys.is_empty() && !decimal_extrema(plan, store.col_types()) {
+    if plan.group_keys.is_empty() && !typed_whole(plan, store.col_types()) {
         return Ok(None);
     }
     let Some(mut fold) = Chain::bind(plan, &[], store.col_types(), env.exec, None) else {

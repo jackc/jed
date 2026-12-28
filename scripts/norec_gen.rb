@@ -9251,7 +9251,7 @@ def gen_leaf_float_operand(seed)
            query.aggregates query.aggregate_filter query.group_by query.order_by
            query.logical_connectives query.comparison_order expr.arithmetic
            query.cte query.derived_table query.table_alias resource.cost_limit resource.query_memory
-           types.i32 types.f32 types.f64 null.three_valued]
+           types.i32 types.f32 types.f64 cast.operator null.three_valued]
   out = header(seed, req, "float operand batches versus ordinary aggregation")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, a f32, b f32, x f64, y f64)")
   rows = Array.new(1097) do |i|
@@ -9302,6 +9302,36 @@ def gen_leaf_float_operand(seed)
   # Independent NULL masks, exact partial sums and a mixed-width projection.
   # Revisit the same groups across blocks. FILTER forces the ordinary reader.
   groups = rows.group_by { |r| r[1] }.sort
+  # Both widths use all five reductions. Bind AVG before SUM for the
+  # real slot and after it for the double slot.
+  repeated = groups.flat_map do |k, group|
+    real = group.filter_map { |r| r[2] }
+    wide = group.filter_map { |r| r[4] }
+    real_sum = real.empty? ? nil : real.sum
+    wide_sum = wide.empty? ? nil : wide.sum
+    # Round once to binary32, then compare the widened result.
+    real_avg = [real_sum.fdiv(real.size)].pack("e").unpack1("e") if real_sum
+    [k, real_avg, real.size, real_sum, *real.minmax,
+     wide.size, wide_sum, wide_sum&.fdiv(wide.size), *wide.minmax]
+      .map { |v| v.nil? ? "NULL" : v.to_s }
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 100000"
+    out << "# max_query_memory_bytes: 4000000"
+    sql = "SELECT k,avg(a)#{filter}::f64,count(a),sum(a),min(a),max(a)," \
+          "count(x),sum(x),avg(x),min(x),max(x) FROM t GROUP BY k ORDER BY k"
+    q(out, "IRIRRRIRRRR", sql, repeated)
+  end
+  products = rows.filter_map { |_, _, a, b, _, _| a * b if a && b }
+  total = products.empty? ? nil : products.sum
+  avg = [total.fdiv(products.size)].pack("e").unpack1("e") if total
+  whole = [products.size, total, avg, *products.minmax].map { |v| v.nil? ? "NULL" : v.to_s }
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    out << "# max_cost: 100000"
+    out << "# max_query_memory_bytes: 4000000"
+    sql = "SELECT count(a*b)#{filter},sum(a*b),avg(a*b)::f64,min(a*b),max(a*b) FROM t"
+    q(out, "IRRRR", sql, whole)
+  end
   expected = groups.flat_map do |k, group|
     real = group.filter_map { |r| r[2] }
     wide = group.filter_map { |r| r[4] }

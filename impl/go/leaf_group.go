@@ -55,6 +55,7 @@ type groupFold struct {
 	folds          [maxLeafGroups]*multiFold
 	masks          [maxLeafGroups]groupMask
 	dense          *denseGroups
+	floatValues    bool
 	n, added, kept int
 	charge         int64
 	tuple          *tupleGroups
@@ -209,9 +210,9 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 		}
 		r.floatWords(first, rows, p.floatKeys)
 	}
-	// Decimal state grows with each prefix. Use ordinals to update the
-	// actual accumulator for every selected row.
-	if r.width == 1 || p.decimalGrowth != 0 || p.extrema != nil || p.dense != nil || len(groups) > maxLeafGroups {
+	// Decimal state grows with each prefix. Float state needs one
+	// decode per operand regardless of the number of groups.
+	if r.width == 1 || p.floatValues || p.decimalGrowth != 0 || p.extrema != nil || p.dense != nil || len(groups) > maxLeafGroups {
 		return p.prepareDense(l, first, end, groups, survivors)
 	}
 

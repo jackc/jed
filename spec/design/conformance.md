@@ -717,6 +717,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   independent NULL masks against an ordinary aggregate FILTER, including
   a permuted reader and a neighboring integer total. Compare inline and
   materialized mixed-width arithmetic with the same generated groups.
+  Check all five reductions on both widths together, reversing the order
+  of SUM and AVG between operands to exercise state sharing. Also compare
+  whole-table reductions of a repeated real product.
   **grouped_fold** — the bounded-spill aggregate folding its resident group state map in place
   ([memory.md §6.6.2](memory.md)): multi-key `GROUP BY` queries with count/sum/min/max, a growing
   decimal sum, `DISTINCT`, `FILTER`, `HAVING`, and a `WHERE`, against correlated scalar subqueries over

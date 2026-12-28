@@ -5,6 +5,7 @@ import { COSTS } from "./costs.ts";
 import { operatorCost } from "./eval.ts";
 import type { Acc, RExpr, SelectPlan } from "./executor.ts";
 import { colAtNow, colNumSlot, type PNode } from "./pmap.ts";
+import type { FloatColumn } from "./pipeline_float.ts";
 import { inRange, isInteger, maxOf, minOf } from "./types.ts";
 
 export const INTEGER_BATCH = 256;
@@ -15,6 +16,7 @@ export type IntegerReader = (node: PNode | null, i: number) => number;
 // already have native slots and must never borrow the source ordinals.
 export class IntegerInputs {
   readonly types: ColType[];
+  floats?: Map<number, FloatColumn>;
   private readers = new Map<number, IntegerReader | null>();
   private resetters: ((first: number) => void)[] = [];
   private readonly width: number;
@@ -52,6 +54,10 @@ export class IntegerInputs {
 
   reset(first: number) {
     for (const reset of this.resetters) reset(first);
+  }
+
+  release() {
+    if (this.floats) for (const column of this.floats.values()) column.release();
   }
 
   repeated(c: number) {

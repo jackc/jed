@@ -10940,6 +10940,31 @@ export function decodeLeafNode(
         return paxForNum(reg, payload, i);
       };
     },
+    bindFloatSlot(c, width) {
+      const t = colTypes[c];
+      const r = regions[c];
+      if (
+        t?.kind !== "scalar" ||
+        t.scalar !== width ||
+        r?.kind !== "fixed" ||
+        r.lazy !== 0 ||
+        r.bitmap < 0
+      )
+        return undefined;
+      // parsePaxLeaf validated the bitmap and dense body. PAX offsets
+      // need not be aligned, and the page is always big-endian.
+      const { bitmap, body } = r;
+      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      return width === "f32"
+        ? (i) =>
+            (payload[bitmap + (i >> 3)]! & (0x80 >> (i & 7))) !== 0
+              ? null
+              : view.getFloat32(body + i * 4, false)
+        : (i) =>
+            (payload[bitmap + (i >> 3)]! & (0x80 >> (i & 7))) !== 0
+              ? null
+              : view.getFloat64(body + i * 8, false);
+    },
     n,
     colTypes,
     payload,

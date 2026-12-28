@@ -352,9 +352,7 @@ func (c *batchColumn) loadFixed(l *paxLeaf, r *paxRegion, first, at, rows int) {
 			out[i] = int64(x) ^ math.MinInt64
 		}
 	case layoutFloat32:
-		for i := range rows {
-			c.f32[at+i] = math.Float32frombits(binary.BigEndian.Uint32(r.body[4*(first+i):]))
-		}
+		r.unpackReal(first, c.f32[at:at+rows])
 	case layoutFloat64:
 		r.unpackFloats(first, c.f64[at:at+rows])
 	}
@@ -442,6 +440,9 @@ func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn)
 	}
 	if out.class == layoutDecimal {
 		return x.evalDecimal(b, active, out, a, rhs)
+	}
+	if rhs != nil && (out.class == layoutFloat32 || out.class == layoutFloat64) && x.op <= opDiv && selectedCount(active)*8 >= b.rows {
+		return x.evalFloatPair(out, a, rhs, b.rows, *active)
 	}
 	for j, word := range active {
 		if word == 0 {

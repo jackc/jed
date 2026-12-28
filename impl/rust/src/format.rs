@@ -7572,6 +7572,31 @@ pub(crate) struct PackedLeaf {
     held: usize,
 }
 
+/// Validated fixed-width IEEE slots, indexed by leaf row. NULL is
+/// always out of band, including when the bits look like a sentinel.
+pub(crate) struct FloatColumn<'a> {
+    nulls: &'a [u8],
+    values: FloatBytes<'a>,
+}
+
+enum FloatBytes<'a> {
+    Single(&'a [[u8; 4]]),
+    Double(&'a [[u8; 8]]),
+}
+
+impl FloatColumn<'_> {
+    #[inline]
+    pub(crate) fn bits(&self, i: usize) -> Option<i64> {
+        if self.nulls[i / 8] & (0x80 >> (i % 8)) != 0 {
+            return None;
+        }
+        Some(match self.values {
+            FloatBytes::Single(xs) => i64::from(u32::from_be_bytes(xs[i])),
+            FloatBytes::Double(xs) => i64::from_be_bytes(xs[i]),
+        })
+    }
+}
+
 /// Borrowed slots of an integer column in one leaf window.
 /// Offsets into this view are relative to the start of the window.
 pub(crate) struct IntegerRun<'a> {
@@ -7753,6 +7778,34 @@ impl PackedLeaf {
         let word = self.dirs.fixed_u64(payload, c, i);
         let shift = 64 - ty.width_bytes() * 8;
         Some((((word << shift) as i64) ^ i64::MIN) >> shift)
+    }
+
+    /// Float keys are not body-equivalent and floats are never offset
+    /// encoded. parse_pax_leaf has checked the extent and bitmap length.
+    #[inline]
+    pub(crate) fn float_column(&self, c: usize) -> Option<FloatColumn<'_>> {
+        let RegionDir::Fixed {
+            width,
+            bitmap,
+            body,
+        } = self.dirs.regions[c]
+        else {
+            return None;
+        };
+        let ColType::Scalar(ty) = self.shape.col_types[c] else {
+            return None;
+        };
+        let p = self.payload();
+        let bytes = &p[body..body + width * self.n];
+        let values = match width {
+            4 if ty.is_float32() => FloatBytes::Single(bytes.as_chunks::<4>().0),
+            8 if ty.is_float64() => FloatBytes::Double(bytes.as_chunks::<8>().0),
+            _ => return None,
+        };
+        Some(FloatColumn {
+            nulls: &p[bitmap..body],
+            values,
+        })
     }
 
     /// Validated kind-4 count bytes (255 is NULL). Decline when decoding
@@ -14165,6 +14218,74 @@ mod tests {
         corrupt(&leaf(&long), &bool_shape, "a long extent");
     }
 
+    fn packed_numeric_leaf(rows: &[[Value; 2]], types: [ScalarType; 2]) -> Node {
+        let keys: Vec<_> = (0..rows.len() as u32).map(u32::to_be_bytes).collect();
+        let refs: Vec<_> = rows.iter().map(|row| row.as_slice()).collect();
+        let shape = Arc::new(LeafShape::plain(types.map(ColType::Scalar).to_vec()));
+        let payload = encode_leaf_pax(
+            &shape,
+            &keys,
+            &refs,
+            Sealer::plain(8192),
+            &mut || unreachable!("fixed numbers never spill"),
+            &mut Vec::new(),
+            &mut ChainSource::resident(),
+            None,
+        )
+        .unwrap();
+        let block = make_page(8192, PAGE_LEAF, rows.len() as u32, 0, &payload);
+        decode_leaf_node(
+            LeafBlock::Shared(Arc::new(block)),
+            PageRef::plain(2),
+            shape,
+            std::sync::Weak::new(),
+            Cap::plain(8192),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn packed_float_bits_match_stored_width_and_nulls() {
+        let rows: Vec<[Value; 2]> = (0..264)
+            .map(|i| {
+                let x = [
+                    0.0,
+                    -0.0,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NAN,
+                    -17.25,
+                ][i % 6];
+                [
+                    if i % 9 == 3 {
+                        Value::Null
+                    } else {
+                        Value::Float32(x as f32)
+                    },
+                    if i % 11 == 8 {
+                        Value::Null
+                    } else {
+                        Value::Float64(x)
+                    },
+                ]
+            })
+            .collect();
+        let node = packed_numeric_leaf(&rows, [ScalarType::Float32, ScalarType::Float64]);
+        for c in 0..2 {
+            let col = node.packed.as_ref().unwrap().float_column(c).unwrap();
+            for i in 0..rows.len() {
+                let expected = match node.col_at(i, c).unwrap() {
+                    Value::Float32(v) => Some(i64::from(v.to_bits())),
+                    Value::Float64(v) => Some(v.to_bits() as i64),
+                    Value::Null => None,
+                    _ => unreachable!(),
+                };
+                assert_eq!(col.bits(i), expected);
+                assert_eq!(node.float_bits_at(i, c), Ok(expected));
+            }
+        }
+    }
+
     #[test]
     fn packed_integer_nulls_follow_unaligned_windows() {
         // The two columns have different NULL patterns. One spans the
@@ -14184,33 +14305,9 @@ mod tests {
                 [a, b]
             })
             .collect();
-        let keys: Vec<_> = (0..rows.len() as u32).map(u32::to_be_bytes).collect();
-        let refs: Vec<_> = rows.iter().map(|row| row.as_slice()).collect();
-        let shape = Arc::new(LeafShape::plain(vec![
-            ColType::Scalar(ScalarType::Int64);
-            2
-        ]));
-        let payload = encode_leaf_pax(
-            &shape,
-            &keys,
-            &refs,
-            Sealer::plain(8192),
-            &mut || unreachable!("fixed integers never spill"),
-            &mut Vec::new(),
-            &mut ChainSource::resident(),
-            None,
-        )
-        .unwrap();
-        let block = make_page(8192, PAGE_LEAF, rows.len() as u32, 0, &payload);
-        let node = decode_leaf_node(
-            LeafBlock::Shared(Arc::new(block)),
-            PageRef::plain(2),
-            shape,
-            std::sync::Weak::new(),
-            Cap::plain(8192),
-        )
-        .unwrap();
+        let node = packed_numeric_leaf(&rows, [ScalarType::Int64; 2]);
         let packed = node.packed.as_ref().unwrap();
+        assert!(packed.float_column(0).is_none());
 
         for c in 0..2 {
             for start in 0..8 {

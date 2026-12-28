@@ -187,6 +187,11 @@ the cost of passing a nullable real or double precision column to grouping,
 alone or alongside another width and an integer sum. Use `control_live_inline`
 and `full_scan_grouppipe_float` for computed operands. Keep both cost limits
 enabled and check the logical profiles as well as the physical paths.
+`control_live_repeated` uses the mixed fixture and requests COUNT, SUM,
+AVG, MIN and MAX together on each width to exercise shared reductions.
+The instrumentation suite checks that this control uses packed grouping
+and that `full_scan_foperand_shared` folds the shared product without
+materializing rows.
 
 **Packed text ranges.** `full_scan_text_range_sum` shares one text column
 between two ordered comparisons over distinct strings with a common prefix.

@@ -14014,6 +14014,23 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "control_live_repeated"
+description = "Group repeated reductions over nullable real and double precision readings"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,count(x),sum(x)::text,avg(x)::text,min(x)::text,max(x)::text,count(y),sum(y)::text,avg(y)::text,min(y)::text,max(y)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6374
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, v integer, x real, y double precision)",
+  "INSERT INTO readings SELECT g, g%16384, g%113-56, CASE WHEN g%16384%73=0 THEN NULL ELSE (g/16384-3)::real END, CASE WHEN g%17=0 THEN NULL ELSE (g%101-50)::double precision END FROM generate_series(1,100000) AS g"
+]
+
+[[bench]]
 name = "control_live_real_cte"
 description = "Group nullable real readings from a materialized CTE"
 dataset = "scratch"

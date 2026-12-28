@@ -401,18 +401,8 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int, 
 		if c == nil {
 			continue
 		}
-		s := c.floats.stats.at(i)
-		switch plan {
-		case planCount:
-			cols[j].i64[at] = s.total.count
-		case planMin, planMax:
-			cols[j].put(at, s.extremum(plan, c.width))
-		default:
-			v, err := s.total.finalize(plan)
-			if err != nil {
-				return err
-			}
-			cols[j].put(at, v)
+		if err := c.floats.stats.at(i).write(&cols[j], at, plan); err != nil {
+			return err
 		}
 	}
 	for k := range d.columns {

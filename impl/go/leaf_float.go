@@ -19,6 +19,18 @@ func floatPredicate(op binaryOp, x float64) (wordTest, bool) {
 	return wordPredicate(op, float64OrderWord(math.Float64bits(x)), math.MaxUint64)
 }
 
+// Keep real slots at their stored width through projections and arithmetic.
+func (r *paxRegion) unpackReal(first int, out []float32) {
+	body := r.body[4*first:]
+	i, n := 0, (simd.Float32s{}).Len()
+	for ; i+n <= len(out); i += n {
+		loadLeaf32(body[4*i:]).BitsToFloat32().Store(out[i:])
+	}
+	for ; i < len(out); i++ {
+		out[i] = math.Float32frombits(binary.BigEndian.Uint32(body[4*i:]))
+	}
+}
+
 // Plain IEEE slots are big endian. Widen before comparing so a float64
 // boundary between two adjacent float32 values stays between them.
 func (r *paxRegion) unpackFloats(first int, out []float64) {
@@ -165,18 +177,38 @@ func (c *multiColumn) reduceFloat(values []float64, width int, words *[256]uint6
 		}
 	}
 	if c.sum {
+		var total *floatSumAcc
 		for _, a := range c.accs {
 			if a.floatSum == nil {
+				continue
+			}
+			// A single column sees one selection and one scan order.
+			// Keep independent totals if row evaluation resumes.
+			if total != nil {
+				*a.floatSum = *total
+				continue
+			}
+			total = a.floatSum
+			if count == rows {
+				for _, v := range values {
+					total.addNumber(v)
+				}
 				continue
 			}
 			for j := 0; j < rows; j += 64 {
 				active := bits.Reverse64(binary.BigEndian.Uint64(present[j/8:]))
 				for ; active != 0; active &= active - 1 {
-					a.floatSum.addNumber(values[j+bits.TrailingZeros64(active)])
+					total.addNumber(values[j+bits.TrailingZeros64(active)])
 				}
 			}
 		}
 	}
+}
+
+// A strict comparison keeps the first representative of a tie, including
+// signed zeros. Only a NaN on the right can reverse the IEEE answer.
+func floatLess(x, y float64) bool {
+	return x < y || math.IsNaN(y) && !math.IsNaN(x)
 }
 
 // The direct and hash indexes supply group ordinals in physical order.
@@ -190,14 +222,18 @@ func (d *denseGroups) scatterFloat(c *denseColumn, values []float64, nulls []byt
 			i := j + bits.TrailingZeros64(active)
 			s := f.stats.at(d.ids[i])
 			x := values[i]
-			if f.min && (s.total.count == 0 || floatTotalCmp(x, s.lo) < 0) {
-				s.lo = x
-			}
-			if f.max && (s.total.count == 0 || floatTotalCmp(x, s.hi) > 0) {
-				s.hi = x
+			if s.total.count == 0 {
+				s.lo, s.hi = x, x
+				s.total.is32 = c.width == 4
+			} else {
+				if f.min && floatLess(x, s.lo) {
+					s.lo = x
+				}
+				if f.max && floatLess(s.hi, x) {
+					s.hi = x
+				}
 			}
 			if f.sum {
-				s.total.is32 = c.width == 4
 				s.total.addNumber(x)
 			} else {
 				s.total.count++

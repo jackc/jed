@@ -39,16 +39,22 @@ func TestLeafFloatOperandEdges(t *testing.T) {
 		for _, op := range []binaryOp{opAdd, opSub, opMul, opDiv} {
 			p.op = op
 			x, y := floatRegion(widths[0], a[:]), floatRegion(widths[1], b[:])
+			// The same arithmetic can consume projected inputs of
+			// different widths, widening only after the real load.
+			left, right, dst := testFloatBatch(widths[0]), testFloatBatch(widths[1]), testFloatBatch(w)
+			left.loadFixed(nil, &x, first, 0, rows)
+			right.loadFixed(nil, &y, first, 0, rows)
+			expr := typedExpr{op: op}
 			p.left.load(&x, first, first+rows)
 			p.right.load(&y, first, first+rows)
 			var all [4]uint64
 			selectionWords(&all, nil, rows, false)
-			if !p.compute(rows, all) {
+			if !p.compute(rows, all) || expr.evalFloatPair(dst, left, right, rows, all) == nil {
 				t.Fatal("finite vector declined")
 			}
 			for i := range rows {
 				want, err := evalFloatArith(op, x.floatKey(first+i), y.floatKey(first+i), w == 4)
-				if err != nil || testFloatSlot(p.out, i).num != want.num {
+				if err != nil || testFloatSlot(p.out, i).num != want.num || testFloatSlot(dst, i).num != want.num {
 					t.Fatalf("op %v widths %v row %d", op, widths, i)
 				}
 			}
@@ -59,16 +65,19 @@ func TestLeafFloatOperandEdges(t *testing.T) {
 						copy(y.body[(first+i)*y.width:], floatRegion(y.width, []float64{v}).body)
 						p.left.load(&x, first, first+rows)
 						p.right.load(&y, first, first+rows)
+						left.loadFixed(nil, &x, first+i, i, 1)
+						right.loadFixed(nil, &y, first+i, i, 1)
 						want, err := evalFloatArith(op, x.floatKey(first+i), y.floatKey(first+i), w == 4)
 						ok := p.compute(rows, all)
-						if ok != (err == nil) || ok && testFloatSlot(p.out, i).num != want.num {
+						typed := expr.evalFloatPair(dst, left, right, rows, all) != nil
+						if ok != (err == nil) || typed != ok || ok && (testFloatSlot(p.out, i).num != want.num || testFloatSlot(dst, i).num != want.num) {
 							t.Fatalf("widths=%v op=%v row=%d x=%g y=%g accepted=%v want=%v err=%v", widths, op, i, u, v, ok, want, err)
 						}
 						if err != nil {
 							sel := all
 							bit := uint64(1) << (63 - i%64)
 							sel[i/64] &^= bit
-							if !p.compute(rows, sel) {
+							if !p.compute(rows, sel) || expr.evalFloatPair(dst, left, right, rows, sel) == nil {
 								t.Fatal("filtered trap")
 							}
 							p.left.nulls[i/64] |= bit
@@ -80,6 +89,8 @@ func TestLeafFloatOperandEdges(t *testing.T) {
 				}
 				copy(x.body[(first+i)*x.width:], floatRegion(x.width, a[first+i:first+i+1]).body)
 				copy(y.body[(first+i)*y.width:], floatRegion(y.width, b[first+i:first+i+1]).body)
+				left.loadFixed(nil, &x, first+i, i, 1)
+				right.loadFixed(nil, &y, first+i, i, 1)
 			}
 		}
 	}

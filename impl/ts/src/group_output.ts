@@ -91,9 +91,15 @@ export function* finalizeGroups(
     else if (fold.kind === "text")
       columns.push({ kind: "text", values: fold.bytes, payload: fold.payload });
     else if (fold.kind === "float") {
-      const col: Column = { kind: fold.totals.width, values: new Array(length), payload: 0 };
-      columns.push(col);
-      pending.push({ kind: "float", fold, col });
+      const { totals, op } = fold;
+      if (op === "count") columns.push({ kind: "integer", values: totals.counts!, payload: 0 });
+      else if (op === "min" || op === "max")
+        columns.push({ kind: totals.width, values: totals[op]!, payload: 0 });
+      else {
+        const col: Column = { kind: totals.width, values: new Array(length), payload: 0 };
+        columns.push(col);
+        pending.push({ kind: "float", fold, col });
+      }
     } else {
       const col: NumericColumn = { kind: "numeric", values: new Array(length), payload: 0 };
       columns.push(col);
@@ -107,7 +113,7 @@ export function* finalizeGroups(
       for (let j = 0; j < pending.length; j++) {
         const f = pending[j]!;
         if (f.kind === "float") {
-          const v = f.fold.totals.finish(i, f.fold.avg);
+          const v = f.fold.totals.finish(i, f.fold.op === "avgFloat");
           if (v !== undefined) f.col.values[i] = v;
           continue;
         }
