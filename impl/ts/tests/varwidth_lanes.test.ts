@@ -46,6 +46,11 @@ const QUERIES = [
   "SELECT count(*) FROM vt WHERE tags IS NULL",
   "SELECT count(*) FROM vt WHERE d IS NOT NULL",
   "SELECT count(s), count(b), count(tags), count(nums), count(d) FROM vt",
+  // The same filters also run on mixed packed and writer-replaced rows.
+  "SELECT count(*),count(s) FROM vt WHERE 2 <= octet_length(s) AND bit_length(s) < 64",
+  "SELECT sum(length(s)) FROM vt WHERE octet_length(s) <> 2",
+  "SELECT n,count(*) FROM vt WHERE 8 < bit_length(s) GROUP BY n",
+  "SELECT id FROM vt WHERE length(b) > 0 AND length(b) <= 2",
   // Text / bytea equality atoms (either operand order, empty, multibyte, embedded zero bytes).
   "SELECT count(*) FROM vt WHERE s = 'a'",
   "SELECT count(*) FROM vt WHERE 'a' = s",
@@ -173,6 +178,34 @@ test("variable-width lanes match the row path", () => {
         maxCost: 1000000n,
         lifetimeMaxCost: 10000000n,
       });
+      // Changing a prepared bound must retain both the packed path and
+      // the ordinary evaluator's short-circuit costs and attribution.
+      const sized = profiled.prepareStatement(
+        "SELECT count(*), count(s) FROM vt WHERE $1::bigint <= octet_length(s) AND bit_length(s) < $2::bigint",
+      );
+      for (const [lo, hi] of [
+        [0n, 24n],
+        [3n, 24n],
+        [2n, 1n << 62n],
+        [1n << 62n, 8n],
+      ] as const) {
+        const observe = () => {
+          const r = profiled.queryPrepared(sized, [intValue(lo), intValue(hi)]);
+          const rows = [...r];
+          r.close();
+          return { rows, cost: r.cost, plan: r.stats.plan, paths: r.stats.paths };
+        };
+        const fast = observe();
+        const packed = fast.paths.find((p) => p.path === "aggregate/packed");
+        assert.equal(packed?.rows, 400n);
+        assert.equal(packed?.materializedRows, 0n);
+        laneCeiling.off = true;
+        try {
+          assert.deepEqual({ ...fast, paths: [] }, { ...observe(), paths: [] });
+        } finally {
+          laneCeiling.off = false;
+        }
+      }
       for (const [sql, params] of [
         [
           "SELECT count(cardinality(nums)), sum(cardinality(nums)), min(cardinality(nums)), " +

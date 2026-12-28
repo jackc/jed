@@ -737,6 +737,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   Compare direct byte counts and nullness with computed strings and
   the original generated values. Cross-check a byte-length filter against
   conditional aggregation and a sum of bit lengths on the survivors.
+  For a bound range with a reversed byte comparison and a bit comparison,
+  compare the count with conditional aggregation on computed strings.
+  Include byte-aligned and unaligned bit thresholds and empty intervals.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

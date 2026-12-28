@@ -40,6 +40,10 @@ const CASES: &[(&str, Option<&[&str]>)] = &[
         Some(&["2"]),
     ),
     (
+        "SELECT count(*) FROM t WHERE 400 <= octet_length(body) AND bit_length(body) < 4800",
+        Some(&["1"]),
+    ),
+    (
         "SELECT octet_length(body) FROM t WHERE id=1",
         Some(&["600"]),
     ),

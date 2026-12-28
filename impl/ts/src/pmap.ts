@@ -123,6 +123,9 @@ export interface PackedLeaf {
   // node"), or, for a bit region's value, the shared constant one-byte bodies (leaf_bits.ts
   // BIT_BODIES, never written). False for NULL.
   span(i: number, c: number, out: Span): boolean;
+  // Uncompressed string byte count, -1 for NULL, NaN for an unsupported
+  // span. With units, include this slot's logical scan work on success.
+  stringOctets(i: number, c: number, units?: { pages: number; decompress: number }): number;
   // recordWeights is weight(i) for every record, read column by column from the directories.
   recordWeights(): number[];
   // inlineOnly reports whether every variable-width value of the page is NULL or stored in the

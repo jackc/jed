@@ -873,3 +873,6 @@ and decompression slabs. Charge the original expression, guard, filter,
 aggregate and result work, and preserve the memory reservations for
 any retained rows. This conservative rule keeps resident and paged
 costs identical and covers any subsequent demand for the same value.
+The [packed predicate rules](packed-leaf.md) allow a direct length
+comparison to collect the logical charges and the uncompressed length
+from the same record header, even when the record fails the filter.

@@ -2703,6 +2703,16 @@ when the checkpoint trips. A final partial batch pays its charge even when no
 more work follows. A cost failure is terminal, including one raised inside a kernel. Release temporary state and propagate the error directly.
 Never rewind a meter or fall back to find a finer crossing.
 
+**Stored-length filters.** A [length predicate](packed-leaf.md) may share
+the header read used to compute overflow and decompression units. Keep
+the full touched-column charge even on a miss. A bounded count reduction
+can accumulate filter charges from the number of records reaching each
+comparison. Count both the comparison and the length function, including
+on NULL, and preserve the cost of each reached argument. For a conjunction
+charge the right side only for left-hand survivors. Keep the same scan
+checkpoints, memory admission and cancellation checks. Attribute these
+charges to the original operators in native profiles.
+
 **Grouped integer reductions.** A batch may resolve each surviving key
 to a group ordinal once and reuse it across the aggregate columns. Assign
 ordinals in first-appearance order, admitting each new group under the

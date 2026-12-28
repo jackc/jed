@@ -6799,6 +6799,89 @@ seed = 4841
 expect_rows_per_iter = 1
 
 [[bench]]
+name = "text_octets_bound"
+description = "Rebind a byte threshold on the left of a comparison"
+dataset = "text"
+kind = "query"
+sql = "SELECT count(*) FROM docs WHERE $1 <= octet_length(body)"
+warmup = 3
+iterations = 500
+seed = 4846
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1000
+max = 16000
+
+[[bench]]
+name = "text_octets_range"
+description = "Short-circuit two byte thresholds on the same long document"
+dataset = "text"
+kind = "query"
+sql = "SELECT count(*) FROM docs WHERE octet_length(body) >= 4096 AND octet_length(body) < 8192"
+warmup = 3
+iterations = 500
+seed = 4847
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "text_octets_reject"
+description = "Inspect all document sizes with no qualifying rows"
+dataset = "text"
+kind = "query"
+sql = "SELECT count(*) FROM docs WHERE octet_length(body) > 16000"
+warmup = 3
+iterations = 500
+seed = 4848
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "text_octets_filter_group"
+description = "Filter by byte count before grouping the surviving documents"
+dataset = "text"
+kind = "query"
+sql = "SELECT id % 16, count(*) FROM docs WHERE octet_length(body) >= 8192 GROUP BY id % 16 ORDER BY id % 16"
+warmup = 3
+iterations = 300
+seed = 4849
+expect_rows_per_iter = 16
+
+[[bench]]
+name = "text_octets_inline"
+description = "Count by byte length on short multibyte strings with NULLs and empty strings"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM labels WHERE octet_length(label) >= 8"
+warmup = 3
+iterations = 100
+seed = 4850
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS labels",
+  "CREATE TABLE labels (id integer PRIMARY KEY, label text)",
+  "INSERT INTO labels SELECT g, CASE WHEN g%7=0 THEN NULL ELSE repeat('é',g%8) END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "binary_length_filter"
+description = "Compare byte and bit thresholds on the same nullable compressed binary value"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM binary_docs WHERE length(body) >= 11520 AND bit_length(body) < 101376"
+warmup = 3
+iterations = 500
+seed = 4851
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS binary_docs",
+  "CREATE TABLE binary_docs (id integer PRIMARY KEY, body bytea)",
+  "INSERT INTO binary_docs SELECT g, CASE WHEN g%32=0 THEN NULL ELSE repeat('abcdabcde',1024+g%512)::bytea END FROM generate_series(1,2048) g"
+]
+
+[[bench]]
 name = "text_octets_then_length"
 description = "Count characters only in documents passing a byte-length filter"
 dataset = "text"

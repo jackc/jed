@@ -3777,6 +3777,51 @@ export function recordFootprint(
   return [plan.size, plan.size + plan.external];
 }
 
+// A bound string-length read can collect the same units as spanScanUnits
+// without visiting the record twice. Check framing before updating units.
+// A malformed header is left to the ordinary reader.
+function stringSpanOctets(
+  span: Span,
+  cap: Cap,
+  units?: { pages: number; decompress: number },
+): number {
+  const { buf, start, end } = span;
+  const len = end - start;
+  if (len === 0) return -1;
+  if (end > buf.length) return NaN;
+  switch (buf[start]) {
+    case TAG_INLINE_BARE:
+      return len - 1;
+    case TAG_EXTERNAL: {
+      if (len !== EXTERNAL_PTR_LEN + cap.tag) return NaN;
+      const bytes = u32At(buf, start + 5);
+      if (units) units.pages += Math.ceil(bytes / capChain(cap));
+      return bytes;
+    }
+    case TAG_INLINE_COMP: {
+      if (
+        len < INLINE_COMP_OVERHEAD ||
+        len !== INLINE_COMP_OVERHEAD + ((buf[start + 5]! << 8) | buf[start + 6]!)
+      )
+        return NaN;
+      const bytes = u32At(buf, start + 1);
+      if (units) units.decompress += Math.ceil(bytes / cap.c);
+      return bytes;
+    }
+    case TAG_EXTERNAL_COMP: {
+      if (len !== EXTERNAL_COMP_PTR_LEN + cap.tag) return NaN;
+      const bytes = u32At(buf, start + 9);
+      if (units) {
+        units.pages += Math.ceil(u32At(buf, start + 5) / capChain(cap));
+        units.decompress += Math.ceil(bytes / cap.c);
+      }
+      return bytes;
+    }
+    default:
+      return NaN;
+  }
+}
+
 // spanScanUnits returns the large-value units one stored variable-column span payload[start, end)
 // contributes to a scan's cost block (cost.md §3) — read straight off its presence tag and pointer
 // fields, the same numbers recordScanUnits reads off the unfetched reference readValueLazy would build
@@ -3797,10 +3842,7 @@ export function spanScanUnits(
   const field = (at: number): number | null => {
     const p = start + at;
     if (p + 4 > end) return null;
-    return (
-      ((payload[p]! << 24) | (payload[p + 1]! << 16) | (payload[p + 2]! << 8) | payload[p + 3]!) >>>
-      0
-    );
+    return u32At(payload, p);
   };
   if (start >= end) return;
   const tag = payload[start]!;
@@ -10811,7 +10853,8 @@ export function decodeLeafNode(
   window?: Uint8Array,
 ): PNode {
   // An encrypted file's external pointers end with their chain's first-page tag (encrypted.md §2).
-  const tagLen = paging === null ? 0 : paging.cap().tag;
+  const cap = paging === null ? capOf(block.length, false) : paging.cap();
+  const tagLen = cap.tag;
   const pg = parsePage(block);
   if (pg.pageType !== PAGE_LEAF)
     throw engineError("data_corrupted", "demand-paged a non-leaf page");
@@ -11033,6 +11076,11 @@ export function decodeLeafNode(
       // accepts (the caller falls back to the decoder, which reports the corruption).
       if (out.end > out.buf.length) out.end = out.start;
       return true;
+    },
+    stringOctets(i, c, units) {
+      if (regions[c]!.kind !== "var") return NaN;
+      paxSpan(payload, dirs, c, i, sp);
+      return stringSpanOctets(sp, cap, units);
     },
     key(i: number): Uint8Array {
       return paxKey(payload, dirs, i);
@@ -12776,12 +12824,17 @@ function readU16(buf: Uint8Array, cur: Cursor): number {
   return v;
 }
 
+// Caller has checked the four-byte field fits its span.
+function u32At(buf: Uint8Array, p: number): number {
+  return ((buf[p]! << 24) | (buf[p + 1]! << 16) | (buf[p + 2]! << 8) | buf[p + 3]!) >>> 0;
+}
+
 function readU32(buf: Uint8Array, cur: Cursor): number {
   if (cur.pos + 4 > buf.length) {
     throw engineError("data_corrupted", "unexpected end of page data");
   }
   const p = cur.pos;
-  const v = ((buf[p]! << 24) | (buf[p + 1]! << 16) | (buf[p + 2]! << 8) | buf[p + 3]!) >>> 0;
+  const v = u32At(buf, p);
   cur.pos += 4;
   return v;
 }

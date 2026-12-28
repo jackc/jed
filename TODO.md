@@ -873,6 +873,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     with bounded word copies and per-token validation of the decoded prefix.
   - [x] [Use stored lengths and nullness](spec/design/large-values.md#20-reads-from-stored-metadata)
     for direct byte and bit counts, with lazy payload validation and unchanged scan charges.
+  - [x] [Compare stored lengths](spec/design/packed-leaf.md) with literal and bound
+    integer thresholds and share header reads with scan accounting in count reductions.
   - [x] [Extend resident operators in Rust and TypeScript](spec/design/go-typed-execution.md#resident-operators-in-rust-and-typescript)
     through owned text and decimal blocks, joins, ordered projections, scalar
     lanes, distinct and membership, windows and set concatenation.

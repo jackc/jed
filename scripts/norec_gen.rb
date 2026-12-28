@@ -10086,7 +10086,7 @@ def gen_long_text_group(seed)
            query.derived_table query.table_alias
            query.where_eq query.comparison_order query.is_null expr.case expr.text_concat expr.like
            types.i32 types.text types.boolean
-           resource.cost_limit resource.query_memory]
+           harness.params resource.cost_limit resource.query_memory]
   out = header(seed, req, "long text groups, DISTINCT and repeated reads")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, v i32)")
   keys = [nil, "", "é", "e\u0301", "abcd" * 380, rng.bytes(6000).unpack1("H*")]
@@ -10133,6 +10133,18 @@ def gen_long_text_group(seed)
   # which needs the bytes. The second count evaluates the predicate as
   # a scalar on every row, including NULL and the empty string.
   threshold = [0, 1, 4500, 12_000].sample(random: rng)
+  # Compare a count on the stored column with a scalar condition that
+  # must construct the string. Use a bound lower endpoint on the left
+  # and a bit threshold on the right so the two units cannot be confused.
+  upper = [1, 17, 28_824, 96_000, 96_001, 96_009].sample(random: rng)
+  matches = rows.count { |_, s,| s && threshold <= s.bytesize && s.bytesize * 8 < upper }.to_s
+  ["k", "(k || '')"].each do |arg|
+    pred = "$1 <= octet_length(#{arg}) AND bit_length(#{arg}) < $2"
+    out << "# params: #{threshold}, #{upper}" << "# max_cost: 6000000"
+    q(out, "I", "SELECT count(*) FROM t WHERE #{pred}", [matches])
+    out << "# params: #{threshold}, #{upper}" << "# max_cost: 6000000"
+    q(out, "I", "SELECT sum(CASE WHEN #{pred} THEN 1 ELSE 0 END) FROM t", [matches])
+  end
   sizes = rows.map { |id, s,| [id.to_s, s&.bytesize&.to_s || "NULL", s.nil?.to_s] }.flatten
   large = rows.filter_map { |_, s,| s if s && s.bytesize >= threshold }
   ["k", "(k || '')"].each do |arg|

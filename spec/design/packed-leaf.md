@@ -492,6 +492,15 @@ measuring all the surviving rows.
      - `col IS [NOT] NULL` over any non-composite column (a composite's `IS NULL` is the all-fields
        rule, composite.md §5, so it stays generic): reads only nullness, never the value (an
        out-of-line value is non-NULL by construction).
+     - A [stored length](large-values.md#20-reads-from-stored-metadata) compared with an
+       integer constant or bound integer parameter can use a direct integer comparison.
+       Bind the threshold once per execution, including on prepared statement reuse.
+       Support equality, inequality and all four order comparisons in either direction.
+       Keep the full signed threshold and compute bits in a wide enough integer.
+       NULL never passes the comparison, including inequality. Exclude custom comparisons,
+       character counts and conversions that change the argument. Unsupported constants
+       and failing conversions stay in ordinary evaluation so errors still depend on
+       whether the expression is reached.
      - `col = k` / `col <> k` (either operand order) over a type of layout class `varbytes` that
        uses its class's equality (layout-classes.md §3: `text`, `bytea`, or a host type — a host
        body is stored as a `bytea`'s and its equality is byte identity, host-types.md §1/§8; not
@@ -528,10 +537,26 @@ measuring all the surviving rows.
      A constant whose value does not fit the column (a NULL `k`, an
      integer outside the element type, an element too long for a `u16` length) keeps the leaf
      generic.
-     **Fallback.** An atom evaluates through the ordinary evaluator over the resolved value whenever
-     the span is not available in place: a Decoded (writer-dirty) leaf, an out-of-line or compressed
-     value, or a body that is not exactly well-formed (length overruns, trailing bytes, invalid UTF-8,
-     a malformed array header). So a malformed inline body still surfaces `XX001` through the decoder,
+     **Length predicates.** For a direct length comparison the required span is the record
+     header, including the complete pointer or compressed span framing when present.
+     A decoder can read the length and logical scan units together. For COUNT(*) and
+     plain COUNT of that column, a scan can fold up to eight comparisons on one column
+     joined by AND directly, without a scratch row. The cap bounds expression work
+     between scan checkpoints. Longer conjunctions can still use individual span atoms.
+     Keep the filter's left-to-right short circuit, including its charge
+     for each reached comparison, function, constant and AND node. Charge every
+     admitted record for the original scan, including NULL and rejected records,
+     and each survivor for its aggregate work. Keep other consumers' column charges.
+     Use the same global 256-row [checkpoints](cost.md#61-the-columnar-lanes-under-a-ceiling),
+     cost ceilings and cancellation checks as other reductions. Retain native path
+     reporting and the original scan, filter and aggregate attribution. Fall back
+     before consuming the unsupported input. Never apply a predicate twice.
+
+     **Fallback.** An atom uses the ordinary evaluator whenever its required span is unavailable
+     or malformed. This includes a Decoded (writer-dirty) leaf or a malformed record header.
+     Atoms that need the body also fall back for out-of-line or compressed values and for
+     malformed bodies (length overruns, trailing bytes, invalid UTF-8, a malformed array header).
+     For those atoms a malformed inline body still surfaces `XX001` through the decoder,
      and results, charges, and errors are those of the evaluator by construction.
      For a single non-NULL constant element, containment by the stored
      array and overlap can probe the packed integer offsets directly.

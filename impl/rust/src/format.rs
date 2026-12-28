@@ -2235,20 +2235,6 @@ pub(crate) fn inline_string_payload(span: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// For a bound byte-length reader. Check the compressed record's framing
-/// without copying the block merely to obtain its uncompressed length.
-/// External references go through the normal lazy pointer decoder.
-pub(crate) fn inline_string_octets(span: &[u8]) -> Result<Option<i64>> {
-    if span.first() == Some(&TAG_INLINE_COMP) {
-        let mut pos = 1;
-        let raw = read_u32(span, &mut pos)?;
-        let len = read_u16(span, &mut pos)?;
-        take(span, &mut pos, len as usize)?;
-        return Ok(Some(i64::from(raw)));
-    }
-    Ok(inline_string_payload(span).map(|s| s.len() as i64))
-}
-
 /// The `value_compress` slabs storing this record costs — one `ceil(raw_len / cap)` block per
 /// pass-1 compression attempt, adopted or not (cost.md §3; large-values.md §13). Charged once
 /// per stored row version at the statement's write site, never for B-tree re-encodes.
@@ -8185,6 +8171,59 @@ impl PackedLeaf {
     /// `None` when the value cannot own one ([`PaxDirs::chain_span`]).
     pub(crate) fn chain_span(&self, c: usize, i: usize) -> Option<&[u8]> {
         self.dirs.chain_span(self.payload(), c, i)
+    }
+
+    /// A bound byte/bit length reads only a string's framing. A reduction
+    /// over this column alone can collect its scan units in the same pass.
+    #[inline]
+    pub(crate) fn string_octets(
+        &self,
+        c: usize,
+        i: usize,
+        units: Option<&mut ScanUnits>,
+    ) -> Result<Option<i64>> {
+        let VarSpan::Page(_, span) = self.dirs.var_span(self.payload(), c, i) else {
+            unreachable!("string column in a packed array region")
+        };
+        let mut pos = 1;
+        let len = match span.first() {
+            None | Some(0x01) => return Ok(None),
+            Some(&TAG_INLINE_BARE) => span.len() - 1,
+            Some(&TAG_INLINE_COMP) => {
+                let raw = read_u32(span, &mut pos)? as usize;
+                let len = read_u16(span, &mut pos)?;
+                take(span, &mut pos, len as usize)?;
+                if let Some(u) = units {
+                    u.decompress += raw.div_ceil(self.cap.c);
+                }
+                raw
+            }
+            Some(&TAG_EXTERNAL | &TAG_EXTERNAL_COMP) => {
+                let page = read_u32(span, &mut pos)?;
+                let stored = read_u32(span, &mut pos)? as usize;
+                let compressed = span[0] == TAG_EXTERNAL_COMP;
+                let raw = if compressed {
+                    read_u32(span, &mut pos)? as usize
+                } else {
+                    stored
+                };
+                read_pointer_tag(span, &mut pos, page, self.cap)?;
+                if let Some(u) = units {
+                    u.pages += stored.div_ceil(self.cap.chain());
+                    if compressed {
+                        u.decompress += raw.div_ceil(self.cap.c);
+                    }
+                }
+                raw
+            }
+            Some(0x00) => {
+                return Err(corrupt(
+                    "length-prefixed inline form on a string column of a leaf",
+                ));
+            }
+            _ => return Err(corrupt("invalid value presence tag")),
+        };
+        Ok(Some(len as i64))
     }
 
     /// [`row`](Self::row) into a caller-owned buffer, reusing its allocation. On error `out` holds a

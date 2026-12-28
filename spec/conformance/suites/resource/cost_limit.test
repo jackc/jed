@@ -272,6 +272,22 @@ SELECT count(body),sum(octet_length(body)) FROM messages WHERE bit_length(body) 
 384
 2359296
 
+# Every row is rejected before the second comparison. Reads, filter
+# calls and the logical scan cost still reach the ceiling.
+# max_cost: 100
+statement error 54P01
+SELECT count(*) FROM messages WHERE octet_length(body)<10 AND bit_length(body)>0
+
+# max_cost: 100
+statement error 54P01
+SELECT count(*) FROM messages WHERE octet_length(body)>=6144 AND bit_length(body)<49153
+
+# max_cost: 100000
+query I nosort
+SELECT count(*) FROM messages WHERE octet_length(body)>=6144 AND bit_length(body)<49153
+----
+384
+
 # Disjoint posting lists. Decoding the driver and probing the other list
 # must respect the ceiling even if no candidate ever reaches projection.
 statement ok

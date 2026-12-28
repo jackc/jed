@@ -140,6 +140,7 @@ func TestLazyChainsAreReadOnlyWhenTouched(t *testing.T) {
 		{"SELECT sum(octet_length(body)),sum(bit_length(body)),count(body) FROM t", []string{"1604|12832|4"}},
 		{"SELECT id, octet_length(body), bit_length(body), body IS NOT NULL FROM t ORDER BY id", []string{"1|600|4800|true", "2|400|3200|true", "3|600|4800|true", "4|4|32|true"}},
 		{"SELECT count(*) FROM t WHERE octet_length(body) >= 600", []string{"2"}},
+		{"SELECT count(*),count(body) FROM t WHERE 100 < octet_length(body) AND bit_length(body) < 4800", []string{"1|1"}},
 		{"SELECT sum(length(body)) FROM t WHERE octet_length(body)<100", []string{"4"}},
 		{"SELECT octet_length(body) FROM t WHERE id=1", []string{"600"}},
 		{"SELECT octet_length(body),sum(bit_length(body)) FROM t GROUP BY octet_length(body)", []string{"400|3200", "4|32", "600|9600"}},

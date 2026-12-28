@@ -1165,6 +1165,31 @@ fn execution_paths_byte_groups() {
         );
         assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
     }
+    let by_length = s
+        .prepare("SELECT count(*) FROM t WHERE $1::bigint <= length(b) AND bit_length(b) < 128")
+        .unwrap();
+    // Odd, non-NULL rows have 16 bytes. Every even, present row
+    // holds one or two digits. Reuse must pick up the current threshold.
+    for min in [1, 2, i64::MAX, i64::MIN] {
+        let mut q = s.query_prepared(&by_length, &[Value::Int(min)]).unwrap();
+        let rows = q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        let want = (1..=700)
+            .filter(|n| n % 13 != 0 && n % 2 == 0 && (n % 37).to_string().len() as i64 >= min)
+            .count();
+        assert_eq!(rows[0][0].render(), want.to_string());
+        let stats = q.stats();
+        assert!(
+            stats
+                .paths
+                .iter()
+                .any(|p| p.path == "aggregate/packed" && p.rows == 700 && p.materialized_rows == 0),
+            "{:?}",
+            stats.paths
+        );
+        let filter = stats.plan.iter().find(|p| p.node == "Filter").unwrap();
+        assert_eq!((filter.input_rows, filter.actual_rows), (700, want as i64));
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+    }
     for sql in [
         "SELECT a,count(*),count(a) FROM t GROUP BY a ORDER BY a",
         "SELECT b,count(b),sum(n) FROM t WHERE id>10 GROUP BY b HAVING count(*)>1 ORDER BY b",

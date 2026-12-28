@@ -723,8 +723,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 		}
 		var counts []int
+		var lengthTests []lengthTest
 		if !grouped && !spillable && plan.filter == nil {
 			counts = countColumns(plan.aggSpecs, store.colTypes)
+		} else if !grouped && spillable {
+			lengthTests = span.lengthCounts(plan.aggSpecs, unitCols)
 		}
 		coverage := db.paths.newLeafCoverage()
 		path := "aggregate/packed"
@@ -750,6 +753,41 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					}
 					visited += end - i
 					nsurv += end - i
+					i = end
+				}
+				return last - first, nil
+			}
+		} else if lengthTests != nil {
+			var bound int64
+			for _, test := range lengthTests {
+				bound += test.cost
+			}
+			leaf = func(n *pnode, first, last int) (int, error) {
+				if n.packed == nil {
+					return 0, nil
+				}
+				for i := first; i < last; {
+					if visited&255 == 0 {
+						if err := checkpoint(); err != nil {
+							return i - first, err
+						}
+					}
+					end := min(last, i+256-(visited&255))
+					if meter.pendingTrips(int64(end-i) * bound) {
+						return i - first, nil
+					}
+					next, kept, pages, slabs, cost := countLengths(n.packed, lengthTests, i, end)
+					meter.Charge(cost)
+					unitPages += pages
+					unitSlabs += slabs
+					visited += next - i
+					nsurv += kept
+					for _, a := range accs {
+						a.count += int64(kept)
+					}
+					if next != end {
+						return next - first, nil
+					}
 					i = end
 				}
 				return last - first, nil

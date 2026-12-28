@@ -4521,7 +4521,14 @@ impl Engine {
 
         let (row_count, pages) = if do_scan {
             let mut visited = 0usize;
-            let mut batch = if !grouped {
+            let lengths_only = if !grouped && spillable {
+                span.as_ref().and_then(|filter| {
+                    span_filter::LengthCount::bind(filter, mask, &plan.agg_specs)
+                })
+            } else {
+                None
+            };
+            let mut batch = if !grouped && lengths_only.is_none() {
                 whole::WholeFold::bind(plan, col_types, env.params)
             } else {
                 None
@@ -4540,6 +4547,25 @@ impl Engine {
                     }
                 }
                 let stop = end.min(i + 256 - (visited & 255));
+                if visited >= retry_at
+                    && let Some(count) = &lengths_only
+                    && let Some(packed) = &node.packed
+                    && let Some(kept) = count
+                        .reduce(packed, i..stop, &mut units, meter)
+                        .inspect_err(|_| filter_failed = true)?
+                {
+                    // A passing length comparison implies a present value.
+                    for acc in &mut whole {
+                        match acc {
+                            Acc::CountStar(n) | Acc::Count(n) => *n += kept as i64,
+                            _ => unreachable!("bound length count"),
+                        }
+                    }
+                    packed_rows += stop - i;
+                    visited += stop - i;
+                    nsurv += kept;
+                    return Ok(stop - i);
+                }
                 if visited >= retry_at
                     && let Some(fold) = &mut batch
                     && let Some(kept) =

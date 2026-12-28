@@ -125,16 +125,18 @@ type spanPredKind uint8
 const (
 	spanPredAnd spanPredKind = iota
 	spanPredAtom
+	spanPredLength
 	spanPredGeneric
 )
 
 // spanPred is a compiled lane predicate (the file comment).
 type spanPred struct {
 	kind     spanPredKind
-	lhs, rhs *spanPred  // spanPredAnd
-	atom     *spanAtom  // spanPredAtom
-	expr     *rExpr     // spanPredGeneric
-	inputs   laneInputs // spanPredGeneric
+	lhs, rhs *spanPred   // spanPredAnd
+	atom     *spanAtom   // spanPredAtom
+	length   *lengthTest // spanPredLength
+	expr     *rExpr      // spanPredGeneric
+	inputs   laneInputs  // spanPredGeneric
 }
 
 type spanAtomKind uint8
@@ -208,7 +210,13 @@ func compileSpanPred(filter *rExpr, colTypes []colType, mask []bool, env *evalEn
 	}
 	reads := newColumnReads(colTypes)
 	reads.collect(filter)
-	return &spanPred{kind: spanPredGeneric, expr: filter, inputs: reads.inputs(mask)}
+	p := &spanPred{kind: spanPredGeneric, expr: filter, inputs: reads.inputs(mask)}
+	if filter.kind == reCompare {
+		if test := bindLengthTest(filter, colTypes, mask, env); test != nil {
+			p.kind, p.length = spanPredLength, test
+		}
+	}
+	return p
 }
 
 // hasAtom reports whether the predicate has at least one span atom.
@@ -216,7 +224,7 @@ func (p *spanPred) hasAtom() bool {
 	switch p.kind {
 	case spanPredAnd:
 		return p.lhs.hasAtom() || p.rhs.hasAtom()
-	case spanPredAtom:
+	case spanPredAtom, spanPredLength:
 		return true
 	}
 	return false
@@ -246,6 +254,19 @@ func (p *spanPred) evalFilter(n *pnode, i int, scratch *scratchRow, env *evalEnv
 		}
 		v, err := p.atom.expr.eval(scratch.vals, env, m)
 		return v.isTrue(), err
+	case spanPredLength:
+		if pk, at := n.stored(i); pk != nil {
+			if size, ok := pk.stringLength(at, p.length.col); ok {
+				if err := m.Guard(); err != nil {
+					return false, err
+				}
+				m.Charge(p.length.cost)
+				return p.length.matches(size), m.Guard()
+			}
+		}
+		// A decoded record or unsupported span still uses the original
+		// metadata-aware expression. No work has been charged yet.
+		fallthrough
 	default:
 		if err := p.inputs.fill(n, i, scratch); err != nil {
 			return false, err

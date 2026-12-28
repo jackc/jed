@@ -1,4 +1,5 @@
 // The single-producer integer aggregate path in go-typed-execution.md.
+import type { BinaryOp } from "./ast.ts";
 import type { ColType } from "./catalog.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
@@ -177,7 +178,11 @@ export function integerComparison(expr: RExpr) {
   const k = Number(expr.rhs.value);
   if (!Number.isSafeInteger(k)) return null;
   const op = expr.op;
-  const test = (x: number) => {
+  return { lhs: expr.lhs, cost: operatorCost(op), test: integerTest(op, k), op, k };
+}
+
+export function integerTest(op: BinaryOp, k: number) {
+  return (x: number) => {
     if (x === NULL_INTEGER) return false;
     switch (op) {
       case "eq":
@@ -196,7 +201,6 @@ export function integerComparison(expr: RExpr) {
         throw new Error("unexpected comparison");
     }
   };
-  return { lhs: expr.lhs, cost: operatorCost(op), test, op, k };
 }
 
 export function integerOp(expr: RExpr, conditional = false) {

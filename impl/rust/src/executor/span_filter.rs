@@ -176,7 +176,7 @@ pub(crate) struct SpanAtom<'a> {
 }
 
 enum AtomKind {
-    Length(StringLength, pipeline::IntegerPredicate),
+    Length(LengthTest),
     /// `col IS [NOT] NULL` over a non-composite column.
     NullTest {
         negated: bool,
@@ -239,6 +239,132 @@ impl StringLength {
         Ok(node
             .string_octets(i, self.col)?
             .map(|n| eval::length_from_bytes(self.func, n)))
+    }
+}
+
+/// Bind thresholds once per execution. Only a successfully evaluated
+/// integer constant can be commuted past the length call.
+#[derive(Clone, Copy)]
+struct LengthTest {
+    length: StringLength,
+    test: pipeline::IntegerPredicate,
+    base: i64,
+}
+
+impl LengthTest {
+    fn bind(expr: &RExpr, types: &[ColType], mask: &[bool], env: &EvalEnv) -> Option<Self> {
+        let RExpr::Compare {
+            op,
+            lhs,
+            rhs,
+            collation: None,
+            kreg: None,
+        } = expr
+        else {
+            return None;
+        };
+        let (length, bound, cmp) = if let Some(length) = StringLength::bind(lhs, types, mask) {
+            (length, rhs, *op)
+        } else {
+            (StringLength::bind(rhs, types, mask)?, lhs, flip_cmp(*op))
+        };
+        if !integer_operand(bound, Some(env.params)) {
+            return None;
+        }
+        let mut meter = Meter::new();
+        let Value::Int(n) = bound.eval(&[], env, &mut meter).ok()? else {
+            return None;
+        };
+        Some(Self {
+            length,
+            test: pipeline::IntegerPredicate::new(cmp, n),
+            base: operator_cost(op.op_name()) + meter.accrued,
+        })
+    }
+}
+
+/// A count filtered solely by lengths of one column. The same checked
+/// span supplies all reached tests and the record's complete scan units.
+pub(super) struct LengthCount {
+    col: usize,
+    tests: Vec<LengthTest>,
+    max_cost: i64,
+}
+
+impl LengthCount {
+    pub(super) fn bind(filter: &LaneFilter, mask: &[bool], specs: &[AggSpec]) -> Option<Self> {
+        let LaneFilter::Span(pred) = filter else {
+            return None;
+        };
+        if !specs
+            .iter()
+            .all(|s| s.plan == AggPlan::CountStar || s.counts_presence())
+        {
+            return None;
+        }
+        let mut cols = (0..mask.len()).filter(|&c| mask[c]);
+        let col = cols.next()?;
+        if cols.next().is_some() {
+            return None;
+        }
+        let mut count = Self {
+            col,
+            tests: Vec::new(),
+            max_cost: 0,
+        };
+        count.append(pred, 0)?;
+        Some(count)
+    }
+
+    // Charge an AND on entry, with the first test of its left subtree.
+    // Short-circuiting then also skips every unreached operator charge.
+    fn append(&mut self, pred: &SpanPred, prefix: i64) -> Option<()> {
+        match pred {
+            SpanPred::And(l, r) => {
+                self.append(l, prefix + operator_cost("and"))?;
+                self.append(r, 0)
+            }
+            SpanPred::Atom(SpanAtom {
+                kind: AtomKind::Length(t),
+                ..
+            }) if t.length.col == self.col && self.tests.len() < 8 => {
+                let mut t = *t;
+                t.base += prefix + COSTS.operator_eval;
+                self.max_cost += t.base;
+                self.tests.push(t);
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn reduce(
+        &self,
+        leaf: &crate::format::PackedLeaf,
+        range: std::ops::Range<usize>,
+        units: &mut crate::format::ScanUnits,
+        meter: &mut Meter,
+    ) -> Result<Option<usize>> {
+        if meter.pending_trips(self.max_cost * range.len() as i64) {
+            return Ok(None);
+        }
+        let mut cost = 0;
+        let mut kept = 0;
+        'rows: for i in range {
+            let bytes = leaf.string_octets(self.col, i, Some(units))?;
+            for t in &self.tests {
+                cost += t.base;
+                if !t
+                    .test
+                    .passes(bytes.map(|n| eval::length_from_bytes(t.length.func, n)))
+                {
+                    continue 'rows;
+                }
+            }
+            kept += 1;
+        }
+        meter.charge(cost);
+        Ok(Some(kept))
     }
 }
 
@@ -428,12 +554,12 @@ impl SpanAtom<'_> {
     /// the leaf through the evaluator.
     fn eval_span(&self, node: &Node, i: usize, m: &mut Meter) -> Result<Option<bool>> {
         match &self.kind {
-            AtomKind::Length(length, test) => {
+            AtomKind::Length(t) => {
                 m.guard()?;
-                m.charge(test.cost());
-                let n = length.read(node, i, m)?;
-                m.guard()?; // integer literal
-                Ok(Some(test.passes(n)))
+                m.charge(t.base);
+                let n = t.length.read(node, i, m)?;
+                m.guard()?;
+                Ok(Some(t.test.passes(n)))
             }
             AtomKind::NullTest { negated } => {
                 m.guard()?;
@@ -693,13 +819,11 @@ fn compile_atom<'a>(
             })
         }
         RExpr::Compare { op, lhs, rhs, .. } => {
-            if let Some((arg, test)) = pipeline::IntegerPredicate::comparison(e)
-                && let Some(length) = StringLength::bind(arg, col_types, mask)
-            {
+            if let Some(t) = LengthTest::bind(e, col_types, mask, env) {
                 return Some(SpanAtom {
                     expr: e,
-                    col: length.col,
-                    kind: AtomKind::Length(length, test),
+                    col: t.length.col,
+                    kind: AtomKind::Length(t),
                 });
             }
             let negated = match op {

@@ -24,9 +24,14 @@ import {
   evalFilterSteps,
   isPendingEval,
   operatorCost,
+  storedLength,
   synchronousEvalEnv,
 } from "./eval.ts";
+import { kregOf } from "./engine_kernel.ts";
+import { integerTest } from "./integer_pipeline.ts";
+import { flipCompare } from "./operator_facts.ts";
 import {
+  type AggSpec,
   collectTouched,
   type EvalEnv,
   hasCorrelatedSubquery,
@@ -245,6 +250,65 @@ function hasAtom(p: SpanPred): boolean {
   return p.kind === "atom";
 }
 
+// A conjunction of length comparisons on one column only needs one
+// header read per input. Every survivor is present, so COUNT(*) and
+// COUNT(that column) share the same result.
+export function bindLengthCount(filter: LaneFilter, mask: boolean[], specs: AggSpec[]) {
+  if (filter.kind !== "span") return null;
+  const col = mask.indexOf(true);
+  if (col < 0 || mask.indexOf(true, col + 1) !== -1) return null;
+  for (const s of specs) {
+    if (s.distinct || s.order || s.filter) return null;
+    if (s.plan === "countStar") continue;
+    if (s.plan !== "count" || s.operand?.kind !== "column" || s.operand.index !== col) return null;
+  }
+  const tests: { test: (bytes: number) => boolean; cost: number }[] = [];
+  let maxCost = 0n;
+  // The first comparison of each left subtree pays for entering its AND.
+  // A short-circuited subtree then contributes no cost.
+  function append(p: SpanPred, entry: bigint): boolean {
+    if (p.kind === "and") return append(p.lhs, entry + operatorCost("and")) && append(p.rhs, 0n);
+    if (p.kind !== "atom" || p.atom.kind !== "length" || p.atom.col !== col || tests.length >= 8)
+      return false;
+    const cost = p.atom.base + entry;
+    maxCost += cost;
+    tests.push({ test: p.atom.test, cost: Number(cost) });
+    return true;
+  }
+  if (!append(filter.pred, 0n) || !Number.isSafeInteger(Number(maxCost) * 256)) return null;
+  return {
+    kept: 0,
+    cost: 0n,
+    // Return the first unconsumed record. Malformed slots contribute
+    // neither scan units nor filter work until the ordinary reader runs.
+    reduce(
+      leaf: PackedLeaf,
+      first: number,
+      end: number,
+      units: { pages: number; decompress: number },
+      meter: Meter,
+    ): number {
+      if (meter.pendingTrips(maxCost * BigInt(end - first))) return first;
+      let kept = 0,
+        cost = 0,
+        i = first;
+      rows: for (; i < end; i++) {
+        const bytes = leaf.stringOctets(i, col, units);
+        if (Number.isNaN(bytes)) break;
+        for (const t of tests) {
+          cost += t.cost;
+          if (!t.test(bytes)) continue rows;
+        }
+        kept++;
+      }
+      this.kept = kept;
+      this.cost = BigInt(cost);
+      meter.charge(this.cost);
+      return i;
+    },
+  };
+}
+
 // SpanPred is a compiled lane predicate (the file comment). A generic predicate carries the touched
 // columns it reads (its collectTouched set — the same analysis that built the lane's mask).
 export type SpanPred =
@@ -274,6 +338,7 @@ export function arrayElementCodec(t: ColType): ElemCodec | null {
 // charge plus the constant operand's replayed charge.
 type SpanAtom = { expr: RExpr; col: number } & (
   | { kind: "nullTest"; negated: boolean }
+  | { kind: "length"; test: (bytes: number) => boolean; base: bigint }
   | {
       kind: "bytesEq";
       negated: boolean;
@@ -438,6 +503,15 @@ function* spanLeafSteps(
 function evalSpan(a: SpanAtom, n: PNode, i: number, m: Meter): boolean | null {
   // A lazy leaf's untouched row is read from its base page, at its index there.
   const p = storedLeaf(n, i);
+  if (a.kind === "length") {
+    if (!p) return null;
+    const bytes = p.stringOctets(storedIndex(n, i), a.col);
+    if (Number.isNaN(bytes)) return null;
+    m.guard();
+    m.charge(a.base);
+    m.guard();
+    return a.test(bytes);
+  }
   if (a.kind === "decCmp") {
     if (p === undefined) return null;
     const u = p.numSlot(storedIndex(n, i), a.col);
@@ -749,6 +823,44 @@ function compileDecCmp(
   };
 }
 
+// Bind only a direct built-in call and a safe constant. In particular,
+// character counts, conversions on the column and host calls stay generic.
+function compileLength(
+  e: Extract<RExpr, { kind: "compare" }>,
+  types: ColType[],
+  mask: boolean[],
+  env: EvalEnv,
+): SpanAtom | null {
+  const reversed = e.rhs.kind === "scalarFunc";
+  const call = reversed ? e.rhs : e.lhs;
+  if (call.kind !== "scalarFunc" || call.args[0]?.kind !== "column") return null;
+  const col = call.args[0].index;
+  if (!mask[col] || !storedLength(call, types[col]) || e.collation !== null || kregOf(e))
+    return null;
+  const arg = reversed ? e.lhs : e.rhs;
+  if (!simpleIntegerOperand(arg, env.params)) return null;
+  const m = new Meter();
+  let value: Value;
+  try {
+    value = evalExpr(arg, [], env, m);
+  } catch {
+    // A failing cast only raises its error if the predicate is reached.
+    return null;
+  }
+  if (value.kind !== "int") return null;
+  // Every stored length and even its bit count fit in 35 bits. Bounds
+  // beyond the exact Number range stay strictly outside this domain.
+  const compare = integerTest(reversed ? flipCompare(e.op) : e.op, Number(value.int));
+  const scale = call.func === "bit_length" ? 8 : 1;
+  return {
+    expr: e,
+    col,
+    kind: "length",
+    base: operatorCost(e.op) + COSTS.operatorEval + m.accrued,
+    test: (bytes) => bytes >= 0 && compare(bytes * scale),
+  };
+}
+
 function compileSpanAtom(
   e: RExpr,
   colTypes: ColType[],
@@ -771,6 +883,8 @@ function compileSpanAtom(
       return { expr: e, col, kind: "nullTest", negated: e.negated };
     }
     case "compare": {
+      const length = compileLength(e, colTypes, mask, env);
+      if (length) return length;
       const dec = compileDecCmp(e, column, colTypes, env);
       if (dec !== null) return dec;
       if (e.op !== "eq" && e.op !== "ne") return null;

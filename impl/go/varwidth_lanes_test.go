@@ -43,6 +43,12 @@ var varwidthQueries = []string{
 	"SELECT count(*) FROM vt WHERE tags IS NULL",
 	"SELECT count(*) FROM vt WHERE d IS NOT NULL",
 	"SELECT count(s), count(b), count(tags), count(nums), count(d) FROM vt",
+	// Each form of stored string contributes the same charges as a
+	// materialized row. Recheck when a write leaves a decoded leaf.
+	"SELECT count(*),count(s) FROM vt WHERE 2 <= octet_length(s) AND bit_length(s) < 240000",
+	"SELECT count(*) FROM vt WHERE length(b) <> 1 AND (bit_length(b) > 0 AND octet_length(b) <= 9000)",
+	"SELECT n, sum(length(s)) FROM vt WHERE octet_length(s) <= 10 GROUP BY n",
+	"SELECT id,s FROM vt WHERE 10 > octet_length(s) AND n <> 0",
 	// Text / bytea equality atoms (either operand order, empty, multibyte, embedded zero bytes).
 	"SELECT count(*) FROM vt WHERE s = 'a'",
 	"SELECT count(*) FROM vt WHERE 'a' = s",
@@ -792,6 +798,7 @@ var ceilingQueries = []string{
 	"SELECT id * 10000000, count(*) FROM ct WHERE 1000 / (id - 250) <> 7 GROUP BY id * 10000000",
 	// HAVING raising at the first group with 60 rows, in creation order.
 	"SELECT n, count(*) FROM ct GROUP BY n HAVING 1000 / (count(*) - 60) > 0 ORDER BY n DESC",
+	"SELECT count(*) FROM ct WHERE octet_length(s) >= 3 AND bit_length(s) < 40",
 }
 
 // Bare-column projections: the columnar projection lane, an attempt under a ceiling.

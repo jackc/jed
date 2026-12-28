@@ -101,6 +101,35 @@ func TestExecutionPathsIndexFold(t *testing.T) {
 	}
 }
 
+func TestLengthPredicatePrepared(t *testing.T) {
+	s := laneSession(t, "lengths.jed", []string{
+		"CREATE TABLE t(id integer PRIMARY KEY, body text)",
+		"INSERT INTO t VALUES (1,NULL),(2,''),(3,'é'),(4,repeat('漢',4000))",
+	})
+	s.setMaxCostRaw(100_000)
+	s.setLifetimeMaxCostRaw(1_000_000)
+	s.engine.session.capturePaths = true
+	stmt := mustPrepare(t, s, "SELECT count(*) FROM t WHERE $1::bigint <= octet_length(body)")
+	for i, n := range []int64{0, 3, 1 << 40, -1, 1} {
+		rows, err := s.QueryPrepared(context.Background(), stmt, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := drainOutcome(rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := out.Rows[0][0].num, []int64{3, 1, 0, 3, 2}[i]; got != want {
+			t.Fatalf("threshold %d: got %d, want %d", n, got, want)
+		}
+		if !slices.ContainsFunc(rows.Stats().Paths, func(p ExecutionPath) bool {
+			return p.Path == "aggregate/packed" && p.Rows == 4 && p.MaterializedRows == 0
+		}) {
+			t.Fatalf("threshold %d: %+v", n, rows.Stats().Paths)
+		}
+	}
+}
+
 func TestExecutionPaths(t *testing.T) {
 	s := laneSession(t, "paths.jed", []string{
 		"CREATE TABLE t(id i32 PRIMARY KEY, amount i32)",
@@ -131,6 +160,7 @@ func TestExecutionPaths(t *testing.T) {
 		{"SELECT sum(cardinality(tags)) FROM arr WHERE tags @> ARRAY[1::bigint]", "aggregate/column", false},
 		{"SELECT amount FROM t ORDER BY id LIMIT 3", "scan/stream", false},
 		{"SELECT count(*),sum(amount) FROM t WHERE amount>10", "aggregate/packed", true},
+		{"SELECT count(*) FROM opaque WHERE 8 <= length(b) AND bit_length(b) < 512", "aggregate/packed", false},
 		{"SELECT amount/10,count(*),sum(amount) FROM t GROUP BY amount/10", "group/typed", true},
 		{"SELECT amount%3,amount/50,count(*),sum(amount) FROM t GROUP BY amount%3,amount/50", "group/typed", true},
 		{"SELECT a,count(*) FROM opaque GROUP BY a", "group/packed", false},

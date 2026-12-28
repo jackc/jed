@@ -77,6 +77,11 @@ const SEED: &[&str] = &[
 ];
 
 const QUERIES: &[&str] = &[
+    // Compare raw lengths on packed and writer-dirty leaves. Include
+    // short-circuiting, two units on one column and an ordinary body read.
+    "SELECT count(*),count(s) FROM vt WHERE 2 <= octet_length(s) AND bit_length(s) < 100",
+    "SELECT count(*) FROM vt WHERE length(b) > 0 AND (32 > bit_length(b) AND octet_length(b) <> 2)",
+    "SELECT n,sum(length(s)) FROM vt WHERE octet_length(s) < 42 GROUP BY n",
     // Nullness atoms, COUNT(col).
     "SELECT count(*) FROM vt WHERE s IS NULL",
     "SELECT count(*) FROM vt WHERE s IS NOT NULL",
@@ -139,6 +144,11 @@ fn check_all(db: &mut Session) {
         check(db, q, &[]);
     }
     // A bind parameter is a row-independent constant too.
+    check(
+        db,
+        "SELECT count(*) FROM vt WHERE $1::bigint < octet_length(s) AND bit_length(s) <= $2::bigint",
+        &[Value::Int(1), Value::Int(i64::MAX)],
+    );
     check(
         db,
         "SELECT count(*) FROM vt WHERE s = $1",
@@ -785,6 +795,7 @@ fn ct_session(file: Option<&str>) -> (Option<std::path::PathBuf>, Session) {
 /// Lane-shaped statements whose filters are safe to discard: whole-table and grouped folds, ordered
 /// groups, a window, no survivors, and filters that raise part-way through the scan.
 const CEILING_QUERIES: &[&str] = &[
+    "SELECT count(*) FROM ct WHERE octet_length(s) > 10 AND bit_length(s) < 240",
     "SELECT count(*), sum(d), min(s) FROM ct",
     "SELECT sum(big), avg(d) FROM ct WHERE n > 1 AND d <> 0",
     "SELECT n, count(*), sum(d) FROM ct GROUP BY n",

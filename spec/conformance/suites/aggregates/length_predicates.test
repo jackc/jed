@@ -1,0 +1,210 @@
+# A comparison can read a stored length in a WHERE clause. Check
+# short-circuit costs, signed bounds, padding, mixed uses and NULLs.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, query.select, query.set_returning, query.aggregates, query.aggregate_filter, query.aggregate_distinct, query.group_by, query.order_by, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, query.limit, expr.arithmetic, expr.case, expr.parens, expr.text_concat, cast.operator, types.i32, types.i64, types.text, types.bytea, types.bpchar, null.three_valued, harness.params, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE t (id integer PRIMARY KEY, s text, b bytea, fixed char(3))
+
+statement ok
+INSERT INTO t VALUES
+(1,NULL,'\x',NULL),
+(2,'',NULL,''),
+(3,'a','\x00','a'),
+(4,'é','\x010203','é'),
+(5,'東京','\xff00','ab '),
+(6,'😀é','\x00010203','東京'),
+(7,'abcdefghijk','\x000102030405','abc')
+
+# One page, seven rows, seven comparisons and length calls, three
+# accumulator steps and an output row. The NULL pays for its comparison.
+# cost: 26
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE octet_length(s) >= 6
+----
+3
+
+# The length on the right is reached just four times.
+# cost: 41
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE octet_length(s) >= 2 AND octet_length(s) < 11
+----
+3
+
+# params: 6
+# cost: 26
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE $1 <= octet_length(s)
+----
+3
+
+# params: -1
+# cost: 29
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE $1 <= octet_length(s)
+----
+6
+
+# params: NULL
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE octet_length(s) <> $1
+----
+0
+
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE octet_length(s) < 9223372036854775807
+----
+6
+
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE 48 = bit_length(s)
+----
+2
+
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE 48 <> bit_length(s)
+----
+4
+
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE 48 > bit_length(s)
+----
+3
+
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE 48 >= bit_length(s)
+----
+5
+
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE 48 < bit_length(s)
+----
+1
+
+# max_cost: 100
+query I nosort
+SELECT count(*) FROM t WHERE 48 <= bit_length(s)
+----
+3
+
+# max_cost: 200
+query I nosort
+SELECT count(*) FROM t WHERE length(b) >= 2 AND bit_length(b) < 32
+----
+2
+
+# Nested conjunctions pay for the inner AND only on the four rows
+# that pass the first test. Two non-NULL strings pass all three.
+# cost: 52
+# max_cost: 200
+query II nosort
+SELECT count(*),count(s) FROM t WHERE octet_length(s)>=2
+AND (bit_length(s)<49 AND 2<>octet_length(s))
+----
+2
+2
+
+# A distinct or filtered count must still apply its own rules.
+# max_cost: 1000
+query III nosort
+SELECT count(DISTINCT octet_length(s)),count(*) FILTER (WHERE b IS NULL),count(b)
+FROM t WHERE octet_length(s)>=0
+----
+5
+1
+5
+
+# The bound overload of octet_length includes padding. An implicit
+# cast to text for bit_length removes it.
+# max_cost: 500
+query II nosort
+SELECT id,octet_length(fixed) FROM t
+WHERE octet_length(fixed) >= 3 AND bit_length(fixed) < 24 ORDER BY id
+----
+2
+3
+3
+3
+4
+4
+5
+3
+
+# Mixed predicates and aggregate paths still need ordinary values.
+# max_cost: 1000
+query III nosort
+SELECT length(s),count(*),sum(octet_length(b)) FROM t
+WHERE octet_length(s) >= 6 AND b IS NOT NULL GROUP BY length(s) ORDER BY length(s)
+----
+2
+2
+6
+11
+1
+6
+
+# max_cost: 1000
+query IT nosort
+SELECT id,s FROM t WHERE octet_length(s) >= 2 OR s IS NULL ORDER BY id LIMIT 3
+----
+1
+NULL
+4
+é
+5
+東京
+
+# No row reaches the division. The fallback must not pre-evaluate it.
+# max_cost: 500
+query I nosort
+SELECT count(*) FROM t WHERE octet_length(s) < 0 AND id/(id-id) > 0
+----
+0
+
+# Cross 256-row checkpoints and mix compressed and nullable inline values.
+statement ok
+CREATE TABLE docs (id integer PRIMARY KEY, body text)
+
+statement ok
+INSERT INTO docs SELECT g, CASE WHEN g%5=0 THEN NULL WHEN g%2=1 THEN repeat('漢',2048) ELSE 'a' END
+FROM generate_series(1,1025) g
+
+# max_cost: 50000
+# max_query_memory_bytes: 1048576
+query I nosort
+SELECT count(*) FROM docs WHERE octet_length(body)>=4096 AND bit_length(body)<50000
+----
+410
+
+statement ok
+UPDATE docs SET body='abc' WHERE id=1
+
+# max_cost: 50000
+query I nosort
+SELECT count(*) FROM docs WHERE octet_length(body)>=4096 AND bit_length(body)<50000
+----
+409
+
+# A rejected NULL must count toward neither result.
+# max_cost: 50000
+query II nosort
+SELECT count(*),count(body) FROM docs WHERE bit_length(body)<>8
+----
+410
+410
+
+# max_cost: 6000000
+query I nosort
+SELECT count(*) FROM docs WHERE octet_length(body || '')>=4096 AND bit_length(body || '')<50000
+----
+409

@@ -30,6 +30,10 @@ const CASES: { sql: string; ok: string[] | null }[] = [
     ok: ["1|600|4800|true", "2|400|3200|true", "3|600|4800|true", "4|4|32|true"],
   },
   { sql: "SELECT count(*) FROM t WHERE octet_length(body) >= 600", ok: ["2"] },
+  {
+    sql: "SELECT count(*),count(body) FROM t WHERE 400 <= octet_length(body) AND bit_length(body) < 4800",
+    ok: ["1|1"],
+  },
   { sql: "SELECT octet_length(body) FROM t WHERE id = 1", ok: ["600"] },
   { sql: "SELECT sum(length(body)) FROM t WHERE octet_length(body) < 100", ok: ["4"] },
   { sql: "SELECT sum(octet_length(body)) FILTER (WHERE body IS NOT NULL) FROM t", ok: ["1604"] },

@@ -557,6 +557,10 @@ pub(super) struct IntegerPredicate {
 }
 
 impl IntegerPredicate {
+    pub(super) fn new(op: CmpOp, rhs: i64) -> Self {
+        Self { op, rhs }
+    }
+
     pub(super) fn bound_column(expr: &RExpr, params: &[Value]) -> Option<(usize, Self)> {
         if let RExpr::Compare {
             op,

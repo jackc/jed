@@ -870,6 +870,7 @@ import {
   unboundedBound,
 } from "./pmap.ts";
 import {
+  bindLengthCount,
   compileLaneFilter,
   laneKeepMaybe,
   laneReuse,
@@ -36753,7 +36754,8 @@ export class Engine {
         };
         let inFilter = false;
         const cardinalities = !grouped && exprOps ? bindCardinalities(plan, colTypes) : [];
-        const batch = !grouped ? bindWholeFold(plan, colTypes, params, cardinalities) : null;
+        const lengthCount = !grouped && span ? bindLengthCount(span, mask, plan.aggSpecs) : null;
+        const batch = !grouped && !lengthCount ? bindWholeFold(plan, colTypes, params, cardinalities) : null;
         let packedRows = 0;
         let visited = 0;
         // One loop per leaf (packed-leaf.md §11 Track A5): a record whose filter and operands need
@@ -36782,7 +36784,25 @@ export class Engine {
                 }
               }
             }
-            if (batch && i >= nextBatch) {
+            if (lengthCount && n.packed && i >= nextBatch) {
+              const end = Math.min(last + 1, i + 256 - (visited & 255));
+              const stop = lengthCount.reduce(n.packed, i, end, units, meter);
+              nextBatch = end;
+              if (stop !== end) meter.paths?.record("fallback/aggregate");
+              if (stop > i) {
+                if (meter.paths) {
+                  meter.paths.record("aggregate/packed", stop - i, 0);
+                  packedRows += stop - i;
+                }
+                visited += stop - i;
+                nsurv += lengthCount.kept;
+                if (this.explainActualProfile) filterCost += lengthCount.cost;
+                const count = BigInt(lengthCount.kept);
+                for (const a of whole) a.count += count;
+                i = stop - 1;
+                continue;
+              }
+            } else if (batch && i >= nextBatch) {
               const end = Math.min(last + 1, i + 256 - (visited & 255));
               const kept = batch.reduce(n, i, end, whole, meter);
               if (kept >= 0) {

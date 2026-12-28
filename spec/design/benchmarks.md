@@ -69,6 +69,15 @@ and `text_octets_project` cases exercise the same metadata in other consumers.
 decoding. Keep `text_lengths` as a mixed read that needs the real contents.
 `text_octets_then_length` needs the body only for rows passing the size filter.
 
+For length predicates, pair `text_octets_filter` with `text_octets_bound`
+(variable threshold on the left), `text_octets_range` (two comparisons)
+and `text_octets_reject` (no survivors). Compare `text_octets_filter_group`
+with the plain count to measure the remaining cost of grouping.
+`text_octets_inline` exercises short UTF-8 strings, including NULLs and
+empty strings. `binary_length_filter` compares bytes and bits in the
+same conjunction. Check filter and scan costs separately in native
+profiles. Keep integer and ordinary text predicates as controls.
+
 ### Join and reuse diagnostics
 
 Pair `hash_join_where` with `hash_join_equijoin` to measure the same
