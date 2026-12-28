@@ -7,6 +7,8 @@ const seed = await readFile('issue-tracker.sql', 'utf8');
 const db = await createDatabase('tracker.jed', { backend: 'typescript' });
 try {
   await db.executeScript(seed);
+  // A query can use a stored byte count without reading the text.
+  // Check every stored value before distributing this database.
   const report = await db.integrityCheck('main', { constraints: true });
   if (!report.ok || report.skipped.length) throw new Error('Could not verify every constraint');
 

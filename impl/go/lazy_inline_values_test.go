@@ -256,12 +256,16 @@ func TestLazyUntouchedCorruptInlineBodyDefersError(t *testing.T) {
 	if rows := queryRows(t, db, "SELECT count(*) FROM t WHERE body IS NULL"); rows[0][0].String() != "0" {
 		t.Fatal("NULL test must not inspect the text payload")
 	}
+	if rows := queryRows(t, db, "SELECT octet_length(body) FROM t WHERE id=1"); rows[0][0].String() != fmt.Sprint(len(marker)) {
+		t.Fatal("byte length must not validate inline UTF-8")
+	}
 	const skipped = "SELECT count(*) FROM t WHERE n = 7 AND body = 'clean'"
 	if rows := queryRows(t, db, skipped); rows[0][0].String() != "1" {
 		t.Fatal("short-circuited comparison must skip the malformed value")
 	}
 	for _, sql := range []string{
 		"SELECT count(*) FROM t WHERE body = 'clean'",
+		"SELECT octet_length(body),length(body) FROM t WHERE id=1",
 		"SELECT count(*) FROM t WHERE body || '' = body",
 		"SELECT min(body) FROM t",
 		"SELECT body FROM t WHERE id = 1", "SELECT * FROM t ORDER BY id",

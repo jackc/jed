@@ -20,6 +20,24 @@ const PAGE_OVERFLOW = 4; // page_type for an overflow slab (large-values.md §12
 // Queries over seed's table, whose rows 1 and 2 hold the corrupt chains. ok lists the expected rows
 // (rendered, sorted) when no expression reads a corrupt value; null expects XX001.
 const CASES: { sql: string; ok: string[] | null }[] = [
+  // Direct metadata operands skip corrupt bodies. Character counts still read them.
+  {
+    sql: "SELECT sum(octet_length(body)), sum(bit_length(body)), count(body) FROM t",
+    ok: ["1604|12832|4"],
+  },
+  {
+    sql: "SELECT id, octet_length(body), bit_length(body), body IS NOT NULL FROM t ORDER BY id",
+    ok: ["1|600|4800|true", "2|400|3200|true", "3|600|4800|true", "4|4|32|true"],
+  },
+  { sql: "SELECT count(*) FROM t WHERE octet_length(body) >= 600", ok: ["2"] },
+  { sql: "SELECT octet_length(body) FROM t WHERE id = 1", ok: ["600"] },
+  { sql: "SELECT sum(length(body)) FROM t WHERE octet_length(body) < 100", ok: ["4"] },
+  { sql: "SELECT sum(octet_length(body)) FILTER (WHERE body IS NOT NULL) FROM t", ok: ["1604"] },
+  {
+    sql: "SELECT octet_length(body), sum(bit_length(body)) FROM t GROUP BY octet_length(body)",
+    ok: ["400|3200", "4|32", "600|9600"],
+  },
+  { sql: "SELECT sum(octet_length(body)), sum(length(body)) FROM t", ok: null },
   // Aggregate: the CASE reads body only for the intact rows 3 and 4, the FILTER only for them.
   { sql: "SELECT sum(CASE WHEN id > 2 THEN length(body) ELSE 0 END) FROM t", ok: ["604"] },
   { sql: "SELECT count(body) FILTER (WHERE id > 2) FROM t", ok: ["2"] },
@@ -115,25 +133,29 @@ test("buffered: large values resolve when read", () => {
       const s = db.session();
       // An unlimited work_mem keeps aggregation and hash joins in the eager lane (memory.md §5.4).
       s.setWorkMem(0);
-      for (const c of CASES) {
-        let out: ReturnType<typeof queryOutcome> | null = null;
-        let err: unknown = null;
-        try {
-          out = queryOutcome(s, c.sql);
-        } catch (e) {
-          err = e;
+      for (const limit of [0n, 1_000_000n]) {
+        s.setMaxCost(limit);
+        s.setLifetimeMaxCost(limit);
+        for (const c of CASES) {
+          let out: ReturnType<typeof queryOutcome> | null = null;
+          let err: unknown = null;
+          try {
+            out = queryOutcome(s, c.sql);
+          } catch (e) {
+            err = e;
+          }
+          if (c.ok === null) {
+            assert.ok(
+              err instanceof EngineError && err.code() === "XX001",
+              `${c.sql}: want XX001, got ${String(err)}`,
+            );
+            continue;
+          }
+          if (err !== null) throw err;
+          assert.equal(out!.kind, "query", c.sql);
+          if (out!.kind !== "query") continue;
+          assert.deepEqual(renderSorted(out!.rows), c.ok, c.sql);
         }
-        if (c.ok === null) {
-          assert.ok(
-            err instanceof EngineError && err.code() === "XX001",
-            `${c.sql}: want XX001, got ${String(err)}`,
-          );
-          continue;
-        }
-        if (err !== null) throw err;
-        assert.equal(out!.kind, "query", c.sql);
-        if (out!.kind !== "query") continue;
-        assert.deepEqual(renderSorted(out!.rows), c.ok, c.sql);
       }
     } finally {
       db.close();

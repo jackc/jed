@@ -12,6 +12,45 @@ use jed::{CreateOptions, Database, OpenOptions, Outcome, Session, SessionOptions
 /// Queries over `seed`'s table, whose rows 1 and 2 hold the corrupt chains. The expected rows
 /// (rendered, sorted) when no expression reads a corrupt value; `None` expects `XX001`.
 const CASES: &[(&str, Option<&[&str]>)] = &[
+    (
+        "SELECT octet_length(body),sum(bit_length(body)) FROM t GROUP BY octet_length(body)",
+        Some(&["400|3200", "4|32", "600|9600"]),
+    ),
+    (
+        "SELECT sum(octet_length(body)) FILTER (WHERE body IS NOT NULL) FROM t",
+        Some(&["1604"]),
+    ),
+    // Direct metadata reads do not follow the broken chains. Filtering
+    // on length can discard them before a survivor needs the full body.
+    (
+        "SELECT sum(octet_length(body)),sum(bit_length(body)),count(body) FROM t",
+        Some(&["1604|12832|4"]),
+    ),
+    (
+        "SELECT id, octet_length(body), bit_length(body), body IS NOT NULL FROM t ORDER BY id",
+        Some(&[
+            "1|600|4800|true",
+            "2|400|3200|true",
+            "3|600|4800|true",
+            "4|4|32|true",
+        ]),
+    ),
+    (
+        "SELECT count(*) FROM t WHERE octet_length(body) >= 600",
+        Some(&["2"]),
+    ),
+    (
+        "SELECT octet_length(body) FROM t WHERE id=1",
+        Some(&["600"]),
+    ),
+    (
+        "SELECT sum(length(body)) FROM t WHERE octet_length(body)<100",
+        Some(&["4"]),
+    ),
+    (
+        "SELECT sum(octet_length(body)),sum(length(body)) FROM t",
+        None,
+    ),
     // Aggregate: the CASE reads body only for the intact rows 3 and 4, the FILTER only for them.
     (
         "SELECT sum(CASE WHEN id > 2 THEN length(body) ELSE 0 END) FROM t",
@@ -114,16 +153,20 @@ fn buffered_large_values_resolve_when_read() {
     let mut db = open_file(&path);
     // An unlimited work_mem keeps aggregation and hash joins in the eager lane (memory.md §5.4).
     db.set_work_mem(0);
-    for &(sql, ok) in CASES {
-        let got = outcome(&mut db, sql);
-        match ok {
-            None => {
-                let err = got.err().unwrap_or_else(|| panic!("{sql}: want XX001"));
-                assert_eq!(err.code(), "XX001", "{sql}");
-            }
-            Some(want) => {
-                let (rows, _) = got.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-                assert_eq!(render_sorted(&rows), want, "{sql}");
+    for limit in [0, 1_000_000] {
+        db.set_max_cost(limit);
+        db.set_lifetime_max_cost(limit);
+        for &(sql, ok) in CASES {
+            let got = outcome(&mut db, sql);
+            match ok {
+                None => {
+                    let err = got.err().unwrap_or_else(|| panic!("{sql}: want XX001"));
+                    assert_eq!(err.code(), "XX001", "{sql}");
+                }
+                Some(want) => {
+                    let (rows, _) = got.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                    assert_eq!(render_sorted(&rows), want, "{sql}");
+                }
             }
         }
     }

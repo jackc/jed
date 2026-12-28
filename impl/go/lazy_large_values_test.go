@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -126,6 +127,29 @@ func TestLazyChainsAreReadOnlyWhenTouched(t *testing.T) {
 	}
 	if rows := queryRows(t, db, "SELECT count(*) FROM t"); rows[0][0].String() != "4" {
 		t.Fatalf("count(*): got %s", rows[0][0].String())
+	}
+
+	// Presence and byte lengths are recorded in the leaf. A direct read
+	// may use them with both ceilings on, including over a PK point.
+	db.SetMaxCost(1_000_000)
+	db.SetLifetimeMaxCost(10_000_000)
+	for _, c := range []struct {
+		sql  string
+		want []string
+	}{
+		{"SELECT sum(octet_length(body)),sum(bit_length(body)),count(body) FROM t", []string{"1604|12832|4"}},
+		{"SELECT id, octet_length(body), bit_length(body), body IS NOT NULL FROM t ORDER BY id", []string{"1|600|4800|true", "2|400|3200|true", "3|600|4800|true", "4|4|32|true"}},
+		{"SELECT count(*) FROM t WHERE octet_length(body) >= 600", []string{"2"}},
+		{"SELECT sum(length(body)) FROM t WHERE octet_length(body)<100", []string{"4"}},
+		{"SELECT octet_length(body) FROM t WHERE id=1", []string{"600"}},
+		{"SELECT octet_length(body),sum(bit_length(body)) FROM t GROUP BY octet_length(body)", []string{"400|3200", "4|32", "600|9600"}},
+	} {
+		if got := renderSorted(queryRows(t, db, c.sql)); !slices.Equal(got, c.want) {
+			t.Fatalf("%s: got %v, want %v", c.sql, got, c.want)
+		}
+	}
+	if got := fkErr(t, db, "SELECT sum(octet_length(body)),sum(length(body)) FROM t"); got != "XX001" {
+		t.Fatalf("reading the body after its metadata: got %s, want XX001", got)
 	}
 
 	// Touching the spilled column reads the chain: the corruption surfaces as XX001 —

@@ -4,6 +4,25 @@
 
 use super::*;
 
+/// Only bound built-ins whose argument bytes are exactly the stored bytes
+/// (large-values.md §20). In particular, a cast that trims padding is not
+/// a direct column, and character length on text still needs the contents.
+pub(super) fn stored_length(func: ScalarFunc, ty: &ColType) -> bool {
+    byte_length(
+        func,
+        matches!(ty, ColType::Scalar(s) if s.is_text_like()),
+        matches!(ty, ColType::Host(h) if h.entry.is_bytea()),
+    )
+}
+
+pub(super) fn byte_length(func: ScalarFunc, text: bool, binary: bool) -> bool {
+    match func {
+        ScalarFunc::OctetLength | ScalarFunc::BitLength => text || binary,
+        ScalarFunc::Length => binary,
+        _ => false,
+    }
+}
+
 impl RExpr {
     /// Evaluate as unmetered work on a scratch meter: an ordered-set or hypothetical-set direct
     /// argument at finalize, or a GIN / GiST query operand when its terms are extracted. An
@@ -1448,9 +1467,20 @@ impl RExpr {
             }),
             RExpr::InList(operands) => outline(|| eval_in_list(operands, row, env, m)),
             RExpr::IsNull {
-                operand, negated, ..
+                operand,
+                negated,
+                kreg,
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
+                if kreg.is_none()
+                    && let RExpr::Column(c) = operand.as_ref()
+                    && let Value::Unfetched(u) = &row[*c]
+                    && u.stored_type()
+                        .is_some_and(|ty| !matches!(ty, ColType::Composite { .. }))
+                {
+                    m.guard()?; // column
+                    return Ok(Value::Bool(*negated));
+                }
                 // IS [NOT] NULL is always a definite boolean, never unknown (CLAUDE.md §4). For a
                 // composite operand this is PG's recursive all-fields rule (NOT a negation —
                 // spec/design/composite.md §5); a scalar follows the ordinary rule. `is_null_test`
@@ -2302,17 +2332,25 @@ impl RExpr {
             } => outline(|| {
                 // One operator_eval per call (the uniform weight); arguments charge their own.
                 m.charge(COSTS.operator_eval);
-                // Length reads a single resolved argument without cloning
-                // a potentially large body. Keep the column's eval guard.
+                // Use a direct argument in place. A deferred string supplies its
+                // original byte length even when the payload is compressed.
                 if matches!(
                     func,
                     ScalarFunc::Length | ScalarFunc::OctetLength | ScalarFunc::BitLength
                 ) && kreg.is_none()
                     && let [RExpr::Column(c)] = args.as_slice()
-                    && !matches!(row[*c], Value::Unfetched(_))
                 {
-                    m.guard()?;
-                    return Ok(scalar_length(*func, &row[*c], m));
+                    if let Value::Unfetched(u) = &row[*c] {
+                        if u.stored_type().is_some_and(|ty| stored_length(*func, ty))
+                            && let Some(bytes) = u.string_octets()
+                        {
+                            m.guard()?;
+                            return Ok(Value::Int(length_from_bytes(*func, bytes)));
+                        }
+                    } else {
+                        m.guard()?;
+                        return Ok(scalar_length(*func, &row[*c], m));
+                    }
                 }
                 // quote_nullable is the one NON-STRICT scalar function (null = "none"): a NULL
                 // argument yields the text 'NULL', not a propagated NULL, so it must run before
@@ -3996,11 +4034,15 @@ fn scalar_length(func: ScalarFunc, value: &Value, m: &mut Meter) -> Value {
         Value::Bytea(b) => b.len(),
         _ => unreachable!("resolver restricts length to text/bytea"),
     };
-    Value::Int(if matches!(func, ScalarFunc::BitLength) {
-        bytes as i64 * 8
+    Value::Int(length_from_bytes(func, bytes as i64))
+}
+
+pub(super) fn length_from_bytes(func: ScalarFunc, bytes: i64) -> i64 {
+    if matches!(func, ScalarFunc::BitLength) {
+        bytes * 8
     } else {
-        bytes as i64
-    })
+        bytes
+    }
 }
 
 /// The data-type formatting functions (formatting.md §3, §5, §6, §7) over non-NULL arguments.

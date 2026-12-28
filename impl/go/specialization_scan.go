@@ -56,9 +56,9 @@ func (c *kernelScanCursor) nextRow() ([]Value, bool, error) {
 			c.profile.scanned++
 		}
 		if c.point != nil {
-			row, err = c.point.resolveColumns(row, c.plan.relMasks[0])
+			row, err = c.point.resolveColumns(row, c.plan.streamBodyMask())
 		} else {
-			row, err = c.scan.resolveColumns(row, c.plan.relMasks[0])
+			row, err = c.scan.resolveColumns(row, c.plan.streamBodyMask())
 		}
 		if err != nil {
 			return nil, false, err

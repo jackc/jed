@@ -6897,6 +6897,12 @@ func (p *packedLeaf) recordWeight(i int) uint32 {
 // inline-deferred unfetchedValue (a block view). Byte-identical to the eager value, moved from
 // fault-time to touch-time (§8); a corrupt touched inline body surfaces XX001 here.
 func (p *packedLeaf) value(c, i int) (Value, error) {
+	return p.valueInto(c, i, nil)
+}
+
+// A non-nil scratch lets a metadata-only reader reuse its deferred
+// handle. It lives for one expression evaluation, never in a retained row.
+func (p *packedLeaf) valueInto(c, i int, scratch *unfetchedValue) (Value, error) {
 	if r := &p.dirs.regions[c]; r.width > 0 {
 		return p.fixedAt(r, c, i)
 	}
@@ -6908,16 +6914,16 @@ func (p *packedLeaf) value(c, i int) (Value, error) {
 		// page; an inline one is deferred with its region, which is rebuilt only if the value is used.
 		if _, raw, ok := lz.peek(i); ok {
 			pos := 0
-			return readValueLazy(p.colTypes, c, raw, &pos, p.cap, p.paging)
+			return readValueLazyInto(p.colTypes, c, raw, &pos, p.cap, p.paging, scratch)
 		}
-		return Value{kind: valUnfetched, ref: &unfetchedValue{Form: 0x00, lazy: lz, lazyIdx: i, bare: stringPayload(p.colTypes[c]), types: p.colTypes, typeIdx: c}}, nil
+		return deferredValue(scratch, unfetchedValue{Form: 0x00, lazy: lz, lazyIdx: i, bare: stringPayload(p.colTypes[c]), types: p.colTypes, typeIdx: c}), nil
 	}
 	vb, err := p.dirs.value(c, i, nil)
 	if err != nil {
 		return Value{}, err
 	}
 	pos := 0
-	return readValueLazy(p.colTypes, c, vb, &pos, p.cap, p.paging)
+	return readValueLazyInto(p.colTypes, c, vb, &pos, p.cap, p.paging, scratch)
 }
 
 // fixedAt is value (record i, column c) of fixed-width region r: NULL from the bitmap (an elided key
@@ -7925,6 +7931,18 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap, ld *typeDirLoad) (*cat
 // bytes, keeping their chains (large-values.md §15); a touched-set miss resolves on demand
 // (resolveUnfetchedSelf).
 func readValueLazy(types []colType, c int, buf []byte, pos *int, pcap pageCap, paging *sharedPaging) (Value, error) {
+	return readValueLazyInto(types, c, buf, pos, pcap, paging, nil)
+}
+
+func deferredValue(scratch *unfetchedValue, u unfetchedValue) Value {
+	if scratch == nil {
+		scratch = new(unfetchedValue)
+	}
+	*scratch = u
+	return Value{kind: valUnfetched, ref: scratch}
+}
+
+func readValueLazyInto(types []colType, c int, buf []byte, pos *int, pcap pageCap, paging *sharedPaging, scratch *unfetchedValue) (Value, error) {
 	ty := types[c]
 	tag, err := readU8(buf, pos)
 	if err != nil {
@@ -7952,7 +7970,7 @@ func readValueLazy(types []colType, c int, buf []byte, pos *int, pcap pageCap, p
 			if err != nil {
 				return Value{}, err
 			}
-			return Value{kind: valUnfetched, ref: &unfetchedValue{Form: 0x00, Comp: span, types: types, typeIdx: c}}, nil
+			return deferredValue(scratch, unfetchedValue{Form: 0x00, Comp: span, types: types, typeIdx: c}), nil
 		}
 		return readInlineBody(ty, buf, pos, decodeConstruct)
 	case tagInlineBare:
@@ -7963,7 +7981,7 @@ func readValueLazy(types []colType, c int, buf []byte, pos *int, pcap pageCap, p
 		}
 		span := buf[*pos:]
 		*pos = len(buf)
-		return Value{kind: valUnfetched, ref: &unfetchedValue{Form: 0x00, Comp: span, bare: true, types: types, typeIdx: c}}, nil
+		return deferredValue(scratch, unfetchedValue{Form: 0x00, Comp: span, bare: true, types: types, typeIdx: c}), nil
 	case 0x01:
 		return NullValue(), nil
 	case tagExternal:
@@ -7979,7 +7997,7 @@ func readValueLazy(types []colType, c int, buf []byte, pos *int, pcap pageCap, p
 		if err != nil {
 			return Value{}, err
 		}
-		return Value{kind: valUnfetched, ref: &unfetchedValue{Form: tagExternal, FirstPage: first, firstTag: ref.tag, StoredLen: length, types: types, typeIdx: c, paging: paging}}, nil
+		return deferredValue(scratch, unfetchedValue{Form: tagExternal, FirstPage: first, firstTag: ref.tag, StoredLen: length, types: types, typeIdx: c, paging: paging}), nil
 	case tagInlineComp:
 		rawLen, err := readU32(buf, pos)
 		if err != nil {
@@ -7993,9 +8011,13 @@ func readValueLazy(types []colType, c int, buf []byte, pos *int, pcap pageCap, p
 		if err != nil {
 			return Value{}, err
 		}
-		comp := make([]byte, len(compSlice))
-		copy(comp, compSlice)
-		return Value{kind: valUnfetched, ref: &unfetchedValue{Form: tagInlineComp, RawLen: rawLen, Comp: comp, types: types, typeIdx: c}}, nil
+		// The scratch reader can borrow the compressed span from the leaf.
+		comp := compSlice
+		if scratch == nil {
+			comp = make([]byte, len(compSlice))
+			copy(comp, compSlice)
+		}
+		return deferredValue(scratch, unfetchedValue{Form: tagInlineComp, RawLen: rawLen, Comp: comp, types: types, typeIdx: c}), nil
 	case tagExternalComp:
 		first, err := readU32(buf, pos)
 		if err != nil {
@@ -8013,7 +8035,7 @@ func readValueLazy(types []colType, c int, buf []byte, pos *int, pcap pageCap, p
 		if err != nil {
 			return Value{}, err
 		}
-		return Value{kind: valUnfetched, ref: &unfetchedValue{Form: tagExternalComp, FirstPage: first, firstTag: ref.tag, StoredLen: stored, RawLen: rawLen, types: types, typeIdx: c, paging: paging}}, nil
+		return deferredValue(scratch, unfetchedValue{Form: tagExternalComp, FirstPage: first, firstTag: ref.tag, StoredLen: stored, RawLen: rawLen, types: types, typeIdx: c, paging: paging}), nil
 	default:
 		return Value{}, newError(DataCorrupted, "invalid value presence tag")
 	}

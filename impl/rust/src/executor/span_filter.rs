@@ -53,6 +53,20 @@ impl ScratchRow {
         Ok(())
     }
 
+    /// A metadata consumer may see a reference. Only a full read stamps
+    /// the column as resolved, so subsequent consumers still get its body.
+    #[inline]
+    pub(super) fn fill(&mut self, node: &Node, i: usize, c: usize, body: bool) -> Result<()> {
+        if body {
+            return self.ensure(node, i, c);
+        }
+        if self.stamp[c] != self.generation {
+            self.vals[c] = node.col_at(i, c)?;
+            self.filled = self.generation;
+        }
+        Ok(())
+    }
+
     pub(super) fn materialized(&self) -> bool {
         self.filled == self.generation
     }
@@ -69,6 +83,24 @@ impl ScratchRow {
     }
 }
 
+/// A filter has its own read set. A projection or aggregate may need a
+/// body only on survivors, even when the filter consumes its length.
+fn filter_reads(expr: &RExpr, types: &[ColType], mask: &[bool]) -> Vec<(usize, bool)> {
+    let mut reads = vec![false; mask.len()];
+    collect_touched(expr, 0, &mut reads);
+    let mut bodies = vec![false; mask.len()];
+    collect_body_reads(expr, 0, &mut bodies, |c, func| {
+        types.get(c).is_some_and(|ty| match func {
+            Some(f) => eval::stored_length(f, ty),
+            None => !matches!(ty, ColType::Composite { .. }),
+        })
+    });
+    (0..mask.len())
+        .filter(|&c| reads[c] && mask[c])
+        .map(|c| (c, bodies[c]))
+        .collect()
+}
+
 /// A lane's compiled `WHERE`: the span evaluator when the predicate has at least one span atom, else
 /// the plain filter — the columns the predicate reads resolved into the scratch row, then
 /// [`RExpr::eval_filter`] — which is cheaper for a predicate the span compiler cannot help with.
@@ -77,13 +109,13 @@ impl ScratchRow {
 /// alone.
 pub(crate) enum LaneFilter<'a> {
     Span(SpanPred<'a>),
-    /// The fill resolves every value it reads, so a correlated subquery — which takes the scratch row
+    /// The fill resolves all body reads, so a correlated subquery — which takes the scratch row
     /// as its outer row, and whose key/index bound encodes an outer value directly, bypassing the
     /// evaluator's resolve-on-touch — never sees a deferred one. Its outer reads are in `cols`
     /// (`collect_touched` follows correlated references).
     Plain {
         expr: &'a RExpr,
-        cols: Vec<usize>,
+        cols: Vec<(usize, bool)>,
     },
 }
 
@@ -98,11 +130,9 @@ impl<'a> LaneFilter<'a> {
         if pred.has_atom() {
             return LaneFilter::Span(pred);
         }
-        let mut reads = vec![false; mask.len()];
-        collect_touched(filter, 0, &mut reads);
         LaneFilter::Plain {
             expr: filter,
-            cols: (0..mask.len()).filter(|&c| reads[c] && mask[c]).collect(),
+            cols: filter_reads(filter, col_types, mask),
         }
     }
 
@@ -119,8 +149,8 @@ impl<'a> LaneFilter<'a> {
         match self {
             LaneFilter::Span(p) => p.eval_filter(node, i, scratch, env, m),
             LaneFilter::Plain { expr, cols } => {
-                for &c in cols {
-                    scratch.ensure(node, i, c)?;
+                for &(c, body) in cols {
+                    scratch.fill(node, i, c, body)?;
                 }
                 expr.eval_filter(&scratch.vals, env, m)
             }
@@ -134,7 +164,7 @@ pub(crate) enum SpanPred<'a> {
     Atom(SpanAtom<'a>),
     /// A predicate for the ordinary evaluator, with the touched columns it reads (its
     /// `collect_touched` set — the same analysis that built the lane's mask).
-    Generic(&'a RExpr, Vec<usize>),
+    Generic(&'a RExpr, Vec<(usize, bool)>),
 }
 
 /// A predicate leaf evaluated on its column's stored bytes. `expr` is the original leaf, evaluated
@@ -146,8 +176,11 @@ pub(crate) struct SpanAtom<'a> {
 }
 
 enum AtomKind {
+    Length(StringLength, pipeline::IntegerPredicate),
     /// `col IS [NOT] NULL` over a non-composite column.
-    NullTest { negated: bool },
+    NullTest {
+        negated: bool,
+    },
     /// `col = k` / `col <> k` over `text` or `bytea`: `k` is the constant's payload bytes, `k_width`
     /// its `varlen_compare` width (code points or bytes), `base` the operator charge plus the
     /// constant operand's replayed charge.
@@ -169,6 +202,44 @@ enum AtomKind {
         base: i64,
         spans: std::cell::RefCell<Vec<(usize, usize)>>,
     },
+}
+
+/// A bound direct-column byte/bit length, shared by aggregate operands
+/// and comparisons. Other expressions use the ordinary evaluator.
+#[derive(Clone, Copy)]
+pub(super) struct StringLength {
+    pub(super) col: usize,
+    func: ScalarFunc,
+}
+
+impl StringLength {
+    pub(super) fn bind(expr: &RExpr, types: &[ColType], mask: &[bool]) -> Option<Self> {
+        let RExpr::ScalarFunc {
+            func,
+            args,
+            kreg: None,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        let [RExpr::Column(col)] = args.as_slice() else {
+            return None;
+        };
+        (*mask.get(*col)? && eval::stored_length(*func, types.get(*col)?)).then_some(Self {
+            col: *col,
+            func: *func,
+        })
+    }
+
+    pub(super) fn read(&self, node: &Node, i: usize, m: &mut Meter) -> Result<Option<i64>> {
+        m.guard()?;
+        m.charge(COSTS.operator_eval);
+        m.guard()?;
+        Ok(node
+            .string_octets(i, self.col)?
+            .map(|n| eval::length_from_bytes(self.func, n)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -303,12 +374,7 @@ impl<'a> SpanPred<'a> {
             ),
             e => match compile_atom(e, col_types, mask, env) {
                 Some(a) => SpanPred::Atom(a),
-                None => {
-                    let mut reads = vec![false; mask.len()];
-                    collect_touched(e, 0, &mut reads);
-                    let cols = (0..mask.len()).filter(|&c| reads[c] && mask[c]).collect();
-                    SpanPred::Generic(e, cols)
-                }
+                None => SpanPred::Generic(e, filter_reads(e, col_types, mask)),
             },
         }
     }
@@ -347,8 +413,8 @@ impl<'a> SpanPred<'a> {
                 Ok(a.expr.eval(&scratch.vals, env, m)?.is_true())
             }
             SpanPred::Generic(e, cols) => {
-                for &c in cols {
-                    scratch.ensure(node, i, c)?;
+                for &(c, body) in cols {
+                    scratch.fill(node, i, c, body)?;
                 }
                 Ok(e.eval(&scratch.vals, env, m)?.is_true())
             }
@@ -362,6 +428,13 @@ impl SpanAtom<'_> {
     /// the leaf through the evaluator.
     fn eval_span(&self, node: &Node, i: usize, m: &mut Meter) -> Result<Option<bool>> {
         match &self.kind {
+            AtomKind::Length(length, test) => {
+                m.guard()?;
+                m.charge(test.cost());
+                let n = length.read(node, i, m)?;
+                m.guard()?; // integer literal
+                Ok(Some(test.passes(n)))
+            }
             AtomKind::NullTest { negated } => {
                 m.guard()?;
                 m.charge(COSTS.operator_eval);
@@ -604,7 +677,9 @@ fn compile_atom<'a>(
     };
     match e {
         RExpr::IsNull {
-            operand, negated, ..
+            operand,
+            negated,
+            kreg: None,
         } => {
             let col = column(operand)?;
             // A composite's IS NULL is the all-fields rule (composite.md §5) — not nullness.
@@ -618,6 +693,15 @@ fn compile_atom<'a>(
             })
         }
         RExpr::Compare { op, lhs, rhs, .. } => {
+            if let Some((arg, test)) = pipeline::IntegerPredicate::comparison(e)
+                && let Some(length) = StringLength::bind(arg, col_types, mask)
+            {
+                return Some(SpanAtom {
+                    expr: e,
+                    col: length.col,
+                    kind: AtomKind::Length(length, test),
+                });
+            }
             let negated = match op {
                 CmpOp::Eq => false,
                 CmpOp::Ne => true,

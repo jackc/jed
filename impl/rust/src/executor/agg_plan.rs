@@ -428,6 +428,14 @@ impl AggPlan {
 }
 
 impl AggSpec {
+    /// An unadorned COUNT(column) consumes only its argument's presence.
+    pub(super) fn counts_presence(&self) -> bool {
+        self.plan == AggPlan::Count
+            && !self.distinct
+            && self.order.is_none()
+            && matches!(self.operand, Some(RExpr::Column(_)))
+    }
+
     /// [`AggPlan::distinct_keeps_null`], and a non-strict host aggregate's rule: its step sees a
     /// NULL argument, so DISTINCT folds one NULL, as PostgreSQL's does.
     pub(crate) fn distinct_keeps_null(&self) -> bool {

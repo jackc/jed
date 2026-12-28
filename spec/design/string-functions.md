@@ -65,6 +65,10 @@ keyword-call syntax is not special-cased — they are ordinary function names.
 
 ### `octet_length(text) → int`
 
+When the direct argument is stored verbatim, the byte and bit functions
+and binary `length` can use the [stored byte count](large-values.md#20-reads-from-stored-metadata).
+Character counting, conversions and other computed arguments keep their normal evaluation.
+
 The number of **bytes** in the UTF-8 encoding — `octet_length('héllo') = 6` (é encodes as
 two bytes), `octet_length('') = 0`, `octet_length('😀') = 4`. The byte counterpart of
 `length`. Rust/Go take the byte length of the UTF-8 string directly (`String::len` /

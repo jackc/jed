@@ -1106,6 +1106,42 @@ impl Node {
         }
     }
 
+    /// Original byte count for a bound string operand. A decoded slot is
+    /// borrowed, and a packed inline block is never cloned or decompressed.
+    pub(crate) fn string_octets(&self, i: usize, c: usize) -> Result<Option<i64>> {
+        let saved;
+        let v = if let Some((p, at)) = self.stored(i) {
+            let Some(span) = p.value_span(c, at) else {
+                return Ok(None);
+            };
+            if let Some(n) = crate::format::inline_string_octets(&span)? {
+                return Ok(Some(n));
+            }
+            saved = p.value(c, at)?;
+            &saved
+        } else {
+            &self.vals[self.private_slot(i)][c]
+        };
+        let resolved;
+        let v = if let Value::Unfetched(u) = v {
+            if u.stored_type().is_some()
+                && let Some(n) = u.string_octets()
+            {
+                return Ok(Some(n));
+            }
+            resolved = crate::format::resolve_unfetched_self(u)?;
+            &resolved
+        } else {
+            v
+        };
+        match v {
+            Value::Text(s) | Value::Bpchar(s) => Ok(Some(s.len() as i64)),
+            Value::Bytea(b) => Ok(Some(b.len() as i64)),
+            Value::Null => Ok(None),
+            _ => unreachable!("string length requires a string column"),
+        }
+    }
+
     /// A known length (including NULL) without cloning a decoded value or
     /// expanding a packed integer array. Other spans need a checked read.
     pub(crate) fn array_length(&self, i: usize, c: usize) -> Option<Option<usize>> {

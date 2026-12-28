@@ -249,6 +249,29 @@ SELECT sum(cardinality(items)) FROM lengths
 ----
 2048
 
+# Stored lengths let projections and predicates skip compressed bodies.
+# They still charge the touched column, expression and scan work.
+statement ok
+CREATE TABLE messages (id integer PRIMARY KEY, body text)
+
+statement ok
+INSERT INTO messages SELECT g, repeat('漢',2048) FROM generate_series(1,384) AS g
+
+# max_cost: 100
+statement error 54P01
+SELECT sum(octet_length(body)) FROM messages
+
+# max_cost: 100
+statement error 54P01
+SELECT id FROM messages WHERE bit_length(body) < 32
+
+# max_cost: 100000
+query II nosort
+SELECT count(body),sum(octet_length(body)) FROM messages WHERE bit_length(body) > 32
+----
+384
+2359296
+
 # Disjoint posting lists. Decoding the driver and probing the other list
 # must respect the ceiling even if no candidate ever reaches projection.
 statement ok

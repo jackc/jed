@@ -1467,7 +1467,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		plan.joinInner = parenJoinInner(tableRefs, rels, derivedPlans)
 	}
 	pruneDependentGroupKeys(plan, explicitKeys)
-	plan.relMasks = computeRelMasks(plan)
+	plan.relMasks = db.computeRelMasks(plan)
 	if ptypes.templateSource == sel && parent == nil && len(ctes) == 0 && len(pushed) == 0 &&
 		!shaping && !ptypes.uncacheable && sel.request == nil && db.viewTrace == nil {
 		ptypes.logical = resolvedScanInput(plan, db.currentPlanFrame())
@@ -1724,13 +1724,24 @@ func (db *engine) replanPushedQuery(qe queryExpr, first *queryPlan, pushed []*rE
 // (spec/design/planner.md §2): the mask is a correctness input to the lazy/masked scan — a wrong
 // mask is a disk-mode NULL-folding bug, not a slow plan — so it is computed by the resolve half,
 // before any physical rule runs.
-func computeRelMasks(plan *selectPlan) [][]bool {
+func (db *engine) computeRelMasks(plan *selectPlan) [][]bool {
 	totalCols := 0
 	for _, rel := range plan.rels {
 		totalCols += rel.colCount
 	}
 	touched := make([]bool, totalCols)
-	collectTouched(plan.filter, 0, touched)
+	// A single-table stream can leave references deferred for metadata
+	// expressions. Collect that subset in the same pass, once per plan.
+	reads := columnReads{body: touched}
+	if len(plan.rels) == 1 && !plan.isAgg && !plan.hasWindow {
+		rel := plan.rels[0]
+		if rel.srf == nil && rel.derived == nil && rel.cte == nil {
+			if store := db.lkpStoreScoped(rel.db, rel.tableName); store != nil {
+				reads.types = store.colTypes
+			}
+		}
+	}
+	reads.collect(plan.filter)
 	for k := range plan.joins {
 		collectTouched(plan.joins[k].on, 0, touched)
 	}
@@ -1775,7 +1786,7 @@ func computeRelMasks(plan *selectPlan) [][]bool {
 		}
 	} else {
 		for _, p := range plan.projections {
-			collectTouched(p, 0, touched)
+			reads.collect(p)
 		}
 		// A column-key ORDER BY slot is a real input column (< totalCols) — mark it; a materialized
 		// expression-key slot is synthetic (>= totalCols, after rebase) whose input columns are reached
@@ -1842,6 +1853,13 @@ func computeRelMasks(plan *selectPlan) [][]bool {
 		if plan.rels[i].derived != nil && plan.rels[i].lateral {
 			collectTouchedPlan(plan.rels[i].derived, 1, touched)
 		}
+	}
+	if reads.metadata != nil {
+		plan.streamBodies = touched
+		for i, read := range touched {
+			reads.metadata[i] = reads.metadata[i] || read
+		}
+		touched = reads.metadata
 	}
 	relMasks := make([][]bool, len(plan.rels))
 	for i, rel := range plan.rels {

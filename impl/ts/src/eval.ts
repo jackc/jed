@@ -18,7 +18,7 @@ import type { ColType } from "./catalog.ts";
 import { type Meter, smallMultiples } from "./cost.ts";
 import type { ThreeValued, Unfetched, Value } from "./value.ts";
 import { codePointCount } from "./memsize.ts";
-import { resolveUnfetchedSelfSteps } from "./format.ts";
+import { resolveUnfetchedSelfSteps, stringPayload } from "./format.ts";
 import { md5Hex, sha2Digest } from "./digest.ts";
 import {
   toCharInterval,
@@ -41,6 +41,7 @@ import {
   boolNot,
   boolOr,
   boolValue,
+  bufferedPayloadLen,
   byteaValue,
   compositeValue,
   dateValue,
@@ -1811,8 +1812,22 @@ function* evalJsonDeleteNodeSteps(
   return jsonbValue(result);
 }
 
+// A missing type is an unreadable spill slot. A composite's SQL null
+// test must inspect its fields. Everything else needs only presence.
+export function storedPresence(ty: ColType | undefined): boolean {
+  return ty !== undefined && ty.kind !== "composite";
+}
+
 function evalIsNullNode(e: Of<"isNull">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
   m.charge(COSTS.operatorEval);
+  if (e.operand.kind === "column") {
+    const v = row[e.operand.index]!;
+    if (v.kind === "unfetched" && storedPresence(v.ref.ty.cols[v.ref.ty.idx])) {
+      // A deferred body is present. SQL NULL itself is never deferred.
+      m.guard();
+      return boolValue(e.negated);
+    }
+  }
   // PG's `IS [NOT] NULL` (spec/design/composite.md §5): for a composite the two are NOT
   // negations but the all-fields rule (one level deep, not recursive); a scalar follows the
   // ordinary rule. isNullTest folds both cases. Replaces the old `(v is null) !== negated`.
@@ -2512,6 +2527,23 @@ export function hostCallResult(e: Of<"hostFunc">, hf: HostFuncEntry, out: Value)
   return out;
 }
 
+// Only direct built-in calls on verbatim string payloads can read the
+// recorded byte length. Text length counts code points, and bit_length
+// on bpchar goes through a padding-stripping cast (large-values.md §20).
+export function storedLength(e: Of<"scalarFunc">, ty: ColType | undefined): boolean {
+  if (
+    e.kreg !== undefined ||
+    ty?.kind !== "scalar" ||
+    !stringPayload(ty) ||
+    e.args.length !== 1 ||
+    e.args[0]!.kind !== "column"
+  )
+    return false;
+  if (e.func === "length") return ty.host === BYTEA_HOST;
+  if (e.func !== "octet_length" && e.func !== "bit_length") return false;
+  return ty.host === undefined || ty.host === BYTEA_HOST;
+}
+
 function evalScalarFuncNode(
   e: Of<"scalarFunc">,
   row: Row,
@@ -2520,6 +2552,15 @@ function evalScalarFuncNode(
 ): EvalResult<Value> {
   // Charge before arguments, whose strict NULL rule still stops at the first NULL.
   m.charge(COSTS.operatorEval);
+  const arg = e.args[0];
+  if (arg?.kind === "column") {
+    const v = row[arg.index]!;
+    if (v.kind === "unfetched" && storedLength(e, v.ref.ty.cols[v.ref.ty.idx])) {
+      m.guard(); // The normal column evaluation checkpoint, without resolving the slot.
+      const n = bufferedPayloadLen(v.ref);
+      return intValue(BigInt(e.func === "bit_length" ? n * 8 : n));
+    }
+  }
   return evalCallOperands(e, e.args, row, env, m, applyScalarFunc, e.func !== "quote_nullable");
 }
 

@@ -734,6 +734,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   Read back a full low-alphabet value both directly and through
   concatenation. Its many short matches exercise changes of distance
   and length across consecutive compressed tokens.
+  Compare direct byte counts and nullness with computed strings and
+  the original generated values. Cross-check a byte-length filter against
+  conditional aggregation and a sum of bit lengths on the survivors.
   **leaf_pipeline_group** checks nested arithmetic on nullable keys
   after a bounded primary-key window. Compare a direct CTE reader, a
   derived projection over that reader and a conditional filter against

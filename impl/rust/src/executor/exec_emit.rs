@@ -1712,6 +1712,14 @@ impl Engine {
                                 continue;
                             }
                             let v = match &spec.operand {
+                                Some(RExpr::Column(c)) if spec.counts_presence() => {
+                                    meter.guard()?;
+                                    if matches!(row[*c], Value::Null) {
+                                        Value::Null
+                                    } else {
+                                        Value::Bool(true)
+                                    }
+                                }
                                 Some(op) => {
                                     if let Some(b) = &operand_batch {
                                         b.set_row_with(

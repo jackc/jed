@@ -286,9 +286,14 @@ never left half-compacted.
 
 ## Checking a database (integrity check)
 
-jed verifies every page it reads, so damage surfaces as `XX001` when a query touches it. To check a
-whole database up front — after a crash, a copy or a restore, or before shipping a prebuilt file —
-run an integrity check, jed's version of SQLite's `PRAGMA integrity_check`:
+jed verifies every page it reads. A damaged page can raise `XX001` when a query reads it.
+Some queries can skip the data pages of large values. For example, `octet_length(body)` can
+use the stored byte count without reading the text. A successful length query therefore
+doesn't establish that the whole value is readable.
+
+To check the whole database after a crash, a copy or a restore, or before shipping a prebuilt
+file, run an integrity check, jed's version of SQLite's `PRAGMA integrity_check`.
+Use
 `db.integrity_check("main", &IntegrityCheckOptions::default())` (Rust),
 `db.IntegrityCheck(ctx, "main", jed.IntegrityCheckOptions{})` (Go) or
 `await db.integrityCheck("main")` (TypeScript). Pass an attachment's name to check that database.

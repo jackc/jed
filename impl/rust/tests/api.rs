@@ -1146,6 +1146,25 @@ fn execution_paths_byte_groups() {
         max_query_memory_bytes: 1 << 20,
         ..Default::default()
     });
+    {
+        let mut q = s
+            .query(
+                "SELECT sum(octet_length(b)),sum(bit_length(b)),count(b) FROM t",
+                &[],
+            )
+            .unwrap();
+        q.by_ref().collect::<jed::Result<Vec<_>>>().unwrap();
+        let stats = q.stats();
+        assert!(
+            stats
+                .paths
+                .iter()
+                .any(|p| p.path == "aggregate/column" && p.rows == 700 && p.materialized_rows == 0),
+            "{:?}",
+            stats.paths
+        );
+        assert_eq!(stats.plan[0].actual_cost, stats.actual_cost);
+    }
     for sql in [
         "SELECT a,count(*),count(a) FROM t GROUP BY a ORDER BY a",
         "SELECT b,count(b),sum(n) FROM t WHERE id>10 GROUP BY b HAVING count(*)>1 ORDER BY b",

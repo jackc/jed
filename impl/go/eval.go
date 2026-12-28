@@ -2393,6 +2393,11 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return evalInList(e.sargs, row, env, m)
 	case reIsNull:
 		m.Charge(costs.OperatorEval)
+		if e.operand.kind == reColumn && row[e.operand.index].kind == valUnfetched {
+			if v, ok, err := e.deferredMetadata(row[e.operand.index], m); ok {
+				return v, err
+			}
+		}
 		v, err := e.operand.eval(row, env, m)
 		if err != nil {
 			return Value{}, err
@@ -3154,6 +3159,13 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 	case reScalarFunc:
 		// One operator_eval per call (the uniform weight); arguments charge their own.
 		m.Charge(costs.OperatorEval)
+		if e.sfunc == sfOctetLength || e.sfunc == sfBitLength || e.sfunc == sfLength {
+			if arg := e.metadataArg(); arg != nil && row[arg.index].kind == valUnfetched {
+				if v, ok, err := e.deferredMetadata(row[arg.index], m); ok {
+					return v, err
+				}
+			}
+		}
 		// quote_nullable is the one NON-STRICT scalar function: a NULL argument yields the text
 		// 'NULL', not a propagated NULL, so it runs before the strict NULL check below
 		// (string-functions.md §3).

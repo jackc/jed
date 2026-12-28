@@ -6788,6 +6788,67 @@ seed = 4840
 expect_rows_per_iter = 1
 
 [[bench]]
+name = "text_octets_filter"
+description = "Filter long documents by their uncompressed byte length"
+dataset = "text"
+kind = "query"
+sql = "SELECT count(*) FROM docs WHERE octet_length(body) >= 8192"
+warmup = 1
+iterations = 7
+seed = 4841
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "text_octets_then_length"
+description = "Count characters only in documents passing a byte-length filter"
+dataset = "text"
+kind = "query"
+sql = "SELECT sum(length(body)) FROM docs WHERE octet_length(body) <= 8192"
+warmup = 1
+iterations = 7
+seed = 4845
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "text_octets_group"
+description = "Group byte lengths by document bucket, including the NULL-sensitive count"
+dataset = "text"
+kind = "query"
+sql = "SELECT id % 16, count(body), sum(octet_length(body)) FROM docs GROUP BY id % 16 ORDER BY id % 16"
+warmup = 1
+iterations = 7
+seed = 4842
+expect_rows_per_iter = 16
+
+[[bench]]
+name = "text_octets_project"
+description = "Return each document's id and uncompressed byte length in primary-key order"
+dataset = "text"
+kind = "query"
+sql = "SELECT id, octet_length(body) FROM docs ORDER BY id"
+warmup = 1
+iterations = 7
+seed = 4843
+expect_rows_per_iter = 5000
+
+[[bench]]
+name = "binary_lengths"
+description = "Measure byte and bit lengths over repeated long binary values with NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(body)), sum(octet_length(body)), sum(bit_length(body)) FROM binary_docs"
+warmup = 1
+iterations = 20
+seed = 4844
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS binary_docs",
+  "CREATE TABLE binary_docs (id integer PRIMARY KEY, body bytea)",
+  "INSERT INTO binary_docs SELECT g, CASE WHEN g%32=0 THEN NULL ELSE repeat('abcdabcde',1820)::bytea END FROM generate_series(1,2048) g"
+]
+
+[[bench]]
 name = "text_lengths"
 description = "Measure a long body in both characters and UTF-8 bytes"
 dataset = "text"

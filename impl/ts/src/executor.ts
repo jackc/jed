@@ -24,6 +24,8 @@ import {
   evalExpressionsSteps,
   isPendingEval,
   operatorCost,
+  storedLength,
+  storedPresence,
 } from "./eval.ts";
 // Statement executor (CLAUDE.md §10). Mirrors executor.go / executor.rs: dispatch a
 // parsed statement; analyze (resolve types, predicates, projections against the
@@ -33893,6 +33895,7 @@ export class Engine {
           ? streamingIndexFetch(store, mask, meter, sb.kind === "index" && sb.index.suffix.length === 0)
           : null;
       const inlineIndexRow = indexCover !== null || fetch?.spillable === false;
+      const resolve = streamBodyMask(plan, store);
       // processRow runs one scanned row through the pipeline; `at` is its read-ahead window index, or -1.
       const processRow = function* (
         this: Engine,
@@ -33903,9 +33906,9 @@ export class Engine {
         if (!guarded) meter.guard(); // enforce the cost ceiling per scanned row (CLAUDE.md §13)
         meter.charge(COSTS.storageRowRead);
         examined++;
-        // Materialize the touched columns if the lazy load left them unfetched
-        // (large-values.md §14) — a fresh copy only when needed (resolveColumns).
-        const row = inlineIndexRow ? rawRow : yield* store.resolveColumnsSteps(rawRow, mask);
+        // Keep direct metadata inputs deferred. The full touched mask
+        // still supplies the scan charges (large-values.md §14, §20).
+        const row = inlineIndexRow ? rawRow : yield* store.resolveColumnsSteps(rawRow, resolve);
         if (plan.filter !== null) {
           if (at >= 0) ra!.setRow(ra!.filter, at, env, meter);
           const before = meter.accrued;
@@ -34209,7 +34212,7 @@ export class Engine {
             if (cols.length && !scratch.filled) materialized++;
             for (const c of cols) {
               if (!scratch.ensureNow(leaf, index, c)) yield* scratch.ensureSteps(leaf, index, c);
-              if (scratch.vals[c]!.kind === "unfetched")
+              if (!scratch.metadata?.[c] && scratch.vals[c]!.kind === "unfetched")
                 scratch.vals[c] = yield* scratch.readSteps(leaf, index, c);
             }
             const tuple = new Array<Value>(readers.length);
@@ -34497,6 +34500,7 @@ export class Engine {
     const istore = snap.indexStore(io.nameKey);
     const mask = plan.relMasks[0]!;
     const cover = integerCover(snap.table(plan.rels[0]!.tableName)!, io.nameKey, mask);
+    const resolve = streamBodyMask(plan, store);
     // Up-front index-tree pageRead (the full block; the index store has no payload, so no slabs).
     meter.charge(COSTS.pageRead * BigInt(istore.nodeCount()));
 
@@ -34518,7 +34522,7 @@ export class Engine {
               throw engineError("data_corrupted", "an index entry references a stored row");
             row = yield* fetch!.read(ekey.subarray(ekey.length - io.pkWidth));
             meter.charge(COSTS.storageRowRead);
-            if (fetch!.spillable) row = yield* store.resolveColumnsSteps(row, mask);
+            if (fetch!.spillable) row = yield* store.resolveColumnsSteps(row, resolve);
           }
           examined++;
           if (plan.filter !== null) {
@@ -36229,7 +36233,7 @@ export class Engine {
     const fetchCost = doScan ? COSTS.indexFetch * BigInt(store.pointFetches(b)) : 0n;
     const span =
       plan.filter === null ? null : compileLaneFilter(plan.filter, store.columnTypes(), mask, env);
-    const scratch = new ScratchRow(mask.length);
+    const scratch = new ScratchRow(mask.length, spillable ? metadataColumns(plan, store.columnTypes()) : undefined);
     const cols: Value[][] = mask.map(() => []);
     const units = { pages: 0, decompress: 0 };
     let nEmit = 0;
@@ -36670,7 +36674,7 @@ export class Engine {
     const resources: { close(): void }[] = [];
     const span =
       plan.filter === null ? null : compileLaneFilter(plan.filter, store.columnTypes(), mask, env);
-    const scratch = new ScratchRow(mask.length);
+    const scratch = new ScratchRow(mask.length, spillable ? metadataColumns(plan, store.columnTypes()) : undefined);
     const units = { pages: 0, decompress: 0 };
     let filterCost = 0n;
     let nsurv = 0;
@@ -40046,8 +40050,15 @@ export class Engine {
               continue;
             }
             let v: Value;
+            const counted = spec.plan === "count" && !spec.distinct && !spec.order &&
+              spec.operand?.kind === "column" ? row[spec.operand.index] : undefined;
             if (spec.operand === null) v = nullValue();
-            else {
+            else if (counted?.kind === "unfetched" && counted.ref.buffered) {
+              // COUNT only observes presence. Never pass a reference to
+              // DISTINCT, an order key or a content-reading accumulator.
+              meter.guard();
+              v = counted;
+            } else {
               operandBatch?.setRow(ri, rows, rows.length, env, meter);
               v = yield* evalExprSteps(spec.operand, row, operandEnv, meter);
             }
@@ -41373,7 +41384,7 @@ function ginSlotLane(plan: SelectPlan, types: ColType[], env: EvalEnv) {
     readers,
     cols,
     filter: compileLaneFilter(plan.filter, types, mask, env),
-    scratch: new ScratchRow(mask.length),
+    scratch: new ScratchRow(mask.length, metadataColumns(plan, types)),
   };
 }
 
@@ -52225,6 +52236,55 @@ function computeRelMasks(plan: SelectPlan): boolean[][] {
     if (r.derived !== undefined && r.lateral === true) collectTouchedPlan(r.derived, 1, touched);
   }
   return plan.rels.map((r) => touched.slice(r.offset, r.offset + r.colCount));
+}
+
+// A single-table lane can keep metadata-only columns as stored references
+// (large-values.md §20). Keep bare keys and correlated reads resolved.
+// A scratch lane can also defer mixed uses: the filter can reject a row
+// by length, then the survivor's operand resolves the body on demand.
+// This is only a physical read decision, never a cost mask.
+function metadataColumns(plan: SelectPlan, types: ColType[], scratch = true): boolean[] | undefined {
+  const body = new Array<boolean>(types.length).fill(false);
+  let metadata: boolean[] | undefined;
+  function visit(e: RExpr): void {
+    if (e.kind === "column" && scratch) return;
+    if (e.kind === "column" || e.kind === "subquery" || e.kind === "initPlan") {
+      collectTouched(e, 0, body);
+      return;
+    }
+    if (e.kind === "isNull" && e.operand.kind === "column" &&
+        storedPresence(types[e.operand.index])) {
+      (metadata ??= [])[e.operand.index] = true;
+      return;
+    }
+    if (e.kind === "scalarFunc" && e.args[0]?.kind === "column" &&
+        storedLength(e, types[e.args[0].index])) {
+      (metadata ??= [])[e.args[0].index] = true;
+      return;
+    }
+    for (const child of estimatorExpressionChildren(e)) visit(child);
+  }
+  if (plan.filter) visit(plan.filter);
+  if (plan.isAgg) {
+    for (const key of plan.groupKeys) if (key < types.length) body[key] = true;
+    for (const e of plan.groupExprs) visit(e);
+    for (const spec of plan.aggSpecs) {
+      if (spec.filter) visit(spec.filter);
+      if (spec.operand) visit(spec.operand);
+    }
+  } else {
+    for (const key of plan.order) if (key.idx < types.length) body[key.idx] = true;
+    for (const e of plan.projections) visit(e);
+  }
+  if (metadata) for (let i = 0; i < metadata.length; i++) if (body[i]) metadata[i] = false;
+  return metadata;
+}
+
+export function streamBodyMask(plan: SelectPlan, store: TableStore): boolean[] {
+  const mask = plan.relMasks[0]!;
+  if (!store.isFileBacked() || !store.anySpillableTouched(mask)) return mask;
+  const metadata = metadataColumns(plan, store.columnTypes(), false);
+  return metadata ? mask.map((read, i) => read && !metadata[i]) : mask;
 }
 
 // bufferedColumns returns, per relation, the touched columns whose large text, bytea, or json values

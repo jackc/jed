@@ -395,6 +395,19 @@ fn untouched_corrupt_inline_body_defers_its_error() {
         rows_sorted(&mut db, "SELECT body FROM t WHERE id = 2"),
         vec![vec!["clean".to_string()]]
     );
+    // The byte length is available from the inline record even when
+    // the contents are malformed. A second body consumer must decode.
+    assert_eq!(
+        rows_sorted(&mut db, "SELECT octet_length(body) FROM t WHERE id=1"),
+        vec![vec![marker.len().to_string()]]
+    );
+    let err = db
+        .query_outcome(
+            "SELECT octet_length(body),length(body) FROM t WHERE id=1",
+            &[],
+        )
+        .expect_err("a character count must still decode the malformed body");
+    assert_eq!(err.code(), "XX001");
     // Touching the corrupted body runs the real decode: XX001.
     let err = db
         .query_outcome("SELECT body FROM t WHERE id = 1", &[])

@@ -476,10 +476,11 @@ measuring all the surviving rows.
      lane) accept spillable touched columns. Each admitted record's touched spillable columns add the
      record's large-value units read straight off its stored tag — one `page_read` per overflow-chain
      page, `ceil(raw/C)` `value_decompress` slabs per compressed value — exactly the numbers
-     `record_scan_units` reads off the unfetched references on the row path. A consumer that needs a
-     column's **value** (an aggregate operand other than `COUNT(col)`, a projected column, a predicate
-     the span evaluator cannot handle) resolves it exactly as `resolve_columns` does: inline decode,
-     chain read, or decompression.
+     `record_scan_units` reads off the unfetched references on the row path. A consumer needing the
+     **value** still performs ordinary inline decode, chain read or decompression. A direct
+     [metadata read](large-values.md#20-reads-from-stored-metadata) can use nullness or the
+     uncompressed byte count directly in a projection, predicate, or aggregate. Never use an
+     encoded span's full width as the payload length.
   2. **Encoded-span predicates.** At lane entry the `WHERE` compiles once into a *span filter* that
      mirrors `eval_filter`'s structure exactly: each `AND` node stays a node (guard + its `and` charge on
      entry, left-then-right short-circuit), so charge order and the stop point are unchanged. A leaf of

@@ -469,21 +469,20 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	}
 	// Resolve the union of expression inputs once per selected row.
 	// Computed keys occupy synthetic slots after the stored columns.
-	var keyCols []int
+	var keyInputs laneInputs
 	if len(plan.groupExprs) > 0 {
-		reads := make([]bool, len(mask))
+		reads := newColumnReads(store.colTypes)
 		for _, e := range plan.groupExprs {
-			collectTouched(e, 0, reads)
+			reads.collect(e)
 		}
-		for c, read := range reads {
-			if read {
-				if !need(c) {
-					return groupOutput{}, false, nil
-				}
-				keyCols = append(keyCols, c)
+		for c, read := range reads.body {
+			if (read || reads.metadata != nil && reads.metadata[c]) && !need(c) {
+				return groupOutput{}, false, nil
 			}
 		}
+		keyInputs = reads.inputs(mask)
 	}
+	keyCols := keyInputs.cols
 	for _, col := range gset.keyCols {
 		if col < len(mask) && !need(col) {
 			return groupOutput{}, false, nil
@@ -555,7 +554,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	reuse := laneReuse(store.colTypes, span != nil)
 	opRead := make([]operandRead, len(plan.aggSpecs))
 	opCol := make([]int, len(plan.aggSpecs))
-	operandCols := make([][]int, len(plan.aggSpecs))
+	operandInputs := make([]laneInputs, len(plan.aggSpecs))
 	exprOps := laneEvaluatesExpressions(plan)
 	stampInputs := exprOps
 	if span == nil && len(gset.keyCols)+len(opRead) > 1 {
@@ -581,13 +580,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			// Evaluated over the scratch row: the columns it reads, resolved once per record (shared
 			// with a filter that read them).
 			opRead[s] = operandExpr
-			reads := make([]bool, len(mask))
-			collectTouched(op, 0, reads)
-			for c := range mask {
-				if reads[c] && mask[c] {
-					operandCols[s] = append(operandCols[s], c)
-				}
-			}
+			reads := newColumnReads(store.colTypes)
+			reads.collect(op)
+			operandInputs[s] = reads.inputs(mask)
 		case plan.aggSpecs[s].plan == planCount:
 			opRead[s], opCol[s] = operandNullness, op.index
 		case reuse[op.index]:
@@ -640,10 +635,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			case operandCardinality:
 				return lengths[s].read(n, i, scratch, meter)
 			case operandExpr:
-				for _, c := range operandCols[s] {
-					if e := scratch.ensure(n, i, c); e != nil {
-						return v, e
-					}
+				if err := operandInputs[s].fill(n, i, scratch); err != nil {
+					return v, err
 				}
 				return plan.aggSpecs[s].operand.eval(scratch.vals, env, meter)
 			}
@@ -1066,10 +1059,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				return nil
 			}
 			// Resolve each component in grouping order, before any operands.
-			for _, c := range keyCols {
-				if err := scratch.ensure(n, i, c); err != nil {
-					return err
-				}
+			if err := keyInputs.fill(n, i, scratch); err != nil {
+				return err
 			}
 			for j, c := range gset.keyCols {
 				var err error

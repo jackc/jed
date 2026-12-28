@@ -2234,7 +2234,8 @@ type selectPlan struct {
 	// the logical plan, not an optimization: a wrong mask is a disk-mode NULL-folding correctness
 	// bug, not a slow plan — so it is computed by the resolve half (computeRelMasks), never by a
 	// physical rule (spec/design/planner.md §2).
-	relMasks [][]bool
+	relMasks     [][]bool
+	streamBodies []bool // single-table streaming resolution subset, nil uses relMasks[0]
 	// pushdown is the stage-2 WHERE rewrite (rewrite.go; spec/design/planner.md §3): a proven
 	// contradiction, or the per-relation pushed filters plus the post-join residual. nil when no
 	// rewrite fired. filter above stays the COMPLETE WHERE — the input every access-path detector

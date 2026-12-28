@@ -871,6 +871,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and reuse bounded overflow-page buffers without changing logical charges.
   - [x] [Decode consecutive short LZ4 matches](spec/fileformat/lz4.md#3-the-decoder)
     with bounded word copies and per-token validation of the decoded prefix.
+  - [x] [Use stored lengths and nullness](spec/design/large-values.md#20-reads-from-stored-metadata)
+    for direct byte and bit counts, with lazy payload validation and unchanged scan charges.
   - [x] [Extend resident operators in Rust and TypeScript](spec/design/go-typed-execution.md#resident-operators-in-rust-and-typescript)
     through owned text and decimal blocks, joins, ordered projections, scalar
     lanes, distinct and membership, windows and set concatenation.

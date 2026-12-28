@@ -105,6 +105,7 @@ impl SelectPlan {
                 limit: self.limit,
                 offset: self.offset,
                 rel_masks: self.rel_masks.clone(),
+                body_mask: self.body_mask.clone(),
                 pushdown: None,
                 group: None,
                 join_hidden: None,
@@ -2263,6 +2264,7 @@ impl Engine {
                         value_blind_resolution: !ptypes.types.is_empty()
                             && plan_params::probe_value_blind(),
                         rel_masks: Vec::new(),
+                        body_mask: None,
                         pushdown: None,
                         group,
                         join_hidden,
@@ -2271,7 +2273,25 @@ impl Engine {
                     },
                 );
                 prune_dependent_group_keys(&mut plan, explicit_keys);
-                plan.rel_masks = compute_rel_masks(&plan);
+                plan.rel_masks = compute_rel_masks(&plan, None);
+                if let [rel] = scope.rels.as_slice()
+                    && rel.base
+                    && rel
+                        .table
+                        .columns
+                        .iter()
+                        .zip(&plan.rel_masks[0])
+                        .any(|(col, &read)| {
+                            read && !matches!(&col.ty, Type::Scalar(s) if !s.class_variable())
+                        })
+                {
+                    let body = compute_rel_masks(&plan, Some(&rel.table.columns))
+                        .pop()
+                        .unwrap();
+                    if body != plan.rel_masks[0] {
+                        plan.body_mask = Some(body);
+                    }
+                }
                 // ——— Stage 2: logical rewrite rules (spec/design/planner.md §3) ———
                 // The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
                 // fold_uncorrelated_in_plan is NOT a planner rewrite — it executes subqueries and needs
@@ -2712,7 +2732,18 @@ fn join_transform(scope: &Scope, e: &RExpr) -> Option<JoinTransform> {
 /// (spec/design/planner.md §2): the mask is a correctness input to the lazy/masked scan — a
 /// wrong mask is a disk-mode NULL-folding bug, not a slow plan — so it is computed by the
 /// resolve half, before any physical rule runs.
-fn compute_rel_masks(plan: &SelectPlan) -> Vec<Vec<bool>> {
+fn compute_rel_masks(plan: &SelectPlan, body_columns: Option<&[Column]>) -> Vec<Vec<bool>> {
+    // The same walk computes physical demand, excluding only operands
+    // proved to need metadata alone. Any other use keeps the body.
+    let collect_touched = |expr: &RExpr, depth, touched: &mut [bool]| match body_columns {
+        Some(cols) => collect_body_reads(expr, depth, touched, |c, func| {
+            cols.get(c).is_some_and(|col| match func {
+                Some(f) => eval::byte_length(f, col.ty.is_text_like(), col.ty.is_bytea()),
+                None => !col.ty.is_composite(),
+            })
+        }),
+        None => super::collect_touched(expr, depth, touched),
+    };
     let total_cols: usize = plan.rels.iter().map(|r| r.col_count).sum();
     let mut touched = vec![false; total_cols];
     if let Some(f) = plan.filter.get() {
@@ -2736,7 +2767,9 @@ fn compute_rel_masks(plan: &SelectPlan) -> Vec<Vec<bool>> {
             collect_touched(ge, 0, &mut touched);
         }
         for s in &plan.agg_specs {
-            if let Some(op) = &s.operand {
+            if let Some(op) = &s.operand
+                && !(body_columns.is_some() && s.counts_presence())
+            {
                 collect_touched(op, 0, &mut touched);
             }
             // An aggregate reads real input columns beyond its operand: the FILTER predicate

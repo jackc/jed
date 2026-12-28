@@ -90,32 +90,22 @@ func laneReuse(colTypes []colType, filtered bool) []bool {
 
 // laneFilter is a lane's compiled WHERE: the span evaluator when the predicate has at least one span
 // atom, else the original lane filter — the predicate's own columns resolved into the scratch row,
-// then rExpr.evalFilter — which is cheaper for a predicate the span compiler cannot help with. cols is
-// the predicate's own collectTouched set: a touched column only something else reads (an aggregate
-// operand, a projected column) is left to that reader, which reads it for survivors alone. The fill
-// resolves every value it reads, as the row path's resolveColumns does for the touched set (an
-// unmetered fetch, so cost is unchanged) — so a correlated subquery, which takes the scratch row as
-// its outer row and whose key/index bound encodes an outer value directly, never sees a deferred one
-// (its outer reads are in cols: collectTouched follows correlated references).
+// then rExpr.evalFilter — which is cheaper for a predicate the span compiler cannot help with. inputs is
+// the predicate's own input set. Leave metadata-only references deferred.
+// Correlated subqueries still get resolved outer keys.
 type laneFilter struct {
-	span  *spanPred
-	plain *rExpr
-	cols  []int
+	span   *spanPred
+	plain  *rExpr
+	inputs laneInputs
 }
 
 func compileLaneFilter(filter *rExpr, colTypes []colType, mask []bool, env *evalEnv) *laneFilter {
 	if p := compileSpanPred(filter, colTypes, mask, env); p.hasAtom() {
 		return &laneFilter{span: p}
 	}
-	f := &laneFilter{plain: filter}
-	reads := make([]bool, len(mask))
-	collectTouched(filter, 0, reads)
-	for c := range mask {
-		if mask[c] && reads[c] {
-			f.cols = append(f.cols, c)
-		}
-	}
-	return f
+	reads := newColumnReads(colTypes)
+	reads.collect(filter)
+	return &laneFilter{plain: filter, inputs: reads.inputs(mask)}
 }
 
 // keep reports whether record i of n passes, starting a new scratch record.
@@ -124,10 +114,8 @@ func (f *laneFilter) keep(n *pnode, i int, scratch *scratchRow, env *evalEnv, m 
 	if f.span != nil {
 		return f.span.evalFilter(n, i, scratch, env, m)
 	}
-	for _, c := range f.cols {
-		if err := scratch.ensure(n, i, c); err != nil {
-			return false, err
-		}
+	if err := f.inputs.fill(n, i, scratch); err != nil {
+		return false, err
 	}
 	return f.plain.evalFilter(scratch.vals, env, m)
 }
@@ -143,12 +131,10 @@ const (
 // spanPred is a compiled lane predicate (the file comment).
 type spanPred struct {
 	kind     spanPredKind
-	lhs, rhs *spanPred // spanPredAnd
-	atom     *spanAtom // spanPredAtom
-	expr     *rExpr    // spanPredGeneric
-	// cols are the touched columns a generic predicate reads (its collectTouched set — the same
-	// analysis that built the lane's mask).
-	cols []int
+	lhs, rhs *spanPred  // spanPredAnd
+	atom     *spanAtom  // spanPredAtom
+	expr     *rExpr     // spanPredGeneric
+	inputs   laneInputs // spanPredGeneric
 }
 
 type spanAtomKind uint8
@@ -220,15 +206,9 @@ func compileSpanPred(filter *rExpr, colTypes []colType, mask []bool, env *evalEn
 	if a := compileSpanAtom(filter, colTypes, mask, env); a != nil {
 		return &spanPred{kind: spanPredAtom, atom: a}
 	}
-	reads := make([]bool, len(mask))
-	collectTouched(filter, 0, reads)
-	var cols []int
-	for c := range mask {
-		if reads[c] && mask[c] {
-			cols = append(cols, c)
-		}
-	}
-	return &spanPred{kind: spanPredGeneric, expr: filter, cols: cols}
+	reads := newColumnReads(colTypes)
+	reads.collect(filter)
+	return &spanPred{kind: spanPredGeneric, expr: filter, inputs: reads.inputs(mask)}
 }
 
 // hasAtom reports whether the predicate has at least one span atom.
@@ -267,10 +247,8 @@ func (p *spanPred) evalFilter(n *pnode, i int, scratch *scratchRow, env *evalEnv
 		v, err := p.atom.expr.eval(scratch.vals, env, m)
 		return v.isTrue(), err
 	default:
-		for _, c := range p.cols {
-			if err := scratch.ensure(n, i, c); err != nil {
-				return false, err
-			}
+		if err := p.inputs.fill(n, i, scratch); err != nil {
+			return false, err
 		}
 		v, err := p.expr.eval(scratch.vals, env, m)
 		return v.isTrue(), err

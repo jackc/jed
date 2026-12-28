@@ -600,6 +600,9 @@ pub(crate) struct SelectPlan {
     /// bug, not a slow plan — so it is computed by the resolve half (`compute_rel_masks`), never by
     /// a physical rule (spec/design/planner.md §2).
     pub(crate) rel_masks: Vec<Vec<bool>>,
+    /// For a single base scan only, the subset of the touched columns
+    /// whose bodies are needed. None when identical to the touched set.
+    pub(crate) body_mask: Option<Vec<bool>>,
     /// The stage-2 WHERE rewrite (rewrite.rs; spec/design/planner.md §3): a proven contradiction,
     /// or the per-relation pushed filters plus the post-join residual. `None` when no rewrite fired.
     /// `filter` above stays the COMPLETE WHERE — the input every access-path detector and estimator
@@ -623,6 +626,12 @@ pub(crate) struct SelectPlan {
 }
 
 impl SelectPlan {
+    /// Only for eager resolution on a simple scan. Logical work and
+    /// retention continue to use the full touched set (large-values.md §20).
+    pub(super) fn body_mask(&self) -> &[bool] {
+        self.body_mask.as_deref().unwrap_or(&self.rel_masks[0])
+    }
+
     /// grammar.md §11. Equal projected tuples must tie on every sort key.
     pub(crate) fn distinct_order(&self) -> Option<Vec<SortKey>> {
         if !self.distinct

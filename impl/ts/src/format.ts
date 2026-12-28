@@ -12093,7 +12093,9 @@ function readValueLazy(
   if (tag === TAG_INLINE_COMP) {
     const rawLen = readU32(buf, cur);
     const compLen = readU16(buf, cur);
-    const comp = take(buf, cur, compLen).slice(); // copy out of the borrowed page slice
+    // As for inline strings, the immutable page owns the bytes. Keep
+    // a view so a metadata read never copies the compressed payload.
+    const comp = take(buf, cur, compLen);
     return {
       kind: "unfetched",
       ref: {

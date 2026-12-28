@@ -1,0 +1,221 @@
+# Stored size and presence, including empty strings, NULLs, compressed
+# bodies, multibyte characters, non-UTF8 bytes and blank padding.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.aggregates, query.aggregate_order_by, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.limit, query.where_eq, query.comparison_order, query.is_null, query.logical_connectives, expr.arithmetic, expr.text_concat, expr.case, cast.operator, types.boolean, types.i32, types.text, types.bytea, types.bpchar, types.array, func.array_agg, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TABLE samples (id integer PRIMARY KEY, s text, b bytea, c char(6))
+
+statement ok
+INSERT INTO samples VALUES
+(1,NULL,NULL,NULL),
+(2,'','\x','é '),
+(3,'é😀','\x00ff01','X'),
+(4,repeat('漢🙂',2048),decode(repeat('00ff',5000),'hex'),''),
+(5,repeat('z',8192),NULL,'abc  ')
+
+statement ok
+INSERT INTO samples
+SELECT 6,'p'||string_agg((10000+g)::text,',' ORDER BY g),
+('q'||string_agg((10000+g)::text,',' ORDER BY g DESC))::bytea,'東京'
+FROM generate_series(1,6000) g
+
+# max_cost: 1000000
+# max_query_memory_bytes: 2097152
+query IIIIIII nosort
+SELECT count(s),sum(octet_length(s)),sum(bit_length(s)),count(b),
+sum(length(b)),sum(octet_length(b)),sum(bit_length(b)) FROM samples
+----
+5
+58534
+468272
+4
+46003
+46003
+368024
+
+# max_cost: 1000000
+query IIBIB nosort
+SELECT id,octet_length(s),s IS NULL,bit_length(b),b IS NOT NULL
+FROM samples ORDER BY id LIMIT 6
+----
+1
+NULL
+true
+NULL
+false
+2
+0
+false
+0
+true
+3
+6
+false
+24
+true
+4
+14336
+false
+80000
+true
+5
+8192
+false
+NULL
+false
+6
+36000
+false
+288000
+true
+
+# max_cost: 1000000
+query III nosort
+SELECT id%2,count(b),sum(octet_length(s))
+FROM samples WHERE octet_length(s)>=8192 AND s IS NOT NULL
+GROUP BY id%2 ORDER BY id%2
+----
+0
+2
+50336
+1
+0
+8192
+
+# Ordinal 4 is compressed. A read of its length must leave the bytes
+# available for a later substring or character count on the same slot.
+# max_cost: 1000000
+query IIIIT nosort
+SELECT octet_length(s),bit_length(s),length(s),length(b),substr(s,2,1)
+FROM samples WHERE id=4
+----
+14336
+114688
+4096
+10000
+🙂
+
+# The octet overload includes padding. Character counts and a cast
+# to text discard it, as does the text-only bit length overload.
+# max_cost: 1000000
+query IIII nosort
+SELECT octet_length(c),length(c),octet_length(c::text),bit_length(c)
+FROM samples WHERE c IS NOT NULL ORDER BY id
+----
+7
+1
+2
+16
+6
+1
+1
+8
+6
+0
+0
+0
+6
+3
+3
+24
+10
+2
+6
+48
+
+# Recheck the same length as a computed argument, including a zero
+# byte, and exercise metadata below an arithmetic expression.
+# max_cost: 1000000
+query III nosort
+SELECT sum(length(b || '\x00')), sum(bit_length(b) + 8),
+sum(CASE WHEN b IS NULL THEN 0 ELSE octet_length(b) END) FROM samples
+----
+46007
+368056
+46003
+
+# Reading metadata before a different projection of the same column
+# must keep real values available to the survivor.
+# max_cost: 1000000
+query IITI nosort
+SELECT id,octet_length(s),substr(s,1,1),length(s)
+FROM samples WHERE bit_length(s)>=65536 ORDER BY id
+----
+4
+14336
+漢
+4096
+5
+8192
+z
+8192
+6
+36000
+p
+36000
+
+# A repeated metadata operand can also form a computed grouping key.
+# max_cost: 1000000
+query III nosort
+SELECT octet_length(s)%3,count(s),sum(bit_length(s)) FROM samples
+WHERE s IS NOT NULL GROUP BY octet_length(s)%3 ORDER BY octet_length(s)%3
+----
+0
+3
+288048
+2
+2
+180224
+
+# A metadata argument must not hide a computed length that really
+# needs the binary column.
+# max_cost: 1000000
+query III nosort
+SELECT id,octet_length(b),length(b || '\x00')
+FROM samples WHERE b IS NOT NULL ORDER BY id
+----
+2
+0
+1
+3
+3
+4
+4
+10000
+10001
+6
+36000
+36001
+
+# Presence also works for a deferred array. A later cardinality call
+# still observes the original array.
+statement ok
+CREATE TABLE vectors (id integer PRIMARY KEY, items integer[])
+
+statement ok
+INSERT INTO vectors SELECT 1,array_agg(0::integer ORDER BY g) FROM generate_series(1,4096) g
+
+statement ok
+INSERT INTO vectors VALUES (2,NULL)
+
+# max_cost: 1000000
+query IBBI nosort
+SELECT id,items IS NULL,items IS NOT NULL,cardinality(items) FROM vectors ORDER BY id
+----
+1
+false
+true
+4096
+2
+true
+false
+NULL
+
+# max_cost: 1000000
+query BI nosort
+SELECT items IS NULL, count(items) FROM vectors GROUP BY items IS NULL ORDER BY items IS NULL
+----
+false
+1
+true
+0

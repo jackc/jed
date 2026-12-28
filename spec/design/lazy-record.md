@@ -253,10 +253,10 @@ This is the load-bearing simplification, identical in spirit to the buffer pool
   byte-for-byte (same decoder, §6). Row order is still defined only by `ORDER BY` (CLAUDE.md §8);
   the deferral keys on nothing nondeterministic. The corpus drives `execute()` and is green by
   construction.
-- **Errors move only in timing, never in identity.** A `data_corrupted` (`XX001`) from a malformed
-  body now surfaces **when the column is touched** rather than at fault — exactly as §14 already
-  moved a corrupt overflow chain's error to touch-time (its tests pin "open and untouching queries
-  succeed; touching the column is the moment `XX001` surfaces"). An **untouched** corrupt inline
+- **Errors follow demand for the body.** Reading a stored length or nullness alone does not
+  demand the payload ([large-values.md §20](large-values.md#20-reads-from-stored-metadata)).
+  A `data_corrupted` (`XX001`) error from a malformed body surfaces **when the body is read**.
+  The same rule applies to corrupt overflow chains (§14). An **untouched** corrupt inline
   value is, like an untouched corrupt chain, not read — a deliberate, already-established
   consequence of lazy decode.
 - **The poison guard holds universally.** An `Unfetched` that escapes resolution (an engine bug)

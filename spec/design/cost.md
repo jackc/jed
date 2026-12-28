@@ -433,7 +433,10 @@ computable from the stored lengths alone, so the charge never requires re-runnin
   or external-compressed `0x04`) **in a touched column** (the touched set above) charges
   `ceil(raw_len / C)`. The same composition rules apply verbatim — per JOIN base table, per
   correlated re-scan, no `LIMIT` short-circuit, nothing for a missed bound, nothing for an
-  untouched column, and a table with no compressed value charges nothing.
+  untouched column, and a table with no compressed value charges nothing. A
+  [metadata read](large-values.md#20-reads-from-stored-metadata) still touches
+  its column. Reading its uncompressed length without fetching the body leaves
+  the logical chain and slab charges intact, just like a skipped expression.
 - **`value_compress`** is the write side: an `INSERT`/`UPDATE` or table rewrite (for example `ALTER
   TABLE … ADD/DROP COLUMN`) whose replacement record exceeds `RECORD_MAX` runs the disposition
   decision's compress pass, and **every attempt** (adopted or rejected by

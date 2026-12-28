@@ -25,6 +25,7 @@ var bufferedCases = []struct {
 	{"SELECT sum(CASE WHEN id > 2 THEN length(body) ELSE 0 END) FROM t", []string{"604"}},
 	{"SELECT count(body) FILTER (WHERE id > 2) FROM t", []string{"2"}},
 	{"SELECT sum(length(body)) FROM t", nil},
+	{"SELECT sum(octet_length(body)) FILTER (WHERE body IS NOT NULL) FROM t", []string{"1604"}},
 	// Use expression keys to exercise the buffered join even when a PK probe would win.
 	{
 		"SELECT a.id, CASE WHEN a.id > 2 THEN length(b.body) END FROM t a JOIN t b ON a.id + 1 = b.id + 1",

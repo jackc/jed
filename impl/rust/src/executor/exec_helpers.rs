@@ -476,7 +476,7 @@ impl crate::cursor::RowStream for StreamingScan {
             ctes: CteCtx::empty(),
             host_batch: None,
         };
-        let mask = &self.plan.rel_masks[0];
+        let mask = self.plan.body_mask();
         loop {
             // The next row: pulled directly, or handed out from the read-ahead window (whose pull
             // charges nothing and defers a storage error to this same point — §4.2.1).
@@ -1579,7 +1579,23 @@ pub(crate) fn subscript_bounds(s: &RSubscript) -> Vec<&RExpr> {
 /// (touches). Purely syntactic — a never-taken CASE branch still touches — so the set is
 /// deterministic and cross-core identical (a §8 contract).
 pub(crate) fn collect_touched(e: &RExpr, depth: usize, touched: &mut [bool]) {
-    collect_touched_mode(e, depth, touched, true);
+    collect_touched_mode(e, depth, touched, DirectReads::All);
+}
+
+#[derive(Clone, Copy)]
+enum DirectReads<'a> {
+    All,
+    None,
+    Bodies(&'a dyn Fn(usize, Option<ScalarFunc>) -> bool),
+}
+
+pub(super) fn collect_body_reads(
+    e: &RExpr,
+    depth: usize,
+    touched: &mut [bool],
+    metadata: impl Fn(usize, Option<ScalarFunc>) -> bool,
+) {
+    collect_touched_mode(e, depth, touched, DirectReads::Bodies(&metadata));
 }
 
 /// The columns of the target scope (depth 0) that a nested subquery reads: [`collect_touched`]
@@ -1587,17 +1603,44 @@ pub(crate) fn collect_touched(e: &RExpr, depth: usize, touched: &mut [bool]) {
 /// value into its own scan bounds without evaluating it, so an eager-lane buffer treats it as a key
 /// column (spec/design/large-values.md §16; impl/go `markNestedReads`).
 pub(crate) fn collect_nested_reads(e: &RExpr, touched: &mut [bool]) {
-    collect_touched_mode(e, 0, touched, false);
+    collect_touched_mode(e, 0, touched, DirectReads::None);
 }
 
-/// [`collect_touched`], marking a depth-0 `Column` only when `direct` is set.
-fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: bool) {
+/// Nested reads always retain their full input. At depth zero a built-in
+/// can consume a direct column's metadata in place (large-values.md §20).
+fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: DirectReads<'_>) {
+    if depth == 0
+        && let DirectReads::Bodies(metadata) = direct
+    {
+        match e {
+            RExpr::ScalarFunc {
+                func,
+                args,
+                kreg: None,
+                ..
+            } if let [RExpr::Column(c)] = args.as_slice()
+                && metadata(*c, Some(*func)) =>
+            {
+                return;
+            }
+            RExpr::IsNull {
+                operand,
+                kreg: None,
+                ..
+            } if let RExpr::Column(c) = operand.as_ref()
+                && metadata(*c, None) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+    }
     match e {
         RExpr::Column(i) => {
             // A `Column` index beyond the real columns is a SYNTHETIC slot (an aggregate or window
             // result, spec/design/window.md §5.1), not a table column — it touches no stored data,
             // so the bound check skips it rather than panicking.
-            if direct && depth == 0 && *i < touched.len() {
+            if !matches!(direct, DirectReads::None) && depth == 0 && *i < touched.len() {
                 touched[*i] = true;
             }
         }

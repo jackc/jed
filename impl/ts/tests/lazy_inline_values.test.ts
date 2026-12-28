@@ -240,6 +240,14 @@ test("untouched corrupt inline body defers its error (read-on-touch)", () => {
     assert.deepEqual(rowsSorted(db, "SELECT id, n FROM t WHERE n = 42"), ["1\x1f42"]);
     // The clean row's body resolves fine.
     assert.deepEqual(rowsSorted(db, "SELECT body FROM t WHERE id = 2"), ["clean"]);
+    // The stored length survives broken UTF-8. A character count still needs the body.
+    assert.deepEqual(rowsSorted(db, "SELECT octet_length(body) FROM t WHERE id=1"), [
+      String(needle.length),
+    ]);
+    assert.equal(
+      errCode(() => db.execute("SELECT octet_length(body),length(body) FROM t WHERE id=1")),
+      "XX001",
+    );
     // Touching the corrupted body runs the real decode: XX001.
     assert.equal(
       errCode(() => db.execute("SELECT body FROM t WHERE id = 1")),

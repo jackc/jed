@@ -931,14 +931,14 @@ func (c *streamingCursor) nextProjected(dst []Value) ([]Value, bool, error) {
 			c.profile.scanCost += costs.StorageRowRead
 			c.profile.scanned++
 		}
-		// Materialize the touched columns left unfetched by the lazy load (large-values.md §14); the
-		// chain reads were already metered in the up-front block (cost.md §3).
+		// Resolve needed bodies. Metadata-only reads keep their references,
+		// with the full touched set already metered (large-values.md §20).
 		if c.point != nil {
-			row, err = c.point.resolveColumns(row, c.plan.relMasks[0])
+			row, err = c.point.resolveColumns(row, c.plan.streamBodyMask())
 		} else if c.ahead == nil {
-			row, err = c.scan.store.resolveColumnsInPlace(row, c.plan.relMasks[0])
+			row, err = c.scan.store.resolveColumnsInPlace(row, c.plan.streamBodyMask())
 		} else {
-			row, err = c.scan.resolveColumns(row, c.plan.relMasks[0])
+			row, err = c.scan.resolveColumns(row, c.plan.streamBodyMask())
 		}
 		if err != nil {
 			return nil, false, err
@@ -1548,6 +1548,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	var ginKey storedRow
 	var gin *ginReader
 	var ginMaterialized int64
+	bodyMask := plan.streamBodyMask()
 	// visitRow runs one scanned row through the pipeline; at is its read-ahead window index, or -1.
 	visitRow := func(row storedRow, guarded bool, at int) (bool, error) {
 		if !guarded {
@@ -1557,11 +1558,10 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		}
 		scanned++
 		meter.Charge(costs.StorageRowRead)
-		// Materialize the touched columns if the lazy load left them unfetched
-		// (large-values.md §14) — a fresh copy only when needed (resolveColumns).
+		// Resolve the needed bodies, leaving metadata-only reads deferred (§20).
 		if ginKey == nil && gin == nil {
 			var err error
-			row, err = store.resolveColumns(row, plan.relMasks[0])
+			row, err = store.resolveColumns(row, bodyMask)
 			if err != nil {
 				return false, err
 			}
@@ -2173,6 +2173,7 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 	istore := snap.indexStore(io.nameKey)
 	def, _ := snap.table(plan.rels[0].tableName)
 	cover := integerCover(def, io.nameKey, plan.relMasks[0])
+	bodyMask := plan.streamBodyMask()
 	// Up-front index-tree page_read (the full block; the index store has no payload, so no slabs).
 	meter.Charge(costs.PageRead * int64(istore.NodeCount()))
 
@@ -2204,7 +2205,7 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 			}
 			meter.Charge(costs.StorageRowRead)
 			scanned++
-			row, err = store.resolveColumns(row, plan.relMasks[0])
+			row, err = store.resolveColumns(row, bodyMask)
 			if err != nil {
 				return false, err
 			}

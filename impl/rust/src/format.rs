@@ -2235,6 +2235,20 @@ pub(crate) fn inline_string_payload(span: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// For a bound byte-length reader. Check the compressed record's framing
+/// without copying the block merely to obtain its uncompressed length.
+/// External references go through the normal lazy pointer decoder.
+pub(crate) fn inline_string_octets(span: &[u8]) -> Result<Option<i64>> {
+    if span.first() == Some(&TAG_INLINE_COMP) {
+        let mut pos = 1;
+        let raw = read_u32(span, &mut pos)?;
+        let len = read_u16(span, &mut pos)?;
+        take(span, &mut pos, len as usize)?;
+        return Ok(Some(i64::from(raw)));
+    }
+    Ok(inline_string_payload(span).map(|s| s.len() as i64))
+}
+
 /// The `value_compress` slabs storing this record costs — one `ceil(raw_len / cap)` block per
 /// pass-1 compression attempt, adopted or not (cost.md §3; large-values.md §13). Charged once
 /// per stored row version at the statement's write site, never for B-tree re-encodes.

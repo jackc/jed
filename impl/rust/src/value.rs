@@ -193,6 +193,27 @@ pub enum Unfetched {
 }
 
 impl Unfetched {
+    /// The layout whose metadata is available without reading the body. A
+    /// discarded spill slot is poison and must never supply metadata.
+    pub(crate) fn stored_type(&self) -> Option<&crate::catalog::ColType> {
+        let ty = match self {
+            Self::Inline { ty, .. }
+            | Self::External { ty, .. }
+            | Self::InlineComp { ty, .. }
+            | Self::ExternalComp { ty, .. } => ty,
+        };
+        (!ty.is_sentinel()).then(|| ty.ty())
+    }
+
+    /// The uncompressed string payload, excluding any record framing.
+    /// A non-bare inline span includes a length prefix. Decode it normally.
+    pub(crate) fn string_octets(&self) -> Option<i64> {
+        if matches!(self, Self::Inline { bare: false, .. }) {
+            return None;
+        }
+        Some(self.buffered_payload_len())
+    }
+
     /// Whether this reference is one of the stored large-value forms (inline-compressed or
     /// external) rather than an inline-plain body whose decode was merely deferred — the forms an
     /// UPDATE's new row carries over unread (spec/design/large-values.md §15).

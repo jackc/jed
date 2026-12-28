@@ -53,7 +53,7 @@ type ginReader struct {
 	filter  *laneFilter
 	scratch *scratchRow
 	lengths []*arrayLength
-	cols    []int
+	inputs  laneInputs
 }
 
 func newGinReader(plan *selectPlan, types []colType, env *evalEnv) *ginReader {
@@ -63,29 +63,23 @@ func newGinReader(plan *selectPlan, types []colType, env *evalEnv) *ginReader {
 		scratch: newScratchRow(len(types)),
 		lengths: make([]*arrayLength, len(plan.projections)),
 	}
-	touched := make([]bool, len(types))
+	reads := newColumnReads(types)
 	for j, p := range plan.projections {
 		if p.kind == reColumn && p.level == 0 {
 			continue
 		}
 		r.lengths[j] = cardinalityReader(p, types, mask)
 		if r.lengths[j] == nil {
-			collectTouched(p, 0, touched)
+			reads.collect(p)
 		}
 	}
-	for c, t := range touched {
-		if t && mask[c] {
-			r.cols = append(r.cols, c)
-		}
-	}
+	r.inputs = reads.inputs(mask)
 	return r
 }
 
 func (r *ginReader) project(projections []*rExpr, out []Value, env *evalEnv, m *costMeter) error {
-	for _, c := range r.cols {
-		if err := r.scratch.ensure(r.n, r.slot, c); err != nil {
-			return err
-		}
+	if err := r.inputs.fill(r.n, r.slot, r.scratch); err != nil {
+		return err
 	}
 	for j, p := range projections {
 		var err error

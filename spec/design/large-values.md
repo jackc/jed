@@ -523,12 +523,12 @@ tests, the goldens, and the incremental tests are all unchanged):
   **directly off the references**, which equal the resident disposition plan's numbers by
   construction — so a paged and an in-memory database charge identical costs (the mode-identity
   the per-core `paged_and_resident_costs_match` tests pin).
-- The **scan layer resolves the touched columns** through the pager per admitted row — at all
+- The original **scan layer resolved the touched columns** through the pager per admitted row — at all
   four read sites (materialize, streaming-LIMIT, DELETE, UPDATE), using the same per-relation
   masks the cost block charges — so the physical chain reads / decompressions are exactly the
   metered set. Resolution works on the scan's copy, never the shared tree (snapshots stay
   immutable; repeated scans re-read and are re-charged consistently). The evaluator never sees a
-  reference.
+  reference. Sections 16, 19 and 20 below refine physical resolution.
 - An unfetched value that *escapes* (a bug) **fails loudly** — the variant is poisoned: render,
   comparison, and encode panic/throw rather than read it as NULL.
 - A **mutated row was re-stored fully resident**: UPDATE resolved the rewritten row's remaining
@@ -537,10 +537,8 @@ tests, the goldens, and the incremental tests are all unchanged):
   a rewritten record now keeps an unchanged value's stored form and chain.
 - The open-time reachability walk follows chains via **headers only** (`next_page` hops — no
   payload assembly, no decompression, no UTF-8 validation), so `open` never materializes a large
-  value. The per-core tests pin this physically: with every chain *payload* corrupted on disk,
-  open and untouching queries succeed, and touching the spilled column is the moment `XX001`
-  surfaces. (Alignment fix that fell out: the Go core now validates text UTF-8 on decode like
-  Rust/TS, so a corrupt chain is `XX001` in every core.)
+  value. Per-core tests corrupt every chain *payload* on disk. Open and metadata-only reads
+  (§20) still succeed. Reading the damaged body raises `XX001` in every core.
 - Wins, now real: a `SELECT small_col` over a table of huge values reads no chains and decompresses
   nothing; `open` is cheaper on spillable tables; the resident set of a file-backed store stops
   scaling with unreferenced large values (a faulted leaf holds pointers, not megabytes).
@@ -708,11 +706,12 @@ per left row), a touched column's value stays an **unfetched reference** when al
   `LATERAL` derived table's body reads: such a plan reads the outer value into its own scan bounds
   without evaluating it.
 
-Every other lane resolves as §14 says: the streaming, columnar, and vectorized lanes, and the
-bounded-spill lane, whose spools and spilled hash tables write rows to scratch files. The eager lane
-never spills.
+Streaming, columnar and vectorized lanes can use stored metadata (§20). The bounded-spill
+lane resolves values as needed to write rows to spools and spilled hash tables. The eager
+lane never spills.
 
 A buffered reference resolves on demand (unmetered, as §14's demand fault does).
+Reading only the metadata described in §20 does not demand a body.
 Reads of the same slot can share a successful resolution within that record (§19).
 The value it yields is the value §14 would have resolved. Grouping, dedup, and sort keys are built
 from evaluated values or from key columns, so a reference never reaches a key; a core fails loudly if
@@ -726,7 +725,7 @@ one does.
   resolves to (`VALUE + payload`, memory.md §3), so every `54P05` trip point is the same. Only the
   physical resident size falls, which the guardrail model allows.
 - **Where corruption surfaces** changes. A corrupt buffered value raises `XX001` when an expression
-  first reads it, not when the relation is scanned, and a value no expression reads (a `CASE` branch
+  first reads the body. A value no expression reads (a `CASE` branch
   never taken, an aggregate `FILTER` that rejects the row) raises nothing. Because every core applies
   the same rule, every core raises the same error at the same point.
 - **CPU** depends on whether consumers share the resolved body (§19).
@@ -734,8 +733,8 @@ one does.
 ### 16.3 Tests
 
 Mirrored per-core tests (`buffered_large_values`) pin the rule: aggregate, join, and window queries
-over a table whose large values are all corrupt on disk raise `XX001` exactly when an expression reads
-a value and succeed when none does, a correlated subquery whose bound reads the column raises it at
+over a table whose large values are all corrupt on disk raise `XX001` when an expression reads
+a corrupt body. A correlated subquery whose bound reads the column raises it at
 the scan, and the same queries return identical rows and costs on resident
 and on disk-read rows. The query-memory corpus pins the charge.
 
@@ -817,3 +816,60 @@ Logical charges still follow §14 on every scan. Account for the complete
 value at each ordinary reservation and retain all expression, aggregate,
 cancellation and spill checkpoints. Reuse of physical reads does not
 eliminate an expression evaluation or change its result, costs or errors.
+
+## 20. Reads from stored metadata
+
+Some operations require only nullness or the number of bytes in the
+original payload. Fetching, decompressing and validating a large body
+for these operations can dominate the cost of the entire query. Apply
+the lazy read rule to the information consumed by the operation.
+
+For a **direct column** after binding, use the following facts when the
+record supplies them. The resolved built-in and its argument's layout
+must establish the equivalence. Never substitute a stored length for
+the result of a cast, a host function or a computed argument.
+
+| Operation | Required information |
+|---|---|
+| IS NULL and IS NOT NULL on non-composite values, ordinary COUNT(column) | Presence of the value |
+| octet_length | Payload bytes, including padding when the bound overload counts it |
+| bit_length | Payload bytes times eight |
+| length on binary strings | Payload bytes |
+
+Preserve strict NULL propagation, integer arithmetic, and the distinction
+between an empty value and NULL. Row-valued null tests, DISTINCT and
+character counts can depend on the contents. The character length of
+UTF-8 text and a byte count after stripping padding both need the body.
+Neither a type's maximum width nor the compressed size is a substitute.
+
+Use byte counts only where the stored content is the function's input
+verbatim. The inline count excludes framing, the uncompressed external
+count is the stored payload length, and either compressed form supplies
+`raw_len`. Use the ordinary read if a representation has no suitable
+metadata. Check record framing and required metadata as usual. Do not
+allocate a payload based on a length to answer a metadata request.
+
+In particular, a simple base-table scan, filter, projection or aggregate
+can use a direct metadata operand without reading the body, including
+through a buffered reference. Keep the logical touched set intact.
+Distinguish a metadata read from resolving the column. A later user of
+the contents must still get the ordinary validated value, never a dummy
+argument, and a metadata read cannot mark the body as resolved. An
+aggregate that reads the body after a metadata-only filter needs it
+only for survivors. Independent uses requiring materialization (including
+keys, spools and full-value output) retain their normal read and
+validation rules.
+
+**Corruption boundary.** As for an unused column, a metadata-only read
+does not verify skipped overflow pages, compressed bytes or UTF-8. It
+can return the recorded length even if the payload is corrupt. Reading
+the body still reports `XX001` for corrupt data. Open-time reachability,
+validation of pages actually read and integrity checking are unchanged.
+This decision avoids forcing a full payload read to verify metadata.
+All cores apply it with and without cost ceilings and instrumentation.
+
+**Accounting.** Keep the static §14 scan charges, including chain pages
+and decompression slabs. Charge the original expression, guard, filter,
+aggregate and result work, and preserve the memory reservations for
+any retained rows. This conservative rule keeps resident and paged
+costs identical and covers any subsequent demand for the same value.

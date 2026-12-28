@@ -118,7 +118,7 @@ fn stream_gin_rows(
                 let before = meter.accrued;
                 meter.charge(COSTS.row_produced);
                 for &c in &expr_cols {
-                    scratch.ensure(leaf, i, c)?;
+                    scratch.fill(leaf, i, c, plan.body_mask()[c])?;
                 }
                 let mut row = Vec::with_capacity(projection.len());
                 for read in &mut projection {
@@ -207,9 +207,9 @@ fn process_streaming_row(
     }
     meter.charge(COSTS.storage_row_read);
     let resolved;
-    let row = if TableStore::needs_resolution(row, &plan.rel_masks[0]) {
+    let row = if TableStore::needs_resolution(row, plan.body_mask()) {
         let mut r = row.clone();
-        store.resolve_columns(&mut r, &plan.rel_masks[0])?;
+        store.resolve_columns(&mut r, plan.body_mask())?;
         resolved = r;
         &resolved
     } else {
@@ -1942,8 +1942,8 @@ impl Engine {
                     meter.charge(
                         crate::cost::fetch_block_cost(pages, slabs, 1) + COSTS.storage_row_read,
                     );
-                    if TableStore::needs_resolution(&row, mask) {
-                        store.resolve_columns(&mut row, mask)?;
+                    if TableStore::needs_resolution(&row, plan.body_mask()) {
+                        store.resolve_columns(&mut row, plan.body_mask())?;
                     }
                 }
                 let keep = match plan.filter.get() {
@@ -4426,6 +4426,16 @@ impl Engine {
             .iter()
             .enumerate()
             .map(|(si, spec)| match operand_col(spec) {
+                // A mixed expression already reads this body into scratch.
+                // Share that slot instead of reading the record a second time.
+                None if let Some(length) = spec
+                    .operand
+                    .as_ref()
+                    .and_then(|e| span_filter::StringLength::bind(e, col_types, mask))
+                    && !plan.body_mask()[length.col] =>
+                {
+                    OperandRead::Length(length)
+                }
                 None if let Some(c) = cardinality_col(spec).filter(|&c| need(c)) => {
                     let slot = lengths.iter().position(|a| a.col == c).unwrap_or_else(|| {
                         lengths.push(span_filter::ArrayLength::new(c, &col_types[c]));
@@ -4448,8 +4458,9 @@ impl Engine {
         let operand_cols: Vec<Vec<usize>> = plan
             .agg_specs
             .iter()
-            .map(|spec| match &spec.operand {
-                Some(e) if !matches!(e, RExpr::Column(_)) => {
+            .zip(&operands)
+            .map(|(spec, read)| match (&spec.operand, read) {
+                (Some(e), OperandRead::Expr(_) | OperandRead::Cardinality(_)) => {
                     let mut reads = vec![false; mask.len()];
                     collect_touched(e, 0, &mut reads);
                     (0..mask.len()).filter(|&c| reads[c] && mask[c]).collect()
@@ -4477,7 +4488,13 @@ impl Engine {
                 uses[c] += 1;
             }
         }
-        let scratch_record = expr_ops || uses.iter().any(|&n| n > 1);
+        // Direct length readers need no scratch tuple. Array cardinality
+        // uses the generation counter to share a result within each row.
+        let scratch_record = !plan.group_exprs.is_empty()
+            || operands
+                .iter()
+                .any(|r| matches!(r, OperandRead::Expr(_) | OperandRead::Cardinality(_)))
+            || uses.iter().any(|&n| n > 1);
         for read in &mut operands {
             if let OperandRead::Variable(c) = *read
                 && uses[c] > 1
@@ -4564,9 +4581,12 @@ impl Engine {
                         OperandRead::Cardinality(slot) => {
                             lengths[slot].read(node, i, scratch, meter)?
                         }
+                        OperandRead::Length(length) => {
+                            length.read(node, i, meter)?.map_or(Value::Null, Value::Int)
+                        }
                         OperandRead::Expr(si) => {
                             for &c in &operand_cols[si] {
-                                scratch.ensure(node, i, c)?;
+                                scratch.fill(node, i, c, plan.body_mask()[c])?;
                             }
                             let expr = plan.agg_specs[si].operand.as_ref().expect("an operand");
                             expr.eval(&scratch.vals, env, meter)?
@@ -4618,7 +4638,7 @@ impl Engine {
                 // Read keys in grouping order, before any operands.
                 keys.clear();
                 for &c in &key_reads {
-                    scratch.ensure(node, i, c)?;
+                    scratch.fill(node, i, c, plan.body_mask()[c])?;
                 }
                 for &c in &gset.key_cols {
                     if c < col_types.len() {
@@ -4911,6 +4931,8 @@ enum OperandRead {
     None,
     /// `cardinality(col)`: one length shared across aggregate consumers.
     Cardinality(usize),
+    /// A direct byte/bit length from the uncompressed size in the record.
+    Length(span_filter::StringLength),
     /// An expression: aggregate `si`'s operand, evaluated over the scratch row.
     Expr(usize),
     /// `COUNT(col)`: only the column's nullness.

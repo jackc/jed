@@ -61,10 +61,13 @@ compare `text_scan` with `text_lengths` (two computed operands),
 `text_group_filtered` to check predicate and grouping reuse. Count
 physical block decodes and overflow reads separately from the logical
 scan charges. Check point reads and single-use scans for overhead.
-Compare `text_octets` with `text_scan` to isolate a single pass over
-compressed bodies without counting Unicode characters. Check the
-decoder profile when interpreting this comparison. A reader that can
-answer from length metadata alone would bypass decoding.
+Compare `text_octets` with `text_scan` to distinguish reading byte lengths
+from counting Unicode characters. The `text_octets_filter`, `text_octets_group`
+and `text_octets_project` cases exercise the same metadata in other consumers.
+`binary_lengths` combines three length functions with NULLs. These
+[metadata reads](large-values.md#20-reads-from-stored-metadata) can bypass
+decoding. Keep `text_lengths` as a mixed read that needs the real contents.
+`text_octets_then_length` needs the body only for rows passing the size filter.
 
 ### Join and reuse diagnostics
 

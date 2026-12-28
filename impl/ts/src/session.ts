@@ -25,6 +25,7 @@ import {
   laneGroupKey,
   needsEagerScan,
   newAccFromSpec,
+  streamBodyMask,
 } from "./executor.ts";
 import { DEFAULT_WORK_MEM } from "./spill.ts";
 import { resolveZone } from "./timezone.ts";
@@ -794,6 +795,7 @@ function* streamRowsSequence(
   remaining?: StepIterator<Row>,
 ): SequenceSteps<Value[]> {
   if (empty || sp.limit === 0n) return;
+  const resolve = streamBodyMask(sp, store);
   const start = actual?.examined ?? 0;
   const offset = sp.offset ?? 0n;
   const distinct = sp.distinct;
@@ -842,9 +844,9 @@ function* streamRowsSequence(
         actual.scan += COSTS.storageRowRead;
         actual.examined++;
       }
-      // Materialize the touched columns left unfetched by the lazy load (large-values.md §14); the chain
-      // reads were already metered in the up-front block (cost.md §3).
-      const row = yield* store.resolveColumnsSteps(rawRow, sp.relMasks[0]!);
+      // Metadata operands keep their stored references. Scan charges
+      // already cover the full touched set (large-values.md §14, §20).
+      const row = yield* store.resolveColumnsSteps(rawRow, resolve);
       if (sp.filter !== null) {
         if (at >= 0) ra!.setRow(ra!.filter, at, env, meter);
         const before = meter.accrued;

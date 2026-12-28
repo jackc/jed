@@ -10084,7 +10084,8 @@ def gen_long_text_group(seed)
            query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_expr
            query.distinct query.aggregate_distinct query.order_by_alias query.limit query.offset
            query.derived_table query.table_alias
-           query.where_eq query.comparison_order expr.text_concat expr.like types.i32 types.text
+           query.where_eq query.comparison_order query.is_null expr.case expr.text_concat expr.like
+           types.i32 types.text types.boolean
            resource.cost_limit resource.query_memory]
   out = header(seed, req, "long text groups, DISTINCT and repeated reads")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, v i32)")
@@ -10127,6 +10128,22 @@ def gen_long_text_group(seed)
   ["k", "k || ''"].each do |expr|
     out << "# max_cost: 2000000" << "# max_query_memory_bytes: 4194304"
     q(out, "T", "SELECT #{expr} FROM t WHERE k LIKE 'z%' ORDER BY id", [short_matches] * 3)
+  end
+  # Verify direct metadata reads against the source and an expression
+  # which needs the bytes. The second count evaluates the predicate as
+  # a scalar on every row, including NULL and the empty string.
+  threshold = [0, 1, 4500, 12_000].sample(random: rng)
+  sizes = rows.map { |id, s,| [id.to_s, s&.bytesize&.to_s || "NULL", s.nil?.to_s] }.flatten
+  large = rows.filter_map { |_, s,| s if s && s.bytesize >= threshold }
+  ["k", "(k || '')"].each do |arg|
+    test = "octet_length(#{arg}) >= #{threshold}"
+    out << "# max_cost: 6000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "IIB", "SELECT id,octet_length(#{arg}),#{arg} IS NULL FROM t ORDER BY id", sizes)
+    out << "# max_cost: 6000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "II", "SELECT count(*),sum(bit_length(#{arg})) FROM t WHERE #{test}",
+      [large.length.to_s, (large.sum(&:bytesize) * 8).to_s])
+    out << "# max_cost: 6000000" << "# max_query_memory_bytes: 4194304"
+    q(out, "I", "SELECT sum(CASE WHEN #{test} THEN 1 ELSE 0 END) FROM t", [large.length.to_s])
   end
   # Direct extrema and computed operands share a source column. Check
   # both full winners as well as character and byte counts. Prefix the

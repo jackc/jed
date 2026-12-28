@@ -952,9 +952,8 @@ export class TableStore {
 
   // resolveColumns returns `row` with the unfetched values in the columns `mask` selects
   // materialized through this store's pager (spec/design/large-values.md §14). The scan layer
-  // calls this per admitted row with the query's touched-set mask — the same static set the cost
-  // block charges (cost.md §3), so the physical chain reads / decompressions are exactly what
-  // the page_read/value_decompress units metered. When nothing needs resolution the row is
+  // may omit metadata-only reads from this physical mask while charging the full static touched
+  // set (large-values.md §20, cost.md §3). When nothing needs resolution the row is
   // returned as-is; otherwise a fresh copy is built — stored rows are shared with the tree and
   // must never be mutated in place. Repeated scans therefore re-read (and are re-charged)
   // consistently.
@@ -1012,7 +1011,9 @@ export class TableStore {
     for (const i of kept) {
       const v = out[i]!;
       if (v.kind !== "unfetched") throw new Error("BUG: a buffered column was resolved");
-      out[i] = { kind: "unfetched", ref: { ...v.ref, buffered: true } };
+      // A long-lived buffer should retain an inline compressed block on
+      // its own, without pinning the rest of the leaf through its view.
+      out[i] = { kind: "unfetched", ref: { ...v.ref, comp: v.ref.comp?.slice(), buffered: true } };
     }
     return out;
   }

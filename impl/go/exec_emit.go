@@ -2424,8 +2424,24 @@ func rexprReferencesOuter(e *rExpr, depth int) bool {
 // Purely syntactic — a never-taken CASE branch still touches — so the set is deterministic and
 // cross-core identical (a §8 contract).
 func collectTouched(e *rExpr, depth int, touched []bool) {
+	collectColumnReads(e, depth, touched, nil)
+}
+
+// With reads supplied, keep direct metadata references separate from
+// ordinary column uses. Never do this in a nested plan: its correlated
+// references may supply a raw scan bound or join key.
+func collectColumnReads(e *rExpr, depth int, touched []bool, reads *columnReads) {
 	if e == nil {
 		return
+	}
+	if reads != nil && reads.types != nil {
+		if arg := e.metadataArg(); arg != nil && arg.index < len(reads.types) && e.readsMetadata(reads.types[arg.index]) {
+			if reads.metadata == nil {
+				reads.metadata = make([]bool, len(touched))
+			}
+			reads.metadata[arg.index] = true
+			return
+		}
 	}
 	switch e.kind {
 	case reColumn:
@@ -2447,15 +2463,15 @@ func collectTouched(e *rExpr, depth int, touched []bool) {
 		}
 		return
 	case reSubquery, reInitPlan:
-		collectTouched(e.lhs, depth, touched)
+		collectColumnReads(e.lhs, depth, touched, reads)
 		collectTouchedPlan(e.subPlan, depth+1, touched)
 		return
 	case reInValues:
-		collectTouched(e.lhs, depth, touched)
+		collectColumnReads(e.lhs, depth, touched, reads)
 		return
 	}
 	for c := range e.children {
-		collectTouched(c, depth, touched)
+		collectColumnReads(c, depth, touched, reads)
 	}
 }
 

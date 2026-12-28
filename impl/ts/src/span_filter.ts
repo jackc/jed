@@ -53,19 +53,21 @@ import { Decimal, safeDigitCount } from "./decimal.ts";
 
 const UTF8 = new TextEncoder();
 
-// ScratchRow is the row a lane feeds the ordinary evaluator: column c holds record i's resolved value
-// once ensure filled it for the current record; a predicate is evaluated only after every column it
+// ScratchRow is the row a lane feeds the ordinary evaluator: column c holds record i's value
+// or deferred reference after ensure; a predicate is evaluated only after every column it
 // reads was filled. A stamp per column makes a fill happen at most once per record however many
 // predicates read the column.
 export class ScratchRow {
   readonly vals: Row;
   private readonly stamp: number[];
+  readonly metadata?: boolean[];
   private generation = 1;
   // A read straight from storage needs no scratch tuple. Execution
   // diagnostics count only records that actually fill a scratch slot.
   filled = false;
 
-  constructor(width: number) {
+  constructor(width: number, metadata?: boolean[]) {
+    this.metadata = metadata;
     this.vals = new Array(width).fill(nullValue());
     this.vals.resolveInPlace = true;
     this.stamp = new Array(width).fill(0);
@@ -83,20 +85,22 @@ export class ScratchRow {
   fill(n: PNode, i: number, cols: number[]): void {
     if (cols.length) this.filled = true;
     for (const c of cols) {
-      this.vals[c] = colAtNow(n, i, c) ?? colAt(n, i, c);
+      this.vals[c] = this.metadata?.[c] ? colAt(n, i, c) : (colAtNow(n, i, c) ?? colAt(n, i, c));
       this.stamp[c] = this.generation;
     }
   }
 
-  // ensure resolves column c of record i into the scratch row, once per record — the inline decode,
-  // chain read, or decompression the row path's resolveColumns performs.
+  // Keep metadata-only inputs deferred, including inline string spans.
+  // A subsequent body read still goes through readSteps or evalExprSteps.
   ensure(n: PNode, i: number, c: number): void {
     return runSync(this.ensureSteps(n, i, c));
   }
 
   *ensureSteps(n: PNode, i: number, c: number): Steps<void> {
     if (this.stamp[c] === this.generation) return;
-    this.vals[c] = colAtNow(n, i, c) ?? (yield* readLeafColumnSteps(n, i, c));
+    this.vals[c] = this.metadata?.[c]
+      ? colAt(n, i, c)
+      : (colAtNow(n, i, c) ?? (yield* readLeafColumnSteps(n, i, c)));
     this.filled = true;
     this.stamp[c] = this.generation;
   }
@@ -105,7 +109,7 @@ export class ScratchRow {
   // which the caller resolves through ensureSteps.
   ensureNow(n: PNode, i: number, c: number): boolean {
     if (this.stamp[c] === this.generation) return true;
-    const v = colAtNow(n, i, c);
+    const v = this.metadata?.[c] ? colAt(n, i, c) : colAtNow(n, i, c);
     if (v === undefined) return false;
     this.vals[c] = v;
     this.filled = true;

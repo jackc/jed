@@ -254,10 +254,11 @@ export type Unfetched = {
   buffered?: boolean;
 };
 
-// bufferedPayloadLen is a buffered value's resolved payload length — the UTF-8 / byte length of the
-// string it resolves to: the stored length of an external-plain value, the raw (decompressed) length
-// of a compressed one.
+// For string payloads the inline span excludes framing. An external plain
+// value records its byte count and either compressed form records the raw
+// count (large-values.md §16, §20).
 export function bufferedPayloadLen(u: Unfetched): number {
+  if (u.form === 0x00) return u.comp!.length;
   return u.form === 0x02 ? u.storedLen : u.rawLen;
 }
 
